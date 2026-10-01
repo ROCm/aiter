@@ -19,6 +19,9 @@ from .topk_common import (
 )
 
 _BLOCK_THREADS = 1024
+# Two contiguous float4s per thread, so an 8192-wide row is one scatter scan
+# instead of two. Column order stays thread-major: thread t walks [2t, 2t+2).
+_SCATTER_PAIR = 2
 _VEC = 4
 _RADIX_BITS = 11
 _NUM_BUCKETS = 1 << _RADIX_BITS
@@ -64,6 +67,7 @@ def build_topk_per_row_decode_one_workgroup_module(
     exact_rows: bool = False,
     compact: bool = False,
     finite_only: bool = False,
+    pair_scatter: bool = False,
 ):
     """packed_rows: row r is read from element row_starts[r] of a flat input
     (indices still relative to that start); otherwise from the input's row r
@@ -128,6 +132,7 @@ def build_topk_per_row_decode_one_workgroup_module(
             **({"packed": 1} if packed_rows else {}),
             **({"full": 1} if full_rows else {}),
             **({"exact": 1} if exact_rows else {}),
+            **({"pair": _SCATTER_PAIR} if pair_scatter else {}),
             **({"finite": 1} if finite_only else {}),
         ),
         known_block_size=[_BLOCK_THREADS, 1, 1],
@@ -492,8 +497,7 @@ def build_topk_per_row_decode_one_workgroup_module(
             scan,
             metadata,
         ):
-            def load(step):
-                vector_idx = step * block_threads + tid
+            def load_vector(vector_idx):
                 active_vector = vector_idx < row_vectors
                 safe_vector_idx = active_vector.select(vector_idx, zero)
                 col_base = safe_vector_idx * vec_width
@@ -505,8 +509,29 @@ def build_topk_per_row_decode_one_workgroup_module(
                 elems = [rvals[lane_idx] for lane_idx in range_constexpr(_VEC)]
                 return actives, cols, elems
 
+            if const_expr(pair_scatter):
+                span = fx.Int32(_BLOCK_THREADS * _SCATTER_PAIR)
+
+                def load(step):
+                    vector_base = step * span + tid * fx.Int32(_SCATTER_PAIR)
+                    actives, cols, elems = [], [], []
+                    for vec_offset in range_constexpr(_SCATTER_PAIR):
+                        vec_actives, vec_cols, vec_elems = load_vector(
+                            vector_base + vec_offset
+                        )
+                        actives += vec_actives
+                        cols += vec_cols
+                        elems += vec_elems
+                    return actives, cols, elems
+
+            else:
+                span = block_threads
+
+                def load(step):
+                    return load_vector(step * block_threads + tid)
+
             scatter_selected(
-                (row_vectors + block_threads - one) // block_threads,
+                (row_vectors + span - one) // span,
                 load,
                 first_threshold,
                 second_threshold,
