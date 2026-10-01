@@ -19,6 +19,9 @@ from .topk_common import (
 )
 
 _BLOCK_THREADS = 1024
+# Two contiguous float4s per thread, so an 8192-wide row is one scatter scan
+# instead of two. Column order stays thread-major: thread t walks [2t, 2t+2).
+_SCATTER_PAIR = 2
 _VEC = 4
 _RADIX_BITS = 11
 _NUM_BUCKETS = 1 << _RADIX_BITS
@@ -64,6 +67,7 @@ def build_topk_per_row_decode_one_workgroup_module(
     exact_rows: bool = False,
     compact: bool = False,
     finite_only: bool = False,
+    pair_scatter: bool = False,
 ):
     """packed_rows: row r is read from element row_starts[r] of a flat input
     (indices still relative to that start); otherwise from the input's row r
@@ -128,6 +132,7 @@ def build_topk_per_row_decode_one_workgroup_module(
             **({"packed": 1} if packed_rows else {}),
             **({"full": 1} if full_rows else {}),
             **({"exact": 1} if exact_rows else {}),
+            **({"pair": _SCATTER_PAIR} if pair_scatter else {}),
             **({"finite": 1} if finite_only else {}),
         ),
         known_block_size=[_BLOCK_THREADS, 1, 1],
@@ -492,21 +497,35 @@ def build_topk_per_row_decode_one_workgroup_module(
             scan,
             metadata,
         ):
+            # Each thread takes `per_thread` consecutive vectors per step. Pairs keep
+            # column order thread-major: thread t walks [2t, 2t+2).
+            per_thread = 1
+            if const_expr(pair_scatter):
+                per_thread = _SCATTER_PAIR
+            span = block_threads * per_thread
+
             def load(step):
-                vector_idx = step * block_threads + tid
-                active_vector = vector_idx < row_vectors
-                safe_vector_idx = active_vector.select(vector_idx, zero)
-                col_base = safe_vector_idx * vec_width
-                rvals = _load_f32x4(input_resource, safe_vector_idx)
-                cols = [col_base + lane_idx for lane_idx in range_constexpr(_VEC)]
-                actives = [active_vector] * _VEC
-                if const_expr(not exact_rows):
-                    actives = [active_vector & (col < row_len) for col in cols]
-                elems = [rvals[lane_idx] for lane_idx in range_constexpr(_VEC)]
+                actives = []
+                cols = []
+                elems = []
+                for vec_offset in range_constexpr(per_thread):
+                    vector_idx = step * span + tid * per_thread + vec_offset
+                    active_vector = vector_idx < row_vectors
+                    safe_vector_idx = active_vector.select(vector_idx, zero)
+                    col_base = safe_vector_idx * vec_width
+                    rvals = _load_f32x4(input_resource, safe_vector_idx)
+                    for lane_idx in range_constexpr(_VEC):
+                        col = col_base + lane_idx
+                        active = active_vector
+                        if const_expr(not exact_rows):
+                            active = active & (col < row_len)
+                        actives.append(active)
+                        cols.append(col)
+                        elems.append(rvals[lane_idx])
                 return actives, cols, elems
 
             scatter_selected(
-                (row_vectors + block_threads - one) // block_threads,
+                (row_vectors + span - one) // span,
                 load,
                 first_threshold,
                 second_threshold,
