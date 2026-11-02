@@ -709,7 +709,8 @@ def test_compact_workspace_matches_oversized_workspace_and_graph_replay():
                 cp_round_robin=world > 1,
             )
             capacity = _mla_decode_workspace_rows(rpm.numel(), max_query, plan, True)
-            work = winfo[: int(wind[-1])].cpu()
+            # The planner can leave unused trailing CU entries untouched.
+            work = winfo[: int(wind.max())].cpu()
             split_work = work[work[:, 1] >= 0]
             assert split_work.numel() > 0
             assert bool(
