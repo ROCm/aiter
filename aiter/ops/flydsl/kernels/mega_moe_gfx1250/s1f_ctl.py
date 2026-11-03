@@ -248,7 +248,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th, tdm_as_in_prologue) of every step
+        # bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -516,6 +517,7 @@ class _Stage1Fusion:
         quant_wmma_rep,
         block_runs,
         tdm_b_th,
+        tdm_as_in_prologue=0,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -527,6 +529,7 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
+            tdm_as_in_prologue,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -534,6 +537,7 @@ class _Stage1Fusion:
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(tile_m)
             launch = make_s1f_stage1(
+                tdm_as_in_prologue=tdm_as_in_prologue,
                 rank=config.rank,
                 npes=config.world_size,
                 experts_per_rank=config.experts_per_rank,
@@ -591,7 +595,15 @@ class _Stage1Fusion:
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
-        self, launch_args, *, tile_m, group_m, stage1_act, quant_wmma_rep, tdm_b_th
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        tdm_as_in_prologue=0,
     ):
         from .compact_plan import compact_run_buffer_dwords
 
@@ -623,6 +635,7 @@ class _Stage1Fusion:
                 quant_wmma_rep=quant_wmma_rep,
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
+                tdm_as_in_prologue=tdm_as_in_prologue,
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
@@ -751,15 +764,18 @@ class _Stage1Fusion:
 
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective.
+        # not JIT-compile there. The precompile launches are collective. Each
+        # bound carries its own CSV row's GEMM1 TDM knobs (B hint, A-scale
+        # prologue), the ones fused_moe passes this hook.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th))
+        asp = int(self.d._step.g1_tdm_as_in_prologue)
+        keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b))
+            for t, act, q, b, ap in sorted(keys - self.precompiled):
+                self.precompiled.add((t, act, q, b, ap))
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -767,6 +783,7 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    tdm_as_in_prologue=ap,
                 )
         launch = self._launcher(
             tile_m=align_m,
@@ -776,6 +793,7 @@ class _Stage1Fusion:
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
             tdm_b_th=b_th,
+            tdm_as_in_prologue=asp,
         )
         self._run(
             launch,
