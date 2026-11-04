@@ -325,8 +325,8 @@ class QuantInter(Segment):
         # Any unquantized intermediate: `asm.stage1` writes bf16 even for fp16 outputs.
         return (
             Buf("inter", None),
-            Buf("sorted", None, layout=None),
-            Buf("tokens", None, layout=None),
+            Buf("sorted", None, rows=None),
+            Buf("tokens", None, rows=None),
         )
 
     def produces(self, p, params):

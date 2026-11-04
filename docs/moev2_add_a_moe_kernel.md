@@ -1149,8 +1149,9 @@ What each part is for:
   segment reads; `reads` what its ops read from before it. `coverage_checks.py`
   reports a segment whose declarations break those rules. The resolver chains segments
   whose formats match. A field of a `Buf` in `reads` left `None` accepts any value.
-  `produces` returns one concrete value per field (a `layout` must be one of `LAYOUTS`
-  in `dispatch/buf.py`; add a new one there, with its meaning). If your kernel fixes a format only once its kernel is chosen,
+  `produces` returns one concrete value per field (`rows` one of its kind's `ROWS`,
+  `scales` one of `SCALES` in `dispatch/buf.py`; add a new one there, with its
+  meaning). If your kernel fixes a format only once its kernel is chosen,
   narrow it in `produces(p, params)` from `params` (phase 5: also in
   `reads_with(p, params)`, as `OpusGemm2` does). If your stage 1 also quantizes its
   output for stage 2, its `covers` ends at `Op.QUANT_INTER` and it produces stage 2's
@@ -1209,7 +1210,8 @@ What each part is for:
   `"tokens"`, `"inter"`), launches, records each launch with
   `hooks.record_kernel("stage1" | "stage2", partial)` and stores what it produces
   (`run.values["out"]` for the last one), its side outputs included. A fused kernel or
-  a kernel of several launches with a new `layout` between them (added to `LAYOUTS`) is
+  a kernel of several launches with new rows or scales between them (added to `ROWS`
+  or `SCALES`) is
   written this way: `mxmoe.gemm1_unsorted` (`segments/mxfp4.py`) sorts and runs GEMM1
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
@@ -1219,8 +1221,8 @@ What each part is for:
   whole-graph implementation picks its own algorithm and launches out of v2's sight
   (one segment from the sort to the reduction), so the plan, the ranking and the tuner
   cannot see its parts. Write a kernel of several launches as a chain of segments,
-  each covering its ops and declaring its boundary `Buf`s (a new layout is a new
-  `LAYOUTS` entry; phase 5: new `rows` or `scales` values), each with its `execute`
+  each covering its ops and declaring its boundary `Buf`s (a new arrangement is a new
+  `ROWS` or `SCALES` value), each with its `execute`
   (above).
 
 ### 6.4 Add it to a path
