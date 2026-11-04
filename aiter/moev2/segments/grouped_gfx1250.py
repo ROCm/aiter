@@ -48,8 +48,9 @@ def _grouped():
 # The combine wires' formats (`MegaMoERecipe.combine_wires`): what GEMM2's epilogue packs
 # into the fused combine's slots.
 COMBINE_FORMATS = {"bf16": ScaleSpec(dtypes.bf16), "fp8": mxfp8(), "fp4": mxfp4()}
-# The dispatched rows' layouts (`BatchLayout` values).
-TOKEN_LAYOUTS = frozenset({"token_major", "expert_grouped"})
+# The dispatched rows it reads: one per received token, or grouped per expert (the
+# `BatchLayout`).
+TOKEN_ROWS = frozenset({"received", "expert_grouped"})
 # Where mori's combine takes the rows from: this rank's staging rows, one per received
 # token.
 STAGED = "comb_staging"
@@ -138,14 +139,14 @@ class GroupedGfx1250(Segment):
 
     def reads(self, p):
         if self.p2p:
-            return (Buf("tokens", None, layout=TOKEN_LAYOUTS),)
+            return (Buf("tokens", None, rows=TOKEN_ROWS),)
         return (CALL_INPUT,)
 
     def produces(self, p, params):
         if not self.p2p:
             return Buf("out", ScaleSpec(p.out_dtype))
         if params.combine == "mori":
-            return Buf("routed_out", ScaleSpec(dtypes.bf16), layout=STAGED)
+            return Buf("routed_out", ScaleSpec(dtypes.bf16), rows=STAGED)
         return Buf("p2p_scatter", COMBINE_FORMATS[params.combine_wire])
 
     def build(self, p, params):

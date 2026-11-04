@@ -60,6 +60,8 @@ class MoePlan:
         for b in self.boundaries + sum(self.side_outputs, ()):
             if not isinstance(b, Buf):
                 raise TypeError(f"boundary {b!r} is not a Buf")
+            if not b.concrete:
+                raise ValueError(f"boundary {b} has an open field")
         if self.side_outputs and len(self.side_outputs) != len(self.boundaries):
             raise ValueError("side outputs are not one tuple per boundary")
 

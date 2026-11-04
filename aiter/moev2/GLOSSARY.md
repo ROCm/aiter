@@ -23,8 +23,8 @@ the moev2 docstrings and comments still exists.
 
 - **op**, **op chain**: sort, activation quant, GEMM1, activation, intermediate quant,
   GEMM2, reduce. `dispatch.ops.Op`, `ops.chain`
-- **Buf**, **kind**, **layout**: a boundary between segments and its format.
-  `buf.Buf`, `buf.KINDS`, `buf.LAYOUTS`
+- **Buf**, **kind**, **rows**, **scales**, **pad**: a boundary between segments and
+  its format. `buf.Buf`, `buf.KINDS`, `buf.ROWS`, `buf.SCALES`
 - **primary output**, **side output**, **internal output**, **reads**: what a segment
   hands on and takes. The `dispatch/ops.py` module docstring; checked by
   `ops.span_errors` and `coverage.boundary_errors`.

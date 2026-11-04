@@ -281,22 +281,71 @@ def test_op_chain_and_buffers():
         buf.Buf("bogus", ScaleSpec(dtypes.fp8))
 
 
-def test_buf_refuses_an_unknown_layout():
-    """A misspelled layout would leave a segment in no plan, silently."""
+def test_buf_fields_come_from_declared_sets():
+    import numpy as np
+
+    Buf, CALL_INPUT = buf.Buf, buf.CALL_INPUT
+    assert Buf("sorted", None).rows == "expert_sorted"
+    assert Buf("inter", None).rows == "token_major"
+    for bad in (
+        {"rows": "v2_sorted"},
+        {"rows": "flat"},  # a sort's row order, not an intermediate's
+        {"rows": frozenset({"token_major", "typo"})},
+        {"rows": frozenset()},
+        {"rows": ["token_major"]},
+        {"scales": "shuffled"},
+        {"pad": -1},
+        {"pad": True},
+    ):
+        with pytest.raises(ValueError):
+            Buf("inter", None, **bad)
+    v2 = Buf("inter", None, rows="expert_sorted", scales="v2")
+    mxmoe = dataclasses.replace(v2, scales="mxmoe")
+    assert v2.concrete and not Buf("sorted", None, rows=None).concrete
+    assert str(v2) == "inter:expert_sorted:scales=v2"
+    assert v2.mismatch(mxmoe) == (
+        "reads inter:expert_sorted:scales=v2, gets inter:expert_sorted:scales=mxmoe"
+    )
+    assert Buf("inter", None, rows="expert_sorted", scales=None).mismatch(mxmoe) is None
+    assert Buf("inter", None).mismatch(v2) is not None
+    assert (
+        Buf("inter", None, pad=None).mismatch(dataclasses.replace(v2, pad=64))
+        is not None
+    )
+    assert Buf("inter", None, pad=None).mismatch(Buf("inter", None, pad=64)) is None
+    assert Buf("inter", None).mismatch(Buf("inter", None, pad=64)) is not None
+    assert Buf("inter", None, pad=np.int64(8)).pad == 8
+    either = Buf("inter", None, rows="expert_sorted", scales=frozenset({"v2", "mxmoe"}))
+    assert either.mismatch(mxmoe) is None and either.mismatch(v2) is None
+    # A dispatch's received tokens are not the caller's.
+    assert CALL_INPUT.mismatch(Buf("tokens", None, rows="received")) is not None
+    with pytest.raises(ValueError, match="open field"):
+        plan.MoePlan((), "default", boundaries=(Buf("sorted", None, rows=None),))
+
+    from aiter.moev2.migration import a8w8_pt
+    from aiter.moev2.segments.sort import Sort
+
+    class AnyRowsSort(Sort):
+        name = "sort.any"
+
+        def produces(self, p, params):
+            return Buf("sorted", None, rows=None)
+
+    with pytest.raises(ValueError, match="sort.any produces sorted:any rows"):
+        resolver.feasible_plans(_problem(), a8w8_pt.SEGMENTS + (AnyRowsSort(),))
+
     from mori_stand_in import install_mori_stand_in
 
-    from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_LAYOUTS
-
     install_mori_stand_in()
+    from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_ROWS
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
 
-    assert buf.Buf("sorted", None, frozenset({"default", "aux_sorted"})).layout
-    assert buf.Buf("tokens", None, None).layout is None
-    for layout in ("aux_sortd", frozenset({"default", "aux_sortd"}), frozenset()):
-        with pytest.raises(ValueError, match="unknown Buf layout"):
-            buf.Buf("sorted", None, layout)
-    named = {*TOKEN_LAYOUTS, STAGED, *(b.value for b in BatchLayout)}
-    assert named <= set(buf.LAYOUTS)
+    # The gfx1250 dispatch's rows, per `BatchLayout`, are the ones its GEMM reads.
+    received = {
+        "received" if b.value == "token_major" else b.value for b in BatchLayout
+    }
+    assert received == TOKEN_ROWS and TOKEN_ROWS <= set(buf.ROWS["tokens"])
+    assert STAGED in buf.ROWS["routed_out"]
 
 
 def test_params_and_frozen_map():
@@ -366,7 +415,7 @@ def test_a_segment_reads_the_last_buffer_of_each_kind_before_it():
     from aiter.moev2.segments.ck import CkGemm1, CkGemm2
     from aiter.moev2.segments.sort import Sort
 
-    aux = Buf("sorted", None, layout="aux_sorted")
+    aux = Buf("sorted", None, rows="aux_sorted")
 
     class AuxSort(Sort):
         name = "sort.aux"
@@ -2958,9 +3007,11 @@ def test_an_unsorted_stage_1_row_runs_without_a_sort_where_the_call_allows(
     res, base = resolve(allowed), resolve(p)
     assert (res.plan.structure()[0], base.plan.structure()[0]) == (fused, raw)
     assert res.logs == base.logs
-    assert res.plan.boundaries == (buf.Buf("inter", mx_inter("fp4"), "mxmoe_sorted"),)
+    assert res.plan.boundaries == (
+        buf.Buf("inter", mx_inter("fp4"), rows="expert_sorted", scales="mxmoe"),
+    )
     assert res.plan.side_outputs == (
-        (buf.Buf("sorted", None, "route_blocks", block_m=16),),
+        (buf.Buf("sorted", None, rows="route_blocks", block_m=16),),
     )
     assert "call fact unsorted_routes is not True" in (
         MxmoeGemm1Unsorted().reject_reason(p)

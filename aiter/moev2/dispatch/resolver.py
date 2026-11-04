@@ -96,7 +96,8 @@ def feasible_plans(problem, segments):
     kernel fixes is None (any) here, and `plan_mismatch` checks it once the kernels are
     chosen. A segment that fits the chain but in no plan, because of its boundaries, is
     in `rejected` with the first mismatch found. A segment whose `Cap`s require call
-    facts is feasible only for a problem whose `call` has them.
+    facts is feasible only for a problem whose `call` has them. Raises if a usable
+    segment hands on a `Buf` that is not `Buf.concrete`.
     """
     ops = chain(problem)
     rejected = {}
@@ -112,6 +113,10 @@ def feasible_plans(problem, segments):
         s.name: (s.produces(problem, Params()), *s.side_outputs(problem, Params()))
         for s in usable
     }
+    for name, outs in produced.items():
+        for out in outs:
+            if not out.concrete:
+                raise ValueError(f"{name} produces {out}: one value per field")
     mismatches = {}
     placed = set()
 
