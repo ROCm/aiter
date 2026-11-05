@@ -52,7 +52,6 @@ NOT_YET = {
         "tests/test_moev2_tuning.py",
         "tests/moe_dispatch/cross_checkout.py",
         "build_checks.py",
-        "param_space_checks.py",
         "row_params_checks.py",
         "convert_tables.py",
         # The tutorial's hypothetical Acme kernel.

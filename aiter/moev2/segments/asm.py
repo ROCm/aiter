@@ -10,7 +10,9 @@ aiter.fused_moe, run by legacy MoE calls): changes to them must keep legacy beha
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
+import csv
 import functools
+import os
 from dataclasses import replace
 
 import torch
@@ -34,7 +36,7 @@ from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
-from .base import Cap, Segment
+from .base import Cap, Params, Segment
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
@@ -42,6 +44,7 @@ from .ck import (
     int8_per_tensor_caps,
     int8_per_token_caps,
 )
+from .defaults import TUNE_BLOCK_MS
 from .flydsl import _get_flydsl_moe_kernels
 from .stage import Stage1
 
@@ -412,6 +415,30 @@ def stage2_block_m(block_m):
     return block_m
 
 
+def _stage1_kernel_table(p) -> str:
+    """The ASM stage 1 kernel table legacy's `gen_2stages_asm1_task` reads for `p`."""
+    from aiter.jit.core import AITER_ASM_DIR
+
+    quant = "Int8" if p.act_in.dtype == dtypes.i8 else "Fp8"
+    blockscale = "_blockscale" if p.quant_type == QuantType.per_1x128 else ""
+    doweight = "_doweight" if "doweight_stage1" in p.features else ""
+    return os.path.join(
+        AITER_ASM_DIR,
+        p.arch,
+        "fmoe_2stages",
+        f"fmoe_stage1_bf16_pertoken{quant}{blockscale}{doweight}_g1u1.csv",
+    )
+
+
+@functools.cache
+def _stage1_kernels(path):
+    """`(knl_name, tile_m)` rows of a kernel table; () when the arch ships none."""
+    if not os.path.exists(path):
+        return ()
+    with open(path, newline="") as f:
+        return tuple((row["knl_name"], int(row["tile_m"])) for row in csv.DictReader(f))
+
+
 class AsmStage1(Stage1):
     name = "asm.stage1"
     prefixes = (kernel_names.ASM,)
@@ -446,6 +473,16 @@ class AsmStage1(Stage1):
         if run.stage1_func is asm_stage1 and activation.silu_limit is not None:
             return {"swiglu_limit": activation.silu_limit}
         return {}
+
+    def param_space(self, p):
+        # The legacy tuner tunes no g1u0 key; the 1x128 capabilities admit g1u0.
+        if not self.accepts(p) or not p.is_g1u1:
+            return ()
+        return tuple(
+            Params(kernel=name, block_m=tile_m)
+            for name, tile_m in _stage1_kernels(_stage1_kernel_table(p))
+            if tile_m in TUNE_BLOCK_MS
+        )
 
 
 class AsmStage1Blockscale(AsmStage1):
