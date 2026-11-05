@@ -640,8 +640,9 @@ two-stage plan runs, in order:
    raises where legacy raises. v2 does the same from the sort's `execute`
    (`run.after_sort`, `LocalDispatch.relookup`), so the logs and errors match.
 3. **Quant A1**: the plan's `quant.a1` quantizes `hidden_states` into the GEMM1 input
-   format (a no-op for bf16, or when the caller passed quantized tokens), with the scale
-   transposed for a stage 1 that sets `transpose_a1_scale`.
+   format (a no-op for bf16, or when the caller passed quantized tokens);
+   `quant.a1_transposed` writes the scales transposed, for the stage 1 that reads
+   tokens with scales `transposed`.
 4. **Stage 1** (`Stage1.execute`): `metadata.stage1(a1, w1, w2, sorted_ids,
    sorted_expert_ids, num_valid_ids, a2, topk, block_m=..., a1_scale=..., w1_scale=...,
    sorted_weights=...)` writes the intermediate `a2`; the routing weights are applied
