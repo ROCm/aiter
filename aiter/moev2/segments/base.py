@@ -287,10 +287,12 @@ class Segment:
       `default_params` (not called yet).
     - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
-      `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call;
-      `stage.Stage1.stage1_args` and `stage.Stage2.stage2_args` the arguments of a
-      family's kernel, `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs
-      the plan's stage 2 kernel through its runner).
+      `MOEMetadata` fields it sets (not `fuse_quant`, `skip_inter_quant` or
+      `output_aux`, which the resolver reads off the boundaries), `call_args(c)` the
+      arguments taken from the call; `stage.Stage1.stage1_args` and
+      `stage.Stage2.stage2_args` the arguments of a family's kernel,
+      `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs the plan's stage 2
+      kernel through its runner).
     - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
       lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
       `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
@@ -301,8 +303,7 @@ class Segment:
       communicating.
 
     Read off specific segments, not declared here: `flat` (`sort.flat`),
-    `default_xbf16` (`asm.fmoe_1stage`; the resolver), `transpose_a1_scale` (stage 1s
-    whose activation scales `quant.a1` transposes), and `out_buffer` and `split_out`
+    `default_xbf16` (`asm.fmoe_1stage`; the resolver), and `out_buffer` and `split_out`
     (stage 1s that write GEMM2's input; `stage.Stage1`).
     """
 

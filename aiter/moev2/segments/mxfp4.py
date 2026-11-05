@@ -7,7 +7,9 @@ scales of a layout GEMM2, the MXMOE scales), so each kind is its own segment and
 the boundary check keeps the legacy pairings: a FlyDSL stage 1 is followed by
 `quant.inter` (`flydsl.gemm1`) or writes the fp4 intermediate itself
 (`flydsl.gemm1_q`, `flydsl.gemm1_layout`); a layout GEMM2 with the scatter epilog and
-MXMOE read the auxiliary sort (`sort.aux`).
+MXMOE read the auxiliary sort (`sort.aux`); MXMOE stage 1 reads the activations
+`quant.a1` quantized (`mxmoe.gemm1`) or quantizes them itself (`mxmoe.gemm1_raw`,
+`mxmoe.gemm1_unsorted`).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -50,7 +52,7 @@ from .mxmoe import (
     _mxfp4_a4w4_stage2_fw,
     _mxmoe_gemm2_sort_block_m,
 )
-from .sort import AUX_SORT_OPUS, Sorted, _sorted, unsorted_routes
+from .sort import Sorted, _sorted, unsorted_routes
 from .stage import Stage1, Stage2
 
 
@@ -556,7 +558,7 @@ class FlydslGemm1(_FlydslStage1):
 
 class FlydslGemm1Quant(_FlydslStage1):
     """A FlyDSL stage 1 that quantizes its output to MXFP4 or mxfp8 (`_fp4` or `_fp8`
-    in its options)."""
+    in its options), in the v2 layout for an Opus layout GEMM2."""
 
     name = "flydsl.gemm1_q"
     reach = "tuned"
@@ -578,20 +580,35 @@ class FlydslGemm1Quant(_FlydslStage1):
         return None
 
     def produces(self, p, params):
-        return Buf("inter", p.act_in)
+        kernel = params.get("kernel")
+        fmt = p.act_in if kernel is None else mx_inter(_stage1_fused_quant(kernel))
+        return fused_inter(fmt, params.get("kernel2"))
 
-    def metadata_fields(self, p, params):
-        return {
-            **super().metadata_fields(p, params),
-            "fuse_quant": _stage1_fused_quant(params.kernel),
-        }
+
+def fused_inter(fmt, kernel2) -> Buf:
+    """The intermediate a FlyDSL or Opus stage 1 quantizing it to `fmt` writes for
+    GEMM2 `kernel2` (None before it is chosen): for a layout name (`_moe2_layout_`,
+    legacy `skip_inter_quant`) it writes the v2 layout, else token-major."""
+    if kernel2 and "_moe2_layout_" in kernel2:
+        return Buf("inter", fmt, rows="expert_sorted", scales="v2")
+    return Buf("inter", fmt)
+
+
+def _mx_dtypes() -> dict:
+    # dtypes.fp8 depends on the arch, so it is read per call.
+    return {"fp4": dtypes.fp4x2, "fp8": dtypes.fp8}
 
 
 def mx_inter(a_dtype) -> ScaleSpec | None:
     """The per-1x32 intermediate a FlyDSL name's dtype token ("fp4", "fp8") stands
     for; None (any) for no token or another one."""
-    dtype = {"fp4": dtypes.fp4x2, "fp8": dtypes.fp8}.get(a_dtype)
+    dtype = _mx_dtypes().get(a_dtype)
     return None if dtype is None else scale_spec(QuantType.per_1x32, dtype)
+
+
+def mx_token(dtype) -> str:
+    """The FlyDSL name token ("fp4", "fp8") of a per-1x32 dtype; "" for another."""
+    return next((t for t, d in _mx_dtypes().items() if d == dtype), "")
 
 
 def layout_gemm2_inter(kernel2) -> ScaleSpec | None:
@@ -650,12 +667,6 @@ class FlydslGemm1Layout(_FlydslStage1):
         stage1 = super().build(p, params)
         stage1.keywords["out_dtype"] = self._a_dtype(params)
         return stage1
-
-    def metadata_fields(self, p, params):
-        return {
-            **super().metadata_fields(p, params),
-            "fuse_quant": self._a_dtype(params),
-        }
 
     @staticmethod
     def _a_dtype(params):
@@ -774,11 +785,7 @@ class FlydslLayoutGemm2(Stage2):
         )
 
     def metadata_fields(self, p, params):
-        return {
-            "skip_inter_quant": True,
-            "output_aux": AUX_SORT_OPUS if self.scatter else False,
-            "stage2_has_bias": swiglu_bias(p),
-        }
+        return {"stage2_has_bias": swiglu_bias(p)}
 
     def stage2_args(self, run, params):
         return _flydsl_stage2_args(run)
@@ -832,7 +839,7 @@ class MxmoeGemm1(Stage1):
         )
 
     def reads(self, p):
-        return (Buf("sorted", None, rows="aux_sorted"), Buf("tokens", None))
+        return (Buf("sorted", None, rows="aux_sorted"), Buf("tokens", p.act_in))
 
     def produces(self, p, params):
         kernel = params.get("kernel")
@@ -872,8 +879,7 @@ class MxmoeGemm1(Stage1):
         p1 = _parse_mxfp4_g1_kname(params.kernel)
         return {
             "block_m": p1["BM"],
-            "fuse_quant": p1["out_dtype"],
-            "output_aux": AUX_SORT_OPUS,
+            # Legacy's value before its run-time override; the run follows the plan.
             "prequant": p1["a_dtype"] == "fp8" and not p1["inline_quant"],
             "has_bias": "bias1" in p.features,
         }

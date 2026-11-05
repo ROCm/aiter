@@ -30,6 +30,7 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
+from ..problem import GROUP_1X32
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
 from ..segments.ck import _require_shuffled_gfx950_fp8
@@ -45,7 +46,8 @@ from ..segments.flydsl import (
     _needs_swiglu_bias_support,
     _stage2_runtime_uses_route_reduce,
 )
-from ..segments.sort import SORT_QUANT_A1, fused_decode_config
+from ..segments.mxfp4 import mx_token
+from ..segments.sort import AUX_SORT_OPUS, SORT_QUANT_A1, fused_decode_config
 from ..segments.whole_graph import (
     FusedMoeImplResolutionError,
     gfx942_blockscale,
@@ -212,6 +214,30 @@ def plan_mismatch(problem, plan) -> str | None:
         ):
             last[out.kind] = out
     return None
+
+
+def boundary_flags(plan) -> dict:
+    """The legacy `MOEMetadata` flags that keep a 2-stage plan's stages consistent,
+    from the `Buf`s it hands on: `output_aux` the sort's auxiliary outputs (rows
+    `aux_sorted`, or `route_blocks` from a stage 1 that sorts), `fuse_quant` the per-1x32 dtype ("fp4", "fp8") of an intermediate
+    stage 1 writes quantized itself, `skip_inter_quant` GEMM2 reading the v2 layout."""
+    flags = {}
+    for i, choice in enumerate(plan.segments[: len(plan.boundaries)]):
+        for buf in plan.handed_on(i):
+            if buf.kind == "sorted" and buf.rows in ("aux_sorted", "route_blocks"):
+                flags["output_aux"] = AUX_SORT_OPUS
+            if buf.kind != "inter":
+                continue
+            flags["skip_inter_quant"] = buf.scales == "v2"
+            first, last = choice.segment.covers
+            if (
+                first <= Op.GEMM1
+                and last == Op.QUANT_INTER
+                and buf.fmt is not None
+                and buf.fmt.group == GROUP_1X32
+            ):
+                flags["fuse_quant"] = mx_token(buf.fmt.dtype)
+    return flags
 
 
 def _owned_kernel(raw):
@@ -553,6 +579,9 @@ def _two_stage_plan(
     reason = plan_mismatch(problem, plan)
     if reason is not None:
         return reason
+    derived = fields.keys() & {"fuse_quant", "skip_inter_quant", "output_aux"}
+    assert not derived, f"metadata_fields sets {sorted(derived)}, which boundaries set"
+    fields.update(boundary_flags(plan))
     stage1 = plan.covering(Op.GEMM1)
     stage2 = plan.starting(Op.GEMM2)
     metadata = MOEMetadata(

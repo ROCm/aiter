@@ -36,8 +36,9 @@ ROWS = {
 }
 # "v2": the arrangement the layout GEMM2s (`flydsl_moe2_layout_*`,
 # `opus_moe2_layout_*`) read; "mxmoe": MXMOE stage 1's (its native BM16 chunks or
-# v2's, by tile), read by the MXMOE stage 2.
-SCALES = ("plain", "v2", "mxmoe")
+# v2's, by tile), read by the MXMOE stage 2; "transposed": the 1x128 A1 scales of
+# `quant.a1_transposed`, read by `asm.stage1_1x128`.
+SCALES = ("plain", "v2", "mxmoe", "transposed")
 
 _KIND_DEFAULT = object()
 
