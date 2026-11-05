@@ -285,6 +285,11 @@ class Segment:
       `row_params` (what the row sets besides the kernel names).
     - Without a tuned row: `default_kernels` (a stage 1 naming both stages' kernels),
       `default_params` (not called yet).
+    - Tuning: `param_space(p)`, the candidates the tuner may try for `p`, one `Params`
+      each: `kernel` and the structure values (`block_m`, `nt`) that the other
+      segments of the plan must share. It reads the family's own instance list,
+      filtered by the problem as the legacy tuner's `gen_*_task` for the family
+      filters it; () for a problem the segment does not accept.
     - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
       `MOEMetadata` fields it sets (not `fuse_quant`, `skip_inter_quant` or
@@ -338,6 +343,9 @@ class Segment:
 
     def default_params(self, p: MoeProblem) -> Params:
         return Params()
+
+    def param_space(self, p: MoeProblem) -> tuple:
+        return ()
 
     def owns(self, kernel) -> bool:
         """Whether this segment runs the parsed tuned kernel name `kernel`."""
