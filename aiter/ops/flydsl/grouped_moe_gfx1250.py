@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import flydsl.expr as fx
 import torch
+from aiter.utility.env_once import env_once
 
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.jit.utils.build_targets import base_gfx_arch
@@ -173,7 +174,7 @@ def _enum_name(value) -> str:
 
 
 def _load_grouped_config_rows():
-    cfg_path = os.environ.get("AITER_CONFIG_GROUPED_FMOE")
+    cfg_path = env_once("AITER_CONFIG_GROUPED_FMOE")
     if not cfg_path:
         try:
             from aiter.jit.core import AITER_CONFIGS
@@ -332,7 +333,7 @@ def _find_grouped_config(
     if ep_specific:
         matches = ep_specific
     if not matches:
-        if os.environ.get("AITER_GROUPED_DEBUG", "0") not in (
+        if env_once("AITER_GROUPED_DEBUG", "0") not in (
             "",
             "0",
             "false",
@@ -456,7 +457,7 @@ def _widest_grouped_tile(
 
 
 def _use_grouped_gemm_enabled() -> bool:
-    env_enabled = os.environ.get("AITER_USE_GROUPED_GEMM", "0") in _TRUTHY_ENV
+    env_enabled = env_once("AITER_USE_GROUPED_GEMM", "0") in _TRUTHY_ENV
     is_gfx1250 = get_gfx() in ("gfx1250", "gfx1250-strict")
     return env_enabled or is_gfx1250
 
@@ -566,7 +567,7 @@ def _compact_scale_min_tokens(wmma_rep: int) -> int:
     default = (
         _COMPACT_MIN_TOKENS_NARROW_STRIDE if wmma_rep == 1 else _COMPACT_MIN_TOKENS
     )
-    raw = os.environ.get("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS")
+    raw = env_once("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS")
     if raw is None:
         return default
     try:
@@ -610,7 +611,7 @@ def _use_fused_quant_preshuffle(
         return True
     # A valid explicit threshold is a tuning override, not an automatic
     # policy choice. Keep its existing power to force compact scales.
-    threshold = os.environ.get("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS")
+    threshold = env_once("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS")
     if threshold is not None:
         try:
             int(threshold)
@@ -717,7 +718,7 @@ def _build_g2l_lut(
     n = expert_mask.numel()
     # nvr is only folded in when both the dynamic-token scalar and topk are known.
     _want_nvr = nvt is not None and topk is not None
-    if os.environ.get("AITER_G2L_TORCH", "0") not in _TRUTHY_ENV and n <= _G2L_MAX_N:
+    if env_once("AITER_G2L_TORCH", "0") not in _TRUTHY_ENV and n <= _G2L_MAX_N:
         try:
             mask = (
                 expert_mask.to(device=device, dtype=torch.int32)
@@ -742,7 +743,7 @@ def _build_g2l_lut(
                 max_experts=512 if n <= 512 else 1024,
                 clear_counter=not (
                     _flydsl_dispatch_context() is not None
-                    and os.environ.get("AITER_TDM_DIRECT_EP_MASK", "1")
+                    and env_once("AITER_TDM_DIRECT_EP_MASK", "1")
                     in ("1", "true", "True")
                 ),
             )
@@ -1114,8 +1115,8 @@ def _grouped_a8w4_tdm_moe(
         and not _compact
         and int(E) <= _ROUTE_LDS_MAX_BUCKETS
         and num_local_tokens is not None
-        and os.environ.get("AITER_FLYDSL_ROUTE_G2L_LDS", "1") in ("1", "true", "True")
-        and os.environ.get("AITER_TDM_APRE_ROUTE_FOLD", "1") in ("1", "true", "True")
+        and env_once("AITER_FLYDSL_ROUTE_G2L_LDS", "1") in ("1", "true", "True")
+        and env_once("AITER_TDM_APRE_ROUTE_FOLD", "1") in ("1", "true", "True")
     )
     if a_preshuffled:
         _apre_row_to_token = (
@@ -1189,7 +1190,7 @@ def _grouped_a8w4_tdm_moe(
             _ep_nvt = torch.full((1,), int(token_num), dtype=torch.int32, device=device)
         _direct_ep_mask = (
             _flydsl_dispatch_context() is not None or _apre_route_fold
-        ) and os.environ.get("AITER_TDM_DIRECT_EP_MASK", "1") in (
+        ) and env_once("AITER_TDM_DIRECT_EP_MASK", "1") in (
             "1",
             "true",
             "True",
@@ -1206,7 +1207,7 @@ def _grouped_a8w4_tdm_moe(
                 torch.uint8,
                 dtypes.fp4x2,
             )
-            and os.environ.get("AITER_TDM_FUSE_ROUTE_QUANT", "0")
+            and env_once("AITER_TDM_FUSE_ROUTE_QUANT", "0")
             in ("1", "true", "True")
         )
         if _fuse_ep_route_quant:
@@ -1304,7 +1305,7 @@ def _grouped_a8w4_tdm_moe(
         and int(E) <= 256
         and dtype in (torch.bfloat16, dtypes.bf16)
         and _flydsl_dispatch_context() is not None
-        and os.environ.get("AITER_TDM_FUSE_PSUM_QUANT", "1") in ("1", "true", "True")
+        and env_once("AITER_TDM_FUSE_PSUM_QUANT", "1") in ("1", "true", "True")
     )
     ep_psum_params = None
     _m_expert_tile_map = None
@@ -1332,7 +1333,7 @@ def _grouped_a8w4_tdm_moe(
     elif _fused_tp_route:
         # masked_m/starts are not read on this path; AITER_TDM_FUSED_ROUTE_EMIT_AUX=1
         # writes them anyway for debugging.
-        emit_route_aux = os.environ.get("AITER_TDM_FUSED_ROUTE_EMIT_AUX", "0") in (
+        emit_route_aux = env_once("AITER_TDM_FUSED_ROUTE_EMIT_AUX", "0") in (
             "1",
             "true",
             "True",
@@ -1422,7 +1423,7 @@ def _grouped_a8w4_tdm_moe(
     )
     _situ_kw = {"situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta}
     disable_gemm1_act = _as_bool(
-        os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_ACT"), False
+        env_once("AITER_FLYDSL_DISABLE_GEMM1_ACT"), False
     )
     _a2_activation_kw = {}
     if disable_gemm1_act:
@@ -1492,7 +1493,7 @@ def _grouped_a8w4_tdm_moe(
     # (measured: gemm1 +18%, net +9us/layer at 4k tokens), and on tiny decode
     # batches (<~1k tokens) the small-M gemm1 regresses too. Gate on both so
     # prefill and ramp steps keep the original interleaved store untouched.
-    _rm_min_tokens = int(os.environ.get("AITER_TDM_ROW_MAJOR_A1_MIN_TOKENS", "1024"))
+    _rm_min_tokens = int(env_once("AITER_TDM_ROW_MAJOR_A1_MIN_TOKENS", "1024"))
     _row_major_a1 = (
         _prequantized
         and not a_preshuffled
@@ -1501,7 +1502,7 @@ def _grouped_a8w4_tdm_moe(
         and ep_psum_params is None
         and int(tile_m) >= 256
         and int(token_num) >= _rm_min_tokens
-        and os.environ.get("AITER_TDM_ROW_MAJOR_A1_SCALE", "1") in ("1", "true", "True")
+        and env_once("AITER_TDM_ROW_MAJOR_A1_SCALE", "1") in ("1", "true", "True")
     )
     _row_major_ascale = (_compact and _prequantized) or _row_major_a1
     # Local quant instead writes one compact row-major row per token and rebuilds
@@ -1617,7 +1618,7 @@ def _grouped_a8w4_tdm_moe(
     # kernel epilogue, eliminating the standalone
     # flydsl_moe_fused_quant_preshuffle call between gemm1 and gemm2.
     disable_gemm1_requant = _as_bool(
-        os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False
+        env_once("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False
     )
     _fuse_quant = not disable_gemm1_requant and not disable_gemm1_act
     w1_u8 = _grouped_weight_uint8(w1)
@@ -2211,7 +2212,7 @@ def resolve_tdm_tiles(
     # _NUM_BUFFERS2) to sweep the felix TDM batched GEMM tiles, and
     # AITER_TDM_M_WARP / _N_WARP (+ *_M_WARP2/_N_WARP2) to sweep the wave grid.
     def _tdm_env(name):
-        v = os.environ.get(name)
+        v = env_once(name)
         return int(v) if (v is not None and v != "") else None
 
     if is_grouped_a4w4:
@@ -2383,7 +2384,7 @@ def grouped_gemm_gfx1250_a8w4(
 
     # Read once per call (still honours a runtime change of the variable): when
     # it is off -- always, in serving -- no debug message is formatted at all.
-    _dbg_on = os.environ.get("AITER_GROUPED_DEBUG", "0") not in (
+    _dbg_on = env_once("AITER_GROUPED_DEBUG", "0") not in (
         "",
         "0",
         "false",
@@ -2444,7 +2445,7 @@ def grouped_gemm_gfx1250_a8w4(
     if not _use_grouped_gemm_enabled():
         _grouped_dbg("AITER_USE_GROUPED_GEMM not enabled; skip grouped mode")
         return None
-    if os.environ.get("AITER_DISABLE_GROUPED_A8W4", "0") == "1":
+    if env_once("AITER_DISABLE_GROUPED_A8W4", "0") == "1":
         _grouped_dbg("AITER_DISABLE_GROUPED_A8W4 enabled; skip grouped mode")
         return None
     _is_ep = expert_mask is not None
@@ -2483,10 +2484,10 @@ def grouped_gemm_gfx1250_a8w4(
     # lazily so the native-arch path skips the four env reads).
     if get_gfx() not in ("gfx1250", "gfx1250-strict"):
         _gfx_env = ";".join(
-            str(os.environ.get(k, "")).lower()
+            str(env_once(k, "")).lower()
             for k in ("GPU_ARCHS", "TARGET_ARCH", "AITER_GPU_ARCHS")
         )
-        _force_gfx1250 = os.environ.get("AITER_FORCE_GFX1250", "0") in _TRUTHY_ENV
+        _force_gfx1250 = env_once("AITER_FORCE_GFX1250", "0") in _TRUTHY_ENV
         if "gfx1250" not in _gfx_env and not _force_gfx1250:
             return None
 
@@ -2705,7 +2706,7 @@ _FUSE_TP_ROUTE_QUANT_MAX_NUMEL = _FUSED_ROUTE_PSUM_MAX_NUMEL
 def _fuse_tp_route_quant_enabled() -> bool:
     """AITER_TDM_FUSE_TP_ROUTE_QUANT (default on), read once per process; a
     test that changes it calls ``_fuse_tp_route_quant_enabled.cache_clear()``."""
-    return os.environ.get("AITER_TDM_FUSE_TP_ROUTE_QUANT", "1") in (
+    return env_once("AITER_TDM_FUSE_TP_ROUTE_QUANT", "1") in (
         "1",
         "true",
         "True",
