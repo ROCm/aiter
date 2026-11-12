@@ -547,12 +547,13 @@ def _fused_quant_tuned_kernel(
 ) -> str | None:
     """The kernelName of the preshuffle table's flydsl row for this shape, the
     row the bf16 entry runs, so both entries share the tuned tile, on gfx950
-    and gfx1250 alike. None (the runner's own choice) when there is no row,
-    the row is not a flydsl one, or it names a gfx1250 compute kernel (the
-    fused entry does not run tuned compute rows yet; with no name the gfx1250
-    runner picks the tile, the compute kernel for prefill-sized M). Any other
-    name is passed through as is: a name the flydsl runner does not accept
-    raises there, as it does for the bf16 entry."""
+    and gfx1250 alike. None (the runner's own choice) when there is no row or
+    the row is not a flydsl one. A gfx1250 compute kernel is used when its
+    MXFP8 epilogue can serve the row-major batched operands (one K split, one
+    N tile per CTA, row-major A); other compute rows return None so the runner
+    picks a fused-compatible kernel. Any other name is passed through as is: a
+    name the flydsl runner does not accept raises there, as it does for the
+    bf16 entry."""
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -568,9 +569,27 @@ def _fused_quant_tuned_kernel(
     name = cfg["kernelName"]
     if gfx == "gfx950":
         return name
-    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import is_compute_wmma_kernel_name
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        is_compute_wmma_kernel_name,
+        parse_mxfp8_32_wmma_kernel_name,
+    )
 
-    return None if is_compute_wmma_kernel_name(name) else name
+    if not is_compute_wmma_kernel_name(name):
+        return name
+    compute = parse_mxfp8_32_wmma_kernel_name(name)
+    # The compute epilogue supports row-major MXFP8 with one K split and
+    # one N tile per CTA. Persistent, split-K and preshuffled-A variants
+    # still need the runner's fused-compatible fallback.
+    if (
+        compute is None
+        or compute["split_k"] != 1
+        or compute["persistent_n_tiles"] != 1
+        or compute["a_preshuffle"]
+        or compute["a_scale_preshuffled"]
+        or compute["fused_splitk"]
+    ):
+        return None
+    return name
 
 
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
