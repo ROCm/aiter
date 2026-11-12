@@ -805,6 +805,7 @@ def run_benchmark(custom, args):
                 v_descale=sample["v_descale"],
                 output_scale=sample["output_scale"],
                 out_dtype=sample["output"].dtype,
+                causal=not args.non_causal,
             )
             if args.kv_format != "a16w16" or args.fp8_output:
                 atol, rtol = 1.5e-1, 1.5e-1
