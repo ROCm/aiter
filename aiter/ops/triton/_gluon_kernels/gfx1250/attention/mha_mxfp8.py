@@ -41,7 +41,7 @@ def tdm_load_k(
             write_idx * BLOCK_N // PRESHUFFLE_FACTOR,
             0,
         ],
-        buffer.index(write_idx % 2),
+        buffer.index(write_idx % buffer.shape[0]),
     )
     return desc
 
@@ -59,7 +59,7 @@ def tdm_load_k_scale(
             write_idx * BLOCK_N,
             0,
         ],
-        buffer.index(write_idx % 2),
+        buffer.index(write_idx % buffer.shape[0]),
     )
     return desc
 
@@ -79,7 +79,7 @@ def tdm_load_v(
             write_idx * (BLOCK_N // PRESHUFFLE_FACTOR),
             0,
         ],
-        buffer.index(write_idx % 2),
+        buffer.index(write_idx % buffer.shape[0]),
     )
     return desc
 
@@ -98,7 +98,7 @@ def tdm_load_v_scale(
             write_idx * BLOCK_N_MX,
             0,
         ],
-        buffer.index(write_idx % 2),
+        buffer.index(write_idx % buffer.shape[0]),
     )
     return desc
 
@@ -108,7 +108,7 @@ def local_load_k(
     buffer, read_idx, sub_idx: gl.constexpr, BLOCK_N, HEAD_DIM_POW2, layout
 ):
     k = (
-        buffer.index(read_idx % 2)
+        buffer.index(read_idx % buffer.shape[0])
         .reshape((BLOCK_N, HEAD_DIM_POW2))
         .slice(sub_idx * (BLOCK_N // 2), BLOCK_N // 2, dim=0)
         .permute((1, 0))
@@ -122,7 +122,7 @@ def local_load_k_scale(
     buffer, read_idx, sub_idx: gl.constexpr, BLOCK_N, HEAD_DIM_POW2_MX, layout
 ):
     k_scale = (
-        buffer.index(read_idx % 2)
+        buffer.index(read_idx % buffer.shape[0])
         .reshape((BLOCK_N, HEAD_DIM_POW2_MX))
         .slice(sub_idx * (BLOCK_N // 2), BLOCK_N // 2, dim=0)
         .load(layout=layout)
@@ -135,7 +135,7 @@ def local_load_v(
     buffer, read_idx, sub_idx: gl.constexpr, BLOCK_N, HEAD_DIM_POW2, layout
 ):
     v = (
-        buffer.index(read_idx % 2)
+        buffer.index(read_idx % buffer.shape[0])
         .slice(sub_idx * (HEAD_DIM_POW2 // 2), HEAD_DIM_POW2 // 2, dim=1)
         .load(layout=layout)
     )
@@ -147,7 +147,7 @@ def local_load_v_scale(
     buffer, read_idx, sub_idx: gl.constexpr, BLOCK_N_MX, HEAD_DIM_POW2, layout
 ):
     v_scale = (
-        buffer.index(read_idx % 2)
+        buffer.index(read_idx % buffer.shape[0])
         .reshape((BLOCK_N_MX, HEAD_DIM_POW2))
         .slice(sub_idx * (HEAD_DIM_POW2 // 2), HEAD_DIM_POW2 // 2, dim=1)
         .permute((1, 0))
