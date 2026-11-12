@@ -235,22 +235,24 @@ def mask_subtiles(
     LAYOUT,
     CAUSAL,
     MASK_END,
+    MASK_FIRST: gl.constexpr = True,
 ):
     if CAUSAL:
-        qk0 = apply_mask(
-            qk0,
-            0,
-            tile_m,
-            tile_n,
-            BLOCK_M,
-            BLOCK_N,
-            SEQLEN_K,
-            USE_CAUSAL_OFFSET,
-            CAUSAL_OFFSET,
-            LAYOUT,
-            CAUSAL,
-            MASK_END,
-        )
+        if MASK_FIRST:
+            qk0 = apply_mask(
+                qk0,
+                0,
+                tile_m,
+                tile_n,
+                BLOCK_M,
+                BLOCK_N,
+                SEQLEN_K,
+                USE_CAUSAL_OFFSET,
+                CAUSAL_OFFSET,
+                LAYOUT,
+                CAUSAL,
+                MASK_END,
+            )
         qk1 = apply_mask(
             qk1,
             1,
@@ -345,7 +347,10 @@ def _mha_fwd_subtiled(
     # Long runs use scheduling barriers: fewer registers than the warp pipeline.
     USE_WARP_PIPELINE: gl.constexpr = SHORT_SEQ
     # Free the full FP32 P tile before the second QK subtile allocates registers.
-    EARLY_P_PREP: gl.constexpr = not CAUSAL and not USE_WARP_PIPELINE
+    EARLY_P_PREP: gl.constexpr = not USE_WARP_PIPELINE and (
+        not CAUSAL or BLOCK_M > BLOCK_N
+    )
+    EARLY_CAUSAL_MASK: gl.constexpr = CAUSAL and EARLY_P_PREP
     pipeline_stage: gl.constexpr = _get_pipeline_stage(USE_WARP_PIPELINE)
     BLOCK_N_MX: gl.constexpr = BLOCK_N // 32
     HEAD_DIM_MX: gl.constexpr = HEAD_DIM // 32
@@ -791,6 +796,23 @@ def _mha_fwd_subtiled(
         )
         write_idx_v += 1
 
+        # Apply the first mask before the second QK subtile increases live state.
+        if EARLY_CAUSAL_MASK:
+            qk0 = apply_mask(
+                qk0,
+                0,
+                pid_m,
+                gl.maximum(num_n_iter, 3) - 2,
+                BLOCK_M,
+                BLOCK_N,
+                SEQLEN_K,
+                USE_CAUSAL_OFFSET,
+                CAUSAL_OFFSET,
+                WMMA_LAYOUT_QK,
+                CAUSAL,
+                SHORT_SEQ,
+            )
+
     gl.amd.gfx1250.tdm.async_wait(4)
     if not USE_WARP_PIPELINE:
         gl.amd.hint.sched_barrier()
@@ -813,6 +835,7 @@ def _mha_fwd_subtiled(
                 WMMA_LAYOUT_QK,
                 CAUSAL,
                 SHORT_SEQ,
+                MASK_FIRST=not EARLY_CAUSAL_MASK,
             )
 
         v0 = local_load_v(
@@ -910,6 +933,22 @@ def _mha_fwd_subtiled(
         acc0 = acc0 * alpha[:, None]
         acc1 = acc1 * alpha[:, None]
 
+        if EARLY_CAUSAL_MASK:
+            qk0 = apply_mask(
+                qk0,
+                0,
+                pid_m,
+                num_n_iter - 1,
+                BLOCK_M,
+                BLOCK_N,
+                SEQLEN_K,
+                USE_CAUSAL_OFFSET,
+                CAUSAL_OFFSET,
+                WMMA_LAYOUT_QK,
+                CAUSAL,
+                not EVEN_N or SHORT_SEQ,
+            )
+
     gl.amd.gfx1250.tdm.async_wait(2)
     if not USE_WARP_PIPELINE:
         gl.amd.hint.sched_barrier()
@@ -932,6 +971,7 @@ def _mha_fwd_subtiled(
                 WMMA_LAYOUT_QK,
                 CAUSAL,
                 not EVEN_N or SHORT_SEQ,
+                MASK_FIRST=not EARLY_CAUSAL_MASK,
             )
 
         v0 = local_load_v(

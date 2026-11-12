@@ -11,6 +11,14 @@
         "NUM_BUFFERS": 2,
         "num_warps": 4
     },
+    "causal_shapes": {
+        "B=32-HQ=8-HK=8-SQ=8192-SK=8192-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 2,
+            "num_warps": 4
+        }
+    },
     "causal": {
         "BLOCK_M": 128,
         "BLOCK_N": 128,

@@ -24,18 +24,21 @@ def mha_torch(q, k, v, sm_scale, causal):
     group_size = q.shape[1] // k.shape[1]
     k = k.repeat_interleave(group_size, dim=1)
     v = v.repeat_interleave(group_size, dim=1)
-    qk = q @ k.transpose(-2, -1)
-    qk = qk * sm_scale
-    if causal:
-        # bottom-right aligned: query i attends to keys j <= i + (SK - SQ)
-        sq, sk = q.shape[2], k.shape[2]
-        M = torch.tril(torch.ones((sq, sk), device=q.device), diagonal=sk - sq)
-        qk[:, :, M == 0] = float("-inf")
-    p = torch.exp(qk - qk.amax(-1, keepdim=True))
-    l = p.sum(-1, keepdim=True)
-    p_q = p.to(torch.float8_e4m3fn).to(torch.float32)
-    o = (p_q @ v) / l
-    return o
+    # Bound the reference workspace. Each query still attends to all keys.
+    sq, sk = q.shape[2], k.shape[2]
+    keys = torch.arange(sk, device=q.device)
+    outputs = []
+    for start in range(0, sq, 128):
+        end = min(start + 128, sq)
+        qk = (q[:, :, start:end] @ k.transpose(-2, -1)) * sm_scale
+        if causal:
+            rows = torch.arange(start, end, device=q.device)
+            qk.masked_fill_(keys[None, :] > rows[:, None] + sk - sq, float("-inf"))
+        p = torch.exp(qk - qk.amax(-1, keepdim=True))
+        l = p.sum(-1, keepdim=True)
+        p_q = p.to(torch.float8_e4m3fn).to(torch.float32)
+        outputs.append((p_q @ v) / l)
+    return torch.cat(outputs, dim=2)
 
 
 # ---------------
@@ -139,3 +142,27 @@ def test_mha_mxfp8(b, hq, hk, sq, sk, d, causal, device="cuda"):
     o_tri = o_tri.float()
 
     torch.testing.assert_close(o_tri, o_ref, atol=0.02, rtol=0.02)
+
+
+def test_mha_mxfp8_batched_causal():
+    if get_arch() != "gfx1250":
+        pytest.skip("Only supported on gfx1250")
+    torch.manual_seed(0)
+    shape = (32, 8, 8192, 128)
+    q_ref, q, qs = init_qkv(shape, -1)
+    k_ref, k, ks = init_qkv(shape, -1)
+    v_ref, v, vs = init_qkv(shape, -2)
+    out = mha_fwd(q, k, v, qs, ks, vs, causal=True)
+    assert torch.isfinite(out).all()
+
+    # Check both sides of every query tile boundary, including the final drain.
+    starts = torch.arange(0, shape[2], 128, device="cuda")
+    rows = torch.cat((starts, starts + 127)).sort().values
+    scores = q_ref.index_select(2, rows) @ k_ref.transpose(-2, -1)
+    scores *= shape[3] ** -0.5
+    keys = torch.arange(shape[2], device="cuda")
+    scores.masked_fill_(keys[None, :] > rows[:, None], float("-inf"))
+    ref = torch.softmax(scores, dim=-1) @ v_ref
+    torch.testing.assert_close(
+        out.index_select(2, rows).float(), ref, atol=0.02, rtol=0.02
+    )

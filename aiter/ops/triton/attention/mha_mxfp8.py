@@ -11,11 +11,28 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
-def get_mha_fwd_config(seqlen_q, seqlen_k, causal) -> dict:
+def get_mha_fwd_config(
+    seqlen_q,
+    seqlen_k,
+    causal,
+    *,
+    batch=None,
+    num_q_heads=None,
+    num_k_heads=None,
+    head_dim=None,
+) -> dict:
+    """Select an exact causal shape config, or the shared mode config."""
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
     if causal:
         key = "causal_unequal_seqs" if seqlen_q < seqlen_k else "causal"
+        shape_key = (
+            f"B={batch}-HQ={num_q_heads}-HK={num_k_heads}"
+            f"-SQ={seqlen_q}-SK={seqlen_k}-D={head_dim}"
+        )
+        tuned = configs.get("causal_shapes", {}).get(shape_key)
+        if tuned is not None:
+            return dict(tuned)
     else:
         key = "default"
     return dict(configs[key])
@@ -105,7 +122,15 @@ def mha_fwd(
         not causal or seqlen_k >= seqlen_q
     ), f"causal requires seqlen_k ({seqlen_k}) >= seqlen_q ({seqlen_q})"
 
-    config = get_mha_fwd_config(seqlen_q, seqlen_k, causal)
+    config = get_mha_fwd_config(
+        seqlen_q,
+        seqlen_k,
+        causal,
+        batch=batch,
+        num_q_heads=num_q_heads,
+        num_k_heads=num_k_heads,
+        head_dim=head_dim,
+    )
     BLOCK_M = config["BLOCK_M"]
     BLOCK_N = config["BLOCK_N"]
     NUM_BUFFERS = config["NUM_BUFFERS"]
