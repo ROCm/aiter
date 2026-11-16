@@ -56,6 +56,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
     mapfile -t ALL_FILES < <(
         {
             find "$TEST_DIR" -maxdepth 1 -name 'test_*.py' -type f
+            find "$TEST_DIR/catalog" -name 'test_*.py' -type f
             printf '%s\n' \
                 "$TEST_DIR/tuning_tests/test_block_race.py" \
                 "$TEST_DIR/tuning_tests/test_csv_validation.py" \
