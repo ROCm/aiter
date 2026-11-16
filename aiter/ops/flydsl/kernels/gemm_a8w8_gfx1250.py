@@ -58,7 +58,6 @@ def check_pipelined_k_loop(
     preload: bool,
     use_cluster: bool,
     split_k: int,
-    tile_k: int,
     k_pipe: int = 0,
     b_nt: bool = False,
     fuse_act_mul: bool = False,
@@ -70,19 +69,19 @@ def check_pipelined_k_loop(
 
     0 keeps the single-fence K loop. 1 (a kernelName ending in ``_pl``) takes
     the software-pipelined K loop, which needs mxfp8_32, no scale preload, no
-    cluster, split_k 1 and tile_k >= 256 (two 128-deep k-steps per K-tile),
-    with neither ``k_pipe`` (``_pd``), ``b_nt`` (``_bnt``), the fused SwiGLU
-    epilogue (``fuse_act_mul``), the gate/up pair epilogue (``gate_up``), a
-    ``c_cache_modifier`` nor an inlined tile task (``inline_task``); the rule
-    is gemm_a8w8_pipelined_valid. The runners already require K-tiles >=
-    num_buffers. Anything else raises.
+    cluster and split_k 1, with neither ``k_pipe`` (``_pd``), ``b_nt``
+    (``_bnt``), the fused SwiGLU epilogue (``fuse_act_mul``), the gate/up pair
+    epilogue (``gate_up``), a ``c_cache_modifier`` nor an inlined tile task
+    (``inline_task``); the rule is gemm_a8w8_pipelined_valid. The runners
+    already require K-tiles >= num_buffers. Any tile_k works: at tile_k == 128
+    (one k-step per K-tile) the next tile's first fragments are read during the
+    second half of this tile's WMMAs. Anything else raises.
     """
     if pipelined not in (0, 1):
         raise ValueError(
             f"[FlyDSL gfx1250] pipelined must be 0 or 1, got {pipelined!r}"
         )
     if pipelined and not gemm_a8w8_pipelined_valid(
-        tile_k,
         use_cluster,
         k_pipe,
         b_nt,
@@ -96,11 +95,10 @@ def check_pipelined_k_loop(
     ):
         raise ValueError(
             "[FlyDSL gfx1250] the pipelined K loop needs mxfp8_32, no scale "
-            "preload, no cluster, split_k 1 and tile_k >= 256, without _pd, "
-            "_bnt, the fused SwiGLU epilogue, gate_up, a c_cache_modifier or "
-            f"an inlined task; got mx32={mx32}, "
-            f"preload={preload}, cluster={use_cluster}, split_k={split_k}, "
-            f"tile_k={tile_k}, k_pipe={k_pipe}, b_nt={b_nt}, "
+            "preload, no cluster and split_k 1, without _pd, _bnt, the fused "
+            "SwiGLU epilogue, gate_up, a c_cache_modifier or an inlined task; "
+            f"got mx32={mx32}, preload={preload}, cluster={use_cluster}, "
+            f"split_k={split_k}, k_pipe={k_pipe}, b_nt={b_nt}, "
             f"fuse_act_mul={fuse_act_mul}, gate_up={gate_up}, "
             f"c_cache_modifier={c_cache_modifier}, inline_task={inline_task}"
         )
@@ -261,7 +259,6 @@ def build_gemm_a8w8_task(
         preload=preload,
         use_cluster=use_cluster,
         split_k=split_k,
-        tile_k=tile_k,
         k_pipe=k_pipe,
         b_nt=b_nt,
         fuse_act_mul=fuse_act_mul,

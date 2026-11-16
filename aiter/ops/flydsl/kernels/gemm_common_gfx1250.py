@@ -589,7 +589,6 @@ def gemm_a8w8_k_pipe_valid(
 
 
 def gemm_a8w8_pipelined_valid(
-    tile_k: int,
     use_cluster: bool,
     k_pipe: int = 0,
     b_nt: bool = False,
@@ -605,21 +604,20 @@ def gemm_a8w8_pipelined_valid(
     """Whether ``launch_gemm_a8w8`` can take its software-pipelined K loop
     (kernelName suffix ``_pl``).
 
-    The loop needs mxfp8_32, no scale preload, no cluster, split_k 1 and
-    tile_k >= 256 (two 128-deep k-steps per K-tile). It is a K-step schedule
-    of its own, so it does not combine with K-substep pipelining (``_pd``),
-    and it has not been run with non-temporal B loads (``_bnt``), with the
-    fused SwiGLU epilogue (``fuse_act_mul``), with the gate/up pair epilogue
-    (``gate_up``, which carries ``swiglu_limit`` and ``swiglu_oai``), with an
-    output cache policy (``c_cache_modifier``) or as a task inlined in another
-    kernel (``inline_task``).
+    The loop needs mxfp8_32, no scale preload, no cluster and split_k 1; any
+    tile_k works. It is a K-step schedule of its own, so it does not combine
+    with K-substep pipelining (``_pd``), and it has not been run with
+    non-temporal B loads (``_bnt``), with the fused SwiGLU epilogue
+    (``fuse_act_mul``), with the gate/up pair epilogue (``gate_up``, which
+    carries ``swiglu_limit`` and ``swiglu_oai``), with an output cache policy
+    (``c_cache_modifier``) or as a task inlined in another kernel
+    (``inline_task``).
     """
     return bool(
         mx32
         and not preload
         and not use_cluster
         and split_k == 1
-        and tile_k >= 256
         and not k_pipe
         and not b_nt
         and not fuse_act_mul
