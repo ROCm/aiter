@@ -262,8 +262,7 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                     "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw0_nw2_nb4_sk1_cm1_cn4_pd2",
                     "non-positive",
                 ),
-                # The pipelined K loop (_pl) takes no _pd, _bnt or cluster and
-                # needs tile_k >= 256.
+                # The pipelined K loop (_pl) takes no _pd, _bnt or cluster.
                 (
                     "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1_pd2_pl",
                     "pipelined K loop",
@@ -274,10 +273,6 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                 ),
                 (
                     "flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb2_sk1_cm1_cn2_pl",
-                    "pipelined K loop",
-                ),
-                (
-                    "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk1_cm1_cn1_pl",
                     "pipelined K loop",
                 ),
                 (
@@ -300,6 +295,12 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         self.assertTrue(
             fused_quant_kernel_ok(
                 "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd4"
+            )
+        )
+        # _pl runs at tile_k = 128 too (one k-step per K-tile).
+        self.assertTrue(
+            fused_quant_kernel_ok(
+                "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk1_cm1_cn1_pl"
             )
         )
         for bad_compute in (

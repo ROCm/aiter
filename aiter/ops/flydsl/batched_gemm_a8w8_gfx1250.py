@@ -168,7 +168,6 @@ def _parse_bmm_mx32_kernel_name_cached(
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
         )
     if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
-        cfg["tile_k"],
         cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
         cfg["k_pipe"],
         cfg["b_nt"],
@@ -177,7 +176,7 @@ def _parse_bmm_mx32_kernel_name_cached(
             cfg,
             (
                 "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
-                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
+                f"no cluster and neither _pd nor _bnt, got {name!r}"
             ),
         )
     return cfg, None
