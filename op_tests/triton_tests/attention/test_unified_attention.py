@@ -1040,6 +1040,66 @@ def test_triton_unified_attn_sw_split_no_sinks(seq_lens, num_heads, block_size):
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
+# Long-window GQA shapes with 16-token pages: head 64 GQA 8 with a 2047-key window,
+# head 256 GQA 2 with a 1024-key window and head 512 GQA 8, as prefill chunks
+# (2D) and as decode batches (2D with a window, 3D split-KV without).
+@pytest.mark.parametrize(
+    "seq_lens, num_heads, head_size, sliding_window",
+    [
+        ([(2048, 6144), (1, 4096), (1, 3000)], (16, 2), 64, None),
+        ([(512, 4096), (1, 4096), (1, 3000)], (16, 2), 64, None),
+        ([(512, 4096), (300, 2500)], (16, 2), 64, 2047),
+        ([(1, 4096)] * 8, (16, 2), 64, None),
+        ([(1, 4096)] * 8, (16, 2), 64, 2047),
+        ([(512, 4096)], (16, 2), 512, None),
+        ([(1, 4096)] * 4, (16, 2), 512, None),
+        ([(512, 4096), (300, 2500)], (16, 8), 256, 1024),
+        ([(1, 4096)] * 8, (16, 8), 256, 1024),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_long_window_gqa(
+    seq_lens, num_heads, head_size, sliding_window
+):
+    block_size = 16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    q, k, v, _, _, _, out, cu_q, kv_lens_t, max_q, max_k, scale, window, table = (
+        generate_data(
+            seq_lens,
+            num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+            block_size=block_size,
+            head_size=head_size,
+            num_heads=num_heads,
+            sliding_window=sliding_window,
+        )[:14]
+    )
+    ref = ref_paged_attn(
+        q, k, v, query_lens, kv_lens, table, scale, torch.bfloat16, sliding_window
+    ).float()
+
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [

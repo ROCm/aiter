@@ -205,6 +205,11 @@ loaders, the JSON format and the steps to add a config. To tune a GEMM, use
 the scripts in [`utils/_triton/tuning/`](utils/_triton/tuning/README.md).
 They write the tuned files into `configs/`.
 
+Set `AITER_UNIFIED_ATTENTION_PROFILE=gemma4_muse` before process start to use
+`GEMMA4_MUSE.json` for gfx942 Triton unified attention. Empty selection keeps
+`DEFAULT.json`. Other architectures and backends keep `DEFAULT.json`.
+Restart the process when the selection changes, because lookups are cached.
+
 ### Config-aware kernel names in traces
 
 `make_kernel_repr` puts the config values in the kernel name. Then each trace
