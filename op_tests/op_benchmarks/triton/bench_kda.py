@@ -15,6 +15,10 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.attention.test_kda_one_token import (
+    make_one_token_inputs,
+    run_one_token,
+)
 
 try:
     from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd as fla_kda
@@ -33,6 +37,8 @@ BACKENDS = {
     "gating_spec": "kda_gating spec verify",
     "recurrent_same": "fused_recurrent_kda same",
     "recurrent_spec": "fused_recurrent_kda spec verify",
+    "one_token": "one-token",
+    "generic": "packed",
 }
 # kda_gating_decode on gfx1250 in Kimi-K3's layouts, for each H, and
 # fused_recurrent_kda on the same inputs where it has one slot table. Only the
@@ -45,6 +51,9 @@ CASE_BACKENDS = (
     "recurrent_same",
     "recurrent_spec",
 )
+# gfx1250 decode with one token per sequence. These columns need H=12, T=1,
+# BF16 activations and an FP32 V-first state; the default gluon sweep does not.
+ONE_TOKEN_BACKENDS = ("one_token", "generic")
 
 K3_HEAD_DIM = 128
 K3_NUM_HEADS = [24, 12]  # 96 heads sharded tp4 / tp8
@@ -260,6 +269,25 @@ def gating_bytes(case):
     return tokens * (5 * h * d + h) * act + (sequences + tokens) * h * d * d * state
 
 
+def run_one_token_case(inputs, provider):
+    if provider == "generic":
+        return run_one_token(inputs, config={"use_one_token_decode": False})
+    return run_one_token(inputs)
+
+
+def one_token_bytes(inputs):
+    """q, k, v, g, beta, one state read, one state write, and the output."""
+    tokens, h, d = inputs["q"].shape[1:]
+    act = inputs["q"].element_size()
+    state = inputs["initial_state"].element_size()
+    return (
+        tokens * (4 * h * d) * act
+        + tokens * h * inputs["beta"].element_size()
+        + 2 * tokens * h * d * d * state
+        + tokens * h * d * inputs["out"].element_size()
+    )
+
+
 def _time(fn, args):
     """One measurement in ms; cudagraph keeps host launch cost out of the span."""
     if args.timing == "cudagraph":
@@ -383,6 +411,15 @@ def benchmark(args):
             else:
                 run = run_gating_case
             return _record_case(H, B, T, provider, make, run, gating_bytes)
+        if provider in ONE_TOKEN_BACKENDS:
+
+            def make():
+                return make_one_token_inputs(B, padded=args.padded)
+
+            def run(case):
+                run_one_token_case(case, provider)
+
+            return _record_case(H, B, T, provider, make, run, one_token_bytes)
 
         inputs = make_inputs(
             B,
@@ -595,6 +632,12 @@ def parse_args():
         "conv1d parameter instead of [3, W, H*D]",
     )
     parser.add_argument(
+        "--padded",
+        action="store_true",
+        default=False,
+        help="one-token backends: pad beta's token stride and the state row",
+    )
+    parser.add_argument(
         "--backends",
         type=str,
         nargs="+",
@@ -612,8 +655,8 @@ def parse_args():
         "reporting the ~41 us/call wrapper cost) -- but no L2 flush between "
         "iterations. rotating: a CUDA graph where each call takes the next input "
         "set of a pool larger than the caches (RotatingBufferBench), so each "
-        "call reads a cold state, as in a decode step; gating and recurrent "
-        "backends only. "
+        "call reads a cold state, as in a decode step; gating, recurrent and "
+        "one-token backends only. "
         "do_bench: per-iteration event pairs with a 256 MB flush",
     )
     parser.add_argument(
@@ -658,8 +701,9 @@ def parse_args():
     return parser.parse_args()
 
 
-def _check_case_shapes(args):
-    """The case backends build Kimi-K3's head size, dtypes and state layout."""
+def _k3_shape_problems(args):
+    """Kimi-K3's head size, dtypes and state layout, which the case and
+    one-token backends build."""
     problems = []
     if arch_info.get_arch() not in ("gfx1250", "gfx1250-strict"):
         problems.append(f"gfx1250 (got {arch_info.get_arch()})")
@@ -669,15 +713,40 @@ def _check_case_shapes(args):
         problems.append("--dtype bf16 --state_dtype fp32")
     if not args.gate or args.fused or args.num_accepted or args.state_k_first:
         problems.append("gate on, and no --fused, --num_accepted, or --state_k_first")
+    return problems
+
+
+def _check_case_shapes(args):
+    """The case backends build Kimi-K3's head size, dtypes and state layout."""
+    problems = _k3_shape_problems(args)
     if problems:
         sys.exit("gating and recurrent backends need " + "; ".join(problems))
+
+
+def _check_one_token_shapes(args):
+    """The one-token kernel only launches for this decode shape."""
+    problems = _k3_shape_problems(args)
+    if args.num_heads != [12]:
+        problems.append("--num_heads 12")
+    if args.seq_lens != [1]:
+        problems.append("--seq_lens 1")
+    if problems:
+        sys.exit("one-token backends need " + "; ".join(problems))
 
 
 def run_bench(args):
     if any(b in CASE_BACKENDS for b in args.backends):
         _check_case_shapes(args)
-    if args.timing == "rotating" and any(b not in CASE_BACKENDS for b in args.backends):
-        sys.exit("--timing rotating supports the gating and recurrent backends only")
+    if any(b in ONE_TOKEN_BACKENDS for b in args.backends):
+        _check_one_token_shapes(args)
+    rotating_backends = CASE_BACKENDS + ONE_TOKEN_BACKENDS
+    if args.timing == "rotating" and any(
+        b not in rotating_backends for b in args.backends
+    ):
+        sys.exit(
+            "--timing rotating supports the gating, recurrent and one-token "
+            "backends only"
+        )
     if arch_info.get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         sys.exit(f"KDA gluon decode needs gfx950/gfx1250, got {arch_info.get_arch()}")
     if args.gluon_configs is None:
