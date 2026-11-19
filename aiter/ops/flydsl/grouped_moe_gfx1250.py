@@ -527,6 +527,35 @@ def _gather_a_ok(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
     return gather_a_supported(tile_m, m_warp, n_warp, scale_prologue)
 
 
+_WARNED_GATHER_TILE_M = False
+
+
+def _gather_tile_is_align(tile_m, align_m) -> bool:
+    """Whether MoE1 can gather A at this tile height: only when it is the
+    experts' row alignment (max(tile_m, tile_m2)).
+
+    psum holds each expert's unpadded end, so a gemm1 tile shorter than the
+    alignment can start inside an expert's tile padding; the bisect then maps
+    it to the next expert and counts the padding rows as valid. Their
+    row_to_token entries are never written in gather mode (the route/quant
+    writes route rows only), so the gather would read token rows at arbitrary
+    16-bit indices, up to 64 MB past the token-major payload: a GPU page fault
+    (2026-11-19: gemm1 64x256 under a 128-row alignment at 2048 rows; MES hung).
+    At tile_m == alignment every tile starts on a route row."""
+    global _WARNED_GATHER_TILE_M
+    if int(tile_m) == int(align_m):
+        return True
+    if not _WARNED_GATHER_TILE_M:
+        _WARNED_GATHER_TILE_M = True
+        logger.warning(
+            "MoE A gather off: gemm1 tile_m %d is not the experts' row alignment %d "
+            "(max of the stage tiles); the gather needs them equal",
+            int(tile_m),
+            int(align_m),
+        )
+    return False
+
+
 def _tdm_align_up(x: int, a: int) -> int:
     return ((int(x) + a - 1) // a) * a
 
@@ -903,6 +932,7 @@ def _grouped_a8w4_tdm_moe(
                     and moe_gather is not False
                     and int(token_num) < 0xFFFF
                     and _gather_a_ok(tile_m, m_warp, n_warp, gather_scale_prologue)
+                    and _gather_tile_is_align(tile_m, _align_m)
                 )
                 _prepared_a1 = fused_topk_route_quant_prefill(
                     _deferred.gating_output,

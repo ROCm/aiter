@@ -69,14 +69,16 @@ HBM_TBS = 17.0  # the trace analysis' peak (debug1029/ab/prefill_*.txt)
 # The tile AITER_MOE_GATHER_CFG runs today (from 4096 rows).
 CUR_CFG = "128,256,256,2,4,3"
 # Gather tiles per bucket, beside the CSV tile. tile_k >= 256 (128 B / 256 B
-# MXFP4 rows), ~100-200 KiB in flight a CTA; tile_m kept at or under the CSV
-# tile's where possible (a taller gemm1 tile raises every expert's row
-# alignment, which pads gemm2 too). 2-wave tiles need the scale prologue (,3).
-# The tile shapes the 11-19 gather commit ran come first in each bucket, the
-# owner plans it did not run (1x8 / 2-wave + scale prologue) last.
+# MXFP4 rows), ~100-200 KiB in flight a CTA. tile_m must be the experts' row
+# alignment (max of gemm1's tile_m and the CSV's tile_m2): a shorter gemm1
+# tile can start in an expert's padding, whose row_to_token entries are never
+# written, and gather from arbitrary token rows -- the 2026-11-19 GPU page
+# fault (64x256 under a 128-row alignment at 2048 rows). A taller one raises
+# the alignment, which pads gemm2 too. 2-wave tiles need the scale prologue
+# (,3). The tile shapes the 11-19 gather commit ran come first in each bucket,
+# the owner plans it did not run (1x8 / 2-wave + scale prologue) last.
 CANDIDATES = {
     512: (
-        "16,256,256,1,4,3",
         "64,256,256,1,4,3",
         "32,256,256,1,8,3",
         "32,256,512,1,8,2",
@@ -89,36 +91,21 @@ CANDIDATES = {
         "64,256,256,2,4,3",
         "64,512,256,2,4,2",
         CUR_CFG,
-        "32,256,256,1,8,3",
     ),
     1536: (
         CUR_CFG,
         "128,256,512,2,4,2",
         "128,512,256,2,4,2",
         "128,256,256,2,2,3",
-        "64,256,256,1,4,3",
-        "64,256,256,2,4,3",
     ),
     2048: (
         CUR_CFG,
         "128,256,512,2,4,2",
         "128,512,256,2,4,2",
         "128,256,256,2,2,3",
-        "64,256,256,1,4,3",
-        "64,256,256,2,4,3",
     ),
-    3072: (
-        CUR_CFG,
-        "128,256,512,2,4,2",
-        "128,512,256,2,4,2",
-        "64,256,256,2,4,3",
-    ),
-    4096: (
-        CUR_CFG,
-        "128,256,512,2,4,2",
-        "128,512,256,2,4,2",
-        "64,256,256,2,4,3",
-    ),
+    3072: (CUR_CFG, "128,256,512,2,4,2", "128,512,256,2,4,2"),
+    4096: (CUR_CFG, "128,256,512,2,4,2", "128,512,256,2,4,2"),
     6144: (CUR_CFG, "128,256,512,2,4,2", "128,512,256,2,4,2"),
     8192: (CUR_CFG, "128,256,512,2,4,2", "128,512,256,2,4,2"),
 }
@@ -499,7 +486,13 @@ def main():
             # The skewed case re-checks today's tile and the balanced winner.
             tiles = [t for t in tiles if t == CUR_CFG] + ([best_tile] if best_tile else [])
         seen = set()
+        tm2 = int(row["tile_m2"] or row["tile_m"]) if row is not None else None
         for t in tiles:
+            if tm2 is not None and int(t.split(",")[0]) < tm2:
+                # Refused here too, whatever the tree's dispatch does: the
+                # gather under a taller alignment faults (see CANDIDATES).
+                log(f"  skip gather:{t}: tile_m under the CSV tile_m2 {tm2}")
+                continue
             if t not in seen:
                 seen.add(t)
                 vs.append((f"gather:{t}", gather_env(t)))
