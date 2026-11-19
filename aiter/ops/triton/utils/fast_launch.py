@@ -279,21 +279,27 @@ class _FastLaunch:
                 )
             else:
                 g = grid
-            run(
-                g[0],
-                g[1] if len(g) > 1 else 1,
-                g[2] if len(g) > 2 else 1,
-                # Not hoisted: capture redirects work onto its own stream, so
-                # the answer changes under torch.cuda.graph.
-                self._get_stream(device),
-                function,
-                metadata,
-                None,
-                None,
-                None,
-                *args,
-                *[kwargs[n] if n in kwargs else frozen[n] for n in rest],
-            )
+            try:
+                run(
+                    g[0],
+                    g[1] if len(g) > 1 else 1,
+                    g[2] if len(g) > 2 else 1,
+                    # Not hoisted: capture redirects work onto its own stream,
+                    # so the answer changes under torch.cuda.graph.
+                    self._get_stream(device),
+                    function,
+                    metadata,
+                    None,
+                    None,
+                    None,
+                    *args,
+                    *[kwargs[n] if n in kwargs else frozen[n] for n in rest],
+                )
+            except TypeError:
+                # The argument list of CompiledKernel.run is Triton's launcher
+                # ABI. A TypeError means that it changed and nothing launched.
+                self._disabled = True
+                return self._kernel[grid](*args, **kwargs)
             return compiled
 
         return launch
