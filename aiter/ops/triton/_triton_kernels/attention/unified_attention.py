@@ -1267,6 +1267,52 @@ def attention_output_gate_rows(
 
 
 @triton.jit
+def attention_output_gate_mx32(
+    q_ptr,  # [num_rows, WIDTH] e4m3
+    s_ptr,  # flat uint8 e8m0 scales: n32k4 (N32K4) or row-major [num_rows, WIDTH / 32]
+    x_ptr,  # [num_rows, WIDTH] bf16 (row stride x_stride_0)
+    gate_ptr,  # [num_rows, WIDTH] (row stride gate_stride_0), or None
+    num_rows,
+    x_stride_0: tl.int64,
+    gate_stride_0: tl.int64,
+    WIDTH: tl.constexpr,
+    COLS: tl.constexpr,
+    N32K4: tl.constexpr,
+):
+    """The MX32 epilogue of the split reduce for attention that ends without it:
+    x * sigmoid(gate) rounded as the unfused ops (the sigmoid to the gate dtype, the
+    product to x's), then the 1x32 MXFP8 quant of those bf16 values. Programs on the
+    n32k4 pad rows (num_rows and up) write the scale byte 0x7F."""
+    row = tl.program_id(0).to(tl.int64)
+    KG: tl.constexpr = WIDTH // 32
+    g = tl.program_id(1) * (COLS // 32) + tl.arange(0, COLS // 32)
+    if N32K4:
+        s_offs = (row // 32) * (KG * 32) + (g // 4) * 128 + (row % 32) * 4 + g % 4
+    else:
+        s_offs = row * KG + g
+    if row < num_rows:
+        cols = g[:, None] * 32 + tl.arange(0, 32)[None, :]
+        x = tl.load(x_ptr + row * x_stride_0 + cols).to(tl.float32)
+        if gate_ptr is not None:
+            gate = tl.load(gate_ptr + row * gate_stride_0 + cols)
+            gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
+            x = (x * gate).to(x_ptr.dtype.element_ty).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=1)
+        amax = tl.minimum(tl.maximum(amax, 1e-10), 448.0 * 6.646139978924579e35)
+        u = (amax * (1.0 / 448.0)).to(tl.uint32, bitcast=True)
+        e = ((u >> 23) & 0xFF).to(tl.int32)
+        e = e + (((u & 0x7FFFFF) != 0) & (e < 0xFF)).to(tl.int32)
+        inv = ((254 - tl.minimum(e, 253)).to(tl.uint32) << 23).to(
+            tl.float32, bitcast=True
+        )
+        v = tl.minimum(tl.maximum(x * inv[:, None], -448.0), 448.0)
+        tl.store(q_ptr + row * WIDTH + cols, v.to(q_ptr.dtype.element_ty))
+        tl.store(s_ptr + s_offs, e.to(tl.uint8))
+    else:
+        tl.store(s_ptr + s_offs, tl.full([COLS // 32], 0x7F, dtype=tl.uint8))
+
+
+@triton.jit
 def _floor_div_pos(a, b: tl.constexpr):
     """`a // b` rounded toward minus infinity (torch's integer `//`) for b > 0.
 

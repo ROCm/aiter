@@ -13,6 +13,12 @@ small NUM_SEGMENTS (else the wrapper falls back to Triton).
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.common.utils import (
+    e4m3_bits,
+    mx32_e4m3_groups,
+    mx32_scale_offsets,
+)
+
 
 @gluon.jit
 def reduce_segments_gluon(
@@ -287,6 +293,13 @@ def reduce_segments_split_oneshot_gluon(
     IS_FP8_OUT: gl.constexpr,
     FP8_MIN: gl.constexpr,
     FP8_MAX: gl.constexpr,
+    # MX32: the (gated) bf16 output as 1x32 MXFP8 (the o_proj input), not output_ptr
+    mx_q_ptr=None,  # [num_rows, H * D] e4m3 codes (uint8 with MX32_SOFT_CVT)
+    mx_s_ptr=None,  # flat uint8 e8m0 scales: n32k4 (N32K4), else row-major
+    num_rows=0,  # rows of mx_q; programs past them (n32k4 pad rows) write 0x7F
+    MX32: gl.constexpr = False,
+    N32K4: gl.constexpr = False,
+    MX32_SOFT_CVT: gl.constexpr = False,  # the e4m3 codes by integer math (e4m3_bits)
 ):
     """reduce_segments_split_gluon with its loads in one round trip instead of a chain.
 
@@ -299,9 +312,26 @@ def reduce_segments_split_oneshot_gluon(
     waits for the context length, then for the statistics, then for one L2 round trip
     a step (a step's maxima, one step of partials ahead), then for the gate. A context
     of more than CHUNK live segments takes one more round trip a CHUNK.
+
+    MX32: the output is the GEMM input of the next projection (Qwen3-Next / Qwen3.5
+    o_proj): the bf16 result (gated as above) quantized to 1x32 MXFP8, the codes into
+    mx_q_ptr and the e8m0 bytes into mx_s_ptr, bitwise the bf16 output followed by
+    the standalone 1x32 quant. output_ptr is not written. The grid then has a program
+    for each n32k4 pad row as well, which writes its scale bytes as 0x7F (e8m0 1.0).
     """
     pid_r = gl.program_id(0)
     head = gl.program_id(1)
+    G: gl.constexpr = D // 32  # 1x32 groups of a head
+    if MX32:
+        gl.static_assert(D % 32 == 0, "whole 32-column groups a head")
+        if pid_r >= num_rows:
+            PAD: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+            g_pad = head * G + gl.arange(0, G, layout=PAD)
+            gl.store(
+                mx_s_ptr + mx32_scale_offsets(pid_r, g_pad, H * G, N32K4),
+                gl.full([G], 0x7F, gl.uint8, layout=PAD),
+            )
+            return
     if rows_ptr is not None:
         token = gl.load(rows_ptr + pid_r).to(gl.int32)
     else:
@@ -437,10 +467,35 @@ def reduce_segments_split_oneshot_gluon(
     result = acc.to(out_ty)
     if gate_ptr is not None:
         result = (result.to(gl.float32) * gate).to(out_ty)
-    gl.store(
-        output_ptr
-        + pid_r.to(gl.int64) * output_stride_0
-        + head * output_stride_1
-        + offs_d,
-        result,
-    )
+    if MX32:
+        # [D] -> [G, 32]: the same registers (a lane holds VEC contiguous columns, a
+        # group spans 32 // VEC lanes of one warp), so the reshape moves no data
+        MXL: gl.constexpr = gl.BlockedLayout(
+            [1, VEC], [VEC, 32 // VEC], [NUM_WARPS, 1], [1, 0]
+        )
+        y = gl.convert_layout(gl.reshape(result.to(gl.float32), [G, 32]), MXL)
+        q8, expo = mx32_e4m3_groups(y)
+        offs_g = gl.arange(0, G, layout=gl.SliceLayout(1, MXL))
+        offs_c = gl.arange(0, 32, layout=gl.SliceLayout(0, MXL))
+        q_offs = (
+            pid_r.to(gl.int64) * (H * D)
+            + head * D
+            + offs_g[:, None] * 32
+            + offs_c[None, :]
+        )
+        if MX32_SOFT_CVT:
+            gl.store(mx_q_ptr + q_offs, e4m3_bits(q8))
+        else:
+            gl.store(mx_q_ptr + q_offs, q8.to(mx_q_ptr.dtype.element_ty))
+        gl.store(
+            mx_s_ptr + mx32_scale_offsets(pid_r, head * G + offs_g, H * G, N32K4),
+            expo.to(gl.uint8),
+        )
+    else:
+        gl.store(
+            output_ptr
+            + pid_r.to(gl.int64) * output_stride_0
+            + head * output_stride_1
+            + offs_d,
+            result,
+        )

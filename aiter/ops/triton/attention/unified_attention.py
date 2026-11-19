@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.attention.unified_attention import (
+    attention_output_gate_mx32,
     attention_output_gate_rows,
     gfx12_token_split_tiles,
     kernel_unified_attention_2d,
@@ -253,6 +254,19 @@ def gfx12_split_reduce_oneshot_config(
         spec = chunk // 2 if expect >= chunk // 2 else 0
     warps = 4 if chunk >= 64 and head_size_v % 128 == 0 else 2
     return chunk, spec, warps
+# unified_attention(output_mx32=...): the one-shot reduce's (CHUNK, SPEC, num_warps)
+# when it writes the 1x32 MXFP8 output (default: the one-shot config above), and
+# whether its e4m3 codes come from integer math instead of the fp8 conversion.
+_GFX12_SPLIT_REDUCE_MX32_CONFIG = tuple(
+    int(x)
+    for x in os.environ.get(
+        "AITER_GFX12_SPLIT_REDUCE_MX32_CONFIG",
+        ",".join(map(str, _GFX12_SPLIT_REDUCE_ONESHOT_CONFIG)),
+    ).split(",")
+)
+_GFX12_SPLIT_REDUCE_MX32_SOFT_CVT = (
+    os.environ.get("AITER_GFX12_SPLIT_REDUCE_MX32_SOFT_CVT", "0") == "1"
+)
 
 
 def gfx12_token_split_constants(v_cache_dtype=None):
@@ -766,6 +780,14 @@ def unified_attention(
     # with the split reduce: reduce_segments_split_oneshot_gluon (bitwise the same
     # output, its loads in one round trip); None follows AITER_GFX12_SPLIT_REDUCE_ONESHOT.
     split_reduce_oneshot: bool | None = None,
+    # (q, s): the output (gated by output_gate) as 1x32 MXFP8, the input of the next
+    # projection's 1x32 GEMM, written into q (float8_e4m3fn [num_tokens, num_query_heads
+    # * head_size_v]) and s (flat uint8 e8m0 scales of pad32(num_tokens) * width / 32
+    # bytes: n32k4 for 32 rows and up, n32k4 pad rows 0x7F; row-major below), bitwise
+    # the bf16 output followed by the standalone 1x32 quant. The gfx1250 one-shot
+    # split reduce writes it directly; every other path writes `out` and then runs one
+    # gate + quant launch. `out` then holds no defined values.
+    output_mx32: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     assert causal, "Only causal attention is supported"
 
@@ -792,6 +814,12 @@ def unified_attention(
     if sinks is not None:
         assert sinks.shape[0] == num_query_heads, "Sinks must be num_query_heads size"
 
+    mx32_gate = None
+    if output_mx32 is not None:
+        _check_output_mx32(output_mx32, out, output_rows, skip_reduce)
+        # the gate goes to the MX32 epilogue (the one-shot reduce, or one launch after
+        # the attention), not to the bf16 output
+        mx32_gate, output_gate = output_gate, None
     epilogue = output_gate is not None or output_rows is not None
     final_out = out
     if epilogue:
@@ -976,6 +1004,8 @@ def unified_attention(
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
             _output_epilogue(out, final_out, output_gate, output_rows)
+        if output_mx32 is not None:
+            _output_mx32(final_out, mx32_gate, output_mx32)
     else:
         use_gluon_3d = is_3d_gluon_available(params, backend)
         split_params = params
@@ -1079,6 +1109,9 @@ def unified_attention(
             )
 
         if NUM_SEGMENTS == 1:
+            if output_mx32 is not None:
+                _output_mx32(segm_output, mx32_gate, output_mx32)
+                return final_out
             if epilogue:
                 _output_epilogue(segm_output, final_out, output_gate, output_rows)
                 return final_out
@@ -1092,6 +1125,7 @@ def unified_attention(
             is_reduce_gluon_available(params, NUM_SEGMENTS, backend)
             and backend == "gluon"
             and not epilogue
+            and output_mx32 is None
         )
         if split_reduce is None:
             split_reduce = _GFX12_SPLIT_REDUCE
@@ -1102,7 +1136,7 @@ def unified_attention(
             and not use_gluon_reduce
             and is_reduce_split_gluon_available(params, NUM_SEGMENTS, backend)
         ):
-            _reduce_segments_split_gfx1250(
+            mx32_done = _reduce_segments_split_gfx1250(
                 params._replace(out=final_out),
                 segm_output,
                 segm_max,
@@ -1110,10 +1144,14 @@ def unified_attention(
                 NUM_SEGMENTS,
                 TILE_SIZE,
                 segm_tiles=segm_tiles,
-                output_gate=output_gate,
+                output_gate=mx32_gate if output_mx32 is not None else output_gate,
                 output_rows=output_rows,
                 oneshot=split_reduce_oneshot,
+                output_mx32=output_mx32,
             )
+            if output_mx32 is not None and not mx32_done:
+                _output_mx32(final_out, mx32_gate, output_mx32)
+            return final_out
         elif use_gluon_reduce:
             if DEVICE_ARCH == "gfx1250":
                 _reduce_segments_gfx1250(
@@ -1139,6 +1177,8 @@ def unified_attention(
                 output_gate=output_gate,
                 output_rows=output_rows,
             )
+        if output_mx32 is not None:
+            _output_mx32(final_out, mx32_gate, output_mx32)
     return final_out
 
 
@@ -1188,6 +1228,45 @@ def _2d_gate_fusable(params: _UAParams, output_rows) -> bool:
         and nq & (nq - 1) == 0
         and (nq * params.head_size_v) % 256 == 0
         and params.head_size == params.head_size_v
+    )
+
+
+def _check_output_mx32(output_mx32, out, output_rows, skip_reduce):
+    """unified_attention's output_mx32 contract (see its argument)."""
+    q, s = output_mx32
+    rows, width = out.shape[0], out.shape[-2] * out.shape[-1]
+    assert output_rows is None and not skip_reduce, "output_mx32: every row, reduced"
+    assert out.dtype == torch.bfloat16, "output_mx32: a bf16 output"
+    assert width % 128 == 0, "output_mx32: whole 1x32 groups of 128-byte rows"
+    assert q.dtype == e4m3_dtype and q.shape == (rows, width) and q.is_contiguous()
+    assert s.dtype == torch.uint8 and s.dim() == 1 and s.is_contiguous()
+    assert s.numel() == (rows + 31) // 32 * 32 * (width // 32)
+
+
+def _output_mx32(out, gate, output_mx32):
+    """The MX32 epilogue as one launch after an attention that wrote `out`: the 1x32
+    MXFP8 of out * sigmoid(gate) (of out without a gate) into output_mx32."""
+    q, s = output_mx32
+    rows, width = q.shape
+    if rows == 0:
+        return
+    x = out.reshape(rows, width)
+    cols = 1024 if width % 1024 == 0 else 128
+    grid_rows = (rows + 31) // 32 * 32 if rows >= 32 else rows
+    attention_output_gate_mx32[(grid_rows, width // cols)](
+        q,
+        s,
+        x,
+        gate,
+        rows,
+        x.stride(0),
+        gate.stride(0) if gate is not None else 0,
+        WIDTH=width,
+        COLS=cols,
+        N32K4=rows >= 32,
+        num_warps=4,
+        # the roundings of the unfused gate kernel
+        enable_fp_fusion=False,
     )
 
 
@@ -2121,25 +2200,49 @@ def _reduce_segments_split_gfx1250(
     output_gate=None,
     output_rows=None,
     oneshot=False,
+    output_mx32=None,
 ):
+    """The split reduce. With output_mx32 the output gate goes to output_mx32's
+    epilogue: returns whether the one-shot reduce wrote output_mx32 (else it wrote
+    params.out ungated, and the caller runs the gate + quant launch)."""
     num_rows = params.num_tokens if output_rows is None else output_rows.shape[0]
     if num_rows == 0:
-        return
+        return output_mx32 is not None
     sb, num_buf, num_warps = _GFX12_SPLIT_REDUCE_CONFIG
     sb = min(sb, NUM_SEGMENTS)
-    if oneshot and _reduce_segments_split_oneshot_kernel_gfx1250 is not None:
-        chunk, spec, oneshot_warps = gfx12_split_reduce_oneshot_config(
-            num_rows,
-            params.num_query_heads,
-            NUM_SEGMENTS,
-            params.num_seqs,
-            params.num_kv_heads,
-            params.head_size_v,
+    mx32 = {}
+    grid_rows = num_rows
+    oneshot_config = _GFX12_SPLIT_REDUCE_ONESHOT_CONFIG
+    if output_mx32 is not None:
+        mx32 = dict(
+            mx_q_ptr=output_mx32[0],
+            mx_s_ptr=output_mx32[1],
+            num_rows=num_rows,
+            MX32=True,
+            N32K4=num_rows >= 32,
+            MX32_SOFT_CVT=_GFX12_SPLIT_REDUCE_MX32_SOFT_CVT,
         )
+        if _GFX12_SPLIT_REDUCE_MX32_SOFT_CVT:
+            mx32["mx_q_ptr"] = output_mx32[0].view(torch.uint8)
+        # a program for each n32k4 pad row too (it writes the pad scale bytes)
+        grid_rows = (num_rows + 31) // 32 * 32 if num_rows >= 32 else num_rows
+        oneshot_config = _GFX12_SPLIT_REDUCE_MX32_CONFIG
+    if oneshot and _reduce_segments_split_oneshot_kernel_gfx1250 is not None:
+        if output_mx32 is not None:
+            chunk, spec, oneshot_warps = oneshot_config
+        else:
+            chunk, spec, oneshot_warps = gfx12_split_reduce_oneshot_config(
+                num_rows,
+                params.num_query_heads,
+                NUM_SEGMENTS,
+                params.num_seqs,
+                params.num_kv_heads,
+                params.head_size_v,
+            )
         chunk = max(sb, min(chunk, NUM_SEGMENTS) // sb * sb)
         if params.head_size_v % (32 * oneshot_warps) == 0:
             _reduce_segments_split_oneshot_kernel_gfx1250[
-                (num_rows, params.num_query_heads)
+                (grid_rows, params.num_query_heads)
             ](
                 params.out,
                 segm_output,
@@ -2166,9 +2269,13 @@ def _reduce_segments_split_gfx1250(
                 IS_FP8_OUT=(params.out.dtype == e4m3_dtype),
                 FP8_MIN=torch.finfo(e4m3_dtype).min,
                 FP8_MAX=torch.finfo(e4m3_dtype).max,
+                **mx32,
                 num_warps=oneshot_warps,
             )
-            return
+            return output_mx32 is not None
+    if output_mx32 is not None:
+        # ungated into params.out: the caller's gate + quant launch gates it
+        output_gate = None
     _reduce_segments_split_kernel_gfx1250[(num_rows, params.num_query_heads)](
         params.out,
         segm_output,
