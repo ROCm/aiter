@@ -212,6 +212,8 @@ def capture(fn, c):
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         res = fn(c)
+    # the captured outputs hold values only after a replay
+    g.replay()
     torch.cuda.synchronize()
     return g, res
 
