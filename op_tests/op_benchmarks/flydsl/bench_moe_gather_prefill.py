@@ -262,7 +262,7 @@ def main():
     ap.add_argument("--reps", type=int, default=4, help="passes over the layers per graph")
     ap.add_argument("--replays", type=int, default=7)
     ap.add_argument("--cands", default="", help="override candidates: 'M=tile|tile;M=tile' (tile with commas)")
-    ap.add_argument("--only", default="", help="comma list of variant names to run (default all)")
+    ap.add_argument("--only", default="", help="';'-separated variant names to run (default all)")
     ap.add_argument("--no-profile", action="store_true", help="skip the per-kernel breakdown")
     ap.add_argument("--no-control", action="store_true", help="skip the tile:<best> control")
     ap.add_argument("--out", default="")
@@ -292,7 +292,7 @@ def main():
         for part in a.cands.split(";"):
             m, _, tiles = part.partition("=")
             cands[int(m)] = [t for t in tiles.split("|") if t]
-    only = set(x for x in a.only.split(",") if x)
+    only = set(x for x in a.only.split(";") if x)
 
     tuned_csv = os.path.join(
         os.path.dirname(gm.__file__), "../../configs/model_configs/qwen3_5_35b_a3b_tuned_grouped_fmoe.csv"
