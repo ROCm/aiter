@@ -633,6 +633,12 @@ _W_SCALE_BLOCKS = ((1, 32), (32, 32), (128, 128))
 # kernel (gemm_afp8wfp8_block128_preshuffle) and has different config keys.
 _PRESHUFFLE_CONFIG = "GEMM-AFP8WFP8_PRESHUFFLED"
 _BLOCK32_PRESHUFFLE_CONFIG = "GEMM-AFP8WFP8_BLOCK32_PRESHUFFLED"
+# M buckets of both families. The decode bounds (96 ... 448: 4 x the decode graph
+# sizes of an MTP-3 verify) select a bucket only where a config file has one.
+_PRESHUFFLE_M_BOUNDS = (
+    4, 8, 16, 31, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+    640, 1024, 2048, 4096, 8192,
+)  # fmt: skip
 
 
 @functools.cache
@@ -689,9 +695,12 @@ def gemm_afp8wfp8_preshuffle(
         dtype (torch.dtype): output dtype (bf16 or fp16).
         y (Optional[torch.Tensor]): preallocated (M, N) output.
         config (Optional[dict]): tuning keys (BLOCK_SIZE_M/N/K, num_warps, NUM_BUFFERS,
-            num_ctas, GROUP_M, B2B_WMMA, NUM_KSUB, EPI_SPLIT); default from the
-            GEMM-AFP8WFP8_PRESHUFFLED config files (for 32x32 w scales,
+            num_ctas, GROUP_M, B2B_WMMA, NUM_KSUB, EPI_SPLIT, NUM_KSPLIT); default from
+            the GEMM-AFP8WFP8_PRESHUFFLED config files (for 32x32 w scales,
             GEMM-AFP8WFP8_BLOCK32_PRESHUFFLED once that family has a DEFAULT.json).
+            NUM_KSPLIT > 1 (num_ctas 1 only) splits K into parts of whole K tiles and
+            reduces them in the same launch: fp32 partials in a per-call workspace,
+            one arrival counter per output tile, zeroed by the tile's last CTA.
         x_preshuffled (bool): x is shuffle_weight(x) (16x16 byte shuffle, as w).
         scale_layout (str): layout of both x_scales and w_scales:
             "n32k4": aiter.ops.shuffle.shuffle_mxfp8fp4_scale, viewed as
@@ -751,7 +760,7 @@ def gemm_afp8wfp8_preshuffle(
             M,
             N,
             K,
-            bounds=(4, 8, 16, 31, 32, 64, 128, 256, 512, 640, 1024, 2048, 4096, 8192),
+            bounds=_PRESHUFFLE_M_BOUNDS,
             backend="gluon",
         )
     else:
@@ -800,8 +809,33 @@ def gemm_afp8wfp8_preshuffle(
 
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x.device)
-    k_tiles = triton.cdiv(K, config["BLOCK_SIZE_K"])
+    # Split-K: NUM_KSPLIT partitions of whole K tiles, reduced in the same launch.
+    requested_splits = config.pop("NUM_KSPLIT", 1)
+    assert type(requested_splits) is int and requested_splits > 0
+    split_size, num_splits = _split_k_partition(
+        K, requested_splits, config["BLOCK_SIZE_K"]
+    )
+    tiles = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
+        N, config["BLOCK_SIZE_N"]
+    )
+    counters = None
+    if num_splits > 1:
+        if config["num_ctas"] != 1:
+            raise ValueError(
+                f"NUM_KSPLIT > 1 needs num_ctas == 1, got num_ctas={config['num_ctas']}"
+            )
+        if tiles <= _SPLIT_COUNTERS:
+            counters = _split_counters(x.device)
+        if counters is None:
+            # no counters for this stream inside a capture: run unsplit
+            split_size, num_splits = K, 1
+        else:
+            config["EPI_SPLIT"] = 1
+    k_tiles = triton.cdiv(split_size, config["BLOCK_SIZE_K"])
     config["NUM_BUFFERS"] = min(config["NUM_BUFFERS"], k_tiles)
+    if config.get("NUM_KSUB", 1) > 1 and config["NUM_BUFFERS"] < 2:
+        # the K sub-step pipeline refills a second LDS stage
+        config["NUM_KSUB"] = 1
 
     num_ctas = config["num_ctas"]
     ctas_m, ctas_n = cluster_shape(
@@ -876,9 +910,21 @@ def gemm_afp8wfp8_preshuffle(
     w_k = w.view(torch.uint8)
     xs, ws = x_scales.view(torch.uint8), w_scales.view(torch.uint8)
 
-    grid = (
-        triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(N, config["BLOCK_SIZE_N"]),
-    )
+    split_args = {}
+    if num_splits > 1:
+        assert residual is None, "the residual + ssq epilogue takes no split-K"
+        # fp32 partials (tile, split, BLOCK_SIZE_M, BLOCK_SIZE_N). The counters are
+        # zero between launches: the last CTA of a tile zeroes its counter.
+        tile_elems = config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_N"]
+        split_args = dict(
+            NUM_KSPLIT=num_splits,
+            ws_ptr=torch.empty(
+                tiles * num_splits * tile_elems, dtype=torch.float32, device=x.device
+            ),
+            cnt_ptr=counters,
+            k_split=split_size,
+        )
+    grid = (tiles * num_splits,)
     _gemm_mxfp8_preshuffle_kernel[grid](
         x_k,
         w_k,
@@ -919,6 +965,7 @@ def gemm_afp8wfp8_preshuffle(
                 "RES_SSQ": 1,
             }
         ),
+        **split_args,
     )
     return y
 
@@ -945,6 +992,7 @@ def residual_ssq_config(M: int) -> dict:
         "B2B_WMMA": b2b,
         "NUM_KSUB": 1,
         "EPI_SPLIT": 1,
+        "NUM_KSPLIT": 1,
     }
 
 
