@@ -521,10 +521,10 @@ def _build_g2l_lut(
     return lut, None, None
 
 
-def _gather_a_ok(tile_m, m_warp, n_warp) -> bool:
+def _gather_a_ok(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import gather_a_supported
 
-    return gather_a_supported(tile_m, m_warp, n_warp)
+    return gather_a_supported(tile_m, m_warp, n_warp, scale_prologue)
 
 
 def _tdm_align_up(x: int, a: int) -> int:
@@ -619,7 +619,11 @@ def _grouped_a8w4_tdm_moe(
     a1_scale=None,
     allow_gather_defer=True,
     shared=None,
+    moe_gather=None,
+    gather_scale_prologue=None,
 ):
+    # moe_gather=False: no A gather at this size (AITER_MOE_GATHER_CFG "off").
+    # gather_scale_prologue: the gather's scale prologue (None: the environment).
     import functools
 
     import torch
@@ -896,8 +900,9 @@ def _grouped_a8w4_tdm_moe(
                 _gather_a = (
                     _prepared_row_major
                     and moe_gather_a()
+                    and moe_gather is not False
                     and int(token_num) < 0xFFFF
-                    and _gather_a_ok(tile_m, m_warp, n_warp)
+                    and _gather_a_ok(tile_m, m_warp, n_warp, gather_scale_prologue)
                 )
                 _prepared_a1 = fused_topk_route_quant_prefill(
                     _deferred.gating_output,
@@ -1400,6 +1405,7 @@ def _grouped_a8w4_tdm_moe(
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
             a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
     else:
@@ -1441,6 +1447,7 @@ def _grouped_a8w4_tdm_moe(
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
             a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
         a2_payload, a2_scale = flydsl_moe_fused_quant_preshuffle(
@@ -2085,21 +2092,24 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["n_warp"] = _base_nw
             _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
             _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
-        # AITER_MOE_GATHER_CFG=tile_m,tile_n,tile_k,m_warp,n_warp,num_buffers:
-        # MoE1's tiles when it gathers A (AITER_MOE_GATHER_A), from
-        # AITER_MOE_GATHER_CFG_MIN_TOKENS tokens on (default 2048); MoE2 keeps
+        # AITER_MOE_GATHER_CFG (see moe_gather_cfg): MoE1's tiles when it
+        # gathers A (AITER_MOE_GATHER_A), per token-count bucket; MoE2 keeps
         # its own.
-        _gcfg = os.environ.get("AITER_MOE_GATHER_CFG")
-        if (
-            _gcfg
-            and (
+        _gspec = (
+            moe_gather_cfg(int(token_num))
+            if (
                 moe_gather_a()
                 # A/B of a tile config without the gather (benchmarks).
                 or os.environ.get("AITER_MOE_GEMM1_CFG_ANY", "0") == "1"
             )
-            and int(token_num)
-            >= int(os.environ.get("AITER_MOE_GATHER_CFG_MIN_TOKENS", "2048"))
-        ):
+            else None
+        )
+        if _gspec == "off":
+            _tdm_kw["moe_gather"] = False
+        elif _gspec is not None:
+            _gcfg, _gsp = _gspec
+            if _gsp is not None:
+                _tdm_kw["gather_scale_prologue"] = _gsp
             _s1 = {
                 "tile_m": _tdm_kw.get("tile_m", tile_m),
                 "tile_n": _tdm_kw.get("tile_n", int(n_warp) * 64),
@@ -2113,7 +2123,7 @@ def grouped_gemm_gfx1250_a8w4(
                 _k2 = _k1 + "2"
                 if _tdm_kw.get(_k2) is None:
                     _tdm_kw[_k2] = _s1[_k1]
-            for _k1, _v in zip(_s1, (int(x) for x in _gcfg.split(","))):
+            for _k1, _v in zip(_s1, _gcfg):
                 _tdm_kw[_k1] = _v
         return _grouped_a8w4_tdm_moe(
             hidden_states,
@@ -2766,6 +2776,67 @@ def moe_gather_a() -> bool:
     token and MoE1 TDM-gathers its A rows by index, instead of reading the
     top-k copies the route/quant writes otherwise."""
     return os.environ.get("AITER_MOE_GATHER_A", "0") in _TRUTHY_ENV
+
+
+def moe_gather_cfg(token_num: int):
+    """MoE1's tile for a ``token_num``-row call from AITER_MOE_GATHER_CFG:
+    None keeps the CSV tile (which gathers A when it can), ``"off"`` turns the
+    gather off, otherwise ``((tile_m, tile_n, tile_k, m_warp, n_warp,
+    num_buffers), scale_prologue or None)``.
+
+    AITER_MOE_GATHER_CFG is ``entry[;entry...]``, each ``[min_tokens:]spec``
+    with ``spec`` one of ``tile_m,tile_n,tile_k,m_warp,n_warp,num_buffers``
+    (an optional 7th value: the gather's scale prologue 0..3, as
+    AITER_TDM_GATHER_SCALE_PROLOGUE), ``csv`` or ``off``. An entry holds from
+    its ``min_tokens`` up to the next larger bound; an entry without one starts
+    at AITER_MOE_GATHER_CFG_MIN_TOKENS (default 2048), so the single-tile form
+    ``AITER_MOE_GATHER_CFG=128,256,256,2,4,3`` keeps its meaning. Below the
+    smallest bound the CSV tile runs."""
+    raw = os.environ.get("AITER_MOE_GATHER_CFG", "")
+    if not raw.strip():
+        return None
+    entries = _parse_moe_gather_cfg(
+        raw, int(os.environ.get("AITER_MOE_GATHER_CFG_MIN_TOKENS", "2048"))
+    )
+    spec = None
+    for bound, value in entries:
+        if int(token_num) < bound:
+            break
+        spec = value
+    return None if spec == "csv" else spec
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_moe_gather_cfg(raw: str, default_min: int):
+    """AITER_MOE_GATHER_CFG's entries as ((min_tokens, spec), ...) sorted by
+    bound (see moe_gather_cfg)."""
+    entries = {}
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        bound, sep, spec = part.rpartition(":")
+        bound = int(bound) if sep else int(default_min)
+        spec = spec.strip().lower()
+        if spec not in ("csv", "off"):
+            vals = tuple(int(v) for v in spec.split(","))
+            # Fewer than six values override a prefix, as the single-tile form
+            # always did.
+            if not 1 <= len(vals) <= 7:
+                raise ValueError(
+                    "AITER_MOE_GATHER_CFG: a tile is tile_m,tile_n,tile_k,m_warp,"
+                    f"n_warp,num_buffers[,scale_prologue], got {part!r}"
+                )
+            sp = vals[6] if len(vals) == 7 else None
+            if sp is not None and sp not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"AITER_MOE_GATHER_CFG: the scale prologue is 0..3, got {part!r}"
+                )
+            spec = (vals[:6], sp)
+        if bound in entries:
+            raise ValueError(f"AITER_MOE_GATHER_CFG: bound {bound} given twice")
+        entries[bound] = spec
+    return tuple(sorted(entries.items()))
 
 
 @functools.cache

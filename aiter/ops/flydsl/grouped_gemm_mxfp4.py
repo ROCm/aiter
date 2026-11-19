@@ -155,12 +155,15 @@ def flydsl_grouped_gemm_a8w4_masked(
     shared_a=None,
     shared_c=None,
     a_row_map=None,
+    gather_scale_prologue=None,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
     ``a_row_map`` (gemm1): ``a`` is token-major [tokens, K bytes] and this int32
     (contiguous_m,) map gives each grouped row's token; the kernel gathers its
     A rows by TDM gather (``gather_a``). Tokens must stay below 0xFFFF.
+    ``gather_scale_prologue`` (0..3, with ``a_row_map``): the gather's scale
+    prologue (see ``_gather_scale_prologue``); None reads the environment.
 
     A positive persistent_workers bounds the grid independently of the routing
     buffer capacity. Workers traverse the live device-side tile range.
@@ -306,25 +309,33 @@ def flydsl_grouped_gemm_a8w4_masked(
         arg_shared_a=ptr_arg(a if shared_a is None else shared_a),
         arg_shared_c=ptr_arg(a if shared_c is None else shared_c),
         gather_a=int(a_row_map is not None),
-        scale_prologue=(_gather_scale_prologue() if a_row_map is not None else 0),
+        scale_prologue=(
+            _gather_scale_prologue(gather_scale_prologue)
+            if a_row_map is not None
+            else 0
+        ),
     )
     return out
 
 
-def _gather_scale_prologue() -> int:
+def _gather_scale_prologue(value=None) -> int:
     """AITER_TDM_GATHER_SCALE_PROLOGUE (gather_a): 1 A scales, 2 B scales, 3 both
-    loaded once a tile instead of each stage."""
-    value = int(os.environ.get("AITER_TDM_GATHER_SCALE_PROLOGUE", "0"))
+    loaded once a tile instead of each stage. A ``value`` given (not None) wins
+    over the environment."""
+    if value is None:
+        value = os.environ.get("AITER_TDM_GATHER_SCALE_PROLOGUE", "0")
+    value = int(value)
     if value not in (0, 1, 2, 3):
-        raise ValueError("AITER_TDM_GATHER_SCALE_PROLOGUE must be 0..3")
+        raise ValueError("the gather scale prologue must be 0..3")
     return value
 
 
-def gather_a_supported(tile_m, m_warp, n_warp) -> bool:
-    """Whether the TDM GEMM can gather its A rows at this tile / wave grid."""
+def gather_a_supported(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
+    """Whether the TDM GEMM can gather its A rows at this tile / wave grid
+    (``scale_prologue``: as for ``_gather_scale_prologue``)."""
     from .kernels.mxfp4_preshuffle_gfx1250_tdm import _gather_owners_if
 
-    sp = _gather_scale_prologue()
+    sp = _gather_scale_prologue(scale_prologue)
     try:
         _gather_owners_if(
             True, int(m_warp) * int(n_warp), int(tile_m), bool(sp & 1), bool(sp & 2)
