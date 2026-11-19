@@ -1947,6 +1947,156 @@ def test_gfx12_split_reduce_oneshot_config(shape, expected, monkeypatch):
     assert module.gfx12_split_reduce_oneshot_config(*shape) == expected
 
 
+def _mx32_standalone(y: torch.Tensor):
+    """The standalone 1x32 MXFP8 quant of bf16 [m, k] in the 1x32 GEMM's x-scale layout:
+    (fp8 codes as uint8 [m, k], flat uint8 scales of pad32(m) * k / 32 bytes; n32k4 with
+    0x7F pad rows from 32 rows, row-major in the first m * k / 32 bytes below)."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip, per_group_quant_hip
+
+    m, k = y.shape
+    flat = torch.full(
+        ((m + 31) // 32 * 32 * (k // 32),), 0x7F, dtype=torch.uint8, device=y.device
+    )
+    if m >= 32:
+        q, s = per_group_quant_hip(
+            y,
+            quant_dtype=dtypes.fp8,
+            group_size=32,
+            scale_type=dtypes.fp8_e8m0,
+            scale_layout_m32k4=True,
+        )
+        flat.copy_(s.view(torch.uint8).reshape(-1))
+    else:
+        q, s = per_1x32_mx_quant_hip(
+            y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
+        )
+        s = s.view(torch.uint8)[:m, : k // 32].contiguous()
+        flat[: s.numel()].copy_(s.reshape(-1))
+    return q.view(torch.uint8).view(m, k), flat
+
+
+@pytest.mark.parametrize("path", ["oneshot", "split", "triton", "one_segment", "2d"])
+@pytest.mark.parametrize("v_format", ["k4v8", "k4v4pt"])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        # 32 verify rows (n32k4 scales) with two pad sequences
+        [(4, 35000), (4, 9000), (4, 74000), (4, 130), (4, 56000), (4, 2049)]
+        + [(4, 0)] * 2,
+        # 12 rows: row-major scales
+        [(4, 20000), (4, 3000), (4, 0)],
+        # 36 rows: n32k4 with 28 pad rows
+        [(4, 41000), (4, 777)] * 4 + [(4, 65537)],
+    ],
+)
+@torch.inference_mode()
+def test_unified_attn_output_mx32_gfx1250(seq_lens, v_format, path, monkeypatch):
+    """unified_attention(output_gate=g, output_mx32=(q, s)) is bitwise the bf16
+    unified_attention(output_gate=g) followed by the standalone 1x32 quant, on every
+    path: the one-shot split reduce (MX32 epilogue), and the paths that run the gate +
+    quant launch after the attention (the non-one-shot split reduce, the Triton reduce,
+    one segment, the 2D kernel). Pad sequences (context 0) are compared only for their
+    n32k4 pad scale bytes."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT", path != "one_segment")
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES_FP4PT", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MAX_TILES", 128)
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": path == "2d"
+    )
+    if path == "one_segment":
+        monkeypatch.setattr(
+            module, "_split_launch_config", lambda config: (1, int(config["TILE_SIZE"]))
+        )
+    torch.manual_seed(0)
+    block_size, head_size, num_heads = 128, 256, (16, 2)
+    num_blocks = sum((k + block_size - 1) // block_size for _, k in seq_lens) + 16
+    inp = bench.make_inputs(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        fp8_q=True,
+        fp8_kv=True,
+        fp8_output=False,
+        out_scale_value=1.0,
+        nvfp4_kv=True,
+        nvfp4_ref=False,
+        nvfp4_v=False,
+    )
+    if v_format == "k4v4pt":
+        value_cache, _, v_descale = _fp4pt_v(inp)
+    else:
+        value_cache, v_descale = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1], None
+    tokens = inp["q_fp8"].shape[0]
+    width = num_heads[0] * head_size
+    qkvg = 3 * torch.randn(tokens, 2 * width + 1024, dtype=torch.bfloat16, device="cuda")
+    gate = qkvg[:, :width]
+
+    def run(mx32):
+        out = torch.full(
+            (tokens, num_heads[0], head_size),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        unified_attention(
+            q=inp["q_fp8"],
+            k=inp["k_nvfp4"],
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=inp["cu_query_lens"],
+            seqused_k=inp["kv_lens"],
+            max_seqlen_q=inp["max_query_len"],
+            max_seqlen_k=inp["max_kv_len"],
+            softmax_scale=inp["scale"],
+            causal=True,
+            window_size=(-1, -1),
+            block_table=inp["block_tables"],
+            softcap=0,
+            q_descale=inp["q_descale"],
+            k_descale=inp["k_descale"],
+            v_descale=inp["v_descale"] if v_descale is None else v_descale,
+            shuffled_kv_cache=True,
+            equal_seqlen_q=True,
+            backend="gluon",
+            split_reduce=path in ("oneshot", "split"),
+            split_reduce_oneshot=path == "oneshot",
+            output_gate=gate,
+            output_mx32=mx32,
+        )
+        return out
+
+    ref_q, ref_s = _mx32_standalone(run(None).view(tokens, width))
+    q = torch.empty(tokens, width, dtype=e4m3_dtype, device="cuda")
+    s = torch.empty(
+        (tokens + 31) // 32 * 32 * (width // 32), dtype=torch.uint8, device="cuda"
+    )
+    run((q, s))
+    live = torch.tensor([k > 0 for n, k in seq_lens for _ in range(n)], device="cuda")
+    kg = width // 32
+    rows = torch.arange(tokens, device="cuda")[:, None]
+    groups = torch.arange(kg, device="cuda")[None, :]
+    if tokens >= 32:
+        offs = (rows // 32) * (kg * 32) + (groups // 4) * 128 + (rows % 32) * 4
+        offs = offs + groups % 4
+        pad = torch.ones_like(s, dtype=torch.bool)
+        pad[offs.reshape(-1)] = False
+        assert bool((s[pad] == 0x7F).all()), "n32k4 pad rows must hold 0x7F"
+    else:
+        offs = rows * kg + groups
+    assert torch.equal(q.view(torch.uint8)[live], ref_q[live])
+    assert torch.equal(s[offs][live], ref_s[offs][live])
+
+
 def _fp4pt_v(inp):
     """A8K4V4PT: make_inputs' value cache as an fp4pt V cache, its fp32 reference, and the
     v_descale of 1 the kernels take with it."""
