@@ -832,7 +832,9 @@ def gemm_afp8wfp8_preshuffle(
         else:
             config["EPI_SPLIT"] = 1
     k_tiles = triton.cdiv(split_size, config["BLOCK_SIZE_K"])
-    config["NUM_BUFFERS"] = min(config["NUM_BUFFERS"], k_tiles)
+    # the prologue fills NUM_BUFFERS stages: no more than the shortest (last) split has
+    last_tiles = triton.cdiv(K - (num_splits - 1) * split_size, config["BLOCK_SIZE_K"])
+    config["NUM_BUFFERS"] = min(config["NUM_BUFFERS"], k_tiles, last_tiles)
     if config.get("NUM_KSUB", 1) > 1 and config["NUM_BUFFERS"] < 2:
         # the K sub-step pipeline refills a second LDS stage
         config["NUM_KSUB"] = 1
