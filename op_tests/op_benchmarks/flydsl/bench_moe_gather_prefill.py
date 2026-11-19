@@ -38,6 +38,24 @@ is not slower, and prints the AITER_MOE_GATHER_CFG that results.
   python bench_moe_gather_prefill.py --out g.jsonl                 # full sweep
   python bench_moe_gather_prefill.py --m 1024,2048 --out g.jsonl
   python bench_moe_gather_prefill.py --summarize g.jsonl
+
+Measured 2026-11-19 (one MI455X GPU, defaults; all outputs exact), span us per
+layer, default -> kept, and the 40-layer step:
+  tokens   default   kept    gain  step ms        choice
+     512     28.62  28.62    0.0%  1.145          off (64-row tiles pad gemm2)
+    1024     31.42  31.42    0.0%  1.257          off
+    1536     36.37  36.37    0.0%  1.455          off (CSV gather +2.3%, skew -1.9%)
+    2048     38.69  36.87    4.7%  1.548 -> 1.475 128,256,256,2,4,3
+    3072     43.12  39.40    8.6%  1.725 -> 1.576 128,256,256,2,4,3 (CSV gather -1.8%)
+    4096     51.99  50.36    3.1%  2.080 -> 2.014 128,256,256,2,4,3 (CSV gather -12.4%)
+    6144     72.09  66.23    8.1%  2.884 -> 2.649 128,256,256,2,4,3
+    8192     79.54  74.10    6.8%  3.181 -> 2.964 128,256,256,2,4,3 (the CSV tile)
+  -> AITER_MOE_GATHER_A=1 AITER_MOE_GATHER_CFG='257:off;1537:128,256,256,2,4,3'
+128,256,256,2,4,3 also wins every skewed bucket from 1536 (+4-9%). At 1024,
+64,256,256,1,4,3 wins the whole MoE by 4.2% but not the span (+0.4%); 3.0% of
+it is the tile alone (the CSV gemm1 tile, not the gather). Not yet run:
+the 1x8 and 2-wave + scale prologue gather tiles (the 512 / 1024 candidates
+with 7 values, the 32,256,*,1,8,* tiles) -- first runs go on an idle machine.
 """
 import argparse
 import csv
