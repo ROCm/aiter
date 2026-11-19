@@ -346,6 +346,8 @@ def _mha_fwd_subtiled(
 ):
     # Long runs use scheduling barriers: fewer registers than the warp pipeline.
     USE_WARP_PIPELINE: gl.constexpr = SHORT_SEQ
+    # Older Triton wheels lack the scheduling hint; skip it there.
+    USE_SCHED_BARRIER: gl.constexpr = not USE_WARP_PIPELINE and _HAS_SCHED_BARRIER
     # Free the full FP32 P tile before the second QK subtile allocates registers.
     EARLY_P_PREP: gl.constexpr = not USE_WARP_PIPELINE and (
         not CAUSAL or BLOCK_M > BLOCK_N
@@ -637,7 +639,7 @@ def _mha_fwd_subtiled(
 
     for _ in range(num_n_iter - 3):
 
-        if not USE_WARP_PIPELINE:
+        if USE_SCHED_BARRIER:
             gl.amd.hint.sched_barrier()
         gl.barrier()
         with pipeline_stage("stage0"):
@@ -676,7 +678,7 @@ def _mha_fwd_subtiled(
             )
             write_idx_v += 1
 
-        if not USE_WARP_PIPELINE:
+        if USE_SCHED_BARRIER:
             gl.amd.hint.sched_barrier()
         gl.amd.gfx1250.tdm.async_wait(4)
         with pipeline_stage("stage1"):
@@ -697,7 +699,7 @@ def _mha_fwd_subtiled(
             if not EARLY_P_PREP:
                 p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
 
-        if not USE_WARP_PIPELINE:
+        if USE_SCHED_BARRIER:
             gl.amd.hint.sched_barrier()
         gl.barrier()
         with pipeline_stage("stage2"):
@@ -732,7 +734,7 @@ def _mha_fwd_subtiled(
             )
             write_idx_k += 1
 
-        if not USE_WARP_PIPELINE:
+        if USE_SCHED_BARRIER:
             gl.amd.hint.sched_barrier()
         gl.amd.gfx1250.tdm.async_wait(4)
         with pipeline_stage("stage3"):
@@ -758,7 +760,7 @@ def _mha_fwd_subtiled(
     # iter last - 2
 
     gl.barrier()
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep0_0"):
         qk0 = gl.amd.cdna5.wmma_scaled(
@@ -814,7 +816,7 @@ def _mha_fwd_subtiled(
             )
 
     gl.amd.gfx1250.tdm.async_wait(4)
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep0_1"):
         qk1 = gl.amd.cdna5.wmma_scaled(
@@ -853,7 +855,7 @@ def _mha_fwd_subtiled(
             p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
 
     gl.barrier()
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep0_2"):
         acc0 = gl.amd.cdna5.wmma_scaled(p_quant, 0, "e4m3", v0, v0_scale, "e4m3", acc0)
@@ -873,7 +875,7 @@ def _mha_fwd_subtiled(
         m_ij = fast_maximum(m_i, gl.reduce(qk, 1, fast_maximum) * qk_scale)
 
     gl.amd.gfx1250.tdm.async_wait(2)
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep0_3"):
         acc1 = gl.amd.cdna5.wmma_scaled(p_quant, 0, "e4m3", v1, v1_scale, "e4m3", acc1)
@@ -907,7 +909,7 @@ def _mha_fwd_subtiled(
     # iter last - 1
 
     gl.barrier()
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep1_0"):
         qk0 = gl.amd.cdna5.wmma_scaled(
@@ -950,7 +952,7 @@ def _mha_fwd_subtiled(
             )
 
     gl.amd.gfx1250.tdm.async_wait(2)
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep1_1"):
         qk1 = gl.amd.cdna5.wmma_scaled(
@@ -989,7 +991,7 @@ def _mha_fwd_subtiled(
             p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
 
     gl.barrier()
-    if not USE_WARP_PIPELINE:
+    if USE_SCHED_BARRIER:
         gl.amd.hint.sched_barrier()
     with pipeline_stage("ep1_2"):
         acc0 = gl.amd.cdna5.wmma_scaled(p_quant, 0, "e4m3", v0, v0_scale, "e4m3", acc0)
