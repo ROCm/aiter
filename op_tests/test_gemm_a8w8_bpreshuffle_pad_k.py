@@ -308,7 +308,7 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_flydsl(monkeypatch):
         seen["config_shape"] = (m, n, k)
         return {"libtype": "flydsl", "splitK": 0, "kernelName": "fake"}
 
-    def fake_flydsl(XQ, WQ, x_scale, w_scale, Y, config):
+    def fake_flydsl(XQ, WQ, x_scale, w_scale, Y, config, bias):
         seen["x_shape"] = tuple(XQ.shape)
         seen["tail_is_zero"] = bool((XQ[:, 96:].to(torch.float32) == 0).all())
         return Y

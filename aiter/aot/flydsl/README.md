@@ -130,7 +130,8 @@ public entry, as FakeTensors, and `replay.py` calls that entry inside
 and launches them; every FlyDSL launch is compiled into the cache instead.
 
 - `gemm.py` replays one public entry per tuned table (`TABLES`):
-  `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale` and
+  `gemm_a8w8_bpreshuffle` (at an INT8 FlyDSL row also with a fused bias,
+  another 4-wave kernel of the same row), `gemm_a8w8_blockscale` and
   `gemm_a8w8_blockscale_bpreshuffle` with FP32 scales (each with bf16 and
   fp16 output, which their rows leave open),
   `gemm_a8w8_blockscale_abpreshuffle`, `gemm_a8w8_mxfp8_bpreshuffle`,
