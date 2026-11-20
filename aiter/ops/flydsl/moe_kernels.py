@@ -3727,6 +3727,7 @@ def _get_compiled_token_multidest_compact_quant(
     topk: int,
     quant_mode: str,
     tdm_hidden_chunks: int = 4,
+    mxfp8_copy: bool = False,
 ):
     """Compile and cache the compact-scale quant kernel (first of the pair)."""
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
@@ -3740,6 +3741,7 @@ def _get_compiled_token_multidest_compact_quant(
         topk=topk,
         quant_mode=quant_mode,
         tdm_hidden_chunks=tdm_hidden_chunks,
+        mxfp8_copy=mxfp8_copy,
     )
 
 
@@ -3752,6 +3754,7 @@ def _get_compiled_token_multidest_quant(
     tdm_hidden_chunks: int = 4,
     ksplit: int = 1,
     route_expert_bits: int = 0,
+    mxfp8_copy: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_token_multidest_quant_module,
@@ -3766,6 +3769,7 @@ def _get_compiled_token_multidest_quant(
         tdm_hidden_chunks=tdm_hidden_chunks,
         ksplit=ksplit,
         route_expert_bits=route_expert_bits,
+        mxfp8_copy=mxfp8_copy,
     )
 
 
@@ -3777,6 +3781,7 @@ def _get_compiled_token_multidest_tp_route_quant(
     quant_mode: str,
     ksplit: int,
     tp_route_slots: int,
+    mxfp8_copy: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_token_multidest_tp_route_quant_module,
@@ -3789,6 +3794,7 @@ def _get_compiled_token_multidest_tp_route_quant(
         quant_mode=quant_mode,
         ksplit=ksplit,
         tp_route_slots=tp_route_slots,
+        mxfp8_copy=mxfp8_copy,
     )
 
 
@@ -3841,6 +3847,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
     payload_preshuffled: bool = False,
     fuse_tp_route: bool = False,
     tp_route_slots: int = 1,
+    mxfp8_copy: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_route_ksplit_module,
@@ -3861,6 +3868,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
         payload_preshuffled=payload_preshuffled,
         fuse_tp_route=fuse_tp_route,
         tp_route_slots=tp_route_slots,
+        mxfp8_copy=mxfp8_copy,
     )
 
 
@@ -3925,6 +3933,38 @@ def _routeks_ep_psum_args(device, ep_psum_params: dict | None):
     )
 
 
+def _check_mxfp8_copy_out(hidden: torch.Tensor, mxfp8_copy_out) -> tuple:
+    rows, feat_dim = hidden.shape[0], hidden.shape[-1]
+    payload, scale = mxfp8_copy_out
+    if hidden.dtype != torch.bfloat16 or feat_dim % 32:
+        raise ValueError("the MXFP8 copy quantizes bf16 rows with K divisible by 32")
+    for t, shape in ((payload, (rows, feat_dim)), (scale, (rows, feat_dim // 32))):
+        if t.shape != shape or t.element_size() != 1 or not t.is_contiguous():
+            raise ValueError(
+                f"mxfp8_copy_out wants contiguous 1-byte {shape} tensors, "
+                f"got {tuple(t.shape)} {t.dtype}"
+            )
+    return payload, scale
+
+
+def mxfp8_row_copy(hidden: torch.Tensor, mxfp8_copy_out) -> None:
+    """``mxfp8_copy_out`` filled by its own launch, for a quant that has no
+    copy to fold it into: the same bytes, from per_1x32_mx_quant_hip's kernel."""
+    from aiter import dtypes
+    from aiter.ops.quant import dynamic_per_group_scaled_quant
+
+    hidden = hidden.reshape(-1, hidden.shape[-1])
+    payload, scale = _check_mxfp8_copy_out(hidden, mxfp8_copy_out)
+    if hidden.shape[0]:
+        dynamic_per_group_scaled_quant(
+            payload.view(dtypes.fp8),
+            hidden.contiguous(),
+            scale.view(dtypes.fp8_e8m0),
+            32,
+            shuffle_scale=False,
+        )
+
+
 def flydsl_moe_fused_quant_preshuffle(
     grouped_in: torch.Tensor,  # (E, max_m, feat_dim) or (E*max_m, feat_dim) bf16
     E: int,
@@ -3970,6 +4010,12 @@ def flydsl_moe_fused_quant_preshuffle(
     route_starts: torch.Tensor | None = None,
     route_expert_bits: int = 0,
     route_rows_out: torch.Tensor | None = None,
+    # (payload, scale): also write every source row as MXFP8, row-major
+    # (tokens, K) E4M3 + (tokens, K/32) E8M0 -- per_1x32_mx_quant_hip(fp8,
+    # e8m0)'s bytes -- e.g. for a shared expert reading the unrouted rows.
+    # Folded into the quant launch where the kernel takes it, its own launch
+    # otherwise; filled either way.
+    mxfp8_copy_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Fused grouped quant + e8m0 scale-preshuffle.
 
@@ -4051,6 +4097,17 @@ def flydsl_moe_fused_quant_preshuffle(
         assert grouped_in.dtype == torch.bfloat16, (
             "fused grouped quant+preshuffle requires bf16 input "
             f"(got {grouped_in.dtype})"
+        )
+    want_copy = mxfp8_copy_out is not None
+    copy_ptrs = ()
+    if want_copy:
+        if prequantized:
+            raise ValueError("mxfp8_copy_out quantizes bf16 rows, not a payload")
+        copy_ptrs = tuple(
+            ptr_arg(t.view(-1))
+            for t in _check_mxfp8_copy_out(
+                grouped_in.reshape(-1, grouped_in.shape[-1]), mxfp8_copy_out
+            )
         )
     device = grouped_in.device
     # feat_dim is the FEATURE count, and a prequantized fp4 row carries two
@@ -4218,6 +4275,7 @@ def flydsl_moe_fused_quant_preshuffle(
                     quant_mode=quant_mode,
                     ksplit=md_ksplit,
                     tp_route_slots=_tp_route_slots(numel),
+                    mxfp8_copy=want_copy,
                 )
                 _dispatch_compiled(
                     launch,
@@ -4232,6 +4290,7 @@ def flydsl_moe_fused_quant_preshuffle(
                     tp_experts,
                     int(tp_route_params["tile_m"]),
                     (token_num + warps_per_block - 1) // warps_per_block,
+                    *copy_ptrs,
                     current_stream_arg(),
                 )
                 return out_payload, out_scale
@@ -4248,6 +4307,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 tdm_hidden_chunks=token_multidest_tdm_chunks(
                     feat_dim, wmma_rep, quant_mode, 1
                 ),
+                mxfp8_copy=want_copy,
             )
             _dispatch_compiled(
                 compact_launcher,
@@ -4258,6 +4318,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 ptr_arg(row_to_token.reshape(-1)),
                 token_num,
                 (token_num + warps_per_block - 1) // warps_per_block,
+                *copy_ptrs,
                 current_stream_arg(),
             )
             return out_payload, out_scale
@@ -4291,6 +4352,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 ),
                 ksplit=md_ksplit,
                 route_expert_bits=int(route_expert_bits) if route_in_quant else 0,
+                mxfp8_copy=want_copy,
             )
             token_grid = (token_num + warps_per_block - 1) // warps_per_block
             _dispatch_compiled(
@@ -4303,6 +4365,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 token_grid,
                 ptr_arg(route_starts.reshape(-1) if route_in_quant else None),
                 ptr_arg(route_rows_out.reshape(-1) if route_in_quant else None),
+                *copy_ptrs,
                 current_stream_arg(),
             )
             return out_payload, out_scale
@@ -4315,6 +4378,8 @@ def flydsl_moe_fused_quant_preshuffle(
             and not fuse_ep_psum
         )
         if payload_preshuffled and (not prequantized or use_prequantized_apre_scatter):
+            if want_copy:
+                mxfp8_row_copy(grouped_in, mxfp8_copy_out)
             if row_to_token is None:
                 raise ValueError(
                     "A-preshuffle tile quant requires grouped-row -> token mapping"
@@ -4371,6 +4436,17 @@ def flydsl_moe_fused_quant_preshuffle(
         use_ksplit = (
             not row_major_scale and grid_blocks < _ROUTEKS_KSPLIT_GRID_THRESHOLD
         )
+        # The same modes the route-indexed build takes the copy in.
+        routeks_copy = (
+            want_copy
+            and source_topk > 0
+            and not remap_rows
+            and not fuse_ep_psum
+            and not row_major_scale
+            and not payload_preshuffled
+        )
+        if want_copy and not routeks_copy:
+            mxfp8_row_copy(grouped_in, mxfp8_copy_out)
         launch = _get_compiled_fused_quant_preshuffle_route_ksplit(
             feat_dim=feat_dim,
             wmma_rep=wmma_rep,
@@ -4387,6 +4463,7 @@ def flydsl_moe_fused_quant_preshuffle(
             payload_preshuffled=payload_preshuffled,
             fuse_tp_route=fuse_tp_route,
             tp_route_slots=_tp_route_slots(numel) if fuse_tp_route else 1,
+            mxfp8_copy=routeks_copy,
         )
         # Dead-tail skip (EP dynamic token count): routes >= num_valid_routes are
         # padding rows of the dispatch buffer and are not gathered/quantized. When
@@ -4418,10 +4495,13 @@ def flydsl_moe_fused_quant_preshuffle(
                 else _routeks_ep_psum_args(device, ep_psum_params)
             ),
             grid_blocks,
+            *(copy_ptrs if routeks_copy else ()),
             current_stream_arg(),
         )
         return out_payload, out_scale
 
+    if want_copy:
+        mxfp8_row_copy(grouped_in, mxfp8_copy_out)
     grid_blocks = (n_rows + warps_per_block - 1) // warps_per_block
 
     launch = _get_compiled_fused_quant_preshuffle(
