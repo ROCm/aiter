@@ -94,7 +94,7 @@ __launch_bounds__(TPB) __global__
         const int idx = thread_row_offset + ii;
         // NaN loads as -inf so one invalid expert cannot poison the row's max
         // and sum; it ends up with probability 0, like a -inf logit.
-        threadData    = max(fmaxf(static_cast<float>(input[idx]), -INFINITY), threadData);
+        threadData    = max(fmaxf(opus::cast<opus::fp32_t>(input[idx]), -INFINITY), threadData);
     }
 
     const float maxElem = block_reduce<float, aiter::Max, TPB, true>(threadData, aiter::Max());
@@ -109,7 +109,7 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        threadData += exp((fmaxf(static_cast<float>(input[idx]), -INFINITY) - float_max));
+        threadData += exp((fmaxf(opus::cast<opus::fp32_t>(input[idx]), -INFINITY) - float_max));
     }
 
     const auto Z = block_reduce<float, aiter::Sum, TPB, true>(threadData, sum);
@@ -128,7 +128,7 @@ __launch_bounds__(TPB) __global__
     {
         const float val =
             dead_row ? 0.f
-                     : exp((fmaxf(static_cast<float>(input[thread_row_offset + ii]), -INFINITY) -
+                     : exp((fmaxf(opus::cast<opus::fp32_t>(input[thread_row_offset + ii]), -INFINITY) -
                             float_max)) *
                            normalizing_factor;
         output[output_row_offset + ii] = val;
@@ -359,11 +359,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             // NaN loads as -inf, so it ranks with the -inf logits, above the
             // NaN that marks a selected expert: a row of them still yields k
             // distinct ids instead of repeating the first one.
-#if __clang_major__ < 20
-            const float v = opus::scalar_to_fp32(vec[jj]);
-#else
-            const float v = static_cast<float>(vec[jj]);
-#endif
+            const float v = opus::cast<opus::fp32_t>(vec[jj]);
             row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }
@@ -381,7 +377,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         for(int shared_idx = thread_group_idx; shared_idx < NUM_SHARED_EXPERTS; shared_idx += THREADS_PER_ROW)
         {
             // Load shared expert logit at row's end (perfectly coalesced across threads)
-            const float logit = static_cast<float>(thread_row_ptr[NUM_EXPERTS + shared_idx]);
+            const float logit = opus::cast<opus::fp32_t>(thread_row_ptr[NUM_EXPERTS + shared_idx]);
 
             // Apply scoring function using constexpr dispatch
             float score;
@@ -711,7 +707,7 @@ __launch_bounds__(TPB) __global__
         const int output_idx = token_idx * output_stride + expert_idx;
 
         // Apply sigmoid: 1 / (1 + exp(-x))
-        const float x = static_cast<float>(shared_gating_input[input_idx]);
+        const float x              = opus::cast<opus::fp32_t>(shared_gating_input[input_idx]);
         const float sigmoid_val = 1.0f / (1.0f + expf(-x));
         shared_weights[output_idx] = sigmoid_val;
     }
@@ -983,7 +979,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             // NaN loads as -inf, so it ranks with the -inf logits, above the
             // NaN that marks a selected expert: a row of them still yields k
             // distinct ids instead of repeating the first one.
-            const float v             = static_cast<float>(vec[jj]);
+            const float v             = opus::cast<opus::fp32_t>(vec[jj]);
             row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }
@@ -1022,7 +1018,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
 #pragma unroll
                 for(int j = 0; j < ELTS_PER_LDG; ++j)
                 {
-                    thread_acc += static_cast<float>(hv[j]) * static_cast<float>(gv[j]);
+                    thread_acc += opus::cast<opus::fp32_t>(hv[j]) * opus::cast<opus::fp32_t>(gv[j]);
                 }
             }
             const float logit = multithread_reduce(

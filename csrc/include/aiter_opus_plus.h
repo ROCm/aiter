@@ -631,7 +631,12 @@ OPUS_D decltype(auto) scaled_cast(const S& s, float inverted_scale)
     constexpr index_t N = size<S>();
     vector_t<fp32_t, N> fp32_vec;
 #if __clang_major__ < 20
-    static_for<N>([&](auto i) { fp32_vec[i.value] = opus::scalar_to_fp32(s[i.value]); });
+    // The legacy BF16 element is raw storage; other element types still use
+    // static_cast to preserve the _Float16/__fp16 vector-element fallback.
+    if constexpr(std::is_same_v<get_value_t<S>, bf16_t>)
+        static_for<N>([&](auto i) { fp32_vec[i.value] = bf16_to_fp32(s[i.value]); });
+    else
+        static_for<N>([&](auto i) { fp32_vec[i.value] = static_cast<float>(s[i.value]); });
 #else
     static_for<N>([&](auto i) { fp32_vec[i.value] = static_cast<float>(s[i.value]); });
 #endif
