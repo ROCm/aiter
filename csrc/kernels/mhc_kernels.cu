@@ -453,46 +453,29 @@ namespace aiter {
         // TDM path only after the barrier that publishes the stage. Hoisted so the two
         // call sites cannot drift apart.
 #if __clang_major__ < 20
-#define MHC_PRE_X_CONSUME_F32(BUF)                   \
-        for(int i = 0; i < vec_tile; i++)                \
-            v_af[i] = opus::scalar_to_fp32(v_a[BUF][i]); \
-        if(n_idx == 0)                                   \
-        {                                                \
-            for(int i = 0; i < vec_tile; i++)            \
-                sqrsum_part += v_af[i] * v_af[i];        \
+#define MHC_PRE_TO_FP32 opus::scalar_to_fp32
+#else
+#define MHC_PRE_TO_FP32 static_cast<float>
+#endif
+#define MHC_PRE_X_CONSUME_F32(BUF, TO_FP32)   \
+        for(int i = 0; i < vec_tile; i++)         \
+            v_af[i] = TO_FP32(v_a[BUF][i]);       \
+        if(n_idx == 0)                            \
+        {                                         \
+            for(int i = 0; i < vec_tile; i++)     \
+                sqrsum_part += v_af[i] * v_af[i]; \
         }
-#define MHC_PRE_X_CONSUME_W32(BUF)                                                           \
+#define MHC_PRE_X_CONSUME_W32(BUF, TO_FP32)                                                  \
         if(n_idx == 0)                                                                           \
         {                                                                                        \
             for(int i = 0; i < vec_tile; i++)                                                    \
             {                                                                                    \
-                float xv = opus::scalar_to_fp32(v_a[BUF][i]);                                    \
+                float xv = TO_FP32(v_a[BUF][i]);                                                 \
                 sqrsum_part += xv * xv;                                                          \
             }                                                                                    \
         }                                                                                        \
         _Pragma("unroll") for(int c = 0; c < n_chunks_bf16_w32; c++) for(int i = 0; i < 16; i++) \
-            x_bf[c][i] = opus::fp32_to_bf16(opus::scalar_to_fp32(v_a[BUF][c * 16 + i]));
-#else
-#define MHC_PRE_X_CONSUME_F32(BUF)                 \
-        for(int i = 0; i < vec_tile; i++)              \
-            v_af[i] = static_cast<float>(v_a[BUF][i]); \
-        if(n_idx == 0)                                 \
-        {                                              \
-            for(int i = 0; i < vec_tile; i++)          \
-                sqrsum_part += v_af[i] * v_af[i];      \
-        }
-#define MHC_PRE_X_CONSUME_W32(BUF)                                                                \
-            if (n_idx == 0) {                                                                     \
-                for (int i = 0; i < vec_tile; i++) {                                              \
-                    float xv = static_cast<float>(v_a[BUF][i]);                                   \
-                    sqrsum_part += xv * xv;                                                       \
-                }                                                                                 \
-            }                                                                                     \
-            _Pragma("unroll")                                                                     \
-            for (int c = 0; c < n_chunks_bf16_w32; c++)                                           \
-                for (int i = 0; i < 16; i++)                                                      \
-                    x_bf[c][i] = opus::fp32_to_bf16(static_cast<float>(v_a[BUF][c * 16 + i]));
-#endif
+            x_bf[c][i] = opus::fp32_to_bf16(TO_FP32(v_a[BUF][c * 16 + i]));
 
         // TDMs are issued in k order and a body prefetches at its very end, so on entry
         // to the body reading step k at most ONE later TDM -- TDM(k+1) -- is in flight.
@@ -614,21 +597,25 @@ namespace aiter {
         };
 
 #if __clang_major__ < 20
-#define GEMM_LOOP_BODY_BF16(BUF, LDS_SLOT, k, DO_PREFETCH)                                  \
+#define MHC_GEMM_TO_FP32 opus::scalar_to_fp32
+#else
+#define MHC_GEMM_TO_FP32 static_cast<float>
+#endif
+#define GEMM_LOOP_BODY_BF16(BUF, LDS_SLOT, k, DO_PREFETCH, TO_FP32)                         \
         do                                                                                      \
         {                                                                                       \
             if(n_idx == 0)                                                                      \
             {                                                                                   \
                 for(int i = 0; i < vec_tile; i++)                                               \
                 {                                                                               \
-                    float xv = opus::scalar_to_fp32(v_a[BUF][i]);                               \
+                    float xv = TO_FP32(v_a[BUF][i]);                                            \
                     sqrsum_part += xv * xv;                                                     \
                 }                                                                               \
             }                                                                                   \
             /* snapshot x as bf16 chunks before the prefetch overwrites v_a[BUF] */             \
             opus::vector_t<opus::bf16_t, 8> x_bf[n_chunks_bf16];                                \
             _Pragma("unroll") for(int c = 0; c < n_chunks_bf16; c++) for(int e = 0; e < 8; e++) \
-                x_bf[c][e] = opus::fp32_to_bf16(opus::scalar_to_fp32(v_a[BUF][c * 8 + e]));     \
+                x_bf[c][e] = opus::fp32_to_bf16(TO_FP32(v_a[BUF][c * 8 + e]));                  \
             if(DO_PREFETCH)                                                                     \
             {                                                                                   \
                 v_a[BUF] =                                                                      \
@@ -677,58 +664,7 @@ namespace aiter {
                 }                                                                               \
             }                                                                                   \
         } while(0)
-#else
-#define GEMM_LOOP_BODY_BF16(BUF, LDS_SLOT, k, DO_PREFETCH)                                        \
-        do {                                                                                      \
-            if (n_idx == 0) {                                                                     \
-                for (int i = 0; i < vec_tile; i++) {                                              \
-                    float xv = static_cast<float>(v_a[BUF][i]);                                   \
-                    sqrsum_part += xv * xv;                                                       \
-                }                                                                                 \
-            }                                                                                     \
-            /* snapshot x as bf16 chunks before the prefetch overwrites v_a[BUF] */               \
-            opus::vector_t<opus::bf16_t, 8> x_bf[n_chunks_bf16];                                  \
-            _Pragma("unroll")                                                                     \
-            for (int c = 0; c < n_chunks_bf16; c++)                                               \
-                for (int e = 0; e < 8; e++)                                                       \
-                    x_bf[c][e] = opus::fp32_to_bf16(static_cast<float>(v_a[BUF][c * 8 + e]));     \
-            if (DO_PREFETCH) {                                                                    \
-                v_a[BUF] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I),             \
-                                                0, true, interleave_size>(                        \
-                    g_a, ga_offset + ((k) + 2) * tile_k);                                         \
-                s_wait_all_loadcnt(opus::number<2 * x_load_waitcnt>{}, opus::number<fn_lds_load_waitcnt>{}); \
-            } else {                                                                              \
-                s_wait_all_loadcnt(0_I, 0_I);                                                     \
-            }                                                                                     \
-            __builtin_amdgcn_s_barrier();                                                         \
-            float* s_fn_rd_ptr = s_fn + (LDS_SLOT) * tile_n * tile_k;                             \
-            _Pragma("unroll")                                                                     \
-            for (int c = 0; c < n_chunks_bf16; c++) {                                             \
-                float hi_raw[repeat_n][4], lo_raw[repeat_n][4];                                   \
-                lds_read_fn_chunk_bf16(s_fn_rd_ptr, hi_raw, lo_raw, c);                           \
-                s_wait_all_dscnt(0_I);                                                            \
-                _Pragma("unroll")                                                                 \
-                for (int n = 0; n < repeat_n; n++) {                                              \
-                    /* Block-interleaved fn: the two fragments ARE the float runs. */             \
-                    using f32x4_ = opus::vector_t<float, 4>;                                      \
-                    using bf16x8_ = opus::vector_t<opus::bf16_t, 8>;                              \
-                    bf16x8_ fn_hi = __builtin_bit_cast(bf16x8_,                                   \
-                        *reinterpret_cast<f32x4_*>(hi_raw[n]));                                   \
-                    bf16x8_ fn_lo = __builtin_bit_cast(bf16x8_,                                   \
-                        *reinterpret_cast<f32x4_*>(lo_raw[n]));                                   \
-                    v_cf[n] = opus::mfma_f32_16x16x32_bf16{}(fn_hi, x_bf[c], v_cf[n]);            \
-                    v_cf[n] = opus::mfma_f32_16x16x32_bf16{}(fn_lo, x_bf[c], v_cf[n]);            \
-                    __builtin_amdgcn_sched_barrier(0);                                            \
-                }                                                                                 \
-            }                                                                                     \
-            if (DO_PREFETCH) {                                                                    \
-                __syncthreads();                                                                  \
-                lds_load_fn_tile((k) + 2);                                                        \
-                /* Same slot; the __syncthreads above holds the refill behind every read. */      \
-                if constexpr (x_tdm) { lds_load_x_tile((k) + 2, (LDS_SLOT)); }                    \
-            }                                                                                     \
-        } while (0)
-#endif
+
 #endif // MHC_BF16_MFMA (wave64 bf16 path)
 
 #if defined(__gfx1250__) || \
@@ -780,155 +716,208 @@ namespace aiter {
                 }
             }
         };
-#define GEMM_LOOP_BODY_BF16_W32(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                            \
-        do {                                                                                      \
+#define GEMM_LOOP_BODY_BF16_W32(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                        \
+        do                                                                                        \
+        {                                                                                         \
             opus::vector_t<opus::bf16_t, 16> x_bf[n_chunks_bf16_w32];                             \
-            if constexpr (!x_tdm) { MHC_PRE_X_CONSUME_W32(BUF) }                                  \
-            if (DO_PREFETCH) {                                                                    \
-                if constexpr (!x_tdm) {                                                           \
-                    v_a[BUF] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I),         \
-                                                    0, true, interleave_size>(                    \
-                        g_a, ga_offset + ((k) + 2) * tile_k);                                     \
+            if constexpr(!x_tdm)                                                                  \
+            {                                                                                     \
+                MHC_PRE_X_CONSUME_W32(BUF, MHC_PRE_TO_FP32)                                       \
+            }                                                                                     \
+            if(DO_PREFETCH)                                                                       \
+            {                                                                                     \
+                if constexpr(!x_tdm)                                                              \
+                {                                                                                 \
+                    v_a[BUF] =                                                                    \
+                        load_vector_nbytes<DTYPE_I,                                               \
+                                           vec_tile,                                              \
+                                           8 * sizeof(DTYPE_I),                                   \
+                                           0,                                                     \
+                                           true,                                                  \
+                                           interleave_size>(g_a, ga_offset + ((k) + 2) * tile_k); \
                 }                                                                                 \
-                s_wait_all_loadcnt(opus::number<x_wait_prefetch>{}, opus::number<fn_lds_load_waitcnt>{}); \
-            } else {                                                                              \
+                s_wait_all_loadcnt(opus::number<x_wait_prefetch>{},                               \
+                                   opus::number<fn_lds_load_waitcnt>{});                          \
+            }                                                                                     \
+            else                                                                                  \
+            {                                                                                     \
                 s_wait_all_loadcnt(opus::number<x_wait_idle>{}, 0_I);                             \
             }                                                                                     \
             X_WAIT;                                                                               \
             __builtin_amdgcn_s_barrier();                                                         \
-            if constexpr (x_tdm) {                                                                \
+            if constexpr(x_tdm)                                                                   \
+            {                                                                                     \
                 lds_read_x_tile(v_a[BUF], (LDS_SLOT));                                            \
                 s_wait_all_dscnt(0_I);                                                            \
-                MHC_PRE_X_CONSUME_W32(BUF)                                                        \
+                MHC_PRE_X_CONSUME_W32(BUF, MHC_PRE_TO_FP32)                                       \
             }                                                                                     \
             float* s_fn_rd_ptr = s_fn + (LDS_SLOT) * tile_n * tile_k;                             \
-            _Pragma("unroll")                                                                     \
-            for (int c = 0; c < n_chunks_bf16_w32; c++) {                                         \
+            _Pragma("unroll") for(int c = 0; c < n_chunks_bf16_w32; c++)                          \
+            {                                                                                     \
                 float hi_raw[repeat_n][8], lo_raw[repeat_n][8];                                   \
                 lds_read_fn_chunk_bf16_w32(s_fn_rd_ptr, hi_raw, lo_raw, c);                       \
                 s_wait_all_dscnt(0_I);                                                            \
-                _Pragma("unroll")                                                                 \
-                for (int n = 0; n < repeat_n; n++) {                                              \
+                _Pragma("unroll") for(int n = 0; n < repeat_n; n++)                               \
+                {                                                                                 \
                     /* Block-interleaved fn: the two fragments ARE the float runs. */             \
-                    using f32x8_ = opus::vector_t<float, 8>;                                      \
+                    using f32x8_   = opus::vector_t<float, 8>;                                    \
                     using bf16x16_ = opus::vector_t<opus::bf16_t, 16>;                            \
-                    bf16x16_ fn_hi = __builtin_bit_cast(bf16x16_,                                 \
-                        *reinterpret_cast<f32x8_*>(hi_raw[n]));                                   \
-                    bf16x16_ fn_lo = __builtin_bit_cast(bf16x16_,                                 \
-                        *reinterpret_cast<f32x8_*>(lo_raw[n]));                                   \
+                    bf16x16_ fn_hi =                                                              \
+                        __builtin_bit_cast(bf16x16_, *reinterpret_cast<f32x8_*>(hi_raw[n]));      \
+                    bf16x16_ fn_lo =                                                              \
+                        __builtin_bit_cast(bf16x16_, *reinterpret_cast<f32x8_*>(lo_raw[n]));      \
                     v_cf[n] = opus::wmma_f32_16x16x32_bf16{}(fn_hi, x_bf[c], v_cf[n]);            \
                     v_cf[n] = opus::wmma_f32_16x16x32_bf16{}(fn_lo, x_bf[c], v_cf[n]);            \
                     __builtin_amdgcn_sched_barrier(0);                                            \
                 }                                                                                 \
             }                                                                                     \
-            if (DO_PREFETCH) {                                                                    \
+            if(DO_PREFETCH)                                                                       \
+            {                                                                                     \
                 __syncthreads();                                                                  \
                 lds_load_fn_tile((k) + 2);                                                        \
                 /* Same slot; the __syncthreads above holds the refill behind every read. */      \
-                if constexpr (x_tdm) { lds_load_x_tile((k) + 2, (LDS_SLOT)); }                    \
+                if constexpr(x_tdm)                                                               \
+                {                                                                                 \
+                    lds_load_x_tile((k) + 2, (LDS_SLOT));                                         \
+                }                                                                                 \
             }                                                                                     \
-        } while (0)
+        } while(0)
 #endif // __gfx1250__ (bf16 path)
 
-#define GEMM_LOOP_BODY(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                                     \
-        do {                                                                                      \
+#define GEMM_LOOP_BODY(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                                 \
+        do                                                                                        \
+        {                                                                                         \
             fp32xtile v_af;                                                                       \
-            if constexpr (!x_tdm) { MHC_PRE_X_CONSUME_F32(BUF) }                                  \
-            if (DO_PREFETCH) {                                                                    \
-                if constexpr (!x_tdm) {                                                           \
-                    v_a[BUF] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I),         \
-                                                    0, true, interleave_size>(                    \
-                        g_a, ga_offset + ((k) + 2) * tile_k);                                     \
+            if constexpr(!x_tdm)                                                                  \
+            {                                                                                     \
+                MHC_PRE_X_CONSUME_F32(BUF, MHC_PRE_TO_FP32)                                       \
+            }                                                                                     \
+            if(DO_PREFETCH)                                                                       \
+            {                                                                                     \
+                if constexpr(!x_tdm)                                                              \
+                {                                                                                 \
+                    v_a[BUF] =                                                                    \
+                        load_vector_nbytes<DTYPE_I,                                               \
+                                           vec_tile,                                              \
+                                           8 * sizeof(DTYPE_I),                                   \
+                                           0,                                                     \
+                                           true,                                                  \
+                                           interleave_size>(g_a, ga_offset + ((k) + 2) * tile_k); \
                 }                                                                                 \
-                s_wait_all_loadcnt(opus::number<x_wait_prefetch>{}, opus::number<fn_lds_load_waitcnt>{}); \
-            } else {                                                                              \
+                s_wait_all_loadcnt(opus::number<x_wait_prefetch>{},                               \
+                                   opus::number<fn_lds_load_waitcnt>{});                          \
+            }                                                                                     \
+            else                                                                                  \
+            {                                                                                     \
                 s_wait_all_loadcnt(opus::number<x_wait_idle>{}, 0_I);                             \
             }                                                                                     \
             X_WAIT;                                                                               \
             __builtin_amdgcn_s_barrier();                                                         \
-            if constexpr (x_tdm) {                                                                \
+            if constexpr(x_tdm)                                                                   \
+            {                                                                                     \
                 lds_read_x_tile(v_a[BUF], (LDS_SLOT));                                            \
                 s_wait_all_dscnt(0_I);                                                            \
-                MHC_PRE_X_CONSUME_F32(BUF)                                                        \
-            }                                                                                      \
+                MHC_PRE_X_CONSUME_F32(BUF, MHC_PRE_TO_FP32)                                       \
+            }                                                                                     \
             float* s_fn_rd_ptr = s_fn + (LDS_SLOT) * tile_n * tile_k;                             \
-            float v_bf[2][8];                                                                      \
-            if constexpr (warp_size == 32) {                                                       \
+            float v_bf[2][8];                                                                     \
+            if constexpr(warp_size == 32)                                                         \
+            {                                                                                     \
                 lds_load_bf_window_w32(s_fn_rd_ptr, v_bf[0], 0);                                  \
-            } else {                                                                               \
+            }                                                                                     \
+            else                                                                                  \
+            {                                                                                     \
                 lds_load_bf_window(s_fn_rd_ptr, v_bf[0], 0);                                      \
             }                                                                                     \
-            __builtin_amdgcn_sched_barrier(0);                                                     \
-            _Pragma("unroll")                                                                     \
-            for (int p_base = 8; p_base < (warp_size == 32 ? vec_tile * repeat_n : gemm_steps); p_base += 8) { \
+            __builtin_amdgcn_sched_barrier(0);                                                    \
+            _Pragma("unroll") for(int p_base = 8;                                                 \
+                                  p_base < (warp_size == 32 ? vec_tile * repeat_n : gemm_steps);  \
+                                  p_base += 8)                                                    \
+            {                                                                                     \
                 int bf_rd_buf = (p_base / 8 - 1) & 0x1;                                           \
                 int bf_wr_buf = (p_base / 8) & 0x1;                                               \
-                _Pragma("unroll")                                                                 \
-                for (int p_offset = 0; p_offset < 8; p_offset += mma_pack_size * repeat_n) {       \
-                    _Pragma("unroll")                                                             \
-                    for (int n_delta = 0; n_delta < repeat_n; n_delta++) {                         \
-                        int p_old = p_base - 8 + p_offset + n_delta;                               \
-                        int kk_base = p_old / repeat_n;                                            \
-                        int n_old = p_old % repeat_n;                                              \
-                        fp32xmma_t a_pack;                                                         \
-                        fp32xmma_t b_pack;                                                         \
-                        _Pragma("unroll")                                                         \
-                        for (int pack = 0; pack < mma_pack_size; pack++) {                         \
-                            int p = p_offset + pack * repeat_n + n_delta;                          \
-                            b_pack[pack] = v_bf[bf_rd_buf][p];                                     \
-                            a_pack[pack] = v_af[kk_base + pack];                                   \
-                        }                                                                          \
-                        v_cf[n_old] = MMA_F32_16X16X4(b_pack, a_pack, v_cf[n_old]);                \
-                        if (p_offset == 0 && n_delta == 0) {                                       \
-                            if constexpr (warp_size == 32) {                                       \
-                                lds_load_bf_window_w32(s_fn_rd_ptr, v_bf[bf_wr_buf], p_base);      \
-                            } else {                                                               \
-                                lds_load_bf_window(s_fn_rd_ptr, v_bf[bf_wr_buf], p_base);          \
-                            }                                                                      \
-                        }                                                                          \
-                        __builtin_amdgcn_sched_barrier(0);                                         \
-                    }                                                                              \
-                }                                                                                  \
-            }                                                                                      \
-            if (DO_PREFETCH) {                                                                    \
+                _Pragma("unroll") for(int p_offset = 0; p_offset < 8;                             \
+                                      p_offset += mma_pack_size * repeat_n)                       \
+                {                                                                                 \
+                    _Pragma("unroll") for(int n_delta = 0; n_delta < repeat_n; n_delta++)         \
+                    {                                                                             \
+                        int p_old   = p_base - 8 + p_offset + n_delta;                            \
+                        int kk_base = p_old / repeat_n;                                           \
+                        int n_old   = p_old % repeat_n;                                           \
+                        fp32xmma_t a_pack;                                                        \
+                        fp32xmma_t b_pack;                                                        \
+                        _Pragma("unroll") for(int pack = 0; pack < mma_pack_size; pack++)         \
+                        {                                                                         \
+                            int p        = p_offset + pack * repeat_n + n_delta;                  \
+                            b_pack[pack] = v_bf[bf_rd_buf][p];                                    \
+                            a_pack[pack] = v_af[kk_base + pack];                                  \
+                        }                                                                         \
+                        v_cf[n_old] = MMA_F32_16X16X4(b_pack, a_pack, v_cf[n_old]);               \
+                        if(p_offset == 0 && n_delta == 0)                                         \
+                        {                                                                         \
+                            if constexpr(warp_size == 32)                                         \
+                            {                                                                     \
+                                lds_load_bf_window_w32(s_fn_rd_ptr, v_bf[bf_wr_buf], p_base);     \
+                            }                                                                     \
+                            else                                                                  \
+                            {                                                                     \
+                                lds_load_bf_window(s_fn_rd_ptr, v_bf[bf_wr_buf], p_base);         \
+                            }                                                                     \
+                        }                                                                         \
+                        __builtin_amdgcn_sched_barrier(0);                                        \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+            if(DO_PREFETCH)                                                                       \
+            {                                                                                     \
                 __syncthreads();                                                                  \
                 lds_load_fn_tile((k) + 2);                                                        \
             }                                                                                     \
-            int bf_tail_buf = ((warp_size == 32 ? vec_tile * repeat_n : gemm_steps) / 8 - 1) & 0x1; \
-            _Pragma("unroll")                                                                     \
-            for (int p_offset = 0; p_offset < 8; p_offset += mma_pack_size * repeat_n) {           \
-                _Pragma("unroll")                                                                 \
-                for (int n_delta = 0; n_delta < repeat_n; n_delta++) {                             \
-                    int p_old = (warp_size == 32 ? vec_tile * repeat_n : gemm_steps) - 8 + p_offset + n_delta; \
-                    int kk_base = p_old / repeat_n;                                                \
-                    int n_old = p_old % repeat_n;                                                  \
-                    fp32xmma_t a_pack;                                                             \
-                    fp32xmma_t b_pack;                                                             \
-                    _Pragma("unroll")                                                             \
-                    for (int pack = 0; pack < mma_pack_size; pack++) {                             \
-                        int p = p_offset + pack * repeat_n + n_delta;                              \
-                        b_pack[pack] = v_bf[bf_tail_buf][p];                                       \
-                        a_pack[pack] = v_af[kk_base + pack];                                       \
-                    }                                                                              \
-                    v_cf[n_old] = MMA_F32_16X16X4(b_pack, a_pack, v_cf[n_old]);                    \
-                }                                                                                  \
-            }                                                                                      \
-            /* At the end of the body, not beside the fn prefetch: the tail MMAs still             \
-               read v_af, which under x_tdm came out of this very slot. */                         \
-            if (DO_PREFETCH) {                                                                     \
-                if constexpr (x_tdm) { lds_load_x_tile((k) + 2, (LDS_SLOT)); }                     \
-            }                                                                                      \
-        } while (0)
+            int bf_tail_buf =                                                                     \
+                ((warp_size == 32 ? vec_tile * repeat_n : gemm_steps) / 8 - 1) & 0x1;             \
+            _Pragma("unroll") for(int p_offset = 0; p_offset < 8;                                 \
+                                  p_offset += mma_pack_size * repeat_n)                           \
+            {                                                                                     \
+                _Pragma("unroll") for(int n_delta = 0; n_delta < repeat_n; n_delta++)             \
+                {                                                                                 \
+                    int p_old = (warp_size == 32 ? vec_tile * repeat_n : gemm_steps) - 8 +        \
+                                p_offset + n_delta;                                               \
+                    int kk_base = p_old / repeat_n;                                               \
+                    int n_old   = p_old % repeat_n;                                               \
+                    fp32xmma_t a_pack;                                                            \
+                    fp32xmma_t b_pack;                                                            \
+                    _Pragma("unroll") for(int pack = 0; pack < mma_pack_size; pack++)             \
+                    {                                                                             \
+                        int p        = p_offset + pack * repeat_n + n_delta;                      \
+                        b_pack[pack] = v_bf[bf_tail_buf][p];                                      \
+                        a_pack[pack] = v_af[kk_base + pack];                                      \
+                    }                                                                             \
+                    v_cf[n_old] = MMA_F32_16X16X4(b_pack, a_pack, v_cf[n_old]);                   \
+                }                                                                                 \
+            }                                                                                     \
+            /* At the end of the body, not beside the fn prefetch: the tail MMAs still            \
+               read v_af, which under x_tdm came out of this very slot. */                        \
+            if(DO_PREFETCH)                                                                       \
+            {                                                                                     \
+                if constexpr(x_tdm)                                                               \
+                {                                                                                 \
+                    lds_load_x_tile((k) + 2, (LDS_SLOT));                                         \
+                }                                                                                 \
+            }                                                                                     \
+        } while(0)
         // w_preshuffle_bf16: bf16 hi/lo MFMA; otherwise fp32 MFMA. The bf16 body (and the
         // gfx950-only mfma_f32_16x16x32_bf16 builtin) exists only in the gfx950 device
         // pass; every other arch compiles the fp32 path unconditionally, so the flag is
         // a no-op there (falls back to fp32).
 #if MHC_BF16_MFMA
-#define MHC_PRE_GEMM_STEP(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                    \
-        if constexpr (w_preshuffle_bf16) {                                   \
-            GEMM_LOOP_BODY_BF16(BUF, LDS_SLOT, k, DO_PREFETCH);           \
-        } else {                                                          \
-            GEMM_LOOP_BODY(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT);               \
+#define MHC_PRE_GEMM_STEP(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)              \
+        if constexpr(w_preshuffle_bf16)                                           \
+        {                                                                         \
+            GEMM_LOOP_BODY_BF16(BUF, LDS_SLOT, k, DO_PREFETCH, MHC_GEMM_TO_FP32); \
+        }                                                                         \
+        else                                                                      \
+        {                                                                         \
+            GEMM_LOOP_BODY(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT);                \
         }
 #elif defined(__gfx1250__) || defined(__gfx1250_strict__)
 #define MHC_PRE_GEMM_STEP(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                    \
@@ -956,8 +945,10 @@ namespace aiter {
 #undef MHC_PRE_GEMM_STEP
 #undef GEMM_LOOP_BODY
 #undef GEMM_LOOP_BODY_BF16
+#undef MHC_GEMM_TO_FP32
 #undef GEMM_LOOP_BODY_BF16_W32
 #undef MHC_PRE_X_CONSUME_F32
+#undef MHC_PRE_TO_FP32
 #undef MHC_PRE_X_CONSUME_W32
 #undef MHC_X_WAIT_KEEP
 #undef MHC_X_WAIT_DRAIN
@@ -1596,50 +1587,11 @@ namespace aiter {
         }
 
 #if __clang_major__ < 20
-#define MHC_POST_LOOP_BODY(BUF, i, prefetch)                                                   \
-        do                                                                                         \
-        {                                                                                          \
-            if constexpr(prefetch)                                                                 \
-            {                                                                                      \
-                s_wait_all_loadcnt(opus::number<x_load_waitcnt>{},                                 \
-                                   opus::number<residual_load_waitcnt>{});                         \
-                __builtin_amdgcn_s_barrier();                                                      \
-            }                                                                                      \
-            DTYPE_I* s_residual_rd_ptr = s_residual + BUF * (hc_mult * residual_block);            \
-            for(int j = 0; j < residual_block / (warp_size * ds_read_vec); j++)                    \
-            {                                                                                      \
-                opus::vector_t<float, ds_read_vec> res;                                            \
-                using DTYPE_I_vec = opus::vector_t<DTYPE_I, ds_read_vec>;                          \
-                int s_offset      = j * warp_size * ds_read_vec + lane_id * ds_read_vec;           \
-                for(int k = 0; k < ds_read_vec; k++)                                               \
-                {                                                                                  \
-                    res[k] = opus::scalar_to_fp32(v_x[BUF][j * ds_read_vec + k]) * post_mix_v;     \
-                }                                                                                  \
-                for(int h = 0; h < hc_mult; h++)                                                   \
-                {                                                                                  \
-                    DTYPE_I_vec x_vec    = *(reinterpret_cast<DTYPE_I_vec*>(                       \
-                        s_residual_rd_ptr + s_offset + h * residual_block));                    \
-                    float comb_mix_v_tmp = __builtin_bit_cast(                                     \
-                        float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, comb_mix_v), h)); \
-                    for(int k = 0; k < ds_read_vec; k++)                                           \
-                    {                                                                              \
-                        res[k] += opus::scalar_to_fp32(x_vec[k]) * comb_mix_v_tmp;                 \
-                    }                                                                              \
-                }                                                                                  \
-                store_vector<DTYPE_I, float, ds_read_vec>(                                         \
-                    g_out, res, warp_id * hidden_size + (i) * residual_block + s_offset);          \
-            }                                                                                      \
-            if constexpr(prefetch)                                                                 \
-            {                                                                                      \
-                v_x[BUF] =                                                                         \
-                    load_vector_nbytes<DTYPE_I, x_vec_size, x_load_bytes, 0, true, warp_size>(     \
-                        g_x, lane_id * ds_read_vec + residual_block * ((i) + 2));                  \
-                __builtin_amdgcn_s_barrier();                                                      \
-                lds_load_residual_tile((i) + 2);                                                   \
-            }                                                                                      \
-        } while(false);
+#define MHC_POST_TO_FP32 opus::scalar_to_fp32
 #else
-#define MHC_POST_LOOP_BODY(BUF, i, prefetch)                                                   \
+#define MHC_POST_TO_FP32 static_cast<float>
+#endif
+#define MHC_POST_LOOP_BODY(BUF, i, prefetch, TO_FP32)                                          \
         do                                                                                         \
         {                                                                                          \
             if constexpr(prefetch)                                                                 \
@@ -1656,7 +1608,7 @@ namespace aiter {
                 int s_offset      = j * warp_size * ds_read_vec + lane_id * ds_read_vec;           \
                 for(int k = 0; k < ds_read_vec; k++)                                               \
                 {                                                                                  \
-                    res[k] = static_cast<float>(v_x[BUF][j * ds_read_vec + k]) * post_mix_v;       \
+                    res[k] = TO_FP32(v_x[BUF][j * ds_read_vec + k]) * post_mix_v;                  \
                 }                                                                                  \
                 for(int h = 0; h < hc_mult; h++)                                                   \
                 {                                                                                  \
@@ -1666,7 +1618,7 @@ namespace aiter {
                         float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, comb_mix_v), h)); \
                     for(int k = 0; k < ds_read_vec; k++)                                           \
                     {                                                                              \
-                        res[k] += static_cast<float>(x_vec[k]) * comb_mix_v_tmp;                   \
+                        res[k] += TO_FP32(x_vec[k]) * comb_mix_v_tmp;                              \
                     }                                                                              \
                 }                                                                                  \
                 store_vector<DTYPE_I, float, ds_read_vec>(                                         \
@@ -1681,37 +1633,37 @@ namespace aiter {
                 lds_load_residual_tile((i) + 2);                                                   \
             }                                                                                      \
         } while(false);
-#endif
 
         int i = 0;
         for(; i + 3 < loop; i += 2) {
-            MHC_POST_LOOP_BODY(0, i, true);
-            MHC_POST_LOOP_BODY(1, i + 1, true);
+            MHC_POST_LOOP_BODY(0, i, true, MHC_POST_TO_FP32);
+            MHC_POST_LOOP_BODY(1, i + 1, true, MHC_POST_TO_FP32);
         }
 
         if (loop - i == 3) {
-            MHC_POST_LOOP_BODY(0, i, true);
+            MHC_POST_LOOP_BODY(0, i, true, MHC_POST_TO_FP32);
             s_wait_all_loadcnt(opus::number<x_load_waitcnt>{}, opus::number<residual_load_waitcnt>{});
             __builtin_amdgcn_s_barrier();
-            MHC_POST_LOOP_BODY(1, i + 1, false);
+            MHC_POST_LOOP_BODY(1, i + 1, false, MHC_POST_TO_FP32);
             s_wait_all_loadcnt(0_I, 0_I);
             __builtin_amdgcn_s_barrier();
-            MHC_POST_LOOP_BODY(0, i + 2, false);
+            MHC_POST_LOOP_BODY(0, i + 2, false, MHC_POST_TO_FP32);
         }
         else if(loop - i == 2) {
             s_wait_all_loadcnt(opus::number<x_load_waitcnt>{}, opus::number<residual_load_waitcnt>{});
             __builtin_amdgcn_s_barrier();
-            MHC_POST_LOOP_BODY(0, i, false);
+            MHC_POST_LOOP_BODY(0, i, false, MHC_POST_TO_FP32);
             s_wait_all_loadcnt(0_I, 0_I);
             __builtin_amdgcn_s_barrier();
-            MHC_POST_LOOP_BODY(1, i + 1, false);
+            MHC_POST_LOOP_BODY(1, i + 1, false, MHC_POST_TO_FP32);
         }
         else {
             s_wait_all_loadcnt(0_I, 0_I);
             __builtin_amdgcn_s_barrier();
-            MHC_POST_LOOP_BODY(0, i, false);
+            MHC_POST_LOOP_BODY(0, i, false, MHC_POST_TO_FP32);
         }
 #undef MHC_POST_LOOP_BODY
+#undef MHC_POST_TO_FP32
     }
 
     // The bytes a tensor's elements can reach, [first, last) from data_ptr.
@@ -1871,7 +1823,11 @@ namespace aiter {
             opus::static_for<hc_mult>([&](auto h) {
                 DTYPE_I_rvec stream = *(reinterpret_cast<DTYPE_I_rvec*>(s_streams + h.value * residual_block + col));
                 for(int k = 0; k < reduce_vec; k++) {
+#if __clang_major__ < 20
+                    const float v = opus::scalar_to_fp32(stream[k]);
+#else
                     const float v = static_cast<float>(stream[k]);
+#endif
                     if constexpr(reduce_mode == 1) {
                         acc[k] = acc[k] + mhc_post_reduce_opaque(pre_v[h.value] * v);
                     }
