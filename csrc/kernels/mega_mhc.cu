@@ -212,7 +212,11 @@ __device__ __forceinline__ float bf16_sqsum(bf16x8 x, float acc)
 #pragma unroll
         for(int i = 0; i < 8; ++i)
         {
+#if __clang_major__ < 20
+            const float value = opus::scalar_to_fp32(x[i]);
+#else
             const float value = static_cast<float>(x[i]);
+#endif
             acc               = fmaf(value, value, acc);
         }
     }
@@ -444,8 +448,13 @@ __device__ __forceinline__ void finish_last_split(float (&total)[TILE_M][SLOTS],
                 bf16x8 out;
 #pragma unroll
                 for(int e = 0; e < 8; ++e)
+#if __clang_major__ < 20
+                    out[e] = opus::fp32_to_bf16(opus::scalar_to_fp32(x[u][e]) * inv[u] *
+                                                opus::scalar_to_fp32(w[e]));
+#else
                     out[e] = opus::fp32_to_bf16(static_cast<float>(x[u][e]) * inv[u] *
                                                 static_cast<float>(w[e]));
+#endif
                 store_vector_nbytes<bf16, bf16, 8, 16, GROUP_NT>(
                     g_norm, out, (row + u * 8) * hidden + col);
                 quant.store(out, (row + u * 8) * hidden + col);
@@ -471,8 +480,13 @@ __device__ __forceinline__ void finish_last_split(float (&total)[TILE_M][SLOTS],
             bf16x8 w = load_vector_nbytes<bf16, 8, 16>(g_weight, col);
 #pragma unroll
             for(int e = 0; e < 8; ++e)
+#if __clang_major__ < 20
+                out[e] = opus::fp32_to_bf16(opus::scalar_to_fp32(x[e]) * total[r][25] *
+                                            opus::scalar_to_fp32(w[e]));
+#else
                 out[e] = opus::fp32_to_bf16(static_cast<float>(x[e]) * total[r][25] *
                                             static_cast<float>(w[e]));
+#endif
             store_vector_nbytes<bf16, bf16, 8, 16, GROUP_NT>(g_norm, out, r * hidden + col);
             quant.store(out, r * hidden + col);
         }
@@ -526,8 +540,13 @@ __device__ __forceinline__ void finish_last_split(float (&total)[TILE_M][SLOTS],
                         bf16x8 out;
 #pragma unroll
                         for(int e = 0; e < 8; ++e)
+#if __clang_major__ < 20
+                            out[e] = opus::fp32_to_bf16(opus::scalar_to_fp32(x[u][e]) * rstd *
+                                                        opus::scalar_to_fp32(w[u][e]));
+#else
                             out[e] = opus::fp32_to_bf16(static_cast<float>(x[u][e]) * rstd *
                                                         static_cast<float>(w[u][e]));
+#endif
                         store_vector_nbytes<bf16, bf16, 8, 16, norm_store_policy>(
                             g_norm, out, r * hidden + col);
                         quant.store(out, r * hidden + col);
@@ -570,8 +589,13 @@ __device__ __forceinline__ void finish_last_split(float (&total)[TILE_M][SLOTS],
                 bf16x8 out;
 #pragma unroll
                 for(int e = 0; e < 8; ++e)
+#if __clang_major__ < 20
+                    out[e] = opus::fp32_to_bf16(opus::scalar_to_fp32(x[u][e]) * total[r][25] *
+                                                opus::scalar_to_fp32(w[u][e]));
+#else
                     out[e] = opus::fp32_to_bf16(static_cast<float>(x[u][e]) * total[r][25] *
                                                 static_cast<float>(w[u][e]));
+#endif
                 store_vector_nbytes<bf16, bf16, 8, 16, norm_store_policy>(g_norm, out, i);
                 quant.store(out, i);
             }
@@ -591,7 +615,11 @@ __device__ __forceinline__ void finish_last_split(float (&total)[TILE_M][SLOTS],
 using f32x2 = opus::vector_t<float, 2>;
 __device__ __forceinline__ f32x2 bf16_pair_to_float(bf16x8 x, int e)
 {
+#if __clang_major__ < 20
+    return f32x2{opus::scalar_to_fp32(x[e]), opus::scalar_to_fp32(x[e + 1])};
+#else
     return f32x2{static_cast<float>(x[e]), static_cast<float>(x[e + 1])};
+#endif
 }
 __device__ __forceinline__ f32x2 broadcast_low_float(float a)
 {
@@ -2643,7 +2671,11 @@ __device__ __forceinline__ void generic_tiles(bf16* residual_out,
                     float v = static_cast<float>(current.x[c][e]) * post;
 #pragma unroll
                     for(int h = 0; h < 4; ++h)
+#if __clang_major__ < 20
+                        v = fmaf(opus::scalar_to_fp32(old_regs[h][e]), comb[h], v);
+#else
                         v = fmaf(static_cast<float>(old_regs[h][e]), comb[h], v);
+#endif
                     r[c][e] = opus::fp32_to_bf16(v);
                 }
                 store_vector_nbytes<bf16, bf16, 8, 16>(g_out,
@@ -2682,7 +2714,11 @@ __device__ __forceinline__ void generic_tiles(bf16* residual_out,
                 {
                     float v;
                     if constexpr(IDENTITY_PRE)
+#if __clang_major__ < 20
+                        v = opus::scalar_to_fp32(new_regs[0][e]);
+#else
                         v = static_cast<float>(new_regs[0][e]);
+#endif
                     else
                     {
                         v = 0;
