@@ -62,10 +62,10 @@ torch::Tensor convert(torch::Tensor input, int operation) {
     } else {
         TORCH_CHECK(operation == 0 || operation == 2);
         TORCH_CHECK(n % 2 == 0);
-#define LAUNCH(T) if (operation == 0) widen<T><<<(n + 255) / 256, 256, 0, stream>>>( \
-    reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<float>(), n); \
-    else scaled<T><<<(n + 255) / 256, 256, 0, stream>>>( \
-    reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<unsigned char>(), n)
+#define LAUNCH(T) if (operation == 0) { widen<T><<<(n + 255) / 256, 256, 0, stream>>>( \
+    reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<float>(), n); } \
+    else { scaled<T><<<(n + 255) / 256, 256, 0, stream>>>( \
+    reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<unsigned char>(), n); }
         if (input.scalar_type() == torch::kBFloat16) { LAUNCH(opus::bf16_t); }
         else if (input.scalar_type() == torch::kFloat16) { LAUNCH(opus::fp16_t); }
         else { TORCH_CHECK(input.scalar_type() == torch::kFloat32); LAUNCH(opus::fp32_t); }

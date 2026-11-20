@@ -1048,8 +1048,13 @@ __global__ void inverse_rope_group_quant_kernel(
                     if(hd >= ROPE_START)
                     {
                         const int cos_i = (hd - ROPE_START) >> 1;
+#if __clang_major__ < 20
+                        const float c  = opus::scalar_to_fp32(cos_row[cos_i]);
+                        const float sn = opus::scalar_to_fp32(sin_row[cos_i]);
+#else
                         const float c = static_cast<float>(cos_row[cos_i]);
                         const float sn = static_cast<float>(sin_row[cos_i]);
+#endif
                         const float even = vals[2 * i];
                         const float odd = vals[2 * i + 1];
                         vals[2 * i] = even * c + odd * sn;

@@ -814,12 +814,20 @@ __device__ __forceinline__ void post192_tiles(const bf16* residual,
         {
             float v = 0;
             if constexpr(IDENTITY_PRE)
+#if __clang_major__ < 20
+                v = opus::scalar_to_fp32(r[0][e]);
+#else
                 v = static_cast<float>(r[0][e]);
+#endif
             else
             {
 #pragma unroll
                 for(int st = 0; st < 4; ++st)
+#if __clang_major__ < 20
+                    v = collapse_fma<true>(opus::scalar_to_fp32(r[st][e]), pre[st], v);
+#else
                     v = collapse_fma<true>(static_cast<float>(r[st][e]), pre[st], v);
+#endif
             }
             collapsed[c][e] = opus::fp32_to_bf16(v);
         }
@@ -2668,7 +2676,11 @@ __device__ __forceinline__ void generic_tiles(bf16* residual_out,
 #pragma unroll
                 for(int e = 0; e < 8; ++e)
                 {
+#if __clang_major__ < 20
+                    float v = opus::scalar_to_fp32(current.x[c][e]) * post;
+#else
                     float v = static_cast<float>(current.x[c][e]) * post;
+#endif
 #pragma unroll
                     for(int h = 0; h < 4; ++h)
 #if __clang_major__ < 20
@@ -2724,7 +2736,11 @@ __device__ __forceinline__ void generic_tiles(bf16* residual_out,
                         v = 0;
 #pragma unroll
                         for(int h = 0; h < 4; ++h)
+#if __clang_major__ < 20
+                            v = collapse_fma<true>(opus::scalar_to_fp32(new_regs[h][e]), pre[h], v);
+#else
                             v = collapse_fma<true>(static_cast<float>(new_regs[h][e]), pre[h], v);
+#endif
                     }
                     collapsed[e] = opus::fp32_to_bf16(v);
                 }

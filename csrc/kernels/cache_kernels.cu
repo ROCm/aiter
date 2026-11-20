@@ -1894,12 +1894,24 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
                     const int dim     = dim0 + j;
                     const bool lead   = is_neox ? (dim < HALF) : (dim % 2 == 0);
                     const int cos_idx = is_neox ? (dim < HALF ? dim : dim - HALF) : dim / 2;
+#if __clang_major__ < 20
+                    const float cos_v = opus::scalar_to_fp32(cos_ptr[cos_idx]);
+#else
                     const float cos_v = static_cast<float>(cos_ptr[cos_idx]);
+#endif
+#if __clang_major__ < 20
+                    const float sin_v = opus::scalar_to_fp32(sin_ptr[cos_idx]);
+#else
                     const float sin_v = static_cast<float>(sin_ptr[cos_idx]);
+#endif
                     q_val[j] = lead ? (q_val[j] * cos_v - pair[j] * sin_v)
                                     : (q_val[j] * cos_v + pair[j] * sin_v);
                     // Match the separate RoPE path, which materializes q_pe before FP8 quant.
+#if __clang_major__ < 20
+                    q_val[j] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(q_val[j]));
+#else
                     q_val[j] = static_cast<float>(static_cast<scalar_t>(q_val[j]));
+#endif
                 }
             }
         }
@@ -2025,14 +2037,28 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
             {
                 // The no-RoPE DSA path materializes BF16 LN parameters and
                 // separate multiply/add operations before the BF16 output.
+#if __clang_major__ < 20
+                const float gamma =
+                    opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(norm_weight[dim]));
+#else
                 const float gamma = static_cast<float>(static_cast<scalar_t>(norm_weight[dim]));
+#endif
+#if __clang_major__ < 20
+                const float beta =
+                    opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(norm_bias[dim]));
+#else
                 const float beta = static_cast<float>(static_cast<scalar_t>(norm_bias[dim]));
+#endif
                 const float scaled = __fmul_rn(__fmul_rn(centered[e], inv_std), gamma);
                 k_val[e] = __fadd_rn(scaled, beta);
             }
             else
                 k_val[e] = centered[e] * inv_std * norm_weight[dim] + norm_bias[dim];
+#if __clang_major__ < 20
+            k_val[e] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(k_val[e]));
+#else
             k_val[e]      = static_cast<float>(static_cast<scalar_t>(k_val[e]));
+#endif
         }
     }
     if constexpr(ROPE_DIM > 0)
@@ -2079,11 +2105,23 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
             {
                 const bool lead   = is_neox ? (dim < K_HALF) : (dim % 2 == 0);
                 const int cos_idx = is_neox ? (dim < K_HALF ? dim : dim - K_HALF) : dim / 2;
+#if __clang_major__ < 20
+                const float cos_v = opus::scalar_to_fp32(cos_ptr[cos_idx]);
+#else
                 const float cos_v = static_cast<float>(cos_ptr[cos_idx]);
+#endif
+#if __clang_major__ < 20
+                const float sin_v = opus::scalar_to_fp32(sin_ptr[cos_idx]);
+#else
                 const float sin_v = static_cast<float>(sin_ptr[cos_idx]);
+#endif
                 k_val[e] = lead ? (k_val[e] * cos_v - k_pair[e] * sin_v)
                                 : (k_val[e] * cos_v + k_pair[e] * sin_v);
+#if __clang_major__ < 20
+                k_val[e] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(k_val[e]));
+#else
                 k_val[e] = static_cast<float>(static_cast<scalar_t>(k_val[e]));
+#endif
             }
         }
     }
@@ -2963,7 +3001,11 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
         {
 #pragma unroll
             for(int i = 0; i < VEC; ++i)
+#if __clang_major__ < 20
+                vout[i] = cvt(opus::scalar_to_fp32(o.x[i]), inv_scale);
+#else
                 vout[i] = cvt(static_cast<float>(o.x[i]), inv_scale);
+#endif
         }
         else if constexpr(IS_NEOX)
         {
