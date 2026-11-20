@@ -271,7 +271,11 @@ OPUS_D constexpr decltype(auto) fp4_to_bf16_scaled_x2(const S& s, float scale)
     return __builtin_amdgcn_cvt_scalef32_pk_bf16_fp4(packed, scale, 0);
 #else
     auto x = fp4_to_fp32_scaled_x2(s, scale);
+#if __clang_major__ < 20
+    return bf16x2_t{opus::scalar_from_fp32<bf16_t>(x[0]), opus::scalar_from_fp32<bf16_t>(x[1])};
+#else
     return bf16x2_t{static_cast<bf16_t>(x[0]), static_cast<bf16_t>(x[1])};
+#endif
 #endif
 }
 
@@ -684,7 +688,11 @@ OPUS_D decltype(auto) scaled_cast_div(const S& s, float scale)
     const int e         = pow2_div_exponent(scale);
     vector_t<fp32_t, N> divided;
     static_for<N>([&](auto i) {
+#if __clang_major__ < 20
+        divided[i.value] = __builtin_amdgcn_ldexpf(opus::scalar_to_fp32(s[i.value]), e);
+#else
         divided[i.value] = __builtin_amdgcn_ldexpf(static_cast<float>(s[i.value]), e);
+#endif
     });
     return scaled_cast<D>(divided, 1.0f);
 }
@@ -699,9 +707,15 @@ OPUS_D decltype(auto) scaled_cast_fp8_noclamp_div(const S& s, float scale)
     const int e = pow2_div_exponent(scale);
     vector_t<fp8_t, N> out;
     static_for<N / 2>([&](auto i) {
+#if __clang_major__ < 20
+        auto pair = fp32_to_fp8_div_x2_noclamp(fp32x2_t{opus::scalar_to_fp32(s[i.value * 2]),
+                                                        opus::scalar_to_fp32(s[i.value * 2 + 1])},
+                                               e);
+#else
         auto pair = fp32_to_fp8_div_x2_noclamp(
             fp32x2_t{static_cast<float>(s[i.value * 2]), static_cast<float>(s[i.value * 2 + 1])},
             e);
+#endif
         out[i.value * 2]     = pair[0];
         out[i.value * 2 + 1] = pair[1];
     });
@@ -756,7 +770,11 @@ OPUS_D decltype(auto) scaled_cast(const S& s, float inverted_scale)
 #endif
     {
         vector_t<fp32_t, N> fp32_vec;
+#if __clang_major__ < 20
+        static_for<N>([&](auto i) { fp32_vec[i.value] = opus::scalar_to_fp32(s[i.value]); });
+#else
         static_for<N>([&](auto i) { fp32_vec[i.value] = static_cast<float>(s[i.value]); });
+#endif
         return scaled_cast<D>(fp32_vec, inverted_scale);
     }
 }
@@ -792,7 +810,11 @@ OPUS_D decltype(auto) scaled_cast(const S& s, float inverted_scale)
 {
     constexpr index_t N = size<S>();
     vector_t<fp32_t, N> fp32_vec;
+#if __clang_major__ < 20
+    static_for<N>([&](auto i) { fp32_vec[i.value] = opus::scalar_to_fp32(s[i.value]); });
+#else
     static_for<N>([&](auto i) { fp32_vec[i.value] = static_cast<float>(s[i.value]); });
+#endif
     return scaled_cast<D>(fp32_vec, inverted_scale);
 }
 

@@ -309,7 +309,11 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
     }
 
     constexpr int intra_thread_loop = __builtin_ctz(vec_size);
@@ -590,18 +594,30 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
         {
             const int even = 2 * i;
             const int odd  = even + 1;
+#if __clang_major__ < 20
+            const float x = opus::scalar_to_fp32(a[even]);
+            const float y = opus::scalar_to_fp32(a[odd]);
+            const float c = opus::scalar_to_fp32(c_vec[i]);
+            const float s = opus::scalar_to_fp32(s_vec[i]);
+#else
             const float x  = static_cast<float>(a[even]);
             const float y  = static_cast<float>(a[odd]);
             const float c  = static_cast<float>(c_vec[i]);
             const float s  = static_cast<float>(s_vec[i]);
+#endif
             af[even]       = x * c - y * s;
             af[odd]        = y * c + x * s;
             // round_rope: the rotated value as the input dtype holds it, as a
             // RoPE that writes its output back (a bf16 model's) leaves it
             if(round_rope)
             {
+#if __clang_major__ < 20
+                af[even] = opus::scalar_to_fp32(opus::scalar_from_fp32<DTYPE_I>(af[even]));
+                af[odd]  = opus::scalar_to_fp32(opus::scalar_from_fp32<DTYPE_I>(af[odd]));
+#else
                 af[even] = static_cast<float>(static_cast<DTYPE_I>(af[even]));
                 af[odd]  = static_cast<float>(static_cast<DTYPE_I>(af[odd]));
+#endif
             }
         }
     }
@@ -610,7 +626,11 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
 #pragma unroll
         for(int i = 0; i < vec_size; i++)
         {
+#if __clang_major__ < 20
+            af[i] = opus::scalar_to_fp32(a[i]);
+#else
             af[i] = static_cast<float>(a[i]);
+#endif
         }
     }
 
@@ -980,10 +1000,17 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
         {
             const int even = 2 * i;
             const int odd  = even + 1;
+#if __clang_major__ < 20
+            const float x = opus::scalar_to_fp32(a[even]);
+            const float y = opus::scalar_to_fp32(a[odd]);
+            const float c = opus::scalar_to_fp32(c_vec[i]);
+            const float s = opus::scalar_to_fp32(s_vec[i]);
+#else
             const float x  = static_cast<float>(a[even]);
             const float y  = static_cast<float>(a[odd]);
             const float c  = static_cast<float>(c_vec[i]);
             const float s  = static_cast<float>(s_vec[i]);
+#endif
             af[even]       = x * c - y * s;
             af[odd]        = y * c + x * s;
         }
@@ -993,7 +1020,11 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
 #pragma unroll
         for(int i = 0; i < vec_size; i++)
         {
+#if __clang_major__ < 20
+            af[i] = opus::scalar_to_fp32(a[i]);
+#else
             af[i] = static_cast<float>(a[i]);
+#endif
         }
     }
 
@@ -1235,7 +1266,11 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        af[i] = opus::scalar_to_fp32(a[i]);
+#else
         af[i] = static_cast<float>(a[i]);
+#endif
         square_sum += af[i] * af[i];
     }
 
@@ -1254,7 +1289,11 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
     {
+#if __clang_major__ < 20
+        af[i] = af[i] * opus::scalar_to_fp32(w[i]);
+#else
         af[i] = af[i] * static_cast<float>(w[i]);
+#endif
     }
 
     if(col_offset >= rope_start)
@@ -1272,8 +1311,13 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
             const int odd  = even + 1;
             const float x  = af[even];
             const float y  = af[odd];
+#if __clang_major__ < 20
+            const float c = opus::scalar_to_fp32(c_vec[i]);
+            const float s = opus::scalar_to_fp32(s_vec[i]);
+#else
             const float c  = static_cast<float>(c_vec[i]);
             const float s  = static_cast<float>(s_vec[i]);
+#endif
             af[even]       = x * c - y * s;
             af[odd]        = y * c + x * s;
         }

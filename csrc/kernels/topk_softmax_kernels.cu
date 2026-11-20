@@ -91,7 +91,11 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
+#if __clang_major__ < 20
+        threadData = max(opus::scalar_to_fp32(input[idx]), threadData);
+#else
         threadData    = max(static_cast<float>(input[idx]), threadData);
+#endif
     }
 
     const float maxElem = block_reduce<float, aiter::Max, TPB, true>(threadData, aiter::Max());
@@ -106,7 +110,11 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
+#if __clang_major__ < 20
+        threadData += exp((opus::scalar_to_fp32(input[idx]) - float_max));
+#else
         threadData += exp((static_cast<float>(input[idx]) - float_max));
+#endif
     }
 
     const auto Z = block_reduce<float, aiter::Sum, TPB, true>(threadData, sum);
@@ -119,9 +127,14 @@ __launch_bounds__(TPB) __global__
 
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
+#if __clang_major__ < 20
+        const float val = exp((opus::scalar_to_fp32(input[thread_row_offset + ii]) - float_max)) *
+                          normalizing_factor;
+#else
         const float val =
             exp((static_cast<float>(input[thread_row_offset + ii]) - float_max)) *
             normalizing_factor;
+#endif
         output[output_row_offset + ii] = val;
     }
 }
@@ -365,7 +378,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         for(int shared_idx = thread_group_idx; shared_idx < NUM_SHARED_EXPERTS; shared_idx += THREADS_PER_ROW)
         {
             // Load shared expert logit at row's end (perfectly coalesced across threads)
+#if __clang_major__ < 20
+            const float logit = opus::scalar_to_fp32(thread_row_ptr[NUM_EXPERTS + shared_idx]);
+#else
             const float logit = static_cast<float>(thread_row_ptr[NUM_EXPERTS + shared_idx]);
+#endif
 
             // Apply scoring function using constexpr dispatch
             float score;
@@ -679,7 +696,11 @@ __launch_bounds__(TPB) __global__
         const int output_idx = token_idx * output_stride + expert_idx;
 
         // Apply sigmoid: 1 / (1 + exp(-x))
+#if __clang_major__ < 20
+        const float x = opus::scalar_to_fp32(shared_gating_input[input_idx]);
+#else
         const float x = static_cast<float>(shared_gating_input[input_idx]);
+#endif
         const float sigmoid_val = 1.0f / (1.0f + expf(-x));
         shared_weights[output_idx] = sigmoid_val;
     }
@@ -786,7 +807,11 @@ __global__ void moe_sum_kernel(scalar_t* __restrict__ out,         // [..., d]
 #pragma unroll
         for(int k = 0; k < TOPK; ++k)
         {
+#if __clang_major__ < 20
+            x += opus::scalar_to_fp32(input[token_idx * TOPK * d + k * d + idx]);
+#else
             x += static_cast<float>(input[token_idx * TOPK * d + k * d + idx]);
+#endif
         }
         out[token_idx * d + idx] = static_cast<scalar_t>(x);
     }
@@ -948,7 +973,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         AccessType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
         for(int jj = 0; jj < ELTS_PER_LDG; ++jj)
         {
+#if __clang_major__ < 20
+            row_chunk_vec_ptr[ii][jj] = opus::scalar_to_fp32(vec[jj]);
+#else
             row_chunk_vec_ptr[ii][jj] = static_cast<float>(vec[jj]);
+#endif
         }
     }
 
@@ -986,7 +1015,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
 #pragma unroll
                 for(int j = 0; j < ELTS_PER_LDG; ++j)
                 {
+#if __clang_major__ < 20
+                    thread_acc += opus::scalar_to_fp32(hv[j]) * opus::scalar_to_fp32(gv[j]);
+#else
                     thread_acc += static_cast<float>(hv[j]) * static_cast<float>(gv[j]);
+#endif
                 }
             }
             const float logit = multithread_reduce(
