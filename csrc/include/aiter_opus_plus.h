@@ -630,7 +630,11 @@ OPUS_D decltype(auto) scaled_cast(const S& s, float inverted_scale)
 {
     constexpr index_t N = size<S>();
     vector_t<fp32_t, N> fp32_vec;
+#if __clang_major__ < 20
+    static_for<N>([&](auto i) { fp32_vec[i.value] = opus::scalar_to_fp32(s[i.value]); });
+#else
     static_for<N>([&](auto i) { fp32_vec[i.value] = static_cast<float>(s[i.value]); });
+#endif
     return scaled_cast<D>(fp32_vec, inverted_scale);
 }
 

@@ -488,7 +488,11 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         else
         {
             for(size_t j = 0; j < thread_data_size; ++j)
+#if __clang_major__ < 20
+                absMax = max(absMax, mx_amax_abs<DTYPE_I>(opus::scalar_to_fp32(thread_data[j])));
+#else
                 absMax = max(absMax, mx_amax_abs<DTYPE_I>(static_cast<float>(thread_data[j])));
+#endif
         }
         absMax = multithread_reduce(absMax, aiter::Max(), num_thread_per_group);
 
@@ -990,7 +994,11 @@ __device__ auto data_to_per_row_scale(const DTYPE_I* __restrict__ input,
                 vec_nxt = load_vector_nbytes<DTYPE_I, vec_size_i, load_chunk_bytes>(buffer_i, vec_idx * vec_size_i);
             for(size_t j = 0; j < vec_size_i; j++)
             {
+#if __clang_major__ < 20
+                absMax = max(absMax, abs(opus::scalar_to_fp32(vec_cur[j])));
+#else
                 absMax = max(absMax, abs(static_cast<float>(vec_cur[j])));
+#endif
             }
             vec_cur = vec_nxt;
         }
@@ -1001,7 +1009,11 @@ __device__ auto data_to_per_row_scale(const DTYPE_I* __restrict__ input,
 #pragma unroll
         for(size_t j = 0; j < vec_size_i; j++)
         {
+#if __clang_major__ < 20
+            absMax = max(absMax, abs(opus::scalar_to_fp32(vec_cur[j])));
+#else
             absMax = max(absMax, abs(static_cast<float>(vec_cur[j])));
+#endif
         }
     }
     // double load core loop end

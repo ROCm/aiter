@@ -359,7 +359,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             // NaN loads as -inf, so it ranks with the -inf logits, above the
             // NaN that marks a selected expert: a row of them still yields k
             // distinct ids instead of repeating the first one.
-            const float v             = static_cast<float>(vec[jj]);
+#if __clang_major__ < 20
+            const float v = opus::scalar_to_fp32(vec[jj]);
+#else
+            const float v = static_cast<float>(vec[jj]);
+#endif
             row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }

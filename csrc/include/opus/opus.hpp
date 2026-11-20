@@ -1268,6 +1268,36 @@ OPUS_CAST_DEFINE(fp32, fp8)
 OPUS_CAST_DEFINE(fp32, fp32)
 OPUS_CAST_DEFINE(i8, fp32)
 OPUS_CAST_DEFINE(fp32, i8)
+#if __clang_major__ < 20
+
+// Scalar conversions that are safe for every opus element type. Before clang 20
+// bf16_t is `unsigned short`, so static_cast<float>(bf16) and static_cast<bf16_t>(float)
+// are integer conversions of the raw bits; these route bf16 through the bit-level
+// helpers instead. Other types, and every type on clang >= 20, use static_cast.
+template<typename T>
+OPUS_D constexpr float scalar_to_fp32(const T& x) {
+#if __clang_major__ < 20
+    if constexpr (std::is_same_v<remove_cvref_t<T>, bf16_t>) return bf16_to_fp32(x); else
+#endif
+    return static_cast<float>(x);
+}
+template<typename T>
+OPUS_D constexpr T scalar_from_fp32(const float& x) {
+#if __clang_major__ < 20
+    if constexpr (std::is_same_v<remove_cvref_t<T>, bf16_t>) return fp32_to_bf16(x, number<0>{}); else
+#endif
+    return static_cast<T>(x);
+}
+template<typename D, typename S>
+OPUS_D constexpr D scalar_cast(const S& x) {
+#if __clang_major__ < 20
+    if constexpr (!std::is_same_v<remove_cvref_t<S>, D> &&
+                  (std::is_same_v<remove_cvref_t<S>, bf16_t> || std::is_same_v<D, bf16_t>))
+        return scalar_from_fp32<D>(scalar_to_fp32(x)); else
+#endif
+    return static_cast<D>(x);
+}
+#endif
 
 
 #define OPUS_DEFINE_DPACKS(name_, storage_, bits_, is_signed_) \
