@@ -344,7 +344,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         AccessType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
         for(int jj = 0; jj < ELTS_PER_LDG; ++jj)
         {
+#if __clang_major__ < 20
+            row_chunk_vec_ptr[ii][jj] = opus::scalar_to_fp32(vec[jj]);
+#else
             row_chunk_vec_ptr[ii][jj] = static_cast<float>(vec[jj]);
+#endif
         }
     }
 
