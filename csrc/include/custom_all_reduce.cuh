@@ -2772,7 +2772,7 @@ __global__ void __launch_bounds__(1024, 1)
             for(int v = 0; v < pack_size; ++v)
 #if __clang_major__ < 20
                 if constexpr(std::is_same_v<T, opus::bf16_t>)
-                    vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+                    vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
                 else
                     vec[v] += res[v];
 #else
@@ -3406,7 +3406,7 @@ __global__ void __launch_bounds__(1024, 1)
         for(int v = 0; v < pack_size; ++v)
 #if __clang_major__ < 20
             if constexpr(std::is_same_v<T, opus::bf16_t>)
-                vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
             else
                 vec[v] += res[v];
 #else
@@ -3482,7 +3482,7 @@ __global__ void __launch_bounds__(1024, 1)
         {
 #if __clang_major__ < 20
             if constexpr(std::is_same_v<T, opus::bf16_t>)
-                vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
             else
                 vec[v] += res[v];
 #else
@@ -3535,7 +3535,7 @@ __global__ void __launch_bounds__(1024, 1)
         for(int v = 0; v < pack_size; ++v)
 #if __clang_major__ < 20
             if constexpr(std::is_same_v<T, opus::bf16_t>)
-                vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
             else
                 vec[v] += res[v];
 #else
