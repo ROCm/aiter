@@ -94,7 +94,7 @@ __launch_bounds__(TPB) __global__
         const int idx = thread_row_offset + ii;
         // NaN loads as -inf so one invalid expert cannot poison the row's max
         // and sum; it ends up with probability 0, like a -inf logit.
-        threadData    = max(fmaxf(opus::cast<opus::fp32_t>(input[idx]), -INFINITY), threadData);
+        threadData = max(fmaxf(opus::cast<opus::fp32_t>(input[idx]), -INFINITY), threadData);
     }
 
     const float maxElem = block_reduce<float, aiter::Max, TPB, true>(threadData, aiter::Max());
@@ -127,10 +127,11 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const float val =
-            dead_row ? 0.f
-                     : exp((fmaxf(opus::cast<opus::fp32_t>(input[thread_row_offset + ii]), -INFINITY) -
-                            float_max)) *
-                           normalizing_factor;
+            dead_row
+                ? 0.f
+                : exp((fmaxf(opus::cast<opus::fp32_t>(input[thread_row_offset + ii]), -INFINITY) -
+                       float_max)) *
+                      normalizing_factor;
         output[output_row_offset + ii] = val;
     }
 }
@@ -359,7 +360,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             // NaN loads as -inf, so it ranks with the -inf logits, above the
             // NaN that marks a selected expert: a row of them still yields k
             // distinct ids instead of repeating the first one.
-            const float v = opus::cast<opus::fp32_t>(vec[jj]);
+            const float v             = opus::cast<opus::fp32_t>(vec[jj]);
             row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }

@@ -967,7 +967,11 @@ __global__
 #pragma unroll
         for(int i = 0; i < kVec; i++)
         {
+#if __clang_major__ < 20
+            const float x = opus::scalar_to_fp32(v[i]);
+#else
             const float x = static_cast<float>(v[i]);
+#endif
             sum[i] += x;
             sq += x * x;
         }
