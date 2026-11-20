@@ -118,7 +118,8 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
 
 def run(args):
     rank, world, device = _setup_dist()
-    net = NETWORKS["v4_pro"]
+    net = NETWORKS[args.network]
+    act_kw = {k: net[k] for k in ("act", "situ_beta", "situ_linear_beta") if k in net}
     experts, topk = net["experts"], net["topk"]
     local_experts = experts // world
     try:
@@ -232,6 +233,7 @@ def run(args):
                         net["inter_dim"],
                         experts,
                         net["swiglu_limit"],
+                        **act_kw,
                     )
                     rel_ref = _rel_l2(out_g[rows], ref)
                     rel_main = _rel_l2(out_g[rows], out_m[rows])
@@ -282,6 +284,7 @@ def run(args):
                 net["inter_dim"],
                 experts,
                 net["swiglu_limit"],
+                **act_kw,
             )
             rel_ref = _rel_l2(out, ref)
             ok = rel_ref < args.rtol and _all_true(
@@ -295,6 +298,25 @@ def run(args):
                 )
             if not ok:
                 failures.append("empty ranks / masked slots")
+            # A row count passed in masks the rows past it bit-identically to a -1 fill of their ids.
+            n = 10
+            valid = [10, 7, 0, 10, 3, 10, 1, 9][rank % 8]
+            xi, wi, ii = x[:n].clone(), w[:n].clone(), ids[:n].clone()
+            filled = ii.clone()
+            filled[valid:] = -1
+            expect = moe.forward_small_m(xi, wi, filled, max_tokens=n)[:n].clone()
+            _barrier()
+            num_rows = torch.tensor([valid], dtype=torch.int32, device=device)
+            got = moe.forward_small_m(xi, wi, ii, max_tokens=n, num_rows=num_rows)
+            got = got[:n].clone()
+            _barrier()
+            mism = int((got != expect).any(dim=-1).sum().item())
+            ok = _all_true(mism == 0, device)
+            if rank == 0:
+                verdict = "PASS" if ok else "FAIL"
+                print(f"[EDGE] num_rows vs -1 fill mismatched_rows={mism} {verdict}")
+            if not ok:
+                failures.append("num_rows mask")
             # Skewed routes: the rank holding the hot experts sends FP8 rows and reads cached weights, the others
             # keep BF16 rows, so the combine reads both formats.
             hot = torch.arange(topk, dtype=ids.dtype, device=device)
@@ -320,6 +342,7 @@ def run(args):
                     net["inter_dim"],
                     experts,
                     net["swiglu_limit"],
+                    **act_kw,
                 )
                 rel_ref = _rel_l2(out, ref)
                 ok = rel_ref < args.rtol and _all_true(
@@ -552,6 +575,7 @@ def main():
         print(f"[SKIP] the small- and large-input paths need gfx950, got {get_gfx()}")
         return
     p = argparse.ArgumentParser()
+    p.add_argument("--network", choices=sorted(NETWORKS), default="v4_pro")
     p.add_argument("--mtpr", type=int, default=8192)
     p.add_argument("--slots", type=int, default=61)
     p.add_argument("--seed", type=int, default=7)

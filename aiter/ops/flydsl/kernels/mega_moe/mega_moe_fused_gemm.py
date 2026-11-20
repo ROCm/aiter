@@ -20,6 +20,7 @@ from flydsl.expr.typing import (
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.typing import as_ir_value as _raw
 
+from ..act import situ_mul, tanh_via_sigmoid_f32
 from ..mxfp4_gemm_common import _lds_swizzle_mask as lds_swizzle_mask
 from ..mxfp4_gemm_common import (
     flat_buffer_view,
@@ -75,6 +76,8 @@ class Stage1Config:
     swizzle_a: bool = True
     work_shards: int = 8
     payload_chunk_rows: int = 0
+    # Large-input path: send each token once per destination rank; GEMM1 gathers A rows by index.
+    dest_payload: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,17 +193,24 @@ def _large_config(
         tile_n=512 if inter_dim >= 2048 else 256,
         num_waves=8,
         grid_mult=1,
-        num_dispatch_cu=_scale_dispatch_cu(96, experts_per_rank),
+        # Kimi-K3 (latent 3584) with dest payload: 128 measured -0.81% over 4 rounds vs 192.
+        num_dispatch_cu=128 if model_dim < 4096 else _scale_dispatch_cu(96, experts_per_rank),
         mfma_amajor=True,
-        async_a_copy=True,
+        # Kimi-K3 (latent 3584): synchronous A copy measured -1.4% at 2048 rows/rank on top of
+        # the Stage2 BN256 change below (a4w4; a8w4 unchanged within noise).
+        async_a_copy=model_dim >= 4096,
         use_tile_resource=True,
         b_nt=0,
         work_shards=4,
         payload_chunk_rows=384,
+        # Measured -6.4% on Kimi-K3 (latent 3584) real routing; DeepSeek-V4 is still slower with it.
+        dest_payload=model_dim < 4096,
     )
     stage2 = Stage2Config(
         block_m=64,
-        block_n=128 if model_dim < 4096 else 256,
+        # Kimi-K3 (latent 3584): BN256 with the synchronous A copy above measured -5% to -7% (a4w4)
+        # and -2% to -5% (a8w4) at MTPR 2048/4096/8192 and 1K-8K rows/rank vs BN128, real routing.
+        block_n=256,
         persist=True,
         persist_cu=240,
         use_nt=False,
@@ -235,8 +245,9 @@ def select_mega_moe_config(
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
     if tokens > mtpr:
         raise ValueError(f"tokens={tokens} exceeds mtpr={mtpr}")
-    if experts_per_rank <= 0 or experts_per_rank > 64:
-        raise ValueError(f"experts_per_rank must be in [1, 64], got {experts_per_rank}")
+    # Kimi-K3 EP8 has 112 experts per rank (config class 128).
+    if experts_per_rank <= 0 or experts_per_rank > 128:
+        raise ValueError(f"experts_per_rank must be in [1, 128], got {experts_per_rank}")
     if model_dim <= 0 or inter_dim <= 0:
         raise ValueError(f"invalid model shape {model_dim}x{inter_dim}")
     return _select_config(
@@ -369,6 +380,7 @@ class ATileLoader:
         swizzle=False,
         x_tensor=None,
         async_copy=False,
+        a_dtype="fp8",
     ):
         self._sort_block_m = sort_block_m
         self._k_step_bytes = k_step_bytes
@@ -379,17 +391,21 @@ class ATileLoader:
         self._wave = self._tx // 64
         self._x_tensor = x_tensor
         self._async_copy = bool(async_copy)
+        # FP4 rows hold half the bytes of FP8 rows: 8 instead of 16 chunks of 16 bytes per K step.
+        self._is_fp4 = a_dtype == "fp4"
+        assert self._is_fp4 or a_dtype == "fp8"
+        self._chunks_per_row = k_step_bytes // 16
         assert x_tensor is not None
         if const_expr(self._async_copy):
             assert total_threads % 64 == 0
-            assert (sort_block_m * 16) % total_threads == 0
+            assert (sort_block_m * self._chunks_per_row) % total_threads == 0
             assert row_bytes % 16 == 0 and k_step_bytes % 16 == 0
             self._dma_atom = fx.make_copy_atom(
                 fx.rocdl.BufferCopyLDS128b(),
                 128,
             )
 
-    def for_tile(self, tile_row_base_i32, valid_rows_i32=None):
+    def for_tile(self, tile_row_base_i32, valid_rows_i32=None, m_tile=None):
         """Precompute LDS and tile-local global offsets for one M tile.
 
         valid_rows_i32 clamps the buffer's num_records: padding rows read back as 0 without touching memory.
@@ -435,13 +451,17 @@ class ATileLoader:
             row_byte = row * fx.Int32(self._row_bytes)
             if const_expr(self._swizzle):
                 col_i32 = chunk * fx.Int32(4)
-                swz = row * fx.Int32(row_stride_i32) + (
-                    col_i32 ^ ((row & fx.Int32(15)) << fx.Int32(2))
-                )
+                swz = row * fx.Int32(row_stride_i32) + (col_i32 ^ self._swizzle_mask_i32(row))
                 lds_byte = swz * fx.Int32(4)
             else:
                 lds_byte = lin * fx.Int32(16)
             self._chunks.append((lds_byte, row_byte + chunk * fx.Int32(16)))
+
+    def _swizzle_mask_i32(self, row):
+        # Per-row XOR bank swizzle in i32 columns (must match AS2RLoader.load_operand).
+        if const_expr(self._is_fp4):
+            return (row & fx.Int32(14)) << fx.Int32(1)
+        return (row & fx.Int32(15)) << fx.Int32(2)
 
     def load_regs(self, k_step_byte_off):
         """Read this K-step's 16-B chunks gmem->reg (VMEM); only the K-step offset varies. Returns (lds_off, vec4)."""
@@ -475,21 +495,26 @@ class ATileLoader:
             fx.Float8E4M3FN,
             lds_dst.ptr,
         )
-        total_chunks = self._sort_block_m * 16
+        cpr = self._chunks_per_row
+        total_chunks = self._sort_block_m * cpr
         for round_base in range_constexpr(
             0,
             total_chunks,
             self._total_threads,
         ):
             physical = fx.Int32(round_base) + fx.Int32(self._tx)
-            row = physical // fx.Int32(16)
-            physical_chunk = physical % fx.Int32(16)
-            if const_expr(self._swizzle):
+            row = physical // fx.Int32(cpr)
+            physical_chunk = physical % fx.Int32(cpr)
+            if const_expr(self._swizzle and self._is_fp4):
+                logical_chunk = physical_chunk ^ ((row & fx.Int32(14)) >> fx.Int32(1))
+            elif const_expr(self._swizzle):
                 logical_chunk = physical_chunk ^ (row & fx.Int32(15))
             else:
                 logical_chunk = physical_chunk
             src_byte = (
-                row * fx.Int32(self._row_bytes) + koff + logical_chunk * fx.Int32(16)
+                self._row_byte(round_base // self._total_threads, row)
+                + koff
+                + logical_chunk * fx.Int32(16)
             )
             src = fx.slice(
                 self._tile_dma,
@@ -502,14 +527,83 @@ class ATileLoader:
             )
             fx.copy(self._dma_atom, src, dst)
 
+    def _row_byte(self, round_index, row):
+        # Byte offset of tile row `row` (copy round `round_index`) in the tile buffer.
+        return row * fx.Int32(self._row_bytes)
+
+
+class IndexedATileLoader(ATileLoader):
+    """A rows gathered by index: tile row r reads payload row row_map[row base + r] & 0xFFFFFF.
+
+    The payload has `source_rows` rows (one per source token plus a zero sentinel for padding rows).
+    With dense_tile_rows the tile row base is m_tile * sort_block_m, so the row-map loads do not wait
+    for the tile_row_base load.
+    """
+
+    def __init__(self, *, row_map_rsrc, source_rows, dense_tile_rows=False, **kwargs):
+        super().__init__(**kwargs)
+        self._row_map_rsrc = row_map_rsrc
+        self._source_rows = int(source_rows)
+        self._dense_tile_rows = bool(dense_tile_rows)
+        assert self._source_rows > 0
+        assert self._source_rows * self._row_bytes < (1 << 31), "indexed payload exceeds the buffer ABI"
+        # One copy round covers whole rows; the indexed scale stage reuses the same row per thread.
+        assert self._k_step_bytes == (128 if self._is_fp4 else 256)
+        assert self._total_threads % self._chunks_per_row == 0
+
+    def for_tile(self, tile_row_base_i32, valid_rows_i32=None, m_tile=None):
+        assert valid_rows_i32 is None, "indexed A rows take no valid-row clamp"
+        row_base = tile_row_base_i32
+        if const_expr(self._dense_tile_rows and m_tile is not None):
+            row_base = m_tile * fx.Int32(self._sort_block_m)
+        input_bytes = self._source_rows * self._row_bytes
+        input_view = fx.Tensor(
+            fx.make_view(fx.get_iter(self._x_tensor), fx.make_layout(input_bytes, 1))
+        )
+        nrec = fx.Int32(input_bytes)
+        self._tile_rsrc = _make_buffer(
+            input_view, fx.Int32, 4, max_size=False, num_records_bytes=nrec
+        )
+        if const_expr(self._async_copy):
+            input_buffer = fx.rocdl.make_buffer_tensor(
+                input_view, max_size=False, num_records_bytes=nrec
+            )
+            self._tile_dma = fx.logical_divide(input_buffer, fx.make_layout(1, 1))
+        chunks_per_row = self._k_step_bytes // 16
+        row_stride_i32 = self._k_step_bytes // 4
+        total_chunks = self._sort_block_m * chunks_per_row
+        self._chunks = []
+        # Payload row of each copy round, shared with IndexedAScaleLoader.stage.
+        self.source_rows_by_round = []
+        for c in range_constexpr(0, total_chunks, self._total_threads):
+            lin = fx.Int32(c) + fx.Int32(self._tx)
+            row = lin // fx.Int32(chunks_per_row)
+            chunk = lin % fx.Int32(chunks_per_row)
+            packed = _buffer_load(self._row_map_rsrc, row_base + row, fx.Int32)
+            source_row = packed & fx.Int32(0xFFFFFF)
+            self.source_rows_by_round.append(source_row)
+            row_byte = source_row * fx.Int32(self._row_bytes)
+            if const_expr(self._swizzle):
+                col_i32 = chunk * fx.Int32(4)
+                swz = row * fx.Int32(row_stride_i32) + (col_i32 ^ self._swizzle_mask_i32(row))
+                lds_byte = swz * fx.Int32(4)
+            else:
+                lds_byte = lin * fx.Int32(16)
+            self._chunks.append((lds_byte, row_byte + chunk * fx.Int32(16)))
+
+    def _row_byte(self, round_index, row):
+        return self.source_rows_by_round[round_index] * fx.Int32(self._row_bytes)
+
 
 class AS2RLoader:
-    """Load one FP8 MFMA A operand from row-major LDS."""
+    """Load one FP8 (or FP4) MFMA A operand from row-major LDS."""
 
-    def __init__(self, *, k_step_bytes, swizzle=False):
+    def __init__(self, *, k_step_bytes, swizzle=False, a_dtype="fp8"):
         self._k_step_bytes = k_step_bytes
         self._swizzle = swizzle
         self._lane = fx.thread_idx.x % 64
+        self._is_fp4 = a_dtype == "fp4"
+        assert self._is_fp4 or a_dtype == "fp8"
 
     def _load_16b(self, lds_src, i32_off):
         # add_offset+recast preserves the LDS address space.
@@ -526,10 +620,15 @@ class AS2RLoader:
         klane4 = fx.Int32(self._lane // 16) * fx.Int32(4)
 
         def _c(col):  # per-row XOR bank swizzle (must match ATileLoader.store)
+            if const_expr(self._swizzle and self._is_fp4):
+                return col ^ ((row & fx.Int32(14)) << fx.Int32(1))
             if const_expr(self._swizzle):
                 return col ^ ((row & fx.Int32(15)) << fx.Int32(2))
             return col
 
+        if const_expr(self._is_fp4):
+            # FP4: 32 K values per lane are one contiguous 16-byte chunk (same layout as the B operand).
+            return self._load_16b(lds_src, row_i32 + _c(klane4 + fx.Int32(ksub * 16)))
         col_lo = klane4 + fx.Int32(ksub * 32)
         lo = self._load_16b(lds_src, row_i32 + _c(col_lo)).bitcast(fx.Int64)
         hi = self._load_16b(lds_src, row_i32 + _c(col_lo + fx.Int32(16))).bitcast(
@@ -690,19 +789,70 @@ class AScaleLoader:
         return Vec(v, dtype=fx.Uint8)[0].to(fx.Int32)
 
 
-class MfmaScaleGU:
-    """Gate/up scaled-MFMA atoms for FP8 A x FP4 B."""
+class IndexedAScaleLoader(AScaleLoader):
+    """A scales gathered by index, in the same LDS layout as AScaleLoader.
 
-    def __init__(self, *, m_repeat, num_acc_n):
+    Copy slot (round, thread) handles 16-byte group (thread % 16) of tile row (slot // 16): the same row
+    IndexedATileLoader.for_tile resolved for that round and thread, so no second row-map load.
+    """
+
+    def __init__(self, *, a_gather, **kwargs):
+        super().__init__(**kwargs)
+        self._a_gather = a_gather
+        # Copy slots per row = A chunks per row (16 FP8 / 8 FP4), so slot (round, thread) maps to the
+        # row the A gather resolved for the same (round, thread).
+        self._slots_per_row = a_gather._chunks_per_row
+        assert self._n_scale % 16 == 0 and self._n_scale // 16 <= self._slots_per_row
+
+    def stage(self, lds_ascale, tile_row_base_i32):
+        groups_per_row = self._n_scale // 16
+        spr = self._slots_per_row
+        rounds = self._a_gather.source_rows_by_round
+        assert len(rounds) * self._total_threads == self._sort_block_m * spr
+
+        @flyc.jit
+        def copy_group(slot: fx.Int32, source_row: fx.Int32):
+            row = slot // fx.Int32(spr)
+            group = slot % fx.Int32(spr)
+            if group < fx.Int32(groups_per_row):
+                v = _buffer_load(
+                    self._rsrc,
+                    source_row * fx.Int32(groups_per_row) + group,
+                    fx.Int32,
+                    4,
+                )
+                lin = row * fx.Int32(groups_per_row) + group
+                dst = fx.make_view(
+                    fx.add_offset(
+                        fx.recast_iter(fx.Int32, lds_ascale.ptr), lin * fx.Int32(4)
+                    ),
+                    fx.make_layout(4, 1),
+                )
+                fragment = fx.make_rmem_tensor(4, fx.Int32)
+                fragment.store(v)
+                fx.copy(
+                    fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32), fragment, dst
+                )
+
+        for r in range_constexpr(len(rounds)):
+            copy_group(fx.Int32(r * self._total_threads) + fx.Int32(self._tx), rounds[r])
+
+
+class MfmaScaleGU:
+    """Gate/up scaled-MFMA atoms for FP8 (or FP4) A x FP4 B."""
+
+    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8"):
         self._m_repeat = m_repeat
         self._num_acc_n = num_acc_n
+        self._is_fp4 = a_dtype == "fp4"
+        assert self._is_fp4 or a_dtype == "fp8"
         self._atoms = {
             (osa, osb): fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(
                     16,
                     16,
                     128,
-                    fx.Float8E4M3FN,
+                    fx.Float4E2M1FN if self._is_fp4 else fx.Float8E4M3FN,
                     fx.Float4E2M1FN,
                     opsel_a=osa,
                     opsel_b=osb,
@@ -719,7 +869,7 @@ class MfmaScaleGU:
     def _mfma(self, a_op, b_op, acc, sa_v, sb_v, ksub, ia, jb):
         opsel_a = ksub * _PACK + ia
         opsel_b = ksub * _PACK + jb
-        a_frag = fx.make_rmem_tensor(8, fx.Int32)
+        a_frag = fx.make_rmem_tensor(4 if self._is_fp4 else 8, fx.Int32)
         b_frag = fx.make_rmem_tensor(4, fx.Int32)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
         a_frag.store(Vec(a_op))
@@ -839,13 +989,17 @@ class MfmaScaleGU:
 
 
 class SiluQuantEpilogue:
-    """SwiGLU followed by FP8 quantization and per-32 E8M0 output scales."""
+    """SwiGLU or SiTUv2 followed by FP8 (or FP4) quantization and per-32 E8M0 output scales."""
 
     # fmt: off
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, swiglu_limit=0.0, always_valid=False, out_tensor=None,
-        out_cache_modifier=0):
+        out_cache_modifier=0, act="silu", situ_beta=1.0, situ_linear_beta=1.0, out_dtype="fp8"):
     # fmt: on
+        self._is_fp4 = out_dtype == "fp4"
+        assert self._is_fp4 or out_dtype == "fp8"
+        # Bytes of one output row: FP4 packs two values per byte.
+        self._out_row_bytes = inter_dim // 2 if self._is_fp4 else inter_dim
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
         self._sorted_rsrc = sorted_rsrc
@@ -858,6 +1012,15 @@ class SiluQuantEpilogue:
         self._num_waves = num_waves
         self._lds_out = lds_out
         self._swiglu_limit = float(swiglu_limit)
+        self._act = act
+        self._situ_beta = float(situ_beta)
+        self._situ_linear_beta = float(situ_linear_beta)
+        assert act in ("silu", "situv2"), f"unsupported fused GEMM1 act {act!r}"
+        if act == "situv2":
+            assert self._situ_beta > 0.0 and self._situ_linear_beta > 0.0, \
+                "situv2 requires positive beta / linear_beta"
+            # The staged situv2 epilogue (gemm_util.py) has no clamp; refuse rather than diverge from it.
+            assert self._swiglu_limit <= 0, "situv2 does not take a swiglu_limit clamp"
         self._always_valid = always_valid
         self._out_tensor = out_tensor
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to other CUs' consumers.
@@ -875,12 +1038,23 @@ class SiluQuantEpilogue:
         for mi in range_constexpr(self._m_repeat):
             for ni in range_constexpr(gui_n):
                 g_idx = mi * self._num_acc_n + ni * _PACK
-                out.append(self._silu_mul(acc[g_idx], acc[g_idx + 1]))
+                out.append(self._act_mul(acc[g_idx], acc[g_idx + 1]))
         return out
 
-    def _silu_mul(self, gate_v4, up_v4):
+    def _act_mul(self, gate_v4, up_v4):
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
+        if const_expr(self._act == "situv2"):
+            # Same math and rounding order as the staged epilogue (gemm_util.py); betas are compile-time.
+            b = fx.Float32(self._situ_beta)
+            br = fx.Float32(1.0 / self._situ_beta)
+            lb = fx.Float32(self._situ_linear_beta)
+            lbr = fx.Float32(1.0 / self._situ_linear_beta)
+            elems = [
+                situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
+                for i in range_constexpr(4)
+            ]
+            return Vec.from_elements(elems, fx.Float32)
         if self._swiglu_limit <= 0:
             elems = [self._silu(gv[i]) * uv[i] for i in range_constexpr(4)]
             return Vec.from_elements(elems, fx.Float32)
@@ -897,18 +1071,20 @@ class SiluQuantEpilogue:
             store_cm = self._out_cache_modifier
         combined = self._combine(acc)
         n_per = len(combined) // self._m_repeat
+        out_elem = fx.Int8 if const_expr(self._is_fp4) else fx.Int16
+        orb = self._out_row_bytes
         if self._out_tensor is not None:
             tile_iter = fx.add_offset(
                 fx.get_iter(self._out_tensor),
-                fx.Int64(tile_i32) * fx.Int64(self._sort_block_m * self._inter_dim),
+                fx.Int64(tile_i32) * fx.Int64(self._sort_block_m * orb),
             )
             tile_view = fx.Tensor(fx.make_view(tile_iter, fx.make_layout(1, 1)))
             out_rsrc = _make_buffer(
                 tile_view,
-                fx.Int16,
+                out_elem,
                 max_size=False,
-                num_records_bytes=(fx.Int32(self._sort_block_m * self._inter_dim) if valid_rows_i32 is None
-                                   else valid_rows_i32 * fx.Int32(self._inter_dim)),
+                num_records_bytes=(fx.Int32(self._sort_block_m * orb) if valid_rows_i32 is None
+                                   else valid_rows_i32 * fx.Int32(orb)),
             )
         else:
             out_rsrc = self._out_rsrc
@@ -952,14 +1128,14 @@ class SiluQuantEpilogue:
             if const_expr(self._always_valid):
                 valid = fx.Boolean(True)
                 out_row_base = (
-                    row * fx.Int32(self._inter_dim)
+                    row * fx.Int32(orb)
                     if self._out_tensor is not None
-                    else row_g * fx.Int32(self._inter_dim)
+                    else row_g * fx.Int32(orb)
                 )
             else:
                 tok = _buffer_load(self._sorted_rsrc, slot, fx.Int32)
                 valid = tok < fx.Int32(self._tokens)
-                out_row_base = slot * fx.Int32(self._inter_dim)
+                out_row_base = slot * fx.Int32(orb)
             if const_expr(valid_rows_i32 is not None):
                 valid = valid & (row < valid_rows_i32)
             for nr in range_constexpr(n_reps):
@@ -975,18 +1151,28 @@ class SiluQuantEpilogue:
                 for off in (1, 2, 4, 8):
                     m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
                 max_rounded = (m.bitcast(fx.Int32) + fx.Int32(0x400000)) & fx.Int32(0xFF800000)
-                _e = (max_rounded >> fx.Int32(23)) - fx.Int32(8)
+                # E8M0 = exponent of the rounded max minus that of the format's largest power of two
+                # (FP4 E2M1: 4 = 2^2, FP8 E4M3: 256 = 2^8), as in the staged epilogue (gemm_util.py).
+                _e = (max_rounded >> fx.Int32(23)) - fx.Int32(2 if self._is_fp4 else 8)
                 e8m0_v = (_e > fx.Int32(0)).select(_e, fx.Int32(0))
                 quant_scale = ((fx.Int32(254) - e8m0_v) << fx.Int32(23)).bitcast(fx.Float32)
                 gcol = out_tile_base + col0
 
-                scaled0 = v0 * quant_scale
-                scaled1 = v1 * quant_scale
-                packed = rocdl.cvt_pk_fp8_f32(T.i32, scaled0, scaled1, fx.Int32(0), 0)
-                short_raw = fx.Int32(packed).to(fx.Int16)
-                out_byte = out_row_base + gcol
-                out_byte = valid.select(out_byte, fx.Int32(0x40000000))
-                _buffer_store(out_rsrc, out_byte // fx.Int32(2), short_raw, fx.Int16, cache_modifier=store_cm)
+                if const_expr(self._is_fp4):
+                    dequant_scale = (e8m0_v << fx.Int32(23)).bitcast(fx.Float32)
+                    packed = rocdl.cvt_scalef32_pk_fp4_f32(T.i32, fx.Int32(0), v0, v1, dequant_scale, 0)
+                    byte_raw = fx.Int32(packed).to(fx.Int8)
+                    out_byte = out_row_base + gcol // fx.Int32(2)
+                    out_byte = valid.select(out_byte, fx.Int32(0x40000000))
+                    _buffer_store(out_rsrc, out_byte, byte_raw, fx.Int8, cache_modifier=store_cm)
+                else:
+                    scaled0 = v0 * quant_scale
+                    scaled1 = v1 * quant_scale
+                    packed = rocdl.cvt_pk_fp8_f32(T.i32, scaled0, scaled1, fx.Int32(0), 0)
+                    short_raw = fx.Int32(packed).to(fx.Int16)
+                    out_byte = out_row_base + gcol
+                    out_byte = valid.select(out_byte, fx.Int32(0x40000000))
+                    _buffer_store(out_rsrc, out_byte // fx.Int32(2), short_raw, fx.Int16, cache_modifier=store_cm)
 
                 col_s = gcol >> fx.Int32(5)
                 is_writer = (gcol & fx.Int32(31)) == fx.Int32(0)
@@ -1026,7 +1212,9 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     last = fx.Int32(K_ITERS - 1)
     tile_row_base = _buffer_load(trb_rsrc, m_tile, fx.Int32)
     b_row = sched.gate_base_row(expert) + n_tile_base
-    a_gather.for_tile(tile_row_base, None if rows_rsrc is None else _buffer_load(rows_rsrc, m_tile, fx.Int32))
+    a_gather.for_tile(
+        tile_row_base, None if rows_rsrc is None else _buffer_load(rows_rsrc, m_tile, fx.Int32), m_tile=m_tile
+    )
     if const_expr(pipe_weights):
         if const_expr(async_a_copy):
             a_gather.prefetch_to_lds(
@@ -1347,9 +1535,17 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     model_dim, inter_dim, sort_block_m, tile_n, num_waves, n_per_wave, wave_id,
     m_repeat, num_acc_n, a_k_step_bytes, total_threads, k_iters, a_lds_i32, n_tiles,
     expert_offset, b_cache_modifier, swizzle_a, pipe_weights, mfma_amajor, async_a_copy,
-    use_tile_resource, swiglu_limit=0.0, rows_rsrc=None, lookahead=0, out_cache_modifier=0):
+    use_tile_resource, swiglu_limit=0.0, rows_rsrc=None, lookahead=0, out_cache_modifier=0,
+    act="silu", situ_beta=1.0, situ_linear_beta=1.0, row_map_rsrc=None, source_rows=0,
+    a_dtype="fp8", out_dtype="fp8"):
     # fmt: on
-    """Build the GEMM1 atoms and return its expert resolver and tile runner."""
+    """Build the GEMM1 atoms and return its expert resolver and tile runner.
+
+    a_dtype / out_dtype pick FP8 or FP4 for the A rows and the activation output (a8w4 / a4w4).
+
+    With row_map_rsrc, A rows and scales are gathered from a payload of source_rows rows through the
+    row map (low 24 bits); tile row bases must then be m_tile * sort_block_m.
+    """
     sched = TileScheduler(
         expert_rsrc=expert_rsrc,
         inter_dim=inter_dim,
@@ -1358,11 +1554,17 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     n_wave_base = wave_id * fx.Int32(n_per_wave)
 
     # fmt: off
-    a_gather = ATileLoader(row_bytes=model_dim, sort_block_m=sort_block_m,
+    a_kw = dict(row_bytes=model_dim // (2 if a_dtype == "fp4" else 1), sort_block_m=sort_block_m,
         k_step_bytes=a_k_step_bytes, total_threads=total_threads, swizzle=swizzle_a,
-        x_tensor=x_tensor, async_copy=async_a_copy)
+        x_tensor=x_tensor, async_copy=async_a_copy, a_dtype=a_dtype)
     # fmt: on
-    a_s2r = AS2RLoader(k_step_bytes=a_k_step_bytes, swizzle=swizzle_a)
+    indexed = row_map_rsrc is not None
+    if indexed:
+        a_gather = IndexedATileLoader(row_map_rsrc=row_map_rsrc, source_rows=source_rows,
+            dense_tile_rows=True, **a_kw)
+    else:
+        a_gather = ATileLoader(**a_kw)
+    a_s2r = AS2RLoader(k_step_bytes=a_k_step_bytes, swizzle=swizzle_a, a_dtype=a_dtype)
     b_loader = BWeightLoader(
         w_rsrc=w_rsrc,
         num_acc_n=num_acc_n,
@@ -1370,19 +1572,22 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         cache_modifier=b_cache_modifier,
     )
     b_scale = BScaleLoader(scale_rsrc=sw_rsrc, num_acc_n=num_acc_n, model_dim=model_dim)
-    a_scale = AScaleLoader(
+    s_kw = dict(
         scale_rsrc=sx_rsrc,
         m_repeat=m_repeat,
         model_dim=model_dim,
         sort_block_m=sort_block_m,
         total_threads=total_threads,
     )
-    mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n)
+    a_scale = IndexedAScaleLoader(a_gather=a_gather, **s_kw) if indexed else AScaleLoader(**s_kw)
+    mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
     # fmt: off
     epi = SiluQuantEpilogue(out_rsrc=out_rsrc, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0,
+        out_dtype=out_dtype,
         inter_dim=inter_dim, m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
         num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
-        out_tensor=out_tensor if use_tile_resource else None, out_cache_modifier=out_cache_modifier)
+        out_tensor=out_tensor if use_tile_resource else None, out_cache_modifier=out_cache_modifier,
+        act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta)
     # fmt: on
 
     def _decode(flat):

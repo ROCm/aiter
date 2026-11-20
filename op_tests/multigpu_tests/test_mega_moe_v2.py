@@ -66,6 +66,17 @@ NETWORKS = {
         "situ_beta": 4.0,
         "situ_linear_beta": 25.0,
     },
+    # Kimi-K3 with 16 EPLB redundant experts: 912 physical experts, 114 per rank.
+    "kimi_k3_eplb16": {
+        "model_dim": 3584,
+        "inter_dim": 3072,
+        "experts": 912,
+        "topk": 16,
+        "swiglu_limit": 0.0,
+        "act": "situv2",
+        "situ_beta": 4.0,
+        "situ_linear_beta": 25.0,
+    },
 }
 
 
@@ -397,19 +408,28 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
         runtime = moe._large_m
         if runtime is None:
             raise AssertionError("large-M path was requested but did not activate")
-        if runtime._s1_op.indexed_payload:
-            raise AssertionError("large-M path must use a non-indexed payload")
+        # The destination payload (AITER_MEGA_LARGE_M_DEST_PAYLOAD=1) is indexed by source token.
+        dest_payload = bool(getattr(runtime, "dest_payload", False))
+        if runtime._s1_op.indexed_payload != dest_payload:
+            raise AssertionError(
+                f"large-M payload indexed={runtime._s1_op.indexed_payload}, expected {dest_payload}"
+            )
+        payload_kind = "dest-indexed" if dest_payload else "non-indexed"
         config = runtime._active_config
+        # _large_config uses stage2 block_n 128 below model_dim 4096 (e.g. Kimi-K3 latent 3584).
+        expected_bn = 512 if x.shape[-1] >= 4096 else 256
         if (
             config.stage1.num_waves != 8
             or config.stage2.block_m != 64
-            or config.stage2.block_n * (config.stage1.num_waves // 4) != 512
+            or config.stage2.block_n * (config.stage1.num_waves // 4) != expected_bn
         ):
-            raise AssertionError("large-M path did not select its NW8/BN512 emitter")
+            raise AssertionError(
+                f"large-M path did not select its NW8/BN{expected_bn} emitter"
+            )
         if rank == 0:
             print(
-                "[LARGE-M] active=PASS payload=non-indexed "
-                "emitter=NW8/BN512 bf16_launches=2",
+                f"[LARGE-M] active=PASS payload={payload_kind} "
+                f"emitter=NW8/BN{expected_bn} bf16_launches=2",
                 flush=True,
             )
     if main_output is not None:

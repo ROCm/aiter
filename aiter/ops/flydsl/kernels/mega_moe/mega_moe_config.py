@@ -40,6 +40,8 @@ INDEXED_PAYLOAD_MIN_MTPR = MAX_MTPR_CLASS
 REFERENCE_EXPERTS_PER_RANK = 48
 R1_EXPERTS_PER_RANK = 32
 KIMI_K3_EXPERTS_PER_RANK = 112
+# Kimi-K3 EP8 with EPLB redundant experts (896 + 8k); epr 128 exceeds MAX_FANOUT_SEGMENTS.
+K3_EPLB_EXPERTS_PER_RANKS = tuple(range(113, 128))
 # Per-network tuning is keyed by the full (experts_per_rank, model_dim,
 # inter_dim) identity, not by experts-per-rank alone: other networks can share
 # an experts-per-rank (e.g. GLM-5.2 also has 32) yet have a different model
@@ -841,6 +843,8 @@ class NetworkProfile:
     tuner: Callable[[MegaMoEConfig, _TuningContext], MegaMoEConfig]
     family_experts_per_rank: tuple[int, ...] = ()
     fp4_prelude: bool = False
+    # Also run ``tuner`` for the family profiles (only when it does not depend on epr).
+    tune_family: bool = False
 
 
 _NETWORKS = (
@@ -862,7 +866,13 @@ _NETWORKS = (
         fp4_prelude=True,
     ),
     NetworkProfile(
-        "kimi_k3", KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM, _tune_kimi_k3
+        "kimi_k3",
+        KIMI_K3_EXPERTS_PER_RANK,
+        K3_MODEL_DIM,
+        K3_INTER_DIM,
+        _tune_kimi_k3,
+        K3_EPLB_EXPERTS_PER_RANKS,
+        tune_family=True,
     ),
     NetworkProfile(
         "v41_flash_ep2",
@@ -1012,7 +1022,9 @@ def select_mega_moe_config(
     # silently retune its FP4 path. EPLB families inherit their profile's prelude.
     if apply_fp4 and profile is not None and profile.fp4_prelude:
         config = _fp4_common_prelude(config, ctx)
-    if profile is not None and experts_per_rank == profile.experts_per_rank:
+    if profile is not None and (
+        experts_per_rank == profile.experts_per_rank or profile.tune_family
+    ):
         config = profile.tuner(config, ctx)
     if (
         a_dtype == ACTIVATION_FP4

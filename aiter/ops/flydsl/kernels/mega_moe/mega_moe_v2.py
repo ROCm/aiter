@@ -43,6 +43,24 @@ def _small_m_mtprs(mtprs) -> tuple[int, ...]:
     return tuple(mtprs)
 
 
+# Layouts the large-input path is validated on (EP8 a8w4):
+# (model_dim, inter_dim, experts, topk, swiglu_limit, activation).
+LARGE_M_PROFILES = {
+    "deepseek_v4_pro": (7168, 3072, 384, 6, 10.0, ("silu",)),
+    "kimi_k3": (3584, 3072, 896, 16, 0.0, ("situv2", 4.0, 25.0)),
+    # Kimi-K3 with EPLB redundant experts: 896 + 8k physical experts (113..127 per rank).
+    **{
+        f"kimi_k3_eplb_r{8 * k}": (3584, 3072, 896 + 8 * k, 16, 0.0, ("situv2", 4.0, 25.0))
+        for k in range(1, 16)
+    },
+}
+# The small-input path is validated on the same layouts (any MTPR <= 512).
+SMALL_M_PROFILES = LARGE_M_PROFILES
+# Capacities the large-input path may be built at; buffers scale with MTPR, the config does not.
+# Smaller capacities let it fit next to a large KV cache (Kimi-K3 TP8 DCP1).
+LARGE_M_MTPRS = (2048, 4096, 8192)
+
+
 def large_m_eligible(
     *,
     enabled: bool,
@@ -57,21 +75,23 @@ def large_m_eligible(
     swiglu_limit: float,
     fanout_masks: tuple[int, ...] = (),
     act: str = "silu",
+    situ_beta: float = 1.0,
+    situ_linear_beta: float = 1.0,
 ) -> bool:
-    """Whether the large-input path supports this layout (EP8 DeepSeek-V4 a8w4)."""
+    """Whether the large-input path supports this layout (EP8 a8w4 DeepSeek-V4-Pro or Kimi-K3).
+
+    a4w4 (MXFP4 activations) is supported on the Kimi-K3 layouts (latent 3584).
+    """
+    # SiLU ignores the SiTU betas, so they are not part of its profile.
+    activation = (act,) if act == "silu" else (act, float(situ_beta), float(situ_linear_beta))
+    layout = (model_dim, inter_dim, experts, topk, float(swiglu_limit), activation)
     return (
         enabled
         and arch.split(":", 1)[0] == "gfx950"
         and world_size == 8
-        and model_dim == 7168
-        and inter_dim == 3072
-        and experts == 384
-        and experts // world_size == 48
-        and topk == 6
-        and quant == "a8w4"
-        and max_tok_per_rank == 8192
-        and swiglu_limit == 10.0
-        and act == "silu"
+        and layout in LARGE_M_PROFILES.values()
+        and (quant == "a8w4" or (quant == "a4w4" and model_dim == 3584))
+        and max_tok_per_rank in LARGE_M_MTPRS
         and not fanout_masks
     )
 
@@ -90,24 +110,25 @@ def small_m_eligible(
     swiglu_limit: float,
     fanout_masks: tuple[int, ...] = (),
     act: str = "silu",
+    situ_beta: float = 1.0,
+    situ_linear_beta: float = 1.0,
 ) -> bool:
-    """Whether the small-input path supports this layout (EP8 DeepSeek-V4 a8w4).
+    """Whether the small-input path supports this layout (EP8 a8w4 DeepSeek-V4-Pro or Kimi-K3).
 
     The kernel splits its work across 8 XCDs by XCC id, so it needs the 8-XCD
     (256-CU) gfx950 parts; a 4-XCD part would leave half the work unclaimed.
     """
+    activation = (
+        (act,) if act == "silu" else (act, float(situ_beta), float(situ_linear_beta))
+    )
+    layout = (model_dim, inter_dim, experts, topk, float(swiglu_limit), activation)
     return (
         enabled
         and arch.split(":", 1)[0] == "gfx950"
         and num_cu == 256
         and world_size == 8
-        and model_dim == 7168
-        and inter_dim == 3072
-        and experts == 384
-        and topk == 6
+        and layout in SMALL_M_PROFILES.values()
         and quant == "a8w4"
-        and swiglu_limit == 10.0
-        and act == "silu"
         and not fanout_masks
     )
 
@@ -125,7 +146,8 @@ class MegaMoEV2:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, large_m_enabled: bool | None = None,
-        small_m_mtprs: tuple[int, ...] = (256, 512)):
+        small_m_mtprs: tuple[int, ...] = (256, 512), shared_expert_dims: tuple = (),
+        fuse_shared: bool | None = None, large_m_quant: str | None = None):
     # fmt: on
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
@@ -214,6 +236,13 @@ class MegaMoEV2:
             if large_m_enabled is None
             else bool(large_m_enabled)
         )
+        # The large-input path may use MXFP4 activations (a4w4) while the other paths stay at `quant`;
+        # the weights are the same. None follows AITER_MEGA_LARGE_M_A4W4.
+        if large_m_quant is None:
+            large_m_quant = "a4w4" if envs.AITER_MEGA_LARGE_M_A4W4 else quant
+        if large_m_quant not in ("a4w4", "a8w4"):
+            raise ValueError(f"large_m_quant must be 'a4w4' or 'a8w4', got {large_m_quant!r}")
+        self.large_m_quant = large_m_quant
         if large_m_eligible(
             enabled=enable_large_m,
             arch=device_arch,
@@ -222,11 +251,13 @@ class MegaMoEV2:
             inter_dim=self.inter_dim,
             experts=self.experts,
             topk=self.topk,
-            quant=quant,
+            quant=large_m_quant,
             max_tok_per_rank=self.mtpr,
             swiglu_limit=self.swiglu_limit,
             fanout_masks=self._initial_fanout_masks,
             act=self.act,
+            situ_beta=self.situ_beta,
+            situ_linear_beta=self.situ_linear_beta,
         ):
             large_m_args = {
                 "rank": self.rank,
@@ -235,7 +266,7 @@ class MegaMoEV2:
                 "inter_dim": self.inter_dim,
                 "experts": self.experts,
                 "topk": self.topk,
-                "quant": quant,
+                "quant": large_m_quant,
                 "w1": w1,
                 "w1_scale": w1_scale,
                 "w2": self.w2,
@@ -243,6 +274,9 @@ class MegaMoEV2:
                 "max_tok_per_rank": self.mtpr,
                 "mega_scheme": mega_scheme,
                 "swiglu_limit": self.swiglu_limit,
+                "act": self.act,
+                "situ_beta": self.situ_beta,
+                "situ_linear_beta": self.situ_linear_beta,
                 "state_slots": self.large_m_state_slots,
             }
             from .mega_moe_large_m import LargeMRuntime
@@ -264,6 +298,8 @@ class MegaMoEV2:
             swiglu_limit=self.swiglu_limit,
             fanout_masks=self._initial_fanout_masks,
             act=self.act,
+            situ_beta=self.situ_beta,
+            situ_linear_beta=self.situ_linear_beta,
         ):
             from .mega_moe_small_m import SmallMRuntime
 
@@ -283,6 +319,11 @@ class MegaMoEV2:
                     w2_scale=self.w2_scale,
                     max_tok_per_rank=m,
                     swiglu_limit=self.swiglu_limit,
+                    act=self.act,
+                    situ_beta=self.situ_beta,
+                    situ_linear_beta=self.situ_linear_beta,
+                    shared_dims=tuple(shared_expert_dims),
+                    fuse_shared=fuse_shared,
                 )
                 for m in _small_m_mtprs(small_m_mtprs)
             ]
@@ -295,7 +336,20 @@ class MegaMoEV2:
         """Largest per-rank token count forward_small_m accepts (0 when disabled)."""
         return self._small_m.mtpr if self._small_m is not None else 0
 
-    def forward_small_m(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True):
+    @property
+    def small_m_fuse_shared(self) -> bool:
+        """Whether forward_small_m(shared=rows) can run the shared expert inside the kernel."""
+        return bool(self._small_m_runtimes) and self._small_m_runtimes[0].fuse_shared
+
+    def _small_m_runtime(self, max_tokens):
+        need = int(max_tokens)
+        runtime = next((r for r in self._small_m_runtimes if r.mtpr >= need), None)
+        if runtime is None:
+            raise ValueError(f"{need} tokens exceed the largest small-input mtpr {self._small_m.mtpr}")
+        return runtime
+
+    def forward_small_m(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, num_rows=None,
+                        shared=None):
         """Run the small-input single kernel.
 
         The caller must make the same main/small-input choice on every EP rank for a
@@ -303,17 +357,17 @@ class MegaMoEV2:
         max row count of this call over all EP ranks and picks the runtime; it must
         be the same on every rank (the runtimes share no protocol state either), so
         it has no per-rank default. ``topk_ids`` may contain -1 (skipped, contributing zero).
+        ``num_rows`` (int32 device scalar, optional): rows at or past it are skipped the same way.
+        ``shared``: see SmallMRuntime.forward (returns a pair).
         """
         if self._small_m is None:
             raise RuntimeError("small-input path is not enabled (set AITER_MEGA_SMALL_M=1)")
         need = int(max_tokens)
         if need < int(x_bf16.shape[0]):
             raise ValueError(f"max_tokens={need} is below this rank's {int(x_bf16.shape[0])} rows")
-        runtime = next((r for r in self._small_m_runtimes if r.mtpr >= need), None)
-        if runtime is None:
-            raise ValueError(f"{need} tokens exceed the largest small-input mtpr {self._small_m.mtpr}")
+        runtime = self._small_m_runtime(need)
         return runtime.forward(
-            x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output
+            x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output, num_rows=num_rows, shared=shared
         )
 
     @property
@@ -344,15 +398,18 @@ class MegaMoEV2:
         if self._large_m is not None:
             self._large_m.select_layer_state(layer_slot)
 
-    def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
-        """Bind weights for the main path and the optional small- and large-input runtimes."""
+    def bind_weights(self, w1, w1_scale, w2, w2_scale, shared=None) -> None:
+        """Bind weights for the main path and the optional small- and large-input runtimes.
+
+        ``shared``: (gu_w, gu_s, dn_w, dn_s) of the layer's shared expert for the small-input kernel
+        (the layout of mega_moe_small_m_shared.shared_weight_layout), or None."""
         weights = (w1, w1_scale, w2, w2_scale)
         # Everything that can refuse runs before any binding changes, so a refusal leaves the main,
         # small- and large-input paths on the previous weights together.
         check_bindable(weights, self._weight_spec)
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
         for runtime in self._small_m_runtimes:
-            runtime.w2_dispatch_table(w2, w2_scale)
+            runtime.w2_dispatch_table(w2, w2_scale, shared)
         self._s1_w1 = w1_bytes
         self._s1_w1_scale = w1_scale_bytes
         self.w2 = w2
@@ -361,14 +418,14 @@ class MegaMoEV2:
         if self._large_m is not None:
             self._large_m.bind_weights(*weights)
         for runtime in self._small_m_runtimes:
-            runtime.bind_weights(*weights)
+            runtime.bind_weights(*weights, shared=shared)
 
-    def bind_layer(self, layer_slot: int, w1, w1_scale, w2, w2_scale) -> None:
+    def bind_layer(self, layer_slot: int, w1, w1_scale, w2, w2_scale, shared=None) -> None:
         """Bind a stable layer slot and its weights without resetting state; a refused
         slot or weight binding changes neither."""
         if self._large_m is not None and not 0 <= int(layer_slot) < self._large_m.state_slots:
             raise ValueError(f"layer_slot={layer_slot} outside [0, {self._large_m.state_slots})")
-        self.bind_weights(w1, w1_scale, w2, w2_scale)
+        self.bind_weights(w1, w1_scale, w2, w2_scale, shared=shared)
         self.select_layer_state(layer_slot)
 
     def preload_aot_bundles(self):
@@ -380,6 +437,11 @@ class MegaMoEV2:
             runtime.preload_aot_bundle()
         if self._large_m is not None:
             self._large_m.preload_aot_bundle()
+
+    def preload_small_m_mask_rows(self):
+        """Load the ``forward_small_m(num_rows=...)`` kernels, so their first use does not compile."""
+        for runtime in self._small_m_runtimes:
+            runtime.preload_aot_bundle(mask_rows=True)
 
     def _build_fused_stage1(self, w1, w1_scale):
         from .mega_moe_prepare import (
