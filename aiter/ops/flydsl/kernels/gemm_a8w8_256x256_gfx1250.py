@@ -2183,11 +2183,12 @@ def launch_gemm_a8w8_256x256(
             # one cross-lane max, no bf16 staging. Values are first rounded to
             # the output dtype, as the bf16 store does, so the codes match
             # quantize_fp8 of that output (amax floored at 1e-10, e8m0 ceil).
+            # The per-group step and the scale-row store are shared with the
+            # batched kernel's accumulator quant (gemm_a8w8_gfx1250.py).
             from aiter.ops.flydsl.kernels.quant_utils import (
-                emit_cvt_scalef32_pk8_fp8_f32,
-                emit_mx_e8m0_scale,
+                emit_mxfp8_acc_pair_to_lds,
+                emit_mxfp8_scale_rows_store,
             )
-            from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
             s8 = fx.recast_iter(fx.Int8, arg_out)
             lds8 = fx.recast_iter(fx.Int8, base_ptr + Q8_OFF)
@@ -2196,7 +2197,6 @@ def launch_gemm_a8w8_256x256(
             )
             GN = tile_n // 32
             S8_OFF = tile_m * C8_ROW
-            v2i32_ty = T.vec(2, T.i32)
             srow = ldc64 // 32  # scale row stride: one byte per 32 C columns
             c8_off = blk_m64 * ldc64 + blk_n64
             sbase_blk = blk_n64 // 32
@@ -2206,45 +2206,21 @@ def launch_gemm_a8w8_256x256(
             for wm in range_constexpr(wmma_m_rep):
                 row_rel = wmb + wm * 16 + lane16
                 for wp in range_constexpr(wmma_n_rep // 2):
-                    hs = [
-                        accs[wm * wmma_n_rep + 2 * wp + p].to(oc).to(fx.Float32)
-                        for p in range_constexpr(2)
-                    ]
-                    amax = abs(hs[0][0])
-                    for p in range_constexpr(2):
-                        for t in range_constexpr(1 if p == 0 else 0, 8):
-                            amax = fx.maxnumf(amax, abs(hs[p][t]))
-                    amax = fx.maxnumf(amax, fx.Float32(amax).shuffle_xor(16, WAVE))
-                    amax = fx.maxnumf(amax, fx.Float32(1e-10))
-                    e8 = emit_mx_e8m0_scale(
-                        amax,
-                        mode=MxScaleRoundModeInt.RoundUp,
-                        dtype=MxDtypeInt.FP8_E4M3,
-                    )
-                    scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
-                    ps = [
-                        emit_cvt_scalef32_pk8_fp8_f32(
-                            hs[p].ir_value(), scale_f32, v2i32_ty=v2i32_ty, rocdl=rocdl
-                        )
-                        for p in range_constexpr(2)
-                    ]
-                    gcol = fx.Int64(wnb + wp * 32)
                     # e4m3 bytes go through LDS so the global write is the
                     # tile's coalesced TDM store.
-                    l_off = fx.Int64(row_rel) * C8_ROW + gcol + fx.Int64(kgrp * 8)
-                    for p in range_constexpr(2):
-                        fx.ptr_store(
-                            fx.Vector(ps[p]).bitcast(fx.Int8),
-                            fx.add_offset(lds8, l_off if p == 0 else l_off + 16),
-                        )
-                    if kgrp == 0:
-                        fx.ptr_store(
-                            Vec.from_elements([fx.Uint8(e8)], fx.Int8),
-                            fx.add_offset(
-                                lds8,
-                                fx.Int64(S8_OFF + row_rel * GN) + gcol // 32,
-                            ),
-                        )
+                    emit_mxfp8_acc_pair_to_lds(
+                        accs[wm * wmma_n_rep + 2 * wp],
+                        accs[wm * wmma_n_rep + 2 * wp + 1],
+                        oc,
+                        lds8,
+                        row_rel,
+                        fx.Int64(wnb + wp * 32),
+                        kgrp,
+                        c8_row=C8_ROW,
+                        s8_off=S8_OFF,
+                        gn=GN,
+                        wave=WAVE,
+                    )
             # The staged bytes go out with a TDM store; flush the DS stores
             # first, as gemm_a8w8_gfx1250.py does before its TDM stores.
             flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
@@ -2257,19 +2233,19 @@ def launch_gemm_a8w8_256x256(
                 _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
             # One row's GN scale bytes per thread: contiguous in the row-major
             # scale, so each row is a single small store.
-            for rr in range_constexpr((tile_m + block - 1) // block):
-                srow_rel = fx.Int32(tid) + rr * block
-                if (srow_rel < tile_m) and (srow_rel < c_rows):
-                    sv = fx.ptr_load(
-                        fx.add_offset(lds8, fx.Int64(S8_OFF + srow_rel * GN)),
-                        result_type=T.vec(GN, T.i8),
-                    )
-                    fx.ptr_store(
-                        fx.Vector(sv),
-                        fx.add_offset(
-                            s8, (blk_m64 + fx.Int64(srow_rel)) * srow + sbase_blk
-                        ),
-                    )
+            emit_mxfp8_scale_rows_store(
+                lds8,
+                s8,
+                tid,
+                c_rows,
+                blk_m64,
+                srow,
+                sbase_blk,
+                s8_off=S8_OFF,
+                gn=GN,
+                tile_m=tile_m,
+                block=block,
+            )
             if const_expr(not _QUAD_SRC_C):
                 _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
             tdm_ops.tensor_wait(0)
