@@ -539,12 +539,20 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
 #pragma unroll
             for(size_t i = 0; i < vec_size; i++)
             {
+#if __clang_major__ < 20
+                gating[i] = opus::scalar_to_fp32(tmp[i]);
+#else
                 gating[i] = static_cast<float>(tmp[i]);
+#endif
                 gating[i] = __builtin_amdgcn_rcpf(1.0f + exp2f(-C_LOG2E * gating[i]));
                 if constexpr(isBiased)
                 {
                     sig[i] = gating[i]; // pre-bias sigmoid = routing weight
+#if __clang_major__ < 20
+                    tmp2_f32[i] = opus::scalar_to_fp32(tmp2[i]);
+#else
                     tmp2_f32[i] = static_cast<float>(tmp2[i]);
+#endif
                     gating[i] += tmp2_f32[i];
                 }
             }
@@ -861,7 +869,11 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
     };
 
     auto load_sigmoid = [&](auto g, int eid, float& dst, float bias) {
+#if __clang_major__ < 20
+        float sig = opus::scalar_to_fp32(g);
+#else
         float sig       = static_cast<float>(g);
+#endif
         sig             = __builtin_amdgcn_rcpf(1.0f + exp2f(-C_LOG2E * sig));
         sig_scores[eid] = sig;
         dst             = sig + bias;
@@ -880,14 +892,22 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
             {
 #pragma unroll
                 for(int i = 0; i < 2; i++)
+#if __clang_major__ < 20
+                    s[j][i] = opus::scalar_to_fp32(g[i]);
+#else
                     s[j][i] = static_cast<float>(g[i]);
+#endif
             }
             else if constexpr(isBiased)
             {
                 vec_b b = reinterpret_cast<vec_b const*>(correction_bias)[e2];
 #pragma unroll
                 for(int i = 0; i < 2; i++)
+#if __clang_major__ < 20
+                    load_sigmoid(g[i], e2 * 2 + i, s[j][i], opus::scalar_to_fp32(b[i]));
+#else
                     load_sigmoid(g[i], e2 * 2 + i, s[j][i], static_cast<float>(b[i]));
+#endif
             }
             else
             {
@@ -907,8 +927,13 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
                 else if constexpr(isBiased)
                 {
                     vec_b b = reinterpret_cast<vec_b const*>(correction_bias)[e2];
+#if __clang_major__ < 20
+                    load_sigmoid(g0, e2 * 2, s[j][0], opus::scalar_to_fp32(b[0]));
+                    load_sigmoid(g1, e2 * 2 + 1, s[j][1], opus::scalar_to_fp32(b[1]));
+#else
                     load_sigmoid(g0, e2 * 2, s[j][0], static_cast<float>(b[0]));
                     load_sigmoid(g1, e2 * 2 + 1, s[j][1], static_cast<float>(b[1]));
+#endif
                 }
                 else
                 {
@@ -1228,12 +1253,20 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
 #pragma unroll
             for(size_t i = 0; i < vec_size; i++)
             {
+#if __clang_major__ < 20
+                gating[i] = opus::scalar_to_fp32(tmp[i]);
+#else
                 gating[i] = static_cast<float>(tmp[i]);
+#endif
                 // gating[i] = __builtin_amdgcn_rcpf(1.0f + expf(-gating[i]));
                 gating[i] = __builtin_amdgcn_rcpf(1.0f + exp2f(-C_LOG2E * gating[i]));
                 if constexpr(isBiased)
                 {
+#if __clang_major__ < 20
+                    tmp2_f32[i] = opus::scalar_to_fp32(tmp2[i]);
+#else
                     tmp2_f32[i] = static_cast<float>(tmp2[i]);
+#endif
                     gating[i] += tmp2_f32[i];
                 }
                 gating[i] = ::isnan(gating[i]) ? -INFINITY : gating[i];
