@@ -1517,3 +1517,28 @@ def test_gemm_afp8wfp8_preshuffle_rejects_bad_args():
             x_scale_group_size=128,
             w_scale_block_size=(128, 128),
         )
+
+
+@_requires_gluon_preshuffle
+@pytest.mark.parametrize("M, N, K", [(4, 2048, 4096), (16, 2048, 4096), (9, 2048, 2048)])
+@pytest.mark.parametrize("splits", [1, 4])
+def test_gemm_afp8wfp8_preshuffle_residual_ssq(M, N, K, splits):
+    """The residual + sum-of-squares epilogue runs unsplit, also under a split-K config."""
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import residual_ssq_tiles
+
+    x, w, xs, ws = preshuffle_generate_inputs(M, N, K, seed=3)
+    x_k, w_k, xs_k, ws_k = preshuffle_prepare(x, w, xs, ws, "n32k4", False)
+    res = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    tiles = residual_ssq_tiles(M, N)
+    ssq = torch.full((M, tiles), float("nan"), dtype=torch.float32, device="cuda")
+    config = dict(PRESHUFFLE_SPLITK_CONFIG, NUM_KSPLIT=splits)
+    y = gemm_afp8wfp8_preshuffle(
+        x_k, w_k, xs_k, ws_k, config=config, residual=res, ssq=ssq
+    )
+    o = preshuffle_reference(x, w, xs, ws).to(torch.bfloat16)
+    s = o.float() + res.float()
+    torch.testing.assert_close(
+        y.float(), s, atol=2**-7 * s.abs().max().item(), rtol=2**-7
+    )
+    want = (s * s).view(M, tiles, N // tiles).sum(-1)
+    torch.testing.assert_close(ssq, want, atol=1e-3 * want.abs().max().item(), rtol=2e-2)
