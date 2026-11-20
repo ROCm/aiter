@@ -529,4 +529,3 @@ def test_empty_csr_row(kv_splits):
     assert torch.isneginf(lse[0]).all()
     torch.testing.assert_close(out[1], full[1], atol=0, rtol=0)
     torch.testing.assert_close(lse[1], full_lse[1], atol=0, rtol=0)
-
