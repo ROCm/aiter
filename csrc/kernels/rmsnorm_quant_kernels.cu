@@ -116,12 +116,8 @@ __global__ void add_rmsnorm_quant_kernel(
                 auto buffer_residual_out = opus::make_gmem<DTYPE_I>(residual_out_ptr, oob_i * sizeof(DTYPE_I));
                 for(int i = 0; i < thread_data_size; i++)
                 {
-#if __clang_major__ < 20
-                    thread_data_float[i] = opus::scalar_to_fp32(thread_data_i[i]) +
-                                           opus::scalar_to_fp32(thread_data_residual_in[i]);
-#else
-                    thread_data_float[i] = static_cast<float>(thread_data_i[i]) + static_cast<float>(thread_data_residual_in[i]);
-#endif
+                    thread_data_float[i] = opus::cast<opus::fp32_t>(thread_data_i[i]) +
+                                           opus::cast<opus::fp32_t>(thread_data_residual_in[i]);
                 }
 
                 if constexpr(use_prefetch)
@@ -145,11 +141,7 @@ __global__ void add_rmsnorm_quant_kernel(
             {
                 for(int i = 0; i < thread_data_size; i++)
                 {
-#if __clang_major__ < 20
-                    thread_data_float[i] = opus::scalar_to_fp32(thread_data_i[i]);
-#else
-                    thread_data_float[i] = static_cast<float>(thread_data_i[i]);
-#endif
+                    thread_data_float[i] = opus::cast<opus::fp32_t>(thread_data_i[i]);
                 }
                 if constexpr(use_prefetch)
                 {
@@ -191,15 +183,10 @@ __global__ void add_rmsnorm_quant_kernel(
             for(int i = 0; i < thread_data_size / 2; i++)
             {
                 vec2_f& thread_data_weight_float2 = rcp;
-#if __clang_major__ < 20
                 thread_data_weight_float2[0] =
-                    opus::scalar_to_fp32(thread_data_weight[2 * i]) + weight_offset;
+                    opus::cast<opus::fp32_t>(thread_data_weight[2 * i]) + weight_offset;
                 thread_data_weight_float2[1] =
-                    opus::scalar_to_fp32(thread_data_weight[2 * i + 1]) + weight_offset;
-#else
-                thread_data_weight_float2[0] = static_cast<float>(thread_data_weight[2 * i]) + weight_offset;
-                thread_data_weight_float2[1] = static_cast<float>(thread_data_weight[2 * i + 1]) + weight_offset;
-#endif
+                    opus::cast<opus::fp32_t>(thread_data_weight[2 * i + 1]) + weight_offset;
                 // if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
                 // {
                 //     asm volatile(
@@ -250,7 +237,8 @@ __global__ void add_rmsnorm_quant_kernel(
                 {
                     for(int i = 0; i < thread_data_size; i++)
                     {
-                        thread_max = fmaxf(thread_max, fabsf(static_cast<float>(thread_data_float[i])));
+                        thread_max = fmaxf(thread_max,
+                                           fabsf(opus::cast<opus::fp32_t>(thread_data_float[i])));
                     }
                 }
                 constexpr bool is_fp4_out = std::is_same_v<DTYPE_O, opus::fp4_t>;
@@ -844,7 +832,7 @@ __global__ void add_rmsnorm_quant_kernel(
 
         vec_f f;
         for(int i = 0; i < tds; i++)
-            f[i] = static_cast<float>(data_i[i]);
+            f[i] = opus::cast<opus::fp32_t>(data_i[i]);
         float square_sum = 0.0f;
         for(int i = 0; i < tds; i++)
             square_sum += (f[i] * f[i]);
@@ -876,7 +864,7 @@ __global__ void add_rmsnorm_quant_kernel(
             // that order here, or about 1 in 2^18 outputs moves by one bf16 ulp.
 #pragma clang fp reassociate(off)
             for(int i = 0; i < tds; i++)
-                f[i] = (f[i] * (static_cast<float>(data_w[i]) + weight_offset)) * rcp;
+                f[i] = (f[i] * (opus::cast<opus::fp32_t>(data_w[i]) + weight_offset)) * rcp;
         }
 
         vec_i o;
@@ -894,7 +882,7 @@ __global__ void add_rmsnorm_quant_kernel(
         // Back to fp32 from the rounded bf16 (exact). gfx1250 has no bf16 -> fp4 convert, so the
         // fp4 convert takes fp32, as in dynamic_per_group_quant_m32k4.
         for(int i = 0; i < tds; i++)
-            f[i] = static_cast<float>(o[i]);
+            f[i] = opus::cast<opus::fp32_t>(o[i]);
         float thread_max = aiter::kAmaxFloor;
         for(int i = 0; i < tds; i++)
             thread_max = max(thread_max, fabsf(f[i]));
