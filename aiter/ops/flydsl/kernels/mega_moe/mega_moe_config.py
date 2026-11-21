@@ -1063,6 +1063,19 @@ def select_mega_moe_config(
         # is the race-safe path (only the SYNC reg->LDS copy races at SBM32+nw8)
         # and it reclaims the small-bucket cost that forcing sync would add.
         config = _replace_config(config, stage1={"async_a_copy": True})
+    if (
+        profile is not None
+        and profile.name == "kimi_k3"
+        and experts_per_rank == KIMI_K3_EXPERTS_PER_RANK
+        and mtpr == 1024
+        and world_size == 8
+        and a_dtype == ACTIVATION_FP8
+        and not fixed_slot_dispatch
+        and config.p2p_quant == P2P_QUANT_FP8_BLOCKWISE
+        and bucket >= 512
+    ):
+        # Keep the large-capacity skew schedule when only buffers are smaller.
+        config = _replace_config(config, stage2={"skew_cu": 96})
     if config.stage2.aligned_pair and config.p2p_quant != P2P_QUANT_FP8_BLOCKWISE:
         # The aligned-pair Stage2 kernel only emits the FP8 P2P row layout, so
         # reject the combination here instead of at launch.

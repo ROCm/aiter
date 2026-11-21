@@ -149,7 +149,8 @@ class MegaMoEV2:
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, large_m_enabled: bool | None = None,
         small_m_mtprs: tuple[int, ...] = (256, 512), shared_expert_dims: tuple = (),
-        fuse_shared: bool | None = None, large_m_quant: str | None = None):
+        fuse_shared: bool | None = None, large_m_quant: str | None = None,
+        large_m_max_tok_per_rank: int | None = None):
     # fmt: on
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
@@ -184,6 +185,45 @@ class MegaMoEV2:
             raise ValueError(f"MegaMoEV2 act must be 'silu' or 'situv2', got {self.act!r}")
         if self.act == "situv2" and (self.situ_beta <= 0.0 or self.situ_linear_beta <= 0.0):
             raise ValueError("situv2 requires positive situ_beta / situ_linear_beta")
+        self._initial_fanout_masks = tuple(int(mask) for mask in fanout_masks)
+        if self._initial_fanout_masks and len(self._initial_fanout_masks) != self.world_size:
+            raise ValueError("fanout_masks must contain one mask per destination")
+        # Each path owns its buffers. Callers switching paths may give the
+        # large-input path more capacity without enlarging the main workspace.
+        large_mtpr = self.mtpr if large_m_max_tok_per_rank is None else large_m_max_tok_per_rank
+        if large_mtpr < self.mtpr or large_mtpr & (large_mtpr - 1):
+            raise ValueError("large_m_max_tok_per_rank must be a power of two >= max_tok_per_rank")
+        device_arch = get_gfx_runtime()
+        enable_large_m = (
+            envs.AITER_MEGA_LARGE_M
+            if large_m_enabled is None
+            else bool(large_m_enabled)
+        )
+        # The large-input path may use MXFP4 activations (a4w4) while the other paths stay at `quant`;
+        # the weights are the same. None follows AITER_MEGA_LARGE_M_A4W4.
+        if large_m_quant is None:
+            large_m_quant = "a4w4" if envs.AITER_MEGA_LARGE_M_A4W4 else quant
+        if large_m_quant not in ("a4w4", "a8w4"):
+            raise ValueError(f"large_m_quant must be 'a4w4' or 'a8w4', got {large_m_quant!r}")
+        self.large_m_quant = large_m_quant
+        use_large_m = large_m_eligible(
+            enabled=enable_large_m,
+            arch=device_arch,
+            world_size=self.world_size,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            experts=self.experts,
+            topk=self.topk,
+            quant=large_m_quant,
+            max_tok_per_rank=large_mtpr,
+            swiglu_limit=self.swiglu_limit,
+            fanout_masks=self._initial_fanout_masks,
+            act=self.act,
+            situ_beta=self.situ_beta,
+            situ_linear_beta=self.situ_linear_beta,
+        )
+        if large_mtpr != self.mtpr and not use_large_m:
+            raise ValueError("a separate large-input capacity requires a supported, enabled large-input path")
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
             a_dtype=self._a_dtype,
@@ -194,9 +234,6 @@ class MegaMoEV2:
             world_size=self.world_size,
         )
         self._active_bundle_entry = None
-        self._initial_fanout_masks = tuple(int(mask) for mask in fanout_masks)
-        if self._initial_fanout_masks and len(self._initial_fanout_masks) != self.world_size:
-            raise ValueError("fanout_masks must contain one mask per destination")
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.dev = torch.device("cuda", rank)
@@ -231,35 +268,7 @@ class MegaMoEV2:
         self._build_fused_stage1(w1, w1_scale)
         self._build_fused_stage2()
         self._large_m = None
-        device_arch = get_gfx_runtime()
-        enable_large_m = (
-            envs.AITER_MEGA_LARGE_M
-            if large_m_enabled is None
-            else bool(large_m_enabled)
-        )
-        # The large-input path may use MXFP4 activations (a4w4) while the other paths stay at `quant`;
-        # the weights are the same. None follows AITER_MEGA_LARGE_M_A4W4.
-        if large_m_quant is None:
-            large_m_quant = "a4w4" if envs.AITER_MEGA_LARGE_M_A4W4 else quant
-        if large_m_quant not in ("a4w4", "a8w4"):
-            raise ValueError(f"large_m_quant must be 'a4w4' or 'a8w4', got {large_m_quant!r}")
-        self.large_m_quant = large_m_quant
-        if large_m_eligible(
-            enabled=enable_large_m,
-            arch=device_arch,
-            world_size=self.world_size,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            experts=self.experts,
-            topk=self.topk,
-            quant=large_m_quant,
-            max_tok_per_rank=self.mtpr,
-            swiglu_limit=self.swiglu_limit,
-            fanout_masks=self._initial_fanout_masks,
-            act=self.act,
-            situ_beta=self.situ_beta,
-            situ_linear_beta=self.situ_linear_beta,
-        ):
+        if use_large_m:
             large_m_args = {
                 "rank": self.rank,
                 "world_size": self.world_size,
@@ -272,7 +281,7 @@ class MegaMoEV2:
                 "w1_scale": w1_scale,
                 "w2": self.w2,
                 "w2_scale": self.w2_scale,
-                "max_tok_per_rank": self.mtpr,
+                "max_tok_per_rank": large_mtpr,
                 "mega_scheme": mega_scheme,
                 "swiglu_limit": self.swiglu_limit,
                 "act": self.act,
@@ -1107,8 +1116,10 @@ class MegaMoEV2:
         """``mask_invalid_slots``: ids may contain -1 (skipped, contributing zero).
         None defers to AITER_MEGA_COMBINE_MASK (default off)."""
         run_tokens = int(x_bf16.shape[0])
-        if run_tokens > self.mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
+        large_m = self._get_large_m()
+        capacity = large_m.mtpr if large_m is not None else self.mtpr
+        if run_tokens > capacity:
+            raise ValueError(f"run_tokens={run_tokens} > selected path capacity={capacity}")
         if x_bf16.dtype != torch.bfloat16 or not x_bf16.is_contiguous():
             raise ValueError("x_bf16 must be contiguous bfloat16")
         if wts.dtype != torch.float32 or not wts.is_contiguous():
@@ -1118,7 +1129,6 @@ class MegaMoEV2:
         if any(t.device != self.dev for t in (x_bf16, wts, topk_ids)):
             # A rank that faults on a foreign pointer would leave its peers waiting.
             raise ValueError(f"x_bf16, wts and topk_ids must be on {self.dev}")
-        large_m = self._get_large_m()
         if large_m is not None:
             return large_m.forward(
                 x_bf16,
@@ -1166,9 +1176,10 @@ class MegaMoEV2:
         self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None
     ):
         run_tokens = int(x_q.shape[0])
-        if run_tokens > self.mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
         large_m = self._get_large_m()
+        capacity = large_m.mtpr if large_m is not None else self.mtpr
+        if run_tokens > capacity:
+            raise ValueError(f"run_tokens={run_tokens} > selected path capacity={capacity}")
         if large_m is not None:
             return large_m.forward_prequant(
                 x_q,
