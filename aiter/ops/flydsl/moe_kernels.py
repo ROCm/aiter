@@ -1071,6 +1071,7 @@ def compile_flydsl_moe_stage2(
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
+    a_sorted_rows: bool = False,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1119,6 +1120,7 @@ def compile_flydsl_moe_stage2(
             waves_per_eu=waves_per_eu,
             use_async_copy=use_async_copy,
             use_global_a=use_global_a,
+            a_sorted_rows=a_sorted_rows,
             cu_num_mul=cu_num_mul,
             # API parity (reviewer #3): forward `b_nt` and `xcd_swizzle`
             # from the kernel-name parser. They are accepted as ignored
@@ -2500,11 +2502,14 @@ def _flydsl_moe_stage2_impl(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    a_sorted_tokens: int = 0,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
 
+    if a_sorted_tokens and a_dtype == "bf16":
+        raise ValueError("a_sorted_tokens needs a quantized (fp4 / fp8) A operand")
     _shared = fused_shared_w2 is not None or shared_inter_bf16 is not None
     if _shared and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16")):
         raise NotImplementedError(
@@ -2601,16 +2606,27 @@ def _flydsl_moe_stage2_impl(
             )
         return out
 
-    if inter_states.ndim != 3:
-        raise ValueError(
-            "stage2 intermediate must be 3D "
-            f"[token_num, topk, inter_dim], got shape={tuple(inter_states.shape)}"
-        )
-    token_num = inter_states.shape[0]
-    x_rows = inter_states.shape[0] * inter_states.shape[1]
+    if a_sorted_tokens:
+        # [sorted rows, inter_dim] intermediate: A row = sorted position.
+        if inter_states.ndim != 2 or inter_states.shape[0] < sorted_token_ids.shape[0]:
+            raise ValueError(
+                "a_sorted_tokens needs a 2D intermediate with one row per sorted "
+                f"position ({sorted_token_ids.shape[0]}), got "
+                f"shape={tuple(inter_states.shape)}"
+            )
+        token_num = int(a_sorted_tokens)
+        x_rows = inter_states.shape[0]
+    else:
+        if inter_states.ndim != 3:
+            raise ValueError(
+                "stage2 intermediate must be 3D "
+                f"[token_num, topk, inter_dim], got shape={tuple(inter_states.shape)}"
+            )
+        token_num = inter_states.shape[0]
+        x_rows = inter_states.shape[0] * inter_states.shape[1]
     E = w2.shape[0]
     model_dim = w2.shape[1]
-    inter_dim = inter_states.shape[2]
+    inter_dim = inter_states.shape[-1]
 
     if stage2_fp8 is None:
         stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
@@ -2778,6 +2794,7 @@ def _flydsl_moe_stage2_impl(
         waves_per_eu=waves_per_eu,
         use_async_copy=use_async_copy,
         use_global_a=requires_flydsl_stage2_global_a(inter_states),
+        **({"a_sorted_rows": True} if a_sorted_tokens else {}),
         cu_num_mul=cu_num_mul,
         b_nt=b_nt,
         model_dim_pad=model_dim_pad,
@@ -2851,6 +2868,7 @@ def flydsl_moe_stage2(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    a_sorted_tokens: int = 0,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2877,6 +2895,9 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
+    a_sorted_tokens: when nonzero, the token count, and a is the sorted-order
+        (sorted rows, inter_dim) intermediate of an MXMOE stage 1 instead of
+        (token_num, topk, inter_dim); row i is read for sorted position i.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
@@ -2923,6 +2944,7 @@ def flydsl_moe_stage2(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        a_sorted_tokens=a_sorted_tokens,
     )
 
 

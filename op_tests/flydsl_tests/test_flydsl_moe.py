@@ -413,6 +413,93 @@ def _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed):
 
 
 @pytest.mark.parametrize("token", [1, 37, 300])
+@pytest.mark.parametrize(
+    ("tile_m", "block_m"), [(32, 32), (64, 64), (64, 128)], ids=["32", "64", "64s128"]
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_stage2_a4w4_sorted_rows_match_token_major_rows(token, tile_m, block_m):
+    """`a_sorted_tokens` reads the A rows by sorted position and gives the stage-2
+    output of the token-major [token, topk, inter_dim] rows, also when the sort
+    block differs from the kernel's tile_m."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+
+    E, topk, model_dim, inter_dim = 16, 4, 1024, 512
+    torch.manual_seed(5)
+    scores = torch.randn((token, E), dtype=torch.float32, device="cuda")
+    topk_ids = scores.topk(topk, dim=1).indices.to(torch.int32)
+    topk_weights = torch.softmax(
+        torch.randn((token, topk), dtype=torch.float32, device="cuda"), dim=1
+    )
+    sti, sw, sei, nvi, _ = moe_sorting(
+        topk_ids, topk_weights, E, model_dim, torch.bfloat16, block_m
+    )
+    a2 = torch.randn((token * topk, inter_dim), dtype=torch.bfloat16, device="cuda")
+    a2_q, a2_s = per_1x32_f4_quant(a2, quant_dtype=dtypes.fp4x2)
+    a2_q = a2_q.view(torch.uint8).view(token * topk, inter_dim // 2)
+    # Row `token * topk + slot` of the token-major layout, at each sorted position.
+    tok = (sti & 0xFFFFFF).long()
+    row = (tok * topk + (sti >> 24).long()).clamp(max=token * topk - 1)
+    valid = (torch.arange(sti.shape[0], device="cuda") < nvi[0]) & (tok < token)
+    sorted_q = torch.zeros(
+        (sti.shape[0], inter_dim // 2), dtype=torch.uint8, device="cuda"
+    )
+    sorted_q[valid] = a2_q[row[valid]]
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda")
+    w2_q, w2_scale = per_1x32_f4_quant(w2, quant_dtype=dtypes.fp4x2)
+    w2_q = w2_q.view(E, model_dim, inter_dim // 2)
+    kw = {
+        "w2": shuffle_weight_a16w4(w2_q, 16, False),
+        "w2_scale": shuffle_scale_a16w4(w2_scale, E, False),
+        "a2_scale": mxfp4_moe_sort_fwd(
+            a2_s.view(token * topk, inter_dim // 32),
+            sorted_ids=sti,
+            num_valid_ids=nvi,
+            token_num=token,
+            cols=inter_dim,
+        ),
+        "sorted_token_ids": sti,
+        "sorted_expert_ids": sei,
+        "num_valid_ids": nvi,
+        "sorted_weights": sw,
+        "topk": topk,
+        "tile_m": tile_m,
+        "sort_block_m": block_m,
+        "tile_n": 128,
+        "tile_k": 256,
+        "a_dtype": "fp4",
+        "b_dtype": "fp4",
+        "out_dtype": "bf16",
+        "mode": "atomic",
+    }
+    ref = flydsl_moe_stage2(
+        inter_states=a2_q.view(torch.float4_e2m1fn_x2).view(token, topk, -1), **kw
+    )
+    out = flydsl_moe_stage2(
+        inter_states=sorted_q.view(torch.float4_e2m1fn_x2),
+        a_sorted_tokens=token,
+        **kw,
+    )
+    torch.cuda.synchronize()
+    assert not ref.isnan().any()
+    # The atomic accumulation order differs between launches: compare to bf16 rounding.
+    rel = (out.float() - ref.float()).norm() / ref.float().norm()
+    assert rel < 1e-2, f"relative L2 error {rel:.2e}"
+    # Layouts the sorted rows cannot be read from are refused.
+    with pytest.raises(ValueError, match="2D intermediate"):
+        flydsl_moe_stage2(
+            inter_states=sorted_q.view(torch.float4_e2m1fn_x2)[:1],
+            a_sorted_tokens=token,
+            **kw,
+        )
+    with pytest.raises(ValueError, match="quantized"):
+        flydsl_moe_stage2(
+            inter_states=sorted_q.view(torch.float4_e2m1fn_x2),
+            a_sorted_tokens=token,
+            **{**kw, "a_dtype": "bf16"},
+        )
+
+
+@pytest.mark.parametrize("token", [1, 37, 300])
 @pytest.mark.parametrize(("model_dim", "inter_dim"), [(512, 256), (6144, 768)])
 @pytest.mark.parametrize(
     ("tile_n", "tile_k"), [(256, 256), (128, 256), (256, 128), (128, 128)]

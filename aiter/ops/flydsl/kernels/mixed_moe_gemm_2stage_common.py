@@ -3033,6 +3033,7 @@ def compile_mixed_moe_gemm2_common(
     xcd_swizzle: int = 0,
     shared_expert_id: int | None = None,
     use_global_a: bool = True,
+    a_sorted_rows: bool = False,
 ):
     """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add."""
     heterogeneous_b = shared_expert_id is not None
@@ -3226,6 +3227,8 @@ def compile_mixed_moe_gemm2_common(
             f"{cumul_tag}{xcd_tag}{acc_tag}"
         )
     variant_tags += "_aglobal" if use_global_a else "_abuffer"
+    if a_sorted_rows:
+        variant_tags += "_asorted"
     module_name = (
         f"mfma_moe2_a{a_dtype}_w{b_dtype}_{out_s}_{epilog_tag}"
         f"_t{tile_m}x{tile_n}x{tile_k}{variant_tags}"
@@ -3629,7 +3632,13 @@ def compile_mixed_moe_gemm2_common(
                         ts_valid = t_valid & s_valid
                         t_safe = ts_valid.select(t_i32, fx.Uint32(0))
                         s_safe = ts_valid.select(s_i32, fx.Uint32(0))
-                        row_ts_i32 = t_safe * fx.Uint32(topk_i32) + s_safe
+                        if const_expr(a_sorted_rows):
+                            # A rows are stored in sorted order (MXMOE gemm1 output).
+                            row_ts_i32 = ts_valid.select(
+                                fx.Uint32(sorted_row_i), fx.Uint32(0)
+                            )
+                        else:
+                            row_ts_i32 = t_safe * fx.Uint32(topk_i32) + s_safe
                         row_ts_idx = fx.Index(row_ts_i32)
 
                         x_row_base_div4.append(row_ts_idx * c_k_div4)
