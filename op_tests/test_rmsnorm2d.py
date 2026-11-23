@@ -2,17 +2,28 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import itertools
 import os
+import time
 from unittest import mock
 
+import pandas as pd
 import torch
 import torch.nn.functional as F
+from torch.autograd import DeviceType
+from torch.profiler import ProfilerActivity, profile
 
 import aiter
 import aiter.ops.rmsnorm as rmsnorm_ops
 from aiter import dtypes
 from aiter.jit.utils import chip_info
-from aiter.test_common import checkAllclose, perftest
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
+
+# rmsnorm() serves these bf16 hidden sizes with its whole-row kernel (row_rmsnorm_kernel) on these archs; must match
+# the row_kernel branches of RMSNORM_KERNEL_DISPATCH in csrc/kernels/rmsnorm_quant_kernels.cu
+ROW_KERNEL_N = (512, 1536, 2048, 3584, 4096, 5120, 6144, 7168, 8192)
+ROW_KERNEL_GFX = ("gfx950",)
 
 
 @perftest()
@@ -323,73 +334,140 @@ def test_rmsnorm2d_tail_dispatch_follows_device():
         chip_info.get_gfx_custom_op_core.cache_clear()
 
 
-# for dtype in [dtypes.fp16, dtypes.bf16]:
-#     for m in [1, 2, 4, 8, 16, 32, 64, 128, 256]:
-#         for n in [4096, 8192, 16384, 32768, 65536]:
-#             test_rmsnorm2d(dtype, m, n)
+def kernels_launched(fn, fresh=None, label="", pattern="row_rmsnorm_kernel"):
+    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
+    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
+    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
+    # expected one is taken as it is.
+    call = fn
+    for attempt in range(4):
+        if attempt:
+            aiter.logger.warning(
+                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
+                label,
+                attempt + 1,
+            )
+            call = fresh()
+            time.sleep(0.075)
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            res = call()
+            torch.cuda.synchronize()
+        if attempt == 0:
+            out = res
+        events = prof.key_averages()
+        names = [e.key for e in events if pattern in e.key]
+        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
+            break
+    return out, names
 
-l_dtype = ["fp16", "bf16", "fp32"]
-l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
-l_n = [4096, 8192, 16384, 32768, 65536]
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="config input of test",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    nargs="?",
-    const=None,
-    default=None,
-    help="""Data type.
-    e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-m",
-    "--m",
-    type=int,
-    nargs="?",
-    default=None,
-    help="""M of mnk.
-    e.g.: -m 32""",
-)
-parser.add_argument(
-    "-n",
-    "--n",
-    type=int,
-    nargs="?",
-    default=None,
-    help="""N of mnk.
-    e.g.: -n 1024""",
-)
 
-args = parser.parse_args()
-if args.dtype is None:
-    l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
-else:
-    l_dtype = [dtypes.d_dtypes[args.dtype]]
-if args.m is not None:
-    l_m = [args.m]
-if args.n is not None:
-    l_n = [args.n]
+@benchmark()
+def test_rmsnorm2d_plain(dtype, m, n):
+    """aiter.rms_norm against torch in fp32; asserts that the whole-row kernel runs exactly where it should."""
+    x = torch.randn((m, n), dtype=dtype, device="cuda")
+    weight = torch.randn(n, dtype=dtype, device="cuda")
+    ref = F.rms_norm(x.float(), (n,), weight.float(), 1e-5)
+    out, us = run_perftest(aiter.rms_norm, x, weight, 1e-5)
+    err = checkAllclose(ref, out.float(), msg=f"rms_norm {dtype} ({m}, {n})")
+    expect_row = dtype == dtypes.bf16 and n in ROW_KERNEL_N and get_gfx_runtime() in ROW_KERNEL_GFX
 
-print("\nstart fuse add test")
-for dtype in l_dtype:
-    for m in l_m:
-        for n in l_n:
-            test_rmsnorm2d_fuseAdd(dtype, m, n)
+    def fresh():
+        x2 = torch.randn((m, n), dtype=dtype, device="cuda")
+        return lambda: aiter.rms_norm(x2, weight, 1e-5)
 
-print("\nstart row tail and determinism tests")
-test_rmsnorm2d_tail_dispatch_follows_device()
-for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
-    for m in [1, 64]:
-        for n in [1002, 4094, 8190]:
-            test_rmsnorm2d_row_tail(dtype, m, n)
-    for m in [1, 4, 64]:
-        for n in [255, 257, 1001, 1002, 1003, 4095]:
-            test_rmsnorm2d_row_bound(dtype, m, n)
-    test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
-    test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
-test_rmsnorm_hip_refuses_partial_words()
+    _, names = kernels_launched(
+        lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=f"rms_norm {dtype} ({m}, {n})"
+    )
+    assert bool(names) == expect_row, (
+        f"rms_norm {dtype} ({m}, {n}): expected the row kernel {'' if expect_row else 'not '}to run, got {names}"
+    )
+    nbytes = (2 * m * n + n) * x.element_size()
+    return {
+        "us": us,
+        "TFLOPS": m * (4 * n + 3) / us / 1e6,
+        "TB/s": nbytes / us / 1e6,
+        "err": err,
+        "row kernel": bool(names),
+    }
+
+
+def main():
+    l_dtype = ["fp16", "bf16", "fp32"]
+    l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    l_n = [4096, 8192, 16384, 32768, 65536]
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
+    )
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=str,
+        choices=l_dtype,
+        nargs="?",
+        const=None,
+        default=None,
+        help="""Data type.
+        e.g.: -d bf16""",
+    )
+    parser.add_argument(
+        "-m",
+        "--m",
+        type=int,
+        nargs="?",
+        default=None,
+        help="""M of mnk.
+        e.g.: -m 32""",
+    )
+    parser.add_argument(
+        "-n",
+        "--n",
+        type=int,
+        nargs="?",
+        default=None,
+        help="""N of mnk.
+        e.g.: -n 1024""",
+    )
+
+    args = parser.parse_args()
+    if args.dtype is None:
+        l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
+    else:
+        l_dtype = [dtypes.d_dtypes[args.dtype]]
+    if args.m is not None:
+        l_m = [args.m]
+    if args.n is not None:
+        l_n = [args.n]
+
+    print("\nstart fuse add test")
+    for dtype in l_dtype:
+        for m in l_m:
+            for n in l_n:
+                test_rmsnorm2d_fuseAdd(dtype, m, n)
+
+    print("\nstart row tail and determinism tests")
+    test_rmsnorm2d_tail_dispatch_follows_device()
+    for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
+        for m in [1, 64]:
+            for n in [1002, 4094, 8190]:
+                test_rmsnorm2d_row_tail(dtype, m, n)
+        for m in [1, 4, 64]:
+            for n in [255, 257, 1001, 1002, 1003, 4095]:
+                test_rmsnorm2d_row_bound(dtype, m, n)
+        test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
+        test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
+    test_rmsnorm_hip_refuses_partial_words()
+
+    print("\nstart plain rms_norm test")
+    l_n_plain = l_n if args.n is not None else sorted(set(ROW_KERNEL_N) | {1024, 2560})
+    l_m_plain = l_m if args.m is not None else [1, 16, 64, 128, 256, 1024]
+    rows = [
+        test_rmsnorm2d_plain(dtype, m, n)
+        for dtype, m, n in itertools.product(l_dtype, l_m_plain, l_n_plain)
+    ]
+    aiter.logger.info("rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False))
+
+
+if __name__ == "__main__":
+    main()
