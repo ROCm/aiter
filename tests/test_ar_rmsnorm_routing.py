@@ -362,13 +362,13 @@ def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
 @pytest.mark.parametrize(
     "raw, want",
     [
-        (None, 160 << 20),  # the measured default
+        (None, 192 << 20),  # the measured default
         ("0", 0),  # off
         (str((1 << 20) - 1), 0),  # under 1 MiB: off
         (str(48 << 20), 48 << 20),
         (str((48 << 20) + 12345), 48 << 20),  # rounded down to whole MiB
-        ("-1", 160 << 20),  # not a size: the default
-        ("lots", 160 << 20),
+        ("-1", 192 << 20),  # not a size: the default
+        ("lots", 192 << 20),
     ],
 )
 def test_the_ar2s_cap_env(monkeypatch, raw, want):
