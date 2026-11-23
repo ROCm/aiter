@@ -30,6 +30,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds
+from aiter.ops.flydsl.kernels.communication_ops_utils import spin_until_ge_i32_system
 from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import (
     B_OFFSET,
     BLOCK_K,
@@ -74,6 +75,23 @@ from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
 )
 
 
+@flyc.jit
+def _wait_a_slice(t, k1, w, me, flags, target, block, block0):
+    """Consumer GEMM: at the first K tile of slice ``c = t // k1``, wait until the slice has
+    landed, i.e. the Int32 flag at ``flags + 4 c`` reaches ``target``, unless the slice is
+    this rank's own (``c % w == me``). Every lane polls, as the tile's loads that follow are
+    every lane's. Only a workgroup's first block waits: it has seen every slice land before
+    its later blocks."""
+    # Runtime branches: Python's ``and`` cannot combine FlyDSL booleans.
+    if block == block0:  # noqa: SIM102
+        if t % fx.Int32(k1) == fx.Int32(0):
+            c = t // fx.Int32(k1)
+            if c % fx.Int32(w) != fx.Int32(me):
+                spin_until_ge_i32_system(
+                    flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=True
+                )
+
+
 def host_weight_order(n):
     """Row order of a weight with ``n`` rows (a multiple of 128) in the host layout.
 
@@ -105,6 +123,9 @@ def compile_a6w6_host_4w(
     role_cols: int = 0,
     hooks: GemmHooks | None = None,
     col_amax_offset: int | None = None,
+    a_tile_strides: tuple[int, int] | None = None,
+    a_slice_tiles: int = 1,
+    k_wait: int = 0,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -119,6 +140,19 @@ def compile_a6w6_host_4w(
     but the last, C is planar ``[roles, M, role_cols]`` and ``aux`` starts with the block
     counters. ``col_amax_offset`` makes the last role also write FP32 per-column maxima of
     its stored output to ``aux`` plus that many bytes, ``[ceil(M / 128), role_cols]``.
+
+    ``a_tile_strides`` = (row block stride, K tile stride), in tiles, addresses A and its
+    scales: tile (m, t) at ``m * row_stride + t * k_stride`` (default ``(K / 128 + PADK, 1)``,
+    the packed layout). With ``(K1 + PADK, M_BLOCKS * (K1 + PADK))`` A is K slices of K1 tiles
+    each packed on its own (as ``quant_mxfp6_gemm`` packs a [M, 128 * K1] block), one after
+    another, and ``a_slice_tiles`` = K1: tile (m, t) at ``m * row_stride + (t // K1) *
+    k_stride + t % K1``. A slice can arrive from elsewhere as one contiguous copy.
+
+    ``k_wait`` = W > 0 makes the GEMM a consumer of its A (one projection, persistent):
+    before it loads the first K tile of slice c (K tile c * K1), every wave of a workgroup's
+    first block waits until the Int32 flag at ``flags + 4 c`` is at least ``target``, unless
+    ``c % W == me`` (this rank's own slice, written on its stream before the launch). The flags are system-scope words a producer (an SDMA engine) sets,
+    monotonic across calls. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
     """
     if K % BLOCK_K or K < BLOCK_K:
         raise ValueError(f"K must be a positive multiple of {BLOCK_K}, got {K}")
@@ -128,6 +162,8 @@ def compile_a6w6_host_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    if k_wait and (roles > 1 or num_cu <= 0):
+        raise ValueError("k_wait needs one projection on a persistent grid")
     if prep is not None:
         bias = prep.bias
     if num_xcds is None:
@@ -150,6 +186,28 @@ def compile_a6w6_host_4w(
     sched = Schedule(mblk_n, bar)
     K_TILES = K // BLOCK_K
     NK_PAD = K_TILES + PADK
+    A_T_TILES = (
+        1 if a_tile_strides is None else a_tile_strides[1]
+    )  # A tiles from one K slice to the next
+    K1 = a_slice_tiles
+    if K % (BLOCK_K * K1):
+        raise ValueError(f"K {K} is not a whole number of {K1}-tile slices")
+
+    def a_offset(unit):
+        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes)."""
+        if K1 == 1:
+            return A_T_TILES * unit
+
+        def offset(t):
+            if isinstance(t, int):
+                return ((t // K1) * A_T_TILES + t % K1) * unit
+            t = fx.Int32(t)
+            return (
+                (t // fx.Int32(K1)) * fx.Int32(A_T_TILES) + t % fx.Int32(K1)
+            ) * fx.Int32(unit)
+
+        return offset
+
     LOADING = K_TILES - STAGES
     TRIPS = max(0, (LOADING - 1) // STAGES)
     STATIC_FROM = 1 + TRIPS * STAGES
@@ -162,6 +220,9 @@ def compile_a6w6_host_4w(
         + ("_bias" if bias else "")
         + ("_prep" + prep.suffix if prep is not None else "")
         + ("_amax" if amax else "")
+        + (f"_as{a_tile_strides[0]}x{a_tile_strides[1]}" if a_tile_strides else "")
+        + (f"_k1{K1}" if K1 > 1 else "")
+        + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
             roles=roles,
             role_cols=role_cols,
@@ -221,6 +282,11 @@ def compile_a6w6_host_4w(
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
         )
+
+        def wait_slice(t, block, block0):
+            """k_wait: block until K tile t's A slice has landed (h3 = me, h4 = flags, h5 =
+            target); in the workgroup's first block only."""
+            _wait_a_slice(fx.Int32(t), K1, k_wait, h3, h4, h5, block, block0)
 
         def block_coords(block, role):
             if const_expr(roles > 1):
@@ -288,13 +354,23 @@ def compile_a6w6_host_4w(
             for block, bstate in range(block0, block_end, grid, init=[fx.Int32(0)]):
                 block = fx.Int32(block)
                 block_m, block_n = block_coords(block, role)
-                a_row = fx.Int32(block_m) * NK_PAD
+                if const_expr(a_tile_strides is not None):
+                    a_row = fx.Int32(block_m) * a_tile_strides[0]
+                else:
+                    a_row = fx.Int32(block_m) * NK_PAD
                 b_row = fx.Int32(block_n) * NK_PAD
                 # The host's SGPR pressure (hook arguments, epilogue buffers) makes LLVM
                 # spill SGPRs, so the asm loads take the hazard wait states.
                 g2s = (
                     G2SOperand(
-                        A, wave_id, stage_ptrs, 0, a_row * TILE_BYTES, lane_id, True
+                        A,
+                        wave_id,
+                        stage_ptrs,
+                        0,
+                        a_row * TILE_BYTES,
+                        lane_id,
+                        True,
+                        t_bytes=a_offset(TILE_BYTES),
                     ),
                     G2SOperand(
                         B,
@@ -307,7 +383,15 @@ def compile_a6w6_host_4w(
                     ),
                 )
                 g2s_scales = G2SScales(
-                    A_scale, B_scale, wave_id, stage_ptrs, a_row, b_row, lane_id, True
+                    A_scale,
+                    B_scale,
+                    wave_id,
+                    stage_ptrs,
+                    a_row,
+                    b_row,
+                    lane_id,
+                    True,
+                    t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
                 )
                 # The wave's tile of the block; WaveTile maps its lanes.
                 tile = store_c.tile(
@@ -318,12 +402,24 @@ def compile_a6w6_host_4w(
                 # column vectors.
                 apply_prep = role < roles - 1 if roles > 1 else None
 
-                def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales):
-                    return (
+                def tile_vmem(
+                    t, stage, g2s=g2s, g2s_scales=g2s_scales, block=block, block0=block0
+                ):
+                    ops = (
                         g2s[0].ops(t, stage)
                         + g2s[1].ops(t, stage)
                         + g2s_scales.ops(t, stage)
                     )
+                    if const_expr(k_wait > 0):
+                        # Consumer: K tile t's A slice must have landed before its loads.
+                        # The schedule has a slot for each load, so the wait takes the
+                        # first load's.
+                        def wait_then_load(t=t, first=ops[0]):
+                            wait_slice(t, block, block0)
+                            first()
+
+                        ops = [wait_then_load] + ops[1:]
+                    return ops
 
                 def k_tile(
                     accs,
@@ -550,7 +646,51 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
-    launcher = launch_gemm_roles if roles > 1 else launch_gemm
+    @flyc.jit
+    def launch_gemm_consumer(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        zero = fx.Int64(0)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            zero,
+            zero,
+            zero,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if k_wait > 0:
+        launcher = launch_gemm_consumer
+    else:
+        launcher = launch_gemm_roles if roles > 1 else launch_gemm
     # LLVM otherwise aligns a loop only when that takes at most 4 bytes of padding, which
     # leaves the K loop's alignment to the code before it; this kernel's time moves by up
     # to 2 % with it.
