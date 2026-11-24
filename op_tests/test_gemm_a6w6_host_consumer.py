@@ -284,3 +284,102 @@ def test_out_a_matches_quant_of_output(shape, gelu):
         second(a_packed, a_scales).view(torch.int16),
         second(want_a, want_s).view(torch.int16),
     ), "the next GEMM differs on the fused A"
+
+
+@pytest.mark.parametrize("consumer", [False, True])
+@pytest.mark.parametrize("shape", [(1000, 1024, 5120), (9472, 5120, 5120)])
+@torch.no_grad()
+def test_residual_gate(shape, consumer):
+    """``residual_gate``: C = bf16(res + gate * bf16(acc + bias)), in place over the residual
+    (Wan's gated residual after the output projection and the FFN). A fused multiply-add
+    may round one BF16 ULP differently from torch's separate multiply and add."""
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import BLOCK_M, PADK
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    m, n, k = shape
+    if consumer and m % BLOCK_M:
+        pytest.skip("the consumer takes whole row blocks")
+    cu = get_cu_num()
+    x, b, b_scale = _operands(m, n, k, seed=m + 7 * n)
+    bias = torch.randn(n, device="cuda") * 0.1
+    gate = torch.randn(n, device="cuda") * 0.5
+    res = (torch.randn(m, n, device="cuda") * 3).to(torch.bfloat16)
+    dummy = torch.zeros(1, device="cuda")
+    st = fx.Stream(torch.cuda.current_stream())
+    a, a_scale = aiter.quant_mxfp6_gemm(x)
+    plain = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    _run_compiled(
+        compile_a6w6_host_4w(K=k, num_cu=cu, bias=True),
+        a.view(-1),
+        b.view(-1),
+        plain.view(-1),
+        a_scale.view(-1),
+        b_scale.view(-1),
+        bias.float(),
+        dummy,
+        dummy,
+        m,
+        n,
+        st,
+    )
+    want = (res.float() + plain.float() * gate).to(torch.bfloat16)
+    cols = torch.cat([bias.float(), gate.float()])
+    c = res.clone()  # in place
+    if consumer:
+        k1 = 5
+        sa, sa_scale = _slices(x, k1)
+        strides = (k1 + PADK, (m // BLOCK_M) * (k1 + PADK))
+        kern = compile_a6w6_host_4w(
+            K=k,
+            num_cu=cu,
+            bias=True,
+            a_tile_strides=strides,
+            a_slice_tiles=k1,
+            k_wait=W,
+            residual_gate=True,
+        )
+        flags = torch.full((k // (128 * k1),), 7, dtype=torch.int32, device="cuda")
+        _run_compiled(
+            kern,
+            sa,
+            b.view(-1),
+            c.view(-1),
+            sa_scale,
+            b_scale.view(-1),
+            cols,
+            dummy,
+            dummy,
+            flags.data_ptr(),
+            7,
+            3,
+            c.data_ptr(),
+            m,
+            n,
+            st,
+        )
+    else:
+        kern = compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, residual_gate=True)
+        _run_compiled(
+            kern,
+            a.view(-1),
+            b.view(-1),
+            c.view(-1),
+            a_scale.view(-1),
+            b_scale.view(-1),
+            cols,
+            dummy,
+            dummy,
+            c.data_ptr(),
+            m,
+            n,
+            st,
+        )
+    torch.cuda.synchronize()
+    ulps = (c.view(torch.int16).int() - want.view(torch.int16).int()).abs()
+    assert int(ulps.max()) <= 1, f"off by up to {int(ulps.max())} BF16 ULPs"
+    assert (
+        float((ulps > 0).float().mean()) < 1e-3
+    ), f"{float((ulps > 0).float().mean()):.2e} of the outputs differ"

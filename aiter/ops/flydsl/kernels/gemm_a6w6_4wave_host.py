@@ -131,6 +131,7 @@ def compile_a6w6_host_4w(
     gelu: bool = False,
     out_c: bool = True,
     load_nops: bool | None = None,
+    residual_gate: bool = False,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -164,6 +165,11 @@ def compile_a6w6_host_4w(
     buffers sized as ``quant_mxfp6_gemm`` sizes them for ``[c_m, c_n]``: launch with
     ``launch(..., [flags, target, me,] a_packed, a_scales, c_m, c_n, stream)``. ``gelu``
     applies the tanh-approximate GELU after the bias; ``out_c=False`` skips the BF16 C.
+
+    ``residual_gate`` (one plain projection): ``C = bf16(res + gate * y)``, ``y`` the output
+    (bias included) rounded to BF16, ``gate`` an FP32 column vector after the bias in
+    ``Columns`` and ``res`` BF16 [c_m, c_n]: launch with ``launch(..., [flags, target, me,]
+    residual, c_m, c_n, stream)``. ``residual`` may be ``C`` (in place).
     """
     if K % BLOCK_K or K < BLOCK_K:
         raise ValueError(f"K must be a positive multiple of {BLOCK_K}, got {K}")
@@ -184,7 +190,9 @@ def compile_a6w6_host_4w(
         # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
         # and k_wait builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
-    # The maxima would be of the output before GELU, not of the stored output.
+    # The maxima would be of the output before GELU and the residual, not of the stored output.
+    if residual_gate and (out_a or roles > 1 or prep is not None or amax):
+        raise ValueError("residual_gate is for one plain projection with a BF16 C")
     if (out_a or gelu or not out_c) and (roles > 1 or prep is not None or amax):
         raise ValueError("out_a, gelu and out_c are for one plain projection")
     if not out_c and not out_a:
@@ -253,6 +261,7 @@ def compile_a6w6_host_4w(
         + ("_gelu" if gelu else "")
         + ("_noc" if not out_c else "")
         + ("" if load_nops else "_nn")
+        + ("_resgate" if residual_gate else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
             roles=roles,
@@ -315,6 +324,7 @@ def compile_a6w6_host_4w(
             gelu=gelu,
             a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
             c_out=out_c,
+            residual=h2 if residual_gate else None,
         )
 
         def wait_slice(t, block, block0):
@@ -803,8 +813,94 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
-    if k_wait > 0:
+    @flyc.jit
+    def launch_gemm_residual(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        residual: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        if const_expr(persistent):
+            grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            zero,
+            zero,
+            residual,
+            zero,
+            zero,
+            zero,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm_consumer_residual(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        residual: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            zero,
+            zero,
+            residual,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if k_wait > 0 and residual_gate:
+        launcher = launch_gemm_consumer_residual
+    elif k_wait > 0:
         launcher = launch_gemm_consumer_out_a if out_a else launch_gemm_consumer
+    elif residual_gate:
+        launcher = launch_gemm_residual
     elif out_a:
         launcher = launch_gemm_out_a
     else:
