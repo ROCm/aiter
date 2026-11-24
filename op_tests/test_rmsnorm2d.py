@@ -21,9 +21,10 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 
 # rmsnorm() runs its whole-row kernel (row_rmsnorm_kernel) for bf16 rows of hidden <= 8192 (n % 8 == 0) on these
-# archs, except rows that are not whole 128-byte lines (n % 64 != 0 here) with m * n >= 2^24: one 16-byte chunk per
-# thread while m <= the CU count, two above it, the thread count rounded up to whole 64-lane waves. Must match
-# rmsnorm() and row_rmsnorm::launch in csrc/kernels/rmsnorm_quant_kernels.cu.
+# archs, except rows that are not whole 128-byte lines (n % 64 != 0 here) whose input (m * n * 2 bytes) fills the L2
+# (128 KiB per CU on gfx950): one 16-byte chunk per thread while m <= the CU count, above it two where that takes
+# fewer waves, the thread count rounded up to whole 64-lane waves. Must match rmsnorm() and row_rmsnorm::launch in
+# csrc/kernels/rmsnorm_quant_kernels.cu.
 ROW_KERNEL_GFX = ("gfx950",)
 
 
@@ -32,10 +33,13 @@ def row_kernel_config(dtype, m, n):
     input, or None when it runs another kernel."""
     if dtype != dtypes.bf16 or n % 8 or n > 8192 or get_gfx_runtime() not in ROW_KERNEL_GFX:
         return None
-    if n % 64 and m * n >= 1 << 24:
+    cu_num = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    if n % 64 and m * n * 2 >= cu_num * (128 << 10):
         return None
-    cpt = 1 if m <= torch.cuda.get_device_properties(0).multi_processor_count else 2
-    return cpt, -(-n // (8 * cpt * 64)) * 64
+    waves1, waves2 = -(-n // (8 * 64)), -(-n // (16 * 64))
+    if m > cu_num and waves2 < waves1:
+        return 2, waves2 * 64
+    return 1, waves1 * 64
 
 
 @perftest()
@@ -477,7 +481,7 @@ def main():
         for dtype, m, n, strided in itertools.product(l_dtype, l_m_plain, l_n_plain, (False, True))
     ]
     if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
-        # rows that are not whole 128-byte lines: the whole-row kernel below 2^24 elements, the other kernel above
+        # rows that are not whole 128-byte lines: the whole-row kernel while the input fits the L2, the other one above
         rows += [test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (2048, 4096)]
     aiter.logger.info("rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False))
 

@@ -25,7 +25,6 @@ namespace aiter {
 // where it measured faster than add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
 
-using u32x4 = opus::vector_t<uint32_t, 4>;
 using u8x16 = opus::vector_t<uint8_t, 16>;
 
 // the two bf16 of a dword in fp32, and back with round-to-nearest-even on every arch (whatever
@@ -76,13 +75,13 @@ __device__ __forceinline__ opus::gmem<uint8_t> make_buf(const void* base, uint32
 }
 
 template <int AUX>
-__device__ __forceinline__ u32x4 load16(opus::gmem<uint8_t>& g, int byte_off)
+__device__ __forceinline__ opus::u32x4_t load16(opus::gmem<uint8_t>& g, int byte_off)
 {
-    return __builtin_bit_cast(u32x4, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
+    return __builtin_bit_cast(opus::u32x4_t, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
 }
 
 template <int AUX>
-__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const u32x4& v)
+__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const opus::u32x4_t& v)
 {
     store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
 }
@@ -110,7 +109,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     auto gx = make_buf(static_cast<const uint8_t*>(x) + (size_t)blockIdx.x * x_row_bytes, nbytes);
     auto go = make_buf(static_cast<uint8_t*>(out) + (size_t)blockIdx.x * out_row_bytes, nbytes);
     auto gw = make_buf(w, nbytes);
-    u32x4 xv[CPT], wv[CPT];
+    opus::u32x4_t xv[CPT], wv[CPT];
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
@@ -175,7 +174,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        u32x4 o;
+        opus::u32x4_t o;
 #pragma unroll
         for(int k = 0; k < 4; ++k)
             o[k] = f32x2_to_bf16x2(xw[i][k] * r);
@@ -209,6 +208,8 @@ inline bool eligible(int64_t m, int64_t n, int64_t x_stride, int64_t out_stride,
 // Thread counts are whole 64-lane waves (so also whole 32-lane waves); a row of n <= 8192 needs at most 16 of them.
 constexpr int kWave     = 64;
 constexpr int kMaxWaves = 16;
+// L2 per CU on gfx950: 4 MiB per 32-CU XCD
+constexpr int64_t kL2BytesPerCU = 128 << 10;
 
 template <int CPT, int W>
 void launch_waves(int waves, void* out, const void* x, const void* w, float eps, int chunks, int64_t m,
@@ -223,18 +224,19 @@ void launch_waves(int waves, void* out, const void* x, const void* w, float eps,
         out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2));
 }
 
-// One 16-byte chunk per thread while the rows fit one per CU (m <= cu_num), two above that; the thread count is the
-// row's chunks per thread rounded up to whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph,
-// cold, hidden 256..8192, M = 1..16384).
+// One 16-byte chunk per thread while the rows fit one per CU (m <= cu_num); above that, two chunks per thread where
+// that takes fewer waves. The thread count is the row's chunks per thread rounded up to whole waves. Measured on
+// MI355X against add_rmsnorm_quant_kernel (HIP graph, cold, hidden 256..8192, M = 1..16384).
 inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
                    int64_t out_stride, int cu_num, hipStream_t stream)
 {
     const int chunks = (int)(n / 8);
-    if(m <= cu_num)
-        launch_waves<1, 1>((chunks + kWave - 1) / kWave, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+    const int waves1 = (chunks + kWave - 1) / kWave;
+    const int waves2 = (chunks + 2 * kWave - 1) / (2 * kWave);
+    if(m > cu_num && waves2 < waves1)
+        launch_waves<2, 1>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
     else
-        launch_waves<2, 1>((chunks + 2 * kWave - 1) / (2 * kWave), out, x, w, eps, chunks, m, x_stride, out_stride,
-                           stream);
+        launch_waves<1, 1>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
 }
 
 } // namespace row_rmsnorm
@@ -974,10 +976,11 @@ __global__ void add_rmsnorm_quant_kernel(
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
         // Rows that are not whole 128-byte lines measured slower than add_rmsnorm_quant_kernel on MI355X once the
-        // input outgrows the 32 MiB L2, so those stay on it.
+        // input outgrows the L2, so those stay on it.
         const bool row_kernel = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
                                 weight.dtype() == AITER_DTYPE_bf16 && out.dtype() == AITER_DTYPE_bf16 &&
-                                ((input_stride % 64 == 0 && out_stride % 64 == 0) || (int64_t)m * n < (1 << 24)) &&
+                                ((input_stride % 64 == 0 && out_stride % 64 == 0) ||
+                                 (int64_t)m * n * 2 < (int64_t)cu_num * row_rmsnorm::kL2BytesPerCU) &&
                                 row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
                                                       weight.data_ptr(), out.data_ptr()) &&
                                 row_rmsnorm::arch_enabled(input.device_id);
