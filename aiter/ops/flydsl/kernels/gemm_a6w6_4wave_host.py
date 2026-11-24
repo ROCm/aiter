@@ -67,6 +67,7 @@ from aiter.ops.flydsl.kernels.kernels_common import (
     per_device_cache,
     set_slp_vectorize_once_used,
 )
+from aiter.ops.flydsl.kernels.mxfp6_a_store import StoreAMxfp6
 from aiter.ops.flydsl.kernels.qk_prep import PrepSpec
 from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
     Fp32Source,
@@ -126,6 +127,9 @@ def compile_a6w6_host_4w(
     a_tile_strides: tuple[int, int] | None = None,
     a_slice_tiles: int = 1,
     k_wait: int = 0,
+    out_a: bool = False,
+    gelu: bool = False,
+    out_c: bool = True,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -153,6 +157,12 @@ def compile_a6w6_host_4w(
     first block waits until the Int32 flag at ``flags + 4 c`` is at least ``target``, unless
     ``c % W == me`` (this rank's own slice, written on its stream before the launch). The flags are system-scope words a producer (an SDMA engine) sets,
     monotonic across calls. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
+
+    ``out_a`` (one projection) also stores the output as the next A6W6 GEMM's MXFP6 A, bit
+    for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), at two zeroed
+    buffers sized as ``quant_mxfp6_gemm`` sizes them for ``[c_m, c_n]``: launch with
+    ``launch(..., [flags, target, me,] a_packed, a_scales, c_m, c_n, stream)``. ``gelu``
+    applies the tanh-approximate GELU after the bias; ``out_c=False`` skips the BF16 C.
     """
     if K % BLOCK_K or K < BLOCK_K:
         raise ValueError(f"K must be a positive multiple of {BLOCK_K}, got {K}")
@@ -162,6 +172,11 @@ def compile_a6w6_host_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    # The maxima would be of the output before GELU, not of the stored output.
+    if (out_a or gelu or not out_c) and (roles > 1 or prep is not None or amax):
+        raise ValueError("out_a, gelu and out_c are for one plain projection")
+    if not out_c and not out_a:
+        raise ValueError("out_c=False needs out_a")
     if k_wait and (roles > 1 or num_cu <= 0):
         raise ValueError("k_wait needs one projection on a persistent grid")
     if prep is not None:
@@ -222,6 +237,9 @@ def compile_a6w6_host_4w(
         + ("_amax" if amax else "")
         + (f"_as{a_tile_strides[0]}x{a_tile_strides[1]}" if a_tile_strides else "")
         + (f"_k1{K1}" if K1 > 1 else "")
+        + ("_outa" if out_a else "")
+        + ("_gelu" if gelu else "")
+        + ("_noc" if not out_c else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
             roles=roles,
@@ -281,6 +299,9 @@ def compile_a6w6_host_4w(
             partials=Partials,
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
+            gelu=gelu,
+            a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
+            c_out=out_c,
         )
 
         def wait_slice(t, block, block0):
@@ -687,8 +708,94 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm_out_a(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        a_packed: fx.Int64,
+        a_scales: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        if const_expr(persistent):
+            grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            a_packed,
+            a_scales,
+            zero,
+            zero,
+            zero,
+            zero,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm_consumer_out_a(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        a_packed: fx.Int64,
+        a_scales: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            a_packed,
+            a_scales,
+            zero,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
     if k_wait > 0:
-        launcher = launch_gemm_consumer
+        launcher = launch_gemm_consumer_out_a if out_a else launch_gemm_consumer
+    elif out_a:
+        launcher = launch_gemm_out_a
     else:
         launcher = launch_gemm_roles if roles > 1 else launch_gemm
     # LLVM otherwise aligns a loop only when that takes at most 4 bytes of padding, which

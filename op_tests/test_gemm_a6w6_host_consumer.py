@@ -127,3 +127,160 @@ def test_slice_packed_and_consumer_match_plain(shape, k1):
         waited.view(torch.int16), plain.view(torch.int16)
     ), "consumer (flags set late) differs"
     assert elapsed > 0.15, f"the consumer did not wait for its flags ({elapsed:.3f} s)"
+
+
+def _a_masks(m, n, packed_bytes, scale_bytes):
+    """Bytes of MXFP6 A (``mxfp6_c0c1_256_padk2``) that hold rows < m: the GEMM reads
+    nothing else into an output (guard tiles and padding rows hold anything)."""
+    nk_pad = n // 128 + 2
+    rows = torch.arange(m, device="cuda")[:, None]
+    groups = torch.arange(n // 32, device="cuda")[None, :]
+    rem, step, k_group = rows % 256, groups // 4, groups % 4
+    tile = (rows // 256) * nk_pad + step
+    block = (rem // 16) * 64 + k_group * 16 + rem % 16
+    c0 = (tile * 24576 + block * 16)[..., None] + torch.arange(16, device="cuda")
+    c1 = (tile * 24576 + 16384 + block * 8)[..., None] + torch.arange(8, device="cuda")
+    codes = torch.zeros(packed_bytes, dtype=torch.bool, device="cuda")
+    codes[c0.reshape(-1)] = True
+    codes[c1.reshape(-1)] = True
+    scales = torch.zeros(scale_bytes, dtype=torch.bool, device="cuda")
+    scales[
+        (
+            tile * 1024
+            + (rem // 128) * 512
+            + k_group * 128
+            + (rem % 16) * 8
+            + (rem % 128) // 16
+        ).reshape(-1)
+    ] = True
+    return codes, scales
+
+
+def _run_out_a(kernel, a, b, a_scale, b_scale, bias, m, n, a_packed, a_scales):
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+    dummy = torch.zeros(1, device="cuda")
+    _run_compiled(
+        kernel,
+        a.view(-1),
+        b.view(-1),
+        out.view(-1),
+        a_scale.view(-1),
+        b_scale.view(-1),
+        bias.float(),
+        dummy,
+        dummy,
+        a_packed.data_ptr(),
+        a_scales.data_ptr(),
+        m,
+        n,
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    return out
+
+
+@pytest.mark.parametrize("gelu", [False, True])
+@pytest.mark.parametrize("shape", [(1000, 1024, 1024), (9472, 13824, 5120)])
+@torch.no_grad()
+def test_out_a_matches_quant_of_output(shape, gelu):
+    """``out_a``: the GEMM also stores its BF16 output as MXFP6 A, bit for bit
+    ``quant_mxfp6_gemm`` of that output (the next GEMM's operand); ``gelu`` applies Wan's
+    tanh GELU first. ``out_c=False`` stores the same A without C."""
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
+
+    m, n, k = shape
+    cu = get_cu_num()
+    x, b, b_scale = _operands(m, n, k, seed=m + n + k)
+    bias = torch.randn(n, device="cuda") * 0.1
+    a, a_scale = aiter.quant_mxfp6_gemm(x)
+    ref_a, ref_s = aiter.quant_mxfp6_gemm(
+        torch.zeros(m, n, dtype=torch.bfloat16, device="cuda")
+    )
+    a_packed, a_scales = torch.zeros_like(ref_a), torch.zeros_like(ref_s)
+
+    plain = compile_a6w6_host_4w(K=k, num_cu=cu, bias=True)
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    c_plain = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    dummy = torch.zeros(1, device="cuda")
+    _run_compiled(
+        plain,
+        a.view(-1),
+        b.view(-1),
+        c_plain.view(-1),
+        a_scale.view(-1),
+        b_scale.view(-1),
+        bias.float(),
+        dummy,
+        dummy,
+        m,
+        n,
+        fx.Stream(torch.cuda.current_stream()),
+    )
+
+    fused = compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, out_a=True, gelu=gelu)
+    c = _run_out_a(fused, a, b, a_scale, b_scale, bias, m, n, a_packed, a_scales)
+    if gelu:
+        ref = torch.nn.functional.gelu(c_plain.float(), approximate="tanh")
+        err = float((c.float() - ref).norm() / ref.norm())
+        assert err < 1e-2, f"GELU output off by {err}"
+    else:
+        assert torch.equal(
+            c.view(torch.int16), c_plain.view(torch.int16)
+        ), "C differs from the plain host"
+    want_a, want_s = aiter.quant_mxfp6_gemm(c)
+    codes, scales = _a_masks(m, n, want_a.numel(), want_s.numel())
+    assert int(codes.sum()) == m * n * 3 // 4 and int(scales.sum()) == m * n // 32
+    bad = int((a_packed.view(-1) != want_a.view(-1))[codes].sum())
+    assert bad == 0, f"A codes differ in {bad} bytes"
+    bad = int((a_scales.view(-1) != want_s.view(-1))[scales].sum())
+    assert bad == 0, f"A scales differ in {bad} bytes"
+
+    only_a = compile_a6w6_host_4w(
+        K=k, num_cu=cu, bias=True, out_a=True, gelu=gelu, out_c=False
+    )
+    a_packed.zero_()
+    a_scales.zero_()
+    _run_out_a(only_a, a, b, a_scale, b_scale, bias, m, n, a_packed, a_scales)
+    assert torch.equal(
+        a_packed.view(-1)[codes], want_a.view(-1)[codes]
+    ), "out_c=False A codes differ"
+    assert torch.equal(
+        a_scales.view(-1)[scales], want_s.view(-1)[scales]
+    ), "out_c=False A scales differ"
+
+    # The next GEMM on this A gives what it gives on quant_mxfp6_gemm's.
+    w2 = (torch.randn(1024, n, device="cuda") * n**-0.5).to(torch.bfloat16)
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
+
+    b2, b2_scale = aiter.quant_mxfp6_gemm(w2[host_weight_order(1024).to(w2.device)])
+    nxt = compile_a6w6_host_4w(K=n, num_cu=cu, bias=True)
+    zero_bias = torch.zeros(1024, device="cuda")
+
+    def second(pa, ps):
+        out = torch.empty((m, 1024), dtype=torch.bfloat16, device="cuda")
+        _run_compiled(
+            nxt,
+            pa.view(-1),
+            b2.view(-1),
+            out.view(-1),
+            ps.view(-1),
+            b2_scale.view(-1),
+            zero_bias,
+            dummy,
+            dummy,
+            m,
+            1024,
+            fx.Stream(torch.cuda.current_stream()),
+        )
+        return out
+
+    assert torch.equal(
+        second(a_packed, a_scales).view(torch.int16),
+        second(want_a, want_s).view(torch.int16),
+    ), "the next GEMM differs on the fused A"
