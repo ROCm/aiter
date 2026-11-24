@@ -37,6 +37,13 @@ MAX_MTPR_CLASS = 32768
 # roughly ``topk``, so every rank at the max-capacity MTPR class uses it
 # regardless of sort_block_m; smaller MTPR classes keep the route-major layout.
 INDEXED_PAYLOAD_MIN_MTPR = MAX_MTPR_CLASS
+# Capacities that are not a power of two: multiples of NON_POW2_MTPR_ALIGN strictly between
+# P2P_FP8_MIN_MTPR and NON_POW2_MTPR_LIMIT (e.g. 1280 = a 10240-token prefill over EP8).  All of
+# them fall in the MAX_MTPR_CLASS, so they take the same configs as 2048..8192 and only the
+# buffers shrink.  Below the limit the largest token bucket stays <= 4096, which keeps the
+# aligned-pair Stage2 (bucket 8192, power-of-two source keys only) out of reach.
+NON_POW2_MTPR_ALIGN = 256
+NON_POW2_MTPR_LIMIT = 8192
 REFERENCE_EXPERTS_PER_RANK = 48
 R1_EXPERTS_PER_RANK = 32
 KIMI_K3_EXPERTS_PER_RANK = 112
@@ -192,12 +199,31 @@ class MegaMoEBundlePlan:
         # as non-empty ranks.  Use the smallest bundle geometry for that rank;
         # returning early would strand peers that have already entered dispatch.
         bucket = TOKEN_BUCKETS[0] if tokens == 0 else nearest_token_bucket(tokens)
+        # A non-power-of-two capacity has no bucket of its own: rows past the
+        # largest bucket below it run that bucket's geometry (a no-op at a
+        # power-of-two capacity, whose own bucket is the largest).
+        bucket = min(bucket, self.entries[-1].token_bucket)
         for entry in self.entries:
             if entry.token_bucket == bucket:
                 return entry
         raise ValueError(
             f"token bucket {bucket} is not present in the mtpr={self.mtpr} bundle"
         )
+
+
+def check_mtpr(mtpr: int) -> None:
+    """Raise unless ``mtpr`` is a power of two or an allowed non-power-of-two capacity."""
+    if mtpr > 0 and not mtpr & (mtpr - 1):
+        return
+    if (
+        P2P_FP8_MIN_MTPR < mtpr < NON_POW2_MTPR_LIMIT
+        and mtpr % NON_POW2_MTPR_ALIGN == 0
+    ):
+        return
+    raise ValueError(
+        f"mtpr={mtpr} must be a positive power of two or a multiple of "
+        f"{NON_POW2_MTPR_ALIGN} in ({P2P_FP8_MIN_MTPR}, {NON_POW2_MTPR_LIMIT})"
+    )
 
 
 def nearest_token_bucket(tokens: int) -> int:
@@ -922,8 +948,7 @@ def select_mega_moe_config(
         raise ValueError(f"unsupported activation dtype={a_dtype!r}")
     if p2p_quant not in (P2P_QUANT_AUTO, *SUPPORTED_P2P_QUANT_MODES):
         raise ValueError(f"unsupported p2p_quant={p2p_quant!r}")
-    if mtpr <= 0 or mtpr & (mtpr - 1):
-        raise ValueError(f"mtpr={mtpr} must be a positive power of two")
+    check_mtpr(mtpr)
     if tokens > mtpr:
         raise ValueError(f"tokens={tokens} exceeds mtpr={mtpr}")
     if experts_per_rank <= 0:
@@ -1059,10 +1084,9 @@ def build_mega_moe_bundle_plan(
     world_size: int = 8,
 ) -> MegaMoEBundlePlan:
     """Deduplicate variants while keeping Stage1/Stage2 selection atomic."""
-    if mtpr <= 0 or mtpr & (mtpr - 1):
-        raise ValueError(f"mtpr={mtpr} must be a positive power of two")
+    check_mtpr(mtpr)
     buckets = tuple(bucket for bucket in TOKEN_BUCKETS if bucket <= mtpr)
-    if not buckets or buckets[-1] != mtpr:
+    if not buckets or (buckets[-1] != mtpr and not mtpr & (mtpr - 1)):
         raise ValueError(f"mtpr={mtpr} has no exact token bucket")
 
     fixed_slot_dispatch = (

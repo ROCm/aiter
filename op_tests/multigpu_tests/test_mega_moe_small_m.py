@@ -11,6 +11,9 @@ rebinding with interleaved main calls, CUDA graph replay, and paired timing.
     # against a same-MTPR main path, timing only:
     AITER_MEGA_SMALL_M=1 torchrun --nproc-per-node 8 test_mega_moe_small_m.py \
         --mtpr 256 --time-only --time-bs 140,168,196,224,252
+    # Kimi-K3 next to a non-power-of-two main/large-input capacity (1280 = 10240 tokens / EP8):
+    AITER_MEGA_SMALL_M=1 AITER_MEGA_LARGE_M=1 torchrun --nproc-per-node 8 test_mega_moe_small_m.py \
+        --network kimi_k3_route --mtpr 1280
 """
 
 from __future__ import annotations

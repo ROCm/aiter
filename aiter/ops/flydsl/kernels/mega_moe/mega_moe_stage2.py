@@ -49,9 +49,20 @@ def _fp8_scale_for_leader(is_leader, local_max):
     return e8m0
 
 
+def _split_source_key(t, max_tok):
+    """(source rank, source token) of the source key rank * max_tok + token.
+
+    A power-of-two max_tok splits it by shift and mask; any other capacity divides by a constant.
+    """
+    if const_expr((max_tok & (max_tok - 1)) == 0):
+        return t >> fx.Int32(max_tok.bit_length() - 1), t & fx.Int32(max_tok - 1)
+    source_rank = t // fx.Int32(max_tok)
+    return source_rank, t - source_rank * fx.Int32(max_tok)
+
+
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
-    log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
+    max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
     lds_peer_off, g2_bf16_lds=False, p2p_quant_type="none", scatter_vec=8):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers."""
@@ -120,8 +131,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
         else:
             # Slots 8..15 set bit 31, so decode the high byte as unsigned.
             s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
-        dest_pe = t >> fx.Int32(log2_max_tok)
-        dest_lid = t & fx.Int32(mask_max_tok)
+        dest_pe, dest_lid = _split_source_key(t, max_tok)
         valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
         dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
         peer_base = fx.ptr_load(
@@ -309,7 +319,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     arch = str(get_rocm_arch() or "")
     if not arch.startswith("gfx95"):
         raise RuntimeError(f"MegaMoE v2 stage2 requires CDNA4 (gfx95x), got {arch or 'unknown'}")
-    assert max_tok > 0 and (max_tok & (max_tok - 1)) == 0, "max_tok must be power of two"
+    # Source keys are rank * max_tok + token; a non-power-of-two max_tok splits them by division.
+    assert max_tok > 0, "max_tok must be positive"
     assert model_dim % BN == 0 and HIDDEN_MAX % BN == 0
     assert INTER_MAX % BK == 0, f"INTER_MAX must be a multiple of {BK}"
     if BM not in (16, 32, 64, 128):
@@ -333,8 +344,6 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise AssertionError("g2_deep_a_pipeline requires g2_b2stage=True")
     if skew_cu and (not persist or not 0 < skew_cu <= cu_num):
         raise AssertionError(f"skew_cu={skew_cu} requires persist=True and 0<skew_cu<=cu_num={cu_num}")
-    log2_max_tok = max_tok.bit_length() - 1
-    mask_max_tok = max_tok - 1
     N_OUT = model_dim
     # The scatter path uses the f32 CShuffle slab rather than BF16 LDS.
     g2_bhoist, g2_ascale_pf, g2_spart, g2_group_num, g2_m01, _g2_bf16_lds = _resolve_g2_knobs(
@@ -507,7 +516,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 expert_offset=_expert_offset)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
-                log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+                max_tok=max_tok, recv_cap=_recv_cap,
                 comb_inp_nbytes=_comb_inp_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, g2_bf16_lds=g2_bf16_lds,
                 p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec)

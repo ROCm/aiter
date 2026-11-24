@@ -1020,9 +1020,20 @@ def emit_dispatch_headers(
 _BUFFER_OFFSET_ABI_BYTES = 1 << 31
 
 
+def _split_source_key(t, max_tok):
+    """(source rank, source token) of the source key rank * max_tok + token.
+
+    A power-of-two max_tok splits it by shift and mask; any other capacity divides by a constant.
+    """
+    if const_expr((max_tok & (max_tok - 1)) == 0):
+        return t >> fx.Int32(max_tok.bit_length() - 1), t & fx.Int32(max_tok - 1)
+    source_rank = t // fx.Int32(max_tok)
+    return source_rank, t - source_rank * fx.Int32(max_tok)
+
+
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
-    log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
+    max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
     lds_peer_off, g2_bf16_lds=False, p2p_quant_type="none", NW=4, p2p_cache_mod=2):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
@@ -1090,8 +1101,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             weight = rocdl.readfirstlane(T.f32, weight.ir_value())
         t = p & fx.Int32(0x00FFFFFF)
         s = p >> fx.Int32(24)
-        dest_pe = t >> fx.Int32(log2_max_tok)
-        dest_lid = t & fx.Int32(mask_max_tok)
+        dest_pe, dest_lid = _split_source_key(t, max_tok)
         valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
         dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
         peer_base = fx.ptr_load(
@@ -1269,7 +1279,7 @@ def derive_stage2_emit_constants(*, model_dim, topk, rank, npes, max_tok, expert
         "compute_lds_bytes": compute_lds_bytes, "lds_packed_off": lds_packed_off,
         "lds_weight_off": lds_weight_off, "lds_peer_off": lds_peer_off, "lds_flag_off": lds_flag_off,
         "lds_bytes": lds_bytes, "recv_cap": _recv_cap, "comb_inp_nbytes": _comb_inp_nbytes,
-        "row_nbytes": _row_nbytes, "log2_max_tok": max_tok.bit_length() - 1, "mask_max_tok": max_tok - 1,
+        "row_nbytes": _row_nbytes, "max_tok": int(max_tok),
         "expert_offset": rank * experts, "N_OUT": model_dim, "NW": NW,
     }
 
@@ -1297,7 +1307,7 @@ def make_stage2_body_emitter(*, model_dim, topk, rank, npes, max_tok, experts, B
     lds_packed_off, lds_weight_off = c["lds_packed_off"], c["lds_weight_off"]
     lds_peer_off, lds_flag_off = c["lds_peer_off"], c["lds_flag_off"]
     _recv_cap, _comb_inp_nbytes = c["recv_cap"], c["comb_inp_nbytes"]
-    log2_max_tok, mask_max_tok = c["log2_max_tok"], c["mask_max_tok"]
+    _max_tok = c["max_tok"]
     _expert_offset, N_OUT = c["expert_offset"], c["N_OUT"]
     p2p_cache_mod = int(p2p_cache_mod)
 
@@ -1327,8 +1337,7 @@ def make_stage2_body_emitter(*, model_dim, topk, rank, npes, max_tok, experts, B
                 )
                 t = p & fx.Int32(0x00FFFFFF)
                 s = p >> fx.Int32(24)
-                dest_pe = t >> fx.Int32(log2_max_tok)
-                dest_lid = t & fx.Int32(mask_max_tok)
+                dest_pe, dest_lid = _split_source_key(t, _max_tok)
                 valid = (t < fx.Int32(_recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
                 if valid:
                     r_tbl = AddrBuffer(addr_p2p_tok_ready)
@@ -1388,7 +1397,7 @@ def make_stage2_body_emitter(*, model_dim, topk, rank, npes, max_tok, experts, B
             expert_offset=_expert_offset, NW=NW, early_b_load=True)
         p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
             BM=BM, BN=BN, npes=npes, topk=topk,
-            log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+            max_tok=_max_tok, recv_cap=_recv_cap,
             comb_inp_nbytes=_comb_inp_nbytes, lds_packed_off=lds_packed_off,
             lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, g2_bf16_lds=g2_bf16_lds,
             p2p_quant_type=p2p_quant_type, NW=NW, p2p_cache_mod=p2p_cache_mod)
@@ -2275,8 +2284,6 @@ class LargeMRuntime:
         self._a_pack = 2 if quant == "a4w4" else 1
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
-        if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
-            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
         from .mega_moe_v2 import large_m_eligible
 
         if not large_m_eligible(
@@ -2285,7 +2292,8 @@ class LargeMRuntime:
             swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
         ):
             raise ValueError(
-                "the large-input path requires gfx950, EP8, a8w4 or a4w4, max_tok_per_rank 2048/4096/8192 and the "
+                "the large-input path requires gfx950, EP8, a8w4 or a4w4, max_tok_per_rank in "
+                "mega_moe_v2.LARGE_M_MTPRS (multiples of 256 in [1024, 8192]) and the "
                 "DeepSeek-V4-Pro or Kimi-K3 layout (see mega_moe_v2.LARGE_M_PROFILES)"
             )
         self.rank = int(rank)

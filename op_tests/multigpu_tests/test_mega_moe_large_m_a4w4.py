@@ -14,6 +14,10 @@ and for each per-rank row count:
 Run (8 x gfx950):
   MORI_SHMEM_HEAP_SIZE=16G python -m torch.distributed.run --nproc_per_node=8 \
       test_mega_moe_large_m_a4w4.py --network kimi_k3_route --mtpr 4096 --rows-list 1024,2048,4096
+  # Capacities need not be powers of two (multiples of 256 in [1024, 8192]); 1280 = 10240 tokens / EP8:
+  MORI_SHMEM_HEAP_SIZE=16G python -m torch.distributed.run --nproc_per_node=8 \
+      test_mega_moe_large_m_a4w4.py --network kimi_k3_route --mtpr 1280 --rows-list 1,640,1024,1279,1280
+--rows-list defaults to mtpr / 4, mtpr / 2 and mtpr.
 """
 
 from __future__ import annotations
@@ -149,7 +153,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--network", choices=NETWORKS, default="kimi_k3_route")
     ap.add_argument("--mtpr", type=int, default=4096)
-    ap.add_argument("--rows-list", default="1024,2048,4096")
+    ap.add_argument("--rows-list", default="", help="per-rank row counts (default: mtpr/4, mtpr/2, mtpr)")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--zipf", type=float, default=0.0)
@@ -159,6 +163,8 @@ def main():
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     rows_list = [int(v) for v in args.rows_list.split(",") if v]
+    if not rows_list:
+        rows_list = [args.mtpr // 4, args.mtpr // 2, args.mtpr]
     if max(rows_list) > args.mtpr:
         raise ValueError("--mtpr must cover the largest row count")
 

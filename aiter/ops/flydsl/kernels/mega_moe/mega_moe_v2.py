@@ -23,6 +23,7 @@ from .mega_moe_config import (
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
+    check_mtpr,
     fixed_stage1_epoch_slot_count,
 )
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -57,8 +58,9 @@ LARGE_M_PROFILES = {
 # The small-input path is validated on the same layouts (any MTPR <= 512).
 SMALL_M_PROFILES = LARGE_M_PROFILES
 # Capacities the large-input path may be built at; buffers scale with MTPR, the config does not.
-# Smaller capacities let it fit next to a large KV cache (Kimi-K3 TP8 DCP1).
-LARGE_M_MTPRS = (2048, 4096, 8192)
+# Smaller capacities let it fit next to a large KV cache (Kimi-K3 TP8 DCP1).  Every multiple of 256
+# from 1024 to 8192: the persistent kernel needs no power of two (1280 = a 10240-token prefill / EP8).
+LARGE_M_MTPRS = tuple(range(1024, 8192 + 1, 256))
 
 
 def large_m_eligible(
@@ -153,8 +155,7 @@ class MegaMoEV2:
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
-        if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
-            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
+        check_mtpr(max_tok_per_rank)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.model_dim = int(model_dim)
