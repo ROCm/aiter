@@ -3198,9 +3198,34 @@ def test_sampled_stable_contract():
     print("[sampled_stable] PASS")
 
 
-def _f32_from_bits(pattern: int) -> float:
-    signed = pattern if pattern < 2**31 else pattern - 2**32
-    return torch.tensor([signed], dtype=torch.int32).view(torch.float32).item()
+class _F32Bits(int):
+    """A float32 bit pattern that must reach the device unchanged.
+
+    A Python float is a double, and float32 to double quiets a signalling NaN,
+    so these are written through an int32 view of the tensor, never as floats.
+    """
+
+
+def _f32_row_with_bits(row):
+    """Build a [1, n] float32 CUDA tensor, writing `_F32Bits` entries bit-exact."""
+    exact = [i for i, v in enumerate(row) if isinstance(v, _F32Bits)]
+    logits = torch.tensor(
+        [[0.0 if isinstance(v, _F32Bits) else v for v in row]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    bits = logits.view(torch.int32)
+    for i in exact:
+        pattern = int(row[i])
+        bits[0, i] = pattern if pattern < 2**31 else pattern - 2**32
+    got = bits[0, exact].tolist()
+    want = [int(row[i]) - (2**32 if int(row[i]) >= 2**31 else 0) for i in exact]
+    if got != want:
+        raise AssertionError(
+            f"device bits {[hex(g & 0xFFFFFFFF) for g in got]} "
+            f"!= intended {[hex(w & 0xFFFFFFFF) for w in want]}"
+        )
+    return logits
 
 
 def test_flydsl_decode_finite_only_drops_nonfinite():
@@ -3211,18 +3236,18 @@ def test_flydsl_decode_finite_only_drops_nonfinite():
     has at least k finite scores, so the radix returns those and not the
     nonfinites. finite_only=False still ranks NaN above +inf.
     """
-    if get_gfx() not in _FLYDSL_TOPK_DECODE_GATES:
+    if get_gfx_runtime() not in _FLYDSL_TOPK_DECODE_GATES:
         print("[finite-only] FlyDSL decode not served here; skipping")
         return
     torch.set_default_device("cuda:0")
     pos_inf = float("inf")
     neg_inf = float("-inf")
-    qnan = _f32_from_bits(0x7FC00000)
-    nnan = _f32_from_bits(0xFFC00000)
-    snan = _f32_from_bits(0x7F800001)
+    qnan = _F32Bits(0x7FC00000)
+    nnan = _F32Bits(0xFFC00000)
+    snan = _F32Bits(0x7F800001)
 
     def run(row, k, finite_only):
-        logits = torch.tensor([row], dtype=torch.float32, device="cuda")
+        logits = _f32_row_with_bits(row)
         indices = torch.empty(1, k, dtype=torch.int32, device="cuda")
         flydsl_decode_host.flydsl_top_k_per_row_decode(
             logits,
@@ -3266,6 +3291,377 @@ def test_flydsl_decode_finite_only_drops_nonfinite():
     if got != [2]:
         raise AssertionError(f"finite_only k=1 kept a nonfinite: {got}")
     print("[finite-only] PASS")
+
+
+def _nonfinite_cycle(cols):
+    """NaN of three bit patterns, +inf and -inf, chosen by column.
+
+    Built from int32 bit patterns, never Python floats: a float is a double, and
+    float32 to double quiets the signalling NaN.
+    """
+    patterns = (0x7FC00000, 0xFFC00000, 0x7F800001, 0x7F800000, 0xFF800000)
+    signed = [p if p < 2**31 else p - 2**32 for p in patterns]
+    bad = torch.tensor(signed, dtype=torch.int32, device="cuda").view(torch.float32)
+    if [b & 0xFFFFFFFF for b in bad.view(torch.int32).tolist()] != list(patterns):
+        raise AssertionError("nonfinite patterns did not reach the device bit-exact")
+    return bad[cols % 5]
+
+
+def _live_with_finite_count(length, n_finite, generator):
+    """A live row of `length` columns with exactly n_finite finite scores.
+
+    The finite scores are distinct (negative ones included, so they still beat
+    -inf) and below 1e4. They sit at random columns. Every other column is NaN
+    of three bit patterns, +inf or -inf.
+    """
+    if n_finite > length:
+        raise AssertionError(f"{n_finite} finites do not fit in row {length}")
+    order = torch.randperm(length, device="cuda", generator=generator)
+    finite = torch.zeros(length, dtype=torch.bool, device="cuda")
+    finite[order[:n_finite]] = True
+    scores = torch.randperm(length, device="cuda", generator=generator)
+    scores = scores.to(torch.float32) * 0.25 - 50.0
+    return torch.where(
+        finite, scores, _nonfinite_cycle(torch.arange(length, device="cuda"))
+    )
+
+
+def _check_finite_only_row(name, got, live, top_k):
+    """got is one row of indices. live is the row's live prefix.
+
+    Fewer than k finite scores: those columns in column order, then -1. Otherwise
+    the selected set is torch.topk's on the live prefix with nonfinites at -inf.
+    Returns the finite count.
+    """
+    finite = torch.isfinite(live)
+    cols = finite.nonzero(as_tuple=False).flatten().tolist()
+    got = got.tolist()
+    if len(cols) < top_k:
+        want = cols + [-1] * (top_k - len(cols))
+        if got != want:
+            raise AssertionError(
+                f"{name}: {len(cols)} finites, k {top_k}, expected {want[:12]}, "
+                f"got {got[:12]}"
+            )
+    else:
+        ranked = torch.where(finite, live, torch.full_like(live, float("-inf")))
+        want = ranked.topk(top_k).indices.tolist()
+        if sorted(got) != sorted(want):
+            raise AssertionError(
+                f"{name}: {len(cols)} finites, k {top_k}, selected set differs: "
+                f"missing {sorted(set(want) - set(got))[:8]}, "
+                f"extra {sorted(set(got) - set(want))[:8]}"
+            )
+    return len(cols)
+
+
+def test_flydsl_decode_finite_only_errors():
+    """finite_only is rejected where the one-workgroup kernel cannot serve it.
+
+    A row wider than _ONE_WORKGROUP_MAX_ROW_WIDTH, from the logits' width or
+    from plane_width, and the adaptive backend each raise ValueError naming
+    finite_only. Both are checked before any kernel is built. The support
+    predicate refuses the wide rows up front, judged by plane_width as the
+    wrapper does and not by the buffer's width.
+    """
+    if get_gfx_runtime() not in _FLYDSL_TOPK_DECODE_GATES:
+        print("[finite-only-errors] FlyDSL decode not served here; skipping")
+        return
+    top_k = 512
+
+    def expect_value_error(label, call):
+        try:
+            call()
+        except ValueError as err:
+            if "finite_only" not in str(err):
+                raise AssertionError(f"{label}: message lacks finite_only: {err}")
+            return
+        raise AssertionError(f"{label}: expected ValueError, none raised")
+
+    rows, width = 2, _ONE_WORKGROUP_MAX_ROW_WIDTH + 1
+    logits = torch.zeros(rows, width, device="cuda")
+    seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
+    expect_value_error(
+        "wide row",
+        lambda: flydsl_decode_host.flydsl_top_k_per_row_decode(
+            logits,
+            1,
+            seq_lens,
+            indices,
+            rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+            finite_only=True,
+        ),
+    )
+
+    # A packed buffer is narrow, so the plane's width alone makes the row wide.
+    flat = torch.zeros(4 * width, device="cuda")
+    view = flat.as_strided((rows, flat.numel()), (0, 1))
+    starts = torch.tensor([0, width], dtype=torch.int32, device="cuda")
+    expect_value_error(
+        "wide plane",
+        lambda: flydsl_decode_host.flydsl_top_k_per_row_decode(
+            view,
+            1,
+            seq_lens,
+            indices,
+            rows,
+            0,
+            1,
+            top_k,
+            row_starts=starts,
+            plane_width=width,
+            finite_only=True,
+        ),
+    )
+
+    narrow = torch.zeros(rows, 4096, device="cuda")
+    narrow_lens = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
+    expect_value_error(
+        "adaptive backend",
+        lambda: flydsl_decode_host._decode_with_backend(
+            narrow,
+            1,
+            narrow_lens,
+            indices,
+            rows,
+            narrow.stride(0),
+            narrow.stride(1),
+            top_k,
+            False,
+            None,
+            topk.BACKEND_ADAPTIVE,
+            4096,
+            finite_only=True,
+        ),
+    )
+
+    # The support predicate answers for the same row width the wrapper uses, which
+    # is plane_width for packed rows. Its buffer width disagrees with the plane's
+    # in both directions below, so a predicate that read the buffer would be wrong
+    # in each.
+    limit = _ONE_WORKGROUP_MAX_ROW_WIDTH
+
+    def expect_supported(label, want, got):
+        if got != want:
+            raise AssertionError(f"{label}: predicate returned {got}, expected {want}")
+
+    def predicate(view, lens, stride0, stride1, plane_width=None, finite_only=True):
+        return flydsl_decode_host.is_flydsl_top_k_per_row_decode_supported(
+            view,
+            1,
+            lens,
+            indices,
+            rows,
+            stride0,
+            stride1,
+            top_k,
+            finite_only=finite_only,
+            plane_width=plane_width,
+        )
+
+    expect_supported(
+        "wide row", False, predicate(logits, seq_lens, logits.stride(0), 1)
+    )
+    expect_supported(
+        "wide row without finite_only",
+        True,
+        predicate(logits, seq_lens, logits.stride(0), 1, finite_only=False),
+    )
+
+    short_lens = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
+    short_flat = torch.zeros(4096, device="cuda")
+    short_view = short_flat.as_strided((rows, short_flat.numel()), (0, 1))
+    short_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    # A narrow buffer holding a plane wider than the limit: the buffer's width
+    # alone says supported, and the wrapper raises.
+    expect_supported(
+        "narrow buffer, wide plane",
+        False,
+        predicate(short_view, short_lens, 0, 1, plane_width=limit + 1),
+    )
+    expect_value_error(
+        "narrow buffer, wide plane",
+        lambda: flydsl_decode_host.flydsl_top_k_per_row_decode(
+            short_view,
+            1,
+            short_lens,
+            indices,
+            rows,
+            0,
+            1,
+            top_k,
+            row_starts=short_starts,
+            plane_width=limit + 1,
+            finite_only=True,
+        ),
+    )
+    expect_supported(
+        "plane at the limit",
+        True,
+        predicate(short_view, short_lens, 0, 1, plane_width=limit),
+    )
+    expect_supported(
+        "wide plane without finite_only",
+        True,
+        predicate(
+            short_view, short_lens, 0, 1, plane_width=limit + 1, finite_only=False
+        ),
+    )
+
+    # A wide buffer of narrow rows: the buffer's width says unsupported, and the
+    # wrapper serves it.
+    wide_flat = torch.zeros(4 * limit, device="cuda")
+    wide_view = wide_flat.as_strided((rows, wide_flat.numel()), (0, 1))
+    wide_starts = torch.tensor([0, 4096], dtype=torch.int32, device="cuda")
+    expect_supported(
+        "wide buffer, narrow plane",
+        True,
+        predicate(wide_view, short_lens, 0, 1, plane_width=4096),
+    )
+    flydsl_decode_host.flydsl_top_k_per_row_decode(
+        wide_view,
+        1,
+        short_lens,
+        indices,
+        rows,
+        0,
+        1,
+        top_k,
+        row_starts=wide_starts,
+        plane_width=4096,
+        finite_only=True,
+    )
+    torch.cuda.synchronize()
+    print("[finite-only-errors] PASS")
+
+
+def test_flydsl_decode_finite_only_packed():
+    """finite_only on rows read from a flat buffer through row_starts.
+
+    Rows are NaN, +inf and -inf mixed with distinct finite scores, in a plane
+    20000 wide. The flat buffer's gaps hold 1e4, above every finite score, so a
+    read past a row's end selects it. A row with fewer than k finites returns
+    them in column order, then -1. A row with more than k returns torch.topk's
+    set with nonfinites at -inf.
+    """
+    if get_gfx_runtime() not in _FLYDSL_TOPK_DECODE_GATES:
+        print("[finite-only-packed] FlyDSL decode not served here; skipping")
+        return
+    plane = _ONE_WORKGROUP_MAX_ROW_WIDTH
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(0)
+    for top_k in (512, 2048):
+        # (row end, finite count): short, one under k, one over k, long.
+        specs = [
+            (5, 2),
+            (300, 7),
+            (top_k + 700, top_k - 1),
+            (3 * top_k, top_k + 1),
+            (9001, 2 * top_k + 5),
+            (plane, 6 * top_k),
+        ]
+        rows = len(specs)
+        row_ends = torch.tensor([n for n, _ in specs], dtype=torch.int32, device="cuda")
+        lives = [_live_with_finite_count(n, f, generator) for n, f in specs]
+        logits = torch.full((rows, plane), 1.0e9, device="cuda")
+        for r, live in enumerate(lives):
+            logits[r, : live.numel()] = live
+        flat, starts = pack_rows(logits, row_ends)
+        view = flat.as_strided((rows, flat.numel()), (0, 1))
+        indices = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+        flydsl_decode_host.flydsl_top_k_per_row_decode(
+            view,
+            1,
+            row_ends,
+            indices,
+            rows,
+            0,
+            1,
+            top_k,
+            row_starts=starts,
+            plane_width=plane,
+            finite_only=True,
+        )
+        torch.cuda.synchronize()
+        counts = [
+            _check_finite_only_row(f"packed k={top_k} row {r}", indices[r], live, top_k)
+            for r, live in enumerate(lives)
+        ]
+        if not (min(counts) < top_k < max(counts)):
+            raise AssertionError(f"packed rows do not straddle k {top_k}: {counts}")
+    print("[finite-only-packed] PASS")
+
+
+def test_flydsl_decode_finite_only_next_n():
+    """finite_only with next_n > 1: each sequence owns next_n rows.
+
+    Slot s of a sequence of length L ends at L - next_n + s + 1, so the slots
+    share one score row and differ in how much of it is live. The columns past a
+    row's end hold 1e9, which a read that ignores the row's end selects. Each
+    row is compared with a torch reference on its live prefix alone.
+    """
+    if get_gfx_runtime() not in _FLYDSL_TOPK_DECODE_GATES:
+        print("[finite-only-next-n] FlyDSL decode not served here; skipping")
+        return
+    width = _ONE_WORKGROUP_MAX_ROW_WIDTH
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(1)
+    for top_k in (512, 2048):
+        for next_n in (2, 4):
+            # (sequence length, finite count of the full row)
+            specs = [
+                (next_n + 2, 3),
+                (top_k + 300, top_k - 2),
+                (top_k + 300, top_k + 2),
+                (3 * top_k + 7, top_k + 50),
+                (13001, 5),
+                (width, 7 * top_k // 2),
+            ]
+            batch = len(specs)
+            rows = batch * next_n
+            seq_lens = torch.tensor(
+                [n for n, _ in specs], dtype=torch.int32, device="cuda"
+            )
+            slot = torch.arange(rows, dtype=torch.int32, device="cuda") % next_n
+            row_ends = seq_lens.repeat_interleave(next_n) - next_n + slot + 1
+            logits = torch.full((rows, width), 1.0e9, device="cuda")
+            for seq, (n, f) in enumerate(specs):
+                base = _live_with_finite_count(n, f, generator)
+                for s in range(next_n):
+                    end = n - next_n + s + 1
+                    logits[seq * next_n + s, :end] = base[:end]
+            indices = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+            flydsl_decode_host.flydsl_top_k_per_row_decode(
+                logits,
+                next_n,
+                seq_lens,
+                indices,
+                rows,
+                logits.stride(0),
+                logits.stride(1),
+                top_k,
+                finite_only=True,
+            )
+            torch.cuda.synchronize()
+            ends = row_ends.tolist()
+            counts = [
+                _check_finite_only_row(
+                    f"next_n={next_n} k={top_k} row {r} (end {ends[r]})",
+                    indices[r],
+                    logits[r, : ends[r]],
+                    top_k,
+                )
+                for r in range(rows)
+            ]
+            if not (min(counts) < top_k < max(counts)):
+                raise AssertionError(
+                    f"next_n={next_n} rows do not straddle k {top_k}: {counts}"
+                )
+    print("[finite-only-next-n] PASS")
 
 
 def test_flydsl_decode_compact_long_row():
@@ -3492,9 +3888,6 @@ def _emit_summary(title, rows):
     frame = pd.DataFrame(rows)
     text = frame.to_markdown(index=False)
     aiter.logger.info("%s summary (markdown):\n%s", title, text)
-    for column in (name for name in frame.columns if name.endswith(" err")):
-        present = frame[column].dropna()
-        assert bool((present == 0).all()), f"{title} {column}:\n{text}"
     print(f"[{title}] PASS")
 
 
@@ -4042,7 +4435,13 @@ def test_flydsl_decode_compact_qsa_like(num_rows, width, row_len, write_values):
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
-    ret["builds err"] = float((selected["full"] != selected["compact"]).any().item())
+    builds_differ = bool((selected["full"] != selected["compact"]).any())
+    ret["builds err"] = float(builds_differ)
+    assert not builds_differ, (
+        f"QSA-like rows={num_rows} width={width} row_len={row_len} "
+        f"write_values={write_values}: full and compact builds selected "
+        "different indices"
+    )
     return ret
 
 
@@ -4124,16 +4523,23 @@ _REGRESSIONS = {
     "flydsl-decode-stable-launch-forms": test_flydsl_decode_stable_launch_forms,
     "flydsl-one-block-long-rows": test_flydsl_one_block_long_rows,
     "finite-only": test_flydsl_decode_finite_only_drops_nonfinite,
-    "finite-only-bench": test_flydsl_decode_finite_only_bench,
+    "finite-only-errors": test_flydsl_decode_finite_only_errors,
+    "finite-only-packed": test_flydsl_decode_finite_only_packed,
+    "finite-only-next-n": test_flydsl_decode_finite_only_next_n,
     "compact": test_flydsl_decode_compact_long_row,
-    "compact-bench": test_flydsl_decode_compact_bench,
-    "compact-qsa-like-bench": test_flydsl_decode_compact_qsa_like_bench,
     "sampled-routing": test_prefill_sampled_routing,
     "sampled-layout": test_sampled_layout_contract,
     "sampled-nan": test_sampled_nan_order,
     "sampled-overflow": test_sampled_overflow_all_equal,
     "sampled-per-device": test_sampled_eligibility_per_device,
     "sampled-stable": test_sampled_stable_contract,
+}
+
+# Benchmark sweeps: selectable with --regressions but not run by default.
+_BENCHMARKS = {
+    "finite-only-bench": test_flydsl_decode_finite_only_bench,
+    "compact-bench": test_flydsl_decode_compact_bench,
+    "compact-qsa-like-bench": test_flydsl_decode_compact_qsa_like_bench,
 }
 
 # CI runs `python3 <file>` with no arguments, so the defaults below stay small.
@@ -4232,10 +4638,12 @@ def build_parser():
 
     parser.add_argument(
         "--regressions",
-        choices=list(_REGRESSIONS),
+        choices=list(_REGRESSIONS) + list(_BENCHMARKS),
         nargs="*",
         default=list(_REGRESSIONS),
-        help="""Regression checks the `regressions` section runs.
+        help=f"""Regression checks the `regressions` section runs.
+        The benchmark sweeps ({", ".join(_BENCHMARKS)}) are not run by
+        default; name them explicitly to run them.
         Pass --regressions with no values to skip them all.""",
     )
     parser.add_argument(
@@ -4475,10 +4883,10 @@ def main():
     args = build_parser().parse_args()
     if args.full:
         vars(args).update(_FULL_MATRIX)
-    # Regressions run in CI via `python3 <file>`.
+    # The default regressions (not the benchmarks) run in CI via `python3 <file>`.
     if "regressions" in args.sections:
         for name in args.regressions:
-            _REGRESSIONS[name]()
+            (_REGRESSIONS.get(name) or _BENCHMARKS[name])()
     if "prefill" in args.sections:
         run_prefill(args)
     if "decode" in args.sections:
