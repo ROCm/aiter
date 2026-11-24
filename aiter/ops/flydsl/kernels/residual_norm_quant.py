@@ -31,7 +31,7 @@ WAVES = 4
 CHUNK = 512  # columns per chunk: 64 lanes x 8
 
 
-def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, residual: bool = True):
+def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, residual: bool = True, add_one: bool = False):
     """Launcher ``(x, res, gate, mul, add, res_out, a_packed, a_scales, rows, stream)``;
     every argument but ``rows`` and ``stream`` is an Int64 device address. ``x``,
     ``res`` and ``res_out`` are BF16 [rows, D] (``res_out`` may be ``res``), the vectors
@@ -42,14 +42,15 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
     stay in registers as BF16, which is what the residual is.
 
     ``residual=False``: ``r = res`` (no ``x``, ``gate`` or ``res_out`` access): LayerNorm,
-    affine and MXFP6 A of the stream as it is."""
+    affine and MXFP6 A of the stream as it is. ``add_one``: the multiplier is ``1 + mul``
+    (AdaLN's ``1 + scale``, taken as Wan computes it, in FP32)."""
     if D % CHUNK:
         raise ValueError(f"D must be a multiple of {CHUNK}, got {D}")
     CHUNKS = D // CHUNK
     UNITS = D // 8  # 8-element units per row
     R = rows_per_wave
 
-    @flyc.kernel(name=f"flydsl_residual_norm_quant_d{D}_r{R}" + ("" if residual else "_nores"), known_block_size=[WAVES * 64, 1, 1])
+    @flyc.kernel(name=f"flydsl_residual_norm_quant_d{D}_r{R}" + ("" if residual else "_nores") + ("_p1" if add_one else ""), known_block_size=[WAVES * 64, 1, 1])
     def kernel(
         x: fx.Int64,
         res: fx.Int64,
@@ -127,6 +128,8 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
             rstds.append(fx.math.rsqrt(sq * fx.Float32(1.0 / D) + fx.Float32(eps)))
         for c in range_constexpr(CHUNKS):
             m, a = channel(1, c), channel(2, c)
+            if const_expr(add_one):
+                m = [fx.Float32(1.0) + x for x in m]
             for i in range_constexpr(R):
                 rf = kept[i][c].to(fx.Float32)
                 y = fx.Vector.from_elements(

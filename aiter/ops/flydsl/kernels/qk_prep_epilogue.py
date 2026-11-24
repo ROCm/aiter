@@ -192,8 +192,9 @@ class StoreCRows:
     ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
     ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
     next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store. ``residual`` (the
-    Int64 address of BF16 ``[M, N]``, which may be C) stores ``C = bf16(res + gate * y)``,
-    ``y`` the output as stored in BF16 and ``gate`` a column vector after the bias.
+    Int64 address of BF16 ``[M, N]``, which may be C; FP32 sources only) stores
+    ``C = bf16(res + gate * y)``, ``y`` the output as stored in BF16 and ``gate`` the Int64
+    address of an FP32 column vector, or None for a unit gate.
     """
 
     def __init__(
@@ -214,7 +215,14 @@ class StoreCRows:
         a_out=None,
         c_out=True,
         residual=None,
+        gate=None,
     ):
+        # The gate loads are stable copies, which only a host that issues its epilogue
+        # loads after its LDS-DMA loads can take (``Fp32Source``).
+        if residual is not None and not isinstance(source, Fp32Source):
+            raise ValueError("residual needs an Fp32Source")
+        if gate is not None and residual is None:
+            raise ValueError("gate needs residual")
         self.source = source
         self.c_rows = c_rows
         self.c_cols = c_cols
@@ -235,11 +243,17 @@ class StoreCRows:
                 unit_stride=1,
                 num_records_bytes=fx.Int64(c_rows) * fx.Int64(c_cols) * 2,
             )
-        # The prep's vectors come last: a tile without the prep leaves them off.
+        self.gate = gate is not None
+        if gate is not None:
+            self.gate_div = fx.logical_divide(
+                ptr_buf_tensor(
+                    gate, fx.Float32, num_records_bytes=fx.Int64(c_cols) * 4
+                ),
+                fx.make_layout(1, 1),
+            )
         self.vectors = (
             (("scale",) if source.column_scales else ())
             + (("bias",) if bias else ())
-            + (("gate",) if residual is not None else ())
             + (prep.columns if prep is not None else ())
         )
         c_tensor = fx.rocdl.make_buffer_tensor(
@@ -276,9 +290,10 @@ class StoreCRows:
         self.columns_div = fx.logical_divide(columns_tensor, fx.make_layout(1, 1))
 
     @staticmethod
-    def load_count(source, bias, prep, residual=False):
-        """The most loads ``load_ops`` issues for a tile: with the prep's vectors."""
-        vectors = source.column_scales + bias + residual
+    def load_count(source, bias, prep, gate=False):
+        """The most loads ``load_ops`` issues for a tile: with the prep's vectors and a
+        residual's gate."""
+        vectors = source.column_scales + bias + gate
         vectors += len(prep.columns) if prep is not None else 0
         return source.ROW_LOADS + VECTOR_LOADS * vectors
 
@@ -294,8 +309,9 @@ class StoreCRows:
 
     def load_ops(self, tile, apply_prep=None):
         """The tile's loads, as ops that issue them: the source's row scales, then two per
-        column vector the tile uses, those of the prep only when it applies the prep.
-        ``store_tiles`` takes their results, in order, as ``scales``."""
+        column vector the tile uses, those of the prep only when it applies the prep, then
+        two for a residual's gate. ``store_tiles`` takes their results, in order, as
+        ``scales``."""
         apply_prep = self.spec is not None if apply_prep is None else apply_prep
         ops = self.source.row_loads(tile)
         for name in self._tile_vectors(apply_prep):
@@ -309,6 +325,11 @@ class StoreCRows:
                     return (self.c_cols if k == 1 else k * self.c_cols) + column
 
                 ops.append(self.source.column_load(self, element))
+        if self.gate:
+            ops += [
+                lambda half=half: self._load_vec4(self.gate_div, tile.column(half))
+                for half in range(VECTOR_LOADS)
+            ]
         return ops
 
     def _store_bf16x8(self, values, c_index):
@@ -432,8 +453,11 @@ class StoreCRows:
         if const_expr(self.bias):
             biases = vector("bias")
         pending = None
+        if const_expr(self.gate):
+            index = self.source.ROW_LOADS + VECTOR_LOADS * len(vectors)
+            lo, hi = (Vec(s) for s in scales[index : index + VECTOR_LOADS])
+            gates = [lo[j] for j in range(4)] + [hi[j] for j in range(4)]
         if const_expr(self.residual):
-            gates = vector("gate")
             pending = self._load_residual_rows(tile, 0)
         ops = self.spec.ops if apply_prep else ()
         ctx = None
@@ -476,9 +500,11 @@ class StoreCRows:
                 if const_expr(self.residual):
                     y = scaled.to(fx.Float32)
                     res = res_rows[r].to(fx.Float32)
-                    scaled = Vec.from_elements(
-                        [res[k] + y[k] * gates[k] for k in range(8)], fx.Float32
-                    ).to(fx.BFloat16)
+                    if const_expr(self.gate):
+                        summed = [res[k] + y[k] * gates[k] for k in range(8)]
+                    else:
+                        summed = [res[k] + y[k] for k in range(8)]
+                    scaled = Vec.from_elements(summed, fx.Float32).to(fx.BFloat16)
                 if const_expr(self.a_out is not None):
                     stored = scaled.to(fx.Float32)
                     self.a_out.store_row(
