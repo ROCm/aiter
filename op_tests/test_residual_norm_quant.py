@@ -22,7 +22,7 @@ def _reference(x, res, gate, mul, add, eps):
 
 
 @pytest.mark.parametrize("rows", [1000, 9472])
-@pytest.mark.parametrize("mode", ["gated_mod", "plain_affine", "no_residual"])
+@pytest.mark.parametrize("mode", ["gated_mod", "plain_affine", "no_residual", "no_residual_add_one"])
 @torch.no_grad()
 def test_residual_norm_quant(rows, mode):
     import flydsl.expr as fx
@@ -42,16 +42,20 @@ def test_residual_norm_quant(rows, mode):
         gate = torch.ones(D, device="cuda")
         mul = torch.randn(D, device="cuda", generator=g)
         add = torch.randn(D, device="cuda", generator=g) * 0.1
-    if mode == "no_residual":
+    scale = None
+    if mode.startswith("no_residual"):
         x = torch.zeros_like(x)
+    if mode == "no_residual_add_one":
+        scale = torch.randn(D, device="cuda", generator=g) * 0.2
+        mul = 1 + scale
     want_r, want_y = _reference(x, res, gate, mul, add, eps)
     want_a, want_s = aiter.quant_mxfp6_gemm(want_y)
     a, s = torch.zeros_like(want_a), torch.zeros_like(want_s)
     r_out = res.clone()  # in place
-    if mode == "no_residual":
+    if mode.startswith("no_residual"):
         _run_compiled(
-            compile_residual_norm_quant(D, eps, residual=False),
-            0, r_out.data_ptr(), 0, mul.data_ptr(), add.data_ptr(), 0,
+            compile_residual_norm_quant(D, eps, residual=False, add_one=scale is not None),
+            0, r_out.data_ptr(), 0, (mul if scale is None else scale).data_ptr(), add.data_ptr(), 0,
             a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
         )
     else:

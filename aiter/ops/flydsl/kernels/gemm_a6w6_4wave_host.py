@@ -153,6 +153,7 @@ def compile_a6w6_host_4w(
     load_nops: bool | None = None,
     residual_gate: bool = False,
     k_wait_all: bool = False,
+    gate_ones: bool = False,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -213,6 +214,8 @@ def compile_a6w6_host_4w(
         load_nops = roles > 1 or prep is not None or hooks is not None
     if k_wait_all and not k_wait:
         raise ValueError("k_wait_all needs k_wait")
+    if gate_ones and not residual_gate:
+        raise ValueError("gate_ones needs residual_gate")
     # The maxima would be of the output before GELU and the residual, not of the stored output.
     if residual_gate and (out_a or roles > 1 or prep is not None or amax):
         raise ValueError("residual_gate is for one plain projection with a BF16 C")
@@ -285,6 +288,7 @@ def compile_a6w6_host_4w(
         + ("_noc" if not out_c else "")
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
+        + ("_g1" if gate_ones else "")
         + ("_kwall" if k_wait_all else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
@@ -349,6 +353,7 @@ def compile_a6w6_host_4w(
             a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
             c_out=out_c,
             residual=h2 if residual_gate else None,
+            gate=h1 if residual_gate and not gate_ones else None,
         )
 
         def wait_slice(t, block, block0):
@@ -851,6 +856,7 @@ def compile_a6w6_host_4w(
         Tables: fx.Tensor,
         Partials: fx.Tensor,
         residual: fx.Int64,
+        gate: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         stream: fx.Stream,
@@ -872,7 +878,7 @@ def compile_a6w6_host_4w(
             c_n,
             zero,
             zero,
-            zero,
+            gate,
             residual,
             zero,
             zero,
@@ -894,6 +900,7 @@ def compile_a6w6_host_4w(
         target: fx.Int64,
         me: fx.Int64,
         residual: fx.Int64,
+        gate: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         stream: fx.Stream,
@@ -914,7 +921,7 @@ def compile_a6w6_host_4w(
             c_n,
             zero,
             zero,
-            zero,
+            gate,
             residual,
             me,
             flags,
