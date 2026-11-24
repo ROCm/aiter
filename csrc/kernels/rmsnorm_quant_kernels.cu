@@ -17,21 +17,27 @@
 
 namespace aiter {
 
-// Whole-row bf16 RMSNorm for decode-size batches: one workgroup per row, every thread holds CPT 16-byte chunks of the
-// row in registers, fp32 math with one rounding to bf16. The x loads of every wave go out before any weight load
-// (the CU serves memory requests in order, so the weight loads, L2 hits, cannot delay the x data the row waits for),
-// and x * w is formed in the latency of the cross-wave reduction. On gfx942 / gfx950 x is read with non-temporal
-// buffer loads and out is written with sc1 (write-through) buffer stores. rmsnorm() runs it for the hidden sizes at
-// the head of RMSNORM_KERNEL_DISPATCH on gfx950, where it measured faster than add_rmsnorm_quant_kernel.
+// Whole-row bf16 RMSNorm for hidden sizes up to 8192: one workgroup per row, every thread holds CPT 16-byte chunks
+// of the row in registers, fp32 math with one rounding to bf16. The x loads of every wave go out before any weight
+// load (the CU serves memory requests in order, so the weight loads, L2 hits, cannot delay the x data the row waits
+// for), and x * w is formed in the latency of the cross-wave reduction. On gfx942 / gfx950 x is read with
+// non-temporal buffer loads and out is written with sc1 (write-through) buffer stores. rmsnorm() runs it on gfx950,
+// where it measured faster than add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
 
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-typedef float f32x2 __attribute__((ext_vector_type(2)));
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
+using u32x4 = opus::vector_t<uint32_t, 4>;
 using u8x16 = opus::vector_t<uint8_t, 16>;
 
-__device__ __forceinline__ float bf_lo(uint32_t v) { return __uint_as_float(v << 16); }
-__device__ __forceinline__ float bf_hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
+// the two bf16 of a dword in fp32, and back with round-to-nearest-even on every arch (whatever
+// OPUS_FP32_to_BF16_DEFAULT the build sets)
+__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
+{
+    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
+}
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2(const opus::fp32x2_t& v)
+{
+    return __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(v, opus::number<5>{}));
+}
 
 #if defined(__gfx942__) || defined(__gfx950__)
 // buffer cache-policy bits here: nt = 2, sc1 = 16
@@ -81,48 +87,45 @@ __device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, co
     store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
 }
 
-// out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for hidden size H, NT threads (whole waves) per row. The
-// sum is reduced over each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the
-// wave's last lane, summed by every thread), so any number of waves per workgroup and either wave size works.
-template <int H, int NT, int WS = WARP_SIZE>
+// out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
+// threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
+// its end load zeros and store nothing (buffer range check), as in add_rmsnorm_quant_kernel. The sum is reduced over
+// each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the wave's last lane,
+// summed by every thread), so any number of waves per workgroup and either wave size works.
+template <int CPT, int NT, int WS = WARP_SIZE>
 __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
                                                          const void* __restrict__ x,
                                                          const void* __restrict__ w,
                                                          float eps,
+                                                         float inv_n,
+                                                         int chunks,
                                                          uint32_t x_row_bytes,
-                                                         uint32_t out_row_bytes,
-                                                         uint32_t x_bytes,
-                                                         uint32_t out_bytes)
+                                                         uint32_t out_row_bytes)
 {
-    constexpr int CH  = H / 8; // 16-byte chunks per row
-    constexpr int CPT = (CH + NT - 1) / NT;
-    constexpr int NW  = NT / WS;
-    static_assert(H % 8 == 0 && NT % WS == 0, "bad config");
+    constexpr int NW = NT / WS;
+    static_assert(NT % WS == 0, "NT must be whole waves");
     __shared__ float red[NW];
-    const int tid       = threadIdx.x;
-    const uint32_t xrow = blockIdx.x * x_row_bytes;
-    const uint32_t orow = blockIdx.x * out_row_bytes;
-    auto gx             = make_buf(x, x_bytes);
-    auto go             = make_buf(out, out_bytes);
-    auto gw             = make_buf(w, H * 2);
+    const int tid         = threadIdx.x;
+    const uint32_t nbytes = chunks * 16;
+    auto gx = make_buf(static_cast<const uint8_t*>(x) + (size_t)blockIdx.x * x_row_bytes, nbytes);
+    auto go = make_buf(static_cast<uint8_t*>(out) + (size_t)blockIdx.x * out_row_bytes, nbytes);
+    auto gw = make_buf(w, nbytes);
     u32x4 xv[CPT], wv[CPT];
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        const int c = i * NT + tid;
-        xv[i]       = (CH % NT == 0 || c < CH) ? load16<kLoadNT>(gx, xrow + c * 16) : u32x4{0, 0, 0, 0};
+        xv[i] = load16<kLoadNT>(gx, (i * NT + tid) * 16);
     }
     if constexpr(NW > 1)
     {
         __builtin_amdgcn_sched_barrier(0);
-        __builtin_amdgcn_s_barrier();
+        opus::sync_threads();
         __builtin_amdgcn_sched_barrier(0);
     }
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        const int c = i * NT + tid;
-        wv[i]       = (CH % NT == 0 || c < CH) ? load16<RT>(gw, c * 16) : u32x4{0, 0, 0, 0};
+        wv[i] = load16<RT>(gw, (i * NT + tid) * 16);
     }
     float s = 0.f;
 #pragma unroll
@@ -130,22 +133,24 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
 #pragma unroll
         for(int k = 0; k < 4; ++k)
         {
-            s = __builtin_fmaf(bf_lo(xv[i][k]), bf_lo(xv[i][k]), s);
-            s = __builtin_fmaf(bf_hi(xv[i][k]), bf_hi(xv[i][k]), s);
+            const opus::fp32x2_t v = bf16x2_to_f32(xv[i][k]);
+            s                      = __builtin_fmaf(v[0], v[0], s);
+            s                      = __builtin_fmaf(v[1], v[1], s);
         }
     s = wave_sum_last<WS>(s);
-    f32x2 xw[CPT][4];
+    opus::fp32x2_t xw[CPT][4];
     auto mul_xw = [&]() {
 #pragma unroll
         for(int i = 0; i < CPT; ++i)
 #pragma unroll
             for(int k = 0; k < 4; ++k)
-                xw[i][k] = (f32x2){bf_lo(xv[i][k]) * bf_lo(wv[i][k]), bf_hi(xv[i][k]) * bf_hi(wv[i][k])};
+                xw[i][k] = bf16x2_to_f32(xv[i][k]) * bf16x2_to_f32(wv[i][k]);
     };
     if constexpr(NW > 1)
     {
         // x * w goes between the issue of the LDS reads and their use: it fills their latency, and it stays after
-        // the barrier, which must not wait for w (w is loaded after every wave's x)
+        // the barrier, which must not wait for w (w is loaded after every wave's x). __syncthreads, not a bare
+        // s_barrier: the waves must also wait for each other's LDS stores (on gfx1250 s_barrier alone does not).
         if(tid % WS == WS - 1)
             red[tid / WS] = s;
         __syncthreads();
@@ -166,19 +171,15 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
         s = wave_bcast<WS>(s, WS - 1);
         mul_xw();
     }
-    const float r = __builtin_amdgcn_rsqf(s * (1.0f / H) + eps);
+    const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        const int c = i * NT + tid;
-        if(CH % NT == 0 || c < CH)
-        {
-            u32x4 o;
+        u32x4 o;
 #pragma unroll
-            for(int k = 0; k < 4; ++k)
-                o[k] = __builtin_bit_cast(uint32_t, __builtin_convertvector(xw[i][k] * r, bf16x2));
-            store16<kStoreSC1>(go, orow + c * 16, o);
-        }
+        for(int k = 0; k < 4; ++k)
+            o[k] = f32x2_to_bf16x2(xw[i][k] * r);
+        store16<kStoreSC1>(go, (i * NT + tid) * 16, o);
     }
 }
 
@@ -205,14 +206,35 @@ inline bool eligible(int64_t m, int64_t n, int64_t x_stride, int64_t out_stride,
     return last * 2 < (int64_t(1) << 31);
 }
 
-template <int H, int NT>
-void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t x_stride, int64_t out_stride,
-            hipStream_t stream)
+// Thread counts are whole 64-lane waves (so also whole 32-lane waves); a row of n <= 8192 needs at most 16 of them.
+constexpr int kWave     = 64;
+constexpr int kMaxWaves = 16;
+
+template <int CPT, int W>
+void launch_waves(int waves, void* out, const void* x, const void* w, float eps, int chunks, int64_t m,
+                  int64_t x_stride, int64_t out_stride, hipStream_t stream)
 {
-    const uint32_t xb = (uint32_t)(((m - 1) * x_stride + H) * 2);
-    const uint32_t ob = (uint32_t)(((m - 1) * out_stride + H) * 2);
-    row_rmsnorm_kernel<H, NT><<<(unsigned)m, NT, 0, stream>>>(
-        out, x, w, eps, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2), xb, ob);
+    if constexpr(W < kMaxWaves / CPT)
+    {
+        if(waves > W)
+            return launch_waves<CPT, W + 1>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+    }
+    row_rmsnorm_kernel<CPT, W * kWave><<<(unsigned)m, W * kWave, 0, stream>>>(
+        out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2));
+}
+
+// One 16-byte chunk per thread while the rows fit one per CU (m <= cu_num), two above that; the thread count is the
+// row's chunks per thread rounded up to whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph,
+// cold, hidden 256..8192, M = 1..16384).
+inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
+                   int64_t out_stride, int cu_num, hipStream_t stream)
+{
+    const int chunks = (int)(n / 8);
+    if(m <= cu_num)
+        launch_waves<1, 1>((chunks + kWave - 1) / kWave, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+    else
+        launch_waves<2, 1>((chunks + 2 * kWave - 1) / (2 * kWave), out, x, w, eps, chunks, m, x_stride, out_stride,
+                           stream);
 }
 
 } // namespace row_rmsnorm
@@ -905,39 +927,8 @@ __global__ void add_rmsnorm_quant_kernel(
         }
     }
 
-#define ROW_RMSNORM_KERNEL_IMPL(H, NT) \
-    row_rmsnorm::launch<H, NT>(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, input_stride, \
-                               out_stride, stream)
-
-// row_kernel: bf16 rows the whole-row kernel can serve on this device (see row_rmsnorm above). Its hidden sizes and
-// thread counts were measured on MI355X (HIP graph, cold, M = 1..16384): every branch is faster than the
-// add_rmsnorm_quant_kernel instance below it at every measured M.
 #define RMSNORM_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
-    if (row_kernel && n == 512) { \
-        ROW_RMSNORM_KERNEL_IMPL(512, 64); \
-    } else if (row_kernel && n == 1536) { \
-        ROW_RMSNORM_KERNEL_IMPL(1536, 192); \
-    } else if (row_kernel && n == 2048) { \
-        ROW_RMSNORM_KERNEL_IMPL(2048, 256); \
-    } else if (row_kernel && n == 3584) { \
-        ROW_RMSNORM_KERNEL_IMPL(3584, 448); \
-    } else if (row_kernel && n == 4096) { \
-        ROW_RMSNORM_KERNEL_IMPL(4096, 512); \
-    } else if (row_kernel && n == 5120 && m <= 256) { \
-        ROW_RMSNORM_KERNEL_IMPL(5120, 640); \
-    } else if (row_kernel && n == 5120) { \
-        ROW_RMSNORM_KERNEL_IMPL(5120, 320); \
-    } else if (row_kernel && n == 6144 && m <= 256) { \
-        ROW_RMSNORM_KERNEL_IMPL(6144, 768); \
-    } else if (row_kernel && n == 6144) { \
-        ROW_RMSNORM_KERNEL_IMPL(6144, 384); \
-    } else if (row_kernel && n == 7168 && m <= 256) { \
-        ROW_RMSNORM_KERNEL_IMPL(7168, 896); \
-    } else if (row_kernel && n == 7168) { \
-        ROW_RMSNORM_KERNEL_IMPL(7168, 256); \
-    } else if (row_kernel && n == 8192) { \
-        ROW_RMSNORM_KERNEL_IMPL(8192, 512); \
-    } else if (n <= 512) { \
+    if (n <= 512) { \
         ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 8, ADD_RESIDUAL, FUSE_QUANT); \
     } else if (n <= 1024) { \
         ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 8, ADD_RESIDUAL, FUSE_QUANT); \
@@ -982,13 +973,22 @@ __global__ void add_rmsnorm_quant_kernel(
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
-        const bool row_kernel = !gemma_norm && input.dtype() == AITER_DTYPE_bf16 &&
+        // Rows that are not whole 128-byte lines measured slower than add_rmsnorm_quant_kernel on MI355X once the
+        // input outgrows the 32 MiB L2, so those stay on it.
+        const bool row_kernel = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
                                 weight.dtype() == AITER_DTYPE_bf16 && out.dtype() == AITER_DTYPE_bf16 &&
+                                ((input_stride % 64 == 0 && out_stride % 64 == 0) || (int64_t)m * n < (1 << 24)) &&
                                 row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
                                                       weight.data_ptr(), out.data_ptr()) &&
                                 row_rmsnorm::arch_enabled(input.device_id);
 
-        if(out.dtype() == AITER_DTYPE_bf16)
+        // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
+        if(row_kernel)
+        {
+            row_rmsnorm::launch(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n,
+                                input_stride, out_stride, cu_num, stream);
+        }
+        else if(out.dtype() == AITER_DTYPE_bf16)
         {
             RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
         }

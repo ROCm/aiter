@@ -20,10 +20,22 @@ from aiter.jit.utils import chip_info
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 
-# rmsnorm() serves these bf16 hidden sizes with its whole-row kernel (row_rmsnorm_kernel) on these archs; must match
-# the row_kernel branches of RMSNORM_KERNEL_DISPATCH in csrc/kernels/rmsnorm_quant_kernels.cu
-ROW_KERNEL_N = (512, 1536, 2048, 3584, 4096, 5120, 6144, 7168, 8192)
+# rmsnorm() runs its whole-row kernel (row_rmsnorm_kernel) for bf16 rows of hidden <= 8192 (n % 8 == 0) on these
+# archs, except rows that are not whole 128-byte lines (n % 64 != 0 here) with m * n >= 2^24: one 16-byte chunk per
+# thread while m <= the CU count, two above it, the thread count rounded up to whole 64-lane waves. Must match
+# rmsnorm() and row_rmsnorm::launch in csrc/kernels/rmsnorm_quant_kernels.cu.
 ROW_KERNEL_GFX = ("gfx950",)
+
+
+def row_kernel_config(dtype, m, n):
+    """(chunks per thread, threads) of the whole-row kernel rms_norm runs for a contiguous or row-strided (m, n)
+    input, or None when it runs another kernel."""
+    if dtype != dtypes.bf16 or n % 8 or n > 8192 or get_gfx_runtime() not in ROW_KERNEL_GFX:
+        return None
+    if n % 64 and m * n >= 1 << 24:
+        return None
+    cpt = 1 if m <= torch.cuda.get_device_properties(0).multi_processor_count else 2
+    return cpt, -(-n // (8 * cpt * 64)) * 64
 
 
 @perftest()
@@ -75,20 +87,6 @@ def run_cu(input, weight, eps, residual=None):
         output = input
         residual_out = residual
     return output, residual_out
-
-
-def test_rmsnorm2d(dtype, m, n):
-    dim = (m, n)
-    input = torch.randn(dim, dtype=dtype, device="cuda")
-    weight = torch.randn(n, dtype=dtype, device="cuda")
-    # q, k, v = torch.split(hidden_stats, [6*n, n, n], dim=1)
-    # input = k
-    (a, *_), avg_a = run_torch(input, weight, 1e-5)
-    (b, *_), avg_b = run_ck(input, weight, 1e-5)
-    (c, *_), avg_c = run_cu(input, weight, 1e-5)
-    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, cu avg: {avg_c:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
-    checkAllclose(a, b, msg=msg)
-    checkAllclose(a, c, msg="cu")
 
 
 def test_rmsnorm2d_fuseAdd(dtype, m, n):
@@ -363,24 +361,32 @@ def kernels_launched(fn, fresh=None, label="", pattern="row_rmsnorm_kernel"):
 
 
 @benchmark()
-def test_rmsnorm2d_plain(dtype, m, n):
-    """aiter.rms_norm against torch in fp32; asserts that the whole-row kernel runs exactly where it should."""
-    x = torch.randn((m, n), dtype=dtype, device="cuda")
+def test_rmsnorm2d(dtype, m, n, strided=False):
+    """aiter.rms_norm against torch in fp32, on a contiguous or a row-strided input (the first n columns of an
+    (m, n + 64) tensor); asserts that the whole-row kernel runs exactly where it should, in the configuration the
+    dispatch rule gives."""
+
+    def make_x():
+        return torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n] if strided else torch.randn(
+            (m, n), dtype=dtype, device="cuda"
+        )
+
+    x = make_x()
     weight = torch.randn(n, dtype=dtype, device="cuda")
     ref = F.rms_norm(x.float(), (n,), weight.float(), 1e-5)
     out, us = run_perftest(aiter.rms_norm, x, weight, 1e-5)
-    err = checkAllclose(ref, out.float(), msg=f"rms_norm {dtype} ({m}, {n})")
-    expect_row = dtype == dtypes.bf16 and n in ROW_KERNEL_N and get_gfx_runtime() in ROW_KERNEL_GFX
+    label = f"rms_norm {dtype} ({m}, {n}){' strided' if strided else ''}"
+    err = checkAllclose(ref, out.float(), msg=label)
+    cfg = row_kernel_config(dtype, m, n)
 
     def fresh():
-        x2 = torch.randn((m, n), dtype=dtype, device="cuda")
+        x2 = make_x()
         return lambda: aiter.rms_norm(x2, weight, 1e-5)
 
-    _, names = kernels_launched(
-        lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=f"rms_norm {dtype} ({m}, {n})"
-    )
-    assert bool(names) == expect_row, (
-        f"rms_norm {dtype} ({m}, {n}): expected the row kernel {'' if expect_row else 'not '}to run, got {names}"
+    _, names = kernels_launched(lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=label)
+    expect = [] if cfg is None else [f"row_rmsnorm_kernel<{cfg[0]}, {cfg[1]}, "]
+    assert len(names) == len(expect) and all(e in k for e, k in zip(expect, names)), (
+        f"{label}: expected {expect[0] + '...>' if expect else 'no row kernel'}, got {names}"
     )
     nbytes = (2 * m * n + n) * x.element_size()
     return {
@@ -388,7 +394,7 @@ def test_rmsnorm2d_plain(dtype, m, n):
         "TFLOPS": m * (4 * n + 3) / us / 1e6,
         "TB/s": nbytes / us / 1e6,
         "err": err,
-        "row kernel": bool(names),
+        "row kernel": "" if cfg is None else f"{cfg[0]} x {cfg[1]}",
     }
 
 
@@ -460,12 +466,19 @@ def main():
     test_rmsnorm_hip_refuses_partial_words()
 
     print("\nstart plain rms_norm test")
-    l_n_plain = l_n if args.n is not None else sorted(set(ROW_KERNEL_N) | {1024, 2560})
+    l_n_plain = (
+        l_n
+        if args.n is not None
+        else [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 5376, 6144, 7168, 8192, 16384, 65536]
+    )
     l_m_plain = l_m if args.m is not None else [1, 16, 64, 128, 256, 1024]
     rows = [
-        test_rmsnorm2d_plain(dtype, m, n)
-        for dtype, m, n in itertools.product(l_dtype, l_m_plain, l_n_plain)
+        test_rmsnorm2d(dtype, m, n, strided)
+        for dtype, m, n, strided in itertools.product(l_dtype, l_m_plain, l_n_plain, (False, True))
     ]
+    if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
+        # rows that are not whole 128-byte lines: the whole-row kernel below 2^24 elements, the other kernel above
+        rows += [test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (2048, 4096)]
     aiter.logger.info("rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False))
 
 
