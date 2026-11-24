@@ -130,6 +130,7 @@ def compile_a6w6_host_4w(
     out_a: bool = False,
     gelu: bool = False,
     out_c: bool = True,
+    load_nops: bool | None = None,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -172,6 +173,17 @@ def compile_a6w6_host_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    if load_nops is None:
+        # The ``s_nop 4`` before each async load covers a VALU-written SGPR feeding the load
+        # (5 wait states), which the inline asm hides from LLVM's hazard recognizer. Under
+        # SGPR pressure (hook/prep builds; out_a) LLVM keeps SGPRs in VGPR lanes and
+        # restores them with v_readlane right before the scale loads, so those always keep
+        # their nops. A plain projection's A/B loads take SALU-computed addresses: without
+        # their nops its main loop matches the plain 4-wave kernel's (9 vs 51 s_nop per
+        # three K tiles at K 5120; output bit for bit the same, ~5-10% faster on Wan's FFN
+        # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
+        # and k_wait builds for VALU writes within 5 instructions of an A/B load.
+        load_nops = roles > 1 or prep is not None or hooks is not None
     # The maxima would be of the output before GELU, not of the stored output.
     if (out_a or gelu or not out_c) and (roles > 1 or prep is not None or amax):
         raise ValueError("out_a, gelu and out_c are for one plain projection")
@@ -240,6 +252,7 @@ def compile_a6w6_host_4w(
         + ("_outa" if out_a else "")
         + ("_gelu" if gelu else "")
         + ("_noc" if not out_c else "")
+        + ("" if load_nops else "_nn")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
             roles=roles,
@@ -380,8 +393,6 @@ def compile_a6w6_host_4w(
                 else:
                     a_row = fx.Int32(block_m) * NK_PAD
                 b_row = fx.Int32(block_n) * NK_PAD
-                # The host's SGPR pressure (hook arguments, epilogue buffers) makes LLVM
-                # spill SGPRs, so the asm loads take the hazard wait states.
                 g2s = (
                     G2SOperand(
                         A,
@@ -390,7 +401,7 @@ def compile_a6w6_host_4w(
                         0,
                         a_row * TILE_BYTES,
                         lane_id,
-                        True,
+                        load_nops,
                         t_bytes=a_offset(TILE_BYTES),
                     ),
                     G2SOperand(
@@ -400,7 +411,7 @@ def compile_a6w6_host_4w(
                         B_OFFSET,
                         b_row * TILE_BYTES,
                         lane_id,
-                        True,
+                        load_nops,
                     ),
                 )
                 g2s_scales = G2SScales(
@@ -411,7 +422,7 @@ def compile_a6w6_host_4w(
                     a_row,
                     b_row,
                     lane_id,
-                    True,
+                    True,  # scale loads keep their nops: see load_nops
                     t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
                 )
                 # The wave's tile of the block; WaveTile maps its lanes.
