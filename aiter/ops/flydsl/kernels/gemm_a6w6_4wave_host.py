@@ -154,6 +154,7 @@ def compile_a6w6_host_4w(
     residual_gate: bool = False,
     k_wait_all: bool = False,
     gate_ones: bool = False,
+    a_self_delta: bool = False,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -212,6 +213,8 @@ def compile_a6w6_host_4w(
         # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
         # and k_wait builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
+    if a_self_delta and (not k_wait or out_a):
+        raise ValueError("a_self_delta is for the consumer (k_wait), without out_a")
     if k_wait_all and not k_wait:
         raise ValueError("k_wait_all needs k_wait")
     if gate_ones and not residual_gate:
@@ -254,18 +257,24 @@ def compile_a6w6_host_4w(
     if K % (BLOCK_K * K1):
         raise ValueError(f"K {K} is not a whole number of {K1}-tile slices")
 
-    def a_offset(unit):
-        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes)."""
-        if K1 == 1:
+    def a_offset(unit, self_delta=None, me=None):
+        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes).
+        ``self_delta`` (a_self_delta): slice ``me`` reads ``self_delta`` bytes away (this rank's
+        own slice in place, at the same layout in another buffer)."""
+        if K1 == 1 and self_delta is None:
             return A_T_TILES * unit
 
         def offset(t):
-            if isinstance(t, int):
+            if isinstance(t, int) and self_delta is None:
                 return ((t // K1) * A_T_TILES + t % K1) * unit
             t = fx.Int32(t)
-            return (
+            off = (
                 (t // fx.Int32(K1)) * fx.Int32(A_T_TILES) + t % fx.Int32(K1)
             ) * fx.Int32(unit)
+            if self_delta is None:
+                return off
+            own = (t // fx.Int32(K1)) == fx.Int32(me)
+            return fx.Int64(off) + own.select(fx.Int64(self_delta), fx.Int64(0))
 
         return offset
 
@@ -289,6 +298,7 @@ def compile_a6w6_host_4w(
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
         + ("_g1" if gate_ones else "")
+        + ("_self" if a_self_delta else "")
         + ("_kwall" if k_wait_all else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
@@ -444,7 +454,7 @@ def compile_a6w6_host_4w(
                         a_row * TILE_BYTES,
                         lane_id,
                         load_nops,
-                        t_bytes=a_offset(TILE_BYTES),
+                        t_bytes=a_offset(TILE_BYTES, h0 if a_self_delta else None, h3),
                     ),
                     G2SOperand(
                         B,
@@ -465,7 +475,10 @@ def compile_a6w6_host_4w(
                     b_row,
                     lane_id,
                     True,  # scale loads keep their nops: see load_nops
-                    t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
+                    t_bytes=(
+                        a_offset(SCALE_TILE_BYTES, h0 if a_self_delta else None, h3),
+                        SCALE_TILE_BYTES,
+                    ),
                 )
                 # The wave's tile of the block; WaveTile maps its lanes.
                 tile = store_c.tile(
@@ -929,7 +942,98 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
-    if k_wait > 0 and residual_gate:
+    @flyc.jit
+    def launch_gemm_consumer_self(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        self_delta: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            self_delta,
+            zero,
+            zero,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm_consumer_residual_self(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Tables: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        residual: fx.Int64,
+        gate: fx.Int64,
+        self_delta: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Tables,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            self_delta,
+            gate,
+            residual,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if k_wait > 0 and a_self_delta:
+        if residual_gate:
+            launcher = launch_gemm_consumer_residual_self
+        else:
+            launcher = launch_gemm_consumer_self
+    elif k_wait > 0 and residual_gate:
         launcher = launch_gemm_consumer_residual
     elif k_wait > 0:
         launcher = launch_gemm_consumer_out_a if out_a else launch_gemm_consumer
