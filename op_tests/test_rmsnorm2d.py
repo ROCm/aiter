@@ -381,10 +381,13 @@ def test_rmsnorm2d(dtype, m, n, strided=False):
     out, us = run_perftest(aiter.rms_norm, x, weight, 1e-5)
     label = f"rms_norm {dtype} ({m}, {n}){' strided' if strided else ''}"
     err = checkAllclose(ref, out.float(), msg=label)
+    # checkAllclose only logs an out-of-tolerance result; every element must be within tolerance
+    assert err == 0, f"{label}: {err:.2%} of the elements out of tolerance"
     _, us_torch = run_torch(x, weight, 1e-5)
     # rms_norm_opus takes a 2-D row-strided input as it is, so both layouts here run on Opus
     (out_cu, _), us_cu = run_cu(x, weight, 1e-5)
     err_cu = checkAllclose(ref, out_cu.float(), msg=label + " opus")
+    assert err_cu == 0, f"{label} opus: {err_cu:.2%} of the elements out of tolerance"
     cfg = row_kernel_config(dtype, m, n)
 
     def fresh():
@@ -485,8 +488,8 @@ def main():
         else [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 5376, 6144, 7168, 8192, 16384, 32768, 65536]
     )
     l_m_plain = l_m if args.m is not None else [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024]
-    # row-strided inputs at a few M only (one row, the CU count, above it), to keep the run short
-    l_m_strided = l_m_plain if args.m is not None else [1, 256, 1024]
+    # row-strided inputs at fewer M, to keep the run short
+    l_m_strided = l_m_plain if args.m is not None else [1, 16, 64, 128, 256, 1024]
     rows = [
         test_rmsnorm2d(dtype, m, n, strided)
         for dtype, m, n, strided in itertools.product(l_dtype, l_m_plain, l_n_plain, (False, True))
