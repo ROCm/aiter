@@ -19,7 +19,11 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.qk_prep import HEAD_DIM, _max_abs, _row_max, _vector
-from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_store, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 TILE = 16  # MFMA output tile
 WAVE_ROWS = 128  # rows (and columns) of C per wave
@@ -187,7 +191,9 @@ class StoreCRows:
 
     ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
     ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
-    next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store.
+    next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store. ``residual`` (the
+    Int64 address of BF16 ``[M, N]``, which may be C) stores ``C = bf16(res + gate * y)``,
+    ``y`` the output as stored in BF16 and ``gate`` a column vector after the bias.
     """
 
     def __init__(
@@ -207,6 +213,7 @@ class StoreCRows:
         gelu=False,
         a_out=None,
         c_out=True,
+        residual=None,
     ):
         self.source = source
         self.c_rows = c_rows
@@ -219,9 +226,20 @@ class StoreCRows:
         self.gelu = gelu
         self.a_out = a_out
         self.c_out = c_out
+        self.residual = residual is not None
+        if residual is not None:
+            self.res_view = ptr_buf_tensor(
+                residual,
+                fx.BFloat16,
+                unit_elems=8,
+                unit_stride=1,
+                num_records_bytes=fx.Int64(c_rows) * fx.Int64(c_cols) * 2,
+            )
+        # The prep's vectors come last: a tile without the prep leaves them off.
         self.vectors = (
             (("scale",) if source.column_scales else ())
             + (("bias",) if bias else ())
+            + (("gate",) if residual is not None else ())
             + (prep.columns if prep is not None else ())
         )
         c_tensor = fx.rocdl.make_buffer_tensor(
@@ -258,9 +276,9 @@ class StoreCRows:
         self.columns_div = fx.logical_divide(columns_tensor, fx.make_layout(1, 1))
 
     @staticmethod
-    def load_count(source, bias, prep):
+    def load_count(source, bias, prep, residual=False):
         """The most loads ``load_ops`` issues for a tile: with the prep's vectors."""
-        vectors = source.column_scales + bias
+        vectors = source.column_scales + bias + residual
         vectors += len(prep.columns) if prep is not None else 0
         return source.ROW_LOADS + VECTOR_LOADS * vectors
 
@@ -368,6 +386,17 @@ class StoreCRows:
         self._store_row_max(result, tile, row)
         return result
 
+    def _load_residual_rows(self, tile, i):
+        """The residual's 8 BF16 values at the lane's columns of MFMA tile row ``i``'s four
+        rows; rows past M read row 0."""
+        col = tile.column()
+        out = []
+        for r in range(4):
+            row = tile.row(i, r)
+            index = (row < self.c_rows).select(row * self.c_cols + col, fx.Int32(0))
+            out.append(buf_copy_load(self.res_view, index, fx.BFloat16, 8))
+        return out
+
     def _c_index(self, tile, row, oob):
         """Element index in C of the lane's 8 columns of ``row``, or ``oob``, past C, where
         the store is dropped."""
@@ -402,6 +431,10 @@ class StoreCRows:
         column_scales = vector("scale") if self.source.column_scales else None
         if const_expr(self.bias):
             biases = vector("bias")
+        pending = None
+        if const_expr(self.residual):
+            gates = vector("gate")
+            pending = self._load_residual_rows(tile, 0)
         ops = self.spec.ops if apply_prep else ()
         ctx = None
         if const_expr(apply_prep):
@@ -412,6 +445,12 @@ class StoreCRows:
         peaks = [fx.Float32(0.0) for _ in range(8)]
         loads = any(op.tables for op in ops)
         for i in range_constexpr(WAVE_TILES):
+            res_rows = None
+            if const_expr(self.residual):
+                # The next tile row's residual loads go out before this one's math.
+                res_rows = pending
+                if const_expr(i + 1 < WAVE_TILES):
+                    pending = self._load_residual_rows(tile, i + 1)
             tile_data = [[None] * len(ops)] * 4
             if const_expr(loads):
                 # One wait for the tile's four rows rather than one per row.
@@ -434,6 +473,12 @@ class StoreCRows:
                         gelu_tanh([scaled[k] for k in range(8)]), fx.Float32
                     )
                 scaled = scaled.to(fx.BFloat16)
+                if const_expr(self.residual):
+                    y = scaled.to(fx.Float32)
+                    res = res_rows[r].to(fx.Float32)
+                    scaled = Vec.from_elements(
+                        [res[k] + y[k] * gates[k] for k in range(8)], fx.Float32
+                    ).to(fx.BFloat16)
                 if const_expr(self.a_out is not None):
                     stored = scaled.to(fx.Float32)
                     self.a_out.store_row(
