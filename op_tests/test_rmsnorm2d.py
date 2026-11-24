@@ -366,9 +366,9 @@ def kernels_launched(fn, fresh=None, label="", pattern="row_rmsnorm_kernel"):
 
 @benchmark()
 def test_rmsnorm2d(dtype, m, n, strided=False):
-    """aiter.rms_norm against torch in fp32, on a contiguous or a row-strided input (the first n columns of an
-    (m, n + 64) tensor); asserts that the whole-row kernel runs exactly where it should, in the configuration the
-    dispatch rule gives."""
+    """aiter.rms_norm and the Opus RMSNorm (rms_norm_cu) against torch in fp32, on a contiguous or a row-strided
+    input (the first n columns of an (m, n + 64) tensor), timed against torch's F.rms_norm in the input dtype;
+    asserts that the whole-row kernel runs exactly where it should, in the configuration the dispatch rule gives."""
 
     def make_x():
         return torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n] if strided else torch.randn(
@@ -381,6 +381,10 @@ def test_rmsnorm2d(dtype, m, n, strided=False):
     out, us = run_perftest(aiter.rms_norm, x, weight, 1e-5)
     label = f"rms_norm {dtype} ({m}, {n}){' strided' if strided else ''}"
     err = checkAllclose(ref, out.float(), msg=label)
+    _, us_torch = run_torch(x, weight, 1e-5)
+    # rms_norm_opus takes a 2-D row-strided input as it is, so both layouts here run on Opus
+    (out_cu, _), us_cu = run_cu(x, weight, 1e-5)
+    err_cu = checkAllclose(ref, out_cu.float(), msg=label + " opus")
     cfg = row_kernel_config(dtype, m, n)
 
     def fresh():
@@ -399,6 +403,11 @@ def test_rmsnorm2d(dtype, m, n, strided=False):
         "TB/s": nbytes / us / 1e6,
         "err": err,
         "row kernel": "" if cfg is None else f"{cfg[0]} x {cfg[1]}",
+        "torch us": us_torch,
+        "opus us": us_cu,
+        "opus err": err_cu,
+        "vs torch": us_torch / us,
+        "vs opus": us_cu / us,
     }
 
 
@@ -473,12 +482,15 @@ def main():
     l_n_plain = (
         l_n
         if args.n is not None
-        else [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 5376, 6144, 7168, 8192, 16384, 65536]
+        else [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 5376, 6144, 7168, 8192, 16384, 32768, 65536]
     )
-    l_m_plain = l_m if args.m is not None else [1, 16, 64, 128, 256, 1024]
+    l_m_plain = l_m if args.m is not None else [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024]
+    # row-strided inputs at a few M only (one row, the CU count, above it), to keep the run short
+    l_m_strided = l_m_plain if args.m is not None else [1, 256, 1024]
     rows = [
         test_rmsnorm2d(dtype, m, n, strided)
         for dtype, m, n, strided in itertools.product(l_dtype, l_m_plain, l_n_plain, (False, True))
+        if not strided or m in l_m_strided
     ]
     if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
         # rows that are not whole 128-byte lines: the whole-row kernel while the input fits the L2, the other one above
