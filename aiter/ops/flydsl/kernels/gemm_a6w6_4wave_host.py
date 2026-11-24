@@ -77,6 +77,26 @@ from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
 
 
 @flyc.jit
+def _wait_all_slices(w, me, flags, target, wave_id):
+    """Consumer GEMM (``k_wait_all``): wait, once per workgroup, until every other rank's slice
+    flag reaches ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0
+    polls with plain system-scope loads and acquires once (one cache invalidation per
+    workgroup rather than one per flag and wave: those cost ~40 us at Wan's output
+    projection); the barrier holds the other waves until then."""
+    if wave_id == fx.Int32(0):
+        for c in range_constexpr(w):
+            if fx.Int32(c) != fx.Int32(me):
+                spin_until_ge_i32_system(
+                    flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=False
+                )
+        last = (fx.Int32(me) == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+        spin_until_ge_i32_system(
+            flags + fx.Int64(last) * fx.Int64(4), fx.Int32(target), acquire=True
+        )
+    fx.barrier()
+
+
+@flyc.jit
 def _wait_a_slice(t, k1, w, me, flags, target, block, block0):
     """Consumer GEMM: at the first K tile of slice ``c = t // k1``, wait until the slice has
     landed, i.e. the Int32 flag at ``flags + 4 c`` reaches ``target``, unless the slice is
@@ -132,6 +152,7 @@ def compile_a6w6_host_4w(
     out_c: bool = True,
     load_nops: bool | None = None,
     residual_gate: bool = False,
+    k_wait_all: bool = False,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -190,6 +211,8 @@ def compile_a6w6_host_4w(
         # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
         # and k_wait builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
+    if k_wait_all and not k_wait:
+        raise ValueError("k_wait_all needs k_wait")
     # The maxima would be of the output before GELU and the residual, not of the stored output.
     if residual_gate and (out_a or roles > 1 or prep is not None or amax):
         raise ValueError("residual_gate is for one plain projection with a BF16 C")
@@ -262,6 +285,7 @@ def compile_a6w6_host_4w(
         + ("_noc" if not out_c else "")
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
+        + ("_kwall" if k_wait_all else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + name_suffix(
             roles=roles,
@@ -389,6 +413,9 @@ def compile_a6w6_host_4w(
         # The runtime loops stay in the kernel body, where FlyDSL rewrites them; the
         # helpers below hold none. A non-persistent grid runs one block per workgroup.
         grid = fx.Int32(num_cu) if const_expr(persistent) else fx.Int32(fx.grid_dim.x)
+        if const_expr(k_wait_all):
+            # Consumer, waiting once: every slice has landed before the workgroup's first load.
+            _wait_all_slices(k_wait, h3, h4, h5, fx.Int32(wave_id))
         for role in range_constexpr(roles):
             block0 = fx.Int32(fx.block_idx.x)
             if const_expr(roles > 1):
@@ -452,7 +479,7 @@ def compile_a6w6_host_4w(
                         + g2s[1].ops(t, stage)
                         + g2s_scales.ops(t, stage)
                     )
-                    if const_expr(k_wait > 0):
+                    if const_expr(k_wait > 0 and not k_wait_all):
                         # Consumer: K tile t's A slice must have landed before its loads.
                         # The schedule has a slot for each load, so the wait takes the
                         # first load's.

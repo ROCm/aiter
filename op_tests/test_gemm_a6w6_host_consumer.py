@@ -97,36 +97,48 @@ def test_slice_packed_and_consumer_match_plain(shape, k1):
         sliced.view(torch.int16), plain.view(torch.int16)
     ), "slice-packed A differs"
 
-    consumer = compile_a6w6_host_4w(
-        K=k, num_cu=cu, a_tile_strides=strides, a_slice_tiles=k1, k_wait=W
-    )
-    me, target = 3, 7
-    flags = torch.full((slices,), target, dtype=torch.int32, device="cuda")
-    ready = _run(consumer, sa, b, sa_scale, b_scale, m, n, flags.data_ptr(), target, me)
-    assert torch.equal(
-        ready.view(torch.int16), plain.view(torch.int16)
-    ), "consumer (flags set) differs"
+    for wait_all in (False, True):
+        consumer = compile_a6w6_host_4w(
+            K=k,
+            num_cu=cu,
+            a_tile_strides=strides,
+            a_slice_tiles=k1,
+            k_wait=W,
+            k_wait_all=wait_all,
+        )
+        me, target = 3, 7
+        flags = torch.full((slices,), target, dtype=torch.int32, device="cuda")
+        ready = _run(
+            consumer, sa, b, sa_scale, b_scale, m, n, flags.data_ptr(), target, me
+        )
+        assert torch.equal(
+            ready.view(torch.int16), plain.view(torch.int16)
+        ), f"consumer (flags set, all={wait_all}) differs"
 
-    # Flags in pinned host memory, set by a host thread while the kernel waits (a flag kernel on
-    # another stream could not run: the persistent consumer holds every CU).
-    late = torch.zeros(slices, dtype=torch.int32, pin_memory=True)
+        # Flags in pinned host memory, set by a host thread while the kernel waits (a flag kernel on
+        # another stream could not run: the persistent consumer holds every CU).
+        late = torch.zeros(slices, dtype=torch.int32, pin_memory=True)
 
-    def release():
-        time.sleep(0.2)
-        for t in range(slices):
-            late[t] = target
+        def release(late=late, target=target):
+            time.sleep(0.2)
+            for t in range(slices):
+                late[t] = target
 
-    th = threading.Thread(target=release)
-    th.start()
-    t0 = time.perf_counter()
-    waited = _run(consumer, sa, b, sa_scale, b_scale, m, n, late.data_ptr(), target, me)
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
-    th.join()
-    assert torch.equal(
-        waited.view(torch.int16), plain.view(torch.int16)
-    ), "consumer (flags set late) differs"
-    assert elapsed > 0.15, f"the consumer did not wait for its flags ({elapsed:.3f} s)"
+        th = threading.Thread(target=release)
+        th.start()
+        t0 = time.perf_counter()
+        waited = _run(
+            consumer, sa, b, sa_scale, b_scale, m, n, late.data_ptr(), target, me
+        )
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        th.join()
+        assert torch.equal(
+            waited.view(torch.int16), plain.view(torch.int16)
+        ), f"consumer (late, all={wait_all}) differs"
+        assert (
+            elapsed > 0.15
+        ), f"the consumer (all={wait_all}) did not wait for its flags ({elapsed:.3f} s)"
 
 
 def _a_masks(m, n, packed_bytes, scale_bytes):
