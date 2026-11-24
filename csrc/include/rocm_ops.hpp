@@ -2928,6 +2928,26 @@ namespace py = pybind11;
           py::arg("tile_k")          = 32,        \
           py::arg("w_preshuffle_bf16") = 0,    \
           py::arg("res_preshuffle") = 0);
+
+#define M3_TP1_MOE_G2_PYBIND                                                            \
+    m.def("m3_tp1_moe_g2",                                                              \
+          &aiter::m3_tp1_moe_g2,                                                        \
+          "MiniMax-M3.1 TP1 ragged-tile MXFP4 MoE GEMM2, per-route bf16 rows (gfx950)", \
+          py::arg("a2"),                                                                \
+          py::arg("a2_scale"),                                                          \
+          py::arg("w2_b"),                                                              \
+          py::arg("w2_bs"),                                                             \
+          py::arg("sorted_ids"),                                                        \
+          py::arg("sorted_weights"),                                                    \
+          py::arg("sorted_expert_ids"),                                                 \
+          py::arg("num_valid_ids"),                                                     \
+          py::arg("cnt"),                                                               \
+          py::arg("tiles"),                                                             \
+          py::arg("ntiles"),                                                            \
+          py::arg("out"),                                                               \
+          py::arg("m"),                                                                 \
+          py::arg("topk"));
+
 #define CAUSAL_CONV1D_UPDATE_PYBIND                                            \
     m.def("causal_conv1d_update",                                              \
           &aiter::causal_conv1d_update,                                        \

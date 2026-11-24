@@ -188,6 +188,7 @@ else:
     from .ops.groupnorm import *
     from .ops.mhc import *
     from .ops.mega_mhc import *
+    from .ops.m3_tp1_moe import *
     from .ops.causal_conv1d_update import *
     from .ops.fused_split_gdr_update import *
     from .ops.gdr_decode_packed_bf16 import *

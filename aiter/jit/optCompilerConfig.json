@@ -2375,6 +2375,19 @@
             "f'{AITER_META_DIR}/hsa/codegen.py -m mhc_seam --output_dir {{}}'"
         ]
     },
+    "module_m3_tp1_moe_g2": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/m3_tp1_moe_g2_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/m3_tp1/moe_g2.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_causal_conv1d_update": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/causal_conv1d_update_pybind.cu'",
