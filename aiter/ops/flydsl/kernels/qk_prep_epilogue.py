@@ -184,6 +184,10 @@ class StoreCRows:
     ``[2, M, N // 128]``: the row-factor op's per-head partials, then per-head maxima of
     the stored output. A prep and ``amax`` need N % 128 == 0. ``planar_cols`` stores C
     planar, ``[N // planar_cols, M, planar_cols]``.
+
+    ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
+    ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
+    next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store.
     """
 
     def __init__(
@@ -200,6 +204,9 @@ class StoreCRows:
         partials=None,
         amax=False,
         planar_cols=0,
+        gelu=False,
+        a_out=None,
+        c_out=True,
     ):
         self.source = source
         self.c_rows = c_rows
@@ -209,6 +216,9 @@ class StoreCRows:
         self.spec = prep
         self.amax = prep is not None or amax
         self.planar_cols = planar_cols
+        self.gelu = gelu
+        self.a_out = a_out
+        self.c_out = c_out
         self.vectors = (
             (("scale",) if source.column_scales else ())
             + (("bias",) if bias else ())
@@ -417,7 +427,18 @@ class StoreCRows:
                     )
                 elif const_expr(self.amax):
                     self._store_row_max(scaled, tile, row)
+                if const_expr(self.gelu):
+                    from aiter.ops.flydsl.kernels.mxfp6_a_store import gelu_tanh
+
+                    scaled = Vec.from_elements(
+                        gelu_tanh([scaled[k] for k in range(8)]), fx.Float32
+                    )
                 scaled = scaled.to(fx.BFloat16)
+                if const_expr(self.a_out is not None):
+                    stored = scaled.to(fx.Float32)
+                    self.a_out.store_row(
+                        [stored[k] for k in range(8)], row, tile.column()
+                    )
                 if const_expr(col_max is not None):
                     stored = scaled.to(fx.Float32)
                     row_valid = row < self.c_rows
@@ -429,7 +450,8 @@ class StoreCRows:
                         )
                         for k in range(8)
                     ]
-                self._store_bf16x8(scaled, self._c_index(tile, row, oob))
+                if const_expr(self.c_out):
+                    self._store_bf16x8(scaled, self._c_index(tile, row, oob))
         if const_expr(col_max is not None):
             # Lanes l, l + 16, l + 32 and l + 48 hold the same columns of different rows.
             for shift in (16, 32):
