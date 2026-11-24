@@ -22,7 +22,7 @@ def _reference(x, res, gate, mul, add, eps):
 
 
 @pytest.mark.parametrize("rows", [1000, 9472])
-@pytest.mark.parametrize("mode", ["gated_mod", "plain_affine"])
+@pytest.mark.parametrize("mode", ["gated_mod", "plain_affine", "no_residual"])
 @torch.no_grad()
 def test_residual_norm_quant(rows, mode):
     import flydsl.expr as fx
@@ -42,15 +42,24 @@ def test_residual_norm_quant(rows, mode):
         gate = torch.ones(D, device="cuda")
         mul = torch.randn(D, device="cuda", generator=g)
         add = torch.randn(D, device="cuda", generator=g) * 0.1
+    if mode == "no_residual":
+        x = torch.zeros_like(x)
     want_r, want_y = _reference(x, res, gate, mul, add, eps)
     want_a, want_s = aiter.quant_mxfp6_gemm(want_y)
     a, s = torch.zeros_like(want_a), torch.zeros_like(want_s)
-    r_out = res.clone()  # in place, as Wan uses it
-    _run_compiled(
-        compile_residual_norm_quant(D, eps),
-        x.data_ptr(), r_out.data_ptr(), gate.data_ptr(), mul.data_ptr(), add.data_ptr(), r_out.data_ptr(),
-        a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
-    )
+    r_out = res.clone()  # in place
+    if mode == "no_residual":
+        _run_compiled(
+            compile_residual_norm_quant(D, eps, residual=False),
+            0, r_out.data_ptr(), 0, mul.data_ptr(), add.data_ptr(), 0,
+            a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
+        )
+    else:
+        _run_compiled(
+            compile_residual_norm_quant(D, eps),
+            x.data_ptr(), r_out.data_ptr(), gate.data_ptr(), mul.data_ptr(), add.data_ptr(), r_out.data_ptr(),
+            a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
+        )
     torch.cuda.synchronize()
     assert torch.equal(r_out.view(torch.int16), want_r.view(torch.int16)), "residual differs"
     from op_tests.test_gemm_a6w6_host_consumer import _a_masks
