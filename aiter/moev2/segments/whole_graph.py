@@ -215,7 +215,7 @@ class WholeGraph(Segment):
                 )
                 return RowRejection(
                     f"[fused_moe] discarding FlyDSL whole-graph config for "
-                    f"{p.log_keys()}: unsupported {unsupported}; using {using}"
+                    f"{tuned.log_keys(p, row)}: unsupported {unsupported}; using {using}"
                 )
         if p.is_ep:
             return RowRejection(None)
