@@ -444,7 +444,12 @@ class TritonAllReduce:
         n = x.numel()
         nbytes = n * x.element_size()
         assert n % 8 == 0 and x.data_ptr() % 16 == 0 and nbytes <= self.max_bytes
+        assert x.is_cuda and x.device == self.cnt.device, "x must be on this rank's device"
         out = torch.empty_like(x) if out is None else out
+        # out is written with x's size: a smaller or mismatched out would be
+        # written past its end
+        assert out.shape == x.shape and out.dtype == x.dtype
+        assert out.device == x.device and out.is_contiguous() and out.data_ptr() % 16 == 0
         if n == 0:
             return out
         nw = n // 2
