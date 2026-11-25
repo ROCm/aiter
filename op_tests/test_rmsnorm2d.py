@@ -367,8 +367,8 @@ def kernels_launched(fn, fresh=None, label="", pattern="row_rmsnorm_kernel"):
 @benchmark()
 def test_rmsnorm2d(dtype, m, n, strided=False):
     """aiter.rms_norm and the Opus RMSNorm (rms_norm_cu) against torch in fp32, on a contiguous or a row-strided
-    input (the first n columns of an (m, n + 64) tensor), timed against torch's F.rms_norm in the input dtype;
-    asserts that the whole-row kernel runs exactly where it should, in the configuration the dispatch rule gives."""
+    input (the first n columns of an (m, n + 64) tensor); asserts that the whole-row kernel runs exactly where it
+    should, in the configuration the dispatch rule gives."""
 
     def make_x():
         return torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n] if strided else torch.randn(
@@ -378,17 +378,27 @@ def test_rmsnorm2d(dtype, m, n, strided=False):
     x = make_x()
     weight = torch.randn(n, dtype=dtype, device="cuda")
     ref = F.rms_norm(x.float(), (n,), weight.float(), 1e-5)
-    out, us = run_perftest(aiter.rms_norm, x, weight, 1e-5)
     label = f"rms_norm {dtype} ({m}, {n}){' strided' if strided else ''}"
-    err = checkAllclose(ref, out.float(), msg=label)
-    # checkAllclose only logs an out-of-tolerance result; every element must be within tolerance
-    assert err == 0, f"{label}: {err:.2%} of the elements out of tolerance"
-    _, us_torch = run_torch(x, weight, 1e-5)
+    out_cu = torch.empty_like(x)
+
+    def opus(x, weight, eps):
+        aiter.rms_norm_cu(out_cu, x, weight, eps)
+        return out_cu
+
     # rms_norm_opus takes a 2-D row-strided input as it is, so both layouts here run on Opus
-    (out_cu, _), us_cu = run_cu(x, weight, 1e-5)
-    err_cu = checkAllclose(ref, out_cu.float(), msg=label + " opus")
-    assert err_cu == 0, f"{label} opus: {err_cu:.2%} of the elements out of tolerance"
+    candidates = {"aiter": aiter.rms_norm, "opus": opus}
     cfg = row_kernel_config(dtype, m, n)
+    nbytes = (2 * m * n + n) * x.element_size()
+    ret = {"row kernel": "" if cfg is None else f"{cfg[0]} x {cfg[1]}"}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn, x, weight, 1e-5)
+        err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
+        # checkAllclose only logs an out-of-tolerance result; every element must be within tolerance
+        assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = m * (4 * n + 3) / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
 
     def fresh():
         x2 = make_x()
@@ -399,19 +409,7 @@ def test_rmsnorm2d(dtype, m, n, strided=False):
     assert len(names) == len(expect) and all(e in k for e, k in zip(expect, names)), (
         f"{label}: expected {expect[0] + '...>' if expect else 'no row kernel'}, got {names}"
     )
-    nbytes = (2 * m * n + n) * x.element_size()
-    return {
-        "us": us,
-        "TFLOPS": m * (4 * n + 3) / us / 1e6,
-        "TB/s": nbytes / us / 1e6,
-        "err": err,
-        "row kernel": "" if cfg is None else f"{cfg[0]} x {cfg[1]}",
-        "torch us": us_torch,
-        "opus us": us_cu,
-        "opus err": err_cu,
-        "vs torch": us_torch / us,
-        "vs opus": us_cu / us,
-    }
+    return ret
 
 
 def main():
