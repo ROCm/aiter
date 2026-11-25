@@ -4946,6 +4946,8 @@ def get_2stage_cfgs(
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
+    if cfg is not None and cfg is padded_cfg:
+        keys += (intermediate_pad,)
 
     # A padded call (stored inter_dim, zero-filled intermediate_pad) can reuse a
     # row tuned at the logical width, but only a FLAT or EMSORT MXFP4 SiLU/GELU
