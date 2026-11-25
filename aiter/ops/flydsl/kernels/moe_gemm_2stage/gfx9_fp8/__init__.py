@@ -51,7 +51,10 @@ def compile_gemm(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    inter_valid=None,
 ):
+    # inter_valid < inter_dim: the weights end in a padded intermediate tail
+    # that Gate/Up does not compute and Down does not read.
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0 or atomic_output:
             raise ValueError("Down-specific options cannot be used for Gate/Up")
@@ -74,6 +77,7 @@ def compile_gemm(
             mul_routed_weight=mul_routed_weight,
             fuse_quant=fuse_quant,
             weight_nt=weight_nt,
+            N_VALID=None if inter_valid is None else 2 * inter_valid,
         )
     if batch1_splitk_down and stage != "down":
         raise ValueError("batch1_splitk_down is a Down option")
@@ -103,4 +107,5 @@ def compile_gemm(
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
         wide_output_offsets=wide_output_offsets,
+        K_VALID=inter_valid,
     )

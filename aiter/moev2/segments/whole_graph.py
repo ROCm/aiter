@@ -74,10 +74,7 @@ def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_st
 def _tuned_for_its_activation(p) -> bool:
     """Whether the call's tuned row is keyed on the call's activation, at the token tier
     it was found at, rather than found through the activation-agnostic table."""
-    keys = p.log_keys()
-    tier = tuned.lookup_with_tier(p)[1]
-    exact = keys[:2] + (tier,) + keys[3:7] + (str(p.activation.activation),) + keys[8:]
-    return exact in tuned.table_for(p)[0]
+    return tuned.has_row_for_activation(p, tuned.lookup_with_tier(p)[1])
 
 
 def gfx942_blockscale(p, row, logs):
@@ -188,7 +185,10 @@ class WholeGraph(Segment):
                 unsupported = "prequantized activations"
             elif "num_local_tokens" in p.features and not gfx942_impl:
                 unsupported = "num_local_tokens"
-            elif p.layout.hidden_pad or p.layout.intermediate_pad:
+            elif p.layout.hidden_pad or (
+                p.layout.intermediate_pad
+                and not kernel_name1.startswith("impl__flydsl_gfx942__")
+            ):
                 unsupported = "hidden/intermediate padding"
             elif p.gate_mode is not GateMode.SEPARATED:
                 unsupported = f"gate mode {p.gate_mode.value!r}"
@@ -198,6 +198,15 @@ class WholeGraph(Segment):
                 and not gfx942_gelu_row
             ):
                 unsupported = f"activation {p.activation.activation}"
+            if unsupported is None and p.layout.intermediate_pad:
+                from aiter.ops.flydsl.fused_moe_gfx942 import intermediate_pad_reason
+
+                unsupported = intermediate_pad_reason(
+                    kernel_name1.removeprefix("impl__flydsl_gfx942__"),
+                    p.shape.inter_dim,
+                    p.layout.intermediate_pad,
+                    p.quant_type == QuantType.No and p.w1.dtype == dtypes.bf16,
+                )
             if unsupported is not None:
                 using = (
                     "default heuristics"
