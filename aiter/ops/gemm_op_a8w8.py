@@ -1840,6 +1840,32 @@ def _gemm_a8w8_blockscale_native(
         else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
     )
     config = get_CKGEMM_config(m, n, k, tuned_file)
+    # No untuned default has a decode-sized tile; a tuned row keeps its kernel.
+    if (
+        config is None
+        and not is_group32
+        and not isBpreshuffled
+        and get_gfx() == "gfx950"
+        and dtype == dtypes.bf16
+    ):
+        from .flydsl.gemm_a8w8_blockscale import (
+            DECODE_K_MAX,
+            DECODE_K_MIN,
+            DECODE_M_MAX,
+            decode_scale_supported,
+            decode_supported,
+            run_gemm_a8w8_blockscale_decode,
+        )
+
+        if (
+            m <= DECODE_M_MAX
+            and DECODE_K_MIN <= k <= DECODE_K_MAX
+            and decode_scale_supported(x_scale, w_scale, m, n, k, False)
+        ):
+            Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+            if decode_supported(XQ, WQ, Y, False):
+                return run_gemm_a8w8_blockscale_decode(XQ, WQ, x_scale, w_scale, Y)
+
     if config is not None:
         libtype = config["libtype"]
         if libtype == "triton":
@@ -2165,6 +2191,33 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     if w_scale.dtype == dtypes.fp8_e8m0:
         w_scale = w_scale.to(dtypes.fp32)
 
+    # Untuned decode-sized calls, as on the plain route.
+    if get_gfx() == "gfx950" and dtype == dtypes.bf16:
+        from .flydsl.gemm_a8w8_blockscale import (
+            DECODE_M_MAX_PRESHUFFLE,
+            decode_scale_supported,
+            decode_supported,
+            run_gemm_a8w8_blockscale_decode,
+        )
+
+        bpre_config = get_CKGEMM_config(
+            m,
+            n,
+            k,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE,
+            gfx=get_gfx(),
+            cu_num=get_cu_num(),
+        )
+        if (
+            bpre_config is None
+            and m <= DECODE_M_MAX_PRESHUFFLE
+            and decode_supported(XQ, WQ, Y, True)
+            and decode_scale_supported(x_scale, w_scale, m, n, k, True)
+        ):
+            return run_gemm_a8w8_blockscale_decode(
+                XQ, WQ, x_scale, w_scale, Y, preshuffle_b=True
+            )
+
     if not _hip_blockscale_supported():
         # No CK code object for this arch -> triton preshuffle. WQ is already
         # (16,16)-shuffled (the only blockscale layout) == triton's (N//16, K*16)
@@ -2360,7 +2413,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     :func:`_gemm_a8w8_blockscale_bpreshuffle_routed`.
 
     ``out`` is a pre-allocated output buffer, and passing it bypasses
-    routing. The reason is a schema one rather than a policy one: with a
+    provider routing. The reason is a schema one rather than a policy one: with a
     buffer this function RETURNS the tensor it was given, while the schema a
     custom op is registered under declares that its results do not alias its
     inputs. `opcheck` reports the contradiction, and under compile both ways
