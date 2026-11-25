@@ -155,6 +155,7 @@ AOT_CACHES = {
         "sources": (
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
             "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_decode.py",
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
