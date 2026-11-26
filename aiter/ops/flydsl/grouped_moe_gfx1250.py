@@ -914,7 +914,6 @@ def _grouped_a8w4_tdm_moe(
                 )
             elif (
                 _fusable
-                and _quant_mode_early == "fp4"
                 and fused_topk_route_quant_prefill_supported(
                     _deferred.gating_output,
                     hidden_states,
@@ -941,6 +940,7 @@ def _grouped_a8w4_tdm_moe(
                     align_m=_align_m,
                     contiguous_m=contiguous_m,
                     wmma_rep=wmma_rep,
+                    quant_mode=_quant_mode_early,
                     num_valid_rows=_deferred.num_valid_rows,
                     topk_weights=topk_weight,
                     topk_ids=topk_ids,
@@ -2126,7 +2126,7 @@ def grouped_gemm_gfx1250_a8w4(
         # gathers A (AITER_MOE_GATHER_A), per token-count bucket; MoE2 keeps
         # its own.
         _gspec = (
-            moe_gather_cfg(int(token_num))
+            moe_gather_cfg(int(token_num), "fp4" if data_format == "fp4" else "fp8")
             if (
                 moe_gather_a()
                 # A/B of a tile config without the gather (benchmarks).
@@ -2808,8 +2808,11 @@ def moe_gather_a() -> bool:
     return os.environ.get("AITER_MOE_GATHER_A", "0") in _TRUTHY_ENV
 
 
-def moe_gather_cfg(token_num: int):
-    """MoE1's tile for a ``token_num``-row call from AITER_MOE_GATHER_CFG:
+def moe_gather_cfg(token_num: int, quant_mode: str = "fp4"):
+    """MoE1's tile for a ``token_num``-row call from AITER_MOE_GATHER_CFG
+    (``quant_mode`` "fp4") or AITER_MOE_GATHER_CFG_FP8 (``quant_mode`` "fp8",
+    the a8w4 MoE: MXFP8 rows are twice as wide, so its tiles are its own; unset,
+    every fp8 call keeps its CSV tile):
     None keeps the CSV tile (which gathers A when it can), ``"off"`` turns the
     gather off, otherwise ``((tile_m, tile_n, tile_k, m_warp, n_warp,
     num_buffers), scale_prologue or None)``.
@@ -2822,7 +2825,9 @@ def moe_gather_cfg(token_num: int):
     at AITER_MOE_GATHER_CFG_MIN_TOKENS (default 2048), so the single-tile form
     ``AITER_MOE_GATHER_CFG=128,256,256,2,4,3`` keeps its meaning. Below the
     smallest bound the CSV tile runs."""
-    raw = os.environ.get("AITER_MOE_GATHER_CFG", "")
+    raw = os.environ.get(
+        "AITER_MOE_GATHER_CFG" if quant_mode == "fp4" else "AITER_MOE_GATHER_CFG_FP8", ""
+    )
     if not raw.strip():
         return None
     entries = _parse_moe_gather_cfg(
@@ -3010,7 +3015,8 @@ def fused_topk_route_quant_prefill(
     rows) in one kernel, then the e8m0 rows into MoE1's WMMA-interleaved
     layout (``moe_scatter_preshuffle_scale``'s pass, bounded by psum). Same
     returns and layouts as ``fused_topk_route_quant`` (rows inside an expert in
-    another order). fp4 only (the a8w4 / fp4 MoE's activation format).
+    another order). ``quant_mode`` "fp4" (MXFP4 rows, the fp4 MoE) or "fp8"
+    (MXFP8 rows, the a8w4 MoE); the e8m0 rows are the same either way.
     ``shared`` as for ``fused_topk_route_quant``.
 
     ``row_major_scale``: one launch; the scale comes back row-major
@@ -3024,8 +3030,8 @@ def fused_topk_route_quant_prefill(
     """
     if gather_payload and not row_major_scale:
         raise ValueError("gather_payload needs row_major_scale")
-    if quant_mode != "fp4":
-        raise NotImplementedError("the prefill route/quant writes MXFP4 only")
+    if quant_mode not in ("fp4", "fp8"):
+        raise NotImplementedError(f"the prefill route/quant writes fp4 or fp8, not {quant_mode}")
     device = hidden_states.device
     token_num, feat_dim = hidden_states.shape
     experts = int(gating_output.shape[1]) - int(shared)
