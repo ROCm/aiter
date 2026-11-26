@@ -113,9 +113,10 @@ def test_w_scale_layout(n=64, kb=16):
 
 # (scale block, kernelName without _fsk, N, K): the generic kernel at split_k 2/4/8,
 # a one-row tile, clusters along M and N next to the K-split cluster, and the _cp4
-# and _qe_nlb modes of the K3 rows. The last six have no row-stripe epilogue (split_k
+# and _qe_nlb modes of the K3 rows. The last seven have no row-stripe epilogue (split_k
 # 3/5/6/7, a 16-row tile at 8, two waves) and reduce on split 0; K tiles that split_k
-# does not divide (28 over 5, 8 or 6, 33 over 5) split unevenly and have no unfused twin.
+# does not divide (28 over 5, 8 or 6, 33 over 5, 14 over 3) split unevenly and have no
+# unfused twin; in the last two the shorter splits shift their loop cluster barriers.
 FUSED_SPLITK_CASES = (
     (
         128,
@@ -188,6 +189,12 @@ FUSED_SPLITK_CASES = (
         "flydsl_mxfp8_128_bpreshuffle_wmma_t64x32x128_mw2_nw2_nb4_sk5_cm1_cn2",
         7168,
         4224,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x32x512_mw2_nw2_nb3_sk3_cm1_cn4",
+        2048,
+        7168,
     ),
     (
         128,
