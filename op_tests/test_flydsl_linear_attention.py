@@ -21,7 +21,13 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.ops.flydsl import gdn_decode
+from aiter.ops.flydsl.gdn_decode import (
+    fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl,
+    fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl,
+    gdn_fused_decode_supported,
+)
 from aiter.ops.flydsl.kernels.gdn_decode_verify import (
     create_gdn_decode_verify_kernel,
 )
@@ -44,6 +50,22 @@ _gdn_varlen_only = pytest.mark.skipif(
     get_gfx() not in GDN_VARLEN_GFX,
     reason="FlyDSL GDN packed decode/verify is validated on gfx950 only",
 )
+# The fused decode/verify kernels (in_proj outputs in) serve gfx942 with an fp32 state.
+GDN_FUSED_GFX = ["gfx942"]
+
+
+def _runtime_gfx():
+    """The live arch, or None without a GPU, so that collection still works there."""
+    try:
+        return get_gfx_runtime()
+    except Exception:  # noqa: BLE001 -- no GPU or an unknown one
+        return None
+
+
+_gdn_fused_only = pytest.mark.skipif(
+    _runtime_gfx() not in GDN_FUSED_GFX,
+    reason="FlyDSL fused GDN decode/verify is gfx942 only",
+)
 GDN_HEAD_K_DIM = 128
 _PERF_ROTATION_BUDGET = 1024**3
 _MAX_PERF_ROTATIONS = 101
@@ -52,6 +74,8 @@ _MAX_PERF_ROTATIONS = 101
 # rounding boundary can land one ULP away -- a handful of such elements per
 # tensor is expected. A real correctness break moves far more than this.
 _TOL_ERR_RATIO = 1e-3
+# fused GDN: no element may differ by more than this multiple of the tolerance
+_LOOSE = 4
 
 
 @dataclass
@@ -812,6 +836,606 @@ def test_flydsl_gdn_decode_varlen_validate_data_rejects_ragged_offsets():
         flydsl_gdn_decode_varlen(**inputs, validate_data=True)
 
 
+def _bf16_round(x):
+    return x.to(dtypes.bf16).to(dtypes.fp32)
+
+
+def _ref_conv_silu(window, weight):
+    """window [4, C] (oldest first), weight [C, 4]: SiLU of the bf16-rounded products."""
+    acc = torch.zeros_like(window[0])
+    for j in range(4):
+        acc = acc + _bf16_round(window[j] * weight[:, j].float())
+    return _bf16_round(acc * torch.sigmoid(acc))
+
+
+def _ref_l2norm(x):
+    """q/k L2 norm as the fused kernels compute it: x / sqrt(sum(x^2) + 1e-6)."""
+    return x * torch.rsqrt((x * x).sum(-1, keepdim=True) + 1e-6)
+
+
+def ref_gdn_fused(
+    qkvz,
+    ba,
+    conv_w,
+    conv_state,
+    state,
+    idx,
+    irow,
+    win,
+    inter,
+    A_log,
+    dt_bias,
+    H,
+    HV,
+    tps,
+):
+    """Unpack + causal conv + gated delta rule from the in_proj outputs.
+
+    tps == 1 is decode: the conv and SSM states are updated in place, and beta is
+    rounded to bf16 like the Triton packed decode. tps > 1 is chain target verify:
+    each step's conv window and state go to ``win`` / ``inter`` row ``irow``, and the
+    SSM state is only read. Returns o [batch * tps, HV, V] in fp32.
+    """
+    D, rep = GDN_HEAD_K_DIM, HV // H
+    qk = 2 * H * D
+    out = torch.zeros(qkvz.shape[0], HV, D, dtype=dtypes.fp32)
+    for n in range(qkvz.shape[0] // tps):
+        slot = int(idx[n])
+        if slot < 0:
+            continue
+        rows = qkvz[n * tps : (n + 1) * tps, : qk + HV * D].float()
+        seq = torch.cat([conv_state[slot].float().t(), rows], 0)
+        h = state[slot].clone()
+        for t in range(tps):
+            mixed = _ref_conv_silu(seq[t : t + 4], conv_w)
+            q = _ref_l2norm(mixed[: H * D].view(H, D)) * D**-0.5
+            k = _ref_l2norm(mixed[H * D : qk].view(H, D))
+            v = mixed[qk:].view(HV, D)
+            b, a = ba[n * tps + t, :HV].float(), ba[n * tps + t, HV:].float()
+            g = -torch.exp(A_log.float()) * F.softplus(a + dt_bias.float())
+            beta = torch.sigmoid(b)
+            if tps == 1:
+                beta = _bf16_round(beta)
+            kk, qq = k.repeat_interleave(rep, 0), q.repeat_interleave(rep, 0)
+            h = h * torch.exp(g)[:, None, None]
+            v_new = (v - (h * kk[:, None, :]).sum(-1)) * beta[:, None]
+            h = h + v_new[:, :, None] * kk[:, None, :]
+            out[n * tps + t] = (h * qq[:, None, :]).sum(-1)
+            if tps > 1:
+                win[irow[n], t] = seq[t + 1 : t + 4].t().to(win.dtype)
+                inter[irow[n], t] = h
+        conv_state[slot] = seq[-3:].t().to(conv_state.dtype)
+        if tps == 1:
+            state[slot] = h
+    return out
+
+
+@benchmark()
+def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
+    """tps=1: fused decode; tps>1: fused chain target verify (in_proj outputs in)."""
+    H, HV, D = num_k_heads, num_v_heads, GDN_HEAD_K_DIM
+    C = 2 * H * D + HV * D
+    slots = 2 * batch + 3
+    rows_n = batch + 2
+    torch.manual_seed(batch * 31 + tps * 7 + H)
+    qkvz = torch.randn(batch * tps, C + HV * D, dtype=dtypes.bf16)
+    ba = torch.randn(batch * tps, 2 * HV, dtype=dtypes.bf16)
+    conv_w = (torch.randn(C, 4, dtype=dtypes.fp32) * 0.5).to(dtypes.bf16)
+    conv0 = torch.randn(slots, C, 3, dtype=dtypes.fp32).to(dtypes.bf16)
+    state0 = torch.randn(slots, HV, D, D, dtype=dtypes.fp32) * 0.1
+    idx = (torch.randperm(slots - 1)[:batch] + 1).to(torch.int32)
+    if pad:
+        idx[-pad:] = -1
+    irow = torch.randperm(rows_n)[:batch].to(torch.int32)
+    A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
+    dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    assert gdn_fused_decode_supported(
+        qkvz, ba, conv0, conv_w, A_log, dt_bias, state0, H
+    )
+
+    def scratch():
+        # Overlapping sliding-window conv scratch (step t = columns t..t+2) as SGLang's
+        # MambaPool allocates it, and per-step fp32 states.
+        phys = torch.zeros(rows_n, C, tps + 2, dtype=dtypes.bf16)
+        st = phys.stride()
+        win = phys.as_strided((rows_n, tps, C, 3), (st[0], st[2], st[1], st[2]))
+        return phys, win, torch.zeros(rows_n, tps, HV, D, D, dtype=dtypes.fp32)
+
+    conv_ref, state_ref = conv0.clone(), state0.clone()
+    phys_ref, win_ref, inter_ref = scratch()
+    out_ref = ref_gdn_fused(
+        qkvz,
+        ba,
+        conv_w,
+        conv_ref,
+        state_ref,
+        idx,
+        irow,
+        win_ref,
+        inter_ref,
+        A_log,
+        dt_bias,
+        H,
+        HV,
+        tps,
+    )
+    conv, state = conv0.clone(), state0.clone()
+    phys, win, inter = scratch()
+    # NaN sentinel: a row the kernel leaves unwritten fails the checks below
+    out = torch.full((batch * tps, HV, D), float("nan"), dtype=dtypes.bf16)
+    z = torch.empty(batch * tps, HV, D, dtype=dtypes.bf16)
+
+    def run():
+        if tps == 1:
+            fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+                qkvz,
+                ba,
+                conv,
+                conv_w,
+                A_log,
+                dt_bias,
+                D**-0.5,
+                state,
+                out.view(batch, 1, HV, D),
+                idx,
+                H,
+                z_out=z,
+            )
+        else:
+            fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+                qkvz,
+                ba,
+                conv,
+                conv_w,
+                A_log,
+                dt_bias,
+                D**-0.5,
+                state,
+                out,
+                idx,
+                inter,
+                irow,
+                win,
+                H,
+                tps,
+                z,
+            )
+        return out
+
+    run()
+    # copied values (conv state and windows, z), pad rows, the read-only state and
+    # rows no request owns must match bit for bit, not within the mismatch ratio
+    exact_errs = []
+
+    def _exact(ref, got, msg):
+        exact_errs.append(checkAllclose(ref, got, rtol=0, atol=0, msg=msg))
+        return exact_errs[-1]
+
+    # computed values: every element within _LOOSE x the tolerance (a skipped or
+    # wrong update is off by the size of the update, far beyond it), and at most
+    # _TOL_ERR_RATIO of them beyond the tolerance itself (fp32 rounding of the
+    # recurrence, which concentrates in a few heads at large batch)
+    outliers = []
+
+    def _close(ref, got, tol, msg):
+        err = checkAllclose(ref, got, rtol=tol, atol=tol, msg=msg)
+        loose = torch.isclose(
+            got.float(), ref.float(), rtol=_LOOSE * tol, atol=_LOOSE * tol
+        )
+        outliers.append((msg.strip(), err, int((~loose).sum())))
+        return err
+
+    live = (idx >= 0).repeat_interleave(tps)
+    live_rows = irow[idx >= 0].long()
+    errs = [
+        _close(
+            out_ref[live],
+            out[live].float(),
+            2e-2,
+            "flydsl: GDN fused output ",
+        ),
+        _exact(
+            conv_ref.float(),
+            conv.float(),
+            msg="flydsl: GDN fused conv state ",
+        ),
+        _exact(
+            qkvz[:, C:].reshape(-1, HV, D).float(),
+            z.float(),
+            msg="flydsl: GDN fused z ",
+        ),
+    ]
+    if not live.all():
+        errs.append(
+            _exact(
+                torch.zeros_like(out[~live], dtype=torch.float32),
+                out[~live].float(),
+                msg="flydsl: GDN fused pad rows are zero ",
+            )
+        )
+    if tps == 1:
+        errs.append(_close(state_ref, state, 1e-4, "flydsl: GDN fused state "))
+    else:
+        errs += [
+            _exact(
+                state0,
+                state,
+                msg="flydsl: GDN verify state is read only ",
+            ),
+            _close(
+                inter_ref[live_rows],
+                inter[live_rows],
+                1e-4,
+                "flydsl: GDN verify intermediate states ",
+            ),
+            _exact(
+                phys_ref[live_rows].float(),
+                phys[live_rows].float(),
+                msg="flydsl: GDN verify conv windows ",
+            ),
+        ]
+        # rows of the intermediate caches that no live request owns stay untouched
+        dead_rows = torch.ones(rows_n, dtype=torch.bool)
+        dead_rows[live_rows] = False
+        errs += [
+            _exact(
+                torch.zeros_like(inter[dead_rows]),
+                inter[dead_rows],
+                msg="flydsl: GDN verify leaves other state rows ",
+            ),
+            _exact(
+                torch.zeros_like(phys[dead_rows], dtype=torch.float32),
+                phys[dead_rows].float(),
+                msg="flydsl: GDN verify leaves other window rows ",
+            ),
+        ]
+    # an element left unwritten (the NaN sentinel) or non-finite fails outright,
+    # before the outlier allowance
+    assert torch.isfinite(out.float()).all(), "non-finite or unwritten output"
+    assert torch.isfinite(z.float()).all(), "non-finite or unwritten z"
+    assert torch.isfinite(state).all() and torch.isfinite(inter).all()
+    bad = [o for o in outliers if o[1] > _TOL_ERR_RATIO or o[2]]
+    assert not bad, f"(check, ratio beyond tolerance, elements beyond {_LOOSE}x): {bad}"
+    assert not any(exact_errs), f"exact checks mismatch: {exact_errs}"
+
+    _, us = run_perftest(run)
+    tokens = batch * tps
+    state_bytes = batch * HV * D * D * 4
+    nbytes = (
+        state_bytes * (2 if tps == 1 else 1 + tps) + tokens * (C + 2 * HV * D) * 2 * 2
+    )
+    flops = tokens * HV * 8 * D * D
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": max(errs),
+    }
+
+
+# Driven by main(); pytest collects the fixed cases below.
+test_flydsl_gdn_fused.__test__ = False
+
+
+@_gdn_fused_only
+@pytest.mark.parametrize("batch,pad", [(1, 0), (8, 1), (32, 0)])
+@pytest.mark.parametrize("tps", [1, 2, 4])
+@pytest.mark.parametrize("num_k_heads,num_v_heads", [(16, 48), (8, 24), (4, 12)])
+def test_flydsl_gdn_fused_matches_reference(batch, pad, tps, num_k_heads, num_v_heads):
+    result = test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad)
+    assert result["flydsl err"] <= _TOL_ERR_RATIO
+
+
+@_gdn_fused_only
+def test_gdn_fused_decode_supported_rejects_bf16_state():
+    H, HV, D = 8, 24, GDN_HEAD_K_DIM
+    C = 2 * H * D + HV * D
+    args = [
+        torch.empty(4, C + HV * D, dtype=dtypes.bf16),
+        torch.empty(4, 2 * HV, dtype=dtypes.bf16),
+        torch.empty(9, C, 3, dtype=dtypes.bf16),
+        torch.empty(C, 4, dtype=dtypes.bf16),
+        torch.empty(HV, dtype=dtypes.fp32),
+        torch.empty(HV, dtype=dtypes.bf16),
+    ]
+    assert gdn_fused_decode_supported(
+        *args, torch.empty(9, HV, D, D, dtype=dtypes.fp32), H
+    )
+    assert not gdn_fused_decode_supported(
+        *args, torch.empty(9, HV, D, D, dtype=dtypes.bf16), H
+    )
+
+
+@_gdn_fused_only
+def test_gdn_fused_rejects_non_qwen38_heads():
+    """Same layout and dtypes, other head counts (Qwen3-Next TP2: 8/16): unfused path."""
+    H, HV, D, B = 8, 16, GDN_HEAD_K_DIM, 2
+    C = 2 * H * D + HV * D
+    args = [
+        torch.empty(B, C + HV * D, dtype=dtypes.bf16),
+        torch.empty(B, 2 * HV, dtype=dtypes.bf16),
+        torch.zeros(4, C, 3, dtype=dtypes.bf16),
+        torch.zeros(C, 4, dtype=dtypes.bf16),
+        torch.zeros(HV, dtype=dtypes.fp32),
+        torch.zeros(HV, dtype=dtypes.bf16),
+    ]
+    state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
+    assert not gdn_fused_decode_supported(*args, state, H)
+    with pytest.raises(ValueError, match="Qwen3.8 head counts"):
+        fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+            *args,
+            D**-0.5,
+            state,
+            torch.empty(B, 1, HV, D, dtype=dtypes.bf16),
+            torch.arange(B, dtype=torch.int32),
+            H,
+        )
+
+
+@_gdn_fused_only
+def test_gdn_fused_rejects_other_arch(monkeypatch):
+    """Off gfx942 the probe says no and both ops raise, even with Qwen3.8 shapes."""
+    from aiter.jit.utils import chip_info
+
+    H, HV, D, B, T = 8, 24, GDN_HEAD_K_DIM, 2, 2
+    C = 2 * H * D + HV * D
+    conv_states = torch.zeros(4, C, 3, dtype=dtypes.bf16)
+    conv_weights = torch.zeros(C, 4, dtype=dtypes.bf16)
+    A_log = torch.zeros(HV, dtype=dtypes.fp32)
+    dt_bias = torch.zeros(HV, dtype=dtypes.bf16)
+    state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
+    idx = torch.arange(B, dtype=torch.int32)
+
+    def rows(n):
+        return (
+            torch.empty(n, C + HV * D, dtype=dtypes.bf16),
+            torch.empty(n, 2 * HV, dtype=dtypes.bf16),
+        )
+
+    qkvz, ba = rows(B)
+    args = [qkvz, ba, conv_states, conv_weights, A_log, dt_bias]
+    assert gdn_fused_decode_supported(*args, state, H)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    assert not gdn_fused_decode_supported(*args, state, H)
+    with pytest.raises(ValueError, match="gfx942"):
+        fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+            *args, D**-0.5, state, torch.empty(B, 1, HV, D, dtype=dtypes.bf16), idx, H
+        )
+    qkvz, ba = rows(B * T)
+    with pytest.raises(ValueError, match="gfx942"):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            qkvz,
+            ba,
+            conv_states,
+            conv_weights,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            idx,
+            torch.zeros(B, T, HV, D, D, dtype=dtypes.fp32),
+            idx,
+            torch.zeros(B, T, C, 3, dtype=dtypes.bf16),
+            H,
+            T,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+        )
+
+
+@_gdn_fused_only
+def test_gdn_fused_rejects_interleaved_qkvz_layout():
+    # Qwen3-Next packs qkvz per k-head group: same shapes, other element order.
+    H, HV, D, B = 8, 24, GDN_HEAD_K_DIM, 2
+    C = 2 * H * D + HV * D
+    qkvz = torch.empty(B, C + HV * D, dtype=dtypes.bf16)
+    ba = torch.empty(B, 2 * HV, dtype=dtypes.bf16)
+    conv_states = torch.zeros(4, C, 3, dtype=dtypes.bf16)
+    conv_weights = torch.zeros(C, 4, dtype=dtypes.bf16)
+    A_log = torch.zeros(HV, dtype=dtypes.fp32)
+    dt_bias = torch.zeros(HV, dtype=dtypes.bf16)
+    state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
+    args = [qkvz, ba, conv_states, conv_weights, A_log, dt_bias]
+    assert gdn_fused_decode_supported(*args, state, H, qkvz_layout="flat")
+    assert not gdn_fused_decode_supported(*args, state, H, qkvz_layout="interleaved")
+    out = torch.empty(B, 1, HV, D, dtype=dtypes.bf16)
+    idx = torch.arange(B, dtype=torch.int32)
+    with pytest.raises(ValueError, match="flat"):
+        fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+            *args, D**-0.5, state, out, idx, H, qkvz_layout="interleaved"
+        )
+    T = 2
+    with pytest.raises(ValueError, match="flat"):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            torch.empty(B * T, C + HV * D, dtype=dtypes.bf16),
+            torch.empty(B * T, 2 * HV, dtype=dtypes.bf16),
+            conv_states,
+            conv_weights,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            idx,
+            torch.zeros(B, T, HV, D, D, dtype=dtypes.fp32),
+            idx,
+            torch.zeros(B, T, C, 3, dtype=dtypes.bf16),
+            H,
+            T,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="interleaved",
+        )
+
+
+@_gdn_fused_only
+def test_gdn_fused_tensor_placement_and_empty_batch():
+    H, HV, D = 8, 24, GDN_HEAD_K_DIM
+    C = 2 * H * D + HV * D
+    conv_states = torch.zeros(4, C, 3, dtype=dtypes.bf16)
+    conv_weights = torch.zeros(C, 4, dtype=dtypes.bf16)
+    A_log = torch.zeros(HV, dtype=dtypes.fp32)
+    dt_bias = torch.zeros(HV, dtype=dtypes.bf16)
+    state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
+
+    def args(B):
+        qkvz = torch.empty(B, C + HV * D, dtype=dtypes.bf16)
+        ba = torch.empty(B, 2 * HV, dtype=dtypes.bf16)
+        return [qkvz, ba, conv_states, conv_weights, A_log, dt_bias]
+
+    # a host-side SSM pool is rejected, not read through a device pointer
+    assert not gdn_fused_decode_supported(*args(2), state.cpu(), H)
+    # an empty batch launches nothing and leaves the pools untouched
+    out = torch.empty(0, 1, HV, D, dtype=dtypes.bf16)
+    idx = torch.empty(0, dtype=torch.int32)
+    fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+        *args(0), D**-0.5, state, out, idx, H
+    )
+    T = 2
+    fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+        *args(0),
+        D**-0.5,
+        state,
+        torch.empty(0, HV, D, dtype=dtypes.bf16),
+        idx,
+        torch.zeros(1, T, HV, D, D, dtype=dtypes.fp32),
+        idx,
+        torch.zeros(1, T, C, 3, dtype=dtypes.bf16),
+        H,
+        T,
+        torch.empty(0, HV, D, dtype=dtypes.bf16),
+    )
+    assert not state.any() and not conv_states.any()
+
+
+@_gdn_fused_only
+def test_flydsl_gdn_fused_verify_max_draft_tokens():
+    """The largest supported chain (8 draft tokens) matches the reference."""
+    result = test_flydsl_gdn_fused(2, 8, 8, 24, 0)
+    assert result["flydsl err"] <= _TOL_ERR_RATIO
+
+
+@_gdn_fused_only
+def test_gdn_fused_decode_conv_state_layouts_do_not_share_a_handle():
+    """A [slots, conv_dim, 3] pool and a [slots, 3, conv_dim] pool seen as
+    [slots, conv_dim, 3] (channel stride 1) launch with their own compiled handle:
+    interleaved calls give the same results."""
+    H, HV, D, B = 8, 24, GDN_HEAD_K_DIM, 4
+    C = 2 * H * D + HV * D
+    torch.manual_seed(7)
+    qkvz = torch.randn(B, C + HV * D, dtype=dtypes.fp32).to(dtypes.bf16)
+    ba = torch.randn(B, 2 * HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    conv_w = (torch.randn(C, 4, dtype=dtypes.fp32) * 0.5).to(dtypes.bf16)
+    conv0 = torch.randn(B + 1, C, 3, dtype=dtypes.fp32).to(dtypes.bf16)
+    state0 = torch.randn(B + 1, HV, D, D, dtype=dtypes.fp32) * 0.1
+    A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
+    dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    idx = torch.arange(1, B + 1, dtype=torch.int32)
+
+    def run(conv):
+        state = state0.clone()
+        out = torch.empty(B, 1, HV, D, dtype=dtypes.bf16)
+        fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+            qkvz, ba, conv, conv_w, A_log, dt_bias, D**-0.5, state, out, idx, H
+        )
+        return out, conv, state
+
+    def channel_unit_stride():
+        return conv0.transpose(1, 2).contiguous().transpose(1, 2)
+
+    results = [run(conv0.clone()), run(channel_unit_stride()), run(conv0.clone())]
+    assert results[1][1].stride(1) == 1 and results[0][1].stride(2) == 1
+    for got in results[1:]:
+        for a, b in zip(results[0], got):
+            assert torch.equal(a, b), "a conv state layout reused another's handle"
+
+
+@_gdn_fused_only
+def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
+    H, HV, D, B, T = 8, 24, GDN_HEAD_K_DIM, 2, 2
+    C = 2 * H * D + HV * D
+    qkvz = torch.empty(B * T, C + HV * D, dtype=dtypes.bf16)
+    ba = torch.empty(B * T, 2 * HV, dtype=dtypes.bf16)
+    conv_states = torch.zeros(4, C, 3, dtype=dtypes.bf16)
+    conv_weights = torch.zeros(C, 4, dtype=dtypes.bf16)
+    A_log = torch.zeros(HV, dtype=dtypes.fp32)
+    dt_bias = torch.zeros(HV, dtype=dtypes.bf16)
+    state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
+    params = [conv_weights, A_log, dt_bias, state, H]
+    assert gdn_fused_decode_supported(qkvz, ba, conv_states, *params)
+    # a conv state pool with fewer channels than the conv, fewer ba rows than qkvz rows
+    short_conv = torch.zeros(4, C - 8, 3, dtype=dtypes.bf16)
+    assert not gdn_fused_decode_supported(qkvz, ba, short_conv, *params)
+    assert not gdn_fused_decode_supported(qkvz, ba[:-1], conv_states, *params)
+    # a ba view that starts at an odd bf16 element: its dword loads would pick the
+    # wrong half, so the probe rejects it (and an odd-element dt_bias)
+    ba_wide = torch.empty(B * T, 2 * HV + 1, dtype=dtypes.bf16)
+    assert not gdn_fused_decode_supported(qkvz, ba_wide[:, 1:], conv_states, *params)
+    dt_wide = torch.zeros(HV + 1, dtype=dtypes.bf16)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, conv_states, conv_weights, A_log, dt_wide[1:], state, H
+    )
+    # a conv state pool with no unit-stride axis
+    spread = torch.zeros(4 * C * 6, dtype=dtypes.bf16).as_strided(
+        (4, C, 3), (C * 6, 6, 2)
+    )
+    assert not gdn_fused_decode_supported(qkvz, ba, spread, *params)
+    # in_proj rows past 2 GiB of 32-bit buffer offsets (shape and strides only)
+    huge = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
+        (1 << 16, C + HV * D), (1 << 15, 1)
+    )
+    assert not gdn_decode._rows_fit_i32(huge) and gdn_decode._rows_fit_i32(qkvz)
+    # rows whose stride stays small but whose last row ends past 2 GiB
+    tail = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
+        (2, 1 << 30), (1 << 10, 1)
+    )
+    assert not gdn_decode._rows_fit_i32(tail)
+    # an output past 2 GiB is rejected even when the in_proj rows are broadcast
+    big_out = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
+        (1 << 21, HV, D), (HV * D, D, 1)
+    )
+    with pytest.raises(ValueError, match="spans 2 GiB"):
+        gdn_decode._check_outputs_fit("op", out=big_out)
+    # empty pools while there are requests
+    empty_conv = torch.zeros(0, C, 3, dtype=dtypes.bf16)
+    assert not gdn_fused_decode_supported(qkvz, ba, empty_conv, *params)
+    empty_state = torch.zeros(0, HV, D, D, dtype=dtypes.fp32)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, conv_states, conv_weights, A_log, dt_bias, empty_state, H
+    )
+    # a rank-0 projection is rejected, not an IndexError from stride(-1)
+    assert not gdn_fused_decode_supported(qkvz[0, 0], ba, conv_states, *params)
+
+    idx = torch.arange(B, dtype=torch.int32)
+
+    def verify(T, out):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            torch.empty(B * T, C + HV * D, dtype=dtypes.bf16),
+            torch.empty(B * T, 2 * HV, dtype=dtypes.bf16),
+            conv_states,
+            conv_weights,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            out,
+            idx,
+            torch.zeros(B, T, HV, D, D, dtype=dtypes.fp32),
+            idx,
+            torch.zeros(B, T, C, 3, dtype=dtypes.bf16),
+            H,
+            T,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+        )
+
+    # more draft tokens than the LDS of the verify kernel holds
+    with pytest.raises(ValueError, match="num_draft_tokens"):
+        verify(9, torch.empty(B * 9, HV, D, dtype=dtypes.bf16))
+    # an output on the host
+    with pytest.raises(ValueError, match="out is on cpu"):
+        verify(T, torch.empty(B * T, HV, D, dtype=dtypes.bf16, device="cpu"))
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("FlyDSL GDR decode unsupported on %s; skipping", get_gfx())
@@ -879,6 +1503,15 @@ def main():
         help="Packed GDN head configs as num_k_heads,num_v_heads,head_v_dim "
         "(head_k_dim is fixed at 128). Default: Qwen3.8 at TP1.",
     )
+    parser.add_argument(
+        "--gdn-fused-heads",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(8, 24), (4, 12)],
+        metavar="NKH,NVH",
+        help="Fused GDN decode/verify head configs (gfx942) as num_k_heads,num_v_heads "
+        "(K = V = 128). Default: Qwen3.8 at TP2 and TP4.",
+    )
     args = parser.parse_args()
 
     rows = []
@@ -925,6 +1558,25 @@ def main():
     aiter.logger.info(
         "FlyDSL GDR decode summary (markdown):\n%s", df.to_markdown(index=False)
     )
+
+    if _runtime_gfx() in GDN_FUSED_GFX:
+        # CI runs this file as a script: run the fused correctness, padding,
+        # probe and empty-batch cases before the sweep, and fail on a miss.
+        status = pytest.main(
+            [__file__, "-q", "-p", "no:cacheprovider", "-k", "gdn_fused"]
+        )
+        if status != pytest.ExitCode.OK:
+            raise SystemExit(f"FlyDSL GDN fused checks failed (pytest exit {status})")
+        rows = [
+            test_flydsl_gdn_fused(batch, tps, *heads, 0)
+            for batch, tps, heads in itertools.product(
+                args.batch, args.tps, args.gdn_fused_heads
+            )
+        ]
+        aiter.logger.info(
+            "FlyDSL GDN fused decode/verify summary (markdown):\n%s",
+            pd.DataFrame(rows).to_markdown(index=False),
+        )
 
     if get_gfx() not in GDN_VARLEN_GFX:
         aiter.logger.warning(
