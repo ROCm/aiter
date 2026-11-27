@@ -1903,10 +1903,7 @@ def compile_dav_mfma(
         t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
         tok = fx.Int64(b * T + t0)
         do_v = _src(do, (tok * H + fx.Int64(h)) * V)
-        dv_v = _flat(dv, (tok * H + fx.Int64(h)) * V)
         vn_v = _src(vnew, (fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V)
-        a_v = _flat(A, (tok * H + fx.Int64(h)) * BT)
-        da_v = _flat(dA, (tok * H + fx.Int64(h)) * BT)
 
         lds = fx.SharedAllocator().allocate(Smem)
         s_do = _lds(lds.do.peek(), BT * LDK)
@@ -1921,28 +1918,36 @@ def compile_dav_mfma(
         _stage(do_v, H * V, s_doT, LDT, BT, V, nvalid, tid, VN, BF, transpose=True)
         _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF)
         # amT[s][t] = A[t, s] for t >= s (Aqk's upper triangle is never written).
-        for e in range_constexpr(BT * BT // NUM_THREADS):
-            i = tid + e * NUM_THREADS
-            t = i // BT
-            s = i % BT
-            ok = (t < nvalid) & (t >= s)
-            x = _sel(ok, ldg(a_v, _sel(t < nvalid, t, 0) * (H * BT) + s, AN), _zero())
-            lds_st(s_amT, s * LDT + t, x, BF)
+        # 16-byte row loads; the transposed LDS writes walk 8 x 8 blocks.
+        a_vec = 8 if AN is fx.BFloat16 else 4
+        a_cv = BT // a_vec
+        a3 = _view3(A, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, AN)
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), AN)
+        for e in range_constexpr(BT * a_cv // NUM_THREADS):
+            t, cvi = _tcoord(tid + e * NUM_THREADS, BT, a_cv)
+            ok_t = t < nvalid
+            vals = _load_vec(
+                a_atom, fx.slice(a3, (_sel(ok_t, t, 0), cvi, None)), a_vec, AN
+            )
+            for p in range_constexpr(a_vec):
+                s = cvi * a_vec + p
+                x = vals[p] if AN is fx.Float32 else vals[p].to(fx.Float32)
+                lds_st(s_amT, s * LDT + t, _sel(ok_t & (t >= s), x, _zero()), BF)
         gpu.barrier()
 
-        def to_regs(acc, half, n_e):
+        # Row r, 16 contiguous columns from seg * 16: 16-byte global stores.
+        c0 = seg * 16
+
+        def to_regs(acc):
             mma.store(acc, c_tile)
             gpu.barrier()
-            out = [
-                lds_ld(s_c, r * LDC + (seg + 4 * e) - 64 * half)
-                for e in range(16 * half, 16 * half + n_e)
-            ]
+            out = _lds_row(s_c, r * LDC + c0, 16, fx.Float32)
             gpu.barrier()
             return out
 
         acc = mma.acc(c_tile)
         mma.gemm(acc, s_do, LDK, s_vn, LDK, 64, V)
-        b_da = to_regs(acc, 0, 16)
+        b_da = to_regs(acc)
         acc_dv = []
         for half in range_constexpr(2):
             acc = mma.acc(c_tile)
@@ -1955,18 +1960,22 @@ def compile_dav_mfma(
                 64,
                 BT,
             )
-            acc_dv += to_regs(acc, half, 16)
+            acc_dv.append(to_regs(acc))
         if r < nvalid:
-            for e in range_constexpr(16):
-                j = seg + 4 * e
-                stg(
-                    da_v,
-                    r * (H * BT) + j,
-                    _sel(j <= r, b_da[e] * scale, _zero()),
-                    fx.Float32,
-                )
-            for e in range_constexpr(32):
-                stg(dv_v, r * (H * V) + seg + 4 * e, acc_dv[e], VN)
+            da3 = _view3(dA, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, fx.Float32)
+            _stv(
+                da3,
+                r,
+                c0,
+                [
+                    _sel(c0 + e <= r, b_da[e] * scale, _zero())
+                    for e in range_constexpr(16)
+                ],
+                fx.Float32,
+            )
+            dv3 = _view3(dv, (tok * H + fx.Int64(h)) * V, BT, H * V, V, VN)
+            for half in range_constexpr(2):
+                _stv(dv3, r, half * 64 + c0, acc_dv[half], VN)
 
     @flyc.jit
     def launch(
