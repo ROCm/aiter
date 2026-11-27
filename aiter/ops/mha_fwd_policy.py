@@ -26,7 +26,7 @@ import torch
 
 from .. import logger
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, ENABLE_CK
-from ..jit.utils.chip_info import get_gfx_list, get_gfx_runtime, get_gpu_model
+from ..jit.utils.chip_info import get_gfx, get_gfx_list, get_gfx_runtime, get_gpu_model
 from ..utility.dispatch_verification import record_selection
 
 # The hardware a tuned row is valid for, in tuned-CSV column order.
