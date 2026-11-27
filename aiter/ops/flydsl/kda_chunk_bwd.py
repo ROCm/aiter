@@ -87,7 +87,8 @@ def register_fwd_prepare(name: str, fn) -> None:
 
 # Tuned configs (AITER_CONFIG_KDA_CHUNK_BWD): key (gfx, cu_num, N, T, H, varlen),
 # N sequences of T tokens (varlen: T = total tokens // N).
-DEFAULT_DHU_BV = 32
+# 64 since the dhu state stays in MFMA accumulators (no LDS staging per bv).
+DEFAULT_DHU_BV = 64
 _TUNED = None
 
 
