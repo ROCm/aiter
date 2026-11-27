@@ -2208,19 +2208,55 @@ def compile_dhu_mfma(
                         dst, c_ * ld_dst + t_ if transpose else t_ * ld_dst + c_, x, BF
                     )
 
+        # do / dv ([BT, bv] tiles of this V block) and g's last row are
+        # prefetched the same way, in 16-byte vectors: thread vector e covers
+        # row t, columns [cv * VEC, cv * VEC + VEC). A tile with fewer vectors
+        # than threads (bv = 16) wraps; the duplicates load and store the same
+        # values.
+        VEC = 8 if VN is fx.BFloat16 else 4
+        CVN = bv // VEC
+        NDV = max(1, BT * CVN // NUM_THREADS)
+        cpv = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), VN)
+
+        def vt_coord(e):
+            i_ = (tid + e * NUM_THREADS) % (BT * CVN)
+            return i_ // CVN, i_ % CVN
+
+        def vt_view(tensor, it_):
+            t0_, _ = _chunk(it_, T_loc)
+            base = (fx.Int64(row0 + t0_) * H + fx.Int64(h)) * V + fx.Int64(v0)
+            return _view3(tensor, base, BT, H * V, bv, VN)
+
+        def vt_regs(tensor, it_):
+            _, nv_ = _chunk(it_, T_loc)
+            v3 = vt_view(tensor, it_)
+            out = []
+            for e in range_constexpr(NDV):
+                t_, cv_ = vt_coord(e)
+                out.append(
+                    _load_vec(cpv, fx.slice(v3, (_sel(t_ < nv_, t_, 0), cv_, None)), VEC, VN)
+                )
+            return out
+
+        def gl_reg(it_):
+            t0_, nv_ = _chunk(it_, T_loc)
+            row = fx.Int64(row0 + t0_ + nv_ - 1)
+            return ldg(_flat(g, (row * H + fx.Int64(h)) * K), tid % K, fx.Float32)
+
         def prefetch(it_):
             return (
                 tile_regs(kg, it_, False)
                 + tile_regs(qg, it_, True)
                 + tile_regs(w, it_, True)
+                + vt_regs(do, it_)
+                + vt_regs(dv, it_)
+                + [gl_reg(it_)]
             )
 
+        NPF = 3 * NVT + 2 * NDV + 1
         for i, st in range(0, NT, 1, init=init + prefetch(NT - 1)):
             it = NT - 1 - fx.Int32(i)
             t0, nvalid = _chunk(it, T_loc)
-            tok = fx.Int64(row0 + t0)
-            hk = (tok * H + fx.Int64(h)) * K
-            hv = (tok * H + fx.Int64(h)) * V
             gpu.barrier()
             dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
             for e in range_constexpr(NE):
@@ -2230,14 +2266,20 @@ def compile_dhu_mfma(
             pf = st[NE:]
             tile_store(pf[0:NVT], it, s_kg, LDK, False)
             tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
-            tile_store(pf[2 * NVT :], it, s_wT, LDT, True)
+            tile_store(pf[2 * NVT : 3 * NVT], it, s_wT, LDT, True)
+            do_r = pf[3 * NVT : 3 * NVT + NDV]
+            dv_r = pf[3 * NVT + NDV : 3 * NVT + 2 * NDV]
+            for e in range_constexpr(NDV):
+                t_, cv_ = vt_coord(e)
+                ok = t_ < nvalid
+                vals = fx.Vector(do_r[e])
+                for p in range_constexpr(VEC):
+                    x = vals[p] if VN is fx.Float32 else vals[p].to(fx.Float32)
+                    lds_st(s_doT, (cv_ * VEC + p) * LDT + t_, _sel(ok, x, _zero()), BF)
+            if tid < K:
+                lds_st(s_gl, tid, pf[NPF - 1])
             it_next = (it > 0).select(it - 1, 0)
             pf_next = prefetch(it_next)
-            dov = _src(do, hv + fx.Int64(v0))
-            _stage(dov, H * V, s_doT, LDT, BT, bv, nvalid, tid, VN, BF, transpose=True)
-            if tid < K:
-                gl = ldg(_flat(g, hk), (nvalid - 1) * (H * K) + tid, fx.Float32)
-                lds_st(s_gl, tid, gl)
             gpu.barrier()
 
             # dv2 = dv + kg @ dh
@@ -2245,18 +2287,20 @@ def compile_dhu_mfma(
             mma.gemm(acc, s_kg, LDK, s_dhT, LDK, bv, K)
             mma.store(acc, cq_tile)
             gpu.barrier()
-            dvv = _flat(dv, hv + fx.Int64(v0))
-            dv2_v = _flat(dv2, hv + fx.Int64(v0))
-            rc = _sel(r < nvalid, r, 0)
-            for e in range_constexpr(bv // 4):
-                c = seg + 4 * e
-                val = lds_ld(s_cq, r * ldb + c) + _sel(
-                    r < nvalid, ldg(dvv, rc * (H * V) + c, VN), _zero()
-                )
-                val = _sel(r < nvalid, val, _zero())
-                lds_st(s_dv2T, c * LDT + r, val, BF)
-                if r < nvalid:
-                    stg(dv2_v, r * (H * V) + c, val, VN)
+            dv2_3 = vt_view(dv2, it)
+            for e in range_constexpr(NDV):
+                t_, cv_ = vt_coord(e)
+                ok = t_ < nvalid
+                cq = _lds_row(s_cq, t_ * ldb + cv_ * VEC, VEC, fx.Float32)
+                vals = fx.Vector(dv_r[e])
+                out = []
+                for p in range_constexpr(VEC):
+                    x = vals[p] if VN is fx.Float32 else vals[p].to(fx.Float32)
+                    val = _sel(ok, cq[p] + x, _zero())
+                    lds_st(s_dv2T, (cv_ * VEC + p) * LDT + t_, val, BF)
+                    out.append(val)
+                if ok:
+                    _stv(dv2_3, t_, cv_ * VEC, out, VN)
             gpu.barrier()
 
             # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2, by K halves
@@ -2299,7 +2343,7 @@ def compile_dhu_mfma(
                     upd[e] = _sel(mine, u, upd[e])
                 gpu.barrier()
             res = yield [st[e] * decay + upd[e] for e in range(NE)] + pf_next
-        final = _results(res, NE + 3 * NVT)[:NE]
+        final = _results(res, NE + NPF)[:NE]
         if const_expr(use_initial_state):
             for e in range_constexpr(NE):
                 stg(h0_v, state_idx(kr, v0 + sc + 2 * e), final[e], fx.Float32)
