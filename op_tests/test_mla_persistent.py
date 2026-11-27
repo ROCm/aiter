@@ -330,16 +330,14 @@ def ref_masked_attention(
     scale: float,
     dtype,
     is_causal=True,
-    is_fp8_q=False,
-    is_fp8_kvc=False,
     q_scale=None,
     kv_scale=None,
     causal_diagonal=None,
-    fp8_p_scale=1.0,
+    fp8_p_scale=None,
 ):
-    if is_fp8_q and q_scale is not None:
+    if q_scale is not None:
         scale *= q_scale
-    if is_fp8_kvc and kv_scale is not None:
+    if kv_scale is not None:
         scale *= kv_scale
     attn_weights = torch.einsum("qhd,khd->hqk", query.float(), key.float()) * scale
 
@@ -357,15 +355,15 @@ def ref_masked_attention(
     m = attn_weights.max(-1).values
     attn_weights_exp = torch.exp(attn_weights - m.unsqueeze(-1))
     l = attn_weights_exp.sum(-1)
-    if is_fp8_q:
+    if fp8_p_scale is not None:
         attn_weights_fp8 = (attn_weights_exp * fp8_p_scale).to(dtypes.fp8)
         attn_weights_exp = attn_weights_fp8.to(torch.float)
 
     out = torch.einsum("hqk,khd->qhd", attn_weights_exp.float(), value.float())
     out = out / l.transpose(0, 1).unsqueeze(-1)
-    if is_fp8_q:
+    if fp8_p_scale is not None:
         out = out / fp8_p_scale
-    if is_fp8_kvc and kv_scale is not None:
+    if kv_scale is not None:
         out *= kv_scale
     return out.to(dtype), lse
 
@@ -473,10 +471,9 @@ def torch_mla_extend(
             sm_scale,
             dtype,
             is_causal=is_causal,
-            is_fp8_q=is_fp8_q,
-            is_fp8_kvc=is_fp8_kvc,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            fp8_p_scale=1.0 if is_fp8_q else None,
         )
         os.append(o)
         lses.append(lse)
@@ -726,11 +723,10 @@ def torch_mla_extend_split_kv(
             sm_scale,
             out_dtype,
             is_causal=is_causal,
-            is_fp8_q=is_fp8_q,
-            is_fp8_kvc=is_fp8_kvc,
             q_scale=q_scale,
             kv_scale=kv_scale,
             causal_diagonal=causal_diagonal,
+            fp8_p_scale=1.0 if is_fp8_q else None,
         )
 
         if partial_qo_loc == -1:
@@ -2034,16 +2030,13 @@ def _reference(query, cache, *, cp_world_size=1):
             visible_tokens = (
                 cache.shape[0] - query.shape[0] + query_index - rank
             ) // cp_world_size + 1
-            for variant, (quantize, p_scale) in enumerate(
-                ((False, 1.0), (True, 1.0), (True, _FP8_MAX))
-            ):
+            for variant, p_scale in enumerate((None, 1.0, _FP8_MAX)):
                 output, lse = ref_masked_attention(
                     query[query_index : query_index + 1],
                     local_cache,
                     local_cache[..., :_KV_LORA_RANK],
                     _SOFTMAX_SCALE,
                     torch.float32,
-                    is_fp8_q=quantize,
                     causal_diagonal=visible_tokens - 1,
                     fp8_p_scale=p_scale,
                 )
