@@ -1662,6 +1662,35 @@ def compile_wy_dqkg_mfma(
         if tid < BT:
             bb = ldg(beta_v, _sel(tid < nvalid, tid, 0) * H, BN)
             lds_st(s_beta, tid, _sel(tid < nvalid, bb, _zero()))
+
+        # Prefetch dh and v into registers so their latency overlaps the
+        # dq / dw products (one workgroup per CU: nothing else hides it).
+        it_dh = fx.add_offset(
+            fx.get_iter(fx.rocdl.make_buffer_tensor(dh, max_size=True)), state
+        )
+        dh3 = fx.Tensor(fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1))))
+        cp_dh = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
+        kr = tid // 4
+        v_base = (tid % 4) * (V // 4)
+        dh_vals = [
+            _load_vec(cp_dh, fx.slice(dh3, (kr, v_base // 8 + e8, None)), 8, HN)
+            for e8 in range(V // 32)
+        ]
+        v3 = _view3(v, hv, BT, H * V, V, VN)
+        cp_v = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), VN)
+        v_t, v_c, v_ok, v_vals = [], [], [], []
+        for e in range_constexpr(BT * (V // 8) // NTH):
+            i = tid + e * NTH
+            t = i // (V // 8)
+            ok = t < nvalid
+            v_t.append(t)
+            v_c.append(i % (V // 8))
+            v_ok.append(ok)
+            v_vals.append(
+                _load_vec(
+                    cp_v, fx.slice(v3, (_sel(ok, t, 0), i % (V // 8), None)), 8, VN
+                )
+            )
         gpu.barrier()
 
         # dq = do h^T, dw = dv h^T
@@ -1670,17 +1699,10 @@ def compile_wy_dqkg_mfma(
 
         # dh replaces h in place: 4 threads per row k walk a quarter each, so
         # dgk[k] = sum_v h[k, v] dh[k, v] accumulates from the h still in LDS
-        # without a serial chain of global loads.
-        it_dh = fx.add_offset(
-            fx.get_iter(fx.rocdl.make_buffer_tensor(dh, max_size=True)), state
-        )
-        dh3 = fx.Tensor(fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1))))
-        cp_dh = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
-        kr = tid // 4
-        v_base = (tid % 4) * (V // 4)
+        # from the prefetched dh registers.
         part = _zero()
         for e8 in range_constexpr(V // 32):
-            vals = _load_vec(cp_dh, fx.slice(dh3, (kr, v_base // 8 + e8, None)), 8, HN)
+            vals = dh_vals[e8]
             for p in range_constexpr(8):
                 vv = v_base + e8 * 8 + p
                 x = vals[p].to(fx.Float32)
@@ -1691,16 +1713,27 @@ def compile_wy_dqkg_mfma(
             lds_st(s_dgk, kr, part)
         gpu.barrier()
 
+        # g / k / q rows: issued here so they are in flight during the dk product.
+        c0 = seg * CPT
+        rc = _sel(rv, r, 0)
+        g3 = _view3(g, hk, BT, H * K, K, fx.Float32)
+        g_row = _ldv(g3, rc, c0, CPT, fx.Float32)
+        g_last = _ldv(g3, last, c0, CPT, fx.Float32)
+        k_row = _ldv(_view3(k, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
+        q_row = _ldv(_view3(q, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
+
         # dk = v_new dh^T
         b_dk = to_regs32(s_vn, LDK, hd_half, LDK, V)
 
-        # v replaces v_new; dA = dv v^T (kept in registers), dvb = A^T dv
-        _stage(_src(v, hv), H * V, s_vn, LDK, BT, V, nvalid, tid, VN, BF, nthreads=NTH)
+        # v (prefetched) replaces v_new; dA = dv v^T (kept in registers), dvb = A^T dv
+        for e in range_constexpr(len(v_vals)):
+            for p in range_constexpr(8):
+                x = _sel(v_ok[e], v_vals[e][p].to(fx.Float32), _zero())
+                lds_st(s_vn, v_t[e] * LDK + v_c[e] * 8 + p, x, BF)
         gpu.barrier()
         acc_da = run(s_dv, LDK, s_vn, LDK, V)
         dvb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
         beta_r = lds_ld(s_beta, r)
-        c0 = seg * CPT
         db_r = _zero()
         for e in range_constexpr(CPT):
             db_r = db_r + dvb[e] * lds_ld(s_vn, r * LDK + c0 + e, BF)
@@ -1713,12 +1746,6 @@ def compile_wy_dqkg_mfma(
                 VN,
             )
 
-        rc = _sel(rv, r, 0)
-        g3 = _view3(g, hk, BT, H * K, K, fx.Float32)
-        g_row = _ldv(g3, rc, c0, CPT, fx.Float32)
-        g_last = _ldv(g3, last, c0, CPT, fx.Float32)
-        k_row = _ldv(_view3(k, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
-        q_row = _ldv(_view3(q, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
         gexp, kg_r, k_r, gn = [], [], [], []
         for e in range_constexpr(CPT):
             gg = g_row[e]
