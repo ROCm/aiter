@@ -546,14 +546,13 @@ def _fused_quant_tuned_kernel(
     g: int, m: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
 ) -> str | None:
     """The kernelName of the preshuffle table's flydsl row for this shape, the
-    row the bf16 entry runs, so both entries share the tuned tile, on gfx950
-    and gfx1250 alike. None (the runner's own choice) when there is no row or
-    the row is not a flydsl one. A gfx1250 compute kernel is used when its
-    MXFP8 epilogue can serve the row-major batched operands (one K split, one
-    N tile per CTA, row-major A); other compute rows return None so the runner
-    picks a fused-compatible kernel. Any other name is passed through as is: a
-    name the flydsl runner does not accept raises there, as it does for the
-    bf16 entry."""
+    row the bf16 entry runs, so both entries share the tuned tile. None (the
+    runner's own choice) when there is no row or the row is not a flydsl one.
+    gfx950 passes any flydsl name through (a name its runner does not accept
+    raises there, as it does for the bf16 entry). gfx1250 takes a batched
+    mxfp8_32 name, or a compute kernel whose MXFP8 epilogue can serve the
+    row-major batched operands (one K split, one N tile per CTA, row-major A);
+    any other row returns None so the runner picks a fused-compatible kernel."""
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -569,13 +568,16 @@ def _fused_quant_tuned_kernel(
     name = cfg["kernelName"]
     if gfx == "gfx950":
         return name
+    from .flydsl import batched_gemm_a8w8_gfx1250 as bmm_gfx1250
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
         is_compute_wmma_kernel_name,
         parse_mxfp8_32_wmma_kernel_name,
     )
 
-    if not is_compute_wmma_kernel_name(name):
+    if bmm_gfx1250.parse_bmm_mx32_kernel_name(name) is not None:
         return name
+    if not is_compute_wmma_kernel_name(name):
+        return None
     compute = parse_mxfp8_32_wmma_kernel_name(name)
     # The compute epilogue supports row-major MXFP8 with one K split and
     # one N tile per CTA. Persistent, split-K and preshuffled-A variants
