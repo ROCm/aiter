@@ -233,6 +233,7 @@ def ref_masked_attention(
     is_causal=True,
     q_scale=None,
     kv_scale=None,
+    fp8_p_scale=None,
 ) -> torch.Tensor:
     if q_scale is not None:
         scale = scale * q_scale
@@ -250,12 +251,13 @@ def ref_masked_attention(
     m = attn_weights.max(-1).values
     attn_weights_exp = torch.exp(attn_weights - m.unsqueeze(-1))
     denom = attn_weights_exp.sum(-1)
-    if q_scale is not None:
-        # fp8 kernels feed P to the PV matmul as fp8, truncate to match.
-        attn_weights_exp = attn_weights_exp.to(dtypes.fp8).float()
+    if fp8_p_scale is not None:
+        attn_weights_exp = (attn_weights_exp * fp8_p_scale).to(dtypes.fp8).float()
 
     out = torch.einsum("hqk,khd->qhd", attn_weights_exp, value.float())
     out = out / denom.transpose(0, 1).unsqueeze(-1)
+    if fp8_p_scale is not None:
+        out = out / fp8_p_scale
     if kv_scale is not None:
         out = out * kv_scale
     return out.to(dtype), lse
@@ -301,6 +303,7 @@ def torch_mla_extend(
     q_scale=None,
     kv_scale=None,
 ):
+    fp8_p_scale = 1.0 if q.dtype == dtypes.fp8 else None
     qs = torch.tensor_split(q, qo_indptr.tolist()[1:])
     kvc = torch.index_select(kvc_cache, 0, kv_indices)
     kvs = torch.tensor_split(kvc, kv_indptr.tolist()[1:])
@@ -322,6 +325,7 @@ def torch_mla_extend(
             is_causal=is_causal,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            fp8_p_scale=fp8_p_scale,
         )
         os.append(o)
         lses.append(lse)
