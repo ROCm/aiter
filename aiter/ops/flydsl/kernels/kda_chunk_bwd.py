@@ -1447,6 +1447,22 @@ class _Mma:
         fx.copy(self.cp32, self.cpC.retile(acc), self.cpC.partition_D(c_view))
 
 
+def _lds_st_vec(view, off, values, num):
+    """Store fp32 ``values`` as ``num`` at LDS ``off`` in one write (8 or 16 bytes, aligned)."""
+    n = len(values)
+    nbits = n * (16 if num is fx.BFloat16 else 32)
+    atom = fx.make_copy_atom(
+        fx.UniversalCopy128b() if nbits == 128 else fx.UniversalCopy64b(), num
+    )
+    vals = [fx.Float32(v) for v in values]
+    if num is not fx.Float32:
+        vals = [v.to(num) for v in vals]
+    frag = fx.make_rmem_tensor(n, num)
+    frag.store(fx.Vector.from_elements(vals, dtype=num))
+    v2 = fx.make_view(fx.get_iter(view) + off, fx.make_layout((1, n), (n, 1)))
+    fx.copy(atom, frag, fx.slice(v2, (0, None)))
+
+
 def _offset_view(base, off, n):
     return fx.make_view(fx.get_iter(base) + off, fx.make_layout((n, 1), (1, 1)))
 
@@ -2071,7 +2087,7 @@ def compile_dhu_mfma(
 
     @fx.struct
     class Smem:
-        kg: fx.Array[fx.BFloat16, BT * LDK, 16]  # kg[t][k]
+        kg: fx.Array[fx.BFloat16, BT * LDQ, 16]  # kg[t][k], 16-byte rows
         qgT: fx.Array[fx.BFloat16, K * LDT, 16]  # qg^T[k][t]
         wT: fx.Array[fx.BFloat16, K * LDT, 16]  # w^T[k][t]
         doT: fx.Array[fx.BFloat16, bv * LDT, 16]  # do^T[c][t]
@@ -2135,7 +2151,7 @@ def compile_dhu_mfma(
         v0 = i_v * bv
 
         lds = fx.SharedAllocator().allocate(Smem)
-        s_kg = _lds(lds.kg.peek(), BT * LDK)
+        s_kg = _lds(lds.kg.peek(), BT * LDQ)
         s_qgT = _lds(lds.qgT.peek(), K * LDT)
         s_wT = _lds(lds.wT.peek(), K * LDT)
         s_doT = _lds(lds.doT.peek(), bv * LDT)
@@ -2166,11 +2182,13 @@ def compile_dhu_mfma(
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
 
         def tile_coord(e, transpose):
-            """(row, 8-column group) of this thread's e-th vector of a tile."""
-            # Row-major for both: measured faster here than the 8 x 8 blocks of
-            # _tcoord (the prefetched loads issue a chunk ahead of their stores).
-            i_ = tid + e * NUM_THREADS
-            return i_ // (K // 8), i_ % (K // 8)
+            """(row, 8-column group) of this thread's e-th vector of a tile.
+
+            A thread holds rows 4 * (tid // 16) + e (e < 4) of one 8-column
+            group, so the transposed LDS write packs its 4 rows per column
+            into one b64 and the row-major one writes each row as one b128.
+            """
+            return (tid // (K // 8)) * NVT + e, tid % (K // 8)
 
         def tile_regs(tensor, it_, transpose):
             t0_, nv_ = _chunk(it_, T_loc)
@@ -2197,16 +2215,22 @@ def compile_dhu_mfma(
 
         def tile_store(vecs, it_, dst, ld_dst, transpose):
             _, nv_ = _chunk(it_, T_loc)
+            rows = []
             for e in range_constexpr(NVT):
                 t_, cv_ = tile_coord(e, transpose)
                 ok = t_ < nv_
                 vals = fx.Vector(vecs[e])
+                rows.append(
+                    [_sel(ok, vals[p].to(fx.Float32), _zero()) for p in range(8)]
+                )
+            t_, cv_ = tile_coord(0, transpose)
+            if const_expr(transpose):
                 for p in range_constexpr(8):
-                    c_ = cv_ * 8 + p
-                    x = _sel(ok, vals[p].to(fx.Float32), _zero())
-                    lds_st(
-                        dst, c_ * ld_dst + t_ if transpose else t_ * ld_dst + c_, x, BF
-                    )
+                    col = [rows[e][p] for e in range(NVT)]
+                    _lds_st_vec(dst, (cv_ * 8 + p) * ld_dst + t_, col, BF)
+            else:
+                for e in range_constexpr(NVT):
+                    _lds_st_vec(dst, (t_ + e) * ld_dst + cv_ * 8, rows[e], BF)
 
         # do / dv ([BT, bv] tiles of this V block) and g's last row are
         # prefetched the same way, in 16-byte vectors: thread vector e covers
@@ -2264,7 +2288,7 @@ def compile_dhu_mfma(
                 stg(dh_v, kr * V + v0 + c, st[e], KN)
                 lds_st(s_dhT, c * LDK + kr, st[e], BF)
             pf = st[NE:]
-            tile_store(pf[0:NVT], it, s_kg, LDK, False)
+            tile_store(pf[0:NVT], it, s_kg, LDQ, False)
             tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
             tile_store(pf[2 * NVT : 3 * NVT], it, s_wT, LDT, True)
             do_r = pf[3 * NVT : 3 * NVT + NDV]
@@ -2284,7 +2308,7 @@ def compile_dhu_mfma(
 
             # dv2 = dv + kg @ dh
             acc = mma.acc(cq_tile)
-            mma.gemm(acc, s_kg, LDK, s_dhT, LDK, bv, K)
+            mma.gemm(acc, s_kg, LDQ, s_dhT, LDK, bv, K)
             mma.store(acc, cq_tile)
             gpu.barrier()
             dv2_3 = vt_view(dv2, it)
