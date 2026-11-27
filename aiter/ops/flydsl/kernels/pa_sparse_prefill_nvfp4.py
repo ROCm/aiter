@@ -44,8 +44,8 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import ReductionOp, T
 
 from .pa_decode.op_gemm import Gfx1250Gemm
-from .pa_decode.op_mxfp8 import E8M0_ONE, MxFp8Groups
 from .pa_decode.op_lds import Gfx1250Memory, _gptr
+from .pa_decode.op_mxfp8 import E8M0_ONE, MxFp8Groups
 from .pa_decode.pipeline_nvfp4 import (
     _E4M3_ONE,
     _MERGE_OUT,
@@ -86,7 +86,7 @@ class _Lds(Gfx1250Memory):
     class _T:
         kv_dtype = fx.BFloat16
 
-    def __init__(self, base):  # noqa: D107 -- no PaDecodeContext here
+    def __init__(self, base):
         self.base = base
         self.t = self._T
 
@@ -110,23 +110,25 @@ def _layout(tq, nb):
     # scales (2 dwords), padded to 80 B so the operand reads stay 16 B aligned.
     qterms = counts + 16
     total = qterms + tq * QUERY_TERMS * WAVE * Q_LANE_BYTES
-    return dict(
-        ring=ring,
-        merge=merge,
-        keys=keys,
-        uidx=uidx,
-        upage=upage,
-        ubound=ubound,
-        counts=counts,
-        qterms=qterms,
-        total=(total + 15) // 16 * 16,
-    )
+    return {
+        "ring": ring,
+        "merge": merge,
+        "keys": keys,
+        "uidx": uidx,
+        "upage": upage,
+        "ubound": ubound,
+        "counts": counts,
+        "qterms": qterms,
+        "total": (total + 15) // 16 * 16,
+    }
 
 
 _CACHE = {}
 
 
-def kernel_name(tq, nb, q_regs, row_group, skip_rescale=False, fma_exp=False, quant_mx=False):
+def kernel_name(
+    tq, nb, q_regs, row_group, skip_rescale=False, fma_exp=False, quant_mx=False
+):
     name = f"pa_sparse_prefill_nvfp4_qbf16_d128_bs128_gqa16_top16_tq{tq}"
     if quant_mx:
         name += "_mxfp8only"
@@ -194,10 +196,13 @@ def compile_pa_sparse_prefill_nvfp4(
     entries = tq * TOPK
     ub = _bound_stride(tq)
     assert lay["total"] <= 327680
+    # A name, not lay["total"]: linters read a string in an annotation as a
+    # forward reference.
+    lds_words = lay["total"] // 4
 
     @fx.struct
     class SharedStorage:
-        buf: fx.Array[fx.Int32, lay["total"] // 4, 16]
+        buf: fx.Array[fx.Int32, lds_words, 16]
 
     unit = scale * LOG2E
 
@@ -314,7 +319,9 @@ def compile_pa_sparse_prefill_nvfp4(
         for i in range_constexpr(16):
             n, r = i // 8, i % 8
             token = warp * _TOKENS + n * 16 + half * 8 + r
-            out.append((token < bound).select(fx.Float32(0.0), fx.Float32(float("-inf"))))
+            out.append(
+                (token < bound).select(fx.Float32(0.0), fx.Float32(float("-inf")))
+            )
         return fx.Vector.from_elements(out, dtype=fx.Float32)
 
     def row_softmax(m, l, q, k_tiles, bias):
@@ -328,13 +335,22 @@ def compile_pa_sparse_prefill_nvfp4(
             )
             for operand, qscale in q:
                 scores = _wmma_scale16(
-                    k_rows, operand, scores, k_scale, qscale, "fp4_e2m1", "fp8_e4m3", "e8"
+                    k_rows,
+                    operand,
+                    scores,
+                    k_scale,
+                    qscale,
+                    "fp4_e2m1",
+                    "fp8_e4m3",
+                    "e8",
                 )
             raw.extend([scores[r] for r in range_constexpr(8)])
         if const_expr(fma_exp):
             # max(s) * c == max(s * c) (rounding is monotone, c > 0); P takes the
             # unrounded product: exp2(fma(s, c, -m)).
-            tile_max = fx.Vector.from_elements(raw, dtype=fx.Float32).reduce(ReductionOp.MAX)
+            tile_max = fx.Vector.from_elements(raw, dtype=fx.Float32).reduce(
+                ReductionOp.MAX
+            )
             tile_max = fx.maxnumf(tile_max, tile_max.shuffle_xor(16, WAVE))
             tile_max = tile_max * fx.Float32(unit)
         else:
@@ -344,7 +360,9 @@ def compile_pa_sparse_prefill_nvfp4(
             tile_max = scores.reduce(ReductionOp.MAX)
             tile_max = fx.maxnumf(tile_max, tile_max.shuffle_xor(16, WAVE))
         new_max = fx.maxnumf(m, tile_max)
-        safe_max = (new_max > fx.Float32(float("-inf"))).select(new_max, fx.Float32(0.0))
+        safe_max = (new_max > fx.Float32(float("-inf"))).select(
+            new_max, fx.Float32(0.0)
+        )
         corr = fx.Float32(fx.exp2(m - safe_max, fastmath="afn"))
         if const_expr(fma_exp):
             probs = fx.Vector(
@@ -352,7 +370,9 @@ def compile_pa_sparse_prefill_nvfp4(
                     fx.math.fma(
                         fx.Vector.from_elements(raw, dtype=fx.Float32),
                         fx.Vector.filled(16, unit, fx.Float32),
-                        fx.Vector.from_elements([-safe_max], dtype=fx.Float32).broadcast_to(16),
+                        fx.Vector.from_elements(
+                            [-safe_max], dtype=fx.Float32
+                        ).broadcast_to(16),
                     ),
                     fastmath="afn",
                 )
@@ -361,7 +381,9 @@ def compile_pa_sparse_prefill_nvfp4(
             probs = fx.Vector(
                 fx.exp2(
                     scores
-                    - fx.Vector.from_elements([safe_max], dtype=fx.Float32).broadcast_to(16),
+                    - fx.Vector.from_elements(
+                        [safe_max], dtype=fx.Float32
+                    ).broadcast_to(16),
                     fastmath="afn",
                 )
             )
@@ -402,7 +424,10 @@ def compile_pa_sparse_prefill_nvfp4(
             for b in range_constexpr(8)
         ]
 
-    @flyc.kernel(name=kernel_name(tq, nb, q_regs, rg, skip_rescale, fma_exp, quant_mx), known_block_size=(THREADS, 1, 1))
+    @flyc.kernel(
+        name=kernel_name(tq, nb, q_regs, rg, skip_rescale, fma_exp, quant_mx),
+        known_block_size=(THREADS, 1, 1),
+    )
     def pa_sparse_prefill_kernel(
         query: fx.Pointer,
         key: fx.Pointer,
@@ -439,6 +464,7 @@ def compile_pa_sparse_prefill_nvfp4(
 
         def lds_store(offset, value, dtype):
             mem.store(offset, value, dtype)
+
         table_i32 = fx.recast_iter(fx.Int32, table)
         context_i32 = fx.recast_iter(fx.Int32, context)
 
@@ -501,9 +527,7 @@ def compile_pa_sparse_prefill_nvfp4(
         for w in range_constexpr(1, NWARP):
             wave_base = wave_base + (warp >= w).select(counts[w - 1], fx.Int32(0))
         n_union = fx.Int32(
-            fx.rocdl.readfirstlane(
-                T.i32, counts[0] + counts[1] + counts[2] + counts[3]
-            )
+            fx.rocdl.readfirstlane(T.i32, counts[0] + counts[1] + counts[2] + counts[3])
         )
         if is_rep:
             u_rep = wave_base + rank
@@ -544,7 +568,9 @@ def compile_pa_sparse_prefill_nvfp4(
             """DMA this wave's 32 tokens of union page ``u`` into ``slot``; tokens
             at or past every row's bound arrive zero-filled."""
             page = fx.Int32(
-                fx.rocdl.readfirstlane(T.i32, lds_load(lay["upage"] + u * 4, fx.Int32, 1)[0])
+                fx.rocdl.readfirstlane(
+                    T.i32, lds_load(lay["upage"] + u * 4, fx.Int32, 1)[0]
+                )
             )
             bounds = bounds_of(u)
             top = bounds[0]
@@ -593,7 +619,9 @@ def compile_pa_sparse_prefill_nvfp4(
         for t0 in range_constexpr(0, tq, NWARP):
             t_mine = t0 + warp
             row = tile * tq + t_mine
-            seq = ((row < rows) & (t_mine < tq)).select(row * kv_heads + kvh, fx.Int32(0))
+            seq = ((row < rows) & (t_mine < tq)).select(
+                row * kv_heads + kvh, fx.Int32(0)
+            )
             qbase = fx.Int64(seq) * sq_row + lane16 * sq_head
             loaded = [
                 fx.Vector(
@@ -608,7 +636,10 @@ def compile_pa_sparse_prefill_nvfp4(
             if t_mine < tq:
                 for i in range_constexpr(QUERY_TERMS):
                     operand, qscale = terms[i]
-                    at = lay["qterms"] + ((t_mine * QUERY_TERMS + i) * WAVE + lane) * Q_LANE_BYTES
+                    at = (
+                        lay["qterms"]
+                        + ((t_mine * QUERY_TERMS + i) * WAVE + lane) * Q_LANE_BYTES
+                    )
                     lds_store(at, operand, fx.Int32)
                     lds_store(
                         at + 64,
@@ -621,10 +652,16 @@ def compile_pa_sparse_prefill_nvfp4(
             """Row ``t``'s query terms (operand, i64 scales) from LDS."""
             out = []
             for i in range_constexpr(QUERY_TERMS):
-                at = lay["qterms"] + ((t * QUERY_TERMS + i) * WAVE + lane) * Q_LANE_BYTES
+                at = (
+                    lay["qterms"] + ((t * QUERY_TERMS + i) * WAVE + lane) * Q_LANE_BYTES
+                )
                 parts = [lds_load(at + 16 * c, fx.Int32, 4) for c in range_constexpr(4)]
                 words = fx.Vector.from_elements(
-                    [parts[c][e] for c in range_constexpr(4) for e in range_constexpr(4)],
+                    [
+                        parts[c][e]
+                        for c in range_constexpr(4)
+                        for e in range_constexpr(4)
+                    ],
                     dtype=fx.Int32,
                 )
                 out.append((words, lds_load(at + 64, fx.Int64, 1)[0]))
@@ -636,7 +673,9 @@ def compile_pa_sparse_prefill_nvfp4(
         initial = []
         for t in range_constexpr(tq):
             initial.extend([fx.Float32(float("-inf")), fx.Float32(0.0)])
-            initial.extend([fx.Vector.filled(8, 0.0, fx.Float32) for _ in range_constexpr(8)])
+            initial.extend(
+                [fx.Vector.filled(8, 0.0, fx.Float32) for _ in range_constexpr(8)]
+            )
         lo = warp * _TOKENS
         hi = lo + _TOKENS
         q_resident = [q_row(t) for t in range_constexpr(tq)] if q_regs else None
@@ -676,8 +715,14 @@ def compile_pa_sparse_prefill_nvfp4(
                 stage(u + (nb - 1), (u + (nb - 1)) % nb)
             base = slot_base(slot)
             bounds = bounds_of(u)
-            k_tiles = [rows_operand(lds_load, base, _PLANE_K, n, lane16, half) for n in range_constexpr(2)]
-            v_raw = [rows_operand(lds_load, base, _PLANE_V, n, lane16, half) for n in range_constexpr(2)]
+            k_tiles = [
+                rows_operand(lds_load, base, _PLANE_K, n, lane16, half)
+                for n in range_constexpr(2)
+            ]
+            v_raw = [
+                rows_operand(lds_load, base, _PLANE_V, n, lane16, half)
+                for n in range_constexpr(2)
+            ]
             # VGPR block scales of the selector (pipeline_nvfp4: a uniform i64 is
             # read wrongly as an inline constant or SGPR pair); OR a lane-varying
             # zero the compiler cannot fold. Built per page from the loop index:
@@ -765,7 +810,10 @@ def compile_pa_sparse_prefill_nvfp4(
             fx.ptr_store(fx.Vector.filled(per // 4, 0, fx.Int32), target)
             scales = fx.recast_iter(fx.Int8, output_scale)
             if tid < GROUP * HEAD_DIM // 32:
-                scales[fx.Int64(row) * (GROUP * HEAD_DIM // 32) + tid] = fx.Int32(E8M0_ONE).to(fx.Int8)
+                scales[fx.Int64(row) * (GROUP * HEAD_DIM // 32) + tid] = fx.Int32(
+                    E8M0_ONE
+                ).to(fx.Int8)
+
         stats = NWARP * _MERGE_OUT
         for t in range_constexpr(tq):
             gpu.barrier()
@@ -815,14 +863,21 @@ def compile_pa_sparse_prefill_nvfp4(
                             w * _MERGE_OUT + (b * 32 + lane) * 32, fx.Float32, 8
                         ) * fx.Vector.from_elements(
                             [weights[w]], dtype=fx.Float32
-                        ).broadcast_to(8)
+                        ).broadcast_to(
+                            8
+                        )
                     value_out = (
-                        out * fx.Vector.from_elements([inv], dtype=fx.Float32).broadcast_to(8)
+                        out
+                        * fx.Vector.from_elements([inv], dtype=fx.Float32).broadcast_to(
+                            8
+                        )
                     ).to(fx.BFloat16)
                     d = b * 16 + half * 8
                     if const_expr(quant_mx):
                         values.append(value_out)
-                        offsets.append(fx.Int64(seq) * (GROUP * HEAD_DIM) + lane16 * HEAD_DIM + d)
+                        offsets.append(
+                            fx.Int64(seq) * (GROUP * HEAD_DIM) + lane16 * HEAD_DIM + d
+                        )
                     else:
                         offset = fx.Int64(seq) * sq_row + lane16 * sq_head + d
                         fx.ptr_store(value_out, fx.add_offset(out_bf16, offset))
