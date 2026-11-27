@@ -2168,10 +2168,28 @@ def compile_dhu_mfma(
         def state_idx(kk, vv):
             return vv * K + kk if transpose_state else kk * V + vv
 
+        # The state lives in the MFMA accumulator layout of the two 64-row K
+        # halves of the update products: cell e of half hf is state row
+        # 64 * hf + st_row[e], column st_col[e]. The update then needs no LDS
+        # round trip.
+        c_rows = mma.thr.partition_C(
+            fx.make_view(0, fx.make_layout((64, bv), (1, 0)))
+        )
+        c_cols = mma.thr.partition_C(
+            fx.make_view(0, fx.make_layout((64, bv), (0, 1)))
+        )
+        NC = NE // 2
+        st_row = [fx.get_scalar(c_rows[e]) for e in range_constexpr(NC)]
+        st_col = [fx.get_scalar(c_cols[e]) for e in range_constexpr(NC)]
+
+        def cell(e):
+            return 64 * (e // NC) + st_row[e % NC], st_col[e % NC]
+
         init = []
         for e in range_constexpr(NE):
             if const_expr(use_final_state_gradient):
-                init.append(ldg(state_v, state_idx(kr, v0 + sc + 2 * e), fx.Float32))
+                kk, cc = cell(e)
+                init.append(ldg(state_v, state_idx(kk, v0 + cc), fx.Float32))
             else:
                 init.append(_zero())
 
@@ -2284,9 +2302,9 @@ def compile_dhu_mfma(
             gpu.barrier()
             dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
             for e in range_constexpr(NE):
-                c = sc + 2 * e
-                stg(dh_v, kr * V + v0 + c, st[e], KN)
-                lds_st(s_dhT, c * LDK + kr, st[e], BF)
+                kk, cc = cell(e)
+                stg(dh_v, kk * V + v0 + cc, st[e], KN)
+                lds_st(s_dhT, cc * LDK + kk, st[e], BF)
             pf = st[NE:]
             tile_store(pf[0:NVT], it, s_kg, LDQ, False)
             tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
@@ -2328,8 +2346,7 @@ def compile_dhu_mfma(
             gpu.barrier()
 
             # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2, by K halves
-            decay = _decay(lds_ld(s_gl, kr))
-            upd = [_zero()] * NE
+            new_st = []
             for half in range_constexpr(2):
                 acc_q = mma.acc(cq_tile)
                 mma.gemm(
@@ -2351,26 +2368,17 @@ def compile_dhu_mfma(
                     bv,
                     BT,
                 )
-                mine = (kr // 64) == half
-                klc = _sel(mine, kr - 64 * half, 0)
-                mma.store(acc_q, cq_tile)
-                gpu.barrier()
-                part = [
-                    lds_ld(s_cq, klc * ldb + sc + 2 * e) * scale
-                    for e in range_constexpr(NE)
-                ]
-                gpu.barrier()
-                mma.store(acc_w, cq_tile)
-                gpu.barrier()
-                for e in range_constexpr(NE):
-                    u = part[e] - lds_ld(s_cq, klc * ldb + sc + 2 * e)
-                    upd[e] = _sel(mine, u, upd[e])
-                gpu.barrier()
-            res = yield [st[e] * decay + upd[e] for e in range(NE)] + pf_next
+                for e in range_constexpr(NC):
+                    kk, _ = cell(half * NC + e)
+                    decay = _decay(lds_ld(s_gl, kk))
+                    upd = acc_q[e] * scale - acc_w[e]
+                    new_st.append(st[half * NC + e] * decay + upd)
+            res = yield new_st + pf_next
         final = _results(res, NE + NPF)[:NE]
         if const_expr(use_initial_state):
             for e in range_constexpr(NE):
-                stg(h0_v, state_idx(kr, v0 + sc + 2 * e), final[e], fx.Float32)
+                kk, cc = cell(e)
+                stg(h0_v, state_idx(kk, v0 + cc), final[e], fx.Float32)
 
     @flyc.jit
     def launch(
