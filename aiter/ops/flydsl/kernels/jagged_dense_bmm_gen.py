@@ -35,6 +35,7 @@ from .tensor_shim import _run_compiled, buf_scalar_load
 
 BLOCK_M = 128
 BLOCK_N = 128
+THREADS = 256
 STAGES_A = 2
 _COPY_VEC = 16 // torch.bfloat16.itemsize
 
@@ -152,10 +153,7 @@ def _row_major(t):
 def _build_launcher(
     N,
     K,
-    BLOCK_M,
-    BLOCK_N,
     BLOCK_K,
-    THREADS,
     XCD_C,
     XCD_W,
     COMPACT,
@@ -635,9 +633,6 @@ def _max_grid_dims(device_index: int) -> tuple[int, int, int]:
 def _check_launch(
     *,
     grid: tuple[int, int, int],
-    threads: int,
-    block_m: int,
-    block_n: int,
     n_groups: int,
     max_seq_len: int,
     L: int,
@@ -647,12 +642,12 @@ def _check_launch(
     device_index: int,
 ) -> None:
     if compact:
-        names = (f"A.shape[0] // {block_m} + n_groups", "1", f"N / {block_n}")
+        names = (f"A.shape[0] // {BLOCK_M} + n_groups", "1", f"N / {BLOCK_N}")
     else:
-        names = (f"ceil(max_seq_len / {block_m}) * N / {block_n}", "1", "n_groups")
+        names = (f"ceil(max_seq_len / {BLOCK_M}) * N / {BLOCK_N}", "1", "n_groups")
     # A compile-only run has no device to ask and never launches.
     if not env.compile.compile_only:
-        limits = zip(grid, names, _max_grid_dims(device_index), (threads, 1, 1))
+        limits = zip(grid, names, _max_grid_dims(device_index), (THREADS, 1, 1))
         for axis, (dim, name, max_dim, block) in zip("xyz", limits):
             limit = min(max_dim, _MAX_DISPATCH_ITEMS // block)
             if dim > limit:
@@ -676,17 +671,17 @@ def _check_launch(
         )
     if L > _INT32_MAX:
         raise ValueError(f"L = {L} rows overflows the kernel's Int32 row index")
-    if block_m * max(K, N) * 2 > _BUFFER_OFFSET_SPAN:
+    if BLOCK_M * max(K, N) * 2 > _BUFFER_OFFSET_SPAN:
         raise ValueError(
-            f"the {block_m} tile rows of A or C span {block_m} * max(K, N) * 2 = "
-            f"{block_m * max(K, N) * 2} bytes, past the 4 GiB a 32-bit buffer "
+            f"the {BLOCK_M} tile rows of A or C span {BLOCK_M} * max(K, N) * 2 = "
+            f"{BLOCK_M * max(K, N) * 2} bytes, past the 4 GiB a 32-bit buffer "
             "offset reaches"
         )
     if compact:
-        tile_rows, rows = block_m, f"{block_m}"
+        tile_rows, rows = BLOCK_M, f"{BLOCK_M}"
     else:
-        tile_rows = min(block_m, max_seq_len)
-        rows = f"min({block_m}, max_seq_len)"
+        tile_rows = min(BLOCK_M, max_seq_len)
+        rows = f"min({BLOCK_M}, max_seq_len)"
     if tile_rows * max(K, N) * 2 > _MAX_BUFFER_BYTES:
         raise ValueError(
             f"one tile of A or C is {rows} * max(K, N) * 2 = "
@@ -704,10 +699,7 @@ def check_config(
     *,
     K: int,
     N: int,
-    block_m: int,
-    block_n: int,
     block_k: int,
-    threads: int,
     xcd_c: int,
     xcd_w: int,
     n_xcd: int,
@@ -716,14 +708,10 @@ def check_config(
     """Raise ValueError for a config the kernel cannot run exactly."""
     if N < 1:
         raise ValueError(f"N must be >= 1, got {N}")
-    if block_m <= 0 or block_m & (block_m - 1):
-        raise ValueError(f"block_m must be a power of two, got {block_m}")
-    # No partial-tile path in N: N_BLOCKS floors, so a non-divisor block_n
-    # would silently drop the trailing N % block_n output columns.
-    if block_n <= 0 or N % block_n != 0:
-        raise ValueError(f"block_n={block_n} must be a positive divisor of N={N}")
-    if block_n % 32:
-        raise ValueError(f"block_n must be a multiple of 32, got {block_n}")
+    # No partial-tile path in N: N_BLOCKS floors, so the trailing
+    # N % BLOCK_N output columns would be silently dropped.
+    if N % BLOCK_N != 0:
+        raise ValueError(f"N={N} must be a multiple of {BLOCK_N}")
     if block_k <= 0 or block_k % traits.k_tile_gran != 0:
         raise ValueError(
             f"block_k must be a positive multiple of {traits.k_tile_gran}, "
@@ -739,34 +727,20 @@ def check_config(
     # n_tiles = K // block_k floors, silently dropping the K tail.
     if K % block_k != 0:
         raise ValueError(f"block_k={block_k} must divide K={K}")
-    a_smem = block_m * block_k * STAGES_A * 2
-    epi_smem = max(a_smem, block_m * block_n * 2)
+    a_smem = BLOCK_M * block_k * STAGES_A * 2
+    epi_smem = max(a_smem, BLOCK_M * BLOCK_N * 2)
     if epi_smem > traits.lds_bytes:
         raise ValueError(
             f"block_k={block_k} needs {epi_smem} bytes LDS "
             f"(max {traits.lds_bytes}); "
             f"A-stage staging is {a_smem} bytes"
         )
-    if threads <= 0 or threads % traits.wave_size:
+    thr_cols = block_k // _COPY_VEC
+    if THREADS % thr_cols or BLOCK_M % (THREADS // thr_cols):
         raise ValueError(
-            f"threads must be a positive multiple of {traits.wave_size}, got {threads}"
+            f"A copy block_k={block_k} does not tile: {THREADS} threads in rows of "
+            f"{thr_cols} must cover the {BLOCK_M} tile rows exactly"
         )
-    mma_m, mma_n = traits.mma_mnk[:2]
-    waves = threads // traits.wave_size
-    n_warps = min(waves, block_n // (mma_n * 2))
-    m_warps = waves // n_warps
-    if waves % n_warps or block_n % (mma_n * n_warps) or block_m % (mma_m * m_warps):
-        raise ValueError(
-            f"threads={threads} splits into {m_warps}x{n_warps} MFMA waves, "
-            f"which do not tile block_m={block_m} x block_n={block_n}"
-        )
-    for operand, cols in (("A copy block_k", block_k), ("C copy block_n", block_n)):
-        thr_cols = cols // _COPY_VEC
-        if threads % thr_cols or block_m % (threads // thr_cols):
-            raise ValueError(
-                f"{operand}={cols} does not tile: {threads} threads in rows of "
-                f"{thr_cols} must cover block_m={block_m} rows exactly"
-            )
     if xcd_c < 1 or xcd_w < 1:
         raise ValueError(f"xcd_c and xcd_w must be >= 1, got {xcd_c} and {xcd_w}")
     if n_xcd * xcd_c > _INT32_MAX:
@@ -774,7 +748,7 @@ def check_config(
             f"xcd_c={xcd_c} times {n_xcd} XCDs overflows the XCD remap's Int32 "
             f"period (max {_INT32_MAX})"
         )
-    n_blocks = N // block_n
+    n_blocks = N // BLOCK_N
     if xcd_w * n_blocks > _INT32_MAX:
         raise ValueError(
             f"xcd_w={xcd_w} times {n_blocks} N-tiles overflows the XCD remap's "
@@ -795,47 +769,35 @@ def jagged_dense_bmm(
     xcd_c: int,
     xcd_w: int,
     block_k: int,
-    threads: int,
     uniform_seqlen: bool = True,
-    block_m: int | None = None,
-    block_n: int | None = None,
     traits: ArchTraits,
 ):
     if B.dim() != 3:
         raise ValueError(f"B must be 3-D (n_groups, K, N), got {B.dim()}-D")
     K, N = B.shape[1], B.shape[2]
     B = B.view(n_groups * K, N)
-    bmn = BLOCK_M if block_m is None else int(block_m)
-    bnn = BLOCK_N if block_n is None else int(block_n)
     block_k = int(block_k)
-    nthreads = int(threads)
     compact = not uniform_seqlen
     if compact:
         # Slot-count bound from A.shape[0] >= SEQ_OFFSETS[-1]; reading
         # SEQ_OFFSETS[-1] would need a host sync.
-        grid_m = A.shape[0] // bmn + n_groups
+        grid_m = A.shape[0] // BLOCK_M + n_groups
     else:
-        grid_m = (max_seq_len + bmn - 1) // bmn
+        grid_m = (max_seq_len + BLOCK_M - 1) // BLOCK_M
 
     with torch.cuda.device(A.device):
         n_xcd = get_num_xcds()
         check_config(
             K=K,
             N=N,
-            block_m=bmn,
-            block_n=bnn,
             block_k=block_k,
-            threads=nthreads,
             xcd_c=xcd_c,
             xcd_w=xcd_w,
             n_xcd=n_xcd,
             traits=traits,
         )
         _check_launch(
-            grid=_launch_grid(compact, grid_m, n_groups, N // bnn),
-            threads=nthreads,
-            block_m=bmn,
-            block_n=bnn,
+            grid=_launch_grid(compact, grid_m, n_groups, N // BLOCK_N),
             n_groups=n_groups,
             max_seq_len=max_seq_len,
             L=C.shape[0],
@@ -856,10 +818,7 @@ def jagged_dense_bmm(
         key = (
             N,
             K,
-            bmn,
-            bnn,
             block_k,
-            nthreads,
             xcd_c,
             xcd_w,
             compact,

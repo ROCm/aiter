@@ -38,7 +38,6 @@ __all__ = ["jagged_dense_bmm_dispatched"]
 SUPPORTED_ARCHS = tuple(ARCH_TRAITS)
 
 DEFAULT_BLOCK_K = 64
-DEFAULT_THREADS = 256
 DEFAULT_XCD_W = 8
 DEFAULT_XCD_C_SMALL_K = 32
 DEFAULT_XCD_C_LARGE_K = 120
@@ -68,9 +67,6 @@ def _check_row(key: tuple, row: dict) -> None:
         check_config(
             K=reduction_k,
             N=output_n,
-            block_m=BLOCK_M,
-            block_n=BLOCK_N,
-            threads=DEFAULT_THREADS,
             n_xcd=get_num_xcds(),
             traits=traits,
             **cfg,
@@ -161,9 +157,7 @@ def _row_config(
     if xcd_w is not None:
         cfg["xcd_w"] = int(xcd_w)
     if cfg["xcd_c"] is None:
-        if not uniform_seqlen:
-            cfg["xcd_c"] = 1
-        elif reduction_k > 256:
+        if reduction_k > 256:
             cfg["xcd_c"] = DEFAULT_XCD_C_LARGE_K
         else:
             cfg["xcd_c"] = DEFAULT_XCD_C_SMALL_K
@@ -301,7 +295,6 @@ def jagged_dense_bmm_dispatched(
         max_seq_len,
         stream=stream,
         uniform_seqlen=uniform_seqlen,
-        threads=DEFAULT_THREADS,
         traits=ARCH_TRAITS[arch],
         **cfg,
     )

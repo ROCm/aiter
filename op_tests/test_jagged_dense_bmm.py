@@ -600,7 +600,7 @@ def test_jdbba_block_k_override(B, D, Kout, Mi, block_k, dtype):
             block_k=block_k,
         )
         _launch(d, out, B, Mi, True, block_k=block_k)
-        launched = {launcher_key[4] for _, launcher_key in _LAUNCHERS}
+        launched = {launcher_key[2] for _, launcher_key in _LAUNCHERS}
     err = _check(d, out, dtype, f"block_k={block_k} override, tuned row {row}")
     expect = {"xcd_c": 16, "xcd_w": 4, "block_k": block_k}
     what = f"block_k={block_k} override"
