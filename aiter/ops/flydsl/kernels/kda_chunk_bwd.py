@@ -1179,17 +1179,23 @@ def compile_gate_cumsum(
             if const_expr(has_bias):
                 bias = ldg(_flat(dt_bias, None), h * K + kk, fx.Float32)
 
-        # Reverse chunk-local cumsum, then the gate activation backward.
-        for i, st in range(0, BT, 1, init=[_zero(), _zero(), _zero()]):
-            t = fx.Int32(BT - 1) - fx.Int32(i)
-            ok = t < nvalid
-            tc = _sel(ok, t, 0)
-            run = st[0] + _sel(ok, ldg(s_v, tc * (H * K) + kk, fx.Float32), _zero())
-            out = run
-            da = st[1]
-            dbias = st[2]
+        # Reverse chunk-local cumsum, then the gate activation backward. Fully
+        # unrolled with every load issued first: a runtime loop would wait on
+        # one global load per step.
+        s_in, g_in = [], []
+        for t in range_constexpr(BT):
+            tc = _sel(fx.Int32(t) < nvalid, fx.Int32(t), 0)
+            s_in.append(ldg(s_v, tc * (H * K) + kk, fx.Float32))
             if const_expr(use_gate):
-                z = ldg(g_v, tc * (H * K) + kk, GN) + bias
+                g_in.append(ldg(g_v, tc * (H * K) + kk, GN))
+        run, da, dbias = _zero(), _zero(), _zero()
+        for i in range_constexpr(BT):
+            t = BT - 1 - i
+            ok = fx.Int32(t) < nvalid
+            run = run + _sel(ok, s_in[t], _zero())
+            out = run
+            if const_expr(use_gate):
+                z = g_in[t] + bias
                 if const_expr(use_lower_bound):
                     sgm = _sigmoid(a * z)
                     dgz = run * (lower_bound * sgm * (fx.Float32(1.0) - sgm)) * a
@@ -1205,13 +1211,11 @@ def compile_gate_cumsum(
                 dbias = dbias + _sel(ok, dgz, _zero())
                 out = dgz
             if ok:
-                stg(o_v, t * (H * K) + kk, out, ON)
-            res = yield [run, da, dbias]
-        fin = _results(res, 3)
+                stg(o_v, fx.Int32(t * (H * K)) + kk, out, ON)
         if const_expr(use_gate):
-            stg(_flat(dA_part, part), kk, fin[1], fx.Float32)
+            stg(_flat(dA_part, part), kk, da, fx.Float32)
             if const_expr(has_bias):
-                stg(_flat(db_part, part), kk, fin[2], fx.Float32)
+                stg(_flat(db_part, part), kk, dbias, fx.Float32)
 
     @flyc.jit
     def launch(
