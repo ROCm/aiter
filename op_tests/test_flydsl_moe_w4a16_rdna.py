@@ -22,13 +22,16 @@ import torch.nn.functional as F
 from aiter import dtypes, logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_w4a16_rdna import (
+    BLOCK_M,
     ROW_PATH_MAX_TOKENS,
     TILE_N,
     flydsl_rdna_moe,
     flydsl_rdna_moe_gemm,
+    flydsl_rdna_moe_gemm_reduce,
     flydsl_rdna_moe_path,
     flydsl_rdna_moe_supported,
     gate_up_tile_order,
+    moe_align_block_size_rows,
     pack_w4a16_weights,
     pad_expert_stride,
     topk_weighted_sum,
@@ -267,6 +270,10 @@ def check_rejects_raw_pointer_misuse():
         ),
         ("one output row", lambda: topk_weighted_sum(out[:1], gate_up, weights)),
         ("scale shape", lambda: pack_w4a16_weights(q2, s2.transpose(1, 2), None)),
+        (
+            "overflows float16",
+            lambda: pack_w4a16_weights(q2, torch.full_like(s2, 4096.0), None),
+        ),
     )
     for msg, call in calls:
         try:
@@ -289,6 +296,34 @@ def check_rejects_raw_pointer_misuse():
         group,
         coef_pairs=False,
     )
+
+
+def check_zero_weights_cancel():
+    """Weights with q == zp are zero. With x = 1 every partial sum is exact,
+    so the row, grouped and top-k-sum kernels must return exactly 0 for any
+    scale and zero point, in bf16 and fp16."""
+    experts, n, k, group = 4, 128, 2048, 128
+    zp = torch.randint(0, 16, (experts, n, k // group), device="cuda")
+    scale = torch.rand((experts, n, k // group), device="cuda") * 0.03 + 0.001
+    w, c = pack_w4a16_weights(zp.repeat_interleave(group, 2), scale.bfloat16(), zp)
+    ids = torch.arange(experts, dtype=torch.int32, device="cuda")
+    for dtype in (dtypes.bf16, dtypes.fp16):
+        x = torch.ones((experts, k), dtype=dtype, device="cuda")
+        outs = []
+        out = torch.full((experts, n), torch.nan, dtype=dtype, device="cuda")
+        flydsl_rdna_moe_gemm(out, x, w, c, None, ids, None, 1, group, coef_pairs=True)
+        outs.append(out)
+        route = moe_align_block_size_rows(ids, BLOCK_M, experts)
+        out = torch.full((experts, n), torch.nan, dtype=dtype, device="cuda")
+        flydsl_rdna_moe_gemm(out, x, w, c, *route, 1, group, coef_pairs=True)
+        outs.append(out)
+        out = torch.full((1, n), torch.nan, dtype=dtype, device="cuda")
+        weights = torch.ones((1, experts), dtype=torch.float32, device="cuda")
+        flydsl_rdna_moe_gemm_reduce(out, x, w, c, ids, weights, group, True)
+        outs.append(out)
+        for path, out in zip(("row", "grouped", "top-k sum"), outs):
+            err = out.float().abs().max().item()
+            assert err == 0, f"q == zp weights give {err}, not 0 ({path}, {dtype})"
 
 
 def main():
@@ -323,6 +358,7 @@ def main():
     )
     args = parser.parse_args()
     check_rejects_raw_pointer_misuse()
+    check_zero_weights_cancel()
 
     for dtype in args.dtype:
         rows = [

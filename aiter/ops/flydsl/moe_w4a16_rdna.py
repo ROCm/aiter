@@ -66,6 +66,14 @@ def flydsl_rdna_moe_supported() -> bool:
 _MAX_SPAN_BYTES = 2**31
 
 
+def _check_arch() -> None:
+    if not flydsl_rdna_moe_supported():
+        raise ValueError(
+            f"flydsl_rdna_moe needs {' or '.join(_SUPPORTED_GFX)}, not "
+            f"{get_gfx_runtime()}"
+        )
+
+
 def _check_act(out: torch.Tensor, x: torch.Tensor) -> None:
     """The kernels store the activation dtype without a conversion."""
     _require(x.dtype in (torch.bfloat16, torch.float16), "bf16 or fp16 activations")
@@ -252,6 +260,7 @@ def flydsl_rdna_moe_gemm_reduce(
     ``MAX_REDUCE_ROWS`` experts per token. ``coef_pairs`` (required) is
     whether the weights were packed with zero points.
     """
+    _check_arch()
     _require(coef_pairs is not None, "coef_pairs is required")
     _check_dense(out.device, out, x, expert_ids, weights)
     _check_packed(out.device, w, coef, x.shape[1], out.size(1), group_size, coef_pairs)
@@ -338,6 +347,7 @@ def flydsl_rdna_moe_gemm(
     ``coef_pairs`` (required) is whether the weights were packed with zero
     points.
     """
+    _check_arch()
     _require(coef_pairs is not None, "coef_pairs is required")
     route = [t for t in (sorted_ids, expert_ids, num_valid) if t is not None]
     _check_dense(out.device, out, x, *route)
@@ -494,6 +504,7 @@ def flydsl_rdna_moe(
     same size, and so can small K at different groups, so neither can be checked.
     ``output`` may alias ``x`` but neither may overlap the used workspace.
     """
+    _check_arch()
     _require(w1_pairs is not None and w2_pairs is not None, "w1/w2_pairs required")
     silu_mul = activation is None
     M, K = x.shape
