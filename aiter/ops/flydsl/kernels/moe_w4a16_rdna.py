@@ -181,12 +181,14 @@ def _operand_ops(fp16: bool):
 
 
 def _scale_terms(c, pairs: bool):
-    """Float32 ``(16 s, -s (16 + zp))`` from the loaded coefficient(s)."""
+    """Float32 ``(16 s, -s (16 + zp))`` from the loaded ``(16 s, zp)`` or
+    ``16 s``. Both terms use the same rounded scale, so weights with
+    ``q == zp`` cancel up to the float32 rounding of the sums."""
     import flydsl.expr as fx
 
     if pairs:
         cf = c.to(fx.Float32)
-        return cf[0], cf[1]
+        return cf[0], cf[0] * (cf[1] * -0.0625 - 1.0)
     s16 = fx.Float16(c).to(fx.Float32)
     return s16, s16 * -1.5
 
@@ -207,14 +209,16 @@ def pack_w4a16_weights(
     Args:
         q: ``[E, N, K]`` unsigned nibbles (0..15).
         scale: ``[E, N, K // group]`` group scales; the group size is a
-            multiple of 16.
+            multiple of 16. ``16 * scale`` is stored as float16: scales of
+            4096 and more are rejected, and scales below about 5e-7 lose
+            precision (float16 subnormals).
         zp: ``[E, N, K // group]`` group zero points (0..15), or None for
             symmetric weights (zero point 8).
 
     Returns:
         Per ``(expert, 64-column tile)`` rows of dwords: ``w`` int32 with the
         nibbles ordered ``[K/16, REG_N, 16, 2]`` and ``coef`` float16 pairs
-        ``(16 s, -s (16 + zp))`` ordered ``[K/group, REG_N, 16]``. Rows are padded
+        ``(16 s, zp)`` ordered ``[K/group, REG_N, 16]``. Rows are padded
         to the tile stride. Without ``zp`` only ``16 s`` is stored: the second
         coefficient is -1.5 times the first.
 
@@ -223,6 +227,7 @@ def pack_w4a16_weights(
     # [E, N, K // group]; checkpoints often store scales as [K // group, N].
     _require(scale.dim() == 3 and scale.shape[:2] == q.shape[:2], "scale shape")
     G = scale.shape[2]
+    _require(G > 0 and K % G == 0, "scale groups must divide K")
     # Values outside a nibble would spill into the neighbouring ones.
     _require(int(q.min()) >= 0 and int(q.max()) <= 15, "q must be in 0..15")
     if zp is not None:
@@ -241,12 +246,15 @@ def pack_w4a16_weights(
     w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
     w = w.permute(0, 1, 4, 2, 3, 5).reshape(E, tiles, -1)
 
-    s = scale.to(torch.float32)
-    coef = (16.0 * s).unsqueeze(-1)
+    s16 = (16.0 * scale.to(torch.float32)).to(torch.float16)
+    # Rejected rather than packed as inf: the kernel would compute inf - inf.
+    _require(bool(s16.isfinite().all()), "16 * scale overflows float16")
+    coef = s16.unsqueeze(-1)
     if zp is not None:
-        coef = torch.cat((coef, -s.unsqueeze(-1) * (16.0 + zp.unsqueeze(-1))), dim=-1)
+        # zp is exact in float16; the kernel derives -s (16 + zp) from 16 s.
+        coef = torch.cat((coef, zp.to(torch.float16).unsqueeze(-1)), dim=-1)
     coef = coef.view(E, tiles, REG_N, 16, G, -1).permute(0, 1, 4, 2, 3, 5)
-    coef = coef.to(torch.float16).reshape(E, tiles, -1)
+    coef = coef.reshape(E, tiles, -1)
 
     def _pad(t: torch.Tensor, dwords: int) -> torch.Tensor:
         per_dword = 4 // t.element_size()
