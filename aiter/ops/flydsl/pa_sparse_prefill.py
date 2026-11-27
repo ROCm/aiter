@@ -42,7 +42,7 @@ from .kernels.tensor_shim import _run_compiled, ptr_arg
 # The arguments MiniMax-M3.1's prefill (ATOM's P path) passes after kv_heads.
 M31_PREFILL_CALL = {"impl": "v3", "tile_rows": 8}
 # impl "v3" runs v2 (tile_rows 2, V3_FALLBACK_V2) on grids of fewer v3 CTAs than
-# this, on one KV head and for the MXFP8 output.
+# this, on one KV head and for the MXFP8 output (unless v3 "mxfp8" is set).
 V3_MIN_CTAS = 4096
 # v2's options on that route: a page's K/V pair of planes staged with one 2-D
 # tensor DMA.
@@ -138,10 +138,11 @@ def pa_sparse_prefill_nvfp4(
     ``impl``: "v1", "v2" (``v2``: its compile options; ``tdm_fold`` True: the
     order of a K/V pair's planes is read off the pointers) or "v3" (the tile's
     rows split over waves, ``tile_rows`` 4 or 8; ``v3``: its compile options,
-    ``min_ctas``, default ``V3_MIN_CTAS``, and ``tdm_fold``, default True;
-    False: no fold). "v3" runs "v2" at ``tile_rows`` 2 with ``V3_FALLBACK_V2``
-    on one KV head, for the MXFP8 output and on grids under ``min_ctas`` v3
-    CTAs.
+    ``min_ctas``, default ``V3_MIN_CTAS``, ``tdm_fold``, default True;
+    False: no fold, and ``mxfp8``, default False: True lets v3 write the MXFP8
+    output itself). "v3" runs "v2" at ``tile_rows`` 2 with ``V3_FALLBACK_V2``
+    on one KV head, for the MXFP8 output without ``mxfp8`` and on grids under
+    ``min_ctas`` v3 CTAs.
     """
     served = {"v2": TILE_ROWS_V2, "v3": TILE_ROWS_V3}.get(impl, TILE_ROWS)
     if tile_rows not in served:
@@ -223,9 +224,10 @@ def pa_sparse_prefill_nvfp4(
         return
     v3 = dict(v3 or {})
     min_ctas = v3.pop("min_ctas", V3_MIN_CTAS)
+    v3_mx = v3.pop("mxfp8", False)
     if impl == "v3" and (
         kv_heads == 1
-        or quant
+        or (quant and not v3_mx)
         or -(-seqs // (kv_heads * tile_rows)) * kv_heads < min_ctas
     ):
         impl, tile_rows, v2 = "v2", 2, V3_FALLBACK_V2
@@ -244,6 +246,7 @@ def pa_sparse_prefill_nvfp4(
             tile_rows=tile_rows,
             softmax_scale=softmax_scale,
             nvfp4_buffers=nvfp4_buffers,
+            quant_mx=quant,
             **v3,
         )
     elif impl == "v2":

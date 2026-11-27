@@ -236,6 +236,9 @@ def test_pa_sparse_prefill_nvfp4(case, kv_heads):
         {"tile_rows": 2, "impl": "v2"},
         {"tile_rows": 2, "impl": "v2", "v2": {"tdm_fold": True}},
         {"tile_rows": 4},
+        # v3's own MXFP8 store (opt-in; one KV head runs v2)
+        {"tile_rows": 8, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
+        {"tile_rows": 4, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
     ):
         codes = torch.full((rows + pad, GROUP, D), 0x55, **u8)
         scales = torch.full((rows + pad, GROUP * D // 32), 0x33, **u8)

@@ -49,8 +49,14 @@ passes it by ``2**REBASE_LOG2``, so the accumulator rescale (64 FP32 products a
 row) runs on a few of a row's quarters instead of about half of them. P is
 computed ``2**P_SHIFT`` above the reference: at most ``2**P_MAX_LOG2``, and
 FP16-normal down to ``2**-(14 + P_SHIFT)`` of a head's running maximum. The
-error vs FP32 is below v2's. BF16 output only: the wrapper routes the MXFP8 output (one
-KV head) and small grids to v2.
+error vs FP32 is below v2's.
+
+``quant_mx``: o_proj's MXFP8 input instead of the BF16 output (v2's: E4M3
+values and an E8M0 scale a 32 dims, bit for bit the group-32 quant of the
+BF16 rows this kernel stores otherwise). A row's owner wave quantizes it from
+its registers: a group is two dim blocks of one head, so its two lane halves
+take one shuffle. The wrapper runs it only on request (``v3`` ``mxfp8``);
+by default it routes the MXFP8 output, one KV head and small grids to v2.
 
 ``dbg`` (benchmark decomposition only): 1 the walk and its DMA without math,
 2 prologue and epilogue only, 3 the math without DMA (barriers kept).
@@ -63,6 +69,7 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 
 from .pa_decode.op_lds import _gptr
+from .pa_decode.op_mxfp8 import E8M0_ONE, MxFp8Groups
 from .pa_sparse_prefill_nvfp4 import _bound_stride, _Lds
 from .pa_sparse_prefill_nvfp4_v2 import (
     _E4M3_ONE,
@@ -73,6 +80,7 @@ from .pa_sparse_prefill_nvfp4_v2 import (
     _ROW,
     _SROW,
     _TOKENS,
+    GROUP,
     HEAD_DIM,
     LOG2E,
     NWARP,
@@ -204,7 +212,9 @@ def _wmma_f16(a, b, acc):
     )
 
 
-def kernel_name(tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold=""):
+def kernel_name(
+    tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold="", quant_mx=False
+):
     name = (
         f"pa_sparse_prefill_nvfp4_v3_d128_bs128_gqa16_top16_tq{tq}"
         f"_sm{share_min}_a{nb_a}b{nb_b}"
@@ -213,6 +223,8 @@ def kernel_name(tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold=""):
         name += f"_tf{tdm_fold.replace('-', 'x')}"
     if dbg:
         name += f"_dbg{dbg}"
+    if quant_mx:
+        name += "_mxfp8only"
     if waves_per_eu:
         name += f"_w{waves_per_eu}"
     return name
@@ -231,7 +243,10 @@ def compile_pa_sparse_prefill_nvfp4_v3(
     tdm_fold="",
 ):
     """Compile (cached) the row-split reuse kernel; ``launch`` takes the same
-    arguments as ``compile_pa_sparse_prefill_nvfp4``'s (the MXFP8 ones unused).
+    arguments as ``compile_pa_sparse_prefill_nvfp4``'s (the MXFP8 ones with
+    ``quant_mx`` only: then the output pointer is unused, and tokens past
+    ``rows`` up to ``quant_rows`` are a padded bucket, flattened row ``token *
+    kv_heads + kv_head``, stored as FP8 zeros with unit scales).
 
     ``tile_rows``: 8 (two rows a wave) or 4 (one). ``share_min``: waves that must
     select a page for the CTA ring (phase A); 1 runs every page there, 5 none.
@@ -255,13 +270,22 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         raise ValueError("nvfp4_buffers and nb_b must be 2 or 3")
     if not 1 <= share_min <= NWARP + 1:
         raise ValueError("share_min must be 1 to 5")
-    if quant_mx:
-        raise ValueError("v3 stores BF16 only; the MXFP8 output runs on v2")
+    quant_mx = bool(quant_mx)
     tdm_fold = "" if tdm_fold in ("", "--") else tdm_fold
     if tdm_fold and (len(tdm_fold) != 2 or set(tdm_fold) - set("kv-")):
         raise ValueError("tdm_fold must be two of 'k'/'v'/'-'")
     scale = float(softmax_scale)
-    key = (tq, nb_a, nb_b, share_min, scale, int(waves_per_eu), dbg, tdm_fold)
+    key = (
+        tq,
+        nb_a,
+        nb_b,
+        share_min,
+        scale,
+        int(waves_per_eu),
+        dbg,
+        tdm_fold,
+        quant_mx,
+    )
     if key in _CACHE:
         return _CACHE[key]
     lay = _layout_v3(tq, nb_a, nb_b)
@@ -290,7 +314,9 @@ def compile_pa_sparse_prefill_nvfp4_v3(
     unit = scale * LOG2E
 
     @flyc.kernel(
-        name=kernel_name(tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold),
+        name=kernel_name(
+            tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold, quant_mx
+        ),
         known_block_size=(THREADS, 1, 1),
     )
     def kernel(
@@ -1085,6 +1111,11 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         # ---- epilogue: one owner a row, no merge ----
         tdm_ops.tensor_wait(0)
         out_bf16 = fx.recast_iter(fx.BFloat16, output)
+        groups = MxFp8Groups(quantized_output, output_scale)
+
+        def mx_store(values, offsets):
+            groups.store(values, offsets, (16,), WAVE)
+
         for r in range_constexpr(rpw):
             row = tile * tq + my_rows[r]
             l_sum = final[r * 10 + 1]
@@ -1092,23 +1123,57 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             inv = fx.Float32(rcp_f32((l_sum > 0.0).select(l_sum, fx.Float32(1.0))))
             if row < rows:
                 seq = row * kv_heads + kvh
-                for b in range_constexpr(8):
-                    value_out = (
+
+                def block(b, r=r, inv=inv):
+                    return (
                         final[r * 10 + 2 + b]
                         * fx.Vector.from_elements([inv], dtype=fx.Float32).broadcast_to(
                             8
                         )
                     ).to(fx.BFloat16)
-                    fx.ptr_store(
-                        value_out,
+
+                if const_expr(quant_mx):
+                    # A group of 32 dims of head lane16 is dim blocks 2 g and
+                    # 2 g + 1 over both lane halves (v2's MXFP8 store).
+                    at = fx.Int64(seq) * (GROUP * HEAD_DIM) + lane16 * HEAD_DIM
+                    for g in range_constexpr(4):
+                        mx_store(
+                            [block(2 * g + j) for j in range(2)],
+                            [at + 32 * g + 16 * j + half * 8 for j in range(2)],
+                        )
+                else:
+                    for b in range_constexpr(8):
+                        fx.ptr_store(
+                            block(b),
+                            fx.add_offset(
+                                out_bf16,
+                                fx.Int64(seq) * sq_row
+                                + lane16 * sq_head
+                                + b * 16
+                                + half * 8,
+                            ),
+                        )
+        if const_expr(quant_mx):
+            # A padded bucket's rows (whole tokens past ``rows``): FP8 zeros and
+            # unit scales, written by the whole CTA (as v2's pad_row).
+            per = GROUP * HEAD_DIM // THREADS
+            for t in range_constexpr(tq):
+                row = tile * tq + t
+                if (row >= rows) & (row < quant_rows):
+                    flat = fx.Int64(row * kv_heads + kvh)
+                    target = fx.recast_iter(
+                        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
                         fx.add_offset(
-                            out_bf16,
-                            fx.Int64(seq) * sq_row
-                            + lane16 * sq_head
-                            + b * 16
-                            + half * 8,
+                            fx.recast_iter(fx.Int8, quantized_output),
+                            flat * (GROUP * HEAD_DIM) + tid * per,
                         ),
                     )
+                    fx.ptr_store(fx.Vector.filled(per // 4, 0, fx.Int32), target)
+                    sc = fx.recast_iter(fx.Int8, output_scale)
+                    if tid < GROUP * HEAD_DIM // 32:
+                        sc[flat * (GROUP * HEAD_DIM // 32) + tid] = fx.Int32(
+                            E8M0_ONE
+                        ).to(fx.Int8)
 
     @flyc.jit
     def launch(
@@ -1155,7 +1220,12 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 {"rocdl.waves_per_eu": int(waves_per_eu)} if waves_per_eu else None
             ),
         ).launch(
-            grid=((rows + tq - 1) // tq, kv_heads, 1),
+            # ``quant_mx``: the padded bucket's tiles too.
+            grid=(
+                ((fx.max(rows, quant_rows) if quant_mx else rows) + tq - 1) // tq,
+                kv_heads,
+                1,
+            ),
             block=(THREADS, 1, 1),
             stream=stream,
         )
