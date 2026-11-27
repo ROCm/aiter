@@ -58,11 +58,23 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #:   of 398 VGPRs a SIMD.
 #: * 256 rows: ~800 VGPRs leave one wave per SIMD, so the CTA has the CU to
 #:   itself; 3 buffers (221,184 B) beat 4 at tpr 1536.
+#: * 96 rows: the tuned GEMM1 tile of the DSV4.1-Flash EP4 decode recv bound
+#:   4097..5376 (MLPerf Endpoints c1024). Between the 64 and 128 variants:
+#:   three 32-row flag tiles (``s1f_flag_m``), 192 accumulator VGPRs a wave
+#:   against 128 / 256, and an arena 3 x 4,352 B over the 64-row one (A rows
+#:   + e8m0 per stage), so two CTAs a CU fit as they do for 128.
 #:
 #: Every worker CTA has to be resident at once -- the producers hand tiles to
 #: consumers inside one launch -- so a variant whose CTAs per CU exceeds what
 #: VGPRs and LDS allow would hang, not just run slow.
-_S1F_VARIANTS = {16: (4, 2), 32: (4, 2), 64: (3, 2), 128: (3, 2), 256: (3, 1)}
+_S1F_VARIANTS = {
+    16: (4, 2),
+    32: (4, 2),
+    64: (3, 2),
+    96: (3, 2),
+    128: (3, 2),
+    256: (3, 1),
+}
 #: GEMM1 (m_warp, n_warp) per tile_m (default 1x4). 2x2 at 256 rows takes the
 #: GEMM body's pinned-VGPR / wmma_2x4 prefill schedule (waves_per_eu=1, which
 #: the one-CTA-per-CU 256 variant already implies). Only with packed A (see
