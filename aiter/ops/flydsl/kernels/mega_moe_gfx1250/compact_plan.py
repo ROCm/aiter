@@ -983,6 +983,14 @@ def compile_tdm_compact_plan(
                         )
                     _lds_barrier()
                 if warp < npes:
+                    if const_expr(use_tag):
+                        # Re-seal the row's first 32 dwords (wave 0 tagged them)
+                        # from the issuing wave itself before its TDM reads the
+                        # row: the barrier orders wave 0's DS stores for the
+                        # other waves' DS loads, not for this wave's TDM engine.
+                        seal = lds_hist + fx.Int64(lane_i) * fx.Int64(4)
+                        comm_ops.store_i32_lds(seal, comm_ops.load_i32_lds(seal) | tag)
+                        fx.rocdl.s_wait_dscnt(0)
                     peer_hist = lsa(warp, hist_off) + fx.Int64(rank * row_dwords * 4)
                     TDM.tdm_store(
                         TDM.tdm_group0(
