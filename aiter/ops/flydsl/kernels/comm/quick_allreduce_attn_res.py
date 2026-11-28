@@ -233,7 +233,7 @@ class MeshAttnResEpilogue:
         pre_ld: bool = False,
         late_pout: bool = False,
         late_out: bool = False,
-        helpers: bool = False,
+        helpers: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -420,7 +420,9 @@ class MeshAttnResEpilogue:
         # Rows are independent, so the bits do not move. Only the plain
         # per-row path: no pf/pipe/pre_ld state crossing rows, no lazy_ag,
         # stash_dma, fuse_norm, early_prefix or rs_ahead.
-        self.helpers = bool(helpers)
+        self.helpers = int(helpers)
+        if self.helpers not in (0, 1, 3, 7):
+            raise ValueError("helpers must be 0, 1, 3 or 7 (helpers + 1 divides 8 rows)")
         if self.helpers and (
             self.n_pf or self.pipe_rows or self.pre_ld or self.lazy_ag
             or self.stash_dma or self.fuse_norm or self.early_prefix or self.rs_ahead
@@ -482,7 +484,7 @@ class MeshAttnResEpilogue:
         if self.late_out:
             tag += "_lou"
         if self.helpers:
-            tag += "_hlp"
+            tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
         return tag
 
     def spec(self) -> dict:
@@ -522,7 +524,7 @@ class MeshAttnResEpilogue:
         if self.late_out:
             spec.update(late_out=True)
         if self.helpers:
-            spec.update(helpers=True)
+            spec.update(helpers=self.helpers)
         return spec
 
     def bind(self, **kwargs):

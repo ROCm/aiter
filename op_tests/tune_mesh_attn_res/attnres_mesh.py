@@ -39,11 +39,12 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
         super().__init__(**kw)
 
     def _grid_x(self, num_tiles, super_tile, grid):
-        # ``helpers``: two blocks per tile when the whole pair grid fits the
+        # ``helpers`` = k: k + 1 blocks per tile when the whole pair grid fits the
         # compiled grid (every block resident); the kernel reads the doubled
         # launch as helper mode. Otherwise the plain launch.
-        if self._attn_res.get("helpers") and super_tile == 1 and 2 * num_tiles <= grid:
-            return 2 * num_tiles
+        k = int(self._attn_res.get("helpers") or 0)
+        if k and super_tile == 1 and (k + 1) * num_tiles <= grid:
+            return (k + 1) * num_tiles
         return super()._grid_x(num_tiles, super_tile, grid)
 
     def _build_hidden(self, hidden: int, mxfp4: bool = False) -> None:
