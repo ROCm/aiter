@@ -230,6 +230,8 @@ class MeshAttnResEpilogue:
         stash_dma: bool = False,
         rs_ahead: bool = False,
         pipe_rows: int = 0,
+        pre_ld: bool = False,
+        late_pout: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -393,6 +395,19 @@ class MeshAttnResEpilogue:
             raise ValueError(f"pipe_rows must be in [0, nvb={self.nvb}]")
         if self.pipe_rows and (self.fuse_norm or self.stash_dma):
             raise ValueError("pipe_rows is not built with fuse_norm or stash_dma")
+        # Per-row VMEM chain (round 4b, default off). In the default ISA each row
+        # starts with out-store(r-1) -> prefix_in load(r) -> vmcnt(0), which
+        # waits out the store's ack as well as the load, then prefix_out
+        # store(r) ahead of the bank loads, whose first wait then covers that
+        # store too. ``pre_ld`` loads row r+1's prefix_in once row r's bank
+        # rows are scored (4 VGPRs carried), so it is back before row r's out
+        # store is issued; ``late_pout`` issues the prefix_out store after the
+        # row's score loop instead of before its bank loads. Same values, same
+        # addresses (prefix_out is never read back here), same bits.
+        self.pre_ld = bool(pre_ld)
+        self.late_pout = bool(late_pout)
+        if (self.pre_ld or self.late_pout) and (self.fuse_norm or self.early_prefix):
+            raise ValueError("pre_ld / late_pout are not built with fuse_norm or early_prefix")
         if self.rs_ahead and (self.lazy_ag or self.pf_rs):
             raise ValueError("rs_ahead needs lazy_ag off and pf_rs == 0")
         if self.stash_dma and (
@@ -438,6 +453,10 @@ class MeshAttnResEpilogue:
             tag += "_rsa"
         if self.pipe_rows:
             tag += f"_pipe{self.pipe_rows}"
+        if self.pre_ld:
+            tag += "_pld"
+        if self.late_pout:
+            tag += "_lpo"
         return tag
 
     def spec(self) -> dict:
@@ -470,6 +489,10 @@ class MeshAttnResEpilogue:
             spec.update(rs_ahead=True)
         if self.pipe_rows:
             spec.update(pipe_rows=self.pipe_rows)
+        if self.pre_ld:
+            spec.update(pre_ld=True)
+        if self.late_pout:
+            spec.update(late_pout=True)
         return spec
 
     def bind(self, **kwargs):
@@ -624,6 +647,7 @@ class _BoundMeshAttnRes:
             rocdl.s_waitcnt(vmcnt=0)
             gathered = None
         self._pipe = {}
+        self._pre = None
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
 
@@ -977,6 +1001,20 @@ class _BoundMeshAttnRes:
         gpu.barrier()
         return _block_reduce_read(2 * n_rows, tid=self.tid, block=epi.block, lds=lds)
 
+    def _row_mid_io(self, tile, r, idx, packed):
+        """``late_pout``'s prefix_out store and ``pre_ld``'s load of the next
+        row's prefix_in, once this row's bank loads are issued and scored."""
+        epi = self.epi
+        apr = epi.atoms_per_row
+        if const_expr(epi.late_pout):
+            for a in range_constexpr(apr):
+                self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
+        if const_expr(epi.pre_ld and r + 1 < epi.rows_per_tile):
+            self._pre = [
+                self.io.load(self.prefix_in_buf, tile, (r + 1) * apr + a)
+                for a in range_constexpr(apr)
+            ]
+
     def _agg_row(self, tile, r, gathered):
         epi = self.epi
         apr = epi.atoms_per_row
@@ -990,14 +1028,16 @@ class _BoundMeshAttnRes:
         if const_expr(epi.early_prefix):
             packed = [self.io.load(self.prefix_out_buf, tile, j) for j in idx]
         else:
+            pin = self._pre
+            self._pre = None
+            if const_expr(pin is None):
+                pin = [self.io.load(self.prefix_in_buf, tile, j) for j in idx]
             packed = pack_bf16(
-                residual_add(
-                    [_atom_f16_to_f32(gathered[j]) for j in idx],
-                    [self.io.load(self.prefix_in_buf, tile, j) for j in idx],
-                )
+                residual_add([_atom_f16_to_f32(gathered[j]) for j in idx], pin)
             )
-            for a in range_constexpr(apr):
-                self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
+            if const_expr(not epi.late_pout):
+                for a in range_constexpr(apr):
+                    self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
         if const_expr(epi.write_bank):
             self._bank_store_row(tile, r, epi.nvb, packed)
         pv = [atom_bf16_to_f32(p) for p in packed]
@@ -1013,6 +1053,7 @@ class _BoundMeshAttnRes:
             else self._bank_rows(tile, r)
         )
         if const_expr(pf):
+            self._row_mid_io(tile, r, idx, packed)
             d, s = self._row_dot_sq(pv)
             totals = self._pf_totals(r, d, s)
         else:
@@ -1043,6 +1084,7 @@ class _BoundMeshAttnRes:
                     j: self._bank_row_raw(tile, r + 1, j)
                     for j in range_constexpr(epi.pipe_rows)
                 }
+            self._row_mid_io(tile, r, idx, packed)
             d, s = self._row_dot_sq(pv)
             dots.append(d)
             sqs.append(s)
