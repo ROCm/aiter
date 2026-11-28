@@ -62,10 +62,10 @@ SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
 KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
          "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix", "xpose_chunk",
-         "stash_dma", "rs_ahead", "pipe_rows", "pre_ld", "late_pout", "late_out", "helpers", "pf_stash", "help_bal", "helper_pf", "park_ag", "help_pair", "touch_next", "touch_wait", "sched", "sbias", "mclause")
+         "stash_dma", "rs_ahead", "pipe_rows", "pre_ld", "late_pout", "late_out", "helpers", "pf_stash", "help_bal", "helper_pf", "park_ag", "help_pair", "touch_next", "touch_wait", "sched", "sbias", "mclause", "relax")
 # Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
 EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix", "xpose_chunk",
-             "stash_dma", "rs_ahead", "pipe_rows", "pre_ld", "late_pout", "late_out", "helpers", "pf_stash", "help_bal", "helper_pf", "park_ag", "help_pair", "touch_next", "touch_wait", "sched", "sbias", "mclause")
+             "stash_dma", "rs_ahead", "pipe_rows", "pre_ld", "late_pout", "late_out", "helpers", "pf_stash", "help_bal", "helper_pf", "park_ag", "help_pair", "touch_next", "touch_wait", "sched", "sbias", "mclause", "relax")
 GRIDS_R4 = (128, 160, 192, 224, 256)
 PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
@@ -723,6 +723,42 @@ class Controller:
 def build_space(name="r1"):
     from aiter.utility.tuning_search import Param, SearchSpace
 
+    if name == "r8":
+        # Round 6 re-sweep for M >= 2048 on the LLVM-scheduler lever (iter003):
+        # r6's knobs (grid 256 fixed) plus the scheduler strategy (0 default,
+        # 2 max-memory-clause, 5 iterative-maxocc), up to two prefetched rows.
+        params = (
+            Param.categorical("sched", (0, 2, 5)),
+            Param.ordinal("stash_rows", (0, 6, 7, 8)),
+            Param.boolean("late_pout"),
+            Param.boolean("pre_ld"),
+            Param.ordinal("pf_rs", (0, 1, 2)),
+            Param.ordinal("pf_ag", (0, 1)),
+            Param.boolean("pf_stash"),
+        )
+
+        def ok8(c):
+            return not c["pf_stash"] or (
+                int(c["pf_rs"]) + int(c["pf_ag"]) == 1 and int(c["stash_rows"]) > 0)
+
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r8", is_valid=ok8)
+    if name == "r9":
+        # r7 (helper base, M <= 1792) plus the scheduler strategy.
+        params = (
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("stash_rows", (0, 6, 7, 8)),
+            Param.boolean("late_pout"),
+            Param.categorical("helpers", (0, 1, 3, 7)),
+            Param.categorical("help_bal", (0, 17, 23, 32, 41, 51, 61)),
+            Param.boolean("helper_pf"),
+        )
+
+        def ok9(c):
+            if int(c["helpers"]) and int(c["help_bal"]):
+                return False
+            return not c["helper_pf"] or bool(int(c["helpers"]) or int(c["help_bal"]))
+
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r9", is_valid=ok9)
     if name == "r7":
         # Round 5 re-sweep on the helper base for M <= 1792 (idle CUs): stash
         # depth, late_pout, equal helpers k, balanced helpers 10*G+S, helper_pf.
@@ -952,7 +988,13 @@ def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
     space = build_space(args.space)
-    if args.space == "r7":
+    if args.space == "r8":
+        base_g = space.encode({"sched": 0, "stash_rows": 0, "late_pout": False, "pre_ld": False,
+                               "pf_rs": 0, "pf_ag": 0, "pf_stash": False})
+    elif args.space == "r9":
+        base_g = space.encode({"sched": 0, "stash_rows": 0, "late_pout": False, "helpers": 0,
+                               "help_bal": 0, "helper_pf": False})
+    elif args.space == "r7":
         base_g = space.encode({"stash_rows": 0, "late_pout": False, "helpers": 0, "help_bal": 0,
                                "helper_pf": False})
     elif args.space == "r6":
@@ -1034,7 +1076,7 @@ def main():
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
     ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
-    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b", "r5", "r6", "r7"))
+    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b", "r5", "r6", "r7", "r8", "r9"))
     ap.add_argument("--start", nargs="*", default=[], help="hill start: k=v overrides of the baseline genome")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")

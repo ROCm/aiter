@@ -55,6 +55,8 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
             llvm["amdgpu-schedule-metric-bias"] = int(spec["sbias"])
         if int(spec.get("mclause") or 0):
             llvm["amdgpu-max-memory-clause"] = int(spec["mclause"])
+        if spec.get("relax"):
+            llvm["amdgpu-schedule-relaxed-occupancy"] = True
         if llvm:
             hints["llvm_options"] = llvm
         return CompilationContext.compile_hints(hints)
