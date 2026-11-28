@@ -239,6 +239,8 @@ class MeshAttnResEpilogue:
         helper_pf: bool = False,
         park_ag: bool = False,
         help_pair: int = 0,
+        touch_next: bool = False,
+        touch_wait: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -265,8 +267,15 @@ class MeshAttnResEpilogue:
                 f"bank_nb={self.bank_nb} is too small for nvb={nvb}"
                 f"{' with the snapshot on' if self.write_bank else ''}"
             )
+        # ``wide_rows`` (SILOTIGER-1278 round 4c): the epilogue runs once the
+        # all-gather has handed the workgroup the whole tile, so -- as for
+        # ``MeshRMSNormEpilogue`` -- a row may span several ranks' chunks. That
+        # admits block 448 / atoms_per_row 2 at TP8 hidden 7168 (one occupancy
+        # step up: 256 VGPRs instead of block 896's 128). The default pick is
+        # still the narrowest row (block 896, apr 1), so the default build does
+        # not change.
         self.block, self.atoms_per_row = quick_reduce_row_block_at(
-            self.h_pad, world_size, block
+            self.h_pad, world_size, block, wide_rows=True
         )
         self.padded = self.h_pad != hidden
         self.reread = (
@@ -493,6 +502,26 @@ class MeshAttnResEpilogue:
                 "stash_dma needs stash_rows == nvb, a native one-atom row and no "
                 "pf_*/fuse_norm/early_prefix"
             )
+        # L2 warm-up touches (round 4c, default off). A tile's bank rows for
+        # one token are ``nvb`` contiguous rows of ``hidden`` bf16 -- at TP8
+        # hidden 7168 nvb 8 that is 896 lines of 128 B, one per thread of the
+        # 896-thread block. A touch is a one-dword load of this thread's line
+        # whose value only feeds a sink, so the line is in L2 / MALL when the
+        # row's real loads (and their 2-3 serial batches) come. ``touch_next``
+        # touches row r+1 at the start of row r; ``touch_wait`` = T touches
+        # rows 0..T-1 of the tile while the WG waits on its reduce-scatter
+        # flags. The sink is xor-folded and written once per tile to a
+        # dedicated LDS word nobody reads. Bits of the output do not move.
+        self.touch_next = bool(touch_next)
+        self.touch_wait = int(touch_wait)
+        if not 0 <= self.touch_wait <= self.rows_per_tile:
+            raise ValueError(f"touch_wait must be in [0, {self.rows_per_tile}]")
+        self.touch_slot = 0
+        if self.touch_next or self.touch_wait:
+            if self.padded or self.fuse_norm or self.n_waves < 2:
+                raise ValueError("touch_* is built for the native multi-wave per-row path")
+            self.touch_slot = -(-self.partial_floats // 4) * 4
+            self.partial_floats = self.touch_slot + 4
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -546,6 +575,10 @@ class MeshAttnResEpilogue:
             tag += f"_hp{self.help_pair}"
         if self.helpers:
             tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
+        if self.touch_next:
+            tag += "_tn"
+        if self.touch_wait:
+            tag += f"_tw{self.touch_wait}"
         return tag
 
     def spec(self) -> dict:
@@ -596,6 +629,10 @@ class MeshAttnResEpilogue:
             spec.update(help_pair=self.help_pair)
         if self.helpers:
             spec.update(helpers=self.helpers)
+        if self.touch_next:
+            spec.update(touch_next=True)
+        if self.touch_wait:
+            spec.update(touch_wait=self.touch_wait)
         return spec
 
     def bind(self, **kwargs):
@@ -747,9 +784,34 @@ class _BoundMeshAttnRes:
         epi = self.epi
         if const_expr(epi.stash_dma and phase == 1):
             self._dma_row(tile, 0)
+        if const_expr(epi.touch_wait and phase == 0):
+            for r in range_constexpr(epi.touch_wait):
+                self._touch(tile, r)
         lo, hi = (0, epi.pf_rs) if phase == 0 else (epi.pf_rs, epi.n_pf)
         for r in range_constexpr(lo, hi):
             self._pf_score(tile, r)
+
+    def _touch(self, tile, r):
+        """``touch_*``: one-dword load of this thread's 128 B line of row *r*'s
+        ``nvb`` bank rows, folded into the sink (see ``touch_next``)."""
+        epi = self.epi
+        off = self._bank_row_i32(tile, r, 0) + self.tid * fx.Int32(32)
+        lim = fx.Int32(epi.nvb * epi.row_stride_i32)
+        # threads past the nvb rows' lines (none at 896 x 128 B = 8 x 14 KB)
+        # touch their row's first line again
+        off = (self.tid * fx.Int32(32) < lim).select(off, self._bank_row_i32(tile, r, 0))
+        v = _buffer_load(self.bank_buf, off, 1, fx.Int32)[0]
+        if const_expr(getattr(self, "_sink", None) is None):
+            self._sink = v
+        else:
+            self._sink = self._sink ^ v
+
+    def _touch_flush(self):
+        """Write the sink to the dedicated LDS word (keeps the touches)."""
+        if const_expr(getattr(self, "_sink", None) is not None):
+            sink = fx.Vector.from_elements([self._sink], fx.Int32).bitcast(fx.Float32)[0]
+            _LdsWindow(self.lds, fx.Int32(self.epi.touch_slot))[fx.Int32(0)] = sink
+            self._sink = None
 
     def prefetch_rows(self, tile, rows):
         """``helper_pf``: score *rows*' bank rows into their windows."""
@@ -779,9 +841,13 @@ class _BoundMeshAttnRes:
             # each row's reload must see its store
             rocdl.s_waitcnt(vmcnt=0)
             gathered = _ParkedAtoms(self.io, self.out_buf, tile)
-        for r in order:
+        for i, r in enumerate(order):
+            if const_expr(self.epi.touch_next and i + 1 < len(order)):
+                self._touch(tile, order[i + 1])
             self._agg_row(tile, r, gathered)
         self._flush_out(tile)
+        if const_expr(self.epi.touch_next or self.epi.touch_wait):
+            self._touch_flush()
 
     def _prefix_pass(self, tile, gathered):
         """``early_prefix``: prefix_out = bf16(prefix_in + bf16(all-reduce)) for
