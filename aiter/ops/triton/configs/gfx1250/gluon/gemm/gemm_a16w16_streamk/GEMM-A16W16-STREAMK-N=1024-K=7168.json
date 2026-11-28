@@ -7,7 +7,7 @@
         "NUM_BUFFERS": 4,
         "CTAS_M": 1,
         "CTAS_N": 1,
-        "GROUP_SIZE_M": 1,
+        "GROUP_SIZE_M": 2,
         "num_warps": 4,
         "waves_per_eu": 1
     },
