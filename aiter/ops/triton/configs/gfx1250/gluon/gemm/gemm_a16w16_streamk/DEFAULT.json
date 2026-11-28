@@ -28,7 +28,7 @@
         "NUM_BUFFERS": 3,
         "CTAS_M": 2,
         "CTAS_N": 2,
-        "GROUP_SIZE_M": 2,
+        "GROUP_SIZE_M": 4,
         "num_warps": 4,
         "waves_per_eu": 1
     },
