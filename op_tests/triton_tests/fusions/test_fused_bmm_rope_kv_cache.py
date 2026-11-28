@@ -12,6 +12,8 @@ from aiter.ops.triton.gemm.batched.batched_gemm_a16wfp4 import (
     batched_gemm_a16wfp4,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from op_tests.test_rope import RotateStyle
 from op_tests.triton_tests.gemm.batched.test_batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (
     generate_batched_gemm_a16w8_inputs,
@@ -83,10 +85,8 @@ def test_fused_fp4_bmm_rope_cat_and_cache_mla(
     )
 
     if cache_dtype == torch.uint8:
-        if arch_info.get_arch() in ["gfx950"]:
-            cache_dtype_actual = torch.float8_e4m3fn
-        else:
-            cache_dtype_actual = torch.float8_e4m3fnuz
+        # the arch's e4m3 type (fn on gfx950 and the RDNA archs, fnuz on gfx942), as the wrapper accepts it
+        cache_dtype_actual = get_fp8_e4m3_dtype()
 
     kv_cache = torch.zeros(
         (num_kv_cahce_tokens, KH, D_lora + D), dtype=cache_dtype, device="cuda"
@@ -226,8 +226,16 @@ def test_fused_fp8_bmm_rope_cat_and_cache_mla(
     cache_dtype: bool,
     dtype: torch.dtype,
 ):
-    if not arch_info.is_fp8_avail():
+    if not arch_info.is_any_fp8_avail():
         pytest.skip("MXFP8 is not available on this device")
+    if arch_info.is_sw_emulated_fp8_avail() and (
+        load_config_json(
+            f"{resolve_config_dir('gemm', 'FUSED-FP8-BMM-ROPE-CAT-AND-CACHE-MLA')}/DEFAULT.json",
+            required=False,
+        )
+        is None
+    ):
+        pytest.skip("No FUSED-FP8-BMM-ROPE-CAT-AND-CACHE-MLA config for this software-emulated fp8 arch")
 
     QH = QH_per_KH * KH
     torch.manual_seed(0)
@@ -269,10 +277,8 @@ def test_fused_fp8_bmm_rope_cat_and_cache_mla(
     )
 
     if cache_dtype == torch.uint8:
-        if arch_info.get_arch() in ["gfx950"]:
-            cache_dtype_actual = torch.float8_e4m3fn
-        else:
-            cache_dtype_actual = torch.float8_e4m3fnuz
+        # the arch's e4m3 type (fn on gfx950 and the RDNA archs, fnuz on gfx942), as the wrapper accepts it
+        cache_dtype_actual = get_fp8_e4m3_dtype()
 
     kv_cache = torch.zeros(
         (num_kv_cahce_tokens, KH, D_q_nope + D), dtype=cache_dtype, device="cuda"
