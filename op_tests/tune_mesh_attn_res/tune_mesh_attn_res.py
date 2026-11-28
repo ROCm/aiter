@@ -266,7 +266,18 @@ class Worker:
             return {"ok": False, "detail": f"launch {type(e).__name__}: {e}"[:400]}
         self.engines[key] = (fac, cfg)
         self._touch(key)
-        return {"ok": True, "seconds": round(time.time() - t0, 2), "resources": self._isa_resources(t0 - 1.0)}
+        res = self._isa_resources(t0 - 1.0)
+        if self.rank == 0 and self.isa_dir:
+            # keep rank 0's ISA of every config (the dump file is overwritten
+            # by the next compile), for knob-off identity diffs
+            keep = os.path.join(self.isa_dir, "by_key")
+            os.makedirs(keep, exist_ok=True)
+            for path in glob.glob(os.path.join(self.isa_dir, "*", "*final_isa.s")):
+                if os.path.getmtime(path) >= t0 - 1.0:
+                    name = hashlib.sha1(key.encode()).hexdigest()[:12]
+                    with open(path) as src, open(os.path.join(keep, name + ".s"), "w") as dst:
+                        dst.write(f"; key {key}\n" + src.read())
+        return {"ok": True, "seconds": round(time.time() - t0, 2), "resources": res}
 
     def _touch(self, key):
         if key in self.lru:
