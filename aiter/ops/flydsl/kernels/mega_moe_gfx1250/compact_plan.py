@@ -983,6 +983,23 @@ def compile_tdm_compact_plan(
                         )
                     _lds_barrier()
                 if warp < npes:
+                    if const_expr(use_tag):
+                        # Re-seal the whole row from the issuing wave before its
+                        # TDM reads it. Observed on gfx1250: after the tag pass,
+                        # its s_wait_dscnt and the barrier, a peer still got the
+                        # row's first 32-dword chunk untagged (raw counts) while
+                        # the other chunks arrived tagged; it spun on that chunk
+                        # forever and its S1F never started. Which ordering rule
+                        # between these LDS stores and the TDM read is missing
+                        # is not known. Every issuing wave stores the same
+                        # values, and nothing writes lds_hist again before the
+                        # TDM wait after the matrix read.
+                        for s in range(lane_i, row_dwords, WAVE):
+                            seal = lds_hist + fx.Int64(s) * fx.Int64(4)
+                            comm_ops.store_i32_lds(
+                                seal, comm_ops.load_i32_lds(seal) | tag
+                            )
+                        fx.rocdl.s_wait_dscnt(0)
                     peer_hist = lsa(warp, hist_off) + fx.Int64(rank * row_dwords * 4)
                     TDM.tdm_store(
                         TDM.tdm_group0(
