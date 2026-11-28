@@ -61,9 +61,9 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
 KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
-         "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm")
+         "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix")
 # Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
-EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm")
+EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix")
 GRIDS_R4 = (128, 160, 192, 224, 256)
 PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
