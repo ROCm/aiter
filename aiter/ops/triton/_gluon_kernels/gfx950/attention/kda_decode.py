@@ -198,10 +198,12 @@ def fused_recurrent_kda_packed_decode_kernel(
     )
     gl.static_assert((not USE_CONV) or W == 4, "USE_CONV needs W == 4")
     gl.static_assert(
-        not (
-            CACHE_STATE_UPDATES or USE_TDM_STORE or USE_TDM_LOAD or USE_TDM_FUSED_LOAD
-        ),
+        not (USE_TDM_STORE or USE_TDM_LOAD or USE_TDM_FUSED_LOAD),
         "not supported on gfx950",
+    )
+    gl.static_assert(
+        (not CACHE_STATE_UPDATES) or (IS_SPEC_DECODING and RESIDENT_STATE),
+        "gfx950 cache_state_updates runs the paged, in-place spec path",
     )
     gl.static_assert(
         (not IS_SPEC_DECODING)
@@ -306,7 +308,12 @@ def fused_recurrent_kda_packed_decode_kernel(
             seed = gl.maximum(gl.load(num_accepted_ptr + i_n).to(gl.int32) - 1, 0)
         else:
             seed = 0
-        slot = gl.load(state_indices_ptr + i_n * stride_indices_seq + seed).to(gl.int32)
+        if CACHE_STATE_UPDATES:
+            slot = gl.load(state_indices_ptr + i_n * stride_indices_seq).to(gl.int32)
+        else:
+            slot = gl.load(state_indices_ptr + i_n * stride_indices_seq + seed).to(
+                gl.int32
+            )
     else:
         seed = 0
         slot = i_n
@@ -345,6 +352,24 @@ def fused_recurrent_kda_packed_decode_kernel(
                 )
             else:
                 st = st + (gl.zeros([RC, K], gl.float32, CHUNK),)
+        if CACHE_STATE_UPDATES:
+            off_k = gl.arange(0, K, layout=K_LAYOUT)
+            for j in range(1, seed + 1):
+                rslot = gl.load(state_indices_ptr + i_n * stride_indices_seq + j)
+                r_p = (
+                    state_ptr
+                    + (rslot * stride_state_slot_rows + i_hv * V).to(gl.int64) * K
+                )
+                a_r = gl.amd.cdna4.buffer_load(r_p, off_k).to(gl.float32)
+                k_r = gl.amd.cdna4.buffer_load(r_p + K, off_k).to(gl.float32)
+                rep_st = ()
+                for i in gl.static_range(NC):
+                    e_r = gl.amd.cdna4.buffer_load(r_p + 2 * K + i, rows).to(gl.float32)
+                    rep_st = rep_st + (
+                        gl.fma(e_r[:, None], k_r[None, :], st[i] * a_r[None, :]),
+                    )
+                st = rep_st
+            gl.barrier()  # every warp has read its records before any record is rewritten
         if USE_CONV:
             h0, h1, h2, w0, w1, w2, w3 = _conv_load(
                 hb, conv_weight_ptr, ho + seed * stride_cs_pos, wo, m, stride_cs_pos, LP
@@ -517,17 +542,34 @@ def fused_recurrent_kda_packed_decode_kernel(
             o = sq + err * qk  # output: (S + err (x) k)^T q
             S = S + err[:, None] * kv[None, :]  # write:  S += err (x) k
 
-            gl.amd.cdna4.buffer_store(
-                S.to(s_dst.dtype.element_ty),
-                s_dst + i * K,
-                off_s,
-                mask=s_keep,
-                cache=".wt",
-            )
+            if CACHE_STATE_UPDATES:
+                if t == 0:
+                    gl.amd.cdna4.buffer_store(
+                        S.to(s_dst.dtype.element_ty),
+                        s_dst + i * K,
+                        off_s,
+                        mask=s_keep,
+                        cache=".wt",
+                    )
+                elif slot > 0:
+                    gl.amd.cdna4.buffer_store(err, s_dst + 2 * K + i, rows)
+            else:
+                gl.amd.cdna4.buffer_store(
+                    S.to(s_dst.dtype.element_ty),
+                    s_dst + i * K,
+                    off_s,
+                    mask=s_keep,
+                    cache=".wt",
+                )
             if RESIDENT_STATE:
                 upd = upd + (S,)
             obuf.slice(i * RC, RC).store(o)
             ss += o * o
+        if CACHE_STATE_UPDATES:  # noqa: SIM102  (constexpr gate, runtime test)
+            if t > 0 and slot > 0:
+                off_kr = gl.arange(0, K, layout=K_LAYOUT)
+                gl.amd.cdna4.buffer_store(a, s_dst, off_kr)
+                gl.amd.cdna4.buffer_store(kv, s_dst + K, off_kr)
         if RESIDENT_STATE:
             st = upd
         if USE_RMS_GATE:

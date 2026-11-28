@@ -583,7 +583,6 @@ def _cached_vs_snapshot(B, T, H, HV, D, accepted_rounds, **kw):
     ), "kernel wrote outside its slots"
 
 
-@gfx1250_only
 @pytest.mark.parametrize("T", [1, 4, 8])
 @pytest.mark.parametrize("pattern", ["one", "all", "perseq"])
 def test_cache_state_updates_matches_snapshots(T, pattern):
@@ -597,7 +596,6 @@ def test_cache_state_updates_matches_snapshots(T, pattern):
     _cached_vs_snapshot(B, T, 4, 4, 128, [acc])
 
 
-@gfx1250_only
 def test_cache_state_updates_multi_round():
     """Four chained verifier rounds must never drift from snapshot mode."""
     B, T = 3, 6

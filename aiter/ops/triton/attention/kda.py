@@ -349,6 +349,9 @@ def fused_recurrent_kda(
         use_tdm_load = use_tdm_store = False
     if cache_state_updates:
         assert is_paged, "cache_state_updates requires ssm_state_indices"
+        assert _ARCH != "gfx950" or (
+            initial_state.dtype == torch.float32 and num_accepted_tokens is not None
+        ), "gfx950 cache_state_updates: fp32 state, speculative decoding only"
         assert inplace_final_state, "cache_state_updates requires inplace_final_state"
         assert not use_tdm_store, "cache_state_updates is incompatible with tdm_store"
     if pad_slot_guard:
