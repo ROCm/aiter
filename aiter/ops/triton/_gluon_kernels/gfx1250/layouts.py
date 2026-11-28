@@ -110,7 +110,13 @@ def wmma_layout(shape_per_cta, ctas_per_cga, num_warps):
 
 @constexpr_function
 def operand_bundle_cga(
-    wmma, op_idx, shape_per_cta, ctas_per_cga, transpose_b=False, transpose_a=False
+    wmma,
+    op_idx,
+    shape_per_cta,
+    ctas_per_cga,
+    transpose_b=False,
+    transpose_a=False,
+    transposed_a_pad=16,
 ):
     """Derive (dot_operand, padded_shared) for one WMMA operand.
 
@@ -131,8 +137,10 @@ def operand_bundle_cga(
     # with_identity_for needs the CGA-wide shape, but the interval needs the per-CTA extent.
     if op_idx == 0 and transpose_a:  # A transposed: [BK, BM], M innermost
         shape_cga = [shape_per_cta[0], shape_per_cta[1] * ctas_per_cga[0]]
-        # Pad once per LDS line, not once per per-CTA M row. A 32-wide row padded by 16
-        # every row costs 50% of the tile; one pad of 8 per 128 elements costs 6%.
+        # Pad once per LDS line, not once per per-CTA M row: a 32-wide row padded every row
+        # costs half of the tile again. The pad is 16 elements. The transposed LDS reads of
+        # A conflict with a pad of 8, which measured 3 to 16% slower. The caller passes 8
+        # only when 16 does not fit LDS at the ring depth of the config.
         interval = min(max(shape_per_cta[1], LDS_LINE_ELEMS), TDM_PAD_INTERVAL_MAX)
         # A's cga_layout splits M, which is dim 0 in [BM, BK]. Transposing moves M to dim 1,
         # so the rows must be swapped too. Passing it unswapped splits K across the cluster
@@ -140,7 +148,7 @@ def operand_bundle_cga(
         # transfers".
         cga_t = tuple((row[1], row[0]) for row in cga_op)
         shared = gl.PaddedSharedLayout.with_identity_for(
-            [[interval, 8]], shape_cga, [1, 0], cga_t
+            [[interval, transposed_a_pad]], shape_cga, [1, 0], cga_t
         )
     elif op_idx == 0:  # A: [BM, BK], K innermost
         shape_cga = [shape_per_cta[0] * ctas_per_cga[0], shape_per_cta[1]]
