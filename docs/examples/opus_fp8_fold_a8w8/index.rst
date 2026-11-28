@@ -1,5 +1,5 @@
 Folded-fp8 GEMM on gfx1201
-==========================
+--------------------------
 
 ``aiter.ops.opus.opus_fp8_fold_a8w8_gfx1201`` is an A8W8 GEMM for fp8 inputs whose per-128K block
 scale is already baked into the bytes. The kernel never reads a scale tensor: it is a plain
@@ -13,7 +13,7 @@ blockwise GEMM reaches on this chip, and they remain the only gfx1201 block-scal
 tree, so the comparison below is same chip, same shapes, same precision contract.
 
 Usage
------
+~~~~~
 
 .. code-block:: python
 
@@ -32,7 +32,7 @@ cannot tell a row-major weight from a pre-swizzled one, so pairing a weight with
 layout's ``cfg_id`` reads the wrong bytes without raising anything.
 
 What "folded" means
--------------------
+~~~~~~~~~~~~~~~~~~~
 
 A block-scale GEMM computes
 
@@ -68,7 +68,7 @@ The block-scale product is itself 3.7e-02 from fp32, so the two error sources ar
 add in quadrature. The tuned tables carry ``errRatio = 3.8e-02``.
 
 Cost of folding
----------------
+~~~~~~~~~~~~~~~
 
 Fold plus GEMM together, 7168x5120 weight, microseconds:
 
@@ -97,7 +97,7 @@ already touches, while ``prepare_activation`` reads the quantised fp8 back, upca
 writes it again.
 
 Weight layout
--------------
+~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -117,7 +117,7 @@ Weight layout
 makes the choice and the measured crossover on 7168x5120 is at M=128.
 
 Where it stands
----------------
+~~~~~~~~~~~~~~~
 
 Measured on the 253 gfx1201 shapes that also have a reference row in those PR tables, cold weight,
 median of 11 rounds:
@@ -143,14 +143,14 @@ choice moves them more than a few percent, and they are listed in the untuned ta
 claimed.
 
 Scope
------
+~~~~~
 
 This is a separate entry point and is not wired into ``gemm_a8w8_blockscale``'s libtype dispatch.
 That operator takes real scales and computes a different function (in-kernel block scaling); it is
 unchanged.
 
 Files
------
+~~~~~
 
 * ``docs/examples/opus_fp8_fold_a8w8/example_fp8_fold_a8w8.py`` - runnable end-to-end demo
 * ``docs/examples/opus_fp8_fold_a8w8/README.md`` - the same material in markdown, for GitHub browsing

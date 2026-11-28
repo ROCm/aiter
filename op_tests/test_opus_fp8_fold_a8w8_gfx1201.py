@@ -107,6 +107,15 @@ def main():
             )
             torch.cuda.synchronize()
             err = ((y.float() - ref).pow(2).mean().sqrt() / rms).item()
+            # Assert rather than only record, so a regression fails the test loudly even when the
+            # caller ignores the exit code.  The threshold is 20x the ~1e-03 that bf16 output
+            # rounding alone produces, so it catches wrong results but not run-to-run noise.
+            assert y.shape == (m, n), f"{m}x{n}x{k}: output shape {tuple(y.shape)}"
+            assert torch.isfinite(y.float()).all(), f"{m}x{n}x{k}: non-finite output"
+            assert err <= args.tol, (
+                f"{m}x{n}x{k} cfg={-5 if use_wpack else -1} wpack={use_wpack}: "
+                f"relative RMS {err:.3e} exceeds tolerance {args.tol:.3e}"
+            )
             ok = err <= args.tol
             failures += 0 if ok else 1
             line = f"{f'{m}x{n}x{k}':>18} {-5 if use_wpack else -1:>4} {err:18.2e}"
