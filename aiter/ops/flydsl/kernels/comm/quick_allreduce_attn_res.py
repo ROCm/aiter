@@ -245,6 +245,7 @@ class MeshAttnResEpilogue:
         sbias: int = -1,
         mclause: int = 0,
         relax: bool = False,
+        lopt: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -532,6 +533,8 @@ class MeshAttnResEpilogue:
         self.mclause = int(mclause)
         # ``relax``: amdgpu-schedule-relaxed-occupancy (same scoping).
         self.relax = bool(relax)
+        # ``lopt``: bitmask of more scheduler cl::opts (facade ``_LOPT``).
+        self.lopt = int(lopt)
         if not 0 <= self.sched <= 5:
             raise ValueError("sched must be in [0, 5]")
         self.touch_slot = 0
@@ -605,6 +608,8 @@ class MeshAttnResEpilogue:
             tag += f"_mc{self.mclause}"
         if self.relax:
             tag += "_rx"
+        if self.lopt:
+            tag += f"_lo{self.lopt}"
         return tag
 
     def spec(self) -> dict:
@@ -667,6 +672,8 @@ class MeshAttnResEpilogue:
             spec.update(mclause=self.mclause)
         if self.relax:
             spec.update(relax=True)
+        if self.lopt:
+            spec.update(lopt=self.lopt)
         return spec
 
     def bind(self, **kwargs):

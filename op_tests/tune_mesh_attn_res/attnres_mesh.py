@@ -41,6 +41,15 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
     _SCHED = {1: "max-ilp", 2: "max-memory-clause", 3: "iterative-ilp",
               4: "iterative-minreg", 5: "iterative-maxocc"}
 
+    # ``lopt`` bit -> (cl::opt, value)
+    _LOPT = {1: ("amdgpu-use-amdgpu-trackers", True),
+             2: ("amdgpu-disable-unclustered-high-rp-reschedule", True),
+             4: ("amdgpu-disable-clustered-low-occupancy-reschedule", True),
+             8: ("misched-cluster", False),
+             16: ("misched-regpressure", False),
+             32: ("misched-postra", True),
+             64: ("enable-misched", False)}
+
     @staticmethod
     def _compile_hints(spec):
         # The base class's waves-per-EU floor, plus the epilogue's LLVM
@@ -55,6 +64,9 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
             llvm["amdgpu-schedule-metric-bias"] = int(spec["sbias"])
         if int(spec.get("mclause") or 0):
             llvm["amdgpu-max-memory-clause"] = int(spec["mclause"])
+        for bit, (opt, val) in FlyQuickAllReduceAttnRes._LOPT.items():
+            if int(spec.get("lopt") or 0) & bit:
+                llvm[opt] = val
         if spec.get("relax"):
             llvm["amdgpu-schedule-relaxed-occupancy"] = True
         if llvm:
