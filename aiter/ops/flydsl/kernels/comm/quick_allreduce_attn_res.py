@@ -221,6 +221,7 @@ class MeshAttnResEpilogue:
         reread: bool | None = None,
         pf_rs: int = 0,
         pf_ag: int = 0,
+        stash_rows: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -296,6 +297,26 @@ class MeshAttnResEpilogue:
         self.pf_base = self.partial_floats
         if self.n_pf:
             self.partial_floats += self.n_pf * self.n_score_sums * self.n_waves
+        # LDS bank stash (round 4, default 0 = off): the score pass writes bank
+        # rows j < stash_rows of the row it scores, as raw bf16 (16 B per thread
+        # per atom), into LDS, and the mix reads them back from there instead of
+        # from HBM -- ``reread``'s second bank pass without its HBM bytes, and
+        # without ``hold``'s VGPRs. Each thread reads only its own slots, so no
+        # barrier is involved; same values, same arithmetic, same bits. Rows the
+        # gaps prefetched (``pf_*``) still re-read: their score pass ran before
+        # the slots were free.
+        self.stash_rows = int(stash_rows)
+        if not 0 <= self.stash_rows <= nvb:
+            raise ValueError(f"stash_rows must be in [0, {nvb}], got {stash_rows}")
+        self.stash_base = 0
+        if self.stash_rows:
+            if self.n_waves < 2:
+                raise ValueError("the LDS bank stash is built for multi-wave blocks")
+            # 16 B aligned: the partials array is, and each slot is 4 words.
+            self.stash_base = -(-self.partial_floats // 4) * 4
+            self.partial_floats = self.stash_base + (
+                self.stash_rows * self.atoms_per_row * self.block * ATOM_I32
+            )
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -315,6 +336,8 @@ class MeshAttnResEpilogue:
             tag += "_rr"
         if self.n_pf:
             tag += f"_pf{self.pf_rs}x{self.pf_ag}"
+        if self.stash_rows:
+            tag += f"_st{self.stash_rows}"
         return tag
 
     def spec(self) -> dict:
@@ -335,6 +358,8 @@ class MeshAttnResEpilogue:
         }
         if self.n_pf:
             spec.update(pf_rs=self.pf_rs, pf_ag=self.pf_ag)
+        if self.stash_rows:
+            spec.update(stash_rows=self.stash_rows)
         return spec
 
     def bind(self, **kwargs):
@@ -532,6 +557,54 @@ class _BoundMeshAttnRes:
             for a in range_constexpr(self.epi.atoms_per_row)
         ]
 
+    def _bank_row_raw(self, tile, r, j):
+        """``_bank_row`` before the widening: one raw 16 B bf16 atom per
+        column this thread owns."""
+        if const_expr(self.epi.padded):
+            buf = self._bank_buf(tile, r, j)
+            return [
+                _buffer_load(buf, self.col_i32[a], ATOM_I32, fx.Int32)
+                for a in range_constexpr(self.epi.atoms_per_row)
+            ]
+        return [
+            _buffer_load(
+                self.bank_buf,
+                self._bank_row_i32(tile, r, j) + self.col_i32[a],
+                ATOM_I32,
+                fx.Int32,
+            )
+            for a in range_constexpr(self.epi.atoms_per_row)
+        ]
+
+    def _stash_off(self, j, a):
+        """f32 index of this thread's LDS stash slot for bank row *j*, atom *a*."""
+        epi = self.epi
+        slot = fx.Int32((j * epi.atoms_per_row + a) * epi.block) + self.tid
+        return fx.Int32(epi.stash_base) + slot * fx.Int32(ATOM_I32)
+
+    def _bank_row_stashed(self, tile, r, j):
+        """Bank row *j* of row *r* from HBM, widened, with its raw bits parked
+        in this thread's stash slot for the mix (``stash_rows``)."""
+        raws = self._bank_row_raw(tile, r, j)
+        for a in range_constexpr(self.epi.atoms_per_row):
+            bits = fx.Vector(raws[a]).bitcast(fx.Float32)
+            off = self._stash_off(j, a)
+            for e in range_constexpr(ATOM_I32):
+                self.lds[off + fx.Int32(e)] = bits[e]
+        return [atom_bf16_to_f32(x) for x in raws]
+
+    def _stash_row(self, j):
+        """Bank row *j* back out of the stash, widened: the mix's read."""
+        out = []
+        for a in range_constexpr(self.epi.atoms_per_row):
+            off = self._stash_off(j, a)
+            bits = fx.Vector.from_elements(
+                [fx.Float32(self.lds[off + fx.Int32(e)]) for e in range_constexpr(ATOM_I32)],
+                fx.Float32,
+            )
+            out.append(bits.bitcast(fx.BFloat16).to(fx.Float32))
+        return out
+
     def _bank_store_row(self, tile, r, j, packed):
         """Write *packed* into bank row *j* of row *r* of *tile*."""
         if const_expr(self.epi.padded):
@@ -639,7 +712,11 @@ class _BoundMeshAttnRes:
         # ``reread`` is the ablation of exactly that: score each bank row from a
         # load that dies immediately, then read the bank a second time for the
         # mix. It halves the live f32 and doubles the bank's HBM traffic.
-        rows = None if const_expr(epi.reread or pf) else self._bank_rows(tile, r)
+        rows = (
+            None
+            if const_expr(epi.reread or pf or epi.stash_rows)
+            else self._bank_rows(tile, r)
+        )
         if const_expr(pf):
             d, s = self._row_dot_sq(pv)
             totals = self._pf_totals(r, d, s)
@@ -648,7 +725,10 @@ class _BoundMeshAttnRes:
             for j in range_constexpr(epi.nvb):
                 # Emitted inside the loop when re-reading, so each row's load is
                 # adjacent to its only two uses instead of spanning all nvb rows.
-                row = self._bank_row(tile, r, j) if rows is None else rows[j]
+                if const_expr(rows is None and j < epi.stash_rows):
+                    row = self._bank_row_stashed(tile, r, j)
+                else:
+                    row = self._bank_row(tile, r, j) if rows is None else rows[j]
                 d, s = self._row_dot_sq(row)
                 dots.append(d)
                 sqs.append(s)
@@ -682,7 +762,10 @@ class _BoundMeshAttnRes:
         # so only the running accumulator and one row are live.
         accs = [None] * apr
         for k in range_constexpr(epi.nvb):
-            row = self._bank_row(tile, r, k) if rows is None else rows[k]
+            if const_expr(rows is None and not pf and k < epi.stash_rows):
+                row = self._stash_row(k)
+            else:
+                row = self._bank_row(tile, r, k) if rows is None else rows[k]
             wk = weights[k] * inv
             for a in range_constexpr(apr):
                 with fx.fastmath("contract"):

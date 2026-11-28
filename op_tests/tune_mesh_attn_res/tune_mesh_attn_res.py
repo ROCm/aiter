@@ -61,9 +61,9 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
 KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
-         "pf_rs", "pf_ag")
+         "pf_rs", "pf_ag", "stash_rows")
 # Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
-EPI_KNOBS = ("pf_rs", "pf_ag")
+EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows")
 GRIDS_R4 = (128, 160, 192, 224, 256)
 PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
@@ -731,9 +731,19 @@ def build_space(name="r1"):
             Param.boolean("reread"),
             Param.ordinal("pf_rs", PF_ROWS),
             Param.ordinal("pf_ag", PF_ROWS),
+            Param.ordinal("stash_rows", PF_ROWS),
         )
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r4",
-                           is_valid=lambda c: int(c["pf_rs"]) + int(c["pf_ag"]) <= 8)
+
+        def ok(c):
+            if int(c["pf_rs"]) + int(c["pf_ag"]) > 8:
+                return False
+            # the stash re-reads whatever it does not stash: reread off is the
+            # same build; block 1024 (padded) over 160 KB LDS at stash > 6
+            if int(c["stash_rows"]) and not c["reread"]:
+                return False
+            return not (int(c["block"]) == 1024 and int(c["stash_rows"]) > 6)
+
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r4", is_valid=ok)
     params = (
         Param.categorical("super_tile", (1, 8)),
         Param.ordinal("grid_cap", GRIDS),
@@ -891,7 +901,8 @@ def tune_round(ctl, args, log):
 
     space = build_space(args.space)
     if args.space == "r4":
-        base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")} | {"pf_rs": 0, "pf_ag": 0})
+        base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")}
+                              | {"pf_rs": 0, "pf_ag": 0, "stash_rows": 0})
     else:
         base_g = space.encode(dict(BASELINE, batch_publishes=False))
         assert space.decode(base_g)["super_tile"] == 1
