@@ -74,7 +74,11 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
                     self.assertEqual(_matched("attn_3d", params), key)
                     self.assertEqual(_matched("kv_split", params), key)
                     attn = self._attn(params)
-                    self.assertEqual((attn["num_stages"], attn["waves_per_eu"]), (3, 2))
+                    # fp8 KV runs 4 stages, bf16 KV 3
+                    stages = 4 if kv_dtype == FP8 else 3
+                    self.assertEqual(
+                        (attn["num_stages"], attn["waves_per_eu"]), (stages, 2)
+                    )
                     self.assertEqual(self._split(params)["NUM_SEGMENTS"], 16)
 
     def test_fp16_decode_shares_the_bf16_entry(self):
