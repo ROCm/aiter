@@ -233,6 +233,7 @@ class MeshAttnResEpilogue:
         pre_ld: bool = False,
         late_pout: bool = False,
         late_out: bool = False,
+        helpers: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -412,6 +413,19 @@ class MeshAttnResEpilogue:
         # r+1's prefix_in load, so that load's wait no longer covers the
         # store's ack. 4 VGPRs carried; the tile's last row stores at the end.
         self.late_out = bool(late_out)
+        # Helper workgroups (round 4b lever 2, default off): when the host
+        # launches two blocks per tile (M <= 1024 at grid 256: 128 tiles, 128
+        # idle CUs), the mesh pairs each main WG with a helper WG that takes
+        # half the tile's rows (see ``make_quick_allreduce_mesh_kernel``).
+        # Rows are independent, so the bits do not move. Only the plain
+        # per-row path: no pf/pipe/pre_ld state crossing rows, no lazy_ag,
+        # stash_dma, fuse_norm, early_prefix or rs_ahead.
+        self.helpers = bool(helpers)
+        if self.helpers and (
+            self.n_pf or self.pipe_rows or self.pre_ld or self.lazy_ag
+            or self.stash_dma or self.fuse_norm or self.early_prefix or self.rs_ahead
+        ):
+            raise ValueError("helpers is built for the plain per-row epilogue only")
         if self.late_out and (self.fuse_norm or self.early_prefix):
             raise ValueError("late_out is not built with fuse_norm or early_prefix")
         if (self.pre_ld or self.late_pout) and (self.fuse_norm or self.early_prefix):
@@ -467,6 +481,8 @@ class MeshAttnResEpilogue:
             tag += "_lpo"
         if self.late_out:
             tag += "_lou"
+        if self.helpers:
+            tag += "_hlp"
         return tag
 
     def spec(self) -> dict:
@@ -505,6 +521,8 @@ class MeshAttnResEpilogue:
             spec.update(late_pout=True)
         if self.late_out:
             spec.update(late_out=True)
+        if self.helpers:
+            spec.update(helpers=True)
         return spec
 
     def bind(self, **kwargs):
@@ -649,7 +667,7 @@ class _BoundMeshAttnRes:
         for r in range_constexpr(lo, hi):
             self._pf_score(tile, r)
 
-    def finish_tile(self, tile, gathered, pre=None):
+    def finish_tile(self, tile, gathered, pre=None, rows=None):
         if const_expr(self.epi.fuse_norm):
             self._finish_tile_fn(tile, gathered)
             return
@@ -661,7 +679,8 @@ class _BoundMeshAttnRes:
         self._pipe = {}
         self._pre = None
         self._out_pend = None
-        for r in range_constexpr(self.epi.rows_per_tile):
+        order = tuple(range(self.epi.rows_per_tile)) if rows is None else tuple(rows)
+        for r in order:
             self._agg_row(tile, r, gathered)
         self._flush_out(tile)
 
