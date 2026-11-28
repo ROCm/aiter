@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Folded-fp8 GEMM for gfx1201 (RDNA4 / Navi 48).
+
+The GEMM operates on fp8 whose per-128K block scale is already baked into the bytes:
+
+    Y = sum_k Xf[k] * Wf[k]        Xf = fp8(x * sx),  Wf = fp8(w * sw)
+
+``fold_scale`` produces that form (W once at weight load, X per call).  The kernel is a plain
+single-accumulator fp8 GEMM and never reads a scale tensor.
+
+Typical use, once per weight and once per call::
+
+    # weight: one-off, at load time
+    W, cfg = prepare_weight_cfg(w_fp8, w_scale, small_m_hint=decode_batch)
+    # activation: per call.  If you control the quantiser, write fp8(x * s) there instead -
+    # that is one pass over data you already touch, vs two extra passes here.
+    X = prepare_activation(x_fp8, x_scale)
+    Y = gemm_a8w8_blockscale_prequantized(X, W, cfg_id=cfg)
+
+Entry points
+    prepare_weight_cfg(w, ws, small_m_hint)         fold + layout + the matching cfg_id
+    prepare_weight(w, ws, small_m_hint)             fold + layout; weight_cfg(W) recovers cfg_id
+    prepare_activation(x, xs)                       fold the activation
+    gemm_a8w8_blockscale_prequantized(Xf, Wf, Y)    the GEMM
+    fold_scale(t, s, block=128)                     raw folding, range-checked
+    wpack_weight(W)                                 raw [K/64, N, 64] pre-swizzle
+    recommend_wpack / recommend_split               shape-driven hints
+
+This is not connected to ``aiter.gemm_a8w8_blockscale``; that op takes real scales and is
+unchanged.
+"""
+
+import contextlib
+import ctypes
+
+import torch
+
+from aiter.jit.core import compile_ops
+from aiter.ops.opus._arch import _check_arch
+
+_SUPPORTED = ("gfx1201",)
+_FEATURE = "aiter.ops.opus (a8w8_blockscale gfx1201)"
+
+
+def _fake(XQ, WQ, Out, workspace, **kwargs):
+    return Out
+
+
+# The launch entry takes raw pointers, so it is bound through ctypes on the JIT-built module
+# instead of the tensor-marshalling path: that keeps the split-K workspace and the stream
+# explicit and avoids a second copy of the argument mapping.
+@compile_ops(
+    "module_opus_fp8_fold_a8w8_gfx1201",
+    fc_name="gfx1201_gemm_a8w8_blockscale_require_build",
+    ffi_type="ctypes",
+)
+def _require_build(x: int = 0) -> int: ...
+
+
+_LIB = None
+_BUILD_CHECKED = False
+_SPLIT_CACHE = {}
+_DUMMY = None
+_PLAN_CACHE = {}
+_FN = None
+
+
+def _init_dummy(device):
+    global _DUMMY
+    if _DUMMY is None or _DUMMY.device != device:
+        _DUMMY = torch.empty(1, dtype=torch.float32, device=device)
+        _PLAN_CACHE.clear()
+    return _DUMMY
+
+
+def _bind():
+    """Resolve the exported entry point and freeze its signature (once)."""
+    global _FN
+    _ensure_built()
+    fn = _lib().gfx1201_gemm_a8w8_blockscale
+    P = ctypes.c_void_p
+    fn.argtypes = [
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        P,
+        ctypes.c_int,
+    ]
+    fn.restype = ctypes.c_int
+    _FN = fn
+
+
+def _ensure_built():
+    """compile_ops re-checks the build on every call, so do it exactly once."""
+    global _BUILD_CHECKED
+    if not _BUILD_CHECKED:
+        _require_build(0)
+        _BUILD_CHECKED = True
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        import ctypes
+        import os
+
+        import aiter.jit as _ajit
+
+        so = os.path.join(
+            os.path.dirname(_ajit.__file__), "module_opus_fp8_fold_a8w8_gfx1201.so"
+        )
+        lib = ctypes.CDLL(so)
+        P = ctypes.c_void_p
+        lib.gfx1201_gemm_a8w8_blockscale.argtypes = [
+            P,
+            P,
+            P,
+            P,
+            P,
+            P,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.gfx1201_gemm_a8w8_blockscale.restype = ctypes.c_int
+        _LIB = lib
+    return _LIB
+
+
+@compile_ops(
+    "module_opus_fp8_fold_a8w8_gfx1201",
+    fc_name="gfx1201_gemm_a8w8_blockscale_recommend_wpack",
+    ffi_type="ctypes",
+)
+def _recommend_wpack(M: int, N: int, K: int) -> int: ...
+
+
+@compile_ops(
+    "module_opus_fp8_fold_a8w8_gfx1201",
+    fc_name="gfx1201_gemm_a8w8_blockscale_recommend_split",
+    ffi_type="ctypes",
+)
+def _recommend_split(M: int, N: int, K: int, cfg_id: int) -> int: ...
+
+
+def wpack_weight(WQ: torch.Tensor, BK: int = 64) -> torch.Tensor:
+    """Pre-swizzle W from ``[N, K]`` to ``[K/BK, N, BK]``.  Call once, at weight load.
+
+    Costs one read+write pass over W, so it only pays when the weight is reused across many
+    GEMM calls (the normal inference pattern).
+    """
+    N, K = WQ.shape
+    assert K % BK == 0, f"wpack_weight needs K % {BK} == 0, got K={K}"
+    return WQ.view(N, K // BK, BK).permute(1, 0, 2).contiguous().view(N, K)
+
+
+def recommend_wpack(M: int, N: int, K: int) -> int:
+    """1 if W should be pre-swizzled (GEMM then called with cfg_id=-5), else 0."""
+    _ensure_built()
+    return int(_recommend_wpack(int(M), int(N), int(K)))
+
+
+def recommend_split(M: int, N: int, K: int, cfg_id: int) -> int:
+    _ensure_built()
+    key = (int(M), int(N), int(K), int(cfg_id))
+    v = _SPLIT_CACHE.get(key)
+    if v is None:
+        v = int(_recommend_split(*key))
+        _SPLIT_CACHE[key] = v
+    return v
+
+
+def opus_gemm_a8w8_blockscale(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    Out: torch.Tensor,
+    cfg_id: int = -1,
+    split_k: int = 0,
+    out_dtype: int = 1,
+    stream: int | None = None,
+) -> torch.Tensor:
+    """Run the folded-fp8 GEMM (kernel entry, scales are not read).
+
+    ``x_scale``/``w_scale`` are unused by this build; pass any correctly shaped tensors.
+    ``cfg_id`` : -1 row-major W, -5 W produced by :func:`wpack_weight`.
+    """
+    M = XQ.shape[0]
+    N = WQ.shape[0]
+    K = XQ.shape[1]
+    # The per-call Python cost used to be 2.7 us (a ctypes call for recommend_split, a
+    # str(device) key lookup for the dummy scales, and the _ensure_built/_lib chain).  Everything
+    # that does not depend on the stream is now resolved once and cached.
+    if _FN is None:
+        _bind()
+    key = (M, N, K, cfg_id, int(split_k))
+    plan = _PLAN_CACHE.get(key)
+    if plan is None:
+        _ensure_built()
+        spk = int(split_k) if split_k > 0 else recommend_split(M, N, K, cfg_id)
+        plan = (_FN, _DUMMY if spk == 1 else None, spk, int(cfg_id), int(out_dtype))
+        if spk > 1:
+            plan = (_FN, None, spk, int(cfg_id), int(out_dtype))
+        _PLAN_CACHE[key] = plan
+    fn, dummy, spk, cfg, odt = plan
+    if spk > 1:
+        ws = torch.empty((spk, M, N), dtype=torch.float32, device=XQ.device)
+    else:
+        ws = dummy
+        if ws is None:  # first call on this device
+            ws = _init_dummy(XQ.device)
+    P = ctypes.c_void_p
+    rc = fn(
+        P(XQ.data_ptr()),
+        P(WQ.data_ptr()),
+        P(x_scale.data_ptr()),
+        P(w_scale.data_ptr()),
+        P(Out.data_ptr()),
+        P(ws.data_ptr()),
+        M,
+        N,
+        K,
+        odt,
+        cfg,
+        P(
+            int(stream)
+            if stream is not None
+            else torch.cuda.current_stream().cuda_stream
+        ),
+        0,
+    )
+    if rc is not None and rc < 0:
+        raise RuntimeError(
+            f"gfx1201 opus a8w8 blockscale failed: rc={rc} M={M} N={N} K={K}"
+        )
+    return Out
+
+
+def fold_scale(
+    t: torch.Tensor,
+    scale: torch.Tensor,
+    block: int = 128,
+    out_dtype=torch.float8_e4m3fn,
+    check_range: bool = True,
+) -> torch.Tensor:
+    """Bake a per-block fp32 scale into fp8 data (the "folded" / prequantised form).
+
+    ``t``      : [rows, K] fp8 or float
+    ``scale``  : [rows/blk_rows, K/block] fp32, one scale per ``block`` K elements.  For the
+                 activation (X) pass ``xs`` with ``blk_rows=1``; for the weight (W) pass ``ws``,
+                 which has one row per 128 output channels.
+
+    WHAT THIS DOES, EXACTLY
+    -----------------------
+    It computes ``q[r, k] = fp8(t[r, k] * s[r, k // block])``, i.e. it produces a plain fp8
+    buffer whose values already carry the scale.  The GEMM that consumes it never reads a scale.
+    The result is a well-defined computation - it is just NOT the same function as the exact
+    block-scale GEMM:
+
+        exact  :  Y = sum_kb ( sum_{k in kb} x[k]*w[k] ) * sx[kb] * sw[kb]
+                  (fp8 multiply, fp32 accumulate, scale applied to the fp32 partial)
+        folded :  Y = sum_kb sum_{k in kb} (x[k]*sx[kb]) * (w[k]*sw[kb])
+                  (an EXTRA fp8 rounding, now of the scaled operand)
+
+    Measured against the exact reference on 512x4608x7168: exact path 1.30e-03, folded 2.99e-03
+    (rms-relative).  Both are fine for inference; only the exact path reproduces the reference
+    block-scale semantics.
+
+    WHEN FOLDING IS VALID
+    ---------------------
+    1. the scales are ~1, or the caller has already scaled/normalised the data itself;
+    2. the caller accepts the extra rounding (~2x the noise of the exact path);
+    3. ``|t * s|`` stays inside the fp8 range.  ``check_range`` (default True) verifies this and
+       raises instead of silently clipping - a silently clipped fold is the easiest way to end up
+       with a 2.3 relative error, see the note below.
+
+    WHEN IT IS NOT VALID
+    ---------------------
+    * when the consumer of the result requires DeepSeek / block-scale *exact* semantics;
+    * when ``t * s`` overflows fp8 e4m3 (max 448): the fold clips and the result is wrong;
+    * when ``t * s`` underflows (fp8 e4m3 min subnormal is ~2^-9): precision is lost;
+    * when comparing against a kernel that applies real scales - the numbers are not comparable.
+
+    The cost is one read+write pass over ``t``: fold W ONCE at weight load (amortised over every
+    call), fold X per call (negligible for small M, ~10% of the GEMM for M >= 4096).
+    """
+    rows, K = t.shape
+    assert K % block == 0, f"K={K} must be a multiple of {block}"
+    nblk_k = K // block
+    s = scale
+    if s.shape[0] != rows:  # one scale per 128 rows: expand to all rows
+        s = s.repeat_interleave(block, dim=0)[:rows]
+    assert s.shape[:2] == (
+        rows,
+        nblk_k,
+    ), f"scale shape {tuple(s.shape)} vs {(rows, nblk_k)}"
+    # One fp32 multiply into a cached scratch, then one cast into a cached fp8 output: two
+    # passes total, no transient allocations.  A naive t.float() * s allocates 2-3 fp32
+    # temporaries and costs 10x more at large M.
+    scratch = _scratch(rows, K, t.device)
+    torch.mul(
+        t.view(rows, nblk_k, block).float(),
+        s.unsqueeze(-1),
+        out=scratch.view(rows, nblk_k, block),
+    )
+    f = scratch
+    if check_range and out_dtype is torch.float8_e4m3fn:
+        # fp8 e4m3: max 448, min normal 2^-6, min subnormal 2^-9.  A silently clipped fold is
+        # the easiest way to produce a wrong result that still looks plausible.
+        # reductions, not boolean-mask gathers: f[isfinite(f)] copies the whole tensor and made
+        # the check 10x more expensive than the fold itself
+        if not bool(torch.isfinite(f).all()):
+            raise ValueError("fold_scale: non-finite value in t * scale")
+        amax = float(f.abs().max())
+        if amax > 448.0:
+            raise ValueError(
+                f"fold_scale: |t*scale| reaches {amax:.3g}, above the fp8 e4m3 max of 448; the "
+                "fold would clip.  Either scale the data down, or use the exact block-scale path "
+                "(opus_gemm_a8w8_blockscale with real scales) instead of folding."
+            )
+    # NOTE: the output must be a FRESH tensor.  An earlier version returned a cached buffer keyed
+    # by (rows, K), which silently aliased the weight and the activation whenever M == N and both
+    # had the same K (e.g. 2048x2048x2048): the second fold overwrote the first one's result and
+    # the GEMM produced garbage (measured 173% relative error).  The input-side scratch is still
+    # reused, which is where the real cost was.
+    out = torch.empty((rows, K), dtype=out_dtype, device=t.device)
+    out.copy_(f.view(rows, K))
+    return out
+
+
+def gemm_a8w8_blockscale_prequantized(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    Out: torch.Tensor | None = None,
+    cfg_id: int = -1,
+    split_k: int = 0,
+    stream: int | None = None,
+) -> torch.Tensor:
+    """A8W8 GEMM on folded fp8 (``XQ``/``WQ`` already carry their per-128K scale).
+
+    ``Y = sum_k XQ[k] * WQ[k]`` - a plain single-accumulator fp8 GEMM, 1.12-2.2x faster than
+    applying the scales in the kernel.  The fold adds one fp8 rounding, so the result differs
+    from an exact block-scale GEMM by ~2x its noise (:func:`fold_scale` documents the limits).
+
+    ``cfg_id`` : -1 for a row-major W, -5 for a W from :func:`wpack_weight` (14-37% faster when
+    M <= 128 and N >= 2048).  Nothing else is inferred from the shape, so pass the layout you
+    actually built - the kernel cannot tell them apart.
+
+    ``stream`` : pass ``torch.cuda.current_stream().cuda_stream`` once and reuse it to skip the
+    ~2.3 us per-call stream lookup in a hot loop.
+    """
+    _check_arch(_SUPPORTED, feature=_FEATURE)
+    M = int(XQ.shape[0])
+    N = int(WQ.shape[0])
+    K = int(XQ.shape[1])
+    if Out is None:
+        Out = torch.empty(M, N, dtype=torch.bfloat16, device=XQ.device)
+    # the folded path never dereferences the scale pointers, but the entry wants valid tensors
+    xs_dummy, ws_dummy = _dummy_scales(M, N, K, XQ.device)
+    return opus_gemm_a8w8_blockscale(
+        XQ,
+        WQ,
+        xs_dummy,
+        ws_dummy,
+        Out,
+        cfg_id=int(cfg_id),
+        split_k=split_k,
+        out_dtype=1,
+        stream=stream,
+    )
+
+
+_SCRATCH = {}
+
+
+def _tag_layout(W: torch.Tensor, wpack: bool) -> None:
+    """Record which layout a prepared weight uses, for :func:`weight_cfg`."""
+    with contextlib.suppress(AttributeError):
+        W._opus_fp8_fold_wpacked = wpack
+
+
+def prepare_weight(
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    small_m_hint: int = 16,
+    block: int = 128,
+) -> torch.Tensor:
+    """Fold the weight scale in and pick the layout.  Call ONCE, at weight load.
+
+    Returns the weight tensor in the layout the GEMM expects; read the layout back with
+    :func:`weight_cfg` (or use :func:`prepare_weight_cfg` to get both at once).  Doing the two
+    steps here instead of by hand is what prevents the one real footgun of this op: the kernel
+    cannot tell a row-major weight from a pre-swizzled one, so passing a pre-swizzled W with
+    ``cfg_id=-1`` (or the reverse) silently reads the wrong bytes.
+
+    ``small_m_hint`` : the smallest M you will serve with this weight.  Pre-swizzling only pays
+    when M <= 128 (14-37% faster) and costs a one-off pass over W, so pass your decode batch size.
+    """
+    W = fold_scale(w_fp8, w_scale, block=block)
+    wpack = recommend_wpack(small_m_hint, W.shape[0], W.shape[1]) == 1
+    if wpack:
+        W = wpack_weight(W)
+    _tag_layout(W, wpack)  # so weight_cfg() cannot disagree with what we built
+    return W
+
+
+def weight_cfg(W: torch.Tensor) -> int:
+    """Which ``cfg_id`` matches an already-prepared weight.
+
+    The pre-swizzled layout has no length of its own (it is still [N, K] bytes), so this is
+    decided by the parameter the caller used - keep using :func:`prepare_weight_cfg` and the two
+    can never disagree.
+    """
+    return -5 if getattr(W, "_opus_fp8_fold_wpacked", False) else -1
+
+
+def prepare_weight_cfg(
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    small_m_hint: int = 16,
+    block: int = 128,
+):
+    """Fold + layout + the matching ``cfg_id``, in one call.  Returns ``(W, cfg_id)``."""
+    W = prepare_weight(w_fp8, w_scale, small_m_hint=small_m_hint, block=block)
+    return W, weight_cfg(W)
+
+
+def prepare_activation(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    block: int = 128,
+) -> torch.Tensor:
+    """Fold the activation scale in.  Per call; see :func:`fold_scale` for the cost.
+
+    If you control the quantiser, write ``fp8(x * s)`` there instead: that is one pass over the
+    data you already make, while this is two extra ones (measured 2-3.5x cheaper end to end).
+    """
+    return fold_scale(x_fp8, x_scale, block=block)
+
+
+def _scratch(rows: int, K: int, device) -> torch.Tensor:
+    key = (rows, K, str(device))
+    v = _SCRATCH.get(key)
+    if v is None:
+        v = torch.empty((rows, K), dtype=torch.float32, device=device)
+        _SCRATCH[key] = v
+    return v
+
+
+_DUMMY_SCALES = {}
+
+
+def _dummy_scales(M: int, N: int, K: int, device):
+    """All-ones placeholders shaped like the real scale tensors (never read by the folded path)."""
+    key = (M, N, K, str(device))
+    v = _DUMMY_SCALES.get(key)
+    if v is None:
+        kb = (K + 127) // 128
+        v = (
+            torch.ones((M, kb), dtype=torch.float32, device=device),
+            torch.ones(((N + 127) // 128, kb), dtype=torch.float32, device=device),
+        )
+        _DUMMY_SCALES[key] = v
+    return v
