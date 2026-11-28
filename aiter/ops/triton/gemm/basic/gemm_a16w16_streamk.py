@@ -44,7 +44,9 @@ _SPLIT_FLOOR_M = 32
 _LDS_CAPACITY = 327680
 
 
-def _ring_bytes(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B):
+def _ring_bytes(
+    per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B, a_pad=16
+):
     """Bytes the A and B rings take for one per-CTA tile, including the TDM row padding.
 
     The shared layout pads one row at a fixed interval, and the interval follows the
@@ -54,10 +56,10 @@ def _ring_bytes(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPO
     layout can exceed LDS in another.
     """
     if TRANSPOSE_A:
-        # one pad of 8 per LDS line, matching operand_bundle_cga
+        # one pad of a_pad per LDS line, matching operand_bundle_cga
         iv = min(max(per_cta_m, LDS_LINE_ELEMS), TDM_PAD_INTERVAL_MAX)
         raw = BLOCK_K * per_cta_m
-        a = raw + (raw // iv) * 8
+        a = raw + (raw // iv) * a_pad
     else:
         a = per_cta_m * (BLOCK_K + 8)
     if TRANSPOSE_B:
@@ -68,7 +70,9 @@ def _ring_bytes(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPO
     return (a + b) * _OPERAND_BYTES * num_buffers
 
 
-def _fit_buffers(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B):
+def _fit_buffers(
+    per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B, a_pad=16
+):
     """Reduce the ring depth until the rings fit LDS for THIS layout.
 
     One config file serves every layout, because the loader takes no layout. A config tuned
@@ -79,13 +83,37 @@ def _fit_buffers(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSP
     while num_buffers > 2:
         if (
             _ring_bytes(
-                per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B
+                per_cta_m,
+                per_cta_n,
+                BLOCK_K,
+                num_buffers,
+                TRANSPOSE_A,
+                TRANSPOSE_B,
+                a_pad,
             )
             <= _LDS_CAPACITY
         ):
             return num_buffers
         num_buffers -= 1
     return num_buffers
+
+
+def _fit_rings(per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B):
+    """Ring depth and the pad of a transposed A ring for THIS layout.
+
+    Returns `(num_buffers, a_pad)`. A transposed A ring pads 16 elements for each LDS line:
+    its LDS reads conflict with a pad of 8. The pad is 8 only when that keeps a deeper ring
+    than 16 does, because one buffer less costs more than the conflicts.
+    """
+    deep = _fit_buffers(
+        per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B, 16
+    )
+    if not TRANSPOSE_A:
+        return deep, 16
+    narrow = _fit_buffers(
+        per_cta_m, per_cta_n, BLOCK_K, num_buffers, TRANSPOSE_A, TRANSPOSE_B, 8
+    )
+    return (deep, 16) if deep >= narrow else (narrow, 8)
 
 
 def _plan_k_pipeline(K, BLOCK_K, num_buffers):
@@ -182,7 +210,14 @@ def _pick_split(streamk_tiles, num_sms, BLOCK_M, BLOCK_N, CTAS_M, CTAS_N):
 
 @functools.lru_cache(maxsize=128)
 def _build_layouts(
-    BLOCK_M, BLOCK_N, BLOCK_K, ctas_per_cga, num_warps, TRANSPOSE_B, TRANSPOSE_A=False
+    BLOCK_M,
+    BLOCK_N,
+    BLOCK_K,
+    ctas_per_cga,
+    num_warps,
+    TRANSPOSE_B,
+    TRANSPOSE_A=False,
+    A_PAD=16,
 ):
     """Build the WMMA, operand and shared layouts for one cluster-wide tile.
 
@@ -195,7 +230,12 @@ def _build_layouts(
     wmma = wmma_layout((per_cta_m, per_cta_n), ctas_per_cga, num_warps)
     if TRANSPOSE_A:
         dot_a, shared_a = operand_bundle_cga(
-            wmma, 0, (BLOCK_K, per_cta_m), ctas_per_cga, transpose_a=True
+            wmma,
+            0,
+            (BLOCK_K, per_cta_m),
+            ctas_per_cga,
+            transpose_a=True,
+            transposed_a_pad=A_PAD,
         )
     else:
         dot_a, shared_a = operand_bundle_cga(
@@ -303,7 +343,7 @@ def gemm_a16w16_streamk_(
         )
     stride_bk, stride_bn = w_t.stride(0), w_t.stride(1)
 
-    NUM_BUFFERS = _fit_buffers(
+    NUM_BUFFERS, A_PAD = _fit_rings(
         BLOCK_M // CTAS_M,
         BLOCK_N // CTAS_N,
         BLOCK_K,
@@ -333,7 +373,14 @@ def gemm_a16w16_streamk_(
         ), f"y rows must not overlap, got shape ({M}, {N}) strides {y.stride()}"
 
     wmma, dot_a, dot_b, shared_a, shared_b = _build_layouts(
-        BLOCK_M, BLOCK_N, BLOCK_K, (CTAS_M, CTAS_N), num_warps, TRANSPOSE_B, TRANSPOSE_A
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        (CTAS_M, CTAS_N),
+        num_warps,
+        TRANSPOSE_B,
+        TRANSPOSE_A,
+        A_PAD,
     )
 
     num_tiles, NUM_SMS, STREAMK_TILES, SPLIT_M, SPLIT_N = _plan_tiles(
@@ -348,6 +395,7 @@ def gemm_a16w16_streamk_(
             num_warps,
             TRANSPOSE_B,
             TRANSPOSE_A,
+            A_PAD,
         )
         if STREAMK_TILES
         else (None,) * 5
