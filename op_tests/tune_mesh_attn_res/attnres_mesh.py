@@ -38,6 +38,27 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
         self.bank_nb = self._attn_res["bank_nb"] or self.nvb + 1
         super().__init__(**kw)
 
+    _SCHED = {1: "max-ilp", 2: "max-memory-clause", 3: "iterative-ilp",
+              4: "iterative-minreg", 5: "iterative-maxocc"}
+
+    @staticmethod
+    def _compile_hints(spec):
+        # The base class's waves-per-EU floor, plus the epilogue's LLVM
+        # scheduler knobs (``sched`` / ``sbias`` / ``mclause``, round 4c) as
+        # scoped cl::opts; none set = exactly the base class's hints.
+        from flydsl.compiler.kernel_function import CompilationContext
+        hints = {"waves_per_eu": -(-(spec["block"] // 64) // 4)}
+        llvm = {}
+        if int(spec.get("sched") or 0):
+            llvm["amdgpu-sched-strategy"] = FlyQuickAllReduceAttnRes._SCHED[int(spec["sched"])]
+        if spec.get("sbias") is not None:
+            llvm["amdgpu-schedule-metric-bias"] = int(spec["sbias"])
+        if int(spec.get("mclause") or 0):
+            llvm["amdgpu-max-memory-clause"] = int(spec["mclause"])
+        if llvm:
+            hints["llvm_options"] = llvm
+        return CompilationContext.compile_hints(hints)
+
     def _grid_x(self, num_tiles, super_tile, grid):
         # ``helpers`` = k: k + 1 blocks per tile when the whole pair grid fits the
         # compiled grid (every block resident); the kernel reads the doubled

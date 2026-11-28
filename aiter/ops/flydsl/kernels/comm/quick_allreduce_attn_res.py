@@ -241,6 +241,9 @@ class MeshAttnResEpilogue:
         help_pair: int = 0,
         touch_next: bool = False,
         touch_wait: int = 0,
+        sched: int = 0,
+        sbias: int = -1,
+        mclause: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -516,6 +519,18 @@ class MeshAttnResEpilogue:
         self.touch_wait = int(touch_wait)
         if not 0 <= self.touch_wait <= self.rows_per_tile:
             raise ValueError(f"touch_wait must be in [0, {self.rows_per_tile}]")
+        # LLVM scheduler knobs (round 4c, default off): no code change here,
+        # only the tag/spec, which the host facade turns into scoped LLVM
+        # cl::opts at compile time -- ``sched`` picks amdgpu-sched-strategy
+        # (1 max-ilp, 2 max-memory-clause, 3 iterative-ilp, 4 iterative-minreg,
+        # 5 iterative-maxocc), ``sbias`` amdgpu-schedule-metric-bias (>= 0),
+        # ``mclause`` amdgpu-max-memory-clause (> 0). Aimed at the 2-3 serial
+        # batches of <= 4 bank loads per row the default schedule emits.
+        self.sched = int(sched)
+        self.sbias = int(sbias)
+        self.mclause = int(mclause)
+        if not 0 <= self.sched <= 5:
+            raise ValueError("sched must be in [0, 5]")
         self.touch_slot = 0
         if self.touch_next or self.touch_wait:
             if self.padded or self.fuse_norm or self.n_waves < 2:
@@ -579,6 +594,12 @@ class MeshAttnResEpilogue:
             tag += "_tn"
         if self.touch_wait:
             tag += f"_tw{self.touch_wait}"
+        if self.sched:
+            tag += f"_s{self.sched}"
+        if self.sbias >= 0:
+            tag += f"_sb{self.sbias}"
+        if self.mclause:
+            tag += f"_mc{self.mclause}"
         return tag
 
     def spec(self) -> dict:
@@ -633,6 +654,12 @@ class MeshAttnResEpilogue:
             spec.update(touch_next=True)
         if self.touch_wait:
             spec.update(touch_wait=self.touch_wait)
+        if self.sched:
+            spec.update(sched=self.sched)
+        if self.sbias >= 0:
+            spec.update(sbias=self.sbias)
+        if self.mclause:
+            spec.update(mclause=self.mclause)
         return spec
 
     def bind(self, **kwargs):
