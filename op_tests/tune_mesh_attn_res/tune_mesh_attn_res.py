@@ -61,9 +61,9 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
 KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
-         "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix")
+         "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix", "xpose_chunk")
 # Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
-EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix")
+EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm", "early_prefix", "xpose_chunk")
 GRIDS_R4 = (128, 160, 192, 224, 256)
 PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
@@ -104,7 +104,7 @@ def cfg_key(cfg):
     if c.get("super_tile", 1) == 1:
         c.pop("batch_publishes", None)
     for k in EPI_KNOBS:  # off = the round-1 build, same key
-        if not int(c.get(k, 0)):
+        if not int(c.get(k, 0)) or (k == "xpose_chunk" and int(c[k]) == 6):
             c.pop(k, None)
     tag = ",".join(f"{k}={c[k]}" for k in KNOBS if k in c)
     if cfg.get("_salt"):
@@ -205,7 +205,8 @@ class Worker:
             kw["block"] = int(cfg["block"])
         if int(cfg["super_tile"]) != 1:
             kw["batch_publishes"] = bool(cfg.get("batch_publishes", False))
-        epi_kw = {k: int(cfg[k]) for k in EPI_KNOBS if int(cfg.get(k, 0))}
+        epi_kw = {k: int(cfg[k]) for k in EPI_KNOBS
+                  if int(cfg.get(k, 0)) and not (k == "xpose_chunk" and int(cfg[k]) == 6)}
         if epi_kw:
             kw["epi_kw"] = epi_kw
         salt = cfg.get("_salt")
