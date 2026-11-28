@@ -246,6 +246,7 @@ class MeshAttnResEpilogue:
         mclause: int = 0,
         relax: bool = False,
         lopt: int = 0,
+        ld_first: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -535,6 +536,14 @@ class MeshAttnResEpilogue:
         self.relax = bool(relax)
         # ``lopt``: bitmask of more scheduler cl::opts (facade ``_LOPT``).
         self.lopt = int(lopt)
+        # ``ld_first`` (round 4c, default off): the row's stashed bank rows
+        # are loaded (raw, 4 VGPRs each) at the very top of the row, before
+        # the prefix_in load, so all of them are in flight at once; the score
+        # loop then widens / stashes them as before. ``pipe_rows`` within the
+        # row instead of across rows. Same bits.
+        self.ld_first = bool(ld_first)
+        if self.ld_first and (self.pipe_rows or not self.stash_rows or self.stash_dma):
+            raise ValueError("ld_first needs stash_rows > 0 and no pipe_rows / stash_dma")
         if not 0 <= self.sched <= 5:
             raise ValueError("sched must be in [0, 5]")
         self.touch_slot = 0
@@ -610,6 +619,8 @@ class MeshAttnResEpilogue:
             tag += "_rx"
         if self.lopt:
             tag += f"_lo{self.lopt}"
+        if self.ld_first:
+            tag += "_lf"
         return tag
 
     def spec(self) -> dict:
@@ -674,6 +685,8 @@ class MeshAttnResEpilogue:
             spec.update(relax=True)
         if self.lopt:
             spec.update(lopt=self.lopt)
+        if self.ld_first:
+            spec.update(ld_first=True)
         return spec
 
     def bind(self, **kwargs):
@@ -1275,6 +1288,10 @@ class _BoundMeshAttnRes:
         # Row scored ahead by ``overlap_wait``: only its prefix's two sums are
         # left to reduce, and its mix reads the bank (nothing to hold).
         pf = r < epi.n_pf or r in self._pf_set
+        if const_expr(epi.ld_first and not pf):
+            self._pipe = {
+                j: self._bank_row_raw(tile, r, j) for j in range_constexpr(epi.stash_rows)
+            }
 
         # prefix = bf16(prefix_in + bf16(all-reduce)), rounded before scoring.
         if const_expr(epi.early_prefix):
@@ -1316,7 +1333,11 @@ class _BoundMeshAttnRes:
             for j in range_constexpr(epi.nvb):
                 # Emitted inside the loop when re-reading, so each row's load is
                 # adjacent to its only two uses instead of spanning all nvb rows.
-                piped = self._pipe.pop(j, None) if const_expr(epi.pipe_rows) else None
+                piped = (
+                    self._pipe.pop(j, None)
+                    if const_expr(epi.pipe_rows or epi.ld_first)
+                    else None
+                )
                 if const_expr(epi.stash_dma):
                     row = self._stash_row(j)
                 elif const_expr(rows is None and j < epi.stash_rows):
