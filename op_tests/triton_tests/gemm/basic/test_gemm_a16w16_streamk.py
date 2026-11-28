@@ -169,7 +169,7 @@ def get_remainder_x_vals():
 
 
 @pytest.mark.parametrize("M, N, K", get_x_vals())
-@pytest.mark.parametrize("layout", ["TN", "TT"])
+@pytest.mark.parametrize("layout", ["TN", "TT", "NN", "NT"])
 def test_gemm_a16w16_streamk(M: int, N: int, K: int, layout):
     x, w = generate_inputs(M, N, K, torch.bfloat16, layout=layout)
 
@@ -179,7 +179,7 @@ def test_gemm_a16w16_streamk(M: int, N: int, K: int, layout):
 @pytest.mark.parametrize("M, N, K", [(2048, 2048, 2048), (3000, 2880, 2048)])
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("out_dtype", [None, torch.float32])
-@pytest.mark.parametrize("layout", ["TN", "TT"])
+@pytest.mark.parametrize("layout", ["TN", "TT", "NN", "NT"])
 def test_gemm_a16w16_streamk_dtypes(M, N, K, in_dtype, out_dtype, layout):
     """A 2-byte C must accumulate in fp32. An fp16 accumulator does not compile.
 
