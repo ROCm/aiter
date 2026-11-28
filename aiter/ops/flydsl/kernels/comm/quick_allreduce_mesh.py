@@ -267,6 +267,13 @@ def make_quick_allreduce_mesh_kernel(
             raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
         if epilogue.rs_ahead and super_tile != 1:
             raise ValueError("rs_ahead is built for the super_tile=1 schedule only")
+        if epilogue.help_bal and (
+            super_tile != 1
+            or epilogue.rows_per_tile != world_size
+            or not 1 <= epilogue.help_bal // 10 < world_size
+            or epilogue.help_bal % 10 < 1
+        ):
+            raise ValueError("help_bal = 10*G + S needs super_tile=1, TP8 apr 1, 1 <= G < 8, S >= 1")
         if epilogue.helpers and (
             super_tile != 1
             or epilogue.rows_per_tile != world_size
@@ -304,6 +311,10 @@ def make_quick_allreduce_mesh_kernel(
     # (AttnRes ``helpers``); False for every other epilogue.
     n_help = int(getattr(epilogue, "helpers", 0))
     helpers = n_help > 0
+    # Balanced helpers (AttnRes ``help_bal`` = 10*G + S): every main WG gives
+    # its last G rows to a helper WG that serves S consecutive mains.
+    bal_g, bal_s = divmod(int(getattr(epilogue, "help_bal", 0)), 10)
+    help_bal = bal_g > 0
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -342,6 +353,8 @@ def make_quick_allreduce_mesh_kernel(
         for g in range(_n_groups)
     )
     REST_ROWS = tuple(r for g in ROW_GROUPS[1:] for r in g)
+    BAL_KEEP = tuple(sorted((self_rank + i) % world_size for i in range(world_size - bal_g)))
+    BAL_GIVE = tuple(r for r in range(world_size) if r not in BAL_KEEP)
     n_push = len(push_peers)
 
     # One quad per (destination, sector) of a stripe, in a single pass -- unlike
@@ -853,7 +866,55 @@ def make_quick_allreduce_mesh_kernel(
                 gathered[r] = _recv_ag_b(b, r)
             _finish_tile(b, gathered, None, rows)
 
-        if const_expr(super_tile == 1 and helpers):
+        if const_expr(super_tile == 1 and help_bal):
+            # A launch of num_tiles + ceil(num_tiles / S) workgroups (host: only
+            # when it fits the grid) gives every tile b its main WG b and helper
+            # num_tiles + b // S, which serves mains b // S * S .. + S-1 in
+            # order: per main it reads colour[b], acks it into word 0 of our
+            # own inbox's never-published self slot of b, waits on the
+            # all-gather flags of BAL_GIVE's sources and runs those rows. Main
+            # runs the mesh and BAL_KEEP (its own row among them) and waits for
+            # the ack before its colour store. Any other launch is plain ST=1.
+            helper_mode = n_blocks > num_tiles
+            n_main = helper_mode.select(num_tiles, n_blocks)
+            if bid < n_main:
+                c_start = color
+                main_tiles = (num_tiles - bid + n_main - fx.Int32(1)) // n_main
+                for i in range(fx.Int32(0), main_tiles, fx.Int32(1)):
+                    tile = bid + i * n_main
+                    atoms = _load_tile_atoms(tile)
+                    _pack_reduce_scatter(atoms)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                    _publish(PHASE_REDUCE_SCATTER, rank, color)
+                    _wait_release(PHASE_REDUCE_SCATTER, color)
+                    acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                    own_ag = _pack_all_gather(acc)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                    _publish(PHASE_ALL_GATHER, rank, color)
+                    _wait_release(PHASE_ALL_GATHER, color)
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                    _finish_tile(tile, gathered, None, BAL_KEEP)
+                    if not helper_mode:
+                        _finish_tile(tile, gathered, None, BAL_GIVE)
+                    color = color + fx.Int32(1)
+                    if color == fx.Int32(0):  # 0 is unset sentinel
+                        color = fx.Int32(1)
+                if tid == 0:
+                    if helper_mode:
+                        _wait_flag(_ack_addr(bid), c_start)
+                    _store_color(color)
+            else:
+                h = bid - n_main
+                for sidx in range_constexpr(bal_s):
+                    b = h * fx.Int32(bal_s) + fx.Int32(sidx)
+                    if b < num_tiles:
+                        c0 = _color_io(colors_ptr, b)[0]()
+                        if tid == 0:
+                            _store_flag_peer(_ack_addr(b), c0, flag_policy)
+                        _helper_rows(b, c0, BAL_GIVE)
+        elif const_expr(super_tile == 1 and helpers):
             # A launch of (n_help + 1) * num_tiles workgroups (host: only when
             # that fits the grid, so every block is resident) gives each tile
             # b < num_tiles its main WG b plus n_help helpers num_tiles*j + b,

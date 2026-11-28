@@ -42,6 +42,12 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
         # ``helpers`` = k: k + 1 blocks per tile when the whole pair grid fits the
         # compiled grid (every block resident); the kernel reads the doubled
         # launch as helper mode. Otherwise the plain launch.
+        hb = int(self._attn_res.get("help_bal") or 0)
+        if hb and super_tile == 1:
+            # ``help_bal`` = 10*G + S: one helper per S mains when that fits
+            n_help = -(-num_tiles // (hb % 10))
+            if num_tiles + n_help <= grid:
+                return num_tiles + n_help
         k = int(self._attn_res.get("helpers") or 0)
         if k and super_tile == 1 and (k + 1) * num_tiles <= grid:
             return (k + 1) * num_tiles

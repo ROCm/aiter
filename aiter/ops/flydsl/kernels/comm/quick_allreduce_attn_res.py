@@ -234,6 +234,8 @@ class MeshAttnResEpilogue:
         late_pout: bool = False,
         late_out: bool = False,
         helpers: int = 0,
+        pf_stash: bool = False,
+        help_bal: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -420,7 +422,22 @@ class MeshAttnResEpilogue:
         # Rows are independent, so the bits do not move. Only the plain
         # per-row path: no pf/pipe/pre_ld state crossing rows, no lazy_ag,
         # stash_dma, fuse_norm, early_prefix or rs_ahead.
+        # ``pf_stash`` (default off): the one prefetched row (n_pf == 1) parks
+        # its bank rows in the LDS stash while it is scored in the flag wait,
+        # so its mix reads LDS instead of HBM a second time. Same bits.
+        self.pf_stash = bool(pf_stash)
+        if self.pf_stash and (self.n_pf != 1 or not self.stash_rows):
+            raise ValueError("pf_stash needs exactly one prefetched row and stash_rows > 0")
         self.helpers = int(helpers)
+        # Balanced helpers (default off): ``help_bal`` = 10*G + S, every main WG
+        # hands its last G rows to a helper serving S mains, for launches where
+        # num_tiles + ceil(num_tiles / S) fits the grid (1024 < M < 2048 at
+        # grid 256). Same per-row restrictions as ``helpers``.
+        self.help_bal = int(help_bal)
+        if self.help_bal and (self.helpers or self.n_pf or self.pipe_rows or self.pre_ld
+                              or self.lazy_ag or self.stash_dma or self.fuse_norm
+                              or self.early_prefix or self.rs_ahead):
+            raise ValueError("help_bal is built for the plain per-row epilogue only")
         if self.helpers not in (0, 1, 3, 7):
             raise ValueError("helpers must be 0, 1, 3 or 7 (helpers + 1 divides 8 rows)")
         if self.helpers and (
@@ -483,6 +500,10 @@ class MeshAttnResEpilogue:
             tag += "_lpo"
         if self.late_out:
             tag += "_lou"
+        if self.pf_stash:
+            tag += "_pfs"
+        if self.help_bal:
+            tag += f"_hb{self.help_bal}"
         if self.helpers:
             tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
         return tag
@@ -523,6 +544,10 @@ class MeshAttnResEpilogue:
             spec.update(late_pout=True)
         if self.late_out:
             spec.update(late_out=True)
+        if self.pf_stash:
+            spec.update(pf_stash=True)
+        if self.help_bal:
+            spec.update(help_bal=self.help_bal)
         if self.helpers:
             spec.update(helpers=self.helpers)
         return spec
@@ -1012,7 +1037,11 @@ class _BoundMeshAttnRes:
         n_rows = epi.nvb + 1
         dots, sqs = [], []
         for j in range_constexpr(epi.nvb):
-            d, s = self._row_dot_sq(self._bank_row(tile, r, j))
+            if const_expr(epi.pf_stash and j < epi.stash_rows):
+                row = self._bank_row_stashed(tile, r, j)
+            else:
+                row = self._bank_row(tile, r, j)
+            d, s = self._row_dot_sq(row)
             dots.append(d)
             sqs.append(s)
         locals_ = _wave_reduce_add_xpose(dots + sqs, _XPOSE_CHUNK)
@@ -1171,7 +1200,7 @@ class _BoundMeshAttnRes:
         # so only the running accumulator and one row are live.
         accs = [None] * apr
         for k in range_constexpr(epi.nvb):
-            if const_expr(rows is None and not pf and k < epi.stash_rows):
+            if const_expr(rows is None and (not pf or epi.pf_stash) and k < epi.stash_rows):
                 row = self._stash_row(k)
             else:
                 row = self._bank_row(tile, r, k) if rows is None else rows[k]
