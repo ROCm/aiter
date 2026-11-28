@@ -59,12 +59,20 @@ Prototype-stage limitations, all deliberate and all host-visible:
 * MXFP4 output quantization is not combined with it.
 """
 
+import math
+
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
 
-from .one_shot_allreduce_attn_res import MAX_NVB, _block_reduce_many
+from .one_shot_allreduce_attn_res import (
+    _XPOSE_CHUNK,
+    MAX_NVB,
+    _block_reduce_many,
+    _seg_width,
+    _wave_reduce_add_xpose,
+)
 from .one_shot_allreduce_rmsnorm import _LdsWindow
 from .quick_allreduce_codec import _atom_bf16_to_f16
 from .quick_allreduce_fusions import (
@@ -211,6 +219,8 @@ class MeshAttnResEpilogue:
         write_bank: bool = True,
         out_norm: bool = True,
         reread: bool | None = None,
+        pf_rs: int = 0,
+        pf_ag: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -258,6 +268,34 @@ class MeshAttnResEpilogue:
         self.partial_floats = (
             (self.n_score_sums + 1) * self.n_waves if self.n_waves > 1 else 0
         )
+        # Bank-score prefetch (SILOTIGER-1278 round 4, default off). A bank row's
+        # score sums do not depend on the all-reduce, only the prefix's do, so
+        # the first ``pf_rs`` rows of the tile are scored while the workgroup
+        # waits on its peers' reduce-scatter flags and the next ``pf_ag`` while
+        # it waits on the all-gather's -- the mesh calls ``overlap_wait``
+        # between each publish and its wait. The wave-reduced partials of those
+        # 2*nvb sums park in LDS, one ``[sum][wave]`` window per row laid out
+        # as ``_block_reduce_many`` lays out its own, and the epilogue adds the
+        # prefix's two sums to the window and runs the same cross-wave fold:
+        # every sum keeps its reduction tree, so the bits do not move. What
+        # moves is the first of the two bank reads, off the post-wait path and
+        # out from between the row-at-a-time barriers. 0/0 builds the code it
+        # did before the knob existed.
+        self.pf_rs = int(pf_rs)
+        self.pf_ag = int(pf_ag)
+        if self.pf_rs < 0 or self.pf_ag < 0:
+            raise ValueError("pf_rs and pf_ag must be >= 0")
+        if self.pf_rs + self.pf_ag > self.rows_per_tile:
+            raise ValueError(
+                f"pf_rs + pf_ag must be <= rows_per_tile={self.rows_per_tile}, "
+                f"got {self.pf_rs} + {self.pf_ag}"
+            )
+        self.n_pf = self.pf_rs + self.pf_ag
+        if self.n_pf and self.n_waves < 2:
+            raise ValueError("bank-score prefetch needs a multi-wave block")
+        self.pf_base = self.partial_floats
+        if self.n_pf:
+            self.partial_floats += self.n_pf * self.n_score_sums * self.n_waves
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -275,10 +313,12 @@ class MeshAttnResEpilogue:
             tag += "_nonorm"
         if self.reread:
             tag += "_rr"
+        if self.n_pf:
+            tag += f"_pf{self.pf_rs}x{self.pf_ag}"
         return tag
 
     def spec(self) -> dict:
-        return {
+        spec = {
             "fusion": self.fusion,
             "hidden": self.hidden,
             "h_pad": self.h_pad,
@@ -293,6 +333,9 @@ class MeshAttnResEpilogue:
             "out_norm": self.out_norm,
             "reread": self.reread,
         }
+        if self.n_pf:
+            spec.update(pf_rs=self.pf_rs, pf_ag=self.pf_ag)
+        return spec
 
     def bind(self, **kwargs):
         return _BoundMeshAttnRes(self, **kwargs)
@@ -422,6 +465,18 @@ class _BoundMeshAttnRes:
         prototype does not have."""
         return
 
+    def overlap_wait(self, tile, phase):
+        """Work for the gap between a publish and its wait (``pf_rs`` /
+        ``pf_ag``, see ``MeshAttnResEpilogue.__init__``): score this tile's
+        prefetched rows' bank rows into their LDS windows. *phase* is the
+        mesh's phase constant, 0 for reduce-scatter and 1 for all-gather.
+        Nothing is emitted when the knob is off. No barrier: the wait's own
+        join orders these LDS stores before any read of them."""
+        epi = self.epi
+        lo, hi = (0, epi.pf_rs) if phase == 0 else (epi.pf_rs, epi.n_pf)
+        for r in range_constexpr(lo, hi):
+            self._pf_score(tile, r)
+
     def finish_tile(self, tile, gathered, pre=None):
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
@@ -511,11 +566,60 @@ class _BoundMeshAttnRes:
             sq = s if sq is None else sq + s
         return dot, sq
 
+    # -- bank-score prefetch (pf_rs / pf_ag) ------------------------------------
+
+    def _pf_window(self, r):
+        """Row *r*'s LDS window of score partials, ``[sum][wave]`` over the
+        ``2*(nvb+1)`` sums in ``_agg_row``'s order (dots, prefix dot, squares,
+        prefix square)."""
+        epi = self.epi
+        return _LdsWindow(
+            self.lds, fx.Int32(epi.pf_base + r * epi.n_score_sums * epi.n_waves)
+        )
+
+    def _pf_score(self, tile, r):
+        """Bank rows' score sums of row *r*, wave-reduced into its window.
+
+        The same per-thread ``_row_dot_sq`` and the same per-sum wave tree as
+        ``_block_reduce_many`` gives them (``_wave_reduce_add_xpose`` folds each
+        sum alone; the chunking only orders the emission), so the window holds
+        the bits that function would have stored."""
+        epi = self.epi
+        n_rows = epi.nvb + 1
+        dots, sqs = [], []
+        for j in range_constexpr(epi.nvb):
+            d, s = self._row_dot_sq(self._bank_row(tile, r, j))
+            dots.append(d)
+            sqs.append(s)
+        locals_ = _wave_reduce_add_xpose(dots + sqs, _XPOSE_CHUNK)
+        lds = self._pf_window(r)
+        wid = self.tid // fx.Int32(WAVE)
+        for k in range_constexpr(epi.nvb):
+            lds[fx.Int32(k * epi.n_waves) + wid] = locals_[k]
+            lds[fx.Int32((n_rows + k) * epi.n_waves) + wid] = locals_[epi.nvb + k]
+
+    def _pf_totals(self, r, d, s):
+        """Row *r*'s ``2*(nvb+1)`` block totals: the prefix's two sums join
+        the prefetched bank partials in the window, then the cross-wave fold
+        of ``_block_reduce_many`` runs over all of them."""
+        epi = self.epi
+        n_rows = epi.nvb + 1
+        lds = self._pf_window(r)
+        locals_ = _wave_reduce_add_xpose([d, s], _XPOSE_CHUNK)
+        wid = self.tid // fx.Int32(WAVE)
+        lds[fx.Int32(epi.nvb * epi.n_waves) + wid] = locals_[0]
+        lds[fx.Int32((2 * n_rows - 1) * epi.n_waves) + wid] = locals_[1]
+        gpu.barrier()
+        return _block_reduce_read(2 * n_rows, tid=self.tid, block=epi.block, lds=lds)
+
     def _agg_row(self, tile, r, gathered):
         epi = self.epi
         apr = epi.atoms_per_row
         idx = [r * apr + a for a in range_constexpr(apr)]
         inv_h = 1.0 / epi.hidden
+        # Row scored ahead by ``overlap_wait``: only its prefix's two sums are
+        # left to reduce, and its mix reads the bank (nothing to hold).
+        pf = r < epi.n_pf
 
         # prefix = bf16(prefix_in + bf16(all-reduce)), rounded before scoring.
         packed = pack_bf16(
@@ -535,23 +639,29 @@ class _BoundMeshAttnRes:
         # ``reread`` is the ablation of exactly that: score each bank row from a
         # load that dies immediately, then read the bank a second time for the
         # mix. It halves the live f32 and doubles the bank's HBM traffic.
-        rows = None if const_expr(epi.reread) else self._bank_rows(tile, r)
-        dots, sqs = [], []
-        for j in range_constexpr(epi.nvb):
-            # Emitted inside the loop when re-reading, so each row's load is
-            # adjacent to its only two uses instead of spanning all nvb rows.
-            row = self._bank_row(tile, r, j) if rows is None else rows[j]
-            d, s = self._row_dot_sq(row)
+        rows = None if const_expr(epi.reread or pf) else self._bank_rows(tile, r)
+        if const_expr(pf):
+            d, s = self._row_dot_sq(pv)
+            totals = self._pf_totals(r, d, s)
+        else:
+            dots, sqs = [], []
+            for j in range_constexpr(epi.nvb):
+                # Emitted inside the loop when re-reading, so each row's load is
+                # adjacent to its only two uses instead of spanning all nvb rows.
+                row = self._bank_row(tile, r, j) if rows is None else rows[j]
+                d, s = self._row_dot_sq(row)
+                dots.append(d)
+                sqs.append(s)
+            d, s = self._row_dot_sq(pv)
             dots.append(d)
             sqs.append(s)
-        d, s = self._row_dot_sq(pv)
-        dots.append(d)
-        sqs.append(s)
 
-        lds = None
-        if const_expr(epi.n_waves > 1):
-            lds = _LdsWindow(self.lds, fx.Int32(0))
-        totals = _block_reduce_many(dots + sqs, tid=self.tid, block=epi.block, lds=lds)
+            lds = None
+            if const_expr(epi.n_waves > 1):
+                lds = _LdsWindow(self.lds, fx.Int32(0))
+            totals = _block_reduce_many(
+                dots + sqs, tid=self.tid, block=epi.block, lds=lds
+            )
         n_rows = epi.nvb + 1
         with fx.fastmath("afn"):
             scores = [
@@ -609,6 +719,41 @@ class _BoundMeshAttnRes:
             # separates this row's reads of the score partials from the next
             # row's writes of them. Without it there is nothing in between.
             gpu.barrier()
+
+
+def _block_reduce_read(n_rows, *, tid, block: int, lds):
+    """The read half of ``_block_reduce_many``: its transposed cross-wave fold
+    over ``n_rows`` sums whose per-wave partials are already in *lds*
+    (``[row][wave]``) and joined by a barrier. A copy rather than a split of
+    that function, so the one-shot build's code does not move."""
+    n_waves = block // WAVE
+    seg_width = _seg_width(n_waves)
+    lane = tid % fx.Int32(WAVE)
+    seg = lane // fx.Int32(seg_width)
+    w = lane % fx.Int32(seg_width)
+    rows_per_pass = WAVE // seg_width
+    n_steps = int(math.log2(seg_width))
+    n_pass = (n_rows + rows_per_pass - 1) // rows_per_pass
+
+    def _pass_value(p):
+        row = fx.Int32(p * rows_per_pass) + seg
+        live = (w < fx.Int32(n_waves)).select(row < fx.Int32(n_rows), w < fx.Int32(0))
+        idx = live.select(row * fx.Int32(n_waves) + w, fx.Int32(0))
+        return live.select(fx.Float32(lds[idx]), fx.Float32(0.0))
+
+    accs = [_pass_value(p) for p in range_constexpr(n_pass)]
+    for sh in range_constexpr(n_steps):
+        d = seg_width // (2 << sh)
+        moved = [a.shuffle_xor(d, WAVE) for a in accs]
+        accs = [a + m for a, m in zip(accs, moved)]
+    totals = []
+    for p in range_constexpr(n_pass):
+        for k in range_constexpr(rows_per_pass):
+            if const_expr(p * rows_per_pass + k < n_rows):
+                totals.append(
+                    fx.Float32(rocdl.readlane(T.f32, accs[p], k * seg_width))
+                )
+    return totals
 
 
 __all__ = ["MeshAttnResEpilogue"]

@@ -23,7 +23,7 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
     """``FlyQuickAllReduceRMSNorm`` with the AttnRes epilogue bolted on."""
 
     def __init__(self, *, nvb, bank_nb=None, write_bank=True, out_norm=True,
-                 reread=None, **kw):
+                 reread=None, epi_kw=None, **kw):
         self._attn_res = {
             "nvb": int(nvb),
             "bank_nb": None if bank_nb is None else int(bank_nb),
@@ -31,6 +31,9 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
             "out_norm": bool(out_norm),
             "reread": None if reread is None else bool(reread),
         }
+        # Extra MeshAttnResEpilogue build knobs (tune driver, round 4), e.g.
+        # pf_rs / pf_ag; absent = the epilogue's defaults.
+        self._attn_res.update(epi_kw or {})
         self.nvb = int(nvb)
         self.bank_nb = self._attn_res["bank_nb"] or self.nvb + 1
         super().__init__(**kw)

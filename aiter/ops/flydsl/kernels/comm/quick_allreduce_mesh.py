@@ -245,6 +245,10 @@ def make_quick_allreduce_mesh_kernel(
             world_size=world_size,
             **attn_res,
         )
+        if epilogue.n_pf and super_tile != 1:
+            # Only the ST=1 schedule calls ``overlap_wait``; a super-tile build
+            # would read windows nobody wrote.
+            raise ValueError("bank-score prefetch (pf_rs/pf_ag) needs super_tile=1")
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
@@ -424,6 +428,10 @@ def make_quick_allreduce_mesh_kernel(
         _unstash_own = ep.unstash_own
         _prefetch = ep.prefetch
         _finish_tile = ep.finish_tile
+        # Work an epilogue overlaps with the flag waits (AttnRes bank-score
+        # prefetch); None for every epilogue without the hook, which then emits
+        # exactly what it did before the hook existed.
+        _overlap_wait = getattr(ep, "overlap_wait", None)
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
         # One shared divisor. Every read of the input is scaled, so the group
@@ -739,6 +747,8 @@ def make_quick_allreduce_mesh_kernel(
                 gpu.barrier()
                 _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
                 _publish(PHASE_REDUCE_SCATTER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_REDUCE_SCATTER)
 
                 _wait_release(PHASE_REDUCE_SCATTER, color)
                 # ST=1 keeps the whole tile in registers across the wait, so
@@ -749,6 +759,8 @@ def make_quick_allreduce_mesh_kernel(
                 gpu.barrier()
                 _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
                 _publish(PHASE_ALL_GATHER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_ALL_GATHER)
 
                 _wait_release(PHASE_ALL_GATHER, color)
                 gathered = _recv_all_gather(fx.Int32(0), own_ag)

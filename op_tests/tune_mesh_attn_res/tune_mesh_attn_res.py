@@ -60,7 +60,12 @@ SLACK = 1.25
 SENT_ROWS = 16
 SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
-KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes")
+KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
+         "pf_rs", "pf_ag")
+# Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
+EPI_KNOBS = ("pf_rs", "pf_ag")
+GRIDS_R4 = (128, 160, 192, 224, 256)
+PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
 # pf_mini2.py ARM=fused (the prefill e2e harness): super_tile pinned to 1,
 # reread on, everything else the facade's default (block 896 = widest native
@@ -98,6 +103,9 @@ def cfg_key(cfg):
     c = {k: cfg[k] for k in KNOBS if k in cfg}
     if c.get("super_tile", 1) == 1:
         c.pop("batch_publishes", None)
+    for k in EPI_KNOBS:  # off = the round-1 build, same key
+        if not int(c.get(k, 0)):
+            c.pop(k, None)
     tag = ",".join(f"{k}={c[k]}" for k in KNOBS if k in c)
     if cfg.get("_salt"):
         tag += f",salt={cfg['_salt']}"
@@ -197,6 +205,9 @@ class Worker:
             kw["block"] = int(cfg["block"])
         if int(cfg["super_tile"]) != 1:
             kw["batch_publishes"] = bool(cfg.get("batch_publishes", False))
+        epi_kw = {k: int(cfg[k]) for k in EPI_KNOBS if int(cfg.get(k, 0))}
+        if epi_kw:
+            kw["epi_kw"] = epi_kw
         salt = cfg.get("_salt")
         if salt:
             class Salted(MeshAttnResEpilogue):
@@ -659,7 +670,8 @@ class Controller:
         from aiter.utility.tuning_search import CallableBackend, CompileOutcome
 
         def compile_(config, key):
-            cfg = {k: config[k] for k in KNOBS if k in config}
+            # knobs a space leaves out keep the baseline's value (r4 fixes ST 1)
+            cfg = dict(BASELINE, **{k: config[k] for k in KNOBS if k in config})
             k = cfg_key(cfg)
             ok, why, res = self.ensure(k, cfg)
             if not ok and why.startswith("compile"):
@@ -705,9 +717,23 @@ class Controller:
         return CallableBackend(compile_, check, measure, measure_batch=measure_batch, environment=env)
 
 
-def build_space():
+def build_space(name="r1"):
     from aiter.utility.tuning_search import Param, SearchSpace
 
+    if name == "r4":
+        # Round 4: the bank-score prefetch base (pf_rs rows scored during the
+        # reduce-scatter wait, pf_ag during the all-gather wait). ST 1 only
+        # (the ST>1 schedule has no overlap hook) and uncached inbox (round 1:
+        # finegrained >= 1.5x slower at every M).
+        params = (
+            Param.ordinal("grid_cap", GRIDS_R4),
+            Param.categorical("block", (896, 1024)),
+            Param.boolean("reread"),
+            Param.ordinal("pf_rs", PF_ROWS),
+            Param.ordinal("pf_ag", PF_ROWS),
+        )
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r4",
+                           is_valid=lambda c: int(c["pf_rs"]) + int(c["pf_ag"]) <= 8)
     params = (
         Param.categorical("super_tile", (1, 8)),
         Param.ordinal("grid_cap", GRIDS),
@@ -765,6 +791,14 @@ def controller_main(comm, args):
         ab(ctl, args, log)
     elif args.mode == "tune":
         tune_round(ctl, args, log)
+    elif args.mode == "compile":
+        # compile + gate only (knob-off ISA identity, gate of new knobs)
+        for s in args.configs:
+            cfg = parse_cfg(s)
+            k = cfg_key(cfg)
+            ctl.cfgs[k] = cfg
+            ok, why, res = ctl.ensure(k, cfg)
+            log(f"compile+gate {k}: ok={ok} {why} {res}")
     comm.run({"op": "stop"})
 
 
@@ -795,11 +829,15 @@ def planted(ctl, log):
     json.dump(out, open(os.path.join(ctl.args.out_dir, "planted.json"), "w"), indent=1, default=repr)
 
 
+def parse_val(v):
+    return {"True": True, "False": False}.get(v, int(v) if v.isdigit() else v)
+
+
 def parse_cfg(s):
     cfg = dict(BASELINE)
     for kv in s.split(","):
         k, v = kv.split("=")
-        cfg[k] = {"True": True, "False": False}.get(v, int(v) if v.isdigit() else v)
+        cfg[k] = parse_val(v)
     return cfg
 
 
@@ -815,13 +853,13 @@ def ab(ctl, args, log):
         best = {}
         for o in tr["observations"]:
             if o["status"] == "ok":
-                k = cfg_key(o["config"])
+                k = cfg_key(dict(BASELINE, **o["config"]))
                 if k not in best or o["value_ms"] < best[k][0]:
                     best[k] = (o["value_ms"], o["config"])
         seen = {cfg_key(c) for _n, c in named}
         top = [c for k, (_v, c) in sorted(best.items(), key=lambda kv: kv[1][0]) if k not in seen]
         for i, c in enumerate(top[: args.top]):
-            named.append((f"top{i + 1}", {k: c[k] for k in KNOBS if k in c}))
+            named.append((f"top{i + 1}", dict(BASELINE, **{k: c[k] for k in KNOBS if k in c})))
     keys = []
     for name, cfg in named:
         k = cfg_key(cfg)
@@ -851,9 +889,14 @@ def ab(ctl, args, log):
 def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
-    space = build_space()
-    base_g = space.encode(dict(BASELINE, batch_publishes=False))
-    assert space.decode(base_g)["super_tile"] == 1
+    space = build_space(args.space)
+    if args.space == "r4":
+        base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")} | {"pf_rs": 0, "pf_ag": 0})
+    else:
+        base_g = space.encode(dict(BASELINE, batch_publishes=False))
+        assert space.decode(base_g)["super_tile"] == 1
+    start_g = space.encode(dict(space.decode(base_g), **{k: parse_val(v) for k, v in
+                                                          (kv.split("=") for kv in args.start)})) if args.start else base_g
     fixes = dict(kv.split("=") for kv in args.fix) if args.fix else {}
     backend = ctl.backend()
     ladder = (Fidelity(name="full", reps=args.reps, warmup=2),)
@@ -869,7 +912,7 @@ def tune_round(ctl, args, log):
         confirm=args.confirm, confirm_rounds=args.confirm_rounds,
         cache_path=os.path.join(args.out_dir, "eval_cache.json"),
         reject_spill=False,  # the shipping build spills by design (module doc), see README
-        strategy_options={"start": base_g} if args.strategy == "hill" else None,
+        strategy_options={"start": start_g} if args.strategy == "hill" else None,
         baseline=base_g,
         environment={"src_id": src_id(), "fixes": fixes},
     )
@@ -915,10 +958,12 @@ def rank_main(rank, args, init_method):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("tune", "ab", "planted"), default="tune")
+    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
-    ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive"))
+    ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
+    ap.add_argument("--space", default="r1", choices=("r1", "r4"))
+    ap.add_argument("--start", nargs="*", default=[], help="hill start: k=v overrides of the baseline genome")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
     ap.add_argument("--seconds", type=float, default=None)
