@@ -315,6 +315,7 @@ def make_quick_allreduce_mesh_kernel(
     # its last G rows to a helper WG that serves S consecutive mains.
     bal_g, bal_s = divmod(int(getattr(epilogue, "help_bal", 0)), 10)
     help_bal = bal_g > 0
+    helper_pf = bool(getattr(epilogue, "helper_pf", False))
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -494,6 +495,7 @@ def make_quick_allreduce_mesh_kernel(
         # prefetch); None for every epilogue without the hook, which then emits
         # exactly what it did before the hook existed.
         _overlap_wait = getattr(ep, "overlap_wait", None)
+        _prefetch_rows = getattr(ep, "prefetch_rows", None)
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
         # One shared divisor. Every read of the input is scaled, so the group
@@ -851,6 +853,8 @@ def make_quick_allreduce_mesh_kernel(
             """A helper WG's share of tile *b*: wait for *rows*' source ranks'
             all-gather flags at colour *c0*, dequantize their packets, run the
             epilogue on those rows."""
+            if const_expr(helper_pf):
+                _prefetch_rows(b, rows)
             if tid < fx.Int32(len(rows)):
                 src = fx.Int32(rows[0])
                 for k in range_constexpr(1, len(rows)):
@@ -864,7 +868,8 @@ def make_quick_allreduce_mesh_kernel(
             gathered = [None] * ATOMS
             for r in rows:
                 gathered[r] = _recv_ag_b(b, r)
-            _finish_tile(b, gathered, None, rows)
+            # helper_pf: these rows were scored before the wait
+            _finish_tile(b, gathered, tuple(rows) if helper_pf else None, rows)
 
         if const_expr(super_tile == 1 and help_bal):
             # A launch of num_tiles + ceil(num_tiles / S) workgroups (host: only

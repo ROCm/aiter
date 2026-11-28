@@ -236,6 +236,7 @@ class MeshAttnResEpilogue:
         helpers: int = 0,
         pf_stash: bool = False,
         help_bal: int = 0,
+        helper_pf: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -309,8 +310,17 @@ class MeshAttnResEpilogue:
         if self.n_pf and self.n_waves < 2:
             raise ValueError("bank-score prefetch needs a multi-wave block")
         self.pf_base = self.partial_floats
-        if self.n_pf:
-            self.partial_floats += self.n_pf * self.n_score_sums * self.n_waves
+        # ``helper_pf`` (default off): a helper WG scores the bank rows of all
+        # its rows into their windows while it waits for the all-gather flags
+        # (the bank scores do not depend on the all-reduce), so after the flags
+        # each of its rows has only the prefix's two sums, the mix and the norm
+        # left. One window per row of the tile.
+        self.helper_pf = bool(helper_pf)
+        if self.helper_pf and self.n_waves < 2:
+            raise ValueError("helper_pf needs a multi-wave block")
+        n_win = self.rows_per_tile if self.helper_pf else self.n_pf
+        if n_win:
+            self.partial_floats += n_win * self.n_score_sums * self.n_waves
         # LDS bank stash (round 4, default 0 = off): the score pass writes bank
         # rows j < stash_rows of the row it scores, as raw bf16 (16 B per thread
         # per atom), into LDS, and the mix reads them back from there instead of
@@ -434,6 +444,8 @@ class MeshAttnResEpilogue:
         # num_tiles + ceil(num_tiles / S) fits the grid (1024 < M < 2048 at
         # grid 256). Same per-row restrictions as ``helpers``.
         self.help_bal = int(help_bal)
+        if self.helper_pf and (self.n_pf or not (self.helpers or self.help_bal)):
+            raise ValueError("helper_pf needs helpers or help_bal and no pf_rs/pf_ag")
         if self.help_bal and (self.helpers or self.n_pf or self.pipe_rows or self.pre_ld
                               or self.lazy_ag or self.stash_dma or self.fuse_norm
                               or self.early_prefix or self.rs_ahead):
@@ -504,6 +516,8 @@ class MeshAttnResEpilogue:
             tag += "_pfs"
         if self.help_bal:
             tag += f"_hb{self.help_bal}"
+        if self.helper_pf:
+            tag += "_hpf"
         if self.helpers:
             tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
         return tag
@@ -548,6 +562,8 @@ class MeshAttnResEpilogue:
             spec.update(pf_stash=True)
         if self.help_bal:
             spec.update(help_bal=self.help_bal)
+        if self.helper_pf:
+            spec.update(helper_pf=True)
         if self.helpers:
             spec.update(helpers=self.helpers)
         return spec
@@ -694,6 +710,12 @@ class _BoundMeshAttnRes:
         for r in range_constexpr(lo, hi):
             self._pf_score(tile, r)
 
+    def prefetch_rows(self, tile, rows):
+        """``helper_pf``: score *rows*' bank rows into their windows."""
+        if const_expr(self.epi.helper_pf):
+            for r in rows:
+                self._pf_score(tile, r)
+
     def finish_tile(self, tile, gathered, pre=None, rows=None):
         if const_expr(self.epi.fuse_norm):
             self._finish_tile_fn(tile, gathered)
@@ -707,6 +729,7 @@ class _BoundMeshAttnRes:
         self._pre = None
         self._out_pend = None
         order = tuple(range(self.epi.rows_per_tile)) if rows is None else tuple(rows)
+        self._pf_set = frozenset(pre) if isinstance(pre, (tuple, frozenset)) else frozenset()
         for r in order:
             self._agg_row(tile, r, gathered)
         self._flush_out(tile)
@@ -1095,7 +1118,7 @@ class _BoundMeshAttnRes:
         inv_h = 1.0 / epi.hidden
         # Row scored ahead by ``overlap_wait``: only its prefix's two sums are
         # left to reduce, and its mix reads the bank (nothing to hold).
-        pf = r < epi.n_pf
+        pf = r < epi.n_pf or r in self._pf_set
 
         # prefix = bf16(prefix_in + bf16(all-reduce)), rounded before scoring.
         if const_expr(epi.early_prefix):
