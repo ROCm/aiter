@@ -1141,9 +1141,8 @@ def _tile_table(cu_seqlens: torch.Tensor, chunk_indices: torch.Tensor, C: int):
 @functools.lru_cache(maxsize=64)
 def _seg_plan(seqs, C, L, H, taper):
     nchs = [triton.cdiv(e - b, C) for b, e in seqs]
-    lens = [
-        [L] * (triton.cdiv(n, L) - 1) + [n - L * (triton.cdiv(n, L) - 1)] for n in nchs
-    ]
+    # an empty sequence gets one zero-chunk segment (cdiv(0, L) - 1 gave it L chunks)
+    lens = [[L] * (max(n - 1, 0) // L) + [n - L * (max(n - 1, 0) // L)] for n in nchs]
     longest = max(nchs)
     k = nchs.count(longest)
     b0 = triton.cdiv(longest, L)
