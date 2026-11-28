@@ -661,6 +661,25 @@ def test_gemm_out():
     return rows
 
 
+def test_gemm_zero_rows():
+    """M=0 (an idle data-parallel rank) returns an empty [*, N] result.
+
+    N=129280, K=5120 is DeepSeek-V4.1-Flash's LM head, whose tuned gfx1250
+    rows go to the FlyDSL TDM kernel, which rejects M=0.
+    """
+    bf16 = dtypes.bf16
+    w = torch.randn(129280, 5120, dtype=bf16, device="cuda")
+    ret = []
+    for shape in [(0, 5120), (2, 0, 5120)]:
+        x = torch.empty(*shape, dtype=bf16, device="cuda")
+        y = tgemm.mm(x, w)
+        assert y.shape == (*shape[:-1], 129280) and y.dtype == bf16, y.shape
+        out = torch.empty(*shape[:-1], 129280, dtype=bf16, device="cuda")
+        assert tgemm.mm(x, w, out=out) is out
+        ret.append({"case": f"zero rows {shape}", "ok": True})
+    return ret
+
+
 def test_gemm_compile_packed_params(m=256, n=512, k=1024, layers=3):
     """`torch.compile` of `tgemm.mm` whose weights and biases share one storage.
 
@@ -788,12 +807,13 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "compile", "asm_4g"],
+    choices=["normal", "skinny", "out", "zero", "compile", "asm_4g"],
     default=["normal", "asm_4g"],
     help="""Select test to run.
     e.g.: -t normal asm_4g    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
+          or -t zero    # M=0 returns an empty result
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
                           # an allocation with a 1-row last tile""",
@@ -884,6 +904,8 @@ for test in args.test:
         df += ret
     elif test == "out":
         df += test_gemm_out()
+    elif test == "zero":
+        df += test_gemm_zero_rows()
     elif test == "compile":
         df += test_gemm_compile_packed_params()
     elif test == "asm_4g":

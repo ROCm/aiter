@@ -499,6 +499,10 @@ def _gemm_a16w16(
     otype = otype if otype is not None else inp_view.dtype
     if out is not None and out.dtype != otype:
         raise ValueError(f"gemm_a16w16: out is {out.dtype} but otype is {otype}")
+    if m == 0:
+        # No rows (e.g. an idle data-parallel rank): nothing to compute, and
+        # some tuned kernels (FlyDSL TDM) reject M=0.
+        return _into(out, inp_view.new_empty((*A.shape[:-1], n), dtype=otype))
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
