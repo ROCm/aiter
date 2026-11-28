@@ -227,6 +227,7 @@ class MeshAttnResEpilogue:
         fuse_norm: bool = False,
         early_prefix: bool = False,
         xpose_chunk: int = _XPOSE_CHUNK,
+        stash_dma: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -360,6 +361,23 @@ class MeshAttnResEpilogue:
             raise ValueError("xpose_chunk must be >= 1")
         if self.early_prefix and fuse_norm:
             raise ValueError("early_prefix is not built with fuse_norm")
+        # Bank rows straight into the stash (round 4, default off): with every
+        # bank row stashed, the score pass can read them from LDS too, and the
+        # HBM read becomes a global->LDS DMA (``buffer_load ... lds``, no VGPRs)
+        # issued early -- row 0's while the workgroup waits on the all-gather
+        # flags (``overlap_wait``), row r+1's as soon as row r's mix has read
+        # the slots, so it overlaps row r's norm reduction, barrier and store.
+        # Each lane DMAs into its own slot, so only the issuing wave's vmcnt
+        # orders it. Same bytes, same arithmetic, same bits.
+        self.stash_dma = bool(stash_dma)
+        if self.stash_dma and (
+            self.stash_rows != nvb or self.padded or self.atoms_per_row != 1
+            or self.n_pf or fuse_norm or self.early_prefix
+        ):
+            raise ValueError(
+                "stash_dma needs stash_rows == nvb, a native one-atom row and no "
+                "pf_*/fuse_norm/early_prefix"
+            )
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -389,6 +407,8 @@ class MeshAttnResEpilogue:
             tag += "_ep"
         if self.xpose_chunk != _XPOSE_CHUNK:
             tag += f"_xc{self.xpose_chunk}"
+        if self.stash_dma:
+            tag += "_dma"
         return tag
 
     def spec(self) -> dict:
@@ -555,6 +575,8 @@ class _BoundMeshAttnRes:
         Nothing is emitted when the knob is off. No barrier: the wait's own
         join orders these LDS stores before any read of them."""
         epi = self.epi
+        if const_expr(epi.stash_dma and phase == 1):
+            self._dma_row(tile, 0)
         lo, hi = (0, epi.pf_rs) if phase == 0 else (epi.pf_rs, epi.n_pf)
         for r in range_constexpr(lo, hi):
             self._pf_score(tile, r)
@@ -798,6 +820,35 @@ class _BoundMeshAttnRes:
                 self.lds[off + fx.Int32(e)] = bits[e]
         return [atom_bf16_to_f32(x) for x in raws]
 
+    def _dma_row(self, tile, r):
+        """Global->LDS copy of row *r*'s nvb bank rows into this thread's stash
+        slots (``stash_dma``). A wave's 64 lanes land 16 B apart from one
+        wave-uniform LDS base, which is the stash's ``[j][tid]`` layout."""
+        epi = self.epi
+        rsrc = rocdl.get_buffer_rsrc(self.bank_buf)
+        wave_base = (self.tid // fx.Int32(WAVE)) * fx.Int32(WAVE)
+        for j in range_constexpr(epi.nvb):
+            byte_off = (
+                fx.Int32(epi.stash_base * 4 + j * epi.block * ATOM_I32 * 4)
+                + wave_base * fx.Int32(ATOM_I32 * 4)
+            )
+            byte_off = fx.Int32(rocdl.readfirstlane(T.i32, byte_off.ir_value()))
+            lds_ptr = fx.to_llvm_ptr(
+                fx.add_offset(
+                    fx.recast_iter(fx.Uint8, self.lds), fx.make_int_tuple(byte_off)
+                )
+            )
+            voff = (self._bank_row_i32(tile, r, j) + self.col_i32[0]) * fx.Int32(4)
+            rocdl.raw_ptr_buffer_load_lds(
+                rsrc,
+                lds_ptr,
+                fx.Int32(ATOM_I32 * 4),
+                voff,
+                fx.Int32(0),
+                fx.Int32(0),
+                fx.Int32(0),
+            )
+
     def _stash_row(self, j):
         """Bank row *j* back out of the stash, widened: the mix's read."""
         out = []
@@ -930,10 +981,15 @@ class _BoundMeshAttnRes:
             totals = self._pf_totals(r, d, s)
         else:
             dots, sqs = [], []
+            if const_expr(epi.stash_dma):
+                # this row's DMA (and everything issued before it) has landed
+                rocdl.s_waitcnt(vmcnt=0)
             for j in range_constexpr(epi.nvb):
                 # Emitted inside the loop when re-reading, so each row's load is
                 # adjacent to its only two uses instead of spanning all nvb rows.
-                if const_expr(rows is None and j < epi.stash_rows):
+                if const_expr(epi.stash_dma):
+                    row = self._stash_row(j)
+                elif const_expr(rows is None and j < epi.stash_rows):
                     row = self._bank_row_stashed(tile, r, j)
                 else:
                     row = self._bank_row(tile, r, j) if rows is None else rows[j]
@@ -996,6 +1052,10 @@ class _BoundMeshAttnRes:
             with fx.fastmath("contract"):
                 pterm = pv[a] * (weights[epi.nvb] * inv)
                 mix.append(pterm if accs[a] is None else pterm + accs[a])
+        if const_expr(epi.stash_dma and r + 1 < epi.rows_per_tile):
+            # the mix's stash reads must be back before the DMA overwrites
+            rocdl.s_waitcnt(lgkmcnt=0)
+            self._dma_row(tile, r + 1)
 
         if const_expr(epi.out_norm):
             local = None
