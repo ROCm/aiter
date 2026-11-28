@@ -837,6 +837,9 @@ def tune_round(ctl, args, log):
     t0 = time.time()
     res = tune(
         space, backend, strategy="hill", budget=budget, seed=args.seed, ladder=ladder,
+        # a climber stage (all single-knob moves, a combination re-sweep) is
+        # asked as one batch, so its configs are timed interleaved
+        batch=args.batch,
         trace=os.path.join(args.out_dir, "trace.jsonl"),
         checkpoint=os.path.join(args.out_dir, "checkpoint.json"), resume=args.resume,
         confirm=args.confirm, confirm_rounds=args.confirm_rounds,
@@ -893,6 +896,7 @@ def main():
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
     ap.add_argument("--strategy", default="hill", choices=("hill",))
     ap.add_argument("--budget", type=int, default=128)
+    ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
     ap.add_argument("--seconds", type=float, default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--reps", type=int, default=20)
