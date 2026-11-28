@@ -9,6 +9,7 @@ from aiter.ops.triton.gemm.basic.gemm_a16w16_streamk import (
     _SPLIT_FLOOR_M,
     _SPLIT_FLOOR_N,
     _SUPPORTED_ARCHS,
+    _fit_rings,
     _plan_k_pipeline,
     _plan_tiles,
     gemm_a16w16_streamk,
@@ -358,3 +359,26 @@ def test_plan_warps_always_uses_every_warp(BM: int, BN: int, num_warps: int):
     wpc_m, wpc_n = plan_warps(BM, BN, num_warps)
     assert wpc_m * wpc_n == num_warps
     assert wpc_m >= 1 and wpc_n >= 1
+
+
+@pytest.mark.parametrize(
+    "tile, block_k, buffers, transpose_a, transpose_b, expect",
+    [
+        # A row major x has no transposed A ring. The pad does not apply.
+        ((256, 256), 128, 2, False, True, (2, 16)),
+        # A column major x on the largest tile: a pad of 16 fits at the tuned depth.
+        ((256, 256), 128, 2, True, True, (2, 16)),
+        ((128, 128), 128, 4, True, True, (4, 16)),
+        # NT on the default bucket for M up to 512: a pad of 16 leaves 2 buffers and a pad
+        # of 8 keeps 3, so the pad is 8.
+        ((64, 128), 256, 3, True, False, (3, 8)),
+    ],
+)
+def test_fit_rings_picks_the_pad_of_a_transposed_a(
+    tile, block_k, buffers, transpose_a, transpose_b, expect
+):
+    """A transposed A ring pads 16 unless that costs a buffer against a pad of 8."""
+    assert (
+        _fit_rings(tile[0], tile[1], block_k, buffers, transpose_a, transpose_b)
+        == expect
+    )
