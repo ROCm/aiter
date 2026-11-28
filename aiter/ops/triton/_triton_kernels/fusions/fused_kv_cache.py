@@ -279,6 +279,165 @@ def _reshape_and_cache_k4v8_kernel(
 
 
 @triton.jit
+def _reshape_and_cache_nvfp4_token_blocked_v_kernel(
+    k_ptr,
+    v_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    slot_mapping_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    num_tokens,
+    k_stride_t,
+    k_stride_h,
+    k_stride_d,
+    v_stride_t,
+    v_stride_h,
+    v_stride_d,
+    key_cache_stride_t,
+    key_cache_stride_h,
+    value_cache_stride_t,
+    value_cache_stride_h,
+    KH: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    SCALE_K_WIDTH: tl.constexpr,
+    HAVE_K_SCALE: tl.constexpr,
+    HAVE_V_SCALE: tl.constexpr,
+    K_FP8: tl.constexpr,
+    X_SIZE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """One (token, KV head) row of an NVFP4 or FP8 K cache with a token-blocked NVFP4 V cache.
+
+    K: the NVFP4 row store of _reshape_and_cache_k4v8_kernel, or with K_FP8 the row of a shuffled FP8 K
+    cache (pages, KH, BLOCK_D // X_SIZE, BLOCK_SIZE, X_SIZE), saturated to the FP8 range.
+    V: a page holds, per head dim, its BLOCK_SIZE token values as e2m1 packed in pairs along the token axis
+    and one e4m3 scale per 16 tokens, in the byte layout of an NVFP4 K page of the transposed matrix
+    (BLOCK_D rows of BLOCK_SIZE values). A scale covers 16 tokens, so the first token of a run inside a
+    16-token block (the leader) stores the block: it dequantizes the tokens the block holds, adds the run's
+    tokens and quantizes the block again. A dim whose maximum the new tokens do not raise keeps its scale
+    and its codes. The tokens of a run must be consecutive in the batch and in slot_mapping.
+    """
+    pid = tl.program_id(0)
+    pid_t = pid // KH
+    pid_hk = pid % KH
+    slot = tl.load(slot_mapping_ptr + pid_t).to(tl.int64)
+    if slot < 0:
+        return
+    page = slot // BLOCK_SIZE
+    row = slot % BLOCK_SIZE
+    d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+    if HAVE_K_SCALE:
+        k_scale = tl.load(k_scale_ptr)
+    else:
+        k_scale = 1
+    if HAVE_V_SCALE:
+        v_scale = tl.load(v_scale_ptr)
+    else:
+        v_scale = 1
+    k = tl.load(k_ptr + pid_t * k_stride_t + pid_hk * k_stride_h + d_offs * k_stride_d)
+    k = k.to(tl.float32) * (1 / k_scale)
+    k_page_ptr = key_cache_ptr + page * key_cache_stride_t + pid_hk * key_cache_stride_h
+    if K_FP8:
+        # K: one row of the shuffled FP8 page
+        k = tl.minimum(tl.maximum(k, -FP8_MAX), FP8_MAX)
+        k_offs = (
+            (d_offs // X_SIZE) * (BLOCK_SIZE * X_SIZE) + row * X_SIZE + d_offs % X_SIZE
+        )
+        tl.store(k_page_ptr + k_offs, k.to(key_cache_ptr.dtype.element_ty))
+    else:
+        # K: one NVFP4 row per token
+        _store_nvfp4_shuffled_row(
+            k_page_ptr,
+            k,
+            row,
+            1,
+            BLOCK_D,
+            BLOCK_SIZE,
+            SCALE_K_WIDTH,
+            min(128, BLOCK_SIZE),
+        )
+
+    # V: only the leader of a run inside a 16-token block writes the block
+    blk = row // 16
+    r0 = row % 16
+    is_leader = r0 == 0
+    if pid_t > 0:
+        prev = tl.load(slot_mapping_ptr + pid_t - 1).to(tl.int64)
+        is_leader = is_leader | (prev != slot - 1)
+    else:
+        is_leader = True
+    if not is_leader:
+        return
+    p_offs = tl.arange(0, 16).to(tl.int64)  # token position in the block
+    tok = pid_t + (p_offs - r0)  # batch index of the token at each position
+    in_batch = (p_offs >= r0) & (tok < num_tokens)
+    slots = tl.load(slot_mapping_ptr + tok, mask=in_batch, other=-1).to(tl.int64)
+    match = in_batch & (slots == slot + (p_offs - r0))
+    run = tl.cumprod(tl.where(p_offs < r0, 1, match.to(tl.int32)), axis=0) > 0
+    new_mask = run & (p_offs >= r0)  # the consecutive new tokens of this block
+    v_new = tl.load(
+        v_ptr
+        + tok[None, :] * v_stride_t
+        + pid_hk * v_stride_h
+        + d_offs[:, None] * v_stride_d,
+        mask=new_mask[None, :] & (d_offs[:, None] >= 0),
+        other=0.0,
+    ).to(tl.float32) * (
+        1 / v_scale
+    )  # [D, 16]
+
+    page_ptr = (
+        value_cache_ptr + page * value_cache_stride_t + pid_hk * value_cache_stride_h
+    )
+    # byte of (dim d, token pair q of this block), scale of (dim d, this block): the K-page layout
+    # with D rows of BLOCK_SIZE values
+    q_offs = tl.arange(0, 8).to(tl.int64)
+    half: tl.constexpr = BLOCK_SIZE // 2  # packed bytes per dim
+    data_offs = (
+        (d_offs[:, None] // 16) * half * 16
+        + (d_offs[:, None] % 16) * 16
+        + (blk // 2) * 256
+        + (blk % 2) * 8
+        + q_offs[None, :]
+    )  # [D, 8]
+    S: tl.constexpr = BLOCK_SIZE // 16  # scales per dim
+    SW: tl.constexpr = min(16, S)
+    P: tl.constexpr = min(128, BLOCK_D)
+    PQ: tl.constexpr = P // 4
+    ds = d_offs % P
+    scale_offs = (
+        BLOCK_D * half
+        + (d_offs // P) * S * P
+        + (blk // SW) * SW * P
+        + (ds % PQ) * 4 * SW
+        + (ds // PQ) * SW
+        + (blk % SW)
+    )  # [D]
+
+    # what the block already holds (positions below r0)
+    old_b = tl.load(page_ptr + data_offs)  # [D, 8] uint8
+    codes = tl.interleave(old_b & 0xF, old_b >> 4)  # [D, 16]
+    mag_i = (codes & 7).to(tl.float32)
+    mag = tl.where(
+        mag_i < 4, mag_i * 0.5, tl.where(mag_i < 6, mag_i - 2.0, (mag_i - 4.0) * 2.0)
+    )
+    old_s = (
+        tl.load(page_ptr + scale_offs).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    )  # [D]
+    v_old = tl.where((codes >> 3) > 0, -mag, mag) * old_s[:, None]
+    x = tl.where((p_offs < r0)[None, :], v_old, v_new)  # [D, 16]
+
+    xq, xs = _nvfp4_quant_op(x, 16, BLOCK_D, 16)
+    tl.store(page_ptr + data_offs, xq.reshape((BLOCK_D, 8)).to(tl.uint8))
+    tl.store(
+        page_ptr + scale_offs,
+        xs.reshape((BLOCK_D,)).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+    )
+
+
+@triton.jit
 def _unit_cat(
     x1_ptr,
     x2_ptr,

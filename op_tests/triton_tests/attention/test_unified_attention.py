@@ -2661,3 +2661,138 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     )
     assert not new[live].isnan().any()
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
+
+
+@pytest.mark.parametrize("k_fp8", [True, False])
+@pytest.mark.parametrize("path", ["2d", "3d", "auto"])
+@pytest.mark.parametrize("head_size", [64, 128])
+@pytest.mark.parametrize("num_heads", [(4, 1), (32, 4)])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(1, 1328), (1, 523), (1, 37), (1, 2011), (1, 8192)],  # decode
+        [(4, 3000)] * 8,  # spec-decode verify
+        [(512, 512), (1024, 2048), (37, 1500)],  # prefill, with a cached prefix
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_nvfp4_v_token_blocks(
+    k_fp8: bool,
+    path: str,
+    head_size: int,
+    num_heads: tuple[int, int],
+    seq_lens: list[tuple[int, int]],
+    monkeypatch,
+) -> None:
+    """fp8 Q on an FP8 or NVFP4 K cache and a token-blocked NVFP4 V cache (nvfp4_v_token_blocks), through the 2D and 3D
+    gfx1250 kernels. A V page is quantized as an NVFP4 K page of its transposed matrix: one e4m3 scale per (head
+    dim, 16 tokens), so PV runs as the scaled FP8 x FP4 WMMA. The reference reads the dequantized K and V; P is
+    fp8 in the PV WMMA, as for A8W8 and A8K4V8, so the bound is on the relative L2.
+    """
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("the token-blocked NVFP4 V runs on the gfx1250 Gluon kernels")
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    if path != "auto":
+        monkeypatch.setattr(
+            sys.modules[unified_attention.__module__],
+            "use_2d_kernel",
+            lambda params, backend="triton": path == "2d",
+        )
+    torch.manual_seed(0)
+    block_size = 128
+    num_query_heads, num_kv_heads = num_heads
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [k for _, k in seq_lens]
+    max_pages = max((k + block_size - 1) // block_size for k in kv_lens)
+    num_blocks = len(seq_lens) * max_pages + 16
+    key = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    value = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    k_descale = torch.ones(1, dtype=torch.float32, device="cuda")
+    if k_fp8:
+        key_ref, k_descale = bench.quantize_to_fp8(key)
+        key_cache = shuffle_kv_cache(key_ref, key_ref)[0]
+    else:
+        key_cache = bench.nvfp4_quant_shuffle_cache(key, 128)
+        key_ref = bench.nvfp4_quant_dequant(key)
+    # the V pages as NVFP4 K pages of their transposed matrices: [num_blocks, head_size, KH, block_size]
+    value_t = value.permute(0, 3, 2, 1).contiguous()
+    value_cache = bench.nvfp4_quant_token_blocked_v_cache(value)
+    value_ref = bench.nvfp4_quant_dequant(value_t).permute(0, 3, 2, 1).contiguous()
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.float32, device="cuda"
+    )
+    q_fp8, q_descale = bench.quantize_to_fp8(query)
+    cu_query_lens = torch.tensor(
+        [0] + query_lens, dtype=torch.int32, device="cuda"
+    ).cumsum(dim=0, dtype=torch.int32)
+    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+    block_tables = (
+        torch.randperm(len(seq_lens) * max_pages, device="cuda")
+        .int()
+        .view(len(seq_lens), max_pages)
+    )
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    scale = head_size**-0.5
+    output = torch.full(
+        (sum(query_lens), num_query_heads, head_size),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    unified_attention(
+        q=q_fp8,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens_t,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=one,
+        shuffled_kv_cache=True,
+        nvfp4_v_token_blocks=True,
+        backend="gluon",
+    )
+    ref = ref_paged_attn(
+        query=q_fp8.to(torch.float32) * q_descale,
+        key_cache=key_ref,
+        value_cache=value_ref,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=k_descale,
+        v_descale=one,
+        output_scale=None,
+        out_dtype=torch.bfloat16,
+    ).float()
+    out = output.float()
+    assert not out.isnan().any()
+    rel = ((out - ref).norm() / ref.norm()).item()
+    assert rel < 0.04, f"relative L2 error {rel:.4f}"
+    assert (out - ref).abs().max().item() < 0.15

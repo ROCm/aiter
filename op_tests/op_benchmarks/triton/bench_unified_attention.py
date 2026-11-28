@@ -110,6 +110,27 @@ def nvfp4_quant_kv_cache_chunked(key_cache, value_cache, blocks_per_chunk=16384)
     return outs[0], outs[1]
 
 
+def nvfp4_quant_token_blocked_v_cache(value_cache, blocks_per_chunk=16384):
+    """V for nvfp4_v_token_blocks: each page quantized as an NVFP4 K page of its transposed matrix (head dims as
+    rows, tokens as columns), so one e4m3 scale covers 16 tokens of one head dim. Same shape and bytes as the
+    NVFP4 V cache."""
+    num_blocks, block_size, num_kv_heads, head_size = value_cache.shape
+    out = torch.empty(
+        num_blocks,
+        num_kv_heads,
+        block_size,
+        head_size // 2 + head_size // 16,
+        dtype=torch.uint8,
+        device=value_cache.device,
+    )
+    for b0 in range(0, num_blocks, blocks_per_chunk):
+        v_t = value_cache[b0 : b0 + blocks_per_chunk].permute(0, 3, 2, 1).contiguous()
+        out[b0 : b0 + v_t.shape[0]] = nvfp4_quant_shuffle_cache(
+            v_t, min(128, head_size)
+        ).view(-1, *out.shape[1:])
+    return out
+
+
 def nvfp4_dequant(packed, scales):
     """fp32 values of an already-packed NVFP4 tensor (``(..., D // 2)`` e2m1
     pairs, ``(..., D // 16)`` e4m3 scales), e.g. a pool entry's Q, for the
@@ -133,6 +154,8 @@ def _make_ua_cache(
     nvfp4_kv=False,
     nvfp4_ref=True,
     nvfp4_v=True,
+    nvfp4_v_token_blocks=False,
+    fp8_k=False,
 ):
     """Paged KV cache: key_cache/value_cache at num_blocks capacity.
 
@@ -174,16 +197,29 @@ def _make_ua_cache(
         # cache layout (the only one the kernels read). The reference uses the
         # dequantized values: fp32 copies of the whole cache, so only built
         # for a correctness check (nvfp4_ref).
-        k, v = nvfp4_quant_kv_cache_chunked(key_cache, value_cache)
-        k_descale = torch.ones(1, dtype=torch.float32, device="cuda")
-        if nvfp4_v:
+        if fp8_k:
+            # fp8 K (k_ref, k_descale from fp8_kv above) in the A8W8 shuffled layout
+            k = shuffle_kv_cache(k_ref, k_ref)[0]
+            v = None
+        else:
+            k, v = nvfp4_quant_kv_cache_chunked(key_cache, value_cache)
+            k_descale = torch.ones(1, dtype=torch.float32, device="cuda")
+        if nvfp4_v_token_blocks:
+            v = nvfp4_quant_token_blocked_v_cache(value_cache)
+            v_ref = None
+            if nvfp4_ref:
+                v_ref = nvfp4_quant_dequant(value_cache.permute(0, 3, 2, 1))
+                v_ref = v_ref.permute(0, 3, 2, 1).contiguous()
+            v_descale = torch.ones(1, dtype=torch.float32, device="cuda")
+        elif nvfp4_v:
             v_ref = nvfp4_quant_dequant(value_cache) if nvfp4_ref else None
             v_descale = torch.ones(1, dtype=torch.float32, device="cuda")
         else:
             # A8K4V8: V stays fp8 (v_ref, v_descale from fp8_kv above) in the
             # A8W8 shuffled layout; the reference reads it with its descale.
             v = shuffle_kv_cache(k_ref, v_ref)[1]
-        k_ref = nvfp4_quant_dequant(key_cache) if nvfp4_ref else None
+        if not fp8_k:
+            k_ref = nvfp4_quant_dequant(key_cache) if nvfp4_ref else None
     elif shuffled_kv_cache:
         k, v = shuffle_kv_cache(k_ref, v_ref)
     else:
@@ -376,7 +412,12 @@ _UA_POOL_FIELDS = [
 
 
 def _make_unified_attention_fn(
-    window_size, shuffled_kv_cache, equal_seqlen_q, fp8_pv, backend
+    window_size,
+    shuffled_kv_cache,
+    equal_seqlen_q,
+    fp8_pv,
+    backend,
+    nvfp4_v_token_blocks=False,
 ):
     """Parameterized unified_attention callable for RotatingBufferBench.bench.
 
@@ -421,6 +462,7 @@ def _make_unified_attention_fn(
             v_descale=v_descale,
             q_scales=q_scales,
             force_fp8_pv_on_fp4_kv_cache=fp8_pv,
+            nvfp4_v_token_blocks=nvfp4_v_token_blocks,
             output_scale=output_scale,
             shuffled_kv_cache=shuffled_kv_cache,
             equal_seqlen_q=equal_seqlen_q,
@@ -436,6 +478,8 @@ def _mode_label(args):
         parts.append("a4w4_nvfp4")
     elif args.k4v8:
         parts.append("a8k4v8")
+    elif args.nvfp4_v_tok:
+        parts.append("a8k8v4_vtok" if args.fp8_k else "a8w4_nvfp4_kv_vtok")
     elif args.nvfp4_kv:
         parts.append("a8w4_nvfp4_kv")
     if args.fp8_pv:
@@ -578,12 +622,14 @@ def run_benchmark(custom, args):
             num_blocks,
             # NVFP4 K/V needs no fp8 copy (args.fp8 only quantizes Q there);
             # A8K4V8 needs the fp8 V
-            (args.fp8 and not any_nvfp4) or args.fp8_kv or args.k4v8,
+            (args.fp8 and not any_nvfp4) or args.fp8_kv or args.k4v8 or args.fp8_k,
             args.shuffled_kv_cache,
             nvfp4_kv=any_nvfp4,
             # fp32 dequantized cache copies: only for a correctness check
             nvfp4_ref=args.test,
             nvfp4_v=not args.k4v8,
+            nvfp4_v_token_blocks=args.nvfp4_v_tok,
+            fp8_k=args.fp8_k,
         )
         rot_bufs = bencher.build_pool(
             [pool_gen],
@@ -597,6 +643,7 @@ def run_benchmark(custom, args):
             args.equal_seqlen_q,
             args.fp8_pv,
             args.backend,
+            args.nvfp4_v_tok,
         )
 
         if args.equal_seqlen_q:
@@ -700,7 +747,7 @@ def run_benchmark(custom, args):
                 * HK
                 * (
                     nvfp4_bytes(D_HEAD)
-                    if any_nvfp4
+                    if any_nvfp4 and not args.fp8_k
                     else D_HEAD * entry["k"].element_size()
                 )
             )
@@ -803,6 +850,19 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         help="A8K4V8: Q in FP8, K in NVFP4, V in FP8 (shuffled); needs -block_size 128",
     )
     parser.add_argument(
+        "-nvfp4_v_tok",
+        action="store_true",
+        default=False,
+        help="A8W4 with the token-blocked NVFP4 V (nvfp4_v_token_blocks): Q in FP8, K in NVFP4, V with one "
+        "e4m3 scale per (head dim, 16 tokens); gfx1250 Gluon, needs -block_size 128",
+    )
+    parser.add_argument(
+        "-fp8_k",
+        action="store_true",
+        default=False,
+        help="With -nvfp4_v_tok: keep K in FP8 (fp8 K, token-blocked NVFP4 V)",
+    )
+    parser.add_argument(
         "-nvfp4",
         action="store_true",
         default=False,
@@ -865,6 +925,14 @@ def main(args: list[str] | None = None) -> None:
         raise ValueError(
             "-fp8_pv applies to an NVFP4 KV cache only (-nvfp4 / -nvfp4_kv)."
         )
+    if args.fp8_k and not args.nvfp4_v_tok:
+        raise ValueError("-fp8_k applies to -nvfp4_v_tok only.")
+    if args.nvfp4_v_tok:
+        if args.nvfp4 or args.nvfp4_kv or args.fp8_pv or args.k4v8:
+            raise ValueError(
+                "-nvfp4_v_tok is its own KV format; drop -nvfp4 / -nvfp4_kv / -fp8_pv / -k4v8."
+            )
+        args.nvfp4_kv = True
     if args.k4v8:
         if args.nvfp4 or args.nvfp4_kv or args.fp8_pv:
             raise ValueError(

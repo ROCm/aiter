@@ -191,7 +191,7 @@ class _UAParams(NamedTuple):
     # dtypes and modes
     q_dtype: torch.dtype
     kv_cache_dtype: torch.dtype  # the K cache's
-    # the V cache's; differs from kv_cache_dtype only for A8K4V8 (NVFP4 K, fp8 V)
+    # the V cache's; differs from kv_cache_dtype for A8K4V8 (NVFP4 K, fp8 V) and for FP8 K with a token-blocked NVFP4 V
     v_cache_dtype: torch.dtype
     all_decode: bool  # max_seqlen_q == 1
     # equal_seqlen_q and not all_decode: speculative-decode verify, every seq
@@ -220,6 +220,8 @@ class _UAParams(NamedTuple):
     skip_reduce: bool = False
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
+    # NVFP4 V cache only: the token-blocked layout, one scale per (head dim, 16 tokens)
+    nvfp4_v_token_blocks: bool = False
 
 
 def gfx950_gluon_supported(
@@ -506,6 +508,13 @@ def unified_attention(
     # NVFP4 (uint8 e2m1) KV cache only: run PV as an FP8 WMMA, with P and the upcast,
     # scaled V in e4m3, instead of a BF16 WMMA. Same for A8W4 and A4W4; ignored otherwise.
     force_fp8_pv_on_fp4_kv_cache: bool = False,
+    # NVFP4 (uint8) V cache only: v is in the token-blocked layout that
+    # reshape_and_cache_nvfp4_token_blocked_v writes. A page holds, per head dim, its
+    # 128 token values as e2m1 packed in pairs along the token axis and one e4m3 scale
+    # per 16 tokens (the bytes of an NVFP4 K page of the transposed matrix), so PV runs
+    # as a scaled FP8 x FP4 WMMA, with no bf16 upcast of V. K is FP8 or NVFP4. fp8
+    # queries, 128-token pages, gfx1250 Gluon kernels.
+    nvfp4_v_token_blocks: bool = False,
     # backend
     backend: str | None = None,  # "triton" | "gluon"
     # Epilogue of the Qwen3-Next / Qwen3.5 attention: out * sigmoid(output_gate),
@@ -598,6 +607,11 @@ def unified_attention(
         if k.dtype == torch.uint8 and v.dtype != torch.uint8:
             # A8K4V8: k is [num_blocks, num_kv_heads, block_size, head_size // 2 + head_size // 16]
             v_page_numel = k.shape[1] * k.shape[2] * head_size
+        elif k.dtype != torch.uint8 and v.dtype == torch.uint8:
+            # fp8 K, token-blocked NVFP4 V: v is [num_blocks, num_kv_heads, block_size, head_size // 2 + head_size // 16]
+            v_page_numel = (
+                num_kv_heads * block_size * (head_size // 2 + head_size // 16)
+            )
         else:
             v_page_numel = k.shape[1:].numel()
         assert v.shape[1:].numel() == v_page_numel, (
@@ -644,6 +658,19 @@ def unified_attention(
     num_2d_prgms = total_num_q_blocks * num_kv_heads
 
     # build parameters
+    if nvfp4_v_token_blocks:
+        assert (
+            shuffled_kv_cache
+            and kv_cache_dtype in (torch.uint8, e4m3_dtype)
+            and v.dtype == torch.uint8
+            and q_dtype.itemsize == 1
+            and q_dtype != torch.uint8
+            and block_size == 128
+            and not force_fp8_pv_on_fp4_kv_cache
+        ), (
+            "nvfp4_v_token_blocks needs fp8 queries on an FP8 or NVFP4 K cache and an "
+            "NVFP4 V cache of 128-token pages, without force_fp8_pv_on_fp4_kv_cache"
+        )
     params = _UAParams(
         q=q,
         k=k,
@@ -693,6 +720,7 @@ def unified_attention(
         output_scale=output_scale,
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
+        nvfp4_v_token_blocks=nvfp4_v_token_blocks,
     )
 
     # if batch contains a prefill
@@ -1335,6 +1363,12 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         # the NVFP4 path (packed K, scale layouts; the V upcast for an NVFP4 V) needs the whole VGPR file:
         # one wave per SIMD (2 is 28x slower for A8K4V8 prefill, ~20x for A8W4 decode)
         waves_per_eu = 1
+    elif params.v_cache_dtype == torch.uint8:
+        # fp8 K with a token-blocked NVFP4 V: as the NVFP4 V above
+        num_buffers = 2
+        TILE_SIZE = params.block_size
+        loop_variant = 0
+        waves_per_eu = 1
 
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
@@ -1412,6 +1446,7 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         Q_NVFP4=params.q_dtype == torch.uint8,
         KV_NVFP4=kv_nvfp4,
         V_NVFP4=params.v_cache_dtype == torch.uint8,
+        V_TOKEN_BLOCKS=params.nvfp4_v_token_blocks,
         query_scales_ptr=params.q_scales,
         query_scales_stride_0=(
             params.q_scales.stride(0) if params.q_scales is not None else 0
@@ -1441,7 +1476,7 @@ def _unified_attention_3d_gfx1250(
     NUM_BLOCKS_GATHER_PER_TILE = 1
     QUERY_DTYPE = get_dtype_str(params.q_dtype)
     KV_CACHE_DTYPE = get_dtype_str(params.kv_cache_dtype)
-    # A8K4V8: NVFP4 K, fp8 V
+    # mixed caches: A8K4V8 (NVFP4 K, fp8 V); FP8 K with a token-blocked NVFP4 V
     V_CACHE_DTYPE = (
         get_dtype_str(params.v_cache_dtype)
         if params.v_cache_dtype != params.kv_cache_dtype
@@ -1540,12 +1575,14 @@ def _unified_attention_3d_gfx1250(
         FP8_PV=params.force_fp8_pv_on_fp4_kv_cache
         and params.v_cache_dtype == torch.uint8,
         V_CACHE_DTYPE=V_CACHE_DTYPE,
+        V_TOKEN_BLOCKS=params.nvfp4_v_token_blocks,
         USE_STORE_TDM=True,
         # experiment knob: NVFP4 KV + BF16 PV processed in 2 head-dim halves
         HEAD_SIZE_SPLIT=(
             int(os.environ.get("AITER_UA_FP4_HEAD_SPLIT", "1"))
             if params.v_cache_dtype == torch.uint8
             and not params.force_fp8_pv_on_fp4_kv_cache
+            and not params.nvfp4_v_token_blocks
             else 1
         ),
         WARP_SIZE=WARP_SIZE,
