@@ -883,7 +883,13 @@ def _grouped_a8w4_tdm_moe(
                 _pre is not None
                 and _fusable
                 and not _fused_sh
-                and _quant_mode_early == "fp4"
+                # the router kernel quantized for this call's activation dtype
+                and _pre[1][5].shape[-1]
+                == (
+                    hidden_states.shape[1]
+                    if _quant_mode_early == "fp8"
+                    else hidden_states.shape[1] // 2
+                )
                 and _pre[0] == (int(_align_m), int(contiguous_m), int(wmma_rep))
                 and _pre[1][0].data_ptr() == topk_weight.data_ptr()
                 and _pre[1][1].data_ptr() == topk_ids.data_ptr()
@@ -2633,10 +2639,15 @@ def fused_topk_route_quant_supported(
 _TOPK_ROUTE_QUANT_GEOMETRY: dict = {}
 
 
-def topk_route_quant_decode_geometry(token_num: int, feat_dim: int, topk: int):
-    """``(align_m, contiguous_m, wmma_rep)`` of this row count's fp4 decode call, once an
-    unfused call has run (e.g. the warmup), else None."""
-    return _TOPK_ROUTE_QUANT_GEOMETRY.get((int(token_num), int(feat_dim), int(topk)))
+def topk_route_quant_decode_geometry(
+    token_num: int, feat_dim: int, topk: int, quant_mode: str = "fp4"
+):
+    """``(align_m, contiguous_m, wmma_rep)`` of this row count's decode call in
+    ``quant_mode`` ("fp4" or "fp8"), once an unfused call has run (e.g. the
+    warmup), else None."""
+    return _TOPK_ROUTE_QUANT_GEOMETRY.get(
+        (int(token_num), int(feat_dim), int(topk), quant_mode)
+    )
 
 
 def fused_topk_route_quant(
@@ -2674,9 +2685,9 @@ def fused_topk_route_quant(
     token_num, feat_dim = hidden_states.shape
     experts = int(gating_output.shape[1]) - int(shared)
     n_out = int(topk) + int(shared)
-    if quant_mode == "fp4" and not shared:
+    if not shared:
         _TOPK_ROUTE_QUANT_GEOMETRY.setdefault(
-            (int(token_num), int(feat_dim), int(topk)),
+            (int(token_num), int(feat_dim), int(topk), quant_mode),
             (int(align_m), int(contiguous_m), int(wmma_rep)),
         )
     if topk_weights is None:

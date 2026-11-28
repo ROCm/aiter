@@ -214,15 +214,56 @@ def _rstd_rows(ssq_ptr, stride_sm, M, eps, K: gl.constexpr, BLOCK_M: gl.constexp
 
 
 @gluon.jit
+def _route_quant(xv, NUM_WARPS: gl.constexpr, FP8: gl.constexpr):
+    """MXFP4 (FP8 0) or MXFP8 e4m3 (FP8 1) quant of one row x[t] ([FEAT // 32, 32], QL): (payload dwords
+    [FEAT // 32, 4 or 8], their dword offsets in the grouped row, e8m0 dwords [FEAT // 128], their index), as
+    moe_topk_route_quant writes them (RoundUp e8m0 of amax / max_pos)."""
+    SL: gl.constexpr = gl.BlockedLayout([1, 1], [8, 4], [NUM_WARPS, 1], [1, 0])
+    amax = gl.max(gl.abs(xv.to(gl.float32)), axis=1)
+    if FP8:
+        work = (amax * 0.0022321429569274187).to(gl.int32, bitcast=True)  # * 1/448 (0x3B124925)
+    else:
+        work = (amax * 0.16666667163372040).to(gl.int32, bitcast=True)  # * 1/6 (0x3E2AAAAB)
+    bexp = (work >> 23) & 0xFF
+    e8 = gl.where((work & 0x7FFFFF) != 0, bexp + 1, bexp)  # RoundUp e8m0
+    e8 = gl.minimum(gl.maximum(e8, 0), 255)
+    e8s = gl.convert_layout(e8, gl.SliceLayout(1, SL))
+    sc4 = gl.full([FEAT // 32, 4], 0, gl.int32, SL) + e8s[:, None]
+    PB: gl.constexpr = 16 + 16 * FP8  # payload bytes a 32-element block
+    if FP8:
+        payload = gl.amd.gfx1250.scaled_downcast(xv, sc4.to(gl.uint8), "e4m3", axis=1)  # [64, 32] e4m3
+        payload = payload.to(gl.uint8, bitcast=True)
+    else:
+        payload = gl.amd.gfx1250.scaled_downcast(xv, sc4.to(gl.uint8), "e2m1", axis=1)  # [64, 16] u8
+    VL: gl.constexpr = gl.BlockedLayout([1, PB], [32, 1], [NUM_WARPS, 1], [1, 0])
+    payload = gl.convert_layout(payload, VL).to(gl.int32)
+    VL3: gl.constexpr = gl.BlockedLayout([1, PB // 4, 4], [32, 1, 1], [NUM_WARPS, 1, 1], [2, 1, 0])
+    p3 = gl.convert_layout(gl.reshape(payload, [FEAT // 32, PB // 4, 4]), VL3)
+    bsh = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, VL3)))
+    payload = gl.sum(p3 << (bsh[None, None, :] * 8), axis=2)  # [64, PB // 4] dwords
+    PW: gl.constexpr = payload.type.layout
+    pr = gl.arange(0, FEAT // 32, layout=gl.SliceLayout(1, PW))
+    pc = gl.arange(0, PB // 4, layout=gl.SliceLayout(0, PW))
+    poffs = pr[:, None] * (PB // 4) + pc[None, :]
+    DL: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NUM_WARPS, 1], [1, 0])
+    e8d = gl.convert_layout(gl.reshape(e8, [FEAT // 128, 4]), DL)
+    sh = gl.arange(0, 4, layout=gl.SliceLayout(0, DL))
+    sdw = gl.sum(e8d << (sh[None, :] * 8), axis=1)  # [16] e8m0 dwords
+    sdi = gl.arange(0, FEAT // 128, layout=gl.SliceLayout(1, DL))
+    return payload, poffs, sdw, sdi
+
+
+@gluon.jit
 def _route_tile_v2(
     u, x_ptr, logits_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr, scale_ptr, fws_ptr,
     ws_ptr, lsc_ptr, M: gl.constexpr, stride_xm, LSC_STRIDE: gl.constexpr, ALIGN_M: gl.constexpr,
     WMMA_REP: gl.constexpr, HAS_NVR: gl.constexpr, NUM_WARPS: gl.constexpr, RPT: gl.constexpr,
     ssq_ptr=None, nw_ptr=None, stride_sm=0, eps=0.0, NSSQ: gl.constexpr = 1, PRENORM: gl.constexpr = 0,
     LATE_WAIT: gl.constexpr = 0,
+    FP8: gl.constexpr = 0,
 ):
-    """fold 1's route tile (topkGatingSoftmax<renorm> top-8, routing tables, MXFP4 activation quant to the
-    grouped rows), bit for bit, with the handoffs above."""
+    """fold 1's route tile (topkGatingSoftmax<renorm> top-8, routing tables, MXFP4 or (FP8) MXFP8 activation quant
+    to the grouped rows), bit for bit, with the handoffs above."""
     G: gl.constexpr = TOPK // RPT  # route tiles a row
     NT: gl.constexpr = M * G
     CH: gl.constexpr = (EXPERTS + NT - 1) // NT  # masked_m / psum entries a tile writes
@@ -231,9 +272,8 @@ def _route_tile_v2(
     t = u // G
     g = u - t * G
 
-    # ---- 1. MXFP4 quant of x[t] (needs nothing: runs under the GEMMs) ---------------------------------
+    # ---- 1. MXFP4 / MXFP8 quant of x[t] (needs nothing: runs under the GEMMs) -------------------------
     QL: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [NUM_WARPS, 1], [1, 0])
-    SL: gl.constexpr = gl.BlockedLayout([1, 1], [8, 4], [NUM_WARPS, 1], [1, 0])
     qr = gl.arange(0, FEAT // 32, layout=gl.SliceLayout(1, QL))
     qc = gl.arange(0, 32, layout=gl.SliceLayout(0, QL))
     xv = gl.amd.gfx1250.buffer_load(x_ptr + t.to(gl.int64) * stride_xm, qr[:, None] * 32 + qc[None, :])
@@ -244,29 +284,7 @@ def _route_tile_v2(
         rs = gl.rsqrt(gl.sum(gl.load(ssq_ptr + t.to(gl.int64) * stride_sm + sci), axis=0) / FEAT + eps)
         wv = gl.amd.gfx1250.buffer_load(nw_ptr, qr[:, None] * 32 + qc[None, :]).to(gl.float32) + 1.0
         xv = (xv.to(gl.float32) * rs * wv).to(xv.dtype)
-    amax = gl.max(gl.abs(xv.to(gl.float32)), axis=1)
-    work = (amax * 0.16666667163372040).to(gl.int32, bitcast=True)  # * 1/6 (0x3E2AAAAB)
-    bexp = (work >> 23) & 0xFF
-    e8 = gl.where((work & 0x7FFFFF) != 0, bexp + 1, bexp)  # RoundUp e8m0
-    e8 = gl.minimum(gl.maximum(e8, 0), 255)
-    e8s = gl.convert_layout(e8, gl.SliceLayout(1, SL))
-    sc4 = gl.full([FEAT // 32, 4], 0, gl.int32, SL) + e8s[:, None]
-    payload = gl.amd.gfx1250.scaled_downcast(xv, sc4.to(gl.uint8), "e2m1", axis=1)  # [64, 16] u8
-    VL: gl.constexpr = gl.BlockedLayout([1, 16], [32, 1], [NUM_WARPS, 1], [1, 0])
-    payload = gl.convert_layout(payload, VL).to(gl.int32)
-    VL3: gl.constexpr = gl.BlockedLayout([1, 4, 4], [32, 1, 1], [NUM_WARPS, 1, 1], [2, 1, 0])
-    p3 = gl.convert_layout(gl.reshape(payload, [FEAT // 32, 4, 4]), VL3)
-    bsh = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, VL3)))
-    payload = gl.sum(p3 << (bsh[None, None, :] * 8), axis=2)  # [64, 4] dwords
-    PW: gl.constexpr = payload.type.layout
-    pr = gl.arange(0, FEAT // 32, layout=gl.SliceLayout(1, PW))
-    pc = gl.arange(0, 4, layout=gl.SliceLayout(0, PW))
-    poffs = pr[:, None] * 4 + pc[None, :]
-    DL: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NUM_WARPS, 1], [1, 0])
-    e8d = gl.convert_layout(gl.reshape(e8, [FEAT // 128, 4]), DL)
-    sh = gl.arange(0, 4, layout=gl.SliceLayout(0, DL))
-    sdw = gl.sum(e8d << (sh[None, :] * 8), axis=1)  # [16] e8m0 dwords
-    sdi = gl.arange(0, FEAT // 128, layout=gl.SliceLayout(1, DL))
+    payload, poffs, sdw, sdi = _route_quant(xv, NUM_WARPS, FP8)
 
     if HAS_NVR:
         nvr = gl.load(nvr_ptr)
@@ -360,7 +378,7 @@ def _route_tile_v2(
     if t < nvr:
         for k in gl.static_range(RPT):
             r = _pick(rows_r, wk, g * RPT + k)
-            gl.amd.gfx1250.buffer_store(payload, pay_ptr, r * (FEAT // 8) + poffs)
+            gl.amd.gfx1250.buffer_store(payload, pay_ptr, r * (FEAT // 8 * (1 + FP8)) + poffs)
             tile = r // (16 * WMMA_REP)
             rit = r - tile * (16 * WMMA_REP)
             base = tile * (16 * WMMA_REP) * 16 + (rit // 16) * 16 + (rit % 16)
@@ -398,6 +416,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
     ssq_ptr=None, nw_ptr=None, stride_sm=0, eps=0.0, NSSQ: gl.constexpr = 1, PRENORM: gl.constexpr = 0,
     LATE_WAIT: gl.constexpr = 0, XCD_RANKS: gl.constexpr = 0, CNT_SPLIT: gl.constexpr = 1,
     EARLY_RSTD: gl.constexpr = 0,
+    FP8: gl.constexpr = 0,
 ):
     # EARLY_RSTD (AITER_ROUTER_SHARED_V2_EARLY_RSTD, with PRENORM): the post-norm rstd's loads go out after the units'
     # weight loads, not after their GEMM. Bitwise.
@@ -460,7 +479,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
     if pid < NQ:
         _route_tile_v2(pid, x_ptr, logits_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr,
                        scale_ptr, fws_ptr, ws_ptr, lsc_ptr, M, stride_xm, LSC_STRIDE, ALIGN_M, WMMA_REP, HAS_NVR,
-                       NUM_WARPS, RPT, ssq_ptr, nw_ptr, stride_sm, eps, NSSQ, PRENORM, LATE_WAIT)
+                       NUM_WARPS, RPT, ssq_ptr, nw_ptr, stride_sm, eps, NSSQ, PRENORM, LATE_WAIT, FP8)
     # gate/up unit: h[:, g*HG : g*HG+HG] = silu(gate) * up (gate, up rounded to bf16 first, as
     # gemm_a16w16_gated), device-scope stores, then one arrival a wave
     g = pid - PQ0
@@ -611,6 +630,7 @@ def _route_tile_wide(
     ws_ptr, lsc_ptr, M: gl.constexpr, stride_xm, LSC_STRIDE: gl.constexpr, ALIGN_M: gl.constexpr,
     WMMA_REP: gl.constexpr, HAS_NVR: gl.constexpr, NUM_WARPS: gl.constexpr, RPT: gl.constexpr, WPE: gl.constexpr,
     LATE_WAIT: gl.constexpr = 0,
+    FP8: gl.constexpr = 0,
 ):
     """`_route_tile_v2` for 17 .. 64 rows (token mask planes, any power-of-two align_m)."""
     G: gl.constexpr = TOPK // RPT  # route tiles a row
@@ -620,35 +640,12 @@ def _route_tile_wide(
     t = u // G
     g = u - t * G
 
-    # ---- 1. MXFP4 quant of x[t] (needs nothing: runs under the GEMMs) ---------------------------------
+    # ---- 1. MXFP4 / MXFP8 quant of x[t] (needs nothing: runs under the GEMMs) -------------------------
     QL: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [NUM_WARPS, 1], [1, 0])
-    SL: gl.constexpr = gl.BlockedLayout([1, 1], [8, 4], [NUM_WARPS, 1], [1, 0])
     qr = gl.arange(0, FEAT // 32, layout=gl.SliceLayout(1, QL))
     qc = gl.arange(0, 32, layout=gl.SliceLayout(0, QL))
     xv = gl.amd.gfx1250.buffer_load(x_ptr + t.to(gl.int64) * stride_xm, qr[:, None] * 32 + qc[None, :])
-    amax = gl.max(gl.abs(xv.to(gl.float32)), axis=1)
-    work = (amax * 0.16666667163372040).to(gl.int32, bitcast=True)  # * 1/6 (0x3E2AAAAB)
-    bexp = (work >> 23) & 0xFF
-    e8 = gl.where((work & 0x7FFFFF) != 0, bexp + 1, bexp)  # RoundUp e8m0
-    e8 = gl.minimum(gl.maximum(e8, 0), 255)
-    e8s = gl.convert_layout(e8, gl.SliceLayout(1, SL))
-    sc4 = gl.full([FEAT // 32, 4], 0, gl.int32, SL) + e8s[:, None]
-    payload = gl.amd.gfx1250.scaled_downcast(xv, sc4.to(gl.uint8), "e2m1", axis=1)  # [64, 16] u8
-    VL: gl.constexpr = gl.BlockedLayout([1, 16], [32, 1], [NUM_WARPS, 1], [1, 0])
-    payload = gl.convert_layout(payload, VL).to(gl.int32)
-    VL3: gl.constexpr = gl.BlockedLayout([1, 4, 4], [32, 1, 1], [NUM_WARPS, 1, 1], [2, 1, 0])
-    p3 = gl.convert_layout(gl.reshape(payload, [FEAT // 32, 4, 4]), VL3)
-    bsh = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, VL3)))
-    payload = gl.sum(p3 << (bsh[None, None, :] * 8), axis=2)  # [64, 4] dwords
-    PW: gl.constexpr = payload.type.layout
-    pr = gl.arange(0, FEAT // 32, layout=gl.SliceLayout(1, PW))
-    pc = gl.arange(0, 4, layout=gl.SliceLayout(0, PW))
-    poffs = pr[:, None] * 4 + pc[None, :]
-    DL: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NUM_WARPS, 1], [1, 0])
-    e8d = gl.convert_layout(gl.reshape(e8, [FEAT // 128, 4]), DL)
-    sh = gl.arange(0, 4, layout=gl.SliceLayout(0, DL))
-    sdw = gl.sum(e8d << (sh[None, :] * 8), axis=1)  # [16] e8m0 dwords
-    sdi = gl.arange(0, FEAT // 128, layout=gl.SliceLayout(1, DL))
+    payload, poffs, sdw, sdi = _route_quant(xv, NUM_WARPS, FP8)
 
     if HAS_NVR:
         nvr = gl.load(nvr_ptr)
@@ -755,7 +752,7 @@ def _route_tile_wide(
     if t < nvr:
         for k in gl.static_range(RPT):
             r = _pick(rows_r, wk, g * RPT + k)
-            gl.amd.gfx1250.buffer_store(payload, pay_ptr, r * (FEAT // 8) + poffs)
+            gl.amd.gfx1250.buffer_store(payload, pay_ptr, r * (FEAT // 8 * (1 + FP8)) + poffs)
             tile = r // (16 * WMMA_REP)
             rit = r - tile * (16 * WMMA_REP)
             base = tile * (16 * WMMA_REP) * 16 + (rit // 16) * 16 + (rit % 16)
@@ -793,7 +790,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2w_kernel(
     OP_B2: gl.constexpr, STORE1: gl.constexpr, TIMEOUT_NS: gl.constexpr, H_CACHE: gl.constexpr,
     LSC_STRIDE: gl.constexpr, ALIGN_M: gl.constexpr, WMMA_REP: gl.constexpr, HAS_NVR: gl.constexpr,
     RPT: gl.constexpr, MB: gl.constexpr, WPE: gl.constexpr,
-    LATE_WAIT: gl.constexpr = 0, XCD_RANKS: gl.constexpr = 0, CNT_SPLIT: gl.constexpr = 1,
+    LATE_WAIT: gl.constexpr = 0, XCD_RANKS: gl.constexpr = 0, CNT_SPLIT: gl.constexpr = 1, FP8: gl.constexpr = 0,
 ):
     KD: gl.constexpr = NGU // 2
     N_GU: gl.constexpr = NGU // ROWS_G
@@ -835,7 +832,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2w_kernel(
     if pid < NQ:
         _route_tile_wide(pid, x_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr, scale_ptr,
                          fws_ptr, ws_ptr, lsc_ptr, M, stride_xm, LSC_STRIDE, ALIGN_M, WMMA_REP, HAS_NVR, NUM_WARPS,
-                         RPT, WPE, LATE_WAIT)
+                         RPT, WPE, LATE_WAIT, FP8)
     # gate/up unit (weight rows gu * ROWS_G .., M blocks gh * GB ..): h = silu(gate) * up, then one arrival a wave
     GB: gl.constexpr = (MB + 1) // 2
     g = pid - PQ0
