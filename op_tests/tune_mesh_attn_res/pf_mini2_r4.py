@@ -21,6 +21,7 @@ _D = "/home/mvedenev/scratch/ar_sweep/mini_e2e_tp8"; _S = os.path.dirname(_D)
 for _p in (_D, os.path.join(_S, "flydsl_ar"), os.path.join(_S, "flydsl_attnres")): sys.path.insert(0, _p)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EPI = {k: int(v) for k, v in (kv.split("=") for kv in os.environ.get("EPI", "").split(",") if kv)}
+GRID = int(os.environ.get("GRID", "0"))  # fused arm grid_cap pin (0 = facade default)
 os.environ["AITER_TREE"] = TREE
 WORLD = 8; H = 7168; NVB = 8; NB = 9; SE = 1e-6; OE = 1e-6
 KPREV, KNEXT = 3584, 2048
@@ -125,7 +126,7 @@ def _worker(rank):
         from attnres_mesh import FlyQuickAllReduceAttnRes
         fm = FlyQuickAllReduceAttnRes(group=group, device=dev, rank=rank, world_size=WORLD, algorithm="mesh", nvb=NVB,
                                       super_tile=1, reread=True, write_bank=False, out_norm=True, hiddens=(H,), min_bytes=0,
-                                      **({"epi_kw": EPI} if EPI else {}))
+                                      **({"epi_kw": EPI} if EPI else {}), **({"grid_cap": GRID} if GRID else {}))
         def op():
             fm.allreduce_attn_res(inp, prefix_in, bank, cwf, owb, OE, SE, out=out, prefix_out=pout)
             return out
@@ -177,4 +178,4 @@ if __name__ == "__main__":
     res = [r.get() for r in [pool.apply_async(_worker, args=(i,)) for i in range(WORLD)]]
     pool.close(); pool.join()
     m, ci, err, note = [r for r in res if r is not None][0]
-    print(f"PF {'graph' if GRAPH else 'eager'} ARM={ARM} EPI={os.environ.get('EPI', '')} M={M} {m:.1f}us +/-{ci:.1f} err={err:.4f}{note}", flush=True)
+    print(f"PF {'graph' if GRAPH else 'eager'} ARM={ARM} EPI={os.environ.get('EPI', '')} GRID={GRID or 'def'} M={M} {m:.1f}us +/-{ci:.1f} err={err:.4f}{note}", flush=True)

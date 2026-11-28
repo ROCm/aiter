@@ -229,6 +229,7 @@ class MeshAttnResEpilogue:
         xpose_chunk: int = _XPOSE_CHUNK,
         stash_dma: bool = False,
         rs_ahead: bool = False,
+        pipe_rows: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -380,6 +381,18 @@ class MeshAttnResEpilogue:
         # AG slot must be read out before the next RS publish) nor pf_rs (its
         # windows would be the next tile's while this tile's are still live).
         self.rs_ahead = bool(rs_ahead)
+        # Row software pipeline (round 4b, default off): once row r's bank rows
+        # are scored, the raw loads of row r+1's first ``pipe_rows`` bank rows
+        # are issued and carried in VGPRs (4 per row) across row r's
+        # reductions, mix and store, so their HBM latency leaves row r+1's
+        # dependency chain. Same loads, same widening, same bits. Rows scored
+        # by pf_rs/pf_ag need none; not built for the fuse_norm pipeline or
+        # stash_dma (which moves the same latency through LDS).
+        self.pipe_rows = int(pipe_rows)
+        if not 0 <= self.pipe_rows <= self.nvb:
+            raise ValueError(f"pipe_rows must be in [0, nvb={self.nvb}]")
+        if self.pipe_rows and (self.fuse_norm or self.stash_dma):
+            raise ValueError("pipe_rows is not built with fuse_norm or stash_dma")
         if self.rs_ahead and (self.lazy_ag or self.pf_rs):
             raise ValueError("rs_ahead needs lazy_ag off and pf_rs == 0")
         if self.stash_dma and (
@@ -423,6 +436,8 @@ class MeshAttnResEpilogue:
             tag += "_dma"
         if self.rs_ahead:
             tag += "_rsa"
+        if self.pipe_rows:
+            tag += f"_pipe{self.pipe_rows}"
         return tag
 
     def spec(self) -> dict:
@@ -453,6 +468,8 @@ class MeshAttnResEpilogue:
             spec.update(early_prefix=True)
         if self.rs_ahead:
             spec.update(rs_ahead=True)
+        if self.pipe_rows:
+            spec.update(pipe_rows=self.pipe_rows)
         return spec
 
     def bind(self, **kwargs):
@@ -606,6 +623,7 @@ class _BoundMeshAttnRes:
             # the reloads in _agg_row must see these stores
             rocdl.s_waitcnt(vmcnt=0)
             gathered = None
+        self._pipe = {}
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
 
@@ -825,10 +843,12 @@ class _BoundMeshAttnRes:
         slot = fx.Int32((j * epi.atoms_per_row + a) * epi.block) + self.tid
         return fx.Int32(epi.stash_base) + slot * fx.Int32(ATOM_I32)
 
-    def _bank_row_stashed(self, tile, r, j):
-        """Bank row *j* of row *r* from HBM, widened, with its raw bits parked
-        in this thread's stash slot for the mix (``stash_rows``)."""
-        raws = self._bank_row_raw(tile, r, j)
+    def _bank_row_stashed(self, tile, r, j, raws=None):
+        """Bank row *j* of row *r* from HBM (or *raws*, its ``pipe_rows``
+        loads issued a row earlier), widened, with its raw bits parked in this
+        thread's stash slot for the mix (``stash_rows``)."""
+        if raws is None:
+            raws = self._bank_row_raw(tile, r, j)
         for a in range_constexpr(self.epi.atoms_per_row):
             bits = fx.Vector(raws[a]).bitcast(fx.Float32)
             off = self._stash_off(j, a)
@@ -1003,15 +1023,26 @@ class _BoundMeshAttnRes:
             for j in range_constexpr(epi.nvb):
                 # Emitted inside the loop when re-reading, so each row's load is
                 # adjacent to its only two uses instead of spanning all nvb rows.
+                piped = self._pipe.pop(j, None) if const_expr(epi.pipe_rows) else None
                 if const_expr(epi.stash_dma):
                     row = self._stash_row(j)
                 elif const_expr(rows is None and j < epi.stash_rows):
-                    row = self._bank_row_stashed(tile, r, j)
+                    row = self._bank_row_stashed(tile, r, j, piped)
+                elif const_expr(piped is not None):
+                    row = [atom_bf16_to_f32(x) for x in piped]
                 else:
                     row = self._bank_row(tile, r, j) if rows is None else rows[j]
                 d, s = self._row_dot_sq(row)
                 dots.append(d)
                 sqs.append(s)
+            if const_expr(
+                epi.pipe_rows and rows is None and epi.n_pf <= r + 1 < epi.rows_per_tile
+            ):
+                # row r's bank rows are scored: start row r+1's first loads
+                self._pipe = {
+                    j: self._bank_row_raw(tile, r + 1, j)
+                    for j in range_constexpr(epi.pipe_rows)
+                }
             d, s = self._row_dot_sq(pv)
             dots.append(d)
             sqs.append(s)
