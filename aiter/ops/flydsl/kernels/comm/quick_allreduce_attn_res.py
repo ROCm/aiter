@@ -232,6 +232,7 @@ class MeshAttnResEpilogue:
         pipe_rows: int = 0,
         pre_ld: bool = False,
         late_pout: bool = False,
+        late_out: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -406,6 +407,13 @@ class MeshAttnResEpilogue:
         # addresses (prefix_out is never read back here), same bits.
         self.pre_ld = bool(pre_ld)
         self.late_pout = bool(late_pout)
+        # ``late_out``: row r's out store is issued in row r+1 next to
+        # ``late_pout``'s store (after r+1's score loop), not right before
+        # r+1's prefix_in load, so that load's wait no longer covers the
+        # store's ack. 4 VGPRs carried; the tile's last row stores at the end.
+        self.late_out = bool(late_out)
+        if self.late_out and (self.fuse_norm or self.early_prefix):
+            raise ValueError("late_out is not built with fuse_norm or early_prefix")
         if (self.pre_ld or self.late_pout) and (self.fuse_norm or self.early_prefix):
             raise ValueError("pre_ld / late_pout are not built with fuse_norm or early_prefix")
         if self.rs_ahead and (self.lazy_ag or self.pf_rs):
@@ -457,6 +465,8 @@ class MeshAttnResEpilogue:
             tag += "_pld"
         if self.late_pout:
             tag += "_lpo"
+        if self.late_out:
+            tag += "_lou"
         return tag
 
     def spec(self) -> dict:
@@ -493,6 +503,8 @@ class MeshAttnResEpilogue:
             spec.update(pre_ld=True)
         if self.late_pout:
             spec.update(late_pout=True)
+        if self.late_out:
+            spec.update(late_out=True)
         return spec
 
     def bind(self, **kwargs):
@@ -648,8 +660,10 @@ class _BoundMeshAttnRes:
             gathered = None
         self._pipe = {}
         self._pre = None
+        self._out_pend = None
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
+        self._flush_out(tile)
 
     def _prefix_pass(self, tile, gathered):
         """``early_prefix``: prefix_out = bf16(prefix_in + bf16(all-reduce)) for
@@ -1001,6 +1015,14 @@ class _BoundMeshAttnRes:
         gpu.barrier()
         return _block_reduce_read(2 * n_rows, tid=self.tid, block=epi.block, lds=lds)
 
+    def _flush_out(self, tile):
+        """``late_out``: issue the previous row's deferred out store."""
+        if const_expr(self._out_pend is not None):
+            idx, out = self._out_pend
+            self._out_pend = None
+            for a in range_constexpr(self.epi.atoms_per_row):
+                self.io.store(self.out_buf, tile, idx[a], out[a])
+
     def _row_mid_io(self, tile, r, idx, packed):
         """``late_pout``'s prefix_out store and ``pre_ld``'s load of the next
         row's prefix_in, once this row's bank loads are issued and scored."""
@@ -1009,6 +1031,7 @@ class _BoundMeshAttnRes:
         if const_expr(epi.late_pout):
             for a in range_constexpr(apr):
                 self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
+        self._flush_out(tile)
         if const_expr(epi.pre_ld and r + 1 < epi.rows_per_tile):
             self._pre = [
                 self.io.load(self.prefix_in_buf, tile, (r + 1) * apr + a)
@@ -1163,8 +1186,11 @@ class _BoundMeshAttnRes:
             out = scale_by_weight(mix, scale, self.ow_atoms)
         else:
             out = pack_bf16(mix)
-        for a in range_constexpr(apr):
-            self.io.store(self.out_buf, tile, idx[a], out[a])
+        if const_expr(epi.late_out):
+            self._out_pend = (idx, out)
+        else:
+            for a in range_constexpr(apr):
+                self.io.store(self.out_buf, tile, idx[a], out[a])
 
         if const_expr(epi.n_waves > 1 and not epi.out_norm):
             # With the output norm on, its own reduction's barrier is what
