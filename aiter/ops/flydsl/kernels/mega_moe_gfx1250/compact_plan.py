@@ -27,6 +27,10 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    flush_lds_store,
+    get_flush_lds_size,
+)
 from aiter.ops.flydsl.kernels.quant_utils import (
     emit_cvt_scalef32_pk8_fp4_bf16,
     emit_mx_e8m0_scale,
@@ -110,12 +114,16 @@ def compact_plan_lds_bytes(
     emit_runs: bool = True,
     s1f: bool = True,
     use_sparse: bool = False,
+    plan_waves: int = PLAN_WAVES,
 ) -> int:
     """Upper bound on the dynamic LDS (bytes) ``compile_tdm_compact_plan``
     allocates for these parameters. Mirrors its ``smem.allocate`` calls and
     their alignments; keep it in sync with that function. The dominant term is
     ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
-    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits."""
+    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits.
+
+    ``plan_waves`` is the launch width; it only sizes the ``flush_lds_store``
+    scratch, and the default (the widest plan) bounds every launch."""
 
     def _al(off: int, a: int) -> int:
         return (off + a - 1) // a * a
@@ -140,6 +148,7 @@ def compact_plan_lds_bytes(
     off = _al(off, 16) + segs * 4  # total
     off = _al(off, 16) + segs * 4  # pref
     off = _al(off, 128) + npes * hist_dwords * 4  # matrix
+    off = _al(off, 16) + get_flush_lds_size(max(npes, int(plan_waves)))  # flush
     if merge_routes:
         off = _al(off, 16) + chunk_cap * 4  # routes
     if use_sparse:  # pack + recv (opt-in only)
@@ -593,6 +602,16 @@ def compile_tdm_compact_plan(
         rocdl.s_barrier_wait(-1)
         fx.memory_fence(ordering=fx.AtomicOrdering.SeqCst, syncscope="singlethread")
 
+    def _lds_to_tdm_barrier(lds_flush, wave):
+        """_lds_barrier before a TDM store reads the LDS this block wrote.
+
+        On gfx1250 a TDM store can read stale LDS after DS stores from
+        several waves, s_wait_dscnt 0 and a barrier (#8737). Every wave
+        flushes its own DS stores with flush_lds_store first, so every
+        wave of the block calls this, not only the issuing ones."""
+        flush_lds_store(lds_flush + wave * fx.Int32(4))
+        _lds_barrier()
+
     def _tdiv(x):
         return x >> fx.Int32(tm_shift) if tm_pow2 else x // fx.Int32(tile_m)
 
@@ -673,6 +692,8 @@ def compile_tdm_compact_plan(
         total_ptr = smem.allocate(segs * 4, 16)._ptr
         pref_ptr = smem.allocate(segs * 4, 16)._ptr
         matrix_ptr = smem.allocate(npes * hist_dwords * 4, 128)._ptr
+        flush_ptr = smem.allocate(get_flush_lds_size(plan_waves), 16)._ptr
+        lds_flush = fx.Int32(fx.ptrtoint(flush_ptr))
         lds_hist = fx.Int64(fx.ptrtoint(hist_ptr))
         lds_total = fx.Int64(fx.ptrtoint(total_ptr))
         lds_pref = fx.Int64(fx.ptrtoint(pref_ptr))
@@ -1042,7 +1063,7 @@ def compile_tdm_compact_plan(
                         comm_ops.store_i32_lds(
                             lds_pack + fx.Int64(slot + 1) * 4, packed
                         )
-                _lds_barrier()
+                _lds_to_tdm_barrier(lds_flush, warp_u)
                 tdm_rows = row_dwords // 32
                 if warp < npes:
                     peer_hist = lsa(warp, hist_off) + fx.Int64(rank * row_dwords * 4)
@@ -1063,7 +1084,7 @@ def compile_tdm_compact_plan(
                         comm_ops.store_i32_lds(
                             slot_addr, comm_ops.load_i32_lds(slot_addr) | tag
                         )
-                    _lds_barrier()
+                _lds_to_tdm_barrier(lds_flush, warp_u)
                 if warp < npes:
                     peer_hist = lsa(warp, hist_off) + fx.Int64(rank * row_dwords * 4)
                     TDM.tdm_store(
