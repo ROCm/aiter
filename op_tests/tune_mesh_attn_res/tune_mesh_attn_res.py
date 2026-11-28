@@ -798,6 +798,19 @@ def ab(ctl, args, log):
     named = [("baseline", BASELINE), ("ladder_default", LADDER_DEFAULT)]
     for i, s in enumerate(args.configs):
         named.append((f"cand{i}", parse_cfg(s)))
+    if args.from_tune:
+        # the top-N distinct passing configs of a tune run, fastest first
+        tr = json.load(open(os.path.join(args.from_tune, "tune_result.json")))
+        best = {}
+        for o in tr["observations"]:
+            if o["status"] == "ok":
+                k = cfg_key(o["config"])
+                if k not in best or o["value_ms"] < best[k][0]:
+                    best[k] = (o["value_ms"], o["config"])
+        seen = {cfg_key(c) for _n, c in named}
+        top = [c for k, (_v, c) in sorted(best.items(), key=lambda kv: kv[1][0]) if k not in seen]
+        for i, c in enumerate(top[: args.top]):
+            named.append((f"top{i + 1}", {k: c[k] for k in KNOBS if k in c}))
     keys = []
     for name, cfg in named:
         k = cfg_key(cfg)
@@ -836,7 +849,7 @@ def tune_round(ctl, args, log):
     budget = Budget(evaluations=args.budget, seconds=args.seconds)
     t0 = time.time()
     res = tune(
-        space, backend, strategy="hill", budget=budget, seed=args.seed, ladder=ladder,
+        space, backend, strategy=args.strategy, budget=budget, seed=args.seed, ladder=ladder,
         # a climber stage (all single-knob moves, a combination re-sweep) is
         # asked as one batch, so its configs are timed interleaved
         batch=args.batch,
@@ -845,7 +858,7 @@ def tune_round(ctl, args, log):
         confirm=args.confirm, confirm_rounds=args.confirm_rounds,
         cache_path=os.path.join(args.out_dir, "eval_cache.json"),
         reject_spill=False,  # the shipping build spills by design (module doc), see README
-        strategy_options={"start": base_g},
+        strategy_options={"start": base_g} if args.strategy == "hill" else None,
         baseline=base_g,
         environment={"src_id": src_id(), "fixes": fixes},
     )
@@ -894,7 +907,7 @@ def main():
     ap.add_argument("--mode", choices=("tune", "ab", "planted"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
-    ap.add_argument("--strategy", default="hill", choices=("hill",))
+    ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive"))
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
     ap.add_argument("--seconds", type=float, default=None)
@@ -905,6 +918,8 @@ def main():
     ap.add_argument("--confirm-rounds", type=int, default=6)
     ap.add_argument("--rounds", type=int, default=6, help="ab mode: interleaved batches")
     ap.add_argument("--configs", nargs="*", default=[], help="ab mode: k=v,k=v overrides of the baseline")
+    ap.add_argument("--from-tune", default="", help="ab mode: take the top configs of this tune run dir")
+    ap.add_argument("--top", type=int, default=3)
     ap.add_argument("--fix", nargs="*", default=[])
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--max-engines", type=int, default=24)
