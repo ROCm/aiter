@@ -237,6 +237,7 @@ class MeshAttnResEpilogue:
         pf_stash: bool = False,
         help_bal: int = 0,
         helper_pf: bool = False,
+        park_ag: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -316,6 +317,13 @@ class MeshAttnResEpilogue:
         # each of its rows has only the prefix's two sums, the mix and the norm
         # left. One window per row of the tile.
         self.helper_pf = bool(helper_pf)
+        # ``park_ag`` (default off): the gathered tile (one f16 atom per row,
+        # 32 VGPRs at TP8) is stored into this thread's own out slots right
+        # after the all-gather and each row reloads its atom next to its
+        # prefix_in load (same round trip); the row's out store overwrites the
+        # slot afterwards. Frees those VGPRs across the rows so the bank loads
+        # need not be batched. Same bits.
+        self.park_ag = bool(park_ag)
         if self.helper_pf and self.n_waves < 2:
             raise ValueError("helper_pf needs a multi-wave block")
         n_win = self.rows_per_tile if self.helper_pf else self.n_pf
@@ -444,6 +452,8 @@ class MeshAttnResEpilogue:
         # num_tiles + ceil(num_tiles / S) fits the grid (1024 < M < 2048 at
         # grid 256). Same per-row restrictions as ``helpers``.
         self.help_bal = int(help_bal)
+        if self.park_ag and (self.fuse_norm or self.early_prefix or self.lazy_ag):
+            raise ValueError("park_ag is not built with fuse_norm, early_prefix or lazy_ag")
         if self.helper_pf and (self.n_pf or not (self.helpers or self.help_bal)):
             raise ValueError("helper_pf needs helpers or help_bal and no pf_rs/pf_ag")
         if self.help_bal and (self.helpers or self.n_pf or self.pipe_rows or self.pre_ld
@@ -518,6 +528,8 @@ class MeshAttnResEpilogue:
             tag += f"_hb{self.help_bal}"
         if self.helper_pf:
             tag += "_hpf"
+        if self.park_ag:
+            tag += "_pag"
         if self.helpers:
             tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
         return tag
@@ -564,12 +576,25 @@ class MeshAttnResEpilogue:
             spec.update(help_bal=self.help_bal)
         if self.helper_pf:
             spec.update(helper_pf=True)
+        if self.park_ag:
+            spec.update(park_ag=True)
         if self.helpers:
             spec.update(helpers=self.helpers)
         return spec
 
     def bind(self, **kwargs):
         return _BoundMeshAttnRes(self, **kwargs)
+
+
+class _ParkedAtoms:
+    """``park_ag``'s ``gathered``: indexing reloads the atom from the thread's
+    out slot. Trace-time only."""
+
+    def __init__(self, io, buf, tile):
+        self.io, self.buf, self.tile = io, buf, tile
+
+    def __getitem__(self, j):
+        return self.io.load(self.buf, self.tile, j)
 
 
 class _BoundMeshAttnRes:
@@ -730,6 +755,14 @@ class _BoundMeshAttnRes:
         self._out_pend = None
         order = tuple(range(self.epi.rows_per_tile)) if rows is None else tuple(rows)
         self._pf_set = frozenset(pre) if isinstance(pre, (tuple, frozenset)) else frozenset()
+        if const_expr(self.epi.park_ag):
+            apr = self.epi.atoms_per_row
+            for r in order:
+                for a in range_constexpr(apr):
+                    self.io.store(self.out_buf, tile, r * apr + a, gathered[r * apr + a])
+            # each row's reload must see its store
+            rocdl.s_waitcnt(vmcnt=0)
+            gathered = _ParkedAtoms(self.io, self.out_buf, tile)
         for r in order:
             self._agg_row(tile, r, gathered)
         self._flush_out(tile)
