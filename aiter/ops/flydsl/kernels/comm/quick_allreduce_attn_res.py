@@ -228,6 +228,7 @@ class MeshAttnResEpilogue:
         early_prefix: bool = False,
         xpose_chunk: int = _XPOSE_CHUNK,
         stash_dma: bool = False,
+        rs_ahead: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -370,6 +371,17 @@ class MeshAttnResEpilogue:
         # Each lane DMAs into its own slot, so only the issuing wave's vmcnt
         # orders it. Same bytes, same arithmetic, same bits.
         self.stash_dma = bool(stash_dma)
+        # Next tile's reduce-scatter ahead of this tile's epilogue (round 4b,
+        # default off): the mesh publishes tile i+1's RS packets right after
+        # tile i's all-gather, so the xGMI traffic and the peers' flag latency
+        # of tile i+1 overlap tile i's bank read. A mesh schedule change, kept
+        # here so the facade's epilogue options carry it. Same packets, same
+        # bits; the own share is reloaded from the input. Not with lazy_ag (the
+        # AG slot must be read out before the next RS publish) nor pf_rs (its
+        # windows would be the next tile's while this tile's are still live).
+        self.rs_ahead = bool(rs_ahead)
+        if self.rs_ahead and (self.lazy_ag or self.pf_rs):
+            raise ValueError("rs_ahead needs lazy_ag off and pf_rs == 0")
         if self.stash_dma and (
             self.stash_rows != nvb or self.padded or self.atoms_per_row != 1
             or self.n_pf or fuse_norm or self.early_prefix
@@ -409,6 +421,8 @@ class MeshAttnResEpilogue:
             tag += f"_xc{self.xpose_chunk}"
         if self.stash_dma:
             tag += "_dma"
+        if self.rs_ahead:
+            tag += "_rsa"
         return tag
 
     def spec(self) -> dict:
@@ -437,6 +451,8 @@ class MeshAttnResEpilogue:
             spec.update(fuse_norm=True)
         if self.early_prefix:
             spec.update(early_prefix=True)
+        if self.rs_ahead:
+            spec.update(rs_ahead=True)
         return spec
 
     def bind(self, **kwargs):

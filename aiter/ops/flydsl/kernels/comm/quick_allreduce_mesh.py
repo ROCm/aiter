@@ -265,6 +265,8 @@ def make_quick_allreduce_mesh_kernel(
             raise ValueError("bank-score prefetch (pf_rs/pf_ag) needs super_tile=1")
         if epilogue.lazy_ag and super_tile != 1:
             raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
+        if epilogue.rs_ahead and super_tile != 1:
+            raise ValueError("rs_ahead is built for the super_tile=1 schedule only")
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
@@ -286,6 +288,9 @@ def make_quick_allreduce_mesh_kernel(
     # Per-row all-gather reads (AttnRes ``lazy_ag``); False for every other
     # epilogue, which then builds exactly what it did before.
     lazy_ag = bool(getattr(epilogue, "lazy_ag", False))
+    # Next tile's reduce-scatter published before this tile's epilogue
+    # (AttnRes ``rs_ahead``); False for every other epilogue.
+    rs_ahead = bool(getattr(epilogue, "rs_ahead", False))
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -767,7 +772,51 @@ def make_quick_allreduce_mesh_kernel(
         # n_blocks <= grid always.
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
         color = _load_color()
-        if const_expr(super_tile == 1):
+
+        def _rs_publish(tile, rs_color):
+            """``rs_ahead``: load *tile*, pack and push its reduce-scatter
+            packets and publish *rs_color*. Nothing escapes: the own share is
+            reloaded from the input after the wait."""
+            atoms = _load_tile_atoms(tile)
+            _pack_reduce_scatter(atoms)
+            gpu.barrier()
+            _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+            _publish(PHASE_REDUCE_SCATTER, rank, rs_color)
+
+        if const_expr(super_tile == 1 and rs_ahead):
+            # Tile i+1's reduce-scatter goes out before tile i's epilogue, so
+            # its xGMI traffic and the peers' flag latency overlap the bank
+            # read instead of following it. Safe slot reuse: our RS(i+1)
+            # payload lands after every peer published AG(i), i.e. after each
+            # finished reading RS(i); our AG(i+1) lands after every peer
+            # published RS(i+1), which each does only after its AG(i) reads
+            # are back in registers (no lazy_ag). Colours stay monotonic.
+            if bid < num_tiles:
+                _rs_publish(bid, color)
+            for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                tile = bid + i * n_blocks
+                own = [_load_own_share(tile, k) for k in range_constexpr(rank_atoms)]
+                _wait_release(PHASE_REDUCE_SCATTER, color)
+                acc = _reduce_scattered(fx.Int32(0), own)
+
+                own_ag = _pack_all_gather(acc)
+                gpu.barrier()
+                _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                _publish(PHASE_ALL_GATHER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_ALL_GATHER)
+
+                _wait_release(PHASE_ALL_GATHER, color)
+                gathered = _recv_all_gather(fx.Int32(0), own_ag)
+
+                nxt = color + fx.Int32(1)
+                if nxt == fx.Int32(0):  # 0 is unset sentinel
+                    nxt = fx.Int32(1)
+                if i + fx.Int32(1) < n_block_tiles:
+                    _rs_publish(tile + n_blocks, nxt)
+                _finish_tile(tile, gathered, None)
+                color = nxt
+        elif const_expr(super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
