@@ -723,6 +723,40 @@ class Controller:
 def build_space(name="r1"):
     from aiter.utility.tuning_search import Param, SearchSpace
 
+    if name == "r7":
+        # Round 5 re-sweep on the helper base for M <= 1792 (idle CUs): stash
+        # depth, late_pout, equal helpers k, balanced helpers 10*G+S, helper_pf.
+        params = (
+            Param.ordinal("stash_rows", (0, 6, 7, 8)),
+            Param.boolean("late_pout"),
+            Param.categorical("helpers", (0, 1, 3, 7)),
+            Param.categorical("help_bal", (0, 17, 23, 32, 41, 51, 61)),
+            Param.boolean("helper_pf"),
+        )
+
+        def ok7(c):
+            if int(c["helpers"]) and int(c["help_bal"]):
+                return False
+            return not c["helper_pf"] or bool(int(c["helpers"]) or int(c["help_bal"]))
+
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r7", is_valid=ok7)
+    if name == "r6":
+        # Round 5 re-sweep on the round-4b base for M >= 2048 (no idle CUs, so
+        # no helpers): stash depth, the two VMEM-order knobs, one prefetched
+        # reduce-scatter row with or without its stash. block 896 / reread fixed.
+        params = (
+            Param.ordinal("grid_cap", (224, 256)),
+            Param.ordinal("stash_rows", (0, 6, 7, 8)),
+            Param.boolean("late_pout"),
+            Param.boolean("pre_ld"),
+            Param.ordinal("pf_rs", (0, 1)),
+            Param.boolean("pf_stash"),
+        )
+
+        def ok6(c):
+            return not c["pf_stash"] or (int(c["pf_rs"]) == 1 and int(c["stash_rows"]) > 0)
+
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r6", is_valid=ok6)
     if name == "r5":
         # Round 5 lookback on the stash base: the round-4 winners' neighbourhood
         # (stash 5-8, one prefetched row per wait or none, grids that change the
@@ -918,7 +952,13 @@ def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
     space = build_space(args.space)
-    if args.space == "r5":
+    if args.space == "r7":
+        base_g = space.encode({"stash_rows": 0, "late_pout": False, "helpers": 0, "help_bal": 0,
+                               "helper_pf": False})
+    elif args.space == "r6":
+        base_g = space.encode({"grid_cap": BASELINE["grid_cap"], "stash_rows": 0, "late_pout": False,
+                               "pre_ld": False, "pf_rs": 0, "pf_stash": False})
+    elif args.space == "r5":
         base_g = space.encode({"grid_cap": BASELINE["grid_cap"], "pf_rs": 0, "pf_ag": 0, "stash_rows": 0})
     elif args.space in ("r4", "r4b"):
         base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")}
@@ -994,7 +1034,7 @@ def main():
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
     ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
-    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b", "r5"))
+    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b", "r5", "r6", "r7"))
     ap.add_argument("--start", nargs="*", default=[], help="hill start: k=v overrides of the baseline genome")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
