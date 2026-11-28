@@ -113,6 +113,20 @@ _RESIDENT_WGS_PER_CU = {
 }
 
 
+class _LazyAtoms:
+    """``gathered`` for an epilogue that asks for it (``lazy_ag``): indexing
+    emits the load + dequant of that atom's all-gather packet at the point of
+    use, so a row's peer atom is read from the inbox when the row runs instead
+    of being held in VGPRs across every earlier row. Trace-time only -- the
+    object never reaches the IR."""
+
+    def __init__(self, fn, *args):
+        self.fn, self.args = fn, args
+
+    def __getitem__(self, j):
+        return self.fn(*self.args, j)
+
+
 def clamp_grid_cap(
     requested: int,
     *,
@@ -249,6 +263,8 @@ def make_quick_allreduce_mesh_kernel(
             # Only the ST=1 schedule calls ``overlap_wait``; a super-tile build
             # would read windows nobody wrote.
             raise ValueError("bank-score prefetch (pf_rs/pf_ag) needs super_tile=1")
+        if epilogue.lazy_ag and super_tile != 1:
+            raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
@@ -267,6 +283,9 @@ def make_quick_allreduce_mesh_kernel(
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]
     flag_policy = policy["flag"]
+    # Per-row all-gather reads (AttnRes ``lazy_ag``); False for every other
+    # epilogue, which then builds exactly what it did before.
+    lazy_ag = bool(getattr(epilogue, "lazy_ag", False))
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -696,6 +715,16 @@ def make_quick_allreduce_mesh_kernel(
                             accs[k] = _codec_dequant(c, words, scale, tid, accs[k])
             return accs
 
+        def _recv_ag_atom(sub, own, j):
+            """Atom *j* of the all-gathered tile, as ``_recv_all_gather`` builds
+            it: our own chunk from *own*, a peer's dequantized from its packet."""
+            src = j // rank_atoms
+            k = j % rank_atoms
+            if const_expr(src == self_rank):
+                return own[k]
+            words, scale = _recv_quantized(PHASE_ALL_GATHER, fx.Int32(src), sub, k)
+            return _codec_dequant(c, words, _ag_scale(scale), tid)
+
         def _recv_all_gather(sub, own):
             """Dequantize every peer's all-gather packet back into full-tile atoms.
 
@@ -763,7 +792,13 @@ def make_quick_allreduce_mesh_kernel(
                     _overlap_wait(tile, PHASE_ALL_GATHER)
 
                 _wait_release(PHASE_ALL_GATHER, color)
-                gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                if const_expr(lazy_ag):
+                    # The slot stays ours until our next reduce-scatter
+                    # publish: a peer reuses it only after that, so reading it
+                    # row by row inside the epilogue is safe.
+                    gathered = _LazyAtoms(_recv_ag_atom, fx.Int32(0), own_ag)
+                else:
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
                 _finish_tile(tile, gathered, pre)
 
                 color = color + fx.Int32(1)

@@ -86,6 +86,7 @@ from .quick_allreduce_fusions import (
     residual_add,
     resolve_h_pad,
     scale_by_weight,
+    wave_reduce_add,
 )
 from .quick_allreduce_rmsnorm import _atom_f16_to_f32
 from .transport import (
@@ -222,6 +223,8 @@ class MeshAttnResEpilogue:
         pf_rs: int = 0,
         pf_ag: int = 0,
         stash_rows: int = 0,
+        lazy_ag: bool = False,
+        fuse_norm: bool = False,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -305,6 +308,21 @@ class MeshAttnResEpilogue:
         # barrier is involved; same values, same arithmetic, same bits. Rows the
         # gaps prefetched (``pf_*``) still re-read: their score pass ran before
         # the slots were free.
+        # Row pipeline (round 4, default off): row r-1's output-norm reduction
+        # rides on row r's score reduction -- one barrier for both instead of
+        # one each, 9 per tile instead of 16. Two windows alternate by row
+        # parity, so a fast wave writing row r's partials never lands on the
+        # window a slow wave is still reading row r-1's from. Each sum keeps
+        # its own tree (the score sums ``_block_reduce_many``'s, the norm sum
+        # ``block_reduce_add``'s sequential cross-wave add), so the bits stay.
+        self.fuse_norm = bool(fuse_norm)
+        self.fn_base = self.partial_floats
+        if self.fuse_norm:
+            if not self.out_norm or self.n_waves < 2 or self.n_pf:
+                raise ValueError(
+                    "fuse_norm is built for out_norm, multi-wave blocks and no pf_*"
+                )
+            self.partial_floats += 2 * (self.n_score_sums + 1) * self.n_waves
         self.stash_rows = int(stash_rows)
         if not 0 <= self.stash_rows <= nvb:
             raise ValueError(f"stash_rows must be in [0, {nvb}], got {stash_rows}")
@@ -317,6 +335,13 @@ class MeshAttnResEpilogue:
             self.partial_floats = self.stash_base + (
                 self.stash_rows * self.atoms_per_row * self.block * ATOM_I32
             )
+        # Per-row all-gather reads (round 4, default off): the mesh hands
+        # ``finish_tile`` a lazy ``gathered`` whose atoms are loaded from the
+        # inbox and dequantized at the row that uses them, so the seven peer
+        # atoms (28 VGPRs at TP8) are not live across the earlier rows -- the
+        # epilogue spills at 128 VGPRs, and a spill reload behind the bank loads
+        # waits out their whole latency. Same packets, same dequant, same bits.
+        self.lazy_ag = bool(lazy_ag)
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -338,6 +363,10 @@ class MeshAttnResEpilogue:
             tag += f"_pf{self.pf_rs}x{self.pf_ag}"
         if self.stash_rows:
             tag += f"_st{self.stash_rows}"
+        if self.lazy_ag:
+            tag += "_lag"
+        if self.fuse_norm:
+            tag += "_fn"
         return tag
 
     def spec(self) -> dict:
@@ -360,6 +389,10 @@ class MeshAttnResEpilogue:
             spec.update(pf_rs=self.pf_rs, pf_ag=self.pf_ag)
         if self.stash_rows:
             spec.update(stash_rows=self.stash_rows)
+        if self.lazy_ag:
+            spec.update(lazy_ag=True)
+        if self.fuse_norm:
+            spec.update(fuse_norm=True)
         return spec
 
     def bind(self, **kwargs):
@@ -503,8 +536,135 @@ class _BoundMeshAttnRes:
             self._pf_score(tile, r)
 
     def finish_tile(self, tile, gathered, pre=None):
+        if const_expr(self.epi.fuse_norm):
+            self._finish_tile_fn(tile, gathered)
+            return
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
+
+    # -- row pipeline (fuse_norm) -----------------------------------------------
+
+    def _finish_tile_fn(self, tile, gathered):
+        epi = self.epi
+        prev = None
+        for r in range_constexpr(epi.rows_per_tile):
+            pv, rows, sums = self._fn_front(tile, r, gathered)
+            totals, tot_prev = self._fn_reduce(r, sums, None if prev is None else prev[2])
+            if const_expr(prev is not None):
+                self._fn_store(tile, prev[0], prev[1], tot_prev)
+            mix, local = self._fn_mix(tile, r, pv, rows, totals)
+            prev = (r, mix, local)
+        lds2 = _LdsWindow(self.lds, fx.Int32(epi.n_score_sums * epi.n_waves))
+        total = block_reduce_add([prev[2]], tid=self.tid, block=epi.block, lds=lds2)[0]
+        self._fn_store(tile, prev[0], prev[1], total)
+
+    def _fn_front(self, tile, r, gathered):
+        """``_agg_row`` up to the score reduction: prefix out, the row's
+        ``2*(nvb+1)`` per-thread score sums."""
+        epi = self.epi
+        apr = epi.atoms_per_row
+        idx = [r * apr + a for a in range_constexpr(apr)]
+        packed = pack_bf16(
+            residual_add(
+                [_atom_f16_to_f32(gathered[j]) for j in idx],
+                [self.io.load(self.prefix_in_buf, tile, j) for j in idx],
+            )
+        )
+        for a in range_constexpr(apr):
+            self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
+        if const_expr(epi.write_bank):
+            self._bank_store_row(tile, r, epi.nvb, packed)
+        pv = [atom_bf16_to_f32(p) for p in packed]
+        rows = (
+            None
+            if const_expr(epi.reread or epi.stash_rows)
+            else self._bank_rows(tile, r)
+        )
+        dots, sqs = [], []
+        for j in range_constexpr(epi.nvb):
+            if const_expr(rows is None and j < epi.stash_rows):
+                row = self._bank_row_stashed(tile, r, j)
+            else:
+                row = self._bank_row(tile, r, j) if rows is None else rows[j]
+            d, s = self._row_dot_sq(row)
+            dots.append(d)
+            sqs.append(s)
+        d, s = self._row_dot_sq(pv)
+        dots.append(d)
+        sqs.append(s)
+        return pv, rows, dots + sqs
+
+    def _fn_reduce(self, r, sums, local_prev):
+        """One barrier for row *r*'s score sums and, when given, the previous
+        row's output-norm partial."""
+        epi = self.epi
+        n = epi.n_score_sums
+        nw = epi.n_waves
+        lds = _LdsWindow(self.lds, fx.Int32(epi.fn_base + (r % 2) * (n + 1) * nw))
+        locals_ = _wave_reduce_add_xpose(sums, _XPOSE_CHUNK)
+        wid = self.tid // fx.Int32(WAVE)
+        for row in range_constexpr(n):
+            lds[fx.Int32(row * nw) + wid] = locals_[row]
+        if const_expr(local_prev is not None):
+            lds[fx.Int32(n * nw) + wid] = wave_reduce_add([local_prev])[0]
+        gpu.barrier()
+        totals = _block_reduce_read(n, tid=self.tid, block=epi.block, lds=lds)
+        tot_prev = None
+        if const_expr(local_prev is not None):
+            # ``block_reduce_add``'s read: every thread adds the waves in order.
+            for w in range_constexpr(nw):
+                v = fx.Float32(lds[fx.Int32(n * nw + w)])
+                tot_prev = v if tot_prev is None else tot_prev + v
+        return totals, tot_prev
+
+    def _fn_mix(self, tile, r, pv, rows, totals):
+        """``_agg_row`` from the scores to the mix and its local norm sum."""
+        epi = self.epi
+        apr = epi.atoms_per_row
+        inv_h = 1.0 / epi.hidden
+        n_rows = epi.nvb + 1
+        with fx.fastmath("afn"):
+            scores = [
+                totals[k] * fmath.rsqrt(totals[n_rows + k] * inv_h + self.score_eps)
+                for k in range_constexpr(n_rows)
+            ]
+        m = scores[0]
+        for k in range_constexpr(1, n_rows):
+            m = (scores[k] > m).select(scores[k], m)
+        weights = [fmath.exp(s - m) for s in scores]
+        denom = None
+        for k in range_constexpr(epi.nvb):
+            denom = weights[k] if denom is None else denom + weights[k]
+        inv = fx.Float32(1.0) / (denom + weights[epi.nvb])
+        accs = [None] * apr
+        for k in range_constexpr(epi.nvb):
+            if const_expr(rows is None and k < epi.stash_rows):
+                row = self._stash_row(k)
+            else:
+                row = self._bank_row(tile, r, k) if rows is None else rows[k]
+            wk = weights[k] * inv
+            for a in range_constexpr(apr):
+                with fx.fastmath("contract"):
+                    term = row[a] * wk
+                    accs[a] = term if accs[a] is None else accs[a] + term
+        mix = []
+        for a in range_constexpr(apr):
+            with fx.fastmath("contract"):
+                pterm = pv[a] * (weights[epi.nvb] * inv)
+                mix.append(pterm if accs[a] is None else pterm + accs[a])
+        local = None
+        for a in range_constexpr(apr):
+            s = fx.Float32((mix[a] * mix[a]).reduce(ReductionOp.ADD, fastmath="reassoc"))
+            local = s if local is None else local + s
+        return mix, local
+
+    def _fn_store(self, tile, r, mix, total):
+        epi = self.epi
+        inv_h = 1.0 / epi.hidden
+        scale = fx.Float32(1.0) / fmath.sqrt(total * inv_h + self.eps)
+        out = scale_by_weight(mix, scale, self.ow_atoms)
+        for a in range_constexpr(epi.atoms_per_row):
+            self.io.store(self.out_buf, tile, r * epi.atoms_per_row + a, out[a])
 
     # -- the row ---------------------------------------------------------------
 

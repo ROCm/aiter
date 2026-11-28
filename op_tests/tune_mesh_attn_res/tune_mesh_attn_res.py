@@ -61,9 +61,9 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0  # bf16-exact sentinel the kernel never writes
 
 KNOBS = ("super_tile", "grid_cap", "block", "reread", "inbox_memory", "batch_publishes",
-         "pf_rs", "pf_ag", "stash_rows")
+         "pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm")
 # Round-4 epilogue knobs (default 0 = off) and the facade name they go to.
-EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows")
+EPI_KNOBS = ("pf_rs", "pf_ag", "stash_rows", "lazy_ag", "fuse_norm")
 GRIDS_R4 = (128, 160, 192, 224, 256)
 PF_ROWS = tuple(range(9))
 GRIDS = (32, 64, 96, 128, 160, 192, 224, 256)
@@ -720,7 +720,7 @@ class Controller:
 def build_space(name="r1"):
     from aiter.utility.tuning_search import Param, SearchSpace
 
-    if name == "r4":
+    if name in ("r4", "r4b"):
         # Round 4: the bank-score prefetch base (pf_rs rows scored during the
         # reduce-scatter wait, pf_ag during the all-gather wait). ST 1 only
         # (the ST>1 schedule has no overlap hook) and uncached inbox (round 1:
@@ -733,17 +733,21 @@ def build_space(name="r1"):
             Param.ordinal("pf_ag", PF_ROWS),
             Param.ordinal("stash_rows", PF_ROWS),
         )
+        if name == "r4b":  # + per-row all-gather reads, row pipeline
+            params = params + (Param.boolean("lazy_ag"), Param.boolean("fuse_norm"))
 
         def ok(c):
             if int(c["pf_rs"]) + int(c["pf_ag"]) > 8:
                 return False
+            if c.get("fuse_norm") and int(c["pf_rs"]) + int(c["pf_ag"]):
+                return False  # the row pipeline is built without pf_*
             # the stash re-reads whatever it does not stash: reread off is the
             # same build; block 1024 (padded) is over gfx950's 160 KB of LDS at 8
             if int(c["stash_rows"]) and not c["reread"]:
                 return False
             return not (int(c["block"]) == 1024 and int(c["stash_rows"]) > 7)
 
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r4", is_valid=ok)
+        return SearchSpace(params, name=f"mesh_attn_res_tp8_h7168_nvb8_{name}", is_valid=ok)
     params = (
         Param.categorical("super_tile", (1, 8)),
         Param.ordinal("grid_cap", GRIDS),
@@ -900,9 +904,10 @@ def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
     space = build_space(args.space)
-    if args.space == "r4":
+    if args.space in ("r4", "r4b"):
         base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")}
-                              | {"pf_rs": 0, "pf_ag": 0, "stash_rows": 0})
+                              | {"pf_rs": 0, "pf_ag": 0, "stash_rows": 0}
+                              | ({"lazy_ag": False, "fuse_norm": False} if args.space == "r4b" else {}))
     else:
         base_g = space.encode(dict(BASELINE, batch_publishes=False))
         assert space.decode(base_g)["super_tile"] == 1
@@ -973,7 +978,7 @@ def main():
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
     ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
-    ap.add_argument("--space", default="r1", choices=("r1", "r4"))
+    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b"))
     ap.add_argument("--start", nargs="*", default=[], help="hill start: k=v overrides of the baseline genome")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
