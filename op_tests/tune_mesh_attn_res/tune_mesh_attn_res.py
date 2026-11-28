@@ -738,10 +738,10 @@ def build_space(name="r1"):
             if int(c["pf_rs"]) + int(c["pf_ag"]) > 8:
                 return False
             # the stash re-reads whatever it does not stash: reread off is the
-            # same build; block 1024 (padded) over 160 KB LDS at stash > 6
+            # same build; block 1024 (padded) is over gfx950's 160 KB of LDS at 8
             if int(c["stash_rows"]) and not c["reread"]:
                 return False
-            return not (int(c["block"]) == 1024 and int(c["stash_rows"]) > 6)
+            return not (int(c["block"]) == 1024 and int(c["stash_rows"]) > 7)
 
         return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r4", is_valid=ok)
     params = (
