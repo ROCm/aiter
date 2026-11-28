@@ -267,6 +267,8 @@ def make_quick_allreduce_mesh_kernel(
             raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
         if epilogue.rs_ahead and super_tile != 1:
             raise ValueError("rs_ahead is built for the super_tile=1 schedule only")
+        if epilogue.help_pair and (super_tile != 1 or epilogue.rows_per_tile != world_size):
+            raise ValueError("help_pair needs super_tile=1 and TP8 apr 1")
         if epilogue.help_bal and (
             super_tile != 1
             or epilogue.rows_per_tile != world_size
@@ -316,6 +318,11 @@ def make_quick_allreduce_mesh_kernel(
     bal_g, bal_s = divmod(int(getattr(epilogue, "help_bal", 0)), 10)
     help_bal = bal_g > 0
     helper_pf = bool(getattr(epilogue, "helper_pf", False))
+    # Paired helpers over many tiles (AttnRes ``help_pair`` = G): the host
+    # launches 2 * min(num_tiles, grid // 2) blocks; main b loops over its
+    # tiles, helper b runs the last G rows of each of them.
+    pair_g = int(getattr(epilogue, "help_pair", 0))
+    help_pair = pair_g > 0
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -356,6 +363,8 @@ def make_quick_allreduce_mesh_kernel(
     REST_ROWS = tuple(r for g in ROW_GROUPS[1:] for r in g)
     BAL_KEEP = tuple(sorted((self_rank + i) % world_size for i in range(world_size - bal_g)))
     BAL_GIVE = tuple(r for r in range(world_size) if r not in BAL_KEEP)
+    PAIR_KEEP = tuple(sorted((self_rank + i) % world_size for i in range(world_size - pair_g)))
+    PAIR_GIVE = tuple(r for r in range(world_size) if r not in PAIR_KEEP)
     n_push = len(push_peers)
 
     # One quad per (destination, sector) of a stripe, in a single pass -- unlike
@@ -849,12 +858,12 @@ def make_quick_allreduce_mesh_kernel(
             scale = _scale_from_word(c, word, pair_in_slot)
             return _codec_dequant(c, words, _ag_scale(scale), tid)
 
-        def _helper_rows(b, c0, rows):
+        def _helper_rows(b, tile, c0, rows, rd_addr=None):
             """A helper WG's share of tile *b*: wait for *rows*' source ranks'
             all-gather flags at colour *c0*, dequantize their packets, run the
             epilogue on those rows."""
             if const_expr(helper_pf):
-                _prefetch_rows(b, rows)
+                _prefetch_rows(tile, rows)
             if tid < fx.Int32(len(rows)):
                 src = fx.Int32(rows[0])
                 for k in range_constexpr(1, len(rows)):
@@ -868,10 +877,71 @@ def make_quick_allreduce_mesh_kernel(
             gathered = [None] * ATOMS
             for r in rows:
                 gathered[r] = _recv_ag_b(b, r)
+            if const_expr(rd_addr is not None):
+                # help_pair: our packets are in registers; the main WG may now
+                # publish its next reduce-scatter (after which peers reuse
+                # this all-gather slot)
+                rocdl.s_waitcnt(vmcnt=0)
+                gpu.barrier()
+                if tid == 0:
+                    _store_flag_peer(rd_addr, c0, flag_policy)
             # helper_pf: these rows were scored before the wait
-            _finish_tile(b, gathered, tuple(rows) if helper_pf else None, rows)
+            _finish_tile(tile, gathered, tuple(rows) if helper_pf else None, rows)
 
-        if const_expr(super_tile == 1 and help_bal):
+        if const_expr(super_tile == 1 and help_pair):
+            # Main b < n_blocks/2 runs the ST=1 mesh over tiles b + i*n_main and
+            # PAIR_KEEP of each; helper n_main + b runs PAIR_GIVE of the same
+            # tiles in the same order, colour c0 + i. Per tile the helper stores
+            # "packets read" (word 1 of b's self slot) and the main waits for it
+            # before publishing the next tile's reduce-scatter, since peers
+            # overwrite this all-gather slot only after that publish. The start
+            # ack (word 0) orders the helper's colour read before the main's
+            # final colour store, as in ``help_bal``.
+            n_main = n_blocks // fx.Int32(2)
+            if bid < n_main:
+                c_start = color
+                main_tiles = (num_tiles - bid + n_main - fx.Int32(1)) // n_main
+                rd_addr = _ack_addr(bid) + fx.Int64(FLAG_I32_PER_LANE * 4)
+                last = color
+                for i in range(fx.Int32(0), main_tiles, fx.Int32(1)):
+                    tile = bid + i * n_main
+                    atoms = _load_tile_atoms(tile)
+                    _pack_reduce_scatter(atoms)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                    if i > fx.Int32(0):
+                        if tid == 0:
+                            _wait_flag(rd_addr, last)
+                    _publish(PHASE_REDUCE_SCATTER, rank, color)
+                    _wait_release(PHASE_REDUCE_SCATTER, color)
+                    acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                    own_ag = _pack_all_gather(acc)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                    _publish(PHASE_ALL_GATHER, rank, color)
+                    _wait_release(PHASE_ALL_GATHER, color)
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                    _finish_tile(tile, gathered, None, PAIR_KEEP)
+                    last = color
+                    color = color + fx.Int32(1)
+                    if color == fx.Int32(0):  # 0 is unset sentinel
+                        color = fx.Int32(1)
+                if tid == 0:
+                    _wait_flag(_ack_addr(bid), c_start)
+                    _store_color(color)
+            else:
+                b = bid - n_main
+                hc = _color_io(colors_ptr, b)[0]()
+                if tid == 0:
+                    _store_flag_peer(_ack_addr(b), hc, flag_policy)
+                rd = _ack_addr(b) + fx.Int64(FLAG_I32_PER_LANE * 4)
+                h_tiles = (num_tiles - b + n_main - fx.Int32(1)) // n_main
+                for i in range(fx.Int32(0), h_tiles, fx.Int32(1)):
+                    _helper_rows(b, b + i * n_main, hc, PAIR_GIVE, rd)
+                    hc = hc + fx.Int32(1)
+                    if hc == fx.Int32(0):
+                        hc = fx.Int32(1)
+        elif const_expr(super_tile == 1 and help_bal):
             # A launch of num_tiles + ceil(num_tiles / S) workgroups (host: only
             # when it fits the grid) gives every tile b its main WG b and helper
             # num_tiles + b // S, which serves mains b // S * S .. + S-1 in
@@ -918,7 +988,7 @@ def make_quick_allreduce_mesh_kernel(
                         c0 = _color_io(colors_ptr, b)[0]()
                         if tid == 0:
                             _store_flag_peer(_ack_addr(b), c0, flag_policy)
-                        _helper_rows(b, c0, BAL_GIVE)
+                        _helper_rows(b, b, c0, BAL_GIVE)
         elif const_expr(super_tile == 1 and helpers):
             # A launch of (n_help + 1) * num_tiles workgroups (host: only when
             # that fits the grid, so every block is resident) gives each tile
@@ -979,7 +1049,7 @@ def make_quick_allreduce_mesh_kernel(
                     )
                 for g in range_constexpr(1, n_help + 1):
                     if jm1 == fx.Int32(g - 1):
-                        _helper_rows(b, c0, ROW_GROUPS[g])
+                        _helper_rows(b, b, c0, ROW_GROUPS[g])
         elif const_expr(super_tile == 1 and rs_ahead):
             # Tile i+1's reduce-scatter goes out before tile i's epilogue, so
             # its xGMI traffic and the peers' flag latency overlap the bank
@@ -1106,7 +1176,7 @@ def make_quick_allreduce_mesh_kernel(
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
                     color = fx.Int32(1)
-        if const_expr(not (super_tile == 1 and helpers)):
+        if const_expr(not (super_tile == 1 and (helpers or help_bal or help_pair))):
             # (the helpers build stores the main WGs' colours itself)
             if tid == 0:
                 _store_color(color)

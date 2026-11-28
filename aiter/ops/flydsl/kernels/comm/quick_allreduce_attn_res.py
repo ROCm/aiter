@@ -238,6 +238,7 @@ class MeshAttnResEpilogue:
         help_bal: int = 0,
         helper_pf: bool = False,
         park_ag: bool = False,
+        help_pair: int = 0,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -454,7 +455,18 @@ class MeshAttnResEpilogue:
         self.help_bal = int(help_bal)
         if self.park_ag and (self.fuse_norm or self.early_prefix or self.lazy_ag):
             raise ValueError("park_ag is not built with fuse_norm, early_prefix or lazy_ag")
-        if self.helper_pf and (self.n_pf or not (self.helpers or self.help_bal)):
+        # Paired helpers over many tiles (default off): ``help_pair`` = G, the
+        # host launches 2 * min(num_tiles, grid // 2) blocks and helper b runs
+        # the last G rows of every tile of main b (see the mesh).
+        self.help_pair = int(help_pair)
+        if self.help_pair and (
+            not 1 <= self.help_pair < self.rows_per_tile
+            or self.helpers or self.help_bal or self.n_pf or self.pipe_rows
+            or self.pre_ld or self.lazy_ag or self.stash_dma or self.fuse_norm
+            or self.early_prefix or self.rs_ahead or self.park_ag
+        ):
+            raise ValueError("help_pair = G in [1, rows) on the plain per-row epilogue only")
+        if self.helper_pf and (self.n_pf or not (self.helpers or self.help_bal or self.help_pair)):
             raise ValueError("helper_pf needs helpers or help_bal and no pf_rs/pf_ag")
         if self.help_bal and (self.helpers or self.n_pf or self.pipe_rows or self.pre_ld
                               or self.lazy_ag or self.stash_dma or self.fuse_norm
@@ -530,6 +542,8 @@ class MeshAttnResEpilogue:
             tag += "_hpf"
         if self.park_ag:
             tag += "_pag"
+        if self.help_pair:
+            tag += f"_hp{self.help_pair}"
         if self.helpers:
             tag += "_hlp" if self.helpers == 1 else f"_hlp{self.helpers}"
         return tag
@@ -578,6 +592,8 @@ class MeshAttnResEpilogue:
             spec.update(helper_pf=True)
         if self.park_ag:
             spec.update(park_ag=True)
+        if self.help_pair:
+            spec.update(help_pair=self.help_pair)
         if self.helpers:
             spec.update(helpers=self.helpers)
         return spec
