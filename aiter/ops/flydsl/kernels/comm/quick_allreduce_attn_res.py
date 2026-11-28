@@ -225,6 +225,8 @@ class MeshAttnResEpilogue:
         stash_rows: int = 0,
         lazy_ag: bool = False,
         fuse_norm: bool = False,
+        early_prefix: bool = False,
+        xpose_chunk: int = _XPOSE_CHUNK,
     ):
         hidden = int(hidden)
         # A padded build widens the *workgroup*, not the tensor: the wire tile
@@ -342,6 +344,22 @@ class MeshAttnResEpilogue:
         # epilogue spills at 128 VGPRs, and a spill reload behind the bank loads
         # waits out their whole latency. Same packets, same dequant, same bits.
         self.lazy_ag = bool(lazy_ag)
+        # Prefix pass first (round 4, default off): right after the all-gather
+        # every row's prefix is formed and stored to prefix_out, so the gathered
+        # tile (32 VGPRs at TP8) dies before the first row instead of after the
+        # last; each row then reloads its own prefix from prefix_out (just
+        # written by this thread, so an L2 hit) where it loaded prefix_in. One
+        # ``vmcnt(0)`` orders the reloads after the stores. Same bits.
+        self.early_prefix = bool(early_prefix)
+        # Rows per emission chunk of the score sums' wave reduction (round 4;
+        # default = the one-shot's 6). Only the emission order moves -- every
+        # sum keeps its XOR 32..1 tree -- so the bits stay; it trades swizzles
+        # in flight under one wait against live values.
+        self.xpose_chunk = int(xpose_chunk)
+        if self.xpose_chunk < 1:
+            raise ValueError("xpose_chunk must be >= 1")
+        if self.early_prefix and fuse_norm:
+            raise ValueError("early_prefix is not built with fuse_norm")
         self._partials = (
             make_wave_partials(self.partial_floats) if self.partial_floats else None
         )
@@ -367,6 +385,10 @@ class MeshAttnResEpilogue:
             tag += "_lag"
         if self.fuse_norm:
             tag += "_fn"
+        if self.early_prefix:
+            tag += "_ep"
+        if self.xpose_chunk != _XPOSE_CHUNK:
+            tag += f"_xc{self.xpose_chunk}"
         return tag
 
     def spec(self) -> dict:
@@ -393,6 +415,8 @@ class MeshAttnResEpilogue:
             spec.update(lazy_ag=True)
         if self.fuse_norm:
             spec.update(fuse_norm=True)
+        if self.early_prefix:
+            spec.update(early_prefix=True)
         return spec
 
     def bind(self, **kwargs):
@@ -539,8 +563,29 @@ class _BoundMeshAttnRes:
         if const_expr(self.epi.fuse_norm):
             self._finish_tile_fn(tile, gathered)
             return
+        if const_expr(self.epi.early_prefix):
+            self._prefix_pass(tile, gathered)
+            # the reloads in _agg_row must see these stores
+            rocdl.s_waitcnt(vmcnt=0)
+            gathered = None
         for r in range_constexpr(self.epi.rows_per_tile):
             self._agg_row(tile, r, gathered)
+
+    def _prefix_pass(self, tile, gathered):
+        """``early_prefix``: prefix_out = bf16(prefix_in + bf16(all-reduce)) for
+        every row of the tile, as ``_agg_row`` computes it."""
+        epi = self.epi
+        apr = epi.atoms_per_row
+        for r in range_constexpr(epi.rows_per_tile):
+            idx = [r * apr + a for a in range_constexpr(apr)]
+            packed = pack_bf16(
+                residual_add(
+                    [_atom_f16_to_f32(gathered[j]) for j in idx],
+                    [self.io.load(self.prefix_in_buf, tile, j) for j in idx],
+                )
+            )
+            for a in range_constexpr(apr):
+                self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
 
     # -- row pipeline (fuse_norm) -----------------------------------------------
 
@@ -855,14 +900,17 @@ class _BoundMeshAttnRes:
         pf = r < epi.n_pf
 
         # prefix = bf16(prefix_in + bf16(all-reduce)), rounded before scoring.
-        packed = pack_bf16(
-            residual_add(
-                [_atom_f16_to_f32(gathered[j]) for j in idx],
-                [self.io.load(self.prefix_in_buf, tile, j) for j in idx],
+        if const_expr(epi.early_prefix):
+            packed = [self.io.load(self.prefix_out_buf, tile, j) for j in idx]
+        else:
+            packed = pack_bf16(
+                residual_add(
+                    [_atom_f16_to_f32(gathered[j]) for j in idx],
+                    [self.io.load(self.prefix_in_buf, tile, j) for j in idx],
+                )
             )
-        )
-        for a in range_constexpr(apr):
-            self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
+            for a in range_constexpr(apr):
+                self.io.store(self.prefix_out_buf, tile, idx[a], packed[a])
         if const_expr(epi.write_bank):
             self._bank_store_row(tile, r, epi.nvb, packed)
         pv = [atom_bf16_to_f32(p) for p in packed]
@@ -899,9 +947,21 @@ class _BoundMeshAttnRes:
             lds = None
             if const_expr(epi.n_waves > 1):
                 lds = _LdsWindow(self.lds, fx.Int32(0))
-            totals = _block_reduce_many(
-                dots + sqs, tid=self.tid, block=epi.block, lds=lds
-            )
+            if const_expr(epi.xpose_chunk == _XPOSE_CHUNK or lds is None):
+                totals = _block_reduce_many(
+                    dots + sqs, tid=self.tid, block=epi.block, lds=lds
+                )
+            else:
+                # _block_reduce_many with another emission chunk
+                vals = dots + sqs
+                locals_ = _wave_reduce_add_xpose(vals, epi.xpose_chunk)
+                wid = self.tid // fx.Int32(WAVE)
+                for row in range_constexpr(len(vals)):
+                    lds[fx.Int32(row * epi.n_waves) + wid] = locals_[row]
+                gpu.barrier()
+                totals = _block_reduce_read(
+                    len(vals), tid=self.tid, block=epi.block, lds=lds
+                )
         n_rows = epi.nvb + 1
         with fx.fastmath("afn"):
             scores = [
