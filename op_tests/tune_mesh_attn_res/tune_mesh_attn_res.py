@@ -723,6 +723,17 @@ class Controller:
 def build_space(name="r1"):
     from aiter.utility.tuning_search import Param, SearchSpace
 
+    if name == "r5":
+        # Round 5 lookback on the stash base: the round-4 winners' neighbourhood
+        # (stash 5-8, one prefetched row per wait or none, grids that change the
+        # launch at M <= 2048), block 896 / reread fixed. 80 configs, exhaustive.
+        params = (
+            Param.ordinal("grid_cap", (160, 192, 224, 256)),
+            Param.ordinal("stash_rows", (0, 5, 6, 7, 8)),
+            Param.ordinal("pf_rs", (0, 1)),
+            Param.ordinal("pf_ag", (0, 1)),
+        )
+        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r5")
     if name in ("r4", "r4b"):
         # Round 4: the bank-score prefetch base (pf_rs rows scored during the
         # reduce-scatter wait, pf_ag during the all-gather wait). ST 1 only
@@ -907,7 +918,9 @@ def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
     space = build_space(args.space)
-    if args.space in ("r4", "r4b"):
+    if args.space == "r5":
+        base_g = space.encode({"grid_cap": BASELINE["grid_cap"], "pf_rs": 0, "pf_ag": 0, "stash_rows": 0})
+    elif args.space in ("r4", "r4b"):
         base_g = space.encode({k: BASELINE[k] for k in ("grid_cap", "block", "reread")}
                               | {"pf_rs": 0, "pf_ag": 0, "stash_rows": 0}
                               | ({"lazy_ag": False, "fuse_norm": False} if args.space == "r4b" else {}))
@@ -981,7 +994,7 @@ def main():
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9])
     ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
-    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b"))
+    ap.add_argument("--space", default="r1", choices=("r1", "r4", "r4b", "r5"))
     ap.add_argument("--start", nargs="*", default=[], help="hill start: k=v overrides of the baseline genome")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--batch", type=int, default=16, help="trials per ask (one interleaved timing batch)")
