@@ -472,7 +472,8 @@ def fused_recurrent_kda_packed_decode_kernel(
         "PAD_SLOT_GUARD is a paged-mode contract",
     )
     gl.static_assert(
-        (not CACHE_STATE_UPDATES) or (V // BV) * (2 * K + BV) <= V * K,
+        (not CACHE_STATE_UPDATES)
+        or (BV % 32 == 0 and (V // 32) * (2 * K + 32) <= V * K),
         "per-tile (a, k, err) updates must fit in a state slot",
     )
     gl.static_assert(
@@ -739,15 +740,14 @@ def fused_recurrent_kda_packed_decode_kernel(
         if CACHE_STATE_UPDATES and IS_SPEC_DECODING:
             for j in range(1, seed + 1):
                 rslot = _slot(idx_p, row, cols, j, NUM_SLOTS_P2)
-                r_p = (
-                    state_ptr
-                    + rslot.to(gl.int64) * stride_state_slot
-                    + i_hv * V * K
-                    + i_v * (2 * K + BV)
-                )
-                a_r = gl.amd.gfx1250.buffer_load(r_p, off_k).to(gl.float32)
-                k_r = gl.amd.gfx1250.buffer_load(r_p, K + off_k).to(gl.float32)
-                e_r = gl.amd.gfx1250.buffer_load(r_p, 2 * K + off_v).to(gl.float32)
+                # record: 32-column chunks [a(K), k(K), err(32)], so any BV tiling reads any other's
+                r_p = state_ptr + rslot.to(gl.int64) * stride_state_slot + i_hv * V * K
+                c_p = r_p + i_v * (BV // 32) * (2 * K + 32)
+                a_r = gl.amd.gfx1250.buffer_load(c_p, off_k).to(gl.float32)
+                k_r = gl.amd.gfx1250.buffer_load(c_p, K + off_k).to(gl.float32)
+                g_v = i_v * BV + off_v
+                e_off = (g_v // 32) * (2 * K + 32) + 2 * K + g_v % 32
+                e_r = gl.amd.gfx1250.buffer_load(r_p, e_off).to(gl.float32)
                 if STATE_V_FIRST:
                     S = gl.fma(e_r[:, None], k_r[None, :], S * a_r[None, :])
                 else:
@@ -938,11 +938,15 @@ def fused_recurrent_kda_packed_decode_kernel(
                                 state_out_ptr
                                 + out_slot.to(gl.int64) * stride_state_out_slot
                                 + i_hv * V * K
-                                + i_v * (2 * K + BV)
                             )
-                            gl.amd.gfx1250.buffer_store(a, r_p, off_k)
-                            gl.amd.gfx1250.buffer_store(kv, r_p, K + off_k)
-                            gl.amd.gfx1250.buffer_store(err, r_p, 2 * K + off_v)
+                            for m in gl.static_range(BV // 32):
+                                c_p = r_p + (i_v * (BV // 32) + m) * (2 * K + 32)
+                                gl.amd.gfx1250.buffer_store(a, c_p, off_k)
+                                gl.amd.gfx1250.buffer_store(kv, c_p, K + off_k)
+                            g_v = i_v * BV + off_v
+                            gl.amd.gfx1250.buffer_store(
+                                err, r_p, (g_v // 32) * (2 * K + 32) + 2 * K + g_v % 32
+                            )
                 elif USE_TDM_STORE:
                     if store_ok:
                         _TDM.async_wait(TDM_STORE_BUFS - 1)

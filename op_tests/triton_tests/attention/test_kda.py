@@ -152,7 +152,7 @@ def _replay_into_snapshots(pool, indices, lens, BV=32):
     """Replay (a, k, err) records into snapshots; ULP-close, use assert_close."""
     K, V = pool.shape[-1], pool.shape[-2]
     H = pool.shape[1]
-    ch = 2 * K + BV
+    ch = 2 * K + 32  # 32-column chunks [a(K), k(K), err(32)], whatever the BV
     for n, ln in enumerate(lens):
         if ln == 0:
             continue
@@ -161,7 +161,7 @@ def _replay_into_snapshots(pool, indices, lens, BV=32):
             rec = pool[int(indices[n, t])].reshape(H, V * K)
             a, kr = rec[:, :K], rec[:, K : 2 * K]
             er = torch.cat(
-                [rec[:, i * ch + 2 * K : i * ch + 2 * K + BV] for i in range(V // BV)],
+                [rec[:, i * ch + 2 * K : i * ch + 2 * K + 32] for i in range(V // 32)],
                 dim=1,
             )
             S = S * a[:, None, :] + er[:, :, None] * kr[:, None, :]
@@ -539,6 +539,7 @@ def _cached_vs_snapshot(B, T, H, HV, D, accepted_rounds, **kw):
     gate = kw.pop("gate", False)
     beta_headwise = kw.pop("beta_headwise", False)
     dtype = kw.pop("dtype", None)
+    round_bv = kw.pop("round_bv", None)
     total_T = B * T
     pool_kv, indices, untouched = make_pool(B, T, HV, D)
     base = to_vk(pool_kv)
@@ -567,6 +568,9 @@ def _cached_vs_snapshot(B, T, H, HV, D, accepted_rounds, **kw):
                 ssm_state_indices=indices,
                 num_accepted_tokens=acc,
                 cache_state_updates=cached,
+                config=(
+                    None if round_bv is None else {"BV": round_bv[r % len(round_bv)]}
+                ),
                 **kw,
             )
             outs.append(o)
@@ -605,6 +609,16 @@ def test_cache_state_updates_multi_round():
         for _ in range(4)
     ]
     _cached_vs_snapshot(B, T, 4, 4, 128, rounds)
+
+
+@gfx1250_only
+def test_cache_state_updates_mixed_tiling():
+    """Records written at one BV must replay at another (vLLM's fused and unfused calls differ)."""
+    torch.manual_seed(7)
+    rounds = [
+        torch.randint(1, 6, (3,), device=DEVICE, dtype=torch.int32) for _ in range(4)
+    ]
+    _cached_vs_snapshot(3, 5, 4, 4, 128, rounds, round_bv=[64, 128, 32])
 
 
 @gfx1250_only
