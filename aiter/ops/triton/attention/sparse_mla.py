@@ -541,8 +541,12 @@ def _forward_k3_640(
     return_lse=False,
     keys_per_row=None,
     req_topk=None,
+    kv_scalar=None,
 ):
-    """fp8_k3_mla_640 attention on gfx1250, one kernel for prefill and decode."""
+    """fp8_k3_mla_640 attention on gfx1250, one kernel for prefill and decode.
+
+    kv_scalar (experimental): one fp32 scale for the whole cache, so records are
+    576 values (stride 640, or 576 for an unpadded pool) and carry no scales."""
     arch = arch_info.get_arch()
     if not arch.startswith("gfx1250"):
         raise ValueError(f"fp8_k3_mla_640 is gfx1250-only, got {arch}")
@@ -555,7 +559,16 @@ def _forward_k3_640(
             f"contiguous uint8 [N, H, {rec}], got {q.dtype} {tuple(q.shape)}"
         )
     num_queries, num_heads, _ = q.shape
-    cache = _k3_mla_640_cache(kv, "kv_buffer")
+    if kv_scalar is None:
+        cache = _k3_mla_640_cache(kv, "kv_buffer")
+    else:
+        cache = kv.view(torch.uint8) if kv.dtype != torch.uint8 else kv
+        rec = cache.shape[-1]
+        assert rec in (
+            576,
+            640,
+        ), f"kv_scalar caches have 576 or 640 B records, got {rec}"
+
     num_blocks, block_size, _ = cache.shape
     if block_size & (block_size - 1):
         raise ValueError(f"kv_buffer block size {block_size} must be a power of two")
@@ -661,6 +674,9 @@ def _forward_k3_640(
         IDENT_ROWS=blk_rows == block_size,
         REQ_TOPK=req_topk is not None,
         num_warps=1,
+        kv_scalar=1.0 if kv_scalar is None else float(kv_scalar),
+        SHARED_KV_SCALE=kv_scalar is not None,
+        REC=rec,
         waves_per_eu=1,
         num_ctas=1,
     )

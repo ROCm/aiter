@@ -117,7 +117,17 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
 
 _pa_decode_sparse_fp8_repr = make_kernel_repr(
     "_pa_decode_sparse_fp8",
-    ["BLOCK_H", "BLOCK_K", "KV_SPLITS", "NBUF", "HAS_INVALID", "HAS_LSE", "REQ_TOPK"],
+    [
+        "BLOCK_H",
+        "BLOCK_K",
+        "KV_SPLITS",
+        "NBUF",
+        "HAS_INVALID",
+        "HAS_LSE",
+        "REQ_TOPK",
+        "SHARED_KV_SCALE",
+        "REC",
+    ],
 )
 
 
@@ -166,6 +176,9 @@ def _pa_decode_sparse_fp8(
     IDENT_ROWS: gl.constexpr,
     REQ_TOPK: gl.constexpr,
     num_warps: gl.constexpr,
+    kv_scalar=1.0,
+    SHARED_KV_SCALE: gl.constexpr = False,
+    REC: gl.constexpr = 640,
 ):
     """fp8_k3_mla_640 sparse MLA, one wave per (query, head block, KV split).
 
@@ -250,10 +263,10 @@ def _pa_decode_sparse_fp8(
     slot_bufs = gl.allocate_shared_memory(gl.int32, [NSLOT, 1, BLOCK_K], plain)
     sc_tab = gl.allocate_shared_memory(gl.bfloat16, [8, 1, BLOCK_K], plain)
     kv_desc = tdm.make_tensor_descriptor(
-        kv_ptr, [total_rows, NOPE], [640, 1], [BLOCK_K, NOPE], kv_shared
+        kv_ptr, [total_rows, NOPE], [REC, 1], [BLOCK_K, NOPE], kv_shared
     )
     tail_desc = tdm.make_tensor_descriptor(
-        kv_ptr + NOPE, [total_rows, TAIL], [640, 1], [BLOCK_K, TAIL], tail_shared
+        kv_ptr + NOPE, [total_rows, TAIL], [REC, 1], [BLOCK_K, TAIL], tail_shared
     )
     n = gl.maximum(kv_len, 1)
     bt_row = block_table_ptr
@@ -351,14 +364,25 @@ def _pa_decode_sparse_fp8(
         kbuf = kv_bufs.index(i % NBUF)
         tbuf = tail_bufs.index(i % NBUF)
         sbuf = tbuf.reinterpret(dtype=gl.uint8).slice(ROPE, 32, dim=1)
-        s = _v4_qk_mx_split_regs(
-            q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], kbuf, sbuf, K_L, KS_L,
-            QK_L, BLOCK_H, BLOCK_K, 128,
-        )  # fmt: skip
         kr = gl.where(rope_k[:, None], tbuf.permute([1, 0]).load(K_L), 0.0)
-        kr_sc = sbuf.slice(16, 4, dim=1).load(KS_L)
-        s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, kr_sc, "e4m3", s)
-        s = qk_scale * s
+        if SHARED_KV_SCALE:  # unit K scales; the layer's kv_scalar is folded in
+            k_one = gl.full([BLOCK_K, 4], 127, gl.uint8, KS_L)
+            s = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, QK_L)
+            for c in gl.static_range(4):
+                kc = kbuf.slice(c * 128, 128, dim=1).permute([1, 0]).load(K_L)
+                s = gl.amd.gfx1250.wmma_scaled(
+                    q[c], q[4 + c], "e4m3", kc, k_one, "e4m3", s
+                )
+            s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, k_one, "e4m3", s)
+            s = (qk_scale * kv_scalar) * s
+        else:
+            s = _v4_qk_mx_split_regs(
+                q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], kbuf, sbuf, K_L, KS_L,
+                QK_L, BLOCK_H, BLOCK_K, 128,
+            )  # fmt: skip
+            kr_sc = sbuf.slice(16, 4, dim=1).load(KS_L)
+            s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, kr_sc, "e4m3", s)
+            s = qk_scale * s
         if HAS_INVALID:
             slot = slot_bufs.index(i % NSLOT).reshape([BLOCK_K]).load(SLOT_L)
             k = (tile_start + i) * BLOCK_K + gl.arange(0, BLOCK_K, layout=SLOT_L)
@@ -372,7 +396,8 @@ def _pa_decode_sparse_fp8(
             in_range = (tile_start + i) * BLOCK_K + k_offs < kv_len
             s += gl.where(in_range, 0.0, float("-inf"))[None, :]
 
-        _pv_scale_table(tbuf, sc_tab, ks_shared, BLOCK_K)
+        if not SHARED_KV_SCALE:
+            _pv_scale_table(tbuf, sc_tab, ks_shared, BLOCK_K)
         v0 = kbuf.slice(0, 64, dim=1).load(V_L)
         gl.amd.hint.sched_barrier()
 
@@ -388,9 +413,22 @@ def _pa_decode_sparse_fp8(
         p = gl.exp2(s - gl.where(row_live, m_use, float("inf"))[:, None])
         l_i = l_i + gl.sum(p, axis=1)
         p_bf = gl.convert_layout(p.to(gl.bfloat16), P_L)
-        acc = _pv(acc, p_bf, kbuf, v0, sc_tab, P_L, V_L)
+        if SHARED_KV_SCALE:
+            for J in gl.static_range(8):
+                if J < 7:
+                    v_next = kbuf.slice(64 * (J + 1), 64, dim=1).load(V_L)
+                    gl.amd.hint.sched_barrier()
+                pv = gl.amd.gfx1250.wmma(p_bf, v0.to(gl.bfloat16), acc[J])
+                acc = acc[:J] + (pv,) + acc[J + 1 :]
+                if J < 7:
+                    v0 = v_next
+        else:
+            acc = _pv(acc, p_bf, kbuf, v0, sc_tab, P_L, V_L)
 
     tdm.async_wait(0)
+    if SHARED_KV_SCALE:  # V = kv_scalar * fp8 record: one multiply per output
+        for J in gl.static_range(8):
+            acc = acc[:J] + (acc[J] * kv_scalar,) + acc[J + 1 :]
     if KV_SPLITS == 1:
         l_div = gl.where(m_i == float("-inf"), 1.0, l_i) if HAS_LSE else l_i
         inv = gl.convert_layout(1.0 / l_div[:, None], layout=PV_L)
