@@ -94,6 +94,8 @@ def why_not(call):
         return f"arch {arch}"
     if call["w1"].dtype == dtypes.fp4x2 and local.legacy_grouped_gfx1250(call):
         return "interleaved gate/up on legacy's grouped gfx1250 path"
+    if local.gfx942_a8w4_layout(call):
+        return "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
     # No FHMoE stage takes these; declined here, before `run`'s table checks log.
     for name in ("a1_scale", "a2_scale", "num_local_tokens"):
         if call[name] is not None:

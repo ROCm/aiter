@@ -658,7 +658,8 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
             sorted_weights,
             c.global_E,
         )
-    # The a16w4 FlyDSL stage 1 allocates its own sorted intermediate.
+    # The a16w4 FlyDSL stage 1 and the fused-quant stage 1 kernels allocate their own
+    # output.
     is_a16w4_port = (
         dtype in (dtypes.bf16, dtypes.fp16)
         and w1.dtype == dtypes.fp4x2
@@ -667,7 +668,7 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
     )
     a2 = (
         None
-        if is_a16w4_port
+        if is_a16w4_port or metadata.fuse_quant
         else torch.empty((token_num, topk, inter_dim), dtype=dtype, device=device)
     )
     extra_stage1_args = plan.starting(Op.GEMM1).segment.call_args(c)
@@ -757,7 +758,7 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
         sorted_ids,
         sorted_expert_ids,
         num_valid_ids,
-        None if metadata.fuse_quant else a2,
+        a2,
         topk,
         block_m=block_size_M,
         a1_scale=a1_scale,

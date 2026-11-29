@@ -548,4 +548,5 @@ class AsmFmoe1Stage(Segment):
             quant_type=p.quant_type,
             xbf16=params.get("xbf16", False),
             flat=params.get("flat", 0),
+            intermediate_pad=p.layout.intermediate_pad,
         )

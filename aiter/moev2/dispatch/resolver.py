@@ -25,8 +25,9 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
+    _flydsl_stage2_fp8_enabled,
 )
-from aiter.ops.moe_limits import normalize_swiglu_limit
+from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
@@ -135,10 +136,87 @@ def _owned_kernel(raw):
     return kernel
 
 
+def _select_row(problem, logs):
+    """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the
+    AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
+    FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
+    """
+    cfg = tuned.lookup(problem)
+    if problem.extras.get("tuned_table") is not None:
+        return cfg
+    keys = problem.log_keys()
+    activation = problem.activation.activation
+    limit_tag = (
+        problem.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        and activation == ActivationType.Silu
+        and normalize_swiglu_limit(problem.activation.swiglu_limit)
+    )
+    if not limit_tag and _flydsl_stage2_fp8_enabled():
+        fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
+        # A row of a smaller token tier does not replace a row of this tier.
+        if fp8_cfg is not None and (
+            cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]
+        ):
+            line = (
+                f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for "
+                f"{keys}"
+            )
+            logs.append((INFO, line))
+            cfg = fp8_cfg
+    pad = problem.layout.intermediate_pad
+    table = tuned.table_for(problem)
+    if (
+        cfg is None
+        and pad
+        and table
+        and problem.quant_type == QuantType.per_1x32
+        and problem.w1.dtype == dtypes.fp4x2
+        and activation in (ActivationType.Silu, ActivationType.Gelu)
+    ):
+        logical = keys[4] - pad
+        logical_keys = keys[:4] + (logical,) + keys[5:7] + (str(activation),) + keys[8:]
+        logical_cfg = table[0].get(logical_keys)
+        if (
+            logical_cfg is not None
+            and logical_cfg.get("run_1stage") == 1
+            and AsmMoeMode(int(logical_cfg.get("flat", 0)))
+            in (AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT)
+        ):
+            cfg = logical_cfg
+            line = (
+                f"[fused_moe] using the FLAT/EMSORT row tuned at inter_dim={logical} "
+                f"for {keys} with intermediate_pad={pad}"
+            )
+            logs.append((INFO, line))
+    return cfg
+
+
+# The gfx942 MXFP8 x MXFP4 SiTUv2 1-stage ASM kernel, which reads preshuffled weights.
+_GFX942_MXFP8_ASM = "pertokenMXfp4Fp8_g1u1_novs_situv2"
+
+
+def _gfx942_mxfp8_asm_unsupported(problem, row) -> str:
+    """Why legacy `get_2stage_cfgs` discards a 1-stage row of the gfx942 MXFP8 x MXFP4
+    ASM kernel (SiTUv2 only, no bias or stage-2 scatter input), or ""."""
+    if not row.get("run_1stage", False) or _GFX942_MXFP8_ASM not in str(
+        row.get("kernelName1", "")
+    ):
+        return ""
+    activation = problem.activation.activation
+    if activation != ActivationType.Situv2:
+        return f"activation {activation}"
+    if "bias1" in problem.features or "bias2" in problem.features:
+        return "per-expert bias"
+    if "scatter" in problem.features:
+        return "stage2_scatter"
+    return ""
+
+
 def _situv2_asm_row(problem, row) -> bool:
     """`row` is a 1-stage SiTUv2 ASM row on MXFP4 weights, which legacy
-    `get_2stage_cfgs` discards on preshuffled weights (and raises on for a mixed
-    shuffle, a gate/up layout other than separated, or runtime betas unshuffled)."""
+    `get_2stage_cfgs` discards on preshuffled weights unless it names the gfx942 MXFP8
+    kernel (and raises on for a mixed shuffle, a gate/up layout other than separated,
+    or runtime betas where it keeps the row)."""
     return bool(
         row.get("run_1stage", False)
         and str(row.get("kernelName1", "") or "").strip().startswith("_ZN5aiter")
@@ -419,7 +497,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         return declined("no feasible plan")
     keys = problem.log_keys()
     logs = []
-    cfg = tuned.lookup(problem)
+    cfg = _select_row(problem, logs)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -429,13 +507,21 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             f"kernelName2={cfg.get('kernelName2')!r}"
         )
         situv2_asm = _situv2_asm_row(problem, cfg)
-        if situv2_asm and problem.any_shuffled:
-            if (
+        if (
+            situv2_asm
+            and problem.any_shuffled
+            and (
                 not problem.fully_shuffled
                 or problem.gate_mode != GateMode.SEPARATED
                 or problem.layout.gate_up_interleave is True
-            ):
-                return declined("1-stage SiTUv2 ASM row legacy raises on")
+            )
+        ):
+            return declined("1-stage SiTUv2 ASM row legacy raises on")
+        if (
+            situv2_asm
+            and problem.any_shuffled
+            and _GFX942_MXFP8_ASM not in str(cfg.get("kernelName1", "") or "")
+        ):
             if problem.extras.get("tuned_table") is not None:
                 # Legacy raises for a dedicated table without a usable row.
                 return declined(
@@ -493,6 +579,19 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             warning = (
                 f"[fused_moe] discarding SwiGLU OAI 1-stage asm config for {keys}: "
                 f"unsupported {swiglu_unsupported}; using default heuristics"
+            )
+            logs.append((WARNING, warning))
+            note(f"tuned row discarded: {warning}")
+            cfg = None
+        mxfp8_unsupported = cfg is not None and _gfx942_mxfp8_asm_unsupported(
+            problem, cfg
+        )
+        if mxfp8_unsupported:
+            if problem.extras.get("tuned_table") is not None:
+                return declined("1-stage row discarded for a dedicated table")
+            warning = (
+                f"[fused_moe] discarding gfx942 MXFP8 x MXFP4 1-stage asm config "
+                f"for {keys}: unsupported {mxfp8_unsupported}; using default heuristics"
             )
             logs.append((WARNING, warning))
             note(f"tuned row discarded: {warning}")

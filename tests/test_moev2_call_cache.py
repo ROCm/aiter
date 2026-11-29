@@ -360,6 +360,13 @@ def test_state_the_decision_reads_is_in_the_signature():
     assert paths.route_to_v2(dict(call), entry).name == "a8w8_pt"
     with arch_sim.simulated_arch("gfx942"):
         assert call_cache.signature(call, entry) != key
+    # Weights relaid for the gfx942 a8w4 ASM kernel: legacy raises unless it runs.
+    for name in ("w1", "w1_scale"):
+        relaid = call[name].clone()
+        relaid.a8w4_gfx942_layout = True
+        tagged = {**call, name: relaid}
+        assert call_cache.signature(tagged, entry) != key, name
+        assert paths.route_to_v2(dict(tagged), entry) is None, name
 
 
 def _stub_path(claims):

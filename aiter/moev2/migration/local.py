@@ -91,6 +91,15 @@ def presort_registered() -> bool:
     return getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None
 
 
+def gfx942_a8w4_layout(call) -> bool:
+    """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 1-stage ASM kernel
+    (tagged `a8w4_gfx942_layout`). Legacy `_fused_moe_impl` raises unless that kernel
+    runs, and no v2 segment runs it."""
+    return any(
+        getattr(call[name], "a8w4_gfx942_layout", False) for name in ("w1", "w1_scale")
+    )
+
+
 def why_not(
     call,
     quant_types,
@@ -112,9 +121,9 @@ def why_not(
     quant type in `quant_types` (and the same `quant_type_a`, if given), an activation
     in `activations` and a gate mode in `gate_modes`, no `quant_dtype_a2`, global
     scales, scatter, HERD routing, deterministic mode or registered presort, outside
-    AITER_ONLINE_TUNE, on `archs`, with 3D `w1`/`w2` of one of `weight_dtypes` and,
-    unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only without
-    doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors, a clamping
+    AITER_ONLINE_TUNE, on `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not
+    relaid for the gfx942 a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up
+    (g1u1); int8 weights only without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors, a clamping
     `swiglu_limit`, `beta`/`linear_beta` and padding only where allowed. With
     `act_dtypes`, the activation format of the call (`activation_dtype`) must be one of
     them (paths that share a weight format split it by activation format).
@@ -164,6 +173,8 @@ def why_not(
         return f"w2 dtype {w2.dtype} differs from w1 dtype {w1.dtype}"
     if w1.dim() != 3 or w2.dim() != 3:
         return f"weights of {w1.dim()} / {w2.dim()} dimensions"
+    if gfx942_a8w4_layout(call):
+        return "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
     # No ASM int8 stage 1 applies the routing weights; legacy raises in its kernel lookup.
     if w1.dtype == dtypes.i8 and call["doweight_stage1"]:
         return "int8 weights with doweight_stage1"

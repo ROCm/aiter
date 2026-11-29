@@ -17,10 +17,10 @@ function by its class in `PARAMS`:
 
 and adds what the decision reads besides the parameters: the activation dtype (which
 depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), the arch
-and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort and legacy's
-grouped gfx1250 branch. What the dispatch caches read on a miss (tuned tables,
-`overrides`) they already freeze until `tuned.clear_cache()`, which clears these caches
-too (through `paths.reload()`).
+and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
+grouped gfx1250 branch and the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`).
+What the dispatch caches read on a miss (tuned tables, `overrides`) they already freeze
+until `tuned.clear_cache()`, which clears these caches too (through `paths.reload()`).
 
 AITER_MOEV2_CALL_CACHE, read on every call: unset or "1" uses the cache, "0" decides
 every call afresh, "check" also decides every cache hit afresh and raises
@@ -281,6 +281,7 @@ STATE = (
     "explain",
     "presort_registered",
     "legacy_grouped_gfx1250",
+    "gfx942_a8w4_layout",
 )
 
 
@@ -292,6 +293,7 @@ def _state(call):
         overrides.explain(),
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
+        _local().gfx942_a8w4_layout(call),
     )
 
 

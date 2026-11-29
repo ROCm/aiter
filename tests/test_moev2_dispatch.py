@@ -2464,6 +2464,120 @@ def test_swiglu_asm_rows_discarded_for_calls_they_cannot_run(monkeypatch):
     )
 
 
+def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
+    from aiter.moev2.migration import a16w4
+
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 1,
+        "flat": 0,
+        "kernelName1": "_ZN5aiter48fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E",
+        "kernelName2": "",
+    }
+    monkeypatch.setattr(tuned, "lookup", lambda p: row)
+
+    def resolve(activation=ActivationType.Situv2, **kwargs):
+        kwargs = {"situ_beta": 4.0, "situ_linear_beta": 25.0, **kwargs}
+        p = _a16w4_problem(activation, token=1024, shape=(7168, 512, 896, 16), **kwargs)
+        res = resolver.resolve(p, a16w4.SEGMENTS)
+        warnings = [text for level, text in res.logs if level == logging.WARNING]
+        return p, res, warnings
+
+    # Legacy keeps this row on preshuffled weights, where it discards other SiTUv2
+    # ASM rows, and still raises on runtime betas and on a gate/up interleave.
+    _, res, warnings = resolve()
+    assert not any("preshuffled MXFP4 weights" in w for w in warnings)
+    for kwargs in ({"situ_beta": 2.0}, {"gate_up_interleave": True}):
+        _, res, _ = resolve(**kwargs)
+        assert res.plan is None and "legacy raises" in res.declined, kwargs
+    # It discards the row for another activation, per-expert bias or stage-2 scatter.
+    p, res, warnings = resolve(has_stage1_bias=True)
+    assert warnings[0] == (
+        "[fused_moe] discarding gfx942 MXFP8 x MXFP4 1-stage asm config for "
+        f"{p.log_keys()}: unsupported per-expert bias; using default heuristics"
+    )
+    assert res.plan.source == "default"
+    shape = (7168, 512, 896, 16)
+    for p, why in (
+        (_a16w4_problem(ActivationType.Silu, shape=shape), "activation "),
+        (_a16w4_problem(shape=shape, has_stage2_scatter=True), "stage2_scatter"),
+        (_a16w4_problem(shape=shape), ""),
+    ):
+        why = f"activation {ActivationType.Silu}" if why == "activation " else why
+        assert resolver._gfx942_mxfp8_asm_unsupported(p, row) == why, why
+    assert resolver._gfx942_mxfp8_asm_unsupported(p, {**row, "run_1stage": 0}) == ""
+
+
+def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
+    p = _problem(token=131072)
+    keys = p.log_keys()
+    exact = keys[:7] + (str(p.activation.activation),) + keys[8:]
+
+    def at(tier):
+        return exact[:2] + (tier,) + exact[3:]
+
+    main, fp8 = {"kernelName1": "main"}, {"kernelName1": "fp8"}
+
+    def select(primary, fp8_primary, env="1", problem=p):
+        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", env)
+        monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
+        monkeypatch.setattr(tuned, "stage2_fp8_table", lambda: (fp8_primary, {}))
+        logs = []
+        return resolver._select_row(problem, logs), logs
+
+    line = f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
+    assert select({at(131072): main}, {at(131072): fp8}) == (
+        fp8,
+        [(logging.INFO, line)],
+    )
+    # A row of a smaller token tier does not replace a row of this tier.
+    assert select({at(131072): main}, {at(32768): fp8}) == (main, [])
+    assert select({at(32768): main}, {at(32768): fp8})[0] is fp8
+    assert select({}, {at(32768): fp8})[0] is fp8
+    assert select({at(131072): main}, {at(131072): fp8}, env="0") == (main, [])
+    # Not with a runtime SiLU limit tag (the limit table's row stands).
+    limited = _problem(token=131072, swiglu_limit=7.0)
+    assert select({at(131072): main}, {at(131072): fp8}, problem=limited)[0] is main
+
+
+def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch):
+    from aiter.moev2.execute.metadata import AsmMoeMode
+
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+
+    def problem(activation=ActivationType.Silu, quant=QuantType.per_1x32, pad=128):
+        args = (64, 7168, 512 + pad, 256, 8, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
+        args += (quant, True, activation, False, 0, pad)
+        return MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
+
+    def select(p, row):
+        keys = p.log_keys()
+        logical = keys[:4] + (512,) + keys[5:7] + (str(p.activation.activation),)
+        primary = {logical + keys[8:]: row}
+        monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
+        logs = []
+        return resolver._select_row(p, logs), logs
+
+    for flat in (AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT):
+        row = {"run_1stage": 1, "flat": int(flat)}
+        p = problem()
+        line = (
+            "[fused_moe] using the FLAT/EMSORT row tuned at inter_dim=512 for "
+            f"{p.log_keys()} with intermediate_pad=128"
+        )
+        assert select(p, row) == (row, [(logging.INFO, line)])
+        assert select(problem(ActivationType.Gelu), row)[0] is row
+    flat = {"run_1stage": 1, "flat": int(AsmMoeMode.NO_SORT)}
+    for p, row in (
+        (problem(), {"run_1stage": 1, "flat": int(AsmMoeMode.SORTED)}),
+        (problem(), {"run_1stage": 1, "flat": int(AsmMoeMode.POST_REDUCE)}),
+        (problem(), {"run_1stage": 0, "flat": int(AsmMoeMode.NO_SORT)}),
+        (problem(ActivationType.Swiglu), flat),
+    ):
+        assert select(p, row) == (None, [])
+
+
 def test_prologue_normalizes_a_silu_limit_as_legacy():
     from aiter.moev2.execute import executor
     from aiter.moev2.policy import quant_remap
