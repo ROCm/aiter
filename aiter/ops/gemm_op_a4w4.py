@@ -461,8 +461,9 @@ def gemm_a4w4(
     ``deterministic=True`` gives bitwise the same output for a row whatever M, and
     from run to run. The tuned table mixes kernel families, and the persistent asm
     kernel sums K in another order, so it skips both: the asm heuristic picks among
-    the non-persistent tiles, which all sum K in one order, without split K. gfx950
-    MXFP4 only, with B preshuffled, a bf16 output and no bias term.
+    the non-persistent tiles, which all sum K in one order, without split K. Needs
+    gfx950, MXFP4 (no global scales), B preshuffled and A not, a bf16 output, no
+    bias, alpha 1 and beta 0; anything else raises NotImplementedError.
     """
     # Low-precision output has a different return arity/shape (mxfp8 is a
     # (data, scale) tuple), so it lives on a separate fixed-arity op.
@@ -488,8 +489,9 @@ def gemm_a4w4(
             and beta in (None, 0.0)
         ):
             raise NotImplementedError(
-                "gemm_a4w4(deterministic=True) supports gfx950 MXFP4 with B "
-                "preshuffled, a bf16 output and no bias term"
+                "gemm_a4w4(deterministic=True) needs gfx950, MXFP4 (no global "
+                "scales), B preshuffled and A not, a bf16 output, no bias, alpha 1 "
+                "and beta 0"
             )
         out = torch.empty(((m + 31) // 32 * 32, n), dtype=dtype, device=A.device)
         gemm_a4w4_asm(

@@ -503,7 +503,8 @@ def operands_by_m(dtype, M_max, N, K):
 @benchmark()
 def test_gemm_deterministic(dtype, N, K):
     """gemm_a4w4(deterministic=True) is correct and gives a row the same bits
-    whatever M, and from run to run."""
+    whatever M, and from run to run. That rests on every tile it may pick giving
+    the same bits, so each is also run by name."""
     M_max = max(DETERMINISTIC_M)
     args, ref_torch = operands_by_m(dtype, M_max, N, K)
 
@@ -521,7 +522,16 @@ def test_gemm_deterministic(dtype, N, K):
     for M in DETERMINISTIC_M:
         rows = int((run(M) != ref[:M]).any(1).sum())
         assert rows == 0, f"M={M} N={N} K={K}: {rows}/{M} rows differ from M={M_max}"
-    return {"gfx": get_gfx(), "err": err}
+    a = args(M_max)
+    kernels = 0
+    for kn in _asm_f4_kernels():
+        if kn.full_tile_N and N % kn.tile_N:
+            continue
+        out = torch.empty_like(ref)
+        aiter.gemm_a4w4_asm(*a, out, kn.knl_name, log2_k_split=0)
+        assert torch.equal(out, ref), f"{kn.knl_name} N={N} K={K}: differs"
+        kernels += 1
+    return {"gfx": get_gfx(), "err": err, "kernels": kernels}
 
 
 @benchmark()
