@@ -6,6 +6,14 @@ SHARD_TOTAL=${SHARD_TOTAL:-5}
 SHARD_IDX=${SHARD_IDX:-0}
 export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 
+# FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
+# byte for byte with the cached object, so an input missing from a cache key
+# fails here rather than loading a stale kernel in production. A failure to
+# load an entry also fails. A launch with no prebuilt entry takes the JIT path
+# (logged as an error): only a prebuild builds entries, so a test shape the
+# wheel's prebuild did not cover is not checked here.
+export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
+
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
 # parallelism) by resolving the current GPU arch once for this job.
 if [[ -z "${GPU_ARCHS:-}" ]]; then
@@ -43,9 +51,7 @@ skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_v2.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_mega_moe_tp.py"
-    "op_tests/multigpu_tests/test_mega_moe_v2.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
-    "op_tests/multigpu_tests/test_mega_moe_small_m.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
     "op_tests/multigpu_tests/test_dispatch_combine.py"
     "op_tests/multigpu_tests/test_communication.py"
@@ -56,6 +62,7 @@ skip_tests=(
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
     "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
+    "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
 )
 
 # When AITER_TEST is set, files are already the exact list for this shard (from artifact).
@@ -128,6 +135,11 @@ for file in "${sharded_files[@]}"; do
             # opt-in perf sweep that exits 0 without running anything by default.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
+        op_tests/test_mla_nvfp4.py|op_tests/test_mla_nvfp4_decode_prep.py)
+            # The test cases are pytest functions; test_mla_nvfp4.py has no script
+            # entry point and the decode prep's is a benchmark. Both skip off gfx1250.
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
         op_tests/multigpu_tests/bench_mega_moe.py)
             {
                 echo "Running MegaMoE fused-scatter accuracy on 8 GPUs when supported"
@@ -185,15 +197,55 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
+        op_tests/multigpu_tests/test_mega_moe_v2.py)
+            {
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+            } | tee -a latest_test.log
+            # The staged, small-input and large-input routes as production builds
+            # them: accuracy against the fp32 reference and the staged route, layer
+            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())")
+                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
+                    if [[ "$arch" != "gfx950" || "$ngpu" -lt 8 ]]; then
+                        echo "Skipping $test_file: requires 8 gfx950 GPUs, got $ngpu x $arch"
+                        exit 0
+                    fi
+                    if ! python3 -c "import mori" 2>/dev/null; then
+                        echo "Skipping $test_file: mori is not installed"
+                        exit 0
+                    fi
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network v41_flash
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network v41_flash --quant a4w4
+                '
+                _ "$file"
+            )
+            ;;
         op_tests/multigpu_tests/test_attention_a2a.py)
             {
                 echo "Running fused A2A at world sizes 2/4/8 with heads 8 and 40"
             } | tee -a latest_test.log
             # The default would only run ws2 / heads 8. The test spawns its own
-            # per-rank processes, so plain python3 rather than torchrun.
+            # per-rank processes, so plain python3 rather than torchrun. The
+            # second pass forces the fine-grained IPC buffers that "auto"
+            # picks on PCIe hosts, so an xGMI runner still covers that path.
             test_cmd=(
                 timeout 60m
-                python3 "$file" -w 2 4 8 --heads 8 40
+                bash -c '
+                    set -euo pipefail
+                    python3 "$1" -w 2 4 8 --heads 8 40
+                    python3 "$1" -w 2 4 8 --heads 8 --sequences 1184 \
+                        --inbox-memory finegrained
+                '
+                _ "$file"
             )
             ;;
         op_tests/multigpu_tests/test_custom_allreduce.py|op_tests/multigpu_tests/test_custom_allgatherv.py)
@@ -255,18 +307,37 @@ for file in "${sharded_files[@]}"; do
             test_cmd=(timeout 60m python3 "$file")
             ;;
         op_tests/test_moe_2stage.py)
-            {
-                echo "Running $file with the standard MoE CI profile: representative token sweep (CSV/FlyDSL validation still runs)"
-            } | tee -a latest_test.log
-            test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
+            if [[ "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+                {
+                    echo "Running $file with the FULL MoE CI profile (nightly/on-demand): entire dtype/quant/token/activation sweep"
+                } | tee -a latest_test.log
+                test_cmd=(timeout 75m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
+            else
+                {
+                    echo "Running $file with the standard MoE CI profile: representative token sweep (CSV/FlyDSL validation still runs)"
+                } | tee -a latest_test.log
+                test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
+            fi
             ;;
     esac
+    tee_targets=("latest_test.log")
+    if [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+        : > full_matrix.log
+        tee_targets+=("full_matrix.log")
+    fi
     # Capture start time (nanoseconds since epoch)
     start_time_ns=$(date +%s%N)
-    if ! "${test_cmd[@]}" 2>&1 | tee -a latest_test.log; then
+    if ! "${test_cmd[@]}" 2>&1 | tee -a "${tee_targets[@]}"; then
         status="❌ Test failed"
         testFailed=true
         failedFiles+=("$file")
+    elif [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]] \
+         && ! python3 .github/scripts/check_moe_2stage_nonstrict_gate.py \
+             --log full_matrix.log \
+             --allowlist .github/scripts/moe_2stage_known_nonstrict_failures.csv; then
+        status="❌ Test failed (unexpected non-strict accuracy failures not in known allowlist)"
+        testFailed=true
+        failedFiles+=("$file (non-strict accuracy gate)")
     else
         status="✅ Test passed"
     fi
