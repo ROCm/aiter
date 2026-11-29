@@ -1244,7 +1244,7 @@ def cmdGenFunc_mha_varlen_fwd(
         dropout_zero = dropout_p == 0
         skip_zero = min_seqlen_q == 0
         has_qscale = q_descale is None or k_descale is None or v_descale is None
-        suffix, filter_fwd = compose_mha_fwd_variant_suffix_and_filter(
+        suffix, _ = compose_mha_fwd_variant_suffix_and_filter(
             dtype=dtype_token,
             logits_positive=logits_positive,
             has_bias=has_bias,
@@ -1270,12 +1270,14 @@ def cmdGenFunc_mha_varlen_fwd(
             md_name += "_bf16"
             filter_fwd_splitkv1 += "_bf16*"
             filter_fwd_splitkv2 += "_bf16*"
+        else:
+            raise NotImplementedError(f"paged KV does not support {q.dtype}")
         if 0.0 < logits_soft_cap:
             md_name += "_logits"
-            filter_fwd += "_logits*"
+            filter_fwd_splitkv2 += "_logits*"
         else:
             md_name += "_nlogits"
-            filter_fwd += "_nlogits*"
+            filter_fwd_splitkv2 += "_nlogits*"
         if bias is not None:
             md_name += "_bias"
             filter_fwd_splitkv2 += "_bias*"
@@ -1285,20 +1287,12 @@ def cmdGenFunc_mha_varlen_fwd(
         else:
             md_name += "_nbias"
             filter_fwd_splitkv2 += "_nbias*"
-        if not is_causal and window_size_left == -1 and window_size_right == -1:
+        if not causal and window_size_left == -1 and window_size_right == -1:
             md_name += "_nmask"
             filter_fwd_splitkv2 += "_nmask*"
         else:
             md_name += "_mask"
             filter_fwd_splitkv2 += "_m*"
-        if return_softmax_lse:
-            md_name += "_lse"
-            filter_fwd_splitkv1 += "_lse*"
-            filter_fwd_splitkv2 += "_lse*"
-        else:
-            md_name += "_nlse"
-            filter_fwd_splitkv1 += "_nlse*"
-            filter_fwd_splitkv2 += "_nlse*"
         md_name += "_pagedkv"
         filter_fwd_splitkv2 += "_pagedkv*"
         filter_fwd_splitkv = f"{filter_fwd_splitkv1}@{filter_fwd_splitkv2}"
@@ -3508,6 +3502,7 @@ def _flash_attn_varlen_forward(
         ret = ret and (sink_size == 0 and sink_ptr is None)
         ret = ret and (q.dtype == dtypes.bf16 or is_fmha_v3_fp8())
         ret = ret and logits_soft_cap == 0.0
+        ret = ret and (block_table is None)
         # FP8 ASM kernels assemble the GQA-shift from a fixed log2 table
         # (1,2,4,8,16); arbitrary divisor ratios route to CK.
         if is_fmha_v3_fp8():
@@ -3936,9 +3931,10 @@ def _flash_attn_varlen_backward(
 
     def can_impl_fmha_bwd_flydsl():
         # d_qk=192 / d_v=128 causal varlen self-attention, taken only when no ASM v3
-        # kernel covers it (gfx942 has the hd192_128 pssk kernels).
-        # `deterministic` is absent on purpose: the kernel uses no atomics and
-        # writes each of dq/dk/dv exactly once, so it is deterministic either way.
+        # kernel covers it: gfx942 runs the hd192_128 pssk kernels unless deterministic.
+        # `deterministic` is forwarded rather than gated: 192 / 128 never takes the
+        # atomic-dQ fused kernel (its 12 MFMA d tiles exceed the 8 waves), so the flag
+        # only matters for the narrower head dims a direct caller may request.
         ret = get_gfx() == "gfx942"
         ret &= alibi_slopes is None
         ret &= dropout_p == 0.0
@@ -4034,6 +4030,7 @@ def _flash_attn_varlen_backward(
             max_seqlen_q,
             max_seqlen_k,
             softmax_scale,
+            deterministic,
         )
     else:
         (
