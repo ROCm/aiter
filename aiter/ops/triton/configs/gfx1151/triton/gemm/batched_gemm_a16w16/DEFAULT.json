@@ -10,7 +10,7 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true
+        "TILE_MAJOR": false
     },
     "M_LEQ_256": {
         "BLOCK_SIZE_M": 64,
@@ -23,7 +23,7 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true
+        "TILE_MAJOR": false
     },
     "M_LEQ_1024": {
         "BLOCK_SIZE_M": 128,
@@ -36,7 +36,7 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true
+        "TILE_MAJOR": false
     },
     "any": {
         "BLOCK_SIZE_M": 128,
@@ -49,6 +49,6 @@
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "TILE_MAJOR": true
+        "TILE_MAJOR": false
     }
 }
