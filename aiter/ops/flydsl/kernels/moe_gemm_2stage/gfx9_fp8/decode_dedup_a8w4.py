@@ -16,7 +16,7 @@ it among the routes of the same expert (route order) with ballots. ``plan[r] = [
 the route of rank ``GROUP * g`` leads a group of ``count`` routes (itself and the next ``count - 1``
 routes of the expert), every other route gets ``count = 0``; a masked route (id -1) leads and joins no group, so no
 kernel here computes it. (``decode_a8w4.compile_a8w4_gateup_decode`` with ``PLAN`` writes the same plan from its
-per-route workgroups.)
+per-route workgroups; ``compile_a8w4_row_plan`` alone, for rows quantized elsewhere.)
 
 ``compile_a8w4_gateup_decode_dd`` keeps the grid of ``decode_a8w4.compile_a8w4_gateup_decode`` (``(I / 16,
 M * TOPK)``, workgroup ``(j, route)``) and its block-pair weight loads; a workgroup reads its plan entry
@@ -332,6 +332,56 @@ def compile_a8w4_row_quant_plan(
         CompilationContext.get_current()
         a8w4_row_quant_plan(p_in, p_q, p_scale, p_ids, p_plan, p_out, rows).launch(
             grid=(rows * (1 + PW), 1, 1), block=(256, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def compile_a8w4_row_plan(*, TOPK, MAX_M, GROUP=2, ID_COLS=None):
+    """Launcher ``(topk_ids, plan, rows, stream)``: the plan workgroups of ``compile_a8w4_row_quant_plan`` alone (the
+    same plan entries), for rows quantized elsewhere (``moe_a8w4._TPHooks.x_scale``)."""
+    assert 1 <= GROUP <= 3
+    ID_COLS = TOPK if ID_COLS is None else ID_COLS
+    assert ID_COLS >= TOPK
+    SEGS = (MAX_M * TOPK + 63) // 64
+    PW = (TOPK + 3) // 4  # plan workgroups per token
+
+    @flyc.kernel
+    def a8w4_row_plan(
+        p_ids: fx.Pointer,
+        p_plan: fx.Pointer,
+        rows: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_idx.x)
+        lane = tid % 64
+        wave = _wave_index(tid)
+        k = fx.Int32(gpu.block_idx.x)
+        routes = rows * TOPK
+        slot = (k % PW) * 4 + wave
+        if slot < TOPK:
+            _plan_route(
+                (k // PW) * TOPK + slot,
+                lane,
+                routes,
+                _rsrc(_address(p_ids), _ids_bytes(rows, routes, TOPK, ID_COLS)),
+                fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids)),
+                _rsrc(_address(p_plan), routes * 16),
+                SEGS,
+                GROUP,
+                TOPK,
+                ID_COLS,
+            )
+
+    @flyc.jit
+    def launch(
+        p_ids: fx.Pointer,
+        p_plan: fx.Pointer,
+        rows: fx.Int32,
+        stream: fx.Stream,
+    ):
+        CompilationContext.get_current()
+        a8w4_row_plan(p_ids, p_plan, rows).launch(
+            grid=(rows * PW, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     return launch

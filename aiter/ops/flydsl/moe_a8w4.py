@@ -65,14 +65,15 @@ import torch.nn.functional as F
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .kernels.moe_gemm_2stage.gfx9_fp8 import common_a8w4 as layout
 from .kernels.moe_gemm_2stage.gfx9_fp8 import (
+    chunks_a8w4,
     decode_a8w4,
     decode_dedup_a8w4,
     gemm2_a8w4,
     shared_a8w4,
     stream_a8w4,
 )
+from .kernels.moe_gemm_2stage.gfx9_fp8 import common_a8w4 as layout
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
 from .kernels.moe_gemm_2stage.gfx9_fp8.gemm1_a8w4 import compile_a8w4_gemm1
 from .kernels.moe_gemm_2stage.gfx9_fp8.moe_reduce import sorted_sum
@@ -757,10 +758,23 @@ def _trace_constants():
 
 @functools.cache
 def _gateup_kernel(
-    N, K, topk, block_m, block_n, tile_k, experts, limit, xcd_chunk, device, constants
+    N,
+    K,
+    topk,
+    block_m,
+    block_n,
+    tile_k,
+    experts,
+    limit,
+    xcd_chunk,
+    device,
+    constants,
+    *,
+    chunked=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
-    (``_trace_constants()``) only key the cache."""
+    (``_trace_constants()``) only key the cache; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``).
+    """
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -771,6 +785,7 @@ def _gateup_kernel(
         E=experts,
         SWIGLU_LIMIT=limit,
         XCD_CHUNK=xcd_chunk,
+        **({"CHUNKED": True} if chunked else {}),
     )
 
 
@@ -959,6 +974,19 @@ def _row_quant_plan(cols, topk, group, max_m, zero, device, *, shared=False):
 
 
 @functools.cache
+def _row_plan(topk, group, max_m, device, *, shared=False):
+    """The dedup plan alone (``compile_a8w4_row_plan``), for rows a tensor-parallel caller quantized
+    (``_TPHooks.x_scale``). ``device`` only keys the cache; ``shared`` as in ``_decode_kernels``.
+    """
+    return decode_dedup_a8w4.compile_a8w4_row_plan(
+        TOPK=topk,
+        MAX_M=max_m,
+        GROUP=group,
+        **({"ID_COLS": topk + 1} if shared else {}),
+    )
+
+
+@functools.cache
 def _down_pq_kernel(H, I, topk, waves, device, *, shared=False):
     """Slot-pair decode Down of the deduplicated Gate/Up of the DECODE_WIDE_HIDDEN sizes. ``waves``
     (``_decode_waves(topk, True)``, it reads DECODE_DOWN_PQ_WAVES) and ``device`` key the cache; ``shared`` as in
@@ -1124,7 +1152,8 @@ def _fused_moe_decode_wide_dd(
     the slot-pair Down sums each token's routes (padded I not a multiple of 128: no dedup Down). A folded shared
     expert (``shared``, ``_SharedFold``) starts on the plan kernel's FP8 input, writes ``output`` and the Down adds the
     routes onto it; the kernels read the routing tensors with its column (the last) as they are. ``hooks``
-    (``_TPHooks``): ``decode_down`` replaces the Down.
+    (``_TPHooks``): ``decode_down`` replaces the Down; with ``x_scale`` x is quantized already and the plan kernel
+    only writes the plan.
     """
     M, H = hidden_states.shape
     topk = topk_ids.shape[1] - (shared is not None)
@@ -1134,27 +1163,31 @@ def _fused_moe_decode_wide_dd(
     device = hidden_states.device
     plan = torch.empty((M * topk, 4), dtype=torch.int32, device=device)
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
-    xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=device)
-    xs = torch.empty((M,), dtype=torch.float32, device=device)
-    _launch(
-        "a8w4_row_quant_plan_decode",
-        _row_quant_plan(
-            H,
-            topk,
-            group,
-            DECODE_MAX_M if M <= DECODE_MAX_M else DECODE_DEDUP_MAX_M,
-            False,
-            device.index,
-            **on,
-        ),
-        hidden_states,
-        xq,
-        xs,
-        topk_ids,
-        plan,
-        output,
-        M,
-    )
+    x_scale = _x_scale(hooks)
+    max_m = DECODE_MAX_M if M <= DECODE_MAX_M else DECODE_DEDUP_MAX_M
+    if x_scale is not None:
+        xq, xs = hidden_states, x_scale
+        _launch(
+            "a8w4_row_plan_decode",
+            _row_plan(topk, group, max_m, device.index, **on),
+            topk_ids,
+            plan,
+            M,
+        )
+    else:
+        xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=device)
+        xs = torch.empty((M,), dtype=torch.float32, device=device)
+        _launch(
+            "a8w4_row_quant_plan_decode",
+            _row_quant_plan(H, topk, group, max_m, False, device.index, **on),
+            hidden_states,
+            xq,
+            xs,
+            topk_ids,
+            plan,
+            output,
+            M,
+        )
     if shared is not None:
         shared.start(xq, xs, output)
     _launch(
@@ -1231,13 +1264,15 @@ def _fused_moe_decode(
     (from the plan kernel of the deduplicated Gate/Up, else from the row kernel, the per-route Gate/Up then
     pre-quantized at any M) or, with SHARED_FOLD_DECODE_SIDE_QUANT, quantizes x itself first, writes ``output`` and the
     slot-pair Down adds the routes onto it. ``hooks`` (``_TPHooks``): ``decode_down`` replaces the Down of the
-    per-route kernels (not the expert-deduplicated Down)."""
+    per-route kernels (not the expert-deduplicated Down); ``x_scale`` (x quantized already) needs the pre-quantized
+    Gate/Up."""
     M, H = hidden_states.shape
     topk = topk_ids.shape[1] - (shared is not None)
     I = weight.inter_padded
+    x_scale = _x_scale(hooks)
     down_cb = _down_dd_blocks(H, I)
     if M >= DECODE_DEDUP_MIN_M and H >= DECODE_DEDUP_MIN_H and down_cb:
-        assert shared is None
+        assert shared is None and x_scale is None
         return _fused_moe_decode_dd(
             hidden_states, weight, topk_weight, topk_ids, output, down_cb, limit
         )
@@ -1284,9 +1319,12 @@ def _fused_moe_decode(
         **({} if shared is None else {"shared": True}),
     )
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
-    if gateup_pq:
+    if gateup_pq and x_scale is not None:
+        xq, xs = hidden_states, x_scale
+    elif gateup_pq:
         xq, xs = _quantize_decode(hidden_states, M, H, True)
     else:
+        assert x_scale is None
         xq, xs = hidden_states, topk_weight
     if shared is not None:
         # The per-route Gate/Up without pre-quantized rows reads x: an output in place waits for it before the
@@ -1495,12 +1533,20 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, constants
 
 @functools.cache
 def _stream_prep_kernel(
-    hidden, topk, experts, block_m, zero, qw, device, *, shared=False
+    hidden, topk, experts, block_m, zero, qw, device, *, shared=False, quant=True
 ):
     """Streaming prep launcher (``compile_stream_prep``). ``device`` only keys the cache; ``shared``: the last of the
-    ``topk`` columns is a folded shared expert's, never sorted."""
+    ``topk`` columns is a folded shared expert's, never sorted; ``quant`` False: the sorting alone.
+    """
     return stream_a8w4.compile_stream_prep(
-        H=hidden, TOPK=topk, E=experts, BM=block_m, ZERO=zero, QW=qw, SHARED=shared
+        H=hidden,
+        TOPK=topk,
+        E=experts,
+        BM=block_m,
+        ZERO=zero,
+        QW=qw,
+        SHARED=shared,
+        **({} if quant else {"QUANT": False}),
     )
 
 
@@ -1513,12 +1559,14 @@ def _stream_prep(
     output,
     zero=True,
     routed=None,
+    x_scale=None,
 ):
     """Sorting and input quantization of the streaming path in one launch (``compile_stream_prep``); with
     ``zero`` the same launch zeroes ``output`` for the atomic Down. ``topk_ids`` / ``topk_weight`` are the
     contiguous int32 / float32 routing of the entry point; with ``routed`` = topk - 1 the last column is a folded
     shared expert's (``_SharedFold``): the prep never sorts it (its loc_ids -1) and sizes the sorted rows and blocks
-    for the routed columns."""
+    for the routed columns. With ``x_scale`` (``_TPHooks.x_scale``, not with ``zero``) ``hidden_states`` holds the
+    FP8 rows already: the launch only sorts (``a8w4_stream_sort``) and returns them."""
     M, H = hidden_states.shape
     topk = topk_ids.shape[1]
     device = hidden_states.device
@@ -1532,13 +1580,17 @@ def _stream_prep(
     sorted_experts = torch.empty((blocks,), dtype=torch.int32, device=device)
     num_valid = torch.empty((2,), dtype=torch.int32, device=device)
     loc_ids = torch.empty((M, topk), dtype=torch.int32, device=device)
-    xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=device)
-    xs = torch.empty((M,), dtype=torch.float32, device=device)
+    if x_scale is None:
+        xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=device)
+        xs = torch.empty((M,), dtype=torch.float32, device=device)
+    else:
+        assert not zero
+        xq, xs = hidden_states, x_scale
     # Four waves per input row while the row's 512-column chunks split evenly or rows are few (measured: H 4096
     # M512 13.2 vs 14.5 us; H 2560 M1024 one wave per row 15.4 vs 17.7 us).
     qw = 4 if H % 2048 == 0 or M <= 256 else 1
     _launch(
-        "a8w4_stream_prep",
+        "a8w4_stream_prep" if x_scale is None else "a8w4_stream_sort",
         _stream_prep_kernel(
             H,
             topk,
@@ -1548,6 +1600,7 @@ def _stream_prep(
             qw,
             device.index,
             **({"shared": True} if shared else {}),
+            **({} if x_scale is None else {"quant": False}),
         ),
         topk_ids,
         topk_weight,
@@ -1668,10 +1721,14 @@ def _stream_block_m(tokens, topk, experts, hidden=0):
     return 32 if rows <= STREAM_BM32_ROWS else 64
 
 
-def _quantize(x, rows, cols, dtype, fill=None):
-    """Per-row FP8 quantization of ``x`` [rows, cols]; the same kernel sets int32 ``fill`` [rows, k] to -1."""
-    q = torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=x.device)
-    scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
+def _quantize(x, rows, cols, dtype, fill=None, out=None):
+    """Per-row FP8 quantization of ``x`` [rows, cols] (into ``out`` = (q, scale) if given); the same kernel sets
+    int32 ``fill`` [rows, k] to -1."""
+    if out is None:
+        q = torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=x.device)
+        scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
+    else:
+        q, scale = out
     kernel = _row_quant_kernel(
         cols, dtype, 0 if fill is None else fill.shape[1], x.device.index
     )
@@ -1737,6 +1794,7 @@ def _fused_moe_stream(
             output,
             atomic and shared is None,
             routed=topk,
+            x_scale=_x_scale(hooks),
         )
     )
     task_num = sorted_experts.numel()
@@ -1934,12 +1992,26 @@ def _swiglu_limit(value):
     return float(value) if value > 0 else 0.0
 
 
-def _check_inputs(hidden_states, weight, topk_weight, topk_ids, output):
+def _check_inputs(hidden_states, weight, topk_weight, topk_ids, output, x_scale=None):
     if not isinstance(weight, MoeA8W4PtpcWeight):
         raise TypeError(
             f"weight must come from prepare_moe_a8w4_ptpc_weight, got {type(weight).__name__}"
         )
-    if hidden_states.dtype != torch.bfloat16 or hidden_states.dim() != 2:
+    if x_scale is not None:
+        # Rows quantized by a tensor-parallel caller (_TPHooks.x_scale).
+        if (
+            hidden_states.dtype != torch.float8_e4m3fnuz
+            or hidden_states.dim() != 2
+            or x_scale.dtype != torch.float32
+            or tuple(x_scale.shape) != (hidden_states.shape[0],)
+            or not x_scale.is_contiguous()
+            or output is None
+        ):
+            raise TypeError(
+                "pre-quantized hidden_states must be a 2-D float8_e4m3fnuz tensor with contiguous float32 [M] "
+                "scales and an output"
+            )
+    elif hidden_states.dtype != torch.bfloat16 or hidden_states.dim() != 2:
         raise TypeError("hidden_states must be a 2-D bfloat16 tensor")
     M, H = hidden_states.shape
     if H != weight.hidden:
@@ -2099,12 +2171,23 @@ class _TPHooks:
       ``routes`` BF16 [rows, H] by sorted row, ``loc_ids`` int32 [M, columns] the sorted row of each route (-1:
       none); after the atomic streaming Down (which leaves this rank's sum in ``output``) ``reduce(output, None,
       None)``.
-    * ``prefill_down(mid, mid_scale, routing, loc_ids, routes, output, weight, grid, *, topk, block_m, xcd_chunk)``
+    * ``prefill_down(mid, mid_scale, routing, loc_ids, routes, output, weight, grid, *, topk, block_m, xcd_chunk[,
+      c])``
       replaces the prefill Down (``gemm2_a8w4``; the prefill tier and the streaming tier's ``_stream_prefill_down``)
       and the last reduction: ``mid`` / ``mid_scale`` FP8 [M * topk, I] / f32 [M * topk], ``routing`` (sorted_ids,
       sorted_weights, sorted_experts, num_valid) of ``grid`` blocks of ``block_m`` rows, ``loc_ids`` filled by the
       Down (-1 elsewhere; a folded shared expert's column stored), ``routes`` uninitialized but for a folded shared
-      expert's rows, ``topk`` the routed experts per token, ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``.
+      expert's rows, ``topk`` the routed experts per token, ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``. If it
+      has an attribute ``chunks`` = (``starts``, ``desc``), the prefill tier runs in token chunks after the sort
+      (``_prefill_chunks``): chunk c takes the tokens from ``starts[c]`` (``starts[0]`` = 0, increasing) to the next
+      chunk's first one (the last one to M) and the sorted blocks whose first route's token is among them
+      (``moe_sorting``, which keeps the token order within an expert, is then used at any M); ``desc(grid)`` returns
+      the chunk descriptors on the device, int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``]
+      (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set by the host, the valid count and the
+      chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk, Gate/Up (``CHUNKED``) of its blocks,
+      the quantization of the routes from its first token on, then ``prefill_down(..., routing, ..., grid, ...,
+      c=c)`` with ``desc[c]`` in place of the valid count in ``routing`` and ``grid`` the chunk's block bound
+      (``chunks_a8w4.chunk_bound``): the routes of the tokens below a chunk's end are complete after its call.
     * ``stream_down(mid, mid_scale, routing, loc_ids, routes, output, weight, block_m, task_num, *, topk)``
       replaces the streaming Down and the last reduction: as ``prefill_down`` with ``task_num`` blocks of
       ``block_m`` rows, ``loc_ids`` stored; ``routes`` None for the atomic Down (``_stream_atomic``: the prep zeroed
@@ -2119,6 +2202,10 @@ class _TPHooks:
       the unread ``topk_weight``, the weights' shared expert read in place).
     * ``decode_max_m``: most tokens of the decode tier in this layer (at most DECODE_MAX_M, the decode plan's token
       limit; None: the op's ``_decode_max_m``): the cross-rank sum moves the crossover with the streaming tier.
+    * ``x_scale``: f32 [M] row scales of a ``hidden_states`` the caller quantized already (FP8 E4M3FNUZ [M, H], the
+      bytes of the op's own input quantization; ``output`` given): the tiers take these rows instead of quantizing x.
+      Only for calls with a folded shared expert that ``_prequant_ok`` admits (every kernel of those reads the FP8
+      rows).
     """
 
     reduce: object = None
@@ -2126,6 +2213,7 @@ class _TPHooks:
     stream_down: object = None
     decode_down: object = None
     decode_max_m: object = None
+    x_scale: object = None
 
 
 def _flydsl_moe_a8w4_ptpc_tp(
@@ -2153,7 +2241,7 @@ def _forward(
     """``flydsl_moe_a8w4_ptpc`` (``tiles``: block_m, block_n, tile_k) with the fused cross-rank sum's ``hooks``
     (``_TPHooks`` or None)."""
     _require_supported_gfx()
-    _check_inputs(hidden_states, weight, topk_weight, topk_ids, output)
+    _check_inputs(hidden_states, weight, topk_weight, topk_ids, output, _x_scale(hooks))
     limit = _swiglu_limit(swiglu_limit)
     if output is None:
         output = torch.empty_like(hidden_states)
@@ -2513,6 +2601,22 @@ def _mixed_decode(M, weight, topk, tiles, fold=None, decode_max=None):
     )
 
 
+def _prequant_ok(M, weight, cols, output, decode_max=None):
+    """Whether a call of M > 0 tokens with ``cols`` routing columns into ``output`` (no tile option; ``decode_max`` as
+    ``_TPHooks.decode_max_m``) can take rows its caller quantized (``_TPHooks.x_scale``): a shared expert folded into
+    the routed experts (``_shared_fold_tier``, not the mixed decode), the decode tier on its pre-quantized Gate/Up
+    (no SHARED_FOLD_DECODE_SIDE_QUANT), so that every kernel reads the FP8 rows and none reads x.
+    """
+    if not weight.has_shared or M <= 0:
+        return False
+    tiles = (None, None, None)
+    topk = cols - 1
+    fold = _shared_fold_tier(M, weight, topk, output, tiles, decode_max)
+    if not fold or _mixed_decode(M, weight, topk, tiles, fold, decode_max):
+        return False
+    return fold != "decode" or not SHARED_FOLD_DECODE_SIDE_QUANT
+
+
 def _moe_shared(
     hidden_states, weight, topk_weight, topk_ids, output, limit, tiles, hooks=None
 ):
@@ -2526,7 +2630,10 @@ def _moe_shared(
     M = hidden_states.shape[0]
     dmax = _decode_max_of(hooks)
     fold = _shared_fold_tier(M, weight, topk_ids.shape[1] - 1, output, tiles, dmax)
-    if _mixed_decode(M, weight, topk_ids.shape[1] - 1, tiles, fold, dmax):
+    mixed = _mixed_decode(M, weight, topk_ids.shape[1] - 1, tiles, fold, dmax)
+    # Rows quantized by the caller only where _prequant_ok admits them.
+    assert _x_scale(hooks) is None or (fold and not mixed)
+    if mixed:
         return _fused_moe_decode_mixed(
             hidden_states, weight, topk_weight, topk_ids, output, limit, hooks
         )
@@ -2598,6 +2705,11 @@ def _decode_max_m(H):
     if H in DECODE_WIDE_HIDDEN:
         return min(DECODE_WIDE_MAX_M, DECODE_MAX_M)
     return DECODE_MAX_M
+
+
+def _x_scale(hooks):
+    """``_TPHooks.x_scale`` (None: the op quantizes x)."""
+    return None if hooks is None else hooks.x_scale
 
 
 def _decode_max_of(hooks):
@@ -2678,6 +2790,87 @@ def _check_routing(topk_ids, experts, shared):
         )
 
 
+def _prefill_chunks(
+    down,
+    gateup,
+    gateup_name,
+    xq,
+    xs,
+    weight,
+    routing,
+    mid,
+    loc_ids,
+    routes,
+    output,
+    grid,
+    shared,
+    *,
+    block_m,
+    xcd_chunk,
+):
+    """The prefill tier after the sort in token chunks (``_TPHooks.prefill_down`` with ``chunks``): the chunks'
+    sorted-block lists (``a8w4_chunk_blocks``, ``gfx9_fp8/chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
+    of its blocks, the quantization of the routes from the chunk's first token on (the later ones again with the later
+    chunks: a sorted block of the chunk may hold routes of later tokens) and ``prefill_down``; the kernels of a chunk
+    launch the bound of its blocks (``chunks_a8w4.chunk_bound``). A folded shared expert (``shared``) forks after
+    the first Gate/Up and joins before the first Down, which may read any token's shared row.
+    """
+    starts, chunk_desc = down.chunks
+    sorted_ids, sorted_weights, sorted_experts, num_valid = routing
+    M, topk, inter = mid.shape
+    rows = M * topk
+    desc = chunk_desc(grid)
+    build = chunks_a8w4.compile_chunk_blocks(
+        CHUNKS=len(starts),
+        K=-(-grid // (64 * chunks_a8w4.WAVES)),
+        BM=block_m,
+        ROW=desc.shape[1],
+    )
+    _launch("a8w4_chunk_blocks", build, sorted_ids, num_valid, desc)
+    mid_rows = mid.view(rows, inter)
+    mq = torch.empty((rows, inter), dtype=torch.float8_e4m3fnuz, device=mid.device)
+    ms = torch.empty((rows,), dtype=torch.float32, device=mid.device)
+    for c, (first, end) in enumerate(zip(starts, (*starts[1:], M))):
+        bound = chunks_a8w4.chunk_bound(
+            end - first, topk, block_m, weight.experts, grid
+        )
+        chunk = (sorted_ids, sorted_weights, sorted_experts, desc[c])
+        _launch(
+            gateup_name,
+            gateup,
+            xq,
+            weight.w1,
+            weight.w1_delta,
+            mid,
+            *chunk,
+            weight.w1_scale,
+            xs,
+            M,
+            bound,
+        )
+        if shared is not None and c == 0:
+            shared.fork()
+        r0 = first * topk
+        _quantize(mid_rows[r0:], rows - r0, inter, "f32", out=(mq[r0:], ms[r0:]))
+        if shared is not None and c == 0:
+            shared.join()
+        down(
+            mq,
+            ms,
+            chunk,
+            loc_ids,
+            routes,
+            output,
+            weight,
+            bound,
+            topk=topk,
+            block_m=block_m,
+            xcd_chunk=xcd_chunk,
+            c=c,
+        )
+    return output
+
+
 def _moe_routed(
     hidden_states,
     weight,
@@ -2742,7 +2935,11 @@ def _moe_routed(
     prep_routes = (
         PREFILL_PREP_MAX_ROUTES_H5120 if H >= 5120 else PREFILL_PREP_MAX_ROUTES
     )
-    if H >= 2560 and H % 512 == 0 and M * topk <= prep_routes:
+    x_scale = _x_scale(hooks)
+    chunks = None
+    if hooks is not None and hooks.prefill_down is not None:
+        chunks = getattr(hooks.prefill_down, "chunks", None)
+    if H >= 2560 and H % 512 == 0 and M * topk <= prep_routes and chunks is None:
         sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs = (
             _stream_prep(
                 hidden_states,
@@ -2753,6 +2950,7 @@ def _moe_routed(
                 output,
                 zero=False,
                 routed=topk,
+                x_scale=x_scale,
             )
         )
     else:
@@ -2761,13 +2959,17 @@ def _moe_routed(
             sort_weight = topk_weight[:, :topk].contiguous()
             sort_ids = topk_ids[:, :topk].contiguous()
         sorted_ids, sorted_weights, sorted_experts, num_valid = moe_sorting(
-            sort_ids, sort_weight, E, H, hidden_states.dtype, block_m, accumulate=False
+            sort_ids, sort_weight, E, H, torch.bfloat16, block_m, accumulate=False
         )[:4]
         last_path.append("moe_sorting_opus")
         # The sort's inverse output (output_aux) costs more than Down storing it: the input quantization
         # sets loc to -1 (a repeated expert id of a token keeps one route), Down stores each route's sorted row.
-        loc_ids = torch.empty((M, cols), dtype=torch.int32, device=device)
-        xq, xs = _quantize(hidden_states, M, H, "bf16", fill=loc_ids)
+        if x_scale is None:
+            loc_ids = torch.empty((M, cols), dtype=torch.int32, device=device)
+            xq, xs = _quantize(hidden_states, M, H, "bf16", fill=loc_ids)
+        else:
+            loc_ids = torch.full((M, cols), -1, dtype=torch.int32, device=device)
+            xq, xs = hidden_states, x_scale
     grid = sorted_experts.numel()
     routing = (sorted_ids, sorted_weights, sorted_experts, num_valid)
     rows = grid * block_m
@@ -2790,9 +2992,29 @@ def _moe_routed(
         _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk),
         device.index,
         _trace_constants(),
+        **({} if chunks is None else {"chunked": True}),
     )
+    gateup_name = f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}"
+    if chunks is not None:
+        return _prefill_chunks(
+            hooks.prefill_down,
+            gateup,
+            gateup_name,
+            xq,
+            xs,
+            weight,
+            routing,
+            mid,
+            loc_ids,
+            routes,
+            output,
+            grid,
+            shared,
+            block_m=block_m,
+            xcd_chunk=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
+        )
     _launch(
-        f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}",
+        gateup_name,
         gateup,
         xq,
         weight.w1,

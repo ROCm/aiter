@@ -768,8 +768,9 @@ def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
     kernels after it in order), from the modules' constants and dispatch functions (DECODE_TIER_MAX_M,
-    DECODE_TP_MAX_M, FUSED_MIN_*, the workspace's mid_m, STREAM_*SPEC*, the op's tier rules). Building the hooks
-    launches nothing."""
+    DECODE_TP_MAX_M, FUSED_MIN_*, the workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's tier rules). Building the
+    hooks launches nothing; the first batch past a CHUNK_SPEC limit acquires the SDMA queues (collective: every rank
+    of the group evaluates it at the same point)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
     from aiter.ops.flydsl import moe_a8w4 as op
 
@@ -811,7 +812,9 @@ def _want_op(layer, M, dp=False):
             down, kind = layer._prefill_down(M, [], home), "prefill"
         if down is None:
             return tier, (f"a8w4_tp_reduce{rs}",)
-        return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}", "a8w4_tp_reduce")
+        # token chunks (the layer's CHUNK_SPEC): one one-shot Down per chunk
+        chunks = len(getattr(down, "chunks", ((None,),))[0])
+        return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}",) * chunks + ("a8w4_tp_reduce",)
     if layer._mid_fuses(M) and not atomic:
         return tier, (f"a8w4_route_sum_tp{rs}",)
     return tier, ()
@@ -905,12 +908,13 @@ def pool():
 
 # =====================================================================================================================
 # Region 1: basic tests (-m basic): one case per path of this layer x shape -- the decode tier with the sum in the
-# Down decode kernel (per route, by slot pair on pre-quantized rows, the mixed routed + shared decode, the shared
-# expert folded into the slot-pair Down), the streaming tier with the custom all-reduce, with sum_tp, with tp_reduce
-# (copying after the atomic streaming Down, or summing the routes) and with the sum streamed out of the Down
-# (down_tp), the prefill tier with down_tp. Each checks the output against the FP32 reference and the path
-# (_assert_paths): the tier family and the fused communication kernels the rules give that M (_want; each case's
-# comment names today's), whether the shared expert ran and exactly one communication segment.
+# Down decode kernel (per route, by slot pair on pre-quantized rows, the mixed routed + shared decode -- from two rows
+# on with the exchange deferred --, the shared expert folded into the slot-pair Down), the streaming tier with the
+# custom all-reduce, with sum_tp, with tp_reduce (copying after the atomic streaming Down) and with the sum streamed
+# out of the Down (down_tp), the prefill tier with down_tp (TP2 from CHUNK_SPEC's 8192 rows on in token chunks with
+# the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
+# family and the fused communication kernels the rules give that M (_want; each case's comment names today's),
+# whether the shared expert ran and exactly one communication segment.
 # =====================================================================================================================
 DEC, PQ, DD, MIX = (
     "a8w4_gateup_decode",
@@ -926,22 +930,23 @@ BASIC = [
     # decode tier: the sum in the Down decode kernel (decode_tp)
     ("tp2", 1),  # a8w4_down_decode_tp: one workgroup per route
     ("tp4", 8),  # a8w4_down_decode_pq_tp: Down on pre-quantized rows, by slot pair
-    ("tp2", 32),  # a8w4_down_decode_pq_tp after both GEMMs on pre-quantized rows
+    ("tp2", 6),  # the same at TP2's decode tier limit (DECODE_TIER_MAX_M)
     ("ds_layer_tp4", 1),  # a8w4_down_decode_mixed_tp: routed + shared in two kernels
+    ("ds_layer_tp4", 2),  # the same with the exchange of token pairs deferred (DEFER)
     ("ds_layer_tp4", 4),  # a8w4_down_decode_pq_shared_tp: the shared expert folded in
     ("ds_layer_tp4", 8),  # the same after H5120's Gate/Up deduplicated by expert
     # streaming tier: weights streamed once per expert block
     ("tp2", 256),  # the custom all-reduce after the atomic streaming Down
     ("ds_layer_tp4", 64),  # a8w4_route_sum_tp: the route sum and the sum in one kernel
     ("tp4", 256),  # a8w4_tp_reduce copying the atomic streaming Down's sums
-    ("ds_layer_tp4", 256),  # a8w4_tp_reduce: route sum, reduce-scatter, sum, all-gather
     ("tp4", 1024),  # a8w4_down_stream_bm32_tp > a8w4_tp_reduce: sum out of the Down
     ("tp4", 2048),  # the same with block 64
-    ("ds_layer_tp4", 1024),  # the same with the shared expert folded in
+    ("ds_layer_tp4", 1280),  # a8w4_down_stream_bm32_tp, the shared expert folded in
     # prefill tier: sorted 64-row blocks, a8w4_down_prefill_bm64_tp > a8w4_tp_reduce
     ("tp2", 2048),  # sorting by the streaming prep
     ("tp4", 4096),  # Opus moe_sorting
     ("ds_layer_tp4", 2048),  # the shared expert's GEMMs ahead of the routed ones
+    ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks): a one-shot Down each, SDMA
 ]
 
 
@@ -1230,19 +1235,21 @@ def test_set_weights(pool):
 # --- 2.7 CUDA graph capture and replay --------------------------------------------------------------------------
 # Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
 # prepare(), forward is captured once (static input / output buffers) and replayed on two other input groups, once
-# per exit: the sum in the Down decode kernel (TP2 8; DeepSeek-V4.1 TP4 1, the mixed decode, and 4, the shared
-# expert on its side stream), the custom all-reduce (TP4 64), sum_tp (DeepSeek-V4.1 TP4 64 with the side stream),
-# tp_reduce (DeepSeek-V4.1 TP4 256), the sum streamed out of the streaming Down (TP4 2048) and of the prefill Down
-# (TP2 4096, DeepSeek-V4.1 TP4 2048).
+# per exit: the sum in the Down decode kernel (TP2 6; DeepSeek-V4.1 TP4 1, the mixed decode, 2, the same with the
+# exchange deferred, and 4, the shared expert on its side stream), the custom all-reduce (TP4 64), sum_tp
+# (DeepSeek-V4.1 TP4 64 with the side stream), the sum streamed out of the streaming Down (TP4 2048) and of the
+# prefill Down (TP2 4096, DeepSeek-V4.1 TP4 2048; TP2 8192 in token chunks with the one-shot SDMA sum, the queues
+# acquired by prepare()). The captured path is the one the rules give (_want).
 GRAPH_CASES = [
-    ("tp2", 8),
+    ("tp2", 6),
     ("tp4", 64),
     ("tp4", 2048),
     ("tp2", 4096),
+    ("tp2", 8192),
     ("ds_layer_tp4", 1),
+    ("ds_layer_tp4", 2),
     ("ds_layer_tp4", 4),
     ("ds_layer_tp4", 64),
-    ("ds_layer_tp4", 256),
     ("ds_layer_tp4", 2048),
 ]
 
@@ -1265,6 +1272,7 @@ def _job_graph(state, shape, M):
     with torch.cuda.graph(graph):
         layer.forward(xs, tws, idss, out=ys)
     path = ">".join(layer.last_path)
+    want = _want(layer, M)
     rows = []
     for g in (1, 2):
         inputs = state.inputs(shape, M, g)
@@ -1273,7 +1281,14 @@ def _job_graph(state, shape, M):
         graph.replay()
         torch.cuda.synchronize(dev)
         rows.append(
-            dict(M=M, g=g, path=path, **_verify(state, shape, raw, shared, inputs, ys))
+            dict(
+                M=M,
+                g=g,
+                path=path,
+                want=want,
+                got=_got(path),
+                **_verify(state, shape, raw, shared, inputs, ys),
+            )
         )
     graph.reset()
     return rows
@@ -1285,10 +1300,7 @@ def _job_graph(state, shape, M):
 def test_cuda_graph(pool, shape, M):
     rows = _member_rows(pool.run("graph", shape=shape, M=M), shape)
     _assert_verified(rows)
-    assert all(
-        _known_path(r["path"]) and has_shared(r["path"]) == SHAPES[shape]["shared"]
-        for r in rows
-    ), rows
+    _assert_paths(rows, SHAPES[shape]["shared"])
 
 
 # --- 2.8 default communicators ----------------------------------------------------------------------------------
@@ -1861,12 +1873,13 @@ def test_real_shared_experts_tp4(pool, layer):
 # Why: the benchmark and the basic tests take M in powers of two (and 48), and no boundary of this layer's dispatch
 # lies between two of them on both sides. Here every M where the rules (_want) change below BOUNDARY_MAX_M runs on
 # both sides (M - 1 and M) against the FP32 reference and the rules: the op's decode tier limit (DECODE_TIER_MAX_M),
-# the fused decode's limits (DECODE_TP_MAX_M, DECODE_TP_PREQUANT_MIN_M), sum_tp's rows (MID_WORLDS, the workspace's
-# mid_m), tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC,
-# STREAM_TIER_SPEC), and the op's tier boundaries where the fused kernels change (the streaming block size aside: the
-# op's dispatch, op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants, so changing a
-# limit moves the cases with it.
-BOUNDARY_MAX_M = {"tp2": 2048, "tp4": 4096, "ds_layer_tp4": 2048}
+# the fused decode's limits (DECODE_TP_MAX_M, DECODE_TP_PREQUANT_MIN_M; DeepSeek-V4.1's mixed decode ends at an odd M,
+# its exchange deferred but for the last token), sum_tp's rows (MID_WORLDS, MID_MAX_M, the workspace's mid_m),
+# tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC, STREAM_TIER_SPEC), TP2's
+# token chunks (CHUNK_SPEC) and the op's tier boundaries where the fused kernels change (the streaming block size
+# aside: the op's dispatch, op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants, so
+# changing a limit moves the cases with it.
+BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048}
 
 
 def _boundaries(layer, hi, dp=False):
@@ -1905,20 +1918,22 @@ def test_dispatch_boundaries(pool, shape):
 
 # --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry ----------------------
 # Why: the benchmark and the basic tests start every rank's fused kernels together and never time out. Here each fused
-# kernel -- the sum in the Down decode kernel (decode_tp; TP4 8), sum_tp (DeepSeek-V4.1 TP4 64), tp_reduce
-# (DeepSeek-V4.1 TP4 256), the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 2048)
-# -- waits for a rank that starts 0.5 s late (right sums, no error bits); with the wait bound cut to 50 ms, for a rank
-# that skips the call: the others give up within the bound with their kernel's error bit (_timeout_bit), check_errors()
-# raises once and clears it, the skipping rank's call after that is right or has its error bit too (not after sum_tp:
-# an owner that gave up still publishes its sum, which the late rank reads without waiting -- sum_tp rule 3), and
-# reset() restores right sums. prepare() resets every rank and warms up again when one rank's watchdog reports an
-# error, and raises on every rank when it reports one again.
+# kernel -- the sum in the Down decode kernel (decode_tp; TP4 8), sum_tp (DeepSeek-V4.1 TP4 64), tp_reduce (TP4 256),
+# the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 2048; TP2 8192 in token chunks
+# with the one-shot SDMA sum, whose queue waits for the peer) -- waits for a rank that starts 0.5 s late (right sums,
+# no error bits); with the wait bound cut to 50 ms, for a rank that skips the call: the others give up within the
+# bound with their kernel's error bit (_timeout_bit), check_errors() raises once and clears it, the skipping rank's
+# call after that is right or has its error bit too (not after sum_tp: an owner that gave up still publishes its sum,
+# which the late rank reads without waiting -- sum_tp rule 3), and reset() (recreating the SDMA queues) restores right
+# sums. prepare() resets every rank and warms up again when one rank's watchdog reports an error, and raises on every
+# rank when it reports one again.
 PEER_WAIT_CASES = (
     ("tp4", 8),
     ("ds_layer_tp4", 64),
-    ("ds_layer_tp4", 256),
+    ("tp4", 256),
     ("tp4", 1024),
     ("tp2", 2048),
+    ("tp2", 8192),
 )
 
 
@@ -2057,6 +2072,62 @@ def test_peer_waits_and_timeouts(pool, shape, M):
         assert res["retry"] is None and res["retry_bits"] == res["stuck_bits"] == 0, res
         assert res["stuck"] and "timed out" in res["stuck"], res
         assert res["final_bits"] == 0, res
+
+
+# --- 2.14 TP2's token chunks ----------------------------------------------------------------------------------------
+# Why: the benchmark takes TP2's token chunks (CHUNK_SPEC) at multiples of 8192 rows only and always chunked; 2.12
+# tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens) take
+# the rules' path (one one-shot Down per chunk, then tp_reduce) with right sums, and each is bitwise the same as the
+# path without chunks (CHUNK_DOWN off: one prefill Down whose owners sum), as itself again after that path (the
+# modes share down_tp's flags, epochs and block counters) and after reset() (the SDMA queues recreated), with no
+# error bits.
+CHUNK_TOKENS = (8192, 9999)
+
+
+def _job_chunks(state):
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    shape = "tp2"
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    rows = []
+    for M in CHUNK_TOKENS:
+        inputs = state.inputs(shape, M, 1)
+        want = _want(layer, M)
+        y = layer.forward(*inputs).clone()
+        path = ">".join(layer.last_path)
+        saved, mod.CHUNK_DOWN = mod.CHUNK_DOWN, False
+        try:
+            plain = layer.forward(*inputs).clone()
+            plain_path = ">".join(layer.last_path)
+        finally:
+            mod.CHUNK_DOWN = saved
+        again = layer.forward(*inputs).clone()
+        layer.reset()
+        after = layer.forward(*inputs)
+        rows.append(
+            dict(
+                M=M,
+                path=path,
+                want=want,
+                got=_got(path),
+                plain=_got(plain_path),
+                same=all(torch.equal(y, t) for t in (plain, again, after)),
+                bits=layer.poll_errors(),
+                **_verify(state, shape, raw, shared, inputs, y),
+            )
+        )
+    return rows
+
+
+def test_tp2_token_chunks(pool):
+    rows = _member_rows(pool.run("chunks"), "tp2")
+    _assert_verified(rows)
+    _assert_paths(rows, SHAPES["tp2"]["shared"])
+    for r in rows:
+        assert len(r["got"][1]) > len(r["plain"][1]) == 2, f"not chunked: {r}"
+        assert r["same"] and r["bits"] == 0, r
 
 
 # =====================================================================================================================
@@ -2199,9 +2270,10 @@ def test_dp_basic(pool, m):
 
 
 # --- D.2 the all-gather / reduce-scatter rule ---------------------------------------------------------------------
-# Why: which all-gather a forward takes is pinned nowhere else (the basic tests take one M_r per side), and the
-# reduce-scatter that sums in rank order (reduce_scatter_ordered) is on no forward path of ds_dp4 (every M_r fuses its
-# sum), so neither the basic tests nor the benchmark run it. The layer's communicator gathers BF16 x [M_r, 5120] with
+# Why: neither the all-gather (every M_r of ds_dp4 takes the fused entry, a8w4_quant_ag_tp; the all-gather serves
+# where _entry_fuses does not, e.g. with AITER_MEGA_MOE_TP_DP_ENTRY=0) nor the reduce-scatter that sums in rank order
+# (reduce_scatter_ordered: every M_r fuses its sum) is on a forward path of ds_dp4, so neither the basic tests nor the
+# benchmark run them. The layer's communicator gathers BF16 x [M_r, 5120] with
 # int32 / float32 routing on both sides of AG_RCCL_MIN_BYTES (custom below, RCCL from there on) and reduce-scatters
 # random BF16 partials [4 M_r, 5120] (exponents spread over 2^-16..2^16, so that the order of the sum shows): the
 # custom reduce-scatter where its should_custom_rs takes them (M_r 614, 615), else an all-to-all and the sum on this
@@ -2348,7 +2420,7 @@ def test_dp_padding_rows(pool):
 # Why: the benchmark and the other tests run one layer at a time; a server may keep layers of both modes in one
 # process (e.g. an MTP layer in AR next to DP main layers). Here a ds_layer_tp4 (ar) and a ds_dp4 (ag_rs) instance
 # alternate on the same group, sharing one communicator: the fused sums of both modes (decode, sum_tp, the prefill
-# Down's) and the all-gather on both sides of its threshold.
+# Down's) and the ag_rs mode's fused entry (a8w4_quant_ag_tp) in between.
 DP_ALTERNATE = (
     ("ds_layer_tp4", 16),
     (DP_SHAPE, 4),
@@ -2389,8 +2461,8 @@ def test_dp_ar_interleaved(pool):
 # --- D.5 CUDA graph capture and replay ----------------------------------------------------------------------------
 # Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
 # prepare([M_r]) forward is captured once (static buffers) and replayed on two other input groups, once per exit:
-# M_r 1 (decode: the sum in the Down decode kernel), 16 (sum_tp), 64 (tp_reduce) and 1024 (the prefill Down's sum;
-# the all-gather by RCCL, the others by the custom one).
+# M_r 1 (decode: the sum in the Down decode kernel), 16 (sum_tp), 64 (tp_reduce) and 1024 (the prefill Down's sum),
+# each after the fused entry (a8w4_quant_ag_tp, its epochs advanced by the kernel): the path the rules give (_want).
 DP_GRAPH_TOKENS = (1, 16, 64, 1024)
 
 
@@ -2410,6 +2482,7 @@ def _job_dp_graph(state, m):
     with torch.cuda.graph(graph):
         layer.forward(xs, tws, idss, out=ys)
     path = ">".join(layer.last_path)
+    want = _want(layer, SHAPES[DP_SHAPE]["world"] * m, dp=True)
     rows = []
     for g in (1, 2):
         full = _dp_full(state, m, g)
@@ -2418,7 +2491,14 @@ def _job_dp_graph(state, m):
         graph.replay()
         torch.cuda.synchronize(dev)
         rows.append(
-            dict(M=m, g=g, path=path, **_dp_verify(state, raw, shared, full, ys))
+            dict(
+                M=m,
+                g=g,
+                path=path,
+                want=want,
+                got=_got(path),
+                **_dp_verify(state, raw, shared, full, ys),
+            )
         )
     graph.reset()
     return rows
@@ -2428,7 +2508,7 @@ def _job_dp_graph(state, m):
 def test_dp_cuda_graph(pool, m):
     rows = _rank_rows(pool.run("dp_graph", m=m))
     _assert_dp_verified(rows)
-    assert all(_dp_known_path(r["path"]) for r in rows), rows
+    _assert_dp_paths(rows)
 
 
 # --- D.6 out=, M_r = 0 ------------------------------------------------------------------------------------------
@@ -2739,7 +2819,7 @@ def test_dp_dispatch_boundaries(pool):
 # tolerance, which sums in another order pass too. The rule of the ag_rs mode: every token's output is its home
 # rank's sum of the ranks' partials in float32, in rank order 0..world-1, rounded to BF16 once, for every M_r (never
 # RCCL's ring reduce-scatter, which adds in BF16 hop by hop). One M_r per fused exit -- 1 (decode), 4 and 25 (sum_tp,
-# its smallest and largest), 300 (tp_reduce) and 700 (the prefill Down) --: the output must equal bitwise the
+# 25 its largest), 300 (tp_reduce) and 700 (the prefill Down) --: the output must equal bitwise the
 # rank-order float32 sum, rounded once, of every rank's single-GPU op output on the whole batch (its BF16 partial,
 # moe_a8w4.flydsl_moe_a8w4_ptpc); the decode tier sums its float32 partials inside the Down decode kernel, so there
 # the output must equal bitwise this rank's rows of an ar layer on the same weights and batch (whose decode sum
@@ -2814,6 +2894,167 @@ def test_dp_sum_rule(pool):
         if not (r["rule"] and r["bits"] == 0 and RS_RCCL not in r["path"].split(">"))
     ]
     assert not bad, "off the sum rule:\n" + "\n".join(map(str, bad))
+
+
+# --- D.12 the fused entry's waits: a late rank, a rank that skips a call, reset() ----------------------------------
+# Why: the benchmark and the tests above start every rank's entry (a8w4_quant_ag_tp) together and never time out;
+# 2.13 tests the ar mode's waits. Per M_r 1 (the decode exit) and 256 (tp_reduce's): a rank 0.5 s late gives right
+# sums and no error bits; with the wait bound cut to 50 ms and the last rank skipping a call, the others give up
+# within the bound with the entry's error bit (quant_ag_tp.ERR_TIMEOUT; besides it only their exit's, _timeout_bit),
+# check_errors() raises once and clears it, and the skipping rank's call after that returns within the bound (its
+# output unchecked: the others summed partials of its previous rows); reset() restores right sums, no error bits.
+DP_WAIT_TOKENS = (1, 256)
+
+
+def _job_dp_peer_wait(state, m):
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+    from aiter.ops.flydsl import moe_a8w4
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import quant_ag_tp
+
+    layer, raw, shared = state.get(DP_SHAPE)
+    world, dev = SHAPES[DP_SHAPE]["world"], state.device
+    cpu = state.tp[world][1]
+    laggard = state.rank == world - 1
+    want = _want(layer, world * m, dp=True)
+
+    def verified(step, full, late=False):
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=cpu)
+        if late:
+            time.sleep(0.5)
+        y = layer.forward(*_dp_mine(state, full))
+        path = ">".join(layer.last_path)
+        res = _dp_verify(state, raw, shared, full, y)
+        return dict(step=step, M=m, path=path, want=want, got=_got(path), **res)
+
+    rows = [verified("warm", _dp_full(state, m, 0))]
+    rows.append(verified("late", _dp_full(state, m, 1), late=laggard))
+    res = {"late_bits": layer.poll_errors(), "entry_bit": quant_ag_tp.ERR_TIMEOUT}
+    res["exit_bit"] = _timeout_bit(want[1])
+    # the last rank skips the call (wait bound 50 ms), then calls after the others gave up
+    mine = _dp_mine(state, _dp_full(state, m, 2))
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=cpu)
+    saved = mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS
+    # DEBUG_CHECKS off: its M_r check is a collective the skipping rank would not join
+    mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
+    moe_a8w4.DEBUG_CHECKS = False
+    try:
+        began = time.perf_counter()
+        if not laggard:
+            layer.forward(*mine)
+        torch.cuda.synchronize(dev)
+        res["took"] = time.perf_counter() - began
+        res["bits"] = layer.poll_errors()
+        try:
+            layer.check_errors()
+            res["raised"] = None
+        except RuntimeError as e:
+            res["raised"] = str(e)
+        res["cleared"] = layer.poll_errors()
+        dist.barrier(group=cpu)
+        if laggard:
+            began = time.perf_counter()
+            layer.forward(*mine)
+            torch.cuda.synchronize(dev)
+            res["took"] = time.perf_counter() - began
+    finally:
+        mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS = saved
+    layer.reset()
+    rows += [verified("reset", _dp_full(state, m, g)) for g in (0, 3)]
+    res["reset_bits"] = layer.poll_errors()
+    return dict(res, rows=rows)
+
+
+@pytest.mark.parametrize("m", DP_WAIT_TOKENS, ids=[f"m{m}" for m in DP_WAIT_TOKENS])
+def test_dp_entry_waits(pool, m):
+    world = SHAPES[DP_SHAPE]["world"]
+    for rank, res in enumerate(pool.run("dp_peer_wait", m=m)):
+        rows = [dict(r, rank=rank) for r in res["rows"]]
+        _assert_dp_verified(rows)
+        _assert_dp_paths(rows)
+        assert rows[0]["got"][1][0] == "a8w4_quant_ag_tp", rows[0]
+        assert res["late_bits"] == 0, f"rank {rank}: error bits after a late peer {res}"
+        assert res["took"] < 5.0 and res["cleared"] == res["reset_bits"] == 0, res
+        if rank == world - 1:  # skipped
+            assert res["bits"] == 0 and res["raised"] is None, res
+        else:
+            either = res["entry_bit"] | res["exit_bit"]
+            assert res["bits"] & res["entry_bit"] and not res["bits"] & ~either, res
+            assert res["raised"] and "gave up" in res["raised"], res
+
+
+# --- D.13 the fused entry's rows, bitwise ---------------------------------------------------------------------------
+# Why: the benchmark's and the tests' rows are Gaussian, and the tests above check outputs within the FP32 reference's
+# tolerance (D.11 bitwise, on such rows only): none has a row whose scale takes quant_ag_tp's IEEE division (below
+# SCALE_MIN, huge or NaN) or one dense in FP8 rounding ties, where a one-ulp slip of its corrected quotient shows.
+# Here the rows a8w4_quant_ag_tp gathers on every rank (each rank's rows quantized by itself, with their routing) must
+# be bitwise the op's input quantization of the whole batch (moe_a8w4._quantize, the single-GPU entry) and its
+# routing, with no error bits: rows of 0, -0, huge, tiny, inf and NaN peaks, rows peaking on both sides of
+# 240 * SCALE_MIN and at mantissas 1.875 and 1.5 (some 300 quotients a row on FP8 rounding ties, some 50 within one
+# f32 ulp of one), the rest at scales spread over e^(3 N(0, 1)); M_r 1, 5 and 1100 (more than one row quad per
+# workgroup).
+DP_ENTRY_TOKENS = (1, 5, 1100)
+
+
+def _job_dp_entry_bitwise(state):
+    from aiter.ops.flydsl import moe_a8w4
+
+    layer = state.get(DP_SHAPE)[0]
+    world, dev = SHAPES[DP_SHAPE]["world"], state.device
+    cpu = state.tp[world][1]
+    rows = []
+    for m in DP_ENTRY_TOKENS:
+        M = world * m
+        x, tw, ids = _dp_full(state, m, 0)
+        # the same on every rank: rank 0's batch and a CPU generator
+        gen = torch.Generator().manual_seed(SEED + m)
+        x = (x.float() * torch.exp(torch.randn(M, 1, generator=gen) * 3).to(dev)).to(
+            torch.bfloat16
+        )
+        peaks = (0.0, -0.0, 3.0e38, 1.0e-38, float("inf"), float("nan"))
+        # Gaussian rows scaled to a peak: both sides of 240 * SCALE_MIN; mantissas 1.875 (exact FP8 ties) and 1.5
+        scaled = (2.0e-16, 2.1e-16, 15.0, 3.0)
+        base = x.float()
+        for i, v in enumerate(peaks + scaled):
+            r = (i * 7) % M
+            if i >= len(peaks):
+                x[r] = (base[r] / base[r].abs().max() * v).to(torch.bfloat16)
+                continue
+            x[r] = v
+            if v > 1:
+                x[r, ::3] = -v
+        ids32, tw32 = ids.to(torch.int32).contiguous(), tw.float().contiguous()
+        mine = slice(state.rank * m, (state.rank + 1) * m)
+        # no exit between these calls: a rank refills its peers' inboxes once every peer's call ended (rule 3)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=cpu)
+        xq, xs, ido, two = layer._quant_gather(M, x[mine], ids32[mine], tw32[mine])
+        ref_q, ref_s = moe_a8w4._quantize(x, M, layer.cfg.model_dim, "bf16")
+        rows.append(
+            {
+                "M": m,
+                "q": torch.equal(xq.view(torch.uint8), ref_q.view(torch.uint8)),
+                "s": torch.equal(xs.view(torch.int32), ref_s.view(torch.int32)),
+                "ids": torch.equal(ido, ids32),
+                "tw": torch.equal(two.view(torch.int32), tw32.view(torch.int32)),
+                "bits": layer.poll_errors(),
+            }
+        )
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=cpu)
+    return rows
+
+
+def test_dp_entry_bitwise(pool):
+    rows = _rank_rows(pool.run("dp_entry_bitwise"))
+    assert len(rows) == POOL_WORLD * len(DP_ENTRY_TOKENS), rows
+    bad = [
+        r
+        for r in rows
+        if not (r["q"] and r["s"] and r["ids"] and r["tw"] and r["bits"] == 0)
+    ]
+    assert not bad, "entry rows off the op's quantization:\n" + "\n".join(map(str, bad))
 
 
 # =====================================================================================================================

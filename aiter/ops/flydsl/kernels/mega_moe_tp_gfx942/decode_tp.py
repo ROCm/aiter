@@ -9,10 +9,7 @@ with a folded shared expert ``a8w4_down_decode_pq_shared_tp``) Down decode kerne
 (``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last routing column) -- the same bodies
 (``down_decode_partials`` / ``down_decode_pq_partials`` / ``down_decode_mixed_partials``) and grids -- whose last
 step, instead of writing the BF16 channels of its workgroup, exchanges this rank's f32 partial sums of them with the
-other ranks and writes the sum over the ranks. It replaces the Down kernel **and** the all-reduce after it. Ported
-from mega-tp-a8w4 M7 (the same file on the ``moe_a8w4/decode.py`` kernels; from the S2 prototype's plain variant,
-proto-b-decode: no lag, no prefetched poll -- the fastest measured) to the gfx9_fp8 kernels: 32-channel workgroups,
-the shared expert, the destination rule.
+other ranks and writes the sum over the ranks. It replaces the Down kernel **and** the all-reduce after it.
 
 Blocks: the exchange works on blocks of 16 output channels of a token, ``NB = N / 16`` per token, block
 ``blk = token * NB + jj``. A slot-pair workgroup ``(j, token)`` (grid ``(N / 16, M)``) owns block ``jj = j``; a
@@ -29,16 +26,15 @@ no kernel stores (a computed 0xFFFFFFFF is sent as 0x7FFFFFFF), so the data is i
 fence.
 
 Destinations (``DEST``, compile time): "ar" (all-reduce, ``MegaMoeTPGfx942``): every rank sends its partial to every
-peer, every rank sums and writes the block. "dp" (reduce-scatter, for a data-parallel caller whose rank r holds the
-tokens ``[r * M / WORLD, (r + 1) * M / WORLD)``; not wired yet): only the token's home rank ``token // (M / WORLD)``
+peer, every rank sums and writes the block. "dp" (reduce-scatter, ``MegaMoeTPGfx942`` with ``comm_mode="ag_rs"``:
+rank r holds the tokens ``[r * M / WORLD, (r + 1) * M / WORLD)``): only the token's home rank ``token // (M / WORLD)``
 receives, sums and writes it (``out`` [M, N] on every rank, the other rows left as they are), the other ranks send to
 it alone. Kernel names of "dp" end in ``_rs``.
 
 Schedule: after the waves' partials are in LDS, the exchanging wave goes on alone: it loads (scalar memory, one batch
-under the LDS reads of the partial) the block's buffer ``b = parity[blk]``, ``err`` and the ranks' inbox addresses
-(loaded in the body's head instead, under its main loads, they raised M7's slot-pair kernel's VGPRs past an occupancy
-step on some shapes -- K=192: 62 -> 76 -- for no measured gain), then lane ``l = 16 s + c`` (rank s, channel c; lanes
-of ranks >= WORLD idle):
+under the LDS reads of the partial; not in the body's head, where they raise the slot-pair kernel's VGPRs past an
+occupancy step on some shapes) the block's buffer ``b = parity[blk]``, ``err`` and the ranks' inbox addresses, then
+lane ``l = 16 s + c`` (rank s, channel c; lanes of ranks >= WORLD idle):
 
 1. send: for a peer s that receives the block, this rank's partial of channel c into word ``[b][rank][blk][c]`` of
    rank s's inbox (system scope, written through: one 64-byte write per peer);
@@ -46,6 +42,15 @@ of ranks >= WORLD idle):
    sees the sentinel;
 3. put the sentinels back, add the ranks' partials in rank order 0..WORLD-1 in f32 (the own one from registers),
    lanes 0..15 store the BF16 channels (a rank that receives the block), lane 0 flips ``parity[blk]`` (every rank).
+
+Deferred blocks (``DEFER``, the mixed kernel with "ar"): the workgroup of an even token t with a next one (t + 1 < M,
+the lead) does step 1 for its blocks with this rank's own slot ``[b][rank][blk]`` of the own inbox among the
+destinations (no peer writes it with "ar") and ends: it never waits. The workgroup of token t + 1 (the finisher) does
+step 1 for its own blocks, then steps 2-3 for token t's blocks -- waiting for every slot, the own one included, which
+is also where the own partial comes from -- and then for its own. The last token of an odd M exchanges alone. Why: at
+DeepSeek-V4.1 TP4 the mixed Down's workgroups (7 waves, 104 VGPRs) fit two per CU, M = 2 rows take two rounds of
+them, and a workgroup waiting for the peers holds its slot; with half of them never waiting the second round starts
+earlier (paired: ds_layer_tp4 M = 2 1.7-1.9 % faster; ``MegaMoeTPGfx942`` uses it from DECODE_TP_DEFER_MIN_M rows).
 
 Naming: ``tab`` int64 [WORLD] the ranks' inbox addresses (as int32); ``parity`` int32 [MAX_M * NB] (zeroed once,
 this rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``LIMIT_TICKS`` timer ticks.
@@ -55,18 +60,22 @@ Rules:
 1. No deadlock: a workgroup only waits for the peers' workgroups of its own blocks, which send before they wait, and
    workgroups are dispatched in index order on each XCD: the smallest block anybody waits for belongs to a running
    workgroup (it sends) or to one not dispatched although every slot of its XCD holds a smaller block waiting for an
-   even smaller one -- a contradiction. A one-wave workgroup exchanges its blocks in order, as its peers do.
+   even smaller one -- a contradiction. A one-wave workgroup exchanges its blocks in order, as its peers do. Deferred
+   blocks keep it: a finisher sends before it waits, and the leads it waits for have smaller indices and never wait.
 2. Two buffers: a peer writes word ``[b][s][blk][c]`` again two calls using blk later, after it received this rank's
    data of the call in between, sent after this rank's kernel of this call (sentinel resets included) completed.
    With "ar" every rank receives every block; with "dp" a rank receives the blocks of its own tokens, so every rank
    must hold a token in every call (M >= WORLD). The parity of a block flips once per call that uses it, on every
    rank alike (every rank makes the same calls with the same M): no host state, so CUDA graph replays advance it too.
+   A deferred block's own slot is written by the lead and reset by the finisher of the same call; the finisher flips
+   the block's parity after it received the lead's word, whose address the lead took from the parity: both read the
+   same buffer.
 3. Bounded waits: a wait gives up after ``limit * LIMIT_TICKS`` ticks of the 100 MHz timer (after its first poll if
    ``err`` is already set), ORs ``ERR_TIMEOUT`` into ``err`` and goes on: wrong output, never a hang. A timeout can
    leave the inbox dirty (a late peer's word): later calls are wrong until the inboxes are refilled with 0xFF and the
    parities zeroed (``MegaMoeTPGfx942.reset``).
 4. Bitwise equal outputs: every rank that writes a block adds the same f32 partials in the same order and rounds
-   once.
+   once (a deferred block's own partial read back from the own slot is the word the peers received).
 """
 
 import functools
@@ -183,6 +192,107 @@ def _home(token, M, WORLD):
     return home
 
 
+def _exchange_send(
+    partial,
+    lane,
+    jj,
+    token,
+    M,
+    p_tab,
+    p_parity,
+    p_err,
+    rank,
+    NB,
+    BLKS,
+    WORLD,
+    DEST,
+    OWN=False,
+):
+    """Step 1 of the module docstring for block ``jj`` (wave-uniform) of ``token``: the block's state, then this
+    rank's partial ``partial()`` of channel ``lane % 16`` (None: nothing sent) to the peers that receive the block;
+    ``OWN``: into the own slot of this rank's inbox too (a deferred block, module docstring). Returns the state of
+    ``_exchange_recv``."""
+    blk = token * NB + jj
+    state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
+    y = None if partial is None else partial()
+    # Issued together, under the partial's LDS reads: one wait (else sunk to each first use, behind branches).
+    _keep(state)
+    buf, err = state[0], state[1]
+    bases = [
+        _pack64(fx.Uint32(state[2 + 2 * s]), fx.Uint32(state[3 + 2 * s]))
+        for s in range(WORLD)
+    ]
+    src = lane // 16
+    c = lane % 16
+    peer = (src < WORLD) & (src != rank)
+    if DEST == "ar":
+        send, recv, writes = peer, peer, lane < 16
+    else:
+        home = _home(token, M, WORLD)
+        send = peer & (src == home)
+        recv = peer & (rank == home)
+        writes = (lane < 16) & (rank == home)
+    if OWN:
+        send = send | (src == rank)
+    slot_rank = (src < WORLD).select(src, rank)
+
+    def word(base, s):
+        """Address of word [buf][s][blk][c] of the inbox at ``base``."""
+        return base + fx.Int64((((buf * WORLD + s) * BLKS + blk) * 16 + c) * 4)
+
+    if y is not None:
+        bits = y.bitcast(fx.Int32)
+        bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
+        _when(
+            send,
+            lambda: store_i32_global_system_monotonic(
+                word(_pick(bases, slot_rank), rank), bits
+            ),
+        )
+    return blk, y, buf, err, bases, src, c, recv, writes, slot_rank, word
+
+
+def _exchange_recv(
+    sent, lane, jj, token, p_out, p_parity, p_err, rank, limit, N, WORLD, OWN=False
+):
+    """Steps 2-3 of the module docstring for the block of ``_exchange_send``'s state ``sent``; ``OWN``: this rank's
+    partial from the own slot of its inbox (a deferred block), else from the registers.
+    """
+    blk, y, buf, err, bases, src, c, recv, writes, slot_rank, word = sent
+    if OWN:
+        recv = recv | (src == rank)
+    own = word(_pick(bases, rank), slot_rank)
+
+    def poll():
+        seen = fx.Int32(load_i32_global_system(own))
+        return _ballot_any(recv & (seen == fx.Int32(SENTINEL))), seen
+
+    late, seen = _spin_value(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit))
+    _when(recv, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
+
+    total = None
+    for s in range(WORLD):
+        v = fx.Int32(gpu.shuffle_idx(seen, fx.Int32(16 * s) + c, 64)).bitcast(
+            fx.Float32
+        )
+        if not OWN:
+            v = (rank == fx.Int32(s)).select(y, v)
+        total = v if total is None else total + v
+
+    def store_out():
+        out = fx.make_view(
+            fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N, fx.make_layout(N, 1)
+        )
+        out[jj * 16 + c] = fxh._f32_to_bf16(total)
+
+    def flip():
+        fx.recast_iter(fx.Int32, fxh._as_ptr(p_parity))[blk] = buf ^ fx.Int32(1)
+
+    _when(writes, store_out)
+    _when(lane == 0, flip)
+    _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT))
+
+
 def _exchange(
     partial,
     lane,
@@ -203,70 +313,10 @@ def _exchange(
 ):
     """One wave after the body (module docstring, steps 1-3) for block ``jj`` (wave-uniform) of ``token``;
     ``partial()`` is this rank's partial of channel ``lane % 16`` of the block."""
-    blk = token * NB + jj
-    state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
-    y = partial()
-    # Issued together, under the partial's LDS reads: one wait (else sunk to each first use, behind branches).
-    _keep(state)
-    buf, err = state[0], state[1]
-    bases = [
-        _pack64(fx.Uint32(state[2 + 2 * s]), fx.Uint32(state[3 + 2 * s]))
-        for s in range(WORLD)
-    ]
-    src = lane // 16
-    c = lane % 16
-    peer = (src < WORLD) & (src != rank)
-    if DEST == "ar":
-        send, recv, writes = peer, peer, lane < 16
-    else:
-        home = _home(token, M, WORLD)
-        send = peer & (src == home)
-        recv = peer & (rank == home)
-        writes = (lane < 16) & (rank == home)
-    slot_rank = (src < WORLD).select(src, rank)
-
-    def word(base, s):
-        """Address of word [buf][s][blk][c] of the inbox at ``base``."""
-        return base + fx.Int64((((buf * WORLD + s) * BLKS + blk) * 16 + c) * 4)
-
-    bits = y.bitcast(fx.Int32)
-    bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
-    _when(
-        send,
-        lambda: store_i32_global_system_monotonic(
-            word(_pick(bases, slot_rank), rank), bits
-        ),
+    sent = _exchange_send(
+        partial, lane, jj, token, M, p_tab, p_parity, p_err, rank, NB, BLKS, WORLD, DEST
     )
-
-    own = word(_pick(bases, rank), slot_rank)
-
-    def poll():
-        seen = fx.Int32(load_i32_global_system(own))
-        return _ballot_any(recv & (seen == fx.Int32(SENTINEL))), seen
-
-    late, seen = _spin_value(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit))
-    _when(recv, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
-
-    total = None
-    for s in range(WORLD):
-        v = fx.Int32(gpu.shuffle_idx(seen, fx.Int32(16 * s) + c, 64)).bitcast(
-            fx.Float32
-        )
-        v = (rank == fx.Int32(s)).select(y, v)
-        total = v if total is None else total + v
-
-    def store_out():
-        out = fx.make_view(
-            fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N, fx.make_layout(N, 1)
-        )
-        out[jj * 16 + c] = fxh._f32_to_bf16(total)
-
-    def flip():
-        fx.recast_iter(fx.Int32, fxh._as_ptr(p_parity))[blk] = buf ^ fx.Int32(1)
-
-    _when(writes, store_out)
-    _when(lane == 0, flip)
-    _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT))
+    _exchange_recv(sent, lane, jj, token, p_out, p_parity, p_err, rank, limit, N, WORLD)
 
 
 def _exchange_pair(partial, tid, j, token, WAVES, *args):
@@ -296,6 +346,47 @@ def _exchange_pair(partial, tid, j, token, WAVES, *args):
                 )
 
         _when(tid < 64, wave)
+
+
+def _exchange_pair_deferred(partial, tid, j, token, M, *args):
+    """``_exchange_pair`` (two or more waves) with the deferred blocks of the module docstring: the workgroup of an
+    even token with a next one sends its partials (into the own inbox slot too) and ends; the next token's
+    workgroup sends its own, then receives and writes both tokens' blocks; the last of an odd M exchanges alone.
+    """
+    p_out, p_tab, p_parity, p_err, rank, limit, N, NB, BLKS, WORLD, DEST = args
+    assert DEST == "ar", DEST
+    send_args = (p_tab, p_parity, p_err, rank, NB, BLKS, WORLD, DEST)
+    recv_args = (p_out, p_parity, p_err, rank, limit, N, WORLD)
+
+    def wave():
+        sub = dec._wave_index(tid)
+        lane = tid % 64
+        jj = 2 * j + sub
+
+        def part():
+            return partial(sub * 16 + lane % 16)
+
+        odd = (token % 2) == fx.Int32(1)
+        even = (token % 2) == fx.Int32(0)
+        paired = (token + 1) < M
+
+        def lead():
+            _exchange_send(part, lane, jj, token, M, *send_args, OWN=True)
+
+        def finish():
+            mine = _exchange_send(part, lane, jj, token, M, *send_args)
+            prev = _exchange_send(None, lane, jj, token - 1, M, *send_args)
+            _exchange_recv(prev, lane, jj, token - 1, *recv_args, OWN=True)
+            _exchange_recv(mine, lane, jj, token, *recv_args)
+
+        def alone():
+            _exchange(part, lane, jj, token, M, *args)
+
+        _when(even & paired, lead)
+        _when(odd, finish)
+        _when(even & (token + 1 >= M), alone)
+
+    _when(tid < 128, wave)
 
 
 @functools.cache
@@ -481,19 +572,29 @@ def compile_down_decode_tp(
 
 
 @functools.cache
-def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar"):
+def compile_down_decode_mixed_tp(
+    *, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar", DEFER=False
+):
     """Launcher ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` with
     ``N``, ``K``, ``KP``, ``TOPK`` (the shared expert's column included), ``E``, then the exchange state as in
-    ``compile_down_decode_tp``."""
+    ``compile_down_decode_tp``; ``DEFER``: the deferred blocks of the module docstring (``DEST`` "ar").
+    """
     assert WORLD in (2, 4), WORLD
     assert DEST in DESTS, DEST
+    assert not DEFER or (DEST == "ar" and TOPK >= 2), (DEST, TOPK)
     assert (
         N % 32 == 0 and KP % 64 == 0 and KP >= K and dec.down_decode_mixed_fits(K, TOPK)
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
     Storage = dec.down_decode_mixed_storage(K, TOPK)
+    if DEFER:
+        exchange = _exchange_pair_deferred
+    else:
+
+        def exchange(partial, tid, j, token, M, *args):
+            _exchange_pair(partial, tid, j, token, TOPK, M, *args)
 
     @flyc.kernel(name=kernel_name("a8w4_down_decode_mixed", DEST))
     def a8w4_down_decode_mixed_tp(
@@ -530,12 +631,11 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar"):
             p_shared_scale,
         )
         gpu.barrier()
-        _exchange_pair(
+        exchange(
             lambda c: dec.down_decode_mixed_sum(TOPK, part_base, c),
             tid,
             j,
             token,
-            TOPK,
             M,
             p_out,
             p_tab,

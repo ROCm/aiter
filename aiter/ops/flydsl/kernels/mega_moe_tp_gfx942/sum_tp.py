@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Route sum and cross-rank sum in one kernel for the TP4 batches between the decode path and the fused Down
-(``MegaMoeTPGfx942``: more than ``DECODE_TP_MAX_M`` rows, BF16 output below ``FUSED_MIN_BYTES``) whose op ends in a
-route sum (``a8w4_route_sum``: the non-atomic streaming / prefill Down), gfx942.
+(``MegaMoeTPGfx942``: on the op's streaming and prefill tiers, BF16 output below ``FUSED_MIN_BYTES`` or, ar, up to
+``MID_MAX_M`` rows) whose op ends in a route sum (``a8w4_route_sum``: the non-atomic streaming / prefill Down), gfx942.
 
 ``compile_sum_tp`` replaces the op's route sum **and** the all-reduce after it (``DEST`` "dp": the reduce-scatter):
 every rank enters with the routes of its slice of the intermediate dimension and leaves with the sum over the ranks.

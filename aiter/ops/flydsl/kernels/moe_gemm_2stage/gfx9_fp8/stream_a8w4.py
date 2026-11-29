@@ -1061,7 +1061,7 @@ def _lds_inc(address):
     )
 
 
-def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, QW=4, SHARED=False):
+def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, QW=4, SHARED=False, QUANT=True):
     """Build the streaming path's prep launcher: the moe_sorting of ``BM``-row blocks and the FP8 input rows (with
     ``ZERO`` also a zeroed output) in one launch.
 
@@ -1082,10 +1082,13 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, QW=4, SHARED=False):
     through LDS (``_fp8_bytes``); with ``QW == 1`` one row per wave (IEEE division per element; fewer workgroups
     for many rows). With ``ZERO`` the waves also zero their rows of out. With ``SHARED`` the last of the TOPK columns
     is a fused shared expert's (``moe_a8w4._SharedFold``): it is never sorted, whatever its id, and its loc_ids is -1.
+    Without ``QUANT`` only the sorting workgroups run (x, xq, xs and out unread: rows quantized elsewhere,
+    ``moe_a8w4._TPHooks.x_scale``).
     """
     assert H % 512 == 0, f"H={H} must be a multiple of 512"
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
     assert QW in (1, 4)
+    assert QUANT or not ZERO
     chunks = H // 512
     LOG_BM = BM.bit_length() - 1
     EPT = -(-E // 256)  # consecutive experts per thread in the scan
@@ -1318,7 +1321,7 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, QW=4, SHARED=False):
             n_sort,
             rows,
         ).launch(
-            grid=(n_sort + (M if QW == 4 else (M + 3) // 4), 1, 1),
+            grid=(n_sort + (M if QW == 4 else (M + 3) // 4) if QUANT else n_sort, 1, 1),
             block=(256, 1, 1),
             stream=stream,
         )

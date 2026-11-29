@@ -6,10 +6,9 @@
 ``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (``a8w4_route_sum`` / ``sorted_sum``, or
 nothing after the atomic streaming Down) **and** the all-reduce after it: every rank enters with the partial
 output of its slice of the intermediate dimension and leaves with the sum over the ranks, bitwise equal on every
-rank. Ported from the mega-tp-a8w4 S2 prototype (``a8w4_tp_comm.py``, proto-b-overlap) with: any M (a masked
-last tile), an inbox of ``WORLD - 1`` source regions, a landing buffer per rank (the output is not symmetric
-memory: the owner writes peers' rows there and every rank copies them into its output), 64-bit route row bases
-(a prefill's routes can exceed 2 GiB) and waits bounded in time rather than in polls.
+rank. Any M (a masked last tile); the output is not symmetric memory, so an owner pushes the sums into every peer's
+``landing`` and every rank copies them into its output; route row bases are 64-bit (a prefill's routes can exceed
+2 GiB).
 
 Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked at M) and is owned by rank
 ``i % WORLD`` (tiles in flight together use every link). A workgroup of 4 waves takes the tiles ``w, w + nwg,
@@ -34,8 +33,9 @@ the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
 * copy (second loop, the tiles this rank does not own): waits for ``AG[i]``, copies ``landing`` rows into ``out``.
 
 Schedule (one workgroup, per tile of the first loop): items' partials (all ``TOPK`` row loads of an item in flight
-together, ``sched_barrier`` between items) -> owner: wait RS, ``WORLD - 1`` inbox loads per item, sum, stores ->
-``s_waitcnt vmcnt(0)``, barrier, flags; non-owner: inbox stores -> ``s_waitcnt vmcnt(0)``, barrier, RS flag. Then
+together, ``sched_barrier`` between items) -> owner: wait RS, ``WORLD`` inbox loads per item (its own rank's masked
+off: that partial is in registers), sum, stores -> ``s_waitcnt vmcnt(0)``, barrier, flags; non-owner: inbox stores
+-> ``s_waitcnt vmcnt(0)``, barrier, RS flag. Then
 the second loop over the same tiles: wait AG, load all items, store all items.
 
 Naming (int32 index unless noted): ``tab`` int64 [3, WORLD]: per rank the address of ``landing`` (BF16 [M_max,
@@ -90,8 +90,7 @@ from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
 
 # Cache policy sc0 | sc1 (system scope): stores are written through to the target's memory, loads go past the
 # caches. The typed BufferCopy atom documents only 0 (cached) and 2 (nt) on CDNA3 (flydsl/expr/rocdl/cdna3.py),
-# so the cross-rank accesses below use the raw buffer ops with this aux field, as the prototype did (verified on
-# MI308X: S2-overlap report).
+# so the cross-rank accesses below use the raw buffer ops with this aux field.
 SYS = 17
 # Bit of ``err`` set by a wait of this kernel that gave up, or by a copy of a poisoned tile.
 ERR_TIMEOUT = 1
