@@ -288,6 +288,10 @@ def test_fmoe(
 
         w1_qt, w1_scale = weight_per_128x128_quant(w1, quant_dtype=WQDType)
         w2_qt, w2_scale = weight_per_128x128_quant(w2, quant_dtype=WQDType)
+    elif qType == aiter.QuantType.per_1x128 and WQDType == dtypes.fp8:
+        # per_1x128 weights carry one f32 scale per 128x128 block.
+        w1_qt, w1_scale = _quant_blockscale_weight(w1)
+        w2_qt, w2_scale = _quant_blockscale_weight(w2)
     else:
         w1_qt, w1_scale = torch_quant(w1, quant_dtype=WQDType)
         w2_qt, w2_scale = torch_quant(w2, quant_dtype=WQDType)
@@ -422,6 +426,10 @@ def test_fmoe(
         w1_scale_aiter = shuffle_scale_a16w4(w1_scale, E, True)
         w2_qt_aiter = shuffle_weight_a16w4(w2_qt_aiter, 16, False)
         w2_scale_aiter = fp4_utils.e8m0_shuffle(w2_scale)
+    elif qType == aiter.QuantType.per_1x128:
+        w1_qt_aiter = shuffle_weight(w1_qt_aiter, layout=(16, 16))
+        w2_qt_aiter = shuffle_weight(w2_qt_aiter, layout=(16, 16))
+        # 128x128 block scales stay row-major (no e8m0_shuffle).
     elif WQDType != dtypes.fp4x2 or preshuffle:
         w1_qt_aiter = shuffle_weight(w1_qt_aiter, layout=(16, 16))
         w2_qt_aiter = shuffle_weight(w2_qt_aiter, layout=(16, 16))
@@ -567,6 +575,11 @@ def test_fmoe(
     ):  # a16wi4: bf16 pass-through
         a2_qt = out1_ref
         a2_scale = None
+    elif qType == aiter.QuantType.per_1x128:
+        a2_qt, a2_scale = torch_quant(
+            out1_ref.view(token * topk, inter_dim), quant_dtype=AQDType
+        )
+        a2_scale = a2_scale.view(token, topk, -1)
     else:
         a2_qt, a2_scale = torch_quant(out1_ref, quant_dtype=AQDType)
     a2_qt = a2_qt.view(token, topk, -1)

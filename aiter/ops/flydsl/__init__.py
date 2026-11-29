@@ -17,6 +17,7 @@ from packaging.version import Version
 
 from aiter.fused_moe_registry import register_fused_moe_impl
 
+from . import moe_blockscale_decode_registry  # noqa: F401
 from .moe_common import GateMode
 
 # 0.5.0 keys the JIT cache on the traced IR; aiter no longer adds its own key

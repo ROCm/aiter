@@ -1870,6 +1870,7 @@ def _fused_moe_impl(
             w2=w2,
             topk_weight=topk_weight,
             topk_ids=topk_ids,
+            output=output,
             expert_mask=expert_mask,
             activation=activation,
             quant_type=quant_type,

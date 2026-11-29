@@ -119,6 +119,7 @@ def run_whole_graph(c: Call, metadata, block_size_M, q_dtype_a):
         w2=c["w2"],
         topk_weight=c["topk_weight"],
         topk_ids=c["topk_ids"],
+        output=c["output"],
         expert_mask=c["expert_mask"],
         activation=c.activation,
         quant_type=c.quant_type,

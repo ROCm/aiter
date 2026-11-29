@@ -377,6 +377,16 @@ def _caller_inputs(job: dict) -> dict:
         w1_scale = group_scale(model_dim, w1_rows)
         w2 = packed_int4(model_dim, inter_dim)
         w2_scale = group_scale(inter_dim, model_dim)
+    elif (
+        q_type == QuantType.per_1x128
+        and _name(job["q_dtype_a"]) in _FP8
+        and _name(job["q_dtype_w"]) in _FP8
+    ):
+        # 128x128 block scales stay row-major f32 [E, N/128, K/128].
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = empty(experts, w1_rows // 128, model_dim // 128, dtype=dtypes.fp32)
+        w2_scale = empty(experts, model_dim // 128, inter_dim // 128, dtype=dtypes.fp32)
     elif q_type in (QuantType.per_Token, QuantType.per_Tensor):
         w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
         w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
