@@ -986,10 +986,13 @@ def attn_res_inplace(
     schedule=None,
     call_idx: int | None = None,
     backend: str = "gluon",
+    out: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
 ):
     """AttnRes in place: p = bf16(prefix + delta) is stored, then mixed with blocks.
 
     residual_added: delta is in prefix already (delta=None). schedule: mix-ahead.
+    out, out_scale: optional caller buffers for the result (a CUDA-graph eager break).
     Returns out, or (out, scale) with quant_dtype."""
     if residual_added and delta is not None:
         raise ValueError("residual_added: the caller adds delta, so pass delta=None")
@@ -998,16 +1001,25 @@ def attn_res_inplace(
     kw = {"quant_dtype": quant_dtype, "store_prefix": store_prefix}
     gluon = _gluon_attn_res(backend)
     if gluon is not None:
-        out = gluon.attn_res_inplace(
+        res = gluon.attn_res_inplace(
             *args,
             **kw,
             residual_added=residual_added,
             schedule=schedule,
             call_idx=call_idx,
+            out=out,
+            out_scale=out_scale,
         )
-        if out is not None:
-            return out
-    return _attn_res_inplace_triton(*args, **kw)
+        if res is not None:
+            return res
+    res = _attn_res_inplace_triton(*args, **kw)
+    if out is not None:  # the Triton path allocates: copy into the caller's buffers
+        out.copy_(res[0] if quant_dtype is not None else res)
+        if quant_dtype is not None:
+            out_scale.copy_(res[1])
+            return out, out_scale
+        return out
+    return res
 
 
 def _attn_res_inplace_triton(
