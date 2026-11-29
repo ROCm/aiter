@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import importlib.util
 import os
 from typing import Any
@@ -3403,6 +3404,33 @@ def flash_attn_func(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _mha_v4_thd_entry():
+    """mha_v4, its BF16 format and its THD Q tile for the varlen THD route, or None where
+    mha_v4 cannot be imported: it needs Triton (lse_merge, arch_info), which the rest of this
+    module does not."""
+    try:
+        from .mha_v4 import _MHA_V4_Q_TILE, AttentionFormat, mha_v4
+    except ImportError:
+        return None
+    return mha_v4, AttentionFormat.BF16, _MHA_V4_Q_TILE
+
+
+def _fmha_v4_thd_kv_splits(max_seqlen: int, causal: bool, q_tile: int):
+    """kv_splits for the varlen THD route: AITER_FMHA_V4_THD_KV_SPLITS, "auto" or a positive
+    int, as mha_v4 takes it. Unset is one slice: on MI355X "auto" ran 0.58x-1.47x of one slice
+    where it split, and each split adds the merge's Triton launch to an eager call. A count is
+    clamped to the most mha_v4 takes, one Q tile of keys per slice, so one setting serves short
+    documents too."""
+    env = os.environ.get("AITER_FMHA_V4_THD_KV_SPLITS", "")
+    if env in ("", "1"):
+        return 1
+    if env == "auto":
+        return env
+    q_tiles = -(-max_seqlen // q_tile)
+    return max(1, min(int(env), q_tiles + 1 if causal else q_tiles))
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3469,31 +3497,55 @@ def _flash_attn_varlen_forward(
         )
         return ret
 
-    def is_fmha_v3_thd_bf16_hd256():
-        # gfx950 BF16 hd256 THD rows, which take GQA: varlen self-attention where every document
-        # has the same length for Q and K. The kernels take K/V offsets from cu_seqlens_q, so
-        # the caller must pass the same tensor for cu_seqlens_q and cu_seqlens_k, as mha_v4 takes
-        # one cu_seqlens for both. Contents are not compared, which would sync every call; equal
-        # totals and maxima do not imply equal lengths, so a separate cu_seqlens_k stays off
-        # these rows. is_fmha_fwd_v3_thd in csrc/cpp_itfs/mha_fwd.cu checks the same pointers.
-        # The rows take no mask or a causal one only: get_cfg_mask_type rejects any other
-        # window, and fmha_v3_varlen_fwd has no CK fallback, so such a GQA call must stay on CK.
+    def can_impl_fmha_v4_thd():
+        # gfx950 BF16 hd256 varlen self-attention on mha_v4's THD rows, MHA or GQA, with no mask
+        # or a causal one. The rows read one cu_seqlens for Q and K, so the caller must pass the
+        # same tensor for cu_seqlens_q and cu_seqlens_k. Contents are not compared, which would
+        # sync every call, and equal totals and maxima do not imply equal lengths, so a separate
+        # cu_seqlens_k stays on the v3 group rows (MHA) or CK (GQA). Everything the THD launcher
+        # would reject, and every option it does not implement, stays there too.
         return (
             get_gfx() == "gfx950"
             and q.dtype == dtypes.bf16
             and hdim_q == 256
             and hdim_v == 256
-            and os.environ.get("AITER_FMHA_V3_FWD_THD", "1") != "0"
+            and nhead_q % nhead_k == 0
+            and os.environ.get("AITER_FMHA_V4_THD", "1") != "0"
             and window_size_left == -1
             and window_size_right in (-1, 0)
+            and dropout_p == 0.0
+            and logits_soft_cap == 0.0
+            and bias is None
+            and alibi_slopes is None
+            and sink_size == 0
+            and sink_ptr is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and block_table is None
             and cu_seqlens_q_padded is None
             and cu_seqlens_k_padded is None
-            and block_table is None
-            and q.shape[0] == k.shape[0]
+            # The THD rows compute every document; CK skips those below min_seqlen_q.
+            and min_seqlen_q == 0
+            and not return_softmax
+            and not zero_tensors
+            and max_seqlen_q > 0
             and max_seqlen_q == max_seqlen_k
+            and q.shape[0] == k.shape[0] == v.shape[0]
             and cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()
             and cu_seqlens_q.shape == cu_seqlens_k.shape
-            and cu_seqlens_q.stride() == cu_seqlens_k.stride()
+            and cu_seqlens_q.dtype == dtypes.i32
+            and cu_seqlens_q.is_contiguous()
+            and (
+                out is None
+                or (
+                    out.shape == q.shape
+                    and out.dtype == q.dtype
+                    and out.device == q.device
+                    and out.stride(-1) == 1
+                )
+            )
+            and _mha_v4_thd_entry() is not None
         )
 
     def can_impl_fmha_v3_fwd():
@@ -3513,7 +3565,7 @@ def _flash_attn_varlen_forward(
                 and hdim_v == 256
                 and q.dtype == dtypes.bf16
                 and get_gfx() == "gfx950"
-                and (nhead_q == nhead_k or is_fmha_v3_thd_bf16_hd256())
+                and nhead_q == nhead_k
                 and sink_size == 0
                 and sink_ptr is None
             )
@@ -3721,6 +3773,34 @@ def _flash_attn_varlen_forward(
         softmax_lse = lse_asm.squeeze(-1).transpose(0, 1)
         if return_lse:
             softmax_lse = softmax_lse.contiguous()
+        S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
+        rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
+    elif can_impl_fmha_v4_thd():
+        # Packed self-attention documents on mha_v4's THD launcher. The backward needs only the
+        # output and the LSE ([nhead_q, total_q], natural log), so it does not depend on which
+        # launcher ran the forward.
+        mha_v4, bf16, q_tile = _mha_v4_thd_entry()
+        thd_causal = causal or window_size_right == 0
+        ret = mha_v4(
+            q,
+            k,
+            v,
+            bf16,
+            bf16,
+            bf16,
+            softmax_scale=softmax_scale,
+            out=out,
+            return_lse=return_lse,
+            kv_splits=_fmha_v4_thd_kv_splits(max_seqlen_q, thd_causal, q_tile),
+            cu_seqlens=cu_seqlens_q,
+            max_seqlen=max_seqlen_q,
+            causal=thd_causal,
+        )
+        if return_lse:
+            out, softmax_lse = ret
+        else:
+            out = ret
+            softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
     elif can_impl_fmha_v3_fwd():
@@ -4375,12 +4455,14 @@ def flash_attn_varlen_func(
     [i + seqlen_k - seqlen_q - window_size[0], i + seqlen_k - seqlen_q + window_size[1]] inclusive.
 
     Self-attention fast path (gfx950, BF16, headdim 256): packed documents whose Q and K lengths
-    are equal run a faster forward kernel for MHA and GQA, causal or not, without a window. It
-    engages only when cu_seqlens_q and cu_seqlens_k are the same tensor object (pass one tensor
-    for both), with no cu_seqlens_*_padded and no block_table. Separate tensors with equal
-    contents are not detected, since comparing them would synchronize with the device; such
-    calls take the previous path (v3 group kernels for MHA, CK for GQA). Set
-    AITER_FMHA_V3_FWD_THD=0 to disable this path.
+    are equal run their forward on mha_v4's THD kernels, for MHA and GQA, causal or not,
+    without a window; the backward is unchanged. It engages only when cu_seqlens_q and
+    cu_seqlens_k are the same tensor object (pass one tensor for both), with no
+    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap, sink or min_seqlen_q, and
+    needs Triton. Separate tensors with equal contents are not detected, since comparing them
+    would synchronize with the device; such calls take the previous path (v3 group kernels for
+    MHA, CK for GQA). Set AITER_FMHA_V4_THD=0 to disable this path, and
+    AITER_FMHA_V4_THD_KV_SPLITS to "auto" or a count to split each work-group's key walk.
 
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.

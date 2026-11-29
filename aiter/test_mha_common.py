@@ -260,8 +260,8 @@ def generate_qkv(
         assert seqlen_q == seqlen_k
         assert d == d_v
         # Q and K have the same documents, so they share one cu_seqlens tensor, as packed
-        # self-attention callers pass it. The gfx950 hd256 BF16 THD rows of fmha_v3_fwd take
-        # only a call whose cu_seqlens_q and cu_seqlens_k are the same tensor.
+        # self-attention callers pass it. flash_attn_varlen_func routes gfx950 hd256 BF16 to
+        # mha_v4's THD rows only when cu_seqlens_q and cu_seqlens_k are the same tensor.
         cu_seqlens_k = cu_seqlens_q
         qkv_unpad = torch.cat([q_unpad, k_unpad, v_unpad], dim=1)
         qkv = torch.cat([q, k, v], dim=2)

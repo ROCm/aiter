@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import importlib.util
 import inspect
 import itertools
 import os
@@ -1012,17 +1013,20 @@ def varlen_flash_attn_seq_padding_benchmark(
     )
 
 
-# gfx950 BF16 hd256 THD rows of fmha_v3_fwd (the mha_v4 THD objects): ragged documents with one
-# cu_seqlens tensor for Q and K, any GQA ratio, causal or not, and with
-# AITER_FMHA_V3_FWD_THD_KV_SPLITS each work-group's key walk in KV slices merged by their LSE.
+# gfx950 BF16 hd256 varlen self-attention, which flash_attn_varlen_func runs on mha_v4's THD rows:
+# ragged documents with one cu_seqlens tensor for Q and K, any GQA ratio, causal or not, and with
+# AITER_FMHA_V4_THD_KV_SPLITS each work-group's key walk in KV slices merged by lse_merge.
 # The default BSHD sweep gives Q and K different lengths, so it never reaches these rows; the
 # launched kernels are checked in the profiler trace.
 _THD_HD256_FWD_KERNEL = "fmha_fwd_hd256_bf16_varlen"
-_THD_KV_SPLIT_MERGE_KERNEL = "thd_kv_split_merge"
-_THD_KV_SPLITS_ENV = "AITER_FMHA_V3_FWD_THD_KV_SPLITS"
-# AITER_FMHA_V3_FWD_THD=0 turns the THD rows off, so the cases below would not reach them.
+_THD_KV_SPLIT_MERGE_KERNEL = "_lse_merge_kernel"
+_THD_KV_SPLITS_ENV = "AITER_FMHA_V4_THD_KV_SPLITS"
+# AITER_FMHA_V4_THD=0 turns the route off, and mha_v4 needs Triton, so without either the cases
+# below would not reach the THD rows.
 _THD_HD256_ENABLED = (
-    get_gfx() == "gfx950" and os.environ.get("AITER_FMHA_V3_FWD_THD", "1") != "0"
+    get_gfx() == "gfx950"
+    and os.environ.get("AITER_FMHA_V4_THD", "1") != "0"
+    and importlib.util.find_spec("triton") is not None
 )
 _THD_HD256_CASES = [
     # (gqa_ratio, causal, kv_splits); kv_splits None leaves the default, one slice.
@@ -1048,7 +1052,8 @@ def _launched_gpu_kernels(fn):
 
 @pytest.mark.skipif(
     not _THD_HD256_ENABLED,
-    reason="gfx950 hd256 BF16 THD rows (off on other GPUs or with AITER_FMHA_V3_FWD_THD=0)",
+    reason="gfx950 hd256 BF16 THD rows (off on other GPUs, without Triton, or with "
+    "AITER_FMHA_V4_THD=0)",
 )
 @pytest.mark.parametrize("gqa_ratio,causal,kv_splits", _THD_HD256_CASES)
 def test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits):
