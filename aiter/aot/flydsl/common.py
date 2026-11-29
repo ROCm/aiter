@@ -9,7 +9,6 @@ import ctypes
 import fcntl
 import functools
 import gc
-import importlib
 import json
 import multiprocessing
 import os
@@ -48,6 +47,7 @@ _SLOT_POLL_SECONDS = 0.25
 # it) pays for at eight workers. Below sixteen workers the stages therefore
 # run one after another.
 _WORKERS_PER_STAGE = 8
+_PR_SET_PDEATHSIG = 1  # <linux/prctl.h>
 
 
 _CU_NUM_TO_ARCH = {
@@ -240,9 +240,7 @@ def die_with_parent(sig: int = signal.SIGTERM, parent_pid: int | None = None) ->
     cancelled build) leaves what it started running unsupervised, and a worker
     left so keeps its worker slot from every other pool of the build."""
     try:
-        ctypes.CDLL(None, use_errno=True).prctl(
-            1, int(sig), 0, 0, 0
-        )  # PR_SET_PDEATHSIG
+        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, int(sig), 0, 0, 0)
     except (AttributeError, OSError):
         return
     if parent_pid is not None and os.getppid() != parent_pid:
@@ -794,10 +792,6 @@ def run_aot(cache_dir: str) -> None:
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
     from .replay import run_default
-
-    # Imported here, in turn: the stage threads below would import them at once.
-    for module_name in AOT_MODULES:
-        importlib.import_module(module_name)
 
     host_modules_built = threading.Event()
 

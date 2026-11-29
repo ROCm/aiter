@@ -1040,3 +1040,36 @@ def test_run_aot_lets_the_other_stages_run_when_moe_raises(monkeypatch, tmp_path
     assert "RuntimeError: no toolchain" in str(error)
     assert "FlyDSL GEMM replay failed for 2 arch(es)" in str(error)
     assert isinstance(error.__cause__, RuntimeError)
+
+
+def test_stages_collect_their_jobs_one_at_a_time(monkeypatch):
+    # Collecting imports kernel modules lazily; two stage threads importing
+    # flydsl at once deadlocked on its import cycle (_DeadlockError).
+    import threading
+    import time
+    import types
+
+    active, peak, lock = [0], [0], threading.Lock()
+
+    def collect_jobs(csv_paths, args):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return []
+
+    names = [f"_aot_stage_{i}" for i in range(4)]
+    for name in names:
+        module = types.ModuleType(name)
+        module.DEFAULT_CSVS = ()
+        module.collect_jobs = collect_jobs
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(replay, "run", lambda *a, **k: 0)
+    threads = [threading.Thread(target=replay.run_default, args=(n,)) for n in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert peak[0] == 1
