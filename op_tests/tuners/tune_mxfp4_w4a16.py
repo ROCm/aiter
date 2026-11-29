@@ -8,10 +8,12 @@ r"""Sweep RDNA FlyDSL MXFP4 W4A16 configs for a list of M values at fixed N and 
 The default search crosses every launch knob. Tile M/N and stage K use
 16, 32, 64, and 128. Traversal covers every
 distinct group width for the shape. Use --space to replace any axis (for
-example, --space stage_k=16-256:16). This can be a long sweep. Use --max-trials
-to run it in batches and reuse --csv to resume. Use --slow-cutoff to screen
-slow configs after the first timing batch and --trial-timeout to bound each
-trial's wall time. --continue-from imports a
+example, --space stage_k=16-256:16). CPU workers build a batch of configs
+before one GPU worker benchmarks them in search order. Use --max-trials
+to limit an invocation and reuse --csv to resume. Use --slow-cutoff to screen
+slow configs after the first timing batch and --trial-timeout to bound builds
+and benchmarks. Use --search pruned for a shape-aware strategy pass followed
+by cache tuning on finalists. --continue-from imports a
 previous CSV when continuing into a different output file. Progress requires
 tqdm in the tuning environment. --output accepts a selector JSON path named
 GEMM-MXFP4-W4A16-N=<N>-K=<K>.json.
@@ -26,15 +28,18 @@ import math
 import os
 import signal
 import statistics
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict, fields, replace
-from itertools import product
+from itertools import islice, product
 from multiprocessing import get_context
+from multiprocessing.connection import wait
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import monotonic
 
 import flydsl
 import torch
+from flydsl import expr as fx
 from flydsl.compiler.diagnostics import DSLCompileError
 from flydsl.compiler.external_llvm import ExternalLLVMError
 from tqdm import tqdm
@@ -47,6 +52,7 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16 as kernel
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_run
 
 _GEOMETRY = {
     "group_tile_m": (16, 32, 64, 128),
@@ -69,6 +75,9 @@ _SCHEDULE = {
     "right_cache_modifier": (0, 2, 4, 6),
 }
 _TRAVERSAL = "traversal_group_m"
+_WAVE_PAIRS = {(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (4, 1)}
+_LEFT_CACHE = "left_cache_modifier"
+_RIGHT_CACHE = "right_cache_modifier"
 _BOOL_FIELDS = {f.name for f in fields(MXFP4W4A16Config) if f.type is bool}
 _CONFIG_FIELDS = [f.name for f in fields(MXFP4W4A16Config)]
 _RESULT_FIELDS = ["status", "median_us", "detail"]
@@ -145,6 +154,121 @@ def _configs(geometries, schedule):
     for config, widths in geometries:
         for width, *knobs in product(widths, *schedule.values()):
             yield replace(config, traversal_group_m=width, **dict(zip(schedule, knobs)))
+
+
+def _ceildiv(value, divisor):
+    return (value + divisor - 1) // divisor
+
+
+def _pruned_strategies(shape, axes):
+    m, n, k = shape
+    gate_up = m <= 8 and (n, k) == (34816, 5120)
+    geometry = _GEOMETRY | {
+        "group_tile_n": (32, 64, 128, 256) if gate_up else (16, 32, 64, 128, 256),
+        "stage_k": (16, 32, 64),
+        "waves_per_group_m": (1, 2, 4),
+        "waves_per_group_n": (1, 2, 4),
+        "right_in_registers": (False,),
+    }
+    for field, extent in zip(("group_tile_m", "group_tile_n", "stage_k"), shape):
+        cap = max(16, 1 << (extent - 1).bit_length())
+        geometry[field] = tuple(tile for tile in geometry[field] if tile <= cap)
+    for field, values in geometry.items():
+        if field in axes:
+            geometry[field] = tuple(value for value in values if value in axes[field])
+
+    left = axes.get(_LEFT_CACHE, (0, 2))
+    right = axes.get(_RIGHT_CACHE, (0, 2, 4))
+    baseline_a = 0 if 0 in left else left[0]
+    baseline_b = tuple(v for v in ((0,) if gate_up else (0, 2)) if v in right)
+    unroll = sorted(set((1, 2, 4, 8)) & set(axes.get("k_unroll", (1, 2, 4, 8))))
+    splits = axes.get("split_k", _SCHEDULE["split_k"])
+    for config, _ in _legal_geometries(shape, geometry, None):
+        if (
+            (config.waves_per_group_m, config.waves_per_group_n) not in _WAVE_PAIRS
+            or (config.wave_groups_m, config.wave_groups_n) not in _WAVE_PAIRS
+            or config.wave_groups_m > _ceildiv(m, config.group_tile_m)
+            or config.wave_groups_n > _ceildiv(n, config.group_tile_n)
+        ):
+            continue
+        rows = _ceildiv(m, config.group_tile_m * config.wave_groups_m)
+        cols = _ceildiv(n, config.group_tile_n * config.wave_groups_n)
+        widths = (1, min(4, rows)) if rows > 1 and cols > 1 else (1,)
+        widths = tuple(
+            width for width in widths if width in axes.get(_TRAVERSAL, widths)
+        )
+        stages = _ceildiv(k, config.stage_k)
+        for split in splits:
+            slots = _ceildiv(stages, split)
+            if (split - 1) * slots >= stages or (
+                gate_up and config.group_tile_n == 32 and split == 4
+            ):
+                continue
+            # Any unroll beyond these steps leaves only the unrolled tail.
+            unrolls = [value for value in unroll if value < slots]
+            unrolls.extend([value for value in unroll if value >= slots][:1])
+            for width, unroll_k, cache_b in product(
+                widths, unrolls, baseline_b or right[:1]
+            ):
+                yield replace(
+                    config,
+                    traversal_group_m=width,
+                    split_k=split,
+                    k_unroll=unroll_k,
+                    left_cache_modifier=baseline_a,
+                    right_cache_modifier=cache_b,
+                )
+
+
+def _cache_candidates(strategies, history, args):
+    ranked = sorted(
+        (config for config in strategies if history.get(config) is not None),
+        key=history.__getitem__,
+    )
+    ranked = list(
+        dict.fromkeys(replace(config, right_cache_modifier=0) for config in ranked)
+    )
+    leaders = {}
+    for config in ranked:
+        layouts = (
+            ("tile_n", config.group_tile_n),
+            ("tile_m", config.group_tile_m),
+            ("waves", config.waves_per_group_m, config.waves_per_group_n),
+            ("groups", config.wave_groups_m, config.wave_groups_n),
+            ("split", config.split_k),
+            ("traversal", config.traversal_group_m),
+        )
+        for layout in layouts:
+            leaders.setdefault(layout, config)
+    finalists = islice(
+        dict.fromkeys((*leaders.values(), *ranked)), args.cache_finalists
+    )
+    left = args.axes.get(_LEFT_CACHE, (0, 2))
+    right = args.axes.get(_RIGHT_CACHE, (0, 2, 4))
+    return [
+        replace(config, left_cache_modifier=a, right_cache_modifier=b)
+        for config, a, b in product(finalists, left, right)
+    ]
+
+
+def _pruned_phases(shape, history, args):
+    strategies = list(_pruned_strategies(shape, args.axes))
+    yield "strategy", len(strategies), strategies, _phase_summary(strategies, history)
+    cache = _cache_candidates(strategies, history, args)
+    if cache:
+        yield "cache", len(cache), cache, _phase_summary(cache, history)
+
+
+def _phase_summary(configs, history):
+    restored = [config for config in configs if config in history]
+    measured = [
+        (history[config], config) for config in restored if history[config] is not None
+    ]
+    return (
+        len(restored),
+        len(restored) - len(measured),
+        min(measured, key=lambda item: item[0], default=None),
+    )
 
 
 def _identity(device, n, k, args):
@@ -320,13 +444,13 @@ def _trial(shape, problem, prepared, config, args, best_us):
     try:
         return _measure(a, prepared, out, expected, config, args, best_us)
     except (DSLCompileError, ExternalLLVMError) as error:
-        return "compile_error", None, " ".join(str(error).split())[:500]
+        return _failure("compile_error", error)
     except ValueError as error:
-        return "invalid", None, " ".join(str(error).split())[:500]
+        return _failure("invalid", error)
     except AssertionError as error:
-        return "incorrect", None, " ".join(str(error).split())[:500]
+        return _failure("incorrect", error)
     except torch.OutOfMemoryError as error:
-        return "out_of_memory", None, " ".join(str(error).split())[:500]
+        return _failure("out_of_memory", error)
     finally:
         # Each config is used once per shape. Release its loaded code and IR
         # after the graph is done to bound memory during long sweeps.
@@ -334,20 +458,103 @@ def _trial(shape, problem, prepared, config, args, best_us):
         getattr(launch, "_cf_by_specialization", {}).pop(
             (a.device, shape, config), None
         )
-        launch._mem_cache.clear()
-        launch._last_compiled = None
+        _release_artifacts(launch)
         gemm._eager_workspace.cache_clear()
 
 
-def _trial_worker(connection, device, args):
-    # Include any external compiler children in the watchdog's process group.
+def _failure(status, error):
+    return status, None, " ".join(str(error).split())[:500]
+
+
+def _timeout(seconds, phase):
+    return "timed_out", None, json.dumps({"timeout_seconds": seconds, "phase": phase})
+
+
+def _release_artifacts(launch):
+    launch._mem_cache.clear()
+    launch._last_compiled = None
+    launch.cache_manager = None
+
+
+def _prebuild(shape, config):
+    m, n, k = shape
+    device = torch.device("meta")
+    launch = kernel.launch_mxfp4_w4a16
+    try:
+        validate_config(config, shape)
+        # Match the launch ABI of flydsl_gemm_mxfp4_w4a16 with metadata only.
+        a = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+        packed = torch.empty(n * k // 2, dtype=torch.uint8, device=device)
+        scales = torch.empty(((k + 31) // 32, n), dtype=torch.uint8, device=device)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        partials, counters = fx.Empty(), fx.Empty()
+        if config.split_k > 1:
+            partials, counters = gemm._allocate_workspace(device, shape, config)
+        _compile_and_run(
+            launch,
+            a,
+            packed,
+            scales,
+            out,
+            partials,
+            counters,
+            *shape,
+            config.group_tile_m,
+            config.group_tile_n,
+            config.stage_k,
+            config.waves_per_group_m,
+            config.waves_per_group_n,
+            config.wave_groups_m,
+            config.wave_groups_n,
+            config.k_unroll,
+            config.right_cache_modifier,
+            config.left_cache_modifier,
+            config.left_in_registers,
+            config.right_in_registers,
+            config.traversal_group_m,
+            config.split_k,
+            fx.Stream(0),
+        )
+    except (DSLCompileError, ExternalLLVMError) as error:
+        return _failure("compile_error", error)
+    except ValueError as error:
+        return _failure("invalid", error)
+    finally:
+        _release_artifacts(launch)
+    return None
+
+
+def _build_worker(connection, arch):
+    # Keep external compiler children in the watchdog's process group.
     os.setsid()
+    os.environ.update(
+        FLYDSL_GPU_ARCH=arch,
+        FLYDSL_RUNTIME_ENABLE_CACHE="1",
+        FLYDSL_RUNTIME_RUN_ONLY="0",
+        COMPILE_ONLY="1",
+    )
+    with connection, torch.inference_mode():
+        connection.send(None)
+        while True:
+            try:
+                shape, config, cache_dir = connection.recv()
+            except EOFError:
+                return
+            os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = cache_dir
+            connection.send(_prebuild(shape, config))
+
+
+def _trial_worker(connection, device, args, arch=None):
+    os.setsid()
+    if arch is not None:
+        os.environ.update(FLYDSL_GPU_ARCH=arch, FLYDSL_RUNTIME_RUN_ONLY="1")
     with connection, torch.cuda.device(device), torch.inference_mode():
         weights = _make_weights(args.n, args.k, device)
         problem = None
         while True:
             try:
-                shape, config, best_us = connection.recv()
+                # A running tuner can respawn a worker after this file changes.
+                shape, config, best_us, *staged_cache = connection.recv()
             except EOFError:
                 return
             if config is None:
@@ -355,29 +562,34 @@ def _trial_worker(connection, device, args):
                 torch.cuda.synchronize(device)
                 connection.send(None)
             else:
+                if staged_cache and staged_cache[0] is not None:
+                    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = staged_cache[0]
                 connection.send(
                     _trial(shape, problem, weights[2], config, args, best_us)
                 )
 
 
-class _TimedTrials:
-    """Keep HIP compilation in a worker that can be replaced after a timeout."""
-
-    def __init__(self, device, args):
-        self.device = device
+class _Worker:
+    def __init__(self, target, *args):
+        self.target = target
         self.args = args
         self.context = get_context("spawn")
         self.process = None
         self.connection = None
-        self.shape = None
 
-    def __enter__(self):
-        return self
+    def start(self):
+        parent, child = self.context.Pipe()
+        process = self.context.Process(target=self.target, args=(child, *self.args))
+        try:
+            process.start()
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        self.process, self.connection = process, parent
 
-    def __exit__(self, exc_type, _exc, _traceback):
-        self._close(force=exc_type is not None)
-
-    def _close(self, *, force=False):
+    def close(self, *, force=False):
         if self.process is None:
             return
         self.connection.close()
@@ -390,58 +602,138 @@ class _TimedTrials:
                 self.process.kill()
         self.process.join()
         self.process.close()
-        self.process = self.connection = self.shape = None
+        self.process = self.connection = None
 
-    def _receive(self):
+    def receive(self):
         try:
             return self.connection.recv()
         except EOFError as error:
             raise RuntimeError(
-                "The tuning worker exited before returning a result"
+                f"{self.target.__name__} exited without a result"
             ) from error
 
-    def run(self, shape, config, best_us):
-        if self.process is None:
-            parent, child = self.context.Pipe()
-            process = self.context.Process(
-                target=_trial_worker, args=(child, self.device, self.args)
-            )
-            try:
-                process.start()
-            except BaseException:
-                parent.close()
-                raise
-            finally:
-                child.close()
-            self.process, self.connection = process, parent
+
+class _BuildPool:
+    """Build one bounded batch, replacing only a worker that times out."""
+
+    def __init__(self, arch, args):
+        self.workers = [
+            _Worker(_build_worker, arch)
+            for _ in range(min(args.build_workers, args.build_batch_size))
+        ]
+        self.timeout = args.trial_timeout
+
+    def __enter__(self):
+        self.staging = TemporaryDirectory(prefix="aiter-mxfp4-build-")
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        try:
+            for worker in self.workers:
+                worker.close(force=exc_type is not None)
+        finally:
+            self.staging.cleanup()
+
+    def build(self, shape, configs, cache_dir):
+        results = [None] * len(configs)
+        pending = iter(range(len(configs)))
+        active = {}
+
+        def submit(worker, index):
+            starting = worker.process is None
+            if starting:
+                worker.start()
+                deadline = monotonic() + 120
+            else:
+                worker.connection.send((shape, configs[index], cache_dir))
+                deadline = monotonic() + (self.timeout or math.inf)
+            active[worker.connection] = (worker, index, starting, deadline)
+
+        for worker, index in zip(self.workers, pending):
+            submit(worker, index)
+        while active:
+            deadline = min(job[3] for job in active.values())
+            delay = max(0, deadline - monotonic()) if math.isfinite(deadline) else None
+            ready = set(wait(active, timeout=delay))
+            now = monotonic()
+            for connection, (worker, index, starting, deadline) in list(active.items()):
+                if connection in ready:
+                    result = worker.receive()
+                    if starting:
+                        submit(worker, index)
+                        continue
+                elif now >= deadline:
+                    if starting:
+                        raise RuntimeError("A build worker timed out starting")
+                    worker.close(force=True)
+                    result = _timeout(self.timeout, "build")
+                else:
+                    continue
+                del active[connection]
+                results[index] = result
+                next_index = next(pending, None)
+                if next_index is not None:
+                    submit(worker, next_index)
+        return results
+
+
+class _TimedTrials:
+    """Keep GPU inputs in a worker that can be replaced after a trial timeout."""
+
+    def __init__(self, device, args, arch=None):
+        self.worker = _Worker(_trial_worker, device, args, arch)
+        self.timeout = args.trial_timeout
+        self.shape = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        self.worker.close(force=exc_type is not None)
+
+    def run(self, shape, config, best_us, cache_dir):
+        if self.worker.process is None:
+            self.worker.start()
+        connection = self.worker.connection
         if self.shape != shape:
-            self.connection.send((shape, None, None))
-            if not self.connection.poll(max(120, self.args.trial_timeout)):
+            connection.send((shape, None, None, None))
+            if not connection.poll(max(120, self.timeout) if self.timeout else None):
                 raise RuntimeError(
                     f"The tuning worker timed out preparing inputs for {shape}"
                 )
-            self._receive()
+            self.worker.receive()
             self.shape = shape
 
-        self.connection.send((shape, config, best_us))
-        if self.connection.poll(self.args.trial_timeout):
-            return self._receive()
-        self._close(force=True)
-        return (
-            "timed_out",
-            None,
-            json.dumps({"timeout_seconds": self.args.trial_timeout}),
-        )
+        connection.send((shape, config, best_us, cache_dir))
+        if connection.poll(self.timeout or None):
+            return self.worker.receive()
+        self.worker.close(force=True)
+        self.shape = None
+        return _timeout(self.timeout, "benchmark" if cache_dir else "trial")
+
+
+def _staged_configs(shape, configs, args, builders, progress):
+    if builders is None:
+        for config in configs:
+            yield config, None, None
+        return
+    while batch := tuple(islice(configs, args.build_batch_size)):
+        progress.set_postfix_str(f"building {len(batch):,} configs")
+        with TemporaryDirectory(dir=builders.staging.name) as cache_dir:
+            results = builders.build(shape, batch, cache_dir)
+            for config, result in zip(batch, results):
+                yield config, result, cache_dir
 
 
 def _restore_summary(history, geometries, schedule):
     if not history:
-        return 0, None
+        return 0, 0, None
     widths_by_geometry = {
         tuple(getattr(config, name) for name in _GEOMETRY): widths
         for config, widths in geometries
     }
     count = 0
+    rejected = 0
     best = None
     for config, latency in history.items():
         widths = widths_by_geometry.get(
@@ -452,89 +744,122 @@ def _restore_summary(history, geometries, schedule):
         ):
             continue
         count += 1
+        rejected += latency is None
         if latency is not None and (best is None or latency < best[0]):
             best = (latency, config)
-    return count, best
+    return count, rejected, best
 
 
-def _sweep(args, device, identity, writer, handle, history, worker):
+def _sweep(args, device, identity, writer, handle, history, worker, builders):
     winners = {}
     weights = None
     new_trials = 0
     failed = False
+    pruned = args.search == "pruned"
     geometry = _GEOMETRY | {key: args.axes[key] for key in _GEOMETRY.keys() & args.axes}
     schedule = _SCHEDULE | {key: args.axes[key] for key in _SCHEDULE.keys() & args.axes}
     schedules_per_width = math.prod(map(len, schedule.values()))
-    for m in args.m:
-        shape = (m, args.n, args.k)
-        geometries = list(_legal_geometries(shape, geometry, args.axes.get(_TRAVERSAL)))
-        total = schedules_per_width * sum(len(widths) for _, widths in geometries)
-        restored, best = _restore_summary(history[m], geometries, schedule)
-        problem = None
-        tested = skipped = rejected = 0
+
+    def run_phase(label, total, candidates, summary, best):
+        nonlocal weights, problem, new_trials
+        restored, rejected, restored_best = summary
+        if restored_best is not None and (best is None or restored_best[0] < best[0]):
+            best = restored_best
+        tested = 0
         screened = timed_out = 0
         last_error = ""
-        complete = True
-        with tqdm(
-            total=total,
-            initial=restored,
-            desc=f"M={m} N={args.n} K={args.k}",
-            unit="cfg",
-            dynamic_ncols=True,
-            postfix=f"resumed={restored:,}, slow=0, timeout=0",
-        ) as progress:
-            for config in _configs(geometries, schedule):
-                if config in history[m]:
-                    latency = history[m][config]
-                    skipped += 1
+        remaining = None if args.max_trials is None else args.max_trials - new_trials
+        configs = islice(
+            (config for config in candidates if config not in history[m]),
+            remaining,
+        )
+        with (
+            tqdm(
+                total=total,
+                initial=restored,
+                desc=f"M={m} N={args.n} K={args.k}{label}",
+                unit="cfg",
+                dynamic_ncols=True,
+                postfix=f"resumed={restored:,}, slow=0, timeout=0",
+            ) as progress,
+            closing(
+                _staged_configs(shape, configs, args, builders, progress)
+            ) as trials,
+        ):
+            for config, build_failure, cache_dir in trials:
+                best_us = best[0] if best is not None else None
+                if build_failure is not None:
+                    status, latency, detail = build_failure
+                elif worker is not None:
+                    status, latency, detail = worker.run(
+                        shape, config, best_us, cache_dir
+                    )
                 else:
-                    if args.max_trials is not None and new_trials >= args.max_trials:
-                        complete = False
-                        break
-                    best_us = best[0] if best is not None else None
-                    if worker is not None:
-                        status, latency, detail = worker.run(shape, config, best_us)
-                    else:
-                        if weights is None:
-                            weights = _make_weights(args.n, args.k, device)
-                        if problem is None:
-                            problem = _make_problem(shape, device, *weights[:2])
-                        status, latency, detail = _trial(
-                            shape, problem, weights[2], config, args, best_us
-                        )
-                    if detail:
-                        last_error = detail
-                    if writer is not None:
-                        writer.writerow(
-                            {
-                                **identity,
-                                "m": m,
-                                **asdict(config),
-                                "status": status,
-                                "median_us": latency,
-                                "detail": detail,
-                            }
-                        )
-                        handle.flush()
-                    tested += 1
-                    new_trials += 1
-                    if status in ("screened_slow", "timed_out"):
-                        screened += status == "screened_slow"
-                        timed_out += status == "timed_out"
-                        progress.set_postfix_str(
-                            f"resumed={restored:,}, slow={screened:,}, timeout={timed_out:,}",
-                            refresh=False,
-                        )
-                    progress.update()
+                    if weights is None:
+                        weights = _make_weights(args.n, args.k, device)
+                    if problem is None:
+                        problem = _make_problem(shape, device, *weights[:2])
+                    status, latency, detail = _trial(
+                        shape, problem, weights[2], config, args, best_us
+                    )
+                if detail:
+                    last_error = detail
+                if writer is not None:
+                    writer.writerow(
+                        {
+                            **identity,
+                            "m": m,
+                            **asdict(config),
+                            "status": status,
+                            "median_us": latency,
+                            "detail": detail,
+                        }
+                    )
+                    handle.flush()
+                if pruned:
+                    history[m][config] = latency
+                tested += 1
+                new_trials += 1
+                screened += status == "screened_slow"
+                timed_out += status == "timed_out"
+                progress.set_postfix_str(
+                    f"resumed={restored:,}, slow={screened:,}, timeout={timed_out:,}",
+                    refresh=False,
+                )
+                progress.update()
                 if latency is None:
                     rejected += 1
                 elif best is None or latency < best[0]:
                     best = (latency, config)
 
         print(
-            f"{shape} tested {tested}, skipped {skipped}, rejected {rejected}",
+            f"{shape}{label} tested {tested}, skipped {restored}, rejected {rejected}",
             flush=True,
         )
+        return restored + tested == total, best, last_error
+
+    for m in args.m:
+        shape = (m, args.n, args.k)
+        problem = None
+        best = None
+        last_error = ""
+        complete = True
+        if pruned:
+            phases = _pruned_phases(shape, history[m], args)
+        else:
+            geometries = list(
+                _legal_geometries(shape, geometry, args.axes.get(_TRAVERSAL))
+            )
+            total = schedules_per_width * sum(len(widths) for _, widths in geometries)
+            summary = _restore_summary(history[m], geometries, schedule)
+            phases = (("", total, _configs(geometries, schedule), summary),)
+        for label, total, candidates, summary in phases:
+            complete, best, error = run_phase(
+                f" [{label}]" if label else "", total, candidates, summary, best
+            )
+            last_error = error or last_error
+            if not complete:
+                break
         if not complete:
             if best is not None:
                 latency, config = best
@@ -598,10 +923,34 @@ def _parse_args():
         action="append",
         default=[],
         metavar="FIELD=VALUES",
-        help="Override one search axis (repeatable, booleans use 0/1)",
+        help="Override an exhaustive axis or constrain a pruned axis (repeatable, booleans use 0/1)",
+    )
+    parser.add_argument(
+        "--search",
+        choices=("exhaustive", "pruned"),
+        default="exhaustive",
+        help="Shape-aware strategy and cache passes, or the exhaustive grid (default)",
+    )
+    parser.add_argument(
+        "--cache-finalists",
+        type=int,
+        default=32,
+        help="Maximum strategies to refine in a pruned search (default: 32)",
     )
     parser.add_argument(
         "--max-trials", type=int, help="Limit new trials per invocation"
+    )
+    parser.add_argument(
+        "--build-workers",
+        type=int,
+        default=8,
+        help="Number of CPU build workers (default: 8, 0 builds inline)",
+    )
+    parser.add_argument(
+        "--build-batch-size",
+        type=int,
+        default=32,
+        help="Maximum configurations built before benchmarking (default: 32)",
     )
     parser.add_argument(
         "--slow-cutoff",
@@ -615,7 +964,7 @@ def _parse_args():
         type=float,
         default=0,
         metavar="SECONDS",
-        help="Wall-time limit per trial, including compilation (0 disables)",
+        help="Wall-time limit for each build and benchmark, or each inline trial (0 disables)",
     )
     parser.add_argument("--batches", type=int, default=5)
     parser.add_argument("--replays", type=int, default=20)
@@ -633,10 +982,14 @@ def _parse_args():
         >= 1 << 31
     ):
         parser.error("GEMM buffer offsets must fit in signed 32 bits")
-    if min(args.batches, args.replays, args.graph_gemms) <= 0 or (
+    if min(args.batches, args.replays, args.graph_gemms, args.cache_finalists) <= 0 or (
         args.max_trials is not None and args.max_trials <= 0
     ):
         parser.error("Timing and trial counts must be positive")
+    if args.build_workers < 0 or args.build_batch_size < 1:
+        parser.error(
+            "--build-workers must be non-negative and --build-batch-size must be positive"
+        )
     if not math.isfinite(args.slow_cutoff) or (
         args.slow_cutoff != 0 and args.slow_cutoff <= 1
     ):
@@ -645,6 +998,12 @@ def _parse_args():
         parser.error("--trial-timeout must be finite and non-negative")
     if args.slow_cutoff:
         search_space = _GEOMETRY | _SCHEDULE | args.axes
+        if args.search == "pruned":
+            search_space = {
+                "policy": "pruned-v1",
+                "axes": args.axes,
+                "cache_finalists": args.cache_finalists,
+            }
         args.screen_space = hashlib.sha256(
             json.dumps(search_space, sort_keys=True).encode()
         ).hexdigest()
@@ -688,9 +1047,19 @@ def main():
         else nullcontext(None)
     )
     timed_trials = (
-        _TimedTrials(device, args) if args.trial_timeout else nullcontext(None)
+        _TimedTrials(device, args, identity["gfx"] if args.build_workers else None)
+        if args.trial_timeout or args.build_workers
+        else nullcontext(None)
     )
-    with torch.cuda.device(device), csv_file as handle, timed_trials as worker:
+    build_pool = (
+        _BuildPool(identity["gfx"], args) if args.build_workers else nullcontext(None)
+    )
+    with (
+        torch.cuda.device(device),
+        csv_file as handle,
+        build_pool as builders,
+        timed_trials as worker,
+    ):
         writer = None
         if handle is not None:
             try:
@@ -724,7 +1093,7 @@ def main():
                     f"Imported {copied:,} trials from {args.continue_from}", flush=True
                 )
         winners, failed = _sweep(
-            args, device, identity, writer, handle, history, worker
+            args, device, identity, writer, handle, history, worker, builders
         )
         if args.output is not None and winners:
             _write_winners(args.output, winners)
