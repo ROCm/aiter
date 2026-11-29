@@ -2441,7 +2441,9 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
-            "'-falign-loops=64'"
+            "'-falign-loops=64'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
