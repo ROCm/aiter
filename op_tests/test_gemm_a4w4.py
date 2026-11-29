@@ -538,7 +538,8 @@ def test_gemm_batch_invariant(dtype, N, K):
 def test_gemm_n_tail(dtype, N, K, log2_k_split):
     """At N % 256 != 0 the asm heuristic, with and without the persistent kernel,
     picks for every M a kernel that stores nothing past column N and gets the
-    product right."""
+    product right. A full_tile_N kernel stores the whole last N tile, so by name
+    it is refused without split K."""
     args, ref = operands_by_m(dtype, max(N_TAIL_M), N, K)
     ref = ref.float()
     tol = 1e-2 * ref.abs().max()
@@ -555,7 +556,23 @@ def test_gemm_n_tail(dtype, N, K, log2_k_split):
                 f"M={M} N={N} K={K} log2_k_split={log2_k_split} allow_ps={allow_ps}: "
                 f"{past_N} stores past column N, {wrong} wrong"
             )
-    return {"gfx": get_gfx(), "M": len(N_TAIL_M)}
+
+    a = args(256)
+    refused = 0
+    for kn in _asm_f4_kernels():
+        if not kn.full_tile_N or N % kn.tile_N == 0:
+            continue
+        # log2_k_split=1 on a splitK=0 kernel still runs one K slice
+        for split in (0,) if kn.splitK else (0, 1):
+            out = torch.empty(256, N, dtype=dtype)
+            try:
+                aiter.gemm_a4w4_asm(*a, out, kn.knl_name, log2_k_split=split)
+            except RuntimeError as e:
+                assert "needs N %" in str(e), str(e)
+                refused += 1
+            else:
+                raise AssertionError(f"{kn.knl_name} ran at N={N} log2_k_split={split}")
+    return {"gfx": get_gfx(), "M": len(N_TAIL_M), "refused": refused}
 
 
 @benchmark()

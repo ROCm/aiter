@@ -349,10 +349,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 k_num /= 2;
                 --args.log2_k_split;
             }
-            if(k_num > 1)
-                hipMemsetAsync(out->ptr, 0, out->numel() * out->element_size(), stream);
             gdz = k_slices(Kdim, k_num);
         }
+        AITER_CHECK(full_tile_N_ok(cfg, Ndim, gdz),
+                    __func__,
+                    " ",
+                    kname,
+                    ": stores the whole last N tile, needs N % ",
+                    SUBN,
+                    " == 0 or split K, got N = ",
+                    Ndim);
+        if(args.log2_k_split > 0)
+            hipMemsetAsync(out->ptr, 0, out->numel() * out->element_size(), stream);
 
         impl_ptr =
             &impl_ptr_map.get_or_create(name, [&]() { return AiterAsmKernel(name, co_name); });
