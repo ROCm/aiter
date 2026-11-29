@@ -2472,9 +2472,10 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
         "ksplit": 0,
         "run_1stage": 1,
         "flat": 0,
-        "kernelName1": "_ZN5aiter48fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E",
+        "kernelName1": "_ZN5aiter50fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E",
         "kernelName2": "",
     }
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
     monkeypatch.setattr(tuned, "lookup", lambda p: row)
 
     def resolve(activation=ActivationType.Situv2, **kwargs):
@@ -2487,7 +2488,7 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
     # Legacy keeps this row on preshuffled weights, where it discards other SiTUv2
     # ASM rows, and still raises on runtime betas and on a gate/up interleave.
     _, res, warnings = resolve()
-    assert not any("preshuffled MXFP4 weights" in w for w in warnings)
+    assert warnings == [] and res.plan.source == "tuned"
     for kwargs in ({"situ_beta": 2.0}, {"gate_up_interleave": True}):
         _, res, _ = resolve(**kwargs)
         assert res.plan is None and "legacy raises" in res.declined, kwargs
@@ -2498,6 +2499,13 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
         f"{p.log_keys()}: unsupported per-expert bias; using default heuristics"
     )
     assert res.plan.source == "default"
+    # Legacy checks a row that also names a stage 2 with its CK-Tile / Opus discards
+    # first; v2 declines it.
+    monkeypatch.setattr(
+        tuned, "lookup", lambda p: {**row, "kernelName2": "cktile_a8w4_bm32"}
+    )
+    _, res, warnings = resolve(has_stage1_bias=True)
+    assert warnings == [] and res.plan is None
     shape = (7168, 512, 896, 16)
     for p, why in (
         (_a16w4_problem(ActivationType.Silu, shape=shape), "activation "),
@@ -2524,7 +2532,7 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
         monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
         monkeypatch.setattr(tuned, "stage2_fp8_table", lambda: (fp8_primary, {}))
         logs = []
-        return resolver._select_row(problem, logs), logs
+        return resolver.select_row(problem, logs), logs
 
     line = f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
     assert select({at(131072): main}, {at(131072): fp8}) == (
@@ -2557,7 +2565,7 @@ def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch)
         primary = {logical + keys[8:]: row}
         monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
         logs = []
-        return resolver._select_row(p, logs), logs
+        return resolver.select_row(p, logs), logs
 
     for flat in (AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT):
         row = {"run_1stage": 1, "flat": int(flat)}
@@ -2574,8 +2582,91 @@ def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch)
         (problem(), {"run_1stage": 1, "flat": int(AsmMoeMode.POST_REDUCE)}),
         (problem(), {"run_1stage": 0, "flat": int(AsmMoeMode.NO_SORT)}),
         (problem(ActivationType.Swiglu), flat),
+        (problem(quant=QuantType.per_Token), flat),
     ):
         assert select(p, row) == (None, [])
+
+
+def _legacy_and_v2(path, args, kwargs):
+    """`((record, logs), (record, logs))` of legacy `get_2stage_cfgs` and of `path` for
+    one key; the v2 record is None where it declines."""
+    from moe_dispatch import record
+    from moe_dispatch.differential import captured_logs
+
+    legacy.get_2stage_cfgs.cache_clear()
+    with captured_logs() as legacy_logs:
+        ref = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    with captured_logs() as v2_logs:
+        v2 = path.LOCAL.dispatch_record(args, kwargs)
+    v2 = None if v2 is None else record.normalize(v2)
+    return (record.normalize(ref), legacy_logs), (v2, v2_logs)
+
+
+def test_main_legacy_rows_against_legacy(monkeypatch):
+    """The rows main's legacy added or reaches differently (#7611 logical-width FLAT
+    rows, #8211 gfx942 MXFP8 rows, #8669 stage2 FP8 rows), v2 against legacy."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a4w4, a16w4
+
+    fp4 = (dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2, QuantType.per_1x32, True)
+    with arch_sim.simulated_arch("gfx950"):
+        # A padded call reaches the shipped FLAT row of its logical width; no v2
+        # segment takes padding, so v2 declines it and legacy runs that row.
+        monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+        args = (1, 4096, 256 + 128, 513, 11, *fp4, ActivationType.Silu, False, 0, 128)
+        (ref, logs), (v2, _) = _legacy_and_v2(a4w4, args, {})
+        assert any(
+            "using the FLAT/EMSORT row tuned at inter_dim=256" in m for _, m in logs
+        )
+        assert ref.get("run_1stage") and v2 is None
+        # The stage2 FP8 rows (read through legacy's global), alone and against a main
+        # row of a larger token tier.
+        configs = pathlib.Path(legacy.__file__).parent / "configs" / "model_configs"
+        fp8_table = tuned.read_table(
+            str(configs / "qwen3_8_2400b_fp4_tuned_stage2_fp8_fmoe.csv"),
+            tuned.index_columns(False),
+            False,
+        )
+        monkeypatch.setattr(legacy, "cfg_2stages_stage2_fp8", (fp8_table[0], {}))
+        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+        for token in (8192, 16384, 32768, 65536, 131072):
+            args = (token, 8192, 256, 513, 11, *fp4, ActivationType.Silu, False, 0, 0)
+            (ref, logs), (v2, v2_logs) = _legacy_and_v2(a4w4, args, {})
+            assert any("using the stage2 FP8 row" in m for _, m in logs), token
+            assert (v2, v2_logs) == (ref, logs), token
+        key = next(k for k in fp8_table[0] if k[2] == 32768)
+        main_table = ({key[:2] + (131072,) + key[3:]: fp8_table[0][key]}, {})
+        monkeypatch.setattr(legacy, "cfg_2stages", main_table)
+        (ref, logs), (v2, v2_logs) = _legacy_and_v2(a4w4, args, {})
+        assert not any("using the stage2 FP8 row" in m for _, m in logs)
+        assert (v2, v2_logs) == (ref, logs)
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        # A gfx942 MXFP8 x MXFP4 1-stage row with per-expert bias: discarded.
+        monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+        args, kwargs = _a16w4_problem(
+            token=1024,
+            shape=(7168, 512, 896, 16),
+            has_stage1_bias=True,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+        ).legacy_key()
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        keys, _ = tuned.lookup_keys(p)
+        row = {
+            "block_m": 32,
+            "ksplit": 0,
+            "run_1stage": 1,
+            "flat": 0,
+            "xbf16": 0,
+            "kernelName1": "_ZN5aiter50fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E",
+            "kernelName2": "",
+        }
+        key = keys[:7] + (str(p.activation.activation),) + keys[8:]
+        monkeypatch.setattr(legacy, "cfg_2stages", ({key: row}, {}))
+        (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
+        assert any("discarding gfx942 MXFP8" in m for _, m in logs)
+        assert (v2, v2_logs) == (ref, logs)
 
 
 def test_prologue_normalizes_a_silu_limit_as_legacy():

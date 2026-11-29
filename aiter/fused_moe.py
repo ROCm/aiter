@@ -4508,8 +4508,9 @@ def get_2stage_cfgs(
 # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 # Please do not modify this code without coordinating with the moev2 owners
 # (@qli88). See aiter/moev2/README.md.
-# aiter.moev2 reads the same default tuned table (share_default_table) and caches the
-# same decisions, so get_2stage_cfgs.cache_clear clears both.
+# aiter.moev2 reads the same default and stage2 FP8 tuned tables (share_default_table,
+# share_stage2_fp8_table) and caches the same decisions, so get_2stage_cfgs.cache_clear
+# clears both.
 def _default_cfg_2stages():
     global cfg_2stages
     if cfg_2stages is None:
@@ -4522,6 +4523,23 @@ def _default_cfg_2stages():
 
 
 moev2_tuned.share_default_table(_default_cfg_2stages)
+
+
+def _stage2_fp8_cfg_2stages():
+    global cfg_2stages_stage2_fp8
+    if cfg_2stages_stage2_fp8 is None:
+        cfg_2stages_stage2_fp8 = (
+            moev2_tuned.read_table(
+                AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,
+                moev2_tuned.index_columns(False),
+                False,
+            )[0],
+            {},
+        )
+    return cfg_2stages_stage2_fp8
+
+
+moev2_tuned.share_stage2_fp8_table(_stage2_fp8_cfg_2stages)
 _get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
 
 

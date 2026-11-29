@@ -21,9 +21,8 @@ aiter/moev2/README.md.
 """
 
 from ..segments.base import REACHES
-from . import tuned
 from .ranking import _default_table, best
-from .resolver import WARNING, resolve
+from .resolver import WARNING, resolve, select_row
 
 KINDS = ("plan", "gap", "legacy", "row", "raises")
 
@@ -57,7 +56,7 @@ def classify(problem, segments):
         return "plan", resolution
     if reason.startswith("ranking ") and reason.endswith(" is not ported"):
         return "legacy", resolution
-    if reason == "no feasible plan" and tuned.lookup(problem) is None:
+    if reason == "no feasible plan" and select_row(problem, []) is None:
         hit = best(problem, [])
         if hit is not None and hit[2] is not None:
             return "legacy", resolution
@@ -70,9 +69,9 @@ def classify(problem, segments):
 
 
 def row_status(problem, resolution) -> str | None:
-    """None without an exact tuned row or a resolution; "used"; else why the row does
-    not run."""
-    if resolution is None or tuned.lookup(problem) is None:
+    """None without a tuned row (`select_row`) or a resolution; "used"; else why the
+    row does not run."""
+    if resolution is None or select_row(problem, []) is None:
         return None
     if resolution.declined is not None:
         return f"declined: {resolution.declined}"

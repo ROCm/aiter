@@ -136,7 +136,7 @@ def _owned_kernel(raw):
     return kernel
 
 
-def _select_row(problem, logs):
+def select_row(problem, logs):
     """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the
     AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
     FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
@@ -215,8 +215,8 @@ def _gfx942_mxfp8_asm_unsupported(problem, row) -> str:
 def _situv2_asm_row(problem, row) -> bool:
     """`row` is a 1-stage SiTUv2 ASM row on MXFP4 weights, which legacy
     `get_2stage_cfgs` discards on preshuffled weights unless it names the gfx942 MXFP8
-    kernel (and raises on for a mixed shuffle, a gate/up layout other than separated,
-    or runtime betas where it keeps the row)."""
+    kernel. Legacy raises for such a row on a mixed shuffle, a gate/up layout other
+    than separated, or runtime betas where it keeps the row."""
     return bool(
         row.get("run_1stage", False)
         and str(row.get("kernelName1", "") or "").strip().startswith("_ZN5aiter")
@@ -238,7 +238,8 @@ _ASM_1STAGE_ACTIVATIONS = (
 def _plain_asm_1stage_row(row) -> bool:
     """`row` names only an ASM 1-stage kernel (or none). Legacy checks any other
     1-stage row (Opus, FlyDSL, CK-Tile or whole-graph names) before its 1-stage
-    activation and SwiGLU OAI discards, so those discards apply to plain rows only."""
+    activation, SwiGLU OAI and gfx942 MXFP8 discards, so those discards apply to plain
+    rows only."""
 
     def family(cell):
         name = cell.strip() if isinstance(cell, str) else ""
@@ -497,7 +498,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         return declined("no feasible plan")
     keys = problem.log_keys()
     logs = []
-    cfg = _select_row(problem, logs)
+    cfg = select_row(problem, logs)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -583,8 +584,10 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             logs.append((WARNING, warning))
             note(f"tuned row discarded: {warning}")
             cfg = None
-        mxfp8_unsupported = cfg is not None and _gfx942_mxfp8_asm_unsupported(
-            problem, cfg
+        mxfp8_unsupported = (
+            plain_1stage
+            and cfg is not None
+            and _gfx942_mxfp8_asm_unsupported(problem, cfg)
         )
         if mxfp8_unsupported:
             if problem.extras.get("tuned_table") is not None:

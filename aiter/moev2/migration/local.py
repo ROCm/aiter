@@ -123,8 +123,9 @@ def why_not(
     scales, scatter, HERD routing, deterministic mode or registered presort, outside
     AITER_ONLINE_TUNE, on `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not
     relaid for the gfx942 a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up
-    (g1u1); int8 weights only without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors, a clamping
-    `swiglu_limit`, `beta`/`linear_beta` and padding only where allowed. With
+    (g1u1); int8 weights only without doweight_stage1. A caller-chosen `quant_dtype_a`,
+    bias tensors, a clamping `swiglu_limit`, `beta`/`linear_beta` and padding only
+    where allowed. With
     `act_dtypes`, the activation format of the call (`activation_dtype`) must be one of
     them (paths that share a weight format split it by activation format).
     """
