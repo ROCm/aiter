@@ -914,7 +914,7 @@ def test_stages_run_side_by_side_as_far_as_the_budget_carries(workers, expected)
     assert common.stages_side_by_side(workers, 8) == expected
 
 
-def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None):
+def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None, collect=None):
     """``run_aot`` over stand-in stages; returns what each saw when it ran."""
     import threading
     import time
@@ -958,14 +958,24 @@ def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None):
         together()
         return 0
 
-    def run_default(module_name):
+    def default_replay(module_name):
+        # Collecting imports kernel modules: two threads importing flydsl at
+        # once deadlocked on its import cycle (_DeadlockError).
+        assert threading.current_thread() is threading.main_thread()
+        if collect is not None:
+            collect(module_name)
+        return [module_name], [], None
+
+    def run_replay(module_name, jobs, argv, *, env):
+        assert jobs == [module_name]
         note(module_name.rsplit(".", 1)[-1])
         together()
         return module(module_name) if module is not None else 0
 
     monkeypatch.setattr(moe_module, "run", run_moe)
     monkeypatch.setattr(mega_moe, "run", run_mega)
-    monkeypatch.setattr(replay, "run_default", run_default)
+    monkeypatch.setattr(replay, "default_replay", default_replay)
+    monkeypatch.setattr(replay, "run", run_replay)
     monkeypatch.setattr(common, "get_max_workers", lambda *_: workers)
     monkeypatch.setattr(common, "assert_no_strict_errata_products", lambda _: None)
     error = None
@@ -1042,34 +1052,26 @@ def test_run_aot_lets_the_other_stages_run_when_moe_raises(monkeypatch, tmp_path
     assert isinstance(error.__cause__, RuntimeError)
 
 
-def test_stages_collect_their_jobs_one_at_a_time(monkeypatch):
-    # Collecting imports kernel modules lazily; two stage threads importing
-    # flydsl at once deadlocked on its import cycle (_DeadlockError).
-    import threading
-    import time
-    import types
+def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
+    monkeypatch, tmp_path
+):
+    from aiter.aot.flydsl import common
 
-    active, peak, lock = [0], [0], threading.Lock()
+    def collect(module_name):
+        if module_name.endswith(".conv"):
+            raise ValueError("bad table")
 
-    def collect_jobs(csv_paths, args):
-        with lock:
-            active[0] += 1
-            peak[0] = max(peak[0], active[0])
-        time.sleep(0.05)
-        with lock:
-            active[0] -= 1
-        return []
-
-    names = [f"_aot_stage_{i}" for i in range(4)]
-    for name in names:
-        module = types.ModuleType(name)
-        module.DEFAULT_CSVS = ()
-        module.collect_jobs = collect_jobs
-        monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr(replay, "run", lambda *a, **k: 0)
-    threads = [threading.Thread(target=replay.run_default, args=(n,)) for n in names]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert peak[0] == 1
+    seen, error = _run_aot_with(monkeypatch, tmp_path, workers=8, collect=collect)
+    # The other stages still ran.
+    assert [stage for stage, _, _ in seen] == [
+        "moe",
+        "mega_moe",
+        *(
+            name.rsplit(".", 1)[-1]
+            for name in common.AOT_MODULES
+            if not name.endswith(".conv")
+        ),
+    ]
+    assert isinstance(error, AssertionError)
+    assert "ValueError: bad table" in str(error)
+    assert isinstance(error.__cause__, ValueError)

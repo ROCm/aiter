@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
-import functools
 import gc
 import json
 import multiprocessing
@@ -21,7 +20,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_stages
 from contextlib import contextmanager
 from multiprocessing.connection import wait as wait_for_sentinels
@@ -775,6 +774,13 @@ def assert_no_strict_errata_products(cache_dir: str) -> None:
         )
 
 
+def _failed_stage(error: Exception) -> Future:
+    """The outcome of a stage that failed before it started."""
+    outcome = Future()
+    outcome.set_exception(error)
+    return outcome
+
+
 def run_aot(cache_dir: str) -> None:
     """Build the FlyDSL AOT cache of every module, as ``setup.py`` does. Each
     replays aiter's runtime, which needs aiter fully imported for the target
@@ -784,14 +790,19 @@ def run_aot(cache_dir: str) -> None:
     as the worker budget carries (:func:`stages_side_by_side`), and their
     pools share that budget worker by worker (:func:`worker_slots`). The MoE
     stage first builds the C++ modules every replay imports, so the others
-    start once it has."""
+    start once it has.
+
+    The stage threads only start replay processes and wait for them. All that
+    imports (collecting the jobs) runs on this thread: threads importing flydsl
+    at once deadlock on its import cycle."""
     os.makedirs(cache_dir, exist_ok=True)
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = cache_dir
 
     from .mega_moe import run as run_mega_moe_replay
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
-    from .replay import run_default
+    from .replay import default_replay
+    from .replay import run as run_replay
 
     host_modules_built = threading.Event()
 
@@ -806,21 +817,18 @@ def run_aot(cache_dir: str) -> None:
         return f"FlyDSL MOE replay failed for {failed} arch(es)" if failed else None
 
     def mega_moe_stage() -> str | None:
-        host_modules_built.wait()
         return "FlyDSL MEGA_MOE replay failed" if run_mega_moe_replay() else None
 
-    def module_stage(module_name: str) -> str | None:
-        host_modules_built.wait()
-        failed = run_default(module_name)
+    def module_stage(module_name: str, jobs, argv, env) -> str | None:
+        failed = run_replay(module_name, jobs, argv, env=env)
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stages = [moe_stage, mega_moe_stage]
-    stages += [functools.partial(module_stage, name) for name in AOT_MODULES]
+    stage_count = 2 + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
-    side_by_side = stages_side_by_side(workers, len(stages))
+    side_by_side = stages_side_by_side(workers, stage_count)
     print(
-        f"[aiter] FlyDSL AOT: {len(stages)} stages, {side_by_side} side by side, "
+        f"[aiter] FlyDSL AOT: {stage_count} stages, {side_by_side} side by side, "
         f"{workers} workers in all",
         flush=True,
     )
@@ -828,9 +836,22 @@ def run_aot(cache_dir: str) -> None:
         # Every stage runs to its end, also after another failed: the pools of
         # a stage cannot be stopped from here. Then every failure is reported.
         with shared_worker_slots(workers):
+            # Its threads outlive every stage, as they must: a replay process
+            # dies with the thread that started it (PR_SET_PDEATHSIG).
             pool = ThreadPoolExecutor(side_by_side)
+            outcomes = [pool.submit(moe_stage)]
             try:
-                outcomes = [pool.submit(stage) for stage in stages]
+                host_modules_built.wait()
+                outcomes.append(pool.submit(mega_moe_stage))
+                for module_name in AOT_MODULES:
+                    try:
+                        replay_args = default_replay(module_name)
+                    except Exception as e:  # noqa: BLE001
+                        outcomes.append(_failed_stage(e))
+                        continue
+                    outcomes.append(
+                        pool.submit(module_stage, module_name, *replay_args)
+                    )
                 wait_for_stages(outcomes)
             finally:
                 # Reached before all are done only when interrupted: the stages

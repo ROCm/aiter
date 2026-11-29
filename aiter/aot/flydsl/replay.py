@@ -69,7 +69,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 import traceback
 import zlib
@@ -98,10 +97,6 @@ from aiter.aot.flydsl.common import (
 # Jobs one worker replays in turn: they share tuned-table loads and kernels.
 _JOBS_PER_WORKER = 16
 _MAX_REASONS = 10
-# Held while a module's jobs are collected in this process. Collecting imports
-# kernel modules lazily, and the stages of :func:`~.common.run_aot` run in
-# threads: two importing flydsl at once can deadlock on its import cycle.
-_COLLECTING = threading.Lock()
 
 
 def job_arch(job: dict, default: str = "gfx950") -> str:
@@ -587,16 +582,22 @@ def run(
     return failed
 
 
-def run_default(module_name: str) -> int:
-    """Replay a module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
-    ``default_jobs()``), as ``setup.py``'s :func:`~.common.run_aot` does.
-    Returns the number of archs whose replay failed."""
-    with _COLLECTING:
-        module = importlib.import_module(module_name)
-        csv_paths = [p for p in module.DEFAULT_CSVS if os.path.isfile(p)]
-        jobs = _jobs(module, csv_paths, None)
-        env = _child_env(module, csv_paths)
+def default_replay(
+    module_name: str,
+) -> tuple[list, list[str], dict[str, str] | None]:
+    """A module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
+    ``default_jobs()``), with the ``argv`` and ``env`` of :func:`run` that
+    replay them."""
+    module = importlib.import_module(module_name)
+    csv_paths = [p for p in module.DEFAULT_CSVS if os.path.isfile(p)]
     argv = ["--csv", *csv_paths] if csv_paths else []
+    return _jobs(module, csv_paths, None), argv, _child_env(module, csv_paths)
+
+
+def run_default(module_name: str) -> int:
+    """Replay a module's default jobs (:func:`default_replay`). Returns the
+    number of archs whose replay failed."""
+    jobs, argv, env = default_replay(module_name)
     return run(module_name, jobs, argv, env=env)
 
 
