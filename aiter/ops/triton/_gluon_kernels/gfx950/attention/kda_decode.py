@@ -364,7 +364,9 @@ def fused_recurrent_kda_packed_decode_kernel(
                 k_r = gl.amd.cdna4.buffer_load(r_p + K, off_k).to(gl.float32)
                 rep_st = ()
                 for i in gl.static_range(NC):
-                    e_r = gl.amd.cdna4.buffer_load(r_p + 2 * K + i, rows).to(gl.float32)
+                    g_v = rows + i  # 32-column chunks [a(K), k(K), err(32)], as gfx1250
+                    e_off = (g_v // 32) * (2 * K + 32) + 2 * K + g_v % 32
+                    e_r = gl.amd.cdna4.buffer_load(r_p, e_off).to(gl.float32)
                     rep_st = rep_st + (
                         gl.fma(e_r[:, None], k_r[None, :], st[i] * a_r[None, :]),
                     )
@@ -552,7 +554,10 @@ def fused_recurrent_kda_packed_decode_kernel(
                         cache=".wt",
                     )
                 elif slot > 0:
-                    gl.amd.cdna4.buffer_store(err, s_dst + 2 * K + i, rows)
+                    g_v = rows + i
+                    gl.amd.cdna4.buffer_store(
+                        err, s_dst, (g_v // 32) * (2 * K + 32) + 2 * K + g_v % 32
+                    )
             else:
                 gl.amd.cdna4.buffer_store(
                     S.to(s_dst.dtype.element_ty),
@@ -568,8 +573,10 @@ def fused_recurrent_kda_packed_decode_kernel(
         if CACHE_STATE_UPDATES:  # noqa: SIM102  (constexpr gate, runtime test)
             if t > 0 and slot > 0:
                 off_kr = gl.arange(0, K, layout=K_LAYOUT)
-                gl.amd.cdna4.buffer_store(a, s_dst, off_kr)
-                gl.amd.cdna4.buffer_store(kv, s_dst + K, off_kr)
+                for chunk in gl.static_range(V // 32):
+                    c_p = s_dst + chunk * (2 * K + 32)
+                    gl.amd.cdna4.buffer_store(a, c_p, off_kr)
+                    gl.amd.cdna4.buffer_store(kv, c_p + K, off_kr)
         if RESIDENT_STATE:
             st = upd
         if USE_RMS_GATE:
