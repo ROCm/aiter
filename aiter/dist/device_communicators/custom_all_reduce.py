@@ -325,9 +325,11 @@ _LAMPORT_AR_SPLIT_BYTES = {
 }
 # Each rank owns 16B packs of whole waves of 32 (kLamportWave).
 _LAMPORT_AR_RMS_GRAIN = 512
-# hidden must be whole waves of 16B packs and a row at most one 1024-thread
-# block (kLamportRowMaxThreads), in elements of a 2-byte dtype.
-_LAMPORT_AR_RMS_HIDDEN_GRAIN = 256
+# hidden must be whole 16B packs and a row at most one 1024-thread block
+# (kLamportRowMaxThreads), in elements of a 2-byte dtype. A row whose packs are
+# not whole waves of 32 takes whole waves of inbox packs (_LAMPORT_AR_RMS_ROW_GRAIN).
+_LAMPORT_AR_RMS_HIDDEN_GRAIN = 8
+_LAMPORT_AR_RMS_ROW_GRAIN = 256
 _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
 
 
@@ -2666,6 +2668,10 @@ class CustomAllreduce:
             return False
         hidden = w.numel()
         nbytes = inp.numel() * inp.element_size()
+        if hidden > 0:
+            # the inbox bytes of the call: a row is whole waves of packs
+            row = -(-hidden // _LAMPORT_AR_RMS_ROW_GRAIN) * _LAMPORT_AR_RMS_ROW_GRAIN
+            nbytes = nbytes // hidden * row
         return (
             inp.dtype in (torch.float16, torch.bfloat16)
             and res_inp.dtype == w.dtype == inp.dtype

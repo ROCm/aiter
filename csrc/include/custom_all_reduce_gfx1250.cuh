@@ -1429,7 +1429,8 @@ enum class LamportRmsQuant : int
 // for a T output.
 // MAX_THREADS only bounds the block; blockDim.x = hidden / 8 / PACKS. SPLIT:
 // the first `senders` blocks send send_packs packs each (see the comment on
-// top); the row blocks follow.
+// top); the row blocks follow. RAGGED (row mode only): hidden / 8 is not a
+// multiple of 32; blockDim.x = ceil(hidden / 8 / 32) * 32 / PACKS.
 //
 // Scalar and pointer kernel arguments only, the inboxes one by one: the module
 // preloads the first 30 dwords of the kernel arguments into SGPRs (32 user
@@ -1442,7 +1443,8 @@ template <typename T,
           int MAX_THREADS,
           int PACKS,
           bool SPLIT,
-          LamportRmsQuant QUANT_KIND = LamportRmsQuant::kPerToken>
+          LamportRmsQuant QUANT_KIND = LamportRmsQuant::kPerToken,
+          bool RAGGED                = false>
 __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     const T* __restrict__ input,
     const T* __restrict__ residual_inp,
@@ -1473,6 +1475,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma clang fp contract(off)
     static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
     static_assert(MAX_THREADS % kLamportWave == 0, "blocks are whole waves");
+    static_assert(!(SPLIT && RAGGED), "a ragged row runs in row mode");
     constexpr bool QUANT    = !std::is_same_v<T, OutT>;
     constexpr int pack_size = 16 / sizeof(T);
     using P                 = typename opus::vector_t<T, pack_size>;
@@ -1532,16 +1535,24 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
         }
     }
 
-    // a row block: thread t owns packs t + k * block of the row
-    const int block = row_packs / PACKS; // = blockDim.x, without a kernel argument load
+    // a row block: thread t owns packs t + k * block of the row. RAGGED: a row
+    // of packs that are not whole waves keeps row_slots inbox packs, whole
+    // waves; the packs past the row carry 0 and touch no operand (live).
+    const int row_slots =
+        RAGGED ? (row_packs + kLamportWave - 1) / kLamportWave * kLamportWave : row_packs;
+    const int block = row_slots / PACKS; // = blockDim.x, without a kernel argument load
     const int row   = SPLIT ? (int)blockIdx.x - senders : (int)blockIdx.x;
-    const int tid0  = row * row_packs + threadIdx.x;
-    int tid[PACKS];
+    const int tid0  = row * row_slots + threadIdx.x;
+    int tid[PACKS]; // the pack in the inbox and its round counters
+    int mem[PACKS]; // the pack in the operands
+    bool live[PACKS];
     uint32_t round[PACKS];
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        tid[k] = tid0 + k * block;
+        tid[k]  = tid0 + k * block;
+        mem[k]  = row * row_packs + (int)threadIdx.x + k * block;
+        live[k] = !RAGGED || (int)threadIdx.x + k * block < row_packs;
         // blocks are whole waves, so this is uniform over the wave
         const int wave = __builtin_amdgcn_readfirstlane(tid[k] / kLamportWave);
         round[k]       = SPLIT ? rx_counter[wave] : round_counter[wave];
@@ -1551,7 +1562,11 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        local[k].data = reinterpret_cast<const P*>(input)[tid[k]];
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            local[k].i[j] = 0;
+        if(live[k])
+            local[k].data = reinterpret_cast<const P*>(input)[mem[k]];
 #pragma unroll
         for(int j = 0; j < 4; ++j)
             local[k].i[j] = lamportCanonicalize(local[k].i[j]);
@@ -1576,8 +1591,17 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        res[k] = reinterpret_cast<const P*>(residual_inp)[tid[k]];
-        w[k]   = reinterpret_cast<const P*>(weight)[tid[k] - row * row_packs];
+        pack r, wk;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            r.i[j] = wk.i[j] = 0;
+        if(live[k])
+        {
+            r.data  = reinterpret_cast<const P*>(residual_inp)[mem[k]];
+            wk.data = reinterpret_cast<const P*>(weight)[mem[k] - row * row_packs];
+        }
+        res[k] = r.data;
+        w[k]   = wk.data;
     }
 
     // the peers only, rank + 1 .. rank + ngpus - 1: the slot offsets are
@@ -1641,7 +1665,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
             sum[j]  = downcast_s<T>(x[k][j]);
             square_sum[k] += x[k][j] * x[k][j];
         }
-        reinterpret_cast<P*>(residual_out)[tid[k]] = sum;
+        if(live[k])
+            reinterpret_cast<P*>(residual_out)[mem[k]] = sum;
     }
 
     // FP8: the row amax, merged by an LDS atomic max after the sum barrier
@@ -1649,7 +1674,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     if constexpr(QUANT && QUANT_KIND == LamportRmsQuant::kPerToken)
         if(threadIdx.x == 0)
             amax_bits = 0;
-    const int row_groups = row_packs / kLamportWave;
+    const int row_groups = row_slots / kLamportWave;
     const float inv_rms =
         rsqrtf(lamport_row_sum<PACKS>(square_sum, row_groups, block / kLamportWave) / hidden +
                eps);
@@ -1669,7 +1694,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     {
 #pragma unroll
         for(int k = 0; k < PACKS; ++k)
-            reinterpret_cast<P*>(output)[tid[k]] = o[k];
+            if(live[k])
+                reinterpret_cast<P*>(output)[mem[k]] = o[k];
     }
     else if constexpr(QUANT_KIND == LamportRmsQuant::kMxfp8)
     {
@@ -1724,8 +1750,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 amax = fmaxf(amax, fabsf(upcast_s(o[k][j])));
             const uint32_t b = __builtin_bit_cast(uint32_t, amax);
             a                = a > b ? a : b;
-            if(bf16_output != nullptr)
-                reinterpret_cast<P*>(bf16_output)[tid[k]] = o[k];
+            if(bf16_output != nullptr && live[k])
+                reinterpret_cast<P*>(bf16_output)[mem[k]] = o[k];
         }
         a = lamport_wave_max_bits(a);
         if(threadIdx.x % kLamportWave == 0)
@@ -1750,7 +1776,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 reinterpret_cast<uint16_t*>(&q)[j / 2] =
                     __builtin_amdgcn_cvt_pk_fp8_f32(qa, qb, 0, false);
             }
-            reinterpret_cast<opus::vector_t<OutT, pack_size>*>(output)[tid[k]] = q;
+            if(live[k])
+                reinterpret_cast<opus::vector_t<OutT, pack_size>*>(output)[mem[k]] = q;
         }
         if(threadIdx.x == 0)
             scale_out[row] = scale;
@@ -2494,13 +2521,15 @@ struct LamportArRms
              bool gemma_norm)
     {
         constexpr int pack_size = 16 / sizeof(T);
-        if(hidden <= 0 || hidden % (pack_size * kLamportWave) != 0 ||
-           hidden / pack_size > kLamportRowMaxThreads)
+        if(hidden <= 0 || hidden % pack_size != 0 || hidden / pack_size > kLamportRowMaxThreads)
             throw std::runtime_error("lamport allreduce rmsnorm: hidden must be a multiple of " +
-                                     std::to_string(pack_size * kLamportWave) + " and at most " +
-                                     std::to_string(pack_size * kLamportRowMaxThreads) +
-                                     ", got " + std::to_string(hidden));
-        const int row_packs = hidden / pack_size;
+                                     std::to_string(pack_size) + " and at most " +
+                                     std::to_string(pack_size * kLamportRowMaxThreads) + ", got " +
+                                     std::to_string(hidden));
+        // A row whose packs are not whole waves (ragged) takes whole waves of
+        // inbox packs; the kernel sends 0 in the packs past the row.
+        const bool ragged   = (hidden / pack_size) % kLamportWave != 0;
+        const int row_packs = (hidden / pack_size + kLamportWave - 1) / kLamportWave * kLamportWave;
         const int64_t packs = rows * row_packs;
         if(packs > slot)
             throw std::runtime_error("lamport allreduce rmsnorm: " + std::to_string(packs * 16) +
@@ -2513,7 +2542,7 @@ struct LamportArRms
         // there. Rows of up to 1024 values stay in row mode. 4x gfx1250, bf16
         // and FP8 out: TP4 up to 64 rows, TP2 up to 32K packs (rows x hidden / 8).
         const bool split =
-            row_packs > 128 && (world_size >= 4 ? rows <= 64 : packs <= 32768);
+            !ragged && row_packs > 128 && (world_size >= 4 ? rows <= 64 : packs <= 32768);
         const int packs_per_thread = split ? 1 : row_block_packs(row_packs, rows);
         const int row_threads      = row_packs / packs_per_thread;
         // sender blocks of 256 packs, a multiple of 32 that divides the row, so
@@ -2528,23 +2557,34 @@ struct LamportArRms
         rank | (gemma_norm ? 0x100 : 0), hidden, senders, peers.ptrs[0], peers.ptrs[1],     \
         peers.ptrs[2], peers.ptrs[3], scale_out, bf16_out, eps, send_packs, peers.ptrs[4],  \
         peers.ptrs[5], peers.ptrs[6], peers.ptrs[7]
-#define LAUNCH_LAMPORT_RMS_PK(NG, PK, SPLIT)                                                \
-    lamport_ar_rmsnorm_gfx1250<T, OutT, NG, (kLamportRowMaxThreads / PK + 31) / 32 * 32, PK, \
-                               SPLIT, QUANT_KIND>                                           \
+#define LAUNCH_LAMPORT_RMS_PK(NG, PK, SPLIT, RAGGED)                        \
+    lamport_ar_rmsnorm_gfx1250<T,                                           \
+                               OutT,                                        \
+                               NG,                                          \
+                               (kLamportRowMaxThreads / PK + 31) / 32 * 32, \
+                               PK,                                          \
+                               SPLIT,                                       \
+                               QUANT_KIND,                                  \
+                               RAGGED>                                      \
         <<<senders + (int)rows, row_threads, 0, stream>>>(LAMPORT_RMS_ARGS)
-#define LAUNCH_LAMPORT_RMS(NG)                                                              \
-    if(split)                                                                               \
-        LAUNCH_LAMPORT_RMS_PK(NG, 1, true);                                                 \
-    else                                                                                    \
-        switch(packs_per_thread)                                                            \
-        {                                                                                   \
-        case 2: LAUNCH_LAMPORT_RMS_PK(NG, 2, false); break;                                 \
-        case 4: LAUNCH_LAMPORT_RMS_PK(NG, 4, false); break;                                 \
-        case 8: LAUNCH_LAMPORT_RMS_PK(NG, 8, false); break;                                 \
-        default: LAUNCH_LAMPORT_RMS_PK(NG, 1, false); break;                                \
-        }
+#define LAUNCH_LAMPORT_RMS_ROW(NG, RAGGED)                       \
+    switch(packs_per_thread)                                     \
+    {                                                            \
+    case 2: LAUNCH_LAMPORT_RMS_PK(NG, 2, false, RAGGED); break;  \
+    case 4: LAUNCH_LAMPORT_RMS_PK(NG, 4, false, RAGGED); break;  \
+    case 8: LAUNCH_LAMPORT_RMS_PK(NG, 8, false, RAGGED); break;  \
+    default: LAUNCH_LAMPORT_RMS_PK(NG, 1, false, RAGGED); break; \
+    }
+#define LAUNCH_LAMPORT_RMS(NG)                     \
+    if(split)                                      \
+        LAUNCH_LAMPORT_RMS_PK(NG, 1, true, false); \
+    else if(ragged)                                \
+        LAUNCH_LAMPORT_RMS_ROW(NG, true)           \
+    else                                           \
+        LAUNCH_LAMPORT_RMS_ROW(NG, false)
         DISPATCH_NGPUS_1250(world_size, LAUNCH_LAMPORT_RMS);
 #undef LAUNCH_LAMPORT_RMS
+#undef LAUNCH_LAMPORT_RMS_ROW
 #undef LAUNCH_LAMPORT_RMS_PK
 #undef LAMPORT_RMS_ARGS
     }
