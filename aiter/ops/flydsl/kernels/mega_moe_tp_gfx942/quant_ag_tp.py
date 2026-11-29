@@ -17,10 +17,10 @@ chunks (the last one 512 columns when ``H % 1024 == 512``), 16 columns per lane:
 16-byte store of FP8.
 
 Schedule (one workgroup): push loop over its quads: x and routing loads -> wave max of |x| -> quantize -> stores
-into the outputs and every peer's inbox (system scope, written through); then ``s_waitcnt vmcnt(0)``, workgroup
-barrier, ``F[w][rank] = epoch`` on every peer -> wait for ``F[w][s]`` of every peer s in the own flags -> copy loop
-over the same quads of every peer: inbox loads (system scope) of all peers' rows, then their stores into the outputs
--> ``epoch[w]`` stored back.
+into the own outputs (plain stores) and into every peer's inbox (system scope, written through); then ``s_waitcnt
+vmcnt(0)``, workgroup barrier, ``F[w][rank] = epoch & _EPOCH_BITS`` (the epoch's low 30 bits, rule 1) on every peer
+-> wait for ``F[w][s]`` of every peer s in the own flags -> copy loop over the same quads of every peer: inbox loads
+(system scope) of all peers' rows, then their (plain) stores into the outputs -> ``epoch[w]`` stored back.
 
 Naming: ``m`` = M_r, ``M = WORLD * m``; rank r's row i is global row ``g = r * m + i``. Inputs x BF16 [m, H], ids
 int32 [m, WIDTH], tw f32 [m, WIDTH] (contiguous); outputs (plain device memory) xq FP8 [M, H], xs f32 [M], ido int32

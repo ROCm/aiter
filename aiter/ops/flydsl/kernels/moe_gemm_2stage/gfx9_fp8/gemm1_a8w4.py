@@ -74,6 +74,7 @@ def compile_a8w4_gemm1(
     SWIGLU_LIMIT=0.0,
     XCD_CHUNK=0,
     CHUNKED=False,
+    XCD_TILE_MAJOR=False,
 ):
     """Build the A8W4 Gate/Up launcher.
 
@@ -86,6 +87,8 @@ def compile_a8w4_gemm1(
     ``XCD_CHUNK`` > 0: a 1-D grid whose workgroup ``L`` (dispatched to XCD ``L % XCDS``) takes the next
     (sorted block, N tile) of chunks of ``XCD_CHUNK`` consecutive blocks dealt to the XCDs in turn, so the N tiles
     of a block (same activation rows) and neighbouring blocks of an expert (same weights) share an L2.
+    ``XCD_TILE_MAJOR`` (with ``XCD_CHUNK``): a chunk's workgroups take its N tiles one after the other, each for all
+    of the chunk's blocks, so that the workgroups reading one weight tile run side by side (block-major otherwise).
     ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
     positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
     (``chunks_a8w4.chunk_bound``).
@@ -648,9 +651,18 @@ def compile_a8w4_gemm1(
         if const_expr(XCD_CHUNK > 0):
             wg = fx.Int32(gpu.block_idx.x)
             step = wg // a8w4.XCDS
-            work = ((step // CHUNK) * a8w4.XCDS + wg % a8w4.XCDS) * CHUNK + step % CHUNK
-            blk_n = work % NUM_N_BLOCKS
-            e_idx = work // NUM_N_BLOCKS
+            if const_expr(XCD_TILE_MAJOR):
+                in_chunk = step % CHUNK
+                blk_n = in_chunk // XCD_CHUNK
+                e_idx = (
+                    (step // CHUNK) * a8w4.XCDS + wg % a8w4.XCDS
+                ) * XCD_CHUNK + in_chunk % XCD_CHUNK
+            else:
+                work = (
+                    (step // CHUNK) * a8w4.XCDS + wg % a8w4.XCDS
+                ) * CHUNK + step % CHUNK
+                blk_n = work % NUM_N_BLOCKS
+                e_idx = work // NUM_N_BLOCKS
         else:
             blk_n = gpu.block_idx.x
             e_idx = gpu.block_idx.y

@@ -909,7 +909,8 @@ def pool():
 # =====================================================================================================================
 # Region 1: basic tests (-m basic): one case per path of this layer x shape -- the decode tier with the sum in the
 # Down decode kernel (per route, by slot pair on pre-quantized rows, the mixed routed + shared decode -- from two rows
-# on with the exchange deferred --, the shared expert folded into the slot-pair Down), the streaming tier with the
+# on with the exchange deferred --, the mixed Gate/Up with the slot-pair Down computing the shared expert's Down, the
+# shared expert folded into the slot-pair Down), the streaming tier with the
 # custom all-reduce, with sum_tp, with tp_reduce (copying after the atomic streaming Down) and with the sum streamed
 # out of the Down (down_tp), the prefill tier with down_tp (TP2 from CHUNK_SPEC's 8192 rows on in token chunks with
 # the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
@@ -933,14 +934,26 @@ BASIC = [
     ("tp2", 6),  # the same at TP2's decode tier limit (DECODE_TIER_MAX_M)
     ("ds_layer_tp4", 1),  # a8w4_down_decode_mixed_tp: routed + shared in two kernels
     ("ds_layer_tp4", 2),  # the same with the exchange of token pairs deferred (DEFER)
-    ("ds_layer_tp4", 4),  # a8w4_down_decode_pq_shared_tp: the shared expert folded in
-    ("ds_layer_tp4", 8),  # the same after H5120's Gate/Up deduplicated by expert
+    (
+        "ds_layer_tp4",
+        4,
+    ),  # pair: a8w4_gateup_decode_mixed > a8w4_row_quant_decode > a8w4_down_decode_pq_shared_tp
+    (
+        "ds_layer_tp4",
+        8,
+    ),  # fold: the same Down, the shared GEMMs on a side stream; Gate/Up deduplicated by expert
     # streaming tier: weights streamed once per expert block
     ("tp2", 256),  # the custom all-reduce after the atomic streaming Down
     ("ds_layer_tp4", 64),  # a8w4_route_sum_tp: the route sum and the sum in one kernel
     ("tp4", 256),  # a8w4_tp_reduce copying the atomic streaming Down's sums
-    ("tp4", 1024),  # a8w4_down_stream_bm32_tp > a8w4_tp_reduce: sum out of the Down
-    ("tp4", 2048),  # the same with block 64
+    (
+        "tp4",
+        1024,
+    ),  # a8w4_gateup_stream_bm32 > a8w4_row_quant_fp8 > a8w4_down_stream_bm32_tp > a8w4_tp_reduce
+    (
+        "tp4",
+        2048,
+    ),  # block 64: the intermediate quantized in a8w4_gateup_quant_stream_bm64
     ("ds_layer_tp4", 1280),  # a8w4_down_stream_bm32_tp, the shared expert folded in
     # prefill tier: sorted 64-row blocks, a8w4_down_prefill_bm64_tp > a8w4_tp_reduce
     ("tp2", 2048),  # sorting by the streaming prep
@@ -1236,7 +1249,8 @@ def test_set_weights(pool):
 # Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
 # prepare(), forward is captured once (static input / output buffers) and replayed on two other input groups, once
 # per exit: the sum in the Down decode kernel (TP2 6; DeepSeek-V4.1 TP4 1, the mixed decode, 2, the same with the
-# exchange deferred, and 4, the shared expert on its side stream), the custom all-reduce (TP4 64), sum_tp
+# exchange deferred, 4, the mixed Gate/Up with the slot-pair Down, and 8, the shared expert on its side stream), the
+# custom all-reduce (TP4 64), sum_tp
 # (DeepSeek-V4.1 TP4 64 with the side stream), the sum streamed out of the streaming Down (TP4 2048) and of the
 # prefill Down (TP2 4096, DeepSeek-V4.1 TP4 2048; TP2 8192 in token chunks with the one-shot SDMA sum, the queues
 # acquired by prepare()). The captured path is the one the rules give (_want).
@@ -1249,6 +1263,7 @@ GRAPH_CASES = [
     ("ds_layer_tp4", 1),
     ("ds_layer_tp4", 2),
     ("ds_layer_tp4", 4),
+    ("ds_layer_tp4", 8),
     ("ds_layer_tp4", 64),
     ("ds_layer_tp4", 2048),
 ]
@@ -2128,6 +2143,457 @@ def test_tp2_token_chunks(pool):
     for r in rows:
         assert len(r["got"][1]) > len(r["plain"][1]) == 2, f"not chunked: {r}"
         assert r["same"] and r["bits"] == 0, r
+
+
+# --- 2.15 the shared expert's decode modes ------------------------------------------------------------------------
+# Why: a decode batch with a shared expert takes one of three modes (moe_a8w4._moe_shared): the mixed decode (routed +
+# shared in two kernels), in a TP layer past its work limit the mixed Gate/Up, the intermediate quantized per row and
+# the slot-pair Down that computes the shared expert in one more wave (pair, up to DECODE_SHARED_PAIR_TP_MAX_M
+# tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). Pair and fold
+# launch the same Down kernel names, so the rules (_want), the basic tests and 2.12's boundaries do not tell them
+# apart, and the benchmark only times them. Here every M on both sides of a mode change (_shared_mode, from the op's
+# rules: DeepSeek-V4.1 TP4 3 / 4 and 7 / 8, its MTP layer 4 / 5 and 7 / 8) runs on Gaussian routing and on routing
+# with a padding token (-1 everywhere: output 0), a masked first route (its shared expert dropped too), a masked shared
+# column and masked middle routes, against the FP32 reference and the rules; its steps must be the mode's
+# (SHARED_MODE_STEPS: mixed and pair without the side stream, only pair with the row quantization, fold with it).
+SHARED_MODE_SHAPES = ("ds_layer_tp4", "mtp_layer_tp4")
+# mode -> (steps the path has, steps it has not)
+SHARED_MODE_STEPS = {
+    "mixed": ((MIX, "shared_mixed"), ("shared_fork", "a8w4_row_quant_decode")),
+    "pair": (
+        (MIX, "a8w4_row_quant_decode", "shared_mixed"),
+        ("shared_fork", "shared_fold_gemm_gateup", "shared_fold_gemm_down"),
+    ),
+    "fold": (
+        ("shared_fork", "shared_fold_gemm_gateup", "shared_fold_gemm_down"),
+        (MIX, "shared_mixed"),
+    ),
+}
+
+
+def _shared_mode(layer, M):
+    """The mode the op's rules (moe_a8w4._moe_shared) give an M-row decode batch of a layer with a shared expert:
+    "mixed", "pair", "fold" or "split"."""
+    from aiter.ops.flydsl import moe_a8w4 as op
+
+    w, topk, tiles = layer._weights, layer.cfg.topk, (None,) * 3
+    dmax = layer._decode_tier_max_m()
+    aligned = torch.empty(8, device=layer.device)
+    fold = op._shared_fold_tier(M, w, topk, aligned, tiles, dmax)
+    if op._mixed_decode(M, w, topk, tiles, fold, dmax):
+        return "mixed"
+    hooks = op._TPHooks(decode_down=layer._decode_fuses(M) or None, decode_max_m=dmax)
+    if op._mixed_pair_decode(M, w, topk, tiles, fold, hooks):
+        return "pair"
+    return "fold" if fold else "split"
+
+
+def _shared_mode_tokens(layer, dp=False):
+    """The batch sizes (dp: M_r, of world * M_r rows) on both sides of each change of _shared_mode on the decode
+    tier."""
+    per = layer.cfg.world_size if dp else 1
+    last = layer._decode_tier_max_m() // per
+    modes = [_shared_mode(layer, m * per) for m in range(1, last + 1)]
+    return sorted(
+        {m for i in range(1, last) if modes[i] != modes[i - 1] for m in (i, i + 1)}
+    )
+
+
+def _pad_routing(ids):
+    """A copy of ids with the last token padding, the first one's first route, the middle one's shared column (the
+    last) and the second one's middle routes masked (-1)."""
+    ids = ids.clone()
+    M = ids.shape[0]
+    ids[0, 0] = -1
+    ids[M // 2, -1] = -1
+    if M > 2:
+        ids[1, 2:4] = -1
+    ids[-1] = -1
+    return ids
+
+
+def _job_shared_modes(state, shape):
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    rows = []
+    for M in _shared_mode_tokens(layer):
+        x, tw, ids = state.inputs(shape, M, 2)
+        for padded in (False, True):
+            inputs = (x, tw, _pad_routing(ids) if padded else ids)
+            y = layer.forward(*inputs)
+            path = ">".join(layer.last_path)
+            rows.append(
+                dict(
+                    M=M,
+                    padded=padded,
+                    mode=_shared_mode(layer, M),
+                    path=path,
+                    want=_want(layer, M),
+                    got=_got(path),
+                    pad_zero=not padded or bool((y[-1] == 0).all()),
+                    **_verify(state, shape, raw, shared, inputs, y),
+                )
+            )
+    return rows
+
+
+def _assert_mode_steps(rows):
+    """Every row's path has its mode's steps (SHARED_MODE_STEPS) and its padding rows are 0."""
+    bad = []
+    for r in rows:
+        steps = set(r["path"].split(">"))
+        need, never = SHARED_MODE_STEPS[r["mode"]]
+        if not (set(need) <= steps and not steps & set(never) and r["pad_zero"]):
+            bad.append(r)
+    assert not bad, "steps off the mode:\n" + "\n".join(map(str, bad))
+
+
+@pytest.mark.parametrize("shape", SHARED_MODE_SHAPES)
+def test_shared_decode_modes(pool, shape):
+    rows = _member_rows(pool.run("shared_modes", shape=shape), shape)
+    assert {"mixed", "pair", "fold"} <= {r["mode"] for r in rows}, rows
+    _assert_verified(rows)
+    _assert_paths(rows, True)
+    _assert_mode_steps(rows)
+
+
+# --- 2.16 this layer's kernel options -----------------------------------------------------------------------------
+# Why: the TP layer gives the op kernel options through its hooks that change no kernel name: the streaming Down's
+# delta dwords issued two block pairs ahead (STREAM_DOWN_PIPE) and its slim LDS of 32-row shared blocks (SLIM;
+# DeepSeek-V4.1 K 576, Qwen TP2 K 320), the prefill Down_tp's column widths and prologue (DOWN_TUNE's CW / PG), the
+# folded shared expert's GEMM tiles (SHARED_GEMM), the prefill Gate/Up's tile-major XCD order (GATEUP_XCD) and Qwen
+# TP4's zero padding skipped (UNPAD_I: I 160 of 192). The basic tests and the benchmark check only the tolerance and
+# the kernel names, and none of these tables' first batches lies between two of their M on both sides. Here each M
+# runs twice on the same inputs, with the options (each launcher's option recorded: _option_probes) and with all of
+# them off (_options_off, the kernels without them): the options where the tables give them (OPTION_TOKENS) and on
+# both sides of each table's first batch (_option_edges), none off, the same bits off (the padded intermediate's
+# zeros add nothing to the decode Down; the atomic streaming Down of Qwen TP4 adds in a varying order: within the
+# tolerance there, Qwen TP2 non-atomic, STREAM_ATOMIC 0, for SLIM at K 320), both against the FP32 reference, no error
+# bits; I % 64 == 0 never skips padding; the single-GPU op (OPTION_SINGLE) takes none of them.
+OPTION_TOKENS = {
+    # M -> options besides the padding's: the op's streaming Down with sum_tp (bm16, bm32), the summed streaming Down
+    # (bm32) and the prefill Down_tp
+    "ds_layer_tp4": {
+        256: {"pipe"},
+        1024: {"pipe", "slim"},
+        1280: {"pipe", "slim"},
+        1600: {"cw", "pg"},
+    },
+    "tp2": {1024: {"slim"}},
+    # the decode tier, the streaming tier from bm16 (the op's atomic Down) to bm64; bm32 (640): the light Gate/Up and
+    # a8w4_row_quant_fp8 (STREAM_UNPAD_QUANT_MIN_BM)
+    "tp4": dict.fromkeys((*range(1, 11), 16, 512, 640, 1536), frozenset()),
+}
+OPTION_NO_ATOMIC = ("tp2",)
+OPTION_SINGLE = {"ds_layer_tp4": (1280, 16384), "tp4": (8, 256), "tp2": (1024,)}
+PAD_MARKS = ("unpad", "k_real")
+
+
+def _option_probes(marks):
+    """A context in which the launchers and helpers that take the hooks' options add to ``marks`` the ones a forward
+    takes: "pipe", "slim" (as compiled: shared 32-row blocks), "cw", "pg", f"sg{N}" (SHARED_GEMM's tile for a GEMM of
+    N columns), "xcd", f"unpad{I}" and f"k_real{I}"."""
+    import contextlib
+
+    from aiter.ops.flydsl import moe_a8w4 as op
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, down_tp
+
+    real = {
+        (op, "_stream_down_kernel"): op._stream_down_kernel,
+        (down_tp, "compile_down_stream_tp"): down_tp.compile_down_stream_tp,
+        (down_tp, "compile_down_tp"): down_tp.compile_down_tp,
+        (decode_tp, "compile_down_decode_tp"): decode_tp.compile_down_decode_tp,
+        (op, "_shared_gemm"): op._shared_gemm,
+        (op, "_gateup_kernel"): op._gateup_kernel,
+        (op, "_unpad_inter"): op._unpad_inter,
+    }
+
+    def note(pipe=False, slim=False, k_real=None):
+        marks.update(
+            [m for m, on in (("pipe", pipe), ("slim", slim)) if on]
+            + ([f"k_real{k_real}"] if k_real else [])
+        )
+
+    def stream_down(N, K, topk, block_m, *a):
+        pipe, slim, k_real = (*a[4:], False, False, None)[:3]
+        note(
+            pipe,
+            slim and block_m == 32 and op._stream_down_shared(N, K, block_m),
+            k_real,
+        )
+        return real[op, "_stream_down_kernel"](N, K, topk, block_m, *a)
+
+    def stream_down_tp(**kw):
+        note(kw.get("PIPE"), kw.get("SLIM"), kw.get("K_REAL"))
+        return real[down_tp, "compile_down_stream_tp"](**kw)
+
+    def down_prefill_tp(**kw):
+        marks.update(m for m, on in (("cw", kw["tp"].CW), ("pg", kw["tp"].PG)) if on)
+        return real[down_tp, "compile_down_tp"](**kw)
+
+    def down_decode_tp(**kw):
+        note(k_real=kw.get("K_REAL"))
+        return real[decode_tp, "compile_down_decode_tp"](**kw)
+
+    def shared_gemm(xq, wq, x_scale, w_scale, out, pick=None):
+        if pick is not None and pick(xq.shape[0], wq.shape[0], xq.shape[1]):
+            marks.add(f"sg{wq.shape[0]}")
+        return real[op, "_shared_gemm"](xq, wq, x_scale, w_scale, out, pick)
+
+    def gateup(*a, **kw):
+        if kw.get("xcd_tile_major"):
+            marks.add("xcd")
+        return real[op, "_gateup_kernel"](*a, **kw)
+
+    def unpad(weight, hooks):
+        inter = real[op, "_unpad_inter"](weight, hooks)
+        if inter is not None:
+            marks.add(f"unpad{inter}")
+        return inter
+
+    probes = (stream_down, stream_down_tp, down_prefill_tp, down_decode_tp)
+    probes += (shared_gemm, gateup, unpad)
+
+    @contextlib.contextmanager
+    def ctx():
+        try:
+            for (mod, name), probe in zip(real, probes):
+                setattr(mod, name, probe)
+            yield marks
+        finally:
+            for (mod, name), fn in real.items():
+                setattr(mod, name, fn)
+
+    return ctx()
+
+
+def _options_off():
+    """A context with the layer's options of _option_probes off: STREAM_DOWN_PIPE, STREAM_DOWN_SLIM, UNPAD_I,
+    DOWN_TUNE's CW and PG, DOWN_TUNE_DP, SHARED_GEMM and GATEUP_XCD."""
+    import contextlib
+
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    names = ("STREAM_DOWN_PIPE", "STREAM_DOWN_SLIM", "UNPAD_I", "DOWN_TUNE")
+    names += ("DOWN_TUNE_DP", "SHARED_GEMM", "GATEUP_XCD")
+    saved = {n: getattr(mod, n) for n in names}
+
+    def strip(fields):
+        return {k: v for k, v in fields.items() if k not in ("CW", "PG")}
+
+    def plain(spec):
+        if isinstance(spec, dict):
+            return strip(spec)
+        return tuple((up_to, strip(fields)) for up_to, fields in spec)
+
+    @contextlib.contextmanager
+    def ctx():
+        try:
+            mod.STREAM_DOWN_PIPE, mod.STREAM_DOWN_SLIM, mod.UNPAD_I = (
+                set(),
+                set(),
+                False,
+            )
+            mod.DOWN_TUNE = {k: plain(v) for k, v in saved["DOWN_TUNE"].items()}
+            mod.DOWN_TUNE_DP, mod.SHARED_GEMM, mod.GATEUP_XCD = {}, {}, {}
+            yield
+        finally:
+            for n, v in saved.items():
+                setattr(mod, n, v)
+
+    return ctx()
+
+
+def _ceil_div(a, b):
+    return -(-a // b)
+
+
+def _option_edges(layer, dp=False):
+    """(option, M without it, M with it; dp: M_r) at the first batch of each entry of SHARED_GEMM and GATEUP_XCD for
+    this layer's GEMMs and, dp, where DOWN_TUNE_DP's PG changes."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    w, cfg = layer._weights, layer.cfg
+    per = cfg.world_size if dp else 1
+    edges = []
+    for wq in (w.shared_w1, w.shared_w2) if layer._shared else ():
+        for m, _ in mod.SHARED_GEMM.get(tuple(wq.shape), ()):
+            first = _ceil_div(m, per)
+            edges.append((f"sg{wq.shape[0]}", first - 1, first))
+    # the routed Gate/Up's rows: M * topk routes
+    for routes, _ in mod.GATEUP_XCD.get((2 * w.inter_padded, w.hidden), ()):
+        first = _ceil_div(_ceil_div(routes, cfg.topk), per)
+        edges.append(("xcd", first - 1, first))
+    spec = mod.DOWN_TUNE_DP.get((cfg.world_size, w.hidden), ()) if dp else ()
+    for (up_to, a), (_, b) in itertools.pairwise(spec):
+        if bool(a.get("PG")) != bool(b.get("PG")):
+            last = up_to // per
+            edges.append(
+                ("pg", last, last + 1) if b.get("PG") else ("pg", last + 1, last)
+            )
+    return edges
+
+
+def _job_tp_options(state, shape):
+    from aiter.ops.flydsl import moe_a8w4 as op
+
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    group, w = state.tp[SHAPES[shape]["world"]][0], layer._weights
+    edges = _option_edges(layer)
+    tokens = set(OPTION_TOKENS[shape]) | {m for _, a, b in edges for m in (a, b)}
+    rows = [{"kind": "edges", "edges": edges}]
+    atomic = op.STREAM_ATOMIC
+    try:
+        if shape in OPTION_NO_ATOMIC:
+            op.STREAM_ATOMIC = 0
+        for M in sorted(tokens):
+            inputs = state.inputs(shape, M, 3)
+            on, off = set(), set()
+            layer._seen.clear()  # a first call's wait bound: either run may compile
+            with _option_probes(on):
+                y = layer.forward(*inputs).clone()
+            path = ">".join(layer.last_path)
+            want = _want(layer, M)
+            layer._seen.clear()
+            with _options_off(), _option_probes(off):
+                y_off = layer.forward(*inputs)
+            path_off = ">".join(layer.last_path)
+            ref = _group_reference(state, shape, raw, shared, inputs)
+            rows.append(
+                dict(
+                    kind="case",
+                    M=M,
+                    path=path,
+                    path_off=path_off,
+                    want=want,
+                    got=_got(path),
+                    on=sorted(on),
+                    off=sorted(off),
+                    same=torch.equal(y, y_off),
+                    ok_off=check(y_off, ref)["ok"],
+                    identical=_identical(y, group),
+                    inputs_identical=all(_identical(t, group) for t in inputs),
+                    **check(y, ref),
+                )
+            )
+        for M in OPTION_SINGLE.get(shape, ()):
+            x, tw, ids = state.inputs(shape, M, 3)
+            marks = set()
+            with _option_probes(marks):
+                op.flydsl_moe_a8w4_ptpc(
+                    x,
+                    w,
+                    tw.float().contiguous(),
+                    ids.int().contiguous(),
+                    output=torch.empty_like(x),
+                    swiglu_limit=layer._limit,
+                )
+            rows.append({"kind": "single", "M": M, "marks": sorted(marks)})
+        torch.cuda.synchronize(state.device)
+    finally:
+        op.STREAM_ATOMIC = atomic
+    padded = w.inter if w.inter < w.inter_padded else None
+    rows.append({"kind": "end", "bits": layer.poll_errors(), "padded": padded})
+    return rows
+
+
+def _assert_options(cases, tokens, edges, padded, same_tiers):
+    """The options of _job_tp_options' cases: those of ``tokens`` (the padding's aside) and of ``edges``, the
+    padding's (``padded``: the real I, else none), none off; the same bits off on ``same_tiers`` (None: every tier),
+    within the tolerance off."""
+    by_m = {(r["rank"], r["M"]): r for r in cases}
+    pads = {f"{p}{padded}" for p in PAD_MARKS} if padded else set()
+    bad = []
+    for r in cases:
+        on = set(r["on"])
+        rest = {m for m in on if not m.startswith(PAD_MARKS)}
+        same = r["same"] or (same_tiers is not None and r["got"][0] not in same_tiers)
+        if (
+            r["off"]
+            or not r["ok_off"]
+            or not same
+            or on - rest != pads
+            or (r["M"] in tokens and rest != tokens[r["M"]])
+        ):
+            bad.append(r)
+    for rank in sorted({r["rank"] for r in cases}):
+        for opt, without, with_ in edges:
+            a, b = by_m[rank, without], by_m[rank, with_]
+            if opt in a["on"] or opt not in b["on"]:
+                bad.append({"edge": (opt, without, with_), "rows": (a, b)})
+    assert not bad, "options off the tables:\n" + "\n".join(map(str, bad))
+
+
+@pytest.mark.parametrize("shape", list(OPTION_TOKENS))
+def test_tp_options(pool, shape):
+    rows = _member_rows(pool.run("tp_options", timeout=1800, shape=shape), shape)
+    cases = [r for r in rows if r["kind"] == "case"]
+    _assert_verified(cases)
+    _assert_paths(cases, SHAPES[shape]["shared"])
+    edges = next(r["edges"] for r in rows if r["kind"] == "edges")
+    end = [r for r in rows if r["kind"] == "end"]
+    padded = end[0]["padded"]
+    assert all(r["bits"] == 0 for r in end), end
+    assert (padded is not None) == (SHAPES[shape]["I"] % 64 != 0), end
+    # Qwen TP4's atomic streaming Down: within the tolerance only
+    tiers = ("decode",) if padded and shape not in OPTION_NO_ATOMIC else None
+    _assert_options(cases, OPTION_TOKENS[shape], edges, padded, tiers)
+    if shape == "ds_layer_tp4":
+        assert {e[0] for e in edges} == {"sg1152", "sg5120", "xcd"}, edges
+    if padded:
+        # blocks of 32: the light Gate/Up and the row quantization, the fused one with the padding
+        r = next(r for r in cases if r["M"] == 640)
+        assert gateup_tier(r["path"]) == ST32 and gateup_tier(r["path_off"]) == ST32Q, r
+        assert "a8w4_row_quant_fp8" in r["path"].split(">"), r
+    single = [r for r in rows if r["kind"] == "single"]
+    assert len(single) == SHAPES[shape]["world"] * len(OPTION_SINGLE[shape]), single
+    assert not any(r["marks"] for r in single), single
+
+
+# --- 2.17 the column widths' checks (CPU only) ----------------------------------------------------------------------
+# Why: only valid column widths (DOWN_TUNE's CW) reach the kernels the other tests run. down_tp.DownTP rejects widths
+# that do not tile H in NSPLIT blocks of 512 columns or that come with the one-shot Down (OS) or the copying owners
+# (COPY), the gather of the one-shot Downs (TP2's token chunks) and the streaming Down_tp reject any widths.
+def test_column_width_checks():
+    import dataclasses
+
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
+
+    spec = down_tp.DownTP(
+        WORLD=4, H=5120, TOPK=7, TT=4, NSPLIT=5, NX=32, NY=16, CW=(3, 3, 2, 1, 1)
+    )
+    assert spec.CW == (3, 3, 2, 1, 1)
+    for bad in (
+        {"CW": (3, 3, 2, 2)},
+        {"CW": (3, 3, 2, 1, 2)},
+        {"CW": (4, 3, 2, 1, 0)},
+        {"OS": 1},
+        {"COPY": 1},
+    ):
+        with pytest.raises(AssertionError):
+            dataclasses.replace(spec, **bad)
+    with pytest.raises(AssertionError):
+        down_tp.compile_tp_gather(
+            WORLD=2, H=2560, TT=8, NSPLIT=5, OS=1, CW=(1, 1, 1, 1, 1)
+        )
+    with pytest.raises(AssertionError):
+        down_tp.compile_down_stream_tp(
+            N=5120,
+            K=576,
+            TOPK=6,
+            BLOCK_M=32,
+            E=384,
+            ATOMIC=False,
+            R=8,
+            SHARE=True,
+            PREFETCH=2,
+            LDS_ACTS=False,
+            W_AUX=0,
+            tp=spec,
+        )
 
 
 # =====================================================================================================================
@@ -3055,6 +3521,117 @@ def test_dp_entry_bitwise(pool):
         if not (r["q"] and r["s"] and r["ids"] and r["tw"] and r["bits"] == 0)
     ]
     assert not bad, "entry rows off the op's quantization:\n" + "\n".join(map(str, bad))
+
+
+# --- D.14 the shared expert's decode modes ------------------------------------------------------------------------
+# Why: as 2.15 for the ag_rs mode (world * M_r rows: M_r 1 pair, 2 fold; D.10's boundaries and D.3's padding, M_r 2,
+# do not tell pair from fold). Each M_r on both sides of a mode change runs twice (the same bits) on Gaussian routing
+# and on routing with rank 1's last row padding, rank 0's first route, rank 2's shared column and rank 3's middle
+# routes masked, against the FP32 reference and the rules, with the mode's steps.
+def _dp_pad_routing(ids, m):
+    """A copy of a whole batch's ids masked as above, and the padding rows' mask."""
+    ids = ids.clone()
+    pad = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
+    pad[2 * m - 1] = True
+    ids[0, 0] = -1
+    ids[2 * m, -1] = -1
+    ids[3 * m, 2:4] = -1
+    ids[pad] = -1
+    return ids, pad
+
+
+def _job_dp_shared_modes(state):
+    layer, raw, shared = state.get(DP_SHAPE)
+    world, rows = SHAPES[DP_SHAPE]["world"], []
+    for m in _shared_mode_tokens(layer, dp=True):
+        x, tw, ids = _dp_full(state, m, 2)
+        for padded in (False, True):
+            ids_m, pad = _dp_pad_routing(ids, m) if padded else (ids, None)
+            full = (x, tw, ids_m)
+            y = layer.forward(*_dp_mine(state, full)).clone()
+            path = ">".join(layer.last_path)
+            again = layer.forward(*_dp_mine(state, full))
+            mine = _dp_mine(state, (pad,))[0] if padded else None
+            rows.append(
+                dict(
+                    M=m,
+                    padded=padded,
+                    mode=_shared_mode(layer, world * m),
+                    path=path,
+                    want=_want(layer, world * m, dp=True),
+                    got=_got(path),
+                    repeatable=torch.equal(y, again),
+                    pad_zero=not padded or bool((y[mine] == 0).all()),
+                    **_dp_verify(state, raw, shared, full, y),
+                )
+            )
+    return rows
+
+
+def test_dp_shared_decode_modes(pool):
+    rows = _rank_rows(pool.run("dp_shared_modes"))
+    assert {"pair", "fold"} <= {r["mode"] for r in rows}, rows
+    _assert_dp_verified(rows)
+    _assert_dp_paths(rows)
+    _assert_mode_steps(rows)
+
+
+# --- D.15 the layer's kernel options -------------------------------------------------------------------------------
+# Why: as 2.16 for the ag_rs mode, whose prefill Down_tp takes its column widths and prologue from DOWN_TUNE_DP by
+# batch (PG up to M_r 2048) and whose tables' first batches fall at other M_r (world * M_r rows): the options where
+# the tables give them (DP_OPTION_TOKENS) and on both sides of each first batch and of DOWN_TUNE_DP's PG limit, none
+# off, the same bits off, both against the FP32 reference, no error bits.
+DP_OPTION_TOKENS = {64: {"pipe"}, 256: {"pipe", "slim"}, 400: {"cw", "pg"}}
+
+
+def _job_dp_tp_options(state):
+    layer, raw, shared = state.get(DP_SHAPE)
+    world = SHAPES[DP_SHAPE]["world"]
+    group = state.tp[world][0]
+    edges = _option_edges(layer, dp=True)
+    tokens = set(DP_OPTION_TOKENS) | {m for _, a, b in edges for m in (a, b)}
+    rows = [{"kind": "edges", "edges": edges}]
+    for m in sorted(tokens):
+        full = _dp_full(state, m, 3)
+        on, off = set(), set()
+        layer._seen.clear()  # a first call's wait bound: either run may compile
+        with _option_probes(on):
+            y = layer.forward(*_dp_mine(state, full)).clone()
+        path = ">".join(layer.last_path)
+        want = _want(layer, world * m, dp=True)
+        layer._seen.clear()
+        with _options_off(), _option_probes(off):
+            y_off = layer.forward(*_dp_mine(state, full))
+        ref = _dp_reference(state, raw, shared, full)
+        rows.append(
+            dict(
+                kind="case",
+                M=m,
+                path=path,
+                want=want,
+                got=_got(path),
+                on=sorted(on),
+                off=sorted(off),
+                same=torch.equal(y, y_off),
+                ok_off=check(y_off, ref)["ok"],
+                inputs_identical=all(_identical(t, group) for t in full),
+                **check(y, ref),
+            )
+        )
+    rows.append({"kind": "end", "bits": layer.poll_errors()})
+    return rows
+
+
+def test_dp_tp_options(pool):
+    rows = _rank_rows(pool.run("dp_tp_options", timeout=1800))
+    cases = [r for r in rows if r["kind"] == "case"]
+    _assert_dp_verified(cases)
+    _assert_dp_paths(cases)
+    edges = next(r["edges"] for r in rows if r["kind"] == "edges")
+    assert {e[0] for e in edges} == {"sg1152", "sg5120", "xcd", "pg"}, edges
+    _assert_options(cases, DP_OPTION_TOKENS, edges, None, None)
+    end = [r for r in rows if r["kind"] == "end"]
+    assert len(end) == POOL_WORLD and all(r["bits"] == 0 for r in end), end
 
 
 # =====================================================================================================================

@@ -18,8 +18,9 @@ block's activations again): few sorted blocks then still fill the machine in sev
 ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``): the streamed Down of ``MegaMoeTPGfx942`` -- a 1-D grid that
 computes the ``NSPLIT`` column blocks one after the other (part-major) and runs the cross-rank sum of the finished
 blocks in workgroups of the same launch inserted between the compute workgroups (``DownTP.segments``, ``down_tp``
-docstring); route and ``loc`` stores take its cache policy, and its ``PRO`` / ``SB`` / ``LAS`` reorder the loads,
-stores and compute of a workgroup's block loop (the same results; ``DownTP`` docstring). Without ``TP`` the kernel
+docstring); route and ``loc`` stores take its cache policy, and its ``PRO`` / ``SB`` / ``LAS`` / ``PG`` reorder the
+loads, stores and compute of a workgroup's block loop (the same results; ``DownTP`` docstring); with ``CW`` the
+column blocks have widths of their own (the block loop's bound is then a run-time value). Without ``TP`` the kernel
 is exactly the one above (the TP arguments are compile-time ``None``).
 """
 
@@ -114,6 +115,8 @@ def compile_a8w4_gemm2(
     EARLY = TP is not None and TP.PRO
     SB = TP is not None and TP.SB
     LAS = TP is not None and TP.LAS
+    PG = TP is not None and TP.PG
+    assert not (EARLY and PG), TP
     # The TP arguments: kernel arguments with TP, else compile-time None (not in the kernel's signature).
     TPPtr = fx.Pointer if TP is not None else fx.Constexpr[int]
     TPInt = fx.Int32 if TP is not None else fx.Constexpr[int]
@@ -273,12 +276,57 @@ def compile_a8w4_gemm2(
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
-            if const_expr(not EARLY):
+            def gather_issue(part, k0):
+                """``gather_A``'s loads into registers (``PG``): [(LDS atom, registers)] for ``gather_store``."""
+                cp_ldsA0 = flatten_A(part)
+                cp_rows = flatten_A(
+                    fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
+                )
+                cp_cols = flatten_A(
+                    fxh.make_1d_coord_tensor(part, 1, fx.make_int_tuple(k0))
+                )
+                staged = []
+                for dst, row, col in fxh.all_copy_atoms(
+                    cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
+                ):
+                    sorted_id = row[0].bitcast(fx.Uint32)
+                    atom_A = fxh.atom_tensor(
+                        arg_p_input,
+                        (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
+                        128,
+                    )
+                    regs = fx.make_fragment_like(dst)
+                    fx.copy(cp_atom, atom_A, regs)
+                    staged.append((dst, regs))
+                return staged
+
+            def gather_store(staged):
+                """The LDS stores of ``gather_issue``'s loads, then a barrier."""
+                lds_atom = flyobj.get_universal_copy_atom(fp8, 128)
+                for dst, regs in staged:
+                    fx.copy(lds_atom, regs, dst)
+                fx.gpu.barrier()
+
+            if const_expr(PG):
+                # The sorted id of row BM/2 (the half-block branch below) and both gather passes load at once.
+                half_sid = arg_p_sorted_ids[BM // 2] if BM % 64 == 0 else None
+                staged_A = [gather_issue(ldsA0, 0)] + [
+                    gather_issue(lds_A(A_COLS[p]), A_K0[p])
+                    for p in range(1, len(A_COLS))
+                ]
+                gather_store(staged_A[0])
+            elif const_expr(not EARLY):
                 gather_A(ldsA0, 0)
 
-            nBN = N // BLOCK_N // NSPLIT
-            # First 64-row block of this workgroup's part of the hidden dimension.
-            n0 = _part(part) * nBN if NSPLIT > 1 else 0
+            if const_expr(TP is not None and TP.CW):
+                # Column blocks of TP.CW widths (512 columns: 8 blocks of 64 rows); the block loop runs to a
+                # run-time bound.
+                nBN = TP._width_of(part) * (512 // BLOCK_N)
+                n0 = TP._col0(part) // BLOCK_N
+            else:
+                nBN = N // BLOCK_N // NSPLIT
+                # First 64-row block of this workgroup's part of the hidden dimension.
+                n0 = _part(part) * nBN if NSPLIT > 1 else 0
             # The second mode (tokens, the MMA's N) broadcasts the per-channel scale with stride 0 and spans
             # one whole N tile (16): FlyDSL >= 0.5.1 rejects a fragment view whose extent is not a multiple
             # of the tile.
@@ -391,7 +439,10 @@ def compile_a8w4_gemm2(
                     for p in range_constexpr(1, len(A_COLS)):
                         fx.gpu.barrier()  # Every wave has read the previous part before it is overwritten.
                         part = lds_A(A_COLS[p])
-                        gather_A(part, A_K0[p])
+                        if const_expr(PG):
+                            gather_store(staged_A[p])
+                        else:
+                            gather_A(part, A_K0[p])
                         frag_act.append(
                             ops.load_tiled_mma_fragB(
                                 mm,
@@ -435,13 +486,23 @@ def compile_a8w4_gemm2(
                         frag_pt.store(frag_pt.load() * frag_sw.load())
                     return frag_row_scale
 
-                if const_expr(EARLY):
+                if const_expr(PG):
+                    # The row scales and the first two weight blocks load before the activation fragments are
+                    # read from LDS (inside the branch: nothing live across it but the second gather pass).
+                    pg_w = weight_state(ops, mm)
+                    frag_row_scale = load_row_scales()
+                    pg_w[3](0, 0)
+                    pg_w[3](1, 1)
+                    frag_act = load_act()
+                elif const_expr(EARLY):
                     # The row scales' loads go out before the activation fragments are read from LDS.
                     frag_row_scale = load_row_scales()
                     frag_act = load_act()
                 else:
                     frag_act = load_act()
                     frag_row_scale = load_row_scales()
+                if const_expr(TP is not None and TP.TRACE == 2):
+                    TP.trace(p_ctr, task_pad, 16)
 
                 # Decoded FP8 weight operand of one 64-row block: (8, 1, 2, KB).
                 w_fake = fx.make_view(
@@ -450,7 +511,7 @@ def compile_a8w4_gemm2(
                 )
                 frag_w = mm.make_fragment_A(w_fake)
                 w_regs, d_regs, frag_pc_scales, load_block = (
-                    early_w if EARLY else weight_state(ops, mm)
+                    early_w if EARLY else (pg_w if PG else weight_state(ops, mm))
                 )
 
                 def gemm_compute(slot, fragC):
@@ -504,10 +565,10 @@ def compile_a8w4_gemm2(
                         cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n0 + n]
                     )
 
-                if const_expr(not EARLY):
+                if const_expr(not (EARLY or PG)):
                     load_block(0, 0)
                 gemm_compute(0, fragC[0])
-                if const_expr(not EARLY):
+                if const_expr(not (EARLY or PG)):
                     load_block(1, 1)
                 postprocess_store2lds(fragC[0], 0)
                 fx.gpu.barrier()
@@ -542,13 +603,17 @@ def compile_a8w4_gemm2(
                 postprocess_store2lds(fragC[1], 1)
                 fx.gpu.barrier()
                 postprocess_store2vmem(nBN - 1, 1)
+                if const_expr(TP is not None and TP.TRACE == 2):
+                    TP.trace(p_ctr, task_pad, 20)
 
             if const_expr(BM % 64 == 0):
                 # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice. Raw
                 # readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the
                 # shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
                 half_id = fx.Int32(
-                    rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 2])
+                    rocdl.readfirstlane(
+                        T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
+                    )
                 )
                 if (half_id & 0xFFFFFF) >= M:
                     body(BM // 2, fxh.FlyObjCache())

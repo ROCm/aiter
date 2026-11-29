@@ -402,11 +402,18 @@ def compile_down_decode_tp(
     SHARED=False,
     ID_COLS=None,
     DEST="ar",
+    MIXED=None,
+    K_REAL=None,
 ):
     """Launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
     stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode`` (``PAIRED``:
     ``compile_a8w4_down_decode_pq`` with ``SHARED`` / ``ID_COLS``) with ``N``, ``K``, ``TOPK``, ``WAVES``, then the
     exchange state of ``WORLD`` (2 or 4) ranks for batches of up to ``MAX_M`` rows; ``DEST`` the destination rule.
+    ``MIXED`` = ``(E, KP)`` (``PAIRED``, not ``SHARED``): the slot-pair Down with the mixed decode's shared expert in
+    its last column and wave (``decode_a8w4.down_decode_pq_partials``; ``TOPK`` / ``WAVES`` count them, the routing
+    has ``TOPK`` columns), launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, shared_w,
+    shared_scale, out, M, tab, parity, err, rank, limit, stream)``. ``K_REAL`` (zero-padded ``K``): the partials' tail
+    step over the last 64-K block's real first half (``decode_a8w4.down_decode_partials``).
     """
     assert WORLD in (2, 4), WORLD  # lanes 16 s + c of one wave cover the ranks
     assert DEST in DESTS, DEST
@@ -414,14 +421,25 @@ def compile_down_decode_tp(
         N % (16 if PAIRED else 32) == 0 and K % 64 == 0
     ), f"unsupported Down decode shape N={N} K={K}"
     assert PAIRED or not SHARED
+    assert MIXED is None or (PAIRED and not SHARED)
+    mixed = MIXED is not None
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
     if PAIRED:
-        assert K // 16 <= 64 * WAVES
+        if mixed:
+            assert ID_COLS in (None, TOPK) and dec.down_decode_pq_mixed_fits(
+                K, TOPK, WAVES
+            ), f"unsupported mixed slot-pair Down shape K={K} TOPK={TOPK} WAVES={WAVES}"
+        else:
+            assert K // 16 <= 64 * WAVES
         ID_COLS = TOPK if ID_COLS is None else ID_COLS
-        PREFETCH = dec.down_decode_pq_prefetch(K, TOPK, WAVES)
-        Storage = dec.down_decode_pq_storage(K, TOPK, WAVES)
-        base = "a8w4_down_decode_pq" + ("_shared" if SHARED else "")
+        PREFETCH = dec.down_decode_pq_prefetch(K, TOPK - mixed, WAVES - mixed)
+        Storage = dec.down_decode_pq_storage(K, TOPK, WAVES, mixed)
+        base = (
+            "a8w4_down_decode_pq"
+            + ("_shared" if SHARED else "")
+            + ("_mixed" if mixed else "")
+        )
         grid_x = NB
     else:
         Storage = dec.down_decode_storage(K, TOPK, WAVES)
@@ -439,6 +457,7 @@ def compile_down_decode_tp(
         p_out,
         M,
         state,
+        shared=(),
     ):
         if PAIRED:
             tid, j, token, part_base, shared_value = dec.down_decode_pq_partials(
@@ -458,14 +477,20 @@ def compile_down_decode_tp(
                 p_w_delta,
                 p_w_scale,
                 p_out,
+                *((MIXED, *shared) if mixed else ()),
+                **({} if K_REAL is None else {"K_REAL": K_REAL}),
             )
             gpu.barrier()
+            if mixed:
+                total = lambda: dec.down_decode_pq_mixed_sum(WAVES, part_base, tid % 16)
+            else:
+                total = lambda: dec.down_decode_pq_sum(
+                    WAVES, part_base, tid % 16, shared_value
+                )
             _when(
                 tid < 64,
                 lambda: _exchange(
-                    lambda: dec.down_decode_pq_sum(
-                        WAVES, part_base, tid % 16, shared_value
-                    ),
+                    total,
                     tid,
                     j,
                     token,
@@ -488,6 +513,7 @@ def compile_down_decode_tp(
                 p_weight,
                 p_w_delta,
                 p_w_scale,
+                K_REAL,
             )
             gpu.barrier()
             _exchange_pair(
@@ -501,6 +527,9 @@ def compile_down_decode_tp(
                 *state,
                 *tail,
             )
+
+    # The shared expert's weight pointers: kernel arguments with MIXED only (none otherwise, the arguments unchanged).
+    SP = fx.Pointer if mixed else fx.Constexpr
 
     @flyc.kernel(name=kernel_name(base, DEST))
     def a8w4_down_decode_tp(
@@ -518,6 +547,8 @@ def compile_down_decode_tp(
         p_err: fx.Pointer,
         rank: fx.Int32,
         limit: fx.Int32,
+        p_shared: SP = None,
+        p_shared_scale: SP = None,
     ):
         body(
             p_mid,
@@ -530,7 +561,52 @@ def compile_down_decode_tp(
             p_out,
             M,
             (p_tab, p_parity, p_err, rank, limit),
+            (p_shared, p_shared_scale),
         )
+
+    if mixed:
+
+        @flyc.jit
+        def launch_mixed(
+            p_mid: fx.Pointer,
+            p_mid_scale: fx.Pointer,
+            p_ids: fx.Pointer,
+            p_topk_weight: fx.Pointer,
+            p_weight: fx.Pointer,
+            p_w_delta: fx.Pointer,
+            p_w_scale: fx.Pointer,
+            p_shared: fx.Pointer,
+            p_shared_scale: fx.Pointer,
+            p_out: fx.Pointer,
+            M: fx.Int32,
+            p_tab: fx.Pointer,
+            p_parity: fx.Pointer,
+            p_err: fx.Pointer,
+            rank: fx.Int32,
+            limit: fx.Int32,
+            stream: fx.Stream,
+        ):
+            CompilationContext.get_current()
+            a8w4_down_decode_tp(
+                p_mid,
+                p_mid_scale,
+                p_ids,
+                p_topk_weight,
+                p_weight,
+                p_w_delta,
+                p_w_scale,
+                p_out,
+                M,
+                p_tab,
+                p_parity,
+                p_err,
+                rank,
+                limit,
+                p_shared,
+                p_shared_scale,
+            ).launch(grid=(grid_x, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
+
+        return launch_mixed
 
     @flyc.jit
     def launch(
