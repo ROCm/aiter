@@ -35,6 +35,11 @@ _batched_gemm_bf16_repr = make_kernel_repr(
     {
         "EVEN_K": lambda args: (args["K"] % args["SPLITK_BLOCK_SIZE"] == 0)
         and (args["SPLITK_BLOCK_SIZE"] % args["BLOCK_SIZE_K"] == 0),
+        # Only the TILE_MAJOR path reads EVEN_MN. Keep it False otherwise, so
+        # that a config without TILE_MAJOR compiles one variant for each shape.
+        "EVEN_MN": lambda args: args["TILE_MAJOR"]
+        and args["M"] % args["BLOCK_SIZE_M"] == 0
+        and args["N"] % args["BLOCK_SIZE_N"] == 0,
     }
 )
 @triton.jit(repr=_batched_gemm_bf16_repr)
@@ -117,13 +122,13 @@ def _batched_gemm_bf16_kernel(
 
     # -----------------------------------------------------------
     # Get batch program id
+    # Map program ids `pid` to the block of C it should compute.
+    # This is done in a grouped ordering to promote L2 data reuse.
     if TILE_MAJOR:
         batch_id = tl.program_id(axis=1)
         pid_unified = tl.program_id(axis=0)
     else:
         batch_id = tl.program_id(axis=0)
-        # Map program ids `pid` to the block of C it should compute.
-        # This is done in a grouped ordering to promote L2 data reuse.
         pid_unified = tl.program_id(axis=1)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -167,12 +172,11 @@ def _batched_gemm_bf16_kernel(
     split_k_start = pid_k * SPLITK_BLOCK_SIZE
     if split_k_start < K:
         # Create pointers for first block of A and B input matrices
-        # Cast M/N offsets to int64 to avoid int32 overflow in offs*stride
-        # products (offs_am*stride_am, offs_cm*stride_cm). Large per-batch
-        # matrices (M*K or M*N > 2^31) overflow otherwise.
         offs_k = tl.arange(0, BLOCK_SIZE_K)
         offs_k_split = split_k_start + offs_k
         if TILE_MAJOR:
+            # int32 M/N offsets: the wrapper sets TILE_MAJOR only when the
+            # largest offset inside one batch fits in int32.
             offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
             offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
             a_ptrs = a_ptr + (
@@ -182,6 +186,9 @@ def _batched_gemm_bf16_kernel(
                 offs_k_split[:, None] * stride_bk + offs_bn[None, :] * stride_bn
             )
         else:
+            # Cast M/N offsets to int64 to avoid int32 overflow in offs*stride
+            # products (offs_am*stride_am, offs_cm*stride_cm). Large per-batch
+            # matrices (M*K or M*N > 2^31) overflow otherwise.
             offs_am = tl.cast(
                 (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M, tl.int64
             )

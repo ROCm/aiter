@@ -299,16 +299,16 @@ def batched_gemm_bf16(
         else:
             y_pp = None
 
-        # On gfx1151, put the tiles of one batch next to each other in the grid.
-        # The (B, tiles) order scatters the stores of neighbouring programs over
-        # all batches, which is slow when the GEMM is store-bound (small K).
+        # TILE_MAJOR (from the config) puts the tiles of one batch next to each
+        # other in the grid. The (B, tiles) order scatters the stores of
+        # neighbouring programs over all batches, which is slow when the GEMM is
+        # store-bound (small K). The TILE_MAJOR path uses int32 offsets inside a
+        # batch, so it runs only when they fit.
         out = YQ if num_ksplit == 1 else y_pp
-        tile_major = get_arch() == "gfx1151" and _fits_int32_per_batch(XQ, WQ, out)
-        # Only the TILE_MAJOR path reads EVEN_MN. Keep it False otherwise. Other
-        # architectures then compile only one variant for each M and N shape.
-        even_mn = tile_major and (
-            M % config["BLOCK_SIZE_M"] == 0 and N % config["BLOCK_SIZE_N"] == 0
+        tile_major = config.get("TILE_MAJOR", False) and _fits_int32_per_batch(
+            XQ, WQ, out
         )
+        config = {**config, "TILE_MAJOR": tile_major}
         if tile_major:
             grid = lambda META: (
                 META["NUM_KSPLIT"]
@@ -344,8 +344,6 @@ def batched_gemm_bf16(
             0 if num_ksplit == 1 else y_pp.stride(0),
             bias.stride(0) if has_bias else 0,
             has_bias,
-            TILE_MAJOR=tile_major,
-            EVEN_MN=even_mn,
             **config,
         )
 
