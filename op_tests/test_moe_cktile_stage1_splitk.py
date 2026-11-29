@@ -7,6 +7,9 @@ bf16 activations with MXFP4 weights run stage 1 on the CK-Tile split-k kernel
 masking, so a split of model_dim that is not a multiple of 256 (model_dim=256,
 768, 1280, ...) used to return silently wrong results or fault.
 
+The same path must trim only up's intermediate_pad tail rows of the standard
+[gate | up] w1; trimming 2 * intermediate_pad used to drop real up channels.
+
 Run this file directly for the numerical/performance sweep and Markdown table;
 use pytest for the numerical, selector and expected-error regression checks.
 """
@@ -100,22 +103,41 @@ def _quant(w):
     return shuffle_weight(q, (16, 16)), scale, deq.double()
 
 
-def _make(model_dim, E, topk, token, hidden_pad=0, bias=False):
+def _make(
+    model_dim,
+    E,
+    topk,
+    token,
+    hidden_pad=0,
+    bias=False,
+    inter_dim=INTER_DIM,
+    intermediate_pad=0,
+    w2_channels=None,
+):
     torch.manual_seed(0)
     x = torch.randn(token, model_dim, device="cuda", dtype=torch.bfloat16)
-    w1 = torch.randn(E, 2 * INTER_DIM, model_dim, device="cuda", dtype=torch.bfloat16)
-    w2 = torch.randn(E, model_dim, INTER_DIM, device="cuda", dtype=torch.bfloat16)
+    w1 = torch.randn(E, 2 * inter_dim, model_dim, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.randn(E, model_dim, inter_dim, device="cuda", dtype=torch.bfloat16)
     real_dim = model_dim - hidden_pad
     x[:, real_dim:] = 0
     w1[:, :, real_dim:] = 0
     w2[:, real_dim:] = 0
+    # Standard [gate | up] w1: each half ends with intermediate_pad zero rows.
+    real_inter = inter_dim - intermediate_pad
+    w1.view(E, 2, inter_dim, model_dim)[:, :, real_inter:] = 0
+    w2[:, :, real_inter:] = 0
+    if w2_channels is not None:
+        # Probe: only intermediate channels [lo, hi) reach the output.
+        lo, hi = w2_channels
+        w2[:, :, :lo] = 0
+        w2[:, :, hi:] = 0
     score = torch.randn(token, E, device="cuda", dtype=torch.bfloat16)
     topk_weight, topk_ids = fused_topk(x, score, topk, True)
     w1q, w1_scale, w1_ref = _quant(w1 / model_dim**0.5)
-    w2q, w2_scale, w2_ref = _quant(w2 / INTER_DIM**0.5)
+    w2q, w2_scale, w2_ref = _quant(w2 / inter_dim**0.5)
     b1 = b2 = None
     if bias:
-        b1 = torch.randn(E, 2 * INTER_DIM, device="cuda").clamp(-1.0, 1.0)
+        b1 = torch.randn(E, 2 * inter_dim, device="cuda").clamp(-1.0, 1.0)
         b2 = torch.randn(E, model_dim, device="cuda").clamp(-1.0, 1.0)
         b2[:, real_dim:] = 0
     return (
@@ -129,6 +151,7 @@ def _make(model_dim, E, topk, token, hidden_pad=0, bias=False):
 
 
 def run_torch(x, topk_weight, topk_ids, w1_ref, w2_ref, activation, b1=None, b2=None):
+    inter_dim = w2_ref.shape[-1]
     out = torch.zeros(x.shape, device=x.device, dtype=torch.float64)
     for m in range(x.shape[0]):
         for k in range(topk_ids.shape[1]):
@@ -137,13 +160,13 @@ def run_torch(x, topk_weight, topk_ids, w1_ref, w2_ref, activation, b1=None, b2=
             if b1 is not None:
                 h = h + b1[e].double()
             if activation == ActivationType.Swiglu:
-                gate, up = h.split(INTER_DIM)
+                gate, up = h.split(inter_dim)
                 gate, up = gate.clamp(max=7.0), up.clamp(-7.0, 7.0)
                 a2 = gate * torch.sigmoid(1.702 * gate) * (up + 1)
             else:
                 # fp4 A/W Silu post-activation reads gate/up interleaved in
                 # 16-row blocks (post_activation_layout="auto").
-                gate, up = h.view(INTER_DIM // 16, 2, 16).unbind(1)
+                gate, up = h.view(inter_dim // 16, 2, 16).unbind(1)
                 a2 = torch.nn.functional.silu(gate.flatten()) * up.flatten()
             y = w2_ref[e] @ a2.to(torch.bfloat16).double()
             if b2 is not None:
@@ -154,10 +177,28 @@ def run_torch(x, topk_weight, topk_ids, w1_ref, w2_ref, activation, b1=None, b2=
 
 @benchmark()
 def benchmark_fused_moe(
-    model_dim, E, topk, token, activation, hidden_pad=0, bias=False, split_k=0
+    model_dim,
+    E,
+    topk,
+    token,
+    activation,
+    hidden_pad=0,
+    bias=False,
+    split_k=0,
+    inter_dim=INTER_DIM,
+    intermediate_pad=0,
+    w2_channels=None,
 ):
     x, topk_weight, topk_ids, w1, w2, (b1, b2) = _make(
-        model_dim, E, topk, token, hidden_pad, bias
+        model_dim,
+        E,
+        topk,
+        token,
+        hidden_pad,
+        bias,
+        inter_dim,
+        intermediate_pad,
+        w2_channels,
     )
     candidates = {
         "cktile": partial(
@@ -172,11 +213,13 @@ def benchmark_fused_moe(
             w1_scale=w1[1],
             w2_scale=w2[1],
             hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
             bias1=b1,
             bias2=b2,
         )
     }
     launched = []
+    trims = []
     gemm1 = aiter.moe_cktile2stages_gemm1
     sig = inspect.signature(gemm1)
 
@@ -184,6 +227,7 @@ def benchmark_fused_moe(
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         launched.append(bound.arguments["split_k"])
+        trims.append(bound.arguments["n_padded_zeros"])
         return gemm1(*args, **kwargs)
 
     fused_moe_module.get_ksplit.cache_clear()
@@ -194,13 +238,13 @@ def benchmark_fused_moe(
             patch.setenv("AITER_FLYDSL_FORCE", "0")
             patch.setenv("AITER_KSPLIT", str(split_k))
             requested = max(
-                fused_moe_module.get_ksplit(token, topk, E, INTER_DIM, model_dim), 2
+                fused_moe_module.get_ksplit(token, topk, E, inter_dim, model_dim), 2
             )
             want = _cktile_gemm1_k_batch(model_dim, requested, hidden_pad // 128 * 128)
             # Three GEMMs: gate, up and down. TB/s is a logical I/O lower
             # bound: read each routed expert's packed weights/scales/bias once,
             # plus activations, routing inputs and output (excludes scratch).
-            flops = 6 * token * topk * model_dim * INTER_DIM
+            flops = 6 * token * topk * model_dim * inter_dim
             active_experts = topk_ids.unique().numel()
             expert_tensors = [w1[0], w1[1], w2[0], w2[1]]
             if bias:
@@ -215,10 +259,14 @@ def benchmark_fused_moe(
                 # Inspect one untimed call; signature binding/list appends must
                 # not add host overhead to the measured candidate.
                 launched.clear()
+                trims.clear()
                 with pytest.MonkeyPatch.context() as launch_patch:
                     launch_patch.setattr(aiter, "moe_cktile2stages_gemm1", spy)
                     fn()
                 assert launched == [want], f"unexpected CK-Tile launches: {launched}"
+                # On the standard [gate | up] w1 only up's padding tail is skipped.
+                want_trim = intermediate_pad // 64 * 64
+                assert trims == [want_trim], f"unexpected n_padded_zeros: {trims}"
                 ref = run_torch(
                     x, topk_weight, topk_ids, w1[2], w2[2], activation, b1, b2
                 )
@@ -286,6 +334,45 @@ def test_bf16_swiglu_cktile_stage1_gptoss_bias(hidden_pad):
 def test_bf16_swiglu_cktile_stage1_rejects_partial_k_tile():
     with pytest.raises(NotImplementedError, match="model_dim.*multiple of 256"):
         benchmark_fused_moe(384, 4, 2, 4, ActivationType.Swiglu)
+
+
+# (inter_dim, intermediate_pad, w2_channels). 512/128 is MiniMax-M3.1-Flash at
+# TP8 (inter 384 stored as 512). A 2 * intermediate_pad trim cuts the up rows of
+# channels [inter_dim - 2 * pad, inter_dim - pad): all real channels at 256/128,
+# channels 256..383 at 512/128. The probe passes only those channels to w2.
+# Pads of 64 and 192 trim a partial 128-row N tile, which the old 2x formula
+# (always a multiple of 128) never produced.
+_PADDED_INTER_CASES = [
+    (256, 128, None),
+    (512, 128, None),
+    (512, 128, (256, 384)),
+    (256, 64, None),
+    (512, 192, None),
+]
+
+
+def benchmark_padded_inter(inter_dim, intermediate_pad, w2_channels):
+    # M=32 < GPTOSS_SWIGLU_MXFP4_BF16_BOUND keeps bf16 activations on CK-Tile.
+    return benchmark_fused_moe(
+        512,
+        8,
+        2,
+        32,
+        ActivationType.Swiglu,
+        inter_dim=inter_dim,
+        intermediate_pad=intermediate_pad,
+        w2_channels=w2_channels,
+    )
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("inter_dim", "intermediate_pad", "w2_channels"), _PADDED_INTER_CASES
+)
+def test_bf16_swiglu_cktile_stage1_padded_inter(
+    inter_dim, intermediate_pad, w2_channels
+):
+    benchmark_padded_inter(inter_dim, intermediate_pad, w2_channels)
 
 
 _GEMM1_NAME = "moe_cktile2stages_gemm1_256x16x128x256_1x4_16x16x32_1perCU_1x32_swiglu"
@@ -458,6 +545,8 @@ def main():
                 3072, 32, 4, 16, ActivationType.Swiglu, hidden_pad, bias=True
             )
         )
+    for case in _PADDED_INTER_CASES:
+        rows.append(benchmark_padded_inter(*case))
     for model_dim, split_k in [(512, 4), (768, 2), (1024, 4)]:
         rows.append(
             benchmark_fused_moe(
