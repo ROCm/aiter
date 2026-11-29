@@ -227,7 +227,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     stage = (1 if stage1_act else 2) if gemm_stage is None else gemm_stage
     if stage not in (1, 2):
         raise ValueError("gemm_stage must be 1 or 2")
-    # A weight placed by moe_shuffle_weight_scale at load time (AITER_MOE_LOC,
+    # A weight placed by moe_shuffle_weight_scale at load time (iod_locality,
     # gfx1250 only) holds only the placed layout, so it is always read placed;
     # iod_locality.mode picks the schedule.
     from .iod_locality import lookup

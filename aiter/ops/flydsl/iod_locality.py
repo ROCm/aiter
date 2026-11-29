@@ -40,7 +40,6 @@ weight: ``lookup`` raises for any other.
 """
 
 import logging
-import os
 
 import numpy as np
 import torch
@@ -242,20 +241,11 @@ W2_TILE, W2_GROUP = (512, 128), 2
 
 
 def mode() -> int:
-    """``AITER_MOE_LOC`` on gfx1250, 0 on every other arch.
-
-    Every nonzero mode places the weights at load time; the grouped GEMM then
-    runs 1 the domain-parity persistent schedule (IOD-local B), 2 its
-    remote-only control, 3 the stock schedule.
-    """
-    m = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if m not in ("0", "1", "2", "3"):
-        raise ValueError(f"AITER_MOE_LOC must be 0, 1, 2 or 3, got {m!r}")
-    if m == "0":
-        return 0
+    """1 on gfx1250 (place the MoE weights at load time and run the
+    domain-parity persistent schedule on the IOD-local B), 0 elsewhere."""
     from aiter.jit.utils.chip_info import get_gfx
 
-    return int(m) if get_gfx() == "gfx1250" else 0
+    return 1 if get_gfx() == "gfx1250" else 0
 
 
 def _register(weight, scale, experts_cnt, tile, group):
