@@ -384,7 +384,10 @@ def main():
     parser.add_argument(
         "-m", type=int, nargs="*", default=[1, 4, 16, 64, 128, 256, 512, 1024]
     )
-    parser.add_argument("-n", type=int, nargs="*", default=[2048, 4096, 7168, 8192])
+    # 2880: a row that is not whole waves of 16B packs (360 packs)
+    parser.add_argument(
+        "-n", type=int, nargs="*", default=[2048, 2880, 4096, 7168, 8192]
+    )
     parser.add_argument(
         "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
     )
