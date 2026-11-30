@@ -3,6 +3,9 @@
 
 """The gemm2 epilogue's P2P scatter and the FlyDSL reduce as a combine stage."""
 
+from dataclasses import dataclass
+from typing import Callable
+
 import flydsl.expr as fx
 import torch
 
@@ -84,6 +87,53 @@ def _combine_tile(*, topk, hidden_dim, quant_bits):
         f"budget for topk={topk}, hidden_dim={hidden_dim}, "
         f"combine_quant_bits={quant_bits}"
     )
+
+
+@dataclass(frozen=True)
+class CombineTailArgs:
+    """What a combine-tail launcher needs (see ``register_combine_tail``).
+
+    Each step's GEMM2 has scattered every route into its source rank's
+    ``comb_inp`` slot ``token * topk + k``, weighted, on the bf16 wire. The
+    launcher must:
+    - run the combine's cross-device barrier: push ``phase`` into slot ``rank``
+      of every peer's barrier words at ``xdb_offset``, wait for each peer's
+      push into its own slots, and advance ``phase_flag``;
+    - sum each token's ``topk`` slots in k order (fp32 from +0, then bf16);
+    - apply ``out * scale + addend``, each step rounded to bf16;
+    - return the [token_count, hidden] bf16 result, or None to decline, having
+      launched nothing.
+
+    ``before`` (may be None) must run right before its launch.
+    """
+
+    arena: int
+    xdb_offset: int
+    phase_flag: torch.Tensor
+    comb_inp: int
+    comb_inp_nbytes: int
+    slot_stride: int
+    topk: int
+    hidden: int
+    rank: int
+    world_size: int
+    max_tokens: int
+    token_count: int
+    addend: torch.Tensor
+    scale: float
+    before: Callable | None
+
+
+_COMBINE_TAIL: list = [None]
+
+
+def register_combine_tail(launch: Callable[[CombineTailArgs], torch.Tensor | None]) -> None:
+    """Register the launcher that runs a bf16 step's combine together with a
+    pending ``moe_output_epilogue`` (grouped_moe_gfx1250) in its own launch,
+    instead of the barrier + reduce here and the caller's separate scale / add
+    ops. Model-free: the scale and addend are whatever the caller's epilogue
+    holds. Idempotent; the last registration wins."""
+    _COMBINE_TAIL[0] = launch
 
 
 class _FusedScatterCombine:
@@ -257,6 +307,10 @@ class _FusedScatterCombine:
                     f"{self.config.hidden_dim}] tensor, got "
                     f"{tuple(shared_add.shape)} {shared_add.dtype}"
                 )
+        if shared_add is None and post_norm is None:
+            out = self._registered_tail(routing, quant_bits)
+            if out is not None:
+                return out
         stream = fx.Stream(torch.cuda.current_stream())
         # 1-block cross-device barrier, then the barrier-free reduce on the
         # same stream; the kernel boundary gives the reduce its visibility.
@@ -341,6 +395,43 @@ class _FusedScatterCombine:
             float(eps),
             zero_centered=self._zero_centered,
         )
+
+    def _registered_tail(self, routing: Routing, quant_bits: int):
+        """The registered combine tail with the caller's pending output
+        epilogue, or None: no launcher, a quantized wire, no epilogue pending,
+        or the launcher declined (the epilogue then stays the caller's)."""
+        launch = _COMBINE_TAIL[0]
+        if launch is None or quant_bits:
+            return None
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import _take_output_epilogue
+
+        config, res = self.config, self.res
+        token_count = int(routing.token_count)
+        epi = _take_output_epilogue(token_count, config.hidden_dim, torch.bfloat16)
+        if epi is None:
+            return None
+        out = launch(
+            CombineTailArgs(
+                arena=res.arena.handle,
+                xdb_offset=res.arena.offset("cross_device_barrier"),
+                phase_flag=self._cross_device_flag,
+                comb_inp=res.arena.local_ptr("comb_inp"),
+                comb_inp_nbytes=res.arena.size("comb_inp"),
+                slot_stride=config.combine_slot_stride_for(0),
+                topk=config.topk,
+                hidden=config.hidden_dim,
+                rank=config.rank,
+                world_size=config.world_size,
+                max_tokens=config.max_tokens_per_rank,
+                token_count=token_count,
+                addend=epi.addend,
+                scale=epi.scale,
+                before=epi.before,
+            )
+        )
+        if out is None:
+            epi.consumed = False
+        return out
 
     def close(self) -> None:
         """Nothing to release: its kernels and buffers are not held by mori."""
