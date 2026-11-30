@@ -861,6 +861,7 @@ class _CompactDispatch(_Dispatch):
         plan_s1f: bool = False,
         quant_src_ptr: int = 0,
         wire_ptr: int = 0,
+        stream=None,
     ) -> tuple:
         bufs = self._slot_bufs(slot)
         args = (
@@ -883,7 +884,7 @@ class _CompactDispatch(_Dispatch):
                 int(quant_src_ptr),
                 int(wire_ptr),
             )
-        return args + (fx.Stream(self._plan_stream),)
+        return args + (fx.Stream(self._plan_stream if stream is None else stream),)
 
     def _launch_plan(
         self,
@@ -898,11 +899,19 @@ class _CompactDispatch(_Dispatch):
     ) -> None:
         plan_s1f = self.fusion.plan_mode(align_m) and not self.fusion.step_off()
         qb = _QUANT_FUSE_BLOCKS if plan_s1f and quant_src is not None else 0
-        plan_stream = self._plan_stream
-        if ready_event is None:
-            plan_stream.wait_stream(torch.cuda.current_stream())
-        else:
-            plan_stream.wait_event(ready_event)
+        # A plan that quantizes the rows itself has no second kernel to overlap
+        # with, and nothing runs ahead of it on a side stream: launch it in
+        # stream order. A side stream buys nothing here and, in a captured graph
+        # whose caller runs other work on its own stream, can land the plan on
+        # that work's hardware queue, behind it, though the plan depends only on
+        # this stream's routing. Same kernel, same inputs, same dependencies.
+        in_order = bool(qb) and ready_event is None
+        plan_stream = torch.cuda.current_stream() if in_order else self._plan_stream
+        if not in_order:
+            if ready_event is None:
+                plan_stream.wait_stream(torch.cuda.current_stream())
+            else:
+                plan_stream.wait_event(ready_event)
         quant_ptr = 0 if quant_src is None else quant_src.data_ptr()
         wire_ptr = 0 if self.fusion.wire is None else self.fusion.wire.data_ptr()
         with torch.cuda.stream(plan_stream):
@@ -921,6 +930,7 @@ class _CompactDispatch(_Dispatch):
                     plan_s1f=plan_s1f,
                     quant_src_ptr=quant_ptr,
                     wire_ptr=wire_ptr,
+                    stream=plan_stream,
                 ),
             )
         self._plan_event.record(plan_stream)
