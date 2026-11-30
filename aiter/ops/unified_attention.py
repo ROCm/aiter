@@ -189,6 +189,14 @@ def unified_attention(
                 "FlyDSL unified_attention backend is unavailable or does not support this configuration"
             )
 
+    # Explicit raise, not Triton's `assert causal`, which `python -O` strips and
+    # which would then apply causal masking to a non-causal call.
+    if not causal:
+        raise ValueError(
+            "FlyDSL declined this non-causal unified_attention call and the Triton "
+            "fallback only supports causal attention"
+        )
+
     from aiter.ops.triton.attention.unified_attention import (
         unified_attention as _triton_unified_attention,
     )

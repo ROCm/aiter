@@ -469,7 +469,9 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
 ):
-    assert causal, "Only causal attention is supported"
+    # Not an assert: `python -O` strips it and the kernel would mask causally.
+    if not causal:
+        raise ValueError("Only causal attention is supported")
 
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"

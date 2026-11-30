@@ -9,6 +9,7 @@ Timings use warm, fixed buffers; TB/s is logical traffic, not measured HBM bandw
 import argparse
 import itertools
 import os
+import subprocess
 import sys
 from contextlib import contextmanager
 from functools import partial
@@ -573,6 +574,48 @@ def check_triton_only_arg_routing(dtype):
     assert triton.call_args.kwargs["attn_work"] is None
 
 
+def check_noncausal_decline(dtype):
+    """A non-causal call FlyDSL declines must raise before Triton, including under
+    `python -O`, where Triton's old `assert causal` vanished and the call ran
+    causally. Host-only: FlyDSL and Triton are mocked, no kernel launches."""
+    from aiter.ops.flydsl import unified_attention as fly_ua
+    from aiter.ops.triton.attention import unified_attention as triton_ua
+
+    case, _ = decode_case(
+        [5, 9], [64, 80], dtype, False, "linear", with_reference=False
+    )
+    with (
+        mock.patch.object(fly_ua, "unified_attention_flydsl", return_value=None),
+        mock.patch.object(triton_ua, "unified_attention") as triton,
+    ):
+        try:
+            ua.unified_attention(**case, backend=None)
+        except ValueError as error:
+            assert "non-causal" in str(error), error
+        else:
+            raise AssertionError("declined non-causal call did not raise")
+        assert not triton.called, "declined non-causal call reached Triton"
+
+    if sys.flags.optimize:
+        return
+    # Same check with asserts stripped.
+    here = os.path.dirname(os.path.abspath(__file__))
+    name = str(dtype).split(".")[-1]
+    code = (
+        f"import sys; sys.path.insert(0, {here!r}); import torch\n"
+        "import test_unified_attention as t\n"
+        "assert sys.flags.optimize\n"
+        f"t.check_noncausal_decline(getattr(torch, {name!r}))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
 def check_batch_limits(dtype):
     """Batch-chunk bucket edges and the causal / non-causal batch limits."""
     kernels = _kernels()
@@ -1042,6 +1085,7 @@ def main():
         )
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
+        check_noncausal_decline(dtype)
         check_batch_limits(dtype)
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
