@@ -161,8 +161,14 @@ def _execute_a16w16(
     route_arch: str | None = None,
     route_cu_num: int | None = None,
     instance: OpusGemmInstance | None = None,
+    layout_checked: bool = False,
 ) -> torch.Tensor:
-    """Plan and launch one exact 3D A16W16 operation (layout checked by _execute_a16w16_<layout>)."""
+    """Validate, plan, and launch one exact 3D A16W16 operation.
+
+    Checks the NT layout unless an _execute_a16w16_<layout> already checked its own.
+    """
+    if not layout_checked:
+        _check_a16w16_launch_layout(XQ, WQ, Y)
     batch, M, K = XQ.shape
     N = Y.shape[2]
 
@@ -225,7 +231,8 @@ def _execute_a16w16(
 
 
 # NT / NN / TT / TN: _launch_a16w16_gemm / _bmm pick the layout from the operand strides (batch-first
-# XQ [B,M,K] / WQ [B,N,K]); each _execute_a16w16_<layout> checks its contract, then runs _execute_a16w16.
+# XQ [B,M,K] / WQ [B,N,K]). NT is _execute_a16w16 itself (it checks the NT contract, with no extra
+# call on the common path); each _execute_a16w16_<layout> checks its own, then runs _execute_a16w16.
 # NN / TT / TN need a kid whose launcher takes M/N-contiguous operands (gfx950 4-wave; it loads that
 # layout's image and checks the strides).
 #   NT: XQ (K,1)  WQ (K,1)      NN: XQ (K,1)  WQ (1,N)
@@ -260,34 +267,32 @@ def _require_layout_kid(
         )
 
 
-def _execute_a16w16_nt(XQ, WQ, Y, bias=None, **kwargs):
-    """NT: XQ stored [M,K], WQ stored [N,K]; every kid."""
-    _check_a16w16_launch_layout(XQ, WQ, Y)
-    return _execute_a16w16(XQ, WQ, Y, bias, **kwargs)
-
-
 def _execute_a16w16_nn(XQ, WQ, Y, bias=None, **kwargs):
     """NN: XQ stored [M,K], WQ the [N,K] view of a [K,N] weight."""
     _require_layout_kid("NN", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, **kwargs)
+    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
 
 
 def _execute_a16w16_tt(XQ, WQ, Y, bias=None, **kwargs):
     """TT: XQ the [M,K] view of a [K,M] activation, WQ stored [N,K]."""
     _require_layout_kid("TT", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, **kwargs)
+    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
 
 
 def _execute_a16w16_tn(XQ, WQ, Y, bias=None, **kwargs):
     """TN: XQ / WQ views of [K,M] / [K,N] storage."""
     _require_layout_kid("TN", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, **kwargs)
+    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
 
 
 def _a16w16_layout_executor(XQ: torch.Tensor, WQ: torch.Tensor):
-    """The _execute_a16w16_<layout> of the operand strides."""
+    """The executor of the operand strides: _execute_a16w16 (NT) or _execute_a16w16_<layout>."""
+    # NT is nearly every call: an operand whose row stride is not 1 cannot be
+    # stored [K, rows], so two stride reads settle it.
+    if XQ.stride(-2) != 1 and WQ.stride(-2) != 1:
+        return _execute_a16w16
     return (
-        (_execute_a16w16_nt, _execute_a16w16_nn),
+        (_execute_a16w16, _execute_a16w16_nn),
         (_execute_a16w16_tt, _execute_a16w16_tn),
     )[_a16w16_operand_transposed(XQ)][_a16w16_operand_transposed(WQ)]
 
@@ -624,11 +629,14 @@ def a16w16_4wave_kid_runs(
 ) -> bool:
     """Whether gfx950 4-wave kid ``instance`` runs (M, N, K) in ``layout``
     (NT / NN / TT / TN) with ``split_k``: K tiles of 64, at least two per split;
-    an A stored [K, M] needs M % 8 and a B stored [K, N] N % 8; split-K kids
-    keep the fp32 workspace under 4 GiB."""
+    an A stored [K, M] needs M % 8 and a B stored [K, N] N % 8; the bf16 Y
+    stays under 2^31 bytes (the kernel's byte offsets, and where it parks the
+    stores of masked columns); split-K kids keep the fp32 workspace under 4 GiB."""
     if instance.kernel_tag not in GFX950_4WAVE_TAGS:
         return False
     if K % _GFX950_4WAVE_B_K or K < 2 * _GFX950_4WAVE_B_K:
+        return False
+    if M * N * 2 >= 1 << 31:
         return False
     if (layout.upper()[0] == "T" and M % 8) or (layout.upper()[1] == "N" and N % 8):
         return False
@@ -654,7 +662,9 @@ def _select_a16w16_4wave_kid(
 
     Each tile, no wider than the smallest of 64 / 128 / 256 covering M (B_M)
     and N (B_N), runs at the split of :func:`_a16w16_4wave_split`, or unsplit
-    when some tile alone already has 1.25x as many tiles as CUs. Of the tiles
+    when some tile alone already has 1.25x as many tiles as CUs. With no tile
+    that small (M and N both <= 64: there is no 64x64 tile) the smallest tiles
+    stand in. Of the tiles
     whose blocks (tiles * split) reach 0.55 of the CUs the largest wins, else
     the one with the most blocks; ties go to less padding, the squarer tile,
     then the long side on the smaller of M / N. A split above 1 runs the
@@ -678,15 +688,26 @@ def _select_a16w16_4wave_kid(
         for kid, instance in kids.items()
         if instance.kernel_tag == _A16W16_4WAVE_WS_TAG
     }
+    direct = {
+        kid: instance
+        for kid, instance in kids.items()
+        if instance.kernel_tag != _A16W16_4WAVE_WS_TAG
+    }
+    fitting = {
+        kid: instance
+        for kid, instance in direct.items()
+        if instance.B_M <= cover(M) and instance.B_N <= cover(N)
+    }
+    if not fitting and direct:
+        smallest = min(i.B_M * i.B_N for i in direct.values())
+        fitting = {
+            kid: instance
+            for kid, instance in direct.items()
+            if instance.B_M * instance.B_N == smallest
+        }
     candidates = []
-    for kid, instance in kids.items():
+    for kid, instance in fitting.items():
         b_m, b_n = tile(instance)
-        if (
-            instance.kernel_tag == _A16W16_4WAVE_WS_TAG
-            or b_m > cover(M)
-            or b_n > cover(N)
-        ):
-            continue
         m_tiles, n_tiles = -(-M // b_m), -(-N // b_n)
         ws = kids.get(split_kid.get((b_m, b_n)))
         split = _a16w16_4wave_split(ws, M, N, K, cu_num) if ws is not None else 1
@@ -782,7 +803,7 @@ def gemm_a16w16_layout_opus(
             raise ValueError(
                 f"no {direction} BF16 4-wave kernel supports M={M}, N={N}, K={K} on "
                 f"{arch} (K % 64 == 0 and K >= 128; A stored [K, M] needs M % 8, "
-                "B stored [K, N] N % 8)"
+                "B stored [K, N] N % 8; Y under 2^31 bytes)"
             )
     instance = _get_cached_a16w16_instance(arch, cu_num, int(kernelId))
     if instance is None or instance.kernel_tag not in GFX950_4WAVE_TAGS:

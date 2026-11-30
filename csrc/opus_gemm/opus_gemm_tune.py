@@ -553,10 +553,13 @@ def kid_rejects_shape(k_inst, M, N, K, cu_num):
     if k_inst.kernel_tag in _A16W16_CO_TAGS:
         return M < 1 or N < 1 or K < 1
 
-    # gfx950 4-wave: K tiles of 64 (>= 2), any M/N, 32-bit byte offsets.
+    # gfx950 4-wave: K tiles of 64 (>= 2), any M/N, A / B / Y under 2^31 bytes.
     if k_inst.kernel_tag in _A16W16_4WAVE_GFX950_TAGS:
         return (
-            K % 64 != 0 or K < 128 or max(M, N) * K * 2 >= 1 << 31 or M * N >= 1 << 31
+            K % 64 != 0
+            or K < 128
+            or max(M, N) * K * 2 >= 1 << 31
+            or M * N * 2 >= 1 << 31
         )
 
     # 4 GiB buffer-resource filter. Legacy a16w16 kids build a single

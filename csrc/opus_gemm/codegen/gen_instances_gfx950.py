@@ -3568,7 +3568,10 @@ void
     const int64_t stride_b_batch = layout_of(WQ, N, "WQ", b_t, ldb);
     AITER_CHECK(Y.stride(2) == 1 && Y.stride(1) == N && (batch == 1 || Y.stride(0) == M * N),
         "@NAME@: Y must be contiguous [batch,M,N]");
-    AITER_CHECK(batch * M * N <= INT_MAX, "@NAME@: Y exceeds the kernel's 32-bit offsets");
+    // One batch of Y is a single descriptor whose masked columns are stored at byte offset 2^31,
+    // so it has to stay below 2^31 bytes; batch offsets are 32-bit element counts.
+    AITER_CHECK(M * N * 2 <= INT_MAX && batch * M * N <= INT_MAX,
+        "@NAME@: Y exceeds the kernel's 32-bit byte offsets");
 @BIAS_HOST_VALIDATE@
     const int64_t tiles_m = (M + B_M - 1) / B_M;
     const int64_t tiles_n = (N + B_N - 1) / B_N;

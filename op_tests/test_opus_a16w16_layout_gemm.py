@@ -118,6 +118,7 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=[
+            (64, 64, 512),  # under the smallest tile (64x128 / 128x64)
             (64, 2048, 7168),
             (336, 784, 2112),
             (1024, 1024, 4096),

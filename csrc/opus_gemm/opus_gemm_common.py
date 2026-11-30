@@ -2924,7 +2924,11 @@ def a16w16_4wave_co_images(instance):
 
 
 def _a16w16_4wave_images_present(instance) -> bool:
-    root = os.path.join(os.path.dirname(A16W16_CO_JSON), A16W16_CO_DIR)
+    # Same root as the launcher (opus_co_launch_gfx950.cuh).
+    root = os.path.join(
+        os.environ.get("OPUS_GEN_CO_DIR") or os.path.dirname(A16W16_CO_JSON),
+        A16W16_CO_DIR,
+    )
     return all(
         os.path.isfile(os.path.join(root, f"{symbol}.co"))
         for _layout, symbol in a16w16_4wave_co_images(instance)
