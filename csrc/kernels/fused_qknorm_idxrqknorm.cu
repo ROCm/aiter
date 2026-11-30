@@ -194,8 +194,10 @@ __device__ __forceinline__ void storePacked(void* dst, T v)
     __builtin_memcpy(dst, &v, sizeof(T));
 }
 
-// Defined with the prefill kernel below: four fp32 rounded to bf16 by v_cvt_pk_bf16_f32, as
-// the 8 bytes they occupy.
+// Defined with the prefill kernel below: four 16-bit elements from the 8 bytes they occupy,
+// and four fp32 rounded to bf16 by v_cvt_pk_bf16_f32 as those 8 bytes.
+template <typename scalar_t>
+__device__ __forceinline__ void pfUnpack(uint2 v, scalar_t (&o)[kElemsPerLane]);
 __device__ __forceinline__ uint2 pfPackBf16(const float (&e)[kElemsPerLane],
                                             float (&r)[kElemsPerLane]);
 
@@ -213,25 +215,12 @@ __device__ __forceinline__ uint2 packRawElems(const scalar_t (&raw)[kElemsPerLan
     return make_uint2(w[0] | (w[1] << 16), w[2] | (w[3] << 16));
 }
 
-// The inverse of packRawElems: four 16-bit elements from the 8 bytes they occupy.
-template <typename scalar_t>
-__device__ __forceinline__ void unpackRawElems(uint2 w, scalar_t (&raw)[kElemsPerLane])
-{
-    static_assert(sizeof(scalar_t) == 2 && kElemsPerLane == 4, "four 16-bit elements");
-    const uint32_t h[kElemsPerLane] = {w.x & 0xffffu, w.x >> 16, w.y & 0xffffu, w.y >> 16};
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        raw[i] = __builtin_bit_cast(scalar_t, static_cast<uint16_t>(h[i]));
-    }
-}
-
-// Four packed 16-bit elements (one 8-byte load), widened to float.
+// Four packed 16-bit elements, widened to float.
 template <typename scalar_t>
 __device__ __forceinline__ void unpackElems(uint2 w, float (&elems)[kElemsPerLane])
 {
     scalar_t raw[kElemsPerLane];
-    unpackRawElems(w, raw);
+    pfUnpack(w, raw);
     loadElems(raw, elems);
 }
 
@@ -531,6 +520,8 @@ __device__ __forceinline__ void storeCacheElemsStrided(const scalar_t* __restric
 // make the loader wait for the loads), so a caller issues them together with the row's and
 // converts when it computes. The loads are unconditional, so the compiler cannot fold them into
 // the branches that use them: a lane without rotated dims reads (and ignores) a valid pair.
+// Each is one 8-byte load that claims no alignment (memcpy): the weights and the cos/sin cache
+// may start at an odd element.
 template <typename scalar_t>
 struct NormRopeOperands
 {
@@ -544,11 +535,7 @@ __device__ __forceinline__ void loadNormWeights(const scalar_t* __restrict__ wei
                                                 int lane_id,
                                                 NormRopeOperands<scalar_t>& ops)
 {
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        ops.w[i] = weight[lane_id * kElemsPerLane + i];
-    }
+    __builtin_memcpy(ops.w, weight + lane_id * kElemsPerLane, sizeof(ops.w));
 }
 
 template <typename scalar_t>
@@ -563,12 +550,8 @@ __device__ __forceinline__ void loadRopeOperands(const scalar_t* __restrict__ co
     const int i_base = min(dim0 < half ? dim0 : dim0 - half, half - kElemsPerLane);
     const scalar_t* cos_ptr = cos_sin_cache + pos * rotary_dim;
     const scalar_t* sin_ptr = cos_ptr + half;
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        ops.c[i] = cos_ptr[i_base + i];
-        ops.s[i] = sin_ptr[i_base + i];
-    }
+    __builtin_memcpy(ops.c, cos_ptr + i_base, sizeof(ops.c));
+    __builtin_memcpy(ops.s, sin_ptr + i_base, sizeof(ops.s));
 }
 
 // RMSNorm (with the (1 + weight) form) and partial NeoX RoPE of one row, on the operands
@@ -606,138 +589,30 @@ __device__ __forceinline__ void normAndRope(float (&elems)[kElemsPerLane],
             const bool first_half = dim0 < half;
             const int partner_lane = first_half ? (dim0 + half) / kElemsPerLane
                                                 : (dim0 - half) / kElemsPerLane;
-#pragma unroll
-            for(int i = 0; i < kElemsPerLane; ++i)
-            {
-                const float c       = static_cast<float>(ops.c[i]);
-                const float s       = static_cast<float>(ops.s[i]);
-                // rotary_dim 64 (MiniMax-M3): partner_lane == lane ^ 8, a row_ror:8 DPP move
-                const float partner = rotary_dim == 64 ? xorLane<8>(elems[i])
-                                                       : __shfl(elems[i], partner_lane, 32);
+            const auto rotate = [&](int i, float partner) {
+                const float c = static_cast<float>(ops.c[i]);
+                const float s = static_cast<float>(ops.s[i]);
                 elems[i] = first_half ? elems[i] * c - partner * s : elems[i] * c + partner * s;
+            };
+            // rotary_dim 64 (MiniMax-M3): partner_lane == lane ^ 8, a row_ror:8 DPP move. One
+            // test for the lane's elements, not one per element.
+            if(rotary_dim == 64)
+            {
+#pragma unroll
+                for(int i = 0; i < kElemsPerLane; ++i)
+                {
+                    rotate(i, xorLane<8>(elems[i]));
+                }
+            }
+            else
+            {
+#pragma unroll
+                for(int i = 0; i < kElemsPerLane; ++i)
+                {
+                    rotate(i, __shfl(elems[i], partner_lane, 32));
+                }
             }
         }
-    }
-}
-
-// What normAndRope reads besides the row: the lane's norm weights, cos and sin, four
-// 16-bit values each. Loaded before the row is used, so their latency overlaps the row
-// load; kept packed until normAndRope widens them.
-struct NormRopeInputs
-{
-    uint2 w;
-    uint2 c;
-    uint2 s;
-};
-
-// The lane's cos and sin (dims dim0.. of the row's rotation); lanes past rotary_dim load
-// element 0 and do not use it.
-template <typename scalar_t>
-__device__ __forceinline__ void loadCosSin(NormRopeInputs& in,
-                                           int dim0,
-                                           int rotary_dim,
-                                           const scalar_t* __restrict__ cos_ptr)
-{
-    const int half   = rotary_dim / 2;
-    const int i_base = dim0 >= rotary_dim ? 0 : dim0 < half ? dim0 : dim0 - half;
-    in.c = *reinterpret_cast<const uint2*>(cos_ptr + i_base);
-    in.s = *reinterpret_cast<const uint2*>(cos_ptr + half + i_base);
-}
-
-// NeoX rotation of the lane's elements (dims dim0..) on the lanes below rotary_dim;
-// partner holds each element's rotate-half partner (dim +- rotary_dim / 2).
-template <typename scalar_t>
-__device__ __forceinline__ void rotateElems(float (&elems)[kElemsPerLane],
-                                            const float (&partner)[kElemsPerLane],
-                                            const NormRopeInputs& in,
-                                            int dim0,
-                                            int rotary_dim)
-{
-    float c[kElemsPerLane];
-    float s[kElemsPerLane];
-    unpackElems<scalar_t>(in.c, c);
-    unpackElems<scalar_t>(in.s, s);
-    const bool rotate     = dim0 < rotary_dim;
-    const bool first_half = dim0 < rotary_dim / 2;
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        const float rotated = first_half ? elems[i] * c[i] - partner[i] * s[i]
-                                         : elems[i] * c[i] + partner[i] * s[i];
-        elems[i] = rotate ? rotated : elems[i];
-    }
-}
-
-// Rotary embedding of the lane's elements. The partner of dim0 lives rotary_dim / 8
-// lanes away; every lane of the warp runs this.
-template <typename scalar_t>
-__device__ __forceinline__ void ropeElems(float (&elems)[kElemsPerLane],
-                                          const NormRopeInputs& in,
-                                          int lane_id,
-                                          int rotary_dim)
-{
-    const int dim0 = lane_id * kElemsPerLane;
-    float partner[kElemsPerLane];
-#if defined(__GFX12__)
-    // A power-of-two lane distance d pairs lane L < d with L + d == L ^ d, so the
-    // partner is a cross-lane xor (xorLane) instead of an LDS permute (__shfl).
-    switch(rotary_dim)
-    {
-#define ROPE_XOR(DIM, MASK)                                          \
-    case DIM:                                                        \
-        _Pragma("unroll") for(int i = 0; i < kElemsPerLane; ++i)     \
-        {                                                            \
-            partner[i] = xorLane<MASK>(elems[i]);                    \
-        }                                                            \
-        rotateElems<scalar_t>(elems, partner, in, dim0, DIM);        \
-        return;
-        ROPE_XOR(8, 1)
-        ROPE_XOR(16, 2)
-        ROPE_XOR(32, 4)
-        ROPE_XOR(64, 8)
-        ROPE_XOR(128, 16)
-#undef ROPE_XOR
-    default: break;
-    }
-#endif
-    const int half         = rotary_dim / 2;
-    const int partner_lane = dim0 < half ? (dim0 + half) / kElemsPerLane
-                                         : (dim0 - half) / kElemsPerLane;
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        partner[i] = __shfl(elems[i], partner_lane, 32);
-    }
-    rotateElems<scalar_t>(elems, partner, in, dim0, rotary_dim);
-}
-
-template <typename scalar_t>
-__device__ __forceinline__ void normAndRope(float (&elems)[kElemsPerLane],
-                                            int lane_id,
-                                            float eps,
-                                            const NormRopeInputs& in,
-                                            bool do_rope,
-                                            int rotary_dim)
-{
-    float w[kElemsPerLane];
-    unpackElems<scalar_t>(in.w, w);
-    float sumsq = 0.0f;
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        sumsq += elems[i] * elems[i];
-    }
-    sumsq = warpSum32(sumsq);
-    const float rms_rcp = rsqrtf(sumsq / static_cast<float>(kHeadDim) + eps);
-#pragma unroll
-    for(int i = 0; i < kElemsPerLane; ++i)
-    {
-        elems[i] = elems[i] * rms_rcp * (1.0f + w[i]);
-    }
-
-    if(do_rope)
-    {
-        ropeElems<scalar_t>(elems, in, lane_id, rotary_dim);
     }
 }
 
@@ -1219,7 +1094,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
     int load_token[kRows];
     int64_t row_pos[kRows];
     scalar_t row_raw[kRows][kElemsPerLane];
-    NormRopeInputs row_nri[kRows];
+    NormRopeOperands<scalar_t> row_ops[kRows];
     int64_t row_cache_slot[kRows];
     const auto cache_slot_of = [](const int64_t* kv_map,
                                   const int64_t* index_map,
@@ -1238,8 +1113,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
         const int slot = row_slot[r];
         if constexpr(!kPartials)
         {
-            unpackRawElems(*reinterpret_cast<const uint2*>(row_of(load_token[r], slot) + dim_base),
-                           row_raw[r]);
+            __builtin_memcpy(row_raw[r], row_of(load_token[r], slot) + dim_base, sizeof(row_raw[r]));
         }
         // A V slot (v_begin <= slot < iq_begin) has no norm weight: it loads q's.
         const scalar_t* const norm_w = slot < k_begin    ? q_norm_w
@@ -1247,7 +1121,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
                                        : slot < iq_begin ? q_norm_w
                                        : slot == ik_slot ? ik_norm_w
                                                          : iq_norm_w;
-        row_nri[r].w = *reinterpret_cast<const uint2*>(norm_w + dim_base);
+        loadNormWeights(norm_w, lane_id, row_ops[r]);
         row_pos[r] = positions[load_token[r]];
         if constexpr(kPartials)
         {
@@ -1261,7 +1135,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
 #pragma unroll
     for(int r = 0; r < kRows; ++r)
     {
-        loadCosSin(row_nri[r], dim_base, rotary_dim, cos_sin_cache + row_pos[r] * rotary_dim);
+        loadRopeOperands(cos_sin_cache, row_pos[r], lane_id, rotary_dim, row_ops[r]);
     }
     if constexpr(kPartials)
     {
@@ -1282,7 +1156,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
     const auto process_row = [&](const int token_idx,
                                  const int slot,
                                  scalar_t (&raw)[kElemsPerLane],
-                                 const NormRopeInputs& nri,
+                                 const NormRopeOperands<scalar_t>& ops,
                                  const int64_t mapped_slot) {
         const bool is_q = slot < k_begin;
         const bool is_k = slot >= k_begin && slot < v_begin;
@@ -1400,7 +1274,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
         // Every slot past here has a norm weight (the host requires each one).
         float elems[kElemsPerLane];
         loadElems(raw, elems);
-        normAndRope<scalar_t>(elems, lane_id, eps, nri, do_rope, rotary_dim);
+        normAndRope(elems, lane_id, eps, ops, do_rope, rotary_dim);
 
         if constexpr(kInsertKV)
         {
@@ -1586,7 +1460,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
     // One copy of the row code: process row 0, then shift the next row down.
     for(int r = 0;;)
     {
-        process_row(row_token[0], row_slot[0], row_raw[0], row_nri[0], row_cache_slot[0]);
+        process_row(row_token[0], row_slot[0], row_raw[0], row_ops[0], row_cache_slot[0]);
         if constexpr(kRows > 1)
         {
             if(++r < kRows && row_token[1] < num_tokens)
@@ -1597,7 +1471,7 @@ __global__ void fusedQKNormIdxrQKNormKernel(
                     row_token[i]      = row_token[i + 1];
                     row_slot[i]       = row_slot[i + 1];
                     row_cache_slot[i] = row_cache_slot[i + 1];
-                    row_nri[i]        = row_nri[i + 1];
+                    row_ops[i]        = row_ops[i + 1];
 #pragma unroll
                     for(int e = 0; e < kElemsPerLane; ++e)
                     {

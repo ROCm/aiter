@@ -2679,6 +2679,8 @@ if base_gfx_arch(get_gfx_runtime()) == "gfx1250":
             ("q_fp8_out", "bf16", 128, 1),
         )
     ]
+    # rotary_dim 128: the rope partner by __shfl (only rotary_dim 64 has the DPP partner)
+    DEFAULT_CASES.append(("inplace", "bf16", multi_row_tokens, 16, 128, 4))
 # the live GPU, not GPU_ARCHS (CI exports "gfx942;gfx950" and get_gfx() takes the last one).
 # The e4m3 q_out runs wherever opus converts to fp8, the fp4 caches on gfx950 only.
 if get_gfx_runtime() != "gfx950":
