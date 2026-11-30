@@ -392,4 +392,3 @@ def test_op_out_mx_quant(
     )
     assert_close(ref, fused)
 
-
