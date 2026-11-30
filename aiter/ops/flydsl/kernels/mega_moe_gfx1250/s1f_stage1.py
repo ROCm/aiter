@@ -96,6 +96,7 @@ from .compact_plan import (
     compact_run_capacity,
     compact_run_header_dwords,
     compact_tile_capacity,
+    s1f_wide_tile_info,
 )
 from .config import _WAVE_SIZE as WAVE
 
@@ -614,10 +615,15 @@ def make_s1f_stage1(
         raise ValueError(f"producers={producers} must be in [1, workers={workers})")
     if npes > 16:
         raise ValueError("tile_src is a 16-bit source mask")
-    # npes>8 moves rows into bits [31:24]. Those stay signed-positive only
-    # through 127, and a tile that wide is also more than one flag tile.
-    if npes > 8 and int(tile_m) > 127:
-        raise ValueError(f"npes={npes} packs a tile's rows in 8 bits, tile_m={tile_m}")
+    # The wide tile_info (npes > 8) keeps rows in bits [31:24]. A flag tile
+    # has at most 64 rows; an m-tile's joined word sums its flag tiles' rows
+    # there, so its tile_m must fit 8 bits (decoded with a mask, so 128 sets
+    # the sign bit harmlessly).
+    WIDE = s1f_wide_tile_info(npes)
+    if WIDE and int(tile_m) > 0xFF:
+        raise ValueError(
+            f"npes={npes} packs an m-tile's rows in 8 bits, tile_m={tile_m}"
+        )
     if 4 * npes > FLAG_STRIDE:
         raise ValueError("a tile's flag slot holds one i32 per source")
     # One b128 covers 4 sources. npes>4 polls with one lane per source, and
@@ -625,10 +631,12 @@ def make_s1f_stage1(
     POLL = 1 if npes <= 4 else 0
     # npes<=8: srcmask[7:0] | expert[15:8] | rows[31:16].
     # npes>8:  srcmask[15:0] | expert[23:16] | rows[31:24].
-    _SRC_MASK = 0xFFFF if int(npes) > 8 else 0xFF
-    _EXP_SHIFT = 16 if int(npes) > 8 else 8
-    _ROW_SHIFT = 24 if int(npes) > 8 else 16
-    _ROW_MASK = 0xFF if int(npes) > 8 else 0xFFFF
+    _SRC_MASK = 0xFFFF if WIDE else 0xFF
+    _EXP_SHIFT = 16 if WIDE else 8
+    _ROW_SHIFT = 24 if WIDE else 16
+    _ROW_MASK = 0xFF if WIDE else 0xFFFF
+    # The rows field in place, as an i32 mask (0xFF000000 / 0xFFFF0000).
+    _ROW_FIELD = -(1 << 24) if WIDE else -(1 << 16)
     if int(producers) % N_XCC or int(workers) % N_XCC:
         raise ValueError(
             f"block-id roles need producers={producers} and workers={workers} "
@@ -688,11 +696,6 @@ def make_s1f_stage1(
     if FM % R or FM & (FM - 1) or int(tile_m) % FM or not 1 <= SUB <= 4:
         raise ValueError(
             f"GEMM1 tile_m={tile_m} must be 1 to 4 flag tiles of {FM} rows"
-        )
-    if SUB > 1 and npes > 8:
-        raise ValueError(
-            "an m-tile of several flag tiles joins tile_info's 8-bit source "
-            f"masks, not npes={npes}"
         )
     if row_stride > 0xFFFF:
         raise ValueError("TDM row width is 16-bit")
@@ -834,6 +837,7 @@ def make_s1f_stage1(
             f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
             + f"_mb{RBK}i{MB_ST_INFL}l{MB_LD_INFL}"
             + f"_poll{POLL}"
+            + ("_wt" if WIDE and int(npes) <= 8 else "")
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + f"_{g1_name}"
@@ -1659,8 +1663,8 @@ def make_s1f_stage1(
                 its first row)."""
                 acc = ts[0]
                 for j in range_constexpr(SUB - 1):
-                    acc = (acc | (ts[j + 1] & fx.Int32(0xFF))) + (
-                        ts[j + 1] & fx.Int32(-65536)
+                    acc = (acc | (ts[j + 1] & fx.Int32(_SRC_MASK))) + (
+                        ts[j + 1] & fx.Int32(_ROW_FIELD)
                     )
                 return acc
 
@@ -1854,15 +1858,12 @@ def make_s1f_stage1(
 
                 if const_expr(int(npes) <= 4):
                     return _chunk(0)
-                # npes <= 8: two b128s per lane (one per 4 sources).
-                lo = _chunk(0)
-                hi = _chunk(1)
-                return fx.Vector.from_elements(
-                    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]][
-                        : int(npes)
-                    ],
-                    dtype=fx.Int32,
-                )
+                # One b128 per 4 sources: two up to 8, four up to 16.
+                elems = []
+                for i in range((int(npes) + 3) // 4):
+                    ch = _chunk(i)
+                    elems.extend((ch[0], ch[1], ch[2], ch[3]))
+                return fx.Vector.from_elements(elems[: int(npes)], dtype=fx.Int32)
 
             def ready_sub(fv, ts):
                 """``flag_load_sub``'s m-tile is ready: lane j checks flag

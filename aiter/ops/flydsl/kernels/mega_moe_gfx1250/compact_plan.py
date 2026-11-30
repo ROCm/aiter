@@ -65,6 +65,15 @@ PLAN_THREADS = PLAN_WAVES * WAVE
 _LDS_ROUTE_CAP = 8192
 
 
+def s1f_wide_tile_info(npes: int) -> bool:
+    """Whether S1F tile_info words take the wide layout: a 16-bit source mask,
+    the expert in bits [23:16] and the rows in the top byte. Needed for more
+    than 8 sources; ``AITER_S1F_WIDE_TILE_INFO=1`` forces it at any rank count,
+    so a smaller run exercises the EP16 layout (a test hook). The plan, the
+    stage-1 kernel and its tile check all read this one switch."""
+    return int(npes) > 8 or os.environ.get("AITER_S1F_WIDE_TILE_INFO", "0") == "1"
+
+
 def compact_plan_blocks(routes: int) -> int:
     """Workgroups for ``tdm_compact_plan``: one per ``_LDS_ROUTE_CAP`` routes.
 
@@ -342,8 +351,10 @@ def compile_tdm_compact_plan(
     tile). The launcher takes one more pointer, ``addr_tile_src``
     (``compact_tile_capacity`` i32): for each of THIS rank's m-tiles,
     ``tile_info = srcmask | expert << 8 | rows << 16`` for ``npes <= 8``.
-    For ``npes > 8`` the mask takes 16 bits and rows move to the top byte:
-    ``srcmask | expert << 16 | rows << 24``, with ``rows <= 127``. ``srcmask`` is the
+    For ``npes > 8`` (``s1f_wide_tile_info``) the mask takes 16 bits and
+    rows move to the top byte: ``srcmask | expert << 16 | rows << 24``.
+    A flag tile has at most 64 rows, so its rows always fit that byte.
+    ``srcmask`` is the
     bitmask of the sources with at least one row in it, which is the set of
     per-(tile, source) flags a GEMM1 item waits for; ``expert`` the local
     expert owning the tile and ``rows`` its valid rows (``min(tile_m, end -
@@ -473,6 +484,9 @@ def compile_tdm_compact_plan(
         )
     if not write_tok_map:
         kernel_name += "_nm"
+    wide_tinfo = s1f_wide_tile_info(npes)
+    if s1f and wide_tinfo and int(npes) <= 8:
+        kernel_name += "_wt"  # forced wide tile_info (test hook)
     # The send list is staged in LDS (one slot per route of this block) and
     # copied out coalesced: a per-route scattered store costs a cache line per
     # lane (~2.4 us at 7K routes on one CU). It needs only this rank's own
@@ -1388,10 +1402,10 @@ def compile_tdm_compact_plan(
                             # npes>8: srcmask[15:0] | expert[23:16] | rows[31:24].
                             buffer_store(
                                 mask
-                                | (e_t << fx.Int32(16 if int(npes) > 8 else 8))
+                                | (e_t << fx.Int32(16 if wide_tinfo else 8))
                                 | (
                                     _imax(hi - lo, fx.Int32(0))
-                                    << fx.Int32(24 if int(npes) > 8 else 16)
+                                    << fx.Int32(24 if wide_tinfo else 16)
                                 ),
                                 rsrc_tsrc,
                                 t,
