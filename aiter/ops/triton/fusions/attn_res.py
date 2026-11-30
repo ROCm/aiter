@@ -433,18 +433,43 @@ _GATE_TDM_ARG_ORDER = (
     "WRITE_PREF",
     "QUANT_FP8",
 )
+# The chunk kernel takes the same arguments; the persistent stream kernel adds
+# the token count and its ring parameters in place of PREFETCH.
+_GATE_STREAM_ARG_ORDER = (
+    *_GATE_TDM_ARG_ORDER[:9],  # res_packed .. prefix_out
+    "N",
+    *_GATE_TDM_ARG_ORDER[9:19],  # B .. NUM_WARPS
+    "SLOTS",
+    "OW_TDM",
+    *_GATE_TDM_ARG_ORDER[20:],  # HAS_ONORM .. QUANT_FP8
+)
 
 
 _ARCH = arch_info.get_arch()
 _GATE_TDM_KERNEL = None
+_GATE_CHUNK_KERNEL = None
+_GATE_CHUNK_RT_KERNEL = None
+_GATE_STREAM_KERNEL = None
 if _ARCH == "gfx1250":
     from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
+        attn_res_gate_chunk_kernel_gfx1250,
+        attn_res_gate_chunk_rt_kernel_gfx1250,
+        attn_res_gate_stream_kernel_gfx1250,
         attn_res_gate_tdm_kernel_gfx1250,
     )
 
     _GATE_TDM_KERNEL = attn_res_gate_tdm_kernel_gfx1250
-    if tuple(_GATE_TDM_KERNEL.arg_names) != _GATE_TDM_ARG_ORDER:
-        raise RuntimeError("attn_res_gate_tdm_kernel_gfx1250 signature changed")
+    _GATE_CHUNK_KERNEL = attn_res_gate_chunk_kernel_gfx1250
+    _GATE_CHUNK_RT_KERNEL = attn_res_gate_chunk_rt_kernel_gfx1250
+    _GATE_STREAM_KERNEL = attn_res_gate_stream_kernel_gfx1250
+    for _kernel, _order in (
+        (_GATE_TDM_KERNEL, _GATE_TDM_ARG_ORDER),
+        (_GATE_CHUNK_KERNEL, _GATE_TDM_ARG_ORDER),
+        (_GATE_CHUNK_RT_KERNEL, _GATE_TDM_ARG_ORDER),
+        (_GATE_STREAM_KERNEL, _GATE_STREAM_ARG_ORDER),
+    ):
+        if tuple(_kernel.arg_names) != _order:
+            raise RuntimeError(f"{_kernel.fn.__name__} signature changed")
 
 
 def _gate_tdm_supports(br: torch.Tensor, D: int) -> bool:
@@ -490,6 +515,64 @@ def _pick_gate_tdm_config(tokens: int) -> tuple[int, int]:
     return config["num_warps"], config["PREFETCH"]
 
 
+# Chunked kernels (D a multiple of 256 * num_warps). Which of the two runs is a
+# speed choice only: they compute every token the same way.
+#
+# Block rows the chunk kernel keeps in flight per CU. A pure-read microbenchmark
+# of 14 KiB rows on MI455X needs about eight in flight per CU to reach its peak.
+_GATE_CHUNK_ROWS_PER_CU = 8
+# Ring slots of the stream kernel: SLOTS - 1 rows in flight per program, so at its
+# four programs per CU that is the same eight per CU.
+_GATE_STREAM_SLOTS = 3
+# Stream kernel occupancy (programs per CU) by its compile-time arguments.
+_GATE_STREAM_OCCUPANCY: dict = {}
+_DEVICE_COUNTS: dict = {}
+
+
+def _device_counts(device: int) -> tuple[int, int]:
+    """(CUs, LDS bytes per CU) of ``device``."""
+    counts = _DEVICE_COUNTS.get(device)
+    if counts is None:
+        from aiter.ops.triton.utils.device_info import get_num_sms
+
+        lds = driver.active.utils.get_device_properties(device)["max_shared_mem"]
+        counts = _DEVICE_COUNTS[device] = (get_num_sms(), lds)
+    return counts
+
+
+def _occupancy(compiled, num_warps: int) -> int | None:
+    """Programs of ``compiled`` that one CU holds at once (HIP's answer)."""
+    import ctypes
+
+    try:
+        compiled._init_handles()
+        hip = ctypes.CDLL("libamdhip64.so")
+        n = ctypes.c_int(0)
+        err = hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+            ctypes.byref(n),
+            ctypes.c_void_p(compiled.function),
+            ctypes.c_int(num_warps * 32),
+            ctypes.c_size_t(compiled.metadata.shared),
+        )
+    except (AttributeError, OSError, TypeError):
+        return None
+    return n.value if err == 0 and n.value > 0 else None
+
+
+def _gate_chunk_prefetch(tokens: int, cus: int, lds: int, row_bytes: int) -> int:
+    """Rows in flight of a chunk-kernel program: _GATE_CHUNK_ROWS_PER_CU over
+    the programs a CU gets, within the LDS (PREFETCH + 1 row buffers each).
+    Powers of two from 2 to 8, so a flag set compiles at most three ways."""
+    per_cu = -(-tokens // cus)
+    prefetch = 8
+    while prefetch > 2 and (
+        prefetch * per_cu > _GATE_CHUNK_ROWS_PER_CU
+        or (prefetch + 1) * row_bytes * per_cu > lds
+    ):
+        prefetch //= 2
+    return prefetch
+
+
 def _assert_launch_cache_key(kernel, cached, grid_n: int, kwargs: dict) -> None:
     # warmup() resolves the kernel through Triton's own specialization and cache
     # without launching, so it answers exactly the question the key has to get
@@ -521,9 +604,10 @@ def _launch_attn_res(
     tune_kwargs: dict,
     kernel=attnres_fwd_kernel,
     arg_order: tuple = _KERNEL_ARG_ORDER,
-) -> None:
-    """Launch ``kernel`` (attnres_fwd_kernel, or the gfx1250 Gluon kernel with
-    its own ``arg_order``), reusing the resolved kernel when we can.
+):
+    """Launch ``kernel`` (attnres_fwd_kernel, or a gfx1250 Gluon kernel with
+    its own ``arg_order``), reusing the resolved kernel when we can. Returns the
+    compiled kernel.
 
     ``key`` is None when the cache is off, in which case this is just the plain
     ``kernel[grid](...)`` call. The fast path mirrors the tail of
@@ -552,7 +636,7 @@ def _launch_attn_res(
                     None,  # launch_exit_hook
                     *argv,
                 )
-                return
+                return cached
             except TypeError:
                 # CompiledKernel.run's parameter list is Triton's internal launcher
                 # ABI, stable across every version this has been built against but
@@ -577,6 +661,7 @@ def _launch_attn_res(
         if device is None:
             device = driver.active.get_current_device()
         _LAUNCH_CACHE.setdefault(device, {})[key] = compiled
+    return compiled
 
 
 def _build_ptr_table(tensors: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
@@ -794,20 +879,20 @@ def _launch_gate_tdm(
     out_quant_dtype,
     batch_invariant,
 ) -> None:
-    """attn_res_gate on the gfx1250 Gluon TDM kernel."""
+    """attn_res_gate on a gfx1250 Gluon TDM kernel.
+
+    The configuration (num_warps, hence the row layout) is fixed across token
+    counts in batch-invariant mode. For D a multiple of the layout width, the
+    chunk and stream kernels share one per-token arithmetic, so switching
+    between them by token count keeps every token's result unchanged.
+    """
     num_warps, prefetch = _pick_gate_tdm_config(1 if batch_invariant else N)
     res_stride_n, res_stride_l, _ = br.stride()
     fp8_max = _dtype_max(out_quant_dtype) if quant else 1.0
-    argv = (
-        br,  # res_packed
-        pf,  # prefix
-        sw,  # w
-        ow,
-        y,  # o
-        y_scale,  # o_scale
-        hs,  # add_hidden
-        hs2,  # add_hidden2
-        prefix_out,
+    bd = max(256 * num_warps, _next_pow2(D))  # BD: at least one layout repeat
+    head = (br, pf, sw, ow, y, y_scale, hs, hs2, prefix_out)
+    tail = (has_onorm, do_add, do_add2, do_add, quant)  # .., WRITE_PREF, QUANT_FP8
+    scalars = (
         B,
         res_stride_n,
         res_stride_l,
@@ -816,19 +901,12 @@ def _launch_gate_tdm(
         scale,
         fp8_max,  # FP8_MAX
         D,
-        max(256 * num_warps, _next_pow2(D)),  # BD: at least one layout repeat
+        bd,
         num_warps,  # NUM_WARPS
-        prefetch,  # PREFETCH
-        has_onorm,  # HAS_ONORM
-        do_add,  # DO_ADD
-        do_add2,  # DO_ADD2
-        do_add,  # WRITE_PREF
-        quant,  # QUANT_FP8
     )
     if _LAUNCH_CACHE_ENABLED:
         # Everything Triton specializes on, as for the Triton kernel's key.
         key = (
-            "gluon_tdm",
             _tensor_spec(sw),
             _tensor_spec(ow),
             _fresh_tensor_spec(y),
@@ -852,13 +930,75 @@ def _launch_gate_tdm(
             do_add2,
             quant,
             num_warps,
-            prefetch,
         )
     else:
         key = None
+
+    kernel, kernel_name = _GATE_TDM_KERNEL, "gluon_tdm"
+    if _GATE_CHUNK_KERNEL is not None and D % (256 * num_warps) == 0:
+        cus, lds = _device_counts(br.device.index)
+        # The stream kernel pays off once every resident program walks at
+        # least two tokens; it needs the prefix and addends in res_packed's
+        # dtype on 16-byte aligned rows (TDM).
+        if (
+            N >= 2 * cus
+            and all(
+                t.dtype == br.dtype and t.data_ptr() % 16 == 0 for t in (pf, hs, hs2)
+            )
+            and _launch_gate_stream(head, scalars, tail, N, br, ow, num_warps, cus, key)
+        ):
+            return
+        prefetch = _gate_chunk_prefetch(N, cus, lds, bd * br.element_size())
+        kernel, kernel_name = (
+            (_GATE_CHUNK_KERNEL, "gluon_chunk")
+            if prefetch > 2
+            else (_GATE_CHUNK_RT_KERNEL, "gluon_chunk_rt")
+        )
+    if key is not None:
+        key = (kernel_name, prefetch, *key)
     _launch_attn_res(
-        key, N, argv, {"num_warps": num_warps}, _GATE_TDM_KERNEL, _GATE_TDM_ARG_ORDER
+        key,
+        N,
+        (*head, *scalars, prefetch, *tail),
+        {"num_warps": num_warps},
+        kernel,
+        _GATE_TDM_ARG_ORDER,
     )
+
+
+def _launch_gate_stream(head, scalars, tail, N, br, ow, num_warps, cus, key) -> bool:
+    """Launch the stream kernel with as many programs as the CUs hold, if
+    that many programs get at least two tokens each. Returns whether it ran."""
+    has_onorm = tail[0]
+    ow_tdm = has_onorm and ow.dtype == br.dtype and ow.data_ptr() % 16 == 0
+    ring = (_GATE_STREAM_SLOTS, ow_tdm)
+    argv = (*head, N, *scalars, *ring, *tail)
+    # dtypes of res_packed, w, ow, o; D, BD, NUM_WARPS; ring; flags
+    okey = (br.dtype, head[2].dtype, ow.dtype, head[4].dtype, scalars[7:], ring, tail)
+    occupancy = _GATE_STREAM_OCCUPANCY.get(okey)
+    if occupancy is None:
+        # Compile (no launch) to read the register and LDS use. More programs
+        # than the CUs hold would start their fixed token lists late.
+        compiled = _GATE_STREAM_KERNEL.warmup(
+            **dict(zip(_GATE_STREAM_ARG_ORDER, argv)),
+            grid=(1,),
+            num_warps=num_warps,
+        )
+        occupancy = _GATE_STREAM_OCCUPANCY[okey] = _occupancy(compiled, num_warps) or 0
+    grid = cus * occupancy
+    if grid == 0 or N < 2 * grid:
+        return False
+    if key is not None:
+        key = ("gluon_stream", *ring, *key)
+    _launch_attn_res(
+        key,
+        grid,
+        argv,
+        {"num_warps": num_warps},
+        _GATE_STREAM_KERNEL,
+        _GATE_STREAM_ARG_ORDER,
+    )
+    return True
 
 
 def attn_res_gate(
