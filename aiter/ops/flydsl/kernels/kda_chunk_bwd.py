@@ -2368,10 +2368,15 @@ def compile_dhu_mfma(
         def tile_coord(e, transpose):
             """(row, 8-column group) of this thread's e-th vector of a tile.
 
-            A thread holds rows 4 * (tid // 16) + e (e < 4) of one 8-column
-            group, so the transposed LDS write packs its 4 rows per column
-            into one b64 and the row-major one writes each row as one b128.
+            A thread holds 4 rows (e < 4) of one 8-column group, so the
+            transposed LDS write packs its 4 rows per column into one b64 and
+            the row-major one writes each row as one b128. Row-major (kg): 16
+            lanes cover one row's 16 column groups. Transposed (qg / w): 16
+            lanes cover rows 4 l + e of one column group, so their b64 column
+            writes land 8 bytes apart instead of on one bank.
             """
+            if const_expr(transpose):
+                return (tid % 16) * NVT + e, tid // 16
             return (tid // (K // 8)) * NVT + e, tid % (K // 8)
 
         def tile_regs(tensor, it_, transpose):
@@ -2397,24 +2402,22 @@ def compile_dhu_mfma(
                 )
             return out
 
+        # Rows past the chunk hold row 0 instead of zeros: every product they
+        # enter meets a zeroed do / dv2 row or feeds a dropped dv2 row, so the
+        # tiles move to LDS without per-element selects.
         def tile_store(vecs, it_, dst, ld_dst, transpose):
-            _, nv_ = _chunk(it_, T_loc)
-            rows = []
-            for e in range_constexpr(NVT):
-                t_, cv_ = tile_coord(e, transpose)
-                ok = t_ < nv_
-                vals = fx.Vector(vecs[e])
-                rows.append(
-                    [_sel(ok, vals[p].to(fx.Float32), _zero()) for p in range(8)]
-                )
             t_, cv_ = tile_coord(0, transpose)
+            vals = [fx.Vector(vecs[e]) for e in range(NVT)]
             if const_expr(transpose):
                 for p in range_constexpr(8):
-                    col = [rows[e][p] for e in range(NVT)]
-                    _lds_st_vec(dst, (cv_ * 8 + p) * ld_dst + t_, col, BF)
+                    _lds_st_bf16(
+                        dst, (cv_ * 8 + p) * ld_dst + t_, [vals[e][p] for e in range(NVT)]
+                    )
             else:
                 for e in range_constexpr(NVT):
-                    _lds_st_vec(dst, (t_ + e) * ld_dst + cv_ * 8, rows[e], BF)
+                    _lds_st_bf16(
+                        dst, (t_ + e) * ld_dst + cv_ * 8, [vals[e][p] for p in range(8)]
+                    )
 
         # do / dv ([BT, bv] tiles of this V block) and g's last row are
         # prefetched the same way, in 16-byte vectors: thread vector e covers
@@ -2495,7 +2498,20 @@ def compile_dhu_mfma(
             mma.gemm(acc, s_kg, LDQ, s_dhT, LDK, bv, K)
             mma.store(acc, cq_tile)
             gpu.barrier()
-            dv2_3 = vt_view(dv2, it)
+            # Rows past the chunk fall outside the descriptor's range and are
+            # dropped by the hardware: no branches before the next loads.
+            dv2_b = _flat_bounded(
+                dv2,
+                (fx.Int64(row0 + t0) * H + fx.Int64(h)) * V + fx.Int64(v0),
+                (nvalid - 1) * (H * V) + bv,
+                VN,
+            )
+            dv2_3 = fx.Tensor(
+                fx.make_view(
+                    fx.get_iter(dv2_b),
+                    fx.make_layout((BT, bv // VEC, VEC), (H * V, VEC, 1)),
+                )
+            )
             for e in range_constexpr(NDV):
                 t_, cv_ = vt_coord(e)
                 ok = t_ < nvalid
@@ -2507,8 +2523,7 @@ def compile_dhu_mfma(
                     val = _sel(ok, cq[p] + x, _zero())
                     lds_st(s_dv2T, (cv_ * VEC + p) * LDT + t_, val, BF)
                     out.append(val)
-                if ok:
-                    _stv(dv2_3, t_, cv_ * VEC, out, VN)
+                _stv(dv2_3, t_, cv_ * VEC, out, VN)
             gpu.barrier()
 
             # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2, by K halves
