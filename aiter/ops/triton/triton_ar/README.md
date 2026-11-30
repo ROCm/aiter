@@ -5,7 +5,7 @@ aiter CAR, from the wave-split all-reduce kernels of the fused all-reduce + RMSN
 
 | file | |
 |---|---|
-| `triton_ar.py` | `TritonAllReduce(rank, nGPU, max_bytes, one_shot_bytes=64K)`; `register(gloo)`; `ar(x, out=None)` |
+| `triton_ar.py` | `TritonAllReduce(rank, nGPU, max_bytes, one_shot_bytes=64K, fp8=False, device=None)` (device: local GPU, default the current one); `register(gloo)`; `ar(x, out=None)` |
 | `csrc/lamport_ipc.cpp` | uncached IPC inbox; JIT-built into `~/.aiter/triton_ar/torch-<version>/` (`TRITON_AR_BUILD_DIR` overrides) |
 | `bench_ar.py` | graph-replay latency: `triton` (torchrun + gloo), `rccl` and `car` (aiter path, separate process) |
 

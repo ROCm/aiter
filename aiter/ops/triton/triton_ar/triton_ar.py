@@ -406,11 +406,18 @@ class TritonAllReduce:
     """Sum of x over the ranks of the registered group. bf16 / fp16, numel a
     multiple of 8, 16-byte aligned, at most max_bytes. NGPU 2, 4 or 8.
     fp8=True allocates the inboxes of the lossy fp8 all-gather mode, used
-    by ar(x, fp8=True) above one_shot_bytes."""
+    by ar(x, fp8=True) above one_shot_bytes.
+    rank is the position in the group; device is the local GPU (default: the
+    current device). They differ when each process sees only its own GPU."""
 
-    def __init__(self, rank, nGPU, max_bytes=64 << 20, one_shot_bytes=64 << 10, fp8=False):
-        assert nGPU in (2, 4, 8)
+    def __init__(self, rank, nGPU, max_bytes=64 << 20, one_shot_bytes=64 << 10, fp8=False,
+                 device=None):
+        assert nGPU in (2, 4, 8) and 0 <= rank < nGPU
         self.rank, self.nGPU = rank, nGPU
+        if device is None:
+            device = torch.cuda.current_device()
+        dev = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        assert dev.type == "cuda" and dev.index is not None, "device must name one GPU"
         self.max_bytes, self.one_shot_bytes = max_bytes, one_shot_bytes
         max_words = triton.cdiv(max_bytes, 4)
         self.slot1 = triton.cdiv(min(one_shot_bytes, max_bytes) // 4, SLOT_ALIGN) * SLOT_ALIGN
@@ -425,8 +432,7 @@ class TritonAllReduce:
         self.base_q = self.base_f1 + 3 * nGPU * self.slot2
         if fp8:
             self.inbox_bytes += 3 * nGPU * (self.slot2 + self.qslot) * 4
-        self._buf = _load_ipc().UncachedIpcBuffer(rank, nGPU, self.inbox_bytes, 0xFF)
-        dev = torch.device("cuda", rank)
+        self._buf = _load_ipc().UncachedIpcBuffer(rank, nGPU, self.inbox_bytes, 0xFF, dev.index)
         n_prog = max(self.slot1 // BLK1, self.slot2 // min(BLK2, 64))
         self.cnt = torch.zeros((3, n_prog), dtype=torch.int32, device=dev)
         self._bases = None

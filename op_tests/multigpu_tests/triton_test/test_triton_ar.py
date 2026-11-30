@@ -5,13 +5,14 @@
 TritonAllReduce (aiter/ops/triton/triton_ar) vs the fp32 sum: bf16 and fp16,
 sizes across one-shot / two-shot and uneven parts, calls that alternate the
 modes back to back, and a HIP graph replayed with new data. All ranks must
-get the same bits. Runs on 2 and 4 gfx950 GPUs, and with one-shot forced up
-to 4 MB.
+get the same bits. Runs on 2 and 4 gfx950 GPUs, with one-shot forced up to
+4 MB, and with each rank seeing only its own GPU (device 0 in every process).
 
     python3 op_tests/multigpu_tests/triton_test/test_triton_ar.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_ar.py
 """
 import multiprocessing as mp
+import os
 
 import pytest
 import torch
@@ -26,17 +27,19 @@ from aiter.test_common import ensure_spawn_method
 # give uneven two-shot parts.
 SIZES = [8, 1024, 4096, 32768, 32776, 65536, 65544, 262144, 1048576, 1048584,
          8, 4194304, 1024]
-CASES = [(2, None), (4, None), (4, 4 << 20)]  # (GPUs, one_shot_bytes)
+# (GPUs, one_shot_bytes, one visible GPU per rank)
+CASES = [(2, None, False), (4, None, False), (4, 4 << 20, False), (4, None, True)]
 
 SKIP = arch_info.get_arch() != "gfx950"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
 
 
-def _worker(rank, world, init_method, one_shot_bytes):
+def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
     from aiter.ops.triton.triton_ar import TritonAllReduce
 
-    torch.cuda.set_device(rank)
-    dev = torch.device("cuda", rank)
+    local = 0 if own_gpu else rank
+    torch.cuda.set_device(local)
+    dev = torch.device("cuda", local)
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
     try:
         kw = {"one_shot_bytes": one_shot_bytes} if one_shot_bytes else {}
@@ -100,23 +103,57 @@ def _worker(rank, world, init_method, one_shot_bytes):
         dist.destroy_process_group()
 
 
-def _run(world, one_shot_bytes):
+def _run(world, one_shot_bytes, own_gpu):
     from aiter.ops.triton.triton_ar.triton_ar import _load_ipc
 
     _load_ipc()  # build the IPC helper once, before the ranks start
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
-    with mp.Pool(processes=world) as pool:
-        results = [pool.apply_async(_worker, (r, world, init_method, one_shot_bytes))
-                   for r in range(world)]
-        return [f for r in results for f in r.get(timeout=1800)]
+    env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = env.split(",") if env else [str(i) for i in range(torch.cuda.device_count())]
+    # One process per rank. With own_gpu, each starts with HIP_VISIBLE_DEVICES
+    # naming only its GPU (device 0 in that process, so device != rank); it
+    # must be in the environment at spawn, as importing this module already
+    # initializes HIP (arch_info.get_arch()).
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    procs = []
+    saved = os.environ.get("HIP_VISIBLE_DEVICES")
+    try:
+        for r in range(world):
+            if own_gpu:
+                os.environ["HIP_VISIBLE_DEVICES"] = visible[r]
+            p = ctx.Process(target=_proc, args=(queue, r, world, init_method, one_shot_bytes,
+                                                own_gpu))
+            p.start()
+            procs.append(p)
+    finally:
+        if saved is None:
+            os.environ.pop("HIP_VISIBLE_DEVICES", None)
+        else:
+            os.environ["HIP_VISIBLE_DEVICES"] = saved
+    failures = []
+    for _ in range(world):
+        failures += queue.get(timeout=1800)
+    for p in procs:
+        p.join(timeout=60)
+        if p.exitcode != 0:
+            failures.append(f"a rank process exited with code {p.exitcode}")
+    return failures
 
 
-@pytest.mark.parametrize("world,one_shot_bytes", CASES)
-def test_triton_ar(world, one_shot_bytes):
+def _proc(queue, *args):
+    try:
+        queue.put(_worker(*args))
+    except Exception as e:  # report instead of leaving the parent waiting
+        queue.put([f"rank {args[0]}: {type(e).__name__}: {e}"])
+
+
+@pytest.mark.parametrize("world,one_shot_bytes,own_gpu", CASES)
+def test_triton_ar(world, one_shot_bytes, own_gpu):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
-    failures = _run(world, one_shot_bytes)
+    failures = _run(world, one_shot_bytes, own_gpu)
     assert not failures, "\n".join(failures[:20])
 
 
@@ -124,9 +161,10 @@ if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
     if SKIP:
         logger.warning("test_triton_ar skipped: needs gfx950 GPUs")
     else:
-        for world, one_shot_bytes in CASES:
+        for world, one_shot_bytes, own_gpu in CASES:
             if torch.cuda.device_count() < world:
                 logger.warning(f"test_triton_ar: {world} GPUs skipped, not enough GPUs")
                 continue
-            test_triton_ar(world, one_shot_bytes)
-            logger.info(f"test_triton_ar: {world} GPUs, one_shot_bytes={one_shot_bytes} passed")
+            test_triton_ar(world, one_shot_bytes, own_gpu)
+            logger.info(f"test_triton_ar: {world} GPUs, one_shot_bytes={one_shot_bytes}, "
+                        f"own_gpu={own_gpu} passed")
