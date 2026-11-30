@@ -4,7 +4,8 @@
 """Multi-rank correctness and timing for the pre-attention monokernel.
 
 One row per (world_size, profile, rows, heads, K, prep, gemm). Every row checks, on every
-rank and for two consecutive calls (both receive-buffer parities):
+rank and for two consecutive calls (both receive-buffer parities; with --wrap, the two calls
+that take a set of counters across their 32-bit wrap):
   - the fused projections against the host GEMM's standalone prep and maxima GEMMs, bit for
     bit;
   - Q's and K's row factors (the prep's row-factor op) against PyTorch;
@@ -12,8 +13,9 @@ rank and for two consecutive calls (both receive-buffer parities):
     push of the same projections, bit for bit;
 then times one call.
 
-A rank that dies by a signal without reporting an error (MORI's bootstrap port race) reruns
-the world, up to three times.
+A world reruns, up to three times, when no rank reports an error and every rank that died
+by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
+bootstrap port race. A death after that fails the run.
 """
 
 from __future__ import annotations
@@ -154,6 +156,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
     fused_scales = None if gemm == "a6w6" else torch.cat(scales)
     columns = prep.pack_columns(fused_scales, torch.cat(biases), params, heads, n=3 * R)
 
+    _CTX.bootstrapping[rank] = 1
     mono = PreAttentionMonokernel(
         rank=rank,
         world_size=world,
@@ -166,6 +169,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
         valid_kv_len=valid_kv_len,
         gemm=gemm,
     )
+    _CTX.bootstrapping[rank] = 0
 
     # The standalone GEMMs of the same host.
     outs = [
@@ -289,15 +293,24 @@ def _agree(world_size, failure, label):
         raise RuntimeError(f"{label}: failed on rank(s) {failed}")
 
 
+def _before_wrap(mono, counters):
+    """Moves a new session on so that its next two calls take ``counters`` ("blocks": the
+    GEMM's block counters, "workgroups": the per-workgroup counters) across 2**31."""
+    per_call = mono.blocks_per_role if counters == "blocks" else mono.workgroups
+    mono._skip_calls(-(-(2**31) // per_call) - 2)
+
+
 @benchmark()
-def test_monokernel(world_size, profile, rows, heads, K, prep, gemm):
-    label = f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm}"
+def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, wrap):
+    label = f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} wrap={wrap}"
     mono = None
     for step in ("call 1", "call 2"):
         failure = None
         try:
             if mono is None:
                 mono, call, check = _build(profile, rows, heads, K, prep, gemm)
+                if wrap is not None:
+                    _before_wrap(mono, wrap)
             check(step)
         except Exception as exc:  # noqa: BLE001
             failure = exc
@@ -309,7 +322,7 @@ def test_monokernel(world_size, profile, rows, heads, K, prep, gemm):
     return {"gfx": get_gfx_runtime(), "us": us, "TFLOPS": flops / us / 1e6, "err": 0.0}
 
 
-def _run_rank(rank, world_size, port, cases, results):
+def _run_rank(rank, world_size, port, cases, results, bootstrapping):
     os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "12G")
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -323,10 +336,12 @@ def _run_rank(rank, world_size, port, cases, results):
         device_id=device,
     )
     _CTX.rank, _CTX.world_size, _CTX.device = rank, world_size, device
+    _CTX.bootstrapping = bootstrapping
     try:
         _CTX.cpu_group = dist.new_group(backend="gloo")
         torch._C._distributed_c10d._register_process_group("mori", _CTX.cpu_group)
         ms.shmem_torch_process_group_init("mori")
+        bootstrapping[rank] = 0
         rows = []
         with torch.inference_mode():
             for case in cases:
@@ -379,10 +394,14 @@ def _run_world(world_size, cases):
     context = get_context("spawn")
     for attempt in range(1, ATTEMPTS + 1):
         results = context.Queue()
+        # Per rank, set while it bootstraps MORI. Shared memory rather than the queue, as
+        # a rank's last messages are lost when it dies.
+        bootstrapping = context.Array("b", [1] * world_size, lock=False)
         port = _free_port()
         procs = [
             context.Process(
-                target=_run_rank, args=(rank, world_size, port, cases, results)
+                target=_run_rank,
+                args=(rank, world_size, port, cases, results, bootstrapping),
             )
             for rank in range(world_size)
         ]
@@ -393,15 +412,19 @@ def _run_world(world_size, cases):
         if all(code == 0 for code in codes):
             return reports[0][0]
         errors = [error for _, error in reports.values() if error]
-        if errors or not any(code is not None and code < 0 for code in codes):
+        died = [
+            rank for rank, code in enumerate(codes) if code is not None and code < 0
+        ]
+        if errors or not died or not all(bootstrapping[rank] for rank in died):
             raise RuntimeError(
                 f"world {world_size} failed, exit codes {codes}:\n" + "\n".join(errors)
             )
         aiter.logger.warning(
-            "world %d attempt %d: a rank died by a signal (exit codes %s), likely MORI's "
-            "bootstrap port race; rerunning",
+            "world %d attempt %d: rank(s) %s died by a signal while bootstrapping MORI "
+            "(exit codes %s), likely its bootstrap port race; rerunning",
             world_size,
             attempt,
+            died,
             codes,
         )
     raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
@@ -418,7 +441,7 @@ def main():
         type=int,
         nargs="*",
         choices=(2, 4, 8),
-        default=[8],
+        default=[2],
         help="ranks per run",
     )
     parser.add_argument(
@@ -443,8 +466,9 @@ def main():
         "--shapes",
         type=str,
         nargs="*",
-        default=["9472,40,5120"],
-        help="rows per rank, heads and K (Wan2.2 A14B 720p on 8 ranks: 9472,40,5120)",
+        default=["1024,16,2048"],
+        help="rows per rank, heads and K (Wan2.2 A14B 720p on 8 ranks: -w 8 -s "
+        "9472,40,5120)",
     )
     parser.add_argument(
         "--preps",
@@ -464,6 +488,13 @@ def main():
         default=["int8"],
         help="host GEMM: int8 (INT8 4-wave) or a6w6 (MXFP6 A6W6 4-wave)",
     )
+    parser.add_argument(
+        "--wrap",
+        choices=("blocks", "workgroups"),
+        default=None,
+        help="start each case where its two checked calls take the GEMM's block counters "
+        "(blocks) or the per-workgroup counters (workgroups) across 2**31",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the pre-attention monokernel needs gfx950; skipping")
@@ -472,7 +503,7 @@ def main():
     rows = []
     for world_size in args.world_sizes:
         cases = [
-            (profile, m, heads, k, prep, gemm)
+            (profile, m, heads, k, prep, gemm, args.wrap)
             for (m, heads, k), profile, prep, gemm in itertools.product(
                 shapes, args.profiles, args.preps, args.gemms
             )

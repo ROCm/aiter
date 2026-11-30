@@ -25,6 +25,7 @@ from aiter.ops.mha_v4_quant import (
 from .comm_collectives_host_shared import resolve_inbox_flags
 from .communication_ops_host_utils import make_symmetric_heap
 from .kernels.attention_a2a_intranode_kernel import (
+    K_FP6_RECORD_BYTES,
     _transport_bytes,
     make_attention_a2a_dequant_jit,
     make_attention_a2a_jit,
@@ -150,7 +151,7 @@ def _buffer_sizes(
     kv_tiles = (valid_kv_len + 127) // 128
     mxfp4_k_size = heads_local * kv_tiles * 8192
     mxfp4_v_size = heads_local * kv_tiles * 128 * 64 + 64
-    fp6_k_payload_size = heads_local * kv_tiles * 17408 + 256
+    fp6_k_payload_size = heads_local * kv_tiles * K_FP6_RECORD_BYTES + 256
     fp6_v_payload_size = mxfp6_v_raw_buffer_size(1, valid_kv_len, heads_local)
     fp6_k_scale_size = valid_kv_len * heads_local * 4 + 64
     if return_packed and any(codec == "mxfp4" for codec in codecs):

@@ -272,6 +272,15 @@ def _v4_fp6_scale(amax):
     return (amax == 0.0).select(fx.Int32(127), exponent)
 
 
+def v4_fp4_scale(amax):
+    """The E8M0 exponent of an MXFP4 V group from its amax: rounded at half the mantissa,
+    clamped to [0, 255]."""
+    bits = fx.max(amax, fx.Float32(1.0e-12)).bitcast(fx.Int32)
+    scale = ((bits >> 23) & 255) - 2 + ((bits & 0x7FFFFF) > 0x400000).to(fx.Int32)
+    scale = (scale < 0).select(fx.Int32(0), scale)
+    return (scale > 255).select(fx.Int32(255), scale)
+
+
 def _pack_v4_fp6(values, reciprocal):
     codes = [
         fx.Uint32(emit_f32_to_e2m3((values[i] * reciprocal).ir_value()))
@@ -316,7 +325,16 @@ def fp6p_source_token(token):
     return (token & ~63) + frame_token
 
 
-def _k_fp6_scale_slot(token):
+# An MXFP6 K record per (head, 128-token tile): bands a and b, then the scale images A and
+# B, each a byte per (token, group).
+K_FP6_RECORD_BYTES = 17408
+K_FP6_IMAGES_AT = 16384
+K_FP6_IMAGE_BYTES = 512
+
+
+def k_fp6_scale_slot(token):
+    """A token's field in a scale image, without its group: (16, 2, 4):(16, 256, 4) over
+    the tile's 128 tokens."""
     return fx.Int32(
         fx.get_scalar(fx.crd2idx(token & 127, fx.make_layout((16, 2, 4), (16, 256, 4))))
     )
@@ -363,10 +381,10 @@ def _k_fp6_band_view(dst_words, tile_word, token, channel, words_per_token):
 
 
 def _k_fp6_scale_image(dst_bytes, tile_byte, image):
-    tail = _field_view(dst_bytes, tile_byte, 17408)
+    tail = _field_view(dst_bytes, tile_byte, K_FP6_RECORD_BYTES)
     images = fx.make_view(
-        fx.add_offset(fx.get_iter(tail), 16384),
-        fx.make_layout((2, 512), (512, 1)),
+        fx.add_offset(fx.get_iter(tail), K_FP6_IMAGES_AT),
+        fx.make_layout((2, K_FP6_IMAGE_BYTES), (K_FP6_IMAGE_BYTES, 1)),
     )
     return fx.slice(images, (image, None))
 
@@ -398,7 +416,7 @@ def _store_v4_fp6_k(words, scale, dst_words, dst_bytes, tile_word, seq, lane):
         tile_byte = _row_field_offset(tile_word, fx.Int32(0), 4)
         image_a = _k_fp6_scale_image(dst_bytes, tile_byte, 0)
         image_b = _k_fp6_scale_image(dst_bytes, tile_byte, 1)
-        scale_slot = _k_fp6_scale_slot(token)
+        scale_slot = k_fp6_scale_slot(token)
         buf_copy_store(
             image_a,
             _k_fp6_scale_field(scale_slot, group),
@@ -414,10 +432,10 @@ def _store_v4_fp6_k(words, scale, dst_words, dst_bytes, tile_word, seq, lane):
                 fx.Int8,
             )
         elif seq > 0:
-            previous_slot = _k_fp6_scale_slot(previous_token)
+            previous_slot = k_fp6_scale_slot(previous_token)
             previous_tile = _row_field_offset(tile_word, fx.Int32(0), 4) - (
                 token == 0
-            ).select(fx.Int32(17408), fx.Int32(0))
+            ).select(fx.Int32(K_FP6_RECORD_BYTES), fx.Int32(0))
             buf_copy_store(
                 _k_fp6_scale_image(dst_bytes, previous_tile, 1),
                 _k_fp6_scale_field(previous_slot, previous_channel),
@@ -860,7 +878,9 @@ def make_attention_a2a_kernel(
             trimmed_numel = valid_kv_len * heads_local * head_dim
             if const_expr(mode == "k" and codec != "mxfp8"):
                 dst_bytes_extent = (
-                    heads_local * k_tiles * (17408 if codec == "mxfp6" else 8192)
+                    heads_local
+                    * k_tiles
+                    * (K_FP6_RECORD_BYTES if codec == "mxfp6" else 8192)
                 )
             elif const_expr(mode == "k"):
                 dst_bytes_extent = _transport_bytes(trimmed_numel, codec)
@@ -1287,14 +1307,14 @@ def make_attention_a2a_kernel(
                         tile_byte = _row_field_offset(tile_word, fx.Int32(0), 4)
                         image_a = _k_fp6_scale_image(output[3], tile_byte, 0)
                         image_b = _k_fp6_scale_image(output[3], tile_byte, 1)
-                        scale_slot = _k_fp6_scale_slot(token)
+                        scale_slot = k_fp6_scale_slot(token)
                         previous_token, previous_channel = _k_fp6_predecessor(
                             full_seq, channel
                         )
-                        previous_slot = _k_fp6_scale_slot(previous_token)
+                        previous_slot = k_fp6_scale_slot(previous_token)
                         previous_tile = _row_field_offset(tile_word, fx.Int32(0), 4) - (
                             token == 0
-                        ).select(fx.Int32(17408), fx.Int32(0))
+                        ).select(fx.Int32(K_FP6_RECORD_BYTES), fx.Int32(0))
                         if const_expr(staged):
                             tail_view = shared.k_tail.view(
                                 fx.make_layout(
@@ -2358,16 +2378,7 @@ def make_attention_a2a_kernel(
                                             buf_copy_load(pair_row, i, fx.Float32),
                                             buf_copy_load(peer_row, i, fx.Float32),
                                         )
-                                bits = fx.max(amax, fx.Float32(1.0e-12)).bitcast(
-                                    fx.Int32
-                                )
-                                scale = (
-                                    ((bits >> 23) & 255)
-                                    - 2
-                                    + ((bits & 0x7FFFFF) > 0x400000).to(fx.Int32)
-                                )
-                                scale = (scale < 0).select(fx.Int32(0), scale)
-                                scale = (scale > 255).select(fx.Int32(255), scale)
+                                scale = v4_fp4_scale(amax)
                                 reciprocals.append(
                                     ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
                                 )

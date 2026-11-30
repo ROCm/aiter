@@ -19,21 +19,26 @@ from flydsl.expr import math as fmath
 from aiter.ops.mha_v4 import AttentionPack
 
 from .attention_a2a_codecs import (
+    K_FP6_IMAGE_BYTES,
+    K_FP6_IMAGES_AT,
+    K_FP6_RECORD_BYTES,
     fp6p_source_token,
+    k_fp6_scale_slot,
     pack_int8_pair,
     pack_transport_pair,
     pack_transport_words,
     pack_v4_v_pair,
     transport_scale,
+    v4_fp4_scale,
     v4_fp6_scale,
     v4_fp8_scale,
 )
+from .qk_prep import HEAD_DIM
 from .quant_utils import emit_f32_to_e2m3_native
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 THREADS = 256
 UNROLL = 8  # 16-byte loads each thread has in flight
-HEAD_DIM = 128
 
 
 def make_row_quantize(
@@ -44,8 +49,6 @@ def make_row_quantize(
     heads_local,
     workgroups,
     factors=True,
-    first=0,
-    count=None,
 ):
     """quantize(values, factors, staging, scratch, scales) for one role.
 
@@ -54,14 +57,13 @@ def make_row_quantize(
     an MX row codec (``scales`` unused); tiled codecs have their own functions below.
     ``factors`` (the argument): address of the row factors of the role's rows, read for Q/K
     when ``factors`` (the option) is set. ``staging`` points at this role's staging, one
-    ``layout.stage_bytes`` block per destination. With ``first``/``count``, only a
-    workgroup's rows bid + i * workgroups for i in [first, first + count).
+    ``layout.stage_bytes`` block per destination.
     """
     codec, kind = layout.codec, layout.scale
     has_factor = layout.role < 2 and factors
     if codec == "mxfp6" and layout.role < 2:
         return _make_fp6_quantize(
-            layout, rank, world, rows, heads_local, workgroups, has_factor, first, count
+            layout, rank, world, rows, heads_local, workgroups, has_factor
         )
     if codec == "mxfp6_p" and layout.role == 2:
         return _make_fp6p_v_quantize(layout, rank, world, rows, heads_local, workgroups)
@@ -69,7 +71,7 @@ def make_row_quantize(
         return _make_fp4_v_quantize(layout, rank, world, rows, heads_local, workgroups)
     if kind == "channel":
         return _make_channel_quantize(
-            layout, rank, world, rows, heads_local, workgroups, first, count
+            layout, rank, world, rows, heads_local, workgroups
         )
     if codec not in ("e4m3", "int8", "e4m3_pc", "mxfp8", "mxfp4"):
         raise NotImplementedError(f"row codec {codec} for {'QKV'[layout.role]}")
@@ -84,8 +86,7 @@ def make_row_quantize(
     channels = heads_local * HEAD_DIM  # one destination's share of a token row
     dest_units = channels // 8
     chunks = world * dest_units
-    if count is None:
-        count = (rows + workgroups - 1) // workgroups - first
+    count = (rows + workgroups - 1) // workgroups
     units = count * chunks
     trips = (units + THREADS * UNROLL - 1) // (THREADS * UNROLL)
     row_bytes = dest_units * unit_bytes
@@ -109,9 +110,7 @@ def make_row_quantize(
             unit = (trip * UNROLL + u) * THREADS + tid
             local = unit // chunks
             # Units past the range get a row past the end, so one test covers both.
-            row = (local < count).select(
-                bid + (local + first) * workgroups, fx.Int32(rows)
-            )
+            row = (local < count).select(bid + local * workgroups, fx.Int32(rows))
             chunk = unit % chunks
             valid = row < min(rows, sequence_end)
             row = valid.select(row, fx.Int32(0))
@@ -186,10 +185,10 @@ def make_row_quantize(
                     data = (data * layout.multiplier).to(fx.BFloat16).to(fx.Float32)
                 amax = fx.Float32(0.0)
                 for i in range_constexpr(8):
-                    amax = amax.maximumf(fmath.absf(data[i]))
+                    amax = fx.max(amax, fmath.absf(data[i]))
                 amax = valid.select(amax, fx.Float32(0.0))
                 for shift in (1, 2):
-                    amax = amax.maximumf(amax.shuffle_xor(shift, 64))
+                    amax = fx.max(amax, fx.gpu.shuffle_xor(amax, shift, 64))
                 if const_expr(codec == "mxfp8"):
                     scale = v4_fp8_scale(amax, False)
                 else:
@@ -227,9 +226,7 @@ def make_row_quantize(
     return quantize
 
 
-def _make_channel_quantize(
-    layout, rank, world, rows, heads_local, workgroups, first=0, count=None
-):
+def _make_channel_quantize(layout, rank, world, rows, heads_local, workgroups):
     """Per-channel E4M3 V as the op's push: each value divided by its destination's
     descale of the channel (``scales``: address of the [world][heads_local * 128] FP32
     descales). Thread t keeps chunks t, t + THREADS, ... of 8 channels and their descales,
@@ -238,8 +235,7 @@ def _make_channel_quantize(
     dest_chunks = channels // 8
     chunks = world * dest_chunks
     per_thread = (chunks + THREADS - 1) // THREADS
-    if count is None:
-        count = (rows + workgroups - 1) // workgroups - first
+    count = (rows + workgroups - 1) // workgroups
     trips = (count + UNROLL - 1) // UNROLL
     sequence_end = layout.sequence - rank * rows
 
@@ -253,9 +249,7 @@ def _make_channel_quantize(
 
         def load(chunk, live, trip, u):
             local = trip * UNROLL + u
-            row = (local < count).select(
-                bid + (local + first) * workgroups, fx.Int32(rows)
-            )
+            row = (local < count).select(bid + local * workgroups, fx.Int32(rows))
             valid = live & (row < min(rows, sequence_end))
             row = valid.select(row, fx.Int32(0))
             return (
@@ -303,14 +297,7 @@ def _make_channel_quantize(
     return quantize
 
 
-FP6_RECORD = (
-    17408  # bytes per (head, 128-token tile) of FP6 K: bands a and b, scale images A, B
-)
-
-
-def _make_fp6_quantize(
-    layout, rank, world, rows, heads_local, workgroups, has_factor, first=0, count=None
-):
+def _make_fp6_quantize(layout, rank, world, rows, heads_local, workgroups, has_factor):
     """MXFP6 Q (dense) or K (tiled) as the op's native gfx950 transport: one lane per
     32-value group (token, head, group of 32 channels), packed by
     v_cvt_scalef32_2xpk16_fp6_f32.
@@ -322,8 +309,7 @@ def _make_fp6_quantize(
     role = layout.role
     dest_groups = heads_local * HEAD_DIM // 32
     groups = world * dest_groups  # per token row
-    if count is None:
-        count = (rows + workgroups - 1) // workgroups - first
+    count = (rows + workgroups - 1) // workgroups
     per_trip = UNROLL // 4  # groups per thread per trip: four 16-byte loads each
     trips = (count * groups + THREADS * per_trip - 1) // (THREADS * per_trip)
     sequence_end = layout.sequence - rank * rows
@@ -331,10 +317,6 @@ def _make_fp6_quantize(
     row_bytes = dest_groups * 24
     # Q and K both keep token-major E8M0 scales; K's images in its records repeat them.
     scale_stage = next(part.stage for part in layout.ranges if part.region == "scale")
-
-    def scale_slot(token):
-        # A's and B's field of a token: (16, 2, 4):(16, 256, 4) over the tile's 128 tokens.
-        return (token % 16) * 16 + (token // 16 % 2) * 256 + (token // 32) * 4
 
     @flyc.jit
     def quantize(values, factors, staging, scratch, scales):
@@ -349,9 +331,7 @@ def _make_fp6_quantize(
         def load(trip, u):
             unit = (trip * per_trip + u) * THREADS + tid
             local = unit // groups
-            row = (local < count).select(
-                bid + (local + first) * workgroups, fx.Int32(rows)
-            )
+            row = (local < count).select(bid + local * workgroups, fx.Int32(rows))
             chunk = unit % groups
             valid = row < min(rows, sequence_end)
             row = valid.select(row, fx.Int32(0))
@@ -384,7 +364,7 @@ def _make_fp6_quantize(
                 vals = vals + [data[i] for i in range(8)]
             amax = fx.Float32(0.0)
             for value in vals:
-                amax = amax.maximumf(fmath.absf(value))
+                amax = fx.max(amax, fmath.absf(value))
             scale = v4_fp6_scale(amax)
             reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
             vals = [value * reciprocal for value in vals]
@@ -414,7 +394,8 @@ def _make_fp6_quantize(
                 record = (
                     base
                     + fx.Int64(head) * layout.head_stage
-                    + fx.Int64(token // 128 - layout.first_tile + 1) * FP6_RECORD
+                    + fx.Int64(token // 128 - layout.first_tile + 1)
+                    * K_FP6_RECORD_BYTES
                 )
                 first_word = record + fx.Int64(
                     ((tok // 32) * 512 + group * 128 + (tok % 32) * 4) * 4
@@ -422,13 +403,21 @@ def _make_fp6_quantize(
                 last_word = record + fx.Int64(
                     (2048 + (tok // 32) * 256 + group * 64 + (tok % 32) * 2) * 4
                 )
-                scale_at = record + fx.Int64(16384 + scale_slot(tok) + group)
+                scale_at = record + fx.Int64(
+                    K_FP6_IMAGES_AT + k_fp6_scale_slot(tok) + group
+                )
                 # B one group back in (token, group) order; a tile's first group writes
                 # the last byte of the previous record.
                 flat = tok * 4 + group
                 previous = (flat > 0).select(flat - 1, fx.Int32(0))
                 image_b = (flat > 0).select(
-                    record + fx.Int64(16896 + scale_slot(previous // 4) + previous % 4),
+                    record
+                    + fx.Int64(
+                        K_FP6_IMAGES_AT
+                        + K_FP6_IMAGE_BYTES
+                        + k_fp6_scale_slot(previous // 4)
+                        + previous % 4
+                    ),
                     record - 1,
                 )
                 image_b = (token * 4 + group > 0).select(image_b, spare)
@@ -542,17 +531,10 @@ def _make_fp4_v_quantize(layout, rank, world, rows, heads_local, workgroups):
                 halves = quarters[quarter]
                 reciprocals = []
                 for i in range_constexpr(8):
-                    amax = fmath.absf(halves[0][i]).maximumf(fmath.absf(halves[1][i]))
+                    amax = fx.max(fmath.absf(halves[0][i]), fmath.absf(halves[1][i]))
                     for shift in (4, 8, 16, 32):
-                        amax = amax.maximumf(amax.shuffle_xor(shift, 64))
-                    bits = amax.maximumf(fx.Float32(1.0e-12)).bitcast(fx.Int32)
-                    scale = (
-                        ((bits >> 23) & 255)
-                        - 2
-                        + ((bits & 0x7FFFFF) > 0x400000).to(fx.Int32)
-                    )
-                    scale = (scale < 0).select(fx.Int32(0), scale)
-                    scale = (scale > 255).select(fx.Int32(255), scale)
+                        amax = fx.max(amax, fx.gpu.shuffle_xor(amax, shift, 64))
+                    scale = v4_fp4_scale(amax)
                     reciprocals.append(
                         ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
                     )
@@ -610,10 +592,6 @@ def _make_fp6p_v_quantize(layout, rank, world, rows, heads_local, workgroups):
     and, per 64-token frame, the 32 tokens of half lane // 32. Tokens past the sequence
     repeat its last one. Payload: six words at frame row warp * 2 + frame, lane * 6;
     scales byte [frame][lane][warp] of the tile's 512."""
-    if rows % 64:
-        raise NotImplementedError(
-            "packed FP6 V with frames across ranks (the op's split V exchange)"
-        )
     channels = world * heads_local * HEAD_DIM  # a V row
     tiles_here = layout.head_stage // FP6P_RECORD
     items = world * heads_local * tiles_here
@@ -667,7 +645,7 @@ def _make_fp6p_v_quantize(layout, rank, world, rows, heads_local, workgroups):
                 vals = frames[frame]
                 amax = fx.Float32(0.0)
                 for value in vals:
-                    amax = amax.maximumf(fmath.absf(value))
+                    amax = fx.max(amax, fmath.absf(value))
                 scale = v4_fp6_scale(amax)
                 reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
                 vals = [value * reciprocal for value in vals]

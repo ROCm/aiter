@@ -27,7 +27,11 @@ import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
 from flydsl.expr import const_expr, range_constexpr
 
-from .communication_ops_utils import spin_until_ge_i32_agent, spin_until_ge_i64
+from .communication_ops_utils import (
+    _to_ptr_global,
+    load_i32_global_agent,
+    spin_until_ge_i64,
+)
 from .pre_attention_monokernel_quant import THREADS, make_row_quantize
 from .qk_prep import HEAD_DIM
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
@@ -61,6 +65,18 @@ FACTORS = 64
 
 def _align(value, to=256):
     return (value + to - 1) // to * to
+
+
+@flyc.jit
+def _spin_until_reached(addr_i64, target):
+    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``. The
+    counters are never reset and wrap at 2**32 as ``target`` does, so the wait compares
+    their difference, which stays within 2**31 of the target."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur - target < fx.Int32(0):
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
 
 
 def _head_chunks(table, base, count):
@@ -180,10 +196,7 @@ def make_hooks(
         raise ValueError(f"V channels {pc_channels} must be a multiple of {THREADS}")
 
     def gptr(address, dtype):
-        return fx.inttoptr(
-            fx.PointerType.get(dtype.ir_type, fx.AddressSpace.Global, 8),
-            fx.Int64(address),
-        )
+        return _to_ptr_global(address, dtype, dtype.width // 8)
 
     def load_f32(address):
         return fx.Float32(fx.generic_load(gptr(address, fx.Float32)))
@@ -203,7 +216,7 @@ def make_hooks(
 
     def wave_max(value):
         for shift in (32, 16, 8, 4, 2, 1):
-            value = value.maximumf(value.shuffle_xor(shift, 64))
+            value = fx.max(value, fx.gpu.shuffle_xor(value, shift, 64))
         return value
 
     def workgroup_peak(own, role, tid, d):
@@ -225,7 +238,7 @@ def make_hooks(
             peak = load_f32(
                 own + (ctl + PEAKS) + ((role * workgroups + fx.Int64(wg)) * 8 + d) * 4
             )
-            value = value.maximumf(live.select(peak, fx.Float32(0.0)))
+            value = fx.max(value, live.select(peak, fx.Float32(0.0)))
         return wave_max(value)
 
     def parity(generation):
@@ -271,7 +284,7 @@ def make_hooks(
             counters,
         ) = unpack(role, args)
         if tid == 0:
-            spin_until_ge_i32_agent(aux + role * 4, gen * blocks_per_role)
+            _spin_until_reached(aux + role * 4, gen * blocks_per_role)
         fx.barrier()
         fx.memory_fence(
             ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -304,12 +317,12 @@ def make_hooks(
                 for d in range_constexpr(world):
                     peak = maxima[d * heads_local]
                     for h in range_constexpr(1, heads_local):
-                        peak = peak.maximumf(maxima[d * heads_local + h])
+                        peak = fx.max(peak, maxima[d * heads_local + h])
                     peak = valid.select(peak * factor, fx.Float32(0.0))
                     if const_expr(chunk == 0):
                         lane_peaks[d] = peak
                     else:
-                        lane_peaks[d] = lane_peaks[d].maximumf(peak)
+                        lane_peaks[d] = fx.max(lane_peaks[d], peak)
         if const_expr(kinds[role] == "tensor"):
             peaks = [wave_max(lane_peaks[d]) for d in range(world)]
             if tid == 0:
@@ -352,7 +365,7 @@ def make_hooks(
             if const_expr(tile_amax):
                 # The tile hooks' atomics land before each block is counted.
                 if tid == 0:
-                    spin_until_ge_i32_agent(aux + role * 4, gen * blocks_per_role)
+                    _spin_until_reached(aux + role * 4, gen * blocks_per_role)
                 fx.barrier()
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Acquire,
@@ -360,7 +373,7 @@ def make_hooks(
                 )
             else:
                 if tid == 0:
-                    spin_until_ge_i32_agent(counters + AMAXED, gen * workgroups)
+                    _spin_until_reached(counters + AMAXED, gen * workgroups)
                 fx.barrier()
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Acquire,
@@ -389,8 +402,9 @@ def make_hooks(
                     else:
                         local = load_f32(own + (ctl + WAVE_AMAX) + d * 4)
                         for wave in range_constexpr(1, THREADS // 64):
-                            local = local.maximumf(
-                                load_f32(own + (ctl + WAVE_AMAX) + (wave * 8 + d) * 4)
+                            local = fx.max(
+                                local,
+                                load_f32(own + (ctl + WAVE_AMAX) + (wave * 8 + d) * 4),
                             )
                     fx.generic_store(
                         gptr(
@@ -425,13 +439,14 @@ def make_hooks(
                 )
                 maximum = fx.Float32(0.0)
                 for src in range_constexpr(world):
-                    maximum = maximum.maximumf(
+                    maximum = fx.max(
+                        maximum,
                         load_f32(
                             own
                             + ctl
                             + AMAX_VAL
                             + ((role * 8 + src) * 8 + fx.Int64(dst)) * 4
-                        )
+                        ),
                     )
                 # As the op's per-tensor push: E4M3 Q/K amax * (1 / 448), E4M3 V amax / 448,
                 # INT8 amax / 127, and 1 for an all-zero tensor.
@@ -481,7 +496,7 @@ def make_hooks(
             counters,
         ) = unpack(role, args)
         if tid == 0:
-            spin_until_ge_i32_agent(aux + role * 4, gen * blocks_per_role)
+            _spin_until_reached(aux + role * 4, gen * blocks_per_role)
         fx.barrier()
         fx.memory_fence(
             ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -494,10 +509,11 @@ def make_hooks(
             table = ptr_buf_tensor(aux + plan.vpc, fx.Float32)
             maximum = fx.Float32(0.0)
             for half in range_constexpr(plan.half_blocks):
-                maximum = maximum.maximumf(
+                maximum = fx.max(
+                    maximum,
                     fx.Float32(
                         buf_copy_load(table, half * pc_channels + ch, fx.Float32)
-                    )
+                    ),
                 )
             for peer in range_constexpr(world):
                 fx.generic_store(
@@ -515,7 +531,7 @@ def make_hooks(
             count(own + ctl + PC_COUNT)
         if bid == coord:
             if tid == 0:
-                spin_until_ge_i32_agent(own + ctl + PC_COUNT, gen * workgroups)
+                _spin_until_reached(own + ctl + PC_COUNT, gen * workgroups)
             fx.barrier()
             if tid < world:
                 peer = tid
@@ -535,15 +551,16 @@ def make_hooks(
                 ch = tid + k * THREADS
                 maximum = fx.Float32(0.0)
                 for src in range_constexpr(world):
-                    maximum = maximum.maximumf(
+                    maximum = fx.max(
+                        maximum,
                         load_f32(
                             own
                             + (ctl + pc_val)
                             + (fx.Int64(src) * pc_channels + fx.Int64(ch)) * 4
-                        )
+                        ),
                     )
                 # As the op's per-channel push: zero channels clamp to 1e-12, then * (1 / 448).
-                scale = maximum.maximumf(fx.Float32(1.0e-12)) * fx.Float32(1.0 / 448.0)
+                scale = fx.max(maximum, fx.Float32(1.0e-12)) * fx.Float32(1.0 / 448.0)
                 fx.generic_store(
                     gptr(aux + plan.scale_pc + fx.Int64(ch) * 4, fx.Float32), scale
                 )
@@ -589,7 +606,7 @@ def make_hooks(
         kind = kinds[role]
         if const_expr(kind != "block"):
             if tid == 0:
-                spin_until_ge_i32_agent(counters + READY, gen)
+                _spin_until_reached(counters + READY, gen)
             fx.barrier()
             fx.memory_fence(
                 ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -615,7 +632,7 @@ def make_hooks(
         # Workgroups go to the XCDs round robin, so the last xcds cover every L2.
         if bid >= workgroups - xcds:
             if tid == 0:
-                spin_until_ge_i32_agent(counters + DONE, gen * workgroups)
+                _spin_until_reached(counters + DONE, gen * workgroups)
                 # Every row is in some L2: write this XCD's back for the copy engines.
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Release,
@@ -645,7 +662,7 @@ def make_hooks(
         sdma = cco.DevComm(dc).sdma()
         if bid == coord:
             if tid == 0:
-                spin_until_ge_i32_agent(counters + FLUSHED, gen * xcds)
+                _spin_until_reached(counters + FLUSHED, gen * xcds)
             fx.barrier()
             if tid < world:
                 peer = tid
@@ -738,7 +755,8 @@ def make_hooks(
                 row = fx.Int32(row_base) + lane + r * 64
                 valid = row < rows
                 row = valid.select(row, fx.Int32(0))
-                peak = peak.maximumf(
+                peak = fx.max(
+                    peak,
                     valid.select(
                         fx.Float32(
                             buf_copy_load(
@@ -746,7 +764,7 @@ def make_hooks(
                             )
                         ),
                         fx.Float32(0.0),
-                    )
+                    ),
                 )
             peak = wave_max(peak)
             if lane == 0:
