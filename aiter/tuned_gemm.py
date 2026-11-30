@@ -499,6 +499,15 @@ def _gemm_a16w16(
     otype = otype if otype is not None else inp_view.dtype
     if out is not None and out.dtype != otype:
         raise ValueError(f"gemm_a16w16: out is {out.dtype} but otype is {otype}")
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: backends reject a zero dimension (the gfx1250 FlyDSL TDM
+        # validator raises on it), and an M=0 shape is not worth recording.
+        shape = (*A.shape[:-1], n)
+        if out is not None:
+            return out.view(shape)
+        return torch.empty(shape, dtype=otype, device=A.device)
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
