@@ -10,6 +10,12 @@ name carries the tile: ``t`` rows a workgroup, ``nb`` 16-column blocks, ``ks``
 split-K workgroups, ``kw`` K-waves, ``wn`` N-waves and ``d`` K steps of weight
 loads in flight. Weight loads are non-temporal and the activation goes to LDS by
 TDM. The values differ from the other kernels' only by the FP32 K order.
+
+The balanced decode kernel (kernels/mxfp8_skdec_gemm_gfx1250.py) is a second tuned
+kernel here (``flydsl_mxfp8_32_bpreshuffle_skdec_*``): ``t`` rows a workgroup,
+``c`` workgroups a cluster sharing ``q`` 16-column blocks in equal K-step runs,
+``w`` waves, ``d`` K steps of weight loads in flight a wave, ``_mc`` the cluster's
+activation by multicast.
 """
 
 from __future__ import annotations
@@ -201,5 +207,145 @@ def run_gemm_a8w8_mxfp8_32_decode_gfx1250(
         m, XQ.stride(0), mpad, fx.Stream(stream),
         *spec,
         specialization_key=("mxfp8_32_decode", XQ.device.index) + spec,
+    )  # fmt: skip
+    return Out
+
+
+# ---- balanced (stream-K over 16-column blocks) decode kernel ----
+MX32_SKDEC_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_skdec"
+_SKDEC_NAME_RE = re.compile(
+    rf"^{re.escape(MX32_SKDEC_NAME_PREFIX)}_t(?P<tile_m>\d+)_c(?P<C>\d+)_q(?P<Q>\d+)"
+    r"_w(?P<W>\d+)_d(?P<D>\d+)(?P<mc>_mc)?$"
+)
+
+
+def mxfp8_32_skdec_kernel_name(tile_m, C, Q, W, D, mc=0) -> str:
+    return (
+        f"{MX32_SKDEC_NAME_PREFIX}_t{tile_m}_c{C}_q{Q}_w{W}_d{D}{'_mc' if mc else ''}"
+    )
+
+
+def parse_mxfp8_32_skdec_kernel_name(name: str) -> dict | None:
+    m = _SKDEC_NAME_RE.fullmatch(name)
+    if m is None:
+        return None
+    cfg = {k: int(v) for k, v in m.groupdict().items() if k != "mc"}
+    cfg["mc"] = int(m.group("mc") is not None)
+    return cfg
+
+
+@functools.lru_cache(maxsize=4096)
+def mxfp8_32_skdec_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -> bool:
+    cfg = parse_mxfp8_32_skdec_kernel_name(kernel_name)
+    if cfg is None or M <= 0 or N % 32 or K % 128:
+        return False
+    from .kernels.mxfp8_skdec_gemm_gfx1250 import skdec_config_error
+
+    cfg = dict(cfg)
+    mc = cfg.pop("mc")
+    return skdec_config_error(N, K, **cfg) is None and not (mc and cfg["C"] == 1)
+
+
+# (W waves, D K steps in flight) offered per cluster shape
+_SKDEC_WAVES = ((16, 3), (8, 6), (8, 8), (4, 12))
+_SKDEC_MAX_WGS = 256  # one workgroup a CU on MI455X
+
+
+def mxfp8_32_skdec_candidates(M: int, N: int, K: int) -> list[str]:
+    """Balanced decode kernelNames the tuner times: a 16-row tile up to M 16, else
+    32-row tiles (one workgroup set per 32 rows); 1, 2, 4 or 8 workgroups a cluster over Q 16-column blocks (each rank
+    streams at least one whole block, at most 256 workgroups a row set; the
+    largest grid per cluster size, and the two largest without a cluster), with
+    and without sharing the activation by multicast, at four wave / depth shapes."""
+    if not 0 < M <= _CANDIDATE_MAX_M or N % 32 or K % 512:
+        return []
+    nblk, steps = N // 16, K // 128
+    tile_m = 16 if M <= 16 else 32
+    names = []
+    for c in (1, 2, 4, 8):
+        qs = [
+            q
+            for q in range(1, nblk + 1)
+            if nblk % q == 0
+            and (q * steps) % c == 0
+            and (c == 1 or q * steps // c >= steps)
+            and c * (nblk // q) <= _SKDEC_MAX_WGS
+        ]
+        for q in sorted(qs, key=lambda q: -c * (nblk // q))[: 2 if c == 1 else 1]:
+            for w, d in _SKDEC_WAVES:
+                for mc in (0, 1) if c > 1 else (0,):
+                    names.append(mxfp8_32_skdec_kernel_name(tile_m, c, q, w, d, mc))
+    return [n for n in names if mxfp8_32_skdec_kernel_launchable(n, M, N, K)]
+
+
+@functools.cache
+def _skdec_launcher():
+    from .kernels.mxfp8_skdec_gemm_gfx1250 import launch_mxfp8_skdec_gemm
+
+    return launch_mxfp8_skdec_gemm
+
+
+def run_gemm_a8w8_mxfp8_32_skdec_gfx1250(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    Out: torch.Tensor,
+    kernel_name: str,
+) -> torch.Tensor:
+    """As run_gemm_a8w8_mxfp8_32_decode_gfx1250, for the balanced kernel."""
+    import flydsl.expr as fx
+
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    if not mxfp8_32_skdec_kernel_launchable(kernel_name, max(m, 1), n, k):
+        raise ValueError(
+            f"[FlyDSL gfx1250 skdec] {kernel_name!r} cannot run N={n} K={k}"
+        )
+    cfg = parse_mxfp8_32_skdec_kernel_name(kernel_name)
+    if (
+        XQ.element_size() != 1
+        or tuple(WQ.shape) != (n, k)
+        or XQ.stride(1) != 1
+        or XQ.stride(0) % 16
+        or tuple(x_scale.shape) != (m, k // 32)
+        or not x_scale.is_contiguous()
+        or tuple(w_scale.shape) != (n, k // 32)
+        or not (WQ.is_contiguous() and w_scale.is_contiguous())
+        or Out.dtype != torch.bfloat16
+        or tuple(Out.shape) != (m, n)
+        or not Out.is_contiguous()
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250 skdec] needs an fp8 A with a 16-byte row stride, "
+            "contiguous B and scales, and a contiguous bf16 C"
+        )
+    if m == 0:
+        return Out
+    tile_m = cfg["tile_m"]
+    mgroups = (m + tile_m - 1) // tile_m
+    slab = _slab(XQ.device, mgroups * n * tile_m) if cfg["C"] > 1 else Out
+    stream = torch.cuda.current_stream(XQ.device)
+    # Every weight byte is read once (one M group) -> non-temporal loads; several
+    # M groups read it once each, and the later ones should find it cached.
+    spec = (
+        n,
+        k,
+        tile_m,
+        cfg["C"],
+        cfg["Q"],
+        cfg["W"],
+        cfg["D"],
+        cfg["mc"],
+        int(mgroups == 1),
+    )
+    _run_compiled(
+        _skdec_launcher(),
+        ptr_arg(XQ), ptr_arg(x_scale), ptr_arg(WQ), ptr_arg(w_scale), ptr_arg(Out), ptr_arg(slab),
+        m, XQ.stride(0), fx.Stream(stream),
+        *spec,
+        specialization_key=("mxfp8_32_skdec", XQ.device.index) + spec,
     )  # fmt: skip
     return Out

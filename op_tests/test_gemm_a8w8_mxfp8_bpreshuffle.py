@@ -55,7 +55,7 @@ RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
 
 # gfx1250 decode kernel checks: ragged, one-tile and multi-tile M.
 DECODE_MNK = [(1, 6144, 2048), (8, 6144, 2048), (33, 6144, 2048), (128, 6144, 2048)]
-DECODE_MNK += [(8, 2304, 6144)]
+DECODE_MNK += [(8, 2304, 6144), (24, 6144, 3072)]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -178,6 +178,7 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
         "flydsl_bmm_mxfp8_32_wmma_t16x32x128_mw1_nw2_nb2_sk1_cm1_cn1",
         "flydsl_mxfp8_32_bpreshuffle_stream_t16x16_wn1_wk4_sk1_d4",
         "flydsl_mxfp8_32_bpreshuffle_decode_t16_nb2_ks1_kw1_wn1_d1",
+        "flydsl_mxfp8_32_bpreshuffle_skdec_t16_c1_q2_w4_d1",
     )
     x, w = (torch.empty((r, k), dtype=torch.uint8, device="cpu") for r in (m, n))
     xs, ws = (
@@ -223,15 +224,16 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
 
 @benchmark()
 def test_gfx1250_decode_kernels(m, n, k, dtype=dtypes.bf16):
-    """Every decode kernel the gfx1250 tuner offers for the shape, launched as a
-    tuned row launches it (the B = 1 batched runner), against the fp32
-    reference; rows past M must stay unwritten."""
+    """Every decode and balanced decode kernel the gfx1250 tuner offers for the
+    shape, launched as a tuned row launches it (the B = 1 batched runner),
+    against the fp32 reference; rows past M must stay unwritten."""
     from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
     from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
         mxfp8_32_decode_candidates,
+        mxfp8_32_skdec_candidates,
     )
 
-    names = mxfp8_32_decode_candidates(m, n, k)
+    names = mxfp8_32_decode_candidates(m, n, k) + mxfp8_32_skdec_candidates(m, n, k)
     assert names, f"no decode kernel for M={m} N={n} K={k}"
     x = torch.randn(m, k, dtype=dtypes.bf16)
     weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
