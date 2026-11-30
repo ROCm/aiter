@@ -69,9 +69,6 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     input_guard,
     tensor_cache,
 )
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
-    prepare_chunk_indices,
-)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
@@ -1141,7 +1138,6 @@ def _tile_table(cu_seqlens: torch.Tensor, chunk_indices: torch.Tensor, C: int):
 @functools.lru_cache(maxsize=64)
 def _seg_plan(seqs, C, L, H, taper):
     nchs = [triton.cdiv(e - b, C) for b, e in seqs]
-    # an empty sequence gets one zero-chunk segment (cdiv(0, L) - 1 gave it L chunks)
     lens = [[L] * (max(n - 1, 0) // L) + [n - L * (max(n - 1, 0) // L)] for n in nchs]
     longest = max(nchs)
     k = nchs.count(longest)
@@ -1631,11 +1627,11 @@ def flash_kda_fwd(
                 )
             bounds = list((c_int * (N + 1)).from_address(cu_seqlens_cpu.data_ptr()))
             host_seqs = tuple(itertools.pairwise(bounds))
-            host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev)
-            if chunk_indices is None:
-                chunk_indices = host_tiles[0]
+        else:
+            host_seqs = _seq_bounds(cu_seqlens)
+        host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev)
         if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(cu_seqlens, C)
+            chunk_indices = host_tiles[0]
         NT = 0
         total_tiles = chunk_indices.shape[0]
     else:
@@ -1660,8 +1656,6 @@ def flash_kda_fwd(
 
     if host_tiles is not None:
         seqs = host_seqs
-    elif cu_seqlens is not None:
-        seqs = _seq_bounds(cu_seqlens)
     else:
         seqs = tuple((b * T, b * T + T) for b in range(B))
 

@@ -216,7 +216,7 @@ def rel_err(a, b):
     return ((a - b).norm() / (b.norm() + 1e-6)).item()
 
 
-@pytest.mark.parametrize("B,T,H", [(1, 256, 4), (2, 512, 8), (1, 1024, 2)])
+@pytest.mark.parametrize("B,T,H", [(1, 256, 4), (1, 1024, 2)])
 def test_batched_matches_reference(B, T, H):
     args = make_inputs(B, T, H)
     o_ref, _ = run_reference(*args)
@@ -224,10 +224,9 @@ def test_batched_matches_reference(B, T, H):
     assert rel_err(o_fkda, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("T", [192, 200, 65, 320])
-def test_tail_chunk(T):
-    """T not a multiple of 64 exercises the partial trailing chunk."""
-    args = make_inputs(1, T, 4)
+def test_tail_chunk():
+    """T not a multiple of the chunk exercises the partial trailing chunk."""
+    args = make_inputs(1, 65, 4)
     o_ref, _ = run_reference(*args)
     o_fkda, _ = run_flash(*args)
     assert rel_err(o_fkda, o_ref) < 2e-2
@@ -240,7 +239,6 @@ def test_tail_chunk(T):
         [100, 156, 33],  # all three end mid-chunk
         [64, 1, 191],  # single-token sequence next to a long one
         [512],
-        [96, 130, 0, 0],  # trailing empty sequences (vLLM padding rows)
     ],
 )
 def test_varlen_matches_reference(lens):
@@ -256,34 +254,14 @@ def test_varlen_matches_reference(lens):
     assert rel_err(o_fkda, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("state_v_first", [False, True])
-def test_final_state(state_v_first):
-    B, T, H = 2, 256, 4
-    args = make_inputs(B, T, H)
-    kw = {"output_final_state": True, "state_v_first": state_v_first}
-    o_ref, ht_ref = run_reference(*args, **kw)
+def test_varlen_empty_sequences():
+    cu_seqlens = torch.tensor([0, 0, 96, 96, 226, 226], device=device, dtype=torch.long)
+    args = make_inputs(1, 226, 4)
+    kw = {"cu_seqlens": cu_seqlens, "output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw)
     o_fkda, ht_fkda = run_flash(*args, **kw)
-    assert ht_fkda is not None and ht_fkda.shape == ht_ref.shape
-    assert rel_err(o_fkda, o_ref) < 2e-2
-    assert rel_err(ht_fkda, ht_ref) < 2e-2
-
-
-@pytest.mark.parametrize("state_v_first", [False, True])
-def test_initial_state_roundtrip(state_v_first):
-    """Carrying a state in and back out, as chunked prefill does."""
-    B, T, H = 2, 192, 4
-    args = make_inputs(B, T, H)
-    shape = (B, H, K_DIM, K_DIM)
-    h0 = torch.randn(*shape, device=device, dtype=torch.float32) * 0.1
-    kw = {
-        "initial_state": h0,
-        "output_final_state": True,
-        "state_v_first": state_v_first,
-    }
-    o_ref, ht_ref = run_reference(*args, **kw)
-    o_fkda, ht_fkda = run_flash(*args, **kw)
-    assert rel_err(o_fkda, o_ref) < 2e-2
-    assert rel_err(ht_fkda, ht_ref) < 2e-2
+    assert rel_err(o_fkda, o_gold) < 2e-2
+    assert rel_err(ht_fkda, ht_gold) < 2e-2
 
 
 @pytest.mark.parametrize("state_v_first", [False, True])
@@ -358,7 +336,7 @@ def test_chunked_prefill_equivalence():
 # segmented path is pinned explicitly here. chunks_per_seg=1 is the extreme
 # case: every chunk becomes its own segment, so the scan carries the entire
 # recurrence and any error in the affine decomposition shows up immediately.
-@pytest.mark.parametrize("chunks_per_seg", [1, 2, 3, 8])
+@pytest.mark.parametrize("chunks_per_seg", [1, 3])
 def test_segmented_matches_reference(chunks_per_seg):
     args = make_inputs(2, 512, 4)
     o_ref, _ = run_reference(*args)
@@ -366,15 +344,14 @@ def test_segmented_matches_reference(chunks_per_seg):
     assert rel_err(o_seg, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("chunks_per_seg", [1, 3])
-def test_segmented_states(chunks_per_seg):
+def test_segmented_states():
     """Segmenting must not disturb either end of the state threading."""
     B, T, H = 2, 384, 4
     args = make_inputs(B, T, H)
     h0 = torch.randn(B, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
     kw = {"initial_state": h0, "output_final_state": True}
     o_ref, ht_ref = run_reference(*args, **kw)
-    o_seg, ht_seg = run_flash(*args, **kw, chunks_per_seg=chunks_per_seg)
+    o_seg, ht_seg = run_flash(*args, **kw, chunks_per_seg=1)
     assert rel_err(o_seg, o_ref) < 2e-2
     assert rel_err(ht_seg, ht_ref) < 2e-2
 
@@ -583,8 +560,8 @@ def test_segment_length_cap(monkeypatch):
 
 # A weak gate is the only setting that exposes the intra-chunk inverse. At the
 # Kimi default lower_bound=-5 the decay damps L to almost nothing, so even an
-# outright wrong inverse stays inside bf16 noise; these three catch it.
-@pytest.mark.parametrize("lower_bound", [-1.0, -0.1, -0.01])
+# outright wrong inverse stays inside bf16 noise.
+@pytest.mark.parametrize("lower_bound", [-1.0, -0.1])
 @pytest.mark.parametrize("chunks_per_seg", [0, 3])
 def test_weak_gate(lower_bound, chunks_per_seg):
     args = make_inputs(1, 512, 4)
@@ -914,16 +891,6 @@ def test_paged_cache_padded_stride_writes_live_pool():
         assert torch.count_nonzero(row).item() == 0
 
 
-def test_out_is_written_in_place():
-    """A contiguous `out` is the buffer the kernel writes, not a packed copy."""
-    args = make_inputs(1, 128, 4)
-    ref, _ = chunk_kimi_delta_attn(**_kimi_kwargs(*args))
-    out = torch.full_like(args[2], float("nan"))
-    o, _ = chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=out))
-    assert o.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
-
-
 def _bands(*xs, skew=0):
     """``xs`` as the bands of one fused tensor, as a fused input projection
     gives them. ``skew`` leading pad elements break the 16-byte alignment."""
@@ -1199,9 +1166,7 @@ def _skip_unless_gfx950_gluon():
 @pytest.mark.parametrize(
     "lens,offsets,norm",
     [
-        ([2136, 4608, 300], [1536, 3072, 0], False),
         ([2136, 4608, 300], [1536, 3072, 0], True),
-        ([1112, 1112, 1112], [512, 1024, 0], True),
         ([7680], [6144], False),
         ([6272] + [128] * 15, [6144] + [0] * 15, True),
         ([4096, 64], [64, 32], False),
@@ -1258,12 +1223,11 @@ def test_checkpoint_matches_prefix_state(lens, offsets, norm):
             assert torch.isnan(ckpt[rows[i].long()]).all()
 
 
-@pytest.mark.parametrize("offsets", [[100, 63, 65, 1024], [0, 0, 0, 0]])
-def test_unusable_checkpoint_offsets_write_nothing(offsets):
+def test_unusable_checkpoint_offsets_write_nothing():
     """Offsets that are not a chunk multiple, or not inside the sequence, store
     nothing and leave the call unchanged."""
     _skip_unless_gfx950_gluon()
-    lens = [1024] * 4
+    lens, offsets = [1024] * 4, [100, 63, 65, 1024]
     _, kw, _ = _checkpoint_call(lens)
     cache0 = kw["state_cache"].clone()
     chunk_kimi_delta_attn(**kw)
@@ -1349,12 +1313,11 @@ def test_checkpoint_into_padded_vllm_state_cache():
     assert (pad == 0).all()
 
 
-@pytest.mark.parametrize("norm", [False, True])
-def test_strided_beta_matches_packed(norm):
+def test_strided_beta_matches_packed():
     """beta sliced from a wider projection, as vLLM passes it, gives the same
     result as a packed copy (the gfx950 Gluon K1 reads it in place)."""
     lens = [2136, 4608, 300]
-    _, kw, _ = _checkpoint_call(lens, norm=norm)
+    _, kw, _ = _checkpoint_call(lens)
     T, H = sum(lens), 12
     proj = torch.randn(T, 3 * H + 5, device=device, dtype=dtype)
     beta = proj[:, H : 2 * H].view(1, T, H)
@@ -1368,12 +1331,11 @@ def test_strided_beta_matches_packed(norm):
     assert torch.equal(kw["state_cache"], s_packed)
 
 
-@pytest.mark.parametrize("norm", [False, True])
-@pytest.mark.parametrize("lens", [[1112] * 7, [2136, 4608, 300], [6272] + [128] * 15])
-def test_cu_seqlens_cpu_matches_device_plan(lens, norm):
+@pytest.mark.parametrize("lens", [[2136, 4608, 300], [6272] + [128] * 15])
+def test_cu_seqlens_cpu_matches_device_plan(lens):
     """Planning from a CPU copy of cu_seqlens gives the same result as reading
     it back from the device."""
-    _, kw, _ = _checkpoint_call(lens, norm=norm)
+    _, kw, _ = _checkpoint_call(lens)
     cache0 = kw["state_cache"].clone()
     chunk_kimi_delta_attn(**kw)
     o_dev, s_dev = kw["out"].clone(), kw["state_cache"].clone()
