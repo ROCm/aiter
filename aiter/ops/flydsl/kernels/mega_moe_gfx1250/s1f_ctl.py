@@ -337,7 +337,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th, tdm_as_in_prologue) of every
+        # step bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -863,24 +864,26 @@ class _Stage1Fusion:
                 fx.Stream(stream),
             )
 
-        # The GEMM1 knobs the stage-1 kernel embeds. The CSV's TDM ones tune the
-        # unfused GEMM1: the tile_m 32 row's B hint and A-scale prologue ran
-        # the stage-1 kernel ~1.5 us slower (DSV4.1 Flash EP4), so it keeps its
-        # own, both off.
+        # The GEMM1 knobs the stage-1 kernel embeds: the CSV row's B TDM hint
+        # and A-scale prologue, as fused_moe passes them (the 11-16 image ran
+        # the DSV4.1 Flash EP4 decode rows' bth1 / asprol in the stage-1 kernel).
         g1_opts = {
-            "tdm_b_th": 0,
-            "tdm_as_in_prologue": 0,
+            # The step row's hint after AITER_TDM_B_TH, as the GEMM path takes it.
+            "tdm_b_th": int(self.d._step.g1_tdm_b_th),
+            "tdm_as_in_prologue": int(bool(tdm_as_in_prologue)),
             # The placed W1's domain group; 0: not placed.
             "iod_loc": int(loc_group),
         }
         # The first eager launch builds the launcher of every step bound that
-        # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective. Each
-        # step bound keeps its own CSV row's B TDM hint; the A-scale prologue
-        # of a bound whose row differs builds on its first eager launch.
+        # can run the kernel, each with its own CSV row's knobs, so a bucket
+        # first seen in a graph capture does not JIT-compile there. The
+        # precompile launches are collective.
         g1 = tuple(g1_opts.values())
-        asp = g1_opts["tdm_as_in_prologue"]
-        keys = {(t, int(stage1_act), q, b, asp) for t, q, b in self.launch_keys}
+        loc = g1_opts["iod_loc"]
+        keys = {
+            (t, int(stage1_act), q, bth, asp, loc)
+            for t, q, bth, asp in self.launch_keys
+        }
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), *g1))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
@@ -895,6 +898,7 @@ class _Stage1Fusion:
                     quant_wmma_rep=key[2],
                     tdm_b_th=key[3],
                     tdm_as_in_prologue=key[4],
+                    iod_loc=key[5],
                 )
         launch = self._launcher(
             tile_m=align_m,
