@@ -99,7 +99,8 @@ struct fmha_fwd_bf16_opus_args
     // Paged only. Split-KV: num_splits > 1 cuts each Q block's KV range into that many
     // shares (grid z; page-aligned without a window). Their fp32 partials go to o_acc
     // [num_splits, total_q, H, 128] and lse_acc [num_splits, H, total_q], contiguous and
-    // caller-allocated, and a combine kernel then writes o / lse. Needs total_q.
+    // caller-allocated, and a combine kernel then writes o / lse. Needs total_q, an unpadded
+    // seqstart_q (seqstart_q_pad_ptr == seqstart_q_ptr) and out rows 8-byte aligned.
     int num_splits    = 1;
     void* o_acc_ptr   = nullptr;
     void* lse_acc_ptr = nullptr;
@@ -330,6 +331,12 @@ inline bool fill_d128_kargs(opus_gqa_kargs& kargs, const fmha_fwd_bf16_opus_args
     if(a.num_splits > 1 &&
        (a.block_table_ptr == nullptr || a.total_q <= 0 || a.num_splits > kMaxSplits ||
         a.o_acc_ptr == nullptr || a.lse_acc_ptr == nullptr))
+        return false;
+    // The shares write o_acc at the physical row and the combine reads it at the logical one,
+    // so the groups must be contiguous; the combine also stores 4 bf16 at a time.
+    if(a.num_splits > 1 &&
+       (a.seqstart_q_pad_ptr != a.seqstart_q_ptr || a.stride_o_n % 4 != 0 ||
+        a.stride_o_h % 4 != 0 || reinterpret_cast<uintptr_t>(a.o_ptr) % 8 != 0))
         return false;
     return true;
 }

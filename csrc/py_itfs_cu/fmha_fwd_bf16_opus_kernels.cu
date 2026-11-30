@@ -148,6 +148,8 @@ void launch_d128(at::Tensor& q,
             TORCH_CHECK(bt.dim() == 2 && static_cast<int>(bt.size(0)) == B,
                         "block_table must be [num_groups, max_pages]");
             TORCH_CHECK(bt.stride(1) == 1, "block_table must be contiguous along the page dim");
+            TORCH_CHECK(bt.stride(0) <= INT_MAX, "block_table row stride ", bt.stride(0),
+                        " does not fit in int");
             TORCH_CHECK(bt.size(1) * 128LL >= max_seqlen_k,
                         "block_table has too few pages for max_seqlen_k");
             // Each 64-row KV tile gets its own 32-bit descriptor, so its byte extent must

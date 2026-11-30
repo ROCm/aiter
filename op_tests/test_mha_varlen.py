@@ -2177,6 +2177,28 @@ def test_fmha_fwd_bf16_opus_d128_paged_rejects_overlapping_rows(
             )
 
 
+def test_fmha_fwd_bf16_opus_d128_paged_block_table_stride_bound(monkeypatch):
+    """The block table's row stride is passed to the kernel as int, so a stride past INT_MAX
+    is rejected instead of wrapping negative (group 1 would read before the allocation).
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("opus D=128 kernel requires gfx950")
+    if torch.cuda.mem_get_info()[0] < (2**31 + 1) * 4 + (1 << 30):
+        pytest.skip("needs ~9 GiB of free device memory")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    s, d = 128, 128
+    cu = _opus_cumsum([s, s])
+    q = torch.randn(2 * s, 1, d, device="cuda", dtype=dtypes.bf16)
+    kv = torch.randn(1, s, 1, d, device="cuda", dtype=dtypes.bf16)
+    bt = torch.zeros(2**31 + 1, device="cuda", dtype=torch.int32).as_strided(
+        (2, 1), (2**31, 1)
+    )
+    with pytest.raises(RuntimeError, match="block_table row stride"):
+        fmha_fwd_bf16_opus_paged_fwd(
+            q, kv, kv, d**-0.5, True, cu, cu, bt, s, s, num_splits=1
+        )
+
+
 # Paged sliding window and attention sink (D=128). A window narrower than the longest
 # group runs the SWA kernel; a wider one folds to the causal kernel.
 #   (q seqlens, kv seqlens, nheads, nheads_k, window_size_left)
