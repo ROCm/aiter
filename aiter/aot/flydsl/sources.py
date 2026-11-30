@@ -118,6 +118,12 @@ _GFX1250_A4W4_GEMM = (
     "kernels/splitk_fused_epilogue_gfx1250.py",
     "kernels/tdm_ops_gfx1250.py",
 )
+# The decode, balanced decode and full-M mxfp8_32 kernels' imports.
+_GFX1250_MX32_B1 = (
+    "kernels/act.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/tdm_ops_gfx1250.py",
+)
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
 # The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
@@ -242,6 +248,28 @@ AOT_CACHES = {
     },
     "gemm_a8w8_splitk_reduce_gfx1250": {
         "sources": ("kernels/gemm_a8w8_splitk_reduce_gfx1250.py",),
+    },
+    # mxfp8_32 B = 1 kernels: weight streaming, decode, balanced decode, full M
+    "gemm_a8w8_mx32_stream_gfx1250": {
+        "sources": (
+            "kernels/gemm_a8w8_mx32_stream_gfx1250.py",
+            "kernels/act.py",
+            "kernels/communication_ops_utils.py",
+            "kernels/gemm_common_gfx1250.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "mxfp8_decode_gemm_gfx1250": {
+        "sources": ("kernels/mxfp8_decode_gemm_gfx1250.py", *_GFX1250_MX32_B1),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "mxfp8_skdec_gemm_gfx1250": {
+        "sources": ("kernels/mxfp8_skdec_gemm_gfx1250.py", *_GFX1250_MX32_B1),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "mxfp8_fullm_gemm_gfx1250": {
+        "sources": ("kernels/mxfp8_fullm_gemm_gfx1250.py", *_GFX1250_MX32_B1),
+        "env": _GFX1250_GEMM_ENV,
     },
     "gemm_a4w4_gfx1250": {
         "sources": ("kernels/gemm_a4w4_gfx1250.py", *_GFX1250_A4W4_GEMM),
