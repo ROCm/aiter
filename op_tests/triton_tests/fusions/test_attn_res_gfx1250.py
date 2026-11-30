@@ -157,9 +157,13 @@ def _forward(calls, deltas, x0, blocks, sched, residual_added=False):
 
 
 @pytest.mark.parametrize("T", [8, 1728])
-@pytest.mark.parametrize("mode", [{}, {"residual_added": True}])
+@pytest.mark.parametrize("mode", [{}, {"residual_added": True}, {"mixed_eps": True}])
 def test_attn_res_inplace_forward(T, mode):
     calls, deltas, x0, blocks = _model(T, seed=T)
+    mode = dict(mode)
+    if mode.pop("mixed_eps", False):
+        for i, c in enumerate(calls):
+            c["eps"] = 4.0 if i % 2 else 1e-6
     residual_added = mode.get("residual_added", False)
     outs = _forward(
         calls, deltas, x0, blocks, attn_res_schedule(calls, **mode), residual_added
