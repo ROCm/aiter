@@ -251,22 +251,27 @@ def test_partition_inferred_from_full_chip_cu_num(node, gpu, expected):
     [
         (
             ("amdsmi_get_gpu_accelerator_partition_profile",),
-            ("gfx942", 152, None, "DPX", "NPS2", None, False),
+            2 * [("gfx942", 152, None, "DPX", "NPS2", None, False)],
         ),
         (
+            # Without the HIP ID and the render node, the HIP order is the handle
+            # order and partition 1 cannot take the fields of partition 0.
             ("amdsmi_get_gpu_enumeration_info",),
-            ("gfx942", 152, 304, "DPX", "NPS2", 2, False),
+            [
+                ("gfx942", 152, None, None, None, None, False),
+                ("gfx942", 152, 304, "DPX", "NPS2", 2, False),
+            ],
         ),
         (
             ("amdsmi_get_gpu_memory_partition",),
-            ("gfx942", 152, 304, "DPX", None, 2, False),
+            2 * [("gfx942", 152, 304, "DPX", None, 2, False)],
         ),
     ],
 )
 def test_old_amdsmi_keeps_the_fields_it_has(node, missing, expected):
     """A function that an older amdsmi lacks drops only the fields it gives."""
     node(MI300X_DPX, missing)
-    assert tuple(chip_info.get_partition_info(1)) == expected
+    assert [tuple(chip_info.get_partition_info(d)) for d in (0, 1)] == expected
 
 
 def test_vf_does_not_take_the_mode_of_another_function(node):
@@ -401,6 +406,23 @@ def test_visible_devices_select_the_handle(node, monkeypatch, env, device, physi
     assert chip_info.get_cu_num() == chip_info.get_partition_info(0).cu_num
 
 
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"HIP_VISIBLE_DEVICES": ""},
+        {"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "0"},
+        {"CUDA_VISIBLE_DEVICES": ""},
+    ],
+)
+def test_empty_visible_devices_hide_all_gpus(node, monkeypatch, env):
+    """As in HIP, a set HIP_VISIBLE_DEVICES has priority, and an empty one hides all."""
+    node(MIXED)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    with pytest.raises(RuntimeError, match="0 of 3 GPUs are visible"):
+        chip_info.get_cu_num()
+
+
 def test_device_outside_visible_devices_raises(node, monkeypatch):
     node(MIXED)
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
@@ -420,6 +442,19 @@ def test_cu_num_env_overrides_only_the_cu_count(node, monkeypatch):
         1,
         False,
     )
+
+
+def test_cu_num_env_needs_no_gpu_query(node, monkeypatch):
+    """CU_NUM gives the CU count also when amdsmi and rocminfo fail (AOT replay)."""
+    amdsmi = node(MI300X_SPX)
+
+    def fail(*_):
+        raise FakeAmdSmiException("init failed")
+
+    amdsmi.amdsmi_init = fail
+    monkeypatch.setattr(chip_info, "_gpu_info_output", fail)
+    monkeypatch.setenv("CU_NUM", "256")
+    assert chip_info.get_cu_num() == 256
 
 
 def test_cu_num_env_does_not_change_the_inferred_partition(node, monkeypatch):
