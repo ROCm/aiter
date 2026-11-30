@@ -15,7 +15,7 @@ def small_m_sort(
     Return IDs, weights, expert blocks, counts and a BF16 output buffer.
     Return None outside gfx942, 384 experts, 1..64 tokens and block size 16/32.
     Negative and out-of-range expert IDs do not contribute. Output must not
-    share storage with either input. Tail capacity beyond counts is undefined.
+    overlap storage with either input. Tail capacity beyond counts is undefined.
     """
     if topk_ids.ndim != 2 or model_dim <= 0:
         return None
@@ -37,17 +37,25 @@ def small_m_sort(
         and topk_weights.shape == topk_ids.shape
     ):
         return None
-    if output is not None and (
-        output.shape != (tokens, model_dim)
-        or output.dtype != dtype
-        or output.device != topk_ids.device
-        or not output.is_contiguous()
-        or any(
-            output.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-            for tensor in (topk_ids, topk_weights)
-        )
-    ):
-        raise ValueError("output must be a distinct contiguous BF16 matrix")
+    if output is not None:
+        output_storage = output.untyped_storage()
+        output_start = output_storage.data_ptr()
+        output_end = output_start + output_storage.nbytes()
+        if (
+            output.shape != (tokens, model_dim)
+            or output.dtype != dtype
+            or output.device != topk_ids.device
+            or not output.is_contiguous()
+            or any(
+                output_start < storage.data_ptr() + storage.nbytes()
+                and storage.data_ptr() < output_end
+                for storage in (
+                    topk_ids.untyped_storage(),
+                    topk_weights.untyped_storage(),
+                )
+            )
+        ):
+            raise ValueError("output must be a distinct contiguous BF16 matrix")
     config = get_moe_dispatch("SMALL-M-SORT", arch, "triton")["any"]
     capacity = (
         triton.cdiv(tokens * topk + num_experts * block_size - topk, block_size)

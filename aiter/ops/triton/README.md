@@ -210,12 +210,17 @@ The supported path is gfx942, 384 experts, top-k 6, 1 to 64 tokens and
 block size 16 or 32. Route IDs must be contiguous int32 and route weights
 must be contiguous float32 on the same GPU. Negative and out-of-range
 expert IDs do not contribute. The output must not share storage with an
-input. Entries after the returned padded count are undefined.
+input, including overlapping DLPack storage ranges with different base
+addresses. Entries after the returned padded count are undefined.
 
 The wrapper is optional and is not selected by the default MoE path.
 It does not change routing scores, activation math or expert GEMMs.
 It has no expert-mask or local-token-count argument. Callers that need
 these features must use their existing sorter.
+
+The benchmark uses `RotatingBufferBench` to time the public Triton wrapper.
+Route IDs, route weights and output buffers rotate. The unit tests check
+correctness. The benchmark reports the pool size and logical I/O rate.
 
 ```bash
 pytest op_tests/triton_tests/moe/test_small_m_sort.py -q
