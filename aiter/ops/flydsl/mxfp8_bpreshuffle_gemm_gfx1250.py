@@ -68,16 +68,17 @@ def _fused_splitk_ok(
     m_warp,
     n_warp,
 ) -> bool:
-    """Whether this launch can run the clustered fused split-K epilogue."""
+    """Whether this launch can run the clustered fused split-K epilogue. The
+    compute kernel reduces any tile_m split_k divides, in 64-column row chunks."""
     return bool(
         split_k > 1
         and tile_m % split_k == 0
-        and (m_warp * n_warp * 32) % (tile_n // 4) == 0
         and cluster_m * cluster_n * split_k <= 16
         and (
-            native_fused_splitk
+            (native_fused_splitk and tile_n % 64 == 0)
             or (
-                tile_m & (tile_m - 1) == 0
+                (m_warp * n_warp * 32) % (tile_n // 4) == 0
+                and tile_m & (tile_m - 1) == 0
                 and cluster_m == cluster_n == 1
                 and m_warp * n_warp >= 2
             )
