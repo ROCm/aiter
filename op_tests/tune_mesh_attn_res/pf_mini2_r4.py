@@ -67,6 +67,25 @@ def _worker(rank):
             ar = qr.quick_all_reduce(inp)
             attn_res_hip(prefix_in, bank, cwf, owb, out, NVB, SE, OE, addend=ar, prefix_out=pout)
             return out
+    elif ARM == "exact":
+        # EXACT fused AR + AttnRes (no quantization) tuned at TP4 on 2026-11-30 (RESULT_exact_tp4.md), run here at TP8.
+        # EXACT="k=v,..." = the champion config; geometry keys nwg/nwaves/wpe/sched/data_mem, the rest are knobs.
+        import math
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tune_exact_attn_res"))
+        from fused_ar_attnres_flydsl import FusedARAttnRes
+        cfg = {k: int(v) for k, v in (kv.split("=") for kv in os.environ["EXACT"].split(",") if kv)}
+        geom = ("nwg", "nwaves", "wpe", "sched", "data_mem")
+        knobs = {k: v for k, v in cfg.items() if k not in geom and v}
+        need = math.ceil(math.ceil(cfg["nwg"] / 256) * cfg["nwaves"] / 4)
+        wpe = max(cfg.get("wpe", 0), need); wpe = wpe if wpe > 1 else cfg.get("wpe", 0)
+        dm = cfg.get("data_mem", 0)
+        fx_ = FusedARAttnRes(group, dev, rank, M * H, world=WORLD,
+                             **({"data_mem": {1: "uncached", 2: "coarse_in", 3: "coarse"}[dm]} if dm else {}))
+        bankv = bank[:, :NVB]
+        def op():
+            fx_.fused(inp, prefix_in, bankv, cwf, owf, out, pout, cfg["nwg"], cfg["nwaves"], SE, OE, knobs, wpe,
+                      cfg.get("sched", 0), 0)
+            return out
     elif ARM == "prodca":
         # what production really runs at the after-attention read for prefill M~4000 (profile pfprof_off_1128_1259):
         # aiter CustomAllreduce 2-stage (exact bf16, 57 MB < its 64 MB cap) + sglang attn_res_hip (_agg_kernel)
@@ -74,9 +93,13 @@ def _worker(rank):
         from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
         ca = CustomAllreduce(group, dev)
         CAPTURE_CTX = ca.capture
-        assert ca.should_custom_ar(inp), "custom AR declines this size"
+        use_ca = ca.should_custom_ar(inp)  # production falls back to RCCL above the 64 MB cap
+        nccl = None if use_ca else dist.new_group(backend="nccl")
         def op():
-            ar = ca.custom_all_reduce(inp)
+            if use_ca:
+                ar = ca.custom_all_reduce(inp)
+            else:
+                ar = inp.clone(); dist.all_reduce(ar, group=nccl)
             attn_res_hip(prefix_in, bank, cwf, owb, out, NVB, SE, OE, addend=ar, prefix_out=pout)
             return out
     elif ARM == "main":
