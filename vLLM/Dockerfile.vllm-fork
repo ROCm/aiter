@@ -1,47 +1,49 @@
 # syntax=docker/dockerfile:1
 #
-# vllm-aiter-ar + the vLLM fork's prefill-size QuickReduce dispatch.
+# An aiter image + the vLLM fork's all-reduce dispatch (vLLM routes all-reduce to
+# aiter's quick-allreduce). Apply it to BOTH sides of the A/B, so they differ only
+# by aiter:
 #
-#   docker build -t vllm-aiter-ar-prefill -f Dockerfile.vllm-fork .
+#   docker build -t vllm-aiter-main-prefill    --build-arg BASE=vllm-aiter-main    -f Dockerfile.vllm-fork .
+#   docker build -t vllm-aiter-lamport-prefill --build-arg BASE=vllm-aiter-lamport -f Dockerfile.vllm-fork .
 #
-# Build ./Dockerfile first (image vllm-aiter-ar): this file only layers a few
+# (./e2e.sh build does both.) Build ./Dockerfile first: this file only layers a few
 # Python files on it, so the aiter AOT build is not repeated (it stays cached).
 # The fork has no csrc changes, so no vLLM rebuild is needed.
 
-ARG BASE=vllm-aiter-ar
+ARG BASE=vllm-aiter-main
 FROM ${BASE}
 
-# Fork branch rocm/flydsl-quickreduce-pcie-nightly1016: the QuickReduce commit
-# cherry-picked onto the nightly's own vLLM commit, so the overlaid files differ
-# from the nightly's only by that commit. Pin a SHA, not the branch name.
-ARG VLLM_FORK=https://github.com/vpietila-amd/vllm.git
-ARG VLLM_FORK_REF=f9b565af17
-ARG VLLM_FORK_BASE=49cb2bbf71cf
+# The fork's QuickReduce change, as a patch in the build context
+# (vllm-fork-quickreduce.patch): the commit "Serve QuickReduce with AITER FlyDSL INT4
+# schedules, incl. PCIe", cherry-picked onto nightly f2f9edcac3 (local branch
+# rocm/flydsl-quickreduce-pcie-nightly1124 in ~/vllm, commit 645b28ac0c). It touches
+# only Python files under vllm/, so no vLLM rebuild is needed.
+# Docker Hub drops nightly tags after ~2 weeks. To move to a newer nightly, cherry-pick
+# the commit onto it, regenerate the patch
+#   git diff <nightly> <commit> -- vllm > vllm-fork-quickreduce.patch
+# and update VLLM_NIGHTLY_SHA here and BASE in ./Dockerfile together.
 # vLLM commit the BASE image must have been built from (see ./Dockerfile).
-ARG VLLM_NIGHTLY_SHA=49cb2bbf71cfd36ee5aa33d1e184b1cddff55294
+ARG VLLM_NIGHTLY_SHA=f2f9edcac30d128bc090a3c032e4ba125716a641
 
-# Refuse to overlay onto a different vLLM than the one the fork was checked against.
+# Refuse to patch a different vLLM than the one the patch was made against.
 RUN python3 -c "import vllm; print('vllm', vllm.__version__)" \
-    && python3 -c "import sys, vllm; sys.exit(0 if '${VLLM_NIGHTLY_SHA}'[:9] in vllm.__version__ else 1)" \
+    && cat /opt/vllm-base-tag \
+    && grep -q "${VLLM_NIGHTLY_SHA}" /opt/vllm-base-tag \
     || { echo "BASE vLLM is not nightly ${VLLM_NIGHTLY_SHA}; rebuild ./Dockerfile with the pinned BASE"; exit 1; }
 
-# Overlay exactly the vllm/ files the branch changes. Everything else, incl. the
-# compiled extensions, stays as the nightly shipped it.
-# Locate the installed vllm from / first: inside the clone, "import vllm" finds the clone.
+# Apply the patch to the installed vllm/. Locate it from / first: inside a source
+# tree, "import vllm" would find that instead. --check first, so that a mismatch
+# fails with the offending file rather than leaving a half-patched install.
+COPY vllm-fork-quickreduce.patch /tmp/vllm-fork-quickreduce.patch
 RUN set -eux; \
     cd /; \
     site=$(python3 -c "import vllm, os; print(os.path.dirname(os.path.dirname(vllm.__file__)))"); \
-    test "$site" != /tmp/vllm-fork; \
-    git clone --filter=blob:none --no-checkout "${VLLM_FORK}" /tmp/vllm-fork; \
-    cd /tmp/vllm-fork; \
-    git checkout -q "${VLLM_FORK_REF}"; \
-    git merge-base --is-ancestor "${VLLM_FORK_BASE}" HEAD; \
-    files=$(git diff --name-only "${VLLM_FORK_BASE}" HEAD -- vllm); \
-    test -n "$files"; \
-    git diff --name-only "${VLLM_FORK_BASE}" HEAD -- csrc CMakeLists.txt | (! grep .) ; \
-    for f in $files; do echo "overlay $f"; cp "$f" "$site/$f"; done; \
-    echo "${VLLM_FORK_REF}" > /opt/vllm-fork-ref; \
-    rm -rf /tmp/vllm-fork
+    cd "$site"; \
+    git apply --check -v /tmp/vllm-fork-quickreduce.patch; \
+    git apply -v /tmp/vllm-fork-quickreduce.patch; \
+    sha256sum /tmp/vllm-fork-quickreduce.patch | cut -c1-12 > /opt/vllm-fork-ref; \
+    rm /tmp/vllm-fork-quickreduce.patch
 
 # Serve QuickReduce through aiter's FlyDSL schedules (needs AITER_FLY_AR=1, set in
 # the base image). The fork's dispatch is off without these.
@@ -65,4 +67,4 @@ RUN (python3 -m venv --system-site-packages /opt/lm-eval \
     && /opt/lm-eval/bin/lm_eval --help >/dev/null \
     && python3 -c "import vllm; print('vllm', vllm.__version__)"
 
-LABEL vllm.fork.ref="${VLLM_FORK_REF}" vllm.nightly.sha="${VLLM_NIGHTLY_SHA}"
+LABEL vllm.nightly.sha="${VLLM_NIGHTLY_SHA}"

@@ -1,4 +1,4 @@
-# A/B baseline: use image vllm-aiter-main and drop the AITER_FLY_AR* envs. Set TP=2|4|8 (and limit the visible GPUs accordingly).
+# A/B: vllm-aiter-main-prefill (baseline) vs vllm-aiter-lamport-prefill, same envs for both.
 docker run \
   --rm \
   --name vllm-openai-rocm \
@@ -20,7 +20,7 @@ docker run \
   --device /dev/kfd:/dev/kfd \
   --security-opt seccomp=unconfined \
   --shm-size 128G \
-  vllm-aiter-ar \
+  vllm-aiter-lamport-prefill \
   vllm serve deepseek-ai/DeepSeek-V4-Pro-0813 \
     --async_scheduling \
     --no-enable_log_requests \

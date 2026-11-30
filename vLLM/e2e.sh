@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# DeepSeek V4 end-to-end A/B on the MI350P box: aiter main vs main + FlyDSL comm branch.
+# DeepSeek V4 end-to-end A/B on the MI350P box: aiter main vs main + Lamport all-reduce branch.
 # Run on the host.
 #
-#   ./e2e.sh build             # build both images from ./Dockerfile
-#   ./e2e.sh build-fork        # build IMAGE_FORK: IMAGE_B + the vLLM fork's prefill dispatch
-#   ./e2e.sh build-eval        # build IMAGE_A, IMAGE_B, IMAGE_FORK and IMAGE_A_EVAL, the images "eval" needs
+#   ./e2e.sh build             # build both aiter images (./Dockerfile), then IMAGE_A and IMAGE_B (the vLLM fork on each)
+#   ./e2e.sh build-fork        # only the fork layer: IMAGE_A on AITER_A, IMAGE_B on AITER_B (aiter images must exist)
 #   ./e2e.sh check             # preflight: images, vLLM all-reduce path, model
 #   ./e2e.sh run               # check, then the A/B benchmark, then the summary
-#   ./e2e.sh run3              # the same for the 3 arms in ARMS3 (needs build-fork)
 #   ./e2e.sh profile           # check, then one torch-profiled run per server
 #   ./e2e.sh smoke             # check, then only start each server, smoke-test it, stop it
 #   ./e2e.sh eval              # check, then the accuracy eval (lm-eval) of the arms in ARMS_EVAL
@@ -16,13 +14,14 @@
 #   ./e2e.sh all               # build + run
 #
 # Settings are environment variables, e.g. TPS="8" ./e2e.sh run. See below.
+# GPUs are taken through gpuq (waits in the queue; GPUS=0,1,.. for exact GPUs, GPUQ=0 to bypass).
 # The defaults are for MI350P. On MI350X (8 XCDs, 256 CUs, 252 GiB), every image
 # built for it, the baseline too, and the model in ~/huggingface/hub
 # (hf download deepseek-ai/DeepSeek-V4-Pro-0813 --cache-dir ~/huggingface/hub):
 #   export AITER_CU_NUM=256 AITER_NUM_XCDS=8 GPU_GIB=252 HF_HUB=~/huggingface/hub \
-#     IMAGE_A=vllm-aiter-main-mi350x IMAGE_B=vllm-aiter-ar-mi350x \
-#     IMAGE_FORK=vllm-aiter-ar-prefill-mi350x IMAGE_A_EVAL=vllm-aiter-main-eval-mi350x
-#   ./e2e.sh build-eval
+#     AITER_A=vllm-aiter-main-mi350x AITER_B=vllm-aiter-lamport-mi350x \
+#     IMAGE_A=vllm-aiter-main-prefill-mi350x IMAGE_B=vllm-aiter-lamport-prefill-mi350x
+#   ./e2e.sh build
 #   ./e2e.sh eval                                      # TP8, RULER at 64k
 #   TPS=4 GPU_MEM_UTIL=0.92 MAX_MODEL_LEN=65536 ./e2e.sh eval   # fits 2.4 64k prompts
 #
@@ -39,26 +38,23 @@ MODEL=${MODEL:-deepseek-ai/DeepSeek-V4-Pro-0813}
 # may not finish within READY_TIMEOUT.
 HF_HUB=${HF_HUB:-${HF_HOME:-$HOME/.cache/huggingface}/hub}
 CACHE_ROOT=${CACHE_ROOT:-$HOME/.cache/vllm-e2e}
-IMAGE_A=${IMAGE_A:-vllm-aiter-main}   # baseline: aiter main
-IMAGE_B=${IMAGE_B:-vllm-aiter-ar}     # aiter main + FlyDSL comm branch
-IMAGE_FORK=${IMAGE_FORK:-vllm-aiter-ar-prefill}   # IMAGE_B + the vLLM fork
-IMAGE_A_EVAL=${IMAGE_A_EVAL:-vllm-aiter-main-eval}   # IMAGE_A + lm-eval (build-eval)
+# Bare aiter images from ./Dockerfile: A = aiter main, B = main + Lamport branch.
+AITER_A=${AITER_A:-vllm-aiter-main}
+AITER_B=${AITER_B:-vllm-aiter-lamport}
+# The images the arms run: the bare ones + the vLLM fork (Dockerfile.vllm-fork),
+# which dispatches all-reduce to aiter's quick-allreduce. Both arms get the same
+# vLLM changes, so they differ only by aiter. The fork image also has lm-eval.
+IMAGE_A=${IMAGE_A:-vllm-aiter-main-prefill}
+IMAGE_B=${IMAGE_B:-vllm-aiter-lamport-prefill}
 # The arms to compare: "tag,image[,VAR=value...]" separated by spaces. Each arm
 # gets its own server; VAR=value overrides the image's environment for that arm.
 # The first arm is the reference the summary's deltas are against. Tags are \w+.
-# Default: the A/B of aiter main vs main + the FlyDSL comm branch. For the 3-way prefill
-# comparison use ./e2e.sh run3 (see ARMS3).
-ARMS=${ARMS:-"main,$IMAGE_A ar,$IMAGE_B"}
-# base: stock vLLM, no FlyDSL. fork: the vLLM fork with aiter's FlyDSL one-shot and
-# fused AR+RMSNorm but not the FlyDSL QuickReduce. flyqr: fork + FlyDSL QuickReduce
-# INT4. fork and flyqr differ only by VLLM_ROCM_QUICK_REDUCE_USE_FLYDSL. There is
-# no stock-QuickReduce arm: vLLM's HIP QuickReduce is disabled on PCIe-only GPUs
-# above TP2 (it needs xGMI), as on this box.
-ARMS3=${ARMS3:-"base,$IMAGE_A fork,$IMAGE_FORK,VLLM_ROCM_QUICK_REDUCE_USE_FLYDSL=0 flyqr,$IMAGE_FORK"}
-# The accuracy eval. base is the baseline: aiter main without the FlyDSL comm branch
-# (IMAGE_A plus lm-eval), stock all-reduce, quick-reduce off; it is the reference the
-# deltas are against, so the summary answers "did the aiter changes move accuracy".
-# Then the fork image with and without INT4 quick-reduce, plus a third arm.
+# Default: the A/B of aiter main vs main + the Lamport all-reduce branch, both with the vLLM fork.
+ARMS=${ARMS:-"main,$IMAGE_A lamport,$IMAGE_B"}
+# The accuracy eval. base is the baseline: aiter main with the vLLM fork (IMAGE_A),
+# quick-reduce off; it is the reference the deltas are against, so the summary
+# answers "did the Lamport changes move accuracy". Then both images with INT4
+# quick-reduce, plus the Lamport image with it off.
 # exact turns quick-reduce off, so every all-reduce is exact (aiter's
 # CustomAllreduce, FlyDSL one-shot included). flyqr is the image as built: the
 # FlyDSL INT4 mesh/ring serves plain all-reduce, and the quantized fused AR+RMSNorm
@@ -80,7 +76,7 @@ ARMS3=${ARMS3:-"base,$IMAGE_A fork,$IMAGE_FORK,VLLM_ROCM_QUICK_REDUCE_USE_FLYDSL
 # to 8 MiB are served by the stock path, as with the HIP kernel.
 EVAL_FLOOR_BYTES=${EVAL_FLOOR_BYTES:-8388608}
 QR_OFF=VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE,AITER_QUICK_REDUCE_QUANTIZATION=NONE
-ARMS_EVAL=${ARMS_EVAL:-"base,$IMAGE_A_EVAL,$QR_OFF exact,$IMAGE_FORK,$QR_OFF flyqr,$IMAGE_FORK flyqr_floor,$IMAGE_FORK,AITER_FLY_AR_MESH_MIN_BYTES=$EVAL_FLOOR_BYTES,AITER_FLY_AR_FUSED_MESH_MIN_BYTES=$EVAL_FLOOR_BYTES exact2,$IMAGE_FORK,$QR_OFF"}
+ARMS_EVAL=${ARMS_EVAL:-"base,$IMAGE_A,$QR_OFF exact,$IMAGE_B,$QR_OFF flyqr_main,$IMAGE_A flyqr_lamport,$IMAGE_B flyqr_floor,$IMAGE_B,AITER_FLY_AR_MESH_MIN_BYTES=$EVAL_FLOOR_BYTES,AITER_FLY_AR_FUSED_MESH_MIN_BYTES=$EVAL_FLOOR_BYTES exact2,$IMAGE_B,$QR_OFF"}
 # lm-eval settings for "eval". The concurrency sets the decode batch: one
 # DeepSeek V4 token is 14 KiB of all-reduce payload, so at 64 concurrent
 # requests a decode step moves up to 896 KiB, inside the FlyDSL INT4 mesh
@@ -125,7 +121,18 @@ MODEL_GIB=${MODEL_GIB:-}              # checkpoint size; default: measured from 
 # is block-FP8 and cannot load into the MXFP4 routed slot (KeyError on
 # w13_weight_scale_inv). 1 only for checkpoints with MXFP4 shared experts.
 FUSE_SHARED_EXPERTS=${FUSE_SHARED_EXPERTS:-0}
-GPUS=${GPUS:-}                        # default 0..TP-1
+# The GPUs are shared through gpuq (source: ~/gpuq-main): each server
+# runs as a foreground `docker run` under `gpuq`, so it waits in the queue for free GPUs
+# and holds them until its container exits (the lease is released between servers).
+# Each server is its own lease: one per (arm, TP), held only from startup to stop.
+# Everything else (preflight, RULER prompt generation, summaries) runs in containers
+# without /dev/kfd or on the host CPU, so it never touches a GPU.
+# GPUS: exact GPUs to wait for (HIP numbering, e.g. GPUS=0,1,2,3), so that runs land on
+# the same physical GPUs; empty = any TP free GPUs. GPUQ=0 bypasses gpuq (an
+# exclusive box only: GPUs 0..TP-1 are then used unqueued).
+GPUS=${GPUS:-}
+GPUQ=${GPUQ:-1}
+export GPUQ_USER=${GPUQ_USER:-vpietila}   # the lease's owner, shown in `gpuq --top`
 PORT=${PORT:-8001}
 READY_TIMEOUT=${READY_TIMEOUT:-7200}
 START_RETRIES=${START_RETRIES:-2}      # restarts of a server that died at startup with an OOM
@@ -139,6 +146,7 @@ GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.85}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
 PROMPTS_PER_CONC=${PROMPTS_PER_CONC:-4}   # num_prompts = max(8, conc * this)
 NAME=dsv4-e2e
+SERVER_PID=    # the foreground gpuq/docker-run process of the current server
 
 MODE=bench
 HF_OFFLINE=0   # set by cmd_check when the model is already cached
@@ -153,15 +161,24 @@ log() {
 }
 die() { log "ERROR: $*"; exit 1; }
 
-stop_server() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+stop_server() {
+    # Removing the container ends the foreground `docker run`, which ends the gpuq lease.
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    if [ -n "$SERVER_PID" ]; then
+        kill "$SERVER_PID" 2>/dev/null || true   # leaves the queue if still waiting
+        wait "$SERVER_PID" 2>/dev/null || true
+        SERVER_PID=
+    fi
+}
 
 # ---------------------------------------------------------------- build ----
 
 cmd_build() {
-    log "building $IMAGE_B (main + FlyDSL comm branch)"
-    docker build -t "$IMAGE_B" $(build_args) -f "$HERE/Dockerfile" "$HERE"
-    log "building $IMAGE_A (main only)"
-    docker build -t "$IMAGE_A" $(build_args) --build-arg WITH_ALLREDUCE=0 -f "$HERE/Dockerfile" "$HERE"
+    log "building $AITER_B (main + Lamport branch)"
+    docker build -t "$AITER_B" $(build_args) --build-arg WITH_LAMPORT=1 -f "$HERE/Dockerfile" "$HERE"
+    log "building $AITER_A (main only)"
+    docker build -t "$AITER_A" $(build_args) -f "$HERE/Dockerfile" "$HERE"
+    cmd_build_fork
 }
 
 # ./Dockerfile needs BuildKit (RUN --mount); the legacy builder rejects it.
@@ -171,30 +188,20 @@ export DOCKER_BUILDKIT=1
 build_args() {
     [ -n "${AITER_CU_NUM:-}" ] && echo "--build-arg AITER_CU_NUM=$AITER_CU_NUM"
     [ -n "${AITER_NUM_XCDS:-}" ] && echo "--build-arg AITER_NUM_XCDS=$AITER_NUM_XCDS"
+    # Ceiling on parallel compiler jobs in the aiter AOT build (Dockerfile default 192,
+    # i.e. up to 0.8 x the host's CPUs). Lower it to leave the machine usable.
+    [ -n "${AITER_BUILD_JOBS:-}" ] && echo "--build-arg AITER_BUILD_JOBS=$AITER_BUILD_JOBS"
     return 0
 }
 
 cmd_build_fork() {
-    docker image inspect "$IMAGE_B" >/dev/null 2>&1 || die "$IMAGE_B missing: ./e2e.sh build"
-    log "building $IMAGE_FORK ($IMAGE_B + vLLM fork)"
-    docker build -t "$IMAGE_FORK" --build-arg BASE="$IMAGE_B" -f "$HERE/Dockerfile.vllm-fork" "$HERE"
-}
-
-cmd_build_eval_base() {
-    docker image inspect "$IMAGE_A" >/dev/null 2>&1 || die "$IMAGE_A missing: ./e2e.sh build"
-    log "building $IMAGE_A_EVAL ($IMAGE_A + lm-eval)"
-    docker build -t "$IMAGE_A_EVAL" --build-arg BASE="$IMAGE_A" -f "$HERE/Dockerfile.lm-eval" "$HERE"
-}
-
-cmd_build_eval() {
-    log "building $IMAGE_B (main + FlyDSL comm branch)${AITER_CU_NUM:+, CU_NUM=$AITER_CU_NUM}"
-    docker build -t "$IMAGE_B" $(build_args) -f "$HERE/Dockerfile" "$HERE"
-    cmd_build_fork
-    # The baseline from the same Dockerfile and options, so that it differs from
-    # IMAGE_B only by the comm branch. Cached when it is already up to date.
-    log "building $IMAGE_A (main only)${AITER_CU_NUM:+, CU_NUM=$AITER_CU_NUM}"
-    docker build -t "$IMAGE_A" $(build_args) --build-arg WITH_ALLREDUCE=0 -f "$HERE/Dockerfile" "$HERE"
-    cmd_build_eval_base
+    local base image
+    for pair in "$AITER_A:$IMAGE_A" "$AITER_B:$IMAGE_B"; do
+        base=${pair%%:*}; image=${pair#*:}
+        docker image inspect "$base" >/dev/null 2>&1 || die "$base missing: ./e2e.sh build"
+        log "building $image ($base + vLLM fork)"
+        docker build -t "$image" --build-arg BASE="$base" -f "$HERE/Dockerfile.vllm-fork" "$HERE"
+    done
 }
 
 # ---------------------------------------------------------------- check ----
@@ -332,7 +339,21 @@ start_server() {  # image tag tp out_dir [VAR=value...]
     shift 4
     local extra_env=() v
     for v in "$@"; do extra_env+=(-e "$v"); done
-    local gpus=${GPUS:-$(seq -s, 0 $((tp - 1)))}
+    # gpuq grants the GPUs and sets ROCR_VISIBLE_DEVICES (their UUIDs) and
+    # HIP_VISIBLE_DEVICES (0..N-1) in the environment of the command it runs.
+    local gq=()
+    if [ "$GPUQ" = 1 ]; then
+        command -v gpuq >/dev/null || die "gpuq not found: install it (see ~/gpuq-main) or GPUQ=0"
+        if [ -n "$GPUS" ]; then
+            [ "$(tr ',' '\n' <<<"$GPUS" | wc -l)" -eq "$tp" ] || die "GPUS=$GPUS is not $tp GPUs"
+            gq=(env "HIP_VISIBLE_DEVICES=$GPUS" gpuq)
+        else
+            gq=(gpuq "--num-gpus=$tp")
+        fi
+    else
+        export HIP_VISIBLE_DEVICES=${GPUS:-$(seq -s, 0 $((tp - 1)))}
+        export ROCR_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES
+    fi
     local profile_args=()
     if [ "$MODE" = profile ]; then
         profile_args=(
@@ -348,13 +369,25 @@ start_server() {  # image tag tp out_dir [VAR=value...]
     # and the two aiter builds never share compiled artifacts.
     mkdir -p "$CACHE_ROOT/$tag" "$out/traces"
 
+    # VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: off by default in the nightly since f2f9edcac3,
+    # and --kv-cache-dtype fp8_e4m3 on DeepSeek V4 refuses to load without it (gfx950).
     # The image sets VLLM_ROCM_USE_AITER*, AITER_FLY_AR* and
     # AITER_QUICK_REDUCE_QUANTIZATION; only the run-specific settings go here.
-    docker run -d \
+    # Foreground (no -d): the lease lasts as long as this process, i.e. the container.
+    # Its output (gpuq's queue position, then the server's log) goes to server.log.
+    # The container's processes are children of the Docker daemon, not of gpuq, so
+    # gpuqd attributes them to the lease only through GPUQ_LEASE_ID in their
+    # environment; without it the server is "outside" work on its own GPUs, and is
+    # evicted when gpuqd runs with --outside=evict. `docker exec` sessions (the
+    # benchmark and lm-eval clients) inherit the container's environment, so they
+    # belong to the lease too.
+    "${gq[@]}" docker run \
         --name "$NAME" \
         --entrypoint "" \
-        -e HIP_VISIBLE_DEVICES="$gpus" \
+        -e HIP_VISIBLE_DEVICES -e ROCR_VISIBLE_DEVICES \
+        -e GPUQ_LEASE_ID -e GPUQ_GPUS -e GPUQ_USER \
         -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 \
+        -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1 \
         -e VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS="$FUSE_SHARED_EXPERTS" \
         -e HF_TOKEN="${HF_TOKEN:-}" \
         -e HF_HUB_OFFLINE="$HF_OFFLINE" \
@@ -386,8 +419,8 @@ start_server() {  # image tag tp out_dir [VAR=value...]
             --tool-call-parser deepseek_v4 \
             --enable-auto-tool-choice \
             --reasoning-parser deepseek_v4 \
-            "${profile_args[@]}" >/dev/null
-    docker logs -f "$NAME" >"$out/server.log" 2>&1 &
+            "${profile_args[@]}" >"$out/server.log" 2>&1 &
+    SERVER_PID=$!
 }
 
 gpu_mem() {  # file: used/free VRAM per GPU, if amd-smi is there
@@ -396,9 +429,18 @@ gpu_mem() {  # file: used/free VRAM per GPU, if amd-smi is there
 }
 
 wait_ready() {
-    local t=0
+    local t=0 queued=0
+    # Queued behind other gpuq users: there is no container yet, and the wait does not
+    # count against READY_TIMEOUT. Look at server.log or `gpuq --top` for the position.
+    until docker ps -q -f name="^$NAME$" | grep -q .; do
+        kill -0 "$SERVER_PID" 2>/dev/null || { log "server exited before starting, see server.log"; return 1; }
+        if [ $queued = 0 ]; then log "waiting in the gpuq queue for GPUs (gpuq --top; position in server.log)"; fi
+        queued=$((queued + 1))
+        sleep 5
+    done
+    if [ $queued -gt 0 ]; then log "GPUs granted after ~$((queued * 5))s in the queue"; fi
     until curl -sf "localhost:$PORT/health" >/dev/null; do
-        if ! docker ps -q -f name="^$NAME$" | grep -q .; then
+        if ! kill -0 "$SERVER_PID" 2>/dev/null || ! docker ps -q -f name="^$NAME$" | grep -q .; then
             log "server exited during startup, see server.log"
             return 1
         fi
@@ -483,6 +525,15 @@ run_one() {  # image tag tp [VAR=value...]
         fi
         return 0
     done
+    if [ "$GPUQ" = 1 ]; then
+        local lease
+        lease=$(docker exec "$NAME" sh -c 'echo "$GPUQ_LEASE_ID $GPUQ_GPUS"' 2>/dev/null || true)
+        if [ -n "${lease// /}" ]; then
+            log "gpuq lease ${lease% *} on GPUs ${lease#* }"
+        else
+            log "WARNING the server has no GPUQ_LEASE_ID: gpuqd counts it as outside work (gpuqd not running?)"
+        fi
+    fi
     smoke "$out" || log "smoke request FAILED"
     record_ar_path "$out"
     case "$MODE" in
@@ -626,7 +677,7 @@ run_py() {  # script.py dir: run a helper next to this script on a result dir
     else
         # The server images have python3; the host may not. Any built one will do.
         local image
-        for image in "$IMAGE_A" "$IMAGE_B" "$IMAGE_FORK"; do
+        for image in "$IMAGE_A" "$IMAGE_B"; do
             docker image inspect "$image" >/dev/null 2>&1 && break
         done
         docker run --rm --entrypoint "" -v "$HERE":/e2e:ro -v "$dir":/r \
@@ -643,11 +694,9 @@ cmd_summary() {  # run_dir
 case "${1:-}" in
     build) cmd_build ;;
     build-fork) cmd_build_fork ;;
-    build-eval) cmd_build_eval ;;
-    build-eval-base) cmd_build_eval_base ;;
+    build-eval) cmd_build ;;
     check) cmd_check ;;
     run) MODE=bench; cmd_run ;;
-    run3) MODE=bench; ARMS=$ARMS3; cmd_run ;;
     profile) MODE=profile; cmd_run ;;
     smoke) MODE=smoke; cmd_run ;;
     eval) MODE=eval; ARMS=$ARMS_EVAL; cmd_run ;;
