@@ -1457,7 +1457,7 @@ def compile_recurrence(
                     fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
                 )
 
-            if const_expr(fuse_output):
+            def out_part():
                 # o = scale * qg @ h + Aqk @ v_new (compile_output's order).
                 for mt in range_constexpr(MT):
                     acc_h = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -1495,6 +1495,10 @@ def compile_recurrence(
                             TT.f32x4, [a_op, gated[ks], acc2[mt], 0, 0, 0]
                         )
                     )
+            # The output products come after the state update, off the serial
+            # chain (kernel trace H96 T8192: 585 -> 547 us).
+            if const_expr(fuse_output):
+                out_part()
             gpu.barrier()
             res = yield acc2 + nxt
         last_c = NT - 1
