@@ -56,7 +56,7 @@ GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
 # data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
 # CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -438,22 +438,29 @@ class Worker:
                 out[i].append(a.elapsed_time(b) / inner)
         return out
 
-    def stress(self, keys, prob, iters, inner):
+    def stress(self, keys, prob, iters, inner, probs=None):
         """Same-bits stress: per iteration new partials (random sign per row and rank) and new bank / prefix (random
         sign per bank row and per prefix row, the same on every rank: they are replicated), so the bpre workspace and
         S both change every call; every key's graph replayed (inner calls back to back), out / pout hashes after it.
+        probs (mixm): iteration i runs problem probs[i % len(probs)], so a slot sees M change from call to call.
         Inputs restored at the end."""
         torch = self.torch
-        M, nvb = prob
-        P = self.data[M]
-        inp0 = P["inp"].clone()
-        bank0 = P["bank"].clone()
-        pre0 = P["prefix_in"].clone()
-        gr = [self._graphs(k, tuple(prob), max(inner, 1)) for k in keys]
+        plist = [tuple(p) for p in (probs or [prob])]
+        saved = {}
+        for pr in plist:
+            Pq = self.data[pr[0]]
+            if pr[0] not in saved:
+                saved[pr[0]] = (Pq["inp"].clone(), Pq["bank"].clone(), Pq["prefix_in"].clone())
+        grs = {pr: [self._graphs(k, pr, max(inner, 1)) for k in keys] for pr in plist}
         g = torch.Generator(device=self.dev).manual_seed(4242 + self.rank)
         g2 = torch.Generator(device=self.dev).manual_seed(4343)
         hashes = []
-        for _ in range(iters):
+        for it_ in range(iters):
+            prob = plist[it_ % len(plist)]
+            M, nvb = prob
+            P = self.data[M]
+            inp0, bank0, pre0 = saved[M]
+            gr = grs[prob]
             sgn = (torch.randint(0, 2, (M, 1), device=self.dev, generator=g) * 2 - 1).to(torch.bfloat16)
             P["inp"].copy_(inp0 * sgn)
             bs = (torch.randint(0, 2, (M, bank0.shape[1], 1), device=self.dev, generator=g2) * 2 - 1).to(bank0.dtype)
@@ -470,9 +477,10 @@ class Worker:
                 torch.cuda.synchronize(self.dev)
                 hs.append([self._hash(P["out"]), self._hash(P["pout"])])
             hashes.append(hs)
-        P["inp"].copy_(inp0)
-        P["bank"].copy_(bank0)
-        P["prefix_in"].copy_(pre0)
+        for Mq, (i0, b0, p0) in saved.items():
+            self.data[Mq]["inp"].copy_(i0)
+            self.data[Mq]["bank"].copy_(b0)
+            self.data[Mq]["prefix_in"].copy_(p0)
         torch.cuda.synchronize(self.dev)
         return hashes
 
@@ -516,7 +524,7 @@ def _execute(w, cmd):
             return {"ok": True, "samples": w.measure(cmd["arms"], cmd["prob"], cmd["reps"], cmd["warmup"],
                                                      cmd["inner"], cmd["orders"])}
         if op == "stress":
-            return {"ok": True, "hashes": w.stress(cmd["keys"], cmd["prob"], cmd["iters"], cmd["inner"])}
+            return {"ok": True, "hashes": w.stress(cmd["keys"], cmd["prob"], cmd["iters"], cmd["inner"], cmd.get("probs"))}
         if op == "ts":
             return {"ok": True, "ts": w.tsdump(cmd["key"], cmd["prob"], cmd["inner"])}
         if op == "drop_graphs":
@@ -1049,6 +1057,20 @@ def build_space(name, M):
             return k10._is_valid(k)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok12)
+    if name == "k13":
+        # round 14 (iter_005): k12 + ovl (threshold overlap of the copy start with the reduce-scatter tail) and finer
+        # workgroup counts around the 160x8 best
+        k12 = build_space("k12", M)
+        params = tuple(Param.ordinal("nwg", (128, 144, 160, 176, 192, 224, 256, 320)) if p.name == "nwg" else p
+                       for p in k12.params) + (Param.ordinal("ovl", (0, 1, 2, 4)),)
+
+        def ok13(c):
+            if int(c["ovl"]) and not (int(c["own"]) and int(c["gs"]) and c["gsd"] and int(c["rsd"])):
+                return False
+            k = dict(c)
+            k.pop("ovl")
+            return k12._is_valid(k)
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok13)
     raise ValueError(name)
 
 
@@ -1226,7 +1248,8 @@ def stress(ctl, args, log):
     for inner in (1, args.inner):
         tot = {k: 0 for k in keys}
         for r in range(args.rounds):
-            res = ctl.comm.run({"op": "stress", "keys": keys, "prob": list(ctl.prob), "iters": 25, "inner": inner})
+            res = ctl.comm.run({"op": "stress", "keys": keys, "prob": list(ctl.prob), "iters": 25, "inner": inner,
+                                "probs": [list(p) for p in ctl.probs] if args.mixm else None})
             ok, why = ctl._all_ok(res, "stress")
             if not ok:
                 raise RuntimeError(why + "\n" + str(res[0].get("tb", "")))
@@ -1411,6 +1434,7 @@ def main():
     ap.add_argument("--confirm", type=int, default=3)
     ap.add_argument("--confirm-rounds", type=int, default=6)
     ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--mixm", action="store_true", help="stress: cycle the tuned and edge problems call by call")
     ap.add_argument("--configs", nargs="*", default=[])
     ap.add_argument("--from-tune", default="")
     ap.add_argument("--top", type=int, default=3)

@@ -67,7 +67,16 @@ GRAB_OFF = GCNT_OFF + OWN_SLOTS * GCNT_Q
 RGRAB_OFF = GRAB_OFF + OWN_SLOTS
 # own's cpq chunk arrival counters (own slots; reset by the last copier of a chunk)
 OCHC_OFF = RGRAB_OFF + OWN_SLOTS
-FLAG_WORDS = OCHC_OFF + OWN_SLOTS * CHQ_MAX
+# ovl: per-(slot, owner rank) threshold arrival counters on every rank (remote atomics: a reduce-scatter workgroup of
+# the owner adds 1 once all its items below the last ovl chunks are complete)
+ATH_OFF = OCHC_OFF + OWN_SLOTS * CHQ_MAX
+# pm (production form of own=2/4's dynamic-work counters): two banks per slot of the gsd / rsd grab counters and the
+# gs per-chunk counters, picked by the call epoch's parity; call e zeroes bank (e + 1) % 2 (last used by call e - 1,
+# finished on this rank), so every call counts from zero whatever its M
+PGRAB_OFF = ATH_OFF + OWN_SLOTS * WORLD
+PRGRAB_OFF = PGRAB_OFF + OWN_SLOTS * 2
+PGCNT_OFF = PRGRAB_OFF + OWN_SLOTS * 2
+FLAG_WORDS = PGCNT_OFF + OWN_SLOTS * 2 * GCNT_Q
 
 
 def _ld16(base_i64, pack):

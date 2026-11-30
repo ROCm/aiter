@@ -158,6 +158,20 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              reduce-scatter ends together (static: ~20 us end spread among the 48 workgroups); a workgroup waits for
              a cpq chunk's flags the first time one of its iterations falls in it (chunks complete in order). Each
              pack is summed exactly as before (same bits).
+  ovl        overlap of the copy start with the reduce-scatter tail (needs gs, gsd and rsd on own=2/4; value L = 1, 2,
+             4, 8): a reduce-scatter workgroup takes its rsd items in ascending order, so when it starts its first item in
+             the last L reduce-scatter chunks (or leaves the loop) every earlier item of it is complete; it then waits
+             for its stores (vmcnt(0), uncached tmp) and adds 1 to its rank's threshold counter on every rank (one
+             remote atomic per workgroup and call, M-independent like own=2's arrival counters). A gs copier's item
+             below the last L chunks waits for the threshold counters of the remote owners it reads, an item in the last
+             L chunks for their whole reduce-scatter (as without ovl): the copy starts while the last chunks are still
+             being reduced. The threshold also covers the write-after-read on this rank's input buffer (the owner's
+             reads of those ranges are over). Same bits.
+  pm         production form of own=2/4's dynamic-work counters (needs own=2/4, gs or rsd, bpre): the gsd / rsd grab
+             counters and the gs per-chunk counters get two banks per slot, picked by the parity of the call epoch; one
+             helper workgroup of call e zeroes bank (e + 1) % 2 at its start (its last user, call e - 1, is over on
+             this rank; all these counters are local), so every call counts from zero and the host no longer keys the
+             slot by M (without pm: a slot per M, unbounded for a prefill's varying M). Same bits.
   ts         diagnostic only (never a timing result): workgroup tid 0 stores s_memrealtime (100 MHz) at kernel start (0),
              after the start sync (1), after the reduce-scatter / bpre work (2), at the phase-2 start (3), at its end
              (4) and, for cpq copiers, after the copy (5), into the flag heap (TS_OFF); outputs unchanged.
@@ -179,11 +193,11 @@ from aiter.ops.flydsl.kernels.comm.transport import (
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
 from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_WGS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
                               ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16, GP_OFF, HF_OFF, TS_EV, TS_OFF, OCNT_OFF, HCNT_OFF, GCNT_OFF, GCNT_Q, GRAB_OFF, RGRAB_OFF, OCHC_OFF, OWN_SLOTS, OCHF_OFF, OWN_H, OWN_RS,
-                              OWNF_OFF, SCNT_OFF)
+                              OWNF_OFF, SCNT_OFF, ATH_OFF, PGRAB_OFF, PRGRAB_OFF, PGCNT_OFF)
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -289,6 +303,12 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     assert not RSD or (RSD in (1, 2, 3, 4, 6, 8) and int(kn.get("own", 0)) in (2, 4) and CPQ and RSW < NWG), \
         "rsd: own=2/4 counters, cpq copy, LDS reduce-scatter with idle workgroups"
     TS = bool(kn.get("ts", 0))
+    OVL = int(kn.get("ovl", 0))
+    PM = bool(kn.get("pm", 0))
+    assert not PM or (int(kn.get("own", 0)) in (2, 4) and (int(kn.get("gs", 0)) or RSD) and BPRE and RSW < NWG), \
+        "pm: banked dynamic-work counters of own=2/4 (gs or rsd), zeroed by a bpre helper"
+    assert not OVL or (OVL in (1, 2, 4, 8) and GSD and RSD and int(kn.get("gs", 0)) and int(kn.get("own", 0)) in (2, 4)), \
+        "ovl: threshold counters for the gsd copiers (gs + gsd + rsd on own=2/4)"
     assert TS_OFF % 2 == 0
     assert not GSD or (int(kn.get("gs", 0)) and OWN in (2, 4)), "gsd: gs with own=2/4 (per-chunk counters)"
     # own=2/4 index their counters by a slot of their own (up to OWN_SLOTS); every other mode's slots are < 64
@@ -416,6 +436,30 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             rocdl.s_barrier()
             own_ep = fx.Int32(sh[fx.Int32(0)])
             rocdl.s_barrier()
+        if const_expr(PM):
+            pm_b = own_ep % fx.Int32(2)
+            pm_nb = fx.Int32(1) - pm_b
+            if bid == fx.Int32(0 if RS_OFF > 0 else RSW):
+                # a helper: zero the other bank (the next call's) of every banked counter of this slot
+                if tid < fx.Int32(2):
+                    C.store_i32_global_system_monotonic(
+                        faddr((tid == fx.Int32(0)).select(fx.Int32(PGRAB_OFF + GB * 2), fx.Int32(PRGRAB_OFF + GB * 2)) + pm_nb),
+                        fx.Int32(0))
+                for zi in range_constexpr((GCNT_Q + THREADS - 1) // THREADS):
+                    if tid + fx.Int32(zi * THREADS) < fx.Int32(GCNT_Q):
+                        C.store_i32_global_system_monotonic(
+                            faddr(fx.Int32(PGCNT_OFF + GB * 2 * GCNT_Q) + pm_nb * fx.Int32(GCNT_Q) + tid + fx.Int32(zi * THREADS)),
+                            fx.Int32(0))
+
+        def w_gcnt(c):
+            if const_expr(PM):
+                return fx.Int32(PGCNT_OFF + GB * 2 * GCNT_Q) + pm_b * fx.Int32(GCNT_Q) + c
+            return fx.Int32(GCNT_OFF + GB * GCNT_Q) + c
+
+        def ep_target(per_call):
+            # monotonic counters: epoch * per_call; banked (pm): per_call (zeroed one call ahead)
+            return fx.Int32(per_call) if PM else own_ep * fx.Int32(per_call)
+
         if const_expr(CPQ):
             # ---- cpq: chunked in-kernel copy-in by the non-reduce-scatter workgroups, before their start sync ----
             if const_expr(OWN):
@@ -488,6 +532,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         tstamp(1)
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
+        ovs = fx.Int32(0)  # ovl: this workgroup's threshold arrival is sent
         if const_expr(DIAG in (2, 5, 6, 7) or ROWWISE):
             pass
         elif const_expr(RS_DIRECT):
@@ -530,11 +575,13 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 my_in = _buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]
 
             rbid = bid - fx.Int32(RS_OFF)
+            if const_expr(OVL):
+                OV_THR = max((ITER_R + RSD - 1) // RSD - OVL, 0)
             if const_expr(RSD):
               if (bid >= fx.Int32(RS_OFF)) & (bid < fx.Int32(RS_OFF + RSW)):
                 R_NIT = ((ITER_R + RSD - 1) // max(RSD, 1)) * RSW
-                r_base = (own_ep - fx.Int32(1)) * fx.Int32(R_NIT + RSW)
-                r_addr = faddr(fx.Int32(RGRAB_OFF + GB))
+                r_base = fx.Int32(0) if PM else (own_ep - fx.Int32(1)) * fx.Int32(R_NIT + RSW)
+                r_addr = faddr((fx.Int32(PRGRAB_OFF + GB * 2) + pm_b) if PM else fx.Int32(RGRAB_OFF + GB))
                 if tid == fx.Int32(0):
                     fx.ptr_store(fx.Int32(C.atomic_add_agent_one_as(r_addr, 1)) - r_base, sh + fx.Int64(0))
                 rocdl.s_waitcnt(lgkmcnt=0)
@@ -547,6 +594,15 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     if tid == fx.Int32(0):
                         rnx = fx.Int32(C.atomic_add_agent_one_as(r_addr, 1)) - r_base
                     rcc = ri // fx.Int32(RSW)
+                    if const_expr(OVL):
+                        ov_go = (rcc >= fx.Int32(OV_THR)) & (ovs == fx.Int32(0))
+                        if ov_go:
+                            # first item in the last OVL chunks: every earlier item of this workgroup is complete
+                            rocdl.s_waitcnt(vmcnt=0)
+                            rocdl.s_barrier()
+                            if tid < fx.Int32(WORLD_):
+                                C.atomic_add_system(peer_flags + (fx.Int32(ATH_OFF + GB * WORLD + RANK) * fx.Int32(4)).to(fx.Int64), 1)
+                        ovs = ov_go.select(fx.Int32(1), ovs)
                     rsl = ri - rcc * fx.Int32(RSW)
                     rj = fx.Int32(0)
                     while rj < fx.Int32(max(RSD, 1)):
@@ -885,6 +941,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             # reduce-scatter is done. A peer's kernel cannot end before this rank's reduce-scatter reads of its input
             # are over (its readers of this rank's rows wait for these flags), which is what the end sync guaranteed.
             if ((bid >= fx.Int32(RS_OFF)) & (bid < fx.Int32(RS_OFF + RSW))) & (tid < fx.Int32(WORLD_)):
+                if const_expr(OVL):
+                    if ovs == fx.Int32(0):
+                        C.atomic_add_system(peer_flags + (fx.Int32(ATH_OFF + GB * WORLD + RANK) * fx.Int32(4)).to(fx.Int64), 1)
                 if const_expr(OWN == 2):
                     C.atomic_add_system(peer_flags + (fx.Int32(OCNT_OFF + GB * WORLD + RANK) * fx.Int32(4)).to(fx.Int64), 1)
                 else:
@@ -910,7 +969,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     o2_cp = (bid >= fx.Int32(RS_OFF)) & (bid < fx.Int32(RS_OFF + RSW))
                     o2_rd = (bid < fx.Int32(RS_OFF)) | (bid >= fx.Int32(RS_OFF + RSW))
                     for j in range_constexpr(WORLD_):
-                        if const_expr(j != RANK):
+                        if const_expr(j != RANK and not OVL):
                             if o2_cp & (tid == fx.Int32(0)):
                                 C.spin_until_ge_i32_system(faddr(fx.Int32(OCNT_OFF + GB * WORLD + j)), own_t)
                         else:
@@ -1425,8 +1484,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     if const_expr(GSD):
                         GS_NC = (GS_ITER + GS - 1) // GS
                         GS_NIT = GS_NC * RSW
-                        gs_base = (own_ep - fx.Int32(1)) * fx.Int32(GS_NIT + RSW)
-                        gaddr_ = faddr(fx.Int32(GRAB_OFF + GB))
+                        gs_base = fx.Int32(0) if PM else (own_ep - fx.Int32(1)) * fx.Int32(GS_NIT + RSW)
+                        gaddr_ = faddr((fx.Int32(PGRAB_OFF + GB * 2) + pm_b) if PM else fx.Int32(GRAB_OFF + GB))
                         if tid == fx.Int32(0):
                             fx.ptr_store(fx.Int32(C.atomic_add_agent_one_as(gaddr_, 1)) - gs_base, sh + fx.Int64(0))
                         rocdl.s_waitcnt(lgkmcnt=0)
@@ -1439,6 +1498,15 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                 gnx = fx.Int32(C.atomic_add_agent_one_as(gaddr_, 1)) - gs_base
                             gc_ = gi_ // fx.Int32(RSW)
                             gsl = gi_ - gc_ * fx.Int32(RSW)
+                            if const_expr(OVL):
+                                # the remote owners' reduce-scatter of this item's iterations is complete: below the
+                                # threshold chunk their threshold counters, else their whole reduce-scatter
+                                ov_hi = gc_ * fx.Int32(GS) + fx.Int32(GS - 1)
+                                ov_hi = ((ov_hi < fx.Int32(GS_ITER - 1)).select(ov_hi, fx.Int32(GS_ITER - 1))) // fx.Int32(RSD)
+                                ov_w = (ov_hi >= fx.Int32(OV_THR)).select(fx.Int32(OCNT_OFF + GB * WORLD), fx.Int32(ATH_OFF + GB * WORLD))
+                                if (tid < fx.Int32(WORLD_)) & (tid != fx.Int32(RANK)):
+                                    C.spin_until_ge_i32_system(faddr(ov_w + tid), own_ep * fx.Int32(RSW))
+                                rocdl.s_barrier()
                             gj = fx.Int32(0)
                             while gj < fx.Int32(GS):
                                 gitd = gc_ * fx.Int32(GS) + gj
@@ -1451,7 +1519,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                             rocdl.s_waitcnt(vmcnt=0)
                             rocdl.s_barrier()
                             if tid == fx.Int32(0):
-                                C.atomic_add_agent_one_as(faddr(fx.Int32(GCNT_OFF + GB * GCNT_Q) + gc_), 1)
+                                C.atomic_add_agent_one_as(faddr(w_gcnt(gc_)), 1)
                                 fx.ptr_store(gnx, sh + fx.Int64(0))
                             rocdl.s_waitcnt(lgkmcnt=0)
                             rocdl.s_barrier()
@@ -1469,7 +1537,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                             rocdl.s_barrier()
                             if tid == fx.Int32(0):
                                 if const_expr(OWN == 2):
-                                    C.atomic_add_agent_one_as(faddr(fx.Int32(GCNT_OFF + GB * GCNT_Q) + git // fx.Int32(GS)), 1)
+                                    C.atomic_add_agent_one_as(faddr(w_gcnt(git // fx.Int32(GS))), 1)
                                 else:
                                     C.store_i32_global_system_monotonic(faddr(fx.Int32(GP_OFF + GB * OWN_RS) + gs_rb),
                                                                         own_ep * fx.Int32(1024) + git // fx.Int32(GS) + fx.Int32(1))
@@ -1491,10 +1559,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                         if const_expr(GSD):
                                             # dynamic items: chunks finish out of order, check the row's first chunk too
                                             gs_c0 = ((l // fx.Int32(WORLD_)) * fx.Int32(A_TOTAL) // fx.Int32(GS_STRIDE)) // fx.Int32(GS)
-                                            C.spin_until_ge_i32_system(faddr(fx.Int32(GCNT_OFF + GB * GCNT_Q) + gs_c0),
-                                                                       own_ep * fx.Int32(RSW))
-                                        C.spin_until_ge_i32_system(faddr(fx.Int32(GCNT_OFF + GB * GCNT_Q) + gs_c),
-                                                                   own_ep * fx.Int32(RSW))
+                                            C.spin_until_ge_i32_system(faddr(w_gcnt(gs_c0)), ep_target(RSW))
+                                        C.spin_until_ge_i32_system(faddr(w_gcnt(gs_c)), ep_target(RSW))
                                 elif tid < fx.Int32(RSW):
                                     C.spin_until_ge_i32_system(faddr(fx.Int32(GP_OFF + GB * OWN_RS) + tid),
                                                                own_ep * fx.Int32(1024) + gs_c + fx.Int32(1))
@@ -1611,7 +1677,8 @@ class FusedARAttnRes(FlyAR2Stage):
         # (a 224x4 config sharing the slot of 224x8 computed a negative item from the 8-wave grab counter and wrote
         # out of bounds: runs/1130_050320_exact_crash52_d18)
         skey = (f"own{own_}", int(nwg), int(nwaves), int(kn.get("rs_wgs", 0)) or int(nwg), gs_,
-                int(M) if (gs_ or rsd_) else 0, int(kn.get("gsd", 0)), rsd_) if own_ >= 2 else int(nwg)
+                int(M) if ((gs_ or rsd_) and not kn.get("pm")) else 0, int(kn.get("gsd", 0)), rsd_, int(kn.get("ovl", 0)),
+                int(kn.get("pm", 0))) if own_ >= 2 else int(nwg)
         if skey not in slots:
             assert len(slots) < (256 if int(kn.get("own", 0)) in (2, 4) else 64), "grid-barrier slots exhausted"
             slots[skey] = len(slots)
