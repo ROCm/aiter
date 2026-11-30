@@ -3549,10 +3549,20 @@ def gemm_a8w8_mxfp8_bpreshuffle(
 
         return run_gemm_a8w8_mxfp8(XQ, WQ, x_scale, w_scale, Y, kernel_name)
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        parse_mxfp8_32_wmma_kernel_name,
         run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
     )
 
-    if kernel_name.startswith(_MX32_B1_NAME_PREFIXES):
+    cfg = parse_mxfp8_32_wmma_kernel_name(kernel_name)
+    if a_scale_preshuffled and cfg is not None and cfg["tile_n"] == 384:
+        # The 256x384 compute kernel reads row-major A scales only.
+        kernel_name = _mxfp8_32_fallback_kernel_name(M, N, K)
+        if kernel_name is None:
+            raise RuntimeError(
+                f"gemm_a8w8_mxfp8_bpreshuffle: no direct fallback for "
+                f"M={M}, N={N}, K={K}"
+            )
+    elif kernel_name.startswith(_MX32_B1_NAME_PREFIXES):
         bmm_layout_ok = (
             not a_scale_preshuffled
             and XQ.stride() == (K, 1)
