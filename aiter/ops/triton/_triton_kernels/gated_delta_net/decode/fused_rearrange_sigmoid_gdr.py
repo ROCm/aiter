@@ -54,7 +54,7 @@ def _gated_delta_rule_step(
         "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["N", "T"])
+@triton.jit(do_not_specialize=["N", "T", "max_records"])
 def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
     A_log,
     a,
@@ -72,6 +72,7 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
+    max_records,  # records that fit in one record slot (DEFER_SPEC_STATE)
     B: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
@@ -162,8 +163,14 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
             + (i_hv * tl.num_programs(1) + i_v) * STASH_W
         )
         stash_stride = HV * tl.num_programs(1) * STASH_W
+        # Clamped to the slot capacity, so that a bad count cannot read past
+        # the record slot.
         num_replay = tl.where(
-            has_stash, tl.load(num_accepted_tokens + i_n).to(tl.int32) - 1, 0
+            has_stash,
+            tl.minimum(
+                tl.load(num_accepted_tokens + i_n).to(tl.int32) - 1, max_records
+            ),
+            0,
         )
         for i_r in range(num_replay):
             p_r = p_stash + i_r * stash_stride
@@ -206,13 +213,15 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
         b_b = tl.load(p_b).to(tl.float32)
         b_a = tl.load(p_a).to(tl.float32)
         if DEFER_SPEC_STATE and i_t > 0:
+            # The wrapper cannot read the per-sequence token counts without a
+            # device sync, so the kernel drops the records of tokens past the
+            # slot capacity instead of writing past the record slot.
+            do_rec = has_stash & (i_t <= max_records)
             p_r = p_stash + (i_t - 1) * stash_stride
-            tl.store(p_r + o_k, b_k.to(p_r.dtype.element_ty), mask=mask_k & has_stash)
-            tl.store(
-                p_r + BK + o_r, b_v.to(p_r.dtype.element_ty), mask=mask_v & has_stash
-            )
-            tl.store(p_r + BK + BV, b_a.to(p_r.dtype.element_ty), mask=has_stash)
-            tl.store(p_r + BK + BV + 1, b_b.to(p_r.dtype.element_ty), mask=has_stash)
+            tl.store(p_r + o_k, b_k.to(p_r.dtype.element_ty), mask=mask_k & do_rec)
+            tl.store(p_r + BK + o_r, b_v.to(p_r.dtype.element_ty), mask=mask_v & do_rec)
+            tl.store(p_r + BK + BV, b_a.to(p_r.dtype.element_ty), mask=do_rec)
+            tl.store(p_r + BK + BV + 1, b_b.to(p_r.dtype.element_ty), mask=do_rec)
 
         if USE_QK_L2NORM_IN_KERNEL:
             b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6)

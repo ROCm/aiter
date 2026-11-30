@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+import pathlib
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -290,9 +295,9 @@ def _replay_schedule(n_seq: int, max_t: int) -> list[tuple[list[int], list[int]]
 
 
 @cuda_ok
-# N == 1 and N > 1 launch with different num_warps; max_t = 8 replays up to 7
-# records.
-@pytest.mark.parametrize("N, max_t", [(1, 2), (3, 8)])
+# N == 1 and N > 1 launch with different num_warps; with max_t = 8 both replay
+# every count from 0 to 7 records.
+@pytest.mark.parametrize("N, max_t", [(1, 8), (3, 8)])
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
     # Every sequence replays every (T, accepted) case of _replay_schedule.
     # Equal outputs in each step show that the replay gives the correct start
@@ -355,9 +360,11 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
         )
 
 
-def _defer_inputs(num_tokens: int, idx: torch.Tensor, acc: list[int]) -> dict:
+def _defer_inputs(
+    num_tokens: int, idx: torch.Tensor, acc: list[int], H: int = 2, HV: int = 6
+) -> dict:
     device = "cuda"
-    H, HV, K, V, dtype = 2, 6, 128, 128, torch.bfloat16
+    K, V, dtype = 128, 128, torch.bfloat16
     key_dim, value_dim = H * K, HV * V
     return {
         "A_log": torch.randn(HV, device=device, dtype=torch.float32) * 0.5,
@@ -408,3 +415,59 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_slot():
         torch.testing.assert_close(o_defer.float(), o_ref.float(), rtol=1e-2, atol=1e-3)
         torch.testing.assert_close(state_defer[1], state_ref[1], rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(pool[0], canary, rtol=0, atol=0)
+
+
+@cuda_ok
+def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_capacity():
+    # 16 tokens of one sequence with a 2-column index row: the record slot holds
+    # one record (1,168 floats per head), but 15 records need 17,520 floats.
+    torch.manual_seed(0)
+    pool = 0.1 * torch.randn(4, 1, 128, 128, device="cuda", dtype=torch.float32)
+    canary = pool[3].clone()
+    idx = torch.tensor([[1, 2]], device="cuda", dtype=torch.int32)
+    common = _defer_inputs(16, idx, [1], H=1, HV=1)
+    # Without cu_seqlens the token count is known on the host: rejected.
+    with pytest.raises(AssertionError, match="columns"):
+        fused_rearrange_sigmoid_gated_delta_rule(
+            initial_state=pool, defer_spec_state=True, **{**common, "cu_seqlens": None}
+        )
+    # With cu_seqlens it is not (no device sync): the kernel drops the records
+    # past the slot, so the slot after the record slot is not written.
+    for acc in ([1], [16]):
+        common["num_accepted_tokens"] = torch.tensor(acc, device="cuda").int()
+        fused_rearrange_sigmoid_gated_delta_rule(
+            initial_state=pool, defer_spec_state=True, **common
+        )
+    torch.testing.assert_close(pool[3], canary, rtol=0, atol=0)
+
+
+@cuda_ok
+def test_fused_rearrange_sigmoid_gdr_defer_spec_state_checks_survive_O():
+    # python -O strips assert statements; the guards must still raise. A
+    # 16-column row would need 105,120 record floats in a 98,304-float slot.
+    code = (
+        "import torch\n"
+        "from aiter.ops.triton.gated_delta_net import "
+        "fused_rearrange_sigmoid_gated_delta_rule as f\n"
+        "from op_tests.triton_tests.gated_delta_net."
+        "test_fused_rearrange_sigmoid_gdr import _defer_inputs\n"
+        "pool = torch.zeros(18, 6, 128, 128, device='cuda')\n"
+        "idx = torch.arange(1, 17, device='cuda').int().view(1, 16)\n"
+        "try:\n"
+        "    f(initial_state=pool, defer_spec_state=True,\n"
+        "      **_defer_inputs(16, idx, [1]))\n"
+        "except AssertionError as e:\n"
+        "    print('RAISED', e)\n"
+    )
+    root = pathlib.Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": f"{root}:{os.environ.get('PYTHONPATH', '')}"}
+    out = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        cwd=root,
+        timeout=600,
+    )
+    assert "RAISED too many speculative tokens" in out.stdout, out.stdout + out.stderr
