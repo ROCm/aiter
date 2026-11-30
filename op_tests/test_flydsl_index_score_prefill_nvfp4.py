@@ -133,7 +133,8 @@ def test_index_score_prefill_nvfp4(case, onehot):
 
 @benchmark()
 def test_index_score_prefill_nvfp4_opts(case):
-    """fold_max / pad_lds / the tile change the schedule, not a score."""
+    """fold_max / pad_lds / the tile change the schedule, not a score (a smaller
+    tile only writes fewer -inf blocks past a row's own)."""
     from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
 
     reqs, heads, paged = CASES[case]
@@ -148,8 +149,9 @@ def test_index_score_prefill_nvfp4_opts(case):
     ):
         got = torch.full_like(want, float("nan"))
         index_score_prefill_nvfp4(q, payload, scale, got, *args, **opts)
-        assert torch.equal(got.isnan(), want.isnan()), opts
-        assert torch.equal(got.nan_to_num(), want.nan_to_num()), opts
+        written = ~got.isnan()
+        assert torch.equal(got.isfinite(), want.isfinite()), opts
+        assert torch.equal(got[written], want[written]), opts
     return {"ok": 1}
 
 
