@@ -47,7 +47,6 @@ from .kernels.kda_chunk_bwd import (
 from .kernels.tensor_shim import _run_compiled
 from .linear_attention_prefill_kernels import (
     _get_or_compile_opt,
-    _hipeq_select_bv,
     _is_gfx942,
     _placeholder_pair,
 )
@@ -89,6 +88,10 @@ def register_fwd_prepare(name: str, fn) -> None:
 # N sequences of T tokens (varlen: T = total tokens // N).
 # 64 since the dhu state stays in MFMA accumulators (no LDS staging per bv).
 DEFAULT_DHU_BV = 64
+# fwd_h (K5 recurrence) V-block width: 64 beats the GDN HIP-parity selector
+# (32 on dense B = 1) at every bench shape; the products are per V column, so
+# the outputs do not depend on it.
+DEFAULT_FWD_H_BV = 64
 _TUNED = None
 
 
@@ -279,10 +282,7 @@ def kda_bwd_fwd_h_flydsl(
     ``cu_seqlens`` (``B = 1``) each sequence starts from its own state and
     ``NT`` counts the chunks of all sequences.
     """
-    from .linear_attention_prefill_kernels import (
-        _hipeq_varlen_host_metadata,
-        _resolve_prologue,
-    )
+    from .linear_attention_prefill_kernels import _resolve_prologue
 
     B, T, H, K = kg.shape
     V = u.shape[-1]
@@ -290,12 +290,11 @@ def kda_bwd_fwd_h_flydsl(
     dummy, int32_dummy = _placeholder_pair(kg.device)
     if is_varlen:
         NT, chunk_offsets, kernel_cu, N, _ = _resolve_prologue(cu_seqlens, BT, 0, 0, T)
-        total_chunks, max_seq_chunks = _hipeq_varlen_host_metadata(chunk_offsets)
         cu_arg = kernel_cu.to(torch.int32).contiguous()
         co_arg = chunk_offsets.to(torch.int32).contiguous()
     else:
         NT = (T + BT - 1) // BT
-        N, total_chunks, max_seq_chunks = B, B * NT, NT
+        N = B
         cu_arg = co_arg = int32_dummy
     gk = g_cumsum.to(torch.float32).contiguous()
     h0 = None
@@ -304,7 +303,7 @@ def kda_bwd_fwd_h_flydsl(
         if not state_v_first:
             h0 = h0.transpose(-1, -2)
         h0 = h0.contiguous()
-    BV = bv or _hipeq_select_bv(kg.device, H, total_chunks, max_seq_chunks)
+    BV = bv or DEFAULT_FWD_H_BV
     launch_fn = _get_or_compile_opt(
         K,
         V,
