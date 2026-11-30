@@ -56,7 +56,7 @@ GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
 # data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
 # CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -438,18 +438,27 @@ class Worker:
         return out
 
     def stress(self, keys, prob, iters, inner):
-        """Same-bits stress: per iteration new partials (random sign per row and rank), every key's graph replayed
-        (inner calls back to back), out / pout hashes after it. Inputs restored at the end."""
+        """Same-bits stress: per iteration new partials (random sign per row and rank) and new bank / prefix (random
+        sign per bank row and per prefix row, the same on every rank: they are replicated), so the bpre workspace and
+        S both change every call; every key's graph replayed (inner calls back to back), out / pout hashes after it.
+        Inputs restored at the end."""
         torch = self.torch
         M, nvb = prob
         P = self.data[M]
         inp0 = P["inp"].clone()
+        bank0 = P["bank"].clone()
+        pre0 = P["prefix_in"].clone()
         gr = [self._graphs(k, tuple(prob), max(inner, 1)) for k in keys]
         g = torch.Generator(device=self.dev).manual_seed(4242 + self.rank)
+        g2 = torch.Generator(device=self.dev).manual_seed(4343)
         hashes = []
         for _ in range(iters):
             sgn = (torch.randint(0, 2, (M, 1), device=self.dev, generator=g) * 2 - 1).to(torch.bfloat16)
             P["inp"].copy_(inp0 * sgn)
+            bs = (torch.randint(0, 2, (M, bank0.shape[1], 1), device=self.dev, generator=g2) * 2 - 1).to(bank0.dtype)
+            P["bank"].copy_(bank0 * bs)
+            ps = (torch.randint(0, 2, (M, 1), device=self.dev, generator=g2) * 2 - 1).to(pre0.dtype)
+            P["prefix_in"].copy_(pre0 * ps)
             hs = []
             for g1, gI, _n in gr:
                 P["out"].fill_(float("nan"))
@@ -461,6 +470,8 @@ class Worker:
                 hs.append([self._hash(P["out"]), self._hash(P["pout"])])
             hashes.append(hs)
         P["inp"].copy_(inp0)
+        P["bank"].copy_(bank0)
+        P["prefix_in"].copy_(pre0)
         torch.cuda.synchronize(self.dev)
         return hashes
 
@@ -902,6 +913,56 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok9)
+    if name == "k10":
+        # round 11 (iter_003): k9 without cpown (cpq_l wins everywhere) plus the light end sync / grid barrier (lsync
+        # 2 with the uncached workspace ws_uc, or 3 with the cached one and the helpers' agent release), p2_wgs (fewer read-phase workgroups: the xGMI pull rate
+        # falls once more bytes are in flight than ~98 KB per link) and nwg 160 / 224
+        params = (
+            Param.ordinal("nwg", (128, 160, 192, 224, 256, 320, 384)),
+            Param.ordinal("nwaves", (2, 4, 8)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 32, 40, 48, 64, 96, 128)),
+            Param.ordinal("rs_off", (0, 64, 128, 160, 192)),
+            Param.boolean("bpre"),
+            Param.ordinal("cpq", (0, 2, 4, 8)),
+            Param.boolean("cpq_l"),
+            Param.categorical("lsync", (0, 2, 3)),
+            Param.boolean("ws_uc"),
+            Param.ordinal("p2_wgs", (0, 96, 128, 160, 192)),
+            Param.ordinal("stag", (0, 2, 4, 7)),
+            Param.boolean("two_pass"),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+            Param.categorical("data_mem", (0, 1)),
+        )
+
+        def ok10(c):
+            rw, ro, nwg = int(c["rs_wgs"]), int(c["rs_off"]), int(c["nwg"])
+            if rw and rw >= nwg:
+                return False
+            if ro and (not rw or ro + rw > nwg):
+                return False
+            if c["bpre"] and (not rw or c["two_pass"]):
+                return False
+            if int(c["cpq"]) and not rw:
+                return False
+            if c["cpq_l"] and (not int(c["cpq"]) or int(c["data_mem"]) != 1):
+                return False
+            if int(c["lsync"]) and int(c["data_mem"]) != 1:
+                return False
+            if c["ws_uc"] and not c["bpre"]:
+                return False
+            if int(c["lsync"]) == 2 and c["bpre"] and not c["ws_uc"]:
+                return False
+            if int(c["lsync"]) == 3 and c["ws_uc"]:
+                return False
+            p2 = int(c["p2_wgs"])
+            if p2 and p2 >= nwg:
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok10)
     raise ValueError(name)
 
 

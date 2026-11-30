@@ -113,6 +113,20 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              implies that the peer's kernel of this call runs, so its previous call (the reads of this rank's tmp and
              input) is over and its input chunk is in place; nothing else in the kernel touches peer memory before the
              end sync. Same bits.
+  ws_uc      bpre workspace in uncached device memory (host side only; the kernel is unchanged): the helpers' fp32
+             partials go to HBM without dirtying L2, which lsync needs (no cache writeback/invalidate at the barrier).
+  lsync      light end sync + grid barrier on the uncached heaps (needs data_mem=1, and ws_uc with bpre): no system
+             release before the flag stores and the barrier atomic, no acquire after the spins (stores to uncached
+             memory are complete after the s_waitcnt vmcnt(0) every wave passes first; loads of uncached memory are
+             not served from L2). lsync=2 also lets the bpre helpers skip the end sync (only the reduce-scatter
+             workgroups exchange end flags with the peers; the grid barrier still orders every reader after them).
+             lsync=3 / 4: as 1 / 2 but for a cached (default) bpre workspace: the helper workgroups write back their L2
+             (agent release) before their grid-barrier arrival, and still no acquire anywhere: every L2 is invalidated
+             at kernel start and no workgroup reads the workspace before the barrier, so a reader's L2 holds no stale
+             workspace line; the reduce-scatter workgroups' stores go to the uncached tmp. Same bits (stress-checked).
+             lsync=5: negative control only (unsafe, never a result): lsync=4 without the helpers' L2 writeback, to
+             show that the stress check (bank changes every call) catches a stale workspace.
+  diag       diagnostics only (never tuned, never pass the gate): see build().
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -133,7 +147,7 @@ from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_R
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -214,6 +228,13 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     assert not NOSTART or CPQ, "nostart needs cpq"
     assert not CPQ_L or CPQ, "cpq_l needs cpq"
     assert not CPQ or (RSW < NWG and not (CPIN or RS_DIRECT or ROWWISE)), "cpq: LDS reduce-scatter with idle WGs"
+    LSYNC = int(kn.get("lsync", 0))
+    WS_UC = bool(kn.get("ws_uc", 0))
+    assert LSYNC in (0, 1, 2, 3, 4, 5)
+    assert not LSYNC or not (ROWWISE or SYNC1 or PRE_BANK or AG or CPIN), "lsync: grid-barrier modes only"
+    assert not (LSYNC in (1, 2) and BPRE and not WS_UC), "lsync 1/2 with bpre need ws_uc (uncached workspace)"
+    assert not (LSYNC in (3, 4, 5) and WS_UC), "lsync 3/4: cached workspace (use lsync 1/2 with ws_uc)"
+    assert not WS_UC or BPRE, "ws_uc needs bpre"
     P2W = int(kn.get("p2_wgs", 0)) or NWG
     assert 1 <= P2W <= NWG
     assert P2W == NWG or not (ROWWISE or PF_S or PRE_BANK or AG), "p2_wgs: plain row loop only"
@@ -226,6 +247,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     # diagnostics only (never tuned, never pass the gate): 5 = syncs only (no reduce-scatter loop, no bpre helper
     # work, no read; the cpq copy still runs), 1 = stop after the grid barrier (no read),
     # 2 = no reduce-scatter loop (syncs + read of whatever tmp holds), 3 = S read from this rank's own tmp
+    # 6 = diag 5 without the end sync and the grid barrier (start sync only), 7 = launch only (no syncs, no work)
     DIAG = int((knobs or {}).get("diag", 0))
     GB = int(gbar)
     assert 0 <= GB < 64
@@ -323,7 +345,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             cq_in = _buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]
             cq_iscp = (bid < fx.Int32(RS_OFF)) | (bid >= fx.Int32(RS_OFF + RSW))
             cq_h = (bid < fx.Int32(RS_OFF)).select(bid, bid - fx.Int32(RSW))
-            if cq_iscp:
+            if cq_iscp & (fx.Int32(DIAG) != fx.Int32(7)):
                 cq = fx.Int32(0)
                 while cq < fx.Int32(CPQ):
                     ctr = fx.Int32(0)
@@ -367,7 +389,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         else:
                             C.store_i32_global_system_release(cq_fa, cq_ep)
                     cq = cq + fx.Int32(1)
-        if const_expr(not NOSTART):
+        if const_expr((not NOSTART) and DIAG != 7):
             if tid < fx.Int32(WORLD_):
                 C.store_i32_global_system_monotonic(
                     peer_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
@@ -376,7 +398,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(DIAG in (2, 5) or ROWWISE):
+        if const_expr(DIAG in (2, 5, 6, 7) or ROWWISE):
             pass
         elif const_expr(RS_DIRECT):
             STRIDE_D = NWG * THREADS
@@ -642,7 +664,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 _buffer_store(ws_buf_, fx.Int32(WS_ST) + row * fx.Int32(2), fx.Vector.from_elements([m, acc], fx.Float32))
 
         # ---- bpre: bank partials by the workgroups that skip the reduce-scatter (before their end sync) ----
-        if const_expr(BPRE and DIAG not in (4, 5)):  # diag=4 (diagnostic only, fails the gate): helpers idle
+        if const_expr(BPRE and DIAG not in (4, 5, 6, 7)):  # diag=4 (diagnostic only, fails the gate): helpers idle
             hatoms = []; hvalids = []
             for k in range_constexpr(APT):
                 ha_ = tid + fx.Int32(k * THREADS)
@@ -688,6 +710,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         flag2 = flag + fx.Int32(1)
         if const_expr(ROWWISE):
             pass
+        elif const_expr(DIAG in (6, 7)):
+            # diagnostics only: no end sync and no grid barrier (6), and no start sync either (7)
+            if tid == fx.Int32(0):
+                C.store_i32_global_system_monotonic(cnt_addr, flag2)
         elif const_expr(SYNC1):
             if tid == fx.Int32(0):
                 C.fence_system_release()
@@ -712,6 +738,15 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 pre = issue_pre()
                 if tid < fx.Int32(WORLD_):
                     C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2, acquire=True)
+            elif const_expr(LSYNC):
+                # every wave passed s_waitcnt vmcnt(0) above: its uncached tmp stores are in memory
+                if (tid < fx.Int32(WORLD_)) & (fx.Int32(1 if LSYNC in (1, 3) else 0) + (bid >= fx.Int32(RS_OFF)).select(
+                        fx.Int32(1), fx.Int32(0)) * (bid < fx.Int32(RS_OFF + RSW)).select(fx.Int32(1), fx.Int32(0))
+                        > fx.Int32(0)):
+                    C.store_i32_global_system_monotonic(
+                        peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
+                        flag2)
+                    C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2)
             else:
                 if tid < fx.Int32(WORLD_):
                     C.store_i32_global_system_release(
@@ -722,7 +757,12 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             if tid == fx.Int32(0):
                 C.store_i32_global_system_monotonic(cnt_addr, flag2)
                 gaddr = faddr(fx.Int32(GBAR_OFF + GB))
-                C.fence_system_release()
+                if const_expr(not LSYNC):
+                    C.fence_system_release()
+                if const_expr(LSYNC in (3, 4) and BPRE):
+                    if (bid < fx.Int32(RS_OFF)) | (bid >= fx.Int32(RS_OFF + RSW)):
+                        # a bpre helper: its workspace stores (cached) reach memory before it arrives
+                        C.fence_agent_release()
                 a = fx.Int32(C.atomic_add_agent_one_as(gaddr, 1))
                 target = ((a // fx.Int32(NWG)) + fx.Int32(1)) * fx.Int32(NWG)
                 if const_expr(AG):
@@ -730,7 +770,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     fx.ptr_store(a // fx.Int32(NWG) + fx.Int32(1), sh + fx.Int64(0))
                     rocdl.s_waitcnt(lgkmcnt=0)
                 C.spin_until_ge_i32_agent(gaddr, target)
-                C.fence_system_acquire()
+                if const_expr(not LSYNC):
+                    C.fence_system_acquire()
                 if const_expr(CPQ):
                     if bid == fx.Int32(0):
                         # every workgroup of this rank read the epoch at its start, before the grid barrier
@@ -1140,7 +1181,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     row_body(bid, fx.Int32(0), pre)
             if const_expr(PF_S == 2):
                 s_next = s_vec(bid)
-                turn = fx.Int32(TURNS if DIAG in (1, 5) else 0)
+                turn = fx.Int32(TURNS if DIAG in (1, 5, 6, 7) else 0)
                 while turn < fx.Int32(TURNS):
                     row = bid + turn * fx.Int32(NWG)
                     s_cur = s_next
@@ -1149,7 +1190,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     turn = turn + fx.Int32(1)
             elif const_expr(PF_S):
                 s_next = s_vec(bid)
-                turn = fx.Int32(TURNS if DIAG in (1, 5) else 0)
+                turn = fx.Int32(TURNS if DIAG in (1, 5, 6, 7) else 0)
                 while turn < fx.Int32(TURNS):
                     row = bid + turn * fx.Int32(NWG)
                     s_cur = s_next
@@ -1164,14 +1205,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         rocdl.s_sleep(2)
                 if const_expr(P2W != NWG):
                     # workgroups bid >= p2_wgs skip the read phase
-                    turn = (bid < fx.Int32(P2W)).select(fx.Int32(TURNS2 if DIAG in (1, 5) else 0), fx.Int32(TURNS2))
+                    turn = (bid < fx.Int32(P2W)).select(fx.Int32(TURNS2 if DIAG in (1, 5, 6, 7) else 0), fx.Int32(TURNS2))
                     while turn < fx.Int32(TURNS2):
                         row = bid + turn * fx.Int32(P2W)
                         if row < fx.Int32(M):
                             row_body(row, turn, None)
                         turn = turn + fx.Int32(1)
                 else:
-                    turn = fx.Int32(TURNS if DIAG in (1, 5) else (1 if PRE_BANK else 0))
+                    turn = fx.Int32(TURNS if DIAG in (1, 5, 6, 7) else (1 if PRE_BANK else 0))
                     while turn < fx.Int32(TURNS):
                         row = bid + turn * fx.Int32(NWG)
                         if row < fx.Int32(M):
@@ -1235,9 +1276,15 @@ class FusedARAttnRes(FlyAR2Stage):
         if kn.get("bpre"):
             # bpre workspace: [M, H] fp32 bank mix + [M, 2] fp32 (max, sum); grown, never shrunk
             need = M * H + 2 * M
-            if getattr(self, "_ws", None) is None or self._ws.numel() < need:
-                self._ws = torch.empty(need, dtype=torch.float32, device=inp.device)
-            ws = self._ws
+            if kn.get("ws_uc"):
+                # uncached device memory (local only, never exported): stores bypass L2
+                if getattr(self, "_ws_uc", None) is None or self._ws_uc.numel() < need:
+                    self._ws_uc = self.heap_flag.create_tensor((need,), torch.float32)
+                ws = self._ws_uc
+            else:
+                if getattr(self, "_ws", None) is None or self._ws.numel() < need:
+                    self._ws = torch.empty(need, dtype=torch.float32, device=inp.device)
+                ws = self._ws
         args = (self.in_tab, self.tmp_tab, self.flag_tab, prefix, bank, cw, ow, out, pout,
                 bank.stride(0), bank.stride(1), inp, ws, current_stream_arg(inp.device))
         if (cf := self._launch.get(key)) is None:
