@@ -223,7 +223,12 @@ AOT_CACHES = {
     "gemm_a16w16_skinny_gfx950": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
-        "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
+        "sources": (
+            "kernels/gemm_a8w8_gfx1250.py",
+            *_GFX1250_A8W8_GEMM,
+            # the cluster-fused split-K epilogue of the 2-D mxfp8_32 launch
+            "kernels/splitk_fused_epilogue_gfx1250.py",
+        ),
         "env": _GFX1250_GEMM_ENV,
     },
     "gemm_a8w8_256x256_gfx1250": {
