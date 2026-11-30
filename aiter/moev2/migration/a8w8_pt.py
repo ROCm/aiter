@@ -146,10 +146,18 @@ def _resolve(problem, relookup):
 
 
 def _relookup_problem(problem, token):
-    shape = replace(problem.shape, m=token)
-    return replace(
-        problem.with_features(remove=_RELOOKUP_DROPS), inter=None, shape=shape
-    )
+    def keyed(m):
+        return replace(
+            problem.with_features(remove=_RELOOKUP_DROPS),
+            inter=None,
+            shape=replace(problem.shape, m=m),
+        )
+
+    relookup = keyed(token)
+    # As `get_2stage_cfgs`: a tier token without a row for the shape is its bucket.
+    if tuned.is_tier_token(token) and tuned.lookup(relookup) is None:
+        relookup = keyed(get_padded_M(token))
+    return relookup
 
 
 @tuned.cached(maxsize=2048)
@@ -201,7 +209,8 @@ def _dispatch(args, kwargs_items, arch, cu_num, token, emit=True):
 def run(call):
     preview = executor.prologue(call, quant_remap, prepare=False)
     args, kwargs, _ = api.dispatch_key(preview)
-    token = get_padded_M(preview["hidden_states"].shape[0])
+    # legacy `fused_moe_2stages` keys its second lookup on `_tuned_M(token_num)`
+    token = api.tuned_token(preview["hidden_states"].shape[0])
     where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
     previewed = _dispatch(*where, emit=False)
     if previewed is None:

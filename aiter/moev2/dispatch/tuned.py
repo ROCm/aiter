@@ -55,6 +55,16 @@ def extra_m_tiers(tune_file: str) -> tuple[int, ...]:
     )
 
 
+def is_tier_token(token: int) -> bool:
+    """Whether ``token`` can only be an ``extra_m_tiers`` tier: an off-bucket
+    prefill token. A lookup at a tier token for a shape without a row there is
+    done at the power-of-two bucket instead (lookup and heuristics), in
+    ``get_2stage_cfgs`` and in ``moev2.api.problem_from_key``."""
+    return EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0] and bool(
+        token & (token - 1)
+    )
+
+
 _CACHES: list = []
 
 

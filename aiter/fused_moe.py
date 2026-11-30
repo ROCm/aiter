@@ -4771,10 +4771,7 @@ def get_2stage_cfgs(
     # A tier token (``_tuned_M``: off the get_padded_M buckets) serves only the
     # shapes whose table has a row at it. Any other shape is looked up and
     # configured at its power-of-two bucket, as if there were no tier.
-    if (
-        moev2_tuned.EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0]
-        and nextPow2(token) != token
-    ):
+    if moev2_tuned.is_tier_token(token):
         primary, fallback = active_cfg_2stages or ({}, {})
         if primary.get(keys[:7] + (str(activation),) + keys[8:]) is None and (
             config_file is not None or fallback.get(keys_disabled) is None
