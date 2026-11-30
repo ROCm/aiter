@@ -4311,7 +4311,9 @@ def _report(case, r, failures):
 #       and a reduce-scatter with the rules frozen in REF_AG_RCCL_MIN_BYTES / REF_RS_RCCL_MIN_BYTES (the faster of
 #       aiter's custom collectives and RCCL; not imported from the implementation).
 # Every timed output passes the acceptance check against this rank's rows of the FP32 reference (the group's sum over
-# the whole batch), and a second call on each input group gives bitwise the same output. flops per rank and call:
+# the whole batch); this implementation's second call on each input group gives bitwise the same output (the
+# reference's is printed on the INFO line, not required: the tree's single-GPU op may add atomically in its streaming
+# tier, e.g. moe-a8w4-roofline's streaming Down at 16-1536 rows per rank). flops per rank and call:
 # 6 (world M_r) H (topk I + I); bytes per rank and call: the weights of the experts the whole batch selects and the
 # shared expert's in each implementation's own layout, x_local read and y written.
 DP_REF = "a8w4_shared_agrs"
@@ -4543,10 +4545,10 @@ def _report_dp(case, r, failures):
     s, flops, impls = SHAPES[shape], r["flops"], r["impls"]
     ours, ref = impls[OURS], impls[DP_REF]
 
-    def good(st):
+    def good(st, repeatable=True):
         return (
             st["ok"]
-            and st["repeatable"]
+            and (st["repeatable"] or not repeatable)
             and st["inputs_identical"]
             and not st["error_flag"]
         )
@@ -4568,7 +4570,7 @@ def _report_dp(case, r, failures):
         failures.append(case)
         print(f"FAIL case={case} impl={OURS} {ours}", flush=True)
     extra = ""
-    if not good(ref):
+    if not good(ref, repeatable=False):
         extra = " ok=0"
         failures.append(f"{case}:{DP_REF}")
         print(f"FAIL case={case} impl={DP_REF} {ref}", flush=True)
@@ -4591,7 +4593,8 @@ def _report_dp(case, r, failures):
         f"check=calc_diff:{ours['calc_diff']:.2e},err_ratio:{ours['err_ratio'] * 100:.2f}%,"
         f"repeatable:{int(ours['repeatable'])},inputs_identical:{int(ours['inputs_identical'])},"
         f"error_flag:{ours['error_flag']} xgmi_bytes={xgmi:.0f} xgmi_GBps={xgmi / ours['us'] / 1e3:.1f} "
-        f"host_us={host} idle_us={r['idle_us']:.0f} path_{DP_REF}={ref['path']}",
+        f"host_us={host} idle_us={r['idle_us']:.0f} path_{DP_REF}={ref['path']} "
+        f"repeatable_{DP_REF}={int(ref['repeatable'])}",
         flush=True,
     )
 
