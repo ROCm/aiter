@@ -174,11 +174,11 @@
   "version": 1
  },
  "mla_paged_decode": {
-  "fingerprint": "4816b5f7ca2ae47e",
-  "signature": "q_nope:positional:torch.Tensor, q_pe:positional:torch.Tensor, kv_c:positional:torch.Tensor, o:positional:torch.Tensor, page_table:positional:torch.Tensor, seq_info:positional:torch.Tensor, sm_scale:positional:float, k_pe:positional:torch.Tensor | None=None, kv_pe_offset:positional:int=512, use_2d_view:positional:bool=True, kv_scale:positional:float=1.0, min_kv_seq_len:positional:int=1, return_lse:positional:bool=False, -> torch.Tensor",
+  "fingerprint": "bbd0243a6ff93b7e",
+  "signature": "q_nope:positional:torch.Tensor, q_pe:positional:torch.Tensor, kv_c:positional:torch.Tensor, o:positional:torch.Tensor, page_table:positional:torch.Tensor, seq_info:positional:torch.Tensor, sm_scale:positional:float, k_pe:positional:torch.Tensor | None=None, kv_pe_offset:positional:int=512, use_2d_view:positional:bool=True, kv_scale:positional:float=1.0, min_kv_seq_len:positional:int=1, return_lse:positional:bool=False, q_scale:positional:float=1.0, -> torch.Tensor",
   "source": "aiter/ops/triton/gluon/mla_gluon.py",
   "supersedes": [],
-  "version": 1
+  "version": 2
  },
  "mla_prefill_ps": {
   "fingerprint": "a8f86416b991f0e6",
@@ -238,11 +238,11 @@
   "version": 2
  },
  "pa_persistent_fwd": {
-  "fingerprint": "5256b167078255dd",
-  "signature": "Q:positional:torch.Tensor, K:positional:torch.Tensor, V:positional:torch.Tensor, output:positional:torch.Tensor, max_qlen:positional:int, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_indices:positional:torch.Tensor, context_lens:positional:torch.Tensor, work_indptr:positional:torch.Tensor, work_info:positional:torch.Tensor, reduce_indptr:positional:torch.Tensor, reduce_final_map:positional:torch.Tensor, reduce_partial_map:positional:torch.Tensor, K_QScale:positional:torch.Tensor | None=None, V_QScale:positional:torch.Tensor | None=None, softmax_scale:positional:float | None=None, mask:positional:int=0, quant_type:positional:QuantType=QuantType.per_Token, high_precision:positional:int=1, reduce_waves:positional:int=0, return_lse:positional:bool=True, -> tuple[torch.Tensor, torch.Tensor | None]",
+    "fingerprint": "c823299d645c7539",
+    "signature": "Q:positional:torch.Tensor, K:positional:torch.Tensor, V:positional:torch.Tensor, output:positional:torch.Tensor, max_qlen:positional:int, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_indices:positional:torch.Tensor, context_lens:positional:torch.Tensor, work_indptr:positional:torch.Tensor, work_info:positional:torch.Tensor, reduce_indptr:positional:torch.Tensor, reduce_final_map:positional:torch.Tensor, reduce_partial_map:positional:torch.Tensor, K_QScale:positional:torch.Tensor | None=None, V_QScale:positional:torch.Tensor | None=None, softmax_scale:positional:float | None=None, mask:positional:int=0, quant_type:positional:QuantType=QuantType.per_Token, high_precision:positional:int=1, reduce_waves:positional:int=0, return_lse:positional:bool=True, compact_partials:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor | None]",
   "source": "aiter/ops/attention.py",
   "supersedes": [],
-  "version": 1
+    "version": 2
  },
  "per_group_quant": {
   "fingerprint": "6c00cb7bcfc0e0b5",
@@ -276,6 +276,13 @@
   "fingerprint": "9f14942435574b5f",
   "signature": "q:positional, x:positional, x_scale:positional, w:positional, w_scale:positional, q_norm_w:positional, k_norm_w:positional, cos_cache:positional, sin_cache:positional, positions:positional, slot_mapping:positional, k_cache:positional, v_cache:positional, k_scale:positional, v_scale:positional, mode:keyword-only, k:keyword-only=None, v:keyword-only=None, index_q:keyword-only=None, index_q_norm_w:keyword-only=None, index_k_norm_w:keyword-only=None, index_cache:keyword-only=None, eps:keyword-only=1e-06, group:keyword-only=None, stream:keyword-only=None, -> None",
   "source": "aiter/ops/gemm_fusion/sp_qkv/op.py",
+  "supersedes": [],
+  "version": 1
+ },
+ "spec_verify_pick": {
+  "fingerprint": "cfea9312f201e44c",
+  "signature": "out_t:positional:Tensor, out_b:positional:Tensor, input:positional:Tensor, expo_t:positional:Tensor, expo_b:positional:Tensor, temps:positional:Tensor, target_idx:positional:Tensor, bonus_idx:positional:Tensor, cu_draft:positional:Tensor, eps:keyword-only:float=1e-10, greedy_eps:keyword-only:float=1e-10, -> None",
+  "source": "aiter/ops/sample.py",
   "supersedes": [],
   "version": 1
  },

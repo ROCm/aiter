@@ -219,7 +219,10 @@ def _gemm1_body_a16w4(
             # a SHARED dword (np = 0 gate / 1 up). K indexing is unchanged vs standard
             # (verified byte-identical; only the N term differs). mxfp4 only.
             n0_local = col_blk // fx.Int32(16)
-            blk_gate = e * fx.Int32(N_OUT // 16) + n0_local * fx.Int32(2)
+            if const_expr(b_loader.w_per_expert_base):
+                blk_gate = n0_local * fx.Int32(2)
+            else:
+                blk_gate = e * fx.Int32(N_OUT // 16) + n0_local * fx.Int32(2)
             scale_mni = e * fx.Int32(N_OUT // 32) + n0_local
             cols_gate.append(
                 _BCol(blk_gate, lane_mod_16, sc_blk=scale_mni, sc_pack=fx.Int32(0))
@@ -486,16 +489,7 @@ def a16w4_default_shared_tile_n(tile_n, N, *, step):
     return tn
 
 
-@aot_factory(
-    "moe_a16wmix_gemm1",
-    sources=[
-        "kernels/moe_2stage_a16wmix",
-        "kernels/act.py",
-        "kernels/dpp_utils.py",
-        "kernels/layout_utils.py",
-        "kernels/mxfp4_gemm_common.py",
-    ],
-)
+@aot_factory("moe_a16wmix_gemm1")
 @functools.cache
 def compile_gemm1_a16w4_port(
     BM=32,
