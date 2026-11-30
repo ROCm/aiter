@@ -28,6 +28,7 @@ from .mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
@@ -138,6 +139,8 @@ class MegaMoEV2:
                 fused
                 and routed
                 and self.mtpr in LARGE_M_MTPRS
+                and (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk)
+                not in SMALL_M_ONLY_LAYOUTS
             ),
         )
         self._active_bundle_entry = None

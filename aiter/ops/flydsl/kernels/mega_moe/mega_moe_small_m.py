@@ -746,7 +746,7 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    return (npes, experts_per_rank) in ((8, 48), (4, 96), (2, 192)) and cap == required_cap
+    return (npes, experts_per_rank) in ((8, 48), (4, 96), (2, 192), (4, 32)) and cap == required_cap
 
 
 # fmt: off
@@ -759,7 +759,7 @@ def compile_mega_moe_stage1(
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
-    a_dtype: str = "fp8", act: str = "silu",
+    a_dtype: str = "fp8", act: str = "silu", bf16_wire: bool = False,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -798,7 +798,7 @@ def compile_mega_moe_stage1(
     fz_tile_m = int(sort_block_m)
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
-        raise ValueError("small-input stage1 needs the EP8/48-, EP4/96- or EP2/192-expert fixed-slot layout")
+        raise ValueError("small-input stage1 needs the EP8/48-, EP4/96-, EP2/192- or EP4/32-expert fixed-slot layout")
     fz_total_experts = fz_npes * fz_epr
     # Producers load their token (experts, remote pointers, row, scales, weights) ahead of the payload loop and
     # quantize the bf16 input row to MXFP8 (MXFP4 for a_dtype fp4) once; a producer wave sends pre_rounds tokens
@@ -904,7 +904,7 @@ def compile_mega_moe_stage1(
         f"{'_td' if tok_done else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
-        f"{'_afp4' if a_fp4 else ''}"
+        f"{'_afp4' if a_fp4 else ''}{'_bw' if bf16_wire else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -1255,7 +1255,7 @@ def compile_mega_moe_stage1(
         # A rank that receives many rows sends its GEMM2 rows as FP8: they halve the traffic it would otherwise
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)
-        if const_expr(tok_done):
+        if const_expr(tok_done or bf16_wire):
             fp8_rows = fx.Int32(0)
         tok_off = tok_reset = fx.Int64(0)
         if const_expr(tok_counters):
@@ -1416,7 +1416,7 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
     return dict(  # noqa: C408
         g2_early=(k2.early_k, k2.early_p if k2.early_k else 0), head_uniform=k1.head_uniform,
         g2_epi_lean=k1.g2_epi_lean, direct_done=k1.direct_done, tok_done=k1.tok_done, tok_counters=k1.tok_counters,
-        bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w,
+        bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w, bf16_wire=k1.bf16_wire,
     )
     # fmt: on
 
