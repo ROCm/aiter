@@ -131,7 +131,7 @@ def skdec_config_error(N, K, tile_m, C, Q, W, D):
         return f"Q={Q} must divide {nblk} n-blocks"
     if tile_m not in (16, 32):
         return f"tile_m={tile_m} (16 or 32)"
-    # clusters of 16 hung the GPU (cluster barrier never completed) on MI455X
+    # Cluster sizes this kernel was validated with on MI455X.
     if not 1 <= C <= 8 or (Q * S) % C:
         return f"C={C} must split {Q} x {S} steps evenly (1..8)"
     if C > 1 and Q * S // C < S:

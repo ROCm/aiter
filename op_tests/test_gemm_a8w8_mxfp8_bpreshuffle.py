@@ -169,7 +169,8 @@ def test_w_scale_layout(n=64, kb=16):
 def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
     """gfx1250: a batched, streaming or decode row runs the B = 1 batched runner;
     preshuffled A scales, and fp16 output on a decode row, take the direct kernel
-    instead. CPU only (mocked launches)."""
+    instead, and so do preshuffled A scales on a 256x384 compute row (it reads
+    row-major A scales only). CPU only (mocked launches)."""
     from aiter.ops import gemm_op_a8w8 as op
     from aiter.ops.flydsl import batched_gemm_a8w8 as bmm
     from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as direct
@@ -180,6 +181,9 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
         "flydsl_mxfp8_32_bpreshuffle_decode_t16_nb2_ks1_kw1_wn1_d1",
         "flydsl_mxfp8_32_bpreshuffle_skdec_t16_c1_q2_w4_d1",
         "flydsl_mxfp8_32_bpreshuffle_fullm_t64_ks1_cn1_nb2_wn1_wk4_d1",
+    )
+    wide_name = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x384x128_mw2_nw2_nb3_sk1_cm4_cn4"
     )
     x, w = (torch.empty((r, k), dtype=torch.uint8, device="cpu") for r in (m, n))
     xs, ws = (
@@ -216,9 +220,12 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
             gemm(x, w, xs, ws, dtype=dtypes.bf16, a_scale_preshuffled=True)
         with row(names[2]):
             gemm(x, w, xs, ws, dtype=dtypes.fp16)
+        with row(wide_name):
+            gemm(x, w, xs, ws, dtype=dtypes.bf16, a_scale_preshuffled=True)
     assert calls == [("bmm", (m, 1, k), name) for name in names] + [
         ("direct", True, "dk_aspre"),
         ("direct", False, "dk"),
+        ("direct", True, "dk_aspre"),
     ], calls
     aiter.logger.info("gfx1250 B=1 runner row dispatch: OK")
 
@@ -274,6 +281,34 @@ def test_gfx1250_decode_kernels(m, n, k, dtype=dtypes.bf16):
     }
 
 
+def test_gfx1250_tuned_rows_launchable():
+    """Every 1x32 row of this arch in the two tuned tables names a kernel that
+    launches at the row's own M (the blockscale entry runs its rows unchecked)."""
+    if get_gfx() != "gfx1250":
+        return
+    from aiter.ops.gemm_op_a8w8 import _mxfp8_32_tuned_name_launchable
+    from aiter.ops.gemm_op_common import with_mxscale_w_scale_block
+
+    bad, count = [], 0
+    for path, default in (
+        (AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE, "1x32"),
+        (
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE,
+            "128x128",
+        ),
+    ):
+        table = with_mxscale_w_scale_block(pd.read_csv(path), path, default)
+        table = table[(table["gfx"] == get_gfx()) & (table["w_scale_block"] == "1x32")]
+        for m, n, k, name in table[["M", "N", "K", "kernelName"]].itertuples(
+            index=False
+        ):
+            count += 1
+            if not _mxfp8_32_tuned_name_launchable(name, m, n, k):
+                bad.append((m, n, k, name))
+    assert not bad, f"{len(bad)} of {count} tuned rows cannot launch: {bad[:5]}"
+    aiter.logger.info(f"gfx1250 tuned 1x32 rows launchable: {count}")
+
+
 def tuned_shapes():
     table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE)
     table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
@@ -322,6 +357,7 @@ if __name__ == "__main__":
         )
         aiter.logger.info(f"8-wave preshuffled scales summary:\n{df.to_markdown()}")
     if get_gfx() == "gfx1250":
+        test_gfx1250_tuned_rows_launchable()
         from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
             mxfp8_32_decode_candidates,
         )
