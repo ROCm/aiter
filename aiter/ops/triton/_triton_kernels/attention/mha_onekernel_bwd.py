@@ -100,7 +100,6 @@ def _bwd_preprocess(
         q_start = 0
         seqlen_q = max_seqlen_q
 
-
     # Compute offsets
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = tl.arange(0, BLOCK_D_MODEL_POW2)
