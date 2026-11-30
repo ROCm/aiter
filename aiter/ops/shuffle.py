@@ -494,14 +494,14 @@ def moe_shuffle_weight_scale(
     """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's
     weight and scale (same arguments): returns both, shuffled.
 
-    On gfx1250 it then re-lays the pair (the GUGU
-    stage1 weight, or the stage2 down weight) IOD-placed in their own storage,
-    no memory added, so that each workgroup of that GEMM reads its own IOD's
-    memory (``aiter.ops.flydsl.iod_locality``); from then on only the gfx1250
-    grouped MoE reads them. A pair it cannot place keeps the shuffled layout.
-    ``allow_relayout=False`` always keeps it, for a caller that also reads the
-    weights another way (other kernels' views, expert migration). Call at
-    weight-load time, outside CUDA graph capture.
+    On gfx1250 it then re-lays the pair (the GUGU stage1 weight, or the stage2
+    down weight) IOD-placed in their own storage (a 64 KiB-aligned copy of one
+    that is not aligned, rebound in place), so that each workgroup of that GEMM
+    reads its own IOD's memory (``aiter.ops.flydsl.iod_locality``); from then
+    on only the gfx1250 grouped MoE reads them. A pair it cannot place keeps
+    the shuffled layout. ``allow_relayout=False`` always keeps it, for a caller
+    that also reads the weights another way (other kernels' views, expert
+    migration). Call at weight-load time, outside CUDA graph capture.
     """
     weight = moe_shuffle_weight(
         weight, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up

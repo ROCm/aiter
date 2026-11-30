@@ -16,7 +16,10 @@ tile_n x tile_k layout tiling (tile_n * tile_k = 64 Ki). Each storage is
 whole 32 KiB granule pairs, 64 KiB aligned, q0 pairs past a page start; a
 pair has one granule on each domain, so local granule g of domain d is the
 storage's granule 2 g + bit, bit = d ^ phase[q / 64] ^ (k >> 2) ^ (k >> 5)
-for q = g + q0, k = q % 64.
+for q = g + q0, k = q % 64. A tensor whose storage does not start on a
+64 KiB boundary (the caching allocator only aligns segment starts; a tensor
+carved from a reused block is 512 B aligned) is first moved to a 64 KiB
+aligned copy, which the caller's tensor is rebound to (``_aligned_copy``).
 The n-tiles of an expert run in domain groups of ``group`` (a power of two
 dividing the even NT): unit (expert e, n-tile nt) of group i = nt / group is
 on domain i % 2 with local index
@@ -110,6 +113,17 @@ def _storage_unfit(t: torch.Tensor):
     if probe_windows(t.data_ptr(), nbytes, *_span(t)) is None:
         return "a page it touches has no 256 KiB of its allocation to probe"
     return None
+
+
+def _aligned_copy(t: torch.Tensor) -> torch.Tensor:
+    """A copy of contiguous ``t`` (shape, dtype, device and bytes) whose
+    storage starts on a 64 KiB boundary: at most 64 KiB more than ``t``."""
+    nbytes = t.numel() * t.element_size()
+    raw = torch.empty(nbytes + 4 * GRAN, dtype=torch.uint8, device=t.device)
+    off = (-raw.data_ptr()) % (4 * GRAN)
+    out = raw[off : off + nbytes]
+    out.copy_(t.detach().reshape(-1).view(torch.uint8))
+    return out.view(t.dtype).view(t.shape)
 
 
 def _probe(t: torch.Tensor, npass: int = 4):
@@ -257,13 +271,20 @@ def _register(weight, scale, experts_cnt, tile, group):
     if weight.data_ptr() in _PLACED:
         return True
     why = None
+    # The storages placed: the tensors' own, or a 64 KiB-aligned copy of one
+    # that is not (the bytes must still be whole granule pairs).
+    use = [weight.detach(), scale.detach()]
     if not supported(N, K, *tile, group):
         why = f"no placed layout for {tile[0]}x{tile[1]} tiles in groups of {group}"
     elif not (weight.is_contiguous() and scale.is_contiguous()):
         why = "weight or scale is not contiguous"
     else:
-        for name, t in (("weight", weight), ("scale", scale)):
-            unfit = _storage_unfit(t)
+        for i, name in enumerate(("weight", "scale")):
+            unfit = _storage_unfit(use[i])
+            if unfit and (use[i].numel() * use[i].element_size()) % (2 * GRAN) == 0:
+                copy = _aligned_copy(use[i])
+                if _storage_unfit(copy) is None:
+                    use[i], unfit = copy, None
             if unfit:
                 why = f"its {name} {unfit}"
                 break
@@ -273,8 +294,8 @@ def _register(weight, scale, experts_cnt, tile, group):
         )
         return False
     table = _place(
-        weight.detach().view(torch.uint8),
-        scale.detach().view(torch.uint8),
+        use[0].view(torch.uint8),
+        use[1].view(torch.uint8),
         E,
         N,
         K,
@@ -283,7 +304,17 @@ def _register(weight, scale, experts_cnt, tile, group):
     )
     if table is None:
         return False
-    _PLACED[weight.data_ptr()] = (table, weight, scale, N, K, tile, group)
+    for t, u in ((weight, use[0]), (scale, use[1])):
+        if u.data_ptr() != t.data_ptr():
+            logger.info(
+                "[iod_locality] weight %s: its %s moved to a 64 KiB-aligned copy "
+                "(%d B)",
+                tuple(weight.shape),
+                "weight" if t is weight else "scale",
+                u.numel() * u.element_size(),
+            )
+            t.data = u
+    _PLACED[weight.data_ptr()] = (table, use[0], use[1], N, K, tile, group)
     return True
 
 
@@ -291,13 +322,15 @@ def place_w13(w13: torch.Tensor, w13_scale: torch.Tensor, experts_cnt=None) -> b
     """Re-lay a shuffled GEMM1 weight and its scale IOD-placed, in place.
 
     ``w13`` / ``w13_scale`` are shuffled by ``moe_shuffle_weight_scale``
-    (GUGU, gate_up), which calls this. On success both keep their storage,
-    shape and dtype but hold the placed layout, which only the grouped GEMM /
-    S1F tilings that ``lookup`` serves can read. Call once per layer at
-    weight-load time, outside CUDA graph capture. Returns False, leaving both
-    untouched, when the shape has no placed layout, a storage is not 64 KiB
-    aligned whole granule pairs, or the probe finds pages whose IOD home does
-    not follow the address formula.
+    (GUGU, gate_up), which calls this. On success both keep their shape and
+    dtype but hold the placed layout, which only the grouped GEMM / S1F
+    tilings that ``lookup`` serves can read; one whose storage does not start
+    on a 64 KiB boundary is rebound (``.data``) to a 64 KiB-aligned copy, its
+    old storage released, so the caller must not hold other views of it.
+    Call once per layer at weight-load time, outside CUDA graph capture.
+    Returns False, leaving both untouched, when the shape has no placed
+    layout, a storage is not whole granule pairs, or the probe finds pages
+    whose IOD home does not follow the address formula.
     """
     return _register(w13, w13_scale, experts_cnt, W13_TILE, W13_GROUP)
 
