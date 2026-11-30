@@ -52,13 +52,9 @@ _E8M0_BIAS = 127
 _E8M0_MAX_CODE = 254
 _E8M0_GROUP = 32
 
-# Packed formats: an operand stored in one has codes that are not element addressable, so its
-# pooled operand is built from the tensor the packer was given rather than from the codes it
-# produced. The name says which packer the pooled operand goes through, so it has to be the one
-# the row reads: a V named *_fp6_p is packed in the token order an FP6 P operand contracts over
-# (AttentionPack.V_FOR_FP6_P), which is the only packed V order a Sol-Attn row reads. MXFP8 is a
-# packed K format at head dim 256 only, where its records carry their scales; an hd128 MXFP8 K
-# is addressable and pools from its codes through k_scale.
+# Packed formats store codes that are not element addressable, so their pooled operand is built
+# from the tensor the packer was given. MXFP8 is a packed K format at head dim 256 only, and a V
+# named *_fp6_p is in the token order an FP6 P operand reads.
 SOL_ATTN_PACKED_K_FORMATS = ("mxfp4", "mxfp6", "mxfp8")
 SOL_ATTN_PACKED_V_FORMATS = ("mxfp4_fp6_p", "mxfp6_fp6_p")
 SOL_ATTN_PACKED_FORMATS = tuple(
