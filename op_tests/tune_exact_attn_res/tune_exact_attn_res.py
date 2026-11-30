@@ -53,7 +53,7 @@ SENT_VAL = 12345.0
 PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched")
-KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe")
+KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -120,6 +120,7 @@ class Worker:
         self.graphs = {}    # (key, prob) -> (g1, gI, inner)
         self.engines = {}   # key -> cfg (compiled kernels live in fz._launch)
         self.prod_ref = {}  # rank 0: prob -> prodca metrics
+        self.def_ref = {}   # rank 0: prob -> (out hash, pout hash) of the fused default
         self.isa_dir = os.environ.get("FLYDSL_DUMP_DIR", "")
         sys.path.insert(0, HERE)
         from fused_ar_attnres_flydsl import FusedARAttnRes
@@ -257,7 +258,7 @@ class Worker:
         return {"ok": True, "seconds": round(time.time() - t0, 2), "resources": res}
 
     # -- check ------------------------------------------------------------
-    def check(self, key, cfg, probs, faults=()):
+    def check(self, key, cfg, probs, faults=(), is_default=False):
         torch = self.torch
         rows = []
         for (M, nvb) in probs:
@@ -289,7 +290,7 @@ class Worker:
                 self.setup([M])
                 P = self.data[M]
             if self.rank == 0:
-                rows.append(self._grade(key, (M, nvb), P, g))
+                rows.append(self._grade(key, (M, nvb), P, g, is_default and not faults))
         return rows
 
     def _ref(self, P, nvb):
@@ -315,7 +316,7 @@ class Worker:
             "pout_max_abs": float((pout.float() - pref.float()).abs().max()),
         }
 
-    def _grade(self, key, prob, P, g):
+    def _grade(self, key, prob, P, g, is_default=False):
         M, nvb = prob
         r0 = g[0]
         row = {"M": M, "nvb": nvb, "ok": False}
@@ -344,6 +345,10 @@ class Worker:
             return row
         row["pout_bitwise_eq_prod"] = r0["h_pout"] == b["h_pout"]
         row["out_bitwise_eq_prod"] = r0["h_out"] == b["h_out"]
+        if is_default:
+            self.def_ref[prob] = (r0["h_out"], r0["h_pout"])
+        elif prob in self.def_ref:
+            row["bitwise_eq_default"] = (r0["h_out"], r0["h_pout"]) == self.def_ref[prob]
         if m["pout_exact_frac"] < b["pout_exact_frac"] - 1e-7 or m["pout_max_abs"] > 1.5 * b["pout_max_abs"] + 1e-30:
             why.append(f"prefix_out {m['pout_exact_frac']:.6f}/{m['pout_max_abs']:.4g} vs prod "
                        f"{b['pout_exact_frac']:.6f}/{b['pout_max_abs']:.4g}")
@@ -423,7 +428,7 @@ def _execute(w, cmd):
             return w.compile(cmd["key"], cmd["cfg"], tuple(cmd["prob"]))
         if op == "check":
             return {"ok": True, "rows": w.check(cmd["key"], cmd["cfg"], [tuple(p) for p in cmd["probs"]],
-                                                tuple(cmd.get("faults", ())))}
+                                                tuple(cmd.get("faults", ())), bool(cmd.get("is_default")))}
         if op == "measure":
             return {"ok": True, "samples": w.measure(cmd["arms"], cmd["prob"], cmd["reps"], cmd["warmup"],
                                                      cmd["inner"], cmd["orders"])}
@@ -520,7 +525,8 @@ class Controller:
             for k, v in (r.get("resources") or {}).items():
                 resources[k] = max(resources.get(k, 0), v)
         seconds += max(r.get("seconds", 0.0) for r in res)
-        res = self.comm.run({"op": "check", "key": key, "cfg": cfg, "probs": [list(p) for p in self.probs]})
+        res = self.comm.run({"op": "check", "key": key, "cfg": cfg, "probs": [list(p) for p in self.probs],
+                             "is_default": key == self.base_key})
         ok, why = self._all_ok(res, "check")
         if not ok:
             self.event(kind="check_error", key=key, detail=why, tb=res[0].get("tb"))
@@ -634,6 +640,33 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok)
+    if name == "k2":
+        # round 3: the row_map=2 base (the k1 knobs) plus the row-wise structural levers (split, pipe)
+        params = (
+            Param.ordinal("nwg", (128, 192, 256, 384, 512)),
+            Param.ordinal("nwaves", (2, 4, 7, 8)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.boolean("two_pass"),
+            Param.boolean("pre_bank"),
+            Param.boolean("rs_direct"),
+            Param.ordinal("pipe", (0, 2, 3)),
+            Param.ordinal("split", (0, 1, 2, 3)),
+            Param.ordinal("split_g", (0, 2, 4)),
+            Param.categorical("sched", (0, 5)),
+        )
+
+        def ok2(c):
+            rowwise = int(c["pipe"]) or int(c["split"])
+            if int(c["pipe"]) and int(c["split"]):
+                return False
+            if rowwise and (int(c["row_map"]) or c["pre_bank"] or c["rs_direct"]):
+                return False
+            if int(c["split_g"]) and not int(c["split"]):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok2)
     raise ValueError(name)
 
 

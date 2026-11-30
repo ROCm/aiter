@@ -31,6 +31,11 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              (rank order, same bits), pushes a per-row flag to every peer, and reads row q of every owner once that
              owner's flag for q is up, LAG = pipe - 1 turns behind its own production, so the read of early rows
              overlaps the reduce-scatter of later ones. Same bits.
+  split      role split, per-row ready flags, no grid barrier: NWG * split / 4 producer workgroups stream the
+             reduce-scatter of whole owned rows in increasing row order (split_g rows per batch, flag per row pushed
+             to every rank), the other workgroups read the rows in row_map=2 order as their flags come up, so the
+             link-bound reduce-scatter and the HBM-bound read run at the same time on different CUs. Same bits.
+             Epoch of the flags: the call index of this geometry's counter slot (one atomic per workgroup).
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -50,7 +55,7 @@ from ar_2stage_flydsl import (CNT_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, R
                               FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
-KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe")
+KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g")
 
 
 def _dpp_sum(v):
@@ -77,6 +82,17 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     assert ROW_MAP in (0, 1, 2)
     PIPE = int(kn.get("pipe", 0))
     LAG = max(PIPE - 1, 0)
+    SPLIT = int(kn.get("split", 0))
+    SPLIT_G = int(kn.get("split_g", 0)) or 1
+    assert SPLIT in (0, 1, 2, 3) and SPLIT_G in (1, 2, 4)
+    assert SPLIT_G == 1 or SPLIT, "split_g needs split"
+    NRS = NWG * SPLIT // 4
+    NRD = NWG - NRS
+    if SPLIT:
+        assert not (PIPE or PRE_BANK or ROW_MAP or RS_DIRECT), "split has its own row walk and reduce-scatter"
+        assert NRS >= 1 and NRD >= 1
+        assert gbar < ROWF_SLOTS // 2 and M // int(world) <= ROWF_ROWS, "split: row-flag slots"
+    ROWWISE = bool(PIPE or SPLIT)
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
@@ -162,7 +178,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(DIAG == 2 or PIPE):
+        if const_expr(DIAG == 2 or ROWWISE):
             pass
         elif const_expr(RS_DIRECT):
             STRIDE_D = NWG * THREADS
@@ -252,7 +268,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 pre_b.append([_buffer_load(bank_buf, brow + cols0[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)])
             return (pre_p, pre_b)
         flag2 = flag + fx.Int32(1)
-        if const_expr(PIPE):
+        if const_expr(ROWWISE):
             pass
         else:
             if const_expr(PRE_BANK):
@@ -443,7 +459,61 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 if valids[k]:
                     _buffer_store(out_buf, rbase + cols[k], atom_f32_to_bf16(o[k] * rs * ow))
 
-        if const_expr(PIPE):
+        if const_expr(SPLIT):
+            srcs_q = [_buffer_load(it_tab, fx.Int32(r), 1, fx.Int64)[0] for r in range_constexpr(WORLD_)]
+            # epoch = call index of this geometry's counter slot, the same on every rank (same kernel sequence)
+            if tid == fx.Int32(0):
+                a0 = fx.Int32(C.atomic_add_agent_one_as(faddr(fx.Int32(GBAR_OFF + GB)), 1))
+                fx.ptr_store(a0 // fx.Int32(NWG) + fx.Int32(1), sh + fx.Int64(0))
+            rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
+            epoch = fx.Int32(sh[fx.Int32(0)])
+            rocdl.s_barrier()
+
+            def rowq(o, q):
+                return fx.Int32(ROWF_OFF + ((GB + ROWF_SLOTS // 2) * WORLD + o) * ROWF_ROWS) + q
+
+            if bid < fx.Int32(NRS):
+                NB_ = (MR + NRS * SPLIT_G - 1) // (NRS * SPLIT_G)
+                i = fx.Int32(0)
+                while i < fx.Int32(NB_):
+                    ps = [bid + (i * fx.Int32(SPLIT_G) + fx.Int32(g)) * fx.Int32(NRS) for g in range_constexpr(SPLIT_G)]
+                    vals = []
+                    for g in range_constexpr(SPLIT_G):
+                        pc = (ps[g] < fx.Int32(MR)).select(ps[g], fx.Int32(0))
+                        vals.append([[_ld16(srcs_q[r], fx.Int32(RANK * MR * A_TOTAL) + pc * fx.Int32(A_TOTAL) + atoms[k])
+                                      for r in range_constexpr(WORLD_)] for k in range_constexpr(APT)])
+                    for g in range_constexpr(SPLIT_G):
+                        for k in range_constexpr(APT):
+                            acc = atom_bf16_to_f32(vals[g][k][0])
+                            for r in range_constexpr(1, WORLD_):
+                                acc = acc + atom_bf16_to_f32(vals[g][k][r])
+                            if valids[k] and (ps[g] < fx.Int32(MR)):
+                                _st16(my_tmp, ps[g] * fx.Int32(A_TOTAL) + atoms[k], atom_f32_to_bf16(acc))
+                    rocdl.s_waitcnt(vmcnt=0)
+                    rocdl.s_barrier()
+                    if tid < fx.Int32(WORLD_):
+                        for g in range_constexpr(SPLIT_G):
+                            if ps[g] < fx.Int32(MR):
+                                C.store_i32_global_system_release(
+                                    peer_flags + (rowq(RANK, ps[g]) * fx.Int32(4)).to(fx.Int64), epoch)
+                    i = i + fx.Int32(1)
+            else:
+                NT_ = (M + NRD - 1) // NRD
+                n = fx.Int32(0)
+                while n < fx.Int32(NT_):
+                    l = (bid - fx.Int32(NRS)) + n * fx.Int32(NRD)
+                    if l < fx.Int32(M):
+                        o = (l + fx.Int32(RANK)) % fx.Int32(WORLD_)
+                        q = l // fx.Int32(WORLD_)
+                        if tid == fx.Int32(0):
+                            C.spin_until_ge_i32_system(faddr(rowq(o, q)), epoch, acquire=True)
+                        rocdl.s_barrier()
+                        row_body(o * fx.Int32(MR) + q, n, None)
+                    n = n + fx.Int32(1)
+            if tid == fx.Int32(0):
+                C.store_i32_global_system_monotonic(cnt_addr, flag2)
+        elif const_expr(PIPE):
             srcs_p = [_buffer_load(it_tab, fx.Int32(r), 1, fx.Int64)[0] for r in range_constexpr(WORLD_)]
 
             def rowf(o, q):
