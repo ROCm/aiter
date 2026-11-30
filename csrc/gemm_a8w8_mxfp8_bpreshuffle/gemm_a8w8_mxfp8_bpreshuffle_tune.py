@@ -67,6 +67,7 @@ from aiter.ops.gemm_op_common import with_mxscale_w_scale_block
 from aiter.ops.shuffle import shuffle_weight
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
+from aiter.utility.tune_result import TuneResult
 
 TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv"
 MXSCALE_TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
@@ -84,12 +85,47 @@ PIPELINES_BY_W_SCALE_BLOCK = {
 _COLD_WEIGHT_BYTES = 1.2e9
 
 
-def _cold_weight_run_kwargs(n, k, iters):
-    """run_perftest arguments that time a gfx1250 1x32 GEMM with its weight not
-    cache-resident: each timed iteration uses its own copy of the inputs, and
-    the copies read about _COLD_WEIGHT_BYTES of weight (2 to 256 copies)."""
-    copies = max(2, min(256, math.ceil(_COLD_WEIGHT_BYTES / (n * k * 33 / 32))))
-    return {"num_rotate_args": copies, "num_iters": max(iters, copies)}
+class _ColdWeightGraph:
+    """A gfx1250 1x32 GEMM timed as a model forward runs it. The first call
+    captures a CUDA Graph of ``calls`` launches of ``run``, each on its own copy
+    of the weight and its scales (2 to 256 copies, about _COLD_WEIGHT_BYTES of
+    weight) while the activation, its scales and the output stay one buffer
+    each; every call replays it. Timed by run_perftest with PERFTEST_KWARGS:
+    events around whole replays, no profiler (kernel tracing slows some kernels
+    by several percent more than others). Divide its time by ``calls``."""
+
+    # One warm replay, then 3 event-timed ones; no rotation by run_perftest.
+    PERFTEST_KWARGS: ClassVar[dict] = {
+        "use_cuda_event": True,
+        "num_rotate_args": 1,
+        "num_warmup": 1,
+        "num_iters": 3,
+    }
+    _state = None  # (timer, graph, output, weight copies): one candidate at a time
+
+    def __init__(self, run, n, k, iters):
+        self.run = run
+        self.copies = max(
+            2, min(256, math.ceil(_COLD_WEIGHT_BYTES / (n * k * 33 / 32)))
+        )
+        self.calls = max(iters, self.copies)
+
+    def __call__(self, x, weight, x_scale, w_scale, *args, **kwargs):
+        state = _ColdWeightGraph._state
+        if state is None or state[0] is not self:
+            _ColdWeightGraph._state = None  # free the previous candidate's copies
+            self.run(x, weight, x_scale, w_scale, *args, **kwargs)  # compile
+            weights = [(weight, w_scale)] + [
+                (weight.clone(), w_scale.clone()) for _ in range(self.copies - 1)
+            ]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                for i in range(self.calls):
+                    w, ws = weights[i % self.copies]
+                    out = self.run(x, w, x_scale, ws, *args, **kwargs)
+            state = _ColdWeightGraph._state = (self, graph, out, weights)
+        state[1].replay()
+        return state[2]
 
 
 def generate_data(m, n, k, seed, w_scale_block=W_SCALE_BLOCK, device="cuda"):
@@ -1267,22 +1303,31 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                     from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
 
                     data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
+                # gfx1250 1x32 rows are tuned with weights not cache-resident.
+                timer = (
+                    _ColdWeightGraph(production_op, n, k, args.iters)
+                    if gfx1250_1x32
+                    else production_op
+                )
                 output, us = run_perftest(
-                    production_op,
+                    timer,
                     data["x"],
                     data["weight_shuffle"],
                     data["x_scale"],
                     data["w_scale"],
                     out=data["out"],
-                    num_warmup=args.warmup,
-                    testGraph=gfx1250_1x32,
-                    # gfx1250 1x32 rows are tuned with weights not cache-resident.
                     **(
-                        _cold_weight_run_kwargs(n, k, args.iters)
+                        _ColdWeightGraph.PERFTEST_KWARGS
                         if gfx1250_1x32
-                        else {"num_iters": args.iters, "num_rotate_args": 1}
+                        else {
+                            "num_warmup": args.warmup,
+                            "num_iters": args.iters,
+                            "num_rotate_args": 1,
+                        }
                     ),
                 )
+                if gfx1250_1x32:
+                    us /= timer.calls
                 if not math.isfinite(us) or us <= 0:
                     raise RuntimeError(f"invalid production timing {us}")
                 err = checkAllclose(
@@ -1374,14 +1419,17 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             data_args = (M, N, K, seed, block)
             candidate_run_kwargs = dict(run_kwargs)
             if self._gfx1250_1x32:
-                runs = gfx1250_1x32_runs(M, N, K, wmma_seeds.get((N, K), ()))
-                data_generator = generate_data_gfx1250_1x32
-                data_args = (M, N, K, seed)
                 # Weights not cache-resident, as in a model forward: a cached
                 # weight favours shallow pipelines that stall cold.
-                candidate_run_kwargs.update(
-                    testGraph=True, **_cold_weight_run_kwargs(N, K, args.iters)
-                )
+                runs = [
+                    (kernel_id, split_k, name, _ColdWeightGraph(run, N, K, args.iters))
+                    for kernel_id, split_k, name, run in gfx1250_1x32_runs(
+                        M, N, K, wmma_seeds.get((N, K), ())
+                    )
+                ]
+                data_generator = generate_data_gfx1250_1x32
+                data_args = (M, N, K, seed)
+                candidate_run_kwargs = dict(_ColdWeightGraph.PERFTEST_KWARGS)
             elif gfx == "gfx1250":
                 cands = gfx1250_candidates(M, N, K)
                 runs = [
@@ -1495,7 +1543,7 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             cu_num=self.get_cu_num(),
         )
         counts = Counter(task[0][0] for task in tasks)
-        return mp_tuner(
+        results = mp_tuner(
             tasks,
             [(count, ()) for count in counts.values()],
             args.mp,
@@ -1505,6 +1553,11 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             timeout=args.timeout,
             verbose=args.verbose,
         )
+        # A _ColdWeightGraph call is `calls` GEMMs (results come in task order).
+        for i, (task, (info, us, err)) in enumerate(zip(tasks, results)):
+            if isinstance(task[3], _ColdWeightGraph) and 0 < us < float("inf"):
+                results[i] = TuneResult(info, us / task[3].calls, err, results[i].watts)
+        return results
 
     def result_to_df(self, results):
         rows = []
