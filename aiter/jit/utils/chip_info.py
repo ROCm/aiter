@@ -700,7 +700,7 @@ def _tuned_cu_nums_of_device(device: int) -> tuple[int, ...]:
         return ()
     if (
         (info.num_partitions or 0) > 1
-        and info.full_chip_cu_num not in (None, info.cu_num)
+        and info.full_chip_cu_num == info.cu_num * info.num_partitions
         and int(os.getenv("AITER_TUNED_CU_FALLBACK", "1")) != 0
     ):
         return (info.cu_num, info.full_chip_cu_num)
@@ -728,7 +728,8 @@ def get_tuned_cu_nums(
     chip. Its lookups use its own CU count, then the CU count of the full
     chip, which has the same gfx. Other GPUs, such as MI308X or MI300A, use
     only their own CU count. A cu_num other than the CU count of the device
-    also uses only itself. AITER_TUNED_CU_FALLBACK=0 turns the full-chip
+    also uses only itself, and so does a CU_NUM other than the CU count of
+    the partition. AITER_TUNED_CU_FALLBACK=0 turns the full-chip
     fallback off, so a partition uses only its own CU count. It is read at
     the first lookup of each device.
 

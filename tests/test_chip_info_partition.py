@@ -570,10 +570,23 @@ def test_same_gpus_need_no_device_query(tuned_node, monkeypatch):
     assert calls == []
 
 
-def test_cu_mask_emulation_is_not_a_partition(tuned_node, monkeypatch):
-    tuned_node(MI300X_SPX)
-    monkeypatch.setenv("CU_NUM", "152")
-    assert chip_info.get_tuned_cu_nums() == (152,)
+@pytest.mark.parametrize(
+    "gpus, cu_num, cu_nums",
+    [
+        (MI300X_SPX, "152", (152,)),
+        (MI355X_DPX, "80", (80,)),
+        (MI300X_DPX, "80", (80,)),
+        (MI355X_DPX, "128", (128, 256)),
+    ],
+)
+def test_cu_mask_emulation_is_not_a_partition(
+    tuned_node, monkeypatch, gpus, cu_num, cu_nums
+):
+    """A CU_NUM other than the CU count of the partition uses only its own rows."""
+    tuned_node(gpus)
+    monkeypatch.setenv("CU_NUM", cu_num)
+    assert chip_info.get_tuned_cu_nums() == cu_nums
+    assert chip_info.get_tuned_cu_nums(cu_nums[0], device=1) == cu_nums
 
 
 def test_partition_builds_full_chip_rows(tuned_node, monkeypatch):
