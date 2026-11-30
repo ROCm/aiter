@@ -740,7 +740,6 @@ def _load_mxscale_bmm_tuned(
     return df.set_index(shape_keys).to_dict("index")
 
 
-@lru_cache(maxsize=1024)
 def lookup_mxscale_bmm_config(
     b: int,
     m: int,
@@ -766,10 +765,24 @@ def lookup_mxscale_bmm_config(
     for OPUS), and it selects among rows rather than describing them: a row
     tuned for one block is meaningless for the other.
     """
-    if gfx is None:
-        gfx = get_gfx()
-    if cu_num is None:
-        cu_num = get_cu_num()
+    return _lookup_mxscale_bmm_config(
+        b,
+        m,
+        n,
+        k,
+        w_scale_block,
+        libtype,
+        bpreshuffle,
+        get_gfx() if gfx is None else gfx,
+        get_cu_num() if cu_num is None else cu_num,
+        device,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _lookup_mxscale_bmm_config(
+    b, m, n, k, w_scale_block, libtype, bpreshuffle, gfx, cu_num, device
+):
     tuned = _load_mxscale_bmm_tuned(libtype, bpreshuffle)
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {key[0] for key in tuned}:
@@ -810,6 +823,9 @@ def lookup_mxscale_bmm_config(
             cfg,
         )
     return row
+
+
+lookup_mxscale_bmm_config.cache_clear = _lookup_mxscale_bmm_config.cache_clear
 
 
 def _validate_mxscale_bmm_group_size(group_size: int) -> None:

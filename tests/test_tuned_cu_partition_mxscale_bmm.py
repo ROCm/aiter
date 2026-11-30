@@ -48,3 +48,15 @@ def test_mxscale_bmm_lookup(m, cu_num, device, expected):
         8, m, 512, 7168, gfx="gfx950", cu_num=cu_num, device=device
     )
     assert row["kernelId"] == expected
+
+
+def test_mxscale_bmm_lookup_follows_the_current_device(monkeypatch):
+    """vLLM asks without gfx and cu_num, so the current device gives them."""
+    current = [0]
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(policy, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(policy, "get_cu_num", lambda: DEVICES[current[0]][0])
+    lookup = batched_gemm_op_a8w8.lookup_mxscale_bmm_config
+    assert lookup(8, 512, 512, 7168)["kernelId"] == "full_chip"
+    current[0] = 1
+    assert lookup(8, 512, 512, 7168)["kernelId"] == "own_128"
