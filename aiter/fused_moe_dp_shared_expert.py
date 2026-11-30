@@ -314,9 +314,12 @@ def fused_moe_1stage(
     return moe_buf
 
 
-@functools.lru_cache(maxsize=1024)
 def get_block_size_M(token, topk, expert, inter_dim):
-    cu_num = get_cu_num()
+    return _block_size_M(get_cu_num(), token, topk, expert, inter_dim)
+
+
+@functools.lru_cache(maxsize=1024)
+def _block_size_M(cu_num, token, topk, expert, inter_dim):
     tileN = 128
     tgN = (inter_dim + tileN - 1) // tileN
     support_list = [32, 64, 128]
@@ -329,6 +332,9 @@ def get_block_size_M(token, topk, expert, inter_dim):
         empty = cu_num - tg_num % cu_num
         tmp.append((rnd, empty, el))
     return min(tmp, key=lambda x: x[:2])[-1]
+
+
+get_block_size_M.cache_clear = _block_size_M.cache_clear
 
 
 cfg_2stages = None
