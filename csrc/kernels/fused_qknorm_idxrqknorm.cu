@@ -55,28 +55,6 @@ __device__ __forceinline__ int warpUniform(int v)
 #endif
 }
 
-// __shfl_xor(v, kMask, 32) for a warp whose lanes are all active.
-template <int kMask>
-__device__ __forceinline__ float shflXor(float v)
-{
-#if defined(__GFX12__)
-    static_assert(kMask == 1 || kMask == 2 || kMask == 4 || kMask == 8 || kMask == 16);
-    if constexpr(kMask == 16)
-    {
-        return warp_permlanex16(v); // lane L reads lane L of the other 16-lane row
-    }
-    else
-    {
-        // DPP row_xmask: lane L reads lane L ^ kMask of its row. No lane reads outside
-        // its row, so bound_ctrl changes nothing; it lets the compiler fold the move
-        // into the add or max that consumes it.
-        return opus::mov_dpp(v, opus::number<0x160 | kMask>{});
-    }
-#else
-    return __shfl_xor(v, kMask, 32);
-#endif
-}
-
 // ---- lane exchanges inside a 32-lane logical warp ----------------------------------------------
 // __shfl_xor lowers to ds_bpermute (an LDS-pipe round trip per exchange). On gfx950 the xor-1/2/4/8
 // partners are a DPP modifier of the consuming VALU op and xor-16 is v_permlane16_swap, so the
@@ -101,6 +79,17 @@ __device__ __forceinline__ float xorLane(float x)
     else
         return __shfl_xor(x, M, 32);
     return __builtin_bit_cast(float, r);
+#elif defined(__GFX12__)
+    // The warp is a whole wave32 wave. xor 16 reads the same lane of the other 16-lane row
+    // (v_permlanex16); xor 1/2/4/8 is a DPP row_xmask with bound_ctrl, which lets the compiler
+    // fold the move into the consuming op. A lane and its partner must both be active (a
+    // masked partner reads as 0): true for the whole-warp reductions, the 4-lane quantizer
+    // groups and the rotary_dim 64 rope, whose lanes 0..15 hold their own partners.
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16);
+    if constexpr(M == 16)
+        return warp_permlanex16(x);
+    else
+        return opus::mov_dpp(x, opus::number<0x160 | M>{});
 #else
     return __shfl_xor(x, M, 32);
 #endif
@@ -131,7 +120,7 @@ __device__ __forceinline__ float warpSum32(float x)
         x = __builtin_bit_cast(float, a) + __builtin_bit_cast(float, b);
     }
 #else
-    x += __shfl_xor(x, 16, 32);
+    x += xorLane<16>(x);
 #endif
     x += xorLane<8>(x);
     x += xorLane<4>(x);
@@ -142,21 +131,21 @@ __device__ __forceinline__ float warpSum32(float x)
 
 __device__ __forceinline__ float warpReduceSum(float val)
 {
-    val += shflXor<16>(val);
-    val += shflXor<8>(val);
-    val += shflXor<4>(val);
-    val += shflXor<2>(val);
-    val += shflXor<1>(val);
+#pragma unroll
+    for(int mask = 16; mask > 0; mask >>= 1)
+    {
+        val += __shfl_xor(val, mask, 32);
+    }
     return val;
 }
 
 __device__ __forceinline__ float warpReduceMax(float val)
 {
-    val = fmaxf(val, shflXor<16>(val));
-    val = fmaxf(val, shflXor<8>(val));
-    val = fmaxf(val, shflXor<4>(val));
-    val = fmaxf(val, shflXor<2>(val));
-    val = fmaxf(val, shflXor<1>(val));
+    val = fmaxf(val, xorLane<16>(val));
+    val = fmaxf(val, xorLane<8>(val));
+    val = fmaxf(val, xorLane<4>(val));
+    val = fmaxf(val, xorLane<2>(val));
+    val = fmaxf(val, xorLane<1>(val));
     return val;
 }
 
@@ -196,6 +185,19 @@ __device__ __forceinline__ void loadElems(const scalar_t* __restrict__ src,
         elems[i] = static_cast<float>(src[i]);
     }
 }
+
+// A lane's elements as one 64-bit (four 16-bit) or 32-bit (four fp8) store. memcpy, so no
+// alignment is claimed: a row or a cache may start at any element.
+template <typename T>
+__device__ __forceinline__ void storePacked(void* dst, T v)
+{
+    __builtin_memcpy(dst, &v, sizeof(T));
+}
+
+// Defined with the prefill kernel below: four fp32 rounded to bf16 by v_cvt_pk_bf16_f32, as
+// the 8 bytes they occupy.
+__device__ __forceinline__ uint2 pfPackBf16(const float (&e)[kElemsPerLane],
+                                            float (&r)[kElemsPerLane]);
 
 // A lane's kElemsPerLane 16-bit elements as the 8 bytes they occupy in memory.
 template <typename scalar_t>
@@ -244,13 +246,8 @@ __device__ __forceinline__ uint2 roundPackElems(const float (&elems)[kElemsPerLa
         // hip_bfloat16 rounds in software; the hardware rounds two floats per instruction
         // to the same bits. Only a NaN can differ (in its payload): every float rounded
         // here is an FP32 result, which this module flushes, so none is subnormal.
-        typedef float f32x2 __attribute__((ext_vector_type(2)));
-        typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-        const auto round2 = [](float lo, float hi) {
-            return __builtin_bit_cast(uint32_t,
-                                      __builtin_convertvector(f32x2{lo, hi}, bf16x2));
-        };
-        return make_uint2(round2(elems[0], elems[1]), round2(elems[2], elems[3]));
+        float rounded[kElemsPerLane];
+        return pfPackBf16(elems, rounded);
     }
 #endif
     scalar_t v[kElemsPerLane];
@@ -274,14 +271,13 @@ __device__ __forceinline__ void storeElems(scalar_t* __restrict__ dst,
         // runs 0.3-0.7 us longer per call on gfx1250 (HIP graph, M <= 64). The compiler merges
         // plain stores back into one 64-bit store; the empty asm, which takes the address
         // as an operand and so may read dst, keeps them apart.
-        uint32_t* const words = reinterpret_cast<uint32_t*>(dst);
-        words[0] = packed.x;
-        asm volatile("" : : "v"(words) : "memory");
-        words[1] = packed.y;
+        storePacked(dst, packed.x);
+        asm volatile("" : : "v"(dst) : "memory");
+        storePacked(dst + kElemsPerLane / 2, packed.y);
         return;
     }
 #endif
-    *reinterpret_cast<uint2*>(dst) = packed;
+    storePacked(dst, packed);
 }
 
 // FP32 split-K partials of a bf16 qkv that a split-K GEMM left unreduced:
@@ -406,7 +402,7 @@ __device__ __forceinline__ void reduceRawElems(hip_bfloat16* __restrict__ row,
     {
         raw[i] = __builtin_bit_cast(hip_bfloat16, bits[i]);
     }
-    *reinterpret_cast<uint2*>(row) = packRawElems(raw);
+    storePacked(row, packRawElems(raw));
 }
 
 // A call whose mode does not sum the partials in its own pass (see
@@ -447,7 +443,7 @@ __device__ __forceinline__ void storeCacheElems(cache_t* __restrict__ dst,
             const cache_t q = opus::cast<cache_t>(rounded[i] / scale);
             packed |= static_cast<uint32_t>(__builtin_bit_cast(uint8_t, q)) << (8 * i);
         }
-        *reinterpret_cast<uint32_t*>(dst) = packed;
+        storePacked(dst, packed);
     }
     else
     {
@@ -496,7 +492,7 @@ __device__ __forceinline__ void copyOrQuantizeCacheElems(const scalar_t (&src)[k
 {
     if constexpr(kv_dt == vllm::Fp8KVCacheDataType::kAuto)
     {
-        *reinterpret_cast<uint2*>(dst) = packRawElems(src);
+        storePacked(dst, packRawElems(src));
     }
     else
     {
@@ -684,14 +680,14 @@ __device__ __forceinline__ void ropeElems(float (&elems)[kElemsPerLane],
     float partner[kElemsPerLane];
 #if defined(__GFX12__)
     // A power-of-two lane distance d pairs lane L < d with L + d == L ^ d, so the
-    // partner is a cross-lane xor (shflXor) instead of an LDS permute (__shfl).
+    // partner is a cross-lane xor (xorLane) instead of an LDS permute (__shfl).
     switch(rotary_dim)
     {
 #define ROPE_XOR(DIM, MASK)                                          \
     case DIM:                                                        \
         _Pragma("unroll") for(int i = 0; i < kElemsPerLane; ++i)     \
         {                                                            \
-            partner[i] = shflXor<MASK>(elems[i]);                    \
+            partner[i] = xorLane<MASK>(elems[i]);                    \
         }                                                            \
         rotateElems<scalar_t>(elems, partner, in, dim0, DIM);        \
         return;
@@ -731,7 +727,7 @@ __device__ __forceinline__ void normAndRope(float (&elems)[kElemsPerLane],
     {
         sumsq += elems[i] * elems[i];
     }
-    sumsq = warpReduceSum(sumsq);
+    sumsq = warpSum32(sumsq);
     const float rms_rcp = rsqrtf(sumsq / static_cast<float>(kHeadDim) + eps);
 #pragma unroll
     for(int i = 0; i < kElemsPerLane; ++i)
