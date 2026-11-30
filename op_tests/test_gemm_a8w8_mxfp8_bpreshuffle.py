@@ -37,6 +37,11 @@ DEFAULT_MNK_GFX950 = [
     for m in (1, 16, 37, 64, 300, 1024, 4096)
 ]
 
+# gfx950, untuned K that 128 does not divide: no mxpsh tile runs it, so the
+# entry falls back to the batched GEMM's heuristic (DeepSeek-V4.1's
+# shared-expert down projection at TP8).
+RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
+
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128), x_block=32):
     """fp32 reference from row-major 1 x x_block A-scales and w_block B-scales."""
@@ -274,9 +279,9 @@ def test_fused_splitk(block, kernel_name, m, n, k):
     def launch(name):
         out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
         with mock.patch.object(
-            flydsl_gemm,
-            "_compile_splitk_reduce",
-            wraps=flydsl_gemm._compile_splitk_reduce,
+            flydsl_gemm.splitk_reduce_launcher,
+            "lazy",
+            wraps=flydsl_gemm.splitk_reduce_launcher.lazy,
         ) as reduce:
             res, us = run_flydsl(entry, xq, x_scale, w_shuf, w_scale, out, name, **kw)
         reduces[name] = reduce.call_count
@@ -391,9 +396,9 @@ def test_mx128_kernel_direct(kernel_name, m, n, k):
     guarded = torch.full((m + 2, n), float("nan"), dtype=dtypes.bf16)
     out = guarded[1 : m + 1]
     with mock.patch.object(
-        flydsl_gemm,
-        "_compile_splitk_reduce",
-        wraps=flydsl_gemm._compile_splitk_reduce,
+        flydsl_gemm.splitk_reduce_launcher,
+        "lazy",
+        wraps=flydsl_gemm.splitk_reduce_launcher.lazy,
     ) as reduce:
         entry(xq, w_shuf, x_scale, w_scale, out, kernel_name)
     assert reduce.call_count == 0, f"{kernel_name}: sk1 launched a reduce kernel"
@@ -547,7 +552,10 @@ if __name__ == "__main__":
     if get_gfx() not in ("gfx950", "gfx1250"):
         print(f"skip: gfx950 / gfx1250 only, got {get_gfx()}")
     else:
-        df = pd.DataFrame([test_gemm(*mnk) for mnk in args.mnk or tuned_shapes()])
+        shapes = args.mnk or tuned_shapes()
+        if args.mnk is None and get_gfx() == "gfx950":
+            shapes = shapes + RAGGED_K_MNK_GFX950
+        df = pd.DataFrame([test_gemm(*mnk) for mnk in shapes])
         aiter.logger.info(f"gemm_a8w8_mxfp8_bpreshuffle summary:\n{df.to_markdown()}")
     if get_gfx() == "gfx1250":
         test_untuned_fallback_pick()
