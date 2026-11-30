@@ -3,6 +3,7 @@
 """A4W4 tuned-row lookups on compute partitions, with the partition mocked."""
 
 import pytest
+import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops import gemm_op_a4w4
@@ -105,3 +106,38 @@ def test_a4w4_mxscale_lookup_per_device(monkeypatch):
     gemm_op_a4w4._a4w4_mxscale_config.cache_clear()
     names = [gemm_op_a4w4._a4w4_mxscale_config(1024, 4096, 4096, d) for d in (0, 1)]
     assert names == [("asm", "full_chip"), ("asm", "own_128")]
+
+
+def test_a4w4_unbuilt_full_chip_kernel(device, monkeypatch):
+    """A full-chip CK row whose kernel the module lacks takes the untuned path.
+
+    A module built without the full-chip CU count (from before the partition
+    fallback, or with CU_NUM set) has no full-chip CK kernels.
+    """
+    device(MI355X_DPX)
+    lookup = gemm_op_a4w4.get_GEMM_config
+    row = {"kernelName": "ck_full_chip", "splitK": 2}
+    monkeypatch.setattr(lookup, "gemm_dict", {("gfx950", 256, 32, 64, 256): row}, False)
+    monkeypatch.setattr(lookup, "has_gfx", True, False)
+    lookup.cache_clear()
+    monkeypatch.setattr(gemm_op_a4w4, "_A4W4_UNBUILT_CK", set())
+
+    def unbuilt(*args, **kwargs):
+        raise RuntimeError(
+            "kernel 'ck_full_chip' is not present in the compiled registry"
+        )
+
+    asm = []
+    monkeypatch.setattr(gemm_op_a4w4, "gemm_a4w4_blockscale", unbuilt)
+    monkeypatch.setattr(
+        gemm_op_a4w4,
+        "gemm_a4w4_asm",
+        lambda *args, log2_k_split, **_: asm.append((args[5], log2_k_split)),
+    )
+    a = torch.empty(32, 128, dtype=torch.uint8)
+    b = torch.empty(64, 128, dtype=torch.uint8)
+    a_scale = torch.empty(32, 8, dtype=torch.uint8)
+    b_scale = torch.empty(64, 8, dtype=torch.uint8)
+    for _ in range(2):
+        gemm_op_a4w4.gemm_a4w4(a, b, a_scale, b_scale)
+    assert asm == [("", 0), ("", 0)]

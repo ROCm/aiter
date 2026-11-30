@@ -153,19 +153,21 @@ def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
             get_GEMM_config.gemm_dict, lambda pm: (cu_num, pm, N, K), M, N, K
         )
     if config is not None:
+        tuned_cu = cu_num
+        if get_GEMM_config.has_gfx:
+            tuned_cu = next(
+                cu
+                for cu in get_tuned_cu_nums(cu_num, device)
+                if (gfx, cu, padded_M, N, K) in get_GEMM_config.gemm_dict
+            )
         # New backends are qualified at exact M; keep the old bucket choice.
         if padded_M != M and str(config["kernelName"]).startswith(
             ("triton_", "flydsl_")
         ):
             config = _a4w4_fallback_config(config)
+        if tuned_cu != cu_num:
+            config = {**config, "fullChip": True}
         if AITER_LOG_TUNED_CONFIG:
-            tuned_cu = cu_num
-            if get_GEMM_config.has_gfx:
-                tuned_cu = next(
-                    cu
-                    for cu in get_tuned_cu_nums(cu_num, device)
-                    if (gfx, cu, padded_M, N, K) in get_GEMM_config.gemm_dict
-                )
             logger.info(
                 f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {tuned_cu} (device cu_num = {cu_num}) in {AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE}, kernel name is {config['kernelName']}, splitK is {config['splitK']}!"
             )
@@ -462,6 +464,10 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
     return out[:m].view(*A.shape[:-1], n)
 
 
+# CK kernels of full-chip rows that the loaded module does not have.
+_A4W4_UNBUILT_CK: set[str] = set()
+
+
 @torch_compile_guard(gen_fake=gemm_a4w4_fake)
 def gemm_a4w4(
     A: Tensor,  # A:[M, K/2] f4x2
@@ -540,6 +546,7 @@ def gemm_a4w4(
             f"A4W4 GEMM kernel is not supported on gfx942, but got {gfx_arch}!"
         )
     ck_config = get_GEMM_config(m, n, k, A.device.index)
+    full_chip = ck_config is not None and ck_config.get("fullChip", False)
     if ck_config is not None and str(ck_config["kernelName"]).startswith(
         ("triton_", "flydsl_")
     ):
@@ -577,15 +584,29 @@ def gemm_a4w4(
         # or bias is None
     ):
         splitK = 0 if splitK is None else splitK
-        return gemm_a4w4_blockscale(
-            A.view(m, k // 2),
-            B,
-            A_scale,
-            B_scale,
-            out,
-            splitK=splitK,
-            kernelName=kernelName,
-        )[:m]
+        if not (full_chip and kernelName in _A4W4_UNBUILT_CK):
+            try:
+                return gemm_a4w4_blockscale(
+                    A.view(m, k // 2),
+                    B,
+                    A_scale,
+                    B_scale,
+                    out,
+                    splitK=splitK,
+                    kernelName=kernelName,
+                )[:m]
+            except RuntimeError as e:
+                # A build without the full-chip CU count (one from before the
+                # partition fallback, or CU_NUM set) lacks the full-chip CK rows.
+                if not (full_chip and "not present in the compiled registry" in str(e)):
+                    raise
+                _A4W4_UNBUILT_CK.add(kernelName)
+                logger.warning(
+                    f"gemm_a4w4: CK kernel {kernelName} of a full-chip row is not "
+                    "built into module_gemm_a4w4_blockscale; using the untuned path. "
+                    "Rebuild the module (AITER_REBUILD=1) to use the full-chip rows."
+                )
+        kernelName, splitK = "", 0
     assert (
         out.shape[0] % 32 == 0
     ), "Dim0 of gemm_a4w4_asm output needs to be padded to multiples of 32!"
