@@ -12,8 +12,9 @@
 // quadrants (1 or 2). Inside a quadrant the 2x2 waves each own E_M x E_N = 4x4
 // 16x16 MFMA fragments, so the LDS slot layouts, TR8 pairing / swizzles and scale
 // packing of a quadrant do not depend on the tile size.
+// M, N and K are any positive sizes (see the pipeline for the partial tiles).
 //   GroupM: 0 keeps the 2x2 raster; 4 / 8 / 16 walk GroupM M tiles per N column, as NT's gm.
-template<bool A_T_, bool B_T_, int BM = 256, int BN = 256, bool PadM = false, int GroupM = 0>
+template<bool A_T_, bool B_T_, int BM = 256, int BN = 256, int GroupM = 0>
 struct opus_gemm_mxfp8_4wave_tile_traits {
     static_assert(BM == 256 && (BN == 128 || BN == 256),
                   "MXFP8 direction tiles are 256x256 or 256x128");
@@ -24,11 +25,6 @@ struct opus_gemm_mxfp8_4wave_tile_traits {
     static constexpr int WARP_SIZE = 64;
     static constexpr int NUM_WAVES = BLOCK_SIZE / WARP_SIZE;
     static constexpr int B_M = BM, B_N = BN, B_K = 128;
-    // PAD_M: M only needs to be a multiple of 16. A's whole copy offset then goes in the
-    // bounds-checked VGPR offset (the buffer bounds check ignores SOFFSET) so A past M
-    // reads zero; that costs ~0.8% at aligned shapes, hence the separate variant.
-    // C is always bounded to the tile's valid rows (free), so padded rows are not written.
-    static constexpr bool PAD_M = PadM;
     // HALF_B_* is the quadrant edge; H_* counts quadrants per tile side.
     static constexpr int HALF_B_M = 128, HALF_B_N = 128;
     static constexpr int H_M = B_M / HALF_B_M, H_N = B_N / HALF_B_N;
@@ -94,14 +90,14 @@ struct opus_gemm_mxfp8_4wave_tile_traits {
     static_assert(LDS_BYTES <= 163840);
 };
 
-template<int BM = 256, int BN = 256, bool PadM = false, int GroupM = 0>
-using opus_gemm_mxfp8_nt_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<false, false, BM, BN, PadM, GroupM>;
-template<int BM = 256, int BN = 256, bool PadM = false, int GroupM = 0>
-using opus_gemm_mxfp8_nn_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<false, true, BM, BN, PadM, GroupM>;
-template<int BM = 256, int BN = 256, bool PadM = false, int GroupM = 0>
-using opus_gemm_mxfp8_tt_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<true, false, BM, BN, PadM, GroupM>;
-template<int BM = 256, int BN = 256, bool PadM = false, int GroupM = 0>
-using opus_gemm_mxfp8_tn_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<true, true, BM, BN, PadM, GroupM>;
+template<int BM = 256, int BN = 256, int GroupM = 0>
+using opus_gemm_mxfp8_nt_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<false, false, BM, BN, GroupM>;
+template<int BM = 256, int BN = 256, int GroupM = 0>
+using opus_gemm_mxfp8_nn_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<false, true, BM, BN, GroupM>;
+template<int BM = 256, int BN = 256, int GroupM = 0>
+using opus_gemm_mxfp8_tt_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<true, false, BM, BN, GroupM>;
+template<int BM = 256, int BN = 256, int GroupM = 0>
+using opus_gemm_mxfp8_tn_4wave_tile_traits = opus_gemm_mxfp8_4wave_tile_traits<true, true, BM, BN, GroupM>;
 
 static_assert(opus_gemm_mxfp8_nt_4wave_tile_traits<256, 256>::LDS_BYTES == 156160);
 static_assert(opus_gemm_mxfp8_nn_4wave_tile_traits<256, 256>::LDS_BYTES == 154112);

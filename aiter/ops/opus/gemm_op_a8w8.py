@@ -448,8 +448,8 @@ def _launch_a8w8_blockscale_mxfp8_gemm(
 ) -> Tensor:
     """Launch logical 2D MXFP8 blockscale GEMM with plain A / B.
 
-    ``XQ`` [M, K] / ``WQ`` [N, K] are logical views; the kid's layout (NT / NN /
-    TT / TN) must match their strides, which the generated launcher checks.
+    ``XQ`` [M, K] / ``WQ`` [N, K] are logical views of any M, N, K; the kid's layout
+    (NT / NN / TT / TN) must match their strides, which the generated launcher checks.
     """
     resolved_kid = kid
     if instance is None:
@@ -458,6 +458,12 @@ def _launch_a8w8_blockscale_mxfp8_gemm(
                 "opus_gemm A8W8 blockscale mxfp8 expects logical 2D "
                 "XQ/WQ/Y/x_scale/w_scale; this family is GEMM-only"
             )
+    # An empty product: nothing to launch (the kernels take M, N, K >= 1).
+    if XQ.dim() == 2 and WQ.dim() == 2 and Y.dim() == 2:
+        if tuple(Y.shape) == (XQ.shape[0], WQ.shape[0]) and XQ.shape[1] == WQ.shape[1]:
+            if min(*XQ.shape, WQ.shape[0]) == 0:
+                return Y.zero_() if Y.numel() else Y
+    if instance is None:
         device_arch, cu_num = _device_arch_and_cu(XQ.device)
         resolved_kid = _require_registered_kid(
             arch=route_arch or device_arch,
@@ -483,57 +489,64 @@ def _launch_a8w8_blockscale_mxfp8_gemm(
 # ---- MXFP8 NT / NN / TT / TN, plain B (gfx950 CO kids) ------------------------
 
 
-def _mxfp8_direction(XQ: Tensor, WQ: Tensor) -> str | None:
-    """Storage of logical XQ [M, K] / WQ [N, K] as the kernel names spell it.
+def _mxfp8_directions(XQ: Tensor, WQ: Tensor) -> tuple[tuple[str, int, int], ...]:
+    """Storage of logical XQ [M, K] / WQ [N, K] as the kernel names spell it: every
+    (direction, A pitch, B pitch) that describes the tensors, the K-contiguous reading
+    of an operand first.
 
     First letter A, second B. A "N" is stored [M, K] (strides (>= K, 1)), A "T"
-    [K, M] (strides (1, M)); B "T" is stored [N, K] (strides (>= K, 1)), B "N"
-    [K, N] (strides (1, N)). Returns "NN", "TT", "TN", "NT" or None. The rows of
-    a K-contiguous operand may be more than K apart: a [M, K] view of a wider buffer.
+    [K, M] (strides (1, >= M)); B "T" is stored [N, K] (strides (>= K, 1)), B "N"
+    [K, N] (strides (1, >= N)). The pitch is the row pitch of a K-contiguous operand
+    and the K-row pitch of a transposed one. A dimension of size 1 has no stride to
+    speak of (it takes the packed pitch), so a single row or a single column is both
+    storages: the bytes are the same either way.
     """
-    (M, K), N = XQ.shape, WQ.shape[0]
-
-    def k_contiguous(operand):
-        return operand.stride(1) == 1 and operand.stride(0) >= K
-
-    if k_contiguous(XQ):
-        a = "N"
-    elif XQ.stride() == (1, M):
-        a = "T"
-    else:
-        return None
-    if k_contiguous(WQ):
-        b = "T"
-    elif WQ.stride() == (1, N):
-        b = "N"
-    else:
-        return None
-    return a + b
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    a_row, a_k = XQ.stride()
+    b_row, b_k = WQ.stride()
+    a = []
+    if (K == 1 or a_k == 1) and (M == 1 or a_row >= K):
+        a.append(("N", K if M == 1 else a_row))
+    if (M == 1 or a_row == 1) and (K == 1 or a_k >= M):
+        a.append(("T", M if K == 1 else a_k))
+    b = []
+    if (K == 1 or b_k == 1) and (N == 1 or b_row >= K):
+        b.append(("T", K if N == 1 else b_row))
+    if (N == 1 or b_row == 1) and (K == 1 or b_k >= N):
+        b.append(("N", N if K == 1 else b_k))
+    return tuple((x + y, pitch_a, pitch_b) for x, pitch_a in a for y, pitch_b in b)
 
 
 # Scalar-only key, as _get_cached_a16w16_launch_plan: the pick filters the registry
 # (one CO image stat per kid), which costs more than a small GEMM if redone per call.
 @lru_cache(maxsize=256)
 def _select_mxfp8_direction_kid(
-    direction: str, M: int, N: int, K: int, arch: str, cu_num: int
+    direction: str,
+    M: int,
+    N: int,
+    K: int,
+    arch: str,
+    cu_num: int,
+    stride_a: int | None = None,
+    stride_b: int | None = None,
+    stride_c: int | None = None,
 ) -> int | None:
-    """Pick a supported NT / NN / TT / TN kid for the shape.
+    """Pick a supported NT / NN / TT / TN kid for the shape (any M, N, K >= 1).
 
-    The rule is fitted to a sweep of every kid over 264 shapes per direction on a
-    256-CU gfx950 (M 16 to 32768, N 128 to 8192, K 512 to 7168): there the pick is
-    0.5% slower than the fastest kid on average and within 2% of it on 95% of the
-    shapes. On 60 shapes per direction outside that grid (NN, TT) it is 1.6% slower
-    on average, within 2% on 78% and at most 17% slower.
+    The rule is fitted to a sweep of every kid on a 256-CU gfx950 (see
+    op_tests/opus/bench_a8w8_blockscale_mxfp8.py, which reruns it):
 
-    * 256x128 tiles while they do not outnumber the CUs (or N % 256 != 0), else
-      256x256: more, smaller tiles only pay while there are CUs left to fill.
+    * 256x128 tiles while they do not outnumber the CUs, else 256x256: more, smaller
+      tiles only pay while there are CUs left to fill.
     * GroupM for a tall, narrow grid (at least 4 M tiles of at most 8 N tiles):
       8 on 256x128, 4 on 256x256 (8 from 128 M tiles of at most 4 N tiles).
-    * PadM only when M is not a multiple of 256 (it has no GroupM variant).
+
+    The strides are those of ``mxfp8_view_extents`` (None: packed operands).
     """
     m_tiles = -(-M // 256)
-    want_bn = 256 if N % 256 == 0 and m_tiles * (N // 128) > cu_num else 128
-    n_tiles = N // want_bn
+    want_bn = 256 if m_tiles * -(-N // 128) > cu_num else 128
+    n_tiles = -(-N // want_bn)
     want_group_m = 0
     if m_tiles >= 4 and n_tiles <= 8:
         wide_tall = want_bn == 256 and not (m_tiles >= 128 and n_tiles <= 4)
@@ -542,13 +555,14 @@ def _select_mxfp8_direction_kid(
     for kid, instance in get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).items():
         if mxfp8_direction(instance.bpreshuffle_co) != direction:
             continue
-        if not a8w8_mxscale_bpreshuffle_supports_shape(instance, M, N, K):
+        if not a8w8_mxscale_bpreshuffle_supports_shape(
+            instance, M, N, K, stride_a, stride_b, stride_c
+        ):
             continue
         group_m = re.search(r"_gm(\d+)", instance.name)
         rank = (
             instance.B_N != want_bn,
             (int(group_m[1]) if group_m else 0) != want_group_m,
-            instance.m_align != instance.B_M,
             kid,
         )
         if best is None or rank < best[0]:
@@ -556,56 +570,12 @@ def _select_mxfp8_direction_kid(
     return None if best is None else best[1]
 
 
-def _mxfp8_run_shape(direction: str, M: int, N: int, K: int) -> tuple[int, int, int]:
-    """The (M, N, K) the kernel runs for a logical one.
-
-    The kernels take M % 16 == 0 (PadM; x_scale and a [K, M] A are read 16 rows at
-    a time), N % 128 == 0 (one w_scale group; C is written in whole 128-column
-    quadrants) and any K, from 16 with a K-contiguous operand (its partial K tile
-    is rewritten from the last 16 bytes of each row).
-    """
-    run_k = 16 if K < 16 and direction != "TN" else K
-    return -(-M // 16) * 16, -(-N // 128) * 128, run_k
-
-
-def _mxfp8_padded_operand(
-    operand: Tensor, k_contiguous: bool, rows: int, K: int
-) -> Tensor:
-    """Logical [R, K0] operand zero-padded to [rows, K], in the same storage.
-
-    Zero rows and zero K only add zero products. A K-contiguous copy gets rows a
-    multiple of 128 bytes apart, the layout the kernel reads fastest.
-    """
-    R, K0 = operand.shape
-    if k_contiguous:
-        padded = operand.new_zeros((rows, -(-K // 128) * 128))
-        padded[:R, :K0] = operand
-        return padded[:, :K]
-    padded = operand.new_zeros((K, rows))
-    padded[:K0, :R] = operand.t()
-    return padded.t()
-
-
-def _mxfp8_padded_x_scale(x_scale: Tensor, M: int, rows: int) -> Tensor:
-    """x_scale [M, groups] (column-major bytes) padded to [rows, groups], as a strides
-    (1, rows) view. The scales of the padded rows multiply zeros."""
-    if x_scale.dim() != 2 or x_scale.shape[0] != M:
-        raise ValueError(
-            f"x_scale must be [{M}, ceil(K / 128)], got {tuple(x_scale.shape)}"
-        )
-    groups = x_scale.shape[1]
-    if x_scale.stride() == (1, M):
-        columns = x_scale.t()
-    elif x_scale.is_contiguous():
-        columns = x_scale.reshape(groups, M)
-    else:
-        raise ValueError(
-            "x_scale must hold column-major bytes: contiguous or a strides (1, M) "
-            f"view, got strides {tuple(x_scale.stride())}"
-        )
-    padded = x_scale.new_zeros((groups, rows))
-    padded[:, :M] = columns
-    return padded.t()
+@lru_cache(maxsize=256)
+def _mxfp8_kid_direction(kid: int, arch: str, cu_num: int) -> str | None:
+    """Layout ("NT" / "NN" / "TT" / "TN") of an a8w8_blockscale_mxfp8 kid, None if there
+    is no such kid. Cached: the registry lookup costs more than a small GEMM."""
+    instance = get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).get(kid)
+    return None if instance is None else mxfp8_direction(instance.bpreshuffle_co)
 
 
 def gemm_a8w8_blockscale_opus(
@@ -621,90 +591,106 @@ def gemm_a8w8_blockscale_opus(
     """gfx950 MXFP8 1x128 blockscale GEMM for NT / NN / TT / TN operand storage.
 
     Computes Y[M, N] = XQ[M, K] @ WQ[N, K]^T on logical shapes; the storage is
-    read from the strides (see ``_mxfp8_direction``), so pass the transposed
+    read from the strides (see ``_mxfp8_directions``), so pass the transposed
     view of a [K, M] A or of a [K, N] B, never a copy. A and B are plain FP8
     (no ``shuffle_weight``), as DeepGEMM's fp8_gemm_{nt,nn,tn,tt}. x_scale is
-    the E8M0 [M, K/128] scale with column-major bytes; w_scale the E8M0
-    [N/128, K/128] scale stored like WQ ([N/128, K/128] for B "T",
-    [K/128, N/128] for B "N"). Output is BF16. XQ, WQ and the output may each be
-    4 GiB or larger.
+    the E8M0 [M, ceil(K / 128)] scale with column-major bytes (contiguous, or a
+    strides (1, M) view); w_scale the E8M0 [ceil(N / 128), ceil(K / 128)] scale
+    stored like WQ ([N/128, K/128] for B "T", [K/128, N/128] for B "N"). The last
+    scale group of N / K covers the N % 128 / K % 128 elements left. Output is BF16.
 
-    M, N and K are any positive sizes. The scales have ceil(K / 128) K groups, the
-    last one over the K % 128 elements left, and w_scale ceil(N / 128) N groups.
-    The kernels take M % 16 == 0, N % 128 == 0 and, with a [M, K] / [N, K]
-    operand, K >= 16: otherwise XQ and x_scale (M), WQ (N) or both operands (K) are
-    first copied into zero-padded ones and the [M, N] result is cut from the padded
-    output (a copy when N is padded or ``out`` is given). Any other K is read in
-    place.
-    A [M, K] / [N, K] operand may be a view of a wider buffer (rows >= K apart;
-    what follows a row's K bytes is not read into the result). The kernel copies
-    128 bytes of a row per K tile and is fastest when every row starts on a
-    128-byte boundary (rows a multiple of 128 apart); the rows of a K % 128 != 0
-    operand packed [M, K] do not, which costs up to 2x on a small GEMM.
+    M, N and K are any sizes and the kernels read XQ, WQ and x_scale in place and
+    write ``out`` in place: nothing is padded or copied. XQ, WQ and the output may
+    each be 4 GiB or larger. An operand may be a view of a wider buffer (rows of a
+    [M, K] / [N, K] operand any pitch >= K apart, K rows of a [K, M] / [K, N] one any
+    pitch >= M / N apart), and so may ``out`` (rows any pitch >= N apart); only the
+    operand's own bytes are read. An empty product (M, N or K of 0) returns an
+    empty or zero output without a launch.
 
-    ``kernelId`` runs that a8w8_blockscale_mxfp8 kid (0-39: NT 0-9, NN 10-19,
-    TT 20-29, TN 30-39); otherwise one is picked by shape.
+    Speed: the kernels copy 16 bytes at a time and are fastest on 128-byte aligned
+    rows, i.e. with a pitch that is a multiple of 128 (K rows of a [K, M] / [K, N]
+    operand, rows of a [M, K] / [N, K] one, rows of ``out``). A packed operand whose
+    row length is not such a multiple (K % 128 != 0 stored [M, K], M % 128 != 0
+    stored [K, M], ...) runs up to 2x slower on a small GEMM; a view of a buffer with
+    an aligned pitch does not.
+
+    ``kernelId`` runs that a8w8_blockscale_mxfp8 kid (0-31: NT 0-7, NN 8-15,
+    TT 16-23, TN 24-31), whose layout the operands must have; otherwise one is
+    picked by shape.
     """
-    # 1. Check the request; read the storage (NT / NN / TT / TN) off the strides.
+    # 1. Check the request.
     if XQ.dim() != 2 or WQ.dim() != 2:
         raise ValueError("gemm_a8w8_blockscale_opus expects 2D XQ / WQ")
     if dtype != torch.bfloat16:
         raise ValueError("gemm_a8w8_blockscale_opus writes BF16 only")
-    direction = _mxfp8_direction(XQ, WQ)
-    if direction is None:
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    if WQ.shape[1] != K:
         raise ValueError(
-            "gemm_a8w8_blockscale_opus serves NT / NN / TT / TN storage; got "
-            f"XQ strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())}"
+            f"XQ is [M, K] = {tuple(XQ.shape)} but WQ is [N, K] = {tuple(WQ.shape)}"
         )
-    M, K = map(int, XQ.shape)
-    N = int(WQ.shape[0])
-    if min(M, N, K) <= 0:
-        raise ValueError(
-            f"gemm_a8w8_blockscale_opus needs M, N, K > 0, got {M}, {N}, {K}"
-        )
-    if out is not None and (tuple(out.shape) != (M, N) or out.dtype != dtype):
-        raise ValueError(
-            f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
-        )
-
-    # 2. Pad the inputs to the shape the kernel runs (a no-op for a shape it takes).
-    run_m, run_n, run_k = _mxfp8_run_shape(direction, M, N, K)
-    if (run_m, run_k) != (M, K):
-        XQ = _mxfp8_padded_operand(XQ, direction[0] == "N", run_m, run_k)
-    if run_m != M:
-        x_scale = _mxfp8_padded_x_scale(x_scale, M, run_m)
-    if (run_n, run_k) != (N, K):
-        WQ = _mxfp8_padded_operand(WQ, direction[1] == "T", run_n, run_k)
-    padded_out = (run_m, run_n) != (M, N)
-    if padded_out or out is None:
-        Y = torch.empty((run_m, run_n), dtype=dtype, device=XQ.device)
+    if out is None:
+        Y = torch.empty((M, N), dtype=dtype, device=XQ.device)
+        stride_c = N
     else:
         Y = out
+        if Y.shape != (M, N) or Y.dtype != dtype:
+            raise ValueError(
+                f"out must be {dtype} [{M}, {N}], got {Y.dtype} {tuple(Y.shape)}"
+            )
+        row_stride, column_stride = Y.stride()
+        if (N > 1 and column_stride != 1) or (M > 1 and row_stride < N):
+            raise ValueError(
+                "out must have contiguous rows (strides (>= N, 1)), got strides "
+                f"{tuple(Y.stride())}"
+            )
+        stride_c = N if M == 1 else row_stride
+    if M == 0 or N == 0 or K == 0:
+        return Y.zero_() if Y.numel() else Y
 
-    # 3. Pick the kid for the run shape, unless the caller named one.
+    # 2. Read the storage (NT / NN / TT / TN) off the strides.
+    directions = _mxfp8_directions(XQ, WQ)
+    if not directions:
+        raise ValueError(
+            "gemm_a8w8_blockscale_opus serves NT / NN / TT / TN storage (XQ strides "
+            "(>= K, 1) or (1, >= M), WQ strides (>= K, 1) or (1, >= N)); got "
+            f"XQ strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())}"
+        )
+    arch, cu_num = _device_arch_and_cu(XQ.device)
+
+    # 3. Pick the kid, unless the caller named one.
     if kernelId is None:
-        arch, cu_num = _device_arch_and_cu(XQ.device)
+        direction, stride_a, stride_b = directions[0]
         kernelId = _select_mxfp8_direction_kid(
-            direction, run_m, run_n, run_k, arch, cu_num
+            direction, M, N, K, arch, cu_num, stride_a, stride_b, stride_c
         )
         if kernelId is None:
+            if not get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num):
+                raise ValueError(f"gemm_a8w8_blockscale_opus has no kernel for {arch}")
             raise ValueError(
-                f"no {direction} MXFP8 kernel supports M={M}, N={N}, K={K} on {arch}: "
-                "one tile's view of A / B (256 rows of an operand stored [M, K] / "
-                "[N, K], 128 rows of one stored [K, M] / [K, N]) and x_scale must "
-                "each stay below 2**31 bytes"
+                f"no {direction} MXFP8 kernel supports M={M}, N={N}, K={K} with XQ "
+                f"strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())} and "
+                f"output strides {tuple(Y.stride())} on {arch}: 128 rows of an operand "
+                "stored [M, K] / [N, K], 128 K rows of one stored [K, M] / [K, N], "
+                "256 rows of the output and x_scale must each stay below 2**31 bytes"
+            )
+    else:
+        kernelId = int(kernelId)
+        direction = _mxfp8_kid_direction(kernelId, arch, cu_num)
+        if direction is None:
+            raise ValueError(
+                f"kernelId {kernelId} is not an a8w8_blockscale_mxfp8 kid on {arch}"
+            )
+        if not any(direction == stored for stored, _, _ in directions):
+            raise ValueError(
+                f"kernelId {kernelId} is a {direction} kernel, but XQ strides "
+                f"{tuple(XQ.stride())} and WQ strides {tuple(WQ.stride())} are "
+                f"{' / '.join(stored for stored, _, _ in directions)} storage"
             )
 
     # 4. Launch; the generated launcher checks the kid against the tensors.
-    _launch_a8w8_blockscale_mxfp8_gemm(XQ, WQ, x_scale, w_scale, Y, kid=int(kernelId))
-
-    # 5. Cut [M, N] from a padded output.
-    if not padded_out:
-        return Y
-    if out is not None:
-        out.copy_(Y[:M, :N])
-        return out
-    return Y[:M, :N].contiguous()
+    _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(XQ, WQ, x_scale, w_scale, Y, kernelId)
+    return Y
 
 
 def _validate_a8w8_mxscale_bmm_tensors(

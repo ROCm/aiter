@@ -3941,52 +3941,65 @@ def bpreshuffle_workspace_bytes(instance, m, n, k):
     return 4 * split * m * n if split > 1 else 0
 
 
-def _pad_k_supports(instance, k):
-    """A pad_k CO runs a partial last K tile; with a K-contiguous operand, from K = 16."""
-    co = instance.bpreshuffle_co or {}
-    return bool(co.get("pad_k")) and (mxfp8_direction(co) == "TN" or k >= 16)
+# Every buffer view of an any_shape MXFP8 CO stays below this many bytes (VIEW_MAX in
+# the pipeline; the generated launcher checks the same extents).
+MXFP8_VIEW_MAX = 0x7FFFFF00
 
 
-def bpreshuffle_input_extents(instance, m, n, k):
-    """Byte extents of A, B and scaleA that the kernel addresses with 32-bit offsets.
+def mxfp8_view_extents(instance, m, n, k, stride_a=None, stride_b=None, stride_c=None):
+    """Byte extents of the views an any_shape MXFP8 CO addresses with 32-bit offsets.
 
-    Each must stay within INT32_MAX; the generated launcher checks the same list.
-    A CO with ``wide_input`` (the a8w8_blockscale_mxfp8 family) addresses A and B from
-    a 64-bit base per tile, or per K tile for an operand stored [K, M] / [K, N], so only
-    that view is limited and A / B may be 4 GiB or larger. Otherwise the whole operand
-    is one view.
+    A, B and C are addressed from 64-bit bases through views of half a tile (of one K
+    tile for an operand stored [K, M] / [K, N]), so only those are limited and A, B and C
+    may each be 4 GiB or larger. stride_a / stride_b are the row pitch of a K-contiguous
+    operand ([M, K] / [N, K], default K) or the K-row pitch of one stored [K, M] / [K, N]
+    (default M / N); stride_c is the row pitch of the output (default N). scaleA
+    [M, ceil(K / 128)] is one view.
     """
-    co = instance.bpreshuffle_co or {}
-    if not co.get("wide_input"):
-        return [m * k, n * k]
-    a, b = mxfp8_direction(co)
+    a, b = mxfp8_direction(instance.bpreshuffle_co)
+    if stride_a is None:
+        stride_a = k if a == "N" else m
+    if stride_b is None:
+        stride_b = k if b == "T" else n
+    if stride_c is None:
+        stride_c = n
     return [
-        instance.B_M * k if a == "N" else instance.B_K * m,
-        instance.B_N * k if b == "T" else instance.B_K * n,
+        instance.B_K * stride_a + 256,
+        instance.B_K * stride_b + 256,
         m * -(-k // 128),
+        2 * ((instance.B_M - 1) * stride_c + instance.B_N),
     ]
 
 
-def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
+def a8w8_mxscale_bpreshuffle_supports_shape(
+    instance, m, n, k, stride_a=None, stride_b=None, stride_c=None
+):
+    """Whether the kid runs (m, n, k). The strides only matter to an any_shape MXFP8 CO
+    (see mxfp8_view_extents), which takes every positive M, N and K."""
     entry = instance.bpreshuffle_entry or {}
     split = entry.get("split_k", 1)
     if instance.bpreshuffle_co is not None:
         shapes = instance.bpreshuffle_co.get("supported_shapes")
         if shapes is not None:
             return [m, n, k] in shapes
+        if instance.bpreshuffle_co.get("any_shape"):
+            return min(m, n, k) > 0 and all(
+                extent <= MXFP8_VIEW_MAX
+                for extent in mxfp8_view_extents(
+                    instance, m, n, k, stride_a, stride_b, stride_c
+                )
+            )
     if (
         min(m, n, k) <= 0
         or m % instance.m_align
         or n % 128
-        or (k % (split * instance.B_K) and not _pad_k_supports(instance, k))
+        or k % (split * instance.B_K)
         or n % instance.B_N
         or (instance.max_m is not None and m > instance.max_m)
         or (instance.max_k is not None and k > instance.max_k)
     ):
         return False
-    if not all(
-        extent <= _INT32_MAX for extent in bpreshuffle_input_extents(instance, m, n, k)
-    ):
+    if max(m * k, n * k) > _INT32_MAX:
         return False
     if (
         instance.bpreshuffle_entry is not None

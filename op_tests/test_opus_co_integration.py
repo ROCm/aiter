@@ -28,6 +28,7 @@ from aiter.ops.opus.launch_plan import _get_cached_a16w16_launch_plan
 from csrc.opus_gemm.opus_gemm_common import (
     CO_KERNELS_JSON,
     DEFAULT_COMPILED_KIDS_BY_NAMESPACE,
+    GFX950_MXFP8_CO_KERNELS_JSON,
     GFX1250_4WAVE_CO_KIDS,
     GFX1250_SPLITK_FUSE_KIDS,
     OPUS_KERNEL_TAGS_BY_ARCH_FAMILY,
@@ -37,6 +38,7 @@ from csrc.opus_gemm.opus_gemm_common import (
     co_image_path,
     get_kernel_instance,
     gfx1250_4wave_co_kernels_list,
+    gfx950_mxfp8_co_kernels_declared,
     group_kids,
     kernel_needs_external_workspace,
 )
@@ -239,250 +241,18 @@ def test_gfx950_mxscale_co_accepts_supported_shape(kid, shape, _gfx950_device):
     assert (backing[M * N :] == -7.0).all().item(), "CO modified output canary"
 
 
-# a8w8_blockscale_mxfp8 (plain-B NT / NN / TT / TN) COs: (direction, kid, shape), every
-# shipped kid: NT 0-9, NN 10-19, TT 20-29, TN 30-39.
-# 256x256 crosses the 64-column scale panel (K / 128 = 65), PadM takes
-# M % 16 == 0, 256x128 takes N an odd multiple of 128, and GroupM 4 / 8 / 16
-# runs a partial last group (17 M tiles). K = 256 is two K tiles, which only the
-# prologue copies, so the PadM / GroupM kids also run K = 1024: the main loop
-# then copies K tile i + 2 (PadM: through the bounds-checked offset).
-_MXFP8_DIRECTION_SHAPES = (
-    ((0, 10, 20, 30), (512, 512, 8320)),  # 256x256
-    ((1, 11, 21, 31), (272, 512, 256)),  # 256x256 PadM
-    ((2, 12, 22, 32), (512, 384, 256)),  # 256x128
-    ((3, 13, 23, 33), (272, 384, 256)),  # 256x128 PadM
-    ((4, 14, 24, 34), (4352, 768, 256)),  # 256x256 GroupM 4
-    ((5, 15, 25, 35), (4352, 768, 256)),  # 256x256 GroupM 8
-    ((6, 16, 26, 36), (4352, 768, 256)),  # 256x256 GroupM 16
-    ((7, 17, 27, 37), (4352, 768, 256)),  # 256x128 GroupM 4
-    ((8, 18, 28, 38), (4352, 768, 256)),  # 256x128 GroupM 8
-    ((9, 19, 29, 39), (4352, 768, 256)),  # 256x128 GroupM 16
-    ((1, 11, 21, 31), (272, 512, 1024)),  # 256x256 PadM, main-loop copies
-    ((3, 13, 23, 33), (272, 384, 1024)),  # 256x128 PadM, main-loop copies
-    ((4, 14, 24, 34), (4352, 768, 1024)),  # 256x256 GroupM 4, main-loop copies
-    ((5, 15, 25, 35), (4352, 768, 1024)),  # 256x256 GroupM 8, main-loop copies
-    ((6, 16, 26, 36), (4352, 768, 1024)),  # 256x256 GroupM 16, main-loop copies
-    ((7, 17, 27, 37), (4352, 768, 1024)),  # 256x128 GroupM 4, main-loop copies
-    ((8, 18, 28, 38), (4352, 768, 1024)),  # 256x128 GroupM 8, main-loop copies
-    ((9, 19, 29, 39), (4352, 768, 1024)),  # 256x128 GroupM 16, main-loop copies
-)
-_MXFP8_DIRECTION_CASES = tuple(
-    (direction, kid, shape)
-    for kids, shape in _MXFP8_DIRECTION_SHAPES
-    for direction, kid in zip(("NT", "NN", "TT", "TN"), kids)
-)
+# a8w8_blockscale_mxfp8 (plain-B NT / NN / TT / TN) COs. Eight kids per direction (NT 0-7,
+# NN 8-15, TT 16-23, TN 24-31): 256x256, 256x128, 256x256 GroupM 4 / 8 / 16 and 256x128
+# GroupM 4 / 8 / 16. Every kid takes any M, N and K >= 1 and reads its operands in
+# place.
+_MXFP8_FIRST_KID = {"NT": 0, "NN": 8, "TT": 16, "TN": 24}
+_MXFP8_DIRECTIONS = tuple(_MXFP8_FIRST_KID)
 
 
-def _gfx950_mxfp8_direction_inputs(direction, M, N, K, device):
-    """Plain operands of C = A @ B stored as `direction` (first letter A, second B, BLAS op)."""
-    gen = torch.Generator(device=device).manual_seed(M + 7 * N + 13 * K)
-    a = torch.randn(M, K, device=device, generator=gen).to(torch.float8_e4m3fn)
-    b = torch.randn(K, N, device=device, generator=gen).to(torch.float8_e4m3fn)
-    # E8M0 exponents around 2^0: A [M, K/128], B [K/128, N/128].
-    sa = torch.randint(
-        124, 131, (M, K // 128), device=device, generator=gen, dtype=torch.uint8
-    )
-    sb = torch.randint(
-        124, 131, (K // 128, N // 128), device=device, generator=gen, dtype=torch.uint8
-    )
-    ref = (a.float() * torch.exp2(sa.float() - 127).repeat_interleave(128, dim=1)) @ (
-        b.float()
-        * torch.exp2(sb.float() - 127)
-        .repeat_interleave(128, dim=0)
-        .repeat_interleave(128, dim=1)
-    )
-    xq = a.contiguous() if direction[0] == "N" else a.t().contiguous().t()
-    if direction[1] == "N":
-        wq = b.contiguous().t()  # storage [K, N]
-        w_scale = sb.contiguous().t()
-    else:
-        wq = b.t().contiguous()  # storage [N, K]
-        w_scale = sb.t().contiguous()
-    x_scale = sa.t().contiguous().t()  # column-major bytes, strides (1, M)
-    return xq, wq, x_scale, w_scale, ref
-
-
-def _gfx950_mxfp8_direction_run(xq, wq, x_scale, w_scale, kid):
-    Y = torch.empty(xq.shape[0], wq.shape[0], device=xq.device, dtype=torch.bfloat16)
-    return opus_gemm(
-        xq,
-        wq,
-        Y,
-        family="a8w8_blockscale_mxfp8",
-        kid=kid,
-        layout="plain",
-        x_scale=x_scale,
-        w_scale=w_scale,
-    )
-
-
-@pytest.mark.parametrize(("direction", "kid", "shape"), _MXFP8_DIRECTION_CASES)
-def test_gfx950_mxfp8_direction_co_matches_reference(
-    direction, kid, shape, _gfx950_device
-):
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_inputs(
-        direction, *shape, _gfx950_device
-    )
-    Y = _gfx950_mxfp8_direction_run(xq, wq, x_scale, w_scale, kid)
-    torch.cuda.synchronize(_gfx950_device)
-    err = (Y.float() - ref).abs().max().item()
-    assert (
-        err <= 2e-2 * ref.abs().max().item()
-    ), f"{direction} kid {kid} {shape}: max err {err}"
-
-
-@pytest.mark.parametrize(
-    ("direction", "other_kid"), (("NT", 10), ("NN", 20), ("TT", 10), ("TN", 10))
-)
-def test_gfx950_mxfp8_direction_co_rejects_other_layout(
-    direction, other_kid, _gfx950_device
-):
-    # Another direction's launcher must reject these operand strides before launch.
-    xq, wq, x_scale, w_scale, _ = _gfx950_mxfp8_direction_inputs(
-        direction, 256, 256, 128, _gfx950_device
-    )
-    with pytest.raises(RuntimeError, match="CO expects XQ strides"):
-        _gfx950_mxfp8_direction_run(xq, wq, x_scale, w_scale, other_kid)
-
-
-# gemm_a8w8_blockscale_opus picks the kid by shape: 256x128 for few tiles
-# (512 x 512, also crossing the scale panel at K = 8320), PadM (M = 272) and 256x128
-# GroupM 8 (4352 x 1024 and 16384 x 256). See
-# test_gfx950_mxfp8_direction_kid_pick for the rule.
-@pytest.mark.parametrize("direction", ("NT", "NN", "TT", "TN"))
-@pytest.mark.parametrize(
-    "shape",
-    ((512, 512, 8320), (272, 384, 256), (4352, 1024, 256), (16384, 256, 256)),
-)
-def test_gfx950_mxfp8_direction_api_matches_reference(direction, shape, _gfx950_device):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_inputs(
-        direction, *shape, _gfx950_device
-    )
-    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
-    torch.cuda.synchronize(_gfx950_device)
-    assert Y.shape == ref.shape and Y.dtype == torch.bfloat16
-    err = (Y.float() - ref).abs().max().item()
-    assert err <= 2e-2 * ref.abs().max().item(), f"{direction} {shape}: max err {err}"
-
-
-def test_gfx950_mxfp8_direction_api_explicit_kid_and_out(_gfx950_device):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_inputs(
-        "TT", 512, 384, 256, _gfx950_device
-    )
-    out = torch.full(
-        (512, 384), float("nan"), device=_gfx950_device, dtype=torch.bfloat16
-    )
-    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=22, out=out)
-    torch.cuda.synchronize(_gfx950_device)
-    assert Y.data_ptr() == out.data_ptr()
-    assert (Y.float() - ref).abs().max().item() <= 2e-2 * ref.abs().max().item()
-    # Another direction's kid rejects these strides in its launcher.
-    with pytest.raises(RuntimeError, match="CO expects XQ strides"):
-        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=12)
-
-
-@pytest.mark.parametrize("direction", ("NT", "NN", "TT", "TN"))
-def test_gfx950_mxfp8_direction_api_contiguous_column_major_x_scale(
-    direction, _gfx950_device
-):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-
-    # x_scale as per_group_quant_hip(transpose_scale=True) emits it: column-major
-    # bytes ([K/128, M] row-major) in a contiguous [M, K/128] tensor. K / 128 = 4
-    # columns of distinct scales, so reading them row-major fails the reference.
-    M, N, K = 512, 384, 512
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_inputs(
-        direction, M, N, K, _gfx950_device
-    )
-    x_scale = x_scale.t().contiguous().view(M, K // 128)
-    assert x_scale.is_contiguous() and x_scale.stride() == (K // 128, 1)
-    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
-    torch.cuda.synchronize(_gfx950_device)
-    err = (Y.float() - ref).abs().max().item()
-    assert err <= 2e-2 * ref.abs().max().item(), f"{direction}: max err {err}"
-
-
-def test_gfx950_mxfp8_direction_api_rejects_bad_layouts_and_shapes(_gfx950_device):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-
-    xq, wq, x_scale, w_scale, _ = _gfx950_mxfp8_direction_inputs(
-        "TT", 256, 256, 128, _gfx950_device
-    )
-    # Neither row- nor column-major A (a column slice).
-    with pytest.raises(ValueError, match="serves NT / NN / TT / TN storage"):
-        gemm_a8w8_blockscale_opus(
-            xq.t().contiguous()[:, :128].t(), wq, x_scale, w_scale
-        )
-    # out of another shape.
-    out = torch.empty(256, 128, device=_gfx950_device, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="out must be"):
-        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
-
-
-# The pick by shape (kid within the direction; _select_mxfp8_direction_kid): 256x128
-# while its tiles do not outnumber the 256 CUs, GroupM for a tall and narrow grid,
-# PadM for M % 256 != 0.
-@pytest.mark.parametrize(
-    ("shape", "kid"),
-    (
-        ((512, 512, 1024), 2),  # 8 tiles: 256x128
-        ((2048, 4096, 1024), 2),  # 256 tiles of 256x128, 32 wide: no GroupM
-        ((2048, 7168, 1024), 0),  # 448 > 256: 256x256
-        ((2048, 4224, 1024), 2),  # N % 256 != 0: 256x128
-        ((272, 384, 1024), 3),  # PadM
-        ((4368, 7168, 1024), 1),  # PadM, 256x256
-        ((16384, 256, 1024), 8),  # 64 M tiles of 2: 256x128 GroupM 8
-        ((16384, 1024, 1024), 4),  # 64 M tiles of 4 256x256: GroupM 4
-        ((32768, 512, 1024), 5),  # 128 M tiles of 2 256x256: GroupM 8
-        ((16384, 8192, 1024), 0),  # 32 N tiles: no GroupM
-    ),
-)
-def test_gfx950_mxfp8_direction_kid_pick(shape, kid, _gfx950_device):
-    from aiter.ops.opus.gemm_op_a8w8 import (
-        _device_arch_and_cu,
-        _select_mxfp8_direction_kid,
-    )
-
-    arch, cu_num = _device_arch_and_cu(_gfx950_device)
-    if cu_num != 256:
-        pytest.skip("the expected kids are for 256 CUs")
-    for first_kid, direction in ((0, "NT"), (10, "NN"), (20, "TT"), (30, "TN")):
-        picked = _select_mxfp8_direction_kid(direction, *shape, arch, cu_num)
-        assert picked == first_kid + kid, f"{direction} {shape}: kid {picked}"
-
-
-# K is any positive size: the last K tile is partial and the scales have
-# ceil(K / 128) K groups. (kid within the direction, shape): K below 16 (padded to 16
-# by the API unless TN), a single partial tile, 2 to 5, 8 and 9 K tiles (the prologue,
-# the first iteration, the one after the steady loop and the steady loop each copy the
-# partial tile in turn), tails below, at and above a 16-byte chunk, PadM, GroupM, a
-# one-element tail past the 64-group scale panel (K = 8321), and the pick by shape
-# (also for K = 1: a [N, 1] operand is stored both ways, and is read as [K, N]).
-_MXFP8_DIRECTION_ANY_K_CASES = (
-    (None, (512, 384, 1)),
-    (2, (512, 384, 15)),
-    (2, (512, 384, 16)),
-    (0, (512, 512, 17)),
-    (2, (512, 384, 127)),
-    (2, (512, 384, 129)),
-    (3, (272, 384, 255)),
-    (0, (512, 512, 300)),
-    (2, (512, 384, 600)),
-    (0, (512, 512, 1000)),
-    (1, (272, 512, 1025)),
-    (6, (4352, 768, 1000)),
-    (9, (4352, 768, 385)),
-    (0, (512, 512, 8321)),
-    (None, (512, 512, 1025)),
-)
-
-
-def _gfx950_mxfp8_direction_any_k_inputs(direction, M, N, K, device):
-    """Operands of C = A @ B with ceil(K / 128) scale groups, and the reference.
+def _gfx950_mxfp8_inputs(direction, M, N, K, device):
+    """Plain operands of C = A @ B stored as `direction` (first letter A, second B, BLAS
+    op), their scales with ceil(K / 128) K groups and ceil(N / 128) N groups, and the
+    reference.
 
     Each operand is the head of a buffer that continues with FP8 NaN bytes, so a kernel
     that used anything past the operand (K rows past one stored [K, M] / [K, N], bytes
@@ -490,19 +260,15 @@ def _gfx950_mxfp8_direction_any_k_inputs(direction, M, N, K, device):
     K-contiguous operand the bytes past K of a row are the next row's values.
     """
     gen = torch.Generator(device=device).manual_seed(M + 7 * N + 13 * K)
-    groups = -(-K // 128)
+    k_groups, n_groups = -(-K // 128), -(-N // 128)
     a = torch.randn(M, K, device=device, generator=gen).to(torch.float8_e4m3fn)
     b = torch.randn(K, N, device=device, generator=gen).to(torch.float8_e4m3fn)
+    # E8M0 exponents around 2^0: A [M, K/128], B [K/128, N/128].
     sa = torch.randint(
-        124, 131, (M, groups), device=device, generator=gen, dtype=torch.uint8
+        124, 131, (M, k_groups), device=device, generator=gen, dtype=torch.uint8
     )
     sb = torch.randint(
-        124,
-        131,
-        (groups, -(-N // 128)),
-        device=device,
-        generator=gen,
-        dtype=torch.uint8,
+        124, 131, (k_groups, n_groups), device=device, generator=gen, dtype=torch.uint8
     )
     scale_a = torch.exp2(sa.float() - 127).repeat_interleave(128, dim=1)[:, :K]
     scale_b = (
@@ -522,213 +288,518 @@ def _gfx950_mxfp8_direction_any_k_inputs(direction, M, N, K, device):
 
     xq = stored(a) if direction[0] == "N" else stored(a.t()).t()
     if direction[1] == "N":
-        wq, w_scale = stored(b).t(), sb.contiguous().t()
+        wq, w_scale = stored(b).t(), sb.contiguous().t()  # storage [K, N]
     else:
-        wq, w_scale = stored(b.t()), sb.t().contiguous()
-    x_scale = sa.t().contiguous().t()
+        wq, w_scale = stored(b.t()), sb.t().contiguous()  # storage [N, K]
+    x_scale = sa.t().contiguous().t()  # column-major bytes, strides (1, M)
     return xq, wq, x_scale, w_scale, ref
 
 
-@pytest.mark.parametrize(
-    ("direction", "first_kid"), (("NT", 0), ("NN", 10), ("TT", 20), ("TN", 30))
-)
-@pytest.mark.parametrize(("kid", "shape"), _MXFP8_DIRECTION_ANY_K_CASES)
-def test_gfx950_mxfp8_direction_api_any_k(
-    direction, first_kid, kid, shape, _gfx950_device
-):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+def _gfx950_mxfp8_check(Y, ref, what):
+    assert Y.shape == ref.shape and Y.dtype == torch.bfloat16, what
+    assert not torch.isnan(Y).any().item(), f"{what}: NaN (read past an operand)"
+    err = (Y.float() - ref).abs().max().item()
+    assert err <= 2e-2 * ref.abs().max().item(), f"{what}: max err {err}"
 
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_any_k_inputs(
+
+def _gfx950_mxfp8_guarded_out(M, N, device, pitch=None):
+    """A [M, N] output (rows `pitch` apart) inside a buffer of -7 canaries."""
+    pitch = N if pitch is None else pitch
+    backing = torch.full((M * pitch + 256,), -7.0, device=device, dtype=torch.bfloat16)
+    out = backing[: M * pitch].view(M, pitch)[:, :N]
+    return backing, out
+
+
+def _gfx950_mxfp8_canaries_intact(backing, out):
+    M, N = out.shape
+    pitch = out.stride(0) if M > 1 else N
+    body = backing[: M * pitch].view(M, pitch)
+    return (body[:, N:] == -7.0).all().item() and (
+        backing[M * pitch :] == -7.0
+    ).all().item()
+
+
+# (kid within the direction, shape). Aligned shapes: 256x256 crosses the 64-column scale
+# panel (K / 128 = 65); 256x128 takes N an odd multiple of 128; GroupM 4 / 8 / 16 runs a
+# partial last group (17 M tiles) with K = 256 (two K tiles, which only the prologue
+# copies) and K = 1024 (the main loop copies K tile i + 2). Ragged shapes, on every kid:
+# overlapping M tiles and halves (M = 1023, 300, 130), a tile of M < 128, partial N
+# tiles on either side of 128 columns, K with a partial last tile, K below 16 and a
+# single row, column and element.
+_MXFP8_KID_SHAPES = (
+    ((0,), (512, 512, 8320)),
+    ((1,), (512, 384, 256)),
+    ((2, 3, 4, 5, 6, 7), (4352, 768, 256)),
+    ((2, 3, 4, 5, 6, 7), (4352, 768, 1024)),
+    (range(8), (1023, 700, 1025)),
+    (range(8), (300, 300, 300)),
+    (range(8), (130, 250, 700)),
+    (range(8), (7, 100, 2049)),
+    (range(8), (255, 130, 15)),
+    (range(8), (1, 300, 640)),
+    (range(8), (300, 1, 641)),
+    (range(8), (1, 1, 1)),
+)
+_MXFP8_KID_CASES = tuple(
+    (direction, kid, shape)
+    for kids, shape in _MXFP8_KID_SHAPES
+    for direction in _MXFP8_DIRECTIONS
+    for kid in kids
+)
+
+
+def _gfx950_mxfp8_run_kid(xq, wq, x_scale, w_scale, kid, Y=None):
+    if Y is None:
+        Y = torch.empty(
+            xq.shape[0], wq.shape[0], device=xq.device, dtype=torch.bfloat16
+        )
+    return opus_gemm(
+        xq,
+        wq,
+        Y,
+        family="a8w8_blockscale_mxfp8",
+        kid=kid,
+        layout="plain",
+        x_scale=x_scale,
+        w_scale=w_scale,
+    )
+
+
+@pytest.mark.parametrize(("direction", "kid", "shape"), _MXFP8_KID_CASES)
+def test_gfx950_mxfp8_direction_co_matches_reference(
+    direction, kid, shape, _gfx950_device
+):
+    # The exact-kid path: every kid runs every shape, aligned or not.
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
         direction, *shape, _gfx950_device
     )
-    Y = gemm_a8w8_blockscale_opus(
-        xq, wq, x_scale, w_scale, kernelId=None if kid is None else first_kid + kid
+    backing, out = _gfx950_mxfp8_guarded_out(*ref.shape, _gfx950_device)
+    Y = _gfx950_mxfp8_run_kid(
+        xq, wq, x_scale, w_scale, _MXFP8_FIRST_KID[direction] + kid, out
     )
     torch.cuda.synchronize(_gfx950_device)
-    err = (Y.float() - ref).abs().max().item()
-    assert (
-        err <= 2e-2 * ref.abs().max().item()
-    ), f"{direction} kid {kid} {shape}: max err {err}"
+    _gfx950_mxfp8_check(Y, ref, f"{direction} kid {kid} {shape}")
+    assert _gfx950_mxfp8_canaries_intact(backing, out), "wrote past the output"
 
 
-# M, N and K are any positive sizes: the API zero-pads M to a multiple of 16 (XQ and
-# x_scale), N to one of 128 (WQ) and a K below 16, and cuts [M, N] from the padded
-# output. w_scale has ceil(N / 128) N groups.
-@pytest.mark.parametrize("direction", ("NT", "NN", "TT", "TN"))
 @pytest.mark.parametrize(
-    "shape",
-    (
-        (1, 128, 256),  # M only
-        (1000, 384, 256),  # M only, PadM tile
-        (256, 1, 256),  # N only
-        (512, 7100, 128),  # N only
-        (7, 100, 1025),  # M, N and a partial K tile
-        (100, 200, 5),  # M, N and K below 16
-        (17, 129, 300),
-    ),
+    ("direction", "other_kid"), (("NT", 8), ("NN", 16), ("TT", 8), ("TN", 8))
 )
-@pytest.mark.parametrize("given_out", (False, True))
-def test_gfx950_mxfp8_direction_api_any_m_n(
-    direction, shape, given_out, _gfx950_device
+def test_gfx950_mxfp8_direction_co_rejects_other_layout(
+    direction, other_kid, _gfx950_device
+):
+    # Another direction's launcher must reject these operand strides before launch.
+    xq, wq, x_scale, w_scale, _ = _gfx950_mxfp8_inputs(
+        direction, 256, 256, 128, _gfx950_device
+    )
+    with pytest.raises(RuntimeError, match="CO expects XQ strides"):
+        _gfx950_mxfp8_run_kid(xq, wq, x_scale, w_scale, other_kid)
+
+
+# gemm_a8w8_blockscale_opus picks the kid by shape (see
+# test_gfx950_mxfp8_direction_kid_pick for the rule). M, N and K each over a run of
+# sizes around the tile, half-tile, 16-row and K-tile edges, the other two fixed.
+_MXFP8_API_SHAPES = (
+    (512, 512, 8320),
+    (4352, 1024, 256),
+    (16384, 256, 256),
+    (1023, 1023, 1023),
+    (4095, 257, 513),
+    (17, 129, 300),
+    (100, 200, 5),
+    *((m, 200, 300) for m in (1, 2, 15, 16, 17, 127, 128, 129, 255, 256, 257, 271)),
+    *((50, n, 300) for n in (1, 7, 8, 9, 15, 16, 17, 127, 128, 129, 255, 256, 257)),
+    *((50, 200, k) for k in (1, 2, 15, 16, 17, 127, 128, 129, 255, 256, 257, 385)),
+    (37, 256, 8321),  # a partial 16-row scaleA group in a refilled scale panel
+)
+
+
+@pytest.mark.parametrize("direction", _MXFP8_DIRECTIONS)
+@pytest.mark.parametrize("shape", _MXFP8_API_SHAPES)
+def test_gfx950_mxfp8_direction_api_matches_reference(direction, shape, _gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
+        direction, *shape, _gfx950_device
+    )
+    backing, out = _gfx950_mxfp8_guarded_out(*ref.shape, _gfx950_device)
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
+    torch.cuda.synchronize(_gfx950_device)
+    assert Y is out
+    _gfx950_mxfp8_check(Y, ref, f"{direction} {shape}")
+    assert _gfx950_mxfp8_canaries_intact(backing, out), "wrote past the output"
+    # Without out: a fresh contiguous [M, N].
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+    torch.cuda.synchronize(_gfx950_device)
+    assert Y.is_contiguous()
+    _gfx950_mxfp8_check(Y, ref, f"{direction} {shape}")
+
+
+def test_gfx950_mxfp8_direction_api_reads_operands_in_place(
+    _gfx950_device, monkeypatch
+):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+    from aiter.ops.opus import gemm_op_a8w8
+
+    # No padded copy of any operand: the launcher gets the caller's tensors, for a
+    # shape with ragged M, N and K.
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
+        "NT", 1023, 1023, 1023, _gfx950_device
+    )
+    out = torch.empty(1023, 1023, device=_gfx950_device, dtype=torch.bfloat16)
+    launched = []
+    launch = gemm_op_a8w8._opus_gemm_a8w8_blockscale_mxfp8_launch_raw
+
+    def spy(*tensors_and_kid):
+        launched.append(tensors_and_kid[:5])
+        return launch(*tensors_and_kid)
+
+    monkeypatch.setattr(
+        gemm_op_a8w8, "_opus_gemm_a8w8_blockscale_mxfp8_launch_raw", spy
+    )
+    gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
+    torch.cuda.synchronize(_gfx950_device)
+    assert len(launched) == 1
+    for passed, given in zip(launched[0], (xq, wq, x_scale, w_scale, out)):
+        assert passed is given
+    _gfx950_mxfp8_check(out, ref, "NT 1023^3")
+
+
+def test_gfx950_mxfp8_direction_api_explicit_kid_and_out(_gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
+        "TT", 512, 384, 256, _gfx950_device
+    )
+    out = torch.full(
+        (512, 384), float("nan"), device=_gfx950_device, dtype=torch.bfloat16
+    )
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=17, out=out)
+    torch.cuda.synchronize(_gfx950_device)
+    assert Y is out
+    _gfx950_mxfp8_check(Y, ref, "TT kid 17")
+    # Any kid of the layout runs any M: 256x256 (kid 16) on M = 272.
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
+        "TT", 272, 256, 256, _gfx950_device
+    )
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=16)
+    torch.cuda.synchronize(_gfx950_device)
+    _gfx950_mxfp8_check(Y, ref, "TT kid 16, M = 272")
+    # A kid of another layout, and a kid that does not exist.
+    with pytest.raises(ValueError, match="kernelId 9 is a NN kernel"):
+        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=9)
+    with pytest.raises(ValueError, match="kernelId 99 is not"):
+        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=99)
+
+
+@pytest.mark.parametrize("direction", _MXFP8_DIRECTIONS)
+def test_gfx950_mxfp8_direction_api_contiguous_column_major_x_scale(
+    direction, _gfx950_device
+):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    # x_scale as per_group_quant_hip(transpose_scale=True) emits it: column-major
+    # bytes ([K/128, M] row-major) in a contiguous [M, K/128] tensor. Four columns of
+    # distinct scales, so reading them row-major fails the reference. M = 500 has a
+    # partial last 16-row group.
+    M, N, K = 500, 384, 512
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
+        direction, M, N, K, _gfx950_device
+    )
+    x_scale = x_scale.t().contiguous().view(M, K // 128)
+    assert x_scale.is_contiguous() and x_scale.stride() == (K // 128, 1)
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+    torch.cuda.synchronize(_gfx950_device)
+    _gfx950_mxfp8_check(Y, ref, direction)
+
+
+# A single row or column is stored both ways at once (the bytes are the same), so every
+# direction's kids take it: (M, N, K) by explicit kid of each direction.
+@pytest.mark.parametrize("first_kid", sorted(_MXFP8_FIRST_KID.values()))
+@pytest.mark.parametrize("shape", ((1, 128, 1), (64, 1, 1), (1, 1, 1), (1, 1, 300)))
+def test_gfx950_mxfp8_direction_api_single_row_or_column(
+    first_kid, shape, _gfx950_device
 ):
     from aiter.ops.opus import gemm_a8w8_blockscale_opus
 
     M, N, K = shape
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_any_k_inputs(
-        direction, M, N, K, _gfx950_device
+    gen = torch.Generator(device=_gfx950_device).manual_seed(M + 7 * N + 13 * K)
+    a = torch.randn(M, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
+    b = torch.randn(N, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
+    ones = lambda *size: torch.full(  # noqa: E731
+        size, 127, device=_gfx950_device, dtype=torch.uint8
     )
-    if given_out:
-        # x_scale as a contiguous tensor of column-major bytes; a canary after out.
-        x_scale = x_scale.t().contiguous().view(M, -1)
-        backing = torch.full(
-            (M * N + 64,), -7.0, device=_gfx950_device, dtype=torch.bfloat16
-        )
-        out = backing[: M * N].view(M, N)
-        Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
-        assert Y is out
-        assert (backing[M * N :] == -7.0).all().item(), "wrote past out"
-    else:
-        Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+    k_groups = -(-K // 128)
+    Y = gemm_a8w8_blockscale_opus(
+        a, b, ones(M, k_groups), ones(1, k_groups), kernelId=first_kid
+    )
     torch.cuda.synchronize(_gfx950_device)
-    assert Y.shape == (M, N) and Y.is_contiguous() and Y.dtype == torch.bfloat16
-    err = (Y.float() - ref).abs().max().item()
-    assert err <= 2e-2 * ref.abs().max().item(), f"{direction} {shape}: max err {err}"
+    _gfx950_mxfp8_check(Y, a.float() @ b.float().t(), f"kid {first_kid} {shape}")
 
 
-# A [M, K] / [N, K] operand may be a view of a wider buffer: rows `pitch` >= K apart,
-# here with FP8 NaN in every byte the view leaves out (between rows and after the
-# last one). A pitch that is a multiple of 128 is the aligned layout a caller with
-# K % 128 != 0 would use; 1003 / 1030 are odd ones.
-@pytest.mark.parametrize("direction", ("NT", "NN", "TT"))
+# An operand may be a view of a wider buffer: the rows of a [M, K] / [N, K] one, or the
+# K rows of a [K, M] / [K, N] one, `extra` bytes further apart than packed, here with
+# FP8 NaN in every byte the view leaves out. The output rows are as much further apart.
+# A pitch that is a multiple of 128 is the aligned layout a caller would choose.
+@pytest.mark.parametrize("direction", _MXFP8_DIRECTIONS)
 @pytest.mark.parametrize(
-    ("shape", "pitch"),
+    ("shape", "extra"),
     (
-        ((512, 384, 1000), 1024),
-        ((512, 384, 1000), 1003),
-        ((272, 512, 1025), 1152),
-        ((272, 512, 1025), 1030),
-        ((512, 512, 1024), 1152),
+        ((512, 384, 1000), 24),
+        ((512, 384, 1000), 3),
+        ((272, 512, 1025), 127),
+        ((300, 200, 1000), 1),
+        ((17, 129, 300), 1000),
+        ((1023, 700, 513), 7),
+        ((64, 64, 64), 64),
     ),
 )
-def test_gfx950_mxfp8_direction_api_wide_rows(direction, shape, pitch, _gfx950_device):
+def test_gfx950_mxfp8_direction_api_pitched_views(
+    direction, shape, extra, _gfx950_device
+):
     from aiter.ops.opus import gemm_a8w8_blockscale_opus
 
     M, N, K = shape
-    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_direction_any_k_inputs(
+    xq, wq, x_scale, w_scale, ref = _gfx950_mxfp8_inputs(
         direction, M, N, K, _gfx950_device
     )
 
-    def wide(operand):
+    def wide(operand, k_contiguous):  # operand: logical [R, K]
+        R = operand.shape[0]
+        rows, cols = (R, K) if k_contiguous else (K, R)
         backing = torch.full(
-            (operand.shape[0], pitch), 0x7F, device=_gfx950_device, dtype=torch.uint8
+            (rows, cols + extra), 0x7F, device=_gfx950_device, dtype=torch.uint8
         ).view(torch.float8_e4m3fn)
-        backing[:, :K] = operand
-        return backing[:, :K]
+        backing[:, :cols] = operand if k_contiguous else operand.t()
+        view = backing[:, :cols]
+        return view if k_contiguous else view.t()
 
-    if direction[0] == "N":
-        xq = wide(xq)
-    if direction[1] == "T":
-        wq = wide(wq)
-    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+    xq = wide(xq, direction[0] == "N")
+    wq = wide(wq, direction[1] == "T")
+    backing, out = _gfx950_mxfp8_guarded_out(M, N, _gfx950_device, pitch=N + extra)
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
     torch.cuda.synchronize(_gfx950_device)
-    err = (Y.float() - ref).abs().max().item()
-    assert (
-        err <= 2e-2 * ref.abs().max().item()
-    ), f"{direction} {shape} pitch {pitch}: max err {err}"
+    _gfx950_mxfp8_check(Y, ref, f"{direction} {shape} extra {extra}")
+    assert _gfx950_mxfp8_canaries_intact(backing, out), "wrote between output rows"
+
+
+def test_gfx950_mxfp8_direction_api_rejects_bad_layouts_and_shapes(_gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    def fp8(*size):
+        return torch.zeros(size, device=_gfx950_device, dtype=torch.float8_e4m3fn)
+
+    def ones(*size):
+        return torch.full(size, 127, device=_gfx950_device, dtype=torch.uint8)
+
+    xq, wq, x_scale, w_scale = fp8(256, 128), fp8(256, 128), ones(256, 1), ones(2, 1)
+    # Neither row- nor column-major A (every other column).
+    with pytest.raises(ValueError, match="serves NT / NN / TT / TN storage"):
+        gemm_a8w8_blockscale_opus(fp8(256, 256)[:, ::2], wq, x_scale, w_scale)
+    # XQ and WQ of different K, also below 16.
+    with pytest.raises(ValueError, match="but WQ is"):
+        gemm_a8w8_blockscale_opus(fp8(16, 8), fp8(128, 12), ones(16, 1), ones(1, 1))
+    # out of another shape, and out with strided columns, for an M that is a multiple
+    # of the tile and for one that is not.
+    out = torch.empty(256, 128, device=_gfx950_device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="out must be"):
+        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out)
+    for M in (256, 250):
+        out = torch.empty(M, 512, device=_gfx950_device, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="out must have contiguous rows"):
+            gemm_a8w8_blockscale_opus(
+                fp8(M, 128), wq, ones(M, 1), w_scale, out=out[:, ::2]
+            )
+    # Scales of the wrong shape are rejected by the launcher.
+    with pytest.raises(RuntimeError, match="CO expects E8M0 scales"):
+        gemm_a8w8_blockscale_opus(xq, wq, ones(256, 2), w_scale)
+
+
+@pytest.mark.parametrize(
+    "shape", ((0, 128, 128), (16, 0, 128), (16, 128, 0), (0, 0, 0))
+)
+def test_gfx950_mxfp8_direction_api_empty_product(shape, _gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    # An empty product launches nothing: an empty output, or zeros for K = 0.
+    M, N, K = shape
+    xq = torch.empty(M, K, device=_gfx950_device, dtype=torch.float8_e4m3fn)
+    wq = torch.empty(N, K, device=_gfx950_device, dtype=torch.float8_e4m3fn)
+    x_scale = torch.empty(M, -(-K // 128), device=_gfx950_device, dtype=torch.uint8)
+    w_scale = torch.empty(
+        -(-N // 128), -(-K // 128), device=_gfx950_device, dtype=torch.uint8
+    )
+    Y = gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+    assert Y.shape == (M, N) and Y.dtype == torch.bfloat16
+    assert not Y.any().item()
+    out = torch.full((M, N), 3.0, device=_gfx950_device, dtype=torch.bfloat16)
+    assert gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=out) is out
+    assert not out.any().item()
+    # The exact-kid path too.
+    out.fill_(3.0)
+    _gfx950_mxfp8_run_kid(xq, wq, x_scale, w_scale, 0, out)
+    assert not out.any().item()
+
+
+# The pick by shape (kid within the direction; _select_mxfp8_direction_kid): 256x128
+# while its tiles do not outnumber the 256 CUs, GroupM for a tall and narrow grid.
+@pytest.mark.parametrize(
+    ("shape", "kid"),
+    (
+        ((512, 512, 1024), 1),  # 8 tiles: 256x128
+        ((2048, 4096, 1024), 1),  # 256 tiles of 256x128, 32 wide: no GroupM
+        ((2048, 7168, 1024), 0),  # 448 > 256: 256x256
+        ((2048, 4224, 1024), 0),  # 264 > 256: 256x256
+        ((272, 384, 1024), 1),  # 2 M tiles of 3
+        ((1023, 1023, 1023), 6),  # ragged: 4 M tiles of 8: 256x128 GroupM 8
+        ((4095, 4095, 4095), 0),  # ragged: 512 > 256
+        ((16384, 256, 1024), 6),  # 64 M tiles of 2: 256x128 GroupM 8
+        ((16384, 1024, 1024), 2),  # 64 M tiles of 4 256x256: GroupM 4
+        ((32768, 512, 1024), 3),  # 128 M tiles of 2 256x256: GroupM 8
+        ((16384, 8192, 1024), 0),  # 32 N tiles: no GroupM
+    ),
+)
+def test_gfx950_mxfp8_direction_kid_pick(shape, kid, _gfx950_device):
+    from aiter.ops.opus.gemm_op_a8w8 import (
+        _device_arch_and_cu,
+        _select_mxfp8_direction_kid,
+    )
+
+    arch, cu_num = _device_arch_and_cu(_gfx950_device)
+    if cu_num != 256:
+        pytest.skip("the expected kids are for 256 CUs")
+    for direction, first_kid in _MXFP8_FIRST_KID.items():
+        picked = _select_mxfp8_direction_kid(direction, *shape, arch, cu_num)
+        assert picked == first_kid + kid, f"{direction} {shape}: kid {picked}"
 
 
 # A, B and the output may each be 4 GiB or larger. Each (M, N, K) puts one operand
 # just past 4 GiB along K or along M / N, so both storages of it are covered: one view
 # per tile when it is K-contiguous, one per K tile when it is stored [K, M] / [K, N].
-# The kid is picked by shape: 256x128 PadM, 256x128 GroupM 16, 256x128 and 256x256
-# (whose 8.5 GiB output is also past 4 GiB).
+# The sizes are ragged: M tiles overlap, the last N tile and the last K tile are
+# partial. The last shape's 8.5 GiB output is also past 4 GiB.
 _MXFP8_DIRECTION_4GIB_SHAPES = (
-    (66064, 256, 65536),  # A, long K, PadM
-    (1048576, 256, 4224),  # A, long M
-    (256, 66048, 65536),  # B, long K
-    (4352, 1048576, 4224),  # B, long N; output 8.5 GiB
+    (66061, 256, 65521),  # A, long K
+    (1048571, 255, 4224),  # A, long M
+    (256, 66061, 65521),  # B, long K
+    (4352, 1048571, 4224),  # B, long N; output 8.5 GiB
 )
 
 
-def _gfx950_mxfp8_direction_4gib_inputs(direction, M, N, K, device):
-    """As _gfx950_mxfp8_direction_inputs, built in row chunks and without the reference."""
-    if torch.cuda.mem_get_info(device)[0] < 48 << 30:
-        pytest.skip("needs 48 GiB of free GPU memory")
-    gen = torch.Generator(device=device).manual_seed(M + 7 * N + 13 * K)
+@pytest.mark.parametrize("direction", _MXFP8_DIRECTIONS)
+@pytest.mark.parametrize("shape", _MXFP8_DIRECTION_4GIB_SHAPES)
+def test_gfx950_mxfp8_direction_api_4gib_operands(direction, shape, _gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
 
-    def fp8(rows, cols):
-        out = torch.empty(rows, cols, device=device, dtype=torch.float8_e4m3fn)
+    if torch.cuda.mem_get_info(_gfx950_device)[0] < 48 << 30:
+        pytest.skip("needs 48 GiB of free GPU memory")
+    M, N, K = shape
+    assert max(M * K, N * K) > 1 << 32
+    gen = torch.Generator(device=_gfx950_device).manual_seed(M + 7 * N + 13 * K)
+
+    def fp8(rows, cols):  # built in row chunks
+        out = torch.empty(rows, cols, device=_gfx950_device, dtype=torch.float8_e4m3fn)
         for r in range(0, rows, 4096):
             out[r : r + 4096] = torch.randn(
-                min(4096, rows - r), cols, device=device, generator=gen
+                min(4096, rows - r), cols, device=_gfx950_device, generator=gen
             ).to(torch.float8_e4m3fn)
         return out
 
+    k_groups, n_groups = -(-K // 128), -(-N // 128)
     a, b = fp8(M, K), fp8(K, N)
     sa = torch.randint(
-        124, 131, (M, K // 128), device=device, generator=gen, dtype=torch.uint8
+        124, 131, (M, k_groups), device=_gfx950_device, generator=gen, dtype=torch.uint8
     )
     sb = torch.randint(
-        124, 131, (K // 128, N // 128), device=device, generator=gen, dtype=torch.uint8
+        124,
+        131,
+        (k_groups, n_groups),
+        device=_gfx950_device,
+        generator=gen,
+        dtype=torch.uint8,
     )
     xq = a if direction[0] == "N" else a.t().contiguous().t()
     if direction[1] == "N":
         wq, w_scale = b.t(), sb.t()
     else:
         wq, w_scale = b.t().contiguous(), sb.t().contiguous()
-    return a, b, sa, sb, xq, wq, sa.t().contiguous().t(), w_scale
-
-
-@pytest.mark.parametrize("direction", ("NT", "NN", "TT", "TN"))
-@pytest.mark.parametrize("shape", _MXFP8_DIRECTION_4GIB_SHAPES)
-def test_gfx950_mxfp8_direction_api_4gib_operands(direction, shape, _gfx950_device):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-
-    M, N, K = shape
-    a, b, sa, sb, xq, wq, x_scale, w_scale = _gfx950_mxfp8_direction_4gib_inputs(
-        direction, M, N, K, _gfx950_device
-    )
-    assert max(M * K, N * K) > 1 << 32
     Y = torch.full((M, N), float("nan"), device=_gfx950_device, dtype=torch.bfloat16)
-    gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, out=Y)
+    gemm_a8w8_blockscale_opus(xq, wq, sa.t().contiguous().t(), w_scale, out=Y)
     torch.cuda.synchronize(_gfx950_device)
     # Every element against the reference, in row chunks.
-    bf = b.float() * torch.exp2(sb.float() - 127).repeat_interleave(
-        128, dim=0
-    ).repeat_interleave(128, dim=1)
+    bf = (
+        b.float()
+        * torch.exp2(sb.float() - 127)
+        .repeat_interleave(128, dim=0)[:K]
+        .repeat_interleave(128, dim=1)[:, :N]
+    )
     step = max(1, (256 << 20) // max(K, N))
     for r in range(0, M, step):
-        ref = (
-            a[r : r + step].float()
-            * torch.exp2(sa[r : r + step].float() - 127).repeat_interleave(128, dim=1)
-        ) @ bf
+        scale_a = torch.exp2(sa[r : r + step].float() - 127).repeat_interleave(
+            128, dim=1
+        )[:, :K]
+        ref = (a[r : r + step].float() * scale_a) @ bf
         err = (Y[r : r + step].float() - ref).abs().max().item()
         assert (
             err <= 2e-2 * ref.abs().max().item()
         ), f"{direction} {shape}: rows {r}..{r + step} max err {err}"
 
 
-@pytest.mark.parametrize(("direction", "kid"), (("NT", 0), ("TT", 22)))
+@pytest.mark.parametrize(("direction", "kid"), (("NT", 0), ("TT", 17)))
 def test_gfx950_mxfp8_direction_api_rejects_view_past_2gib(
     direction, kid, _gfx950_device
 ):
     from aiter.ops.opus import gemm_a8w8_blockscale_opus
 
-    # What one view of A spans must stay below 2**31 bytes: 256 rows of an A stored
-    # [M, K] (256 * K), 128 rows of one stored [K, M] (128 * M).
-    M, N, K = (256, 256, 1 << 23) if direction[0] == "N" else (1 << 24, 128, 128)
-    xq = torch.zeros(M, K, device=_gfx950_device, dtype=torch.float8_e4m3fn)
-    wq = torch.zeros(N, K, device=_gfx950_device, dtype=torch.float8_e4m3fn)
-    if direction[0] == "T":
-        xq = xq.view(K, M).t()
-    x_scale = torch.full((M, K // 128), 127, device=_gfx950_device, dtype=torch.uint8)
-    w_scale = torch.full(
-        (N // 128, K // 128), 127, device=_gfx950_device, dtype=torch.uint8
-    )
+    def ones(*size):
+        return torch.full(size, 127, device=_gfx950_device, dtype=torch.uint8)
+
+    # What one view of A spans must stay below 2**31 bytes: 128 rows of an A stored
+    # [M, K] (128 * pitch), 128 K rows of one stored [K, M]. Here the pitch is 2**24,
+    # of a two-row view of a wider buffer, so the tensors stay small; the pick and the
+    # launcher both go by the pitch, not by K or M.
+    pitch = 1 << 24
+    backing = torch.zeros(2, pitch, device=_gfx950_device, dtype=torch.float8_e4m3fn)
+    wq = torch.zeros(128, 128, device=_gfx950_device, dtype=torch.float8_e4m3fn)
+    if direction[0] == "N":
+        xq, wq = backing[:, :128], wq  # [M = 2, K = 128], rows 2**24 apart
+        scales = (ones(2, 1), ones(1, 1))
+    else:
+        xq, wq = backing[:, :128].t(), wq[:, :2]  # [M = 128, K = 2], K rows 2**24 apart
+        scales = (ones(128, 1), ones(1, 1))
     with pytest.raises(ValueError, match=f"no {direction} MXFP8 kernel supports"):
-        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale)
+        gemm_a8w8_blockscale_opus(xq, wq, *scales)
     with pytest.raises(RuntimeError, match="CO tensor extent exceeds pipeline limits"):
-        gemm_a8w8_blockscale_opus(xq, wq, x_scale, w_scale, kernelId=kid)
+        gemm_a8w8_blockscale_opus(xq, wq, *scales, kernelId=kid)
+
+
+def test_gfx950_mxfp8_shipped_co_images_match_build_info():
+    # The .co images in the tree are the ones build_info.json records (rebuild both with
+    # the command in gen_co/README.md; the build is reproducible bit for bit), one per
+    # declared kid, without register spills or scratch.
+    image_dir = Path(GFX950_MXFP8_CO_KERNELS_JSON).parent / "gfx950" / "a8w8_blockscale"
+    build_info = json.loads((image_dir / "build_info.json").read_text())
+    declared = {
+        kid: entry["symbol"] for kid, entry in gfx950_mxfp8_co_kernels_declared.items()
+    }
+    assert len(declared) == 32
+    assert {
+        entry["kid"]: entry["symbol"] for entry in build_info["kernels"]
+    } == declared
+    for entry in build_info["kernels"]:
+        assert entry["status"] == "ready" and entry["undefined_symbols"] == []
+        assert entry["kernarg_segment_size"] == 96
+        assert entry["vgpr_spill_count"] == entry["sgpr_spill_count"] == 0
+        assert entry["private_segment_fixed_size"] == 0
+        flags = gfx950_mxfp8_co_kernels_declared[entry["kid"]]["device_flags"]
+        assert entry["device_flags"][: len(flags)] == flags
+        assert (
+            entry["co_sha256"]
+            == hashlib.sha256((image_dir / entry["image"]).read_bytes()).hexdigest()
+        ), entry["image"]
+    assert sorted(path.name for path in image_dir.glob("*.co")) == sorted(
+        entry["image"] for entry in build_info["kernels"]
+    )
 
 
 @pytest.fixture
