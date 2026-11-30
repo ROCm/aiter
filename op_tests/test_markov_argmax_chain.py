@@ -11,14 +11,17 @@ apart than that. Also covered: K changing between launches on one workspace
 ids / logits / output rows, a smaller grid, NaN and -inf steps, the
 supported() boundaries, the launcher's argument checks, and a launch whose
 workgroups cannot all be resident (a CU-masked stream) setting the error word.
+Last, the op is timed against the same chain as K unfused torch steps.
 """
 
 import argparse
 import ctypes
 import sys
 
+import pandas as pd
 import torch
 
+from aiter import logger
 from aiter.jit.utils.hip_runtime import load_hip_runtime
 from aiter.ops.markov_argmax_chain import (
     MARKOV_ARGMAX_CHAIN_MAX_STEPS,
@@ -26,6 +29,7 @@ from aiter.ops.markov_argmax_chain import (
     markov_argmax_chain_supported,
     markov_argmax_chain_workspace,
 )
+from aiter.test_common import benchmark, run_perftest
 
 DEV = "cuda"
 TAG_PERIOD = 1 << 14  # launch tags the slots tell apart
@@ -243,6 +247,25 @@ def test_wait_gives_up(cus):
     print("a wait that gives up sets the error word: passed")
 
 
+def run_torch_chain(base, ids, w1, w2):
+    """The chain as K unfused torch steps, each reading all of W2: the
+    baseline the op is timed against (check_chain is the reference)."""
+    for k in range(base.shape[0]):
+        row = w1.index_select(0, ids[k : k + 1])  # W1[x_k], no host sync
+        ids[k + 1 : k + 2] = torch.argmax(base[k].float() + row @ w2.T, dim=-1)
+    return ids
+
+
+@benchmark()
+def test_perf(V, R, K):
+    assert markov_argmax_chain_supported(V, R, K), (V, R, K)
+    base, ids, w1, w2 = make_inputs(V, R, K, 500)
+    ws = markov_argmax_chain_workspace(K)
+    _, us = run_perftest(markov_argmax_chain, base, ids, w1, w2, ws)
+    _, torch_us = run_perftest(run_torch_chain, base, ids.clone(), w1, w2)
+    return {"markov_argmax_chain us": us, "torch K steps us": torch_us}
+
+
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
     if (
@@ -260,6 +283,11 @@ def main():
     test_steps_change_between_launches()
     test_wait_gives_up(cus)
     print("markov_argmax_chain: all passed")
+    # One request of a 200K vocabulary at rank 256 (the PR's shape), and rank 128.
+    perf = [test_perf(V, R, 7) for V, R in ((200064, 256), (152064, 128))]
+    logger.info(
+        "markov_argmax_chain timing:\n%s", pd.DataFrame(perf).to_markdown(index=False)
+    )
     return 0
 
 
