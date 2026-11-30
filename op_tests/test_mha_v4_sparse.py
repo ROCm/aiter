@@ -80,6 +80,7 @@ from aiter.ops.triton.attention.utils import (
     block_attn_mask_to_ragged_lut,
     sol_prepare,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
@@ -3754,6 +3755,264 @@ def test_mha_v4_sol_sorted_dispatch_needs_a_row_that_declares_it():
         mha_v4_packed(
             q, q, q, q, q, q, bf16, bf16, bf16, none, none, none, sorted_dispatch=True
         )
+
+
+@parametrize(
+    ("arch", "refused"), [("gfx942", False), ("gfx950", False), ("gfx90a", True)]
+)
+def test_mha_v4_packed_sol_tilt_is_refused_where_the_rows_ignore_it(arch, refused):
+    """An arch without tilt-capable Sol rows has to fail loudly, not return the untilted
+    result; where every Sol row has the tilt, the call reaches its next argument check.
+    """
+    dummy = torch.empty(0)
+    bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
+    tilt = (2, 4096, torch.zeros(1, dtype=torch.int32))
+    error, match = (
+        (NotImplementedError, f"sol_tilt is not implemented on {arch}")
+        if refused
+        else (ValueError, "needs the pooled triple")
+    )
+    with (
+        mock.patch.object(arch_info, "get_arch", return_value=arch),
+        expect_raises(error, match=match),
+    ):
+        mha_v4_packed(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            bf16,
+            bf16,
+            bf16,
+            none,
+            none,
+            none,
+            sol_tilt=tilt,
+        )
+
+
+def _sol_tilt_correlated_operands(sequence, heads, seed):
+    """BSHD BF16 self-attention operands with the in-block covariance the tilt models.
+    Queries target loose 128-token key clusters, so pooled blocks keep mass, and V is
+    partly linear in K.
+    """
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    dim, cluster = 128, 128
+    centers = torch.randn(sequence // cluster, dim, generator=g, device="cuda") * 0.5
+
+    def spread(rows):
+        return rows + torch.randn(sequence, dim, generator=g, device="cuda")
+
+    k = spread(centers.repeat_interleave(cluster, 0))
+    targets = torch.arange(sequence // (2 * cluster), device="cuda") % len(centers)
+    q = spread(centers[targets].repeat_interleave(2 * cluster, 0))
+    mix = torch.randn(dim, dim, generator=g, device="cuda") / dim**0.5
+    v = 0.5 * torch.randn(sequence, dim, generator=g, device="cuda") + k @ mix
+    return tuple(
+        x.bfloat16()[None, :, None].expand(1, sequence, heads, dim).contiguous()
+        for x in (q, k, v)
+    )
+
+
+_GFX942_TILT_PARAMS = [
+    param(name, tile, id=f"{name}-{tile[0]}x{tile[1]}")
+    for name in ("bf16", "fp8", "bf16fp8", "i8fp8")
+    for tile in ((256, 64), (64, 64))
+]
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 Sol rows")
+@parametrize(("name", "block_tile"), _GFX942_TILT_PARAMS)
+def test_mha_v4_sol_tilt_adds_the_decoded_low_rank_update_on_gfx942(name, block_tile):
+    """Each gfx942 Sol row adds P * sigma * (q . A_i) * B_i per pooled block, to within
+    rounding, with rank 0 the untilted launch and each rank closer to dense attention.
+    """
+    from aiter.ops.triton.attention.sol_tilt import (
+        sol_jensen_cap,
+        sol_q_abs_max,
+        sol_tilt_planes,
+        sol_tilt_scaled_params,
+        sol_tilt_valu_params,
+    )
+    from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
+    from aiter.test_mha_common import block_attn_mask_to_token_mask
+
+    recipe = next(r for r in _SOL_ATTN_RECIPES if r.id == name)
+    q_tile, kv_tile = block_tile
+    heads, sequence = 2, 64 * kv_tile
+    q_src, k_src, v_src = _sol_tilt_correlated_operands(sequence, heads, seed=1234)
+    q, k, v = recipe.quantize(q_src, k_src, v_src)
+    plan = recipe.prepare(
+        q, k, v, beta=0.5, heads=heads, block_tile=block_tile, k_variance=True
+    )
+    mask = plan["block_attn_mask"]
+    scale = _SOL_ATTN_SOFTMAX_SCALE
+    bf16_qk = recipe.qk_format == AttentionFormat.BF16
+    qd = None if bf16_qk else q.descale.reshape(1).float()
+    kd = None if bf16_qk else k.descale.reshape(1).float()
+    q_abs_max = sol_q_abs_max(q.quantized, q_tile)
+    var, _, gain = sol_jensen_cap(
+        q.quantized,
+        qd,
+        kd,
+        plan["mean_k_var"],
+        scale,
+        kv_tile,
+        block_attn_mask=mask,
+        q_tile=q_tile,
+        q_abs_max=q_abs_max,
+    )
+
+    def launch(mean_k, mean_v, tilt):
+        return mha_v4_packed(
+            q.quantized,
+            k.quantized,
+            v.quantized,
+            q.descale,
+            k.descale,
+            v.descale,
+            recipe.qk_format,
+            recipe.qk_format,
+            recipe.v_format,
+            recipe.qk_scale_mode,
+            recipe.qk_scale_mode,
+            recipe.v_scale_mode,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            mean_k=mean_k,
+            mean_v=mean_v,
+            block_bitmap=plan["block_bitmap"],
+            block_tile=block_tile,
+            mean_k_var=var,
+            v_pack=recipe.v_pack,
+            sol_tilt=tilt,
+        )
+
+    def planes_for(rank):
+        common = (
+            k.quantized,
+            v.quantized,
+            q_abs_max,
+            plan["mean_k"],
+            plan["mean_v"],
+            scale,
+            rank,
+            kv_tile,
+        )
+        if bf16_qk:
+            bf16_v = recipe.v_format == AttentionFormat.BF16
+            planes = sol_tilt_planes(
+                *common,
+                k_format="bf16",
+                v_format="bf16" if bf16_v else "e4m3",
+                v_descale=1.0 if bf16_v else v.descale,
+                block_gain=gain.sqrt(),
+            )
+            return planes, sol_tilt_scaled_params(planes, planes.v_plane_stride)
+        planes = sol_tilt_planes(
+            *common,
+            k_format="int8" if recipe.qk_format == AttentionFormat.INT8 else "e4m3",
+            v_format="e4m3",
+            q_descale=q.descale,
+            k_descale=k.descale,
+            v_descale=v.descale,
+            block_gain=gain.sqrt(),
+        )
+        assert planes.k_plane_stride == planes.v_plane_stride
+        return planes, sol_tilt_valu_params(planes, q.descale, k.descale)
+
+    # The reference: the joint softmax with the Jensen term, plus each decoded update.
+    q_ref, k_ref, v_ref = (t.float() for t in recipe.reference_operands(q, k, v))
+    mean_k_ref = recipe.dequantize_pooled(plan, "mean_k", k).float()
+    mean_v_ref = recipe.dequantize_pooled(plan, "mean_v", v).float()
+    var_ref = var.float()
+    if not bf16_qk:
+        var_ref = var_ref * SOL_ATTN_FP8_VAR_DIVISOR * kd.item() ** 2
+    exact = torch.einsum("bthd,bshd->bhts", q_ref * scale, k_ref)
+    allowed = block_attn_mask_to_token_mask(
+        mask, sequence, sequence, q_tile, kv_tile, q_ref.device
+    )
+    pooled = (
+        torch.einsum("bthd,bjhd->bhtj", q_ref * scale, mean_k_ref)
+        + math.log(kv_tile)
+        + 0.5 * scale**2 * torch.einsum("bthd,bjhd->bhtj", q_ref**2, var_ref)
+    )
+    rows = torch.arange(sequence, device=q_ref.device) // q_tile
+    weights = torch.softmax(
+        torch.cat(
+            [
+                exact.masked_fill(~allowed, float("-inf")),
+                pooled.masked_fill(mask[:, :, rows, :], float("-inf")),
+            ],
+            dim=-1,
+        ),
+        dim=-1,
+    )
+    pooled_weights = weights[..., sequence:]
+    untilted_ref = torch.einsum(
+        "bhts,bshd->bthd", weights, torch.cat([v_ref, mean_v_ref], dim=1)
+    )
+    q_decoded = q.quantized.float() * (1.0 if bf16_qk else q.descale.float().item())
+    k_unit = 1.0 if bf16_qk else k.descale.float().item()
+    v_unit = (
+        1.0 if recipe.v_format == AttentionFormat.BF16 else v.descale.float().item()
+    )
+
+    def tilt_ref(planes):
+        def plane(view, stride, i):
+            return view.as_strided(
+                view.shape,
+                view.stride(),
+                view.storage_offset() + i * stride // view.element_size(),
+            )
+
+        update = 0.0
+        for i in range(1, planes.rank + 1):
+            a = plane(planes.mean_k, planes.k_plane_stride, i).float() * k_unit
+            b = plane(planes.mean_v, planes.v_plane_stride, i).float() * v_unit
+            score = planes.units[2] * torch.einsum("bthk,bjhk->bhtj", q_decoded, a)
+            update = update + torch.einsum(
+                "bhtj,bjhv->bthv", pooled_weights * score, planes.units[3] * b
+            )
+        return update
+
+    qf, kf, vf = (t.float() for t in (q_src, k_src, v_src))
+    dense = torch.einsum(
+        "bhts,bshd->bthd",
+        torch.softmax(torch.einsum("bthd,bshd->bhts", qf * scale, kf), dim=-1),
+        vf,
+    )
+
+    def rel(x, y):
+        return ((x.float() - y.float()).norm() / y.float().norm()).item()
+
+    untilted = launch(plan["mean_k"], plan["mean_v"], None)
+    planes, params = planes_for(1)
+    zero = launch(planes.mean_k, planes.mean_v, (0, planes.k_plane_stride, params))
+    torch.cuda.synchronize()
+    assert torch.equal(untilted, zero)
+    to_dense = rel(untilted, dense)
+    for rank in (1, 2, 4):
+        planes, params = planes_for(rank)
+        out = launch(
+            planes.mean_k, planes.mean_v, (rank, planes.k_plane_stride, params)
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        term = tilt_ref(planes)
+        assert term.norm() > 0.005 * untilted_ref.norm(), "no tilt to measure"
+        rounded = (untilted_ref + term).to(out.dtype).float() - untilted_ref.to(
+            out.dtype
+        ).float()
+        # The kernel's update lands where rounding the reference's alone would put it.
+        assert rel(out.float() - untilted.float(), term) < 1.5 * rel(
+            rounded, term
+        ), rank
+        assert rel(out, dense) < to_dense, (rank, rel(out, dense), to_dense)
+        to_dense = rel(out, dense)
 
 
 @skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")
