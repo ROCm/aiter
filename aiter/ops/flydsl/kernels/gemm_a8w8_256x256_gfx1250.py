@@ -36,20 +36,21 @@ from .tensor_shim import (
 )
 
 
-def _sa_panel_stages(num_buffers, kpair, persistent_n_tiles, k_tiles_class):
+def _sa_panel_stages(num_buffers, kpair, persistent_n_tiles, k_tiles_class, tile_m):
     """Super K-steps per A-scale TDM load (the 1x32 scale panel).
 
-    Four slots with tile_n 256 hold one K-tile a slot (SUPER_K 128), where a
-    one-step panel is a 4-byte row per load: those take 4-step panels, 8-step
+    Four slots with tile_n 192 or 256 hold one K-tile a slot (SUPER_K 128), where
+    a one-step panel is a 4-byte row per load: those take 4-step panels, 8-step
     ones from k_tiles_class 1 (8 measured 4% slower than 4 at 16 K-tiles). At
     SUPER_K 256 only long K loops (k_tiles_class 2) take 4-step panels; shorter
     ones measured 2-3% slower. Persistent tiles keep 1, which their C
-    relocation needs.
+    relocation needs. Three 192-row slots take 2-step panels: 4-step ones
+    overflow LDS.
     """
     if num_buffers == 2:
         return 8
     if num_buffers == 3:
-        return 4
+        return 2 if tile_m == 192 else 4
     if persistent_n_tiles > 1:
         return 1
     if kpair == 1:
@@ -150,6 +151,9 @@ def launch_gemm_a8w8_256x256(
         (128, 256, 128, 2, 2, 3),
         (256, 128, 128, 2, 2, 2),
         (256, 384, 128, 2, 2, 3),
+        (128, 192, 128, 2, 2, 3),
+        (256, 192, 128, 2, 2, 4),
+        (192, 192, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
     # ragged_n: N need not be a multiple of tile_n. The last N tile's B and B-scale
@@ -245,7 +249,7 @@ def launch_gemm_a8w8_256x256(
     block = num_waves * WAVE
     # tile_n 384: each wave holds a 128x192 fp32 tile (768 VGPRs); one K-tile a slot.
     wide = tile_n == 384
-    KPAIR = 1 if (num_buffers == 4 and tile_n == 256) or wide else 2
+    KPAIR = 1 if (num_buffers == 4 and tile_n in (192, 256)) or wide else 2
     assert not wide or (
         tile_m == 256
         and block_size == 32
@@ -264,7 +268,7 @@ def launch_gemm_a8w8_256x256(
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     SA_PANEL_STAGES = (
-        _sa_panel_stages(num_buffers, KPAIR, persistent_n_tiles, k_tiles_class)
+        _sa_panel_stages(num_buffers, KPAIR, persistent_n_tiles, k_tiles_class, tile_m)
         if mx32 and not a_scale_preshuffled
         else 1
     )
