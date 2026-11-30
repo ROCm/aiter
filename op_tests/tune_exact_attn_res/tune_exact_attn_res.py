@@ -54,7 +54,7 @@ PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")  # data_mem: 0 finegrained (default) / 1 uncached data heap
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -87,7 +87,7 @@ def src_id():
 def cfg_key(cfg):
     if cfg.get("arm") == PROD:
         return PROD
-    if cfg.get("arm") in ("ca_only", "ares_only"):
+    if cfg.get("arm") in ("ca_only", "ares_only", "copy_only"):
         return cfg["arm"]
     tag = ",".join(f"{k}={int(cfg[k])}" for k in KNOBS + ("diag",) if k in cfg and (k in ("nwg", "nwaves") or int(cfg[k])))
     if cfg.get("arm") == "fly_ar2s":
@@ -196,6 +196,10 @@ class Worker:
                 P["ar"] = self.ca.custom_all_reduce(P["inp"]).clone()
             attn_res_hip(P["prefix_in"], P["bank"], P["cw"], P["owb"], P["out"], nvb, SEPS, OEPS,
                          addend=P["ar"], prefix_out=P["pout"])
+            return
+        if arm == "copy_only":  # diagnostics: the fused path's eager copy-in of the input alone
+            dm = int(cfg.get("data_mem", 1))
+            self.fzs.get(dm, self.fz).inbuf[:P["inp"].numel()].copy_(P["inp"].view(-1))
             return
         if arm == "fly_ar2s":  # diagnostics: the FlyDSL exact 2-stage all-reduce alone (full output)
             self.fz.all_reduce(P["inp"], P["out"], int(cfg["nwg"]), int(cfg["nwaves"]))
@@ -727,6 +731,8 @@ def build_space(name, M):
             Param.ordinal("ag", (0, 32, 48, 64, 96, 128)),
             Param.categorical("ag_sync", (0, 1)),
             Param.ordinal("ag_rows", (0, 2)),
+            Param.categorical("pf_s", (0, 2)),
+            Param.ordinal("cpin", (0, 4, 8, 16)),
             Param.boolean("two_pass"),
             Param.categorical("sched", (0, 5)),
             Param.ordinal("wpe", (0, 2)),
@@ -739,6 +745,10 @@ def build_space(name, M):
             if int(c["ag"]) and int(c["ag"]) >= int(c["nwg"]) // 2:
                 return False
             if not int(c["ag"]) and (int(c["ag_sync"]) or int(c["ag_rows"])):
+                return False
+            if int(c["ag"]) and int(c["pf_s"]):
+                return False
+            if int(c["cpin"]) and not int(c["rs_wgs"]):
                 return False
             return resident_ok(c)
 
@@ -768,7 +778,7 @@ def parse_val(v):
 
 
 def parse_cfg(s, M):
-    if s in (PROD, "ca_only", "ares_only"):
+    if s in (PROD, "ca_only", "ares_only", "copy_only"):
         return {"arm": s}
     cfg = dict(default_cfg(M))
     if s.startswith("fly_ar2s,"):

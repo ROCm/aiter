@@ -31,6 +31,8 @@ pre = torch.zeros(M, H, dtype=torch.bfloat16, device=dev)
 bank = torch.zeros(M, 9, H, dtype=torch.bfloat16, device=dev)[:, :nvb]
 cw = torch.zeros(H, dtype=torch.float32, device=dev)
 args = (tab, tab, tab, pre, bank, cw, cw, pre, pre, bank.stride(0), bank.stride(1), current_stream_arg(dev))
+if "x_ptr" in open(os.path.join(src, "fused_ar_attnres_flydsl.py")).read():
+    args = args[:-1] + (pre, args[-1])
 if "knobs" in F.build.__code__.co_varnames:
     fn = F.build(M, H, nvb, nwg, nwaves, 0, 1e-6, 1e-6, world, {k: int(v) for k, v in kn.items()}, 0, 0)
 else:

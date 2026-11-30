@@ -35,7 +35,9 @@ ROWF_OFF, ROWF_SLOTS, ROWF_ROWS = GBAR_OFF + 64, 16, 4096
 DONE_OFF = ROWF_OFF + ROWF_SLOTS * WORLD * ROWF_ROWS
 # per-logical-row "gathered" flags of the fused kernel's ag mode: [slot][row], set by a local copier workgroup
 AGF_OFF, AGF_SLOTS, AGF_ROWS = DONE_OFF + 64, 16, 16384
-FLAG_WORDS = AGF_OFF + AGF_SLOTS * AGF_ROWS
+# per-(reduce-scatter workgroup, part, source rank) copy-in ready flags of the fused kernel's cpin mode
+CPF_OFF, CPF_WGS, CPF_Q = AGF_OFF + AGF_SLOTS * AGF_ROWS, 512, 16
+FLAG_WORDS = CPF_OFF + CPF_WGS * CPF_Q * WORLD
 
 
 def _ld16(base_i64, pack):
