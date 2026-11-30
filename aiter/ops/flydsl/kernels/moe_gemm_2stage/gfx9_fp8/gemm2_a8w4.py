@@ -117,6 +117,10 @@ def compile_a8w4_gemm2(
     LAS = TP is not None and TP.LAS
     PG = TP is not None and TP.PG
     assert not (EARLY and PG), TP
+    # DownTP.RTA / XS: the route rows rounded to nearest, ties away / without the row scales (the reduce
+    # workgroups apply them).
+    RTA = TP is not None and TP.RTA
+    XS = TP is not None and TP.XS
     # The TP arguments: kernel arguments with TP, else compile-time None (not in the kernel's signature).
     TPPtr = fx.Pointer if TP is not None else fx.Constexpr[int]
     TPInt = fx.Int32 if TP is not None else fx.Constexpr[int]
@@ -143,6 +147,18 @@ def compile_a8w4_gemm2(
         words = [
             a8w4._perm(
                 _rne_bits(values[2 * i + 1]), _rne_bits(values[2 * i]), 0x07060302
+            )
+            for i in range_constexpr(values.numel // 2)
+        ]
+        return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
+
+    def _pack_bf16_rta(values):
+        # Finite f32 -> BF16 round to nearest, ties away from zero (DownTP.RTA): one add per value.
+        words = [
+            a8w4._perm(
+                values[2 * i + 1].bitcast(fx.Uint32) + fx.Uint32(0x8000),
+                values[2 * i].bitcast(fx.Uint32) + fx.Uint32(0x8000),
+                0x07060302,
             )
             for i in range_constexpr(values.numel // 2)
         ]
@@ -486,21 +502,25 @@ def compile_a8w4_gemm2(
                         frag_pt.store(frag_pt.load() * frag_sw.load())
                     return frag_row_scale
 
+                frag_row_scale = None
                 if const_expr(PG):
                     # The row scales and the first two weight blocks load before the activation fragments are
                     # read from LDS (inside the branch: nothing live across it but the second gather pass).
                     pg_w = weight_state(ops, mm)
-                    frag_row_scale = load_row_scales()
+                    if const_expr(not XS):
+                        frag_row_scale = load_row_scales()
                     pg_w[3](0, 0)
                     pg_w[3](1, 1)
                     frag_act = load_act()
                 elif const_expr(EARLY):
                     # The row scales' loads go out before the activation fragments are read from LDS.
-                    frag_row_scale = load_row_scales()
+                    if const_expr(not XS):
+                        frag_row_scale = load_row_scales()
                     frag_act = load_act()
                 else:
                     frag_act = load_act()
-                    frag_row_scale = load_row_scales()
+                    if const_expr(not XS):
+                        frag_row_scale = load_row_scales()
                 if const_expr(TP is not None and TP.TRACE == 2):
                     TP.trace(p_ctr, task_pad, 16)
 
@@ -542,9 +562,13 @@ def compile_a8w4_gemm2(
                 thrv_ldsCt = ops.get_partition_D(tcopy, ldsCt)
 
                 def postprocess_store2lds(fragC, ldsc_idx):
-                    for fc, fsw in fxh.all_elements(fragC, frag_row_scale):
-                        fc.store(fc.load() * fsw.load())
-                    fragC_bf16.store(_pack_bf16_rne(fragC.load()))
+                    if const_expr(not XS):
+                        for fc, fsw in fxh.all_elements(fragC, frag_row_scale):
+                            fc.store(fc.load() * fsw.load())
+                    if const_expr(RTA):
+                        fragC_bf16.store(_pack_bf16_rta(fragC.load()))
+                    else:
+                        fragC_bf16.store(_pack_bf16_rne(fragC.load()))
                     fx.copy(
                         copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, ldsc_idx]
                     )
@@ -658,6 +682,15 @@ def compile_a8w4_gemm2(
                     limit=limit,
                     task_pad=task_pad,
                     **(_chunk_tokens(p_num_valid_ids) if CHUNKED else {}),
+                    **(
+                        {
+                            "p_a_scale": p_a_scale,
+                            "p_weights": p_sorted_weights,
+                            "topk": TOPK,
+                        }
+                        if XS
+                        else {}
+                    ),
                 ),
             )
 

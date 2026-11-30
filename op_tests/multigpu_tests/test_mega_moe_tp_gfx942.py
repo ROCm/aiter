@@ -2596,6 +2596,143 @@ def test_column_width_checks():
         )
 
 
+# --- 2.18 the prefill Down_tp's route-row arithmetic (DownTP.RTA / XS) ----------------------------------------------
+# Why: RTA (route rows rounded to BF16 to nearest, ties away) and XS (the reduce workgroups apply the route rows' row
+# scales) change no kernel name, and the basic tests and the benchmark run the prefill Down_tp with STREAM_SPEC's
+# fields only, against the FP32 reference's tolerance: they would pass with both off, ignored by the kernel, or with
+# STREAM_SPEC_DP's XS (ag_rs only) taken by an ar layer. Per shape one prefill batch, twice with the tables' fields
+# and twice with RTA / XS off (_route_rows_off), on the same inputs: the fields the Down is compiled with
+# (ROUTE_ROWS: RTA and XS for Qwen, RTA alone for DeepSeek-V4.1 TP4, where XS costs one wave per SIMD; none off),
+# other bits than off, both against the FP32 reference and bitwise the same on every rank and twice, the precision
+# of the fields within ROUTE_ROWS_SLACK of off's, no error bits. D.16: the ag_rs mode.
+ROUTE_ROWS = {
+    "tp2": (2048, (1, 1)),
+    "tp4": (4096, (1, 1)),
+    "ds_layer_tp4": (2048, (1, 0)),
+}
+# calc_diff at most this factor of off's; err_ratio at most off's plus this (0.39 percentage points)
+ROUTE_ROWS_SLACK = (1.05, 2.0**-8)
+
+
+def _route_rows_off():
+    """A context with RTA and XS dropped from STREAM_SPEC's fields and STREAM_SPEC_DP empty."""
+    import contextlib
+
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    saved = mod.STREAM_SPEC, mod.STREAM_SPEC_DP
+
+    def plain(entry):
+        if entry and isinstance(entry[0], tuple):  # pairs (largest batch, entry)
+            return tuple((up_to, plain(e)) for up_to, e in entry)
+        if entry and isinstance(entry[-1], dict):
+            fields = {k: v for k, v in entry[-1].items() if k not in ("RTA", "XS")}
+            return (*entry[:-1], fields)
+        return entry
+
+    @contextlib.contextmanager
+    def ctx():
+        try:
+            mod.STREAM_SPEC = {k: plain(v) for k, v in saved[0].items()}
+            mod.STREAM_SPEC_DP = {}
+            yield
+        finally:
+            mod.STREAM_SPEC, mod.STREAM_SPEC_DP = saved
+
+    return ctx()
+
+
+def _route_row_runs(layer, args, ref):
+    """Two calls of ``layer`` on ``args`` with the tables' fields ("on") and two with _route_rows_off ("off"): per
+    variant a row (the (RTA, XS) of every prefill Down_tp compiled, the path, the check against ``ref``, the same bits
+    twice, other bits than the other variant) and its first output.
+    """
+    import contextlib
+
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
+
+    real, specs, outs, rows = down_tp.compile_down_tp, [], {}, []
+
+    def probe(**kw):
+        specs.append(kw["tp"])
+        return real(**kw)
+
+    for variant in ("on", "off"):
+        specs.clear()
+        layer._seen.clear()  # a first call's wait bound: either variant may compile
+        down_tp.compile_down_tp = probe
+        try:
+            with _route_rows_off() if variant == "off" else contextlib.nullcontext():
+                y = layer.forward(*args).clone()
+                again = layer.forward(*args)
+        finally:
+            down_tp.compile_down_tp = real
+        outs[variant] = y
+        rows.append(
+            dict(
+                variant=variant,
+                fields=sorted({(s.RTA, s.XS) for s in specs}),
+                calls=len(specs),
+                path=">".join(layer.last_path),
+                repeatable=torch.equal(y, again),
+                **check(y, ref),
+            )
+        )
+    for r in rows:
+        r["differs"] = not torch.equal(outs["on"], outs["off"])
+        r["bits"] = layer.poll_errors()
+    return rows, outs
+
+
+def _assert_route_rows(rows, want, kernel):
+    """_route_row_runs' rows: every call compiles its prefill Down_tp (``kernel``) with ``want`` (RTA, XS) on and with
+    neither off; the same bits twice, other bits on than off, on's precision within ROUTE_ROWS_SLACK of off's, no
+    error bits."""
+    by = {(r["rank"], r.get("case"), r["variant"]): r for r in rows}
+    bad = []
+    for (rank, case, variant), r in by.items():
+        off = by[rank, case, "off"]
+        if not (
+            r["fields"] == [want if variant == "on" else (0, 0)]
+            and r["calls"] >= 2  # one Down_tp compile (cached) per call at least
+            and any(re.fullmatch(kernel, k) for k in r["path"].split(">"))
+            and r["repeatable"]
+            and r["differs"]
+            and r["bits"] == 0
+            and r["calc_diff"] <= off["calc_diff"] * ROUTE_ROWS_SLACK[0]
+            and r["err_ratio"] <= off["err_ratio"] + ROUTE_ROWS_SLACK[1]
+        ):
+            bad.append(r)
+    assert not bad, "route-row arithmetic off the tables:\n" + "\n".join(map(str, bad))
+
+
+def _job_route_rows(state, shape):
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    inputs = state.inputs(shape, ROUTE_ROWS[shape][0], 1)
+    ref = _group_reference(state, shape, raw, shared, inputs)
+    group = state.tp[SHAPES[shape]["world"]][0]
+    rows, outs = _route_row_runs(layer, inputs, ref)
+    same = all(_identical(t, group) for t in inputs)
+    return [
+        dict(
+            r,
+            M=ROUTE_ROWS[shape][0],
+            identical=_identical(outs[r["variant"]], group),
+            inputs_identical=same,
+        )
+        for r in rows
+    ]
+
+
+@pytest.mark.parametrize("shape", list(ROUTE_ROWS))
+def test_route_row_arithmetic(pool, shape):
+    rows = _member_rows(pool.run("route_rows", shape=shape), shape)
+    _assert_verified(rows)
+    _assert_route_rows(rows, ROUTE_ROWS[shape][1], r"a8w4_down_prefill_bm\d+_tp")
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -3663,6 +3800,58 @@ def test_dp_tp_options(pool):
     _assert_options(cases, DP_OPTION_TOKENS, edges, None, None)
     end = [r for r in rows if r["kind"] == "end"]
     assert len(end) == POOL_WORLD and all(r["bits"] == 0 for r in end), end
+
+
+# --- D.16 the prefill Down_tp's route-row arithmetic in the ag_rs mode ------------------------------------------------
+# Why: as 2.18 for the ag_rs mode, where STREAM_SPEC_DP adds XS to DeepSeek-V4.1 TP4's RTA and the tokens' home ranks
+# own the sums (OWN_HOME): the basic tests and the benchmark run ds_dp4 with the tables' fields only, and no other
+# test runs a Qwen layer in the ag_rs mode. M_r 1024 (the prefill Down_tp) of ds_dp4 and of the tp4 layer in the
+# ag_rs mode (its weights, a layer of its own), twice with the tables' fields and twice with RTA / XS off, on the
+# same inputs: RTA and XS on (both shapes), none off, other bits than off, both against this rank's rows of the FP32
+# reference and the same bits twice, the precision within ROUTE_ROWS_SLACK of off's, no error bits.
+DP_ROUTE_ROWS = {DP_SHAPE: (1024, (1, 1)), "tp4": (1024, (1, 1))}
+
+
+def _job_dp_route_rows(state):
+    from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
+
+    rows = []
+    for shape, (m, _) in DP_ROUTE_ROWS.items():
+        world = SHAPES[shape]["world"]
+        mine = slice(state.rank * m, (state.rank + 1) * m)
+        own = None
+        if SHAPES[shape].get("mode") == "ag_rs":
+            layer, raw, shared = state.get(shape)
+        else:  # a layer of the shape in the ag_rs mode
+            raw, shared = state.weights(shape)
+            group, cpu = state.tp[world]
+            own = layer = MegaMoeTPGfx942(
+                make_config(shape, state.rank, comm_mode="ag_rs", max_local_tokens=m),
+                **to_megamoe_layout(raw),
+                **shared_kwargs(shared),
+                group=group,
+                device=state.device,
+                cpu_group=cpu,
+            )
+        try:
+            full = state.inputs(shape, world * m, 1)
+            ref = _group_reference(state, shape, raw, shared, full)[mine]
+            same = all(_identical(t, state.tp[world][0]) for t in full)
+            runs, _ = _route_row_runs(layer, tuple(t[mine] for t in full), ref)
+            rows += [dict(r, case=shape, M=m, inputs_identical=same) for r in runs]
+        finally:
+            if own is not None:
+                own.close()
+    return rows
+
+
+def test_dp_route_row_arithmetic(pool):
+    rows = _rank_rows(pool.run("dp_route_rows", timeout=1800))
+    _assert_dp_verified(rows)
+    assert {r["case"] for r in rows} == set(DP_ROUTE_ROWS), rows
+    for shape, (_, want) in DP_ROUTE_ROWS.items():
+        case = [r for r in rows if r["case"] == shape]
+        _assert_route_rows(case, want, r"a8w4_down_prefill_bm\d+_tp_rs")
 
 
 # =====================================================================================================================

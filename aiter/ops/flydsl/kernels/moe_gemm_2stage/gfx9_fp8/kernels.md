@@ -175,7 +175,7 @@ def a8w4_gateup_prefill(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_exper
 | lane | g = l/16、i = l%16 | gate（i<8）或 up 块的相邻两行 2(i%8)、+1 在每个 128-K 步里的第 g 个 32-K 组；token i 的累加 |
 | K 步 | 128-K 步（两个 64-K 半块） | 每个半块每 wave 4·TILE_M/16 条 MFMA 16x16x32 |
 
-**XCD 分块**（`XCD_CHUNK` = C > 0，[Gate/Up](gemm1_a8w4.py#L653)、[Down](gemm2_a8w4.py#L191)）：MI308X 把一次 launch 的 WG L 发到 XCD L % 4
+**XCD 分块**（`XCD_CHUNK` = C > 0，[Gate/Up](gemm1_a8w4.py#L653)、[Down](gemm2_a8w4.py#L207)）：MI308X 把一次 launch 的 WG L 发到 XCD L % 4
 （`common_a8w4.XCDS`）；连续 C 个排序块的全部 WG 落在同一 XCD，同块各 N tile 共用激活行、同 expert 的相邻块共用权重。
 host 在 H ≥ 5120 且路由 ≥ 16384 时开（Gate/Up C = 1、Down C = 4）；只改哪个 WG 算哪块，结果逐位不变。
 默认块优先（同一 XCD 上相继的 WG 先取完一块的各 N tile）；Gate/Up 开 [`XCD_TILE_MAJOR`](gemm1_a8w4.py#L654) 时 tile 优先：chunk 的 WG
@@ -202,7 +202,7 @@ epilogue  ds_bpermute 交换偶 / 奇行累加器 → × 通道因子 × xs → 
 
 **资源**：LDS 2·BM·TILE_K（BM64 时 TILE_K128 为 16 KiB、TILE_K256 为 32 KiB，排序行号的 1 KiB 与之复用）。
 
-## A8W4 Down prefill（[gemm2_a8w4.py](gemm2_a8w4.py#L151)）
+## A8W4 Down prefill（[gemm2_a8w4.py](gemm2_a8w4.py#L167)）
 按排序块算 routes[排序行, :] = (mq 行 · w2ᵀ) × 通道因子 × ms × 路由权重，bf16 写出给 `sorted_sum`；结构同底座 `gemm2.py` 的默认 prefill Down。
 loc 的列数是 LOC_TOPK（默认 TOPK；折叠 shared expert 时多一列，见末节，本 kernel 不写那一列）。
 
@@ -232,6 +232,7 @@ def a8w4_down_prefill(mq, ms, w2, w2_delta, w2_scale, sorted_ids, sorted_weights
     for n in range(nBN):                             # 稳态：算第 n 块时，第 n+1 块的权重在路上，上一块从 C 写出
         acc = 全部 K 的 MFMA(decode(w2[expert, 本 wave 16 列, :]), b)
         C.index(n % 2).store((acc * w2_scale[expert, 列] * row_scale).to(bf16).T); gl.barrier()
+        #   TP.XS（多卡层专用）：不读、不乘 row_scale；TP.RTA：.to(bf16) 改为平局远离 0
         cdna3.buffer_store(C.index(n % 2).load(按行连续), routes[e * BM + 行, 列])
     if part == 0:                                    # 主循环后才写（写在开头整体慢约 30%）
         cdna3.buffer_store(e * BM + gl.arange(0, BM), loc[route], mask=(ids & 0xFFFFFF) < M)
@@ -250,15 +251,21 @@ NSPLIT 由 host 选（`_down_split`）：I_pad ≥ 256 时，排序块数·NSPLI
 MFMA 的次序与操作数都不变，结果与一段逐位相同。通道因子按 (N, 16) 的 stride-0 视图取（FlyDSL ≥ 0.5.1 要求片段跨整个 N tile）。
 
 多卡层的 Down_tp 以本 kernel 为计算 WG（`TP=` DownTP，[多卡文档](../../mega_moe_tp_gfx942/kernels.md)「流式跨卡求和：Down_tp 与 gather」）。
-其中 `PG`、`CW` 两项改的是计算 WG 自己的序言与块循环，结果逐位不变；字段语义见 [DownTP 的说明](../../mega_moe_tp_gfx942/down_tp.py#L334)。
-- `PG`（与 PRO 互斥，[断言](gemm2_a8w4.py#L119)）：[gather_issue](gemm2_a8w4.py#L279) 把各段的 gather 一次发进 VGPR；
-  [第一段](gemm2_a8w4.py#L310) 由 gather_store 写 LDS 并 barrier，后段在 [load_act](gemm2_a8w4.py#L442) 里等前一段读完再写。
-  半块判断用开头一并读的 sorted_ids[BM/2]；行 scale 与权重第 0、1 块在[读激活片段之前](gemm2_a8w4.py#L489)发出。
+其中 `PG`、`CW` 两项改的是计算 WG 自己的序言与块循环，结果逐位不变；`RTA`、`XS` 改 route 行的算术、结果位变（[说明](../../mega_moe_tp_gfx942/down_tp.py#L362)）；字段语义见 [DownTP 的说明](../../mega_moe_tp_gfx942/down_tp.py#L351)。
+- `PG`（与 PRO 互斥，[断言](gemm2_a8w4.py#L119)）：[gather_issue](gemm2_a8w4.py#L295) 把各段的 gather 一次发进 VGPR；
+  [第一段](gemm2_a8w4.py#L326) 由 gather_store 写 LDS 并 barrier，后段在 [load_act](gemm2_a8w4.py#L458) 里等前一段读完再写。
+  半块判断用开头一并读的 sorted_ids[BM/2]；行 scale 与权重第 0、1 块在[读激活片段之前](gemm2_a8w4.py#L506)发出。
   这样序言里串行的几次访存往返互相重叠；TWO_PASS 的 I576 下，第二段的 gather 也一并提前发出。
-- `CW`（[列块宽](gemm2_a8w4.py#L321)）：NSPLIT 个列块按 grid 顺序各宽 CW[part]·512 列，块循环的上界因此是运行时值。
+- `CW`（[列块宽](gemm2_a8w4.py#L337)）：NSPLIT 个列块按 grid 顺序各宽 CW[part]·512 列，块循环的上界因此是运行时值。
+- `RTA`（[_pack_bf16_rta](gemm2_a8w4.py#L155)）：route 行转 bf16 就近、平局远离 0（每值一条加 0x8000，每对一条 v_perm
+  取高半），代替 RNE 的每值两条。
+- `XS`：[三处 load_row_scales](gemm2_a8w4.py#L510) 都不发，[写 LDS 前](gemm2_a8w4.py#L564)只乘通道因子；行 scale
+  （ms × 路由权重）由 Down_tp 的 X 求和时按槽乘，为此 [TPArgs](gemm2_a8w4.py#L687) 多传 ms、sorted_weights 与 TOPK。
+- 两者只在 `TP=` 时生效：`TP=None`（单卡 kernel）仍是 RNE、在本 kernel 乘行 scale，MLIR 不变。
 
 多卡层的取值：ds AR 的 DOWN_TUNE[(4, 5120)] 含 PG 1、CW (3, 3, 2, 1, 1)（NSPLIT 5）；DP 的 DOWN_TUNE_DP[(4, 5120)] 为
-NSPLIT 4、CW (4, 3, 2, 1)，batch（world·M_r）≤ 8192 时 PG 1，更大时 PG 0。
+NSPLIT 4、CW (4, 3, 2, 1)，batch（world·M_r）≤ 8192 时 PG 1，更大时 PG 0。RTA：STREAM_SPEC 的三个形状都开；
+XS：Qwen TP2 / TP4（STREAM_SPEC）与 ds DP（STREAM_SPEC_DP）开，ds AR 不开（配 SB / LAS 时 VGPR 276、每 SIMD 1 wave）。
 
 **流水线**（权重 VGPR 两槽，预取距离 1 个列块；输出 LDS 双缓冲 C[0] / C[1]）
 ```text
@@ -270,11 +277,12 @@ PG    发全部段的 gather；第一段 → LDS；barrier；判半块；行 sca
                     拍 1：C[1] → routes 第 n+1 块；load_block(n+3)；compute(槽 0) → C[0]；barrier
 收尾  C[0] → 倒数第二块；compute(槽 1) → C[1]；barrier；C[1] → 最后一块；part 0 写有效路由的 loc
 compute  每个 64-K 块：delta 字节 → LUT → 16 个 fp8；MFMA × bm/8；× 通道因子；bf16 = RNE 位运算 + 一条 v_perm 拼两值
+TP       RTA：bf16 改为每值一条加法（平局远离 0）+ v_perm；XS：序言不读、收尾不乘行 scale
 ```
-关键代码：[gather](gemm2_a8w4.py#L258)、[半块分支](gemm2_a8w4.py#L613)、[通道因子视图](gemm2_a8w4.py#L333)、
-[激活进 VGPR 与第二段](gemm2_a8w4.py#L434)、[行 scale](gemm2_a8w4.py#L473)、[load_block](gemm2_a8w4.py#L368)、
-[compute](gemm2_a8w4.py#L517)、[bf16 打包](gemm2_a8w4.py#L141)、[写 LDS](gemm2_a8w4.py#L544)、[写 routes](gemm2_a8w4.py#L562)、
-[主循环](gemm2_a8w4.py#L586)、[两段的划分](gemm2_a8w4.py#L95)、[1-D grid](gemm2_a8w4.py#L688)。
+关键代码：[gather](gemm2_a8w4.py#L274)、[半块分支](gemm2_a8w4.py#L637)、[通道因子视图](gemm2_a8w4.py#L349)、
+[激活进 VGPR 与第二段](gemm2_a8w4.py#L450)、[行 scale](gemm2_a8w4.py#L489)、[load_block](gemm2_a8w4.py#L384)、
+[compute](gemm2_a8w4.py#L537)、[bf16 打包](gemm2_a8w4.py#L145)（RTA [L155](gemm2_a8w4.py#L155)）、[写 LDS](gemm2_a8w4.py#L564)、[写 routes](gemm2_a8w4.py#L586)、
+[主循环](gemm2_a8w4.py#L610)、[两段的划分](gemm2_a8w4.py#L95)、[1-D grid](gemm2_a8w4.py#L721)。
 
 **资源**：LDS = max(64·I B 激活, 2 × 64 × 64 × 2 B 输出)；TWO_PASS 时激活只占较大的一段（I576：20 KiB，不分段 36 KiB）。
 64·I 须 ≤ 64 KiB 且每段 64·列数是 4096 的倍数，所以 BM32 配 I320 / 192 不可用，I_pad > 1024 时 prefill 不可用。
@@ -1301,10 +1309,10 @@ for u in 0 … R/2−1：
 多卡层自己编译的流式 Down_tp（`TP=`）也传；单卡入口不传，launcher 的参数、缓存键与 kernel 都不变。
 - `PIPE`（[docstring](stream_a8w4.py#L1431)）：[只在](stream_a8w4.py#L1471) PP = 1（排序块 16 / 32）且 I > 256 时生效，DA = 2：
   序言[先发](stream_a8w4.py#L1640)块对 0、1 的 delta，算块对 u 时[发块对 u+2 的](stream_a8w4.py#L1717)。
-  多卡层表 [STREAM_DOWN_PIPE](../../../mega_moe_tp_gfx942.py#L432) 只有 DS TP4。
+  多卡层表 [STREAM_DOWN_PIPE](../../../mega_moe_tp_gfx942.py#L433) 只有 DS TP4。
 - `SLIM`（[docstring](stream_a8w4.py#L1435)）：op [只在](../../../moe_a8w4.py#L1786) R8·W4 共享激活且排序块 32 时开，并一并开 `LDS_ACTS`。
   REGION 只占 R·64 B，lane l ≥ R·4 [重取](stream_a8w4.py#L1631) lane l%(R·4) 的因子；越过末行的 loader lane
-  写某行行尾的 16 B pad（[见](stream_a8w4.py#L1624)），不要片槽。多卡层表 [STREAM_DOWN_SLIM](../../../mega_moe_tp_gfx942.py#L439)
+  写某行行尾的 16 B pad（[见](stream_a8w4.py#L1624)），不要片槽。多卡层表 [STREAM_DOWN_SLIM](../../../mega_moe_tp_gfx942.py#L440)
   为 DS TP4 与 Qwen TP2。
 - `K_REAL`（[docstring](stream_a8w4.py#L1439)）：I 补过零且末 64-K 步的后 32 K 全是补零（32 ≤ I − K_REAL < 64）时有尾步：
   末步只读只乘前 32 K，每链每子块 1 条 MFMA（[尾步](stream_a8w4.py#L1735)）；权重 lane 16q+i 与 16(q^2)+i 读同一 16 B、
@@ -1447,7 +1455,7 @@ GEMM 的 A 按“每线程一个 16 B 片”拷进 LDS，tile 更小时拷贝覆
 128）用两波 (16, 32, 128)，速度与 (16, 64, 128) 相同。preshuffle GEMM 最多 65536 行（`gemm_kernels.PRESHUFFLE_M_MAX`：kernel 以
 65536 行的 layout 看 A 和 C，超出即报错），所以 `_shared_fold_tier` 在 M > 65536 时退回 split（CK 的 `gemm_a8w8_bpreshuffle` 无此上限）。
 多卡层经 `_TPHooks.shared_gemm` 按 (N, K) 与 GEMM 行数（本层算的全部 token，ag_rs 为 world·M_r）换 tile
-（[SHARED_GEMM](../../../mega_moe_tp_gfx942.py#L531)）：主干 TP4 的 Gate/Up（N1152、K5120）从 4096 行起 (64, 192, 256)，Down
+（[SHARED_GEMM](../../../mega_moe_tp_gfx942.py#L541)）：主干 TP4 的 Gate/Up（N1152、K5120）从 4096 行起 (64, 192, 256)，Down
 （N5120、K640）从 16384 行起 (64, 256, 128) 加 `xcd_swizzle` 8；[`_shared_gemm`](../../../moe_a8w4.py#L2551) 只在 swizzle 非 0
 时传这个参数，单卡的调用与 tile（这两个 GEMM 在这些行数为 64×128×256 / 64×128×128）不变。
 

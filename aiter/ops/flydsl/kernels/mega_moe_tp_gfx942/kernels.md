@@ -68,6 +68,8 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 # ROUTE_AUX：C 写 routes（prefill 另有 loc）的 cache 位，默认 SYS（写穿）；SYS_NT = SYS | 2，另加 nt。
 # PRO / SB / LAS / PG / WPE：prefill C 的调度开关（结果逐位不变；PG 不配 PRO）；DRY / TRACE / STAMP：只用于计时分析
 #   （见 DownTP docstring）。
+# RTA / XS：prefill C 写 route 行的算术（改结果位，各卡、各次仍逐位一致）：RTA 转 bf16 平局远离 0（(bits + 0x8000) >> 16）；
+#   XS：C 只乘通道因子、不乘行 scale，X 求和时按槽乘（route_sum_s）。XS 不配 COPY；流式 Down 两者都不配。
 # OS：分块模式（两卡、无 owner）的 one-shot 求和，见「token 分块 + SDMA one-shot 求和」节。
 # —— 跨卡缓冲（对称、不缓存）——
 # inbox：收 peer 的 partial。decode_tp int32 [2][WORLD][MAX_M·NB][16]；sum_tp int32 [2][WORLD][UNITS][256]；
@@ -105,6 +107,9 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 # —— 语义 ——
 # rank_sum(p_0 … p_{WORLD−1})：各卡 partial 转 f32，按 rank 0 … WORLD−1 的顺序相加，只舍入一次到 bf16（RTE）
 # route_sum：partial = Σ_k routes[loc[t, k]]，f32 按槽顺序（loc < 0 加 +0），舍入一次（同单卡 a8w4_route_sum / sorted_sum）
+# route_sum_s（XS）：partial = Σ_k fma(s[t, k], routes[loc[t, k]])，f32 按槽顺序、舍入一次；
+#   s[t, k] = x_scale[t, k]·sorted_weights[loc[t, k]]（C 不开 XS 时乘的同一个 f32 积），折叠 shared 列为 1
+#   （其行已由 shared 的 Down 乘过），loc < 0 为 0
 # canonical(v)：恰为哨兵的值改成另一个 NaN（字 0x7FFFFFFF、半字 0x7FFF）：发出去的数据不会被当成「未到」
 # —— 各路径的条件与 kernel 调用顺序 ——
 # host：forward（AR）/ _forward_ag_rs（DP）经 moe_a8w4._TPHooks 替换 op 的最后一步；op 的分档见 gfx9_fp8 先读。
@@ -154,7 +159,7 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   decode：decode_tp "dp"（…_tp_rs，不带 DEFER；shared 的三种同 AR，按 M = WORLD·M_r 选：DeepSeek-V4.1 TP4 的
 #     M_r 1 槽对加 shared、M_r 2 折叠）；中段：sum_tp "dp"（a8w4_route_sum_tp_rs；原子流式 Down 之后同「其余」）
 #   融合（_fuses 不看 MID_MAX_M：仍以 FUSED_MIN_BYTES 为界）：prefill Down 且 STREAM_SPEC：down_tp（OWN_HOME、AG = 0，
-#     字段再叠 DOWN_TUNE_DP，…_tp_rs，不分块）→ gather（只等 AG）；流式 Down 不融合（STREAM_TIER_SPEC_DP 为空）→
+#     字段再叠 STREAM_SPEC_DP 与 DOWN_TUNE_DP，…_tp_rs，不分块）→ gather（只等 AG）；流式 Down 不融合（STREAM_TIER_SPEC_DP 为空）→
 #     tp_reduce（OWN_HOME、AG = 0，a8w4_tp_reduce_rs）
 #   其余：reduce_scatter_ordered（custom reduce-scatter，或 all_to_all 后本卡按 rank 序 f32 相加）
 ```
@@ -168,8 +173,8 @@ DP（`comm_mode="ag_rs"`）每层在 op 之前的入口 kernel：一次 launch �
 prefill 走 moe_sorting 时 loc 全填 −1（[L3228](../../moe_a8w4.py#L3228)），只去重 Gate/Up 的 decode 只写计划
 （`a8w4_row_plan_decode`，[L1221](../../moe_a8w4.py#L1221)），逐路由 decode 直接读 FP8 行（[L1378](../../moe_a8w4.py#L1378)）；
 混合 Gate/Up decode 以 PREQUANT 读 FP8 行（[L1474](../../moe_a8w4.py#L1474)）。
-条件见 [_entry_fuses](../../mega_moe_tp_gfx942.py#L1370)（op 侧 [_prequant_ok](../../moe_a8w4.py#L2846)），host 侧见
-[_quant_gather](../../mega_moe_tp_gfx942.py#L1386)；ds DP4（H5120）的各档 M_r 都走它。
+条件见 [_entry_fuses](../../mega_moe_tp_gfx942.py#L1380)（op 侧 [_prequant_ok](../../moe_a8w4.py#L2846)），host 侧见
+[_quant_gather](../../mega_moe_tp_gfx942.py#L1396)；ds DP4（H5120）的各档 M_r 都走它。
 协议同 tp_reduce（设备上的 epoch、system scope 的发布 / 获取、限时等待）；命名与规则 1–5 见 [docstring](quant_ag_tp.py#L25)。
 
 **Gluon 风格**
@@ -252,15 +257,15 @@ copy（每个 quad，同一组，L337）：
 ```
 行号：[body](quant_ag_tp.py#L174)、[columns](quant_ag_tp.py#L222)、[push](quant_ag_tp.py#L248)、
 [_fp8_words](quant_ag_tp.py#L123)、[store_meta](quant_ag_tp.py#L230)、[发布](quant_ag_tp.py#L371)、[wait](quant_ag_tp.py#L309)、
-[copy](quant_ag_tp.py#L337)、[_spin](tp_reduce.py#L162)、[host 调用](../../mega_moe_tp_gfx942.py#L1396)。
+[copy](quant_ag_tp.py#L337)、[_spin](tp_reduce.py#L162)、[host 调用](../../mega_moe_tp_gfx942.py#L1406)。
 
 **命名**
 - kernel / launch 名 `a8w4_quant_ag_tp`（[L385](quant_ag_tp.py#L385)）；入口融合时它是 `last_path` 的第一项
-  （[L1316](../../mega_moe_tp_gfx942.py#L1316)）。
+  （[L1316](../../mega_moe_tp_gfx942.py#L1326)）。
 - launch 参数 `(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg)`（[L161](quant_ag_tp.py#L161)）；
   形状、qinbox 行布局与 qflags 下标见 docstring 的 Naming（[L25](quant_ag_tp.py#L25)）。
 - host 传 `ws.qtab`、`ws.qepoch`、`_err`、`_limit_of(M)`、`grid(m)`；ids / tw 先转成连续的 int32 / f32
-  （[L1310](../../mega_moe_tp_gfx942.py#L1310)）。
+  （[L1310](../../mega_moe_tp_gfx942.py#L1320)）。
 - 常量：`ERR_TIMEOUT` = 8（[L87](quant_ag_tp.py#L87)）、`NWG_MAX` = 256、`META` = 128、`WIDTH_MAX` = 15、
   `SCALE_MIN` = 2^-60（[L112](quant_ag_tp.py#L112)）。
 - 编译期：`REC` = H + META、`CHUNKS` = ⌈H/1024⌉、`HALF`（H % 1024 = 512）、`MW` = 1 + 2·WIDTH（[L169](quant_ag_tp.py#L169)）。
@@ -285,16 +290,16 @@ copy（每个 quad，同一组，L337）：
 6. 越界不分支：r ≥ M_r 的 wave、HALF 末块的 lane 32–63、元数据 lane ≥ MW 的读写都用 _DROP 偏移，所以 4 个 wave
    都走到两个 barrier。
 7. _DROP 偏移越过每个描述符：qinbox 描述符的大小 M·REC 是 256 的倍数（REC 是 128 的倍数，M = WORLD·M_r 为偶数），
-   且 M ≤ M_max（host 查 M_r ≤ max_local_tokens，[L1280](../../mega_moe_tp_gfx942.py#L1280)）、add_entry 只在
-   M_max·REC < 2^31 时建（[L769](../../mega_moe_tp_gfx942.py#L769)），所以 M·REC ≤ 0x7FFFFF00 = _DROP；x、xq 等其余
+   且 M ≤ M_max（host 查 M_r ≤ max_local_tokens，[L1280](../../mega_moe_tp_gfx942.py#L1290)）、add_entry 只在
+   M_max·REC < 2^31 时建（[L769](../../mega_moe_tp_gfx942.py#L779)），所以 M·REC ≤ 0x7FFFFF00 = _DROP；x、xq 等其余
    描述符都小于 M·REC，flags / epoch 只有几 KiB。
 8. 只有 tid 0 写旗与 epoch（其余线程的偏移 _DROP）；epoch[w] 在 copy 之后写回（[L382](quant_ag_tp.py#L382)），
    只有 CTA w 读写它。
 9. 旗只存 epoch 的低 30 位、不带 POISON：push 从不等待，置旗前没有可超时的等待；超时的处理见规则 5。limit 由
-   [_limit_of](../../mega_moe_tp_gfx942.py#L1633) 给：本实例首次见该 M 时 300 s，之后 10 s。
+   [_limit_of](../../mega_moe_tp_gfx942.py#L1643) 给：本实例首次见该 M 时 300 s，之后 10 s。
 10. peers = (rank + k) & (WORLD − 1)（[L205](quant_ag_tp.py#L205)）：第 k 步各卡写向不同的 peer；位与要求 WORLD
     为 2 的幂（断言 WORLD ∈ {2, 4, 8}）。
-11. M_r = 0 时 host 不发 kernel（[L1306](../../mega_moe_tp_gfx942.py#L1306)），各卡 M_r 相同：规则 3 要的 M_r ≥ 1 成立。
+11. M_r = 0 时 host 不发 kernel（[L1306](../../mega_moe_tp_gfx942.py#L1316)），各卡 M_r 相同：规则 3 要的 M_r ≥ 1 成立。
 
 **资源**
 - LDS：0；barrier：2（发布前、获取后）。VGPR / 占用：未测。
@@ -314,7 +319,7 @@ decode（核内量化）」「A8W4 Down decode 槽对（预量化）」「混合
 `a8w4_down_decode_pq_mixed_tp`，host 记的 launch 名同折叠的 `a8w4_down_decode_pq_shared_tp`）（以上
 [compile_down_decode_tp](decode_tp.py#L393)）与混合 `a8w4_down_decode_mixed_tp`
 （[compile_down_decode_mixed_tp](decode_tp.py#L651)），共用交换 [_exchange](decode_tp.py#L296)（= [_exchange_send](decode_tp.py#L195)
-+ [_exchange_recv](decode_tp.py#L255)）；host 侧见 [_decode_down](../../mega_moe_tp_gfx942.py#L1511)。
++ [_exchange_recv](decode_tp.py#L255)）；host 侧见 [_decode_down](../../mega_moe_tp_gfx942.py#L1521)。
 `MIXED` = (E, KP)（[L412](decode_tp.py#L412)；只配槽对、不配 SHARED）：Down 的输入是混合 Gate/Up 的中间结果经行量化，
 routing 末列是 shared expert，TOPK、W 都含它。前 W − 1 个 wave 照常算 TOPK − 1 个 routed 槽；末 wave
 （[shared_wave](../moe_gemm_2stage/gfx9_fp8/decode_a8w4.py#L1255)）就地读 shared 的 FP8 Down 权重（[N, KP]，16 行 × 64-K
@@ -324,7 +329,7 @@ routing 末列是 shared expert，TOPK、W 都含它。前 W − 1 个 wave 照�
 （[_decode_tail](../moe_gemm_2stage/gfx9_fp8/decode_a8w4.py#L659)；lane 取哪段 K 见
 [down_decode_partials](../moe_gemm_2stage/gfx9_fp8/decode_a8w4.py#L725) /
 [down_decode_pq_partials](../moe_gemm_2stage/gfx9_fp8/decode_a8w4.py#L1030) 的 docstring）。层在 UNPAD_I 且
-`weights.inter < I` 时传（[L1606](../../mega_moe_tp_gfx942.py#L1606)，routed 与折叠的调用），混合与槽对加 shared 不传。
+`weights.inter < I` 时传（[L1606](../../mega_moe_tp_gfx942.py#L1616)，routed 与折叠的调用），混合与槽对加 shared 不传。
 混合在 "ar" 且 M ≥ `DECODE_TP_DEFER_MIN_M` = 2 时带编译期 `DEFER`（launch 名不变，
 [_exchange_pair_deferred](decode_tp.py#L351)）：偶数 token 若有下一个 token，其 WG 发完即退，它的块由下一个 token 的 WG
 收齐、求和、写出。原因：DS TP4 的混合 WG（7 wave、104 VGPR）每 CU 只放 2 个，M = 2 要跑两轮，等 peer 的 WG 占着槽位；
@@ -491,7 +496,7 @@ DEFER：lead 做 1–4（4 也写本卡 inbox 自己的槽）后结束；finishe
 一个 unit 的 route 行求和成 partial，再按 custom all-reduce 的协议交换（只推送、数据即 flag、无 fence、无 barrier）。
 DEST "ar2"（AR）：two-shot，unit 的 owner `u % WORLD` 收齐、rank_sum、写自己的 out 并推到各 peer 的 landing，peer 在自己的
 landing 等到后拷进 out。"dp"（DP）：owner = home(t)，只写 home 的 out [M_r, H]，其余卡只发。host 侧见
-[_mid_reducer](../../mega_moe_tp_gfx942.py#L1471)。
+[_mid_reducer](../../mega_moe_tp_gfx942.py#L1481)。
 
 **Gluon 风格**
 ```python
@@ -581,7 +586,7 @@ def a8w4_route_sum_tp(loc, routes, out, tab, parity, err, M, rank, limit):   # D
    都先 canonical（[_canonical](sum_tp.py#L128)）；"dp" 的和只写 out，不 canonical。
 4. 本卡在求和里用 sent（canonical 之后），与 peer 收到的位相同；"ar2" 只有 owner 求和，各卡存同一份位（规则 4）。
 5. parity[u] 每次调用由每个 rank 的 lane 0 翻一次；每卡每次都要收到每个 peer 的数据，两次调用后再写同一 buffer 时对方才已
-   复位（规则 2）："ar2" 要 M·CB ≥ WORLD（[_mid_fuses](../../mega_moe_tp_gfx942.py#L1460) 检查），"dp" 要 M ≥ WORLD（DP 自然满足）。
+   复位（规则 2）："ar2" 要 M·CB ≥ WORLD（[_mid_fuses](../../mega_moe_tp_gfx942.py#L1470) 检查），"dp" 要 M ≥ WORLD（DP 自然满足）。
 6. 超时：等到超时的 wave 由 lane 0 atomic_or(err, 4)，照常写出（结果错、不挂起）；之后要 `reset()`（规则 3）。
    "ar2" 的 owner 超时后仍把缺一份（哨兵 NaN）的和推到各卡 landing：晚到的卡在这些 unit 上不必等、读到即用，结果错而
    本卡 err 不置位（报错靠其他卡的 err；decode_tp / tp_reduce / down_tp 晚到的卡要么结果对、要么本卡置位）。
@@ -597,7 +602,7 @@ def a8w4_route_sum_tp(loc, routes, out, tab, parity, err, M, rank, limit):   # D
 all-reduce：token tile 归 owner，非 owner 把 tile 的部分和写进 owner 的 inbox（RS），owner 按 rank 序求和后写本卡 out
 与各同伴的 landing（AG），各卡再把 landing 拷进 out；各卡结果逐位相同。部分和两种来源：SUM（`TOPK` > 0）按 loc 把
 routes 按槽相加（与 route_sum / sorted_sum 同序同舍入），COPY（`TOPK` = 0）直接读原子 Down 写好的行。层里由 `reduce`
-钩子 [`_reducer`](../../mega_moe_tp_gfx942.py#L1929) 发起，用在 Down_tp 没接管的融合档：tp4 M205–384
+钩子 [`_reducer`](../../mega_moe_tp_gfx942.py#L1938) 发起，用在 Down_tp 没接管的融合档：tp4 M205–384
 `a8w4_down_stream_bm16>a8w4_tp_reduce`（原子流式 Down 之后，COPY）；DP M_r 26–384 的末个 kernel `a8w4_tp_reduce_rs`
 （`OWNER=OWN_HOME, AG=0`；ds 的流式 Down 非原子，为 SUM，`TOPK` = topk + 1，前接 `shared_join`：它不是 kernel，折叠的
 shared expert 此前已写好 routes 行与 loc 末列）。ar 的默认分档下 tp2 / tp4 / ds 的 SUM 已没有档走到（ds 到 `MID_MAX_M` = 1024 行
@@ -656,7 +661,7 @@ def a8w4_tp_reduce(loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg):
 | lane | 8 列（16 B） | 每项一段；SUM 时 lane k < TOPK 读槽 k |
 | 项 | (token, 512 列) | TOPK 行（COPY：1 行）的部分和 |
 
-TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py#L623)：M < 1024 取 1，否则 H ≤ 1280 取 4、≤ 2560 取 2、更大取 1，
+TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py#L633)：M < 1024 取 1，否则 H ≤ 1280 取 4、≤ 2560 取 2、更大取 1，
 一个 tile 约 10 KB bf16；当前形状 IPW ≤ 3）。
 
 **流水线**（每个 tile；没有跨 tile 的预取）
@@ -681,7 +686,7 @@ TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py#L623)：M < 1024 
 ```
 关键代码：[几何](tp_reduce.py#L235)、[项](tp_reduce.py#L275)、[等待](tp_reduce.py#L286)、[限时轮询](tp_reduce.py#L162)、
 [部分和](tp_reduce.py#L317)、[相加](tp_reduce.py#L197)、[owner](tp_reduce.py#L354)、[发布 AG](tp_reduce.py#L407)、
-[非 owner](tp_reduce.py#L421)、[拷贝](tp_reduce.py#L450)、[两遍](tp_reduce.py#L486)、[host 调用](../../mega_moe_tp_gfx942.py#L1944)。
+[非 owner](tp_reduce.py#L421)、[拷贝](tp_reduce.py#L450)、[两遍](tp_reduce.py#L486)、[host 调用](../../mega_moe_tp_gfx942.py#L1953)。
 
 **命名**：项、`ITEMS = TT·H/512`、`IPW`、`CH = H/512`；`base`：tile 的 token 在源区里的行偏移（(i // WORLD)·TT − t0）；
 源区：owner 的 inbox 分 WORLD − 1 区，rank s 的部分和在区 (s − owner − 1) mod WORLD；`tab` / `landing` / `inbox` / `flags` /
@@ -701,18 +706,19 @@ TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py#L623)：M < 1024 
 8. 所有等待限时（`limit`），err 已置位时只轮询一次；超时后照常走完并留下错误位，不挂死（规则 5）。
 
 **资源**：不用 LDS；VGPR / SGPR 未测（每 wave 驻留 IPW 份 16 B 部分和，SUM 时另有 TOPK 行在途）。
-workspace（[`_Workspace`](../../mega_moe_tp_gfx942.py#L649)）：`landing` [M_max, H] bf16、`inbox`（与 Down_tp 共用，
+workspace（[`_Workspace`](../../mega_moe_tp_gfx942.py#L659)）：`landing` [M_max, H] bf16、`inbox`（与 Down_tp 共用，
 [max((WORLD − 1)·rps, WORLD·rps₂), H]）、`flags` [slots·(WORLD + 1)] int32，都是 hipIpc uncached 对称内存；
 `tab`、`epoch` [slots] 在本卡显存。
 
-## 流式跨卡求和：Down_tp 与 gather（[down_tp.py](down_tp.py#L302)）
+## 流式跨卡求和：Down_tp 与 gather（[down_tp.py](down_tp.py#L319)）
 把跨卡求和藏到 Down 下面：一次 launch 的 1-D grid 里，计算 CTA（C）按列块依次算 Down，插在其间的 reduce CTA（X）把已完成
 列块的路由行按 token 求和推给 owner（RS），owner CTA（Y）按 rank 序求和后推给同伴（AG）；第二个 kernel gather（launch 名
-一律 `a8w4_tp_reduce`）把别人求的行从 landing 拷进 out。算术、buffer 与标志协议同 tp_reduce：非 COPY 时结果与 tp_reduce
-逐位相同，COPY 时同「原子 Down + tp_reduce 拷贝模式」（原子加的次序本身不定）。C 就是 gfx9_fp8 的 Down（prefill
+一律 `a8w4_tp_reduce`）把别人求的行从 landing 拷进 out。求和规则、buffer 与标志协议同 tp_reduce：非 COPY、不开 RTA / XS
+时结果与「Down + tp_reduce」逐位相同；RTA / XS 只改 route 行的舍入与行 scale 的乘法位置（结果位不同、各卡仍一致）；
+COPY 时同「原子 Down + tp_reduce 拷贝模式」（原子加的次序本身不定）。C 就是 gfx9_fp8 的 Down（prefill
 `gemm2_a8w4` 或流式 `stream_a8w4`），经编译期 `TP=` 钩子加上角色分派与收尾；`TP=None` 时单卡 kernel 不变。层里由
-[`_prefill_down`](../../mega_moe_tp_gfx942.py#L1712) / [`_stream_down`](../../mega_moe_tp_gfx942.py#L1833) 挂上，launch 名
-`a8w4_down_{prefill,stream}_bm{bm}_tp[_rs]`，之后 [`_gather`](../../mega_moe_tp_gfx942.py#L1636)：例如 tp2 M410–1026
+[`_prefill_down`](../../mega_moe_tp_gfx942.py#L1722) / [`_stream_down`](../../mega_moe_tp_gfx942.py#L1842) 挂上，launch 名
+`a8w4_down_{prefill,stream}_bm{bm}_tp[_rs]`，之后 [`_gather`](../../mega_moe_tp_gfx942.py#L1646)：例如 tp2 M410–1026
 `a8w4_down_stream_bm16_tp>a8w4_tp_reduce`（原子 Down，COPY；M ≥ 560 为 bm32）；
 ds M ≥ 1537 `a8w4_down_prefill_bm64_tp>a8w4_tp_reduce`；
 DP M_r ≥ 385 `a8w4_down_prefill_bm64_tp_rs>a8w4_tp_reduce`（`OWNER=OWN_HOME, AG=0`）。各形状的档见入口文档第 2 节；
@@ -726,24 +732,30 @@ DP M_r ≥ 385 `a8w4_down_prefill_bm64_tp_rs>a8w4_tp_reduce`（`OWNER=OWN_HOME, 
 #       a / b = task_pad 的 AX/8、AY/8，向下取整到 4 的倍数
 # 放置：C 同单卡 Down（gfx9_fp8 kernels.md），只把 routes（prefill 另有 loc）的写改成 ROUTE_AUX（默认 SYS，写穿）；
 #       X / Y 全部 global → VGPR 直读直写、不用 LDS。X：下一步的路由行在本步写之前发（距离 1 步；跨 tile 时
-#       连带再下一个 tile 的 loc）；Y：组内下一 tile 的 WORLD 份部分和在本 tile 写之前发。同卡跨 CTA 的读写也用 sys_*（规则 7）
+#       连带再下一个 tile 的 loc，XS 另带下一 tile 的 x_scale 与路由权重各 1 字）；
+#       Y：组内下一 tile 的 WORLD 份部分和在本 tile 写之前发。同卡跨 CTA 的读写也用 sys_*（规则 7）
 @gluon.jit
 def a8w4_down_{prefill,stream}_tp(<Down 的参数>, loc, out, ctr, tab, epoch, err, rank, tpq, limit):   # TPArgs
     role, j, q = roles(gl.program_id(0), task_pad)   # 角色、角色内序号、列块
     if role == C:                                    # Down 主体：一个排序块 × 列块 q（流式：q 的 GPB 个列组之一）
         down(q, j)                                   # routes 写带 ROUTE_AUX（ATOMIC：原子加进 out）；prefill 列块 0 再写 loc
         #   prefill：CW 时从 col0(q) 起算 CWD(q) 列（64 列一块，块数运行时取）；PRO / SB / LAS / PG 只改序言与块循环的
-        #   发射次序（gfx9_fp8「A8W4 Down prefill」，[DownTP docstring](down_tp.py#L328)）
+        #   发射次序（gfx9_fp8「A8W4 Down prefill」，[DownTP docstring](down_tp.py#L345)）
+        #   RTA：route 行转 bf16 平局远离 0；XS：不读、不乘行 scale（只乘通道因子），由 X 求和时乘
         wait_vmem(); gl.barrier()             # 发布：本 CTA 的 routes / loc 都已写穿
         if tid == 0: atomic_add(ctr[q], 1)           # 空块、填充块也计数：ctr[q] == task_pad ⇔ 列块 q 完成
     elif role == X:                                  # tile j、j + NX、…（末块 NXT）
         wait_until(sys_load(ctr[0]), sys_load(ctr[q]), 到齐=都等于 task_pad); gl.barrier()   # lane 0 / 1 各读一个
         sl = sys_load(loc[tile 0 的 token, 槽])       # lane l < UPW·TOPK：unit l // TOPK 的槽 l % TOPK
-        nxt = sys_load(routes[sl 的行, cols]) for tile 0 第 0 步; sl1 = sys_load(loc[tile 1]); wait_vmem()
+        nxt = sys_load(routes[sl 的行, cols]) for tile 0 第 0 步; sl1 = sys_load(loc[tile 1])
+        if XS: sc = (x_scale[t, l % TOPK], sorted_weights[sl])   # 普通读；shared 列、sl < 0、tile 外不读（_DROP）
+        wait_vmem()
         for n_i, i in enumerate(本 CTA 的 tile):
             for s in range(STEPS):                   # 一步 UX 个 unit，每 unit TOPK 行
                 part = (Σ_k nxt[u][k]).to(bf16) for u   # f32 槽序；COPY：nxt 就是 out 的一行
+                #   XS：route_sum_s，s[k] = readlane(row_scale(sc), u·TOPK + k)，row_scale 在 tile 开头算一次
                 nxt = 第 s + 1 步的行，末步换成下一 tile 第 0 步的行 + sys_load(再下一 tile 的 loc)   # 预取
+                #   XS：末步在这些之前先发下一 tile 的 sc（同序言）
                 sys_store(inbox@owner[(rank - owner - 1) % WORLD, (i // WORLD)·TT + t − t0, cols], part)
             if n_i % GX == GX − 1 or 最后一个:        # 一组：lane < GX 读 epoch[v] → vmcnt(0) → barrier
                 for 组内 tile: sys_store(flags@owner.RS[v][rank], epoch[v] + 1)   # X 不写 epoch
@@ -780,7 +792,7 @@ def a8w4_tp_reduce(out, tab, epoch, ctr, err, M, rank, tpq, limit, nwg):   # com
 **任务划分**
 | 层级 | 形状 / 数量 | 负责的数据 |
 |---|---|---|
-| grid | [DownTP.grid](down_tp.py#L495) | 分段：C / X / Y |
+| grid | [DownTP.grid](down_tp.py#L529) | 分段：C / X / Y |
 | C，prefill（256 线程） | 每列块 task_pad | 一个排序块 × CWD(q) 列 |
 | C，流式（4 wave） | 每列块 task_pad | 一个排序块 × 512 列（一个列组） |
 | X（256 线程） | 每列块 NX（末块 NXT） | tile j + NX·i；每 GX 个一组发 RS |
@@ -790,48 +802,51 @@ def a8w4_tp_reduce(out, tab, epoch, ctr, err, M, rank, tpq, limit, nwg):   # com
 | X 一步 | UX unit × TOPK 行 | 相加后推 owner |
 | gather（256 线程） | ⌈S·tiles / G⌉ | G 个相邻项（CW：同一列块里的） |
 
-task_pad：prefill 取 task_num 向上到 4·max(XCD_CHUNK, 1) 的倍数（[gemm2_a8w4.py](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L737)，
-列块号与 XCD_CHUNK 置换见 [L181](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L181)）；流式取 task_num·GPB 向上到 4 的倍数
+task_pad：prefill 取 task_num 向上到 4·max(XCD_CHUNK, 1) 的倍数（[gemm2_a8w4.py](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L770)，
+列块号与 XCD_CHUNK 置换见 [L181](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L197)）；流式取 task_num·GPB 向上到 4 的倍数
 （[stream_a8w4.py](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L2016)，排序块 = j // GPB，列组 = q·GPB + j % GPB）。
 
-**当前分档**（[STREAM_SPEC / DOWN_TUNE](../../mega_moe_tp_gfx942.py#L472)、[STREAM_TIER_SPEC](../../mega_moe_tp_gfx942.py#L497)、
-[`_stream_spec`](../../mega_moe_tp_gfx942.py#L590)）。除注明外 S = 5、TT = 8、AX / AY = 2 / 6、GX / GY = 4 / 2：
+**当前分档**（[STREAM_SPEC / DOWN_TUNE](../../mega_moe_tp_gfx942.py#L479)、[STREAM_TIER_SPEC](../../mega_moe_tp_gfx942.py#L504)、
+[`_stream_spec`](../../mega_moe_tp_gfx942.py#L600)）。除注明外 S = 5、TT = 8、AX / AY = 2 / 6、GX / GY = 4 / 2：
 
 | (WORLD, H) | Down | NX / NY | NXT / NYT | 其他字段 |
 |---|---|---|---|---|
-| (2, 2560) | prefill | 32 / 16 | 256 / 128 | UX 1；PRO、LAS、WPE 3 |
-| (4, 2560) | prefill | 64 / 32 | 256 / 128 | UX 1；PRO、SB、WPE 4 |
-| (4, 5120) | prefill | 32 / 16 | 256 / 128 | TT 4、GX / GY 8 / 4；SB、LAS、PG、CW (3, 3, 2, 1, 1) |
+| (2, 2560) | prefill | 32 / 16 | 256 / 128 | UX 1；RTA、XS；PRO、LAS、WPE 3 |
+| (4, 2560) | prefill | 64 / 32 | 256 / 128 | UX 1；RTA、XS；PRO、SB、WPE 4 |
+| (4, 5120) | prefill | 32 / 16 | 256 / 128 | TT 4、GX / GY 8 / 4；RTA；SB、LAS、PG、CW (3, 3, 2, 1, 1) |
 | (2, 2560) | 流式 | 16 / 8 | 128 / 64 | UX 1 |
 | (4, 2560)，M > 384 | 流式 | 16 / 8 | 128 / 64 | UX 1 |
 | (4, 5120)，M > 512 | 流式 | 16 / 8 | 128 / 64 | — |
 
 (4, 2560) prefill 在 M > 8192 时另加 `ROUTE_AUX = SYS_NT`；流式档 `COPY` = 是否原子 Down。(4, 5120) prefill 的列宽
 1536 / 1536 / 1024 / 512 / 512：末列块的 RS / AG 排在计算之后、藏不住，窄的末块缩短这段尾巴
-（[DownTP docstring](down_tp.py#L339)）。(4, 5120) 的融合在 ar 下从 M > `MID_MAX_M` = 1024 起，流式行实际从 1025 起。
-(2, 2560) 的 ar prefill 批 M ≥ 8192 且各卡有 SDMA 队列时按 [CHUNK_SPEC](../../mega_moe_tp_gfx942.py#L560) 分块：上表的
-prefill 行改 NY = NYT = 0、NX 96、`OS` = 1，gather 用 tab3（见「token 分块 + SDMA one-shot 求和」节）。
-DP：prefill 同表再加 `OWNER=OWN_HOME, AG=0`（不分块），(4, 5120) 再叠 [DOWN_TUNE_DP](../../mega_moe_tp_gfx942.py#L517)：
+（[DownTP docstring](down_tp.py#L356)）。(4, 5120) 的融合在 ar 下从 M > `MID_MAX_M` = 1024 起，流式行实际从 1025 起。
+(2, 2560) 的 ar prefill 批 M ≥ 8192 且各卡有 SDMA 队列时按 [CHUNK_SPEC](../../mega_moe_tp_gfx942.py#L570) 分块：上表的
+prefill 行改 NY = NYT = 0、NX 96、`OS` = 1（RTA、XS 照旧），gather 用 tab3（见「token 分块 + SDMA one-shot 求和」节）。
+DP：prefill 同表再加 `OWNER=OWN_HOME, AG=0`（不分块），(4, 5120) 再叠 [STREAM_SPEC_DP](../../mega_moe_tp_gfx942.py#L532)
+的 XS（改结果位，所以不放进只改调度的 DOWN_TUNE_DP；ds AR 不开 XS，见「资源」）与 [DOWN_TUNE_DP](../../mega_moe_tp_gfx942.py#L524)：
 NSPLIT 4、CW (4, 3, 2, 1)，批 M = 4·M_r ≤ 8192（M_r ≤ 2048）时 PG、更大不开（SB、LAS 照旧）；流式表为空
 （`STREAM_TIER_SPEC_DP = {}`），走 tp_reduce。流式 C 取 4 wave、R = 8，SHARE / PREFETCH（bm64 为 4，否则 2）/ LDS_ACTS
 （bm32 且 K % 256 = 0，或 SLIM）/ W_AUX（H ≥ 5120 时 nt）同单卡流式 Down，另加 PIPE（(WORLD, H) ∈ STREAM_DOWN_PIPE）、
 SLIM（∈ STREAM_DOWN_SLIM、SHARE 且 bm32）、K_REAL（UNPAD_I 且 I 补零），不配 CW
-（[调用](../../mega_moe_tp_gfx942.py#L1871)）；prefill C 的 TWO_PASS 取 blocks·S > 80。
+（[调用](../../mega_moe_tp_gfx942.py#L1880)）；prefill C 的 TWO_PASS 取 blocks·S > 80。
 
 **流水线**
 ```text
 C(s)（单卡 Down 的流水线见 gfx9_fp8 kernels.md「A8W4 Down prefill」「A8W4 Down 流式」；钩子加三处：roles、ROUTE_AUX 写、finish）：
   序言：roles → 非 C 的 CTA 不进主体（prefill active = 0、流式 live = 0；流式的 X / Y 仍写 LUT 表、读 block head）
   主循环照旧；routes 写带 ROUTE_AUX（SYS 写穿或 SYS_NT）；流式 ATOMIC：bf16x2 原子加进 out（agent 范围）
+  （prefill RTA：转 bf16 每值一条加法；XS：序言不读行 scale，收尾只乘通道因子）
   （prefill 另有编译期选项：CW 让块循环从 col0(q) 起、跑 CWD(q)/64 块，PG / PRO 重排序言的读，SB / LAS 重排块循环）
   prefill：主循环之后列块 0 的 CTA 写 loc（ROUTE_AUX）
   finish：s_waitcnt vmcnt(0) → barrier → tid 0：ctr[s] += 1（agent 原子）
 X(q)：
   wave 0：sys_load err → lane 0 / 1 轮询 ctr[0] / ctr[q]（sys_load）到 task_pad → barrier
-  序言：loc(tile 0)（sys_load）→ tile 0 第 0 步的 UX·TOPK 条路由行 + loc(tile 1)（sys_load）→ s_waitcnt vmcnt(0)
-  每 tile、每步（循环只携带下一步的行与两份 loc）：
-    本步 UX 个 unit：f32 槽序相加 → bf16（COPY：原样）
-    发下一步的路由行（sys_load）；末步发下一 tile 第 0 步 + 再下一 tile 的 loc          ← 预取 1 步，先于本步写
+  序言：loc(tile 0)（sys_load）→ tile 0 第 0 步的 UX·TOPK 条路由行 + loc(tile 1)（sys_load）
+        （XS 再读 tile 0 的 x_scale、路由权重，普通读）→ s_waitcnt vmcnt(0)
+  每 tile、每步（循环只携带下一步的行与两份 loc，XS 另带下一 tile 的两字 scale）：
+    本步 UX 个 unit：f32 槽序相加（XS：按槽 fma 行 scale，tile 开头由 x_scale·权重算出）→ bf16（COPY：原样）
+    发下一步的路由行（sys_load）；末步发下一 tile 的 scale（XS）、第 0 步 + 再下一 tile 的 loc   ← 预取 1 步，先于本步写
     UX 条 inbox 写（sys_store）
   每 GX 个 tile（或最后一个）：lane < GX 读 epoch → s_waitcnt vmcnt(0) → barrier → RS[v][rank]（sys_store）
     （这次 vmcnt(0) 也等掉已发的下一步加载）
@@ -847,12 +862,14 @@ gather，每组 G 项：
   AG：G 项全部 landing 读（sys_load）先发 → 全部 out 写（普通）；AG = 0：都不发
   epoch[v] = ep（普通）
 ```
-关键代码：[segments](down_tp.py#L476)、[roles](down_tp.py#L501)、[finish](down_tp.py#L542)、[计数](down_tp.py#L560)、
-[X 等 ctr](down_tp.py#L711)、[loc 槽](down_tp.py#L733)、[路由行](down_tp.py#L755)、[发 RS](down_tp.py#L784)、
-[X 一步](down_tp.py#L820)、[X 序言](down_tp.py#L857)、[Y 轮询](down_tp.py#L908)、[Y 预取](down_tp.py#L935)、
-[发 AG](down_tp.py#L953)、[gather](down_tp.py#L1543)。prefill 钩子：[roles](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L181)、
-[active](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L207)、[routes 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L553)、
-[loc 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L635)、[finish](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L642)。
+关键代码：[segments](down_tp.py#L510)、[roles](down_tp.py#L535)、[finish](down_tp.py#L576)、[计数](down_tp.py#L594)、
+[X 等 ctr](down_tp.py#L751)、[loc 槽](down_tp.py#L773)、[路由行](down_tp.py#L823)、[发 RS](down_tp.py#L852)、
+[X 一步](down_tp.py#L893)、[X 序言](down_tp.py#L943)、[Y 轮询](down_tp.py#L996)、[Y 预取](down_tp.py#L1023)、
+[发 AG](down_tp.py#L1041)、[gather](down_tp.py#L1635)；XS：[读 scale](down_tp.py#L795)、[row_scales](down_tp.py#L809)、
+[按槽乘](down_tp.py#L900)、[预取](down_tp.py#L919)、[_sum_bf16_scaled](down_tp.py#L194)。prefill 钩子：[roles](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L197)、
+[active](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L223)、[routes 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L577)、
+[loc 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L659)、[finish](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L666)、
+[RTA 打包](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L155)、[XS 收尾](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L564)。
 流式钩子：[断言](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1486)、[roles](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1933)、
 [live](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1944)、[routes 写](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1806)、
 [finish](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1966)。
@@ -864,9 +881,9 @@ buffer 与标志布局见 [docstring Naming](down_tp.py#L73)，X / Y 每步的�
 **流水线不变量**
 1. tp_reduce 的规则 1–6 加本文件的 [规则 7–10](down_tp.py#L85)（同卡跨 XCD 一致、防死锁、跨调用复用、X / Y 循环的在途访存）。
 2. C 从不等待：钩子只在 Down 末尾加 `finish`，不等任何 flag；主体的算术与 `TP=None` 时相同（PRO / SB / LAS / PG
-   只改发射次序，CW 只改列块的起点与宽度）；非 C 的 CTA 在主体前被屏蔽。
+   只改发射次序，CW 只改列块的起点与宽度），只有收尾的 RTA（舍入）与 XS（不乘行 scale）两处不同；非 C 的 CTA 在主体前被屏蔽。
 3. `ctr[s] == task_pad` ⇔ 列块 s 的 routes（与 loc）全部写穿：每个 C（含空块、填充块）恰好加一次，且在
-   `s_waitcnt vmcnt(0)` + barrier 之后（[`_signal`](down_tp.py#L560)）。
+   `s_waitcnt vmcnt(0)` + barrier 之后（[`_signal`](down_tp.py#L594)）。
 4. X 等 C(0) 与 C(q)：loc 由 prefill 的列块 0 写；流式 Down 不写 loc（launch 前已写好），等 ctr[0] 无害。
 5. X 不写 epoch；本卡自有槽由 Y 在组末写回，别人的由 gather 写回：每卡每槽每次调用恰好 +1。X 读 epoch 在它发 RS 之前，
    Y 写 epoch 在见到该 RS 之后，所以 X 读到的是本次调用的旧值。
@@ -876,29 +893,33 @@ buffer 与标志布局见 [docstring Naming](down_tp.py#L73)，X / Y 每步的�
 8. gather 与 Down 同一 stream、在其后：CTA 0 清零 ctr 时本卡所有 X 已读完 ctr，下次调用的 C 从 0 计数。
 9. landing / inbox 与 tp_reduce 共用，`flags2` / `epoch2` / `ctr` 是 Down_tp 自己的：跨路径复用同样由规则 9 保证。
 10. `AX ≤ AY`、NX / NY 为 4 的倍数、`UPW·TOPK ≤ 64`（X 一条 loc 加载放下一个 tile 的槽）、`GY·WORLD ≤ 64`（Y 一次轮询放下
-    一组）在 [`__post_init__`](down_tp.py#L375) 断言；CW 时还断言 `len(CW) == NSPLIT`、各宽 ≥ 1、`512·ΣCW == H`、不配 OS /
+    一组）在 [`__post_init__`](down_tp.py#L406) 断言；CW 时还断言 `len(CW) == NSPLIT`、各宽 ≥ 1、`512·ΣCW == H`、不配 OS /
     COPY（否则 `H % (512·NSPLIT) == 0`），UPW 的两条按每种块宽各查。PG 不配 PRO
     （[gemm2_a8w4.py](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L119)）。流式另断言 `COPY == ATOMIC`、`H == N`、
     `TOPK ∈ {topk, topk + 1}`、不开 PRO / SB / LAS（[stream_a8w4.py](../moe_gemm_2stage/gfx9_fp8/stream_a8w4.py#L1486)），
-    不配 CW（[L1204](down_tp.py#L1204)）。
+    不配 CW、RTA、XS（[L1296](down_tp.py#L1296)）；XS 不配 COPY（[L454](down_tp.py#L454)）。
+11. XS 只挪乘法、不改求和规则：X 乘的 s 与 C 不开 XS 时乘的是同一个 f32 积，按槽序 fma、舍入一次；差别只在 route 行
+    先舍入到 bf16 再乘 s。输入与次序在各卡、各次调用都相同，所以结果仍逐位一致（OS 分块与不分块也逐位相同）。
 
 **资源**：C 的 LDS / VGPR 同单卡 Down（gfx9_fp8 kernels.md 两节的资源）；SB / LAS 抬高 VGPR，配 WPE（`waves_per_eu`
-编译提示）保占用（[DownTP docstring](down_tp.py#L333)）；PG 在两遍 gather 时把第二遍留在寄存器里、到第一遍的片段读完
-（[L334](down_tp.py#L334)）。X / Y / gather 不用 LDS（流式 kernel 的 LDS 按 Down 分配，
+编译提示）保占用（[DownTP docstring](down_tp.py#L350)）；PG 在两遍 gather 时把第二遍留在寄存器里、到第一遍的片段读完
+（[L334](down_tp.py#L351)）。X / Y / gather 不用 LDS（流式 kernel 的 LDS 按 Down 分配，
 X / Y 只写 LUT 表）；整个 launch 的 VGPR 取各角色的最大值，X / Y 的用量未测（X 每 wave 持下一步 UX·TOPK 份 16 B，
-Y 持 UPW·WORLD 份）。workspace（[`_Workspace`](../../mega_moe_tp_gfx942.py#L649)）：`inbox` 至少 WORLD·rps₂ 行、
+XS 另 2 字；Y 持 UPW·WORLD 份）。RTA / XS 省 C 收尾的 VALU：主循环一次迭代（两个 64 列块）每 wave ds DP 511 → 447 条
+（RTA、XS 各 −32）、VGPR 248 → 235，Qwen tp4 241 → 190、VGPR 128 → 117；ds AR 配 SB / LAS 开 XS 时 VGPR 250 → 276（每 SIMD
+1 wave，Down 慢 1.27–1.48 倍；WPE 2 压到 256 也不比只开 RTA 快），所以 ds AR 只开 RTA。workspace（[`_Workspace`](../../mega_moe_tp_gfx942.py#L659)）：`inbox` 至少 WORLD·rps₂ 行、
 `flags2` [slots₂·(WORLD + 1) + 512] int32、`epoch2` [slots₂]、`ctr` 64 字（+ TRACE / STAMP 的时间戳），slots₂ = 16·tpq。
 
-## token 分块 + SDMA one-shot 求和（[down_tp.py](down_tp.py#L973)、[sdma.py](sdma.py#L183)）
+## token 分块 + SDMA one-shot 求和（[down_tp.py](down_tp.py#L1061)、[sdma.py](sdma.py#L183)）
 (2, 2560) ar 的 prefill 批 M ≥ 8192 且各卡都有 SDMA 队列时，Down_tp 按 token 切块：每块一次 one-shot Down_tp
 （`OS`：两卡，只有 C 与 X，没有 Y、不用 inbox；列块等宽，CWD = H/S：OS 不配 CW），X 把本卡 partial 写穿进本卡 out；
 一个列块的 X 都写完，本卡 SDMA 队列就把这一列块拷进对卡 landing，拷贝与后面块的计算重叠。最后的 gather
 （`compile_tp_gather(OS=1)`，launch 名仍是 `a8w4_tp_reduce`）在每卡把 out 与 landing 两份 partial 按 f32 相加、舍入一次：
 与不分块路径逐位相同。
-选块在层的 [`_chunks`](../../mega_moe_tp_gfx942.py#L1687)：[CHUNK_SPEC](../../mega_moe_tp_gfx942.py#L560) 给切点 0.78·M
-（[`_chunk_starts`](../../mega_moe_tp_gfx942.py#L633) 取整到 WORLD·TT = 16 的倍数、去掉空块；M 8192 切成 [0, 6384)、
+选块在层的 [`_chunks`](../../mega_moe_tp_gfx942.py#L1697)：[CHUNK_SPEC](../../mega_moe_tp_gfx942.py#L570) 给切点 0.78·M
+（[`_chunk_starts`](../../mega_moe_tp_gfx942.py#L643) 取整到 WORLD·TT = 16 的倍数、去掉空块；M 8192 切成 [0, 6384)、
 [6384, 8192)）与 NX 96，其余字段同「流式跨卡求和」节 (2, 2560) 的 prefill 行，再改 NY = NYT = 0。队列在
-[`_Workspace.sdma_table`](../../mega_moe_tp_gfx942.py#L795) 首次调用时建（集体操作；CUDA graph 捕获中首次遇到则本次
+[`_Workspace.sdma_table`](../../mega_moe_tp_gfx942.py#L805) 首次调用时建（集体操作；CUDA graph 捕获中首次遇到则本次
 不分块），建不成就不分块。`CHUNKED` 的 Gate/Up 与 Down 把 `num_valid_ids` 换成块的描述行：位置 j < desc[4] 的排序块是
 desc[8 + j]（[chunk_block](../moe_gemm_2stage/gfx9_fp8/common_a8w4.py#L158)），task_num 取
 [chunk_bound](../moe_gemm_2stage/gfx9_fp8/chunks_a8w4.py#L47)，Down 的 t_lo / t_hi / c 取 desc[1..3]。
@@ -945,7 +966,7 @@ def a8w4_down_prefill_bm64_tp(<Down 的参数>, desc_c, out, ctr, tab3, epoch, e
     elif role == X:                                  # 块 c 的 tile [t_lo/TT, ⌈t_hi/TT⌉) 里第 j、j + cnt、… 个
         if q == 0 and j == 0 and wave == 0: plan_os()   # 先于等待：提交块 c 的拷贝
         wait_until(sys_load(ctr[16·c]), sys_load(ctr[16·c + q]), 到齐=都等于 task_pad); gl.barrier()
-        for 每个 tile、每步: part = route_sum(…); sys_store(out@rank[t, cols], part)   # 写穿：本卡队列读它
+        for 每个 tile、每步: part = route_sum(…)（XS：route_sum_s）; sys_store(out@rank[t, cols], part)   # 写穿：本卡队列读它
         xdone()
 def plan_os():                                       # o = 1 − rank
     R_c.CEP[o] += 1; e_o = R_c.CEP[o] & 低 30 位    # 本次调用的块纪元（gather 收尾前 CEP[o] = CEP[rank] + 1）
@@ -1021,16 +1042,16 @@ gather（全部块的 Down 之后）：
             → G 项的 out 与 landing 读全部先发 → out 写（普通）
   CTA 0 wave 0：轮询 done（有界）→ 放弃：放行 POLL、再等、err |= 1 → barrier → CEP[rank] += 1（每块）
 ```
-关键代码：[X 先提交](down_tp.py#L709)、[X 等 ctr](down_tp.py#L711)、[X 写 out](down_tp.py#L808)、
-[块 0 要空闲队列](down_tp.py#L1017)、[逐列块的包](down_tp.py#L1046)、[提交](down_tp.py#L1068)、[XCN 计数](down_tp.py#L1092)、
-[写 TRG](down_tp.py#L1122)、[gather 一组](down_tp.py#L1345)、[查 PSN](down_tp.py#L1387)、[两项求和](down_tp.py#L1405)、
-[放行 POLL](down_tp.py#L1282)、[推进 CEP](down_tp.py#L1287)。SDMA 包与 ring：[poll](sdma.py#L92)、[copy2d](sdma.py#L106)、
+关键代码：[X 先提交](down_tp.py#L749)、[X 等 ctr](down_tp.py#L751)、[X 写 out](down_tp.py#L880)、
+[块 0 要空闲队列](down_tp.py#L1105)、[逐列块的包](down_tp.py#L1134)、[提交](down_tp.py#L1156)、[XCN 计数](down_tp.py#L1180)、
+[写 TRG](down_tp.py#L1210)、[gather 一组](down_tp.py#L1437)、[查 PSN](down_tp.py#L1479)、[两项求和](down_tp.py#L1497)、
+[放行 POLL](down_tp.py#L1374)、[推进 CEP](down_tp.py#L1379)。SDMA 包与 ring：[poll](sdma.py#L92)、[copy2d](sdma.py#L106)、
 [fence](sdma.py#L134)、[place](sdma.py#L156)、[commit](sdma.py#L227)。CHUNKED 钩子：
-[Gate/Up](../moe_gemm_2stage/gfx9_fp8/gemm1_a8w4.py#L675)、[Down](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L198)、
-[块的 token](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L128)。
+[Gate/Up](../moe_gemm_2stage/gfx9_fp8/gemm1_a8w4.py#L675)、[Down](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L214)、
+[块的 token](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py#L132)。
 
-**命名**：布局见 [docstring Naming](down_tp.py#L73) 与 [常量](down_tp.py#L185)；R_c 是块 c 的区，e 是本次块纪元，
-o = 1 − rank，NBYTES 见 [`_os_submit_bytes`](down_tp.py#L192)，s1..s3 / nags 是 gather 收的块首 tile 与块数。
+**命名**：布局见 [docstring Naming](down_tp.py#L73) 与 [常量](down_tp.py#L187)；R_c 是块 c 的区，e 是本次块纪元，
+o = 1 − rank，NBYTES 见 [`_os_submit_bytes`](down_tp.py#L209)，s1..s3 / nags 是 gather 收的块首 tile 与块数。
 | 标志 | 谁写 → 谁等 | 含义 |
 |---|---|---|
 | CEP[o] / CEP[rank] | plan_os / gather 收尾各 +1 | 块纪元；调用中前者 = 后者 + 1 |
@@ -1042,7 +1063,7 @@ o = 1 − rank，NBYTES 见 [`_os_submit_bytes`](down_tp.py#L192)，s1..s3 / nag
 | PSN[s] | 卡 s 放弃时 → 对卡 gather | 带 POISON 的纪元：结果不可信 |
 
 **流水线不变量**
-1. 逐位：X 的 partial 是不分块路径的同一个 route_sum；gather 的两项 f32 相加、舍入一次，即 owner 的 rank_sum，两卡结果相同。
+1. 逐位：X 的 partial 是不分块路径的同一个 route_sum（XS 时 route_sum_s）；gather 的两项 f32 相加、舍入一次，即 owner 的 rank_sum，两卡结果相同。
 2. 块 c 的 token 的 route 都在块 ≤ c 的 launch 里算完（规则 11）：一个 expert 内排序保持 token 顺序，route 所在排序块的
    块首 token 不晚于它；块 c 的排序块只含 token ≥ t_lo 的 route，量化从 t_lo·topk 起即覆盖；折叠 shared 在块 0 的 Down 前 join。
 3. 列块 q 的拷贝在它的 X 全部写穿之后：每个 X CTA 在 vmcnt(0) + barrier 之后才计入 XCN[q]，计满才写 TRG[q]。
@@ -1053,13 +1074,13 @@ o = 1 − rank，NBYTES 见 [`_os_submit_bytes`](down_tp.py#L192)，s1..s3 / nag
 7. 队列每设备共享（[sdma.py 规则 1](sdma.py#L25)），同设备的各实例须在同一 stream 上：一次调用的提交从空闲队列开始
    （块 0 检查），合计 ≤ RING_BYTES/2，gather 收尾等它们做完。
 8. 放弃不卡死：最后的 X 总写 TRG（放弃过则带 POISON），gather 收尾放弃时再放行全部 TRG 与 RDY，POLL 掩码只比低 30 位，
-   所以队列总能排空；PSN 把放弃告诉对卡的 gather。块 0 遇到不空闲的队列不提交、置 err；[`reset()`](../../mega_moe_tp_gfx942.py#L813) 重建队列
+   所以队列总能排空；PSN 把放弃告诉对卡的 gather。块 0 遇到不空闲的队列不提交、置 err；[`reset()`](../../mega_moe_tp_gfx942.py#L823) 重建队列
    （desc 原地重写，CUDA graph 仍有效）。
 9. gather 与各块的 Down 同一 stream、在其后：CTA 0 清零 ctr 时本卡所有 X 已读完 ctr。
 
-**资源**：flags2 之后 MAX_CHUNKS·CHUNK_WORDS = 4·128 字（[flag_words](down_tp.py#L211)），ctr 每块 16 字、共 64 字
-（[ctr_words](down_tp.py#L216)），tab3 [4, 2]。一块的提交 NBYTES = ⌈4·(6 + 34·S + 4) / 64⌉·64 B（S = 5 时 768 B），
+**资源**：flags2 之后 MAX_CHUNKS·CHUNK_WORDS = 4·128 字（[flag_words](down_tp.py#L228)），ctr 每块 16 字、共 64 字
+（[ctr_words](down_tp.py#L233)），tab3 [4, 2]。一块的提交 NBYTES = ⌈4·(6 + 34·S + 4) / 64⌉·64 B（S = 5 时 768 B），
 4 块合计 ≤ RING_BYTES/2 = 32 KiB（断言）。队列：每设备默认在 xGMI 引擎 2 / 4 / 6 上各一条（[SdmaQueues](sdma.py#L540)：
 ring 64 KiB 与 4 KiB 指针页在本卡显存），本卡用 tab3[3][0] 指向的第 0 条，即对卡那条（引擎取 KFD 推荐的，
 [push_order](sdma.py#L389)；设了 `AITER_MEGA_TP_SDMA_ENGINES` 则按它）。X / gather 不用 LDS，a8w4_chunk_blocks 的 LDS 64·CHUNKS B；desc int32
-[CHUNKS, 8 + grid + 1024]，按 (M, 切点, grid) 缓存（[`_chunk_desc`](../../mega_moe_tp_gfx942.py#L1807)）。
+[CHUNKS, 8 + grid + 1024]，按 (M, 切点, grid) 缓存（[`_chunk_desc`](../../mega_moe_tp_gfx942.py#L1816)）。

@@ -164,6 +164,8 @@ from .tp_reduce import (
     POISON,
     SYS,
     _ballot_any,
+    _bf16_pair,
+    _f32_pairs,
     _loop,
     _spin,
     _store,
@@ -187,6 +189,21 @@ TILE_TOKENS = (4, 8, 16, 32, 64)
 # RDY + o, and per column block q < NSPLIT_MAX TRG[q] / ARR[q] / SNT[q] / XCN[q] at TRG / ARR / SNT / XCN + q.
 MAX_CHUNKS = 4
 CHUNK_WORDS, CEP, PSN, RDY, TRG, ARR, SNT, XCN = 128, 4, 12, 16, 32, 48, 64, 80
+
+
+def _sum_bf16_scaled(rows, scales):
+    """``DownTP.XS``: the f32 sum of BF16 rows (lists of 4 words: 8 columns) times their row scales (``scales``: f32
+    bits, one per row) in list order, ``acc = fma(scale, row, acc)``, rounded once -> 4 words.
+    """
+    total = None
+    for words, bits in zip(rows, scales):
+        scale = bits.bitcast(fx.Float32)
+        values = _f32_pairs(words)
+        if total is None:
+            total = [v * scale for v in values]
+        else:
+            total = [fx.Float32(fx.fma(v, scale, t)) for v, t in zip(values, total)]
+    return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
 
 
 def _os_submit_bytes(nsplit, stamps=0):
@@ -341,6 +358,18 @@ class DownTP:
     block's reduce-scatter (and all-gather) follows the Down instead of hiding under it: a narrow last block
     shortens that tail without more blocks (each one more prologue of every compute workgroup). The reduce / owner
     workgroups and the gather take one branch per width.
+
+    Arithmetic of the prefill Down's route rows (not with ``COPY``; other bits than the Down kernel without ``TP``,
+    still deterministic and the same on every rank): ``RTA`` rounds the compute workgroups' route rows to BF16 to
+    nearest, ties away from zero (``(bits + 0x8000) >> 16``, finite values; one add per value instead of RNE's two).
+    ``XS``: the compute workgroups store the route rows without the row scale (activation scale times routing
+    weight; the channel factor only), and the reduce workgroups multiply each route row by it while they sum
+    (``acc = fma(scale, row, acc)`` in slot order, rounded once): the scale of slot k < ``TPArgs.topk`` of token t is
+    ``x_scale[t, k] * sorted_weights[loc[t, k]]`` (the f32 product the compute workgroups take without ``XS``), 1
+    for a folded shared expert's column (its rows are scaled by the shared expert's own Down) and 0 for a missing
+    route. ``XS`` moves registers from the compute workgroups' block loop to the reduce workgroups' sum: with ``SB``
+    / ``LAS`` (DeepSeek-V4.1 TP4's ``DOWN_TUNE``) the kernel then takes 276 VGPRs (one wave per SIMD), 256 with
+    ``WPE`` 2.
     """
 
     WORLD: int
@@ -371,6 +400,8 @@ class DownTP:
     CW: tuple = ()
     OWNER: int = OWN_TILE
     AG: int = 1
+    RTA: int = 0
+    XS: int = 0
 
     def __post_init__(self):
         assert self.WORLD in (2, 4, 8), self.WORLD
@@ -418,6 +449,9 @@ class DownTP:
             self.OS,
             self.TRACE,
         )
+        # XS: the reduce workgroups scale the route rows (COPY has no route rows).
+        assert self.RTA in (0, 1) and self.XS in (0, 1), (self.RTA, self.XS)
+        assert not (self.XS and self.COPY), (self.XS, self.COPY)
 
     def _rows(self):
         """Rows a reduce workgroup sums per token: the ``TOPK`` routes, one with ``COPY``."""
@@ -686,6 +720,12 @@ class DownTP:
         ep_rsrc = _rsrc(_address(a.p_epoch), g["slots"] * 4)
         if not self.COPY:
             loc_rsrc = _rsrc(_address(a.p_loc), M * (TOPK * 4))
+        if self.XS:
+            TR = a.topk
+            sc_rsrc = _rsrc(_address(a.p_a_scale), M * (TR * 4))
+            # Read at the sorted rows of loc only (a chunk's blocks may lie past its launch's task_num): no
+            # bound but _DROP's.
+            sw_rsrc = _rsrc(_address(a.p_weights), _DROP)
         if self.OS:
             ctr_rsrc = _rsrc(_address(a.p_ctr), ctr_words(True) * 4)
             cbase = a.chunk * NSPLIT_MAX
@@ -752,6 +792,34 @@ class DownTP:
             offset = ok.select(token * (TOPK * 4) + lk * 4, fx.Int32(_DROP))
             return fx.Int32(_load(loc_rsrc, offset, 0, 1, aux=SYS)[0])
 
+        def scale_load(i, loc):
+            """``XS``: this lane's x_scale and sorted weight of tile i (``loc``: the lane's ``loc_load``), raw words
+            (0 for a missing route, a folded shared expert's column and lanes past the tile).
+            """
+            idx = wave + 4 * lu
+            t0, end, _ = self._span(tile_of(i), g, M)
+            token = t0 + idx // CH
+            ok = (lane < UPW * TOPK) & (i < n) & (token < end) & (idx < UNITS)
+            ok = ok & (lk < TR) & (loc >= 0)
+            drop = fx.Int32(_DROP)
+            ms = _load(sc_rsrc, ok.select(token * (TR * 4) + lk * 4, drop), 0, 1)[0]
+            sw = _load(sw_rsrc, ok.select(loc * 4, drop), 0, 1)[0]
+            return [fx.Int32(ms), fx.Int32(sw)]
+
+        def row_scales(loc, ms, sw):
+            """``XS``: this lane's row scale (f32 bits): x_scale * sorted weight, 1 for a shared expert's column,
+            0 for a missing route."""
+            routed = ms.bitcast(fx.Float32) * sw.bitcast(fx.Float32)
+            scale = (lk < TR).select(routed, fx.Float32(1.0))
+            return (loc >= 0).select(scale, fx.Float32(0.0)).bitcast(fx.Int32)
+
+        def lane_word(value, at):
+            return fx.Int32(
+                rocdl.readlane(
+                    fx.Int32.ir_type, value.ir_value(), fx.Int32(at).ir_value()
+                )
+            )
+
         def step_loads(i, s, slots):
             words = []
             for u in range(s * UX, (s + 1) * UX):
@@ -802,7 +870,11 @@ class DownTP:
                 )
 
         def body(i, state):
-            words, loc_i, loc_next = state[:-2], state[-2], state[-1]
+            if self.XS:
+                words, loc_i, loc_next = state[:-4], state[-4], state[-3]
+                scales = row_scales(loc_i, state[-2], state[-1])
+            else:
+                words, loc_i, loc_next = state[:-2], state[-2], state[-1]
             tile = tile_of(i)
             if self.OS:
                 # One-shot: this rank's partials into its own out, written through (its SDMA queue reads them).
@@ -817,6 +889,7 @@ class DownTP:
                     address = (owner == p).select(inbox_addr[p], address)
                 dest = _rsrc(address, g["inbox_bytes"])
             loc_far = None
+            sc_next = []
             for s in range(STEPS):
                 rows = [
                     [fx.Uint32(w) for w in words[4 * m : 4 * m + 4]]
@@ -824,6 +897,17 @@ class DownTP:
                 ]
                 if self.COPY:
                     partials = rows
+                elif self.XS:
+                    partials = [
+                        _sum_bf16_scaled(
+                            rows[v * TOPK : (v + 1) * TOPK],
+                            [
+                                lane_word(scales, (s * UX + v) * TOPK + k)
+                                for k in range(TOPK)
+                            ],
+                        )
+                        for v in range(UX)
+                    ]
                 else:
                     partials = [
                         _sum_bf16(rows[v * TOPK : (v + 1) * TOPK]) for v in range(UX)
@@ -831,6 +915,8 @@ class DownTP:
                 if s + 1 < STEPS:
                     words = step_loads(i, s + 1, loc_i)  # next step of this tile
                 else:
+                    if self.XS:
+                        sc_next = scale_load(i + 1, loc_next)  # the next tile's scales
                     words = step_loads(
                         i + 1, 0, loc_next
                     )  # first step of the next tile
@@ -852,10 +938,12 @@ class DownTP:
                         )
             if self.DRY != 2 and not self.OS:
                 _when((i % G == G - 1) | (i == n - 1), lambda: release(i))
-            return words + [loc_next, loc_far]
+            return words + [loc_next, loc_far] + sc_next
 
         loc0 = loc_load(fx.Int32(0))
         start = step_loads(fx.Int32(0), 0, loc0) + [loc0, loc_load(fx.Int32(1))]
+        if self.XS:
+            start += scale_load(fx.Int32(0), loc0)
         # Nothing in flight into the loop: its waits count only the previous iteration's memory operations.
         rocdl.s_waitcnt(vmcnt=0)
         _loop_carry(0, n, 1, start, body)
@@ -1133,7 +1221,8 @@ class DownTP:
 @dataclass
 class TPArgs:
     """The streamed Down kernel's arguments its TP roles use (``DownTP.finish``; ``t_lo`` / ``t_hi`` / ``chunk``:
-    the token chunk of an ``OS`` Down)."""
+    the token chunk of an ``OS`` Down; ``p_a_scale`` / ``p_weights`` / ``topk``: ``DownTP.XS``'s row scales, the
+    prefill Down's ``x_scale`` f32 [M, topk] and ``sorted_weights``)."""
 
     p_loc: object
     p_routes: object
@@ -1150,6 +1239,9 @@ class TPArgs:
     t_lo: object = None
     t_hi: object = None
     chunk: object = None
+    p_a_scale: object = None
+    p_weights: object = None
+    topk: object = None
 
 
 @functools.cache
@@ -1201,7 +1293,7 @@ def compile_down_stream_tp(
     argument (the result ``out``: zeroed or holding the shared expert's rows). ``PIPE``, ``SLIM``, ``K_REAL``: as the
     streaming Down's.
     """
-    assert not tp.CW, tp
+    assert not (tp.CW or tp.RTA or tp.XS), tp
     return compile_a8w4_down_stream(
         N=N,
         K=K,
