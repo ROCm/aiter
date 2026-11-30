@@ -499,8 +499,17 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
                 y.view(m, g * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
             )
             return q.view(m, g, n), s
-    y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
-    y_scale = torch.empty((m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    if kernel_name is not None and kernel_name.startswith("flydsl_mxfp8_4w_"):
+        # the 4-wave kernel writes the codes and the scales into one buffer
+        nq = m * g * n
+        buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=x.device)
+        y8 = buf[:nq].view(dtypes.fp8).view(m, g, n)
+        y_scale = buf[nq:].view(torch.float8_e8m0fnu).view(m, g * n // 32)
+    else:
+        y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
+        y_scale = torch.empty(
+            (m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device
+        )
     run_bmm_a8w8_mxfp8(
         x,
         wo_a,

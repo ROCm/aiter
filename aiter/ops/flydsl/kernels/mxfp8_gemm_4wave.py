@@ -408,7 +408,17 @@ class ScaleGatherLDS:
         b_rows,
         n_a,
         n_b,
+        a_rowmajor=False,
+        a_row_bytes=0,
     ):
+        # a_rowmajor: A's scales row-major (a_row_bytes per row, a batch's K / 32 bytes at
+        # a column offset): per block each wave issues one ``buffer_load_dword ... lds`` per
+        # group (lane L: row L / 2, bytes 4 (L % 2) .. +3 of the block's 8, so a row's 8
+        # bytes land contiguous), W's waves the same four loads over the shuffled groups
+        # (byte-identical LDS to the dwordx4 gather)
+        self.a_rowmajor = a_rowmajor
+        self.a_row_bytes = a_row_bytes
+        self.lane_id = lane_id
         self.row_i32 = (K // 256) * 64  # dwords per 32-row group
         self.wave_id = wave_id
         self.n_a = (
@@ -418,11 +428,15 @@ class ScaleGatherLDS:
         row_bytes = K // 32
         # the shuffled scale layout interleaves a 32-row group, so the bound is whole groups
         # (the quantizer pads the rows to 32; a bound of M rows zeroes the last group's scales)
-        a_rows = (a_rows + 31) // 32 * 32
+        if a_rowmajor:
+            a_bytes = a_rows * a_row_bytes  # rows past M read zero (their output is dropped)
+        else:
+            a_rows = (a_rows + 31) // 32 * 32
+            a_bytes = a_rows * row_bytes
         # aiter's create_buffer_resource returns the raw !llvm.ptr<8> resource
         self.a_rsrc = fx.as_ir_value(
             _buffer_ops.create_buffer_resource(
-                a_scale, max_size=False, num_records_bytes=a_rows * row_bytes
+                a_scale, max_size=False, num_records_bytes=a_bytes
             )
         )
         self.b_rsrc = fx.as_ir_value(
@@ -454,6 +468,26 @@ class ScaleGatherLDS:
         return _uniform_i32(base_tile // fx.Int32(32))
 
     def set_tile_voff(self, G):
+        if const_expr(self.a_rowmajor):
+            self._set_tile_voff_rowmajor(*G)
+            return
+        self._set_tile_voff_shuffled(G)
+
+    def _set_tile_voff_rowmajor(self, G, a_col):
+        """Row-major A: the four per-lane offsets of the wave's groups (A: row group * 32 +
+        L % 32 of the scale rows, plus the batch column ``a_col``; W: the shuffled group's
+        dword L), the K-block folded out as in the shuffled case."""
+        half = fx.arith.select(self._is_a, fx.Int32(self.n_a), fx.Int32(self.n_b))
+        L = self.lane_id
+        lane_a = (L // 2) * fx.Int32(self.a_row_bytes) + (L % 2) * fx.Int32(4)
+        self._voff_p = []
+        for p in range_constexpr(4):
+            grp = fx.Int32(G) + fx.Int32(p // 2) * half + fx.Int32(p % 2)
+            va = grp * fx.Int32(32 * self.a_row_bytes) + lane_a + fx.Int32(a_col)
+            vb = (grp * fx.Int32(self.row_i32) + L) * fx.Int32(4)
+            self._voff_p.append(fx.as_ir_value(fx.arith.select(self._is_a, va, vb)))
+
+    def _set_tile_voff_shuffled(self, G):
         """This tile's per-lane gather offset with the K-block folded out (it rides
         the uniform soffset instead): computed once per tile, so the K loop carries
         no per-gather voffset math. Lane blocks 0 / 1 = the wave's groups of the first
@@ -468,8 +502,19 @@ class ScaleGatherLDS:
     def gather_soff(self, m0_s, soff):
         """The gather of one scale block: the K-block byte offset in the uniform soffset,
         the slot's LDS address precomputed (m0_s)."""
-        asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"
         soff_v = fx.Int32(soff) if isinstance(soff, int) else soff
+        if const_expr(self.a_rowmajor):
+            # A: 8 bytes per row per 256-K block (soff / 32); W: 256 bytes (soff)
+            soff_r = _uniform_i32(fx.arith.select(self._is_a, soff_v // fx.Int32(32), soff_v))
+            for p in range_constexpr(4):
+                _asm_void(
+                    [fx.as_ir_value(m0_s), self._voff_p[p], self._rsrc, soff_r],
+                    f"s_add_u32 m0, $0, {p * 256}\nbuffer_load_dword $1, $2, $3 offen lds",
+                    "s,v,s,s",
+                    _M0_CLOBBER,
+                )
+            return
+        asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"
         _asm_void(
             [fx.as_ir_value(m0_s), self._voff_g, self._rsrc, _uniform_i32(soff_v)],
             asm,
@@ -482,10 +527,19 @@ class ScaleLoaderLDS:
     """The wave's scale dwords of a block: lane (klane, r) reads the dword of group
     (half, gi) at its (klane, mlane) position -- the layout the MFMA wants."""
 
-    def __init__(self, n_tiles, lane_id, quarter, lds_base_ptr, region_off):
+    def __init__(self, n_tiles, lane_id, quarter, lds_base_ptr, region_off, rowmajor=False):
         assert n_tiles % _PACK == 0
         self.n_groups = n_tiles // _PACK
         self.lane_id = lane_id
+        # rowmajor: a group's 256 bytes hold row r's 8 block bytes at 8 r; lane (k_l = L / 16,
+        # n_l = L % 16) packs (row n_l, col k_l), (row n_l + 16, col k_l), (row n_l, col
+        # k_l + 4), (row n_l + 16, col k_l + 4) -- the shuffled dword -- out of two
+        # ds_read_b64 (rows n_l, n_l + 16) by three v_perm_b32
+        self.rowmajor = rowmajor
+        if rowmajor:
+            kl = lane_id // 16
+            # perm(S0 = row n_l + 16 dword, S1 = row n_l dword): bytes [S1.k, S0.k, S1.k, S0.k]
+            self._sel = kl | ((kl + 4) << 8) | (kl << 16) | ((kl + 4) << 24)
         self._region_base = (
             fx.Int32(fx.ptrtoint(lds_base_ptr))
             + fx.Int32(region_off)
@@ -493,6 +547,8 @@ class ScaleLoaderLDS:
         )
 
     def read_half(self, slot, half):
+        if const_expr(self.rowmajor):
+            return self._read_half_rowmajor(slot, half)
         L = self.lane_id
         base = (
             self._region_base
@@ -508,6 +564,28 @@ class ScaleLoaderLDS:
             out.append(
                 fx.Int32(_llvm.LoadOp(fx.Int32.ir_type, lds_ptr, alignment=4).result)
             )
+        return out
+
+    def _read_half_rowmajor(self, slot, half):
+        L = self.lane_id
+        base = (
+            self._region_base
+            + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
+            + fx.Int32((L % 16) * 8)
+        )
+        vec2 = _ir.VectorType.get([2], fx.Int32.ir_type)
+        out = []
+        for gi in range_constexpr(self.n_groups):
+            blk = half * 2 + gi
+            rows = []
+            for j in range_constexpr(2):  # rows n_l and n_l + 16
+                lds_ptr = _llvm.inttoptr(
+                    _lds_ptr_t(), fx.as_ir_value(base + fx.Int32(blk * 256 + j * 128))
+                )
+                rows.append(Vec(_llvm.LoadOp(vec2, lds_ptr, alignment=8).result))
+            lo = fx.Int32(_rocdl.perm_b32(rows[1][0], rows[0][0], self._sel))  # cols k
+            hi = fx.Int32(_rocdl.perm_b32(rows[1][1], rows[0][1], self._sel))  # cols k + 4
+            out.append(fx.Int32(_rocdl.perm_b32(hi, lo, fx.Int32(0x05040100))))
         return out
 
     def read(self, slot):
@@ -554,7 +632,14 @@ class StoreCLds:
         n_a,
         n_b,
         nt=False,
+        quant=False,
     ):
+        # quant: group-32 MXFP8 quant of the bf16 values in the read-back (a slab lane holds
+        # 8 bf16 of one row; the 4 lanes of a DPP quad are one 32-column group), e4m3 codes
+        # to C [rows, cols] and the e8m0 bytes row-major [rows, cols / 32] right after them
+        # in the same buffer -- bit-matching quantize_fp8 of the bf16 output (amax floored
+        # at 1e-10, scale ceil_pow2(amax / 448), RNE codes)
+        self.quant = quant
         self.c_cols = c_cols
         self.c_rows = c_rows
         self.c_idx_fn = c_idx_fn
@@ -567,9 +652,20 @@ class StoreCLds:
         self.cpol = (
             2 if nt else 0
         )  # gfx950 buffer_store bits: 0x2 = nt (streaming, write-once output)
-        self.rsrc = _buffer_ops.create_buffer_resource(
-            C, max_size=False, num_records_bytes=c_rows * c_cols * 2
-        )
+        if quant:
+            self.rsrc = _buffer_ops.create_buffer_resource(
+                C, max_size=False, num_records_bytes=c_rows * c_cols
+            )
+            self.s_rsrc = _buffer_ops.create_buffer_resource(
+                C,
+                max_size=False,
+                num_records_bytes=c_rows * (c_cols // 32),
+                base_byte_offset=c_rows * c_cols,
+            )
+        else:
+            self.rsrc = _buffer_ops.create_buffer_resource(
+                C, max_size=False, num_records_bytes=c_rows * c_cols * 2
+            )
         lane = fx.thread_idx.x % 64
         g = lane // 16
         r = lane % 16
@@ -597,6 +693,13 @@ class StoreCLds:
         self.st_off = (
             r2 * c_cols + q * 8
         ) * 2  # the per-lane part of the store byte offset
+        if quant:
+            self.st_off = r2 * c_cols + q * 8  # e4m3: one byte per column
+            # the group's scale byte, stored by the quad's first lane (the others' offset
+            # is pushed past the buffer and dropped)
+            self.s_off = fx.arith.select(
+                q % 4 == 0, r2 * (c_cols // 32) + q // 4, fx.Int32(0x40000000)
+            )
 
     @property
     def n_thunks(self):
@@ -620,11 +723,64 @@ class StoreCLds:
         )
         vec4 = _ir.VectorType.get([4], fx.Int32.ir_type)
         data = Vec(_llvm.LoadOp(vec4, ptr, alignment=16).result)
+        if const_expr(self.quant):
+            self._quant_store(data, base_row + ti * 16 + h * self.rows_per_read, base_col)
+            return
         off = (
             (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
         ) * 2 + self.st_off
         _buffer_ops.buffer_store(
             data, self.rsrc, off, offset_is_bytes=True, cache_modifier=self.cpol
+        )
+
+    def _quant_store(self, data, row0, base_col):
+        from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+
+        from .dpp_utils import update_dpp_i32
+        from .quant_utils import emit_mx_e8m0_scale
+
+        words = [fx.Int32(data[i]) for i in range_constexpr(4)]
+        amax = fx.Float32(0.0)
+        for w in words:
+            # a bf16's f32 value: low half << 16, high half masked in place (exact)
+            lo = (w << fx.Int32(16)).bitcast(fx.Float32)
+            hi = (w & fx.Int32(-65536)).bitcast(fx.Float32)
+            amax = fx.maxnumf(amax, abs(lo))
+            amax = fx.maxnumf(amax, abs(hi))
+        for ctrl in (0xB1, 0x4E):  # quad_perm [1,0,3,2], [2,3,0,1]: the group's 4 lanes
+            a32 = amax.bitcast(fx.Int32)
+            sw = fx.Int32(update_dpp_i32(a32, a32, ctrl, 0xF, 0xF, True))
+            amax = fx.maxnumf(amax, sw.bitcast(fx.Float32))
+        amax = fx.maxnumf(amax, fx.Float32(1e-10))
+        e8 = emit_mx_e8m0_scale(
+            amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
+        )
+        scale = (fx.Int32(e8) << fx.Int32(23)).bitcast(fx.Float32)
+        codes = []
+        for d in range_constexpr(2):
+            pk = fx.full(2, 0, fx.Int16).ir_value()
+            for half in range_constexpr(2):
+                pair = Vec.from_elements([words[2 * d + half]], fx.Int32).bitcast(
+                    fx.BFloat16
+                )
+                pk = _rocdl.cvt_scalef32_pk_fp8_bf16(
+                    _T.vec(2, _T.i16), pk, pair.ir_value(), scale.ir_value(), half
+                )
+            codes.append(Vec(pk).bitcast(fx.Int32)[0])
+        off = row0 * self.c_cols + base_col + self.st_off
+        _buffer_ops.buffer_store(
+            Vec.from_elements(codes, fx.Int32),
+            self.rsrc,
+            off,
+            offset_is_bytes=True,
+            cache_modifier=self.cpol,
+        )
+        s_off = row0 * (self.c_cols // 32) + base_col // 32 + self.s_off
+        _buffer_ops.buffer_store(
+            fx.Int8(fx.arith.trunci(_T.i8, fx.as_ir_value(fx.Int32(e8)))),
+            self.s_rsrc,
+            s_off,
+            offset_is_bytes=True,
         )
 
     def thunks(self, c_frag, base_row, base_col):
@@ -665,6 +821,10 @@ def compile_mxfp8_gemm_4w(
     store_nt: bool = False,
     tiles: tuple = (4, 4),
     grid_max: int = 256,
+    batch: int = 1,
+    n_per_batch: int = 0,
+    a_scale_rowmajor: bool = False,
+    fuse_quant: bool = False,
 ):
     """``store_nt`` = non-temporal output stores (pays when the output is larger than the
     256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
@@ -685,6 +845,22 @@ def compile_mxfp8_gemm_4w(
     and the new accumulators share the 256 AGPRs half and half). Scale blocks are
     gathered one block ahead (at even steps) and read at the following odd step."""
     N_TILES_A, N_TILES_B = tiles
+    # batch > 1: a batched GEMM C[M, b, N] = A[M, b, K] @ W[b, N, K]^T run as one GEMM over
+    # N_total = batch * n_per_batch columns: W [b, N, K] preshuffled, its (expanded) scales
+    # and C [M, b * N] are laid out as the dense N_total case; only A differs -- a column
+    # tile of batch b = col // n_per_batch reads rows of A[:, b, :] (row stride batch * K) and
+    # the A scales of batch b (shuffled per batch, stacked [b, M_pad, K / 32]).
+    BATCH = batch
+    N_PER_B = n_per_batch
+    assert BATCH == 1 or (N_PER_B > 0 and N_PER_B % PARENT_N == 0), (batch, n_per_batch)
+    LDA = BATCH * K  # A row stride in bytes
+    # a_scale_rowmajor: A_scale is the row-major e8m0 [M, batch * K / 32] (the quantizer's
+    # output) instead of the shuffled layout -- the kernel gathers and reorders it itself
+    A_SCALE_RM = bool(a_scale_rowmajor)
+    A_SCALE_ROW_BYTES = BATCH * K // 32
+    # fuse_quant: C is a byte buffer of e4m3 codes [M, N] followed by the e8m0 scales
+    # [M, N / 32] (StoreCLds quant)
+    FUSE_Q = bool(fuse_quant)
     assert tiles in ((4, 4), (2, 4), (2, 2)), tiles  # the layouts ``launch_plan`` runs
     BLOCK_M = 64 * N_TILES_A
     BLOCK_N = 64 * N_TILES_B
@@ -707,7 +883,10 @@ def compile_mxfp8_gemm_4w(
     GRID_MAX = grid_max
     # v5: the row-stationary MFMA order with the scale-gather address accumulators
     name = (f"flydsl_mxfp8_4wave_v5_k{K}_xcd{int(bool(use_xcd_remap))}" + ("_nt" if store_nt else "") + ("" if grid_max == 256 else f"_g{grid_max}")
-            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else ""))  # fmt: skip
+            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "")
+            + (f"_b{BATCH}n{N_PER_B}" if BATCH > 1 else "")
+            + ("_asrm" if A_SCALE_RM else "")
+            + ("_fq" if FUSE_Q else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -771,17 +950,22 @@ def compile_mxfp8_gemm_4w(
             si, sj = _divmod_nonneg(sub, SUB_N)
             return pi * SUB_M + si, pj * SUB_N + sj
 
+        def _batch_of(tj):
+            return (tj * BLOCK_N) // fx.Int32(N_PER_B)
+
         def tile_bases(ti, tj):
             """the g2s bases of a tile (row-major A, preshuffled W) and its scale groups"""
+            a_off = _batch_of(tj) * fx.Int32(K) if const_expr(BATCH > 1) else 0
             return (
-                (ti * BLOCK_M) * K,
-                (ti * BLOCK_M + LDS_BLOCK_M) * K,
+                (ti * BLOCK_M) * LDA + a_off,
+                (ti * BLOCK_M + LDS_BLOCK_M) * LDA + a_off,
                 (tj * BLOCK_N) * K,
                 (tj * BLOCK_N + LDS_BLOCK_N) * K,
             )
 
         mfma = MfmaRowStationary(N_TILES_A, N_TILES_B)
         _scale_base_ptr = lds.scale_lds.ptr
+        m_pad = (c_m + fx.Int32(31)) // fx.Int32(32) * fx.Int32(32)
         scale_gather = ScaleGatherLDS(
             A_scale,
             B_scale,
@@ -789,10 +973,12 @@ def compile_mxfp8_gemm_4w(
             lane_id,
             wave_id,
             _scale_base_ptr,
-            c_m,
+            m_pad * fx.Int32(BATCH) if const_expr(BATCH > 1 and not A_SCALE_RM) else c_m,
             c_n,
             N_TILES_A,
             N_TILES_B,
+            a_rowmajor=A_SCALE_RM,
+            a_row_bytes=A_SCALE_ROW_BYTES,
         )
         scale_gather.set_wave_base()
         # the two scale-slot LDS addresses (slot 0 / 1) precomputed once; the
@@ -803,8 +989,17 @@ def compile_mxfp8_gemm_4w(
                 fx.Int32(scale_gather._wave_base_s) + fx.Int32(_SCALE_SLOT_BYTES)
             ),
         )
+        def _tile_group(ti, tj):
+            a_row = ti * BLOCK_M
+            if const_expr(A_SCALE_RM):
+                a_col = _batch_of(tj) * fx.Int32(K // 32) if const_expr(BATCH > 1) else 0
+                return (scale_gather.tile_group(a_row, tj * BLOCK_N), a_col)
+            if const_expr(BATCH > 1):
+                a_row = a_row + _batch_of(tj) * m_pad
+            return scale_gather.tile_group(a_row, tj * BLOCK_N)
+
         a_scale_ld = ScaleLoaderLDS(
-            N_TILES_A, lane_id, wave_i, _scale_base_ptr, _SCALE_A_REGION
+            N_TILES_A, lane_id, wave_i, _scale_base_ptr, _SCALE_A_REGION, rowmajor=A_SCALE_RM
         )
         b_scale_ld = ScaleLoaderLDS(
             N_TILES_B, lane_id, wave_j, _scale_base_ptr, _SCALE_B_REGION
@@ -813,10 +1008,10 @@ def compile_mxfp8_gemm_4w(
         def _slot(b):
             return fx.Int32(b) % fx.Int32(SCALE_SLOTS)
 
-        gl_off_a = _global_swizzle(lane_id, wave_id, K, N_TILES_A, False)
+        gl_off_a = _global_swizzle(lane_id, wave_id, LDA, N_TILES_A, False)
         gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True)
         a_rsrc = _buffer_ops.create_buffer_resource(
-            A, max_size=False, num_records_bytes=c_m * K
+            A, max_size=False, num_records_bytes=c_m * LDA
         )
         b_rsrc = _buffer_ops.create_buffer_resource(
             B_T, max_size=False, num_records_bytes=c_n * K
@@ -837,6 +1032,7 @@ def compile_mxfp8_gemm_4w(
             N_TILES_A,
             N_TILES_B,
             nt=store_nt,
+            quant=FUSE_Q,
         )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
@@ -984,7 +1180,7 @@ def compile_mxfp8_gemm_4w(
         t0 = wg
         ti0, tj0 = tile_coords(t0)
         bases0 = tile_bases(ti0, tj0)
-        G0 = scale_gather.tile_group(ti0 * BLOCK_M, tj0 * BLOCK_N)
+        G0 = _tile_group(ti0, tj0)
         scale_gather.set_tile_voff(G0)
         scale_gather.gather_soff(_gm0_s[0], 0)
         scale_gather.gather_soff(_gm0_s[1], 256)
@@ -1036,13 +1232,13 @@ def compile_mxfp8_gemm_4w(
             t_next = t_cur + grid
             ti, tj = tile_coords(t_cur)
             bases = tile_bases(ti, tj)
-            G = scale_gather.tile_group(ti * BLOCK_M, tj * BLOCK_N)
+            G = _tile_group(ti, tj)
             scale_gather.set_tile_voff(G)
             # the next tile (the last tile loads a tile beyond the grid: rows beyond M read
             # zero through the buffer bounds and nothing of it is stored)
             tin, tjn = tile_coords(t_next)
             bases_n = tile_bases(tin, tjn)
-            Gn = scale_gather.tile_group(tin * BLOCK_M, tjn * BLOCK_N)
+            Gn = _tile_group(tin, tjn)
             # the previous tile's c10 / c11 store bases (row beyond M when there is none)
             tip, tjp = tile_coords(t_prev)
             has_prev = t_prev >= fx.Int32(0)

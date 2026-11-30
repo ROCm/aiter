@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""4-wave CDNA4 (gfx950) backend for the FlyDSL mxfp8 (1x32 e8m0) bpreshuffle GEMM.
+"""4-wave CDNA4 (gfx950) backend for the FlyDSL mxfp8 (1x32 / 32x32 e8m0) bpreshuffle GEMM.
 
 The persistent 256x256 4-wave kernel (``kernels/mxfp8_gemm_4wave.py``) behind the same
 operands as the 8-wave backend (row-major fp8 A, ``shuffle_weight(.., (16, 16))`` W, raw
@@ -78,7 +78,16 @@ def fits_shape(M: int, N: int, K: int) -> bool:
 
 @functools.lru_cache(maxsize=256)
 def compile_mxfp8_4wave_gemm(
-    *, K: int, xcd_remap: bool, store_nt: bool, tiles: tuple, grid_max: int
+    *,
+    K: int,
+    xcd_remap: bool,
+    store_nt: bool,
+    tiles: tuple,
+    grid_max: int,
+    batch: int = 1,
+    n_per_batch: int = 0,
+    a_scale_rowmajor: bool = False,
+    fuse_quant: bool = False,
 ):
     """Compile (and memoize) a 4-wave launcher; ``tiles`` = (n_a, n_b) 16-row / 16-column
     MFMA tiles per wave quadrant: (4, 4) the 256x256 tile, (2, 4) / (2, 2) the sub-tiles of
@@ -91,6 +100,10 @@ def compile_mxfp8_4wave_gemm(
         store_nt=bool(store_nt),
         tiles=tuple(tiles),
         grid_max=int(grid_max),
+        batch=int(batch),
+        n_per_batch=int(n_per_batch),
+        a_scale_rowmajor=bool(a_scale_rowmajor),
+        fuse_quant=bool(fuse_quant),
     )
 
 
@@ -141,17 +154,29 @@ def _shuffled_scale(scale: Tensor) -> Tensor:
         return out
     import triton
 
-    from .kernels.mxfp8_scale_shuffle_triton import _shuffle_scale_kernel
+    from .kernels.mxfp8_scale_shuffle_triton import _shuffle_scale_rm_kernel
 
-    tiles = out.numel() // 256
-    _shuffle_scale_kernel[(triton.cdiv(tiles, 4),)](
-        scale.view(torch.uint8), out, rows, cols, cols // 8, tiles, TILES=4
+    # one batch of the coalesced tile kernel (row-major in, the same bytes out as the
+    # per-element _shuffle_scale_kernel: 2-4x faster at M >= 8192)
+    KB = 8
+    _shuffle_scale_rm_kernel[(padded // 32, triton.cdiv(cols // 8, KB), 1)](
+        scale.view(torch.uint8), out, rows, cols, 0, cols, cols // 8, padded // 32, KB=KB
     )
     return out
 
 
-def _w_scale_shuffled(w_scale: Tensor) -> Tensor:
-    """The shuffled form of ``w_scale``, cached per scale tensor. Safe to call from any
+def _expand_w_scale(w_scale: Tensor, n: int) -> Tensor:
+    """A 32x32 block w_scale ``[N / 32, K / 32]`` as the 1x32 ``[N, K / 32]`` the kernel
+    reads (each block row repeated over its 32 weight rows: the same products); a 1x32
+    w_scale as is."""
+    if w_scale.shape[0] == n:
+        return w_scale
+    return w_scale.repeat_interleave(n // w_scale.shape[0], dim=0)
+
+
+def _w_scale_shuffled(w_scale: Tensor, n: int | None = None) -> Tensor:
+    """The shuffled form of ``w_scale`` (a 32x32 block scale expanded to 1x32 first when
+    ``n``, the weight's row count, says so), cached per scale tensor. Safe to call from any
     stream: an entry is published only after its shuffle has finished. A miss inside a CUDA
     graph capture is not published (the shuffle is then only recorded, and the buffer
     belongs to that graph's private pool): that graph shuffles on every replay. Warm the
@@ -178,9 +203,9 @@ def _w_scale_shuffled(w_scale: Tensor) -> Tensor:
         or torch.cuda.is_current_stream_capturing()
         or len(_W_SCALE_CACHE) >= _W_SCALE_CACHE_MAX
     ):
-        return _shuffled_scale(w_scale)
+        return _shuffled_scale(_expand_w_scale(w_scale, n or w_scale.shape[0]))
     with persistent_alloc(w_scale.device):
-        shuffled = _shuffled_scale(w_scale)
+        shuffled = _shuffled_scale(_expand_w_scale(w_scale, n or w_scale.shape[0]))
     # the shuffle runs on the current stream: finish it before another stream can find the entry
     torch.cuda.current_stream(w_scale.device).synchronize()
     _W_SCALE_CACHE[key] = (w_scale, shuffled)
@@ -229,13 +254,14 @@ def flydsl_mxfp8_4wave_gemm(
     """Run the 4-wave mxfp8 GEMM; writes into ``Out`` and returns it.
 
     XQ ``(M, K)`` fp8 e4m3; WQ ``(N, K)`` fp8 e4m3 in ``shuffle_weight`` ``(16, 16)``
-    layout; x_scale ``[M, K/32]`` / w_scale ``[N, K/32]`` e8m0, row-major and unshuffled
-    (the 8-wave backend's operands); Out ``(M, N)`` contiguous bf16. N a multiple of 256,
+    layout; x_scale ``[M, K/32]`` / w_scale ``[N, K/32]`` (1x32) or ``[N/32, K/32]`` (32x32
+    blocks) e8m0, row-major and unshuffled (the 8-wave backend's operands); Out ``(M, N)`` contiguous bf16. N a multiple of 256,
     K a multiple of 256 and >= 512, M any. The first call with a given w_scale tensor
     shuffles it (a few kernels): warm it before a CUDA-graph capture.
     """
     M, N, K = _check_operands(XQ, WQ, Out)
-    for name, t, rows in (("x_scale", x_scale, M), ("w_scale", w_scale, N)):
+    w_rows = N // SCALE_GROUP if w_scale.shape[0] == N // SCALE_GROUP else N
+    for name, t, rows in (("x_scale", x_scale, M), ("w_scale", w_scale, w_rows)):
         if tuple(t.shape) != (rows, K // SCALE_GROUP):
             raise ValueError(
                 f"[FlyDSL mxfp8 4wave] {name} must be ({rows}, {K // SCALE_GROUP}) "
@@ -255,7 +281,7 @@ def flydsl_mxfp8_4wave_gemm(
             XQ,
             WQ,
             _shuffled_scale(x_scale),
-            _w_scale_shuffled(w_scale),
+            _w_scale_shuffled(w_scale, N),
             Out,
             xcd_remap=xcd_remap,
             store_nt=store_nt,
@@ -336,11 +362,197 @@ def run_gemm_a8w8_mxfp8_4wave(
             f"[FlyDSL mxfp8 4wave] the kernel fixes a {BLOCK_M}x{BLOCK_N}x{BLOCK_K} tile: "
             f"{kernel_name!r}"
         )
-    if w_scale_block != "1x32":
+    if w_scale_block not in ("1x32", "32x32"):
         raise ValueError(
-            f"[FlyDSL mxfp8 4wave] reads a 1x32 w_scale only, got {w_scale_block!r}"
+            f"[FlyDSL mxfp8 4wave] reads a 1x32 or 32x32 w_scale, got {w_scale_block!r}"
         )
     return flydsl_mxfp8_4wave_gemm(
         XQ, WQ, x_scale, w_scale, Out,
         xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"],
     )  # fmt: skip
+
+
+def _shuffled_batched_x_scale(x_scale: Tensor, m: int, b: int, k: int) -> Tensor:
+    """x_scale [M, b, K / 32] (row-major e8m0) -> the batches' shuffled scales stacked: each
+    batch's [M_pad, K / 32] (rows padded to 32 with 127 = 2^0) in the kernel's order."""
+    from .kernels.tensor_shim import env
+
+    m_pad = -(-m // 32) * 32
+    kc, k1 = k // SCALE_GROUP, k // K_ALIGN
+    out = torch.empty(b * m_pad * kc, dtype=torch.uint8, device=x_scale.device)
+    if env.compile.compile_only:
+        return out  # an AOT replay launches nothing (see _shuffled_scale)
+    import triton
+
+    from .kernels.mxfp8_scale_shuffle_triton import _shuffle_scale_rm_kernel
+
+    KB = 8
+    _shuffle_scale_rm_kernel[(m_pad // 32, triton.cdiv(k1, KB), b)](
+        x_scale.view(torch.uint8), out, m, b * kc, kc, kc, k1, m_pad // 32, KB=KB
+    )
+    return out
+
+
+def flydsl_mxfp8_4wave_bmm(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    *,
+    xcd_remap: bool = True,
+    store_nt: bool = False,
+    x_scale_rowmajor: bool | None = None,
+    fuse_quant: bool = False,
+) -> Tensor:
+    """Batched 4-wave MXFP8 GEMM: Out[M, b, N] = XQ[M, b, K] @ WQ[b, N, K]^T.
+
+    x_scale_rowmajor: the kernel reads x_scale as is (True) or a coalesced shuffle launch
+    feeds it the shuffled layout (False); None picks by the tile count.
+    fuse_quant: ``Out`` is a uint8 buffer of M * b * N + M * b * N / 32 bytes -- the e4m3
+    codes [M, b, N] then the e8m0 scales [M, b * N / 32] (group-32 MXFP8 of the bf16
+    output, bit-identical to ``quantize_fp8`` of it); see ``flydsl_mxfp8_4wave_bmm_fq``.
+
+    WQ: each batch ``shuffle_weight(.., (16, 16))``; x_scale [M, b, K/32] e8m0; w_scale
+    [b, N/32, K/32] (32x32 blocks) or [b, N, K/32] (1x32); Out bf16 [M, b, N] contiguous.
+    N a multiple of 256, K a multiple of 256 and >= 512. Runs as one persistent GEMM over
+    b * N columns (``compile_mxfp8_4wave_gemm(batch=b)``)."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    m, b, k = XQ.shape
+    bw, n, kw = WQ.shape
+    if fuse_quant:
+        assert Out.dtype == torch.uint8 and Out.numel() == m * b * n * 33 // 32, Out.shape
+    else:
+        assert tuple(Out.shape) == (m, b, n) and Out.dtype == torch.bfloat16, Out.shape
+    assert bw == b and kw == k, (XQ.shape, WQ.shape)
+    assert n % BLOCK_N == 0 and k % K_ALIGN == 0 and k >= K_MIN, (n, k)
+    assert Out.is_contiguous() and XQ.is_contiguous()
+    assert m * b * k < _I32_MAX and m * b * n * 2 < _I32_MAX
+    if m == 0:
+        return Out
+    n_tot = b * n
+    ws = w_scale.view(torch.uint8).reshape(-1, k // SCALE_GROUP)
+    if x_scale_rowmajor is None:
+        # the kernel reads the row-major x_scale itself (no extra launch) while the tiles
+        # fit one round; past that the gather's L2 re-reads (a row's 128 scale bytes per
+        # 256-K block) cost more than one coalesced shuffle launch (+1-5% measured on
+        # wo_a b 4 / 8 / 16 at M >= 4224, -2-3% at one round)
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        parents = -(-m // BLOCK_M) * (n_tot // BLOCK_N)
+        x_scale_rowmajor = parents <= get_cu_num()
+    with torch.cuda.device(XQ.device):
+        if x_scale_rowmajor:  # the kernel reads [M, b, K / 32] as is
+            assert x_scale.is_contiguous() and x_scale.numel() == m * b * (k // SCALE_GROUP)
+            xs_s = x_scale.view(torch.uint8).view(-1)
+        else:
+            xs_s = _shuffled_batched_x_scale(x_scale, m, b, k)
+        ws_s = _w_scale_shuffled(ws, n_tot)
+        cus = get_cu_num()
+        a = XQ.view(torch.int8).view(-1)
+        w = WQ.contiguous().view(torch.int8).view(-1)
+        c = Out.view(-1)
+        stream = current_stream_arg(XQ.device)
+        for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap):
+            _run_compiled(
+                compile_mxfp8_4wave_gemm(
+                    K=k, xcd_remap=bool(xcd_remap), store_nt=bool(store_nt),
+                    tiles=tuple(tiles), grid_max=int(cus), batch=int(b), n_per_batch=int(n),
+                    a_scale_rowmajor=bool(x_scale_rowmajor), fuse_quant=bool(fuse_quant),
+                ),
+                a, w, c, xs_s, ws_s, m, n_tot, tile_off, n_work, stream,
+                specialization_key=XQ.device,
+            )  # fmt: skip
+    return Out
+
+
+def flydsl_mxfp8_4wave_bmm_fq(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    *,
+    xcd_remap: bool = True,
+    store_nt: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """``flydsl_mxfp8_4wave_bmm`` with the group-32 MXFP8 output quant fused: returns
+    (y e4m3 [M, b, N], y_scale e8m0 [M, b * N / 32]), two views of one buffer."""
+    m, b, _ = XQ.shape
+    n = WQ.shape[1]
+    nq = m * b * n
+    buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=XQ.device)
+    flydsl_mxfp8_4wave_bmm(
+        XQ, WQ, x_scale, w_scale, buf,
+        xcd_remap=xcd_remap, store_nt=store_nt, fuse_quant=True,
+    )  # fmt: skip
+    y = buf[:nq].view(torch.float8_e4m3fn).view(m, b, n)
+    ys = buf[nq:].view(torch.float8_e8m0fnu).view(m, b * n // 32)
+    return y, ys
+
+
+def bmm_4wave_runs(m: int, b: int, n: int, k: int, scale_args) -> bool:
+    """Whether the batched 4-wave kernel takes this bmm: group-32 row-major x_scale,
+    32x32 or 1x32 w_scale, N a multiple of 256, K of 256 and >= 512, 32-bit sizes."""
+    x_k, w_n, w_k, x_col_major = scale_args
+    return (
+        x_k == SCALE_GROUP
+        and w_k == SCALE_GROUP
+        and w_n in (1, SCALE_GROUP)
+        and not x_col_major
+        and n % BLOCK_N == 0
+        and k % K_ALIGN == 0
+        and k >= K_MIN
+        and m * b * k < _I32_MAX
+        and m * b * n * 2 < _I32_MAX
+    )
+
+
+def run_bmm_a8w8_mxfp8_4wave(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    kernel_name: str,
+    y_scale_out: Tensor | None = None,
+) -> Tensor:
+    """Dispatch entry of a batched tuned row naming a 4-wave kernel (gfx950 bmm runner).
+    ``y_scale_out`` (fused quant): ``Out`` e4m3 [M, b, N] and the e8m0 [M, b * N / 32];
+    the kernel writes both into one buffer, so ``Out`` and ``y_scale_out`` adjacent in one
+    storage (as ``batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant`` allocates them) are
+    written in place, others through a scratch buffer."""
+    cfg = parse_mxfp8_4wave_kernel_name(kernel_name)
+    if cfg is None:
+        raise ValueError(f"[FlyDSL mxfp8 4wave] unrecognised kernelName: {kernel_name!r}")
+    kw = dict(xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"])
+    if y_scale_out is None:
+        return flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, Out, **kw)
+    from .kernels.tensor_shim import env
+
+    m, b, _ = XQ.shape
+    nq = m * b * WQ.shape[1]
+    if env.compile.compile_only:
+        # an AOT replay (FakeTensors, nothing launches): compile the fused kernel only
+        buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=Out.device)
+        flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, buf, fuse_quant=True, **kw)
+        return Out
+    adjacent = (
+        Out.is_contiguous()
+        and y_scale_out.is_contiguous()
+        and Out.untyped_storage().data_ptr() == y_scale_out.untyped_storage().data_ptr()
+        and y_scale_out.data_ptr() == Out.data_ptr() + nq
+    )
+    if adjacent:
+        buf = torch.empty(0, dtype=torch.uint8, device=Out.device).set_(
+            Out.untyped_storage(), Out.storage_offset() * Out.element_size(), (nq + nq // 32,)
+        )
+        flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, buf, fuse_quant=True, **kw)
+        return Out
+    buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=Out.device)
+    flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, buf, fuse_quant=True, **kw)
+    Out.view(torch.uint8).view(-1).copy_(buf[:nq])
+    y_scale_out.view(torch.uint8).view(-1).copy_(buf[nq:])
+    return Out

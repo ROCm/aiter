@@ -472,6 +472,30 @@ def _launch_gemm_impl(
         # (M tile, N tile, batch * k_batch + split); the fp32 fused split-K
         # grid is 1-D and passes them decoded (see kernel_gemm).
         bid_x, bid_y, bid_z = fx.block_idx if bids is None else bids
+        if const_expr(xcd_swizzle == 1 and bids is None):
+            # xcd_swizzle 1: the M tiles of one (N tile, batch / split) share an XCD, so
+            # the B block they all read comes from HBM once (into that XCD's L2) instead
+            # of once per XCD they would land on. Workgroups go round-robin over the 8
+            # XCDs in dispatch order (x fastest): dispatch slot L = x + gx (y + gy z) runs
+            # on XCD L % 8. Group g = (y, z); groups are dealt 8 at a time, a group's gx
+            # tiles at slots with one residue; a tail of fewer than 8 groups runs as is.
+            _gx = (fx.Int32(i32_m) + fx.Int32(BM - 1)) // fx.Int32(BM)
+            _gy = N // BN
+            _groups = _gy * (batch * k_batch)
+            _full = _groups // 8 * 8
+            _L = fx.Int32(bid_x) + _gx * (fx.Int32(bid_y) + fx.Int32(_gy) * fx.Int32(bid_z))
+            _in_full = _L < _gx * fx.Int32(_full)
+            _q = _L // fx.Int32(8)
+            _m_f = _q % _gx
+            _g_f = _q // _gx * fx.Int32(8) + _L % fx.Int32(8)
+            _r = _L - _gx * fx.Int32(_full)
+            _m_t = _r % _gx
+            _g_t = fx.Int32(_full) + _r // _gx
+            _m = _in_full.select(_m_f, _m_t)
+            _g = _in_full.select(_g_f, _g_t)
+            bid_x = _m
+            bid_y = _g % fx.Int32(_gy)
+            bid_z = _g // fx.Int32(_gy)
         # split-K: grid.z = batch*k_batch, bid_z = bz_batch*k_batch + ks. ks (=bid_z%k_batch)
         # selects this split's K range [kt0, kt0+k_tiles_local); bz_batch is the real batch
         # index. When k_batch==1, kt0 folds to 0 and bz_batch==bid_z (no-split codegen).
@@ -486,7 +510,7 @@ def _launch_gemm_impl(
         lane_div_16 = lane // 16
         lane_mod_16 = lane % 16
         # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (no-op when xcd_swizzle<=0).
-        if const_expr(xcd_swizzle > 0):
+        if const_expr(xcd_swizzle > 1):
             from ..mfma_preshuffle_pipeline import xcd_remap_bx_by
 
             _bx, _by = xcd_remap_bx_by(
@@ -1521,61 +1545,68 @@ def _launch_gemm_impl(
                 # extend BF16 partials to FP32, accumulate there, then truncate
                 # only the final result. Sequential loads minimize live VGPRs.
                 if const_expr(fused_f32):
-                    # This tile's rows only (a ragged last M tile has fewer). A
-                    # thread sums 4 adjacent outputs' fp32 partials in split
-                    # order, as launch_splitk_reduce does, one 128-bit load per
-                    # split: device-scope (SC1), as other XCDs wrote them, or
-                    # with l2_reduce past this CU's L1 only, from the L2 the
-                    # tile's splits share (kernel_gemm's 1-D grid).
-                    quad = 4
-                    quad_l = fx.make_layout(quad, 1)
-
-                    def _quads(addr, elem, nbytes):
-                        ptr_ty = fx.PointerType.get(
-                            elem.ir_type,
-                            address_space=fx.AddressSpace.Global,
-                            alignment=quad * elem.width // 8,
-                        )
-                        view = fx.make_view(
-                            fx.inttoptr(ptr_ty, addr), fx.make_layout(1 << 30, 1)
-                        )
-                        buf = fx.rocdl.make_buffer_tensor(
-                            fx.Tensor(view), max_size=False, num_records_bytes=nbytes
-                        )
-                        return fx.logical_divide(buf, quad_l)
-
-                    mn = fx.Int64(i32_m) * fx.Int64(N)
-                    part_q = _quads(arg_c, Float32, mn * fx.Int64(4 * k_batch))
-                    out_q = _quads(arg_out, BFloat16, mn * 2)
-                    part_copy = fx.make_copy_atom(
-                        fx.rocdl.BufferCopy128b(_L1_BYPASS if fused_l2 else _SC1),
-                        Float32,
+                    # Each thread sums the outputs it stored (its accumulators' MFMA
+                    # positions, (row_local + ii) * N + col) over the k_batch fp32 slabs
+                    # in split order from 0.0 -- launch_splitk_reduce's numbers -- and
+                    # stores the bf16 result there. Fully unrolled, so every slab load
+                    # is independent and goes out at once: one L2 round trip, not one
+                    # per loop trip as a dynamic loop over the tile would pay.
+                    # Device-scope (SC1) loads, as other XCDs wrote the slabs, or with
+                    # l2_reduce past this CU's L1 only, from the L2 the splits share.
+                    f32_ptr_ty = fx.PointerType.get(
+                        Float32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
                     )
-                    out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BFloat16)
-                    quads_per_row = BN // quad
-                    slab_quads = i32_m * fx.Int32(N // quad)
-                    reduce_quads = fx.Int32(_rows_wg) * fx.Int32(quads_per_row)
-                    for q_idx in range(tid, reduce_quads, fx.Int32(num_threads)):
-                        q_off = (
-                            (bx_m + q_idx // fx.Int32(quads_per_row))
-                            * fx.Int32(N // quad)
-                            + by_n // fx.Int32(quad)
-                            + q_idx % fx.Int32(quads_per_row)
-                        )
-                        reduced = fx.full(quad, 0.0, Float32)
-                        for sk in range_constexpr(k_batch):
-                            frag = fx.make_rmem_tensor(quad_l, Float32)
-                            fx.copy_atom_call(
-                                part_copy,
-                                fx.slice(
-                                    part_q, (None, q_off + fx.Int32(sk) * slab_quads)
-                                ),
-                                frag,
-                            )
-                            reduced = reduced + frag.load()
-                        res = fx.make_rmem_tensor(quad_l, BFloat16)
-                        res.store(reduced.to(BFloat16))
-                        fx.copy_atom_call(out_copy, res, fx.slice(out_q, (None, q_off)))
+                    tile_row = fx.Int64(bx_m) * fx.Int64(N)
+                    mn = fx.Int64(i32_m) * fx.Int64(N)
+                    part_t = fx.logical_divide(
+                        fx.rocdl.make_buffer_tensor(
+                            fx.Tensor(
+                                fx.make_view(
+                                    fx.inttoptr(f32_ptr_ty, arg_c + tile_row * fx.Int64(4)),
+                                    fx.make_layout(1 << 30, 1),
+                                )
+                            ),
+                            max_size=False,
+                            num_records_bytes=(mn * fx.Int64(k_batch) - tile_row) * fx.Int64(4),
+                        ),
+                        fx.make_layout(1, 1),
+                    )
+                    out_t = fx.logical_divide(
+                        fx.rocdl.make_buffer_tensor(
+                            fx.Tensor(
+                                fx.make_view(
+                                    fx.inttoptr(bf16_ptr_ty, arg_out + tile_row * fx.Int64(2)),
+                                    fx.make_layout(1 << 30, 1),
+                                )
+                            ),
+                            max_size=False,
+                            num_records_bytes=fx.Int64(_rows_wg) * fx.Int64(N) * fx.Int64(2),
+                        ),
+                        fx.make_layout(1, 1),
+                    )
+                    part_ld = fx.make_copy_atom(
+                        fx.rocdl.BufferCopy32b(_L1_BYPASS if fused_l2 else _SC1), Float32
+                    )
+                    out_st = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), BFloat16)
+                    slab = fx.Int32(i32_m * N)
+                    for mi in range_constexpr(m_chunks):
+                        row_local = mi * 16 + lane_div_16 * 4
+                        for ni in range_constexpr(num_acc_n):
+                            col = col_w + ni * 16
+                            for ii in range_constexpr(4):
+                                off = (row_local + ii) * fx.Int32(N) + col
+                                red = Vec.filled(1, 0.0, Float32)
+                                for sk in range_constexpr(k_batch):
+                                    frag = fx.make_rmem_tensor(1, Float32)
+                                    fx.copy(
+                                        part_ld,
+                                        part_t[None, off + fx.Int32(sk) * slab],
+                                        frag,
+                                    )
+                                    red = red + Vec(frag.load())
+                                res = fx.make_rmem_tensor(1, BFloat16)
+                                res.store(red.to(BFloat16))
+                                fx.copy(out_st, res, out_t[None, off])
                 elif const_expr(multi_row_tile):
                     pairs_per_row = BN // reduce_vec
                     reduce_pairs = i32_m * fx.Int32(pairs_per_row)

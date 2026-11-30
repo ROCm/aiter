@@ -44,6 +44,31 @@ def _scale_args(block):
     return {"x_scale_k": cols, "w_scale_n": rows, "w_scale_k": cols}
 
 
+def _four_wave_names(b, m, n, k, block):
+    """The persistent 4-wave kernel's rows (gemm_a8w8_mxfp8_4wave, batched) where it
+    takes the shape: xcd remap x non-temporal stores, one split."""
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
+        bmm_4wave_runs,
+        make_mxfp8_4wave_kernel_name,
+    )
+
+    sa = _scale_args(block)
+    if not bmm_4wave_runs(
+        m, b, n, k, (sa["x_scale_k"], sa["w_scale_n"], sa["w_scale_k"], False)
+    ):
+        return ()
+    return tuple(
+        make_mxfp8_4wave_kernel_name(xcd, nt) for xcd in (True, False) for nt in (False, True)
+    )
+
+
+def _flydsl_splits(name):
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import parse_bmm_kernel_name
+
+    cfg = parse_bmm_kernel_name(name)
+    return 1 if cfg is None else cfg["splits"]  # a 4-wave name: one split
+
+
 # --- mp_tuner hooks (module level so the spawned workers import them) -------
 def gen_flydsl_bmm_data(b, m, n, k, seed, out_dtype, block, device="cuda"):
     """Generate shared token-major operands and a preshuffled weight."""
@@ -127,7 +152,9 @@ class BmmA8W8MxscaleBpreshuffleTuner(opus_tune.OpusBmmMxscaleTuner):
 
         seed = self.fly_seed.get((b, block), [])
         names = [r for mm, r in seed if how == "all" or m / 2 <= mm <= m * 2]
-        return bmm_candidate_names(b, m, n, k, names, **_scale_args(block))
+        return bmm_candidate_names(b, m, n, k, names, **_scale_args(block)) + list(
+            _four_wave_names(b, m, n, k, block)
+        )
 
     def result_to_df(self, results):
         df = super().result_to_df(results)
@@ -152,6 +179,10 @@ class BmmA8W8MxscaleBpreshuffleTuner(opus_tune.OpusBmmMxscaleTuner):
         b, m, n, k = (int(row[name]) for name in ("b", "m", "n", "k"))
         block = row["w_scale_block"]
         name = str(row["kernelName"])
+        if name in _four_wave_names(b, m, n, k, block):
+            data = gen_flydsl_bmm_data(b, m, n, k, seed, dtypes.bf16, block)
+            data[4].fill_(float("nan"))
+            return run_flydsl_bmm_bench, data[:5] + (name,), data[5]
         cfg = parse_bmm_kernel_name(name)
         if cfg is None or not bmm_config_runs(b, n, k, _scale_args(block), cfg):
             raise ValueError(f"FlyDSL config {name!r} cannot run this shape")
@@ -166,12 +197,10 @@ class BmmA8W8MxscaleBpreshuffleTuner(opus_tune.OpusBmmMxscaleTuner):
             yield from self._iter_opus_tasks(row, seed, args)
         if "flydsl" not in self.libs:
             return
-        from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import parse_bmm_kernel_name
-
         b, m, n, k = (int(row[name]) for name in ("b", "m", "n", "k"))
         block = row["w_scale_block"]
         for name in self._flydsl_names(b, m, n, k, block, args.flydsl_candidates):
-            splits = parse_bmm_kernel_name(name)["splits"]
+            splits = _flydsl_splits(name)
             yield opus_tune.make_bmm_tuning_task(
                 (
                     tuple(row[name] for name in self.keys),

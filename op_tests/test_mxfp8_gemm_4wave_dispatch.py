@@ -123,6 +123,36 @@ def test_dispatch_bit_identical_to_8wave(m, n, k, xcd, nt):
 
 
 @_GFX950
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (300, 1792, 5120),
+        (4224, 4608, 5120),  # 342 parents: a 128x256 sub-tile remainder round
+        (8320, 5120, 2304),  # K % 512 == 256
+        (2048, 32768, 1280),
+    ],
+)
+@pytest.mark.parametrize("xcd", [True, False])
+def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd):
+    """A 32x32 block w_scale [N/32, K/32] (DeepSeek-V4.1): the backend expands it to 1x32
+    rows; the output equals the 8-wave kernel's on the same 32x32 scale."""
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    xq, xs, wsh, _ = _operands(m, n, k)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    ws = torch.randint(
+        110, 140, (n // 32, k // 32), dtype=torch.uint8, device="cuda", generator=g
+    ).view(dtypes.fp8_e8m0)
+    ref = _nan_out(m, n)
+    run_gemm_a8w8_mxfp8_gfx950(xq, wsh, xs, ws, ref, _8W)
+    got = _nan_out(m, n)
+    run_gemm_a8w8_mxfp8_gfx950(
+        xq, wsh, xs, ws, got, make_mxfp8_4wave_kernel_name(xcd, True)
+    )
+    assert torch.equal(got, ref)
+
+
+@_GFX950
 def test_public_op_runs_an_injected_4wave_row(monkeypatch):
     """``gemm_a8w8_blockscale_bpreshuffle`` runs the 4-wave kernel a (monkeypatched) tuned row names, and
     its output equals the 8-wave's. The row is injected: the test does not depend on the shipped CSVs.
@@ -271,6 +301,83 @@ def test_w_scale_cache_miss_in_capture_is_not_published():
     )  # now cached from an eager call
     assert len(backend._W_SCALE_CACHE) == n_entries + 1
     assert torch.equal(eager, warm)
+
+
+def _bmm_operands(m, b, n, k, seed=0):
+    """Batched operands as DeepSeek-V4.1's wo_a has them: x [M, b, K] with a row-major
+    [M, b, K/32] scale, w [b, N, K] preshuffled with a 32x32 [b, N/32, K/32] scale."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(m, b, k, device="cuda", generator=g).to(dtypes.fp8)
+    w = (torch.randn(b, n, k, device="cuda", generator=g) * 0.5).to(dtypes.fp8)
+    wsh = shuffle_weight(w.view(b * n, k), layout=(16, 16)).view(b, n, k)
+    xs = torch.randint(
+        110, 140, (m, b, k // 32), dtype=torch.uint8, device="cuda", generator=g
+    ).view(dtypes.fp8_e8m0)
+    ws = torch.randint(
+        110, 140, (b, n // 32, k // 32), dtype=torch.uint8, device="cuda", generator=g
+    ).view(dtypes.fp8_e8m0)
+    return x, wsh, xs, ws
+
+
+_BMM_REF = "flydsl_bmm_mxfp8_mfma_t256x256x128_w1x4_nb2_sk1_bd1_xcd"
+
+
+@_GFX950
+@pytest.mark.parametrize(
+    "m,b,n,k",
+    [
+        (300, 8, 1024, 4096),  # M % 32 != 0
+        (2048, 8, 1024, 4096),
+        (4224, 8, 1024, 4096),  # a 128x256 sub-tile remainder round
+        (1000, 2, 512, 768),  # K % 512 == 256
+        (64, 16, 256, 512),
+    ],
+)
+@pytest.mark.parametrize("xcd", [True, False])
+@pytest.mark.parametrize("nt", [False, True])
+def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt):
+    """The batched 4-wave GEMM (row-major x_scale read in the kernel) through the bmm runner:
+    bf16 out equals the bmm kernel's; the fused group-32 quant equals quantize_fp8 of it."""
+    from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+
+    x, wsh, xs, ws = _bmm_operands(m, b, n, k)
+    name = make_mxfp8_4wave_kernel_name(xcd, nt)
+    ref = torch.full((m, b, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref, kernel_name=_BMM_REF)
+    got = torch.full_like(ref, float("nan"))
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, got, kernel_name=name)
+    assert torch.equal(got, ref)
+    q, s = per_1x32_mx_quant_hip(
+        ref.view(m, b * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    # the kernel's own layout (codes then scales in one buffer) and a caller's two buffers
+    nq = m * b * n
+    buf = torch.full((nq + nq // 32,), 0xFF, dtype=torch.uint8, device="cuda")
+    y8, ys = buf[:nq].view(dtypes.fp8).view(m, b, n), buf[nq:].view(m, b * n // 32)
+    o8 = torch.empty((m, b, n), dtype=dtypes.fp8, device="cuda")
+    os_ = torch.empty((m, b * n // 32), dtype=torch.uint8, device="cuda")
+    for yq, yscale in ((y8, ys), (o8, os_)):
+        run_bmm_a8w8_mxfp8(x, wsh, xs, ws, yq, kernel_name=name, y_scale_out=yscale)
+        assert torch.equal(yq.view(torch.uint8), q.view(torch.uint8).view(m, b, n))
+        assert torch.equal(yscale.view(torch.uint8), s.view(torch.uint8))
+
+
+@_GFX950
+def test_bmm_row_the_kernel_does_not_take_runs_the_heuristic():
+    """A 4-wave row at a shape the batched kernel does not take (N % 256 != 0) runs the bmm
+    runner's heuristic tile instead of raising."""
+    from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
+
+    m, b, n, k = 256, 4, 384, 1024
+    x, wsh, xs, ws = _bmm_operands(m, b, n, k)
+    ref = torch.empty((m, b, n), dtype=torch.bfloat16, device="cuda")
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref)
+    got = torch.full_like(ref, float("nan"))
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, got, kernel_name=make_mxfp8_4wave_kernel_name(True))
+    assert torch.equal(got, ref)
 
 
 if __name__ == "__main__":

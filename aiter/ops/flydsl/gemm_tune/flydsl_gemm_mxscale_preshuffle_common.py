@@ -148,7 +148,9 @@ class kernelInstance:
     b_dtype: str  # "fp4" | "fp8"
     out_dtype: str  # "bf16" | "fp16"
     waves_per_eu: int  # 0=no hint, 1-4=occupancy limit
-    xcd_swizzle: int = 0  # 0=off, >0=XCD L2-rasterization group size
+    # 0=off, 1=an (N tile, split)'s M tiles on one XCD, >1=XCD L2-rasterization group
+    # size; the catalog holds 0 / 4, the tuner times 1 / 2 / 8 off the table's rows
+    xcd_swizzle: int = 0
     split_k: int = 1  # 1=no split-K, >1=K-batch (partials reduced in fp32)
     fused_split_k: bool = False  # split-K reduced in-kernel (1x32 row scales)
     prefetch: bool = False  # prefetch pipeline (a8w8 row scales), _pf
@@ -593,7 +595,7 @@ kernels_list_8wave = {
 
 
 # ===========================================================================
-# 4-wave mxfp8 (gemm_a8w8_mxfp8_4wave): persistent 256x256 tile, 1x32 row scales
+# 4-wave mxfp8 (gemm_a8w8_mxfp8_4wave): persistent 256x256 tile, 1x32 / 32x32 w scales
 # ===========================================================================
 
 from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
@@ -624,7 +626,12 @@ class FourWaveKernelInstance:
 def fits_shape_4wave(
     ki: FourWaveKernelInstance, M: int, N: int, K: int, w_scale_block: str = "1x32"
 ) -> bool:
-    return w_scale_block == "1x32" and fits_shape_4wave_raw(M, N, K)
+    return w_scale_block in ("1x32", "32x32") and fits_shape_4wave_raw(M, N, K)
+
+
+def _fits_4wave_w32x32(ki: FourWaveKernelInstance, M: int, N: int, K: int) -> bool:
+    # The backend expands a 32x32 w_scale to 1x32 rows (cached per weight).
+    return fits_shape_4wave(ki, M, N, K, "32x32")
 
 
 kernels_list_4wave = {
@@ -724,6 +731,7 @@ MXFP8_ROW_PIPELINES: tuple[Pipeline, ...] = (
 MXFP8_ROW_W32X32_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w32x32),
     Pipeline("8wave", kernels_list_8wave, _fits_8wave_w32x32),
+    Pipeline("4wave", kernels_list_4wave, _fits_4wave_w32x32),
 )
 MXFP8_ROW_W128X128_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w128x128),
