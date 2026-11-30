@@ -55,17 +55,23 @@ def dg_tmp_rows(x):
 def num_programs_fwd(x):
     # Replaces num_programs() for the forward operators on gfx950 and gfx1250, and
     # falls back to num_programs() for other architectures
-    if get_arch() in ("gfx950", "gfx1250", "gfx1250-strict"):
+    arch = get_arch()
+    if arch in ("gfx1250", "gfx1250-strict"):
+        # tuning values come from the per-arch config, not from code
+        _cfg = get_normalization_config("rmsnorm", arch)
+        fwd_program_oversub = _cfg["PROGRAMS_PER_CU"]
+        fwd_oversub_max_block_size = _cfg["OVERSUB_MAX_BLOCK_SIZE"]
+    elif arch == "gfx950":
         # num_programs() caps the grid at one workgroup per CU, so oversubscribe
         fwd_program_oversub = 4
         fwd_oversub_max_block_size = 8192
-        # except large blocks
-        if block_size(x) > fwd_oversub_max_block_size:
-            return num_programs(x)
-        return min(x.shape[0], get_num_sms() * fwd_program_oversub)
     else:
         # TODO: retune to account for updated compiler
         return num_programs(x)
+    # except large blocks
+    if block_size(x) > fwd_oversub_max_block_size:
+        return num_programs(x)
+    return min(x.shape[0], get_num_sms() * fwd_program_oversub)
 
 
 def _rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, epsilon: float):
