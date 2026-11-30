@@ -240,6 +240,7 @@ def test_tail_chunk(T):
         [100, 156, 33],  # all three end mid-chunk
         [64, 1, 191],  # single-token sequence next to a long one
         [512],
+        [96, 130, 0, 0],  # trailing empty sequences (vLLM padding rows)
     ],
 )
 def test_varlen_matches_reference(lens):
