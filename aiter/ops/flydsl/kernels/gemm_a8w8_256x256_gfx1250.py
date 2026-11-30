@@ -117,7 +117,10 @@ def launch_gemm_a8w8_256x256(
     ``quantize_fp8`` of the bf16 output.
     ``split_fence``: a steady refill waits only for the slot it overwrites to be
     read out, and a second barrier then publishes the next slot's data, so the
-    refill no longer waits for the previous refill to land."""
+    refill no longer waits for the previous refill to land.
+    ``tile_n`` 384 (mxfp8_32, three slots of one K-tile): each wave keeps a
+    128x192 tile and its A fragments for a K-tile and streams B in pairs, so a
+    WMMA reads 17% fewer LDS bytes; the sums are bit-identical to 256x256."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -131,6 +134,7 @@ def launch_gemm_a8w8_256x256(
         (128, 256, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 3),
         (256, 128, 128, 2, 2, 2),
+        (256, 384, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
     # ragged_n: N need not be a multiple of tile_n. The last N tile's B and B-scale
@@ -211,7 +215,18 @@ def launch_gemm_a8w8_256x256(
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
-    KPAIR = 1 if num_buffers == 4 and tile_n == 256 else 2
+    # tile_n 384: each wave holds a 128x192 fp32 tile (768 VGPRs); one K-tile a slot.
+    wide = tile_n == 384
+    KPAIR = 1 if (num_buffers == 4 and tile_n == 256) or wide else 2
+    assert not wide or (
+        tile_m == 256
+        and block_size == 32
+        and split_k == 1
+        and persistent_n_tiles == 1
+        and not l2_prefetch
+        and not (a_preshuffle or a_scale_preshuffled or b_scale_32x32)
+        and not (batched or fuse_quant_out)
+    ), "tile_n 384 needs mxfp8_32, split_k 1, row-major A and scales, no options"
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     SA_PANEL_STAGES = (
@@ -1059,6 +1074,182 @@ def launch_gemm_a8w8_256x256(
                 ]
             return head + early, tail
 
+        # Wide tile (tile_n 384): each wave's 128x192 tile is A-stationary. A stage
+        # keeps its eight A fragments and streams B in pairs: pass p runs (i, 2p) and
+        # (i, 2p + 1) for i = 0..7 while B pair p + 1 loads into the registers pair
+        # p - 1 left. Each fragment is read from LDS once per K-tile: 427 LDS bytes
+        # per WMMA against 512 for the 128x128 wave tile, and 213 TDM bytes against 256.
+        # The previous stage seeds A 0..5, B pair 0 and the scales; a stage loads A 6
+        # and 7 itself. In the last pass A fragment i retires at WMMA 2i + 1 and the
+        # next stage's A i loads W_WAR WMMAs later, so no ds_load overwrites registers
+        # that an in-flight WMMA still reads.
+        W_SEED_A = wmma_m_rep - 2
+        W_PASS = 2 * wmma_m_rep
+        W_PAIRS = wmma_n_rep // 2
+        W_WAR = 3
+        wseed_a = [
+            fx.make_rmem_tensor(16, fx.Int32)
+            for _ in range_constexpr(W_SEED_A if wide else 0)
+        ]
+        wseed_b = [
+            fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(2 if wide else 0)
+        ]
+
+        def _wide_load(kind, stg, idx, js, parts, sink):
+            """Parts js of fragment idx; the last part hands the fragment to sink."""
+
+            def go():
+                addr, row, span = _frag_geom(kind, stg)
+                got = parts.setdefault((kind, idx), {})
+                for j in js:
+                    got[j] = Vec(lds_load_b128(addr, idx * row + span * j))
+                if len(got) == DS_PER_FRAG:
+                    sink(_join([got[j] for j in range(DS_PER_FRAG)]))
+
+            return go, len(js)
+
+        def _wide_scales(stage, sa_super, sms, sns):
+            def go():
+                for sm in sms:
+                    seed_sa[sm].store(
+                        Vec.from_elements(
+                            [_stage_load_sa_raw(stage, sm, sa_super)], fx.Int32
+                        )
+                    )
+                for sn in sns:
+                    seed_sb[sn].store(
+                        Vec.from_elements([_stage_load_sb_raw(stage, sn)], fx.Int32)
+                    )
+
+            return go, len(sms) + len(sns)
+
+        def _wide_seed_all(stage, sa_super):
+            parts, all_parts = {}, range(DS_PER_FRAG)
+            loads = [
+                _wide_load("a", stage, i, all_parts, parts, wseed_a[i].store)
+                for i in range_constexpr(W_SEED_A)
+            ] + [
+                _wide_load("b", stage, n, all_parts, parts, wseed_b[n].store)
+                for n in range_constexpr(2)
+            ]
+            loads.append(_wide_scales(stage, sa_super, range(N_SA), range(N_SB)))
+            for go, _ in loads:
+                go()
+
+        def _wide_stage(
+            stage, next_stage, has_next, sa_next, sa_k, sb_k, sig, wait_refill
+        ):
+            # fx.gemm takes register tensors; the seeds are read before the last
+            # pass stores the next stage's fragments into them.
+            acts = {i: wseed_a[i] for i in range_constexpr(W_SEED_A)}
+            wts = {0: wseed_b[0], 1: wseed_b[1]}
+            parts, nparts = {}, {}
+
+            def _into(d, k):
+                return lambda v: d.__setitem__(k, _rmem(16, v))
+
+            for p in range_constexpr(W_PAIRS):
+                loads = {}
+
+                def add(pos, item, loads=loads):
+                    loads.setdefault(pos, []).append(item)
+
+                b_at = W_WAR
+                if const_expr(p == 0):
+                    # A 6 and 7 retired at WMMAs 13 and 15 of the previous last pass.
+                    for k in range_constexpr(wmma_m_rep - W_SEED_A):
+                        i = W_SEED_A + k
+                        add(
+                            2 * k,
+                            _wide_load("a", stage, i, (0, 1), parts, _into(acts, i)),
+                        )
+                        add(
+                            2 * k + 1,
+                            _wide_load("a", stage, i, (2, 3), parts, _into(acts, i)),
+                        )
+                    b_at = 2 * (wmma_m_rep - W_SEED_A)
+                if const_expr(p + 1 < W_PAIRS):
+                    for q in range_constexpr(2):
+                        n = 2 * (p + 1) + q
+                        add(
+                            b_at + 2 * q,
+                            _wide_load("b", stage, n, (0, 1), parts, _into(wts, n)),
+                        )
+                        add(
+                            b_at + 2 * q + 1,
+                            _wide_load("b", stage, n, (2, 3), parts, _into(wts, n)),
+                        )
+                at = {}
+                last = const_expr(p == W_PAIRS - 1)
+                if const_expr(last):
+                    sig()
+                    at = {W_WAR - 1: wait_refill}
+                    if const_expr(has_next):
+                        add(
+                            W_WAR,
+                            _wide_load(
+                                "b", next_stage, 0, range(4), nparts, wseed_b[0].store
+                            ),
+                        )
+                        add(
+                            W_WAR + 2,
+                            _wide_load(
+                                "b", next_stage, 1, (0, 1), nparts, wseed_b[1].store
+                            ),
+                        )
+                        add(
+                            W_WAR + 3,
+                            _wide_load(
+                                "b", next_stage, 1, (2, 3), nparts, wseed_b[1].store
+                            ),
+                        )
+                        for i in range_constexpr(W_SEED_A):
+                            add(
+                                2 * i + 1 + W_WAR,
+                                _wide_load(
+                                    "a", next_stage, i, (0, 1), nparts, wseed_a[i].store
+                                ),
+                            )
+                            add(
+                                2 * i + 2 + W_WAR,
+                                _wide_load(
+                                    "a", next_stage, i, (2, 3), nparts, wseed_a[i].store
+                                ),
+                            )
+                        # The next stage's scale words, spread between the A loads.
+                        half_sb = N_SB // 2
+                        add(7, _wide_scales(next_stage, sa_next, range(N_SA), ()))
+                        add(9, _wide_scales(next_stage, sa_next, (), range(half_sb)))
+                        add(
+                            11,
+                            _wide_scales(next_stage, sa_next, (), range(half_sb, N_SB)),
+                        )
+                seq = []
+
+                def _flush(seq=seq):
+                    for kind, c in seq:
+                        if kind == 0:
+                            rocdl.sched_mfma(c)
+                        else:
+                            rocdl.sched_dsrd(c)
+                    seq.clear()
+                    rocdl.sched_barrier(0)
+
+                for pos in range_constexpr(W_PASS):
+                    i, n = pos // 2, 2 * p + pos % 2
+                    _mma_one(i, n, acts[i], wts[n], sa_k, sb_k)
+                    seq.append((0, 1))
+                    if const_expr(pos in at):
+                        _flush()
+                        at[pos]()
+                    cnt = 0
+                    for go, c in loads.get(pos, []):
+                        go()
+                        cnt += c
+                    if const_expr(cnt > 0):
+                        seq.append((1, cnt))
+                _flush()
+
         def _compute_stage_lean(
             stage,
             next_stage,
@@ -1243,6 +1434,19 @@ def launch_gemm_a8w8_256x256(
                         )
                         pipeline_fence_wait(use_cluster=False)
                 rocdl.sched_barrier(0)
+
+            if const_expr(wide):
+                _wide_stage(
+                    stage,
+                    next_stage,
+                    has_next,
+                    sa_super + 1,
+                    sa_k,
+                    sb_k,
+                    _sig,
+                    _wait_refill,
+                )
+                return
 
             if const_expr(WAR_SCHED):
                 # Every fragment dies only in the last four WMMAs of a quadrant and
@@ -1628,9 +1832,12 @@ def launch_gemm_a8w8_256x256(
                 tdm_ops.tensor_load_2d(_prepare_tdm(s, _seed_delta(s)))
             rocdl.sched_barrier(0)
 
-        for group in _seed_thunks(0, 0, fx.Int32(0)):
-            for thunk in group:
-                thunk()
+        if const_expr(wide):
+            _wide_seed_all(0, fx.Int32(0))
+        else:
+            for group in _seed_thunks(0, 0, fx.Int32(0)):
+                for thunk in group:
+                    thunk()
         if const_expr(WAR_SCHED):
             for sm in range_constexpr(N_SA):
                 seed_sa[sm].store(
@@ -1704,10 +1911,14 @@ def launch_gemm_a8w8_256x256(
         if const_expr(l2_prefetch > 0):
             for pf_rev in range_constexpr(1, l2_prefetch + 1):
                 _l2_prefetch_k(fx.Int64(kt_base * tile_k) + fx.Int64(pf_rev * PF_SPAN))
-        if wave_parity == 0:
+        if const_expr(wide):
+            # The A-stationary schedule has no operand order to alternate.
             _run_steady(0)
         else:
-            _run_steady(1)
+            if wave_parity == 0:
+                _run_steady(0)
+            else:
+                _run_steady(1)
 
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
