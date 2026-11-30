@@ -62,6 +62,9 @@ _COMPUTE_PROFILES = (
 _COMPUTE_CLUSTERS = ((2, 2), (4, 2), (2, 4), (4, 4), (1, 4))
 _COMPUTE_UNCLUSTERED = ((1, 1),)
 _NARROW_N_COMPUTE_PROFILES = ((256, 128, 128, 2, 2, 2),)
+# mxfp8_32 only, and for tuned rows only (never the untuned fallback): each wave
+# keeps a 128x192 fp32 tile, so every WMMA reads 17% fewer operand bytes from LDS.
+_WIDE_COMPUTE_PROFILES = ((256, 384, 128, 2, 2, 3),)
 _NARROW_N_COMPUTE_CLUSTERS = ((1, 1), (2, 1), (4, 1))
 _COMPUTE_MIN_K_PER_SPLIT = 512
 _SMALL_PROFILES = ((64, 128, 128, 2, 2, 2),)
@@ -185,7 +188,7 @@ def kernel_instance_estimated_lds_bytes(ki: WmmaKernelInstance) -> int:
 
 def mxfp8_32_kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
     """Whether a shared WMMA instance fits the shape and mx32 LDS footprint."""
-    if not kernel_fits_shape(ki, M, N, K, allow_ragged_n=True):
+    if not kernel_fits_shape(ki, M, N, K, allow_ragged_n=True, allow_wide=True):
         return False
     from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import mx32_lds_bytes
 
@@ -449,6 +452,22 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
                     split_fence=True,
                 )  # fmt: skip
                 idx += 1
+    # After every established ID: the 256x384 mxfp8_32 compute kernels.
+    for tm, tn, tk, mw, nw, nb in _WIDE_COMPUTE_PROFILES:
+        for cm, cn in (*_COMPUTE_CLUSTERS, *_COMPUTE_UNCLUSTERED):
+            for early_a, early_b in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            ):
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, 1, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    early_a=early_a,
+                    early_b=early_b,
+                )  # fmt: skip
+                idx += 1
     return kl
 
 
@@ -456,11 +475,17 @@ kernels_list: dict[int, WmmaKernelInstance] = _build_kernels_list()
 
 
 def kernel_fits_shape(
-    ki: WmmaKernelInstance, M: int, N: int, K: int, allow_ragged_n: bool = False
+    ki: WmmaKernelInstance,
+    M: int,
+    N: int,
+    K: int,
+    allow_ragged_n: bool = False,
+    allow_wide: bool = False,
 ) -> bool:
     """Return True iff ``ki`` can be launched for runtime shape ``(M, N, K)``.
     ``allow_ragged_n`` (mxfp8_32): a compute kernel may end N on a partial tile
-    where its launcher supports it (``ragged_n_ok``)."""
+    where its launcher supports it (``ragged_n_ok``). ``allow_wide`` (mxfp8_32):
+    accept the 256x384 compute profile."""
 
     # Row pairs need both rows, so an odd M has no valid pairing.
     if ki.a_preshuffle and M % 2 != 0:
@@ -502,7 +527,19 @@ def kernel_fits_shape(
         )
         if M <= 0 or N <= 0 or K <= 0:
             return False
-        if profile not in (*_COMPUTE_PROFILES, *_NARROW_N_COMPUTE_PROFILES):
+        wide = profile in _WIDE_COMPUTE_PROFILES
+        if not (
+            profile in (*_COMPUTE_PROFILES, *_NARROW_N_COMPUTE_PROFILES)
+            or (wide and allow_wide)
+        ):
+            return False
+        if wide and (
+            ki.split_k != 1
+            or ki.persistent_n_tiles > 1
+            or ki.fused_splitk
+            or ki.l2_prefetch
+            or ki.split_fence
+        ):
             return False
         # The tuning lists (_COMPUTE_CLUSTERS, ...) only bound what the tuner
         # enumerates; the launch takes any cluster of at most 16 workgroups
