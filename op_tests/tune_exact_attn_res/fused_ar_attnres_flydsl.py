@@ -217,8 +217,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     BPRE = int(kn.get("bpre", 0))
     if BPRE:
         assert BPRE in (1, 2) and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
-        assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or AG or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
+        assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
             "bpre: grid-barrier online row loop only"
+        assert not AG or AG_SYNC == 1, "bpre + ag: ag_sync=1 only"
     RS_OFF = int(kn.get("rs_off", 0))
     assert RS_OFF == 0 or (RSW < NWG and RS_OFF + RSW <= NWG and not (CPIN or RS_DIRECT or ROWWISE)), "rs_off"
     CPQ = int(kn.get("cpq", 0))
@@ -231,7 +232,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     LSYNC = int(kn.get("lsync", 0))
     WS_UC = bool(kn.get("ws_uc", 0))
     assert LSYNC in (0, 1, 2, 3, 4, 5)
-    assert not LSYNC or not (ROWWISE or SYNC1 or PRE_BANK or AG or CPIN), "lsync: grid-barrier modes only"
+    assert not LSYNC or not (ROWWISE or SYNC1 or PRE_BANK or CPIN), "lsync: grid-barrier modes only"
+    assert not (LSYNC and AG and AG_SYNC != 1), "lsync + ag: ag_sync=1 (uncached gathered copy, monotonic flags)"
     assert not (LSYNC in (1, 2) and BPRE and not WS_UC), "lsync 1/2 with bpre need ws_uc (uncached workspace)"
     assert not (LSYNC in (3, 4, 5) and WS_UC), "lsync 3/4: cached workspace (use lsync 1/2 with ws_uc)"
     assert not WS_UC or BPRE, "ws_uc needs bpre"
