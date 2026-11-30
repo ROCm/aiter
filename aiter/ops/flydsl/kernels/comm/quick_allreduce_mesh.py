@@ -850,7 +850,7 @@ def make_quick_allreduce_mesh_kernel(
             elem = _slot_i32(
                 PHASE_REDUCE_SCATTER, b, fx.Int32(self_rank), fx.Int32(0)
             ) + fx.Int32(release_i32_off)
-            return peer_vec[rank] + _i32_to_bytes(elem)
+            return self_inbox + _i32_to_bytes(elem)
 
         def _recv_ag_b(b, src):
             """Peer *src*'s all-gather atom of WG slot *b*, dequantized."""
@@ -876,7 +876,7 @@ def make_quick_allreduce_mesh_kernel(
                 elem = _slot_i32(PHASE_ALL_GATHER, b, src, fx.Int32(0)) + fx.Int32(
                     release_i32_off
                 )
-                _wait_flag(peer_vec[rank] + _i32_to_bytes(elem), c0)
+                _wait_flag(self_inbox + _i32_to_bytes(elem), c0)
             gpu.barrier()
             _acquire_inbox(acquire_scope)
             gathered = [None] * ATOMS
@@ -914,7 +914,7 @@ def make_quick_allreduce_mesh_kernel(
                     _pack_reduce_scatter(atoms)
                     gpu.barrier()
                     _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
-                    if i > fx.Int32(0):
+                    if i > fx.Int32(0):  # noqa: SIM102 (runtime ifs)
                         if tid == 0:
                             _wait_flag(rd_addr, last)
                     _publish(PHASE_REDUCE_SCATTER, rank, color)
@@ -1181,7 +1181,7 @@ def make_quick_allreduce_mesh_kernel(
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
                     color = fx.Int32(1)
-        if const_expr(not (super_tile == 1 and (helpers or help_bal or help_pair))):
+        if const_expr(not (super_tile == 1 and (helpers or help_bal or help_pair))):  # noqa: SIM102
             # (the helpers build stores the main WGs' colours itself)
             if tid == 0:
                 _store_color(color)
