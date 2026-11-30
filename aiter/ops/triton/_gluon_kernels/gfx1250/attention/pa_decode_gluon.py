@@ -213,11 +213,17 @@ def _scales_to_columns(
     k_scales, v_scales, KV_QUANT_MODE: gl.constexpr, QK_LAYOUT: gl.constexpr
 ):
     # Convert loaded per-token scales to the column layout of the scores.
+    # K and V are joined, so one LDS conversion moves both.
     if KV_QUANT_MODE == 1:
         COL_LAYOUT: gl.constexpr = gl.SliceLayout(0, QK_LAYOUT)
+        col_zeros = gl.zeros(k_scales.shape, dtype=gl.float32, layout=COL_LAYOUT)
+        PAIR_LAYOUT: gl.constexpr = gl.join(col_zeros, col_zeros).type.layout
+        pair = gl.join(k_scales.to(gl.float32), v_scales.to(gl.float32))
+        k_cols, v_cols = gl.split(gl.convert_layout(pair, PAIR_LAYOUT))
+        # Same distribution as COL_LAYOUT: these conversions move no data.
         return (
-            gl.convert_layout(k_scales.to(gl.float32), COL_LAYOUT),
-            gl.convert_layout(v_scales.to(gl.float32), COL_LAYOUT),
+            gl.convert_layout(k_cols, COL_LAYOUT, assert_trivial=True),
+            gl.convert_layout(v_cols, COL_LAYOUT, assert_trivial=True),
         )
     else:
         return 0.0, 0.0
