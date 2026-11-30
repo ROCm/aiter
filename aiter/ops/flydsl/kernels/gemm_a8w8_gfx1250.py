@@ -341,11 +341,16 @@ def launch_gemm_a8w8(
         bid_x, bid_y, bid_z = fx.block_idx
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
+        cbar_lag = 0
         if const_expr(rank0_splitk):
             # Even K-tile split: the first kt_rem splits take one more tile.
             kt_div = (i32_k // tile_k) // split_k
             kt_rem = (i32_k // tile_k) % split_k
             K_TILES = kt_div + (bid_z < kt_rem).select(fx.Int32(1), fx.Int32(0))
+            # Shorter splits count a tile ahead: all splits take equal cluster barriers.
+            cbar_lag = ((kt_rem > 0) & (bid_z >= kt_rem)).select(
+                fx.Int32(1), fx.Int32(0)
+            )
             kt_start = bid_z * kt_div + fx.min(bid_z, kt_rem)
             kt_base = fx.Int64(kt_start)
             kt_base_i32 = fx.Int32(kt_start)
@@ -1079,7 +1084,7 @@ def launch_gemm_a8w8(
             compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
             if (
                 const_expr(use_cluster and not no_loop_cbar)
-                and kt % num_buffers == num_buffers - 1
+                and (kt + cbar_lag) % num_buffers == num_buffers - 1
             ):
                 cluster.cluster_barrier()
         scale_regs = None

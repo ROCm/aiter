@@ -118,9 +118,11 @@ def test_w_scale_layout(n=64, kb=16):
 
 # (scale block, kernelName without _fsk, N, K): the generic kernel at split_k 2/4/8,
 # a one-row tile, clusters along M and N next to the K-split cluster, and the _cp4
-# and _qe_nlb modes of the K3 rows. The last six have no row-stripe epilogue (split_k
+# and _qe_nlb modes of the K3 rows. The last seven have no row-stripe epilogue (split_k
 # 3/5/6/7, a 16-row tile at 8, two waves) and reduce on split 0; K tiles that split_k
-# does not divide (28 over 5, 8 or 6, 33 over 5) split unevenly and have no unfused twin.
+# does not divide (28 over 5, 8 or 6, 33 over 5, 14 over 3) split unevenly and have no
+# unfused twin. In the clustered ones (33 over 5, 14 over 3) the shorter splits shift
+# their loop cluster barriers so that every split takes the same number.
 FUSED_SPLITK_CASES = (
     (
         128,
@@ -193,6 +195,12 @@ FUSED_SPLITK_CASES = (
         "flydsl_mxfp8_128_bpreshuffle_wmma_t64x32x128_mw2_nw2_nb4_sk5_cm1_cn2",
         7168,
         4224,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x32x512_mw2_nw2_nb3_sk3_cm1_cn4",
+        2048,
+        7168,
     ),
     (
         128,
@@ -382,13 +390,29 @@ def tuned_shapes():
     return shapes
 
 
+# (M, N, K, kernelName after flydsl_mxfp8_128_bpreshuffle_): the fallback pick at 256
+# CUs, so a catalog change that moves an untuned pick fails here.
+FALLBACK_PICKS = (
+    (1, 1536, 7168, "wmma_t32x32x1024_mw2_nw2_nb4_sk1_cm1_cn2"),
+    (48, 6400, 7168, "wmma_t32x64x1024_mw1_nw4_nb3_sk1_cm1_cn2"),
+    (333, 4096, 1536, "wmma_t64x128x512_mw1_nw4_nb3_sk1_cm2_cn4"),
+    (16384, 7168, 2048, "compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn4"),
+)
+
+
 def test_untuned_fallback_pick():
     """The pick for a shape without a tuned row is unfused, unsplit, at most 256 wide and
-    fits the shape."""
+    fits the shape, and is the pinned kernel at 256 CUs."""
+    from aiter.ops import gemm_op_a8w8
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
         kernel_fits_shape,
     )
     from aiter.ops.gemm_op_a8w8 import _flydsl_mxfp8_fallback_kernel as pick
+
+    with mock.patch.object(gemm_op_a8w8, "get_cu_num", return_value=256):
+        for m, n, k, name in FALLBACK_PICKS:
+            got = pick.__wrapped__(m, n, k).name
+            assert got == "flydsl_mxfp8_128_bpreshuffle_" + name, (m, n, k, got)
 
     for m, n, k in (
         (1, 1536, 7168),
