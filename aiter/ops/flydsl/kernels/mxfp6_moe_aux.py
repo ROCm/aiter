@@ -11,10 +11,11 @@ bases are 64-bit (rebased descriptors), so R * K may exceed 2^31 bytes. Numerics
 mxfp6_moe_quant.quant_mx (scale 2^ceil(log2(amax/max)), RNE onto the grid, clamp),
 computed with integer bit arithmetic.
 
-Routers: counting sort of the (token, slot) entries by expert into BM-row tiles.
+Routers: counting sort of the (token, slot) entries by expert into BM-row tiles. An
+entry whose expert id is outside [0, E) is routed nowhere (pos -1).
 
 Combine: y[t, :] = sum_{j<K} w[t, j] * o[pos[t, j], :] in fixed j order (fp32), bf16
-out.
+out; an entry of pos -1 adds nothing.
 """
 
 import flydsl.compiler as flyc
@@ -189,7 +190,7 @@ def compile_mxfp6_moe_quant_rows(K: int, fmt: str):
 def compile_mxfp6_moe_combine(H: int, K: int):
     """Combine of K routed rows per token: launch(O, POS, W, Y, tokens, stream) writes
     y[t, :] = sum_{j<K} w[t, j] * o[pos[t, j], :], H bf16 columns, summed in fp32 in
-    fixed j order (no atomics: deterministic)."""
+    fixed j order (no atomics: deterministic); an entry of pos -1 adds nothing."""
     if H % 8:
         raise ValueError(f"mxfp6_moe_combine: H {H} must be a multiple of 8")
     TPB = 256
@@ -215,19 +216,25 @@ def compile_mxfp6_moe_combine(H: int, K: int):
                 # rocdl.readfirstlane: pos[t, j] is the same in every lane (t is the
                 # block), and the buffer descriptor based on its row must be
                 # wave-uniform. flydsl.expr has no fx-level form of it
-                p = rocdl.readfirstlane(
-                    T.i32, fx.Int32(posp[t * fx.Int32(K) + fx.Int32(j)]).ir_value()
+                p = fx.Int32(
+                    rocdl.readfirstlane(
+                        T.i32,
+                        fx.Int32(posp[t * fx.Int32(K) + fx.Int32(j)]).ir_value(),
+                    )
                 )
-                wj = wp[t * fx.Int32(K) + fx.Int32(j)]
+                # pos -1: an expert id outside [0, E), the slot adds nothing (a zero
+                # weight and zero data: 0 * inf would be NaN)
+                ok = p >= fx.Int32(0)
+                wj = ok.select(wp[t * fx.Int32(K) + fx.Int32(j)], fx.Float32(0.0))
                 ot = ptr_buf_tensor(
-                    _i64(O) + fx.Int64(fx.Int32(p)) * fx.Int64(H * 2),
+                    _i64(O) + fx.Int64(ok.select(p, fx.Int32(0))) * fx.Int64(H * 2),
                     fx.Int32,
                     unit_elems=4,
                     unit_stride=1,
                 )
                 v = buf_copy_load(ot, c0 // fx.Int32(2), fx.Int32, 4)
                 for i in range_constexpr(4):
-                    wd = fx.Int32(v[i])
+                    wd = ok.select(fx.Int32(v[i]), fx.Int32(0))
                     acc[2 * i] = acc[2 * i] + wj * _i2f(wd << fx.Int32(16))
                     acc[2 * i + 1] = acc[2 * i + 1] + wj * _i2f(wd & fx.Int32(-65536))
             out = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16)
@@ -261,9 +268,9 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
     row depends only on its own input row, so the result is bitwise independent of that
     order (deterministic output).
 
-    Outputs: RIDX [n_tiles*BM] (pad slots -> row 0), POS [TK], TEXP [n_tiles + 1] (tile
-    -> expert, -1 for unused, TEXP[n_tiles] = number of used tiles). RANK [TK] is
-    scratch."""
+    Outputs: RIDX [n_tiles*BM] (pad slots -> row 0), POS [TK] (-1 for an expert id
+    outside [0, E): not routed), TEXP [n_tiles + 1] (tile -> expert, -1 for unused,
+    TEXP[n_tiles] = number of used tiles). RANK [TK] is scratch."""
     NTH = 1024
     if E > NTH:
         raise ValueError(f"mxfp6_moe_route: {E} experts, at most {NTH}")
@@ -301,11 +308,12 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
         fx.barrier()
         for i in range(tid, TK, fx.Int32(NTH)):
             e = ids[i]
-            rank[i] = fx.atomic_add(
-                fx.add_offset(cnt, e),
-                fx.Int32(1),
-                syncscope=fx.rocdl.SyncScope.Workgroup,
-            )
+            if (e >= fx.Int32(0)) & (e < fx.Int32(E)):
+                rank[i] = fx.atomic_add(
+                    fx.add_offset(cnt, e),
+                    fx.Int32(1),
+                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                )
         fx.barrier()
         if tid == fx.Int32(0):
             acc = fx.Int32(0)
@@ -329,9 +337,15 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
             texp[t] = fx.Int32(-1)
         for i in range(tid, TK, fx.Int32(NTH)):
             e = ids[i]
-            dest = fx.ptr_load(fx.add_offset(tst, e)) * fx.Int32(BM) + rank[i]
-            ridx[dest] = i // fx.Int32(K)
-            pos[i] = dest
+            ok = (e >= fx.Int32(0)) & (e < fx.Int32(E))
+            dest = (
+                fx.ptr_load(fx.add_offset(tst, ok.select(e, fx.Int32(0))))
+                * fx.Int32(BM)
+                + rank[i]
+            )
+            if ok:
+                ridx[dest] = i // fx.Int32(K)
+            pos[i] = ok.select(dest, fx.Int32(-1))
 
     @flyc.jit
     def launch(
@@ -387,11 +401,13 @@ def compile_mxfp6_moe_route_mb(E: int, K: int, BM: int):
         i1 = i0 + fx.Int32(RCH)
         i1 = (i1 < TK).select(i1, TK)
         for i in range(i0 + tid, i1, fx.Int32(RNT)):
-            fx.atomic_add(
-                fx.add_offset(cnt, ids[i]),
-                fx.Int32(1),
-                syncscope=fx.rocdl.SyncScope.Workgroup,
-            )
+            eid = ids[i]
+            if (eid >= fx.Int32(0)) & (eid < fx.Int32(E)):
+                fx.atomic_add(
+                    fx.add_offset(cnt, eid),
+                    fx.Int32(1),
+                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                )
         fx.barrier()
         for e in range(tid, fx.Int32(E), fx.Int32(RNT)):
             cg[b * fx.Int32(E) + e] = fx.ptr_load(fx.add_offset(cnt, e))
@@ -490,13 +506,16 @@ def compile_mxfp6_moe_route_mb(E: int, K: int, BM: int):
         i1 = i0 + fx.Int32(RCH)
         i1 = (i1 < TK).select(i1, TK)
         for i in range(i0 + tid, i1, fx.Int32(RNT)):
-            dest = fx.atomic_add(
-                fx.add_offset(cnt, ids[i]),
-                fx.Int32(1),
-                syncscope=fx.rocdl.SyncScope.Workgroup,
-            )
-            ridx[dest] = i // fx.Int32(K)
-            pos[i] = dest
+            eid = ids[i]
+            pos[i] = fx.Int32(-1)
+            if (eid >= fx.Int32(0)) & (eid < fx.Int32(E)):
+                dest = fx.atomic_add(
+                    fx.add_offset(cnt, eid),
+                    fx.Int32(1),
+                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                )
+                ridx[dest] = i // fx.Int32(K)
+                pos[i] = dest
 
     @flyc.jit
     def launch(

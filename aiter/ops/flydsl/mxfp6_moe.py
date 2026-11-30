@@ -339,8 +339,8 @@ def flydsl_mxfp6_moe(
         weights: the layer, from prepare_mxfp6_moe_weights or
             prepare_mxfp6_moe_packed_weights.
         topk_weight: float [T, topk] routing weights (cast to fp32).
-        topk_ids: int32 or int64 [T, topk] expert ids in [0, E) (not checked: that
-            would read the tensor on the host).
+        topk_ids: int32 or int64 [T, topk] expert ids; a slot of an id outside
+            [0, E), such as -1, adds nothing to its token.
         config: the kernels to run (mxfp6_moe_policy); None = the tuned row of this
             call's shape where the tuned config has one, else the heuristic's
             (select_config).

@@ -436,6 +436,22 @@ def test_route(router, tokens, topk, experts, route_m):
         "slots unique": pos.flatten().unique().numel() == tokens * topk,
         "pad slots -> row 0": bool((ridx[valid & ~used] == 0).all()),
     }
+    # ids outside [0, E) are routed nowhere, the other entries as without them
+    off = ids.clone()
+    flat = off.view(-1)
+    flat[0::6], flat[2::6], flat[4::12] = -1, experts, 1 << 20
+    with mock.patch.object(mk, "ROUTE_ONE_BLOCK_MAX", ROUTERS[router]):
+        ridx2, pos2, texp2, _ = mk.flydsl_mxfp6_moe_route(off, experts, route_m)
+    keep = (off >= 0) & (off < experts)
+    kept = torch.bincount(off[keep].long(), minlength=experts)
+    p = pos2[keep].long()
+    checks["ids outside [0, E): pos -1"] = bool((pos2[~keep] == -1).all())
+    checks["ids outside [0, E): the others routed"] = (
+        int(texp2[-1]) == int(((kept + route_m - 1) // route_m).sum())
+        and torch.equal(texp2[p // route_m], off[keep])
+        and torch.equal(ridx2[p], token[keep])
+        and p.unique().numel() == p.numel()
+    )
     bad = [k for k, v in checks.items() if not v]
     assert not bad, f"{router}: {bad}"
     # a router moves bytes: ids in, gather index, positions and tile map out
@@ -521,6 +537,14 @@ def test_mxfp6_moe(tokens, hidden, inter, experts, topk, wfmt, afmt):
     out, us = run_perftest(run, num_iters=20, num_warmup=3, **TIMING)
     det = all(torch.equal(out, run()) for _ in range(3))
     assert det, "not bitwise deterministic run to run"
+    # a slot of an expert id outside [0, E) adds nothing: as that slot at weight 0
+    off, zero = ids.clone(), w.clone()
+    for first, slot, e in ((0, 0, -1), (1, topk - 1, experts), (2, 0, 1 << 20)):
+        off[first::5, slot] = e
+        zero[first::5, slot] = 0
+    assert torch.equal(
+        flydsl_mxfp6_moe(x, st, w, off), flydsl_mxfp6_moe(x, st, zero, ids)
+    ), "a slot of an expert id outside [0, E) adds to its token"
     ref = run_torch_mx(x, ids, w, w1, w2, wfmt, afmt)
     err, row, med = _check_moe(out, ref, f"mxfp6_moe {wfmt}/{afmt}: ")
     bf = run_torch_bf16(x, ids, w, w1, w2).float()
