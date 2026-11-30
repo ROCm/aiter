@@ -186,10 +186,8 @@ def _sol_jensen_cap_kernel(
 ):
     """Per block: J_max = per_nat (qd kd)^2 max over pooling tiles of sum_d qmax_d^2 var_d; gain = min(1, L / J_max).
 
-    HAS_VAR_SCALE decodes var by the E8M0 bytes at var_scale_ptr, one per 32 dims. EXPONENT_GAIN
-    applies 2^floor(log2 gain) to those bytes instead of scaling var, which stays as it is, and
-    stores that power of two as the gain. Without STORE_SCALE it only stores that gain, for a
-    caller that packs the capped variance again.
+    HAS_VAR_SCALE and EXPONENT_GAIN apply the gain to the E8M0 scale bytes, and STORE_SCALE=False
+    skips the scale and only stores the gain.
     """
     per_nat = tl.cast(per_nat, tl.float32)
     log_kv_tile = tl.cast(log_kv_tile, tl.float32)
