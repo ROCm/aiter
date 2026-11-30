@@ -565,11 +565,13 @@ def _rocr_visible(uuids: list[str]) -> list[int]:
 
 
 def _hip_visible(visible: list[int], uuids: list[str]) -> list[int]:
-    """Narrow ROCr-visible indices by HIP_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES."""
-    env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
-        "CUDA_VISIBLE_DEVICES"
-    )
-    if not env:
+    """Narrow ROCr-visible indices by HIP_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES.
+
+    As in CLR, a set HIP_VISIBLE_DEVICES has priority, and an empty value hides
+    all GPUs.
+    """
+    env = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if env is None:
         return visible
     selected: list[int] = []
     for token in env.split(","):
@@ -657,7 +659,9 @@ def _shared_cu_num() -> int | None:
     if IS_WINDOWS:
         return None
     cu_override = int(os.getenv("CU_NUM", "0"))
-    cu_nums = {cu_override or info.cu_num for info in _visible_gpus()}
+    if cu_override:
+        return cu_override
+    cu_nums = {info.cu_num for info in _visible_gpus()}
     return cu_nums.pop() if len(cu_nums) == 1 else None
 
 
