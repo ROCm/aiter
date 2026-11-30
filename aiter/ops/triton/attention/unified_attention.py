@@ -99,6 +99,11 @@ _GFX12_3D_QPACK_ROWS = 64
 # AITER_UA3D_XCD_ROTATE=1 rotates the sequences by the segment index, so that the segments of a
 # sequence go to all XCDs. Each program does the same work: the output is bitwise the same.
 _GFX12_3D_XCD_ROTATE = os.environ.get("AITER_UA3D_XCD_ROTATE", "0") == "1"
+# AITER_UA3D_KV_CACHE_MOD=.cs: the 3D kernel loads its K/V pages with this cache modifier (.cs = non-temporal,
+# TH_LOAD_NT). The KV stream is read once, and the decode kernel runs at the board power cap, where the
+# non-temporal policy costs less energy per byte: -4% a call at c384, -1.5% at c1024. Bitwise: only the cache
+# policy changes. Default "": the default policy.
+_GFX12_3D_KV_CACHE_MOD = os.environ.get("AITER_UA3D_KV_CACHE_MOD", "")
 # gfx1250 3D kernel, a prefill chunk that the attn_3d entry routes to the 3D split: the
 # entry's PREFILL_SPLIT_* keys size its workgroups and KV split (_gfx12_prefill_split)
 # in place of the decode token split. Off: AITER_UA3D_PREFILL_SPLIT=0.
@@ -2131,6 +2136,7 @@ def _unified_attention_3d_gfx1250(
         PV_WARPS_M=pv_warps_m,
         XCD_REMAP=xcd_remap,
         XCD_ROTATE=_GFX12_3D_XCD_ROTATE,
+        KV_CACHE_MOD=_GFX12_3D_KV_CACHE_MOD,
         USE_STORE_TDM=True,
         # experiment knob: NVFP4 KV + BF16 PV processed in 2 head-dim halves
         HEAD_SIZE_SPLIT=(

@@ -1518,7 +1518,7 @@ class AttentionProgram:
                 )
 
     @gluon.jit
-    def tdm_load_global_to_shared_k(self, block_idx, buffer_id):
+    def tdm_load_global_to_shared_k(self, block_idx, buffer_id, cache_modifier: gl.constexpr = ""):
         if self.cfg.NUM_BLOCKS_GATHER_PER_TILE == 1:
             if self.cfg.SHUFFLED_KV_CACHE:
                 offsets = [
@@ -1526,13 +1526,14 @@ class AttentionProgram:
                     0,
                 ]
                 gl.amd.gfx1250.tdm.async_load(
-                    self.k_desc, offsets, self.k_shared.index(buffer_id)
+                    self.k_desc, offsets, self.k_shared.index(buffer_id), cache_modifier=cache_modifier
                 )
                 if self.cfg.KV_CACHE_DTYPE == "nvfp4":
                     gl.amd.gfx1250.tdm.async_load(
                         self.k_scales_desc,
                         offsets,
                         self.k_scales_shared.index(buffer_id),
+                        cache_modifier=cache_modifier,
                     )
             else:
                 offsets = [
@@ -1540,7 +1541,7 @@ class AttentionProgram:
                     (self.kv_head_idx * self.stride_k_cache_2).to(gl.int32),
                 ]
                 gl.amd.gfx1250.tdm.async_load(
-                    self.k_desc, offsets, self.k_shared.index(buffer_id)
+                    self.k_desc, offsets, self.k_shared.index(buffer_id), cache_modifier=cache_modifier
                 )
         else:
             # TDM gather handles both shuffled and unshuffled cases in the same way
@@ -1554,7 +1555,7 @@ class AttentionProgram:
             )
 
     @gluon.jit
-    def tdm_load_global_to_shared_v(self, block_idx, buffer_id):
+    def tdm_load_global_to_shared_v(self, block_idx, buffer_id, cache_modifier: gl.constexpr = ""):
         if self.cfg.NUM_BLOCKS_GATHER_PER_TILE == 1:
             if self.cfg.SHUFFLED_KV_CACHE:
                 offsets = [
@@ -1562,7 +1563,7 @@ class AttentionProgram:
                     0,
                 ]
                 gl.amd.gfx1250.tdm.async_load(
-                    self.v_desc, offsets, self.v_shared.index(buffer_id)
+                    self.v_desc, offsets, self.v_shared.index(buffer_id), cache_modifier=cache_modifier
                 )
                 if self.cfg.V_FP4:
                     # the scales: NVFP4 V's e4m3 block scales, fp4pt V's per-token fp32 tail
@@ -1570,6 +1571,7 @@ class AttentionProgram:
                         self.v_scales_desc,
                         offsets,
                         self.v_scales_shared.index(buffer_id),
+                        cache_modifier=cache_modifier,
                     )
             else:
                 offsets = [
@@ -1577,7 +1579,7 @@ class AttentionProgram:
                     (self.kv_head_idx * self.stride_v_cache_2).to(gl.int32),
                 ]
                 gl.amd.gfx1250.tdm.async_load(
-                    self.v_desc, offsets, self.v_shared.index(buffer_id)
+                    self.v_desc, offsets, self.v_shared.index(buffer_id), cache_modifier=cache_modifier
                 )
         else:
             # TDM gather handles both shuffled and unshuffled cases in the same way
@@ -2314,6 +2316,7 @@ def _unified_attention_gluon_kernel_3d(
     PV_WARPS_M: gl.constexpr = False,  # bool, warps split the query rows in PV as in QK (not the head dim)
     XCD_REMAP: gl.constexpr = False,  # bool, spec decode: the query blocks of a seq on one XCD
     XCD_ROTATE: gl.constexpr = False,  # bool, decode of one query block a seq: its segments over all XCDs
+    KV_CACHE_MOD: gl.constexpr = "",  # cache modifier of the K/V page TDM loads ("" = default policy)
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -2673,8 +2676,8 @@ def _unified_attention_gluon_kernel_3d(
     j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_safe(
         j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
     )
-    pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=buffer_id)
-    pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=buffer_id)
+    pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=buffer_id, cache_modifier=KV_CACHE_MOD)
+    pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=buffer_id, cache_modifier=KV_CACHE_MOD)
 
     # One loop over every tile of the segment, with no peeled last tile, so the kernel holds a single copy of the
     # tile body (a small code footprint: other kernels evict the instruction cache between attention layers).
@@ -2696,8 +2699,8 @@ def _unified_attention_gluon_kernel_3d(
             k = pgm.tdm_shared_load_k(wait_count=V_OPS, buffer_id=buffer_id)
             k_scales = None
         next_buffer_id = pgm.get_next_buffer_id(buffer_id)
-        pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id)
-        pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id)
+        pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
+        pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
 
         S = pgm.compute_qk(k, q_scales, k_scales)
         if cfg.USE_SOFTCAP:
