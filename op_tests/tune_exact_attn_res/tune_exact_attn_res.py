@@ -806,6 +806,36 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok7)
+    if name == "k8":
+        # round 9: k7 without p2_wgs (lost) plus rs_off (which bids run the reduce-scatter, so it does not share CUs
+        # with the bpre helpers) and 8-wave workgroups
+        params = (
+            Param.ordinal("nwg", (128, 192, 256, 320, 384, 448, 512)),
+            Param.ordinal("nwaves", (2, 4, 8)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 48, 64, 96, 128)),
+            Param.ordinal("rs_off", (0, 64, 128, 160, 192, 256)),
+            Param.boolean("bpre"),
+            Param.boolean("cpown"),
+            Param.ordinal("stag", (0, 2, 4, 7)),
+            Param.boolean("two_pass"),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+            Param.categorical("data_mem", (0, 1)),
+        )
+
+        def ok8(c):
+            rw, ro, nwg = int(c["rs_wgs"]), int(c["rs_off"]), int(c["nwg"])
+            if rw and rw >= nwg:
+                return False
+            if ro and (not rw or ro + rw > nwg):
+                return False
+            if c["bpre"] and (not rw or c["two_pass"]):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok8)
     raise ValueError(name)
 
 
