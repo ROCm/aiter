@@ -370,6 +370,7 @@ def chunk_kda_fwd_prepare_flydsl(
     safe_gate=False,
     disable_recompute=True,
     diag_mfma=None,
+    compact=False,
 ):
     """``(q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)``, as the Triton prepare.
 
@@ -383,6 +384,11 @@ def chunk_kda_fwd_prepare_flydsl(
     ``store_qkb=False``). g_cumsum, Aqk and Akk (the inverse) are fp32;
     w/u/qg/kg are bf16. All token-major; with ``cu_seqlens`` (B = 1) the
     chunks restart at every sequence start.
+
+    ``compact=True`` (internal: the forward without ``return_intermediates``)
+    returns only what the K5 recurrence and ``output`` read: Akk is None,
+    g_cumsum holds only each chunk's last row (other rows are unset) and Aqk
+    is bf16 with its tiles above the diagonal unset.
     """
     B, T, H, K = q.shape
     V = v.shape[-1]
@@ -408,8 +414,12 @@ def chunk_kda_fwd_prepare_flydsl(
     kg = torch.empty_like(qg)
     w = torch.empty_like(qg)
     u = torch.empty(B, T, H, V, device=dev, dtype=bf)
-    Aqk = torch.empty(B, T, H, BT, **f32)
-    Akk = torch.empty_like(Aqk)
+    if compact:
+        Aqk = torch.empty(B, T, H, BT, device=dev, dtype=bf)
+        Akk = None
+    else:
+        Aqk = torch.empty(B, T, H, BT, **f32)
+        Akk = torch.empty_like(Aqk)
     _run_compiled(
         compile_intra(
             H,
@@ -429,6 +439,7 @@ def chunk_kda_fwd_prepare_flydsl(
             use_gate_in_kernel,
             use_bias,
             lower_bound is not None,
+            compact,
         ),
         q,
         k,
@@ -446,7 +457,7 @@ def chunk_kda_fwd_prepare_flydsl(
         w,
         u,
         Aqk,
-        Akk,
+        Akk if Akk is not None else dummy,
         chunks.cbos,
         chunks.clen,
         T,
@@ -650,6 +661,7 @@ def chunk_kda_fwd_flydsl(
         store_qkb=return_intermediates,
         chunks=chunks,
         diag_mfma=config.get("diag_mfma"),
+        compact=not return_intermediates,
     )
     timer.mark("intra")
     h, v_new, fs = kda_fwd_h_flydsl(
@@ -668,7 +680,13 @@ def chunk_kda_fwd_flydsl(
     o = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     _run_compiled(
         compile_output(
-            H, h.dtype, v_new.dtype, o.dtype, chunks.varlen, config.get("out_bv", 128)
+            H,
+            h.dtype,
+            v_new.dtype,
+            o.dtype,
+            chunks.varlen,
+            config.get("out_bv", 128),
+            Aqk.dtype,
         ),
         qg,
         h,

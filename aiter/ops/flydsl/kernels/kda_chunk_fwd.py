@@ -382,6 +382,7 @@ def compile_intra(
     use_gate: bool = False,
     has_bias: bool = False,
     use_lower_bound: bool = False,
+    compact: bool = False,
 ):
     """``g`` is the raw gate: the chunk cumsum (and, with ``use_gate``, the
     ``A_log`` / ``dt_bias`` activation) runs here and ``gc`` gets the log2
@@ -389,12 +390,19 @@ def compile_intra(
 
     ``diag_mfma``: the diagonal tiles also run on MFMA, with the decay split
     at the block's middle row. Needs a per-token log2 decay bounded well under
-    127 / 8 (the ``lower_bound`` gate: at most 5 / ln 2), else fp32."""
+    127 / 8 (the ``lower_bound`` gate: at most 5 / ln 2), else fp32.
+
+    ``compact`` (the forward without ``return_intermediates``) writes only what
+    the K5 recurrence and ``output`` read: no ``Akk``, ``gc`` only on each
+    chunk's last row (K5 reads ``g_last`` alone) and ``Aqk`` in bf16 (the
+    ``output`` MFMA operand precision) with only its lower-triangular 16x16
+    tiles written (``output`` masks the rest)."""
     QN = _num(qk_dtype)
     VN = _num(v_dtype)
     BN = _num(beta_dtype)
     GN = _num(g_dtype)
     BF = fx.BFloat16
+    AQN = BF if compact else fx.Float32
 
     @fx.struct
     class Smem:
@@ -525,7 +533,8 @@ def compile_intra(
             for m in range_constexpr(NE // 4):
                 g4 = lds_ld4(s_g4, _swz(r, c0 + 4 * m, K))
                 g_r += [g4[vi] for vi in range_constexpr(4)]
-            if rv:
+            gc_row = (r == nvalid - 1) if const_expr(compact) else rv
+            if gc_row:
                 _row_st(_vflat(gc, hk, 4), r * (H * K), c0, g_r, fx.Float32)
             # qg / kg now, while the rows are in registers: nothing after this
             # keeps q_r / k_r / g_r alive through the MFMA tiles.
@@ -583,7 +592,7 @@ def compile_intra(
                         j = J * 16 + lr
                         lds_st(s_l, _swz(i, j, BT), acc_k[vi] * lds_ld(s_b, bix(i)))
                         if i < nvalid:
-                            stg(aqk_v, i * (H * BT) + j, acc_q[vi] * scale, fx.Float32)
+                            stg(aqk_v, i * (H * BT) + j, acc_q[vi] * scale, AQN)
 
             if const_expr(diag_mfma):
                 # Diagonal tiles on MFMA, decay split at the block's middle row:
@@ -628,7 +637,7 @@ def compile_intra(
                             aqk_v,
                             i * (H * BT) + j,
                             _sel(j <= i, acc_q[vi] * scale, _zero()),
-                            fx.Float32,
+                            AQN,
                         )
             else:
                 # Diagonal tiles in fp32 with the exact pairwise decay: wave I, row
@@ -665,10 +674,10 @@ def compile_intra(
                             aqk_v,
                             di_r * (H * BT) + j,
                             _sel(j <= di_r, acc[p] * scale, _zero()),
-                            fx.Float32,
+                            AQN,
                         )
-            # Aqk above the diagonal tiles is zero.
-            if rv:
+            # Aqk above the diagonal tiles is zero (compact: output masks them).
+            if rv and const_expr(not compact):
                 for e in range_constexpr(16):
                     j = seg + 4 * e
                     if j // 16 > r // 16:
@@ -755,7 +764,7 @@ def compile_intra(
             # Every column of a valid row is written, the upper triangle as +0 like
             # Triton's Akk (the solve can leave -0 there); thread (r, seg) stores
             # columns 16 seg .. 16 seg + 15 in 128-bit pieces.
-            if rv:
+            if rv and const_expr(not compact):
                 akk_v4 = _vflat(Akk, hb * BT, 4)
                 for m in range_constexpr(4):
                     j0 = seg * 16 + 4 * m
@@ -875,9 +884,14 @@ def compile_output(
     o_dtype: torch.dtype,
     varlen: bool = False,
     OV: int = V,
+    a_dtype: torch.dtype = torch.float32,
 ):
-    """``OV``: V columns per program (V / OV programs per chunk and head)."""
+    """``OV``: V columns per program (V / OV programs per chunk and head).
+
+    ``a_dtype``: ``Aqk``'s dtype (bf16 from the compact ``intra``, whose tiles
+    above the diagonal are unwritten: entries past the diagonal read as 0)."""
     assert V % OV == 0 and OV % 64 == 0
+    AN = _num(a_dtype)
     HN = _num(h_dtype)
     VN = _num(vn_dtype)
     ON = _num(o_dtype)
@@ -949,8 +963,13 @@ def compile_output(
                 i4 = (tid + e * NUM_THREADS) * 4
                 t = i4 // BT
                 ok = t < nvalid
-                x = ldg_n(a_v, _sel(ok, t, 0) * (H * BT) + i4 % BT, 4, fx.Float32)
-                lds_st_n(s_a4b, _swz(t, i4 % BT, BT), [_sel(ok, y, _zero()) for y in x], BF)
+                x = ldg_n(a_v, _sel(ok, t, 0) * (H * BT) + i4 % BT, 4, AN)
+                lds_st_n(
+                    s_a4b,
+                    _swz(t, i4 % BT, BT),
+                    [_sel(ok & (i4 % BT + p <= t), x[p], _zero()) for p in range(4)],
+                    BF,
+                )
             vn_v = _vflat(vnew, (fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V, 8)
             for e in range_constexpr(BT * OV // 8 // NUM_THREADS):
                 i8 = (tid + e * NUM_THREADS) * 8
