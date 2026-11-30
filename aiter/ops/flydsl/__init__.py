@@ -65,6 +65,7 @@ _LAZY_IMPORTS = {
         "flydsl_flash_attn_fp8_supported",
     ),
     "flydsl_flash_attn_func": (".fmha_kernels", "flydsl_flash_attn_func"),
+    "flydsl_flash_attn_varlen_func": (".fmha_kernels", "flydsl_flash_attn_varlen_func"),
     "flydsl_flash_attn_varlen_qkv_rope_fwd": (
         ".fmha_kernels",
         "flydsl_flash_attn_varlen_qkv_rope_fwd",
@@ -254,6 +255,7 @@ __all__ = [
     "flydsl_flash_attn_fp8_func",
     "flydsl_flash_attn_fp8_supported",
     "flydsl_flash_attn_func",
+    "flydsl_flash_attn_varlen_func",
     "flydsl_flash_attn_varlen_qkv_rope_fwd",
     "flydsl_fp8_mqa_logits",
     "flydsl_fp8_paged_mqa_logits",

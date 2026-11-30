@@ -22,7 +22,11 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl import flydsl_flash_attn_func, flydsl_fp8_quant
+from aiter.ops.flydsl import (
+    flydsl_flash_attn_func,
+    flydsl_flash_attn_varlen_func,
+    flydsl_fp8_quant,
+)
 from aiter.ops.flydsl import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
@@ -790,7 +794,8 @@ def test_flydsl_fmha_gfx11_rejects_gqa_head_ratio():
         flydsl_flash_attn_func(q, kv, kv.clone())
 
 
-# gfx11 varlen: packed THD + cu_seqlens through flydsl_flash_attn_varlen_fwd, the
+# gfx11 varlen: packed THD + cu_seqlens through flydsl_flash_attn_varlen_func (an
+# explicit entry point; the flydsl_flash_attn_varlen_fwd hook stays None on gfx11), the
 # same kernel built with varlen=True. Lengths include the Qwen3.5 ViT call shapes
 # (16 heads, head_dim 64: 1-16 images of 208-2880 tokens).
 
@@ -895,15 +900,13 @@ def test_flydsl_fmha_gfx11_varlen(
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float16
     q, k, v = _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype)
     cu_q, cu_k = _cu_seqlens(lens_q), _cu_seqlens(lens_k)  # two tables, as vLLM passes
-    res = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+    out, lse = flydsl_flash_attn_varlen_func(
         q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal, return_lse=True
     )
-    assert res is not None, "gfx11 varlen path did not take the call"
-    out, lse = res
     scale = 1.0 / math.sqrt(head_dim)
     _check_varlen_gfx11(out, lse, q, k, v, lens_q, lens_k, causal, scale)
     # The LSE build writes the same output as the plain one.
-    plain = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+    plain = flydsl_flash_attn_varlen_func(
         q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal
     )
     assert torch.equal(out, plain)
@@ -918,7 +921,7 @@ def test_flydsl_fmha_gfx11_varlen_matches_batched():
         [seq] * batch, [seq] * batch, heads, heads, dim, torch.bfloat16
     )
     cu = _cu_seqlens([seq] * batch)
-    out = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(q, k, v, cu, cu, seq, seq)
+    out = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, seq, seq)
     ref = flydsl_flash_attn_func(
         q.view(batch, seq, heads, dim),
         k.view(batch, seq, heads, dim),
@@ -936,14 +939,12 @@ def test_flydsl_fmha_gfx11_varlen_packed_qkv():
         sum(lens), 3, 8, 64, generator=g, dtype=torch.bfloat16, device="cuda"
     )
     q, k, v = qkv.unbind(1)
-    assert all(flydsl_fmha_kernels._gfx11_thd_direct(t) for t in (q, k, v))
+    assert all(flydsl_fmha_gfx11._gfx11_thd_direct(t) for t in (q, k, v))
     cu = _cu_seqlens(lens)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        out = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
-            q, k, v, cu, cu, 572, 572
-        )
-    ref = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+        out = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, 572, 572)
+    ref = flydsl_flash_attn_varlen_func(
         q.contiguous(), k.contiguous(), v.contiguous(), cu, cu, 572, 572
     )
     assert torch.equal(out, ref)
@@ -960,37 +961,46 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
         out = torch.empty(
             4, sum(lens), 64, dtype=torch.bfloat16, device="cuda"
         ).transpose(0, 1)
-    res = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
-        q, k, v, cu, cu, 300, 300, out=out
-    )
+    res = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, 300, 300, out=out)
     assert res is out
     _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 1.0 / 8.0)
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_varlen_falls_through():
-    """Calls the kernel has no code for return None, so the caller goes on to CK."""
+def test_flydsl_fmha_gfx11_varlen_hook_stays_none():
+    """aiter's generic flash_attn_varlen_func asks flydsl_flash_attn_varlen_fwd
+    first; on gfx11 it keeps returning None, so that path is unchanged and the
+    FlyDSL kernel runs only through the explicit op."""
+    lens = [64, 128]
+    q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
+    cu = _cu_seqlens(lens)
     fwd = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd
+    assert fwd(q, k, v, cu, cu, 128, 128) is None
+    assert fwd(q, k, v, cu, cu, 128, 128, causal=True) is None
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_varlen_rejects():
+    """Calls the kernel has no code for raise with the reason (no fallback)."""
+    fwd = flydsl_flash_attn_varlen_func
     lens = [64, 128]
     q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
     assert fwd(q, k, v, cu, cu, 128, 128) is not None
-    assert fwd(q, k, v, cu.to(torch.int64), cu.to(torch.int64), 128, 128) is None
-    assert fwd(q, k, v, cu, cu, 128, 128, dropout_p=0.1) is None
-    assert fwd(q, k, v, cu, cu, 128, 128, window_size=(64, -1)) is None
     # causal takes separate tables (bottom-right aligned mask)
     assert fwd(q, k, v, cu, cu.clone(), 128, 128, causal=True) is not None
-    assert fwd(q, k, v, cu, cu, 128, 128, causal=True) is not None
-    assert (
-        fwd(q, k, v, cu, cu, 128, 128, alibi_slopes=torch.ones(4, device="cuda"))
-        is None
-    )
-    assert fwd(q.float(), k.float(), v.float(), cu, cu, 128, 128) is None
-    assert fwd(q[None], k[None], v[None], cu, cu, 128, 128) is None  # not THD
-    assert (
+    with pytest.raises(ValueError, match="int32"):
+        fwd(q, k, v, cu.to(torch.int64), cu.to(torch.int64), 128, 128)
+    with pytest.raises(ValueError, match="bf16 / f16"):
+        fwd(q.float(), k.float(), v.float(), cu, cu, 128, 128)
+    with pytest.raises(ValueError, match="packed"):
+        fwd(q[None], k[None], v[None], cu, cu, 128, 128)  # not THD
+    with pytest.raises(ValueError, match="out must"):
         fwd(q, k, v, cu, cu, 128, 128, out=torch.empty_like(q, dtype=torch.float16))
-        is None
-    )
+    with pytest.raises(ValueError, match="K/V heads"):
+        fwd(q, k[:, :3], v[:, :3], cu, cu, 128, 128)
+    with pytest.raises(ValueError, match="softmax_scale"):
+        fwd(q, k, v, cu, cu, 128, 128, softmax_scale=0.0)
 
 
 def test_flydsl_fmha_gfx11_varlen_config():
@@ -999,7 +1009,7 @@ def test_flydsl_fmha_gfx11_varlen_config():
     rule's padding-least tile elsewhere. Causal: 128-row blocks; keys and
     transpose width by head_dim, 64 keys for a chunk over a longer prefix, 256
     rows for long chunks and long prefills."""
-    config = flydsl_fmha_kernels._gfx11_varlen_config
+    config = flydsl_fmha_gfx11._gfx11_varlen_config
     # ViT (16 heads, head_dim 64), from 1024 tokens and at 640-767: 128 / 64
     assert config("gfx1151", 2880, 2880, 16, 64, 1, False) == (8, 64, None, 2)
     assert config("gfx1151", 2880, 2880, 16, 64, 5, False) == (8, 64, None, 2)
@@ -1162,7 +1172,7 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_matches_unfused():
         t1, t2 = t.float()[..., : dim // 2], t.float()[..., dim // 2 :]
         return torch.cat((t1 * c - t2 * s, t2 * c + t1 * s), -1).to(torch.bfloat16)
 
-    unfused = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+    unfused = flydsl_flash_attn_varlen_func(
         rot(q), rot(k), v.contiguous(), cu, cu, max(lens), max(lens)
     )
     fused = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
@@ -1212,7 +1222,7 @@ def test_flydsl_fmha_gfx11_varlen_rope_config():
     """128 rows under 512 tokens; else 512 rows when they pad at most 3% more
     than 192 rows (and leave >= 64 blocks), else 256 rows from 3000 tokens and
     192 below; 32 keys only for many short sequences."""
-    config = flydsl_fmha_kernels._gfx11_varlen_rope_config
+    config = flydsl_fmha_gfx11._gfx11_varlen_rope_config
     assert config(8160, 16, 3) == (32, 64)
     assert config(6392, 16, 3) == (32, 64)
     assert config(4624, 16, 3) == (16, 64)
