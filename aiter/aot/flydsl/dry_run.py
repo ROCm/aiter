@@ -215,6 +215,7 @@ def dry_run(
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.ops.opus import _arch as opus_arch
     from aiter.utility import graph_alloc
 
     _register_stream_stub()
@@ -341,6 +342,9 @@ def dry_run(
             (torch.cuda, "current_device", lambda: 0),
             (torch.cuda, "device", _Device),
             (torch.cuda, "get_device_properties", lambda *_a, **_k: properties),
+            # Read from those properties: a cached CU count of an earlier dry
+            # run would file this row's kernels under that run's CU count.
+            (opus_arch, "_DEVICE_INFO_CACHE", {}),
             (torch.cuda, "synchronize", lambda *_a, **_k: None),
             # Scratch buffers that outlive a graph capture come from a MemPool
             # of their own; a FakeTensor needs none.
