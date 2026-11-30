@@ -2608,11 +2608,8 @@ def compile_intra_mfma(
         # The epilogue's row inputs are issued up front: their latency hides
         # behind the sub-chunk products instead of stalling the tail.
         dq_row = row_in(dq, f32)
-        dk_row = row_in(dk, f32)
-        dg_row = row_in(dg, f32)
         if const_expr(l2norm_qk):
             qr_row = row_in(q_raw, RKN)
-            kr_row = row_in(k_raw, RKN)
 
         if const_expr(not safe_gate):
             # Rows are read as b128: each thread owns CPT contiguous columns.
@@ -2834,6 +2831,12 @@ def compile_intra_mfma(
             db_r = db_r * sgm * (fx.Float32(1.0) - sgm)
         if rv & (seg == 0):
             stg(_flat(db2, hb), r * H, db_r, OBN)
+
+        # dk / dg / k_raw rows load under off_upper's products.
+        dk_row = row_in(dk, f32)
+        dg_row = row_in(dg, f32)
+        if const_expr(l2norm_qk):
+            kr_row = row_in(k_raw, RKN)
 
         # dkt = sum_{j >= r} (dAqk[j, r] q[j] + dAkk[j, r] beta[j] k[j]) exp2(g[j] - g[r])
         if const_expr(safe_gate):
