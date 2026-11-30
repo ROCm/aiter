@@ -54,7 +54,7 @@ PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")  # data_mem: 0 finegrained (default) / 1 uncached data heap
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -775,6 +775,35 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok6)
+    if name == "k7":
+        # round 8: bank partials in the reduce-scatter's idle workgroups (bpre), the phase-2 workgroup count (p2_wgs)
+        # and the own-rows copy-in skip (cpown), re-swept with geometry, per-phase workgroups and stag
+        params = (
+            Param.ordinal("nwg", (128, 256, 320, 384, 448, 512)),
+            Param.ordinal("nwaves", (2, 4)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 64, 96, 128, 192)),
+            Param.boolean("bpre"),
+            Param.ordinal("p2_wgs", (0, 96, 128, 192, 256, 320)),
+            Param.boolean("cpown"),
+            Param.ordinal("stag", (0, 2, 4, 7, 10)),
+            Param.boolean("two_pass"),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+            Param.categorical("data_mem", (0, 1)),
+        )
+
+        def ok7(c):
+            if int(c["rs_wgs"]) and int(c["rs_wgs"]) >= int(c["nwg"]):
+                return False
+            if int(c["p2_wgs"]) and int(c["p2_wgs"]) >= int(c["nwg"]):
+                return False
+            if c["bpre"] and (not int(c["rs_wgs"]) or c["two_pass"]):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok7)
     raise ValueError(name)
 
 

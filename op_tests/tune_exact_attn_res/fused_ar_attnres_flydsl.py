@@ -88,6 +88,12 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              folds in only ps = prefix + S (one score, one combine, the output norm: 2 block sums per row instead of
              nvb + 2, and 4 B per element of local reads instead of 2 * nvb). Numerics of ps_last (bank rows first,
              ps last, fp32 kept between the phases); tolerance gate. The grid barrier orders the workspace.
+  p2_wgs     only the first p2_wgs workgroups walk the phase-2 rows (grid stride p2_wgs, plain row loop), the others
+             leave after the grid barrier: with the read-phase work cut by bpre, fewer concurrent rows keep fewer remote
+             S bytes in flight (link efficiency falls with outstanding bytes). Same bits.
+  cpown      the host copies only the other owners' rows into the registered input buffer (the peers never read this
+             rank's own rows from it) and the reduce-scatter reads this rank's own rows straight from the input:
+             a quarter less copy-in at TP4. Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -108,7 +114,7 @@ from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -180,6 +186,12 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         assert BPRE == 1 and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
         assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or AG or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
             "bpre: grid-barrier online row loop only"
+    P2W = int(kn.get("p2_wgs", 0)) or NWG
+    assert 1 <= P2W <= NWG
+    assert P2W == NWG or not (ROWWISE or PF_S or PRE_BANK or AG), "p2_wgs: plain row loop only"
+    TURNS2 = (M + P2W - 1) // P2W
+    CPOWN = bool(kn.get("cpown", 0))
+    assert not (CPOWN and (RS_DIRECT or ROWWISE or CPIN)), "cpown: LDS reduce-scatter only"
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
@@ -255,6 +267,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             srcs = [_buffer_load(it_tab, fx.Int32(r), 1, fx.Int64)[0] for r in range_constexpr(WORLD_)]
         else:
             src_in = _buffer_load(it_tab, warp_id, 1, fx.Int64)[0]
+        if const_expr(CPOWN):
+            # this rank's own rows come straight from the input (the host copied only the other owners' rows)
+            src_in = (warp_id == fx.Int32(RANK)).select(buf_base_i64(x_ptr), src_in)
         if const_expr(CPIN):
             x_base = buf_base_i64(x_ptr)
             # this rank's own rows come straight from the input (nobody copies them)
@@ -1021,12 +1036,21 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     t_go = C.memrealtime() + ((bid // fx.Int32(WORLD_)) % fx.Int32(STAG_G) * fx.Int32(100 * STAG)).to(fx.Int64)
                     while C.memrealtime() < t_go:
                         rocdl.s_sleep(2)
-                turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
-                while turn < fx.Int32(TURNS):
-                    row = bid + turn * fx.Int32(NWG)
-                    if row < fx.Int32(M):
-                        row_body(row, turn, None)
-                    turn = turn + fx.Int32(1)
+                if const_expr(P2W != NWG):
+                    # workgroups bid >= p2_wgs skip the read phase
+                    turn = (bid < fx.Int32(P2W)).select(fx.Int32(TURNS2 if DIAG == 1 else 0), fx.Int32(TURNS2))
+                    while turn < fx.Int32(TURNS2):
+                        row = bid + turn * fx.Int32(P2W)
+                        if row < fx.Int32(M):
+                            row_body(row, turn, None)
+                        turn = turn + fx.Int32(1)
+                else:
+                    turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
+                    while turn < fx.Int32(TURNS):
+                        row = bid + turn * fx.Int32(NWG)
+                        if row < fx.Int32(M):
+                            row_body(row, turn, None)
+                        turn = turn + fx.Int32(1)
 
     @flyc.jit
     def launch(in_tab, tmp_tab, flag_tab, prefix_ptr, bank_ptr, cw_ptr, ow_ptr, out_ptr, pout_ptr,
@@ -1062,7 +1086,15 @@ class FusedARAttnRes(FlyAR2Stage):
         n = inp.numel()
         assert n <= self.max_numel and M % self.world == 0
         kn = {k: int(v) for k, v in (knobs or {}).items() if int(v)}
-        if not kn.get("cpin"):
+        if kn.get("cpown"):
+            # only the other owners' rows: the peers' reduce-scatter never reads this rank's own rows here
+            own = n // self.world
+            lo, hi = self.rank * own, (self.rank + 1) * own
+            if lo:
+                self.inbuf[:lo].copy_(inp.view(-1)[:lo])
+            if hi < n:
+                self.inbuf[hi:n].copy_(inp.view(-1)[hi:n])
+        elif not kn.get("cpin"):
             self.inbuf[:n].copy_(inp.view(-1))
         slots = self.__dict__.setdefault("_gslot", {})
         if int(nwg) not in slots:
