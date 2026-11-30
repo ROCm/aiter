@@ -6815,6 +6815,7 @@ class FmoeTuner(TunerCommon):
 
 
 class GroupedFmoeTuner(FmoeTuner):
+    # Grouped runtime uses its own _get_padded_m; leave its tuner keys unchanged.
     USES_TOKEN_BUCKET_CONTRACT = False
     WARP_TILE_N = 64
     TILE_K = 256
@@ -7216,7 +7217,6 @@ class Mxfp4FlydslTuner(FmoeTuner):
     """
 
     SUPPORTS_FAST_SCAN = True
-    USES_TOKEN_BUCKET_CONTRACT = False
 
     def _setup_specific_arguments(self):
         super()._setup_specific_arguments()

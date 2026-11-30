@@ -70,7 +70,7 @@ def _methods(source, class_name, required=(), optional=()):
     return [found[name] for name in (*required, *optional) if name in found]
 
 
-def _assignment(source, class_name, name):
+def _assignment(source, class_name, name, *, required=True):
     for node in _class(source, class_name).body:
         if isinstance(node, ast.Assign):
             targets = node.targets
@@ -82,7 +82,8 @@ def _assignment(source, class_name, name):
             isinstance(target, ast.Name) and target.id == name for target in targets
         ):
             return node
-    raise AssertionError(f"missing {class_name}.{name}")
+    if required:
+        raise AssertionError(f"missing {class_name}.{name}")
 
 
 def _top_level(source, names):
@@ -188,15 +189,18 @@ def _tuner_classes(runtime_bucket):
         body=base_body,
     )
 
-    def tuner_class(name, parent, attributes, methods=()):
+    def tuner_class(name, parent, attributes, methods=(), optional_attributes=()):
+        assignments = [_assignment(fmoe, name, attr) for attr in attributes]
+        for attr in optional_attributes:
+            if (node := _assignment(fmoe, name, attr, required=False)) is not None:
+                assignments.append(node)
         return ast.ClassDef(
             name=name,
             bases=[ast.Name(id=parent, ctx=ast.Load())],
             keywords=[],
             decorator_list=[],
             type_params=[],
-            body=[_assignment(fmoe, name, attr) for attr in attributes]
-            + _methods(fmoe, name, required=methods),
+            body=assignments + _methods(fmoe, name, required=methods),
         )
 
     fmoe_cls = tuner_class(
@@ -223,7 +227,7 @@ def _tuner_classes(runtime_bucket):
     mxfp4_cls = tuner_class(
         "Mxfp4FlydslTuner",
         "FmoeTuner",
-        ("USES_TOKEN_BUCKET_CONTRACT", "SUPPORTS_FAST_SCAN", "input_metadata"),
+        ("SUPPORTS_FAST_SCAN", "input_metadata"),
         (
             "_setup_specific_arguments",
             "parse_args",
@@ -233,6 +237,7 @@ def _tuner_classes(runtime_bucket):
             "_invocation_configuration",
             "_require_distinct_input_output",
         ),
+        optional_attributes=("USES_TOKEN_BUCKET_CONTRACT",),
     )
     namespace = {
         "Any": Any,
@@ -457,21 +462,40 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
             result, _ = self._run(untuned, tuned)
             self.assertEqual(_tokens(result.untunedf), [64])
 
-    def test_specialized_tuners_keep_main_csv_dedup_order(self):
-        for tuner_class, flag in (
-            (self.grouped_class, "--grouped-gemm"),
-            (self.mxfp4_class, "--mxfp4-flydsl"),
-        ):
-            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
-                untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
-                _write(untuned, [_row(token) for token in (65536, 64, 65536)])
-                _write(tuned, [])
-                result, args = self._run(untuned, tuned, [flag, "--last"], tuner_class)
-                self.assertFalse(hasattr(args, "token_bucket_contract"))
-                self.assertEqual(
-                    _tokens(result.get_untuned_gemm_list(untuned)), [65536, 64]
-                )
-                self.assertEqual(_tokens(result.untunedf), [64])
+    def test_grouped_keeps_main_csv_dedup_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
+            _write(untuned, [_row(token) for token in (65536, 64, 65536)])
+            _write(tuned, [])
+            result, args = self._run(
+                untuned, tuned, ["--grouped-gemm", "--last"], self.grouped_class
+            )
+            self.assertFalse(hasattr(args, "token_bucket_contract"))
+            self.assertEqual(
+                _tokens(result.get_untuned_gemm_list(untuned)), [65536, 64]
+            )
+            self.assertEqual(_tokens(result.untunedf), [64])
+
+    def test_mxfp4_flydsl_last_uses_runtime_bucket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
+            _write(
+                untuned,
+                [
+                    _row(
+                        token,
+                        q_dtype_a="torch.float4_e2m1fn_x2",
+                        q_dtype_w="torch.float4_e2m1fn_x2",
+                        q_type="QuantType.per_1x32",
+                    )
+                    for token in (128, 64, 96)
+                ],
+            )
+            _write(tuned, [])
+            result, _ = self._run(
+                untuned, tuned, ["--mxfp4-flydsl", "--last"], self.mxfp4_class
+            )
+            self.assertEqual(_tokens(result.untunedf), [128])
 
     def test_runtime_preserves_fp8_normalization_with_last(self):
         with tempfile.TemporaryDirectory() as tmp:
