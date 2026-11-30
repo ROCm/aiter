@@ -88,6 +88,8 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              folds in only ps = prefix + S (one score, one combine, the output norm: 2 block sums per row instead of
              nvb + 2, and 4 B per element of local reads instead of 2 * nvb). Numerics of ps_last (bank rows first,
              ps last, fp32 kept between the phases); tolerance gate. The grid barrier orders the workspace.
+             bpre=2: the helper scores all nvb bank rows in one block reduction (one barrier per row instead of nvb),
+             global max, then the mix from the raw rows held in registers (two_pass's order for the bank rows).
   p2_wgs     only the first p2_wgs workgroups walk the phase-2 rows (grid stride p2_wgs, plain row loop), the others
              leave after the grid barrier: with the read-phase work cut by bpre, fewer concurrent rows keep fewer remote
              S bytes in flight (link efficiency falls with outstanding bytes). Same bits.
@@ -186,7 +188,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             "cpin: LDS reduce-scatter with idle WGs"
     BPRE = int(kn.get("bpre", 0))
     if BPRE:
-        assert BPRE == 1 and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
+        assert BPRE in (1, 2) and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
         assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or AG or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
             "bpre: grid-barrier online row loop only"
     RS_OFF = int(kn.get("rs_off", 0))
@@ -225,7 +227,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     PF = int(kn.get("pf", 0)) or (2 if APT <= 4 else 1)
     NSLOT = 2
     # block_sum values per call: 2 in the online loop, 2 * (nvb + 1) for the two-pass scores
-    NVAL = 2 * (nvb + 1) if TWO_PASS else 2
+    NVAL = 2 * (nvb + 1) if TWO_PASS else (2 * nvb if BPRE == 2 else 2)
     # block sums per row; an odd count would hand the next row the slot the last one is still being read from
     NSUM = 2 if (TWO_PASS or BPRE) else nvb + 2
     NH = NWG - RSW                         # bpre helper workgroups
@@ -497,8 +499,32 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             def hmask(k, v):
                 return valids_[k].select(v, zero8) if TAIL else v
 
-            queue = [load_row(b) for b in range_constexpr(min(PF, nvb))]
-            for b in range_constexpr(nvb):
+            if const_expr(BPRE == 2):
+                # all nvb scores in one block reduction, global max, mix from the raw rows in registers
+                raw = [load_row(b) for b in range_constexpr(nvb)]
+                vals = []
+                for b in range_constexpr(nvb):
+                    vals = vals + dot_sq_w([hmask(k, atom_bf16_to_f32(raw[b][k])) for k in range_constexpr(APT)], cws_)
+                # one block sum per row: alternate the slot per row (the next row's partials must not land in the
+                # slot a slower wave is still reading)
+                red = block_sum(vals, 0, turn % fx.Int32(2))
+                sc = []
+                for b in range_constexpr(nvb):
+                    with fx.fastmath("afn"):
+                        sc.append(red[2 * b] * fmath.rsqrt(red[2 * b + 1] * INV_H + EPS))
+                m = sc[0]
+                for b in range_constexpr(1, nvb):
+                    m = (sc[b] > m).select(sc[b], m)
+                w = [fmath.exp(sc[b] - m) for b in range_constexpr(nvb)]
+                acc = w[0]
+                for b in range_constexpr(1, nvb):
+                    acc = acc + w[b]
+                o = [hmask(k, atom_bf16_to_f32(raw[0][k])) * w[0] for k in range_constexpr(APT)]
+                for b in range_constexpr(1, nvb):
+                    for k in range_constexpr(APT):
+                        o[k] = o[k] + hmask(k, atom_bf16_to_f32(raw[b][k])) * w[b]
+            queue = [load_row(b) for b in range_constexpr(min(PF, nvb) if BPRE == 1 else 0)]
+            for b in range_constexpr(nvb if BPRE == 1 else 0):
                 cur = queue.pop(0)
                 if const_expr(b + PF < nvb):
                     queue.append(load_row(b + PF))
@@ -527,7 +553,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 _buffer_store(ws_buf_, fx.Int32(WS_ST) + row * fx.Int32(2), fx.Vector.from_elements([m, acc], fx.Float32))
 
         # ---- bpre: bank partials by the workgroups that skip the reduce-scatter (before their end sync) ----
-        if const_expr(BPRE):
+        if const_expr(BPRE and DIAG != 4):  # diag=4 (diagnostic only, fails the gate): helpers idle
             hatoms = []; hvalids = []
             for k in range_constexpr(APT):
                 ha_ = tid + fx.Int32(k * THREADS)
