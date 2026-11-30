@@ -291,20 +291,30 @@ def _gfx950_gluon_supported(params: _UAParams):
     )
 
 
-def unified_attention_supports_non_causal(backend: str | None = None) -> bool:
-    """Return True if unified_attention can run causal=False on this device.
+def unified_attention_supports_non_causal(
+    backend: str | None = None, **gluon_args
+) -> bool:
+    """Return True if `unified_attention` can run causal=False.
 
-    Only the gfx950 Gluon kernel runs non-causal attention. The call also needs
-    a config that this kernel supports and no sliding window (see the
-    unified_attention docstring).
+    Only the gfx950 Gluon kernel runs causal=False, and only without a sliding
+    window (see the `unified_attention` docstring).
+
+    Args:
+        backend (str | None): Backend of the call. Default: the default backend.
+        **gluon_args: Keyword arguments of `gfx950_gluon_supported` for one call.
+            If given, the result is for that call. If not given, the result
+            tells if this device can run causal=False for some call.
+
+    Returns:
+        bool: True if causal=False can run.
     """
     if backend is not None and backend.lower() != "gluon":
         return False
-    return (
-        DEVICE_ARCH == "gfx950"
-        and _unified_attention_kernel_gfx950 is not None
-        and _is_gluon_available()
-    )
+    if not _is_gluon_available():
+        return False
+    if gluon_args:
+        return gfx950_gluon_supported(**gluon_args)
+    return DEVICE_ARCH == "gfx950" and _unified_attention_kernel_gfx950 is not None
 
 
 def _check_non_causal_config(params: _UAParams):
@@ -557,13 +567,15 @@ def unified_attention(
     causal=False has these limits:
       - It runs only on the gfx950 Gluon kernel (see
         unified_attention_supports_non_causal).
-      - It needs bf16 or fp8 Q and KV of the same dtype, a power-of-two head
-        size <= 256, and no softcap, ALiBi or query-query bias.
+      - It needs bf16 or fp8 Q, K and V of the same dtype, a power-of-two head
+        size <= 256 with equal K and V head sizes, and no softcap, ALiBi or
+        query-query bias.
       - It does not support a sliding window.
     Other cases raise ValueError. A decode batch (max_seqlen_q == 1) runs the
     causal kernels, because the result is the same.
 
-    Returns None. The result is in out.
+    Returns out. With skip_reduce=True and a split-KV launch, returns the
+    partial results (segm_output, segm_max, segm_expsum) instead.
     """
     if not causal:
         if window_size[0] >= 0 or window_size[1] >= 0:

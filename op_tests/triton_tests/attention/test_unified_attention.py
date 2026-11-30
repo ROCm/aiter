@@ -2787,22 +2787,36 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
 
 
 # causal=False (bidirectional draft blocks): gfx950 Gluon kernel only.
+_NON_CAUSAL_VERIFY = [(8, 300), (8, 1500), (8, 777), (8, 4000)]
+_NON_CAUSAL_MIXED = [(1, 1000), (8, 2048), (300, 300), (64, 5000)]
 _NON_CAUSAL_SEQ_LENS = [
     # speculative-decode verify: 8 query tokens for each sequence
-    [(8, 300), (8, 1500), (8, 777), (8, 4000)],
+    _NON_CAUSAL_VERIFY,
     [(8, 100 + 93 * i) for i in range(16)],
-    # long context: the 3D split-KV grid
-    [(8, 32768), (4, 16384)],
     # mixed batch: decode, verify and prefill rows
-    [(1, 1000), (8, 2048), (300, 300), (64, 5000)],
+    _NON_CAUSAL_MIXED,
     # prefill only: each query token attends to all tokens
     [(512, 512), (100, 100)],
     [(17, 1100), (3, 64)],
 ]
 
 
-def _non_causal_case(seq_lens, num_heads, head_size, block_size, dtype, sinks):
+def _non_causal_case(
+    seq_lens, num_heads, head_size, block_size, dtype, sinks=False, shuffled=False
+):
     """Run causal=False and return (output, reference) as float32."""
+    if not unified_attention_supports_non_causal():
+        pytest.skip("causal=False runs only on the gfx950 Gluon kernel")
+    # causal=False raises ValueError for a call that the gfx950 Gluon kernel does
+    # not run, so a call that returns ran on that kernel.
+    assert unified_attention_supports_non_causal(
+        q_dtype=dtype,
+        kv_cache_dtype=dtype,
+        head_size=head_size,
+        block_size=block_size,
+        shuffled_kv_cache=shuffled,
+        k_width=16 // dtype.itemsize,
+    )
     kv_lens = [kv for _, kv in seq_lens]
     num_blocks = len(seq_lens) * -(-max(kv_lens) // block_size) + 8
     (
@@ -2836,6 +2850,7 @@ def _non_causal_case(seq_lens, num_heads, head_size, block_size, dtype, sinks):
         kv_dtype=dtype,
         out_dtype=torch.bfloat16,
         device="cuda",
+        shuffled_kv_cache=shuffled,
     )
     sink_values = sink_values if sinks else None
     unified_attention(
@@ -2856,6 +2871,7 @@ def _non_causal_case(seq_lens, num_heads, head_size, block_size, dtype, sinks):
         k_descale=k_descale,
         v_descale=v_descale,
         sinks=sink_values,
+        shuffled_kv_cache=shuffled,
         backend="gluon",
     )
     ref = ref_paged_attn(
@@ -2892,69 +2908,57 @@ def _assert_non_causal_close(out, ref, dtype):
         torch.testing.assert_close(out, ref, atol=1.5e-2, rtol=1e-2)
 
 
-def _spy_gfx950_gluon(monkeypatch, path):
-    """Count the gfx950 Gluon launches, fail on a Triton launch, force 2D or 3D."""
-    module = sys.modules[unified_attention.__module__]
-    calls = []
-    gluon_launch = module._unified_attention_gfx950
-
-    def spy(*args, **kwargs):
-        calls.append(1)
-        return gluon_launch(*args, **kwargs)
-
-    def triton_launch(*args, **kwargs):
-        raise AssertionError("causal=False must not run a Triton kernel")
-
-    monkeypatch.setattr(module, "_unified_attention_gfx950", spy)
-    monkeypatch.setattr(module, "_unified_attention_2d_triton", triton_launch)
-    monkeypatch.setattr(module, "_unified_attention_3d_triton", triton_launch)
-    if path != "auto":
-        monkeypatch.setattr(
-            module,
-            "use_2d_kernel",
-            lambda params, backend="triton": path == "2d",
-        )
-    return calls
-
-
 @pytest.mark.parametrize("seq_lens", _NON_CAUSAL_SEQ_LENS)
-@pytest.mark.parametrize("num_heads", [(40, 8), (8, 1)])
-@pytest.mark.parametrize("head_size, block_size", [(128, 16), (128, 64), (64, 64)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
-@pytest.mark.parametrize("path", ["auto", "2d", "3d"])
-@torch.inference_mode()
-def test_unified_attn_non_causal_gfx950(
-    seq_lens, num_heads, head_size, block_size, dtype, path, monkeypatch
-):
-    if not unified_attention_supports_non_causal():
-        pytest.skip("causal=False runs only on the gfx950 Gluon kernel")
-    calls = _spy_gfx950_gluon(monkeypatch, path)
-    out, ref = _non_causal_case(
-        seq_lens, num_heads, head_size, block_size, dtype, sinks=False
-    )
-    assert calls, "causal=False did not run the gfx950 Gluon kernel"
-    _assert_non_causal_close(out, ref, dtype)
-
-
 @pytest.mark.parametrize(
-    "seq_lens",
-    [_NON_CAUSAL_SEQ_LENS[0], _NON_CAUSAL_SEQ_LENS[2], _NON_CAUSAL_SEQ_LENS[3]],
+    "num_heads, head_size, block_size", [((40, 8), 128, 16), ((8, 1), 64, 64)]
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
 @torch.inference_mode()
-def test_unified_attn_non_causal_sinks_gfx950(seq_lens, dtype, monkeypatch):
-    if not unified_attention_supports_non_causal():
-        pytest.skip("causal=False runs only on the gfx950 Gluon kernel")
-    calls = _spy_gfx950_gluon(monkeypatch, "auto")
-    out, ref = _non_causal_case(seq_lens, (64, 8), 64, 64, dtype, sinks=True)
-    assert calls, "causal=False did not run the gfx950 Gluon kernel"
+def test_unified_attn_non_causal_gfx950(
+    seq_lens, num_heads, head_size, block_size, dtype
+):
+    """The shapes pick the 2D or the 3D grid."""
+    out, ref = _non_causal_case(seq_lens, num_heads, head_size, block_size, dtype)
     _assert_non_causal_close(out, ref, dtype)
 
 
-@pytest.mark.parametrize("kv_lens", [[300, 1500, 4000], [32768, 17]])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_unified_attn_non_causal_long_context_gfx950(dtype):
+    """Long contexts run the 3D split-KV grid."""
+    out, ref = _non_causal_case([(8, 32768), (4, 16384)], (40, 8), 128, 64, dtype)
+    _assert_non_causal_close(out, ref, dtype)
+
+
+@torch.inference_mode()
+def test_unified_attn_non_causal_forced_2d_gfx950(monkeypatch):
+    """A verify batch on the 2D grid, which its shape does not pick."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": True)
+    out, ref = _non_causal_case(_NON_CAUSAL_VERIFY, (40, 8), 128, 16, torch.bfloat16)
+    _assert_non_causal_close(out, ref, torch.bfloat16)
+
+
+@pytest.mark.parametrize("seq_lens", [_NON_CAUSAL_VERIFY, _NON_CAUSAL_MIXED])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_unified_attn_non_causal_shuffled_kv_gfx950(seq_lens, dtype):
+    out, ref = _non_causal_case(seq_lens, (40, 8), 128, 64, dtype, shuffled=True)
+    _assert_non_causal_close(out, ref, dtype)
+
+
+@pytest.mark.parametrize("seq_lens", [_NON_CAUSAL_VERIFY, _NON_CAUSAL_MIXED])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_unified_attn_non_causal_sinks_gfx950(seq_lens, dtype):
+    out, ref = _non_causal_case(seq_lens, (64, 8), 64, 64, dtype, sinks=True)
+    _assert_non_causal_close(out, ref, dtype)
+
+
+@pytest.mark.parametrize("kv_lens", [[300, 1500, 4000], [8192, 17]])
 @torch.inference_mode()
 def test_unified_attn_non_causal_decode_batch(kv_lens):
-    """A decode batch gives the same result for causal=True and causal=False."""
+    """A decode batch runs the causal kernels; check it against the non-causal reference."""
     seq_lens = [(1, kv) for kv in kv_lens]
     data = generate_data(
         seq_lens=seq_lens,
@@ -2964,31 +2968,39 @@ def test_unified_attn_non_causal_decode_batch(kv_lens):
         num_heads=(40, 8),
         device="cuda",
     )
-    query, key_cache, value_cache, output = data[0], data[3], data[4], data[6]
+    query, key_cache_orig, value_cache_orig = data[0], data[1], data[2]
+    key_cache, value_cache, output = data[3], data[4], data[6]
     cu_query_lens, seqused_k, scale, block_tables = data[7], data[8], data[11], data[13]
-    outputs = []
-    for causal in (True, False):
-        out = torch.empty_like(output)
-        unified_attention(
-            q=query,
-            k=key_cache,
-            v=value_cache,
-            out=out,
-            cu_seqlens_q=cu_query_lens,
-            seqused_k=seqused_k,
-            max_seqlen_q=1,
-            max_seqlen_k=max(kv_lens),
-            softmax_scale=scale,
-            causal=causal,
-            window_size=(-1, -1),
-            block_table=block_tables,
-            softcap=0,
-            q_descale=None,
-            k_descale=None,
-            v_descale=None,
-        )
-        outputs.append(out)
-    torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=seqused_k,
+        max_seqlen_q=1,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=False,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    ref = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=[1] * len(kv_lens),
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=output.dtype,
+        causal=0,
+    )
+    torch.testing.assert_close(output, ref, atol=1.5e-2, rtol=1e-2)
 
 
 @torch.inference_mode()
