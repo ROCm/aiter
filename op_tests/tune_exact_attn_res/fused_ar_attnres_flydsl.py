@@ -41,6 +41,10 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              the read phase can use a wider grid than the link-bound reduce-scatter wants. Same bits.
   pf_s       S of the next row is loaded at the top of the current row (one row of lookahead, carried across the
              row loop), so the remote S latency of a row hides behind the previous row's bank work. Same bits.
+  sync1      replace the per-workgroup end sync (WORLD remote flag stores + a spin) and the grid barrier (one atomic
+             per workgroup on one word, then a spin) by one arrival atomic per workgroup on its own rank's done
+             counter after the reduce-scatter and a poll of every owner's counter (one remote load per owner) before
+             the read; the epoch is the arrival index // NWG. Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -56,12 +60,12 @@ from aiter.ops.flydsl.kernels.comm.transport import (
     _buffer_load, _buffer_ptr, _buffer_store, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
-from ar_2stage_flydsl import (CNT_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, ROWF_SLOTS, START_OFF, WAVE, WORLD,
+from ar_2stage_flydsl import (CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, ROWF_SLOTS, START_OFF, WAVE, WORLD,
                               FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s")
+         "rs_wgs", "pf_s", "sync1")
 
 
 def _dpp_sum(v):
@@ -103,6 +107,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     RSW = int(kn.get("rs_wgs", 0)) or NWG
     assert 1 <= RSW <= NWG and (RSW == NWG or not (RS_DIRECT or ROWWISE)), "rs_wgs: LDS reduce-scatter only"
     PF_S = bool(kn.get("pf_s", 0))
+    SYNC1 = bool(kn.get("sync1", 0))
+    assert not (SYNC1 and (ROWWISE or PRE_BANK)), "sync1: grid-barrier modes only"
     assert not (PF_S and (ROWWISE or PRE_BANK)), "pf_s: plain row loop only"
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
@@ -311,6 +317,20 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         flag2 = flag + fx.Int32(1)
         if const_expr(ROWWISE):
             pass
+        elif const_expr(SYNC1):
+            if tid == fx.Int32(0):
+                C.fence_system_release()
+                a1 = fx.Int32(C.atomic_add_agent_one_as(faddr(fx.Int32(DONE_OFF + GB)), 1))
+                fx.ptr_store(a1, sh + fx.Int64(0))
+            rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
+            target1 = (fx.Int32(sh[fx.Int32(0)]) // fx.Int32(NWG) + fx.Int32(1)) * fx.Int32(NWG)
+            if tid < fx.Int32(WORLD_):
+                C.spin_until_ge_i32_system(peer_flags + (fx.Int32(DONE_OFF + GB) * fx.Int32(4)).to(fx.Int64), target1,
+                                           acquire=True)
+            rocdl.s_barrier()
+            if tid == fx.Int32(0):
+                C.store_i32_global_system_monotonic(cnt_addr, flag2)
         else:
             if const_expr(PRE_BANK):
                 # release first (a release waits for this wave's earlier loads), then the loads, then the wait

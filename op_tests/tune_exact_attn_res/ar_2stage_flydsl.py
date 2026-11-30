@@ -31,7 +31,9 @@ START_OFF, END_OFF, CNT_OFF = 0, NB * WORLD, 2 * NB * WORLD
 GBAR_OFF = 2 * NB * WORLD + NB  # grid-barrier counter of the fused kernel
 # per-row ready flags of the fused kernel's pipe mode: [slot][owner rank][owned row], pushed by the owner
 ROWF_OFF, ROWF_SLOTS, ROWF_ROWS = GBAR_OFF + 64, 16, 4096
-FLAG_WORDS = ROWF_OFF + ROWF_SLOTS * WORLD * ROWF_ROWS
+# per-slot "reduce-scatter done" arrival counters of the fused kernel's sync1 mode
+DONE_OFF = ROWF_OFF + ROWF_SLOTS * WORLD * ROWF_ROWS
+FLAG_WORDS = DONE_OFF + 64
 
 
 def _ld16(base_i64, pack):
