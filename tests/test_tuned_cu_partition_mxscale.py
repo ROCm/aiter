@@ -74,3 +74,45 @@ def test_mxfp8_bpreshuffle_tuned(device, monkeypatch, gpu, expected):
         lambda _: frozenset({("gfx1250", 256, 4096, 7168)}),
     )
     assert gemm_op_a8w8.mxfp8_bpreshuffle_tuned(4096, 7168) is expected
+
+
+def _mxscale_kernel():
+    row = gemm_op_a8w8.get_mxscale_bpreshuffle_config(256, 4096, 7168, "1x32")
+    return row["kernelName"]
+
+
+def _mxfp8_kernel():
+    return gemm_op_a8w8._get_mxfp8_bpreshuffle_config(256, 4096, 7168)[1]
+
+
+@pytest.mark.parametrize("kernel", [_mxscale_kernel, _mxfp8_kernel])
+def test_lookup_follows_the_current_device(monkeypatch, kernel):
+    """One process on an MI355X (device 0) and an MI355X DPX partition (device 1)."""
+    devices = {0: (256,), 1: (128, 256)}
+    current = [0]
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_op_a8w8, "get_cu_num", lambda: devices[current[0]][0])
+    row = {"libtype": "flydsl", "kernelId": "bmm", "splitK": 1}
+    table = {
+        ("gfx950", 256, 256, 4096, 7168, "1x32"): {**row, "kernelName": "full_chip"},
+        ("gfx950", 128, 256, 4096, 7168, "1x32"): {**row, "kernelName": "own_128"},
+    }
+    monkeypatch.setattr(gemm_op_a8w8, "_load_mxscale_bpreshuffle_tuned", lambda: table)
+    monkeypatch.setattr(gemm_op_a8w8, "_load_mxfp8_bpreshuffle_tuned", lambda _: table)
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "_mxscale_bpreshuffle_tuned_nk",
+        lambda: {key[:2] + key[3:] for key in table},
+    )
+    gemm_op_a8w8.get_mxscale_bpreshuffle_config.cache_clear()
+    gemm_op_a8w8._get_mxfp8_bpreshuffle_config.cache_clear()
+    try:
+        assert kernel() == "full_chip"
+        current[0] = 1
+        assert kernel() == "own_128"
+    finally:
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config.cache_clear()
+        gemm_op_a8w8._get_mxfp8_bpreshuffle_config.cache_clear()

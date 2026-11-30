@@ -1415,12 +1415,16 @@ def _mxscale_bpreshuffle_tuned_nk() -> frozenset:
 _MXSCALE_UNTUNED_REPORTED: set = set()
 
 
-@functools.lru_cache(maxsize=1024)
 def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
     """Tuned row of an e8m0 block-scale GEMM on preshuffled weights, at M or a
-    padded M; None when untuned. Cached per shape; a miss is reported once per
-    (N, K, w_scale_block)."""
-    gfx, cu_num = get_gfx(), get_cu_num()
+    padded M; None when untuned. Cached per shape and CU count of the current
+    device; a miss is reported once per (N, K, w_scale_block)."""
+    return _mxscale_bpreshuffle_config(get_cu_num(), m, n, k, w_scale_block)
+
+
+@functools.lru_cache(maxsize=1024)
+def _mxscale_bpreshuffle_config(cu_num: int, m: int, n: int, k: int, w_scale_block):
+    gfx = get_gfx()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
         key[0] for key in _mxscale_bpreshuffle_tuned_nk()
@@ -1474,6 +1478,9 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
             f"tuned at padded_M {padded_m} on {gfx}: {row['kernelName']}"
         )
     return row
+
+
+get_mxscale_bpreshuffle_config.cache_clear = _mxscale_bpreshuffle_config.cache_clear
 
 
 # The blockscale x_scale block: a 1x128 x_scale has column-major bytes.
@@ -2983,7 +2990,6 @@ def _load_mxfp8_bpreshuffle_tuned(tuned_file: str) -> dict:
     return df.set_index(_MXFP8_TUNED_KEYS).to_dict("index")
 
 
-@functools.lru_cache(maxsize=1024)
 def _get_mxfp8_bpreshuffle_config(
     M: int, N: int, K: int, w_scale_block: str = _MXFP8_W_SCALE_BLOCK
 ):
@@ -2993,10 +2999,15 @@ def _get_mxfp8_bpreshuffle_config(
     get_CKGEMM_config makes); an untuned shape uses the FlyDSL heuristic.
     gfx950 rows are FlyDSL mxpsh / 8-wave kernels, or (kernelId "bmm") the
     batched GEMM at B = 1; an untuned gfx950 shape runs the mxpsh heuristic
-    tile.
+    tile. Cached per shape and CU count of the current device.
     """
+    return _mxfp8_bpreshuffle_config(get_cu_num(), M, N, K, w_scale_block)
+
+
+@functools.lru_cache(maxsize=1024)
+def _mxfp8_bpreshuffle_config(cu_num: int, M: int, N: int, K: int, w_scale_block):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE
-    gfx, cu_num = get_gfx(), get_cu_num()
+    gfx = get_gfx()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
         key[0] for key in _load_mxfp8_bpreshuffle_tuned(tuned_file)
@@ -3041,6 +3052,9 @@ def _get_mxfp8_bpreshuffle_config(
         f"falling back to flydsl kernel '{name}'."
     )
     return "flydsl", name, 1
+
+
+_get_mxfp8_bpreshuffle_config.cache_clear = _mxfp8_bpreshuffle_config.cache_clear
 
 
 def gemm_a8w8_mxfp8_bpreshuffle_fake(
