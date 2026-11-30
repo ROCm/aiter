@@ -1,12 +1,15 @@
-"""Search-tune the EXACT fused all-reduce + AttnRes read (Kimi-K3 prefill), TP4 on one node.
+"""Search-tune the EXACT fused all-reduce + AttnRes read (Kimi-K3 prefill), TP4 or TP8 on one node.
 
 Kernel: fused_ar_attnres_flydsl.py here (FlyDSL port of aiter's 2-stage custom all-reduce, bf16 on the wire, fp32
 accumulation in rank order, with the AttnRes read fused behind a grid barrier). No quantization anywhere.
 Production baseline (``prodca``): aiter CustomAllreduce.custom_all_reduce (eager copy-in path) + sglang
 attn_res_hip(addend=ar, prefix_out=pout), the arm prodca of op_tests/tune_mesh_attn_res/pf_mini2_r4.py.
 
-TP4: four persistent rank processes (run with HIP_VISIBLE_DEVICES=4,5,6,7, so cuda:0..3 are physical 4..7). Rank 0
-runs aiter.utility.tuning_search and broadcasts each backend call to the other ranks over gloo.
+World size: --world 4|8 (or env EXACT_WORLD; default 4). TP4: four persistent rank processes (run with
+HIP_VISIBLE_DEVICES=4,5,6,7, so cuda:0..3 are physical 4..7); TP8 (production's TP size): eight, on
+HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7. Rank 0 runs aiter.utility.tuning_search and broadcasts each backend call to the
+other ranks over gloo. The kernel needs M % world == 0, so the default edge problems are 1004 / 12 at TP4 (251 / 3
+rows per rank) and 1000 / 24 at TP8 (125 / 3 rows per rank).
 
 Problem = (M, nvb): H 7168, bank [M, 9, H] bf16 (rows 0..nvb-1 read), prefix bf16, cw fp32, ow bf16 (the fused kernel
 gets ow.float(), the same weights), score/out eps 1e-6.
@@ -43,7 +46,11 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(os.path.dirname(HERE))
 
-WORLD = 4
+# world size: read from the environment so the spawned rank processes (which re-import this module) agree with the
+# controller; main() sets EXACT_WORLD from --world before spawning them
+WORLD = int(os.environ.get("EXACT_WORLD", "4"))
+assert WORLD in (4, 8), f"EXACT_WORLD={WORLD}: 4 or 8"
+GPUS = {4: "4,5,6,7", 8: "0,1,2,3,4,5,6,7"}
 H = 7168
 NB = 9
 SEPS = 1e-6   # score eps
@@ -697,7 +704,8 @@ class Controller:
         def measure(config, key, artifact, fidelity):
             return measure_batch([(config, key, artifact)], fidelity)[0]
 
-        env = {"toolchain": {"src_id": src_id(), "prob": self.prob, "edges": self.probs[1:], "inner": self.args.inner}}
+        env = {"toolchain": {"src_id": src_id(), "prob": self.prob, "edges": self.probs[1:], "inner": self.args.inner,
+                             "world": WORLD}}
         return CallableBackend(compile_, check, measure, measure_batch=measure_batch, environment=env)
 
 
@@ -712,7 +720,7 @@ def build_space(name, M):
             Param.ordinal("pf", (0, 1, 2, 3, 4)),
             Param.ordinal("wpe", (0, 1, 2, 4)),
         )
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=resident_ok)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=resident_ok)
     if name == "k1":
         # round 2: geometry x the new knobs
         params = (
@@ -734,7 +742,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok)
     if name == "k2":
         # round 3: the row_map=2 base (the k1 knobs) plus the row-wise structural levers (split, pipe)
         params = (
@@ -761,7 +769,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok2)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok2)
     if name in ("k3", "k4"):
         # round 4: the row_map=2 base plus rs_wgs / pf_s (per-phase geometry, S lookahead) and the earlier knobs;
         # k4 = k3 + row_map=3 (owner rotated per turn)
@@ -790,7 +798,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok3)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok3)
     if name == "k5":
         # round 6: the k4 winners' base (row_map=2, rs_wgs, data_mem=1) plus the phase-2 gather copiers (ag,
         # ag_sync, ag_rows), re-sweeping geometry and the per-phase workgroup counts with them
@@ -824,7 +832,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok5)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok5)
     if name == "k6":
         # round 7: the stagger lever (stag) re-swept with geometry, per-phase workgroups and the read-loop knobs
         # (nwg must contain the fused default's 128: the baseline genome is encoded in the same space)
@@ -846,7 +854,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok6)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok6)
     if name == "k7":
         # round 8: bank partials in the reduce-scatter's idle workgroups (bpre), the phase-2 workgroup count (p2_wgs)
         # and the own-rows copy-in skip (cpown), re-swept with geometry, per-phase workgroups and stag
@@ -875,7 +883,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok7)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok7)
     if name == "k8":
         # round 9: k7 without p2_wgs (lost) plus rs_off (which bids run the reduce-scatter, so it does not share CUs
         # with the bpre helpers) and 8-wave workgroups
@@ -905,7 +913,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok8)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok8)
     if name == "k9":
         # round 10: k8 plus the in-kernel chunked copy-in with light sync (cpq, cpq_l)
         params = (
@@ -942,7 +950,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok9)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok9)
     if name == "k10":
         # round 11 (iter_003): k9 without cpown (cpq_l wins everywhere) plus the light end sync / grid barrier (lsync
         # 2 with the uncached workspace ws_uc, or 3 with the cached one and the helpers' agent release), p2_wgs (fewer read-phase workgroups: the xGMI pull rate
@@ -992,7 +1000,7 @@ def build_space(name, M):
                 return False
             return resident_ok(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok10)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok10)
     if name == "k11":
         # round 12 (iter_004): k10 plus own (per-owner readiness instead of the end sync + grid barrier, light sync
         # as lsync; needs data_mem=1, row_map=2 with nwg / p2_wgs multiples of 4, so no stag, no lsync)
@@ -1003,12 +1011,12 @@ def build_space(name, M):
             if c["own"]:
                 if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or int(c["stag"]):
                     return False
-                if int(c["nwg"]) % 4 or int(c["p2_wgs"]) % 4:
+                if int(c["nwg"]) % WORLD or int(c["p2_wgs"]) % WORLD:
                     return False
                 c = dict(c, lsync=3 if (c["bpre"] and not c["ws_uc"]) else 2)  # own's sync needs what lsync needs
             return k10._is_valid(c)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok11)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok11)
     if name == "k12":
         # round 13 (iter_004): the own=4 + gs + gsd + rsd family (per-owner readiness with counters, S streamed into
         # the local registered buffer by the reduce-scatter workgroups, dynamic copier / reduce-scatter items) with
@@ -1037,7 +1045,7 @@ def build_space(name, M):
 
         def ok12(c):
             if int(c["own"]):
-                if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or int(c["nwg"]) % 4:
+                if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or int(c["nwg"]) % WORLD:
                     return False
                 if not (c["bpre"] and int(c["rs_wgs"]) and int(c["cpq"])):
                     return False
@@ -1056,7 +1064,7 @@ def build_space(name, M):
                 k["lsync"] = 3 if (c["bpre"] and not c["ws_uc"]) else 2
             return k10._is_valid(k)
 
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok12)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok12)
     if name == "k13":
         # round 14 (iter_005): k12 + ovl (threshold overlap of the copy start with the reduce-scatter tail) and finer
         # workgroup counts around the 160x8 best
@@ -1070,7 +1078,7 @@ def build_space(name, M):
             k = dict(c)
             k.pop("ovl")
             return k12._is_valid(k)
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok13)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok13)
     if name == "k14":
         # round 15 (iter_005): k13 + gpf (readers' loads before the chunk wait) + pm (M-independent counters)
         k13 = build_space("k13", M)
@@ -1084,7 +1092,71 @@ def build_space(name, M):
             k = dict(c)
             k.pop("gpf"); k.pop("pm")
             return k13._is_valid(k)
-        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok14)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=ok14)
+    if name == "t8":
+        # TP8 round 1 (2026-11-30): at TP8 the TP4 iteration-001 config 384x4 row_map2 rs_wgs96 data_mem1 stag7 sched5
+        # wpe2 is the best measured (mini-e2e 0.874x production) and the late TP4 levers (own / gs / ovl) lost (0.98x),
+        # so geometry (nwg multiples of 8 plus the default's 128, nwaves, rs_wgs, rs_off, stag) and the cheap knobs
+        # (bpre, cpown, cpq, cpq_l, lsync, ws_uc, sched, wpe, pf) are re-searched around it, own / gs / gsd / rsd / ovl /
+        # gpf kept reachable
+        params = (
+            Param.ordinal("nwg", (128, 192, 256, 320, 384, 448, 512, 640, 768)),
+            Param.ordinal("nwaves", (2, 4, 8)),
+            Param.ordinal("pf", (0, 1, 2)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 48, 64, 80, 96, 112, 128, 160, 192, 256)),
+            Param.ordinal("rs_off", (0, 64, 128, 192, 256)),
+            Param.ordinal("stag", (0, 2, 4, 7, 10, 14)),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2, 4)),
+            Param.categorical("data_mem", (0, 1)),
+            Param.boolean("bpre"),
+            Param.boolean("cpown"),
+            Param.ordinal("cpq", (0, 4, 8, 16)),
+            Param.boolean("cpq_l"),
+            Param.categorical("lsync", (0, 2, 3)),
+            Param.boolean("ws_uc"),
+            Param.categorical("own", (0, 4)),
+            Param.ordinal("gs", (0, 4, 8)),
+            Param.boolean("gsd"),
+            Param.ordinal("rsd", (0, 4, 8)),
+            Param.ordinal("ovl", (0, 2)),
+            Param.boolean("gpf"),
+        )
+        k10 = build_space("k10", M)
+
+        def okt8(c):
+            rw, nwg = int(c["rs_wgs"]), int(c["nwg"])
+            if c["cpown"] and int(c["cpq"]):
+                return False
+            if int(c["own"]):
+                if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or nwg % WORLD:
+                    return False
+                if int(c["stag"]) or c["cpown"]:
+                    return False
+                if not (c["bpre"] and rw and int(c["cpq"])):
+                    return False
+                if rw > int(c["nwaves"]) * 64:
+                    return False
+            if int(c["gs"]) and not int(c["own"]):
+                return False
+            if c["gsd"] and not int(c["gs"]):
+                return False
+            if int(c["rsd"]) and not int(c["own"]):
+                return False
+            if int(c["ovl"]) and not (int(c["own"]) and int(c["gs"]) and c["gsd"] and int(c["rsd"])):
+                return False
+            if c["gpf"] and not (int(c["gs"]) and c["bpre"]):
+                return False
+            k = {n: c[n] for n in ("nwg", "nwaves", "pf", "row_map", "rs_wgs", "rs_off", "bpre", "cpq", "cpq_l", "lsync",
+                                   "ws_uc", "stag", "sched", "wpe", "data_mem")}
+            k.update(p2_wgs=0, two_pass=False)
+            if int(c["own"]):
+                k["lsync"] = 3 if (c["bpre"] and not c["ws_uc"]) else 2
+                k["stag"] = 0
+            return k10._is_valid(k)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=okt8)
     raise ValueError(name)
 
 
@@ -1376,7 +1448,7 @@ def tune_round(ctl, args, log):
         reject_spill=False,  # AGPR-backed spills are common at low wave counts; scratch shows up in the timing
         strategy_options={"start": start_g} if args.strategy == "hill" else None,
         baseline=base_g,
-        environment={"src_id": src_id(), "prob": list(ctl.prob)},
+        environment={"src_id": src_id(), "prob": list(ctl.prob), "world": WORLD},
     )
     log(f"tune done in {time.time()-t0:.0f}s stopped={res.stopped} best={res.best_key} value={res.best_value} "
         f"confirmed={res.confirmed}")
@@ -1435,7 +1507,9 @@ def main():
     ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag", "stress", "ts"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--nvb", type=int, default=8)
-    ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1004, 12])
+    ap.add_argument("--world", type=int, choices=(4, 8), default=None, help="TP size (default: env EXACT_WORLD or 4)")
+    ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=None,
+                    help="edge problems' M (default 1004,12 at TP4, 1000,24 at TP8: M %% world == 0)")
     ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
     ap.add_argument("--space", default="g1")
     ap.add_argument("--start", nargs="*", default=[])
@@ -1455,9 +1529,18 @@ def main():
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
+    global WORLD
+    if args.world is not None:
+        WORLD = args.world
+    os.environ["EXACT_WORLD"] = str(WORLD)  # inherited by the spawned ranks
+    args.world = WORLD
+    if args.edge is None:
+        args.edge = [1004, 12] if WORLD == 4 else [1000, 24]
+    assert all(m % WORLD == 0 for m in [args.M] + args.edge), f"every M must be a multiple of the world size {WORLD}"
     args.out_dir = os.path.abspath(args.out_dir)
     os.makedirs(args.out_dir, exist_ok=True)
-    assert os.environ.get("HIP_VISIBLE_DEVICES") == "4,5,6,7", "run on GPUs 4-7 only (HIP_VISIBLE_DEVICES=4,5,6,7)"
+    assert os.environ.get("HIP_VISIBLE_DEVICES") == GPUS[WORLD], \
+        f"TP{WORLD}: run with HIP_VISIBLE_DEVICES={GPUS[WORLD]}"
     import multiprocessing as mp
 
     sys.path.insert(0, TREE)
