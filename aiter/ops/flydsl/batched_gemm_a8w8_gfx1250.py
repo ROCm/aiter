@@ -49,7 +49,9 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
 )
 from .mxfp8_decode_gemm_gfx1250 import (
     MX32_DECODE_NAME_PREFIX,
+    MX32_SKDEC_NAME_PREFIX,
     run_gemm_a8w8_mxfp8_32_decode_gfx1250,
+    run_gemm_a8w8_mxfp8_32_skdec_gfx1250,
 )
 
 BLOCK_K = 128
@@ -552,6 +554,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         run_b1 = run_gemm_a8w8_mxfp8_32_stream_gfx1250
     elif name.startswith(MX32_DECODE_NAME_PREFIX + "_"):
         run_b1 = run_gemm_a8w8_mxfp8_32_decode_gfx1250
+    elif name.startswith(MX32_SKDEC_NAME_PREFIX + "_"):
+        run_b1 = run_gemm_a8w8_mxfp8_32_skdec_gfx1250
     else:
         run_b1 = None
     if run_b1 is not None:
