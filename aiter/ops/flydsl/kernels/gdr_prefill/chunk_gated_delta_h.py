@@ -68,6 +68,7 @@ def compile_chunk_gated_delta_h(
     BF16_CONVERT_TRUNC: bool = _BF16_CONVERT_TRUNC_DEFAULT,
     NUM_XCDS: int = 0,
     PREFETCH_NEXT: bool = False,
+    PREFETCH_WK2: bool = False,
 ):
     """Compile the GDN K5 kernel into the @flyc.jit launcher below.
 
@@ -82,6 +83,7 @@ def compile_chunk_gated_delta_h(
     ``exp(gk_last)`` one chunk ahead (loop-carried), off the serial chain.
     Both default off, which leaves the GDN callers' code unchanged.
     """
+    assert not PREFETCH_WK2 or PREFETCH_NEXT, "PREFETCH_WK2 needs PREFETCH_NEXT"
     assert not PREFETCH_NEXT or (USE_GK and not USE_G and not WU_CONTIGUOUS), (
         "PREFETCH_NEXT covers the KDA path only (USE_GK, token-major u)"
     )
@@ -510,7 +512,8 @@ def compile_chunk_gated_delta_h(
 
         # Load and store are split so the main loop can issue the loads early;
         # ``row_base=None`` is chunk 0 (absolute row == in-chunk row).
-        def _load_w_rows(row_base=None):
+        def _load_w_rows(row_base=None, view=None):
+            view = w_view if view is None else view
             rows = []
             for kb in range_constexpr(NUM_K_BLOCKS):
                 for batch in range_constexpr(NUM_LOAD_BATCHES_64):
@@ -519,7 +522,7 @@ def compile_chunk_gated_delta_h(
                     wvec = _load_vec(
                         cp_bf16x8,
                         fx.slice(
-                            w_view, (_clamp_row(abs_row), kb * 8 + load_vec_group, None)
+                            view, (_clamp_row(abs_row), kb * 8 + load_vec_group, None)
                         ),
                         LOAD_VEC_WIDTH,
                         fx.BFloat16,
@@ -538,7 +541,8 @@ def compile_chunk_gated_delta_h(
                     wvec.shuffle(wvec, [4, 5, 6, 7]),
                 )
 
-        def _load_k_pairs(row_base=None):
+        def _load_k_pairs(row_base=None, view=None):
+            view = k_view if view is None else view
             t0 = k_t0_pf if row_base is None else row_base + k_t0_pf
             t1 = k_t1_pf if row_base is None else row_base + k_t1_pf
             safe_t0 = _clamp_row(t0)
@@ -548,13 +552,13 @@ def compile_chunk_gated_delta_h(
                 k_vec_col = kb * 8 + k_vec_group_pf
                 kvec_t0 = _load_vec(
                     cp_bf16x8,
-                    fx.slice(k_view, (safe_t0, k_vec_col, None)),
+                    fx.slice(view, (safe_t0, k_vec_col, None)),
                     LOAD_VEC_WIDTH,
                     fx.BFloat16,
                 )
                 kvec_t1 = _load_vec(
                     cp_bf16x8,
-                    fx.slice(k_view, (safe_t1, k_vec_col, None)),
+                    fx.slice(view, (safe_t1, k_vec_col, None)),
                     LOAD_VEC_WIDTH,
                     fx.BFloat16,
                 )
@@ -631,6 +635,48 @@ def compile_chunk_gated_delta_h(
 
             NPF = N_REPEAT * 4 + NUM_K_BLOCKS
             h_accs_init = h_accs_init + _prefetch(fx.Int32(0))
+
+        if const_expr(PREFETCH_WK2):
+            # w / k two chunks ahead: chunk i + 1 rides in registers through
+            # iteration i (loaded one iteration earlier), so its LDS publish
+            # at the end of iteration i does not wait on HBM.
+            w_pf_view = _gview(
+                w_tensor, bos_pf64 * (H * K) + i_h64 * K, (T_local, K // VEC, VEC),
+                (stride_w, VEC, 1),
+            )
+            k_pf_view = _gview(
+                k_tensor,
+                (bos_pf64 * Hg + fx.Int64(i_h // gqa_ratio)) * K,
+                (T_local, K // VEC, VEC),
+                (Hg * K, VEC, 1),
+            )
+
+            def _wk_pack(rows, pairs):
+                return [v for _, _, v in rows] + [
+                    x for _, a, b in pairs for x in (a, b)
+                ]
+
+            def _wk_unpack(vals):
+                vals = [fx.Vector(v, (VEC,), fx.BFloat16) for v in vals]
+                rows = []
+                i = 0
+                for kb in range_constexpr(NUM_K_BLOCKS):
+                    for batch in range_constexpr(NUM_LOAD_BATCHES_64):
+                        rows.append(
+                            (kb, batch * ROWS_PER_BATCH_64 + load_row_in_batch, vals[i])
+                        )
+                        i += 1
+                pairs = []
+                for kb in range_constexpr(NUM_K_BLOCKS):
+                    pairs.append((kb, vals[i], vals[i + 1]))
+                    i += 2
+                return rows, pairs
+
+            NWK = NUM_K_BLOCKS * NUM_LOAD_BATCHES_64 + 2 * NUM_K_BLOCKS
+            WK_OFF = NUM_K_BLOCKS + NPF
+            h_accs_init = h_accs_init + _wk_pack(
+                _load_w_rows(BT, w_pf_view), _load_k_pairs(BT, k_pf_view)
+            )
 
         for i_t, state in range(c_zero, nt_idx, c_one, init=h_accs_init):
             for kb in range_constexpr(NUM_K_BLOCKS):
@@ -787,7 +833,14 @@ def compile_chunk_gated_delta_h(
 
             next_i_t = i_t_i32 + 1
             next_chunk_base = next_i_t * BT
-            w_next = _load_w_rows(next_chunk_base)
+            if const_expr(PREFETCH_WK2):
+                w_next, k_next = _wk_unpack(list(state[WK_OFF : WK_OFF + NWK]))
+                wk_next2 = _wk_pack(
+                    _load_w_rows(next_chunk_base + BT, w_pf_view),
+                    _load_k_pairs(next_chunk_base + BT, k_pf_view),
+                )
+            else:
+                w_next = _load_w_rows(next_chunk_base)
             if const_expr(PREFETCH_NEXT):
                 pf_next = _prefetch(next_i_t)
 
@@ -857,7 +910,8 @@ def compile_chunk_gated_delta_h(
                 )
 
             # Prefetch the next chunk's k; overlaps the barrier + h store below.
-            k_next = _load_k_pairs(next_chunk_base)
+            if const_expr(not PREFETCH_WK2):
+                k_next = _load_k_pairs(next_chunk_base)
 
             if const_expr(USE_G):
                 for kb in range_constexpr(NUM_K_BLOCKS):
@@ -955,6 +1009,8 @@ def compile_chunk_gated_delta_h(
             carried = [frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)]
             if const_expr(PREFETCH_NEXT):
                 carried = carried + pf_next
+            if const_expr(PREFETCH_WK2):
+                carried = carried + wk_next2
             results = yield carried
 
         for kb in range_constexpr(NUM_K_BLOCKS):

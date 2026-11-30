@@ -274,12 +274,25 @@ class _Varlen:
         self.NT = chunk_indices.shape[0]
 
 
+def _fwd_h_wk2(programs, chunks_per_seq, is_varlen):
+    """Two-chunk-ahead w / k prefetch: it shortens the serial chunk step but
+    costs registers, so it pays only when at most one workgroup runs per CU
+    (latency-bound) over long sequences (kernel trace, gfx950: B1 H96 T8192
+    443 -> 431 us, T2048 117 -> 115 us; T1000 47 -> 50 us and 8 x 2048 varlen
+    597 -> 682 us without it)."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    return not is_varlen and chunks_per_seq >= 32 and programs <= get_cu_num()
+
+
 @functools.cache
-def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds, prefetch_next=True):
+def _compile_fwd_h(
+    K, V, BV, H, use_h0, is_varlen, num_xcds, prefetch_next=True, prefetch_wk2=False
+):
     """The GDN K5 kernel in KDA's configuration: per-channel decay only
     (``USE_GK``), log2 gates, token-major w / u, RNE bf16, bf16 snapshots, no
-    final state; plus the KDA-only XCD remap and one-chunk-ahead u / gk_last
-    prefetch."""
+    final state; plus the KDA-only XCD remap, one-chunk-ahead u / gk_last
+    prefetch and (``prefetch_wk2``) two-chunk-ahead w / k prefetch."""
     from .kernels.gdr_prefill import compile_chunk_gated_delta_h
 
     return compile_chunk_gated_delta_h(
@@ -303,6 +316,7 @@ def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds, prefetch_next=True)
         BF16_CONVERT_TRUNC=False,
         NUM_XCDS=num_xcds,
         PREFETCH_NEXT=prefetch_next,
+        PREFETCH_WK2=prefetch_wk2,
     )
 
 
@@ -347,6 +361,7 @@ def kda_bwd_fwd_h_flydsl(
         h0 is not None,
         is_varlen,
         _NUM_XCDS,
+        prefetch_wk2=_fwd_h_wk2(V // BV * N * H, NT // max(N, 1), is_varlen),
     )
     h = kg.new_empty(B, NT, H, V, K)
     v_new = kg.new_empty(B, H, T, V)
