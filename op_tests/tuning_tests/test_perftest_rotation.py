@@ -92,6 +92,26 @@ class TestUnrotatableWarning(unittest.TestCase):
                 test_common.warn_if_unrotatable(lambda s=scale: x * s, (), {})
         self.assertEqual(len(logs.output), 1)
 
+    def test_run_perftest_warns_once_per_caller_function(self):
+        def warn_only(**_):
+            return lambda f: lambda *a, **k: test_common.warn_if_unrotatable(f, a, k)
+
+        def first():
+            pass
+
+        def second():
+            pass
+
+        with (
+            patch.object(test_common, "perftest", warn_only),
+            self.assertLogs(test_common.logger, "WARNING") as logs,
+        ):
+            for func in (first, second, first):
+                test_common.run_perftest(func)
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("second", logs.output[1])
+        self.assertIn("test_perftest_rotation.py", logs.output[1])
+
     def test_gpu_tensor_arguments_do_not_warn(self):
         with (
             patch.object(test_common, "_device_tensor_bytes", return_value=8),

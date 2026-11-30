@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import copy
+import inspect
 import multiprocessing as mp
 import os
 from functools import wraps
@@ -67,7 +68,7 @@ def perftest(
                 # Before free memory is read, so the copies leave room for it.
                 llc_flush_buffer(gpu_id)
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
-                if 2 * _device_tensor_bytes(args, kwargs) <= free_memory:
+                if 2 * _device_tensor_bytes(args, kwargs, gpu_id) <= free_memory:
                     pristine = copy.deepcopy((args, kwargs))
                 iter_used_memory, inputSize, _, _ = device_memory_profiling(
                     func, *args, **kwargs
@@ -75,7 +76,7 @@ def perftest(
 
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
-                    free_memory += _device_tensor_bytes(*pristine)
+                    free_memory += _device_tensor_bytes(*pristine, gpu_id)
                 # The flush colds the first pass; a 2 x LLC ring keeps later passes cold.
                 cache_size = min(
                     2 * llc_bytes(gpu_id),
@@ -270,6 +271,7 @@ def warn_if_unrotatable(func, args, kwargs):
     """Warn once per function when it gets no GPU tensors, since perftest cannot copy them."""
     if _device_tensor_bytes(args, kwargs):
         return
+    func = inspect.unwrap(func)
     code = getattr(func, "__code__", None)
     name = getattr(func, "__qualname__", type(func).__name__)
     if code is not None:

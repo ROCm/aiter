@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from aiter import logger
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 
 MiB = 1 << 20
 
@@ -51,7 +52,7 @@ def llc_bytes(device: int) -> int:
         return _amdsmi_llc(device)
     except (ImportError, RuntimeError, KeyError, ValueError) as e:
         reason = f"{type(e).__name__}: {e}"
-    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    arch = get_gfx_runtime_for_device(device)
     llc = _LLC_BY_ARCH.get(arch, _LLC_UNKNOWN)
     logger.warning(
         f"amdsmi gave no LLC size for device {device} ({reason}); "
