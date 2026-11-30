@@ -14,8 +14,9 @@ extent. A serving process would JIT each combination on the request path. This
 module replays the public entry with its default arguments (no knob overrides)
 on FakeTensors inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see
 ``replay.py``) for every (combine, next gate, M) in ``DEFAULT_ROWS``, plus one
-``hc_gated_combine`` call. Only BF16 norm weights and the test's eps are
-covered.
+``hc_gated_combine`` call. Both BF16 and FP32 norm weights are replayed (the
+kernels read the norm weight as given, so the dtype is part of the compile
+key); only the test's eps is covered.
 
 Usage:
     python -m aiter.aot.flydsl.hc_seam
@@ -52,6 +53,7 @@ DEFAULT_ROWS = (
     129, 160, 161, 192, 193, 224, 225, 256,
 )  # fmt: skip
 _COMBINE_M = 16
+NORM_DTYPES = ("bf16", "fp32")
 _HIDDEN = 10240
 _LOWRANK = 320
 _HC = 4
@@ -62,14 +64,17 @@ _EPS = 1e-6
 def seam_jobs() -> list[dict]:
     jobs = [
         {
-            "kernel_name": f"hc_seam_c{combine}_n{next_gate}",
+            "kernel_name": f"hc_seam_c{combine}_n{next_gate}_{norm_dtype}",
             "gfx": AOT_ARCH_DEFAULT,
             "op": "seam",
             "combine": combine,
             "next_gate": next_gate,
+            "norm_dtype": norm_dtype,
             "m": m,
         }
-        for combine, next_gate, m in itertools.product((0, 1), (0, 1), DEFAULT_ROWS)
+        for combine, next_gate, norm_dtype, m in itertools.product(
+            (0, 1), (0, 1), NORM_DTYPES, DEFAULT_ROWS
+        )
     ]
     jobs.append(
         {
@@ -129,7 +134,10 @@ def _call(job: dict, op, empty) -> None:
     # Packs the weights as a caller does once; the packed merged tensor's row
     # count (320 or 384) is part of the dispatch.
     prepared = op.hc_seam_prepare_weights(
-        empty(_HIDDEN),
+        empty(
+            _HIDDEN,
+            dtype=torch.float32 if job["norm_dtype"] == "fp32" else torch.bfloat16,
+        ),
         empty(_LOWRANK, _HIDDEN),
         empty(_HIDDEN, _LOWRANK),
         empty(_HC, _HIDDEN) if job["next_gate"] else None,
@@ -149,7 +157,7 @@ def describe(job: dict) -> str:
         return f"hc_gated_combine M={job['m']}"
     return (
         f"hc_seam_prepared combine={job['combine']} "
-        f"next_gate={job['next_gate']} M={job['m']}"
+        f"next_gate={job['next_gate']} norm={job['norm_dtype']} M={job['m']}"
     )
 
 

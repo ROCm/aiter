@@ -6,7 +6,6 @@
 import math
 from dataclasses import dataclass
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
@@ -105,27 +104,24 @@ def hc_gated_combine(y, residual, gate_prev):
     """One-launch BF16(FP32-FMA(gate_prev, y, residual)), without normalization.
 
     BF16 contiguous y [M,2560] and residual [M,10240], FP32 gate_prev [M,4]
-    (strided views supported), gfx950, M=1–256. Inputs are not mutated.
+    (strided views are copied to row-major first), gfx950, M=1–256. Inputs are
+    not mutated.
     """
     _validate_combine_inputs(y, residual, gate_prev)
     with torch.cuda.device(residual.device):
         out = torch.empty_like(residual)
-        launch = _build_combine_only(
-            4,
-            2560,
-            finished_gate=True,
-            inj_row_stride=gate_prev.stride(0),
-            inj_col_stride=gate_prev.stride(1),
-        )
-        # A gate view need not have a stride-one axis, unlike the automatic
-        # dynamic-layout tensor adaptor. Static DLPack marshalling needs no copy.
-        # The token extent is dynamic so one compiled kernel serves every M.
-        gate_arg = flyc.from_dlpack(gate_prev).mark_shape_dynamic(0)
+        # Canonicalize to (4, 1) so the builder identity is fixed and the gate
+        # takes the same automatic tensor adaptor (dynamic M, fake-tensor aware)
+        # as the seam kernels. contiguous() does not canonicalize singleton row
+        # strides, hence the stride test.
+        if gate_prev.stride() != (4, 1):
+            gate_prev = gate_prev.clone(memory_format=torch.contiguous_format)
+        launch = _build_combine_only(4, 2560, finished_gate=True)
         _run_compiled(
             launch,
             residual,
             y,
-            gate_arg,
+            gate_prev,
             out,
             fx.Stream(torch.cuda.current_stream()),
         )
