@@ -221,7 +221,7 @@ def test_gemm_a16wfp4_scale_tail_mask():
     if not arch_info.is_fp4_avail():
         pytest.skip("MXFP4 not supported on this architecture")
 
-    # The CI flake shape. 2 * K / 32 = 344 real scale columns, which is not a
+    # The CI flake shape. K / 32 = 344 real scale columns, which is not a
     # multiple of the scale-tile width, so the last K iteration reads past them.
     M, N, K = 16, 4096, 11008
     dtype = torch.bfloat16
