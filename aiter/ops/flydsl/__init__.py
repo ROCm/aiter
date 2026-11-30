@@ -4,6 +4,7 @@
 """FlyDSL -- high-performance GPU kernels implemented using FlyDSL."""
 
 from importlib import import_module
+from types import ModuleType
 
 import flydsl as _flydsl
 from packaging.version import Version
@@ -40,9 +41,7 @@ _LAZY_IMPORTS = {
         "KERNEL_VARIANTS",
     ),
     "FlyQuickAllReduce": (".quick_allreduce", "FlyQuickAllReduce"),
-    # Old name of FlyQuickAllReduce, kept for vLLM's _aiter_ops.py. Remove it
-    # once vLLM imports FlyQuickAllReduce.
-    "QuickAllReduceInt4": (".quick_allreduce", "FlyQuickAllReduce"),
+    "QuickAllReduceInt4": (".quick_allreduce", "QuickAllReduceInt4"),
     "OneShotAllReduce": (".one_shot_allreduce", "OneShotAllReduce"),
     "DenseGemmConfig": (".gemm_a16wfp4", "DenseGemmConfig"),
     "PreshuffledA16WFP4Weight": (
@@ -99,6 +98,8 @@ _LAZY_IMPORTS = {
         "flydsl_hstu_attention_fwd",
     ),
     "flydsl_mega_mhc": (".mega_mhc_kernels", "flydsl_mega_mhc"),
+    "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
+    "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
@@ -136,6 +137,11 @@ _LAZY_IMPORTS = {
     "dcp_lse_combine": (".dcp_mailbox", "dcp_lse_combine"),
     "dcp_quant_query_gather": (".dcp_mailbox", "dcp_quant_query_gather"),
     "dcp_query_gather": (".dcp_mailbox", "dcp_query_gather"),
+    "flydsl_rot_quant": (".kernels.rot_quant", "flydsl_rot_quant"),
+    "flydsl_rot_quant_moe_sort": (
+        ".kernels.rot_quant",
+        "flydsl_rot_quant_moe_sort",
+    ),
     "gather_kv_b_proj_flydsl": (
         ".gather_kv_b_proj",
         "gather_kv_b_proj_flydsl",
@@ -144,7 +150,17 @@ _LAZY_IMPORTS = {
         ".gather_kv_b_proj",
         "gather_kv_b_proj_flydsl_supported",
     ),
+    "PADecodePlan": (".pa_decode", "PADecodePlan"),
     "pa_decode": (".pa_decode", "pa_decode"),
+    "pa_decode_default_workgroup_budget": (
+        ".pa_decode",
+        "pa_decode_default_workgroup_budget",
+    ),
+    "pa_decode_nhd_max_query_length": (
+        ".pa_decode",
+        "pa_decode_nhd_max_query_length",
+    ),
+    "plan_pa_decode": (".pa_decode", "plan_pa_decode"),
     "prepare_pa_decode_plan": (".pa_decode_tuning", "prepare_pa_decode_plan"),
     "prepare_gemm_a16wfp4_weight": (
         ".gemm_a16wfp4",
@@ -212,6 +228,48 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_index_score_prefill",
         "alloc_score",
     ),
+    # The MXFP4 MoE prefill chain with everything a caller plans it with: its
+    # activation quant, block_m choice and token bounds.
+    "minimax_m3_moe_prefill_flydsl": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "a4w4_prefill_moe",
+    ),
+    "minimax_m3_moe_prefill_flydsl_supported": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "supports_shapes",
+    ),
+    "minimax_m3_moe_prefill_flydsl_supported_arch": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "supports_arch",
+    ),
+    "minimax_m3_moe_prefill_max_tokens": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "max_prefill_tokens",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "SWIGLU_LIMIT",
+    ),
+    "minimax_m3_moe_prefill_mxfp4_quant": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "mxfp4_quant",
+    ),
+    "minimax_m3_moe_prefill_block_m": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "block_m_for",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "MIN_PREFILL_TOKENS",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "MAX_PREFILL_TOKENS",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "BM256_FROM_TOKENS",
+    ),
     "sparse_pa_nvfp4_decode": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode",
@@ -219,6 +277,10 @@ _LAZY_IMPORTS = {
     "sparse_pa_nvfp4_decode_alloc": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode_alloc",
+    ),
+    "decode_select_supported": (
+        ".kernels.sparse_pa_nvfp4_decode",
+        "decode_select_supported",
     ),
     "sparse_pa_nvfp4_prefill": (
         ".kernels.sparse_pa_nvfp4_prefill",
@@ -229,6 +291,10 @@ _LAZY_IMPORTS = {
 __all__ = [
     "FP8_MQA_LOGITS_DEFAULT_VARIANT",
     "FP8_MQA_LOGITS_VARIANTS",
+    "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT",
     "CombineWorkspace",
     "DenseGemmConfig",
     "FlyQuickAllReduce",
@@ -236,6 +302,7 @@ __all__ = [
     "GateMode",
     "GatherWorkspace",
     "OneShotAllReduce",
+    "PADecodePlan",
     "PreshuffledA16WFP4Weight",
     "QuickAllReduceInt4",
     "a16wfp4_shape_supported",
@@ -243,6 +310,7 @@ __all__ = [
     "dcp_lse_combine",
     "dcp_quant_query_gather",
     "dcp_query_gather",
+    "decode_select_supported",
     "flydsl_conv_implicit",
     "flydsl_flash_attn_fp8_func",
     "flydsl_flash_attn_fp8_supported",
@@ -258,6 +326,8 @@ __all__ = [
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
     "flydsl_mega_mhc",
+    "flydsl_mhc_seam",
+    "flydsl_mhc_seam_pack_fn",
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
@@ -267,6 +337,8 @@ __all__ = [
     "flydsl_pa_mqa_logits_fp4_varqlen",
     "flydsl_preshuffle_gemm_a8",
     "flydsl_qk_norm_rope_quant",
+    "flydsl_rot_quant",
+    "flydsl_rot_quant_moe_sort",
     "gather_kv_b_proj_flydsl",
     "gather_kv_b_proj_flydsl_fp8_supported",
     "gather_kv_b_proj_flydsl_supported",
@@ -285,7 +357,16 @@ __all__ = [
     "minimax_m3_index_score_work_map",
     "minimax_m3_index_score_work_map_capacity",
     "minimax_m3_index_score_work_map_size",
+    "minimax_m3_moe_prefill_block_m",
+    "minimax_m3_moe_prefill_flydsl",
+    "minimax_m3_moe_prefill_flydsl_supported",
+    "minimax_m3_moe_prefill_flydsl_supported_arch",
+    "minimax_m3_moe_prefill_max_tokens",
+    "minimax_m3_moe_prefill_mxfp4_quant",
     "pa_decode",
+    "pa_decode_default_workgroup_budget",
+    "pa_decode_nhd_max_query_length",
+    "plan_pa_decode",
     "prepare_gemm_a16wfp4_weight",
     "prepare_pa_decode_plan",
     "sparse_pa_nvfp4_decode",
@@ -304,4 +385,9 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
     value = getattr(import_module(module_name, __name__), attr_name)
     globals()[name] = value
+    # Importing a submodule binds it on this package, shadowing an export of the
+    # same name (``pa_decode``). Drop those bindings so the export loads instead.
+    for export in _LAZY_IMPORTS.keys() & globals().keys():
+        if isinstance(globals().get(export), ModuleType):
+            globals().pop(export, None)
     return value
