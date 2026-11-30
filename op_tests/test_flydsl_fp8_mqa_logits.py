@@ -69,6 +69,7 @@ REF_IMPL = (
 try:
     from aiter.ops.flydsl import flydsl_fp8_mqa_logits
     from aiter.ops.flydsl.fp8_mqa_logits_kernels import (
+        _GFX950_ROUTES,
         _auto_variant,
         _auto_variants,
         _resolve_variant,
@@ -77,6 +78,7 @@ try:
 except ImportError:
     flydsl_fp8_mqa_logits = _auto_variant = _auto_variants = None
     _resolve_variant = _variant_supports = None
+    _GFX950_ROUTES = {}
 
 # Bench timing knobs, set from argv in main(), read by _time_us.
 BENCH_WARMUP = 10
@@ -446,6 +448,10 @@ def verify_auto_variant(s_q, s_k, num_heads):
 _PRODUCTION_CASE = {"s_q": 67, "s_k": 1500}
 _PRODUCTION_WINDOWS = ("causal", "past_end")
 _PRODUCTION_EXTRA_HEAD_DIMS = (512,)
+# Head dims past the tuned 64/128 that every route must still serve (all of
+# them take the large-head fallback); --full adds the rest.
+_ROUTED_HEAD_DIMS = (512,)
+_ROUTED_HEAD_DIMS_FULL = (256, 512, 1024)
 
 
 @contextlib.contextmanager
@@ -463,25 +469,60 @@ def _forced_variant(tag):
             os.environ[key] = prev
 
 
-def verify_production_variants(num_heads, head_dims, clean_logits):
+def _production_pins(num_heads, head_dims, clean_logits, full):
+    """(tag, num_heads, head_dim, clean_logits, window) pins for
+    `verify_production_variants`.
+
+    full: every variant x num_heads x head dim (plus
+    `_PRODUCTION_EXTRA_HEAD_DIMS`) x clean_logits x window its MFMA atom tiles.
+    Otherwise each variant only at the (num_heads, head_dim) classes whose
+    routes use it (gfx950), or at its first supported (num_heads, head_dim)
+    (gfx942, or a class outside the requested axes), with the causal window.
+    """
+    if full:
+        return [
+            pin
+            for pin in itertools.product(
+                _auto_variants(),
+                num_heads,
+                sorted({*head_dims, *_PRODUCTION_EXTRA_HEAD_DIMS}),
+                clean_logits,
+                _PRODUCTION_WINDOWS,
+            )
+            if _variant_supports(*pin[:3])
+        ]
+    pins = []
+    for tag in _auto_variants():
+        sizes = [
+            (nh, hd)
+            for (nh, hd), routes in _GFX950_ROUTES.items()
+            if nh in num_heads and hd in head_dims and any(r.tag == tag for r in routes)
+        ]
+        if not sizes:
+            sizes = [
+                (nh, hd)
+                for nh, hd in itertools.product(num_heads, head_dims)
+                if _variant_supports(tag, nh, hd)
+            ][:1]
+        pins += [
+            (tag, nh, hd, cl, _PRODUCTION_WINDOWS[0])
+            for (nh, hd), cl in itertools.product(sizes, clean_logits)
+        ]
+    return pins
+
+
+def verify_production_variants(num_heads, head_dims, clean_logits, full=False):
     """Force each variant in `_auto_variants()` on a small odd shape.
 
     Auto-routing is shape-dependent, so the reduced/full sweeps reach a given
-    production variant only by chance; this pins each one down across the
-    num_heads, head-dim, clean_logits and window axes. Heads and head dims the
-    variant's MFMA atom cannot tile are skipped. Returns (rows, failures) in
+    production variant only by chance; this pins each one down (see
+    `_production_pins` for which axes, by `full`). Returns (rows, failures) in
     the shape main() reports them.
     """
     rows, failures = [], []
-    for tag, nh, hd, cl, window in itertools.product(
-        _auto_variants(),
-        num_heads,
-        sorted({*head_dims, *_PRODUCTION_EXTRA_HEAD_DIMS}),
-        clean_logits,
-        _PRODUCTION_WINDOWS,
+    for tag, nh, hd, cl, window in _production_pins(
+        num_heads, head_dims, clean_logits, full
     ):
-        if not _variant_supports(tag, nh, hd):
-            continue
         case = {
             **_PRODUCTION_CASE,
             "num_heads": nh,
@@ -515,17 +556,22 @@ def verify_production_variants(num_heads, head_dims, clean_logits):
 
 # (s_q, s_k) on every side of the gfx950 route bounds (256/2048 rows, 4096 KV).
 _ROUTE_SHAPES = ((1, 113), (128, 1024), (256, 8192), (1024, 1560), (4096, 4096))
+# The subset the default verify runs: one short and one long split.
+_ROUTE_SHAPES_DEFAULT = ((128, 1024), (4096, 4096))
 
 
-def verify_auto_routed_head_dims(num_heads):
-    """Auto-routed calls at the extra head dims: every route `_auto_variant`
-    picks must tile the problem and fit LDS (the routes are tuned at D <= 128),
-    and the routed op, unforced, must match the reference. gfx950 only.
-    Returns (rows, failures) in the shape main() reports them.
+def verify_auto_routed_head_dims(num_heads, full=False):
+    """Auto-routed calls at head dims past the tuned 64/128: every route
+    `_auto_variant` picks must tile the problem and fit LDS and vmcnt, and the
+    routed op, unforced, must match the reference. `full` widens the head dims
+    and shapes. gfx950 only. Returns (rows, failures) in the shape main()
+    reports them.
     """
     rows, failures = [], []
     for nh, hd, (s_q, s_k) in itertools.product(
-        num_heads, _PRODUCTION_EXTRA_HEAD_DIMS, _ROUTE_SHAPES
+        num_heads,
+        _ROUTED_HEAD_DIMS_FULL if full else _ROUTED_HEAD_DIMS,
+        _ROUTE_SHAPES if full else _ROUTE_SHAPES_DEFAULT,
     ):
         label = f"auto-routed nh={nh} hd={hd} s_q={s_q} s_k={s_k}"
         try:
@@ -920,7 +966,9 @@ def main():
         "--full",
         action="store_true",
         help="sweep the full cartesian product of every axis (960 cases on gfx950)\n"
-        "instead of the default covering set (one case per shape x window)",
+        "instead of the default covering set (one case per shape x window); with\n"
+        "verify, also pin every routed variant at every num_heads x head dim x\n"
+        "window (the default pins each at its own routes' sizes, causal only)",
     )
     parser.add_argument(
         "--model-shapes",
@@ -1075,12 +1123,14 @@ def main():
         )
     if "verify" in scenarios:
         rows, variant_failures = verify_production_variants(
-            args.num_heads, args.head_dim, args.clean_logits
+            args.num_heads, args.head_dim, args.clean_logits, args.full
         )
         failures.extend(variant_failures)
         total += len(rows)
         if get_gfx() == "gfx950":
-            auto_rows, auto_failures = verify_auto_routed_head_dims(args.num_heads)
+            auto_rows, auto_failures = verify_auto_routed_head_dims(
+                args.num_heads, args.full
+            )
             failures.extend(auto_failures)
             total += len(auto_rows)
             aiter.logger.info(
