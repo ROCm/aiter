@@ -378,11 +378,18 @@ def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
     # the scale arrive (the decode after the loop reshapes them; 2026-11-16)
     qv = tl.load(qsrc, cache_modifier=".cv")
     sv = tl.load(ssrc, cache_modifier=".cv")
-    p16 = tl.reshape(tl.join(qv & 0xFFFF, (qv >> 16) & 0xFFFF), [NGPU, BLK])
-    sc = tl.reshape(tl.join(sv, sv), [NGPU, BLK]).to(tl.float32, bitcast=True)
-    flo = (p16 & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
-    fhi = ((p16 >> 8) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
-    tl.store(out_ptr + gpos2, _pack(flo, fhi, BF16), mask=peer)
+    # Decode without reshaping polled data: bytes 0-1 of fp8 word j are out
+    # word 2j, bytes 2-3 word 2j+1 (two strided stores). The join/reshape
+    # decode gave wrong values at 2 GPUs, where the [2, 32] tile has fewer
+    # elements than threads (2026-11-30).
+    sc = sv.to(tl.float32, bitcast=True)
+    f0 = (qv & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
+    f1 = ((qv >> 8) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
+    f2 = ((qv >> 16) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
+    f3 = ((qv >> 24) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
+    opos = g * PART + pid * BLK + 2 * j[None, :]
+    tl.store(out_ptr + opos, _pack(f0, f1, BF16), mask=qpeer)
+    tl.store(out_ptr + opos + 1, _pack(f2, f3, BF16), mask=(g != RANK) & (opos + 1 < nw))
 
     r = (c + 2) % 3
     tl.store(me + BASE + r * BUF + g * SLOT + loc2, tl.full([NGPU, BLK], -1, tl.int32),
