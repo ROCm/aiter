@@ -637,6 +637,9 @@ KERNEL_ID_BASE_DECODE = 3_950_000
 # Balanced (stream-K) decode kernels (flydsl_mxfp8_32_bpreshuffle_skdec_*), same
 # B = 1 bmm dispatch.
 KERNEL_ID_BASE_SKDEC = 3_980_000
+# Full-M kernels (flydsl_mxfp8_32_bpreshuffle_fullm_*, M 48..128), same B = 1 bmm
+# dispatch: above skdec's ids and below KERNEL_ID_BASE_PF, so rows keep "bmm".
+KERNEL_ID_BASE_FULLM = 3_990_000
 KERNEL_ID_BASE_PIPE = 5_000_000  # direct kernels with k_pipe 2 (``_pd2``)
 KERNEL_ID_BASE_SEED = 6_000_000  # tuned rows' direct / compute kernels outside the list
 KERNEL_ID_BASE_KWAVES = 7_000_000  # 128x128 compute kernels with k_waves 2 (``_kw2``)
@@ -848,6 +851,12 @@ def gfx1250_1x32_runs(m, n, k, seeds=()):
 
     for index, name in enumerate(mxfp8_32_skdec_candidates(m, n, k)):
         runs.append((KERNEL_ID_BASE_SKDEC + index, 1, name, run_bmm_flydsl))
+    from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
+        mxfp8_32_fullm_candidates,
+    )
+
+    for index, name in enumerate(mxfp8_32_fullm_candidates(m, n, k)):
+        runs.append((KERNEL_ID_BASE_FULLM + index, 1, name, run_bmm_flydsl))
     known = {entry[2] for entry in runs}
     for index, name in enumerate(sorted(set(seeds) - known)):
         cfg = parse_mxfp8_32_wmma_kernel_name(name)

@@ -2969,7 +2969,12 @@ _BMM_MX32_NAME_PREFIX = "flydsl_bmm_mxfp8_32_wmma"
 _MX32_STREAM_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_stream"
 _MX32_DECODE_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_decode"
 _MX32_SKDEC_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_skdec"
-_MX32_BF16_ONLY_PREFIXES = (_MX32_DECODE_NAME_PREFIX, _MX32_SKDEC_NAME_PREFIX)
+_MX32_FULLM_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_fullm"
+_MX32_BF16_ONLY_PREFIXES = (
+    _MX32_DECODE_NAME_PREFIX,
+    _MX32_SKDEC_NAME_PREFIX,
+    _MX32_FULLM_NAME_PREFIX,
+)
 _MX32_B1_NAME_PREFIXES = tuple(
     prefix + "_"
     for prefix in (
@@ -2977,6 +2982,7 @@ _MX32_B1_NAME_PREFIXES = tuple(
         _MX32_STREAM_NAME_PREFIX,
         _MX32_DECODE_NAME_PREFIX,
         _MX32_SKDEC_NAME_PREFIX,
+        _MX32_FULLM_NAME_PREFIX,
     )
 )
 _MXFP8_TUNED_KEYS = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
@@ -3012,6 +3018,12 @@ def _mxfp8_32_tuned_name_launchable(kernel_name: str, M: int, N: int, K: int) ->
         )
 
         return mxfp8_32_skdec_kernel_launchable(kernel_name, M, N, K)
+    if kernel_name.startswith(_MX32_FULLM_NAME_PREFIX + "_"):
+        from .flydsl.mxfp8_decode_gemm_gfx1250 import (
+            mxfp8_32_fullm_kernel_launchable,
+        )
+
+        return mxfp8_32_fullm_kernel_launchable(kernel_name, M, N, K)
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
         mxfp8_32_kernel_launchable,
         mxfp8_32_stream_kernel_launchable,
