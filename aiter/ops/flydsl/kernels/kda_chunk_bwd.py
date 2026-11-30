@@ -1488,6 +1488,11 @@ def compile_wy_dqkg_mfma(
     Each ``[64, 128]`` product runs as two ``N = 64`` halves (8 waves: 4 along
     M x 2 along N) through a ``[64, 64]`` fp32 LDS staging tile, from which
     the elementwise epilogue reads 16 contiguous columns per thread.
+
+    Persistent: one workgroup per CU walks the (chunk, head) items with a
+    stride of the grid size; the next item's h / do / v_new / dv / Akk / beta
+    loads are issued into registers before the current item's dAkk phase and
+    written to LDS at the top of the next iteration, so they overlap compute.
     """
     KN = _num(k_dtype)
     VN = _num(v_dtype)
@@ -1500,6 +1505,10 @@ def compile_wy_dqkg_mfma(
     # the [64, 64] dA tiles use columns seg + RL * e (DCOLS of them).
     NTH = 512
     NWAVE = NTH // 64
+    # Persistent grid: one 512-thread workgroup per CU (LDS allows one).
+    NP = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
     RL = NTH // BT
     CPT = K // RL
     DCOLS = BT // RL
@@ -1551,28 +1560,54 @@ def compile_wy_dqkg_mfma(
         ci: fx.Tensor,
         T: fx.Int32,
         scale: fx.Float32,
+        NT: fx.Int32,
+        NBH: fx.Int32,
     ):
-        i_t = fx.block_idx.x
-        i_bh = fx.block_idx.y
-        b = i_bh // H
-        h = i_bh % H
-        tid = fx.thread_idx.x
-        r = tid // RL
-        seg = tid % RL
-        lane = tid % 64
-        wave = tid // 64
-        t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
-        last = nvalid - 1
-        rv = r < nvalid
-        tok = fx.Int64(b * T + t0)
-        hk = (tok * H + fx.Int64(h)) * K
-        hv = (tok * H + fx.Int64(h)) * V
-        if const_expr(varlen):
-            i_c = i_t
-        else:
-            i_c = b * ((T + (BT - 1)) // BT) + i_t
-        state = (fx.Int64(i_c) * H + fx.Int64(h)) * (K * V)
-        a_off = (tok * H + fx.Int64(h)) * BT
+        tid0 = fx.thread_idx.x
+        # Persistent: workgroup pid walks work items pid, pid + NP, ...
+        # (item = chunk i_t of head row i_bh, i_t fastest).
+        NP = fx.Int32(fx.grid_dim.x)
+        pid = fx.Int32(fx.block_idx.x)
+        total = NT * NBH
+        n_iter = (total - pid + (NP - 1)) // NP
+
+        def item(wi):
+            wi = _min(wi, total - 1)
+            i_t = wi % NT
+            i_bh = wi // NT
+            b = i_bh // H
+            h = i_bh % H
+            t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
+            tok = fx.Int64(b * T + t0)
+            if const_expr(varlen):
+                i_c = i_t
+            else:
+                i_c = b * ((T + (BT - 1)) // BT) + i_t
+            return dict(
+                i_bh=i_bh,
+                h=h,
+                t0=t0,
+                nvalid=nvalid,
+                tok=tok,
+                hk=(tok * H + fx.Int64(h)) * K,
+                hv=(tok * H + fx.Int64(h)) * V,
+                state=(fx.Int64(i_c) * H + fx.Int64(h)) * (K * V),
+                a_off=(tok * H + fx.Int64(h)) * BT,
+                vn_off=(fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V,
+            )
+
+        # The next item's h, do, v_new, dv, Akk and beta are loaded into
+        # registers (16-byte vectors) during this item's dAkk phase and written
+        # to LDS at the top of the next iteration.
+        HVEC = 8 if HN is fx.BFloat16 else 4
+        VVEC = 8 if VN is fx.BFloat16 else 4
+        AVEC = 8 if AN is fx.BFloat16 else 4
+        NHV = V * (K // HVEC) // NTH
+        NVV = BT * (V // VVEC) // NTH
+        NAV = BT * (BT // AVEC) // NTH
+        cp_h = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
+        cp_v = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), VN)
+        cp_a = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), AN)
 
         lds = fx.SharedAllocator().allocate(Smem)
         s_hd = _lds(lds.big.hd.peek(), K * LDK)
@@ -1589,266 +1624,341 @@ def compile_wy_dqkg_mfma(
         s_dgk = _lds(lds.dgk.peek(), K)
         s_col = _lds(lds.col.peek(), NWAVE * K)
         c_tile = fx.make_view(fx.get_iter(s_c), fx.make_layout((BT, 64), (LDC, 1)))
-        mma = _Mma(tid, waves=NWAVE)
 
-        def run(a, lda, b_, ldb, kd, acc=None):
-            """One [64, 64] product into ``acc`` (a fresh one if None)."""
-            if const_expr(acc is None):
-                acc = mma.acc(c_tile)
-            mma.gemm(acc, a, lda, b_, ldb, 64, kd)
-            return acc
+        def mk(tid):
+            """Staging closures for thread id ``tid`` (fetch: global -> registers, put: -> LDS)."""
+            def row_coord(e, cols, vec):
+                i = tid + e * NTH
+                return i // (cols // vec), i % (cols // vec)
 
-        cbase = (seg % (RL // 2)) * CPT
-
-        def to_regs32(a, lda, b_half, ldb, kd):
-            """A [64, 128] product (two N = 64 halves) -> columns ``seg * CPT + e``."""
-            out = [_zero()] * CPT
-            for half in range_constexpr(2):
-                mma.store(run(a, lda, b_half(half), ldb, kd), c_tile)
-                gpu.barrier()
-                mine = (seg // (RL // 2)) == half
-                row = _lds_row(s_c, r * LDC + cbase, CPT, fx.Float32)
-                for e in range_constexpr(CPT):
-                    out[e] = _sel(mine, row[e], out[e])
-                gpu.barrier()
-            return out
-
-        def hd_half(half):
-            return _offset_view(s_hd, half * 64 * LDK, 64 * LDK)
-
-        def dvT_half(half):
-            return _offset_view(s_dvT, half * 64 * LDT, 64 * LDT)
-
-        def to_regs(acc):
-            """Stage a [64, 64] ``acc``; read this thread's columns ``seg + RL e``."""
-            mma.store(acc, c_tile)
-            gpu.barrier()
-            out = [lds_ld(s_c, r * LDC + seg + RL * e) for e in range(DCOLS)]
-            gpu.barrier()
-            return out
-
-        # -- stage h as [k][v] (the K5 snapshot is [v][k]), do, v_new, dv, dv^T, Akk
-        # h is the K5 snapshot [v][k]: a transposed stage writes it as [k][v].
-        _stage(
-            _src(hs, state),
-            K,
-            s_hd,
-            LDK,
-            V,
-            K,
-            V,
-            tid,
-            HN,
-            BF,
-            transpose=True,
-            nthreads=NTH,
-        )
-        do_v = _src(do, hv)
-        dv_v = _src(dv, hv)
-        vn_v = _src(vnew, (fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V)
-        _stage(do_v, H * V, s_do, LDK, BT, V, nvalid, tid, VN, BF, nthreads=NTH)
-        _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF, nthreads=NTH)
-        _stage(dv_v, H * V, s_dv, LDK, BT, V, nvalid, tid, VN, BF, nthreads=NTH)
-        _stage(
-            dv_v,
-            H * V,
-            s_dvT,
-            LDT,
-            BT,
-            V,
-            nvalid,
-            tid,
-            VN,
-            BF,
-            transpose=True,
-            nthreads=NTH,
-        )
-        a_v = _flat(A, a_off)
-        # Akk is lower triangular; its upper triangle is not guaranteed written
-        # (Triton zero-fills it, other prepare backends may not), so mask it.
-        for e in range_constexpr(BT * BT // NTH):
-            i = tid + e * NTH
-            t = i // BT
-            sc_ = i % BT
-            ok = (t < nvalid) & (sc_ <= t)
-            x = _sel(ok, ldg(a_v, _sel(t < nvalid, t, 0) * (H * BT) + sc_, AN), _zero())
-            lds_st(s_a, t * LDT + sc_, x, BF)
-            lds_st(s_aT, sc_ * LDT + t, x, BF)
-        beta_v = _flat(beta, tok * H + fx.Int64(h))
-        if tid < BT:
-            bb = ldg(beta_v, _sel(tid < nvalid, tid, 0) * H, BN)
-            lds_st(s_beta, tid, _sel(tid < nvalid, bb, _zero()))
-
-        # Prefetch dh and v into registers so their latency overlaps the
-        # dq / dw products (one workgroup per CU: nothing else hides it).
-        it_dh = fx.add_offset(
-            fx.get_iter(fx.rocdl.make_buffer_tensor(dh, max_size=True)), state
-        )
-        dh3 = fx.Tensor(fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1))))
-        cp_dh = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
-        kr = tid // 4
-        v_base = (tid % 4) * (V // 4)
-        dh_vals = [
-            _load_vec(cp_dh, fx.slice(dh3, (kr, v_base // 8 + e8, None)), 8, HN)
-            for e8 in range(V // 32)
-        ]
-        v3 = _view3(v, hv, BT, H * V, V, VN)
-        cp_v = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), VN)
-        v_t, v_c, v_ok, v_vals = [], [], [], []
-        for e in range_constexpr(BT * (V // 8) // NTH):
-            i = tid + e * NTH
-            t = i // (V // 8)
-            ok = t < nvalid
-            v_t.append(t)
-            v_c.append(i % (V // 8))
-            v_ok.append(ok)
-            v_vals.append(
-                _load_vec(
-                    cp_v, fx.slice(v3, (_sel(ok, t, 0), i % (V // 8), None)), 8, VN
+            def fetch(wi):
+                it_ = item(wi)
+                nv_ = it_["nvalid"]
+                out = []
+                h3 = _view3(hs, it_["state"], V, K, K, HN)
+                for e in range_constexpr(NHV):
+                    t_, c_ = _tcoord(tid + e * NTH, V, K // HVEC)
+                    out.append(_load_vec(cp_h, fx.slice(h3, (t_, c_, None)), HVEC, HN))
+                views = (
+                    _view3(do, it_["hv"], BT, H * V, V, VN),
+                    _view3(vnew, it_["vn_off"], BT, V, V, VN),
                 )
+                for v3_ in views:
+                    for e in range_constexpr(NVV):
+                        t_, c_ = row_coord(e, V, VVEC)
+                        out.append(
+                            _load_vec(
+                                cp_v, fx.slice(v3_, (_sel(t_ < nv_, t_, 0), c_, None)), VVEC, VN
+                            )
+                        )
+                dv3 = _view3(dv, it_["hv"], BT, H * V, V, VN)
+                for e in range_constexpr(NVV):
+                    t_, c_ = _tcoord(tid + e * NTH, BT, V // VVEC)
+                    out.append(
+                        _load_vec(cp_v, fx.slice(dv3, (_sel(t_ < nv_, t_, 0), c_, None)), VVEC, VN)
+                    )
+                a3 = _view3(A, it_["a_off"], BT, H * BT, BT, AN)
+                for e in range_constexpr(NAV):
+                    t_, c_ = _tcoord(tid + e * NTH, BT, BT // AVEC)
+                    out.append(
+                        _load_vec(cp_a, fx.slice(a3, (_sel(t_ < nv_, t_, 0), c_, None)), AVEC, AN)
+                    )
+                tb = tid % BT
+                out.append(
+                    ldg(_flat(beta, it_["tok"] * H + fx.Int64(it_["h"])), _sel(tb < nv_, tb, 0) * H, BN)
+                )
+                return out
+
+            def _tof32(x, num):
+                return x if num is fx.Float32 else x.to(fx.Float32)
+
+            def put(pf, nvalid):
+                """Write ``fetch``'s registers to LDS (rows >= nvalid zeroed, Akk masked)."""
+                o = 0
+                for e in range_constexpr(NHV):
+                    t_, c_ = _tcoord(tid + e * NTH, V, K // HVEC)
+                    vals = fx.Vector(pf[o + e])
+                    for p in range_constexpr(HVEC):
+                        lds_st(s_hd, (c_ * HVEC + p) * LDK + t_, _tof32(vals[p], HN), BF)
+                o += NHV
+                for dst in (s_do, s_vn):
+                    for e in range_constexpr(NVV):
+                        t_, c_ = row_coord(e, V, VVEC)
+                        ok = t_ < nvalid
+                        vals = fx.Vector(pf[o + e])
+                        xs = [_sel(ok, _tof32(vals[p], VN), _zero()) for p in range(VVEC)]
+                        for j in range_constexpr(VVEC // 4):
+                            _lds_st_vec(dst, t_ * LDK + c_ * VVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                    o += NVV
+                for e in range_constexpr(NVV):
+                    t_, c_ = _tcoord(tid + e * NTH, BT, V // VVEC)
+                    ok = t_ < nvalid
+                    vals = fx.Vector(pf[o + e])
+                    xs = [_sel(ok, _tof32(vals[p], VN), _zero()) for p in range(VVEC)]
+                    for j in range_constexpr(VVEC // 4):
+                        _lds_st_vec(s_dv, t_ * LDK + c_ * VVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                    for p in range_constexpr(VVEC):
+                        lds_st(s_dvT, (c_ * VVEC + p) * LDT + t_, xs[p], BF)
+                o += NVV
+                # Akk is lower triangular; its upper triangle is not guaranteed
+                # written (Triton zero-fills it, other prepare backends may not).
+                for e in range_constexpr(NAV):
+                    t_, c_ = _tcoord(tid + e * NTH, BT, BT // AVEC)
+                    ok = t_ < nvalid
+                    vals = fx.Vector(pf[o + e])
+                    xs = [
+                        _sel(ok & (c_ * AVEC + p <= t_), _tof32(vals[p], AN), _zero())
+                        for p in range(AVEC)
+                    ]
+                    for j in range_constexpr(AVEC // 4):
+                        _lds_st_vec(s_a, t_ * LDT + c_ * AVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                    for p in range_constexpr(AVEC):
+                        lds_st(s_aT, (c_ * AVEC + p) * LDT + t_, xs[p], BF)
+                o += NAV
+                if tid < BT:
+                    lds_st(s_beta, tid, _sel(tid < nvalid, pf[o], _zero()))
+
+            return fetch, put
+
+        fetch0, _ = mk(tid0)
+        for i_w, st in range(0, n_iter, 1, init=fetch0(pid)):
+            wi = pid + fx.Int32(i_w) * NP
+            # tid made opaque per iteration (wi < total always): keeps the
+            # tid-derived addresses inside the loop instead of hoisted and
+            # live across the whole body.
+            tid = tid0 + (wi >= total).select(fx.Int32(1), fx.Int32(0))
+            r = tid // RL
+            seg = tid % RL
+            lane = tid % 64
+            wave = tid // 64
+            fetch, put = mk(tid)
+            mma = _Mma(tid, waves=NWAVE)
+
+            def run(a, lda, b_, ldb, kd, acc=None):
+                """One [64, 64] product into ``acc`` (a fresh one if None)."""
+                if const_expr(acc is None):
+                    acc = mma.acc(c_tile)
+                mma.gemm(acc, a, lda, b_, ldb, 64, kd)
+                return acc
+
+            cbase = (seg % (RL // 2)) * CPT
+
+            def to_regs32(a, lda, b_half, ldb, kd):
+                """A [64, 128] product (two N = 64 halves) -> columns ``seg * CPT + e``."""
+                out = [_zero()] * CPT
+                for half in range_constexpr(2):
+                    mma.store(run(a, lda, b_half(half), ldb, kd), c_tile)
+                    gpu.barrier()
+                    mine = (seg // (RL // 2)) == half
+                    row = _lds_row(s_c, r * LDC + cbase, CPT, fx.Float32)
+                    for e in range_constexpr(CPT):
+                        out[e] = _sel(mine, row[e], out[e])
+                    gpu.barrier()
+                return out
+
+            def hd_half(half):
+                return _offset_view(s_hd, half * 64 * LDK, 64 * LDK)
+
+            def dvT_half(half):
+                return _offset_view(s_dvT, half * 64 * LDT, 64 * LDT)
+
+            def to_regs(acc):
+                """Stage a [64, 64] ``acc``; read this thread's columns ``seg + RL e``."""
+                mma.store(acc, c_tile)
+                gpu.barrier()
+                out = [lds_ld(s_c, r * LDC + seg + RL * e) for e in range(DCOLS)]
+                gpu.barrier()
+                return out
+
+            it_c = item(wi)
+            i_bh = it_c["i_bh"]
+            h = it_c["h"]
+            nvalid = it_c["nvalid"]
+            tok = it_c["tok"]
+            hk = it_c["hk"]
+            hv = it_c["hv"]
+            state = it_c["state"]
+            a_off = it_c["a_off"]
+            last = nvalid - 1
+            rv = r < nvalid
+            # The previous item's dAkk phase still reads s_do / s_vn / s_a.
+            gpu.barrier()
+            put(list(st), nvalid)
+
+            # Prefetch dh and v into registers so their latency overlaps the
+            # dq / dw products (one workgroup per CU: nothing else hides it).
+            it_dh = fx.add_offset(
+                fx.get_iter(fx.rocdl.make_buffer_tensor(dh, max_size=True)), state
             )
-        gpu.barrier()
+            dh3 = fx.Tensor(fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1))))
+            cp_dh = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
+            kr = tid // 4
+            v_base = (tid % 4) * (V // 4)
+            dh_vals = [
+                _load_vec(cp_dh, fx.slice(dh3, (kr, v_base // 8 + e8, None)), 8, HN)
+                for e8 in range(V // 32)
+            ]
+            v3 = _view3(v, hv, BT, H * V, V, VN)
+            cp_v = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), VN)
+            v_t, v_c, v_ok, v_vals = [], [], [], []
+            for e in range_constexpr(BT * (V // 8) // NTH):
+                i = tid + e * NTH
+                t = i // (V // 8)
+                ok = t < nvalid
+                v_t.append(t)
+                v_c.append(i % (V // 8))
+                v_ok.append(ok)
+                v_vals.append(
+                    _load_vec(
+                        cp_v, fx.slice(v3, (_sel(ok, t, 0), i % (V // 8), None)), 8, VN
+                    )
+                )
+            gpu.barrier()
 
-        # dq = do h^T, dw = dv h^T
-        b_dq = to_regs32(s_do, LDK, hd_half, LDK, V)
-        b_dw = to_regs32(s_dv, LDK, hd_half, LDK, V)
+            # dq = do h^T, dw = dv h^T
+            b_dq = to_regs32(s_do, LDK, hd_half, LDK, V)
+            b_dw = to_regs32(s_dv, LDK, hd_half, LDK, V)
 
-        # dh replaces h in place: 4 threads per row k walk a quarter each, so
-        # dgk[k] = sum_v h[k, v] dh[k, v] accumulates from the h still in LDS
-        # from the prefetched dh registers.
-        part = _zero()
-        for e8 in range_constexpr(V // 32):
-            vals = dh_vals[e8]
-            for p in range_constexpr(8):
-                vv = v_base + e8 * 8 + p
-                x = vals[p].to(fx.Float32)
-                part = part + lds_ld(s_hd, kr * LDK + vv, BF) * x
-                lds_st(s_hd, kr * LDK + vv, x, BF)
-        part = _row_sum(part, 4)
-        if tid % 4 == 0:
-            lds_st(s_dgk, kr, part)
-        gpu.barrier()
+            # dh replaces h in place: 4 threads per row k walk a quarter each, so
+            # dgk[k] = sum_v h[k, v] dh[k, v] accumulates from the h still in LDS
+            # from the prefetched dh registers.
+            part = _zero()
+            for e8 in range_constexpr(V // 32):
+                vals = dh_vals[e8]
+                for p in range_constexpr(8):
+                    vv = v_base + e8 * 8 + p
+                    x = vals[p].to(fx.Float32)
+                    part = part + lds_ld(s_hd, kr * LDK + vv, BF) * x
+                    lds_st(s_hd, kr * LDK + vv, x, BF)
+            part = _row_sum(part, 4)
+            if tid % 4 == 0:
+                lds_st(s_dgk, kr, part)
+            gpu.barrier()
 
-        # g / k / q rows: issued here so they are in flight during the dk product.
-        c0 = seg * CPT
-        rc = _sel(rv, r, 0)
-        g3 = _view3(g, hk, BT, H * K, K, fx.Float32)
-        g_row = _ldv(g3, rc, c0, CPT, fx.Float32)
-        g_last = _ldv(g3, last, c0, CPT, fx.Float32)
-        k_row = _ldv(_view3(k, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
-        q_row = _ldv(_view3(q, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
+            # g / k / q rows: issued here so they are in flight during the dk product.
+            c0 = seg * CPT
+            rc = _sel(rv, r, 0)
+            g3 = _view3(g, hk, BT, H * K, K, fx.Float32)
+            g_row = _ldv(g3, rc, c0, CPT, fx.Float32)
+            g_last = _ldv(g3, last, c0, CPT, fx.Float32)
+            k_row = _ldv(_view3(k, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
+            q_row = _ldv(_view3(q, hk, BT, H * K, K, KN), rc, c0, CPT, KN)
 
-        # dk = v_new dh^T
-        b_dk = to_regs32(s_vn, LDK, hd_half, LDK, V)
+            # dk = v_new dh^T
+            b_dk = to_regs32(s_vn, LDK, hd_half, LDK, V)
 
-        # v (prefetched) replaces v_new; dA = dv v^T (kept in registers), dvb = A^T dv
-        for e in range_constexpr(len(v_vals)):
-            for p in range_constexpr(8):
-                x = _sel(v_ok[e], v_vals[e][p].to(fx.Float32), _zero())
-                lds_st(s_vn, v_t[e] * LDK + v_c[e] * 8 + p, x, BF)
-        gpu.barrier()
-        acc_da = run(s_dv, LDK, s_vn, LDK, V)
-        dvb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
-        beta_r = lds_ld(s_beta, r)
-        db_r = _zero()
-        for e in range_constexpr(CPT):
-            db_r = db_r + dvb[e] * lds_ld(s_vn, r * LDK + c0 + e, BF)
-        if rv:
-            _stv(
-                _view3(dv_out, hv, BT, H * V, V, VN),
-                r,
-                c0,
-                [x * beta_r for x in dvb],
-                VN,
-            )
+            # v (prefetched) replaces v_new; dA = dv v^T (kept in registers), dvb = A^T dv
+            for e in range_constexpr(len(v_vals)):
+                for p in range_constexpr(8):
+                    x = _sel(v_ok[e], v_vals[e][p].to(fx.Float32), _zero())
+                    lds_st(s_vn, v_t[e] * LDK + v_c[e] * 8 + p, x, BF)
+            gpu.barrier()
+            acc_da = run(s_dv, LDK, s_vn, LDK, V)
+            dvb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
+            beta_r = lds_ld(s_beta, r)
+            db_r = _zero()
+            for e in range_constexpr(CPT):
+                db_r = db_r + dvb[e] * lds_ld(s_vn, r * LDK + c0 + e, BF)
+            if rv:
+                _stv(
+                    _view3(dv_out, hv, BT, H * V, V, VN),
+                    r,
+                    c0,
+                    [x * beta_r for x in dvb],
+                    VN,
+                )
 
-        gexp, kg_r, k_r, gn = [], [], [], []
-        for e in range_constexpr(CPT):
-            gg = g_row[e]
-            gl = g_last[e]
-            kx = _sel(rv, k_row[e], _zero())
-            ge = _decay(gg)
-            gexp.append(ge)
-            gn.append(gl)
-            k_r.append(kx)
-            kg_r.append(kx * ge)
-            b_dq[e] = b_dq[e] * ge * scale
-            b_dk[e] = _sel(rv, b_dk[e] * _decay(gl - gg), _zero())
-            b_dw[e] = -b_dw[e]
-        # kg, dw (row-major) and dw^T replace dh and dv^T.
-        gpu.barrier()
-        for e in range_constexpr(CPT):
-            kk = c0 + e
-            lds_st(s_kg, r * LDK + kk, kg_r[e], BF)
-            lds_st(s_dw, r * LDK + kk, b_dw[e], BF)
-            lds_st(s_dvT, kk * LDT + r, b_dw[e], BF)
-        gpu.barrier()
+            gexp, kg_r, k_r, gn = [], [], [], []
+            for e in range_constexpr(CPT):
+                gg = g_row[e]
+                gl = g_last[e]
+                kx = _sel(rv, k_row[e], _zero())
+                ge = _decay(gg)
+                gexp.append(ge)
+                gn.append(gl)
+                k_r.append(kx)
+                kg_r.append(kx * ge)
+                b_dq[e] = b_dq[e] * ge * scale
+                b_dk[e] = _sel(rv, b_dk[e] * _decay(gl - gg), _zero())
+                b_dw[e] = -b_dw[e]
+            # kg, dw (row-major) and dw^T replace dh and dv^T.
+            gpu.barrier()
+            for e in range_constexpr(CPT):
+                kk = c0 + e
+                lds_st(s_kg, r * LDK + kk, kg_r[e], BF)
+                lds_st(s_dw, r * LDK + kk, b_dw[e], BF)
+                lds_st(s_dvT, kk * LDT + r, b_dw[e], BF)
+            gpu.barrier()
 
-        # dA += dw kg^T ; dkgb = A^T dw
-        acc_da = run(s_dw, LDK, s_kg, LDK, K, acc_da)
-        dkgb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
+            # dA += dw kg^T ; dkgb = A^T dw
+            acc_da = run(s_dw, LDK, s_kg, LDK, K, acc_da)
+            dkgb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
 
-        kdk = []
-        for e in range_constexpr(CPT):
-            db_r = db_r + dkgb[e] * kg_r[e]
-            kdk.append(k_r[e] * b_dk[e])
-        for e in range_constexpr(CPT):
-            x = kdk[e]
-            # Lanes of one column group (same seg) differ in lane bits 3..5.
-            for sh in (RL, 2 * RL, 4 * RL):
-                x = x + x.shuffle_xor(fx.Int32(sh), fx.Int32(64))
-            if lane < RL:
-                lds_st(s_col, wave * K + c0 + e, x)
-        gpu.barrier()
+            kdk = []
+            for e in range_constexpr(CPT):
+                db_r = db_r + dkgb[e] * kg_r[e]
+                kdk.append(k_r[e] * b_dk[e])
+            for e in range_constexpr(CPT):
+                x = kdk[e]
+                # Lanes of one column group (same seg) differ in lane bits 3..5.
+                for sh in (RL, 2 * RL, 4 * RL):
+                    x = x + x.shuffle_xor(fx.Int32(sh), fx.Int32(64))
+                if lane < RL:
+                    lds_st(s_col, wave * K + c0 + e, x)
+            gpu.barrier()
 
-        is_last = r == last
-        o_dk, o_dg = [], []
-        cols = [_lds_row(s_col, w_ * K + c0, CPT, fx.Float32) for w_ in range(NWAVE)]
-        dgk_raw = _lds_row(s_dgk, c0, CPT, fx.Float32)
-        for e in range_constexpr(CPT):
-            col = cols[0][e]
-            for w_ in range_constexpr(1, NWAVE):
-                col = col + cols[w_][e]
-            dgk = dgk_raw[e] * _decay(gn[e]) + col
-            qx = _sel(rv, q_row[e], _zero())
-            dgv = (
-                qx * b_dq[e]
-                - kdk[e]
-                + _sel(is_last, dgk, _zero())
-                + kg_r[e] * dkgb[e] * beta_r
-            )
-            o_dk.append(b_dk[e] + dkgb[e] * gexp[e] * beta_r)
-            o_dg.append(dgv)
-        if rv:
-            f32 = fx.Float32
-            _stv(_view3(dq, hk, BT, H * K, K, f32), r, c0, b_dq, f32)
-            _stv(_view3(dk, hk, BT, H * K, K, f32), r, c0, o_dk, f32)
-            _stv(_view3(dg, hk, BT, H * K, K, f32), r, c0, o_dg, f32)
-        db_r = _row_sum(db_r, RL)
-        if rv & (seg == 0):
-            stg(_flat(db, tok * H + fx.Int64(h)), r * H, db_r, fx.Float32)
+            is_last = r == last
+            o_dk, o_dg = [], []
+            cols = [_lds_row(s_col, w_ * K + c0, CPT, fx.Float32) for w_ in range(NWAVE)]
+            dgk_raw = _lds_row(s_dgk, c0, CPT, fx.Float32)
+            for e in range_constexpr(CPT):
+                col = cols[0][e]
+                for w_ in range_constexpr(1, NWAVE):
+                    col = col + cols[w_][e]
+                dgk = dgk_raw[e] * _decay(gn[e]) + col
+                qx = _sel(rv, q_row[e], _zero())
+                dgv = (
+                    qx * b_dq[e]
+                    - kdk[e]
+                    + _sel(is_last, dgk, _zero())
+                    + kg_r[e] * dkgb[e] * beta_r
+                )
+                o_dk.append(b_dk[e] + dkgb[e] * gexp[e] * beta_r)
+                o_dg.append(dgv)
+            if rv:
+                f32 = fx.Float32
+                _stv(_view3(dq, hk, BT, H * K, K, f32), r, c0, b_dq, f32)
+                _stv(_view3(dk, hk, BT, H * K, K, f32), r, c0, o_dk, f32)
+                _stv(_view3(dg, hk, BT, H * K, K, f32), r, c0, o_dg, f32)
+            db_r = _row_sum(db_r, RL)
+            if rv & (seg == 0):
+                stg(_flat(db, tok * H + fx.Int64(h)), r * H, db_r, fx.Float32)
 
-        # dAkk = -mask(A^T (mask(dA * beta) A^T)), strictly lower.
-        b_da = to_regs(acc_da)
-        s_m = _lds(lds.do.peek(), BT * LDT)  # M[r][j], bf16
-        s_m1T = _lds(lds.vn.peek(), BT * LDT)  # M1^T[s][j], bf16
-        for e in range_constexpr(DCOLS):
-            s = seg + RL * e
-            m_a = (s < r) & rv
-            lds_st(
-                s_m, r * LDT + s, _sel(m_a, b_da[e] * lds_ld(s_beta, s), _zero()), BF
-            )
-        gpu.barrier()
-        m1 = to_regs(run(s_m, LDT, s_a, LDT, BT))
-        for e in range_constexpr(DCOLS):
-            lds_st(s_m1T, (seg + RL * e) * LDT + r, m1[e], BF)
-        gpu.barrier()
-        m2 = to_regs(run(s_aT, LDT, s_m1T, LDT, BT))
-        da_v = _flat(dA, a_off)
-        if rv:
+            # Next item's staging loads, in flight during the dAkk phase.
+            pf_next = fetch(wi + NP)
+            # dAkk = -mask(A^T (mask(dA * beta) A^T)), strictly lower.
+            b_da = to_regs(acc_da)
+            s_m = _lds(lds.do.peek(), BT * LDT)  # M[r][j], bf16
+            s_m1T = _lds(lds.vn.peek(), BT * LDT)  # M1^T[s][j], bf16
             for e in range_constexpr(DCOLS):
                 s = seg + RL * e
-                stg(da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32)
+                m_a = (s < r) & rv
+                lds_st(
+                    s_m, r * LDT + s, _sel(m_a, b_da[e] * lds_ld(s_beta, s), _zero()), BF
+                )
+            gpu.barrier()
+            m1 = to_regs(run(s_m, LDT, s_a, LDT, BT))
+            for e in range_constexpr(DCOLS):
+                lds_st(s_m1T, (seg + RL * e) * LDT + r, m1[e], BF)
+            gpu.barrier()
+            m2 = to_regs(run(s_aT, LDT, s_m1T, LDT, BT))
+            da_v = _flat(dA, a_off)
+            if rv:
+                for e in range_constexpr(DCOLS):
+                    s = seg + RL * e
+                    stg(da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32)
+            res = yield pf_next
+
 
     @flyc.jit
     def launch(
@@ -1899,7 +2009,9 @@ def compile_wy_dqkg_mfma(
             ci,
             T,
             scale,
-        ).launch(grid=(NT, NBH, 1), block=(NTH, 1, 1), stream=stream)
+            NT,
+            NBH,
+        ).launch(grid=(NP, 1, 1), block=(NTH, 1, 1), stream=stream)
 
     return launch
 
