@@ -30,6 +30,7 @@ import re
 
 import torch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 MX32_DECODE_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_decode"
@@ -127,6 +128,10 @@ def mxfp8_32_decode_candidates(M: int, N: int, K: int) -> list[str]:
     return [name for name in names if mxfp8_32_decode_kernel_launchable(name, M, N, K)]
 
 
+# AOT launcher factories: each kernel launcher takes its Constexprs as launch
+# arguments, so a factory takes none and every launch passes them in
+# specialization_key.
+@aot_factory("mxfp8_decode_gemm_gfx1250")
 @functools.cache
 def _launcher():
     from .kernels.mxfp8_decode_gemm_gfx1250 import launch_mxfp8_decode_gemm
@@ -207,11 +212,11 @@ def run_gemm_a8w8_mxfp8_32_decode_gfx1250(
         cfg["kint"],
     )
     _run_compiled(
-        _launcher(),
+        _launcher.lazy(),
         ptr_arg(XQ), ptr_arg(x_scale), ptr_arg(WQ), ptr_arg(w_scale), ptr_arg(Out), ptr_arg(slab),
         m, XQ.stride(0), mpad, fx.Stream(stream),
         *spec,
-        specialization_key=("mxfp8_32_decode", XQ.device.index) + spec,
+        specialization_key=("mxfp8_32_decode", XQ.device) + spec,
     )  # fmt: skip
     return Out
 
@@ -283,6 +288,7 @@ def mxfp8_32_skdec_candidates(M: int, N: int, K: int) -> list[str]:
     return [n for n in names if mxfp8_32_skdec_kernel_launchable(n, M, N, K)]
 
 
+@aot_factory("mxfp8_skdec_gemm_gfx1250")
 @functools.cache
 def _skdec_launcher():
     from .kernels.mxfp8_skdec_gemm_gfx1250 import launch_mxfp8_skdec_gemm
@@ -347,11 +353,11 @@ def run_gemm_a8w8_mxfp8_32_skdec_gfx1250(
         int(mgroups == 1),
     )
     _run_compiled(
-        _skdec_launcher(),
+        _skdec_launcher.lazy(),
         ptr_arg(XQ), ptr_arg(x_scale), ptr_arg(WQ), ptr_arg(w_scale), ptr_arg(Out), ptr_arg(slab),
         m, XQ.stride(0), fx.Stream(stream),
         *spec,
-        specialization_key=("mxfp8_32_skdec", XQ.device.index) + spec,
+        specialization_key=("mxfp8_32_skdec", XQ.device) + spec,
     )  # fmt: skip
     return Out
 
@@ -433,6 +439,7 @@ def mxfp8_32_fullm_candidates(M: int, N: int, K: int) -> list[str]:
     return [n for n in names if mxfp8_32_fullm_kernel_launchable(n, M, N, K)]
 
 
+@aot_factory("mxfp8_fullm_gemm_gfx1250")
 @functools.cache
 def _fullm_launcher():
     from .kernels.mxfp8_fullm_gemm_gfx1250 import launch_mxfp8_fullm_gemm
@@ -484,10 +491,10 @@ def run_gemm_a8w8_mxfp8_32_fullm_gfx1250(
     stream = torch.cuda.current_stream(XQ.device)
     spec = tuple(cfg[key] for key in ("tile_m", "ks", "cn", "nb", "wn", "wk", "D", "u"))
     _run_compiled(
-        _fullm_launcher(),
+        _fullm_launcher.lazy(),
         ptr_arg(XQ), ptr_arg(x_scale), ptr_arg(WQ), ptr_arg(w_scale), ptr_arg(Out), ptr_arg(slab),
         m, XQ.stride(0), fx.Stream(stream),
         n, k, *spec,
-        specialization_key=("mxfp8_32_fullm", XQ.device.index, n, k) + spec,
+        specialization_key=("mxfp8_32_fullm", XQ.device, n, k) + spec,
     )  # fmt: skip
     return Out
