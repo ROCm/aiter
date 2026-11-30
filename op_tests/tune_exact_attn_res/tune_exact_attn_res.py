@@ -53,7 +53,7 @@ SENT_VAL = 12345.0
 PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched")
-KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map")
+KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -615,9 +615,11 @@ def build_space(name, M):
     if name == "k1":
         # round 2: geometry x the new knobs
         params = (
-            Param.ordinal("nwg", (128, 256, 512, 1024)),
+            Param.ordinal("nwg", (128, 192, 256, 384, 512, 1024)),
             Param.ordinal("nwaves", (2, 4, 7, 8, 14)),
             Param.ordinal("wpe", (0, 1, 2, 4)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 1, 2)),
             Param.boolean("rs_direct"),
             Param.ordinal("rs_unroll", (0, 2, 4)),
             Param.boolean("ps_round"),
@@ -823,15 +825,16 @@ def tune_round(ctl, args, log):
     space = build_space(args.space, args.M)
     names = [p.name for p in space.params]
     base_vals = {n: ctl.base_cfg.get(n, 0) for n in names}
-    for n in names:  # booleans
-        if isinstance(space.params[names.index(n)].values[0], bool):
+    for n in names:  # booleans must be real bools for encode()
+        if space.params[names.index(n)].kind == "bool":
             base_vals[n] = bool(base_vals[n])
     base_g = space.encode(base_vals)
+    assert all(int(space.decode(base_g)[n]) == int(base_vals[n]) for n in names), (space.decode(base_g), base_vals)
     start_vals = dict(base_vals)
     for kv in args.start:
         k, v = kv.split("=")
         p = space.params[names.index(k)]
-        start_vals[k] = bool(int(v)) if isinstance(p.values[0], bool) else parse_val(v)
+        start_vals[k] = bool(int(v)) if p.kind == "bool" else parse_val(v)
     start_g = space.encode(start_vals)
     backend = ctl.backend()
     ladder = (Fidelity(name="full", reps=args.reps, warmup=2),)

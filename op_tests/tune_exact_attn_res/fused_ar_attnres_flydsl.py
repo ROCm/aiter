@@ -27,6 +27,10 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              per owner) and one GPU's links carry all the S traffic. 1: rank r starts at its own rows (rotate by
              r * MR). 2: interleave owners, logical row l -> owner (l + r) % WORLD, row l // WORLD of it, so the rows
              in flight read from every peer at once.
+  pipe       per-row ready flags instead of the end sync + grid barrier: a workgroup reduces whole owned rows
+             (rank order, same bits), pushes a per-row flag to every peer, and reads row q of every owner once that
+             owner's flag for q is up, LAG = pipe - 1 turns behind its own production, so the read of early rows
+             overlaps the reduce-scatter of later ones. Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -42,10 +46,11 @@ from aiter.ops.flydsl.kernels.comm.transport import (
     _buffer_load, _buffer_ptr, _buffer_store, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
-from ar_2stage_flydsl import CNT_OFF, END_OFF, GBAR_OFF, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16
+from ar_2stage_flydsl import (CNT_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, ROWF_SLOTS, START_OFF, WAVE, WORLD,
+                              FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
-KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map")
+KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe")
 
 
 def _dpp_sum(v):
@@ -70,6 +75,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     PRE_BANK = bool(kn.get("pre_bank", 0))
     ROW_MAP = int(kn.get("row_map", 0))
     assert ROW_MAP in (0, 1, 2)
+    PIPE = int(kn.get("pipe", 0))
+    LAG = max(PIPE - 1, 0)
+    if PIPE:
+        assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
+        assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
     # diagnostics only (never tuned, never pass the gate): 1 = stop after the grid barrier (no read),
     # 2 = no reduce-scatter loop (syncs + read of whatever tmp holds), 3 = S read from this rank's own tmp
     DIAG = int((knobs or {}).get("diag", 0))
@@ -152,7 +162,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(DIAG == 2):
+        if const_expr(DIAG == 2 or PIPE):
             pass
         elif const_expr(RS_DIRECT):
             STRIDE_D = NWG * THREADS
@@ -242,31 +252,34 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 pre_b.append([_buffer_load(bank_buf, brow + cols0[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)])
             return (pre_p, pre_b)
         flag2 = flag + fx.Int32(1)
-        if const_expr(PRE_BANK):
-            # release first (a release waits for this wave's earlier loads), then the loads, then the wait
-            if tid < fx.Int32(WORLD_):
-                C.store_i32_global_system_release(
-                    peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
-                    flag2)
-            pre = issue_pre()
-            if tid < fx.Int32(WORLD_):
-                C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2, acquire=True)
+        if const_expr(PIPE):
+            pass
         else:
-            if tid < fx.Int32(WORLD_):
-                C.store_i32_global_system_release(
-                    peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
-                    flag2)
-                C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2, acquire=True)
-        rocdl.s_barrier()
-        if tid == fx.Int32(0):
-            C.store_i32_global_system_monotonic(cnt_addr, flag2)
-            gaddr = faddr(fx.Int32(GBAR_OFF + GB))
-            C.fence_system_release()
-            a = fx.Int32(C.atomic_add_agent_one_as(gaddr, 1))
-            target = ((a // fx.Int32(NWG)) + fx.Int32(1)) * fx.Int32(NWG)
-            C.spin_until_ge_i32_agent(gaddr, target)
-            C.fence_system_acquire()
-        rocdl.s_barrier()
+            if const_expr(PRE_BANK):
+                # release first (a release waits for this wave's earlier loads), then the loads, then the wait
+                if tid < fx.Int32(WORLD_):
+                    C.store_i32_global_system_release(
+                        peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
+                        flag2)
+                pre = issue_pre()
+                if tid < fx.Int32(WORLD_):
+                    C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2, acquire=True)
+            else:
+                if tid < fx.Int32(WORLD_):
+                    C.store_i32_global_system_release(
+                        peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
+                        flag2)
+                    C.spin_until_ge_i32_system(faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2, acquire=True)
+            rocdl.s_barrier()
+            if tid == fx.Int32(0):
+                C.store_i32_global_system_monotonic(cnt_addr, flag2)
+                gaddr = faddr(fx.Int32(GBAR_OFF + GB))
+                C.fence_system_release()
+                a = fx.Int32(C.atomic_add_agent_one_as(gaddr, 1))
+                target = ((a // fx.Int32(NWG)) + fx.Int32(1)) * fx.Int32(NWG)
+                C.spin_until_ge_i32_agent(gaddr, target)
+                C.fence_system_acquire()
+            rocdl.s_barrier()
 
         # ---- phase 2: AttnRes per row, S from the owner rank's tmp ----
         if const_expr(not PRE_BANK):
@@ -430,16 +443,58 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 if valids[k]:
                     _buffer_store(out_buf, rbase + cols[k], atom_f32_to_bf16(o[k] * rs * ow))
 
-        if const_expr(PRE_BANK):
-            # turn 0 peeled: it consumes the loads issued before the waits
-            if bid < fx.Int32(M):
-                row_body(bid, fx.Int32(0), pre)
-        turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
-        while turn < fx.Int32(TURNS):
-            row = bid + turn * fx.Int32(NWG)
-            if row < fx.Int32(M):
-                row_body(row, turn, None)
-            turn = turn + fx.Int32(1)
+        if const_expr(PIPE):
+            srcs_p = [_buffer_load(it_tab, fx.Int32(r), 1, fx.Int64)[0] for r in range_constexpr(WORLD_)]
+
+            def rowf(o, q):
+                return fx.Int32(ROWF_OFF + (GB * WORLD + o) * ROWF_ROWS) + q
+
+            def produce(p):
+                # reduce-scatter of owned row p, rank order 0..WORLD-1 in fp32 as the LDS version, then the flag
+                for k in range_constexpr(APT):
+                    gidx = fx.Int32(RANK * MR * A_TOTAL) + p * fx.Int32(A_TOTAL) + atoms[k]
+                    vs = [_ld16(srcs_p[r], gidx) for r in range_constexpr(WORLD_)]
+                    acc = atom_bf16_to_f32(vs[0])
+                    for r in range_constexpr(1, WORLD_):
+                        acc = acc + atom_bf16_to_f32(vs[r])
+                    if valids[k]:
+                        _st16(my_tmp, p * fx.Int32(A_TOTAL) + atoms[k], atom_f32_to_bf16(acc))
+                rocdl.s_waitcnt(vmcnt=0)
+                rocdl.s_barrier()
+                if tid < fx.Int32(WORLD_):
+                    C.store_i32_global_system_release(peer_flags + (rowf(RANK, p) * fx.Int32(4)).to(fx.Int64), flag)
+
+            TP = (MR + NWG - 1) // NWG
+            t = fx.Int32(0)
+            while t < fx.Int32(TP + LAG):
+                if t < fx.Int32(TP):
+                    p = bid + t * fx.Int32(NWG)
+                    if p < fx.Int32(MR):
+                        produce(p)
+                if t >= fx.Int32(LAG):
+                    q = bid + (t - fx.Int32(LAG)) * fx.Int32(NWG)
+                    if q < fx.Int32(MR):
+                        for j in range_constexpr(WORLD_):
+                            o = (RANK + j) % WORLD_
+                            if const_expr(o != RANK):
+                                if tid == fx.Int32(0):
+                                    C.spin_until_ge_i32_system(faddr(rowf(o, q)), flag, acquire=True)
+                                rocdl.s_barrier()
+                            row_body(fx.Int32(o * MR) + q, t * fx.Int32(WORLD_) + fx.Int32(j), None)
+                t = t + fx.Int32(1)
+            if tid == fx.Int32(0):
+                C.store_i32_global_system_monotonic(cnt_addr, flag2)
+        else:
+            if const_expr(PRE_BANK):
+                # turn 0 peeled: it consumes the loads issued before the waits
+                if bid < fx.Int32(M):
+                    row_body(bid, fx.Int32(0), pre)
+            turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
+            while turn < fx.Int32(TURNS):
+                row = bid + turn * fx.Int32(NWG)
+                if row < fx.Int32(M):
+                    row_body(row, turn, None)
+                turn = turn + fx.Int32(1)
 
     @flyc.jit
     def launch(in_tab, tmp_tab, flag_tab, prefix_ptr, bank_ptr, cw_ptr, ow_ptr, out_ptr, pout_ptr,
