@@ -657,6 +657,7 @@ AOT_MODULES = (
     "aiter.aot.flydsl.qkv_front",
     "aiter.aot.flydsl.pa_decode_plan",
     "aiter.aot.flydsl.unified_attention",
+    "aiter.aot.flydsl.moe_router_topk",
 )
 
 
