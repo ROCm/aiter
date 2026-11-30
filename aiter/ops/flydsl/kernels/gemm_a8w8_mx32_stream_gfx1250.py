@@ -115,6 +115,7 @@ def launch_gemm_a8w8_mx32_stream(
     cluster_reduce: Constexpr[bool],
     out_is_f16: Constexpr[int],
     k_interleave: Constexpr[bool] = False,
+    b_nt: Constexpr[bool] = False,
 ):
     waves = wn * wk
     if tile_m % 16 or not 16 <= tile_m <= 256:
@@ -164,7 +165,8 @@ def launch_gemm_a8w8_mx32_stream(
     kernel_name = format_kernel_name(
         f"gemm_a8w8_mx32_stream_t{tile_m}x{tile_n}_wn{wn}_wk{wk}_sk{split_k}"
         f"{'c' if cluster_reduce else ''}_d{depth}{'_al' if a_lds else ''}"
-        f"{'_aw' if wave_stage else ''}{'_ki' if k_interleave else ''}_k{K}"
+        f"{'_aw' if wave_stage else ''}{'_ki' if k_interleave else ''}"
+        f"{'_bnt' if b_nt else ''}_k{K}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -246,7 +248,13 @@ def launch_gemm_a8w8_mx32_stream(
             ks = ks_wg + wave_step(i)
             bfr = [
                 [
-                    buf_copy_load(b_buf, b_base[j] + ks * 128 + jj * 32, fx.Int32, 4)
+                    buf_copy_load(
+                        b_buf,
+                        b_base[j] + ks * 128 + jj * 32,
+                        fx.Int32,
+                        4,
+                        cache_modifier=1 if b_nt else 0,
+                    )
                     for jj in range_constexpr(4)
                 ]
                 for j in range_constexpr(n_blocks)
