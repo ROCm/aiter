@@ -185,16 +185,14 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     }
 }
 
-// Enabled where it was tuned and validated (gfx950), per device: one process may drive GPUs of different archs.
-inline bool arch_enabled(int device)
+// Enabled where it was tuned and validated (gfx950). Cached per device, read from hipGetDevice under the caller's
+// device guard: one process may drive GPUs of different archs.
+inline bool arch_enabled()
 {
     static SynchronizedCache<int, bool> cache;
-    return cache.get_or_create(device, [device]() {
-        hipDeviceProp_t prop;
-        HIP_CALL(hipGetDeviceProperties(&prop, device));
-        const std::string arch = prop.gcnArchName;
-        return arch.substr(0, arch.find(':')) == "gfx950";
-    });
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
 }
 
 // bf16 rows of n elements, 16-byte aligned, every buffer offset below 2 GiB
@@ -1065,7 +1063,7 @@ __global__ void add_rmsnorm_quant_kernel(
                                  (int64_t)m * n * 2 < (int64_t)cu_num * row_rmsnorm::kL2BytesPerCU) &&
                                 row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
                                                       weight.data_ptr(), out.data_ptr()) &&
-                                row_rmsnorm::arch_enabled(input.device_id);
+                                row_rmsnorm::arch_enabled();
 
         // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
         if(row_kernel)
