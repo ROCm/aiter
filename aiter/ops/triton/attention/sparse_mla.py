@@ -3,7 +3,6 @@
 
 import functools
 import math
-import re
 
 import torch
 import triton
@@ -727,30 +726,9 @@ _H64_ROW = 576
 _H64_TOPK = 2048
 
 
-@functools.lru_cache(maxsize=1)
-def _gluon_supported() -> tuple[bool, str]:
-    """Cached probe: can this Triton compile the 64-head fp8 decode kernels?
-
-    They use the Gluon dialect of Triton 3.8. Some ROCm 3.7 builds have an older
-    Gluon that imports but does not compile them, so the gate is a version
-    check, as in ``fused_gdn_prefill_qkvz._gluon_supported``.
-    """
-    version = triton.__version__
-    matched = re.match(r"(\d+)\.(\d+)", version or "")
-    if matched is None or (int(matched.group(1)), int(matched.group(2))) < (3, 8):
-        return False, f"Triton >= 3.8 required for this Gluon dialect, got {version}"
-    return True, ""
-
-
-def _h64_decode_config(q, cache, block_size, kv_indices) -> dict | None:
-    """The "_sparse_mla_fp8_h64" config for this call, or None if the 64-head
-    fp8 decode kernels do not take it. Host metadata only: safe under graph
-    capture.
-
-    The kernels read q as a contiguous [C, 64, 576] tensor, the cache as flat
-    576 B rows, and C * 2048 indices as one 2048-wide window per row from
-    kv_indptr[row]. Only the row counts in the config run. Any cache size is
-    taken: see _h64_cache_forms for how the kernels address it.
+def _h64_decode_config(q, cache, block_size, kv_indices, out) -> dict | None:
+    """The "_sparse_mla_fp8_h64" config for this call, or None when the 64-head
+    kernels do not take it. It reads host metadata only, so it is safe under graph capture.
     """
     C, H, row = q.shape
     if H != _H64_HEADS or row != _H64_ROW or not q.is_contiguous():
@@ -761,23 +739,18 @@ def _h64_decode_config(q, cache, block_size, kv_indices) -> dict | None:
         return None
     if cache.numel() == 0:
         return None
+    # the kernels store through 32-bit offsets
+    if out is not None and max_addressable_bytes(out) >= 2**31 - 1:
+        return None
     cfg = _h64_rows().get(f"M_{C}")
-    if cfg is None or not _gluon_supported()[0]:
+    if cfg is None or not arch_info.gluon_dialect_supported()[0]:
         return None
     return cfg
 
 
 def _h64_cache_forms(kv) -> tuple[bool, bool]:
-    """(buffer_cache, narrow_ok) for the cache the 64-head kernels address.
-
-    buffer_cache: the whole cache lies within buffer_load's signed 32-bit
-    offset range, so the kernels gather with buffer loads. Otherwise they
-    gather with 64-bit global offsets.
-    narrow_ok: in the global arm, the "small" kernel's NARROW_FORM 1 and 2
-    (rows 2 and 8) form slot * 576 in uint32, which needs the cache to span
-    under 2**32 B. Past that the host selects the clamped int64 form
-    (NARROW_FORM 0), as the pack these kernels come from does.
-    """
+    """(buffer_cache, narrow_ok): the cache fits buffer_load's signed 32-bit
+    offsets, and it fits the uint32 slot offsets of NARROW_FORM 1 and 2."""
     span = max_addressable_bytes(kv)
     return span < 2**31 - 1, span < 2**32
 
@@ -1159,7 +1132,7 @@ def sparse_mla_fwd(
         and kv_splits is None
         and not (skip_reduce or return_lse or has_sink or has_extra or epilogue)
     ):
-        cfg = _h64_decode_config(q, cache, block_size, kv_indices)
+        cfg = _h64_decode_config(q, cache, block_size, kv_indices, out)
         if cfg is not None:
             out = _sparse_mla_fwd_gfx950_fp8_h64(
                 q,

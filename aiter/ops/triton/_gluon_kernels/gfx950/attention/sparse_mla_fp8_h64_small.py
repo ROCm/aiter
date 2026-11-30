@@ -2,41 +2,14 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Gluon (gfx950) sparse MLA decode for 64 heads, fp8 q and an fp8_scalar cache,
-1 to 8 query rows. sparse_mla_fwd (attention/sparse_mla.py) launches it.
-
-One partials kernel per (row, head group, key split) and one merge kernel per
-(row, head group, value block). The partials kernel gathers the selected rows
-into LDS with async copies, runs the QK and rope dots on the fp8 matrix core,
-and feeds the PV dot a bf16 high/low split of the probabilities. Per-row tile
-and form knobs come from the "_sparse_mla_fp8_h64" config.
-
-Each row reads at most 2048 indices from kv_indices[kv_indptr[row]:], and a
--1 index or an index past the row's count is masked out. The cache rows are
-576 B ([P, 576] fp8). The scales fold in as sm_scale * q_scale * kv_scale on
-the scores and kv_scale on the output.
-"""
+1 to 8 query rows. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language import _core as _gl_core
 from triton.language.core import range as loop_range
 
+from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import relayout
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-
-# Triton 3.8 spells shared_memory_descriptor.reinterpret as _reinterpret.
-_HAS_REINTERPRET = gl.constexpr(
-    hasattr(_gl_core.shared_memory_descriptor, "reinterpret")
-)
-
-
-@gluon.jit
-def _reinterpret(
-    descriptor, dtype: gl.constexpr, shape: gl.constexpr, layout: gl.constexpr
-):
-    if _HAS_REINTERPRET:
-        return descriptor.reinterpret(dtype, shape, layout)
-    else:
-        return descriptor._reinterpret(dtype, shape, layout)
 
 
 @gluon.jit
@@ -478,11 +451,11 @@ def _attention_body(
             value_linear = _stage_wide_cache_async(
                 KV, row_slots, count, split, KEY_BLOCK, PV_BLOCK, NARROW_FORM
             )
-        value_shared = _reinterpret(
+        value_shared = relayout(
             value_linear,
+            gl.SwizzledSharedLayout(16, 1, PV_BLOCK // 16, [1, 0]),
             KV.dtype.element_ty,
             (512 // PV_BLOCK, KEY_BLOCK, PV_BLOCK),
-            gl.SwizzledSharedLayout(16, 1, PV_BLOCK // 16, [1, 0]),
         )
         cache_shared = value_linear.permute((1, 0, 2)).reshape((KEY_BLOCK, 512))
         if BUFFER_CACHE:
@@ -1142,11 +1115,11 @@ def _stage_cache_async(
             flat, raw_cache + offset, mask=slot >= 0, other=0
         )
     gl.amd.cdna4.async_copy.commit_group()
-    return _reinterpret(
+    return relayout(
         flat,
+        _value_shared_layout(KEY_BLOCK, PV_BLOCK),
         KV.dtype.element_ty,
         (512 // PV_BLOCK, KEY_BLOCK, PV_BLOCK),
-        _value_shared_layout(KEY_BLOCK, PV_BLOCK),
     )
 
 
@@ -1181,11 +1154,11 @@ def _stage_wide_cache_async(
         flat, KV.to(gl.pointer_type(gl.uint8)) + offset, mask=slot >= 0, other=0
     )
     gl.amd.cdna4.async_copy.commit_group()
-    return _reinterpret(
+    return relayout(
         flat,
+        _value_shared_layout(KEY_BLOCK, PV_BLOCK),
         KV.dtype.element_ty,
         (512 // PV_BLOCK, KEY_BLOCK, PV_BLOCK),
-        _value_shared_layout(KEY_BLOCK, PV_BLOCK),
     )
 
 
@@ -1239,11 +1212,11 @@ def _stage_query(
                 gl.SwizzledSharedLayout(16, 1, 8, [2, 1, 0]),
                 tiled,
             )
-            query_shared = _reinterpret(
+            query_shared = relayout(
                 query_tiles,
+                gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
                 latent.dtype,
                 (4, HEAD_BLOCK, 128),
-                gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
             )
         else:
             query_layout: gl.constexpr = gl.SwizzledSharedLayout(
@@ -1275,11 +1248,11 @@ def _stage_query(
             rope,
         )
         return (
-            _reinterpret(
+            relayout(
                 query_tiles,
+                gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
                 latent.dtype,
                 (4, HEAD_BLOCK, 128),
-                gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
             ),
             tiled_rope,
         )

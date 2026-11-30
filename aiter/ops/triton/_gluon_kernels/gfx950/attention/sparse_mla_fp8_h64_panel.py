@@ -2,15 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Gluon (gfx950) sparse MLA decode for 64 heads, fp8 q and an fp8_scalar cache,
-16 or 32 query rows. sparse_mla_fwd (attention/sparse_mla.py) launches it.
-
-The split kernel follows sparse_mla_fp8_h64_split, with two other PV forms: a
-128-key wide PV (16 rows) and two 256-column cache panels whose second tile is
-gathered during the first tile's PV (32 rows). Per-row knobs come from the
-"_sparse_mla_fp8_h64" config.
-
-Index, scale and output contracts are those of sparse_mla_fp8_h64_small.
-"""
+16 or 32 query rows. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -18,6 +10,7 @@ from triton.experimental.gluon import language as gl
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_split import (
     _key_reduce,
     _softmax_exp,
+    _wide_query_scores,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -155,50 +148,6 @@ def _narrow_query_scores(query_first, query_rope, cache_shared, key_rope):
     query = query_first.load(lhs)
     scores = _fp8_qk(query, key, scores)
     return _fp8_qk(query_rope, key_rope, scores)
-
-
-@gluon.jit
-def _wide_query_scores(
-    Query,
-    cache_shared,
-    key_rope,
-    row,
-    HEADS: gl.constexpr,
-    WIDTH: gl.constexpr,
-    VALUE: gl.constexpr,
-    load_layout: gl.constexpr,
-    rope_load_layout: gl.constexpr,
-    score_matrix: gl.constexpr,
-    score_lhs: gl.constexpr,
-    score_rhs: gl.constexpr,
-):
-    heads = gl.arange(0, 64, gl.SliceLayout(1, load_layout))
-    channels = gl.arange(0, 256, gl.SliceLayout(0, load_layout))
-    query_shared = _fp8_tile_storage(64, 256)
-    rope_heads = gl.arange(0, 64, gl.SliceLayout(1, rope_load_layout))
-    rope_channels = gl.arange(0, 64, gl.SliceLayout(0, rope_load_layout))
-    query_rope = gl.amd.cdna4.buffer_load(
-        Query,
-        (row * HEADS + rope_heads[:, None]) * WIDTH + VALUE + rope_channels[None, :],
-        rope_channels[None, :] < WIDTH - VALUE,
-        0.0,
-    )
-    rope_shared = _fp8_tile_storage(64, 64)
-    rope_shared.store(query_rope.to(gl.float8e4nv))
-    scores = gl.zeros((64, 256), gl.float32, score_matrix)
-    for slab in gl.static_range(2):
-        query = gl.amd.cdna4.buffer_load(
-            Query,
-            (row * HEADS + heads[:, None]) * WIDTH + slab * 256 + channels[None, :],
-        )
-        query_shared.store(query.to(gl.float8e4nv))
-        operand = query_shared.load(score_lhs)
-        keys = (
-            cache_shared.slice(slab * 256, 256, dim=1).permute((1, 0)).load(score_rhs)
-        )
-        scores = _fp8_qk(operand, keys, scores)
-    rope_operand = rope_shared.load(score_lhs)
-    return _fp8_qk(rope_operand, key_rope, scores)
 
 
 @gluon.jit

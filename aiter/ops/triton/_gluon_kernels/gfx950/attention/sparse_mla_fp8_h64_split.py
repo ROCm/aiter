@@ -2,16 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Gluon (gfx950) sparse MLA decode for 64 heads, fp8 q and an fp8_scalar cache,
-12 or 24 query rows. sparse_mla_fwd (attention/sparse_mla.py) launches it.
-
-One split kernel per (row, head tile, key split): it gathers 256 selected rows
-per tile into LDS, runs the QK and rope dots on the fp8 matrix core and the PV
-dot in fp16 or bf16, and stores FP32 partial numerators and (max, sum) records.
-One merge kernel per (row, head block, value block) combines the splits.
-Per-row knobs come from the "_sparse_mla_fp8_h64" config.
-
-Index, scale and output contracts are those of sparse_mla_fp8_h64_small.
-"""
+12 or 24 query rows. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
 
 import triton
 from triton.experimental import gluon
