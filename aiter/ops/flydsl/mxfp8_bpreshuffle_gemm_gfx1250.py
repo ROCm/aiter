@@ -213,10 +213,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         and batch == 1
         and (
             xcd_swizzle == 1
-            or (
-                xcd_swizzle >= int(cluster_m)
-                and xcd_swizzle % int(cluster_m) == 0
-            )
+            or (xcd_swizzle >= int(cluster_m) and xcd_swizzle % int(cluster_m) == 0)
         )
     ):
         raise RuntimeError(
