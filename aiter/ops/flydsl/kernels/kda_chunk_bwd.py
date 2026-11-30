@@ -1886,6 +1886,8 @@ def compile_wy_dqkg_mfma(
             if rv:
                 _stv(_view3(dq, hk, BT, H * K, K, fx.Float32), r, c0, b_dq, fx.Float32)
             qdq = [_sel(rv, q_row[e], _zero()) * b_dq[e] for e in range(CPT)]
+            # Next item's staging loads, in flight from here through dAkk.
+            pf_next = fetch(wi + NP)
             # kg, dw (row-major) and dw^T replace dh and dv^T.
             gpu.barrier()
             for e in range_constexpr(CPT):
@@ -1940,8 +1942,6 @@ def compile_wy_dqkg_mfma(
             if rv & (seg == 0):
                 stg(_flat(db, tok * H + fx.Int64(h)), r * H, db_r, fx.Float32)
 
-            # Next item's staging loads, in flight during the dAkk phase.
-            pf_next = fetch(wi + NP)
             # dAkk = -mask(A^T (mask(dA * beta) A^T)), strictly lower.
             b_da = to_regs(acc_da)
             s_m = _lds(lds.do.peek(), BT * LDT)  # M[r][j], bf16
