@@ -1071,6 +1071,20 @@ def build_space(name, M):
             k.pop("ovl")
             return k12._is_valid(k)
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok13)
+    if name == "k14":
+        # round 15 (iter_005): k13 + gpf (readers' loads before the chunk wait) + pm (M-independent counters)
+        k13 = build_space("k13", M)
+        params = tuple(k13.params) + (Param.boolean("gpf"), Param.boolean("pm"))
+
+        def ok14(c):
+            if c["gpf"] and not (int(c["gs"]) and c["bpre"]):
+                return False
+            if c["pm"] and not (int(c["own"]) and (int(c["gs"]) or int(c["rsd"])) and c["bpre"]):
+                return False
+            k = dict(c)
+            k.pop("gpf"); k.pop("pm")
+            return k13._is_valid(k)
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok14)
     raise ValueError(name)
 
 
