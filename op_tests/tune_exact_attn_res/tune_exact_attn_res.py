@@ -1008,7 +1008,7 @@ def build_space(name, M):
         k10 = build_space("k10", M)
         params = (
             Param.ordinal("nwg", (128, 160, 192, 224, 256, 320)),
-            Param.ordinal("nwaves", (4, 8)),
+            Param.ordinal("nwaves", (2, 4, 8)),  # 2: the M=1024 default is 256x2
             Param.ordinal("pf", (0, 1, 2)),
             Param.categorical("row_map", (0, 2)),
             Param.ordinal("rs_wgs", (0, 32, 40, 48, 56, 64)),
