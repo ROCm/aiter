@@ -191,6 +191,19 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     )
 
 
+def _quantizer_x_scale_as_kmajor(x_scale: Tensor, m: int, k: int) -> Tensor:
+    """Relabel the quantizer's x_scale as the [K/128, M] view the FlyDSL launcher takes.
+
+    per_group_quant_hip(transpose_scale=True) returns a contiguous (M, K/128)
+    tensor whose bytes are K-block-major (``scale_idx = kgroup*M + row``,
+    csrc/kernels/quant_kernels.cu:551); the CK/ASM/Triton preshuffle paths
+    assume the same convention. Any other layout passes through unchanged.
+    """
+    if tuple(x_scale.shape) == (m, k // 128) and x_scale.is_contiguous():
+        return x_scale.view(k // 128, m)
+    return x_scale
+
+
 def gemm_a8w8_bpreshuffle_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -2066,12 +2079,12 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
                     f"gemm_a8w8_blockscale_bpreshuffle: per-token kernel "
                     f"{kernelName!r} in a blockscale config"
                 )
-            # x_scale must be [K/128, M] (transposed), as per_group_quant_hip(
-            # transpose_scale=True) emits; w_scale is [N/128, K/128].
+            # w_scale is [N/128, K/128]; x_scale's quantizer convention is
+            # translated to a correctly labelled K-block-major view.
             return flydsl_preshuffle_gemm_a8(
                 XQ.contiguous(),
                 WQ.contiguous(),
-                x_scale,
+                _quantizer_x_scale_as_kmajor(x_scale, m, k),
                 w_scale,
                 Y,
                 tm,

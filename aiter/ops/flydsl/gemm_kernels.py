@@ -626,11 +626,10 @@ def flydsl_preshuffle_gemm_a8(
         ):
             valid_layout = tuple(scale.shape) == shape and scale.is_contiguous()
             if name == "x_scale" and tuple(scale.shape) == (m, k // 128):
-                # A contiguous (M, K/128) means K-block-major bytes (the
-                # per_group_quant_hip(transpose_scale=True) convention shared with
-                # the CK/ASM/Triton preshuffle paths); a genuinely row-major tensor
-                # is a caller error that metadata cannot detect.
-                valid_layout = scale.is_contiguous() or all(
+                # Correctly labelled K-block-major layouts only; the quantizer's
+                # mislabelled contiguous (M, K/128) is translated at the dispatch
+                # boundary by gemm_op_a8w8._quantizer_x_scale_as_kmajor.
+                valid_layout = all(
                     extent == 1 or stride == expected
                     for extent, stride, expected in zip(
                         scale.shape, scale.stride(), (1, m)

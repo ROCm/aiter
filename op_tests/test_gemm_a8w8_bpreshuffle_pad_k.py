@@ -598,6 +598,8 @@ def _blockscale_reject_args(case):
         xs_dtype = torch.bfloat16
     elif case == "scale_shape":
         xs_shape = (k // 128, m + 1)
+    elif case == "scale_row_major":
+        pass
     elif case == "scale_layout":
         xs_shape, xs_t = (m, k // 128), False
     elif case == "scale_4gib":
@@ -627,6 +629,7 @@ def _blockscale_reject_args(case):
         ("scale_dtype", "x_scale must be FP32"),
         ("scale_shape", "x_scale must be FP32"),
         ("scale_layout", "x_scale must be FP32"),
+        ("scale_row_major", "x_scale must be FP32"),
         ("scale_4gib", "w_scale buffer must be smaller than 4 GiB"),
     ],
 )
@@ -634,6 +637,9 @@ def test_blockscale_host_validation_rejections(case, match):
     from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
 
     xq, wq, xs, ws, out, tk = _blockscale_reject_args(case)
+    if case == "scale_row_major":
+        # Genuinely row-major contiguous [M, K/128], M > 1 and K/128 > 1.
+        xs = torch.empty((xq.shape[0], xq.shape[1] // 128), device="meta")
     if case == "scale_layout":
         # [M, K/128] view that is neither contiguous nor strided (1, M).
         kb = xq.shape[1] // 128
@@ -642,6 +648,23 @@ def test_blockscale_host_validation_rejections(case, match):
         flydsl_preshuffle_gemm_a8(
             xq, wq, xs, ws, out, 32, 64, tk, scale_mode="blockscale"
         )
+
+
+def test_quantizer_x_scale_as_kmajor_adapter():
+    m, k = 4, 2176
+    kb = k // 128
+    quant = torch.arange(m * kb, dtype=torch.float32, device="meta").new_empty((m, kb))
+    got = gemm_mod._quantizer_x_scale_as_kmajor(quant, m, k)
+    assert tuple(got.shape) == (kb, m) and got.is_contiguous()
+    # Real tensors: same storage, K-block-major indexing kgroup*M + row.
+    real = torch.arange(m * kb, dtype=torch.float32, device="cpu").reshape(m, kb)
+    got = gemm_mod._quantizer_x_scale_as_kmajor(real, m, k)
+    assert got.data_ptr() == real.data_ptr()
+    assert got[3, 2] == real.flatten()[3 * m + 2]
+    kmajor = real.flatten().view(kb, m)
+    assert gemm_mod._quantizer_x_scale_as_kmajor(kmajor, m, k) is kmajor
+    strided = kmajor.t()
+    assert gemm_mod._quantizer_x_scale_as_kmajor(strided, m, k) is strided
 
 
 def test_preshuffle_launch_shape_checks():
