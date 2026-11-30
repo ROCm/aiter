@@ -182,5 +182,30 @@ class TestA8W4Gfx942LdsLimit(unittest.TestCase):
         self.assertTrue(any(n.endswith("_qi") for n in names))
 
 
+class TestA8W4Gfx942MoeSortTileK(unittest.TestCase):
+    """The moe_sort x-scale read assumes all blocks of a tile share y // 8, which
+    holds for TILE_K 128 and 256 only; other TILE_K must be refused, not mis-read."""
+
+    def test_moe_sort_refuses_tile_k_384_and_512(self):
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+            compile_gemm1_a8w4_gfx942,
+        )
+
+        for tk in (384, 512):
+            with self.subTest(TILE_K=tk), self.assertRaisesRegex(
+                ValueError, "128 or 256"
+            ):
+                compile_gemm1_a8w4_gfx942(
+                    16,
+                    D_HIDDEN=3072,
+                    D_INTER=512,
+                    NE=8,
+                    TILE_N=64,
+                    TILE_K=tk,
+                    x_layout="moe_sort",
+                    rocm_arch="gfx942",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

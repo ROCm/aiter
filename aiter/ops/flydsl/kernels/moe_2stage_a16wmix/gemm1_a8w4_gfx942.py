@@ -777,6 +777,13 @@ def compile_gemm1_a8w4_gfx942(
     assert (BM * TILE_K) % 1024 == 0, "BM*TILE_K must be a multiple of 1024"
     assert act in ("silu", "swiglu", "situv2"), f"bad act {act!r}"
     assert x_layout in ("moe_sort", "bf16"), f"bad x_layout {x_layout!r}"
+    if x_layout == "moe_sort" and TILE_K not in (128, 256):
+        # Not an assert: load_x_scale_moe_sort builds one base from y0 // 8 for the
+        # whole tile, so a tile spanning two 8-block groups (384, 512) would read
+        # the wrong E8M0 bytes silently.
+        raise ValueError(
+            f"a8w4 stage1 with x_layout='moe_sort' takes TILE_K 128 or 256, got {TILE_K}"
+        )
     NUM_N_BLOCKS = _INTER // TILE_N
     lds_bytes = a8w4_gfx942_stage1_lds_bytes(BM, TILE_N, TILE_K, k_wave, _K, x_layout)
     if lds_bytes > GFX942_LDS_BYTES:
