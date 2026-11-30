@@ -74,6 +74,7 @@ def _job_key(job: dict) -> tuple:
             job.get("g2_bf16_lds"),
             bool(job.get("use_valid_token_count", False) and job["epilog"] == "atomic"),
             bool(job.get("g2_scatter_lds_pairs", False)),
+            bool(job.get("g2_es", False)),
         )
     if job["stage"] == 1:
         return (
@@ -321,6 +322,7 @@ def parse_csv(
                                 "g2_scatter_lds_pairs": v2_g2["scatter_lds_pairs"]
                                 and effective_out_dtype == "bf16"
                                 and not enable_bias,
+                                "g2_es": v2_g2["es"] and not enable_bias,
                             }
                         )
             elif _is_mxfp4_kname(kn2):
@@ -465,6 +467,10 @@ def _compile_v2_stage2(job):
     from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     d = _dummy()
+    sorted_expert_ids = d
+    if job.get("g2_es"):
+        sorted_expert_ids = _dummy()
+        sorted_expert_ids.aiter_expert_info = _dummy()
     bias = _dummy(max(256, job["NE"] * job["N_OUT"] * 4))
     max_sorted = job["BM"]
     if job["persist"]:
@@ -521,7 +527,7 @@ def _compile_v2_stage2(job):
         inter_sorted_shuffled_scale=d,
         w2_u8=d,
         w2_scale_u8=d,
-        sorted_expert_ids=d,
+        sorted_expert_ids=sorted_expert_ids,
         cumsum_tensor=d,
         sorted_token_ids=d,
         sorted_weights=d,
@@ -548,6 +554,7 @@ def _compile_v2_stage2(job):
         g2_spart=job.get("g2_spart"),
         g2_bf16_lds=job.get("g2_bf16_lds"),
         g2_scatter_lds_pairs=job.get("g2_scatter_lds_pairs", False),
+        g2_es=job.get("g2_es", False),
         bias=bias if job.get("enable_bias", False) else None,
         use_valid_token_count=bool(
             job.get("use_valid_token_count", False) and job["epilog"] == "atomic"

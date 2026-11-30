@@ -491,6 +491,16 @@ def get_flydsl_stage2_v2_kernels(
                                 "v2": True,
                             }
                             if (
+                                (a_dtype, b_dtype, tm, tn, tk)
+                                == ("fp4", "fp4", 32, 256, 128)
+                                and inter_dim == 512
+                                and epilog == "reduce"
+                                and persist
+                                and use_nt
+                                and block_m >= 64
+                            ):
+                                kernels[name + "_es"] = {**kernels[name], "es": True}
+                            if (
                                 epilog == "scatter"
                                 and a_dtype == "fp4"
                                 and out_dtype == "bf16"

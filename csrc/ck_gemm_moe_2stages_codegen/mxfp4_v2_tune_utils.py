@@ -395,8 +395,12 @@ def gen(
     }
 
 
-def build_v2_inputs(d, token, model_dim, inter_dim, E, topk, BM_S1):
-    """Build v2 gemm1 inputs for the chosen stage1 tile BM_S1 (SBM==BM_S1)."""
+def build_v2_inputs(d, token, model_dim, inter_dim, E, topk, BM_S1, es=False):
+    """Build v2 gemm1 inputs for the chosen stage1 tile BM_S1 (SBM==BM_S1).
+
+    ``es`` sorts as the runtime does for a persist-es GEMM2, which also writes the
+    expert table (``sorted_expert_ids.aiter_expert_info``).
+    """
     device = "cuda"
     H, INTER, NE, TOPK = model_dim, inter_dim, E, topk
     SBM = BM_S1
@@ -407,12 +411,31 @@ def build_v2_inputs(d, token, model_dim, inter_dim, E, topk, BM_S1):
     topk_w_f32 = d["topk_weights"].to(torch.float32)
     max_padded = token * TOPK + NE * SBM - TOPK
     max_sorted = ((max_padded + SBM - 1) // SBM) * SBM
-    sti = torch.empty(max_sorted, dtype=torch.int32, device=device)
-    swt = torch.empty(max_sorted, dtype=torch.float32, device=device)
-    sei = torch.empty(max_sorted // SBM, dtype=torch.int32, device=device)
-    nv = torch.empty(2, dtype=torch.int32, device=device)
-    moe_buf = torch.empty((token, H), dtype=torch.bfloat16, device=device)
-    moe_sorting_flydsl(topk_ids_i32, topk_w_f32, sti, swt, sei, nv, moe_buf, NE, SBM)
+    if es:
+        sti, swt, sei, nv, _ = moe_sorting(
+            topk_ids_i32,
+            topk_w_f32,
+            NE,
+            H,
+            torch.bfloat16,
+            SBM,
+            accumulate=False,
+            output_expert_info=True,
+        )
+        if getattr(sei, "aiter_expert_info", None) is None:
+            raise RuntimeError(
+                f"the sort writes no expert table for token={token}, E={NE}, "
+                f"block_m={SBM}: persist-es cannot run"
+            )
+    else:
+        sti = torch.empty(max_sorted, dtype=torch.int32, device=device)
+        swt = torch.empty(max_sorted, dtype=torch.float32, device=device)
+        sei = torch.empty(max_sorted // SBM, dtype=torch.int32, device=device)
+        nv = torch.empty(2, dtype=torch.int32, device=device)
+        moe_buf = torch.empty((token, H), dtype=torch.bfloat16, device=device)
+        moe_sorting_flydsl(
+            topk_ids_i32, topk_w_f32, sti, swt, sei, nv, moe_buf, NE, SBM
+        )
     torch.cuda.synchronize()
     cumsum = nv
     n = int(cumsum[0].item())

@@ -58,7 +58,7 @@ _FLYDSL_V2_GEMM2_RE = re.compile(
     r"^flydsl_moe2_layout_a(?P<a>\w+?)_w(?P<b>\w+?)_(?P<out>\w+?)_"
     r"t(?P<tm>\d+)x(?P<tn>\d+)x(?P<tk>\d+)_(?P<epilog>atomic|reduce|scatter)"
     r"(?P<persist>_persist)?(?P<nt>_nt)?(?:_sbm(?P<sbm>\d+))?"
-    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?(?P<ldspa>_ldspa)?$"
+    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?(?P<ldspa>_ldspa)?(?P<es>_es)?$"
 )
 
 
@@ -183,6 +183,17 @@ def _parse_flydsl_v2_gemm2_kernel_cached(name):
         raise ValueError(
             f"{name}: _ldspa needs an fp4 activation, a bf16 output and the scatter epilogue"
         )
+    if m.group("es") and (
+        (m.group("a"), m.group("b"), m.group("epilog")) != ("fp4", "fp4", "reduce")
+        or (m.group("tm"), m.group("tn"), m.group("tk")) != ("32", "256", "128")
+        or not (m.group("persist") and m.group("nt"))
+        or int(m.group("sbm") or 0) < 64
+        or int(m.group("sbm") or 0) % 32
+    ):
+        raise ValueError(
+            f"{name}: _es needs fp4 activation and weight, t32x256x128, the reduce "
+            "epilogue, _persist_nt and an sbm that is a multiple of 32 from 64"
+        )
     return {
         "a_dtype": m.group("a"),
         "b_dtype": m.group("b"),
@@ -198,6 +209,7 @@ def _parse_flydsl_v2_gemm2_kernel_cached(name):
         "spart": int(m.group("sp")) if m.group("sp") else None,
         # _ldspa: the scatter epilogue writes C through LDS with 16-byte nt stores.
         "scatter_lds_pairs": bool(m.group("ldspa")),
+        "es": bool(m.group("es")),
     }
 
 

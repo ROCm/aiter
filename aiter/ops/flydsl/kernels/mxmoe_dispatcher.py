@@ -322,11 +322,11 @@ def compile_gemm2_a4w4_port(
             and not is_f8
             and b_dtype == "fp4"
             and cu_num > 0
-            and BK == 128
-            and INTER_MAX == 512
+            and (BM, BN, BK, INTER_MAX) == (32, 256, 128, 512)
         ):
             raise AssertionError(
-                "g2_es needs a4w4 epilog='reduce', cu_num>0, BK=128 and INTER_MAX=512"
+                "g2_es needs a4w4 epilog='reduce', cu_num>0, BM=32, BN=256, BK=128 "
+                "and INTER_MAX=512"
             )
         persist_tag = f"_pes_cu{cu_num}_ne{g2_es}"
     elif persist_flat:
@@ -983,6 +983,7 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    g2_es=False,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
 
@@ -1049,9 +1050,8 @@ def mxfp4_moe_gemm2(
             "doweight_stage1=True is not supported"
         )
     expert_info = getattr(sorted_expert_ids, "aiter_expert_info", None)
-    g2_es = None
     if (
-        os.environ.get("AITER_MXFP4_G2_ES", "0") == "1"
+        g2_es
         and expert_info is not None
         and epilog == "reduce"
         and a_dtype == b_dtype == "fp4"
@@ -1062,9 +1062,10 @@ def mxfp4_moe_gemm2(
         and SBM >= 64
     ):
         g2_es, persist, out_scale = NE, True, expert_info
-        BM, BN, BK, use_nt = 32, 256, 128, True
         if cu_num <= 0:
             cu_num = get_cu_num()
+    else:
+        g2_es = None
     if epilog == "scatter":
         HIDDEN_MAX = D_HIDDEN
     if bias is not None:
