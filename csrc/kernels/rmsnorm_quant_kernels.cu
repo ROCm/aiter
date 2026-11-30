@@ -91,8 +91,9 @@ __device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, co
 // threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
 // its end load zeros and store nothing (buffer range check), as in add_rmsnorm_quant_kernel. The sum is reduced over
 // each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the wave's last lane,
-// summed by every thread), so any number of waves per workgroup and either wave size works.
-template <int CPT, int NT, int WS = WARP_SIZE>
+// summed by every thread), so any number of waves per workgroup and either wave size works. The wave size is the
+// device pass's own (not a template argument: the host pass would name another instance on 32-lane targets).
+template <int CPT, int NT>
 __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
                                                          const void* __restrict__ x,
                                                          const void* __restrict__ w,
@@ -102,6 +103,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
                                                          uint32_t x_row_bytes,
                                                          uint32_t out_row_bytes)
 {
+    constexpr int WS = WARP_SIZE;
     constexpr int NW = NT / WS;
     static_assert(NT % WS == 0, "NT must be whole waves");
     __shared__ float red[NW];
@@ -228,8 +230,8 @@ void launch_waves(int waves, void* out, const void* x, const void* w, float eps,
 // Rows of at most kWave chunks, one row per hardware wave: a workgroup of RPW * kWave threads holds RPW rows on
 // 64-lane waves (one chunk per lane) and 2 * RPW rows on 32-lane waves (two chunks per lane); the launch sizes the
 // grid from the device's wave size to match. A row never spans waves, so its sum needs only the wave reduction: no
-// LDS and no barrier, and lanes of rows past m exit at once.
-template <int RPW, int WS = WARP_SIZE>
+// LDS and no barrier, and lanes of rows past m exit at once. The wave size is the device pass's own, as above.
+template <int RPW>
 __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __restrict__ out,
                                                                        const void* __restrict__ x,
                                                                        const void* __restrict__ w,
@@ -240,6 +242,7 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
                                                                        uint32_t out_row_bytes,
                                                                        int m)
 {
+    constexpr int WS  = WARP_SIZE;
     constexpr int CPL = kWave / WS;
     static_assert(kWave % WS == 0, "a row is whole waves of kWave threads");
     const int row = blockIdx.x * (RPW * CPL) + threadIdx.x / WS;

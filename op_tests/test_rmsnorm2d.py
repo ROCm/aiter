@@ -50,10 +50,10 @@ def row_kernel_config(dtype, m, n):
 
 
 def is_kernel(key, kernel, args):
-    """Whether a profiler kernel name is aiter::row_rmsnorm::<kernel><args..., wave size>, demangled or mangled (the
-    profiler reports either, depending on the stack)."""
-    demangled = f"row_rmsnorm::{kernel}<{', '.join(map(str, args))}, "
-    mangled = f"11row_rmsnorm{len(kernel)}{kernel}I{''.join(f'Li{a}E' for a in args)}Li"
+    """Whether a profiler kernel name is aiter::row_rmsnorm::<kernel><args...>, demangled or mangled (the profiler
+    reports either, depending on the stack)."""
+    demangled = f"row_rmsnorm::{kernel}<{', '.join(map(str, args))}>"
+    mangled = f"11row_rmsnorm{len(kernel)}{kernel}I{''.join(f'Li{a}E' for a in args)}E"
     return demangled in key or mangled in key
 
 
