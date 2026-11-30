@@ -1077,7 +1077,14 @@ _MX32_STREAM_KERNEL_NAME_RE = re.compile(
     r"_wn(?P<wn>\d+)_wk(?P<wk>\d+)_sk(?P<split_k>\d+)(?P<cluster>c)?"
     r"_d(?P<depth>\d+)(?P<a_lds>_al)?(?P<a_wave>_aw)?(?P<k_interleave>_ki)?$"
 )
-_launch_stream = None
+
+
+@aot_factory("gemm_a8w8_mx32_stream_gfx1250")
+@functools.cache
+def _stream_launcher():
+    from .kernels.gemm_a8w8_mx32_stream_gfx1250 import launch_gemm_a8w8_mx32_stream
+
+    return launch_gemm_a8w8_mx32_stream
 
 
 def mxfp8_32_stream_kernel_name(
@@ -1220,14 +1227,7 @@ def run_gemm_a8w8_mxfp8_32_stream_gfx1250(
     if not (a_scale.is_contiguous() and b_scale.is_contiguous()):
         raise RuntimeError("[FlyDSL gfx1250 mxfp8_32 stream] scales must be contiguous")
 
-    global _launch_stream
     _lazy_import()
-    if _launch_stream is None:
-        from .kernels.gemm_a8w8_mx32_stream_gfx1250 import (
-            launch_gemm_a8w8_mx32_stream,
-        )
-
-        _launch_stream = launch_gemm_a8w8_mx32_stream
     tile_m, tile_n = cfg["tile_m"], cfg["tile_n"]
     split_k = cfg["split_k"]
     torch_stream = torch.cuda.current_stream(device=XQ.device)
@@ -1256,7 +1256,7 @@ def run_gemm_a8w8_mxfp8_32_stream_gfx1250(
         M <= tile_m,
     )
     _run_compiled(
-        _launch_stream,
+        _stream_launcher.lazy(),
         _ptr_arg(Out),
         _ptr_arg(XQ),
         _ptr_arg(WQ),
@@ -1270,7 +1270,7 @@ def run_gemm_a8w8_mxfp8_32_stream_gfx1250(
         XQ.stride(0),
         Out.stride(0),
         *spec,
-        specialization_key=("mx32_stream", Out.device.index) + spec,
+        specialization_key=("mx32_stream", Out.device) + spec,
     )
     return Out
 
