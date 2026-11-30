@@ -100,6 +100,35 @@ dtype and kernel. The default gfx950 op test also runs these CSV-selected shapes
 --batch 50
 ```
 
+#### Candidate shape legality
+
+The tuner skips a candidate that cannot run the shape, and `gemm_a4w4` applies the same
+rules (`a4w4_ck_shape_legal`, `a4w4_asm_shape_legal` in `aiter/ops/gemm_op_a4w4.py`) when a
+tuned row or the default selection names a kernel. A tuned row that is illegal for its shape
+is ignored with a one-time warning and the default ASM selection runs (bf16 output; see the
+last paragraph of this section).
+
+- CK: `N % 16 == 0`, `K % (256 << splitK) == 0`, and `N % NPerBLOCK == 0` (whole N tiles).
+  The instances use `GemmSpecialization::Default` with a preshuffled B, and CK checks no N
+  padding for that layout, so the last N tile reads past B whenever `N % NPerBLOCK != 0`
+  (a tile wider than N, for example N=96, faults). Whether a partial last tile faults depends on the
+  memory after B (an isolated probe faulted every instance at N=192, K=5120, and ran N=224,
+  288, 800 and 7168 correctly), so the rule does not rely on that slack. 13 rows of
+  `aiter/configs/a4w4_blockscale_tuned_gemm.csv` name a CK instance with a partial last
+  tile; they fall back to the default ASM selection at run time until they are re-tuned.
+- ASM: `N % 16 == 0` and `K % 64 == 0`. A kernel with `full_n_tile` set to 1 in
+  `hsa/gfx950/f4gemm/f4gemm_bf16_per1x32Fp4.csv` (192x256 and 224x256, which give wrong
+  results at a partial last N tile) also needs `N % tile_N == 0`; the C++ default selection
+  reads the same flag. The default selection also keeps its earlier 128x512 rule
+  (`N % 512 == 0`), which the flag does not require.
+
+A tuned CK row whose instance is not compiled into the prebuilt `module_gemm_a4w4_blockscale`
+(it only holds the instances of the tuned file used at build time) falls back the same way
+instead of raising, when the output is bf16 (the only dtype the ASM kernels write). For another
+output dtype `gemm_a4w4` keeps the error, which names the missing instance; rebuild with
+`AITER_REBUILD=1` to use that row. Likewise a tuned CK row that is illegal for its shape
+still runs as configured when the output is not bf16, because there is no ASM kernel to take over.
+
 #### `-k, --splitK`
 - **Type**: Flag (boolean)
 - **Default**: `False`
