@@ -3471,3 +3471,318 @@ def test_pa_decode_nhd_partial_tile_zero_logits(device):
         atol=1e-2,
         rtol=1e-2,
     )
+
+
+# NVFP4 K/V on gfx1250: the MiniMax-M3 sparse KV pool layout. Per (page, KV head)
+# a token-major [128, D // 2] e2m1 payload (element 2j in the low nibble of byte
+# j) and [128, D // 16] E4M3 block scales, no outer scale. Every row (a decode or
+# MTP-verify token) is its own sequence over a compacted table of its selected
+# pages, the partial tail page last, as ATOM builds it for M3.1 at TP4 (16 query
+# heads on one KV head, top-16 pages of 128 tokens). The reference dequantizes
+# the cache to FP32; the kernel widens K/V to BF16 exactly, so the remaining
+# difference is BF16 Q/P rounding.
+_NVFP4_PAGE = 128
+_NVFP4_D = 128
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _nvfp4_quantize(x):
+    """[..., D] float -> (payload uint8 [..., D // 2], scales e4m3 [..., D // 16]),
+    as ATOM's ``_nvfp4_store_kernel`` writes them: scale = e4m3(amax / 6), codes
+    rounded half to even and saturated at 6."""
+    blocks = x.float().reshape(*x.shape[:-1], -1, 16)
+    scale = (blocks.abs().amax(-1) / 6.0).to(torch.float8_e4m3fn)
+    scale_f = scale.float()
+    inv = torch.where(scale_f > 0, 1.0 / scale_f, torch.zeros_like(scale_f))
+    y = blocks * inv[..., None]
+    a = y.abs()
+    mag = (
+        (a > 0.25).int()
+        + (a >= 0.75).int()
+        + (a > 1.25).int()
+        + (a >= 1.75).int()
+        + (a > 2.5).int()
+        + (a >= 3.5).int()
+        + (a > 5.0).int()
+    )
+    codes = (mag | torch.where(y < 0, 8, 0)).reshape(*x.shape[:-1], -1, 2)
+    payload = (codes[..., 0] | (codes[..., 1] << 4)).to(torch.uint8)
+    return payload, scale
+
+
+def _nvfp4_dequantize(payload, scales):
+    """Inverse of the packing: fp32 [..., D]."""
+    table = torch.tensor(_E2M1, device=payload.device)
+    codes = torch.stack([payload & 15, payload >> 4], -1).flatten(-2).long()
+    values = table[codes & 7] * torch.where(codes >= 8, -1.0, 1.0)
+    values = values.reshape(*values.shape[:-1], -1, 16)
+    return (values * scales.float()[..., None]).flatten(-2)
+
+
+def _nvfp4_cache(num_pages, num_kv_heads, device, seed=0):
+    g = torch.Generator(device=device).manual_seed(seed)
+    shape = (num_pages, num_kv_heads, _NVFP4_PAGE, _NVFP4_D)
+    k = torch.randn(*shape, device=device, generator=g)
+    v = torch.randn(*shape, device=device, generator=g)
+    # Head-row magnitudes spread over E4M3's range, as real activations do.
+    k = k * torch.exp2(
+        torch.randint(-6, 4, (num_pages, 1, _NVFP4_PAGE, 1), device=device)
+    )
+    kp, ks = _nvfp4_quantize(k)
+    vp, vs = _nvfp4_quantize(v)
+    return kp, ks, vp, vs
+
+
+def _nvfp4_poison_tails(cache, table, lengths):
+    """Bytes past each row's context in its last page (the never-written part of a
+    tail block) become NaN scales and random codes: the kernel must not read them."""
+    kp, ks, vp, vs = cache
+    for row, n in enumerate(lengths.tolist()):
+        if n % _NVFP4_PAGE == 0:
+            continue
+        page = int(table[row, (n - 1) // _NVFP4_PAGE])
+        tail = n % _NVFP4_PAGE
+        for t in (kp, vp):
+            t[page, :, tail:] = torch.randint_like(t[page, :, tail:], 0, 256)
+        for t in (ks, vs):
+            t[page, :, tail:] = torch.tensor(float("nan")).to(torch.float8_e4m3fn)
+
+
+def _nvfp4_rows(num_rows, topk, num_pages, device, seed, max_len=None):
+    """Per-row compacted page tables (distinct pages, tail last) and lengths, with
+    full rows, padding rows (length 0) and one-page rows mixed in."""
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(num_pages, generator=g)
+    assert num_rows * topk <= num_pages
+    table = perm[: num_rows * topk].reshape(num_rows, topk).to(torch.int32)
+    full = topk * _NVFP4_PAGE if max_len is None else max_len
+    lengths = torch.randint(1, full + 1, (num_rows,), generator=g)
+    lengths[::7] = full
+    lengths[3::11] = 0
+    lengths[5::13] = torch.randint(1, 129, (len(lengths[5::13]),), generator=g)
+    return table.to(device), lengths.to(torch.int32).to(device)
+
+
+def _nvfp4_reference(query, cache, table, lengths, scale):
+    """fp32 attention of each row (one query token) over its dequantized pages."""
+    kp, ks, vp, vs = cache
+    rows, heads, d = query.shape
+    num_kv_heads = kp.shape[1]
+    group = heads // num_kv_heads
+    out = torch.zeros(rows, heads, d, device=query.device)
+    for row in range(rows):
+        n = int(lengths[row])
+        if n == 0:
+            continue
+        pages = table[row, : (n + _NVFP4_PAGE - 1) // _NVFP4_PAGE].long()
+        k = _nvfp4_dequantize(kp[pages], ks[pages])  # [p, Hkv, PAGE, D]
+        v = _nvfp4_dequantize(vp[pages], vs[pages])
+        k = k.permute(1, 0, 2, 3).reshape(num_kv_heads, -1, d)[:, :n]
+        v = v.permute(1, 0, 2, 3).reshape(num_kv_heads, -1, d)[:, :n]
+        q = query[row].float().reshape(num_kv_heads, group, d)
+        p = torch.softmax(torch.einsum("hgd,htd->hgt", q, k) * scale, -1)
+        out[row] = torch.einsum("hgt,htd->hgd", p, v).reshape(heads, d)
+    return out
+
+
+def _nvfp4_mode(kwargs):
+    """The output mode a tile compile serves: ``cluster<n>[x<rows a cluster>]``,
+    ``direct`` (one partition), ``merge`` (last-arriver) or ``reduce``."""
+    if kwargs.get("cluster_merge"):
+        shared = kwargs.get("cluster_seqs", 1)
+        return f"cluster{kwargs['cluster_merge']}" + (
+            f"x{shared}" if shared > 1 else ""
+        )
+    if kwargs.get("direct_output"):
+        return "direct" if kwargs.get("num_partitions") == 1 else "merge"
+    return "reduce"
+
+
+# (rows, plan kwargs, query dtype, KV heads x group, expected mode, payload view):
+# M3.1 TP4 decode and MTP-verify rows (flattened per token) in each output mode.
+_NVFP4_CASES = {
+    "decode-c4": (4, {}, torch.bfloat16, (1, 16), None, torch.uint8),
+    "mtp8-c64-cluster8": (
+        512,
+        {"max_partitions": 8},
+        torch.bfloat16,
+        (1, 16),
+        None,
+        torch.uint8,
+    ),
+    "one-partition-direct": (
+        32,
+        {"max_partitions": 1},
+        torch.bfloat16,
+        (1, 16),
+        "direct",
+        torch.uint8,
+    ),
+    "last-arriver-merge": (
+        8,
+        {"max_partitions": 8, "workgroup_budget": 1},
+        torch.bfloat16,
+        (1, 16),
+        "merge",
+        torch.uint8,
+    ),
+    "reducer": (
+        300,
+        {"max_partitions": 8, "workgroup_budget": 4096},
+        torch.bfloat16,
+        (1, 16),
+        None,
+        torch.uint8,
+    ),
+    "f16-query": (32, {}, torch.float16, (1, 16), None, torch.uint8),
+    "two-kv-heads-gqa8": (32, {}, torch.bfloat16, (2, 8), None, torch.uint8),
+    "fp4x2-view": (16, {}, torch.bfloat16, (1, 16), None, dtypes.fp4x2),
+}
+
+
+def _nvfp4_inputs(rows, num_kv_heads, group, query_dtype, device, max_len=None):
+    topk = 16
+    num_pages = max(64, rows * topk + 8)
+    cache = _nvfp4_cache(num_pages, num_kv_heads, device)
+    table, lengths = _nvfp4_rows(rows, topk, num_pages, device, 1, max_len)
+    _nvfp4_poison_tails(cache, table, lengths)
+    g = torch.Generator(device=device).manual_seed(2)
+    query = torch.randn(
+        rows, num_kv_heads * group, _NVFP4_D, device=device, generator=g
+    ).to(query_dtype)
+    return query, cache, table, lengths, topk * _NVFP4_PAGE
+
+
+def _nvfp4_spy(pa, monkeypatch):
+    compiled = []
+    compile_tile = pa.compile_pa_decode_tile
+
+    def spy(**kwargs):
+        compiled.append(kwargs)
+        return compile_tile(**kwargs)
+
+    monkeypatch.setattr(pa, "compile_pa_decode_tile", spy)
+    return compiled
+
+
+@pytest.mark.parametrize("case", list(_NVFP4_CASES))
+def test_pa_decode_nvfp4(case, device, monkeypatch):
+    """NVFP4 K/V with E4M3 block scales (``key_scale`` / ``value_scale`` tensors)
+    against the FP32 reference, unwritten tail bytes poisoned, in each output mode
+    and through the recorded-launch path."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("NVFP4 pa_decode runs on gfx1250")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    rows, plan_kwargs, query_dtype, (num_kv_heads, group), mode, view = _NVFP4_CASES[
+        case
+    ]
+    query, cache, table, lengths, bound = _nvfp4_inputs(
+        rows, num_kv_heads, group, query_dtype, device
+    )
+    kp, ks, vp, vs = cache
+    scale = _NVFP4_D**-0.5
+    plan = pa.plan_pa_decode(lengths, num_kv_heads, **plan_kwargs)
+    compiled = _nvfp4_spy(pa, monkeypatch)
+    expected = _nvfp4_reference(query, cache, table, lengths, scale)
+    output = torch.empty_like(query)
+    for _ in range(2):  # the second call takes the recorded-launch path
+        output.fill_(float("nan"))
+        pa.pa_decode(
+            output, query, kp.view(view), vp.view(view), lengths, table, scale, 1,
+            key_scale=ks, value_scale=vs, work_plan=plan, max_context_length=bound,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        assert torch.isfinite(output).all(), "non-finite output"
+        err = (output.float() - expected).abs()
+        tol = 2e-2 + 2e-2 * expected.abs()
+        assert (err <= tol).all(), (
+            f"max abs err {err.max().item():.4g} at "
+            f"{torch.nonzero(err > tol)[:4].tolist()}"
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            output.float().flatten(), expected.flatten(), dim=0
+        )
+        assert cos > 0.9999, f"cosine {cos.item():.6f}"
+    assert compiled and compiled[-1]["kv_scale_dtype"] == torch.float8_e4m3fn
+    if mode is not None:
+        assert _nvfp4_mode(compiled[-1]) == mode
+
+
+def _mxfp8_reference(x):
+    """[rows, K] BF16/FP16 -> (E4M3 bytes [rows, K], E8M0 bytes [rows, K / 32]): the
+    group-32 quant ATOM's MXFP8 o_proj applies to the BF16 output (ceil-power-of-two
+    E8M0 scales of max(amax, 1e-10) / 448)."""
+    rows, k = x.shape
+    groups = x.float().view(rows, k // 32, 32)
+    amax = groups.abs().amax(-1).clamp_min(1e-10)
+    bits = (amax * torch.tensor(1.0 / 448.0, dtype=torch.float32)).view(torch.int32)
+    code = (bits >> 23) + ((bits & 0x7FFFFF) != 0).int()
+    reciprocal = ((254 - code).clamp_min(0) << 23).view(torch.float32)
+    q = (groups * reciprocal[..., None]).clamp(-448.0, 448.0)
+    q = q.to(torch.float8_e4m3fn).view(torch.uint8).view(rows, k)
+    return q, code.to(torch.uint8)
+
+
+# (rows, plan kwargs, expected mode): the MXFP8 output in the wave tile's
+# epilogue (direct, cluster8), the last-arriver merge and the reducer.
+_NVFP4_MXFP8_CASES = {
+    "direct-decode": (32, {"max_partitions": 1}, "direct"),
+    "cluster8-c4-mtp8": (8, {"max_partitions": 8, "workgroup_budget": 64}, "cluster8"),
+    "last-arriver-merge": (8, {"max_partitions": 8, "workgroup_budget": 1}, "merge"),
+    "reducer-np8": (600, {"max_partitions": 8, "workgroup_budget": 4800}, "reduce"),
+}
+
+
+@pytest.mark.parametrize("store_output", [True, False], ids=["store", "quantonly"])
+@pytest.mark.parametrize("case", list(_NVFP4_MXFP8_CASES))
+def test_pa_decode_nvfp4_mxfp8_output(case, store_output, device, monkeypatch):
+    """E8M0 ``output_scale``: the MXFP8 bytes and scales equal the BF16 output of
+    the same call quantized group-32, in each output mode; padded rows are FP8
+    zeros with E8M0 1.0 scales."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("NVFP4 pa_decode runs on gfx1250")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    rows, plan_kwargs, mode = _NVFP4_MXFP8_CASES[case]
+    query, cache, table, lengths, bound = _nvfp4_inputs(
+        rows, 1, 16, torch.bfloat16, device
+    )
+    # Outputs of very different magnitude per head, as o_proj inputs have.
+    query[:, ::5] *= 8
+    kp, ks, vp, vs = cache
+    plan = pa.plan_pa_decode(lengths, 1, **plan_kwargs)
+    common = {"key_scale": ks, "value_scale": vs, "work_plan": plan}
+    scale = _NVFP4_D**-0.5
+    reference_out = torch.full_like(query, float("nan"))
+    pa.pa_decode(
+        reference_out, query, kp, vp, lengths, table, scale, 1,
+        max_context_length=bound, **common,
+    )  # fmt: skip
+    ref_q, ref_s = _mxfp8_reference(reference_out.view(rows, -1))
+    compiled = _nvfp4_spy(pa, monkeypatch)
+    pad = 5
+    for _ in range(2):  # the second call takes the recorded-launch path
+        output = torch.full_like(query, float("nan"))
+        quantized = torch.full(
+            (rows + pad, 16, _NVFP4_D), 0x7F, dtype=torch.uint8, device=device
+        ).view(dtypes.fp8)
+        scales = torch.full(
+            (rows + pad, 16 * _NVFP4_D // 32), 0xFF, dtype=torch.uint8, device=device
+        ).view(dtypes.fp8_e8m0)
+        pa.pa_decode(
+            output, query, kp, vp, lengths, table, scale, 1,
+            max_context_length=bound, quantized_output=quantized,
+            output_scale=scales, store_output=store_output,
+            quantized_pad_rows=pad, **common,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        got_q = quantized[:rows].view(rows, -1).view(torch.uint8)
+        bad = (got_q != ref_q).sum().item()
+        assert bad == 0, f"{bad} FP8 bytes differ"
+        assert torch.equal(scales[:rows].view(torch.uint8), ref_s), "E8M0 differs"
+        pad_bytes = quantized[rows:].view(torch.uint8)
+        assert torch.equal(pad_bytes, torch.zeros_like(pad_bytes))
+        assert (scales[rows:].view(torch.uint8) == 127).all()
+        if store_output:
+            assert torch.equal(output, reference_out), "BF16 output differs"
+    assert _nvfp4_mode(compiled[-1]) == mode
+    assert bool(compiled[-1].get("quant_mx")) == (mode != "reduce")
