@@ -672,7 +672,7 @@ class Controller:
         from aiter.utility.tuning_search import CallableBackend, CompileOutcome
 
         def compile_(config, key):
-            cfg = dict(self.base_cfg, **{k: config[k] for k in KNOBS if k in config})
+            cfg = derive_cfg(self.args.space, dict(self.base_cfg, **{k: config[k] for k in KNOBS if k in config}))
             k = cfg_key(cfg)
             ok, why, res = self.ensure(k, cfg)
             if not ok and why.startswith("compile"):
@@ -1157,7 +1157,35 @@ def build_space(name, M):
             return k10._is_valid(k)
 
         return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=okt8)
+    if name == "t8b":
+        # TP8 round 2 (iter_000): t8 without the light-sync sub-knobs as separate genes: cpq_l is on whenever cpq is
+        # (data_mem=1) and ws_uc whenever bpre runs with lsync 1/2 (derive_cfg), because a hill step could not reach
+        # cpq + cpq_l (cpq_l alone is invalid) and the hand-made cpq8 cpq_l variant of the t8 optimum won 12 us
+        # (runs/1130_065929_exact8_ab2_variants_M4096_v8); finer nwg / rs_wgs / stag around 512x4 rs160 stag4
+        t8 = build_space("t8", M)
+        finer = {"nwg": (128, 192, 256, 320, 384, 448, 480, 512, 544, 576, 640, 768),
+                 "rs_wgs": (0, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256),
+                 "stag": (0, 1, 2, 3, 4, 5, 7, 10),
+                 "cpq": (0, 2, 4, 8, 16)}
+        params = tuple(Param.ordinal(p.name, finer[p.name]) if p.name in finer else p
+                       for p in t8.params if p.name not in ("cpq_l", "ws_uc"))
+
+        def okt8b(c):
+            return t8._is_valid(derive_cfg("t8b", dict(c, cpq_l=False, ws_uc=False)))
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=okt8b)
     raise ValueError(name)
+
+
+def derive_cfg(space, c):
+    """Knobs set from others in a space (t8b: cpq_l with cpq on the uncached heap, ws_uc with bpre + lsync 1/2)."""
+    if space != "t8b":
+        return c
+    c = dict(c)
+    if int(c.get("cpq", 0)) and int(c.get("data_mem", 0)) == 1:
+        c["cpq_l"] = True if isinstance(c.get("cpq_l", False), bool) else 1
+    if c.get("bpre") and int(c.get("lsync", 0)) in (1, 2):
+        c["ws_uc"] = True if isinstance(c.get("ws_uc", False), bool) else 1
+    return c
 
 
 def stats_pairs(a, b):
@@ -1279,7 +1307,7 @@ def ab(ctl, args, log):
         best = {}
         for o in tr["observations"]:
             if o["status"] == "ok":
-                c = dict(ctl.base_cfg, **{k: o["config"][k] for k in KNOBS if k in o["config"]})
+                c = derive_cfg(tr.get("space", ""), dict(ctl.base_cfg, **{k: o["config"][k] for k in KNOBS if k in o["config"]}))
                 k = cfg_key(c)
                 if k not in best or o["value_ms"] < best[k][0]:
                     best[k] = (o["value_ms"], c)
@@ -1453,7 +1481,7 @@ def tune_round(ctl, args, log):
     log(f"tune done in {time.time()-t0:.0f}s stopped={res.stopped} best={res.best_key} value={res.best_value} "
         f"confirmed={res.confirmed}")
     summary = {
-        "best_key": res.best_key, "best_config": res.best_config, "best_value_ms": res.best_value,
+        "space": args.space, "best_key": res.best_key, "best_config": res.best_config, "best_value_ms": res.best_value,
         "stopped": res.stopped, "seconds": res.seconds, "confirmed": res.confirmed,
         "evaluations": res.meter.evaluations,
         "observations": [
