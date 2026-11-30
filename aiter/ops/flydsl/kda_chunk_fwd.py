@@ -76,12 +76,15 @@ class _Timer:
 # ``rec`` -- the recurrence + output kernels: ``k5`` (GDN K5, then
 # ``output``), ``reg`` (``compile_recurrence``: state in registers, then
 # ``output``) or ``fused`` (``compile_recurrence`` computing ``o`` itself, no
-# h / v_new in HBM). All three give the same output bit for bit.
+# h / v_new in HBM). All three give the same output bit for bit. ``affine``
+# (dense only: ``kda_fwd_h_affine``, the chunk-parallel recurrence for few
+# long states, segment length from ``affine_segments``, then ``output``;
+# h / v_new equal K5's with the Kimi gate, within bf16 of them otherwise).
 TUNABLES = {
     "k5_bv": (16, 32, 64),
     "diag_mfma": (False, True),
     "out_bv": (64, 128),
-    "rec": ("k5", "reg", "fused"),
+    "rec": ("k5", "reg", "fused", "affine"),
 }
 _TUNED_TABLE = None
 
@@ -133,13 +136,66 @@ def reload_tuned_table() -> None:
     _TUNED_TABLE = None
 
 
-def default_config(*, H, total_chunks, max_seq_chunks, lower_bound_gate, device):
+def default_config(
+    *, H, total_chunks, max_seq_chunks, lower_bound_gate, device, is_varlen=False
+):
+    states = H * total_chunks // max(max_seq_chunks, 1)
     return {
         "k5_bv": _hipeq_select_bv(device, H, total_chunks, max_seq_chunks),
         "diag_mfma": bool(lower_bound_gate),
         "out_bv": 128,
-        "rec": _default_rec(H * total_chunks // max(max_seq_chunks, 1)),
+        "rec": _auto_rec(states, max_seq_chunks, is_varlen, device),
     }
+
+
+def _auto_rec(states, nt, is_varlen, device):
+    """The untuned route: E's state count rule (``_default_rec``: fused for
+    many states, else K5), and for few dense states D's affine cost model
+    (``affine_segments``) in place of K5 where it predicts a win."""
+    rec = _default_rec(states)
+    if (
+        rec == "k5"
+        and not is_varlen
+        and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+        and affine_segments(nt, states, device)
+    ):
+        rec = "affine"
+    return rec
+
+
+def _select_route(config, chunks, B, H, device, auto=False):
+    """``(rec, affine_seg)`` of one call: the config's ``rec``, with
+    ``AITER_KDA_FWD_AFFINE=1`` forcing and ``=0`` refusing the affine route;
+    varlen calls never take it (dense only). ``auto`` (the config came from the
+    tuned table or ``default_config``, not from the caller): a ``k5`` route of
+    a dense call becomes ``affine`` where D's cost model predicts a win -- the
+    tuned rows that say ``k5`` were timed without the affine route. Host-only
+    arithmetic: no device reads, so captured calls pick the same route."""
+    rec = config.get("rec") or _auto_rec(
+        H * (chunks.N if chunks.varlen else B),
+        chunks.max_seq_chunks,
+        chunks.varlen,
+        device,
+    )
+    if rec not in TUNABLES["rec"]:
+        raise ValueError(f"rec must be one of {TUNABLES['rec']}, got {rec!r}.")
+    if chunks.varlen or _AFFINE == "0":
+        return ("k5" if rec == "affine" else rec), 0
+    if _AFFINE == "1":
+        rec = "affine"
+    if (
+        auto
+        and rec == "k5"
+        and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+        and affine_segments(chunks.NT, B * H, device)
+    ):
+        rec = "affine"
+    if rec != "affine":
+        return rec, 0
+    seg = config.get("affine_seg") or affine_segments(
+        chunks.NT, B * H, device, force=True
+    )
+    return ("affine", seg) if seg else ("k5", 0)
 
 
 def _default_rec(states=None):
@@ -741,6 +797,7 @@ def chunk_kda_fwd_flydsl(
     # fused layer's projections) must be packed first.
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
     lb_gate = bool(use_gate_in_kernel and lower_bound is not None)
+    auto_route = config is None
     if config is None:
         config = lookup_config(
             H=H, T=T, N=chunks.N, is_varlen=chunks.varlen, lower_bound_gate=lb_gate
@@ -752,6 +809,7 @@ def chunk_kda_fwd_flydsl(
             max_seq_chunks=chunks.max_seq_chunks,
             lower_bound_gate=lb_gate,
             device=q.device,
+            is_varlen=chunks.varlen,
         )
 
     timer = _Timer()
@@ -774,12 +832,8 @@ def chunk_kda_fwd_flydsl(
         compact=not return_intermediates,
     )
     timer.mark("intra")
-    rec = config.get("rec") or _default_rec(
-        H * (chunks.N if chunks.varlen else B)
-    )
-    if rec not in TUNABLES["rec"]:
-        raise ValueError(f"rec must be one of {TUNABLES['rec']}, got {rec!r}.")
-    if rec != "k5":
+    rec, seg = _select_route(config, chunks, B, H, q.device, auto=auto_route)
+    if rec in ("reg", "fused"):
         o, fs = _fwd_recurrence(
             kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
             state_v_first, chunks, fuse=rec == "fused",
@@ -790,19 +844,24 @@ def chunk_kda_fwd_flydsl(
         if return_intermediates:
             return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
         return o, fs
-    h, v_new, fs = kda_fwd_h_flydsl(
-        kg,
-        w,
-        u,
-        gc,
-        initial_state,
-        output_final_state,
-        state_v_first,
-        chunks=chunks,
-        bv=config.get("k5_bv"),
-    )
+    if rec == "affine":
+        h, v_new, fs = kda_fwd_h_affine(
+            kg, w, u, gc, initial_state, output_final_state, state_v_first, chunks, seg
+        )
+    else:
+        h, v_new, fs = kda_fwd_h_flydsl(
+            kg,
+            w,
+            u,
+            gc,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            chunks=chunks,
+            bv=config.get("k5_bv"),
+        )
     # Not empty_like(v): a permuted v view would hand the kernel its strides.
-    timer.mark("k5")
+    timer.mark(rec)
     o = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     _run_compiled(
         compile_output(
@@ -850,3 +909,88 @@ def register_with_kda_bwd(name: str = "flydsl") -> bool:
 
 
 register_with_kda_bwd()
+
+
+def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
+                     state_v_first, chunks, seg_chunks, bv=64):
+    """Chunk-parallel ("affine context") recurrence, same outputs as ``kda_fwd_h_flydsl``.
+
+    Dense batches only. The ``NT`` chunks of each state are cut into segments
+    of ``seg_chunks``; ``compile_seg_rec("ab")`` builds every segment's affine
+    map in parallel, ``compile_affine_scan`` chains a state's maps into the
+    segment entry states (and the final state), and ``compile_seg_rec("rec")``
+    replays the segments in parallel from them, writing h and v_new.
+    """
+    from .kernels.kda_fwd_affine import compile_affine_scan, compile_seg_rec
+
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    dev = kg.device
+    NT = chunks.NT
+    NBH = B * H
+    L = int(seg_chunks)
+    n_seg = (NT + L - 1) // L
+    dummy, _ = _placeholder_pair(dev)
+    h0 = None
+    if initial_state is not None:
+        h0 = initial_state.to(torch.float32)
+        if not state_v_first:
+            h0 = h0.transpose(-1, -2)
+        h0 = h0.contiguous()
+    a = torch.empty(n_seg * NBH, K, K, device=dev, dtype=torch.bfloat16)
+    b = torch.empty(n_seg * NBH, V, K, device=dev, dtype=torch.float32)
+    stream = torch.cuda.current_stream()
+    _run_compiled(
+        compile_seg_rec(H, "ab", False, bv),
+        kg, w, u, g_cumsum, dummy, dummy, dummy, a, b, T, L, n_seg, NBH, stream,
+    )
+    fs = (
+        torch.empty(NBH, V, K, device=dev, dtype=torch.float32)
+        if output_final_state
+        else None
+    )
+    _run_compiled(
+        compile_affine_scan(h0 is not None, fs is not None, bv),
+        a, b, h0 if h0 is not None else dummy, fs if fs is not None else dummy,
+        n_seg, NBH, stream,
+    )
+    h = kg.new_empty(B, NT, H, V, K)
+    v_new = kg.new_empty(B, H, T, V)
+    _run_compiled(
+        compile_seg_rec(H, "rec", True, bv),
+        kg, w, u, g_cumsum, b, h, v_new, dummy, dummy, T, L, n_seg, NBH, stream,
+    )
+    if fs is not None:
+        fs = fs.view(B, H, V, K)
+        if not state_v_first:
+            fs = fs.transpose(-1, -2).contiguous()
+    return h, v_new, fs
+
+
+# Chunk-parallel recurrence selection. Kernel trace, gfx950, per serial step
+# (us): K5 chunk 2.05; segment producer / replay chunk ~2.9 each; scan
+# segment ~3.3; ~5 per extra launch. One 64-column workgroup per CU.
+_AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
+
+
+def affine_segments(NT, n_states, device, force=False):
+    """Chunks per segment for the affine recurrence, or 0 to keep K5.
+
+    ``force`` (the route was picked already, e.g. by the tuned table) returns
+    the model's best segment length even where it predicts no win."""
+    if _AFFINE == "0" or NT < 2:
+        return 0
+    num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+    k5 = 2.05 * NT
+    best, best_l = None, 0
+    for n_seg in range(2, max(2, num_cus // (2 * n_states)) + 1):
+        L = (NT + n_seg - 1) // n_seg
+        n_seg = (NT + L - 1) // L
+        if n_seg < 2:
+            continue
+        cost = 2 * 2.9 * L + 3.3 * n_seg + 10.0
+        if best is None or cost < best:
+            best, best_l = cost, L
+    if best_l and (force or _AFFINE == "1" or best < 0.8 * k5):
+        return best_l
+    return 0

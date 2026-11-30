@@ -1,0 +1,562 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""FlyDSL KDA forward recurrence, plain and chunk-parallel ("affine context").
+
+Per chunk (64 tokens) of one head the state ``S`` (``[K, V]``, kept as
+``S^T`` ``[V, K]`` in memory like the K5 snapshot) advances as
+
+    v_new = u - w S            (rows past the sequence end are 0)
+    S'    = diag(exp2(g_last)) S + kg^T v_new = A_c S + B_c,
+    A_c   = diag(exp2(g_last)) - kg^T w,   B_c = kg^T u.
+
+``compile_seg_rec`` runs this recurrence over segments of ``L`` chunks; a
+segment is one workgroup per ``bv`` V columns. Mode ``"rec"`` starts every
+segment from its entry state (``h0[seg * NH + nh]``) and writes the bf16 h
+snapshots and v_new, so with one segment per sequence it is the plain
+recurrence (the FlyDSL backward's ``compile_fwd_h_mfma``, same products and
+roundings as the GDN K5 kernel). Mode ``"ab"`` produces each segment's affine
+map ``S_out = A S_in + B``: it runs the recurrence from ``S = 0`` with the real
+``u`` (giving ``B``, fp32) and from ``S = I`` with ``u = 0`` (giving ``A``,
+stored bf16), on the same staged tiles (FlashKDA's affine producer, on 64-token
+chunks). ``compile_affine_scan`` then walks a state's segments serially,
+``E <- A bf16(E) + B``, writing each segment's entry state over its ``B`` and
+the final state after the last; ``"rec"`` replays the segments from there in
+parallel.
+
+Inputs are the prepare outputs ``kg / w / u`` (bf16, token-major
+``[B, T, H, *]``) and ``g_cumsum`` (fp32 log2, ``[B, T, H, K]``); dense
+batches only (varlen stays on K5).
+"""
+
+import functools
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, range_constexpr
+
+BT = 64
+K = 128
+V = 128
+_EXTENT = 1 << 30
+
+
+def _flat(tensor, base):
+    it = fx.get_iter(fx.rocdl.make_buffer_tensor(tensor, max_size=True))
+    if base is not None:
+        it = fx.add_offset(it, base)
+    return fx.Tensor(fx.make_view(it, fx.make_layout((_EXTENT, 1), (1, 1))))
+
+
+def _bview(tensor, base, shape, stride):
+    """Buffer view of ``tensor`` from element ``base`` with ``shape`` / ``stride``."""
+    it = fx.get_iter(fx.rocdl.make_buffer_tensor(tensor, max_size=True))
+    if base is not None:
+        it = fx.add_offset(it, base)
+    return fx.Tensor(fx.make_view(it, fx.make_layout(shape, stride)))
+
+
+def _load_vec(atom, tile, width, numeric):
+    frag = fx.make_rmem_tensor(width, numeric)
+    fx.copy(atom, tile, frag)
+    return frag.load()
+
+
+def _store_vec(atom, vec, width, numeric, tile):
+    frag = fx.make_rmem_tensor(width, numeric)
+    frag.store(vec)
+    fx.copy(atom, frag, tile)
+
+
+def _exp2(x):
+    return fx.exp2(x, fastmath="afn")
+
+
+def _lds_helpers(lds_base, BF, I16):
+    from flydsl.compiler.protocol import dsl_size_of
+
+    def lptr(byte_off, ty):
+        p = fx.add_offset(lds_base, fx.make_int_tuple(byte_off))
+        pty = fx.PointerType.get(ty.ir_type, fx.AddressSpace.Shared, dsl_size_of(ty))
+        return fx.recast_iter(pty, p)
+
+    def lload4(byte_off):
+        v4 = fx.ptr_load(lptr(byte_off, BF), result_type=fx.Vector.make_type(4, BF))
+        return fx.Vector(v4).bitcast(I16)
+
+    return lptr, lload4
+
+
+@functools.cache
+def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int = 8):
+    """Segment recurrence (see the module docstring); dense ``[B, T, H, *]``.
+
+    Launch: ``(kg, w, u, gk, h0, hs, vn, a_out, b_out, T, L, n_seg, NBH,
+    stream)``: grid ``(V // bv, n_seg * NBH)``. ``"rec"``: h0 fp32
+    ``[n_seg * NBH, V, K]`` (entry states; unused without ``use_h0``), hs bf16
+    ``[B, NT, H, V, K]``, vn bf16 ``[B, H, T, V]``. ``"ab"``: a_out bf16
+    ``[n_seg * NBH, K, K]`` (row-major ``A``), b_out fp32
+    ``[n_seg * NBH, V, K]`` (``B^T``).
+    """
+    from flydsl.expr import rocdl
+    from flydsl.expr.typing import T as TT
+
+    assert mode in ("rec", "ab"), mode
+    assert bv in (16, 32, 64), bv
+    AB = mode == "ab"
+    NV = V // bv
+    NW = bv // 16  # waves; each owns 16 V columns
+    NTH = 64 * NW
+    NVT = BT * (K // 8) // NTH
+    MT = BT // 16
+    NS = K // 16
+    LQ = K + 8
+    LT = BT + 8
+    W_BYTES = BT * LQ * 2
+    U_OFF = W_BYTES + K * LT * 2
+    G_OFF = U_OFF + bv * LT * 2
+    LH = K + 8
+    LV = bv + 8
+    HS_OFF = G_OFF + K * 4
+    VS_OFF = HS_OFF + bv * LH * 2
+    BUF = VS_OFF + BT * LV * 2 if not AB else HS_OFF
+    NHV = bv * K // 8 // NTH
+    NVV = BT * bv // 8 // NTH
+    NUV = BT * bv // 8 // NTH // 2
+    assert NUV == 1 and NHV * NTH * 8 == bv * K and NVV * NTH * 8 == BT * bv
+    BF = fx.BFloat16
+    I16 = fx.Int16
+
+    @fx.struct
+    class Smem:
+        buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
+
+    @flyc.kernel(name="kda_fwd_seg_ab_flydsl" if AB else "kda_fwd_seg_rec_flydsl")
+    def kernel(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        a_out: fx.Tensor,
+        b_out: fx.Tensor,
+        T: fx.Int32,
+        L: fx.Int32,
+        n_seg: fx.Int32,
+    ):
+        # Linear workgroup p runs on XCD p % num_xcds; remap so the V blocks
+        # of one segment share an XCD (and its L2 copy of the tiles).
+        n_pid = fx.Int32(fx.grid_dim.y) * NV
+        pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
+        per_xcd = (n_pid + (num_xcds - 1)) // num_xcds
+        tall = n_pid % num_xcds
+        tall = (tall == 0).select(fx.Int32(num_xcds), tall)
+        xcd = pid % num_xcds
+        local = pid // num_xcds
+        pid = (xcd < tall).select(
+            xcd * per_xcd + local,
+            tall * per_xcd + (xcd - tall) * (per_xcd - 1) + local,
+        )
+        i_v = pid % NV
+        rest = pid // NV
+        seg = rest % n_seg
+        i_nh = rest // n_seg
+        i_sn = seg * (fx.Int32(fx.grid_dim.y) // n_seg) + i_nh  # [seg][nh] row
+        n = i_nh // H
+        h = i_nh % H
+        tid = fx.thread_idx.x
+        wid = tid // 64
+        lane = tid % 64
+        l16 = lane % 16
+        l4 = lane // 16
+        bos = n * T
+        T_loc = T
+        NT = (T + (BT - 1)) // BT
+        boh = n * NT
+        vn_base = (fx.Int64(n) * H + fx.Int64(h)) * fx.Int64(T) * V
+        c_lo = seg * L
+        c_hi = c_lo + L
+        c_hi = (c_hi < NT).select(c_hi, NT)
+        n_loc = c_hi - c_lo
+        bos_s = fx.Int64(bos)
+        col = i_v * bv + wid * 16 + l16  # this lane's V column
+
+        lds = fx.SharedAllocator().allocate(Smem).peek()
+        lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
+        lptr, lload4 = _lds_helpers(lds_base, BF, I16)
+
+        def clamp(row):
+            return (row < T_loc).select(row, fx.Int32(0))
+
+        cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
+        cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+        tok_base = (bos_s * H + fx.Int64(h)) * K
+        w3 = _bview(w, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
+        k3 = _bview(kg, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
+        gk3 = _bview(gk, tok_base, (_EXTENT, K // 4, 4), (H * K, 4, 1))
+        u3 = _bview(
+            u,
+            (bos_s * H + fx.Int64(h)) * V + fx.Int64(i_v * bv),
+            (_EXTENT, bv // 8, 8),
+            (H * V, 8, 1),
+        )
+        g_q = tid % (K // 4)
+        w_cg = tid % (K // 8)
+        w_r0 = (tid // (K // 8)) * NVT
+
+        def k_pos(q, r):
+            v = q * NTH + tid
+            return (v % 16) * 4 + r, v // 16
+
+        def u_pos(q):
+            v = q * NTH + tid
+            return v // (bv // 8), v % (bv // 8)
+
+        def tile_regs(chunk):
+            t0 = chunk * BT
+            out = []
+            for e in range_constexpr(NVT):
+                row = clamp(t0 + w_r0 + e)
+                out.append(_load_vec(cp8, fx.slice(w3, (row, w_cg, None)), 8, BF))
+            for q in range_constexpr(NVT // 4):
+                for r in range_constexpr(4):
+                    row, cg = k_pos(q, r)
+                    out.append(
+                        _load_vec(cp8, fx.slice(k3, (clamp(t0 + row), cg, None)), 8, BF)
+                    )
+            for q in range_constexpr(NUV):
+                rp, ucg = u_pos(q)
+                for r in range_constexpr(2):
+                    out.append(
+                        _load_vec(
+                            cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF
+                        )
+                    )
+            end = t0 + BT
+            last = clamp((end < T_loc).select(end, T_loc) - 1)
+            out.append(_load_vec(cpf4, fx.slice(gk3, (last, g_q, None)), 4, fx.Float32))
+            return out
+
+        def tile_store(regs, buf):
+            for e in range_constexpr(NVT):
+                fx.ptr_store(
+                    fx.Vector(regs[e], (8,), BF),
+                    lptr(buf + ((w_r0 + e) * LQ + w_cg * 8) * 2, BF),
+                )
+            for q in range_constexpr(NVT // 4):
+                kv = [fx.Vector(regs[NVT + q * 4 + r], (8,), BF) for r in range(4)]
+                row0, cg = k_pos(q, 0)
+                for j in range_constexpr(8):
+                    fx.ptr_store(
+                        fx.Vector.from_elements([kv[r][j] for r in range(4)], dtype=BF),
+                        lptr(buf + W_BYTES + ((cg * 8 + j) * LT + row0) * 2, BF),
+                    )
+            o = 2 * NVT
+            for q in range_constexpr(NUV):
+                rp, ucg = u_pos(q)
+                uv = [fx.Vector(regs[o + 2 * q + r], (8,), BF) for r in range(2)]
+                for j in range_constexpr(8):
+                    fx.ptr_store(
+                        fx.Vector.from_elements([uv[0][j], uv[1][j]], dtype=BF),
+                        lptr(buf + U_OFF + ((ucg * 8 + j) * LT + 2 * rp) * 2, BF),
+                    )
+            g4 = fx.Vector(regs[o + 2 * NUV], (4,), fx.Float32)
+            fx.ptr_store(
+                fx.Vector.from_elements([_exp2(g4[p]) for p in range(4)], dtype=fx.Float32),
+                lptr(buf + G_OFF + g_q * 16, fx.Float32),
+            )
+
+        NTR = 2 * NVT + 2 * NUV + 1
+        st0 = []
+        for mt in range_constexpr(NS):
+            if const_expr(use_h0 and not AB):
+                h03 = _bview(h0, fx.Int64(i_sn) * (V * K), (V, K // 4, 4), (K, 4, 1))
+                st0.append(
+                    _load_vec(cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32)
+                )
+            else:
+                st0.append(fx.Vector.filled(4, 0.0, fx.Float32))
+        sa0 = []
+        if const_expr(AB):
+            # A-run starts from the identity: column col, rows mt * 16 + l4 * 4 + p.
+            for mt in range_constexpr(NS):
+                sa0.append(
+                    fx.Vector.from_elements(
+                        [
+                            (fx.Int32(mt * 16 + p) + l4 * 4 == col).select(
+                                fx.Float32(1.0), fx.Float32(0.0)
+                            )
+                            for p in range(4)
+                        ],
+                        dtype=fx.Float32,
+                    )
+                )
+
+        hs_v = _bview(hs, None, (_EXTENT, 8), (8, 1))
+        vn3 = _bview(vn, vn_base + fx.Int64(i_v * bv), (_EXTENT, bv // 8, 8), (V, 8, 1))
+
+        def flush(chunk, sbuf, pred):
+            if pred:
+                hbase = (fx.Int64(boh + chunk) * H + fx.Int64(h)) * (V * K) + fx.Int64(
+                    i_v * bv * K
+                )
+                for e in range_constexpr(NHV):
+                    v = e * NTH + tid
+                    c = v // (K // 8)
+                    kq = v % (K // 8)
+                    val = fx.ptr_load(
+                        lptr(sbuf + HS_OFF + (c * LH + kq * 8) * 2, BF),
+                        result_type=fx.Vector.make_type(8, BF),
+                    )
+                    _store_vec(
+                        cp8,
+                        fx.Vector(val),
+                        8,
+                        BF,
+                        fx.slice(hs_v, ((hbase + c * K + kq * 8) // 8, None)),
+                    )
+                for e in range_constexpr(NVV):
+                    v = e * NTH + tid
+                    t = v // (bv // 8)
+                    cq = v % (bv // 8)
+                    row = chunk * BT + t
+                    val = fx.ptr_load(
+                        lptr(sbuf + VS_OFF + (t * LV + cq * 8) * 2, BF),
+                        result_type=fx.Vector.make_type(8, BF),
+                    )
+                    if row < T_loc:
+                        _store_vec(cp8, fx.Vector(val), 8, BF, fx.slice(vn3, (row, cq, None)))
+
+        tile_store(tile_regs(c_lo), 0)
+        gpu.barrier()
+        init = st0 + sa0 + tile_regs(c_lo + 1)
+        NST = len(st0) + len(sa0)
+        a_w = (l16 * LQ + l4 * 4) * 2
+        a_k = W_BYTES + (l16 * LT + l4 * 4) * 2
+
+        def step(st, sb, uf, gke, buf, t0, stage):
+            """One chunk: v_new = u - w bf16(S), S' = S exp2(g_last) + kg^T v_new."""
+            acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(MT)]
+            for ks in range_constexpr(NS):
+                b_op = sb[ks].bitcast(I16)
+                for mt in range_constexpr(MT):
+                    a_op = lload4(buf + a_w + (mt * 16 * LQ + ks * 16) * 2)
+                    acc[mt] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(TT.f32x4, [a_op, b_op, acc[mt], 0, 0, 0])
+                    )
+            gated = []
+            for mt in range_constexpr(MT):
+                vals = []
+                for p in range_constexpr(4):
+                    row = t0 + mt * 16 + l4 * 4 + p
+                    x = (uf[mt * 4 + p] - acc[mt][p]) if const_expr(uf is not None) else -acc[mt][p]
+                    if const_expr(stage):
+                        fx.ptr_store(
+                            x.to(BF),
+                            lptr(buf + VS_OFF + ((mt * 16 + l4 * 4 + p) * LV + col % bv) * 2, BF),
+                        )
+                    vals.append((row < T_loc).select(x, fx.Float32(0.0)))
+                gated.append(fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16))
+            acc2 = [st[mt] * gke[mt] for mt in range_constexpr(NS)]
+            for ks in range_constexpr(MT):
+                for mt in range_constexpr(NS):
+                    a_op = lload4(buf + a_k + (mt * 16 * LT + ks * 16) * 2)
+                    acc2[mt] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(TT.f32x4, [a_op, gated[ks], acc2[mt], 0, 0, 0])
+                    )
+            return acc2
+
+        for i, s in range(0, n_loc, 1, init=init):
+            it = fx.Int32(i)
+            chunk = c_lo + it
+            buf = (it % 2) * BUF
+            nbuf = BUF - buf
+            st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
+            sa = [fx.Vector(s[NS + j], (4,), fx.Float32) for j in range_constexpr(NST - NS)]
+            tr = list(s[NST : NST + NTR])
+            a_u = buf + U_OFF + (col % bv * LT + l4 * 4) * 2
+            uf = []
+            for mt in range_constexpr(MT):
+                u4 = fx.Vector(fx.ptr_load(lptr(a_u + mt * 32, BF), result_type=fx.Vector.make_type(4, BF)))
+                uf += [u4[p].to(fx.Float32) for p in range(4)]
+            gke = [
+                fx.Vector(
+                    fx.ptr_load(
+                        lptr(buf + G_OFF + (mt * 16 + l4 * 4) * 4, fx.Float32),
+                        result_type=fx.Vector.make_type(4, fx.Float32),
+                    )
+                )
+                for mt in range_constexpr(NS)
+            ]
+            sb = [st[mt].to(BF) for mt in range_constexpr(NS)]
+            if const_expr(not AB):
+                for mt in range_constexpr(NS):
+                    fx.ptr_store(
+                        sb[mt],
+                        lptr(buf + HS_OFF + ((col % bv) * LH + mt * 16 + l4 * 4) * 2, BF),
+                    )
+                flush(chunk - 1, nbuf, it > 0)
+            tile_store(tr, nbuf)
+            nxt = tile_regs(chunk + 2)
+            t0 = chunk * BT
+            new = step(st, sb, uf, gke, buf, t0, not AB)
+            if const_expr(AB):
+                sab = [sa[mt].to(BF) for mt in range_constexpr(NS)]
+                new = new + step(sa, sab, None, gke, buf, t0, False)
+            gpu.barrier()
+            res = yield new + nxt
+        fin = list(res)[:NST]
+        if const_expr(not AB):
+            last_c = c_hi - 1
+            flush(last_c, ((n_loc - 1) % 2) * BUF, n_loc > 0)
+        else:
+            # B^T [V][K] fp32 (b128 rows), A [K][K] bf16 row-major.
+            b3 = _bview(b_out, fx.Int64(i_sn) * (V * K), (V, K // 4, 4), (K, 4, 1))
+            a_v = _bview(a_out, fx.Int64(i_sn) * (K * K), (_EXTENT, 1), (1, 1))
+            cpb = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), BF)
+            for mt in range_constexpr(NS):
+                _store_vec(
+                    cpf4,
+                    fx.Vector(fin[mt], (4,), fx.Float32),
+                    4,
+                    fx.Float32,
+                    fx.slice(b3, (col, mt * 4 + l4, None)),
+                )
+                av = fx.Vector(fin[NS + mt], (4,), fx.Float32)
+                for p in range_constexpr(4):
+                    row = mt * 16 + l4 * 4 + p
+                    _store_vec(
+                        cpb,
+                        fx.Vector.from_elements([av[p].to(BF)], dtype=BF),
+                        1,
+                        BF,
+                        fx.slice(a_v, (row * K + col, None)),
+                    )
+
+    @flyc.jit
+    def launch(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        a_out: fx.Tensor,
+        b_out: fx.Tensor,
+        T: fx.Int32,
+        L: fx.Int32,
+        n_seg: fx.Int32,
+        NBH: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(kg, w, u, gk, h0, hs, vn, a_out, b_out, T, L, n_seg).launch(
+            grid=(NV, n_seg * NBH, 1), block=(NTH, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+@functools.cache
+def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64):
+    """Serial scan over a state's segments: ``E <- A bf16(E) + B``.
+
+    Launch: ``(a, b, h0, fs, n_seg, NBH, stream)``, grid ``(V // bv, NBH)``:
+    a bf16 ``[n_seg * NBH, K, K]``, b fp32 ``[n_seg * NBH, V, K]`` (``B^T``;
+    overwritten with each segment's entry state ``E^T``), h0 / fs fp32
+    ``[NBH, V, K]``. Each wave owns 16 V columns of ``E`` in the MFMA
+    accumulator layout; ``A`` (bf16) is staged in LDS a segment ahead.
+    """
+    from flydsl.expr import rocdl
+    from flydsl.expr.typing import T as TT
+
+    NV = V // bv
+    NW = bv // 16
+    NTH = 64 * NW
+    NS = K // 16
+    LA = K + 8
+    NAV = K * K // 8 // NTH  # b128 A vectors per thread
+    BF = fx.BFloat16
+    I16 = fx.Int16
+
+    @fx.struct
+    class Smem:
+        buf: fx.Array[fx.Int32, K * LA * 2 // 4, 16]
+
+    @flyc.kernel(name="kda_fwd_affine_scan_flydsl")
+    def kernel(a: fx.Tensor, b: fx.Tensor, h0: fx.Tensor, fs: fx.Tensor, n_seg: fx.Int32):
+        i_v = fx.Int32(fx.block_idx.x)
+        i_nh = fx.Int32(fx.block_idx.y)
+        NBH = fx.Int32(fx.grid_dim.y)
+        tid = fx.thread_idx.x
+        wid = tid // 64
+        lane = tid % 64
+        l16 = lane % 16
+        l4 = lane // 16
+        col = i_v * bv + wid * 16 + l16
+        lds = fx.SharedAllocator().allocate(Smem).peek()
+        lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
+        lptr, lload4 = _lds_helpers(lds_base, BF, I16)
+        cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
+        cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+
+        def a_regs(s):
+            sc = (s < n_seg).select(s, n_seg - 1)
+            a3 = _bview(a, fx.Int64(sc * NBH + i_nh) * (K * K), (K, K // 8, 8), (K, 8, 1))
+            out = []
+            for e in range_constexpr(NAV):
+                v = e * NTH + tid
+                out.append(_load_vec(cp8, fx.slice(a3, (v // (K // 8), v % (K // 8), None)), 8, BF))
+            return out
+
+        def b_view(s):
+            return _bview(b, fx.Int64(s * NBH + i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+
+        e0 = []
+        for mt in range_constexpr(NS):
+            if const_expr(use_h0):
+                h3 = _bview(h0, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+                e0.append(_load_vec(cpf4, fx.slice(h3, (col, mt * 4 + l4, None)), 4, fx.Float32))
+            else:
+                e0.append(fx.Vector.filled(4, 0.0, fx.Float32))
+        a_off = (l16 * LA + l4 * 4) * 2
+        for i, s in range(0, n_seg, 1, init=e0 + a_regs(fx.Int32(0))):
+            sg = fx.Int32(i)
+            e = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
+            ar = list(s[NS:])
+            b3 = b_view(sg)
+            bb = [_load_vec(cpf4, fx.slice(b3, (col, mt * 4 + l4, None)), 4, fx.Float32) for mt in range_constexpr(NS)]
+            gpu.barrier()
+            for j in range_constexpr(NAV):
+                v = j * NTH + tid
+                fx.ptr_store(
+                    fx.Vector(ar[j], (8,), BF),
+                    lptr(((v // (K // 8)) * LA + (v % (K // 8)) * 8) * 2, BF),
+                )
+            # Entry state of segment sg replaces its B.
+            for mt in range_constexpr(NS):
+                _store_vec(cpf4, e[mt], 4, fx.Float32, fx.slice(b3, (col, mt * 4 + l4, None)))
+            nxt = a_regs(sg + 1)
+            gpu.barrier()
+            acc = [fx.Vector(bb[mt], (4,), fx.Float32) for mt in range_constexpr(NS)]
+            for ks in range_constexpr(NS):
+                b_op = e[ks].to(BF).bitcast(I16)
+                for mt in range_constexpr(NS):
+                    a_op = lload4(a_off + (mt * 16 * LA + ks * 16) * 2)
+                    acc[mt] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(TT.f32x4, [a_op, b_op, acc[mt], 0, 0, 0])
+                    )
+            res = yield acc + nxt
+        if const_expr(store_fs):
+            fin = list(res)[:NS]
+            f3 = _bview(fs, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+            for mt in range_constexpr(NS):
+                _store_vec(cpf4, fx.Vector(fin[mt], (4,), fx.Float32), 4, fx.Float32, fx.slice(f3, (col, mt * 4 + l4, None)))
+
+    @flyc.jit
+    def launch(a: fx.Tensor, b: fx.Tensor, h0: fx.Tensor, fs: fx.Tensor, n_seg: fx.Int32, NBH: fx.Int32, stream: fx.Stream):
+        kernel(a, b, h0, fs, n_seg).launch(grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream)
+
+    return launch

@@ -96,10 +96,12 @@ def make_call(H, T, N, is_varlen, lower_bound_gate, seed=0):
     return call
 
 
-def configs(lower_bound_gate, default):
+def configs(lower_bound_gate, default, is_varlen=False):
     names = list(kf.TUNABLES)
     for vals in itertools.product(*kf.TUNABLES.values()):
         cfg = dict(zip(names, vals))
+        if cfg["rec"] == "affine" and is_varlen:
+            continue  # the affine recurrence is dense only
         if cfg["diag_mfma"] and not lower_bound_gate:
             continue  # diag_mfma is only honoured for the lower_bound gate
         # k5_bv only reaches the K5 path and out_bv only the unfused output
@@ -130,13 +132,14 @@ def tune_shape(H, T, N, is_varlen, lower_bound_gate, args):
         max_seq_chunks=chunks.max_seq_chunks,
         lower_bound_gate=lower_bound_gate,
         device=torch.device("cuda"),
+        is_varlen=is_varlen,
     )
     ref, base_us = run_perftest(
         call, default, num_iters=args.iters, num_warmup=args.warmup
     )
     ref = ref.float()
     best, best_us = default, base_us
-    for cfg in configs(lower_bound_gate, default):
+    for cfg in configs(lower_bound_gate, default, is_varlen):
         o, us = run_perftest(call, cfg, num_iters=args.iters, num_warmup=args.warmup)
         err = (o.float() - ref).abs().max().item()
         if not err < args.atol:
