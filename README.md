@@ -100,7 +100,7 @@ For scheduled releases, automation creates any missing `release/vX.Y.Z` branch a
 
 If a hotfix is required after a release, the fix is cherry-picked onto the corresponding release branch and published as a post-release tag. Post-releases use the `.postN` suffix, for example `v0.1.20.post1`. Post-release tags must already exist on the matching release branch; automation refuses to create a post tag from `main`.
 
-Release automation validates that the release tag points at the matching release branch HEAD, builds manylinux_2_28 wheels for ROCm 7.0, 7.1, and 7.2 with Python 3.10 and 3.12, validates that exactly six wheels were produced, and uploads the complete wheel set to the matching GitHub Release. It does not upload partial wheel sets.
+Release automation validates that the release tag points at the matching release branch HEAD, builds manylinux_2_28 wheels for ROCm 7.2, 7.14, 10.0, and 10.1 with Python 3.10 and 3.12, validates that exactly eight wheels were produced, and uploads the complete wheel set to the matching GitHub Release. It does not upload partial wheel sets.
 
 ## Installation
 
@@ -130,6 +130,8 @@ pip install -r requirements.txt
 
 AITER includes Triton-based operators that require Triton from AMD PyPI, with the correct version selected based on your ROCm installation. For an editable installation, run the install script before `pip install -e .` as shown above.
 
+The script installs triton 3.9.0 from `pypi.amd.com`, so it needs Python 3.11 or newer and network access to that index. On Python 3.10 it prints a reminder and keeps the Triton you already have; if the index cannot be reached or has no build for your Python and ROCm, it exits without changing your Triton.
+
 To keep an existing compatible Triton installation, skip the script and set:
 
 ```bash
@@ -142,7 +144,7 @@ AITER compiles kernels ahead of time during wheel builds and on first use throug
 
 **Automatic sizing.** The CPU budget is 80% of the smaller of affinity-available CPUs and the tightest readable cgroup v2 `cpu.max` or v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` quota, rounded down with a one-worker minimum (including sub-CPU quotas). For example, 192 visible CPUs with an 8-CPU quota yield six workers before memory and explicit ceilings apply. Quotas are reread on each worker-policy call. Unlimited, missing, unreadable, or malformed quota entries add no constraint; CPU shares/weights and burst allowances do not increase this sustained budget, and ancestors hidden by the container's cgroup mount cannot be inspected.
 
-The memory budget is effective available memory divided by the observed 1.5 GB (1.40 GiB) RSS estimate per worker. Effective available memory is the smaller of host `MemAvailable` and remaining cgroup v2/v1 memory when a finite container limit is present. Reclaimable page cache is counted as used, and a finite limit with an unreadable usage file fails closed to one worker.
+The memory budget is effective available memory divided by the observed 1.5 GB (1.40 GiB) RSS estimate per worker. The FlyDSL AOT replay pools fork their workers from a process that already holds torch, aiter and the jobs, so a worker adds only its private memory: they set 2 GB aside for the driver and the per-arch replay processes and divide the rest by 0.5 GB per worker (measured private peaks per worker: p90 0.11 GB MoE, 0.22 GB GEMM, 0.26 GB MegaMoE; largest single worker 0.49 GB). Effective available memory is the smaller of host `MemAvailable` and remaining cgroup v2/v1 memory when a finite container limit is present. Reclaimable page cache is counted as used, and a finite limit with an unreadable usage file fails closed to one worker.
 
 **Ceilings.** `AITER_MAX_JOBS` is AITER's optional top-level worker ceiling. CPU compilation additionally applies the live CPU and memory caps; GPU execution uses the device allowance described below. Invalid values fall back to automatic sizing, and non-positive values impose a one-worker ceiling. Automatic results are not written back into the environment. A generic `MAX_JOBS` inherited from vLLM, SGLang, PyTorch, or another parent framework is ignored by plain AITER imports and remains unchanged.
 
@@ -189,7 +191,10 @@ For more details, see [docs/triton_comms.md](docs/triton_comms.md).
 ## Contributing
 
 See [CONTRIBUTE.md](CONTRIBUTE.md) for setup, code style, testing and the PR
-process. One rule up front: **a pull request changes one kernel backend**:
+process. To find who to contact for a pull request, see [CONTACTS.md](CONTACTS.md);
+to help review, see [REVIEWERS.md](REVIEWERS.md).
+
+One rule up front: **a pull request changes one kernel backend**:
 Triton/Gluon (Triton and Gluon count as one), HIP, ASM, CK, OPUS or FlyDSL.
 Work that spans two backends is two PRs; when one cannot land without the
 other, open them as

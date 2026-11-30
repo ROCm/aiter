@@ -109,6 +109,16 @@ def _idx_to_fly_ptr(idx_val, value, alignment):
     return fx.inttoptr(ptr_ty, fx.Int64(idx_val))
 
 
+def _expert_w_rsrc(arg_w, expert_idx, per_expert_w_bytes):
+    """Buffer resource over one expert's weights, based at its own 64-bit address."""
+    return buffer_ops.create_buffer_resource_from_addr(
+        (
+            fx.Int64(fx.ptrtoint(arg_w)) + fx.Int64(expert_idx * per_expert_w_bytes)
+        ).ir_value(),
+        num_records_bytes=per_expert_w_bytes,
+    )
+
+
 def compile_mixed_moe_gemm1_common(
     *,
     model_dim: int,
@@ -426,7 +436,6 @@ def compile_mixed_moe_gemm1_common(
     pp_b_loads = [p["b_loads"] for p in pipe_phases]
     pp_has_scale = [p["has_scale"] for p in pipe_phases]
 
-    fp4_ratio = 2 if a_dtype == "fp4" else 1
     gui_ratio = 1 if gate_up_interleave else 2
 
     if True:
@@ -661,10 +670,12 @@ def compile_mixed_moe_gemm1_common(
                 body_lds_x_ping = lds_x_ping
                 body_b_has_full_operand = is_f8_b or shared_b
                 body_b_load_mult = 2 if body_b_has_full_operand else 1
-                body_vmcnt_before_barrier = (
-                    tile_m // 32 // fp4_ratio
-                    + tile_n // 32 * gui_ratio * body_b_load_mult
-                )
+                # Leave only the previous half's B loads in flight. B loads are
+                # issued in phases >= 1, behind sched_barrier(0), so they are
+                # always younger than the A LDS-DMA. The scale loads share the
+                # DMA's scheduling region and LLVM may place them between the
+                # A DMAs, so counting them in vmcnt can leave a DMA in flight.
+                body_vmcnt_before_barrier = tile_n // 32 * gui_ratio * body_b_load_mult
                 expert_off_idx = expert_idx * (2 * inter_dim)
                 if const_expr(shared_b):
                     weight_expert_off_idx = fx.Index(0)
@@ -698,13 +709,7 @@ def compile_mixed_moe_gemm1_common(
                     )
 
                 # per-expert 64-bit re-base: 32-bit buffer voffset overflows when w1 > 4GB
-                per_expert_w_bytes = w_nbytes // experts
-                w_addr_i64 = fx.Int64(fx.ptrtoint(arg_w))
-                expert_byte_off = fx.Int64(expert_idx * per_expert_w_bytes)
-                w_rsrc_e = buffer_ops.create_buffer_resource_from_addr(
-                    (w_addr_i64 + expert_byte_off).ir_value(),
-                    num_records_bytes=per_expert_w_bytes,
-                )
+                w_rsrc_e = _expert_w_rsrc(arg_w, expert_idx, w_nbytes // experts)
 
                 x_load_bytes = 16
                 num_x_loads = bytes_per_thread_x // x_load_bytes
@@ -2761,32 +2766,6 @@ def compile_mixed_moe_gemm1_common(
                 f32_swiglu_limit,
             )
 
-    cache_tag = (
-        module_name,
-        a_dtype,
-        b_dtype,
-        out_dtype,
-        tile_m,
-        tile_n,
-        tile_k,
-        doweight_stage1,
-        act,
-        enable_bias,
-        model_dim_pad,
-        inter_dim_pad,
-        use_cshuffle_epilog,
-        persist_m,
-        use_async_copy,
-        waves_per_eu,
-        k_batch,
-        gate_mode,
-        a_scale_one,
-        xcd_swizzle,
-        v2_output_layout,
-    )
-    if heterogeneous_b:
-        cache_tag += (shared_expert_id,)
-
     def _launch_mixed_moe_gemm1(
         arg_out: fx.Pointer,
         arg_x: fx.Pointer,
@@ -2812,7 +2791,6 @@ def compile_mixed_moe_gemm1_common(
         f32_swiglu_limit: fx.Float32,
         stream: fx.Stream,
     ):
-        _ = cache_tag
         # LDS bytes are tracked automatically by the fly SharedAllocator; no
         # manual finalize is needed.
         ctx = CompilationContext.get_current()
@@ -3141,6 +3119,8 @@ def compile_mixed_moe_gemm2_common(
     w_elem_bytes = 1
     w_elem_pack = 2 if is_f4_b else 1
     w_nbytes = (experts * model_dim * inter_dim * w_elem_bytes) // w_elem_pack
+    # Past 4 GiB a single 32-bit buffer resource over w2 mis-addresses later experts.
+    w_per_expert_base = w_nbytes > 0xFFFFFFFF
     shared_w_nbytes = model_dim * inter_dim
     # #3476: host e8m0_shuffle pads scale group-N up to a multiple of 8, i.e.
     # 128- but not 256-aligned (e.g. 384) read OOB scales -> garbage e8m0 -> NaN.
@@ -3489,6 +3469,12 @@ def compile_mixed_moe_gemm2_common(
                 else:
                     weight_expert_off_idx = expert_off_idx
                     weight_scale_rsrc = sw_rsrc
+                if const_expr(w_per_expert_base and not shared_b):
+                    routed_w_rsrc = _expert_w_rsrc(
+                        arg_w, expert_idx, w_nbytes // experts
+                    )
+                else:
+                    routed_w_rsrc = w_rsrc
 
                 def mixed_b_mfma(
                     a128,
@@ -3745,17 +3731,20 @@ def compile_mixed_moe_gemm2_common(
                         )
                         return s0, s1, s2, s3
 
+                    routed_b_base = (
+                        fx.Index(0) if const_expr(w_per_expert_base) else expert_b_base
+                    )
                     b0, b1 = load_cell(
-                        w_rsrc,
-                        expert_b_base,
+                        routed_w_rsrc,
+                        routed_b_base,
                         b_stride_n0,
                         w_elem_type(),
                         routed_k0_base,
                     )
                     if const_expr(is_f8_b):
                         b2, b3 = load_cell(
-                            w_rsrc,
-                            expert_b_base,
+                            routed_w_rsrc,
+                            routed_b_base,
                             b_stride_n0,
                             w_elem_type(),
                             routed_k0_base + 1,
@@ -4782,12 +4771,20 @@ def compile_mixed_moe_gemm2_common(
                             syncscope="agent",
                         )
 
-                e_vec = 2 if accumulate else min(body_tile_n // 32, 8)
+                if const_expr(need_fp8_out):
+                    # store_pair writes one e8m0 byte per fragment, so a
+                    # fragment must be exactly one 8-column MXFP8 group.
+                    e_vec = 8
+                    cshuffle_nlane = min(32, body_tile_n // 8)
+                else:
+                    e_vec = 2 if accumulate else min(body_tile_n // 32, 8)
+                    cshuffle_nlane = 32
                 rocdl.s_setprio(3)
                 c_shuffle_epilog(
                     tile_m=tile_m,
                     tile_n=body_tile_n,
                     e_vec=e_vec,
+                    cshuffle_nlane=cshuffle_nlane,
                     m_repeat=m_repeat,
                     num_acc_n=body_num_acc_n,
                     tx=tx,
@@ -4981,31 +4978,6 @@ def compile_mixed_moe_gemm2_common(
                 i32_size_expert_ids_in,
             )
 
-    cache_tag = (
-        module_name,
-        a_dtype,
-        b_dtype,
-        out_dtype,
-        tile_m,
-        tile_n,
-        tile_k,
-        doweight_stage2,
-        accumulate,
-        enable_bias,
-        model_dim_pad,
-        inter_dim_pad,
-        use_cshuffle_epilog,
-        persist_m,
-        _sort_block_m,
-        cu_num if persistent else 0,
-        waves_per_eu,
-        use_async_copy,
-        use_global_a,
-        xcd_swizzle,
-    )
-    if heterogeneous_b:
-        cache_tag += (shared_expert_id,)
-
     def _launch_mixed_moe_gemm2(
         arg_out: fx.Pointer,
         arg_x: fx.Pointer,
@@ -5026,7 +4998,6 @@ def compile_mixed_moe_gemm2_common(
         i32_size_expert_ids_in: fx.Int32,
         stream: fx.Stream,
     ):
-        _ = cache_tag
         # LDS bytes are tracked automatically by the fly SharedAllocator; no
         # manual finalize is needed.
         ctx = CompilationContext.get_current()
