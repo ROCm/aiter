@@ -35,7 +35,9 @@ Run:
 
 import csv
 import errno
+import inspect
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -78,6 +80,14 @@ FAMILIES = [
         "a8w8_mxfp8_bpreshuffle_tuned_gemm",
     ),
     (
+        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_ABPRESHUFFLE",
+        "a8w8_blockscale_abpreshuffle_tuned_gemm",
+    ),
+    (
+        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32",
+        "a8w8_blockscale_group32_tuned_gemm",
+    ),
+    (
         "AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE",
         "a4w4_mxscale_bpreshuffle_tuned_gemm",
     ),
@@ -101,7 +111,19 @@ FAMILIES = [
     ("AITER_CONFIG_GROUPED_FMOE", "tuned_grouped_fmoe"),
     ("AITER_CONFIG_GDN_K5_OPT", "chunk_gdn_h_opt_tuned"),
     ("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned"),
+    ("AITER_CONFIG_DISPATCH_COMBINE_INTRANODE", "tuned_dispatch_combine_intranode"),
+    ("AITER_CONFIG_IQ2R_GLM53", "iq2r_glm53_tuned"),
+    ("AITER_CONFIG_MEGA_MOE_TP", "mega_moe_tp_tuned"),
+    ("AITER_CONFIG_MEGA_MOE_TP_SM", "mega_moe_tp_sm_tuned"),
+    ("AITER_CONFIG_MEGA_MOE_TP_BIGM", "mega_moe_tp_bigm_tuned"),
 ]
+
+# Every family AITER_CONFIGS resolves, as (env var, tuned-file base name), read from
+# the get_config_file(...) calls in its source. test_families_cover_runtime_registry
+# compares it with FAMILIES so a newly registered family cannot go unchecked.
+_RUNTIME_FAMILY_RE = re.compile(
+    r'get_config_file\(\s*"(AITER_CONFIG_[A-Z0-9_]+)",\s*[A-Za-z0-9_]+,\s*"([a-z0-9_.]+)"'
+)
 
 
 def _cache_clear():
@@ -564,6 +586,29 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     def test_paged_mqa_logits(self):
         self._check_family("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned")
+
+    # ---- coverage: every registered family is checked -----------------------------
+
+    def test_every_family_in_families(self):
+        """Check every FAMILIES entry, so registering a family here is enough; the
+        dedicated test_* methods above keep their names for targeted runs."""
+        for env_name, name in FAMILIES:
+            with self.subTest(family=name):
+                self._check_family(env_name, name)
+
+    def test_families_cover_runtime_registry(self):
+        """FAMILIES must list every family AITER_CONFIGS resolves at runtime; a
+        family missing here is never checked for duplicate shapes."""
+        source = inspect.getsource(type(core.AITER_CONFIGS))
+        runtime = set(_RUNTIME_FAMILY_RE.findall(source))
+        self.assertTrue(runtime, "found no get_config_file(...) calls in AITER_CONFIGS")
+        missing = sorted(runtime - set(FAMILIES))
+        self.assertEqual(
+            missing,
+            [],
+            "families resolved by AITER_CONFIGS but missing from FAMILIES in "
+            f"{os.path.basename(__file__)}: {missing}",
+        )
 
 
 def _fix_real_tree():
