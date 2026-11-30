@@ -319,7 +319,6 @@ def _tuned_table(tuned_file: str) -> dict:
     return _TUNED[tuned_file]
 
 
-@functools.lru_cache(maxsize=1024)
 def iq2r_glm53_config(tokens: int, intermediate_size: int) -> IQ2RGlm53Config:
     """Config of the smallest tuned M >= ``tokens`` that can run ``tokens``.
 
@@ -328,9 +327,14 @@ def iq2r_glm53_config(tokens: int, intermediate_size: int) -> IQ2RGlm53Config:
     get_tuned_cu_nums() take part; at the same M, the row of the device CU
     count wins.
     """
+    return _iq2r_glm53_config(get_cu_num(), tokens, intermediate_size)
+
+
+@functools.lru_cache(maxsize=1024)
+def _iq2r_glm53_config(cu_num, tokens, intermediate_size) -> IQ2RGlm53Config:
     tuned_file = AITER_CONFIGS.AITER_CONFIG_IQ2R_GLM53_FILE
     table = _tuned_table(tuned_file)
-    gfx, cu_num = get_gfx(), get_cu_num()
+    gfx = get_gfx()
     rows = sorted(
         (
             (tuned_tokens, rank, tuned_cu, config)
@@ -354,6 +358,9 @@ def iq2r_glm53_config(tokens: int, intermediate_size: int) -> IQ2RGlm53Config:
                 )
             return config
     return _default_config(tokens)
+
+
+iq2r_glm53_config.cache_clear = _iq2r_glm53_config.cache_clear
 
 
 # --------------------------------------------------------------------------
