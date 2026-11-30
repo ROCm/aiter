@@ -35,8 +35,6 @@ Constraints: hidden and inter multiples of 128; any expert count, top-k and toke
 count; weights > 4 GiB ok.
 """
 
-from __future__ import annotations
-
 import functools
 import inspect
 import math
@@ -47,6 +45,7 @@ from typing import Any
 import torch
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from . import mxfp6_moe_quant as q
 from .mxfp6_moe_kernels import (
@@ -56,7 +55,14 @@ from .mxfp6_moe_kernels import (
     flydsl_mxfp6_moe_stage1,
     flydsl_mxfp6_moe_stage2,
 )
-from .mxfp6_moe_policy import Mxfp6MoeConfig, check_config, select_config, stage_bn
+from .mxfp6_moe_policy import (
+    Mxfp6MoeConfig,
+    check_config,
+    row_config,
+    row_results,
+    select_config,
+    stage_bn,
+)
 
 __all__ = [
     "MXFP6_FMT_ATTR",
@@ -269,6 +275,17 @@ def prepare_mxfp6_moe_packed_weights(
     return _prepared_layer(E, H, I, a_fmt, w_fmt, w1.device, packed)
 
 
+def _check_types(weights, config) -> None:
+    if not isinstance(weights, Mxfp6MoeWeights):
+        raise TypeError(
+            "weights must come from prepare_mxfp6_moe_weights() or "
+            "prepare_mxfp6_moe_packed_weights(), got "
+            f"{type(weights).__name__}"
+        )
+    if config is not None and not isinstance(config, Mxfp6MoeConfig):
+        raise TypeError(f"config must be Mxfp6MoeConfig, got {type(config).__name__}")
+
+
 def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
     """Raises for a call outside flydsl_mxfp6_moe's contract, before anything is
     launched: the kernels read raw pointers, so a tensor of another dtype, shape or
@@ -278,14 +295,7 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
         raise RuntimeError(
             f"flydsl_mxfp6_moe needs {' or '.join(SUPPORTED_GFX)}, got {gfx}"
         )
-    if not isinstance(weights, Mxfp6MoeWeights):
-        raise TypeError(
-            "weights must come from prepare_mxfp6_moe_weights() or "
-            "prepare_mxfp6_moe_packed_weights(), got "
-            f"{type(weights).__name__}"
-        )
-    if config is not None and not isinstance(config, Mxfp6MoeConfig):
-        raise TypeError(f"config must be Mxfp6MoeConfig, got {type(config).__name__}")
+    _check_types(weights, config)
     H = weights.model_dim
     shape = x.shape
     if (
@@ -346,7 +356,8 @@ def flydsl_mxfp6_moe(
             (select_config).
 
     Returns:
-        bf16 [T, H] on the hidden_states device.
+        bf16 [T, H] on the hidden_states device. Under torch.compile the call is
+        one aiter custom op, flydsl_mxfp6_moe_.
 
     Raises:
         RuntimeError: not on gfx950; tuned config files that repeat a shape.
@@ -359,6 +370,25 @@ def flydsl_mxfp6_moe(
             (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
             weights, or token / routed rows of 4 GiB - 4 KiB or more.
     """
+    if torch.compiler.is_compiling():
+        # the host code below reads raw pointers and the tuned config file
+        _check_types(weights, config)
+        cells = row_results(config) if config is not None else {}
+        return flydsl_mxfp6_moe_(
+            hidden_states,
+            weights.w1_frags,
+            weights.w1_scales,
+            weights.w2_frags,
+            weights.w2_scales,
+            topk_weight,
+            topk_ids,
+            weights.a_fmt,
+            weights.w_fmt,
+            cells.get("block_m", 0),
+            cells.get("h_layout", ""),
+            cells.get("kernelName1", ""),
+            cells.get("kernelName2", ""),
+        )
     x = hidden_states
     _check_call(x, weights, topk_weight, topk_ids, config)
     T, K = topk_ids.shape
@@ -436,6 +466,47 @@ def flydsl_mxfp6_moe(
     return flydsl_mxfp6_moe_combine(o, pos, topk_weight)
 
 
+def _flydsl_mxfp6_moe_fake(hidden_states: torch.Tensor, *args, **kwargs):
+    return torch.empty(
+        hidden_states.shape, dtype=torch.bfloat16, device=hidden_states.device
+    )
+
+
+@torch_compile_guard(mutates_args=[], gen_fake=_flydsl_mxfp6_moe_fake)
+def flydsl_mxfp6_moe_(
+    hidden_states: torch.Tensor,
+    w1_frags: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w2_frags: torch.Tensor,
+    w2_scales: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    a_fmt: str,
+    w_fmt: str,
+    route_m: int = 0,
+    h_layout: str = "",
+    kernel1: str = "",
+    kernel2: str = "",
+) -> torch.Tensor:
+    """flydsl_mxfp6_moe as the aiter custom op torch.compile records: the layer as
+    its four tensors and formats, the config as the cells of a tuned row that names
+    it (mxfp6_moe_policy.row_results; route_m 0 = None)."""
+    config = None
+    if route_m:
+        config = row_config(
+            {
+                "block_m": route_m,
+                "h_layout": h_layout,
+                "kernelName1": kernel1,
+                "kernelName2": kernel2,
+            }
+        )
+    weights = _layer(w1_frags, w2_frags, w1_scales, w2_scales, a_fmt, w_fmt)
+    return flydsl_mxfp6_moe(
+        hidden_states, weights, topk_weight, topk_ids, config=config
+    )
+
+
 # fused_moe arguments of a MXFP6 call that this path reads
 _FUSED_MOE_READ = (
     "hidden_states",
@@ -502,7 +573,14 @@ def _tagged_weights(w1, w2, w1_scale, w2_scale) -> Mxfp6MoeWeights:
             f"{MXFP6_FMT_ATTR} must be (a_fmt, w_fmt) with a_fmt one of "
             f"{tuple(q.FORMATS)} and w_fmt of {_W_FMTS}, got {fmt!r}"
         )
-    a_fmt, w_fmt = fmt
+    return _layer(w1, w2, w1_scale, w2_scale, *fmt)
+
+
+def _layer(w1, w2, w1_scale, w2_scale, a_fmt: str, w_fmt: str) -> Mxfp6MoeWeights:
+    """The prepared layer of its four tensors, for a_fmt activations and w_fmt
+    weights. Raises ValueError unless they are the four tensors of one prepared
+    layer: the kernels read raw pointers."""
+    _check_formats(a_fmt, w_fmt)
     if w1_scale is None or w2_scale is None:
         raise ValueError(
             "MXFP6 weights take w1_scale and w2_scale, the w1_scales and w2_scales "
@@ -547,8 +625,11 @@ def _tagged_weights(w1, w2, w1_scale, w2_scale) -> Mxfp6MoeWeights:
         w2_scales=w2_scale,
         slab_n1=bn1,
         slab_n2=bn2,
-        w1_bytes=w1.nbytes + w1_scale.nbytes,
-        w2_bytes=w2.nbytes + w2_scale.nbytes,
+        # not nbytes: torch.compile(dynamic=True) traces this with symbolic strides
+        w1_bytes=w1.numel() * w1.element_size()
+        + w1_scale.numel() * w1_scale.element_size(),
+        w2_bytes=w2.numel() * w2.element_size()
+        + w2_scale.numel() * w2_scale.element_size(),
     )
 
 

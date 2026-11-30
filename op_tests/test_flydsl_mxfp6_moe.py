@@ -1566,6 +1566,21 @@ def test_fused_moe(tokens, hidden, inter, experts, topk, wfmt, afmt):
         assert torch.equal(
             fused(**{name: value}), want
         ), f"fused_moe {name}={value}: output bits differ from the op's"
+    # torch.compile records each call as one custom op, flydsl_mxfp6_moe_
+    cfg = _config(st, tokens, topk)
+    compiled = {
+        "flydsl_mxfp6_moe": (lambda x: flydsl_mxfp6_moe(x, st, w, ids), want),
+        "flydsl_mxfp6_moe config=": (
+            lambda x: flydsl_mxfp6_moe(x, st, w, ids, config=cfg),
+            flydsl_mxfp6_moe(x, st, w, ids, config=cfg),
+        ),
+        "fused_moe": (lambda x: fused(hidden_states=x), want),
+    }
+    for name, (fn, bits) in compiled.items():
+        torch._dynamo.reset()
+        assert torch.equal(
+            torch.compile(fn, fullgraph=True, dynamic=True)(x), bits
+        ), f"torch.compile({name}): output bits differ from the eager call's"
     # alternating rounds: the two are compared within this process
     us_d, us_f = [], []
     for _ in range(3):
