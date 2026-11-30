@@ -76,7 +76,10 @@ ATH_OFF = OCHC_OFF + OWN_SLOTS * CHQ_MAX
 PGRAB_OFF = ATH_OFF + OWN_SLOTS * WORLD
 PRGRAB_OFF = PGRAB_OFF + OWN_SLOTS * 2
 PGCNT_OFF = PRGRAB_OFF + OWN_SLOTS * 2
-FLAG_WORDS = PGCNT_OFF + OWN_SLOTS * 2 * GCNT_Q
+# p2d (dynamic phase-2 rows of the fused kernel): per-slot (grab counter, done counter), local, zeroed by the last
+# workgroup of every call
+P2D_OFF = PGCNT_OFF + OWN_SLOTS * 2 * GCNT_Q
+FLAG_WORDS = P2D_OFF + 64 * 2
 
 
 def _ld16(base_i64, pack):

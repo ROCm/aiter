@@ -195,12 +195,12 @@ from aiter.ops.flydsl.kernels.comm.transport import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
 from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_WGS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
-                              ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16, GP_OFF, HF_OFF, TS_EV, TS_OFF, OCNT_OFF, HCNT_OFF, GCNT_OFF, GCNT_Q, GRAB_OFF, RGRAB_OFF, OCHC_OFF, OWN_SLOTS, OCHF_OFF, OWN_H, OWN_RS,
+                              ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16, GP_OFF, HF_OFF, TS_EV, TS_OFF, OCNT_OFF, HCNT_OFF, GCNT_OFF, GCNT_Q, GRAB_OFF, RGRAB_OFF, OCHC_OFF, OWN_SLOTS, OCHF_OFF, OWN_H, OWN_RS, P2D_OFF,
                               OWNF_OFF, SCNT_OFF, ATH_OFF, PGRAB_OFF, PRGRAB_OFF, PGCNT_OFF)
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm", "gpf")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm", "gpf", "p2d")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -280,6 +280,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     CPQ_L = bool(kn.get("cpq_l", 0))
     NOSTART = bool(kn.get("nostart", 0))
     assert not NOSTART or CPQ, "nostart needs cpq"
+    # sync1's arrival epoch and cpq's per-slot call epoch disagree: TP8 gate fail (prefix_out exact 0.9949) and the next
+    # configs of the same slot hung (runs/1130_071906_exact8_ab7_read_M4096_v8)
+    assert not (SYNC1 and CPQ), "sync1 with cpq: the two epochs of the slot disagree"
     assert not CPQ_L or CPQ, "cpq_l needs cpq"
     assert not CPQ or (RSW < NWG and not (CPIN or RS_DIRECT or ROWWISE)), "cpq: LDS reduce-scatter with idle WGs"
     LSYNC = int(kn.get("lsync", 0))
@@ -309,6 +312,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     OVL = int(kn.get("ovl", 0))
     PM = bool(kn.get("pm", 0))
     GPF = bool(kn.get("gpf", 0))
+    P2D = bool(kn.get("p2d", 0))
+    assert not P2D or not (ROWWISE or PF_S or PRE_BANK or int(kn.get("ag", 0)) or int(kn.get("own", 0))
+                           or int(kn.get("p2_wgs", 0)) or int(kn.get("split", 0))), "p2d: plain grid-barrier row loop only"
     assert not GPF or (int(kn.get("gs", 0)) and BPRE and PS_ROUND and not (PS_LAST or AG or TWO_PASS)), \
         "gpf: gs readers on the bpre + ps_round path"
     assert not PM or (int(kn.get("own", 0)) in (2, 4) and (int(kn.get("gs", 0)) or RSD) and BPRE and RSW < NWG), \
@@ -1623,6 +1629,30 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         if row < fx.Int32(M):
                             row_body(row, turn, None)
                         turn = turn + fx.Int32(1)
+                elif const_expr(P2D):
+                    # dynamic rows: the first row is bid, every later one is grabbed from a local counter (the grab
+                    # is issued before the row's loads and read after them, so its latency hides behind the row);
+                    # the last workgroup to finish zeroes the counters for the next call on this rank (stream order)
+                    p2_cnt = faddr(fx.Int32(P2D_OFF + GB * 2))
+                    p2_done = faddr(fx.Int32(P2D_OFF + GB * 2 + 1))
+                    turn = fx.Int32(0)
+                    row = bid + fx.Int32(M if DIAG in (1, 5, 6, 7) else 0)
+                    while row < fx.Int32(M):
+                        p2_nx = fx.Int32(0)
+                        if tid == fx.Int32(0):
+                            p2_nx = fx.Int32(C.atomic_add_agent_one_as(p2_cnt, 1))
+                        row_body(row, turn, None)
+                        if tid == fx.Int32(0):
+                            fx.ptr_store(p2_nx, sh + (turn % fx.Int32(2)).to(fx.Int64))
+                        rocdl.s_waitcnt(lgkmcnt=0)
+                        rocdl.s_barrier()
+                        row = fx.Int32(sh[turn % fx.Int32(2)]) + fx.Int32(NWG)
+                        turn = turn + fx.Int32(1)
+                    if tid == fx.Int32(0):
+                        p2_d = fx.Int32(C.atomic_add_agent_one_as(p2_done, 1))
+                        if p2_d == fx.Int32(NWG - 1):
+                            C.store_i32_global_system_monotonic(p2_cnt, fx.Int32(0))
+                            C.store_i32_global_system_monotonic(p2_done, fx.Int32(0))
                 else:
                     turn = fx.Int32(TURNS if DIAG in (1, 5, 6, 7) else (1 if PRE_BANK else 0))
                     while turn < fx.Int32(TURNS):
