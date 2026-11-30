@@ -410,6 +410,28 @@ def _run_input_validation():
     )
 
 
+def _run_gate_out_width_rejected():
+    """gate_out needs n_pad >= lowrank + hc_count; rejected before any launch."""
+    inp = _make_inputs(8, seed=25)
+    for n_pad in (LOWRANK, LOWRANK + HC - 1):
+        w_dn = torch.zeros(n_pad, HC * HS, device="cuda", dtype=torch.bfloat16)
+        _expect_value_error(
+            f"validation[gate_out_n_pad={n_pad}]",
+            lambda w_dn=w_dn: flydsl_k1_combine_norm_down(
+                inp["residual"],
+                inp["block_output"],
+                inp["injection"].float(),
+                inp["norm_weight"],
+                w_dn,
+                LOWRANK,
+                HC,
+                EPS,
+                finished_gate=True,
+                gate_out=torch.empty(8, HC, device="cuda", dtype=torch.float32),
+            ),
+        )
+
+
 def _run_zero_tokens():
     """``M=0`` returns correctly shaped empty outputs without launching."""
     inp = _make_inputs(0, seed=23)
@@ -465,6 +487,25 @@ def _run_k2_override_limits():
                 lora, r2, rrms, norm_weight, w_up, HC, **cfg
             ),
         )
+    # Register-branch modes share the tile validator: thread count, zero and
+    # negative geometry are rejected before the tokens % block_m check.
+    full_norm0 = torch.zeros(HC * HS, device="cuda").bfloat16()
+    reg_cases = {
+        "threads": {"block_m": 256, "block_n": 64, "m_waves": 8, "n_waves": 4},
+        "zero": {"block_m": 0, "block_n": 64, "m_waves": 1, "n_waves": 1},
+        "negative": {"block_m": 64, "block_n": -64, "m_waves": 1, "n_waves": 1},
+        "combined_n_waves": {"block_m": 64, "block_n": 64, "m_waves": 1, "n_waves": 2},
+    }
+    for name, cfg in reg_cases.items():
+        for mode in ("combined", "separate"):
+            if name == "combined_n_waves" and mode != "combined":
+                continue
+            _expect_value_error(
+                f"k2_register_override[{name},{mode}]",
+                lambda cfg=cfg, mode=mode: flydsl_up_gate_mix_norm(
+                    lora, r2, rrms, full_norm0, w_up_il, HC, branch_mode=mode, **cfg
+                ),
+            )
     # The register-branch kernel hardcodes hidden=10240, a full-width norm and
     # lowrank=320; anything else must be rejected rather than read out of bounds.
     reg = {"block_m": 64, "block_n": 64, "m_waves": 1, "n_waves": 1}
@@ -2080,6 +2121,18 @@ def _run_prepared_weights_validation():
         "merged ndim": {"merged": prep.merged.reshape(-1)},
         "merged columns": {"merged": prep.merged[:, :5120]},
         "cpu tensor": {"w_down": prep.w_down.cpu()},
+        "cpu w_inject": {"w_inject": prep.w_inject.cpu()},
+        "w_down dtype": {"w_down": prep.w_down.float()},
+        "w_up dtype": {"w_up": prep.w_up.float()},
+        "merged dtype": {"merged": prep.merged.float()},
+        "norm_w dtype": {"norm_w": prep.norm_w.half()},
+        "w_inject dtype": {"w_inject": prep.w_inject.float()},
+        "w_down transposed": {"w_down": prep.w_down.t().contiguous().t()},
+        "w_up non-contiguous": {"w_up": prep.w_up.t().contiguous().t()},
+        "norm_w non-contiguous": {"norm_w": torch.cat([prep.norm_w, prep.norm_w])[::2]},
+        "norm_w shape": {"norm_w": prep.norm_w[:5120]},
+        "w_up shape": {"w_up": prep.w_up[:5120]},
+        "w_up_interleaved dtype": {"w_up_interleaved": prep.w_up_interleaved.float()},
     }
     for label, kw in bad.items():
         try:
@@ -2813,6 +2866,7 @@ def main():
     _run_input_validation()
     _run_zero_tokens()
     _run_k2_override_limits()
+    _run_gate_out_width_rejected()
     _run_side_stream_pressure()
     _run_skinny_publication_stress()
     _run_untuned_hidden()

@@ -2292,6 +2292,12 @@ def flydsl_k1_combine_norm_down(
     if gate_out is not None:
         if not finished_gate:
             raise ValueError("gate_out requires finished_gate=True")
+        n_pad = w_dn_merged.shape[0]
+        if n_pad < lowrank + hc_count:
+            raise ValueError(
+                f"gate_out needs n_pad >= lowrank + hc_count = "
+                f"{lowrank + hc_count}, got n_pad={n_pad}"
+            )
         gate_rows = gate_out.shape[0] if gate_out.ndim == 2 else 0
         if gate_rows not in (tokens, rows):
             raise ValueError("gate_out rows must match real or padded tokens")

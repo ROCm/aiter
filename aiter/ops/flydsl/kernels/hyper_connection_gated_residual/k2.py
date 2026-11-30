@@ -59,37 +59,54 @@ def _validate_w_up(
 
 @lru_cache(maxsize=256)
 def _k2_tile_error(
-    arch, stream_dim, lowrank, block_m, block_n, m_waves, n_waves
+    arch,
+    stream_dim,
+    lowrank,
+    block_m,
+    block_n,
+    m_waves,
+    n_waves,
+    branch_mode="branchwise",
 ) -> str | None:
     """Why a K2 tile cannot be built or launched for this shape, else ``None``.
 
-    Covers tiling divisibility plus the workgroup, LDS and register limits.
+    Common checks (tiling divisibility, workgroup size) apply to every branch
+    mode; the branchwise kernel adds gated-mean, LDS and register limits and the
+    register-branch kernels add only the combined n_waves rule (no register
+    estimate: the formula was unverified and rejected a validated row).
     """
-    if min(block_m, block_n, m_waves, n_waves) <= 0:
-        return "tile sizes and wave counts must be positive"
+    ints = (stream_dim, lowrank, block_m, block_n, m_waves, n_waves)
+    if any(type(v) is not int or v <= 0 for v in ints):
+        return "tile sizes, wave counts and shape dims must be positive ints"
     mma = mfma_bf16(arch)
     block_threads = m_waves * n_waves * 64
     if block_m % (m_waves * mma.mma_m) or block_n % (n_waves * mma.mma_n):
         return "block_m/block_n must be multiples of waves * MFMA tile"
     if lowrank % mma.mma_k or stream_dim % block_n or block_n % VEC:
         return "lowrank, stream_dim and block_n must tile evenly"
-    if (block_m * (block_n // VEC)) % block_threads:
-        return "the gated-mean tile must divide evenly across threads"
     if block_threads > _MAX_BLOCK_THREADS:
         return f"{block_threads} threads exceed {_MAX_BLOCK_THREADS}"
-    lds_bytes = block_m * block_n * 4
-    lds_cap = get_lds_capacity_bytes(arch)
-    if lds_bytes > lds_cap:
-        return f"the gate tile needs {lds_bytes} B LDS > {lds_cap} B"
-    # Each lane holds its A and B fragments (bf16, two per register), its gate
-    # fragment and the gated-mean accumulators (f32).
-    a_regs = block_m * lowrank // (m_waves * 64) // 2
-    b_regs = block_n * lowrank // (n_waves * 64) // 2
-    gate_regs = block_m * block_n // block_threads
-    acc_regs = (block_m * (block_n // VEC) // block_threads) * VEC
-    regs = a_regs + b_regs + gate_regs + acc_regs
-    if regs > _MAX_REGS_PER_LANE:
-        return f"~{regs} registers per lane > {_MAX_REGS_PER_LANE}"
+    if branch_mode == "branchwise":
+        if (block_m * (block_n // VEC)) % block_threads:
+            return "the gated-mean tile must divide evenly across threads"
+        lds_bytes = block_m * block_n * 4
+        lds_cap = get_lds_capacity_bytes(arch)
+        if lds_bytes > lds_cap:
+            return f"the gate tile needs {lds_bytes} B LDS > {lds_cap} B"
+        # Each lane holds its A and B fragments (bf16, two per register), its
+        # gate fragment and the gated-mean accumulators (f32).
+        a_regs = block_m * lowrank // (m_waves * 64) // 2
+        b_regs = block_n * lowrank // (n_waves * 64) // 2
+        gate_regs = block_m * block_n // block_threads
+        acc_regs = (block_m * (block_n // VEC) // block_threads) * VEC
+        regs = a_regs + b_regs + gate_regs + acc_regs
+        if regs > _MAX_REGS_PER_LANE:
+            return f"~{regs} registers per lane > {_MAX_REGS_PER_LANE}"
+        return None
+    if branch_mode not in ("combined", "separate"):
+        return f"unknown branch_mode {branch_mode!r}"
+    if branch_mode == "combined" and n_waves != 1:
+        return "combined requires n_waves == 1"
     return None
 
 
@@ -464,6 +481,7 @@ def _up_gate_mix_norm(
         tuned["block_n"],
         tuned["m_waves"],
         tuned["n_waves"],
+        branch_mode,
     ):
         tuned = None
     block_m, block_n, m_waves, n_waves = _resolve_up_gate_cfg(
@@ -474,22 +492,19 @@ def _up_gate_mix_norm(
         m_waves,
         n_waves,
     )
+    if type(grid_swap) is not int or grid_swap not in (0, 1):
+        raise ValueError(f"grid_swap must be 0 or 1, got {grid_swap!r}")
+    err = _k2_tile_error(
+        arch, stream_dim, lowrank, block_m, block_n, m_waves, n_waves, branch_mode
+    )
+    if err is not None:
+        raise ValueError(f"invalid K2 tile {block_m}x{block_n} ({branch_mode}): {err}")
     if tokens % block_m:
         raise ValueError(
             f"tokens={tokens} must be a multiple of block_m={block_m}; pad the "
             "rows to a multiple of 64"
         )
     if branch_mode != "branchwise":
-        if (
-            branch_mode not in ("combined", "separate")
-            or block_m % (16 * m_waves)
-            or block_n % (16 * n_waves)
-            or stream_dim % block_n
-            or (branch_mode == "combined" and n_waves != 1)
-            or type(grid_swap) is not int
-            or grid_swap not in (0, 1)
-        ):
-            raise ValueError("illegal register-branch K2 geometry")
         # The register-branch kernel hardcodes these (10240-wide r2 view, 4
         # branches, 320-wide A tile, gfx950-only bf16 MFMA atom).
         if (
@@ -509,12 +524,6 @@ def _up_gate_mix_norm(
         )
         _run_compiled(launch, lora, r2, rrms, w, w_up, block_input, fx.Stream(stream))
     else:
-        err = _k2_tile_error(
-            arch, stream_dim, lowrank, block_m, block_n, m_waves, n_waves
-        )
-        if err is not None:
-            raise ValueError(f"invalid K2 tile {block_m}x{block_n}: {err}")
-
         launch = _build_up_gate_mix_norm(
             hc_count,
             stream_dim,

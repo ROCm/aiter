@@ -213,18 +213,16 @@ def seam_k2_legal(k2, padded):
             return False
         if gs and k2.get("branch_mode") not in ("separate", "combined"):
             return False
+        if bm not in (16, 32, 64) or padded % bm:
+            return False
+        # Seam geometry is gfx950-only: 4 x 2560 stream, 320-wide low rank.
+        from .k2 import _k2_tile_error
+
         return (
-            bm in (16, 32, 64)
-            and padded % bm == 0
-            and bm % (16 * mw) == 0
-            and bn % (16 * nw) == 0
-            and 2560 % bn == 0
-            and bn % 8 == 0
-            and (
-                k2.get("branch_mode", "branchwise") != "branchwise"
-                or (bm * (bn // 8)) % (mw * nw * 64) == 0
+            _k2_tile_error(
+                "gfx950", 2560, 320, bm, bn, mw, nw, k2.get("branch_mode", "branchwise")
             )
-            and (k2.get("branch_mode") != "combined" or nw == 1)
+            is None
         )
     except (KeyError, TypeError, ZeroDivisionError):
         return False

@@ -12,7 +12,10 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .kernels.hyper_connection_gated_residual.common import _build_deferred_reduce_gate
+from .kernels.hyper_connection_gated_residual.common import (
+    _build_deferred_reduce_gate,
+    check_tensor,
+)
 from .kernels.hyper_connection_gated_residual.k1 import (
     _build_combine_only,
     _build_down_deferred_partial_pipe,
@@ -149,24 +152,42 @@ class HcSeamPreparedWeights:
     def __post_init__(self):
         # Hand-built or dataclasses.replace'd objects reach the kernels unchecked
         # otherwise: the deferred path reads w_down/w_inject, the 4-launch path merged.
-        if self.has_next_gate != (self.w_inject is not None):
-            raise ValueError("has_next_gate must match the presence of w_inject")
-        if tuple(self.w_up_interleaved.shape) != (160, 4, 16, 320):
-            raise ValueError("w_up_interleaved must have shape [160,4,16,320]")
-        if tuple(self.w_down.shape) != (_LOWRANK, _HIDDEN):
-            raise ValueError("w_down must have shape [320,10240]")
-        if self.w_inject is not None and tuple(self.w_inject.shape) != (_HC, _HIDDEN):
-            raise ValueError("w_inject must have shape [4,10240]")
-        rows = _LOWRANK + _HC * self.has_next_gate
-        if (
-            self.merged.ndim != 2
-            or self.merged.shape[0] < rows
-            or (self.merged.shape[1] != _HIDDEN)
-        ):
-            raise ValueError("merged must have shape [>=n_rows,10240]")
-        for name in ("norm_w", "merged", "w_up_interleaved", "w_up", "w_down"):
-            if getattr(self, name).device != self.device:
-                raise ValueError(f"{name} must be on the prepared device")
+        _validate_prepared_weights(self)
+
+
+def _validate_prepared_weights(p):
+    """Every tensor field: exact shape, accepted dtype, row-major, one CUDA device."""
+    if type(p.has_next_gate) is not bool:
+        raise ValueError("has_next_gate must be a bool")
+    if p.has_next_gate != (p.w_inject is not None):
+        raise ValueError("has_next_gate must match the presence of w_inject")
+    if not isinstance(p.device, torch.device) or p.device.type != "cuda":
+        raise ValueError("prepared weights must live on a CUDA device")
+    # `merged` keeps w_down, then w_inject rows, then zero padding; its row count
+    # may exceed the minimum (tiled K1 pads to 16), never fall short.
+    if p.merged.ndim != 2:
+        raise ValueError("merged must be 2-D [n_pad,10240]")
+    n_pad = p.merged.shape[0]
+    if n_pad < _LOWRANK + _HC * p.has_next_gate:
+        raise ValueError("merged must have shape [>=n_rows,10240]")
+    fields = [
+        ("norm_w", p.norm_w, (_HIDDEN,), (torch.bfloat16, torch.float32)),
+        ("merged", p.merged, (n_pad, _HIDDEN), (torch.bfloat16,)),
+        (
+            "w_up_interleaved",
+            p.w_up_interleaved,
+            (_HIDDEN // 64, _HC, 16, _LOWRANK),
+            (torch.bfloat16,),
+        ),
+        ("w_up", p.w_up, (_HIDDEN, _LOWRANK), (torch.bfloat16,)),
+        ("w_down", p.w_down, (_LOWRANK, _HIDDEN), (torch.bfloat16,)),
+    ]
+    if p.w_inject is not None:
+        fields.append(("w_inject", p.w_inject, (_HC, _HIDDEN), (torch.bfloat16,)))
+    for name, t, shape, dtypes in fields:
+        if t.dtype not in dtypes:
+            raise ValueError(f"{name} must have dtype in {dtypes}, got {t.dtype}")
+        check_tensor(name, t, shape, p.device, dtype=t.dtype)
 
 
 def hc_seam_prepare_weights(norm_w, w_down, w_up, w_inject_next=None):
