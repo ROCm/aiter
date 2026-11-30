@@ -95,7 +95,10 @@ from aiter.aot.flydsl.common import (
 )
 
 # Jobs one worker replays in turn: they share tuned-table loads and kernels.
-_JOBS_PER_WORKER = 16
+# Few, as neighbours can all be slow (16 large-K 8-wave GEMM rows took a worker
+# ~4 min, while the rest of the replay was done in under 3); one per worker
+# would leave the pool's dispatch the bottleneck.
+_JOBS_PER_WORKER = 4
 _MAX_REASONS = 10
 
 
