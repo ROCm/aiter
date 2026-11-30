@@ -89,6 +89,7 @@ class WmmaKernelInstance:
     early_b: bool = False
     fused_splitk: bool = False
     l2_prefetch: int = 0
+    split_fence: bool = False
 
     def name_for(self, a_preshuffle: bool = False) -> str:
         return (
@@ -104,6 +105,7 @@ class WmmaKernelInstance:
                 else ("_ea" if self.early_a else ("_eb" if self.early_b else ""))
             )
             + (f"_pf{self.l2_prefetch}" if self.l2_prefetch else "")
+            + ("_sf" if self.split_fence else "")
         )
 
     @property
@@ -400,6 +402,52 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
                     early_b=early_b,
                     l2_prefetch=1,
                 )
+                idx += 1
+    # After every established ID: two-slot compute kernels with the split
+    # pipeline fence (_sf). The refill of a freed slot no longer waits for the
+    # previous refill to land, so two loads are in flight instead of one; a
+    # second barrier per refill is the cost, which four-slot pipelines and
+    # L2-prefetch ones do not repay, so they get no _sf variant.
+    nb2_profiles = [p for p in _COMPUTE_PROFILES if p[5] == 2]
+    for tm, tn, tk, mw, nw, nb in nb2_profiles:
+        for cm, cn in (*_COMPUTE_CLUSTERS, *_COMPUTE_UNCLUSTERED):
+            for early_a, early_b in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            ):
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, 1, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    early_a=early_a,
+                    early_b=early_b,
+                    split_fence=True,
+                )  # fmt: skip
+                idx += 1
+            for ps in _PERSISTENT_N_TILES:
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, 1, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    persistent_n_tiles=ps,
+                    split_fence=True,
+                )  # fmt: skip
+                idx += 1
+    for tm, tn, tk, mw, nw, nb in _NARROW_N_COMPUTE_PROFILES:
+        for cm, cn in _NARROW_N_COMPUTE_CLUSTERS:
+            for early_a, early_b in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            ):
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, 1, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    early_a=early_a,
+                    early_b=early_b,
+                    split_fence=True,
+                )  # fmt: skip
                 idx += 1
     return kl
 
