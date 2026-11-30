@@ -21,8 +21,9 @@ from aiter.ops.mha_v4_quant import (
 
 from .attention_a2a_intranode import packed_buffer_sizes
 from .attention_a2a_profiles import attention_a2a_profile
+from .kernels.attention_a2a_codecs import K_FP6_RECORD_BYTES
+from .kernels.qk_prep import HEAD_DIM
 
-HEAD_DIM = 128
 TILE_TOKENS = 128  # K/V tile of the MHA's packed K and V layouts
 
 # Payload bits per value.
@@ -59,12 +60,8 @@ class RoleLayout:
     multiplier: float  # folded into Q before MX quantization
     ranges: list = field(default_factory=list)
     stage_bytes: int = 0
-    trimmed: bool = (
-        False  # tokens at or past `sequence` are masked, as the op's direct K/V
-    )
-    # Tiled K/V: tiles per head in the receive buffers, this rank's first tile, and the
-    # staging bytes per head; FP6 K stages one record before its first tile.
-    tiles: int = 0
+    # Tiled K/V: this rank's first tile and the staging bytes per head; FP6 K stages one
+    # record before its first tile.
     first_tile: int = 0
     head_stage: int = 0
     # The profile's V pack; V_FOR_FP6_P permutes V tokens within 64-token frames.
@@ -105,7 +102,6 @@ def role_layouts(
             scale_bytes=sizes.scale_storage[role],
             scale_view_bytes=sizes.scale[role],
             multiplier=q_multiplier if role == 0 else 1.0,
-            trimmed=trimmed and role > 0,
             v_pack=profile.v_pack if role == 2 else AttentionPack.DEFAULT,
         )
         last = min(first + seq_local, layout.sequence)
@@ -137,7 +133,7 @@ def role_layouts(
             tiles = (layout.sequence + TILE_TOKENS - 1) // TILE_TOKENS
             t0, t1 = first // TILE_TOKENS, (last + TILE_TOKENS - 1) // TILE_TOKENS
             record, scale_record = _tile_records(role, codec)
-            layout.tiles, layout.first_tile = tiles, t0
+            layout.first_tile = t0
             if role == 1 and codec == "mxfp6":
                 # A record's last byte (the last field of its scale image B) is the next
                 # tile's first scale. So a rank fills the byte before its first tile,
@@ -193,7 +189,8 @@ def role_layouts(
 def _tile_records(role, codec):
     """Payload and scale bytes per (head, 128-token tile) of a tiled K/V layout."""
     if role == 1 and codec == "mxfp6":
-        return 17408, 0  # scale images inside the record, token-major scales beside it
+        # The scale images are inside the record, token-major scales beside it.
+        return K_FP6_RECORD_BYTES, 0
     if role == 1 and codec == "mxfp4":
         return 8192, 0
     if role == 2 and codec == "mxfp4":

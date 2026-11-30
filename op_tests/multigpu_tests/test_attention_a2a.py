@@ -43,6 +43,7 @@ class _PackedCase(NamedTuple):
     v_pack: AttentionPack = AttentionPack.DEFAULT
     valid_trim: int = 0
     force_sw_fp6: bool = False
+    row_scaled: bool = False
 
 
 _NATIVE_CASES = (
@@ -76,6 +77,10 @@ _PACKED_CASES = (
     _PackedCase(
         "mxfp4-mxfp6_p-valid", "mxfp4", "mxfp6_p", AttentionPack.V_FOR_FP6_P, 176
     ),
+    # row_scaled_qk: Q and K rows times an FP32 factor, without the op's Hadamard, as the
+    # pre-attention monokernel's test builds the op.
+    _PackedCase("int8-e4m3-row-scaled", "int8", "e4m3", row_scaled=True),
+    _PackedCase("e4m3-e4m3-row-scaled", "e4m3", "e4m3", row_scaled=True),
 )
 RECIPES = (
     "bf16",
@@ -171,11 +176,18 @@ def _input(rank, heads, sequence, device, salt=0, outliers=True):
     return value.contiguous()
 
 
-def _submit_roles(op, inputs):
+def _row_scale(rank, sequence, device):
+    """Positive FP32 factors per local row, like a Q/K norm's row factor."""
+    generator = torch.Generator(device="cpu").manual_seed(2207 + rank)
+    return (0.25 + 1.5 * torch.rand(sequence, generator=generator)).to(device)
+
+
+def _submit_roles(op, inputs, row_scales=None):
     parity = op._epoch % 2
     results = []
     for role, value in enumerate(inputs):
-        result = op.submit_role(role, value)
+        row_scale = row_scales[role] if row_scales is not None and role < 2 else None
+        result = op.submit_role(role, value, row_scale=row_scale)
         results.append(result)
     if not op.return_packed:
         return result
@@ -489,9 +501,19 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
         "mxfp6": (quantize_mxfp6_q, quantize_mxfp6_k, None),
         "mxfp8": (quantize_mxfp8_q, quantize_mxfp8_k, quantize_fp8),
     }
+    row_scales = None
+    if case.row_scaled:
+        row_scales = tuple(
+            _row_scale(rank + 47 * role, sequence, device) for role in range(2)
+        )
+        # Without the Hadamard, E4M3 Q/K pack as V does.
+        packers["e4m3"] = (quantize_fp8, quantize_fp8, quantize_fp8)
     codecs = (qk_codec, qk_codec, v_codec)
     references = []
     for role, (codec, value) in enumerate(zip(codecs, inputs, strict=True)):
+        if row_scales is not None and role < 2:
+            # The op multiplies the BF16 rows by their factors in FP32 before the amax.
+            value = value.float() * row_scales[role][None, :, None, None]
         full = _full_bshd(value, rank, world_size)
         if role:
             full = full[:, :valid_kv_len]
@@ -518,10 +540,11 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             v_pack=v_pack,
             return_packed=True,
             softmax_scale=softmax_scale,
-            hadamard=True,
+            hadamard=not case.row_scaled,
             valid_kv_len=valid_kv_len,
+            row_scaled_qk=case.row_scaled,
         )
-        payloads, scales = _submit_roles(op, inputs)
+        payloads, scales = _submit_roles(op, inputs, row_scales)
         torch.cuda.synchronize()
     finally:
         if saved_sw is None:
@@ -634,7 +657,7 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             torch.zeros_like(payloads[2][payload_bytes:]),
             f"{name} V slack",
         )
-    if qk_codec == "e4m3" and not case.valid_trim:
+    if qk_codec == "e4m3" and not case.valid_trim and not case.row_scaled:
         _check_e4m3_scale_rounding(
             op,
             rank,
@@ -645,7 +668,7 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             inputs[2],
             quantize_fp8_rotated,
         )
-    return op, lambda: _submit_roles(op, inputs)
+    return op, lambda: _submit_roles(op, inputs, row_scales)
 
 
 def _check_valid_kv_rejections(rank, world_size, op_cls):

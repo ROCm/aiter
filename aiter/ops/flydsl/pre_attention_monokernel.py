@@ -5,9 +5,11 @@
 
 One persistent kernel per call computes the fused Q/K/V projection, applies the model's Q/K
 prep (``PrepSpec``), quantizes Q, K and V into an Attention A2A profile and sends the
-all-to-all as SDMA copies from inside the kernel. Each rank receives the packed MHA-v4
-buffers that ``AttentionA2AIntraNodeOp(return_packed=True)`` returns for the same profile
-and inputs, byte for byte, so the MHA path is unchanged.
+all-to-all as SDMA copies from inside the kernel. Each rank receives, byte for byte, the
+packed MHA-v4 buffers that ``AttentionA2AIntraNodeOp(return_packed=True, hadamard=False)``
+returns for the same profile when it is given the prepped projections, so the MHA path is
+unchanged. The op's own Hadamard (``hadamard=True``) is the Sylvester-order WHT, a different
+rotation from the prep's DPP-ordered one, so a default op does not give the same bytes.
 
 The projection's GEMM hosts the transport as hooks (``kernels/gemm_hooks.py``,
 ``kernels/pre_attention_monokernel_hooks.py``). ``gemm`` picks the host: the INT8 4-wave
@@ -16,6 +18,7 @@ GEMM (``"int8"``) or the MXFP6 A6W6 4-wave GEMM (``"a6w6"``).
 
 import hashlib
 import os
+import warnings
 
 import flydsl.expr as fx
 import torch
@@ -35,13 +38,15 @@ from .kernels import (
 # Callers pack the fused weight for gemm="a6w6" in this row order.
 from .kernels.gemm_a6w6_4wave_host import host_weight_order  # noqa: F401
 from .kernels.gemm_hooks import GemmHooks
-from .kernels.qk_prep import HEAD_DIM, PrepSpec
+from .kernels.qk_prep import HEAD_DIM, Hadamard, PrepSpec
 from .kernels.tensor_shim import _run_compiled
 from .pre_attention_monokernel_layout import role_layouts
 
 # The host GEMMs by name; each host's own block sizes set the session's block counts.
 HOSTS = {"int8": gemm_a8w8_int8_4wave, "a6w6": gemm_a6w6_4wave_host}
 GEMMS = tuple(HOSTS)
+# A CU mask can leave workgroups of the persistent kernel without a CU.
+_CU_MASK_ENV = ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
 
 
 class _DeviceBytes:
@@ -66,6 +71,9 @@ def pre_attention_monokernel_unsupported(
     ``rows`` are the tokens per rank, ``heads`` the heads of one role before the exchange,
     ``K`` the projection's input width, ``gemm`` the host GEMM. Callers fall back to the
     unfused path on a reason.
+
+    Precondition: the ``world_size`` ranks are on one node. This function cannot see the
+    group; the constructor checks that every rank reaches every peer by load/store.
     """
     if gemm not in GEMMS:
         return f"gemm must be one of {GEMMS}, got {gemm!r}"
@@ -83,10 +91,25 @@ def pre_attention_monokernel_unsupported(
         return f"profile must be a name or an AttentionA2AProfile, got {profile!r}"
     if prep is not None and not isinstance(prep, PrepSpec):
         return f"prep must be a PrepSpec, got {prep!r}"
+    if prep is not None and prep.hadamard != profile.hadamard:
+        return (
+            f"the prep's Hadamard ({prep.hadamard}) must follow profile "
+            f"{profile.name}'s ({profile.hadamard})"
+        )
+    if (
+        prep is not None
+        and prep.hadamard
+        and Hadamard.gain not in prep.gains().values()
+    ):
+        return (
+            "a Hadamard prep needs a column op before it, such as a norm's weight, to "
+            "take its 128 ** -0.5 gain"
+        )
     if world_size not in (2, 4, 8):
         return f"world_size must be 2, 4 or 8, got {world_size}"
-    if world_size > torch.cuda.device_count():
-        return "the Ulysses group must be on one node"
+    masked = [name for name in _CU_MASK_ENV if os.environ.get(name)]
+    if masked:
+        return f"a CU mask is set ({', '.join(masked)}): residency is unknown"
     if heads % world_size:
         return f"{heads} heads do not split over {world_size} ranks"
     host = HOSTS[gemm]
@@ -110,8 +133,6 @@ def pre_attention_monokernel_unsupported(
     codecs = profile.codecs
     if codecs[2] == "mxfp4" and rows % 128:
         return "MXFP4 V needs rows per rank divisible by 128"
-    if codecs[2] == "mxfp6_p" and rows % 64:
-        return "packed MXFP6 V needs rows per rank divisible by 64"
     try:
         role_layouts(profile, 0, world_size, rows, heads, valid_kv_len)
     except ValueError as error:
@@ -142,7 +163,16 @@ class PreAttentionMonokernel:
     Owns the MORI CCO communicator and window (each role's receive buffers, double-buffered
     by call parity, and the control words), the cached staging buffer, the aux buffer and
     the projection scratch. Every rank of ``group`` constructs it with the same arguments
-    and calls it in the same order on one stream.
+    and calls it in the same order on one stream. The group must be on one node; the
+    constructor checks that MORI reaches every peer by load/store.
+
+    Residency (the ``gemm_hooks`` contract): every workgroup of a call stays resident, one
+    per CU, until the call ends, because the hooks spin on other workgroups' counters and on
+    the peers. The caller runs no kernel beside a call, on this GPU or a peer's, that takes
+    CUs from it; a CU mask (``HSA_CU_MASK``, ``ROC_GLOBAL_CU_MASK``) is refused. A violation
+    hangs the call, as the spin waits have no timeout. A call cannot be captured in a CUDA
+    graph: the generation that orders the counters and the receive parity advance on the
+    host.
 
     ``rows``: tokens per rank. ``heads``: heads of each role before the exchange, 128
     channels each. ``K``: input width of the projection. ``profile``: an Attention A2A
@@ -206,6 +236,7 @@ class PreAttentionMonokernel:
             self.profile, rank, world_size, rows, heads, valid_kv_len, softmax_scale
         )
         workgroups, xcds = get_cu_num(), get_cdna4_num_xcds()
+        self.workgroups, self.xcds = workgroups, xcds
         self.plan = plan = Plan(self.layouts, world_size, rows, heads, workgroups)
         config = (
             rows,
@@ -250,6 +281,13 @@ class PreAttentionMonokernel:
                 os.environ.pop("MORI_ENABLE_SDMA")
             else:
                 os.environ["MORI_ENABLE_SDMA"] = sdma_env
+        if self.dev_comm.lsa_size != world_size:
+            reached = self.dev_comm.lsa_size
+            self.close()
+            raise ValueError(
+                f"pre-attention monokernel: the group must be on one node; MORI reaches "
+                f"{reached} of its {world_size} ranks by load/store"
+            )
         self.bytes = torch.as_tensor(
             _DeviceBytes(self.win.local_ptr, plan.window_bytes), device=self.device
         )
@@ -296,7 +334,7 @@ class PreAttentionMonokernel:
         )
 
         kernels = HOSTS[gemm]
-        blocks_per_role = -(-rows // kernels.BLOCK_M) * (
+        self.blocks_per_role = blocks_per_role = -(-rows // kernels.BLOCK_M) * (
             self.role_cols // kernels.BLOCK_N
         )
         role_hook, first_block_hook, tile_hook = make_hooks(
@@ -365,6 +403,11 @@ class PreAttentionMonokernel:
         The results alias this call's half of the receive buffers, which a peer refills two
         calls later; consumers run on this stream before then.
         """
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "pre-attention monokernel: a call cannot be captured in a CUDA graph, as "
+                "its generation and receive parity advance on the host"
+            )
         rows, n = self.rows, 3 * self.role_cols
         prep = self.prep
         column_sets = (self.gemm != "a6w6") + prep.bias + len(prep.columns)
@@ -469,8 +512,56 @@ class PreAttentionMonokernel:
         start = self._factors_at // 4 + role * self.rows
         return self.aux[start : start + self.rows]
 
-    def close(self):
+    def _skip_calls(self, calls):
+        """For tests: the state ``calls`` more calls would leave, without running them, so
+        that the next calls reach the counters' 32-bit wrap. It moves the generation and
+        every counter on; the peers' generation words need not move, as a call waits for
+        its own generation. Every rank calls it between the same two calls."""
+        from .kernels.pre_attention_monokernel_hooks import (
+            AMAXED,
+            COUNTERS,
+            DONE,
+            FLUSHED,
+            PC_COUNT,
+            READY,
+        )
+
         torch.cuda.synchronize()
-        self.comm.barrier()
+        ctl = self.bytes[self.plan.ctl :].view(torch.int32)
+        aux = self.aux.view(torch.int32)
+        counters = [(aux, role, self.blocks_per_role) for role in range(3)]
+        for role in range(3):
+            at = (COUNTERS + role * 16) // 4
+            counters += [
+                (ctl, at + AMAXED // 4, self.workgroups),
+                (ctl, at + DONE // 4, self.workgroups),
+                (ctl, at + FLUSHED // 4, self.xcds),
+                (ctl, at + READY // 4, 1),
+            ]
+        counters.append((ctl, PC_COUNT // 4, self.workgroups))
+        for words, at, per_call in counters:
+            value = (int(words[at]) + calls * per_call) % 2**32
+            words[at] = value - 2**32 if value >= 2**31 else value
+        torch.cuda.synchronize()
+        self.generation += calls
+
+    def close(self):
+        """Collective: every rank calls it after its last call. The session is unusable
+        after it; a second call does nothing."""
+        comm = getattr(self, "comm", None)
+        if comm is None:
+            return
+        self.comm = None
+        torch.cuda.synchronize()
+        comm.barrier()
         self.dev_comm.close()
-        self.comm.destroy()
+        comm.destroy()
+
+    def __del__(self):
+        if getattr(self, "comm", None) is not None:
+            warnings.warn(
+                "PreAttentionMonokernel was not closed; its communicator, window and SDMA "
+                "queue leak. Call close() on every rank.",
+                ResourceWarning,
+                stacklevel=2,
+            )

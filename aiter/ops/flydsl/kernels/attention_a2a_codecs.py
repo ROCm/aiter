@@ -8,6 +8,14 @@ pre-attention monokernel) that quantizes with them writes the bytes the A2A op w
 """
 
 from .attention_a2a_intranode_kernel import (
+    K_FP6_IMAGE_BYTES,
+    K_FP6_IMAGES_AT,
+    K_FP6_RECORD_BYTES,
+    fp6p_source_token,
+    k_fp6_scale_slot,
+    v4_fp4_scale,
+)
+from .attention_a2a_intranode_kernel import (
     _pack_int8_pair as pack_int8_pair,
 )
 from .attention_a2a_intranode_kernel import (
@@ -28,17 +36,19 @@ from .attention_a2a_intranode_kernel import (
 from .attention_a2a_intranode_kernel import (
     _v4_fp8_scale as v4_fp8_scale,
 )
-from .attention_a2a_intranode_kernel import (
-    fp6p_source_token,
-)
 
 __all__ = [
+    "K_FP6_IMAGES_AT",
+    "K_FP6_IMAGE_BYTES",
+    "K_FP6_RECORD_BYTES",
     "fp6p_source_token",
+    "k_fp6_scale_slot",
     "pack_int8_pair",
     "pack_transport_pair",
     "pack_transport_words",
     "pack_v4_v_pair",
     "transport_scale",
+    "v4_fp4_scale",
     "v4_fp6_scale",
     "v4_fp8_scale",
 ]
