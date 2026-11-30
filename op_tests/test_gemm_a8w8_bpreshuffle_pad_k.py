@@ -872,6 +872,8 @@ def test_one_compile_per_tile_config_across_m(monkeypatch):
 
     # Scales have dynamic layouts; only the scalar flags select an executable.
     # Drop executables earlier tests warmed so every compile here is counted.
+    # The launcher factory memoizes executables per compile kwargs too.
+    gemm_kernels._preshuffle_launcher.cache_clear()
     gemm_kernels._get_compile_fn().cache_clear()
     compiles = []
     real = tensor_shim._compile_and_run
