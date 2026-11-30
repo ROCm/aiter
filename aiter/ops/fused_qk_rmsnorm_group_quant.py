@@ -122,6 +122,13 @@ def fused_qk_rmsnorm_group_quant(
                     f"(n1//2 packed), got {q_out_quantized.size(1)}"
                 )
 
+    if q_out_scale is not None and q_out_scale.dtype == dtypes.fp8_e8m0:
+        # The kernel reads a uint8 scale as the same E8M0 one. Passing the bytes
+        # keeps the op compilable: inductor does not decompose a mutating op
+        # whose mutated input is float8_e8m0fnu (it skips the node as an
+        # unsupported dtype, then fails with "auto_functionalized_v2 was not
+        # removed"). The view is free and writes the caller's tensor.
+        q_out_scale = q_out_scale.view(dtypes.u8)
     _fused_qk_rmsnorm_group_quant_kernel(
         q_out_quantized,
         q_out_scale,
