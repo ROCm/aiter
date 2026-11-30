@@ -291,10 +291,12 @@ AOT_CACHES = {
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
             "kernels/act.py",
+            "kernels/communication_ops_utils.py",
             "kernels/gemm_common_gfx1250.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
+            "kernels/splitk_epilogue.py",
             "../../utility/mx_types.py",
         ),
         "env": (

@@ -666,7 +666,7 @@ def test_gather_reduce(
     bytes of the plain reduce followed by those two torch ops."""
     out_dtype = "bf16" if dtype == torch.bfloat16 else "f16"
     launch = build_moe_gather_reduce_module(
-        model_dim, topk, out_dtype, 1, vec_dwords, w_dtype, addend_scale
+        model_dim, topk, out_dtype, 1, vec_dwords, w_dtype, addend_scale=addend_scale
     )
     wdt = {"f32": torch.float32, "bf16": torch.bfloat16, "f16": torch.float16}[w_dtype]
     rows_total = max(64, tokens * topk)
