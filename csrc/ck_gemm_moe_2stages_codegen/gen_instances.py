@@ -3,12 +3,9 @@
 import argparse
 import itertools
 import os
+from collections import defaultdict
 
-from gemm_moe_ck2stages_common import (
-    ACT_OP_MAP,
-    get_gemm1_kernels_list,
-    get_gemm2_kernels_list,
-)
+from gemm_moe_ck2stages_common import ACT_OP_MAP, get_gemm_kernel_tables
 
 STG_INSTANCE_IMPL = """// SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -51,7 +48,7 @@ gemm1_heuristic_dispatch_head = """#pragma once
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 #include "gemm_moe_ck2stages.h"
 
-MoeKernel moe_stage1_heuristic_dispatch(int block_m, int inter_dim, at::ScalarType x_dtype, at::ScalarType w_dtype, at::ScalarType y_dtype, int act_op, int quant, bool mul_routed_weight_stage, bool is_shuffled)
+MoeKernel moe_stage1_heuristic_dispatch(std::string_view gfx, int block_m, int inter_dim, at::ScalarType x_dtype, at::ScalarType w_dtype, at::ScalarType y_dtype, int act_op, int quant, bool mul_routed_weight_stage, bool is_shuffled)
 {{
 """
 
@@ -60,7 +57,7 @@ gemm2_heuristic_dispatch_head = """#pragma once
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 #include "gemm_moe_ck2stages.h"
 
-MoeKernel moe_stage2_heuristic_dispatch(int block_m, int inter_dim, at::ScalarType x_dtype, at::ScalarType w_dtype, at::ScalarType y_dtype, int act_op, int quant, bool mul_routed_weight_stage, bool is_shuffled)
+MoeKernel moe_stage2_heuristic_dispatch(std::string_view gfx, int block_m, int inter_dim, at::ScalarType x_dtype, at::ScalarType w_dtype, at::ScalarType y_dtype, int act_op, int quant, bool mul_routed_weight_stage, bool is_shuffled)
 {{
 """
 
@@ -831,6 +828,34 @@ heuristic_dispatch_dict = {
 }
 
 
+def arch_guard(archs, instance):
+    """Leave instance out of the device code of the archs not in archs."""
+    # hipcc defines __<arch>__, with "-" as "_", while compiling for arch.
+    defined = " || ".join(f"defined(__{arch.replace('-', '_')}__)" for arch in archs)
+    return f"#if !defined(__HIP_DEVICE_COMPILE__) || {defined}\n{instance}\n#endif\n"
+
+
+def arch_branch(archs, dispatch):
+    """Take a table's heuristic dispatch only on a device of one of archs."""
+    condition = " || ".join(f'gfx == "{arch}"' for arch in archs)
+    return f"\n    if ({condition})\n    {{{dispatch}    }}\n"
+
+
+def write_if_changed(path, text):
+    """Write text to path unless path already holds it.
+
+    JIT builds reuse the codegen directory and an instance's arch guard depends
+    on GPU_ARCHS, so an existing file can be stale. An unchanged file keeps its
+    mtime, so ninja doesn't recompile it.
+    """
+    if os.path.exists(path):
+        with open(path) as f:
+            if f.read() == text:
+                return
+    with open(path, "w") as f:
+        f.write(text)
+
+
 def generate_instance_and_lookUpTable_head(working_path, runtime_swiglu_limit=False):
     f_lookUpTable = os.path.join(working_path, "gemm_moe_ck2stages_lookup.h")
     if os.path.exists(f_lookUpTable):
@@ -877,33 +902,6 @@ def generate_instance_and_lookUpTable_end(working_path):
         f_h.write(heuristic_dispatch_end)
 
 
-# The only two targets whose CK MoE instance lists differ.
-MOE_INSTANCE_ARCHES = ("gfx942", "gfx950")
-
-# The gfx950 device pass cannot compile a gfx942-only tile. The host pass
-# still instantiates it, which is how a tuned gfx942 row takes its address.
-GFX942_ONLY_BEGIN = (
-    "// gfx942-only instance. The gfx950 device pass does not compile this tile.\n"
-    "#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx942__)"
-    " || defined(__gfx9_4_generic__)\n"
-)
-GFX942_ONLY_END = "#endif\n"
-
-
-def _instance_arches():
-    """get_gfx() first, then any other MoE target in GPU_ARCHS.
-
-    get_gfx() is the last GPU_ARCHS entry, so a gfx942;gfx950 build would
-    otherwise drop the gfx942 instances tuned rows name.
-    """
-    from chip_info import get_gfx, get_gfx_list  # jit utils are on sys.path
-
-    primary = get_gfx()
-    return [primary] + [
-        a for a in get_gfx_list() if a in MOE_INSTANCE_ARCHES and a != primary
-    ]
-
-
 class ck_moe_2stage_gemm_codegen:
     def __init__(
         self,
@@ -930,47 +928,50 @@ class ck_moe_2stage_gemm_codegen:
         self.splitk = splitk
         self.runtime_swiglu_limit = runtime_swiglu_limit
 
-    def _kernels_for_arch(self, arch):
-        """One target's tag and its stage-1 then stage-2 kernels."""
-        _, gemm1_kernel_list = get_gemm1_kernels_list(
+    def generate_instance_and_lookUpTable(self):
+        tables = get_gemm_kernel_tables(
             self.a_dtype,
             self.b_dtype,
             self.c_dtype,
             self.nswizzle,
             self.quant_type,
             self.activation,
-            self.mul_routed_weight_stage == 1,
+            self.mul_routed_weight_stage,
             self.preshuffle,
             self.splitk,
-            arch=arch,
         )
-        tag, gemm2_kernel_list = get_gemm2_kernels_list(
-            self.a_dtype,
-            self.b_dtype,
-            self.c_dtype,
-            self.nswizzle,
-            self.quant_type,
-            self.mul_routed_weight_stage == 2,
-            self.preshuffle,
-            arch=arch,
-        )
-        return tag, list(gemm1_kernel_list.values()) + list(gemm2_kernel_list.values())
+        # Archs with different tables each get their own: an instance is built
+        # only for the archs whose table has it, and each table is dispatched
+        # to only on its archs.
+        kernel_archs = defaultdict(set)
+        for archs, gemm1_kernel_list, gemm2_kernel_list in tables.values():
+            for kernel in [*gemm1_kernel_list.values(), *gemm2_kernel_list.values()]:
+                kernel_archs[kernel.name].update(archs)
+        all_archs = set().union(*kernel_archs.values())
+        instance_archs = {
+            name: used for name, used in kernel_archs.items() if used != all_archs
+        }
+        for tag, (archs, gemm1_kernel_list, gemm2_kernel_list) in tables.items():
+            self.generate_table(
+                tag,
+                gemm1_kernel_list,
+                gemm2_kernel_list,
+                instance_archs,
+                archs if len(tables) > 1 else None,
+            )
 
-    def generate_instance_and_lookUpTable(self):
-        # get_gfx() is first: its lists still pick the tag and element ops.
-        arches = _instance_arches()
-        by_arch = {arch: self._kernels_for_arch(arch) for arch in arches}
-        tag, primary_kernels = by_arch[arches[0]]
-        kernel_list = list(
-            {k.name: k for arch in arches for k in by_arch[arch][1]}.values()
-        )
-        if set(MOE_INSTANCE_ARCHES) <= set(arches):
-            gfx942_only = {k.name for k in by_arch["gfx942"][1]} - {
-                k.name for k in by_arch["gfx950"][1]
-            }
-        else:
-            gfx942_only = set()
+    def generate_table(
+        self, tag, gemm1_kernel_list, gemm2_kernel_list, instance_archs, dispatch_archs
+    ):
+        """Write one kernel table's instances, lookup entries and dispatch.
 
+        instance_archs maps the kernels that only some tables have to the archs
+        to build them for; dispatch_archs is the table's archs when the module
+        has more than one table, else None.
+        """
+        kernel_list = list(gemm1_kernel_list.values()) + list(
+            gemm2_kernel_list.values()
+        )
         f_lookUpTable = os.path.join(self.working_path, "gemm_moe_ck2stages_lookup.h")
 
         with open(f_lookUpTable, "a") as f_lookup:
@@ -994,44 +995,40 @@ class ck_moe_2stage_gemm_codegen:
                 gemm1_fp32 = (
                     self.splitk and (kernel.stage == 1) and (quanttype == "_blockscale")
                 )
-                if not os.path.exists(f_instance):
-                    with open(f_instance, "a") as f_ins:
-                        stage_instance = STG_INSTANCE_IMPL.format(
-                            RuntimeSwigluLimit=str(
-                                self.runtime_swiglu_limit and kernel.stage == 1
-                            ).lower(),
-                            quanttype=quanttype,
-                            A0DataType=self.a_dtype,
-                            B0DataType=self.b_dtype,
-                            AccDataType="F32" if self.a_dtype != "I8" else "I32",
-                            EDataType="F32" if gemm1_fp32 else self.c_dtype,
-                            CDEElementOp=kernel.CDEElementOp,
-                            Nswizzle=str(self.nswizzle).lower(),
-                            Quant=self.quant_type,
-                            ActOP=(
-                                ACT_OP_MAP[self.activation] if kernel.stage == 1 else 0
-                            ),
-                            Stage=kernel.stage,
-                            BlockSize=kernel.BLOCK_SIZE,
-                            MPerBlock=kernel.MPerBlock,
-                            NPerBlock=kernel.NPerBlock,
-                            KPerBlock=kernel.KPerBlock,
-                            MWaves=kernel.MWaves,
-                            NWaves=kernel.NWaves,
-                            PipelineVer=kernel.GemmPipelineVersion,
-                            MulRoutedWeight=str(
-                                self.mul_routed_weight_stage == kernel.stage
-                            ).lower(),
-                        )
-                        if "FP4" in self.b_dtype:
-                            stage_instance = (
-                                "#ifndef __gfx942__\n" + stage_instance + "\n#endif\n"
-                            )
-                        if kernel.name in gfx942_only:
-                            stage_instance = (
-                                GFX942_ONLY_BEGIN + stage_instance + GFX942_ONLY_END
-                            )
-                        f_ins.write(stage_instance)
+                stage_instance = STG_INSTANCE_IMPL.format(
+                    RuntimeSwigluLimit=str(
+                        self.runtime_swiglu_limit and kernel.stage == 1
+                    ).lower(),
+                    quanttype=quanttype,
+                    A0DataType=self.a_dtype,
+                    B0DataType=self.b_dtype,
+                    AccDataType="F32" if self.a_dtype != "I8" else "I32",
+                    EDataType="F32" if gemm1_fp32 else self.c_dtype,
+                    CDEElementOp=kernel.CDEElementOp,
+                    Nswizzle=str(self.nswizzle).lower(),
+                    Quant=self.quant_type,
+                    ActOP=ACT_OP_MAP[self.activation] if kernel.stage == 1 else 0,
+                    Stage=kernel.stage,
+                    BlockSize=kernel.BLOCK_SIZE,
+                    MPerBlock=kernel.MPerBlock,
+                    NPerBlock=kernel.NPerBlock,
+                    KPerBlock=kernel.KPerBlock,
+                    MWaves=kernel.MWaves,
+                    NWaves=kernel.NWaves,
+                    PipelineVer=kernel.GemmPipelineVersion,
+                    MulRoutedWeight=str(
+                        self.mul_routed_weight_stage == kernel.stage
+                    ).lower(),
+                )
+                if "FP4" in self.b_dtype:
+                    stage_instance = (
+                        "#ifndef __gfx942__\n" + stage_instance + "\n#endif\n"
+                    )
+                if kernel.name in instance_archs:
+                    stage_instance = arch_guard(
+                        sorted(instance_archs[kernel.name]), stage_instance
+                    )
+                write_if_changed(f_instance, stage_instance)
 
                 ## generate lookUpTable
                 lookup_ele = LOOKUP_template.format(
@@ -1076,7 +1073,7 @@ class ck_moe_2stage_gemm_codegen:
                 B0DataType=self.b_dtype,
                 AccDataType="F32" if self.a_dtype != "I8" else "I32",
                 EDataType="F32" if gemm1_fp32 else self.c_dtype,
-                CDEElementOp=primary_kernels[0].CDEElementOp,
+                CDEElementOp=kernel_list[0].CDEElementOp,
                 Nswizzle=str(self.nswizzle).lower(),
                 Quant=self.quant_type,
                 ActOP=str(ACT_OP_MAP[self.activation]),
@@ -1084,6 +1081,10 @@ class ck_moe_2stage_gemm_codegen:
                 MulRoutedWeight=str(self.mul_routed_weight_stage == 1).lower(),
                 Preshuffle=str(self.preshuffle).lower(),
             )
+            if dispatch_archs:
+                gemm1_heuristic_dispatch_str = arch_branch(
+                    dispatch_archs, gemm1_heuristic_dispatch_str
+                )
             f_h.write(gemm1_heuristic_dispatch_str)
 
         f_gemm2_heuristic_dispatch = os.path.join(
@@ -1095,13 +1096,17 @@ class ck_moe_2stage_gemm_codegen:
                 B0DataType=self.b_dtype,
                 AccDataType="F32" if self.a_dtype != "I8" else "I32",
                 EDataType=self.c_dtype,
-                CDEElementOp=primary_kernels[-1].CDEElementOp,
+                CDEElementOp=kernel_list[-1].CDEElementOp,
                 Nswizzle=str(self.nswizzle).lower(),
                 Quant=self.quant_type,
                 ActOP=0,
                 MulRoutedWeight=str(self.mul_routed_weight_stage == 2).lower(),
                 Preshuffle=str(self.preshuffle).lower(),
             )
+            if dispatch_archs:
+                gemm2_heuristic_dispatch_str = arch_branch(
+                    dispatch_archs, gemm2_heuristic_dispatch_str
+                )
             f_h.write(gemm2_heuristic_dispatch_str)
 
 
