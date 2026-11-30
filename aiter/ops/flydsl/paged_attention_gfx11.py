@@ -24,7 +24,7 @@ import math
 
 import torch
 
-from aiter.ops.flydsl.fmha_kernels import _gfx11_varlen_config
+from aiter.ops.flydsl.fmha_gfx11 import _gfx11_varlen_config
 from aiter.ops.flydsl.kernels.flash_attn_paged_decode_gfx11 import (
     build_flash_attn_paged_decode_module_gfx11,
 )
@@ -331,7 +331,7 @@ def gfx11_paged_unsupported_reason(
     if q.dim() != 3 or k.dim() != 4 or v.shape != k.shape or out.shape != q.shape:
         return "shapes: q / out [total_q, heads, head_dim], k / v [blocks, page, kv_heads, head_dim]"
     total_q, H, D = q.shape
-    num_blocks, page, HKV, dk = k.shape
+    _, page, HKV, dk = k.shape
     if dk != D or D % 8 != 0:
         return f"head_dim {D} / {dk} (must match and be a multiple of 8)"
     if page % 8 != 0:
