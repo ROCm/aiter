@@ -35,6 +35,10 @@ from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
     make_4wave_kernel_name,
     supports_4wave_int8_shape,
 )
+from aiter.ops.flydsl.kernels.preshuffle_gemm_support import (
+    async_a_copy_is_partial,
+    async_copy_supported_on_arch,
+)
 
 _DTYPE_SHORT = {
     "fp8": "F8",
@@ -133,30 +137,6 @@ def _ki(
         scheduler,
         k_split,
     )
-
-
-def async_a_copy_is_partial(
-    tile_m: int, tile_n: int, tile_k: int, elem_bytes: int = 1
-) -> bool:
-    """True when preshuffle_gemm's async A copy would leave part of A unwritten.
-
-    Single source of truth shared by the kernel's compile-time check and the
-    tuner filter. The async path issues only whole 16-byte-per-thread rounds
-    (``num_a_loads = A_bytes // (threads * 16)``), so any remainder is dropped.
-    Thread count mirrors the kernel: 4 waves, or ``tile_n // 16`` when tile_n < 64.
-    """
-    total_threads = (4 if tile_n >= 64 else tile_n // 16) * 64
-    return (tile_m * tile_k * elem_bytes) % (total_threads * 16) != 0
-
-
-def async_copy_supported_on_arch(arch: str) -> bool:
-    """Whether use_async_copy=1 can lower on ``arch``.
-
-    Single switch shared by the kernel's compile-time check and the tuner
-    filter. gfx942 lacks the 128-bit LDS-direct loads the async A copy needs;
-    flip this if partial-tile / 4-byte async support is added there.
-    """
-    return not str(arch).startswith("gfx942")
 
 
 def _tune_arch(arch: str | None = None) -> str:
@@ -333,6 +313,11 @@ _base_tiles_common = [
     (16,  128, 256), (16,  128, 512), (16,  256, 256), (16,  256, 512),
     (16,  512, 256), (16,  192, 256),
     # tile_k=128 decode tiles: K such as 2176 (=17*128) is not divisible by 256.
+    # The (16, {64,128,192,256}, 128) tiles are kept on purpose for K % 256 != 0
+    # with tile_n >= 64. For fp8, num_a_loads is 0 there and the A copy goes
+    # through store_A's partial-round path; async rejects these tiles. The
+    # scheduler's A-load hints are zero for them; a hint fix is a follow-up that
+    # needs re-tuning.
     (16,  32,  128), (16,  64,  128), (16,  128, 128), (16,  192, 128),
     (16,  256, 128),
     # M=32

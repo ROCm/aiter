@@ -626,6 +626,10 @@ def flydsl_preshuffle_gemm_a8(
         ):
             valid_layout = tuple(scale.shape) == shape and scale.is_contiguous()
             if name == "x_scale" and tuple(scale.shape) == (m, k // 128):
+                # A contiguous (M, K/128) means K-block-major bytes (the
+                # per_group_quant_hip(transpose_scale=True) convention shared with
+                # the CK/ASM/Triton preshuffle paths); a genuinely row-major tensor
+                # is a caller error that metadata cannot detect.
                 valid_layout = scale.is_contiguous() or all(
                     extent == 1 or stride == expected
                     for extent, stride, expected in zip(
@@ -730,7 +734,9 @@ def flydsl_preshuffle_gemm_a8(
         m,
         n,
         fx.Stream(torch.cuda.current_stream()),
-        specialization_key=(x_scale.numel() == 1, w_scale.numel() == 1),
+        # The scale tensors use a static layout, so their extent must be part of
+        # the key; this compiles once per distinct M until they go dynamic-layout.
+        specialization_key=(x_scale.numel(), w_scale.numel()),
     )
     if out_contig is not Out:
         Out.copy_(out_contig)

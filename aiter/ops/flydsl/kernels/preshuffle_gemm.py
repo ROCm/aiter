@@ -21,14 +21,16 @@ from flydsl.expr.typing import (
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+from .kernels_common import set_slp_vectorize_once_used
+from .mfma_preshuffle_pipeline import xcd_remap_bx_by
+from .preshuffle_gemm_support import (
     async_a_copy_is_partial,
     async_copy_supported_on_arch,
 )
-
-from .kernels_common import set_slp_vectorize_once_used
-from .mfma_preshuffle_pipeline import xcd_remap_bx_by
 from .splitk_epilogue import CPOL_COHERENT, splitk_reduce_epilogue
+
+# K elements covered by one blockscale scale value.
+BLOCKSCALE_K = 128
 
 # (dsrd_preload, dvmem_preload) per (tile_m, tile_n, tile_k).
 _TILE_PRELOAD_TABLE = {
@@ -210,14 +212,14 @@ def compile_preshuffle_gemm(
         raise ValueError(f"scale_mode must be epilogue/blockscale, got {scale_mode!r}")
     is_blockscale = scale_mode == "blockscale"
     if is_blockscale and (
-        not is_fp8 or not (is_gfx942 or is_gfx950) or tile_k % 128 != 0
+        not is_fp8 or not (is_gfx942 or is_gfx950) or tile_k % BLOCKSCALE_K != 0
     ):
         raise ValueError(
             "blockscale requires FP8 inputs, gfx942 or gfx950, "
             "and tile_k divisible by 128"
         )
-    scale_k = K // 128
-    blocks_per_tile = tile_k // 128
+    scale_k = K // BLOCKSCALE_K
+    blocks_per_tile = tile_k // BLOCKSCALE_K
     use_mfma_scale_128 = is_fp8 and is_gfx950 and (tile_k % 128 == 0)
     use_mfma_k32 = is_f16_or_bf16 and is_gfx950
 
@@ -265,7 +267,7 @@ def compile_preshuffle_gemm(
         )
     if use_async_copy and not async_copy_supported_on_arch(gpu_arch):
         raise ValueError(
-            "use_async_copy=1 requires 128-bit LDS-direct loads unavailable on gfx942; "
+            "use_async_copy=1 requires 128-bit LDS-direct loads available only on gfx950; "
             "use use_async_copy=0."
         )
     num_ds_load = (tile_m * tile_k * elem_bytes) // 64 // 16  # A LDS reads per wave
@@ -661,7 +663,7 @@ def compile_preshuffle_gemm(
                 fx.make_view(0, fx.make_layout((tile_m, tile_n), (0, 1)))
             )
             bs_a_elems = fx.Int32(i32_m) * scale_k
-            bs_b_elems = ((N + 127) // 128) * scale_k
+            bs_b_elems = ((N + BLOCKSCALE_K - 1) // BLOCKSCALE_K) * scale_k
             bs_a = fx.logical_divide(
                 fx.rocdl.make_buffer_tensor(
                     arg_scale_a,
@@ -697,7 +699,7 @@ def compile_preshuffle_gemm(
                     # Each K block starts at kb*M, including ragged M.
                     a_idx = safe_kb * i32_m + row
                     a_idx = (row < i32_m).select(a_idx, bs_a_elems)
-                    b_idx = (col // 128) * scale_k + safe_kb
+                    b_idx = (col // BLOCKSCALE_K) * scale_k + safe_kb
                     b_idx = (col < N).select(b_idx, fx.Int32(bs_b_elems))
                     scale = _epi_read1(bs_a, a_idx, fx.Float32, bs_copy) * _epi_read1(
                         bs_b, b_idx, fx.Float32, bs_copy
