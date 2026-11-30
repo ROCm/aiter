@@ -53,7 +53,7 @@ SENT_VAL = 12345.0
 PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched")
-KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank")
+KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -86,7 +86,11 @@ def src_id():
 def cfg_key(cfg):
     if cfg.get("arm") == PROD:
         return PROD
-    tag = ",".join(f"{k}={int(cfg[k])}" for k in KNOBS if k in cfg and (k in ("nwg", "nwaves") or int(cfg[k])))
+    if cfg.get("arm") in ("ca_only", "ares_only"):
+        return cfg["arm"]
+    tag = ",".join(f"{k}={int(cfg[k])}" for k in KNOBS + ("diag",) if k in cfg and (k in ("nwg", "nwaves") or int(cfg[k])))
+    if cfg.get("arm") == "fly_ar2s":
+        tag = "fly_ar2s," + tag
     if cfg.get("_salt"):
         tag += f",salt={cfg['_salt']}"
     if cfg.get("_nvb_minus"):
@@ -176,13 +180,27 @@ class Worker:
     # -- calls --------------------------------------------------------------
     def _call(self, cfg, M, nvb, faults=()):
         P = self.data[M]
-        if cfg.get("arm") == PROD:
+        arm = cfg.get("arm")
+        if arm == "ca_only":  # diagnostics: production's all-reduce alone
+            self.ca.custom_all_reduce(P["inp"])
+            return
+        if arm == "ares_only":  # diagnostics: production's read alone, on a precomputed all-reduce
+            from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
+            if "ar" not in P:
+                P["ar"] = self.ca.custom_all_reduce(P["inp"]).clone()
+            attn_res_hip(P["prefix_in"], P["bank"], P["cw"], P["owb"], P["out"], nvb, SEPS, OEPS,
+                         addend=P["ar"], prefix_out=P["pout"])
+            return
+        if arm == "fly_ar2s":  # diagnostics: the FlyDSL exact 2-stage all-reduce alone (full output)
+            self.fz.all_reduce(P["inp"], P["out"], int(cfg["nwg"]), int(cfg["nwaves"]))
+            return
+        if arm == PROD:
             from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
             ar = self.ca.custom_all_reduce(P["inp"])
             attn_res_hip(P["prefix_in"], P["bank"], P["cw"], P["owb"], P["out"], nvb, SEPS, OEPS,
                          addend=ar, prefix_out=P["pout"])
             return
-        knobs = {k: int(cfg[k]) for k in KNOBS if k not in GEOM and int(cfg.get(k, 0))}
+        knobs = {k: int(cfg[k]) for k in KNOBS + ("diag",) if k not in GEOM and int(cfg.get(k, 0))}
         inp, seps, oeps, nv, n = P["inp"], SEPS, OEPS, nvb - int(cfg.get("_nvb_minus", 0)), M
         if "rank3_zero_input" in faults and self.rank == 3:
             inp = self.torch.zeros_like(inp)
@@ -218,7 +236,7 @@ class Worker:
         t0 = time.time()
         if key in self.engines:
             return {"ok": True, "seconds": 0.0, "cached": True}
-        if cfg.get("arm") != PROD and not resident_ok(cfg):
+        if cfg.get("arm") in (None, "fly_ar2s") and not resident_ok(cfg):
             return {"ok": False, "detail": "compile: not all workgroups resident (grid barrier would hang)"}
         M, nvb = prob
         try:
@@ -639,9 +657,12 @@ def parse_val(v):
 
 
 def parse_cfg(s, M):
-    if s == PROD:
-        return {"arm": PROD}
+    if s in (PROD, "ca_only", "ares_only"):
+        return {"arm": s}
     cfg = dict(default_cfg(M))
+    if s.startswith("fly_ar2s,"):
+        cfg = {"arm": "fly_ar2s"}
+        s = s[len("fly_ar2s,"):]
     for kv in s.split(","):
         if kv:
             k, v = kv.split("=")
@@ -683,6 +704,8 @@ def controller_main(comm, args):
         ab(ctl, args, log)
     elif args.mode == "tune":
         tune_round(ctl, args, log)
+    elif args.mode == "diag":
+        diag(ctl, args, log)
     elif args.mode == "compile":
         for s in args.configs:
             cfg = parse_cfg(s, args.M)
@@ -765,6 +788,35 @@ def ab(ctl, args, log):
     json.dump(res, open(os.path.join(args.out_dir, "ab.json"), "w"), indent=1)
 
 
+def diag(ctl, args, log):
+    """Time composition: arms timed interleaved WITHOUT the gate (diagnostic kernels that skip work cannot pass
+    it). prodca and the fused default are always arms. Never report these as results."""
+    named = [(PROD, {"arm": PROD}), ("default", ctl.base_cfg)] + [(s, parse_cfg(s, args.M)) for s in args.configs]
+    arms, labels = [], []
+    for name, cfg in named:
+        k = cfg_key(cfg)
+        ctl.cfgs[k] = cfg
+        if k not in ctl.checked:
+            res = ctl.comm.run({"op": "compile", "key": k, "cfg": cfg, "prob": list(ctl.prob)})
+            ok, why = ctl._all_ok(res, "compile")
+            log(f"diag compile {k}: {ok} {why} {res[0].get('resources')}")
+            if not ok:
+                continue
+            ctl.checked.add(k)  # diag only: skips the gate on purpose
+        arms.append(k)
+        labels.append(name)
+    allsamp = [[] for _ in arms]
+    for r in range(args.rounds):
+        s = ctl.measure_arms(arms, args.reps, 3, args.inner)
+        for i in range(len(arms)):
+            allsamp[i].extend(s[i])
+    res = {"labels": labels, "arms": arms, "samples_ms": allsamp, "prob": list(ctl.prob)}
+    for i, l in enumerate(labels):
+        med = sorted(allsamp[i])[len(allsamp[i]) // 2]
+        log(f"DIAG {l:50s} median {med*1000:8.2f} us")
+    json.dump(res, open(os.path.join(args.out_dir, "diag.json"), "w"), indent=1)
+
+
 def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
@@ -843,7 +895,7 @@ def rank_main(rank, args, init_method):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile"), default="tune")
+    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--nvb", type=int, default=8)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1004, 12])

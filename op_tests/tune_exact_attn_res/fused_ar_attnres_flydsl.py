@@ -22,6 +22,11 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              fp32 reassociation of the softmax; tolerance gate.
   pre_bank   issue the first row's prefix and bank loads before the end-sync / grid-barrier waits (they do not
              depend on the all-reduce), so their latency hides behind the peer waits. Same bits.
+  row_map    order in which a rank walks the rows (each row computed the same way, same bits). 0: row = bid +
+             turn * NWG, so at any time every rank reads S from the same owner rank (MR = M / WORLD consecutive rows
+             per owner) and one GPU's links carry all the S traffic. 1: rank r starts at its own rows (rotate by
+             r * MR). 2: interleave owners, logical row l -> owner (l + r) % WORLD, row l // WORLD of it, so the rows
+             in flight read from every peer at once.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -40,7 +45,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_ar
 from ar_2stage_flydsl import CNT_OFF, END_OFF, GBAR_OFF, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16
 
 ATOM, ATOM_I32 = 8, 4
-KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank")
+KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map")
 
 
 def _dpp_sum(v):
@@ -48,14 +53,14 @@ def _dpp_sum(v):
 
 
 def knob_tag(kn):
-    return "".join(f"_{k}{int(kn[k])}" for k in KNOBS if int(kn.get(k, 0)))
+    return "".join(f"_{k}{int(kn[k])}" for k in KNOBS + ("diag",) if int(kn.get(k, 0)))
 
 
 def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar=0, salt=0):
     M = int(M); H = int(H); nvb = int(nvb); NWG = int(nwg); NWAVES = int(nwaves); RANK = int(rank)
     WORLD_ = int(world)
     kn = {k: int(v) for k, v in (knobs or {}).items() if int(v)}
-    unknown = set(kn) - set(KNOBS)
+    unknown = set(kn) - set(KNOBS) - {"diag"}
     assert not unknown, f"unknown knobs {unknown}"
     RS_DIRECT = bool(kn.get("rs_direct", 0))
     RS_UNROLL = int(kn.get("rs_unroll", 0)) or 1
@@ -63,6 +68,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     PS_ROUND = bool(kn.get("ps_round", 0))
     TWO_PASS = bool(kn.get("two_pass", 0))
     PRE_BANK = bool(kn.get("pre_bank", 0))
+    ROW_MAP = int(kn.get("row_map", 0))
+    assert ROW_MAP in (0, 1, 2)
+    # diagnostics only (never tuned, never pass the gate): 1 = stop after the grid barrier (no read),
+    # 2 = no reduce-scatter loop (syncs + read of whatever tmp holds), 3 = S read from this rank's own tmp
+    DIAG = int((knobs or {}).get("diag", 0))
     GB = int(gbar)
     assert 0 <= GB < 64
     THREADS = NWAVES * WAVE
@@ -142,7 +152,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(RS_DIRECT):
+        if const_expr(DIAG == 2):
+            pass
+        elif const_expr(RS_DIRECT):
             STRIDE_D = NWG * THREADS
             ITER_D = (PART + STRIDE_D - 1) // STRIDE_D
             TRIPS = (ITER_D + RS_UNROLL - 1) // RS_UNROLL
@@ -196,6 +208,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     _buffer_ptr(_to_sgpr_i64(buf_base_i64(out_ptr)), T.i32, 16),
                     _buffer_ptr(_to_sgpr_i64(buf_base_i64(pout_ptr)), T.i32, 16))
 
+        def phys(l):
+            """logical row (the walk order) -> physical row; identity when row_map is off"""
+            if const_expr(ROW_MAP == 1):
+                return (l + fx.Int32(RANK * MR)) % fx.Int32(M)
+            if const_expr(ROW_MAP == 2):
+                return ((l + fx.Int32(RANK)) % fx.Int32(WORLD_)) * fx.Int32(MR) + l // fx.Int32(WORLD_)
+            return l
+
         # ---- end_sync, then a grid barrier on this rank ----
         rocdl.s_waitcnt(vmcnt=0)
         rocdl.s_barrier()
@@ -210,7 +230,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 a_ = tid + fx.Int32(k * THREADS)
                 sa = (a_ < fx.Int32(A_TOTAL)).select(a_, fx.Int32(0)) if TAIL else a_
                 atoms0.append(sa); cols0.append(sa * fx.Int32(ATOM_I32))
-            row0 = bid
+            row0 = phys(bid)
             rowc = (row0 < fx.Int32(M)).select(row0, fx.Int32(0))
             rb0 = rowc * fx.Int32(ROW_I32)
             bb0 = rowc * fx.Int32(bank_stride_t)
@@ -303,11 +323,15 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 q = q + fx.Float32((vs[k] * vs[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
             return [d, q]
 
-        def row_body(row, turn, pre):
+        def row_body(lrow, turn, pre):
+            row = phys(lrow)
             rbase = row * fx.Int32(ROW_I32)
             bbase = row * fx.Int32(bank_stride_t)
             owner = row // fx.Int32(MR)
-            s_base = _buffer_load(tt_tab, owner, 1, fx.Int64)[0]
+            if const_expr(DIAG == 3):
+                s_base = my_tmp
+            else:
+                s_base = _buffer_load(tt_tab, owner, 1, fx.Int64)[0]
             s_row = (row - owner * fx.Int32(MR)) * fx.Int32(A_TOTAL)
             # odd block-sum count per row: alternate the slot parity per turn (else the next row's first write
             # lands in the slot the last sum of this row is still being read from)
@@ -410,7 +434,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             # turn 0 peeled: it consumes the loads issued before the waits
             if bid < fx.Int32(M):
                 row_body(bid, fx.Int32(0), pre)
-        turn = fx.Int32(1 if PRE_BANK else 0)
+        turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
         while turn < fx.Int32(TURNS):
             row = bid + turn * fx.Int32(NWG)
             if row < fx.Int32(M):
