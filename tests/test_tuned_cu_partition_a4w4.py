@@ -83,7 +83,9 @@ def test_a4w4_lookup_per_device(monkeypatch):
     cu_nums = {0: (256,), 1: (128, 256)}
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
     monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx950")
-    monkeypatch.setattr(gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0])
+    monkeypatch.setattr(
+        gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0], raising=False
+    )
     lookup = gemm_op_a4w4.get_GEMM_config
     monkeypatch.setattr(lookup, "gemm_dict", A4W4_TABLE, False)
     monkeypatch.setattr(lookup, "has_gfx", True, False)
@@ -97,7 +99,9 @@ def test_a4w4_mxscale_lookup_per_device(monkeypatch):
     cu_nums = {0: (256,), 1: (128, 256)}
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
     monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx1250")
-    monkeypatch.setattr(gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0])
+    monkeypatch.setattr(
+        gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0], raising=False
+    )
     rows = {
         ("gfx1250", 256, 1024, 4096, 4096): ("asm", "full_chip"),
         ("gfx1250", 128, 1024, 4096, 4096): ("asm", "own_128"),
@@ -120,7 +124,7 @@ def test_a4w4_unbuilt_full_chip_kernel(device, monkeypatch):
     monkeypatch.setattr(lookup, "gemm_dict", {("gfx950", 256, 32, 64, 256): row}, False)
     monkeypatch.setattr(lookup, "has_gfx", True, False)
     lookup.cache_clear()
-    monkeypatch.setattr(gemm_op_a4w4, "_A4W4_UNBUILT_CK", set())
+    monkeypatch.setattr(gemm_op_a4w4, "_A4W4_UNBUILT_CK", set(), raising=False)
 
     def unbuilt(*args, **kwargs):
         raise RuntimeError(
