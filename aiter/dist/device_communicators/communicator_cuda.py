@@ -11,7 +11,7 @@ from aiter import get_hip_quant, logger
 from aiter.dist.parallel_state import is_global_first_rank
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.enum import QuantType
-from aiter.utility.dtypes import fp8
+from aiter.utility.dtypes import fp8, fp8_e8m0
 
 from . import ar_route_trace
 from ._all_reduce_config import get_ar_1stage_max_bytes
@@ -687,9 +687,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         hadamard_rotate: bool = False,
     ):
         # quant_type arrives already canonicalized to a string ("per_token"/
-        # "per_group"/"mxfp4") from the public API.
+        # "mxfp8"/"per_group"/"mxfp4") from the public API.
         if hadamard_rotate and quant_type != "mxfp4":
             raise ValueError("hadamard_rotate is MXFP4-only")
+        if quant_type == "mxfp8":
+            return self.fused_allreduce_rmsnorm_mxfp8_quant(
+                input_, res_inp_, weight_, eps, prefill_support, gemma_norm
+            )
         if quant_type == "per_group":
             return self.fused_allreduce_rmsnorm_quant_per_group(
                 input_,
@@ -843,6 +847,62 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert bf16_out is not None
             return out, res_out, scale_out, bf16_out
         return out, res_out, scale_out
+
+    def fused_allreduce_rmsnorm_mxfp8_quant(
+        self,
+        input_: torch.Tensor,
+        res_inp_: torch.Tensor,
+        weight_: torch.Tensor,
+        eps: float,
+        prefill_support: bool = False,
+        gemma_norm: bool = False,
+    ):
+        """(out, residual_out, scale): E4M3 out with row-major group-32 E8M0
+        scales. One Gluon launch where the per-token Gluon kernel would run, else
+        fused_allreduce_rmsnorm and then per_1x32_mx_quant_hip (the same bytes)."""
+        if input_.dim() != 2 or input_.shape[-1] % 32:
+            raise ValueError("mxfp8 takes a 2-D input with hidden divisible by 32")
+        if input_.shape[0] == 0:
+            scale = input_.new_empty((0, input_.shape[1] // 32), dtype=fp8_e8m0)
+            return input_.to(fp8), torch.empty_like(res_inp_), scale
+        ca_comm = self.ca_comm
+        lamport = ca_comm is not None and ca_comm.should_lamport_ar_rms(
+            input_, res_inp_, weight_, input_.shape[-1]
+        )
+        if _use_gluon_ar_norm(self, input_, res_inp_, weight_, lamport):
+            from aiter.ops.triton.comms.all_reduce import (
+                all_reduce_rmsnorm_mxfp8_quant,
+            )
+
+            _route(
+                "fused_allreduce_rmsnorm_mxfp8_quant",
+                "gluon_ar_norm_mxfp8",
+                input_,
+                gemma_norm,
+            )
+            return all_reduce_rmsnorm_mxfp8_quant(
+                input_,
+                res_inp_,
+                weight_,
+                eps,
+                gemma_norm,
+                self.cpu_group,
+                *self.gluon_ar_plain,
+            )
+        from aiter.ops.quant import per_1x32_mx_quant_hip
+
+        # the norm half is routed (and traced) as fused_allreduce_rmsnorm
+        _route(
+            "fused_allreduce_rmsnorm_mxfp8_quant",
+            "fused_allreduce_rmsnorm+hip_mxfp8_quant",
+            input_,
+            gemma_norm,
+        )
+        out, res_out = self.fused_allreduce_rmsnorm(
+            input_, res_inp_, weight_, eps, prefill_support, gemma_norm=gemma_norm
+        )
+        out, scale = per_1x32_mx_quant_hip(out, quant_dtype=fp8, scale_type=fp8_e8m0)
+        return out, res_out, scale
 
     def fused_allreduce_rmsnorm_quant_per_group(
         self,
