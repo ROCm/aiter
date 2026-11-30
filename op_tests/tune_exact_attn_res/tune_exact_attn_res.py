@@ -755,8 +755,9 @@ def build_space(name, M):
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok5)
     if name == "k6":
         # round 7: the stagger lever (stag) re-swept with geometry, per-phase workgroups and the read-loop knobs
+        # (nwg must contain the fused default's 128: the baseline genome is encoded in the same space)
         params = (
-            Param.ordinal("nwg", (256, 320, 384, 448, 512)),
+            Param.ordinal("nwg", (128, 256, 320, 384, 448, 512)),
             Param.ordinal("nwaves", (2, 4)),
             Param.ordinal("pf", (0, 1, 2, 3)),
             Param.categorical("row_map", (0, 2)),
@@ -1025,6 +1026,10 @@ def rank_main(rank, args, init_method):
             comm = Comm(w)
             try:
                 controller_main(comm, args)
+            except BaseException:
+                traceback.print_exc()  # os._exit below would otherwise swallow it
+                sys.stdout.flush(); sys.stderr.flush()
+                raise
             finally:
                 comm.run({"op": "stop"})  # the followers leave their loop also when the controller raised
         else:
