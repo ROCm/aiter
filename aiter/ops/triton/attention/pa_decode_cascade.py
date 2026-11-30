@@ -97,9 +97,9 @@ def _cascade_shared_kernel(
     member_ok = member < count
     # q_ptr is the workspace's members-by-B-row gather, so the kernel only
     # needs each member's B index; it works for pure-decode and mixed steps.
-    member_b = tl.load(
-        bslot_ptr + item * MEMBERS + member, mask=member_ok, other=0
-    ).to(tl.int64)
+    member_b = tl.load(bslot_ptr + item * MEMBERS + member, mask=member_ok, other=0).to(
+        tl.int64
+    )
     head = kvh * GQA + g
     d = tl.arange(0, HEAD_DIM)
 
@@ -249,9 +249,9 @@ def _cascade_tail_kernel(
     member = tl.arange(0, BLOCK_MG) // GQA
     g = tl.arange(0, BLOCK_MG) % GQA
     member_ok = member < count
-    member_b = tl.load(
-        bslot_ptr + item * MEMBERS + member, mask=member_ok, other=0
-    ).to(tl.int64)
+    member_b = tl.load(bslot_ptr + item * MEMBERS + member, mask=member_ok, other=0).to(
+        tl.int64
+    )
     head = kvh * GQA + g
     d = tl.arange(0, HEAD_DIM)
 
@@ -336,9 +336,7 @@ def _cascade_tail_kernel(
 
     m_nat = m_i * _LN2
     seg_out = seg + SEG_BASE
-    am_base = (
-        item * am_item_stride + seg_out * am_seg_stride + member * am_mem_stride
-    )
+    am_base = item * am_item_stride + seg_out * am_seg_stride + member * am_mem_stride
     tl.store(am_ptr + am_base + head, m_nat, mask=member_ok)
     tl.store(al_ptr + am_base + head, l_i, mask=member_ok)
     tl.store(
@@ -455,7 +453,11 @@ def _cascade_fold_kernel(
         for p in range(KERNEL_MAX_PARTITIONS):
             if p < count:
                 m_p = tl.load(
-                    pmax_ptr + b64 * ps_seq_stride + kvh64 * ps_head_stride + p * ps_part_stride + g
+                    pmax_ptr
+                    + b64 * ps_seq_stride
+                    + kvh64 * ps_head_stride
+                    + p * ps_part_stride
+                    + g
                 )
                 big_m = tl.maximum(big_m, m_p)
 
@@ -521,10 +523,18 @@ def _cascade_fold_kernel(
                 ).to(tl.float32)
             else:
                 m_p = tl.load(
-                    pmax_ptr + b64 * ps_seq_stride + kvh64 * ps_head_stride + p * ps_part_stride + g
+                    pmax_ptr
+                    + b64 * ps_seq_stride
+                    + kvh64 * ps_head_stride
+                    + p * ps_part_stride
+                    + g
                 )
                 l_p = tl.load(
-                    psum_ptr + b64 * ps_seq_stride + kvh64 * ps_head_stride + p * ps_part_stride + g
+                    psum_ptr
+                    + b64 * ps_seq_stride
+                    + kvh64 * ps_head_stride
+                    + p * ps_part_stride
+                    + g
                 )
                 po = tl.load(
                     pout_ptr

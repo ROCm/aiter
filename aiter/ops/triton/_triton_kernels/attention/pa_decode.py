@@ -288,7 +288,10 @@ def _paged_attn_decode_v1_w_dot_kernel(
     for b in range(num_kv_blks):
         kv_blk_nums = tl.load(blk_tbl_start_ptr + b).to(tl.int64)
         kv_blk_offs = kv_blk_nums.to(tl.int64) * stride_k_b + kv_offs
-        page_off = kv_blk_nums.to(tl.int64) * stride_k_b + kv_head_idx.to(tl.int64) * stride_k_nh
+        page_off = (
+            kv_blk_nums.to(tl.int64) * stride_k_b
+            + kv_head_idx.to(tl.int64) * stride_k_nh
+        )
         rows = tl.minimum(KV_BLK_SZ, seq_len - b * KV_BLK_SZ).to(tl.int32)
         blk_seq_offs = b * KV_BLK_SZ + blk_offs
         kv_mask = (
@@ -450,7 +453,9 @@ def _paged_attn_decode_v2_wo_dot_kernel(
 
     for b in range(num_kv_blks):
         kv_blk_idx = kv_blk_start + b
-        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(tl.int64)
+        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(
+            tl.int64
+        )
 
         kv_blk_offs = kv_blk_nums.to(tl.int64) * stride_k_b + kv_offs
         blk_seq_offs = kv_blk_idx * KV_BLK_SZ + blk_offs
@@ -723,7 +728,10 @@ def _paged_attn_decode_v2_w_dot_kernel(
         kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx).to(tl.int64)
 
         kv_blk_offs = kv_blk_nums.to(tl.int64) * stride_k_b + kv_offs
-        page_off = kv_blk_nums.to(tl.int64) * stride_k_b + kv_head_idx.to(tl.int64) * stride_k_nh
+        page_off = (
+            kv_blk_nums.to(tl.int64) * stride_k_b
+            + kv_head_idx.to(tl.int64) * stride_k_nh
+        )
         rows = tl.minimum(KV_BLK_SZ, seq_len - kv_blk_idx * KV_BLK_SZ).to(tl.int32)
         blk_seq_offs = kv_blk_idx * KV_BLK_SZ + blk_offs
         kv_mask = (
@@ -1318,7 +1326,9 @@ def _paged_attn_decode_v2_wo_dot_kernel_per_token_quant(
 
     for b in range(num_kv_blks):
         kv_blk_idx = kv_blk_start + b
-        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(tl.int64)
+        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(
+            tl.int64
+        )
 
         kv_blk_offs = kv_blk_nums.to(tl.int64) * stride_k_b + kv_offs
         blk_seq_offs = kv_blk_idx * KV_BLK_SZ + blk_offs

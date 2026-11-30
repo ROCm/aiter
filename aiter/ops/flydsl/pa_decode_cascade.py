@@ -46,9 +46,8 @@ Scope: gfx942/gfx950 BF16 K/V, page 16, head dims 64..512 (multiples of
 sliding window, ALiBi, MTP/verify queries.
 """
 
-from dataclasses import dataclass
-
 import os
+from dataclasses import dataclass
 
 import torch
 import triton.language as tl
@@ -176,7 +175,9 @@ def plan_pa_decode_cascade(
     b_partitions = max(1, -((-table_width * block_size) // V2_PARTITION_SZ))
     vec = kv_layout == "vec5d"
     b_plan = (
-        plan_pa_decode(b_lens, num_kv_heads, max_partitions=2, max_batch_size=max_b_rows)
+        plan_pa_decode(
+            b_lens, num_kv_heads, max_partitions=2, max_batch_size=max_b_rows
+        )
         if vec
         else None
     )
@@ -229,7 +230,11 @@ def plan_pa_decode_cascade(
         ),
         p_max=t((num_kv_heads, cap, group), **f32) if vec else t(f32_empty, **f32),
         p_sum=t((num_kv_heads, cap, group), **f32) if vec else t(f32_empty, **f32),
-        p_out=t((num_kv_heads, cap, group, head_dim), **out) if vec else t(f32_empty, **out),
+        p_out=(
+            t((num_kv_heads, cap, group, head_dim), **out)
+            if vec
+            else t(f32_empty, **out)
+        ),
         p2_max=(
             t((max_b_rows, num_kv_heads, b_partitions, group), **f32)
             if not vec
@@ -308,7 +313,9 @@ def _launch_shared_pass(
     )
 
 
-def _launch_tail_pass(ws: CascadeWorkspace, key_cache, value_cache, block_tables, softmax_scale):
+def _launch_tail_pass(
+    ws: CascadeWorkspace, key_cache, value_cache, block_tables, softmax_scale
+):
     """Member-tail engine: the same packed segment kernel covering each
     member row's private tail [shared prefix end, own context end), with
     partials written to the alloc_extended segment slots."""
@@ -366,18 +373,17 @@ def _launch_tail_pass(ws: CascadeWorkspace, key_cache, value_cache, block_tables
 
 
 def _launch_v2_tails(ws: CascadeWorkspace, key_cache, value_cache, softmax_scale):
+    import triton.language as tl
+
     from aiter.ops.triton._triton_kernels.attention.pa_decode import (
         _paged_attn_decode_v2_w_dot_kernel,
     )
     from aiter.ops.triton.attention.pa_decode import _get_launch_config
-    import triton.language as tl
 
     group = ws.num_q_heads // ws.num_kv_heads
     parts = ws.b_partitions
     launch = _get_launch_config("v2_w_dot", key_cache.shape[2]) or {}
-    _paged_attn_decode_v2_w_dot_kernel[
-        (ws.max_b_rows, ws.num_kv_heads, parts)
-    ](
+    _paged_attn_decode_v2_w_dot_kernel[(ws.max_b_rows, ws.num_kv_heads, parts)](
         ws.p2_sum,
         ws.p2_max,
         ws.p2_out,
@@ -435,12 +441,13 @@ def _launch_v2_staging_kernels(
     ``exp_sums``/``max_logits``/``tmp_output`` allocations are replaced
     with resident workspace buffers.
     """
+    import triton.language as tl
+
     from aiter.ops.triton._triton_kernels.attention.pa_decode import (
         _paged_attn_decode_v2_w_dot_kernel,
         _paged_attn_decode_v2_w_dot_reduce_kernel,
     )
     from aiter.ops.triton.attention.pa_decode import _get_launch_config
-    import triton.language as tl
 
     group = ws.num_q_heads // ws.num_kv_heads
     parts = ws.b_partitions
@@ -680,23 +687,23 @@ def pa_decode_cascade(
             )
         else:
             paged_attn_decode_v2(
-            ws.out_s,
-            ws.q_gather_s,
-            key_cache,
-            value_cache,
-            ws.singles_tables,
-            ws.singles_lens,
-            ws.table_width * ws.block_size,
-            tl.bfloat16 if key_cache.dtype == torch.bfloat16 else tl.float16,
-            ws.num_kv_heads,
-            softmax_scale,
-            None,
-            1.0,
-            1.0,
-            max_num_partitions=max(
-                1, -((-ws.table_width * ws.block_size) // V2_PARTITION_SZ)
-            ),
-        )
+                ws.out_s,
+                ws.q_gather_s,
+                key_cache,
+                value_cache,
+                ws.singles_tables,
+                ws.singles_lens,
+                ws.table_width * ws.block_size,
+                tl.bfloat16 if key_cache.dtype == torch.bfloat16 else tl.float16,
+                ws.num_kv_heads,
+                softmax_scale,
+                None,
+                1.0,
+                1.0,
+                max_num_partitions=max(
+                    1, -((-ws.table_width * ws.block_size) // V2_PARTITION_SZ)
+                ),
+            )
     # 4) Fold members (shared + tail partials, sinks once), 5) scatter singles.
     if not folded:
         _launch_fold(ws, output, sinks)
@@ -705,10 +712,6 @@ def pa_decode_cascade(
         torch.cuda.synchronize()
         fill_end = time.perf_counter()
         t0 = prof
-        td = t0.get("tails_done", t0["pre_tail"])
-        fd = t0.get("fold_done", t0["pre_fold"])
-        td_pre = (td - t0['pre_tail']) * 1000
-        fd_pre = fd
         print(
             f"[cascade-prof] shared={(t0['shared']-t0['fill_start'])*1000:6.2f} "
             f"tail={(t0['pre_tail']-t0['shared'])*1000:6.2f} singles+scat={(t0['pre_fold']-t0['pre_tail'])*1000:6.2f} "

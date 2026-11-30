@@ -1137,7 +1137,9 @@ def test_paged_attn_page128_busy_v1_output(
 
 def _server_like_views(npages, heads, page, dim, device="cuda"):
     """vLLM-style KV storage [B, H, page, 2*hs] split into (B, H, page, hs) views."""
-    stor = torch.empty(npages, heads, page, 2 * dim, dtype=torch.bfloat16, device="cuda")
+    stor = torch.empty(
+        npages, heads, page, 2 * dim, dtype=torch.bfloat16, device="cuda"
+    )
     stor.normal_(0, 0.1)
     kv = stor.transpose(1, 2)
     key4d, val4d = kv.split(dim, dim=-1)

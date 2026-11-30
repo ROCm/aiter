@@ -558,9 +558,6 @@ def test_mixed_step_token_rows(device):
     lengths_t = torch.tensor(lengths, dtype=torch.int32, device=device)
     query = torch.randn(num_tok, heads, dim, device=device).to(torch.bfloat16) * 0.25
     q_map = torch.arange(chunk_rows, num_tok, dtype=torch.int32, device=device)
-    items = [([0, 1, 2], 3)]
-    singles = sorted(set(range(batch)) - {0, 1, 2})
-
     ws = plan_pa_decode_cascade(
         device,
         num_q_heads=heads,
