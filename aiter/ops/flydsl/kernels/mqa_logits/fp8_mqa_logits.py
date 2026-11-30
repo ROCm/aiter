@@ -971,6 +971,7 @@ def _build_kernel_mfma_lds_pipe(
     head_acc: str = "add",
     tile_skip: bool = False,
     dma_guard: bool = False,
+    force_iglp: bool = False,
 ):
     """LDS multi-buffered variant for gfx950 MfmaAtoms (scaled CDNA4 atoms).
 
@@ -1003,6 +1004,8 @@ def _build_kernel_mfma_lds_pipe(
     and every iteration prefetch ``prefetch_depth`` tiles ahead regardless),
     and waits for all of them in the last ``prefetch_depth - 1`` tiles, where
     fewer newer tiles are in flight than ``_WAIT_VMCNT`` assumes.
+    ``force_iglp`` applies the sw_pipe ``iglp_opt(0)`` at any waves per block
+    (by default only up to 2).
     """
     assert head_acc in HEAD_ACC_MODES, f"head_acc={head_acc!r}"
     H = num_heads
@@ -1036,7 +1039,7 @@ def _build_kernel_mfma_lds_pipe(
     # rocdl.iglp_opt(0) at the sw_pipe loop head keeps each item's reduce VALU
     # behind the next item's MFMA issue, which the default scheduler collapses
     # (exposed s_nop).
-    IGLP_SW_PIPE = sw_pipe and WPB <= 2
+    IGLP_SW_PIPE = sw_pipe and (WPB <= 2 or force_iglp)
     K_STEPS = D // mfma.MFMA_K
     # n-tiles per reduce-scatter group: one per MFMA_N-lane group of the wave.
     RS_GROUP = 64 // mfma.MFMA_N
@@ -1137,6 +1140,21 @@ def _build_kernel_mfma_lds_pipe(
         _FRAG_LOG2,
         max(_BANK_LINE_LOG2, D.bit_length() - 1) - _FRAG_LOG2,
     )
+    # gfx950 serves a ds_read_b128 in four 16-lane phases ({0-3,12-15,20-23,
+    # 24-27}, {+32}, {4-11,16-19,28-31}, {+32}). For the 32x32 atom the 32-byte
+    # chunk XOR above leaves address bit 4 (the fragment half) equal across a
+    # phase, so its 16 lanes cover only 8 of a bank line's 16 16-byte slots:
+    # a 2-way conflict. XOR at 16-byte granularity instead, with the row bits
+    # above the bank line, so every phase covers all 16 slots; a fragment's two
+    # halves are then read separately. Only up to D=128: past a bank line the
+    # same fix needs 8 read addresses (more VGPRs).
+    if mfma.MFMA_N == 32 and D <= 128:
+        _UNIT_LOG2 = 4
+        LDS_SWZ = (
+            min(D // 16, 16).bit_length() - 1,
+            _UNIT_LOG2,
+            max(_BANK_LINE_LOG2, D.bit_length() - 1) - _UNIT_LOG2,
+        )
     assert LDS_SWZ[2] >= LDS_SWZ[0], (
         f"LDS swizzle Swizzle{LDS_SWZ} is not an involution (S < B); it is "
         "applied on both the DMA source and the read view"
@@ -1166,6 +1184,7 @@ def _build_kernel_mfma_lds_pipe(
         f"{'_swp' if sw_pipe else ''}"
         f"{'_rs' if rs_head else ''}{'_ls' if lds_scales else ''}"
         f"{'_ts' if tile_skip else ''}{'_dg' if dma_guard else ''}"
+        f"{'_ig' if force_iglp else ''}"
         f"{'' if head_acc == 'add' else f'_h{head_acc}'}{_cl_tag}_flydsl"
     )
 
@@ -1209,7 +1228,11 @@ def _build_kernel_mfma_lds_pipe(
         q_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 8)
         tc_q = fx.make_tiled_copy_A(q_copy, tiled_mma).get_slice(lane)
         # KV: one lane's 32-byte fragment is one LDS load (a ds_read_b128 pair).
-        kv_copy = fx.make_copy_atom(fx.UniversalCopy(mfma.frag_bytes * 8), 8)
+        # With a 16-byte-granular swizzle the two halves of a fragment are not
+        # contiguous: copy them as two 16-byte reads, each through the swizzle.
+        kv_copy = fx.make_copy_atom(
+            fx.UniversalCopy(min(mfma.frag_bytes, 1 << LDS_SWZ[1]) * 8), 8
+        )
         tc_kv = fx.make_tiled_copy_B(kv_copy, tiled_mma).get_slice(lane)
 
         wave_s = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
