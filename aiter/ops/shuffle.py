@@ -492,8 +492,8 @@ def moe_shuffle_weight_scale(
     weight and scale (same arguments): returns both, shuffled.
 
     On gfx1250 it then re-lays the pair (the GUGU
-    stage1 weight, or the stage2 down weight) IOD-placed in their own storage,
-    no memory added, so that each workgroup of that GEMM reads its own IOD's
+    stage1 weight, or the stage2 down weight) IOD-placed in their own storage
+    (a 64 KiB-aligned copy of one that is not aligned, rebound in place), so that each workgroup of that GEMM reads its own IOD's
     memory (``aiter.ops.flydsl.iod_locality``); from then on only the gfx1250
     grouped MoE reads them. A pair it cannot place keeps the shuffled layout.
     ``allow_relayout=False`` always keeps it, for a caller that also reads the
