@@ -2,6 +2,7 @@
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 """Compile + launch dispatch for the layout-API MXFP4 MoE gemm (BM32, opus-sort); a4w4/a8w4 entry point."""
 
+import functools
 import os
 import types
 
@@ -11,6 +12,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, Int32, T
 
 from aiter.jit.utils.chip_info import get_cu_num
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _global_i32_buffer_tiles, _udiv
 from .mxmoe_gemm_v2 import (
@@ -855,6 +858,7 @@ def compile_gemm2_a4w4_port(
 
 # ---- launcher cache + dispatch (compile once per config, fast-dispatch after) ----
 G2_CACHE = {}
+_G2_AOT_CACHE = FlyDSLAotCache("mxmoe_gemm2")
 
 
 def get_g2(
@@ -924,7 +928,8 @@ def get_g2(
     )
     launch = G2_CACHE.get(key)
     if launch is None:
-        launch = compile_gemm2_a4w4_port(
+        compile_g2 = functools.partial(
+            compile_gemm2_a4w4_port,
             BM=BM,
             BN=BN,
             BK=BK,
@@ -949,6 +954,10 @@ def get_g2(
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
             g2_es=g2_es,
         )
+        # The key holds every compile argument, the env knobs resolved above
+        # included. The cache builds an entry from a launcher it compiles
+        # itself, so that the files the compile runs are recorded with it.
+        launch = bind_aot(compile_g2(), _G2_AOT_CACHE, key, compile_g2)
         G2_CACHE[key] = launch
     return launch
 
@@ -1113,8 +1122,37 @@ def mxfp4_moe_gemm2(
         g2_es=g2_es,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
+    if out_scale is None:
+        out_scale = out  # unused unless out_dtype='fp4'; any valid device ptr is fine
+
+    def launch_args(grid_blocks):
+        return (
+            inter_sorted_quant.data_ptr(),
+            inter_sorted_shuffled_scale.data_ptr(),
+            w2_u8.data_ptr(),
+            w2_scale_u8.data_ptr(),
+            sorted_expert_ids.data_ptr(),
+            cumsum_tensor.data_ptr(),
+            sorted_token_ids.data_ptr(),
+            sorted_weights.data_ptr(),
+            (bias if bias is not None else out).data_ptr(),
+            M_logical,
+            max_m_blocks,
+            grid_blocks,
+            D_INTER,
+            D_HIDDEN,
+            out.data_ptr(),
+            out_scale.data_ptr(),
+            torch.cuda.current_stream() if stream is None else stream,
+        )
+
     if g2_es is not None:
-        grid_blocks = getattr(launch, "es_wg_per_cu", 2) * cu_num
+        if not hasattr(launch, "es_wg_per_cu"):
+            # Compiled without a launch: a function the AOT cache loads cannot tell.
+            launch.es_wg_per_cu = flyc.compile(
+                launch, *launch_args(cu_num), compile_only=True
+            ).max_blocks_per_cu()
+        grid_blocks = launch.es_wg_per_cu * cu_num
     elif persist:
         # Fixed grid: cu_num m-slots; each block loops over its m-tiles.
         grid_blocks = cu_num
@@ -1125,28 +1163,5 @@ def mxfp4_moe_gemm2(
             max_m_blocks,
             _active_m_blocks_upper_bound(M_logical, topk, NE, BM, SBM),
         )
-    if out_scale is None:
-        out_scale = out  # unused unless out_dtype='fp4'; any valid device ptr is fine
-    run_compiled(
-        launch,
-        inter_sorted_quant.data_ptr(),
-        inter_sorted_shuffled_scale.data_ptr(),
-        w2_u8.data_ptr(),
-        w2_scale_u8.data_ptr(),
-        sorted_expert_ids.data_ptr(),
-        cumsum_tensor.data_ptr(),
-        sorted_token_ids.data_ptr(),
-        sorted_weights.data_ptr(),
-        (bias if bias is not None else out).data_ptr(),
-        M_logical,
-        max_m_blocks,
-        grid_blocks,
-        D_INTER,
-        D_HIDDEN,
-        out.data_ptr(),
-        out_scale.data_ptr(),
-        torch.cuda.current_stream() if stream is None else stream,
-    )
-    if g2_es is not None and not hasattr(launch, "es_wg_per_cu"):
-        launch.es_wg_per_cu = launch._cf.max_blocks_per_cu()
+    run_compiled(launch, *launch_args(grid_blocks))
     return out

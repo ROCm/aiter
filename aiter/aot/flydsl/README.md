@@ -14,6 +14,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
 | `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below) |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
+| `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |
 | `mxfp4_moe.py` | Not part of the AOT build; the MXFP4 tuner's `--fast-scan` precompiles its candidates with it |
 | `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs), and cache-hit checking logic |
@@ -101,14 +102,14 @@ variant of the profile's bundle plan.
   and the per-stage benchmarks launch it.
 - The instance builds every route of its plan. Where the layout supports the
   fused routes (`FUSED_LAYOUTS`: DeepSeek-V4-Pro EP8 and DeepSeek-V4.1-Flash
-  EP8 / EP4 / EP2, a8w4), `preload_aot_bundles()` also loads the small-input
-  kernel of every token bucket of each reachable small-input capacity (256 and
-  512), and, for an MTPR in `large_m_mtprs_for()` of the layout (1024..16384
-  for V4-Pro EP8, 8192 and 16384 for every V4.1-Flash layout), the
-  large-input persistent kernel. The default build covers the V4.1-Flash EP4,
+  EP8 / EP4 / EP2), `preload_aot_bundles()` also loads the small-input kernel
+  (a8w4 or a4w4) of every token bucket of each reachable small-input capacity
+  (256 and 512), and, for an instance at an MTPR in `LARGE_M_MTPRS`
+  (1024..32768, every layout), the large-input persistent kernel (a8w4 or
+  a4w4). The default build covers the V4.1-Flash EP4,
   EP2 and EP8 profiles at the MTPRs of ATOM's instances (`V41_FLASH_MTPRS`:
-  128, 8192, 16384; the large-input kernel at 8192 and 16384); one MTPR of the
-  EP4 profile alone:
+  128, 8192, 16384, 32768; the large-input kernel at 8192, 16384 and 32768);
+  one MTPR of the EP4 profile alone:
   `python -m aiter.aot.flydsl.mega_moe --world-size 4 --model-dim 5120
   --inter-dim 2304 --experts-per-rank 96 --mtpr 8192 --quant a8w4`.
 - `--check` compiles nothing: with `FLYDSL_RUNTIME_RUN_ONLY=1`, any kernel the
@@ -134,7 +135,9 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   fp16 output, which their rows leave open),
   `gemm_a8w8_blockscale_abpreshuffle`, `gemm_a8w8_mxfp8_bpreshuffle`,
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
-  `batched_gemm_a8w8_mxscale_bpreshuffle`, `gemm_a16w16` and `gemm_a4w4`.
+  `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,
+  another kernel of the same row, at every row: it runs FlyDSL at an OPUS
+  row too), `gemm_a16w16` and `gemm_a4w4`.
   A row tuned at M also serves the M down to the previous tuned M
   of its shape. On gfx1250 (`SCAN_ARCHS`) those M are identified first:
   replayed with each FlyDSL launch stopped at its cache key, so nothing
@@ -259,6 +262,9 @@ per rank, layout `varlen_cross` for the chunked-prefill serving path).
 python -m aiter.aot.flydsl.fmha_fp8
 # ad hoc shape, without editing DEFAULT_SHAPES
 python -m aiter.aot.flydsl.fmha_fp8 --shape 12:12:192:128
+
+# the MiniMax-M3.1 TP4 QKV front, rows 1-128 bisected where the tier or tile switches
+python -m aiter.aot.flydsl.qkv_front
 ```
 
 The PA decode planner compiles one kernel per batch bucket (1, 2, 4, ...,
@@ -288,8 +294,9 @@ GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.moe
 MegaMoE defaults to every profile the service ships: DeepSeek-V4-Pro r0/r32/r64
 (`experts_per_rank=48/52/56`), Kimi-K3 (`experts_per_rank=112`) and
 DeepSeek-V4.1-Flash EP4 / EP2 / EP8 (`world_size=4/2/8`,
-`experts_per_rank=96/192/48`, a8w4, MTPR 128/8192/16384 unless `--mtpr` is
-given). The expert count is part of the
+`experts_per_rank=96/192/48`, MTPR 128/8192/16384/32768 unless `--mtpr` is
+given), each for both quants (a8w4 and a4w4) unless `--quant` is given; a4w4
+doubles the V4.1-Flash jobs. The expert count is part of the
 compiled ABI, so one profile cannot safely reuse another profile's bundle.
 
 ### Common arguments
@@ -369,6 +376,25 @@ Example:
 ```bash
 AITER_MAX_JOBS=16 python -m aiter.aot.flydsl.moe
 ```
+
+`run_aot` (the `setup.py` build) runs the modules as stages of one build
+rather than one after another. It takes the worker budget once, and the
+stages replay side by side, one per eight workers of it (so in turn below
+sixteen). Their pools share the budget worker by worker: each worker holds
+one of the budget's slots while it runs (a locked file under
+`AITER_FLYDSL_AOT_SLOTS`, which `run_aot` sets for its replay processes), so
+a stage or arch that finishes leaves its workers to the others. The MoE stage
+starts alone, because it first builds the C++ modules every replay imports;
+the others start once it has. A stage that fails does not stop the others:
+`run_aot` reports every failure after all have run. A module run on its own
+(`python -m aiter.aot.flydsl.<module>`) shares its own budget the same way
+between its archs.
+
+The slots are budgeted once, when the build starts: unlike a pool that sizes
+itself as it starts, a later stage does not see memory that has run short
+since. Workers end with the replay process that supervises them, and replay
+processes with the build that started them (`PR_SET_PDEATHSIG`), so a killed
+process leaves no worker running without a deadline, holding a slot.
 
 An explicit `AITER_MAX_JOBS` always takes precedence. Legacy adoption copies
 the positive value without changing `MAX_JOBS`; without either setting, worker
