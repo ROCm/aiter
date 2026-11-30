@@ -22,6 +22,7 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
     run_torch as run_torch_fp4,
 )
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 
 def run_torch(
@@ -74,24 +75,7 @@ def run_triton(
     )
 
 
-def get_x_vals():
-
-    m_vals = [1, 8, 32, 64, 128, 8192]
-    if arch_info.is_sw_emulated_fp4_avail():
-        # The preshuffled table there bounds M at 31: M < 32 must get a
-        # BLOCK_SIZE_M of 16 or less, or the wrapper's assert fails.
-        m_vals += [16, 17, 31]
-    x_vals = [
-        (m, n1, n2, k)
-        for k in [1024, 8192, 7168]
-        for n2 in [256, 512]
-        for n1 in [256, 512]
-        for m in m_vals
-    ]
-    return x_vals
-
-
-@pytest.mark.parametrize("M, N1, N2, K", get_x_vals())
+@pytest.mark.parametrize("M, N1, N2, K", get_shapes(k_mult=256, n2=[256, 512]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("output", [True, False])
 @pytest.mark.parametrize("skip_reduce", [True, False])
@@ -111,6 +95,15 @@ def test_gemm(dtype, M, N1, N2, K, output, skip_reduce, fp4_shuffle):
         os.path.join(resolve_config_dir("gemm", config_name), "DEFAULT.json")
     ):
         pytest.skip(f"No {config_name} config for {arch_info.get_arch()}.")
+
+    if fp4_shuffle and N1 % 16 != 0:
+        pytest.skip("Shuffled weight needs N1 % 16 == 0")
+    # A software-emulated FP4 arch gets here only with its own table, and that
+    # table gives M < 32 a BLOCK_SIZE_M of 16.
+    if fp4_shuffle and 16 < M < 32 and not arch_info.is_sw_emulated_fp4_avail():
+        pytest.skip(
+            "Shuffled path needs BLOCK_SIZE_M <= 16 for M < 32, which the config does not give"
+        )
     torch.manual_seed(0)
 
     (
