@@ -494,14 +494,10 @@ _SOL_ATTN_SCALE_ROW_TILE = SOL_ATTN_TS_KV
 
 
 def _sol_attn_pad_scale_rows(scale: torch.Tensor) -> torch.Tensor:
-    """A contiguous copy of a pooled E8M0 scale, backed by zeroed rows past its end.
+    """Return a contiguous copy of a pooled E8M0 scale, with zeroed rows behind its last block.
 
-    The rows past the last pooled block are read but never used, so their value only has to be
-    finite: E8M0 0 is 2^-127, where uninitialized bytes can decode to inf. The Sol rows read the
-    scale a whole scale-row tile at a time, the 64x64 MXFP8 row reads on into the producer's
-    lookahead rows past that tile, and the MXFP4 K reader runs the producer's slack past those, so
-    the backing covers all three. Only the tail past the last batch is padded, so the copy keeps
-    `scale`'s contiguous strides.
+    The Sol kernels read past that block and ignore the value, so it only has to be finite (E8M0 0
+    is 2^-127).
     """
     from aiter.ops.mha_v4_quant import (
         MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
