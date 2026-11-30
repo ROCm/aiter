@@ -109,6 +109,10 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
   cpq_l      cpq with light sync (needs the uncached data heap, data_mem=1): the copier's stores are complete in memory
              after vmcnt(0) (uncached), so no system release fence (an L2 writeback per chunk and copier) and the
              reduce-scatter's flag spin is monotonic (no L2 invalidate per chunk and workgroup).
+  nostart    no start sync (needs cpq): a reduce-scatter workgroup's first wait for every peer's chunk-0 flag already
+             implies that the peer's kernel of this call runs, so its previous call (the reads of this rank's tmp and
+             input) is over and its input chunk is in place; nothing else in the kernel touches peer memory before the
+             end sync. Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -129,7 +133,7 @@ from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_R
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -206,6 +210,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     CPQ = int(kn.get("cpq", 0))
     assert CPQ in (0, 1, 2, 4, 8, 16) and CPQ <= CHQ_MAX
     CPQ_L = bool(kn.get("cpq_l", 0))
+    NOSTART = bool(kn.get("nostart", 0))
+    assert not NOSTART or CPQ, "nostart needs cpq"
     assert not CPQ_L or CPQ, "cpq_l needs cpq"
     assert not CPQ or (RSW < NWG and not (CPIN or RS_DIRECT or ROWWISE)), "cpq: LDS reduce-scatter with idle WGs"
     P2W = int(kn.get("p2_wgs", 0)) or NWG
@@ -361,12 +367,13 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         else:
                             C.store_i32_global_system_release(cq_fa, cq_ep)
                     cq = cq + fx.Int32(1)
-        if tid < fx.Int32(WORLD_):
-            C.store_i32_global_system_monotonic(
-                peer_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
-                flag)
-            C.spin_until_ge_i32_system(faddr(fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + tid), flag)
-        rocdl.s_barrier()
+        if const_expr(not NOSTART):
+            if tid < fx.Int32(WORLD_):
+                C.store_i32_global_system_monotonic(
+                    peer_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
+                    flag)
+                C.spin_until_ge_i32_system(faddr(fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + tid), flag)
+            rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
         if const_expr(DIAG in (2, 5) or ROWWISE):

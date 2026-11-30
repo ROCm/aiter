@@ -56,7 +56,7 @@ GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
 # data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
 # CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
