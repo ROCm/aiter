@@ -1120,6 +1120,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     ows_.extend([f32x8(ow_buf, cols[k] * fx.Int32(2)) for k in range_constexpr(APT)])
                     s_nx.append(s_vec(nxt))
 
+            tstamp(6)  # ts: start of this workgroup's row (the last one stays)
             row = phys(lrow)
             rbase = row * fx.Int32(ROW_I32)
             bbase = row * fx.Int32(bank_stride_t)
@@ -1295,6 +1296,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 if const_expr(nvb <= PF):
                     issue_next()
                 d, q = block_sum(dot_sq(o), slot(0), sb)
+                tstamp(7)  # ts: the row's ps (remote S) has arrived and is scored
                 with fx.fastmath("afn"):
                     m = d * fmath.rsqrt(q * INV_H + EPS)
                 acc = fx.Float32(1.0)

@@ -1173,12 +1173,34 @@ def build_space(name, M):
         def okt8b(c):
             return t8._is_valid(derive_cfg("t8b", dict(c, cpq_l=False, ws_uc=False)))
         return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=okt8b)
+    if name == "t8c":
+        # TP8 iter_001: t8b plus the read-phase knobs the t8 / t8b searches could not reach: p2d (dynamic read-phase
+        # rows, 0.6349x vs 0.6491x without it in a gated A/B, runs/1130_075036_exact8_ab8_p2d_M4096_v8), two_pass,
+        # ps_last and stag_g (0 = the kernel's default of 4 start groups)
+        t8b = build_space("t8b", M)
+        params = tuple(t8b.params) + (Param.boolean("p2d"), Param.boolean("two_pass"), Param.boolean("ps_last"),
+                                      Param.categorical("stag_g", (0, 2, 8, 16)))
+
+        def okt8c(c):
+            if c["p2d"] and int(c["own"]):
+                return False
+            if c["two_pass"] and (c["ps_last"] or c["bpre"]):
+                return False
+            if c["ps_last"] and c["bpre"]:
+                return False
+            if int(c["stag_g"]) and not int(c["stag"]):
+                return False
+            if (c["two_pass"] or c["ps_last"] or int(c["stag_g"])) and int(c["own"]):
+                return False
+            k = {n: c[n] for n in c if n not in ("p2d", "two_pass", "ps_last", "stag_g")}
+            return t8b._is_valid(k)
+        return SearchSpace(params, name=f"exact_attn_res_tp{WORLD}_{name}", is_valid=okt8c)
     raise ValueError(name)
 
 
 def derive_cfg(space, c):
     """Knobs set from others in a space (t8b: cpq_l with cpq on the uncached heap, ws_uc with bpre + lsync 1/2)."""
-    if space != "t8b":
+    if space not in ("t8b", "t8c"):
         return c
     c = dict(c)
     if int(c.get("cpq", 0)) and int(c.get("data_mem", 0)) == 1:
@@ -1412,7 +1434,8 @@ def tsmode(ctl, args, log):
     """ts diagnostic (kernel knob ts=1 added to every config): per-workgroup stamps of one call after warm replays,
     per rank relative to its earliest kernel start; groups: reduce-scatter workgroups and the others. Never a result."""
     out = []
-    names = {0: "start", 1: "startsync", 2: "rs/bpre done", 3: "phase2 start", 4: "end", 5: "copy done"}
+    names = {0: "start", 1: "startsync", 2: "rs/bpre done", 3: "phase2 start", 4: "end", 5: "copy done",
+             6: "last row start", 7: "last row ps scored"}
     for s_ in args.configs:
         cfg = dict(parse_cfg(s_, args.M), ts=1)
         k = cfg_key(cfg)
@@ -1436,7 +1459,7 @@ def tsmode(ctl, args, log):
                     if not rows:
                         continue
                     parts = []
-                    for ev in (5, 1, 2, 3, 4):
+                    for ev in (5, 1, 2, 3, 6, 7, 4):
                         v = sorted((t[ev] - t0) / 100.0 for t in rows if t[ev])
                         if v:
                             parts.append(f"{names[ev]} {v[0]:.1f}/{v[len(v) // 2]:.1f}/{v[-1]:.1f}")
