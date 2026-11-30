@@ -2459,6 +2459,7 @@ def compile_intra_mfma(
     # 512 threads (8 waves, 2 per SIMD) with one workgroup per CU (134 KB LDS):
     # each row is owned by RL = 8 lanes, CPT = 16 contiguous columns apiece.
     NTH = 512
+    TPW = 2  # chunk tiles per workgroup
     RL = NTH // BT
     CPT = K // RL
 
@@ -2511,20 +2512,14 @@ def compile_intra_mfma(
         cu: fx.Tensor,
         ci: fx.Tensor,
         T: fx.Int32,
+        NT: fx.Int32,
     ):
-        i_t = fx.block_idx.x
         i_bh = fx.block_idx.y
         b = i_bh // H
         h = i_bh % H
         tid = fx.thread_idx.x
         r = tid // RL
         seg = tid % RL
-        t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
-        rv = r < nvalid
-        rc = _sel(rv, r, 0)
-        tok = fx.Int64(b * T + t0)
-        hk = (tok * H + fx.Int64(h)) * K
-        hb = tok * H + fx.Int64(h)
 
         lds = fx.SharedAllocator().allocate(Smem).peek()
         s_q = _lds(lds.q, BT * LDQ)
@@ -2534,345 +2529,374 @@ def compile_intra_mfma(
         s_ak = _lds(lds.ak, BT * LDA)
         s_b = _lds(lds.beta, BT)
         s_s = _lds(lds.s, BT * LDK)
-        _stage(
-            _src(q, hk),
-            H * K,
-            s_q,
-            LDQ,
-            BT,
-            K,
-            nvalid,
-            tid,
-            KN,
-            fx.BFloat16,
-            nthreads=NTH,
-        )
-        _stage(
-            _src(k, hk),
-            H * K,
-            s_k,
-            LDQ,
-            BT,
-            K,
-            nvalid,
-            tid,
-            KN,
-            fx.BFloat16,
-            nthreads=NTH,
-        )
-        _stage(
-            _src(g, hk),
-            H * K,
-            s_g,
-            LDG,
-            BT,
-            K,
-            nvalid,
-            tid,
-            fx.Float32,
-            fx.Float32,
-            nthreads=NTH,
-        )
-        # dAqk / dAkk with the columns of each 16-group stored 4 x 4 transposed
-        # (``_pcol``): the MFMA K order 4 p + lane // 16 (Triton's) becomes 4
-        # contiguous floats per lane, read as one b128.
-        for src, dst in ((dAqk, s_aq), (dAkk, s_ak)):
-            a3 = _view3(src, hb * BT, BT, H * BT, BT, fx.Float32)
-            a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
-            for e in range_constexpr(BT * (BT // 4) // NTH):
-                i = tid + e * NTH
-                t = i // (BT // 4)
-                cvi = i % (BT // 4)
-                ok_t = t < nvalid
-                vals = _load_vec(
-                    a_atom, fx.slice(a3, (_sel(ok_t, t, 0), cvi, None)), 4, fx.Float32
-                )
-                for pp in range_constexpr(4):
-                    col = (cvi // 4) * 16 + pp * 4 + cvi % 4
-                    lds_st(dst, t * LDA + col, _sel(ok_t, vals[pp], _zero()))
-        if tid < BT:
+
+        def tile_pos(u):
+            """(t0, nvalid, live) of this workgroup's tile ``u``; a tile past NT
+            reads the last chunk and writes nothing."""
+            i_t = fx.block_idx.x * TPW + u
+            live = i_t < NT
+            t0, nv = _chunk_pos(_min(i_t, NT - 1), T, cu, ci, varlen)
+            return t0, _sel(live, nv, 0), live
+
+        def bases(t0):
+            tok = fx.Int64(b * T + t0)
+            return (tok * H + fx.Int64(h)) * K, tok * H + fx.Int64(h)
+
+        # Staging in two halves: tile_load issues the 16-byte global loads
+        # (12 per thread), tile_store writes them to LDS. Splitting them lets
+        # the next tile's loads fly under this tile's products.
+        def tile_load(t0, nvalid):
+            hk, hb = bases(t0)
+            out = []
+            for src, num, vec, cols, base, ld in (
+                (q, KN, 8, K, hk, H * K),
+                (k, KN, 8, K, hk, H * K),
+                (g, fx.Float32, 4, K, hk, H * K),
+                (dAqk, fx.Float32, 4, BT, hb * BT, H * BT),
+                (dAkk, fx.Float32, 4, BT, hb * BT, H * BT),
+            ):
+                v3 = _view3(src, base, BT, ld, cols, num)
+                atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), num)
+                cv = cols // vec
+                for e in range_constexpr(BT * cv // NTH):
+                    i = tid + e * NTH
+                    t = i // cv
+                    out.append(
+                        _load_vec(atom, fx.slice(v3, (_sel(t < nvalid, t, 0), i % cv, None)), vec, num)
+                    )
             bb = ldg(_flat(beta, hb), _sel(tid < nvalid, tid, 0) * H, BN)
-            lds_st(s_b, tid, _sel(tid < nvalid, bb, _zero()))
-        gpu.barrier()
+            return out, bb
 
-        # Each thread owns the CPT contiguous columns from c0: 16-byte row I/O.
-        c0 = seg * CPT
-        f32 = fx.Float32
+        def tile_store(loaded, nvalid):
+            vals, bb = loaded
+            n = 0
+            for dst, num, vec, cols, ld, dnum in (
+                (s_q, KN, 8, K, LDQ, fx.BFloat16),
+                (s_k, KN, 8, K, LDQ, fx.BFloat16),
+                (s_g, fx.Float32, 4, K, LDG, fx.Float32),
+                (s_aq, fx.Float32, 4, BT, LDA, fx.Float32),
+                (s_ak, fx.Float32, 4, BT, LDA, fx.Float32),
+            ):
+                cv = cols // vec
+                for e in range_constexpr(BT * cv // NTH):
+                    i = tid + e * NTH
+                    t = i // cv
+                    cvi = i % cv
+                    ok = t < nvalid
+                    v = vals[n]
+                    n += 1
+                    for pp in range_constexpr(vec):
+                        x = v[pp] if num is fx.Float32 else v[pp].to(fx.Float32)
+                        x = _sel(ok, x, _zero())
+                        if const_expr(cols == BT):
+                            # dA columns of each 16-group stored 4 x 4 transposed
+                            # (``_pcol``): the MFMA K order 4 p + lane // 16
+                            # (Triton's) is then 4 contiguous floats per lane.
+                            col = (cvi // 4) * 16 + pp * 4 + cvi % 4
+                        else:
+                            col = cvi * vec + pp
+                        lds_st(dst, t * ld + col, x, dnum)
+            if tid < BT:
+                lds_st(s_b, tid, _sel(tid < nvalid, bb, _zero()))
 
-        def row_in(t, num):
-            return _ldv(_view3(t, hk, BT, H * K, K, num), rc, c0, CPT, num)
+        def compute_tile(t0, nvalid):
+            rv = r < nvalid
+            rc = _sel(rv, r, 0)
+            hk, hb = bases(t0)
 
-        def row_out(t, vals, num):
-            _stv(_view3(t, hk, BT, H * K, K, num), r, c0, vals, num)
+            # Each thread owns the CPT contiguous columns from c0: 16-byte row I/O.
+            c0 = seg * CPT
+            f32 = fx.Float32
 
-        # The epilogue's row inputs are issued up front: their latency hides
-        # behind the sub-chunk products instead of stalling the tail.
-        dq_row = row_in(dq, f32)
-        if const_expr(l2norm_qk):
-            qr_row = row_in(q_raw, RKN)
+            def row_in(t, num):
+                return _ldv(_view3(t, hk, BT, H * K, K, num), rc, c0, CPT, num)
 
-        if const_expr(not safe_gate):
-            # Rows are read as b128: each thread owns CPT contiguous columns.
-            g_r = _lds_row(s_g, r * LDG + seg * CPT, CPT, fx.Float32)
+            def row_out(t, vals, num):
+                _stv(_view3(t, hk, BT, H * K, K, num), r, c0, vals, num)
 
-        # dq2 / dk2 = sum_{j <= r} dA[r, j] k[j] exp2(g[r] - g[j]), sub-chunks apart
-        lane = tid % 64
-        wave = tid // 64
-        # Two waves per 16-row sub-chunk, each taking half of the K tiles.
-        sub = wave // 2
-        kt0 = (wave % 2) * (K // 32)
-        m0 = sub * 16
-        n16 = lane % 16
-        kq4 = (lane // 16) * 4
-        kq = lane // 16
+            # The epilogue's row inputs are issued up front: their latency hides
+            # behind the sub-chunk products instead of stalling the tail.
+            dq_row = row_in(dq, f32)
+            if const_expr(l2norm_qk):
+                qr_row = row_in(q_raw, RKN)
 
-        def kidx(p):
-            """K index of 16x16x4 MFMA step ``p`` in this lane, ``4 p + lane // 16``:
-            the K order of Triton's fp32 ``tl.dot``, so the partial sums round alike."""
-            return 4 * p + kq
+            if const_expr(not safe_gate):
+                # Rows are read as b128: each thread owns CPT contiguous columns.
+                g_r = _lds_row(s_g, r * LDG + seg * CPT, CPT, fx.Float32)
 
-        # Triton's compiler contracts ``a * b + c`` into one FMA; doing the same
-        # keeps the products bit-compatible.
-        fma_ = fx.fma
-        # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
-        g_mid = _min(m0 + 8, nvalid - 1)
-        pc16 = _pcol(n16)  # LDS column of dA column m0 + n16 (m0 % 16 == 0)
+            # dq2 / dk2 = sum_{j <= r} dA[r, j] k[j] exp2(g[r] - g[j]), sub-chunks apart
+            lane = tid % 64
+            wave = tid // 64
+            # Two waves per 16-row sub-chunk, each taking half of the K tiles.
+            sub = wave // 2
+            kt0 = (wave % 2) * (K // 32)
+            m0 = sub * 16
+            n16 = lane % 16
+            kq4 = (lane // 16) * 4
+            kq = lane // 16
 
-        def off_lower():
-            """s_s[m] = sum over earlier sub-chunks of s_a[m, j] k[j] exp2(g[m] - g[j])
-            for s_a = dAqk, then dAkk. Both products share the decayed k operand,
-            which is built once per (j, c)."""
-            accs = []
-            for ktl in range_constexpr(K // 32):
-                c = (kt0 + ktl) * 16 + n16
-                gn = lds_ld(s_g, m0 * LDG + c)  # pivot: first row of the sub-chunk
-                acc_q = fx.Float32x4(0.0)
-                acc_k = fx.Float32x4(0.0)
-                for J in range_constexpr(BT // 16 - 1):
-                    # Only sub-chunks before this wave's; the branch is wave-uniform.
-                    if sub > J:
-                        arow = (m0 + n16) * LDA + J * 16 + 4 * kq
+            def kidx(p):
+                """K index of 16x16x4 MFMA step ``p`` in this lane, ``4 p + lane // 16``:
+                the K order of Triton's fp32 ``tl.dot``, so the partial sums round alike."""
+                return 4 * p + kq
+
+            # Triton's compiler contracts ``a * b + c`` into one FMA; doing the same
+            # keeps the products bit-compatible.
+            fma_ = fx.fma
+            # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
+            g_mid = _min(m0 + 8, nvalid - 1)
+            pc16 = _pcol(n16)  # LDS column of dA column m0 + n16 (m0 % 16 == 0)
+
+            def off_lower():
+                """s_s[m] = sum over earlier sub-chunks of s_a[m, j] k[j] exp2(g[m] - g[j])
+                for s_a = dAqk, then dAkk. Both products share the decayed k operand,
+                which is built once per (j, c)."""
+                accs = []
+                for ktl in range_constexpr(K // 32):
+                    c = (kt0 + ktl) * 16 + n16
+                    gn = lds_ld(s_g, m0 * LDG + c)  # pivot: first row of the sub-chunk
+                    acc_q = fx.Float32x4(0.0)
+                    acc_k = fx.Float32x4(0.0)
+                    for J in range_constexpr(BT // 16 - 1):
+                        # Only sub-chunks before this wave's; the branch is wave-uniform.
+                        if sub > J:
+                            arow = (m0 + n16) * LDA + J * 16 + 4 * kq
+                            aq = _lds_row(s_aq, arow, 4, fx.Float32)
+                            ak = _lds_row(s_ak, arow, 4, fx.Float32)
+                            bv = []
+                            for p in range_constexpr(4):
+                                j = J * 16 + kidx(p)
+                                bv.append(
+                                    lds_ld(s_k, j * LDQ + c, fx.BFloat16)
+                                    * _decay(gn - lds_ld(s_g, j * LDG + c))
+                                )
+                            bv = fx.Float32x4(bv)
+                            acc_q = _mfma16_f32(fx.Float32x4(aq), bv, acc_q)
+                            acc_k = _mfma16_f32(fx.Float32x4(ak), bv, acc_k)
+                    scl, scl_d, dq_d, dk_d = [], [], acc_q, acc_k
+                    if const_expr(safe_gate):
+                        # Own sub-chunk (j <= m) on MFMA too, pivoted on its midpoint as
+                        # Triton's safe-gate path: the bounded gate keeps both factors
+                        # in fp32 range.
+                        gm = lds_ld(s_g, g_mid * LDG + c)
+                        arow = (m0 + n16) * LDA + m0 + 4 * kq
                         aq = _lds_row(s_aq, arow, 4, fx.Float32)
                         ak = _lds_row(s_ak, arow, 4, fx.Float32)
                         bv = []
                         for p in range_constexpr(4):
-                            j = J * 16 + kidx(p)
+                            j = m0 + kidx(p)
+                            tri = kidx(p) <= n16
+                            aq[p] = _sel(tri, aq[p], _zero())
+                            ak[p] = _sel(tri, ak[p], _zero())
                             bv.append(
                                 lds_ld(s_k, j * LDQ + c, fx.BFloat16)
-                                * _decay(gn - lds_ld(s_g, j * LDG + c))
+                                * _exp2(gm - lds_ld(s_g, j * LDG + c))
                             )
                         bv = fx.Float32x4(bv)
-                        acc_q = _mfma16_f32(fx.Float32x4(aq), bv, acc_q)
-                        acc_k = _mfma16_f32(fx.Float32x4(ak), bv, acc_k)
-                scl, scl_d, dq_d, dk_d = [], [], acc_q, acc_k
-                if const_expr(safe_gate):
-                    # Own sub-chunk (j <= m) on MFMA too, pivoted on its midpoint as
-                    # Triton's safe-gate path: the bounded gate keeps both factors
-                    # in fp32 range.
-                    gm = lds_ld(s_g, g_mid * LDG + c)
-                    arow = (m0 + n16) * LDA + m0 + 4 * kq
-                    aq = _lds_row(s_aq, arow, 4, fx.Float32)
-                    ak = _lds_row(s_ak, arow, 4, fx.Float32)
-                    bv = []
-                    for p in range_constexpr(4):
-                        j = m0 + kidx(p)
-                        tri = kidx(p) <= n16
-                        aq[p] = _sel(tri, aq[p], _zero())
-                        ak[p] = _sel(tri, ak[p], _zero())
-                        bv.append(
-                            lds_ld(s_k, j * LDQ + c, fx.BFloat16)
-                            * _exp2(gm - lds_ld(s_g, j * LDG + c))
-                        )
-                    bv = fx.Float32x4(bv)
-                    dq_d = _mfma16_f32(fx.Float32x4(aq), bv, fx.Float32x4(0.0))
-                    dk_d = _mfma16_f32(fx.Float32x4(ak), bv, fx.Float32x4(0.0))
-                    for p in range_constexpr(4):
-                        m = m0 + kq4 + p
-                        g_m = lds_ld(s_g, m * LDG + c)
-                        scl.append(_decay(g_m - gn))
-                        # Padded rows (g = 0) could overflow; their products are 0.
-                        scl_d.append(_sel(m < nvalid, _exp2(g_m - gm), _zero()))
-                else:
-                    for p in range_constexpr(4):
-                        scl.append(
-                            _decay(lds_ld(s_g, (m0 + kq4 + p) * LDG + c) - gn)
-                        )
-                        scl_d.append(_zero())
-                accs.append((c, scl, scl_d, acc_q, acc_k, dq_d, dk_d))
-            outs = []
-            for which in range_constexpr(2):
-                for c, scl, scl_d, acc_q, acc_k, dq_d, dk_d in accs:
-                    acc = acc_q if which == 0 else acc_k
-                    acc_d = dq_d if which == 0 else dk_d
-                    for p in range_constexpr(4):
-                        # Triton: off * decay first, then + diag * decay_d (fused).
-                        lds_st(
-                            s_s,
-                            (m0 + kq4 + p) * LDK + c,
-                            fma_(acc_d[p], scl_d[p], acc[p] * scl[p]),
-                        )
-                gpu.barrier()
-                outs = outs + _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
-                gpu.barrier()
-            return outs
+                        dq_d = _mfma16_f32(fx.Float32x4(aq), bv, fx.Float32x4(0.0))
+                        dk_d = _mfma16_f32(fx.Float32x4(ak), bv, fx.Float32x4(0.0))
+                        for p in range_constexpr(4):
+                            m = m0 + kq4 + p
+                            g_m = lds_ld(s_g, m * LDG + c)
+                            scl.append(_decay(g_m - gn))
+                            # Padded rows (g = 0) could overflow; their products are 0.
+                            scl_d.append(_sel(m < nvalid, _exp2(g_m - gm), _zero()))
+                    else:
+                        for p in range_constexpr(4):
+                            scl.append(
+                                _decay(lds_ld(s_g, (m0 + kq4 + p) * LDG + c) - gn)
+                            )
+                            scl_d.append(_zero())
+                    accs.append((c, scl, scl_d, acc_q, acc_k, dq_d, dk_d))
+                outs = []
+                for which in range_constexpr(2):
+                    for c, scl, scl_d, acc_q, acc_k, dq_d, dk_d in accs:
+                        acc = acc_q if which == 0 else acc_k
+                        acc_d = dq_d if which == 0 else dk_d
+                        for p in range_constexpr(4):
+                            # Triton: off * decay first, then + diag * decay_d (fused).
+                            lds_st(
+                                s_s,
+                                (m0 + kq4 + p) * LDK + c,
+                                fma_(acc_d[p], scl_d[p], acc[p] * scl[p]),
+                            )
+                    gpu.barrier()
+                    outs = outs + _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
+                    gpu.barrier()
+                return outs
 
-        def off_upper():
-            """s_s[m] = sum over later sub-chunks of (dAqk[j, m] q[j] + dAkk[j, m] beta[j] k[j]) exp2(g[j] - g[m])."""
-            g_row = _min(m0 + 15, nvalid - 1)  # pivot: last valid row of the sub-chunk
-            for ktl in range_constexpr(K // 32):
-                c = (kt0 + ktl) * 16 + n16
-                gn = lds_ld(s_g, g_row * LDG + c)
-                acc = fx.Float32x4(0.0)
-                for J in range_constexpr(1, BT // 16):
-                    # Only sub-chunks after this wave's; the branch is wave-uniform.
-                    if J > sub:
+            def off_upper():
+                """s_s[m] = sum over later sub-chunks of (dAqk[j, m] q[j] + dAkk[j, m] beta[j] k[j]) exp2(g[j] - g[m])."""
+                g_row = _min(m0 + 15, nvalid - 1)  # pivot: last valid row of the sub-chunk
+                for ktl in range_constexpr(K // 32):
+                    c = (kt0 + ktl) * 16 + n16
+                    gn = lds_ld(s_g, g_row * LDG + c)
+                    acc = fx.Float32x4(0.0)
+                    for J in range_constexpr(1, BT // 16):
+                        # Only sub-chunks after this wave's; the branch is wave-uniform.
+                        if J > sub:
+                            aq, ak, bq, bk = [], [], [], []
+                            for p in range_constexpr(4):
+                                j = J * 16 + kidx(p)
+                                aq.append(lds_ld(s_aq, j * LDA + m0 + pc16))
+                                dec = _decay(lds_ld(s_g, j * LDG + c) - gn)
+                                bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
+                                # beta scales k before the decay, as Triton's kbg.
+                                ak.append(lds_ld(s_ak, j * LDA + m0 + pc16))
+                                kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
+                                bk.append(kb * dec)
+                            acc = _mfma16_f32(fx.Float32x4(aq), fx.Float32x4(bq), acc)
+                            acc = _mfma16_f32(fx.Float32x4(ak), fx.Float32x4(bk), acc)
+                    if const_expr(safe_gate):
+                        # Own sub-chunk (j >= m), midpoint pivot.
+                        gm = lds_ld(s_g, g_mid * LDG + c)
                         aq, ak, bq, bk = [], [], [], []
                         for p in range_constexpr(4):
-                            j = J * 16 + kidx(p)
-                            aq.append(lds_ld(s_aq, j * LDA + m0 + pc16))
-                            dec = _decay(lds_ld(s_g, j * LDG + c) - gn)
+                            j = m0 + kidx(p)
+                            ok = (kidx(p) >= n16) & (j < nvalid)
+                            aq.append(_sel(ok, lds_ld(s_aq, j * LDA + m0 + pc16), _zero()))
+                            # Padded rows (g = 0) could overflow and poison the product.
+                            dec = _sel(
+                                j < nvalid, _exp2(lds_ld(s_g, j * LDG + c) - gm), _zero()
+                            )
                             bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
-                            # beta scales k before the decay, as Triton's kbg.
-                            ak.append(lds_ld(s_ak, j * LDA + m0 + pc16))
+                            ak.append(
+                                _sel(ok, lds_ld(s_ak, j * LDA + m0 + pc16), _zero())
+                            )
                             kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
                             bk.append(kb * dec)
-                        acc = _mfma16_f32(fx.Float32x4(aq), fx.Float32x4(bq), acc)
-                        acc = _mfma16_f32(fx.Float32x4(ak), fx.Float32x4(bk), acc)
-                if const_expr(safe_gate):
-                    # Own sub-chunk (j >= m), midpoint pivot.
-                    gm = lds_ld(s_g, g_mid * LDG + c)
-                    aq, ak, bq, bk = [], [], [], []
-                    for p in range_constexpr(4):
-                        j = m0 + kidx(p)
-                        ok = (kidx(p) >= n16) & (j < nvalid)
-                        aq.append(_sel(ok, lds_ld(s_aq, j * LDA + m0 + pc16), _zero()))
-                        # Padded rows (g = 0) could overflow and poison the product.
-                        dec = _sel(
-                            j < nvalid, _exp2(lds_ld(s_g, j * LDG + c) - gm), _zero()
+                        # Two products from zero, each scaled and added in turn,
+                        # as Triton's two diagonal tl.dot terms.
+                        d_q = _mfma16_f32(
+                            fx.Float32x4(aq), fx.Float32x4(bq), fx.Float32x4(0.0)
                         )
-                        bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
-                        ak.append(
-                            _sel(ok, lds_ld(s_ak, j * LDA + m0 + pc16), _zero())
+                        d_k = _mfma16_f32(
+                            fx.Float32x4(ak), fx.Float32x4(bk), fx.Float32x4(0.0)
                         )
-                        kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
-                        bk.append(kb * dec)
-                    # Two products from zero, each scaled and added in turn,
-                    # as Triton's two diagonal tl.dot terms.
-                    d_q = _mfma16_f32(
-                        fx.Float32x4(aq), fx.Float32x4(bq), fx.Float32x4(0.0)
+                        for p in range_constexpr(4):
+                            m = m0 + kq4 + p
+                            g_m = lds_ld(s_g, m * LDG + c)
+                            e_d = _sel(m < nvalid, _exp2(gm - g_m), _zero())
+                            v = acc[p] * _decay(gn - g_m)
+                            v = fma_(d_q[p], e_d, v)
+                            v = fma_(d_k[p], e_d, v)
+                            lds_st(s_s, m * LDK + c, v)
+                    else:
+                        for p in range_constexpr(4):
+                            m = m0 + kq4 + p
+                            lds_st(
+                                s_s,
+                                m * LDK + c,
+                                acc[p] * _decay(gn - lds_ld(s_g, m * LDG + c)),
+                            )
+                gpu.barrier()
+                out = _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
+                gpu.barrier()
+                return out
+
+            if const_expr(safe_gate):
+                acc = off_lower()
+                b_dq2, b_dk2 = acc[:CPT], acc[CPT:]
+            else:
+                jb = (r // 16) * 16
+                init = off_lower()
+                # Pairs inside the row's own sub-chunk.
+                for jj, st in range(0, 16, 1, init=init):
+                    jq = jb + fx.Int32(jj)
+                    ok = (jq <= r) & (jq < nvalid)
+                    aq = _sel(ok, lds_ld(s_aq, r * LDA + _pcol(jq)), _zero())
+                    ak = _sel(ok, lds_ld(s_ak, r * LDA + _pcol(jq)), _zero())
+                    acc_q, acc_k = [], []
+                    g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
+                    k_j = _lds_row(s_k, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
+                    for e in range_constexpr(CPT):
+                        ex = _decay(_sel(ok, g_r[e] - g_j[e], _zero()))
+                        kx = k_j[e] * ex
+                        acc_q.append(st[e] + aq * kx)
+                        acc_k.append(st[CPT + e] + ak * kx)
+                    res = yield acc_q + acc_k
+                acc = _results(res, 2 * CPT)
+                b_dq2, b_dk2 = acc[:CPT], acc[CPT:]
+
+            k_r = _lds_row(s_k, r * LDQ + seg * CPT, CPT, fx.BFloat16)
+            q_r = _lds_row(s_q, r * LDQ + seg * CPT, CPT, fx.BFloat16)
+            beta_r = lds_ld(s_b, r)
+            db_r = _zero()
+            for e in range_constexpr(CPT):
+                db_r = db_r + b_dk2[e] * k_r[e]
+            db_r = _row_sum(db_r, RL)
+            b_dk2 = [b_dk2[e] * beta_r for e in range_constexpr(CPT)]
+
+            b_dq2_pre = b_dq2
+            b_dq2 = [b_dq2[e] + dq_row[e] for e in range_constexpr(CPT)]
+            if const_expr(l2norm_qk):
+                b_dq2 = l2norm_bwd(qr_row, b_dq2)
+            if rv:
+                row_out(dq2, b_dq2, OKN)
+
+            db_r = db_r + ldg(_flat(db, hb), rc * H, fx.Float32)
+            if const_expr(beta_sigmoid):
+                sgm = _sigmoid(ldg(_flat(beta_raw, hb), rc * H, RBN))
+                db_r = db_r * sgm * (fx.Float32(1.0) - sgm)
+            if rv & (seg == 0):
+                stg(_flat(db2, hb), r * H, db_r, OBN)
+
+            # dk / dg / k_raw rows load under off_upper's products.
+            dk_row = row_in(dk, f32)
+            dg_row = row_in(dg, f32)
+            if const_expr(l2norm_qk):
+                kr_row = row_in(k_raw, RKN)
+
+            # dkt = sum_{j >= r} (dAqk[j, r] q[j] + dAkk[j, r] beta[j] k[j]) exp2(g[j] - g[r])
+            if const_expr(safe_gate):
+                dkt = off_upper()
+            else:
+                for jj, st in range(0, 16, 1, init=off_upper()):
+                    jq = jb + fx.Int32(jj)
+                    # Padded rows j >= nvalid hold g = 0, so g[j] - g[r] > 0 there.
+                    ok = (jq >= r) & (jq < nvalid)
+                    aq = _sel(ok, lds_ld(s_aq, jq * LDA + _pcol(r)), _zero())
+                    ak = _sel(
+                        ok, lds_ld(s_ak, jq * LDA + _pcol(r)) * lds_ld(s_b, jq), _zero()
                     )
-                    d_k = _mfma16_f32(
-                        fx.Float32x4(ak), fx.Float32x4(bk), fx.Float32x4(0.0)
-                    )
-                    for p in range_constexpr(4):
-                        m = m0 + kq4 + p
-                        g_m = lds_ld(s_g, m * LDG + c)
-                        e_d = _sel(m < nvalid, _exp2(gm - g_m), _zero())
-                        v = acc[p] * _decay(gn - g_m)
-                        v = fma_(d_q[p], e_d, v)
-                        v = fma_(d_k[p], e_d, v)
-                        lds_st(s_s, m * LDK + c, v)
-                else:
-                    for p in range_constexpr(4):
-                        m = m0 + kq4 + p
-                        lds_st(
-                            s_s,
-                            m * LDK + c,
-                            acc[p] * _decay(gn - lds_ld(s_g, m * LDG + c)),
-                        )
-            gpu.barrier()
-            out = _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
-            gpu.barrier()
-            return out
+                    acc = []
+                    g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
+                    q_j = _lds_row(s_q, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
+                    k_j = _lds_row(s_k, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
+                    for e in range_constexpr(CPT):
+                        ex = _decay(_sel(ok, g_j[e] - g_r[e], _zero()))
+                        acc.append(st[e] + (aq * q_j[e] + ak * k_j[e]) * ex)
+                    res = yield acc
+                dkt = _results(res, CPT)
 
-        if const_expr(safe_gate):
-            acc = off_lower()
-            b_dq2, b_dk2 = acc[:CPT], acc[CPT:]
-        else:
-            jb = (r // 16) * 16
-            init = off_lower()
-            # Pairs inside the row's own sub-chunk.
-            for jj, st in range(0, 16, 1, init=init):
-                jq = jb + fx.Int32(jj)
-                ok = (jq <= r) & (jq < nvalid)
-                aq = _sel(ok, lds_ld(s_aq, r * LDA + _pcol(jq)), _zero())
-                ak = _sel(ok, lds_ld(s_ak, r * LDA + _pcol(jq)), _zero())
-                acc_q, acc_k = [], []
-                g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
-                k_j = _lds_row(s_k, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
-                for e in range_constexpr(CPT):
-                    ex = _decay(_sel(ok, g_r[e] - g_j[e], _zero()))
-                    kx = k_j[e] * ex
-                    acc_q.append(st[e] + aq * kx)
-                    acc_k.append(st[CPT + e] + ak * kx)
-                res = yield acc_q + acc_k
-            acc = _results(res, 2 * CPT)
-            b_dq2, b_dk2 = acc[:CPT], acc[CPT:]
-
-        k_r = _lds_row(s_k, r * LDQ + seg * CPT, CPT, fx.BFloat16)
-        q_r = _lds_row(s_q, r * LDQ + seg * CPT, CPT, fx.BFloat16)
-        beta_r = lds_ld(s_b, r)
-        db_r = _zero()
-        for e in range_constexpr(CPT):
-            db_r = db_r + b_dk2[e] * k_r[e]
-        db_r = _row_sum(db_r, RL)
-        b_dk2 = [b_dk2[e] * beta_r for e in range_constexpr(CPT)]
-
-        b_dq2_pre = b_dq2
-        b_dq2 = [b_dq2[e] + dq_row[e] for e in range_constexpr(CPT)]
-        if const_expr(l2norm_qk):
-            b_dq2 = l2norm_bwd(qr_row, b_dq2)
-        if rv:
-            row_out(dq2, b_dq2, OKN)
-
-        db_r = db_r + ldg(_flat(db, hb), rc * H, fx.Float32)
-        if const_expr(beta_sigmoid):
-            sgm = _sigmoid(ldg(_flat(beta_raw, hb), rc * H, RBN))
-            db_r = db_r * sgm * (fx.Float32(1.0) - sgm)
-        if rv & (seg == 0):
-            stg(_flat(db2, hb), r * H, db_r, OBN)
-
-        # dk / dg / k_raw rows load under off_upper's products.
-        dk_row = row_in(dk, f32)
-        dg_row = row_in(dg, f32)
-        if const_expr(l2norm_qk):
-            kr_row = row_in(k_raw, RKN)
-
-        # dkt = sum_{j >= r} (dAqk[j, r] q[j] + dAkk[j, r] beta[j] k[j]) exp2(g[j] - g[r])
-        if const_expr(safe_gate):
-            dkt = off_upper()
-        else:
-            for jj, st in range(0, 16, 1, init=off_upper()):
-                jq = jb + fx.Int32(jj)
-                # Padded rows j >= nvalid hold g = 0, so g[j] - g[r] > 0 there.
-                ok = (jq >= r) & (jq < nvalid)
-                aq = _sel(ok, lds_ld(s_aq, jq * LDA + _pcol(r)), _zero())
-                ak = _sel(
-                    ok, lds_ld(s_ak, jq * LDA + _pcol(r)) * lds_ld(s_b, jq), _zero()
+            dk_out, b_dg2 = [], []
+            for e in range_constexpr(CPT):
+                # Triton's order: dg2 = q * dq2 + ((dk2 - dkt) * k + dg), both
+                # contracted to FMAs.
+                b_dg2.append(
+                    fma_(q_r[e], b_dq2_pre[e], fma_(b_dk2[e] - dkt[e], k_r[e], dg_row[e]))
                 )
-                acc = []
-                g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
-                q_j = _lds_row(s_q, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
-                k_j = _lds_row(s_k, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
-                for e in range_constexpr(CPT):
-                    ex = _decay(_sel(ok, g_j[e] - g_r[e], _zero()))
-                    acc.append(st[e] + (aq * q_j[e] + ak * k_j[e]) * ex)
-                res = yield acc
-            dkt = _results(res, CPT)
+                dk_out.append(b_dk2[e] + dk_row[e] + dkt[e])
+            if const_expr(l2norm_qk):
+                dk_out = l2norm_bwd(kr_row, dk_out)
+            if rv:
+                row_out(dk2, dk_out, OKN)
+                row_out(dg2, b_dg2, f32)
 
-        dk_out, b_dg2 = [], []
-        for e in range_constexpr(CPT):
-            # Triton's order: dg2 = q * dq2 + ((dk2 - dkt) * k + dg), both
-            # contracted to FMAs.
-            b_dg2.append(
-                fma_(q_r[e], b_dq2_pre[e], fma_(b_dk2[e] - dkt[e], k_r[e], dg_row[e]))
-            )
-            dk_out.append(b_dk2[e] + dk_row[e] + dkt[e])
-        if const_expr(l2norm_qk):
-            dk_out = l2norm_bwd(kr_row, dk_out)
-        if rv:
-            row_out(dk2, dk_out, OKN)
-            row_out(dg2, b_dg2, f32)
+        pos0 = tile_pos(0)
+        loaded = tile_load(pos0[0], pos0[1])
+        for u in range_constexpr(TPW):
+            t0_u, nv_u, live_u = pos0 if u == 0 else pos_n
+            if const_expr(u > 0):
+                # The previous tile's last LDS reads finish before the overwrite.
+                gpu.barrier()
+            tile_store(loaded, nv_u)
+            gpu.barrier()
+            if const_expr(u + 1 < TPW):
+                pos_n = tile_pos(u + 1)
+                loaded = tile_load(pos_n[0], pos_n[1])
+            compute_tile(t0_u, nv_u)
+
 
     @flyc.jit
     def launch(
@@ -2921,6 +2945,7 @@ def compile_intra_mfma(
             cu,
             ci,
             T,
-        ).launch(grid=(NT, NBH, 1), block=(NTH, 1, 1), stream=stream)
+            NT,
+        ).launch(grid=((NT + TPW - 1) // TPW, NBH, 1), block=(NTH, 1, 1), stream=stream)
 
     return launch
