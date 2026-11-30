@@ -26,7 +26,8 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              turn * NWG, so at any time every rank reads S from the same owner rank (MR = M / WORLD consecutive rows
              per owner) and one GPU's links carry all the S traffic. 1: rank r starts at its own rows (rotate by
              r * MR). 2: interleave owners, logical row l -> owner (l + r) % WORLD, row l // WORLD of it, so the rows
-             in flight read from every peer at once.
+             in flight read from every peer at once. 3: as 2 with the owner also rotated by the turn, so no
+             workgroup is pinned to one owner (needs NWG % WORLD == 0).
   pipe       per-row ready flags instead of the end sync + grid barrier: a workgroup reduces whole owned rows
              (rank order, same bits), pushes a per-row flag to every peer, and reads row q of every owner once that
              owner's flag for q is up, LAG = pipe - 1 turns behind its own production, so the read of early rows
@@ -84,7 +85,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     TWO_PASS = bool(kn.get("two_pass", 0))
     PRE_BANK = bool(kn.get("pre_bank", 0))
     ROW_MAP = int(kn.get("row_map", 0))
-    assert ROW_MAP in (0, 1, 2)
+    assert ROW_MAP in (0, 1, 2, 3)
+    assert ROW_MAP != 3 or NWG % int(world) == 0, "row_map=3 needs NWG % WORLD == 0"
     PIPE = int(kn.get("pipe", 0))
     LAG = max(PIPE - 1, 0)
     SPLIT = int(kn.get("split", 0))
@@ -274,6 +276,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 return (l + fx.Int32(RANK * MR)) % fx.Int32(M)
             if const_expr(ROW_MAP == 2):
                 return ((l + fx.Int32(RANK)) % fx.Int32(WORLD_)) * fx.Int32(MR) + l // fx.Int32(WORLD_)
+            if const_expr(ROW_MAP == 3):
+                # as 2, plus the turn l // NWG in the owner: with NWG % WORLD == 0 row_map=2 pins every workgroup to
+                # one owner (a quarter of them read only local S and idle at the end); this rotates it per turn
+                return (((l + l // fx.Int32(NWG) + fx.Int32(RANK)) % fx.Int32(WORLD_)) * fx.Int32(MR)
+                        + l // fx.Int32(WORLD_))
             return l
 
         # ---- end_sync, then a grid barrier on this rank ----

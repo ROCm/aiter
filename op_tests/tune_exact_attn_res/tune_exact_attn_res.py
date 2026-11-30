@@ -52,7 +52,7 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0
 PROD = "prodca"
 
-GEOM = ("nwg", "nwaves", "wpe", "sched")
+GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")  # data_mem: 0 finegrained (default) / 1 uncached data heap
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
                 "rs_wgs", "pf_s")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
@@ -127,7 +127,9 @@ class Worker:
         from fused_ar_attnres_flydsl import FusedARAttnRes
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 
+        self.maxM = maxM
         self.fz = FusedARAttnRes(self.group, self.dev, rank, maxM * H, world=WORLD)
+        self.fzs = {0: self.fz}  # data heap memory type -> engine (one IPC heap each)
         self.ca = CustomAllreduce(self.group, self.dev)
         torch.cuda.synchronize(self.dev)
 
@@ -212,7 +214,12 @@ class Worker:
             oeps = 1e-2
         if "short_rows" in faults:
             n = M - WORLD
-        self.fz.fused(inp[:n], P["prefix_in"][:n], P["bank"][:n, :nv], P["cw"], P["owf"], P["out"][:n],
+        dm = int(cfg.get("data_mem", 0))
+        if dm not in self.fzs:  # collective: every rank builds it on the same call
+            from fused_ar_attnres_flydsl import FusedARAttnRes
+            self.fzs[dm] = FusedARAttnRes(self.group, self.dev, self.rank, self.maxM * H, world=WORLD,
+                                          data_mem={1: "uncached"}[dm])
+        self.fzs[dm].fused(inp[:n], P["prefix_in"][:n], P["bank"][:n, :nv], P["cw"], P["owf"], P["out"][:n],
                       P["pout"][:n], int(cfg["nwg"]), int(cfg["nwaves"]), seps, oeps, knobs,
                       eff_wpe(cfg), int(cfg.get("sched", 0)), int(cfg.get("_salt", 0)))
 
@@ -264,6 +271,12 @@ class Worker:
         rows = []
         for (M, nvb) in probs:
             P = self.data[M]
+            # a call on other data first (negated partials, prefix and bank unchanged): a kernel that reads
+            # anything stale from an earlier call (caches, flags, tmp) then fails the graded call below
+            P["inp"].neg_()
+            self._call(cfg, M, nvb)
+            P["inp"].neg_()
+            self.torch.cuda.synchronize(self.dev)
             for name in ("out", "pout"):
                 P[name].fill_(float("nan"))
                 P[name + "_full"][M:].fill_(SENT_VAL)
@@ -668,6 +681,35 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok2)
+    if name in ("k3", "k4"):
+        # round 4: the row_map=2 base plus rs_wgs / pf_s (per-phase geometry, S lookahead) and the earlier knobs;
+        # k4 = k3 + row_map=3 (owner rotated per turn)
+        params = (
+            Param.ordinal("nwg", (128, 192, 256, 320, 384, 448, 512)),
+            Param.ordinal("nwaves", (2, 4, 8)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2, 3) if name == "k4" else (0, 2)),
+            Param.boolean("pf_s"),
+            Param.ordinal("rs_wgs", (0, 64, 96, 128, 192)),
+            Param.boolean("two_pass"),
+            Param.boolean("pre_bank"),
+            Param.ordinal("split", (0, 1)),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+        )
+
+        def ok3(c):
+            if int(c["row_map"]) == 3 and int(c["nwg"]) % WORLD:
+                return False
+            if int(c["rs_wgs"]) and int(c["rs_wgs"]) >= int(c["nwg"]):
+                return False
+            if c["pf_s"] and c["pre_bank"]:
+                return False
+            if int(c["split"]) and (int(c["row_map"]) or c["pre_bank"] or c["pf_s"] or int(c["rs_wgs"])):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok3)
     raise ValueError(name)
 
 
@@ -924,8 +966,9 @@ def rank_main(rank, args, init_method):
         else:
             _follower(w)
     finally:
-        with contextlib.suppress(Exception):
-            w.fz.close()
+        for fz in w.fzs.values():
+            with contextlib.suppress(Exception):
+                fz.close()
         with contextlib.suppress(Exception):
             dist.destroy_process_group()
 

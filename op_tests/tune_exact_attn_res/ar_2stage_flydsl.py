@@ -150,11 +150,11 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
 class FlyAR2Stage:
     """IPC buffers (registered input, tmp, flags) on a symmetric heap and the launch, one per (group, max size)."""
 
-    def __init__(self, group, device, rank, max_numel, world=WORLD):
+    def __init__(self, group, device, rank, max_numel, world=WORLD, data_mem="finegrained"):
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
         self.rank = int(rank); self.device = device; self.max_numel = int(max_numel); self.world = int(world)
         assert 2 <= self.world <= WORLD, "the flag layout has TP8 slots"
-        self.heap_data = IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory="finegrained")
+        self.heap_data = IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory=data_mem)
         self.heap_flag = IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory="uncached")
         self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
         self.tmp = self.heap_data.create_tensor((self.max_numel // self.world + 64,), torch.bfloat16)
