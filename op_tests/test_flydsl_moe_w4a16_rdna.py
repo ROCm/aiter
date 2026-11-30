@@ -246,6 +246,8 @@ def check_rejects_raw_pointer_misuse():
     gate_up = torch.empty((2 * top_k, 2 * inter), dtype=x.dtype, device="cuda")
     odd = torch.zeros((experts, c1[0].numel() + 1), dtype=c1.dtype, device="cuda")
     odd = odd[:, : c1[0].numel()].view(c1.shape)
+    # An output that overlaps x: blocks would write rows others still read.
+    ov = torch.zeros(256 + gate_up.numel(), dtype=x.dtype, device="cuda")
     calls = (
         (
             "x_row_div",
@@ -269,6 +271,21 @@ def check_rejects_raw_pointer_misuse():
             ),
         ),
         ("one output row", lambda: topk_weighted_sum(out[:1], gate_up, weights)),
+        (
+            "overlap the inputs",
+            lambda: flydsl_rdna_moe_gemm(
+                ov[256 : 256 + gate_up.numel()].view(gate_up.shape),
+                ov[: x.numel()].view(x.shape),
+                w1,
+                c1,
+                None,
+                ids.view(-1),
+                None,
+                top_k,
+                group,
+                coef_pairs=False,
+            ),
+        ),
         ("scale shape", lambda: pack_w4a16_weights(q2, s2.transpose(1, 2), None)),
         (
             "overflows float16",
@@ -282,6 +299,23 @@ def check_rejects_raw_pointer_misuse():
             assert msg in str(e), e
         else:
             raise AssertionError(f"accepted: {msg}")
+    # flydsl_rdna_moe: an output on the routing weights races; an output
+    # that is x is fine (GEMM1 has read x before anything writes it).
+    shared = torch.ones(2 * top_k + hidden, dtype=torch.float32, device="cuda")
+    on_weights = shared[top_k : top_k + hidden].view(dtypes.bf16).view(2, hidden)
+    try:
+        flydsl_rdna_moe(
+            on_weights, x, *args[:4], shared[: 2 * top_k].view(2, top_k), *args[5:]
+        )
+    except ValueError as e:
+        assert "overlap the inputs" in str(e), e
+    else:
+        raise AssertionError("accepted an output that overlaps topk_weights")
+    expected = torch.empty_like(x)
+    flydsl_rdna_moe(expected, x, *args)
+    aliased = x.clone()
+    flydsl_rdna_moe(aliased, aliased, *args)
+    assert torch.equal(aliased, expected), "output aliasing x changed the result"
     # Valid calls: tensors by keyword, and no rows (nothing to launch).
     topk_weighted_sum(out=out, rows=gate_up, topk_weights=weights)
     flydsl_rdna_moe_gemm(
