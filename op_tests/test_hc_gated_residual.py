@@ -73,8 +73,13 @@ SEAM_GATE_MAX_ABS = 1e-3
 # M=255, seed 3 gives 1.219e-3 in the deferred three-launch
 # formulation. Default hc_seam dispatch keeps SEAM_GATE_MAX_ABS.
 SEAM_GATE_MAX_ABS_DEFERRED = 1.5e-3
-# Bounds kernel error against its own formulation reference (measured maximum 3.4e-4).
-SEAM_DEFERRED_KERNEL_REL_L2 = 5e-4
+# A single bf16 rounding tie in silu(down) flips differently in the kernel and in
+# the same-formulation reference; the resulting kernel-vs-reference gap reaches
+# ~1.2e-3 (M=1, combine=1, seed 0, heavy-norm). The deferred check therefore
+# compares both against FP64: the kernel must be no worse than the reference
+# formulation, up to this factor and absolute slack.
+SEAM_DEFERRED_VS_REF_FACTOR = 1.1
+SEAM_DEFERRED_VS_REF_SLACK = 1e-4
 SEAM_SEEDS = (0, 1, 2, 3)
 SEAM_STRESS = ("heavy-norm", "saturated-gates", "near-zero-rms", "stream-scales")
 SEAM_ROWS = (1, 2, 7, 16, 17, 64, 65, 128, 129, 193, 224, 255, 256)
@@ -1771,11 +1776,13 @@ def _run_seam_case(rows, combine, next_gate, fn=None, *, seed=0, stress=None):
         print(f"[FLOOR] {tag} mixed_l2={floor_l2:.3e} gate_abs={floor_gate}")
     if is_deferred:
         deferred_ref = seam_ref_deferred(*_seam_args(inp))
-        kernel_l2 = _seam_rel_l2(mixed, deferred_ref[1])
-        if not (kernel_l2 < SEAM_DEFERRED_KERNEL_REL_L2):
+        # `l2` is the kernel against FP64 (bounded by SEAM_MIXED_REL_L2 above).
+        ref_l2, _ = _seam_errors(seam_ref_deferred, inp)
+        bound = ref_l2 * SEAM_DEFERRED_VS_REF_FACTOR + SEAM_DEFERRED_VS_REF_SLACK
+        if not (l2 <= bound):
             _fail(
-                f"mixed rel-L2 vs deferred ref {kernel_l2:.3e} >= "
-                f"{SEAM_DEFERRED_KERNEL_REL_L2:.0e}"
+                f"mixed rel-L2 vs FP64 {l2:.3e} > {bound:.3e} "
+                f"(deferred reference vs FP64 {ref_l2:.3e})"
             )
     if fn is _deferred_seam:
         operational = seam_ref_operational(*_seam_args(inp))
