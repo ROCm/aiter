@@ -71,16 +71,19 @@ def changed_csvs(repo, base, head, renames=None):
     for status in fields:
         a = next(fields)
         b = next(fields) if status[0] in "RC" else a
-        if not (a.lower().endswith(".csv") or b.lower().endswith(".csv")):
+        a_csv, b_csv = a.lower().endswith(".csv"), b.lower().endswith(".csv")
+        if not (a_csv or b_csv):
             continue
         if status[0] in "RC":
             # A rename is a removal at the old path plus an addition at the new one;
-            # the cross-file hints below make the move visible to the reviewer.
-            if status[0] == "R":
-                if renames is not None:
+            # the cross-file hints below make the move visible to the reviewer. A
+            # non-CSV side (`x.txt` -> `x.csv`) is no CSV at all, not a rename source.
+            if status[0] == "R" and a_csv:
+                if renames is not None and b_csv:
                     renames[b] = a
                 yield a, None
-            yield None, b
+            if b_csv:
+                yield None, b
         elif status[0] == "A":
             yield None, a
         elif status[0] == "D":
@@ -162,7 +165,18 @@ def norm(value, column):
         number = Decimal(value)
     except InvalidOperation:
         return value
-    return number.normalize() if number.is_finite() else value
+    if not number.is_finite():
+        return value
+    # Exact canonical form (6.0 == 6, 1e3 == 1000). Decimal.normalize() would round
+    # to the context's 28 digits and raise Overflow on huge exponents.
+    sign, digits, exp = number.as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    if digits == [0]:
+        sign, exp = 0, 0
+    return ("num", sign, tuple(digits), exp)
 
 
 def key(row, cols):
@@ -182,6 +196,7 @@ class Scan:
         self.head_csvs = tracked_csvs(repo, head)
         self.renames = {}
         self.changed = list(changed_csvs(repo, base, head, self.renames))
+        self.renamed_to = {old: new for new, old in self.renames.items()}
         self.cache = {}
         self.out = []
         self.failed = False
@@ -200,7 +215,10 @@ class Scan:
         for _, path in self.changed:
             if path is None or path in exclude or kind(path) != want:
                 continue
-            header, rows = self.rows(self.head, path)
+            try:
+                header, rows = self.rows(self.head, path)
+            except (csv.Error, UnicodeDecodeError, ValueError):
+                continue  # a hint only; an unreadable file must not sink this pair
             if header and set(cols) <= set(header):
                 if any(key(r, cols) == k for _, r in rows):
                     hits.append(path)
@@ -247,6 +265,8 @@ class Scan:
             u_hdr_b, u_base = self.rows(self.base, self.renames[untuned])
         u_hdr_h, u_head = self.rows(self.head, untuned)
         u_hdr = u_hdr_h or u_hdr_b
+        if u_hdr is None:
+            return  # input is not a tracked CSV at either revision
         base_t = [(t, *self.rows(self.base, t)) for t in tuned if t in self.base_csvs]
         head_t = [(t, *self.rows(self.head, t)) for t in tuned if t in head_files]
         headers = [h for _, h, _ in base_t + head_t]
@@ -327,9 +347,16 @@ class Scan:
             )
 
     def tuned_rows_changed(self, base_path, head_path):
+        # A renamed file is compared with its other side, so a pure rename is quiet.
+        if base_path is None:
+            base_path = self.renames.get(head_path)
+        if head_path is None:
+            head_path = self.renamed_to.get(base_path)
         hdr_h, rows_h = self.rows(self.head, head_path)
         hdr_b, rows_b = self.rows(self.base, base_path)
         hdr = hdr_h or hdr_b
+        if hdr is None:
+            return False
         cols = [c for c in hdr if c.lower() not in OUTPUT_COLS]
         if hdr_h and hdr_b and cols != [c for c in hdr_b if c.lower() not in OUTPUT_COLS]:
             return True
@@ -369,9 +396,12 @@ class Scan:
                     else:
                         try:
                             changed_rows = self.tuned_rows_changed(base_path, head_path)
-                        except (csv.Error, UnicodeDecodeError, ValueError) as exc:
+                        except Exception as exc:  # noqa: BLE001 -- one bad file must not stop the scan
                             self.fail(path, exc)
                             continue
+                        # Report a renamed file once, not at both of its paths.
+                        seen_unpaired.update(
+                            p for p in (self.renames.get(path), self.renamed_to.get(path)) if p)
                         if changed_rows:
                             self.out.append(
                                 f"UNPAIRED {path}: workload rows changed but no untuned "
@@ -380,7 +410,7 @@ class Scan:
         for untuned in sorted(groups):
             try:
                 self.check_group(untuned)
-            except (csv.Error, UnicodeDecodeError, ValueError) as exc:
+            except Exception as exc:  # noqa: BLE001 -- one bad pair must not stop the rest
                 self.fail(untuned, exc)
         if not self.out:
             self.out.append("No paired tuning CSVs changed.")
@@ -388,7 +418,8 @@ class Scan:
     def fail(self, path, exc):
         self.failed = True
         self.out.append(
-            f"SKIPPED: tuning coverage could not parse {path} ({exc}); review it manually")
+            f"SKIPPED: tuning coverage could not check {path} "
+            f"({type(exc).__name__}: {exc}); review it manually")
 
 
 def main():

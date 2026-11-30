@@ -469,6 +469,32 @@ PYEOF
 }
 t "audit_card accepts CSV coverage finding backed by tuning_coverage.txt"   "$(_audit_csv_coverage_backed_by_artifact)" "ok"
 
+_audit_csv_coverage_info_lines_do_not_back() {
+  python3 - "$S" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import triage
+diff = """diff --git a/aiter/configs/bf16_tuned_gemm.csv b/aiter/configs/bf16_tuned_gemm.csv
+--- a/aiter/configs/bf16_tuned_gemm.csv
++++ b/aiter/configs/bf16_tuned_gemm.csv
+@@ -1,1 +1,2 @@
+ gfx,M,N,K,us
++gfx950,16,64,128,1.0
+"""
+card = "⚠️ aiter/configs/bf16_tuned_gemm.csv:2 adds workload absent from aiter/configs/bf16_untuned_gemm.csv. **Author must** add the untuned workload."
+pair = "aiter/configs/bf16_tuned_gemm.csv <-> aiter/configs/bf16_untuned_gemm.csv [key: M, N, K]"
+for cov in (f"CHECKED {pair}: tuned +1/-0 rows (+1/-0 workloads), untuned +1/-0 workloads, all matched",
+            "UNPAIRED aiter/configs/bf16_tuned_gemm.csv: workload rows changed but no untuned CSV matches the name",
+            "SKIPPED: tuning coverage could not check aiter/configs/bf16_untuned_gemm.csv (ValueError: x); review it manually"):
+    _, problems = triage.audit_card(card, "", "", "", diff, tuning_coverage_text=cov)
+    if not problems:
+        print("backed by: " + cov.split()[0])
+        raise SystemExit(0)
+print("ok")
+PYEOF
+}
+t "audit_card does not let CHECKED/UNPAIRED/SKIPPED coverage lines back a finding" "$(_audit_csv_coverage_info_lines_do_not_back)" "ok"
+
 _audit_new_coverage_kinds() {
   python3 - "$S" <<'PYEOF'
 import sys

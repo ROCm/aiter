@@ -2371,6 +2371,25 @@ def backdated_artifacts(*paths):
     return out
 
 
+# Only the helper's mismatch blocks are evidence. CHECKED / UNPAIRED / NOT_CHECKED and
+# SKIPPED: lines name the same files but say "matched" or "not compared"; letting them
+# back a card finding would turn "nothing found" into support for one.
+COVERAGE_FINDING_TAGS = ("TUNED_NOT_IN_UNTUNED ", "UNTUNED_NOT_IN_TUNED ",
+                         "TUNED_REMOVED_UNTUNED_KEPT ", "UNTUNED_REMOVED_TUNED_KEPT ")
+
+
+def _coverage_findings(text):
+    kept, inside = [], False
+    for line in (text or "").splitlines():
+        if line.startswith(COVERAGE_FINDING_TAGS):
+            inside = True
+        elif not line.startswith("  "):
+            inside = False
+        if inside:
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_text,
                late_text="", answers_path=None, tuning_coverage_text=""):
     """Every finding in the card must trace back to something already adjudicated.
@@ -2403,7 +2422,7 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
                                                      m.group(2))]
     backing = _fold_punct((verdicts_text or "") + "\n" + (diagnostic_text or "")
                           + "\n" + (answers_text or "")
-                          + "\n" + (tuning_coverage_text or ""))
+                          + "\n" + _coverage_findings(tuning_coverage_text))
     problems = []
     findings = []
     for line in (card_text or "").splitlines():

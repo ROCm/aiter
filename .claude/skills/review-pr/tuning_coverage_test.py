@@ -338,7 +338,78 @@ class TuningCoverageTest(unittest.TestCase):
         base = self.commit("pair")
         self.write(f"{CFG}/bf16_tuned_gemm.csv", GEMM_OUT + "gfx950,256,1,2\n")
         out = self.scan(base, self.commit("broken"), success=False)
-        self.assertIn("SKIPPED: tuning coverage could not parse", out)
+        self.assertIn("SKIPPED: tuning coverage could not check", out)
+
+    def test_one_broken_pair_does_not_stop_the_others(self):
+        self.gemm_pair(["1,2,3,False\n"], ["gfx950,256,1,2,3,False,k,4\n"])
+        self.gemm_pair(
+            ["1,2,3,False\n"], ["gfx950,256,1,2,3,False,k,4\n"], prefix=f"{CFG}/fp8"
+        )
+        base = self.commit("pairs")
+        self.write(f"{CFG}/bf16_tuned_gemm.csv", GEMM_OUT + "gfx950,256,1,2\n")
+        self.write(
+            f"{CFG}/fp8_tuned_gemm.csv",
+            GEMM_OUT + "gfx950,256,1,2,3,False,k,4\ngfx950,256,7,8,9,False,k,4\n",
+        )
+        out = self.scan(base, self.commit("one broken, one gap"), success=False)
+        self.assertIn(f"could not check {CFG}/bf16_untuned_gemm.csv", out)
+        self.assertIn(f"TUNED_NOT_IN_UNTUNED {CFG}/fp8_tuned_gemm.csv", out)
+
+    def test_unreadable_hint_file_does_not_sink_the_pair(self):
+        self.gemm_pair(["1,2,3,False\n"], ["gfx950,256,1,2,3,False,k,4\n"])
+        base = self.commit("pair")
+        self.gemm_pair(
+            ["1,2,3,False\n"],
+            ["gfx950,256,1,2,3,False,k,4\n", "gfx950,256,7,8,9,False,k,4\n"],
+        )
+        self.write(f"{CFG}/other_untuned_x.csv", "M,N\n1,2,3\n")  # never paired
+        out = self.scan(base, self.commit("gap + unrelated broken input"))
+        self.assertIn(f"{CFG}/bf16_tuned_gemm.csv:3:", out)
+        self.assertNotIn("SKIPPED", out)
+
+    def test_rename_from_or_to_a_non_csv_is_not_a_crash(self):
+        rows = "".join(f"gfx950,256,{i},{i},{i},False,k,4\n" for i in range(1, 8))
+        inputs = "".join(f"{i},{i},{i},False\n" for i in range(1, 8))
+        self.write(f"{CFG}/x_tuned_foo.txt", GEMM_OUT + rows)
+        self.write(f"{CFG}/y_untuned_foo.txt", GEMM_IN + inputs)
+        self.write(f"{CFG}/y_tuned_foo.csv", GEMM_OUT + rows)
+        base = self.commit("non-CSV files carrying tuning names")
+        self.git("mv", f"{CFG}/x_tuned_foo.txt", f"{CFG}/x_tuned_foo.csv")
+        self.git("mv", f"{CFG}/y_untuned_foo.txt", f"{CFG}/y_untuned_foo.csv")
+        self.remove(f"{CFG}/y_tuned_foo.csv")
+        out = self.scan(base, self.commit("now CSVs; y tuned dropped"))
+        self.assertIn(f"UNPAIRED {CFG}/x_tuned_foo.csv", out)
+        self.assertNotIn("x_tuned_foo.txt", out)
+
+    def test_pure_rename_of_unpaired_tuned_file_is_quiet(self):
+        rows = "".join(f"gfx950,256,{i},{i},{i},False,k,4\n" for i in range(1, 8))
+        self.write(f"{CFG}/x_tuned_foo.csv", GEMM_OUT + rows)
+        base = self.commit("unpaired tuned file")
+        self.git("mv", f"{CFG}/x_tuned_foo.csv", f"{CFG}/x_tuned_bar.csv")
+        mid = self.commit("rename only")
+        self.assertNotIn("UNPAIRED", self.scan(base, mid))
+        self.write(
+            f"{CFG}/x_tuned_bar.csv",
+            GEMM_OUT + rows + "gfx950,256,9,9,9,False,k,4\n",
+        )
+        out = self.scan(base, self.commit("rename plus a new row"))
+        self.assertEqual(out.count("UNPAIRED"), 1, out)
+
+    def test_numbers_compare_exactly_without_overflow(self):
+        big, a, b = "1e1000000", "1" * 30 + "1", "1" * 30 + "2"
+        self.gemm_pair([f"{a},2,3,False\n"], [f"gfx950,256,{a},2,3,False,k,4\n"])
+        base = self.commit("long M")
+        self.gemm_pair(
+            [f"{a},2,3,False\n", f"{big},2,3,False\n"],
+            [
+                f"gfx950,256,{a},2,3,False,k,4\n",
+                f"gfx950,256,{b},2,3,False,k,4\n",  # differs past 28 digits
+                "gfx950,256,1E+1000000,2,3,False,k,4\n",  # == big
+            ],
+        )
+        out = self.scan(base, self.commit("long and huge numbers"))
+        self.assertIn(f'"M": "{b}"', out)
+        self.assertNotIn(big, out)
 
     def test_disconnected_merge_base_emits_single_clear_skipped_line(self):
         base = self.git("rev-parse", "HEAD")
