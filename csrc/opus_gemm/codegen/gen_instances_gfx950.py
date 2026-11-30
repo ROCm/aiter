@@ -3549,6 +3549,7 @@ def gen_a8w8_mxfp8_co_instance(
         A8W8_MXFP8_LAYOUTS,
         a8w8_mxfp8_co_dir,
         a8w8_mxfp8_co_images,
+        a8w8_mxfp8_co_tail_images,
     )
 
     variant = k.co_variant
@@ -3562,6 +3563,11 @@ def gen_a8w8_mxfp8_co_instance(
     images = ", ".join(
         f'"{symbols[layout]}"' if layout in symbols else "nullptr"
         for layout in A8W8_MXFP8_LAYOUTS
+    )
+    tail_capable = k.kernel_tag == "a8w8_mxfp8_co" and variant == "np"
+    tail_symbols = dict(a8w8_mxfp8_co_tail_images(k))
+    tail_images = ", ".join(
+        f'"{tail_symbols[layout]}"' for layout in A8W8_MXFP8_LAYOUTS
     )
     if variant == "nob":
         align_code = f"""AITER_CHECK(M % {k.B_M} == 0 && N % {k.B_N} == 0,
@@ -3618,6 +3624,44 @@ def gen_a8w8_mxfp8_co_instance(
         else:  # one tile per block: (tiles per batch, 1, batch)
             mode_code += """
     const dim3 grid(tiles / batch, 1, batch);"""
+    if tail_capable:
+        early_checks = (
+            f'AITER_CHECK(M > 0 && N > 0 && K > 0, "{k.name}: M, N and K must be positive");'
+        )
+        image_logic = f"""static const char* const kImages[4] = {{{images}}};
+    static const char* const kTail[4] = {{{tail_images}}};
+    const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
+    const bool tail = (K % 32) != 0 || (N % 16) != 0 || (a_t && (M % 16) != 0) || (b_t && (N % 16) != 0);
+    const char* image = tail ? kTail[layout] : kImages[layout];
+    AITER_CHECK(image != nullptr, "{k.name}: no image for this layout");
+    if (tail) {{
+        AITER_CHECK(K > 0, "{k.name}: K must be positive (K=", K, ")");
+        const int groups = (K + 31) / 32;
+        AITER_CHECK(x_scale.size(-1) >= groups && w_scale.size(-1) >= groups,
+                    "{k.name}: x_scale / w_scale need ", groups, " columns for K=", K,
+                    " (got ", x_scale.size(-1), " / ", w_scale.size(-1), ")");
+    }} else {{
+        {k_base_check}
+        {align_code}
+        AITER_CHECK(!a_t || M % 16 == 0, "{k.name}: A stored [K, M] needs M % 16 == 0 (M=", M, ")");
+        AITER_CHECK(!b_t || N % 16 == 0, "{k.name}: B stored [K, N] needs N % 16 == 0 (N=", N, ")");
+    }}
+    static AiterAsmKernelFast* kFast[4] = {{}}, *kTailKernels[4] = {{}};
+    AiterAsmKernelFast*& kernel = tail ? kTailKernels[layout] : kFast[layout];
+    if (!kernel)
+        kernel = &opus_gfx950_co::co_kernel(image, "{co_dir}/" + std::string(image) + ".co");"""
+    else:
+        early_checks = f"{k_base_check}\n    {align_code}"
+        image_logic = f"""static const char* const kImages[4] = {{{images}}};
+    const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
+    AITER_CHECK(kImages[layout] != nullptr, "{k.name}: takes K-contiguous XQ / WQ only (NT)");
+    // A / B stored [K, M] / [K, N]: 16-byte rows of M / N.
+    AITER_CHECK(!a_t || M % 16 == 0, "{k.name}: A stored [K, M] needs M % 16 == 0 (M=", M, ")");
+    AITER_CHECK(!b_t || N % 16 == 0, "{k.name}: B stored [K, N] needs N % 16 == 0 (N=", N, ")");
+    static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
+    AiterAsmKernelFast*& kernel = kKernels[layout];
+    if (!kernel)
+        kernel = &opus_gfx950_co::co_kernel(kImages[layout], "{co_dir}/" + std::string(kImages[layout]) + ".co");"""
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
 #include "{traits_header}"
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
@@ -3639,8 +3683,7 @@ void
     const int M = XQ.size(1);
     const int K = XQ.size(2);
     const int N = WQ.size(1);
-    {k_base_check}
-    {align_code}
+    {early_checks}
     // 32-bit buffer ranges: one C tile (the kernel bases C per tile in 64 bits) stays under 2 GiB.
     // C is bounded on a whole {k.B_M}-row tile whatever M is: the epilogue stores every tile row at
     // r * N + c (+ 2^30 elements for a masked column) and the buffer range drops the rows past M, so
@@ -3661,28 +3704,20 @@ void
     }};
     const bool a_t = transposed(XQ, M, "XQ");
     const bool b_t = transposed(WQ, N, "WQ");
-    // Images by layout index A_T * 2 + B_T (nt, nn, tt, tn; nullptr: not built for this family).
-    static const char* const kImages[4] = {{{images}}};
-    const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
-    AITER_CHECK(kImages[layout] != nullptr, "{k.name}: takes K-contiguous XQ / WQ only (NT)");
-    // A / B stored [K, M] / [K, N]: 16-byte rows of M / N.
-    AITER_CHECK(!a_t || M % 16 == 0, "{k.name}: A stored [K, M] needs M % 16 == 0 (M=", M, ")");
-    AITER_CHECK(!b_t || N % 16 == 0, "{k.name}: B stored [K, N] needs N % 16 == 0 (N=", N, ")");
+    {image_logic}
     // A / B are based in 64 bits per tile (row-major [rows, K], the shuffled B too: per tile of rows; stored
     // [K, rows]: per K tile), so an operand may exceed 4 GiB and only one tile of it -- {k.B_M} / {k.B_N} rows of K, or
     // {k.B_K} k rows of M / N -- and its e8m0 scales (based per row in 32 bits) are bounded. batch > 1: the
     // 32-bit batch strides keep the whole operand under 2 GiB.
     auto operand_fits = [&](bool t, int64_t rows, int64_t tile_rows) {{
         if (batch > 1) return rows * K * batch <= INT32_MAX;
-        return (t ? ({k.B_K} + 1) * rows : tile_rows * K) <= INT32_MAX && rows * (K / 32) <= INT32_MAX;
+        const int scale_cols = (K + 31) / 32;
+        return (t ? ({k.B_K} + 1) * rows : tile_rows * K) <= INT32_MAX && (int64_t)rows * scale_cols <= INT32_MAX;
     }};
     AITER_CHECK(operand_fits(a_t, M, {k.B_M}), "{k.name}: A M=", M, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
     AITER_CHECK(operand_fits(b_t, N, {k.B_N}), "{k.name}: B N=", N, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
-    static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
-    if (!kKernels[layout])
-        kKernels[layout] = &opus_gfx950_co::co_kernel(kImages[layout], "{co_dir}/" + std::string(kImages[layout]) + ".co");
 
     {kargs_name} kargs{{}};
     kargs.ptr_a = XQ.data_ptr();
@@ -3711,7 +3746,7 @@ void
     kargs.split_k = 1;
     auto stream = aiter::getCurrentHIPStream();
     {mode_code}
-    opus_co_launch_gfx950<{A8W8_MXFP8_KARGS_BYTES}>(*kKernels[layout], grid, dim3({k.BLOCK_SIZE}), kargs, stream);
+    opus_co_launch_gfx950<{A8W8_MXFP8_KARGS_BYTES}>(*kernel, grid, dim3({k.BLOCK_SIZE}), kargs, stream);
     {reduce_code}
 }}
 #endif // launcher only on regular host pass

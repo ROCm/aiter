@@ -14,7 +14,7 @@ gfx950 also checks the OPUS MXFP8 1x32 backends: every kid of a8w8_mxfp8
 (plain NT / NN / TT / TN) and of a8w8_mxfp8_bpreshuffle (NT, shuffled B)
 (split-K kids at S = 2 / 4), the public route of a libtype "opus" tuned row
 (injected, not read from the production CSVs), outputs and operands of 4 GiB
-and more, K that is not a multiple of 256 (or, through the API, of 32), the
+and more, K that is not a multiple of 256, any positive M / N / K through the plain API, the
 shapes the launchers must reject and the gemm_a8w8_mxfp8_opus API.
 """
 
@@ -500,13 +500,35 @@ def check_opus_api():
         err = checkAllclose(ref, y.float(), printLog=False)
         assert err == 0, f"API {layout} K={k}: err {err}"
         rows.append({"case": f"K={k} {layout}", "kid": None, "ok": True})
+    # Any M / N / K on every plain layout: the tail image masks the edges.
+    for m, n, k in ((17, 17, 17), (24, 40, 40), (312, 416, 768)):
+        groups = -(-k // 32)
+
+        def one(rows, k=k, groups=groups):
+            x = torch.zeros(rows, groups * 32, dtype=dtypes.bf16)
+            x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
+            return per_group_quant_hip(
+                x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+            )
+
+        (xq_t, xs_t), (wq_t, ws_t) = one(m), one(n)
+        ref = run_torch(xq_t, xs_t, wq_t, ws_t, (1, 32))
+        for layout in OPUS_LAYOUTS:
+            a_t = xq_t[:, :k].contiguous()
+            b_t = wq_t[:, :k].contiguous()
+            y = gemm_a8w8_mxfp8_opus(
+                a_t if layout[0] == "N" else a_t.T.contiguous().T,
+                b_t if layout[1] == "T" else b_t.T.contiguous().T,
+                xs_t,
+                ws_t,
+            )
+            err = checkAllclose(ref, y.float(), printLog=False)
+            assert err == 0, f"API tail {layout} M={m} N={n} K={k}: err {err}"
+            rows.append({"case": f"tail M={m} N={n} K={k} {layout}", "kid": None, "ok": True})
     padded = torch.empty(416, 1024 + 64, dtype=wq.dtype)[:, :1024]
     padded.copy_(wq)
-    _, x_scale_tt, _, w_scale_tt, a_tt, b_tt = opus_inputs(312, 416, 768, "TT")
     cases = {
         "non-dense WQ": (xq, padded, x_scale, w_scale, "needs dense"),
-        # A stored [K, M] needs M % 16; 312 % 16 = 8.
-        "TT with M % 16": (a_tt, b_tt, x_scale_tt, w_scale_tt, "no TT MXFP8"),
         # ceil(1025 / 32) = 33 scale groups, not K // 32 = 32.
         "K=1025 with K // 32 scale groups": (
             xq_k[:, :k].contiguous(),

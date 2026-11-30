@@ -55,16 +55,21 @@ __host__ __device__ inline int opus_mxfp8_ceil_div(int a, int b) { return (a + b
 // MODE_: 0 = persistent (grid = min(tiles, CUs)), 1 = one tile per block (grid = tiles), 2 = split-K (one tile x K segment
 // per block, fp32 partials in a workspace, summed into C by splitk_reduce_kernel).
 // BOUNDARY_: M / N boundary handling (any M, N % 16; A_T: M % 16, B_T: N % 16); false needs M % B_M == 0 and N % B_N == 0.
+// TAIL_: plain np image that accepts any positive M, N and K. The scheduled pipeline stays the TAIL_=false image.
+// A stored [K, M] / B stored [K, N] loads 16 bytes from an aligned address and shifts; the last K tile zeroes bytes
+// past K; a C store that crosses N writes only the columns inside N. B_SHUF stays on the TAIL_=false images.
 template<int BLOCK_SIZE_, typename BLOCK_, typename DTYPE_, typename VEC_, typename GROUP_, bool A_T_ = false, bool B_T_ = false,
-         int MODE_ = 1, bool BOUNDARY_ = false, bool B_SHUF_ = false>
+         int MODE_ = 1, bool BOUNDARY_ = false, bool B_SHUF_ = false, bool TAIL_ = false>
 struct opus_gemm_a8w8_mxfp8_traits_gfx950 {
     using BLOCK = opus::remove_cvref_t<BLOCK_>;
     using DTYPE = opus::remove_cvref_t<DTYPE_>;
     using VEC   = opus::remove_cvref_t<VEC_>;
     using GROUP = opus::remove_cvref_t<GROUP_>;
     static constexpr int BLOCK_SIZE = BLOCK_SIZE_;
-    static constexpr bool A_T = A_T_, B_T = B_T_, B_SHUF = B_SHUF_;
+    static constexpr bool A_T = A_T_, B_T = B_T_, B_SHUF = B_SHUF_, TAIL = TAIL_;
     static_assert(!(B_SHUF_ && (A_T_ || B_T_)), "the shuffled B is the NT bpreshuffle input only");
+    static_assert(!(TAIL_ && B_SHUF_), "tail images are the plain layouts only");
+    static_assert(!(TAIL_ && !BOUNDARY_), "a tail image handles the M / N boundary");
     static constexpr int MODE = MODE_;
     static constexpr bool PERSIST = MODE_ == 0, SPLITK = MODE_ == 2, BOUNDARY = BOUNDARY_;
     static_assert(MODE_ >= 0 && MODE_ <= 2);
@@ -157,8 +162,9 @@ struct opus_gemm_a8w8_mxfp8_traits_gfx950 {
     static constexpr int LDS_BYTES = SMEM_A_BYTES + SMEM_B_BYTES + SCALE_PANEL_BUFFERS * (SFA_PANEL_BYTES + SFB_PANEL_BYTES);
     static_assert(LDS_BYTES <= 163840);
 };
-// Shorthand: opus_mxfp8_traits<B_M, B_N, A_T, B_T, MODE, BOUNDARY, B_SHUF>.
-template<int BM, int BN, bool A_T = false, bool B_T = false, int MODE = 1, bool BOUNDARY = false, bool B_SHUF = false>
+// Shorthand: opus_mxfp8_traits<B_M, B_N, A_T, B_T, MODE, BOUNDARY, B_SHUF, TAIL>.
+template<int BM, int BN, bool A_T = false, bool B_T = false, int MODE = 1, bool BOUNDARY = false, bool B_SHUF = false,
+         bool TAIL = false>
 using opus_mxfp8_traits = opus_gemm_a8w8_mxfp8_traits_gfx950<256, opus::seq<BM, BN, 128>,
     opus::tuple<opus::fp8_t, opus::fp8_t, opus::bf16_t, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, A_T, B_T,
-    MODE, BOUNDARY, B_SHUF>;
+    MODE, BOUNDARY, B_SHUF, TAIL>;

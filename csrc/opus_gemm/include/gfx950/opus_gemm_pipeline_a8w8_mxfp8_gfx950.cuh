@@ -392,6 +392,7 @@ __device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, cons
         g.template async_load<VEC>(base, gofs[decltype(i)::value] - io, s_os, opus::number<io>{});
     });
 }
+
 // sched_group_barrier masks (LLVM AMDGPU)
 constexpr int SCHED_VALU = 0x002;
 constexpr int SCHED_MFMA = 0x008;
@@ -939,6 +940,113 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
         body(rd_a, rd_b, rd_sfa, rd_sfb);
     };
 
+    // Tail image: any positive M, N, K. Same LDS image and MFMA as the scheduled pipeline, but each K tile is
+    // copied synchronously and bytes past K / M / N are zero. The scheduled pipeline below is the TAIL=false image.
+    if constexpr (T::TAIL) {
+        static_assert(T::MODE == 1, "tail images are one tile per block");
+        constexpr int frags_tail = T::E_M * T::E_N;
+        const int k_tiles = (kargs.k + T::B_K - 1) / T::B_K;
+        const int scale_cols = (kargs.k + T::GROUP_K - 1) / T::GROUP_K;
+        const int k_rows = rows_in < T::B_M ? rows_in : T::B_M;
+        const int n_rows = cols_in < T::B_N ? cols_in : T::B_N;
+        // Whole-operand views. A stored [K, M] is addressed from column `row`; B stored [K, N] from column `col`.
+        const unsigned a_span = T::A_T ? range_u32(static_cast<long>(kargs.k) * kargs.stride_a - row)
+                                       : range_u32(static_cast<long>(k_rows) * kargs.stride_a);
+        const unsigned b_span = T::B_T ? range_u32(static_cast<long>(kargs.k) * kargs.stride_b - col)
+                                       : range_u32(static_cast<long>(n_rows) * kargs.stride_b);
+        auto gA = make_gmem(a_base, a_span);
+        auto gB = make_gmem(b_base, b_span);
+        auto load16 = [&](auto& g, int elem_row, int elem_fast, int stride, int row_limit, int fast_limit) {
+            opus::vector_t<opus::u8_t, 16> v{};
+#pragma unroll 1
+            for (int b = 0; b < 16; ++b) {
+                const int f = elem_fast + b;
+                if (elem_row >= 0 && elem_row < row_limit && f >= 0 && f < fast_limit) {
+                    auto loaded = g.template load<1>(elem_row * stride + f);
+                    v[b] = __builtin_bit_cast(opus::u8_t, loaded);
+                }
+            }
+            return v;
+        };
+        // 16 K elements of one column, stride apart: A stored [K, M] / B stored [K, N].
+        auto load16_k = [&](auto& g, int k_start, int col, int stride, int k_limit, int col_limit) {
+            opus::vector_t<opus::u8_t, 16> v{};
+            if (col < 0 || col >= col_limit) return v;
+#pragma unroll 1
+            for (int b = 0; b < 16; ++b) {
+                const int kk = k_start + b;
+                if (kk >= 0 && kk < k_limit) {
+                    auto loaded = g.template load<1>(kk * stride + col);
+                    v[b] = __builtin_bit_cast(opus::u8_t, loaded);
+                }
+            }
+            return v;
+        };
+        auto as_op = [&](const opus::vector_t<opus::u8_t, 16>& c0, const opus::vector_t<opus::u8_t, 16>& c1) {
+            return __builtin_shufflevector(__builtin_bit_cast(chunk16_t, c0), __builtin_bit_cast(chunk16_t, c1), 0, 1, 2, 3, 4, 5, 6, 7);
+        };
+        auto scale_byte = [&](auto& g, int elem_row, int col, int stride, int row_limit, int col_limit) -> unsigned {
+            if (elem_row < 0 || elem_row >= row_limit || col < 0 || col >= col_limit) return 0u;
+            auto loaded = g.template load<1>(elem_row * stride + col);
+            return __builtin_bit_cast(opus::u8_t, loaded);
+        };
+        const int lane_row = lane_id % T::W_M;
+        const int lane_k = lane_id / T::W_M;
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            opus::static_for<2>([&](auto half_) {
+                constexpr int half = decltype(half_)::value;
+                opus::static_for<T::E_M>([&](auto e_) {
+                    constexpr int e = decltype(e_)::value;
+                    const int r = half * T::HALF_B_M + e * (T::T_M * T::W_M) + wave_id_m * T::W_M + lane_row;
+                    const int k0 = kt * T::B_K + 16 * lane_k;
+                    const int k1 = k0 + 64;
+                    opus::vector_t<opus::u8_t, 16> c0, c1;
+                    if constexpr (!T::A_T)
+                        c0 = load16(gA, r, k0, kargs.stride_a, k_rows, kargs.k),
+                        c1 = load16(gA, r, k1, kargs.stride_a, k_rows, kargs.k);
+                    else
+                        c0 = load16_k(gA, k0, r, kargs.stride_a, kargs.k, k_rows),
+                        c1 = load16_k(gA, k1, r, kargs.stride_a, kargs.k, k_rows);
+                    v_a[half][e] = as_op(c0, c1);
+                });
+                opus::static_for<T::E_N>([&](auto e_) {
+                    constexpr int e = decltype(e_)::value;
+                    const int r = half * T::HALF_B_N + e * (T::T_N * T::W_N) + wave_id_n * T::W_N + lane_row;
+                    const int k0 = kt * T::B_K + 16 * lane_k;
+                    const int k1 = k0 + 64;
+                    opus::vector_t<opus::u8_t, 16> c0, c1;
+                    if constexpr (!T::B_T)
+                        c0 = load16(gB, r, k0, kargs.stride_b, n_rows, kargs.k),
+                        c1 = load16(gB, r, k1, kargs.stride_b, n_rows, kargs.k);
+                    else
+                        c0 = load16_k(gB, k0, r, kargs.stride_b, kargs.k, n_rows),
+                        c1 = load16_k(gB, k1, r, kargs.stride_b, kargs.k, n_rows);
+                    v_b[half][e] = as_op(c0, c1);
+                });
+                unsigned sa = 0, sb = 0;
+                opus::static_for<4>([&](auto e_) {
+                    constexpr int e = decltype(e_)::value;
+                    const int ra = half * T::HALF_B_M + e * 32 + wave_id_m * T::W_M + lane_row;
+                    const int rb = half * T::HALF_B_N + e * 32 + wave_id_n * T::W_N + lane_row;
+                    const int kg = kt * T::NUM_KGROUPS + lane_k;
+                    sa |= scale_byte(g_sfa, ra, kg, kargs.stride_sfa, k_rows, scale_cols) << (8 * e);
+                    sb |= scale_byte(g_sfb, rb, kg, kargs.stride_sfb, n_rows, scale_cols) << (8 * e);
+                });
+                v_sfa[half][0] = sa;
+                v_sfb[half][0] = sb;
+            });
+            opus::static_for<2>([&](auto hm_) { opus::static_for<2>([&](auto hn_) {
+                constexpr int hm = decltype(hm_)::value, hn = decltype(hn_)::value;
+                opus::static_for<frags_tail>([&](auto i) {
+                    constexpr int m = decltype(i)::value / T::E_N, n = decltype(i)::value % T::E_N;
+                    mma_scale_one<T, m, n, c_reg<T, hm, hn, m, n>()>(
+                        mma, v_a[hm][m], v_b[hn][n], v_c[hm][hn][m * T::E_N + n], v_sfa[hm][0], v_sfb[hn][0]);
+                });
+            }); });
+        }
+    }
+    if constexpr (!T::TAIL) {
     // ===== Prologue =====
     constexpr int frags = T::E_M * T::E_N;   // 16 (m, n) steps per quadrant, 2 MFMAs each
     // Issue tile 0 and scale panel 0, then tile 1 and panel 1 (tile 2, 3); wait only for
@@ -1625,6 +1733,7 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
         sched_plain<T>();
         __builtin_amdgcn_sched_barrier(0);
     }
+    }   // !T::TAIL: scheduled K pipeline. A tail image already accumulated v_c.
 
     // 3. Write back C (bf16) through LDS, as opus_gemm_pipeline_a8w8_blockscale_mxscale_
     //    bpreshuffle_4wave_pin_agpr_gfx950 (PR 6696, Output::lds).  A wave owns only 16
@@ -1656,8 +1765,22 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
             const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
             const int c = linear % T::HALF_B_N + half_tile_n * T::HALF_B_N;
             const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + c);
-            const int oob = C_COL_FIXED ? oob_q : (T::BOUNDARY && c >= cols_in ? C_OOB : 0);
-            store<VEC_OUT>(g_c, value, r * kargs.stride_c + c + oob, 0, opus::number<2>{});
+            if constexpr (T::TAIL) {
+                // A store of 8 bf16 that starts inside N and ends past it would spill into the next row.
+                if (r < rows_in && c < cols_in) {
+                    if (c + VEC_OUT <= cols_in) {
+                        store<VEC_OUT>(g_c, value, r * kargs.stride_c + c, 0, opus::number<2>{});
+                    } else {
+#pragma unroll 1
+                        for (int j = 0; j < VEC_OUT; ++j)
+                            if (c + j < cols_in)
+                                store<1>(g_c, value[j], r * kargs.stride_c + c + j, 0, opus::number<2>{});
+                    }
+                }
+            } else {
+                const int oob = C_COL_FIXED ? oob_q : (T::BOUNDARY && c >= cols_in ? C_OOB : 0);
+                store<VEC_OUT>(g_c, value, r * kargs.stride_c + c + oob, 0, opus::number<2>{});
+            }
         });
     };
     // fp32 accumulators -> bf16 -> LDS, then sync and copy that quadrant out.

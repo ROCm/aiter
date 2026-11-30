@@ -2884,6 +2884,13 @@ def a8w8_mxfp8_co_images(instance):
     return [(layout, f"{instance.name}_{layout}") for layout in A8W8_MXFP8_LAYOUTS]
 
 
+def a8w8_mxfp8_co_tail_images(instance):
+    """[(layout, symbol)] of the plain np tail images (any M / N / K). Empty for every other kid."""
+    if instance.kernel_tag not in A8W8_MXFP8_TAGS or instance.co_variant != "np":
+        return []
+    return [(layout, f"{instance.name}_tail_{layout}") for layout in A8W8_MXFP8_LAYOUTS]
+
+
 def a8w8_mxfp8_co_dir(instance):
     """Image directory under gen_co/gfx950/ of an a8w8_mxfp8(_bpreshuffle) kid."""
     if instance.kernel_tag in A8W8_MXFP8_BPRESHUFFLE_TAGS:
@@ -2891,14 +2898,19 @@ def a8w8_mxfp8_co_dir(instance):
     return A8W8_MXFP8_CO_DIR
 
 
-def a8w8_mxfp8_co_traits_args(instance, layout):
-    """opus_mxfp8_traits<B_M, B_N, A_T, B_T, MODE, BOUNDARY[, B_SHUF]> arguments of one image."""
+def a8w8_mxfp8_co_traits_args(instance, layout, tail=False):
+    """opus_mxfp8_traits<B_M, B_N, A_T, B_T, MODE, BOUNDARY[, B_SHUF[, TAIL]]> arguments of one image."""
     # layout "nt" / "nn" / "tt" / "tn": A_T = A stored [K, M], B_T = B stored [K, N] ("n").
     a_t, b_t = str(layout[0] == "t").lower(), str(layout[1] == "n").lower()
     mode = A8W8_MXFP8_CO_MODE[instance.co_variant]
     boundary = "false" if instance.co_variant == "nob" else "true"
-    b_shuf = ", true" if instance.kernel_tag in A8W8_MXFP8_BPRESHUFFLE_TAGS else ""
-    return f"{instance.B_M}, {instance.B_N}, {a_t}, {b_t}, {mode}, {boundary}{b_shuf}"
+    if tail:
+        extra = ", false, true"
+    elif instance.kernel_tag in A8W8_MXFP8_BPRESHUFFLE_TAGS:
+        extra = ", true"
+    else:
+        extra = ""
+    return f"{instance.B_M}, {instance.B_N}, {a_t}, {b_t}, {mode}, {boundary}{extra}"
 
 
 def _load_a8w8_mxfp8_co_kernels(json_path, tags, require_image=True):
@@ -2932,7 +2944,10 @@ def _load_a8w8_mxfp8_co_kernels(json_path, tags, require_image=True):
         image_dir = os.path.join(root, "gfx950", a8w8_mxfp8_co_dir(instance))
         if require_image and not all(
             os.path.isfile(os.path.join(image_dir, f"{symbol}.co"))
-            for _layout, symbol in a8w8_mxfp8_co_images(instance)
+            for _layout, symbol in (
+                *a8w8_mxfp8_co_images(instance),
+                *a8w8_mxfp8_co_tail_images(instance),
+            )
         ):
             missing.append(kid)
             continue

@@ -659,21 +659,25 @@ def a8w8_mxfp8_kid_runs(
     so they may exceed 4 GiB: the 32-bit buffer ranges bound one tile of an
     operand (B_M / B_N rows of K, or B_K rows of a stored [K, M] / [K, N]) and
     its scales, one C tile to 2 GiB (C itself may exceed 4 GiB) and the
-    split-K workspace to 4 GiB. K is a multiple of 32; the boundary kids
-    ("np", persistent) run one that is not a multiple of 256 on scales whose
-    1x32 groups past K are zeroed (see :func:`_a8w8_mxfp8_scale_groups`)."""
+    split-K workspace to 4 GiB. Plain ``np`` kids take any positive M, N and K
+    (the tail image). Every other kid needs K % 32 == 0, N % 16 == 0, and
+    M % 16 == 0 when A is stored [K, M]; the boundary kids ("np", persistent)
+    run a K that is not a multiple of 256 on scales whose 1x32 groups past K
+    are zeroed (see :func:`_a8w8_mxfp8_scale_groups`)."""
     a_t, b_t = layout.upper()[0] == "T", layout.upper()[1] == "N"
-    # A stored [K, M] needs M % 16 (B stored [K, N] N % 16, as every N below).
-    if a_t and M % 16:
+    # Plain "np" tail images take any positive M, N and K. Every other kid keeps
+    # the alignment the scheduled pipeline was built for. bpreshuffle is not a tail image.
+    plain_np = instance.kernel_tag == "a8w8_mxfp8_co" and instance.co_variant == "np"
+    if a_t and M % 16 and not plain_np:
         return False
-    if K <= 0 or K % 32:
+    if K <= 0 or (K % 32 and not plain_np):
         return False
     if K % _MXFP8_K_ALIGN and instance.co_variant not in ("np", ""):
         return False
     limit = (1 << 31) - 1
     for transposed, rows, tile_rows in ((a_t, M, instance.B_M), (b_t, N, instance.B_N)):
         tile_bytes = (instance.B_K + 1) * rows if transposed else tile_rows * K
-        if tile_bytes > limit or rows * (K // 32) > limit:
+        if tile_bytes > limit or rows * ((K + 31) // 32) > limit:
             return False
     # C: a whole tile whatever M is (see the launcher's check).
     if 2 * ((instance.B_M - 1) * N + instance.B_N) > limit:
@@ -681,7 +685,7 @@ def a8w8_mxfp8_kid_runs(
     if instance.co_variant == "nob":
         if M % instance.B_M or N % instance.B_N:
             return False
-    elif N % 16:
+    elif N % 16 and not plain_np:
         return False
     if instance.co_variant == "sk":
         return split_k <= 1 or (
@@ -786,6 +790,17 @@ def _launch_a8w8_mxfp8_gemm(
         instance = get_registry(family, arch, cu_num)[resolved_kid]
     m, k = XQ.shape
     n = WQ.shape[0]
+    direction = _mxfp8_direction(XQ, WQ)
+    plain_tail = (
+        family == _A8W8_MXFP8_1X32_FAMILY
+        and direction is not None
+        and (
+            k % 32 != 0
+            or n % 16 != 0
+            or (direction[0] == "T" and m % 16 != 0)
+            or (direction[1] == "N" and n % 16 != 0)
+        )
+    )
     abi_split_k, ws_numel = _a8w8_mxfp8_plan(instance, m, n, k, int(split_k), cu_num)
     if ws_numel and workspace is None:
         workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
@@ -799,8 +814,8 @@ def _launch_a8w8_mxfp8_gemm(
             XQ.unsqueeze(0),
             WQ.unsqueeze(0),
             Y.unsqueeze(0),
-            _a8w8_mxfp8_scale(x_scale, k),
-            _a8w8_mxfp8_scale(w_scale, k),
+            x_scale if plain_tail else _a8w8_mxfp8_scale(x_scale, k),
+            w_scale if plain_tail else _a8w8_mxfp8_scale(w_scale, k),
             workspace,
             resolved_kid,
             abi_split_k,
@@ -915,19 +930,6 @@ def _select_a8w8_mxfp8_kid(
     return best[-1]
 
 
-def _a8w8_mxfp8_pad_k(operand: Tensor, transposed: bool, K: int) -> Tensor:
-    """Logical [rows, K'] ``operand`` zero-padded to [rows, K] in the storage
-    it has ([rows, K'], or [K', rows] when ``transposed``): a copy."""
-    rows, k = operand.shape
-    shape = (K, rows) if transposed else (rows, K)
-    padded = torch.zeros(shape, dtype=torch.uint8, device=operand.device)
-    if transposed:
-        padded[:k] = operand.T.view(torch.uint8)
-        return padded.view(operand.dtype).T
-    padded[:, :k] = operand.view(torch.uint8)
-    return padded.view(operand.dtype)
-
-
 def gemm_a8w8_mxfp8_opus(
     XQ: Tensor,
     WQ: Tensor,
@@ -947,11 +949,10 @@ def gemm_a8w8_mxfp8_opus(
     x_scale [M, K/32] and w_scale [N, K/32] are row-major E8M0 in every layout.
     Output is BF16.
 
-    Any M (A stored [K, M]: M % 16), N % 16 and any K. A K that is a multiple
-    of 32 runs on the operands as they are. Any other K has ceil(K/32) scale
-    groups, the last one over its K % 32 elements; XQ and WQ are then copied
-    into zero-padded operands of the next multiple of 32, which costs their
-    size per call -- pad the weight once and pass that K to avoid it.
+    Any positive M, N and K. A stored [K, M] with M % 16 != 0, B stored [K, N]
+    with N % 16 != 0, N % 16 != 0, or K % 32 != 0 runs on the plain np tail
+    image, which masks those tails in the kernel. Scales are [rows, ceil(K/32)];
+    the last group covers K % 32 elements when K is not a multiple of 32.
 
     ``kernelId`` runs that kid (split-K kids pick their split); otherwise one
     is picked by shape.
@@ -982,18 +983,12 @@ def gemm_a8w8_mxfp8_opus(
         raise ValueError(
             f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
         )
-    if K % 32:
-        # The kernels take whole 1x32 groups: zero the K % 32 tail of the last one.
-        K = groups * 32
-        XQ = _a8w8_mxfp8_pad_k(XQ, direction[0] == "T", K)
-        WQ = _a8w8_mxfp8_pad_k(WQ, direction[1] == "N", K)
     if kernelId is None:
         arch, cu_num = _device_arch_and_cu(XQ.device)
         kernelId = _select_a8w8_mxfp8_kid(direction, M, N, K, arch, cu_num)
         if kernelId is None:
             raise ValueError(
-                f"no {direction} MXFP8 1x32 kernel supports M={M}, N={N}, K={K} on "
-                f"{arch} (N % 16 must be 0; A stored [K, M] needs M % 16)"
+                f"no {direction} MXFP8 1x32 kernel supports M={M}, N={N}, K={K} on {arch}"
             )
     return _launch_a8w8_mxfp8_gemm(XQ, WQ, out, x_scale, w_scale, kid=int(kernelId))
 
