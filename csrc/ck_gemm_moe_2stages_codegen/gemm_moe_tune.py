@@ -9776,6 +9776,8 @@ class Mxfp6FlydslTuner(FmoeTuner):
 
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **FmoeTuner.ARG_DEFAULTS,
+        # rows are saved once a batch is done: a killed run keeps the shapes before
+        "batch": 1,
         "tune_file": f"{AITER_CONFIG_MXFP6_MOE}",
         "untune_file": f"{AITER_ROOT_DIR}/aiter/configs/untuned_mxfp6_moe.csv",
         "config_env_name": "AITER_CONFIG_MXFP6_MOE",
