@@ -1779,7 +1779,15 @@ class Gfx1250Pipeline:
             ctx.planned_end * KV_COMPUTE_BLOCK,
         )
         # The first page's DMA overlaps Q staging; the regions are disjoint.
-        self.mem.stage_kv(begin, fx.Int32(0))
+        deep = t.page16_deep
+        ahead = deep and t.page16_page_ahead
+        if const_expr(deep):
+            # Tiles 0 .. B-2 in flight before the loop (tile j in buffer j).
+            for j in range_constexpr(t.buffers - 1):
+                if begin + j * t.TOKENS < end:
+                    self.mem.stage_kv(begin + j * t.TOKENS, fx.Int32(j))
+        else:
+            self.mem.stage_kv(begin, fx.Int32(0))
         if const_expr(t.q_tiles == t.m_tiles):
             self.mem.stage_query()
         # Per-M-tile state: maximum, denominator, then wave-owned D fragments.
@@ -1794,6 +1802,9 @@ class Gfx1250Pipeline:
                 ]
             )
         state_stride = 2 + vh_count
+        if const_expr(ahead):
+            # This wave's page id of the tile the first iteration stages.
+            initial.append(self.mem.page16_page(begin + (t.buffers - 1) * t.TOKENS))
         if const_expr(t.packed_lds):
             initial.append(fx.Float32(1.0))
         resident_q = (
@@ -1828,7 +1839,22 @@ class Gfx1250Pipeline:
         for token_i, state in range(begin, end, t.TOKENS, init=initial):
             token_base = fx.Int32(token_i)
             buffer = ((token_base - begin) // t.TOKENS) % t.buffers
-            if const_expr(t.use_tdm):
+            if const_expr(deep):
+                # Tile i landed: the tiles staged after it (at most B-2, two TDM
+                # copies a wave each; full ones also two scale copies) may stay
+                # in flight. Counters retire in issue order.
+                after = (end - token_base) // t.TOKENS - 1
+                newer = (after < t.buffers - 2).select(after, fx.Int32(t.buffers - 2))
+                full_after = (ctx.planned_context - token_base) // t.TOKENS - 1
+                newer_full = (full_after < newer).select(full_after, newer)
+                newer_full = (newer_full < 0).select(fx.Int32(0), newer_full)
+                for k in range_constexpr(t.buffers - 1):
+                    if newer == k:
+                        tdm_ops.tensor_wait(2 * k)
+                for k in range_constexpr(t.buffers - 1):
+                    if newer_full == k:
+                        fx.rocdl.s_wait_asynccnt(2 * k)
+            elif const_expr(t.use_tdm):
                 tdm_ops.tensor_wait(0)
                 if const_expr(t.async_page or t.page16_async_scales):
                     fx.rocdl.s_wait_asynccnt(0)
@@ -1836,7 +1862,22 @@ class Gfx1250Pipeline:
                 fx.rocdl.s_wait_asynccnt(0)
             gpu.barrier()
             kv_off = t.q_bytes + buffer * t.kv_stride
-            if const_expr(t.buffers == 2):  # noqa: SIM102
+            page_next = fx.Int32(0)
+            if const_expr(deep):
+                # Tile i + B - 1 into the buffer tile i - 1 used (every wave
+                # passed the barrier above after its last reads of it).
+                ahead_token = token_base + (t.buffers - 1) * t.TOKENS
+                ahead_buffer = (buffer + (t.buffers - 1)) % t.buffers
+                if const_expr(ahead):
+                    page_now = fx.Int32(state[t.m_tiles * state_stride])
+                    if ahead_token < end:
+                        self.mem.stage_kv_page(ahead_token, ahead_buffer, page_now)
+                    # the following stage's page id, a tile early
+                    page_next = self.mem.page16_page(ahead_token + t.TOKENS)
+                else:
+                    if ahead_token < end:
+                        self.mem.stage_kv(ahead_token, ahead_buffer)
+            elif const_expr(t.buffers == 2):  # noqa: SIM102
                 if token_base + t.TOKENS < end:
                     self.mem.stage_kv(token_base + t.TOKENS, 1 - buffer)
             vnorm = fx.Float32(1.0)
@@ -2140,6 +2181,8 @@ class Gfx1250Pipeline:
             if const_expr(t.buffers == 1):  # noqa: SIM102
                 if token_base + t.TOKENS < end:
                     self.mem.stage_kv(token_base + t.TOKENS, fx.Int32(0))
+            if const_expr(ahead):
+                next_state.append(page_next)
             if const_expr(t.packed_lds):
                 next_state.append(vfactor)
             final = yield next_state

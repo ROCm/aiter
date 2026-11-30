@@ -826,6 +826,8 @@ def compile_gfx1250_pa_decode(
         if not (t.plan_free and t.xcd_rows and t.cluster_rows == 1):
             raise ValueError("head-major sequences take plan-free xcd_rows launches with one sequence a cluster")
         kernel_name += f"_hm{t.head_rows}x{t.head_kv}"
+    if t.page16_deep:
+        kernel_name += f"_s{t.page16_stages}" + ("a" if t.page16_page_ahead else "")
     if plan_free:
         if not (t.nvfp4_wave and (direct_output or cluster_merge)):
             raise ValueError(

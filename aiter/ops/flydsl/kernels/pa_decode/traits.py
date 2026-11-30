@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import flydsl.expr as fx
 import torch
@@ -832,6 +832,15 @@ class PaDecodeTraits:
         )
 
 
+# Page-16 FP8 tiles (the windowed sparse per-row PA): K/V tiles staged ahead of
+# the one being computed, and whether the next stage's page ids are loaded a
+# tile earlier. Same tiles, key order and math at every setting; the defaults
+# are read when a Traits is built, so a test can compare schedules in one
+# process by rebinding them.
+PAGE16_KV_STAGES = 3
+PAGE16_PAGE_AHEAD = True
+
+
 @dataclass(frozen=True)
 class Gfx1250Traits:
     head_dim: int
@@ -883,6 +892,9 @@ class Gfx1250Traits:
     # tasks. 0 keeps the row-major order.
     head_rows: int = 0
     head_kv: int = 0
+    # Page-16 FP8 staging schedule (see PAGE16_KV_STAGES); other paths ignore it.
+    page16_stages: int = field(default_factory=lambda: PAGE16_KV_STAGES)
+    page16_page_ahead: bool = field(default_factory=lambda: PAGE16_PAGE_AHEAD)
 
     WAVE = 32
     NWARP = 4
@@ -1085,7 +1097,21 @@ class Gfx1250Traits:
         )
 
     @property
+    def page16_deep(self):
+        # Page-16 FP8 tiles of one query tile: each wave stages one page of K,
+        # V and its token scales by TDM / async copies, so several tiles can be
+        # in flight behind the one being computed (a 64-key tile a wave).
+        return (
+            self.page16_async_scales
+            and not self.fp8_multi_tile
+            and self.m_tiles == 1
+            and self.page16_stages >= 3
+        )
+
+    @property
     def buffers(self):
+        if self.page16_deep:
+            return self.page16_stages
         if self.nvfp4:
             # One BF16 page: the double-buffered raw NVFP4 pages overlap DMA.
             return 1

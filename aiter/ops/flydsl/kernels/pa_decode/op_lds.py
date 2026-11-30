@@ -1776,17 +1776,37 @@ class Gfx1250Memory:
         # Constant full-tile extents keep the hot TDM descriptor path scalar.
         # The tail retains clamped extents and safe owned-page addresses.
         if token_base + self.t.TOKENS <= self.ctx.planned_context:
-            self.stage_kv_impl(token_base, buffer, True)
+            self.stage_kv_impl(token_base, buffer, True, None)
         else:
-            self.stage_kv_impl(token_base, buffer, False)
+            self.stage_kv_impl(token_base, buffer, False, None)
 
     @flyc.jit
-    def stage_kv_impl(self, token_base, buffer, full_tile):
+    def page16_page(self, token_base):
+        """This wave's page id of the page-16 tile at token_base (page 0 past
+        the context, as staging masks it)."""
+        ctx, t = self.ctx, self.t
+        table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
+        absolute = token_base + ctx.warp * 16
+        safe = (absolute < ctx.planned_context).select(absolute, fx.Int32(0))
+        return fx.Int32(table[ctx.planned_seq * ctx.max_blocks_per_seq + safe // 16])
+
+    @flyc.jit
+    def stage_kv_page(self, token_base, buffer, page):
+        """stage_kv with this wave's page id already loaded (page16_page)."""
+        if token_base + self.t.TOKENS <= self.ctx.planned_context:
+            self.stage_kv_impl(token_base, buffer, True, page)
+        else:
+            self.stage_kv_impl(token_base, buffer, False, page)
+
+    @flyc.jit
+    def stage_kv_impl(self, token_base, buffer, full_tile, given_page):
         ctx, t = self.ctx, self.t
         kv_off = t.q_bytes + buffer * t.kv_stride
         table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
         page = fx.Int32(0)
-        if const_expr(t.async_page or t.page16_async_scales):
+        if const_expr(given_page is not None):
+            page = given_page
+        elif const_expr(t.async_page or t.page16_async_scales):
             page_absolute = token_base + (ctx.warp * 16 if t.page16_async_scales else 0)
             safe = (
                 page_absolute
