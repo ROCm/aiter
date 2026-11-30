@@ -58,8 +58,8 @@ class TestFlydslDecodePaddedM(unittest.TestCase):
         files = sorted(CONFIGS.glob("**/*bf16_tuned_gemm.csv"))
         self.assertTrue(files, CONFIGS)
         for path in files:
-            with self.subTest(csv=path.name):
-                missing = cells_missing_m3(csv.DictReader(path.open()))
+            with self.subTest(csv=path.name), path.open() as f:
+                missing = cells_missing_m3(csv.DictReader(f))
                 self.assertFalse(missing - NO_M4_ROW_BEFORE_DECODE, path.name)
 
     def test_self_check_catches_a_missing_m3_row(self):
