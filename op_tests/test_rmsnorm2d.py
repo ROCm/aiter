@@ -517,6 +517,8 @@ def main():
     if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
         # rows that are not whole 128-byte lines: the whole-row kernel while the input fits the L2, the other one above
         rows += [test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (2048, 4096)]
+        # a prefill-size batch at a latent-MoE width: two chunks per thread, 256 threads
+        rows += [test_rmsnorm2d(dtypes.bf16, 16384, 3584)]
         # one-wave rows around the four-row threshold: one row per workgroup just below it, four from it on, also with
         # a partial last workgroup; 520 (two waves) stays on one row per workgroup
         m_rows = ROWS_MIN_ROWS_PER_CU * cu_count()
