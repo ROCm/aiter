@@ -15,7 +15,12 @@ import pytest
 import torch
 
 from aiter.jit.utils import chip_info
-from aiter.ops import batched_gemm_op_a8w8, gemm_op_a8w8, gemm_op_common
+from aiter.ops import (
+    batched_gemm_op_a8w8,
+    batched_gemm_op_bf16,
+    gemm_op_a8w8,
+    gemm_op_common,
+)
 
 MI300X_DPX = ("gfx942", (152, 304))
 MI300X_CPX = ("gfx942", (38, 304))
@@ -183,3 +188,72 @@ def test_cpp_dispatch_gets_the_partitions(device, monkeypatch):
     core._publish_tuned_cu_fallbacks(module)
     assert calls == [("gfx942", 152, 304), ("gfx950", 64, 256)]
     assert "AITER_TUNED_CU_NUMS" not in os.environ
+
+
+SPX_AND_DPX = {0: (256,), 1: (128, 256)}
+PER_DEVICE_ROWS = gemm_rows(
+    ("gfx950", 256, 128, 1024, 4096, "full_chip"),
+    ("gfx950", 128, 128, 1024, 4096, "own_128"),
+)
+
+
+@pytest.fixture
+def spx_and_dpx(monkeypatch):
+    """GPU 0 of the node is in SPX mode and GPU 1 in DPX mode; GPU 0 is current."""
+
+    def install(*modules):
+        monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", SPX_AND_DPX.get)
+        for module in modules:
+            monkeypatch.setattr(module, "get_gfx", lambda: "gfx950")
+            monkeypatch.setattr(module, "get_cu_num", lambda: 256)
+            monkeypatch.setattr(
+                module,
+                "get_cu_num_custom_op",
+                lambda d: SPX_AND_DPX[d][0],
+                raising=False,
+            )
+
+    return install
+
+
+def test_ck_gemm_lookup_per_device(spx_and_dpx, tmp_path):
+    """Each GPU gets the rows of its own CU count, and the cache keeps them apart."""
+    spx_and_dpx(gemm_op_a8w8)
+    tuned_file = write_csv(tmp_path, PER_DEVICE_ROWS)
+    lookup = gemm_op_a8w8.get_CKGEMM_config
+    lookup.cache_clear()
+    names = [
+        lookup(128, 1024, 4096, tuned_file, device=d)["kernelName"] for d in (0, 1)
+    ]
+    assert names == ["full_chip", "own_128"]
+
+
+def test_quant_type_lookup_per_device(spx_and_dpx, tmp_path):
+    spx_and_dpx(gemm_op_a8w8)
+    q_dtype = torch.float8_e4m3fn
+    rows = [row | {"q_dtype_w": str(q_dtype)} for row in PER_DEVICE_ROWS]
+    tuned_file = write_csv(tmp_path, rows)
+    lookup = gemm_op_a8w8.get_GEMM_config_with_quant_type
+    lookup.cache_clear()
+    names = [
+        lookup(128, 1024, 4096, q_dtype, tuned_file, d)["kernelName"] for d in (0, 1)
+    ]
+    assert names == ["full_chip", "own_128"]
+
+
+@pytest.mark.parametrize("module", [batched_gemm_op_a8w8, batched_gemm_op_bf16])
+def test_batched_lookup_per_device(spx_and_dpx, monkeypatch, module):
+    spx_and_dpx(module)
+    lookup = module.get_CKBatchedGEMM_config
+    tuned = {
+        ("gfx950", cu, 2, 64, 64, 128): {
+            "kernelName": f"x_x_1x{cu}x64x128_1x{cu}x64x128",
+            "splitK": 0,
+        }
+        for cu in (256, 128)
+    }
+    monkeypatch.setattr(lookup, "ck_batched_gemm_dict", tuned, False)
+    monkeypatch.setattr(lookup, "has_gfx", True, False)
+    lookup.cache_clear()
+    names = [lookup(2, 64, 64, 128, d)["kernelName"] for d in (0, 1)]
+    assert names == ["x_x_1x256x64x128_1x256x64x128", "x_x_1x128x64x128_1x128x64x128"]

@@ -14,7 +14,11 @@ from ..jit.core import (
     AITER_LOG_TUNED_CONFIG,
     compile_ops,
 )
-from ..jit.utils.chip_info import find_tuned_cu_row, get_cu_num
+from ..jit.utils.chip_info import (
+    find_tuned_cu_row,
+    get_cu_num,
+    get_cu_num_custom_op,
+)
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
@@ -72,7 +76,9 @@ def get_CKBatchedGEMM_config(
     M: int,
     N: int,
     K: int,
+    device: int | None = None,
 ):
+    """Tuned row of the shape. device is a HIP ordinal and defaults to the current device."""
     if not hasattr(get_CKBatchedGEMM_config, "ck_batched_gemm_dict"):
         print(
             "Loading CKBatchedGEMM config from:",
@@ -102,7 +108,7 @@ def get_CKBatchedGEMM_config(
             )
             get_CKBatchedGEMM_config.has_gfx = False
     gfx = get_gfx()
-    cu_num = get_cu_num()
+    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
     tuned = get_CKBatchedGEMM_config.ck_batched_gemm_dict
     if get_CKBatchedGEMM_config.has_gfx:
         config = find_tuned_cu_row(
@@ -111,6 +117,7 @@ def get_CKBatchedGEMM_config(
             gfx,
             cu_num,
             AITER_CONFIGS.AITER_CONFIG_A8W8_BATCHED_GEMM_FILE,
+            device,
         )
     else:
         config = tuned.get((cu_num, B, M, N, K), None)
@@ -148,7 +155,7 @@ def batched_gemm_a8w8_CK(
     m = XQ.shape[1]
     n = WQ.shape[1]
     k = XQ.shape[2]
-    ck_config = get_CKBatchedGEMM_config(b, m, n, k)
+    ck_config = get_CKBatchedGEMM_config(b, m, n, k, XQ.device.index)
     if splitK is None:
         if ck_config is not None:
             splitK = ck_config["splitK"]
