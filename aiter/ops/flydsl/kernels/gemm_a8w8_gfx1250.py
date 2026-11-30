@@ -83,6 +83,7 @@ def launch_gemm_a8w8(
     fused_splitk: Constexpr[bool] = False,
     rank0_splitk: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
 ):
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -284,6 +285,7 @@ def launch_gemm_a8w8(
         + ("_ktail" if k_tail else "")
         + ("_fsk" if cluster_splitk else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
+        + ("_bnt" if b_nt else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -416,8 +418,10 @@ def launch_gemm_a8w8(
         blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
         B_TILE = (tile_n // 16, tile_k * 16)
         gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
+        # b_nt: the launch reads every weight byte once (one M tile, or one
+        # cluster of them sharing it by multicast), so B loads are non-temporal.
         atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(),
+            fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
             gB,
             fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
             B_TILE,

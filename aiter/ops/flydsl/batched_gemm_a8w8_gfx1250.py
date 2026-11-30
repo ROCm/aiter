@@ -637,6 +637,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         return Out
 
     out_is_f16 = 1 if out_dtype == "f16" else 0
+    # One M tile reads every weight byte once: stream B past the caches.
+    b_nt = m <= cfg["tile_m"]
     bmm_spec = (
         cfg["tile_m"],
         tile_n,
@@ -658,6 +660,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         k_tail,
         fused,  # fuse_quant_out
         False,  # fused_splitk
+        b_nt,
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -697,6 +700,9 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         _ptr_arg(Out),  # arg_out
         False,  # fused_splitk
+        False,  # rank0_splitk
+        0,  # k_pipe
+        b_nt,
         specialization_key=bmm_spec,
     )
     return Out
