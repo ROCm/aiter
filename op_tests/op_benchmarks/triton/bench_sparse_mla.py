@@ -84,14 +84,17 @@ def device_time_ms(func, warmup=25, rep=100, flush=True):
     return total / rep / 1e3
 
 
-def bytes_moved(num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK):
+def bytes_moved(
+    num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK, num_idx=None
+):
     """Bytes the launch actually moves, counting rows as gathered.
 
     Split-K partials are left out: the split count is the kernel's own decision,
     so when it does split, that traffic lands in the time but not here.
+    num_idx: length of the index stream when it also holds -1 padding.
     """
     kv = nnz * d_qk * kv_elem_bytes  # the gather, and the bulk of it
-    idx = nnz * 4  # int32 index stream, read once
+    idx = (nnz if num_idx is None else num_idx) * 4  # int32 index stream, read once
     q = num_tokens * num_heads * d_qk * q_elem_bytes
     out = num_tokens * num_heads * KV_LORA_RANK * 2
     return kv + idx + q + out
@@ -264,7 +267,8 @@ def run_benchmark(args):
 
         time_ms = device_time_ms(func, flush=not args.no_flush_l2)
 
-        nnz = int(indptr[-1].item())
+        num_idx = int(indptr[-1].item())
+        nnz = int((indices >= 0).sum().item())  # -1 padding gathers no cache row
         num_tokens = q.shape[0]
         # QK reads the whole row, PV only the latent half
         flops = 2.0 * num_heads * nnz * (d_qk + KV_LORA_RANK)
@@ -275,6 +279,7 @@ def run_benchmark(args):
             cache.element_size(),
             q.element_size(),
             d_qk=d_qk,
+            num_idx=num_idx,
         )
 
         if metric == "time":
