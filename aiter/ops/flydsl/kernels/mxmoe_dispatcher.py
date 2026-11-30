@@ -893,6 +893,11 @@ def mxfp4_moe_gemm2(
         raise AssertionError(
             f"D_HIDDEN ({D_HIDDEN}) exceeds compile cap HIDDEN_MAX ({HIDDEN_MAX})"
         )
+    # bq_view's i32 dword offset reaches only the first 8 GiB of w2.
+    if w2_u8.nbytes > 1 << 33:
+        raise NotImplementedError(
+            f"w2 past 8 GiB ({w2_u8.nbytes} bytes) is not re-based per expert"
+        )
     # fp4 reduce writes fp8-style route rows (scales inline), like out_dtype='fp8'.
     if str(out_dtype).strip().lower() == "fp4" and epilog != "reduce":
         if epilog != "scatter":
