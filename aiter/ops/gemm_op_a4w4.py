@@ -17,6 +17,7 @@ from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import (
     get_cu_num,
+    get_cu_num_custom_op,
     get_tuned_cu_nums,
     log_tuned_cu_fallback,
 )
@@ -110,7 +111,8 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
 
 
 @functools.lru_cache(maxsize=1024)
-def get_GEMM_config(M: int, N: int, K: int):
+def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
+    """Tuned row of the shape. device is a HIP ordinal and defaults to the current device."""
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
     if not hasattr(get_GEMM_config, "gemm_dict"):
         gemm_dict = pd.read_csv(
@@ -133,7 +135,7 @@ def get_GEMM_config(M: int, N: int, K: int):
             ).to_dict("index")
             get_GEMM_config.has_gfx = False
     gfx = get_gfx()
-    cu_num = get_cu_num()
+    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
     if get_GEMM_config.has_gfx:
         config, padded_M = find_tuned_row(
             get_GEMM_config.gemm_dict,
@@ -144,6 +146,7 @@ def get_GEMM_config(M: int, N: int, K: int):
             N,
             K,
             tuned_file,
+            device,
         )
     else:
         config, padded_M = find_padded_m_row(
@@ -160,7 +163,7 @@ def get_GEMM_config(M: int, N: int, K: int):
             if get_GEMM_config.has_gfx:
                 tuned_cu = next(
                     cu
-                    for cu in get_tuned_cu_nums(cu_num)
+                    for cu in get_tuned_cu_nums(cu_num, device)
                     if (gfx, cu, padded_M, N, K) in get_GEMM_config.gemm_dict
                 )
             logger.info(
@@ -243,14 +246,18 @@ def flydsl_a4w4_fallback_kernel(M: int, N: int, K: int, cu_num: int) -> str | No
 
 
 @functools.lru_cache(maxsize=1024)
-def _a4w4_mxscale_config(M: int, N: int, K: int) -> tuple[str, str] | None:
+def _a4w4_mxscale_config(
+    M: int, N: int, K: int, device: int | None = None
+) -> tuple[str, str] | None:
     """(libtype, kernelName) for a gfx1250 shape: the tuned row at M or a padded M (a FlyDSL
-    row that cannot launch for the real M is skipped), else the FlyDSL fallback."""
+    row that cannot launch for the real M is skipped), else the FlyDSL fallback.
+    device is a HIP ordinal and defaults to the current device."""
     if not _FLYDSL_AVAILABLE:  # optional dependency: asm serves all
         return None
     from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import a4w4_kernel_launchable
 
-    gfx, cu_num = get_gfx(), get_cu_num()
+    gfx = get_gfx()
+    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
     rows = _load_a4w4_mxscale_tuned(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
     )
@@ -259,7 +266,7 @@ def _a4w4_mxscale_config(M: int, N: int, K: int) -> tuple[str, str] | None:
         k[0] for k in rows if isinstance(k, tuple) and k
     }:
         gfx = base_gfx_arch(gfx)
-    cu_nums = get_tuned_cu_nums(cu_num)
+    cu_nums = get_tuned_cu_nums(cu_num, device)
     for gl in (None, 0, 1):
         padded_m = M if gl is None else get_padded_m(M, N, K, gl)
         for tuned_cu in cu_nums:
@@ -498,7 +505,7 @@ def gemm_a4w4(
             and alpha in (None, 1.0)
             and beta in (None, 0.0)
         )
-        config = _a4w4_mxscale_config(m, n, k) if plain_mxfp4 else None
+        config = _a4w4_mxscale_config(m, n, k, A.device.index) if plain_mxfp4 else None
         if config is not None and config[0] == "flydsl":
             from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import (
                 a4w4_operands_aligned,
@@ -532,7 +539,7 @@ def gemm_a4w4(
         raise RuntimeError(
             f"A4W4 GEMM kernel is not supported on gfx942, but got {gfx_arch}!"
         )
-    ck_config = get_GEMM_config(m, n, k)
+    ck_config = get_GEMM_config(m, n, k, A.device.index)
     if ck_config is not None and str(ck_config["kernelName"]).startswith(
         ("triton_", "flydsl_")
     ):

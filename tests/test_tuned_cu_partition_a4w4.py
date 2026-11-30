@@ -75,3 +75,33 @@ def test_a4w4_mxscale_lookup(device, monkeypatch, gpu, m, expected):
     monkeypatch.setattr(gemm_op_a4w4, "flydsl_a4w4_fallback_kernel", lambda *_: None)
     gemm_op_a4w4._a4w4_mxscale_config.cache_clear()
     assert gemm_op_a4w4._a4w4_mxscale_config(m, 4096, 4096) == expected
+
+
+def test_a4w4_lookup_per_device(monkeypatch):
+    """GPUs of one node in SPX and DPX mode each get the rows of their own CU count."""
+    cu_nums = {0: (256,), 1: (128, 256)}
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
+    monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0])
+    lookup = gemm_op_a4w4.get_GEMM_config
+    monkeypatch.setattr(lookup, "gemm_dict", A4W4_TABLE, False)
+    monkeypatch.setattr(lookup, "has_gfx", True, False)
+    lookup.cache_clear()
+    names = [lookup(1024, 7168, 512, device=d)["kernelName"] for d in (0, 1)]
+    assert names == ["full_chip", "own_128"]
+
+
+def test_a4w4_mxscale_lookup_per_device(monkeypatch):
+    """The gfx1250 table also takes the CU counts of the given device."""
+    cu_nums = {0: (256,), 1: (128, 256)}
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
+    monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0])
+    rows = {
+        ("gfx1250", 256, 1024, 4096, 4096): ("asm", "full_chip"),
+        ("gfx1250", 128, 1024, 4096, 4096): ("asm", "own_128"),
+    }
+    monkeypatch.setattr(gemm_op_a4w4, "_load_a4w4_mxscale_tuned", lambda _: rows)
+    gemm_op_a4w4._a4w4_mxscale_config.cache_clear()
+    names = [gemm_op_a4w4._a4w4_mxscale_config(1024, 4096, 4096, d) for d in (0, 1)]
+    assert names == [("asm", "full_chip"), ("asm", "own_128")]
