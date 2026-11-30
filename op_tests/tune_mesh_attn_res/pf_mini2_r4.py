@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EPI = {k: int(v) for k, v in (kv.split("=") for kv in os.environ.get("EPI", "").split(",") if kv)}
 GRID = int(os.environ.get("GRID", "0"))  # fused arm grid_cap pin (0 = facade default)
 os.environ["AITER_TREE"] = TREE
-WORLD = 8; H = 7168; NVB = 8; NB = 9; SE = 1e-6; OE = 1e-6
+WORLD = 8; H = 7168; NVB = int(os.environ.get("NVB", "8")); NB = 9; SE = 1e-6; OE = 1e-6  # NVB env: bank rows read
 KPREV, KNEXT = 3584, 2048
 ARM = os.environ["ARM"]; M = int(os.environ["MM"])
 WARM, ITERS, REPS = 5, 10, 25
