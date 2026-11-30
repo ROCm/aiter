@@ -1881,6 +1881,11 @@ def compile_wy_dqkg_mfma(
                 b_dq[e] = b_dq[e] * ge * scale
                 b_dk[e] = _sel(rv, b_dk[e] * _decay(gl - gg), _zero())
                 b_dw[e] = -b_dw[e]
+            # dq is final here: store it now (in flight under the dA products)
+            # and keep only q * dq for dg.
+            if rv:
+                _stv(_view3(dq, hk, BT, H * K, K, fx.Float32), r, c0, b_dq, fx.Float32)
+            qdq = [_sel(rv, q_row[e], _zero()) * b_dq[e] for e in range(CPT)]
             # kg, dw (row-major) and dw^T replace dh and dv^T.
             gpu.barrier()
             for e in range_constexpr(CPT):
@@ -1916,9 +1921,8 @@ def compile_wy_dqkg_mfma(
                 for w_ in range_constexpr(1, NWAVE):
                     col = col + cols[w_][e]
                 dgk = dgk_raw[e] * _decay(gn[e]) + col
-                qx = _sel(rv, q_row[e], _zero())
                 dgv = (
-                    qx * b_dq[e]
+                    qdq[e]
                     - kdk[e]
                     + _sel(is_last, dgk, _zero())
                     + kg_r[e] * dkgb[e] * beta_r
@@ -1927,7 +1931,6 @@ def compile_wy_dqkg_mfma(
                 o_dg.append(dgv)
             if rv:
                 f32 = fx.Float32
-                _stv(_view3(dq, hk, BT, H * K, K, f32), r, c0, b_dq, f32)
                 _stv(_view3(dk, hk, BT, H * K, K, f32), r, c0, o_dk, f32)
                 _stv(_view3(dg, hk, BT, H * K, K, f32), r, c0, o_dg, f32)
             db_r = _row_sum(db_r, RL)
