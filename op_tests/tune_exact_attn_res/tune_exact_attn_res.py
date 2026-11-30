@@ -1,0 +1,889 @@
+"""Search-tune the EXACT fused all-reduce + AttnRes read (Kimi-K3 prefill), TP4 on one node.
+
+Kernel: fused_ar_attnres_flydsl.py here (FlyDSL port of aiter's 2-stage custom all-reduce, bf16 on the wire, fp32
+accumulation in rank order, with the AttnRes read fused behind a grid barrier). No quantization anywhere.
+Production baseline (``prodca``): aiter CustomAllreduce.custom_all_reduce (eager copy-in path) + sglang
+attn_res_hip(addend=ar, prefix_out=pout), the arm prodca of op_tests/tune_mesh_attn_res/pf_mini2_r4.py.
+
+TP4: four persistent rank processes (run with HIP_VISIBLE_DEVICES=4,5,6,7, so cuda:0..3 are physical 4..7). Rank 0
+runs aiter.utility.tuning_search and broadcasts each backend call to the other ranks over gloo.
+
+Problem = (M, nvb): H 7168, bank [M, 9, H] bf16 (rows 0..nvb-1 read), prefix bf16, cw fp32, ow bf16 (the fused kernel
+gets ow.float(), the same weights), score/out eps 1e-6.
+
+Correctness gate (before any timing), per problem (the tuned one plus edge problems):
+  * outputs NaN-poisoned before the call; sentinel rows past M must survive; inputs unchanged (hashes);
+  * every rank's out and pout identical;
+  * pout vs the exact prefix bf16(prefix + bf16(exact fp32 sum)): bit-exact match fraction no worse than prodca's
+    (prodca's is 1.0 up to fp32 double rounding), max-abs no worse than prodca x1.5;
+  * out vs the fp64 reference built from the exact prefix: rel-L2 <= 1.10 x prodca, max-abs <= 1.5 x prodca,
+    not-correctly-rounded fraction <= 1.5 x prodca + 0.002, |bias| <= 2 x prodca's + 1e-4 (rel).
+Timing: CUDA graphs of ``inner`` back-to-back calls (footprint at M=4096 nvb 8 ~0.8 GB, above L2 + MALL), an
+un-timed one-call replay before each timed replay so ranks enter aligned, slowest rank per sample, all arms of a
+batch interleaved in a fresh shuffled order per rep. Every batch carries the fused default again (AA_base), a salted
+recompiled copy of it (AA_salt) and the production arm (prodca).
+
+Modes: tune (one search round), ab (paired A/B of named configs vs prodca and the fused default, with A/A arms),
+planted (planted-fault test of the gate), compile (compile + gate only).
+"""
+
+import argparse
+import contextlib
+import glob
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TREE = os.path.dirname(os.path.dirname(HERE))
+
+WORLD = 4
+H = 7168
+NB = 9
+SEPS = 1e-6   # score eps
+OEPS = 1e-6   # out eps
+SENT_ROWS = 16
+SENT_VAL = 12345.0
+PROD = "prodca"
+
+GEOM = ("nwg", "nwaves", "wpe", "sched")
+KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank")
+SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
+CUS = 256
+
+
+def default_cfg(M):
+    """The current default: pf_mini2 fused2s's geometry (best cells of the TP8 sparse sweep) with ps_round on.
+    Without ps_round (the kernel as copied) the read scores the unrounded fp32 prefix + S and fails the
+    production-level gate: 11.8% of out not correctly rounded vs prodca's 0.02% at M=1024 nvb 8
+    (runs/1130_002932_exact_compile_smoke4); with it 0.018%."""
+    nwg, nw = (256, 2) if M <= 1024 else (128, 4)
+    return dict(nwg=nwg, nwaves=nw, ps_round=1)
+
+
+def eff_wpe(cfg):
+    """waves_per_eu hint actually compiled: the knob, raised to what a resident grid needs (every workgroup must
+    be resident for the grid barrier; W waves per SIMD = 4 W per CU). 0 = no hint (1 wave per SIMD always fits)."""
+    need = math.ceil(math.ceil(int(cfg["nwg"]) / CUS) * int(cfg["nwaves"]) / 4)
+    w = max(int(cfg.get("wpe") or 0), need)
+    return w if w > 1 else int(cfg.get("wpe") or 0)
+
+
+def src_id():
+    h = hashlib.sha1()
+    for f in SRC_FILES:
+        with open(os.path.join(HERE, f), "rb") as fh:
+            h.update(f.encode() + b"\0" + fh.read())
+    return h.hexdigest()[:16]
+
+
+def cfg_key(cfg):
+    if cfg.get("arm") == PROD:
+        return PROD
+    tag = ",".join(f"{k}={int(cfg[k])}" for k in KNOBS if k in cfg and (k in ("nwg", "nwaves") or int(cfg[k])))
+    if cfg.get("_salt"):
+        tag += f",salt={cfg['_salt']}"
+    if cfg.get("_nvb_minus"):
+        tag += f",nvbm={cfg['_nvb_minus']}"
+    return tag
+
+
+def resident_ok(cfg):
+    """Every workgroup must be resident (grid barrier): eff_wpe() raises the waves_per_eu hint as needed, up to 8
+    waves per SIMD (64 VGPRs)."""
+    waves_per_cu = math.ceil(int(cfg["nwg"]) / CUS) * int(cfg["nwaves"])
+    return int(cfg["nwg"]) <= 1024 and int(cfg["nwaves"]) <= 16 and waves_per_cu <= 32
+
+
+# ----------------------------------------------------------------- worker side
+class Worker:
+    def __init__(self, rank, run_dir, maxM):
+        import torch
+        import torch.distributed as dist
+
+        self.torch, self.dist = torch, dist
+        self.rank = rank
+        self.run_dir = run_dir
+        self.dev = torch.device(f"cuda:{rank}")
+        self.group = dist.group.WORLD
+        self.data = {}      # M -> tensors
+        self.graphs = {}    # (key, prob) -> (g1, gI, inner)
+        self.engines = {}   # key -> cfg (compiled kernels live in fz._launch)
+        self.prod_ref = {}  # rank 0: prob -> prodca metrics
+        self.isa_dir = os.environ.get("FLYDSL_DUMP_DIR", "")
+        sys.path.insert(0, HERE)
+        from fused_ar_attnres_flydsl import FusedARAttnRes
+        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+
+        self.fz = FusedARAttnRes(self.group, self.dev, rank, maxM * H, world=WORLD)
+        self.ca = CustomAllreduce(self.group, self.dev)
+        torch.cuda.synchronize(self.dev)
+
+    # -- problems ---------------------------------------------------------
+    def setup(self, Ms):
+        torch, dist = self.torch, self.dist
+        out = {}
+        for M in Ms:
+            if M in self.data:
+                continue
+            t0 = time.time()
+            dev = self.dev
+            g = torch.Generator(device=dev).manual_seed(1000 * M + 17 + self.rank)
+            gb = torch.Generator(device=dev).manual_seed(999 * M + 17)
+            P = {}
+            # per-rank partial sums: the all-reduce result is of the same size as the prefix, so its rounding and
+            # summation order show in the scores
+            P["inp"] = torch.randn(M, H, device=dev, dtype=torch.bfloat16, generator=g)
+            P["prefix_in"] = (torch.randn(M, H, device=dev, generator=gb) * 2.0).to(torch.bfloat16)
+            P["bank"] = (torch.randn(M, NB, H, device=dev, generator=gb) * 2.0).to(torch.bfloat16)
+            gw = torch.Generator(device=dev).manual_seed(7)
+            P["owb"] = (torch.randn(H, device=dev, generator=gw) * 0.1 + 1.0).to(torch.bfloat16)
+            P["owf"] = P["owb"].float()
+            P["cw"] = torch.randn(H, device=dev, dtype=torch.float32, generator=gw) * 0.05
+            for name in ("out", "pout"):
+                full = torch.empty(M + SENT_ROWS, H, device=dev, dtype=torch.bfloat16)
+                full[M:].fill_(SENT_VAL)
+                P[name + "_full"] = full
+                P[name] = full[:M]
+            P["in_hash"] = self._in_hash(P)
+            s = P["inp"].float().cpu()
+            dist.all_reduce(s, op=dist.ReduceOp.SUM, group=self.group)
+            if self.rank == 0:
+                P["exact_sum"] = s.to(dev)
+            del s
+            self.data[M] = P
+            out[M] = round(time.time() - t0, 2)
+        out["cus"] = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        assert out["cus"] == CUS, f"CU count {out['cus']} != {CUS}: the residency rule assumes {CUS}"
+        torch.cuda.synchronize(self.dev)
+        return out
+
+    def _in_hash(self, P):
+        return [self._hash(P[n]) for n in ("inp", "prefix_in", "bank", "cw", "owb")]
+
+    def _hash(self, t):
+        torch = self.torch
+        v = t.contiguous().view(-1).view(torch.int16).to(torch.int64)
+        idx = torch.arange(v.numel(), device=v.device, dtype=torch.int64)
+        return (int(v.sum()), int((v * (idx % 65521 + 1)).sum()))
+
+    # -- calls --------------------------------------------------------------
+    def _call(self, cfg, M, nvb, faults=()):
+        P = self.data[M]
+        if cfg.get("arm") == PROD:
+            from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
+            ar = self.ca.custom_all_reduce(P["inp"])
+            attn_res_hip(P["prefix_in"], P["bank"], P["cw"], P["owb"], P["out"], nvb, SEPS, OEPS,
+                         addend=ar, prefix_out=P["pout"])
+            return
+        knobs = {k: int(cfg[k]) for k in KNOBS if k not in GEOM and int(cfg.get(k, 0))}
+        inp, seps, oeps, nv, n = P["inp"], SEPS, OEPS, nvb - int(cfg.get("_nvb_minus", 0)), M
+        if "rank3_zero_input" in faults and self.rank == 3:
+            inp = self.torch.zeros_like(inp)
+        if "score_eps" in faults:
+            seps = 1e-2
+        if "out_eps" in faults:
+            oeps = 1e-2
+        if "short_rows" in faults:
+            n = M - WORLD
+        self.fz.fused(inp[:n], P["prefix_in"][:n], P["bank"][:n, :nv], P["cw"], P["owf"], P["out"][:n],
+                      P["pout"][:n], int(cfg["nwg"]), int(cfg["nwaves"]), seps, oeps, knobs,
+                      eff_wpe(cfg), int(cfg.get("sched", 0)), int(cfg.get("_salt", 0)))
+
+    def _isa_resources(self, since):
+        res = {}
+        if not self.isa_dir:
+            return res
+        for path in glob.glob(os.path.join(self.isa_dir, "**", "*final_isa.s"), recursive=True):
+            if os.path.getmtime(path) < since:
+                continue
+            text = open(path).read()
+            for key, out_key in (("vgpr_count", "vgpr"), ("agpr_count", "agpr"), ("sgpr_count", "sgpr"),
+                                 ("vgpr_spill_count", "vgpr_spill"), ("sgpr_spill_count", "sgpr_spill"),
+                                 ("private_segment_fixed_size", "scratch_bytes"),
+                                 ("group_segment_fixed_size", "lds")):
+                m = re.search(rf"\.{key}:\s+(\d+)", text)
+                if m:
+                    res[out_key] = max(res.get(out_key, 0), int(m.group(1)))
+        return res
+
+    def compile(self, key, cfg, prob):
+        torch = self.torch
+        t0 = time.time()
+        if key in self.engines:
+            return {"ok": True, "seconds": 0.0, "cached": True}
+        if cfg.get("arm") != PROD and not resident_ok(cfg):
+            return {"ok": False, "detail": "compile: not all workgroups resident (grid barrier would hang)"}
+        M, nvb = prob
+        try:
+            self._call(cfg, M, nvb)  # first call compiles (and runs)
+            torch.cuda.synchronize(self.dev)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "detail": f"compile: {type(e).__name__}: {e}"[:600]}
+        self.engines[key] = cfg
+        res = self._isa_resources(t0 - 1.0)
+        if self.rank == 0 and self.isa_dir and cfg.get("arm") != PROD:
+            keep = os.path.join(self.isa_dir, "by_key")
+            os.makedirs(keep, exist_ok=True)
+            for path in glob.glob(os.path.join(self.isa_dir, "**", "*final_isa.s"), recursive=True):
+                if os.path.getmtime(path) >= t0 - 1.0 and "by_key" not in path:
+                    name = hashlib.sha1(f"{key}|{prob}".encode()).hexdigest()[:12]
+                    with open(path) as src, open(os.path.join(keep, name + ".s"), "w") as dst:
+                        dst.write(f"; key {key} prob {prob}\n" + src.read())
+        return {"ok": True, "seconds": round(time.time() - t0, 2), "resources": res}
+
+    # -- check ------------------------------------------------------------
+    def check(self, key, cfg, probs, faults=()):
+        torch = self.torch
+        rows = []
+        for (M, nvb) in probs:
+            P = self.data[M]
+            for name in ("out", "pout"):
+                P[name].fill_(float("nan"))
+                P[name + "_full"][M:].fill_(SENT_VAL)
+            self._call(cfg, M, nvb, faults)
+            torch.cuda.synchronize(self.dev)
+            if "disp2_1elem" in faults:
+                o = P["out"].view(-1)
+                i = int(o.float().abs().argmax())
+                o[i:i + 1] = (o[i:i + 1].view(torch.int16) + 2).view(torch.bfloat16)
+            if "prefix_1step" in faults:
+                p = P["pout"].view(-1)
+                p[7:8] = (p[7:8].view(torch.int16) + 1).view(torch.bfloat16)
+            if "oob_write" in faults:
+                P["out_full"][M, 3] = 0.0
+            local = {
+                "nan": bool(torch.isnan(P["out"].float()).any() or torch.isnan(P["pout"].float()).any()),
+                "sentinel_ok": all(bool((P[n + "_full"][M:] == SENT_VAL).all()) for n in ("out", "pout")),
+                "inputs_ok": self._in_hash(P) == P["in_hash"],
+                "h_out": self._hash(P["out"]), "h_pout": self._hash(P["pout"]),
+            }
+            g = [None] * WORLD
+            self.dist.all_gather_object(g, local, group=self.group)
+            if not all(x["inputs_ok"] for x in g):
+                del self.data[M]
+                self.setup([M])
+                P = self.data[M]
+            if self.rank == 0:
+                rows.append(self._grade(key, (M, nvb), P, g))
+        return rows
+
+    def _ref(self, P, nvb):
+        torch = self.torch
+        pref = (P["prefix_in"].float() + P["exact_sum"].to(torch.bfloat16).float()).to(torch.bfloat16)
+        cand = torch.cat([P["bank"][:, :nvb], pref[:, None]], 1).double()
+        score = (cand * P["cw"].double()).sum(-1) / torch.sqrt((cand * cand).sum(-1) / H + SEPS)
+        w = torch.softmax(score, -1)
+        mix = (w[..., None] * cand).sum(1)
+        ref = mix / torch.sqrt((mix * mix).sum(-1, keepdim=True) / H + OEPS) * P["owf"].double()
+        return pref, ref
+
+    def _metrics(self, out, pout, pref, ref):
+        torch = self.torch
+        d = out.double() - ref
+        rnd = ref.to(torch.bfloat16)
+        return {
+            "out_max_abs": float(d.abs().max()),
+            "out_rel_l2": float(d.norm() / ref.norm()),
+            "out_miss_frac": float((out != rnd).double().mean()),
+            "out_bias": float((d * torch.sign(ref)).mean() / ref.abs().mean()),
+            "pout_exact_frac": float((pout == pref).double().mean()),
+            "pout_max_abs": float((pout.float() - pref.float()).abs().max()),
+        }
+
+    def _grade(self, key, prob, P, g):
+        M, nvb = prob
+        r0 = g[0]
+        row = {"M": M, "nvb": nvb, "ok": False}
+        why = []
+        if any(x["nan"] for x in g):
+            why.append("NaN left in an output")
+        if not all(x["sentinel_ok"] for x in g):
+            why.append("write past the last row")
+        if not all(x["inputs_ok"] for x in g):
+            why.append("an input was modified")
+        if not all(x["h_out"] == r0["h_out"] and x["h_pout"] == r0["h_pout"] for x in g):
+            why.append("ranks disagree")
+        if why:
+            row["why"] = "; ".join(why)
+            return row
+        pref, ref = self._ref(P, nvb)
+        m = self._metrics(P["out"], P["pout"], pref, ref)
+        row.update({k: (round(v, 6) if isinstance(v, float) else v) for k, v in m.items()})
+        if key == PROD:
+            self.prod_ref[prob] = dict(m, h_out=r0["h_out"], h_pout=r0["h_pout"])
+            row["ok"] = True
+            return row
+        b = self.prod_ref.get(prob)
+        if b is None:
+            row["why"] = "no gated prodca reference for this problem"
+            return row
+        row["pout_bitwise_eq_prod"] = r0["h_pout"] == b["h_pout"]
+        row["out_bitwise_eq_prod"] = r0["h_out"] == b["h_out"]
+        if m["pout_exact_frac"] < b["pout_exact_frac"] - 1e-7 or m["pout_max_abs"] > 1.5 * b["pout_max_abs"] + 1e-30:
+            why.append(f"prefix_out {m['pout_exact_frac']:.6f}/{m['pout_max_abs']:.4g} vs prod "
+                       f"{b['pout_exact_frac']:.6f}/{b['pout_max_abs']:.4g}")
+        if m["out_rel_l2"] > 1.10 * b["out_rel_l2"]:
+            why.append(f"out rel-L2 {m['out_rel_l2']:.4g} > 1.10 x prod {b['out_rel_l2']:.4g}")
+        if m["out_max_abs"] > 1.5 * b["out_max_abs"]:
+            why.append(f"out max-abs {m['out_max_abs']:.4g} > 1.5 x prod {b['out_max_abs']:.4g}")
+        if m["out_miss_frac"] > 1.5 * b["out_miss_frac"] + 0.002:
+            why.append(f"out miss {m['out_miss_frac']:.4g} > 1.5 x prod {b['out_miss_frac']:.4g} + 0.002")
+        if abs(m["out_bias"]) > 2 * abs(b["out_bias"]) + 1e-4:
+            why.append(f"out bias {m['out_bias']:.3g} vs prod {b['out_bias']:.3g}")
+        row["ok"] = not why
+        if why:
+            row["why"] = "; ".join(why)
+        return row
+
+    # -- measure ----------------------------------------------------------
+    def _graphs(self, key, prob, inner):
+        torch = self.torch
+        gk = (key, prob)
+        got = self.graphs.get(gk)
+        if got is not None and got[2] == inner:
+            return got
+        cfg = self.engines[key]
+        M, nvb = prob
+        self._call(cfg, M, nvb)
+        torch.cuda.synchronize(self.dev)
+        st = torch.cuda.Stream(self.dev)
+        st.wait_stream(torch.cuda.current_stream(self.dev))
+        g1, gI = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g1, stream=st):
+            self._call(cfg, M, nvb)
+        with torch.cuda.graph(gI, stream=st):
+            for _ in range(inner):
+                self._call(cfg, M, nvb)
+        torch.cuda.current_stream(self.dev).wait_stream(st)
+        torch.cuda.synchronize(self.dev)
+        self.graphs[gk] = (g1, gI, inner)
+        return self.graphs[gk]
+
+    def measure(self, arms, prob, reps, warmup, inner, orders):
+        torch, dist = self.torch, self.dist
+        prob = tuple(prob)
+        gr = [self._graphs(k, prob, inner) for k in arms]
+        for g1, gI, _ in gr:
+            for _ in range(warmup):
+                g1.replay()
+                gI.replay()
+        torch.cuda.synchronize(self.dev)
+        out = [[] for _ in arms]
+        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        for r in range(reps):
+            for i in orders[r]:
+                g1, gI, _ = gr[i]
+                dist.barrier(group=self.group)
+                g1.replay()
+                a.record()
+                gI.replay()
+                b.record()
+                b.synchronize()
+                out[i].append(a.elapsed_time(b) / inner)
+        return out
+
+    def drop_graphs(self, keep):
+        for gk in [gk for gk in self.graphs if gk[0] not in keep]:
+            del self.graphs[gk]
+        self.torch.cuda.synchronize(self.dev)
+        return True
+
+
+def _execute(w, cmd):
+    op = cmd["op"]
+    try:
+        if op == "setup":
+            return {"ok": True, "times": w.setup(cmd["Ms"])}
+        if op == "compile":
+            return w.compile(cmd["key"], cmd["cfg"], tuple(cmd["prob"]))
+        if op == "check":
+            return {"ok": True, "rows": w.check(cmd["key"], cmd["cfg"], [tuple(p) for p in cmd["probs"]],
+                                                tuple(cmd.get("faults", ())))}
+        if op == "measure":
+            return {"ok": True, "samples": w.measure(cmd["arms"], cmd["prob"], cmd["reps"], cmd["warmup"],
+                                                     cmd["inner"], cmd["orders"])}
+        if op == "drop_graphs":
+            return {"ok": w.drop_graphs(set(cmd["keep"]))}
+        if op == "stop":
+            return {"ok": True}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "detail": f"{type(e).__name__}: {e}", "tb": traceback.format_exc()[-3000:]}
+    return {"ok": False, "detail": f"unknown op {op}"}
+
+
+class Comm:
+    def __init__(self, w):
+        self.w = w
+        self.dist = w.dist
+
+    def run(self, cmd):
+        obj = [cmd]
+        self.dist.broadcast_object_list(obj, src=0, group=self.w.group)
+        mine = _execute(self.w, cmd)
+        allres = [None] * WORLD
+        self.dist.all_gather_object(allres, mine, group=self.w.group)
+        return allres
+
+
+def _follower(w):
+    while True:
+        obj = [None]
+        w.dist.broadcast_object_list(obj, src=0, group=w.group)
+        cmd = obj[0]
+        res = _execute(w, cmd)
+        allres = [None] * WORLD
+        w.dist.all_gather_object(allres, res, group=w.group)
+        if cmd["op"] == "stop":
+            return
+
+
+# ------------------------------------------------------------- controller side
+class Controller:
+    def __init__(self, comm, args, log):
+        self.comm, self.args, self.log = comm, args, log
+        self.prob = (args.M, args.nvb)
+        self.probs = [self.prob] + [(m, args.nvb) for m in args.edge if m != args.M]
+        self.base_cfg = default_cfg(args.M)
+        self.base_key = cfg_key(self.base_cfg)
+        self.salt_cfg = dict(self.base_cfg, _salt=1)
+        self.salt_key = cfg_key(self.salt_cfg)
+        self.checked = set()
+        self.failed = {}
+        self.cfgs = {PROD: {"arm": PROD}}
+        self.batch_no = 0
+        self.aa_path = os.path.join(args.out_dir, "aa_log.jsonl")
+        self.batches_path = os.path.join(args.out_dir, "batches.jsonl")
+        self.events_path = os.path.join(args.out_dir, "events.jsonl")
+
+    def event(self, **kw):
+        kw["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with open(self.events_path, "a") as f:
+            f.write(json.dumps(kw, default=repr) + "\n")
+
+    def _all_ok(self, res, what):
+        bad = [(i, r) for i, r in enumerate(res) if not r.get("ok")]
+        if bad:
+            i, r = bad[0]
+            return False, f"{what} rank {i}: {r.get('detail')}"
+        return True, ""
+
+    def setup(self):
+        Ms = sorted({p[0] for p in self.probs})
+        res = self.comm.run({"op": "setup", "Ms": Ms})
+        ok, why = self._all_ok(res, "setup")
+        if not ok:
+            raise RuntimeError(why + "\n" + str(res[0].get("tb", "")))
+        self.log(f"setup problems {self.probs}: {res[0]['times']}")
+
+    def ensure(self, key, cfg):
+        """Compile (every problem of the gate) and check; (ok, detail, resources)."""
+        self.cfgs[key] = cfg
+        if key in self.failed:
+            return False, self.failed[key], {}
+        if key in self.checked:
+            return True, "", {}
+        resources = {}
+        seconds = 0.0
+        # the tuned problem's kernel (resources from its ISA); the edge problems' kernels compile in the check
+        res = self.comm.run({"op": "compile", "key": key, "cfg": cfg, "prob": list(self.prob)})
+        ok, why = self._all_ok(res, "compile")
+        if not ok:
+            self.failed[key] = why
+            self.event(kind="compile_fail", key=key, detail=why)
+            return False, why, {}
+        for r in res:
+            for k, v in (r.get("resources") or {}).items():
+                resources[k] = max(resources.get(k, 0), v)
+        seconds += max(r.get("seconds", 0.0) for r in res)
+        res = self.comm.run({"op": "check", "key": key, "cfg": cfg, "probs": [list(p) for p in self.probs]})
+        ok, why = self._all_ok(res, "check")
+        if not ok:
+            self.event(kind="check_error", key=key, detail=why, tb=res[0].get("tb"))
+            self.failed[key] = why
+            return False, why, resources
+        rows = res[0]["rows"]
+        self.event(kind="check", key=key, rows=rows, resources=resources, compile_s=seconds)
+        bad = [r for r in rows if not r["ok"]]
+        if bad:
+            why = f"M={bad[0]['M']} nvb={bad[0]['nvb']}: {bad[0].get('why')}"
+            self.failed[key] = why
+            return False, why, resources
+        self.checked.add(key)
+        return True, "", dict(resources, compile_s=seconds)
+
+    def measure_arms(self, arms, reps, warmup, inner):
+        for k in dict.fromkeys(arms):
+            ok, why, _ = self.ensure(k, self.cfgs[k])
+            if not ok:
+                raise RuntimeError(f"arm {k} not measurable: {why}")
+        self.batch_no += 1
+        rng = random.Random(self.args.seed * 1000003 + self.batch_no)
+        orders = []
+        for _ in range(reps):
+            o = list(range(len(arms)))
+            rng.shuffle(o)
+            orders.append(o)
+        res = self.comm.run({"op": "measure", "arms": list(arms), "prob": list(self.prob), "reps": reps,
+                             "warmup": warmup, "inner": inner, "orders": orders})
+        ok, why = self._all_ok(res, "measure")
+        if not ok:
+            raise RuntimeError(why + "\n" + str(res[0].get("tb", "")))
+        per_rank = [r["samples"] for r in res]
+        samples = [[max(per_rank[rk][i][j] for rk in range(WORLD)) for j in range(reps)] for i in range(len(arms))]
+        keep = {self.base_key, self.salt_key, PROD}
+        if len(self.comm.w.graphs) > 64:
+            self.comm.run({"op": "drop_graphs", "keep": sorted(keep)})
+        return samples
+
+    def backend(self):
+        from aiter.utility.tuning_search import CallableBackend, CompileOutcome
+
+        def compile_(config, key):
+            cfg = dict(self.base_cfg, **{k: config[k] for k in KNOBS if k in config})
+            k = cfg_key(cfg)
+            ok, why, res = self.ensure(k, cfg)
+            if not ok and why.startswith("compile"):
+                return CompileOutcome(False, detail=why, resources=res)
+            return CompileOutcome(True, artifact={"key": k, "ok": ok, "why": why}, resources=res,
+                                  seconds=float(res.get("compile_s", 0.0) if res else 0.0))
+
+        def check(config, key, artifact):
+            if not artifact["ok"]:
+                return False, artifact["why"]
+            return True, ""
+
+        def measure_batch(items, fidelity):
+            keys = [a["key"] for (_c, _k, a) in items]
+            arms = keys + [self.base_key, self.salt_key, PROD]
+            labels = list(range(len(keys))) + ["AA_base", "AA_salt", PROD]
+            s = self.measure_arms(arms, int(fidelity.reps), int(fidelity.warmup), self.args.inner)
+            med = [sorted(x)[len(x) // 2] for x in s]
+            rec = {"batch": self.batch_no, "n": len(keys), "reps": int(fidelity.reps),
+                   "arms": [{"label": l, "key": a, "median_us": round(m * 1000, 2)} for l, a, m in zip(labels, arms, med)]}
+            with open(self.batches_path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            aa = {"batch": self.batch_no, "AA_salt_over_AA_base": med[-2] / med[-3], "prod_over_AA_base": med[-1] / med[-3]}
+            with open(self.aa_path, "a") as f:
+                f.write(json.dumps(aa) + "\n")
+            self.log(f"batch {self.batch_no}: " + ", ".join(f"{a}={m*1000:.1f}us" for a, m in zip(labels, med)))
+            return s[: len(keys)]
+
+        def measure(config, key, artifact, fidelity):
+            return measure_batch([(config, key, artifact)], fidelity)[0]
+
+        env = {"toolchain": {"src_id": src_id(), "prob": self.prob, "edges": self.probs[1:], "inner": self.args.inner}}
+        return CallableBackend(compile_, check, measure, measure_batch=measure_batch, environment=env)
+
+
+def build_space(name, M):
+    from aiter.utility.tuning_search import Param, SearchSpace
+
+    if name == "g1":
+        # round 1: the existing geometry levers only (workgroups, waves, prefetch depth, waves-per-EU floor)
+        params = (
+            Param.ordinal("nwg", (64, 128, 192, 256, 384, 512, 768, 1024)),
+            Param.ordinal("nwaves", (1, 2, 4, 7, 8, 14, 16)),
+            Param.ordinal("pf", (0, 1, 2, 3, 4)),
+            Param.ordinal("wpe", (0, 1, 2, 4)),
+        )
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=resident_ok)
+    if name == "k1":
+        # round 2: geometry x the new knobs
+        params = (
+            Param.ordinal("nwg", (128, 256, 512, 1024)),
+            Param.ordinal("nwaves", (2, 4, 7, 8, 14)),
+            Param.ordinal("wpe", (0, 1, 2, 4)),
+            Param.boolean("rs_direct"),
+            Param.ordinal("rs_unroll", (0, 2, 4)),
+            Param.boolean("ps_round"),
+            Param.boolean("two_pass"),
+            Param.boolean("pre_bank"),
+            Param.categorical("sched", (0, 2, 5)),
+        )
+
+        def ok(c):
+            if int(c["rs_unroll"]) and not c["rs_direct"]:
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok)
+    raise ValueError(name)
+
+
+def stats_pairs(a, b):
+    from aiter.utility.tuning_search.stats import paired_t_greater
+
+    r = [x / y for x, y in zip(a, b)]
+    n = len(r)
+    m = sum(r) / n
+    sd = math.sqrt(sum((x - m) ** 2 for x in r) / max(1, n - 1))
+    tcrit = 2.0 if n >= 30 else 2.1
+    logs = [math.log(x) for x in r]
+    p_gt = paired_t_greater(logs, 0.0)
+    p_lt = paired_t_greater([-x for x in logs], 0.0)
+    rs = sorted(r)
+    return {"mean_ratio": m, "ci95": [m - tcrit * sd / math.sqrt(n), m + tcrit * sd / math.sqrt(n)],
+            "median_ratio": rs[n // 2], "p5": rs[int(0.05 * n)], "p95": rs[min(n - 1, int(0.95 * n))],
+            "p_two_sided": min(1.0, 2 * min(p_gt, p_lt)), "n": n}
+
+
+def parse_val(v):
+    return {"True": 1, "False": 0}.get(v, int(v) if v.lstrip("-").isdigit() else v)
+
+
+def parse_cfg(s, M):
+    if s == PROD:
+        return {"arm": PROD}
+    cfg = dict(default_cfg(M))
+    for kv in s.split(","):
+        if kv:
+            k, v = kv.split("=")
+            cfg[k] = parse_val(v)
+    return cfg
+
+
+def controller_main(comm, args):
+    os.makedirs(args.out_dir, exist_ok=True)
+    logf = open(os.path.join(args.out_dir, "controller.log"), "a")
+
+    def log(msg):
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        print(line, flush=True)
+        logf.write(line + "\n")
+        logf.flush()
+
+    log(f"args {vars(args)} src_id {src_id()}")
+    ctl = Controller(comm, args, log)
+    ctl.setup()
+    ok, why, res = ctl.ensure(PROD, {"arm": PROD})
+    log(f"prodca: ok={ok} {why}")
+    for e in open(ctl.events_path):
+        pass
+    log(f"prodca gate rows: {json.loads(e).get('rows')}")
+    if not ok:
+        raise RuntimeError("prodca fails: " + why)
+    for name, k, c in (("default", ctl.base_key, ctl.base_cfg), ("salted default", ctl.salt_key, ctl.salt_cfg)):
+        ok, why, res = ctl.ensure(k, c)
+        log(f"{name} {k}: ok={ok} {why} resources={res}")
+        for e in open(ctl.events_path):
+            pass
+        log(f"   rows: {json.loads(e).get('rows')}")
+        if not ok and args.mode not in ("planted", "compile"):
+            raise RuntimeError(f"{name} fails its gate: {why}")
+    if args.mode == "planted":
+        planted(ctl, log)
+    elif args.mode == "ab":
+        ab(ctl, args, log)
+    elif args.mode == "tune":
+        tune_round(ctl, args, log)
+    elif args.mode == "compile":
+        for s in args.configs:
+            cfg = parse_cfg(s, args.M)
+            k = cfg_key(cfg)
+            ok, why, res = ctl.ensure(k, cfg)
+            log(f"compile+gate {k}: ok={ok} {why} {res}")
+            for e in open(ctl.events_path):
+                pass
+            log(f"   rows: {json.loads(e).get('rows')}")
+
+
+def planted(ctl, log):
+    out = {}
+    base = ctl.base_cfg
+    for fault in ("score_eps", "out_eps", "short_rows", "rank3_zero_input", "disp2_1elem", "prefix_1step", "oob_write"):
+        res = ctl.comm.run({"op": "check", "key": ctl.base_key, "cfg": base, "probs": [list(p) for p in ctl.probs],
+                            "faults": [fault]})
+        rows = res[0].get("rows") or []
+        caught = (not res[0].get("ok")) or any(not r["ok"] for r in rows)
+        out[fault] = {"caught": caught, "rows": rows, "err": res[0].get("detail")}
+        log(f"planted {fault}: caught={caught} " + "; ".join(f"M={r['M']} {r.get('why', 'ok')}" for r in rows))
+    cfgx = dict(base, _nvb_minus=1)
+    kx = cfg_key(cfgx)
+    ok, why, _ = ctl.ensure(kx, cfgx)
+    out["kernel_nvb_minus_1"] = {"caught": not ok, "why": why}
+    log(f"planted kernel_nvb_minus_1: caught={not ok} {why}")
+    res = ctl.comm.run({"op": "check", "key": ctl.base_key, "cfg": base, "probs": [list(p) for p in ctl.probs]})
+    clean = all(r["ok"] for r in res[0]["rows"])
+    out["clean_default_passes"] = clean
+    log(f"clean default re-check passes: {clean}")
+    json.dump(out, open(os.path.join(ctl.args.out_dir, "planted.json"), "w"), indent=1, default=repr)
+
+
+def ab(ctl, args, log):
+    """Arms: prodca, fused default, each named config; A/A: prodca again, default again, salted default, each
+    candidate again. ``rounds`` batches of ``reps`` interleaved reps."""
+    named = [(PROD, {"arm": PROD}), ("default", ctl.base_cfg)]
+    for i, s in enumerate(args.configs):
+        named.append((f"cand{i}", parse_cfg(s, args.M)))
+    if args.from_tune:
+        tr = json.load(open(os.path.join(args.from_tune, "tune_result.json")))
+        best = {}
+        for o in tr["observations"]:
+            if o["status"] == "ok":
+                c = dict(ctl.base_cfg, **{k: o["config"][k] for k in KNOBS if k in o["config"]})
+                k = cfg_key(c)
+                if k not in best or o["value_ms"] < best[k][0]:
+                    best[k] = (o["value_ms"], c)
+        seen = {cfg_key(c) for _n, c in named}
+        top = [c for k, (_v, c) in sorted(best.items(), key=lambda kv: kv[1][0]) if k not in seen]
+        for i, c in enumerate(top[: args.top]):
+            named.append((f"top{i + 1}", c))
+    keys = []
+    for name, cfg in named:
+        k = cfg_key(cfg)
+        ok, why, res = ctl.ensure(k, cfg)
+        log(f"{name} {k}: ok={ok} {why} {res}")
+        if ok:
+            keys.append((name, k))
+    arms = [k for _n, k in keys] + [PROD, ctl.base_key, ctl.salt_key] + [k for _n, k in keys[2:]]
+    labels = [n for n, _k in keys] + ["AA_prod", "AA_default", "AA_salt"] + [n + "_AA" for n, _k in keys[2:]]
+    allsamp = [[] for _ in arms]
+    for r in range(args.rounds):
+        s = ctl.measure_arms(arms, args.reps, 3, args.inner)
+        for i in range(len(arms)):
+            allsamp[i].extend(s[i])
+        log(f"ab round {r}: " + ", ".join(f"{l}={sorted(x)[len(x)//2]*1000:.1f}" for l, x in zip(labels, s)))
+    res = {"labels": labels, "arms": arms, "samples_ms": allsamp, "prob": list(ctl.prob), "vs_prod": {},
+           "vs_default": {}}
+    pi, di = labels.index(PROD), labels.index("default")
+    for i, l in enumerate(labels):
+        med = sorted(allsamp[i])[len(allsamp[i]) // 2]
+        sp = stats_pairs(allsamp[i], allsamp[pi]) if i != pi else None
+        sd = stats_pairs(allsamp[i], allsamp[di]) if i != di else None
+        res["vs_prod"][l] = {"median_us": med * 1000, "ratio": sp}
+        res["vs_default"][l] = {"median_us": med * 1000, "ratio": sd}
+        log(f"{l:14s} {arms[i]:60s} median {med*1000:8.2f} us  "
+            + (f"vs prod median {sp['median_ratio']:.4f} (p5 {sp['p5']:.4f} p95 {sp['p95']:.4f}) mean {sp['mean_ratio']:.4f} p={sp['p_two_sided']:.2g}  " if sp else "(prod)  ")
+            + (f"vs default {sd['median_ratio']:.4f}" if sd else "(default)"))
+    json.dump(res, open(os.path.join(args.out_dir, "ab.json"), "w"), indent=1)
+
+
+def tune_round(ctl, args, log):
+    from aiter.utility.tuning_search import Budget, Fidelity, tune
+
+    space = build_space(args.space, args.M)
+    names = [p.name for p in space.params]
+    base_vals = {n: ctl.base_cfg.get(n, 0) for n in names}
+    for n in names:  # booleans
+        if isinstance(space.params[names.index(n)].values[0], bool):
+            base_vals[n] = bool(base_vals[n])
+    base_g = space.encode(base_vals)
+    start_vals = dict(base_vals)
+    for kv in args.start:
+        k, v = kv.split("=")
+        p = space.params[names.index(k)]
+        start_vals[k] = bool(int(v)) if isinstance(p.values[0], bool) else parse_val(v)
+    start_g = space.encode(start_vals)
+    backend = ctl.backend()
+    ladder = (Fidelity(name="full", reps=args.reps, warmup=2),)
+    t0 = time.time()
+    res = tune(
+        space, backend, strategy=args.strategy, budget=Budget(evaluations=args.budget, seconds=args.seconds),
+        seed=args.seed, ladder=ladder, batch=args.batch,
+        trace=os.path.join(args.out_dir, "trace.jsonl"),
+        checkpoint=os.path.join(args.out_dir, "checkpoint.json"), resume=args.resume,
+        confirm=args.confirm, confirm_rounds=args.confirm_rounds,
+        cache_path=os.path.join(args.out_dir, "eval_cache.json"),
+        reject_spill=False,  # AGPR-backed spills are common at low wave counts; scratch shows up in the timing
+        strategy_options={"start": start_g} if args.strategy == "hill" else None,
+        baseline=base_g,
+        environment={"src_id": src_id(), "prob": list(ctl.prob)},
+    )
+    log(f"tune done in {time.time()-t0:.0f}s stopped={res.stopped} best={res.best_key} value={res.best_value} "
+        f"confirmed={res.confirmed}")
+    summary = {
+        "best_key": res.best_key, "best_config": res.best_config, "best_value_ms": res.best_value,
+        "stopped": res.stopped, "seconds": res.seconds, "confirmed": res.confirmed,
+        "evaluations": res.meter.evaluations,
+        "observations": [
+            {"key": o.key, "status": o.status, "value_ms": o.value, "config": space.decode(o.trial.genome),
+             "detail": o.detail, "resources": o.resources, "cached": o.cached}
+            for o in res.observations
+        ],
+    }
+    json.dump(summary, open(os.path.join(args.out_dir, "tune_result.json"), "w"), indent=1, default=repr)
+
+
+def rank_main(rank, args, init_method):
+    os.environ.setdefault("FLYDSL_DEBUG_DUMP_ASM", "1")
+    os.environ["FLYDSL_DUMP_DIR"] = os.path.join(args.out_dir, "isa", f"rank{rank}")
+    os.environ.setdefault("FLYDSL_RUNTIME_CACHE_DIR", os.path.join(args.out_dir, "flycache"))
+    sys.path.insert(0, TREE)
+    sys.path.insert(0, HERE)
+    sys.path.insert(0, "/home/mvedenev/sglang/python")
+    import torch
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("gloo", init_method=init_method, world_size=WORLD, rank=rank)
+    maxM = max([args.M] + list(args.edge))
+    w = Worker(rank, args.out_dir, maxM)
+    try:
+        if rank == 0:
+            comm = Comm(w)
+            try:
+                controller_main(comm, args)
+            finally:
+                comm.run({"op": "stop"})  # the followers leave their loop also when the controller raised
+        else:
+            _follower(w)
+    finally:
+        with contextlib.suppress(Exception):
+            w.fz.close()
+        with contextlib.suppress(Exception):
+            dist.destroy_process_group()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile"), default="tune")
+    ap.add_argument("-M", "--M", type=int, default=4096)
+    ap.add_argument("--nvb", type=int, default=8)
+    ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1004, 12])
+    ap.add_argument("--strategy", default="hill", choices=("hill", "exhaustive", "de", "portfolio", "gp", "random"))
+    ap.add_argument("--space", default="g1")
+    ap.add_argument("--start", nargs="*", default=[])
+    ap.add_argument("--budget", type=int, default=128)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--seconds", type=float, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--inner", type=int, default=10)
+    ap.add_argument("--confirm", type=int, default=3)
+    ap.add_argument("--confirm-rounds", type=int, default=6)
+    ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--configs", nargs="*", default=[])
+    ap.add_argument("--from-tune", default="")
+    ap.add_argument("--top", type=int, default=3)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--out-dir", required=True)
+    args = ap.parse_args()
+    args.out_dir = os.path.abspath(args.out_dir)
+    os.makedirs(args.out_dir, exist_ok=True)
+    assert os.environ.get("HIP_VISIBLE_DEVICES") == "4,5,6,7", "run on GPUs 4-7 only (HIP_VISIBLE_DEVICES=4,5,6,7)"
+    import multiprocessing as mp
+
+    sys.path.insert(0, TREE)
+    from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+
+    init = get_distributed_init_method(get_ip(), get_open_port())
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=rank_main, args=(r, args, init)) for r in range(WORLD)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    codes = [p.exitcode for p in procs]
+    print("exit codes", codes, flush=True)
+    sys.exit(0 if all(c == 0 for c in codes) else 1)
+
+
+if __name__ == "__main__":
+    main()

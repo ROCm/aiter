@@ -41,8 +41,9 @@ def _st16(base_i64, pack, vec):
     fx.generic_store(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), vec)
 
 
-def build(npacks, nwg, nwaves, rank):
+def build(npacks, nwg, nwaves, rank, world=WORLD):
     NPACKS = int(npacks); NWG = int(nwg); NWAVES = int(nwaves); RANK = int(rank)
+    WORLD = int(world)  # TP size; the flag layout keeps the TP8 slots (bid * WORLD + rank < NB * 8)
     THREADS = NWAVES * WAVE
     TNUM = THREADS // WORLD
     PART = NPACKS // WORLD
@@ -56,7 +57,8 @@ def build(npacks, nwg, nwaves, rank):
     class Shared:
         stage: fx.Array[fx.Int32, THREADS * 4, 16]
 
-    @flyc.kernel(name=f"ar2s_fly_n{NPACKS}_g{NWG}_w{NWAVES}_r{RANK}", known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(name=f"ar2s_fly_n{NPACKS}_g{NWG}_w{NWAVES}_r{RANK}" + (f"_W{WORLD}" if WORLD != 8 else ""),
+                 known_block_size=[THREADS, 1, 1])
     def ar2s_kernel(in_tab: fx.Tensor, tmp_tab: fx.Tensor, flag_tab: fx.Tensor, out_ptr: fx.Tensor):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -146,13 +148,14 @@ def build(npacks, nwg, nwaves, rank):
 class FlyAR2Stage:
     """IPC buffers (registered input, tmp, flags) on a symmetric heap and the launch, one per (group, max size)."""
 
-    def __init__(self, group, device, rank, max_numel):
+    def __init__(self, group, device, rank, max_numel, world=WORLD):
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
-        self.rank = int(rank); self.device = device; self.max_numel = int(max_numel)
-        self.heap_data = IpcSymmetricHeap(rank=rank, world_size=WORLD, device=device, group=group, memory="finegrained")
-        self.heap_flag = IpcSymmetricHeap(rank=rank, world_size=WORLD, device=device, group=group, memory="uncached")
+        self.rank = int(rank); self.device = device; self.max_numel = int(max_numel); self.world = int(world)
+        assert 2 <= self.world <= WORLD, "the flag layout has TP8 slots"
+        self.heap_data = IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory="finegrained")
+        self.heap_flag = IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory="uncached")
         self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
-        self.tmp = self.heap_data.create_tensor((self.max_numel // WORLD + 64,), torch.bfloat16)
+        self.tmp = self.heap_data.create_tensor((self.max_numel // self.world + 64,), torch.bfloat16)
         self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
         self.flags.zero_(); torch.cuda.synchronize(device)
         self.heap_data.publish(); self.heap_flag.publish()
@@ -163,13 +166,13 @@ class FlyAR2Stage:
 
     def all_reduce(self, inp, out, nwg, nwaves):
         n = inp.numel()
-        assert n <= self.max_numel and n % (WORLD * 8) == 0 and inp.dtype == torch.bfloat16
+        assert n <= self.max_numel and n % (self.world * 8) == 0 and inp.dtype == torch.bfloat16
         self.inbuf[:n].copy_(inp.view(-1))  # copy-in, as main's eager path
         key = (n, int(nwg), int(nwaves))
         args = (self.in_tab, self.tmp_tab, self.flag_tab, out, current_stream_arg(inp.device))
         if (cf := self._launch.get(key)) is None:
             # compile once per geometry: a plain call of a @flyc.jit function re-traces it (ms of host time)
-            cf = flyc.compile(build(n // 8, nwg, nwaves, self.rank), *args)
+            cf = flyc.compile(build(n // 8, nwg, nwaves, self.rank, self.world), *args)
             self._launch[key] = cf
         else:
             cf(*args)
