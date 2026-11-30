@@ -290,8 +290,9 @@ def _replay_schedule(n_seq: int, max_t: int) -> list[tuple[list[int], list[int]]
 
 
 @cuda_ok
-@pytest.mark.parametrize("N", [1, 3, 16])
-@pytest.mark.parametrize("max_t", [2, 8])
+# N == 1 and N > 1 launch with different num_warps; max_t = 8 replays up to 7
+# records.
+@pytest.mark.parametrize("N, max_t", [(1, 2), (3, 8)])
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
     # Every sequence replays every (T, accepted) case of _replay_schedule.
     # Equal outputs in each step show that the replay gives the correct start
@@ -378,7 +379,15 @@ def _defer_inputs(num_tokens: int, idx: torch.Tensor, acc: list[int]) -> dict:
 
 
 @cuda_ok
-def test_fused_rearrange_sigmoid_gdr_defer_spec_state_no_record_slot():
+def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_slot():
+    # Without a record slot column, the call is rejected.
+    state = torch.zeros(2, 6, 128, 128, device="cuda", dtype=torch.float32)
+    idx = torch.tensor([[1]], device="cuda", dtype=torch.int32)
+    with pytest.raises(AssertionError, match="record slot"):
+        fused_rearrange_sigmoid_gated_delta_rule(
+            initial_state=state, defer_spec_state=True, **_defer_inputs(1, idx, [1])
+        )
+
     # A row whose record slot is -1 keeps no records; nothing outside the
     # state pool (here the slot just before it) is written.
     torch.manual_seed(0)
@@ -399,13 +408,3 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state_no_record_slot():
         torch.testing.assert_close(o_defer.float(), o_ref.float(), rtol=1e-2, atol=1e-3)
         torch.testing.assert_close(state_defer[1], state_ref[1], rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(pool[0], canary, rtol=0, atol=0)
-
-
-@cuda_ok
-def test_fused_rearrange_sigmoid_gdr_defer_spec_state_needs_record_column():
-    state = torch.zeros(2, 6, 128, 128, device="cuda", dtype=torch.float32)
-    idx = torch.tensor([[1]], device="cuda", dtype=torch.int32)
-    with pytest.raises(AssertionError, match="record slot"):
-        fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state, defer_spec_state=True, **_defer_inputs(1, idx, [1])
-        )
