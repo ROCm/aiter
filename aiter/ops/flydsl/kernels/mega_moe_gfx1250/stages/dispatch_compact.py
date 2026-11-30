@@ -74,6 +74,42 @@ def _env_int(name: str) -> int | None:
     return int(v)
 
 
+def _compact_row(config: "MegaMoEConfig", recv_bound: int | None = None):
+    """The grouped-GEMM CSV row fused_moe uses for this recv bound (EP scatter
+    fused, topk -1), or None."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _find_grouped_config_for
+
+    if config.dispatch_wire not in ("fp4", "fp8"):
+        return None
+    return _find_grouped_config_for(
+        config.max_recv if recv_bound is None else int(recv_bound),
+        model_dim=config.hidden_dim,
+        inter_dim=config.geometry.inter_dim,
+        experts=config.experts_per_rank,
+        topk=-1,
+        activation=config.recipe.compute.activation,
+        dtype=dtypes.bf16,
+        q_dtype_a=dtypes.fp4x2 if config.dispatch_wire == "fp4" else dtypes.fp8,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=config.recipe.compute.quant_type,
+        ep_fused=True,
+    )
+
+
+def _compact_g1_tdm(config: "MegaMoEConfig", recv_bound: int) -> tuple[int, int]:
+    """(tdm_b_th, tdm_as_in_prologue) of GEMM1 that fused_moe passes the
+    stage-1 kernel for this recv bound (the CSV row's; 0, 0 on a miss)."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _as_int
+
+    row = _compact_row(config, recv_bound)
+    if row is None:
+        return 0, 0
+    return (
+        _as_int(row.get("tdm_b_th"), 0),
+        int(bool(_as_int(row.get("tdm_as_in_prologue"), 0))),
+    )
+
+
 def _compact_gemm_tiles(
     config: "MegaMoEConfig", recv_bound: int | None = None
 ) -> tuple[int, int, int]:
@@ -87,26 +123,9 @@ def _compact_gemm_tiles(
     verdict and its launcher key are computed from this, so it has to name the
     tiles GEMM1 later receives; the GEMM1 hook rejects a launch where it does not.
     """
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        _as_int,
-        _find_grouped_config_for,
-    )
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _as_int
 
-    row = None
-    if config.dispatch_wire in ("fp4", "fp8"):
-        row = _find_grouped_config_for(
-            config.max_recv if recv_bound is None else int(recv_bound),
-            model_dim=config.hidden_dim,
-            inter_dim=config.geometry.inter_dim,
-            experts=config.experts_per_rank,
-            topk=-1,
-            activation=config.recipe.compute.activation,
-            dtype=dtypes.bf16,
-            q_dtype_a=dtypes.fp4x2 if config.dispatch_wire == "fp4" else dtypes.fp8,
-            q_dtype_w=dtypes.fp4x2,
-            quant_type=config.recipe.compute.quant_type,
-            ep_fused=True,
-        )
+    row = _compact_row(config, recv_bound)
     tile_m, m_warp = 64, 1
     tile_m2 = m_warp2 = None
     if row is not None:
@@ -734,7 +753,13 @@ class _CompactDispatch(_Dispatch):
             st = self._step_for(b)
             steps.setdefault(int(st.align_m), st)
             if not self.fusion.step_reasons(st):
-                self.fusion.launch_keys.add((int(st.align_m), int(st.quant_wmma_rep)))
+                self.fusion.launch_keys.add(
+                    (
+                        int(st.align_m),
+                        int(st.quant_wmma_rep),
+                        *_compact_g1_tdm(config, st.recv_bound),
+                    )
+                )
         max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}
         for tok in range(1, max_tok + 1):
