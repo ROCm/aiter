@@ -53,6 +53,8 @@ same group32 E4M3fn codes and power-of-two E8M0 scales as HIP.
 
 ## Code objects
 
+All 36 code objects are built with Option 2 enabled by default.
+
 Each instruction entry is aligned to 16 KiB. The entry address is
 `kernel_object + kernel_code_entry_byte_offset`; descriptor alignment alone does
 not establish instruction entry alignment. The launch instruction prefetch,

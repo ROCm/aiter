@@ -17,7 +17,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "9460f6927d4a9a6c456d3d8b5ff99867035900529b7ca15b89cddfc777d8519f"
+      "sha256": "40b6e39e455db8e8e0e695eff4f01f25c492b46aaf6480bfbbab68eb1516b485"
     },
     "mhc_ns16_bf16_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns16_bf16_hp0_ip1_cs2",
@@ -29,7 +29,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "a17974f4875f39dc5595211090f587a1a947e3c374d57e70beaaba02fd55674f"
+      "sha256": "d448d5cc7fbf2bc4c1f53b636f3e46dc5fc8a2b7d8d2832da2463d0556252cc9"
     },
     "mhc_ns16_bf16_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns16_bf16_hp1_ip0_cs2",
@@ -41,7 +41,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "f2f007e3eb98bd600484cddc57523751631807099384a06c4f7a78478adda41d"
+      "sha256": "126736f16072fdef0b9365e568494e2e860788ce6fcd36464559fed02959f5eb"
     },
     "mhc_ns16_bf16_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns16_bf16_hp1_ip1_cs2",
@@ -53,7 +53,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "926d184ea89b6ffda3fd8cf360d459fff66ff3881025325c2a07011d4a8d36aa"
+      "sha256": "a1ac14575f7bc335774c56b7d88887841019fa9616832439aca47d16b7279cd7"
     },
     "mhc_ns16_mxfp8_hp0_ip0_cs2.co": {
       "symbol": "mhc_ns16_mxfp8_hp0_ip0_cs2",
@@ -65,7 +65,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "8063e7892ce8a5ca6dfe4dad2c982d62137d58f702feaacaa7653d0089fe7771"
+      "sha256": "422a412773849ca1ae55099068697d9b1bd74cdaa6d984a128b0d3c486aed441"
     },
     "mhc_ns16_mxfp8_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns16_mxfp8_hp0_ip1_cs2",
@@ -77,7 +77,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "95f1faeaad9adda27164532ffa13a01395e482e1baf3a3fb97ecb0660b63a221"
+      "sha256": "70dfd2975f76a762876222c60f1a7d89aea89eaf15f14f4f3480756239586edb"
     },
     "mhc_ns16_mxfp8_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns16_mxfp8_hp1_ip0_cs2",
@@ -89,7 +89,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "5c720fb79377d242fbf3b083c1dfdcf5adde9c32de65f6f9dfe8ebae9dd7c382"
+      "sha256": "28a0774625aab9b939a3a8680f4ff10e6b33e22099de57adeba7e4fab10a0299"
     },
     "mhc_ns16_mxfp8_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns16_mxfp8_hp1_ip1_cs2",
@@ -101,7 +101,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "a994809f9a6b3a467e7321e20f5534fad040d9303ff24827167983a40d42a113"
+      "sha256": "d28ff045b5865eeee2912624ee311d04f2ba6313d3d802801962cbb36e2a919b"
     },
     "mhc_ns16_mxfp8m32k4_hp0_ip0_cs2.co": {
       "symbol": "mhc_ns16_mxfp8m32k4_hp0_ip0_cs2",
@@ -113,7 +113,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "8cc33eefd0d065230043c04fe0fb0e3ff0b978188f14838c1a42c07661b341f5"
+      "sha256": "418ffeb4cd8ae3c09a6298c3465a1ea952bfba22f1be5de55fb8fe5373fe672e"
     },
     "mhc_ns16_mxfp8m32k4_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns16_mxfp8m32k4_hp0_ip1_cs2",
@@ -125,7 +125,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "b210903e7d1cd6700db0dbc03e3f51c93c60821ee82a75df81d40268f37a68e4"
+      "sha256": "9aff9137468587867d1a6bf7082a792ed624048d0f91359fcba6cee2244710ed"
     },
     "mhc_ns16_mxfp8m32k4_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns16_mxfp8m32k4_hp1_ip0_cs2",
@@ -137,7 +137,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "4543b83ece8d8a7380899fc40685b9c8eaf610f5d5944a2833588e4fdd84c41a"
+      "sha256": "d4e6e32e380ae645262a2eebd5945ce08e29d7a2d272b12582e9935bce89847e"
     },
     "mhc_ns16_mxfp8m32k4_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns16_mxfp8m32k4_hp1_ip1_cs2",
@@ -149,7 +149,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "9d192b2bff437a033cd3cd8c97bc139c6432cb0f4474709dff4870c43b3e82d8"
+      "sha256": "dc58911bf2ade45a3db51b9e4fcea128cc75be326d9e3683aef0467cfab0bf87"
     },
     "mhc_ns32_bf16_hp0_ip0_cs2.co": {
       "symbol": "mhc_ns32_bf16_hp0_ip0_cs2",
@@ -161,7 +161,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "1a48027341b2491a53e4bde1ebe19bc00d8b04ea583d9d73350570cc61d51048"
+      "sha256": "94c54ef442c1c1cd67d5cb6de04ed156549fad64b8cb5555be5c4eb8f37f435b"
     },
     "mhc_ns32_bf16_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns32_bf16_hp0_ip1_cs2",
@@ -173,7 +173,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "9239c4f6961337032fdb8b6710aaab8c6ea1e5487998a77cb391d66f622ff9bb"
+      "sha256": "dc72b61625e89194d002a596df3bd9114bc4a8bcab1ca59393845a2b5c8a193c"
     },
     "mhc_ns32_bf16_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns32_bf16_hp1_ip0_cs2",
@@ -185,7 +185,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "671f92394c3a25c509d1e91e9db6cb292250b46deb125680afb41643f947f8cb"
+      "sha256": "7692f8f977d957f4365804b1c093212087938306f990a828acefc521a1716252"
     },
     "mhc_ns32_bf16_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns32_bf16_hp1_ip1_cs2",
@@ -197,7 +197,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "02f0c0e53fc9aad81c57077b84d6563471b7123f11ea7b7842c52e3aacc7b31c"
+      "sha256": "c7e60776a6d5e53291bd8bdae9c5a7519f549ddd99485529336fe06a23997946"
     },
     "mhc_ns32_mxfp8_hp0_ip0_cs2.co": {
       "symbol": "mhc_ns32_mxfp8_hp0_ip0_cs2",
@@ -209,7 +209,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "430137f07621bfce9d7d6ba692812f80333132838cd97969e58cd21b7c0d95cd"
+      "sha256": "6b985fb94b3811488ef69634713e3789906ffb99956627a09faec2b67cae8ead"
     },
     "mhc_ns32_mxfp8_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns32_mxfp8_hp0_ip1_cs2",
@@ -221,7 +221,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "cfabe83b22387dadec80e46f798f9e33cd8bb97d45ea0dd52c71b02a39d4fe99"
+      "sha256": "60cce202af554e6a8cacc973f014ecc6fd24b1a1d5ba9a2022f931f8fe5749ac"
     },
     "mhc_ns32_mxfp8_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns32_mxfp8_hp1_ip0_cs2",
@@ -233,7 +233,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "52adb00a17cec9c96ed22ee0b653d5399bda9b17007a8629f5c1c9b20128a786"
+      "sha256": "d169ab73472bcc4a33b25f977697f58cb50ad704df19e3a52d92305ff4c2d8e9"
     },
     "mhc_ns32_mxfp8_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns32_mxfp8_hp1_ip1_cs2",
@@ -245,7 +245,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "4cb0cf193a2818532dbd2f9b0a62366469904911f0d0db7e0a06535b801fe9fa"
+      "sha256": "6827e9b1d79219e262d0aedd738059b6ae698acfc7ce89b75eb0aa4975d1e16e"
     },
     "mhc_ns32_mxfp8m32k4_hp0_ip0_cs2.co": {
       "symbol": "mhc_ns32_mxfp8m32k4_hp0_ip0_cs2",
@@ -257,7 +257,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "92fd53b4ce2e199dee4ec40c22ea090791d8cdafabaa3f260f8a7876b3b6c489"
+      "sha256": "dde8d94dc5493a61fc39e6c895dfb215aca46d63c805afbb60786cfac18a51cc"
     },
     "mhc_ns32_mxfp8m32k4_hp0_ip1_cs2.co": {
       "symbol": "mhc_ns32_mxfp8m32k4_hp0_ip1_cs2",
@@ -269,7 +269,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "15fb85b8f34cfb63a3e030b013702bd1e101dfcaeed1d81d8535506f6eca248a"
+      "sha256": "9d88e270b27b023b7cd7d555ade51e8290f9ff4b81baf40675062c799cdac46b"
     },
     "mhc_ns32_mxfp8m32k4_hp1_ip0_cs2.co": {
       "symbol": "mhc_ns32_mxfp8m32k4_hp1_ip0_cs2",
@@ -281,7 +281,7 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "a9278b652b1f40bb2386c0e1ef44bfb8a7fa181b9581cd00233b6f254396adf2"
+      "sha256": "fb1f8f01a838d0afab587ab00e2837bc70d0d9b1fcacc8ffc3e1344ab0e41c35"
     },
     "mhc_ns32_mxfp8m32k4_hp1_ip1_cs2.co": {
       "symbol": "mhc_ns32_mxfp8m32k4_hp1_ip1_cs2",
@@ -293,151 +293,151 @@
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "f66f7cb3263a88ec570ed09c79349b59f68566afaa0b811f70cf47981e9fa477"
+      "sha256": "5a4a5752b06d4512c716888f53bbb06f0d9dccd8ccd053d09364fb87f4d774ab"
     },
     "mhc_ps_bf16_hp0_ip0_cs2.co": {
       "symbol": "mhc_ps_bf16_hp0_ip0_cs2",
       "entry": 16384,
-      "code_bytes": 35712,
+      "code_bytes": 35968,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 912,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "f96670bad7c951ef0bc353e4312549aea4c75cffd0506a690bfd170cc5879e69"
+      "sha256": "ab9ba87616bae1af95c57a14bec03198410bb6807dd76bf4c3069d50723b89d3"
     },
     "mhc_ps_bf16_hp0_ip1_cs2.co": {
       "symbol": "mhc_ps_bf16_hp0_ip1_cs2",
       "entry": 16384,
-      "code_bytes": 35712,
+      "code_bytes": 35840,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 912,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "54744d8fa734281df21a91017206c5829e3b3d5280e5f541ad2e4ea35d79b029"
+      "sha256": "520936a877ac18d7b7570be7ccb12cafb532f11e18079e4e3fb9af0464430cc4"
     },
     "mhc_ps_bf16_hp1_ip0_cs2.co": {
       "symbol": "mhc_ps_bf16_hp1_ip0_cs2",
       "entry": 16384,
-      "code_bytes": 57600,
+      "code_bytes": 57728,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 912,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "ed1cc5acec5eae899a1ff1d476176c597e0646f8dbff916443d345eee42d30c6"
+      "sha256": "adaf447fcc8f223aaf22a72abdc34c22ee778d9c1c13eaa7045aed4ad947426d"
     },
     "mhc_ps_bf16_hp1_ip1_cs2.co": {
       "symbol": "mhc_ps_bf16_hp1_ip1_cs2",
       "entry": 16384,
-      "code_bytes": 57472,
+      "code_bytes": 57728,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 912,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "036353e170ccaf2bfb5275578c3b216d03ebde2370540fa8356e8fa62df77561"
+      "sha256": "b5ce6ff6253b1b2b3de4219f815ef39a2faedba752e5ff50729b377c9876293b"
     },
     "mhc_ps_mxfp8_hp0_ip0_cs2.co": {
       "symbol": "mhc_ps_mxfp8_hp0_ip0_cs2",
       "entry": 16384,
       "code_bytes": 39808,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "b8978e538617c77742581f95b68054dcbeb770da3b13245b28e6f2559acebd4d"
+      "sha256": "3d62513af3f1516a526ad59fcb1b211b91425cf93553a7af19de07851f41a8fb"
     },
     "mhc_ps_mxfp8_hp0_ip1_cs2.co": {
       "symbol": "mhc_ps_mxfp8_hp0_ip1_cs2",
       "entry": 16384,
       "code_bytes": 39808,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "c36873db6e15dd41c71b255c5177cf9c82dadc7a6b1e07c4f7ec4e83eb6a399e"
+      "sha256": "03e850c99389c53085f1578fb689e67d8c10a0edd8adc70bb2386e42b1b15c94"
     },
     "mhc_ps_mxfp8_hp1_ip0_cs2.co": {
       "symbol": "mhc_ps_mxfp8_hp1_ip0_cs2",
       "entry": 16384,
       "code_bytes": 61568,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "f5e1af57ec40eb8aa53b10383306c09d33c0850524b92c912a292b8dd2b778f3"
+      "sha256": "ea29f19f3c353c4c3ebc91bed1e3a76ca52797109544b07a8e6f06f59798a76b"
     },
     "mhc_ps_mxfp8_hp1_ip1_cs2.co": {
       "symbol": "mhc_ps_mxfp8_hp1_ip1_cs2",
       "entry": 16384,
       "code_bytes": 61568,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "9d092672af42d66b5e0e96ef1cac4fb38def7c750121244d0123e784af19e257"
+      "sha256": "9134f6b77a37d12af87a2f6c86f1fe2001f5e2ce4cbb7e59d706831e7f037dae"
     },
     "mhc_ps_mxfp8m32k4_hp0_ip0_cs2.co": {
       "symbol": "mhc_ps_mxfp8m32k4_hp0_ip0_cs2",
       "entry": 16384,
       "code_bytes": 40320,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "b4ffaea224c879675d7b785d93263d087cecc92217ccf798c4c72e758801b289"
+      "sha256": "0f37443a106a05873fb180310bdc60cdf97ee778cfbdd00c9a61e45376bdf4db"
     },
     "mhc_ps_mxfp8m32k4_hp0_ip1_cs2.co": {
       "symbol": "mhc_ps_mxfp8m32k4_hp0_ip1_cs2",
       "entry": 16384,
       "code_bytes": 40320,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "385584e91cd4af5c3708103e45669d676c441f79c14827eb6a9228a07fb54844"
+      "sha256": "a87256ddf75b509e370b0081ec44be274bafadac243eb727f89e28c6326a9d68"
     },
     "mhc_ps_mxfp8m32k4_hp1_ip0_cs2.co": {
       "symbol": "mhc_ps_mxfp8m32k4_hp1_ip0_cs2",
       "entry": 16384,
       "code_bytes": 62080,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "f8795f55072757cf451cd316b5887cd673cd9c2ed7b6bc03e62ab5f3f3c24528"
+      "sha256": "565242bf7418f43c6ab4b08137febd820d95e237f49383f4e46a32126737dbf4"
     },
     "mhc_ps_mxfp8m32k4_hp1_ip1_cs2.co": {
       "symbol": "mhc_ps_mxfp8m32k4_hp1_ip1_cs2",
       "entry": 16384,
       "code_bytes": 62080,
       "inst_pref_size": 255,
-      "lds": 318976,
+      "lds": 321536,
       "vgpr": 928,
       "sgpr": 128,
       "kernarg": 192,
       "wavefront": 32,
-      "sha256": "a7bb1a8dbfa3c8ec0a2a1920bcf795b4792bffc4c64d77c6c5a4ac1df0b8afd8"
+      "sha256": "b790e5d19c8f276f57314762ebb563065f7990469d9123ac249b8b3c4f2990a1"
     }
   }
 }
