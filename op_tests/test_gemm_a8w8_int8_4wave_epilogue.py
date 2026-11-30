@@ -292,6 +292,79 @@ def test_roles_under_a_skewed_block_order():
     assert torch.equal(aux[16:].view(row_blocks, role_cols), expected)
 
 
+@torch.no_grad()
+def test_first_block_and_role_end_hooks_run_once_per_workgroup():
+    """No-op first-block and role-end hooks count their calls per workgroup. With 8
+    blocks per role on 16 workgroups, the first-block hook runs once on each workgroup
+    with a block of role 1 and on no other, and the role-end hook once per role on every
+    workgroup."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.communication_ops_utils import atomic_add_global_at
+    from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
+    from aiter.ops.flydsl.kernels.gemm_hooks import GemmHooks
+    from aiter.ops.flydsl.kernels.qk_prep import PrepSpec
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    m, k, roles, role_cols, num_cu = 257, 512, 2, 1024, 16
+
+    # Row 0 counts first-block calls, row 1 + role the role-end calls, by workgroup.
+    @flyc.jit
+    def first_block(role, aux, args, c_m):
+        if fx.thread_idx.x == 0:
+            slot = fx.Int32(fx.block_idx.x)
+            atomic_add_global_at(args[0] + fx.Int64(slot) * 4, 1)
+
+    @flyc.jit
+    def role_end(role, aux, args, c_m):
+        if fx.thread_idx.x == 0:
+            slot = (1 + role) * num_cu + fx.Int32(fx.block_idx.x)
+            atomic_add_global_at(args[0] + fx.Int64(slot) * 4, 1)
+
+    spec = PrepSpec("rms_across_heads", "interleaved", True, False, eps=EPS)
+    case = _case(m, roles * role_cols, k, True, seed=19)
+    params = {"weight": case["params"]["weight"][:role_cols]}
+    columns = spec.pack_columns(
+        case["w_scale"], case["bias"], [params], role_cols // HEAD
+    )
+    tables = spec.pack_tables(case["tables"])
+    out = torch.empty((roles, m, role_cols), dtype=torch.bfloat16, device="cuda")
+    partials = torch.empty((2, m, roles * role_cols // HEAD), device="cuda")
+    aux = torch.zeros(16, dtype=torch.int32, device="cuda")
+    calls = torch.zeros((1 + roles, num_cu), dtype=torch.int32, device="cuda")
+    kernel = compile_int8_gemm_4w(
+        K=k,
+        num_cu=num_cu,
+        prep=spec,
+        roles=roles,
+        role_cols=role_cols,
+        hooks=GemmHooks(first_block=first_block, role_end=role_end, key="count"),
+    )
+    _run_compiled(
+        kernel,
+        case["x"].view(-1),
+        case["w_shuffled"].view(-1),
+        out.view(-1),
+        case["x_scale"].view(-1),
+        columns,
+        tables.view(-1),
+        partials.view(-1),
+        aux.data_ptr(),
+        calls.data_ptr(),
+        *([0] * 5),
+        m,
+        roles * role_cols,
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    torch.cuda.synchronize()
+
+    blocks = -(-m // 256) * (role_cols // 256)
+    assert aux[:roles].tolist() == [blocks] * roles
+    assert calls[0].tolist() == [int(wg < blocks) for wg in range(num_cu)]
+    assert calls[1:].tolist() == [[1] * num_cu] * roles
+
+
 def test_rejects_what_it_would_run_otherwise():
     from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
     from aiter.ops.flydsl.kernels.gemm_hooks import GemmHooks
