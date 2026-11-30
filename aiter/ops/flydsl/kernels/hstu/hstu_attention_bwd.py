@@ -1043,6 +1043,14 @@ def build_hstu_attention_bwd(
                     )  # fmt: skip
             else:
                 dqg[dq_frow, dq_fvec, None].store(Vec.from_elements(_own, fx.Float32))
+                # Retire the exchange write before the phase barrier that
+                # publishes it: `s_barrier` does not wait for LDS writes and
+                # `phase_barrier` adds no fence, so without this g0 can read
+                # `dqg` right after the barrier while the write is still in
+                # flight (cross-wave RAW, flagged by rocjitsu's race detector on
+                # gfx942). Raw `s_waitcnt` as in the rest of this kernel: there
+                # is no typed fx wait.
+                rocdl.s_waitcnt(lgkmcnt=0)
 
         # ---- phase M -------------------------------------------------------
         def mfma_phase(
