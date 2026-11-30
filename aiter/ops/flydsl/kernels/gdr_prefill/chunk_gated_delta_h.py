@@ -67,6 +67,7 @@ def compile_chunk_gated_delta_h(
     G_HEAD_MAJOR: bool = False,
     BF16_CONVERT_TRUNC: bool = _BF16_CONVERT_TRUNC_DEFAULT,
     NUM_XCDS: int = 0,
+    PREFETCH_NEXT: bool = False,
 ):
     """Compile the GDN K5 kernel into the @flyc.jit launcher below.
 
@@ -77,8 +78,13 @@ def compile_chunk_gated_delta_h(
 
     ``NUM_XCDS > 0`` renumbers workgroups so the V blocks of one (sequence,
     head) run on one of ``NUM_XCDS`` XCDs and share its L2 for their common
-    w / k loads. Default off, which leaves the GDN callers' code unchanged.
+    w / k loads. ``PREFETCH_NEXT`` loads the next chunk's u rows and
+    ``exp(gk_last)`` one chunk ahead (loop-carried), off the serial chain.
+    Both default off, which leaves the GDN callers' code unchanged.
     """
+    assert not PREFETCH_NEXT or (USE_GK and not USE_G and not WU_CONTIGUOUS), (
+        "PREFETCH_NEXT covers the KDA path only (USE_GK, token-major u)"
+    )
     # BT=64 is baked into the wave mapping / load batching / BT_STEPS, gated_v
     # alias-reuses h_state panel 1, and the LDS layout is validated at K=V=128.
     assert BT == 64, f"chunk_gated_delta_h only supports BT=64, got BT={BT}"
@@ -581,6 +587,51 @@ def compile_chunk_gated_delta_h(
         h_accs_init = [frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)]
         H_ACC_ELEMS = N_REPEAT * 4
 
+        if const_expr(PREFETCH_NEXT):
+            u_cols = [i_v * BV + idx * 16 + lane_n for idx in range(N_REPEAT)]
+            # One chunk ahead, so the last iteration also loads (row-clamped,
+            # unused); an empty varlen sequence has bos == T_flat, so its
+            # prefetch views start at token 0 to stay inside the inputs.
+            bos_pf64 = fx.Int64((T_local > 0).select(bos, fx.Int32(0)))
+            u_pf_view = _gview(
+                v_tensor, bos_pf64 * (H * V) + i_h64 * V, (T_local, V, 1), (H * V, 1, 1)
+            )
+            gk_pf_view = _gview(
+                gk_tensor, bos_pf64 * (H * K) + i_h64 * K, (T_local, K, 1), (H * K, 1, 1)
+            )
+
+            def _prefetch(chunk):
+                """u rows of ``chunk`` (MFMA C layout) and exp(gk) of its last row."""
+                out = []
+                for idx in range_constexpr(N_REPEAT):
+                    for elem_i in range_constexpr(4):
+                        row = chunk * BT + wid * 16 + lane_m_base * 4 + elem_i
+                        u_bf16 = _load_vec(
+                            cp_bf16,
+                            fx.slice(u_pf_view, (_clamp_row(row), u_cols[idx], None)),
+                            1,
+                            fx.BFloat16,
+                        )
+                        out.append(u_bf16.to(fx.Float32))
+                end = (chunk + 1) * BT
+                last = _clamp_row((end < T_local).select(end, T_local) - 1)
+                for kb in range_constexpr(NUM_K_BLOCKS):
+                    gk_elems = []
+                    for elem_i in range_constexpr(4):
+                        global_k = kb * 64 + wid * 16 + lane_m_base * 4 + elem_i
+                        gk_raw = _load_vec(
+                            cp_f32,
+                            fx.slice(gk_pf_view, (last, global_k, None)),
+                            1,
+                            fx.Float32,
+                        )
+                        gk_elems.append(_fast_exp(gk_raw))
+                    out.append(fx.Vector.from_elements(gk_elems, dtype=fx.Float32))
+                return out
+
+            NPF = N_REPEAT * 4 + NUM_K_BLOCKS
+            h_accs_init = h_accs_init + _prefetch(fx.Int32(0))
+
         for i_t, state in range(c_zero, nt_idx, c_one, init=h_accs_init):
             for kb in range_constexpr(NUM_K_BLOCKS):
                 frag_h_accs[kb].store(fx.Vector(state[kb], (H_ACC_ELEMS,), fx.Float32))
@@ -659,8 +710,16 @@ def compile_chunk_gated_delta_h(
             # Issue every u / g load before GEMM1 so the 64-MFMA chain hides the
             # latency; left alone LLVM sinks them into the middle of GEMM1.
             u_cols = [i_v * BV + idx * 16 + lane_n for idx in range(N_REPEAT)]
-            u_prefetch = []  # N_REPEAT x 4 bf16 scalars
-            for idx in range_constexpr(N_REPEAT):
+            if const_expr(PREFETCH_NEXT):
+                # Carried as fp32 (exact): the scf.for state holds plain values.
+                u_prefetch = [
+                    fx.Float32(x)
+                    for x in state[NUM_K_BLOCKS : NUM_K_BLOCKS + N_REPEAT * 4]
+                ]
+                gk_pf = list(state[NUM_K_BLOCKS + N_REPEAT * 4 : NUM_K_BLOCKS + NPF])
+            else:
+                u_prefetch = []  # N_REPEAT x 4 bf16 scalars
+            for idx in range_constexpr(0 if PREFETCH_NEXT else N_REPEAT):
                 for elem_i in range_constexpr(4):
                     safe_u_row = _clamp_row(_bt_abs_row(elem_i))
                     u_prefetch.append(
@@ -729,6 +788,8 @@ def compile_chunk_gated_delta_h(
             next_i_t = i_t_i32 + 1
             next_chunk_base = next_i_t * BT
             w_next = _load_w_rows(next_chunk_base)
+            if const_expr(PREFETCH_NEXT):
+                pf_next = _prefetch(next_i_t)
 
             # Remaining K-blocks; their MFMA hide the u/g/w_next HBM latency.
             for kb in range_constexpr(GEMM1_PF_SPLIT, NUM_K_BLOCKS):
@@ -767,7 +828,10 @@ def compile_chunk_gated_delta_h(
                 bv_val = fx.Vector(frag_bv[None, None, idx].load())
                 u_f32_elems = []
                 for elem_i in range_constexpr(4):
-                    u_f32_elems.append(u_prefetch[idx * 4 + elem_i].to(fx.Float32))
+                    u_el = u_prefetch[idx * 4 + elem_i]
+                    if const_expr(not PREFETCH_NEXT):
+                        u_el = u_el.to(fx.Float32)
+                    u_f32_elems.append(u_el)
                 u_f32 = fx.Vector.from_elements(u_f32_elems, dtype=fx.Float32)
                 vn_val = u_f32 - bv_val
 
@@ -802,7 +866,13 @@ def compile_chunk_gated_delta_h(
                         acc_cell.store(fx.Vector(acc_cell.load()) * exp_g_last)
 
             # Per-K decay: h[v, k] *= exp(gk_last[k]) at chunk end.
-            if const_expr(USE_GK):
+            if const_expr(USE_GK and PREFETCH_NEXT):
+                for kb in range_constexpr(NUM_K_BLOCKS):
+                    gk_vec = fx.Vector(gk_pf[kb], (4,), fx.Float32)
+                    for nr in range_constexpr(N_REPEAT):
+                        acc_cell = frag_h_accs[kb][None, None, nr]
+                        acc_cell.store(fx.Vector(acc_cell.load()) * gk_vec)
+            elif const_expr(USE_GK):
                 for kb in range_constexpr(NUM_K_BLOCKS):
                     gk_elems = []
                     for elem_i in range_constexpr(4):
@@ -882,9 +952,10 @@ def compile_chunk_gated_delta_h(
                 _store_w_rows(w_next)
                 _store_k_pairs(k_next)
 
-            results = yield [
-                frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)
-            ]
+            carried = [frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)]
+            if const_expr(PREFETCH_NEXT):
+                carried = carried + pf_next
+            results = yield carried
 
         for kb in range_constexpr(NUM_K_BLOCKS):
             frag_h_accs[kb].store(fx.Vector(results[kb], (H_ACC_ELEMS,), fx.Float32))

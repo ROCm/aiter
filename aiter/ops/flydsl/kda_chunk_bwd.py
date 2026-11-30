@@ -275,10 +275,11 @@ class _Varlen:
 
 
 @functools.cache
-def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds):
+def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds, prefetch_next=True):
     """The GDN K5 kernel in KDA's configuration: per-channel decay only
     (``USE_GK``), log2 gates, token-major w / u, RNE bf16, bf16 snapshots, no
-    final state; plus the KDA-only XCD remap."""
+    final state; plus the KDA-only XCD remap and one-chunk-ahead u / gk_last
+    prefetch."""
     from .kernels.gdr_prefill import compile_chunk_gated_delta_h
 
     return compile_chunk_gated_delta_h(
@@ -301,6 +302,7 @@ def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds):
         SCHED_GFX942=_is_gfx942(),
         BF16_CONVERT_TRUNC=False,
         NUM_XCDS=num_xcds,
+        PREFETCH_NEXT=prefetch_next,
     )
 
 
