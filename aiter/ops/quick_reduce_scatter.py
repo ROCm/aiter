@@ -24,3 +24,16 @@ def qr_reduce_scatter(
     BF16 inputs use FP16 communication arithmetic when ``cast_bf2half`` is set.
     Calls sharing the communicator must be serialized on its current stream.
     """
+
+
+@compile_ops("module_quick_reduce_scatter", develop=True)
+def qr_reduce_scatter_route(
+    handle: int,
+    route: torch.Tensor,
+    output: torch.Tensor,
+    rows: int,
+    topk: int,
+    hidden: int,
+) -> None:
+    """qr_reduce_scatter of the OPUS stage 2 MXFP8 per-slot rows, summing the
+    topk slots on load. gfx950 only; ``hidden`` must be a multiple of 64."""
