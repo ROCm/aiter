@@ -4028,8 +4028,13 @@ assert not _name_clashes, (
 
 # opus_namespace_cu serves an unlisted CU count from another CU table of the
 # same family and arch. That is correct only while these tables are identical.
+# C++ applies the same rule to OPUS_TABLE_CUS, so all families of one arch must
+# use the same CU tables.
+OPUS_TABLE_CUS = {}
 for _family, _arches in KERNEL_REGISTRY.items():
     for _gfx, _tables in _arches.items():
+        if OPUS_TABLE_CUS.setdefault(_gfx, sorted(_tables)) != sorted(_tables):
+            raise RuntimeError(f"the {_gfx} kernel families use different CU tables")
         _named = [
             {kid: inst.name for kid, inst in table.items()}
             for table in _tables.values()
@@ -4098,9 +4103,7 @@ def _get_registry_records(family: str, gfx: str, cu_num: int) -> dict[int, objec
     tables = KERNEL_REGISTRY.get(family, {}).get(gfx, {})
     if not tables:
         return {}
-    if type(cu_num) is not int or cu_num not in tables:
-        cu_num = opus_namespace_cu(family, gfx, cu_num)
-    return tables[cu_num]
+    return tables[opus_namespace_cu(family, gfx, cu_num)]
 
 
 def get_registry(family: str, gfx: str, cu_num: int) -> dict[int, object]:
@@ -4169,7 +4172,7 @@ def default_compiled_kids(gfx: str, cu_num: int) -> frozenset[int]:
 def default_compiled_keys(gfx: str, cu_num: int) -> set[KernelKey]:
     """Select the A16W16 compile floor from the current CU table."""
     cu_num = opus_namespace_cu("a16w16", gfx, cu_num)
-    defaults = default_compiled_kids(gfx, cu_num)
+    defaults = DEFAULT_COMPILED_KIDS_BY_NAMESPACE.get((base_gfx_arch(gfx), cu_num), ())
     return {
         KernelKey("a16w16", gfx, cu_num, kid)
         for kid in get_registry("a16w16", gfx, cu_num)

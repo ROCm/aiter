@@ -53,11 +53,7 @@ opus_bmm_a8w8_mxscale_exact_dispatch(const std::pair<int, int>& key)
   static const std::map<std::pair<int, int>, OpusBmmMxscaleKernel> kDispatch = {
       GENERATE_BMM_MXSCALE_KID_DISPATCH(fp32_t)
   };
-  // key.first is the CU count of the device, which is fixed for the process.
-  static const int table_cu = opus_table_cu(
-      kDispatch.begin(), kDispatch.end(), key.first,
-      [](const auto& entry) { return entry.first; });
-  const auto it = kDispatch.find({table_cu, key.second});
+  const auto it = kDispatch.find(key);
   AITER_CHECK(it != kDispatch.end(),
               "opus_bmm_a8w8_mxscale: kid ", key.second, " has no emitted instance. It is "
               "either not in the catalog or its kernel_tag is missing from one of "
@@ -73,10 +69,7 @@ static std::pair<int, int> opus_bmm_mxscale_kid_groups(const std::pair<int, int>
   static const std::map<std::pair<int, int>, std::pair<int, int>> kGroups = {
       GENERATE_BMM_MXSCALE_KID_GROUPS
   };
-  static const int table_cu = opus_table_cu(
-      kGroups.begin(), kGroups.end(), key.first,
-      [](const auto& entry) { return entry.first; });
-  const auto it = kGroups.find({table_cu, key.second});
+  const auto it = kGroups.find(key);
   AITER_CHECK(it != kGroups.end(),
               "unknown exact OPUS a8w8_mxscale_bmm kid ", key.second);
   return it->second;
@@ -104,7 +97,8 @@ void opus_gemm_a8w8_mxscale_bmm_launch(
               "opus_gemm_a8w8_mxscale_bmm_launch is gfx950-only; "
               "current device ", arch_info.dev, " has gcnArchName='",
               arch_info.name, "'");
-  const auto key = std::make_pair(arch_info.cu_num, kid);
+  static constexpr int kTableCus[] = {OPUS_TABLE_CUS_GFX950};
+  const auto key = std::make_pair(opus_table_cu(arch_info.cu_num, kTableCus), kid);
   // Validate tensors against this kernel's scale groups before launch.
   const auto groups = opus_bmm_mxscale_kid_groups(key);
   opus_bmm_a8w8_common_checks(O, wo_a, Y, x_scale, w_scale,

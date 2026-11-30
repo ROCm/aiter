@@ -26,6 +26,7 @@ from codegen.common import (
 )
 from opus_gemm_common import (
     KERNEL_REGISTRY,
+    OPUS_TABLE_CUS,
     KernelKey,
     OpusGemmInstance,
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
@@ -1578,6 +1579,11 @@ if __name__ == "__main__":
         "#pragma once\n"
         + "".join(
             f"#define OPUS_BUILD_HAS_{gfx.upper()} 1\n" for gfx in sorted(target_arches)
+        )
+        + "".join(
+            f"#define OPUS_TABLE_CUS_{gfx.upper()} "
+            f"{', '.join(map(str, OPUS_TABLE_CUS[gfx]))}\n"
+            for gfx in sorted(target_arches & OPUS_TABLE_CUS.keys())
         ),
     )
     print(
