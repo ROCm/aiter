@@ -59,6 +59,24 @@ class BinaryOpCodegen:
 #include "aiter_operator.h"
 #include "binary_operator.cuh"
 
+// A same-shape contiguous pair that no pattern takes (1-D operands that aren't whole 128-element rows) runs
+// the flat kernel when it applies. Kept out of binary_op_impl: called from there directly, binary_flat_launch
+// is instantiated ahead of the patterns' kernels, and the compiler then generates different code for some of them.
+template <typename Op, typename T0, typename T1>
+bool binary_flat_tail(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
+{
+  bool same_shape = input.dim() == other.dim() && input.is_contiguous() && other.is_contiguous() &&
+                    output.is_contiguous() && output.dtype() == input.dtype() &&
+                    output.numel() == input.numel();
+  for (int i = 0; i < input.dim() && same_shape; ++i)
+  {
+    same_shape &= input.size(i) == other.size(i);
+  }
+  return same_shape &&
+         aiter::binary_flat_launch<Op, T0, T1>(input.data_ptr(), other.data_ptr(), output.data_ptr(),
+                                               output.numel(), aiter::getCurrentHIPStream());
+}
+
 template <typename Op, typename T0, typename T1>
 bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
 {
@@ -257,7 +275,7 @@ bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t
   }
   else
   {
-    return false;
+    return binary_flat_tail<Op, T0, T1>(input, other, output);
   }
 }
 """

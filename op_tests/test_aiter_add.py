@@ -104,6 +104,8 @@ INPLACE_OPS = {
 FLAT_GFX = ["gfx950", "gfx942"]
 
 # output sizes around the flat kernel's limits: whole 16-byte vectors, and the 1 MiB switch to streaming
+# Each case runs as (1, n) and as 1-D (n,) operands; the general kernels take 1-D ones
+# only for n a multiple of 128 elements.
 SAME_SHAPE_CASES = {
     "16B": 16,
     "1MiB-16": (1 << 20) - 16,
@@ -116,18 +118,22 @@ SAME_SHAPE_CASES = {
 }
 
 
-def same_shape_operands(case, dtype):
+def same_shape_operands(case, dtype, rank):
     esize = torch.finfo(dtype).bits // 8
     if case == "partial_block":
         # not a whole number of 256-vector blocks for any of the three dtypes
         shape = (5, 7176)
-        return make_input(shape, (7176, 1), dtype), make_input(shape, (7176, 1), dtype)
-    n = -(-SAME_SHAPE_CASES[case] // esize)
-    b = make_input((1, n), (n, 1), dtype)
-    if case == "misaligned":
-        a = make_input((1, n + 1), (n + 1, 1), dtype)[:, 1:]
+        a, b = make_input(shape, (7176, 1), dtype), make_input(shape, (7176, 1), dtype)
     else:
-        a = make_input((1, n), (n, 1), dtype)
+        n = -(-SAME_SHAPE_CASES[case] // esize)
+        b = make_input((1, n), (n, 1), dtype)
+        if case == "misaligned":
+            a = make_input((1, n + 1), (n + 1, 1), dtype)[:, 1:]
+        else:
+            a = make_input((1, n), (n, 1), dtype)
+    if rank == 1:
+        # views of the same memory, so the misaligned case keeps its offset
+        a, b = a.view(-1), b.view(-1)
     return a, b
 
 
@@ -170,8 +176,8 @@ def assert_flat_variant(names, kernel, streaming, msg):
 
 
 @benchmark()
-def test_same_shape(case, op, dtype, inplace):
-    a, b = same_shape_operands(case, dtype)
+def test_same_shape(case, op, dtype, inplace, rank):
+    a, b = same_shape_operands(case, dtype, rank)
     nbytes = a.numel() * a.element_size()
     gfx = get_gfx_runtime()
     eligible = (
@@ -180,9 +186,11 @@ def test_same_shape(case, op, dtype, inplace):
     ref = run_torch(op, a.clone(), b)
     fn = INPLACE_OPS[op] if inplace else OPS[op][0]
     # every case launches a kernel; new operands of the same case keep its layout and alignment
-    label = f"{op}{'_' if inplace else ''} {dtype} {case}"
+    label = f"{op}{'_' if inplace else ''} {dtype} {case} {tuple(a.shape)}"
     out, names = flat_kernels_launched(
-        lambda: fn(a, b), lambda: partial(fn, *same_shape_operands(case, dtype)), label
+        lambda: fn(a, b),
+        lambda: partial(fn, *same_shape_operands(case, dtype, rank)),
+        label,
     )
     if inplace:
         assert out is a, f"{op}_ must return its input"
@@ -557,9 +565,9 @@ def main():
     summarize("binary", rows)
 
     rows = [
-        test_same_shape(case, op, dtype, inplace)
-        for dtype, op, case, inplace in itertools.product(
-            args.dtype, args.op, SAME_SHAPE_CASES, [False, True]
+        test_same_shape(case, op, dtype, inplace, rank)
+        for dtype, op, case, inplace, rank in itertools.product(
+            args.dtype, args.op, SAME_SHAPE_CASES, [False, True], [2, 1]
         )
     ]
     summarize("same_shape", rows)
