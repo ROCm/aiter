@@ -74,6 +74,7 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.moe_kernels import (
     A8W4_GFX942_QI_MAX_TOKEN,
     _run_moe_reduction,
+    a8w4_gfx942_supported,
     flydsl_moe_stage1,
     flydsl_moe_stage2,
     get_flydsl_stage1_kernels,
@@ -6008,6 +6009,12 @@ class FmoeTuner(TunerCommon):
                 return True
 
             if a8w4_g942:
+                if not a8w4_gfx942_supported():
+                    # Say so once, instead of every `_g942` candidate failing alone.
+                    raise NotImplementedError(
+                        "gfx942 a8w4 stage 1 is enabled on MI325X only (on MI300X it "
+                        f"is slower than a16w4); tune it on an MI325X: {line}"
+                    )
                 # gfx942 a8w4 has FlyDSL `_g942` stage-1 kernels only (TUNE_ONLY unset,
                 # empty or flydsl); the other sources are gfx950-only.
                 if not _want("flydsl"):

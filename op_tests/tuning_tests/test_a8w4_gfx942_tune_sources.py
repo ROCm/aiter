@@ -61,7 +61,7 @@ class _Queued(Exception):
 
 
 class TestA8W4Gfx942TuneSources(unittest.TestCase):
-    def _queued(self, env):
+    def _queued(self, env, mi325x=True):
         """Stage tags tune() hands to mp_tuner for ROW under `env` (TUNE_ONLY etc.)."""
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as gmt
 
@@ -77,6 +77,7 @@ class TestA8W4Gfx942TuneSources(unittest.TestCase):
         v2 = [((None, "stage1", "flydsl_v2_x", 16),)]
         with (
             mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(gmt, "a8w4_gfx942_supported", lambda: mi325x),
             mock.patch.object(gmt, "get_gfx_runtime", lambda: "gfx942"),
             mock.patch.object(gmt, "get_gfx", lambda: "gfx942"),
             mock.patch.object(gmt, "mp_tuner", stop),
@@ -101,6 +102,10 @@ class TestA8W4Gfx942TuneSources(unittest.TestCase):
         for value in ("", "flydsl"):
             with self.subTest(TUNE_ONLY=value):
                 self.assertEqual(len(self._queued({"TUNE_ONLY": value})), 3)
+
+    def test_off_mi325x_one_up_front_error(self):
+        with self.assertRaisesRegex(NotImplementedError, "MI325X only"):
+            self._queued({}, mi325x=False)
 
     def test_a_selection_without_flydsl_raises(self):
         for env in ({"TUNE_ONLY": "opus"}, {"OPUS_ONLY": "1"}):
