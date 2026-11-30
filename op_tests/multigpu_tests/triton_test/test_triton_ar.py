@@ -27,6 +27,8 @@ from aiter.test_common import ensure_spawn_method
 # give uneven two-shot parts.
 SIZES = [8, 1024, 4096, 32768, 32776, 65536, 65544, 262144, 1048576, 1048584,
          8, 4194304, 1024]
+# odd last dimension, numel a multiple of 8: one-shot and two-shot sizes
+ODD_SHAPES = [(8, 3), (16, 1027), (2048, 1025)]
 # (GPUs, one_shot_bytes, one visible GPU per rank)
 CASES = [(2, None, False), (4, None, False), (4, 4 << 20, False), (4, None, True)]
 
@@ -97,6 +99,15 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
                 for n, y, nw in zip(SIZES, gouts, new):
                     check(f"graph {tag} seed {seed}", n, y, nw[1])
             del gr
+            # N-D inputs with an odd last dimension (one-shot and two-shot):
+            # a contiguous (8, 3) tensor cannot be viewed as int32 directly
+            for i, shape in enumerate(ODD_SHAPES):
+                x, ref = inputs(shape[0] * shape[1], 300 + i, dtype)
+                y = ar(x.view(shape))
+                torch.cuda.synchronize()
+                if y.shape != shape:
+                    failures.append(f"rank {rank} {tag} shape {shape}: output shape {tuple(y.shape)}")
+                check(f"shape {shape} {tag}", x.numel(), y.view(-1), ref)
         dist.barrier()
         return failures
     finally:

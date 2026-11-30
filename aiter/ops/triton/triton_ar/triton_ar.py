@@ -466,7 +466,8 @@ class TritonAllReduce:
         if n == 0:
             return out
         nw = n // 2
-        xi, oi = x.view(torch.int32), out.view(torch.int32)
+        # flat first: a contiguous (8, 3) tensor cannot be viewed as int32 directly
+        xi, oi = x.view(-1).view(torch.int32), out.view(-1).view(torch.int32)
         bf16 = x.dtype == torch.bfloat16
         with _no_buffer_ops():
             if fp8 and nbytes > self.one_shot_bytes:
