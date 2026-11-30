@@ -197,7 +197,10 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
             mxfp4_ptrs=(int(bank.data_ptr()), int(cw.data_ptr())),
         )
         args = list(args)
-        args[12] = type(args[12])(float(score_eps))  # w_bias slot
+        # w_bias slot: fourth from the end (w_bias, q_ptr, q_scale_ptr, stream).
+        # Indexed from the end because main's kernel-arg peers (#7093) put
+        # WORLD peer pointers where one table pointer was.
+        args[-4] = type(args[-4])(float(score_eps))
         self._launch_eng(eng, spec, tuple(args))
         return out, prefix_out
 
