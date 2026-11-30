@@ -1065,6 +1065,11 @@ class FmoeTuner(TunerCommon):
                 self.parser.error(
                     "--flydsl-stage2-fp8 is only supported by the default fmoe tuner"
                 )
+            if args.ep_size:
+                self.parser.error(
+                    "--flydsl-stage2-fp8 is not supported with --ep-size: the FP8 "
+                    "route-out reduction is not validated on EP data"
+                )
             if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
                 self.parser.error(
                     "--flydsl-stage2-fp8 times BF16 and FP8 route rows separately; "
