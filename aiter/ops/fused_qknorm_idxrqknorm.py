@@ -391,12 +391,13 @@ def fused_qknorm_idxrqknorm(
     #   reduced row is written back into qkv: on gfx1250 only, in the op's own pass in insert
     #   mode with every qkv slot processed (no skip_index_branch), no fp4 cache and no fp8
     #   q_out; by a reduce kernel launched first otherwise (off gfx1250, every call).
-    # Refused arguments raise RuntimeError before anything is launched; the C++ entry
-    #   checks the dtype, layout and device of every tensor the kernels read or write, and
-    #   the size of each but the asm_layout index_cache (its capacity is the caller's, as
-    #   are the slot_mapping and positions values).
-    # check_only: run every check of the call, launch nothing; a refusal raises ValueError
-    #   (see fused_qknorm_idxrqknorm_supports).
+    # Refused arguments raise RuntimeError before anything is launched; the generic C++
+    #   entry checks the dtype, layout and device of every tensor the kernels read or write,
+    #   and the size of each but the asm_layout index_cache (its capacity is the caller's, as
+    #   are the slot_mapping and positions values). A parked QKV front and the raw NVFP4
+    #   front below check their own operands instead.
+    # check_only: run every check of the generic entry, launch nothing; a refusal raises
+    #   ValueError (see fused_qknorm_idxrqknorm_supports).
     if index_cache_dtype is None:
         index_cache_dtype = (
             "fp8"
@@ -406,7 +407,8 @@ def fused_qknorm_idxrqknorm(
 
     # A QKV projection parked by gemm_a8w8_qkv_front (its static tier is a fused one): the GEMM runs here, in the
     # same launch as the insert (1-64 rows) or ahead of the reduce-insert (65-128 rows). ``qkv`` is uncomputed.
-    deferred = _take_deferred_front(qkv)
+    # A check_only call launches nothing and leaves the parked front where it is.
+    deferred = None if check_only else _take_deferred_front(qkv)
     if deferred is not None:
         _run_deferred_front(
             deferred,
@@ -448,6 +450,9 @@ def fused_qknorm_idxrqknorm(
         and num_index_heads == 1
         and rotary_dim == 64
         and block_size == 128
+        # the raw entry launches, and reads qkv as it is
+        and qkv_partials is None
+        and not check_only
         # data_ptr() / get_device() in _nvfp4_raw_front cannot be traced: a torch.compile(fullgraph=True)
         # call must use the existing guarded HIP entry below (it has a fake/meta implementation for
         # tracing), the same restriction aiter/ops/triton/normalization/rmsnorm.py:83-85 documents.
@@ -541,7 +546,9 @@ def fused_qknorm_idxrqknorm_supports(*args, **kwargs) -> bool:
     caller that has another path asks this instead of restating the op's limits. Only a
     refusal answers False; a JIT build or module load failure raises. Eager only: under
     torch.compile (FakeTensor) the C++ checks do not run, so it can answer True for a
-    call the op refuses."""
+    call the op refuses. The answer is the generic entry's: a call that a parked QKV front
+    (gemm_a8w8_qkv_front) or the raw NVFP4 front would serve is judged by those when it
+    runs."""
     try:
         fused_qknorm_idxrqknorm(*args, **kwargs, check_only=True)
     except ValueError:
