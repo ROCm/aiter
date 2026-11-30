@@ -213,8 +213,8 @@ def build_gemm_gfx1250(
     mma_k: int,
     split_k: int = 1,
     interleave: bool = False,
-    device_id: int = 0,
     swiglu: bool = False,
+    device_id: int = 0,
 ):
     # swiglu: N columns from swiglu_col on are (gate, up) pairs; those tiles store
     # silu(gate) * up, half as wide, to out2 instead of out.
