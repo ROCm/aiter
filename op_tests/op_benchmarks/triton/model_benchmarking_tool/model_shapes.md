@@ -30,6 +30,10 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `K`      | int    | Inner dimension K. |
 | `TP_dim` | string \| null | `"N"`, `"K"`, or `null`. |
 
+Every model lists its LM head GEMM (`N` = `vocab_size`, `K` = `hidden_size`,
+`TP_dim` = `"N"` for the vocab-parallel head) under `gemm_a16w16`, because
+checkpoints keep `lm_head` in BF16. It is the entry with the largest `N`.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
 
 | Field     | Type   | Description |
