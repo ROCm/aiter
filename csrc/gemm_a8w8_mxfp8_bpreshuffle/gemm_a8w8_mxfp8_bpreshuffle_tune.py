@@ -600,6 +600,16 @@ KERNEL_ID_BASE_STREAM = 3_900_000  # inside the bmm id range: rows get kernelId 
 KERNEL_ID_BASE_DECODE = 3_950_000
 KERNEL_ID_BASE_PIPE = 5_000_000  # direct kernels with k_pipe 2 (``_pd2``)
 KERNEL_ID_BASE_SEED = 6_000_000  # tuned rows' direct / compute kernels outside the list
+# Compute kernels in one wave order and / or the N-major cluster raster:
+# KERNEL_ID_BASE_ORDER + 8 * kernelId + variant, variants as COMPUTE_ORDER_VARIANTS.
+KERNEL_ID_BASE_ORDER = 8_000_000
+COMPUTE_ORDER_VARIANTS = (
+    (1, "_wo1"),
+    (2, "_wo2"),
+    (3, "_nm"),
+    (4, "_wo1_nm"),
+    (5, "_wo2_nm"),
+)
 MXSCALE_KERNEL_ID = "mxfp8"
 # mxpsh rows of the table at nearby M, re-timed with every XCD order: the catalog
 # carries xcd_swizzle 0 / 4 only (a full 1 / 2 / 8 copy would 2.5x its ~5k candidates
@@ -771,6 +781,28 @@ def gfx1250_1x32_runs(m, n, k, seeds=()):
                     run_gemm_flydsl_gfx1250_1x32,
                 )
             )
+        # Compute kernels with every wave in one quadrant order (``_wo1`` / ``_wo2``)
+        # and / or N-major clusters (``_nm``): same WMMA order per accumulator, same
+        # output; only the barrier skew and the start order of B's readers change.
+        # The 256x384 kernel runs one schedule on every wave, so it takes only _nm.
+        if (
+            cfg is not None
+            and "_compute_" in name
+            and ki.split_k == 1
+            and ki.persistent_n_tiles == 1
+            and not ki.l2_prefetch
+        ):
+            for variant, suffix in COMPUTE_ORDER_VARIANTS:
+                if ki.tile_n == 384 and "_wo" in suffix:
+                    continue
+                runs.append(
+                    (
+                        KERNEL_ID_BASE_ORDER + 8 * kernel_id + variant,
+                        ki.split_k,
+                        f"{name}{suffix}",
+                        run_gemm_flydsl_gfx1250_1x32,
+                    )
+                )
 
     for index, cfg in enumerate(gfx1250_bmm_candidates(1, m, n, k)):
         runs.append(
