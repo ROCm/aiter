@@ -368,17 +368,19 @@ def _dispatch_worker(rank, init_method):
                 failures.append(f"{name}: another path or wrong")
 
         # MXFP8: the bytes of the route's AR + RMSNorm, then per_1x32_mx_quant_hip.
-        # One Gluon launch where Lamport cannot run (2880 ends in a partial chunk) and,
-        # with every Gluon wave busy, up to 128 rows (6144); one Lamport launch
-        # elsewhere (7168: idle Gluon waves, split sends; 6144 x 192 and x 512: 4 and 8
-        # packs a thread).
+        # One Lamport launch wherever Lamport runs (6144 x 1 / 128; 7168: split sends;
+        # 6144 x 192 and x 512: 4 and 8 packs a thread; 1024 x 4096: a power-of-2
+        # hidden at the 8 MiB cap); one Gluon launch where it cannot (2880 ends in a
+        # partial chunk).
         ca = tp.device_communicator.ca_comm
         for tokens, hidden, gluon in (
             (1, 2880, True),
+            (1, PT_HIDDEN, False),
             (64, 7168, False),
-            (128, PT_HIDDEN, True),
+            (128, PT_HIDDEN, False),
             (192, PT_HIDDEN, False),
             (512, PT_HIDDEN, False),
+            (4096, 1024, False),
         ):
             xs, res, w = _pt_inputs(tokens, hidden, 600 + tokens, device)
             with patch.object(
