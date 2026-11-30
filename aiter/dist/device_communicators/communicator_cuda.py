@@ -22,17 +22,15 @@ from .base_device_communicator import All2AllManagerBase, DeviceCommunicatorBase
 _GLUON_AR_MAX_BYTES = 8 << 20
 # The plain Gluon all-reduce is faster than the custom all-reduce and RCCL up to 4 MiB.
 _GLUON_PLAIN_AR_MAX_BYTES = 4 << 20
-# Where the Lamport one-shot can take the call, the Gluon all-reduce + RMSNorm for
-# power-of-2 hidden (self.gluon_ar) is the faster route up to this hidden size only:
-# at 4096 / 8192 it took 1.02-1.63x / 1.45-4.85x the time of the routes after it.
-_GLUON_AR_MAX_HIDDEN_WITH_LAMPORT = 2048
+# Where the Lamport one-shot can take a fused AR + RMSNorm (should_lamport_ar_rms), it
+# takes it ahead of both Gluon AR + RMSNorm kernels: since #8559 it is the fastest of
+# the three (TP4 graph replay, bf16 / per-token FP8 out, hidden 1024 to 8192, 1 row
+# to its cap). The Gluon power-of-2 kernel (self.gluon_ar) took 1.01-4.6x its time,
+# the Gluon per-token kernel (all_reduce_rmsnorm_per_token_quant) 0.96-1.27x up to
+# 128 rows and more above. The Gluon kernels keep the calls Lamport cannot take.
 
 should_nccl_symm_mem_allreduce = False
 _SUPPORTED_ALL2ALL_MANAGER_BACKENDS = ("flydsl", "mori", "mori_v2")
-# all_reduce_rmsnorm_per_token_quant is faster than the Lamport one-shot of the same
-# op (bf16 or per-token FP8 out) up to about this many rows: TP4 graph replay, hidden
-# 2048 to 8192. The Lamport kernel takes more rows where it can.
-_GLUON_AR_NORM_MAX_TOKENS = 128
 
 
 def _route(op, backend, inp, gemma=None):
@@ -43,17 +41,16 @@ def _route(op, backend, inp, gemma=None):
 
 def _use_gluon_ar_norm(comm, input_, res_inp_, weight_, lamport: bool) -> bool:
     """True if all_reduce_rmsnorm_per_token_quant takes the call: up to the 4 MiB of
-    the plain Gluon all-reduce, and up to _GLUON_AR_NORM_MAX_TOKENS rows if the
-    Lamport one-shot can take it (lamport). As for Lamport, operand addresses are
-    not looked at: all ranks must take the same path."""
-    if comm.gluon_ar_plain is None or input_.dim() != 2:
+    the plain Gluon all-reduce, where the Lamport one-shot cannot take it (lamport:
+    Lamport is faster wherever it runs). As for Lamport, operand addresses are not
+    looked at: all ranks must take the same path."""
+    if lamport or comm.gluon_ar_plain is None or input_.dim() != 2:
         return False
     from aiter.ops.triton.comms.all_reduce import norm_fits
 
     tokens, hidden = input_.shape
     return (
         norm_fits(tokens, hidden, comm.gluon_ar_plain[1])
-        and (tokens <= _GLUON_AR_NORM_MAX_TOKENS or not lamport)
         and input_.dtype == res_inp_.dtype == weight_.dtype == torch.bfloat16
         and res_inp_.shape == input_.shape
         and weight_.shape == (hidden,)
@@ -431,18 +428,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out_n = (n + x_pad_to_multiple - 1) // x_pad_to_multiple * x_pad_to_multiple
         total_bytes = input_.numel() * input_.element_size()
         ca_comm = self.ca_comm
-        # gfx1250 Lamport one-shot fused kernel: no barrier and no copy-in, so
-        # it beats the routes below up to its size cap (see
-        # _LAMPORT_AR_RMS_MAX_BYTES).
+        # gfx1250 Lamport one-shot fused kernel: no barrier and no copy-in, the
+        # fastest route wherever it runs, up to its size cap (see
+        # _LAMPORT_AR_RMS_MAX_BYTES), so it goes first: the Gluon kernels below
+        # take the calls it cannot.
         lamport = (
             ca_comm is not None
             and x_pad_to_multiple == 0
             and ca_comm.should_lamport_ar_rms(input_, res_inp_, weight_, out_n)
         )
+        if lamport:
+            _route("fused_allreduce_rmsnorm", "lamport", input_, gemma_norm)
+            return ca_comm.lamport_fused_ar_rms(
+                input_, res_inp_, weight_, eps, gemma_norm
+            )
         if (
             self.gluon_ar is not None
             and total_bytes <= _GLUON_AR_MAX_BYTES
-            and (n <= _GLUON_AR_MAX_HIDDEN_WITH_LAMPORT or not lamport)
             and input_.dim() == 2
             and input_n == n
             and n >= 256
@@ -475,11 +477,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
             _route("fused_allreduce_rmsnorm", "gluon_ar_norm", input_, gemma_norm)
             return _gluon_ar_norm(
                 self, input_, res_inp_, weight_, eps, gemma_norm, quant=False
-            )
-        if lamport:
-            _route("fused_allreduce_rmsnorm", "lamport", input_, gemma_norm)
-            return ca_comm.lamport_fused_ar_rms(
-                input_, res_inp_, weight_, eps, gemma_norm
             )
         can_use_fuse_ar_rms = (
             n <= 16384 and total_bytes < 8 * 1024 * 8192 and self.world_size != 6

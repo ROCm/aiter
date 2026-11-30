@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import importlib
 import itertools
 import multiprocessing as mp
 import os
@@ -32,6 +33,12 @@ from aiter.ops.triton.comms.fused.all_reduce_rmsnorm_quant import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
 
+# The module the communicator imports the Gluon power-of-2 kernel from (patched to
+# see which kernel a call took).
+pow2_ar_norm = importlib.import_module(
+    "aiter.ops.triton.comms.fused.all_reduce_rmsnorm_quant"
+)
+
 WORLD_SIZE = 4
 HIDDEN = 2048
 EPS = 1e-6
@@ -44,17 +51,17 @@ SKIP = torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() not in (
 pytestmark = pytest.mark.skipif(SKIP, reason="needs 4 gfx1250 GPUs")
 
 
-def _inputs(tokens, rank, device):
+def _inputs(tokens, rank, device, hidden=HIDDEN):
     """This rank's x, the residual and the weight, and the fp32 references of
     residual_out and out. The 4 inputs are added in rank order, as in the kernel."""
     gen = torch.Generator(device=device).manual_seed(tokens)
-    shape = (tokens, HIDDEN)
+    shape = (tokens, hidden)
     xs = [
         torch.randn(shape, generator=gen, dtype=torch.bfloat16, device=device)
         for _ in range(WORLD_SIZE)
     ]
     residual = torch.randn(shape, generator=gen, dtype=torch.bfloat16, device=device)
-    w = torch.randn(HIDDEN, generator=gen, dtype=torch.bfloat16, device=device)
+    w = torch.randn(hidden, generator=gen, dtype=torch.bfloat16, device=device)
     weight = 0.1 * w  # a Gemma weight: 1 + weight is near 1
     s = xs[0].float() + xs[1].float() + xs[2].float() + xs[3].float() + residual.float()
     out = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + EPS) * (1 + weight.float())
@@ -318,12 +325,38 @@ def _dispatch_worker(rank, init_method):
     try:
         if tp.device_communicator.gluon_ar is None:
             failures.append(f"rank {rank}: the TP communicator has no Gluon inboxes")
+        ar = (tp.cpu_group, *tp.device_communicator.gluon_ar_plain)
+        ca = tp.device_communicator.ca_comm
+        # A power-of-2 hidden the Lamport one-shot can take (2048) goes to Lamport,
+        # not to the Gluon power-of-2 kernel, from 1 row to the 8 MiB cap.
         for tokens in (1, 8, 128, 1024, 2048):  # 2048 rows at hidden 2048 are 8 MiB
-            x, residual, weight, *ref = _inputs(tokens, rank, device)
-            outs = tensor_model_parallel_fused_allreduce_rmsnorm(
-                x, residual, weight, EPS, gemma_norm=True
-            )
+            xs, res, w = _pt_inputs(tokens, HIDDEN, 700 + tokens, device)
+            with patch.object(
+                ca, "lamport_fused_ar_rms", wraps=ca.lamport_fused_ar_rms
+            ) as lamport, patch.object(
+                pow2_ar_norm, "all_reduce_rmsnorm_quant", wraps=all_reduce_rmsnorm_quant
+            ) as pow2:
+                outs = tensor_model_parallel_fused_allreduce_rmsnorm(
+                    xs[rank], res, w, EPS, gemma_norm=True
+                )
             name = f"rank {rank} dispatch tokens {tokens}"
+            if not lamport.called or pow2.called:
+                failures.append(f"{name}: not the Lamport one-shot")
+            if _pt_wrong(outs, xs, res, w, False, rank, ar):
+                failures.append(f"{name}: wrong")
+        # The Gluon power-of-2 kernel takes the power-of-2 hidden sizes Lamport
+        # cannot (past 8192), up to 8 MiB.
+        for tokens in (1, 8, 256):  # 256 rows at hidden 16384 are 8 MiB
+            x, residual, weight, *ref = _inputs(tokens, rank, device, hidden=16384)
+            with patch.object(
+                pow2_ar_norm, "all_reduce_rmsnorm_quant", wraps=all_reduce_rmsnorm_quant
+            ) as pow2:
+                outs = tensor_model_parallel_fused_allreduce_rmsnorm(
+                    x, residual, weight, EPS, gemma_norm=True
+                )
+            name = f"rank {rank} power-of-2 dispatch tokens {tokens}"
+            if not pow2.called:
+                failures.append(f"{name}: not the Gluon power-of-2 kernel")
             failures += _compare(name, outs, *ref, tp.device_group)
 
         # The plain all-reduce, up to 4 MiB. Bit-exact only on the Gluon path.
@@ -342,19 +375,22 @@ def _dispatch_worker(rank, init_method):
             if bool(bad.any()):
                 failures.append(f"rank {rank} plain dispatch tokens {tokens}: wrong")
 
-        # all_reduce_rmsnorm_per_token_quant: up to 128 rows where the Lamport
-        # one-shot could take the call, up to 4 MiB where it cannot (6152); the bf16
-        # route of power-of-2 hidden past 2048 too (4096), not the power-of-2 kernel.
-        ar = (tp.cpu_group, *tp.device_communicator.gluon_ar_plain)
-        for (tokens, hidden), quant in itertools.product(
-            ((1, PT_HIDDEN), (128, PT_HIDDEN), (340, 6152), (16, 4096)), (True, False)
-        ):
+        # The Lamport one-shot takes every call it can, ahead of both Gluon kernels
+        # (7168; 4096, a power-of-2 hidden); all_reduce_rmsnorm_per_token_quant takes
+        # the calls it cannot, up to 4 MiB (6152, not a Lamport hidden).
+        cases = [((1, 6152), "gluon"), ((340, 6152), "gluon")]
+        cases += [((1, 7168), "lamport"), ((128, 7168), "lamport")]
+        cases += [((16, 4096), "lamport")]
+        for ((tokens, hidden), path), quant in itertools.product(cases, (True, False)):
             xs, res, w = _pt_inputs(tokens, hidden, 500 + tokens, device)
+            lamport_op = "lamport_fused_ar_rms_quant" if quant else "lamport_fused_ar_rms"
             with patch.object(
                 plain,
                 "all_reduce_rmsnorm_per_token_quant",
                 wraps=all_reduce_rmsnorm_per_token_quant,
-            ) as op:
+            ) as op, patch.object(
+                ca, lamport_op, wraps=getattr(ca, lamport_op)
+            ) as lamport:
                 if quant:
                     outs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                         xs[rank], res, w, EPS, quant_type="per_token", gemma_norm=True
@@ -363,9 +399,10 @@ def _dispatch_worker(rank, init_method):
                     outs = tensor_model_parallel_fused_allreduce_rmsnorm(
                         xs[rank], res, w, EPS, gemma_norm=True
                     )
-            name = f"rank {rank} per-token dispatch tokens {tokens} quant {quant}"
-            if not op.called or _pt_wrong(outs, xs, res, w, quant, rank, ar):
-                failures.append(f"{name}: another path or wrong")
+            took = "gluon" if op.called else "lamport" if lamport.called else "other"
+            name = f"rank {rank} per-token dispatch {tokens} x {hidden} quant {quant}"
+            if took != path or _pt_wrong(outs, xs, res, w, quant, rank, ar):
+                failures.append(f"{name}: took {took}, expected {path}, or wrong")
     finally:
         aiter.destroy_dist_env()
     return failures

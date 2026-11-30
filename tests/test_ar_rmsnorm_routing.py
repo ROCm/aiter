@@ -17,16 +17,15 @@ from aiter.dist.device_communicators import communicator_cuda as cc
 from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 
 CALLS = torch.zeros(2 * 8192 + 1, dtype=torch.int32)  # all_reduce_init(4 MiB)
-CAP = cc._GLUON_AR_NORM_MAX_TOKENS
 
 
 @pytest.mark.parametrize(
     "case,m,n,lamport,expected",
     [
         ("ok", 16, 6152, False, True),
-        ("ok", CAP, 6144, True, True),
-        ("ok", CAP + 1, 6144, True, False),  # Lamport is faster past CAP rows
-        ("ok", CAP + 1, 6144, False, True),
+        ("ok", 1, 6144, True, False),  # the Lamport one-shot takes what it can
+        ("ok", 129, 6144, True, False),
+        ("ok", 129, 6144, False, True),
         ("ok", 340, 6152, False, True),  # 4 MiB
         ("ok", 341, 6152, False, False),
         ("ok", 16, 6148, False, False),  # hidden % 8
@@ -55,20 +54,22 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
 @pytest.mark.parametrize(
     "quant,m,n,emit_bf16,gluon,expected",
     [
-        (False, 1, 6144, False, True, "gluon_norm"),
-        (False, CAP, 6144, False, True, "gluon_norm"),
-        (False, CAP + 1, 6144, False, True, "lamport"),
+        (False, 1, 6144, False, True, "lamport"),  # Lamport first where it runs
+        (False, 128, 6144, False, True, "lamport"),
+        (False, 129, 6144, False, True, "lamport"),
         (False, 16, 6144, False, False, "lamport"),
-        (False, 16, 2048, False, True, "gluon_fused"),  # power-of-2 hidden
-        (False, 16, 4096, False, True, "gluon_norm"),  # past 2048 where Lamport runs
-        (False, CAP + 1, 4096, False, True, "lamport"),
+        (False, 16, 1024, False, True, "lamport"),  # power-of-2 hidden too
+        (False, 16, 2048, False, True, "lamport"),
+        (False, 16, 4096, False, True, "lamport"),
+        (False, 16, 16384, False, True, "gluon_fused"),  # pow-2, past Lamport's hidden
         (False, 340, 6152, False, True, "gluon_norm"),  # not a Lamport hidden
         (False, 341, 6152, False, True, "custom_fused"),  # past 4 MiB
-        (True, 1, 6144, False, True, "gluon_norm"),
-        (True, CAP + 1, 6144, False, True, "lamport"),
+        (True, 1, 6144, False, True, "lamport"),
+        (True, 129, 6144, False, True, "lamport"),
         (True, 16, 6144, True, True, "lamport"),  # only Lamport has the bf16 out
         (True, 16, 6144, False, False, "lamport"),
-        (True, 16, 4096, False, True, "gluon_norm"),
+        (True, 16, 4096, False, True, "lamport"),
+        (True, 16, 6152, False, True, "gluon_norm"),  # not a Lamport hidden
         (True, 682, 6144, False, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
         (True, 683, 6144, False, True, "custom_fused"),
         (True, 513, 8192, False, True, "split"),
