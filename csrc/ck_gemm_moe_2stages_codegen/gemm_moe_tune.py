@@ -710,8 +710,8 @@ _GEN_DATA_1STAGE_KEYS = [
 
 
 def _grouped_padded_m(token):
-    # The grouped runtime module needs FlyDSL, so import it only when a
-    # grouped (gfx1250) tuning run actually normalizes its input rows.
+    # Import the gfx1250 grouped kernel module only when a grouped tuning run
+    # normalizes its input rows, not when other architectures load the tuner.
     from aiter.ops.flydsl.grouped_moe_gfx1250 import _get_padded_m
 
     return _get_padded_m(token)

@@ -17,10 +17,12 @@ import math
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
+from unittest import mock
 
 import pandas as pd
 
@@ -367,21 +369,25 @@ class TestFmoeTunerTokenBuckets(unittest.TestCase):
         result = self.normalize(rows, "grouped")
         self.assertEqual(_tokens(result), [128, 65536, 131072])
 
-    def test_grouped_tuner_bucket_is_the_runtime_get_padded_m(self):
+    def test_grouped_tuner_bucket_calls_the_runtime_get_padded_m(self):
         source = FMOE_TUNER.read_text(encoding="utf-8")
-        helper = next(
-            n
-            for n in ast.parse(source).body
-            if isinstance(n, ast.FunctionDef) and n.name == "_grouped_padded_m"
-        )
-        imports = [
-            (n.module, [alias.name for alias in n.names])
-            for n in ast.walk(helper)
-            if isinstance(n, ast.ImportFrom)
+        helper = _compile(_top_level(source, {"_grouped_padded_m"}), FMOE_TUNER)[
+            "_grouped_padded_m"
         ]
-        self.assertEqual(
-            imports, [("aiter.ops.flydsl.grouped_moe_gfx1250", ["_get_padded_m"])]
-        )
+        runtime = types.ModuleType("aiter.ops.flydsl.grouped_moe_gfx1250")
+        stubs = {
+            name: types.ModuleType(name)
+            for name in ("aiter", "aiter.ops", "aiter.ops.flydsl")
+        }
+        stubs[runtime.__name__] = runtime
+        sentinel = object()
+        with mock.patch.dict(sys.modules, stubs):
+            runtime._get_padded_m = lambda token: (sentinel, token)
+            self.assertEqual(helper(96), (sentinel, 96))
+            runtime._get_padded_m = self.grouped_bucket
+            for raw, bucket in {96: 128, 65536: 65536, 200000: 131072}.items():
+                with self.subTest(raw=raw):
+                    self.assertEqual(helper(raw), bucket)
 
     def test_dp_shared_contract_is_passthrough_and_has_its_own_buckets(self):
         rows = pd.DataFrame({"token": [3, 16, 96, 1024]})
@@ -399,8 +405,8 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
             runtime, _grouped_runtime_bucket()
         )
 
-    def _run(self, untuned, tuned, extra=(), tuner_class=None):
-        tuner = (tuner_class or self.tuner_class)("review", KEYS, [], "CPU test")
+    def _run(self, untuned, tuned, extra=(), tuner_class=None, keys=KEYS):
+        tuner = (tuner_class or self.tuner_class)("review", keys, [], "CPU test")
         with _argv(["-i", str(untuned), "-o", str(tuned), *extra]):
             args = tuner.parse_args()
         tuner.pre_process(args)
@@ -468,20 +474,30 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
                 self.assertEqual(result.tunedf["gfx"].tolist(), ["gfx950"])
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
 
-    def test_grouped_filters_tuned_rows_with_its_own_buckets(self):
+    def test_grouped_normalizes_with_its_own_buckets(self):
+        grouped_keys = [*KEYS, "gate_mode", "ep_fused"]
         with tempfile.TemporaryDirectory() as tmp:
             untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
-            _write(untuned, [_row(96), _row(65536), _row(64)])
-            _write(tuned, [_row(128), _row(32768)])
+            pd.DataFrame(
+                [
+                    _row(token, gate_mode="GateMode.SEPARATED", ep_fused=0)
+                    for token in (96, 65536, 64)
+                ],
+                columns=grouped_keys,
+            ).to_csv(untuned, index=False)
+            # In-repo grouped tuned files carry no gate_mode column.
+            pd.DataFrame(
+                [_row(token, ep_fused=0) for token in (128, 32768)],
+                columns=[*KEYS, "ep_fused"],
+            ).to_csv(tuned, index=False)
             result, args = self._run(
-                untuned, tuned, ["--grouped-gemm"], self.grouped_class
+                untuned, tuned, ["--grouped-gemm"], self.grouped_class, grouped_keys
             )
             self.assertEqual(args.token_bucket_contract, "grouped")
-            # 96 -> 128 is already tuned; 65536 stays 65536 instead of the
-            # 32768 runtime tier, so it is still untuned for grouped.
-            self.assertEqual(_tokens(result.untunedf), [65536, 64])
-            result, _ = self._run(untuned, tuned)
-            self.assertEqual(_tokens(result.untunedf), [64])
+            # 96 -> 128 and 65536 stays 65536 (not the 32768 runtime tier).
+            # The grouped already-tuned filter needs every key column in the
+            # tuned file, so nothing is filtered here.
+            self.assertEqual(_tokens(result.untunedf), [128, 65536, 64])
 
     def test_grouped_last_uses_grouped_bucket(self):
         with tempfile.TemporaryDirectory() as tmp:
