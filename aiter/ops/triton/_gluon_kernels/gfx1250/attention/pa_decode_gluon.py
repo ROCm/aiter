@@ -36,6 +36,11 @@ _pa_decode_gfx1250_repr = make_kernel_repr(
 
 
 @gluon.jit
+def _max2_combine(a1, a2, b1, b2):
+    return gl.maximum(a1, b1), gl.maximum(a2, b2)
+
+
+@gluon.jit
 def _issue_tile_load(
     tile_idx,
     buf,
@@ -228,7 +233,7 @@ def _process_tile(
     tile_v_scale,
     q_dot,
     m_i,
-    l_i,
+    l_acc,
     acc,
     k_smem,
     v_smem,
@@ -267,6 +272,7 @@ def _process_tile(
     DOT_K_LAYOUT: gl.constexpr,
     DOT_P_LAYOUT: gl.constexpr,
     DOT_V_LAYOUT: gl.constexpr,
+    DEFER_ROW_SUM: gl.constexpr,
 ):
     PAGES: gl.constexpr = TILE_SIZE // KV_BLOCK_SIZE if KV_GATHER else 1
     PAGE_TOKENS: gl.constexpr = TILE_SIZE // PAGES
@@ -310,11 +316,25 @@ def _process_tile(
     scores = gl.where(mask, scores, float("-inf"))
 
     # Online softmax in the log2 domain.
-    m_new = gl.maximum(m_i, gl.max(scores, axis=1))
+    if KV_QUANT_MODE == 1 and IS_FP8:
+        # One cross-warp reduction for the row max and the tile V scale max.
+        tile_max, v_scale_max = gl.reduce(
+            (scores, gl.zeros_like(scores) + tile_v_scale[None, :]),
+            axis=1,
+            combine_fn=_max2_combine,
+        )
+    else:
+        tile_max = gl.max(scores, axis=1)
+    m_new = gl.maximum(m_i, tile_max)
     m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
     alpha = gl.exp2(m_i - m_safe)
     p = gl.exp2(scores - m_safe[:, None])
-    l_i = l_i * alpha + gl.sum(p, axis=1)
+    if DEFER_ROW_SUM:
+        # Warps split the tile: add p per column and sum the row once, after
+        # the loop. This removes a cross-warp reduction from each tile.
+        l_acc = l_acc * alpha[:, None] + p
+    else:
+        l_acc = l_acc * alpha + gl.sum(p, axis=1)
 
     probability_scale = 1.0
     if KV_QUANT_MODE == 0:
@@ -325,14 +345,15 @@ def _process_tile(
             probability_scale = value_scale_value
     elif KV_QUANT_MODE == 1:
         if IS_FP8:
-            v_scale_max = gl.max(tile_v_scale, axis=0)
+            # v_scale_max holds the same value in each row.
             p = (
                 p
-                * (tile_v_scale * (float(FP8_MAX_VALUE) / (v_scale_max + 1e-8)))[
-                    None, :
-                ]
+                * tile_v_scale[None, :]
+                * (float(FP8_MAX_VALUE) / (v_scale_max + 1e-8))[:, None]
             )
-            probability_scale = v_scale_max / float(FP8_MAX_VALUE)
+            probability_scale = gl.convert_layout(
+                v_scale_max / float(FP8_MAX_VALUE), gl.SliceLayout(1, PV_LAYOUT)
+            )[:, None]
         else:
             p = p * tile_v_scale[None, :]
 
@@ -376,7 +397,7 @@ def _process_tile(
         acc = acc * alpha_pv[:, None] + probability_scale * pv
     else:
         acc = acc * alpha_pv[:, None] + pv
-    return m_new, l_i, acc
+    return m_new, l_acc, acc
 
 
 @gluon.jit(repr=_pa_decode_gfx1250_repr)
@@ -469,8 +490,10 @@ def _pa_decode_gluon_gfx1250(
     # (FP8 is slower so). Else warps split N: tokens for QK, value head for PV.
     if BLOCK_M >= 16 * NUM_WARPS and not IS_FP8:
         WARP_BASES: gl.constexpr = [[1, 0], [2, 0]]
+        DEFER_ROW_SUM: gl.constexpr = False
     else:
         WARP_BASES: gl.constexpr = [[0, 1], [0, 2]]
+        DEFER_ROW_SUM: gl.constexpr = True
     QK_LAYOUT: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
@@ -583,7 +606,11 @@ def _pa_decode_gluon_gfx1250(
         ).to(gl.float32)
 
     m_i = gl.full([BLOCK_M], float("-inf"), dtype=gl.float32, layout=ROW_QK)
-    l_i = gl.full([BLOCK_M], 0.0, dtype=gl.float32, layout=ROW_QK)
+    if DEFER_ROW_SUM:
+        # Per-column partial row sums; reduced once after the loop.
+        l_acc = gl.zeros([BLOCK_M, TILE_SIZE], dtype=gl.float32, layout=QK_LAYOUT)
+    else:
+        l_acc = gl.full([BLOCK_M], 0.0, dtype=gl.float32, layout=ROW_QK)
     acc = gl.zeros([BLOCK_M, VALUE_HEAD_SIZE_POW2], dtype=gl.float32, layout=PV_LAYOUT)
 
     block_tables_base = (
@@ -745,9 +772,9 @@ def _pa_decode_gluon_gfx1250(
                 TILE_SIZE,
             )
             gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
-            m_i, l_i, acc = _process_tile(
+            m_i, l_acc, acc = _process_tile(
                 tile_idx, i % NUM_BUFFERS, None, None, k_scales, v_scales, q_dot,
-                m_i, l_i, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
+                m_i, l_acc, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
@@ -755,6 +782,7 @@ def _pa_decode_gluon_gfx1250(
                 QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
                 SLIDING_WINDOW, False, True, KV_GATHER,
                 QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
+                DEFER_ROW_SUM,
             )  # fmt: skip
             if i + NUM_BUFFERS < num_tiles:
                 _issue_tile_load(
@@ -793,9 +821,9 @@ def _pa_decode_gluon_gfx1250(
                 )
                 gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 2 - j))
                 # The last tile can hold slots past the context: mask V.
-                m_i, l_i, acc = _process_tile(
+                m_i, l_acc, acc = _process_tile(
                     split_tile_start + i, i % NUM_BUFFERS, None, None, k_scales,
-                    v_scales, q_dot, m_i, l_i, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
+                    v_scales, q_dot, m_i, l_acc, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
@@ -804,6 +832,7 @@ def _pa_decode_gluon_gfx1250(
                 SLIDING_WINDOW,
                     j == NUM_BUFFERS - 2, True, KV_GATHER,
                     QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
+                DEFER_ROW_SUM,
                 )  # fmt: skip
     elif num_tiles > 0:
         # ==================== Small pages: register gather ====================
@@ -880,10 +909,10 @@ def _pa_decode_gluon_gfx1250(
                 KV_BLOCK_SIZE,
                 TILE_SIZE,
             )
-            m_i, l_i, acc = _process_tile(
+            m_i, l_acc, acc = _process_tile(
                 tile_idx, 0, gl.convert_layout(k_cur, DOT_K_LAYOUT),
                 gl.convert_layout(v_cur, DOT_V_LAYOUT), k_scales, v_scales, q_dot,
-                m_i, l_i, acc, None, None, block_tables_base, last_page, context_length,
+                m_i, l_acc, acc, None, None, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
@@ -891,7 +920,13 @@ def _pa_decode_gluon_gfx1250(
                 QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
                 SLIDING_WINDOW, False, False, False,
                 QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
+                DEFER_ROW_SUM,
             )  # fmt: skip
+
+    if DEFER_ROW_SUM:
+        l_i = gl.sum(l_acc, axis=1)
+    else:
+        l_i = l_acc
 
     # ==================== Output ====================
     out_cols = gl.arange(0, VALUE_HEAD_SIZE_POW2, layout=gl.SliceLayout(0, PV_LAYOUT))
