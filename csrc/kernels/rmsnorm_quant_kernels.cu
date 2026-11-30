@@ -28,6 +28,27 @@ namespace row_rmsnorm {
 
 using namespace row_utils;
 
+using u8x16 = opus::vector_t<uint8_t, 16>;
+
+// 16-byte buffer load / store at a byte offset: load_vector_nbytes / store_vector_nbytes on a byte gmem, so offsets
+// stay in bytes and no scaling is added
+__device__ __forceinline__ opus::gmem<uint8_t> make_buf(const void* base, uint32_t bytes)
+{
+    return opus::make_gmem(static_cast<const uint8_t*>(base), bytes);
+}
+
+template <int AUX>
+__device__ __forceinline__ opus::u32x4_t load16(opus::gmem<uint8_t>& g, int byte_off)
+{
+    return __builtin_bit_cast(opus::u32x4_t, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
+}
+
+template <int AUX>
+__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const opus::u32x4_t& v)
+{
+    store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
+}
+
 // out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
 // threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
 // its end load zeros and store nothing (buffer range check), as in add_rmsnorm_quant_kernel. The sum is reduced over

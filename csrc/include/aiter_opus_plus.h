@@ -1047,8 +1047,6 @@ OPUS_D void s_wait_all_dscnt(number<ds_cnt> = {})
 // Helpers of the kernels that hold whole bf16 rows in registers as 16-byte chunks.
 namespace row_utils {
 
-using u8x16 = opus::vector_t<uint8_t, 16>;
-
 // the two bf16 of a dword in fp32, and back with round-to-nearest-even on every arch (whatever
 // OPUS_FP32_to_BF16_DEFAULT the build sets)
 __device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
@@ -1087,25 +1085,6 @@ __device__ __forceinline__ float wave_bcast(float v, int lane)
         return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
     else
         return aiter_dpp::shuffle(v, lane, WS);
-}
-
-// 16-byte buffer load / store at a byte offset: load_vector_nbytes / store_vector_nbytes on a byte gmem, so offsets
-// stay in bytes and no scaling is added
-__device__ __forceinline__ opus::gmem<uint8_t> make_buf(const void* base, uint32_t bytes)
-{
-    return opus::make_gmem(static_cast<const uint8_t*>(base), bytes);
-}
-
-template <int AUX>
-__device__ __forceinline__ opus::u32x4_t load16(opus::gmem<uint8_t>& g, int byte_off)
-{
-    return __builtin_bit_cast(opus::u32x4_t, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
-}
-
-template <int AUX>
-__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const opus::u32x4_t& v)
-{
-    store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
 }
 
 } // namespace row_utils
