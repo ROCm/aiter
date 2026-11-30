@@ -3,12 +3,14 @@
 import copy
 import multiprocessing as mp
 import os
+import time
 from functools import wraps
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.profiler as tpf
+from torch.autograd import DeviceType
 
 from aiter import logger
 
@@ -266,6 +268,34 @@ def run_perftest(
         return func(*args, **kwargs)
 
     return worker(*args, **kwargs)
+
+
+def kernels_launched(fn, fresh=None, label="", pattern=""):
+    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
+    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
+    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
+    # expected one is taken as it is.
+    call = fn
+    for attempt in range(4):
+        if attempt:
+            logger.warning(
+                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
+                label,
+                attempt + 1,
+            )
+            call = fresh()
+            time.sleep(0.075)
+        torch.cuda.synchronize()
+        with tpf.profile(activities=[tpf.ProfilerActivity.CUDA]) as prof:
+            res = call()
+            torch.cuda.synchronize()
+        if attempt == 0:
+            out = res
+        events = prof.key_averages()
+        names = [e.key for e in events if pattern in e.key]
+        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
+            break
+    return out, names
 
 
 def log_args(func, *args, **kwargs):

@@ -4,21 +4,18 @@
 import argparse
 import itertools
 import os
-import time
 from unittest import mock
 
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from torch.autograd import DeviceType
-from torch.profiler import ProfilerActivity, profile
 
 import aiter
 import aiter.ops.rmsnorm as rmsnorm_ops
 from aiter import dtypes
 from aiter.jit.utils import chip_info
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
+from aiter.test_common import benchmark, checkAllclose, kernels_launched, perftest, run_perftest
 
 # rmsnorm() runs its whole-row kernels for bf16 rows of hidden <= 8192 (n % 8 == 0) on these archs, except rows that
 # are not whole 128-byte lines (n % 64 != 0 here) whose input (m * n * 2 bytes) fills the L2 (128 KiB per CU on
@@ -398,34 +395,6 @@ def test_rmsnorm2d_tail_dispatch_follows_device():
         chip_info.get_gfx_custom_op_core.cache_clear()
 
 
-def kernels_launched(fn, fresh=None, label="", pattern="row_rmsnorm"):
-    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
-    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
-    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
-    # expected one is taken as it is.
-    call = fn
-    for attempt in range(4):
-        if attempt:
-            aiter.logger.warning(
-                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
-                label,
-                attempt + 1,
-            )
-            call = fresh()
-            time.sleep(0.075)
-        torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            res = call()
-            torch.cuda.synchronize()
-        if attempt == 0:
-            out = res
-        events = prof.key_averages()
-        names = [e.key for e in events if pattern in e.key]
-        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
-            break
-    return out, names
-
-
 @benchmark()
 def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
     """aiter.rms_norm and the Opus RMSNorm (rms_norm_cu) against torch in fp32, on a contiguous or a row-strided
@@ -474,7 +443,7 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
         x2 = make_x()
         return lambda: aiter.rms_norm(x2, weight, 1e-5)
 
-    _, names = kernels_launched(lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=label)
+    _, names = kernels_launched(lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=label, pattern="row_rmsnorm")
     ok = not names if cfg is None else len(names) == 1 and is_kernel(names[0], cfg[0], cfg[1])
     assert ok, f"{label}: expected {'no row kernel' if cfg is None else f'{cfg[0]}{list(cfg[1])}'}, got {names}"
     return ret
