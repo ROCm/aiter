@@ -4552,8 +4552,7 @@ def _can_reroute_bf16_to_a16wmix(
 # checks and log lines in aiter/moev2/dispatch/resolver.py, each default branch in
 # aiter/moev2/dispatch/ranking.py. Mirror changes there or coordinate with the moev2
 # owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
-@functools.lru_cache(maxsize=2048)
-def get_2stage_cfgs(
+def _get_2stage_cfgs(
     token,
     model_dim,
     inter_dim,
@@ -6171,6 +6170,19 @@ def get_2stage_cfgs(
     )
 
 
+@functools.lru_cache(maxsize=2048)
+def _get_2stage_cfgs_per_cu(cu_num, *args, **kwargs):
+    return _get_2stage_cfgs(*args, **kwargs)
+
+
+def get_2stage_cfgs(*args, **kwargs):
+    """MOEMetadata of a call on the current GPU, cached per CU count."""
+    return _get_2stage_cfgs_per_cu(get_cu_num(), *args, **kwargs)
+
+
+get_2stage_cfgs.__wrapped__ = _get_2stage_cfgs
+
+
 # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 # Please do not modify this code without coordinating with the moev2 owners
 # (@qli88). See aiter/moev2/README.md.
@@ -6188,7 +6200,7 @@ def _default_cfg_2stages():
 
 
 moev2_tuned.share_default_table(_default_cfg_2stages)
-_get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
+_get_2stage_cfgs_cache_clear = _get_2stage_cfgs_per_cu.cache_clear
 
 
 def _clear_dispatch_caches():
