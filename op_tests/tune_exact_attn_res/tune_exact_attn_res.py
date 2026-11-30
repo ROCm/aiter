@@ -54,7 +54,7 @@ PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")  # data_mem: 0 finegrained (default) / 1 uncached data heap
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -753,6 +753,27 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok5)
+    if name == "k6":
+        # round 7: the stagger lever (stag) re-swept with geometry, per-phase workgroups and the read-loop knobs
+        params = (
+            Param.ordinal("nwg", (256, 320, 384, 448, 512)),
+            Param.ordinal("nwaves", (2, 4)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 64, 96, 128, 192)),
+            Param.ordinal("stag", (0, 2, 4, 7, 10, 14)),
+            Param.boolean("two_pass"),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+            Param.categorical("data_mem", (0, 1)),
+        )
+
+        def ok6(c):
+            if int(c["rs_wgs"]) and int(c["rs_wgs"]) >= int(c["nwg"]):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok6)
     raise ValueError(name)
 
 

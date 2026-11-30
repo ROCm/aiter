@@ -74,6 +74,13 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              first row, so the four groups of every owner issue their remote S rows out of step instead of all at
              once (link efficiency falls with outstanding bytes: 52.6 GB/s at ~0.25 MB, 43.7 at ~4 MB in flight,
              runs/1130_013716_exact_xgmi_bw0). Same bits.
+  ps_last    online loop over the bank rows first and ps last (online path): the row starts with its local bank
+             loads, the remote S (and the prefix) is issued right after the last bank-row load and scored / mixed in
+             after the bank rows. Loads retire in order, so in the default order every bank-row wait first waits
+             for the row's remote S, and all workgroups request S at the same moment of their row; here S is
+             outstanding only for the tail of the row and its latency hides behind the bank iterations. fp32
+             reassociation of the softmax (ps enters the running max / sum last); prefix_out bits unchanged;
+             tolerance gate.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -94,7 +101,7 @@ from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -150,6 +157,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         assert PS_ROUND, "ag: the copier stores bf16(prefix + S), which is the scored ps only with ps_round"
         assert not (ROWWISE or PF_S or PRE_BANK or SYNC1), "ag: grid-barrier row loop only"
         assert 1 <= AG < NWG and M <= AGF_ROWS and int(gbar) < AGF_SLOTS
+    PS_LAST = bool(kn.get("ps_last", 0))
+    assert not (PS_LAST and (TWO_PASS or PRE_BANK or PF_S or int(kn.get("ag", 0)))), "ps_last: online loop, no lookahead"
     STAG = int(kn.get("stag", 0))
     assert not (STAG and (ROWWISE or PF_S or PRE_BANK or int(kn.get("ag", 0)))), "stag: plain row loop only"
     CPIN = int(kn.get("cpin", 0))
@@ -571,7 +580,30 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 else:
                     psraw = _buffer_load(pout_buf, rbase + cols[k], ATOM_I32, fx.Int32)
                 o.append(masked(k, atom_bf16_to_f32(psraw)))
-            for k in range_constexpr(0 if AG else APT):
+            def issue_ps():
+                # prefix and S loads of this row (ps_last: issued after the last bank-row load)
+                return ([_buffer_load(pre_buf, rbase + cols[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)],
+                        [_ld16(s_base, s_row + atoms[k]) for k in range_constexpr(APT)])
+
+            def finish_ps(ld):
+                # ps = prefix + S exactly as the default path computes it, prefix_out stored
+                res = []
+                for k in range_constexpr(APT):
+                    p = atom_bf16_to_f32(ld[0][k])
+                    sv = atom_bf16_to_f32(ld[1][k])
+                    if const_expr(PS_ROUND):
+                        pb = atom_f32_to_bf16(p + sv)
+                        ps = masked(k, atom_bf16_to_f32(pb))
+                        if valids[k]:
+                            _buffer_store(pout_buf, rbase + cols[k], pb)
+                    else:
+                        ps = masked(k, p + sv)
+                        if valids[k]:
+                            _buffer_store(pout_buf, rbase + cols[k], atom_f32_to_bf16(ps))
+                    res.append(ps)
+                return res
+
+            for k in range_constexpr(0 if (AG or PS_LAST) else APT):
                 if const_expr(pre is not None):
                     praw = pre[0][k]
                 else:
@@ -624,6 +656,42 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         acc_o[k] = acc_o[k] + masked(k, atom_bf16_to_f32(raw[b][k])) * wn[b + 1]
                 o = acc_o
                 fin_slot = 1
+            elif const_expr(PS_LAST):
+                queue = [load_row(b) for b in range_constexpr(min(PF, nvb))]
+                ps_ld = issue_ps() if nvb <= PF else None
+                for b in range_constexpr(nvb):
+                    cur = queue.pop(0)
+                    if const_expr(b + PF < nvb):
+                        queue.append(load_row(b + PF))
+                        if const_expr(b + PF == nvb - 1):
+                            ps_ld = issue_ps()
+                    v = [masked(k, atom_bf16_to_f32(cur[k])) for k in range_constexpr(APT)]
+                    d, q = block_sum(dot_sq(v), slot(b), sb)
+                    with fx.fastmath("afn"):
+                        s = d * fmath.rsqrt(q * INV_H + EPS)
+                    if const_expr(b == 0):
+                        m = s
+                        acc = fx.Float32(1.0)
+                        o = v
+                    else:
+                        mn = (s > m).select(s, m)
+                        r = fmath.exp(m - mn)
+                        p = fmath.exp(s - mn)
+                        acc = acc * r + p
+                        o = [o[k] * r + v[k] * p for k in range_constexpr(APT)]
+                        m = mn
+                ops = finish_ps(ps_ld)
+                d, q = block_sum(dot_sq(ops), slot(nvb), sb)
+                with fx.fastmath("afn"):
+                    s = d * fmath.rsqrt(q * INV_H + EPS)
+                mn = (s > m).select(s, m)
+                r = fmath.exp(m - mn)
+                p = fmath.exp(s - mn)
+                acc = acc * r + p
+                o = [o[k] * r + ops[k] * p for k in range_constexpr(APT)]
+                inv = fx.Float32(1.0) / acc
+                o = [o[k] * inv for k in range_constexpr(APT)]
+                fin_slot = (nvb + 1) % 2
             else:
                 if const_expr(pre is not None):
                     queue = [pre[1][b] for b in range_constexpr(min(PF, nvb))]
