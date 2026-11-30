@@ -52,9 +52,11 @@ SENT_ROWS = 16
 SENT_VAL = 12345.0
 PROD = "prodca"
 
-GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")  # data_mem: 0 finegrained (default) / 1 uncached data heap
+GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
+# data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
+# CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -227,7 +229,7 @@ class Worker:
         if dm not in self.fzs:  # collective: every rank builds it on the same call
             from fused_ar_attnres_flydsl import FusedARAttnRes
             self.fzs[dm] = FusedARAttnRes(self.group, self.dev, self.rank, self.maxM * H, world=WORLD,
-                                          data_mem={1: "uncached"}[dm])
+                                          data_mem={1: "uncached", 2: "coarse_in", 3: "coarse"}[dm])
         self.fzs[dm].fused(inp[:n], P["prefix_in"][:n], P["bank"][:n, :nv], P["cw"], P["owf"], P["out"][:n],
                       P["pout"][:n], int(cfg["nwg"]), int(cfg["nwaves"]), seps, oeps, knobs,
                       eff_wpe(cfg), int(cfg.get("sched", 0)), int(cfg.get("_salt", 0)))

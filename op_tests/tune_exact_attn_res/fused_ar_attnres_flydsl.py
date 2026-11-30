@@ -94,6 +94,9 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
   cpown      the host copies only the other owners' rows into the registered input buffer (the peers never read this
              rank's own rows from it) and the reduce-scatter reads this rank's own rows straight from the input:
              a quarter less copy-in at TP4. Same bits.
+  rs_off     the reduce-scatter workgroups are bids rs_off .. rs_off + rs_wgs - 1 instead of the first rs_wgs (needs
+             rs_wgs < nwg, LDS reduce-scatter, no cpin): which CUs the latency-bound reduce-scatter shares with bpre
+             helpers (the dispatcher fills one workgroup per CU first, then the second ones). Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -114,7 +117,7 @@ from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -186,6 +189,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         assert BPRE == 1 and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
         assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or AG or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
             "bpre: grid-barrier online row loop only"
+    RS_OFF = int(kn.get("rs_off", 0))
+    assert RS_OFF == 0 or (RSW < NWG and RS_OFF + RSW <= NWG and not (CPIN or RS_DIRECT or ROWWISE)), "rs_off"
     P2W = int(kn.get("p2_wgs", 0)) or NWG
     assert 1 <= P2W <= NWG
     assert P2W == NWG or not (ROWWISE or PF_S or PRE_BANK or AG), "p2_wgs: plain row loop only"
@@ -329,7 +334,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             if const_expr(CPIN):
                 my_in = _buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]
 
-            if bid < fx.Int32(RSW):
+            rbid = bid - fx.Int32(RS_OFF)
+            if (bid >= fx.Int32(RS_OFF)) & (bid < fx.Int32(RS_OFF + RSW)):
                 itw = fx.Int32(0)
                 while itw < fx.Int32(ITER_R):
                     if const_expr(CPIN):
@@ -338,7 +344,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                             if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
                                 C.spin_until_ge_i32_system(faddr(cpf(bid, itw // fx.Int32(IPQ), tid)), flag, acquire=True)
                             rocdl.s_barrier()
-                    idxw = fx.Int32(START) + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
+                    idxw = fx.Int32(START) + rbid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
                     livew = idxw < fx.Int32(START + PART)
                     vw = _ld16(src_in, livew.select(idxw, fx.Int32(START)))
                     for e in range_constexpr(4):
@@ -527,13 +533,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 ha_ = tid + fx.Int32(k * THREADS)
                 hvalid = ha_ < fx.Int32(A_TOTAL)
                 hatoms.append(hvalid.select(ha_, fx.Int32(0)) if TAIL else ha_); hvalids.append(hvalid)
-            if bid >= fx.Int32(RSW):
+            hid = (bid < fx.Int32(RS_OFF)).select(bid, bid - fx.Int32(RSW))
+            if (bid < fx.Int32(RS_OFF)) | (bid >= fx.Int32(RS_OFF + RSW)):
                 hpre_b, hbank_b, hcw_b, how_b, hout_b, hpout_b = bufs()
                 hws_b = _buffer_ptr(_to_sgpr_i64(buf_base_i64(ws_ptr)), T.f32, 16)
                 hcws = [f32x8(hcw_b, hatoms[k] * fx.Int32(ATOM)) for k in range_constexpr(APT)]
                 hj = fx.Int32(0)
                 while hj < fx.Int32(HT):
-                    hrow = (bid - fx.Int32(RSW)) + hj * fx.Int32(NH)
+                    hrow = hid + hj * fx.Int32(NH)
                     if hrow < fx.Int32(M):
                         bank_partial(hrow, hj, hatoms, hvalids, hcws, hbank_b, hws_b)
                     hj = hj + fx.Int32(1)
