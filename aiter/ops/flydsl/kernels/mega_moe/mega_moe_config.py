@@ -345,6 +345,11 @@ class FusedStage2Knobs:
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
     route_i8: bool = False
+    # Large-input fused kernel (with skip_pad, GEMM2 block_m half the Stage1 sort_block_m): when the plan takes the
+    # skewed-routing ready queue (GEMM1 m-tiles in payload completion order), GEMM2 claims m-blocks in GEMM1
+    # completion order from a per-launch done queue, and the early GEMM2 CTAs leave GEMM1 at their limit there too,
+    # so a hot expert's GEMM2 overlaps GEMM1 instead of starting after it. Other launches are unchanged.
+    done_order: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1591,6 +1596,7 @@ def _tune_v41_flash_ep4_large(config: MegaMoEConfig) -> MegaMoEConfig:
             fold_tail=16,
             nt_single=True,
             route_i8=True,
+            done_order=True,
         ),
     )
 
