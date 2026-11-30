@@ -294,6 +294,7 @@ def _build_fp8(
             block_m,
             batch_interleave_group,
             return_lse,
+            out_dtype,
         ),
     )
     return launch
