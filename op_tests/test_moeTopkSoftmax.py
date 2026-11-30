@@ -389,7 +389,6 @@ def test_grouped_topk_stable(
     topk_group=1,
     bias_dtype=None,
     strided_input=False,
-    ref_experts=None,
     unaligned_input=False,
 ):
     mode_id = {"biased": 0, "sigmoid": 1, "softmax": 2}[mode]
@@ -401,7 +400,8 @@ def test_grouped_topk_stable(
         "all_nan": 4,
         "masked_scores": 5,
         "all_zero_sigmoid": 6,
-        "forty_way_tie": 7,
+        "thirty_two_way_tie": 7,
+        "forty_way_tie": 8,
     }[pattern]
     torch.manual_seed(
         5632 + token * 17 + expert * 3 + topk + mode_id * 1009 + pattern_id * 101
@@ -411,9 +411,9 @@ def test_grouped_topk_stable(
     if pattern == "all_equal":
         gating.zero_()
         bias.zero_()
-    elif pattern == "sixteen_way_tie":
+    elif pattern in ("sixteen_way_tie", "thirty_two_way_tie"):
         gating.fill_(-4)
-        gating[:, -16:] = 0
+        gating[:, -(16 if pattern == "sixteen_way_tie" else 32) :] = 0
         bias.zero_()
     elif pattern == "one_finite":
         gating.zero_()
@@ -539,10 +539,14 @@ def test_grouped_topk_stable(
     else:
         if num_expert_group != 1:
             raise AssertionError("the padded legacy reference needs one expert group")
-        legacy_experts = ref_experts or expert + 4
-        legacy_gating = torch.full((token, legacy_experts), -torch.inf, dtype=dtype)
+        # Pad until ceil(E / 64) leaves AITER_TOPK_REG_LAUNCH_EPLS, so the reference is LDS;
+        # every E a wave32 EPL covers lies in one of those ranges.
+        padded = expert + 4
+        while -(-padded // 64) in (2, 3, 4, 6, 8, 14, 16, 32):
+            padded += 4
+        legacy_gating = torch.full((token, padded), -torch.inf, dtype=dtype)
         legacy_gating[:, :expert] = gating
-        legacy_bias = torch.full((legacy_experts,), -torch.inf, dtype=dtype)
+        legacy_bias = torch.full((padded,), -torch.inf, dtype=dtype)
         legacy_bias[:expert] = bias
         legacy_w = make_output(dtypes.fp32)
         legacy_ids = make_output(dtypes.i32)
@@ -1066,6 +1070,17 @@ stable_cases = [
     (1, 256, 8, dtypes.bf16, "biased", True, "all_equal", False),
     (1, 256, 8, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
     (1, 256, 8, dtypes.bf16, "biased", False, "sixteen_way_tie", False),
+    (1, 256, 8, dtypes.fp32, "biased", True, "thirty_two_way_tie", True),
+    (1, 256, 8, dtypes.fp32, "biased", False, "thirty_two_way_tie", False),
+    # topk > 8 with n_cand == 16: the unrolled rank tier, serial renorm loop.
+    (1, 256, 16, dtypes.bf16, "biased", True, "sixteen_way_tie", False),
+    # EPL == 8 (E=512), the BALLOT_SLOTS boundary, with a 32-way tie.
+    (1, 512, 8, dtypes.fp32, "biased", True, "thirty_two_way_tie", False),
+    # topk == AITER_TOPK_REG_MIN_TOPK, so n_cand < 8 leaves dead lanes in the rank and renorm.
+    (1, 256, 4, dtypes.bf16, "biased", True, "random", False),
+    # Odd EPL with a tail (E=192) and a masked last round (E=200).
+    (1, 192, 8, dtypes.bf16, "biased", True, "random", False),
+    (1, 200, 8, dtypes.bf16, "biased", True, "random", False),
     (1, 256, 8, dtypes.bf16, "sigmoid", True, "random", False),
     (1, 256, 8, dtypes.bf16, "sigmoid", True, "sixteen_way_tie", False),
     (1, 256, 8, dtypes.bf16, "sigmoid", False, "sixteen_way_tie", False),
@@ -1088,6 +1103,9 @@ stable_cases = [
     (1, 256, 8, dtypes.bf16, "sigmoid", False, "all_zero_sigmoid", False),
     # gfx1250 topk_reg_kernel at wave32 with 40 tied candidates, two slots a lane.
     (64, 256, 8, dtypes.bf16, "softmax", True, "forty_way_tie", False),
+    (64, 128, 8, dtypes.bf16, "biased", True, "forty_way_tie", False),
+    # At E=252 topk_reg_kernel masks its last round.
+    (64, 252, 8, dtypes.bf16, "softmax", True, "random", False),
     # gfx1250 multi-wave register path: E = 128 * waves, topk <= 17 (HERD's
     # top-(K + 1) for K = 16).
     (160, 896, 16, dtypes.bf16, "biased", True, "random", True),  # Kimi-K3 router
@@ -1115,13 +1133,6 @@ fp32_bias_cases = [
     (64, 512, 16, dtypes.fp16, "biased", False, "random", False),
     (64, 1024, 4, dtypes.fp16, "biased", True, "forty_way_tie", False),
 ]
-# References padded to 260 experts, which take the LDS kernel at either wave
-# size (E + 4 would take topk_reg_kernel at wave64, not for E=128 at wave32).
-# At E=252 topk_reg_kernel masks its last round.
-ref260_cases = [
-    (64, 128, 8, dtypes.bf16, "biased", True, "forty_way_tie", False),
-    (64, 252, 8, dtypes.bf16, "softmax", True, "random", False),
-]
 # On gfx1250, logits and bias one element past an aligned base still take the
 # multi-wave kernel, which reads them with unaligned vector loads; the last case
 # takes its fallback, which reloads the row.
@@ -1136,7 +1147,6 @@ df = pd.DataFrame(
         test_grouped_topk_stable(*case, bias_dtype=dtypes.fp32, strided_input=True)
         for case in fp32_bias_cases
     ]
-    + [test_grouped_topk_stable(*case, ref_experts=260) for case in ref260_cases]
     + [
         test_grouped_topk_stable(*case, bias_dtype=bias_dtype, unaligned_input=True)
         for case, bias_dtype in unaligned_cases
