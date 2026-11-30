@@ -119,6 +119,19 @@ def test_a_dry_run_reads_its_own_cu_count_not_an_earlier_one_s():
         assert _device_arch_and_cu("cuda:0") == ("gfx950", 128)
 
 
+def test_a_replay_batch_holds_one_cu_count(monkeypatch):
+    monkeypatch.setattr(replay, "_JOBS_PER_WORKER", 4)
+    jobs = [
+        {"n": n, "k": 4096, "m": m, "cu_num": cu}
+        for n in (64, 128)
+        for m in (1, 2, 3)
+        for cu in (128, 256)
+    ]
+    batches = replay._batches(jobs)
+    assert all(len({job["cu_num"] for job in batch}) == 1 for batch in batches)
+    assert sorted(map(repr, itertools.chain(*batches))) == sorted(map(repr, jobs))
+
+
 def test_the_dry_run_builds_capture_scoped_scratch_without_asking_hip(monkeypatch):
     """A split-K GEMM's cached semaphores ask HIP which capture the stream is in;
     with the GPUs hidden that fails, and a replay never captures."""
