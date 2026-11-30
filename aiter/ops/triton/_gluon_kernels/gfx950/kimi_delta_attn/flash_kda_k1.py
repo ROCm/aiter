@@ -11,8 +11,8 @@ from aiter.ops.triton._gluon_kernels.common.utils import (
     sigmoid_log2,
     sum_combine,
 )
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.fast_launch import fast_launch
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 _BLK1: gl.constexpr = gl.BlockedLayout([1], [64], [2], [0])
 # One whole C = 32 column per thread, for the gate's cumulative sum.

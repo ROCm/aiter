@@ -112,6 +112,15 @@ inline bool topk_gating_vwave_arch()
     return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx1250"; });
 }
 
+// The wave64 single-wave path is measured on gfx950 only.
+inline bool topk_gating_gfx950_vwave_arch()
+{
+    static SynchronizedCache<int, bool> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
+}
+
 // E=512 prefill_n is measured on gfx942 and gfx950. Other archs (gfx1201,
 // gfx1250, ...) stay on the smem fallback until benchmarked.
 // Cached: get_gpu_arch() re-queries the driver on every call.
@@ -684,11 +693,11 @@ __device__ __forceinline__ void loadv(const T* p, T* out)
 // lane on a tie, of each lane's best list front, lowest g on a tie. A list
 // that runs out yields (-inf, id 0, weight 0), as an exhausted lane does in the
 // multiwave argmax. The renorm sum is summed in selection order. No LDS, no
-// barrier. Requires blockDim.x == 32 and topk <= MAXK. VEC_LOAD: the logit
+// barrier. Requires blockDim.x == WARP_SIZE and topk <= MAXK. VEC_LOAD: the logit
 // rows and the bias are aligned to WPT elements.
 //
-// WPT == 1 is topk_gating_kernel_opt on wave32 (strided, one list per lane,
-// same lowest-lane tie order), with the same results. Fewer, longer lists
+// WPT == 1 also serves wave64: it is the register kernel's strided layout,
+// with the same lowest-lane tie order and results. Fewer, longer lists
 // select faster; WPT only sets the order among equal scores (by e % C).
 template <typename DTYPE_I,
           typename DTYPE_B,
@@ -709,7 +718,7 @@ __global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_
                                              const int num_shared_experts,
                                              const int* __restrict__ num_valid_rows)
 {
-    constexpr int LANES = 32;
+    constexpr int LANES = WARP_SIZE;
     constexpr int G     = WPT;             // lists per lane
     constexpr int C     = G * LANES;       // experts per chunk
     constexpr int EPT   = NUM_EXPERTS / C; // list length
@@ -731,6 +740,16 @@ __global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_
 #pragma unroll
         for(int i = 0; i < EPT; i++)
             loadv<VEC_LOAD, G>(correction_bias + i * C + G * lane_id, bias[i]);
+    }
+
+    // Preserve the wave64 register path's early exit for padded rows.
+    if constexpr(LANES == 64)
+    {
+        if(write_if_pad_row(num_valid_rows, token_idx, input_ptr,
+                            topk_weights + token_idx * stride_tk,
+                            topk_ids + token_idx * stride_tk,
+                            NUM_EXPERTS, topk, num_shared_experts))
+            return;
     }
 
     float vals[G][EPT];
@@ -779,8 +798,13 @@ __global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_
             }
         }
         const float max_val   = multithread_reduce_max_dpp<LANES>(cv);
+#if defined(__GFX9__)
+        const uint64_t at_max = __ballot(cv == max_val);
+        const int win_lane   = (at_max != 0) ? __builtin_ctzll(at_max) : 0;
+#else
         const unsigned at_max = static_cast<unsigned>(__ballot(cv == max_val));
         const int win_lane    = (at_max != 0) ? __builtin_ctz(at_max) : 0;
+#endif
 
         const int wg       = __builtin_amdgcn_readlane(cg, win_lane);
         const float weight = __builtin_bit_cast(
@@ -820,7 +844,7 @@ __global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_
     if constexpr(need_renorm)
         out_scale = routed_scaling_factor / fmaxf(sum, RENORM_SUM_FLOOR);
 
-    const bool pad = is_pad_row(num_valid_rows, token_idx);
+    const bool pad = LANES == 64 ? false : is_pad_row(num_valid_rows, token_idx);
     if(lane_id < topk)
     {
         topk_weights[token_idx * stride_tk + lane_id] = pad ? 0.0f : my_w * out_scale;
@@ -854,10 +878,63 @@ __global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_
 // reachable, where the ballot is empty and needs a guard.
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float readlane_f32(float v, int lane)
+{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), lane));
+}
+
+// __shfl_xor(v, OFF) without ds_bpermute for OFF < 32.
+template <int OFF>
+__device__ __forceinline__ float lane_xor(float v)
+{
+#if defined(__GFX9__)
+    const int x = __builtin_bit_cast(int, v);
+    if constexpr(OFF == 1)
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+    else if constexpr(OFF == 2)
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+    else if constexpr(OFF == 4) // row_shl:4 into banks 0 and 2, row_shr:4 into banks 1 and 3
+    {
+        const int r = __builtin_amdgcn_mov_dpp(x, 0x104, 0xf, 0x5, true);
+        return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(r, x, 0x114, 0xf, 0xa, true));
+    }
+    else if constexpr(OFF == 8) // row_ror:8
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0x128, 0xf, 0xf, true));
+    else if constexpr(OFF == 16) // ds_swizzle bit mode, xor_mask 0x10
+        return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x401f));
+    else
+#endif
+        return __shfl_xor(v, OFF);
+}
+
+// Same pairing order as the __shfl_xor butterfly from N / 2 down to 1.
+template <int N, typename Op>
+__device__ __forceinline__ float xor_butterfly(float v, Op op)
+{
+    if constexpr(N > 32)
+        v = op(v, lane_xor<32>(v));
+    if constexpr(N > 16)
+        v = op(v, lane_xor<16>(v));
+    if constexpr(N > 8)
+        v = op(v, lane_xor<8>(v));
+    if constexpr(N > 4)
+        v = op(v, lane_xor<4>(v));
+    if constexpr(N > 2)
+        v = op(v, lane_xor<2>(v));
+    if constexpr(N > 1)
+        v = op(v, lane_xor<1>(v));
+    return v;
+}
+
 template <int THREADS_PER_ROW>
 __device__ __forceinline__ int subwarpArgmaxLane(float& val)
 {
-    const float max_val = multithread_reduce_max_dpp<THREADS_PER_ROW>(val);
+    float max_val;
+    if constexpr(THREADS_PER_ROW == WARP_SIZE)
+        max_val = readlane_f32(multithread_reduce_max_dpp<THREADS_PER_ROW, false>(val),
+                               THREADS_PER_ROW - 1);
+    else
+        max_val = multithread_reduce_max_dpp<THREADS_PER_ROW>(val);
 
     constexpr uint64_t GROUP_MASK =
         (THREADS_PER_ROW >= 64) ? ~0ull : ((1ull << THREADS_PER_ROW) - 1);
@@ -875,8 +952,16 @@ template <int THREADS_PER_ROW>
 __device__ __forceinline__ int subwarpArgmax(float& val, float& orig, int& idx)
 {
     const int winner = subwarpArgmaxLane<THREADS_PER_ROW>(val);
-    orig             = __shfl(orig, winner, THREADS_PER_ROW);
-    idx              = __shfl(idx, winner, THREADS_PER_ROW);
+    if constexpr(THREADS_PER_ROW == WARP_SIZE)
+    {
+        orig = readlane_f32(orig, winner);
+        idx  = __builtin_amdgcn_readlane(idx, winner);
+    }
+    else
+    {
+        orig = __shfl(orig, winner, THREADS_PER_ROW);
+        idx  = __shfl(idx, winner, THREADS_PER_ROW);
+    }
     return winner;
 }
 
@@ -1133,9 +1218,13 @@ void topk_gating_kernel_prefill(
 #pragma unroll
         for(int i = 1; i < VPT; i++)
             local_max = fmaxf(local_max, row_chunk[i]);
-#pragma unroll
-        for(int off = THREADS_PER_ROW >> 1; off >= 1; off >>= 1)
-            local_max = fmaxf(local_max, __shfl_xor(local_max, off));
+        // NaNs are scrubbed above, so the max is order-independent.
+        if constexpr(THREADS_PER_ROW == WARP_SIZE)
+            local_max = readlane_f32(
+                multithread_reduce_max_dpp<THREADS_PER_ROW, false>(local_max), THREADS_PER_ROW - 1);
+        else
+            local_max = xor_butterfly<THREADS_PER_ROW>(local_max,
+                                                       [](float a, float b) { return fmaxf(a, b); });
 
         float local_sum = 0.0f;
 #pragma unroll
@@ -1152,9 +1241,8 @@ void topk_gating_kernel_prefill(
             row_chunk[i] = ex;
             local_sum += ex;
         }
-#pragma unroll
-        for(int off = THREADS_PER_ROW >> 1; off >= 1; off >>= 1)
-            local_sum += __shfl_xor(local_sum, off);
+        local_sum =
+            xor_butterfly<THREADS_PER_ROW>(local_sum, [](float a, float b) { return a + b; });
 
         // local_max == -Inf means the row had no valid expert at all. Every diff
         // is then -Inf - -Inf = NaN, which the +Inf case above reads as ex = 1.0,
@@ -1799,10 +1887,14 @@ void topk_gating_launch(const topk_gating_params& p)
             return;                                                         \
         }
             // E=384: WPT=2 (EPT=6) measured fastest on gfx1250 up to T=1024 (WPT=4
-            // and WPT=1 are 5-15% slower); above that prefill_n takes over.
+            // and WPT=1 are 5-15% slower). The single-wave kernel takes every T on
+            // gfx1250: one wave per token and no cross-token work, so it stays ahead
+            // of prefill_n (TPW=1) at large T too, and E=384 gets one tie order at
+            // every T as E=64/128/256 do. Other wave32 targets keep the multiwave
+            // kernel to T=1024, then prefill_n.
+            _DISPATCH_WAVE32_VWAVE_KERNEL(384, 2)
             if(num_tokens <= 1024)
             {
-                _DISPATCH_WAVE32_VWAVE_KERNEL(384, 2)
                 _DISPATCH_WAVE32_MULTIWAVE_KERNEL(384, 4)
             }
             // E=256 WPT=8 (EPT=1) is a low-token decode win on gfx1250 (measured
@@ -1832,6 +1924,17 @@ void topk_gating_launch(const topk_gating_params& p)
             _DISPATCH_WAVE32_VWAVE_KERNEL(128, 1)
             _DISPATCH_WAVE32_VWAVE_KERNEL(256, 1)
 #undef _DISPATCH_WAVE32_VWAVE_KERNEL
+            // gfx950: shift the six-entry lane lists instead of indexing them
+            // with a runtime cursor. Same register layout and tie order.
+            if constexpr(SF == SCORE_SQRTSOFTPLUS)
+            {
+                if(num_experts == 384 && topk <= 8 && topk_gating_gfx950_vwave_arch())
+                {
+                    if(need_renorm) { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, true, SF, false) }
+                    else            { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, false, SF, false) }
+                    return;
+                }
+            }
             _DISPATCH_REG_KERNEL(64)
             _DISPATCH_REG_KERNEL(128)
             _DISPATCH_REG_KERNEL(256)

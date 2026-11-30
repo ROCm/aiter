@@ -69,12 +69,12 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     input_guard,
     tensor_cache,
 )
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.fast_launch import fast_launch
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
     prepare_chunk_indices,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 
@@ -109,9 +109,11 @@ AITER_FDA_SCAN_PREFETCH: bool = os.getenv("AITER_FDA_SCAN_PREFETCH", "1").lower(
 )
 
 DEVICE_ARCH = arch_info.get_arch()
-_GLUON_ARCH_OK: bool = DEVICE_ARCH in ("gfx950", "gfx1250")
-_GLUON_K2C_ARCH_OK: bool = DEVICE_ARCH in ("gfx950", "gfx1250")
-_SCAN_PREFETCH: bool = AITER_FDA_SCAN_PREFETCH and DEVICE_ARCH == "gfx1250"
+# gfx1250-strict uses the same TDM / scan-prefetch path as gfx1250.
+_IS_GFX1250_FAMILY = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+_GLUON_ARCH_OK: bool = DEVICE_ARCH in ("gfx950", "gfx1250", "gfx1250-strict")
+_GLUON_K2C_ARCH_OK: bool = DEVICE_ARCH in ("gfx950", "gfx1250", "gfx1250-strict")
+_SCAN_PREFETCH: bool = AITER_FDA_SCAN_PREFETCH and _IS_GFX1250_FAMILY
 
 _LOGGED_ROUTES: set = set()
 
@@ -1389,10 +1391,14 @@ def _build_segments(
     return desc, off, len(chunk_base), max_per_seq
 
 
-_prepare_fast = fast_launch(_flash_kda_prepare_kernel)
-_segment_fast = fast_launch(_flash_kda_segment_kernel)
-_seg_scan_fast = fast_launch(_flash_kda_seg_scan_kernel)
-_seg_scan_prefetch_fast = fast_launch(_flash_kda_seg_scan_prefetch_kernel)
+# key_shapes=False: the heuristics of these kernels only test arguments for
+# None, and their autotune keys hold ints, bools and dtypes, not shapes.
+_prepare_fast = fast_launch(_flash_kda_prepare_kernel, key_shapes=False)
+_segment_fast = fast_launch(_flash_kda_segment_kernel, key_shapes=False)
+_seg_scan_fast = fast_launch(_flash_kda_seg_scan_kernel, key_shapes=False)
+_seg_scan_prefetch_fast = fast_launch(
+    _flash_kda_seg_scan_prefetch_kernel, key_shapes=False
+)
 
 
 def _check_paged_state_cache(
@@ -1579,7 +1585,7 @@ def flash_kda_fwd(
     use_gluon_k1 = use_gluon_k1 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
     use_gluon_k2 = use_gluon_k2 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
     if checkpoint_offsets is not None and not (
-        gluon_pipeline or (use_gluon_k2 and DEVICE_ARCH == "gfx1250")
+        gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
     ):
         raise NotImplementedError(
             "FlashKDA writes prefill checkpoints only on the Gluon pass C"
@@ -1602,7 +1608,7 @@ def flash_kda_fwd(
         and g.is_contiguous()
         and v.is_contiguous()
     ):
-        tdm = DEVICE_ARCH == "gfx1250"
+        tdm = _IS_GFX1250_FAMILY
         q, stride_q = _tdm_operand(q, tdm and use_gluon_k1)
         k, stride_k = _tdm_operand(k, tdm and use_gluon_k1)
         g, stride_g = _tdm_operand(g, tdm and use_gluon_k1)
@@ -1667,7 +1673,7 @@ def flash_kda_fwd(
     n_chunks_max = max(triton.cdiv(eos - bos, C) for bos, eos in seqs)
     nchs = [triton.cdiv(eos - bos, C) for bos, eos in seqs]
     if chunks_per_seg is None:
-        split = gluon_pipeline or (use_gluon_k2 and DEVICE_ARCH == "gfx1250")
+        split = gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
         chunks_per_seg = _choose_chunks_per_seg(
             n_chunks_max, N, H, V, nchs if split else None, split
         )
@@ -1712,11 +1718,11 @@ def flash_kda_fwd(
     # here when unsegmented; segmented, it is settled once the segment count is
     # known.
     use_gluon_k2a = use_gluon_k2 and segmented
-    use_gluon_k2c = gluon_pipeline or (use_gluon_k2 and DEVICE_ARCH == "gfx1250")
+    use_gluon_k2c = gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
     ws_beta = None
 
     if use_gluon_k1:
-        if DEVICE_ARCH == "gfx1250":
+        if _IS_GFX1250_FAMILY:
             from aiter.ops.triton._gluon_kernels.gfx1250.kimi_delta_attn.flash_kda_k1 import (
                 gluon_k1_prepare,
             )
@@ -1892,7 +1898,7 @@ def flash_kda_fwd(
     }
 
     if use_gluon_k2a or use_gluon_k2c:
-        if DEVICE_ARCH == "gfx1250":
+        if _IS_GFX1250_FAMILY:
             from aiter.ops.triton._gluon_kernels.gfx1250.kimi_delta_attn import (
                 flash_kda_k2 as _g2,
             )
@@ -1915,7 +1921,7 @@ def flash_kda_fwd(
         A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
-        if use_gluon_k2a and DEVICE_ARCH == "gfx1250":
+        if use_gluon_k2a and _IS_GFX1250_FAMILY:
             seg_ids = _scanned_segs(seg_lens, dev)
             sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
             _g2.gluon_k2_ab_fused(
@@ -2011,7 +2017,7 @@ def flash_kda_fwd(
         use_gluon_k1, use_gluon_k2a if segmented else None, use_gluon_k2c, C, K, V
     )
     if use_gluon_k2c:
-        if DEVICE_ARCH == "gfx1250":
+        if _IS_GFX1250_FAMILY:
             sched = _k2_gluon_schedule(V, num_segs, H, "k2_c_gluon", wide=norm)
             arch_args = {
                 "beta_raw": beta,
