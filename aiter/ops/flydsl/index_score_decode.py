@@ -25,6 +25,8 @@ from .index_score_prefill import nvfp4_index_inputs_supported
 from .kernels.index_score_decode_nvfp4_gfx1250 import (
     FLAT_MAX_BLOCKS,
     MAX_BLOCKS,
+    PLAN_MODES,
+    PLAN_STRIDE,
     MAX_ROWS,
     compile_index_score_decode_nvfp4,
     flat_lds_bytes,
@@ -91,6 +93,25 @@ def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device)
     return full[..., :max_block]
 
 
+def index_score_decode_plan_rows(
+    batch: int, max_block: int, workgroups: int | None = None, ring: int = FLAT_RING
+) -> int:
+    """Plan rows (workgroups) of the flat scorer's launch for this batch and
+    block bound: a ``plan`` buffer needs ``[rows, PLAN_STRIDE]`` int32."""
+    if workgroups is None:
+        workgroups = flat_workgroups_per_cu(ring) * get_cu_num()
+    return flat_programs(batch, max_block, workgroups)
+
+
+def index_score_decode_plan_buffer(
+    batch: int, max_block: int, device, workgroups: int | None = None, ring: int = FLAT_RING
+) -> torch.Tensor:
+    """An int32 ``[rows, PLAN_STRIDE]`` buffer for the flat scorer's plan rows
+    (``plan_mode="store"`` / ``"load"``)."""
+    rows = index_score_decode_plan_rows(batch, max_block, workgroups, ring)
+    return torch.empty(rows, PLAN_STRIDE, dtype=torch.int32, device=device)
+
+
 def decode_score_programs(batch: int, blocks: int, workgroups: int) -> int:
     """Workgroups a request: the batch's share of ``workgroups``, and enough
     that a workgroup's chunk (``ceil(blocks / P)``) fits its 64-block window."""
@@ -110,6 +131,8 @@ def index_score_decode_nvfp4(
     workgroups: int | None = None,
     ring: int = 4,
     flat: bool = False,
+    plan: torch.Tensor | None = None,
+    plan_mode: str = "",
 ) -> None:
     """``score[h, b * max_query_len + t, blk]`` for the first
     ``ceil(seq_lens[b] / 128)`` blocks of every request (at most what ``score``
@@ -123,6 +146,14 @@ def index_score_decode_nvfp4(
     workgroup budget, ``WORKGROUPS_PER_CU`` a compute unit by default; ``ring``:
     LDS slots a wave; ``flat``: the length-proportional plan (a ragged batch's
     long requests get proportionally more workgroups). None changes a score.
+
+    ``plan`` / ``plan_mode`` (flat only): ``"store"`` writes the launch's plan
+    rows into ``plan`` (int32 ``[>= rows, PLAN_STRIDE]``,
+    :func:`index_score_decode_plan_buffer`); ``"load"`` reads them instead of
+    planning, for later calls with the same ``seq_lens`` / ``block_table``
+    contents, batch, block bound and launch options (the layers of a decode
+    step after the first): their copies start one dependent load after entry.
+    The caller orders a store before its loads (one stream). Same scores.
 
     Raises ``ValueError`` on a layout :func:`index_score_decode_nvfp4_supported`
     declines and on metadata the kernel cannot address; what only the device
@@ -193,8 +224,24 @@ def index_score_decode_nvfp4(
     programs = (flat_programs if flat else decode_score_programs)(
         batch, max_block, workgroups
     )
+    if plan_mode not in PLAN_MODES or (plan_mode and not flat):
+        raise ValueError(f"plan_mode must be one of {PLAN_MODES}, and set only with flat")
+    if plan_mode and (
+        plan is None
+        or plan.dtype != torch.int32
+        or plan.device != dev
+        or plan.dim() != 2
+        or plan.shape[0] < programs
+        or plan.shape[1] != PLAN_STRIDE
+        or not plan.is_contiguous()
+        or plan.data_ptr() % 16
+    ):
+        raise ValueError(
+            f"plan must be a contiguous, 16 B aligned int32 [>= {programs}, "
+            f"{PLAN_STRIDE}] tensor on the query's GPU"
+        )
     compiled = compile_index_score_decode_nvfp4(
-        heads=heads, query_len=max_query_len, ring=ring, flat=flat
+        heads=heads, query_len=max_query_len, ring=ring, flat=flat, plan=plan_mode
     )
     _run_compiled(
         compiled["launch"],
@@ -204,6 +251,7 @@ def index_score_decode_nvfp4(
         ptr_arg(block_table, fx.Int32),
         ptr_arg(seq_lens, fx.Int32),
         ptr_arg(score, fx.Float32),
+        ptr_arg(plan if plan_mode else seq_lens, fx.Int32),
         *strides,
         max_block,
         programs,
@@ -392,11 +440,14 @@ def index_topk_decode_nvfp4(
     block_page_stride: int = 1,
     workgroups: int | None = None,
     ring: int = FLAT_RING,
+    plan: torch.Tensor | None = None,
+    plan_mode: str = "",
 ) -> None:
     """The decode indexer: :func:`index_score_decode_nvfp4` on its flat plan
     into ``score`` (a plane from :func:`index_topk_decode_score_plane`, made
     for the call: its live blocks are overwritten), then
-    :func:`index_select_decode`; arguments as there. Graph-safe."""
+    :func:`index_select_decode`; arguments as there (``plan`` / ``plan_mode``:
+    the scorer's plan rows). Graph-safe."""
     index_score_decode_nvfp4(
         idx_q,
         payload,
@@ -409,6 +460,8 @@ def index_topk_decode_nvfp4(
         workgroups=workgroups,
         ring=ring,
         flat=True,
+        plan=plan,
+        plan_mode=plan_mode,
     )
     index_select_decode(
         score,

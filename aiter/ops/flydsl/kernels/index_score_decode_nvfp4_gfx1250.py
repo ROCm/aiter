@@ -64,6 +64,13 @@ THREADS = WAVE * WAVES
 MAX_ROWS = 32  # (index head, query row) pairs a request: two 16-row WMMA tiles
 MAX_BLOCKS = 64  # blocks a workgroup owns at most (two block-table VGPRs)
 FLAT_MAX_BLOCKS = 128  # the same under the flat plan (four VGPRs)
+# A flat workgroup's plan row (``plan="store"`` writes it, ``"load"`` reads it):
+# [0, 4) blocks, request, first block, request length; [32, 160) the window's
+# page ids. A wave reads it as five lane-indexed loads issued together, the
+# meta from the first one's lanes 0-3.
+PLAN_META = 32
+PLAN_STRIDE = PLAN_META + FLAT_MAX_BLOCKS
+PLAN_MODES = ("", "store", "load")
 
 
 def flat_lds_bytes(ring: int) -> int:
@@ -153,7 +160,7 @@ def _lds_i32(base_u8, off, n):
 
 @functools.cache
 def compile_index_score_decode_nvfp4(
-    *, heads: int, query_len: int, ring: int = 4, flat: bool = False
+    *, heads: int, query_len: int, ring: int = 4, flat: bool = False, plan: str = ""
 ):
     """Launcher for (index heads, query rows a request); ``ring``: LDS slots
     (blocks in flight + 1) a wave.
@@ -168,7 +175,15 @@ def compile_index_score_decode_nvfp4(
     order and workgroups past the last split exit. A long request gets proportionally
     more workgroups, so a ragged batch fills the machine as an even one does.
     ``G >= batch * (ceil(blocks / FLAT_MAX_BLOCKS) + 1)`` keeps ``S`` within
-    the window (:func:`flat_programs`)."""
+    the window (:func:`flat_programs`).
+
+    ``plan`` (flat only): ``"store"`` also writes each workgroup's plan row
+    (its blocks, request, first block, the request's length and the window's
+    page ids; :data:`PLAN_STRIDE` int32 a workgroup) to the ``plan`` argument;
+    ``"load"`` reads that row instead of planning: the step's later layers
+    (same lengths, block table and grid) start their copies one dependent load
+    after entry instead of three. The same workgroups score the same blocks
+    either way."""
     ql = query_len
     rows = heads * ql
     nqt = (rows + 15) // 16  # 16-row query tiles
@@ -176,10 +191,13 @@ def compile_index_score_decode_nvfp4(
         raise ValueError(f"heads * query_len must be in [1, {MAX_ROWS}], got {rows}")
     if not 2 <= ring <= 8:
         raise ValueError("ring must be in [2, 8]")
+    if plan not in PLAN_MODES or (plan and not flat):
+        raise ValueError(f"plan must be one of {PLAN_MODES}, and set only with flat")
     RING = ring
     name = f"index_score_decode_nvfp4_d128_h{heads}_q{ql}_ring{ring}" + (
         "_flat" if flat else ""
     )
+    name += {"": "", "store": "_pst", "load": "_pld"}[plan]
     NB = FLAT_MAX_BLOCKS if flat else MAX_BLOCKS  # a workgroup's window
     RING_BYTES = WAVES * RING * SLOT
     PART = NB * 32
@@ -203,6 +221,7 @@ def compile_index_score_decode_nvfp4(
         arg_bt: fx.Pointer,  # [batch, >= blocks] i32
         arg_len: fx.Pointer,  # [batch] i32
         arg_out: fx.Pointer,  # [heads, >= batch * ql, >= blocks] f32
+        arg_plan: fx.Pointer,  # [G, PLAN_STRIDE] i32 (flat plan rows; unused without plan)
         i32_q_tok: fx.Int32,
         i32_q_head: fx.Int32,
         i32_kd_page: fx.Int32,
@@ -254,7 +273,31 @@ def compile_index_score_decode_nvfp4(
             live = (live < zero).select(zero, live)
             return (live < i32_blocks).select(live, i32_blocks)
 
-        if const_expr(flat):
+        wg = fx.Int32(gpu.block_id("x"))
+        plan_i = fx.recast_iter(fx.Int32, arg_plan)
+        plan_row = fx.Int64(wg) * fx.Int64(PLAN_STRIDE)
+        pre_windows = None
+        if const_expr(plan == "load"):
+            # ---- the step's plan row, written by its first launch: the meta
+            # and the window's page ids are one round trip, issued together.
+            row_lanes = [
+                fx.Int32(plan_i[plan_row + fx.Int64(32 * h) + fx.Int64(lane)])
+                for h in range_constexpr(1 + NB // 32)
+            ]
+            pre_windows = row_lanes[1:]
+
+            # Raw readlane: the meta sits in lanes 0-3 of the first load; the
+            # plan's values are wave-uniform (SGPRs), as the planning path's.
+            def meta(k):
+                return fx.Int32(
+                    rocdl.readlane(T.i32, fx.as_ir_value(row_lanes[0]), fx.as_ir_value(fx.Int32(k)))
+                )
+
+            nblk = meta(0)
+            b = meta(1)
+            start = meta(2)
+            length = meta(3)
+        elif const_expr(flat):
             # ---- the flat plan (see the builder), every wave on its own --
             batch = i32_programs
             G = fx.Int32(gpu.grid_dim.x)
@@ -332,6 +375,17 @@ def compile_index_score_decode_nvfp4(
             nblk = live_end - start
             nblk = (nblk < chunk).select(nblk, chunk)
             nblk = hit.select(nblk, zero)
+            if const_expr(plan == "store"):
+                # this workgroup's plan row: the meta here, the page ids after
+                # the window is loaded
+                if tid == zero:
+                    fx.ptr_store(
+                        fx.Vector.from_elements([nblk, b, start, length], dtype=fx.Int32),
+                        fx.recast_iter(
+                            fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 16),
+                            fx.add_offset(plan_i, plan_row),
+                        ),
+                    )
         else:
             length = fx.Int32(lens[b])
             live_end = live_of(length)
@@ -352,8 +406,21 @@ def compile_index_score_decode_nvfp4(
         min_cutoff = length - ql + 1
         first_masked = ((min_cutoff - PAGE) >> 7) + 1
         mid = (first_masked < zero).select(zero, first_masked)
-        if nblk > zero:
-            windows = load_windows(block_of)
+        # A loaded plan runs the body for an empty row too (no copy is issued,
+        # no score is stored): a branch on the row's meta would let the
+        # compiler sink the page-id loads behind it, a second round trip.
+        body = nblk > zero
+        if const_expr(plan == "load"):
+            body = True
+        if body:
+            if const_expr(plan == "load"):
+                windows = pre_windows
+            else:
+                windows = load_windows(block_of)
+            if const_expr(plan == "store"):
+                if wave == zero:
+                    for h in range_constexpr(NB // 32):
+                        plan_i[plan_row + fx.Int64(PLAN_META + 32 * h) + fx.Int64(lane)] = windows[h]
             # query rows (issued after the block table: loads return in order)
             q_raw = []
             for jj in range_constexpr(JH):
@@ -641,6 +708,7 @@ def compile_index_score_decode_nvfp4(
         arg_bt: fx.Pointer,
         arg_len: fx.Pointer,
         arg_out: fx.Pointer,
+        arg_plan: fx.Pointer,
         i32_q_tok: fx.Int32,
         i32_q_head: fx.Int32,
         i32_kd_page: fx.Int32,
@@ -667,6 +735,7 @@ def compile_index_score_decode_nvfp4(
             arg_bt,
             arg_len,
             arg_out,
+            arg_plan,
             i32_q_tok,
             i32_q_head,
             i32_kd_page,
