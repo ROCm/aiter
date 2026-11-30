@@ -4,28 +4,28 @@
 """gfx942 A8W4 MoE (FlyDSL): FP8 per-token activations x MXFP4 weights, BF16 in and out.
 
 ``prepare_moe_a8w4_ptpc_weight`` converts standard MXFP4 MoE weights once (at load time) into the private layout
-of ``kernels/moe_gemm_2stage/gfx9_fp8/common_a8w4.py``. ``flydsl_moe_a8w4_ptpc`` runs the whole MoE. Token counts
-up to ``DECODE_MAX_M`` (``DECODE_WIDE_MAX_M`` for the ``DECODE_WIDE_HIDDEN`` sizes) skip the sorting and use the decode
-kernels of ``gfx9_fp8/decode_a8w4.py`` when they support
-the shape (Gate/Up per route, Down per token summing its routes in the workgroup and writing BF16; activations
-quantized inside the kernels or by a row kernel). From ``DECODE_DEDUP_MIN_H`` hidden on (padded I a multiple of
-128) and for the ``DECODE_WIDE_HIDDEN`` sizes the decode path reads each expert's weights once per group of its
-routes instead (``gfx9_fp8/decode_dedup_a8w4.py``; the Down then adds the routes into the zeroed output with BF16x2
-atomics), and runs up to ``DECODE_DEDUP_MAX_M`` tokens while at most 1.5 routes fall on an expert. Larger token
+of ``kernels/moe_gemm_2stage/gfx9_fp8/common_a8w4.py``. ``flydsl_moe_a8w4_ptpc`` runs the whole MoE. Few tokens
+skip the sorting and use the decode kernels of ``gfx9_fp8/decode_a8w4.py`` when they support the shape (Gate/Up per
+route, Down per token summing its routes in the workgroup and writing BF16; activations quantized inside the kernels
+or by a row kernel): below hidden 4096 while the Gate/Up grid stays below ``DECODE_MAX_WGS`` workgroups, other hidden
+sizes up to ``DECODE_MAX_M`` tokens, the ``DECODE_WIDE_HIDDEN`` sizes up to ``DECODE_WIDE_MAX_M`` (their Gate/Up reads
+each expert's weights once per pair of its routes from ``DECODE_WIDE_DEDUP_MIN_M`` tokens on,
+``gfx9_fp8/decode_dedup_a8w4.py``). Larger token
 counts with at most ``STREAM_MAX_ROWS`` rows per expert (M * topk / E; ``STREAM_MAX_ROWS_WIDE`` for hidden >= 4096,
-``STREAM_MAX_ROWS_H5120`` for hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of
-blocks of 64 quantizes the intermediate) use the weight-streaming kernels of ``gfx9_fp8/stream_a8w4.py``: one prep
-launch sorts the routes into small blocks, quantizes the input and (for the atomic Down) zeroes the output, the
-Gate/Up writes SiLU(gate) * up (with larger blocks quantized to FP8 in the same kernel), and the Down either adds
-each route into the output with BF16x2 atomics or writes the routes for ``a8w4_route_sum`` (blocks of 64 without
-the atomic Down take the prefill Down from hidden 4096 on). The rest run the prefill kernels: the sorting (the
-streaming prep up to ``PREFILL_PREP_MAX_ROUTES`` routes from hidden 2560 on, else Opus ``moe_sorting`` and a
-per-row FP8 quantization of the input that sets ``loc_ids`` to -1), the A8W4 Gate/Up kernel (SiLU(gate) * up ->
-f32, optionally with the DeepSeek-V4.1 SwiGLU limit), per-row FP8 quantization of the intermediate, the A8W4 Down
-kernel (routing weight applied; it also records each route's sorted row in ``loc_ids``) and ``sorted_sum``. The
+``STREAM_MAX_ROWS_H5120`` for hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_H5120_NARROW`` there below padded I
+512, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of
+blocks of 64 quantizes the intermediate; from padded I 512 on at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS``
+where the Down's tile of blocks of 64 does not fit in LDS) use the
+weight-streaming kernels of ``gfx9_fp8/stream_a8w4.py``: one prep launch sorts the routes into small blocks,
+quantizes the input and zeroes the output, the Gate/Up writes SiLU(gate) * up (with larger blocks quantized to FP8 in
+the same kernel), and the Down adds each route into the output with BF16x2 atomics. The rest run the prefill kernels:
+the streaming path's prep (sorting into blocks of ``block_m`` rows, the FP8 input and ``loc_ids``), the A8W4 Gate/Up
+kernel (SiLU(gate) * up -> f32, optionally with the DeepSeek-V4.1 SwiGLU limit), per-row FP8 quantization of the
+intermediate, the A8W4 Down kernel (routing weight applied; it writes the routes by sorted row and records each
+route's sorted row in ``loc_ids``) and ``a8w4_route_sum``, which adds every token's routes. The
 calls issue no host synchronization. A routing id of -1 masks its route (ATOM's padding rows): no tier reads its
 weights or adds it (the decode kernels load through zero-byte views and leave it out of the deduplication plan, the
-sortings drop it).
+prep does not sort it).
 
 ``aiter.fused_moe`` is the other entry: ``prepare_moe_a8w4_ptpc_weight`` tags the ``w1`` / ``w2`` it returns with the
 attribute ``WEIGHT_TAG`` (as ``shuffle_weight`` sets ``is_shuffled``), and ``fused_moe(hidden_states, weight.w1,
@@ -38,30 +38,35 @@ pointing here.
 A shared expert in FP8 with per-row scales (DeepSeek-V4.1-Flash) joins the weight as expert E, after the E routed
 experts (``prepare_moe_a8w4_ptpc_weight(..., shared_w1=..., shared_w1_scale=..., shared_w2=..., shared_w2_scale=...)``,
 the E385 / topk-7 convention of ATOM and aiter's FHMoE): routing tensors then have one more column, the last, that
-holds E. Up to ``DECODE_SHARED_MIXED_MAX_M`` tokens, when the routed experts take the per-route decode kernels (and,
-where the fold below is possible too, up to ``DECODE_SHARED_MIXED_MAX_WORK``, in a tensor-parallel layer
-``DECODE_SHARED_MIXED_TP_MAX_WORK``), the shared expert runs as one more route
-of the same two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights feed the MFMA directly,
-``_fused_moe_decode_mixed``); a tensor-parallel layer's calls that would fold it into the slot-pair decode Down take,
-up to ``DECODE_SHARED_PAIR_TP_MAX_M`` tokens, the mixed Gate/Up and that Down with the shared expert's FP8 Down in one
-more wave (``_mixed_pair_decode``). Otherwise the routed experts run as above on the other
-columns (the tier decided on them alone). Where the routed path allows it (``_shared_fold_tier``: the slot-pair decode
-Down, streaming, prefill from ``SHARED_FOLD_PREFILL_MIN_M``, up to ``SHARED_FOLD_MAX_M`` tokens, the row limit of the
-GEMMs below) the shared expert is folded into the routed path's last
-reduction (``_SharedFold``): two FlyDSL FP8 GEMMs (aiter's preshuffle GEMM, ``_shared_gemm``) on the routed path's FP8
-input with ``gfx9_fp8/shared_a8w4.py`` between them, on a side stream up to ``SHARED_FOLD_DUAL_STREAM_MAX_M`` tokens,
-write its weighted output where ``a8w4_route_sum`` / ``sorted_sum`` add it as one more route, or into the output that
-the routed Down then adds onto. Elsewhere it runs ATOM's split (aiter's per-token FP8 quantization,
-``gemm_a8w8_bpreshuffle``, ``silu_and_mul`` and ``gemm_a8w8_bpreshuffle`` again, ``_shared_split``), on a side stream up
-to ``SHARED_DUAL_STREAM_MAX_M`` tokens, and is added with its routing weight.
+holds E. Up to ``DECODE_SHARED_MIXED_MAX_M`` tokens, while tokens times routed topk times padded I stay within
+``DECODE_SHARED_MIXED_MAX_WORK`` and the routed experts take the decode tier, the shared expert runs as one more route
+of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights feed the MFMA directly,
+``_fused_moe_decode_mixed``). Otherwise the routed experts run as above on the other columns (the tier decided on them
+alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
+in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
+aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
+``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 the tile of the least estimated time from its
+rounds of workgroups on the CUs, ``_shared_down``) on the routed path's FP8 input with
+``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
+tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
+one more route (prefill), or into the output that the routed Down then adds onto (the decode tier's slot-pair Down,
+the streaming tier's atomic Down).
+
+A tensor-parallel layer (``mega_moe_tp_gfx942``) calls ``_flydsl_moe_a8w4_ptpc_tp`` with ``_TPHooks``: the hooks
+replace the last kernels of the decode, streaming and prefill tiers with kernels that also sum across the ranks, cap
+the decode tier, take rows the layer quantized, and select a few tensor-parallel kernel variants (the streaming
+Down's route rows in place of its atomics, zero-padded I skipped, token chunks of the prefill tier); without hooks
+every kernel and its compiled code are the single-GPU op's.
 """
 
+import contextlib
 import functools
 import inspect
 import math
 import numbers
 import os
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -79,9 +84,13 @@ from .kernels.moe_gemm_2stage.gfx9_fp8 import (
 from .kernels.moe_gemm_2stage.gfx9_fp8 import common_a8w4 as layout
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
 from .kernels.moe_gemm_2stage.gfx9_fp8.gemm1_a8w4 import compile_a8w4_gemm1
-from .kernels.moe_gemm_2stage.gfx9_fp8.moe_reduce import sorted_sum
 from .kernels.moe_gemm_2stage.gfx9_fp8.quant_a8w4 import compile_row_quant_fp8
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import (
+    _run_compiled,
+    current_raw_stream,
+    current_stream_arg,
+    ptr_arg,
+)
 
 __all__ = [
     "MoeA8W4PtpcWeight",
@@ -96,25 +105,42 @@ _E8M0_DTYPES = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
 _E8M0_NAN = 255
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
 _MAX_BYTES = 1 << 31
-# Token counts up to this use the decode kernels (no sorting, one workgroup per route / token).
-DECODE_MAX_M = 32
-# The decode path quantizes activations in separate row kernels instead of inside every workgroup:
-# Down's intermediate rows from DECODE_PREQUANT_MIN_M tokens on, Gate/Up's token rows from
-# DECODE_GATEUP_PREQUANT_MIN_WGS Gate/Up workgroups (M * topk * I / 16) on.
+# Hidden sizes below 4096 take the decode kernels (no sorting: a workgroup per route and 16 Gate/Up channels, one per
+# token in Down) while the per-route Gate/Up grid, M * topk * padded I / 16 workgroups, stays below DECODE_MAX_WGS
+# (Qwen TP2 / TP4, E513 topk 11, I 320 / 192: up to M 11 / 19), the streaming kernels beyond (blocks of 16). Measured in
+# one process against the decode kernels (Gate/Up on pre-quantized rows from DECODE_MAX_WGS workgroups on), streaming /
+# decode: TP2 M 12 / 16 / 24 / 32 0.95 / 0.95 / 0.90 / 0.85x the routed experts' summed kernel time (CUDA graph replay
+# M 12 / 16 / 32 0.90 / 0.89 / 0.77x), TP4 M 20 / 22 / 24 / 32 1.00 / 0.97 / 0.97 / 0.89x (graph M 20 / 24 / 32 0.87 /
+# 0.86 / 0.78x); below the limit the decode kernels are faster (TP2 M 8 1.07x, TP4 M 16 0.99-1.03x streamed).
+DECODE_MAX_WGS = 2560
+# Other hidden sizes (from 4096 on, DECODE_WIDE_HIDDEN aside) take the decode kernels up to DECODE_MAX_M tokens, with
+# the Down that quantizes its rows at every M (MiMo TP8 / TP4, H 4096 E256 topk 8, I 256 / 512), the streaming
+# kernels beyond. Measured in one process, streaming / decode: TP8 M 8 / 10 / 12 / 16 1.02 / 1.07 / 1.01 / 0.94x the
+# summed kernel time but 0.94 / 0.92 / 0.84 / 0.80x under CUDA graph replay, TP4 1.04 / 1.08 / 1.02 / 0.94x and 0.94 /
+# 0.96 / 0.91 / 0.83x (from M 8 on graph replay favours streaming more than the kernel times favour decode); at M 6 / 7
+# streaming took 1.19 / 1.10x (TP8) and 1.02-1.08 / 1.01x (TP4) the summed kernel time of the decode kernels. The Down
+# that quantizes its rows takes 0.84-0.97x the summed kernel time of the slot-pair Down at M 4-7.
+DECODE_MAX_M = 7
+# The decode path quantizes activations in separate row kernels instead of inside every workgroup: Down's
+# intermediate rows from DECODE_PREQUANT_MIN_M tokens on (the slot-pair Down; below hidden 4096 and for the
+# DECODE_WIDE_HIDDEN sizes), Gate/Up's token rows from DECODE_MAX_WGS Gate/Up workgroups on.
 DECODE_PREQUANT_MIN_M = 4
-DECODE_GATEUP_PREQUANT_MIN_WGS = 2560
-DECODE_DOWN_PQ_WAVES = 3
 # Hidden sizes above 4096 that take the decode kernels (the Gate/Up decode then stages the FP8 token row in two
-# rounds of 16-byte pieces); measured: DeepSeek-V4.1 TP4 (H5120). Other hidden sizes above 4096 take prefill.
+# rounds of 16-byte pieces); measured: DeepSeek-V4.1 TP4 (H5120). Other hidden sizes above 4096 stream (or prefill).
 DECODE_WIDE_HIDDEN = (5120,)
 # From DECODE_WIDE_DEDUP_MIN_M tokens on, those hidden sizes deduplicate the decode Gate/Up by expert
-# (``decode_dedup_a8w4``, DECODE_WIDE_DEDUP_WAVES waves) and keep the per-token slot-pair Down (padded I = 576 is no
-# multiple of 128 for the dedup Down). Measured at H5120 E384 topk 6 against the per-route kernels: M4 / 8 / 16 / 32
-# 1.03x / 0.985x / 0.967x / 0.95x the time (8 waves 7-11% slower).
+# (``decode_dedup_a8w4``: pairs of an expert's routes, 4 waves) and keep the per-token slot-pair Down (padded I =
+# 576). Measured at H5120 E384 topk 6 against the per-route kernels: M4 / 8 / 16 / 32 1.03x / 0.985x / 0.967x / 0.95x
+# the time (8 waves 7-11% slower).
 DECODE_WIDE_DEDUP_MIN_M = 8
-DECODE_WIDE_DEDUP_WAVES = 4
-# Those hidden sizes take the decode path up to DECODE_WIDE_MAX_M tokens (``_decode_max_m``; above DECODE_MAX_M at most
-# DECODE_DEDUP_MAX_M, the plan's limit, while at most 1.5 routes fall on an expert), the streaming kernels beyond.
+# From this topk * padded I on the deduplicated Gate/Up issues only its first decode_a8w4.GATEUP_PREFETCH_PAIRS block
+# pairs' loads before staging the token rows (each further pair as the MFMA loop consumes one), below it all of them.
+# Measured against the other choice (frozen benchmark, same-GPU ABBA, two to three rounds): the main TP4 layer
+# (6 * 576) M 8 / 10 and the routed ds_tp4 M 8 take 0.93x / 0.94x / 0.97x the time of all pairs first, the MTP TP4
+# layer (3 * 576) M 8 0.94x the time of 6 pairs first (M 10 the same); the main / MTP TP8 layers (6 * 320, 3 * 320)
+# M 8 / 10 0.97-1.00x the time with 6 pairs first.
+DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I = 3072
+# Those hidden sizes take the decode path up to DECODE_WIDE_MAX_M tokens, the streaming kernels beyond.
 # Measured in one process at H5120 against the streaming kernels (sorting blocks of 16, 16-byte weight loads), streaming
 # / decode: the DeepSeek-V4.1 main TP4 / main TP8 / MTP TP4 / MTP TP8 layers with the folded shared expert (CUDA graph
 # replay of 19-24 routings, up to three runs) at M 9 1.03 / 1.05 / 1.02 / 1.01x, M 10 1.00-1.01 / 0.98-0.99 / 1.00 /
@@ -125,65 +151,49 @@ DECODE_WIDE_DEDUP_WAVES = 4
 # own ds_tp4 M 16 / 32 0.93 / 0.83x (same-GPU ABBA against DECODE_WIDE_MAX_M = 32, three rounds; its decode M 16 is
 # bimodal, 150-171 us, the streaming 151 us).
 DECODE_WIDE_MAX_M = 10
-# From DECODE_DEDUP_MIN_M tokens on, for hidden sizes from DECODE_DEDUP_MIN_H on and padded I a multiple of 128,
-# the decode Down reads each expert's weights once per DECODE_DEDUP_GROUP of its routes and adds into the
-# zeroed output with BF16x2 atomics (``decode_dedup_a8w4``; DECODE_DEDUP_DOWN_BLOCKS 16-channel blocks per
-# wave). While tokens times padded I stay below DECODE_DEDUP_GATEUP_MIN_MI the per-route Gate/Up writes the plan
-# and zeroes the output and Down quantizes its intermediate rows itself (two kernels); from it on a kernel that
-# quantizes x writes the plan, Gate/Up is deduplicated too and a row kernel quantizes the intermediate (the
-# repeated quantization in Down and the per-route Gate/Up cost more than that kernel with more work; MiMo TP8
-# I=256 from M12, TP4 I=512 from M6).
-DECODE_DEDUP_MIN_M = 2
-DECODE_DEDUP_MIN_H = 4096
-# Routes per group: 2 up to DECODE_DEDUP_PAIR_MAX_M tokens (fewer staged rows; an expert rarely has three
-# routes), DECODE_DEDUP_GROUP beyond.
-DECODE_DEDUP_GROUP = 3
-DECODE_DEDUP_PAIR_MAX_M = 16
-DECODE_DEDUP_DOWN_BLOCKS = 2
-DECODE_DEDUP_GATEUP_MIN_MI = 3072
-# The deduplicated Gate/Up splits K over 4 waves per workgroup, over 8 up to DECODE_DEDUP_GATEUP_WIDE_MAX_M
-# tokens (MiMo TP8 M12 / M16 3% faster; with more tokens 3-5% slower).
-DECODE_DEDUP_GATEUP_WIDE_MAX_M = 16
-# From this topk * padded I on the deduplicated Gate/Up issues only its first decode_a8w4.GATEUP_PREFETCH_PAIRS block
-# pairs' loads before staging the token rows (each further pair as the MFMA loop consumes one), below it all of them.
-# Measured in one process against all pairs first: DeepSeek-V4.1 layers under CUDA graph replay (the folded shared
-# expert's chain beside them), main TP4 (6 * 576) M 8 / 16 0.96x / 0.95x the time, but MTP TP8 (3 * 320) M 8 / 16
-# 1.03x / 1.05x, main TP8 (6 * 320) M 8 / 16 1.03x / 0.98x and MTP TP4 (3 * 576) 1.10x / 0.97x; routed alone (eager)
-# main TP4 M 8 / 16 / 32 0.98x, MiMo (8 * 256, 8 * 512) within 1%.
-DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I = 3072
-# Above DECODE_MAX_M tokens the dedup decode path still runs, up to DECODE_DEDUP_MAX_M tokens, while the mean
-# routes per expert (M * topk / E) stay at or below 1.5 (MiMo E256 topk 8: M <= 48; streaming beyond).
-DECODE_DEDUP_MAX_M = 64
-# Above DECODE_MAX_M tokens the weight-streaming kernels run while the mean rows per expert
-# (M * topk / E) stay at or below this, the prefill kernels (TILE_K 128) beyond: measured crossover
-# between 22.0 and 24.7 rows per expert for TP2 and TP4 alike (E513, topk 11: M = 1024 / 1152); with blocks of 64
-# Qwen TP2 (I=320) streams 27% slower at 33 and 44 rows.
-STREAM_MAX_ROWS = 22
-# The same with hidden >= 4096, with the atomic streaming Down (MiMo TP8) and without (MiMo TP4): measured in one
-# process against the prefill kernels, 48 rows (M1536) 0.94x / 1.00x the time, 64 rows (M2048) 1.04x / 1.03x.
-STREAM_MAX_ROWS_WIDE = 48
+# Above the decode tier the weight-streaming kernels run while the mean rows per expert
+# (M * topk / E) stay at or below this, the prefill kernels (TILE_K 128) beyond: Qwen TP2 (E513, topk 11, I 320), one
+# process, the bench's routed protocol, streaming / prefill at 24.7 / 33 / 43.9 rows (M1152 / 1536 / 2048) 0.95 / 0.96
+# / 0.93x the time, at 87.8 rows (M4096) 1.00x (cached weights, as the dispatch would load them there).
+STREAM_MAX_ROWS = 44
+# The same with hidden >= 4096 (MiMo TP8, I 256; padded I >= 512 at most STREAM_MAX_ROWS, ``_stream_max_rows``): one
+# process, the bench's routed protocol, streaming (cached weights from a block of rows per expert on,
+# ``_fused_moe_stream``) / prefill at 64 / 128 / 256 rows (M2048 / 4096 / 8192) 0.97 / 0.97 / 0.98x the time, at 512 /
+# 1024 rows (M16384 / 32768) 0.99 / 1.04x.
+STREAM_MAX_ROWS_WIDE = 256
 # The same for hidden 2560 to 4095 (measured at 2560) when the Gate/Up of blocks of 64 quantizes the intermediate
 # itself (``_stream_fused_quant``, Qwen TP4 I=192): 33 / 44 / 55 rows (M1536 / 2048 / 2560) 0.96x / 0.92x / 0.98x.
 STREAM_MAX_ROWS_FUSED_QUANT = 56
-# Most mean rows per expert sorted in blocks of 32 (more: blocks of 64).
+# Most mean rows per expert sorted in blocks of 32 (more: blocks of 64), and from padded I 512 on the most the
+# streaming kernels take where the Down's tile of blocks of 64 does not fit in LDS (I_pad > 960, ``_stream_max_rows``).
+# Where it fits, the eight-wave Down of ``_stream_down_kernel`` streams blocks of 64 up to STREAM_MAX_ROWS rows: the
+# bench against the prefill kernels (same-GPU ABBA, streaming / prefill): MiMo TP4 M1024 (32 rows) 0.98x, the MTP TP4
+# layer (CUDA graph) M1280 / 1365 (30 / 32 rows) 0.97 / 0.96x; at 64 rows (MiMo TP4 M2048) the prefill kernels stay
+# faster (about 1.03x). Below padded I 512 blocks of 64 stream with the atomic Down (MiMo TP8, Qwen TP2, Qwen TP4, the
+# MTP TP8 layer up to M1365: the prefill kernels instead 1.02-1.04x / 1.07x / 1.10x / 1.05x the time).
 STREAM_BM32_ROWS = 28
 # Smallest sorting block whose streaming Gate/Up of zero-padded weights (``_TPHooks.unpad``) quantizes the
 # intermediate itself (``_stream_quant``); smaller blocks run the light waves over the real 16-row blocks and the row
 # kernel. Measured in one process against the fused tile over all of the padded I, Qwen TP4 (I 160 padded to 192):
 # blocks of 32 M640 / 768 / 1024 / 1280 0.967x / 0.969x / 0.979x / 0.987x the time, blocks of 64 M2048 1.028x.
 STREAM_UNPAD_QUANT_MIN_BM = 64
-# Whether the streaming Down adds its routes into the output with BF16x2 atomics (``_stream_atomic``): 1 while padded
-# I < 512, 0 never, 2 always (diagnostics).
-STREAM_ATOMIC = 1
-# 16-row weight blocks the streaming Down keeps in flight (it loads them in pairs: half as many block pairs) with
-# sorting blocks of 64 rows, and with smaller sorting blocks (STREAM_DOWN_PREFETCH_SMALL: one pair ahead, fewer VGPRs;
-# measured against 4 in one process: Qwen TP2 M48 0.81x, MiMo TP8 M512 0.91x, DeepSeek TP4 M64-256 0.98x the Down's
-# time, MiMo TP8 M1024 with blocks of 64 1.05x).
+# 16-row weight blocks the streaming Down issues ahead of the pair it multiplies, with sorting blocks of 64 rows and
+# with smaller ones (STREAM_DOWN_PREFETCH_SMALL: one pair ahead, fewer VGPRs; measured against 4 in one process: Qwen
+# TP2 M48 0.81x, MiMo TP8 M512 0.91x, DeepSeek TP4 M64-256 0.98x the Down's time, MiMo TP8 M1024 with blocks of 64
+# 1.05x). The blocks go in pairs, PREFETCH / 2 pairs ahead (the first ones at the start, pair u + PREFETCH / 2 during
+# pair u, one 64-K step at a time), but at most a wave's pairs less one (``stream_a8w4.compile_a8w4_down_stream``'s
+# PP): the eight-wave tile of blocks of 64 from K 512 on, two pairs per wave, keeps one pair ahead and issues its
+# second pair during its first (both at the start queued 16-18 weight loads per wave behind its activation loads).
+# The occupancy layouts of ``stream_a8w4._LAYOUTS`` set it per tile instead where they say so: one pair ahead (blocks
+# of 64 at K 192 / 256) or the weights a few 64-K steps ahead across the pairs (blocks of 32 at K 576: four).
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
-# The shared streaming Down of 32-row blocks reads the activations from LDS at every 64-K step instead of holding
-# them in VGPRs when K % 256 == 0 (no loader scratch slot: LDS and VGPRs then allow 4 workgroups per CU, MiMo TP8
-# M512 94 -> 90 us; with K = 320 or blocks of 64 LDS still bounds the occupancy and the extra reads cost 6-8%).
+# The shared streaming Down reads the activations from LDS at every 64-K step instead of holding them in VGPRs where
+# that buys a workgroup per CU: blocks of 32 except 256 < K < 512 (MiMo TP8 M512 94 -> 90 us; DeepSeek I576 M1024
+# 2 -> 3 workgroups, 0.89-0.91x the Down's time with and without atomics, lab), blocks of 64 when K <= 256 (the atomic
+# Down, 2 -> 3 waves per SIMD: Qwen TP4 M2048 0.89x, MiMo TP8 M1024 with the rows' table in LDS 0.90x); elsewhere
+# (K = 320) the plain tile keeps them in VGPRs (LDS still bounds its occupancy, the extra reads cost 3-4%), and the
+# atomic Down's occupancy layout there (``stream_a8w4._LAYOUTS``) reads all but the last sub-block's rows from LDS.
 STREAM_DOWN_LDS_ACTS = 1
 # 64-K steps per workgroup barrier of the light-wave streaming Gate/Up's LDS activation ring (2: about 1% faster;
 # the fused-quantization tile keeps 1, Qwen TP4 M1024 +1.5% with 2).
@@ -193,39 +203,35 @@ STREAM_GATEUP_SYNC = 2
 STREAM_GATEUP_PREFETCH = 5
 # Cache policy bits of the streaming kernels' weight loads (0 cached, 2 non-temporal): non-temporal weights make
 # the Gate/Up 10-24% faster (MiMo TP8 M64 / M512 / M1024 122 / 148 / 191 -> 93 / 126 / 163 us), the Down no faster.
+# From a block of rows per expert on the Gate/Up loads them cached instead (``_fused_moe_stream``).
 STREAM_GATEUP_W_AUX = 2
 STREAM_DOWN_W_AUX = 0
-# Sorting blocks of 64 rows without the atomic Down, hidden >= 4096: the prefill Down (gemm2_a8w4) writes the routes
-# instead of the streaming Down (MiMo TP4 M1024: Down 303 -> 289 us; with the atomic Down it is slower, MiMo TP8
-# 166 -> 187 + 29).
-STREAM_PREFILL_DOWN = 1
 # The prefill Down splits the hidden dimension over 2 or 4 workgroups per sorted block while the
 # estimated blocks (E * ceil(M * topk / E / block_m), uniform routing) times the split stay below this:
 # few blocks (M ~2048) otherwise leave the last round of workgroups mostly idle (MiMo M2048 Down -10%).
 # Padded I below 256 (short Down steps) gains nothing from it and stays unsplit.
 DOWN_MIN_WGS = 1000
-# The prefill kernels take the streaming path's prep (one launch: sorting, input quantization, loc_ids) instead of
-# Opus moe_sorting and the row kernel while M * topk stays at or below this, for hidden 2560 and above with
-# H % 512 == 0 (measured at 2560 and 4096; smaller hidden sizes keep Opus). Each sorting workgroup histograms every
-# route, so the prep grows with the square of the routes: measured in one process, M2048 MiMo TP8 (16384 routes)
-# 0.988x, Qwen TP2 (22528) 0.979x, MiMo TP4 1.00x the time; MiMo TP8 M4096 / 8192 / 16384 1.01x / 1.03x / 1.06x,
-# Qwen TP2 M8192 1.02x.
-PREFILL_PREP_MAX_ROUTES = 24576
 # DeepSeek-V4.1-Flash TP4 (hidden 5120, E384, topk 6, I576, swiglu_limit 10), measured in one process against the rules
 # above; they apply from hidden 5120 on:
 # - the streaming kernels run up to STREAM_MAX_ROWS_H5120 mean rows per expert once M * topk reaches
-#   STREAM_H5120_MIN_ROUTES; streaming (16-byte weight loads) / prefill (the two-pass Down of gemm2_a8w4): the routed
-#   experts alone by summed kernel times at 17 / 20 / 24 / 26 / 28 / 32 rows, M1088 / 1280 / 1536 / 1664 / 1792 /
-#   2048, 0.92 / 0.94 / 0.97 / 0.99 / 1.04 / 1.03x the time; the main TP4 / TP8 layers (CUDA graph, the shared expert
-#   folded on both paths) at 17 / 24 / 26 / 28 / 30 rows 0.92 / 0.97 / 1.00 / 1.04 / 1.04x and 0.87 / 0.92 / 0.94 /
-#   0.97 / 1.10x; fewer routes keep STREAM_MAX_ROWS_WIDE (the MTP layer, E128 topk 3, up to M1365: at 24 / 27 / 30 /
-#   32 rows 0.96 / 1.00 / 1.02 / 1.02x at TP4, 0.94 / 0.93 / 1.07 / 1.06x at TP8);
-# - the prefill kernels take the streaming prep up to PREFILL_PREP_MAX_ROUTES_H5120 routes (Opus and the row kernel vs
-#   the prep at 7680 / 12288 / 24576 routes, M1280 / 2048 / 4096: 1.003x / 0.998x / 0.988x the time);
+#   STREAM_H5120_MIN_ROUTES (padded I >= 512; below it STREAM_MAX_ROWS_H5120_NARROW); streaming (16-byte weight
+#   loads) / prefill (the two-pass Down of gemm2_a8w4): the routed experts alone by summed kernel times at 17 / 20 /
+#   24 / 26 / 28 / 32 rows, M1088 / 1280 / 1536 / 1664 / 1792 / 2048, 0.92 / 0.94 / 0.97 / 0.99 / 1.04 / 1.03x the
+#   time; the main TP4 layer (CUDA graph, the shared expert folded on both paths) at 17 / 24 / 26 / 28 / 30 rows
+#   0.92 / 0.97 / 1.00 / 1.04 / 1.04x; fewer routes keep STREAM_MAX_ROWS_WIDE (the MTP layers, E128 topk 3, up to
+#   M1365; TP4's padded I 576 at most STREAM_MAX_ROWS, see STREAM_BM32_ROWS);
 # - the streaming Down's weight loads are non-temporal (M48-1536 2-4% faster).
 STREAM_MAX_ROWS_H5120 = 24
 STREAM_H5120_MIN_ROUTES = 4096
-PREFILL_PREP_MAX_ROUTES_H5120 = 12288
+# The same limit below padded I 512 (the main / MTP TP8 layers, I 288 padded to 320), measured in one process under
+# CUDA graph replay of the layer (the shared expert folded), streaming / prefill: the main TP8 layer at 28 / 32 / 36 /
+# 40 / 44 / 48 / 56 / 64 rows (M1792 / 2048 / 2304 / 2560 / 2816 / 3072 / 3584 / 4096) 0.92 / 0.94 / 0.92 / 0.92 /
+# 0.94 / 0.96 / 1.00 / 1.04x the time, the MTP TP8 layer from 4096 routes at 32 / 36 / 44 / 48 / 56 / 64 rows (M1366 /
+# 1536 / 1877 / 2048 / 2389 / 2731) 0.91 / 0.91 / 0.92 / 0.94 / 0.97 / 1.00x: 48 is the most rows measured faster on
+# both (the main TP8 layer's crossing near 55 rows, the MTP TP8 layer's near 66). The frozen benchmark against 32
+# (same-GPU ABBA): the MTP TP8 layer M2048 (48 rows, streamed in blocks of 64 with the atomic Down) 0.94x, the others
+# 0.993-1.003x.
+STREAM_MAX_ROWS_H5120_NARROW = 48
 STREAM_DOWN_W_AUX_H5120 = 2
 # Activation bytes per lane and load of the light-wave streaming Gate/Up from hidden 5120 on (16: one load every 4 /
 # 2 steps with blocks of 16 / 32 instead of 4 / 8 bytes every step).
@@ -237,92 +243,293 @@ STREAM_GATEUP_ACT_BYTES_H5120 = 16
 GATEUP_XCD_CHUNK_H5120 = 1
 DOWN_XCD_CHUNK_H5120 = 4
 XCD_MIN_ROUTES_H5120 = 16384
+# The prefill Gate/Up runs persistent (gemm1_a8w4 PERSIST: one workgroup per CU whose two 4-wave groups ping-pong
+# memory and MFMA stages over (sorted block, N tile) items; the same bits) with the tile (64, 128, 128): below hidden
+# 4096 from GATEUP_PERSIST_MIN_ROUTES routes on; at hidden 4096 with padded I >= 512 from
+# GATEUP_PERSIST_H4096_MIN_ROUTES routes on (MiMo TP4 from M 32768 on); from hidden 5120 on with at least
+# GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes (the DeepSeek-V4.1 main layer from M 16384 on;
+# the names are those of the 4-wave Gate/Up limited to 3 workgroups per CU that ran there before it). Measured in one
+# process against the 4-wave kernel (Gate/Up time; the whole call by its summed kernel times): TP2 / TP4 M8192 0.95x /
+# 0.97x, M16384 0.91x / 0.92x, M32768 0.91x / 0.92x (M4096 1.06x / 1.07x: each expert's partial block costs a whole
+# 64-row tile); DeepSeek TP4 M16384 / 32768 0.94x / 0.94x, the main TP8 layer's routed experts 0.95x / 0.94x (M8192
+# 1.02x / 1.01x); MiMo TP4 M8192 / 16384 / 24576 1.02x / 1.00x / 0.99x, M32768-98304 0.977-0.982x (the whole call
+# 0.983-0.987x, by the benchmark's protocol M32768 / 65536 0.983x / 0.985x). Not taken: MiMo TP8 (I 256)
+# M24576-49152 0.977-0.983x but M57344 / 65536 / 81920 / 98304 0.99x / 1.01-1.04x / 1.08x / 1.09x (the whole call up
+# to 1.03x); the MTP layer (E128) M16384 / 32768 1.01-1.02x / 0.99-1.00x.
+GATEUP_PERSIST_MIN_ROUTES = 65536
+GATEUP_PERSIST_H4096_MIN_ROUTES = 262144
+GATEUP_FEW_WAVES_MIN_E = 256
+GATEUP_FEW_WAVES_MIN_ROUTES = 98304
 # The prefill Down stages a large activation tile in two passes (gemm2_a8w4 TWO_PASS) only for grids of more
 # workgroups (estimated blocks times the split) than one per CU.
 DOWN_TWO_PASS_MIN_WGS = 80
-# Token counts up to this run the shared expert (``_shared_split``) on a side stream of the device, concurrently with
-# the routed experts (ATOM's dual-stream MoE, ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD = 1024); more tokens run it on the
-# current stream before the routed experts.
-SHARED_DUAL_STREAM_MAX_M = 1024
-# The same for the folded shared expert (``_SharedFold``; ATOM's threshold too). Under graph replay the side stream's
-# kernels run beside the routed ones only where these leave the CUs room, and a fork / join costs about 8 us: measured
-# in one process at the DeepSeek-V4.1 layers (PTL on) against the chain on the current stream, M4-1024 0.97-1.03x the
-# time, prefill M2048 / 4096 1.00-1.02x.
-SHARED_FOLD_DUAL_STREAM_MAX_M = 1024
-# With the side stream: 1 issues its chain right after the routed path's next kernel (the Gate/Up) instead of before
-# it (0), with the same dependencies (it still waits for the kernel that quantizes the input only), so that the
-# routed Gate/Up does not start behind the fork under graph replay (measured in one process at the DeepSeek-V4.1
-# layers, PTL on: decode M4-32 0.89-0.98x the time, streaming M64 / 256 0.97-1.00x; MTP TP8 M4, where the chain is
-# longer than the routed Gate/Up, 1.06x).
-SHARED_FOLD_FORK_AFTER = 1
-# Decode tier without the deduplicated Gate/Up (few tokens) with a folded shared expert: 0 quantizes x once on the
-# current stream for the pre-quantized routed Gate/Up and the shared chain; 1 leaves the routed Gate/Up quantizing
-# its own rows and the shared chain quantizes x first (measured at the DeepSeek-V4.1 layers' M4: 1.01-1.03x the time).
-SHARED_FOLD_DECODE_SIDE_QUANT = 0
-# Whether a call with a shared expert folds it into the routed experts' last reduction where the routed path allows it
-# (``_shared_fold_tier``; 0: ATOM's split at every token count, for diagnostics): its dense chain takes the routed
-# path's FP8 input and writes its output, routing weight applied, where that reduction adds it (rows of the routes
-# buffer that a8w4_route_sum / sorted_sum sum as one more column, or the output itself, onto which the slot-pair decode
-# Down or the streaming Down's atomics add the routes), so the split's input quantization, final add and copies of
-# the routed columns go away (the decode kernels read the routing tensors with the shared expert's column as they are).
-SHARED_FOLD = 1
-# The prefill tier folds the shared expert from this many tokens on, where the fold's chain runs on the current stream
-# (above SHARED_FOLD_DUAL_STREAM_MAX_M). Measured in one process at the DeepSeek-V4.1 layers below M 2048 (CUDA graph,
-# PTL on), folded / ATOM's split: main TP4 M1088-1920 0.89-0.93x, main TP8 0.88-0.90x, MTP TP4 / TP8 M1366-1920
-# 0.85-0.86x / 0.77-0.81x the time; fewer tokens in the prefill tier (tile options, other shapes; not measured) keep the
-# split.
-SHARED_FOLD_PREFILL_MIN_M = 1025
-# Most tokens of a call that folds its shared expert: the fold's two GEMMs (``_shared_gemm``, aiter's FlyDSL preshuffle
-# FP8 GEMM ``gemm_kernels.flydsl_preshuffle_gemm_a8``) raise above ``gemm_kernels.PRESHUFFLE_M_MAX`` = 65536 rows (the
-# kernel views A and C through a layout bounded by that many rows, ``kernels/preshuffle_gemm.py``); more tokens take
-# ATOM's split, whose aiter ``gemm_a8w8_bpreshuffle`` has no such limit.
-SHARED_FOLD_MAX_M = 65536
-# Token counts up to this run the shared expert as one more route of the per-route decode kernels (``decode_a8w4``'s
-# mixed Gate/Up and Down: its FP8 weights feed the MFMA directly; two launches, no side stream, no final add) when the
-# routed experts take the per-route decode path (``_mixed_decode``); more tokens run the fold or the split. Measured at
-# M 4 on the DeepSeek-V4.1 main TP4 / TP8 and MTP TP4 / TP8 layers (CUDA graph, PTL on, same-GPU ABBA):
-# 0.96 / 0.77 / 0.64 / 0.48x the time of ATOM's split, although its Down (one wave per routing column of a token) takes
-# 1.2-1.7x the routed experts' slot-pair Down there; from M 8 on, H 5120 deduplicates the routed Gate/Up
-# (DECODE_WIDE_DEDUP_MIN_M).
-DECODE_SHARED_MIXED_MAX_M = 4
-# Where the fold is possible as well (``_shared_fold_tier``: the slot-pair decode Down, from DECODE_PREQUANT_MIN_M tokens
-# on), the mixed decode yields to it once M * routed topk * padded I exceeds this: the mixed kernels' per-token waves
-# grow with the routed columns and I, the fold's shared chain runs beside the routed kernels. Measured at M 4 (CUDA
-# graph, PTL on, one process, the decode kernels of this file's rules): DeepSeek-V4.1 main TP4 (4 * 6 * 576 = 13824)
-# folded 0.94x the mixed time; main TP8 (7680), MTP TP4 (6912) and MTP TP8 (3840) mixed 0.82x / 0.76x / 0.55x the
-# fold's.
-DECODE_SHARED_MIXED_MAX_WORK = 10240
+# From this many bytes of routes (M * topk * hidden * 2, which a8w4_route_sum reads back) on, three times the 256 MiB
+# MALL, the prefill Down stores them non-temporal (gemm2_a8w4 OUT_AUX 2; the same bits). Measured in one process
+# against cached stores (lane LNT28): Down + route_sum (eager device times, route_sum itself 2-5% faster) TP4 (K192)
+# M16384 / 32768 0.976-0.981x / 0.968-0.969x, MiMo TP8 (K256) M12288-32768 0.971-0.980x, TP2 (K320) M16384 / 32768
+# 0.984-0.990x, the main / MTP TP8 layers (K320) 0.979-0.983x, K512 / K576 0.988-0.995x; the whole call by the
+# benchmark's summed kernel times (cold copies) 0.987-0.996x at M16384 / 32768, the layers under CUDA graph replay
+# 0.992-0.998x at M16384 / 32768. Near 512 MiB (MiMo TP4 M8192, TP8 M8193) the gain is within the noise (Down +
+# route_sum 0.982-1.004x); smaller routes stay cached and nt makes route_sum miss the MALL (TP2 M2053, TP4 M2612 /
+# M4096: route_sum 1.20x, 1.23x / 1.09x; Down + route_sum 1.02-1.04x).
+DOWN_NT_MIN_BYTES = 768 << 20
+# Token counts up to this, while M * routed topk * padded I stays within DECODE_SHARED_MIXED_MAX_WORK, run the shared
+# expert as one more route of the per-route decode kernels (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights
+# feed the MFMA directly; two launches, no side stream, no final add) when the routed experts take the decode tier
+# (``_mixed_decode``); the others fold it (``_SharedFold``). The DeepSeek-V4.1 layers, where both limits were measured,
+# leave the decode tier past M 10 (DECODE_WIDE_MAX_M); the mixed decode is not measured on more tokens.
+DECODE_SHARED_MIXED_MAX_M = 10
+# The mixed kernels' per-token waves grow with the routed columns and I, while the fold's shared chain runs beside the
+# routed kernels: the work M * routed topk * padded I tells which is faster, not M. Measured at the DeepSeek-V4.1
+# layers (CUDA graph, PTL on, one process, mixed / folded): up to 10368 the mixed decode is faster (MTP TP8 M5-10
+# 0.61-0.94x, MTP TP4 M5 / 6 0.85-0.86x / 0.90-0.96x, main TP8 M5 0.92-0.93x the time), main TP8 M6 (11520) and MTP
+# TP4 M7 (12096) take about the same time (0.99-1.04x), main TP4 M4 (13824) and more fold faster (mixed 1.05-1.22x).
+DECODE_SHARED_MIXED_MAX_WORK = 10368
 # The same limit for a tensor-parallel layer's calls (``_TPHooks.decode_max_m`` given): their mixed Down sums across the
-# ranks (mega_moe_tp_gfx942's decode_tp, which waits for the peers' partials anyway), and the fold's side stream costs
-# a fork / join per eagerly launched call (4-5 us paired in one process against a trial that computed the streaming
-# tier's shared expert in more workgroups of the routed kernels; a kernel trace shows ~6 us at each); past the limit
-# the mixed Gate/Up with the slot-pair Down (``_mixed_pair_decode``) replaces the fold where its Down sums across the
-# ranks. MI308X, bench protocol, paired in one process: DeepSeek-V4.1 TP4 M 4 (4 * 6 * 576 = 13824) mixed / fold
-# 0.91x (ar) and 0.95x (ag_rs M_r 1: the Gate/Up on quant_ag_tp's rows, PREQUANT), slot-pair / mixed 0.97x (ar) and
-# 0.97x (ag_rs M_r 1), so TP4 M 4 takes the slot-pair Down; the smaller works (main TP8 M 4: 7680, the MTP layers,
-# unmeasured against the slot-pair Down, whose row quantization launch weighs more against their narrower Down) keep
-# the mixed decode. At M 8 (DECODE_SHARED_MIXED_MAX_M raised for the trial) mixed / fold 1.07x (ar), so the token
-# limit stays.
-DECODE_SHARED_MIXED_TP_MAX_WORK = 10240
-# A tensor-parallel layer's calls that fold the shared expert into the slot-pair decode Down (``_shared_fold_tier``
-# "decode", not the mixed decode) take, up to this many tokens and where its Down sums across the ranks
-# (``_TPHooks.decode_down``), the mixed Gate/Up, the intermediate quantized per row and the slot-pair Down with the
-# shared expert's FP8 Down in one more wave (``_mixed_pair_decode``): no side stream for the fold's shared chain.
-# MI308X, bench protocol, paired in one process, slot-pair / fold: DeepSeek-V4.1 TP4 (ar) M 5 / 6 / 7 0.96x /
-# 0.97-0.98x / 1.00x; from M 8 on H5120 deduplicates the routed Gate/Up (DECODE_WIDE_DEDUP_MIN_M), which the
-# per-route mixed Gate/Up loses to: M 8 / 10 1.035x / 1.047x (ar), ag_rs M_r 2 (8 rows, PREQUANT) 0.99x, so the fold
-# keeps those.
+# ranks (mega_moe_tp_gfx942's decode_tp, which waits for the peers' partials anyway). Past it, up to
+# DECODE_SHARED_PAIR_TP_MAX_M tokens, the mixed Gate/Up with the slot-pair Down (``_mixed_pair_decode``) replaces the
+# fold where its Down sums across the ranks. MI308X, bench protocol, paired in one process (before the roofline
+# integration, mixed work limit 10240): DeepSeek-V4.1 TP4 M 4 (13824) mixed / fold 0.91x (ar) and 0.95x (ag_rs M_r 1:
+# the Gate/Up on quant_ag_tp's rows, PREQUANT), slot-pair / mixed 0.97x (ar) and 0.97x (ag_rs M_r 1). With the
+# single-GPU op's mixed kernels (paired in one process, 3 rounds), mixed / slot-pair at M 4 / 5 / 6 / 7 1.02 / 1.03 /
+# 1.035 / 1.047x (ar), ag_rs M_r 1 1.02x; mixed / fold at M 8 1.077x (ar), ag_rs M_r 2 1.049x.
+DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
+# A tensor-parallel layer's calls that fold the shared expert into the slot-pair decode Down (``_fold_tier`` "decode",
+# not the mixed decode) take, up to this many tokens and where its Down sums across the ranks (``_TPHooks.decode_down``),
+# the mixed Gate/Up, the intermediate quantized per row and the slot-pair Down with the shared expert's FP8 Down in one
+# more wave (``_mixed_pair_decode``): no side stream for the fold's shared chain. MI308X, bench protocol, paired in
+# one process, slot-pair / fold: DeepSeek-V4.1 TP4 (ar) M 5 / 6 / 7 0.96x / 0.97-0.98x / 1.00x; from M 8 on H5120
+# deduplicates the routed Gate/Up (DECODE_WIDE_DEDUP_MIN_M), which the per-route mixed Gate/Up loses to: M 8 / 10
+# 1.035x / 1.047x (ar), ag_rs M_r 2 (8 rows, PREQUANT) 0.99x, so the fold keeps those. With the single-GPU op's
+# kernels (paired in one process, 3 rounds), fold / slot-pair at M 4 / 5 / 6 / 7 1.13 / 1.06 / 1.02 / 1.00x (ar),
+# ag_rs M_r 1 1.10x.
 DECODE_SHARED_PAIR_TP_MAX_M = 7
+# The folded shared expert's Gate/Up GEMM runs in row chunks (``_shared_chunk``): the fewest chunks of equal rows whose
+# input (rows x hidden FP8 bytes) stays within SHARED_GEMM_CHUNK_BYTES, at most the preshuffle GEMM's 65536 rows
+# (gemm_kernels.PRESHUFFLE_M_MAX) each. A larger input no longer stays in the 256 MB MALL: measured alone (eager, cold
+# operands, PTL on) at hidden 5120, shared I 576, it took 26.3 us per 1000 rows up to 40960 rows, 26.7 at 45056, 27.9
+# at 49152 and 32.2-32.5 from 57344 on; at M98304, 3 x 32768 rows instead of 65536 + 32768: alone 3009-3027 ->
+# 2614-2669 us (I 576), 1707-1724 -> 1537-1540 (I 320), in the layers (bench, eager) 3189-3281 -> 3008-3018 and
+# 1792-1804 -> 1707-1716. The Down keeps chunks of 65536 rows: on the Gate/Up's chunks it took the same time in those
+# layers (1713 / 1116 us either way, the whole layer under CUDA graph replay 1.000x / 0.998x).
+SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
+# The shared expert's Down GEMM (N = hidden, K = padded shared I, short) runs shared_a8w4.compile_shared_down from
+# these token counts on (``_shared_down_config``): SHARED_DOWN_MIN_M_SHORT_K rows where K <= 384, SHARED_DOWN_MIN_M
+# above; fewer rows take aiter's preshuffle GEMM (``_shared_gemm``). The kernel stores 16 bytes per lane interleaved
+# with the next columns' MFMAs and reads only the useful K, where the preshuffle GEMM writes 2 bytes per lane after
+# its main loop and runs K padded to 128. Measured alone (eager, cold operands, PTL on), us, preshuffle GEMM -> this
+# kernel: K 320 M1024 19.6 -> 13.2, M2048 34.7 -> 23.0, M4096 62.9 -> 43.8, M16384 245 -> 156, M32768 499 -> 305;
+# K 576 M1024 24.6 -> 23.5, M2048 44.4 -> 41.6, M4096 80.3 -> 80.0, M8192 160 -> 148, M16384 325 -> 272, M32768 695
+# -> 530. Whole layer under CUDA graph replay (one process, PTL on, exclusive GPU), preshuffle / this kernel: K 320
+# MTP M1024 / 1152 / 2048 / 8192 / 32768 0.999 / 0.997 / 1.029 / 1.022 / 1.041x, main M1024 / 1536 / 4096 1.011 /
+# 1.019 / 1.012x; K 576 main M1536 / 2048 / 4096 / 8192 / 16384 0.998 / 1.009 / 1.000 / 1.006 / 1.008x, MTP M1152 /
+# 2048 / 32768 0.980 / 0.993 / 1.025x; the kernel alone in the layers (bench INFO, eager) at K 576: M4096 92 -> 103 us,
+# M8192 177 -> 175, so its 4-wave tiles (or the persistent ping-pong tile where its tiles fill their rounds) take K 576
+# from 8192 rows on. Below that K 576 takes from SHARED_DOWN_MIN_M rows on the 8-wave tile (1024 columns per workgroup,
+# the rows of a read from LDS; ``_shared_down_kernel``), the 4-wave tile of 10 pairs (1280 columns) or the 4-wave tile
+# of 4 pairs (512), the one of the least estimated time (``_shared_down_config``): each takes a fixed time per round of
+# workgroups (alone, eager, cold operands, PTL on: about 14.7 / 18.5 / 9.4 us; 0.7-0.75x the preshuffle GEMM's time for
+# the rows of a full round for the first two, 1.25x that per column for the third), so at 80 CUs and N 5120: the 8-wave
+# tile at M1024, 1537-2048, 2561-3072, 3841-6144, 6401-7168 and 7681-8191, the 10-pair tile at M1025-1280, 2049-2560,
+# 3073-3840, 6145-6400 and 7169-7680, the 4-pair tile at M1281-1536; the preshuffle GEMM only where the tile would fill
+# less than 5/8 of its rounds (the break-even: the 8-wave tile two rounds 62.5% full at M1280, 1.003x; none at 80 CUs
+# and N 5120). Alone, us, preshuffle GEMM -> 8-wave / 10-pair / 4-pair tile: M1024 24.7 -> 16.9 / 19.7 / 19.3, M1088
+# 26.8 -> 29.7 / 19.7 / 27.9, M1280 29.7 -> 29.8 / 20.5 / 28.0, M1365 31.9 -> 29.9 / 37.1 / 28.1, M1536 34.4 -> 30.0 /
+# 37.2 / 28.4, M1664 37.0 -> 30.2 / 37.3 / 36.8, M2304 48.9 -> 44.2 / 38.0 / 45.9, M3328 66.8 -> 59.5 / 55.9 / 63.7,
+# M4608 89.2 -> 73.6 / 74.1 / 81.8, M7680 149.6 -> 117.3 / 112.7 / 135.5. In the main / MTP TP4 layers at M1024 / 2048 /
+# 4096 (frozen benchmark, same-GPU ABBA, the 8-wave tile when it came): the kernel (eager) 0.84-0.86x the preshuffle
+# GEMM's time, the whole layer (CUDA graph) 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x. The 10-pair tile where
+# its rounds are the fuller ones, the whole layer against the 8-wave tile or the preshuffle GEMM there: MTP TP4 M1152 /
+# 1280 (frozen benchmark, same-GPU ABBA; the shared chain beside the routed one) 0.999 / 0.997x; in one process under
+# CUDA graph replay, MTP TP4 M1216 0.997x, main TP4 M2304 / 2560 / 3584 / 3840 / 7680 0.997 / 0.994 / 0.999 / 0.998 /
+# 0.998x.
+SHARED_DOWN_MIN_M_SHORT_K = 769
+SHARED_DOWN_MIN_M = 1024
+# Rows from which its stores carry the non-temporal bit (whole layer, without / with it: K 320 MTP M2048 / 8192 /
+# 32768 1.002 / 0.996 / 1.008x, main M1536 / 4096 1.008 / 1.001x; at M1024 MTP 0.981x, main 1.016x).
+SHARED_DOWN_NT_MIN_M = 2048
+# Token counts up to which shared_fold_mid runs one row per wave (per-value IEEE division, as before M10); more rows
+# share a wave, 8 / 16 lanes per row (``shared_a8w4.mid_row_lanes``; quotients through the reciprocal, the same
+# bytes). Measured alone (eager, cold, PTL on), us, one row per wave / 16 lanes per row at I 576: M256 3.6 / 4.8,
+# M1000 6.6 / 5.0, M32768 134.5 (before) / 57; 8 lanes at I 320: M256 3.0 / 4.8, M1000 4.6 / 4.5, M32768 74.9 / 31.
+SHARED_MID_WAVE_ROW_MAX_M = 512
 # Checks that read routing tensors on the host (a synchronization, so off by default; AITER_MOE_A8W4_DEBUG=1): routed
 # ids in [0, E) or -1 (masked), no id repeated within a token apart from -1 and, with a shared expert, its id E in the
 # last column of every row (``_check_routing``).
 DEBUG_CHECKS = os.environ.get("AITER_MOE_A8W4_DEBUG", "0") == "1"
 
 # Kernels launched by the most recent ``flydsl_moe_a8w4_ptpc`` call, in order (host-side record; tests and the
-# benchmark read it). With a shared expert it also holds steps named ``shared*``: the split's (and, around them, the fork
-# and join of the side streams), or ``shared_mixed`` after the two kernels (``*_mixed``) of the mixed decode, which runs
-# the shared expert inside them.
+# benchmark read it). With a shared expert it also holds steps named ``shared*``: the fold's (``shared_fold_*``, with a
+# side stream between the markers ``shared_fork`` and ``shared_join``), or ``shared_mixed`` after the two kernels
+# of the mixed decode (``a8w4_gateup_decode``, ``a8w4_down_decode``), which runs the shared expert inside them.
 last_path = []
+
+# The device kernels of the most recent ``flydsl_moe_a8w4_ptpc`` call made inside ``recording_launches()``, in launch
+# order, one ``KernelLaunch`` each (host-side record; every call clears it, as ``last_path``, and only a recording call
+# fills it): the steps of ``last_path`` that are one kernel, one entry per kernel of the steps that launch several and
+# of the copies and small ops ``last_path`` does not name; its markers (``shared_fork``, ``shared_join``,
+# ``shared_mixed``) launch nothing. Only ``DEBUG_CHECKS``' host checks of the routing are left out. The benchmark's
+# per-kernel roofline lines read it (the minimal bytes and useful FLOPs of each kernel). Recording reads no GPU data
+# and synchronizes nothing, so a call under CUDA graph capture records its kernels too.
+last_launches = []
+# Whether calls fill ``last_launches`` (``recording_launches``). Off, each launch site only tests it (``if _recording:``
+# after the launch) and computes nothing: a call costs the host what it did without the record.
+_recording = False
+
+
+@contextlib.contextmanager
+def recording_launches():
+    """Context in which ``flydsl_moe_a8w4_ptpc`` calls record their device kernels in ``last_launches`` (each call
+    replaces the record of the previous one); yields that list. Outside it calls record nothing (``last_launches``
+    stays empty) and pay one flag test per launch for it; inside it each kernel costs a few microseconds of host time
+    (its bytes and FLOPs, its stream). Nests; not thread-safe (as ``last_path``)."""
+    global _recording
+    outer, _recording = _recording, True
+    try:
+        yield last_launches
+    finally:
+        _recording = outer
+
+
+class KernelLaunch(NamedTuple):
+    """One device kernel of a ``flydsl_moe_a8w4_ptpc`` call (``last_launches``), recorded on the host as the call
+    launches it inside ``recording_launches()``: its stream, minimal bytes and useful FLOPs (the roofline model of the
+    kernel's interface).
+
+    - ``name``: the step's name in ``last_path`` for a step of one kernel; ``<step>/<part>`` for each kernel of a step
+      that launches several (a shared GEMM in row chunks: ``<step>/chunk<i>``)
+      and for kernels of steps ``last_path`` does not name (``routing_copy/*``: routing tensors made contiguous int32 /
+      float32).
+    - ``stream``: ``"main"``, the stream current at the call, or ``"side"``, the device's side stream of the folded
+      shared expert's chain (``_side_stream``).
+    - ``expert_bytes``: minimal bytes per distinct routed expert of the call's routing (the caller counts the distinct
+      ids >= 0 of the routed columns): the kernel's weights, deltas and channel scales of one expert in storage format
+      (I padded), plus 4 bytes of a sorting block's expert id where the kernel writes or reads sorting blocks (at least
+      one block per expert).
+    - ``shared_bytes``: the shared expert's FP8 weights and per-row scales the kernel reads, in storage format (I padded,
+      the Down's K padded to 128; a shared GEMM run in row chunks counts them on its first chunk only, so that a call
+      counts each byte once).
+    - ``fixed_bytes``: the rest of the kernel's interface traffic, every distinct byte once however often the kernel
+      touches it, no cache hit subtracted: activations, intermediates and outputs in their stored dtypes (x BF16, xq
+      FP8 and xs f32, mid f32, mq FP8 and ms f32, routes BF16, out BF16; an output the kernel also reads first counts
+      as a read and a write, an atomic add into it as one write), the routing tensors' columns it reads (int32 ids,
+      f32 weights), the sorting metadata at its minimum (4 bytes per route of sorted ids and of sorted weights, 8 of
+      num_valid; no padding rows), loc_ids, the dedup plan.
+    - ``flops``: useful FLOPs, 2 * rows * N * K of each GEMM: rows = M * topk routes (masked ids included: the host
+      does not read the ids) or M for the shared expert, N and K at the padded I (the shared expert's padded I, its
+      Down's K padding to 128 not counted), MXFP4 counted as the FP8 MFMA it is decoded for, sorting-block and MFMA
+      padding not counted; 0 for every other kernel. A call sums to 6 * M * H * (topk * I_pad + I_shared) (I_shared the
+      shared expert's padded I, 0 without one).
+    """
+
+    name: str
+    stream: str
+    expert_bytes: int
+    shared_bytes: int
+    fixed_bytes: int
+    flops: int
+
+    def bytes(self, experts):
+        """Minimal bytes of the kernel when the call's routing selects ``experts`` distinct routed experts."""
+        return experts * self.expert_bytes + self.shared_bytes + self.fixed_bytes
+
+
+class _Cost(NamedTuple):
+    """The bytes and FLOPs of a ``KernelLaunch`` (its fields after ``stream``)."""
+
+    expert: int = 0
+    shared: int = 0
+    fixed: int = 0
+    flops: int = 0
+
+
+def _nbytes(*tensors):
+    """Bytes of ``tensors`` (None skipped), each read or written once in full."""
+    total = 0
+    for t in tensors:
+        if t is not None:
+            total += t.nbytes
+    return total
+
+
+def _expert_bytes(q, delta, scale):
+    """Bytes of one expert of a weight's per-expert tensors [E, ...]: codes, deltas and channel scales."""
+    return (
+        q.nbytes // q.shape[0]
+        + delta.nbytes // delta.shape[0]
+        + scale.nbytes // scale.shape[0]
+    )
+
+
+def _gateup_cost(weight, routes, fixed, blocks=False, shared_rows=0):
+    """``_Cost`` of a routed Gate/Up kernel of ``routes`` routes: one expert's w1, deltas and channel scales (and a
+    sorting block's expert id with ``blocks``), ``fixed`` bytes, 2 * routes * 2I * H FLOPs; with ``shared_rows`` also the
+    shared expert's on that many rows (its w1 and scales, 2 * rows * 2I_s * H FLOPs)."""
+    H = weight.hidden
+    shared = flops = 0
+    if shared_rows:
+        shared = _nbytes(weight.shared_w1, weight.shared_w1_scale)
+        flops = 2 * shared_rows * weight.shared_w1.shape[0] * H
+    return _Cost(
+        _expert_bytes(weight.w1, weight.w1_delta, weight.w1_scale) + 4 * blocks,
+        shared,
+        fixed,
+        flops + 4 * routes * weight.inter_padded * H,
+    )
+
+
+def _down_cost(weight, routes, fixed, blocks=False, shared_rows=0):
+    """``_Cost`` of a routed Down kernel of ``routes`` routes: one expert's w2, deltas and channel scales (and a
+    sorting block's expert id with ``blocks``), ``fixed`` bytes, 2 * routes * H * I FLOPs; with ``shared_rows`` also the
+    shared expert's on that many rows (its w2 and scales, 2 * rows * H * I_s FLOPs, I_s its padded I).
+    """
+    H = weight.hidden
+    shared = flops = 0
+    if shared_rows:
+        shared = _nbytes(weight.shared_w2, weight.shared_w2_scale)
+        flops = 2 * shared_rows * H * (weight.shared_w1.shape[0] // 2)
+    return _Cost(
+        _expert_bytes(weight.w2, weight.w2_delta, weight.w2_scale) + 4 * blocks,
+        shared,
+        fixed,
+        flops + 2 * routes * H * weight.inter_padded,
+    )
+
+
+def _record(device, name, cost=None):
+    """Append the ``KernelLaunch`` of a kernel just launched on the current stream of ``device`` to ``last_launches``
+    (callers check ``_recording`` first). ``cost``: its ``_Cost``, None for zeros (``_launch``, whose caller sets them
+    with ``_cost``). The stream is "side" on the device's side stream (``_side_stream``), else "main".
+    """
+    side = _SIDE_STREAMS.get(device.index)
+    label = (
+        "side"
+        if side is not None and side.cuda_stream == current_raw_stream(device)
+        else "main"
+    )
+    last_launches.append(KernelLaunch(name, label, *(cost or _Cost())))
+
+
+def _cost(cost):
+    """Set the bytes and FLOPs of the kernel recorded last (by ``_launch``) to ``cost``, a ``_Cost``. Callers check
+    ``_recording`` first, right after the launch: outside the recording nothing is computed.
+    """
+    last_launches[-1] = KernelLaunch(*last_launches[-1][:2], *cost)
+
+
+def _routing_input(t, dtype, name):
+    """Routing tensor ``t`` as a contiguous ``dtype`` tensor (``t.to(dtype).contiguous()``; callers take this path only
+    when ``t`` is not one already), recording each copy kernel this launches as ``routing_copy/<name>``.
+    """
+    if t.dtype != dtype:
+        src, t = t, t.to(dtype)
+        if _recording:
+            _record(t.device, f"routing_copy/{name}", _Cost(fixed=_nbytes(src, t)))
+    if not t.is_contiguous():
+        src, t = t, t.contiguous()
+        if _recording:
+            _record(t.device, f"routing_copy/{name}", _Cost(fixed=_nbytes(src, t)))
+    return t
 
 
 @dataclass(frozen=True)
@@ -799,13 +1006,12 @@ def _gateup_kernel(
     device,
     constants,
     *,
+    persist=False,
     chunked=False,
-    xcd_tile_major=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
-    (``_trace_constants()``) only key the cache; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``);
-    ``xcd_tile_major``: ``XCD_TILE_MAJOR``.
-    """
+    (``_trace_constants()``) only key the cache; ``persist``: gemm1_a8w4's PERSIST (``_gateup_persist``), which
+    takes no XCD_CHUNK; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``)."""
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -816,8 +1022,8 @@ def _gateup_kernel(
         E=experts,
         SWIGLU_LIMIT=limit,
         XCD_CHUNK=xcd_chunk,
+        PERSIST=int(persist),
         **({"CHUNKED": True} if chunked else {}),
-        **({"XCD_TILE_MAJOR": True} if xcd_tile_major else {}),
     )
 
 
@@ -835,9 +1041,11 @@ def _down_kernel(
     constants,
     *,
     loc_topk=None,
+    out_aux=0,
 ):
     """Prefill Down launcher. ``device`` and ``constants`` (``_trace_constants()``) only key the cache; ``loc_topk``:
-    the columns of loc_ids (default topk; one more with a folded shared expert)."""
+    the columns of loc_ids (default topk; one more with a folded shared expert); ``out_aux``: the routes stores'
+    cache policy bits (``DOWN_NT_MIN_BYTES``)."""
     return gemm2_a8w4.compile_a8w4_gemm2(
         N=N,
         K=K,
@@ -848,21 +1056,24 @@ def _down_kernel(
         TWO_PASS=two_pass,
         XCD_CHUNK=xcd_chunk,
         LOC_TOPK=loc_topk,
+        OUT_AUX=out_aux,
     )
 
 
 @functools.cache
-def _row_quant_kernel(cols, dtype, fill, device):
+def _row_quant_kernel(cols, dtype, device):
     """Row quantization launcher (``compile_row_quant_fp8``). ``device`` only keys the cache."""
-    return compile_row_quant_fp8(cols, dtype, fill)
+    return compile_row_quant_fp8(cols, dtype)
 
 
 def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None):
-    """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120 (``loc_topk``: the
-    columns of loc_ids when a folded shared expert adds one)."""
+    """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120, DOWN_NT_MIN_BYTES
+    (``loc_topk``: the columns of loc_ids when a folded shared expert adds one)."""
     nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
     blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
     extra = {} if loc_topk is None else {"loc_topk": loc_topk}
+    if tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
+        extra["out_aux"] = 2
     return _down_kernel(
         hidden,
         inter,
@@ -883,6 +1094,26 @@ def _xcd_chunk(chunk, hidden, routes):
     return chunk if hidden >= 5120 and routes >= XCD_MIN_ROUTES_H5120 else 0
 
 
+def _gateup_persist(hidden, inter, experts, routes, tile):
+    """Whether the prefill Gate/Up runs persistent (see ``GATEUP_PERSIST_MIN_ROUTES``; ``inter``: the padded I;
+    ``tile`` = (block_m, block_n, tile_k), the measured (64, 128, 128) only; gemm1_a8w4 PERSIST needs
+    K % 512 == 0)."""
+    return (
+        tile == (64, 128, 128)
+        and hidden % 512 == 0
+        and (
+            hidden >= 5120
+            and experts >= GATEUP_FEW_WAVES_MIN_E
+            and routes >= GATEUP_FEW_WAVES_MIN_ROUTES
+            or 4096 <= hidden < 5120
+            and inter >= 512
+            and routes >= GATEUP_PERSIST_H4096_MIN_ROUTES
+            or 2560 <= hidden < 4096
+            and routes >= GATEUP_PERSIST_MIN_ROUTES
+        )
+    )
+
+
 def _down_split(tokens, topk, experts, hidden, inter, block_m):
     """Hidden-dimension split of the prefill Down (see ``DOWN_MIN_WGS``)."""
     if inter < 256:
@@ -898,23 +1129,20 @@ def _down_split(tokens, topk, experts, hidden, inter, block_m):
     return nsplit
 
 
-def _decode_waves(topk, paired):
-    """Waves of the Down decode kernel: few tokens (latency bound) one per routing slot; pre-quantized
-    rows (``paired``) DECODE_DOWN_PQ_WAVES waves with slot pairs in rounds."""
-    return (
-        min((topk + 1) // 2, DECODE_DOWN_PQ_WAVES)
-        if paired
-        else (topk if topk <= 16 else 4)
-    )
+def _decode_gateup_fits(H):
+    """Whether the decode Gate/Up supports hidden size ``H`` and it was measured to take it (hidden <= 4096 or in
+    DECODE_WIDE_HIDDEN)."""
+    return (H <= 4096 or H in DECODE_WIDE_HIDDEN) and decode_a8w4.gateup_decode_fits(H)
 
 
 def _decode_fits(H, I, topk, paired):
-    """Whether the decode kernels support this shape (Gate/Up and the single-slot or slot-pair Down) and it was
-    measured to take them (hidden <= 4096 or in DECODE_WIDE_HIDDEN)."""
-    return (
-        (H <= 4096 or H in DECODE_WIDE_HIDDEN)
-        and decode_a8w4.gateup_decode_fits(H)
-        and decode_a8w4.down_decode_fits(I, topk, _decode_waves(topk, paired), paired)
+    """Whether the decode kernels support this shape: the Gate/Up (``_decode_gateup_fits``) and the slot-pair Down
+    (``paired``) or the Down that quantizes its rows (one wave per routing slot, topk <= 16).
+    """
+    return _decode_gateup_fits(H) and (
+        decode_a8w4.down_decode_pq_fits(I, topk)
+        if paired
+        else decode_a8w4.down_decode_mixed_fits(I, topk, SHARED=False)
     )
 
 
@@ -927,36 +1155,39 @@ def _decode_kernels(
     gateup_pq,
     down_pq,
     limit,
-    waves,
     device,
     *,
     shared=False,
+    blocks=1,
     inter=None,
 ):
-    """Decode Gate/Up and Down launchers. ``waves`` (``_decode_waves(topk, down_pq)``, it reads
-    DECODE_DOWN_PQ_WAVES) and ``device`` (a compiled handle runs on one GPU) key the cache; with ``shared`` both
-    read routing tensors of topk + 1 columns (the folded shared expert's last, unread) and the slot-pair Down adds the
-    shared expert's output it finds in ``out`` (``_SharedFold``). ``inter`` (``_unpad_inter``): the Gate/Up covers
-    only the real channels of zero-padded weights (``I_REAL``).
+    """Decode Gate/Up and Down launchers of the routed experts: the per-route Gate/Up (x quantized in the kernel, or
+    pre-quantized with ``gateup_pq``; ``blocks`` 16-channel blocks per workgroup) and the slot-pair Down (``down_pq``)
+    or the Down that quantizes its rows. ``device`` (a compiled handle runs on one GPU) keys the cache; with ``shared``
+    both read routing tensors of topk + 1 columns (the folded shared expert's last, unread) and the slot-pair Down adds
+    the shared expert's output it finds in ``out`` (``_SharedFold``). ``inter`` (``_unpad_inter``): the Gate/Up
+    covers only the real channels of zero-padded weights (``I_REAL``).
     """
     extra = {"ID_COLS": topk + 1} if shared else {}
-    gateup = decode_a8w4.compile_a8w4_gateup_decode(
+    gateup = decode_a8w4.compile_a8w4_gateup_decode_mixed(
         N=N1,
         K=H,
         TOPK=topk,
-        PREQUANT=gateup_pq,
         SWIGLU_LIMIT=limit,
+        SHARED=False,
+        PREQUANT=gateup_pq,
+        BLOCKS=blocks,
         **extra,
         **({} if inter is None else {"I_REAL": inter}),
     )
     if down_pq:
         # More tokens: 16-byte loads of slot pairs.
         return gateup, decode_a8w4.compile_a8w4_down_decode_pq(
-            N=H, K=I, TOPK=topk, WAVES=waves, SHARED=shared, **extra
+            N=H, K=I, TOPK=topk, SHARED=shared, **extra
         )
     assert not shared
-    return gateup, decode_a8w4.compile_a8w4_down_decode(
-        N=H, K=I, TOPK=topk, WAVES=waves
+    return gateup, decode_a8w4.compile_a8w4_down_decode_mixed(
+        N=H, K=I, TOPK=topk, SHARED=False
     )
 
 
@@ -965,36 +1196,28 @@ def _decode_mixed_kernels(
     N1, H, I, KP, topk, experts, limit, device, *, gateup_pq=False
 ):
     """Mixed decode Gate/Up and Down launchers (a shared FP8 expert, id ``experts``, in the last of ``topk`` columns;
-    its Down weight's K padded to ``KP``; ``gateup_pq``: the Gate/Up on pre-quantized rows). ``device`` only keys the
-    cache."""
+    its Down weight's K padded to ``KP``; ``gateup_pq``: the Gate/Up on pre-quantized rows, ``_TPHooks.x_scale``).
+    ``device`` only keys the cache."""
     gateup = decode_a8w4.compile_a8w4_gateup_decode_mixed(
-        N=N1, K=H, TOPK=topk, E=experts, SWIGLU_LIMIT=limit, PREQUANT=gateup_pq
+        N=N1,
+        K=H,
+        TOPK=topk,
+        E=experts,
+        SWIGLU_LIMIT=limit,
+        SHARED=True,
+        **({"PREQUANT": True} if gateup_pq else {}),
     )
     down = decode_a8w4.compile_a8w4_down_decode_mixed(
-        N=H, K=I, KP=KP, TOPK=topk, E=experts
+        N=H, K=I, KP=KP, TOPK=topk, E=experts, SHARED=True
     )
     return gateup, down
 
 
 @functools.cache
-def _gateup_plan_kernel(N1, H, topk, gateup_pq, group, limit, max_m, device):
-    """Per-route decode Gate/Up that also writes the dedup plan and zeroes the output (``PLAN``). ``max_m``
-    (DECODE_MAX_M, the plan's token limit) and ``device`` key the cache."""
-    return decode_a8w4.compile_a8w4_gateup_decode(
-        N=N1,
-        K=H,
-        TOPK=topk,
-        PREQUANT=gateup_pq,
-        PLAN=(group, max_m, H),
-        SWIGLU_LIMIT=limit,
-    )
-
-
-@functools.cache
-def _gateup_dd_kernel(N1, H, topk, group, waves, limit, device, *, shared=False):
-    """Deduplicated decode Gate/Up launcher. ``device`` only keys the cache; ``shared`` as in ``_decode_kernels``.
-    From DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I (topk times padded I) on it issues only its first
-    decode_a8w4.GATEUP_PREFETCH_PAIRS block pairs' loads up front."""
+def _gateup_dd_kernel(N1, H, topk, limit, device, *, shared=False):
+    """Deduplicated decode Gate/Up launcher of the DECODE_WIDE_HIDDEN sizes. ``device`` only keys the cache; ``shared``
+    as in ``_decode_kernels``. From DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I (topk times padded I) on it issues only its
+    first decode_a8w4.GATEUP_PREFETCH_PAIRS block pairs' loads up front."""
     prefetch = (
         decode_a8w4.GATEUP_PREFETCH_PAIRS
         if topk * (N1 // 2) >= DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I
@@ -1004,8 +1227,6 @@ def _gateup_dd_kernel(N1, H, topk, group, waves, limit, device, *, shared=False)
         N=N1,
         K=H,
         TOPK=topk,
-        GROUP=group,
-        WAVES=waves,
         SWIGLU_LIMIT=limit,
         PREFETCH=prefetch,
         **({"ID_COLS": topk + 1} if shared else {}),
@@ -1013,180 +1234,41 @@ def _gateup_dd_kernel(N1, H, topk, group, waves, limit, device, *, shared=False)
 
 
 @functools.cache
-def _row_quant_plan(cols, topk, group, max_m, zero, device, *, shared=False):
-    """Row quantization of x that also writes the dedup plan (and with ``zero`` zeroes the output). ``device`` only
-    keys the cache; ``shared`` as in ``_decode_kernels``."""
+def _row_quant_plan(cols, topk, max_m, device, *, shared=False):
+    """Row quantization of x that also writes the dedup plan of up to ``max_m`` tokens. ``device`` only keys the
+    cache; ``shared`` as in ``_decode_kernels``."""
     return decode_dedup_a8w4.compile_a8w4_row_quant_plan(
         COLS=cols,
         TOPK=topk,
         MAX_M=max_m,
-        GROUP=group,
-        ZERO_COLS=cols if zero else 0,
         **({"ID_COLS": topk + 1} if shared else {}),
     )
 
 
 @functools.cache
-def _row_plan(topk, group, max_m, device, *, shared=False):
+def _row_plan(topk, max_m, device, *, shared=False):
     """The dedup plan alone (``compile_a8w4_row_plan``), for rows a tensor-parallel caller quantized
     (``_TPHooks.x_scale``). ``device`` only keys the cache; ``shared`` as in ``_decode_kernels``.
     """
     return decode_dedup_a8w4.compile_a8w4_row_plan(
         TOPK=topk,
         MAX_M=max_m,
-        GROUP=group,
         **({"ID_COLS": topk + 1} if shared else {}),
     )
 
 
 @functools.cache
-def _down_pq_kernel(H, I, topk, waves, device, *, shared=False):
-    """Slot-pair decode Down of the deduplicated Gate/Up of the DECODE_WIDE_HIDDEN sizes. ``waves``
-    (``_decode_waves(topk, True)``, it reads DECODE_DOWN_PQ_WAVES) and ``device`` key the cache; ``shared`` as in
-    ``_decode_kernels``.
+def _down_pq_kernel(H, I, topk, device, *, shared=False):
+    """Slot-pair decode Down of the deduplicated Gate/Up of the DECODE_WIDE_HIDDEN sizes. ``device`` only keys the
+    cache; ``shared`` as in ``_decode_kernels``.
     """
     return decode_a8w4.compile_a8w4_down_decode_pq(
         N=H,
         K=I,
         TOPK=topk,
-        WAVES=waves,
         SHARED=shared,
         **({"ID_COLS": topk + 1} if shared else {}),
     )
-
-
-@functools.cache
-def _down_dd_kernel(H, I, topk, group, cb, quant, device):
-    """Deduplicated decode Down launcher. ``device`` only keys the cache."""
-    return decode_dedup_a8w4.compile_a8w4_down_decode_dd(
-        N=H, K=I, TOPK=topk, GROUP=group, CB=cb, QUANT=quant
-    )
-
-
-def _down_dd_blocks(H, I):
-    """16-channel blocks per wave of the dedup Down, or 0 if it does not support the shape."""
-    cb = DECODE_DEDUP_DOWN_BLOCKS
-    return cb if I % 128 == 0 and H % (64 * cb) == 0 else 0
-
-
-def _dedup_beyond_decode(M, H, I, topk, experts):
-    """Whether more tokens than ``_decode_max_m`` allows still take the dedup decode path (see DECODE_DEDUP_MAX_M; for
-    the DECODE_WIDE_HIDDEN sizes only once DECODE_WIDE_MAX_M exceeds DECODE_MAX_M)."""
-    if H in DECODE_WIDE_HIDDEN:
-        return (
-            M <= min(DECODE_WIDE_MAX_M, DECODE_DEDUP_MAX_M)
-            and 2 * M * topk <= 3 * experts
-        )
-    return (
-        M <= DECODE_DEDUP_MAX_M
-        and 2 * M * topk <= 3 * experts
-        and H >= DECODE_DEDUP_MIN_H
-        and _down_dd_blocks(H, I) > 0
-    )
-
-
-def _overlaps(a, b):
-    a0, b0 = a.data_ptr(), b.data_ptr()
-    return (
-        a0 < b0 + b.numel() * b.element_size()
-        and b0 < a0 + a.numel() * a.element_size()
-    )
-
-
-def _fused_moe_decode_dd(
-    hidden_states, weight, topk_weight, topk_ids, output, down_cb, limit
-):
-    """Decode with expert deduplication (``decode_dedup_a8w4``): Down reads each expert's weights once per group
-    of its routes and adds into the zeroed output. While M * I stays below DECODE_DEDUP_GATEUP_MIN_MI the
-    per-route Gate/Up also writes the plan and zeroes the output (two kernels; not when the output overlaps the
-    input, which that Gate/Up still reads); from it on one kernel quantizes x, writes the plan and zeroes the
-    output, and Gate/Up is deduplicated as well."""
-    M, H = hidden_states.shape
-    topk = topk_ids.shape[1]
-    I = weight.inter_padded
-    group = 2 if M <= DECODE_DEDUP_PAIR_MAX_M else DECODE_DEDUP_GROUP
-    device = hidden_states.device
-    plan = torch.empty((M * topk, 4), dtype=torch.int32, device=device)
-    mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
-    if (
-        M * I < DECODE_DEDUP_GATEUP_MIN_MI
-        and I % 256 == 0
-        and not _overlaps(output, hidden_states)
-    ):
-        gateup_pq = M * topk * (I // 16) >= DECODE_GATEUP_PREQUANT_MIN_WGS
-        if gateup_pq:
-            xq, xs = _quantize_decode(hidden_states, M, H, True)
-        else:
-            xq, xs = hidden_states, topk_weight
-        _launch(
-            "a8w4_gateup_decode_plan" + ("_pq" if gateup_pq else ""),
-            _gateup_plan_kernel(
-                2 * I, H, topk, gateup_pq, group, limit, DECODE_MAX_M, device.index
-            ),
-            xq,
-            xs,
-            topk_ids,
-            weight.w1,
-            weight.w1_delta,
-            weight.w1_scale,
-            mid,
-            plan,
-            output,
-            M,
-        )
-        quant = True
-    else:
-        xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=device)
-        xs = torch.empty((M,), dtype=torch.float32, device=device)
-        _launch(
-            "a8w4_row_quant_plan_decode",
-            _row_quant_plan(
-                H,
-                topk,
-                group,
-                DECODE_MAX_M if M <= DECODE_MAX_M else DECODE_DEDUP_MAX_M,
-                True,
-                device.index,
-            ),
-            hidden_states,
-            xq,
-            xs,
-            topk_ids,
-            plan,
-            output,
-            M,
-        )
-        waves = 8 if M <= DECODE_DEDUP_GATEUP_WIDE_MAX_M and H % 1024 == 0 else 4
-        _launch(
-            "a8w4_gateup_decode_dd",
-            _gateup_dd_kernel(2 * I, H, topk, group, waves, limit, device.index),
-            xq,
-            xs,
-            topk_ids,
-            plan,
-            weight.w1,
-            weight.w1_delta,
-            weight.w1_scale,
-            mid,
-            M,
-        )
-        quant = False
-    mq, ms = (mid, topk_weight) if quant else _quantize_decode(mid, M * topk, I, False)
-    _launch(
-        "a8w4_down_decode_dd",
-        _down_dd_kernel(H, I, topk, group, down_cb, quant, device.index),
-        mq,
-        ms,
-        topk_ids,
-        topk_weight,
-        plan,
-        weight.w2,
-        weight.w2_delta,
-        weight.w2_scale,
-        output,
-        M,
-    )
-    return output
 
 
 def _fused_moe_decode_wide_dd(
@@ -1202,27 +1284,24 @@ def _fused_moe_decode_wide_dd(
 ):
     """Decode of the DECODE_WIDE_HIDDEN sizes from DECODE_WIDE_DEDUP_MIN_M tokens: one kernel quantizes x and writes
     the plan, Gate/Up is deduplicated by expert (``decode_dedup_a8w4``), the row kernel quantizes the intermediate and
-    the slot-pair Down sums each token's routes (padded I not a multiple of 128: no dedup Down). A folded shared
-    expert (``shared``, ``_SharedFold``) starts on the plan kernel's FP8 input, writes ``output`` and the Down adds the
-    routes onto it; the kernels read the routing tensors with its column (the last) as they are. ``hooks``
-    (``_TPHooks``): ``decode_down`` replaces the Down; with ``x_scale`` x is quantized already and the plan kernel
-    only writes the plan.
+    the slot-pair Down sums each token's routes. A folded shared expert (``shared``, ``_SharedFold``) starts on the plan
+    kernel's FP8 input, writes ``output`` and the Down adds the routes onto it; the kernels read the routing tensors
+    with its column (the last) as they are. ``hooks`` (``_TPHooks``): ``decode_down`` replaces the Down; with
+    ``x_scale`` x is quantized already and the plan kernel only writes the plan.
     """
     M, H = hidden_states.shape
     topk = topk_ids.shape[1] - (shared is not None)
     I = weight.inter_padded
     on = {} if shared is None else {"shared": True}
-    group = 2 if M <= DECODE_DEDUP_PAIR_MAX_M else DECODE_DEDUP_GROUP
     device = hidden_states.device
     plan = torch.empty((M * topk, 4), dtype=torch.int32, device=device)
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
     x_scale = _x_scale(hooks)
-    max_m = DECODE_MAX_M if M <= DECODE_MAX_M else DECODE_DEDUP_MAX_M
     if x_scale is not None:
         xq, xs = hidden_states, x_scale
         _launch(
             "a8w4_row_plan_decode",
-            _row_plan(topk, group, max_m, device.index, **on),
+            _row_plan(topk, DECODE_WIDE_MAX_M, device.index, **on),
             topk_ids,
             plan,
             M,
@@ -1232,22 +1311,22 @@ def _fused_moe_decode_wide_dd(
         xs = torch.empty((M,), dtype=torch.float32, device=device)
         _launch(
             "a8w4_row_quant_plan_decode",
-            _row_quant_plan(H, topk, group, max_m, False, device.index, **on),
+            _row_quant_plan(H, topk, DECODE_WIDE_MAX_M, device.index, **on),
             hidden_states,
             xq,
             xs,
             topk_ids,
             plan,
-            output,
             M,
         )
+        if _recording:
+            # The routed columns' ids: 4 bytes per route.
+            _cost(_Cost(fixed=_nbytes(hidden_states, xq, xs, plan) + 4 * M * topk))
     if shared is not None:
         shared.start(xq, xs, output)
     _launch(
         "a8w4_gateup_decode_dd",
-        _gateup_dd_kernel(
-            2 * I, H, topk, group, DECODE_WIDE_DEDUP_WAVES, limit, device.index, **on
-        ),
+        _gateup_dd_kernel(2 * I, H, topk, limit, device.index, **on),
         xq,
         xs,
         topk_ids,
@@ -1258,6 +1337,8 @@ def _fused_moe_decode_wide_dd(
         mid,
         M,
     )
+    if _recording:
+        _cost(_gateup_cost(weight, M * topk, _nbytes(xq, xs, plan, mid) + 4 * M * topk))
     if shared is not None:
         shared.fork()
     mq, ms = _quantize_decode(mid, M * topk, I, False)
@@ -1277,7 +1358,7 @@ def _fused_moe_decode_wide_dd(
         return output
     _launch(
         "a8w4_down_decode_pq" + ("" if shared is None else "_shared"),
-        _down_pq_kernel(H, I, topk, _decode_waves(topk, True), device.index, **on),
+        _down_pq_kernel(H, I, topk, device.index, **on),
         mq,
         ms,
         topk_ids,
@@ -1288,6 +1369,17 @@ def _fused_moe_decode_wide_dd(
         output,
         M,
     )
+    if _recording:
+        # The SHARED variant reads the shared expert's output from ``output`` before writing it.
+        _cost(
+            _down_cost(
+                weight,
+                M * topk,
+                _nbytes(mq, ms)
+                + 8 * M * topk
+                + _nbytes(output) * (1 + (shared is not None)),
+            )
+        )
     return output
 
 
@@ -1297,6 +1389,14 @@ def _slot_pair_offsets_fit(weight):
     """
     w2_bytes = weight.w2.numel() * weight.w2.element_size()
     return w2_bytes + layout.weight_bytes(weight.hidden, weight.inter_padded) <= 2**32
+
+
+def _paired_down(M, H):
+    """Whether the decode tier's routed experts take the slot-pair Down on pre-quantized rows (where both Downs hold
+    the shape and no shared expert is folded): from DECODE_PREQUANT_MIN_M tokens on below hidden 4096 and for the
+    DECODE_WIDE_HIDDEN sizes; the other hidden sizes keep the Down that quantizes its rows (DECODE_MAX_M).
+    """
+    return M >= DECODE_PREQUANT_MIN_M and (H < 4096 or H in DECODE_WIDE_HIDDEN)
 
 
 def _fused_moe_decode(
@@ -1311,26 +1411,21 @@ def _fused_moe_decode(
     hooks=None,
 ):
     """The decode path: Gate/Up per route into the f32 intermediate, Down per token summing its routes into
-    ``output`` (or the expert-deduplicated variants); ``topk_ids`` / ``topk_weight`` are contiguous int32 /
-    float32. A folded shared expert (``shared``, ``_SharedFold``; only where ``_decode_slot_pair_down`` holds) keeps
-    its column in them, the last, which the decode kernels skip; its chain takes the FP8 input of the routed Gate/Up
-    (from the plan kernel of the deduplicated Gate/Up, else from the row kernel, the per-route Gate/Up then
-    pre-quantized at any M) or, with SHARED_FOLD_DECODE_SIDE_QUANT, quantizes x itself first, writes ``output`` and the
-    slot-pair Down adds the routes onto it. ``hooks`` (``_TPHooks``): ``decode_down`` replaces the Down of the
-    per-route kernels (not the expert-deduplicated Down); ``x_scale`` (x quantized already) needs the pre-quantized
-    Gate/Up; with ``unpad`` the per-route Gate/Up skips the padded channel blocks (``_unpad_inter``).
+    ``output`` (from DECODE_WIDE_DEDUP_MIN_M tokens on the DECODE_WIDE_HIDDEN sizes deduplicate the Gate/Up);
+    ``topk_ids`` / ``topk_weight`` are contiguous int32 / float32. A folded shared expert (``shared``, ``_SharedFold``;
+    only where ``_decode_fold`` holds) keeps its column in them, the last, which the decode kernels skip; the routed
+    experts then take the slot-pair Down at any M (not the Down that quantizes its rows) and, unless the H 5120 Gate/Up
+    deduplicates, the per-route Gate/Up on pre-quantized rows. The chain takes the FP8 input of the routed Gate/Up (from
+    the plan kernel of the deduplicated Gate/Up, else from the row kernel), writes ``output`` and the slot-pair Down
+    adds the routes onto it. ``hooks`` (``_TPHooks``): ``decode_down`` replaces the Down; ``x_scale`` (x quantized
+    already) needs the pre-quantized Gate/Up; with ``unpad`` the per-route Gate/Up skips the padded channel blocks
+    (``_unpad_inter``).
     """
     M, H = hidden_states.shape
     topk = topk_ids.shape[1] - (shared is not None)
     I = weight.inter_padded
     x_scale = _x_scale(hooks)
     unpad = _unpad_inter(weight, hooks)
-    down_cb = _down_dd_blocks(H, I)
-    if M >= DECODE_DEDUP_MIN_M and H >= DECODE_DEDUP_MIN_H and down_cb:
-        assert shared is None and x_scale is None
-        return _fused_moe_decode_dd(
-            hidden_states, weight, topk_weight, topk_ids, output, down_cb, limit
-        )
     wide = (
         H in DECODE_WIDE_HIDDEN
         and M >= DECODE_WIDE_DEDUP_MIN_M
@@ -1348,19 +1443,32 @@ def _fused_moe_decode(
             shared,
             hooks=hooks,
         )
-    # Few tokens: each workgroup quantizes its own activation rows; more tokens: quantize once (a folded shared
-    # expert's chain takes those rows, unless it quantizes x itself).
-    gateup_pq = M * topk * (I // 16) >= DECODE_GATEUP_PREQUANT_MIN_WGS or (
-        shared is not None and not SHARED_FOLD_DECODE_SIDE_QUANT
-    )
-    # The pre-quantized Down addresses all experts' weights with 32-bit byte offsets; larger weights or
-    # shapes the slot-pair kernel does not support take the single-slot Down.
+    # Few tokens: each workgroup quantizes its own activation rows; more tokens, or a folded shared expert's chain that
+    # takes those rows too: quantize once.
+    gateup_pq = shared is not None or M * topk * (I // 16) >= DECODE_MAX_WGS
+    # The slot-pair Down on pre-quantized rows where ``_paired_down`` says, at any M with a folded shared expert or
+    # where only it holds the shape; it addresses all experts' weights with 32-bit byte offsets, so larger weights take
+    # the Down that quantizes its rows (one wave per slot) at any M.
+    single = shared is None and _decode_fits(H, I, topk, False)
     down_pq = (
-        M >= DECODE_PREQUANT_MIN_M
+        (not single or _paired_down(M, H))
         and _slot_pair_offsets_fit(weight)
         and _decode_fits(H, I, topk, True)
     )
     assert shared is None or down_pq
+    if not (down_pq or single):
+        # Neither Down holds this shape with this weight (w2 past the slot-pair Down's offsets and more slots than the
+        # other takes): the streaming kernels, which take any M and padded I.
+        return _fused_moe_stream(
+            hidden_states, weight, topk_weight, topk_ids, output, limit, hooks=hooks
+        )
+    on = {} if shared is None else {"shared": True}
+    if not gateup_pq and _gateup_block_pairs(
+        M * topk * ((I if unpad is None else unpad) // 16), hidden_states.device.index
+    ):
+        on["blocks"] = 2
+    if unpad is not None:
+        on["inter"] = unpad
     gateup, down = _decode_kernels(
         2 * I,
         H,
@@ -1369,10 +1477,8 @@ def _fused_moe_decode(
         gateup_pq,
         down_pq,
         limit,
-        _decode_waves(topk, down_pq),
         hidden_states.device.index,
-        **({} if shared is None else {"shared": True}),
-        **({} if unpad is None else {"inter": unpad}),
+        **on,
     )
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
     if gateup_pq and x_scale is not None:
@@ -1383,14 +1489,7 @@ def _fused_moe_decode(
         assert x_scale is None
         xq, xs = hidden_states, topk_weight
     if shared is not None:
-        # The per-route Gate/Up without pre-quantized rows reads x: an output in place waits for it before the
-        # shared expert writes there.
-        shared.start(
-            xq if gateup_pq else None,
-            xs if gateup_pq else None,
-            output,
-            hold=not gateup_pq and _overlaps(output, hidden_states),
-        )
+        shared.start(xq, xs, output)
     _launch(
         "a8w4_gateup_decode" + ("_pq" if gateup_pq else ""),
         gateup,
@@ -1401,12 +1500,19 @@ def _fused_moe_decode(
         weight.w1_delta,
         weight.w1_scale,
         mid,
-        mid,
-        mid,
         M,
     )
+    if _recording:
+        # Without pre-quantized rows the kernel reads x (xs is a placeholder); the routed columns' ids.
+        _cost(
+            _gateup_cost(
+                weight,
+                M * topk,
+                _nbytes(xq, xs if gateup_pq else None, mid) + 4 * M * topk,
+            )
+        )
     if shared is not None:
-        shared.release()
+        shared.fork()
     if down_pq:
         mq, ms = _quantize_decode(mid, M * topk, I, False)
     else:
@@ -1440,6 +1546,18 @@ def _fused_moe_decode(
         output,
         M,
     )
+    if _recording:
+        # The Down that quantizes its rows reads the f32 intermediate (ms is the routing weight); the SHARED variant
+        # reads the shared expert's output from ``output`` before writing it.
+        _cost(
+            _down_cost(
+                weight,
+                M * topk,
+                _nbytes(mq, ms if down_pq else None)
+                + 8 * M * topk
+                + _nbytes(output) * (1 + (shared is not None)),
+            )
+        )
     return output
 
 
@@ -1459,9 +1577,9 @@ def _fused_moe_decode_mixed(
     I = weight.inter_padded
     x_scale = _x_scale(hooks)
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = topk_weight.to(torch.float32).contiguous()
+        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
     gateup, down = _decode_mixed_kernels(
         2 * I,
         H,
@@ -1471,11 +1589,11 @@ def _fused_moe_decode_mixed(
         weight.experts,
         limit,
         hidden_states.device.index,
-        gateup_pq=x_scale is not None,
+        **({} if x_scale is None else {"gateup_pq": True}),
     )
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
     _launch(
-        "a8w4_gateup_decode_mixed",
+        "a8w4_gateup_decode",
         gateup,
         hidden_states,
         *(() if x_scale is None else (x_scale,)),
@@ -1488,6 +1606,16 @@ def _fused_moe_decode_mixed(
         mid,
         M,
     )
+    if _recording:
+        # The routed columns' GEMMs plus the shared expert's on the M rows; both kernels read every column.
+        _cost(
+            _gateup_cost(
+                weight,
+                M * (topk - 1),
+                _nbytes(hidden_states, topk_ids, mid),
+                shared_rows=M,
+            )
+        )
     if pair:
         mq, ms = _quantize_decode(mid, M * topk, I, False)
         hooks.decode_down(
@@ -1506,7 +1634,7 @@ def _fused_moe_decode_mixed(
         )
     else:
         _launch(
-            "a8w4_down_decode_mixed",
+            "a8w4_down_decode",
             down,
             mid,
             topk_ids,
@@ -1519,7 +1647,17 @@ def _fused_moe_decode_mixed(
             output,
             M,
         )
-    # The shared expert ran inside the two kernels: a marker as the split's steps are.
+        if _recording:
+            _cost(
+                _down_cost(
+                    weight,
+                    M * (topk - 1),
+                    _nbytes(mid, topk_ids, topk_weight, output),
+                    shared_rows=M,
+                )
+            )
+    # The shared expert ran inside the two kernels (their SHARED variants, named as the per-route ones): a marker,
+    # named as the fold's steps are.
     last_path.append("shared_mixed")
     return output
 
@@ -1542,6 +1680,8 @@ def _quantize_decode(x, rows, cols, bf16):
         scale,
         rows,
     )
+    if _recording:
+        _cost(_Cost(fixed=_nbytes(x, q, scale)))
     return q, scale
 
 
@@ -1561,16 +1701,6 @@ def _stream_quant(inter, block_m, hidden, real=None):
     return _stream_fused_quant(inter, block_m, hidden)
 
 
-def _hook_options(*options):
-    """A launcher's trailing TP-hook arguments without the unset ones at the end (False / None): without hooks a call
-    passes, and caches the launcher by, its arguments before the hooks (test_stream_compile_cache_keys).
-    """
-    n = len(options)
-    while n and options[n - 1] in (False, None):
-        n -= 1
-    return options[:n]
-
-
 def _stream_gateup_constants():
     """Module constants ``_stream_gateup_kernel`` reads while building its launcher; part of its cache key."""
     return (
@@ -1584,19 +1714,29 @@ def _stream_gateup_constants():
 
 @functools.cache
 def _stream_gateup_kernel(
-    N, K, topk, block_m, experts, limit, device, constants, inter=None
+    N, K, topk, block_m, experts, limit, device, constants, *, reuse=False, inter=None
 ):
     """Streaming Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
-    (``_stream_gateup_constants()``) only key the cache. ``inter`` (< N / 2, ``_TPHooks.unpad``): the real I of
-    zero-padded weights, the light waves skip the padded 16-row blocks (``_stream_gateup_unpad``).
+    (``_stream_gateup_constants()``) only key the cache; ``reuse``: the experts' weights are read by more than one
+    block each on average, so they are loaded cached (policy 0) instead of with STREAM_GATEUP_W_AUX. ``inter`` (< N / 2,
+    ``_TPHooks.unpad``): the real I of zero-padded weights, the light waves skip the padded 16-row blocks
+    (``_stream_gateup_unpad``).
     """
     # Fused quantization: one workgroup of four waves per block covers all of I and quantizes the intermediate
     # in the epilogue; with up to 4 + 4 row blocks per wave the activations are a large share of the traffic, so
     # the waves share them in LDS. Otherwise many light waves (one gate and one up block each, four per
     # workgroup, eight with larger blocks) sharing the block's activations in LDS.
+    # Blocks of 64: the shared activations two 64-K steps at a time (a row's 128 bytes, whole cache lines, instead
+    # of half a line per step: the half-line requests jam the vector memory queue in front of the weight loads) and
+    # the LUT by VALU, which keeps 4 waves' workgroups at 16 KiB of LDS (4 per CU instead of 3); lab, kernel alone:
+    # MTP TP8 M1365 0.88x, MTP TP4 M1280 / M1365 0.90x, MiMo TP8 / TP4 M1024 0.95x / 0.97x, Qwen TP4 M2048 (fused
+    # quantization) 0.94x the time.
+    wide = block_m == 64 and K % 128 == 0
     if _stream_quant(N // 2, block_m, K, inter):
         G = N // 2 // 64
         tile = dict(G=G, PREFETCH=(4, 3), QUANT=True, SHARE=G <= 4)  # noqa: C408
+        if wide and G <= 4:
+            tile.update(ACT_STEPS=2, LUT_LDS=False)
     else:
         W = 8 if block_m > 16 and (N // 2) % 128 == 0 else 4
         # From hidden 5120 on each lane loads 16 bytes of the shared activations per load, covering several 64-K
@@ -1607,7 +1747,8 @@ def _stream_gateup_kernel(
             W=W,
             PREFETCH=(STREAM_GATEUP_PREFETCH, STREAM_GATEUP_PREFETCH),
             SYNC=STREAM_GATEUP_SYNC,
-            ACT_STEPS=steps,
+            ACT_STEPS=max(steps, 2) if wide else steps,
+            LUT_LDS=not wide,
         )
     if inter is not None and inter < N // 2:
         tile = _stream_gateup_unpad(tile, inter) or tile
@@ -1617,7 +1758,7 @@ def _stream_gateup_kernel(
         TOPK=topk,
         BLOCK_M=block_m,
         E=experts,
-        W_AUX=STREAM_GATEUP_W_AUX,
+        W_AUX=0 if reuse else STREAM_GATEUP_W_AUX,
         SWIGLU_LIMIT=limit,
         **tile,
     )
@@ -1642,7 +1783,7 @@ def _stream_gateup_unpad(tile, inter):
 
 @functools.cache
 def _stream_prep_kernel(
-    hidden, topk, experts, block_m, zero, qw, device, *, shared=False, quant=True
+    hidden, topk, experts, block_m, zero, device, *, shared=False, quant=True
 ):
     """Streaming prep launcher (``compile_stream_prep``). ``device`` only keys the cache; ``shared``: the last of the
     ``topk`` columns is a folded shared expert's, never sorted; ``quant`` False: the sorting alone.
@@ -1653,7 +1794,6 @@ def _stream_prep_kernel(
         E=experts,
         BM=block_m,
         ZERO=zero,
-        QW=qw,
         SHARED=shared,
         **({} if quant else {"QUANT": False}),
     )
@@ -1671,7 +1811,7 @@ def _stream_prep(
     x_scale=None,
 ):
     """Sorting and input quantization of the streaming path in one launch (``compile_stream_prep``); with
-    ``zero`` the same launch zeroes ``output`` for the atomic Down. ``topk_ids`` / ``topk_weight`` are the
+    ``zero`` the same launch zeroes ``output`` for the streaming Down's atomics. ``topk_ids`` / ``topk_weight`` are the
     contiguous int32 / float32 routing of the entry point; with ``routed`` = topk - 1 the last column is a folded
     shared expert's (``_SharedFold``): the prep never sorts it (its loc_ids -1) and sizes the sorted rows and blocks
     for the routed columns. With ``x_scale`` (``_TPHooks.x_scale``, not with ``zero``) ``hidden_states`` holds the
@@ -1695,9 +1835,6 @@ def _stream_prep(
     else:
         assert not zero
         xq, xs = hidden_states, x_scale
-    # Four waves per input row while the row's 512-column chunks split evenly or rows are few (measured: H 4096
-    # M512 13.2 vs 14.5 us; H 2560 M1024 one wave per row 15.4 vs 17.7 us).
-    qw = 4 if H % 2048 == 0 or M <= 256 else 1
     _launch(
         "a8w4_stream_prep" if x_scale is None else "a8w4_stream_sort",
         _stream_prep_kernel(
@@ -1706,7 +1843,6 @@ def _stream_prep(
             experts,
             block_m,
             zero,
-            qw,
             device.index,
             **({"shared": True} if shared else {}),
             **({} if x_scale is None else {"quant": False}),
@@ -1726,18 +1862,32 @@ def _stream_prep(
         n_sort,
         rows,
     )
+    if _recording:
+        # Reads the sorted columns' ids and weights and x; writes each route's sorted id and weight, the blocks'
+        # experts, num_valid, loc_ids, xq / xs and, with ``zero``, the output.
+        _cost(
+            _Cost(
+                4,
+                0,
+                16 * M * (routed if shared else topk)
+                + 8
+                + _nbytes(hidden_states, loc_ids, xq, xs, output if zero else None),
+            )
+        )
     return sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs
 
 
 @functools.cache
 def _stream_sum_kernel(topk, cols, device):
-    """``a8w4_route_sum`` launcher (``compile_route_sum``). ``device`` only keys the cache."""
+    """``a8w4_route_sum`` launcher (``compile_route_sum``; the prefill tier's sum of the routes). ``device`` only keys
+    the cache."""
     return stream_a8w4.compile_route_sum(topk, cols)
 
 
-def _stream_down_shared(N, K, block_m):
+def _stream_down_shared(N, K, block_m, rows_lds=False):
     """Whether the streaming Down runs four waves of 8 row blocks that share the block's activation rows
-    through LDS (``down_stream_lds``)."""
+    through LDS (``down_stream_lds``; ``rows_lds``: plus the atomic Down's table of the rows' offsets and factors).
+    """
     # Blocks of 32 and 64 rows: four waves of 8 row blocks each share the block's activation rows
     # through LDS when they fit (with a single sub-block the sharing costs more than it saves, except for
     # a wide hidden dimension over a short K: MiMo TP8 M256 103 -> 91 us).
@@ -1745,7 +1895,10 @@ def _stream_down_shared(N, K, block_m):
     return (
         (block_m >= 32 or wide)
         and N % 512 == 0
-        and stream_a8w4.down_stream_lds(K, block_m, W=4) <= layout.LDS_BYTES
+        and stream_a8w4.down_stream_lds(
+            K, block_m, W=4, R=8, ATOMIC=True, ROWS_LDS=rows_lds
+        )
+        <= layout.LDS_BYTES
     )
 
 
@@ -1773,18 +1926,37 @@ def _stream_down_kernel(
     atomic,
     device,
     constants,
+    *,
     pipe=False,
     slim=False,
     k_real=None,
 ):
-    """Streaming Down launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
+    """Streaming Down launcher (``atomic``: add the routes into the output, what the streaming tier runs; else write
+    them by sorted row: ``_TPHooks.stream_routes``). ``device`` (a compiled handle runs on one GPU) and ``constants``
     (``_stream_down_constants()``) only key the cache; ``pipe`` / ``slim``: ``_TPHooks.stream_pipe`` /
     ``stream_slim``; ``k_real``: ``_unpad_inter`` (``K_REAL``).
     """
-    shared = _stream_down_shared(N, K, block_m)
-    tile = dict(R=8, W=4) if shared else {}  # noqa: C408
-    slim = slim and shared and block_m == 32
+    # The atomic Down of blocks of 64 at K = 256 keeps the rows' offsets and factors in LDS: with the activations read
+    # from LDS that lifts it from 2 to 3 waves per SIMD (178 -> 134 VGPRs; MiMo TP8 M1024 0.90x the Down's time, lab).
+    # Blocks of 64 from K = 512 on: the block's activation rows (36-40 KiB of LDS at K 512 / 576) allow one workgroup
+    # per CU, and the 4-wave tile holding them in VGPRs needs 313 / 338 (+ 57 / 82 AGPRs): 1 wave per SIMD; eight
+    # waves of 4 row blocks (the same LDS and grid) read the rows from LDS at every 64-K step instead (MiMo TP4 /
+    # DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab). The atomic tiles that share a block's rows then take
+    # the occupancy layout of ``stream_a8w4._LAYOUTS`` where it lists one (a workgroup more per CU, the same bits; its
+    # VGPRs, LDS and times per tile there): the eight waves at K 512 / 576 run a block of four live sub-blocks as one
+    # of three and one of the fourth (128 VGPRs at most: two workgroups per CU), and blocks of 64 at K 192 / 256 / 320
+    # and of 32 at K 192 / 320 / 512 / 576 read all or all but the last sub-block's rows from LDS with the rows' table
+    # there.
+    rows_lds = atomic and block_m == 64 and K == 256
+    shared = _stream_down_shared(N, K, block_m, rows_lds)
+    eight = shared and block_m == 64 and K >= 512 and bool(STREAM_DOWN_LDS_ACTS)
+    tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
     w_aux = STREAM_DOWN_W_AUX_H5120 if N >= 5120 else STREAM_DOWN_W_AUX
+    lds_acts = bool(STREAM_DOWN_LDS_ACTS) and (
+        eight or (K <= 256 if block_m == 64 else block_m == 32 and not 256 < K < 512)
+    )
+    # _TPHooks.stream_slim: a shared tile of blocks of 32 reads its activations from LDS at every 64-K step.
+    lds_acts = lds_acts or (slim and shared and block_m == 32)
     return stream_a8w4.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -1794,44 +1966,32 @@ def _stream_down_kernel(
         ATOMIC=atomic,
         PREFETCH=STREAM_DOWN_PREFETCH if block_m == 64 else STREAM_DOWN_PREFETCH_SMALL,
         W_AUX=w_aux,
-        LDS_ACTS=slim
-        or (bool(STREAM_DOWN_LDS_ACTS) and block_m == 32 and K % 256 == 0),
-        PIPE=pipe,
-        SLIM=slim,
-        K_REAL=k_real,
+        LDS_ACTS=lds_acts,
+        ROWS_LDS=rows_lds,
         **tile,
-    )
-
-
-def _stream_atomic(hidden, inter, block_m):
-    """Whether the streaming Down adds its routes into the output with BF16 atomics (no routes buffer and
-    route_sum): measured faster up to I = 320 (Qwen TP2 M512 355 -> 336 us, MiMo TP8 M512 272 -> 263 us), slower
-    at I = 512 (MiMo TP4 M128 / M512 +4 us: the atomic epilogue's extra registers on top of K = 512 activations).
-    ``STREAM_ATOMIC``: 0 never, 2 always (diagnostics)."""
-    return STREAM_ATOMIC == 2 or (STREAM_ATOMIC == 1 and inter < 512)
-
-
-def _stream_prefill_down(hidden, inter, block_m):
-    """Whether the streaming path writes its routes with the prefill Down (gemm2_a8w4) instead of the streaming Down
-    (see ``STREAM_PREFILL_DOWN``)."""
-    return (
-        bool(STREAM_PREFILL_DOWN)
-        and block_m == 64
-        and hidden >= 4096
-        and not _stream_atomic(hidden, inter, block_m)
+        **({"PIPE": True} if pipe else {}),
+        **({} if k_real is None else {"K_REAL": k_real}),
     )
 
 
 def _stream_max_rows(hidden, inter, routes=0):
-    """Most mean rows per expert (M * topk / E) for the streaming kernels (``routes`` = M * topk)."""
+    """Most mean rows per expert (M * topk / E) for the streaming kernels (``routes`` = M * topk): from hidden 5120 on
+    with STREAM_H5120_MIN_ROUTES routes STREAM_MAX_ROWS_H5120 (STREAM_MAX_ROWS_H5120_NARROW below padded I 512); from
+    padded I 512 on at most STREAM_MAX_ROWS (blocks of 64 with the eight-wave Down of ``_stream_down_kernel``), or
+    STREAM_BM32_ROWS where that Down's tile does not fit in LDS (I_pad > 960)."""
     if hidden >= 5120 and hidden % 512 == 0 and routes >= STREAM_H5120_MIN_ROUTES:
-        return STREAM_MAX_ROWS_H5120
-    if hidden >= 4096 and hidden % 512 == 0:
-        return STREAM_MAX_ROWS_WIDE
+        rows = STREAM_MAX_ROWS_H5120 if inter >= 512 else STREAM_MAX_ROWS_H5120_NARROW
+    elif hidden >= 4096 and hidden % 512 == 0:
+        rows = STREAM_MAX_ROWS_WIDE
     # Measured at hidden 2560 only; smaller hidden sizes keep STREAM_MAX_ROWS.
-    if hidden >= 2560 and _stream_fused_quant(inter, 64, hidden):
-        return STREAM_MAX_ROWS_FUSED_QUANT
-    return STREAM_MAX_ROWS
+    elif hidden >= 2560 and _stream_fused_quant(inter, 64, hidden):
+        rows = STREAM_MAX_ROWS_FUSED_QUANT
+    else:
+        rows = STREAM_MAX_ROWS
+    if inter >= 512:
+        shared = _stream_down_shared(hidden, inter, 64)
+        return min(rows, STREAM_MAX_ROWS if shared else STREAM_BM32_ROWS)
+    return rows
 
 
 def _stream_block_m(tokens, topk, experts, hidden=0):
@@ -1850,20 +2010,18 @@ def _stream_block_m(tokens, topk, experts, hidden=0):
     return 32 if rows <= STREAM_BM32_ROWS else 64
 
 
-def _quantize(x, rows, cols, dtype, fill=None, out=None):
-    """Per-row FP8 quantization of ``x`` [rows, cols] (into ``out`` = (q, scale) if given); the same kernel sets
-    int32 ``fill`` [rows, k] to -1."""
+def _quantize(x, rows, cols, dtype, out=None):
+    """Per-row FP8 quantization of ``x`` [rows, cols] (``compile_row_quant_fp8``; into ``out`` = (q, scale) if
+    given)."""
     if out is None:
         q = torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=x.device)
         scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
     else:
         q, scale = out
-    kernel = _row_quant_kernel(
-        cols, dtype, 0 if fill is None else fill.shape[1], x.device.index
-    )
-    _launch(
-        "a8w4_row_quant_fp8", kernel, x, q, scale, scale if fill is None else fill, rows
-    )
+    kernel = _row_quant_kernel(cols, dtype, x.device.index)
+    _launch("a8w4_row_quant_fp8", kernel, x, q, scale, rows)
+    if _recording:
+        _cost(_Cost(fixed=_nbytes(x, q, scale)))
     return q, scale
 
 
@@ -1873,7 +2031,10 @@ def _arg(t):
 
 
 def _launch(name, kernel, *args):
-    """Launch ``kernel`` on the current stream of the first tensor argument's device; record ``name``."""
+    """Launch ``kernel`` on the current stream of the first tensor argument's device; record ``name`` in ``last_path``
+    and, inside ``recording_launches()``, its ``KernelLaunch`` in ``last_launches`` with zero bytes and FLOPs, which
+    the caller then sets with ``_cost`` under ``if _recording:`` (so that a call outside the recording computes
+    nothing for it)."""
     device = next(a.device for a in args if isinstance(a, torch.Tensor))
     _run_compiled(
         kernel,
@@ -1881,6 +2042,8 @@ def _launch(name, kernel, *args):
         current_stream_arg(device),
     )
     last_path.append(name)
+    if _recording:
+        _record(device, name)
 
 
 def _fused_moe_stream(
@@ -1895,16 +2058,19 @@ def _fused_moe_stream(
     hooks=None,
 ):
     """Streaming path (``stream_a8w4``): the prep sorts the routes into blocks of ``_stream_block_m`` rows,
-    quantizes the input and, for the atomic Down, zeroes ``output``; the streaming Gate/Up writes SiLU(gate) * up
-    (quantized to FP8 in its epilogue when ``_stream_quant``, else by the row kernel); the Down either adds
-    every route into ``output`` with BF16x2 atomics (``_stream_atomic``) or writes the routes by sorted row for
-    ``a8w4_route_sum`` (blocks of 64 from hidden 4096 on: the prefill Down, ``STREAM_PREFILL_DOWN``).
+    quantizes the input and zeroes ``output``; the streaming Gate/Up writes SiLU(gate) * up (quantized to FP8 in its
+    epilogue when ``_stream_quant``, else by the row kernel); the Down adds every route into ``output`` with
+    BF16x2 atomics (any padded I: no routes buffer and no sum, so no prefill kernel and no entry check either).
 
     With a folded shared expert (``shared``, ``_SharedFold``) the routing tensors keep its column (the last; the prep
-    reads them as they are and drops it), its chain starts on the prep's FP8 input and writes either M more rows of
-    the routes buffer, which route_sum adds as one more column of loc_ids, or (atomic Down) the whole output, which the
-    prep then leaves alone and the Down adds the routes onto. ``hooks`` (``_TPHooks``): ``stream_down`` /
-    ``prefill_down`` replace the Down and route_sum, ``reduce`` route_sum (after the atomic Down: appended).
+    reads them as they are and drops it), its chain starts on the prep's FP8 input and writes the whole output, which
+    the prep then leaves alone and the Down adds the routes onto. The streaming tier also takes the fold that a decode
+    tier cannot (``_fold_tier``: the decode tier's few tokens and any padded I the decode kernels take).
+
+    ``hooks`` (``_TPHooks``): ``stream_down`` replaces the Down, ``reduce`` follows it (``reduce(output, None,
+    None)``); with ``stream_routes`` the Down writes the routes by sorted row instead (the prep leaves ``output``
+    alone; a folded shared expert writes M more rows of the routes buffer, its column of loc_ids the last) and
+    ``stream_down`` / ``reduce`` (else ``a8w4_route_sum``) sum them.
     """
     M, H = hidden_states.shape
     cols = topk_ids.shape[1]
@@ -1912,7 +2078,7 @@ def _fused_moe_stream(
     E, I = weight.experts, weight.inter_padded
     block_m = _stream_block_m(M, topk, E, H)
     device = hidden_states.device
-    atomic = _stream_atomic(H, I, block_m)
+    atomic = hooks is None or not hooks.stream_routes
     sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs = (
         _stream_prep(
             hidden_states,
@@ -1927,15 +2093,24 @@ def _fused_moe_stream(
         )
     )
     task_num = sorted_experts.numel()
-    rows = task_num * block_m
     routes = None
+    if not atomic:
+        rows = task_num * block_m
+        routes = torch.empty(
+            (rows + (0 if shared is None else M), H),
+            dtype=torch.bfloat16,
+            device=device,
+        )
     if shared is not None:
         if atomic:
             shared.start(xq, xs, output)
         else:
-            routes = torch.empty((rows + M, H), dtype=torch.bfloat16, device=device)
             shared.start(xq, xs, routes[rows:], loc_ids, rows)
     unpad = _unpad_inter(weight, hooks)
+    # From a block of rows per expert on (blocks of 64 only) the Gate/Up reads every expert's weights in more than one
+    # block on average: cached loads (MiMo TP8 M2048 / 4096 / 8192, 64 / 128 / 256 rows: 0.99 / 0.97 / 0.96x the chain's
+    # time of the non-temporal ones; below a block they cost 2-4%, Qwen TP2 M1536 / 2048 and MiMo TP8 M1536).
+    reuse = M * topk >= block_m * E
     gateup = _stream_gateup_kernel(
         2 * I,
         H,
@@ -1945,7 +2120,8 @@ def _fused_moe_stream(
         limit,
         device.index,
         _stream_gateup_constants(),
-        *_hook_options(unpad),
+        **({"reuse": True} if reuse else {}),
+        **({} if unpad is None else {"inter": unpad}),
     )
     routing = (sorted_ids, sorted_experts, num_valid)
     if not _stream_quant(I, block_m, H, unpad):
@@ -1964,6 +2140,16 @@ def _fused_moe_stream(
             M,
             task_num,
         )
+        if _recording:
+            # The routes' sorted ids (4 bytes each) and num_valid (8 bytes).
+            _cost(
+                _gateup_cost(
+                    weight,
+                    M * topk,
+                    _nbytes(xq, xs, mid) + 4 * M * topk + 8,
+                    blocks=True,
+                )
+            )
         if shared is not None:
             shared.fork()
         mq, ms = _quantize(mid, M * topk, I, "f32")
@@ -1984,6 +2170,15 @@ def _fused_moe_stream(
             M,
             task_num,
         )
+        if _recording:
+            _cost(
+                _gateup_cost(
+                    weight,
+                    M * topk,
+                    _nbytes(xq, xs, mq, ms) + 4 * M * topk + 8,
+                    blocks=True,
+                )
+            )
         if shared is not None:
             shared.fork()
     down_args = (
@@ -1996,145 +2191,79 @@ def _fused_moe_stream(
         M,
         task_num,
     )
+    # The prep zeroed output (or the shared expert wrote it): Down adds every route into its token's row with BF16
+    # atomics.
     hook = None if hooks is None else hooks.stream_down
-    down_options = _hook_options(
-        hooks is not None and hooks.stream_pipe,
-        hooks is not None and hooks.stream_slim,
-        unpad,
-    )
-    if atomic:
-        # The prep zeroed output (or the shared expert wrote it): Down adds every route into its token's row with
-        # BF16 atomics.
-        if shared is not None:
-            shared.join()
-        if hook is not None:
-            hook(
-                mq,
-                ms,
-                down_args[:4],
-                loc_ids,
-                None,
-                output,
-                weight,
-                block_m,
-                task_num,
-                topk=topk,
-            )
-            return output
-        _launch(
-            f"a8w4_down_stream_bm{block_m}",
-            _stream_down_kernel(
-                H,
-                I,
-                topk,
-                block_m,
-                E,
-                True,
-                device.index,
-                _stream_down_constants(),
-                *down_options,
-            ),
-            mq,
-            weight.w2,
-            weight.w2_delta,
-            output,
-            *down_args,
-        )
-        if hooks is not None and hooks.reduce is not None:
-            hooks.reduce(output, None, None)
-        return output
-    if routes is None:
-        routes = torch.empty((rows, H), dtype=torch.bfloat16, device=device)
-    if _stream_prefill_down(H, I, block_m):
-        if hooks is not None and hooks.prefill_down is not None:
-            if shared is not None:
-                shared.join()
-            hooks.prefill_down(
-                mq,
-                ms,
-                down_args[:4],
-                loc_ids,
-                routes,
-                output,
-                weight,
-                task_num,
-                topk=topk,
-                block_m=block_m,
-                xcd_chunk=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
-            )
-            return output
-        # The prefill Down also stores each route's sorted row into loc_ids, the same values the prep wrote.
-        _launch(
-            f"a8w4_down_prefill_bm{block_m}",
-            _prefill_down(
-                M,
-                topk,
-                E,
-                H,
-                I,
-                block_m,
-                device.index,
-                loc_topk=None if shared is None else cols,
-            ),
-            mq,
-            weight.w2,
-            weight.w2_delta,
-            routes,
-            *down_args[:-2],
-            loc_ids,
-            M,
-            task_num,
-        )
-    else:
-        if hook is not None:
-            if shared is not None:
-                shared.join()
-            hook(
-                mq,
-                ms,
-                down_args[:4],
-                loc_ids,
-                routes,
-                output,
-                weight,
-                block_m,
-                task_num,
-                topk=topk,
-            )
-            return output
-        _launch(
-            f"a8w4_down_stream_bm{block_m}",
-            _stream_down_kernel(
-                H,
-                I,
-                topk,
-                block_m,
-                E,
-                False,
-                device.index,
-                _stream_down_constants(),
-                *down_options,
-            ),
-            mq,
-            weight.w2,
-            weight.w2_delta,
-            routes,
-            *down_args,
-        )
-    if shared is not None:
+    down_options = {}
+    if hooks is not None and hooks.stream_pipe:
+        down_options["pipe"] = True
+    if hooks is not None and hooks.stream_slim:
+        down_options["slim"] = True
+    if unpad is not None:
+        down_options["k_real"] = unpad
+    if shared is not None and (atomic or hook is not None):
+        # The atomic Down adds onto the shared expert's rows and a stream_down hook sums the routes within its
+        # launch; the routes Down runs beside the shared chain, joined before the sum.
         shared.join()
-    if hooks is not None and hooks.reduce is not None:
-        hooks.reduce(output, loc_ids, routes)
+    if hook is not None:
+        hook(
+            mq,
+            ms,
+            down_args[:4],
+            loc_ids,
+            routes,
+            output,
+            weight,
+            block_m,
+            task_num,
+            topk=topk,
+        )
         return output
     _launch(
-        "a8w4_route_sum",
-        _stream_sum_kernel(cols, H, device.index),
-        loc_ids,
-        routes,
-        output,
-        M,
-        routes.shape[0],
+        f"a8w4_down_stream_bm{block_m}",
+        _stream_down_kernel(
+            H,
+            I,
+            topk,
+            block_m,
+            E,
+            atomic,
+            device.index,
+            _stream_down_constants(),
+            **down_options,
+        ),
+        mq,
+        weight.w2,
+        weight.w2_delta,
+        output if atomic else routes,
+        *down_args,
     )
+    if _recording:
+        # The routes' sorted ids and weights (8 bytes each) and num_valid; the atomic adds are one write of the
+        # output.
+        _cost(
+            _down_cost(
+                weight,
+                M * topk,
+                _nbytes(mq, ms, output) + 8 * M * topk + 8,
+                blocks=True,
+            )
+        )
+    if shared is not None and not atomic:
+        shared.join()
+    if hooks is not None and hooks.reduce is not None:
+        hooks.reduce(output, None if atomic else loc_ids, routes)
+        return output
+    if not atomic:
+        _launch(
+            "a8w4_route_sum",
+            _stream_sum_kernel(cols, H, device.index),
+            loc_ids,
+            routes,
+            output,
+            M,
+            routes.shape[0],
+        )
     return output
 
 
@@ -2244,25 +2373,29 @@ def flydsl_moe_a8w4_ptpc(
     ``weight`` comes from ``prepare_moe_a8w4_ptpc_weight``; ``topk_weight`` [M, topk] (float32) is applied
     in Down; ``topk_ids`` [M, topk] (int32) in ``[0, E)`` (a fused shared expert is an ordinary
     expert id) or -1, a masked route (ATOM's padding rows): it reads no weights and adds nothing whatever its weight,
-    so a token whose ids are all -1 gets 0. Ids are distinct within a token apart from -1 (with a repeated id the
-    Opus-sorted prefill keeps one route, the other paths every route); other ids are invalid. Only ``DEBUG_CHECKS``
+    so a token whose ids are all -1 gets 0. Ids are distinct within a token apart from -1 (every tier runs each slot
+    of a repeated id as a route of its own and adds them all); other ids are invalid. Only ``DEBUG_CHECKS``
     (``AITER_MOE_A8W4_DEBUG=1``, a host synchronization) reads the ids to check both rules (``ValueError``). int64
     ids, other floating weights and non-contiguous routing tensors are converted first.
     The input and the f32 intermediate SiLU(gate) * up are quantized per row to FP8
     E4M3FNUZ with ``scale = amax / 240`` and ``q = RNE(x / scale)``. SiLU only, no expert mask /
-    bias; ``M * topk * I_padded * 4`` and ``M * H * 2`` below ``2**31``; a call that takes the prefill Down (the
-    prefill tier, or streaming blocks of 64 from hidden 4096 on) needs ``block_m * I_padded <= 64 KiB`` (I_padded <=
-    1024 by default). Both raise ``ValueError`` before any kernel runs. ``output`` may be a caller's contiguous
-    BF16 [M, H] tensor, ``hidden_states`` itself included. Issues no host synchronization; compile a shape
+    bias; ``M * topk * I_padded * 4`` and ``M * H * 2`` below ``2**31``; a call with a tile option (the prefill tier)
+    needs ``block_m * I_padded <= 64 KiB`` (I_padded <= 1024 with the default block_m 64; without a tile option such
+    shapes take the decode or streaming tier, which take any). Both raise ``ValueError`` before any kernel runs. ``output`` may be a caller's contiguous
+    BF16 [M, H] tensor, ``hidden_states`` itself included (one off a 4-byte boundary gets the result through one more
+    copy, ``output_copy`` in ``last_path``). Issues no host synchronization; compile a shape
     outside a CUDA graph capture before capturing it. Raises ``RuntimeError`` off gfx942.
 
-    Unless a tile option is given, M <= ``DECODE_MAX_M`` (``DECODE_WIDE_MAX_M`` for the ``DECODE_WIDE_HIDDEN`` sizes)
-    runs the decode kernels (no sorting) when they support the
-    shape (H <= 4096 or in ``DECODE_WIDE_HIDDEN``, the intermediate rows fit in LDS; with expert deduplication up to
-    ``DECODE_DEDUP_MAX_M`` tokens while at most 1.5 routes fall on an expert), larger M with at most
+    Unless a tile option is given, few tokens run the decode kernels (no sorting) when they support the shape
+    (H <= 4096 or in ``DECODE_WIDE_HIDDEN``, the intermediate rows fit in LDS): below hidden 4096 while M * topk *
+    I_padded / 16 stays below ``DECODE_MAX_WGS``, other hidden sizes up to ``DECODE_MAX_M`` tokens
+    (``DECODE_WIDE_MAX_M`` for the ``DECODE_WIDE_HIDDEN`` sizes); other calls with at most
     ``STREAM_MAX_ROWS`` rows per expert (``STREAM_MAX_ROWS_WIDE`` for hidden >= 4096, ``STREAM_MAX_ROWS_H5120`` for
-    hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of blocks of 64 quantizes the
-    intermediate) the streaming kernels and the rest the prefill kernels (TILE_K 128 when chosen for having more
+    hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_H5120_NARROW`` there below padded I 512,
+    ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of blocks of 64 quantizes the
+    intermediate; from padded I 512 on at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS`` where the Down's tile of
+    blocks of 64 does not fit in LDS) the streaming kernels and the
+    rest the prefill kernels (TILE_K 128 when chosen for having more
     rows per expert, else 256). ``block_m`` / ``block_n`` / ``tile_k`` select the prefill kernels' tiles: ``block_m``
     (default 64) is the sorting block and M tile of both kernels (``block_m * I_padded % 4096 == 0``, e.g. 64 or
     128); ``block_n`` (default 128) / ``tile_k`` are the Gate/Up N tile (128 or 256, dividing 2 * padded I into
@@ -2282,21 +2415,16 @@ def flydsl_moe_a8w4_ptpc(
     column (``DEBUG_CHECKS`` checks it). Its weight is ``topk_weight[:, -1]`` where ``topk_ids[:, 0] >= 0`` and
     ``topk_ids[:, -1] == E``, else 0 (ATOM's rule: a masked first routed id drops the row's shared expert too, so ATOM's
     padding rows, all routed ids -1, get 0; a dropped shared expert reads no weight). Up to
-    ``DECODE_SHARED_MIXED_MAX_M`` tokens, when the routed experts take the per-route decode kernels (no tile option,
-    decided on the routed columns as the tier is; where the fold below is possible as well, while tokens times routed
-    topk times padded I stay within ``DECODE_SHARED_MIXED_MAX_WORK``), it runs as the last route of the mixed decode
-    kernels (two launches, every column summed in f32 and rounded to BF16 once). Otherwise, where the routed path
-    allows it (``_shared_fold_tier``: the decode tier's slot-pair Down, the streaming tier, the prefill tier from
-    ``SHARED_FOLD_PREFILL_MIN_M`` tokens, at most ``SHARED_FOLD_MAX_M`` tokens; an ``output`` 16-byte aligned where the
-    shared expert writes it), it is folded into the routed experts' last reduction (``_SharedFold``): two FP8 GEMMs on
-    the routed path's quantized input with SiLU(gate) * up, the limit, a per-row FP8 quantization and the routing weight
-    between them, on a side stream up to ``SHARED_FOLD_DUAL_STREAM_MAX_M`` tokens, their BF16 output summed with the
-    routes in f32 and rounded to BF16 once (onto which the streaming tier's atomic Down adds the routes in BF16).
-    Elsewhere it runs ATOM's split (``_shared_split``: aiter's per-token FP8 quantization of the input,
-    ``gemm_a8w8_bpreshuffle`` for gate / up, ``silu_and_mul`` with ``swiglu_limit``, per-token FP8 quantization,
-    ``gemm_a8w8_bpreshuffle`` for Down) on a side stream of the device up to ``SHARED_DUAL_STREAM_MAX_M`` tokens (its
-    routing weight on another; unless ``output`` overlaps ``hidden_states``), else before the routed experts on the
-    current stream, and is added to their output with that weight per token, rounded to BF16 (ATOM's ``addcmul_``).
+    ``DECODE_SHARED_MIXED_MAX_M`` tokens, while tokens times routed topk times padded I stay within
+    ``DECODE_SHARED_MIXED_MAX_WORK``, when the routed experts take the decode tier (no tile option, decided on the
+    routed columns as the tier is), it runs as the last route of the mixed decode kernels (two launches, every column
+    summed in f32 and rounded to BF16 once). Otherwise it is folded into the routed experts' last reduction
+    (``_SharedFold``; the routed tier ``_fold_tier``: their own, with the decode tier's slot-pair Down at any M, or
+    streaming where that Down cannot run): two FP8 GEMMs on the routed path's quantized input (in chunks of at most
+    65536 rows) with SiLU(gate) * up, the limit, a per-row FP8 quantization and the routing weight between them, on a
+    side stream beside the decode and streaming tiers (behind the prefill tier on the current stream), their BF16
+    output summed with the routes in f32 and rounded to BF16 once (onto which the streaming tier's atomic Down adds the
+    routes in BF16; an ``output`` off a 16-byte boundary gets the GEMM's output through one more copy).
     The streams can be captured in a CUDA graph (compile outside the capture first, as above). Tile options apply to
     the routed experts.
 
@@ -2326,79 +2454,75 @@ class _TPHooks:
     last of ``loc_ids`` and its rows follow the routed ones in ``routes`` (with the atomic streaming Down: written
     into ``output``).
 
-    * ``reduce(output, loc_ids, routes)`` replaces the last reduction (``sorted_sum`` / ``a8w4_route_sum``):
-      ``routes`` BF16 [rows, H] by sorted row, ``loc_ids`` int32 [M, columns] the sorted row of each route (-1:
-      none); after the atomic streaming Down (which leaves this rank's sum in ``output``) ``reduce(output, None,
-      None)``.
+    * ``reduce(output, loc_ids, routes)`` replaces the last reduction (``a8w4_route_sum``): ``routes`` BF16 [rows, H]
+      by sorted row, ``loc_ids`` int32 [M, columns] the sorted row of each route (-1: none); after the atomic
+      streaming Down (which leaves this rank's sum in ``output``) ``reduce(output, None, None)``.
     * ``prefill_down(mid, mid_scale, routing, loc_ids, routes, output, weight, grid, *, topk, block_m, xcd_chunk[,
-      c])``
-      replaces the prefill Down (``gemm2_a8w4``; the prefill tier and the streaming tier's ``_stream_prefill_down``)
-      and the last reduction: ``mid`` / ``mid_scale`` FP8 [M * topk, I] / f32 [M * topk], ``routing`` (sorted_ids,
-      sorted_weights, sorted_experts, num_valid) of ``grid`` blocks of ``block_m`` rows, ``loc_ids`` filled by the
-      Down (-1 elsewhere; a folded shared expert's column stored), ``routes`` uninitialized but for a folded shared
-      expert's rows, ``topk`` the routed experts per token, ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``. If it
-      has an attribute ``chunks`` = (``starts``, ``desc``), the prefill tier runs in token chunks after the sort
-      (``_prefill_chunks``): chunk c takes the tokens from ``starts[c]`` (``starts[0]`` = 0, increasing) to the next
-      chunk's first one (the last one to M) and the sorted blocks whose first route's token is among them
-      (``moe_sorting``, which keeps the token order within an expert, is then used at any M); ``desc(grid)`` returns
-      the chunk descriptors on the device, int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``]
-      (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set by the host, the valid count and the
-      chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk, Gate/Up (``CHUNKED``) of its blocks,
-      the quantization of the routes from its first token on, then ``prefill_down(..., routing, ..., grid, ...,
-      c=c)`` with ``desc[c]`` in place of the valid count in ``routing`` and ``grid`` the chunk's block bound
-      (``chunks_a8w4.chunk_bound``): the routes of the tokens below a chunk's end are complete after its call.
+      c])`` replaces the prefill Down (``gemm2_a8w4``) and the last reduction: ``mid`` / ``mid_scale`` FP8
+      [M * topk, I] / f32 [M * topk], ``routing`` (sorted_ids, sorted_weights, sorted_experts, num_valid) of ``grid``
+      blocks of ``block_m`` rows, ``loc_ids`` filled by the Down (-1 elsewhere; a folded shared expert's column
+      stored), ``routes`` uninitialized but for a folded shared expert's rows, ``topk`` the routed experts per token,
+      ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``. If it has an attribute ``chunks`` = (``starts``, ``desc``),
+      the prefill tier runs in token chunks after the sort (``_prefill_chunks``): chunk c takes the tokens from
+      ``starts[c]`` (``starts[0]`` = 0, increasing) to the next chunk's first one (the last one to M) and the sorted
+      blocks whose first route's token is among them (``moe_sorting``, which keeps the token order within an expert,
+      sorts these calls); ``desc(grid)`` returns the chunk descriptors on the device, int32 [chunks,
+      ``chunks_a8w4.desc_row_words(grid)``] (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set
+      by the host, the valid count and the chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk,
+      Gate/Up (``CHUNKED``) of its blocks, the quantization of the routes from its first token on, then
+      ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in ``routing``
+      and ``grid`` the chunk's block bound (``chunks_a8w4.chunk_bound``): the routes of the tokens below a chunk's end
+      are complete after its call.
     * ``stream_down(mid, mid_scale, routing, loc_ids, routes, output, weight, block_m, task_num, *, topk)``
       replaces the streaming Down and the last reduction: as ``prefill_down`` with ``task_num`` blocks of
-      ``block_m`` rows, ``loc_ids`` stored; ``routes`` None for the atomic Down (``_stream_atomic``: the prep zeroed
+      ``block_m`` rows, ``loc_ids`` stored by the prep; ``routes`` None for the atomic Down (the prep zeroed
       ``output``, or a folded shared expert wrote it).
+    * ``stream_routes``: the streaming tier's Down writes the routes by sorted row (no atomics: the same bits at every
+      call; ``_stream_down_kernel`` without ``atomic``) for ``reduce`` / ``stream_down`` to sum, in place of the
+      atomic Down of the single-GPU op.
     * ``decode_down(paired, mid, mid_scale, topk_ids, topk_weight, weight, output, *, shared)`` replaces the Down of
-      the per-route decode kernels (``decode_a8w4``; the expert-deduplicated Down keeps its kernel): ``paired`` the
-      slot-pair Down, ``mid`` / ``mid_scale`` FP8 [M * topk, I] / f32 [M * topk], else the single-slot Down, ``mid``
-      f32 [M, topk, I] and ``mid_scale`` the (unread) ``topk_weight``. ``shared``: None (routed experts only), "fold"
-      (a folded shared expert, ``_SharedFold``, joined: ``output`` holds its BF16 output, which the slot-pair Down
-      adds; the routing tensors keep its column, the last, unread), "mixed" (the mixed decode,
-      ``_fused_moe_decode_mixed``: ``mid`` f32 [M, topk + 1, I] with the shared expert's column last, ``mid_scale``
-      the unread ``topk_weight``, the weights' shared expert read in place) or "pair" (``_mixed_pair_decode``: the
-      slot-pair Down, ``paired``, of the mixed decode's intermediate quantized, ``mid`` FP8 [M * (topk + 1), I], the
-      shared expert's row last of each token's, its FP8 Down weight read in place).
-    * ``decode_max_m``: most tokens of the decode tier in this layer (at most DECODE_MAX_M, the decode plan's token
-      limit; None: the op's ``_decode_max_m``): the cross-rank sum moves the crossover with the streaming tier. A
-      tensor-parallel layer always gives it (``mega_moe_tp_gfx942``: its DECODE_TIER_MAX_M, else the op's limit), and
-      its calls take the mixed decode up to DECODE_SHARED_MIXED_TP_MAX_WORK (``_mixed_decode``), with ``decode_down``
-      its Gate/Up and the slot-pair Down in place of the fold up to DECODE_SHARED_PAIR_TP_MAX_M tokens
-      (``_mixed_pair_decode``).
+      the decode kernels (``decode_a8w4``): ``paired`` the slot-pair Down, ``mid`` / ``mid_scale`` FP8 [M * topk, I]
+      / f32 [M * topk], else the Down that quantizes its rows, ``mid`` f32 [M, topk, I] and ``mid_scale`` the
+      (unread) ``topk_weight``. ``shared``: None (routed experts only), "fold" (a folded shared expert,
+      ``_SharedFold``, joined: ``output`` holds its BF16 output, which the slot-pair Down adds; the routing tensors
+      keep its column, the last, unread), "mixed" (the mixed decode, ``_fused_moe_decode_mixed``: ``mid`` f32 [M,
+      topk + 1, I] with the shared expert's column last, ``mid_scale`` the unread ``topk_weight``, the weights' shared
+      expert read in place) or "pair" (``_mixed_pair_decode``: the slot-pair Down, ``paired``, of the mixed decode's
+      intermediate quantized, ``mid`` FP8 [M * (topk + 1), I], the shared expert's row last of each token's, its FP8
+      Down weight read in place).
+    * ``decode_max_m``: most tokens of the decode tier in this layer (None: the op's ``_decode_range``; the tier also
+      stays within it): the cross-rank sum moves the crossover with the streaming tier. A tensor-parallel layer always
+      gives it (``mega_moe_tp_gfx942``: its DECODE_TIER_MAX_M, else the op's ``_decode_max_m``), and its calls take
+      the mixed decode up to DECODE_SHARED_MIXED_TP_MAX_WORK (``_mixed_decode``), with ``decode_down`` its Gate/Up and
+      the slot-pair Down in place of the fold up to DECODE_SHARED_PAIR_TP_MAX_M tokens (``_mixed_pair_decode``).
     * ``x_scale``: f32 [M] row scales of a ``hidden_states`` the caller quantized already (FP8 E4M3FNUZ [M, H], the
       bytes of the op's own input quantization; ``output`` given): the tiers take these rows instead of quantizing x.
-      Only for calls that ``_prequant_ok`` admits (a folded shared expert or the mixed decode: every kernel of those
+      Only for calls that ``_prequant_ok`` admits (a shared expert: every kernel of the mixed decode and of the fold
       reads the FP8 rows).
     * ``stream_pipe``: the streaming Down the op launches itself (no ``stream_down``) loads its delta dwords two
       block pairs ahead (``compile_a8w4_down_stream``'s ``PIPE``).
-    * ``stream_slim``: the streaming Down the op launches itself with shared blocks of 32 rows stages only its
-      channel factors and no loader scratch in LDS and reads the activations from LDS (``compile_a8w4_down_stream``'s
-      ``SLIM`` and ``LDS_ACTS``): more workgroups per CU.
-    * ``shared_gemm(M, N, K)``: the config (tile_m, tile_n, tile_k, xcd_swizzle) of a folded shared expert's GEMM of M
-      rows, N columns and K (``_shared_gemm``), or None (``_shared_gemm_tiles``, no swizzle).
-    * ``gateup_xcd(routes, N, K)``: the (XCD_CHUNK, tile-major) order of the prefill tier's Gate/Up of N = 2 * I
-      columns and K for that many routes (``compile_a8w4_gemm1``'s ``XCD_CHUNK`` > 0 and ``XCD_TILE_MAJOR``), or
-      None (``_xcd_chunk``'s, block-major).
+    * ``stream_slim``: the streaming Down the op launches itself with shared blocks of 32 rows reads the activations
+      from LDS at every 64-K step (``compile_a8w4_down_stream``'s ``LDS_ACTS``).
+    * ``shared_gemm(M, N, K)``: the config (tile_m, tile_n, tile_k, xcd_swizzle) of a folded shared expert's
+      preshuffle GEMM of M rows, N columns and K (``_shared_gemm``), or None (``_shared_gemm_tiles``, no swizzle).
     * ``unpad``: with zero-padded weights (``inter`` < ``inter_padded``) the kernels skip the padding: the streaming
       Gate/Up's light-wave tile covers only the 16-row blocks of real channels (``_stream_gateup_unpad``; it stores
       the padded channels of its output as zeros), the streaming Down's last 64-K step only the real 32-K half when the
       padding is the other one (``compile_a8w4_down_stream``'s ``K_REAL``), the per-route decode Gate/Up's grid only
-      the real 16-channel blocks (``compile_a8w4_gateup_decode``'s ``I_REAL``; zeros in the padded channels). The
-      hooks' kernels read ``_unpad_inter(weight, hooks)`` for their own Down.
+      the real 16-channel blocks (``compile_a8w4_gateup_decode_mixed``'s ``I_REAL``; zeros in the padded channels).
+      The hooks' kernels read ``_unpad_inter(weight, hooks)`` for their own Down.
     """
 
     reduce: object = None
     prefill_down: object = None
     stream_down: object = None
+    stream_routes: bool = False
     decode_down: object = None
     decode_max_m: object = None
     x_scale: object = None
     stream_pipe: bool = False
     stream_slim: bool = False
     shared_gemm: object = None
-    gateup_xcd: object = None
     unpad: bool = False
 
 
@@ -2413,9 +2537,7 @@ def _flydsl_moe_a8w4_ptpc_tp(
     hidden_states, weight, topk_weight, topk_ids, *, output, swiglu_limit, hooks
 ):
     """``flydsl_moe_a8w4_ptpc`` without tile options for a tensor-parallel layer that fuses the cross-rank sum into
-    the last kernels (``hooks``, ``_TPHooks``). The tiers the hooks do not reach (the expert-deduplicated decode and
-    ATOM's split of a shared expert) run as the single-GPU op: the caller sees no hook called (it then sums ``output``
-    over the ranks itself)."""
+    the last kernels (``hooks``, ``_TPHooks``)."""
     return _forward(
         hidden_states,
         weight,
@@ -2433,94 +2555,81 @@ def _forward(
 ):
     """``flydsl_moe_a8w4_ptpc`` (``tiles``: block_m, block_n, tile_k) with the fused cross-rank sum's ``hooks``
     (``_TPHooks`` or None)."""
+    block_m, block_n, tile_k = tiles
     _require_supported_gfx()
     _check_inputs(hidden_states, weight, topk_weight, topk_ids, output, _x_scale(hooks))
     limit = _swiglu_limit(swiglu_limit)
     if output is None:
         output = torch.empty_like(hidden_states)
     last_path.clear()
+    last_launches.clear()
     if hidden_states.shape[0] == 0:
         return output
     routed_topk = topk_ids.shape[1] - (1 if weight.has_shared else 0)
     _check_prefill_down(
-        hidden_states.shape[0], weight, routed_topk, *tiles, _decode_max_of(hooks)
+        hidden_states.shape[0],
+        weight,
+        routed_topk,
+        block_m,
+        block_n,
+        tile_k,
+        _decode_max_of(hooks),
     )
     if DEBUG_CHECKS:
         _check_routing(topk_ids, weight.experts, weight.has_shared)
+    # The BF16x2 atomics of the streaming Down add pairs of output elements at 4-byte boundaries: an output off one (a
+    # view starting at an odd element) gets the result from an aligned buffer through one copy.
+    dst = output if output.data_ptr() % 4 == 0 else torch.empty_like(output)
     if weight.has_shared:
-        return _moe_shared(
-            hidden_states, weight, topk_weight, topk_ids, output, limit, tiles, hooks
+        _moe_shared(
+            hidden_states,
+            weight,
+            topk_weight,
+            topk_ids,
+            dst,
+            limit,
+            (block_m, block_n, tile_k),
+            hooks,
         )
-    return _moe_routed(
-        hidden_states,
-        weight,
-        topk_weight,
-        topk_ids,
-        output,
-        limit,
-        *tiles,
-        hooks=hooks,
-    )
+    else:
+        _moe_routed(
+            hidden_states,
+            weight,
+            topk_weight,
+            topk_ids,
+            dst,
+            limit,
+            block_m,
+            block_n,
+            tile_k,
+            hooks=hooks,
+        )
+    if dst is not output:
+        output.copy_(dst)
+        last_path.append("output_copy")
+        if _recording:
+            _record(output.device, "output_copy", _Cost(fixed=2 * _nbytes(output)))
+    return output
 
 
-def _side_streams(device):
-    """The two side streams of ``device`` (created on first use): the shared expert's split and its routing weight
-    (a chain of small kernels that would otherwise wait behind the routed or the shared kernels).
-    """
-    streams = _SIDE_STREAMS.get(device.index)
-    if streams is None:
-        streams = _SIDE_STREAMS[device.index] = tuple(
-            torch.cuda.Stream(device=device) for _ in range(2)
-        )
-    return streams
+def _side_stream(device):
+    """The side stream of ``device`` (created on first use) on which a folded shared expert's chain runs beside the
+    routed kernels (``_SharedFold``)."""
+    stream = _SIDE_STREAMS.get(device.index)
+    if stream is None:
+        stream = _SIDE_STREAMS[device.index] = torch.cuda.Stream(device=device)
+    return stream
 
 
 _SIDE_STREAMS = {}
 
 
-def _shared_split(hidden_states, weight, limit):
-    """ATOM's split shared expert on the current stream with aiter's dense ops: per-token FP8 quantization of the
-    input, the gate / up GEMM (``gemm_a8w8_bpreshuffle``, per-token x per-row scales), SiLU(gate) * up with the
-    SwiGLU limit (``silu_and_mul``, BF16), per-token FP8 quantization of that, the Down GEMM (aiter zero-pads it to
-    the weight's K, a multiple of 128). Returns BF16 [M, H]."""
-    import aiter
-    from aiter import dtypes
-
-    xq, xs = aiter.per_token_quant_hip(hidden_states, quant_dtype=dtypes.fp8)
-    last_path.append("shared_quant_x")
-    gate_up = aiter.gemm_a8w8_bpreshuffle(
-        xq, weight.shared_w1, xs, weight.shared_w1_scale, None, torch.bfloat16
-    )
-    last_path.append("shared_gemm_gateup")
-    mid = torch.empty(
-        (hidden_states.shape[0], weight.inter_padded),
-        dtype=torch.bfloat16,
-        device=hidden_states.device,
-    )
-    aiter.silu_and_mul(mid, gate_up, limit)
-    last_path.append("shared_silu_and_mul")
-    mq, ms = aiter.per_token_quant_hip(mid, quant_dtype=dtypes.fp8)
-    last_path.append("shared_quant_mid")
-    out = aiter.gemm_a8w8_bpreshuffle(
-        mq, weight.shared_w2, ms, weight.shared_w2_scale, None, torch.bfloat16
-    )
-    last_path.append("shared_gemm_down")
-    return out
-
-
-def _shared_gate(topk_weight, topk_ids, experts):
-    """The shared expert's weight per token, BF16 [M, 1] (ATOM's rule and rounding): ``topk_weight[:, -1]`` where
-    ``topk_ids[:, 0] >= 0`` and ``topk_ids[:, -1] == experts``, else 0."""
-    live = (topk_ids[:, 0] >= 0) & (topk_ids[:, -1] == experts)
-    gate = torch.where(live, topk_weight[:, -1], torch.zeros_like(topk_weight[:, -1]))
-    return gate.to(torch.bfloat16).unsqueeze(1)
-
-
 @functools.cache
-def _shared_mid_kernel(inter, kp, cols, experts, limit, loc, device):
-    """``shared_a8w4.compile_shared_mid`` launcher. ``device`` only keys the cache."""
+def _shared_mid_kernel(inter, kp, cols, experts, limit, loc, device, lanes=0):
+    """``shared_a8w4.compile_shared_mid`` launcher (``lanes`` per row, see SHARED_MID_WAVE_ROW_MAX_M; 0: the kernel's
+    default for many rows). ``device`` only keys the cache."""
     return shared_a8w4.compile_shared_mid(
-        I=inter, KP=kp, COLS=cols, E=experts, SWIGLU_LIMIT=limit, LOC=loc
+        I=inter, KP=kp, COLS=cols, E=experts, SWIGLU_LIMIT=limit, LOC=loc, LANES=lanes
     )
 
 
@@ -2533,13 +2642,19 @@ def _shared_gemm_tiles(M, N, K):
     Gate/Up N1152: M4 5.5 vs 6.8, M64 7.9 vs 7.3, M128 9.2 vs 11.7, M256 13.0 vs 22.2, M512 17.7 vs 27.0, M4096 118 vs
     151 (N640 M96 / 128: tile_m 16 5.7 vs 32 8.1); Down K640: M4 3.3 vs 3.4, M64 4.2 vs 6.9, M256 8.4 vs 10.2, M512
     13.4 vs 21.8, M4096 80 vs 123 (K384 M4 2.9 vs 5.9; up to M48 now two waves of tile_n 32, as fast, see
-    ``_shared_gemm``). The split's Down pads its input to K and runs CKTile: M4 22 us, M512 33 (PTL off).
+    ``_shared_gemm``). ATOM's split Down pads its input to K and runs CKTile: M4 22 us, M512 33 (PTL off).
     """
     if K >= 2048:
         if M <= 64 or (M <= 128 and N <= 640):
             return 16, 64, 512
         if M <= 256:
             return 32, 64, 512
+        if 1024 < M <= 1152 or (1152 < M <= 1408 and N % 192):
+            # Just past one wave of 64 x 128 tiles (N1152 M1152: 162 tiles on 160 slots): smaller or wider tiles.
+            # Whole layer under CUDA graph replay (one process, PTL on) against 64 x 128 x 256: N1152 M1152 0.984x
+            # (48 x 192 x 256; M1280 / 1365 / 1536 with 64 x 192 x 256 1.000 / 1.001 / 0.999x, kept), N640 M1152 /
+            # 1365 / 1536 0.980 / 0.992 / 1.001x (48 x 128 x 256).
+            return (48, 192, 256) if N % 192 == 0 else (48, 128, 256)
         return (64, 128, 512) if M <= 512 else (64, 128, 256)
     if M <= 48:
         # Two waves (tile_n 32): a 16 x 128 FP8 A tile is 2 KiB, one 16-byte load per thread of 128 (see _shared_gemm).
@@ -2548,14 +2663,45 @@ def _shared_gemm_tiles(M, N, K):
     return (32, 64, 128) if M <= 192 else (64, 128, 128)
 
 
-def _shared_gemm(xq, wq, x_scale, w_scale, out, pick=None):
+def _shared_chunk(M, hidden):
+    """Rows per launch of the folded shared expert's Gate/Up GEMM over M rows of ``hidden`` FP8 bytes (the ``chunk`` of
+    ``_shared_gemm``; SHARED_GEMM_CHUNK_BYTES): the fewest chunks whose input fits that many bytes, of equal rows, at
+    most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows."""
+    from .gemm_kernels import PRESHUFFLE_M_MAX
+
+    chunks = -(-M // max(1, SHARED_GEMM_CHUNK_BYTES // hidden))
+    return min(PRESHUFFLE_M_MAX, -(-M // max(1, chunks)))
+
+
+def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
     """``out`` = BF16 (xq @ wq.T) * x_scale * w_scale.T with aiter's FlyDSL preshuffle FP8 GEMM (the operands of
     ``gemm_a8w8_bpreshuffle``: wq in ``shuffle_weight(layout=(16, 16))``, scales [M, 1] / [N, 1]; tiles of
-    ``_shared_gemm_tiles``, no split-K) on the current stream. ``pick``: ``_TPHooks.shared_gemm``.
+    ``_shared_gemm_tiles``, no split-K) on the current stream; returns the rows of each launch. The GEMM views A and C
+    through a layout of at most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows (``kernels/preshuffle_gemm.py``), so
+    more than ``chunk`` rows (default and at most that many; the fold's Gate/Up: ``_shared_chunk``) take one GEMM per
+    chunk of that many rows (row views of xq, x_scale and out, the last chunk shorter).
+    Measured at the DeepSeek-V4.1 layers' M 65537-131072 (CUDA graph, PTL on, one process): the fold with chunked
+    GEMMs took 0.82-0.94x the layer time of ATOM's split (aiter's per-token quantization, CK GEMMs, a final add).
+    ``pick``: ``_TPHooks.shared_gemm`` (a launch's (tile_m, tile_n, tile_k, xcd_swizzle), or None for the tiles
+    here).
     """
-    from .gemm_kernels import flydsl_preshuffle_gemm_a8
+    from .gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
 
     M, K = xq.shape
+    chunk = chunk or PRESHUFFLE_M_MAX
+    if M > chunk:
+        rows = []
+        for r in range(0, M, chunk):
+            part = slice(r, min(r + chunk, M))
+            rows += _shared_gemm(
+                xq[part],
+                wq,
+                x_scale[part],
+                w_scale,
+                out[part],
+                **({} if pick is None else {"pick": pick}),
+            )
+        return rows
     N = wq.shape[0]
     cfg = None if pick is None else pick(M, N, K)
     tile_m, tile_n, tile_k, xcd = cfg or (*_shared_gemm_tiles(M, N, K), 0)
@@ -2569,64 +2715,211 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, pick=None):
         flydsl_preshuffle_gemm_a8(*args, xcd_swizzle=xcd)
     else:
         flydsl_preshuffle_gemm_a8(*args)
+    return [M]
+
+
+def _shared_down_config(M, N, K):
+    """``(PAIRS, OUT_AUX)`` or ``(PAIRS, OUT_AUX, WAVES)`` of ``shared_a8w4.compile_shared_down`` (``WAVES`` for
+    ``_shared_down_kernel``, which otherwise derives it) for the shared Down GEMM of M rows (one chunk of
+    ``_shared_down``), N = hidden columns and useful K (the padded shared I), or None where the preshuffle GEMM
+    (``_shared_gemm``) runs: below SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows, or a shape the kernel is not
+    built for (K % 64 or K > 576: its rows of a stay in VGPRs and LDS; N % 512). PAIRS (pairs of 16-row weight
+    blocks per wave, 128 * PAIRS columns per workgroup) by M:
+    measured alone (eager, cold, PTL on) at the DeepSeek-V4.1 shapes, a workgroup's fixed cost (its activations, the
+    first weights) wants many pairs, the grid wants enough workgroups for 80 CUs. Below 8192 rows K > 384 takes, of
+    the 8-wave tile of 1024 columns (4 pairs, ``_shared_down_kernel``; N % 1024 == 0), the 4-wave tile of 1280 (10
+    pairs; N % 1280 == 0) and the 4-wave tile of 512 (4 pairs, WAVES 4; N % 512 == 0), all one workgroup per CU with
+    non-temporal stores, the one of the least estimated time, the earlier on a tie: a tile takes a fixed time per
+    round of workgroups, the same per column for the first two and 5/4 of it for the third (its fixed cost per
+    workgroup over half the columns), so rounds x columns x 4 / 4 / 5. Where that tile's workgroups would fill less
+    than 5/8 of its rounds' slots in time (workgroups x 4 < 5/8 x rounds x CUs x 4 / 4 / 5), the preshuffle GEMM:
+    a full round of the first two takes about 0.7-0.75x the preshuffle GEMM's time for its rows, and the 8-wave tile
+    two rounds 62.5% full 1.003x (M1280).
+    PAIRS 0 is the persistent 8-wave ping-pong tile (``shared_a8w4.compile_shared_down_pp``: tiles of 256 rows x 1024
+    columns, one workgroup per CU, the weights shared by the 256 rows through LDS, non-temporal stores) where it is
+    built for N and K (``shared_a8w4.shared_down_pp_supported``: N % 1024 == 0, K from 256), its tiles fill at least
+    7/8 of whole rounds of the CUs and are at least two per CU from 8192 rows where K > 384, eight per CU where
+    K <= 384. In the layers (frozen benchmark's eager kernel times, same-GPU ABBA, 4-wave tile -> it): K 576 M16384 /
+    32768 / 98304 0.85-0.86 / 0.89 / 0.89x; K 320 M8192 / 16384 1.04-1.06 / 0.99-1.00x (its memory phases slow down
+    after the layer's other kernels: ATT steady state 69% -> 56% of MFMA issue at M8192), M32768 / 98304 0.92 /
+    0.93x; the whole layer (CUDA graph) 0.995-1.004x. Alone (eager, cold operands, every output bit = the preshuffle
+    GEMM's), us: K 576 M16384 245.0 -> 199.8, M32768 468.3 -> 434.6, M65536 939.1 -> 866.3 (M8192 128.8 -> 99.2,
+    from the 4-wave tile of 10 pairs; again 128.5 -> 98.9); K 320 M32768 315.3 -> 288.6, M65536 648.6 -> 596.5.
+    """
+    if K % 64 or K > 576 or N % 512:
+        return None
+    short = K <= 384
+    if M < (SHARED_DOWN_MIN_M_SHORT_K if short else SHARED_DOWN_MIN_M):
+        return None
+    if not short and M < 8192:
+        # Each tile's time ~ its rounds x its columns x its time per column of a round (4 for the 8-wave tile and the
+        # 4-wave tile of 10 pairs, 5 for the 4-wave tile of 4 pairs); the least, the earlier on a tie.
+        cus = _cu_count(torch.cuda.current_device())
+        best = None
+        for config, cols, cost in (
+            ((4, 2), 1024, 4),
+            ((10, 2), 1280, 4),
+            ((4, 2, 4), 512, 5),
+        ):
+            if N % cols:
+                continue
+            blocks = -(-M // 64) * (N // cols)
+            slots = -(-blocks // cus) * cus
+            if best is None or slots * cols * cost < best[1] * best[2] * best[3]:
+                best = (config, slots, cols, cost, blocks)
+        # The preshuffle GEMM where the tile's workgroups fill less than 5/8 of its slots, in time.
+        if best is None or best[4] * 4 * 8 < best[1] * best[3] * 5:
+            return None
+        return best[0]
+    if (short or M >= 8192) and shared_a8w4.shared_down_pp_supported(N, K):
+        tiles = -(-M // 256) * (N // 1024)
+        cus = _cu_count(torch.cuda.current_device())
+        wgs = min(tiles, cus - cus % (N // 1024))
+        if (
+            tiles >= (8 if short else 2) * cus
+            and tiles * 8 >= -(-tiles // wgs) * wgs * 7
+        ):
+            return 0, 2
+    if short and M <= 4096:
+        pairs = 4
+    elif M <= 16384:
+        pairs = 10
+    else:
+        pairs = 20
+    if N % (128 * pairs):
+        pairs = 4
+    return pairs, 2 if M >= SHARED_DOWN_NT_MIN_M else 0
+
+
+@functools.cache
+def _shared_down_kernel(n, k, kp, pairs, aux, device, waves=None):
+    """``shared_a8w4.compile_shared_down`` launcher. ``device`` only keys the cache. ``waves`` (8: the rows of a read
+    from LDS, 2 waves per SIMD; 4: held in VGPRs) as ``_shared_down_config``'s third value; without it K > 384 with 4
+    pairs takes 8 waves where N % 1024 == 0 and everything else 4."""
+    if waves is None:
+        waves = 8 if k > 384 and pairs == 4 and n % (256 * pairs) == 0 else 4
+    if waves == 8:
+        return shared_a8w4.compile_shared_down(
+            N=n, K=k, KP=kp, PAIRS=pairs, OUT_AUX=aux, WAVES=8, LDS_ACTS=True
+        )
+    return shared_a8w4.compile_shared_down(N=n, K=k, KP=kp, PAIRS=pairs, OUT_AUX=aux)
+
+
+def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
+    """The shared expert's Down GEMM ``out`` = BF16 (mq[:, :inter] @ wq[:, :inter].T) * m_scale * w_scale.T (operands
+    of ``_shared_gemm``; ``inter`` = the padded shared I, the columns of mq that ``shared_a8w4.compile_shared_mid``
+    fills; the rest up to the weight's K is zero) on the current stream, in chunks of at most
+    ``gemm_kernels.PRESHUFFLE_M_MAX`` rows as ``_shared_gemm``; each chunk runs ``shared_a8w4.compile_shared_down``
+    where ``_shared_down_config`` picks it, else the preshuffle GEMM. Returns the rows of each launch. Both give the
+    same values bit for bit (the same MFMA order and epilogue rounding; the zero K tail adds +0). ``pick``: the
+    preshuffle GEMM's (``_shared_gemm``)."""
+    from .gemm_kernels import PRESHUFFLE_M_MAX
+
+    M, KP = mq.shape
+    N = wq.shape[0]
+    if M > PRESHUFFLE_M_MAX:
+        rows = []
+        for r in range(0, M, PRESHUFFLE_M_MAX):
+            chunk = slice(r, min(r + PRESHUFFLE_M_MAX, M))
+            rows += _shared_down(
+                mq[chunk],
+                wq,
+                m_scale[chunk],
+                w_scale,
+                out[chunk],
+                inter,
+                **({} if pick is None else {"pick": pick}),
+            )
+        return rows
+    config = _shared_down_config(M, N, inter)
+    if config is None:
+        return _shared_gemm(
+            mq, wq, m_scale, w_scale, out, **({} if pick is None else {"pick": pick})
+        )
+    _run_compiled(
+        _shared_down_kernel(N, inter, KP, *config[:2], mq.device.index, *config[2:]),
+        _arg(mq),
+        _arg(m_scale),
+        _arg(wq),
+        _arg(w_scale),
+        _arg(out),
+        M,
+        current_stream_arg(mq.device),
+    )
+    return [M]
+
+
+def _record_shared_gemm(device, name, rows, shared, fixed, flops):
+    """``last_launches`` entries of a shared GEMM of ``sum(rows)`` rows launched per chunk as ``_shared_gemm`` returned
+    ``rows`` (``name``, or ``<name>/chunk<i>`` for several): the first chunk counts the weight (``shared`` bytes; a
+    call counts each byte once), every chunk its rows' share of the ``fixed`` bytes and of the ``flops`` of all rows.
+    """
+    M = sum(rows)
+    for i, m in enumerate(rows):
+        _record(
+            device,
+            name if len(rows) == 1 else f"{name}/chunk{i}",
+            _Cost(0, shared if i == 0 else 0, fixed * m // M, flops * m // M),
+        )
 
 
 class _SharedFold:
     """The shared expert of a call that folds it into the routed experts' last reduction (``_moe_shared_fold``).
 
-    Its chain: the Gate/Up GEMM (``_shared_gemm``) on the routed path's FP8 input and per-row scale (the stream prep's,
-    the row kernel's of prefill and of the decode tier, the plan kernel's of the deduplicated decode Gate/Up, or with
-    ``start(None, None, ...)`` its own row quantization of x), then
-    ``shared_a8w4.compile_shared_mid`` (SiLU(gate) * up with the SwiGLU limit, per-row FP8 for Down with the shared
-    expert's routing weight folded into the row scale, optionally its loc_ids column) and the Down GEMM
-    (``_shared_gemm``) into ``out``: M rows of the routes buffer that ``a8w4_route_sum`` /
-    ``sorted_sum`` add as the last column of loc_ids, or the output itself, onto which the slot-pair decode Down or the
-    streaming Down's BF16x2 atomics add the routes. A token whose shared expert is dropped (ATOM's rule, as
-    ``_shared_gate``) gets +0 there. With a side stream (``side``) the side stream waits for the current stream where
-    the routed path calls ``start`` (after the kernel that quantizes the input) and its kernels are issued by ``fork``
-    (SHARED_FOLD_FORK_AFTER: right after the routed path's next launch) and joined by ``join`` (before the kernel that
-    reads ``out``); without one the chain runs on the current stream at ``start``. ``hold`` keeps the Down GEMM back
-    until ``release`` (an output in place that a routed kernel still reads). ``pick``: the GEMMs' configs
-    (``_TPHooks.shared_gemm``).
+    Its chain: the Gate/Up GEMM (``_shared_gemm``) on the routed path's FP8 input and per-row scale (the prep's of the
+    streaming and prefill tiers, the row kernel's of the decode tier, the plan kernel's of the deduplicated decode
+    Gate/Up), then ``shared_a8w4.compile_shared_mid`` (SiLU(gate) * up with the SwiGLU limit, per-row FP8 for Down
+    with the shared expert's routing weight folded into the row scale, optionally its loc_ids column) and the Down GEMM
+    (``_shared_down``: ``shared_a8w4.compile_shared_down`` or the preshuffle GEMM) into ``out``: M rows of the prefill
+    tier's routes buffer that ``a8w4_route_sum`` adds as the last column of loc_ids, or the output itself, onto which
+    the slot-pair decode Down or the streaming Down's BF16x2 atomics add the routes. The GEMM stores 16 bytes per
+    thread: an ``out`` off a 16-byte boundary gets the GEMM's output from an aligned buffer through a copy
+    (``shared_fold_copy``, one more kernel on the chain's stream). A token whose shared expert is dropped (ATOM's rule,
+    ``shared_a8w4``) gets +0 there. With a side stream (``side``) the side stream waits for the current stream where
+    the routed path calls ``start`` (after the kernel that quantizes the input), its kernels are issued by ``fork``,
+    which the routed path calls right after its next launch (``_moe_shared_fold``), and joined by ``join`` (before the
+    kernel that reads ``out``); without one the chain runs on the current stream at ``start``. ``pick``: the preshuffle
+    GEMMs' configs (``_TPHooks.shared_gemm``).
     """
 
     def __init__(
         self, hidden_states, weight, topk_weight, topk_ids, limit, side, pick=None
     ):
-        self.hidden_states = hidden_states
         self.weight = weight
+        self.pick = pick
         self.topk_weight = topk_weight
         self.topk_ids = topk_ids
         self.limit = limit
         self.side = side
-        self.pick = pick
         self.current = torch.cuda.current_stream(hidden_states.device)
-        self.held = None
         self.pending = None
 
     def _front(self, xq, xs, loc, base):
         w = self.weight
-        if xq is None:
-            x = self.hidden_states
-            xq = torch.empty(x.shape, dtype=torch.float8_e4m3fnuz, device=x.device)
-            xs = torch.empty((x.shape[0],), dtype=torch.float32, device=x.device)
-            _launch(
-                "shared_fold_quant_x",
-                _row_quant_decode(x.shape[1], True, x.device.index),
-                x,
-                xq,
-                xs,
-                x.shape[0],
-            )
         M = xq.shape[0]
         device = xq.device
         gate_up = torch.empty(
             (M, w.shared_w1.shape[0]), dtype=torch.bfloat16, device=device
         )
-        _shared_gemm(
-            xq, w.shared_w1, xs.view(M, 1), w.shared_w1_scale, gate_up, self.pick
+        rows = _shared_gemm(
+            xq,
+            w.shared_w1,
+            xs.view(M, 1),
+            w.shared_w1_scale,
+            gate_up,
+            _shared_chunk(M, xq.shape[1]),
+            self.pick,
         )
         last_path.append("shared_fold_gemm_gateup")
+        if _recording:
+            _record_shared_gemm(
+                device,
+                "shared_fold_gemm_gateup",
+                rows,
+                _nbytes(w.shared_w1, w.shared_w1_scale),
+                _nbytes(xq, xs, gate_up),
+                2 * M * gate_up.shape[1] * xq.shape[1],
+            )
         kp = w.shared_w2.shape[1]
         mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=device)
         ms = torch.empty((M, 1), dtype=torch.float32, device=device)
@@ -2640,6 +2933,11 @@ class _SharedFold:
                 self.limit,
                 loc is not None,
                 device.index,
+                lanes=(
+                    64
+                    if M <= SHARED_MID_WAVE_ROW_MAX_M
+                    else shared_a8w4.mid_row_lanes(w.inter_padded)
+                ),
             ),
             gate_up,
             self.topk_ids,
@@ -2650,125 +2948,127 @@ class _SharedFold:
             M,
             base,
         )
+        if _recording:
+            # Per token: the first and the last id, the last weight (12 bytes) and, with ``loc``, its last column.
+            _cost(
+                _Cost(
+                    fixed=_nbytes(gate_up, mq, ms)
+                    + 12 * M
+                    + (0 if loc is None else 4 * M)
+                )
+            )
         return mq, ms
 
     def _down(self, mq, ms, out):
         w = self.weight
-        _shared_gemm(mq, w.shared_w2, ms, w.shared_w2_scale, out, self.pick)
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
+        rows = _shared_down(
+            mq,
+            w.shared_w2,
+            ms,
+            w.shared_w2_scale,
+            dst,
+            w.shared_w1.shape[0] // 2,
+            self.pick,
+        )
         last_path.append("shared_fold_gemm_down")
+        if _recording:
+            # Useful K: the shared expert's padded I, not the weight's K padded to 128.
+            _record_shared_gemm(
+                mq.device,
+                "shared_fold_gemm_down",
+                rows,
+                _nbytes(w.shared_w2, w.shared_w2_scale),
+                _nbytes(mq, ms, dst),
+                2 * mq.shape[0] * dst.shape[1] * (w.shared_w1.shape[0] // 2),
+            )
+        if dst is not out:
+            out.copy_(dst)
+            last_path.append("shared_fold_copy")
+            if _recording:
+                _record(out.device, "shared_fold_copy", _Cost(fixed=2 * _nbytes(out)))
 
-    def start(self, xq, xs, out, loc=None, base=0, hold=False):
-        """Run (or fork) the chain: ``xq`` / ``xs`` FP8 [M, H] / f32 [M] (the routed path's quantized input; None: the
-        chain quantizes x first), ``out`` BF16 [M, H] (contiguous, 16-byte aligned), ``loc`` int32 [M, topk + 1] whose
-        last column gets ``base + t`` (or -1). With a side stream and SHARED_FOLD_FORK_AFTER the side stream waits for the current stream's kernels
-        so far but its kernels are issued by ``fork``, which the routed path calls right after its next launch.
+    def start(self, xq, xs, out, loc=None, base=0):
+        """Run the chain, or with a side stream make the side stream wait for the current stream's kernels so far and
+        keep the chain for ``fork``: ``xq`` / ``xs`` FP8 [M, H] / f32 [M] (the routed path's quantized input), ``out``
+        BF16 [M, H] (contiguous), ``loc`` int32 [M, topk + 1] whose last column gets ``base + t`` (or -1).
         """
         if self.side is None:
-            mq, ms = self._front(xq, xs, loc, base)
-            if hold:
-                self.held = (mq, ms, out)
-            else:
-                self._down(mq, ms, out)
+            self._down(*self._front(xq, xs, loc, base), out)
             return
         ready = torch.cuda.Event()
         ready.record(self.current)
-        self.pending = (ready, xq, xs, out, loc, base, hold)
-        if not SHARED_FOLD_FORK_AFTER:
-            self.fork()
+        self.pending = (ready, xq, xs, out, loc, base)
 
     def fork(self):
-        """Issue the side stream's chain held by ``start`` (no-op without one)."""
+        """Issue the side stream's chain kept by ``start`` (no-op without one or once issued)."""
         if self.pending is None:
             return
-        ready, xq, xs, out, loc, base, hold = self.pending
+        ready, xq, xs, out, loc, base = self.pending
         self.pending = None
         self.side.wait_event(ready)
         last_path.append("shared_fork")
         with torch.cuda.stream(self.side):
-            mq, ms = self._front(xq, xs, loc, base)
-            if hold:
-                self.held = (mq, ms, out)
-            else:
-                self._down(mq, ms, out)
-        # Tensors of the current stream that the side stream uses (as _moe_shared records them).
-        x = self.hidden_states if xq is None else None
-        for t in (x, xq, xs, self.topk_weight, self.topk_ids, out, loc):
+            self._down(*self._front(xq, xs, loc, base), out)
+        # Tensors of the current stream that the side stream uses.
+        for t in (xq, xs, self.topk_weight, self.topk_ids, out, loc):
             if t is not None:
                 t.record_stream(self.side)
 
-    def release(self):
-        """Run a held Down GEMM once the current stream's kernels so far are done."""
-        self.fork()
-        if self.held is None:
-            return
-        if self.side is None:
-            self._down(*self.held)
-        else:
-            self.side.wait_stream(self.current)
-            with torch.cuda.stream(self.side):
-                self._down(*self.held)
-        self.held = None
-
     def join(self):
-        """The current stream waits for the chain."""
-        self.release()
+        """The current stream waits for the chain (issued first if ``fork`` has not)."""
+        self.fork()
         if self.side is not None:
             self.current.wait_stream(self.side)
             last_path.append("shared_join")
 
 
-def _decode_slot_pair_down(M, weight, topk):
-    """Whether the decode tier's Down of M tokens is the slot-pair Down (``compile_a8w4_down_decode_pq``: the per-route
-    path from DECODE_PREQUANT_MIN_M tokens, the DECODE_WIDE_HIDDEN sizes' deduplicated Gate/Up), as
-    ``_fused_moe_decode`` chooses it, and not the single-slot or the deduplicated Down.
+def _decode_fold(weight, topk):
+    """Whether the decode tier can fold a shared expert (``topk`` routed columns): its routed experts then take the
+    slot-pair Down at any M (``compile_a8w4_down_decode_pq``, whose SHARED variant adds the routes onto the shared
+    expert's output), which addresses all experts' w2 with 32-bit offsets and needs the shape within its limits.
     """
     H, I = weight.hidden, weight.inter_padded
-    if M >= DECODE_DEDUP_MIN_M and H >= DECODE_DEDUP_MIN_H and _down_dd_blocks(H, I):
-        return False
-    pairs = _slot_pair_offsets_fit(weight) and _decode_fits(H, I, topk, True)
-    if H in DECODE_WIDE_HIDDEN and M >= DECODE_WIDE_DEDUP_MIN_M and pairs:
-        return True
-    return M >= DECODE_PREQUANT_MIN_M and pairs
+    return _slot_pair_offsets_fit(weight) and _decode_fits(H, I, topk, True)
 
 
-def _shared_fold_tier(M, weight, topk, output, tiles, decode_max=None):
-    """The routed tier into whose last reduction a call (``topk`` routed columns, M > 0) folds its shared expert
-    (``_SharedFold``), or None for ATOM's split: decode while the Down is the slot-pair Down
-    (``_decode_slot_pair_down``), streaming and prefill from SHARED_FOLD_PREFILL_MIN_M tokens on; never without
-    SHARED_FOLD or above SHARED_FOLD_MAX_M tokens (the row limit of the fold's GEMMs). Where the shared Down GEMM writes
-    the output itself (decode, the streaming atomic Down) the output must be 16-byte aligned (its 16-byte stores). The
-    routed columns decide, as they decide the tier (``decode_max``: ``_routed_tier``).
+def _fold_tier(M, weight, topk, tiles, decode_max=None):
+    """The routed tier of a call that folds its shared expert (``_SharedFold``; ``topk`` routed columns, M > 0): the
+    routed experts' own (``_routed_tier``: the routed columns decide), except streaming in place of a decode tier that
+    cannot fold (``_decode_fold``: weights or a shape past the slot-pair Down's limits; the streaming kernels take any M
+    and padded I). Every tier folds at any M: the decode tier's slot-pair Down and the streaming atomic Down add the
+    routes onto the shared expert's output, ``a8w4_route_sum`` adds its M rows of the prefill tier's routes buffer as
+    one more column. ``decode_max``: ``_routed_tier``'s.
     """
-    if not SHARED_FOLD or M > SHARED_FOLD_MAX_M:
-        return None
-    H, I, E = weight.hidden, weight.inter_padded, weight.experts
-    tier = _routed_tier(M, H, I, topk, E, *tiles, decode_max)
-    aligned = output.data_ptr() % 16 == 0
-    if tier == "decode":
-        return tier if aligned and _decode_slot_pair_down(M, weight, topk) else None
-    if tier == "stream":
-        atomic = _stream_atomic(H, I, _stream_block_m(M, topk, E, H))
-        return tier if aligned or not atomic else None
-    return tier if M >= SHARED_FOLD_PREFILL_MIN_M else None
+    H, I = weight.hidden, weight.inter_padded
+    tier = _routed_tier(M, H, I, topk, weight.experts, *tiles, decode_max)
+    if tier == "decode" and not _decode_fold(weight, topk):
+        return "stream"
+    return tier
 
 
 def _moe_shared_fold(
     hidden_states, weight, topk_weight, topk_ids, output, limit, tiles, hooks=None
 ):
     """``flydsl_moe_a8w4_ptpc`` with a shared expert folded into the routed experts' last reduction (``_SharedFold``):
-    the routed tier runs on the full routing tensors and the chain on a side stream up to SHARED_FOLD_DUAL_STREAM_MAX_M
-    tokens (an output in place included: the chain writes the output only after the routed kernels that read x),
-    else on the current stream. ``hooks``: ``_TPHooks`` (``_moe_routed``)."""
+    the routed experts on ``_fold_tier`` with the full routing tensors, the chain on a side stream beside the decode
+    and streaming tiers (an output in place included: the chain writes the output only after the routed kernels that
+    read x) and on the current stream behind the prefill tier.
+    """
+    # Under graph replay the side stream's kernels run beside the routed ones only where these leave the CUs room, and a
+    # fork / join costs about 8 us: measured in one process at the DeepSeek-V4.1 layers (PTL on) against the chain on
+    # the current stream, decode and streaming M4-1024 0.97-1.03x the time, streaming M1025-1536 0.96-1.01x, prefill
+    # M2048 / 4096 1.00-1.02x. The side stream's kernels are issued right after the routed path's next kernel (the
+    # Gate/Up), with the same dependencies (they wait for the kernel that quantizes the input only), so that the routed
+    # Gate/Up does not start behind the fork under graph replay (measured in one process at the layers, PTL on, against
+    # issuing them first: decode M4-32 0.89-0.98x the time, streaming M64 / 256 0.97-1.00x).
     M = hidden_states.shape[0]
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = topk_weight.to(torch.float32).contiguous()
-    side = (
-        _side_streams(hidden_states.device)[0]
-        if M <= SHARED_FOLD_DUAL_STREAM_MAX_M
-        else None
-    )
+        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+    tier = _fold_tier(M, weight, topk_ids.shape[1] - 1, tiles, _decode_max_of(hooks))
+    side = _side_stream(hidden_states.device) if tier != "prefill" else None
     fold = _SharedFold(
         hidden_states,
         weight,
@@ -2787,20 +3087,20 @@ def _moe_shared_fold(
         limit,
         *tiles,
         fold,
+        tier,
         hooks=hooks,
     )
 
 
-def _mixed_decode(M, weight, topk, tiles, fold=None, decode_max=None):
+def _mixed_decode(M, weight, topk, tiles, decode_max=None):
     """Whether a call with a shared expert (``topk`` routed columns, M > 0) runs the mixed decode kernels
-    (``_fused_moe_decode_mixed``): up to DECODE_SHARED_MIXED_MAX_M tokens, no tile option, the routed experts on the
-    per-route decode path (decode tier, not the expert-deduplicated or the wide-hidden deduplicated Gate/Up, x quantized
-    in the Gate/Up kernel; the routed columns decide it, as they decide the tier, ``decode_max``: ``_routed_tier``) and
-    the mixed Down within its limits; where the call could fold the shared expert instead (``fold``:
-    ``_shared_fold_tier``'s answer) only up to DECODE_SHARED_MIXED_MAX_WORK (a tensor-parallel layer's call, with
-    ``decode_max``: DECODE_SHARED_MIXED_TP_MAX_WORK).
-    """
-    H, I, E = weight.hidden, weight.inter_padded, weight.experts
+    (``_fused_moe_decode_mixed``): up to DECODE_SHARED_MIXED_MAX_M tokens while M * topk * padded I stays within
+    DECODE_SHARED_MIXED_MAX_WORK (so that the mixed Gate/Up, which quantizes its token row in every workgroup, stays
+    far below the DECODE_MAX_WGS routed workgroups where the per-route Gate/Up reads pre-quantized
+    rows), the mixed Down within its limits and the routed experts on the decode tier (no tile option; the routed
+    columns decide it, as they decide the tier). ``decode_max`` (a tensor-parallel layer's call, ``_routed_tier``'s):
+    the work limit DECODE_SHARED_MIXED_TP_MAX_WORK."""
+    H, I = weight.hidden, weight.inter_padded
     work = (
         DECODE_SHARED_MIXED_MAX_WORK
         if decode_max is None
@@ -2808,35 +3108,29 @@ def _mixed_decode(M, weight, topk, tiles, fold=None, decode_max=None):
     )
     return (
         M <= DECODE_SHARED_MIXED_MAX_M
-        and not (fold and M * topk * I > work)
-        and _routed_tier(M, H, I, topk, E, *tiles, decode_max) == "decode"
-        and not (
-            M >= DECODE_DEDUP_MIN_M
-            and H >= DECODE_DEDUP_MIN_H
-            and _down_dd_blocks(H, I)
-        )
-        and not (H in DECODE_WIDE_HIDDEN and M >= DECODE_WIDE_DEDUP_MIN_M)
-        and M * topk * (I // 16) < DECODE_GATEUP_PREQUANT_MIN_WGS
+        and M * topk * I <= work
         and decode_a8w4.down_decode_mixed_fits(I, topk + 1)
+        and _routed_tier(M, H, I, topk, weight.experts, *tiles, decode_max) == "decode"
     )
 
 
-def _mixed_pair_decode(M, weight, topk, tiles, fold, hooks):
+def _mixed_pair_decode(M, weight, topk, tiles, hooks):
     """Whether a tensor-parallel call with a shared expert (``topk`` routed columns, M > 0, not ``_mixed_decode``)
     runs the mixed Gate/Up and the slot-pair Down with the shared expert's wave (``_fused_moe_decode_mixed`` with
-    ``pair``) instead of folding it into the slot-pair decode Down (``fold``: ``_shared_fold_tier``'s answer
-    "decode"): ``hooks`` with ``decode_down`` (the Down sums across the ranks), up to DECODE_SHARED_PAIR_TP_MAX_M
-    tokens, no tile option, the mixed Gate/Up's limit of ``_mixed_decode`` (x quantized in the kernel) and the Down's
-    shape (``decode_a8w4.down_decode_pq_mixed_fits``).
+    ``pair``) instead of folding it into the slot-pair decode Down (``_fold_tier`` "decode"): ``hooks`` with
+    ``decode_down`` (the Down sums across the ranks), up to DECODE_SHARED_PAIR_TP_MAX_M tokens, no tile option, the
+    mixed Gate/Up below DECODE_MAX_WGS workgroups (x quantized in the kernel) and the Down's shape
+    (``decode_a8w4.down_decode_pq_mixed_fits``).
     """
-    if hooks is None or hooks.decode_down is None or fold != "decode":
+    if hooks is None or hooks.decode_down is None or M > DECODE_SHARED_PAIR_TP_MAX_M:
+        return False
+    if _fold_tier(M, weight, topk, tiles, hooks.decode_max_m) != "decode":
         return False
     I = weight.inter_padded
     return (
-        M <= DECODE_SHARED_PAIR_TP_MAX_M
-        and all(t is None for t in tiles)
+        all(t is None for t in tiles)
         and I % 16 == 0
-        and M * topk * (I // 16) < DECODE_GATEUP_PREQUANT_MIN_WGS
+        and M * topk * (I // 16) < DECODE_MAX_WGS
         and decode_a8w4.down_decode_pq_mixed_fits(
             I, topk + 1, _decode_waves(topk, True) + 1
         )
@@ -2845,20 +3139,12 @@ def _mixed_pair_decode(M, weight, topk, tiles, fold, hooks):
 
 def _prequant_ok(M, weight, cols, output, decode_max=None):
     """Whether a call of M > 0 tokens with ``cols`` routing columns into ``output`` (no tile option; ``decode_max`` as
-    ``_TPHooks.decode_max_m``) can take rows its caller quantized (``_TPHooks.x_scale``): the mixed decode (its Gate/Up
-    with ``PREQUANT``) or a shared expert folded into the routed experts (``_shared_fold_tier``), the decode tier on its
-    pre-quantized Gate/Up (no SHARED_FOLD_DECODE_SIDE_QUANT), so that every kernel reads the FP8 rows and none reads x.
+    ``_TPHooks.decode_max_m``) can take rows its caller quantized (``_TPHooks.x_scale``): every call with a shared
+    expert (the mixed decode, its Gate/Up with ``PREQUANT``, and the fold, whose tiers all start on FP8 rows: the
+    decode tier's pre-quantized Gate/Up and plan kernel, the streaming and prefill tiers' sort), so that no kernel
+    reads x.
     """
-    if not weight.has_shared or M <= 0:
-        return False
-    tiles = (None, None, None)
-    topk = cols - 1
-    fold = _shared_fold_tier(M, weight, topk, output, tiles, decode_max)
-    if _mixed_decode(M, weight, topk, tiles, fold, decode_max):
-        return True
-    if not fold:
-        return False
-    return fold != "decode" or not SHARED_FOLD_DECODE_SIDE_QUANT
+    return weight.has_shared and M > 0 and cols >= 2
 
 
 def _moe_shared(
@@ -2866,24 +3152,16 @@ def _moe_shared(
 ):
     """``flydsl_moe_a8w4_ptpc`` with a shared expert: the mixed decode kernels when ``_mixed_decode`` holds, else (a
     tensor-parallel call, ``_mixed_pair_decode``) the mixed Gate/Up and the slot-pair Down with the shared expert's
-    wave, else folded into the routed experts' last reduction where ``_shared_fold_tier`` allows it
-    (``_moe_shared_fold``), else the routed experts on the first topk columns (``_moe_routed``), the shared expert
-    (``_shared_split``) and its routing weight (``_shared_gate``) on side streams up to SHARED_DUAL_STREAM_MAX_M
-    tokens, else first on the current stream, then ``output += shared * gate`` (BF16 operands, one rounding: ATOM's
-    addcmul_). ``hooks`` (``_TPHooks``) reach the mixed decode (and its slot-pair variant) and the fold only: the split
-    adds the shared expert after the routed experts' reduction.
+    wave, else the shared expert folded into the routed experts' last reduction (``_moe_shared_fold``). ``hooks``
+    (``_TPHooks``) reach all three.
     """
     M = hidden_states.shape[0]
-    dmax = _decode_max_of(hooks)
-    fold = _shared_fold_tier(M, weight, topk_ids.shape[1] - 1, output, tiles, dmax)
-    mixed = _mixed_decode(M, weight, topk_ids.shape[1] - 1, tiles, fold, dmax)
-    # Rows quantized by the caller only where _prequant_ok admits them.
-    assert _x_scale(hooks) is None or mixed or fold
-    if mixed:
+    topk = topk_ids.shape[1] - 1
+    if _mixed_decode(M, weight, topk, tiles, _decode_max_of(hooks)):
         return _fused_moe_decode_mixed(
             hidden_states, weight, topk_weight, topk_ids, output, limit, hooks
         )
-    if _mixed_pair_decode(M, weight, topk_ids.shape[1] - 1, tiles, fold, hooks):
+    if _mixed_pair_decode(M, weight, topk, tiles, hooks):
         return _fused_moe_decode_mixed(
             hidden_states,
             weight,
@@ -2894,61 +3172,9 @@ def _moe_shared(
             hooks,
             pair=True,
         )
-    if fold:
-        return _moe_shared_fold(
-            hidden_states, weight, topk_weight, topk_ids, output, limit, tiles, hooks
-        )
-    E = weight.experts
-    routed_weight, routed_ids = topk_weight[:, :-1], topk_ids[:, :-1]
-    # The split's routed experts take no hook, but the tier the checks above chose.
-    split_hooks = None if dmax is None else _TPHooks(decode_max_m=dmax)
-    if M <= SHARED_DUAL_STREAM_MAX_M and not _overlaps(output, hidden_states):
-        # Fork the side streams from the current one and join them back before the add (also inside a graph
-        # capture); tensors crossing streams are recorded on the streams that use them.
-        current = torch.cuda.current_stream(hidden_states.device)
-        side, aux = _side_streams(hidden_states.device)
-        side.wait_stream(current)
-        aux.wait_stream(current)
-        last_path.append("shared_fork")
-        with torch.cuda.stream(side):
-            shared = _shared_split(hidden_states, weight, limit)
-        with torch.cuda.stream(aux):
-            gate = _shared_gate(topk_weight, topk_ids, E)
-        hidden_states.record_stream(side)
-        topk_weight.record_stream(aux)
-        topk_ids.record_stream(aux)
-        _moe_routed(
-            hidden_states,
-            weight,
-            routed_weight,
-            routed_ids,
-            output,
-            limit,
-            *tiles,
-            hooks=split_hooks,
-        )
-        current.wait_stream(side)
-        current.wait_stream(aux)
-        shared.record_stream(current)
-        gate.record_stream(current)
-        last_path.append("shared_join")
-    else:
-        # The shared expert first: output may be hidden_states itself.
-        shared = _shared_split(hidden_states, weight, limit)
-        _moe_routed(
-            hidden_states,
-            weight,
-            routed_weight,
-            routed_ids,
-            output,
-            limit,
-            *tiles,
-            hooks=split_hooks,
-        )
-        gate = _shared_gate(topk_weight, topk_ids, E)
-    output.addcmul_(shared, gate)
-    last_path.append("shared_add")
-    return output
+    return _moe_shared_fold(
+        hidden_states, weight, topk_weight, topk_ids, output, limit, tiles, hooks
+    )
 
 
 def _many_rows(M, H, I, topk, E):
@@ -2956,12 +3182,29 @@ def _many_rows(M, H, I, topk, E):
     return M * topk > _stream_max_rows(H, I, M * topk) * E
 
 
-def _decode_max_m(H):
-    """Most tokens of the decode tier before its dedup extension (``_dedup_beyond_decode``): DECODE_MAX_M, for the
-    DECODE_WIDE_HIDDEN sizes at most DECODE_WIDE_MAX_M."""
+@functools.cache
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _gateup_block_pairs(blocks, device):
+    """Whether the per-route Gate/Up that quantizes its token row takes two of its ``blocks`` 16-channel blocks per
+    workgroup (8 waves, one quantization of the row per 32 channels): where that keeps the busiest CU's share of the
+    blocks, i.e. where the blocks per CU, rounded up, are even (else the pairs leave one CU a block more). The mixed
+    Gate/Up keeps one block (two measured 0.94-1.16x the time at the DeepSeek-V4.1 layers).
+    """
+    return -(-blocks // _cu_count(device)) % 2 == 0
+
+
+def _decode_range(M, H, I, topk):
+    """Whether the decode tier takes M tokens of this shape (where its kernels hold it): below hidden 4096 while the
+    per-route Gate/Up grid, M * topk * padded I / 16 workgroups, stays below DECODE_MAX_WGS, the DECODE_WIDE_HIDDEN
+    sizes up to DECODE_WIDE_MAX_M tokens, other hidden sizes up to DECODE_MAX_M."""
     if H in DECODE_WIDE_HIDDEN:
-        return min(DECODE_WIDE_MAX_M, DECODE_MAX_M)
-    return DECODE_MAX_M
+        return M <= DECODE_WIDE_MAX_M
+    if H >= 4096:
+        return M <= DECODE_MAX_M
+    return M * topk * (I // 16) < DECODE_MAX_WGS
 
 
 def _x_scale(hooks):
@@ -2970,55 +3213,68 @@ def _x_scale(hooks):
 
 
 def _decode_max_of(hooks):
-    """The decode tier's token limit a tensor-parallel caller sets (``_TPHooks.decode_max_m``), None for the op's."""
+    """The decode tier limit of a call's hooks (``_TPHooks.decode_max_m``; None: the op's)."""
     return None if hooks is None else hooks.decode_max_m
+
+
+def _decode_max_m(H):
+    """Most tokens of the decode tier at hidden size ``H`` (``_decode_range`` by the hidden size alone; below hidden
+    4096 the Gate/Up grid decides, DECODE_MAX_WGS - 1 bounds it): DECODE_WIDE_MAX_M for the DECODE_WIDE_HIDDEN sizes,
+    DECODE_MAX_M for the other sizes from 4096 on."""
+    if H in DECODE_WIDE_HIDDEN:
+        return DECODE_WIDE_MAX_M
+    if H >= 4096:
+        return DECODE_MAX_M
+    return DECODE_MAX_WGS - 1
+
+
+def _decode_waves(topk, paired):
+    """Waves of the decode tier's Down: the slot-pair Down's (``paired``, ``decode_a8w4._down_pq_waves``), else one
+    per routing column (the Down that quantizes its rows)."""
+    return decode_a8w4._down_pq_waves(topk) if paired else topk
 
 
 def _routed_tier(M, H, I, topk, E, block_m, block_n, tile_k, decode_max=None):
     """Tier of the routed experts of a call (M > 0): "decode", "stream" or "prefill". Chosen before the prefill tile
-    defaults are filled in: any tile option selects prefill. ``decode_max``: a tensor-parallel layer's limit in place
-    of ``_decode_max_m`` (``_TPHooks.decode_max_m``; at most DECODE_MAX_M), None for the op's.
+    defaults are filled in: any tile option selects prefill. Without one, within the decode tier's range
+    (``_decode_range``) the decode kernels where they hold the shape (``_decode_fits``), else the streaming kernels
+    if the decode Gate/Up takes the hidden size, else prefill; beyond the range the streaming kernels while the rows
+    per expert stay within their limit (``_many_rows``) or where the prefill Down cannot stage the padded I (block_m
+    64: I_pad <= 1024), prefill beyond. The streaming kernels take any M and padded I. ``decode_max``: a
+    tensor-parallel layer's limit of the decode tier (``_TPHooks.decode_max_m``; within the range), None for the op's.
     """
     if block_m is None and block_n is None and tile_k is None:
-        if decode_max is None:
-            decode_max = _decode_max_m(H)
-        else:
-            decode_max = min(decode_max, DECODE_MAX_M)
-        if (M <= decode_max or _dedup_beyond_decode(M, H, I, topk, E)) and _decode_fits(
-            H, I, topk, False
-        ):
-            return "decode"
-        if M > decode_max and not _many_rows(M, H, I, topk, E):
+        if _decode_range(M, H, I, topk) and (decode_max is None or M <= decode_max):
+            if _decode_fits(H, I, topk, False) or _decode_fits(H, I, topk, True):
+                return "decode"
+            if _decode_gateup_fits(H):
+                return "stream"
+        elif not _many_rows(M, H, I, topk, E) or 64 * I > layout.LDS_BYTES:
             return "stream"
     return "prefill"
 
 
-def _prefill_down_block_m(M, H, I, topk, E, block_m, block_n, tile_k, decode_max=None):
-    """Sorting block of the prefill Down (gemm2_a8w4) the routed experts of a call build (the prefill tier, or the
-    streaming tier's blocks of 64, ``_stream_prefill_down``), 0 if none (``decode_max``: ``_routed_tier``).
-    """
-    tier = _routed_tier(M, H, I, topk, E, block_m, block_n, tile_k, decode_max)
-    if tier == "decode":
-        return 0
-    if tier == "stream":
-        stream_bm = _stream_block_m(M, topk, E, H)
-        return stream_bm if _stream_prefill_down(H, I, stream_bm) else 0
-    return 64 if block_m is None else block_m
-
-
 def _check_prefill_down(M, weight, topk, block_m, block_n, tile_k, decode_max=None):
     """ValueError before any launch when the call's prefill Down cannot hold its block_m x padded-I FP8 activation
-    tile in LDS (``gemm2_a8w4``: block_m * I_padded <= 64 KiB, so I_padded <= 1024 with the default block_m 64); the
-    decode and streaming Downs take any padded I their dispatch accepts (``decode_max``: ``_routed_tier``).
-    """
+    tile in LDS (``gemm2_a8w4``: block_m * I_padded <= 64 KiB, so I_padded <= 1024 with the default block_m 64); only
+    the prefill tier builds a prefill Down, and without a tile option the dispatch streams the shapes it cannot hold
+    (``_routed_tier``), so only calls with a tile option raise; the decode and streaming Downs take any padded I their
+    dispatch accepts (``decode_max``: ``_routed_tier``'s)."""
     I = weight.inter_padded
-    # Every prefill Down of the call fits (the streaming tier's takes blocks of 64): no tier needed.
-    if I * (64 if block_m is None else block_m) <= layout.LDS_BYTES:
+    bm = 64 if block_m is None else block_m
+    # The call's prefill Down, if any, fits: no tier needed.
+    if bm * I <= layout.LDS_BYTES:
         return
-    bm = _prefill_down_block_m(
-        M, weight.hidden, I, topk, weight.experts, block_m, block_n, tile_k, decode_max
-    )
-    if bm and bm * I > layout.LDS_BYTES:
+    tiles = (block_m, block_n, tile_k)
+    if not weight.has_shared:
+        tier = _routed_tier(
+            M, weight.hidden, I, topk, weight.experts, *tiles, decode_max
+        )
+    elif _mixed_decode(M, weight, topk, tiles, decode_max):
+        return
+    else:
+        tier = _fold_tier(M, weight, topk, tiles, decode_max)
+    if tier == "prefill":
         raise ValueError(
             f"padded I {I} is too large for the prefill Down this call takes (M={M}, block_m {bm}): it stages a "
             f"block_m x I_padded FP8 tile in {layout.LDS_BYTES} bytes of LDS, so I_padded <= "
@@ -3041,10 +3297,7 @@ def _check_routing(topk_ids, experts, shared):
         )
     ids = routed.sort(dim=1).values
     if bool(((ids[:, 1:] == ids[:, :-1]) & (ids[:, 1:] >= 0)).any()):
-        raise ValueError(
-            "a token's routed expert ids must be distinct (-1 aside): with a repeated id the Opus-sorted prefill "
-            "keeps one route, the other paths every route"
-        )
+        raise ValueError("a token's routed expert ids must be distinct (-1 aside)")
 
 
 def _prefill_chunks(
@@ -3139,28 +3392,28 @@ def _moe_routed(
     block_n,
     tile_k,
     shared=None,
+    tier=None,
     *,
     hooks=None,
 ):
-    """The routed experts of ``flydsl_moe_a8w4_ptpc`` (M > 0) into ``output``: the tier and its kernels. With a folded
-    shared expert (``shared``, ``_SharedFold``) the routing tensors keep its column, the last: the routed experts take
-    the others, and each tier starts the shared expert's chain on its FP8 input and joins it before its last
-    reduction. ``hooks`` (``_TPHooks``): the decode, streaming and prefill tiers hand their Down and last reduction
-    to a tensor-parallel caller."""
-    from aiter.fused_moe import moe_sorting
-
+    """The routed experts of ``flydsl_moe_a8w4_ptpc`` (M > 0) into ``output``: the tier (``tier``, else
+    ``_routed_tier``'s) and its kernels. With a folded shared expert (``shared``, ``_SharedFold``) the routing tensors
+    keep its column, the last: the routed experts take the others, and each tier starts the shared expert's chain on
+    its FP8 input and joins it before its last reduction. ``hooks`` (``_TPHooks``): the decode, streaming and prefill
+    tiers hand their Down and last reduction to a tensor-parallel caller."""
     M, H = hidden_states.shape
     cols = topk_ids.shape[1]
     topk = cols - (shared is not None)
     E, I = weight.experts, weight.inter_padded
     device = hidden_states.device
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = topk_weight.to(torch.float32).contiguous()
-    tier = _routed_tier(
-        M, H, I, topk, E, block_m, block_n, tile_k, _decode_max_of(hooks)
-    )
+        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+    if tier is None:
+        tier = _routed_tier(
+            M, H, I, topk, E, block_m, block_n, tile_k, _decode_max_of(hooks)
+        )
     if tier == "decode":
         return _fused_moe_decode(
             hidden_states,
@@ -3189,14 +3442,11 @@ def _moe_routed(
     block_n = 128 if block_n is None else block_n
     tile_k = (128 if M > 2048 else 256) if tile_k is None else tile_k
 
-    prep_routes = (
-        PREFILL_PREP_MAX_ROUTES_H5120 if H >= 5120 else PREFILL_PREP_MAX_ROUTES
-    )
     x_scale = _x_scale(hooks)
     chunks = None
     if hooks is not None and hooks.prefill_down is not None:
         chunks = getattr(hooks.prefill_down, "chunks", None)
-    if H >= 2560 and H % 512 == 0 and M * topk <= prep_routes and chunks is None:
+    if chunks is None:
         sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs = (
             _stream_prep(
                 hidden_states,
@@ -3211,6 +3461,10 @@ def _moe_routed(
             )
         )
     else:
+        # Token chunks (_prefill_chunks): aiter's moe_sorting keeps the token order within an expert, which the
+        # chunks' block lists need (the prep's order within an expert is not deterministic).
+        from aiter.fused_moe import moe_sorting
+
         sort_weight, sort_ids = topk_weight, topk_ids
         if shared is not None:
             sort_weight = topk_weight[:, :topk].contiguous()
@@ -3219,13 +3473,12 @@ def _moe_routed(
             sort_ids, sort_weight, E, H, torch.bfloat16, block_m, accumulate=False
         )[:4]
         last_path.append("moe_sorting_opus")
-        # The sort's inverse output (output_aux) costs more than Down storing it: the input quantization
-        # sets loc to -1 (a repeated expert id of a token keeps one route), Down stores each route's sorted row.
+        # The Down stores each route's sorted row; the routes the sort dropped (and a folded shared expert's column
+        # until its chain writes it) stay -1.
+        loc_ids = torch.full((M, cols), -1, dtype=torch.int32, device=device)
         if x_scale is None:
-            loc_ids = torch.empty((M, cols), dtype=torch.int32, device=device)
-            xq, xs = _quantize(hidden_states, M, H, "bf16", fill=loc_ids)
+            xq, xs = _quantize(hidden_states, M, H, "bf16")
         else:
-            loc_ids = torch.full((M, cols), -1, dtype=torch.int32, device=device)
             xq, xs = hidden_states, x_scale
     grid = sorted_experts.numel()
     routing = (sorted_ids, sorted_weights, sorted_experts, num_valid)
@@ -3237,11 +3490,10 @@ def _moe_routed(
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
-    xcd = (
-        None
-        if hooks is None or hooks.gateup_xcd is None
-        else hooks.gateup_xcd(M * topk, 2 * I, H)
-    )
+    tile = (block_m, block_n, tile_k)
+    # The token chunks' Gate/Up runs without PERSIST.
+    persist = chunks is None and _gateup_persist(H, I, E, M * topk, tile)
+    xcd_chunk = 0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
     gateup = _gateup_kernel(
         2 * I,
         H,
@@ -3251,11 +3503,11 @@ def _moe_routed(
         tile_k,
         E,
         limit,
-        _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk) if xcd is None else xcd[0],
+        xcd_chunk,
         device.index,
         _trace_constants(),
+        **({"persist": True} if persist else {}),
         **({} if chunks is None else {"chunked": True}),
-        **({"xcd_tile_major": True} if xcd is not None and xcd[1] else {}),
     )
     gateup_name = f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}"
     if chunks is not None:
@@ -3289,6 +3541,13 @@ def _moe_routed(
         M,
         grid,
     )
+    if _recording:
+        # The routes' sorted ids (4 bytes each) and num_valid (8 bytes).
+        _cost(
+            _gateup_cost(
+                weight, M * topk, _nbytes(xq, xs, mid) + 4 * M * topk + 8, blocks=True
+            )
+        )
     if shared is not None:
         shared.fork()
     mq, ms = _quantize(mid, M * topk, I, "f32")
@@ -3334,19 +3593,38 @@ def _moe_routed(
         M,
         grid,
     )
+    if _recording:
+        _cost(
+            _down_cost(
+                weight,
+                M * topk,
+                _nbytes(mq, ms) + 12 * M * topk + 8 + 2 * M * topk * H,
+                blocks=True,
+            )
+        )
     if shared is not None:
         shared.join()
     if hooks is not None and hooks.reduce is not None:
         hooks.reduce(output, loc_ids, routes)
         return output
-    sorted_sum(cols, H)(loc_ids, routes, output, M)
-    last_path.append("sorted_sum")
+    _launch(
+        "a8w4_route_sum",
+        _stream_sum_kernel(cols, H, device.index),
+        loc_ids,
+        routes,
+        output,
+        M,
+        routes.shape[0],
+    )
+    if _recording:
+        # loc_ids and the rows it points to (the routes and the folded shared expert's), the output.
+        _cost(_Cost(fixed=_nbytes(loc_ids, output) + 2 * M * cols * H))
     return output
 
 
 # fused_moe parameters that _fused_moe_route reads; every other one must keep its fused_moe default, except these
 # hints that do not change the result: moe_sorting_dispatch_policy only schedules aiter's own moe_sorting (this op
-# sorts with its own prep kernel or moe_sorting's default), splitk only moves the order of the K sums (fused_moe_
+# sorts with its own prep kernel), splitk only moves the order of the K sums (fused_moe_
 # lets a provider ignore it), herd_routed_scaling_factor is unused while herd_topk is 0 (which is required).
 _ROUTE_ARGS = frozenset(
     (

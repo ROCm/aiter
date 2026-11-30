@@ -3,7 +3,7 @@
 
 """Down with the cross-rank sum streamed out of it (``MegaMoeTPGfx942``, fused batches), gfx942.
 
-``DownTP`` makes the Down kernel -- the prefill one (``gfx9_fp8.gemm2_a8w4``, ``TP=``, ``compile_down_tp``) or the
+``DownTP`` makes the Down kernel -- the prefill one (``gemm2_tp``, ``TP=``, ``compile_down_tp``) or the
 streaming one (``gfx9_fp8.stream_a8w4``, ``TP=``, ``compile_down_stream_tp``) -- the first of the two kernels of the
 fused cross-rank sum, which it hides under the Down: while the compute workgroups produce the hidden dimension one
 column block after the other, workgroups of the same launch (inserted between them) reduce the finished blocks over
@@ -145,7 +145,6 @@ from ..communication_ops_utils import (
     atomic_add_global_at,
     atomic_or_global_at,
 )
-from ..moe_gemm_2stage.gfx9_fp8.gemm2_a8w4 import compile_a8w4_gemm2
 from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
     _DROP,
     _address,
@@ -156,6 +155,7 @@ from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
     compile_a8w4_down_stream,
 )
 from . import sdma
+from .gemm2_tp import compile_a8w4_gemm2_tp
 from .tp_reduce import (
     _EPOCH_BITS,
     ERR_TIMEOUT,
@@ -342,7 +342,7 @@ class DownTP:
     only and store this rank's partials into ``out``, the SDMA queue pushes them to the peer (rule 12); the chunk's
     block counters are ``ctr`` words ``chunk * NSPLIT_MAX`` on.
 
-    Compute workgroups' schedule (the prefill Down, ``compile_a8w4_gemm2``; the results are the same bits): ``PRO``
+    Compute workgroups' schedule (the prefill Down, ``gemm2_tp.compile_a8w4_gemm2_tp``; the results are the same bits): ``PRO``
     issues the loads of the first two weight blocks, of the row scales and of ``loc``'s sorted row before the
     activations are gathered; ``SB`` puts a scheduling barrier after the middle barrier of the block loop (else the
     compiler hoists the next half's dequantization and MFMAs above it, next to their weight loads, whose wait then
@@ -1248,11 +1248,11 @@ class TPArgs:
 def compile_down_tp(
     *, N, K, TOPK, LOC_TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp
 ):
-    """The streamed prefill Down launcher (``compile_a8w4_gemm2`` with ``TP=tp``, ``CHUNKED`` with ``tp.OS``;
+    """The streamed prefill Down launcher (``gemm2_tp.compile_a8w4_gemm2_tp`` with ``TP=tp``, ``CHUNKED`` with ``tp.OS``;
     ``LOC_TOPK``: ``loc``'s columns, ``tp.TOPK``): the arguments of the prefill Down up to ``loc``, then ``out``,
     ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit, task_num, stream."""
     assert tp.TOPK == LOC_TOPK, (tp.TOPK, LOC_TOPK)
-    return compile_a8w4_gemm2(
+    return compile_a8w4_gemm2_tp(
         N=N,
         K=K,
         TOPK=TOPK,
@@ -1283,14 +1283,13 @@ def compile_down_stream_tp(
     W_AUX,
     tp,
     PIPE=False,
-    SLIM=False,
     K_REAL=None,
 ):
     """The streamed streaming-tier Down launcher (``compile_a8w4_down_stream`` with four waves and ``TP=tp``;
     ``TOPK``: the routed experts per token, ``tp.TOPK``: ``loc``'s columns, a folded shared expert's included): the
     arguments of the streaming Down up to ``task_num``, then ``loc``, ``out``, ``ctr``, ``tab``, ``epoch``,
     ``err``, rank, tpq, limit, stream. With ``ATOMIC`` (``tp.COPY``) the Down adds the routes into its ``out``
-    argument (the result ``out``: zeroed or holding the shared expert's rows). ``PIPE``, ``SLIM``, ``K_REAL``: as the
+    argument (the result ``out``: zeroed or holding the shared expert's rows). ``PIPE``, ``K_REAL``: as the
     streaming Down's.
     """
     assert not (tp.CW or tp.RTA or tp.XS), tp
@@ -1308,7 +1307,6 @@ def compile_down_stream_tp(
         LDS_ACTS=LDS_ACTS,
         W_AUX=W_AUX,
         PIPE=PIPE,
-        SLIM=SLIM,
         TP=tp,
         K_REAL=K_REAL,
     )

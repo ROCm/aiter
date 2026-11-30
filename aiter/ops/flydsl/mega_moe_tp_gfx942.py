@@ -71,8 +71,9 @@ The buffers of the fused sums (``_Workspace``) are allocated once per (communica
 ``max_local_tokens``) and shared by those instances; the SDMA queues of the token chunks once per device, on the
 first batch in token chunks (outside a CUDA graph capture: a batch captured before then takes the path without
 chunks; without queues on every rank, with a warning, every batch does). Both modes are deterministic: the same
-inputs give bitwise the same outputs, but for the streaming Down that adds its routes with BF16 atomics
-(``moe_a8w4._stream_atomic``), as in the single-GPU op.
+inputs give bitwise the same outputs, but for the streaming Down that adds its routes with BF16 atomics (padded I
+below ``STREAM_ROUTES_MIN_I``; from it on the layers' streaming Down writes the route rows,
+``moe_a8w4._TPHooks.stream_routes``), as in the single-GPU op.
 
 Weights: the routed experts come in the ``MegaMoeTP`` layout (MXFP4, ``shuffle_weight(16, 16)`` + ``e8m0_shuffle``)
 and are unshuffled and converted once (constructor / ``set_weights``) by ``moe_a8w4.prepare_moe_a8w4_ptpc_weight``;
@@ -384,12 +385,13 @@ def _release_comm(key):
 # all-gather are two dependent cross-GPU trips, the custom all-reduce one (paired timing on MI308X: TP2 fused from
 # 2.6 MB, all-reduce up to 1.3 MB; TP4 fused from 1.3 MB, all-reduce up to 0.66 MB).
 FUSED_WORLDS = (2, 4)
-FUSED_MIN_M = moe_a8w4.DECODE_MAX_M + 1
+FUSED_MIN_M = 33
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
 # Decode batches of at most DECODE_TP_MAX_M rows (of the same TP sizes) sum across the ranks in the Down decode
 # kernel (decode_tp): every batch of the decode path (MI308X, bench protocol, paired with the all-reduce: 32 rows
-# TP2 0.972x, TP4 0.997x the time).
-DECODE_TP_MAX_M = moe_a8w4.DECODE_MAX_M
+# TP2 0.972x, TP4 0.997x the time). The op's decode tier ends earlier in these layers (DECODE_TIER_MAX_M, the op's
+# moe_a8w4._decode_max_m): the bound sizes decode_tp's inbox.
+DECODE_TP_MAX_M = 32
 # From DECODE_TP_PREQUANT_MIN_M rows on (below moe_a8w4.DECODE_PREQUANT_MIN_M) the fused Down is the slot-pair kernel
 # on pre-quantized rows (MI308X, bench protocol, single-slot / slot-pair fused: 2 rows TP2 25.7 / 28.6 us, TP4
 # 21.2 / 23.4 us; 3 rows TP2 35.7 / 35.0 us, TP4 27.2 / 27.2 us).
@@ -431,12 +433,15 @@ STREAM_TP_R = 8
 # DeepSeek-V4.1 TP4 M 64 / 256 / 512 / 1024: 0.995 / 0.995 / 0.995 / 0.991x the time, ag_rs M_r 32 / 128 / 256:
 # 0.995 / 0.994 / 0.991x; Qwen3.8 TP2 / TP4 M256 1.003 / 1.003x.
 STREAM_DOWN_PIPE = {(4, 5120)}
-# The streaming Down kernels of these layers (as STREAM_DOWN_PIPE), with shared blocks of 32 rows, stage only their
-# channel factors and no loader scratch in LDS and read the activations from LDS at every 64-K step
-# (``compile_a8w4_down_stream``'s ``SLIM`` and ``LDS_ACTS``; ``moe_a8w4._TPHooks.stream_slim``): more workgroups per CU
-# (DeepSeek-V4.1 TP4 K 576: LDS 27264 -> 21120 B, 181 -> 120 VGPRs, 2 -> 3 workgroups per CU). Paired as
-# STREAM_DOWN_PIPE, SLIM / not: DeepSeek-V4.1 TP4 M1024 0.964x, ag_rs M_r 256 0.967x, Qwen3.8 TP2 M1024 0.971x;
-# Qwen3.8 TP4 M1024 1.000x (K 192: already four workgroups per CU), blocks of 64 rows (TP4 M2048) 1.006x.
+# The streaming Down kernels of these layers (as STREAM_DOWN_PIPE), with shared blocks of 32 rows, read the
+# activations from LDS at every 64-K step (``compile_a8w4_down_stream``'s ``LDS_ACTS``; ``moe_a8w4._TPHooks.stream_slim``;
+# the kernel now stages only the channel factors and no loader scratch in LDS for every shared tile): more workgroups
+# per CU (DeepSeek-V4.1 TP4 K 576: LDS 27264 -> 21120 B, 181 -> 120 VGPRs, 2 -> 3 workgroups per CU). Paired as
+# STREAM_DOWN_PIPE, SLIM / not (before the integration of the single-GPU op's occupancy layouts): DeepSeek-V4.1 TP4
+# M1024 0.964x, ag_rs M_r 256 0.967x, Qwen3.8 TP2 M1024 0.971x; Qwen3.8 TP4 M1024 1.000x (K 192: already four
+# workgroups per CU), blocks of 64 rows (TP4 M2048) 1.006x. On the single-GPU op's streaming Down (its slim LDS of
+# shared tiles by default; DeepSeek-V4.1's K 576 blocks of 32 read the activations from LDS already), Qwen3.8 TP2
+# M1024 (K 320) 0.983x, paired in one process (3 rounds).
 STREAM_DOWN_SLIM = {(4, 5120), (2, 2560)}
 # With zero-padded weights (I % 64 != 0: Qwen3.8 TP4, I 160 padded to 192) the layer's kernels skip the padding
 # (``moe_a8w4._TPHooks.unpad``): the streaming Gate/Up of blocks of 16 rows covers only the real 16-row blocks
@@ -446,6 +451,10 @@ STREAM_DOWN_SLIM = {(4, 5120), (2, 2560)}
 # 32-K half (``decode_tp``'s ``K_REAL``): M1 / 2 / 4 / 8 0.97 / 0.90 / 0.95 / 0.92x (the Down's part 0.99 / 0.97 /
 # 0.99 / 0.98x).
 UNPAD_I = True
+# From this padded I on the layers' streaming Down writes the route rows (``moe_a8w4._TPHooks.stream_routes``) for
+# the fused sums (sum_tp, tp_reduce, the streamed Down_tp) instead of adding them with BF16 atomics: the same bits at
+# every call (ag_rs requires it; DeepSeek-V4.1, padded I 576). Below it (Qwen) the single-GPU op's atomic Down.
+STREAM_ROUTES_MIN_I = 512
 # ag_rs: gather the rows quantized (quant_ag_tp) where the op takes them so (``_entry_fuses``) instead of all-gathering
 # x and quantizing every rank's rows on every rank; 0 in the environment variable keeps the all-gather.
 DP_ENTRY_FUSED = os.environ.get("AITER_MEGA_MOE_TP_DP_ENTRY", "1") != "0"
@@ -537,19 +546,11 @@ STREAM_SPEC_DP = {(4, 5120): {"XS": 1}}
 # 64 x 128 x 128 (the same bits): Gate/Up 64 x 192 x 256 0.91-0.97x the time at M 4096-32768 (1.06 / 1.35x at M
 # 2048 / 1024); Down 64 x 256 x 128 with xcd_swizzle 8 0.97 / 0.94x at M 16384 / 32768 (1.02-1.07x at M 1024-8192;
 # 128 x 128 x 128 or 128 x 256 x 128 slower, without the swizzle within the noise). The layer with both, paired in one
-# process (3 rounds): 0.990-0.995x at M 4096-32768, ag_rs 0.988-0.995x at M_r 1024-8192.
-SHARED_GEMM = {
-    (1152, 5120): ((4096, (64, 192, 256, 0)),),
-    (5120, 640): ((16384, (64, 256, 128, 8)),),
-}
-# The prefill Gate/Up's XCD order (moe_a8w4._TPHooks.gateup_xcd) by (N, K): pairs (from routes, (XCD_CHUNK,
-# tile-major)) in increasing order, the last one the routes reach (none: moe_a8w4._xcd_chunk's, block-major).
-# DeepSeek-V4.1 TP4 (N1152 K5120), the Gate/Up kernel paired in one process (2-3 rounds) against chunks of one block
-# (block-major): tile-major chunks of 4 blocks 0.99 / 0.95 / 0.99 / 0.92 / 0.87 / 0.88x the time at M 10240 / 12288 /
-# 14336 / 16384 / 24576 / 32768 (ag_rs M_r 4096 / 8192: 0.92 / 0.88x), but 1.07 / 1.02x at M 4096 / 8192; of 8 blocks
-# 0.91x at M 16384, else no better than 4; of 2 / 3 / 6 / 12 / 16 blocks 0.91-1.08x; block-major chunks of 2
-# 0.92-1.01x (of 4 / 8 slower).
-GATEUP_XCD = {(1152, 5120): ((61440, (4, True)),)}
+# process (3 rounds): 0.990-0.995x at M 4096-32768, ag_rs 0.988-0.995x at M_r 1024-8192. Since the single-GPU op's
+# shared chain runs its own shared Down GEMM from moe_a8w4.SHARED_DOWN_MIN_M rows on (persistent from 8192), the Down
+# takes no entry; the Gate/Up's against the op's moe_a8w4._shared_gemm_tiles, the layers paired in one process (3
+# rounds): 0.994-0.997x the time at M 4096-32768, ag_rs 0.994-0.997x at M_r 1024-8192.
+SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256, 0)),)}
 # Items (tiles of a column block) per workgroup of the gather kernel (down_tp.compile_tp_gather, G) of a call
 # with at least GATHER_FROM items, else 1. Paired timing on MI308X, 4 against 1 item: 0.5-1.0 % faster at TP2 /
 # TP4 M 8192 and 32768 and DeepSeek-V4.1 TP4 M 4096 and 16384, unchanged at 640-1280 items.
@@ -588,13 +589,6 @@ def _by_batch(spec, M):
 def _shared_gemm_cfg(M, N, K):
     """``moe_a8w4._TPHooks.shared_gemm`` of the layers: SHARED_GEMM's config for the GEMM, None if it has none."""
     return next((c for m, c in reversed(SHARED_GEMM.get((N, K), ())) if M >= m), None)
-
-
-def _gateup_xcd_cfg(routes, N, K):
-    """``moe_a8w4._TPHooks.gateup_xcd`` of the layers: GATEUP_XCD's order for the Gate/Up, None if it has none."""
-    return next(
-        (c for m, c in reversed(GATEUP_XCD.get((N, K), ())) if routes >= m), None
-    )
 
 
 def _stream_spec(world, H, topk, M, table=None, **over):
@@ -1218,11 +1212,11 @@ class MegaMoeTPGfx942:
                 decode_down=(
                     self._decode_down(M, fused) if self._decode_fuses(M) else None
                 ),
+                stream_routes=self._stream_routes(),
                 decode_max_m=self._decode_tier_max_m(),
                 stream_pipe=self._stream_pipe(),
                 stream_slim=self._stream_slim(),
                 shared_gemm=_shared_gemm_cfg,
-                gateup_xcd=_gateup_xcd_cfg,
                 unpad=bool(UNPAD_I),
             ),
         )
@@ -1352,12 +1346,12 @@ class MegaMoeTPGfx942:
                     if self._decode_fuses(M)
                     else None
                 ),
+                stream_routes=self._stream_routes(),
                 decode_max_m=self._decode_tier_max_m(),
                 x_scale=x_scale,
                 stream_pipe=self._stream_pipe(),
                 stream_slim=self._stream_slim(),
                 shared_gemm=_shared_gemm_cfg,
-                gateup_xcd=_gateup_xcd_cfg,
                 unpad=bool(UNPAD_I),
             ),
         )
@@ -1831,6 +1825,10 @@ class MegaMoeTPGfx942:
             self._chunk_descs[(M, starts, grid)] = desc
         return desc
 
+    def _stream_routes(self):
+        """``moe_a8w4._TPHooks.stream_routes`` of this layer (``STREAM_ROUTES_MIN_I``)."""
+        return self._weights.inter_padded >= STREAM_ROUTES_MIN_I
+
     def _stream_pipe(self):
         """``moe_a8w4._TPHooks.stream_pipe`` of this layer (``STREAM_DOWN_PIPE``)."""
         return (self.cfg.world_size, self.cfg.model_dim) in STREAM_DOWN_PIPE
@@ -1904,7 +1902,6 @@ class MegaMoeTPGfx942:
                 ),
                 tp=tp,
                 PIPE=self._stream_pipe(),
-                SLIM=slim,
                 K_REAL=(weights.inter if UNPAD_I and weights.inter < K else None),
             )
             dst = output if home_out is None else home_out

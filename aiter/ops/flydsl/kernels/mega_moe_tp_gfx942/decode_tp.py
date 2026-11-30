@@ -3,11 +3,12 @@
 
 """Down decode kernels with the cross-rank sum in their epilogue (``MegaMoeTPGfx942``, M <= 32 rows), gfx942.
 
-``compile_down_decode_tp`` builds the single-slot (``a8w4_down_decode_tp``) or slot-pair (``a8w4_down_decode_pq_tp``,
-with a folded shared expert ``a8w4_down_decode_pq_shared_tp``) Down decode kernel of
-``moe_gemm_2stage/gfx9_fp8/decode_a8w4.py``, ``compile_down_decode_mixed_tp`` its mixed Down
-(``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last routing column) -- the same bodies
-(``down_decode_partials`` / ``down_decode_pq_partials`` / ``down_decode_mixed_partials``) and grids -- whose last
+``compile_down_decode_tp`` builds the single-slot (``a8w4_down_decode_tp``: the Down that quantizes its rows, one
+wave per routing column) or slot-pair (``a8w4_down_decode_pq_tp``, with a folded shared expert
+``a8w4_down_decode_pq_shared_tp``) Down decode kernel of ``moe_gemm_2stage/gfx9_fp8/decode_a8w4.py``,
+``compile_down_decode_mixed_tp`` its mixed Down (``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last
+routing column) -- the same bodies (``down_decode_mixed_partials`` without / with ``SHARED``,
+``down_decode_pq_partials``) and grids -- whose last
 step, instead of writing the BF16 channels of its workgroup, exchanges this rank's f32 partial sums of them with the
 other ranks and writes the sum over the ranks. It replaces the Down kernel **and** the all-reduce after it.
 
@@ -406,14 +407,15 @@ def compile_down_decode_tp(
     K_REAL=None,
 ):
     """Launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
-    stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode`` (``PAIRED``:
-    ``compile_a8w4_down_decode_pq`` with ``SHARED`` / ``ID_COLS``) with ``N``, ``K``, ``TOPK``, ``WAVES``, then the
+    stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` without ``SHARED``
+    (``WAVES`` = ``TOPK``; ``PAIRED``: ``compile_a8w4_down_decode_pq`` with ``SHARED`` / ``ID_COLS``) with ``N``,
+    ``K``, ``TOPK``, ``WAVES``, then the
     exchange state of ``WORLD`` (2 or 4) ranks for batches of up to ``MAX_M`` rows; ``DEST`` the destination rule.
     ``MIXED`` = ``(E, KP)`` (``PAIRED``, not ``SHARED``): the slot-pair Down with the mixed decode's shared expert in
     its last column and wave (``decode_a8w4.down_decode_pq_partials``; ``TOPK`` / ``WAVES`` count them, the routing
     has ``TOPK`` columns), launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, shared_w,
     shared_scale, out, M, tab, parity, err, rank, limit, stream)``. ``K_REAL`` (zero-padded ``K``): the partials' tail
-    step over the last 64-K block's real first half (``decode_a8w4.down_decode_partials``).
+    step over the last 64-K block's real first half (``decode_a8w4.down_decode_mixed_partials``).
     """
     assert WORLD in (2, 4), WORLD  # lanes 16 s + c of one wave cover the ranks
     assert DEST in DESTS, DEST
@@ -442,7 +444,13 @@ def compile_down_decode_tp(
         )
         grid_x = NB
     else:
-        Storage = dec.down_decode_storage(K, TOPK, WAVES)
+        # The Down that quantizes its rows: one wave per routing column (decode_a8w4.compile_a8w4_down_decode_mixed
+        # without SHARED).
+        assert WAVES == TOPK and dec.down_decode_mixed_fits(
+            K, TOPK, SHARED=False
+        ), f"unsupported Down decode shape K={K} TOPK={TOPK} WAVES={WAVES}"
+        PREFETCH = dec.down_decode_mixed_prefetch(K, False)
+        Storage = dec.down_decode_mixed_storage(K, TOPK, False)
         base = "a8w4_down_decode"
         grid_x = N // 32
 
@@ -501,11 +509,15 @@ def compile_down_decode_tp(
                 ),
             )
         else:
-            tid, j, token, part_base = dec.down_decode_partials(
+            # The shared expert's pointers of the mixed kernel: unread without SHARED.
+            tid, j, token, part_base = dec.down_decode_mixed_partials(
                 N,
                 K,
+                K,
                 TOPK,
-                WAVES,
+                0,
+                False,
+                PREFETCH,
                 Storage,
                 p_mid,
                 p_ids,
@@ -513,11 +525,13 @@ def compile_down_decode_tp(
                 p_weight,
                 p_w_delta,
                 p_w_scale,
+                p_weight,
+                p_w_scale,
                 K_REAL,
             )
             gpu.barrier()
             _exchange_pair(
-                lambda c: dec.down_decode_sum(WAVES, part_base, c),
+                lambda c: dec.down_decode_mixed_sum(TOPK, part_base, c),
                 tid,
                 j,
                 token,
@@ -664,13 +678,16 @@ def compile_down_decode_mixed_tp(
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
-    Storage = dec.down_decode_mixed_storage(K, TOPK)
+    # The single-GPU mixed Down's waves (the shared column on two where that fits) and prefetch.
+    _, WAVES = dec._down_mixed_waves(K, TOPK, True)
+    PREFETCH = dec.down_decode_mixed_prefetch(K, True)
+    Storage = dec.down_decode_mixed_storage(K, TOPK, True)
     if DEFER:
         exchange = _exchange_pair_deferred
     else:
 
         def exchange(partial, tid, j, token, M, *args):
-            _exchange_pair(partial, tid, j, token, TOPK, M, *args)
+            _exchange_pair(partial, tid, j, token, WAVES, M, *args)
 
     @flyc.kernel(name=kernel_name("a8w4_down_decode_mixed", DEST))
     def a8w4_down_decode_mixed_tp(
@@ -696,6 +713,8 @@ def compile_down_decode_mixed_tp(
             KP,
             TOPK,
             E,
+            True,
+            PREFETCH,
             Storage,
             p_mid,
             p_ids,
@@ -758,6 +777,6 @@ def compile_down_decode_mixed_tp(
             p_err,
             rank,
             limit,
-        ).launch(grid=(N // 32, M, 1), block=(64 * TOPK, 1, 1), stream=stream)
+        ).launch(grid=(N // 32, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
 
     return launch
