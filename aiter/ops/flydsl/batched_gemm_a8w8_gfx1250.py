@@ -34,7 +34,12 @@ import re
 import torch
 from torch import Tensor
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import (
+    get_cu_num,
+    get_gfx,
+    get_gfx_runtime,
+    get_lds_capacity_bytes,
+)
 
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -234,7 +239,7 @@ def bmm_mx32_kernel_launchable(kernel_name: str, m: int, n: int, k: int) -> bool
         and n % cfg["tile_n"] == 0
         and k % cfg["tile_k"] == 0
         and k // cfg["tile_k"] >= cfg["num_buffers"]
-        and mx32_lds_bytes(cfg) <= get_lds_capacity_bytes(get_gfx())
+        and mx32_lds_bytes(cfg) <= get_lds_capacity_bytes(get_gfx_runtime())
     )
 
 
