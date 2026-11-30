@@ -45,6 +45,20 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              per workgroup on one word, then a spin) by one arrival atomic per workgroup on its own rank's done
              counter after the reduce-scatter and a poll of every owner's counter (one remote load per owner) before
              the read; the epoch is the arrival index // NWG. Same bits.
+  ag         phase-2 gather copiers (needs ps_round): after the grid barrier the first ag workgroups only stream
+             the rows, in row_map order: S of the row from its owner's tmp (remote for 3/4 of the rows) plus the
+             local prefix, ps = bf16(prefix + S) stored into prefix_out, then a per-row local flag; the other
+             workgroups run the AttnRes read of row l once its flag is up, with ps loaded back locally instead of
+             prefix + remote S, and do not store prefix_out. A wave retires its loads in order (vmcnt), so in the
+             plain loop a row's local bank loads wait behind the remote S load; here no reader ever waits on xGMI
+             and the copiers keep the links busy while the readers do the HBM work. Same bits (ps is the same
+             bf16(prefix + S) expression, the read is unchanged).
+  ag_sync    0: copier stores prefix_out, agent-scope release flag store / acquire spin (L2 writeback and
+             invalidate, the formal model). 1: the copier also stores ps write-through (sc0 sc1) into this rank's
+             registered input buffer (free once the grid barrier is passed: every peer finished its reduce-scatter
+             reads of it) and the readers load it back with sc0 sc1 (L2 bypass); flag store after vmcnt(0) and a
+             workgroup release fence, monotonic spin + workgroup acquire fence, no L2 writeback / invalidate.
+  ag_rows    rows per copier step (1, 2): loads of all of them in flight before the stores.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -57,15 +71,16 @@ from flydsl.extension.coop.warp.rocdl import warp_reduce
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
 from aiter.ops.flydsl.kernels.comm.transport import (
-    _buffer_load, _buffer_ptr, _buffer_store, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
+    _CM_SC0, _CM_SC1, _buffer_load, _buffer_ptr, _buffer_store, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
-from ar_2stage_flydsl import (CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, ROWF_SLOTS, START_OFF, WAVE, WORLD,
-                              FlyAR2Stage, _ld16, _st16)
+from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
+                              ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows")
+_WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
 def _dpp_sum(v):
@@ -110,6 +125,15 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     SYNC1 = bool(kn.get("sync1", 0))
     assert not (SYNC1 and (ROWWISE or PRE_BANK)), "sync1: grid-barrier modes only"
     assert not (PF_S and (ROWWISE or PRE_BANK)), "pf_s: plain row loop only"
+    AG = int(kn.get("ag", 0))
+    AG_SYNC = int(kn.get("ag_sync", 0))
+    AG_ROWS = int(kn.get("ag_rows", 0)) or 1
+    assert AG_SYNC in (0, 1) and AG_ROWS in (1, 2)
+    assert AG or not (AG_SYNC or AG_ROWS > 1), "ag_sync / ag_rows need ag"
+    if AG:
+        assert PS_ROUND, "ag: the copier stores bf16(prefix + S), which is the scored ps only with ps_round"
+        assert not (ROWWISE or PF_S or PRE_BANK or SYNC1), "ag: grid-barrier row loop only"
+        assert 1 <= AG < NWG and M <= AGF_ROWS and int(gbar) < AGF_SLOTS
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
@@ -354,6 +378,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 C.fence_system_release()
                 a = fx.Int32(C.atomic_add_agent_one_as(gaddr, 1))
                 target = ((a // fx.Int32(NWG)) + fx.Int32(1)) * fx.Int32(NWG)
+                if const_expr(AG):
+                    # epoch of the ag row flags: this geometry's call index, the same in every workgroup
+                    fx.ptr_store(a // fx.Int32(NWG) + fx.Int32(1), sh + fx.Int64(0))
+                    rocdl.s_waitcnt(lgkmcnt=0)
                 C.spin_until_ge_i32_agent(gaddr, target)
                 C.fence_system_acquire()
             rocdl.s_barrier()
@@ -445,7 +473,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 return [_buffer_load(bank_buf, brow + cols[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)]
 
             o = []
-            for k in range_constexpr(APT):
+            # ag: ps = bf16(prefix + S) as the copier stored it (same expression as the ps_round path below)
+            for k in range_constexpr(APT if AG else 0):
+                if const_expr(AG_SYNC == 1):
+                    psraw = _buffer_load(gat_buf, rbase + cols[k], ATOM_I32, fx.Int32, _WT)
+                else:
+                    psraw = _buffer_load(pout_buf, rbase + cols[k], ATOM_I32, fx.Int32)
+                o.append(masked(k, atom_bf16_to_f32(psraw)))
+            for k in range_constexpr(0 if AG else APT):
                 if const_expr(pre is not None):
                     praw = pre[0][k]
                 else:
@@ -629,6 +664,66 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 t = t + fx.Int32(1)
             if tid == fx.Int32(0):
                 C.store_i32_global_system_monotonic(cnt_addr, flag2)
+        elif const_expr(AG):
+            epoch = fx.Int32(sh[fx.Int32(0)])
+            gat_buf = _buffer_ptr(_to_sgpr_i64(_buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]), T.i32, 16)
+
+            def agflag(l):
+                return faddr(fx.Int32(AGF_OFF + GB * AGF_ROWS) + l)
+
+            if bid < fx.Int32(AG):
+                # copier: rows l = bid + (j * AG_ROWS + g) * AG, ps = bf16(prefix + S) -> prefix_out (+ gathered copy)
+                NJ = (M + AG * AG_ROWS - 1) // (AG * AG_ROWS)
+                j = fx.Int32(0)
+                while j < fx.Int32(NJ):
+                    ls = [bid + (j * fx.Int32(AG_ROWS) + fx.Int32(g)) * fx.Int32(AG) for g in range_constexpr(AG_ROWS)]
+                    rbs = []; svs = []; pvs = []
+                    for g in range_constexpr(AG_ROWS):
+                        r_ = phys((ls[g] < fx.Int32(M)).select(ls[g], fx.Int32(M - 1)))
+                        ow_ = r_ // fx.Int32(MR)
+                        sb_ = _buffer_load(tt_tab, ow_, 1, fx.Int64)[0]
+                        sr_ = (r_ - ow_ * fx.Int32(MR)) * fx.Int32(A_TOTAL)
+                        rb_ = r_ * fx.Int32(ROW_I32)
+                        rbs.append(rb_)
+                        svs.append([_ld16(sb_, sr_ + atoms[k]) for k in range_constexpr(APT)])
+                        pvs.append([_buffer_load(pre_buf, rb_ + cols[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)])
+                    for g in range_constexpr(AG_ROWS):
+                        for k in range_constexpr(APT):
+                            pb = atom_f32_to_bf16(atom_bf16_to_f32(pvs[g][k]) + atom_bf16_to_f32(svs[g][k]))
+                            if valids[k] and (ls[g] < fx.Int32(M)):
+                                _buffer_store(pout_buf, rbs[g] + cols[k], pb)
+                                if const_expr(AG_SYNC == 1):
+                                    _buffer_store(gat_buf, rbs[g] + cols[k], pb, _WT)
+                    if const_expr(AG_SYNC == 1):
+                        C.fence_release(fx.rocdl.SyncScope.Workgroup)
+                    rocdl.s_waitcnt(vmcnt=0)
+                    rocdl.s_barrier()
+                    if tid == fx.Int32(0):
+                        for g in range_constexpr(AG_ROWS):
+                            if ls[g] < fx.Int32(M):
+                                if const_expr(AG_SYNC == 1):
+                                    C.store_i32_global_system_monotonic(agflag(ls[g]), epoch)
+                                else:
+                                    C.store_i32_global_agent_release(agflag(ls[g]), epoch)
+                    j = j + fx.Int32(1)
+            else:
+                NRD_ = NWG - AG
+                NT_ = (M + NRD_ - 1) // NRD_
+                n = fx.Int32(0)
+                while n < fx.Int32(NT_):
+                    l = (bid - fx.Int32(AG)) + n * fx.Int32(NRD_)
+                    if l < fx.Int32(M):
+                        if tid == fx.Int32(0):
+                            if const_expr(AG_SYNC == 1):
+                                C.spin_until_ge_i32_system(agflag(l), epoch)
+                            else:
+                                C.spin_until_ge_i32_agent(agflag(l), epoch)
+                                C.fence_agent_acquire()
+                        rocdl.s_barrier()
+                        if const_expr(AG_SYNC == 1):
+                            C.fence_acquire(fx.rocdl.SyncScope.Workgroup)
+                        row_body(l, n, None)
+                    n = n + fx.Int32(1)
         else:
             if const_expr(PRE_BANK):
                 # turn 0 peeled: it consumes the loads issued before the waits
