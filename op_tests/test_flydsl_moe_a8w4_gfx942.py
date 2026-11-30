@@ -264,7 +264,16 @@ def test_moe_a8w4_gfx942(token, model_dim, inter_dim, dtype):
     return ret
 
 
-def test_stage1_kernel(token, kernel_name, model_dim=1536, inter_dim=512, E=8, topk=4):
+def test_stage1_kernel(
+    token,
+    kernel_name,
+    model_dim=1536,
+    inter_dim=512,
+    E=8,
+    topk=4,
+    act="situv2",
+    limit=None,
+):
     """The stage-1 kernel alone against torch on x rounded to MXFP8, on any gfx942.
 
     The MI325X-only gate is about speed, so the numerics are checked on MI300X too (the
@@ -299,11 +308,12 @@ def test_stage1_kernel(token, kernel_name, model_dim=1536, inter_dim=512, E=8, t
         topk_weights,
         topk_ids,
         dtype=dtypes.bf16,
-        activation=ActivationType.Situv2,
+        activation=ActivationType.Situv2 if act == "situv2" else ActivationType.Silu,
         quant_type=QuantType.per_1x32,
         a1_scale=None,
         w1_scale=w1_scale.view(E, inter_dim * 2, model_dim // 32),
         doweight=False,
+        swiglu_limit=limit,
         situ_beta=BETA,
         situ_linear_beta=LINEAR_BETA,
     ).view(token, topk, inter_dim)
@@ -351,9 +361,10 @@ def test_stage1_kernel(token, kernel_name, model_dim=1536, inter_dim=512, E=8, t
         b_nt=p.get("b_nt"),
         xcd_swizzle=p.get("xcd_swizzle", 0),
         waves_per_eu=p.get("waves_per_eu"),
-        act="situv2",
+        act=act,
         situ_beta=BETA,
         situ_linear_beta=LINEAR_BETA,
+        swiglu_limit=float("inf") if limit is None else limit,
         x_layout=p["x_layout"],
     )
     # the output is by sorted position: row i holds (token, slot) of sorted_ids[i]
@@ -377,17 +388,22 @@ def test_stage1_kernel(token, kernel_name, model_dim=1536, inter_dim=512, E=8, t
     # bound with room to spare would not: double the up scale of K block 0 for the
     # largest output of token 0 / slot 0 (where the gate is negative SiTUv2 is ~0 and
     # hides it), then relay it as the caller does.
-    col = int(ref[0, 0].abs().argmax())
-    bad = w1_scale.view(torch.uint8).clone().view(E, inter_dim * 2, -1)
-    bad[int(topk_ids[0, 0]), inter_dim + col, 0] += 1
-    bad = shuffle_scale_a16w4(bad.view(w1_scale.dtype).view(w1_scale.shape), E, False)
-    sc = w1_sc8.view(torch.uint8).view(-1)  # the buffer the kernel reads
-    good = sc.clone()
-    sc.copy_(shuffle_scale_a8w4_gfx942(bad).view(torch.uint8).view(-1))
-    run()
-    err, cos = check(log=False)
-    assert err > 0, (kernel_name, token, "one wrong W1 block scale passed", cos)
-    sc.copy_(good)
+    # A SiLU limit clamps exactly the large values this probes, so the check runs
+    # unclamped; the same kernels are checked that way above.
+    if limit is None:
+        col = int(ref[0, 0].abs().argmax())
+        bad = w1_scale.view(torch.uint8).clone().view(E, inter_dim * 2, -1)
+        bad[int(topk_ids[0, 0]), inter_dim + col, 0] += 1
+        bad = shuffle_scale_a16w4(
+            bad.view(w1_scale.dtype).view(w1_scale.shape), E, False
+        )
+        sc = w1_sc8.view(torch.uint8).view(-1)  # the buffer the kernel reads
+        good = sc.clone()
+        sc.copy_(shuffle_scale_a8w4_gfx942(bad).view(torch.uint8).view(-1))
+        run()
+        err, cos = check(log=False)
+        assert err > 0, (kernel_name, token, "one wrong W1 block scale passed", cos)
+        sc.copy_(good)
     run()
     err, cos = check()
     assert err == 0, (kernel_name, token, err, cos)
@@ -528,6 +544,8 @@ def main():
     stage1(128, "t32x128x128_g942")  # BM=32
     stage1(128, "t32x128x128_g942_bnt0")  # BM=32 bnt0
     stage1(128, "t32x128x256_g942_bnt0")  # BM=32 TILE_K=256
+    # SiLU with a limit clamps gate and up first, as the a16w4 stage 1 does
+    stage1(16, "t16x64x128_g942_kw2", act="silu", limit=1.0)
     df = pd.read_csv(CSV)
     in_csv = set(df["kernelName1"][df["kernelName1"].map(is_a8w4_gfx942_kernel)])
     assert (

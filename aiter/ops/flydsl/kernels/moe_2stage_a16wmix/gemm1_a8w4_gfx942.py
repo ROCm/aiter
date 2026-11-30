@@ -38,7 +38,12 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.ops.flydsl.kernels import buffer_ops
-from aiter.ops.flydsl.kernels.act import gate_up_act, situ_params
+from aiter.ops.flydsl.kernels.act import (
+    clamp_gate_up,
+    gate_up_act,
+    silu_mul_batch,
+    situ_params,
+)
 from aiter.ops.flydsl.kernels.dpp_utils import dpp_xor_f32
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
     _global_i32_buffer_tiles,
@@ -709,7 +714,13 @@ def _gemm1_body_a8w4(
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(Vec(acc_gate[mi][ni])[ii])
                 u = fx.Float32(Vec(acc_up[mi][ni])[ii])
-                y = gate_up_act(act, [g], [u], situ)[0]
+                # As the a16w4 stage 1: a SiLU limit clamps gate and up before the
+                # shared unclamped SiLU (+inf when no limit is set).
+                if const_expr(act == "silu"):
+                    g, u = clamp_gate_up(g, u, situ.neg_clamp_limit)
+                    y = silu_mul_batch([g], [u])[0]
+                else:
+                    y = gate_up_act(act, [g], [u], situ)[0]
                 out_idx = sorted_row * inter_i32 + col_g_list[ni]
                 # legacy buffer_store: BufferCopy16b moves the OOB-sentinel offset by one
                 buffer_ops.buffer_store(
@@ -840,7 +851,7 @@ def compile_gemm1_a8w4_gfx942(
 
         if bx_i32 < bound:
             _tile = _xcd(bx_i32) if const_expr(_SW > 0) else bx_i32
-            if const_expr(act in ("swiglu", "situv2")):
+            if const_expr(act in ("silu", "swiglu", "situv2")):
                 _situ = situ_params(
                     fx.Float32(f32_situ_beta),
                     fx.Float32(f32_situ_beta_rcp),
