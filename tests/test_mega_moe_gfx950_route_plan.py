@@ -37,6 +37,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     large_m_layout_mtpr,
     nearest_token_bucket,
     select_fused_config,
+    select_mega_moe_config,
     small_m_cu_supported,
     small_m_mtprs_for,
 )
@@ -119,6 +120,25 @@ def test_m31_fused_layout():
             for tokens in (1, 104, mtpr):
                 config = select_fused_config(tokens, mtpr, **shape, quant=quant)
                 assert config.fused_stage1.bf16_rows_always
+
+
+def test_bf16_wire_drops_aligned_pair_stage2():
+    """p2p_quant="none" (combine_wire="bf16") takes the plain Stage2 where "auto" tunes the FP8-only aligned pair."""
+    hits = 0
+    for epr, dim, inter, world in ((48, 7168, 3072, 8), (96, 5120, 2304, 4)):
+        shape = {
+            "experts_per_rank": epr,
+            "model_dim": dim,
+            "inter_dim": inter,
+            "world_size": world,
+        }
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in (b for b in TOKEN_BUCKETS if b <= mtpr):
+                auto = select_mega_moe_config(bucket, mtpr, **shape)
+                bf16 = select_mega_moe_config(bucket, mtpr, p2p_quant="none", **shape)
+                assert bf16.p2p_quant == "none" and not bf16.stage2.aligned_pair
+                hits += auto.stage2.aligned_pair
+    assert hits, "no aligned-pair config left to exercise"
 
 
 def test_fused_layout_gate():
