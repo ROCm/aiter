@@ -595,7 +595,8 @@ def get_CKGEMM_config(
 ):
     """Tuned row of the shape, or None.
 
-    device is a HIP ordinal and defaults to the current device.
+    device is a HIP ordinal and defaults to the current device. A row of the
+    full chip that serves a partition has fullChip set.
     """
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
@@ -646,6 +647,11 @@ def get_CKGEMM_config(
         device,
     )
     if config is not None:
+        if (
+            has_gfx
+            and (gfx, cu_num, padded_M, N, K) not in _CKGEMM_CONFIG_CACHE[tuned_file]
+        ):
+            config = {**config, "fullChip": True}
         if AITER_LOG_TUNED_CONFIG:
             logger.info(
                 f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {tuned_file} , kernel name is {config['kernelName']}!"
@@ -1592,6 +1598,36 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# CK kernels of full-chip rows that the loaded module does not have.
+_UNBUILT_FULL_CHIP_CK: set[str] = set()
+
+
+def _run_tuned_ck(config, op, *args, **kwargs):
+    """op(*args, **kwargs) for a tuned CK or CK-Tile row.
+
+    None when the row is of the full chip and the module of op does not have
+    its kernel. A module built without the full-chip CU count (one from before
+    the partition fallback, or one built with CU_NUM set) has no full-chip CK
+    kernels. Then the caller uses the untuned path.
+    """
+    kernel_name = kwargs["kernelName"]
+    full_chip = config.get("fullChip", False)
+    if full_chip and kernel_name in _UNBUILT_FULL_CHIP_CK:
+        return None
+    try:
+        return op(*args, **kwargs)
+    except RuntimeError as e:
+        if not (full_chip and "not present in the compiled registry" in str(e)):
+            raise
+    _UNBUILT_FULL_CHIP_CK.add(kernel_name)
+    logger.warning(
+        f"CK kernel {kernel_name} of a full-chip row is not built into its "
+        "module; using the untuned path. Rebuild the module (AITER_REBUILD=1) "
+        "to use the full-chip rows."
+    )
+    return None
+
+
 @_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
 def gemm_a8w8_blockscale(
@@ -1682,8 +1718,15 @@ def gemm_a8w8_blockscale(
             splitK = 0
         kernelName = str(config.get("kernelName", ""))
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
-        if libtype == "ck":
-            return gemm_a8w8_blockscale_ck(
+        if libtype in ("ck", "cktile"):
+            op = (
+                gemm_a8w8_blockscale_ck
+                if libtype == "ck"
+                else gemm_a8w8_blockscale_cktile
+            )
+            out = _run_tuned_ck(
+                config,
+                op,
                 XQ,
                 WQ,
                 x_scale,
@@ -1692,16 +1735,8 @@ def gemm_a8w8_blockscale(
                 splitK=splitK,
                 kernelName=kernelName,
             )
-        elif libtype == "cktile":
-            return gemm_a8w8_blockscale_cktile(
-                XQ,
-                WQ,
-                x_scale,
-                w_scale,
-                Y,
-                splitK=splitK,
-                kernelName=kernelName,
-            )
+            if out is not None:
+                return out
         elif libtype == "flydsl":
             return gemm_a8w8_blockscale_flydsl(XQ, WQ, x_scale, w_scale, Y, config)
         else:
@@ -2037,14 +2072,17 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     if config is not None:
         libtype = config["libtype"]
         kernelName = str(config.get("kernelName", ""))
-        if libtype == "cktile":
-            return gemm_a8w8_blockscale_bpreshuffle_cktile(
-                XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
+        if libtype in ("ck", "cktile"):
+            op = (
+                gemm_a8w8_blockscale_bpreshuffle_ck
+                if libtype == "ck"
+                else gemm_a8w8_blockscale_bpreshuffle_cktile
             )
-        elif libtype == "ck":
-            return gemm_a8w8_blockscale_bpreshuffle_ck(
-                XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
+            out = _run_tuned_ck(
+                config, op, XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
             )
+            if out is not None:
+                return out
         elif libtype == "asm":
             if dtype == dtypes.bf16:
                 splitK = config["splitK"]

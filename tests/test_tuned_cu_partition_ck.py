@@ -257,3 +257,83 @@ def test_batched_lookup_per_device(spx_and_dpx, monkeypatch, module):
     lookup.cache_clear()
     names = [lookup(2, 64, 64, 128, d)["kernelName"] for d in (0, 1)]
     assert names == ["x_x_1x256x64x128_1x256x64x128", "x_x_1x128x64x128_1x128x64x128"]
+
+
+def unbuilt_ck(calls):
+    """A CK op of a module that has only the default kernel."""
+
+    def op(*args, kernelName="", **kwargs):
+        calls.append(kernelName)
+        if kernelName:
+            raise RuntimeError(
+                f"kernel '{kernelName}' is not present in the compiled registry"
+            )
+        return args[4]
+
+    return op
+
+
+@pytest.fixture
+def blockscale_row(device, monkeypatch, tmp_path):
+    """A blockscale CK row for (32, 256, 256) on an MI355X DPX partition."""
+    from aiter.ops.opus import _arch
+
+    def install(tuned_file_attr, cu, libtype):
+        device(MI355X_DPX, gemm_op_a8w8)
+        monkeypatch.setattr(gemm_op_a8w8, "_hip_blockscale_supported", lambda: True)
+        monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda _: ("gfx950", 128))
+        rows = gemm_rows(("gfx950", cu, 32, 256, 256, "ck_kernel"))
+        tuned_file = write_csv(tmp_path, [r | {"libtype": libtype} for r in rows])
+        configs = types.SimpleNamespace(**{tuned_file_attr: tuned_file})
+        monkeypatch.setattr(gemm_op_a8w8, "AITER_CONFIGS", configs)
+        monkeypatch.setattr(gemm_op_a8w8, "_UNBUILT_FULL_CHIP_CK", set(), raising=False)
+        gemm_op_a8w8.get_CKGEMM_config.cache_clear()
+        calls = []
+        return calls, unbuilt_ck(calls)
+
+    return install
+
+
+BLOCKSCALE_ARGS = (
+    torch.zeros(32, 256, dtype=torch.float8_e4m3fn),
+    torch.zeros(256, 256, dtype=torch.float8_e4m3fn),
+    torch.ones(32, 2),
+    torch.ones(2, 2),
+)
+
+
+@pytest.mark.parametrize("libtype", ["ck", "cktile"])
+def test_blockscale_unbuilt_full_chip_kernel(blockscale_row, monkeypatch, libtype):
+    """A full-chip CK row whose kernel the module lacks takes the untuned path.
+
+    A module built without the full-chip CU count (from before the partition
+    fallback, or with CU_NUM set) has no full-chip CK kernels.
+    """
+    calls, op = blockscale_row("AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE", 256, libtype)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", op)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_cktile", op)
+    for _ in range(2):
+        gemm_op_a8w8.gemm_a8w8_blockscale(*BLOCKSCALE_ARGS)
+    assert calls == ["ck_kernel", "", ""]
+
+
+def test_blockscale_unbuilt_partition_kernel_fails(blockscale_row, monkeypatch):
+    """A row of the partition itself whose kernel is not built still fails."""
+    _, op = blockscale_row("AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE", 128, "ck")
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_ck", op)
+    with pytest.raises(RuntimeError, match="not present in the compiled registry"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(*BLOCKSCALE_ARGS)
+
+
+@pytest.mark.parametrize("libtype", ["ck", "cktile"])
+def test_blockscale_bpreshuffle_unbuilt_full_chip_kernel(
+    blockscale_row, monkeypatch, libtype
+):
+    calls, op = blockscale_row(
+        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE", 256, libtype
+    )
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_bpreshuffle_ck", op)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_bpreshuffle_cktile", op)
+    for _ in range(2):
+        gemm_op_a8w8._gemm_a8w8_blockscale_bpreshuffle_native(*BLOCKSCALE_ARGS)
+    assert calls == ["ck_kernel", "", ""]
