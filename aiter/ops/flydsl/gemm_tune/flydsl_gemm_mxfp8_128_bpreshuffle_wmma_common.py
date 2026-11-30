@@ -526,8 +526,9 @@ def kernel_fits_shape(
 ) -> bool:
     """Return True iff ``ki`` can be launched for runtime shape ``(M, N, K)``.
     ``allow_ragged_n`` (mxfp8_32): a compute kernel may end N on a partial tile
-    where its launcher supports it (``ragged_n_ok``). ``allow_wide`` (mxfp8_32):
-    accept the 256x384 compute profile."""
+    where its launcher supports it (``ragged_n_ok``). ``allow_wide`` (mxfp8_32
+    tuned rows): accept the 256x384 and the 192-wide fill compute profiles, which
+    the untuned fallback and mxfp8_128 never pick."""
 
     # Row pairs need both rows, so an odd M has no valid pairing.
     if ki.a_preshuffle and M % 2 != 0:
@@ -571,13 +572,8 @@ def kernel_fits_shape(
             return False
         wide = profile in _WIDE_COMPUTE_PROFILES
         if not (
-            profile
-            in (
-                *_COMPUTE_PROFILES,
-                *_NARROW_N_COMPUTE_PROFILES,
-                *_FILL_COMPUTE_PROFILES,
-            )
-            or (wide and allow_wide)
+            profile in (*_COMPUTE_PROFILES, *_NARROW_N_COMPUTE_PROFILES)
+            or (allow_wide and (wide or profile in _FILL_COMPUTE_PROFILES))
         ):
             return False
         if wide and (
