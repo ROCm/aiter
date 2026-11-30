@@ -799,7 +799,10 @@ def run_aot(cache_dir: str) -> None:
     os.makedirs(cache_dir, exist_ok=True)
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = cache_dir
 
+    from .allreduce import run as run_allreduce_replay
+    from .comm_fused_moe import run as run_comm_fused_moe_replay
     from .mega_moe import run as run_mega_moe_replay
+    from .mega_moe_tp import run as run_mega_moe_tp_replay
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
     from .replay import default_replay
@@ -820,12 +823,26 @@ def run_aot(cache_dir: str) -> None:
     def mega_moe_stage() -> str | None:
         return "FlyDSL MEGA_MOE replay failed" if run_mega_moe_replay() else None
 
+    def mega_moe_tp_stage() -> str | None:
+        failed = run_mega_moe_tp_replay()
+        return "FlyDSL MEGA_MOE_TP replay failed" if failed else None
+
+    def comm_fused_moe_stage() -> str | None:
+        failed = run_comm_fused_moe_replay()
+        return "FlyDSL COMM_FUSED_MOE replay failed" if failed else None
+
+    def allreduce_stage() -> str | None:
+        failed = run_allreduce_replay()
+        return (
+            f"FlyDSL ALLREDUCE replay failed for {failed} arch(es)" if failed else None
+        )
+
     def module_stage(module_name: str, jobs, argv, env) -> str | None:
         failed = run_replay(module_name, jobs, argv, env=env)
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stage_count = 2 + len(AOT_MODULES)
+    stage_count = 5 + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
     side_by_side = stages_side_by_side(workers, stage_count)
     print(
@@ -844,6 +861,9 @@ def run_aot(cache_dir: str) -> None:
             try:
                 host_modules_built.wait()
                 outcomes.append(pool.submit(mega_moe_stage))
+                outcomes.append(pool.submit(mega_moe_tp_stage))
+                outcomes.append(pool.submit(comm_fused_moe_stage))
+                outcomes.append(pool.submit(allreduce_stage))
                 for module_name in AOT_MODULES:
                     try:
                         replay_args = default_replay(module_name)

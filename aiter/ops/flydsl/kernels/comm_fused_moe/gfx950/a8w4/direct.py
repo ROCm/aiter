@@ -8,6 +8,8 @@ import flydsl.expr as fx
 from flydsl.expr import gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from .... import communication_ops_utils as comm_ops
 from .collectives import (
     buffer_tensor_from_addr,
@@ -17,7 +19,7 @@ from .collectives import (
     spin_until_epoch_i32_system,
     store_bf16,
 )
-from .config import DIRECT_BLOCK, DirectConfig
+from .config import DIRECT_BLOCK, DirectConfig, config_from_key, config_key
 
 
 @flyc.jit
@@ -202,3 +204,16 @@ def compile_reduce_scatter_add(config: DirectConfig):
         )
 
     return launch
+
+
+@aot_factory("comm_fused_moe_reduce_scatter_add")
+@functools.cache
+def _reduce_scatter_add_launcher(config: tuple):
+    """compile_reduce_scatter_add's launcher, with ``config`` given as its
+    ``config_key``, which the AOT cache can key."""
+    return compile_reduce_scatter_add(config_from_key(DirectConfig, config))
+
+
+def reduce_scatter_add_lazy(config: DirectConfig):
+    """The launch handle of ``compile_reduce_scatter_add(config)``."""
+    return _reduce_scatter_add_launcher.lazy(config_key(config))

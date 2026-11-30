@@ -35,6 +35,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import lazy_launcher
+
 from ...allreduce_policy import (
     MESH_CODECS,
     SUPER_TILES,
@@ -195,6 +198,11 @@ def mesh_fanout_fits(block: int, world_size: int, codec: str) -> bool:
     return have >= need
 
 
+# Peers and operands are launch arguments; the rank is a factory argument
+# (compile-time), so each rank has its own entry.
+_AOT_CACHE = FlyDSLAotCache("quick_allreduce_mesh")
+
+
 def make_quick_allreduce_mesh_kernel(
     *,
     world_size: int,
@@ -209,7 +217,14 @@ def make_quick_allreduce_mesh_kernel(
     mxfp4: bool = False,
     low_latency: bool = False,
     rank: int,
+    device: int | None = None,
+    _trace: bool = False,
 ):
+    # ``launch`` launches through the AOT cache, keyed by the other
+    # parameters (in signature order: taken before any local is bound), for
+    # CUDA device ``device`` (default: the current one).
+    call = dict(locals())
+    del call["device"], call["_trace"]
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
@@ -320,6 +335,50 @@ def make_quick_allreduce_mesh_kernel(
     # One signature for both modes; the plain launcher below passes zeros for
     # the fused operands, which a plain epilogue never reads. See the ring
     # kernel for why the split is at the launcher and not here.
+    # The inbox memory type and wire codec both change the emitted code, so
+    # both have to be part of the symbol name -- two variants that differ only
+    # in cache bits or wire format must not collide in the JIT cache.
+    tag = f"{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_st{super_tile}_g{grid}"
+    tag += f"_{inbox_memory}_{codec}_b{block}" + epilogue.tag
+    spec = {
+        "flags_bytes": flags_i32 * 4,
+        "data_bytes": PHASES * grid * world_size * wire_tile_bytes,
+        "lds_bytes": lds_bytes,
+        "tile_bytes": tile_bytes,
+        # HBM bytes one tile spans, which is what a tile *count* has to come
+        # from. Equal to tile_bytes unless the build is padded, where the wire
+        # tile is rows_per_tile rows of h_pad but the footprint is
+        # rows_per_tile rows of hidden.
+        "hbm_tile_bytes": epilogue.hbm_tile_bytes,
+        "tile_fp16": tile_bytes // 2,
+        "rank_tile_bytes": c.rank_tile_bytes,
+        "wire_tile_bytes": wire_tile_bytes,
+        "super_tile": super_tile,
+        "world_size": world_size,
+        "inbox_memory": inbox_memory,
+        "codec": codec,
+        "payload_policy": payload_policy,
+        "flag_policy": flag_policy,
+        "release_scope": release_scope,
+        "rank_atoms": rank_atoms,
+        "grid": grid,
+        "block": block,
+        "rank": self_rank,
+        "device_colors": True,
+        **epilogue.spec(),
+    }
+    if not _trace:
+        # An AOT cache hit loads the entry without the kernel, whose
+        # definition below is most of this call's cost.
+        spec["launch"] = lazy_launcher(
+            _AOT_CACHE,
+            tuple(call.items()),
+            lambda: make_quick_allreduce_mesh_kernel(**call, _trace=True)["launch"],
+            symbol=f"quick_allreduce_mesh_{tag}",
+            device=device,
+        )
+        return spec
+
     @flyc.kernel(known_block_size=[block, 1, 1])
     def quick_allreduce_mesh(
         rank: fx.Int32,
@@ -919,11 +978,6 @@ def make_quick_allreduce_mesh_kernel(
             stream=stream,
         )
 
-    # The inbox memory type and wire codec both change the emitted code, so
-    # both have to be part of the symbol name -- two variants that differ only
-    # in cache bits or wire format must not collide in the JIT cache.
-    tag = f"{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_st{super_tile}_g{grid}"
-    tag += f"_{inbox_memory}_{codec}_b{block}" + epilogue.tag
     launcher = (
         launch_quick_allreduce_mesh_fused
         if epilogue.takes_operands
@@ -934,31 +988,5 @@ def make_quick_allreduce_mesh_kernel(
         quick_allreduce_mesh.func.__name__ = f"quick_allreduce_mesh_{tag}"
     except AttributeError:
         pass
-    return {
-        "launch": launcher,
-        "flags_bytes": flags_i32 * 4,
-        "data_bytes": PHASES * grid * world_size * wire_tile_bytes,
-        "lds_bytes": lds_bytes,
-        "tile_bytes": tile_bytes,
-        # HBM bytes one tile spans, which is what a tile *count* has to come
-        # from. Equal to tile_bytes unless the build is padded, where the wire
-        # tile is rows_per_tile rows of h_pad but the footprint is
-        # rows_per_tile rows of hidden.
-        "hbm_tile_bytes": epilogue.hbm_tile_bytes,
-        "tile_fp16": tile_bytes // 2,
-        "rank_tile_bytes": c.rank_tile_bytes,
-        "wire_tile_bytes": wire_tile_bytes,
-        "super_tile": super_tile,
-        "world_size": world_size,
-        "inbox_memory": inbox_memory,
-        "codec": codec,
-        "payload_policy": payload_policy,
-        "flag_policy": flag_policy,
-        "release_scope": release_scope,
-        "rank_atoms": rank_atoms,
-        "grid": grid,
-        "block": block,
-        "rank": self_rank,
-        "device_colors": True,
-        **epilogue.spec(),
-    }
+    spec["launch"] = launcher
+    return spec

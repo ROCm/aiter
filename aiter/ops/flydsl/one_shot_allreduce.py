@@ -170,6 +170,7 @@ class OneShotAllReduce:
                         fanout=key[2],
                         block=key[3],
                         rank=self.rank,
+                        device=self._device_index,
                     )
                     self._by_cfg[key] = (
                         _StEngine(
@@ -570,6 +571,7 @@ class OneShotAllReduceRMSNorm:
                 hidden=key[0],
                 h_pad=key[4],
                 split=key[5],
+                device=self._device_index,
             )
             with torch.cuda.device(self._device_index):
                 self._by_cfg[key] = (

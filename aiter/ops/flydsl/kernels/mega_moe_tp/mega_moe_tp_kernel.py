@@ -17,6 +17,8 @@ from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ..communication_ops_utils import (
     atomic_add_agent,
     fence_release,
@@ -117,6 +119,7 @@ from .smallm import build_smallm
 __all__ = ["compile_bigm_kernel", "compile_mega_moe_tp"]
 
 
+@aot_factory("mega_moe_tp")
 @functools.cache
 def compile_mega_moe_tp(
     *,

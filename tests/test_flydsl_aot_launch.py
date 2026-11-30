@@ -797,6 +797,103 @@ def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
+    import inspect
+
+    from aiter.ops.flydsl.aot_launch import (
+        aot_loaded,
+        built_launcher,
+        lazy_launcher,
+    )
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    def handle(name, key, device):
+        factory, events, errors = _bound_preload_setup(monkeypatch, tmp_path, name)
+        builds = []
+
+        def lazy(device):
+            def build():
+                builds.append((key, device))
+                return inspect.unwrap(factory)(key)  # the launcher, unbound
+
+            return lazy_launcher(
+                factory.aot_cache, ("k", key), build, symbol="sym", device=device
+            )
+
+        return lazy(device), lazy, events, errors, builds
+
+    # A prebuild builds the launcher once, for the entry.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 0)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    tensor_shim._run_compiled(exe, 1, 2)
+    assert events == ["export"] and builds == [(4, 0)]
+    monkeypatch.delenv("COMPILE_ONLY")
+
+    # A process that has the entry loads it, on any device, and never builds
+    # the launcher.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 1)
+    assert exe.symbol == "sym" and built_launcher(exe) is None
+    assert not aot_loaded(exe)
+    tensor_shim._run_compiled(exe, 3, 4)
+    tensor_shim._run_compiled(exe, 5, 6)
+    assert events == ["load", ("loaded function", (3, 4)), ("loaded function", (5, 6))]
+    assert aot_loaded(exe) and not builds and built_launcher(exe) is None
+
+    # Without an entry: one error, and one launcher for every JIT launch of a
+    # device; another device's handle has its own.
+    exe, lazy, events, errors, builds = handle("test_lazy_launcher", 5, 0)
+    tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert events == ["jit launch", "jit function"] and builds == [(5, 0)]
+    assert len(errors) == 1 and not aot_loaded(exe)
+    assert built_launcher(exe) is not None
+    other = lazy(1)
+    tensor_shim._run_compiled(other, 5, 6)
+    assert builds == [(5, 0), (5, 1)] and built_launcher(other) is not None
+    assert len(errors) == 2
+    # A second handle of a key and device launches (and reports) the first's
+    # launcher, without building its own.
+    same = lazy(0)
+    assert built_launcher(same) is built_launcher(exe)
+    tensor_shim._run_compiled(same, 7, 8)
+    assert builds == [(5, 0), (5, 1)] and len(errors) == 2
+
+
+def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
+    monkeypatch, tmp_path
+):
+    import inspect
+
+    from aiter.ops.flydsl import aot_cache
+    from aiter.ops.flydsl.aot_launch import built_launcher, lazy_launcher
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    factory, events, errors = _bound_preload_setup(
+        monkeypatch, tmp_path, "test_lazy_launcher_retry"
+    )
+    launch = inspect.unwrap(factory)(0)
+    calls = []
+
+    def build():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("trace failed")
+        return launch
+
+    exe = lazy_launcher(factory.aot_cache, ("k",), build, device=0)
+    with pytest.raises(RuntimeError, match="trace failed"):
+        tensor_shim._run_compiled(exe, 1, 2)
+    assert built_launcher(exe) is None
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert len(calls) == 2 and built_launcher(exe) is launch
+    # The failed miss is not kept: the retry looks the entry up again.
+    assert events == ["jit launch"] and len(errors) == 2
+
+    # Mode 0: the launcher itself, built at once.
+    monkeypatch.setattr(aot_cache, "_MODE", "0")
+    assert lazy_launcher(factory.aot_cache, ("k",), lambda: launch) is launch
+
+
 def test_deleted_source_is_not_hashed(tmp_path):
     from aiter.ops.flydsl import aot_cache
 

@@ -177,7 +177,10 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
-    from .kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep,
+    )
 
     if stream is None:
         stream = current_stream_arg()
@@ -323,7 +326,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(k_waves),
     )
     _run_compiled(
-        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),

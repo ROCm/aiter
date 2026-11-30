@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration and workspace layouts for gfx950 A8W4 comm-fused MoE."""
 
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, fields
 
 BLOCK = 256
 SLOTS = 2
@@ -740,3 +740,18 @@ class DirectConfig:
 
 
 PipelineConfig = MegakernelConfig | WindowConfig | DirectConfig
+
+
+def config_key(config: PipelineConfig) -> tuple:
+    """The field values of ``config``, its Shape's as a tuple: a key the AOT
+    cache can hold. ``config_from_key`` rebuilds the config."""
+    return tuple(
+        astuple(value) if isinstance(value, Shape) else value
+        for value in (getattr(config, field.name) for field in fields(config))
+    )
+
+
+def config_from_key(config_type, key: tuple) -> PipelineConfig:
+    values = dict(zip((field.name for field in fields(config_type)), key))
+    values["shape"] = Shape(*values["shape"])
+    return config_type(**values)

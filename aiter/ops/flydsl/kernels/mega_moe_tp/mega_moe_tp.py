@@ -969,7 +969,9 @@ class MegaMoeTPEngine:
         fn = self._launchers.get(self._key(cfg))
         if fn is None:
             rch, nch = self._chunks(cfg.mt, lb=cfg.lb)
-            fn = compile_mega_moe_tp(
+            # (a handle the AOT cache loads the kernel of: _preload_compiled /
+            # _run_compiled build it on a miss)
+            fn = compile_mega_moe_tp.lazy(
                 H=self.H,
                 I=self.I,
                 TOPK=self.K,

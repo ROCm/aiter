@@ -9,6 +9,8 @@ from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T, as_ir_value
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from .... import communication_ops_utils as comm_ops
 from ....mxfp4_gemm_common import global_typed_ptr
 from ....tensor_shim import buf_copy_atom, ptr_buf_tensor
@@ -132,6 +134,7 @@ def store_bf16(buffer, offset, values, vector_width, cache_modifier=0):
         )
 
 
+@aot_factory("comm_fused_moe_epoch_barrier")
 @functools.cache
 def compile_epoch_barrier(tp_size: int):
     """Publish one symmetric workspace epoch and acquire all TP peers."""
@@ -178,6 +181,7 @@ def compile_epoch_barrier(tp_size: int):
     return flyc.jit(launch)
 
 
+@aot_factory("comm_fused_moe_epoch_barrier_pair")
 @functools.cache
 def compile_epoch_barrier_pair(tp_size: int):
     """Publish and acquire two independently addressed workspace epochs."""

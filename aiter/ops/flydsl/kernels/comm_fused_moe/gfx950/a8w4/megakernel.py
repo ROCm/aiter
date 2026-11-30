@@ -16,6 +16,8 @@ from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T, as_ir_value
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from .... import communication_ops_utils as comm_ops
 from ....mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr
 from .collectives import (
@@ -35,7 +37,13 @@ from .collectives import (
     store_buffer,
     store_fp8_words,
 )
-from .config import PRODUCER_COUNTER_STRIDE, SLOTS, MegakernelConfig
+from .config import (
+    PRODUCER_COUNTER_STRIDE,
+    SLOTS,
+    MegakernelConfig,
+    config_from_key,
+    config_key,
+)
 from .producer import compile_megakernel_producer
 
 
@@ -1281,3 +1289,18 @@ def compile_megakernel(
         return flyc.jit(launch)
 
     return compile_megakernel_producer(config, compose)
+
+
+@aot_factory("comm_fused_moe_megakernel")
+@functools.cache
+def _megakernel_launcher(config: tuple, specialized_rank: int):
+    """compile_megakernel's launcher, with ``config`` given as its
+    ``config_key``, which the AOT cache can key."""
+    return compile_megakernel(
+        config_from_key(MegakernelConfig, config), specialized_rank
+    )
+
+
+def megakernel_lazy(config: MegakernelConfig, specialized_rank: int):
+    """The launch handle of ``compile_megakernel(config, specialized_rank)``."""
+    return _megakernel_launcher.lazy(config_key(config), specialized_rank)

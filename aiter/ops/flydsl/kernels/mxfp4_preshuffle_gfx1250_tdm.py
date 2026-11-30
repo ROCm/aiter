@@ -3,6 +3,7 @@
 
 """Grouped contiguous-M A8W4 preshuffle MoE GEMM for gfx1250 (TDM pipeline)."""
 
+import functools
 import os
 from collections import namedtuple
 
@@ -3190,3 +3191,14 @@ launch_gemm_a8w4_tdm.compile_hints["llvm_options"] = {
 # One launcher for every config: each launch passes its constexprs as the
 # specialization key (grouped_gemm_mxfp4).
 bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), ())
+
+
+# The ep-scatter variant bakes this process's cco window handle
+# (ep_arena_handle) as a constexpr, so no other process can load it: it stays
+# on the JIT path through its own, unbound launcher, which also keeps the
+# cache above free of the mori bitcode. Built on first use.
+@functools.cache
+def launch_gemm_a8w4_tdm_ep():
+    exe = flyc.jit(launch_gemm_a8w4_tdm.func)
+    exe.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+    return exe

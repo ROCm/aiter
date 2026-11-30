@@ -68,17 +68,17 @@ def _f32_bits(v: float) -> int:
 # engines of two GPUs in one process must not share one.
 @functools.cache
 def _oneshot_kernel(device: int):
-    return K.make_oneshot_ack_kernel()
+    return K.lazy_kernel(device, K.make_oneshot_ack_kernel)
 
 
 @functools.cache
 def _pull_kernel(device: int, wave: bool):
-    return K.make_pull_kernel(wave)
+    return K.lazy_kernel(device, K.make_pull_kernel, wave)
 
 
 @functools.cache
 def _stream_kernel(device: int, rpw: int, hoist: bool):
-    return K.make_stream_pull_kernel(rpw, hoist)
+    return K.lazy_kernel(device, K.make_stream_pull_kernel, rpw, hoist)
 
 
 def rung_name(rung: policy.FusedPullRung) -> str:

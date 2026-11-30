@@ -26,6 +26,10 @@ A factory whose launcher is built inside a wrapper binds it where it is built::
         ...
         bind_aot(launch, _SORTED_SUM_AOT_CACHE, (TOPK, N, output_padding_bytes))
 
+and one not cached by its arguments returns ``lazy_launcher(cache, key,
+build)``, a handle like ``factory.lazy``'s whose ``build()`` runs only to
+build an entry or to fall back to the JIT.
+
 The cache key is the factory's arguments, so the factory's arguments must
 determine the launcher, which ``functools.cache`` on the factory already
 requires. The in-memory key is that key and ``_run_compiled``'s
@@ -67,7 +71,15 @@ from .aot_cache import (
     aot_cache_mode,
 )
 
-__all__ = ["aot_factory", "bind_aot", "preload_bound"]
+__all__ = [
+    "aot_bound",
+    "aot_factory",
+    "aot_loaded",
+    "bind_aot",
+    "built_launcher",
+    "lazy_launcher",
+    "preload_bound",
+]
 
 _ATTR = "_aiter_aot"
 
@@ -261,13 +273,92 @@ def preload_bound(exe, args, specialization_key=None):
         return None
 
 
+def aot_bound(exe) -> bool:
+    """Whether ``exe`` launches through an AOT cache (see ``bind_aot``)."""
+    return bool(getattr(exe, _ATTR, None))
+
+
+def aot_loaded(exe, specialization_key=None) -> bool:
+    """Whether ``exe`` is bound and this process loaded its entry for
+    ``specialization_key``: its launches then run no JIT and load no module."""
+    binding = getattr(exe, _ATTR, None)
+    if not binding:
+        return False
+    key = (
+        binding.key if specialization_key is None else (binding.key, specialization_key)
+    )
+    kernel = binding.cache._mem.get(key)
+    return kernel is not None and kernel.__class__ is not _JitKernel
+
+
 class _LazyLauncher:
     """A launcher not built yet, for ``_run_compiled`` only."""
 
-    __slots__ = (_ATTR,)
+    __slots__ = (_ATTR, "symbol")
 
-    def __init__(self, binding: _AotBinding):
+    def __init__(self, binding: _AotBinding, symbol=None):
         setattr(self, _ATTR, binding)
+        # The kernel's name, for a caller that logs it without building it.
+        self.symbol = symbol
+
+
+class _BuildOnce:
+    """``build()``, called at most once: the JIT path keeps its compiled
+    function in the launcher, so a key must have one launcher."""
+
+    __slots__ = ("build", "exe", "lock")
+
+    def __init__(self, build):
+        self.build = build
+        self.exe = None
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        if self.exe is None:
+            with self.lock:
+                if self.exe is None:
+                    self.exe = self.build()
+        return self.exe
+
+
+def lazy_launcher(
+    cache: FlyDSLAotCache, key, build, *, symbol=None, device: int | None = None
+):
+    """A handle that launches the launcher ``build()`` returns through
+    ``cache`` under ``key``, without calling ``build`` when the cache has the
+    entry: ``factory.lazy`` for a factory not cached by its arguments.
+
+    ``key`` must determine the launcher, as for ``bind_aot``; ``build`` runs
+    at most once per handle, to build the entry or to fall back to the JIT.
+    The JIT launcher holds one device's compiled function, so the handle is
+    for the CUDA device ``device`` (default: the current one): handles of
+    two devices share the entry on disk, never a JIT launcher.
+    ``symbol`` names the kernel for ``built_launcher``'s callers that log it.
+    Under ``AITER_FLYDSL_AOT_CACHE=0``, or for a key the cache cannot key on
+    disk, returns ``build()``.
+    """
+    if aot_cache_mode() == "0" or not _storable(cache, key):
+        return build()
+    if device is None and torch.cuda.is_available():
+        device = torch.cuda.current_device()
+    key = (key, torch.device("cuda", device))
+    build = _BuildOnce(build)
+    return _LazyLauncher(_AotBinding(cache, key, build, build), symbol)
+
+
+def built_launcher(exe):
+    """The JIT launcher ``exe`` launches: ``exe`` itself, or for a lazy
+    handle the one its key launches in this process (another handle's, when
+    two share a key), else the one the handle built; None if there is none
+    (nothing built yet, or the entry is loaded). Never builds one."""
+    if exe.__class__ is not _LazyLauncher:
+        return exe
+    binding = getattr(exe, _ATTR)
+    kernel = binding.cache._mem.get(binding.key)
+    if kernel.__class__ is _JitKernel:
+        return kernel._exe
+    launcher = binding.launcher
+    return launcher.exe if launcher.__class__ is _BuildOnce else None
 
 
 def aot_factory(name: str, *, sources=None, env=None):

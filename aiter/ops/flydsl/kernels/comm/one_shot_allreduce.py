@@ -31,6 +31,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import lazy_launcher
+
 # The peer-store/load primitives, the cache-policy table and the inbox-memory
 # taxonomy are shared with the quantized kernels verbatim.
 from ...allreduce_policy import (
@@ -176,6 +179,11 @@ class _PlainEpilogue:
         pass
 
 
+# Peers, inputs and the exchange word are launch arguments; the rank is a
+# factory argument, so each rank has its own entry.
+_AOT_CACHE = FlyDSLAotCache("one_shot_allreduce")
+
+
 def make_one_shot_allreduce_kernel(
     *,
     world_size: int,
@@ -189,12 +197,21 @@ def make_one_shot_allreduce_kernel(
     hidden: int | None = None,
     h_pad: int | None = None,
     split: int = 1,
+    device: int | None = None,
+    _trace: bool = False,
 ):
     """Build the one-shot all-reduce, plain or fused with residual-add + RMSNorm.
 
     ``split`` (fused only) spreads each token row over that many workgroups;
     see ``one_shot_allreduce_rmsnorm``.
+
+    ``launch`` launches through the AOT cache, keyed by these arguments; the
+    kernel is defined (``_trace``) only when it has to be traced. It is for
+    CUDA device ``device`` (default: the current one).
     """
+    # The parameters, in signature order (taken before any local is bound).
+    call = dict(locals())
+    del call["device"], call["_trace"]
     check_fusion_args(fusion, hidden, h_pad)
     split = int(split)
     if split not in SUPPORTED_SPLITS:
@@ -258,6 +275,47 @@ def make_one_shot_allreduce_kernel(
         fanout_pairs = [(p, a) for p in push_peers for a in range(atoms)]
     else:
         fanout_pairs = [(p, a) for a in range(atoms) for p in push_peers]
+
+    tag = f"ws{world_size}_r{self_rank}_a{atoms}_g{grid}_{inbox_memory}_b{block}"
+    if atoms > 1:
+        tag += f"_{fanout}"
+    tag += epilogue.tag
+    spec = {
+        "flags_bytes": 0,
+        "data_bytes": data_bytes,
+        "lds_bytes": epilogue.lds_bytes,
+        "tile_bytes": tile_bytes,
+        # No handshake sector: a wire slot is just the payload.
+        "wire_tile_bytes": tile_bytes,
+        # Shims for ``quick_allreduce._StEngine``, which is reused verbatim for the IPC
+        # inbox and peer table. This schedule has no super-tile (one round per
+        # tile, nothing to batch) and no per-rank tile split (every rank sends
+        # the whole tile), so the two are 1 and the full tile respectively.
+        "super_tile": 1,
+        "rank_tile_bytes": tile_bytes,
+        "tile_fp16": tile_bytes // 2,
+        "atoms": atoms,
+        "world_size": world_size,
+        "inbox_memory": inbox_memory,
+        "fanout": fanout,
+        "rank": self_rank,
+        # Byte every inbox byte starts as.
+        "inbox_fill": SENTINEL_FILL_BYTE,
+        "grid": grid,
+        "block": block,
+        **epilogue.spec(),
+    }
+    if not _trace:
+        # An AOT cache hit loads the entry without the kernel, whose
+        # definition below is most of this call's cost.
+        spec["launch"] = lazy_launcher(
+            _AOT_CACHE,
+            tuple(call.items()),
+            lambda: make_one_shot_allreduce_kernel(**call, _trace=True)["launch"],
+            symbol=f"one_shot_allreduce_{tag}",
+            device=device,
+        )
+        return spec
 
     # One signature for both modes. The fused-only arguments are present (and
     # passed as zeros) in a plain build rather than being appended to a second
@@ -556,38 +614,10 @@ def make_one_shot_allreduce_kernel(
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(grid=(grid_x, 1, 1), block=(block, 1, 1), stream=stream)
 
-    tag = f"ws{world_size}_r{self_rank}_a{atoms}_g{grid}_{inbox_memory}_b{block}"
-    if atoms > 1:
-        tag += f"_{fanout}"
-    tag += epilogue.tag
     launch_one_shot_allreduce.func.__name__ = f"launch_one_shot_allreduce_{tag}"
     try:
         one_shot_allreduce.func.__name__ = f"one_shot_allreduce_{tag}"
     except AttributeError:
         pass
-    return {
-        "launch": launch_one_shot_allreduce,
-        "flags_bytes": 0,
-        "data_bytes": data_bytes,
-        "lds_bytes": epilogue.lds_bytes,
-        "tile_bytes": tile_bytes,
-        # No handshake sector: a wire slot is just the payload.
-        "wire_tile_bytes": tile_bytes,
-        # Shims for ``quick_allreduce._StEngine``, which is reused verbatim for the IPC
-        # inbox and peer table. This schedule has no super-tile (one round per
-        # tile, nothing to batch) and no per-rank tile split (every rank sends
-        # the whole tile), so the two are 1 and the full tile respectively.
-        "super_tile": 1,
-        "rank_tile_bytes": tile_bytes,
-        "tile_fp16": tile_bytes // 2,
-        "atoms": atoms,
-        "world_size": world_size,
-        "inbox_memory": inbox_memory,
-        "fanout": fanout,
-        "rank": self_rank,
-        # Byte every inbox byte starts as.
-        "inbox_fill": SENTINEL_FILL_BYTE,
-        "grid": grid,
-        "block": block,
-        **epilogue.spec(),
-    }
+    spec["launch"] = launch_one_shot_allreduce
+    return spec

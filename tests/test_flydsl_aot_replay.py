@@ -973,12 +973,23 @@ def test_stages_run_side_by_side_as_far_as_the_budget_carries(workers, expected)
     assert common.stages_side_by_side(workers, 8) == expected
 
 
+# run_aot's stages besides MoE and the AOT_MODULES replays, in the order it
+# starts them.
+_OWN_STAGES = (
+    "mega_moe",
+    "mega_moe_tp",
+    "comm_fused_moe",
+    "allreduce",
+)
+
+
 def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None, collect=None):
     """``run_aot`` over stand-in stages; returns what each saw when it ran."""
+    import importlib
     import threading
     import time
 
-    from aiter.aot.flydsl import common, mega_moe
+    from aiter.aot.flydsl import common
     from aiter.aot.flydsl import moe as moe_module
 
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
@@ -1006,16 +1017,19 @@ def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None, collect
             together_barrier.wait()
 
     together_parties = (
-        1 + len(common.AOT_MODULES)
-        if workers >= 8 * (2 + len(common.AOT_MODULES))
+        len(_OWN_STAGES) + len(common.AOT_MODULES)
+        if workers >= 8 * (1 + len(_OWN_STAGES) + len(common.AOT_MODULES))
         else 0
     )
     together_barrier = threading.Barrier(max(1, together_parties), timeout=30)
 
-    def run_mega():
-        note("mega_moe")
-        together()
-        return 0
+    def own_stage(name):
+        def run():
+            note(name)
+            together()
+            return 0
+
+        return run
 
     def default_replay(module_name):
         # Collecting imports kernel modules: two threads importing flydsl at
@@ -1032,7 +1046,9 @@ def _run_aot_with(monkeypatch, tmp_path, workers, moe=None, module=None, collect
         return module(module_name) if module is not None else 0
 
     monkeypatch.setattr(moe_module, "run", run_moe)
-    monkeypatch.setattr(mega_moe, "run", run_mega)
+    for name in _OWN_STAGES:
+        stage = importlib.import_module(f"aiter.aot.flydsl.{name}")
+        monkeypatch.setattr(stage, "run", own_stage(name))
     monkeypatch.setattr(replay, "default_replay", default_replay)
     monkeypatch.setattr(replay, "run", run_replay)
     monkeypatch.setattr(common, "get_max_workers", lambda *_: workers)
@@ -1056,7 +1072,7 @@ def test_run_aot_starts_the_other_stages_once_moe_built_the_host_modules(
     stages = [stage for stage, _, _ in seen]
     assert stages[0] == "moe"
     assert sorted(stages[1:]) == sorted(
-        ["mega_moe", *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES)]
+        [*_OWN_STAGES, *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES)]
     )
     assert all(built for _, built, _ in seen[1:])
     slot_dirs = {slots for _, _, slots in seen}
@@ -1070,7 +1086,7 @@ def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path
     assert error is None
     assert [stage for stage, _, _ in seen] == [
         "moe",
-        "mega_moe",
+        *_OWN_STAGES,
         *(name.rsplit(".", 1)[-1] for name in common.AOT_MODULES),
     ]
 
@@ -1084,7 +1100,7 @@ def test_run_aot_reports_every_failed_stage_after_all_ran(monkeypatch, tmp_path)
         workers=64,
         module=lambda name: 2 if name.endswith(".gemm") else 0,
     )
-    assert len(seen) == 2 + len(common.AOT_MODULES)
+    assert len(seen) == 1 + len(_OWN_STAGES) + len(common.AOT_MODULES)
     assert isinstance(error, AssertionError)
     assert "FlyDSL GEMM replay failed for 2 arch(es)" in str(error)
     assert "CONV" not in str(error)
@@ -1103,7 +1119,7 @@ def test_run_aot_lets_the_other_stages_run_when_moe_raises(monkeypatch, tmp_path
         moe=moe,
         module=lambda name: 2 if name.endswith(".gemm") else 0,
     )
-    assert len(seen) == 2 + len(common.AOT_MODULES)
+    assert len(seen) == 1 + len(_OWN_STAGES) + len(common.AOT_MODULES)
     # Both the stage that raised and the one that failed are reported.
     assert isinstance(error, AssertionError)
     assert "RuntimeError: no toolchain" in str(error)
@@ -1124,7 +1140,7 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
     # The other stages still ran.
     assert [stage for stage, _, _ in seen] == [
         "moe",
-        "mega_moe",
+        *_OWN_STAGES,
         *(
             name.rsplit(".", 1)[-1]
             for name in common.AOT_MODULES

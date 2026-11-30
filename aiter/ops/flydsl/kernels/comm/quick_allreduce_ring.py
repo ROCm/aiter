@@ -32,6 +32,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import lazy_launcher
+
 from ...allreduce_policy import (
     AG_CODECS,
     RING_SUPER_TILES,
@@ -93,6 +96,11 @@ def ring_steps(world_size: int) -> int:
     return 2 * (world_size - 1)
 
 
+# Peers and operands are launch arguments; the rank is a factory argument
+# (compile-time), so each rank has its own entry.
+_AOT_CACHE = FlyDSLAotCache("quick_allreduce_ring")
+
+
 def make_quick_allreduce_ring_kernel(
     *,
     world_size: int,
@@ -107,6 +115,8 @@ def make_quick_allreduce_ring_kernel(
     block: int | None = None,
     h_pad: int | None = None,
     mxfp4: bool = False,
+    device: int | None = None,
+    _trace: bool = False,
 ):
     """Build the ring kernel for one *rank*.
 
@@ -126,6 +136,11 @@ def make_quick_allreduce_ring_kernel(
     the only way to reassemble one would be to pin ``super_tile`` at 1 -- which
     is where the ring's throughput goes to die.
     """
+    # ``launch`` launches through the AOT cache, keyed by the other
+    # parameters (in signature order: taken before any local is bound), for
+    # CUDA device ``device`` (default: the current one).
+    call = dict(locals())
+    del call["device"], call["_trace"]
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
@@ -224,6 +239,56 @@ def make_quick_allreduce_ring_kernel(
         """
         j = k if k <= world_size else k - world_size
         return (rank - j) % world_size
+
+    # rank is baked into the schedule, and the inbox memory type into the store
+    # policy, so both have to reach the symbol name -- variants that differ only
+    # in a compile-time constant must not collide in the JIT cache.
+    tag = (
+        f"{SCALE_CODEC_TAG}_ws{world_size}_r{rank}_st{super_tile}_g{grid}"
+        f"_{inbox_memory}_{rs_codec}_{ag_codec}"
+    )
+    tag += f"_b{block}" + epilogue.tag
+    spec = {
+        "flags_bytes": 0,  # the handshake rides in each slot's 64 B tail
+        "data_bytes": inbox_bytes,
+        "lds_bytes": lds_bytes,
+        "tile_bytes": tile_bytes,
+        # HBM bytes one tile spans -- what a tile *count* has to come from.
+        # Equal to tile_bytes unless the build is padded.
+        "hbm_tile_bytes": epilogue.hbm_tile_bytes,
+        "tile_fp16": tile_bytes // 2,
+        "rank_tile_bytes": rs.rank_tile_bytes,
+        "wire_tile_bytes": wire_tile_i32[0] * 4,
+        "ag_rank_tile_bytes": ag.rank_tile_bytes,
+        "ag_wire_tile_bytes": wire_tile_i32[-1] * 4,
+        "super_tile": super_tile,
+        "world_size": world_size,
+        "rank": rank,
+        "inbox_memory": inbox_memory,
+        "rs_codec": rs_codec,
+        "ag_codec": ag_codec,
+        "payload_policy": payload_policy,
+        "flag_policy": flag_policy,
+        "release_scope": release_scope,
+        "rank_atoms": rank_atoms,
+        "steps": steps,
+        "grid": grid,
+        "block": block,
+        "rows_per_chunk": epilogue.rows_per_chunk,
+        "device_colors": True,
+        **epilogue.spec(),
+    }
+    if not _trace:
+        # An AOT cache hit loads the entry without the kernel, whose
+        # definition below is most of this call's cost.
+        spec["launch"] = lazy_launcher(
+            _AOT_CACHE,
+            tuple(call.items()),
+            lambda: make_quick_allreduce_ring_kernel(**call, _trace=True)["launch"],
+            symbol=f"quick_allreduce_ring_{tag}",
+            device=device,
+        )
+        return spec
 
     @flyc.kernel(known_block_size=[block, 1, 1])
     def quick_allreduce_ring(
@@ -748,14 +813,6 @@ def make_quick_allreduce_ring_kernel(
             stream=stream,
         )
 
-    # rank is baked into the schedule, and the inbox memory type into the store
-    # policy, so both have to reach the symbol name -- variants that differ only
-    # in a compile-time constant must not collide in the JIT cache.
-    tag = (
-        f"{SCALE_CODEC_TAG}_ws{world_size}_r{rank}_st{super_tile}_g{grid}"
-        f"_{inbox_memory}_{rs_codec}_{ag_codec}"
-    )
-    tag += f"_b{block}" + epilogue.tag
     launcher = (
         launch_quick_allreduce_ring_fused
         if epilogue.takes_operands
@@ -766,34 +823,5 @@ def make_quick_allreduce_ring_kernel(
         quick_allreduce_ring.func.__name__ = f"quick_allreduce_ring_{tag}"
     except AttributeError:
         pass
-    return {
-        "launch": launcher,
-        "flags_bytes": 0,  # the handshake rides in each slot's 64 B tail
-        "data_bytes": inbox_bytes,
-        "lds_bytes": lds_bytes,
-        "tile_bytes": tile_bytes,
-        # HBM bytes one tile spans -- what a tile *count* has to come from.
-        # Equal to tile_bytes unless the build is padded.
-        "hbm_tile_bytes": epilogue.hbm_tile_bytes,
-        "tile_fp16": tile_bytes // 2,
-        "rank_tile_bytes": rs.rank_tile_bytes,
-        "wire_tile_bytes": wire_tile_i32[0] * 4,
-        "ag_rank_tile_bytes": ag.rank_tile_bytes,
-        "ag_wire_tile_bytes": wire_tile_i32[-1] * 4,
-        "super_tile": super_tile,
-        "world_size": world_size,
-        "rank": rank,
-        "inbox_memory": inbox_memory,
-        "rs_codec": rs_codec,
-        "ag_codec": ag_codec,
-        "payload_policy": payload_policy,
-        "flag_policy": flag_policy,
-        "release_scope": release_scope,
-        "rank_atoms": rank_atoms,
-        "steps": steps,
-        "grid": grid,
-        "block": block,
-        "rows_per_chunk": epilogue.rows_per_chunk,
-        "device_colors": True,
-        **epilogue.spec(),
-    }
+    spec["launch"] = launcher
+    return spec

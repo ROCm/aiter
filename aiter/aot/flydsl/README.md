@@ -13,6 +13,9 @@ compiles them up front so the runtime JIT path hits the cache.
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
 | `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below) |
+| `mega_moe_tp.py` | Fused TP MegaMoE (`MegaMoeTP`, gfx950): every launch config of the small-batch engines of each tuned shape, comm mode and comm dtype, by arming `MegaMoeTPEngine.prepare` itself (the big-M kernels link MORI's CCO bitcode and stay on the JIT path) |
+| `comm_fused_moe.py` | gfx950 A8W4 communication-fused MoE Stage2 (megakernel per rank, Window, Direct, their barriers and route preparation): every bucket of each tuned shape and comm mode, by running the runners `create_flydsl_comm_fused_runners` builds, with fake peer memory |
+| `allreduce.py` | FlyDSL all-reduce engines (gfx942, gfx950): exact one-shot, quantized mesh/ring, exact and quantized fused AR+RMSNorm at every width with a fused ladder, and pull AR+Gemma RMSNorm, for every rank of each policy platform, by building the communicators' own engines with a fake process group and fake IPC |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |

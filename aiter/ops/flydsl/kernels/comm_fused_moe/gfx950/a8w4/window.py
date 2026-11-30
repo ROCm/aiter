@@ -9,6 +9,8 @@ from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ....mxfp4_gemm_common import global_typed_ptr
 from ....mxmoe_dispatcher import _spart_output_tile_index
 from .collectives import (
@@ -27,7 +29,7 @@ from .collectives import (
     store_buffer,
     store_fp8_words,
 )
-from .config import BLOCK, WindowConfig
+from .config import BLOCK, WindowConfig, config_from_key, config_key
 from .producer import compile_window_producer
 
 
@@ -811,3 +813,54 @@ def compile_drain(
 
     launch.__name__ = f"launch_{kernel_name}"
     return flyc.jit(launch)
+
+
+# The launchers above, with ``config`` given as its ``config_key``, which the
+# AOT cache can key; the *_lazy functions return their launch handles.
+
+
+@aot_factory("comm_fused_moe_window_compute")
+@functools.cache
+def _compute_launcher(config: tuple, window: int):
+    return compile_compute(config_from_key(WindowConfig, config), window)
+
+
+@aot_factory("comm_fused_moe_window_cycle")
+@functools.cache
+def _cycle_launcher(config: tuple, window: int):
+    return compile_cycle(config_from_key(WindowConfig, config), window)
+
+
+@aot_factory("comm_fused_moe_window_drain")
+@functools.cache
+def _drain_launcher(
+    config: tuple,
+    local_window: int | None,
+    reduce_window: int | None,
+    gather_window: int | None,
+):
+    return compile_drain(
+        config_from_key(WindowConfig, config),
+        local_window,
+        reduce_window,
+        gather_window,
+    )
+
+
+def compute_lazy(config: WindowConfig, window: int):
+    return _compute_launcher.lazy(config_key(config), window)
+
+
+def cycle_lazy(config: WindowConfig, window: int):
+    return _cycle_launcher.lazy(config_key(config), window)
+
+
+def drain_lazy(
+    config: WindowConfig,
+    local_window: int | None,
+    reduce_window: int | None,
+    gather_window: int | None,
+):
+    return _drain_launcher.lazy(
+        config_key(config), local_window, reduce_window, gather_window
+    )

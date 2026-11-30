@@ -30,6 +30,8 @@ for Triton's ``tl.sum`` wave reduction order, which bit-exactness with the unfus
 legacy ``buffer_ops`` of the sibling mesh and ring kernels (peer rows are addressed by raw IPC pointers).
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -38,6 +40,9 @@ from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import lazy_launcher
 
 from .. import buffer_ops
 
@@ -403,6 +408,23 @@ def _row_loader(off):
 @fx.struct
 class _Shared:
     part: fx.Array[fx.Float32, 16]
+
+
+# Every pointer, the rank and the sizes are launch arguments; the factory and
+# its arguments tell the three kernels and their variants apart.
+_AOT_CACHE = FlyDSLAotCache("quick_allreduce_pull")
+
+
+def lazy_kernel(device, make, *args):
+    """``make(*args)``'s launcher for CUDA device ``device``, launched through
+    the AOT cache; a cache hit does not call ``make``."""
+    return lazy_launcher(
+        _AOT_CACHE,
+        (make.__name__, *args),
+        functools.partial(make, *args),
+        symbol="_".join(map(str, (make.__name__, *args))),
+        device=device,
+    )
 
 
 def _make_launch(kernel, name, grid):

@@ -647,7 +647,7 @@ def _register(comm, rank: int, tensors):
 
 def _barrier(tensor, flat_base, ready_offset, tp_size, stream) -> None:
     _run_compiled(
-        compile_epoch_barrier(tp_size),
+        compile_epoch_barrier.lazy(tp_size),
         ptr_arg(tensor),
         fx.Int64(flat_base),
         fx.Int64(ready_offset),
@@ -666,7 +666,7 @@ def _barrier_pair(
     stream,
 ) -> None:
     _run_compiled(
-        compile_epoch_barrier_pair(tp_size),
+        compile_epoch_barrier_pair.lazy(tp_size),
         ptr_arg(first_tensor),
         fx.Int64(first_flat_base),
         fx.Int64(first_ready_offset),
@@ -730,7 +730,7 @@ def _clear_missing_routes(runner, stage2_args, routes, payload_bytes: int) -> No
     validity.zero_()
     stream = torch.cuda.current_stream(runner.device)
     _run_compiled(
-        producer.compile_mark_written_routes(config.m, config.shape.topk),
+        producer.compile_mark_written_routes.lazy(config.m, config.shape.topk),
         ptr_arg(validity),
         ptr_arg(stage2_args[3]),
         ptr_arg(stage2_args[5]),
@@ -738,7 +738,7 @@ def _clear_missing_routes(runner, stage2_args, routes, payload_bytes: int) -> No
     )
     for route in routes:
         _run_compiled(
-            producer.compile_clear_missing_routes(
+            producer.compile_clear_missing_routes.lazy(
                 rows, route.nbytes // rows, payload_bytes
             ),
             ptr_arg(route),
@@ -942,7 +942,7 @@ class _MegakernelRunner(_RuntimeLayoutRunner):
             shared_partial = self.output
         wait_for_shared()
         _run_compiled(
-            megakernel.compile_megakernel(self.config, self.rank),
+            megakernel.megakernel_lazy(self.config, self.rank),
             ptr_arg(self.workspace),
             ptr_arg(shared_partial),
             fx.Int64(self.shared_partial_flat_base),
@@ -1143,7 +1143,7 @@ class _WindowRunner(_RuntimeLayoutRunner):
             rank_offset=rank_offset,
         )
         _run_compiled(
-            window.compile_drain(
+            window.drain_lazy(
                 self.config,
                 local,
                 reduce_scatter,
@@ -1196,7 +1196,7 @@ class _WindowRunner(_RuntimeLayoutRunner):
         ):
             _clear_missing_routes(self, stage2_args, self.routes, config.window)
         _run_compiled(
-            k.compile_compute(config, 0),
+            k.compute_lazy(config, 0),
             ptr_arg(self.routes[0]),
             *common,
             stream,
@@ -1230,7 +1230,7 @@ class _WindowRunner(_RuntimeLayoutRunner):
                 rank_offset=rank_offset,
             )
             _run_compiled(
-                k.compile_cycle(
+                k.cycle_lazy(
                     config,
                     local + 1,
                 ),
@@ -1363,7 +1363,7 @@ class _DirectRunner(_RuntimeLayoutRunner):
         self.comm = None
         self.windows = ()
         self.workspace_base = 0
-        self.reduce_scatter_add = direct.compile_reduce_scatter_add(config)
+        self.reduce_scatter_add = direct.reduce_scatter_add_lazy(config)
         if not defer_registration:
             self.register_communicator(tp_group)
 

@@ -19,8 +19,9 @@ from .allreduce_policy import (
     default_inbox_memory,
     resolve_link,
 )
+from .aot_launch import aot_bound, aot_loaded, built_launcher
 from .ipc_heap import IpcHeap
-from .kernels.tensor_shim import _preload_compiled
+from .kernels.tensor_shim import _aot_prebuilding, _preload_compiled
 
 logger = logging.getLogger("aiter")
 
@@ -408,7 +409,11 @@ def probe_xgmi_peer_links() -> bool | None:
 
 
 def kernel_symbol(launch) -> str:
-    """The JIT symbol a kernel factory stamped on its launch wrapper."""
+    """The JIT symbol a kernel factory stamped on its launch wrapper (or on
+    its ``lazy_launcher`` handle)."""
+    symbol = getattr(launch, "symbol", None)
+    if symbol:
+        return symbol
     name = getattr(getattr(launch, "func", None), "__name__", None)
     if not name:
         return "?"
@@ -434,7 +439,11 @@ def preload_launcher(launch, *args) -> None:
     engine's device current.
     """
     _preload_compiled(launch, *args)
-    artifacts = _launch_artifacts(launch)
+    if aot_loaded(launch) or (_aot_prebuilding() and aot_bound(launch)):
+        # An AOT prebuild built the entry, or this process loaded it: there is
+        # no JIT artifact.
+        return
+    artifacts = _launch_artifacts(built_launcher(launch))
     if not artifacts:
         raise RuntimeError(f"FlyDSL compiled no artifact for {kernel_symbol(launch)}")
     for artifact in artifacts:
@@ -445,6 +454,11 @@ def preload_launcher(launch, *args) -> None:
 def launcher_loaded(launch) -> bool:
     """Whether every compiled artifact of *launch* is loaded, so that its
     next launch does no JIT and no module load. False if none is compiled."""
+    if aot_loaded(launch):
+        return True
+    launch = built_launcher(launch)
+    if launch is None:
+        return False
     artifacts = _launch_artifacts(launch)
     return bool(artifacts) and all(a._engine is not None for a in artifacts)
 

@@ -69,6 +69,8 @@ from .comm_collectives_host_shared import (
     _cuda_index,
     _StEngine,
     _validate_ipc_process_group,
+    aot_loaded,
+    built_launcher,
     check_build_outside_capture,
     check_fused_aliasing,
     check_launch_outside_capture,
@@ -180,6 +182,7 @@ def _build_mesh(
     h_pad=None,
     mxfp4=False,
     low_latency=False,
+    device=None,
 ):
     if rs_codec != ag_codec:
         raise ValueError(
@@ -199,6 +202,7 @@ def _build_mesh(
         h_pad=h_pad,
         mxfp4=mxfp4,
         low_latency=low_latency,
+        device=device,
     )
 
 
@@ -454,6 +458,7 @@ class FlyQuickAllReduce:
                         rs_codec=rs_codec,
                         ag_codec=ag_codec,
                         block=b,
+                        device=self._device_index,
                     )
                     if spec["lds_bytes"] > lds_capacity:
                         raise ValueError(
@@ -1254,6 +1259,7 @@ class FlyQuickAllReduceRMSNorm:
                 h_pad=h_pad,
                 mxfp4=bool(mxfp4),
                 **({"low_latency": True} if low_latency else {}),
+                device=self._device_index,
             )
             if spec["lds_bytes"] * (2 if low_latency else 1) > self._lds_capacity:
                 raise ValueError(
@@ -1423,7 +1429,13 @@ class FlyQuickAllReduceRMSNorm:
         check_launch_outside_capture(eng.launch, owner="FlyQuickAllReduceRMSNorm")
         self._has_launched = True
         with torch.cuda.device(self._device_index):
-            if getattr(eng.launch, "_cf", None) is not None:
+            # A JIT launch through the AOT cache keeps its function per key.
+            exe = built_launcher(eng.launch)
+            if (
+                aot_loaded(eng.launch)
+                or getattr(exe, "_cf", None) is not None
+                or getattr(exe, "_cf_by_specialization", None)
+            ):
                 _run_compiled(eng.launch, *args)
                 return
             with self._compile_hints(spec):

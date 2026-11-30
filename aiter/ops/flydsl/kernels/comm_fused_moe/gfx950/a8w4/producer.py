@@ -8,6 +8,8 @@ import flydsl.expr as fx
 from flydsl.expr import gpu, ptrtoint
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ....mxfp4_gemm_common import global_typed_ptr
 from ....mxmoe_dispatcher import compile_gemm2_a4w4_port
 from .config import MegakernelConfig, WindowConfig
@@ -15,6 +17,7 @@ from .config import MegakernelConfig, WindowConfig
 _ROUTE_STORE_CACHE_MODIFIER = 0x10  # sc1
 
 
+@aot_factory("comm_fused_moe_mark_written_routes")
 @functools.cache
 def compile_mark_written_routes(tokens: int, topk: int):
     """Mark only real (token, slot) entries in the producer's sorted work."""
@@ -48,6 +51,7 @@ def compile_mark_written_routes(tokens: int, topk: int):
     return launch
 
 
+@aot_factory("comm_fused_moe_clear_missing_routes")
 @functools.cache
 def compile_clear_missing_routes(rows: int, row_bytes: int, payload_bytes: int):
     """Clear missing payloads without reading them; FP8 scales become 1."""

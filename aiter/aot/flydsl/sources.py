@@ -71,6 +71,17 @@ ENV_NOT_CODE = frozenset(
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
         "FLYDSL_RUNTIME_RUN_ONLY",
+        # The FlyDSL all-reduce policy (allreduce_policy.py, a source of the
+        # comm caches): opt-in, link and fused-ladder switches steer only the
+        # host's choice of engines, whose geometry is each entry's key. Its
+        # window overrides (AITER_FLY_AR_[FUSED_]<ALG>_{MIN,MAX}_BYTES) are
+        # read by a computed name and are host policy too.
+        "AITER_FLY_AR",
+        "AITER_FLY_AR_LINK",
+        "AITER_FLY_AR_PULL",
+        "AITER_FLY_AR_FUSED_LADDERS",
+        "AITER_FLY_AR_FUSED_HIDDENS",
+        "AITER_FLY_AR_FUSED_SPLIT",
     }
 )
 
@@ -115,12 +126,93 @@ _GFX1250_A4W4_GEMM = (
 )
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
+# The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
+_GFX1250_MOE_ROUTE_QUANT = (
+    "kernels/act.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/moe_route_maps.py",
+    "kernels/quant_utils.py",
+    "kernels/tdm_ops_gfx1250.py",
+    "../../utility/mx_types.py",
+)
+_QKV_FRONT = (
+    "kernels/qkv_chain_cooperative.py",
+    "kernels/qkv_front_common.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
 )
 
+# The FlyDSL all-reduce kernels of kernels/comm. They import geometry
+# constants (BLOCK_ALIGN, MAX_BLOCK, the supported tables) from the policy.
+_QUICK_ALLREDUCE = (
+    "kernels/comm/quick_allreduce_codec.py",
+    "kernels/comm/quick_allreduce_epilogue.py",
+    "kernels/comm/quick_allreduce_fusions.py",
+    "kernels/comm/quick_allreduce_rmsnorm.py",
+    "kernels/comm/transport.py",
+    "kernels/quant_utils.py",
+    # quant_utils' default E8M0 rounding mode.
+    "../../utility/mx_types.py",
+    "allreduce_policy.py",
+)
+
 # Cache name -> {"sources": (...), "env": (...)}; either may be left out.
+_COMM_FUSED_MOE_COLLECTIVES = (
+    "kernels/act.py",
+    "kernels/communication_ops_utils.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+    "kernels/mxfp4_gemm_common.py",
+)
+_COMM_FUSED_MOE_DIRECT = (
+    *_COMM_FUSED_MOE_COLLECTIVES,
+    "kernels/comm_fused_moe/gfx950/a8w4/collectives.py",
+    "kernels/comm_fused_moe/gfx950/a8w4/config.py",
+)
+_COMM_FUSED_MOE_PRODUCER = (
+    "kernels/act.py",
+    "kernels/comm_fused_moe/gfx950/a8w4/config.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/mxmoe_dispatcher.py",
+    "kernels/mxmoe_gemm_v2.py",
+)
+_COMM_FUSED_MOE_GEMM = (
+    *_COMM_FUSED_MOE_DIRECT,
+    "kernels/comm_fused_moe/gfx950/a8w4/producer.py",
+    "kernels/mxmoe_dispatcher.py",
+    "kernels/mxmoe_gemm_v2.py",
+)
+_MXMOE_GEMM2_ENV = (
+    "MXFP4_G2_ASCALE_PF",
+    "MXFP4_G2_BF16_LDS",
+    "MXFP4_G2_BHOIST",
+    "MXFP4_G2_PREFETCH_IDS",
+    "MXFP4_G2_SPART",
+)
+# mega_moe_tp_kernel.py's closure
+_MEGA_MOE_TP = (
+    "kernels/act.py",
+    "kernels/communication_ops_utils.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/mega_moe_tp/common.py",
+    "kernels/mega_moe_tp/communication.py",
+    "kernels/mega_moe_tp/gemm.py",
+    "kernels/mega_moe_tp/mega_moe_tp_config.py",
+    "kernels/mega_moe_tp/schedule.py",
+    "kernels/mega_moe_tp/smallm.py",
+)
+_MEGA_MOE_TP_ENV = (
+    "AITER_BIGM_TRACE_PTR",
+    "AITER_BIGM_YQ",
+    "AITER_MEGAMOE_TP_TRACE_PTR",
+)
+
 AOT_CACHES = {
     # GEMM
     "preshuffle_gemm_a8": {
@@ -174,6 +266,23 @@ AOT_CACHES = {
             "../../utility/mx_types.py",
             "kernels/quant_utils.py",
         ),
+    },
+    "gemm_a8w8_mxfp8_4wave": {
+        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+    },
+    "gemm_a16w16_ring_gfx950": {},
+    "gemm_a16w16_cat_x_ring_gfx950": {
+        "sources": ("kernels/gemm_a16w16_ring_gfx950.py",),
+    },
+    # QKV front
+    "qkv_chain_cooperative": {
+        "sources": ("kernels/qkv_front_common.py",),
+    },
+    "qkv_reduce_insert": {
+        "sources": _QKV_FRONT,
+    },
+    "mxfp8_gemm_decode_splitk": {
+        "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
         "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
@@ -307,16 +416,40 @@ AOT_CACHES = {
     },
     "moe_gather_reduce": {},
     "moe_fused_quant_preshuffle_route_ksplit": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_token_multidest_quant": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_token_multidest_compact_quant": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_apre_quant": {
         "sources": (
-            "kernels/act.py",
-            "kernels/gemm_common_gfx1250.py",
-            "kernels/moe_route_maps.py",
-            "kernels/quant_utils.py",
-            "kernels/tdm_ops_gfx1250.py",
-            "../../utility/mx_types.py",
+            *_GFX1250_MOE_ROUTE_QUANT,
+            "kernels/moe_fused_route_quant_scatter.py",
         ),
         "env": _GFX1250_GEMM_ENV,
     },
+    "moe_apre_scatter": {
+        "sources": (
+            *_GFX1250_MOE_ROUTE_QUANT,
+            "kernels/moe_fused_route_quant_scatter.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_topids_to_rows": {},
+    "moe_topids_to_rows_lds": {},
+    "moe_contiguous_psum_remap": {
+        "sources": ("kernels/moe_route_maps.py",),
+    },
+    "moe_route_psum_fused": {
+        "sources": ("kernels/moe_route_maps.py",),
+    },
+    "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
@@ -339,6 +472,47 @@ AOT_CACHES = {
     "conv3d_transpose_ncdhw_ndhwc": {
         "sources": ("kernels/conv/conv3d_gfx950_utils.py",),
     },
+    "conv3d_implicit_gfx1250": {
+        "sources": (
+            "kernels/conv/conv3d_gfx1250_utils.py",
+            "kernels/conv/conv3d_gfx950_utils.py",
+        ),
+    },
+    # gfx950 TP MegaMoE
+    "mega_moe_tp": {
+        "sources": _MEGA_MOE_TP,
+        # The big-M kernel shares the file: its debug trace address and Y-quant
+        # switch.
+        "env": _MEGA_MOE_TP_ENV,
+    },
+    # gfx950 A8W4 comm-fused MoE
+    "comm_fused_moe_epoch_barrier": {"sources": _COMM_FUSED_MOE_COLLECTIVES},
+    "comm_fused_moe_epoch_barrier_pair": {"sources": _COMM_FUSED_MOE_COLLECTIVES},
+    "comm_fused_moe_mark_written_routes": {
+        "sources": _COMM_FUSED_MOE_PRODUCER,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_clear_missing_routes": {
+        "sources": _COMM_FUSED_MOE_PRODUCER,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_megakernel": {
+        "sources": _COMM_FUSED_MOE_GEMM,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_window_compute": {
+        "sources": _COMM_FUSED_MOE_GEMM,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_window_cycle": {
+        "sources": _COMM_FUSED_MOE_GEMM,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_window_drain": {
+        "sources": _COMM_FUSED_MOE_GEMM,
+        "env": _MXMOE_GEMM2_ENV,
+    },
+    "comm_fused_moe_reduce_scatter_add": {"sources": _COMM_FUSED_MOE_DIRECT},
     # gfx950 intranode MegaMoE
     "mega_moe_prepare": {
         "sources": (
@@ -440,4 +614,15 @@ AOT_CACHES = {
             "kernels/flydsl_dispatch_combine_intranode_kernel.py",
         ),
     },
+    "one_shot_allreduce": {
+        "sources": (
+            "kernels/comm/one_shot_allreduce_rmsnorm.py",
+            "kernels/comm/quick_allreduce_fusions.py",
+            "kernels/comm/transport.py",
+            "allreduce_policy.py",
+        ),
+    },
+    "quick_allreduce_ring": {"sources": _QUICK_ALLREDUCE},
+    "quick_allreduce_mesh": {"sources": _QUICK_ALLREDUCE},
+    "quick_allreduce_pull": {},
 }
