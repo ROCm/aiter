@@ -1358,7 +1358,9 @@ def _fused_moe_impl(
             f"quant_type_a={QuantType(quant_type_a)!s} != quant_type={quant_type!s}: "
             "mixed activation/weight quant granularity is not supported"
         )
-    if block_size_M == -1:
+    # 0 means unset too, as in `fused_moe`: some callers (`CommFusedMoeRuntime.run`)
+    # come here directly.
+    if not block_size_M or block_size_M == -1:
         block_size_M = None
     """user API"""
     M, topk = topk_ids.shape
