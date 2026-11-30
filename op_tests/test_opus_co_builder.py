@@ -58,6 +58,19 @@ class NamedRegisterEvidenceTests(unittest.TestCase):
             source.index("#define __gfx1250__ 1"), source.index('#include "gfx1250/')
         )
 
+    def test_parallel_build_order_takes_rejected_records(self):
+        # a rejected gfx950 pin variant has no symbol (build_one_gfx950)
+        built = [
+            {"kid": 2, "status": "rejected", "reason": "pin"},
+            {"kid": 1, "status": "ready", "symbol": "b"},
+            {"kid": 1, "status": "ready", "symbol": "a"},
+        ]
+        built.sort(key=builder._record_order)
+        self.assertEqual(
+            [(b["kid"], b.get("symbol")) for b in built],
+            [(1, "a"), (1, "b"), (2, None)],
+        )
+
     def test_counts_calls_not_declarations(self):
         self.assertEqual(
             builder._named_register_stats(self.IR),

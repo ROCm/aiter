@@ -115,10 +115,17 @@ void opus_gemm_a16w16_grouped_launch(
   for (const auto* t : {&XQ, &WQ, &Y})
     AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
                 ": XQ / WQ / Y must be 16-byte aligned");
-  // The kernel keeps per-group B offsets and the batch strides of A / C in 32-bit ints.
-  AITER_CHECK((b_t ? K : N) * ldb <= INT_MAX && a_batch <= INT_MAX && c_batch <= INT_MAX &&
-                  M <= INT_MAX && ldc * 256 <= INT_MAX,
-              entry, ": a group of XQ / WQ / Y exceeds the kernel's 32-bit offsets");
+  // masked: the groups of Y must not overlap (e.g. an expanded Y), every group writes its own rows.
+  AITER_CHECK(!masked || G == 1 || c_batch >= M * ldc, entry,
+              ": the groups of a masked Y overlap (Y.stride(0) < max_m * Y.stride(1))");
+  // The kernel addresses a tile of A / C (<= 256 rows) and a group of B with 32-bit byte offsets (bf16: 2
+  // bytes), and keeps the shape and the batch strides of A / C in 32-bit ints. A C tile under 2^31 bytes
+  // also keeps the kernel's out-of-range store offset (2^31 bytes) outside the tile.
+  constexpr int64_t ELEM = 2;
+  AITER_CHECK(M <= INT_MAX && N <= INT_MAX && K <= INT_MAX && a_batch <= INT_MAX && c_batch <= INT_MAX &&
+                  lda <= INT_MAX / (256 * ELEM) && ldc <= INT_MAX / (256 * ELEM) &&
+                  ldb <= INT_MAX / ((b_t ? K : N) * ELEM),
+              entry, ": a tile of XQ / Y or a group of WQ exceeds the kernel's 32-bit byte offsets");
 
   opus_gemm_a16w16_grouped_kargs_gfx950 kargs{};
   kargs.ptr_a = XQ.data_ptr();

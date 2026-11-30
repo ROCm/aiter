@@ -1024,6 +1024,11 @@ def build_one_grouped(job, args, llvm_bin, workdir):
     }
 
 
+def _record_order(record):
+    """build_info.json order of a parallel build; a rejected record has no symbol."""
+    return record["kid"], record.get("symbol", "")
+
+
 def _default_co_output_dir(arch, offload_arch, family=None):
     if arch == "gfx950":
         if family in GROUPED_FAMILIES:
@@ -1183,7 +1188,7 @@ def main():
                 built = list(
                     pool.map(lambda k: build(k, args, llvm_bin, workdir), instances)
                 )
-            built.sort(key=lambda b: (b["kid"], b["symbol"]))
+            built.sort(key=_record_order)
     finally:
         if args.keep_temps:
             print(f"[build_co] stub TUs kept in {workdir}")

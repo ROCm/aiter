@@ -350,11 +350,15 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan
         }
         if (g < k.groups) {
             const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
-            const int rem = rows - f * k.seg_len;
-            const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
-            for (int s = 0; s < f && full_g + s < k.full_items; ++s)
+            // A layout past row R has more full segments than the table: the group keeps `kept` of them and
+            // the rest joins its remainder (cut at row R by entry), so its segments stay numbered 0 .. nseg - 1.
+            const int room = k.full_items - full_g;
+            const int kept = f < room ? f : room > 0 ? room : 0;
+            const int rem = rows - kept * k.seg_len;
+            const int nseg = kept + (rem > 0 || rows == 0 ? 1 : 0);
+            for (int s = 0; s < kept; ++s)
                 entry(full_g + s, g, off_g + s * k.seg_len, k.seg_len, s, nseg);
-            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + f * k.seg_len, rem, f, nseg);
+            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + kept * k.seg_len, rem, kept, nseg);
         }
         if (tid == NT - 1) {
             s_rows[0] = sum_rows;
@@ -937,18 +941,19 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
         else return nullptr;
     }();
     if constexpr (RMW) {
-        if (c_tile.seg > 0) {
-            if (thread_id_x() == 0) {
-                while (__hip_atomic_load(turn, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != c_tile.seg)
-                    __builtin_amdgcn_s_sleep(2);
-            }
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        if (c_tile.seg > 0 && thread_id_x() == 0) {
+            while (__hip_atomic_load(turn, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != c_tile.seg)
+                __builtin_amdgcn_s_sleep(2);
         }
     }
     // all waves are done with their last operand reads
     s_waitcnt_vmcnt(0_I);
     s_waitcnt_lgkmcnt(0_I);
     sync_threads();
+    // RMW: every wave acquires C after the barrier, i.e. after thread 0 saw its turn
+    if constexpr (RMW) {
+        if (c_tile.seg > 0) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
     __builtin_amdgcn_sched_barrier(0);
     store_quadrant(v_c[0][0], number<0>{}, number<0>{});
     store_quadrant(v_c[1][0], number<1>{}, number<0>{});

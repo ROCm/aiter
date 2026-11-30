@@ -85,13 +85,32 @@ def _kid_for(n: int) -> int:
     return kid
 
 
+def _traced(t: torch.Tensor) -> bool:
+    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
+    return (
+        torch.compiler.is_compiling()
+        or t.is_meta
+        or getattr(t, "fake_mode", None) is not None
+    )
+
+
+def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
+    """op(*args) with the device of t current (the launcher uses its current stream)."""
+    if _traced(t):
+        op(*args)
+        return
+    with torch.cuda.device(t.device):
+        op(*args)
+
+
 def _launch(a, b, d, group, kid, masked):
     # contiguous: the plan kernel's rows / first row per group (int32 [2 G])
     workspace = torch.empty(
         0 if masked else 2 * b.shape[0], dtype=torch.int32, device=a.device
     )
-    with torch.cuda.device(a.device):
-        _opus_gemm_a16w16_grouped_launch_raw(a, b, d, group, workspace, kid, masked)
+    _run_on_device_of(
+        a, _opus_gemm_a16w16_grouped_launch_raw, a, b, d, group, workspace, kid, masked
+    )
 
 
 def m_grouped_bf16_gemm_nt_contiguous(
@@ -259,7 +278,8 @@ def k_grouped_bf16_gemm_tn_contiguous(
     f32 = d.dtype == torch.float32
     if kid is None:
         kid = _k_kid_for(d.shape[1], d.shape[2])
-    _, cu_num = _device_arch_and_cu(a.device)
+    # a meta tensor has no device to query (and launches nothing): any plan does
+    cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
     ld = max(a.stride(0), b.stride(0)) if a.dim() == b.dim() == 2 else 1
     plan_seg, ws_numel = _k_grouped_plan(
@@ -273,7 +293,15 @@ def k_grouped_bf16_gemm_tn_contiguous(
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
-    with torch.cuda.device(a.device):
-        _opus_gemm_a16w16_k_grouped_launch_raw(
-            a, b, d, grouped_layout, c, workspace, kid, seg_len
-        )
+    _run_on_device_of(
+        a,
+        _opus_gemm_a16w16_k_grouped_launch_raw,
+        a,
+        b,
+        d,
+        grouped_layout,
+        c,
+        workspace,
+        kid,
+        seg_len,
+    )

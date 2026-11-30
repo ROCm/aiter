@@ -22,12 +22,14 @@ Token distributions (-t / --dist), mean M_e = ΣM / G:
     one_group  every token in one group
     tiny       M_e uniform in [1, 63]
 Edge cases (-p edge): shapes off the tile grid (N not a multiple of 8 / of a tile), more than 64 and
-more than 1024 groups, K-grouped bf16 / fp32 / fp32 += with and without a split, and the K-grouped
-layout check. Repeated launches (-p repeat): the same call --launches times, back to back in bursts
+more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c + with and without a split, the
+K-grouped layout check, an unchecked layout past the rows, the launcher's rejections, and FakeTensor /
+meta tracing. Repeated launches (-p repeat): the same call --launches times, back to back in bursts
 (nothing waits between the launches of a burst), every output bit-equal to the first, checked one
 (the plan kernels: a stale read gives a group the wrong rows).
 Baselines: triton gmm / ptgmm / nptgmm (compact layout, no padding), SonicMoE grouped_gemm (#6483,
-its default triton backend; wgrad: fp32 written, no accumulation), hipBLASLt grouped mm, and
+its default triton backend; wgrad: fp32 written, no accumulation), hipBLASLt hipb_grouped_mm /
+hipb_multistream_mm (wgrad: bf16 written; whichever runs bf16 on the installed hipBLASLt), and
 hipblaslt_dense: the dense hipBLASLt GEMM (torch.mm) of the same FLOPs (M = ΣM; wgrad K = ΣM), the
 upper reference.
 "TFLOPS" counts the real rows, "pad TFLOPS" (opus) the padded ones.
@@ -45,7 +47,7 @@ import triton
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.gradlib import hipb_grouped_mm
+from aiter.ops.gradlib import hipb_grouped_mm, hipb_multistream_mm
 from aiter.ops.opus import (
     get_mk_alignment_for_contiguous_layout,
     k_grouped_bf16_gemm_tn_contiguous,
@@ -128,20 +130,26 @@ def to_padded(x, rows, starts, total):
 
 
 @functools.cache
-def hipb_available():
-    """hipBLASLt grouped mm builds only against a hipBLASLt with GroupedGemm::setMaxWorkspaceBytes."""
-    try:
-        a = torch.zeros(1, 64, dtype=dtypes.bf16)
-        hipb_grouped_mm(a, torch.zeros(1, 64, 64, dtype=dtypes.bf16), offsets([1]), a)
-        return True
-    except (
-        RuntimeError,
-        ImportError,
-    ) as e:  # build failed (here or in a concurrent process)
-        aiter.logger.warning(
-            "hipb_grouped_mm unavailable, skipping it: %s", str(e)[:200]
-        )
-        return False
+def hipb_backends():
+    """The hipBLASLt grouped GEMMs that run bf16 here, name -> fn(a, b, cu_seqlens, out,
+    a_is_transposed): hipb_grouped_mm (one grouped launch; needs a hipBLASLt with
+    GroupedGemm::setMaxWorkspaceBytes and a bf16 grouped algorithm) and hipb_multistream_mm (one
+    dense GEMM per group over several streams)."""
+    found = {}
+    for name, fn in (
+        ("hipb_grouped_mm", hipb_grouped_mm),
+        ("hipb_multistream_mm", hipb_multistream_mm),
+    ):
+        try:
+            a = torch.zeros(1, 64, dtype=dtypes.bf16)
+            fn(a, torch.zeros(1, 64, 64, dtype=dtypes.bf16), offsets([1]), a)
+            found[name] = fn
+        except (
+            RuntimeError,
+            ImportError,
+        ) as e:  # build failed (here or in a concurrent process), or no bf16 algorithm
+            aiter.logger.warning("%s unavailable, skipping it: %s", name, str(e)[:200])
+    return found
 
 
 @functools.cache
@@ -271,12 +279,22 @@ def test_m_grouped(config, gemm, pass_, dist):
             ),
             lambda g: d_compact[compact_rows[g] : compact_rows[g + 1]],
         )
-    if hipb_available():
-        # hipBLASLt takes b [G, N, K]: dgrad needs a transposed copy of W (made outside the timing)
+    hipb_calls = {}
+    if "hipb_grouped_mm" in hipb_backends():
+        # takes b [G, N, K]: dgrad needs a transposed copy of W (made outside the timing)
         b_hipb = b if layout == "nt" else b.transpose(1, 2).contiguous()
-        candidates["hipb_grouped_mm"] = (
+        hipb_calls["hipb_grouped_mm"] = lambda: hipb_grouped_mm(
+            a_compact, b_hipb, cu_seqlens, d_compact
+        )
+    if "hipb_multistream_mm" in hipb_backends():
+        # takes b [G, K, N], or [G, N, K] with b_is_transposed: no copy either way
+        hipb_calls["hipb_multistream_mm"] = lambda: hipb_multistream_mm(
+            a_compact, b, cu_seqlens, d_compact, False, None, layout == "nt"
+        )
+    for name, call in hipb_calls.items():
+        candidates[name] = (
             d_compact,
-            lambda: hipb_grouped_mm(a_compact, b_hipb, cu_seqlens, d_compact),
+            call,
             lambda g: d_compact[compact_rows[g] : compact_rows[g + 1]],
         )
 
@@ -422,11 +440,11 @@ def test_k_grouped(config, gemm, dist):
             main_grad,
             lambda: refs(f32=True),
         )
-    if hipb_available():
-        cu_seqlens = offsets(rows)
-        candidates["hipb_grouped_mm"] = (  # bf16 dW written
+    cu_seqlens = offsets(rows)
+    for name, hipb in hipb_backends().items():  # bf16 dW written
+        candidates[name] = (
             lambda: dw.fill_(float("nan")),
-            lambda: hipb_grouped_mm(dy_compact, x_compact, cu_seqlens, dw, True),
+            lambda hipb=hipb: hipb(dy_compact, x_compact, cu_seqlens, dw, True),
             dw,
             refs,
         )
@@ -622,7 +640,12 @@ def test_masked(num_groups, max_m, expected_m, n, k):
 
 def k_tolerance(mode, m):
     """Tolerance of one K-grouped group of m rows (see test_k_grouped)."""
-    return {"bf16": 1e-2, "f32": 1e-4 + 2e-8 * m, "f32_acc": 1e-4 + 4e-8 * m}[mode]
+    return {
+        "bf16": 1e-2,
+        "f32": 1e-4 + 2e-8 * m,
+        "f32_src": 1e-4 + 2e-8 * m,
+        "f32_acc": 1e-4 + 4e-8 * m,
+    }[mode]
 
 
 def m_grouped_case(layout, G, N, K, rows):
@@ -656,7 +679,8 @@ def m_grouped_case(layout, G, N, K, rows):
 
 def k_grouped_case(G, N, K, rows, mode, seg_len, check_layout=False):
     """Inputs of one K-grouped call: (setup, launch(out = output), output, refs). mode: bf16 / f32 /
-    f32_acc (main_grad += over two launches from a non-constant main_grad)."""
+    f32_acc (main_grad += over two launches from a non-constant main_grad) / f32_src (output = a
+    separate c + the product)."""
     starts, m_pad, _ = padded_layout(rows)
     m_sum = sum(rows)
     scale = max(m_sum / G, 1) ** -0.25
@@ -666,6 +690,7 @@ def k_grouped_case(G, N, K, rows, mode, seg_len, check_layout=False):
     x = to_padded(x_compact, rows, starts, m_pad)
     ks = torch.tensor(rows, dtype=dtypes.i32)
     out = torch.empty(G, N, K, dtype=dtypes.bf16 if mode == "bf16" else dtypes.fp32)
+    src = torch.empty_like(out) if mode == "f32_src" else None
     pattern = torch.arange(N * K, dtype=dtypes.fp32).view(N, K)
     compact_rows = list(itertools.accumulate([0, *rows]))
 
@@ -676,14 +701,19 @@ def k_grouped_case(G, N, K, rows, mode, seg_len, check_layout=False):
         if mode == "f32_acc":
             for g in range(G):
                 out[g] = init(g)
-        else:
-            out.fill_(float("nan"))
+            return
+        out.fill_(float("nan"))
+        if mode == "f32_src":
+            for g in range(G):
+                src[g] = init(g)
 
     def refs():
         for g, (c0, c1) in enumerate(itertools.pairwise(compact_rows)):
             ref = run_torch(dy_compact[c0:c1], x_compact[c0:c1], "tn", torch.float64)
             if mode == "f32_acc":
                 ref = init(g) + 2 * ref
+            elif mode == "f32_src":
+                ref = init(g) + ref
             yield g, ref, k_tolerance(mode, rows[g])
 
     def launch(out=out):
@@ -692,7 +722,7 @@ def k_grouped_case(G, N, K, rows, mode, seg_len, check_layout=False):
             x,
             out,
             ks,
-            c=out if mode == "f32_acc" else None,
+            c=out if mode == "f32_acc" else src,
             seg_len=seg_len,
             check_layout=check_layout,
         )
@@ -715,8 +745,9 @@ def test_m_grouped_edge(layout, G, N, K, dist, mean):
 
 @benchmark()
 def test_k_grouped_edge(G, N, K, dist, mean, mode, seg_len):
-    """K-grouped off the tile grid, bf16 / fp32 / fp32 += output; seg_len: None the default plan,
-    0 no split, > 0 groups longer than it split into segments that add in order."""
+    """K-grouped off the tile grid, bf16 / fp32 / fp32 += / fp32 = c + output; seg_len: None the
+    default plan, 0 no split, > 0 groups longer than it split into segments that add in order.
+    """
     rows = group_rows(G, G * mean, dist)
     setup, launch, out, refs = k_grouped_case(G, N, K, rows, mode, seg_len)
     setup()
@@ -821,6 +852,96 @@ def test_k_grouped_layout_check():
     aiter.logger.info("k_grouped layout check: passed")
 
 
+def test_k_grouped_bad_layout():
+    """A layout past the rows of a / b, unchecked (check_layout=False), with a split: it has more
+    full segments than R / seg_len. The launch must finish (a group whose segment was dropped must
+    not wait for it) and cut the groups at row R."""
+    N, K, seg = 128, 192, 128
+    # (rows per group, R, rows each group really gets)
+    for rows, total, got in (
+        ([256, 200], 256, [256, 0]),  # group 1 starts at row 256 = R
+        ([256, 128], 300, [256, 44]),  # group 1: its only full segment has 44 rows left
+        # group 1: one of its two full segments, then 44 rows
+        ([128, 300], 300, [128, 172]),
+    ):
+        for use_c in (False, True):
+            dy = torch.randn(total, N, dtype=dtypes.bf16)
+            x = torch.randn(total, K, dtype=dtypes.bf16)
+            dw = torch.full((len(rows), N, K), float("nan"), dtype=dtypes.fp32)
+            c = torch.randn(len(rows), N, K, dtype=dtypes.fp32) if use_c else None
+            ks = torch.tensor(rows, dtype=dtypes.i32)
+            k_grouped_bf16_gemm_tn_contiguous(dy, x, dw, ks, c=c, seg_len=seg)
+            torch.cuda.synchronize()
+            start = 0
+            for g, m in enumerate(rows):
+                ref = run_torch(
+                    dy[start : start + got[g]], x[start : start + got[g]], "tn"
+                )
+                if use_c:
+                    ref = ref + c[g]
+                msg = f"bad layout {rows} in {total} rows, c={use_c}: group {g} "
+                err = checkAllclose(ref, dw[g], rtol=1e-3, atol=1e-3, msg=msg)
+                assert err == 0, f"{msg}: {err:.2%} outside rtol/atol"
+                start += -(-m // seg) * seg
+    aiter.logger.info("k_grouped layout past the rows: passed")
+
+
+def test_launcher_checks():
+    """Launches the M-grouped launcher must reject: a masked d whose groups overlap, and a d / a
+    whose 256-row tile passes the kernel's 32-bit byte offsets."""
+    G, max_m, N, K = 2, 128, 128, 128
+    a = torch.randn(G, max_m, K, dtype=dtypes.bf16)
+    b = torch.randn(G, N, K, dtype=dtypes.bf16)
+    masked_m = torch.tensor([max_m] * G, dtype=dtypes.i32)
+    pitch = 1 << 22  # 256 rows x 2^22 bf16 = 2^31 bytes
+    wide = torch.empty(pitch + N, dtype=dtypes.bf16)
+    cases = {
+        "overlap": (a, torch.empty(1, max_m, N, dtype=dtypes.bf16).expand(G, -1, -1)),
+        "32-bit": (a[:1, :2], wide.as_strided((1, 2, N), (2 * pitch, pitch, 1))),
+        "32-bit ": (
+            wide.as_strided((1, 2, K), (2 * pitch, pitch, 1)),
+            a[:1, :2].clone(),
+        ),
+    }
+    for want, (x, d) in cases.items():
+        g = x.shape[0]
+        try:
+            m_grouped_bf16_gemm_nt_masked(x, b[:g], d, masked_m[:g].clamp(max=2), 2)
+        except RuntimeError as e:
+            assert want.strip() in str(e), e
+        else:
+            raise AssertionError(f"masked launch ({want.strip()}) was not rejected")
+    aiter.logger.info("m_grouped launcher checks: passed")
+
+
+def test_traced():
+    """FakeTensor (torch.compile's tracing) and meta tensors go through every API: no device is
+    queried or selected, nothing is launched."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    G, M, N, K = 2, 256, 128, 192
+
+    def call_all(dev):
+        def t(*shape, dtype=dtypes.bf16):
+            return torch.empty(*shape, dtype=dtype, device=dev)
+
+        layout = t(M, dtype=dtypes.i32)
+        m_grouped_bf16_gemm_nt_contiguous(t(M, K), t(G, N, K), t(M, N), layout)
+        m_grouped_bf16_gemm_nn_contiguous(t(M, K), t(G, K, N), t(M, N), layout)
+        m_grouped_bf16_gemm_nt_masked(
+            t(G, M, K), t(G, N, K), t(G, M, N), t(G, dtype=dtypes.i32), M
+        )
+        for dtype in (dtypes.bf16, dtypes.fp32):
+            k_grouped_bf16_gemm_tn_contiguous(
+                t(M, N), t(M, K), t(G, N, K, dtype=dtype), t(G, dtype=dtypes.i32)
+            )
+
+    with FakeTensorMode():
+        call_all("cuda")
+    call_all("meta")
+    aiter.logger.info("grouped APIs under FakeTensor / meta tracing: passed")
+
+
 def summarize(name, rows):
     if rows:
         aiter.logger.info(
@@ -868,7 +989,8 @@ def main():
         choices=["edge", "repeat", "fwd", "dgrad", "wgrad", "linear"],
         default=["edge", "repeat", "fwd", "dgrad", "wgrad", "linear"],
         help="linear: the three chained in an autograd Function vs torch\n"
-        "edge: shapes off the tile grid, > 64 groups, split / no split, the layout check\n"
+        "edge: shapes off the tile grid, > 64 groups, split / no split, the layout check,\n"
+        "  launcher rejections, FakeTensor / meta tracing\n"
         "repeat: --launches back-to-back launches, every output bit-equal to the first",
     )
     parser.add_argument(
@@ -958,11 +1080,16 @@ def main():
                         ("f32", 128),
                         ("f32_acc", 0),
                         ("f32_acc", 256),
+                        ("f32_src", 0),
+                        ("f32_src", 128),
                     )
                 ],
             ),
         )
         test_k_grouped_layout_check()
+        test_k_grouped_bad_layout()
+        test_launcher_checks()
+        test_traced()
     if "repeat" in args.passes:
         # (kind, G, N, K, dist, mean M_e, seg_len); k3 EP8 has 112 groups per rank (fc1 6144 x 3584:
         # the M-grouped plan kernel without its lgkmcnt waits loses a group in ~2% of these launches);
