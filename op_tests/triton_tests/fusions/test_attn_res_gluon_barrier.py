@@ -8,7 +8,7 @@ import re
 import pytest
 
 
-def _assert_tdm_wait_barriers(asm):
+def _assert_tdm_wait_barriers(asm, counts=(0, 1)):
     instructions, labels = [], {}
     for line in asm.splitlines():
         line = line.split("//", 1)[0].split(";", 1)[0].strip()
@@ -18,14 +18,15 @@ def _assert_tdm_wait_barriers(asm):
             parts = line.split(maxsplit=1)
             instructions.append((parts[0], parts[1] if len(parts) == 2 else ""))
 
-    # PREFETCH=2 uses completion counts 1 and 0 for this row size. Larger waits
-    # can throttle the hardware queue before a copy; they need no rendezvous.
+    # ``counts`` are the kernel's own completion counts (PREFETCH=2 of the
+    # single-tile kernel: 1 and 0). Larger waits can throttle the hardware
+    # queue before a copy; they need no rendezvous.
     waits = {
         i: int(operands, 0)
         for i, (op, operands) in enumerate(instructions)
-        if op == "s_wait_tensorcnt" and int(operands, 0) in (0, 1)
+        if op == "s_wait_tensorcnt" and int(operands, 0) in counts
     }
-    assert set(waits.values()) == {0, 1}, "Missing steady-state or tail tensor wait"
+    assert set(waits.values()) == set(counts), "Missing a kernel tensor wait"
     guarded_refills = set()
     for wait in waits:
         pending, visited = [(wait + 1, False, False)], set()
@@ -46,9 +47,12 @@ def _assert_tdm_wait_barriers(asm):
                 assert (
                     barrier
                 ), f"{op} is reachable after tensor wait {wait} without s_barrier"
+                # A kernel may read the landed row before it issues the refill.
                 if op.startswith("tensor_load_to_lds"):
                     guarded_refills.add(index)
-                continue
+                    continue
+            if index in waits and index != wait:
+                continue  # the next kernel wait starts its own walk
             if op.startswith("s_endpgm"):
                 continue
             if op == "s_branch" or op.startswith("s_cbranch_"):
@@ -127,8 +131,9 @@ def test_tdm_asm_guard_requires_the_complete_workgroup_barrier(barrier):
             _assert_tdm_wait_barriers(asm)
 
 
+@pytest.mark.parametrize("kernel_name", ["tdm", "chunk", "stream"])
 @pytest.mark.parametrize("quant", [False, True])
-def test_attn_res_gate_tdm_refill_barrier(monkeypatch, quant):
+def test_attn_res_gate_tdm_refill_barrier(monkeypatch, quant, kernel_name):
     import torch
 
     if not torch.cuda.is_available():
@@ -137,7 +142,11 @@ def test_attn_res_gate_tdm_refill_barrier(monkeypatch, quant):
     from aiter.ops.triton.fusions import attn_res
     from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 
-    kernel = attn_res._GATE_TDM_KERNEL
+    kernel = {
+        "tdm": attn_res._GATE_TDM_KERNEL,
+        "chunk": attn_res._GATE_CHUNK_KERNEL,
+        "stream": attn_res._GATE_STREAM_KERNEL,
+    }[kernel_name]
     if kernel is None:
         pytest.skip("The compiled TDM kernel needs gfx1250")
     compiled = []
@@ -150,10 +159,24 @@ def test_attn_res_gate_tdm_refill_barrier(monkeypatch, quant):
 
     monkeypatch.setattr(kernel, "run", record_run)
     monkeypatch.setattr(attn_res, "_LAUNCH_CACHE_ENABLED", False)
-    # Eight rows reuse all three LDS slots. The wrapper loads the real config.
-    prefix = torch.ones((4, 7168), dtype=torch.bfloat16, device="cuda")
-    block = torch.ones((4, 8, 7168), dtype=torch.bfloat16, device="cuda")
-    weight = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
+    # The wrapper loads the real config. Eight rows reuse every LDS slot of the
+    # tdm and chunk kernels; the stream ring runs across several tokens a program.
+    N, D = (256, 7168) if kernel_name == "stream" else (4, 7168)
+    if kernel_name == "tdm":
+        D = 7424  # not a multiple of the chunked kernels' layout width
+    cus, lds = attn_res._device_counts(torch.cuda.current_device())
+    if kernel_name == "stream":
+        # Fewer CUs: few enough resident programs for N to stream.
+        monkeypatch.setattr(attn_res, "_device_counts", lambda d: (8, lds))
+        monkeypatch.setattr(attn_res, "_GATE_STREAM_OCCUPANCY", {})
+        counts = (attn_res._GATE_STREAM_SLOTS - 2, 0)
+    elif kernel_name == "chunk":
+        counts = (attn_res._gate_chunk_prefetch(N, cus, lds, 2 * 8192) - 1,)
+    else:
+        counts = (0, 1)
+    prefix = torch.ones((N, D), dtype=torch.bfloat16, device="cuda")
+    block = torch.ones((N, 8, D), dtype=torch.bfloat16, device="cuda")
+    weight = torch.ones((D,), dtype=torch.bfloat16, device="cuda")
     attn_res.attn_res_gate(
         prefix,
         block,
@@ -165,5 +188,6 @@ def test_attn_res_gate_tdm_refill_barrier(monkeypatch, quant):
         backend="gluon",
     )
     torch.cuda.synchronize()
-    assert len(compiled) == 1, "The public wrapper must launch the TDM kernel"
-    _assert_tdm_wait_barriers(compiled[0].asm["amdgcn"])
+    assert compiled, f"The public wrapper must launch the {kernel_name} kernel"
+    assert all(c is compiled[0] for c in compiled)
+    _assert_tdm_wait_barriers(compiled[0].asm["amdgcn"], counts)

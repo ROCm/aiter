@@ -977,6 +977,9 @@ def _record_gate_launches(monkeypatch, arch="gfx1250"):
     tdm_kernel = object()
     monkeypatch.setattr(attn_res_module, "_ARCH", arch)
     monkeypatch.setattr(attn_res_module, "_GATE_TDM_KERNEL", tdm_kernel)
+    # The dispatch tests check Gluon against Triton; which Gluon kernel serves a
+    # shape is _gate_kernel_recorder's (the chunk / stream kernels need a GPU).
+    monkeypatch.setattr(attn_res_module, "_GATE_CHUNK_KERNEL", None)
     config_dir = config_utils.resolve_config_dir(
         "fusions", "ATTN_RES_GATE_TDM", backend="gluon", arch="gfx1250", cu_num=None
     )
@@ -1180,3 +1183,204 @@ def test_attn_res_gate_arch_bf16_batch_invariant(case):
     for N in _ARCH_INVARIANT_BATCHES[:-1]:
         for value, full in zip(run(N), expected):
             torch.testing.assert_close(value, full[:N], atol=0, rtol=0)
+
+
+_requires_gate_chunked = pytest.mark.skipif(
+    attn_res_module._GATE_CHUNK_KERNEL is None,
+    reason="the chunked Gluon kernels of attn_res_gate need gfx1250",
+)
+
+
+def _gate_kernel_recorder(monkeypatch, force=None):
+    """Record which kernel each attn_res_gate call launches. ``force="stream"``
+    reports 8 CUs, so that a few hundred tokens take the stream kernel;
+    ``force="chunk"`` reports more CUs than any token count needs."""
+    if force is not None:
+        counts = attn_res_module._device_counts
+        cus = 8 if force == "stream" else 1 << 30
+
+        def device_counts(device):
+            return cus, counts(device)[1]
+
+        monkeypatch.setattr(attn_res_module, "_device_counts", device_counts)
+    names = {
+        attn_res_module._GATE_TDM_KERNEL: "tdm",
+        attn_res_module._GATE_CHUNK_KERNEL: "chunk",
+        attn_res_module._GATE_CHUNK_RT_KERNEL: "chunk_rt",
+        attn_res_module._GATE_STREAM_KERNEL: "stream",
+    }
+    launched = []
+    launch = attn_res_module._launch_attn_res
+
+    def record(*args, **kwargs):
+        kernel = args[4] if len(args) > 4 else kwargs.get("kernel")
+        launched.append(names.get(kernel, "triton"))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(attn_res_module, "_launch_attn_res", record)
+    return launched
+
+
+def _gate_outputs(result):
+    """attn_res_gate's tensors, flattened ((y, y_scale), prefix_out, ...)."""
+    flat = []
+    for value in result:
+        flat.extend(value if isinstance(value, tuple) else (value,))
+    return flat
+
+
+def _assert_same_bits(actual, expected):
+    for a, e in zip(_gate_outputs(actual), _gate_outputs(expected)):
+        assert torch.equal(a.view(torch.uint8), e[: a.shape[0]].view(torch.uint8))
+
+
+@_requires_gate_chunked
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("variant", _GATE_TDM_VARIANTS)
+@pytest.mark.parametrize("D", [1024, 7168])
+@pytest.mark.parametrize("B", [1, 3, 8])
+def test_attn_res_gate_chunk_and_stream_kernels_agree(
+    monkeypatch, B, D, variant, dtype
+):
+    """Both chunked kernels give every token the same bits and match the
+    reference; the block rows are a strided view of a wider bank."""
+    add_count, onorm, quant = variant
+    N, eps, out_eps, scale = 300, 1e-6, 1e-5, 0.8
+    prefix, _, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        N, D, 1, dtype, with_add=add_count > 0, with_add2=add_count > 1
+    )
+    bank = torch.randn(N, 8, D, dtype=dtype, device="cuda")
+    block = bank[:, :B]
+    orw = torch.randn(D, dtype=dtype, device="cuda") if onorm else None
+    kwargs = {
+        "output_rms_weight": orw,
+        "output_rms_eps": out_eps,
+        "scale": scale,
+        "out_quant_dtype": get_fp8_e4m3_dtype() if quant else None,
+        "backend": "arch",
+    }
+    results = {}
+    for force in ("chunk", "stream"):
+        with monkeypatch.context() as m:
+            launched = _gate_kernel_recorder(m, force)
+            results[force] = attn_res_gate(
+                prefix, block, weight, eps, hidden, hidden2, **kwargs
+            )
+            assert launched == [force]
+    _assert_same_bits(results["stream"], results["chunk"])
+
+    y_ref, prefix_ref = run_torch_gate(
+        prefix,
+        block,
+        weight,
+        eps,
+        hidden,
+        hidden2,
+        output_rms_weight=orw,
+        output_rms_eps=out_eps,
+        scale=scale,
+    )
+    y, prefix_out = results["chunk"]
+    torch.testing.assert_close(prefix_out, prefix_ref, atol=0, rtol=0)
+    if quant:
+        y_fp8, y_scale = y
+        y = _dequant_per_token(y_fp8, y_scale)
+        # one e4m3 step of the row's own value, plus one scale unit
+        assert ((y - y_ref).abs() <= y_ref.abs() * 2**-3 + 2 * y_scale).all()
+    else:
+        atol, rtol = _TOL[dtype]
+        torch.testing.assert_close(y.float(), y_ref, atol=atol, rtol=rtol)
+
+
+@_requires_gate_chunked
+@pytest.mark.parametrize("force", ["chunk", "stream"])
+@pytest.mark.parametrize("quant", [False, True])
+def test_attn_res_gate_chunked_launch_cache_matches_triton(monkeypatch, force, quant):
+    """The cached launch of the chunked kernels resolves to Triton's own pick."""
+    monkeypatch.setattr(attn_res_module, "_LAUNCH_CACHE_VERIFY", True)
+    launched = _gate_kernel_recorder(monkeypatch, force)
+    N, D, B = 300, 1024, 3
+    prefix, block, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        N, D, B, torch.bfloat16, with_add=True, with_add2=True
+    )
+    orw = torch.randn(D, dtype=torch.bfloat16, device="cuda")
+    for _ in range(2):
+        attn_res_gate(
+            prefix,
+            block,
+            weight,
+            1e-6,
+            hidden,
+            hidden2,
+            output_rms_weight=orw,
+            out_quant_dtype=get_fp8_e4m3_dtype() if quant else None,
+            backend="arch",
+        )
+    assert launched == [force, force]
+
+
+@_requires_gate_chunked
+def test_attn_res_gate_stream_reads_a_norm_weight_of_another_dtype(monkeypatch):
+    """An FP32 output-norm weight cannot share the bf16 TDM ring."""
+    N, D, B = 300, 1024, 3
+    prefix, block, weight, hidden, _ = generate_attn_res_gate_inputs(
+        N, D, B, torch.bfloat16, with_add=True
+    )
+    onorm = torch.randn(D, dtype=torch.float32, device="cuda")
+    results = {}
+    for force in ("chunk", "stream"):
+        with monkeypatch.context() as m:
+            launched = _gate_kernel_recorder(m, force)
+            results[force] = attn_res_gate(
+                prefix, block, weight, 1e-6, hidden, output_rms_weight=onorm
+            )
+            assert launched == [force]
+    _assert_same_bits(results["stream"], results["chunk"])
+
+
+@_requires_gate_chunked
+@pytest.mark.parametrize("quant", [False, True])
+def test_attn_res_gate_chunked_batch_invariant(monkeypatch, quant):
+    """A token's bits do not change with the token count, across the switches
+    between the chunk kernels and the stream kernel (D=7168, a strided bank)."""
+    D, B, n_max = 7168, 3, 4096
+    prefix, _, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        n_max, D, 1, torch.bfloat16, with_add=True, with_add2=True
+    )
+    bank = torch.randn(n_max, 8, D, dtype=torch.bfloat16, device="cuda")
+    onorm = torch.randn(D, dtype=torch.bfloat16, device="cuda")
+    launched = _gate_kernel_recorder(monkeypatch)
+    results = [
+        attn_res_gate(
+            prefix[:N],
+            bank[:N, :B],
+            weight,
+            1e-6,
+            hidden[:N],
+            hidden2[:N],
+            output_rms_weight=onorm,
+            out_quant_dtype=get_fp8_e4m3_dtype() if quant else None,
+            backend="arch",
+        )
+        for N in (1, 256, 257, 1024, 2048, n_max)
+    ]
+    assert set(launched) == {"chunk", "chunk_rt", "stream"}, launched
+    for result in results[:-1]:
+        _assert_same_bits(result, results[-1])
+
+
+@pytest.mark.parametrize(
+    "tokens,row_bytes,prefetch",
+    [
+        (1, 16384, 8),
+        (256, 16384, 8),
+        (257, 16384, 4),
+        (512, 16384, 4),
+        (513, 16384, 2),
+        (16384, 16384, 2),
+        (1, 65536, 4),  # LDS-bound: nine 64 KiB rows exceed 320 KiB
+    ],
+)
+def test_attn_res_gate_chunk_prefetch(tokens, row_bytes, prefetch):
+    picked = attn_res_module._gate_chunk_prefetch(tokens, 256, 320 * 1024, row_bytes)
+    assert picked == prefetch
