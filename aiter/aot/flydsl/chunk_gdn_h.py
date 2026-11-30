@@ -125,7 +125,7 @@ def replay(job: dict) -> None:
 
     # Per-process caches of the device the BV rule reads: a worker replays
     # rows of several cu_num in turn.
-    k5._TUNED_BV_RUNTIME = None
+    k5._TUNED_BV_RUNTIME.clear()
     k5._HIPEQ_BV_CACHE.clear()
 
     def empty(*shape, dtype):

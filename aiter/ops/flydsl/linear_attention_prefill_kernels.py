@@ -152,7 +152,7 @@ def _opt_check() -> bool:
 
 
 _OPT_PLACEHOLDERS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-_TUNED_BV_RUNTIME: tuple[str, int, tuple[int, ...]] | None = None
+_TUNED_BV_RUNTIME: dict[int, tuple[str, int, tuple[int, ...]]] = {}
 
 
 def _placeholder_pair(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -166,19 +166,16 @@ def _placeholder_pair(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]
     return dummy, int32_dummy
 
 
-def _tuned_bv_runtime() -> tuple[str, int, tuple[int, ...]]:
-    """(gfx, CU count, get_tuned_cu_nums()) of the GPU, read once."""
-    global _TUNED_BV_RUNTIME
-    if _TUNED_BV_RUNTIME is None:
-        from aiter.jit.utils.chip_info import (
-            get_cu_num,
-            get_gfx_runtime,
-            get_tuned_cu_nums,
-        )
+def _tuned_bv_runtime(device: int) -> tuple[str, int, tuple[int, ...]]:
+    """(gfx, CU count, get_tuned_cu_nums()) of one GPU, read once per GPU."""
+    runtime = _TUNED_BV_RUNTIME.get(device)
+    if runtime is None:
+        from aiter.jit.utils.chip_info import get_gfx_runtime, get_tuned_cu_nums
 
-        cu_num = get_cu_num()
-        _TUNED_BV_RUNTIME = (get_gfx_runtime(), cu_num, get_tuned_cu_nums(cu_num))
-    return _TUNED_BV_RUNTIME
+        cu_nums = get_tuned_cu_nums(device=device)
+        runtime = (get_gfx_runtime(), cu_nums[0], cu_nums)
+        _TUNED_BV_RUNTIME[device] = runtime
+    return runtime
 
 
 def _require_contiguous(t: torch.Tensor, name: str) -> torch.Tensor:
@@ -263,8 +260,10 @@ def _tuned_bv(
     state_bf16: bool,
     total_chunks: int,
     max_seq_chunks: int,
+    device: int,
 ) -> int | None:
-    """Measured BV for this batch shape, or None to use the rule.
+    """Measured BV for this batch shape on HIP device ``device``, or None to use
+    the rule.
 
     Lookup requires an exact ``(gfx, cu_num, shape)`` match on the current GPU,
     same as MoE tuned-config lookup: a compute partition also uses the rows of
@@ -273,7 +272,7 @@ def _tuned_bv(
     """
     if not _BV_TUNED_TABLE:
         return None
-    gfx, cu_num, cu_nums = _tuned_bv_runtime()
+    gfx, cu_num, cu_nums = _tuned_bv_runtime(device)
     shape = (
         H,
         Hg,
@@ -774,6 +773,7 @@ def chunk_gated_delta_rule_fwd_h_flydsl_opt(
         state_bf16=state_bf16,
         total_chunks=_total_chunks,
         max_seq_chunks=_max_seq_chunks,
+        device=_hipeq_device_idx(k.device),
     )
     if BV is None:
         BV = _hipeq_select_bv(k.device, H, _total_chunks, _max_seq_chunks)

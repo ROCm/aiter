@@ -39,7 +39,22 @@ def test_chunk_gdn_bv_lookup(monkeypatch, cu_nums, rows, expected):
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: cu_nums)
     monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(chip_info, "get_cu_num", lambda: cu_nums[0])
-    monkeypatch.setattr(gdn, "_TUNED_BV_RUNTIME", None)
+    monkeypatch.setattr(gdn, "_TUNED_BV_RUNTIME", {})
     table = {("gfx942", cu, *SHAPE.values()): bv for cu, bv in rows.items()}
     monkeypatch.setattr(gdn, "_BV_TUNED_TABLE", table)
-    assert gdn._tuned_bv(**SHAPE) == expected
+    assert gdn._tuned_bv(**SHAPE, device=0) == expected
+
+
+def test_chunk_gdn_bv_lookup_per_device(monkeypatch):
+    """One process on an MI300X (device 0) and an MI300X QPX partition (device 1)."""
+    devices = {0: (304,), 1: (76, 304)}
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(gdn, "_TUNED_BV_RUNTIME", {})
+    table = {
+        ("gfx942", cu, *SHAPE.values()): bv for cu, bv in {76: 32, 304: 64}.items()
+    }
+    monkeypatch.setattr(gdn, "_BV_TUNED_TABLE", table)
+    assert gdn._tuned_bv(**SHAPE, device=0) == 64
+    assert gdn._tuned_bv(**SHAPE, device=1) == 32
