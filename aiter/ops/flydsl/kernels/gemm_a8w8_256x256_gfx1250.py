@@ -353,9 +353,9 @@ def launch_gemm_a8w8_256x256(
         and Q_END <= lds_cap
         and q_fits
     )
-    assert not rotate_n or c_relocate, (
-        "rotate_n needs persistent C relocation (nb2/nb4 _ps, <= 64 K-tiles for nb2)"
-    )
+    assert (
+        not rotate_n or c_relocate
+    ), "rotate_n needs persistent C relocation (nb2/nb4 _ps, <= 64 K-tiles for nb2)"
     if c_relocate:
         ARENA_B = max(ARENA_B, Q_END)
     # C goes LDS -> VGPR -> buffer_store, so the next tile's slot-1 refill waits
@@ -488,9 +488,9 @@ def launch_gemm_a8w8_256x256(
         tile_pos = tile_idx
         if const_expr(persistent_n_tiles > 1):
             if const_expr(rotate_n):
-                cluster_row = m_chunk * (
-                    fx.Int32(fx.grid_dim.x) // cm_rt
-                ) + bid_x // cm_rt
+                cluster_row = (
+                    m_chunk * (fx.Int32(fx.grid_dim.x) // cm_rt) + bid_x // cm_rt
+                )
                 tile_pos = (tile_idx + cluster_row) % fx.Int32(persistent_n_tiles)
             bid_y = bid_y + tile_pos * fx.Int32(fx.grid_dim.y)
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
@@ -622,8 +622,7 @@ def launch_gemm_a8w8_256x256(
             if const_expr(rotate_n):
                 # The wrap steps back (persistent_n_tiles - 1) N strides.
                 pref_on = pref_on & (
-                    fx.Int64(n_adv) * k64 * (persistent_n_tiles - 1)
-                    < fx.Int64(2**32)
+                    fx.Int64(n_adv) * k64 * (persistent_n_tiles - 1) < fx.Int64(2**32)
                 )
 
         gA = _gv(gA_base, a_off0, (A_LDS_ROWS, A_PAIR * tile_k), (A_PAIR * tile_k, 1))
@@ -867,6 +866,7 @@ def launch_gemm_a8w8_256x256(
                 )
             )
             acc_zero = Vec.from_elements([zf] * 8, fx.Float32)
+
         def _zero_accs():
             for cf_i, cf in enumerate(c_frags):
                 z = (
