@@ -2709,20 +2709,18 @@ def _decode_batch(
     return output
 
 
+# bf16 on every shape, fp8 (with KV descales) on one.
 @pytest.mark.parametrize(
-    "num_heads,head_size,sliding_window,use_sinks",
+    "num_heads,head_size,sliding_window,use_sinks,dtype",
     [
-        ((32, 8), 128, None, False),
-        ((64, 8), 64, None, True),
-        ((64, 8), 64, 128, True),
-        ((8, 1), 256, None, False),
+        ((32, 8), 128, None, False, torch.bfloat16),
+        ((64, 8), 64, None, True, torch.bfloat16),
+        ((64, 8), 64, 128, True, torch.bfloat16),
+        ((8, 1), 256, None, False, torch.bfloat16),
+        ((32, 8), 128, None, False, e4m3_dtype),
     ],
 )
-# A shuffled cache takes the gluon 3d kernel on gfx1250 as well as on gfx950.
-@pytest.mark.parametrize(
-    "block_size,shuffled_kv_cache", [(1, False), (16, False), (64, True)]
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("block_size,shuffled_kv_cache", [(16, False), (64, True)])
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
 @torch.inference_mode()
 def test_triton_unified_attn_deterministic_decode(
@@ -2730,9 +2728,9 @@ def test_triton_unified_attn_deterministic_decode(
     head_size,
     sliding_window,
     use_sinks,
+    dtype,
     block_size,
     shuffled_kv_cache,
-    dtype,
     backend,
 ) -> None:
     """With deterministic=True a request decodes to the same bits in any batch.
@@ -2741,6 +2739,8 @@ def test_triton_unified_attn_deterministic_decode(
     of other KV lengths, at batch sizes that move the default heuristics
     (KV split count, 2d vs 3d grid, query-block width).
     """
+    if DEVICE_ARCH not in ("gfx950", "gfx942"):
+        pytest.skip(f"deterministic decode is not supported on {DEVICE_ARCH}")
     if backend == "gluon" and not _is_gluon_available():
         pytest.skip(f"skip gluon backend, not available on {DEVICE_ARCH}")
     if shuffled_kv_cache and backend != "gluon":
@@ -2750,15 +2750,28 @@ def test_triton_unified_attn_deterministic_decode(
     device = "cuda"
     num_query_heads, num_kv_heads = num_heads
     max_kv_len = 16384
-    num_blocks = 160 * max_kv_len // block_size
-    key_cache = torch.randn(
-        num_blocks, block_size, num_kv_heads, head_size, device=device
+    # A small read-only pool: every request, target and batchmates alike, reads
+    # random pages of it, so the cache stays small at any batch size.
+    num_blocks = 2 * max_kv_len // block_size
+    key_ref = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=device,
     ).to(dtype)
-    value_cache = torch.randn(
-        num_blocks, block_size, num_kv_heads, head_size, device=device
+    value_ref = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=device,
     ).to(dtype)
+    key_cache, value_cache = key_ref, value_ref
     if shuffled_kv_cache:
-        key_cache, value_cache = shuffle_kv_cache(key_cache, value_cache)
+        key_cache, value_cache = shuffle_kv_cache(key_ref, value_ref)
     kv_descale = (
         None
         if dtype == torch.bfloat16
@@ -2770,15 +2783,13 @@ def test_triton_unified_attn_deterministic_decode(
         else None
     )
     window_size = (sliding_window - 1, 0) if sliding_window else (-1, -1)
-    free_blocks = torch.randperm(num_blocks, device=device).to(torch.int32)
-    next_block = 0
 
     def request(kv_len):
-        nonlocal next_block
         n = (kv_len + block_size - 1) // block_size
-        blocks = free_blocks[next_block : next_block + n]
-        next_block += n
-        q = torch.randn(num_query_heads, head_size, device=device).to(dtype)
+        blocks = torch.randint(0, num_blocks, (n,), dtype=torch.int32, device=device)
+        q = torch.randn(
+            num_query_heads, head_size, dtype=torch.bfloat16, device=device
+        ).to(dtype)
         return {"kv_len": kv_len, "blocks": blocks, "q": q}
 
     def decode(reqs, deterministic=True):
@@ -2797,8 +2808,23 @@ def test_triton_unified_attn_deterministic_decode(
     for target_len in (1, 63, 64, 65, 2047, 2048, 12000):
         target = request(target_len)
         alone = decode([target])[0]
+        ref = ref_paged_attn(
+            query=target["q"].unsqueeze(0),
+            key_cache=key_ref,
+            value_cache=value_ref,
+            query_lens=[1],
+            kv_lens=[target_len],
+            block_tables=target["blocks"].unsqueeze(0),
+            scale=head_size**-0.5,
+            out_dtype=torch.bfloat16,
+            sliding_window=sliding_window,
+            sinks=sinks,
+            q_descale=kv_descale,
+            k_descale=kv_descale,
+            v_descale=kv_descale,
+        )
+        torch.testing.assert_close(alone, ref[0], atol=2e-2, rtol=2e-2)
         for bs in (2, 8, 33, 128):
-            next_block_before = next_block
             mates = [request(rng.randrange(1, max_kv_len)) for _ in range(bs - 1)]
             pos = rng.randrange(bs)
             reqs = mates[:pos] + [target] + mates[pos:]
@@ -2812,7 +2838,34 @@ def test_triton_unified_attn_deterministic_decode(
                 torch.testing.assert_close(
                     out, decode(reqs, deterministic=False), atol=2e-2, rtol=2e-2
                 )
-            next_block = next_block_before
+
+
+def test_triton_unified_attn_deterministic_rejects_unverified_arch(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    with pytest.raises(NotImplementedError, match="verified on gfx950, gfx942 only"):
+        ua.unified_attention(
+            q=None,
+            k=None,
+            v=None,
+            out=None,
+            cu_seqlens_q=None,
+            max_seqlen_q=1,
+            seqused_k=None,
+            max_seqlen_k=1,
+            softmax_scale=1.0,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=None,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            deterministic=True,
+        )
 
 
 def test_triton_unified_attn_deterministic_rejects_extend() -> None:

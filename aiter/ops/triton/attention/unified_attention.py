@@ -142,6 +142,9 @@ _GFX950_LDS_BUDGET = 160 * 1024
 # The longest KV length the config lookup sees in deterministic mode, in place of
 # the batch's: the long-context configs.
 _DETERMINISTIC_MAX_SEQLEN_K = 2048
+# Archs where deterministic decode was run and verified (gfx950: the Gluon decode
+# grid; gfx942: the Triton kernels). gfx1250's unsplit 3D path has not run yet.
+_DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
 
 
 def _is_gluon_available():
@@ -477,12 +480,9 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
 
 
 def _deterministic_use_2d(params: _UAParams, backend: str):
-    # The gluon 3d kernel run unsplit (gfx950's decode grid; gfx1250's 3d kernel,
-    # which has no sliding-window carve), else the 2d kernel: chosen by arch,
-    # shapes and dtypes only, and neither splits the KV range.
-    if not is_3d_gluon_available(params, backend):
-        return True
-    return IS_DEVICE_ARCH_GFX12 and params.sliding_window > 0
+    # The gluon 3d kernel run unsplit (gfx950's decode grid), else the 2d kernel:
+    # chosen by arch, shapes and dtypes only, and neither splits the KV range.
+    return not is_3d_gluon_available(params, backend)
 
 
 def unified_attention(
@@ -537,7 +537,8 @@ def unified_attention(
     not depend on which other sequences share the batch. The kernel, its tiles
     and the KV split are then chosen from the model's shapes and dtypes only,
     never from the batch (sequence count, longest KV length, CU occupancy), and
-    the KV range is not split. Only decode (max_seqlen_q == 1) is supported.
+    the KV range is not split. Only decode (max_seqlen_q == 1) on gfx950 and
+    gfx942 is supported.
     """
     assert causal, "Only causal attention is supported"
     if deterministic:
@@ -545,6 +546,11 @@ def unified_attention(
             raise NotImplementedError(
                 "unified_attention(deterministic=True) supports decode only "
                 f"(max_seqlen_q == 1), got max_seqlen_q={max_seqlen_q}"
+            )
+        if DEVICE_ARCH not in _DETERMINISTIC_ARCHS:
+            raise NotImplementedError(
+                "unified_attention(deterministic=True) is verified on "
+                f"{', '.join(_DETERMINISTIC_ARCHS)} only, got {DEVICE_ARCH}"
             )
         # Only the heuristics read max_seqlen_k; pin it so that a config keyed
         # on it cannot follow the batch.
@@ -788,7 +794,7 @@ def unified_attention(
             # and a sequence's split boundaries follow the split count.
             NUM_SEGMENTS = 1
         segm_tiles = None
-        if use_gluon_3d and IS_DEVICE_ARCH_GFX12 and not deterministic:
+        if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, CONFIG_TILE_SIZE)
         # The triton kernels read a shuffled tile as one contiguous page, so
         # there the tile is the page. The gfx950 gluon loader gathers per token
