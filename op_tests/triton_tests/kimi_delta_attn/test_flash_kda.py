@@ -1092,6 +1092,27 @@ def test_positional_call_keeps_skipped_storage(monkeypatch):
             assert seen[key] == {band.data_ptr()}, key
 
 
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("gluon_k2", [False, True])
+@pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608, 300]])
+def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
+    """The fused output norm against rmsnorm(o) * w * sigmoid(gate) in fp32."""
+    if gluon_k2 and not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
+        pytest.skip("this arch or tile shape never routes K2 to Gluon")
+    _, kw, _ = _checkpoint_call(lens)
+    gate = torch.randn(1, sum(lens), 12, K_DIM, device=device, dtype=dtype)
+    w = (torch.rand(K_DIM, device=device) + 0.5).to(w_dtype)
+    cache0 = kw["state_cache"].clone()
+    with _route(k2=gluon_k2):
+        chunk_kimi_delta_attn(**kw)
+        o = kw["out"].float()
+        kw["state_cache"].copy_(cache0)
+        chunk_kimi_delta_attn(**kw, out_gate=gate, norm_weight=w, norm_eps=1e-3)
+    ref = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w.float() * torch.sigmoid(gate.float())
+    assert rel_err(kw["out"], ref) < 1e-2
+
+
 @pytest.mark.parametrize("norm", [False, True])
 @pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608]])
 def test_cuda_graph_replay_matches_eager(lens, norm):
@@ -1158,9 +1179,11 @@ def _checkpoint_call(lens, H=12, norm=False, seed=3):
     return args, kw, h0
 
 
-def _skip_unless_gfx950_gluon():
-    if _flash_kda.DEVICE_ARCH != "gfx950":
-        pytest.skip("prefill checkpoints are written on the gfx950 Gluon path")
+def _skip_unless_gluon_checkpoints():
+    if _flash_kda.DEVICE_ARCH != "gfx950" and not _flash_kda._IS_GFX1250_FAMILY:
+        pytest.skip(
+            "prefill checkpoints are written on the gfx950 and gfx1250 Gluon paths"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1175,7 +1198,7 @@ def _skip_unless_gfx950_gluon():
 def test_checkpoint_matches_prefix_state(lens, offsets, norm):
     """A checkpoint holds the state after `offset` tokens (a prefill of that
     prefix), and the output and final state match a call without checkpoints."""
-    _skip_unless_gfx950_gluon()
+    _skip_unless_gluon_checkpoints()
     H, n = 12, len(lens)
     args, kw, h0 = _checkpoint_call(lens, H, norm)
     cache0 = kw["state_cache"].clone()
@@ -1226,7 +1249,7 @@ def test_checkpoint_matches_prefix_state(lens, offsets, norm):
 def test_unusable_checkpoint_offsets_write_nothing():
     """Offsets that are not a chunk multiple, or not inside the sequence, store
     nothing and leave the call unchanged."""
-    _skip_unless_gfx950_gluon()
+    _skip_unless_gluon_checkpoints()
     lens, offsets = [1024] * 4, [100, 63, 65, 1024]
     _, kw, _ = _checkpoint_call(lens)
     cache0 = kw["state_cache"].clone()
@@ -1247,7 +1270,7 @@ def test_unusable_checkpoint_offsets_write_nothing():
 def test_checkpoint_negative_row_and_state_cache_destination():
     """A negative row skips its sequence; the destination can be the paged
     state cache itself (its free row 0 here)."""
-    _skip_unless_gfx950_gluon()
+    _skip_unless_gluon_checkpoints()
     lens = [2048, 2048]
     _, kw, _ = _checkpoint_call(lens)
     cache = kw["state_cache"]
@@ -1287,7 +1310,7 @@ def test_checkpoint_into_padded_vllm_state_cache():
     """vLLM's layout: the destination is the padded paged cache itself, offsets
     are int32 and rows without a checkpoint are NULL_BLOCK_ID (0) with offset 0.
     The snapshots land in the cache; row 0 and the padding stay untouched."""
-    _skip_unless_gfx950_gluon()
+    _skip_unless_gluon_checkpoints()
     H, lens = 12, [2048, 2048, 512]
     n = len(lens)
     _, kw, h0 = _checkpoint_call(lens, H)
@@ -1348,7 +1371,7 @@ def test_cu_seqlens_cpu_matches_device_plan(lens):
 @pytest.mark.parametrize("checkpoints", [False, True])
 def test_cu_seqlens_cpu_call_does_not_sync(checkpoints):
     """With cu_seqlens_cpu the gfx950 Gluon path never waits on the device."""
-    _skip_unless_gfx950_gluon()
+    _skip_unless_gluon_checkpoints()
     lens = [2136, 4608, 300]
     _, kw, _ = _checkpoint_call(lens, norm=True)
     kw["cu_seqlens_cpu"] = kw["cu_seqlens"].cpu()

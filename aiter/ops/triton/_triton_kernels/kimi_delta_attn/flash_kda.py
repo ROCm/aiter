@@ -48,6 +48,7 @@ Restrictions (the caller is expected to check these and fall back):
       each slot is dense ``[H, V, K]`` while ``stride(0)`` may be padded.
 """
 
+import contextlib
 import ctypes
 import functools
 import itertools
@@ -74,6 +75,7 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.utility.graph_alloc import _capture_id, persistent_alloc
 
 _LOGGER = AiterTritonLogger()
 
@@ -1127,14 +1129,6 @@ def _seq_bounds(cu_seqlens: torch.Tensor) -> tuple[tuple[int, int], ...]:
     return tuple((bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1))
 
 
-@tensor_cache
-def _tile_table(cu_seqlens: torch.Tensor, chunk_indices: torch.Tensor, C: int):
-    ci = chunk_indices.long()
-    tok0 = cu_seqlens.long()[ci[:, 0]] + ci[:, 1] * C
-    ln = torch.clamp(cu_seqlens.long()[ci[:, 0] + 1] - tok0, max=C)
-    return torch.stack([tok0, ln], 1).to(torch.int32).contiguous()
-
-
 @functools.lru_cache(maxsize=64)
 def _seg_plan(seqs, C, L, H, taper):
     nchs = [triton.cdiv(e - b, C) for b, e in seqs]
@@ -1184,45 +1178,57 @@ def _check_checkpoints(state, offsets, indices, N, H, V, K):
             raise ValueError(f"{name} must be a contiguous integer [{N}] tensor")
 
 
-def _upload(rows, device, dtype=torch.int32):
+_GRAPH_HELD = {}
+
+
+def _upload(rows, device, scope, dtype=torch.int32):
     # Pinned and non-blocking: a pageable copy would wait for the GPU queue.
-    return torch.tensor(rows, dtype=dtype, pin_memory=True).to(
-        device, non_blocking=True
-    )
+    src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
+    with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
+        out = src.to(device, non_blocking=True)
+    if scope[1] is not None:
+        _GRAPH_HELD[id(out)] = (src, out)
+    return out
 
 
 _WORKSPACES = {}
 _C_INTS = {torch.int32: ctypes.c_int32, torch.int64: ctypes.c_int64}
 
 
-def _workspace(name, shape, dtype, device):
-    key = (name, str(device), torch.cuda.current_stream(device).cuda_stream)
+def _workspace(name, shape, dtype, device, scope):
+    key = (name, str(device), scope[0])
     buf, views = _WORKSPACES.get(key, (None, None))
     view = None if views is None else views.get((shape, dtype))
-    if view is not None:
-        return view
-    n = math.prod(shape) * dtype.itemsize
-    if buf is None or buf.numel() < n:
-        buf, views = torch.empty(n, dtype=torch.uint8, device=device), {}
-        _WORKSPACES[key] = (buf, views)
-    if len(views) > 64:
-        views.clear()
-    views[(shape, dtype)] = view = buf[:n].view(dtype).view(shape)
+    if view is None:
+        n = math.prod(shape) * dtype.itemsize
+        if buf is None or buf.numel() < n:
+            with (
+                contextlib.nullcontext()
+                if scope[1] is None
+                else persistent_alloc(device)
+            ):
+                buf, views = torch.empty(n, dtype=torch.uint8, device=device), {}
+            _WORKSPACES[key] = (buf, views)
+        if len(views) > 64:
+            views.clear()
+        views[(shape, dtype)] = view = buf[:n].view(dtype).view(shape)
+    if scope[1] is not None:
+        _GRAPH_HELD[id(buf)] = buf
     return view
 
 
 @functools.lru_cache(maxsize=64)
-def _host_tiles(seqs, C, dtype, device):
+def _host_tiles(seqs, C, dtype, device, scope):
     ci, tiles = [], []
     for n, (bos, eos) in enumerate(seqs):
         for c in range(triton.cdiv(eos - bos, C)):
             ci.append([n, c])
             tiles.append([bos + c * C, min(C, eos - bos - c * C)])
-    return _upload(ci, device, dtype), _upload(tiles, device)
+    return _upload(ci, device, scope, dtype), _upload(tiles, device, scope)
 
 
 @functools.lru_cache(maxsize=64)
-def _scf_table(nsegs, H, NVS, device):
+def _scf_table(nsegs, H, NVS, device, scope):
     NX = get_num_xcds()  # pid % NX = XCD (round-robin dispatch)
     streams, seg0 = [], 0
     for n, nseg in enumerate(nsegs):
@@ -1270,33 +1276,39 @@ def _scf_table(nsegs, H, NVS, device):
         for q in range(NX):
             tab += lists[q][i] if i < len(lists[q]) else [-1, 0]
     nscan = sum(len(scans[q]) * NVS for q in range(NX))
-    return _upload(tab, device), rmax, nscan
+    return _upload(tab, device, scope), rmax, nscan
 
 
 _EPOCH_BUFS = {}
 
 
-def _call_epoch(device):
+def _zeroed(name, device, n, dtype, scope):
+    buf = _EPOCH_BUFS.get((name, str(device), scope[0], None))
+    if scope[1] is not None and (buf is None or buf.numel() < n):
+        buf = _EPOCH_BUFS.get((name, str(device), *scope))
+    if buf is None or buf.numel() < n:
+        with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
+            buf = torch.zeros(n, dtype=dtype, device=device)
+        _EPOCH_BUFS[(name, str(device), *scope)] = buf
+    if scope[1] is not None:
+        _GRAPH_HELD[id(buf)] = buf
+    return buf
+
+
+def _call_epoch(device, scope):
     # One int32 counter per stream; the gfx950 K1 advances it on the device, so
     # CUDA graph replays get a new epoch too.
-    key = ("epoch", str(device), torch.cuda.current_stream(device).cuda_stream)
-    if key not in _EPOCH_BUFS:
-        _EPOCH_BUFS[key] = torch.zeros(1, dtype=torch.int32, device=device)
-    return _EPOCH_BUFS[key]
+    return _zeroed("epoch", device, 1, torch.int32, scope)
 
 
-def _epoch_buf(name, device, n, dtype):
-    key = (name, str(device), torch.cuda.current_stream(device).cuda_stream)
-    buf = _EPOCH_BUFS.get(key)
-    if buf is None or buf.numel() < n:
-        buf = _EPOCH_BUFS[key] = torch.zeros(
-            max(n, 1 << 16), dtype=dtype, device=device
-        )
-    return buf, _call_epoch(device)
+def _epoch_buf(name, device, n, dtype, scope):
+    return _zeroed(name, device, max(n, 1 << 16), dtype, scope), _call_epoch(
+        device, scope
+    )
 
 
 @functools.lru_cache(maxsize=64)
-def _pass_a_rows(seqs, C, seg_lens, H, n_w, device):
+def _pass_a_rows(seqs, C, seg_lens, H, n_w, device, scope):
     rows, g_chunk, i_seg = [], 0, 0
     for (bos, eos), lens in zip(seqs, seg_lens):
         c0 = 0
@@ -1329,16 +1341,16 @@ def _pass_a_rows(seqs, C, seg_lens, H, n_w, device):
     for q in sorted(later, key=lambda q: -part.get((slot[q][0], slot[q][2]), 0)):
         order[q] = rest.pop()
     tab = [rows[order[q][1]] + [order[q][2], 0, 0] for q in range(n)]
-    return _upload(tab, device)
+    return _upload(tab, device, scope)
 
 
 @functools.lru_cache(maxsize=64)
-def _scanned_segs(seg_lens, device):
+def _scanned_segs(seg_lens, device, scope):
     ids, i = [], 0
     for lens in seg_lens:
         ids += [(-m, i + s) for s, m in enumerate(lens[:-1])]
         i += len(lens)
-    return _upload([s for _, s in sorted(ids)], device)
+    return _upload([s for _, s in sorted(ids)], device, scope)
 
 
 @functools.lru_cache(maxsize=64)
@@ -1347,6 +1359,7 @@ def _build_segments(
     C: int,
     seg_lens: tuple,
     device: torch.device,
+    scope: tuple,
 ):
     """Descriptors for the segmented recurrence.
 
@@ -1377,9 +1390,11 @@ def _build_segments(
         seq_seg_off.append(len(chunk_base))
         g_chunk += nch
 
-    desc = _upload([chunk_base, nchunks, tok_base, tok_end, seq_id, is_last], device)
+    desc = _upload(
+        [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last], device, scope
+    )
     desc = tuple(desc.unbind(0))
-    off = _upload(seq_seg_off, device)
+    off = _upload(seq_seg_off, device, scope)
     max_per_seq = max(
         seq_seg_off[i + 1] - seq_seg_off[i] for i in range(len(seq_seg_off) - 1)
     )
@@ -1538,6 +1553,11 @@ def flash_kda_fwd(
     C = FLASH_KDA_CHUNK
     inv_block = min(FLASH_KDA_INV_BLOCK, C)
     dev = q.device
+    stream = torch._C._cuda_getCurrentRawStream(dev.index)
+    scope = (
+        stream,
+        _capture_id(stream) if torch.cuda.is_current_stream_capturing() else None,
+    )
     paged = state_cache is not None
     if paged:
         if initial_state is not None:
@@ -1561,12 +1581,26 @@ def flash_kda_fwd(
             raise ValueError("out must be contiguous")
 
     norm = out_gate is not None
-    # The gate tiles are copied 16 B per lane: a token stride or base that is
-    # not 16 B aligned takes a packed copy.
-    if norm and (
-        (out_gate.stride(1) * out_gate.element_size()) % 16 or out_gate.data_ptr() % 16
-    ):
-        out_gate = out_gate.contiguous()
+    if norm:
+        if (
+            norm_weight is None
+            or norm_weight.shape != (V,)
+            or norm_weight.device != dev
+        ):
+            raise ValueError(
+                "norm_weight must have shape [V] and be on the input device"
+            )
+        # The gate tiles are copied 16 B per lane: a token stride or base that is
+        # not 16 B aligned takes a packed copy.
+        sb, st, sh, se = out_gate.stride()
+        if (
+            se != 1
+            or sh != V
+            or (B > 1 and sb != T * st)
+            or (st * out_gate.element_size()) % 16
+            or out_gate.data_ptr() % 16
+        ):
+            out_gate = out_gate.contiguous()
     use_gluon_k1 = AITER_FDA_USE_GLUON_K1 and _gluon_k1_usable(C, K)
     use_gluon_k2 = AITER_FDA_USE_GLUON_K2 and _gluon_k2_usable(C, K, V)
     # The gfx950 Gluon K1 workspace is read only by the Gluon K2: all Gluon or none.
@@ -1629,7 +1663,7 @@ def flash_kda_fwd(
             host_seqs = tuple(itertools.pairwise(bounds))
         else:
             host_seqs = _seq_bounds(cu_seqlens)
-        host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev)
+        host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev, scope)
         if chunk_indices is None:
             chunk_indices = host_tiles[0]
         NT = 0
@@ -1690,7 +1724,7 @@ def flash_kda_fwd(
     def scratch(name, shape, dtype):
         if alloc is None:
             return torch.empty(shape, dtype=dtype, device=dev)
-        return alloc(name, tuple(shape), dtype, dev)
+        return alloc(name, tuple(shape), dtype, dev, scope)
 
     ws_kd = scratch("kd", ws_shape, torch.bfloat16)
     ws_qd = scratch("qd", ws_shape, torch.bfloat16)
@@ -1737,7 +1771,7 @@ def flash_kda_fwd(
             k1_args = {
                 "num_warps": k1_sched.num_warps,
                 "waves_per_eu": k1_sched.kwargs.get("waves_per_eu", 0),
-                "epoch": _call_epoch(dev) if gluon_pipeline else None,
+                "epoch": _call_epoch(dev, scope) if gluon_pipeline else None,
                 "stride_beta": stride_beta,
             }
 
@@ -1757,11 +1791,7 @@ def flash_kda_fwd(
             chunk_indices=(
                 chunk_indices
                 if cu_seqlens is None or not gluon_pipeline
-                else (
-                    host_tiles[1]
-                    if host_tiles is not None
-                    else _tile_table(cu_seqlens, chunk_indices, C)
-                )
+                else host_tiles[1]
             ),
             scale=scale,
             lower_bound=lower_bound,
@@ -1808,7 +1838,9 @@ def flash_kda_fwd(
             CM_WS=CM_STORE,
         )
 
-    desc, seq_seg_off, num_segs, max_segs = _build_segments(seqs, C, seg_lens, dev)
+    desc, seq_seg_off, num_segs, max_segs = _build_segments(
+        seqs, C, seg_lens, dev, scope
+    )
     seg_chunk_base, seg_nchunks, seg_tok_base, seg_tok_end, seg_seq, seg_is_last = desc
     ckpt_args = {}
     if checkpoint_offsets is not None:
@@ -1915,7 +1947,7 @@ def flash_kda_fwd(
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
-            seg_ids = _scanned_segs(seg_lens, dev)
+            seg_ids = _scanned_segs(seg_lens, dev, scope)
             sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
             _g2.gluon_k2_ab_fused(
                 ws_kd=ws_kd,
@@ -1953,7 +1985,7 @@ def flash_kda_fwd(
                 h_out_b=b_seg,
                 h_out_a=A_seg,
                 seg_rows=_pass_a_rows(
-                    seqs, C, seg_lens, H, V // sched.kwargs["BW"], dev
+                    seqs, C, seg_lens, H, V // sched.kwargs["BW"], dev, scope
                 ),
                 TOTAL_TILES=total_tiles,
                 H=H,
@@ -2043,7 +2075,7 @@ def flash_kda_fwd(
             ):
                 xb_n = H * total_tiles * 2 * C
                 arch_args["xbuf"], arch_args["xepoch"] = _epoch_buf(
-                    "cw", dev, xb_n, torch.int64
+                    "cw", dev, xb_n, torch.int64, scope
                 )
             elif bw < V and (norm or triton.cdiv(V, bw) * num_segs * H > cus):
                 # Full V row per program: needed by the norm, or to fit one wave.
@@ -2052,12 +2084,12 @@ def flash_kda_fwd(
                 # The scan in the same launch, in 16-column V slices.
                 nsegs = tuple(map(len, seg_lens))
                 bv = 16
-                tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev)
+                tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
                 if nscan > plan.kwargs["SCAN_MAX_PROGS_PER_CU"] * cus:
                     bv = 32
-                    tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev)
+                    tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
                 n_fl = rmax * (num_segs + N) * H * (V // bv) * sched.num_warps
-                sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32)
+                sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32, scope)
                 h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.bfloat16)
                 arch_args["scf"] = {
                     "tab": tab,
