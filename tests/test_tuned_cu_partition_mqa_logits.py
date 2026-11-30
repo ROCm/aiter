@@ -73,3 +73,47 @@ def test_paged_mqa_logits_lookup(device, monkeypatch, cu_nums, batch, expected):
     config = paged_mqa_logits.get_paged_mqa_logits_config(batch, *shape)
     paged_mqa_logits.get_paged_mqa_logits_config.cache_clear()
     assert config["backend"] == expected
+
+
+def _mqa_backend():
+    return mqa_logits.get_mqa_logits_config(256, 1024, 32, 128)["backend"]
+
+
+def _paged_mqa_backend():
+    config = paged_mqa_logits.get_paged_mqa_logits_config(1, 1, 32, 128, 64, True)
+    return config["backend"]
+
+
+def _clear_caches():
+    mqa_logits.get_mqa_logits_config.cache_clear()
+    paged_mqa_logits.get_paged_mqa_logits_config.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "module, shape, lens, backend",
+    [
+        (mqa_logits, (32, 128), (1024, 256), _mqa_backend),
+        (paged_mqa_logits, (1, 32, 128, 64, True), 1, _paged_mqa_backend),
+    ],
+)
+def test_lookup_follows_the_current_device(monkeypatch, module, shape, lens, backend):
+    """One process on an MI355X (device 0) and an MI355X DPX partition (device 1)."""
+    devices = {0: (256,), 1: MI355X_DPX}
+    current = [0]
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(module, "get_cu_num", lambda: devices[current[0]][0])
+    table = {
+        ("gfx950", 256, *shape): {lens: {"backend": "full_chip"}},
+        ("gfx950", 128, *shape): {lens: {"backend": "own"}},
+    }
+    monkeypatch.setattr(module, "_load_tuned_table", lambda: table)
+    _clear_caches()
+    try:
+        assert backend() == "full_chip"
+        current[0] = 1
+        assert backend() == "own"
+    finally:
+        _clear_caches()

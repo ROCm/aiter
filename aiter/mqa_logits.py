@@ -92,7 +92,6 @@ def _nearest_below(values, x: int) -> int:
     return max(below) if below else min(values)
 
 
-@functools.lru_cache(maxsize=4096)
 def get_mqa_logits_config(
     seq_len: int, seq_len_kv: int, heads: int, head_dim: int
 ) -> dict:
@@ -101,7 +100,12 @@ def get_mqa_logits_config(
     The rows of all CU counts of get_tuned_cu_nums() take part in the nearest
     match. At the same sequence lengths, the row of the device CU count wins.
     """
-    gfx, cu_num = get_gfx_runtime(), get_cu_num()
+    return _mqa_logits_config(get_cu_num(), seq_len, seq_len_kv, heads, head_dim)
+
+
+@functools.lru_cache(maxsize=4096)
+def _mqa_logits_config(cu_num, seq_len, seq_len_kv, heads, head_dim) -> dict:
+    gfx = get_gfx_runtime()
     table = _load_tuned_table()
     rows = {}
     for tuned_cu in reversed(get_tuned_cu_nums(cu_num)):
@@ -124,6 +128,9 @@ def get_mqa_logits_config(
             f"from {source} in {AITER_CONFIGS.AITER_CONFIG_MQA_LOGITS_FILE}"
         )
     return dict(config)
+
+
+get_mqa_logits_config.cache_clear = _mqa_logits_config.cache_clear
 
 
 def reload_tuned_table() -> None:

@@ -127,7 +127,6 @@ def _load_tuned_table() -> dict[tuple, dict]:
     return table
 
 
-@functools.lru_cache(maxsize=1024)
 def get_paged_mqa_logits_config(
     batch_size: int,
     next_n: int,
@@ -141,7 +140,16 @@ def get_paged_mqa_logits_config(
     The rows of all CU counts of get_tuned_cu_nums() take part in the nearest
     match. At the same batch size, the row of the device CU count wins.
     """
-    gfx, cu_num = get_gfx_runtime(), get_cu_num()
+    return _paged_mqa_logits_config(
+        get_cu_num(), batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _paged_mqa_logits_config(
+    cu_num, batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
+) -> dict:
+    gfx = get_gfx_runtime()
     table = _load_tuned_table()
     key = (next_n, heads, head_dim, kv_block_size, bool(preshuffle))
     rows = {}
@@ -171,6 +179,9 @@ def get_paged_mqa_logits_config(
             f"in {AITER_CONFIGS.AITER_CONFIG_PAGED_MQA_LOGITS_FILE}"
         )
     return dict(config)
+
+
+get_paged_mqa_logits_config.cache_clear = _paged_mqa_logits_config.cache_clear
 
 
 def reload_tuned_table() -> None:
