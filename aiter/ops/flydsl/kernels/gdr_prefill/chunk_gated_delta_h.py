@@ -66,6 +66,7 @@ def compile_chunk_gated_delta_h(
     SCHED_GFX942: bool = False,
     G_HEAD_MAJOR: bool = False,
     BF16_CONVERT_TRUNC: bool = _BF16_CONVERT_TRUNC_DEFAULT,
+    NUM_XCDS: int = 0,
 ):
     """Compile the GDN K5 kernel into the @flyc.jit launcher below.
 
@@ -73,6 +74,10 @@ def compile_chunk_gated_delta_h(
     on store); the f32 accumulator and the LDS layouts are unchanged.
 
     ``SNAPSHOT_DTYPE_BF16=False`` writes fp32 snapshots in two half-BV LDS rounds.
+
+    ``NUM_XCDS > 0`` renumbers workgroups so the V blocks of one (sequence,
+    head) run on one of ``NUM_XCDS`` XCDs and share its L2 for their common
+    w / k loads. Default off, which leaves the GDN callers' code unchanged.
     """
     # BT=64 is baked into the wave mapping / load batching / BT_STEPS, gated_v
     # alias-reuses h_state panel 1, and the LDS layout is validated at K=V=128.
@@ -168,8 +173,26 @@ def compile_chunk_gated_delta_h(
         # sequence count itself is carried by the grid.y extent.
         N_val: fx.Int32,
     ):
-        i_v = fx.block_idx.x
-        i_nh = fx.block_idx.y
+        if const_expr(NUM_XCDS > 0):
+            # Dispatch puts linear workgroup p on XCD p % NUM_XCDS; remap so
+            # each XCD gets a contiguous range of (state, V block) programs.
+            NV = V // BV
+            n_pid = fx.Int32(fx.grid_dim.y) * NV
+            pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
+            per_xcd = (n_pid + (NUM_XCDS - 1)) // NUM_XCDS
+            tall = n_pid % NUM_XCDS
+            tall = (tall == 0).select(fx.Int32(NUM_XCDS), tall)
+            xcd = pid % NUM_XCDS
+            local = pid // NUM_XCDS
+            pid = (xcd < tall).select(
+                xcd * per_xcd + local,
+                tall * per_xcd + (xcd - tall) * (per_xcd - 1) + local,
+            )
+            i_v = pid % NV
+            i_nh = pid // NV
+        else:
+            i_v = fx.block_idx.x
+            i_nh = fx.block_idx.y
         i_n = i_nh // H
         i_h = i_nh % H
 

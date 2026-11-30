@@ -28,6 +28,7 @@ contract; ``CHUNK_BWD_FUSES`` names the prologues it handles in kernel.
 from __future__ import annotations
 
 import csv
+import functools
 import os
 
 import torch
@@ -46,7 +47,6 @@ from .kernels.kda_chunk_bwd import (
 )
 from .kernels.tensor_shim import _run_compiled
 from .linear_attention_prefill_kernels import (
-    _get_or_compile_opt,
     _is_gfx942,
     _placeholder_pair,
 )
@@ -92,6 +92,9 @@ DEFAULT_DHU_BV = 64
 # (32 on dense B = 1) at every bench shape; the products are per V column, so
 # the outputs do not depend on it.
 DEFAULT_FWD_H_BV = 64
+# XCDs of the device (gfx942 / gfx950: 8); fwd_h keeps the V blocks of one
+# state on one XCD so they share its L2.
+_NUM_XCDS = 8
 _TUNED = None
 
 
@@ -271,6 +274,36 @@ class _Varlen:
         self.NT = chunk_indices.shape[0]
 
 
+@functools.cache
+def _compile_fwd_h(K, V, BV, H, use_h0, is_varlen, num_xcds):
+    """The GDN K5 kernel in KDA's configuration: per-channel decay only
+    (``USE_GK``), log2 gates, token-major w / u, RNE bf16, bf16 snapshots, no
+    final state; plus the KDA-only XCD remap."""
+    from .kernels.gdr_prefill import compile_chunk_gated_delta_h
+
+    return compile_chunk_gated_delta_h(
+        K=K,
+        V=V,
+        BT=BT,
+        BV=BV,
+        H=H,
+        Hg=H,
+        USE_G=False,
+        USE_GK=True,
+        USE_INITIAL_STATE=use_h0,
+        STORE_FINAL_STATE=False,
+        SAVE_NEW_VALUE=True,
+        IS_VARLEN=is_varlen,
+        WU_CONTIGUOUS=False,
+        STATE_DTYPE_BF16=False,
+        SNAPSHOT_DTYPE_BF16=True,
+        G_IS_LOG2_SCALED=True,
+        SCHED_GFX942=_is_gfx942(),
+        BF16_CONVERT_TRUNC=False,
+        NUM_XCDS=num_xcds,
+    )
+
+
 def kda_bwd_fwd_h_flydsl(
     kg, w, u, g_cumsum, initial_state, state_v_first, cu_seqlens=None, bv=None
 ):
@@ -304,25 +337,14 @@ def kda_bwd_fwd_h_flydsl(
             h0 = h0.transpose(-1, -2)
         h0 = h0.contiguous()
     BV = bv or DEFAULT_FWD_H_BV
-    launch_fn = _get_or_compile_opt(
+    launch_fn = _compile_fwd_h(
         K,
         V,
-        BT,
         BV,
         H,
-        H,
-        False,  # use_g: KDA's decay is per channel only
-        True,  # use_gk
         h0 is not None,
-        False,  # store_fs
-        True,  # save_vn
         is_varlen,
-        False,  # wu_contig: w/u are token-major
-        state_bf16=False,
-        g_log2_scaled=True,
-        sched_gfx942=_is_gfx942(),
-        bf16_convert_trunc=False,
-        snapshot_bf16=True,
+        _NUM_XCDS,
     )
     h = kg.new_empty(B, NT, H, V, K)
     v_new = kg.new_empty(B, H, T, V)
