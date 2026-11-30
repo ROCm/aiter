@@ -417,7 +417,9 @@ __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
     const int* const e = kargs.table + 4 * (slot / tiles_m);
     const int group = e[0], rows = e[2];
     if (group < 0 || (rows == 0 && !kargs.write_empty)) return {-1, 0, 0, 0};   // empty: C_g = src_g (or 0)
-    return {(slot % tiles_m) * T::B_M, kargs.m, group, 0, e[1], rows, e[3] & 0xffff, e[3] >> 16};
+    const unsigned segs = static_cast<unsigned>(e[3]);   // unsigned: nseg takes all of the high 16 bits
+    return {(slot % tiles_m) * T::B_M, kargs.m, group, 0, e[1], rows, static_cast<int>(segs & 0xffff),
+            static_cast<int>(segs >> 16)};
 }
 
 // K-grouped plan (one workgroup): table = full seg_len segments [0, full_items), then the remainder of each group
@@ -434,7 +436,7 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_gro
         e[1] = row0;
         e[2] = rows < in ? rows : in;
         if (e[2] > k.max_rows) __builtin_trap();   // a segment past the 32-bit offsets: fail loudly
-        e[3] = seg | (nseg << 16);
+        e[3] = static_cast<int>(static_cast<unsigned>(seg) | (static_cast<unsigned>(nseg) << 16));
     };
     int off = 0, full = 0;   // rows / full segments of the previous chunks of NT groups
     for (int base = 0; base < k.groups; base += NT) {
@@ -457,7 +459,10 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_gro
             const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
             const int rem = rows - f * k.seg_len;
             const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
-            for (int s = 0; s < f && full_g + s < k.full_items; ++s)
+            // More full segments than R holds (the groups sum past R): a later segment would wait for a
+            // dropped one forever, so fail loudly.
+            if (full_g + f > k.full_items) __builtin_trap();
+            for (int s = 0; s < f; ++s)
                 entry(full_g + s, g, off_g + s * k.seg_len, k.seg_len, s, nseg);
             entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + f * k.seg_len, rem, f, nseg);
         }
@@ -591,7 +596,9 @@ struct a8w8_bs_tile_view_t {
     int seg, nseg;
 };
 
-// One tile of C, operand layouts by storage (A_T / B_T); VOFS: whole offset bounds-checked (K-grouped).
+// One tile of C, operand layouts by storage (A_T / B_T). VOFS (K-grouped): the A / B copies pass their whole
+// offset as the vector offset; otherwise the tile's part is the scalar offset. Either way the buffer load
+// checks vector + scalar offset against the view's range, so rows past the view read 0.
 template<class Traits, bool VOFS = false>
 __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_tile_view_t& v, char* smem) {
     using namespace opus;

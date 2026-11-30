@@ -150,7 +150,7 @@ struct opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950 {
     int groups;                         // G
     int seg_len;                        // rows per full segment (multiple of OPUS_A8W8_BS_GROUP_ALIGN)
     int rows;                           // R
-    int full_items;                     // full-segment slots (>= the number of full segments)
+    int full_items;                     // full-segment slots (>= the number of full segments; fewer: trap)
     int turn_count;
     int max_rows;                       // the most rows a segment may have (32-bit offsets); more: trap
 };

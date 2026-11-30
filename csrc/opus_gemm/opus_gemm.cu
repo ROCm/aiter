@@ -595,7 +595,7 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
               entry, ": x_scale must be [", masked ? "G, max_m" : "M", ", K/128], w_scale [G, N/128, K/128]");
   AITER_CHECK(group.size(0) == (masked ? G : M), entry, ": the group tensor must have ",
               masked ? "G" : "M", " entries");
-  AITER_CHECK(K % 128 == 0, entry, ": K=", K, " must be a multiple of 128");
+  AITER_CHECK(K > 0 && K % 128 == 0, entry, ": K=", K, " must be a positive multiple of 128");
   AITER_CHECK(N % k.b_n == 0, entry, ": N=", N, " must be a multiple of ", k.b_n);
   AITER_CHECK(masked || M % OPUS_A8W8_BS_GROUP_ALIGN == 0, entry, ": contiguous M=", M,
               " must be a multiple of ", OPUS_A8W8_BS_GROUP_ALIGN);
@@ -766,8 +766,10 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(
   const int64_t full_items = R / seg;
   const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   const int64_t items = full_items + G;
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 65536, entry,
-              ": grid too large");
+  // The plan table packs a segment's index and its group's segment count (<= full_items + 1) in 16 bits each.
+  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX, entry, ": grid too large");
+  AITER_CHECK(full_items < 65535, entry, ": seg_len=", seg_len, " splits R=", R, " into ", full_items,
+              " segments, at most 65534");
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
               4 * items + turn_count, " int32 entries, got ", workspace.size(0));
 
