@@ -43,7 +43,28 @@ CHE_OFF = CPF_OFF + CPF_WGS * CPF_Q * WORLD
 CHQ_MAX = 16
 CHC_OFF = CHE_OFF + 64
 CHF_OFF = CHC_OFF + 64 * CHQ_MAX
-FLAG_WORDS = CHF_OFF + 64 * CHQ_MAX * WORLD
+# own (per-owner readiness instead of the end sync + grid barrier): per-slot call counter, per-(slot, chunk, source
+# rank) chunk-ready flags of own's cpq, per-(slot, owner rank, reduce-scatter workgroup) "reduce-scatter done" flags
+# pushed by the owner, per-(slot, bpre helper) "bank partials done" flags
+OWN_RS, OWN_H = 256, 1024
+SCNT_OFF = CHF_OFF + 64 * CHQ_MAX * WORLD
+OCHF_OFF = SCNT_OFF + 64
+OWNF_OFF = OCHF_OFF + 64 * CHQ_MAX * WORLD
+HF_OFF = OWNF_OFF + 64 * WORLD * OWN_RS
+# gs (gather stream on top of own): per-(slot, copier workgroup) progress word epoch * 1024 + chunks done
+GP_OFF = HF_OFF + 64 * OWN_H
+# ts (diagnostic): per-workgroup s_memrealtime stamps of the fused kernel, [workgroup][8 events] i64 (word offset even)
+TS_OFF, TS_EV = GP_OFF + 64 * OWN_RS, 8
+# own=2: per-(slot, owner rank) reduce-scatter arrival counters (remote atomics by the owner's reduce-scatter
+# workgroups), per-slot helper arrival counter, per-(slot, chunk) gs copier arrival counters
+OCNT_OFF = TS_OFF + NB * TS_EV * 2
+HCNT_OFF = OCNT_OFF + 64 * WORLD
+GCNT_OFF, GCNT_Q = HCNT_OFF + 64, 1024
+# gsd: per-slot work-grab counter of the gs copiers (dynamic chunk items)
+GRAB_OFF = GCNT_OFF + 64 * GCNT_Q
+# rsd: per-slot work-grab counter of the reduce-scatter workgroups (dynamic iteration items)
+RGRAB_OFF = GRAB_OFF + 64
+FLAG_WORDS = RGRAB_OFF + 64
 
 
 def _ld16(base_i64, pack):

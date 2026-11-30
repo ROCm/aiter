@@ -56,7 +56,7 @@ GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
 # data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
 # CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -226,6 +226,7 @@ class Worker:
         if "short_rows" in faults:
             n = M - WORLD
         dm = int(cfg.get("data_mem", 0))
+        assert not knobs.get("own") or dm == 1, "own: light sync on the uncached data heap (data_mem=1)"
         if dm not in self.fzs:  # collective: every rank builds it on the same call
             from fused_ar_attnres_flydsl import FusedARAttnRes
             self.fzs[dm] = FusedARAttnRes(self.group, self.dev, self.rank, self.maxM * H, world=WORLD,
@@ -475,6 +476,25 @@ class Worker:
         torch.cuda.synchronize(self.dev)
         return hashes
 
+    def tsdump(self, key, prob, inner):
+        """ts diagnostic: warm replays, then one call with the stamp region zeroed; returns [nwg][TS_EV] stamps"""
+        torch = self.torch
+        from ar_2stage_flydsl import TS_EV, TS_OFF
+        g1, gI, _n = self._graphs(key, tuple(prob), max(inner, 1))
+        for _ in range(3):
+            gI.replay()
+        cfg = self.engines[key]
+        fz = self.fzs[int(cfg.get("data_mem", 0))]
+        nwg = int(cfg["nwg"])
+        reg = fz.flags[TS_OFF:TS_OFF + nwg * TS_EV * 2]
+        torch.cuda.synchronize(self.dev)
+        reg.zero_()
+        torch.cuda.synchronize(self.dev)
+        self.dist.barrier(group=self.group)
+        gI.replay()  # back-to-back calls: the stamps left are the last call's (steady state, ranks in step)
+        torch.cuda.synchronize(self.dev)
+        return reg.view(torch.int64).view(nwg, TS_EV).cpu().tolist()
+
     def drop_graphs(self, keep):
         for gk in [gk for gk in self.graphs if gk[0] not in keep]:
             del self.graphs[gk]
@@ -497,6 +517,8 @@ def _execute(w, cmd):
                                                      cmd["inner"], cmd["orders"])}
         if op == "stress":
             return {"ok": True, "hashes": w.stress(cmd["keys"], cmd["prob"], cmd["iters"], cmd["inner"])}
+        if op == "ts":
+            return {"ok": True, "ts": w.tsdump(cmd["key"], cmd["prob"], cmd["inner"])}
         if op == "drop_graphs":
             return {"ok": w.drop_graphs(set(cmd["keep"]))}
         if op == "stop":
@@ -963,6 +985,22 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok10)
+    if name == "k11":
+        # round 12 (iter_004): k10 plus own (per-owner readiness instead of the end sync + grid barrier, light sync
+        # as lsync; needs data_mem=1, row_map=2 with nwg / p2_wgs multiples of 4, so no stag, no lsync)
+        k10 = build_space("k10", M)
+        params = tuple(k10.params) + (Param.boolean("own"),)
+
+        def ok11(c):
+            if c["own"]:
+                if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or int(c["stag"]):
+                    return False
+                if int(c["nwg"]) % 4 or int(c["p2_wgs"]) % 4:
+                    return False
+                c = dict(c, lsync=3 if (c["bpre"] and not c["ws_uc"]) else 2)  # own's sync needs what lsync needs
+            return k10._is_valid(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok11)
     raise ValueError(name)
 
 
@@ -1039,6 +1077,8 @@ def controller_main(comm, args):
         diag(ctl, args, log)
     elif args.mode == "stress":
         stress(ctl, args, log)
+    elif args.mode == "ts":
+        tsmode(ctl, args, log)
     elif args.mode == "compile":
         for s in args.configs:
             cfg = parse_cfg(s, args.M)
@@ -1183,6 +1223,44 @@ def diag(ctl, args, log):
     json.dump(res, open(os.path.join(args.out_dir, "diag.json"), "w"), indent=1)
 
 
+def tsmode(ctl, args, log):
+    """ts diagnostic (kernel knob ts=1 added to every config): per-workgroup stamps of one call after warm replays,
+    per rank relative to its earliest kernel start; groups: reduce-scatter workgroups and the others. Never a result."""
+    out = []
+    names = {0: "start", 1: "startsync", 2: "rs/bpre done", 3: "phase2 start", 4: "end", 5: "copy done"}
+    for s_ in args.configs:
+        cfg = dict(parse_cfg(s_, args.M), ts=1)
+        k = cfg_key(cfg)
+        ok, why, _r = ctl.ensure(k, cfg)
+        log(f"ts {k}: gate ok={ok} {why}")
+        if not ok:
+            continue
+        for rep in range(max(1, args.rounds)):
+            res = ctl.comm.run({"op": "ts", "key": k, "prob": list(ctl.prob), "inner": args.inner})
+            if not all(r.get("ok") for r in res):
+                log(f"ts failed {[r.get('detail') for r in res]}")
+                break
+            nwg, rsw, rso = int(cfg["nwg"]), int(cfg.get("rs_wgs", 0)) or int(cfg["nwg"]), int(cfg.get("rs_off", 0))
+            for rk, r in enumerate(res):
+                ts = r["ts"]
+                t0 = min(t[0] for t in ts)
+                span = (max(t[4] for t in ts) - t0) / 100.0
+                line = [f"ts {k} rep{rep} rank{rk} span {span:7.1f}us"]
+                for gname, sel in (("rs", lambda b: rso <= b < rso + rsw), ("oth", lambda b: not (rso <= b < rso + rsw))):
+                    rows = [ts[b] for b in range(nwg) if sel(b)]
+                    if not rows:
+                        continue
+                    parts = []
+                    for ev in (5, 1, 2, 3, 4):
+                        v = sorted((t[ev] - t0) / 100.0 for t in rows if t[ev])
+                        if v:
+                            parts.append(f"{names[ev]} {v[0]:.1f}/{v[len(v) // 2]:.1f}/{v[-1]:.1f}")
+                    line.append(f"  [{gname} n={len(rows)}] " + "; ".join(parts))
+                log("\n".join(line))
+                out.append({"key": k, "rep": rep, "rank": rk, "ts": ts})
+    json.dump(out, open(os.path.join(args.out_dir, "ts.json"), "w"))
+
+
 def tune_round(ctl, args, log):
     from aiter.utility.tuning_search import Budget, Fidelity, tune
 
@@ -1269,7 +1347,7 @@ def rank_main(rank, args, init_method):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag", "stress"), default="tune")
+    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag", "stress", "ts"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--nvb", type=int, default=8)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1004, 12])
