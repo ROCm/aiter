@@ -42,6 +42,7 @@ __all__ = [
     "KERNEL_VARIANTS",
     "compile_fp8_mqa_logits",
     "flydsl_fp8_mqa_logits",
+    "variant_supported",
 ]
 
 # Default KV tile width (columns processed per inner-loop iteration).
@@ -227,8 +228,9 @@ def _auto_num_splits(
 # the atom and tile width both vary, and every other knob of the two builders
 # has a segment too, so a gfx950 tag *is* a config:
 #     "mfma<MxNxK>_bkv<B>_r<RPB>_w<WPB>"         direct load
-#     "[_lds<NB>[_pd<PD>][_swp][_rs][_ls][_ts][_dg]]"
-#                                                LDS pipeline (PD default 2)
+#     "[_lds<NB>[_pd<PD>][_swp][_rs][_ls][_ts][_dg][_ig]]"
+#                                                LDS pipeline (PD default 2;
+#                                                _ig: sw_pipe iglp_opt at any WPB)
 #     "[_h<fma|fma2>]"                           head_acc (default add)
 #     "[_wpe<N>]"                                waves_per_eu hint (default 2)
 #     "[_ns<N>]"                                 fixed grid.y KV split
@@ -258,6 +260,7 @@ def _mk_builder(
     head_acc="add",
     tile_skip=False,
     dma_guard=False,
+    force_iglp=False,
 ):
     """Registry entry factory.
 
@@ -295,6 +298,7 @@ def _mk_builder(
             lds_scales=lds_scales,
             tile_skip=tile_skip,
             dma_guard=dma_guard,
+            force_iglp=force_iglp,
         )
     return builder, mfma
 
@@ -322,16 +326,41 @@ def _variant_lds_bytes(tag, head_size):
     return int(m.group("lds")) * (bkv * head_size + scale_bytes)
 
 
+def _variant_wait_vmcnt(tag, head_size):
+    """The ``s_waitcnt vmcnt`` an ``_lds`` ``tag``'s kernel leaves outstanding at
+    ``head_size``: the DMAs of the ``PD - 1`` tiles queued behind the one being
+    read (0: direct load). Mirrors ``_build_kernel_mfma_lds_pipe``."""
+    m = _TAG_RE.match(tag)
+    if m is None or not m.group("lds"):
+        return 0
+    bkv = int(m.group("bkv")) if m.group("bkv") else _BLOCK_KV
+    kv_dmas = bkv * head_size // (64 * int(m.group("wpb")) * 16)
+    scale_dmas = -(-bkv // 64) if m.group("ls") else 0
+    return (int(m.group("pd") or 2) - 1) * (kv_dmas + scale_dmas)
+
+
+# The largest count the gfx9 ``s_waitcnt vmcnt`` encoding holds.
+_MAX_VMCNT = 63
+
+
 def _variant_supports(tag, num_heads, head_size):
-    """Whether ``tag``'s MFMA atom tiles ``num_heads`` x ``head_size`` and its
-    LDS slots fit."""
+    """Whether ``tag``'s MFMA atom tiles ``num_heads`` x ``head_size``, its LDS
+    slots fit and its pipeline's vmcnt fits the encoding."""
     if _variant_builder(tag) is None:
         return False
     return (
         num_heads % _VARIANT_MFMA_M[tag] == 0
         and head_size % _VARIANT_MFMA_K[tag] == 0
         and _variant_lds_bytes(tag, head_size) <= get_lds_capacity_bytes(_ARCH)
+        and _variant_wait_vmcnt(tag, head_size) <= _MAX_VMCNT
     )
+
+
+def variant_supported(tag, num_heads, head_size):
+    """Whether ``tag`` builds and runs at ``num_heads`` x ``head_size`` on this
+    arch: a registered gfx942 tag, or any tag in the gfx950 grammar, whose
+    MFMA atom tiles the problem and whose LDS slots and vmcnt fit."""
+    return _variant_supports(tag, num_heads, head_size)
 
 
 if _ARCH == "gfx942":
@@ -351,7 +380,7 @@ _TAG_RE = re.compile(
     r"^mfma(?P<shape>\d+x\d+x\d+)?(?:_bkv(?P<bkv>\d+))?"
     r"_r(?P<rpb>\d+)_w(?P<wpb>\d+)"
     r"(?:_lds(?P<lds>\d+)(?:_pd(?P<pd>\d+))?(?P<swp>_swp)?(?P<rs>_rs)?(?P<ls>_ls)?"
-    r"(?P<ts>_ts)?(?P<dg>_dg)?)?"
+    r"(?P<ts>_ts)?(?P<dg>_dg)?(?P<ig>_ig)?)?"
     r"(?:_h(?P<ha>fma2?))?(?:_wpe(?P<wpe>\d+))?(?:_ns(?P<ns>\d+))?$"
 )
 
@@ -405,6 +434,7 @@ def _variant_builder(tag):
                 head_acc=m.group("ha") or "add",
                 tile_skip=bool(m.group("ts")),
                 dma_guard=bool(m.group("dg")),
+                force_iglp=bool(m.group("ig")),
             )
         }
     )
@@ -426,20 +456,23 @@ class _Route:
 # shortest first, then by seq_len_kv within one seq_len bound, the last of each
 # unbounded. A route is tuned at the class's own (num_heads, head_size): other
 # sizes that map to the class run untuned and may spill.
-_GFX950_LARGE_HEAD_FALLBACK = "mfma32x32x64_bkv64_r1_w4_lds2_rs_hfma_wpe4"
+# Every head_size > 128 takes the fallback. Its waves_per_eu 1 leaves it the
+# whole register file: spill-free up to head_size 512 (at 1024 the Q fragments
+# of 64+ heads alone exceed it).
+_GFX950_LARGE_HEAD_FALLBACK = "mfma32x32x64_bkv64_r1_w4_lds2_rs_hfma_wpe1"
 _GFX950_ROUTES = {
     (32, 64): (
         _Route(256, "mfma32x32x64_bkv64_r1_w1_lds4_pd1_swp_rs_hfma_wpe3", 4096),
         _Route(256, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_hfma"),
         _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_hfma_wpe1", 4096),
-        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds3_swp_rs_hfma"),
+        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds3_swp_rs_hfma_ns16"),
         _Route(None, "mfma32x32x64_bkv64_r1_w4_lds4_rs_hfma_wpe1"),
     ),
     (32, 128): (
         _Route(256, "mfma32x32x64_bkv64_r1_w1_lds4_pd1_rs_hfma_wpe3", 4096),
-        _Route(256, "mfma32x32x64_bkv64_r1_w4_lds2_rs_hfma_wpe4"),
-        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_hfma_wpe1", 4096),
-        _Route(2048, "mfma32x32x64_bkv64_r1_w4_lds2_rs_hfma_wpe4"),
+        _Route(256, "mfma32x32x64_bkv64_r1_w4_lds3_rs_hfma_wpe4"),
+        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_ig_hfma_wpe1", 4096),
+        _Route(2048, "mfma32x32x64_bkv64_r1_w4_lds3_rs_hfma_wpe4"),
         _Route(None, "mfma16x16x128_bkv64_r1_w4_lds2_pd1_swp_rs_ls_hfma2_wpe3", 4096),
         _Route(None, "mfma32x32x64_bkv128_r1_w4_lds3_swp_rs_hfma"),
     ),
@@ -447,15 +480,15 @@ _GFX950_ROUTES = {
         _Route(256, "mfma32x32x64_bkv64_r1_w1_lds3_pd1_rs_hfma", 4096),
         _Route(256, "mfma32x32x64_bkv128_r1_w1_lds2_pd1_swp_rs_hfma_wpe1"),
         _Route(2048, "mfma32x32x64_bkv64_r1_w1_lds3_swp_rs_hfma_wpe4", 4096),
-        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_hfma_wpe1"),
+        _Route(2048, "mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_ig_hfma_wpe1"),
         _Route(None, "mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_ts_dg_hfma_wpe1", 4096),
         _Route(None, "mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_hfma_wpe1"),
     ),
     (64, 128): (
         _Route(256, "mfma32x32x64_bkv64_r1_w1_lds4_pd1_swp_rs_hfma_wpe3", 4096),
-        _Route(256, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_hfma_wpe1"),
+        _Route(256, "mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_ig_hfma_wpe1"),
         _Route(2048, "mfma32x32x64_bkv64_r1_w1_lds2_pd1_swp_rs_hfma_wpe1", 4096),
-        _Route(2048, "mfma32x32x64_bkv64_r2_w1_lds2_swp_rs_hfma_wpe1"),
+        _Route(2048, "mfma32x32x64_bkv64_r2_w1_lds2_swp_rs_hfma_wpe1_ns32"),
         _Route(None, "mfma32x32x64_bkv128_r1_w4_lds3_swp_rs_hfma", 4096),
         _Route(None, "mfma32x32x64_bkv64_r1_w4_lds4_rs_ts_hfma_wpe1"),
     ),
@@ -489,6 +522,97 @@ for _routes in _GFX950_ROUTES.values():
         ), f"seq_len_kv bounds must increase and end unbounded: {_kv}"
 
 
+# Fixed grid.y splits for long KV (seq_len_kv > 4096) per route,
+# (tag, num_heads, head_size) -> ((max_seq_len, splits with clean_logits,
+# splits without), ...), shortest first, the last unbounded (None); 0 keeps the
+# tag's _ns<N>, else the split policy. The policy sizes splits for full-KV
+# windows and under-splits long uneven ones (misaligned, cp); without
+# clean_logits an empty block costs only its launch, so that column may split
+# differently. Keyed on the route's own (num_heads, head_size), like the routes.
+_GFX950_ROUTE_SPLITS = {
+    ("mfma32x32x64_bkv64_r1_w4_lds3_rs_hfma_wpe4", 32, 128): (
+        (64, 32, 32),
+        (256, 16, 16),
+        (384, 0, 0),
+        (512, 0, 15),
+        (1024, 16, 8),
+        (2048, 16, 0),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_ig_hfma_wpe1", 64, 64): (
+        (384, 0, 0),
+        (512, 0, 9),
+        (1024, 16, 12),
+        (2048, 16, 4),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv128_r1_w4_lds3_pd1_swp_rs_ig_hfma_wpe1", 64, 128): (
+        (64, 16, 16),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv128_r1_w4_lds4_swp_rs_hfma_wpe1", 128, 64): (
+        (384, 0, 0),
+        (512, 8, 8),
+        (1024, 16, 6),
+        (2048, 8, 8),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv64_r1_w4_lds4_rs_hfma_wpe1", 128, 128): (
+        (512, 0, 0),
+        (1024, 8, 4),
+        (2048, 16, 2),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv128_r1_w4_lds3_swp_rs_hfma_ns16", 32, 64): (
+        (1024, 0, 0),
+        (2048, 0, 8),
+        (None, 0, 0),
+    ),
+    ("mfma32x32x64_bkv64_r2_w1_lds2_swp_rs_hfma_wpe1_ns32", 64, 128): (
+        (512, 16, 16),
+        (1024, 0, 0),
+        (2048, 16, 16),
+        (None, 0, 0),
+    ),
+}
+
+
+# Routes that keep LLVM's SLP vectorizer, which is off for every other gfx950
+# kernel: it packs the head-sum chains into v_pk_*_f32, which cannot issue
+# under an in-flight MFMA. These routes are faster with it.
+_GFX950_SLP_ON = {
+    ("mfma32x32x64_bkv64_r1_w4_lds4_rs_hfma_wpe1", 128, 128),
+    ("mfma32x32x64_bkv64_r1_w4_lds4_rs_hfma_wpe1", 128, 64),
+    ("mfma32x32x64_bkv128_r1_w4_hfma_wpe1", 128, 64),
+    ("mfma32x32x64_bkv64_r1_w1_lds3_pd1_rs_hfma", 64, 64),
+}
+# LLVM options that turn the SLP vectorizer off.
+_SLP_OFF_LLVM_OPTIONS = {"slp-threshold": 100000}
+
+_ROUTED = {(r.tag, *size) for size, routes in _GFX950_ROUTES.items() for r in routes}
+for _key in (*_GFX950_ROUTE_SPLITS, *_GFX950_SLP_ON):
+    assert _key in _ROUTED, f"per-route entry {_key} names no route"
+
+
+def _fixed_num_splits(variant, num_heads, head_size, seq_len, seq_len_kv, clean_logits):
+    """A fixed grid.y split, or None for the split policy: the route's
+    ``_GFX950_ROUTE_SPLITS`` row at ``seq_len_kv > 4096``, else the tag's
+    ``_ns<N>``; never thinner than ``min_tiles_per_split`` tiles of the full KV
+    extent."""
+    ns = None
+    rows = _GFX950_ROUTE_SPLITS.get((variant, num_heads, head_size))
+    if rows is not None and seq_len_kv > 4096:
+        ns = next(
+            c if clean_logits else n for q, c, n in rows if q is None or seq_len <= q
+        )
+    if not ns:
+        _, ns = _variant_launch_knobs(variant)
+    if not ns:
+        return None
+    bkv, _ = _parse_variant(variant)
+    return min(ns, max(1, (seq_len_kv // bkv) // _split_policy().min_tiles_per_split))
+
+
 def _auto_variant(seq_len, seq_len_kv, num_heads, head_size=128):
     """Pick a variant from the problem shape.
 
@@ -505,9 +629,9 @@ def _auto_variant(seq_len, seq_len_kv, num_heads, head_size=128):
         32x32x64 atom (K=64), except in the 128 head_size class, where a
         16x16x128 atom (K=128) is also allowed: head sizes are powers of two,
         so every head_size >= 128 is a multiple of 128. Routes are tuned at
-        head_size 64 and 128; a route whose LDS slots do not fit the device
-        at a larger head_size (``_variant_lds_bytes``) is skipped, and
-        ``_GFX950_LARGE_HEAD_FALLBACK`` is used if none fits.
+        head_size 64 and 128 only; at a larger head_size several of them spill
+        or overflow vmcnt, so every head_size > 128 takes
+        ``_GFX950_LARGE_HEAD_FALLBACK``.
     """
     if _ARCH == "gfx942":
         rpb2_min_elems = 2**19
@@ -522,21 +646,15 @@ def _auto_variant(seq_len, seq_len_kv, num_heads, head_size=128):
         wpb = 2 if (seq_len >= 2048 and seq_len_kv >= 8192) else 4
         return f"mfma_r{rpb}_w{wpb}"
     if _ARCH == "gfx950":
+        if head_size > 128:
+            return _GFX950_LARGE_HEAD_FALLBACK
         h = 32 if num_heads <= 32 else (128 if num_heads >= 128 else 64)
-        routes = _GFX950_ROUTES[(h, 128 if head_size >= 128 else 64)]
-        # Routes are tuned at D=64/128; a larger head size may overflow a
-        # route's LDS slots (a build-time error), so the first admitted route
-        # whose slots fit is selected, else the fixed fallback.
+        routes = _GFX950_ROUTES[(h, 128 if head_size == 128 else 64)]
         return next(
-            (
-                r.tag
-                for r in routes
-                if (r.max_seq_len is None or seq_len <= r.max_seq_len)
-                and (r.max_seq_len_kv is None or seq_len_kv <= r.max_seq_len_kv)
-                and _variant_lds_bytes(r.tag, head_size)
-                <= get_lds_capacity_bytes(_ARCH)
-            ),
-            _GFX950_LARGE_HEAD_FALLBACK,
+            r.tag
+            for r in routes
+            if (r.max_seq_len is None or seq_len <= r.max_seq_len)
+            and (r.max_seq_len_kv is None or seq_len_kv <= r.max_seq_len_kv)
         )
     raise NotImplementedError(
         f"fp8_mqa_logits has no FlyDSL variants for arch {_ARCH!r}; "
@@ -553,6 +671,7 @@ def _auto_variants():
         ]
     elif _ARCH == "gfx950":
         tags = {r.tag for routes in _GFX950_ROUTES.values() for r in routes}
+        tags.add(_GFX950_LARGE_HEAD_FALLBACK)
         for t in tags:
             _variant_builder(t)
         return sorted(tags)
@@ -635,9 +754,11 @@ def compile_fp8_mqa_logits(
 ):
     """Return a cached, compiled FlyDSL launcher for the given shape config.
 
-    ``num_heads``/``head_size`` are compile-time constants (powers of two, D in
-    {64, 128}); ``variant`` is an ``mfma_r<RPB>_w<WPB>`` tag (see
-    ``KERNEL_VARIANTS``); ``convert_q_fn``/``convert_kv_fn`` mark an FP8 FN
+    ``num_heads``/``head_size`` are compile-time constants (powers of two that
+    the variant's MFMA atom tiles, see ``variant_supported``); ``variant`` is a
+    gfx942 ``mfma_r<RPB>_w<WPB>`` tag or a gfx950
+    ``mfma<MxNxK>_bkv<B>_r<RPB>_w<WPB>[...]`` tag (grammar above,
+    ``KERNEL_VARIANTS`` lists the routed ones); ``convert_q_fn``/``convert_kv_fn`` mark an FP8 FN
     operand whose -0 (0x80) byte the kernel patches to FNUZ +0.
     ``clean_logits`` selects whether the kernel also writes -inf to the
     out-of-window positions; like the convert flags it is a compile-time
@@ -664,6 +785,8 @@ def compile_fp8_mqa_logits(
     )
     hints, _ = _variant_launch_knobs(variant)
     launcher.compile_hints = {**_DEFAULT_COMPILE_HINTS, **hints}
+    if _ARCH == "gfx950" and (variant, num_heads, head_size) not in _GFX950_SLP_ON:
+        launcher.compile_hints["llvm_options"] = dict(_SLP_OFF_LLVM_OPTIONS)
     return launcher
 
 
@@ -779,8 +902,10 @@ def flydsl_fp8_mqa_logits(
     scalars = (int(seq_len), int(seq_len_kv), int(logits.stride(0)))
 
     with torch.cuda.device(Q.device.index):
-        # A tag's _ns<N> fixes the split; otherwise the arch's split policy.
-        _, num_splits = _variant_launch_knobs(variant)
+        # A route's fixed split or a tag's _ns<N>; otherwise the arch's split policy.
+        num_splits = _fixed_num_splits(
+            variant, num_heads, head_size, seq_len, seq_len_kv, clean_logits
+        )
         if num_splits is None:
             num_splits = _policy_num_splits(
                 launcher,
