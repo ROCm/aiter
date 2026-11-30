@@ -67,6 +67,18 @@ def _worker(rank):
             ar = qr.quick_all_reduce(inp)
             attn_res_hip(prefix_in, bank, cwf, owb, out, NVB, SE, OE, addend=ar, prefix_out=pout)
             return out
+    elif ARM == "prodca":
+        # what production really runs at the after-attention read for prefill M~4000 (profile pfprof_off_1128_1259):
+        # aiter CustomAllreduce 2-stage (exact bf16, 57 MB < its 64 MB cap) + sglang attn_res_hip (_agg_kernel)
+        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+        from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
+        ca = CustomAllreduce(group, dev)
+        CAPTURE_CTX = ca.capture
+        assert ca.should_custom_ar(inp), "custom AR declines this size"
+        def op():
+            ar = ca.custom_all_reduce(inp)
+            attn_res_hip(prefix_in, bank, cwf, owb, out, NVB, SE, OE, addend=ar, prefix_out=pout)
+            return out
     elif ARM == "main":
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
         from aiter.ops.triton.fusions.attn_res import attn_res_gate
