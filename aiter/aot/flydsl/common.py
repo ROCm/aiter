@@ -569,6 +569,7 @@ def run_aot(cache_dir: str) -> None:
     from .mega_moe import run as run_mega_moe_replay
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
+    from .mxfp6_moe import run as run_mxfp6_moe_replay
     from .replay import run_default
 
     with fail_build_on_missing_target_feature():
@@ -578,6 +579,8 @@ def run_aot(cache_dir: str) -> None:
             errors.append(f"FlyDSL MOE replay failed for {moe_failed_archs} arch(es)")
         if run_mega_moe_replay():
             errors.append("FlyDSL MEGA_MOE replay failed")
+        if run_mxfp6_moe_replay():
+            errors.append("FlyDSL MXFP6_MOE replay failed")
         for module_name in AOT_MODULES:
             failed_archs = run_default(module_name)
             if failed_archs:
