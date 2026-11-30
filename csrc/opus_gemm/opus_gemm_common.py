@@ -505,10 +505,7 @@ class OpusGemmInstance:
     @property
     def m_align(self) -> int:
         """M multiple enforced by the generated launcher (1 means tail-safe)."""
-        if self.kernel_tag in (
-            "a8w8_blockscale_mxscale_gemm_bpreshuffle",
-            "a8w8_blockscale_mxfp8",
-        ):
+        if self.kernel_tag == "a8w8_blockscale_mxscale_gemm_bpreshuffle":
             entry = self.bpreshuffle_co or self.bpreshuffle_entry or {}
             return entry.get("m_align", 64 if self.pad_m else self.B_M)
         mult = _BMM_M_ALIGN_TILES.get(self.kernel_tag)
@@ -3052,19 +3049,11 @@ GFX950_CO_KERNELS_JSON = os.path.join(
     "gen_co",
     "co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json",
 )
-# MXFP8 NT / NN / TT / TN with plain (not shuffled) A and B: the a8w8_blockscale_mxfp8
-# family, with its own CO manifest, kid space and image directory.
-GFX950_MXFP8_CO_KERNELS_JSON = os.path.join(
-    os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a8w8_blockscale.json"
-)
-_MXFP8_TAG = "a8w8_blockscale_mxfp8"
 # Manifest -> image directory under gen_co/gfx950/.
 _GFX950_CO_IMAGE_DIRS = {
     GFX950_CO_KERNELS_JSON: "a8w8_blockscale_bpreshuffle",
-    GFX950_MXFP8_CO_KERNELS_JSON: "a8w8_blockscale",
 }
 a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list = {}
-a8w8_blockscale_mxfp8_kernels_list = {}
 
 
 # Shared metadata and names
@@ -3206,7 +3195,7 @@ _MXFP8_DIRECTION_PIPELINES = {
 
 
 def mxfp8_direction(entry):
-    """Direction ("NT" / "NN" / "TT" / "TN") of an a8w8_blockscale_mxfp8 CO manifest entry."""
+    """Direction ("NT" / "NN" / "TT" / "TN") of a CO manifest entry, or None."""
     return _MXFP8_DIRECTION_PIPELINES.get((entry or {}).get("pipeline"))
 
 
@@ -4050,9 +4039,6 @@ def _bpreshuffle_jit_instances():
 gfx950_co_kernels_declared = _load_gfx950_co_kernels(
     GFX950_CO_KERNELS_JSON, require_image=False
 )
-gfx950_mxfp8_co_kernels_declared = _load_gfx950_co_kernels(
-    GFX950_MXFP8_CO_KERNELS_JSON, require_image=False
-)
 
 
 for _kid, _instance in chain(
@@ -4076,12 +4062,6 @@ for _kid, _entry in gfx950_co_kernels_declared.items():
     _wm, _wn = _entry["wave_layout"]
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list[_kid] = _bpreshuffle_instance(
         _bm, _bn, _bk, _wm, _wn, wg=2, co=_entry
-    )
-for _kid, _entry in gfx950_mxfp8_co_kernels_declared.items():
-    _bm, _bn, _bk = _entry["tile"]
-    _wm, _wn = _entry["wave_layout"]
-    a8w8_blockscale_mxfp8_kernels_list[_kid] = _bpreshuffle_instance(
-        _bm, _bn, _bk, _wm, _wn, wg=2, co=_entry, tag=_MXFP8_TAG
     )
 
 
@@ -4190,7 +4170,6 @@ KERNEL_REGISTRY = {
         "gfx942": {cu: dict(gfx942_a8w8_kernels_list) for cu in (80, 228, 304)},
         "gfx950": {cu: dict(sorted(a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list.items())) for cu in (128, 256)},
     },
-    "a8w8_blockscale_mxfp8": {"gfx950": {cu: dict(sorted(a8w8_blockscale_mxfp8_kernels_list.items())) for cu in (128, 256)}},
     "a8w8_mxfp8": {"gfx950": {cu: dict(sorted(a8w8_mxfp8_kernels_list.items())) for cu in (128, 256)}},
     "a8w8_mxfp8_bpreshuffle": {
         "gfx950": {cu: dict(sorted(a8w8_mxfp8_bpreshuffle_kernels_list.items())) for cu in (128, 256)}
@@ -4211,7 +4190,6 @@ for _cat in (
     gfx942_kernels_list,
     gfx1250_a16w16_kernels_list,
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
-    a8w8_blockscale_mxfp8_kernels_list,
     a8w8_mxfp8_kernels_list,
     a8w8_mxfp8_bpreshuffle_kernels_list,
 ):
@@ -4277,10 +4255,7 @@ def get_registry(family: str, gfx: str, cu_num: int) -> dict[int, object]:
             if instance.kernel_tag not in _A16W16_CO_TAGS
             or os.path.isfile(co_image_path(CO_KERNELS_JSON, instance))
         }
-    if (
-        family in ("a8w8_blockscale_bpreshuffle", "a8w8_blockscale_mxfp8")
-        and gfx == "gfx950"
-    ):
+    if family == "a8w8_blockscale_bpreshuffle" and gfx == "gfx950":
         return {
             kid: instance
             for kid, instance in records.items()
@@ -4523,7 +4498,6 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale_bpreshuffle": frozenset(
             {"a8w8_blockscale_mxscale_gemm_bpreshuffle"}
         ),
-        "a8w8_blockscale_mxfp8": frozenset({"a8w8_blockscale_mxfp8"}),
         "a8w8_mxfp8": A8W8_MXFP8_TAGS,
         "a8w8_mxfp8_bpreshuffle": A8W8_MXFP8_BPRESHUFFLE_TAGS,
     },
@@ -4549,7 +4523,6 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale_bpreshuffle": frozenset(
             {"a8w8_blockscale_bpreshuffle_singlebuf"}
         ),
-        "a8w8_blockscale_mxfp8": frozenset(),
         "a8w8_mxfp8": frozenset(),
         "a8w8_mxfp8_bpreshuffle": frozenset(),
     },
@@ -4568,7 +4541,6 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale": frozenset(),
         "a8w8_mxscale_bmm": frozenset(),
         "a8w8_blockscale_bpreshuffle": frozenset(),
-        "a8w8_blockscale_mxfp8": frozenset(),
         "a8w8_mxfp8": frozenset(),
         "a8w8_mxfp8_bpreshuffle": frozenset(),
     },
@@ -4654,7 +4626,7 @@ def get_kernel_instance(
     ):
         return None
     if (
-        family in ("a8w8_blockscale_bpreshuffle", "a8w8_blockscale_mxfp8")
+        family == "a8w8_blockscale_bpreshuffle"
         and arch == "gfx950"
         and instance.bpreshuffle_co is not None
         and not os.path.isfile(_gfx950_co_image_path(instance.bpreshuffle_co))

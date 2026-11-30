@@ -17,7 +17,6 @@ from codegen.common import (
 # ---------------- gfx950 arch-override maps ----------------
 
 PIPELINE_HEADER_MAP = {
-    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_mxfp8_co": "gfx950/opus_gemm_pipeline_a8w8_mxfp8_gfx950.cuh",
     "a8w8_mxfp8_bpreshuffle_co": "gfx950/opus_gemm_pipeline_a8w8_mxfp8_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
@@ -59,7 +58,6 @@ PIPELINE_HEADER_MAP_4G_SAFE = {
 }
 
 TRAITS_HEADER_MAP = {
-    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_mxfp8_co": "gfx950/opus_gemm_traits_a8w8_mxfp8_gfx950.cuh",
     "a8w8_mxfp8_bpreshuffle_co": "gfx950/opus_gemm_traits_a8w8_mxfp8_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
@@ -92,7 +90,6 @@ TRAITS_HEADER_MAP = {
 }
 
 KERNEL_FUNC_MAP = {
-    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
     "a8w8_mxfp8_co": "gemm_a8w8_mxfp8_body",
     "a8w8_mxfp8_bpreshuffle_co": "gemm_a8w8_mxfp8_body",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_kernel",
@@ -132,7 +129,6 @@ KERNEL_FUNC_MAP_4G_SAFE = {
 }
 
 TRAITS_NAME_MAP = {
-    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
     "a8w8_mxfp8_co": "opus_mxfp8_traits",
     "a8w8_mxfp8_bpreshuffle_co": "opus_mxfp8_traits",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits_gfx950",
@@ -165,7 +161,6 @@ TRAITS_NAME_MAP = {
 }
 
 KARGS_NAME_MAP = {
-    "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a8w8_mxfp8_co": "opus_gemm_mxfp8_kargs_gfx950",
     "a8w8_mxfp8_bpreshuffle_co": "opus_gemm_mxfp8_kargs_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
@@ -3625,9 +3620,7 @@ def gen_a8w8_mxfp8_co_instance(
             mode_code += """
     const dim3 grid(tiles / batch, 1, batch);"""
     if tail_capable:
-        early_checks = (
-            f'AITER_CHECK(M > 0 && N > 0 && K > 0, "{k.name}: M, N and K must be positive");'
-        )
+        early_checks = f'AITER_CHECK(M > 0 && N > 0 && K > 0, "{k.name}: M, N and K must be positive");'
         image_logic = f"""static const char* const kImages[4] = {{{images}}};
     static const char* const kTail[4] = {{{tail_images}}};
     const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
@@ -3775,8 +3768,6 @@ register_emit(
     "a8w8_blockscale_mxscale_gemm_bpreshuffle",
     gen_mxscale_bpreshuffle_instance,
 )
-# Plain-B MXFP8 NT / NN / TT / TN COs: the same CO launcher, its own family and table.
-register_emit("gfx950", "a8w8_blockscale_mxfp8", gen_mxscale_bpreshuffle_instance)
 register_emit("gfx950", "a16w16_persistent", gen_persistent_instance)
 register_emit("gfx950", "a8w8_scale", gen_scale_instance)
 register_emit("gfx950", "a8w8_mxscale", gen_scale_instance)

@@ -33,12 +33,8 @@ identical without any sidecar::
 gfx950 uses short image/launcher names while retaining each verified ELF symbol.
 Its preshuffled-B manifest is
 ``gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json``; its images and
-build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``. The
-plain-B MXFP8 NT / NN / TT / TN kernels (the a8w8_blockscale_mxfp8 family, its
-own kid space; select it with --family) are declared in
-``gen_co/co_kernels_gfx950_a8w8_blockscale.json`` and live in
-``gen_co/gfx950/a8w8_blockscale/``. Without --out-dir, a build goes to the
-family's directory.
+build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``.
+Without --out-dir, a build goes to the family's directory.
 ``--family a8w8_mxfp8`` / ``a8w8_mxfp8_bpreshuffle`` build an MXFP8 1x32 family
 instead (``co_kernels_gfx950_<family>.json``: a8w8_mxfp8 one image per layout,
 a8w8_mxfp8_bpreshuffle the NT one, into ``gen_co/gfx950/<family>/``) with the pin toolchain's
@@ -101,11 +97,10 @@ from opus_gemm_common import (
     A8W8_MXFP8_KARGS_BYTES,
     a8w8_mxfp8_bpreshuffle_co_kernels_declared,
     a8w8_mxfp8_co_images,
-    a8w8_mxfp8_co_tail_images,
     a8w8_mxfp8_co_kernels_declared,
+    a8w8_mxfp8_co_tail_images,
     a8w8_mxfp8_co_traits_args,
     gfx950_co_kernels_declared,
-    gfx950_mxfp8_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
     mxfp8_direction,
 )
@@ -876,7 +871,6 @@ def build_one(k, args, llvm_bin, workdir):
 # gfx950 CO families: their declared manifests (separate kid spaces) and image dirs.
 _GFX950_CO_FAMILIES = {
     "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
-    "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
 }
 # --family -> declared kids of the MXFP8 1x32 families.
 _A8W8_MXFP8_FAMILIES = {

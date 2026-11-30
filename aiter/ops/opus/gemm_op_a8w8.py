@@ -9,7 +9,6 @@
 # overhead on short BMM kernels.
 
 import math
-import re
 
 import torch
 from torch import Tensor
@@ -18,7 +17,6 @@ from csrc.opus_gemm.opus_gemm_common import (
     a8w8_mxscale_bpreshuffle_supports_shape,
     bpreshuffle_workspace_bytes,
     get_registry,
-    mxfp8_direction,
 )
 
 from ...jit.core import compile_ops
@@ -29,7 +27,6 @@ from .launch_plan import (
     _A8W8_FAMILY,
     _A8W8_MXFP8_1X32_BPRESHUFFLE_FAMILY,
     _A8W8_MXFP8_1X32_FAMILY,
-    _A8W8_MXFP8_FAMILY,
     _A8W8_MXSCALE_BMM_FAMILY,
     _FP8_DTYPES,
     _get_cached_a8w8_mxscale_bmm_plan,
@@ -109,33 +106,6 @@ def _gen_opus_gemm_a8w8_blockscale_bpreshuffle_launch_fake_tensors(
     workspace: Tensor | None = None,
 ) -> Tensor:
     return Y
-
-
-def _gen_opus_gemm_a8w8_blockscale_mxfp8_launch_fake_tensors(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    Y: Tensor,
-    kid: int,
-) -> Tensor:
-    return Y
-
-
-@compile_ops(
-    "module_deepgemm_opus",
-    fc_name="opus_gemm_a8w8_blockscale_mxfp8_launch",
-    gen_fake=_gen_opus_gemm_a8w8_blockscale_mxfp8_launch_fake_tensors,
-    develop=True,
-)
-def _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    Y: Tensor,
-    kid: int,
-) -> Tensor: ...
 
 
 @compile_ops(
@@ -312,12 +282,6 @@ def _launch_a8w8_backend(
         )
         return
 
-    if family == _A8W8_MXFP8_FAMILY:
-        if workspace is not None or split_k != 0:
-            raise RuntimeError("A8W8 blockscale-mxfp8 backend received split-K state")
-        _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(XQ, WQ, x_scale, w_scale, Y, kid)
-        return
-
     if family == _A8W8_MXSCALE_BMM_FAMILY:
         _opus_gemm_a8w8_mxscale_bmm_launch_raw(
             XQ,
@@ -486,51 +450,6 @@ def _launch_a8w8_blockscale_bpreshuffle_gemm(
     return Y
 
 
-def _launch_a8w8_blockscale_mxfp8_gemm(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    Y: Tensor,
-    *,
-    kid: int,
-    route_arch: str | None = None,
-    instance: object | None = None,
-) -> Tensor:
-    """Launch logical 2D MXFP8 blockscale GEMM with plain A / B.
-
-    ``XQ`` [M, K] / ``WQ`` [N, K] are logical views; the kid's layout (NT / NN /
-    TT / TN) must match their strides, which the generated launcher checks.
-    """
-    resolved_kid = kid
-    if instance is None:
-        if any(tensor.dim() != 2 for tensor in (XQ, WQ, Y, x_scale, w_scale)):
-            raise ValueError(
-                "opus_gemm A8W8 blockscale mxfp8 expects logical 2D "
-                "XQ/WQ/Y/x_scale/w_scale; this family is GEMM-only"
-            )
-        device_arch, cu_num = _device_arch_and_cu(XQ.device)
-        resolved_kid = _require_registered_kid(
-            arch=route_arch or device_arch,
-            family=_A8W8_MXFP8_FAMILY,
-            kid=kid,
-            output_dtype=Y.dtype,
-            cu_num=cu_num,
-        )
-    _launch_a8w8_backend(
-        XQ.unsqueeze(0),
-        WQ.unsqueeze(0),
-        Y.unsqueeze(0),
-        x_scale,
-        w_scale,
-        None,
-        _A8W8_MXFP8_FAMILY,
-        resolved_kid,
-        0,
-    )
-    return Y
-
-
 # ---- MXFP8 NT / NN / TT / TN, plain B (gfx950 CO kids) ------------------------
 
 
@@ -555,89 +474,6 @@ def _mxfp8_direction(XQ: Tensor, WQ: Tensor) -> str | None:
     else:
         return None
     return a + b
-
-
-def _select_mxfp8_direction_kid(
-    direction: str, M: int, N: int, K: int, arch: str, cu_num: int
-) -> int | None:
-    """Pick a supported NT / NN / TT / TN kid for the shape.
-
-    256x128 tiles for N not a multiple of 256 or up to 2048 x 2048 outputs
-    (more tiles to fill the CUs), else 256x256; GroupM 16 from M = 16384;
-    PadM only when M is not a multiple of 256.
-    """
-    want_bn = 256 if N % 256 == 0 and M * N > 2048 * 2048 else 128
-    want_group_m = 16 if M >= 16384 else 0
-    best = None
-    for kid, instance in get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).items():
-        if mxfp8_direction(instance.bpreshuffle_co) != direction:
-            continue
-        if not a8w8_mxscale_bpreshuffle_supports_shape(instance, M, N, K):
-            continue
-        group_m = re.search(r"_gm(\d+)", instance.name)
-        rank = (
-            instance.B_N != want_bn,
-            (int(group_m[1]) if group_m else 0) != want_group_m,
-            instance.m_align != instance.B_M,
-            kid,
-        )
-        if best is None or rank < best[0]:
-            best = (rank, kid)
-    return None if best is None else best[1]
-
-
-def gemm_a8w8_blockscale_opus(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    dtype: torch.dtype = torch.bfloat16,
-    *,
-    kernelId: int | None = None,
-    out: Tensor | None = None,
-) -> Tensor:
-    """gfx950 MXFP8 1x128 blockscale GEMM for NT / NN / TT / TN operand storage.
-
-    Computes Y[M, N] = XQ[M, K] @ WQ[N, K]^T on logical shapes; the storage is
-    read from the strides (see ``_mxfp8_direction``), so pass the transposed
-    view of a [K, M] A or of a [K, N] B, never a copy. A and B are plain FP8
-    (no ``shuffle_weight``), as DeepGEMM's fp8_gemm_{nt,nn,tn,tt}. x_scale is
-    the E8M0 [M, K/128] scale with column-major bytes; w_scale the E8M0
-    [N/128, K/128] scale stored like WQ ([N/128, K/128] for B "T",
-    [K/128, N/128] for B "N"). Output is BF16.
-
-    ``kernelId`` runs that a8w8_blockscale_mxfp8 kid (0-39: NT 0-9, NN 10-19,
-    TT 20-29, TN 30-39); otherwise one is picked by shape.
-    """
-    if XQ.dim() != 2 or WQ.dim() != 2:
-        raise ValueError("gemm_a8w8_blockscale_opus expects 2D XQ / WQ")
-    if dtype != torch.bfloat16:
-        raise ValueError("gemm_a8w8_blockscale_opus writes BF16 only")
-    direction = _mxfp8_direction(XQ, WQ)
-    if direction is None:
-        raise ValueError(
-            "gemm_a8w8_blockscale_opus serves NT / NN / TT / TN storage; got "
-            f"XQ strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())}"
-        )
-    M, K = map(int, XQ.shape)
-    N = int(WQ.shape[0])
-    if out is None:
-        out = torch.empty((M, N), dtype=dtype, device=XQ.device)
-    elif tuple(out.shape) != (M, N) or out.dtype != dtype:
-        raise ValueError(
-            f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
-        )
-    if kernelId is None:
-        arch, cu_num = _device_arch_and_cu(XQ.device)
-        kernelId = _select_mxfp8_direction_kid(direction, M, N, K, arch, cu_num)
-        if kernelId is None:
-            raise ValueError(
-                f"no {direction} MXFP8 kernel supports M={M}, N={N}, K={K} on {arch} "
-                "(M % 16, N % 128 and K % 128 must be 0)"
-            )
-    return _launch_a8w8_blockscale_mxfp8_gemm(
-        XQ, WQ, x_scale, w_scale, out, kid=int(kernelId)
-    )
 
 
 # a8w8_mxfp8 (plain): XQ [M, K] / WQ [N, K] are logical views of the stored
@@ -1375,6 +1211,5 @@ def _mxscale_bmm_workspace(
 __all__ = [
     "bmm_a8w8_mxscale_opus",
     "bmm_a8w8_mxscale_opus_bpreshuffle",
-    "gemm_a8w8_blockscale_opus",
     "opus_gemm_a8w8_blockscale_bpreshuffle_tune",
 ]

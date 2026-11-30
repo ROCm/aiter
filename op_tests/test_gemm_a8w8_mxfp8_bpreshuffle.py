@@ -524,7 +524,9 @@ def check_opus_api():
             )
             err = checkAllclose(ref, y.float(), printLog=False)
             assert err == 0, f"API tail {layout} M={m} N={n} K={k}: err {err}"
-            rows.append({"case": f"tail M={m} N={n} K={k} {layout}", "kid": None, "ok": True})
+            rows.append(
+                {"case": f"tail M={m} N={n} K={k} {layout}", "kid": None, "ok": True}
+            )
     padded = torch.empty(416, 1024 + 64, dtype=wq.dtype)[:, :1024]
     padded.copy_(wq)
     cases = {

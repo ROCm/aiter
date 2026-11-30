@@ -102,22 +102,6 @@ def gemm_a16w16_opus(
     )
 
 
-def gemm_a8w8_blockscale_opus(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    dtype: torch.dtype = torch.bfloat16,
-    *,
-    kernelId: int | None = None,
-    out: Tensor | None = None,
-) -> Tensor:
-    """Run the gfx950 MXFP8 NT / NN / TT / TN plain-B blockscale GEMM (kid picked by shape)."""
-    from .gemm_op_a8w8 import gemm_a8w8_blockscale_opus as _impl
-
-    return _impl(XQ, WQ, x_scale, w_scale, dtype, kernelId=kernelId, out=out)
-
-
 def gemm_a8w8_mxfp8_opus(
     XQ: Tensor,
     WQ: Tensor,
@@ -135,7 +119,6 @@ def gemm_a8w8_mxfp8_opus(
 
 
 __all__ = [
-    "gemm_a8w8_blockscale_opus",
     "gemm_a8w8_mxfp8_opus",
     "gemm_a16w16_opus",
     "opus_bmm",
