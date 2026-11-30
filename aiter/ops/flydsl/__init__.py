@@ -101,6 +101,8 @@ _LAZY_IMPORTS = {
         "flydsl_hstu_attention_fwd",
     ),
     "flydsl_mega_mhc": (".mega_mhc_kernels", "flydsl_mega_mhc"),
+    "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
+    "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
@@ -230,6 +232,36 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_index_score_prefill",
         "alloc_score",
     ),
+    # The MXFP4 MoE prefill chain with everything a caller plans it with: its
+    # activation quant, block_m choice and token bounds.
+    "minimax_m3_moe_prefill_flydsl": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "a4w4_prefill_moe",
+    ),
+    "minimax_m3_moe_prefill_flydsl_supported": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "supports_shapes",
+    ),
+    "minimax_m3_moe_prefill_mxfp4_quant": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "mxfp4_quant",
+    ),
+    "minimax_m3_moe_prefill_block_m": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "block_m_for",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "MIN_PREFILL_TOKENS",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "MAX_PREFILL_TOKENS",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "BM256_FROM_TOKENS",
+    ),
     "sparse_pa_nvfp4_decode": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode",
@@ -237,6 +269,10 @@ _LAZY_IMPORTS = {
     "sparse_pa_nvfp4_decode_alloc": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode_alloc",
+    ),
+    "decode_select_supported": (
+        ".kernels.sparse_pa_nvfp4_decode",
+        "decode_select_supported",
     ),
     "sparse_pa_nvfp4_prefill": (
         ".kernels.sparse_pa_nvfp4_prefill",
@@ -247,6 +283,9 @@ _LAZY_IMPORTS = {
 __all__ = [
     "FP8_MQA_LOGITS_DEFAULT_VARIANT",
     "FP8_MQA_LOGITS_VARIANTS",
+    "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS",
     "BlockMfmaDecodeConfig",
     "CombineWorkspace",
     "DecodeConfig",
@@ -265,6 +304,7 @@ __all__ = [
     "dcp_lse_combine",
     "dcp_quant_query_gather",
     "dcp_query_gather",
+    "decode_select_supported",
     "flydsl_conv_implicit",
     "flydsl_flash_attn_fp8_func",
     "flydsl_flash_attn_fp8_supported",
@@ -280,6 +320,8 @@ __all__ = [
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
     "flydsl_mega_mhc",
+    "flydsl_mhc_seam",
+    "flydsl_mhc_seam_pack_fn",
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
@@ -310,6 +352,10 @@ __all__ = [
     "minimax_m3_index_score_work_map",
     "minimax_m3_index_score_work_map_capacity",
     "minimax_m3_index_score_work_map_size",
+    "minimax_m3_moe_prefill_block_m",
+    "minimax_m3_moe_prefill_flydsl",
+    "minimax_m3_moe_prefill_flydsl_supported",
+    "minimax_m3_moe_prefill_mxfp4_quant",
     "pa_decode",
     "pa_decode_default_workgroup_budget",
     "pa_decode_nhd_max_query_length",

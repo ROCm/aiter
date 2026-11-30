@@ -15,6 +15,8 @@ from aiter.jit.utils.chip_info import (
 )
 
 from .gemm_a16w16_band import band_stream_config
+from .gemm_a16w16_cat_x_ring import ring_splitk_config, ring_splitk_tilings
+from .gemm_a16w16_ring import ring_config, ring_supported, ring_tilings
 from .kernels.gemm_a16w16_gfx950 import (
     GEMM_A16W16_DTYPE_BF16,
     GEMM_A16W16_DTYPE_FP16,
@@ -237,14 +239,10 @@ def _gfx1250_tdm_configs(m, n, k, dtype, layout="nt"):
     split_k_candidates.extend(split_k for split_k in range(2, 10) if k % split_k == 0)
     selections = {
         "block_m": [16, 32, 48, 64, 80, 96, 128, 256],
-        "block_n": [16, 32, 64, 80, 96, 128, 256],
+        "block_n": [16, 32, 64, 80, 96, 128, 160, 256],
         "block_k": [64, 128, 256, 512],
         "stages": [i for i in range(2, 10)],
         "split_k": split_k_candidates,
-        # BF16 split-K searches both workspace and packed-atomic reduction.
-        "split_k_atomic": (
-            [False, True] if dtype is torch.bfloat16 and n % 2 == 0 else [False]
-        ),
         "m_waves": [1, 2, 4],
         "n_waves": [1, 2, 4],
         "group_m": [0, 4],
@@ -266,7 +264,6 @@ def _gfx1250_tdm_configs(m, n, k, dtype, layout="nt"):
                 "n_waves": [2],
                 "interleave": [True],
                 "split_k": [1],
-                "split_k_atomic": [False],
             }
         )
     keys = selections.keys()
@@ -279,7 +276,6 @@ def _gfx1250_tdm_configs(m, n, k, dtype, layout="nt"):
             not config["interleave"]
             or (config["m_waves"], config["n_waves"]) not in ((2, 4), (4, 2), (4, 4))
         )
-        and (not config["split_k_atomic"] or config["split_k"] > 1)
     ]
     for config in configs:
         config["k_waves"] = 1
@@ -317,7 +313,6 @@ def _gfx1250_tdm_configs(m, n, k, dtype, layout="nt"):
                 b_k_contiguous,
                 config["split_k"],
                 interleave=config["interleave"],
-                split_k_atomic=config["split_k_atomic"],
             )
             valid_configs.append(config)
         except ValueError:
@@ -327,17 +322,31 @@ def _gfx1250_tdm_configs(m, n, k, dtype, layout="nt"):
         config.pop("mma_m")
         config.pop("mma_n")
         config.pop("mma_k")
-        config["policy"] = (
-            "tdmia"
-            if config["interleave"] and config["split_k_atomic"]
-            else (
-                "tdmi"
-                if config["interleave"]
-                else "tdma" if config["split_k_atomic"] else "tdm"
-            )
-        )
+        config["policy"] = "tdmi" if config["interleave"] else "tdm"
         config["use_half_tile_interleaved"] = False
     return valid_configs
+
+
+def get_flydsl_ring_configs(m, n, k, dtype, out_dtype, has_bias):
+    """Ring-GEMM candidates (policy ``rg``): every legal (M tile, M halves, ring depth) that runs ``m`` rows in one
+    tile. Layout-agnostic: the tuned row's bpreshuffle flag picks the row-major or AITER-preshuffled weight.
+    """
+    if dtype != torch.bfloat16 or out_dtype != dtype or has_bias or not 0 < m <= 128:
+        return []
+    return [
+        ring_config(*tiling)
+        for tiling in ring_tilings(m)
+        if ring_supported(m, n, k, tiling=tiling)
+    ]
+
+
+def get_flydsl_ring_splitk_configs(m, n, k, dtype, out_dtype, has_bias):
+    """Split-K ring candidates (policy ``rk``): every supported (M tile, K splits, ring depth). K is read as five
+    chunks (K % 320 == 0), N % 64 == 0. Layout-agnostic: the tuned row's bpreshuffle flag picks the row-major or
+    AITER-preshuffled weight."""
+    if dtype != torch.bfloat16 or out_dtype != dtype or has_bias or not 0 < m <= 128:
+        return []
+    return [ring_splitk_config(*t) for t in ring_splitk_tilings(m, k, n)]
 
 
 def get_flydsl_a16w16_configs(
@@ -355,7 +364,10 @@ def get_flydsl_a16w16_configs(
     if out_dtype not in (dtype, torch.float32):
         return []
     if get_gfx_runtime() == "gfx1250" and out_dtype == dtype:
-        return _gfx1250_tdm_configs(m, n, k, dtype)
+        # Re-add the original gfx1250 FT/HT backend to the tuner race next to
+        # TDM. Their split-K partials and K-tail handling differ, so each
+        # backend is validated by its own catalog.
+        return _gfx1250_tdm_configs(m, n, k, dtype) + _gfx1250_configs(m, n, k)
     if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
         return _gfx1250_configs(m, n, k)
     if make_gemm_a16w16_param_and_validate is None:
@@ -479,7 +491,18 @@ def get_flydsl_a16w16_configs(
         config = band_stream_config(m, n, k)
         if config is not None and device_props.multi_processor_count == 256:
             band_configs.append(config)
-    return valid_configs + memory_configs + skinny_configs + band_configs
+    ring_configs = get_flydsl_ring_configs(m, n, k, dtype, out_dtype, has_bias)
+    ring_splitk_configs = get_flydsl_ring_splitk_configs(
+        m, n, k, dtype, out_dtype, has_bias
+    )
+    return (
+        valid_configs
+        + memory_configs
+        + skinny_configs
+        + band_configs
+        + ring_configs
+        + ring_splitk_configs
+    )
 
 
 def _round_robin_representatives(items, *, limit, bucket_key, priority_key):
