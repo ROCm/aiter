@@ -656,6 +656,7 @@ AOT_MODULES = (
     "aiter.aot.flydsl.fmha_fp8",
     "aiter.aot.flydsl.qkv_front",
     "aiter.aot.flydsl.pa_decode_plan",
+    "aiter.aot.flydsl.unified_attention",
 )
 
 
