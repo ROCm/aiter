@@ -83,8 +83,11 @@ def flat_programs(batch: int, blocks: int, workgroups: int) -> int:
 
 def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device):
     """An fp32 score plane [heads, rows, max_block] the selector can read: a
-    view of rows padded to whole 128-block steps, 16 B aligned."""
-    full = torch.empty(heads, rows, plane_columns(max_block), device=device)
+    view of rows padded to whole 128-block steps, 16 B aligned. FP32 whatever
+    torch's default dtype is (a serving engine sets its model dtype, BF16)."""
+    full = torch.empty(
+        heads, rows, plane_columns(max_block), dtype=torch.float32, device=device
+    )
     return full[..., :max_block]
 
 
