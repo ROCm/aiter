@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from .. import logger
 from ..jit.core import AITER_CSRC_DIR, compile_ops
 from ..jit.utils.torch_guard import is_torch_equal_or_newer
 
@@ -174,6 +175,32 @@ def _binary_scalar_kernel(
 ) -> bool: ...
 
 
+# (op value, dtype) of the binary modules found without the binary_scalar binding. The JIT loads a
+# cached module as it is, so one built before the binding existed lacks it, and an imported
+# extension cannot be replaced in the same process: host-scalar calls of that op and dtype run in
+# torch until the cached module is rebuilt. The wrappers test it after _flat_scalar_ok and only
+# while it holds something, so a call that torch takes anyway pays nothing for it.
+_scalar_binding_missing: set[tuple[int, torch.dtype]] = set()
+
+
+def _binary_scalar(input: Tensor, op: int, scalar: float, output: Tensor) -> bool:
+    try:
+        return _binary_scalar_kernel(input, op, scalar, output)
+    except AttributeError as error:
+        # only compile_ops' lookup of the binding in the module it loaded
+        if "has no attribute 'binary_scalar'" not in str(error):
+            raise
+        stale = getattr(getattr(error, "obj", None), "__file__", None)
+    md_name = _binary_scalar_module_args(op, input.dtype)["md_name"]
+    _scalar_binding_missing.add((op, input.dtype))
+    logger.warning(
+        f"[{md_name}] has no binary_scalar binding: it was built before the binding existed. "
+        f"Host-scalar calls that need it run in torch; delete {stale or 'the cached module'} "
+        "to have it rebuilt."
+    )
+    return False
+
+
 _FLAT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _DIV_RECIPROCAL_IN_DOUBLE = is_torch_equal_or_newer("2.10.0")
 
@@ -242,13 +269,15 @@ def _host_reciprocal(other: Any) -> float:
 def _scalar_op(
     op: int, torch_op, input: Tensor, other: Any, reciprocal=False
 ) -> Tensor:
-    if _flat_scalar_ok(input, other):
+    if _flat_scalar_ok(input, other) and not (
+        _scalar_binding_missing and (op, input.dtype) in _scalar_binding_missing
+    ):
         try:
             scalar = _host_reciprocal(other) if reciprocal else float(other)
         except OverflowError:
             return torch_op(input, other)
         output = torch.empty_like(input)
-        if _binary_scalar_kernel(input, op, scalar, output):
+        if _binary_scalar(input, op, scalar, output):
             return output
     return torch_op(input, other)
 
@@ -256,12 +285,14 @@ def _scalar_op(
 def _scalar_op_(
     op: int, torch_op_, input: Tensor, other: Any, reciprocal=False
 ) -> Tensor:
-    if _flat_scalar_ok(input, other):
+    if _flat_scalar_ok(input, other) and not (
+        _scalar_binding_missing and (op, input.dtype) in _scalar_binding_missing
+    ):
         try:
             scalar = _host_reciprocal(other) if reciprocal else float(other)
         except OverflowError:
             scalar = None
-        if scalar is not None and _binary_scalar_kernel(input, op, scalar, input):
+        if scalar is not None and _binary_scalar(input, op, scalar, input):
             return input
     torch_op_(input, other)
     return input

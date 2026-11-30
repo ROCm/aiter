@@ -5,6 +5,7 @@ import argparse
 import itertools
 import time
 from functools import partial
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -14,6 +15,7 @@ from torch.profiler import ProfilerActivity, profile
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import aiter_operator
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 OPS = {
@@ -328,6 +330,46 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
     return ret
 
 
+def test_stale_scalar_module(dtype):
+    """The JIT loads a cached binary module as it is, so one built before binary_scalar existed
+    has no such binding. A host-scalar call then returns torch's result instead of raising, warns
+    once, and does not try that module's binding again."""
+    name = str(dtype).split(".")[1]
+
+    def no_binding(*_args, **_kwargs):
+        raise AttributeError(
+            f"module 'module_aiter_mul_{name}_{name}' has no attribute 'binary_scalar'"
+        )
+
+    shape = HOST_SCALAR_SHAPES[0]
+    x = make_input(shape, (shape[1], 1), dtype)
+    calls = [
+        (aiter.mul, torch.mul, 0.5),
+        (aiter.mul, torch.mul, -2.5),
+        (aiter.div, torch.div, 3),
+        (aiter.mul_, torch.mul, 0.5),
+    ]
+    missing = aiter_operator._scalar_binding_missing
+    saved = set(missing)
+    try:
+        with mock.patch.object(
+            aiter_operator, "_binary_scalar_kernel", side_effect=no_binding
+        ) as kernel, mock.patch.object(aiter.logger, "warning") as warning:
+            outs = [fn(x.clone(), s) for fn, _, s in calls]
+    finally:
+        missing.clear()
+        missing.update(saved)
+    for out, (fn, torch_fn, s) in zip(outs, calls):
+        assert_bitwise(
+            out, torch_fn(x, s), f"stale module, {fn.__name__} {dtype} {s!r}"
+        )
+    # mul and div by a scalar share the mul module, which is tried once; other archs never try it
+    tried = int(get_gfx_runtime() in FLAT_GFX)
+    assert (
+        kernel.call_count == tried and warning.call_count == tried
+    ), f"stale module {dtype}: {kernel.call_count} binding calls, {warning.call_count} warnings"
+
+
 # tensor (op) tensor cases and the kernel families b5b4bf9's dispatch picks for them: contiguous
 # (operator_element_kernel or operator_contiguous_kernel_naive; for mul on gfx950 and gfx942 the
 # flat kernel), odd-sized contiguous (operator_contiguous_big_tile_kernel, never flat), broadcast
@@ -584,6 +626,8 @@ def main():
             for shape, inplace in SCALAR_STREAM_CASES
         ]
     summarize("host_scalar", rows)
+    for dtype in args.dtype:
+        test_stale_scalar_module(dtype)
 
     rows = [
         test_subnormal_result(shape, other_shape, layout, op, dtype, inplace)
