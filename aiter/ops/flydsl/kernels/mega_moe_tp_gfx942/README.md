@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 
 <!-- mf:summary -->
-> 由 mf 生成（11-29 16:13）· 目标：让 aiter 的 MegaMoeTPGfx942（gfx942 / MI308X，A8W4：FP8 按 token × MXFP4）在带 shared expert 的整层上更快：以 mega-tp-a8w4-M7 为起点叠加 moe-a8w4-shared-M6（只留一套 kernel）。AR 模式：Qwen3.8-Flash-Next TP2/TP4 与 DeepSeek-V4.1-Flash 主干整层 TP4（E384+1 FP8 shared），M=1…32768 与 48，对冻结基线（每卡 shared-M6 + 单独 AR）几何平均 ≥1.10×；DP4+TP4 模式（comm_mode=ag_rs，只 DeepSeek 主干，每卡 M_r=1…8192 与 12）对冻结基线（AG + 每卡 shared-M6 + RS）几何平均 ≥1.20×；两者分别考核，逐 case 不慢于基线，routed-only 形状不慢于 mega-tp-a8w4-M7（1.122× 相对冻结基线）· 已完成 6 个里程碑（含本提交 M3） · 最佳累计 1.123× · 下一步：写报告
+> 由 mf 生成（11-30 07:42）· 目标：让 aiter 的 MegaMoeTPGfx942（gfx942 / MI308X，A8W4：FP8 按 token × MXFP4）在带 shared expert 的整层上更快：以 mega-tp-a8w4-M7 为起点叠加 moe-a8w4-shared-M6（只留一套 kernel）。AR 模式：Qwen3.8-Flash-Next TP2/TP4 与 DeepSeek-V4.1-Flash 主干整层 TP4（E384+1 FP8 shared），M=1…32768 与 48，对冻结基线（每卡 shared-M6 + 单独 AR）几何平均 ≥1.10×；DP4+TP4 模式（comm_mode=ag_rs，只 DeepSeek 主干，每卡 M_r=1…8192 与 12）对冻结基线（AG + 每卡 shared-M6 + RS）几何平均 ≥1.20×；两者分别考核，逐 case 不慢于基线，routed-only 形状不慢于 mega-tp-a8w4-M7（1.122× 相对冻结基线）· 已完成 7 个里程碑（含本提交 M5a） · 最佳累计 1.123× · 下一步：M5 prefill Down_tp 收尾减 VALU：路由行 bf16 改 RTA 转换（ds AR / DP、Qwen）+ 行 scale 挪到 X 求和时乘（ds DP、Qwen tp2 / tp4）；原子累加试过为死路
 <!-- /mf:summary -->
 
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
@@ -206,7 +206,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 分块：M 9999（不整除）与不分块、重复调用、`reset` 后逐位相同 | bench 只取 8192 的倍数、不比对 | test_tp2_token_chunks（M 8192、9999） | 过 |
 | 等 peer（AR 出口、DP 入口）：晚到仍对；缺席超时置位、报错，`reset` 恢复 | 各卡同时启动 | test_peer_waits_and_timeouts（6）、test_dp_entry_waits（2） | 过 |
 | DP 入口行逐位等于单卡量化（含奇异行、FP8 平局密集行） | 只用高斯行、按容差判 | test_dp_entry_bitwise（M_r 1、5、1100） | 过 |
-| DP 求和规则逐位：home 卡按 rank 序 f32 相加、只舍入一次 | 按容差判，换序求和也能过 | test_dp_sum_rule（M_r 1、4、25、300、700） | 过 |
+| DP 求和规则逐位：home 卡按 rank 序 f32 相加、舍入一次（prefill 参照 inbox 实收值） | 按容差判，换序求和也能过 | test_dp_sum_rule（M_r 1、4、25、300、700） | 过 |
 | 通信器：AR 取快（阈值两侧）、DP 的 AG、有序 RS | forward 到不了这些分支 | test_all_reduce_rule（2）、test_dp_all_gather_reduce_scatter_rule | 过 |
 | `out=`：每个出口都写进 `out`；空批不发 kernel、不通信 | 不传 `out`、没有空批 | test_out_argument_and_empty_batch、DP 同名 | 过 |
 | 跨档反复调用、`reset`、错误位 API；TP2 / TP4、AR / DP 交替 | 不重复调用、一次一层 | test_repeated_calls_and_reset、test_*_interleaved（2） | 过 |
@@ -241,8 +241,10 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M1 ✅ 已推送 · 性能 · 通信融合移植回 gfx9_fp8（AR / DP 通用）：AR 的 decod… · 1.074× 对基线（预期 1.077×） · [提交](https://github.com/luocheng25/aiter/commit/b8630f8007e089eca4ecf7a91f77f36c29facebb)
 - M2 ✅ 已推送 · 性能 · DP 入口 FP8 AG 并进量化 kernel（a8w4_quant_ag_… · 1.026× 对 M1a（预期 1.028×） · [提交](https://github.com/luocheng25/aiter/commit/9aff19cc311a60442aeab2d523a16df348c2648b)
 - M1a ✅ 已推送 · 维护 · 用例维护：DP 分档期望路径（_want）认 M2 的入口融合 kernel … · [提交](https://github.com/luocheng25/aiter/commit/39c5e7c3a0b71dea6ab931c4865cc9d5455ac01c)
-- M3 ✅ 本提交 · 性能 · DP3 + Qwen TP4 去补零 + prefill Gate/Up XC… · 1.021× 对 M2（预期 1.02×）
+- M3 ✅ 已推送 · 性能 · DP3 + Qwen TP4 去补零 + prefill Gate/Up XC… · 1.021× 对 M2（预期 1.02×） · [提交](https://github.com/luocheng25/aiter/commit/584564c58526a0394f962f4af19b58a2dd386992)
 - M4 ✖ 放弃 · 性能 · DeepSeek 档调优：AR M≤1024 走 sum_tp（route s… · 预期 1.003×
+- M5 ⏳ 承诺 · 维护 · prefill Down_tp 收尾减 VALU：路由行 bf16 改 RTA… · 预期 1.003×
+- M5a ✅ 本提交 · 维护 · 用例维护：D.11 DP 求和规则在 prefill Down_tp 档改用本…
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M5 prefill Down_tp 收尾减 VALU：路由行 bf16 改 RTA 转换（ds AR / DP、Qwen）+ 行 scale 挪到 X 求和时乘（ds DP、Qwen tp2 / tp4）；原子累加试过为死路
 <!-- /mf:roadmap -->

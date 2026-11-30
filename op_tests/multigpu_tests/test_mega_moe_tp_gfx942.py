@@ -3285,16 +3285,21 @@ def test_dp_dispatch_boundaries(pool):
 # tolerance, which sums in another order pass too. The rule of the ag_rs mode: every token's output is its home
 # rank's sum of the ranks' partials in float32, in rank order 0..world-1, rounded to BF16 once, for every M_r (never
 # RCCL's ring reduce-scatter, which adds in BF16 hop by hop). One M_r per fused exit -- 1 (decode), 4 and 25 (sum_tp,
-# 25 its largest), 300 (tp_reduce) and 700 (the prefill Down) --: the output must equal bitwise the
-# rank-order float32 sum, rounded once, of every rank's single-GPU op output on the whole batch (its BF16 partial,
-# moe_a8w4.flydsl_moe_a8w4_ptpc); the decode tier sums its float32 partials inside the Down decode kernel, so there
-# the output must equal bitwise this rank's rows of an ar layer on the same weights and batch (whose decode sum
-# follows the same order). No error bits, no RCCL reduce-scatter.
+# 25 its largest), 300 (tp_reduce) and 700 (the prefill Down_tp) --: the output must equal bitwise that sum of the
+# partials the exit adds. sum_tp and tp_reduce add every rank's single-GPU op output on the whole batch (its BF16
+# partial, moe_a8w4.flydsl_moe_a8w4_ptpc). The prefill Down_tp's reduce workgroups sum the route rows into the
+# partials themselves, and its DownTP may round or scale those rows otherwise than the single-GPU op's Down: there
+# the partials are those in this rank's down_tp inbox, read right after the call (OWN_HOME: BF16 [world, rps, H],
+# rps = ceil(M_r / TT) * TT with the TT of the DownTP the Down was compiled with; sender s's partials of this rank's
+# tokens in region (s - rank - 1) % world, its own in region world - 1). The decode tier sums its float32 partials
+# inside the Down decode kernel, so there the output must equal bitwise this rank's rows of an ar layer on the same
+# weights and batch (whose decode sum follows the same order). No error bits, no RCCL reduce-scatter.
 DP_RULE_TOKENS = (1, 4, 25, 300, 700)
 
 
 def _job_dp_sum_rule(state):
     from aiter.ops.flydsl import moe_a8w4
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
     from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
     layer, raw, shared = state.get(DP_SHAPE)
@@ -3308,17 +3313,45 @@ def _job_dp_sum_rule(state):
         device=dev,
         cpu_group=cpu,
     )
+    compile_down_tp, specs = down_tp.compile_down_tp, []
+
+    def probe(**kw):  # the DownTP the prefill Down_tp is compiled with
+        specs.append(kw["tp"])
+        return compile_down_tp(**kw)
+
+    def rank_order_sum(parts):
+        acc = parts[0].float()
+        for p in parts[1:]:
+            acc += p.float()
+        return acc.to(torch.bfloat16)
+
     rows = []
     try:
         for m in DP_RULE_TOKENS:
             full = _dp_full(state, m, 1)
             x, tw, ids = full
-            y = layer.forward(*_dp_mine(state, full)).clone()
+            specs.clear()
+            down_tp.compile_down_tp = probe
+            try:
+                y = layer.forward(*_dp_mine(state, full)).clone()
+            finally:
+                down_tp.compile_down_tp = compile_down_tp
             path = ">".join(layer.last_path)
             mine = slice(state.rank * m, (state.rank + 1) * m)
             tier = _want(layer, world * m, dp=True)[0]
-            if tier == "decode":
-                want = ar.forward(*full)[mine]
+            if any(
+                re.fullmatch(r"a8w4_down_prefill_bm\d+_tp_rs", k)
+                for k in layer.last_path
+            ):
+                # before any other call: the next one's partials land in the inbox
+                assert len(specs) == 1, (path, specs)
+                H, tt = x.shape[1], specs[0].TT
+                rps = -(-m // tt) * tt
+                box = layer._ws.inbox.view(-1)[: world * rps * H].view(world, rps, H)
+                regions = [(s - state.rank - 1) % world for s in range(world)]
+                ref, want = "inbox", rank_order_sum([box[i, :m] for i in regions])
+            elif tier == "decode":
+                ref, want = "ar", ar.forward(*full)[mine]
             else:
                 part = torch.empty_like(x)
                 moe_a8w4.flydsl_moe_a8w4_ptpc(
@@ -3331,14 +3364,12 @@ def _job_dp_sum_rule(state):
                 )
                 parts = [torch.empty_like(part) for _ in range(world)]
                 dist.all_gather(parts, part, group=group)
-                acc = parts[0][mine].float()
-                for p in parts[1:]:
-                    acc += p[mine].float()
-                want = acc.to(torch.bfloat16)
+                ref, want = "op", rank_order_sum([p[mine] for p in parts])
             rows.append(
                 dict(
                     M=m,
                     tier=tier,
+                    ref=ref,
                     path=path,
                     rule=torch.equal(y, want),
                     bits=layer.poll_errors() | ar.poll_errors(),
