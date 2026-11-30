@@ -285,27 +285,32 @@ __global__ __launch_bounds__(RPW * 2 * kWave) void qk_row_rmsnorm_kernel(const v
     norm_row<CQ>(xv, wv, static_cast<uint8_t*>(q_out) + row * q_out_row_bytes, q_bytes, q_eps, q_inv_n, lane);
 }
 
-// Enabled where it was tuned and validated (gfx950). Cached per device, read under the caller's device guard:
-// get_gpu_arch() queries the driver on every call.
-inline bool arch_enabled()
+// What the dispatch needs to know about a device: whether the kernel is enabled there (gfx950, where it was tuned
+// and validated) and its wave size. Cached per device id and filled under the caller's device guard, so a call
+// makes no driver query: get_gpu_arch() and get_warp_size_func() ask the driver for the current device.
+struct device_info
 {
-    static SynchronizedCache<int, bool> cache;
-    int device = -1;
-    HIP_CALL(hipGetDevice(&device));
-    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
+    bool enabled;
+    int warp_size;
+};
+
+inline const device_info& device(int device_id)
+{
+    static SynchronizedCache<int, device_info> cache;
+    return cache.get_or_create(
+        device_id, []() { return device_info{get_gpu_arch() == "gfx950", (int)get_warp_size_func()}; });
 }
 
-// bf16 rows of whole 16-byte chunks, 16-byte aligned, every buffer offset below 2 GiB: k at most one wave of kWave
-// chunks, q at most kMaxCQ chunks per lane
+// bf16 rows of whole 16-byte chunks, 16-byte aligned, every buffer offset below 2 GiB, k at most one wave of kWave
+// chunks. Integer tests only, so a call the kernel doesn't serve leaves here without a lookup; q's limit of kMaxCQ
+// chunks per lane depends on the wave size and is tested by the caller.
 inline bool eligible(const aiter_tensor_t& q, const aiter_tensor_t& k, const aiter_tensor_t& q_weight,
-                     const aiter_tensor_t& k_weight, const aiter_tensor_t& q_out, const aiter_tensor_t& k_out,
-                     int warp_size)
+                     const aiter_tensor_t& k_weight, const aiter_tensor_t& q_out, const aiter_tensor_t& k_out)
 {
     const int64_t m = q.size(0), q_n = q.size(1), k_n = k.size(1);
     if(q.dtype() != AITER_DTYPE_bf16 || q_out.dtype() != AITER_DTYPE_bf16 || k_out.dtype() != AITER_DTYPE_bf16)
         return false;
-    if(m <= 0 || q_n <= 0 || k_n <= 0 || q_n % 8 != 0 || k_n % 8 != 0 || k_n > kWave * 8 ||
-       q_n > (int64_t)kMaxCQ * warp_size * 8)
+    if(m <= 0 || q_n <= 0 || k_n <= 0 || q_n % 8 != 0 || k_n % 8 != 0 || k_n > kWave * 8)
         return false;
     int64_t max_stride = 0;
     for(const aiter_tensor_t* t : {&q, &k, &q_out, &k_out})
@@ -421,13 +426,13 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
     // bf16 rows the whole-row kernel serves on this device (see qk_row_rmsnorm above)
-    if(qk_row_rmsnorm::arch_enabled())
+    if(qk_row_rmsnorm::eligible(q, k, q_weight, k_weight, q_out, k_out))
     {
-        const int warp_size = (int)get_warp_size_func();
-        if(qk_row_rmsnorm::eligible(q, k, q_weight, k_weight, q_out, k_out, warp_size))
+        const qk_row_rmsnorm::device_info& dev = qk_row_rmsnorm::device(q.device_id);
+        if(dev.enabled && q_n <= (int64_t)qk_row_rmsnorm::kMaxCQ * dev.warp_size * 8)
         {
-            qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps, warp_size,
-                                   stream);
+            qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps,
+                                   dev.warp_size, stream);
             return;
         }
     }
