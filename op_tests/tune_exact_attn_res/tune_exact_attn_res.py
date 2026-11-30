@@ -865,6 +865,43 @@ def build_space(name, M):
             return resident_ok(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok8)
+    if name == "k9":
+        # round 10: k8 plus the in-kernel chunked copy-in with light sync (cpq, cpq_l)
+        params = (
+            Param.ordinal("nwg", (128, 192, 256, 320, 384, 448)),
+            Param.ordinal("nwaves", (2, 4, 8)),
+            Param.ordinal("pf", (0, 1, 2, 3)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 32, 40, 48, 64, 96, 128)),
+            Param.ordinal("rs_off", (0, 64, 128, 160, 192)),
+            Param.boolean("bpre"),
+            Param.boolean("cpown"),
+            Param.ordinal("cpq", (0, 2, 4, 8)),
+            Param.boolean("cpq_l"),
+            Param.ordinal("stag", (0, 2, 4, 7)),
+            Param.boolean("two_pass"),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+            Param.categorical("data_mem", (0, 1)),
+        )
+
+        def ok9(c):
+            rw, ro, nwg = int(c["rs_wgs"]), int(c["rs_off"]), int(c["nwg"])
+            if rw and rw >= nwg:
+                return False
+            if ro and (not rw or ro + rw > nwg):
+                return False
+            if c["bpre"] and (not rw or c["two_pass"]):
+                return False
+            if int(c["cpq"]) and not rw:
+                return False
+            if c["cpq_l"] and (not int(c["cpq"]) or int(c["data_mem"]) != 1):
+                return False
+            if c["cpown"] and int(c["cpq"]):
+                return False
+            return resident_ok(c)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok9)
     raise ValueError(name)
 
 

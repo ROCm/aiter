@@ -217,7 +217,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
-    # diagnostics only (never tuned, never pass the gate): 1 = stop after the grid barrier (no read),
+    # diagnostics only (never tuned, never pass the gate): 5 = syncs only (no reduce-scatter loop, no bpre helper
+    # work, no read; the cpq copy still runs), 1 = stop after the grid barrier (no read),
     # 2 = no reduce-scatter loop (syncs + read of whatever tmp holds), 3 = S read from this rank's own tmp
     DIAG = int((knobs or {}).get("diag", 0))
     GB = int(gbar)
@@ -368,7 +369,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         rocdl.s_barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(DIAG == 2 or ROWWISE):
+        if const_expr(DIAG in (2, 5) or ROWWISE):
             pass
         elif const_expr(RS_DIRECT):
             STRIDE_D = NWG * THREADS
@@ -634,7 +635,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 _buffer_store(ws_buf_, fx.Int32(WS_ST) + row * fx.Int32(2), fx.Vector.from_elements([m, acc], fx.Float32))
 
         # ---- bpre: bank partials by the workgroups that skip the reduce-scatter (before their end sync) ----
-        if const_expr(BPRE and DIAG != 4):  # diag=4 (diagnostic only, fails the gate): helpers idle
+        if const_expr(BPRE and DIAG not in (4, 5)):  # diag=4 (diagnostic only, fails the gate): helpers idle
             hatoms = []; hvalids = []
             for k in range_constexpr(APT):
                 ha_ = tid + fx.Int32(k * THREADS)
@@ -1132,7 +1133,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     row_body(bid, fx.Int32(0), pre)
             if const_expr(PF_S == 2):
                 s_next = s_vec(bid)
-                turn = fx.Int32(TURNS if DIAG == 1 else 0)
+                turn = fx.Int32(TURNS if DIAG in (1, 5) else 0)
                 while turn < fx.Int32(TURNS):
                     row = bid + turn * fx.Int32(NWG)
                     s_cur = s_next
@@ -1141,7 +1142,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     turn = turn + fx.Int32(1)
             elif const_expr(PF_S):
                 s_next = s_vec(bid)
-                turn = fx.Int32(TURNS if DIAG == 1 else 0)
+                turn = fx.Int32(TURNS if DIAG in (1, 5) else 0)
                 while turn < fx.Int32(TURNS):
                     row = bid + turn * fx.Int32(NWG)
                     s_cur = s_next
@@ -1156,14 +1157,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         rocdl.s_sleep(2)
                 if const_expr(P2W != NWG):
                     # workgroups bid >= p2_wgs skip the read phase
-                    turn = (bid < fx.Int32(P2W)).select(fx.Int32(TURNS2 if DIAG == 1 else 0), fx.Int32(TURNS2))
+                    turn = (bid < fx.Int32(P2W)).select(fx.Int32(TURNS2 if DIAG in (1, 5) else 0), fx.Int32(TURNS2))
                     while turn < fx.Int32(TURNS2):
                         row = bid + turn * fx.Int32(P2W)
                         if row < fx.Int32(M):
                             row_body(row, turn, None)
                         turn = turn + fx.Int32(1)
                 else:
-                    turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
+                    turn = fx.Int32(TURNS if DIAG in (1, 5) else (1 if PRE_BANK else 0))
                     while turn < fx.Int32(TURNS):
                         row = bid + turn * fx.Int32(NWG)
                         if row < fx.Int32(M):
