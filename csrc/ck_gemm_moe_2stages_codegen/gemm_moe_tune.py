@@ -61,6 +61,10 @@ from aiter.jit.core import (
     get_asm_dir,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
+from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+    GFX942_LDS_BYTES,
+    a8w4_gfx942_stage1_lds_bytes,
+)
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -4415,6 +4419,18 @@ class FmoeTuner(TunerCommon):
                     and token > A8W4_GFX942_QI_MAX_TOKEN
                 ):
                     continue  # `_qi` only where no pre-quantised x must be taken
+                if g942 and (
+                    a8w4_gfx942_stage1_lds_bytes(
+                        kparams["tile_m"],
+                        kparams["tile_n"],
+                        kparams["tile_k"],
+                        kparams.get("k_wave", 1),
+                        model_dim,
+                        kparams["x_layout"],
+                    )
+                    > GFX942_LDS_BYTES
+                ):
+                    continue  # compile_gemm1_a8w4_gfx942 refuses it at this K
                 is_splitk = kparams.get("k_batch", 1) > 1
 
                 # Drop k_batch/k_wave splits that do not divide the K axis.

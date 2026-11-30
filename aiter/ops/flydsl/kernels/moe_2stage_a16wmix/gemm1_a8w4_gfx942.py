@@ -720,6 +720,23 @@ def _gemm1_body_a8w4(
                 )
 
 
+GFX942_LDS_BYTES = 64 * 1024  # LDS one workgroup may allocate on gfx942
+
+
+def a8w4_gfx942_stage1_lds_bytes(BM, TILE_N, TILE_K, k_wave, K, x_layout) -> int:
+    """LDS bytes the stage-1 kernel allocates for this tile at K = D_HIDDEN: the fp8
+    A slots (double-buffered when a wave has more than one K tile), the f32 block
+    scales of the in-kernel quant, and the k_wave reduce scratch that reuses them."""
+    a_stages = 2 if (K // k_wave // TILE_K) > 1 else 1
+    lds = k_wave * a_stages * BM * TILE_K
+    if x_layout == "bf16":
+        lds += k_wave * a_stages * (TILE_K // MX_BLOCK) * BM * 4
+    if k_wave > 1:  # reduce scratch: 4 waves x nm vec4-f32 x 64 lanes
+        nm = (TILE_N // (4 // k_wave) // 16) * (BM // 16)
+        lds = max(lds, 4 * nm * 64 * 4 * 4)
+    return lds
+
+
 @functools.cache
 def compile_gemm1_a8w4_gfx942(
     BM=16,
@@ -761,15 +778,14 @@ def compile_gemm1_a8w4_gfx942(
     assert act in ("silu", "swiglu", "situv2"), f"bad act {act!r}"
     assert x_layout in ("moe_sort", "bf16"), f"bad x_layout {x_layout!r}"
     NUM_N_BLOCKS = _INTER // TILE_N
-    _a_lds_stages = 2 if (_K // k_wave // TILE_K) > 1 else 1
-    lds_bytes = k_wave * _a_lds_stages * BM * TILE_K
-    if x_layout == "bf16":  # f32 block scales of the in-kernel quant
-        lds_bytes += k_wave * _a_lds_stages * (TILE_K // MX_BLOCK) * BM * 4
-    if (
-        k_wave > 1
-    ):  # reduce scratch reuses the A region: 4 waves x nm vec4-f32 x 64 lanes
-        _nm = (TILE_N // (4 // k_wave) // 16) * (BM // 16)
-        lds_bytes = max(lds_bytes, 4 * _nm * 64 * 4 * 4)
+    lds_bytes = a8w4_gfx942_stage1_lds_bytes(BM, TILE_N, TILE_K, k_wave, _K, x_layout)
+    if lds_bytes > GFX942_LDS_BYTES:
+        # Not an assert: a kernel over the LDS limit must never be built.
+        raise ValueError(
+            f"a8w4 stage1 BM={BM} TILE_N={TILE_N} TILE_K={TILE_K} k_wave={k_wave} "
+            f"x_layout={x_layout} at D_HIDDEN={_K} needs {lds_bytes} B of LDS, more "
+            f"than the {GFX942_LDS_BYTES} B a gfx942 workgroup has"
+        )
 
     _act_tag = "" if act == "silu" else f"_{act}"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"

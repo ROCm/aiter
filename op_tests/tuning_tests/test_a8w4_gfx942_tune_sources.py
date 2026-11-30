@@ -112,12 +112,13 @@ class TestA8W4Gfx942QiTokenLimit(unittest.TestCase):
     """The tuner offers `_qi` stage 1 (x quantised in-kernel, no pre-quantised x)
     only up to A8W4_GFX942_QI_MAX_TOKEN, the limit the CSV check enforces."""
 
-    def _stage1_names(self, token):
+    def _stage1_names(self, token, model_dim=3584):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as gmt
 
         tuner = gmt.FmoeTuner("testFmoe", KEYS, [], "test parser")
         info = list(ROW)
         info[2] = token
+        info[3] = model_dim
         info[7:12] = [
             gmt.ActivationType.Situv2,
             gmt.dtypes.bf16,
@@ -137,6 +138,48 @@ class TestA8W4Gfx942QiTokenLimit(unittest.TestCase):
         self.assertTrue(any(n.endswith("_qi") for n in at), sorted(at)[:5])
         self.assertFalse([n for n in above if n.endswith("_qi")])
         self.assertTrue(above, "no moe_sort stage 1 left above the limit")
+
+
+class TestA8W4Gfx942LdsLimit(unittest.TestCase):
+    """A tile over the 64 KiB gfx942 LDS is refused at compile time and never tuned.
+
+    At K = 7168 a BM 32, TILE_K 256, k_wave 4 `_qi` tile double-buffers A and adds
+    its f32 scales: 73728 B; the moe_sort variant is exactly 65536 B."""
+
+    def test_lds_bytes(self):
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+            GFX942_LDS_BYTES,
+            a8w4_gfx942_stage1_lds_bytes,
+        )
+
+        args = (32, 128, 256, 4, 7168)
+        self.assertEqual(a8w4_gfx942_stage1_lds_bytes(*args, "bf16"), 73728)
+        self.assertEqual(a8w4_gfx942_stage1_lds_bytes(*args, "moe_sort"), 65536)
+        self.assertEqual(GFX942_LDS_BYTES, 65536)
+
+    def test_compile_refuses_a_tile_over_the_limit(self):
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+            compile_gemm1_a8w4_gfx942,
+        )
+
+        with self.assertRaisesRegex(ValueError, "73728 B of LDS"):
+            compile_gemm1_a8w4_gfx942(
+                32,
+                D_HIDDEN=7168,
+                D_INTER=512,
+                NE=8,
+                TILE_N=128,
+                TILE_K=256,
+                k_wave=4,
+                x_layout="bf16",
+                rocm_arch="gfx942",
+            )
+
+    def test_tuner_skips_tiles_over_the_limit(self):
+        names = TestA8W4Gfx942QiTokenLimit._stage1_names(self, 8, model_dim=7168)
+        self.assertNotIn("flydsl_moe1_afp8_wfp4_bf16_t32x128x256_g942_kw4_qi", names)
+        self.assertIn("flydsl_moe1_afp8_wfp4_bf16_t32x128x256_g942_kw4", names)
+        self.assertTrue(any(n.endswith("_qi") for n in names))
 
 
 if __name__ == "__main__":
