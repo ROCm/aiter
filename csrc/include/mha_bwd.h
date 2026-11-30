@@ -48,7 +48,7 @@ struct mha_bwd_args
     void* dk_ptr;
     void* dv_ptr;
     void* dbias_ptr;
-    const void* sink_ptr   = nullptr; // sink scores [batch, nhead] log-space (LSEDataType=float); nullptr disables sink
+    const void* sink_ptr   = nullptr; // sink scores [nhead] log-space (LSEDataType=float); nullptr disables sink
     void*       d_sink_ptr = nullptr; // sink gradient accumulator [nhead] (LSEDataType=float); nullptr disables sink grad
     // Usage notes for sequence length pointer parameters:
     //
@@ -270,6 +270,8 @@ struct __attribute__((packed)) fmha_bwd_dqdkdv_args
     p3 _p44;
     unsigned int split_stride; // 0x2d0: deterministic only, bytes between dq_acc planes
     p3 _p45;
+    unsigned int gqa_ratio_magic_const; // 0x2e0: gqa ratio multiplicative inverse
+    p3 _p46;
 };
 
 struct __attribute__((packed)) fmha_bwd_odo_args
