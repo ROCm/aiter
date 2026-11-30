@@ -3852,6 +3852,7 @@ def _flydsl_v2_stage2_wrapper(
         g2_scatter_lds_pairs=cfg["scatter_lds_pairs"]
         and not _s2_fp4_scatter
         and bias2 is None,
+        skip_sort_padding=cfg.get("skip_sort_padding"),
     )
     if _s2_fp4_scatter:
         aiter.mxfp4_moe_scatter_reduce_q(
@@ -3969,6 +3970,7 @@ def _flydsl_v2_stage2_per_slot(
         bias=bias2,
         is_ep=is_ep,
         use_valid_token_count=use_valid_token_count,
+        skip_sort_padding=cfg.get("skip_sort_padding"),
     )
     return per_slot_out
 

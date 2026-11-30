@@ -43,6 +43,64 @@ def _active_m_blocks_upper_bound(M_logical, topk, NE, BM, SBM):
     return sort_blocks * (SBM // BM)
 
 
+def _skip_sort_padding_enabled(
+    *,
+    a_dtype,
+    b_dtype,
+    out_dtype,
+    epilog,
+    BM,
+    BN,
+    SBM,
+    BK,
+    M_logical,
+    max_sorted,
+    topk,
+    persist,
+    bias,
+    is_ep,
+    n_sorted_padded,
+):
+    """Whether this launch should skip the all-padding 16-row MFMA groups.
+
+    The sorted layout pads every expert's rows to whole SBM blocks and puts the
+    valid rows first, so a group whose first sorted id is a padding id holds no
+    route; the kernel can omit its MFMAs.  This is a static launch choice for
+    one tile family (fp8 x fp4, bf16 atomic, 128-row, BN 128/256, BK 128), not
+    a correctness condition: the skip is safe on any SBM-padded sorted layout.
+
+    The capacity check is a lower bound on the sort's slack (at least an eighth
+    of the capacity is padding), not a measurement of the actual routes: the
+    production sort sizes the capacity as ``routes + active_experts*(SBM-1)``,
+    so any real MoE passes it.  It exists to keep the branch cost off sorts
+    that are nearly full (e.g. E=1, topk=1), not to detect low padding.
+    """
+    if BM != 128 or SBM != 128 or BK != 128 or BN not in (128, 256):
+        return False
+    if (a_dtype, b_dtype) != ("fp8", "fp4"):
+        return False
+    if out_dtype != "bf16" or epilog != "atomic":
+        return False
+    if persist or bias is not None or is_ep:
+        return False
+    if n_sorted_padded is not None:
+        return False
+    if topk < 1 or topk > 16:
+        return False
+    # Decode and the 2k-token bucket keep the stock path; the prefill launch
+    # starts at 2048 tokens.
+    if int(M_logical) < 2048:
+        return False
+    if max_sorted is None or int(max_sorted) <= 0:
+        return False
+    # The kernel indexes sorted_token_ids in whole SBM blocks; an unaligned
+    # capacity would make the last block read past the tensor.
+    if int(max_sorted) % SBM:
+        return False
+    routes = int(M_logical) * int(topk)
+    return routes * 8 <= int(max_sorted) * 7
+
+
 def _validate_v2_gemm2_dtypes(a_dtype: str, b_dtype: str) -> None:
     if (a_dtype, b_dtype) not in {
         ("fp4", "fp4"),
@@ -146,6 +204,7 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    skip_sort_padding=False,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
     SBM = _norm_sbm(SBM, BM)
@@ -162,6 +221,8 @@ def compile_gemm2_a4w4_port(
         )
     if SBM % BM != 0:
         raise AssertionError(f"SBM ({SBM}) must be a multiple of BM ({BM})")
+    if skip_sort_padding and (BM < 32 or BM % 32):
+        raise AssertionError(f"skip_sort_padding needs a 32-row multiple BM, got {BM}")
     if _composition is None and _input_row_resolver is not None:
         raise ValueError("an input row resolver requires a composition")
     if _reduce_store_cache_modifier is not None and _composition is None:
@@ -338,8 +399,9 @@ def compile_gemm2_a4w4_port(
     tile_tag = "" if (BN, BK) == (256, 256) else f"_bn{BN}_bk{BK}"
     bias_tag = "_bias" if enable_bias else ""
     ldspa_tag = "_ldspa" if g2_scatter_lds_pairs else ""
+    skippad_tag = "_skippad" if skip_sort_padding else ""
     g2_epi_lanes = _pick_epi_lanes(BM, BN, route_out_fp8 or route_out_fp4, g2_scale_blk)
-    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}_v2_biasabi7{route_guard_tag}"
+    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}{skippad_tag}_v2_biasabi7{route_guard_tag}"
     name = f"gemm2_a4w4_port_{tag}{valid_tokens_tag}" + (
         "_idpf" if g2_prefetch_ids else ""
     )
@@ -482,6 +544,7 @@ def compile_gemm2_a4w4_port(
                 output_n_base=output_n_base,
                 output_width=output_width,
                 write_limit=write_limit,
+                skip_sort_padding=skip_sort_padding,
             )
 
         if const_expr(mn_idx is not None):
@@ -745,6 +808,7 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    skip_sort_padding=False,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -786,6 +850,7 @@ def get_g2(
         g2_prefetch_ids,
         use_valid_token_count,
         bool(g2_scatter_lds_pairs),
+        bool(skip_sort_padding),
     )
     launch = G2_CACHE.get(key)
     if launch is None:
@@ -813,6 +878,7 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+            skip_sort_padding=skip_sort_padding,
         )
         # The key holds every compile argument, the env knobs resolved above
         # included. The cache builds an entry from a launcher it compiles
@@ -860,6 +926,7 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    skip_sort_padding=None,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
 
@@ -868,9 +935,16 @@ def mxfp4_moe_gemm2(
 
     Atomic callers may enable use_valid_token_count when cumsum_tensor[1]
     contains the current device valid-token count (item 0 is padded sorted rows).
+    skip_sort_padding=None picks the prefill a8w4 atomic launch that skips the
+    MFMA groups of the sorted layout's expert padding; True/False force it.
+    A tuned row pins it with the ``_skippad`` (on) or ``_noskip`` (off) name
+    suffix; either token must be the name's last suffix.
     """
     import torch
 
+    # Normalise like get_g2, so the auto rule and the launcher cache key see
+    # the same spelling of the output dtype.
+    out_dtype = str(out_dtype).strip().lower()
     _validate_v2_gemm2_dtypes(a_dtype, b_dtype)
     persist = bool(persist or epilog == "scatter")
     if persist and cu_num <= 0:
@@ -897,6 +971,29 @@ def mxfp4_moe_gemm2(
     if w2_u8.nbytes > 1 << 33:
         raise NotImplementedError(
             f"w2 past 8 GiB ({w2_u8.nbytes} bytes) is not re-based per expert"
+        )
+    if skip_sort_padding is None:
+        skip_sort_padding = _skip_sort_padding_enabled(
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            out_dtype=out_dtype,
+            epilog=epilog,
+            BM=BM,
+            BN=BN,
+            SBM=SBM,
+            BK=BK,
+            M_logical=M_logical,
+            max_sorted=max_sorted,
+            topk=topk,
+            persist=persist,
+            bias=bias,
+            is_ep=is_ep,
+            n_sorted_padded=n_sorted_padded,
+        )
+    skip_sort_padding = bool(skip_sort_padding)
+    if skip_sort_padding and max_sorted % SBM:
+        raise AssertionError(
+            f"skip_sort_padding needs an SBM-aligned max_sorted, got {max_sorted}"
         )
     # fp4 reduce writes fp8-style route rows (scales inline), like out_dtype='fp8'.
     if str(out_dtype).strip().lower() == "fp4" and epilog != "reduce":
@@ -967,6 +1064,7 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+        skip_sort_padding=skip_sort_padding,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:

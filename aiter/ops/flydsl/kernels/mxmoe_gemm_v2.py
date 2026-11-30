@@ -138,7 +138,8 @@ def mma_one_j(
 ):
     """One J-cluster of scaled MFMAs over a 32-row A-scale group (row-groups i0, i0+1); each is
     an fx.gemm on i32 A/B frags (fp8 A = i32<8:1>, fp4 A = i32<4:1>), e8m0 words on scale_a/scale_b.
-    sa: 32-row A-scale reg. single_rg (BM16): one 16-row group, rg_off picks its byte.
+    sa: 32-row A-scale reg. single_rg: one 16-row row-group (the BM16 tile, or
+    one group of the skip path), rg_off picks its byte in the 32-row scale word.
     """
     row_groups = (rg_off,) if const_expr(single_rg) else range(2)
     for k in range(k_halves):
@@ -266,6 +267,7 @@ def gemm2_body_v2(
     output_n_base=0,
     output_width=None,
     write_limit=None,
+    skip_sort_padding=False,
 ):
     # GEMM2 double-buffers B weight and scale one tile ahead. bhoist issues that
     # prefetch above the LDS barrier; ascale_pf prefetches A-scale one tile ahead.
@@ -312,6 +314,26 @@ def gemm2_body_v2(
         e = rocdl.readfirstlane(T.i32, _raw(eids_ptr[m_block_idx]))
     else:
         e = rocdl.readfirstlane(T.i32, _raw(eids_ptr[_udiv(m_row, fx.Int32(SBM))]))
+
+    # The sort pads every expert's rows to whole SBM blocks and places the valid
+    # rows first, so a 16-row MFMA group whose first sorted id is padding holds
+    # no route.  One uniform load per group tells the K loop which groups it can
+    # skip; the epilogue already drops those rows.  The load is the same raw
+    # buffer load the epilogue uses for these ids (it is not individually
+    # clamped): skip_sort_padding is only enabled with SBM % BM == 0 and
+    # max_sorted % SBM == 0, so the grid is exact and every CTA's BM-row window
+    # lies inside the [max_sorted] sorted_token_ids tensor.
+    skip_rows = None
+    if const_expr(skip_sort_padding):
+        stids = flat_buffer_view(
+            arg_stids, None, T.i32, align=4, elem_bytes=4, fold=False
+        )
+        load_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), Int32)
+        skip_rows = []
+        for i in range_constexpr(kMChunks):
+            frag = fx.make_rmem_tensor(1, Int32)
+            fx.copy(load_i32, stids[None, m_row + fx.Int32(16 * i)], frag)
+            skip_rows.append((frag.load()[0] & fx.Int32(0x00FFFFFF)) < i32_M)
 
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
@@ -565,7 +587,7 @@ def gemm2_body_v2(
                     single_rg=True,
                     k_halves=kHalves,
                 )
-            else:
+            elif const_expr(skip_rows is None):
                 for sub in range_constexpr(kScaleSubBlocks):
                     mma_one_j(
                         J,
@@ -579,6 +601,26 @@ def gemm2_body_v2(
                         i0=2 * sub,
                         k_halves=kHalves,
                     )
+            else:
+                # One branch per 16-row group and K tile; the group's whole
+                # 16xBNxBK MFMA work is inside it.
+                for sub in range_constexpr(kScaleSubBlocks):
+                    for im in range_constexpr(2):
+                        if skip_rows[2 * sub + im]:
+                            mma_one_j(
+                                J,
+                                in_b,
+                                sa[sub],
+                                sb,
+                                bqf,
+                                a_frags,
+                                c_frags,
+                                mma_atoms,
+                                i0=2 * sub + im,
+                                single_rg=True,
+                                rg_off=im,
+                                k_halves=kHalves,
+                            )
             if const_expr(interleave is not None and J > 0):
                 interleave[J - 1]()
         if const_expr(interleave is not None):

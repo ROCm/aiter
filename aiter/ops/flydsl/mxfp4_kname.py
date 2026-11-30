@@ -58,7 +58,8 @@ _FLYDSL_V2_GEMM2_RE = re.compile(
     r"^flydsl_moe2_layout_a(?P<a>\w+?)_w(?P<b>\w+?)_(?P<out>\w+?)_"
     r"t(?P<tm>\d+)x(?P<tn>\d+)x(?P<tk>\d+)_(?P<epilog>atomic|reduce|scatter)"
     r"(?P<persist>_persist)?(?P<nt>_nt)?(?:_sbm(?P<sbm>\d+))?"
-    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?(?P<ldspa>_ldspa)?$"
+    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?(?P<ldspa>_ldspa)?"
+    r"(?:(?P<skippad>_skippad)|(?P<noskip>_noskip))?$"
 )
 
 
@@ -198,6 +199,12 @@ def _parse_flydsl_v2_gemm2_kernel_cached(name):
         "spart": int(m.group("sp")) if m.group("sp") else None,
         # _ldspa: the scatter epilogue writes C through LDS with 16-byte nt stores.
         "scatter_lds_pairs": bool(m.group("ldspa")),
+        # _skippad / _noskip force the sorted-padding MFMA skip on or off for
+        # this tuned row; absent keeps the automatic launch rule. Either token
+        # must be the last suffix of the name (the regex anchors it at $).
+        "skip_sort_padding": (
+            True if m.group("skippad") else (False if m.group("noskip") else None)
+        ),
     }
 
 
