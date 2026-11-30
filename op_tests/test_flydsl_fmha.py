@@ -23,6 +23,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl import flydsl_flash_attn_func, flydsl_fp8_quant
+from aiter.ops.flydsl import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -628,7 +629,7 @@ def test_flydsl_fmha_gfx11_rejects_fp8():
 
 def test_flydsl_fmha_gfx11_config():
     """Long head_dim-128 attention on gfx1151 takes the measured faster config."""
-    config = flydsl_fmha_kernels._gfx11_config
+    config = flydsl_fmha_gfx11._gfx11_config
     # Wan2.1: 12 heads; head_group is the largest divisor of num_heads up to 8.
     assert config("gfx1151", 32760, 32760, 12, 128) == (32, 32, 6)
     assert config("gfx1151", 38181, 38181, 56, 128) == (32, 32, 8)
