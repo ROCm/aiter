@@ -34,11 +34,13 @@ class _LdsF32View:
 @flyc.jit
 def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
-    mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a):
+    mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
+    row_map=None):
 # fmt: on
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
-    NUM_A_SCALE = M_REPEAT // _PACK
+    # A folded tile (M_REPEAT odd) stages a whole last scale group.
+    NUM_A_SCALE = (M_REPEAT + 1) // _PACK
     B_STATE_END = (
         N_ACC + NUM_ACC_N * _PACK
     )
@@ -49,7 +51,15 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     if const_expr(indirect_input):
         tile_input_base = tib_rsrc[m_tile]
     b_row = sched.gate_base_row(expert) + n_tile_base
-    a_gather.for_tile(tile_input_base)
+    if const_expr(row_map is not None):
+        # The rows sit in the token-row region; row_map["wait"] returns once every row of the tile landed.
+        assert not indirect_input
+        a_srcs = a_gather.load_row_map(tile_row_base, row_map["srcmap"])
+        s_srcs = a_scale.load_row_map(tile_row_base, row_map["srcmap"])
+        row_map["wait"](a_srcs)
+        a_gather.for_tile(tile_row_base, row_map, a_srcs)
+    else:
+        a_gather.for_tile(tile_input_base)
     if const_expr(pipe_weights):
         if const_expr(async_a_copy):
             a_gather.prefetch_to_lds(
@@ -63,7 +73,10 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 a_gather.load_regs(fx.Int32(0)),
                 fx.Int32(0),
             )
-        a_scale.stage(a_scale_lds, tile_input_base)
+        if const_expr(row_map is not None):
+            a_scale.stage(a_scale_lds, tile_row_base, row_map, s_srcs)
+        else:
+            a_scale.stage(a_scale_lds, tile_input_base)
         wait_lds_barrier(0 if async_a_copy else 63)
         b0 = b_loader.load_step(b_row, fx.Int32(0))
         init = [mfma.zero_value for _ in range(N_ACC)]
@@ -186,6 +199,10 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             for ni in range(NUM_ACC_N)
         ]
         final_off = (last & 1) * fx.Int32(a_lds_i32)
+        if const_expr(tile_zero):
+            # m_tile >= 0, so this adds 0, but the offset is opaque per tile: without it every tail A ds_read
+            # address folds to a loop invariant, is hoisted to the preheader and spilled at the VGPR cap.
+            final_off = final_off + (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
 
         def final_a_load(mi, ks, _base=final_off):
             return a_s2r.load_operand(a_buf, mi, ks, _base, narrow_copy=narrow_final_a)
@@ -233,7 +250,10 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 a_gather.load_regs(fx.Int32(0)),
                 fx.Int32(0),
             )
-        a_scale.stage(a_scale_lds, tile_input_base)
+        if const_expr(row_map is not None):
+            a_scale.stage(a_scale_lds, tile_row_base, row_map, s_srcs)
+        else:
+            a_scale.stage(a_scale_lds, tile_input_base)
         wait_lds_barrier(0 if async_a_copy else 63)
         init = [mfma.zero_value for _ in range(N_ACC)]
         for sp_i, state in range(0, K_ITERS, 1, init=init):
@@ -288,16 +308,30 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     out_rsrc, os_rsrc, trb_rsrc, tib_rsrc, expert_rsrc, out_tensor, a_buf, a_scale_lds, c_tile,
     model_dim, inter_dim, sort_block_m, tile_n, num_waves, n_per_wave, wave_id,
     m_repeat, num_acc_n, a_k_step_bytes, total_threads, k_iters, a_lds_i32, n_tiles,
-    expert_offset, b_cache_modifier, swizzle_a, pipe_weights, mfma_amajor, async_a_copy,
+    experts_per_rank, b_cache_modifier, swizzle_a, pipe_weights, mfma_amajor, async_a_copy,
     use_tile_resource, indirect_input, indexed_input=False, row_map_rsrc=None,
     source_rows=0, a_dtype="fp8", out_dtype="fp8", swiglu_limit=0.0, pair_k=False, evec,
-    act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False):
+    act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
+    out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
+    a_async_lds=False, ascale_packed=False):
     # fmt: on
-    """Build the GEMM1 atoms and return its expert resolver and tile runner."""
+    """Build the GEMM1 atoms and return its expert resolver and tile runner.
+
+    ``out_cache_modifier`` is the epilogue store cache policy and ``tile_zero`` is forwarded to :func:`do_tile`.
+    The remaining knobs serve the fused kernels: ``fused_v8`` / ``epi_lean`` pick the fused evec 8 epilogue
+    (SiluQuantEpilogue), ``row_map`` reads A through the srcmap (:func:`do_tile`), ``a_async_lds`` /
+    ``ascale_packed`` are the A loaders' modes.
+
+    short_rows > 0 also returns a runner for tiles whose rows past the first short_rows are all padding: it
+    computes and stores only those leading rows (m_repeat short_rows // 16) and leaves the rest unwritten.
+    fold_rows > 0 also returns a runner for an m-tile followed by a tail tile of its expert with at most
+    fold_rows real rows: one sort_block_m + fold_rows row tile (the rows are contiguous) storing both.
+    """
+    assert row_map is None or async_a_copy
     sched = TileScheduler(
         expert_rsrc=expert_rsrc,
         inter_dim=inter_dim,
-        expert_offset=expert_offset,  # GLOBAL sorted_expert_id -> LOCAL w1 index
+        experts_per_rank=experts_per_rank,
     )
     n_wave_base = wave_id * fx.Int32(n_per_wave)
 
@@ -305,7 +339,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     a_pack = 2 if a_dtype == "fp4" else 1
     a_gather = ATileLoader(row_bytes=model_dim // a_pack, sort_block_m=sort_block_m,
         k_step_bytes=a_k_step_bytes, total_threads=total_threads, swizzle=swizzle_a,
-        x_tensor=x_tensor, async_copy=async_a_copy,
+        x_tensor=x_tensor, async_copy=async_a_copy, async_lds=a_async_lds,
         indexed_input=indexed_input, row_map_rsrc=row_map_rsrc,
         source_rows=source_rows, a_dtype=a_dtype)
     # fmt: on
@@ -325,15 +359,21 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         total_threads=total_threads,
         indexed_input=indexed_input,
         row_map_rsrc=row_map_rsrc,
+        packed=ascale_packed,
     )
     mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
-    # fmt: off
-    epi = SiluQuantEpilogue(out_rsrc=out_rsrc, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0,
-        inter_dim=inter_dim, m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
-        num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
-        out_tensor=out_tensor if use_tile_resource else None, evec=evec, out_dtype=out_dtype,
-        act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta)
-    # fmt: on
+
+    def make_epilogue(e_repeat, tile_rows=None):
+        # fmt: off
+        return SiluQuantEpilogue(out_rsrc=out_rsrc, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0,
+            inter_dim=inter_dim, m_repeat=e_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
+            num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
+            out_tensor=out_tensor if use_tile_resource else None, evec=evec, out_dtype=out_dtype,
+            act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta, out_cache_modifier=out_cache_modifier,
+            tile_rows=tile_rows, lean=epi_lean, fused_v8=fused_v8)
+        # fmt: on
+
+    epi = make_epilogue(m_repeat)
 
     def _decode(flat):
         m_tile = flat // fx.Int32(n_tiles)
@@ -353,16 +393,82 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a)
+            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map)
         # fmt: on
 
-    return expert_of_flat, do_scheduled_tile
+    if const_expr(not short_rows):
+        return expert_of_flat, do_scheduled_tile
+    assert not indirect_input and sort_block_m % short_rows == 0
+    s_repeat = short_rows // 16
+    # fmt: off
+    a_gather_s = ATileLoader(row_bytes=model_dim // a_pack, sort_block_m=short_rows, k_step_bytes=a_k_step_bytes,
+        total_threads=total_threads, swizzle=swizzle_a, x_tensor=x_tensor, async_copy=async_a_copy,
+        async_lds=a_async_lds, a_dtype=a_dtype)
+    a_scale_s = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=s_repeat, model_dim=model_dim, sort_block_m=short_rows,
+        total_threads=total_threads, packed=ascale_packed)
+    # fmt: on
+    mfma_s = MfmaScaleGU(m_repeat=s_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
+    epi_s = make_epilogue(s_repeat, short_rows)
+
+    def do_short_tile(flat):
+        m_tile, n_tile = _decode(flat)
+        n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
+        expert = sched.expert_of(m_tile)
+        # fmt: off
+        do_tile(m_tile, n_tile_base, expert, sched, a_gather_s, a_s2r, b_loader, b_scale, a_scale_s, mfma_s, epi_s,
+            a_buf, a_scale_lds, a_lds_i32, k_iters, s_repeat, num_acc_n, a_k_step_bytes, pipe_weights, mfma_amajor,
+            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map)
+        # fmt: on
+
+    if const_expr(not fold_rows):
+        return expert_of_flat, do_scheduled_tile, do_short_tile
+    assert async_a_copy and pipe_weights and fold_rows in (16, short_rows)
+    f_repeat = (sort_block_m + fold_rows) // 16
+    # A and its scales are staged in whole 32-row groups (rows past the tail are its padding).
+    f_rows = sort_block_m + short_rows
+    # fmt: off
+    a_gather_f = ATileLoader(row_bytes=model_dim // a_pack, sort_block_m=f_rows, k_step_bytes=a_k_step_bytes,
+        total_threads=total_threads, swizzle=swizzle_a, x_tensor=x_tensor, async_copy=async_a_copy,
+        async_lds=a_async_lds, a_dtype=a_dtype)
+    a_scale_f = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=f_rows // 16, model_dim=model_dim, sort_block_m=f_rows,
+        total_threads=total_threads, packed=ascale_packed)
+    # fmt: on
+    mfma_f = MfmaScaleGU(m_repeat=f_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
+    epi_t = epi_s if fold_rows == short_rows else make_epilogue(fold_rows // 16, fold_rows)
+    epi_f = _FoldEpilogue(epi, epi_t, m_repeat * num_acc_n, sort_block_m)
+
+    def do_fold_tile(flat):
+        m_tile, n_tile = _decode(flat)
+        n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
+        expert = sched.expert_of(m_tile)
+        # fmt: off
+        do_tile(m_tile, n_tile_base, expert, sched, a_gather_f, a_s2r, b_loader, b_scale, a_scale_f, mfma_f, epi_f,
+            a_buf, a_scale_lds, f_rows * a_k_step_bytes // 4, k_iters, f_repeat, num_acc_n, a_k_step_bytes,
+            pipe_weights, mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero,
+            row_map)
+        # fmt: on
+
+    return expert_of_flat, do_scheduled_tile, do_short_tile, do_fold_tile
+
+
+class _FoldEpilogue:
+    """Stores a folded tile: the head m-tile's accumulators, then the next m-tile's leading rows."""
+
+    def __init__(self, head, tail, head_accs, sort_block_m):
+        self._head, self._tail = head, tail
+        self._head_accs, self._sort_block_m = head_accs, sort_block_m
+
+    def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32):
+        # Each store ends with an LDS barrier, so the second may reuse the cshuffle LDS.
+        self._head.store(acc[: self._head_accs], tile_i32, tile_row_base_i32, n_tile_base_i32)
+        self._tail.store(acc[self._head_accs :], tile_i32 + fx.Int32(1),
+            tile_row_base_i32 + fx.Int32(self._sort_block_m), n_tile_base_i32)
 
 
 # fmt: off
 @functools.cache
 def compile_gemm1(
-    *, model_dim: int, inter_dim: int, expert_offset: int = 0, sort_block_m: int = 32,
+    *, model_dim: int, inter_dim: int, experts_per_rank: int = 0, sort_block_m: int = 32,
     tile_n: int = 256, tile_k: int = 256, num_waves: int = 4, pipe_weights: bool = True,
     mfma_amajor: bool = False, swizzle_a: bool = True, async_a_copy: bool = False,
     use_tile_resource: bool = True, waves_per_eu_hint: int = 2, b_cache_modifier: int = 0,
@@ -443,7 +549,7 @@ def compile_gemm1(
             sort_block_m=sort_block_m, tile_n=tile_n, num_waves=num_waves, n_per_wave=n_per_wave,
             wave_id=wave_id, m_repeat=m_repeat, num_acc_n=num_acc_n, a_k_step_bytes=a_k_step_bytes,
             total_threads=total_threads, k_iters=k_iters, a_lds_i32=a_lds_i32, n_tiles=n_tiles,
-            expert_offset=expert_offset, b_cache_modifier=b_cache_modifier, swizzle_a=swizzle_a,
+            experts_per_rank=experts_per_rank, b_cache_modifier=b_cache_modifier, swizzle_a=swizzle_a,
             pipe_weights=pipe_weights, mfma_amajor=mfma_amajor, async_a_copy=async_a_copy,
             use_tile_resource=use_tile_resource, indirect_input=False,
             a_dtype=a_dtype, out_dtype=out_dtype,
@@ -475,7 +581,7 @@ def compile_gemm1(
 # fmt: off
 def gemm1_kernel(
     out, x, w, scale_x, scale_w, tile_row_base, expert_ids, out_scale, num_valid, stream, *,
-    model_dim: int, inter_dim: int, expert_offset: int = 0, sort_block_m: int = 32,
+    model_dim: int, inter_dim: int, experts_per_rank: int = 0, sort_block_m: int = 32,
     tile_n: int = 256, tile_k: int = 256, num_waves: int = 4, grid_mult: int = 4,
     pipe_weights: bool = True, mfma_amajor: bool = False, swizzle_a: bool = True,
     async_a_copy: bool = False, use_tile_resource: bool = True, waves_per_eu_hint: int = 2,
@@ -493,7 +599,7 @@ def gemm1_kernel(
     total_work = (num_valid // int(sort_block_m)) * n_tiles
     grid_x = min(total_work, int(num_cu) * int(grid_mult))
     launch = compile_gemm1(
-        model_dim=model_dim, inter_dim=inter_dim, expert_offset=expert_offset,
+        model_dim=model_dim, inter_dim=inter_dim, experts_per_rank=experts_per_rank,
         sort_block_m=sort_block_m, tile_n=tile_n, tile_k=tile_k, num_waves=num_waves,
         pipe_weights=pipe_weights, mfma_amajor=mfma_amajor, swizzle_a=swizzle_a,
         async_a_copy=async_a_copy, use_tile_resource=use_tile_resource,
