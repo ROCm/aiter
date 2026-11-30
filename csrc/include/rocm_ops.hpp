@@ -2168,7 +2168,8 @@ namespace py = pybind11;
           py::arg("k_scale")           = std::nullopt, \
           py::arg("v_scale")           = std::nullopt, \
           py::arg("asm_layout")        = false,        \
-          py::arg("skip_index_branch") = false);        \
+          py::arg("skip_index_branch") = false,        \
+          py::arg("index_scale")       = std::nullopt); \
     m.def("fused_qknorm_nvfp4_raw",                   \
           &aiter::fused_qknorm_nvfp4_raw,             \
           py::arg("qkv"), \
