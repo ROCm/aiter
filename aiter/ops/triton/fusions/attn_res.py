@@ -766,7 +766,12 @@ def attn_res_gate(
 
     ``backend``: "triton" (default) or "gluon" (gfx1250 kernels where they fit).
     """
-    plain = add_hidden is None and not close_block and out_quant_dtype is None
+    plain = (
+        add_hidden is None
+        and add_hidden2 is None
+        and not close_block
+        and out_quant_dtype is None
+    )
     gluon = _gluon_attn_res(backend) if plain and scale == 1.0 else None
     if gluon is not None:
         y = gluon.attn_res_gate(
@@ -1013,7 +1018,7 @@ def attn_res_inplace(
         if res is not None:
             return res
     res = _attn_res_inplace_triton(*args, **kw)
-    if out is not None:  # the Triton path allocates: copy into the caller's buffers
+    if out is not None:
         out.copy_(res[0] if quant_dtype is not None else res)
         if quant_dtype is not None:
             out_scale.copy_(res[1])
