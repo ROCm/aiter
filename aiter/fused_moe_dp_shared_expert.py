@@ -369,8 +369,14 @@ class MOEMetadata:
     run_1stage: bool = False
 
 
+def get_2stage_cfgs(*args, **kwargs):
+    """MOEMetadata of a call shape on the current GPU, cached per CU count."""
+    return _get_2stage_cfgs(get_cu_num(), *args, **kwargs)
+
+
 @functools.lru_cache(maxsize=1024)
-def get_2stage_cfgs(
+def _get_2stage_cfgs(
+    cu_num,
     token,
     model_dim,
     inter_dim,
@@ -426,7 +432,6 @@ def get_2stage_cfgs(
     profile_file = os.path.join(config_path, "profile_fmoe.csv")
     if cfg_2stages is None:
         cfg_2stages = get_cfg_2stages(tune_file)
-    cu_num = get_cu_num()
     gfx = get_gfx_runtime()
     keys = (
         gfx,
@@ -566,6 +571,9 @@ def get_2stage_cfgs(
         ksplit,
         run_1stage,
     )
+
+
+get_2stage_cfgs.cache_clear = _get_2stage_cfgs.cache_clear
 
 
 def fused_moe_2stages(
