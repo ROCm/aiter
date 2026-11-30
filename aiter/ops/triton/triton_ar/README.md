@@ -7,9 +7,11 @@ aiter CAR, from the wave-split all-reduce kernels of the fused all-reduce + RMSN
 |---|---|
 | `triton_ar.py` | `TritonAllReduce(rank, nGPU, max_bytes, one_shot_bytes=64K)`; `register(gloo)`; `ar(x, out=None)` |
 | `csrc/lamport_ipc.cpp` | uncached IPC inbox; JIT-built into `~/.aiter/triton_ar/torch-<version>/` (`TRITON_AR_BUILD_DIR` overrides) |
-| `test_triton_ar.py` | correctness: sizes across one-shot/two-shot and uneven parts, eager and graph replay, bf16 and fp16 |
 | `bench_ar.py` | graph-replay latency: `triton` (torchrun + gloo), `rccl` and `car` (aiter path, separate process) |
-| `test_fp8.py` | fp8 all-gather mode correctness |
+
+Tests (in the multi-GPU CI suite, `op_tests/multigpu_tests/triton_test/`; each runs on 2 and 4 GPUs, as a script or with pytest):
+- `test_triton_ar.py`: correctness for sizes across one-shot and two-shot and uneven parts, eager and graph replay, bf16 and fp16; also with one-shot forced up to 4 MB.
+- `test_triton_ar_fp8.py`: correctness of the fp8 all-gather mode.
 
 Design:
 - **one-shot** (≤ 64 KB): push the whole tensor to every peer, then sum.
@@ -58,7 +60,7 @@ Note: aiter's `tensor_model_parallel_all_reduce` may hand very large tensors to 
 - **Owner rank:** writes the dequantized values too, so all ranks get the same bits. In aiter, the owner keeps the exact sum.
 - **Dtypes and sizes:** bf16 and fp16, for sizes above `one_shot_bytes`. aiter quantizes only fp16 with numel ≥ 262144 (512 KB); below that it runs plain CAR.
 
-`test_fp8.py` checks:
+`test_triton_ar_fp8.py` checks:
 - the result against the fp32 sum quantized the same way, with 1 fp8 step of slack;
 - that all ranks agree;
 - eager calls and graph replay.
@@ -111,8 +113,10 @@ Also kept from tl_lamport2:
 ## Run
 
 ```bash
-cd aiter/ops/triton/triton_ar && export HIP_VISIBLE_DEVICES=0,1,2,3
-torchrun --nproc_per_node=4 test_triton_ar.py
+export HIP_VISIBLE_DEVICES=0,1,2,3
+python3 op_tests/multigpu_tests/triton_test/test_triton_ar.py
+python3 op_tests/multigpu_tests/triton_test/test_triton_ar_fp8.py
+cd aiter/ops/triton/triton_ar
 PROVIDERS=triton torchrun --nproc_per_node=4 bench_ar.py
 PROVIDERS=rccl,car python3 bench_ar.py
 ```
