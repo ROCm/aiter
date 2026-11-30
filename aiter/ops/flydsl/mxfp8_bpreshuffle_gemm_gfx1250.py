@@ -607,6 +607,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
     else:
         rank0_splitk = fused and not small_native
+        # Every weight byte is read once when one M tile (or one cluster of M
+        # tiles multicasting B) covers M: stream B past the caches (mxfp8_32).
+        # Not with the clustered split-K epilogue, where it measured 3-10% slower.
+        b_nt = mx32 and not fused and -(-M // tile_m) <= cluster_m
         specialization = constexpr_args + (
             scale_block,
             split_k,
@@ -618,6 +622,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fused,
             rank0_splitk,
             k_pipe,
+            b_nt,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -637,6 +642,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fused,
             rank0_splitk,
             k_pipe,
+            b_nt,
             specialization_key=specialization,
         )
     if partials is not None and not fused:
@@ -1170,6 +1176,8 @@ def run_gemm_a8w8_mxfp8_32_stream_gfx1250(
         cfg["cluster"],
         1 if out_dtype == "f16" else 0,
         cfg["k_interleave"],
+        # One M tile reads every weight byte once: stream B past the caches.
+        M <= tile_m,
     )
     _run_compiled(
         _launch_stream,
