@@ -668,26 +668,55 @@ def flash_attn_varlen_func_benchmark(
     )
 
 
-@pytest.mark.parametrize("zero_stride", ["q", "k", "v", "q_single_token"])
-def test_flash_attn_varlen_func_zero_token_stride(zero_stride):
-    """q/k/v with token stride 0 (an expanded view) must give the same result as a
-    dense copy. The bf16 hd128 v3 ASM kernel reads them wrong, with no error."""
+EXPANDED_LAYOUTS = ["q", "k", "v", "q_one_token", "kv_one_token", "kv_mqa"]
+
+
+@pytest.mark.parametrize("layout", EXPANDED_LAYOUTS)
+def test_flash_attn_varlen_func_expanded_inputs(layout, monkeypatch):
+    """Expanded q/k/v must match a dense copy and reach the kernel uncopied.
+
+    The ASM varlen kernels misread a token stride of 0, with no error. One-token
+    and MQA inputs must stay on the same kernel as the dense call.
+    """
     torch.manual_seed(0)
-    batch, seqlen_k, nheads, nheads_k, d = 13, 32, 4, 2, 128
+    batch = 1 if layout.endswith("one_token") else 13
+    seqlen_k = 1 if layout == "kv_one_token" else 32
+    nheads, nheads_k, d = 4, 2, 128
     q = torch.randn(batch, nheads, d, device="cuda", dtype=dtypes.bf16)
     k = torch.randn(batch * seqlen_k, nheads_k, d, device="cuda", dtype=dtypes.bf16)
     v = torch.randn_like(k)
-    if zero_stride == "q_single_token":
-        batch = 1
-        q = q[:1].as_strided((1, nheads, d), (0, d, 1))
-    elif zero_stride == "q":
+
+    def zero_token_stride(x):
+        return x.as_strided(x.shape, (0, *x.stride()[1:]))
+
+    if layout == "q_one_token":
+        q = zero_token_stride(q)
+    elif layout == "kv_one_token":
+        k, v = zero_token_stride(k), zero_token_stride(v)
+    elif layout == "kv_mqa":
+        k, v = k[:, :1].expand_as(k), v[:, :1].expand_as(v)
+    elif layout == "q":
         q = q[:1].expand_as(q)
-    elif zero_stride == "k":
+    elif layout == "k":
         k = k[:1].expand_as(k)
     else:
         v = v[:1].expand_as(v)
     cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
     args = (cu_seqlens_q, cu_seqlens_q * seqlen_k, 1, seqlen_k)
+
+    seen = []
+    for name in (
+        "fmha_v3_varlen_fwd",
+        "fmha_fwd_bf16_opus_varlen_fwd",
+        "mha_varlen_fwd",
+    ):
+        fn = getattr(mha_ops, name)
+
+        def spy(q, k, v, *a, _fn=fn, _name=name, **kw):
+            seen.append((_name, q.data_ptr(), k.data_ptr(), v.data_ptr()))
+            return _fn(q, k, v, *a, **kw)
+
+        monkeypatch.setattr(mha_ops, name, spy)
 
     def dense(x):
         return torch.empty(x.shape, dtype=x.dtype, device=x.device).copy_(x)
@@ -696,8 +725,11 @@ def test_flash_attn_varlen_func_zero_token_stride(zero_stride):
     out_ref, lse_ref = aiter.flash_attn_varlen_func(
         dense(q), dense(k), dense(v), *args, return_lse=True
     )
-    assert torch.equal(out, out_ref)
-    assert torch.equal(lse, lse_ref)
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
+    assert seen[0][1:] == (q.data_ptr(), k.data_ptr(), v.data_ptr())
+    if layout in ("q_one_token", "kv_one_token", "kv_mqa"):
+        assert seen[0][0] == seen[-1][0]
 
 
 PAGED_KV_HEAD_CONFIGS = [(64, 8, 2), (96, 8, 2), (128, 8, 2), (256, 8, 8)]
@@ -1211,8 +1243,9 @@ if __name__ == "__main__":
         )
         collected.append(ret)
 
-    for zero_stride in ("q", "k", "v", "q_single_token"):
-        test_flash_attn_varlen_func_zero_token_stride(zero_stride)
+    for layout in EXPANDED_LAYOUTS:
+        with pytest.MonkeyPatch.context() as mp:
+            test_flash_attn_varlen_func_expanded_inputs(layout, mp)
 
     # Run seq_padding benchmark
     padding_collected = []

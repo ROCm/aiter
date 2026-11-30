@@ -2181,8 +2181,18 @@ def _reject_sink_autograd(entry, bwd_entry, grad_enabled, sink_ptr, *tensors):
 
 
 def maybe_contiguous(x):
-    if x is not None and (x.stride(-1) != 1 or 0 in x.stride()):
-        return x.clone(memory_format=torch.contiguous_format)
+    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
+
+
+def _one_token_row_stride(x):
+    """Give a one-token tensor a token stride of one full row, without a copy.
+
+    The ASM varlen kernels misread a token stride shorter than a row, such as 0
+    from `expand()`. One token never steps the stride, so a row-sized stride
+    reads the same data.
+    """
+    if x.size(0) == 1 and x.stride(0) < x.size(-1):
+        return x.as_strided(x.shape, (x[0].numel(), *x.stride()[1:]))
     return x
 
 
@@ -3505,6 +3515,8 @@ def _flash_attn_varlen_forward(
         ret = ret and (q.dtype == dtypes.bf16 or is_fmha_v3_fp8())
         ret = ret and logits_soft_cap == 0.0
         ret = ret and (block_table is None)
+        # The ASM kernels misread a token stride shorter than a row; CK does not.
+        ret = ret and all(x.stride(0) >= x.size(-1) for x in (q, k, v))
         # FP8 ASM kernels assemble the GQA-shift from a fixed log2 table
         # (1,2,4,8,16); arbitrary divisor ratios route to CK.
         if is_fmha_v3_fp8():
@@ -3579,6 +3591,7 @@ def _flash_attn_varlen_forward(
         ret = ret and (block_table is None)
         ret = ret and (not return_softmax)
         ret = ret and (max_seqlen_q > 0 and max_seqlen_k > 0)
+        ret = ret and all(x.stride(0) >= x.size(-1) for x in (q, k, v))
         # The window check is per head dim, so it lives in the helpers below.
         ret = ret and (
             _can_impl_fmha_fwd_hd128_bf16_opus_varlen()
@@ -3586,7 +3599,7 @@ def _flash_attn_varlen_forward(
         )
         return ret
 
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+    q, k, v = [_one_token_row_stride(maybe_contiguous(x)) for x in (q, k, v)]
     gfx1250_asm = 0
     if _IS_GFX1250_ASM_DEVICE:
         gfx1250_asm = _select_gfx1250_fmha_fwd_varlen_asm(
