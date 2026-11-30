@@ -15,7 +15,7 @@ from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 
-from .mxfp4_gemm_common import _global_i32_buffer_tiles, _udiv
+from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
     ES_TAIL_BYTES,
     gemm2_body_v2,
@@ -570,34 +570,21 @@ def compile_gemm2_a4w4_port(
             n_wg = fx.Int32(gpu.grid_dim.x)
             n_panels = n_act * num_n_blocks
             p0 = (bx_i32 % 8) * _udiv(n_wg, 8) + bx_i32 // 8
-            ein_tiles = _global_i32_buffer_tiles(
-                arg_out_scale, fx.Int64((g2_es + 1) * 16), 4
-            )
-            ein_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), Int32)
-
-            def ein_load(pp):
-                pp = (pp < n_panels).select(pp, n_panels - fx.Int32(1))
-                frag = fx.make_rmem_tensor(4, Int32)
-                fx.copy(
-                    ein_copy, fx.slice(ein_tiles, (None, _udiv(pp, num_n_blocks))), frag
-                )
-                return frag
-
-            def ein_row(frag):
-                v = frag.load()
-                return [fx.Int32(rocdl.readfirstlane(T.i32, v[i])) for i in range(3)]
-
-            base, rows, e = ein_row(ein_load(p0))
-            base_n, rows_n, e_n = ein_row(ein_load(p0 + n_wg))
             t0 = fx.Int32(0)
             for p in range(p0, n_panels, gpu.grid_dim.x):
-                ein_nn = ein_load(fx.Int32(p) + n_wg + n_wg)
-                n_block = fx.Int32(p) - _udiv(fx.Int32(p), num_n_blocks) * num_n_blocks
+                row = _udiv(fx.Int32(p), num_n_blocks)
+                base = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4]))
+                rows = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4 + 1]))
+                e = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4 + 2]))
+                n_block = fx.Int32(p) - row * num_n_blocks
                 n_chunks = (rows + BM - 1) // BM
                 n_run = fx.max(n_chunks, fx.Int32(2))
                 pn = fx.Int32(p) + n_wg
                 has_next = pn < n_panels
                 pn = has_next.select(pn, fx.Int32(p))
+                row_n = _udiv(pn, num_n_blocks)
+                base_n = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row_n * 4]))
+                e_n = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row_n * 4 + 2]))
                 pc = types.SimpleNamespace(
                     base=base,
                     e=e,
@@ -605,7 +592,7 @@ def compile_gemm2_a4w4_port(
                     n_run=n_run,
                     m_row_n=_udiv(base_n, BM) * fx.Int32(BM),
                     e_n=e_n,
-                    nb_n=pn - _udiv(pn, num_n_blocks) * num_n_blocks,
+                    nb_n=pn - row_n * num_n_blocks,
                     nxt_bytes=has_next.select(fx.Int64(1 << 30), fx.Int64(0)),
                 )
                 place_half(0, stage_a)
@@ -617,10 +604,6 @@ def compile_gemm2_a4w4_port(
                 for c in range(fx.Int32(3), n_chunks, fx.Int32(1)):
                     es_chunk(pc, fx.Int32(c), t0 + fx.Int32(c))
                 t0 = t0 + n_run
-                base = base_n
-                rows = rows_n
-                e = e_n
-                base_n, rows_n, e_n = ein_row(ein_nn)
         elif const_expr(persist_flat):
             cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
             bound = _udiv(cumsum0, BM) * num_n_blocks
@@ -1122,37 +1105,8 @@ def mxfp4_moe_gemm2(
         g2_es=g2_es,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
-    if out_scale is None:
-        out_scale = out  # unused unless out_dtype='fp4'; any valid device ptr is fine
-
-    def launch_args(grid_blocks):
-        return (
-            inter_sorted_quant.data_ptr(),
-            inter_sorted_shuffled_scale.data_ptr(),
-            w2_u8.data_ptr(),
-            w2_scale_u8.data_ptr(),
-            sorted_expert_ids.data_ptr(),
-            cumsum_tensor.data_ptr(),
-            sorted_token_ids.data_ptr(),
-            sorted_weights.data_ptr(),
-            (bias if bias is not None else out).data_ptr(),
-            M_logical,
-            max_m_blocks,
-            grid_blocks,
-            D_INTER,
-            D_HIDDEN,
-            out.data_ptr(),
-            out_scale.data_ptr(),
-            torch.cuda.current_stream() if stream is None else stream,
-        )
-
     if g2_es is not None:
-        if not hasattr(launch, "es_wg_per_cu"):
-            # Compiled without a launch: a function the AOT cache loads cannot tell.
-            launch.es_wg_per_cu = flyc.compile(
-                launch, *launch_args(cu_num), compile_only=True
-            ).max_blocks_per_cu()
-        grid_blocks = launch.es_wg_per_cu * cu_num
+        grid_blocks = 2 * cu_num
     elif persist:
         # Fixed grid: cu_num m-slots; each block loops over its m-tiles.
         grid_blocks = cu_num
@@ -1163,5 +1117,26 @@ def mxfp4_moe_gemm2(
             max_m_blocks,
             _active_m_blocks_upper_bound(M_logical, topk, NE, BM, SBM),
         )
-    run_compiled(launch, *launch_args(grid_blocks))
+    if out_scale is None:
+        out_scale = out  # unused unless out_dtype='fp4'; any valid device ptr is fine
+    run_compiled(
+        launch,
+        inter_sorted_quant.data_ptr(),
+        inter_sorted_shuffled_scale.data_ptr(),
+        w2_u8.data_ptr(),
+        w2_scale_u8.data_ptr(),
+        sorted_expert_ids.data_ptr(),
+        cumsum_tensor.data_ptr(),
+        sorted_token_ids.data_ptr(),
+        sorted_weights.data_ptr(),
+        (bias if bias is not None else out).data_ptr(),
+        M_logical,
+        max_m_blocks,
+        grid_blocks,
+        D_INTER,
+        D_HIDDEN,
+        out.data_ptr(),
+        out_scale.data_ptr(),
+        torch.cuda.current_stream() if stream is None else stream,
+    )
     return out
