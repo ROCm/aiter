@@ -8,7 +8,6 @@ from __future__ import annotations
 import functools
 import re
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from torch import Tensor
@@ -699,6 +698,8 @@ def flydsl_preshuffle_gemm_a8(
         lds_stage=int(lds_stage),
         split_k=int(split_k),
         scale_mode=scale_mode,
+        x_scale_scalar=scale_mode == "epilogue" and x_scale.numel() == 1,
+        w_scale_scalar=scale_mode == "epilogue" and w_scale.numel() == 1,
     )
 
     def _as_i8(t):
@@ -718,8 +719,8 @@ def flydsl_preshuffle_gemm_a8(
         # dtype is part of the executable's cache signature, so this must match
         # what the AOT pre-compile passes or every non-split-K kernel misses it.
         semaphore = torch.empty(0, dtype=torch.int32, device=Out.device)
-    # Explicit scale adaptors retain static sizes for scalar specialization;
-    # bare torch arguments have dynamic layouts.
+    # Scales are bare torch tensors (dynamic layout), so one executable serves
+    # every M; scalar broadcast is a compile-time flag of compile_fn instead.
     _run_compiled(
         exe,
         workspace.view(-1),
@@ -727,15 +728,12 @@ def flydsl_preshuffle_gemm_a8(
         semaphore,
         _as_i8(XQ.contiguous()).view(-1),
         _as_i8(WQ.contiguous()).view(-1),
-        flyc.from_torch_tensor(x_scale.contiguous().view(-1)),
-        flyc.from_torch_tensor(w_scale.contiguous().view(-1)),
+        x_scale.contiguous().view(-1),
+        w_scale.contiguous().view(-1),
         dummy_bias,
         m,
         n,
         fx.Stream(torch.cuda.current_stream()),
-        # The scale tensors use a static layout, so their extent must be part of
-        # the key; this compiles once per distinct M until they go dynamic-layout.
-        specialization_key=(x_scale.numel(), w_scale.numel()),
     )
     if out_contig is not Out:
         Out.copy_(out_contig)

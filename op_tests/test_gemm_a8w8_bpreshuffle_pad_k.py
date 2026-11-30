@@ -832,8 +832,8 @@ def test_ragged_n_not_multiple_of_tile_or_128(mode, m):
 def test_per_token_scale_cache_key_distinguishes_m():
     from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
 
-    # Scales use a static layout, so the executable for M=4 must not be reused at
-    # M=37 (rows past the first M's extent would read wrong scales).
+    # One executable serves every M, so reusing the M=4 executable at M=37 must
+    # still read every row's scale (a baked-in scale extent would break rows >= 4).
     n, k = 2048, 2176
     for m in (4, 37):
         g = torch.Generator(device="cuda").manual_seed(m)
@@ -862,6 +862,57 @@ def test_per_token_scale_cache_key_distinguishes_m():
         tol = 5e-3 * ref.abs().max() + 1e-2 * ref.abs()
         assert torch.isfinite(out.float()).all()
         assert (out.float() - ref).abs().le(tol).all(), f"M={m}"
+
+
+@requires_flydsl_gfx
+def test_one_compile_per_tile_config_across_m(monkeypatch):
+    from aiter.ops.flydsl import gemm_kernels
+    from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    # Scales have dynamic layouts; only the scalar flags select an executable.
+    gemm_kernels._get_compile_fn().cache_clear()
+    compiles = []
+    real = tensor_shim._compile_and_run
+
+    def counting(exe, *args):
+        compiles.append(exe)
+        return real(exe, *args)
+
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", counting)
+    n, k = 2048, 2176
+    cases = [(m, False) for m in (4, 37, 100)] + [(m, True) for m in (4, 37, 100)]
+    expected = [1, 1, 1, 2, 2, 2]
+    for (m, scalar_x), want in zip(cases, expected):
+        g = torch.Generator(device="cuda").manual_seed(m)
+        aq = (torch.rand((m, k), generator=g, device="cuda") - 0.5).to(dtypes.fp8)
+        bq = (torch.rand((n, k), generator=g, device="cuda") - 0.5).to(dtypes.fp8)
+        if scalar_x:
+            xs = torch.full((1,), 0.75, device="cuda")
+        else:
+            xs = torch.linspace(0.5, 1.5, m, device="cuda").reshape(m, 1)
+        ws = torch.linspace(0.75, 1.25, n, device="cuda").reshape(n, 1)
+        ref = (aq.float() * xs.reshape(-1, 1)) @ (bq.float() * ws).T
+        out = torch.full((m, n), float("nan"), device="cuda", dtype=dtypes.bf16)
+        flydsl_preshuffle_gemm_a8(
+            aq,
+            shuffle_weight(bq, layout=(16, 16)),
+            xs,
+            ws,
+            out,
+            16,
+            64,
+            128,
+            0,
+            0,
+            0,
+            lds_stage=2,
+            split_k=1,
+        )
+        torch.cuda.synchronize()
+        tol = 5e-3 * ref.abs().max() + 1e-2 * ref.abs()
+        assert (out.float() - ref).abs().le(tol).all(), f"M={m} scalar_x={scalar_x}"
+        assert len(compiles) == want, f"M={m} scalar_x={scalar_x}: {len(compiles)}"
 
 
 requires_gfx950 = pytest.mark.skipif(

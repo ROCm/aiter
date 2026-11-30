@@ -154,9 +154,14 @@ def compile_preshuffle_gemm(
     lds_stage: int = 2,
     split_k: int = 1,
     scale_mode: str = "epilogue",
+    x_scale_scalar: bool = False,
+    w_scale_scalar: bool = False,
 ):
     """Compile preshuffle GEMM (fp8/int8/fp16/bf16).
     Signature: fn(C, out, semaphore, A, B, scale_a, scale_b, bias, M, N, stream).
+    x_scale_scalar / w_scale_scalar select a broadcast one-element scale_a /
+    scale_b in epilogue scale mode; scale tensors have dynamic layouts, so the
+    kernel cannot infer this from their extent.
     For split_k > 1, C is an fp32 partial workspace and the last arriving split
     performs the reduction and final conversion inside the same kernel launch.
     """
@@ -881,7 +886,7 @@ def compile_preshuffle_gemm(
             s_a = s_b = bias = None
             if const_expr(is_8bit and not is_blockscale):
                 # Per-row(scale_a) × per-col(scale_b) scaling, applied in the epilogue.
-                if const_expr(fx.size(arg_scale_b.shape).unpack() == 1):
+                if const_expr(w_scale_scalar):
                     sb_tiles = _epi_tiles(arg_scale_b, 1)
                 elif const_expr(n_ragged):
                     sb_tiles = _epi_tiles(
@@ -898,7 +903,7 @@ def compile_preshuffle_gemm(
                         sb_tiles,
                         (
                             fx.Int32(0)
-                            if const_expr(fx.size(arg_scale_b.shape).unpack() == 1)
+                            if const_expr(w_scale_scalar)
                             else by_n + (ni * num_waves + wave_id) * 16 + lane_mod_16
                         ),
                         fx.Float32,
@@ -912,7 +917,7 @@ def compile_preshuffle_gemm(
                         for v in s_b
                     ]
                 scalar_a = fx.Float32(0.0)
-                if const_expr(fx.size(arg_scale_a.shape).unpack() == 1):
+                if const_expr(x_scale_scalar):
                     scalar_tiles = _epi_tiles(arg_scale_a, 1)
                     scalar_atom = fx.make_copy_atom(
                         fx.rocdl.BufferCopy32b(0), fx.Float32
@@ -929,7 +934,7 @@ def compile_preshuffle_gemm(
                     sa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), fx.Float32)
                 s_a = []
                 for mi in range_constexpr(m_repeat):
-                    if const_expr(fx.size(arg_scale_a.shape).unpack() == 1):
+                    if const_expr(x_scale_scalar):
                         scale = Vec.filled(4, scalar_a, fx.Float32)
                     else:
                         r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32)
