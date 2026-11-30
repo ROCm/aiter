@@ -19,6 +19,8 @@
  */
 #include "opus/opus.hpp"
 #include "hip_float8.h"
+#include "mx_quant_utils.h"
+#include "quant_amax_floor.h"
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1410,16 +1412,25 @@ DINLINE float lamport_row_sum(const float (&v)[PACKS], int row_groups, int waves
 
 // OutT is T, or an FP8 type: then output gets the per-token quant of
 // ar_rmsnorm_gfx1250, scale_out a scale a row and bf16_output (unless null)
-// the T output. MAX_THREADS only bounds the block; blockDim.x = hidden / 8 /
-// PACKS. SPLIT: the first `senders` blocks send send_packs packs each (see the
-// comment on top); the row blocks follow.
+// the T output. With MX the FP8 output is MXFP8 instead, the bytes of
+// per_1x32_mx_quant_hip(fp8, e8m0) of the T output: scale_out holds the
+// row-major E8M0 bytes, one a group of 32, and bf16_output is not written.
+// MAX_THREADS only bounds the block; blockDim.x = hidden / 8 / PACKS. SPLIT:
+// the first `senders` blocks send send_packs packs each (see the comment on
+// top); the row blocks follow.
 //
 // Scalar and pointer kernel arguments only, the inboxes one by one: the module
 // preloads the first 30 dwords of the kernel arguments into SGPRs (32 user
 // SGPRs less the kernel argument pointer). Up to 4 GPUs they hold every
 // argument the sends and the epilogue read (p4 .. p7 come after them); an
 // argument past them is a scalar load where it is used, on the critical path.
-template <typename T, typename OutT, int ngpus, int MAX_THREADS, int PACKS, bool SPLIT>
+template <typename T,
+          typename OutT,
+          int ngpus,
+          int MAX_THREADS,
+          int PACKS,
+          bool SPLIT,
+          bool MX = false>
 __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     const T* __restrict__ input,
     const T* __restrict__ residual_inp,
@@ -1623,7 +1634,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 
     // FP8: the row amax, merged by an LDS atomic max after the sum barrier
     __shared__ uint32_t amax_bits;
-    if constexpr(QUANT)
+    if constexpr(QUANT && !MX)
         if(threadIdx.x == 0)
             amax_bits = 0;
     const int row_groups = row_packs / kLamportWave;
@@ -1647,6 +1658,40 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma unroll
         for(int k = 0; k < PACKS; ++k)
             reinterpret_cast<P*>(output)[tid[k]] = o[k];
+    }
+    else if constexpr(MX)
+    {
+        // the steps of per_1x32_mx_quant_hip on gfx1250: a group of 32 is pack k
+        // of 4 neighbouring lanes (the block is whole waves), its amax starts at
+        // kAmaxFloor (fmaxf drops NaNs), the scale is the RoundUp E8M0 one capped
+        // at 2^127, and the hardware divides by it and converts.
+#pragma unroll
+        for(int k = 0; k < PACKS; ++k)
+        {
+            float amax = aiter::kAmaxFloor;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                amax = fmaxf(amax, fabsf(upcast_s(o[k][j])));
+            amax              = fmaxf(amax, lamport_xor_lane<1>(amax));
+            amax              = fmaxf(amax, lamport_xor_lane<2>(amax));
+            const float scale = aiter::mxfp8_cap_scale(
+                aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, aiter::kHwFp8MxDtype>(
+                    amax));
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+            using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+            u32x2 q;
+            if constexpr(std::is_same_v<T, opus::bf16_t>)
+                q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_bf16(o[k], scale);
+            else
+                q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_f16(o[k], scale);
+            reinterpret_cast<u32x2*>(output)[tid[k]] = q;
+            if(tid[k] % 4 == 0)
+                reinterpret_cast<uint8_t*>(scale_out)[tid[k] / 4] =
+                    __builtin_bit_cast(uint32_t, scale) >> 23;
+#else
+            __builtin_trap(); // the Lamport kernels run on gfx1250 only
+#endif
+        }
     }
     else
     {
@@ -2418,9 +2463,9 @@ struct LamportArRms
         return packs;
     }
 
-    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), see
-    // lamport_ar_rmsnorm_gfx1250
-    template <typename T, typename OutT>
+    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), MX
+    // picks MXFP8 over per-token FP8; see lamport_ar_rmsnorm_gfx1250
+    template <typename T, typename OutT, bool MX = false>
     void run(hipStream_t stream,
              const T* input,
              const T* residual_inp,
@@ -2471,7 +2516,7 @@ struct LamportArRms
         peers.ptrs[5], peers.ptrs[6], peers.ptrs[7]
 #define LAUNCH_LAMPORT_RMS_PK(NG, PK, SPLIT)                                                \
     lamport_ar_rmsnorm_gfx1250<T, OutT, NG, (kLamportRowMaxThreads / PK + 31) / 32 * 32, PK, \
-                               SPLIT>                                                       \
+                               SPLIT, MX>                                                   \
         <<<senders + (int)rows, row_threads, 0, stream>>>(LAMPORT_RMS_ARGS)
 #define LAUNCH_LAMPORT_RMS(NG)                                                              \
     if(split)                                                                               \
@@ -3409,9 +3454,9 @@ public:
         lamport_ = std::move(state);
     }
 
-    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), see
-    // lamport_ar_rmsnorm_gfx1250
-    template <typename T, typename OutT>
+    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), MX
+    // picks MXFP8 over per-token FP8; see lamport_ar_rmsnorm_gfx1250
+    template <typename T, typename OutT, bool MX = false>
     void fused_allreduce_rmsnorm_lamport(hipStream_t stream,
                                          const T* input,
                                          const T* residual_inp,
@@ -3428,8 +3473,8 @@ public:
         if(!lamport_)
             throw std::runtime_error("fused_allreduce_rmsnorm_lamport: call init_lamport_ar_rms "
                                      "first");
-        lamport_->run<T, OutT>(stream, input, residual_inp, residual_out, output, weight,
-                               scale_out, bf16_out, eps, tokens, hidden, gemma_norm);
+        lamport_->run<T, OutT, MX>(stream, input, residual_inp, residual_out, output, weight,
+                                   scale_out, bf16_out, eps, tokens, hidden, gemma_norm);
     }
 
     // Lamport all-reduce of input + other on the same inbox, see lamport_ar_1shot_gfx1250.
