@@ -1675,6 +1675,46 @@ def run_aiter_minimax_qk_norm_rope(
     return q_ret, k_ret, v_ret
 
 
+# Per-token bound on the relative L2 error of one MiniMax output row, by qkv
+# dtype. bf16 and fp16: 4 unit roundoffs (u = 2^-8 and 2^-11). The kernel
+# rounds each output once and the reference also rounds the normalized q/k
+# before RoPE, so a row is off by 1 to 2 u (at most 1.6 u in bf16 and 1.7 u in
+# fp16 over the MiniMax sweeps on MI355X). fp32 has no output rounding to
+# compare against: 2^-16 covers the different reduction order of the RMS over
+# rows of up to 10240 values (about sqrt(10240) u = 2^-17) and the device
+# rsqrt; at most 4.2 u was measured. A zeroed row is off by 1.
+_MINIMAX_TOKEN_REL_ERR = {
+    torch.bfloat16: 2.0**-6,
+    torch.float16: 2.0**-9,
+    torch.float32: 2.0**-16,
+}
+
+
+def check_minimax_rows(ref, out, msg):
+    """checkAllclose with the shared NaN/Inf and catastrophic check, plus a
+    per-token check.
+
+    The mismatch ratio is taken over the whole tensor, so one wrong token
+    barely moves it: a zeroed or NaN row at 127 tokens is 1/127 = 0.79 % of
+    the elements, under the 5 % tolerance. Each token's row must also have a
+    relative L2 error within the dtype bound above, and NaN fails that bound.
+    """
+    err = checkAllclose(
+        ref, out, msg=msg, rtol=1e-2, atol=0.05, catastrophic_check=True
+    )
+    ref32, out32 = ref.float(), out.float()
+    tok_err = (out32 - ref32).norm(dim=-1) / ref32.norm(dim=-1).clamp_min(1e-30)
+    bound = _MINIMAX_TOKEN_REL_ERR[ref.dtype]
+    bad = ~(tok_err <= bound)
+    if bad.any():
+        worst = int(torch.nan_to_num(tok_err, nan=math.inf).argmax())
+        raise AssertionError(
+            f"{msg}: {int(bad.sum())} of {tok_err.numel()} tokens have a relative "
+            f"L2 error above {bound:g} (token {worst}: {tok_err[worst].item():g})"
+        )
+    return err
+
+
 @benchmark()
 def test_minimax_qk_norm_rope(
     dtype,
@@ -1740,9 +1780,9 @@ def test_minimax_qk_norm_rope(
     if cos_sin_dtype is not None:
         info += f", cos_sin_dtype:{cos_sin_dtype}"
     msg = f"[perf] === {info} === torch avg: {avg_torch:<8.2f} us, cu avg: {avg_cu:<8.2f} us, uplift: {avg_torch/avg_cu-1:<5.1%}"
-    err_q = checkAllclose(q_ref, q_out, msg="minimax q", rtol=1e-2, atol=0.05)
-    err_k = checkAllclose(k_ref, k_out, msg="minimax k", rtol=1e-2, atol=0.05)
-    err_v = checkAllclose(v_ref, v_out, msg="minimax v", rtol=1e-2, atol=0.05)
+    err_q = check_minimax_rows(q_ref, q_out, msg="minimax q")
+    err_k = check_minimax_rows(k_ref, k_out, msg="minimax k")
+    err_v = check_minimax_rows(v_ref, v_out, msg="minimax v")
     print(msg, flush=True)
 
     ret = {}
@@ -1814,6 +1854,82 @@ def test_minimax_qk_norm_rope_rejects(dtype):
         head_size,
         other_dtype,
     )
+
+
+# minimax_qk_norm_rope handles a token row of up to 1024 threads x 4 packs of
+# 16 bytes (q_size + 2 * kv_size <= 4096 packs) and raises above that.
+MINIMAX_MAX_PACKS = 4096
+
+
+def minimax_packs_per_token(dtype, num_heads_q, num_heads_k, head_size):
+    pack = 16 // torch.empty((), dtype=dtype).element_size()
+    return (num_heads_q + 2 * num_heads_k) * head_size // pack
+
+
+def test_minimax_qk_norm_rope_over_limit(
+    dtype, num_tokens, num_heads_q, num_heads_k, head_size
+):
+    """A row above the 4096-pack capacity of the qkv dtype raises RuntimeError
+    with its pack count instead of launching."""
+    packs = minimax_packs_per_token(dtype, num_heads_q, num_heads_k, head_size)
+    assert packs > MINIMAX_MAX_PACKS, packs
+    q_size = num_heads_q * head_size
+    kv_size = num_heads_k * head_size
+    # The call must fail before reading any input; zeros keep the global RNG
+    # stream of the later sections unchanged.
+    qkv = torch.zeros((num_tokens, q_size + 2 * kv_size), dtype=dtype, device="cuda")
+    weight_q = torch.ones(q_size, dtype=torch.float32, device="cuda")
+    weight_k = torch.ones(kv_size, dtype=torch.float32, device="cuda")
+    cos_sin = torch.zeros((num_tokens, head_size), dtype=dtype, device="cuda")
+    positions = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    try:
+        aiter.minimax_qk_norm_rope(
+            qkv,
+            weight_q,
+            weight_k,
+            cos_sin,
+            positions,
+            num_heads_q=num_heads_q,
+            num_heads_k=num_heads_k,
+            head_dim=head_size,
+            rotary_dim=head_size,
+            eps=1e-6,
+            is_neox_style=False,
+        )
+    except RuntimeError as e:
+        assert "packs of 16 bytes per token" in str(e), str(e)
+        assert f"got {packs}" in str(e), str(e)
+    else:
+        raise AssertionError(
+            f"no error for {num_heads_q}/{num_heads_k} heads x {head_size} in "
+            f"{dtype} ({packs} packs)"
+        )
+    return packs
+
+
+def test_minimax_rows_check_rejects_poisoned_rows(dtype, num_tokens=127):
+    """check_minimax_rows fails when one token row of an otherwise exact
+    output is zeroed, NaN or halved. Each is 1/num_tokens of the elements,
+    under the 5 % mismatch ratio; a halved row is also under the catastrophic
+    threshold of checkAllclose, so only the per-token check catches it."""
+    # Own generator, so the global RNG stream of the later sections is unchanged.
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    ref = torch.randn((num_tokens, 24 * 256), dtype=dtype, device="cuda", generator=gen)
+    check_minimax_rows(ref, ref.clone(), msg="minimax row check, exact")
+    bad_token = num_tokens // 2
+    for name, poison in (
+        ("zeroed", lambda row: torch.zeros_like(row)),
+        ("NaN", lambda row: torch.full_like(row, float("nan"))),
+        ("halved", lambda row: row * 0.5),
+    ):
+        out = ref.clone()
+        out[bad_token] = poison(out[bad_token])
+        try:
+            check_minimax_rows(ref, out, msg=f"minimax row check, {name} row")
+        except AssertionError as e:
+            aiter.logger.info("minimax row check: %s row rejected: %s", name, e)
+        else:
+            raise AssertionError(f"minimax row check missed a {name} token row")
 
 
 @benchmark()
@@ -4069,10 +4185,22 @@ if __name__ == "__main__":
     # MiniMax kernel on Wan 2.x-style rows (24 or 40 heads each of q, k and v,
     # full-row q/k RMSNorm): 576 to 3840 packs of 16 bytes per token in bf16,
     # so one, two and four packs per thread are all reached; cos/sin in the
-    # qkv dtype and in fp32.
+    # qkv dtype and in fp32. Rows above 4096 packs (fp32 at head_size 256:
+    # 4608 and 7680) are not launched; each must raise RuntimeError instead.
     df = []
+    over_limit = []
     for minimax_heads in ((24, 24), (40, 40)):
         for head_size in args.head_sizes:
+            if (
+                minimax_packs_per_token(args.dtype, *minimax_heads, head_size)
+                > MINIMAX_MAX_PACKS
+            ):
+                for num_tokens in args.token:
+                    packs = test_minimax_qk_norm_rope_over_limit(
+                        args.dtype, num_tokens, *minimax_heads, head_size
+                    )
+                over_limit.append((*minimax_heads, head_size, packs))
+                continue
             for num_tokens in args.token:
                 for is_neox_style in args.is_neox_styles:
                     for cos_sin_dtype in (args.dtype, dtypes.fp32):
@@ -4090,8 +4218,19 @@ if __name__ == "__main__":
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
     aiter.logger.info("minimax_qk_norm_rope wide rows summary (markdown):\n%s", df_md)
-    assert (df["err"] <= 0.05).all(), "minimax_qk_norm_rope wide rows mismatch"
+    assert (
+        df.empty or (df["err"] <= 0.05).all()
+    ), "minimax_qk_norm_rope wide rows mismatch"
+    if over_limit:
+        aiter.logger.info(
+            "minimax_qk_norm_rope wide rows over %d packs in %s raise RuntimeError "
+            "(heads_q, heads_k, head_size, packs): %s",
+            MINIMAX_MAX_PACKS,
+            args.dtype,
+            over_limit,
+        )
     test_minimax_qk_norm_rope_rejects(args.dtype)
+    test_minimax_rows_check_rejects_poisoned_rows(args.dtype)
 
     # partial rotary tests (Qwen3.5-style: head_size=256, rotary_dim=64)
     df = []
