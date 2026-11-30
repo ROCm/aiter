@@ -21,6 +21,8 @@
 # SOFTWARE.
 """Barrier-wait and top-k reduce kernel for gfx1250 Stage2-fused MegaMoE."""
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
@@ -29,6 +31,7 @@ from flydsl.expr.rocdl import cvt_scale_pk8_f32_fp4, cvt_scale_pk8_f32_fp8
 from flydsl.expr.typing import Int32, Int64, T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -58,6 +61,8 @@ LANE_BYTES = 16
 # waits on monotonic per-rank phase slots, while dispatch gates on a grid-wide
 # disp_bar count and then hands each peer its recv_num. Different state, so nothing
 # to factor out.
+@aot_factory("mega_moe_gfx1250_combine_sync")
+@functools.cache
 def _make_combine_fused_sync(
     *,
     rank,
@@ -134,6 +139,8 @@ def combine_direct_reduce_blocks(hidden_dim, token_count):
     return (lanes + DIRECT_BLOCK_THREADS - 1) // DIRECT_BLOCK_THREADS
 
 
+@aot_factory("mega_moe_gfx1250_combine_direct_reduce")
+@functools.cache
 def _make_combine_direct_reduce(
     *,
     experts_per_token,
@@ -265,6 +272,8 @@ def combine_reduce_lds_bytes(
     return 2 * (in_tile + out_tile)
 
 
+@aot_factory("mega_moe_gfx1250_combine_fused_reduce")
+@functools.cache
 def _make_combine_fused_reduce(
     *,
     experts_per_token,

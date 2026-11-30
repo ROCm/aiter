@@ -368,12 +368,80 @@ def _input(name: str):
     return _DERIVED[name]() if name in _DERIVED else os.environ.get(name)
 
 
+def _mori_cco_bitcode() -> str:
+    """MORI's CCO device bitcode for the target arch, prebuilt: MORI does not
+    compile it here, and a MORI that picks it by this machine's GPU and NIC
+    raises."""
+    from aiter.ops.communication import cco_link_libs
+
+    return cco_link_libs(_target_arch(), build=False)[0]
+
+
+# Sources a cache may declare that are not in aiter and have no fixed path:
+# located when the cache first reads its sources, and hashed by contents like
+# any other file. Where one cannot be located the cache's launches take the
+# JIT path, and a prebuild fails.
+#
+# ``mori:cco_bitcode`` is MORI's CCO device bitcode, one per arch: the same
+# file wherever that MORI is installed, so entries linking it are portable.
+# MORI's FlyDSL binding links its NIC parameter module after it, but only the
+# GDA (RDMA) wrappers read the parameters, and the module is linked only for
+# what reads it: a kernel of the LSA and SDMA wrappers is the same for every
+# NIC. Caches of GDA kernels, whose code is one NIC's, are refused
+# (``_check_declared``).
+_LOCATED = {"mori:cco_bitcode": _mori_cco_bitcode}
+
+_CCO_NIC_MODULE = re.compile(r"nic_\w+\.ll")
+# MORI's GDA device API: its handle, ``DevComm.gda()`` and the wrappers.
+_USES_GDA = re.compile(r"\bGda\w*|\.gda\(|\bcco_gda_")
+
+
+def _cco_nic_modules(libs, declared) -> list:
+    """The linked libraries that are NIC parameter modules of a declared MORI
+    bitcode: ``nic_<name>.ll`` beside it."""
+    beside = {os.path.dirname(f) for f in declared if f.endswith(".bc")}
+    return [
+        lib
+        for lib in libs
+        if os.path.dirname(lib) in beside
+        and _CCO_NIC_MODULE.fullmatch(os.path.basename(lib))
+    ]
+
+
+def _gda_sources(files) -> list:
+    """The declared Python sources that name MORI's GDA API."""
+    found = []
+    for f in files:
+        if f.endswith(".py"):
+            try:
+                text = Path(f).read_text()
+            except OSError:
+                continue
+            if _USES_GDA.search(text):
+                found.append(f)
+    return found
+
+
 def _source_files(sources) -> list:
     """The files a cache declares: each path as given if absolute, else under
-    ``aiter/ops/flydsl``; a directory stands for every ``.py`` below it."""
+    ``aiter/ops/flydsl``; a directory stands for every ``.py`` below it, and a
+    ``_LOCATED`` name for the file it locates."""
     base = os.path.dirname(os.path.realpath(__file__))
     files = set()
     for src in sources:
+        if src in _LOCATED:
+            try:
+                path = os.path.realpath(_LOCATED[src]())
+            except Exception as e:  # e.g. mori is not installed
+                raise _SourceListError(
+                    f"cannot locate declared source {src!r}: {e}"
+                ) from e
+            if not os.path.isfile(path):
+                raise _SourceListError(
+                    f"declared source {src!r} ({path}) does not exist"
+                )
+            files.add(path)
+            continue
         path = os.path.realpath(os.path.join(base, os.fspath(src)))
         if os.path.isdir(path):
             found = [str(f) for f in Path(path).rglob("*.py")]
@@ -1221,7 +1289,22 @@ class FlyDSLAotCache:
                     f"ENV_NOT_CODE there)"
                 )
             self._imports_checked = True
-        missing = sorted(set(libs) - set(self._files))
+        missing = set(libs) - set(self._files)
+        nic = _cco_nic_modules(missing, self._files)
+        if nic:
+            # Linked for every kernel of MORI's FlyDSL binding, read by its
+            # GDA wrappers only.
+            gda = _gda_sources(self._files)
+            if gda:
+                raise _UndeclaredSourceError(
+                    f"[FlyDSL AOT] cache {self.name!r} links MORI's NIC "
+                    f"parameters ({[os.path.basename(f) for f in nic]}) and "
+                    f"{[_portable(f) for f in gda]} name MORI's GDA API, whose "
+                    f"code is one NIC's: GDA kernels cannot be cached, take "
+                    f"the cache off them"
+                )
+            missing -= set(nic)
+        missing = sorted(missing)
         if missing:
             raise _UndeclaredSourceError(
                 f"[FlyDSL AOT] cache {self.name!r} links {missing}, which it "

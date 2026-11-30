@@ -40,6 +40,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -241,6 +242,7 @@ def build_moe_scatter_copy_compact_module(row_bytes: int):
     return launch_scatter_copy_compact
 
 
+@aot_factory("moe_scatter_copy_compact_pair")
 @functools.cache
 def build_moe_scatter_copy_compact_pair_module(payload_bytes: int, scale_bytes: int):
     """Build one compact-wire scatter for a payload and its scale row.

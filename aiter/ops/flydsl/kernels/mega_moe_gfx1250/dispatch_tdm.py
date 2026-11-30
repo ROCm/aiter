@@ -35,6 +35,8 @@ row alongside it, padded to a 128-byte stride so a run of them is something the
 engine can move. ``scale_bytes == 0`` compiles the whole scale path away.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
@@ -42,6 +44,7 @@ from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr.rocdl import ballot, ds_bpermute, mbcnt_lo, readfirstlane, readlane
 from flydsl.expr.typing import Int32, Int64, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -127,6 +130,8 @@ def tdm_max_warps(*, hidden_dim, hidden_elem_size, npes, slab_bytes=0):
     return warps
 
 
+@aot_factory("mega_moe_gfx1250_dispatch")
+@functools.cache
 def _make_dispatch_tdm(
     *,
     rank,

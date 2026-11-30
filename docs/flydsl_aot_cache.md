@@ -293,6 +293,21 @@ kernel module only when it builds: a source that changed since it was hashed
 is found then, and that build is not stored. A declared source that cannot
 be read keeps that cache on the JIT path.
 
+Kernels that link MORI's CCO device bitcode (the TP big-M kernels and
+signal read, the gfx1250 MegaMoE kernels) declare the source
+`"mori:cco_bitcode"`: the bitcode MORI prebuilt for the target arch
+(`FLYDSL_GPU_ARCH`, else the visible GPU), hashed by its contents. MORI is
+not allowed to compile it then (`find_cco_link_libs(arch, build=False)`): without a prebuilt
+bitcode for that arch, or with a MORI that picks its bitcode by this
+machine's GPU and NIC (before ROCm/mori#1117), the cache cannot locate the
+source, so its launches take the JIT path and a prebuild fails. The bitcode
+of one MORI wheel and arch is the same on every machine. MORI's FlyDSL
+binding also links a NIC parameter module (`nic_<name>.ll` beside the
+bitcode), but only the GDA (RDMA) wrappers read it: an intranode kernel of
+the LSA and SDMA wrappers is the same for every NIC, so the module is not a
+source. A cache whose sources name the GDA API is refused, since GDA code is
+one NIC's.
+
 A cache name is unique: creating a cache of one name from two files raises,
 since the two would share a directory.
 

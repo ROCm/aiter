@@ -2681,7 +2681,8 @@ def _get_compiled_compact_scatter_copy_pair(payload_bytes: int, scale_bytes: int
         build_moe_scatter_copy_compact_pair_module,
     )
 
-    return build_moe_scatter_copy_compact_pair_module(payload_bytes, scale_bytes)
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_scatter_copy_compact_pair_module.lazy(payload_bytes, scale_bytes)
 
 
 def flydsl_moe_scatter_copy_compact(

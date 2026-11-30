@@ -116,7 +116,12 @@ from .mega_moe_tp_config import (
 from .schedule import build_schedule
 from .smallm import build_smallm
 
-__all__ = ["compile_bigm_kernel", "compile_mega_moe_tp"]
+__all__ = [
+    "BIGM_LAUNCH_ARGS",
+    "compile_bigm_kernel",
+    "compile_mega_moe_tp",
+    "compile_signal_read",
+]
 
 
 @aot_factory("mega_moe_tp")
@@ -639,6 +644,44 @@ def compile_mega_moe_tp(
 const_expr = fx.const_expr
 
 
+# The arguments of compile_bigm_kernel's launchers: the kernel's, then grid and stream
+BIGM_LAUNCH_ARGS = (
+    "wb",
+    "pbases",
+    "dc",
+    "consumed",
+    "offs",
+    "xin",
+    "ids",
+    "tw",
+    "normw",
+    "resin",
+    "yout",
+    "resout",
+    "ybuf",
+    "routes",
+    "lrix",
+    "lwt",
+    "utab",
+    "w1",
+    "w1s",
+    "w2",
+    "w2s",
+    "w1h",
+    "w1hs",
+    "w2h",
+    "w2hs",
+    "ctrl",
+    "chunks",
+    "rank",
+    "m",
+    "ucap",
+    "grid",
+    "stream",
+)
+
+
+@aot_factory("mega_moe_tp_bigm")
 @functools.cache
 def compile_bigm_kernel(
     H: int,
@@ -2609,7 +2652,39 @@ def compile_bigm_kernel(
         )
 
     # launch forwards its arguments to the kernel by name
-    if list(inspect.signature(launch).parameters) != kargs + ["grid", "stream"]:
+    params = list(inspect.signature(launch).parameters)
+    if params != kargs + ["grid", "stream"] or params != list(BIGM_LAUNCH_ARGS):
         raise ValueError("compile_bigm_kernel: kernel and launch signatures differ")
     launch = flyc.jit(launch)
+    return launch
+
+
+@aot_factory("mega_moe_tp_signal_read")
+@functools.cache
+def compile_signal_read(tp, nq):
+    """launch(dc, out, stream): out [tp][nq] int32 <- the signal count received per (sender,
+    queue) (MORI's signal slots, low 32 bits)"""
+
+    @flyc.kernel(name=f"sdma_signal_read_tp{tp}_q{nq}", known_block_size=[64, 1, 1])
+    def kernel(dc: fx.Int64, out: fx.Int64):
+        # (linked as the trace runs: an AOT cache hit loads the kernel, MORI's bitcode
+        # unread)
+        from flydsl.compiler.extern_link import link_extern
+        from flydsl.expr.extern import ffi
+
+        from ....communication import sdma_bitcode
+
+        sig_slot = link_extern(
+            ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
+            bitcode_path=sdma_bitcode(),
+        )
+        lane = fx.Int32(gpu.thread_id("x"))
+        if lane < i32(tp * nq):
+            slot = fx.Int64(sig_slot(dc, lane // i32(nq), lane % i32(nq)))
+            g_st_sys(out + fx.Int64(lane * i32(4)), g_ld_sys(slot))
+
+    @flyc.jit
+    def launch(dc: fx.Int64, out: fx.Int64, stream: fx.Stream):
+        kernel(dc, out).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+
     return launch

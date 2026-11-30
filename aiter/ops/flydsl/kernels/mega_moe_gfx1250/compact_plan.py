@@ -21,6 +21,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import ballot, readfirstlane, readlane, s_nop
 from flydsl.expr.typing import Int32, Int64, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -274,6 +275,7 @@ def compact_tile_capacity(*, compact_cap: int, tile_m: int) -> int:
     return (int(compact_cap) + int(tile_m) - 1) // int(tile_m)
 
 
+@aot_factory("mega_moe_gfx1250_compact_plan")
 @functools.cache
 def compile_tdm_compact_plan(
     *,

@@ -980,6 +980,14 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
         shmem.mori_shmem_create_tensor = None
         monkeypatch.setitem(sys.modules, "mori", package)
         monkeypatch.setitem(sys.modules, "mori.shmem", shmem)
+        # The gfx1250 MegaMoE kernels name cco's device API inside kernel
+        # bodies only.
+        parent = package
+        for name in ("mori.cco", "mori.cco.device", "mori.cco.device.flydsl"):
+            module = types.ModuleType(name)
+            setattr(parent, name.rsplit(".", 1)[1], module)
+            monkeypatch.setitem(sys.modules, name, module)
+            parent = module
 
     base = Path(aot_cache.__file__).resolve().parent
     creates = re.compile(r"^(@aot_factory\(|.*\bFlyDSLAotCache\()", re.MULTILINE)
@@ -1009,10 +1017,17 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
         patch.setattr(aot_cache, "_creation_file", lambda: in_tree)
         with pytest.raises(ValueError, match="not declared in"):
             aot_cache.FlyDSLAotCache("mixed_moe_gemm")
+    # Files only: a located source (MORI's bitcode) may not be on this machine.
+    files = {
+        name: aot_cache._source_files(
+            [s for s in cache._declared if s not in aot_cache._LOCATED]
+        )
+        for name, cache in real.items()
+    }
     missing = {
         name: [os.path.relpath(f, base) for f in undeclared]
-        for name, cache in real.items()
-        if (undeclared := aot_cache._undeclared_imports(cache._files))
+        for name in real
+        if (undeclared := aot_cache._undeclared_imports(files[name]))
     }
     assert not missing, "\n".join(
         f'cache {name!r} must also list {files} under its "sources" in '
@@ -1023,12 +1038,25 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
     unread = {
         name: names
         for name, cache in real.items()
-        if (names := aot_cache._undeclared_env(cache._files, cache._env))
+        if (names := aot_cache._undeclared_env(files[name], cache._env))
     }
     assert not unread, "\n".join(
         f'cache {name!r} must also list {names} under its "env" in '
         f"aiter/aot/flydsl/sources.py"
         for name, names in sorted(unread.items())
+    )
+    # A cache that links MORI's bitcode holds kernels of the LSA and SDMA
+    # wrappers only: GDA code is one NIC's.
+    gda_caches = {
+        name: [os.path.relpath(f, base) for f in gda]
+        for name, cache in real.items()
+        if "mori:cco_bitcode" in cache._declared
+        and (gda := aot_cache._gda_sources(files[name]))
+    }
+    assert not gda_caches, "\n".join(
+        f"cache {name!r} holds GDA kernels, which cannot be cached: {files} "
+        f"name MORI's GDA API"
+        for name, files in sorted(gda_caches.items())
     )
 
 
@@ -1444,3 +1472,130 @@ if __name__ == "__main__":
         child()
     else:
         child_gdn_h_and_pa_plan()
+
+
+def test_located_source_is_hashed_or_falls_back(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    bc = tmp_path / "libcco.bc"
+    bc.write_bytes(b"bitcode")
+    monkeypatch.setitem(aot_cache._LOCATED, "test:bitcode", lambda: str(bc))
+    assert aot_cache._source_files(["test:bitcode"]) == [str(bc.resolve())]
+
+    def gone():
+        raise ImportError("no mori")
+
+    monkeypatch.setitem(aot_cache._LOCATED, "test:bitcode", gone)
+    with pytest.raises(aot_cache._SourceListError, match="cannot locate"):
+        aot_cache._source_files(["test:bitcode"])
+
+
+def _mori_build(root: Path, arch: str) -> list:
+    """A MORI build directory: the bitcode and its NIC parameter modules."""
+    build = root / arch / "0123456789ab"
+    build.mkdir(parents=True)
+    (build / "libmori_cco_device.bc").write_bytes(b"BC " + arch.encode())
+    for nic in ("mlx5", "ionic"):
+        (build / f"nic_{nic}.ll").write_text(f"; {nic}\n")
+    return [str(build / "libmori_cco_device.bc"), str(build / "nic_mlx5.ll")]
+
+
+def _fake_mori(monkeypatch, bitcode):
+    """``mori.cco.device.bitcode`` as ``bitcode`` (a namespace) defines it."""
+    import types
+
+    for name in ("mori", "mori.cco", "mori.cco.device"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    module = types.ModuleType("mori.cco.device.bitcode")
+    module.__dict__.update(vars(bitcode))
+    monkeypatch.setitem(sys.modules, "mori.cco.device.bitcode", module)
+    sys.modules["mori.cco.device"].bitcode = module
+
+
+def test_mori_bitcode_is_the_prebuilt_one_of_the_target_arch(monkeypatch, tmp_path):
+    import types
+
+    from aiter.ops.flydsl import aot_cache
+
+    builds = {arch: _mori_build(tmp_path, arch) for arch in ("gfx950", "gfx1250")}
+    asked = []
+
+    def find_cco_link_libs(arch=None, *, build=True):
+        asked.append((arch, build))
+        return builds[arch]
+
+    _fake_mori(
+        monkeypatch, types.SimpleNamespace(find_cco_link_libs=find_cco_link_libs)
+    )
+    # The target arch, not this machine's GPU; and MORI must not build it.
+    monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx1250")
+    assert aot_cache._source_files(["mori:cco_bitcode"]) == [builds["gfx1250"][0]]
+    assert asked == [("gfx1250", False)]
+    # The kernels link the bitcode of the arch FlyDSL compiles for.
+    from aiter.ops.communication import sdma_bitcode
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    assert sdma_bitcode() == builds["gfx950"][0]
+    assert asked[-1] == ("gfx950", True)
+
+    # No prebuilt bitcode: the cache cannot locate the source.
+    def none_prebuilt(arch=None, *, build=True):
+        raise FileNotFoundError(f"no CCO bitcode for {arch}")
+
+    _fake_mori(monkeypatch, types.SimpleNamespace(find_cco_link_libs=none_prebuilt))
+    with pytest.raises(aot_cache._SourceListError, match="cannot locate"):
+        aot_cache._source_files(["mori:cco_bitcode"])
+    # A MORI that picks its bitcode by this machine's GPU (and NIC) cannot
+    # name another arch's: the kernels still link this machine's.
+    for old in (
+        types.SimpleNamespace(find_cco_link_libs=lambda: builds["gfx950"]),
+        types.SimpleNamespace(find_cco_bitcode=lambda cov=None: builds["gfx950"][0]),
+    ):
+        _fake_mori(monkeypatch, old)
+        with pytest.raises(aot_cache._SourceListError, match="mori#1117"):
+            aot_cache._source_files(["mori:cco_bitcode"])
+        assert sdma_bitcode() == builds["gfx950"][0]
+
+
+def test_mori_nic_parameters_are_no_source_and_gda_kernels_not_cached(
+    monkeypatch, tmp_path
+):
+    from aiter.ops.flydsl import aot_cache
+
+    libs = _mori_build(tmp_path, "gfx950")
+    bitcode = [libs[0]]
+    monkeypatch.setitem(aot_cache._LOCATED, "mori:cco_bitcode", lambda: bitcode[0])
+    lsa = tmp_path / "lsa_kernel.py"
+    lsa.write_text("ptr = cco.Window(win).ptr(peer)\n")
+    gda = tmp_path / "put_kernel.py"
+    gda.write_text("cco.DevComm(dc).gda(0).put(peer)\n")
+    other = tmp_path / "other" / "nic_mlx5.ll"
+    other.parent.mkdir()
+    other.write_text("; not MORI's\n")
+
+    def cache(name, kernel, *sources):
+        # (created by the kernel's file)
+        monkeypatch.setattr(aot_cache, "_creation_file", lambda: str(kernel))
+        made = aot_cache.FlyDSLAotCache(name, sources=list(sources))
+        made._imports_checked = True
+        return made
+
+    # LSA/SDMA kernels: the binding links the module, the code does not read
+    # it, so every NIC selects the same entries.
+    intranode = cache("test_mori_lsa", lsa, "mori:cco_bitcode")
+    intranode._check_declared(libs)
+    intranode._check_declared([libs[0], libs[1].replace("mlx5", "ionic")])
+    assert [f for f in intranode._files if f.endswith(".ll")] == []
+    # A module of that name elsewhere is a library like any other.
+    with pytest.raises(aot_cache._UndeclaredSourceError, match=r"nic_mlx5\.ll"):
+        intranode._check_declared([libs[0], str(other)])
+    # GDA kernels are one NIC's: not cacheable.
+    with pytest.raises(aot_cache._UndeclaredSourceError, match="GDA kernels cannot"):
+        cache("test_mori_gda", gda, "mori:cco_bitcode")._check_declared(libs)
+    # Words that merely contain "gda" are not the GDA API.
+    assert aot_cache._gda_sources([str(lsa)]) == []
+    lsa.write_text("agda = 1  # pragma\n")
+    assert aot_cache._gda_sources([str(lsa)]) == []
+    for text in ("cco_gda_put(x)\n", "GdaHandle(h)\n", "dc.gda(0)\n"):
+        gda.write_text(text)
+        assert aot_cache._gda_sources([str(gda)]) == [str(gda)], text

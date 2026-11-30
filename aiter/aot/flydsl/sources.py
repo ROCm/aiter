@@ -135,6 +135,27 @@ _GFX1250_MOE_ROUTE_QUANT = (
     "kernels/tdm_ops_gfx1250.py",
     "../../utility/mx_types.py",
 )
+# The gfx1250 MegaMoE compact plan (mega_moe_gfx1250/compact_plan.py), which
+# the stage-1 kernel embeds, and the variables that file reads.
+_MEGA_MOE_GFX1250_PLAN = (
+    *_GFX1250_MOE_ROUTE_QUANT,
+    "kernels/communication_ops_utils.py",
+    "kernels/mega_moe_gfx1250/compact_plan.py",
+    "kernels/mega_moe_gfx1250/config.py",
+    "kernels/mega_moe_gfx1250/tdm_prims.py",
+    "kernels/moe_fused_route_quant_scatter.py",
+    # Its kernels resolve cco's symmetric-window addressing from MORI's
+    # device bitcode.
+    "mori:cco_bitcode",
+)
+_MEGA_MOE_GFX1250_PLAN_ENV = (
+    *_GFX1250_GEMM_ENV,
+    "AITER_PLAN_SHAGG",
+    "AITER_S1F_SHARED_FIRST",
+    "AITER_TDM_COMPACT_PLAN_BLOCKS",
+    "AITER_TDM_COMPACT_PLAN_SPARSE",
+    "AITER_TDM_COMPACT_PLAN_WAVES",
+)
 _QKV_FRONT = (
     "kernels/qkv_chain_cooperative.py",
     "kernels/qkv_front_common.py",
@@ -193,7 +214,7 @@ _MXMOE_GEMM2_ENV = (
     "MXFP4_G2_PREFETCH_IDS",
     "MXFP4_G2_SPART",
 )
-# mega_moe_tp_kernel.py's closure
+# mega_moe_tp_kernel.py's closure (its three caches)
 _MEGA_MOE_TP = (
     "kernels/act.py",
     "kernels/communication_ops_utils.py",
@@ -449,6 +470,7 @@ AOT_CACHES = {
     "moe_route_psum_fused": {
         "sources": ("kernels/moe_route_maps.py",),
     },
+    "moe_scatter_copy_compact_pair": {},
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
@@ -483,6 +505,15 @@ AOT_CACHES = {
         "sources": _MEGA_MOE_TP,
         # The big-M kernel shares the file: its debug trace address and Y-quant
         # switch.
+        "env": _MEGA_MOE_TP_ENV,
+    },
+    # Its big-M kernel and signal read link MORI's SDMA bitcode.
+    "mega_moe_tp_bigm": {
+        "sources": _MEGA_MOE_TP + ("mori:cco_bitcode",),
+        "env": _MEGA_MOE_TP_ENV,
+    },
+    "mega_moe_tp_signal_read": {
+        "sources": _MEGA_MOE_TP + ("mori:cco_bitcode",),
         "env": _MEGA_MOE_TP_ENV,
     },
     # gfx950 A8W4 comm-fused MoE
@@ -612,6 +643,68 @@ AOT_CACHES = {
         "sources": (
             "kernels/communication_ops_utils.py",
             "kernels/flydsl_dispatch_combine_intranode_kernel.py",
+        ),
+    },
+    # gfx1250 MegaMoE (mega_moe_gfx1250). The dispatch, the combine barrier,
+    # the compact plan and the stage-1 kernel link MORI's cco bitcode.
+    "mega_moe_gfx1250_dispatch": {
+        "sources": (
+            "kernels/communication_ops_utils.py",
+            "kernels/mega_moe_gfx1250/config.py",
+            "kernels/mega_moe_gfx1250/tdm_prims.py",
+            "mori:cco_bitcode",
+        ),
+    },
+    "mega_moe_gfx1250_combine_sync": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/communication_ops_utils.py",
+            "kernels/gemm_common_gfx1250.py",
+            "kernels/mega_moe_gfx1250/config.py",
+            "kernels/mega_moe_gfx1250/types.py",
+            "mori:cco_bitcode",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    # The reduces share combine.py with the barrier, and link nothing.
+    "mega_moe_gfx1250_combine_direct_reduce": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/communication_ops_utils.py",
+            "kernels/gemm_common_gfx1250.py",
+            "kernels/mega_moe_gfx1250/config.py",
+            "kernels/mega_moe_gfx1250/types.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "mega_moe_gfx1250_combine_fused_reduce": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/communication_ops_utils.py",
+            "kernels/gemm_common_gfx1250.py",
+            "kernels/mega_moe_gfx1250/config.py",
+            "kernels/mega_moe_gfx1250/types.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "mega_moe_gfx1250_compact_plan": {
+        "sources": _MEGA_MOE_GFX1250_PLAN,
+        "env": _MEGA_MOE_GFX1250_PLAN_ENV,
+    },
+    # The stage-1 kernel runs the grouped GEMM's pipeline.
+    "mega_moe_gfx1250_s1f_stage1": {
+        "sources": (
+            *_MEGA_MOE_GFX1250_PLAN,
+            "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+            "kernels/mega_moe_gfx1250/types.py",
+            "kernels/mxfp4_preshuffle_gfx1250_tdm.py",
+        ),
+        "env": (
+            *_MEGA_MOE_GFX1250_PLAN_ENV,
+            "AITER_FLYDSL_EP_DEFER_C_WAIT",
+            "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
+            "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
+            "AITER_FLYDSL_PLANAR_LDS",
         ),
     },
     "one_shot_allreduce": {

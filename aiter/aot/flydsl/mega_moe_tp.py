@@ -16,9 +16,14 @@ arena, which maps every rank's buffers with hipIpc over a process group,
 hands out FakeTensors and fake peer addresses, so no GPU or process group is
 needed.
 
-The big-M kernels (``MegaMoeTPBigM``) and their signal read link MORI's
-SDMA bitcode and stay on the JIT path; the profile still constructs its
-MORI SDMA queues, which are faked like the arena.
+A job of its own per profile builds the big-M kernels (``MegaMoeTPBigM``):
+every one a batch from the big-M threshold up to ``max_local_tokens`` local
+rows can launch (``io_rows_per_kernel``), in each variant the comm mode
+launches (ag_rs: no tail, the tail with the q gather, the local tail; ar: the
+y gather, from the replicated batch or not), and the signal read of its
+``reset``. Both link MORI's SDMA bitcode (the ``mori:cco_bitcode`` source of
+their caches), and MORI's SDMA queues are faked like the arena. Without
+``mori.cco`` these jobs are skipped: those kernels stay on the JIT path.
 
 The shapes are those of the tuned tables (``mega_moe_tp_tuned.csv``,
 ``mega_moe_tp_sm_tuned.csv`` and ``mega_moe_tp_bigm_tuned.csv``), each in
@@ -48,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import os
 import subprocess
 import sys
@@ -61,6 +67,7 @@ import torch
 from aiter.aot.flydsl.common import (
     aot_target_archs,
     check_replay_process,
+    mori_missing,
     replay_env,
     run_jobs_parallel,
 )
@@ -69,7 +76,9 @@ from aiter_worker_limits import adopt_legacy_max_jobs
 ARCH = "gfx950"
 NUM_CU = 256
 COMM_MODES = ("ag_rs", "ar")
-COMM_DTYPES = ("bf16", "fp8")
+COMM_DTYPES = ("bf16", "fp8", "int8")
+# The small engines run "int8" as "fp8": only the big-M kernel has an int8 wire.
+SMALL_COMM_DTYPES = ("bf16", "fp8")
 # Enough local tokens for the big-M path of every tuned shape (32768 tokens on
 # tp4), so the small engines are sized by what they hold, not by the caller.
 MAX_LOCAL_TOKENS = 8192
@@ -112,9 +121,12 @@ def tuned_shapes(paths=None) -> dict[tuple, set]:
     return shapes
 
 
-def default_jobs(shapes: dict[tuple, set], max_local_tokens=MAX_LOCAL_TOKENS):
-    """One job per (shape, comm mode, comm dtype, shared-expert format); the
-    kernels take the rank at launch, so one job serves every rank."""
+def default_jobs(
+    shapes: dict[tuple, set], max_local_tokens=MAX_LOCAL_TOKENS, bigm=True
+):
+    """One job per (shape, comm mode, comm dtype, shared-expert format) and
+    engine (the small ones, and with ``bigm`` the big-M kernel); the kernels
+    take the rank at launch, so one job serves every rank."""
     jobs = []
     for shape, sh8_modes in sorted(shapes.items()):
         model_dim, inter_dim, experts, topk, tp = shape
@@ -123,14 +135,21 @@ def default_jobs(shapes: dict[tuple, set], max_local_tokens=MAX_LOCAL_TOKENS):
         )
         for mode in COMM_MODES:
             for comm_dtype in COMM_DTYPES:
-                for sh8 in (False, True) if mode in sh8_modes else (False,):
+                for sh8, path in itertools.product(
+                    (False, True) if mode in sh8_modes else (False,),
+                    ("small", "bigm") if bigm else ("small",),
+                ):
+                    if path == "small" and comm_dtype not in SMALL_COMM_DTYPES:
+                        continue
                     jobs.append(
                         {
                             "kernel_name": (
                                 f"mega_moe_tp_h{model_dim}_i{inter_dim}_e{experts}"
                                 f"_k{topk}_tp{tp}_{mode}_{comm_dtype}"
                                 f"{'_sh8' if sh8 else ''}"
+                                f"{'_bigm' if path == 'bigm' else ''}"
                             ),
+                            "path": path,
                             "model_dim": model_dim,
                             "inter_dim": inter_dim,
                             "experts": experts,
@@ -177,8 +196,8 @@ def _fake_arena(world_size: int):
 
 @contextmanager
 def _fake_sdma():
-    """MORI SDMA queues that do not exist over the (fake) arena, which a
-    profile that reaches the big-M path constructs."""
+    """MORI SDMA queues that do not exist over the (fake) arena: the big-M
+    kernel takes their device communicator's address at launch."""
     from aiter.ops import communication
 
     def commit(self):
@@ -202,6 +221,39 @@ def _fake_sdma():
         mock.patch.object(communication.SdmaComm, "close", lambda self: None),
     ):
         yield
+
+
+def _prebuild_bigm(moe, max_local_tokens: int) -> None:
+    """The big-M kernels of every batch the profile runs on it, in every
+    variant its comm mode launches, and the signal read."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import NQ
+    from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_kernel import (
+        BIGM_LAUNCH_ARGS,
+        compile_signal_read,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
+
+    if not moe._big(max_local_tokens):
+        return
+    b = moe.bigm()
+    stream = torch.cuda.current_stream()
+    if moe.cfg.comm_mode == "ar":
+        # The y gather (tailq 3), from the replicated batch (xl) when it is
+        # tp equal parts.
+        variants = [(3, False), (3, True)]
+    else:
+        # No tail, the tail with the q gather, the local tail (tn_local).
+        variants = [
+            (b.tailq(tail, local), False)
+            for tail, local in ((False, True), (True, False), (True, True))
+        ]
+    for m in b.io_rows_per_kernel(moe.bigm_m, max_local_tokens):
+        for tailq, xl in variants:
+            launch = b._io_launch(m, tailq, xl)
+            # As MegaMoeTPBigM.precompile: the argument values do not matter,
+            # their types are the launch's.
+            _preload_compiled(launch, *(0,) * (len(BIGM_LAUNCH_ARGS) - 1), stream)
+    _preload_compiled(compile_signal_read.lazy(b.tp, NQ), 0, 0, stream)
 
 
 def _weights(job: dict, device) -> dict:
@@ -231,8 +283,8 @@ def _weights(job: dict, device) -> dict:
 
 
 def compile_one_config(**job):
-    """Build a profile and leave the kernels of its small engines in the
-    cache."""
+    """Build a profile and leave the kernels of its small engines, or of its
+    big-M kernel, in the cache."""
     from aiter.aot.flydsl.dry_run import dry_run
 
     result = {**job, "compile_time": None}
@@ -268,10 +320,12 @@ def compile_one_config(**job):
                 device=device,
                 **_weights(job, device),
             )
+            if job["path"] == "bigm":
+                _prebuild_bigm(moe, job["max_local_tokens"])
             # The fused tail is the caller's choice: both variants where the
             # engine has them (tail_ok).
             tail = job["comm_mode"] == "ag_rs"
-            for eng in moe._engines():
+            for eng in moe._engines() if job["path"] == "small" else ():
                 # engine16 runs the batches below a16_local only.
                 upto = moe.a16_local - 1 if eng is moe.engine16 else eng.mmax
                 local_tokens = []
@@ -329,9 +383,16 @@ def main():
     shapes = tuned_shapes()
     if args.shape:
         shapes = {tuple(s): shapes.get(tuple(s), set()) for s in args.shape}
+    missing = mori_missing(ARCH)
+    if missing:
+        print(
+            "[aiter] FlyDSL MegaMoE TP replay: big-M kernels skipped (they stay "
+            f"on the JIT path), MORI's SDMA bitcode not found: {missing}",
+            flush=True,
+        )
     jobs = [
         job
-        for job in default_jobs(shapes, args.max_local_tokens)
+        for job in default_jobs(shapes, args.max_local_tokens, bigm=not missing)
         if (not args.comm_mode or job["comm_mode"] in args.comm_mode)
         and (not args.comm_dtype or job["comm_dtype"] in args.comm_dtype)
     ]

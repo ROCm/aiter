@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import contextlib
-import functools
+import inspect
 import logging
 import os
 import sys
@@ -137,12 +137,37 @@ def _mori():
     return Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE
 
 
-def sdma_bitcode() -> str:
-    """MORI's CCO device bitcode (code object version 6), which the big-M kernel links."""
-    with _mori_env():
-        from mori.cco.device.bitcode import find_cco_bitcode
+def cco_link_libs(arch: str | None = None, *, build: bool = True) -> list[str]:
+    """What a kernel of MORI's CCO device API links, in order: the device bitcode, then
+    (a MORI with one bitcode per arch) the module that sets its NIC parameters. Only the
+    ``cco_gda_*`` wrappers read those: LSA and SDMA kernels may link the bitcode alone.
 
-        return find_cco_bitcode(6)
+    ``arch`` is the arch the kernel is compiled for (default: FlyDSL's target, as MORI's
+    FlyDSL binding takes it). Without ``build`` MORI never compiles the bitcode: there is
+    a prebuilt one (shipped with MORI or built earlier), or this raises."""
+    with _mori_env():
+        from mori.cco.device import bitcode
+
+        find = getattr(bitcode, "find_cco_link_libs", None)
+        if find is None or "build" not in inspect.signature(find).parameters:
+            # A MORI that picks its bitcode by this machine's GPU (and, before
+            # find_cco_link_libs, NIC; FlyDSL's code object version is 6).
+            if arch is not None or not build:
+                raise RuntimeError(
+                    "this MORI cannot look up the prebuilt CCO bitcode of a named "
+                    "arch: needs ROCm/mori#1117"
+                )
+            return list(find()) if find else [bitcode.find_cco_bitcode(6)]
+        if arch is None:
+            from flydsl.runtime.device import get_rocm_arch
+
+            arch = get_rocm_arch()
+        return list(find(arch, build=build))
+
+
+def sdma_bitcode() -> str:
+    """MORI's CCO device bitcode, which the big-M kernel links."""
+    return cco_link_libs()[0]
 
 
 class SdmaComm:
@@ -244,34 +269,3 @@ class SdmaComm:
         n = torch.Size(shape).numel() * dtype.itemsize
         assert n <= sl.nbytes, (name, n, sl.nbytes)
         return self.storage[sl.offset : sl.offset + n].view(dtype).view(shape)
-
-
-@functools.cache
-def compile_signal_read(tp, nq):
-    """launch(dc, out, stream): out [tp][nq] int32 <- the signal count received per (sender,
-    queue) (MORI's signal slots, low 32 bits)"""
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-    from flydsl.compiler.extern_link import link_extern
-    from flydsl.expr import gpu
-    from flydsl.expr.extern import ffi
-
-    from .flydsl.kernels.mega_moe_tp.common import g_ld_sys, g_st_sys, i32
-
-    sig_slot = link_extern(
-        ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
-        bitcode_path=sdma_bitcode(),
-    )
-
-    @flyc.kernel(name=f"sdma_signal_read_tp{tp}_q{nq}", known_block_size=[64, 1, 1])
-    def kernel(dc: fx.Int64, out: fx.Int64):
-        lane = fx.Int32(gpu.thread_id("x"))
-        if lane < i32(tp * nq):
-            slot = fx.Int64(sig_slot(dc, lane // i32(nq), lane % i32(nq)))
-            g_st_sys(out + fx.Int64(lane * i32(4)), g_ld_sys(slot))
-
-    @flyc.jit
-    def launch(dc: fx.Int64, out: fx.Int64, stream: fx.Stream):
-        kernel(dc, out).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
-
-    return launch

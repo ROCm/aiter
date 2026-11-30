@@ -67,6 +67,8 @@ producer block-claim heads 64 KB away.
 
 from __future__ import annotations
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
@@ -76,6 +78,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import ballot, ds_bpermute, readfirstlane, readlane, s_nop
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -464,6 +467,8 @@ def _load_i32_lds_volatile(addr_i32):
     )
 
 
+@aot_factory("mega_moe_gfx1250_s1f_stage1")
+@functools.cache
 def make_s1f_stage1(
     *,
     rank,

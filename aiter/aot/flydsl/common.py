@@ -61,6 +61,21 @@ def cu_num_to_arch(cu_num: int, default: str = "gfx950") -> str:
     return _CU_NUM_TO_ARCH.get(cu_num, default)
 
 
+def mori_missing(arch: str, device_api: bool = False) -> str | None:
+    """Why kernels that link MORI's CCO device bitcode cannot be built for
+    ``arch`` here (no prebuilt bitcode for it, or with ``device_api`` mori's
+    FlyDSL device API not found), else None."""
+    try:
+        if device_api:
+            import mori.cco.device.flydsl  # noqa: F401
+        from aiter.ops.communication import cco_link_libs
+
+        cco_link_libs(arch, build=False)
+    except Exception as error:  # noqa: BLE001
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
 def job_identity(job: dict[str, Any]) -> tuple:
     return tuple(sorted(job.items()))
 
@@ -802,6 +817,7 @@ def run_aot(cache_dir: str) -> None:
     from .allreduce import run as run_allreduce_replay
     from .comm_fused_moe import run as run_comm_fused_moe_replay
     from .mega_moe import run as run_mega_moe_replay
+    from .mega_moe_gfx1250 import run as run_mega_moe_gfx1250_replay
     from .mega_moe_tp import run as run_mega_moe_tp_replay
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
@@ -823,6 +839,10 @@ def run_aot(cache_dir: str) -> None:
     def mega_moe_stage() -> str | None:
         return "FlyDSL MEGA_MOE replay failed" if run_mega_moe_replay() else None
 
+    def mega_moe_gfx1250_stage() -> str | None:
+        failed = run_mega_moe_gfx1250_replay()
+        return "FlyDSL MEGA_MOE_GFX1250 replay failed" if failed else None
+
     def mega_moe_tp_stage() -> str | None:
         failed = run_mega_moe_tp_replay()
         return "FlyDSL MEGA_MOE_TP replay failed" if failed else None
@@ -842,7 +862,7 @@ def run_aot(cache_dir: str) -> None:
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stage_count = 5 + len(AOT_MODULES)
+    stage_count = 6 + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
     side_by_side = stages_side_by_side(workers, stage_count)
     print(
@@ -861,6 +881,7 @@ def run_aot(cache_dir: str) -> None:
             try:
                 host_modules_built.wait()
                 outcomes.append(pool.submit(mega_moe_stage))
+                outcomes.append(pool.submit(mega_moe_gfx1250_stage))
                 outcomes.append(pool.submit(mega_moe_tp_stage))
                 outcomes.append(pool.submit(comm_fused_moe_stage))
                 outcomes.append(pool.submit(allreduce_stage))

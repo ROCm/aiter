@@ -152,14 +152,14 @@ class _FusedScatterCombine:
             lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
             for add_shared in (False, True):
                 if bits == 0:
-                    self._reduces[bits, add_shared] = _make_combine_direct_reduce(
+                    self._reduces[bits, add_shared] = _make_combine_direct_reduce.lazy(
                         experts_per_token=config.topk,
                         hidden_dim=config.hidden_dim,
                         slot_stride_nbytes=config.combine_slot_stride_for(bits),
                         add_shared=add_shared,
                     )
                     continue
-                self._reduces[bits, add_shared] = _make_combine_fused_reduce(
+                self._reduces[bits, add_shared] = _make_combine_fused_reduce.lazy(
                     experts_per_token=config.topk,
                     hidden_dim=config.hidden_dim,
                     block_num=512,
@@ -170,7 +170,7 @@ class _FusedScatterCombine:
                     chunks_per_iter=chunks,
                     add_shared=add_shared,
                 )
-        self._sync = _make_combine_fused_sync(
+        self._sync = _make_combine_fused_sync.lazy(
             rank=config.rank,
             npes=config.world_size,
             off_xdb_mem=res.arena.offset("cross_device_barrier"),

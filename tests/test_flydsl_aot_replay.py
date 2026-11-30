@@ -977,6 +977,7 @@ def test_stages_run_side_by_side_as_far_as_the_budget_carries(workers, expected)
 # starts them.
 _OWN_STAGES = (
     "mega_moe",
+    "mega_moe_gfx1250",
     "mega_moe_tp",
     "comm_fused_moe",
     "allreduce",

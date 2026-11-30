@@ -508,7 +508,7 @@ class _Stage1Fusion:
             d, config = self.d, self.d.config
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(tile_m)
-            launch = make_s1f_stage1(
+            launch = make_s1f_stage1.lazy(
                 rank=config.rank,
                 npes=config.world_size,
                 experts_per_rank=config.experts_per_rank,

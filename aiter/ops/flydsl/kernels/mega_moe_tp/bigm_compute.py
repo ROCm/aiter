@@ -6,7 +6,6 @@ plans, launches), the bf16 row gather of the fused tail.
 """
 
 import ctypes
-import inspect
 import os
 import time
 
@@ -16,7 +15,7 @@ from flydsl.utils import env as fenv
 
 from aiter.jit.core import AITER_CONFIGS
 
-from ....communication import SdmaComm, compile_signal_read
+from ....communication import SdmaComm
 from ..tensor_shim import _preload_compiled, _run_compiled
 from .common import device_key, nearest, tuned_rows
 from .gemm import bigm_lds
@@ -32,7 +31,11 @@ from .mega_moe_tp_config import (
     i8_row_bytes,
     unit_cap,
 )
-from .mega_moe_tp_kernel import compile_bigm_kernel
+from .mega_moe_tp_kernel import (
+    BIGM_LAUNCH_ARGS,
+    compile_bigm_kernel,
+    compile_signal_read,
+)
 
 __all__ = ["MegaMoeTPBigM"]
 
@@ -362,7 +365,7 @@ class MegaMoeTPBigM:
         time.sleep(0.2)  # the puts of the peers' finished launches land
         got = torch.zeros(self.tp * NQ, dtype=torch.int32, device=self.device)
         _run_compiled(
-            compile_signal_read(self.tp, NQ),
+            compile_signal_read.lazy(self.tp, NQ),
             self.sd.dev_comm.ptr,
             got.data_ptr(),
             torch.cuda.current_stream(),
@@ -640,7 +643,8 @@ class MegaMoeTPBigM:
         eps, gemma, lim = self.cfg
         w_, opts = self._plan(T)
         order = 4 if self.tp * max(self._split(m)) >= 8192 else 3
-        return compile_bigm_kernel(
+        # The handle of the AOT cache entry: a hit never builds the kernel.
+        return compile_bigm_kernel.lazy(
             self.H,
             self.I,
             self.E,
@@ -683,7 +687,7 @@ class MegaMoeTPBigM:
             if launch in self._ready:
                 continue
             # (compile only: the argument values do not matter, their types are the launch's)
-            n = len(inspect.signature(launch.func).parameters)
+            n = len(BIGM_LAUNCH_ARGS)
             _bigm_cached(launch, (0,) * (n - 1) + (torch.cuda.current_stream(),))
         dist.barrier(group=self.sd.group)
 

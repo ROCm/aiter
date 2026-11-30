@@ -466,7 +466,7 @@ class _CompactDispatch(_Dispatch):
             route_parallel = len(spec) > 2 and bool(spec[2])
             geom = (spec[0], min(spec[1], max_warps), route_parallel)
             if geom not in built:
-                built[geom] = _make_dispatch_tdm(
+                built[geom] = _make_dispatch_tdm.lazy(
                     rank=config.rank,
                     npes=config.world_size,
                     experts_per_rank=config.experts_per_rank,
@@ -864,7 +864,7 @@ class _CompactDispatch(_Dispatch):
                 from ..s1f_stage1 import s1f_flag_m
 
                 tile_m = s1f_flag_m(align_m)
-            launch = compile_tdm_compact_plan(
+            launch = compile_tdm_compact_plan.lazy(
                 rank=config.rank,
                 npes=config.world_size,
                 experts_per_rank=config.experts_per_rank,
