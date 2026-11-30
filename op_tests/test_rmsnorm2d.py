@@ -315,6 +315,18 @@ def test_rmsnorm2d_fuseAdd_deterministic(dtype, m, n, runs=5):
             ), f"[deterministic] dim: {(m, n)}, {bad_rows} rows differ"
 
 
+def test_rmsnorm2d_repeatable(dtype, m, n, runs=5):
+    """rms_norm gives the same bits on every call with the same input. A store whose data registers are overwritten
+    before it has read them gives a different wrong result from run to run, at large M."""
+    x = torch.randn((m, n), dtype=dtype, device="cuda")
+    weight = torch.randn(n, dtype=dtype, device="cuda")
+    first = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
+    for i in range(1, runs):
+        out = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
+        bad = (out != first).sum().item()
+        assert bad == 0, f"[repeatable] dim: {(m, n)}, run {i}: {bad} elements differ from run 0"
+
+
 def test_rmsnorm2d_tail_dispatch_follows_device():
     """GPU_ARCHS names the build target. A gfx1250 device keeps rows with N % 8 != 0
     off the HIP kernel whatever GPU_ARCHS says."""
@@ -519,6 +531,10 @@ def main():
         rows += [test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (2048, 4096)]
         # a prefill-size batch at a latent-MoE width: two chunks per thread, 256 threads
         rows += [test_rmsnorm2d(dtypes.bf16, 16384, 3584)]
+        # the same bits on every call at large M: two chunks per thread (3584, and 1024 in one wave) and four rows
+        # per workgroup (512)
+        for m, n in ((16384, 3584), (4096, 1024), (16384, 512)):
+            test_rmsnorm2d_repeatable(dtypes.bf16, m, n)
         # one-wave rows around the four-row threshold: one row per workgroup just below it, four from it on, also with
         # a partial last workgroup; 520 (two waves) stays on one row per workgroup
         m_rows = ROWS_MIN_ROWS_PER_CU * cu_count()
