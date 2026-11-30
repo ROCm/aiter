@@ -41,6 +41,54 @@ def _max2_combine(a1, a2, b1, b2):
 
 
 @gluon.jit
+def _warp_columns(x, BLOCK_M: gl.constexpr, TILE_SIZE: gl.constexpr):
+    # Warp w owns the 16-column blocks w, w + 4, ...: [M, TILE] -> [M, TILE / 64, 4, 16].
+    # Axis 2 is the warp. Reductions over axes 1 and 3 stay inside one warp.
+    return gl.reshape(x, [BLOCK_M, TILE_SIZE // 64, 4, 16])
+
+
+@gluon.jit
+def _exchange_row_max(
+    partial, stats_smem, BLOCK_M: gl.constexpr, ROW_LAYOUT: gl.constexpr
+):
+    # One LDS exchange gives each warp the partial maxima of all warps. The
+    # exchange has its own LDS buffer: it does not share the convert_layout
+    # scratch of P, so no barrier is needed between the two.
+    # [M, 4] layout: rows as in ROW_LAYOUT, the 4 warp slots in registers.
+    row_zeros = gl.zeros([BLOCK_M], dtype=gl.float32, layout=ROW_LAYOUT)
+    row_pair = gl.join(row_zeros, row_zeros)
+    ALL_WARPS: gl.constexpr = gl.reshape(
+        gl.join(row_pair, row_pair), [BLOCK_M, 4]
+    ).type.layout
+    stats_smem.store(partial)
+    row_max = gl.max(stats_smem.load(ALL_WARPS), axis=1)
+    return gl.convert_layout(row_max, ROW_LAYOUT, assert_trivial=True)
+
+
+@gluon.jit
+def _exchange_row_max2(
+    partial_a, partial_b, stats_smem, BLOCK_M: gl.constexpr, ROW_LAYOUT: gl.constexpr
+):
+    # As _exchange_row_max, for two values in the same LDS exchange.
+    # [M, 4] layout: rows as in ROW_LAYOUT, the 4 warp slots in registers.
+    row_zeros = gl.zeros([BLOCK_M], dtype=gl.float32, layout=ROW_LAYOUT)
+    row_pair = gl.join(row_zeros, row_zeros)
+    ALL_WARPS: gl.constexpr = gl.reshape(
+        gl.join(row_pair, row_pair), [BLOCK_M, 4]
+    ).type.layout
+    zeros = gl.zeros([BLOCK_M, 4], dtype=gl.float32, layout=ALL_WARPS)
+    PAIR: gl.constexpr = gl.join(zeros, zeros).type.layout
+    stats_smem.store(gl.join(partial_a, partial_b))
+    full_a, full_b = gl.split(stats_smem.load(PAIR))
+    full_a = gl.convert_layout(full_a, ALL_WARPS, assert_trivial=True)
+    full_b = gl.convert_layout(full_b, ALL_WARPS, assert_trivial=True)
+    return (
+        gl.convert_layout(gl.max(full_a, axis=1), ROW_LAYOUT, assert_trivial=True),
+        gl.convert_layout(gl.max(full_b, axis=1), ROW_LAYOUT, assert_trivial=True),
+    )
+
+
+@gluon.jit
 def _issue_tile_load(
     tile_idx,
     buf,
@@ -210,16 +258,22 @@ def _load_kv_scales(
 
 @gluon.jit
 def _scales_to_columns(
-    k_scales, v_scales, KV_QUANT_MODE: gl.constexpr, QK_LAYOUT: gl.constexpr
+    k_scales,
+    v_scales,
+    scale_smem,
+    KV_QUANT_MODE: gl.constexpr,
+    QK_LAYOUT: gl.constexpr,
 ):
     # Convert loaded per-token scales to the column layout of the scores.
-    # K and V are joined, so one LDS conversion moves both.
+    # K and V are joined, so one LDS exchange moves both. The exchange has its
+    # own LDS buffer, so it needs no barrier against the other exchanges.
     if KV_QUANT_MODE == 1:
         COL_LAYOUT: gl.constexpr = gl.SliceLayout(0, QK_LAYOUT)
         col_zeros = gl.zeros(k_scales.shape, dtype=gl.float32, layout=COL_LAYOUT)
         PAIR_LAYOUT: gl.constexpr = gl.join(col_zeros, col_zeros).type.layout
         pair = gl.join(k_scales.to(gl.float32), v_scales.to(gl.float32))
-        k_cols, v_cols = gl.split(gl.convert_layout(pair, PAIR_LAYOUT))
+        scale_smem.store(pair)
+        k_cols, v_cols = gl.split(scale_smem.load(PAIR_LAYOUT))
         # Same distribution as COL_LAYOUT: these conversions move no data.
         return (
             gl.convert_layout(k_cols, COL_LAYOUT, assert_trivial=True),
@@ -243,6 +297,7 @@ def _process_tile(
     acc,
     k_smem,
     v_smem,
+    stats_smem,
     block_tables_base,
     last_page,
     context_length,
@@ -322,8 +377,26 @@ def _process_tile(
     scores = gl.where(mask, scores, float("-inf"))
 
     # Online softmax in the log2 domain.
-    if KV_QUANT_MODE == 1 and IS_FP8:
-        # One cross-warp reduction for the row max and the tile V scale max.
+    ROW_QK: gl.constexpr = gl.SliceLayout(1, QK_LAYOUT)
+    if DEFER_ROW_SUM:
+        # Warps split the columns: each warp reduces its own columns, then one
+        # LDS exchange combines the warps (instead of a two-round gl.max).
+        if KV_QUANT_MODE == 1 and IS_FP8:
+            s4 = _warp_columns(scores, BLOCK_M, TILE_SIZE)
+            v4 = _warp_columns(
+                gl.zeros_like(scores) + tile_v_scale[None, :], BLOCK_M, TILE_SIZE
+            )
+            s3, v3 = gl.reduce((s4, v4), axis=3, combine_fn=_max2_combine)
+            s2, v2 = gl.reduce((s3, v3), axis=1, combine_fn=_max2_combine)
+            tile_max, v_scale_max = _exchange_row_max2(
+                s2, v2, stats_smem, BLOCK_M, ROW_QK
+            )
+        else:
+            s4 = _warp_columns(scores, BLOCK_M, TILE_SIZE)
+            partial = gl.max(gl.max(s4, axis=3), axis=1)
+            tile_max = _exchange_row_max(partial, stats_smem, BLOCK_M, ROW_QK)
+    elif KV_QUANT_MODE == 1 and IS_FP8:
+        # One reduction for the row max and the tile V scale max.
         tile_max, v_scale_max = gl.reduce(
             (scores, gl.zeros_like(scores) + tile_v_scale[None, :]),
             axis=1,
@@ -618,6 +691,33 @@ def _pa_decode_gluon_gfx1250(
     else:
         l_acc = gl.full([BLOCK_M], 0.0, dtype=gl.float32, layout=ROW_QK)
     acc = gl.zeros([BLOCK_M, VALUE_HEAD_SIZE_POW2], dtype=gl.float32, layout=PV_LAYOUT)
+    if DEFER_ROW_SUM:
+        # Per-warp partial row maxima (and V scale maxima) for the exchange.
+        if KV_QUANT_MODE == 1 and IS_FP8:
+            stats_smem = gl.allocate_shared_memory(
+                gl.float32,
+                [BLOCK_M, NUM_WARPS, 2],
+                gl.SwizzledSharedLayout(
+                    vec=1, per_phase=1, max_phase=1, order=[2, 1, 0]
+                ),
+            )
+        else:
+            stats_smem = gl.allocate_shared_memory(
+                gl.float32,
+                [BLOCK_M, NUM_WARPS],
+                gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0]),
+            )
+    else:
+        stats_smem = None
+    if KV_QUANT_MODE == 1:
+        # K and V per-token scales of one tile, for the layout exchange.
+        scale_smem = gl.allocate_shared_memory(
+            gl.float32,
+            [TILE_SIZE, 2],
+            gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0]),
+        )
+    else:
+        scale_smem = None
 
     block_tables_base = (
         block_tables_ptr + sequence_idx.to(gl.int64) * stride_block_table_seq
@@ -754,7 +854,7 @@ def _pa_decode_gluon_gfx1250(
         for i in range(num_tiles - (NUM_BUFFERS - 1)):
             tile_idx = split_tile_start + i
             k_scales, v_scales = _scales_to_columns(
-                k_raw, v_raw, KV_QUANT_MODE, QK_LAYOUT
+                k_raw, v_raw, scale_smem, KV_QUANT_MODE, QK_LAYOUT
             )
             k_raw, v_raw = _load_kv_scales(
                 tile_idx + 1,
@@ -780,7 +880,7 @@ def _pa_decode_gluon_gfx1250(
             gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
             m_i, l_acc, acc = _process_tile(
                 tile_idx, i % NUM_BUFFERS, None, None, k_scales, v_scales, q_dot,
-                m_i, l_acc, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
+                m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
@@ -802,7 +902,7 @@ def _pa_decode_gluon_gfx1250(
             i = num_tiles - (NUM_BUFFERS - 1) + j
             if i >= 0:
                 k_scales, v_scales = _scales_to_columns(
-                    k_raw, v_raw, KV_QUANT_MODE, QK_LAYOUT
+                    k_raw, v_raw, scale_smem, KV_QUANT_MODE, QK_LAYOUT
                 )
                 k_raw, v_raw = _load_kv_scales(
                     split_tile_start + i + 1,
@@ -829,7 +929,7 @@ def _pa_decode_gluon_gfx1250(
                 # The last tile can hold slots past the context: mask V.
                 m_i, l_acc, acc = _process_tile(
                     split_tile_start + i, i % NUM_BUFFERS, None, None, k_scales,
-                    v_scales, q_dot, m_i, l_acc, acc, k_smem, v_smem, block_tables_base, last_page, context_length,
+                    v_scales, q_dot, m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
@@ -884,7 +984,7 @@ def _pa_decode_gluon_gfx1250(
             k_cur = k_next
             v_cur = v_next
             k_scales, v_scales = _scales_to_columns(
-                k_raw, v_raw, KV_QUANT_MODE, QK_LAYOUT
+                k_raw, v_raw, scale_smem, KV_QUANT_MODE, QK_LAYOUT
             )
             next_tile = gl.minimum(tile_idx + 1, split_tile_end - 1)
             k_next, v_next = _gather_kv_tile(
@@ -918,7 +1018,7 @@ def _pa_decode_gluon_gfx1250(
             m_i, l_acc, acc = _process_tile(
                 tile_idx, 0, gl.convert_layout(k_cur, DOT_K_LAYOUT),
                 gl.convert_layout(v_cur, DOT_V_LAYOUT), k_scales, v_scales, q_dot,
-                m_i, l_acc, acc, None, None, block_tables_base, last_page, context_length,
+                m_i, l_acc, acc, None, None, stats_smem, block_tables_base, last_page, context_length,
                 window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
                 key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
                 COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
