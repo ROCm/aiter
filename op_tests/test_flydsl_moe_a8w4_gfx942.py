@@ -582,8 +582,9 @@ def main():
         "--token",
         type=int,
         nargs="*",
-        # 1024 / 4096 reach the large-M tiles of the tuned CSV
-        default=[1, 2, 16, 128, 1024, 4096],
+        # 512 is the largest M with a FlyDSL row; from 1024 the asm 1-stage rows take
+        # over (test_moe_mxfp4fp8_gfx942_asm.py)
+        default=[1, 2, 16, 128, 512],
         help="number of tokens",
     )
     parser.add_argument(
