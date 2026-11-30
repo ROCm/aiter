@@ -237,6 +237,8 @@ def compile_pa_decode_tile(
     xcds: int = 0,
     plan_free: bool = False,
     cluster_rows: int = 1,
+    head_rows: int = 0,
+    head_kv: int = 0,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -349,6 +351,8 @@ def compile_pa_decode_tile(
             xcds=xcds,
             plan_free=plan_free,
             cluster_rows=cluster_rows,
+            head_rows=head_rows,
+            head_kv=head_kv,
         )
     if quant_mx:
         raise ValueError("quant_mx (MXFP8 output) requires the NVFP4 wave tile")
@@ -658,6 +662,8 @@ def compile_gfx1250_pa_decode(
     xcds=0,
     plan_free=False,
     cluster_rows=1,
+    head_rows=0,
+    head_kv=0,
 ):
     """Compile a gfx1250 tile kernel; merging partitions writes final output.
 
@@ -697,6 +703,8 @@ def compile_gfx1250_pa_decode(
         xcds if xcd_rows and xcds > 1 else 0,
         plan_free,
         cluster_rows,
+        head_rows if head_rows > 1 and head_kv > 1 else 0,
+        head_kv if head_rows > 1 and head_kv > 1 else 0,
     )
     if compute_dtype not in ("fp8", "bf16", "nvfp4", "nvfp4w"):
         raise ValueError(f"Unsupported gfx1250 PA compute dtype: {compute_dtype}")
@@ -814,6 +822,10 @@ def compile_gfx1250_pa_decode(
         kernel_name += f"_xcd{t.xcd_rows}"
     if t.xcd_rows and (merge_partitions or not (direct_output or cluster_merge)):
         raise ValueError("xcd_rows remaps the direct and cluster output modes")
+    if t.head_rows:
+        if not (t.plan_free and t.xcd_rows and t.cluster_rows == 1):
+            raise ValueError("head-major sequences take plan-free xcd_rows launches with one sequence a cluster")
+        kernel_name += f"_hm{t.head_rows}x{t.head_kv}"
     if plan_free:
         if not (t.nvfp4_wave and (direct_output or cluster_merge)):
             raise ValueError(
@@ -909,6 +921,15 @@ def compile_gfx1250_pa_decode(
             xcd, slot = index % t.xcds, index // t.xcds
             return ((slot // t.xcd_rows) * t.xcds + xcd) * t.xcd_rows + slot % t.xcd_rows
 
+        def head_major(index):
+            # Dispatch order -> sequence: index (b * Hkv + h) * R + r is
+            # sequence (b * R + r) * Hkv + h (R = head_rows, Hkv = head_kv), a
+            # bijection of the sequences (R * Hkv divides them); slots past the
+            # sequences keep their index (padded FP8 rows, no task).
+            g, r = index // t.head_rows, index % t.head_rows
+            seq_hm = ((g // t.head_kv) * t.head_rows + r) * t.head_kv + g % t.head_kv
+            return (index < sequences).select(seq_hm, index)
+
         task_slot = fx.Int32(gpu.block_id("x"))
         row_block = task_slot
         page_ids = None
@@ -949,6 +970,8 @@ def compile_gfx1250_pa_decode(
             seq, part = task_slot // t.cluster_merge, task_slot % t.cluster_merge
             if const_expr(t.xcd_rows):
                 seq = xcd_remap(seq)
+            if const_expr(t.head_rows):
+                seq = head_major(seq)
             if const_expr(t.cluster_rows > 1):
                 seq, part = seq * t.cluster_rows + part // parts, part % parts
             plan_seq = seq
@@ -991,6 +1014,8 @@ def compile_gfx1250_pa_decode(
             # so the first page DMAs issue one memory round trip after launch.
             if const_expr(t.xcd_rows):
                 task_slot = xcd_remap(task_slot)
+            if const_expr(t.head_rows):
+                task_slot = head_major(task_slot)
             row_block = task_slot
             in_range = task_slot < sequences
             seq_id = in_range.select(task_slot, fx.Int32(0))

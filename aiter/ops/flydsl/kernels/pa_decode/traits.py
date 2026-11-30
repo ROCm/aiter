@@ -874,6 +874,15 @@ class Gfx1250Traits:
     # Plan-free cluster merges: sequences a cluster (each takes
     # cluster_merge // cluster_rows CTAs).
     cluster_rows: int = 1
+    # Plan-free direct / cluster modes whose sequences are (row, KV head) pairs
+    # of several KV heads a row (TP1 decode), row-major: head_rows = rows a
+    # request, head_kv = KV heads. The dispatch order walks them head-major (a
+    # request's KV head's rows together), so an XCD's share of the remapped
+    # order (xcd_rows) holds whole (request, head) groups, which share their
+    # selected pages in its L2. Placement only: every sequence runs the same
+    # tasks. 0 keeps the row-major order.
+    head_rows: int = 0
+    head_kv: int = 0
 
     WAVE = 32
     NWARP = 4

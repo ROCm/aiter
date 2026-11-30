@@ -554,6 +554,8 @@ def pa_decode(
     xcd_rows: int = 0,
     plan_free: bool = False,
     cluster_rows: int = 1,
+    head_rows: int = 0,
+    head_kv: int = 0,
 ) -> None:
     """Decode FP8 or BF16 K/V using 256-token compute tiles.
 
@@ -709,6 +711,11 @@ def pa_decode(
     groups of four waves a CTA, splitting a task's pages and merging in LDS.
     ``xcd_rows`` dispatches that many consecutive sequences (one request's MTP
     rows, which share most selected pages) on one XCD so they share its L2.
+    ``head_rows`` / ``head_kv`` (plan-free, one sequence a cluster, with
+    ``xcd_rows``): the sequences are (row, KV head) pairs of ``head_kv`` KV
+    heads, row-major, ``head_rows`` rows a request (dividing the rows); they
+    dispatch head-major, so an XCD's ``xcd_rows`` share holds whole (request,
+    KV head) groups (a TP1 decode with several KV heads).
     None of them changes the math of a row: the same split (one group, the
     plan's tile ranges) gives the planned launch's bytes.
 
@@ -765,6 +772,8 @@ def pa_decode(
             xcd_rows,
             plan_free,
             cluster_rows,
+            head_rows,
+            head_kv,
             # The direct merge path requires 8-byte aligned partials.
             (
                 temporary_output.data_ptr() % 8
@@ -1353,6 +1362,11 @@ def pa_decode(
         )
     )
     one_partition_output = direct_output and num_partitions == 1
+    if head_rows > 1 and head_kv > 1 and num_seqs % (head_rows * head_kv):
+        raise ValueError(
+            f"head-major sequences need head_rows x head_kv ({head_rows} x {head_kv}) "
+            f"to divide the {num_seqs} sequences"
+        )
     num_compute_units = torch.cuda.get_device_properties(dev).multi_processor_count
     # Other gfx1250 plans merge each sequence's tasks, at most P of them, in a
     # cluster of P CTAs. Its idle CTAs wait at the cluster barrier, so the grid
@@ -1473,6 +1487,16 @@ def pa_decode(
             ),
             **({"plan_free": True} if plan_free else {}),
             **({"cluster_rows": cluster_rows} if cluster_merge and cluster_rows > 1 else {}),
+            **(
+                {"head_rows": head_rows, "head_kv": head_kv}
+                if head_rows > 1
+                and head_kv > 1
+                and plan_free
+                and xcd_rows
+                and (one_partition_output or cluster_merge)
+                and not (cluster_merge and cluster_rows > 1)
+                else {}
+            ),
         )
 
     total_rows = query_length * query_group_size
