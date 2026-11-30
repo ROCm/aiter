@@ -78,6 +78,7 @@ def compile_gemm_a4w4(*, N: int, K: int, BM: int = 16):
             arg_out,
             arg_out,
             arg_a,
+            fx.Int32(K * 2),
             arg_out,
             block,
             lane,
