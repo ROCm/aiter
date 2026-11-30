@@ -194,10 +194,11 @@ def _s1f_warps(config, tile_m: int) -> tuple:
         return 1, 4
     return _S1F_WARPS.get(int(tile_m), (1, 4))
 #: Per-XCC GEMM1 queues (``make_s1f_stage1(xcc_queues=1)``) up to this tile_m;
-#: 0 keeps them off. They cut the XCCs reading each decode m-tile's A, yet the
-#: stage-1 kernel ran 5-9 us slower with them at tile_m 32-96 (EP4, DSV4.1
-#: Flash and DeepSeek-R1).
-_S1F_XCC_QUEUE_MAX_TILE_M = 0
+#: 0 keeps them off. They cut the XCCs reading each decode m-tile's A. With a
+#: placed W1 they also turn on the domain-aware queues (``_s1f_loc_queues``),
+#: the 11-16 ``_xq_loc`` schedule: DSV4.1 Flash DEP4 c128 decode ran the
+#: stage-1 kernel 0.383 ms/step with it vs 0.452 on the global order (``_locg``).
+_S1F_XCC_QUEUE_MAX_TILE_M = 96
 #: Placed W1: per-IOD-domain GEMM1 queues from this tile_m on. At tile_m 32
 #: they ran the stage-1 kernel ~7% slower than the global order on unplaced
 #: weights, so smaller tiles keep the global order.
