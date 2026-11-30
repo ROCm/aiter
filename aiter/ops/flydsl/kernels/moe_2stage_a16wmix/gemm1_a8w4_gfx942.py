@@ -773,21 +773,33 @@ def compile_gemm1_a8w4_gfx942(
             f"a8w4 stage1 is gfx942-only (FP8 E4M3FNUZ), got {rocm_arch}"
         )
     _K, _INTER = D_HIDDEN, D_INTER
-    assert TILE_K % 128 == 0, f"TILE_K must be a multiple of 128, got {TILE_K}"
-    assert _K % TILE_K == 0, f"D_HIDDEN must be a multiple of TILE_K, got {_K}"
-    assert (2 * _INTER) % 256 == 0, f"2*D_INTER must be a multiple of 256, got {_INTER}"
-    assert _INTER % TILE_N == 0, f"D_INTER must be a multiple of TILE_N={TILE_N}"
-    assert k_wave in (1, 2, 4), f"k_wave must be 1, 2 or 4, got {k_wave}"
-    assert (
-        _K % (k_wave * TILE_K) == 0
-    ), f"D_HIDDEN={_K} must be a multiple of k_wave*TILE_K={k_wave * TILE_K}"
-    assert (
-        TILE_N % (16 * (4 // k_wave)) == 0
-    ), f"TILE_N must be a multiple of {16 * (4 // k_wave)} at k_wave={k_wave}, got {TILE_N}"
-    assert BM % 16 == 0, f"BM must be a multiple of 16, got {BM}"
-    assert (BM * TILE_K) % 1024 == 0, "BM*TILE_K must be a multiple of 1024"
-    assert act in ("silu", "swiglu", "situv2"), f"bad act {act!r}"
-    assert x_layout in ("moe_sort", "bf16"), f"bad x_layout {x_layout!r}"
+
+    # Not asserts: python -O would drop them, and a bad shape here builds a kernel
+    # that leaves part of the output unwritten or reads out of bounds.
+    def _require(ok, msg):
+        if not ok:
+            raise ValueError(f"a8w4 stage1: {msg}")
+
+    _require(TILE_K % 128 == 0, f"TILE_K must be a multiple of 128, got {TILE_K}")
+    _require(_K % TILE_K == 0, f"D_HIDDEN must be a multiple of TILE_K, got {_K}")
+    _require(
+        (2 * _INTER) % 256 == 0, f"2*D_INTER must be a multiple of 256, got {_INTER}"
+    )
+    _require(_INTER % TILE_N == 0, f"D_INTER must be a multiple of TILE_N={TILE_N}")
+    _require(k_wave in (1, 2, 4), f"k_wave must be 1, 2 or 4, got {k_wave}")
+    _require(
+        _K % (k_wave * TILE_K) == 0,
+        f"D_HIDDEN={_K} must be a multiple of k_wave*TILE_K={k_wave * TILE_K}",
+    )
+    _require(
+        TILE_N % (16 * (4 // k_wave)) == 0,
+        f"TILE_N must be a multiple of {16 * (4 // k_wave)} at k_wave={k_wave}, "
+        f"got {TILE_N}",
+    )
+    _require(BM % 16 == 0, f"BM must be a multiple of 16, got {BM}")
+    _require((BM * TILE_K) % 1024 == 0, "BM*TILE_K must be a multiple of 1024")
+    _require(act in ("silu", "swiglu", "situv2"), f"bad act {act!r}")
+    _require(x_layout in ("moe_sort", "bf16"), f"bad x_layout {x_layout!r}")
     if x_layout == "moe_sort" and TILE_K not in (128, 256):
         # Not an assert: load_x_scale_moe_sort builds one base from y0 // 8 for the
         # whole tile, so a tile spanning two 8-block groups (384, 512) would read

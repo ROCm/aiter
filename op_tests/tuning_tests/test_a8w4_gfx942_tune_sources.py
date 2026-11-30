@@ -212,5 +212,33 @@ class TestA8W4Gfx942MoeSortTileK(unittest.TestCase):
                 )
 
 
+class TestA8W4Gfx942ShapeChecksUnderO(unittest.TestCase):
+    """The stage-1 shape checks raise under python -O too (asserts would be gone)."""
+
+    def test_bad_tile_n_raises_with_O(self):
+        import subprocess
+
+        code = (
+            "from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import "
+            "compile_gemm1_a8w4_gfx942 as c\n"
+            "try:\n"
+            "    c(16, D_HIDDEN=3584, D_INTER=384, NE=8, TILE_N=256, TILE_K=128,"
+            " rocm_arch='gfx942')\n"
+            "except ValueError as e:\n"
+            "    print('RAISED', e)\n"
+        )
+        out = subprocess.run(
+            [sys.executable, "-O", "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            timeout=300,
+        ).stdout
+        self.assertIn("RAISED", out)
+        self.assertIn("multiple of TILE_N", out)
+
+
 if __name__ == "__main__":
     unittest.main()
