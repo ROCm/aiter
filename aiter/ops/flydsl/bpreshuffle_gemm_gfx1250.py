@@ -16,6 +16,7 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     fused_splitk_ok,
     fused_splitk_partial_shape,
     gemm_a8w8_launcher,
+    lean_stripe_fits,
     resolve_cluster_m,
     splitk_reduce_launcher,
 )
@@ -164,8 +165,12 @@ def run_preshuffle_gemm_a8_gfx1250(
 
     lda = XQ.stride(0)
     ldc = Out.stride(0)
-    fused = bool(fused_splitk) and fused_splitk_ok(
-        tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
+    fused = (
+        bool(fused_splitk)
+        and fused_splitk_ok(
+            tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
+        )
+        and lean_stripe_fits(tile_m, split_k, ldc)
     )
     if fused and not cluster_m_grid_ok(M, tile_m, cluster_m):
         raise RuntimeError(

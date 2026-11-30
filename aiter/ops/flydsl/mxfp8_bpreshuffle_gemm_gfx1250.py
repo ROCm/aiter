@@ -76,6 +76,11 @@ def fused_splitk_ok(
     )
 
 
+def lean_stripe_fits(tile_m, split_k, ldc) -> bool:
+    """Whether a split_k 2 output stripe fits the epilogue's 32-bit buffer offsets."""
+    return split_k != 2 or tile_m // 2 * ldc * 2 < 1 << 32
+
+
 def rank0_splitk_ok(M, N, tile_m, cluster_m, cluster_n, split_k) -> bool:
     """Whether split 0 of a tile can sum the K splits of a generic launch.
 
@@ -396,8 +401,12 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"supported maximum of {max_split_k}"
         )
     # Fused split-K: row-stripe where it fits, else rank0 (generic kernel), else unfused.
-    row_stripe = bool(fused_splitk) and fused_splitk_ok(
-        tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
+    row_stripe = (
+        bool(fused_splitk)
+        and fused_splitk_ok(
+            tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
+        )
+        and lean_stripe_fits(tile_m, split_k, Out.stride(0))
     )
     rank0 = bool(
         fused_splitk
@@ -608,7 +617,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             quad_early,
             no_loop_cbar,
             rank0,
-            specialization_key=(specialization, c_pad, quad_early, no_loop_cbar),
+            specialization_key=(specialization, c_pad, quad_early, no_loop_cbar, rank0),
         )
     if partials is not None and not fused:
         dense = ldc == N
