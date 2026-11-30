@@ -1061,6 +1061,11 @@ class FmoeTuner(TunerCommon):
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
+        # __main__ picks the tuner on the exact flag, argparse takes a prefix of it
+        if args.mxfp6_flydsl and not isinstance(self, Mxfp6FlydslTuner):
+            self.parser.error(
+                "spell out --mxfp6-flydsl: a shortened form runs the fmoe tuner"
+            )
         try:
             self.swiglu_limit = normalize_swiglu_limit(args.swiglu_limit)
         except ValueError as exc:
