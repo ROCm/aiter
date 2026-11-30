@@ -37,8 +37,8 @@ from csrc.opus_gemm.opus_gemm_common import (
     bpreshuffle_workspace_bytes,
     co_image_path,
     get_kernel_instance,
-    gfx1250_4wave_co_kernels_list,
     gfx950_mxfp8_co_kernels_declared,
+    gfx1250_4wave_co_kernels_list,
     group_kids,
     kernel_needs_external_workspace,
 )
@@ -438,8 +438,7 @@ def test_gfx950_mxfp8_direction_api_matches_reference(direction, shape, _gfx950_
 def test_gfx950_mxfp8_direction_api_reads_operands_in_place(
     _gfx950_device, monkeypatch
 ):
-    from aiter.ops.opus import gemm_a8w8_blockscale_opus
-    from aiter.ops.opus import gemm_op_a8w8
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus, gemm_op_a8w8
 
     # No padded copy of any operand: the launcher gets the caller's tensors, for a
     # shape with ragged M, N and K.
@@ -526,9 +525,10 @@ def test_gfx950_mxfp8_direction_api_single_row_or_column(
     gen = torch.Generator(device=_gfx950_device).manual_seed(M + 7 * N + 13 * K)
     a = torch.randn(M, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
     b = torch.randn(N, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
-    ones = lambda *size: torch.full(  # noqa: E731
-        size, 127, device=_gfx950_device, dtype=torch.uint8
-    )
+
+    def ones(*size):
+        return torch.full(size, 127, device=_gfx950_device, dtype=torch.uint8)
+
     k_groups = -(-K // 128)
     Y = gemm_a8w8_blockscale_opus(
         a, b, ones(M, k_groups), ones(1, k_groups), kernelId=first_kid
@@ -762,7 +762,7 @@ def test_gfx950_mxfp8_direction_api_rejects_view_past_2gib(
     backing = torch.zeros(2, pitch, device=_gfx950_device, dtype=torch.float8_e4m3fn)
     wq = torch.zeros(128, 128, device=_gfx950_device, dtype=torch.float8_e4m3fn)
     if direction[0] == "N":
-        xq, wq = backing[:, :128], wq  # [M = 2, K = 128], rows 2**24 apart
+        xq = backing[:, :128]  # [M = 2, K = 128], rows 2**24 apart
         scales = (ones(2, 1), ones(1, 1))
     else:
         xq, wq = backing[:, :128].t(), wq[:, :2]  # [M = 128, K = 2], K rows 2**24 apart

@@ -3214,7 +3214,7 @@ def _bpreshuffle_arguments(direction=None):
     pitch >= K apart, the K rows of a [K, M] / [K, N] one any pitch >= M / N apart; Y may
     have rows any pitch >= N apart."""
     if direction is None:
-        return f"""
+        return """
     AITER_CHECK((XQ.dim() == 2 || XQ.dim() == 3) && WQ.dim() == XQ.dim() && Y.dim() == XQ.dim() &&
                 (XQ.dim() == 2 || (XQ.size(0) == 1 && WQ.size(0) == 1 && Y.size(0) == 1)), "requires GEMM batch=1");
     const int64_t m = XQ.size(-2), n = WQ.size(-2), k = XQ.size(-1);
@@ -3222,14 +3222,14 @@ def _bpreshuffle_arguments(direction=None):
     AITER_CHECK(m > 0 && n > 0 && k > 0 && m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX &&
                 WQ.size(-1) == k && Y.size(-2) == m && Y.size(-1) == n &&
                 XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "matrix layout differs");
-    const auto e8m0 = [](const aiter_tensor_t& tensor) {{
+    const auto e8m0 = [](const aiter_tensor_t& tensor) {
         return tensor.dtype() == AITER_DTYPE_fp8_e8m0 || tensor.dtype() == AITER_DTYPE_u8;
-    }};
+    };
     AITER_CHECK(e8m0(x_scale) && e8m0(w_scale) && x_scale.dim() == 2 && w_scale.dim() == 2 &&
                 x_scale.size(0) == m && x_scale.size(1) == kg &&
                 (x_scale.is_contiguous() || (x_scale.stride(0) == 1 && x_scale.stride(1) == m)) &&
                 w_scale.size(0) == n / 128 && w_scale.size(1) == kg && w_scale.is_contiguous(), "scale layout differs");
-    opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{{}};
+    opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{};
     args.ptr_a = XQ.data_ptr(); args.ptr_b = WQ.data_ptr(); args.ptr_c = Y.data_ptr();
     args.m = m; args.n = n; args.k = k; args.batch = 1;
     args.stride_a = k; args.stride_b = k; args.stride_c = n;

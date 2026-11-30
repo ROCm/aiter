@@ -452,17 +452,22 @@ def _launch_a8w8_blockscale_mxfp8_gemm(
     (NT / NN / TT / TN) must match their strides, which the generated launcher checks.
     """
     resolved_kid = kid
-    if instance is None:
-        if any(tensor.dim() != 2 for tensor in (XQ, WQ, Y, x_scale, w_scale)):
-            raise ValueError(
-                "opus_gemm A8W8 blockscale mxfp8 expects logical 2D "
-                "XQ/WQ/Y/x_scale/w_scale; this family is GEMM-only"
-            )
+    if instance is None and any(
+        tensor.dim() != 2 for tensor in (XQ, WQ, Y, x_scale, w_scale)
+    ):
+        raise ValueError(
+            "opus_gemm A8W8 blockscale mxfp8 expects logical 2D "
+            "XQ/WQ/Y/x_scale/w_scale; this family is GEMM-only"
+        )
     # An empty product: nothing to launch (the kernels take M, N, K >= 1).
-    if XQ.dim() == 2 and WQ.dim() == 2 and Y.dim() == 2:
-        if tuple(Y.shape) == (XQ.shape[0], WQ.shape[0]) and XQ.shape[1] == WQ.shape[1]:
-            if min(*XQ.shape, WQ.shape[0]) == 0:
-                return Y.zero_() if Y.numel() else Y
+    if (
+        XQ.dim() == 2
+        and WQ.dim() == 2
+        and tuple(Y.shape) == (XQ.shape[0], WQ.shape[0])
+        and XQ.shape[1] == WQ.shape[1]
+        and min(*XQ.shape, WQ.shape[0]) == 0
+    ):
+        return Y.zero_() if Y.numel() else Y
     if instance is None:
         device_arch, cu_num = _device_arch_and_cu(XQ.device)
         resolved_kid = _require_registered_kid(
