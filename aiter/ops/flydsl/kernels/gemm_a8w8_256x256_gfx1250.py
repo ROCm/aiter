@@ -99,6 +99,7 @@ def launch_gemm_a8w8_256x256(
     ragged_n: Constexpr[bool] = False,
     l2_prefetch: Constexpr[int] = 0,
     split_fence: Constexpr[bool] = False,
+    k_waves: Constexpr[int] = 1,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -111,6 +112,11 @@ def launch_gemm_a8w8_256x256(
     ``b_scale_32x32``: the mxfp8_32 B scale is row-major ``[N/32, K/32]``.
     ``batched``: A ``[M, batch, K]``, A scale ``[M, batch, K/32]``, B and its
     scale ``[batch, ...]``, C ``[M, batch, N]``.
+    ``k_waves`` 2: eight waves, two per SIMD. Each half of the workgroup runs the
+    same 2x2 wave tiling on one of the two K-tiles of every slot, and the halves'
+    fp32 accumulators are added before the C store. A wave issues about one LDS
+    read per 14 cycles however wide, so the second wave per SIMD doubles the
+    fragment reads feeding the WMMAs. Needs two K-tiles per slot.
     ``fuse_quant_out``: the C tile is group-32 MXFP8-quantized in the
     epilogue. ``arg_c`` is then the e4m3 C (same layout and ``ldc``) and
     ``arg_out`` the row-major ``[M, ldc // 32]`` e8m0 scale, bit-matching ATOM
@@ -157,6 +163,14 @@ def launch_gemm_a8w8_256x256(
         not (early_a or early_b) or split_k == 1
     ), "early A/B merge currently requires split_k=1"
     assert l2_prefetch in (0, 1, 2), f"l2_prefetch must be 0, 1 or 2, got {l2_prefetch}"
+    assert k_waves in (1, 2), f"k_waves must be 1 or 2, got {k_waves}"
+    assert k_waves == 1 or (
+        block_size == 32
+        and split_k == 1
+        and persistent_n_tiles == 1
+        and not (a_preshuffle or a_scale_preshuffled or b_scale_32x32)
+        and not (batched or fuse_quant_out)
+    ), "k_waves 2 needs mxfp8_32, split_k 1, row-major A, A and B scales, no persistence, batch or fused quant"
     assert not l2_prefetch or (
         not batched and persistent_n_tiles == 1
     ), "l2_prefetch needs a non-batched, non-persistent launch"
@@ -209,9 +223,14 @@ def launch_gemm_a8w8_256x256(
     wmma_n_rep = warp_tile_n // WMMA_N
     half_m, half_n = wmma_m_rep // 2, wmma_n_rep // 2
     n_acc = wmma_m_rep * wmma_n_rep
-    num_waves = m_warp * n_warp
+    MN_WAVES = m_warp * n_warp
+    num_waves = MN_WAVES * k_waves
     block = num_waves * WAVE
     KPAIR = 1 if num_buffers == 4 and tile_n == 256 else 2
+    assert k_waves == 1 or KPAIR == 2, "k_waves 2 needs two K-tiles per slot"
+    # Compute stages each wave runs per slot: one K-tile under k_waves 2.
+    CPAIR = KPAIR // k_waves
+    C_UNROLL = CPAIR * num_buffers
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     SA_PANEL_STAGES = (
@@ -323,6 +342,10 @@ def launch_gemm_a8w8_256x256(
     BB_OK = c_relocate and num_buffers == 4 and KPAIR == 1
     BB_SLOT = 2
     DRAIN_PREF_BEFORE = [sum(DRAIN_PREF[:g]) for g in range(UNROLL)]
+    # k_waves 2: the second half's fp32 accumulators, past the C staging rows.
+    KW_RED_OFF = (tile_m * C_LDS_ROW * partial_bytes + 1023) // 1024 * 1024
+    if k_waves > 1:
+        ARENA_B = max(ARENA_B, KW_RED_OFF + MN_WAVES * n_acc * WAVE * 32)
     if ARENA_B > lds_cap:
         raise RuntimeError(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
@@ -348,6 +371,7 @@ def launch_gemm_a8w8_256x256(
         + ("_rn" if ragged_n else "")
         + (f"_pf{l2_prefetch}" if l2_prefetch else "")
         + ("_sf" if split_fence else "")
+        + (f"_kw{k_waves}" if k_waves > 1 else "")
     )
 
     def _run_tile(
@@ -389,8 +413,11 @@ def launch_gemm_a8w8_256x256(
         lane = tid % WAVE
         lane16 = lane % 16
         kgrp = lane // 16
-        wave_m = wave // n_warp
-        wave_n = wave % n_warp
+        # k_waves 2: waves MN_WAVES.. repeat the 2x2 tiling (w_mn) on the second K-tile (kw 1).
+        kw = wave // MN_WAVES if const_expr(k_waves > 1) else fx.Int32(0)
+        w_mn = wave % MN_WAVES if const_expr(k_waves > 1) else wave
+        wave_m = w_mn // n_warp
+        wave_n = w_mn % n_warp
         if const_expr(use_cluster):
             local_x, local_y = cluster.compute_cluster_position()
             a_mask, b_mask = compute_mcast_masks_runtime(
@@ -702,15 +729,15 @@ def launch_gemm_a8w8_256x256(
         dgroup1 = fx.full(8, 0, fx.Int32)
         tdm_lds_step, tdm_global_step = fx.Int32(0), fx.Int32(0)
         tdm_tile_shift = fx.Int32(0)
-        if wave == 0:
+        if w_mn == 0:
             dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift = (
                 _owned_tdm_desc(0)
             )
-        elif wave == 1:
+        elif w_mn == 1:
             dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift = (
                 _owned_tdm_desc(1)
             )
-        elif wave == 2:
+        elif w_mn == 2:
             dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift = (
                 _owned_tdm_desc(2)
             )
@@ -728,8 +755,8 @@ def launch_gemm_a8w8_256x256(
 
         def _prepare_tdm(slot, tile_delta, sa_panel=0, sa_refill=1):
             if const_expr(SA_PANEL_STAGES > 1):
-                slot = (wave == 2).select(sa_panel % num_buffers, fx.Int32(slot))
-                tile_delta = (wave == 2).select(sa_panel * SA_PANEL_WIDTH, tile_delta)
+                slot = (w_mn == 2).select(sa_panel % num_buffers, fx.Int32(slot))
+                tile_delta = (w_mn == 2).select(sa_panel * SA_PANEL_WIDTH, tile_delta)
             desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
                 tdm_desc,
                 tdm_base_lds + tdm_lds_step * fx.Int32(slot),
@@ -744,11 +771,17 @@ def launch_gemm_a8w8_256x256(
                 desc = tdm_ops.clamp_tensor_descriptor_2d_inner_extent(
                     desc,
                     i32_k // 32 - fx.Int32(k_elem0 // 32) - sa_panel * SA_PANEL_WIDTH,
-                    wave == 2,
+                    w_mn == 2,
                 )
                 desc = tdm_ops.update_tensor_descriptor_2d_pred(
                     desc,
-                    (wave == 2).select(fx.Int32(sa_refill), fx.Int32(1)),
+                    (w_mn == 2).select(fx.Int32(sa_refill), fx.Int32(1))
+                    * (fx.Int32(1) - fx.Int32(kw)),
+                )
+            elif const_expr(k_waves > 1):
+                # The second half's loads are disabled: the first half lands every operand.
+                desc = tdm_ops.update_tensor_descriptor_2d_pred(
+                    desc, fx.Int32(1) - fx.Int32(kw)
                 )
             return desc
 
@@ -855,11 +888,19 @@ def launch_gemm_a8w8_256x256(
                 (16 // A_PAIR) * A_LDS_ROW,
             )
         else:
-            a_byte = fx.index_cast(T.index, (wmb + lane16) * A_LDS_ROW + kgrp * 16)
+            a_byte = fx.index_cast(
+                T.index,
+                (wmb + lane16) * A_LDS_ROW
+                + kgrp * 16
+                + (kw * tile_k if const_expr(k_waves > 1) else 0),
+            )
             a_par_step, a_frag_row_step = tile_k, 16 * A_LDS_ROW
         b_byte = fx.index_cast(
             T.index,
-            (wnb // 16) * B_LDS_ROW + kgrp * 256 + lane16 * 16,
+            (wnb // 16) * B_LDS_ROW
+            + kgrp * 256
+            + lane16 * 16
+            + (kw * (PACK_TK * 16) if const_expr(k_waves > 1) else 0),
         )
         if const_expr(mx32):
             sa_byte = fx.index_cast(
@@ -868,12 +909,14 @@ def launch_gemm_a8w8_256x256(
                     (sa_row // 32) * SUPER_K + (sa_row % 32) * 4
                     if const_expr(a_scale_preshuffled)
                     else sa_row * SA_PANEL_ROW
+                    + (kw * (tile_k // 32) if const_expr(k_waves > 1) else 0)
                 ),
             )
             sb_byte = fx.index_cast(
                 T.index,
                 (sb_col // 32) * SB_ROW
-                + (0 if const_expr(b_scale_32x32) else (sb_col % 32) * 4),
+                + (0 if const_expr(b_scale_32x32) else (sb_col % 32) * 4)
+                + (kw * tile_k if const_expr(k_waves > 1) else 0),
             )
         else:
             sa_sel = ((wmb + lane) % 4) * 0x01010101
@@ -1445,7 +1488,7 @@ def launch_gemm_a8w8_256x256(
                 _seed_thunks(
                     next_stage,
                     parity,
-                    sa_super + int(stage % KPAIR == KPAIR - 1),
+                    sa_super + int(stage % KPAIR == KPAIR - 1 or k_waves > 1),
                 )
                 if const_expr(has_next)
                 else ([], [])
@@ -1646,15 +1689,21 @@ def launch_gemm_a8w8_256x256(
             for c in range_constexpr(num_buffers)
         ]
 
-        def _stage_args(g, rev_delta, fence_outstanding):
+        def _cstage(cg):
+            """LDS stage (slot * KPAIR + par) of compute stage cg."""
+            cg = cg % C_UNROLL
+            return (cg // CPAIR) * KPAIR + cg % CPAIR
+
+        def _stage_args(cg, rev_delta, fence_outstanding):
+            g = _cstage(cg)
             slot = g // KPAIR
             delta = rev_delta + slot_delta[slot]
             delta = (delta < last_delta).select(delta, last_delta)
             return (
                 g,
-                (g + 1) % UNROLL,
-                g % 2,
-                (g + 1) % 2,
+                _cstage(cg + 1),
+                cg % 2,
+                (cg + 1) % 2,
                 slot,
                 delta,
                 fence_outstanding,
@@ -1674,18 +1723,18 @@ def launch_gemm_a8w8_256x256(
                     if (rev == 0).select(defer, fx.Int32(0)) == 1:
                         _deferred_slots()
 
-                for g in range_constexpr(UNROLL):
-                    args = _stage_args(g, rev_delta, num_buffers - 2)
-                    boundary = g % KPAIR == KPAIR - 1
+                for cg in range_constexpr(C_UNROLL):
+                    args = _stage_args(cg, rev_delta, num_buffers - 2)
+                    boundary = cg % CPAIR == CPAIR - 1
                     _compute_stage_lean(
                         *args,
                         True,
                         True,
                         boundary,
                         owner_parity,
-                        rev * num_buffers + g // KPAIR,
+                        rev * num_buffers + cg // CPAIR,
                         first_hook=(
-                            _first_refill if const_expr(BB_OK and g == 0) else None
+                            _first_refill if const_expr(BB_OK and cg == 0) else None
                         ),
                     )
                 if const_expr(use_cluster):  # noqa: SIM102
@@ -1712,13 +1761,14 @@ def launch_gemm_a8w8_256x256(
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
-        for g in range_constexpr(UNROLL):
+        for cg in range_constexpr(C_UNROLL):
+            g = _cstage(cg)
             if g < drain_s * KPAIR:
                 _compute_stage_lean(
                     g,
-                    (g + 1) % UNROLL,
-                    g % 2,
-                    (g + 1) % 2,
+                    _cstage(cg + 1),
+                    cg % 2,
+                    (cg + 1) % 2,
                     g // KPAIR,
                     (
                         pref_delta[g // KPAIR]
@@ -1726,9 +1776,9 @@ def launch_gemm_a8w8_256x256(
                         else None
                     ),
                     num_buffers - 2 - g // KPAIR,
-                    g < UNROLL - 1,
+                    cg < C_UNROLL - 1,
                     False,
-                    g % KPAIR == KPAIR - 1,
+                    cg % CPAIR == CPAIR - 1,
                     0,
                     n_full * num_buffers + g // KPAIR,
                     prefetch=const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT)),
@@ -1745,6 +1795,21 @@ def launch_gemm_a8w8_256x256(
             workgroup_barrier(use_cluster=False)
         else:
             pipeline_fence(outstanding=0, use_cluster=use_cluster)
+        if const_expr(k_waves > 1):
+            # The second half parks its fp32 accumulators past the C staging rows; the
+            # first half adds them (a + b, so both halves would agree) and stores C.
+            red = base_ptr + KW_RED_OFF + (w_mn * (n_acc * WAVE) + lane) * 32
+            if kw == 1:
+                for idx in range_constexpr(n_acc):
+                    fx.ptr_store(accs[idx].bitcast(fx.Int8), red + idx * (WAVE * 32))
+            workgroup_barrier(use_cluster=False)
+            accs = [
+                accs[idx]
+                + Vec(
+                    fx.ptr_load(red + idx * (WAVE * 32), result_type=T.vec(32, T.i8))
+                ).bitcast(fx.Float32)
+                for idx in range_constexpr(n_acc)
+            ]
         gC_base = fx.recast_iter(
             fx.PointerType.get(partial_elem.ir_type, arg_c.address_space),
             arg_c,
@@ -1915,21 +1980,29 @@ def launch_gemm_a8w8_256x256(
             fx.copy(atomC8, tC8s[None, 0], tC8g[None, 0])
             tdm_ops.tensor_wait(0)
         else:
-            for wm in range_constexpr(wmma_m_rep):
-                row_rel = wmb + wm * 16 + lane16
-                if const_expr(cluster_splitk):
-                    # Put the locally reduced stripe last so all peer rows form
-                    # one contiguous TDM store, with no packing copy in LDS.
-                    row_rel = (
-                        row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
-                    ) & (tile_m - 1)
-                for wn in range_constexpr(wmma_n_rep):
-                    col_rel = wnb + wn * 16 + kgrp * 8
-                    h = accs[wm * wmma_n_rep + wn].to(partial_elem)
-                    fx.ptr_store(
-                        h.bitcast(fx.Int8),
-                        base_ptr + (row_rel * C_LDS_ROW + col_rel) * partial_bytes,
-                    )
+
+            def _c_to_lds():
+                for wm in range_constexpr(wmma_m_rep):
+                    row_rel = wmb + wm * 16 + lane16
+                    if const_expr(cluster_splitk):
+                        # Put the locally reduced stripe last so all peer rows form
+                        # one contiguous TDM store, with no packing copy in LDS.
+                        row_rel = (
+                            row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
+                        ) & (tile_m - 1)
+                    for wn in range_constexpr(wmma_n_rep):
+                        col_rel = wnb + wn * 16 + kgrp * 8
+                        h = accs[wm * wmma_n_rep + wn].to(partial_elem)
+                        fx.ptr_store(
+                            h.bitcast(fx.Int8),
+                            base_ptr + (row_rel * C_LDS_ROW + col_rel) * partial_bytes,
+                        )
+
+            if const_expr(k_waves > 1):
+                if kw == 0:
+                    _c_to_lds()
+            else:
+                _c_to_lds()
             workgroup_barrier(use_cluster=False)
             c_off_rt = c_off_rt_out = blk_m64 * ldc64 + blk_n64
             if const_expr(cluster_splitk):

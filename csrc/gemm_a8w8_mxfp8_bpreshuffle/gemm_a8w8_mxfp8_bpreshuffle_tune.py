@@ -600,6 +600,7 @@ KERNEL_ID_BASE_STREAM = 3_900_000  # inside the bmm id range: rows get kernelId 
 KERNEL_ID_BASE_DECODE = 3_950_000
 KERNEL_ID_BASE_PIPE = 5_000_000  # direct kernels with k_pipe 2 (``_pd2``)
 KERNEL_ID_BASE_SEED = 6_000_000  # tuned rows' direct / compute kernels outside the list
+KERNEL_ID_BASE_KWAVES = 7_000_000  # 128x128 compute kernels with k_waves 2 (``_kw2``)
 MXSCALE_KERNEL_ID = "mxfp8"
 MXSCALE_BMM_KERNEL_ID = "bmm"
 _GFX1250_1X32_LAST_KERNEL = None
@@ -704,6 +705,7 @@ def gfx1250_1x32_runs(m, n, k, seeds=()):
     )
     from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
         mxfp8_32_k_pipe_ok,
+        mxfp8_32_k_waves_ok,
         mxfp8_32_kernel_launchable,
         parse_mxfp8_32_wmma_kernel_name,
     )
@@ -728,6 +730,22 @@ def gfx1250_1x32_runs(m, n, k, seeds=()):
                     KERNEL_ID_BASE_PIPE + kernel_id,
                     ki.split_k,
                     f"{name}_pd2",
+                    run_gemm_flydsl_gfx1250_1x32,
+                )
+            )
+        # 128x128 compute kernels with eight waves, two a SIMD, each half on one
+        # K-tile of a slot (``_kw2``): the halves' fp32 sums are added at the end.
+        if (
+            cfg is not None
+            and "_compute_" in name
+            and not ki.l2_prefetch
+            and mxfp8_32_k_waves_ok(cfg)
+        ):
+            runs.append(
+                (
+                    KERNEL_ID_BASE_KWAVES + kernel_id,
+                    ki.split_k,
+                    f"{name}_kw2",
                     run_gemm_flydsl_gfx1250_1x32,
                 )
             )

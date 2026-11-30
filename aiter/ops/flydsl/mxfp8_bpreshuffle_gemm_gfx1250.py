@@ -214,6 +214,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     y_scale_out: Tensor | None = None,
     l2_prefetch: int = 0,
     split_fence: bool = False,
+    k_waves: int = 1,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -277,6 +278,20 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
     if w_scale_32x32 and not mx32:
         raise RuntimeError("w_scale_32x32 is supported only for mxfp8_32")
+    if k_waves != 1 and not (
+        compute_bound
+        and mx32
+        and int(split_k) == 1
+        and int(persistent_n_tiles) == 1
+        and batch == 1
+        and y_scale_out is None
+        and not (a_preshuffle or a_scale_preshuffled or w_scale_32x32)
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] k_waves 2 (_kw2) needs a compute mxfp8_32 kernel "
+            "with split_k=1, row-major A and scales, no persistent tiles, batch or "
+            "fused quant"
+        )
     if batch > 1 and not (
         compute_bound
         and mx32
@@ -602,8 +617,9 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             ragged_n,
             int(l2_prefetch),
             bool(split_fence),
+            int(k_waves),
             specialization_key=specialization
-            + (fuse_quant, ragged_n, int(l2_prefetch), bool(split_fence)),
+            + (fuse_quant, ragged_n, int(l2_prefetch), bool(split_fence), int(k_waves)),
         )
     else:
         rank0_splitk = fused and not small_native
@@ -669,7 +685,10 @@ NAME_SUFFIX_RE = (
     r"(?P<split_fence>_sf)?"
 )
 MX32_NAME_SUFFIX_RE = (
-    NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?" + r"(?:_pd(?P<k_pipe>\d+))?"
+    NAME_SUFFIX_RE
+    + r"(?P<a_scale_preshuffled>_aspre)?"
+    + r"(?:_pd(?P<k_pipe>\d+))?"
+    + r"(?P<k_waves>_kw2)?"
 )
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
 _COMPUTE_KERNEL_NAME_RE = re.compile(
@@ -698,7 +717,9 @@ def _parse_name(match):
     l2_prefetch = groups.pop("l2_prefetch", None)
     split_fence = groups.pop("split_fence", None) is not None
     k_pipe = groups.pop("k_pipe", None)
+    k_waves = groups.pop("k_waves", None)
     cfg = {key: int(value) for key, value in groups.items()}
+    cfg["k_waves"] = 2 if k_waves else 1
     cfg["k_pipe"] = int(k_pipe) if k_pipe else 0
     cfg["a_preshuffle"] = a_preshuffle
     cfg["a_scale_preshuffled"] = a_scale_preshuffled
@@ -724,6 +745,21 @@ def parse_mxfp8_32_wmma_kernel_name(name: str):
         _MX32_COMPUTE_KERNEL_NAME_RE.fullmatch(name)
         or _MX32_SMALL_KERNEL_NAME_RE.fullmatch(name)
         or _MX32_KERNEL_NAME_RE.fullmatch(name)
+    )
+
+
+def mxfp8_32_k_waves_ok(cfg: dict) -> bool:
+    """A ``_kw2`` name: a 128x128 compute kernel with split_k 1 (two K-tiles a slot,
+    and VGPRs for two waves a SIMD)."""
+    return (
+        cfg["tile_m"] == 128
+        and cfg["tile_n"] == 128
+        and cfg["m_warp"] == 2
+        and cfg["n_warp"] == 2
+        and cfg["split_k"] == 1
+        and not cfg["fused_splitk"]
+        and cfg["persistent_n_tiles"] == 1
+        and not cfg["a_preshuffle"]
     )
 
 
@@ -753,7 +789,13 @@ def mxfp8_32_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -> bool
 
     if cfg["k_pipe"] and not mxfp8_32_k_pipe_ok(cfg):
         return False
-    base_name = re.sub(r"_pd\d+$", "", kernel_name).removesuffix("_aspre")
+    if cfg["k_waves"] > 1 and not (
+        "_compute_" in kernel_name and mxfp8_32_k_waves_ok(cfg)
+    ):
+        return False
+    base_name = (re.sub(r"_pd\d+$", "", kernel_name.removesuffix("_kw2"))).removesuffix(
+        "_aspre"
+    )
     instance = next(
         (
             ki
@@ -977,6 +1019,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         l2_prefetch=cfg["l2_prefetch"],
         split_fence=cfg["split_fence"],
         k_pipe=cfg["k_pipe"],
+        k_waves=cfg["k_waves"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,
