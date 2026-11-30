@@ -601,6 +601,16 @@ KERNEL_ID_BASE_DECODE = 3_950_000
 KERNEL_ID_BASE_PIPE = 5_000_000  # direct kernels with k_pipe 2 (``_pd2``)
 KERNEL_ID_BASE_SEED = 6_000_000  # tuned rows' direct / compute kernels outside the list
 KERNEL_ID_BASE_KWAVES = 7_000_000  # 128x128 compute kernels with k_waves 2 (``_kw2``)
+# Compute kernels in one wave order and / or the N-major cluster raster:
+# KERNEL_ID_BASE_ORDER + 8 * kernelId + variant, variants as COMPUTE_ORDER_VARIANTS.
+KERNEL_ID_BASE_ORDER = 8_000_000
+COMPUTE_ORDER_VARIANTS = (
+    (1, "_wo1"),
+    (2, "_wo2"),
+    (3, "_nm"),
+    (4, "_wo1_nm"),
+    (5, "_wo2_nm"),
+)
 MXSCALE_KERNEL_ID = "mxfp8"
 MXSCALE_BMM_KERNEL_ID = "bmm"
 _GFX1250_1X32_LAST_KERNEL = None
@@ -733,6 +743,28 @@ def gfx1250_1x32_runs(m, n, k, seeds=()):
                     run_gemm_flydsl_gfx1250_1x32,
                 )
             )
+        # Compute kernels with every wave in one quadrant order (``_wo1`` / ``_wo2``)
+        # and / or N-major clusters (``_nm``): same WMMA order per accumulator, same
+        # output; only the barrier skew and the start order of B's readers change.
+        # The 256x384 kernel runs one schedule on every wave, so it takes only _nm.
+        if (
+            cfg is not None
+            and "_compute_" in name
+            and ki.split_k == 1
+            and ki.persistent_n_tiles == 1
+            and not ki.l2_prefetch
+        ):
+            for variant, suffix in COMPUTE_ORDER_VARIANTS:
+                if ki.tile_n == 384 and "_wo" in suffix:
+                    continue
+                runs.append(
+                    (
+                        KERNEL_ID_BASE_ORDER + 8 * kernel_id + variant,
+                        ki.split_k,
+                        f"{name}{suffix}",
+                        run_gemm_flydsl_gfx1250_1x32,
+                    )
+                )
         # 128x128 compute kernels with eight waves, two a SIMD, each half on one
         # K-tile of a slot (``_kw2``): the halves' fp32 sums are added at the end.
         if (

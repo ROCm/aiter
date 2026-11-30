@@ -93,6 +93,8 @@ class WmmaKernelInstance:
     fused_splitk: bool = False
     l2_prefetch: int = 0
     split_fence: bool = False
+    wave_order: int = 0
+    n_major: bool = False
 
     def name_for(self, a_preshuffle: bool = False) -> str:
         return (
@@ -109,6 +111,8 @@ class WmmaKernelInstance:
             )
             + (f"_pf{self.l2_prefetch}" if self.l2_prefetch else "")
             + ("_sf" if self.split_fence else "")
+            + (f"_wo{self.wave_order}" if self.wave_order else "")
+            + ("_nm" if self.n_major else "")
         )
 
     @property
@@ -539,6 +543,7 @@ def kernel_fits_shape(
             or ki.fused_splitk
             or ki.l2_prefetch
             or ki.split_fence
+            or ki.wave_order
         ):
             return False
         # The tuning lists (_COMPUTE_CLUSTERS, ...) only bound what the tuner
@@ -582,6 +587,10 @@ def kernel_fits_shape(
             if (n_tiles // ki.persistent_n_tiles) % ki.cluster_n:
                 return False
         if K % ki.split_k != 0:
+            return False
+        if ki.n_major and (
+            ki.split_k != 1 or ki.persistent_n_tiles != 1 or ki.fused_splitk
+        ):
             return False
         k_per_split = K // ki.split_k
         k_pair = compute_kernel_k_pair(ki.num_buffers, ki.tile_n)

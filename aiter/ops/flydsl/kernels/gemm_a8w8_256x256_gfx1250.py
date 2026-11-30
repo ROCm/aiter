@@ -100,6 +100,8 @@ def launch_gemm_a8w8_256x256(
     l2_prefetch: Constexpr[int] = 0,
     split_fence: Constexpr[bool] = False,
     k_waves: Constexpr[int] = 1,
+    wave_order: Constexpr[int] = 0,
+    n_major: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -124,9 +126,16 @@ def launch_gemm_a8w8_256x256(
     ``split_fence``: a steady refill waits only for the slot it overwrites to be
     read out, and a second barrier then publishes the next slot's data, so the
     refill no longer waits for the previous refill to land.
+    ``wave_order``: 0 alternates the quadrant order between even and odd waves; 1
+    or 2 runs every wave in the even or the odd order. Each accumulator sees the
+    same K order either way, so the result is unchanged; only the barrier skew
+    between the waves of a K step differs.
+    ``n_major``: workgroup clusters walk the tile grid N first, so the clusters that
+    share a B strip start apart in the dispatch window instead of together.
     ``tile_n`` 384 (mxfp8_32, three slots of one K-tile): each wave keeps a
     128x192 tile and its A fragments for a K-tile and streams B in pairs, so a
-    WMMA reads 17% fewer LDS bytes; the sums are bit-identical to 256x256."""
+    WMMA reads 17% fewer LDS bytes; the sums are bit-identical to 256x256. Every
+    wave runs the same schedule, so it takes no ``wave_order``."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -168,6 +177,10 @@ def launch_gemm_a8w8_256x256(
     ), "early A/B merge currently requires split_k=1"
     assert l2_prefetch in (0, 1, 2), f"l2_prefetch must be 0, 1 or 2, got {l2_prefetch}"
     assert k_waves in (1, 2), f"k_waves must be 1 or 2, got {k_waves}"
+    assert wave_order in (0, 1, 2), f"wave_order must be 0, 1 or 2, got {wave_order}"
+    assert not n_major or (
+        split_k == 1 and not batched and persistent_n_tiles == 1
+    ), "n_major needs split_k 1, no batch and no persistent tiles"
     assert k_waves == 1 or (
         block_size == 32
         and split_k == 1
@@ -240,6 +253,7 @@ def launch_gemm_a8w8_256x256(
         and persistent_n_tiles == 1
         and k_waves == 1
         and not l2_prefetch
+        and not wave_order
         and not (a_preshuffle or a_scale_preshuffled or b_scale_32x32)
         and not (batched or fuse_quant_out)
     ), "tile_n 384 needs mxfp8_32, split_k 1, row-major A and scales, no options"
@@ -388,6 +402,8 @@ def launch_gemm_a8w8_256x256(
         + (f"_pf{l2_prefetch}" if l2_prefetch else "")
         + ("_sf" if split_fence else "")
         + (f"_kw{k_waves}" if k_waves > 1 else "")
+        + (f"_wo{wave_order}" if wave_order else "")
+        + ("_nm" if n_major else "")
     )
 
     def _run_tile(
@@ -414,6 +430,14 @@ def launch_gemm_a8w8_256x256(
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(n_major):
+            # Renumber whole clusters N-major; a cluster keeps its cm x cn shape.
+            c_m = i32_cm if const_expr(use_cluster) else fx.Int32(1)
+            n_cx = fx.Int32(fx.grid_dim.x) // c_m
+            n_cy = fx.Int32(fx.grid_dim.y) // cluster_n
+            c_lin = fx.Int32(bid_x) // c_m + n_cx * (fx.Int32(bid_y) // cluster_n)
+            bid_x = (c_lin // n_cy) * c_m + fx.Int32(bid_x) % c_m
+            bid_y = (c_lin % n_cy) * cluster_n + fx.Int32(bid_y) % cluster_n
         if const_expr(persistent_n_tiles > 1):
             bid_y = bid_y + tile_idx * fx.Int32(fx.grid_dim.y)
         if const_expr(split_k > 1):
@@ -1964,6 +1988,8 @@ def launch_gemm_a8w8_256x256(
         if const_expr(wide):
             # The A-stationary schedule has no operand order to alternate.
             _run_steady(0)
+        elif const_expr(wave_order > 0):
+            _run_steady(wave_order - 1)
         else:
             if wave_parity == 0:
                 _run_steady(0)
