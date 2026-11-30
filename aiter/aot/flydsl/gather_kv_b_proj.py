@@ -15,7 +15,8 @@ replays the wrapper itself on FakeTensors inside
 ``DEFAULT_SHAPES`` and both output dtypes, and for BF16 over row counts bisected
 where the multicast rule switches. The activation scale is replayed as a device
 tensor, as ATOM passes it; a host scale is read with ``float()``, which a dry run
-cannot do, and stays a JIT compile.
+cannot do, and stays a JIT compile. Nothing is replayed for gfx1250-strict (MI450
+A0): its errata disable the FP8 16x16x128 WMMA both kernels are built on.
 
 Usage:
     python -m aiter.aot.flydsl.gather_kv_b_proj                # DEFAULT_SHAPES
@@ -29,7 +30,7 @@ import argparse
 import sys
 
 from aiter.aot.flydsl import replay as _replay
-from aiter.aot.flydsl.common import dedupe_jobs
+from aiter.aot.flydsl.common import dedupe_jobs, is_strict_identity
 
 LABEL = "GATHER_KV_B_PROJ"
 # No tuned table: the jobs come from DEFAULT_SHAPES or --heads.
@@ -132,6 +133,11 @@ def describe(job: dict) -> str:
 
 
 def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    # gfx1250-strict disables the FP8 16x16x128 WMMA (A0 errata): compiled for it
+    # the kernels are hollow, which fails a strict wheel build (run_aot's
+    # fail_build_on_missing_target_feature). A0 falls back to the runtime JIT.
+    if args is not None and is_strict_identity(getattr(args, "arch", None) or ""):
+        return []
     if args is None or not args.heads:
         return shape_jobs()
     jobs = []
