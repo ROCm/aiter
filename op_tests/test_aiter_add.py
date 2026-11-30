@@ -117,11 +117,18 @@ def keeps_denormals():
 
 
 def subnormal_scalar(op, scalar):
-    # whether the fp32 value the flat scalar kernel applies is subnormal: the scalar, or for div
-    # its reciprocal. A build that flushes denormals reads it as zero, so its result is not torch's.
-    if isinstance(scalar, bool) or scalar == 0:
+    # whether the fp32 value the flat scalar kernel would apply is subnormal: the scalar, or for
+    # div the reciprocal the wrapper forms. A build that flushes denormals would read it as zero,
+    # so binary_scalar_process leaves these calls to torch in every build.
+    if isinstance(scalar, bool):
         return False
-    value = torch.tensor(1.0 / scalar if op == "div" else scalar, dtype=torch.float32)
+    try:
+        value = (
+            aiter_operator._host_reciprocal(scalar) if op == "div" else float(scalar)
+        )
+    except OverflowError:
+        return False
+    value = torch.tensor(value, dtype=torch.float32)
     return bool(0 < value.abs() < torch.finfo(torch.float32).tiny)
 
 
@@ -301,6 +308,7 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
         and not (inplace and unit)
         and 0 < nbytes
         and nbytes % 16 == 0
+        and not subnormal_scalar(op, scalar)
     )
     # every case that launches a kernel (flat or torch's) re-profiles; mul_(x, 1) and [0] launch
     # nothing
@@ -390,6 +398,119 @@ def test_stale_scalar_module(dtype):
     ), f"stale module {dtype}: {kernel.call_count} binding calls, {warning.call_count} warnings"
 
 
+def assert_raises_like_torch(fn, torch_fn, args, msg):
+    # fn(*args) must raise what torch_fn(*args) raises
+    try:
+        torch_fn(*args)
+    except Exception as e:  # noqa: BLE001
+        ref_err = e
+    else:
+        raise AssertionError(f"{msg}: torch accepts it, so the case tests nothing")
+    try:
+        fn(*args)
+    except type(ref_err):
+        return
+    raise AssertionError(f"{msg}: torch raises {ref_err!r}, aiter does not")
+
+
+def test_rank_over_limit(dtype):
+    """aiter_tensor_t holds at most 8 dimensions, and the binding's tensor conversion asserts on
+    more. A host-scalar call on such a tensor returns torch's result."""
+    shape = (1,) * 8 + (8,)
+    stride = tuple(int(torch.Size(shape[i + 1 :]).numel()) for i in range(len(shape)))
+    x = make_input(shape, stride, dtype)
+    for op, scalar in (("mul", 0.5), ("add", 1.5), ("sub", 1.5), ("div", 3)):
+        msg = f"9 dimensions, {op} {dtype} {scalar!r}"
+        ref = OPS[op][1](x, scalar)
+        assert_bitwise(OPS[op][0](x, scalar), ref, msg)
+        y = x.clone()
+        assert INPLACE_OPS[op](y, scalar) is y, f"{msg}: {op}_ must return its input"
+        assert_bitwise(y, ref, f"{msg}, in place")
+
+
+def test_cpu_other(dtype):
+    """A CPU tensor other goes to torch whatever its dtype, before a module is built for it: torch
+    takes a 0-dim one with a GPU tensor, and refuses any other."""
+    x = make_input((3, 5), (5, 1), dtype)
+    x_bits = x.clone()
+    for other_dtype in (torch.float64, torch.float32, dtype):
+        scalar = torch.tensor(0.5, dtype=other_dtype)
+        for op in OPS:
+            msg = f"0-dim CPU {other_dtype} other, {op} {dtype}"
+            ref = OPS[op][1](x, scalar)
+            assert_bitwise(OPS[op][0](x, scalar), ref, msg)
+            y = x.clone()
+            assert (
+                INPLACE_OPS[op](y, scalar) is y
+            ), f"{msg}: {op}_ must return its input"
+            assert_bitwise(y, ref, f"{msg}, in place")
+    row = torch.ones(5, dtype=dtype)
+    for op in OPS:
+        msg = f"1-D CPU other, {op} {dtype}"
+        assert_raises_like_torch(OPS[op][0], OPS[op][1], (x, row), msg)
+        assert_raises_like_torch(
+            INPLACE_OPS[op],
+            getattr(torch.Tensor, f"{op}_"),
+            (x, row),
+            f"{msg}, in place",
+        )
+    assert_bitwise(x, x_bits, f"CPU other, {dtype}: input changed")
+
+
+def test_other_gpu(dtype):
+    """Operands on two GPUs: torch refuses them, and no kernel may run on one GPU with a pointer
+    into the other. (8,) is a pair only the flat kernel takes, and (256, 7168) one the contiguous
+    pattern takes. Needs two visible GPUs."""
+    if torch.cuda.device_count() < 2:
+        return
+    there = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+    for shape, stride in (((8,), (1,)), ((256, 7168), (7168, 1))):
+        a = make_input(shape, stride, dtype)
+        b = make_input(shape, stride, dtype).to(f"cuda:{there}")
+        a_bits, b_bits = a.clone(), b.clone()
+        for op in OPS:
+            msg = f"other on cuda:{there}, {op} {dtype} {shape}"
+            assert_raises_like_torch(OPS[op][0], OPS[op][1], (a, b), msg)
+            assert_raises_like_torch(
+                INPLACE_OPS[op],
+                getattr(torch.Tensor, f"{op}_"),
+                (a, b),
+                f"{msg}, in place",
+            )
+        assert_bitwise(
+            a, a_bits, f"other on cuda:{there}, {dtype} {shape}: input changed"
+        )
+        assert_bitwise(
+            b, b_bits, f"other on cuda:{there}, {dtype} {shape}: other changed"
+        )
+
+
+def test_partial_overlap(dtype):
+    """An in-place output that overlaps the other operand without being it: a flat kernel's
+    threads would read what other threads have written. torch refuses such a pair, and so must
+    aiter for a pair that only the flat kernel takes; an output that is the other operand itself
+    stays supported."""
+    esize = torch.finfo(dtype).bits // 8
+    shift = 16 // esize  # one 16-byte vector
+    n = 32784 // esize  # whole 16-byte vectors, but not whole 128-element rows
+    for op in ("add", "sub", "mul"):
+        buf = make_input((n + shift,), (1,), dtype)
+        buf_bits = buf.clone()
+        msg = f"{op}_ {dtype} ({n},) on an other shifted by {shift} elements"
+        assert_raises_like_torch(
+            INPLACE_OPS[op],
+            getattr(torch.Tensor, f"{op}_"),
+            (buf[:-shift], buf[shift:]),
+            msg,
+        )
+        assert_bitwise(buf, buf_bits, f"{msg}: operands changed")
+
+        x = make_input((n,), (1,), dtype)
+        ref = OPS[op][1](x.clone(), x.clone())
+        assert INPLACE_OPS[op](x, x) is x, f"{op}_ must return its input"
+        assert_bitwise(x, ref, f"{op}_ {dtype} ({n},) on itself")
+
+
 # tensor (op) tensor cases and the kernel families b5b4bf9's dispatch picks for them: contiguous
 # (operator_element_kernel or operator_contiguous_kernel_naive; for mul on gfx950 and gfx942 the
 # flat kernel), odd-sized contiguous (operator_contiguous_big_tile_kernel, never flat), broadcast
@@ -449,6 +570,35 @@ def test_subnormal_result(shape, other_shape, layout, op, dtype, inplace):
         "aiter TB/s": nbytes / us / 1e6,
         "aiter err": err,
     }
+
+
+def test_subnormal_scalar_result(op, dtype, inplace):
+    """A normal host scalar that puts every result below the dtype's smallest normal: a build that
+    keeps denormals must give torch's subnormal results through the flat scalar kernel. (A scalar
+    that is itself subnormal in fp32 goes to torch in every build: test_host_scalar.)"""
+    shape = SUBNORMAL_CASES[0][0]
+    k = 10 if dtype == dtypes.fp16 else 30
+    scalar = 2.0 ** (k if op == "div" else -k)
+    a, _ = subnormal_operands(shape, shape, "contiguous", op, dtype)
+    ref = OPS[op][1](a.clone(), scalar)
+    label = f"{op}{'_' if inplace else ''} {dtype} {shape} {scalar!r}"
+    msg = f"{label}: "
+    subnormal = (ref != 0) & (ref.abs() < torch.finfo(dtype).tiny)
+    assert bool(subnormal.all()), f"{msg}not every torch result is subnormal"
+    fn = INPLACE_OPS[op] if inplace else OPS[op][0]
+    out, names = flat_kernels_launched(
+        lambda: fn(a, scalar),
+        lambda: partial(
+            fn, subnormal_operands(shape, shape, "contiguous", op, dtype)[0], scalar
+        ),
+        label,
+        pattern="operator_flat_scalar_kernel",
+    )
+    if get_gfx_runtime() in FLAT_GFX:
+        assert names, f"{msg}the flat scalar kernel did not run"
+    if inplace:
+        assert out is a, f"{msg}must return its input"
+    compare(out, ref, msg)
 
 
 def summarize(name, rows):
@@ -634,17 +784,11 @@ def main():
     ]
     summarize("same_shape", rows)
 
-    # a build that flushes denormals gives torch's bits only where no subnormal is involved: on a
-    # flat arch its scalar cases with a subnormal scalar are left out, and so are all of
-    # test_subnormal_result's
-    keeps = keeps_denormals()
-    flat_arch = get_gfx_runtime() in FLAT_GFX
     rows = [
         test_host_scalar(shape, scalar, op, dtype, inplace)
         for dtype, op, shape, scalar, inplace in itertools.product(
             args.dtype, args.op, HOST_SCALAR_SHAPES, HOST_SCALARS, [False, True]
         )
-        if keeps or not flat_arch or not subnormal_scalar(op, scalar)
     ]
     if dtypes.bf16 in args.dtype and "mul" in args.op:
         rows += [
@@ -654,8 +798,18 @@ def main():
     summarize("host_scalar", rows)
     for dtype in args.dtype:
         test_stale_scalar_module(dtype)
+        test_rank_over_limit(dtype)
+        test_cpu_other(dtype)
+        test_other_gpu(dtype)
+        test_partial_overlap(dtype)
 
-    if keeps:
+    # a build that flushes denormals flushes subnormal inputs and results in every binary kernel,
+    # as the binary modules always did, so these cases run only in a build that keeps them
+    if keeps_denormals():
+        for dtype, op, inplace in itertools.product(
+            args.dtype, [op for op in args.op if op in ("mul", "div")], [False, True]
+        ):
+            test_subnormal_scalar_result(op, dtype, inplace)
         rows = [
             test_subnormal_result(shape, other_shape, layout, op, dtype, inplace)
             for dtype, op, (shape, other_shape, layout), inplace in itertools.product(

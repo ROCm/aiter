@@ -202,6 +202,8 @@ def _binary_scalar(input: Tensor, op: int, scalar: float, output: Tensor) -> boo
 
 
 _FLAT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+# aiter_tensor_t's limit: torch_to_aiter_pybind (aiter/utility/dtypes.py) asserts on more dimensions
+_MAX_DIMS = 8
 _DIV_RECIPROCAL_IN_DOUBLE = is_torch_equal_or_newer("2.10.0")
 
 
@@ -218,10 +220,12 @@ def _flat_scalar_ok(input: Tensor, other: Any) -> bool:
     # torch.compile the wrappers call torch, which keeps the graph whole (they branch on the
     # binding's result); that test follows the ones Dynamo can trace and precedes data_ptr(), which
     # it cannot. Zero elements pass (torch calls them contiguous, and binary_scalar_process returns
-    # true for them); the C++ checks stay authoritative.
+    # true for them); the C++ checks stay authoritative. More than _MAX_DIMS dimensions go to torch
+    # as well: the binding's tensor conversion refuses them.
     if (
         isinstance(other, bool)
         or input.dtype not in _FLAT_DTYPES
+        or input.ndim > _MAX_DIMS
         or not input.is_contiguous()
         or torch.compiler.is_compiling()
     ):
@@ -298,9 +302,16 @@ def _scalar_op_(
     return input
 
 
+# In the wrappers below a CPU tensor other goes to torch before an output is allocated or a module is
+# built for its dtype: torch takes a 0-dim CPU tensor of any dtype with a GPU tensor, and raises for
+# any other CPU tensor. The bindings refuse a CPU other too, but only once its dtype's module exists.
+
+
 def add(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_ADD, torch.add, input, other)
+    if not other.is_cuda:
+        return torch.add(input, other)
     output = _make_output(input, other)
     if not _add_kernel(input, other, output):
         output = torch.add(input, other)
@@ -310,6 +321,8 @@ def add(input: Tensor, other: Tensor | float) -> Tensor:
 def sub(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_SUB, torch.sub, input, other)
+    if not other.is_cuda:
+        return torch.sub(input, other)
     output = _make_output(input, other)
     if not _sub_kernel(input, other, output):
         output = torch.sub(input, other)
@@ -321,6 +334,8 @@ def mul(input: Tensor, other: Tensor | float) -> Tensor:
     other == 1 (the scalar kernel then writes an exact copy of input)."""
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_MUL, torch.mul, input, other)
+    if not other.is_cuda:
+        return torch.mul(input, other)
     output = _make_output(input, other)
     if not _mul_kernel(input, other, output):
         output = torch.mul(input, other)
@@ -332,6 +347,8 @@ def div(input: Tensor, other: Tensor | float) -> Tensor:
     torch divides by a CPU scalar, so the bits match torch's."""
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_MUL, torch.div, input, other, reciprocal=True)
+    if not other.is_cuda:
+        return torch.div(input, other)
     output = _make_output(input, other)
     if not _div_kernel(input, other, output):
         output = torch.div(input, other)
@@ -341,7 +358,7 @@ def div(input: Tensor, other: Tensor | float) -> Tensor:
 def add_(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op_(_BINARY_SCALAR_ADD, Tensor.add_, input, other)
-    if not _add_kernel_(input, other):
+    if not other.is_cuda or not _add_kernel_(input, other):
         input.add_(other)
     return input
 
@@ -349,7 +366,7 @@ def add_(input: Tensor, other: Tensor | float) -> Tensor:
 def sub_(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op_(_BINARY_SCALAR_SUB, Tensor.sub_, input, other)
-    if not _sub_kernel_(input, other):
+    if not other.is_cuda or not _sub_kernel_(input, other):
         input.sub_(other)
     return input
 
@@ -361,7 +378,7 @@ def mul_(input: Tensor, other: Tensor | float) -> Tensor:
         if other == 1 and not isinstance(other, bool) and input.dtype.is_floating_point:
             return input
         return _scalar_op_(_BINARY_SCALAR_MUL, Tensor.mul_, input, other)
-    if not _mul_kernel_(input, other):
+    if not other.is_cuda or not _mul_kernel_(input, other):
         input.mul_(other)
     return input
 
@@ -371,7 +388,7 @@ def div_(input: Tensor, other: Tensor | float) -> Tensor:
         return _scalar_op_(
             _BINARY_SCALAR_MUL, Tensor.div_, input, other, reciprocal=True
         )
-    if not _div_kernel_(input, other):
+    if not other.is_cuda or not _div_kernel_(input, other):
         input.div_(other)
     return input
 

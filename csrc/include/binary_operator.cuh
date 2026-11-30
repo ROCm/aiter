@@ -1223,6 +1223,24 @@ template <class T>
 inline constexpr bool flat_supported_v =
     std::is_same_v<T, hip_bfloat16> || std::is_same_v<T, _Float16> || std::is_same_v<T, float>;
 
+// Whether an output of nbytes at c overlaps an operand of nbytes at p without being that operand.
+// A thread of a flat kernel reads and writes only its own vector, so an output that is one of the
+// operands is safe (in place), and one shifted against an operand is not: threads would read what
+// other threads have written. torch refuses such an output.
+inline bool binary_flat_partial_overlap(const void* c, const void* p, int64_t nbytes)
+{
+    const uintptr_t x = (uintptr_t)c, y = (uintptr_t)p;
+    return x != y && (x < y ? y - x : x - y) < (uintptr_t)nbytes;
+}
+
+// Whether x is a subnormal fp32, read from its bits: a floating-point compare would answer
+// differently on a host that treats denormals as zero.
+inline bool binary_is_subnormal(float x)
+{
+    const uint32_t bits = __builtin_bit_cast(uint32_t, x);
+    return (bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0;
+}
+
 // The flat kernels' cache-policy bits are measured on gfx950 and gfx942; other archs keep the
 // general kernels. _FLAT_GFX in aiter/ops/aiter_operator.py must list the same archs.
 inline bool binary_flat_arch_supported()
@@ -1255,8 +1273,8 @@ inline bool binary_flat_scalar_streams(int64_t nbytes, bool in_place)
 }
 
 // Launches operator_flat_kernel when it applies (same dtype everywhere, add / sub / mul, 16-byte
-// aligned, a whole number of 16-byte vectors, < 2 GiB, supported arch); returns false otherwise.
-// Outputs from 1 MiB on stream.
+// aligned, a whole number of 16-byte vectors, < 2 GiB, c equal to a or b or apart from them,
+// supported arch); returns false otherwise. Outputs from 1 MiB on stream.
 template <typename Operation, class _T0, class _T1>
 bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStream_t stream)
 {
@@ -1267,7 +1285,9 @@ bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStr
     {
         const int64_t nbytes = n * (int64_t)sizeof(_T0);
         if(nbytes == 0 || nbytes % 16 != 0 || nbytes >= (int64_t(1) << 31) ||
-           ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) % 16 != 0 || !binary_flat_arch_supported())
+           ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) % 16 != 0 ||
+           binary_flat_partial_overlap(c, a, nbytes) || binary_flat_partial_overlap(c, b, nbytes) ||
+           !binary_flat_arch_supported())
             return false;
         const int grid = (int)((nbytes / 16 + 255) / 256);
         if(nbytes < (int64_t(1) << 20))
@@ -2396,9 +2416,11 @@ void binary_operation_process(aiter_tensor_t& input,
 }
 
 // output = input (op) scalar for a host scalar, output contiguous with input's dtype and shape (it
-// may be input itself). Runs operator_flat_scalar_kernel on a whole number of 16-byte vectors below
-// 2 GiB on a supported arch, streaming where binary_flat_scalar_streams() says so; returns false
-// when it does not apply.
+// may be input itself, and may not overlap it otherwise). Runs operator_flat_scalar_kernel on a
+// whole number of 16-byte vectors below 2 GiB on a supported arch, streaming where
+// binary_flat_scalar_streams() says so; returns false when it does not apply. A subnormal scalar
+// does not apply: a build that flushes fp32 denormals would read it as zero, where torch applies
+// it as it is.
 template <typename Operation, class _T0>
 bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& output)
 {
@@ -2419,7 +2441,8 @@ bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& 
         void* c              = output.data_ptr();
         const int64_t nbytes = n * (int64_t)sizeof(_T0);
         if(((uintptr_t)a | (uintptr_t)c) % 16 != 0 || nbytes % 16 != 0 ||
-           nbytes >= (int64_t(1) << 31) || !aiter::binary_flat_arch_supported())
+           nbytes >= (int64_t(1) << 31) || aiter::binary_is_subnormal(scalar) ||
+           aiter::binary_flat_partial_overlap(c, a, nbytes) || !aiter::binary_flat_arch_supported())
             return false;
         const int grid           = (int)((nbytes / 16 + 511) / 512);
         const hipStream_t stream = aiter::getCurrentHIPStream();

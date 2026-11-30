@@ -295,8 +295,9 @@ bool binary_op_dispatch(const std::string& op_type,
                        aiter_tensor_t &input,
                        aiter_tensor_t &other,
                        aiter_tensor_t &output) {{
-    // a CPU tensor never reaches a GPU kernel: the caller falls back to torch
-    if (other.is_cpu())
+    // the operands and the output must be on one GPU: a tensor on the CPU or on another GPU never reaches a GPU
+    // kernel, and the caller falls back to torch
+    if (!input.is_gpu() || other.device_id != input.device_id || output.device_id != input.device_id)
         return false;
     // Dispatch based on operator and input types
 {F_dispatch}
