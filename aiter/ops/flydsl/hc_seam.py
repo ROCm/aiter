@@ -256,7 +256,7 @@ def hc_seam_prepared(
     """:func:`hc_seam` with weights packed by :func:`hc_seam_prepare_weights`.
 
     Same returns as hc_seam, with no per-call weight fill or copy. M <= 3 uses
-    two skinny kernels plus launch-local counter zeroing. Admitted row ranges
+    two skinny kernels with CTA-local branch reduction (no arrival counters). Admitted row ranges
     use three deferred launches; other rows use four pre-normalized launches.
     The next gate is produced iff ``prepared.has_next_gate``.
     Optional geometry overrides use None for tuned/heuristic selection:

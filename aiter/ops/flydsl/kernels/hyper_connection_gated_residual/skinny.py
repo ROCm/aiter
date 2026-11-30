@@ -416,7 +416,6 @@ def _build_down_finished(
         tid = fx.thread_idx.x
         wid = tid // WAVE
         lane = tid % WAVE
-        is_lane0 = lane == fx.Int32(0)
         if fx.const_expr(cta_local):
             # The wave mode is the branch; every wave covers the same column pair.
             wave_lane = fx.idx2crd(tid, fx.make_layout((hc_count, WAVE), (WAVE, 1)))
