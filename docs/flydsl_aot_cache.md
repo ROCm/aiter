@@ -162,22 +162,32 @@ times:
   rewritten as one otherwise, because Python picks a timestamp `.pyc` by
   the source's mtime and size, which a quick edit keeping the size leaves
   stale. Sources imported before the package (`chip_info`, a test file
-  creating a cache) are hashed when it is installed, a moment later.
+  creating a cache) are hashed when it is installed, a moment later, and
+  ran from the `.pyc` Python picked. It also records the environment, and
+  each source imported again with other contents (a reload, or one file
+  under two module names: other modules may still hold the first one's
+  functions).
 - A launch builds only if every declared source this process imported has
   the hash the entry's digest is made from, and every FlyDSL module it
   imported the hash the fingerprint was made from; no FlyDSL library it
-  maps was replaced since (`/proc/self/maps`); every declared variable has
-  the value it had when the cache was created (kernels read many at
-  import); and aiter's install was not moved (a switched symlink). The
+  maps was replaced since (`/proc/self/maps`); none of them was imported
+  again with other contents; every declared variable has the value it had
+  when the snapshot was installed and when the cache was created (kernels
+  read many at import); and aiter's install was not moved (a switched
+  symlink). The
   check runs again after the trace, which imports more. A forked worker
   inherits the record with its parent's modules.
 
 A launch that may not build, a launch while a preload has `COMPILE_ONLY` on,
 and every launch under `AITER_FLYDSL_AOT_RUNTIME_BUILD=0` trace on the JIT
 path, as before this cache (logged as described below), and FlyDSL's own
-cache still saves the LLVM compile. A failed build logs an error and the
+cache still saves the LLVM compile. So does a launch whose check fails only
+after its trace, or that finds a declared source edited on disk since the
+process hashed it; that process then builds no other entry of the cache. A
+failed build, an undeclared source among them, logs an error and the
 process builds no other entry of that cache (it raises under `verify`,
-unless the cache directory cannot be written). A launch waits at most
+unless the cache directory cannot be written: `EACCES`, `EPERM`, `EROFS`,
+`ENOSPC`, `EDQUOT`); a prebuild raises it. A launch waits at most
 10 minutes for another process building the same entry, then traces. Every
 shape a process meets adds an entry and a lock file: nothing deletes them,
 so clear the directory if it grows too big.
@@ -303,8 +313,10 @@ one, both when an entry is built, so a hit pays nothing:
   (`aot_cache.py`, `aot_launch.py`) are exempt.
 - **Bitcode.** The files the compiled kernel links must be declared.
 
-Either one raises `_UndeclaredSourceError`, in every mode; the launch does
-not fall back to the JIT path. `tests/test_flydsl_aot_launch.py` runs the
+Either one raises `_UndeclaredSourceError` in a prebuild and under
+`verify`, so it does not fall back to the JIT path; a launch that builds the
+entry logs it as an error, traces on the JIT path, and builds no other entry
+of that cache. `tests/test_flydsl_aot_launch.py` runs the
 first check over every cache in the tree, so CI reports a forgotten file
 without building anything. The checks do not follow imports of a wrapper
 outside `kernels/` (a wrapper imports other families' wrappers), a dynamic

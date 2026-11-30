@@ -539,6 +539,8 @@ def test_launch_without_an_entry_builds_it_unless_a_source_changed(
 
 def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     import importlib
+    import importlib.machinery
+    import importlib.util
 
     from aiter.ops.flydsl import source_snapshot
 
@@ -560,9 +562,21 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     importlib.reload(module)
     assert module.X == 2 and source_snapshot.HASHES[path] != first
     assert isinstance(module.__loader__, source_snapshot._HashedLoader)
-    # A fresh import uses the checked-hash .pyc it wrote, and so does Python.
+    # Modules that took names from the first import still run X = 1.
+    assert path in source_snapshot.CHANGED
+    monkeypatch.setattr(source_snapshot, "CHANGED", set())
+    # The .pyc it wrote holds the hash of the source, which Python's own
+    # loader checks too; a fresh import uses it.
+    pyc = importlib.util.cache_from_source(str(mod))
+    with open(pyc, "rb") as f:
+        head = f.read(16)
+    assert int.from_bytes(head[4:8], "little") == source_snapshot._CHECKED_HASH
+    assert head[8:] == importlib.util.source_hash(mod.read_bytes())
+    plain = importlib.machinery.SourceFileLoader("snap_mod_for_test", str(mod))
+    assert plain.get_code("snap_mod_for_test") is not None
     del sys.modules["snap_mod_for_test"]
     assert importlib.import_module("snap_mod_for_test").X == 2
+    assert path not in source_snapshot.CHANGED
     # Installing twice adds one recorder.
     source_snapshot.install()
     recorders = [f for f in sys.meta_path if isinstance(f, source_snapshot._Recorder)]
@@ -582,7 +596,21 @@ def test_launch_build_refuses_flydsl_and_variables_changed_since_import(
     # A declared variable set after the kernels were imported.
     monkeypatch.setenv("TEST_AOT_RUNTIME_VAR", "1")
     assert "TEST_AOT_RUNTIME_VAR changed" in cache._runtime_build_refused()
+    # Or set before the cache was created, but after FlyDSL and the common
+    # sources were imported, which may have read it.
+    cache = _runtime_cache(
+        monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
+    )
+    assert "TEST_AOT_RUNTIME_VAR changed" in cache._runtime_build_refused()
     monkeypatch.delenv("TEST_AOT_RUNTIME_VAR")
+    cache = _runtime_cache(
+        monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
+    )
+    assert cache._runtime_build_refused() is None
+    # A declared source imported again with other contents.
+    monkeypatch.setattr(source_snapshot, "CHANGED", {os.path.realpath(__file__)})
+    assert "imported again" in cache._runtime_build_refused()
+    monkeypatch.setattr(source_snapshot, "CHANGED", set())
     # A FlyDSL module imported with other contents than the fingerprint hashed.
     fly = next(iter(aot_cache._toolchain()[1]))
     monkeypatch.setitem(source_snapshot.HASHES, fly, "0" * 64)
@@ -601,7 +629,9 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
     from aiter.ops.flydsl import aot_cache, source_snapshot
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_trace_import")
-    errors = _logged(monkeypatch, aot_cache)
+    logged = _logged(monkeypatch, aot_cache)
+    errors = []
+    monkeypatch.setattr(aot_cache.logger, "error", errors.append)
 
     def make_exe():
         # The trace imports a declared module edited since the digest.
@@ -614,8 +644,20 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
         source_snapshot.HASHES[os.path.realpath(__file__)],
     )
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
-    assert len(errors) == 1 and "not caching the build" in errors[0], errors
+    # A miss, not a failure: one warning, and no more builds in this process.
+    assert not errors, errors
+    assert len(logged) == 1 and "not caching the build" in logged[0], logged
     assert not list(tmp_path.glob("*.o"))
+    with pytest.raises(aot_cache._Miss, match="not caching the build"):
+        cache._resolve(("k2",), _make_exe, ())
+    # A preload's moment is logged at INFO, leaving the warning to a miss
+    # that says why the cache misses.
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_trace_import")
+    monkeypatch.setattr(aot_cache, "_preloading", True)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    with pytest.raises(aot_cache._Miss) as miss:
+        cache._resolve(("k",), _make_exe, ())
+    assert miss.value.passing
 
 
 def test_failed_launch_build_logs_once_and_builds_no_more(monkeypatch, tmp_path):
@@ -655,16 +697,32 @@ def test_failed_launch_build_logs_once_and_builds_no_more(monkeypatch, tmp_path)
     export = aot_cache._export
     monkeypatch.setattr(aot_cache, "_export", read_only)
     assert isinstance(cache._kernel(("a",), _make_exe, ()), aot_cache._JitKernel)
-    monkeypatch.setattr(aot_cache, "_export", export)
-    # A bug raises in any mode.
+    # Another OSError (a missing linker) is no unwritable directory.
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
-    monkeypatch.setattr(
-        cache,
-        "_check_declared",
-        lambda libs=(): (_ for _ in ()).throw(aot_cache._UndeclaredSourceError("x")),
-    )
+    monkeypatch.setattr(aot_cache, "_MODE", "verify")
+
+    def no_linker(*a, **k):
+        raise FileNotFoundError(2, "No such file", "ld.lld")
+
+    monkeypatch.setattr(aot_cache, "_export", no_linker)
+    with pytest.raises(FileNotFoundError):
+        cache._kernel(("a",), _make_exe, ())
+    monkeypatch.setattr(aot_cache, "_export", export)
+
+    # An undeclared source raises under verify; a launch logs it and traces.
+    def undeclared(libs=()):
+        raise aot_cache._UndeclaredSourceError("x")
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    monkeypatch.setattr(aot_cache, "_MODE", "verify")
+    monkeypatch.setattr(cache, "_check_declared", undeclared)
     with pytest.raises(aot_cache._UndeclaredSourceError):
         cache._kernel(("e",), _make_exe, ())
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    monkeypatch.setattr(cache, "_check_declared", undeclared)
+    errors.clear()
+    assert isinstance(cache._kernel(("e",), _make_exe, ()), aot_cache._JitKernel)
+    assert len(errors) == 1 and "_UndeclaredSourceError" in errors[0], errors
 
 
 def test_launch_build_waits_a_bounded_time_for_another_builder(monkeypatch, tmp_path):

@@ -30,6 +30,12 @@ from importlib.machinery import PathFinder, SourceFileLoader
 
 # Real path of a source -> sha256 of its contents when this process imported it.
 HASHES: dict = {}
+# Sources imported again with other contents (a reload, or one file under two
+# module names): modules that took names from the first import run it still.
+CHANGED: set = set()
+# The environment as install() found it, before FlyDSL and the kernels were
+# imported: those that read a variable at import keep the value it had then.
+ENV: dict = {}
 
 
 def _roots() -> tuple:
@@ -91,7 +97,10 @@ def _record(path: str) -> bytes | None:
     except OSError:
         HASHES.pop(path, None)
         return None
-    HASHES[path] = hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+    if HASHES.setdefault(path, digest) != digest:
+        CHANGED.add(path)
+        HASHES[path] = digest
     return data
 
 
@@ -155,8 +164,8 @@ class _Recorder:
     ``PathFinder`` would load. A module in a directory of declared aiter
     sources is then loaded from those bytes (``_HashedLoader``); any other
     import goes on as before (pytest's assertion rewriting, for one, loads
-    test modules itself). A reload finds the module again, so it records
-    the new contents."""
+    test modules itself). A reload finds the module again: it records the
+    new contents, and the source in ``CHANGED``."""
 
     @staticmethod
     def find_spec(name, path=None, target=None):
@@ -175,11 +184,13 @@ class _Recorder:
 
 
 def install() -> None:
-    """Record every source imported from now on, and the tracked ones
-    already imported (their contents now, which ``import aiter`` read a
-    moment ago)."""
+    """Record every source imported from now on, the tracked ones already
+    imported (their contents now, which ``import aiter`` read a moment ago:
+    such a module ran from the ``.pyc`` Python picked), and the
+    environment."""
     if any(isinstance(f, _Recorder) for f in sys.meta_path):
         return
+    ENV.update(os.environ)
     for module in list(sys.modules.values()):
         f = getattr(module, "__file__", None)
         if isinstance(f, str):
