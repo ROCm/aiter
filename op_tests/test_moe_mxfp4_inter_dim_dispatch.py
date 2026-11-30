@@ -629,9 +629,12 @@ def _fallback_rows_with_kn1_prefix(fallback, *prefixes):
 
 
 # _flydsl_stage1_wrapper parses tile parameters from the kernel name and compiles
-# with the caller's activation, so tuned FlyDSL rows legitimately serve
-# cross-activation fallback matches — the only row property a caller can violate
-# is the sorting layout (block_size_M vs the row's block_m).
+# with the caller's activation, so tuned FlyDSL rows can serve cross-activation
+# fallback matches — but only for activations whose operand preparation matches
+# the row's A dtype. For abf16 rows that is Swiglu and SiTUv2 (the two bf16
+# passthrough preps); other activations are discarded by get_2stage_cfgs. A
+# supported caller can still violate the sorting layout (block_size_M vs the
+# row's block_m).
 @_SKIP
 @pytest.mark.parametrize(
     ("block_size_M", "want_discards"),
@@ -698,25 +701,37 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
 # The a16w4 stage 1 launches with w_layout="standard" and no bias argument for
 # every activation, so a cross-activation fallback match must be rejected when
 # the caller's weights are interleaved -- and kept when the layout matches.
+# A SiLU caller is rejected outright: the a16w4 operand preparation keeps A in
+# bf16 only for SiTUv2 and re-routed Swiglu, so a SiLU match would hand packed
+# fp4x2 A + e8m0 scales to the bf16 stage-1 wrapper.
 @_SKIP
 @pytest.mark.parametrize(
-    ("call", "want_discards"),
-    [({}, 0), ({"gate_up_interleave": True, "gate_mode": GateMode.INTERLEAVE}, 1)],
-    ids=["plain-kept", "interleave-discarded"],
+    ("activation", "call", "want_discards", "want_msg"),
+    [
+        (ActivationType.Situv2, {}, 0, None),
+        (
+            ActivationType.Situv2,
+            {"gate_up_interleave": True, "gate_mode": GateMode.INTERLEAVE},
+            1,
+            "bias or interleaved",
+        ),
+        (ActivationType.Silu, {}, 1, "supports only Swiglu and SiTUv2"),
+    ],
+    ids=["situv2-plain-kept", "situv2-interleave-discarded", "silu-plain-discarded"],
 )
 def test_fallback_cross_activation_match_validates_layout(
-    monkeypatch, call, want_discards
+    monkeypatch, activation, call, want_discards, want_msg
 ):
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fused_moe_module, "get_cu_num", lambda: 256)
     _load_fallback_tables(monkeypatch, "minimax_m3_a16w4_tuned_fmoe.csv")
 
-    # A SiLU call at the tuned Swiglu token-1 key (H=6144, I=1536, E=129,
-    # topk=5) matches only through the fallback map.
-    meta, discarded = _fallback_lookup(monkeypatch, 1, ActivationType.Silu, **call)
+    # A call at the tuned Swiglu token-1 key (H=6144, I=1536, E=129, topk=5)
+    # with a different activation matches only through the fallback map.
+    meta, discarded = _fallback_lookup(monkeypatch, 1, activation, **call)
     assert len(discarded) == want_discards, f"discards: {discarded}"
     if want_discards:
-        assert "bias or interleaved" in discarded[0]
+        assert want_msg in discarded[0]
     else:
         assert (_stage_backend(meta.stage1), _stage_backend(meta.stage2)) == (
             "flydsl",

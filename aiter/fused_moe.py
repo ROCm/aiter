@@ -4944,6 +4944,23 @@ def get_2stage_cfgs(
                 "per-expert bias or interleaved gate/up weights; using default "
                 "heuristics"
             )
+        elif kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
+            ActivationType.Swiglu,
+            ActivationType.Situv2,
+        ):
+            # The a16w4 operand preparation keeps A in bf16 only for SiTUv2 and
+            # the Swiglu shapes re-routed off CK-Tile (_is_a16w4_* above the
+            # metadata lookup). Any other activation matching this row through
+            # the activation-disabled fallback takes the generic per_1x32 prep,
+            # which quantizes A to packed fp4x2 + e8m0 scales and hands them to
+            # the bf16 stage-1 wrapper -- a launch-boundary dtype/shape
+            # mismatch. Keep the route the call had without a row.
+            cfg = None
+            logger.warning(
+                f"[fused_moe] discarding a16w4 FlyDSL tuned config for "
+                f"activation {activation}: the bf16 operand preparation "
+                "supports only Swiglu and SiTUv2; using default heuristics"
+            )
         elif (
             kn1.startswith("flydsl_moe1_abf16_wfp4_")
             and block_size_M is not None
