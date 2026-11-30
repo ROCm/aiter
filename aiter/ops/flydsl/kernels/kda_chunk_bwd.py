@@ -1900,9 +1900,14 @@ def compile_wy_dqkg_mfma(
             dkgb = to_regs32(s_aT, LDT, dvT_half, LDT, BT)
 
             kdk = []
+            o_dk = []
             for e in range_constexpr(CPT):
                 db_r = db_r + dkgb[e] * kg_r[e]
                 kdk.append(k_r[e] * b_dk[e])
+                o_dk.append(b_dk[e] + dkgb[e] * gexp[e] * beta_r)
+            # dk is final: store it before the column reduction for dg.
+            if rv:
+                _stv(_view3(dk, hk, BT, H * K, K, fx.Float32), r, c0, o_dk, fx.Float32)
             for e in range_constexpr(CPT):
                 x = kdk[e]
                 # Lanes of one column group (same seg) differ in lane bits 3..5.
@@ -1913,7 +1918,7 @@ def compile_wy_dqkg_mfma(
             gpu.barrier()
 
             is_last = r == last
-            o_dk, o_dg = [], []
+            o_dg = []
             cols = [_lds_row(s_col, w_ * K + c0, CPT, fx.Float32) for w_ in range(NWAVE)]
             dgk_raw = _lds_row(s_dgk, c0, CPT, fx.Float32)
             for e in range_constexpr(CPT):
@@ -1927,11 +1932,9 @@ def compile_wy_dqkg_mfma(
                     + _sel(is_last, dgk, _zero())
                     + kg_r[e] * dkgb[e] * beta_r
                 )
-                o_dk.append(b_dk[e] + dkgb[e] * gexp[e] * beta_r)
                 o_dg.append(dgv)
             if rv:
                 f32 = fx.Float32
-                _stv(_view3(dk, hk, BT, H * K, K, f32), r, c0, o_dk, f32)
                 _stv(_view3(dg, hk, BT, H * K, K, f32), r, c0, o_dg, f32)
             db_r = _row_sum(db_r, RL)
             if rv & (seg == 0):
