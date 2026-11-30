@@ -32,6 +32,7 @@ __all__ = [
     "flydsl_hgemm_kernel_name",
     "flydsl_preshuffle_gemm_a8",
     "get_flydsl_hgemm_kernel_params",
+    "hgemm_policy_supported",
 ]
 
 
@@ -58,6 +59,11 @@ TDM_POLICIES = {
     "tdma": (False, True),
     "tdmia": (True, True),
 }
+
+
+def hgemm_policy_supported(policy: str, gfx: str) -> bool:
+    """Apply the TDM architecture restriction to an already parsed HGEMM policy."""
+    return policy not in TDM_POLICIES or gfx == "gfx1250"
 
 
 def _normalize_dtype_name(dtype: str | torch.dtype) -> str:
@@ -284,9 +290,9 @@ def flydsl_hgemm(
         raise ValueError("BF16 preshuffle requires gfx950 sk or unsplit ft policy")
     _validate_k_stagger(k_stagger, gfx, policy)
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
+    if not hgemm_policy_supported(policy, gfx):
+        raise RuntimeError("TDM HGEMM policies require gfx1250")
     if policy in TDM_POLICIES:
-        if gfx != "gfx1250":
-            raise RuntimeError("TDM HGEMM policies require gfx1250")
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
                 "TDM HGEMM requires k_waves=1 and matching input/output dtype"

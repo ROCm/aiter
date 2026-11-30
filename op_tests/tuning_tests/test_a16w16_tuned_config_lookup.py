@@ -66,10 +66,12 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
 
 class TestBorrowedFlydslTdmRow(unittest.TestCase):
     def _lookup(self, policy, gfx, m=128, row_arch="gfx1250", libtype="flydsl"):
+        from aiter.ops.flydsl.gemm_kernels import hgemm_policy_supported
+
         row = {"libtype": libtype, "solidx": -1, "splitK": 1, "kernelName": "fixture"}
         key = (row_arch, 256, 128, 163840, 7168, False, BF16, BF16, False, False)
         catalog = mock.Mock()
-        catalog.TDM_POLICIES = ("tdm", "tdmi", "tdma", "tdmia")
+        catalog.hgemm_policy_supported = hgemm_policy_supported
         catalog.get_flydsl_hgemm_kernel_params.return_value = {"policy": policy}
         with (
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", lambda: {key: row}),
@@ -96,6 +98,15 @@ class TestBorrowedFlydslTdmRow(unittest.TestCase):
                     actual, _ = self._lookup(policy, "gfx1250-strict", m)
                     self.assertIsNone(actual)
 
+    def test_exact_strict_tdm_row_keeps_fallback(self):
+        for policy in ("tdm", "tdmi", "tdma", "tdmia"):
+            for m in (65, 112, 113, 127, 128):
+                with self.subTest(policy=policy, m=m):
+                    actual, _ = self._lookup(
+                        policy, "gfx1250-strict", m, row_arch="gfx1250-strict"
+                    )
+                    self.assertIsNone(actual)
+
     def test_exact_gfx1250_keeps_tdm_selection(self):
         for policy in ("tdm", "tdmi", "tdma", "tdmia"):
             for m in (65, 112, 113, 127, 128):
@@ -107,6 +118,8 @@ class TestBorrowedFlydslTdmRow(unittest.TestCase):
         for policy, libtype, row_arch in (
             ("ft", "flydsl", "gfx1250"),
             ("ht", "flydsl", "gfx1250"),
+            ("ft", "flydsl", "gfx1250-strict"),
+            ("ht", "flydsl", "gfx1250-strict"),
             (None, "triton", "gfx1250"),
             (None, "triton", "gfx1250-strict"),
         ):

@@ -192,12 +192,11 @@ def get_GEMM_A16W16_tuned_config(
                     config = None
             if config is None:
                 continue
-            # TDM launches only on exact gfx1250; borrowed rows must not
-            # replace a strict device's existing fallback.
-            if (
-                borrowed_rows
-                and config["libtype"] == "flydsl"
-                and flydsl_config["policy"] in _get_flydsl_gemm_kernels().TDM_POLICIES
+            # Check the runtime architecture for both exact and borrowed rows.
+            if config["libtype"] == "flydsl" and not (
+                _get_flydsl_gemm_kernels().hgemm_policy_supported(
+                    flydsl_config["policy"], runtime_gfx
+                )
             ):
                 config = None
                 continue
