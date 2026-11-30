@@ -857,35 +857,70 @@ a run of this revision.
 
 ### 5.8 gfx1250: grouped MoE
 
-`aiter.aot.flydsl.moe` replays the gfx1250 rows of the grouped tables. Of the
-FlyDSL kernels those rows reach, the three with the most specializations
-launch through this cache:
+`aiter.aot.flydsl.moe` replays the gfx1250 rows of the grouped tables. The
+FlyDSL kernels those rows reach launch through these caches:
 
 | Cache | Kernel | How |
 |---|---|---|
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
+| `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
+| `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
+| `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
+| `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
+
+The other helper builders stay on the JIT path: no replay reaches them. They
+run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
+`contiguous_psum_remap_ep`), under debug switches (the unrouted
+`fused_quant_preshuffle`), for a model width that is not a multiple of 512
+(the single compact scatter), on MegaMoE's compact wire (the paired compact
+scatter), or not at all outside tests.
+
+The helper launchers take only pointers, `Int32` and the stream (no
+constexpr), so the builder's arguments are the whole key, with the one
+environment variable some of them read (`AITER_FLYDSL_INST_PREFETCH`, declared
+in `sources.py`).
 
 The caches are created in the kernel files, not in the wrappers
 (`grouped_moe_gfx1250.py`, `moe_kernels.py`): the file that creates a cache is
 one of its sources, and those wrappers read a dozen host-side variables (debug
 switches, table paths) that would then have to be inputs of the entries. The
-wrappers' cached getters of the two builders return `builder.lazy(...)`, so a
+wrappers' cached getters of the builders return `builder.lazy(...)`, so a
 hit never builds the kernel; `grouped_gemm_mxfp4` gives the grouped GEMM's
 constexprs one type (`int`).
 
-An EP launch of the grouped GEMM bakes its arena handle, a value of the
-process, so no prebuild can write its entry: it traces as before, with the
-error of a missing entry once per config in each process.
+An EP-scatter launch of the grouped GEMM bakes its arena handle, a value of
+the process, as a constexpr, so no prebuild can write its entry: it launches
+through `launch_gemm_a8w4_tdm_ep()`, an unbound copy of the launcher that stays
+on the JIT path. The activation builders of `moe_kernels.py`
+(`silu_and_mul_fq`, `swiglu_and_mul`) also stay on the JIT path: only split-K
+stage 1 reaches them, and no tuned row selects it.
 
 Validated compile-only on gfx942, without gfx1250 hardware:
 `GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.moe` on 44 rows of the grouped
 tables (232 jobs) writes 87, 21 and 21 `.o`. A second run writes nothing,
-`verify` passes and mode `0` replays the same jobs.
+`verify` passes and mode `0` replays the same jobs. That run predates the
+helper caches above. The full gfx1250 grouped table (459 rows, 3002 jobs)
+was replayed compile-only for this revision: 0 failed, `--check` and `verify`
+pass, and it builds the grouped GEMM and every helper cache above.
 
-The other kernels of these rows (the route maps, the contiguous prefix sums,
-the token multi-destination quant, the scatter copies) still trace.
+### 5.9 The QKV front, the gfx950 ring HGEMMs, the 4-wave mxfp8 GEMM, gfx1250 conv3d
+
+The remaining launchers of the replays:
+
+| Cache | Launcher | How |
+|---|---|---|
+| `qkv_chain_cooperative`, `qkv_reduce_insert`, `mxfp8_gemm_decode_splitk` | the three kernels of `kernels/qkv_chain.py` (`aiter.aot.flydsl.qkv_front`) | `aot_factory` on the factories; `specialization_key` is the device |
+| `gemm_a16w16_ring_gfx950`, `gemm_a16w16_cat_x_ring_gfx950` | `compile_ring`, `compile_cat_ring` | `aot_factory`; the device (a `torch.device`, not an index) keys the launcher in memory only |
+| `gemm_a8w8_mxfp8_4wave` | `compile_mxfp8_4wave_gemm` | `aot_factory` |
+| `conv3d_implicit_gfx1250` | `compile_conv3d_implicit_gfx1250` | `lazy_launcher` under the fields of `Conv3dImplicitParam1250`: the host adapter it returns launches a handle, so a hit does not define the kernel; the compile hints are those of every launch |
+
+Validated compile-only on gfx942 (no GPU visible), each build followed by
+`--check` and by `--check` under `AITER_FLYDSL_AOT_CACHE=verify`, all
+passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
+that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
+4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
 
 ## 6. Adopting it for another op
 
@@ -901,7 +936,13 @@ _run_compiled(my_launcher.lazy(N, K, tile_m, ...), *args, stream)
 ```
 
 A launcher built inside a wrapper (no factory returning it) binds where it is
-built: `bind_aot(launch, FlyDSLAotCache("my_kernel"), (TOPK, N))`.
+built: `bind_aot(launch, FlyDSLAotCache("my_kernel"), (TOPK, N))`. A
+wrapper that is not cached by its arguments, or that a hit should not run,
+returns `lazy_launcher(cache, key, build)` instead: `build()` makes the
+launcher, and runs only to trace it or on the JIT path. The JIT launcher holds
+one device's compiled function, so a handle is for one CUDA device (`device=`,
+default the current one): handles of two devices share the entry on disk but
+never a JIT launcher.
 
 A factory argument the cache cannot key (e.g. a numpy scalar) leaves that
 launcher on the JIT path, and so does such a `specialization_key` (an Enum),
@@ -998,11 +1039,11 @@ path's). Issue 4 is in the JIT path and remains.
 - Only the launchers in §5 are converted: those of the AOT replays on gfx942
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
-  intranode MegaMoE), and the GEMMs and three grouped-MoE kernels of gfx1250
-  (§5.8). Other FlyDSL kernels, e.g. the rest of the gfx1250 MoE, the
-  gfx1250, TP and internode MegaMoE, the other attention
-  kernels and the a8w4 `comm_fused_moe`, still trace and compile on their
-  first call in each process. The gfx1250 attention kernels need a replay
+  intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
+  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
+  the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
+  compile on their first call in each process. The gfx1250 attention kernels need a replay
   that prebuilds them first. (`moe_reduction` is not
   specific to an arch, so a gfx1250 MoE that calls it launches it through the
   cache, and so does `plan_pa_decode` on gfx1250; neither is validated.)
