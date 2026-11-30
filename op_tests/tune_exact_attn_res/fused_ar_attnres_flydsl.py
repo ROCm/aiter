@@ -73,7 +73,7 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              ((bid // WORLD) % 4) * stag microseconds (s_memrealtime, 100 MHz) after the grid barrier before its
              first row, so the four groups of every owner issue their remote S rows out of step instead of all at
              once (link efficiency falls with outstanding bytes: 52.6 GB/s at ~0.25 MB, 43.7 at ~4 MB in flight,
-             runs/1130_013716_exact_xgmi_bw0). Same bits.
+             runs/1130_013716_exact_xgmi_bw0). Same bits. stag_g: number of start groups (default 4; 2, 8, 16).
   ps_last    online loop over the bank rows first and ps last (online path): the row starts with its local bank
              loads, the remote S (and the prefix) is issued right after the last bank-row load and scored / mixed in
              after the bank rows. Loads retire in order, so in the default order every bank-row wait first waits
@@ -101,7 +101,7 @@ from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -160,6 +160,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     PS_LAST = bool(kn.get("ps_last", 0))
     assert not (PS_LAST and (TWO_PASS or PRE_BANK or PF_S or int(kn.get("ag", 0)))), "ps_last: online loop, no lookahead"
     STAG = int(kn.get("stag", 0))
+    STAG_G = int(kn.get("stag_g", 0)) or 4
+    assert STAG_G in (2, 4, 8, 16) and (STAG or STAG_G == 4), "stag_g needs stag"
     assert not (STAG and (ROWWISE or PF_S or PRE_BANK or int(kn.get("ag", 0)))), "stag: plain row loop only"
     CPIN = int(kn.get("cpin", 0))
     if CPIN:
@@ -915,7 +917,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     turn = turn + fx.Int32(1)
             else:
                 if const_expr(STAG):
-                    t_go = C.memrealtime() + ((bid // fx.Int32(WORLD_)) % fx.Int32(4) * fx.Int32(100 * STAG)).to(fx.Int64)
+                    t_go = C.memrealtime() + ((bid // fx.Int32(WORLD_)) % fx.Int32(STAG_G) * fx.Int32(100 * STAG)).to(fx.Int64)
                     while C.memrealtime() < t_go:
                         rocdl.s_sleep(2)
                 turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
