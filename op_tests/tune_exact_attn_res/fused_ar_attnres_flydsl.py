@@ -99,6 +99,16 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
   rs_off     the reduce-scatter workgroups are bids rs_off .. rs_off + rs_wgs - 1 instead of the first rs_wgs (needs
              rs_wgs < nwg, LDS reduce-scatter, no cpin): which CUs the latency-bound reduce-scatter shares with bpre
              helpers (the dispatcher fills one workgroup per CU first, then the second ones). Same bits.
+  cpq        in-kernel copy-in in cpq coarse chunks (4, 8, 16; needs rs_wgs < nwg, LDS reduce-scatter): no host copy;
+             the workgroups that do not run the reduce-scatter copy, at kernel start, chunk by chunk, the other owners'
+             rows of the input into the registered buffer (chunk q = the part range the reduce-scatter covers in its
+             iterations q * IPQ ..), count their arrival on a local per-chunk counter, and the last one pushes one
+             chunk-ready flag to every peer; a reduce-scatter workgroup waits for the peers' flags of chunk q at its
+             first iteration in it and reads this rank's own rows from the input (as cpown). Epoch: a per-slot call
+             counter read at kernel start, advanced by workgroup 0 after the grid barrier. Same bits.
+  cpq_l      cpq with light sync (needs the uncached data heap, data_mem=1): the copier's stores are complete in memory
+             after vmcnt(0) (uncached), so no system release fence (an L2 writeback per chunk and copier) and the
+             reduce-scatter's flag spin is monotonic (no L2 invalidate per chunk and workgroup).
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -114,12 +124,12 @@ from aiter.ops.flydsl.kernels.comm.transport import (
     _CM_SC0, _CM_SC1, _buffer_load, _buffer_ptr, _buffer_store, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
-from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_WGS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
+from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_WGS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
                               ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -193,6 +203,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             "bpre: grid-barrier online row loop only"
     RS_OFF = int(kn.get("rs_off", 0))
     assert RS_OFF == 0 or (RSW < NWG and RS_OFF + RSW <= NWG and not (CPIN or RS_DIRECT or ROWWISE)), "rs_off"
+    CPQ = int(kn.get("cpq", 0))
+    assert CPQ in (0, 1, 2, 4, 8, 16) and CPQ <= CHQ_MAX
+    CPQ_L = bool(kn.get("cpq_l", 0))
+    assert not CPQ_L or CPQ, "cpq_l needs cpq"
+    assert not CPQ or (RSW < NWG and not (CPIN or RS_DIRECT or ROWWISE)), "cpq: LDS reduce-scatter with idle WGs"
     P2W = int(kn.get("p2_wgs", 0)) or NWG
     assert 1 <= P2W <= NWG
     assert P2W == NWG or not (ROWWISE or PF_S or PRE_BANK or AG), "p2_wgs: plain row loop only"
@@ -274,7 +289,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             srcs = [_buffer_load(it_tab, fx.Int32(r), 1, fx.Int64)[0] for r in range_constexpr(WORLD_)]
         else:
             src_in = _buffer_load(it_tab, warp_id, 1, fx.Int64)[0]
-        if const_expr(CPOWN):
+        if const_expr(CPOWN or CPQ):
             # this rank's own rows come straight from the input (the host copied only the other owners' rows)
             src_in = (warp_id == fx.Int32(RANK)).select(buf_base_i64(x_ptr), src_in)
         if const_expr(CPIN):
@@ -287,6 +302,64 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
 
         cnt_addr = faddr(fx.Int32(CNT_OFF) + bid)
         flag = C.load_i32_global_system(cnt_addr) + fx.Int32(1)
+        if const_expr(CPQ):
+            # ---- cpq: chunked in-kernel copy-in by the non-reduce-scatter workgroups, before their start sync ----
+            cq_ep = C.load_i32_global_system(faddr(fx.Int32(CHE_OFF + GB))) + fx.Int32(1)
+            CQ_STRIDE = RSW * TNUM
+            CQ_ITER = (PART + CQ_STRIDE - 1) // CQ_STRIDE
+            CQ_IPQ = (CQ_ITER + CPQ - 1) // CPQ
+            CQ_CHL = CQ_IPQ * CQ_STRIDE           # packs per chunk per owner
+            CQ_NH = NWG - RSW
+            CQ_U = 4
+            CQ_TRIPS = ((WORLD_ - 1) * CQ_CHL + CQ_NH * THREADS * CQ_U - 1) // (CQ_NH * THREADS * CQ_U)
+            cq_x = buf_base_i64(x_ptr)
+            cq_in = _buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]
+            cq_iscp = (bid < fx.Int32(RS_OFF)) | (bid >= fx.Int32(RS_OFF + RSW))
+            cq_h = (bid < fx.Int32(RS_OFF)).select(bid, bid - fx.Int32(RSW))
+            if cq_iscp:
+                cq = fx.Int32(0)
+                while cq < fx.Int32(CPQ):
+                    ctr = fx.Int32(0)
+                    while ctr < fx.Int32(CQ_TRIPS):
+                        cgi = []; cvv = []
+                        for u in range_constexpr(CQ_U):
+                            item = ((ctr * fx.Int32(CQ_U) + fx.Int32(u)) * fx.Int32(CQ_NH) + cq_h) * fx.Int32(THREADS) + tid
+                            jo = item // fx.Int32(CQ_CHL)
+                            po = cq * fx.Int32(CQ_CHL) + (item - jo * fx.Int32(CQ_CHL))
+                            okc = (jo < fx.Int32(WORLD_ - 1)) & (po < fx.Int32(PART))
+                            owc = (fx.Int32(RANK + 1) + jo) % fx.Int32(WORLD_)
+                            gpc = okc.select(owc * fx.Int32(PART) + po, fx.Int32(0))
+                            cgi.append((gpc, okc)); cvv.append(_ld16(cq_x, gpc))
+                        for u in range_constexpr(CQ_U):
+                            gpc, okc = cgi[u]
+                            if okc:
+                                _st16(cq_in, gpc, cvv[u])
+                        ctr = ctr + fx.Int32(1)
+                    rocdl.s_waitcnt(vmcnt=0)
+                    rocdl.s_barrier()
+                    if tid == fx.Int32(0):
+                        if const_expr(not CPQ_L):
+                            C.fence_system_release()
+                        old = fx.Int32(C.atomic_add_agent_one_as(faddr(fx.Int32(CHC_OFF + GB * CHQ_MAX) + cq), 1))
+                        last = old == fx.Int32(CQ_NH - 1)
+                        if last:
+                            # the last copier of this chunk: reset the counter for the next call, publish the chunk
+                            C.store_i32_global_system_monotonic(faddr(fx.Int32(CHC_OFF + GB * CHQ_MAX) + cq), fx.Int32(0))
+                            if const_expr(not CPQ_L):
+                                C.fence_system_acquire()
+                        fx.ptr_store(last.select(fx.Int32(1), fx.Int32(0)), sh + fx.Int64(0))
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    rocdl.s_barrier()
+                    cq_last = fx.Int32(sh[fx.Int32(0)])
+                    rocdl.s_barrier()
+                    if (cq_last == fx.Int32(1)) & (tid < fx.Int32(WORLD_)) & (tid != fx.Int32(RANK)):
+                        cq_fa = peer_flags + ((fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD) + cq * fx.Int32(WORLD)
+                                               + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64)
+                        if const_expr(CPQ_L):
+                            C.store_i32_global_system_monotonic(cq_fa, cq_ep)
+                        else:
+                            C.store_i32_global_system_release(cq_fa, cq_ep)
+                    cq = cq + fx.Int32(1)
         if tid < fx.Int32(WORLD_):
             C.store_i32_global_system_monotonic(
                 peer_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
@@ -340,6 +413,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             if (bid >= fx.Int32(RS_OFF)) & (bid < fx.Int32(RS_OFF + RSW)):
                 itw = fx.Int32(0)
                 while itw < fx.Int32(ITER_R):
+                    if const_expr(CPQ):
+                        if itw % fx.Int32(CQ_IPQ) == fx.Int32(0):
+                            # the peers' chunk itw // CQ_IPQ of this rank's part is in their registered buffers
+                            if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
+                                C.spin_until_ge_i32_system(
+                                    faddr(fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD) + (itw // fx.Int32(CQ_IPQ)) * fx.Int32(WORLD)
+                                          + tid), cq_ep, acquire=not CPQ_L)
+                            rocdl.s_barrier()
                     if const_expr(CPIN):
                         if itw % fx.Int32(IPQ) == fx.Int32(0):
                             # the peers' copies of part itw // IPQ of what this workgroup reads
@@ -642,6 +723,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     rocdl.s_waitcnt(lgkmcnt=0)
                 C.spin_until_ge_i32_agent(gaddr, target)
                 C.fence_system_acquire()
+                if const_expr(CPQ):
+                    if bid == fx.Int32(0):
+                        # every workgroup of this rank read the epoch at its start, before the grid barrier
+                        C.store_i32_global_system_monotonic(faddr(fx.Int32(CHE_OFF + GB)), cq_ep)
             rocdl.s_barrier()
 
         # ---- phase 2: AttnRes per row, S from the owner rank's tmp ----
@@ -1119,7 +1204,9 @@ class FusedARAttnRes(FlyAR2Stage):
         n = inp.numel()
         assert n <= self.max_numel and M % self.world == 0
         kn = {k: int(v) for k, v in (knobs or {}).items() if int(v)}
-        if kn.get("cpown"):
+        if kn.get("cpq") or kn.get("cpin"):
+            pass  # in-kernel copy-in
+        elif kn.get("cpown"):
             # only the other owners' rows: the peers' reduce-scatter never reads this rank's own rows here
             own = n // self.world
             lo, hi = self.rank * own, (self.rank + 1) * own
@@ -1127,7 +1214,7 @@ class FusedARAttnRes(FlyAR2Stage):
                 self.inbuf[:lo].copy_(inp.view(-1)[:lo])
             if hi < n:
                 self.inbuf[hi:n].copy_(inp.view(-1)[hi:n])
-        elif not kn.get("cpin"):
+        else:
             self.inbuf[:n].copy_(inp.view(-1))
         slots = self.__dict__.setdefault("_gslot", {})
         if int(nwg) not in slots:

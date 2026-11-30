@@ -56,7 +56,7 @@ GEOM = ("nwg", "nwaves", "wpe", "sched", "data_mem")
 # data_mem: IPC data heap memory, 0 finegrained (default) / 1 uncached / 2 coarse-grained input + uncached tmp (production
 # CA's layout: torch.empty input pool, tmp in the uncached meta buffer) / 3 coarse-grained input and tmp
 KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off")
+                "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 
@@ -437,6 +437,33 @@ class Worker:
                 out[i].append(a.elapsed_time(b) / inner)
         return out
 
+    def stress(self, keys, prob, iters, inner):
+        """Same-bits stress: per iteration new partials (random sign per row and rank), every key's graph replayed
+        (inner calls back to back), out / pout hashes after it. Inputs restored at the end."""
+        torch = self.torch
+        M, nvb = prob
+        P = self.data[M]
+        inp0 = P["inp"].clone()
+        gr = [self._graphs(k, tuple(prob), max(inner, 1)) for k in keys]
+        g = torch.Generator(device=self.dev).manual_seed(4242 + self.rank)
+        hashes = []
+        for _ in range(iters):
+            sgn = (torch.randint(0, 2, (M, 1), device=self.dev, generator=g) * 2 - 1).to(torch.bfloat16)
+            P["inp"].copy_(inp0 * sgn)
+            hs = []
+            for g1, gI, _n in gr:
+                P["out"].fill_(float("nan"))
+                P["pout"].fill_(float("nan"))
+                torch.cuda.synchronize(self.dev)
+                self.dist.barrier(group=self.group)
+                (g1 if inner <= 1 else gI).replay()
+                torch.cuda.synchronize(self.dev)
+                hs.append([self._hash(P["out"]), self._hash(P["pout"])])
+            hashes.append(hs)
+        P["inp"].copy_(inp0)
+        torch.cuda.synchronize(self.dev)
+        return hashes
+
     def drop_graphs(self, keep):
         for gk in [gk for gk in self.graphs if gk[0] not in keep]:
             del self.graphs[gk]
@@ -457,6 +484,8 @@ def _execute(w, cmd):
         if op == "measure":
             return {"ok": True, "samples": w.measure(cmd["arms"], cmd["prob"], cmd["reps"], cmd["warmup"],
                                                      cmd["inner"], cmd["orders"])}
+        if op == "stress":
+            return {"ok": True, "hashes": w.stress(cmd["keys"], cmd["prob"], cmd["iters"], cmd["inner"])}
         if op == "drop_graphs":
             return {"ok": w.drop_graphs(set(cmd["keep"]))}
         if op == "stop":
@@ -910,6 +939,8 @@ def controller_main(comm, args):
         tune_round(ctl, args, log)
     elif args.mode == "diag":
         diag(ctl, args, log)
+    elif args.mode == "stress":
+        stress(ctl, args, log)
     elif args.mode == "compile":
         for s in args.configs:
             cfg = parse_cfg(s, args.M)
@@ -990,6 +1021,39 @@ def ab(ctl, args, log):
             + (f"vs prod median {sp['median_ratio']:.4f} (p5 {sp['p5']:.4f} p95 {sp['p95']:.4f}) mean {sp['mean_ratio']:.4f} p={sp['p_two_sided']:.2g}  " if sp else "(prod)  ")
             + (f"vs default {sd['median_ratio']:.4f}" if sd else "(default)"))
     json.dump(res, open(os.path.join(args.out_dir, "ab.json"), "w"), indent=1)
+
+
+def stress(ctl, args, log):
+    """Same-bits stress of configs against the first one (all gated first): ``rounds`` x 25 iterations of new
+    partials, one call per check (inner 1) and ``inner`` back-to-back calls per check; every rank and every config
+    must give the first config's out / pout bits on every iteration."""
+    named = [parse_cfg(s, args.M) for s in args.configs]
+    keys = []
+    for cfg in named:
+        k = cfg_key(cfg)
+        ok, why, _ = ctl.ensure(k, cfg)
+        log(f"stress gate {k}: ok={ok} {why}")
+        if not ok:
+            raise RuntimeError(f"{k} fails its gate: {why}")
+        keys.append(k)
+    out = {"keys": keys, "runs": []}
+    for inner in (1, args.inner):
+        tot = {k: 0 for k in keys}
+        for r in range(args.rounds):
+            res = ctl.comm.run({"op": "stress", "keys": keys, "prob": list(ctl.prob), "iters": 25, "inner": inner})
+            ok, why = ctl._all_ok(res, "stress")
+            if not ok:
+                raise RuntimeError(why + "\n" + str(res[0].get("tb", "")))
+            for it in range(25):
+                ref = res[0]["hashes"][it][0]
+                for j, k in enumerate(keys):
+                    if any(res[rk]["hashes"][it][j] != ref for rk in range(WORLD)):
+                        tot[k] += 1
+        n = 25 * args.rounds
+        out["runs"].append({"inner": inner, "iters": n, "mismatches": tot})
+        log(f"stress inner={inner}: {n} iterations; mismatching iterations per config: "
+            + ", ".join(f"{k}: {v}" for k, v in tot.items()))
+    json.dump(out, open(os.path.join(args.out_dir, "stress.json"), "w"), indent=1)
 
 
 def diag(ctl, args, log):
@@ -1107,7 +1171,7 @@ def rank_main(rank, args, init_method):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag"), default="tune")
+    ap.add_argument("--mode", choices=("tune", "ab", "planted", "compile", "diag", "stress"), default="tune")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument("--nvb", type=int, default=8)
     ap.add_argument("--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1004, 12])

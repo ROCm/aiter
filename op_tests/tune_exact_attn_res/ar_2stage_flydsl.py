@@ -37,7 +37,13 @@ DONE_OFF = ROWF_OFF + ROWF_SLOTS * WORLD * ROWF_ROWS
 AGF_OFF, AGF_SLOTS, AGF_ROWS = DONE_OFF + 64, 16, 16384
 # per-(reduce-scatter workgroup, part, source rank) copy-in ready flags of the fused kernel's cpin mode
 CPF_OFF, CPF_WGS, CPF_Q = AGF_OFF + AGF_SLOTS * AGF_ROWS, 512, 16
-FLAG_WORDS = CPF_OFF + CPF_WGS * CPF_Q * WORLD
+# cpq (in-kernel chunked copy-in): per-slot call epoch, per-(slot, chunk) local arrival counters, per-(slot, chunk,
+# source rank) chunk-ready flags pushed by the source's last copier
+CHE_OFF = CPF_OFF + CPF_WGS * CPF_Q * WORLD
+CHQ_MAX = 16
+CHC_OFF = CHE_OFF + 64
+CHF_OFF = CHC_OFF + 64 * CHQ_MAX
+FLAG_WORDS = CHF_OFF + 64 * CHQ_MAX * WORLD
 
 
 def _ld16(base_i64, pack):
