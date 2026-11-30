@@ -96,12 +96,18 @@ def make_call(H, T, N, is_varlen, lower_bound_gate, seed=0):
     return call
 
 
-def configs(lower_bound_gate):
+def configs(lower_bound_gate, default):
     names = list(kf.TUNABLES)
     for vals in itertools.product(*kf.TUNABLES.values()):
         cfg = dict(zip(names, vals))
         if cfg["diag_mfma"] and not lower_bound_gate:
             continue  # diag_mfma is only honoured for the lower_bound gate
+        # k5_bv only reaches the K5 path and out_bv only the unfused output
+        # kernel: pin the knobs a path ignores to the default's.
+        if cfg["rec"] != "k5" and cfg["k5_bv"] != default["k5_bv"]:
+            continue
+        if cfg["rec"] == "fused" and cfg["out_bv"] != default["out_bv"]:
+            continue
         yield cfg
 
 
@@ -130,7 +136,7 @@ def tune_shape(H, T, N, is_varlen, lower_bound_gate, args):
     )
     ref = ref.float()
     best, best_us = default, base_us
-    for cfg in configs(lower_bound_gate):
+    for cfg in configs(lower_bound_gate, default):
         o, us = run_perftest(call, cfg, num_iters=args.iters, num_warmup=args.warmup)
         err = (o.float() - ref).abs().max().item()
         if not err < args.atol:

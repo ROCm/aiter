@@ -29,6 +29,7 @@ from .kernels.kda_chunk_fwd import (
     BT,
     compile_intra,
     compile_output,
+    compile_recurrence,
 )
 from .kernels.tensor_shim import _run_compiled
 from .linear_attention_prefill_kernels import (
@@ -72,7 +73,16 @@ class _Timer:
 # ``lower_bound`` gate, whose bounded decay it needs).
 # ``out_bv`` -- V columns per output program (64 doubles the program count;
 # measured slower from T = 2048 at H = 96, so 128 is the default).
-TUNABLES = {"k5_bv": (16, 32, 64), "diag_mfma": (False, True), "out_bv": (64, 128)}
+# ``rec`` -- the recurrence + output kernels: ``k5`` (GDN K5, then
+# ``output``), ``reg`` (``compile_recurrence``: state in registers, then
+# ``output``) or ``fused`` (``compile_recurrence`` computing ``o`` itself, no
+# h / v_new in HBM). All three give the same output bit for bit.
+TUNABLES = {
+    "k5_bv": (16, 32, 64),
+    "diag_mfma": (False, True),
+    "out_bv": (64, 128),
+    "rec": ("k5", "reg", "fused"),
+}
 _TUNED_TABLE = None
 
 
@@ -109,6 +119,9 @@ def _load_tuned_table() -> dict:
                 "diag_mfma": _truthy(row["diag_mfma"]),
                 "out_bv": int(row["out_bv"]),
             }
+            rec = str(row.get("rec", "") or "").strip()
+            if rec in TUNABLES["rec"]:
+                table[key]["rec"] = rec
     except (OSError, KeyError, ValueError, RuntimeError):
         return {}
     return table
@@ -125,7 +138,25 @@ def default_config(*, H, total_chunks, max_seq_chunks, lower_bound_gate, device)
         "k5_bv": _hipeq_select_bv(device, H, total_chunks, max_seq_chunks),
         "diag_mfma": bool(lower_bound_gate),
         "out_bv": 128,
+        "rec": _default_rec(H * total_chunks // max(max_seq_chunks, 1)),
     }
+
+
+def _default_rec(states=None):
+    """The recurrence path: ``AITER_KDA_FLYDSL_FWD_REC`` if set, else the
+    fused state-in-registers kernel once there are enough (sequence, head)
+    states to fill the GPU at two V blocks each (kernel trace, gfx950: H96
+    T8192 recurrence + output 851 -> 587 us, H12 varlen 16 x 1K 194 -> 156),
+    and K5 + output for fewer, longer states (H12 T16K: 633 vs 1061 us), where
+    K5's narrower V blocks keep more CUs busy."""
+    env = os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+    if env:
+        return env
+    if states is None:
+        return "fused"
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    return "fused" if 2 * states >= get_cu_num() // 2 else "k5"
 
 
 def lookup_config(*, H, T, N, is_varlen, lower_bound_gate):
@@ -561,6 +592,82 @@ def kda_fwd_h_flydsl(
     return h, v_new, fs
 
 
+def _fwd_recurrence(
+    kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
+    state_v_first, chunks, fuse, out_bv=128, bv=64,
+):
+    """``(o, final_state)`` from ``compile_recurrence`` (state in registers);
+    ``fuse=False`` writes h / v_new and runs ``compile_output`` after it.
+    ``bv`` stays 64: 32 / 16 measured slower on every benchmark shape."""
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    N = chunks.N
+    dev = kg.device
+    dummy, _ = _placeholder_pair(dev)
+    h0 = None
+    if initial_state is not None:
+        if initial_state.shape[0] != N:
+            raise ValueError(
+                f"initial_state has {initial_state.shape[0]} states for {N} sequences."
+            )
+        h0 = initial_state.to(torch.float32)
+        if not state_v_first:
+            h0 = h0.transpose(-1, -2)
+        h0 = h0.contiguous()
+    fs = (
+        torch.empty(N, H, V, K, device=dev, dtype=torch.float32)
+        if output_final_state
+        else None
+    )
+    o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
+    h = v_new = None
+    if not fuse:
+        h = kg.new_empty(B, chunks.NT, H, V, K)
+        v_new = kg.new_empty(B, H, T, V)
+    stream = torch.cuda.current_stream()
+    _run_compiled(
+        compile_recurrence(
+            H, h0 is not None, fs is not None, chunks.varlen, bv, fuse
+        ),
+        kg,
+        w,
+        u,
+        gc,
+        qg,
+        Aqk,
+        h0 if h0 is not None else dummy,
+        h if h is not None else dummy,
+        v_new if v_new is not None else dummy,
+        o,
+        fs if fs is not None else dummy,
+        chunks.kernel_cu,
+        chunks.offsets,
+        T,
+        float(scale),
+        N * H,
+        stream,
+    )
+    if not fuse:
+        _run_compiled(
+            compile_output(H, h.dtype, v_new.dtype, o.dtype, chunks.varlen, out_bv),
+            qg,
+            h,
+            v_new,
+            Aqk,
+            o,
+            chunks.cbos,
+            chunks.clen,
+            T,
+            float(scale),
+            chunks.grid_t,
+            B * H,
+            stream,
+        )
+    if fs is not None and not state_v_first:
+        fs = fs.transpose(-1, -2).contiguous()
+    return o, fs
+
+
 def chunk_kda_fwd_flydsl(
     q,
     k,
@@ -664,6 +771,22 @@ def chunk_kda_fwd_flydsl(
         compact=not return_intermediates,
     )
     timer.mark("intra")
+    rec = config.get("rec") or _default_rec(
+        H * (chunks.N if chunks.varlen else B)
+    )
+    if rec not in TUNABLES["rec"]:
+        raise ValueError(f"rec must be one of {TUNABLES['rec']}, got {rec!r}.")
+    if rec != "k5":
+        o, fs = _fwd_recurrence(
+            kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
+            state_v_first, chunks, fuse=rec == "fused",
+            out_bv=config.get("out_bv", 128),
+        )
+        timer.mark(rec)
+        timer.report(f"B={B} T={T} H={H} N={chunks.N}")
+        if return_intermediates:
+            return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+        return o, fs
     h, v_new, fs = kda_fwd_h_flydsl(
         kg,
         w,

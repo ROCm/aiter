@@ -1051,3 +1051,484 @@ def compile_output(
         )
 
     return launch
+
+
+# ---------------------------------------------------------------------------
+# recurrence (+ output) with the state in registers
+# ---------------------------------------------------------------------------
+def _bview(tensor, base, shape, stride):
+    """Buffer view of ``tensor`` from element ``base`` with ``shape`` / ``stride``."""
+    it = fx.get_iter(fx.rocdl.make_buffer_tensor(tensor, max_size=True))
+    if base is not None:
+        it = fx.add_offset(it, base)
+    return fx.Tensor(fx.make_view(it, fx.make_layout(shape, stride)))
+
+
+def _ld_vec(atom, tile, width, numeric):
+    frag = fx.make_rmem_tensor(width, numeric)
+    fx.copy(atom, tile, frag)
+    return frag.load()
+
+
+@functools.cache
+def compile_recurrence(
+    H: int,
+    use_h0: bool,
+    store_fs: bool,
+    varlen: bool = False,
+    bv: int = 64,
+    fuse_output: bool = True,
+    num_xcds: int = 8,
+):
+    """KDA's chunk recurrence with the state in MFMA registers.
+
+    Per chunk, with ``h`` the state entering it: ``v_new = u - w @ h`` and
+    ``h <- h * exp2(gk_last) + kg^T @ v_new``. ``fuse_output`` also computes
+    ``o = scale * qg @ h + Aqk @ v_new`` in the same pass (``h`` and ``v_new``
+    from registers), so no ``h`` snapshot / ``v_new`` goes through HBM; else it
+    writes them for ``compile_output`` (``h`` ``[B, NT, H, V, K]``, ``v_new``
+    ``[B, H, T, V]``, as the K5 kernel).
+
+    Each wave owns 16 V columns of the ``[K, bv]`` state over all 128 K: the
+    state's accumulator layout (bf16) is the B operand of ``w @ h`` and
+    ``qg @ h``, and ``w @ h``'s accumulator is the B operand of
+    ``kg^T @ v_new`` and ``Aqk @ v_new``. The per-chunk input tiles are loaded
+    two chunks ahead and written into one of two LDS buffers one chunk ahead
+    (one barrier per chunk); outputs are staged in LDS and stored a chunk later
+    in b128 rows. Products, bf16 operand roundings and accumulation orders are
+    those of K5 + ``compile_output``, so the outputs match them bit for bit.
+
+    Launch: ``(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, cu, co, T, scale,
+    NBH, stream)``; token-major ``[B, T, H, *]`` inputs, gk fp32 log2, Aqk
+    fp32; ``h0`` / ``fs`` fp32 ``[N, H, V, K]``; with ``cu`` / ``co`` the
+    varlen ``cu_seqlens`` and K5 ``chunk_offsets`` (B = 1).
+    """
+    from flydsl.compiler.protocol import dsl_size_of
+    from flydsl.expr import rocdl
+    from flydsl.expr.typing import T as TT
+
+    assert bv in (16, 32, 64), bv
+    NV = V // bv
+    NW = bv // 16  # waves; each owns 16 V columns
+    NTH = 64 * NW
+    NVT = BT * (K // 8) // NTH  # 16-byte vectors per thread of a [64, 128] bf16 tile
+    NAV = BT * BT // 4 // NTH  # 16-byte vectors per thread of the fp32 Aqk tile
+    MT = BT // 16  # token tiles
+    NS = K // 16  # state tiles (K rows) per wave
+    LQ = K + 8  # [t][k] row stride (bf16) of w / qg
+    LT = BT + 8  # [k][t] / [c][t] / [t][j] row strides (bf16)
+    LH = K + 8  # snapshot staging h[c][k] row stride (bf16)
+    LV = bv + 8  # [t][c] staging row stride (bf16) of v_new / o
+    W_OFF = 0
+    KT_OFF = W_OFF + BT * LQ * 2
+    U_OFF = KT_OFF + K * LT * 2  # u^T[c][t]
+    G_OFF = U_OFF + bv * LT * 2  # exp2(gk_last)[k], fp32
+    END_IN = G_OFF + K * 4
+    if fuse_output:
+        QG_OFF = END_IN
+        A_OFF = QG_OFF + BT * LQ * 2
+        OS_OFF = A_OFF + BT * LT * 2
+        BUF = OS_OFF + BT * LV * 2
+    else:
+        HS_OFF = END_IN
+        VS_OFF = HS_OFF + bv * LH * 2
+        BUF = VS_OFF + BT * LV * 2
+    assert 2 * BUF <= 160 * 1024, BUF
+    NHV = bv * K // 8 // NTH  # b128 snapshot stores per thread
+    NVV = BT * bv // 8 // NTH  # b128 v_new / o stores per thread
+    BF = fx.BFloat16
+    I16 = fx.Int16
+
+    @fx.struct
+    class Smem:
+        buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
+
+    @flyc.kernel(name="kda_fwd_recurrence_flydsl")
+    def kernel(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        qg: fx.Tensor,
+        Aqk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        o: fx.Tensor,
+        fs: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so the
+        # V blocks of one state run on one XCD and share its L2.
+        n_pid = fx.Int32(fx.grid_dim.y) * NV
+        pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
+        per_xcd = (n_pid + (num_xcds - 1)) // num_xcds
+        tall = n_pid % num_xcds
+        tall = (tall == 0).select(fx.Int32(num_xcds), tall)
+        xcd = pid % num_xcds
+        local = pid // num_xcds
+        pid = (xcd < tall).select(
+            xcd * per_xcd + local,
+            tall * per_xcd + (xcd - tall) * (per_xcd - 1) + local,
+        )
+        i_v = pid % NV
+        i_nh = pid // NV
+        n = i_nh // H
+        h = i_nh % H
+        tid = fx.thread_idx.x
+        wid = tid // 64
+        lane = tid % 64
+        l16 = lane % 16
+        l4 = lane // 16
+        if const_expr(varlen):
+            cu_v = _flat(cu, None)
+            bos = ldg_i32(cu_v, n)
+            T_loc = ldg_i32(cu_v, n + 1) - bos
+            boh = ldg_i32(_flat(co, None), n)
+            vn_base = (fx.Int64(h) * fx.Int64(T) + fx.Int64(bos)) * V
+        else:
+            bos = n * T
+            T_loc = T
+            boh = n * ((T + (BT - 1)) // BT)
+            vn_base = (fx.Int64(n) * H + fx.Int64(h)) * fx.Int64(T) * V
+        NT = (T_loc + (BT - 1)) // BT
+        # An empty varlen sequence has bos == T: its (unused) loads read from
+        # token 0 instead, so they stay inside the inputs.
+        bos_s = fx.Int64((T_loc > 0).select(bos, fx.Int32(0)))
+        cl = wid * 16 + l16  # this lane's V column in the block
+        col = i_v * bv + cl
+
+        lds = fx.SharedAllocator().allocate(Smem).peek()
+        lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
+
+        def lptr(byte_off, ty):
+            p = fx.add_offset(lds_base, fx.make_int_tuple(byte_off))
+            pty = fx.PointerType.get(
+                ty.ir_type, fx.AddressSpace.Shared, dsl_size_of(ty)
+            )
+            return fx.recast_iter(pty, p)
+
+        def lload(byte_off, n_, ty=BF):
+            return fx.Vector(
+                fx.ptr_load(lptr(byte_off, ty), result_type=fx.Vector.make_type(n_, ty))
+            )
+
+        def lload4(byte_off):
+            return lload(byte_off, 4).bitcast(I16)
+
+        def clamp(row):
+            # Rows past the end read row 0 (finite); their products are masked.
+            return (row < T_loc).select(row, fx.Int32(0))
+
+        cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
+        cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+        tok_base = (bos_s * H + fx.Int64(h)) * K
+        w3 = _bview(w, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
+        k3 = _bview(kg, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
+        q3 = _bview(qg, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
+        gk3 = _bview(gk, tok_base, (_EXTENT, K // 4, 4), (H * K, 4, 1))
+        a3 = _bview(
+            Aqk, (bos_s * H + fx.Int64(h)) * BT, (_EXTENT, BT // 4, 4), (H * BT, 4, 1)
+        )
+        u3 = _bview(
+            u,
+            (bos_s * H + fx.Int64(h)) * V + fx.Int64(i_v * bv),
+            (_EXTENT, bv // 8, 8),
+            (H * V, 8, 1),
+        )
+        g_q = tid % (K // 4)
+
+        # [64, 128] row-major tiles (w, qg): thread vector e is row
+        # (tid // 16) * NVT + e, 8-column group tid % 16. kg: vector q * 4 + r
+        # is row 4 * (v % 16) + r, column group v // 16 with v = q * NTH + tid,
+        # so the 4 rows of a column pack into one b64 kg^T write.
+        w_cg = tid % (K // 8)
+        w_r0 = (tid // (K // 8)) * NVT
+
+        def k_pos(q, r):
+            v = q * NTH + tid
+            return (v % 16) * 4 + r, v // 16
+
+        def u_rp():
+            return tid // (bv // 8), tid % (bv // 8)
+
+        def a_pos(e):
+            v = e * NTH + tid
+            return v // (BT // 4), v % (BT // 4)
+
+        def tile_regs(chunk):
+            t0 = chunk * BT
+            out = []
+            for e in range_constexpr(NVT):
+                row = clamp(t0 + w_r0 + e)
+                out.append(_ld_vec(cp8, fx.slice(w3, (row, w_cg, None)), 8, BF))
+            for q in range_constexpr(NVT // 4):
+                for r in range_constexpr(4):
+                    row, cg = k_pos(q, r)
+                    out.append(
+                        _ld_vec(cp8, fx.slice(k3, (clamp(t0 + row), cg, None)), 8, BF)
+                    )
+            rp, ucg = u_rp()
+            for r in range_constexpr(2):
+                out.append(
+                    _ld_vec(cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF)
+                )
+            end = t0 + BT
+            last = clamp((end < T_loc).select(end, T_loc) - 1)
+            out.append(_ld_vec(cpf4, fx.slice(gk3, (last, g_q, None)), 4, fx.Float32))
+            if const_expr(fuse_output):
+                for e in range_constexpr(NVT):
+                    row = clamp(t0 + w_r0 + e)
+                    out.append(_ld_vec(cp8, fx.slice(q3, (row, w_cg, None)), 8, BF))
+                for e in range_constexpr(NAV):
+                    t, jq = a_pos(e)
+                    out.append(
+                        _ld_vec(
+                            cpf4, fx.slice(a3, (clamp(t0 + t), jq, None)), 4, fx.Float32
+                        )
+                    )
+            return out
+
+        def tile_store(regs, buf):
+            for e in range_constexpr(NVT):
+                fx.ptr_store(
+                    fx.Vector(regs[e], (8,), BF),
+                    lptr(buf + W_OFF + ((w_r0 + e) * LQ + w_cg * 8) * 2, BF),
+                )
+            for q in range_constexpr(NVT // 4):
+                kv = [fx.Vector(regs[NVT + q * 4 + r], (8,), BF) for r in range(4)]
+                row0, cg = k_pos(q, 0)
+                for j in range_constexpr(8):
+                    fx.ptr_store(
+                        fx.Vector.from_elements([kv[r][j] for r in range(4)], dtype=BF),
+                        lptr(buf + KT_OFF + ((cg * 8 + j) * LT + row0) * 2, BF),
+                    )
+            o_ = 2 * NVT
+            rp, ucg = u_rp()
+            uv = [fx.Vector(regs[o_ + r], (8,), BF) for r in range(2)]
+            for j in range_constexpr(8):
+                fx.ptr_store(
+                    fx.Vector.from_elements([uv[0][j], uv[1][j]], dtype=BF),
+                    lptr(buf + U_OFF + ((ucg * 8 + j) * LT + 2 * rp) * 2, BF),
+                )
+            g4 = fx.Vector(regs[o_ + 2], (4,), fx.Float32)
+            fx.ptr_store(
+                fx.Vector.from_elements([_exp2(g4[p]) for p in range(4)], dtype=fx.Float32),
+                lptr(buf + G_OFF + g_q * 16, fx.Float32),
+            )
+            if const_expr(fuse_output):
+                o_ += 3
+                for e in range_constexpr(NVT):
+                    fx.ptr_store(
+                        fx.Vector(regs[o_ + e], (8,), BF),
+                        lptr(buf + QG_OFF + ((w_r0 + e) * LQ + w_cg * 8) * 2, BF),
+                    )
+                o_ += NVT
+                for e in range_constexpr(NAV):
+                    t, jq = a_pos(e)
+                    a4 = fx.Vector(regs[o_ + e], (4,), fx.Float32)
+                    fx.ptr_store(
+                        a4.to(BF), lptr(buf + A_OFF + (t * LT + jq * 4) * 2, BF)
+                    )
+
+        NTR = 2 * NVT + 3 + (NVT + NAV if fuse_output else 0)
+        st0 = []
+        for mt in range_constexpr(NS):
+            if const_expr(use_h0):
+                h03 = _bview(h0, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+                st0.append(
+                    _ld_vec(cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32)
+                )
+            else:
+                st0.append(fx.Vector.filled(4, 0.0, fx.Float32))
+
+        hs_v = _bview(hs, None, (_EXTENT, 8), (8, 1))
+        vn3 = _bview(vn, vn_base + fx.Int64(i_v * bv), (_EXTENT, bv // 8, 8), (V, 8, 1))
+        o3 = _bview(
+            o,
+            (bos_s * H + fx.Int64(h)) * V + fx.Int64(i_v * bv),
+            (_EXTENT, bv // 8, 8),
+            (H * V, 8, 1),
+        )
+
+        def store_rows(view, chunk, sbuf, off):
+            """b128 stores of a staged ``[t][c]`` tile's valid rows."""
+            for e in range_constexpr(NVV):
+                v = e * NTH + tid
+                t = v // (bv // 8)
+                cq = v % (bv // 8)
+                row = chunk * BT + t
+                val = lload(sbuf + off + (t * LV + cq * 8) * 2, 8)
+                if row < T_loc:
+                    frag = fx.make_rmem_tensor(8, BF)
+                    frag.store(val)
+                    fx.copy(cp8, frag, fx.slice(view, (row, cq, None)))
+
+        def flush(chunk, sbuf, pred):
+            """Global stores of ``chunk``'s staged outputs."""
+            if pred:
+                if const_expr(fuse_output):
+                    store_rows(o3, chunk, sbuf, OS_OFF)
+                else:
+                    hbase = (fx.Int64(boh + chunk) * H + fx.Int64(h)) * (
+                        V * K
+                    ) + fx.Int64(i_v * bv * K)
+                    for e in range_constexpr(NHV):
+                        v = e * NTH + tid
+                        c = v // (K // 8)
+                        kq = v % (K // 8)
+                        frag = fx.make_rmem_tensor(8, BF)
+                        frag.store(lload(sbuf + HS_OFF + (c * LH + kq * 8) * 2, 8))
+                        fx.copy(
+                            cp8,
+                            frag,
+                            fx.slice(hs_v, ((hbase + c * K + kq * 8) // 8, None)),
+                        )
+                    store_rows(vn3, chunk, sbuf, VS_OFF)
+
+        tile_store(tile_regs(fx.Int32(0)), 0)
+        gpu.barrier()
+        init = st0 + tile_regs(fx.Int32(1))
+        # Per-lane A-operand offsets within a buffer: [t][k] (w, qg),
+        # kg^T[k][t] and Aqk[t][j].
+        a_w = (l16 * LQ + l4 * 4) * 2
+        a_k = KT_OFF + (l16 * LT + l4 * 4) * 2
+        a_a = A_OFF + (l16 * LT + l4 * 4) * 2 if fuse_output else 0
+
+        for i, s in range(0, NT, 1, init=init):
+            it = fx.Int32(i)
+            buf = (it % 2) * BUF
+            nbuf = BUF - buf
+            st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
+            tr = list(s[NS : NS + NTR])
+            uf = []
+            for mt in range_constexpr(MT):
+                u4 = lload(buf + U_OFF + (cl * LT + mt * 16 + l4 * 4) * 2, 4)
+                uf += [u4[p].to(fx.Float32) for p in range(4)]
+            gke = [
+                lload(buf + G_OFF + (mt * 16 + l4 * 4) * 4, 4, fx.Float32)
+                for mt in range_constexpr(NS)
+            ]
+
+            # The state entering this chunk in bf16: the B operand of w @ h
+            # (and qg @ h), and the snapshot.
+            sb = [st[mt].to(BF) for mt in range_constexpr(NS)]
+            if const_expr(not fuse_output):
+                for mt in range_constexpr(NS):
+                    fx.ptr_store(
+                        sb[mt],
+                        lptr(buf + HS_OFF + (cl * LH + mt * 16 + l4 * 4) * 2, BF),
+                    )
+            flush(it - 1, nbuf, it > 0)
+            tile_store(tr, nbuf)
+            nxt = tile_regs(it + 2)
+
+            # v_new = u - w @ h
+            acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(MT)]
+            for ks in range_constexpr(NS):
+                b_op = sb[ks].bitcast(I16)
+                for mt in range_constexpr(MT):
+                    a_op = lload4(buf + a_w + (mt * 16 * LQ + ks * 16) * 2)
+                    acc[mt] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(
+                            TT.f32x4, [a_op, b_op, acc[mt], 0, 0, 0]
+                        )
+                    )
+            gated = []
+            t0 = it * BT
+            for mt in range_constexpr(MT):
+                vals = []
+                for p in range_constexpr(4):
+                    row = t0 + mt * 16 + l4 * 4 + p
+                    x = uf[mt * 4 + p] - acc[mt][p]
+                    if const_expr(not fuse_output):
+                        fx.ptr_store(
+                            x.to(BF),
+                            lptr(
+                                buf + VS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                BF,
+                            ),
+                        )
+                    vals.append((row < T_loc).select(x, fx.Float32(0.0)))
+                gated.append(
+                    fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
+                )
+
+            if const_expr(fuse_output):
+                # o = scale * qg @ h + Aqk @ v_new (compile_output's order).
+                for mt in range_constexpr(MT):
+                    acc_h = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for ks in range_constexpr(NS):
+                        a_op = lload4(buf + QG_OFF + a_w + (mt * 16 * LQ + ks * 16) * 2)
+                        acc_h = fx.Vector(
+                            rocdl.mfma_f32_16x16x16bf16_1k(
+                                TT.f32x4, [a_op, sb[ks].bitcast(I16), acc_h, 0, 0, 0]
+                            )
+                        )
+                    acc_v = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for js in range_constexpr(MT):
+                        a_op = lload4(buf + a_a + (mt * 16 * LT + js * 16) * 2)
+                        acc_v = fx.Vector(
+                            rocdl.mfma_f32_16x16x16bf16_1k(
+                                TT.f32x4, [a_op, gated[js], acc_v, 0, 0, 0]
+                            )
+                        )
+                    for p in range_constexpr(4):
+                        fx.ptr_store(
+                            (acc_h[p] * scale + acc_v[p]).to(BF),
+                            lptr(
+                                buf + OS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                BF,
+                            ),
+                        )
+
+            # h = h * exp2(gk_last) + kg^T @ v_new
+            acc2 = [st[mt] * gke[mt] for mt in range_constexpr(NS)]
+            for ks in range_constexpr(MT):
+                for mt in range_constexpr(NS):
+                    a_op = lload4(buf + a_k + (mt * 16 * LT + ks * 16) * 2)
+                    acc2[mt] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(
+                            TT.f32x4, [a_op, gated[ks], acc2[mt], 0, 0, 0]
+                        )
+                    )
+            gpu.barrier()
+            res = yield acc2 + nxt
+        last_c = NT - 1
+        flush(last_c, (last_c % 2) * BUF, NT > 0)
+        if const_expr(store_fs):
+            fin = _results(res, NS + NTR)[:NS]
+            fs3 = _bview(fs, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
+            for mt in range_constexpr(NS):
+                frag = fx.make_rmem_tensor(4, fx.Float32)
+                frag.store(fx.Vector(fin[mt], (4,), fx.Float32))
+                fx.copy(cpf4, frag, fx.slice(fs3, (col, mt * 4 + l4, None)))
+
+    @flyc.jit
+    def launch(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        qg: fx.Tensor,
+        Aqk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        o: fx.Tensor,
+        fs: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        NBH: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, cu, co, T, scale).launch(
+            grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream
+        )
+
+    return launch
