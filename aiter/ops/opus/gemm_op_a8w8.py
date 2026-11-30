@@ -478,13 +478,41 @@ def _mxfp8_direction(XQ: Tensor, WQ: Tensor) -> str | None:
 
 # a8w8_mxfp8 (plain): XQ [M, K] / WQ [N, K] are logical views of the stored
 # operands; the kid's launcher picks the layout image from their strides.
-# A stored [K, M] needs M % 16 and B stored [K, N] N % 16.
 #   NT: XQ (K,1)  WQ (K,1)      NN: XQ (K,1)  WQ (1,N)
 #   TT: XQ (1,M)  WQ (K,1)      TN: XQ (1,M)  WQ (1,N)
 # a8w8_mxfp8_bpreshuffle: NT, WQ = shuffle_weight(w, layout=(16, 16)) of B [N, K].
 # x_scale [M, K/32] and w_scale [N, K/32] are row-major e8m0 and Y [M, N] bf16
 # in every layout. Both families have the same kids (tiles / variants).
 _MXFP8_K_ALIGN = 256  # two K tiles of 128: the kernels run K tiles in pairs
+_MXFP8_MIN_N = 8  # one 16-byte C store: the plain "np" kids' smallest N
+
+
+def _a8w8_mxfp8_overlap(instance) -> bool:
+    """Whether the kid's images overlap the last M / N tile (the plain "np"
+    kids): it starts at M - B_M / N - B_N, a whole tile, so M >= B_M / N >= B_N
+    needs no alignment."""
+    return instance.kernel_tag == "a8w8_mxfp8_co" and instance.co_variant == "np"
+
+
+def _a8w8_mxfp8_k_prepend(instance, layout: str, M: int, N: int, K: int) -> bool:
+    """Whether the plain "np" kid ``instance`` runs its zero-scale K tile first
+    instead of last: the scales then carry 4 zeroed groups in front.
+
+    The kernel rewrites, from exact loads, the 16-byte chunks its copies could
+    not load whole: those at K of a row-major operand when K % 32 != 0, and the
+    one that holds M / N in the last K row of an operand stored [K, M] /
+    [K, N] below one tile (M < B_M / N < B_N) that 16 does not divide. That is
+    cold code only in the last K tile the pipeline runs, which holds K when
+    the K tile count is even; when it is odd the zero-scale tile that
+    completes the pair goes first."""
+    if not _a8w8_mxfp8_overlap(instance) or (-(-K // 128)) % 2 == 0:
+        return False
+    a_t, b_t = layout[0] == "T", layout[1] == "N"
+    return (
+        (K % 32 != 0 and not (a_t and b_t))
+        or (a_t and M < instance.B_M and M % 16 != 0)
+        or (b_t and N < instance.B_N and N % 16 != 0)
+    )
 
 
 def a8w8_mxfp8_kid_runs(
@@ -495,25 +523,31 @@ def a8w8_mxfp8_kid_runs(
     so they may exceed 4 GiB: the 32-bit buffer ranges bound one tile of an
     operand (B_M / B_N rows of K, or B_K rows of a stored [K, M] / [K, N]) and
     its scales, one C tile to 2 GiB (C itself may exceed 4 GiB) and the
-    split-K workspace to 4 GiB. Plain ``np`` kids take any positive M, N and K
-    (the tail image). Every other kid needs K % 32 == 0, N % 16 == 0, and
-    M % 16 == 0 when A is stored [K, M]; the boundary kids ("np", persistent)
-    run a K that is not a multiple of 256 on scales whose 1x32 groups past K
-    are zeroed (see :func:`_a8w8_mxfp8_scale_groups`)."""
-    a_t, b_t = layout.upper()[0] == "T", layout.upper()[1] == "N"
-    # Plain "np" tail images take any positive M, N and K. Every other kid keeps
-    # the alignment the scheduled pipeline was built for. bpreshuffle is not a tail image.
-    plain_np = instance.kernel_tag == "a8w8_mxfp8_co" and instance.co_variant == "np"
-    if a_t and M % 16 and not plain_np:
+    split-K workspace to 4 GiB.
+
+    M and N: the "nob" kids take whole tiles; the others any M with a row-major
+    A, and N % 16 (M % 16 for an A stored [K, M]). The plain "np" kids take any
+    M and any N >= 8: they overlap the last tile of a matrix of a tile or more,
+    and below one tile rewrite the chunks a partial tile cannot load whole.
+    K: a multiple of 256, or of 32 on the boundary kids ("np", persistent),
+    which run it on scales whose 1x32 groups past K are zeroed (see
+    :func:`_a8w8_mxfp8_scale_groups`); any other K on the plain "np" kids,
+    which rewrite the partial last 1x32 group in the kernel."""
+    layout = layout.upper()
+    a_t = layout[0] == "T"
+    overlap = _a8w8_mxfp8_overlap(instance)
+    if min(M, N, K) <= 0:
         return False
-    if K <= 0 or (K % 32 and not plain_np):
+    if K % 32 and not overlap:
         return False
     if K % _MXFP8_K_ALIGN and instance.co_variant not in ("np", ""):
         return False
     limit = (1 << 31) - 1
+    groups = -(-K // 32)
+    b_t = layout[1] == "N"
     for transposed, rows, tile_rows in ((a_t, M, instance.B_M), (b_t, N, instance.B_N)):
         tile_bytes = (instance.B_K + 1) * rows if transposed else tile_rows * K
-        if tile_bytes > limit or rows * ((K + 31) // 32) > limit:
+        if tile_bytes > limit or rows * groups > limit:
             return False
     # C: a whole tile whatever M is (see the launcher's check).
     if 2 * ((instance.B_M - 1) * N + instance.B_N) > limit:
@@ -521,8 +555,14 @@ def a8w8_mxfp8_kid_runs(
     if instance.co_variant == "nob":
         if M % instance.B_M or N % instance.B_N:
             return False
-    elif N % 16 and not plain_np:
-        return False
+    elif overlap:
+        if N < _MXFP8_MIN_N:
+            return False
+    else:
+        # A partial tile reads / stores 16 bytes at a time along N (and along
+        # M of an A stored [K, M]).
+        if N % 16 or (a_t and M % 16):
+            return False
     if instance.co_variant == "sk":
         return split_k <= 1 or (
             K % (split_k * _MXFP8_K_ALIGN) == 0
@@ -534,21 +574,23 @@ def a8w8_mxfp8_kid_runs(
 def _a8w8_mxfp8_scale_groups(K: int) -> int:
     """Scale columns a launch of K reads: K / 32, or for a K that is not a
     multiple of 256 every 1x32 group of the K tile pairs the kernel runs
-    (ceil(K / 256) * 8). The groups past K / 32 must be 0x00 (2^-127): they
-    multiply whatever follows the operands' K bytes, and both scales being
-    zero the products underflow to exactly 0."""
+    (ceil(K / 256) * 8). The groups past ceil(K / 32) must be 0x00 (2^-127):
+    they multiply whatever follows the operands' K bytes, and both scales
+    being zero the products underflow to exactly 0."""
     return K // 32 if K % _MXFP8_K_ALIGN == 0 else -(-K // _MXFP8_K_ALIGN) * 8
 
 
-def _a8w8_mxfp8_scale(scale: Tensor, K: int) -> Tensor:
-    """``scale`` [rows, K / 32] with the zeroed groups of a ragged K appended
-    (a copy of K / 32 bytes per row); returned as is when K is a multiple of
-    256 or the caller already passes every group."""
+def _a8w8_mxfp8_scale(scale: Tensor, K: int, prepend: bool = False) -> Tensor:
+    """``scale`` [rows, ceil(K / 32)] with the zeroed groups of a ragged K
+    appended (a copy of ceil(K / 32) bytes per row); returned as is when K is
+    a multiple of 256 or the caller already passes every group. ``prepend``
+    (see :func:`_a8w8_mxfp8_k_prepend`): 4 of the zeroed groups go in front."""
     groups = _a8w8_mxfp8_scale_groups(K)
     if scale.shape[-1] >= groups:
         return scale
+    lead = 4 if prepend else 0
     padded = scale.new_zeros((*scale.shape[:-1], groups), dtype=torch.uint8)
-    padded[..., : scale.shape[-1]] = scale.view(torch.uint8)
+    padded[..., lead : lead + scale.shape[-1]] = scale.view(torch.uint8)
     return padded.view(scale.dtype)
 
 
@@ -626,20 +668,13 @@ def _launch_a8w8_mxfp8_gemm(
         instance = get_registry(family, arch, cu_num)[resolved_kid]
     m, k = XQ.shape
     n = WQ.shape[0]
-    direction = _mxfp8_direction(XQ, WQ)
-    plain_tail = (
-        family == _A8W8_MXFP8_1X32_FAMILY
-        and direction is not None
-        and (
-            k % 32 != 0
-            or n % 16 != 0
-            or (direction[0] == "T" and m % 16 != 0)
-            or (direction[1] == "N" and n % 16 != 0)
-        )
-    )
     abi_split_k, ws_numel = _a8w8_mxfp8_plan(instance, m, n, k, int(split_k), cu_num)
     if ws_numel and workspace is None:
         workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
+    direction = _mxfp8_direction(XQ, WQ)
+    prepend = direction is not None and _a8w8_mxfp8_k_prepend(
+        instance, direction, m, n, k
+    )
     launch = (
         _opus_gemm_a8w8_mxfp8_bpreshuffle_launch_raw
         if family == _A8W8_MXFP8_1X32_BPRESHUFFLE_FAMILY
@@ -650,8 +685,8 @@ def _launch_a8w8_mxfp8_gemm(
             XQ.unsqueeze(0),
             WQ.unsqueeze(0),
             Y.unsqueeze(0),
-            x_scale if plain_tail else _a8w8_mxfp8_scale(x_scale, k),
-            w_scale if plain_tail else _a8w8_mxfp8_scale(w_scale, k),
+            _a8w8_mxfp8_scale(x_scale, k, prepend),
+            _a8w8_mxfp8_scale(w_scale, k, prepend),
             workspace,
             resolved_kid,
             abi_split_k,
@@ -766,6 +801,33 @@ def _select_a8w8_mxfp8_kid(
     return best[-1]
 
 
+def _a8w8_mxfp8_restored(operand: Tensor, transposed: bool, rows: int) -> Tensor:
+    """Logical [R, K] ``operand`` as a [rows, K] one stored [K, rows]
+    (``transposed``) or [rows, K]: a copy, the rows past R zero."""
+    R, K = operand.shape
+    if operand.stride() == (K, 1):
+        source = operand.view(torch.uint8)
+    else:  # stored [K, R]
+        source = operand.T.view(torch.uint8).T
+    if transposed:
+        stored = torch.zeros((K, rows), dtype=torch.uint8, device=operand.device)
+        stored[:, :R] = source.T
+        return stored.view(operand.dtype).T
+    stored = torch.zeros((rows, K), dtype=torch.uint8, device=operand.device)
+    stored[:R] = source
+    return stored.view(operand.dtype)
+
+
+def _a8w8_mxfp8_scale_rows(scale: Tensor, rows: int) -> Tensor:
+    """``scale`` [R, groups] with zero rows appended up to ``rows`` (a copy);
+    they scale the zero rows of a padded operand."""
+    if scale.shape[0] == rows:
+        return scale
+    padded = scale.new_zeros((rows, scale.shape[1]), dtype=torch.uint8)
+    padded[: scale.shape[0]] = scale.view(torch.uint8)
+    return padded.view(scale.dtype)
+
+
 def gemm_a8w8_mxfp8_opus(
     XQ: Tensor,
     WQ: Tensor,
@@ -782,13 +844,14 @@ def gemm_a8w8_mxfp8_opus(
     read from the strides (see ``_mxfp8_direction``), so pass the transposed
     view of a [K, M] A or of a [K, N] B, never a copy. WQ is not shuffled
     (the shuffle_weight NT input belongs to ``gemm_a8w8_mxfp8_bpreshuffle``).
-    x_scale [M, K/32] and w_scale [N, K/32] are row-major E8M0 in every layout.
-    Output is BF16.
+    x_scale [M, ceil(K/32)] and w_scale [N, ceil(K/32)] are row-major E8M0 in
+    every layout, the last group over the K % 32 elements left. Output is BF16.
 
-    Any positive M, N and K. A stored [K, M] with M % 16 != 0, B stored [K, N]
-    with N % 16 != 0, N % 16 != 0, or K % 32 != 0 runs on the plain np tail
-    image, which masks those tails in the kernel. Scales are [rows, ceil(K/32)];
-    the last group covers K % 32 elements when K is not a multiple of 32.
+    M, N and K are any positive sizes, and the kernels read the operands in
+    place: the last M / N tile overlaps the one before, and the chunks at K (or
+    at M / N of a matrix below one tile) that a copy cannot load whole are
+    rewritten in the kernel. Only an N below 8 costs copies per call: B, its
+    scale and the output are zero-padded to 8 columns (all tiny).
 
     ``kernelId`` runs that kid (split-K kids pick their split); otherwise one
     is picked by shape.
@@ -807,26 +870,46 @@ def gemm_a8w8_mxfp8_opus(
     N = int(WQ.shape[0])
     if int(WQ.shape[1]) != K:
         raise ValueError(f"XQ is [{M}, {K}] but WQ is {tuple(WQ.shape)}")
+    if min(M, N, K) <= 0:
+        raise ValueError(f"gemm_a8w8_mxfp8_opus needs M, N, K > 0, got {M}, {N}, {K}")
     groups = -(-K // 32)
     if tuple(x_scale.shape) != (M, groups) or tuple(w_scale.shape) != (N, groups):
         raise ValueError(
             f"x_scale / w_scale must be [{M}, {groups}] / [{N}, {groups}] for K={K}, "
             f"got {tuple(x_scale.shape)} / {tuple(w_scale.shape)}"
         )
-    if out is None:
-        out = torch.empty((M, N), dtype=dtype, device=XQ.device)
-    elif tuple(out.shape) != (M, N) or out.dtype != dtype:
+    if out is not None and (tuple(out.shape) != (M, N) or out.dtype != dtype):
         raise ValueError(
             f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
         )
+
+    # The kernels store C 16 bytes (8 columns) at a time.
+    run_n = max(N, _MXFP8_MIN_N)
+    if run_n != N:
+        WQ = _a8w8_mxfp8_restored(WQ, direction[1] == "N", run_n)
+        w_scale = _a8w8_mxfp8_scale_rows(w_scale, run_n)
+    padded_out = run_n != N
+    if padded_out or out is None:
+        Y = torch.empty((M, run_n), dtype=dtype, device=XQ.device)
+    else:
+        Y = out
+
     if kernelId is None:
         arch, cu_num = _device_arch_and_cu(XQ.device)
-        kernelId = _select_a8w8_mxfp8_kid(direction, M, N, K, arch, cu_num)
+        kernelId = _select_a8w8_mxfp8_kid(direction, M, run_n, K, arch, cu_num)
         if kernelId is None:
             raise ValueError(
-                f"no {direction} MXFP8 1x32 kernel supports M={M}, N={N}, K={K} on {arch}"
+                f"no {direction} MXFP8 1x32 kernel supports M={M}, N={N}, K={K} on {arch}: "
+                "one tile's view of A / B and the scales of an operand must each stay "
+                "below 2**31 bytes"
             )
-    return _launch_a8w8_mxfp8_gemm(XQ, WQ, out, x_scale, w_scale, kid=int(kernelId))
+    _launch_a8w8_mxfp8_gemm(XQ, WQ, Y, x_scale, w_scale, kid=int(kernelId))
+    if not padded_out:
+        return Y
+    if out is not None:
+        out.copy_(Y[:, :N])
+        return out
+    return Y[:, :N].contiguous()
 
 
 def _validate_a8w8_mxscale_bmm_tensors(

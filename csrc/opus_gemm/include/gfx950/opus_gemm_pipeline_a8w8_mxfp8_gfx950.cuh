@@ -392,7 +392,6 @@ __device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, cons
         g.template async_load<VEC>(base, gofs[decltype(i)::value] - io, s_os, opus::number<io>{});
     });
 }
-
 // sched_group_barrier masks (LLVM AMDGPU)
 constexpr int SCHED_VALU = 0x002;
 constexpr int SCHED_MFMA = 0x008;
@@ -633,9 +632,25 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     // reads what follows its K bytes (the next row, or zero past its range).  Either way the host passes 0x00 scales
     // (2^-127) for the 1x32 groups past K, on A and on B, so those products underflow to exactly 0.
     const int loops = T::SPLITK ? kargs.k / split_k / T::B_K : (kargs.k + 2 * T::B_K - 1) / (2 * T::B_K) * 2;
-    const int row = block_m * T::B_M;
-    const int col = block_n * T::B_N;
+    // OVERLAP: the last M / N tile of a matrix of at least one tile starts at M - B_M / N - B_N, so it is a whole tile
+    // (no M % 16 / N % 16 needed); the rows / columns it shares with the tile before are computed twice, with the same
+    // result.  A matrix smaller than a tile keeps the partial tile below.
+    const int row0 = block_m * T::B_M, col0 = block_n * T::B_N;
+    const int row = T::OVERLAP && kargs.m >= T::B_M && row0 > kargs.m - T::B_M ? kargs.m - T::B_M : row0;
+    const int col = T::OVERLAP && kargs.n >= T::B_N && col0 > kargs.n - T::B_N ? kargs.n - T::B_N : col0;
     const int batch_id = TILE_LIST ? tile_id / tiles_per_batch : static_cast<int>(block_id_z());
+    // OVERLAP, K % 32 != 0 with a row-major operand: the last 1x32 group is partial.  A row-major operand is copied in
+    // 16-byte K chunks, so the K tile that holds K gets what follows a row's K bytes (the next row), and in the
+    // operand's last row the chunk that holds K is rejected whole by the buffer bounds check.  fix_k_tail below
+    // rewrites those chunks from exact loads once that tile has landed, which is cold code only if the tile is the last
+    // one the pipeline runs.  It is when the K tile count is even; when it is odd the zero-scale tile that
+    // completes the pair goes first instead of last (k_pre, below): pipeline tile p is K tile p - 1, the scales carrying 4 zeroed
+    // groups in front (the host builds them so).  Tile 0 then reads the 128 bytes before each row of a row-major operand
+    // (the row before, or nothing: the offset is out of range) and K tile 0 once more of one stored [K, M] / [K, N].
+    constexpr bool ROW_A = !T::A_T, ROW_B = !T::B_T;
+    constexpr bool K_FIX = T::OVERLAP && (ROW_A || ROW_B);
+    const int k_tiles = (kargs.k + T::B_K - 1) / T::B_K;
+    const bool k_ragged = K_FIX && kargs.k % 32 != 0;
     // Split-K: this block's K segment starts at K tile kt0; the A / B / scale bases below are moved there.
     const int k_split = T::SPLITK ? static_cast<int>(block_id_x()) % split_k : 0;
     const int kt0 = k_split * loops;
@@ -658,6 +673,14 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     // columns past N are masked per 16-byte store.  A_T / B_T: the columns past M / N of a k row read the next k row (only
     // C rows / columns past M / N use them, and those are not stored); the range ends with the matrix.
     const int rows_in = T::BOUNDARY ? kargs.m - row : T::B_M, cols_in = T::BOUNDARY ? kargs.n - col : T::B_N;
+    // OVERLAP, a matrix below one tile (M < B_M / N < B_N, so a partial tile) that 16 does not divide, of an operand
+    // stored [K, M] / [K, N]: it is copied in 16-byte chunks along M / N, and in the last K row the chunk that holds
+    // M / N is rejected whole by the buffer bounds check (it ends past the operand).  fix_t_tail below rewrites that
+    // chunk in the last K tile, which -- as for a ragged K -- is the last pipeline tile under k_pre.
+    const bool a_part = T::OVERLAP && T::A_T && rows_in < T::B_M && rows_in % 16 != 0;
+    const bool b_part = T::OVERLAP && T::B_T && cols_in < T::B_N && cols_in % 16 != 0;
+    const bool k_pre = (k_ragged || a_part || b_part) && (k_tiles & 1) != 0;
+    const int k_bias = k_pre ? -T::B_K_BYTES : 0;
     // A / B are based in 64 bits so that the 32-bit buffer offsets cover one tile whatever the size of the operand (as C
     // below).  Row-major A [M, K] / B [N, K] (shuffled B too): the base is the tile's first row and the offsets span its
     // B_M / B_N rows of K; the range is what is left of the operand, saturated to 32 bits (only a last, ragged tile ends
@@ -772,7 +795,7 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     // B_M < 256: the HALF_B_M / 16 m-groups fill the low slots' m-groups; a slot of m-group >= HALF_B_M / 16 is never
     // read and copies m-group (that - (8 - HALF_B_M / 16)) of the tile instead (same cache lines, no extra traffic).
     const int tt_w = wave_id_n * 2 + wave_id_m;
-    auto prefetch_a = [&](int stage, int tile, int half_tile_m) {
+    auto prefetch_a = [&](int stage, int tile, int half_tile_m, bool step = true) {
         if constexpr (T::A_T) {
             char* const base = reinterpret_cast<char*>(s_a.ptr) + sa_offset(stage, half_tile_m) + tt_w * 4 * T::smem_linear_wave_a;
             const int kr = lane_id / 8, slot = lane_id % 8;
@@ -786,14 +809,16 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
                 const int gofs = (tt_w * 32 + i * 8 + kr) * kargs.stride_a + (MG == 8 || mg < MG ? mg : mg - (8 - MG)) * T::VEC_A;
                 g_at.template async_load<T::VEC_A>(base, gofs - io, ga_offset(half_tile_m, tile), opus::number<io>{});
             });
-            if (half_tile_m == 1) { a_k_base += a_k_step; a_k_left -= a_k_step; }   // next K tile
+            if (half_tile_m == 1 && step) { a_k_base += a_k_step; a_k_left -= a_k_step; }   // next K tile
         } else {
-            async_load_imm<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(stage, half_tile_m), ga_offset(half_tile_m, tile));
+            // k_bias rides in SOFFSET: a negative VGPR offset is rejected whatever SOFFSET adds.
+            async_load_imm<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(stage, half_tile_m),
+                                     ga_offset(half_tile_m, tile) + (K_FIX ? k_bias : 0));
         }
     };
     // B_T copy: prefetch_a's A_T copy with wave w = wave_m * 2 + wave_n and n-groups of HALF_B_N / 16.
     const int nn_w = wave_id_m * 2 + wave_id_n;
-    auto prefetch_b = [&](int stage, int tile, int half_tile_n) {
+    auto prefetch_b = [&](int stage, int tile, int half_tile_n, bool step = true) {
         if constexpr (T::B_T) {
             char* const base = reinterpret_cast<char*>(s_b.ptr) + sb_offset(stage, half_tile_n) + nn_w * 4 * T::smem_linear_wave_b;
             const int kr = lane_id / 8, slot = lane_id % 8;
@@ -807,10 +832,121 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
                 const int gofs = (nn_w * 32 + i * 8 + kr) * kargs.stride_b + (NG == 8 || ng < NG ? ng : ng - (8 - NG)) * T::VEC_B;
                 g_bt.template async_load<T::VEC_B>(base, gofs - io, gb_offset(half_tile_n, tile), opus::number<io>{});
             });
-            if (half_tile_n == 1) { b_k_base += b_k_step; b_k_left -= b_k_step; }   // next K tile
+            if (half_tile_n == 1 && step) { b_k_base += b_k_step; b_k_left -= b_k_step; }   // next K tile
         } else {
-            async_load_imm<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n), gb_offset(half_tile_n, tile));
+            async_load_imm<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n),
+                                     gb_offset(half_tile_n, tile) + (K_FIX ? k_bias : 0));
         }
+    };
+    // fix_k_tail(dst_a, dst_b): rewrite the row-major operands' copy of the last pipeline tile (K tile k_tiles - 1) in
+    // its LDS stage, through the views the tile is read with afterwards.  A lane's 16-byte K chunk holds `valid` bytes
+    // below K: 16 (rewritten as it is), 0 (zeroed) or, in the chunk that holds K, K % 16 -- zeroed, then filled from
+    // exact 8 / 4 / 2 / 1-byte loads, which never reach past K and so are never rejected.  Every lane runs the same
+    // loads and stores and only its global offset tells the three apart (an offset past the range loads zero): no
+    // per-lane branch, no shift and one piece in registers at a time, as the 256x256 NT image has nothing to spare
+    // (either of the first two spills it through the main loop).
+    const int k_tail = kargs.k - (k_tiles - 1) * T::B_K;
+    constexpr int K_OOB = -1;                                   // byte offset 2^32 - 1: no load at it fits a range
+    auto fix_k_chunk = [&](auto& g, auto& dst, int valid, int g_ofs, int s_ofs) __attribute__((always_inline)) {
+        store<16>(dst, load<16>(g, valid == 16 ? g_ofs : K_OOB), s_ofs);
+        __builtin_amdgcn_sched_barrier(0);
+        // The pieces of the chunk that holds K (valid == k_tail % 16); a chunk of 16 rewrites its own bytes.
+        auto piece = [&](int done) { return valid == 0 ? K_OOB : g_ofs + done; };
+        int done = 0;
+        if (k_tail & 8) { store<8>(dst, load<8>(g, piece(0)), s_ofs); done = 8; __builtin_amdgcn_sched_barrier(0); }
+        if (k_tail & 4) { store<4>(dst, load<4>(g, piece(done)), s_ofs + done); done += 4; __builtin_amdgcn_sched_barrier(0); }
+        if (k_tail & 2) { store<2>(dst, load<2>(g, piece(done)), s_ofs + done); done += 2; __builtin_amdgcn_sched_barrier(0); }
+        if (k_tail & 1) { store<1>(dst, load<1>(g, piece(done)), s_ofs + done); __builtin_amdgcn_sched_barrier(0); }
+    };
+    auto fix_k_tail = [&](auto& dst_a, auto& dst_b) __attribute__((always_inline)) {
+        const int tile = loops - 1;
+        // The lane id from mbcnt over an opaque mask: every lane-dependent offset below is computed here, instead of
+        // being shared with the copies' and kept in VGPRs across the main loop.
+        unsigned int fix_mask = ~0u;
+        asm volatile("" : "+s"(fix_mask));
+        const int lane = static_cast<int>(__builtin_amdgcn_mbcnt_hi(fix_mask, __builtin_amdgcn_mbcnt_lo(fix_mask, 0u)));
+        auto valid_bytes = [&](int k_slot) {                  // bytes of the lane's K chunk below K, 0 .. 16
+            const int left = k_tail - k_slot * 16;
+            return left < 0 ? 0 : left > 16 ? 16 : left;
+        };
+        if constexpr (ROW_A) {
+            // K slot of the lane's chunk, as make_layout_ga.
+            const int valid = valid_bytes((lane % 8) ^ (((lane / 8) ^ (wave_id_m << 2)) & 7));
+            const auto gofs = opus::layout_to_offsets<T::VEC_A>(make_layout_ga<T>(lane, wave_id_m, wave_id_n, kargs.stride_a));
+            opus::static_for<2>([&](auto half_) {
+                constexpr int half = decltype(half_)::value;
+                const auto sofs = opus::layout_to_offsets<T::VEC_A>(u_sa + sa_offset(0, half));
+                opus::static_for<T::a_buffer_load_insts>([&](auto i_) {
+                    constexpr int i = decltype(i_)::value;
+                    fix_k_chunk(g_a, dst_a, valid, gofs[i] + k_bias + ga_offset(half, tile), sofs[i] + lane * 16);
+                });
+            });
+        }
+        if constexpr (ROW_B) {
+            const int valid = valid_bytes((lane % 8) ^ (((lane / 8) ^ (wave_id_n << 2)) & 7));
+            const auto gofs = opus::layout_to_offsets<T::VEC_B>(make_layout_gb<T>(lane, wave_id_m, wave_id_n, kargs.stride_b));
+            opus::static_for<2>([&](auto half_) {
+                constexpr int half = decltype(half_)::value;
+                const auto sofs = opus::layout_to_offsets<T::VEC_B>(u_sb + sb_offset(0, half));
+                opus::static_for<T::b_buffer_load_insts>([&](auto i_) {
+                    constexpr int i = decltype(i_)::value;
+                    fix_k_chunk(g_b, dst_b, valid, gofs[i] + k_bias + gb_offset(half, tile), sofs[i] + lane * 16);
+                });
+            });
+        }
+        s_waitcnt_lgkmcnt(0_I);
+        __builtin_amdgcn_s_barrier();
+    };
+    // fix_t_tail(dst_a, dst_b): the chunk that holds M / N in the last K row of an operand stored [K, M] / [K, N]
+    // (a_part / b_part), rewritten in the last K tile's LDS stage as fix_k_tail does: zeroed, then filled from exact
+    // 8 / 4 / 2 / 1-byte loads.  Every other chunk is rewritten as it is.
+    auto fix_t_chunk = [&](auto& g, auto& dst, bool hit, int rem, int g_ofs, int s_ofs) __attribute__((always_inline)) {
+        store<16>(dst, load<16>(g, hit ? K_OOB : g_ofs), s_ofs);
+        __builtin_amdgcn_sched_barrier(0);
+        int done = 0;
+        if (rem & 8) { store<8>(dst, load<8>(g, g_ofs), s_ofs); done = 8; __builtin_amdgcn_sched_barrier(0); }
+        if (rem & 4) { store<4>(dst, load<4>(g, g_ofs + done), s_ofs + done); done += 4; __builtin_amdgcn_sched_barrier(0); }
+        if (rem & 2) { store<2>(dst, load<2>(g, g_ofs + done), s_ofs + done); done += 2; __builtin_amdgcn_sched_barrier(0); }
+        if (rem & 1) { store<1>(dst, load<1>(g, g_ofs + done), s_ofs + done); __builtin_amdgcn_sched_barrier(0); }
+    };
+    auto fix_t_tail = [&](auto& dst_a, auto& dst_b) __attribute__((always_inline)) {
+        unsigned int fix_mask = ~0u;
+        asm volatile("" : "+s"(fix_mask));
+        const int lane = static_cast<int>(__builtin_amdgcn_mbcnt_hi(fix_mask, __builtin_amdgcn_mbcnt_lo(fix_mask, 0u)));
+        const int kr = lane / 8, slot = lane % 8;
+        // The copies stepped the K tile base past the last K tile: one step back.  Offsets as prefetch_a / prefetch_b.
+        if constexpr (T::A_T) {
+            if (a_part) {
+                auto g_at = make_gmem(a_k_base - a_k_step, range_u32(a_k_left + a_k_step));
+                opus::static_for<2>([&](auto half_) { opus::static_for<4>([&](auto i_) {
+                    constexpr int half = decltype(half_)::value, i = decltype(i_)::value;
+                    constexpr int MG = T::HALF_B_M / 16;
+                    const int mg = slot ^ (((kr >> 1) ^ (((i >> 1) & 1) * 4)) & 7);
+                    const int col = half * T::HALF_B_M + (MG == 8 || mg < MG ? mg : mg - (8 - MG)) * T::VEC_A;
+                    const int k_row = tt_w * 32 + i * 8 + kr;
+                    fix_t_chunk(g_at, dst_a, k_row == k_tail - 1 && col < rows_in && col + 16 > rows_in, rows_in,
+                                k_row * kargs.stride_a + col,
+                                sa_offset(0, half) + (tt_w * 4 + i) * T::smem_linear_wave_a + lane * 16);
+                }); });
+            }
+        }
+        if constexpr (T::B_T) {
+            if (b_part) {
+                auto g_bt = make_gmem(b_k_base - b_k_step, range_u32(b_k_left + b_k_step));
+                opus::static_for<2>([&](auto half_) { opus::static_for<4>([&](auto i_) {
+                    constexpr int half = decltype(half_)::value, i = decltype(i_)::value;
+                    constexpr int NG = T::HALF_B_N / 16;
+                    const int ng = slot ^ (((kr >> 1) ^ (((i >> 1) & 1) * 4)) & 7);
+                    const int col = half * T::HALF_B_N + (NG == 8 || ng < NG ? ng : ng - (8 - NG)) * T::VEC_B;
+                    const int k_row = nn_w * 32 + i * 8 + kr;
+                    fix_t_chunk(g_bt, dst_b, k_row == k_tail - 1 && col < cols_in && col + 16 > cols_in, cols_in,
+                                k_row * kargs.stride_b + col,
+                                sb_offset(0, half) + (nn_w * 4 + i) * T::smem_linear_wave_b + lane * 16);
+                }); });
+            }
+        }
+        s_waitcnt_lgkmcnt(0_I);
+        __builtin_amdgcn_s_barrier();
     };
     auto prefetch_sfa = [&](int panel_k_begin, int buf) {
         async_load<T::VEC_GLOBAL_SCALE>(g_sfa, s_sfa.ptr, u_gsfa, u_ssfa + ssfa_offset(buf, 0), gsfa_offset(panel_k_begin));
@@ -940,113 +1076,6 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
         body(rd_a, rd_b, rd_sfa, rd_sfb);
     };
 
-    // Tail image: any positive M, N, K. Same LDS image and MFMA as the scheduled pipeline, but each K tile is
-    // copied synchronously and bytes past K / M / N are zero. The scheduled pipeline below is the TAIL=false image.
-    if constexpr (T::TAIL) {
-        static_assert(T::MODE == 1, "tail images are one tile per block");
-        constexpr int frags_tail = T::E_M * T::E_N;
-        const int k_tiles = (kargs.k + T::B_K - 1) / T::B_K;
-        const int scale_cols = (kargs.k + T::GROUP_K - 1) / T::GROUP_K;
-        const int k_rows = rows_in < T::B_M ? rows_in : T::B_M;
-        const int n_rows = cols_in < T::B_N ? cols_in : T::B_N;
-        // Whole-operand views. A stored [K, M] is addressed from column `row`; B stored [K, N] from column `col`.
-        const unsigned a_span = T::A_T ? range_u32(static_cast<long>(kargs.k) * kargs.stride_a - row)
-                                       : range_u32(static_cast<long>(k_rows) * kargs.stride_a);
-        const unsigned b_span = T::B_T ? range_u32(static_cast<long>(kargs.k) * kargs.stride_b - col)
-                                       : range_u32(static_cast<long>(n_rows) * kargs.stride_b);
-        auto gA = make_gmem(a_base, a_span);
-        auto gB = make_gmem(b_base, b_span);
-        auto load16 = [&](auto& g, int elem_row, int elem_fast, int stride, int row_limit, int fast_limit) {
-            opus::vector_t<opus::u8_t, 16> v{};
-#pragma unroll 1
-            for (int b = 0; b < 16; ++b) {
-                const int f = elem_fast + b;
-                if (elem_row >= 0 && elem_row < row_limit && f >= 0 && f < fast_limit) {
-                    auto loaded = g.template load<1>(elem_row * stride + f);
-                    v[b] = __builtin_bit_cast(opus::u8_t, loaded);
-                }
-            }
-            return v;
-        };
-        // 16 K elements of one column, stride apart: A stored [K, M] / B stored [K, N].
-        auto load16_k = [&](auto& g, int k_start, int col, int stride, int k_limit, int col_limit) {
-            opus::vector_t<opus::u8_t, 16> v{};
-            if (col < 0 || col >= col_limit) return v;
-#pragma unroll 1
-            for (int b = 0; b < 16; ++b) {
-                const int kk = k_start + b;
-                if (kk >= 0 && kk < k_limit) {
-                    auto loaded = g.template load<1>(kk * stride + col);
-                    v[b] = __builtin_bit_cast(opus::u8_t, loaded);
-                }
-            }
-            return v;
-        };
-        auto as_op = [&](const opus::vector_t<opus::u8_t, 16>& c0, const opus::vector_t<opus::u8_t, 16>& c1) {
-            return __builtin_shufflevector(__builtin_bit_cast(chunk16_t, c0), __builtin_bit_cast(chunk16_t, c1), 0, 1, 2, 3, 4, 5, 6, 7);
-        };
-        auto scale_byte = [&](auto& g, int elem_row, int col, int stride, int row_limit, int col_limit) -> unsigned {
-            if (elem_row < 0 || elem_row >= row_limit || col < 0 || col >= col_limit) return 0u;
-            auto loaded = g.template load<1>(elem_row * stride + col);
-            return __builtin_bit_cast(opus::u8_t, loaded);
-        };
-        const int lane_row = lane_id % T::W_M;
-        const int lane_k = lane_id / T::W_M;
-#pragma clang loop unroll(disable)
-        for (int kt = 0; kt < k_tiles; ++kt) {
-            opus::static_for<2>([&](auto half_) {
-                constexpr int half = decltype(half_)::value;
-                opus::static_for<T::E_M>([&](auto e_) {
-                    constexpr int e = decltype(e_)::value;
-                    const int r = half * T::HALF_B_M + e * (T::T_M * T::W_M) + wave_id_m * T::W_M + lane_row;
-                    const int k0 = kt * T::B_K + 16 * lane_k;
-                    const int k1 = k0 + 64;
-                    opus::vector_t<opus::u8_t, 16> c0, c1;
-                    if constexpr (!T::A_T)
-                        c0 = load16(gA, r, k0, kargs.stride_a, k_rows, kargs.k),
-                        c1 = load16(gA, r, k1, kargs.stride_a, k_rows, kargs.k);
-                    else
-                        c0 = load16_k(gA, k0, r, kargs.stride_a, kargs.k, k_rows),
-                        c1 = load16_k(gA, k1, r, kargs.stride_a, kargs.k, k_rows);
-                    v_a[half][e] = as_op(c0, c1);
-                });
-                opus::static_for<T::E_N>([&](auto e_) {
-                    constexpr int e = decltype(e_)::value;
-                    const int r = half * T::HALF_B_N + e * (T::T_N * T::W_N) + wave_id_n * T::W_N + lane_row;
-                    const int k0 = kt * T::B_K + 16 * lane_k;
-                    const int k1 = k0 + 64;
-                    opus::vector_t<opus::u8_t, 16> c0, c1;
-                    if constexpr (!T::B_T)
-                        c0 = load16(gB, r, k0, kargs.stride_b, n_rows, kargs.k),
-                        c1 = load16(gB, r, k1, kargs.stride_b, n_rows, kargs.k);
-                    else
-                        c0 = load16_k(gB, k0, r, kargs.stride_b, kargs.k, n_rows),
-                        c1 = load16_k(gB, k1, r, kargs.stride_b, kargs.k, n_rows);
-                    v_b[half][e] = as_op(c0, c1);
-                });
-                unsigned sa = 0, sb = 0;
-                opus::static_for<4>([&](auto e_) {
-                    constexpr int e = decltype(e_)::value;
-                    const int ra = half * T::HALF_B_M + e * 32 + wave_id_m * T::W_M + lane_row;
-                    const int rb = half * T::HALF_B_N + e * 32 + wave_id_n * T::W_N + lane_row;
-                    const int kg = kt * T::NUM_KGROUPS + lane_k;
-                    sa |= scale_byte(g_sfa, ra, kg, kargs.stride_sfa, k_rows, scale_cols) << (8 * e);
-                    sb |= scale_byte(g_sfb, rb, kg, kargs.stride_sfb, n_rows, scale_cols) << (8 * e);
-                });
-                v_sfa[half][0] = sa;
-                v_sfb[half][0] = sb;
-            });
-            opus::static_for<2>([&](auto hm_) { opus::static_for<2>([&](auto hn_) {
-                constexpr int hm = decltype(hm_)::value, hn = decltype(hn_)::value;
-                opus::static_for<frags_tail>([&](auto i) {
-                    constexpr int m = decltype(i)::value / T::E_N, n = decltype(i)::value % T::E_N;
-                    mma_scale_one<T, m, n, c_reg<T, hm, hn, m, n>()>(
-                        mma, v_a[hm][m], v_b[hn][n], v_c[hm][hn][m * T::E_N + n], v_sfa[hm][0], v_sfb[hn][0]);
-                });
-            }); });
-        }
-    }
-    if constexpr (!T::TAIL) {
     // ===== Prologue =====
     constexpr int frags = T::E_M * T::E_N;   // 16 (m, n) steps per quadrant, 2 MFMAs each
     // Issue tile 0 and scale panel 0, then tile 1 and panel 1 (tile 2, 3); wait only for
@@ -1055,8 +1084,8 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     // "C00 of tile t is done".
     prefetch_a(0, 0, 0);
     prefetch_b(0, 0, 0);
-    prefetch_a(0, 0, 1);
-    prefetch_b(0, 0, 1);
+    prefetch_a(0, 0, 1, !k_pre);   // k_pre: pipeline tile 1 is K tile 0 again
+    prefetch_b(0, 0, 1, !k_pre);
     prefetch_sfa(0, 0);
     prefetch_sfb(0, 0);
     if (loops > 1) {
@@ -1672,6 +1701,16 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
             s_waitcnt_vmcnt(0_I);
             __builtin_amdgcn_s_barrier();
             __builtin_amdgcn_sched_barrier(0);
+            // Tile t+1 is the last one (loops is even) and holds K: rewrite the chunks the copies could not load whole.
+            if constexpr (T::OVERLAP) {
+                if constexpr (K_FIX) {
+                    if (k_ragged) fix_k_tail(rd_a, rd_b);
+                }
+                if constexpr (T::A_T || T::B_T) {
+                    if (a_part || b_part) fix_t_tail(rd_a, rd_b);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
 
             // C01(t) + scales and B0 of tile t+1.
             load_sfa(rd_sfa, sf_rd, (tile + 1) & 7);
@@ -1733,7 +1772,6 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
         sched_plain<T>();
         __builtin_amdgcn_sched_barrier(0);
     }
-    }   // !T::TAIL: scheduled K pipeline. A tail image already accumulated v_c.
 
     // 3. Write back C (bf16) through LDS, as opus_gemm_pipeline_a8w8_blockscale_mxscale_
     //    bpreshuffle_4wave_pin_agpr_gfx950 (PR 6696, Output::lds).  A wave owns only 16
@@ -1757,30 +1795,19 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     // thread has the same column (BLOCK_SIZE * 8 a multiple of HALF_B_N) the offset is computed once per quadrant.
     constexpr int C_OOB = 0x40000000;
     constexpr bool C_COL_FIXED = (T::BLOCK_SIZE * VEC_OUT) % T::HALF_B_N == 0;
+    // OVERLAP, a partial N tile that 8 does not divide (N >= 8): the store that would cross N is moved back to end at
+    // N, rewriting the columns before it with the same values.
+    auto c_column = [&](int c) { return T::OVERLAP && c < cols_in && c + VEC_OUT > cols_in ? cols_in - VEC_OUT : c; };
     auto copy_output_bf16 = [&](int half_tile_m, int half_tile_n) {
         const int oob_q = T::BOUNDARY && C_COL_FIXED &&
                           (output_thread_id * VEC_OUT) % T::HALF_B_N + half_tile_n * T::HALF_B_N >= cols_in ? C_OOB : 0;
         opus::static_for<T::HALF_B_M * T::HALF_B_N / (T::BLOCK_SIZE * VEC_OUT)>([&](auto i) {   // 8
             const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
             const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
-            const int c = linear % T::HALF_B_N + half_tile_n * T::HALF_B_N;
+            const int c = c_column(linear % T::HALF_B_N + half_tile_n * T::HALF_B_N);
             const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + c);
-            if constexpr (T::TAIL) {
-                // A store of 8 bf16 that starts inside N and ends past it would spill into the next row.
-                if (r < rows_in && c < cols_in) {
-                    if (c + VEC_OUT <= cols_in) {
-                        store<VEC_OUT>(g_c, value, r * kargs.stride_c + c, 0, opus::number<2>{});
-                    } else {
-#pragma unroll 1
-                        for (int j = 0; j < VEC_OUT; ++j)
-                            if (c + j < cols_in)
-                                store<1>(g_c, value[j], r * kargs.stride_c + c + j, 0, opus::number<2>{});
-                    }
-                }
-            } else {
-                const int oob = C_COL_FIXED ? oob_q : (T::BOUNDARY && c >= cols_in ? C_OOB : 0);
-                store<VEC_OUT>(g_c, value, r * kargs.stride_c + c + oob, 0, opus::number<2>{});
-            }
+            const int oob = C_COL_FIXED ? oob_q : (T::BOUNDARY && c >= cols_in ? C_OOB : 0);
+            store<VEC_OUT>(g_c, value, r * kargs.stride_c + c + oob, 0, opus::number<2>{});
         });
     };
     // fp32 accumulators -> bf16 -> LDS, then sync and copy that quadrant out.

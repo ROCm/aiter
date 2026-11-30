@@ -98,7 +98,6 @@ from opus_gemm_common import (
     a8w8_mxfp8_bpreshuffle_co_kernels_declared,
     a8w8_mxfp8_co_images,
     a8w8_mxfp8_co_kernels_declared,
-    a8w8_mxfp8_co_tail_images,
     a8w8_mxfp8_co_traits_args,
     gfx950_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
@@ -894,7 +893,7 @@ def build_one_a8w8_mxfp8(item, args, llvm_bin, workdir):
     from codegen import gen_instances_gfx950 as gfx950
 
     kid, k, layout, symbol = item
-    traits_args = a8w8_mxfp8_co_traits_args(k, layout, tail="_tail_" in symbol)
+    traits_args = a8w8_mxfp8_co_traits_args(k, layout)
     stub_path = os.path.join(workdir, f"{symbol}.cc")
     with open(stub_path, "w") as f:
         f.write(
@@ -1109,10 +1108,7 @@ def main():
             (kid, k, layout, symbol)
             for kid, k in table.items()
             if kid in selected
-            for layout, symbol in (
-                *a8w8_mxfp8_co_images(k),
-                *a8w8_mxfp8_co_tail_images(k),
-            )
+            for layout, symbol in a8w8_mxfp8_co_images(k)
         ]
     if not instances:
         raise SystemExit(f"build_co: no pre-compiled entries for {args.arch}")

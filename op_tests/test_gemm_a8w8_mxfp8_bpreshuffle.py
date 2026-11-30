@@ -14,7 +14,8 @@ gfx950 also checks the OPUS MXFP8 1x32 backends: every kid of a8w8_mxfp8
 (plain NT / NN / TT / TN) and of a8w8_mxfp8_bpreshuffle (NT, shuffled B)
 (split-K kids at S = 2 / 4), the public route of a libtype "opus" tuned row
 (injected, not read from the production CSVs), outputs and operands of 4 GiB
-and more, K that is not a multiple of 256, any positive M / N / K through the plain API, the
+and more, K that is not a multiple of 256, overlapped last M / N tiles, any
+positive M / N / K through the plain API, the
 shapes the launchers must reject and the gemm_a8w8_mxfp8_opus API.
 """
 
@@ -135,14 +136,25 @@ DEFAULT_OPUS_MNK = [
     (304, 400, 288),
     (1008, 528, 1152),
     (48, 272, 96),
+    # M / N that 16 does not divide: the plain "np" kids' overlapped last tile,
+    # and a partial tile (below every tile width) with an odd K tile count.
+    (1023, 1029, 768),
+    (263, 1001, 288),
+    (100, 121, 384),
 ]
 # A 4 GiB C: a 32-bit buffer range over all of C wraps here, so these need the
 # kernel's per-tile 64-bit C base (and fault or drop rows without it).
 DEFAULT_OPUS_LARGE_MNK = [(32768, 65536, 256)]
-# A / B over 4 GiB (tile-aligned, so the "nob" kid runs them too): 32-bit
-# offsets from the start of the operand wrap here, so these need the kernel's
-# 64-bit base per tile (row-major operand) or per K tile (stored [K, M] / [K, N]).
-DEFAULT_OPUS_LARGE_AB_MNK = [(1050624, 256, 4096), (256, 1050624, 4096)]
+# A / B over 4 GiB: 32-bit offsets from the start of the operand wrap here, so
+# these need the kernel's 64-bit base per tile (row-major operand) or per K tile
+# (stored [K, M] / [K, N]). Tile-aligned (the "nob" kid runs them too) and with
+# an M / N that 16 does not divide (the "np" kid's overlapped last tile).
+DEFAULT_OPUS_LARGE_AB_MNK = [
+    (1050624, 256, 4096),
+    (256, 1050624, 4096),
+    (1050625, 257, 4096),
+    (257, 1050625, 4096),
+]
 OPUS_LAYOUTS = ["NT", "NN", "TT", "TN"]
 PLAIN, BPRESHUFFLE = "a8w8_mxfp8", "a8w8_mxfp8_bpreshuffle"
 
@@ -375,13 +387,13 @@ def check_opus_rejects():
     xq, x_scale, _, w_scale, _, b = opus_inputs(304, 416, 768, "NT")
     padded = torch.empty(304, 768 + 64, dtype=xq.dtype)[:, :768]
     padded.copy_(xq)
-    # A stored [K, M] needs M % 16; 312 % 16 = 8.
-    _, x_scale_t, _, w_scale_t, a_t, b_t = opus_inputs(312, 416, 768, "TT")
+    # The "np" kids store C 16 bytes at a time: N >= 8 (the API pads below).
+    _, x_scale_t, _, w_scale_t, a_t, b_t = opus_inputs(120, 4, 768, "TT")
     # The bpreshuffle family has the NT image only.
     _, _, _, _, a_nn, b_nn = opus_inputs(304, 416, 768, "NN")
     cases = {
         "non-dense XQ strides": (padded, b, x_scale, w_scale, PLAIN, np_kid, 0),
-        "A stored [K, M] with M % 16": (
+        "N below 8": (
             a_t,
             b_t,
             x_scale_t,
@@ -475,8 +487,8 @@ def check_opus_api():
         y.data_ptr() == out.data_ptr() and err == 0
     ), f"kernelId {sk} + out: err {err}"
     rows.append({"case": "kernelId (split-K) + out", "kid": sk, "ok": True})
-    # K % 32 != 0: ceil(K / 32) scale groups, the last one over K % 32 elements
-    # (the API zero-pads the operands to whole groups).
+    # K % 32 != 0: ceil(K / 32) scale groups, the last one over K % 32 elements,
+    # read in place (the kernel rewrites the row-major chunks at K).
     m, n, k = 304, 416, 1025
     groups = -(-k // 32)
 
@@ -500,8 +512,21 @@ def check_opus_api():
         err = checkAllclose(ref, y.float(), printLog=False)
         assert err == 0, f"API {layout} K={k}: err {err}"
         rows.append({"case": f"K={k} {layout}", "kid": None, "ok": True})
-    # Any M / N / K on every plain layout: the tail image masks the edges.
-    for m, n, k in ((17, 17, 17), (24, 40, 40), (312, 416, 768)):
+    # Any M / N / K on every plain layout: overlapped last tiles (M, N of a
+    # tile or more), a matrix below a tile, an N below 8 (padded by the API),
+    # a K that is a multiple of 32, of 16 or of neither, and one below 16; one
+    # case into ``out``.
+    for m, n, k in (
+        (17, 17, 17),
+        (24, 40, 40),
+        (312, 416, 768),
+        (1023, 1023, 1023),
+        (300, 1000, 288),
+        (257, 130, 1040),
+        (1029, 77, 48),
+        (100, 5, 384),
+        (9, 121, 128),
+    ):
         groups = -(-k // 32)
 
         def one(rows, k=k, groups=groups):
@@ -516,17 +541,47 @@ def check_opus_api():
         for layout in OPUS_LAYOUTS:
             a_t = xq_t[:, :k].contiguous()
             b_t = wq_t[:, :k].contiguous()
+            out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
             y = gemm_a8w8_mxfp8_opus(
                 a_t if layout[0] == "N" else a_t.T.contiguous().T,
                 b_t if layout[1] == "T" else b_t.T.contiguous().T,
                 xs_t,
                 ws_t,
+                out=out if n == 77 else None,
             )
             err = checkAllclose(ref, y.float(), printLog=False)
-            assert err == 0, f"API tail {layout} M={m} N={n} K={k}: err {err}"
+            assert err == 0, f"API {layout} M={m} N={n} K={k}: err {err}"
+            assert n != 77 or y.data_ptr() == out.data_ptr()
             rows.append(
-                {"case": f"tail M={m} N={n} K={k} {layout}", "kid": None, "ok": True}
+                {"case": f"M={m} N={n} K={k} {layout}", "kid": None, "ok": True}
             )
+    # K % 32 != 0 on every "np" kid: an even and an odd number of K tiles (the
+    # odd one runs its zero-scale tile first).
+    np_kids = [kid for kid, inst in kids.items() if inst.co_variant == "np"]
+    for m, n, k in ((300, 419, 1000), (300, 419, 289)):
+        groups = -(-k // 32)
+
+        def one_k(rows, k=k, groups=groups):
+            x = torch.zeros(rows, groups * 32, dtype=dtypes.bf16)
+            x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
+            return per_group_quant_hip(
+                x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+            )
+
+        (xq_r, xs_r), (wq_r, ws_r) = one_k(m), one_k(n)
+        ref = run_torch(xq_r, xs_r, wq_r, ws_r, (1, 32))
+        a_r, b_r = xq_r[:, :k].contiguous(), wq_r[:, :k].contiguous()
+        for kid, layout in itertools.product(np_kids, OPUS_LAYOUTS):
+            args = (
+                a_r if layout[0] == "N" else a_r.T.contiguous().T,
+                b_r if layout[1] == "T" else b_r.T.contiguous().T,
+                xs_r,
+                ws_r,
+            )
+            y = gemm_a8w8_mxfp8_opus(*args, kernelId=kid)
+            err = checkAllclose(ref, y.float(), printLog=False)
+            assert err == 0, f"kid {kid} {layout} M={m} N={n} K={k}: err {err}"
+        rows.append({"case": f"K={k} on every np kid", "kid": None, "ok": True})
     padded = torch.empty(416, 1024 + 64, dtype=wq.dtype)[:, :1024]
     padded.copy_(wq)
     cases = {
