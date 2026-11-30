@@ -35,7 +35,7 @@ from aiter.fused_moe import (
     torch_moe_stage1,
     torch_moe_stage2,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
@@ -199,7 +199,7 @@ def test_moe_a8w4_gfx942(token, model_dim, inter_dim, dtype):
     w_bytes = n_exp * 3 * inter_dim * model_dim // 2 * (1 + 1 / 16)  # fp4 + e8m0 / 32
     nbytes = w_bytes + 2 * token * model_dim * x.element_size()
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     outs = {}
     for name, (fn, ref) in candidates.items():
         out, us = run_perftest(fn)
@@ -515,8 +515,10 @@ def test_stage1_dispatch_by_name():
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("a8w4 gfx942 MoE unsupported on %s; skipping", get_gfx())
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "a8w4 gfx942 MoE unsupported on %s; skipping", get_gfx_runtime()
+        )
         return
     # Every gfx942, MI300X CI runners included: the numerics of every stage-1 kernel
     # in kimik3_a8w4_tuned_fmoe.csv (checked against the CSV below), and dispatch by
