@@ -169,6 +169,7 @@ def node(monkeypatch, tmp_path):
         "ROCR_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
         "CUDA_VISIBLE_DEVICES",
+        "AITER_TUNED_CU_FALLBACK",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(chip_info, "_current_device", lambda: 0)
