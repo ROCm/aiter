@@ -1253,11 +1253,12 @@ def test_mla_gluon_decode_split_rebalance(batch, qlen, nhead, kv_dtype, use_2d_v
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=0)
 
 
+@pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("num_queries", [64, 256])
-def test_mla_gluon_prefill_attn_sink(num_queries):
+def test_mla_gluon_prefill_attn_sink(num_queries, with_sink):
     """Prefill mode with 64 heads (bh64): 64 queries get 4 KV splits, 256 one. The
     sink is in the softmax once for each query, not once for each split, and an
-    empty query gives o = 0 and lse = sink."""
+    empty query gives o = 0 and lse = sink (-inf without a sink)."""
     if DEVICE_ARCH != "gfx950":
         pytest.skip("Gluon MLA decode is gfx950-only")
     from aiter.ops.triton.gluon.mla_gluon import mla_gluon
@@ -1276,7 +1277,11 @@ def test_mla_gluon_prefill_attn_sink(num_queries):
     seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
     page_table, seq_info = _paged_seq_info(block_table, seq_lens, use_2d_view=False)
     sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
-    attn_sink = torch.randn(nhead, dtype=torch.float32, device="cuda") + 4.0
+    attn_sink = (
+        torch.randn(nhead, dtype=torch.float32, device="cuda") + 4.0
+        if with_sink
+        else None
+    )
     o, lse = mla_gluon(
         q_nope=q_nope[:, 0],
         q_pe=None,
