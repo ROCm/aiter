@@ -455,6 +455,18 @@ def row_config(row) -> Mxfp6MoeConfig:
     return config
 
 
+def check_config(config: Mxfp6MoeConfig, a_fmt: str) -> None:
+    """Raises ValueError for a config the kernels cannot run with a_fmt activations:
+    stage 1 in half tiles writing a 6-bit h tile-step-major (a half tile would lay its
+    rows out as a tile of its own, stage 2 reads whole routing tiles)."""
+    if FORMATS[a_fmt][3] == 6 and config.h_layout == "tile_step":
+        if config.stage1.half_tiles:
+            raise ValueError(
+                f"{config.stage1}: half tiles write a 6-bit h only row-major, use "
+                "h_layout 'rows'"
+            )
+
+
 def load_tuned_configs(path: str) -> dict[tuple, Mxfp6MoeConfig]:
     """The rows of a tuned config file: (gfx, cu_num, token, model_dim, inter_dim,
     expert, topk, a_fmt, w_fmt) -> the kernels of that call. No file: no rows.
@@ -518,7 +530,8 @@ def select_config(
     shape, else the heuristic's (default_config, whose arguments these are).
 
     Raises ValueError for a tuned row whose kernels do not fit the layer: a tile that
-    does not cover whole weight slabs or does not divide the stage's columns."""
+    does not cover whole weight slabs or does not divide the stage's columns, or a
+    config check_config refuses."""
     key = (gfx, cu_num, tokens, model_dim, inter_dim, experts, topk, a_fmt, w_fmt)
     config = _tuned_configs().get(key)
     if config is None:
@@ -544,4 +557,8 @@ def select_config(
                 f"tuned MXFP6 MoE row {key}: the {stage.tile_n}-column tile of "
                 f"{stage} does not fit {n} columns in {slab}-column weight slabs"
             )
+    try:
+        check_config(config, a_fmt)
+    except ValueError as e:
+        raise ValueError(f"tuned MXFP6 MoE row {key}: {e}") from e
     return config

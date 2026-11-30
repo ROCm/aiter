@@ -677,6 +677,12 @@ def _config(st, tokens, topk, **kw):
     )
 
 
+def _half_tiles(config):
+    """config with stage 1 in 128-row half tiles over its 256-row routing tiles."""
+    stage1 = dataclasses.replace(config.stage1, tile_m=128, half_tiles=True)
+    return dataclasses.replace(config, stage1=stage1)
+
+
 def _stage_calls(st, tokens, topk, config):
     """Keyword arguments of the stage 1 and the stage 2 launch as the op makes them,
     on empty buffers of the op's shapes. h_layout is left out."""
@@ -1009,6 +1015,18 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             topk_weight=_empty(tokens, topk, dtype=dtypes.bf16)
         )
         got["config taken"] = taken(config=_config(st, tokens, topk))
+        # half tiles write a 6-bit h only row-major (an 8-bit h has one layout)
+        halves = _half_tiles(_config(st, tokens, topk, route_m=256))
+        if q.FORMATS[afmt][3] == 6:
+            del calls[:]
+            got["half tiles, tile-step h refused"] = (
+                _refused(call, config=halves) and not calls
+            )
+            got["half tiles, row-major h taken"] = taken(
+                config=dataclasses.replace(halves, h_layout="rows")
+            )
+        else:
+            got["half tiles taken"] = taken(config=halves)
         del calls[:]
         none = call(
             hidden_states=_empty(0, hidden, dtype=dtypes.bf16),
@@ -1283,6 +1301,10 @@ def test_tuned_dispatch(hidden, inter, experts, topk, tokens, afmt):
             ],
         }.items():
             got[f"{what} refused"] = _refused(op, rows) and not calls
+        if six:
+            halves = _half_tiles(_config(st, tokens, topk, route_m=256))
+            rows = [row(**policy.row_results(halves))]
+            got["half tiles, tile-step h refused"] = _refused(op, rows) and not calls
         # a repeated key is refused where aiter merges a family's tuned files
         twice = _raises(RuntimeError, op, [row(), row()])
         got["a repeated key refused"] = twice and not calls

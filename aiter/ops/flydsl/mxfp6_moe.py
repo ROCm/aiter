@@ -56,7 +56,7 @@ from .mxfp6_moe_kernels import (
     flydsl_mxfp6_moe_stage1,
     flydsl_mxfp6_moe_stage2,
 )
-from .mxfp6_moe_policy import Mxfp6MoeConfig, select_config, stage_bn
+from .mxfp6_moe_policy import Mxfp6MoeConfig, check_config, select_config, stage_bn
 
 __all__ = [
     "MXFP6_FMT_ATTR",
@@ -352,8 +352,10 @@ def flydsl_mxfp6_moe(
         RuntimeError: not on gfx950; tuned config files that repeat a shape.
         TypeError: weights not a Mxfp6MoeWeights, config not a Mxfp6MoeConfig.
         ValueError: a tensor of another dtype, shape or device than above; a config
-            whose stages do not run on its routing tiles; a tuned config file with a
-            malformed row, or a row that does not fit the layer; from the stage wrappers
+            whose stages do not run on its routing tiles, or that the kernels cannot
+            run with the layer's activations (mxfp6_moe_policy.check_config); a
+            tuned config file with a malformed row, or a row that does not fit the
+            layer, or that check_config refuses; from the stage wrappers
             (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
             weights, or token / routed rows of 4 GiB - 4 KiB or more.
     """
@@ -392,6 +394,8 @@ def flydsl_mxfp6_moe(
             f"config: both stages must run on the {config.route_m}-row routing tiles, "
             f"got {config.stage1} and {config.stage2}"
         )
+    else:
+        check_config(config, af)
     ridx, pos, texp, M = flydsl_mxfp6_moe_route(topk_ids, E, config.route_m)
     xa, xs = flydsl_mxfp6_moe_quant_rows(x, af)
     # stage 1 writes h already MX-quantized (stage-2 A rows + [M, KQ, 4] scales)

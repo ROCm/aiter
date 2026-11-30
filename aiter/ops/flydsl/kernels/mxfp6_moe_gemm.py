@@ -450,13 +450,16 @@ def compile_mxfp6_moe_gemm(
         )
     if (
         (H_TILE_STEP and (abits != 6 or epi == "swiglu" or (epi == "store" and gather)))
+        or (H_TILE_STEP and HALF_TILES)
         or (PAD_A and (abits != 6 or not gather))
         or (WARM and not A_TILE_STEP)
     ):
+        # a half tile would write its rows as a tile_m-row tile-step block, the store
+        # reads 2 x tile_m-row blocks
         raise ValueError(
-            "mxfp6_moe_gemm: H_TILE_STEP is for 6-bit h (written by 'swiglu_q', read "
-            "by a gather=False 'store'), PAD_A for gathered 6-bit rows, WARM for a "
-            "store kernel that reads a tile-step-major A"
+            "mxfp6_moe_gemm: H_TILE_STEP is for 6-bit h (written by 'swiglu_q' in "
+            "whole tiles, read by a gather=False 'store'), PAD_A for gathered 6-bit "
+            "rows, WARM for a store kernel that reads a tile-step-major A"
         )
     NW = WGM * WGN
     NT = 64 * NW
