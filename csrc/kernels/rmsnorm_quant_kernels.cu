@@ -18,12 +18,12 @@
 namespace aiter {
 
 // Whole-row bf16 RMSNorm for hidden sizes up to 8192: one workgroup per row (several one-wave rows per workgroup at
-// large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The
-// x loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads,
-// L2 hits, cannot delay the x data the row waits for), and x * w is formed in the latency of the cross-wave
-// reduction. On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written with sc1 (write-through)
-// buffer stores. rmsnorm() runs it on gfx950, where it measured faster than add_rmsnorm_quant_kernel (see launch()
-// for the thread counts).
+// large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The x
+// loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads, L2
+// hits, cannot delay the x data the row waits for), and w is converted to fp32 in the latency of the cross-wave
+// reduction; the output is (x * r) * w. On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
+// with sc1 (write-through) buffer stores. rmsnorm() runs it on gfx950, where it measured faster than
+// add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
 
 using u8x16 = opus::vector_t<uint8_t, 16>;
@@ -140,18 +140,18 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
     s = wave_sum_last<WS>(s);
-    opus::fp32x2_t xw[CPT][4];
-    auto mul_xw = [&]() {
+    opus::fp32x2_t wf[CPT][4];
+    auto cvt_w = [&]() {
 #pragma unroll
         for(int i = 0; i < CPT; ++i)
 #pragma unroll
             for(int k = 0; k < 4; ++k)
-                xw[i][k] = bf16x2_to_f32(xv[i][k]) * bf16x2_to_f32(wv[i][k]);
+                wf[i][k] = bf16x2_to_f32(wv[i][k]);
     };
     if constexpr(NW > 1)
     {
-        // x * w goes between the issue of the LDS reads and their use: it fills their latency, and it stays after
-        // the barrier, which must not wait for w (w is loaded after every wave's x). __syncthreads, not a bare
+        // w's conversion goes between the issue of the LDS reads and their use: it fills their latency, and it stays
+        // after the barrier, which must not wait for w (w is loaded after every wave's x). __syncthreads, not a bare
         // s_barrier: the waves must also wait for each other's LDS stores (on gfx1250 s_barrier alone does not).
         if(tid % WS == WS - 1)
             red[tid / WS] = s;
@@ -161,7 +161,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
         for(int k = 0; k < NW; ++k)
             part[k] = red[k];
         __builtin_amdgcn_sched_barrier(0);
-        mul_xw();
+        cvt_w();
         __builtin_amdgcn_sched_barrier(0);
         s = 0.f;
 #pragma unroll
@@ -171,7 +171,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     else
     {
         s = wave_bcast<WS>(s, WS - 1);
-        mul_xw();
+        cvt_w();
     }
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
 #pragma unroll
@@ -180,7 +180,12 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
         opus::u32x4_t o;
 #pragma unroll
         for(int k = 0; k < 4; ++k)
-            o[k] = f32x2_to_bf16x2(xw[i][k] * r);
+        {
+            // (x * r) * w, as add_rmsnorm_quant_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
+            // which r = 0 (an overflowing sum of squares) turns into NaN
+#pragma clang fp reassociate(off)
+            o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
+        }
         store16<kStoreSC1>(go, (i * NT + tid) * 16, o);
     }
 }
@@ -271,12 +276,12 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
     s = wave_sum_last<WS>(s);
-    opus::fp32x2_t xw[CPL][4];
+    opus::fp32x2_t wf[CPL][4];
 #pragma unroll
     for(int i = 0; i < CPL; ++i)
 #pragma unroll
         for(int k = 0; k < 4; ++k)
-            xw[i][k] = bf16x2_to_f32(xv[i][k]) * bf16x2_to_f32(wv[i][k]);
+            wf[i][k] = bf16x2_to_f32(wv[i][k]);
     s             = wave_bcast<WS>(s, WS - 1);
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
 #pragma unroll
@@ -285,7 +290,11 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
         opus::u32x4_t o;
 #pragma unroll
         for(int k = 0; k < 4; ++k)
-            o[k] = f32x2_to_bf16x2(xw[i][k] * r);
+        {
+            // (x * r) * w, as above
+#pragma clang fp reassociate(off)
+            o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
+        }
         store16<kStoreSC1>(go, (i * WS + tid) * 16, o);
     }
 }
