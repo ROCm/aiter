@@ -459,12 +459,12 @@ def check_config(config: Mxfp6MoeConfig, a_fmt: str) -> None:
     """Raises ValueError for a config the kernels cannot run with a_fmt activations:
     stage 1 in half tiles writing a 6-bit h tile-step-major (a half tile would lay its
     rows out as a tile of its own, stage 2 reads whole routing tiles)."""
-    if FORMATS[a_fmt][3] == 6 and config.h_layout == "tile_step":
-        if config.stage1.half_tiles:
-            raise ValueError(
-                f"{config.stage1}: half tiles write a 6-bit h only row-major, use "
-                "h_layout 'rows'"
-            )
+    six_bit_tile_step = FORMATS[a_fmt][3] == 6 and config.h_layout == "tile_step"
+    if six_bit_tile_step and config.stage1.half_tiles:
+        raise ValueError(
+            f"{config.stage1}: half tiles write a 6-bit h only row-major, use "
+            "h_layout 'rows'"
+        )
 
 
 def load_tuned_configs(path: str) -> dict[tuple, Mxfp6MoeConfig]:
