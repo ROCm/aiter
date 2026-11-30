@@ -20,7 +20,8 @@
 
 Any M; N % 8 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]).
 
-Local kids (``a4w4/gfx950/<CU>``, plain): 100-105 persistent, 110-115 one
+Local kids (``a4w4/gfx950/256``, plain; the CU128 table is empty, the heuristic
+is calibrated on CU256 only): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
 (split-K through ``split_k`` and a Torch workspace). Launched through

@@ -403,5 +403,6 @@
   ],
   "offload_arch": "gfx950",
   "opus_include": "/root/workspace/aiter-fyz-opus-mxfp4-ns-upstream/csrc/include",
+  "source_sha256": "b637827cfa4c17501c698b12e89c4e0739772463f50879e46cd9f08b13dc3615",
   "target_profile": "regular"
 }

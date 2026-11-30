@@ -4119,7 +4119,9 @@ KERNEL_REGISTRY = {
         "gfx942": {cu: dict(gfx942_a8w8_kernels_list) for cu in (80, 228, 304)},
         "gfx950": {cu: dict(sorted(a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list.items())) for cu in (128, 256)},
     },
-    "a4w4": {"gfx950": {cu: dict(sorted(a4w4_kernels_list.items())) for cu in (128, 256)}},
+    # CU256 only: a4w4_heuristic_kid (aiter/ops/opus/policy.py) is calibrated there.
+    # CU128 is a gfx950 build target, so it keeps an (empty) table.
+    "a4w4": {"gfx950": {128: {}, 256: dict(sorted(a4w4_kernels_list.items()))}},
 }
 
 
