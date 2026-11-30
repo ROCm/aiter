@@ -5946,9 +5946,16 @@ class FmoeTuner(TunerCommon):
             # unset = flydslv2 if available, otherwise all (OPUS_ONLY applies);
             # empty = all (subject to OPUS_ONLY / OPUS_SKIP_CKTILE).
             tune_only = os.environ.get("TUNE_ONLY")
+            a8w4_g942 = _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
             v2_tasks = None
             if tune_only is None:
-                v2_tasks = self.gen_flydsl_v2_2stages_task(info, blockMs)
+                # The flydslv2 generator has no arch check and would claim gfx942
+                # a8w4 rows, whose only kernels are the `_g942` FlyDSL stage 1.
+                v2_tasks = (
+                    None
+                    if a8w4_g942
+                    else self.gen_flydsl_v2_2stages_task(info, blockMs)
+                )
                 tune_only = "flydslv2" if v2_tasks else ""
             _tune_only = {s for s in tune_only.split(",") if s}
             if self.swiglu_limit is not None:
@@ -5973,11 +5980,16 @@ class FmoeTuner(TunerCommon):
                     return name == "opus"
                 return True
 
-            if _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
-                # gfx942 a8w4 has FlyDSL `_g942` stage-1 kernels only (TUNE_ONLY=flydsl
-                # or empty); the other sources are gfx950-only.
-                if _want("flydsl"):
-                    tasks_ck.extend(self.gen_flydsl_2stages_task(info, blockMs))
+            if a8w4_g942:
+                # gfx942 a8w4 has FlyDSL `_g942` stage-1 kernels only (TUNE_ONLY unset,
+                # empty or flydsl); the other sources are gfx950-only.
+                if not _want("flydsl"):
+                    raise ValueError(
+                        f"gfx942 a8w4 is tuned over FlyDSL `_g942` kernels only, but "
+                        f"TUNE_ONLY={tune_only!r} / OPUS_ONLY={int(_opus_only)} exclude "
+                        f"flydsl: {line}"
+                    )
+                tasks_ck.extend(self.gen_flydsl_2stages_task(info, blockMs))
                 continue
             if _want("asm"):
                 tasks.extend(self.gen_2stages_asm1_task(info, blockMs))

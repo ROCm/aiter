@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""CPU-only: the fmoe tuner queues the `_g942` FlyDSL stage 1 for a gfx942 a8w4 shape.
+
+The flydslv2 generator has no arch check, so with TUNE_ONLY unset it used to claim
+the row (TUNE_ONLY -> "flydslv2") and the a8w4 branch then queued nothing, silently.
+
+Run:
+    python3 -m unittest op_tests.tuning_tests.test_a8w4_gfx942_tune_sources -v
+"""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+KEYS = [
+    "gfx",
+    "cu_num",
+    "token",
+    "model_dim",
+    "inter_dim",
+    "expert",
+    "topk",
+    "act_type",
+    "dtype",
+    "q_dtype_a",
+    "q_dtype_w",
+    "q_type",
+    "use_g1u1",
+    "doweight_stage1",
+]
+# Kimi-K3 TP8, M = 256: the shape of the review report.
+ROW = [
+    "gfx942",
+    304,
+    256,
+    3584,
+    384,
+    896,
+    16,
+    "ActivationType.Situv2",
+    "torch.bfloat16",
+    "torch.float8_e4m3fnuz",
+    "torch.float4_e2m1fn_x2",
+    "QuantType.per_1x32",
+    1,
+    0,
+]
+
+
+class _Queued(Exception):
+    pass
+
+
+class TestA8W4Gfx942TuneSources(unittest.TestCase):
+    def _queued(self, env):
+        """Stage tags tune() hands to mp_tuner for ROW under `env` (TUNE_ONLY etc.)."""
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as gmt
+
+        tuner = gmt.FmoeTuner("testFmoe", KEYS, [], "test parser")
+        args = SimpleNamespace(
+            mp=1, ep_size=0, verbose=False, timeout=None, fast_scan=False
+        )
+
+        def stop(all_tasks, *a, **k):
+            raise _Queued([task[0][1:3] for task in all_tasks])
+
+        g942 = [((None, "stage1", "flydsl_moe1_x_g942", 16),)] * 3
+        v2 = [((None, "stage1", "flydsl_v2_x", 16),)]
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(gmt, "get_gfx_runtime", lambda: "gfx942"),
+            mock.patch.object(gmt, "get_gfx", lambda: "gfx942"),
+            mock.patch.object(gmt, "mp_tuner", stop),
+            mock.patch.object(tuner, "gen_flydsl_2stages_task", lambda *a: g942),
+            mock.patch.object(tuner, "gen_flydsl_v2_2stages_task", lambda *a, **k: v2),
+        ):
+            for name in ("TUNE_ONLY", "OPUS_ONLY"):
+                if name not in env:
+                    os.environ.pop(name, None)
+            try:
+                tuner.tune(pd.DataFrame([ROW], columns=KEYS), None, args)
+            except _Queued as q:
+                return q.args[0]
+        return []
+
+    def test_unset_tune_only_queues_the_g942_stage1(self):
+        queued = self._queued({})
+        self.assertEqual(len(queued), 3, queued)
+        self.assertTrue(all(name.endswith("_g942") for _, name in queued), queued)
+
+    def test_empty_and_flydsl_tune_only_queue_it_too(self):
+        for value in ("", "flydsl"):
+            with self.subTest(TUNE_ONLY=value):
+                self.assertEqual(len(self._queued({"TUNE_ONLY": value})), 3)
+
+    def test_a_selection_without_flydsl_raises(self):
+        for env in ({"TUNE_ONLY": "opus"}, {"OPUS_ONLY": "1"}):
+            with self.subTest(**env), self.assertRaisesRegex(ValueError, "_g942"):
+                self._queued(env)
+
+
+if __name__ == "__main__":
+    unittest.main()
