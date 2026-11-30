@@ -161,12 +161,65 @@ def kda_fwd_flydsl_supported(
     )
 
 
-class _Chunks:
-    """Chunk schedule of one call: dense ``B x NT`` or the varlen packing."""
+_CHUNKS_ATTR = "_flydsl_kda_fwd_chunks"
 
-    def __init__(self, B, T, device, cu_seqlens=None):
+
+def _capturing() -> bool:
+    try:
+        return torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        return False
+
+
+def _device_tables(cu_seqlens, T, nt_bound):
+    """Varlen chunk tables built on the device, without a host round trip.
+
+    Returns ``(cbos, clen, offsets, kernel_cu)`` as int32. ``cbos`` / ``clen``
+    have ``nt_bound`` entries: chunk ``i`` (K5's ``chunk_offsets`` numbering)
+    of sequence ``n`` starts at ``cu[n] + BT * (i - offsets[n])``; entries past
+    the real chunk count get ``clen = 0``, and their programs do nothing.
+    """
+    cu = cu_seqlens.to(torch.int32)
+    lens = cu[1:] - cu[:-1]
+    offsets = torch.zeros_like(cu)
+    torch.cumsum((lens + (BT - 1)) // BT, 0, out=offsets[1:])
+    i = torch.arange(nt_bound, device=cu.device, dtype=torch.int32)
+    # Sequence of chunk i: the last n with offsets[n] <= i (empty sequences
+    # own no chunk, so ties resolve to the next non-empty one).
+    seq = torch.searchsorted(offsets, i, right=True).to(torch.int32) - 1
+    seq = seq.clamp_(0, cu.numel() - 2)
+    local = i - offsets[seq]
+    cbos = cu[seq] + BT * local
+    clen = (cu[seq + 1] - cbos).clamp_(0, BT)
+    clen = torch.where(i < offsets[-1], clen, torch.zeros_like(clen))
+    cbos = torch.where(clen > 0, cbos, torch.zeros_like(cbos))
+    return cbos, clen, offsets, cu
+
+
+class _Chunks:
+    """Chunk schedule of one call: dense ``B x NT`` or the varlen packing.
+
+    Varlen eager calls read the exact chunk count from ``cu_seqlens`` once and
+    cache the schedule on that tensor. Under CUDA / HIP graph capture (or with
+    ``max_seqlen`` given) nothing is read back: the tables are built on the
+    device, the grids use the bound ``ceil(T / BT) + N - 1`` (at least as many
+    chunks as any packing of T tokens into N sequences has) and the padding
+    programs exit. ``max_seqlen`` (an upper bound on the longest sequence, a
+    caller promise as FlashKDA's ``max_seqlen_upper_bound``) only steers the
+    K5 V-block choice, which does not change the result.
+    """
+
+    def __init__(self, B, T, device, cu_seqlens=None, max_seqlen=None):
         _, self.int32_dummy = _placeholder_pair(device)
         self.varlen = cu_seqlens is not None
+        if self.varlen and (max_seqlen is not None or _capturing()):
+            self._init_bounded(B, T, cu_seqlens, max_seqlen)
+            return
+        if self.varlen:
+            cached = getattr(cu_seqlens, _CHUNKS_ATTR, None)
+            if cached is not None and cached[0] == T:
+                self.__dict__.update(cached[1])
+                return
         if not self.varlen:
             self.N = B
             self.NT = (T + BT - 1) // BT  # chunks per sequence
@@ -200,6 +253,25 @@ class _Chunks:
         self.clen = torch.tensor(lens, dtype=torch.int32, device=device)
         self.kernel_cu = _as_int32(kernel_cu)
         self.offsets = _as_int32(offsets)
+        try:
+            object.__setattr__(cu_seqlens, _CHUNKS_ATTR, (T, dict(self.__dict__)))
+        except (AttributeError, TypeError):
+            pass
+
+    def _init_bounded(self, B, T, cu_seqlens, max_seqlen):
+        if B != 1:
+            raise ValueError(f"varlen needs B == 1, got B={B}.")
+        N = cu_seqlens.numel() - 1
+        nt_bound = max((T + BT - 1) // BT + N - 1, 1)
+        self.N = N
+        self.NT = nt_bound
+        self.grid_t = nt_bound
+        if max_seqlen is None:
+            max_seqlen = T
+        self.max_seq_chunks = (min(int(max_seqlen), T) + BT - 1) // BT
+        self.cbos, self.clen, self.offsets, self.kernel_cu = _device_tables(
+            cu_seqlens, T, nt_bound
+        )
 
 
 def chunk_kda_fwd_prepare_flydsl(
@@ -425,6 +497,7 @@ def chunk_kda_fwd_flydsl(
     cu_seqlens=None,
     config=None,
     return_intermediates=False,
+    max_seqlen=None,
 ):
     """FlyDSL KDA chunk forward: ``(o, final_state)``.
 
@@ -435,6 +508,13 @@ def chunk_kda_fwd_flydsl(
 
     ``config`` (``{"k5_bv": ..., "diag_mfma": ...}``, see ``TUNABLES``)
     overrides the tuned-CSV lookup, which falls back to ``default_config``.
+
+    Varlen calls can be captured in a CUDA / HIP graph: under capture (or
+    with ``max_seqlen``) the chunk schedule is built on the device from
+    ``cu_seqlens`` and the grids cover the bound ``ceil(T / 64) + N - 1``, so
+    a captured graph replays correctly for any ``cu_seqlens`` contents with
+    the same N and total T. ``max_seqlen`` (Python int, an upper bound on the
+    longest sequence) only picks the K5 V block; it never changes the result.
 
     q, k, g ``[B, T, H, 128]``; v ``[B, T, H, 128]``; beta ``[B, T, H]``; all
     token-major, same flags as ``chunk_kimi_delta_attn``. With ``cu_seqlens``
@@ -461,7 +541,7 @@ def chunk_kda_fwd_flydsl(
         raise ValueError("`A_log` must be provided when `use_gate_in_kernel=True`.")
     if not use_gate_in_kernel:
         lower_bound = None
-    chunks = _Chunks(B, T, q.device, cu_seqlens)
+    chunks = _Chunks(B, T, q.device, cu_seqlens, max_seqlen)
     # The kernels index token-major [B, T, H, D]; channel-major views (a
     # fused layer's projections) must be packed first.
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
