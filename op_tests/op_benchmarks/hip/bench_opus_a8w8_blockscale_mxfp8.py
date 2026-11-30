@@ -41,8 +41,8 @@ import torch
 from aiter.ops.opus import gemm_a8w8_blockscale_opus
 from aiter.ops.opus._arch import _device_arch_and_cu
 from aiter.ops.opus.gemm_op_a8w8 import (
+    _launch_a8w8_blockscale_bpreshuffle_gemm,
     _select_mxfp8_direction_kid,
-    opus_gemm_a8w8_blockscale_bpreshuffle_tune,
 )
 from aiter.ops.shuffle import shuffle_weight
 from csrc.opus_gemm.opus_gemm_common import (
@@ -120,13 +120,16 @@ def plain_runner(direction, shape, kid, device):
     )
 
 
-def shuffled_runner(shape, kid, device):
+def shuffled_runner(shape, kid, device, arch, cu_num):
     xq, wq, x_scale, w_scale = operands("NT", *shape, device)
     wq = shuffle_weight(wq, layout=(16, 16))
     x_scale = x_scale.t().contiguous().view(shape[0], -1)  # contiguous column-major
     out = torch.empty(shape[0], shape[1], device=device, dtype=torch.bfloat16)
-    return lambda: opus_gemm_a8w8_blockscale_bpreshuffle_tune(
-        xq, wq, x_scale, w_scale, out, kid
+    # With the instance: the launch then skips the registry lookup, which costs more
+    # than the GEMM.
+    instance = get_registry("a8w8_blockscale_bpreshuffle", arch, cu_num)[kid]
+    return lambda: _launch_a8w8_blockscale_bpreshuffle_gemm(
+        xq, wq, x_scale, w_scale, out, kid=kid, instance=instance
     )
 
 
@@ -148,7 +151,7 @@ def scenario_table(args, device, arch, cu_num):
             best = None
             for kid in kids:
                 run = (
-                    shuffled_runner(shape, kid, device)
+                    shuffled_runner(shape, kid, device, arch, cu_num)
                     if group == "NT shuffle"
                     else plain_runner(group, shape, kid, device)
                 )
@@ -162,7 +165,7 @@ def scenario_table(args, device, arch, cu_num):
             winners[group] = best[1]
         runs = {
             group: (
-                shuffled_runner(shape, kid, device)
+                shuffled_runner(shape, kid, device, arch, cu_num)
                 if group == "NT shuffle"
                 else plain_runner(group, shape, kid, device)
             )
