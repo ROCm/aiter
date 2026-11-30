@@ -14,6 +14,7 @@ from torch.profiler import ProfilerActivity, profile
 
 import aiter
 from aiter import dtypes
+from aiter.jit.core import get_args_of_build
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops import aiter_operator
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -104,6 +105,25 @@ INPLACE_OPS = {
 
 # gfx archs on which aiter.add / sub / mul run the flat 16-byte-vector kernel
 FLAT_GFX = ["gfx950", "gfx942"]
+
+
+def keeps_denormals():
+    # whether this build compiles the binary modules with -fno-gpu-flush-denormals-to-zero:
+    # module_aiter_operator in aiter/jit/optCompilerConfig.json asks for it only when every arch
+    # the build targets (GPU_ARCHS, else the native one) is gfx942 or gfx950. Every other build
+    # flushes fp32 denormals to zero, as the binary modules always did; torch keeps them.
+    flags = get_args_of_build("module_aiter_operator")["flags_extra_hip"]
+    return "-fno-gpu-flush-denormals-to-zero" in flags
+
+
+def subnormal_scalar(op, scalar):
+    # whether the fp32 value the flat scalar kernel applies is subnormal: the scalar, or for div
+    # its reciprocal. A build that flushes denormals reads it as zero, so its result is not torch's.
+    if isinstance(scalar, bool) or scalar == 0:
+        return False
+    value = torch.tensor(1.0 / scalar if op == "div" else scalar, dtype=torch.float32)
+    return bool(0 < value.abs() < torch.finfo(torch.float32).tiny)
+
 
 # output sizes around the flat kernel's limits: whole 16-byte vectors, and the 1 MiB switch to streaming
 # Each case runs as (1, n) and as 1-D (n,) operands; the general kernels take 1-D ones
@@ -614,11 +634,17 @@ def main():
     ]
     summarize("same_shape", rows)
 
+    # a build that flushes denormals gives torch's bits only where no subnormal is involved: on a
+    # flat arch its scalar cases with a subnormal scalar are left out, and so are all of
+    # test_subnormal_result's
+    keeps = keeps_denormals()
+    flat_arch = get_gfx_runtime() in FLAT_GFX
     rows = [
         test_host_scalar(shape, scalar, op, dtype, inplace)
         for dtype, op, shape, scalar, inplace in itertools.product(
             args.dtype, args.op, HOST_SCALAR_SHAPES, HOST_SCALARS, [False, True]
         )
+        if keeps or not flat_arch or not subnormal_scalar(op, scalar)
     ]
     if dtypes.bf16 in args.dtype and "mul" in args.op:
         rows += [
@@ -629,16 +655,17 @@ def main():
     for dtype in args.dtype:
         test_stale_scalar_module(dtype)
 
-    rows = [
-        test_subnormal_result(shape, other_shape, layout, op, dtype, inplace)
-        for dtype, op, (shape, other_shape, layout), inplace in itertools.product(
-            args.dtype,
-            [op for op in args.op if op in ("mul", "div")],
-            SUBNORMAL_CASES,
-            [False, True],
-        )
-    ]
-    summarize("subnormal_result", rows)
+    if keeps:
+        rows = [
+            test_subnormal_result(shape, other_shape, layout, op, dtype, inplace)
+            for dtype, op, (shape, other_shape, layout), inplace in itertools.product(
+                args.dtype,
+                [op for op in args.op if op in ("mul", "div")],
+                SUBNORMAL_CASES,
+                [False, True],
+            )
+        ]
+        summarize("subnormal_result", rows)
 
 
 if __name__ == "__main__":
