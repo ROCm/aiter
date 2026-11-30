@@ -131,6 +131,8 @@ class Worker:
         self.fz = FusedARAttnRes(self.group, self.dev, rank, maxM * H, world=WORLD)
         self.fzs = {0: self.fz}  # data heap memory type -> engine (one IPC heap each)
         self.ca = CustomAllreduce(self.group, self.dev)
+        # production's fallback when the custom all-reduce declines the size (M=8192: 117 MB > its 64 MB cap): RCCL
+        self.nccl = dist.new_group(backend="nccl")
         torch.cuda.synchronize(self.dev)
 
     # -- problems ---------------------------------------------------------
@@ -201,6 +203,9 @@ class Worker:
         if arm == PROD:
             from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
             ar = self.ca.custom_all_reduce(P["inp"])
+            if ar is None:  # what production does above the custom all-reduce cap
+                ar = P["inp"].clone()
+                self.dist.all_reduce(ar, group=self.nccl)
             attn_res_hip(P["prefix_in"], P["bank"], P["cw"], P["owb"], P["out"], nvb, SEPS, OEPS,
                          addend=ar, prefix_out=P["pout"])
             return
