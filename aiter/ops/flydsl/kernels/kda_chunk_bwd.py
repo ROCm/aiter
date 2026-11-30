@@ -2472,6 +2472,10 @@ def compile_intra_mfma(
         beta: fx.Array[fx.Float32, BT, 16]
         s: fx.Array[fx.Float32, BT * LDK, 16]
 
+    def _pcol(c):
+        """LDS column of dA column ``c``: each 16-group stored 4 x 4 transposed."""
+        return (c // 16) * 16 + (c % 4) * 4 + (c // 4) % 4
+
     def l2norm_bwd(x, dy):
         """``dx`` for ``y = x / sqrt(sum(x^2) + eps)`` along this thread's row."""
         ss = _zero()
@@ -2569,32 +2573,23 @@ def compile_intra_mfma(
             fx.Float32,
             nthreads=NTH,
         )
-        _stage(
-            _src(dAqk, hb * BT),
-            H * BT,
-            s_aq,
-            LDA,
-            BT,
-            BT,
-            nvalid,
-            tid,
-            fx.Float32,
-            fx.Float32,
-            nthreads=NTH,
-        )
-        _stage(
-            _src(dAkk, hb * BT),
-            H * BT,
-            s_ak,
-            LDA,
-            BT,
-            BT,
-            nvalid,
-            tid,
-            fx.Float32,
-            fx.Float32,
-            nthreads=NTH,
-        )
+        # dAqk / dAkk with the columns of each 16-group stored 4 x 4 transposed
+        # (``_pcol``): the MFMA K order 4 p + lane // 16 (Triton's) becomes 4
+        # contiguous floats per lane, read as one b128.
+        for src, dst in ((dAqk, s_aq), (dAkk, s_ak)):
+            a3 = _view3(src, hb * BT, BT, H * BT, BT, fx.Float32)
+            a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+            for e in range_constexpr(BT * (BT // 4) // NTH):
+                i = tid + e * NTH
+                t = i // (BT // 4)
+                cvi = i % (BT // 4)
+                ok_t = t < nvalid
+                vals = _load_vec(
+                    a_atom, fx.slice(a3, (_sel(ok_t, t, 0), cvi, None)), 4, fx.Float32
+                )
+                for pp in range_constexpr(4):
+                    col = (cvi // 4) * 16 + pp * 4 + cvi % 4
+                    lds_st(dst, t * LDA + col, _sel(ok_t, vals[pp], _zero()))
         if tid < BT:
             bb = ldg(_flat(beta, hb), _sel(tid < nvalid, tid, 0) * H, BN)
             lds_st(s_b, tid, _sel(tid < nvalid, bb, _zero()))
@@ -2632,8 +2627,19 @@ def compile_intra_mfma(
         m0 = sub * 16
         n16 = lane % 16
         kq4 = (lane // 16) * 4
+        kq = lane // 16
+
+        def kidx(p):
+            """K index of 16x16x4 MFMA step ``p`` in this lane, ``4 p + lane // 16``:
+            the K order of Triton's fp32 ``tl.dot``, so the partial sums round alike."""
+            return 4 * p + kq
+
+        # Triton's compiler contracts ``a * b + c`` into one FMA; doing the same
+        # keeps the products bit-compatible.
+        fma_ = fx.fma
         # Diagonal-block pivot: the sub-chunk midpoint (or its last valid row).
         g_mid = _min(m0 + 8, nvalid - 1)
+        pc16 = _pcol(n16)  # LDS column of dA column m0 + n16 (m0 % 16 == 0)
 
         def off_lower():
             """s_s[m] = sum over earlier sub-chunks of s_a[m, j] k[j] exp2(g[m] - g[j])
@@ -2648,15 +2654,12 @@ def compile_intra_mfma(
                 for J in range_constexpr(BT // 16 - 1):
                     # Only sub-chunks before this wave's; the branch is wave-uniform.
                     if sub > J:
-                        aq = _lds_row(
-                            s_aq, (m0 + n16) * LDA + J * 16 + kq4, 4, fx.Float32
-                        )
-                        ak = _lds_row(
-                            s_ak, (m0 + n16) * LDA + J * 16 + kq4, 4, fx.Float32
-                        )
+                        arow = (m0 + n16) * LDA + J * 16 + 4 * kq
+                        aq = _lds_row(s_aq, arow, 4, fx.Float32)
+                        ak = _lds_row(s_ak, arow, 4, fx.Float32)
                         bv = []
                         for p in range_constexpr(4):
-                            j = J * 16 + kq4 + p
+                            j = J * 16 + kidx(p)
                             bv.append(
                                 lds_ld(s_k, j * LDQ + c, fx.BFloat16)
                                 * _decay(gn - lds_ld(s_g, j * LDG + c))
@@ -2670,12 +2673,13 @@ def compile_intra_mfma(
                     # Triton's safe-gate path: the bounded gate keeps both factors
                     # in fp32 range.
                     gm = lds_ld(s_g, g_mid * LDG + c)
-                    aq = _lds_row(s_aq, (m0 + n16) * LDA + m0 + kq4, 4, fx.Float32)
-                    ak = _lds_row(s_ak, (m0 + n16) * LDA + m0 + kq4, 4, fx.Float32)
+                    arow = (m0 + n16) * LDA + m0 + 4 * kq
+                    aq = _lds_row(s_aq, arow, 4, fx.Float32)
+                    ak = _lds_row(s_ak, arow, 4, fx.Float32)
                     bv = []
                     for p in range_constexpr(4):
-                        j = m0 + kq4 + p
-                        tri = (kq4 + p) <= n16
+                        j = m0 + kidx(p)
+                        tri = kidx(p) <= n16
                         aq[p] = _sel(tri, aq[p], _zero())
                         ak[p] = _sel(tri, ak[p], _zero())
                         bv.append(
@@ -2704,10 +2708,11 @@ def compile_intra_mfma(
                     acc = acc_q if which == 0 else acc_k
                     acc_d = dq_d if which == 0 else dk_d
                     for p in range_constexpr(4):
+                        # Triton: off * decay first, then + diag * decay_d (fused).
                         lds_st(
                             s_s,
                             (m0 + kq4 + p) * LDK + c,
-                            acc[p] * scl[p] + acc_d[p] * scl_d[p],
+                            fma_(acc_d[p], scl_d[p], acc[p] * scl[p]),
                         )
                 gpu.barrier()
                 outs = outs + _lds_row(s_s, r * LDK + seg * CPT, CPT, fx.Float32)
@@ -2726,12 +2731,14 @@ def compile_intra_mfma(
                     if J > sub:
                         aq, ak, bq, bk = [], [], [], []
                         for p in range_constexpr(4):
-                            j = J * 16 + kq4 + p
-                            aq.append(lds_ld(s_aq, j * LDA + m0 + n16))
-                            ak.append(lds_ld(s_ak, j * LDA + m0 + n16) * lds_ld(s_b, j))
+                            j = J * 16 + kidx(p)
+                            aq.append(lds_ld(s_aq, j * LDA + m0 + pc16))
                             dec = _decay(lds_ld(s_g, j * LDG + c) - gn)
                             bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
-                            bk.append(lds_ld(s_k, j * LDQ + c, fx.BFloat16) * dec)
+                            # beta scales k before the decay, as Triton's kbg.
+                            ak.append(lds_ld(s_ak, j * LDA + m0 + pc16))
+                            kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
+                            bk.append(kb * dec)
                         acc = _mfma16_f32(fx.Float32x4(aq), fx.Float32x4(bq), acc)
                         acc = _mfma16_f32(fx.Float32x4(ak), fx.Float32x4(bk), acc)
                 if const_expr(safe_gate):
@@ -2739,34 +2746,35 @@ def compile_intra_mfma(
                     gm = lds_ld(s_g, g_mid * LDG + c)
                     aq, ak, bq, bk = [], [], [], []
                     for p in range_constexpr(4):
-                        j = m0 + kq4 + p
-                        ok = ((kq4 + p) >= n16) & (j < nvalid)
-                        aq.append(_sel(ok, lds_ld(s_aq, j * LDA + m0 + n16), _zero()))
-                        ak.append(
-                            _sel(
-                                ok,
-                                lds_ld(s_ak, j * LDA + m0 + n16) * lds_ld(s_b, j),
-                                _zero(),
-                            )
-                        )
+                        j = m0 + kidx(p)
+                        ok = (kidx(p) >= n16) & (j < nvalid)
+                        aq.append(_sel(ok, lds_ld(s_aq, j * LDA + m0 + pc16), _zero()))
                         # Padded rows (g = 0) could overflow and poison the product.
                         dec = _sel(
                             j < nvalid, _exp2(lds_ld(s_g, j * LDG + c) - gm), _zero()
                         )
                         bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
-                        bk.append(lds_ld(s_k, j * LDQ + c, fx.BFloat16) * dec)
-                    acc_d = _mfma16_f32(
+                        ak.append(
+                            _sel(ok, lds_ld(s_ak, j * LDA + m0 + pc16), _zero())
+                        )
+                        kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
+                        bk.append(kb * dec)
+                    # Two products from zero, each scaled and added in turn,
+                    # as Triton's two diagonal tl.dot terms.
+                    d_q = _mfma16_f32(
                         fx.Float32x4(aq), fx.Float32x4(bq), fx.Float32x4(0.0)
                     )
-                    acc_d = _mfma16_f32(fx.Float32x4(ak), fx.Float32x4(bk), acc_d)
+                    d_k = _mfma16_f32(
+                        fx.Float32x4(ak), fx.Float32x4(bk), fx.Float32x4(0.0)
+                    )
                     for p in range_constexpr(4):
                         m = m0 + kq4 + p
                         g_m = lds_ld(s_g, m * LDG + c)
-                        lds_st(
-                            s_s,
-                            m * LDK + c,
-                            acc[p] * _decay(gn - g_m) + acc_d[p] * _exp2(gm - g_m),
-                        )
+                        e_d = _sel(m < nvalid, _exp2(gm - g_m), _zero())
+                        v = acc[p] * _decay(gn - g_m)
+                        v = fma_(d_q[p], e_d, v)
+                        v = fma_(d_k[p], e_d, v)
+                        lds_st(s_s, m * LDK + c, v)
                 else:
                     for p in range_constexpr(4):
                         m = m0 + kq4 + p
@@ -2790,8 +2798,8 @@ def compile_intra_mfma(
             for jj, st in range(0, 16, 1, init=init):
                 jq = jb + fx.Int32(jj)
                 ok = (jq <= r) & (jq < nvalid)
-                aq = _sel(ok, lds_ld(s_aq, r * LDA + jq), _zero())
-                ak = _sel(ok, lds_ld(s_ak, r * LDA + jq), _zero())
+                aq = _sel(ok, lds_ld(s_aq, r * LDA + _pcol(jq)), _zero())
+                ak = _sel(ok, lds_ld(s_ak, r * LDA + _pcol(jq)), _zero())
                 acc_q, acc_k = [], []
                 g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
                 k_j = _lds_row(s_k, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
@@ -2813,7 +2821,7 @@ def compile_intra_mfma(
         db_r = _row_sum(db_r, RL)
         b_dk2 = [b_dk2[e] * beta_r for e in range_constexpr(CPT)]
 
-        b_dg2 = [q_r[e] * b_dq2[e] for e in range_constexpr(CPT)]
+        b_dq2_pre = b_dq2
         b_dq2 = [b_dq2[e] + dq_row[e] for e in range_constexpr(CPT)]
         if const_expr(l2norm_qk):
             b_dq2 = l2norm_bwd(qr_row, b_dq2)
@@ -2835,8 +2843,10 @@ def compile_intra_mfma(
                 jq = jb + fx.Int32(jj)
                 # Padded rows j >= nvalid hold g = 0, so g[j] - g[r] > 0 there.
                 ok = (jq >= r) & (jq < nvalid)
-                aq = _sel(ok, lds_ld(s_aq, jq * LDA + r), _zero())
-                ak = _sel(ok, lds_ld(s_ak, jq * LDA + r) * lds_ld(s_b, jq), _zero())
+                aq = _sel(ok, lds_ld(s_aq, jq * LDA + _pcol(r)), _zero())
+                ak = _sel(
+                    ok, lds_ld(s_ak, jq * LDA + _pcol(r)) * lds_ld(s_b, jq), _zero()
+                )
                 acc = []
                 g_j = _lds_row(s_g, jq * LDG + seg * CPT, CPT, fx.Float32)
                 q_j = _lds_row(s_q, jq * LDQ + seg * CPT, CPT, fx.BFloat16)
@@ -2847,9 +2857,13 @@ def compile_intra_mfma(
                 res = yield acc
             dkt = _results(res, CPT)
 
-        dk_out = []
+        dk_out, b_dg2 = [], []
         for e in range_constexpr(CPT):
-            b_dg2[e] = b_dg2[e] + (b_dk2[e] - dkt[e]) * k_r[e] + dg_row[e]
+            # Triton's order: dg2 = q * dq2 + ((dk2 - dkt) * k + dg), both
+            # contracted to FMAs.
+            b_dg2.append(
+                fma_(q_r[e], b_dq2_pre[e], fma_(b_dk2[e] - dkt[e], k_r[e], dg_row[e]))
+            )
             dk_out.append(b_dk2[e] + dk_row[e] + dkt[e])
         if const_expr(l2norm_qk):
             dk_out = l2norm_bwd(kr_row, dk_out)
