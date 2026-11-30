@@ -10,8 +10,9 @@ wave w owns ``tile_rows // 4`` of them (two at 8: v2 tq2's state a wave),
 walking every token of the pages its rows selected. A row of the
 synthetic M3.1 picks then walks 3.0-3.5 union pages instead of v2's 8.8-9.4.
 
-The union of the tile's page tables is built as in v1/v2. Each union page then
-goes to one of two phases, by how many waves select it:
+The union of the tile's page tables is built as in v1/v2, each key's first
+entry looked up in two hashed LDS tables (v2's scan where both miss). Each
+union page then goes to one of two phases, by how many waves select it:
 
 * phase A, ``share_min`` or more waves: a CTA ring of whole pages. Wave w DMAs
   plane w of the page (K, V, K scales, V scales: one tensor DMA a page and wave),
@@ -51,27 +52,28 @@ computed ``2**P_SHIFT`` above the reference: at most ``2**P_MAX_LOG2``, and
 FP16-normal down to ``2**-(14 + P_SHIFT)`` of a head's running maximum. The
 error vs FP32 is below v2's.
 
-``quant_mx``: o_proj's MXFP8 input instead of the BF16 output (v2's: E4M3
-values and an E8M0 scale a 32 dims, bit for bit the group-32 quant of the
-BF16 rows this kernel stores otherwise). A row's owner wave quantizes it from
-its registers: a group is two dim blocks of one head, so its two lane halves
-take one shuffle. The wrapper runs it only on request (``v3`` ``mxfp8``);
-by default it routes the MXFP8 output, one KV head and small grids to v2.
+``quant_mx``: o_proj's MXFP8 input instead of the BF16 rows, as v2 writes it
+(``op_mxfp8``): a wave holds each of its rows' 16 heads x 128 dims, so a 32-dim
+group lies on a lane and its ``lane ^ 16`` partner and needs no LDS; tokens
+past ``rows`` up to ``quant_rows`` (a padded bucket, flattened rows ``token *
+kv_heads + kv_head``) get FP8 zeros and unit scales. Small grids (under about 1536 v3 CTAs on MI455X) run faster
+on v2 at ``tile_rows`` 2; the caller routes them.
 
 ``dbg`` (benchmark decomposition only): 1 the walk and its DMA without math,
 2 prologue and epilogue only, 3 the math without DMA (barriers kept).
 """
 
+import numbers
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.rocdl import tdm_ops
-from flydsl.expr.typing import T
+from flydsl.expr.typing import ReductionOp, T
 
-from .pa_decode.op_lds import _gptr
+from .pa_decode.op_lds import Gfx1250Memory, _gptr
 from .pa_decode.op_mxfp8 import E8M0_ONE, MxFp8Groups
-from .pa_sparse_prefill_nvfp4 import _bound_stride, _Lds
-from .pa_sparse_prefill_nvfp4_v2 import (
+from .pa_decode.pipeline_nvfp4 import (
     _E4M3_ONE,
     _PLANE_K,
     _PLANE_KS,
@@ -80,27 +82,180 @@ from .pa_sparse_prefill_nvfp4_v2 import (
     _ROW,
     _SROW,
     _TOKENS,
-    GROUP,
-    HEAD_DIM,
-    LOG2E,
-    NWARP,
-    PAGE,
-    THREADS,
-    TOPK,
-    WAVE,
     WAVE_SLOT_BYTES,
     _attr,
-    _bound_mask,
-    _head_max,
-    _probs,
-    _qk,
-    _query_terms,
-    _rescale,
-    _rows_operand,
-    _selector_operand,
-    _wmma_scale16_32x16,
+    _e8m0_pow2,
+    _f32_bits,
+    _pow2,
+    _wmma_scale16,
 )
+from .pa_decode.traits import LOG2E
 from .utils import rcp_f32
+
+# The geometry and the page-step helpers of #8459's pa_sparse_prefill_nvfp4 (v1)
+# and pa_sparse_prefill_nvfp4_v2, the same code, kept here so that this module
+# stands alone.
+WAVE = 32
+NWARP = 4
+THREADS = WAVE * NWARP
+GROUP = 16
+HEAD_DIM = 128
+PAGE = 128
+TOPK = 16
+QUERY_TERMS = 2
+
+
+class _Lds(Gfx1250Memory):
+    """``Gfx1250Memory``'s LDS accessors and tensor DMA over a raw LDS base
+    (BF16-element DMA addressing, as the decode wave tile uses)."""
+
+    class _T:
+        kv_dtype = fx.BFloat16
+
+    def __init__(self, base):
+        self.base = base
+        self.t = self._T
+
+
+def _bound_stride(tq):
+    """Bytes of one union page's (row) bound row: whole dwords."""
+    return (tq + 3) // 4 * 4
+
+
+def _wmma_scale16_32x16(a, b, scale_a, scale_b):
+    """32x16x128 e2m1 x e2m1 WMMA, E4M3 scales per 16 (raw ROCDL: no FlyDSL atom
+    takes E4M3 block scales)."""
+    return fx.Vector(
+        fx.rocdl.wmma_scale16_f32_32x16x128_f4(
+            fx.Vector.make_type(16, fx.Float32),
+            fx.as_ir_value(a),
+            fx.as_ir_value(b),
+            fx.as_ir_value(fx.Vector.filled(16, 0.0, fx.Float32)),
+            fx.as_ir_value(scale_a),
+            fx.as_ir_value(scale_b),
+            modC=_attr("#rocdl<wmma_c_modifier none>"),
+            scaleAType=_attr("#rocdl<wmma_matrix_scale row0>"),
+            fmtScaleA=_attr("#rocdl<wmma_matrix_scale_format e4m3>"),
+            scaleBType=_attr("#rocdl<wmma_matrix_scale row0>"),
+            fmtScaleB=_attr("#rocdl<wmma_matrix_scale_format e4m3>"),
+            reuseA=False,
+            reuseB=False,
+        ).result
+    )
+
+
+def _query_scales(half, scale_words):
+    result = []
+    lower = half == 0
+    for mine in scale_words:
+        other = fx.Int32(mine.shuffle_xor(16, WAVE))
+        even = lower.select(mine, other)
+        odd = lower.select(other, mine)
+        lo = (
+            (even & 0xFF)
+            | ((odd & 0xFF) << 8)
+            | ((even & 0xFF00) << 8)
+            | ((odd & 0xFF00) << 16)
+        )
+        hi = (
+            ((even >> 16) & 0xFF)
+            | (((odd >> 16) & 0xFF) << 8)
+            | (((even >> 24) & 0xFF) << 16)
+            | (((odd >> 24) & 0xFF) << 24)
+        )
+        result.append(
+            fx.Vector.from_elements([lo, hi], dtype=fx.Int32).bitcast(fx.Int64)[0]
+        )
+    return result
+
+
+def _rows_operand(load, base, plane, scale_plane, n, lane16, half):
+    token = n * 16 + lane16
+    row = base + plane + token * _ROW + half * 16
+    words = []
+    for j in range_constexpr(2):
+        frag = load(row + j * 32, fx.Int32, 4)
+        words.extend([frag[i] for i in range_constexpr(4)])
+    sc = load(base + scale_plane + token * _SROW, fx.Int64, 1)[0]
+    return fx.Vector.from_elements(words, dtype=fx.Int32), sc
+
+
+def _selector_operand(lane16):
+    one = fx.Int32(2) << ((lane16 % 8) * 4)
+    even = (lane16 < 8).select(one, fx.Int32(0))
+    odd = (lane16 >= 8).select(one, fx.Int32(0))
+    return fx.Vector.from_elements([even, odd] * 4, dtype=fx.Int32)
+
+
+def _bound_mask(bound, warp, half):
+    out = []
+    for i in range_constexpr(16):
+        n, r = i // 8, i % 8
+        token = warp * _TOKENS + n * 16 + half * 8 + r
+        out.append((token < bound).select(fx.Float32(0.0), fx.Float32(float("-inf"))))
+    return fx.Vector.from_elements(out, dtype=fx.Float32)
+
+
+def _qk(q, k_tiles):
+    """Raw scores (16 a lane: tokens 8 half + r of both 16-token tiles)."""
+    raw = []
+    for n in range_constexpr(2):
+        k_rows, k_scale = k_tiles[n]
+        s = fx.Vector.filled(8, 0.0, fx.Float32)
+        for operand, qscale in q:
+            s = _wmma_scale16(
+                k_rows, operand, s, k_scale, qscale, "fp4_e2m1", "fp8_e4m3", "e8"
+            )
+        raw.extend([s[r] for r in range_constexpr(8)])
+    return fx.Vector.from_elements(raw, dtype=fx.Float32)
+
+
+def _head_max(raw, unit):
+    """This lane's head maximum over the wave's 32 tokens, in log2 units."""
+    m = raw.reduce(ReductionOp.MAX)
+    m = fx.maxnumf(m, m.shuffle_xor(16, WAVE))
+    return m * fx.Float32(unit)
+
+
+def _rescale(acc, corr):
+    scaled = fx.Vector.from_elements(
+        [acc[b][e] for b in range_constexpr(8) for e in range_constexpr(8)],
+        dtype=fx.Float32,
+    ) * fx.Vector.from_elements([corr], dtype=fx.Float32).broadcast_to(64)
+    return [
+        fx.Vector.from_elements(
+            [scaled[b * 8 + e] for e in range_constexpr(8)], dtype=fx.Float32
+        )
+        for b in range_constexpr(8)
+    ]
+
+
+def _probs(raw, ref, unit, dtype=fx.BFloat16):
+    """(P operand in ``dtype``, its lane sum over both halves) relative to ``ref``."""
+    safe = (ref > fx.Float32(float("-inf"))).select(ref, fx.Float32(0.0))
+    p = fx.Vector(
+        fx.exp2(
+            fx.math.fma(
+                raw,
+                fx.Vector.filled(16, unit, fx.Float32),
+                fx.Vector.from_elements([-safe], dtype=fx.Float32).broadcast_to(16),
+            ),
+            fastmath="afn",
+        )
+    )
+    part = p
+    width = 16
+    while width > 2:
+        width //= 2
+        part = fx.Vector.from_elements(
+            [part[i] for i in range_constexpr(width)], dtype=fx.Float32
+        ) + fx.Vector.from_elements(
+            [part[width + i] for i in range_constexpr(width)], dtype=fx.Float32
+        )
+    total = part[0] + part[1]
+    total = total + total.shuffle_xor(16, WAVE)
+    return p.to(dtype), total
+
 
 TILE_ROWS = (4, 8)
 QUARTERS = PAGE // _TOKENS
@@ -115,6 +270,11 @@ A_PLANE_VS = A_PLANE_KS + PAGE * _SROW
 # (32 tokens, dequantized by wave q), dims block b, lane half j at
 # q * V_QUARTER + b * 1024 + j * 512, 16 B a lane.
 V_QUARTER = _TOKENS * HEAD_DIM * 2
+# A query row (16 heads x 128 BF16) passing through the shared V buffer in
+# the prologue (see load_q), lane-major: slice s (dims 16 s .. 16 s + 15 of the
+# lane's head and half) at s * Q_SLICE + lane * 16.
+Q_SLICE = WAVE * 16
+Q_ROW_BYTES = 8 * Q_SLICE
 # Shared V blocks a wave keeps in flight: 5 issued before QK, then each 5 ahead of
 # its PV (4: 0.958x, 6 and 8 spill in the loop; paired A/B on the M3.1 chunks).
 V_AHEAD = 5
@@ -129,6 +289,29 @@ _DQ_SHIFT = 31
 P_MAX_LOG2 = 15
 REBASE_LOG2 = 8
 P_SHIFT = P_MAX_LOG2 - REBASE_LOG2
+# User wave priority (s_setprio) of the prologue, the A walk and the B walk
+# (with the epilogue). A wave's issue priority is its user priority, then its
+# age (CDNA5 ISA, S_SETPRIO), so at equal user priority a younger CTA's A walk,
+# whose waves meet at every A page's barriers, yields issue slots to an older
+# CTA's barrier-free B walk on the same SIMD while its other waves wait at the
+# next barrier. The A walk runs above both (x1.012 on the M3.1 chunks; B or the
+# prologue above A gains nothing).
+PRIO_PROLOGUE, PRIO_A, PRIO_B = 1, 2, 0
+# A union key's first entry: each valid entry's index goes into slot h(key) of
+# two hashed tables of 2**HASH_LOG2 indices (atomic min), so a slot holds the
+# lowest entry of the keys hashing there. The tables sit in the A ring's first
+# frames, which no DMA writes before the third union barrier.
+HASH_LOG2 = 11
+HASH_SLOTS = 1 << HASH_LOG2
+# Multiplicative hash constants (2**32 / golden ratio and murmur3's second mix
+# constant), as signed 32-bit values; a key's slot is its product's top bits.
+_HASH_MUL = (-1640531535, -2048144777)
+# The prologue prefetches the table and context rows of the tile this many
+# tiles ahead (x1.003 on the M3.1 chunks with the rest of the prologue as here;
+# 8: -0.1%, 96 / 256: -0.05 to -0.1%), into the SE-scope cache (scope 8; device
+# scope -0.06%).
+PREFETCH_TILES = 32
+_PREFETCH_SCOPE = 8
 
 # Sorting network for the 8 rows' keys (Batcher's odd-even merge, 19
 # compare-exchanges, uniform values: SALU min/max).
@@ -170,9 +353,10 @@ def _layout_v3(tq, nb_a, nb_b):
     # frame free at the last A page (``b_slot``) or, without room there, nb_a.
     frames = nb_a if _b_alias(nb_a, nb_b) else nb_a + nb_b
     vbuf = frames * A_SLOT
+    # The union's keys (4 B an entry); once the union is built, a sink of 8 B a
+    # thread for the LDS stores of lanes without a word to write.
     keys = vbuf + QUARTERS * V_QUARTER
-    uidx = keys + 4 * entries
-    upage = uidx + 4 * entries
+    upage = keys + 8 * max(entries, THREADS)
     ubound = upage + 4 * entries
     counts = ubound + (entries * _bound_stride(tq) + 15) // 16 * 16
     alist = counts + 16
@@ -185,7 +369,6 @@ def _layout_v3(tq, nb_a, nb_b):
     return {
         "vbuf": vbuf,
         "keys": keys,
-        "uidx": uidx,
         "upage": upage,
         "ubound": ubound,
         "counts": counts,
@@ -212,6 +395,76 @@ def _wmma_f16(a, b, acc):
     )
 
 
+def _query_terms_v3(loaded, half):
+    """``_query_terms`` of pa_sparse_prefill_nvfp4_v2 bit for bit (a query row's
+    two FP8 terms and their E8M0 scales per 16 values), in fewer instructions:
+    each term's FP8 conversion applies its 2**-k (the conversion divides by its
+    scale operand's power of two) instead of a packed FP32 multiply, and the
+    term's value comes off the residual in one FMA (term * -2**k is exact, so it
+    rounds as the multiply and the subtraction did). 192 fewer packed multiplies
+    a wave at tile_rows 8 (x1.002 on the M3.1 chunks, paired A/B)."""
+    operands = [[] for _ in range_constexpr(QUERY_TERMS)]
+    scale_words = [fx.Int32(0) for _ in range_constexpr(QUERY_TERMS)]
+    for j in range_constexpr(4):
+        block = loaded[j].to(fx.Float32)
+        amax = fx.math.absf(block).reduce(ReductionOp.MAX)
+        exponent = ((_f32_bits(amax) >> 23) & 0xFF) - 127
+        residual = block
+        for i in range_constexpr(QUERY_TERMS):
+            k = fx.max(fx.min(exponent - (7 + 4 * i), fx.Int32(120)), fx.Int32(-120))
+            code = _e8m0_pow2(k)
+            backs = []
+            for h in range_constexpr(2):
+                part = fx.Vector.from_elements(
+                    [residual[h * 8 + e] for e in range_constexpr(8)],
+                    dtype=fx.Float32,
+                )
+                # Raw ROCDL: Gfx1250Memory.fp8 converts at unit scale only.
+                pair = fx.Vector(
+                    fx.rocdl.cvt_scalef32_pk8_fp8_f32(
+                        T.i32x2, fx.as_ir_value(part), fx.as_ir_value(_pow2(k))
+                    )
+                )
+                operands[i].extend([pair[0], pair[1]])
+                if const_expr(i + 1 < QUERY_TERMS):
+                    # v2's back conversion (unit E8M0 scales).
+                    backs.append(
+                        fx.Vector(
+                            fx.rocdl.cvt_scale_pk8_f32_fp8(
+                                T.vec(8, T.f32),
+                                fx.as_ir_value(
+                                    fx.Vector.from_elements(
+                                        [pair[0], pair[1]], dtype=fx.Int32
+                                    )
+                                ),
+                                fx.as_ir_value(fx.Int32(0x7F7F7F7F)),
+                                0,
+                            )
+                        )
+                    )
+            scale_words[i] = scale_words[i] | (code << (8 * j))
+            if const_expr(i + 1 < QUERY_TERMS):
+                quantized = fx.Vector.from_elements(
+                    [backs[0][e] for e in range_constexpr(8)]
+                    + [backs[1][e] for e in range_constexpr(8)],
+                    dtype=fx.Float32,
+                )
+                residual = fx.Vector(
+                    fx.math.fma(
+                        quantized,
+                        fx.Vector.from_elements(
+                            [_pow2(k) * fx.Float32(-1.0)], dtype=fx.Float32
+                        ).broadcast_to(16),
+                        residual,
+                    )
+                )
+    scales = _query_scales(half, scale_words)
+    return [
+        (fx.Vector.from_elements(operands[i], dtype=fx.Int32), scales[i])
+        for i in range_constexpr(QUERY_TERMS)
+    ]
+
+
 def kernel_name(
     tq, share_min, nb_a, nb_b, waves_per_eu, dbg, tdm_fold="", quant_mx=False
 ):
@@ -223,11 +476,65 @@ def kernel_name(
         name += f"_tf{tdm_fold.replace('-', 'x')}"
     if dbg:
         name += f"_dbg{dbg}"
-    if quant_mx:
-        name += "_mxfp8only"
     if waves_per_eu:
         name += f"_w{waves_per_eu}"
+    if quant_mx:
+        name += "_mxfp8only"
     return name
+
+
+# compile_pa_sparse_prefill_nvfp4_v3's options past the call's own arguments
+# (tile_rows, softmax_scale, nvfp4_buffers, quant_mx).
+OPTIONS = ("share_min", "nb_b", "waves_per_eu", "dbg", "tdm_fold")
+
+
+def check_options(
+    *,
+    tile_rows=8,
+    nvfp4_buffers=3,
+    share_min=4,
+    nb_b=2,
+    waves_per_eu=3,
+    dbg=0,
+    tdm_fold="",
+):
+    """``compile_pa_sparse_prefill_nvfp4_v3``'s options (``tile_rows``,
+    ``nvfp4_buffers``, ``nb_b``, ``share_min``, ``waves_per_eu``, ``dbg``,
+    ``tdm_fold``) as it keys them; TypeError or ValueError for options it does
+    not serve. A caller can check its options with it before choosing a
+    kernel, so a bad option fails on any grid."""
+    ints = []
+    for name, value in (
+        ("tile_rows", tile_rows),
+        ("nvfp4_buffers", nvfp4_buffers),
+        ("nb_b", nb_b),
+        ("share_min", share_min),
+        ("waves_per_eu", waves_per_eu),
+        ("dbg", dbg),
+    ):
+        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+            raise TypeError(f"{name} must be an int")
+        ints.append(int(value))
+    tq, nb_a, nb_b, share_min, waves_per_eu, dbg = ints
+    if tq not in TILE_ROWS:
+        raise ValueError(f"tile_rows must be one of {TILE_ROWS}")
+    if nb_a not in (2, 3) or nb_b not in (2, 3):
+        raise ValueError("nvfp4_buffers and nb_b must be 2 or 3")
+    if not 1 <= share_min <= NWARP + 1:
+        raise ValueError("share_min must be 1 to 5")
+    if waves_per_eu < 0:
+        raise ValueError("waves_per_eu must be 0 (no hint) or more")
+    if not 0 <= dbg <= 3:
+        raise ValueError("dbg must be 0 to 3")
+    if not tdm_fold or tdm_fold == "--":
+        tdm_fold = ""
+    elif (
+        not isinstance(tdm_fold, str)
+        or len(tdm_fold) != 2
+        or set(tdm_fold) - set("kv-")
+    ):
+        raise ValueError("tdm_fold must be two of 'k'/'v'/'-'")
+    return tq, nb_a, nb_b, share_min, waves_per_eu, dbg, tdm_fold
 
 
 def compile_pa_sparse_prefill_nvfp4_v3(
@@ -242,11 +549,24 @@ def compile_pa_sparse_prefill_nvfp4_v3(
     dbg=0,
     tdm_fold="",
 ):
-    """Compile (cached) the row-split reuse kernel; ``launch`` takes the same
-    arguments as ``compile_pa_sparse_prefill_nvfp4``'s (the MXFP8 ones with
-    ``quant_mx`` only: then the output pointer is unused, and tokens past
-    ``rows`` up to ``quant_rows`` are a padded bucket, flattened row ``token *
-    kv_heads + kv_head``, stored as FP8 zeros with unit scales).
+    """Compile (cached) the row-split reuse kernel. ``launch(query, key, value,
+    ks, vs, table, context, output, rows, kv_heads, table_stride, sk_block,
+    sq_row, sq_head, pages, quantized_output, output_scale, quant_rows, stream)``
+    takes #8459's ``compile_pa_sparse_prefill_nvfp4`` arguments:
+
+    * the BF16 query and output, ``[rows * kv_heads, 16, 128]`` with row
+      ``r * kv_heads + h``, strides ``sq_row`` / ``sq_head`` in elements;
+    * the NVFP4 K/V code planes and E4M3 scale planes, ``[pages, 1, 128, 64]``
+      and ``[pages, 1, 128, 8]`` bytes, ``sk_block`` the scale planes' page stride
+      in bytes (a multiple of 16), ``pages`` the cache's page count;
+    * the compacted int32 page table (``table_stride`` entries a row) and lengths;
+    * ``rows``, the tokens a KV head;
+    * with ``quant_mx``, the FP8 values and E8M0 scales (flattened row
+      ``token * kv_heads + kv_head``) and ``quant_rows`` (``rows`` plus the
+      padded bucket, in tokens); null pointers otherwise.
+
+    The grid is ``(ceil(rows / tile_rows), kv_heads)``, over ``max(rows,
+    quant_rows)`` rows with ``quant_mx``.
 
     ``tile_rows``: 8 (two rows a wave) or 4 (one). ``share_min``: waves that must
     select a page for the CTA ring (phase A); 1 runs every page there, 5 none.
@@ -255,40 +575,31 @@ def compile_pa_sparse_prefill_nvfp4_v3(
     freed). ``waves_per_eu``: the occupancy hint (0: none). ``tdm_fold``: per
     K/V pair of a B quarter's planes (the codes, then the scales) "k" or "v",
     the lower-addressed plane, which leads one 2-D tensor DMA and takes the
-    pair's first slot plane, or "-" (two DMAs); the wrapper reads it off the
-    pointers. "" (or "--"): four DMAs a quarter.
+    pair's first slot plane, or "-" (two DMAs); the caller reads it off the
+    pointers. "" (or "--"): four DMAs a quarter. ``quant_mx``: store the MXFP8
+    output (the module notes) instead of the BF16 rows.
     """
-    tq, nb_a, nb_b = int(tile_rows), int(nvfp4_buffers), int(nb_b)
-    share_min, dbg = int(share_min), int(dbg)
+    tq, nb_a, nb_b, share_min, waves_per_eu, dbg, tdm_fold = check_options(
+        tile_rows=tile_rows,
+        nvfp4_buffers=nvfp4_buffers,
+        share_min=share_min,
+        nb_b=nb_b,
+        waves_per_eu=waves_per_eu,
+        dbg=dbg,
+        tdm_fold=tdm_fold,
+    )
     # A page's V planes are published at the previous page's first barrier
     # (its V reads then precede its own): page idx's DMA must be issued two
     # pages ahead, i.e. a CTA ring of 3.
     early_v = nb_a == 3
-    if tq not in TILE_ROWS:
-        raise ValueError(f"tile_rows must be one of {TILE_ROWS}")
-    if nb_a not in (2, 3) or nb_b not in (2, 3):
-        raise ValueError("nvfp4_buffers and nb_b must be 2 or 3")
-    if not 1 <= share_min <= NWARP + 1:
-        raise ValueError("share_min must be 1 to 5")
-    quant_mx = bool(quant_mx)
-    tdm_fold = "" if tdm_fold in ("", "--") else tdm_fold
-    if tdm_fold and (len(tdm_fold) != 2 or set(tdm_fold) - set("kv-")):
-        raise ValueError("tdm_fold must be two of 'k'/'v'/'-'")
-    scale = float(softmax_scale)
-    key = (
-        tq,
-        nb_a,
-        nb_b,
-        share_min,
-        scale,
-        int(waves_per_eu),
-        dbg,
-        tdm_fold,
-        quant_mx,
-    )
+    scale, quant_mx = float(softmax_scale), bool(quant_mx)
+    key = (tq, nb_a, nb_b, share_min, scale, waves_per_eu, dbg, tdm_fold)
+    key += (quant_mx,)
     if key in _CACHE:
         return _CACHE[key]
     lay = _layout_v3(tq, nb_a, nb_b)
+    # The hash tables (and a word past them for invalid entries) fit the A ring.
+    assert 2 * HASH_SLOTS * 4 + 4 <= nb_a * A_SLOT and HASH_SLOTS >= 2 * THREADS
     rpw = tq // NWARP
     entries = tq * TOPK
     ub = _bound_stride(tq)
@@ -312,6 +623,8 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         buf: fx.Array[fx.Int32, lds_words, 16]
 
     unit = scale * LOG2E
+    # The query rows pass through the shared V buffer (see load_q).
+    assert tq * Q_ROW_BYTES <= QUARTERS * V_QUARTER
 
     @flyc.kernel(
         name=kernel_name(
@@ -339,8 +652,25 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         output_scale: fx.Pointer,
         quant_rows: fx.Int32,
     ):
+        # FlyDSL has no wave-priority API: raw ROCDL s_setprio (see PRIO_A).
+        fx.rocdl.s_setprio(PRIO_PROLOGUE)
+
+        def uniform(value):
+            """A wave-uniform value in an SGPR."""
+            # Raw ROCDL readfirstlane: FlyDSL (0.5.2, 0.5.3) has no stable
+            # wave-uniform read. fx.coop.warp_broadcast(value, 0) gives
+            # v_readlane_b32 instead and 33 (the wave index) / 36 (the other
+            # reads) more instructions in the final ISA of the tq8 build.
+            return fx.Int32(fx.rocdl.readfirstlane(T.i32, value))
+
+        def ballot(cond):
+            """The wave's lane mask of ``cond``."""
+            # Raw ROCDL ballot: FlyDSL (0.5.2, 0.5.3) has no stable ballot
+            # (fx.gpu and fx.coop expose none).
+            return fx.Int32(fx.rocdl.ballot(T.i32, cond))
+
         tid = fx.Int32(gpu.thread_id("x"))
-        warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // WAVE))
+        warp = uniform(tid // WAVE)
         lane = tid % WAVE
         lane16, half = lane % 16, lane // 16
         tile = fx.Int32(gpu.block_id("x"))
@@ -356,9 +686,6 @@ def compile_pa_sparse_prefill_nvfp4_v3(
 
         def tdm(*args):
             mem.tdm_copy(*args)
-
-        def uniform(value):
-            return fx.Int32(fx.rocdl.readfirstlane(T.i32, value))
 
         table_i32 = fx.recast_iter(fx.Int32, table)
         context_i32 = fx.recast_iter(fx.Int32, context)
@@ -399,6 +726,24 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         e_seq = e_live.select(g_row * kv_heads + kvh, fx.Int32(0))
         e_ctx = fx.Int32(context_i32[e_seq])
         e_page = fx.Int32(table_i32[e_seq * table_stride + e_slot])
+        # The query rows of tile rows w * rpw .. load with the tables (see
+        # load_q's callers below).
+        q_fixed = load_q([warp * rpw + r for r in range_constexpr(rpw)])
+        # The table and context rows of tile + PREFETCH_TILES into the cache
+        # (a lane's own entry past the last tile): CTAs start in tile order, so
+        # that tile's CTA finds them there. Raw ROCDL: FlyDSL's L2 prefetch
+        # helper (tdm_ops.l2_prefetch_tile) takes a 2-D tensor tile, not
+        # per-lane addresses.
+        p_row = (tile + PREFETCH_TILES) * tq + e_row
+        p_seq = (e_live & (p_row < rows)).select(p_row * kv_heads + kvh, e_seq)
+        for p_ptr in (
+            fx.add_offset(table_i32, p_seq * table_stride + e_slot),
+            fx.add_offset(context_i32, p_seq),
+        ):
+            fx.rocdl.global_prefetch(
+                fx.as_ir_value(fx.to_llvm_ptr(p_ptr)),
+                cache_policy=_attr(f"{_PREFETCH_SCOPE} : i32"),
+            )
         e_bound = fx.max(fx.Int32(0), fx.min(fx.Int32(PAGE), e_ctx - e_slot * PAGE))
         e_live = e_live & (e_page >= 0) & (e_page < pages)
         e_bound = e_live.select(e_bound, fx.Int32(0))
@@ -419,64 +764,148 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                     fx.Vector.from_elements([fx.Int32(0)], dtype=fx.Int32),
                     fx.Int32,
                 )
-        union_barrier()
-        # The first entry with this lane's key: scanned from the last entry to
-        # the first, one select a key (the last match is the lowest index).
-        # Testing "no match yet" in a forward scan puts a compare -> SGPR ->
-        # scalar AND -> select chain in every one of the 128 steps.
-        first = fx.Int32(entries)
-        for i in range_constexpr(entries // 4):
-            c = entries // 4 - 1 - i
-            keys4 = lds_load(lay["keys"] + c * 16, fx.Int32, 4)
-            for j in range_constexpr(4):
-                e = 3 - j
-                first = (keys4[e] == e_key).select(fx.Int32(c * 4 + e), first)
-        is_rep = e_valid & (first == tid)
-        rep_mask = fx.Int32(fx.rocdl.ballot(T.i32, is_rep))
-        rank = fx.Int32(
-            fx.rocdl.mbcnt_lo(
-                fx.Int32.ir_type, rep_mask.ir_value(), fx.Int32(0).ir_value()
+        # Both hash tables "none" (see HASH_LOG2).
+        for i in range_constexpr(2 * HASH_SLOTS // (THREADS * 4)):
+            lds_store(
+                (i * THREADS + tid) * 16,
+                fx.Vector.filled(4, 0x7FFFFFFF, fx.Int32),
+                fx.Int32,
             )
-        )
+        union_barrier()
+
+        # The first entry with this lane's key, where both hash tables miss
+        # (see below): scanned from the last entry to the first, one select a
+        # key (the last match is the lowest index).
+        # Testing "no match yet" in a forward scan puts a compare -> SGPR ->
+        # scalar AND -> select chain in every one of the 128 steps. The selects
+        # form four chains, one per key position of a 4-key load, and the
+        # lowest index is the minimum of theirs: in one chain every step waits
+        # for the previous select. An entry's first match is at or below it,
+        # so wave w scans only the entries below WAVE * (w + 1), one
+        # wave-uniform branch per WAVE entries (x1.006 on the M3.1 chunks with
+        # the dead-chunk branches below, paired A/B).
+        def scan_keys(blk, firsts):
+            """firsts[e] past entries blk * WAVE .. (blk + 1) * WAVE - 1."""
+            firsts = list(firsts)
+            for i in range_constexpr(WAVE // 4):
+                c = (blk + 1) * (WAVE // 4) - 1 - i
+                keys4 = lds_load(lay["keys"] + c * 16, fx.Int32, 4)
+                for j in range_constexpr(4):
+                    e = 3 - j
+                    firsts[e] = (keys4[e] == e_key).select(
+                        fx.Int32(c * 4 + e), firsts[e]
+                    )
+            return firsts
+
+        def scan_first():
+            firsts = [fx.Int32(entries) for _ in range_constexpr(4)]
+            n_blocks = entries // WAVE
+            for i in range_constexpr(n_blocks):
+                blk = n_blocks - 1 - i
+                if const_expr(blk > 0):
+                    if warp >= blk:
+                        firsts = scan_keys(blk, firsts)
+                else:
+                    firsts = scan_keys(blk, firsts)
+            first = firsts[0]
+            for e in range_constexpr(1, 4):
+                first = fx.min(first, firsts[e])
+            return first
+
+        # The hash tables (see HASH_LOG2): when the entry a slot of this key
+        # holds has this key, it is the key's first entry. Wave w's scan ran
+        # over the entries below WAVE * (w + 1), so wave 3 scanned all of them
+        # while the others waited at the next barrier; the lookup costs every
+        # wave two LDS atomics, a barrier and four LDS loads (x1.0058 on the
+        # M3.1 chunks, paired A/B; random picks x1.0034). A wave scans only
+        # when a lane's key misses in both tables.
+        t2 = HASH_SLOTS * 4
+        slots = [
+            ((e_key * fx.Int32(m)) >> (32 - HASH_LOG2)) & (HASH_SLOTS - 1)
+            for m in _HASH_MUL
+        ]
+        for at in (slots[0] * 4, t2 + slots[1] * 4):
+            fx.atomic_min(
+                mem.pointer(e_valid.select(at, fx.Int32(2 * t2)), fx.Int32),
+                tid,
+                syncscope="workgroup",
+            )
+        union_barrier()
+        # An invalid entry's slot may hold "none": clamp its index.
+        c1 = fx.min(lds_load(slots[0] * 4, fx.Int32)[0], fx.Int32(entries - 1))
+        c2 = fx.min(lds_load(t2 + slots[1] * 4, fx.Int32)[0], fx.Int32(entries - 1))
+        k1 = lds_load(lay["keys"] + c1 * 4, fx.Int32)[0]
+        k2 = lds_load(lay["keys"] + c2 * 4, fx.Int32)[0]
+        first = (k1 == e_key).select(c1, (k2 == e_key).select(c2, fx.Int32(entries)))
+        miss = e_valid & (k1 != e_key) & (k2 != e_key)
+        if ballot(miss) != fx.Int32(0):
+            first = scan_first()
+        is_rep = e_valid & (first == tid)
+        rep_mask = ballot(is_rep)
+        # Each wave publishes its representatives' mask; an entry's union index
+        # (the representatives before its first entry) then comes from the four
+        # masks, where an index table written by the representatives would take
+        # an LDS round trip and a barrier of its own.
         if lane == 0:
             lds_store(
                 lay["counts"] + warp * 4,
-                fx.Vector.from_elements([fx.Int32(fx.ctpop(rep_mask))], dtype=fx.Int32),
+                fx.Vector.from_elements([rep_mask], dtype=fx.Int32),
                 fx.Int32,
             )
         union_barrier()
-        counts = lds_load(lay["counts"], fx.Int32, 4)
-        wave_base = fx.Int32(0)
+        reps = lds_load(lay["counts"], fx.Int32, 4)
+        sizes = [fx.Int32(fx.ctpop(reps[w])) for w in range_constexpr(NWARP)]
+        n_union = uniform(sizes[0] + sizes[1] + sizes[2] + sizes[3])
+        # first >= 0: a shift and a mask, not a signed division.
+        f_wave = first >> (WAVE.bit_length() - 1)
+        f_mask = reps[0]
+        f_base = fx.Int32(0)
         for w in range_constexpr(1, NWARP):
-            wave_base = wave_base + (warp >= w).select(counts[w - 1], fx.Int32(0))
-        n_union = uniform(counts[0] + counts[1] + counts[2] + counts[3])
-        if is_rep:
-            u_rep = wave_base + rank
-            lds_store(
-                lay["uidx"] + tid * 4,
-                fx.Vector.from_elements([u_rep], dtype=fx.Int32),
-                fx.Int32,
-            )
-            lds_store(
-                lay["upage"] + u_rep * 4,
-                fx.Vector.from_elements([e_page], dtype=fx.Int32),
-                fx.Int32,
-            )
+            later = f_wave >= w
+            f_mask = later.select(reps[w], f_mask)
+            f_base = f_base + later.select(sizes[w - 1], fx.Int32(0))
+        u_first = f_base + fx.Int32(
+            fx.ctpop(f_mask & ((fx.Int32(1) << (first & (WAVE - 1))) - 1))
+        )
+        # From here on every LDS store is unconditional: a lane without a word
+        # to write stores it to its own 8 B of the keys' region (dead once the
+        # union is built). An if around a store is an exec-mask branch, and each
+        # one is a compare -> SGPR -> s_and_saveexec -> branch chain.
+        sink = lay["keys"] + tid * 8
+        lds_store(
+            is_rep.select(lay["upage"] + u_first * 4, sink + 4),
+            fx.Vector.from_elements([e_page], dtype=fx.Int32),
+            fx.Int32,
+        )
+        lds_store(
+            e_valid.select(lay["ubound"] + u_first * ub + e_row, sink),
+            fx.Vector.from_elements([e_bound.to(fx.Int8)], dtype=fx.Int8),
+            fx.Int8,
+        )
+        if const_expr(rpw > 1):
+            # The pairing below may give these rows to other waves: they
+            # pass through the shared V buffer, unused until the first A
+            # page's V (stored before this barrier, read after the pairing).
+            for r in range_constexpr(rpw):
+                q_row = lay["vbuf"] + (warp * rpw + r) * Q_ROW_BYTES + lane * 16
+                for j in range_constexpr(4):
+                    words = q_fixed[r][j].bitcast(fx.Int32)
+                    for c in range_constexpr(2):
+                        lds_store(
+                            q_row + (2 * j + c) * Q_SLICE,
+                            fx.Vector.from_elements(
+                                [words[4 * c + e] for e in range_constexpr(4)],
+                                dtype=fx.Int32,
+                            ),
+                            fx.Int32,
+                        )
         union_barrier()
-        if e_valid:
-            u_entry = lds_load(lay["uidx"] + first * 4, fx.Int32, 1)[0]
-            lds_store(
-                lay["ubound"] + u_entry * ub + e_row,
-                fx.Vector.from_elements([e_bound.to(fx.Int8)], dtype=fx.Int8),
-                fx.Int8,
-            )
-        union_barrier()
-
-        def ballot(cond):
-            return fx.Int32(fx.rocdl.ballot(T.i32, cond))
 
         def below(mask):
             """Set bits of ``mask`` under this lane."""
+            # Raw ROCDL mbcnt_lo: fx.gpu.lane_id counts every lane below, and
+            # fx.ctpop(mask & ((1 << lane) - 1)) costs 77 more instructions in
+            # the final ISA of the tq8 build (v_bcnt and shifts for v_mbcnt).
             return fx.Int32(
                 fx.rocdl.mbcnt_lo(
                     fx.Int32.ir_type, mask.ir_value(), fx.Int32(0).ir_value()
@@ -562,161 +991,30 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                     row_r = (warp == w).select(pairs[w][r], row_r)
                 my_rows.append(uniform(row_r))
 
-        # The query rows load after the pairing (the wave's rows are known only
-        # then); the list build covers their latency.
-        q_loaded = load_q(my_rows)
-
-        # ---- the A list (shared) and this wave's item list ----
-        # Every wave derives the same A list from the union (and writes the same
-        # words), so no barrier publishes it; the items are the wave's own.
-        items_w = lay["items"] + warp * (per_wave * 8)
-
-        def put_items(count, at, page, info, slot_of):
-            """Items ``at + t`` = (page, info | t << _Q_SHIFT | slot_of(t, at +
-            ...)) for t < ``count`` (0..4 a lane), packed in lane order; returns
-            ``at`` past them."""
-            masks = [ballot(count > t) for t in range_constexpr(QUARTERS)]
-            prefix = below(masks[0])
-            total = fx.Int32(fx.ctpop(masks[0]))
-            for t in range_constexpr(1, QUARTERS):
-                prefix = prefix + below(masks[t])
-                total = total + fx.Int32(fx.ctpop(masks[t]))
-            for t in range_constexpr(QUARTERS):
-                if count > t:
-                    pos = at + prefix + t
-                    word = info | (t << _Q_SHIFT) | slot_of(t, pos)
-                    if const_expr(t == 0):
-                        word = word | (1 << _HEAD_SHIFT)
-                    lds_store(
-                        items_w + pos * 8,
-                        fx.Vector.from_elements([page, word], dtype=fx.Int32),
-                        fx.Int32,
+        # This wave's query rows: loaded at the kernel start for tile rows
+        # w * rpw .., and through the shared V buffer for the rows the pairing
+        # gave it. Loaded from memory only now, their latency sat between the
+        # list build and the query terms (x1.0045 on the M3.1 chunks with the
+        # spill-free epilogue below, paired A/B; with the epilogue's spill
+        # kept, the A loop's allocation shifts and it loses 2%).
+        if const_expr(rpw > 1):
+            q_loaded = []
+            for r in range_constexpr(rpw):
+                q_row = lay["vbuf"] + my_rows[r] * Q_ROW_BYTES + lane * 16
+                vecs = []
+                for j in range_constexpr(4):
+                    lo = lds_load(q_row + 2 * j * Q_SLICE, fx.Int32, 4)
+                    hi = lds_load(q_row + (2 * j + 1) * Q_SLICE, fx.Int32, 4)
+                    vecs.append(
+                        fx.Vector.from_elements(
+                            [lo[e] for e in range_constexpr(4)]
+                            + [hi[e] for e in range_constexpr(4)],
+                            dtype=fx.Int32,
+                        ).bitcast(fx.BFloat16)
                     )
-            return at + total
-
-        n_a = fx.Int32(0)
-        n_ai = fx.Int32(0)
-        b_pending = []
-        for k in range_constexpr((entries + WAVE - 1) // WAVE):
-            u = k * WAVE + lane
-            live = u < n_union
-            page = lds_load(lay["upage"] + u * 4, fx.Int32, 1)[0]
-            bw = bounds_w[k]
-            count = fx.Int32(0)
-            if const_expr(pairs is None):
-                for w in range_constexpr(NWARP):
-                    at = w * rpw
-                    mask = (1 << (8 * rpw)) - 1
-                    sel = ((bw[at // 4] >> (8 * (at % 4))) & mask) != 0
-                    count = count + sel.select(fx.Int32(1), fx.Int32(0))
-            else:
-                for a, b in pairs:
-                    sel = (row_bound(bw, a) | row_bound(bw, b)) != 0
-                    count = count + sel.select(fx.Int32(1), fx.Int32(0))
-            top_all = fx.Int32(0)
-            for t in range_constexpr(tq):
-                top_all = fx.max(top_all, (bw[t // 4] >> (8 * (t % 4))) & 0xFF)
-            if const_expr(pairs is None):
-                word = bw[0]
-                for i in range_constexpr(1, ub // 4):
-                    word = (warp * rpw >= 4 * i).select(bw[i], word)
-                shift = (warp * rpw % 4) * 8
-                mine = [(word >> (shift + 8 * r)) & 0xFF for r in range_constexpr(rpw)]
-            else:
-                mine = [row_bound(bw, my_rows[r]) for r in range_constexpr(rpw)]
-            top_mine = mine[0]
-            for r in range_constexpr(1, rpw):
-                top_mine = fx.max(top_mine, mine[r])
-            quarters = (top_mine + (_TOKENS - 1)) // _TOKENS
-            bounds_info = mine[0]
-            for r in range_constexpr(1, rpw):
-                bounds_info = bounds_info | (mine[r] << (8 * r))
-            is_a = live & (count >= share_min)
-            a_mask = ballot(is_a)
-            a_idx = n_a + below(a_mask)
-            if is_a:
-                lds_store(
-                    lay["alist"] + a_idx * 8,
-                    fx.Vector.from_elements([page, top_all], dtype=fx.Int32),
-                    fx.Int32,
-                )
-            # Every A page is at least one item (its barrier), quarters past the
-            # wave's rows none.
-            a_count = is_a.select(fx.max(quarters, fx.Int32(1)), fx.Int32(0))
-            # A page a_idx's quarter t: frame a_idx % nb_a, slot t.
-            a_frame = ((a_idx % nb_a) << _FRAME_SHIFT) | (a_idx << _IDX_SHIFT)
-            # Wave w dequantizes quarter w if some row of the tile reaches it.
-            dq = (top_all > warp * _TOKENS).select(fx.Int32(1), fx.Int32(0))
-            a_frame = a_frame | (dq << _DQ_SHIFT)
-            n_ai = put_items(
-                a_count,
-                n_ai,
-                page,
-                bounds_info | a_frame,
-                lambda t, pos: fx.Int32(t << _SLOT_SHIFT),
-            )
-            n_a = n_a + fx.Int32(fx.ctpop(a_mask))
-            is_b = live & (count < share_min)
-            b_pending.append((is_b.select(quarters, fx.Int32(0)), page, bounds_info))
-
-        # The B rings' first frame: with room, the frames of A pages n_a - nb_a
-        # onward, free once every wave passed the last A page's barrier, where
-        # the first B items are staged.
-        if const_expr(_b_alias(nb_a, nb_b)):
-            b_frame = n_a % nb_a
+                q_loaded.append(vecs)
         else:
-            b_frame = fx.Int32(nb_a)
-
-        def b_slot(t, pos):
-            """B item ``pos``: ring slot (pos - n_ai) % nb_b of this wave."""
-            g = warp * nb_b + (pos - n_ai) % nb_b
-            frame = b_frame + (g >> 2)
-            if const_expr(_b_alias(nb_a, nb_b)):
-                frame = frame % nb_a
-            return (frame << _FRAME_SHIFT) | ((g & 3) << _SLOT_SHIFT)
-
-        n_items = n_ai
-        for b_count, page, bounds_info in b_pending:
-            n_items = put_items(b_count, n_items, page, bounds_info, b_slot)
-        n_a = uniform(n_a)
-        n_ai = uniform(n_ai)
-        n_items = uniform(n_items)
-        if const_expr(dbg == 2):
-            # Debug: prologue and epilogue only (no page walk).
-            n_a = fx.Int32(0) * n_a
-            n_ai = fx.Int32(0) * n_ai
-            n_items = fx.Int32(0) * n_items
-
-        def planes(info):
-            """LDS offsets of an A item's K, V, K-scale and V-scale rows."""
-            frame = ((info >> _FRAME_SHIFT) & 7) * A_SLOT
-            slot = (info >> _SLOT_SHIFT) & (QUARTERS - 1)
-            p_k = frame + slot * (_TOKENS * _ROW)
-            p_ks = frame + A_PLANE_KS + slot * (_TOKENS * _SROW)
-            return p_k, p_k + A_PLANE_V, p_ks, p_ks + PAGE * _SROW
-
-        def b_base(info):
-            """LDS offset of a B item's quarter slot."""
-            frame = ((info >> _FRAME_SHIFT) & 7) * A_SLOT
-            return frame + ((info >> _SLOT_SHIFT) & (QUARTERS - 1)) * WAVE_SLOT_BYTES
-
-        def planes_b(info):
-            """LDS offsets of a B item's K, V, K-scale and V-scale rows."""
-            base = b_base(info)
-            return base + b_k, base + b_v, base + b_ks, base + b_vs
-
-        # ---- page DMA ----
-        # A page of a scale plane in BF16 elements (the DMA's unit). The wrapper
-        # keeps the stride a multiple of 16 B, so halving it first is exact and
-        # spares the page DMAs a 64-bit signed division.
-        scale_page = fx.Int64(sk_block >> 1)
-        # A folded pair's lower-addressed plane leads its 2-D DMA: (leading
-        # pointer, row stride in BF16 elements), once a CTA in SALU.
-        pairs = []
-        for lead, pair in zip(fold, ((key, value), (ks, vs))):
-            near, far = pair[::-1] if lead == "v" else pair
-            gap = fx.Int64(fx.ptrtoint(far)) - fx.Int64(fx.ptrtoint(near))
-            pairs.append((near, far, gap >> 1))
+            q_loaded = q_fixed
 
         def stage_a(i, entry=None):
             """Wave w DMAs plane w of A page ``i`` (tokens past the page's
@@ -750,6 +1048,214 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                         8,
                     )
 
+        # A page of a scale plane in BF16 elements (the DMA's unit). The caller
+        # keeps the stride a multiple of 16 B, so halving it first is exact and
+        # spares the page DMAs a 64-bit signed division.
+        scale_page = fx.Int64(sk_block >> 1)
+        # A pages that chunk 0's list build staged (see chunk_lists).
+        a_early = []
+
+        # ---- the A list (shared) and this wave's item list ----
+        # Every wave derives the same A list from the union (and writes the same
+        # words), so no barrier publishes it; the items are the wave's own.
+        items_w = lay["items"] + warp * (per_wave * 8)
+
+        def put_items(count, at, page, info, slot_of):
+            """Items ``at + t`` = (page, info | t << _Q_SHIFT | slot_of(t, at +
+            ...)) for t < ``count`` (0..4 a lane), packed in lane order; returns
+            ``at`` past them."""
+            masks = [ballot(count > t) for t in range_constexpr(QUARTERS)]
+            prefix = below(masks[0])
+            total = fx.Int32(fx.ctpop(masks[0]))
+            for t in range_constexpr(1, QUARTERS):
+                prefix = prefix + below(masks[t])
+                total = total + fx.Int32(fx.ctpop(masks[t]))
+            for t in range_constexpr(QUARTERS):
+                pos = at + prefix + t
+                word = info | (t << _Q_SHIFT) | slot_of(t, pos)
+                if const_expr(t == 0):
+                    word = word | (1 << _HEAD_SHIFT)
+                lds_store(
+                    (count > t).select(items_w + pos * 8, sink),
+                    fx.Vector.from_elements([page, word], dtype=fx.Int32),
+                    fx.Int32,
+                )
+            return at + total
+
+        def chunk_lists(k, n_a, n_ai):
+            """Union chunk k's A list words and A items: returns n_a and n_ai past
+            them, and per lane its page's B quarters (0 on an A page), the page
+            and its row bounds for the B items."""
+            u = k * WAVE + lane
+            live = u < n_union
+            page = union_pages[k]
+            bw = bounds_w[k]
+            count = fx.Int32(0)
+            if const_expr(pairs is None):
+                for w in range_constexpr(NWARP):
+                    at = w * rpw
+                    mask = (1 << (8 * rpw)) - 1
+                    sel = ((bw[at // 4] >> (8 * (at % 4))) & mask) != 0
+                    count = count + sel.select(fx.Int32(1), fx.Int32(0))
+            else:
+                for a, b in pairs:
+                    sel = (row_bound(bw, a) | row_bound(bw, b)) != 0
+                    count = count + sel.select(fx.Int32(1), fx.Int32(0))
+            top_all = fx.Int32(0)
+            for t in range_constexpr(tq):
+                top_all = fx.max(top_all, (bw[t // 4] >> (8 * (t % 4))) & 0xFF)
+            if const_expr(pairs is None):
+                word = bw[0]
+                for i in range_constexpr(1, ub // 4):
+                    word = (warp * rpw >= 4 * i).select(bw[i], word)
+                shift = (warp * rpw % 4) * 8
+                mine = [(word >> (shift + 8 * r)) & 0xFF for r in range_constexpr(rpw)]
+            else:
+                mine = [row_bound(bw, my_rows[r]) for r in range_constexpr(rpw)]
+            top_mine = mine[0]
+            for r in range_constexpr(1, rpw):
+                top_mine = fx.max(top_mine, mine[r])
+            quarters = (top_mine + (_TOKENS - 1)) // _TOKENS
+            bounds_info = mine[0]
+            for r in range_constexpr(1, rpw):
+                bounds_info = bounds_info | (mine[r] << (8 * r))
+            is_a = live & (count >= share_min)
+            a_mask = ballot(is_a)
+            a_idx = n_a + below(a_mask)
+            lds_store(
+                is_a.select(lay["alist"] + a_idx * 8, sink),
+                fx.Vector.from_elements([page, top_all], dtype=fx.Int32),
+                fx.Int32,
+            )
+            # Every A page is at least one item (its barrier), quarters past the
+            # wave's rows none.
+            a_count = is_a.select(fx.max(quarters, fx.Int32(1)), fx.Int32(0))
+            # A page a_idx's quarter t: frame a_idx % nb_a, slot t.
+            a_frame = ((a_idx % nb_a) << _FRAME_SHIFT) | (a_idx << _IDX_SHIFT)
+            # Wave w dequantizes quarter w if some row of the tile reaches it.
+            dq = (top_all > warp * _TOKENS).select(fx.Int32(1), fx.Int32(0))
+            a_frame = a_frame | (dq << _DQ_SHIFT)
+            n_ai = put_items(
+                a_count,
+                n_ai,
+                page,
+                bounds_info | a_frame,
+                lambda t, pos: fx.Int32(t << _SLOT_SHIFT),
+            )
+            n_a = n_a + fx.Int32(fx.ctpop(a_mask))
+            if const_expr(k == 0 and dbg != 3):
+                # The ring's first pages, as far as chunk 0 holds them (A page
+                # t is the t-th set lane of its A mask), stage here from its
+                # registers, before the item lists, instead of from the A list
+                # in LDS after them (x1.0025 on the M3.1 chunks, paired A/B).
+                n0 = fx.Int32(fx.ctpop(a_mask))
+                a_early.append(n0)
+                rest = a_mask
+                for ahead in range_constexpr(nb_a - 1):
+                    if n0 > ahead:
+                        at = fx.Int32(fx.cttz(rest))
+                        # Raw ROCDL readlane (a uniform lane, into SGPRs):
+                        # fx.coop.warp_broadcast(x, at) moves a runtime lane
+                        # with ds_bpermute_b32, 44 more instructions in the
+                        # final ISA of the tq8 build.
+                        stage_a(
+                            ahead,
+                            [
+                                fx.Int32(fx.rocdl.readlane(T.i32, page, at)),
+                                fx.Int32(fx.rocdl.readlane(T.i32, top_all, at)),
+                            ],
+                        )
+                    if const_expr(ahead + 1 < nb_a - 1):
+                        rest = rest & (rest - fx.Int32(1))
+            is_b = live & (count < share_min)
+            return n_a, n_ai, is_b.select(quarters, fx.Int32(0)), page, bounds_info
+
+        n_a = fx.Int32(0)
+        n_ai = fx.Int32(0)
+        b_pending = []
+        # The union's pages, every chunk's read before the first list store
+        # (the bounds were read for the pairing).
+        union_pages = [
+            lds_load(lay["upage"] + (k * WAVE + lane) * 4, fx.Int32, 1)[0]
+            for k in range_constexpr(n_chunks)
+        ]
+        for k in range_constexpr(n_chunks):
+            # Chunk k >= 1 holds union pages only if n_union > k * WAVE (on the
+            # M3.1 picks only chunk 0 does): its whole list build (ballots,
+            # counts, words and stores of its A list, A items and, after the
+            # loop, B items) sits behind one wave-uniform branch, so a dead
+            # chunk issues none of it (x1.005 on the M3.1 chunks, paired A/B).
+            if const_expr(k == 0):
+                n_a, n_ai, b_cnt, b_page, b_info = chunk_lists(k, n_a, n_ai)
+                b_pending.append((b_cnt, b_page, b_info, None))
+            else:
+                live_chunk = n_union > k * WAVE
+                b_cnt = fx.Int32(0)
+                b_page = fx.Int32(0)
+                b_info = fx.Int32(0)
+                if live_chunk:
+                    n_a, n_ai, b_cnt, b_page, b_info = chunk_lists(k, n_a, n_ai)
+                b_pending.append((b_cnt, b_page, b_info, live_chunk))
+
+        # The B rings' first frame: with room, the frames of A pages n_a - nb_a
+        # onward, free once every wave passed the last A page's barrier, where
+        # the first B items are staged.
+        if const_expr(_b_alias(nb_a, nb_b)):
+            b_frame = n_a % nb_a
+        else:
+            b_frame = fx.Int32(nb_a)
+
+        def b_slot(t, pos):
+            """B item ``pos``: ring slot (pos - n_ai) % nb_b of this wave."""
+            g = warp * nb_b + (pos - n_ai) % nb_b
+            frame = b_frame + (g >> 2)
+            if const_expr(_b_alias(nb_a, nb_b)):
+                frame = frame % nb_a
+            return (frame << _FRAME_SHIFT) | ((g & 3) << _SLOT_SHIFT)
+
+        n_items = n_ai
+        for b_count, page, bounds_info, live_chunk in b_pending:
+            if const_expr(live_chunk is None):
+                n_items = put_items(b_count, n_items, page, bounds_info, b_slot)
+            else:
+                if live_chunk:
+                    n_items = put_items(b_count, n_items, page, bounds_info, b_slot)
+        n_a = uniform(n_a)
+        n_ai = uniform(n_ai)
+        n_items = uniform(n_items)
+        if const_expr(dbg == 2):
+            # Debug: prologue and epilogue only (no page walk).
+            n_a = fx.Int32(0) * n_a
+            n_ai = fx.Int32(0) * n_ai
+            n_items = fx.Int32(0) * n_items
+
+        def planes(info):
+            """LDS offsets of an A item's K, V, K-scale and V-scale rows."""
+            frame = ((info >> _FRAME_SHIFT) & 7) * A_SLOT
+            slot = (info >> _SLOT_SHIFT) & (QUARTERS - 1)
+            p_k = frame + slot * (_TOKENS * _ROW)
+            p_ks = frame + A_PLANE_KS + slot * (_TOKENS * _SROW)
+            return p_k, p_k + A_PLANE_V, p_ks, p_ks + PAGE * _SROW
+
+        def b_base(info):
+            """LDS offset of a B item's quarter slot."""
+            frame = ((info >> _FRAME_SHIFT) & 7) * A_SLOT
+            return frame + ((info >> _SLOT_SHIFT) & (QUARTERS - 1)) * WAVE_SLOT_BYTES
+
+        def planes_b(info):
+            """LDS offsets of a B item's K, V, K-scale and V-scale rows."""
+            base = b_base(info)
+            return base + b_k, base + b_v, base + b_ks, base + b_vs
+
+        # ---- page DMA ----
+        # A folded pair's lower-addressed plane leads its 2-D DMA: (leading
+        # pointer, row stride in BF16 elements), once a CTA in SALU.
+        fold_pairs = []
+        for lead, pair in zip(fold, ((key, value), (ks, vs))):
+            near, far = pair[::-1] if lead == "v" else pair
+            gap = fx.Int64(fx.ptrtoint(far)) - fx.Int64(fx.ptrtoint(near))
+            fold_pairs.append((near, far, gap >> 1))
+
         def stage_b(page, info):
             """This wave's DMAs of B item (page, info) into its quarter slot
             (v2's ``stage`` with the item's quarter for the wave's): per K/V
@@ -771,7 +1277,11 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 quarter * (_TOKENS * _SROW // 2)
             )
             for (near, far, stride), lead, plane, row, src in zip(
-                pairs, fold, (_PLANE_K, _PLANE_KS), (_ROW, _SROW), (payload, scales)
+                fold_pairs,
+                fold,
+                (_PLANE_K, _PLANE_KS),
+                (_ROW, _SROW),
+                (payload, scales),
             ):
                 if const_expr(lead == "-"):
                     for ptr, at in ((near, plane), (far, plane + _TOKENS * row)):
@@ -805,15 +1315,14 @@ def compile_pa_sparse_prefill_nvfp4_v3(
 
         if const_expr(dbg != 3):
             for ahead in range_constexpr(nb_a - 1):
-                if ahead < n_a:
+                # The ring's first pages that chunk 0 did not hold.
+                if (a_early[0] <= ahead) & (n_a > ahead):
                     stage_a(fx.Int32(ahead))
             if n_a == 0:
                 stage_b_head()
 
         # ---- queries: this wave's rows split into FP8 terms, kept in VGPRs ----
-        q_resident = [
-            _query_terms(mem, q_loaded[r], half) for r in range_constexpr(rpw)
-        ]
+        q_resident = [_query_terms_v3(q_loaded[r], half) for r in range_constexpr(rpw)]
         selector = _selector_operand(lane16)
         initial = []
         for r in range_constexpr(rpw):
@@ -828,7 +1337,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             reference minus P_SHIFT, so P = 2**(score - ref) needs no shift;
             ``l`` is the softmax sum (P's scale cancels in the epilogue)."""
             grow = m > ref + fx.Float32(float(P_MAX_LOG2))
-            moved = fx.Int32(fx.rocdl.ballot(T.i32, grow))
+            moved = ballot(grow)
             if moved != fx.Int32(0):
                 new_ref = grow.select(m - fx.Float32(float(P_SHIFT)), ref)
                 safe = (new_ref > fx.Float32(float("-inf"))).select(
@@ -1027,6 +1536,9 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         a_init = list(initial) + [uniform(item_info(fx.Int32(0)))]
         if const_expr(early_v and dbg != 3):
             publish_first()
+        # Outside the walk's loops and branches: an s_setprio in a step would
+        # sit on the lockstep path.
+        fx.rocdl.s_setprio(PRIO_A)
 
         for k_i, state in range(fx.Int32(0), n_ai, fx.Int32(1), init=a_init):
             k = fx.Int32(k_i)
@@ -1057,11 +1569,6 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                             tdm_ops.tensor_wait(1)
                         else:
                             tdm_ops.tensor_wait(0)
-                    elif const_expr(nb_a == 3):
-                        if idx + 1 < n_a:
-                            tdm_ops.tensor_wait(1)
-                        else:
-                            tdm_ops.tensor_wait(0)
                     else:
                         tdm_ops.tensor_wait(0)
                 plane_barrier()
@@ -1080,6 +1587,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         # Item n_ai's word came with the A walk; then (page, word) of the items
         # the first B step stages ahead.
         b_init = list(final_a)
+        fx.rocdl.s_setprio(PRIO_B)
         for j in range_constexpr(1, nb_b):
             e = lds_load(items_w + (n_ai + j) * 8, fx.Int32, 2)
             b_init.extend([uniform(e[0]), uniform(e[1])])
@@ -1111,69 +1619,86 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         # ---- epilogue: one owner a row, no merge ----
         tdm_ops.tensor_wait(0)
         out_bf16 = fx.recast_iter(fx.BFloat16, output)
-        groups = MxFp8Groups(quantized_output, output_scale)
+        # The lane's id and its offset in a row, with the lane counted again
+        # here over the exec mask (the whole wave: every branch that masks
+        # lanes closed in the prologue). Raw ROCDL, as neither stable lane id
+        # works: the query loads' lane16 * sq_head, reused here, stays live
+        # through the walk and spills (a scratch reload the stores wait for;
+        # the pending scratch store also drops the early VGPR release at the
+        # end), and a lane id from thread_id or fx.gpu.lane_id
+        # (mbcnt_lo(-1, 0)) is the workitem-id VGPR, which then stays live
+        # through the walk and shifts its allocation (spill-free this way:
+        # x1.0035 on the M3.1 chunks, paired A/B). The MXFP8 stores take the
+        # same lane id.
+        lane_e = below(ballot(fx.Boolean(True)))
+        lane_off = (lane_e & 15) * sq_head + half * 8
+        if const_expr(quant_mx):
+            groups = MxFp8Groups(quantized_output, output_scale)
+            mx_off = (lane_e & 15) * HEAD_DIM + half * 8
 
-        def mx_store(values, offsets):
-            groups.store(values, offsets, (16,), WAVE)
+        def mx_row(seq, inv, acc):
+            """Row ``seq`` as MXFP8: group g of head ``lane & 15`` is dims
+            blocks 2g and 2g + 1, 8 dims each on this lane and on ``lane ^ 16``."""
+            for g in range_constexpr(HEAD_DIM // 32):
+                values, offsets = [], []
+                for b in range_constexpr(2 * g, 2 * g + 2):
+                    values.append(
+                        (
+                            acc[b]
+                            * fx.Vector.from_elements(
+                                [inv], dtype=fx.Float32
+                            ).broadcast_to(8)
+                        ).to(fx.BFloat16)
+                    )
+                    offsets.append(fx.Int64(seq) * (GROUP * HEAD_DIM) + mx_off + b * 16)
+                groups.store(values, offsets, (16,), WAVE)
+
+        def pad_row(row):
+            """A padded bucket row (one wave, flattened ``token * kv_heads +
+            kv_head``): FP8 zeros, unit scales."""
+            codes = fx.add_offset(
+                fx.recast_iter(fx.Int8, quantized_output),
+                fx.Int64(row) * (GROUP * HEAD_DIM) + lane_e * 16,
+            )
+            for j in range_constexpr(GROUP * HEAD_DIM // (WAVE * 16)):
+                fx.ptr_store(
+                    fx.Vector.filled(4, 0, fx.Int32),
+                    fx.recast_iter(
+                        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                        fx.add_offset(codes, j * WAVE * 16),
+                    ),
+                )
+            sc = fx.recast_iter(fx.Int8, output_scale)
+            for j in range_constexpr(GROUP * HEAD_DIM // 32 // WAVE):
+                sc[fx.Int64(row) * (GROUP * HEAD_DIM // 32) + j * WAVE + lane_e] = (
+                    fx.Int32(E8M0_ONE).to(fx.Int8)
+                )
 
         for r in range_constexpr(rpw):
             row = tile * tq + my_rows[r]
             l_sum = final[r * 10 + 1]
             # A row without a visible key keeps O = 0: store zeros.
             inv = fx.Float32(rcp_f32((l_sum > 0.0).select(l_sum, fx.Float32(1.0))))
-            if row < rows:
+            if const_expr(quant_mx):
+                if row < rows:
+                    mx_row(row * kv_heads + kvh, inv, final[r * 10 + 2 : r * 10 + 10])
+                elif row < quant_rows:
+                    pad_row(row * kv_heads + kvh)
+            elif row < rows:
                 seq = row * kv_heads + kvh
-
-                def block(b, r=r, inv=inv):
-                    return (
+                for b in range_constexpr(8):
+                    value_out = (
                         final[r * 10 + 2 + b]
                         * fx.Vector.from_elements([inv], dtype=fx.Float32).broadcast_to(
                             8
                         )
                     ).to(fx.BFloat16)
-
-                if const_expr(quant_mx):
-                    # A group of 32 dims of head lane16 is dim blocks 2 g and
-                    # 2 g + 1 over both lane halves (v2's MXFP8 store).
-                    at = fx.Int64(seq) * (GROUP * HEAD_DIM) + lane16 * HEAD_DIM
-                    for g in range_constexpr(4):
-                        mx_store(
-                            [block(2 * g + j) for j in range(2)],
-                            [at + 32 * g + 16 * j + half * 8 for j in range(2)],
-                        )
-                else:
-                    for b in range_constexpr(8):
-                        fx.ptr_store(
-                            block(b),
-                            fx.add_offset(
-                                out_bf16,
-                                fx.Int64(seq) * sq_row
-                                + lane16 * sq_head
-                                + b * 16
-                                + half * 8,
-                            ),
-                        )
-        if const_expr(quant_mx):
-            # A padded bucket's rows (whole tokens past ``rows``): FP8 zeros and
-            # unit scales, written by the whole CTA (as v2's pad_row).
-            per = GROUP * HEAD_DIM // THREADS
-            for t in range_constexpr(tq):
-                row = tile * tq + t
-                if (row >= rows) & (row < quant_rows):
-                    flat = fx.Int64(row * kv_heads + kvh)
-                    target = fx.recast_iter(
-                        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                    fx.ptr_store(
+                        value_out,
                         fx.add_offset(
-                            fx.recast_iter(fx.Int8, quantized_output),
-                            flat * (GROUP * HEAD_DIM) + tid * per,
+                            out_bf16, fx.Int64(seq) * sq_row + lane_off + b * 16
                         ),
                     )
-                    fx.ptr_store(fx.Vector.filled(per // 4, 0, fx.Int32), target)
-                    sc = fx.recast_iter(fx.Int8, output_scale)
-                    if tid < GROUP * HEAD_DIM // 32:
-                        sc[flat * (GROUP * HEAD_DIM // 32) + tid] = fx.Int32(
-                            E8M0_ONE
-                        ).to(fx.Int8)
 
     @flyc.jit
     def launch(
@@ -1197,6 +1722,10 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         quant_rows: fx.Int32,
         stream: fx.Stream,
     ):
+        # The MXFP8 output's padded bucket rows past ``rows`` get CTAs too.
+        grid_rows = rows
+        if const_expr(quant_mx):
+            grid_rows = fx.max(rows, quant_rows)
         kernel(
             query,
             key,
@@ -1220,12 +1749,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 {"rocdl.waves_per_eu": int(waves_per_eu)} if waves_per_eu else None
             ),
         ).launch(
-            # ``quant_mx``: the padded bucket's tiles too.
-            grid=(
-                ((fx.max(rows, quant_rows) if quant_mx else rows) + tq - 1) // tq,
-                kv_heads,
-                1,
-            ),
+            grid=((grid_rows + tq - 1) // tq, kv_heads, 1),
             block=(THREADS, 1, 1),
             stream=stream,
         )

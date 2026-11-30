@@ -6,6 +6,7 @@ import itertools
 from unittest import mock
 
 import pandas as pd
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -152,7 +153,8 @@ def mxfp8_ref(x):
     return q.to(torch.float8_e4m3fn).view(torch.uint8).flatten(1), code.byte()
 
 
-@benchmark()
+@pytest.mark.parametrize("kv_heads", [1, M31_KV_HEADS])
+@pytest.mark.parametrize("case", list(CASES))
 def test_pa_sparse_prefill_nvfp4(case, kv_heads):
     from aiter.ops.flydsl.pa_decode import pa_decode, plan_pa_decode
     from aiter.ops.flydsl.pa_sparse_prefill import M31_PREFILL_CALL
@@ -236,7 +238,7 @@ def test_pa_sparse_prefill_nvfp4(case, kv_heads):
         {"tile_rows": 2, "impl": "v2"},
         {"tile_rows": 2, "impl": "v2", "v2": {"tdm_fold": True}},
         {"tile_rows": 4},
-        # v3's own MXFP8 store (opt-in; one KV head runs v2)
+        # v3's own MXFP8 store (opt-in)
         {"tile_rows": 8, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
         {"tile_rows": 4, "impl": "v3", "v3": {"min_ctas": 0, "mxfp8": True}},
     ):
@@ -341,7 +343,7 @@ def main():
         aiter.logger.warning("NVFP4 sparse prefill runs on gfx1250 only; skipping")
         return
     rows = itertools.product(args.case, args.kv_heads)
-    df = pd.DataFrame([test_pa_sparse_prefill_nvfp4(*r) for r in rows])
+    df = pd.DataFrame([benchmark()(test_pa_sparse_prefill_nvfp4)(*r) for r in rows])
     aiter.logger.info("pa_sparse_prefill_nvfp4:\n%s", df.to_markdown(index=False))
     test_v3_spread_scores()
     if args.m31:
