@@ -871,6 +871,7 @@ def test_one_compile_per_tile_config_across_m(monkeypatch):
     from aiter.ops.flydsl.kernels import tensor_shim
 
     # Scales have dynamic layouts; only the scalar flags select an executable.
+    # Drop executables earlier tests warmed so every compile here is counted.
     gemm_kernels._get_compile_fn().cache_clear()
     compiles = []
     real = tensor_shim._compile_and_run
