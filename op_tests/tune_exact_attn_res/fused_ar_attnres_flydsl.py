@@ -178,7 +178,7 @@ from aiter.ops.flydsl.kernels.comm.transport import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
 from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_WGS, CNT_OFF, DONE_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS,
-                              ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16, GP_OFF, HF_OFF, TS_EV, TS_OFF, OCNT_OFF, HCNT_OFF, GCNT_OFF, GCNT_Q, GRAB_OFF, RGRAB_OFF, OCHF_OFF, OWN_H, OWN_RS,
+                              ROWF_SLOTS, START_OFF, WAVE, WORLD, FlyAR2Stage, _ld16, _st16, GP_OFF, HF_OFF, TS_EV, TS_OFF, OCNT_OFF, HCNT_OFF, GCNT_OFF, GCNT_Q, GRAB_OFF, RGRAB_OFF, OCHC_OFF, OWN_SLOTS, OCHF_OFF, OWN_H, OWN_RS,
                               OWNF_OFF, SCNT_OFF)
 
 ATOM, ATOM_I32 = 8, 4
@@ -291,6 +291,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     TS = bool(kn.get("ts", 0))
     assert TS_OFF % 2 == 0
     assert not GSD or (int(kn.get("gs", 0)) and OWN in (2, 4)), "gsd: gs with own=2/4 (per-chunk counters)"
+    # own=2/4 index their counters by a slot of their own (up to OWN_SLOTS); every other mode's slots are < 64
+    assert int(gbar) < (OWN_SLOTS if OWN in (2, 4) else 64), "slot"
     OWN_ADV = OWN in (3, 4)
     if OWN_ADV:
         OWN -= 2
@@ -311,7 +313,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     # 6 = diag 5 without the end sync and the grid barrier (start sync only), 7 = launch only (no syncs, no work)
     DIAG = int((knobs or {}).get("diag", 0))
     GB = int(gbar)
-    assert 0 <= GB < 64
+    assert 0 <= GB < 256
     THREADS = NWAVES * WAVE
     TNUM = THREADS // WORLD_
     A_TOTAL = H // ATOM
@@ -399,6 +401,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         cnt_addr = faddr(fx.Int32(CNT_OFF) + bid)
         flag = C.load_i32_global_system(cnt_addr) + fx.Int32(1)
         CHF_B = OCHF_OFF if OWN else CHF_OFF
+        CHC_B = OCHC_OFF if OWN else CHC_OFF
         if const_expr(OWN and OWN_ADV):
             # call index of this slot: read at kernel start, advanced in this call by the one workgroup whose waits
             # cover every workgroup of this rank (so all of them read it before), as cpq's CHE epoch
@@ -454,11 +457,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     if tid == fx.Int32(0):
                         if const_expr(not CPQ_L):
                             C.fence_system_release()
-                        old = fx.Int32(C.atomic_add_agent_one_as(faddr(fx.Int32(CHC_OFF + GB * CHQ_MAX) + cq), 1))
+                        old = fx.Int32(C.atomic_add_agent_one_as(faddr(fx.Int32(CHC_B + GB * CHQ_MAX) + cq), 1))
                         last = old == fx.Int32(CQ_NH - 1)
                         if last:
                             # the last copier of this chunk: reset the counter for the next call, publish the chunk
-                            C.store_i32_global_system_monotonic(faddr(fx.Int32(CHC_OFF + GB * CHQ_MAX) + cq), fx.Int32(0))
+                            C.store_i32_global_system_monotonic(faddr(fx.Int32(CHC_B + GB * CHQ_MAX) + cq), fx.Int32(0))
                             if const_expr(not CPQ_L):
                                 C.fence_system_acquire()
                         fx.ptr_store(last.select(fx.Int32(1), fx.Int32(0)), sh + fx.Int64(0))
@@ -1594,7 +1597,8 @@ class FusedARAttnRes(FlyAR2Stage):
                 self.inbuf[hi:n].copy_(inp.view(-1)[hi:n])
         else:
             self.inbuf[:n].copy_(inp.view(-1))
-        slots = self.__dict__.setdefault("_gslot", {})
+        # own=2/4 draw from their own slot space (their counters live in OWN_SLOTS-sized regions)
+        slots = self.__dict__.setdefault("_gslot_own" if int(kn.get("own", 0)) in (2, 4) else "_gslot", {})
         # own=2's counters count arrivals of rs_wgs / helper workgroups: a slot per (nwg, rs_wgs)
         own_ = int(kn.get("own", 0))
         # (own 3 / 4 keep an epoch in SCNT instead of an arrival count: a slot of their own too)
@@ -1603,10 +1607,13 @@ class FusedARAttnRes(FlyAR2Stage):
         # M and gs) and gsd's grab counter (items + rs_wgs per call); a slot that mixes them would wait forever
         gs_ = int(kn.get("gs", 0))
         rsd_ = int(kn.get("rsd", 0))
-        skey = (f"own{own_}", int(nwg), int(kn.get("rs_wgs", 0)) or int(nwg), gs_, int(M) if (gs_ or rsd_) else 0,
-                int(kn.get("gsd", 0)), rsd_) if own_ >= 2 else int(nwg)
+        # nwaves too: it sets the threads per source rank, hence the gs chunk count and the gsd / rsd item counts
+        # (a 224x4 config sharing the slot of 224x8 computed a negative item from the 8-wave grab counter and wrote
+        # out of bounds: runs/1130_050320_exact_crash52_d18)
+        skey = (f"own{own_}", int(nwg), int(nwaves), int(kn.get("rs_wgs", 0)) or int(nwg), gs_,
+                int(M) if (gs_ or rsd_) else 0, int(kn.get("gsd", 0)), rsd_) if own_ >= 2 else int(nwg)
         if skey not in slots:
-            assert len(slots) < 64, "grid-barrier slots exhausted"
+            assert len(slots) < (256 if int(kn.get("own", 0)) in (2, 4) else 64), "grid-barrier slots exhausted"
             slots[skey] = len(slots)
         gb = slots[skey]
         key = ("fused", M, H, bank.shape[1], int(nwg), int(nwaves), tuple(sorted(kn.items())), int(wpe), int(sched),

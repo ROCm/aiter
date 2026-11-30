@@ -1001,6 +1001,54 @@ def build_space(name, M):
             return k10._is_valid(c)
 
         return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok11)
+    if name == "k12":
+        # round 13 (iter_004): the own=4 + gs + gsd + rsd family (per-owner readiness with counters, S streamed into
+        # the local registered buffer by the reduce-scatter workgroups, dynamic copier / reduce-scatter items) with
+        # the geometry around it; lsync configs stay reachable (own=0)
+        k10 = build_space("k10", M)
+        params = (
+            Param.ordinal("nwg", (128, 160, 192, 224, 256, 320)),
+            Param.ordinal("nwaves", (4, 8)),
+            Param.ordinal("pf", (0, 1, 2)),
+            Param.categorical("row_map", (0, 2)),
+            Param.ordinal("rs_wgs", (0, 32, 40, 48, 56, 64)),
+            Param.ordinal("rs_off", (0, 64, 128)),
+            Param.boolean("bpre"),
+            Param.ordinal("cpq", (0, 4, 8, 16)),
+            Param.boolean("cpq_l"),
+            Param.categorical("data_mem", (0, 1)),
+            Param.boolean("ws_uc"),
+            Param.categorical("lsync", (0, 2, 3)),
+            Param.categorical("own", (0, 4)),
+            Param.ordinal("gs", (0, 2, 4, 8)),
+            Param.boolean("gsd"),
+            Param.ordinal("rsd", (0, 2, 4, 8)),
+            Param.categorical("sched", (0, 5)),
+            Param.ordinal("wpe", (0, 2)),
+        )
+
+        def ok12(c):
+            if int(c["own"]):
+                if int(c["data_mem"]) != 1 or int(c["row_map"]) != 2 or int(c["lsync"]) or int(c["nwg"]) % 4:
+                    return False
+                if not (c["bpre"] and int(c["rs_wgs"]) and int(c["cpq"])):
+                    return False
+                if int(c["rs_wgs"]) > int(c["nwaves"]) * 64:
+                    return False
+            if int(c["gs"]) and not int(c["own"]):
+                return False
+            if c["gsd"] and not int(c["gs"]):
+                return False
+            if int(c["rsd"]) and not int(c["own"]):
+                return False
+            k = dict(c, p2_wgs=0, stag=0, two_pass=False)
+            for n in ("own", "gs", "gsd", "rsd"):
+                k.pop(n)
+            if int(c["own"]):
+                k["lsync"] = 3 if (c["bpre"] and not c["ws_uc"]) else 2
+            return k10._is_valid(k)
+
+        return SearchSpace(params, name=f"exact_attn_res_tp4_{name}", is_valid=ok12)
     raise ValueError(name)
 
 
