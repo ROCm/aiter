@@ -35,6 +35,7 @@ import functools
 
 import flydsl.expr as fx
 import torch
+from flydsl._mlir.dialects import gpu as gpu_dialect
 from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.expr import arith, gpu, rocdl
 from flydsl.expr.rocdl import tdm_ops
@@ -212,13 +213,45 @@ def exp2_fastmath(x):
     return fx.exp2(x, fastmath="afn")
 
 
-def _bare_barrier():
-    """Workgroup rendezvous with NO memory fence, for where the barrier is only a
-    scheduling or counting rendezvous. ``gpu.barrier()`` prepends
-    ``s_wait_storecnt_dscnt 0x0``, which would retire a ring head issued just above it.
+def _nbar_declare(count, member_cnt):
+    """Declare ``count`` named barriers, ONCE per kernel at kernel-body level -- a second
+    declaration renumbers the ids and silently desyncs init/join against signal/wait.
+    Ids come out in declaration order starting at 1; returns them.
+
+    Must be the dialect op, not hand-written asm: only this sets
+    ``.amdhsa_named_barrier_count``, without which the barrier is never reserved out of
+    the WGP's pool and may alias a co-resident workgroup's."""
+    for _ in range(count):
+        gpu_dialect.initialize_named_barrier(_raw(fx.Int32(member_cnt)))
+    return list(range(1, count + 1))
+
+
+def _nbar_join(bar):
+    """Associate this wave with named barrier ``bar`` (once, after the declaring
+    workgroup barrier). Inline asm because rocdl only binds the pointer form."""
+    llvm_dialect.inline_asm(
+        None, [], f"s_barrier_join {bar}", "", has_side_effects=True
+    )
+
+
+def _bare_barrier(bar=-1):
+    """Rendezvous with NO memory fence, for where the barrier is only a scheduling or
+    counting rendezvous. ``gpu.barrier()`` prepends ``s_wait_storecnt_dscnt 0x0``, which
+    would retire a ring head issued just above it.
+
+    ``bar`` is the barrier id as a LITERAL: -1 is the whole workgroup, >=1 selects a
+    named barrier. Named ids need the barrier declared and its member count set, which
+    does not compile on this FlyDSL build -- see ``_bar_arrive``.
     """
-    rocdl.s_barrier_signal(-1)
-    rocdl.s_barrier_wait(-1)
+    rocdl.s_barrier_signal(bar)
+    rocdl.s_barrier_wait(bar)
+
+
+def _bar_arrive(bar=-1):
+    """Arrive WITHOUT blocking -- the signal half of the gfx12 split barrier. The release
+    still needs every member's arrival, so the matching waiter does ``_bare_barrier(bar)``
+    and the counts stay balanced."""
+    rocdl.s_barrier_signal(bar)
 
 
 def _copy_fence(num_tensorcnt=-1, num_asynccnt=-1, num_dscnt=None):
@@ -511,9 +544,12 @@ def _ring_drive(
         else:
             groups.append([mask, count])
 
-    def _boundary(due):
+    def _boundary(due, refilling=True):
         """One inter-WMMA gap. Returns True if anything was emitted into it, which is what
-        tells the caller whether the gap needs a ``sched_barrier`` to pin it."""
+        tells the caller whether the gap needs a ``sched_barrier`` to pin it.
+
+        ``refilling`` is False once the ring has issued its last load; a tap uses it to
+        find the first gap past which no more ds_loads enter the wmma stream."""
         nonlocal wmma_index
         w = wmma_index
         wmma_index += 1
@@ -524,6 +560,7 @@ def _ring_drive(
             due()
             return True
         user_data["ring_due"] = due
+        user_data["ring_refilling"] = refilling
         user_data["emitted"] = False
         user_data["groups"] = []
         tap(w, wmma_cycles, wmma_cycles, user_data)
@@ -572,11 +609,15 @@ def _ring_drive(
             # cannot alias what this fragment reads, and the WAR distance only grows. The
             # ring owes it from this fragment's FIRST gap; the tap places it.
             _due = lambda: _refill(_target)  # noqa: E731
-            consume(i, *parts, boundary=lambda q: _boundary(_due if q == 0 else None))
+            consume(
+                i,
+                *parts,
+                boundary=lambda q: _boundary(_due if q == 0 else None, refilling),
+            )
         else:
             if _do_refill:
                 _refill(_target)
-            consume(i, *parts, boundary=lambda q: _boundary(None))
+            consume(i, *parts, boundary=lambda q: _boundary(None, refilling))
         _fence()
         # Past the last refill nothing can clobber the slots, so holding them buys nothing.
         _record(i, parts if (ring_lag and refilling) else None)
