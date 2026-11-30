@@ -154,10 +154,12 @@ def requested_kernels(*, stop: bool = False, memo: dict | None = None) -> Iterat
     FlyDSL itself derives it for its cache lookup. With ``stop``, a launch
     ends there: it is traced, but nothing is compiled or read from the cache,
     and the launcher gets the None a COMPILE_ONLY launch returns. A ``memo``
-    (with ``stop``) maps :func:`_trace_identity` to the key it traced to, so
-    that a launch whose trace inputs were seen before is not traced again: a
-    scan identifies thousands of sizes that request a handful of kernels.
-    Share one only among launches under one environment (one dry run).
+    maps :func:`_trace_identity` to the key it traced to: every launch traced
+    records its own, and with ``stop`` a launch whose trace inputs were seen
+    before is not traced again (a scan identifies thousands of sizes that
+    request a handful of kernels, and tracing a large kernel alone can take
+    seconds). Share one only among launches under one environment (dry runs
+    of one arch and CU count).
 
     Hooks private names of FlyDSL's ``jit_function`` module:
     ``JitFunction._compile_or_execute``, which every launch (``__call__``,
@@ -194,7 +196,7 @@ def requested_kernels(*, stop: bool = False, memo: dict | None = None) -> Iterat
     def traced(self, ctx, sig, bound, bound_self, *args, **kwargs):
         nonlocal derived, pending
         identity = _trace_identity(self, sig, bound, bound_self)
-        key = memo.get(identity)
+        key = memo.get(identity) if stop else None
         if key is not None:
             kernels.add(key)
             derived += 1
@@ -227,7 +229,7 @@ def requested_kernels(*, stop: bool = False, memo: dict | None = None) -> Iterat
         mock.patch.object(jit_function, "_artifact_cache_key", record),
         mock.patch.object(JitFunction, "_compile_or_execute", launch),
     ]
-    if stop and memo is not None:
+    if memo is not None:
         patches.append(mock.patch.object(JitFunction, "_trace", traced))
     with contextlib.ExitStack() as patched:
         for patch in patches:
@@ -241,14 +243,15 @@ def identified_kernels(memo: dict | None = None) -> AbstractContextManager[set]:
 
 
 def replay_job(
-    module: Any, job: dict, probe: bool = False
+    module: Any, job: dict, probe: bool = False, memo: dict | None = None
 ) -> tuple[dict[str, Any], frozenset | None]:
     """Replay one job of ``module``; returns its result and the kernels it
     requested (None when it failed). A ``NotImplementedError`` is the runtime
     refusing the call, which is reported, not failed. So, at a ``probe`` (a
     size inside a row's range rather than the row's own), is an error the
     module names in ``REFUSALS``: a limit the runtime meets there (e.g. no
-    FlyDSL kernel that fits an untuned M)."""
+    FlyDSL kernel that fits an untuned M). A ``memo`` records the trace of
+    each launch (:func:`requested_kernels`)."""
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, dry_run
 
     arch = job_arch(job, getattr(module, "AOT_ARCH_DEFAULT", "gfx950"))
@@ -260,7 +263,7 @@ def replay_job(
         "compile_arch": arch,
     }
     started = time.time()
-    with requested_kernels() as kernels:
+    with requested_kernels(memo=memo) as kernels:
         try:
             with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
                 module.replay(job)
@@ -336,19 +339,21 @@ def _refused(module: Any, reason: str) -> bool:
 
 
 @contextmanager
-def _identifier(module: Any, job: dict) -> Iterator[Callable[[int], Any]]:
+def _identifier(
+    module: Any, job: dict, memo: dict | None = None
+) -> Iterator[Callable[[int], Any]]:
     """A function that identifies, without compiling, the FlyDSL kernels the
     runtime requests for ``job`` at a size: their set, or for a size the call
     fails at its error with the numbers masked. Sizes whose launches trace
-    alike share one trace (``memo``), so identifying many sizes costs a trace
-    per distinct launch, not per size: tracing a large kernel alone can take
-    seconds."""
+    alike share one trace (``memo``, which may hold those of the job's
+    replay), so identifying many sizes costs a trace per distinct launch, not
+    per size."""
     import logging
 
     from aiter.aot.flydsl.dry_run import dry_run
 
     arch = job_arch(job, _default_arch(module))
-    memo: dict = {}
+    memo = {} if memo is None else memo
     logger = logging.getLogger("aiter")
     level = logger.level
 
@@ -371,18 +376,22 @@ def _identifier(module: Any, job: dict) -> Iterator[Callable[[int], Any]]:
         logger.setLevel(level)
 
 
-def _kernel_sets(module: Any, job: dict, sizes: Iterable[int]) -> dict:
+def _kernel_sets(
+    module: Any, job: dict, sizes: Iterable[int], memo: dict | None = None
+) -> dict:
     """The FlyDSL kernels the runtime requests at each of ``sizes``
     (:func:`_identifier`), each distinct outcome mapped to the first size to
     request it."""
     found: dict = {}
-    with _identifier(module, job) as identify:
+    with _identifier(module, job, memo) as identify:
         for size in sizes:
             found.setdefault(identify(size), size)
     return found
 
 
-def _bisected_sets(module: Any, job: dict, low: int, built: frozenset) -> dict:
+def _bisected_sets(
+    module: Any, job: dict, low: int, built: frozenset, memo: dict | None = None
+) -> dict:
     """The FlyDSL kernels the runtime requests at ``low`` and, where they
     differ from ``built`` (those of the job's own size), at every size between
     the two where its choice switches, found by bisecting identified sizes
@@ -400,7 +409,7 @@ def _bisected_sets(module: Any, job: dict, low: int, built: frozenset) -> dict:
             bisect(lo, lo_kernels, middle, outcome)
             bisect(middle, outcome, hi, hi_kernels)
 
-    with _identifier(module, job) as identify:
+    with _identifier(module, job, memo) as identify:
         outcome = identify(low)
         found[outcome] = low
         if isinstance(outcome, frozenset) and outcome and built:
@@ -432,12 +441,15 @@ def _replay_new(module: Any, job: dict, found: dict, built: frozenset) -> list[d
     return probes
 
 
-def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
+def _scan(
+    module: Any, job: dict, low: int, built: frozenset, memo: dict | None = None
+) -> list[dict]:
     """Identify the sizes from ``low`` up to the job's own (those
     ``module.scan_sizes(job, low)`` names, else every one), and replay those
     whose kernels ``built`` lacks (:func:`_replay_new`)."""
     sizes = _scan_sizes(module, job, low)
-    return _replay_new(module, job, _kernel_sets(module, job, sizes), built)
+    found = _kernel_sets(module, job, sizes, memo)
+    return _replay_new(module, job, found, built)
 
 
 def _scans(module: Any, arch: str) -> bool:
@@ -452,16 +464,18 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
     module = importlib.import_module(module_name)
     results, probes = [], []
     for job in jobs:
-        result, high = replay_job(module, job)
+        # The traces of the row's launches, which its smaller sizes reuse.
+        memo: dict = {}
+        result, high = replay_job(module, job, memo=memo)
         result["row"] = True
         results.append(result)
         low_m = job.get("m_low")
         if low_m is None or low_m >= job["m"] or high is None:
             continue
         if _scans(module, job_arch(job, _default_arch(module))):
-            probes += _scan(module, job, low_m, high)
+            probes += _scan(module, job, low_m, high, memo)
             continue
-        found = _bisected_sets(module, job, low_m, high)
+        found = _bisected_sets(module, job, low_m, high, memo)
         probes += _replay_new(module, job, found, high)
     return {
         "kernel_name": kernel_name,

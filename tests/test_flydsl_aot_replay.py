@@ -439,6 +439,24 @@ def test_a_bisect_traces_each_kernel_once_and_replays_only_new_ones(run_only):
     assert [call.args[1]["m"] for call in replayed.call_args_list] == [1]
 
 
+def test_a_replay_s_traces_spare_identifying_its_launches_again(run_only):
+    launch = _launcher()
+    traces, memo = [], {}
+    trace = JitFunction._trace
+
+    def counted(self, *args, **kwargs):
+        traces.append(self)
+        return trace(self, *args, **kwargs)
+
+    module = _module(lambda job: launch(torch.empty(8, device="cuda"), 1))
+    with mock.patch.object(JitFunction, "_trace", counted):
+        # Traced to its key, then missed in the run-only cache.
+        replay.replay_job(module, _JOB, memo=memo)
+        found = replay._kernel_sets(module, _JOB, [1, 2], memo)
+    assert len(traces) == 1
+    assert list(found.values()) == [1]
+
+
 def _padded_m(m, gl, n=7168):
     """getPaddedM (csrc/py_itfs_cu/gemm_common.cu)."""
     pow2 = 1 << (m - 1).bit_length()
