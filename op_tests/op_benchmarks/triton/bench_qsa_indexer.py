@@ -21,7 +21,7 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
-from op_tests.triton_tests.attention.test_qsa_indexer import make_prep_inputs
+from op_tests.qsa_indexer_test_utils import make_prep_inputs
 
 
 def make_pool_input(mode, rows, context):

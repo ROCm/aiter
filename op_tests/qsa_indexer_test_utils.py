@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 def run_prefill(**inputs):
@@ -38,6 +39,21 @@ RATIO, TOPK, WIDTH = 4, 512, 2051
 # SGLang's pending ring: slots req * RING + position % RING (a verify window plus the members before it).
 RING = 2 * RATIO
 STATE_NAMES = ("key_state", "rope_state", "compressed")
+_SHARED = (
+    "qk",
+    "positions",
+    "state_slots",
+    "key_state",
+    "rope_state",
+    "write_locs",
+    "compressed",
+    "cos_sin_cache",
+    "axis_map",
+    "q_weight",
+    "k_weight",
+    "q_eps",
+    "k_eps",
+)
 
 
 def _gpu():
@@ -235,7 +251,7 @@ def synthetic(
     )
 
 
-@triton.jit
+@triton.jit(repr=make_kernel_repr("_sqrt_fp32_reference", ["BLOCK"]))
 def _sqrt_fp32_reference(X, Y, size, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(X + offsets, offsets < size, other=0.0)
@@ -710,6 +726,29 @@ def decode_case(lengths, device, *, window=1, padding=0, seed=17, context=65536)
     )
     decode_step(source, lengths)
     return source
+
+
+def make_prep_inputs(mode, rows, context, device=None):
+    """Shared fixture for prep tests and rotating-buffer benchmarks."""
+    device = (
+        torch.device("cuda", torch.cuda.current_device()) if device is None else device
+    )
+    if mode == "prefill":
+        source = synthetic((context,), (rows,), device)
+        names = (*_SHARED, "member_rows", "rope_matrix")
+    else:
+        window = 4 if mode == "verify" else 1
+        source = decode_case(
+            (context - window + 1,) * rows,
+            device,
+            window=window,
+            context=-(-context // 64) * 64,
+        )
+        names = (*_SHARED, "group_locs")
+    inputs = {name: source.inputs[name] for name in names}
+    if mode != "prefill":
+        inputs["verify"] = mode == "verify"
+    return source, inputs
 
 
 @torch.no_grad()
