@@ -974,8 +974,10 @@ def rank_main(rank, args, init_method):
         for fz in w.fzs.values():
             with contextlib.suppress(Exception):
                 fz.close()
-        with contextlib.suppress(Exception):
-            dist.destroy_process_group()
+        # no destroy_process_group: with the RCCL subgroup alive it hung at exit after the M=8192 A/B had written
+        # its results (runs/1130_012038_exact_ab5b_M8192_v8); results and logs are closed by now
+        sys.stdout.flush()
+        os._exit(0)
 
 
 def main():
