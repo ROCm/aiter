@@ -401,6 +401,44 @@ def test_a_scan_identifies_only_the_sizes_the_module_names():
     replayed.assert_not_called()
 
 
+def test_a_bisect_traces_each_kernel_once_and_replays_only_new_ones(run_only):
+    @flyc.jit
+    def small(a: fx.Tensor, n: fx.Constexpr[int]):
+        pass
+
+    @flyc.jit
+    def large(a: fx.Tensor, n: fx.Constexpr[int]):
+        pass
+
+    seen, traces = [], []
+    trace = JitFunction._trace
+
+    def launch_at(job):
+        seen.append(job["m"])
+        (large if job["m"] > 40 else small)(torch.empty(8, device="cuda"), 1)
+
+    def counted(self, *args, **kwargs):
+        traces.append(self)
+        return trace(self, *args, **kwargs)
+
+    module = _module(launch_at)
+    job = {**_JOB, "m": 64}
+    (built,) = replay._kernel_sets(module, job, [64])
+    seen.clear()
+    with mock.patch.object(JitFunction, "_trace", counted):
+        found = replay._bisected_sets(module, job, 1, built)
+    # Bisected down to the switch, a trace per kernel, not per size.
+    assert {40, 41} <= set(seen)
+    assert len(traces) == 2
+    assert len(found) == 2 and found[built] > 40
+    with mock.patch.object(
+        replay, "replay_job", return_value=({}, frozenset())
+    ) as replayed:
+        replay._replay_new(module, job, found, built)
+    # Only the smallest size's kernel is not built yet.
+    assert [call.args[1]["m"] for call in replayed.call_args_list] == [1]
+
+
 def _padded_m(m, gl, n=7168):
     """getPaddedM (csrc/py_itfs_cu/gemm_common.cu)."""
     pow2 = 1 << (m - 1).bit_length()

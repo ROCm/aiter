@@ -73,7 +73,7 @@ import time
 import traceback
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
@@ -335,52 +335,76 @@ def _refused(module: Any, reason: str) -> bool:
     return any(re.search(p, reason) for p in getattr(module, "REFUSALS", ()))
 
 
-def _bisect(module, job: dict, kernels: dict, low: int, high: int) -> list[dict]:
-    if high - low < 2 or kernels[low] == kernels[high]:
-        return []
-    middle = (low + high) // 2
-    result, kernels[middle] = replay_job(module, {**job, "m": middle}, probe=True)
-    if not kernels[middle]:
-        return [result]
-    return [
-        result,
-        *_bisect(module, job, kernels, low, middle),
-        *_bisect(module, job, kernels, middle, high),
-    ]
-
-
-def _kernel_sets(module: Any, job: dict, sizes: Iterable[int]) -> dict:
-    """The FlyDSL kernels the runtime requests at each of ``sizes``, identified
-    without compiling: each distinct set, or for a size the call fails at its
-    error with the numbers masked, mapped to the first size to request it."""
+@contextmanager
+def _identifier(module: Any, job: dict) -> Iterator[Callable[[int], Any]]:
+    """A function that identifies, without compiling, the FlyDSL kernels the
+    runtime requests for ``job`` at a size: their set, or for a size the call
+    fails at its error with the numbers masked. Sizes whose launches trace
+    alike share one trace (``memo``), so identifying many sizes costs a trace
+    per distinct launch, not per size: tracing a large kernel alone can take
+    seconds."""
     import logging
 
     from aiter.aot.flydsl.dry_run import dry_run
 
     arch = job_arch(job, _default_arch(module))
-    found: dict = {}
     memo: dict = {}
     logger = logging.getLogger("aiter")
     level = logger.level
+
+    def identify(size: int) -> Any:
+        with identified_kernels(memo) as kernels:
+            try:
+                module.replay({**job, "m": size})
+                return frozenset(kernels)
+            except ReplayHookBroken:
+                raise
+            except Exception as error:  # noqa: BLE001
+                return type(error).__name__, re.sub(r"\d+", "N", str(error))
+
     # The runtime warns at every untuned size, and a scan visits thousands.
     logger.setLevel(logging.ERROR)
     try:
         with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
-            for size in sizes:
-                with identified_kernels(memo) as kernels:
-                    try:
-                        module.replay({**job, "m": size})
-                        outcome = frozenset(kernels)
-                    except ReplayHookBroken:
-                        raise
-                    except Exception as error:  # noqa: BLE001
-                        outcome = (
-                            type(error).__name__,
-                            re.sub(r"\d+", "N", str(error)),
-                        )
-                found.setdefault(outcome, size)
+            yield identify
     finally:
         logger.setLevel(level)
+
+
+def _kernel_sets(module: Any, job: dict, sizes: Iterable[int]) -> dict:
+    """The FlyDSL kernels the runtime requests at each of ``sizes``
+    (:func:`_identifier`), each distinct outcome mapped to the first size to
+    request it."""
+    found: dict = {}
+    with _identifier(module, job) as identify:
+        for size in sizes:
+            found.setdefault(identify(size), size)
+    return found
+
+
+def _bisected_sets(module: Any, job: dict, low: int, built: frozenset) -> dict:
+    """The FlyDSL kernels the runtime requests at ``low`` and, where they
+    differ from ``built`` (those of the job's own size), at every size between
+    the two where its choice switches, found by bisecting identified sizes
+    (:func:`_identifier`); each outcome mapped to the first size to request
+    it. A size that requests no FlyDSL kernel, or fails, bounds nothing."""
+    found: dict = {}
+
+    def bisect(lo: int, lo_kernels: frozenset, hi: int, hi_kernels: frozenset):
+        if hi - lo < 2 or lo_kernels == hi_kernels:
+            return
+        middle = (lo + hi) // 2
+        outcome = identify(middle)
+        found.setdefault(outcome, middle)
+        if isinstance(outcome, frozenset) and outcome:
+            bisect(lo, lo_kernels, middle, outcome)
+            bisect(middle, outcome, hi, hi_kernels)
+
+    with _identifier(module, job) as identify:
+        outcome = identify(low)
+        found[outcome] = low
+        if isinstance(outcome, frozenset) and outcome and built:
+            bisect(low, outcome, job["m"], built)
     return found
 
 
@@ -393,21 +417,27 @@ def _scan_sizes(module: Any, job: dict, low: int) -> Iterator[int]:
     yield from scan_sizes(job, low) if scan_sizes else range(low, job["m"])
 
 
-def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
-    """Identify the sizes from ``low`` up to the job's own (those
-    ``module.scan_sizes(job, low)`` names, else every one), and replay one
-    size per set of kernels ``built`` lacks, and one per kind of failure (which
+def _replay_new(module: Any, job: dict, found: dict, built: frozenset) -> list[dict]:
+    """Replay one size per outcome of ``found`` (:func:`_kernel_sets`) whose
+    kernels ``built`` lacks, and one per kind of failure (which
     :func:`replay_job` then reports as it reports any probe)."""
     built = set(built)
     probes = []
-    sizes = _scan_sizes(module, job, low)
-    for outcome, size in _kernel_sets(module, job, sizes).items():
+    for outcome, size in found.items():
         if isinstance(outcome, frozenset) and outcome <= built:
             continue
         result, kernels = replay_job(module, {**job, "m": size}, probe=True)
         probes.append(result)
         built |= kernels or set()
     return probes
+
+
+def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
+    """Identify the sizes from ``low`` up to the job's own (those
+    ``module.scan_sizes(job, low)`` names, else every one), and replay those
+    whose kernels ``built`` lacks (:func:`_replay_new`)."""
+    sizes = _scan_sizes(module, job, low)
+    return _replay_new(module, job, _kernel_sets(module, job, sizes), built)
 
 
 def _scans(module: Any, arch: str) -> bool:
@@ -431,11 +461,8 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
         if _scans(module, job_arch(job, _default_arch(module))):
             probes += _scan(module, job, low_m, high)
             continue
-        low_result, low = replay_job(module, {**job, "m": low_m}, probe=True)
-        probes.append(low_result)
-        if high and low:
-            kernels = {low_m: low, job["m"]: high}
-            probes += _bisect(module, job, kernels, low_m, job["m"])
+        found = _bisected_sets(module, job, low_m, high)
+        probes += _replay_new(module, job, found, high)
     return {
         "kernel_name": kernel_name,
         "compile_time": 0.0,
