@@ -461,6 +461,38 @@ def test_a_bisect_traces_each_kernel_once_and_replays_only_new_ones(run_only):
     assert [call.args[1]["m"] for call in replayed.call_args_list] == [1]
 
 
+def test_a_bisect_goes_on_past_a_size_that_fails_after_a_launch(run_only):
+    @flyc.jit
+    def small(a: fx.Tensor, n: fx.Constexpr[int]):
+        pass
+
+    @flyc.jit
+    def middle(a: fx.Tensor, n: fx.Constexpr[int]):
+        pass
+
+    @flyc.jit
+    def large(a: fx.Tensor, n: fx.Constexpr[int]):
+        pass
+
+    def launch_at(job):
+        m, a = job["m"], torch.empty(8, device="cuda")
+        if m <= 32:
+            small(a, 1)
+            if m > 10:
+                raise NotImplementedError(f"no fused epilogue at M={m}")
+        else:
+            (large if m > 40 else middle)(a, 1)
+
+    module = _module(launch_at)
+    job = {**_JOB, "m": 64}
+    (built,) = replay._kernel_sets(module, job, [64])
+    found = replay._bisected_sets(module, job, 1, built)
+    # M=32 fails after launching a kernel, which bounds as a replay's did: the
+    # middle kernel past it is found, and the failure kept to be replayed.
+    assert len(set().union(*map(replay._kernels_of, found))) == 3
+    assert any(isinstance(outcome, tuple) for outcome in found)
+
+
 def test_a_replay_s_traces_spare_identifying_its_launches_again(run_only):
     launch = _launcher()
     traces, memo = [], {}

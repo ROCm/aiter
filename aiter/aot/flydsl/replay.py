@@ -46,7 +46,8 @@ that request one kernel can bound a size that requests another.
 
 Otherwise, where a job's two ends request different FlyDSL kernels, the sizes
 between them are bisected down to every size at which the runtime switches
-kernels (as in ``moe.py``). That holds only while each choice the runtime
+kernels (as in ``moe.py``), each size identified as above, and again one size
+per set of kernels not yet built replayed for real. That holds only while each choice the runtime
 makes from the size is monotonic, so that two sizes that request the same
 kernels bound a run that requests nothing else. An end that requests no
 FlyDSL kernel at all (another backend serves it, or the runtime refuses the
@@ -348,7 +349,8 @@ def _identifier(
 ) -> Iterator[Callable[[int], Any]]:
     """A function that identifies, without compiling, the FlyDSL kernels the
     runtime requests for ``job`` at a size: their set, or for a size the call
-    fails at its error with the numbers masked. Sizes whose launches trace
+    fails at, its error with the numbers masked and the kernels requested
+    before it (:func:`_kernels_of`). Sizes whose launches trace
     alike share one trace (``memo``, which may hold those of the job's
     replay), so identifying many sizes costs a trace per distinct launch, not
     per size."""
@@ -369,7 +371,8 @@ def _identifier(
             except ReplayHookBroken:
                 raise
             except Exception as error:  # noqa: BLE001
-                return type(error).__name__, re.sub(r"\d+", "N", str(error))
+                masked = re.sub(r"\d+", "N", str(error))
+                return type(error).__name__, masked, frozenset(kernels)
 
     # The runtime warns at every untuned size, and a scan visits thousands.
     logger.setLevel(logging.ERROR)
@@ -378,6 +381,11 @@ def _identifier(
             yield identify
     finally:
         logger.setLevel(level)
+
+
+def _kernels_of(outcome) -> frozenset:
+    """The kernels an outcome of :func:`_identifier` requested, failed or not."""
+    return outcome if isinstance(outcome, frozenset) else outcome[2]
 
 
 def _kernel_sets(
@@ -400,7 +408,9 @@ def _bisected_sets(
     differ from ``built`` (those of the job's own size), at every size between
     the two where its choice switches, found by bisecting identified sizes
     (:func:`_identifier`); each outcome mapped to the first size to request
-    it. A size that requests no FlyDSL kernel, or fails, bounds nothing."""
+    it. A size bounds by the kernels it requested, those before its error
+    included (as :func:`replay_job`'s for an unsupported size); one that
+    requests none bounds nothing."""
     found: dict = {}
 
     def bisect(lo: int, lo_kernels: frozenset, hi: int, hi_kernels: frozenset):
@@ -409,15 +419,15 @@ def _bisected_sets(
         middle = (lo + hi) // 2
         outcome = identify(middle)
         found.setdefault(outcome, middle)
-        if isinstance(outcome, frozenset) and outcome:
-            bisect(lo, lo_kernels, middle, outcome)
-            bisect(middle, outcome, hi, hi_kernels)
+        if kernels := _kernels_of(outcome):
+            bisect(lo, lo_kernels, middle, kernels)
+            bisect(middle, kernels, hi, hi_kernels)
 
     with _identifier(module, job, memo) as identify:
         outcome = identify(low)
         found[outcome] = low
-        if isinstance(outcome, frozenset) and outcome and built:
-            bisect(low, outcome, job["m"], built)
+        if (kernels := _kernels_of(outcome)) and built:
+            bisect(low, kernels, job["m"], built)
     return found
 
 

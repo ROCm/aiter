@@ -154,9 +154,10 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   counts (the heuristics' picks; a compute kernel is one binary for every
   cluster_m, except that a launch fitting to one workgroup runs the plain
   kernel), so two sizes that request one kernel can bound a size that requests
-  another. Rows of other archs are replayed at
-  both ends and bisected between them where they request different kernels
-  (`[BISECT]`). Either way this reaches the FlyDSL heuristic kernels the
+  another. Rows of other archs identify their smallest M and, where it
+  requests other kernels than the row, bisect the M between the two by
+  identifying them; again one M per set of kernels not yet built is replayed,
+  reported as `[BISECT]`. Either way this reaches the FlyDSL heuristic kernels the
   runtime falls back to below a shape's smallest tuned M; the scan also
   reaches them past a smallest M the runtime refuses. The a4w4 table's
   non-FlyDSL rows are replayed too, since M below them falls back to FlyDSL.
