@@ -508,6 +508,13 @@ def test_only_partitions_use_full_chip_rows(tuned_node, gpus, cu_nums):
     assert chip_info.get_tuned_cu_nums(cu_nums[0] + 1) == (cu_nums[0] + 1,)
 
 
+def test_fallback_env_off_keeps_the_exact_cu_count(tuned_node, monkeypatch):
+    monkeypatch.setenv("AITER_TUNED_CU_FALLBACK", "0")
+    tuned_node(MI300X_DPX)
+    assert chip_info.get_tuned_cu_nums() == (152,)
+    assert chip_info.get_tuned_cu_nums(152, device=1) == (152,)
+
+
 def test_each_device_uses_its_own_partition(tuned_node, monkeypatch):
     tuned_node(MIXED)
     assert chip_info.get_tuned_cu_nums(device=0) == (304,)
