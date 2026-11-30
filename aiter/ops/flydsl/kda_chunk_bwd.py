@@ -40,6 +40,7 @@ from .kernels.kda_chunk_bwd import (
     compile_dhu,
     compile_dhu_mfma,
     compile_dhu_mfma_wcol,
+    compile_fwd_h_mfma,
     compile_gate_cumsum,
     compile_intra,
     compile_intra_mfma,
@@ -99,6 +100,12 @@ _NUM_XCDS = 8
 # AITER_KDA_FLYDSL_DHU_WCOL=0/1 forces the dhu kernel (A/B aid); unset:
 # ``_dhu_wave_columns`` decides.
 _DHU_WCOL = os.environ.get("AITER_KDA_FLYDSL_DHU_WCOL", "")
+# Dense inputs run fwd_h on the KDA kernel (``compile_fwd_h_mfma``, state in
+# registers; kernel trace, gfx950, B1 H96: T1000 47 -> 46, T2048 117 -> 101,
+# T8192 432 -> 376 us); varlen batches keep the GDN K5 kernel (8 x 2048:
+# 596 vs 626 us, as its LDS allows one workgroup per CU). Same outputs bit for
+# bit. AITER_KDA_FLYDSL_FWD_H_MFMA=0 selects K5 throughout.
+_FWD_H_MFMA = os.environ.get("AITER_KDA_FLYDSL_FWD_H_MFMA", "1") == "1"
 _TUNED = None
 
 
@@ -374,6 +381,25 @@ def kda_bwd_fwd_h_flydsl(
             h0 = h0.transpose(-1, -2)
         h0 = h0.contiguous()
     BV = bv or DEFAULT_FWD_H_BV
+    if _FWD_H_MFMA and not is_varlen:
+        h = kg.new_empty(B, NT, H, V, K)
+        v_new = kg.new_empty(B, H, T, V)
+        _run_compiled(
+            compile_fwd_h_mfma(H, h0 is not None, is_varlen, BV, _NUM_XCDS),
+            kg.contiguous(),
+            w.contiguous(),
+            u.contiguous(),
+            gk,
+            h0 if h0 is not None else dummy,
+            h,
+            v_new,
+            cu_arg,
+            co_arg,
+            T,
+            N * H,
+            torch.cuda.current_stream(),
+        )
+        return h, v_new
     launch_fn = _compile_fwd_h(
         K,
         V,
