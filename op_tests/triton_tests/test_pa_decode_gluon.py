@@ -1478,6 +1478,60 @@ def test_gfx1250_chooses_its_own_splits(monkeypatch, sliding_window):
     torch.testing.assert_close(output[0].float(), probs @ v, atol=2e-2, rtol=2e-2)
 
 
+def test_gfx1250_short_context_splits_and_partial_dtype(monkeypatch):
+    """gfx1250 limits the split count with the context bound and keeps partials
+    out of FP8.
+
+    The block table holds 1024 tokens, so at most 1024 / 128 splits are used.
+    The caller's FP8 partial buffer is replaced by one in the output dtype.
+    """
+    if arch_info.get_arch() != "gfx1250":
+        pytest.skip("gfx1250 split selection")
+    launches = []
+    kernel = pa_decode_gluon_module._pa_decode_gluon_gfx1250
+    real_getitem = type(kernel).__getitem__
+    monkeypatch.setattr(
+        type(kernel),
+        "__getitem__",
+        lambda self, grid: launches.append(grid) or real_getitem(self, grid),
+    )
+    torch.manual_seed(0)
+    group, head_size, page, x, length, caller_splits = 8, 128, 64, 8, 1024, 64
+    pages = triton.cdiv(length, page)
+    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    query = torch.randn(1, group, head_size, **kwargs)
+    key_cache = torch.randn(pages, 1, head_size // x, page, x, **kwargs)
+    value_cache = torch.randn(pages, 1, page // x, head_size, x, **kwargs)
+    context_lengths = torch.tensor([length], dtype=torch.int32, device="cuda")
+    block_tables = torch.arange(pages, dtype=torch.int32, device="cuda").view(1, -1)
+    shape = (1, 1, caller_splits, group)
+    output = torch.zeros_like(query)
+    scale = head_size**-0.5
+    pa_decode_gluon(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        context_lengths,
+        block_tables,
+        softmax_scale=scale,
+        query_length=1,
+        max_context_partition_num=caller_splits,
+        exp_sums=torch.empty(shape, dtype=torch.float32, device="cuda"),
+        max_logits=torch.empty(shape, dtype=torch.float32, device="cuda"),
+        temporary_output=torch.empty(
+            (*shape, head_size), dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+        ps=True,
+    )
+    assert launches and 1 < launches[0][2] <= triton.cdiv(length, 128)
+
+    k = key_cache.permute(1, 0, 3, 2, 4).reshape(-1, head_size).float()
+    v = value_cache.permute(1, 0, 2, 4, 3).reshape(-1, head_size).float()
+    probs = torch.softmax(query[0].float() @ k.T * scale, dim=-1)
+    torch.testing.assert_close(output[0].float(), probs @ v, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize(
     "case_set_name",
     [

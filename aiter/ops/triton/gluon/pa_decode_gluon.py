@@ -4151,6 +4151,7 @@ def paged_attention_decode_ps_reduce_kernel(
     stride_output_gate_kv_head=0,
     stride_output_gate_group_size=0,
     USE_OUTPUT_GATE: tl.constexpr = False,
+    PARTITION_CHUNK: tl.constexpr = 32,
 ):
     """
     Triton port of FlyDSL `compile_pa_decode_sw_reduce`.
@@ -4158,19 +4159,102 @@ def paged_attention_decode_ps_reduce_kernel(
     Grid = (num_seqs, num_kv_heads, query_seq_len * query_group_size).
     Each program reduces one flattened `(query_idx, group_idx)` slice across all
     partition slots, then accumulates the corresponding head vector.
+    Up to PARTITION_CHUNK partitions are reduced in one pass. More partitions
+    are reduced in chunks of PARTITION_CHUNK, so registers do not grow with
+    the partition count.
     """
     sequence_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     eqgs_idx = tl.program_id(2)
 
     LOG2_E: tl.constexpr = 1.4426950408889634
-    partition_offsets = tl.arange(0, MAX_CONTEXT_PARTITION_NUM)
     head_offsets = tl.arange(0, HEAD_SIZE_POW2)
-    partition_mask = partition_offsets < context_partition_num
     head_mask = head_offsets < head_size
 
     query_idx = eqgs_idx // query_group_size
     group_idx = eqgs_idx % query_group_size
+
+    output_offsets = (
+        sequence_idx * stride_output_bs
+        + query_idx * stride_output_len
+        + kv_head_idx * stride_output_kv_head
+        + group_idx * stride_output_group_size
+        + head_offsets
+    )
+
+    if MAX_CONTEXT_PARTITION_NUM > PARTITION_CHUNK:
+        # Online combine over chunks: each partial is read once.
+        chunk_offsets = tl.arange(0, PARTITION_CHUNK)
+        running_max = tl.full([], float("-inf"), dtype=tl.float32)
+        running_sum = tl.zeros([], dtype=tl.float32)
+        acc = tl.zeros([HEAD_SIZE_POW2], dtype=tl.float32)
+        for chunk_start in range(0, context_partition_num, PARTITION_CHUNK):
+            offsets = chunk_start + chunk_offsets
+            chunk_mask = offsets < context_partition_num
+            stat_offsets = (
+                sequence_idx * stride_exp_sums_seq
+                + kv_head_idx * stride_exp_sums_head
+                + offsets * stride_exp_sums_part
+                + eqgs_idx
+            )
+            chunk_max_logits = tl.load(
+                max_logits_ptr + stat_offsets, mask=chunk_mask, other=float("-inf")
+            )
+            chunk_exp_sums = tl.load(
+                exp_sums_ptr + stat_offsets, mask=chunk_mask, other=0.0
+            )
+            new_max = tl.maximum(running_max, tl.max(chunk_max_logits, axis=0))
+            # Empty partitions hold -inf. Keep exp2 finite when all are empty.
+            safe_max = tl.where(new_max == float("-inf"), 0.0, new_max)
+            old_scale = tl.math.exp2((running_max - safe_max) * LOG2_E)
+            weights = chunk_exp_sums * tl.math.exp2(
+                (chunk_max_logits - safe_max) * LOG2_E
+            )
+            weights = tl.where(chunk_mask, weights, 0.0)
+            chunk_logits = tl.load(
+                logits_ptr
+                + sequence_idx * stride_logits_seq
+                + kv_head_idx * stride_logits_head
+                + offsets[:, None] * stride_logits_part
+                + eqgs_idx * stride_logits_group
+                + head_offsets[None, :],
+                mask=chunk_mask[:, None] & head_mask[None, :],
+                other=0.0,
+            )
+            acc = acc * old_scale + tl.sum(
+                chunk_logits.to(tl.float32) * weights[:, None], axis=0
+            )
+            running_sum = running_sum * old_scale + tl.sum(weights, axis=0)
+            running_max = new_max
+        if USE_SINKS:
+            sink_token_value = tl.load(
+                sink_token_ptr + kv_head_idx * query_group_size + group_idx
+            )
+            safe_max = tl.where(running_max == float("-inf"), 0.0, running_max)
+            running_sum += tl.math.exp2(
+                (sink_token_value.to(tl.float32) - safe_max) * LOG2_E
+            )
+        safe_sum = tl.where(running_sum > 0, running_sum, 1.0)
+        chunked_output = acc / safe_sum
+        if USE_OUTPUT_GATE:
+            gate_offsets = (
+                sequence_idx * stride_output_gate_bs
+                + query_idx * stride_output_gate_len
+                + kv_head_idx * stride_output_gate_kv_head
+                + group_idx * stride_output_gate_group_size
+                + head_offsets
+            )
+            gate = tl.load(output_gate_ptr + gate_offsets, mask=head_mask, other=0.0)
+            chunked_output = chunked_output * _sigmoid_exp2(gate.to(tl.float32))
+        tl.store(
+            output_ptr + output_offsets,
+            chunked_output.to(output_ptr.dtype.element_ty),
+            mask=head_mask,
+        )
+        return
+
+    partition_offsets = tl.arange(0, MAX_CONTEXT_PARTITION_NUM)
+    partition_mask = partition_offsets < context_partition_num
 
     exp_sums_offsets = (
         sequence_idx * stride_exp_sums_seq
@@ -4228,13 +4312,6 @@ def paged_attention_decode_ps_reduce_kernel(
         gate = tl.load(output_gate_ptr + gate_offsets, mask=head_mask, other=0.0)
         final_output = final_output * _sigmoid_exp2(gate.to(tl.float32))
 
-    output_offsets = (
-        sequence_idx * stride_output_bs
-        + query_idx * stride_output_len
-        + kv_head_idx * stride_output_kv_head
-        + group_idx * stride_output_group_size
-        + head_offsets
-    )
     tl.store(
         output_ptr + output_offsets,
         final_output.to(output_ptr.dtype.element_ty),
@@ -4961,6 +5038,7 @@ def pa_decode_gluon(
     sliding_window: int = 0,
     ps: bool = True,
     output_gate: torch.Tensor = None,  # [num_seqs * query_length, num_query_heads, value_head_size]
+    max_context_length: int | None = None,
 ) -> None:
     """
     Paged Attention Decode with FP8/BF16/FP16 Support.
@@ -5058,7 +5136,8 @@ def pa_decode_gluon(
         - Minimum shape: [num_seqs, num_kv_heads, max_context_partition_num,
           query_length * query_group_size, value_head_size]
         - The last dimension must have stride 1; larger reusable buffers are allowed.
-        - Dtype: defaults to query.dtype when allocated internally.
+        - Dtype: defaults to query.dtype when allocated internally. On gfx1250,
+          an FP8 buffer is replaced by a buffer in the output dtype.
         - Not used for one-shot execution (a single partition).
 
     alibi_slopes : torch.Tensor, optional
@@ -5074,6 +5153,11 @@ def pa_decode_gluon(
         - Applied in the PS reduce, so it needs ps=True and
           max_context_partition_num > 1; other paths are rejected.
         - Default: None (no gate)
+
+    max_context_length : int, optional
+        Largest context length in the batch, known on the host. Only gfx1250
+        uses it, to limit the split count. If None, the block table width
+        times the page size is used as the bound.
 
     Returns
     -------
@@ -5279,8 +5363,18 @@ def pa_decode_gluon(
         # gfx1250 chooses its own split count; the caller's count is tuned for
         # CDNA (at most 32). A caller count of 1 (one-shot) is kept. The
         # caller's buffers are used if they hold enough partitions.
-        splits = get_recommended_splits(
-            batch_size, num_kv_heads, query_length=query_length
+        # Without a context bound, short contexts get many empty splits.
+        if max_context_length is None:
+            max_context_length = block_tables.shape[1] * kv_block_size
+        # The bound only lowers the count: long contexts keep the measured count.
+        splits = min(
+            get_recommended_splits(batch_size, num_kv_heads, query_length=query_length),
+            get_recommended_splits(
+                batch_size,
+                num_kv_heads,
+                query_length=query_length,
+                max_context_length=max_context_length,
+            ),
         )
         if sliding_window > 0:
             # The window spans at most this many 128-token tiles.
@@ -5296,7 +5390,9 @@ def pa_decode_gluon(
             )
         if max_logits.shape[2] < splits:
             max_logits = torch.empty_like(exp_sums)
-        if temporary_output.shape[2] < splits:
+        # Partials are normalized outputs: keep them in the output dtype, not
+        # in an FP8 query dtype.
+        if temporary_output.shape[2] < splits or temporary_output.dtype.itemsize < 2:
             temporary_output = torch.empty(
                 batch_size,
                 num_kv_heads,
@@ -5304,7 +5400,7 @@ def pa_decode_gluon(
                 equivalent_query_group_size,
                 value_head_size,
                 device=query.device,
-                dtype=query.dtype,
+                dtype=output.dtype,
             )
         max_context_partition_num = splits
         one_shot = splits <= 1
