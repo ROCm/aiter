@@ -992,6 +992,10 @@ class FmoeTuner(TunerCommon):
 
         if hasattr(fmoe_module, "cfg_2stages"):
             fmoe_module.cfg_2stages = None
+        # --run_config times the rows of the given table, also with
+        # AITER_FLYDSL_STAGE2_FP8=1: no row of the stage2 FP8 table replaces them.
+        if hasattr(fmoe_module, "cfg_2stages_stage2_fp8"):
+            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {})
         if hasattr(fmoe_module, "get_2stage_cfgs"):
             fmoe_module.get_2stage_cfgs.cache_clear()
 
@@ -8679,7 +8683,8 @@ class Mxfp4FlydslTuner(FmoeTuner):
                         job["swiglu_limit"] = runtime_swiglu_limit(
                             swiglu_limit, job["act"]
                         )
-            worker_count = get_max_workers(len(jobs))
+            # Fork-server workers load aiter themselves: budget them as such.
+            worker_count = get_max_workers(len(jobs), "forkserver")
             batches = [jobs[index::worker_count] for index in range(worker_count)]
             batch_results = run_jobs_parallel(
                 compile_job_batch,
