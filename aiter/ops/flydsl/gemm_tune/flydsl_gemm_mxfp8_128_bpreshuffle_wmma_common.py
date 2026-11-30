@@ -65,6 +65,13 @@ _NARROW_N_COMPUTE_PROFILES = ((256, 128, 128, 2, 2, 2),)
 # mxfp8_32 only, and for tuned rows only (never the untuned fallback): each wave
 # keeps a 128x192 fp32 tile, so every WMMA reads 17% fewer operand bytes from LDS.
 _WIDE_COMPUTE_PROFILES = ((256, 384, 128, 2, 2, 3),)
+# 192-wide tiles whose grids fill the CUs where the 256-wide ones leave a quarter
+# idle (N = 6144: 1024 x 6144 is 256 128x192 tiles, 192 128x256 ones).
+_FILL_COMPUTE_PROFILES = (
+    (128, 192, 128, 2, 2, 3),
+    (192, 192, 128, 2, 2, 3),
+    (256, 192, 128, 2, 2, 4),
+)
 _NARROW_N_COMPUTE_CLUSTERS = ((1, 1), (2, 1), (4, 1))
 _COMPUTE_MIN_K_PER_SPLIT = 512
 _SMALL_PROFILES = ((64, 128, 128, 2, 2, 2),)
@@ -456,8 +463,25 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
                     split_fence=True,
                 )  # fmt: skip
                 idx += 1
-    # After every established ID: the 256x384 mxfp8_32 compute kernels.
+    # After every established ID: the 256x384 mxfp8_32 compute kernels (2083-2106).
     for tm, tn, tk, mw, nw, nb in _WIDE_COMPUTE_PROFILES:
+        for cm, cn in (*_COMPUTE_CLUSTERS, *_COMPUTE_UNCLUSTERED):
+            for early_a, early_b in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            ):
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, 1, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    early_a=early_a,
+                    early_b=early_b,
+                )  # fmt: skip
+                idx += 1
+    # Then the 192-wide fill profiles, every cluster and early-merge choice,
+    # split_k 1 (2107-2178).
+    for tm, tn, tk, mw, nw, nb in _FILL_COMPUTE_PROFILES:
         for cm, cn in (*_COMPUTE_CLUSTERS, *_COMPUTE_UNCLUSTERED):
             for early_a, early_b in (
                 (False, False),
@@ -533,7 +557,12 @@ def kernel_fits_shape(
             return False
         wide = profile in _WIDE_COMPUTE_PROFILES
         if not (
-            profile in (*_COMPUTE_PROFILES, *_NARROW_N_COMPUTE_PROFILES)
+            profile
+            in (
+                *_COMPUTE_PROFILES,
+                *_NARROW_N_COMPUTE_PROFILES,
+                *_FILL_COMPUTE_PROFILES,
+            )
             or (wide and allow_wide)
         ):
             return False
