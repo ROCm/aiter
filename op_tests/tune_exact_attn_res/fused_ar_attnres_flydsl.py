@@ -81,6 +81,13 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              outstanding only for the tail of the row and its latency hides behind the bank iterations. fp32
              reassociation of the softmax (ps enters the running max / sum last); prefix_out bits unchanged;
              tolerance gate.
+  bpre       bank partials during the reduce-scatter (needs rs_wgs < nwg; online loop): the workgroups that do not
+             run the link-bound reduce-scatter (bid >= rs_wgs) walk rows bid - rs_wgs + j * (nwg - rs_wgs) and run
+             the online softmax over the row's nvb bank rows (local HBM only), storing the unnormalized fp32 mix o,
+             the running sum and the running max per row into a local fp32 workspace; phase 2 then loads them and
+             folds in only ps = prefix + S (one score, one combine, the output norm: 2 block sums per row instead of
+             nvb + 2, and 4 B per element of local reads instead of 2 * nvb). Numerics of ps_last (bank rows first,
+             ps last, fp32 kept between the phases); tolerance gate. The grid barrier orders the workspace.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -101,7 +108,7 @@ from ar_2stage_flydsl import (AGF_OFF, AGF_ROWS, AGF_SLOTS, CPF_OFF, CPF_Q, CPF_
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -168,6 +175,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         assert CPIN in (4, 8, 16) and CPIN <= CPF_Q
         assert RSW < NWG and RSW <= CPF_WGS and not (RS_DIRECT or ROWWISE or int((knobs or {}).get("diag", 0)) == 2), \
             "cpin: LDS reduce-scatter with idle WGs"
+    BPRE = int(kn.get("bpre", 0))
+    if BPRE:
+        assert BPRE == 1 and RSW < NWG, "bpre: needs idle workgroups during the reduce-scatter (rs_wgs < nwg)"
+        assert not (ROWWISE or PF_S or PRE_BANK or SYNC1 or AG or CPIN or TWO_PASS or PS_LAST or RS_DIRECT), \
+            "bpre: grid-barrier online row loop only"
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
@@ -198,7 +210,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     # block_sum values per call: 2 in the online loop, 2 * (nvb + 1) for the two-pass scores
     NVAL = 2 * (nvb + 1) if TWO_PASS else 2
     # block sums per row; an odd count would hand the next row the slot the last one is still being read from
-    NSUM = 2 if TWO_PASS else nvb + 2
+    NSUM = 2 if (TWO_PASS or BPRE) else nvb + 2
+    NH = NWG - RSW                         # bpre helper workgroups
+    HT = (M + NH - 1) // NH if NH else 0   # bpre rows per helper (grid stride)
+    WS_ST = M * A_TOTAL * ATOM             # bpre workspace: [M, H] fp32 mix, then [M, 2] fp32 (max, sum)
     ODD = NSUM % 2 == 1
     EPS = float(eps); OUT_EPS = float(out_eps)
     name = f"fused_ar_attnres_m{M}_v{nvb}_g{NWG}_w{NWAVES}_r{RANK}"
@@ -219,7 +234,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     def fused_kernel(in_tab: fx.Tensor, tmp_tab: fx.Tensor, flag_tab: fx.Tensor,
                      prefix_ptr: fx.Tensor, bank_ptr: fx.Tensor, cw_ptr: fx.Tensor, ow_ptr: fx.Tensor,
                      out_ptr: fx.Tensor, pout_ptr: fx.Tensor, bank_stride_t: Int32, bank_stride_b: Int32,
-                     x_ptr: fx.Tensor):
+                     x_ptr: fx.Tensor, ws_ptr: fx.Tensor):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         warp_id = tid // fx.Int32(TNUM)
@@ -406,6 +421,108 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         + l // fx.Int32(WORLD_))
             return l
 
+        zero8 = fx.Vector.from_elements([fx.Float32(0.0)] * ATOM, fx.Float32)
+
+        def f32x8(buf, col_f32):
+            lo = _buffer_load(buf, col_f32, 4, fx.Float32)
+            hi = _buffer_load(buf, col_f32 + fx.Int32(4), 4, fx.Float32)
+            return fx.Vector.from_elements([lo[e] for e in range_constexpr(4)] + [hi[e] for e in range_constexpr(4)],
+                                           fx.Float32)
+
+        def block_sum(vals, slot, par=None):
+            """par (odd block-sum count per row only): the turn's parity, flips the slot every turn."""
+            if const_expr(par is None):
+                base = fx.Int32(slot * NVAL * NWAVES)
+            else:
+                base = ((fx.Int32(slot) + par) % fx.Int32(2)) * fx.Int32(NVAL * NWAVES)
+            for i in range_constexpr(len(vals)):
+                if const_expr(par is None):
+                    off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES) + wave
+                else:
+                    off = base + fx.Int32(i * NWAVES) + wave
+                fx.ptr_store(_dpp_sum(vals[i]), part + fx.Int64(off))
+            rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
+            res = []
+            for i in range_constexpr(len(vals)):
+                t = fx.Float32(0.0)
+                for w in range_constexpr(NWAVES):
+                    if const_expr(par is None):
+                        off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES + w)
+                    else:
+                        off = base + fx.Int32(i * NWAVES + w)
+                    t = t + fx.Float32(part[off])
+                res.append(t)
+            return res
+
+        def dot_sq_w(vs, cw_):
+            d = fx.Float32(0.0); q = fx.Float32(0.0)
+            for k in range_constexpr(APT):
+                d = d + fx.Float32((vs[k] * cw_[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
+                q = q + fx.Float32((vs[k] * vs[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
+            return [d, q]
+
+        def bank_partial(row, turn, atoms_, valids_, cws_, bank_buf_, ws_buf_):
+            """bpre: online softmax over the row's nvb bank rows (the ps_last bank loop), unnormalized fp32 mix and
+            (max, sum) stored to the workspace"""
+            bbase = row * fx.Int32(bank_stride_t)
+            sb = (turn % fx.Int32(2)) if (nvb % 2 == 1) else None
+
+            def load_row(b):
+                brow = (bbase + fx.Int32(b) * fx.Int32(bank_stride_b)) // fx.Int32(2)
+                return [_buffer_load(bank_buf_, brow + atoms_[k] * fx.Int32(ATOM_I32), ATOM_I32, fx.Int32)
+                        for k in range_constexpr(APT)]
+
+            def hmask(k, v):
+                return valids_[k].select(v, zero8) if TAIL else v
+
+            queue = [load_row(b) for b in range_constexpr(min(PF, nvb))]
+            for b in range_constexpr(nvb):
+                cur = queue.pop(0)
+                if const_expr(b + PF < nvb):
+                    queue.append(load_row(b + PF))
+                v = [hmask(k, atom_bf16_to_f32(cur[k])) for k in range_constexpr(APT)]
+                d, q = block_sum(dot_sq_w(v, cws_), b % 2, sb)
+                with fx.fastmath("afn"):
+                    s = d * fmath.rsqrt(q * INV_H + EPS)
+                if const_expr(b == 0):
+                    m = s
+                    acc = fx.Float32(1.0)
+                    o = v
+                else:
+                    mn = (s > m).select(s, m)
+                    r = fmath.exp(m - mn)
+                    p = fmath.exp(s - mn)
+                    acc = acc * r + p
+                    o = [o[k] * r + v[k] * p for k in range_constexpr(APT)]
+                    m = mn
+            for k in range_constexpr(APT):
+                if valids_[k]:
+                    off = (row * fx.Int32(A_TOTAL) + atoms_[k]) * fx.Int32(ATOM)
+                    _buffer_store(ws_buf_, off, fx.Vector.from_elements([o[k][e] for e in range_constexpr(4)], fx.Float32))
+                    _buffer_store(ws_buf_, off + fx.Int32(4),
+                                  fx.Vector.from_elements([o[k][4 + e] for e in range_constexpr(4)], fx.Float32))
+            if tid == fx.Int32(0):
+                _buffer_store(ws_buf_, fx.Int32(WS_ST) + row * fx.Int32(2), fx.Vector.from_elements([m, acc], fx.Float32))
+
+        # ---- bpre: bank partials by the workgroups that skip the reduce-scatter (before their end sync) ----
+        if const_expr(BPRE):
+            hatoms = []; hvalids = []
+            for k in range_constexpr(APT):
+                ha_ = tid + fx.Int32(k * THREADS)
+                hvalid = ha_ < fx.Int32(A_TOTAL)
+                hatoms.append(hvalid.select(ha_, fx.Int32(0)) if TAIL else ha_); hvalids.append(hvalid)
+            if bid >= fx.Int32(RSW):
+                hpre_b, hbank_b, hcw_b, how_b, hout_b, hpout_b = bufs()
+                hws_b = _buffer_ptr(_to_sgpr_i64(buf_base_i64(ws_ptr)), T.f32, 16)
+                hcws = [f32x8(hcw_b, hatoms[k] * fx.Int32(ATOM)) for k in range_constexpr(APT)]
+                hj = fx.Int32(0)
+                while hj < fx.Int32(HT):
+                    hrow = (bid - fx.Int32(RSW)) + hj * fx.Int32(NH)
+                    if hrow < fx.Int32(M):
+                        bank_partial(hrow, hj, hatoms, hvalids, hcws, hbank_b, hws_b)
+                    hj = hj + fx.Int32(1)
+
         # ---- end_sync, then a grid barrier on this rank ----
         rocdl.s_waitcnt(vmcnt=0)
         rocdl.s_barrier()
@@ -482,13 +599,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         # ---- phase 2: AttnRes per row, S from the owner rank's tmp ----
         if const_expr(not PRE_BANK):
             pre_buf, bank_buf, cw_buf, ow_buf, out_buf, pout_buf = bufs()
-        zero8 = fx.Vector.from_elements([fx.Float32(0.0)] * ATOM, fx.Float32)
-
-        def f32x8(buf, col_f32):
-            lo = _buffer_load(buf, col_f32, 4, fx.Float32)
-            hi = _buffer_load(buf, col_f32 + fx.Int32(4), 4, fx.Float32)
-            return fx.Vector.from_elements([lo[e] for e in range_constexpr(4)] + [hi[e] for e in range_constexpr(4)],
-                                           fx.Float32)
+        if const_expr(BPRE):
+            ws_rd = _buffer_ptr(_to_sgpr_i64(buf_base_i64(ws_ptr)), T.f32, 16)
 
         atoms = []; cols = []; valids = []; cws = []
         for k in range_constexpr(APT):
@@ -501,38 +613,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         def masked(k, v):
             return valids[k].select(v, zero8) if TAIL else v
 
-        def block_sum(vals, slot, par=None):
-            """par (odd block-sum count per row only): the turn's parity, flips the slot every turn."""
-            if const_expr(par is None):
-                base = fx.Int32(slot * NVAL * NWAVES)
-            else:
-                base = ((fx.Int32(slot) + par) % fx.Int32(2)) * fx.Int32(NVAL * NWAVES)
-            for i in range_constexpr(len(vals)):
-                if const_expr(par is None):
-                    off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES) + wave
-                else:
-                    off = base + fx.Int32(i * NWAVES) + wave
-                fx.ptr_store(_dpp_sum(vals[i]), part + fx.Int64(off))
-            rocdl.s_waitcnt(lgkmcnt=0)
-            rocdl.s_barrier()
-            res = []
-            for i in range_constexpr(len(vals)):
-                t = fx.Float32(0.0)
-                for w in range_constexpr(NWAVES):
-                    if const_expr(par is None):
-                        off = fx.Int32(slot * NVAL * NWAVES + i * NWAVES + w)
-                    else:
-                        off = base + fx.Int32(i * NWAVES + w)
-                    t = t + fx.Float32(part[off])
-                res.append(t)
-            return res
-
         def dot_sq(vs):
-            d = fx.Float32(0.0); q = fx.Float32(0.0)
-            for k in range_constexpr(APT):
-                d = d + fx.Float32((vs[k] * cws[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
-                q = q + fx.Float32((vs[k] * vs[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
-            return [d, q]
+            return dot_sq_w(vs, cws)
 
         def s_vec(lrow):
             """S of a row (clamped into range), the APT packs flattened into one i32 vector (a loop-carried value)"""
@@ -574,6 +656,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 brow = (bbase + fx.Int32(b) * fx.Int32(bank_stride_b)) // fx.Int32(2)
                 return [_buffer_load(bank_buf, brow + cols[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)]
 
+            if const_expr(BPRE):
+                # the row's bank partials (local, written before the grid barrier), issued before prefix / S
+                ob = [masked(k, f32x8(ws_rd, (row * fx.Int32(A_TOTAL) + atoms[k]) * fx.Int32(ATOM)))
+                      for k in range_constexpr(APT)]
+                st2 = _buffer_load(ws_rd, fx.Int32(WS_ST) + row * fx.Int32(2), 2, fx.Float32)
             o = []
             # ag: ps = bf16(prefix + S) as the copier stored it (same expression as the ps_round path below)
             for k in range_constexpr(APT if AG else 0):
@@ -657,6 +744,20 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     for k in range_constexpr(APT):
                         acc_o[k] = acc_o[k] + masked(k, atom_bf16_to_f32(raw[b][k])) * wn[b + 1]
                 o = acc_o
+                fin_slot = 1
+            elif const_expr(BPRE):
+                # ps folded into the precomputed bank partials, as ps_last folds it in after its bank loop
+                d, q = block_sum(dot_sq(o), slot(0), sb)
+                with fx.fastmath("afn"):
+                    s = d * fmath.rsqrt(q * INV_H + EPS)
+                m = st2[0]
+                mn = (s > m).select(s, m)
+                r = fmath.exp(m - mn)
+                p = fmath.exp(s - mn)
+                acc = st2[1] * r + p
+                o = [ob[k] * r + o[k] * p for k in range_constexpr(APT)]
+                inv = fx.Float32(1.0) / acc
+                o = [o[k] * inv for k in range_constexpr(APT)]
                 fin_slot = 1
             elif const_expr(PS_LAST):
                 queue = [load_row(b) for b in range_constexpr(min(PF, nvb))]
@@ -929,9 +1030,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
 
     @flyc.jit
     def launch(in_tab, tmp_tab, flag_tab, prefix_ptr, bank_ptr, cw_ptr, ow_ptr, out_ptr, pout_ptr,
-               bank_stride_t: Int32, bank_stride_b: Int32, x_ptr, stream: fx.Stream = fx.Stream(None)):
+               bank_stride_t: Int32, bank_stride_b: Int32, x_ptr, ws_ptr, stream: fx.Stream = fx.Stream(None)):
         fused_kernel(in_tab, tmp_tab, flag_tab, prefix_ptr, bank_ptr, cw_ptr, ow_ptr, out_ptr, pout_ptr,
-                     bank_stride_t, bank_stride_b, x_ptr).launch(grid=(fx.Int64(NWG), 1, 1), block=(THREADS, 1, 1),
+                     bank_stride_t, bank_stride_b, x_ptr, ws_ptr).launch(grid=(fx.Int64(NWG), 1, 1), block=(THREADS, 1, 1),
                                                           stream=stream)
 
     return launch
@@ -970,8 +1071,15 @@ class FusedARAttnRes(FlyAR2Stage):
         gb = slots[int(nwg)]
         key = ("fused", M, H, bank.shape[1], int(nwg), int(nwaves), tuple(sorted(kn.items())), int(wpe), int(sched),
                int(salt), float(eps), float(out_eps))
+        ws = out
+        if kn.get("bpre"):
+            # bpre workspace: [M, H] fp32 bank mix + [M, 2] fp32 (max, sum); grown, never shrunk
+            need = M * H + 2 * M
+            if getattr(self, "_ws", None) is None or self._ws.numel() < need:
+                self._ws = torch.empty(need, dtype=torch.float32, device=inp.device)
+            ws = self._ws
         args = (self.in_tab, self.tmp_tab, self.flag_tab, prefix, bank, cw, ow, out, pout,
-                bank.stride(0), bank.stride(1), inp, current_stream_arg(inp.device))
+                bank.stride(0), bank.stride(1), inp, ws, current_stream_arg(inp.device))
         if (cf := self._launch.get(key)) is None:
             with compile_hints(wpe, sched):
                 self._launch[key] = flyc.compile(
