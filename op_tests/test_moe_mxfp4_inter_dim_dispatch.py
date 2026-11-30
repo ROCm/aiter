@@ -645,9 +645,7 @@ def test_fallback_cross_activation_match_validates_block_size(
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fused_moe_module, "get_cu_num", lambda: 256)
 
-    _, fallback = _load_fallback_tables(
-        monkeypatch, "minimax_m3_a16w4_tuned_fmoe.csv"
-    )
+    _, fallback = _load_fallback_tables(monkeypatch, "minimax_m3_a16w4_tuned_fmoe.csv")
     assert _fallback_rows_with_kn1_prefix(
         fallback, "flydsl_moe1_abf16_wfp4_"
     ), "expected FlyDSL a16w4 rows in the activation-disabled fallback map"
