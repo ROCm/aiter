@@ -141,15 +141,46 @@ op wrapper ──► _run_compiled(launcher, *launcher_args)
                          os.replace(.json), then os.replace(.o) last
 ```
 
-**Who writes the cache.** Only a prebuild: a launch under `COMPILE_ONLY`,
-which is what the replays in `aiter/aot/flydsl` run in their worker
-processes (§4.4). A process that launches kernels loads entries and never
-builds one; with no entry on disk it logs an error and traces on the JIT
-path, as it did before this cache, and FlyDSL's own cache still saves the
-LLVM compile. The reason is that Python code is imported once: a process
-that has run for a while traces what it imported, which may no longer be
-what its source files say, and nothing reliable tells the two apart. A
-prebuild worker imports its sources, hashes them and builds within seconds.
+**Who writes the cache.** A prebuild, a launch under `COMPILE_ONLY`
+(what the replays in `aiter/aot/flydsl` run in their worker processes,
+§4.4), builds every entry it requests. A process that launches kernels
+builds the entry it misses too, under the same file lock, so the next
+process loads it: a shape no tuned row reaches misses once, not in every
+run. Python code is imported once, so a process that has run for a while
+may trace code that is no longer what its files say (a `git pull` under a
+running server), and its entry would be filed under the digest of the new
+files. So a launch builds only if what the process imported has the
+contents the entry is filed under, compared by content, never by file
+times:
+
+- `aiter/ops/flydsl/__init__.py` first installs `source_snapshot`, a meta
+  path finder that hashes (sha256) each source as it is imported: those in
+  a directory of declared sources, FlyDSL's, and any outside aiter and the
+  installed libraries (about 5 ms per process). A module in a directory of
+  declared aiter sources is also run from the very bytes hashed: its
+  `.pyc` is used only if it is a checked-hash one of those bytes, and is
+  rewritten as one otherwise, because Python picks a timestamp `.pyc` by
+  the source's mtime and size, which a quick edit keeping the size leaves
+  stale. Sources imported before the package (`chip_info`, a test file
+  creating a cache) are hashed when it is installed, a moment later.
+- A launch builds only if every declared source this process imported has
+  the hash the entry's digest is made from, and every FlyDSL module it
+  imported the hash the fingerprint was made from; no FlyDSL library it
+  maps was replaced since (`/proc/self/maps`); every declared variable has
+  the value it had when the cache was created (kernels read many at
+  import); and aiter's install was not moved (a switched symlink). The
+  check runs again after the trace, which imports more. A forked worker
+  inherits the record with its parent's modules.
+
+A launch that may not build, a launch while a preload has `COMPILE_ONLY` on,
+and every launch under `AITER_FLYDSL_AOT_RUNTIME_BUILD=0` trace on the JIT
+path, as before this cache (logged as described below), and FlyDSL's own
+cache still saves the LLVM compile. A failed build logs an error and the
+process builds no other entry of that cache (it raises under `verify`,
+unless the cache directory cannot be written). A launch waits at most
+10 minutes for another process building the same entry, then traces. Every
+shape a process meets adds an entry and a lock file: nothing deletes them,
+so clear the directory if it grows too big.
 
 ### 4.1 Keys
 
@@ -340,7 +371,16 @@ alignment: a non-null pointer counts as a live device argument and
 `_run_compiled` takes its JIT path unchanged. Keys that cannot be exported
 or loaded (an argument type `export_to_c` does not support) use
 `_JitKernel`, which calls `_run_compiled(exe, *args,
-specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`; nothing raises and the launch runs. Caller bugs
+specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
+miss it does not build logs one warning that says why it did not build
+(a source changed since it was imported, an earlier build failed, the switch
+is off), and the first build at a launch one that says why the cache had no
+entry (no cache for this fingerprint,
+with the parts that differ from the fingerprints present, recorded in each
+fingerprint directory's `fingerprint.manifest`; nothing built for the
+launcher; every entry built from other sources or variable values; or only
+this key not built), and its later misses are logged at INFO, since their
+cause is usually the same. Nothing raises and the launch runs. Caller bugs
 (`_UsageError`: an unsupported element in a key passed to `launch` directly;
 a bound launcher with such a `specialization_key` takes the JIT path, §6) and
 `verify` failures
@@ -394,7 +434,7 @@ launcher) goes through the cache instead. In a prebuild it builds the entry,
 as a launch does. In another process it loads the entry without launching
 (`aot_launch.preload_bound`, `FlyDSLAotCache.preload`) and returns the loaded
 function, which takes the launcher's arguments; later `_run_compiled`
-launches of the key use it too. A key with no entry logs the usual error and
+launches of the key use it too. A key with no entry logs the usual miss and
 is preloaded on the JIT path, as before. A caller that keeps the function
 `flyc.compile` returned and calls it directly (the MegaMoE combine) gets the
 same from `tensor_shim._compile_and_keep`, which launches it.
@@ -720,7 +760,7 @@ which the replay does not compile. The combine's launch geometry comes from a
 tuning CSV and the device name; both reach the kernel only as `block_num`
 and `warp_num_per_block`, which are in its key. `per_1x32_mx_quant` is also
 the internode MegaMoE's quant, which so launches through `mega_moe_mx_quant`
-too; an `n` the intranode replay does not build logs one error and traces.
+too; an `n` the intranode replay does not build is built at its first launch.
 
 Host cost of the lookups that changed, per launch (CPU only, measured
 before/after): Stage2 2.7 to 1.6 us, Stage1 bundle 1.7 to 2.5 us (the
@@ -779,7 +819,7 @@ bpreshuffle and the batched GEMM through `gemm_a8w8_launcher`. These wrappers
 no longer import the kernel modules themselves, so a hit skips their
 `@flyc.kernel` definitions (about 0.7 s for each a8w8 module).
 
-A launch never builds an entry (§4), so these caches serve what
+These caches serve what
 `GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.gemm` prebuilds: the tuned rows
 that select one of these kernels. `preload_a4w4_kernel`, which the a4w4 tuner
 runs in its workers, preloads under the key its launches look up
@@ -906,7 +946,7 @@ module global), which an entry on disk would not reflect.
 5. **Test it.** CI runs every op test under `AITER_FLYDSL_AOT_CACHE=verify`
    (`.github/scripts/aiter_test.sh`): an entry a test loads from disk, built by
    the wheel's prebuild, is re-traced and compared. `verify` checks
-   disk hits only, and a launch never builds, so locally prebuild first (run
+   disk hits only, so locally prebuild first (run
    the op's replay, or its test once under `COMPILE_ONLY=1`, on a cache
    directory), then run the test under `verify` on that directory, and add a
    bitwise check against the JIT path.

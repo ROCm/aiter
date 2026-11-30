@@ -232,8 +232,9 @@ def preload_bound(exe, args, specialization_key=None):
     use it as well. None if ``exe`` is not bound, in a prebuild (which builds
     entries by launching: ``_run_compiled``), while ``COMPILE_ONLY`` is on
     for another reason (a preload of another thread: nothing is loaded
-    then), or when the key has no entry: the cache then logs one error and
-    the key takes the JIT path, where the caller preloads or compiles it.
+    then), or when the key has no entry and the process may not build it
+    (``FlyDSLAotCache._runtime_build_refused``): the key then takes the JIT
+    path, where the caller preloads or compiles it.
     """
     binding = getattr(exe, _ATTR, None)
     if not binding or _prebuilding():

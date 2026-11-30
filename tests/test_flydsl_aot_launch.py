@@ -9,8 +9,10 @@ in a fresh process on the prefill rows (decode accumulates with atomics, so its
 output is not bitwise reproducible):
 
 * ``jit``: ``AITER_FLYDSL_AOT_CACHE=0``. Nothing is bound or written.
-* ``aot miss``: ``=1`` on an empty directory. Every launch traces, as ``jit``
-  does, and writes nothing; a ``COMPILE_ONLY`` run then prebuilds the entries.
+* ``aot miss``: ``=1`` on an empty directory, with
+  ``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``. Every launch traces, as ``jit`` does,
+  and writes nothing; a ``COMPILE_ONLY`` run then prebuilds the entries (for
+  the GDN and planner caches, a run that may build them at its launches).
 * ``aot hit``: ``=1`` again. Every launch loads its object, nothing builds.
 
 All modes must produce bitwise identical outputs. The GDN hidden-state kernel
@@ -483,43 +485,253 @@ def test_directory_source_is_every_file_below_it(tmp_path):
         cache._disk_key(("k",), ())
 
 
-def test_launch_without_an_entry_traces_and_writes_nothing(monkeypatch, tmp_path):
+def _runtime_cache(monkeypatch, tmp_path, name, **kw):
+    """A cache in ``tmp_path`` whose builds export a fake object, in a launch."""
     from aiter.ops.flydsl import aot_cache
 
     monkeypatch.setattr(aot_cache, "_MODE", "1")
+    monkeypatch.setattr(aot_cache, "_RUNTIME_BUILD", True)
     monkeypatch.setattr(aot_cache, "_load_module", lambda path: None)
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _FakeCompiled())
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
     monkeypatch.delenv("COMPILE_ONLY", raising=False)
-    cache = aot_cache.FlyDSLAotCache("test_runtime_miss")
+    return aot_cache.FlyDSLAotCache(name, **kw)
 
-    def make_exe():
-        return lambda: None
 
-    # Only a prebuild builds: this process may have imported its sources long
-    # before they were hashed, so it must not store what it would trace.
-    with pytest.raises(aot_cache._Miss):
-        cache._resolve(("k",), make_exe, ())
+def _make_exe():
+    return lambda: None
+
+
+def test_launch_without_an_entry_builds_it_unless_a_source_changed(
+    monkeypatch, tmp_path
+):
+    from aiter.ops.flydsl import aot_cache, source_snapshot
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_miss")
+    # This file creates the cache; pytest imported it, and it was recorded.
+    assert source_snapshot.HASHES.get(os.path.realpath(__file__))
+    # A source edited after this process imported it: the code it would
+    # trace is not what the digest says, so it must not store it.
+    monkeypatch.setitem(source_snapshot.HASHES, os.path.realpath(__file__), "0" * 64)
+    with pytest.raises(aot_cache._Miss, match="edited after this process imported"):
+        cache._resolve(("k",), _make_exe, ())
     for mode in ("1", "verify"):  # a miss is not a failure, under verify either
         monkeypatch.setattr(aot_cache, "_MODE", mode)
-        kernel = cache._kernel(("k",), make_exe, ())
+        kernel = cache._kernel(("k",), _make_exe, ())
         assert isinstance(kernel, aot_cache._JitKernel)
     assert not list(tmp_path.iterdir()), "a launch wrote the cache"
-    # The same call under COMPILE_ONLY is the prebuild.
+    monkeypatch.undo()
+    # Nor when told not to.
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_miss")
+    monkeypatch.setattr(aot_cache, "_RUNTIME_BUILD", False)
+    with pytest.raises(aot_cache._Miss, match="AITER_FLYDSL_AOT_RUNTIME_BUILD=0"):
+        cache._resolve(("k",), _make_exe, ())
+    assert not list(tmp_path.iterdir()), "a launch wrote the cache"
+    # Otherwise the launch builds the entry, for the next process to load.
+    monkeypatch.setattr(aot_cache, "_RUNTIME_BUILD", True)
+    cache._resolve(("k",), _make_exe, ())
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    # The same call under COMPILE_ONLY is the prebuild, which finds it.
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    assert cache._kernel(("k",), make_exe, ()) is None
+    assert cache._kernel(("k",), _make_exe, ()) is None
     assert len(list(tmp_path.glob("*.o"))) == 1
 
 
-def _errors(monkeypatch, *modules):
-    """The messages ``modules`` log with ``logger.error`` from here on."""
+def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
+    import importlib
+
+    from aiter.ops.flydsl import source_snapshot
+
+    mod = tmp_path / "snap_mod_for_test.py"
+    mod.write_text("X = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    # As a directory of declared sources is: loaded from the bytes hashed.
+    root = os.path.realpath(tmp_path) + os.sep
+    monkeypatch.setattr(source_snapshot, "_ROOTS", (*source_snapshot._ROOTS, root))
+    monkeypatch.delitem(sys.modules, "snap_mod_for_test", raising=False)
+    module = importlib.import_module("snap_mod_for_test")
+    path = os.path.realpath(mod)
+    first = source_snapshot.HASHES[path]
+    # An edit after the import leaves the record as the import read it.
+    mod.write_text("X = 2\n")
+    assert source_snapshot.HASHES[path] == first
+    # A reload reads the file again, records it again, and runs it: not the
+    # .pyc of X = 1, which has the same size and (to the second) mtime.
+    importlib.reload(module)
+    assert module.X == 2 and source_snapshot.HASHES[path] != first
+    assert isinstance(module.__loader__, source_snapshot._HashedLoader)
+    # A fresh import uses the checked-hash .pyc it wrote, and so does Python.
+    del sys.modules["snap_mod_for_test"]
+    assert importlib.import_module("snap_mod_for_test").X == 2
+    # Installing twice adds one recorder.
+    source_snapshot.install()
+    recorders = [f for f in sys.meta_path if isinstance(f, source_snapshot._Recorder)]
+    assert len(recorders) == 1
+
+
+def test_launch_build_refuses_flydsl_and_variables_changed_since_import(
+    monkeypatch, tmp_path
+):
+    from aiter.ops.flydsl import aot_cache, source_snapshot
+
+    monkeypatch.delenv("TEST_AOT_RUNTIME_VAR", raising=False)
+    cache = _runtime_cache(
+        monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
+    )
+    assert cache._runtime_build_refused() is None
+    # A declared variable set after the kernels were imported.
+    monkeypatch.setenv("TEST_AOT_RUNTIME_VAR", "1")
+    assert "TEST_AOT_RUNTIME_VAR changed" in cache._runtime_build_refused()
+    monkeypatch.delenv("TEST_AOT_RUNTIME_VAR")
+    # A FlyDSL module imported with other contents than the fingerprint hashed.
+    fly = next(iter(aot_cache._toolchain()[1]))
+    monkeypatch.setitem(source_snapshot.HASHES, fly, "0" * 64)
+    assert "FlyDSL upgraded" in cache._runtime_build_refused()
+    monkeypatch.delitem(source_snapshot.HASHES, fly)
+    # A FlyDSL library replaced under the process.
+    monkeypatch.setattr(aot_cache, "_replaced_libraries", lambda: ["/x/libfly.so"])
+    assert "was replaced" in cache._runtime_build_refused()
+    monkeypatch.setattr(aot_cache, "_replaced_libraries", list)
+    # A declared source loaded where nothing recorded it.
+    monkeypatch.delitem(source_snapshot.HASHES, os.path.realpath(__file__))
+    assert "before it could be hashed" in cache._runtime_build_refused()
+
+
+def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache, source_snapshot
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_trace_import")
+    errors = _logged(monkeypatch, aot_cache)
+
+    def make_exe():
+        # The trace imports a declared module edited since the digest.
+        source_snapshot.HASHES[os.path.realpath(__file__)] = "0" * 64
+        return lambda: None
+
+    monkeypatch.setitem(
+        source_snapshot.HASHES,
+        os.path.realpath(__file__),
+        source_snapshot.HASHES[os.path.realpath(__file__)],
+    )
+    assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
+    assert len(errors) == 1 and "not caching the build" in errors[0], errors
+    assert not list(tmp_path.glob("*.o"))
+
+
+def test_failed_launch_build_logs_once_and_builds_no_more(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    errors = _logged(monkeypatch, aot_cache)
+    traced = []
+
+    class _Broken:
+        _keepalive = _FakeCompiled._keepalive
+
+        def export_to_c(self, out_dir, sym):
+            traced.append(sym)
+            raise NotImplementedError("an argument export_to_c cannot take")
+
+    monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _Broken())
+    for key in (("a",), ("b",), ("c",)):
+        assert isinstance(cache._kernel(key, _make_exe, ()), aot_cache._JitKernel)
+    # One trace and one error; the other keys skip the build.
+    assert len(traced) == 1 and len(errors) == 1, (traced, errors)
+    assert "building it failed" in errors[0] and "no other" in errors[0]
+    with pytest.raises(aot_cache._Miss, match="failed earlier"):
+        cache._resolve(("d",), _make_exe, ())
+    # Under verify the failure raises, but for a directory it cannot write.
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _Broken())
+    monkeypatch.setattr(aot_cache, "_MODE", "verify")
+    with pytest.raises(NotImplementedError):
+        cache._kernel(("a",), _make_exe, ())
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    monkeypatch.setattr(aot_cache, "_MODE", "verify")
+
+    def read_only(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    export = aot_cache._export
+    monkeypatch.setattr(aot_cache, "_export", read_only)
+    assert isinstance(cache._kernel(("a",), _make_exe, ()), aot_cache._JitKernel)
+    monkeypatch.setattr(aot_cache, "_export", export)
+    # A bug raises in any mode.
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
+    monkeypatch.setattr(
+        cache,
+        "_check_declared",
+        lambda libs=(): (_ for _ in ()).throw(aot_cache._UndeclaredSourceError("x")),
+    )
+    with pytest.raises(aot_cache._UndeclaredSourceError):
+        cache._kernel(("e",), _make_exe, ())
+
+
+def test_launch_build_waits_a_bounded_time_for_another_builder(monkeypatch, tmp_path):
+    import fcntl
+
+    from aiter.ops.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_lock")
+    monkeypatch.setattr(aot_cache, "_RUNTIME_LOCK_SECONDS", 0.3)
+    digest = cache._disk_key(("k",), ())
+    with open(tmp_path / f"{digest}.lock", "a") as held:
+        # flock locks are per open file description: this one blocks the cache.
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(aot_cache._Miss, match="another process has been building"):
+            cache._resolve(("k",), _make_exe, ())
+    assert not list(tmp_path.glob("*.o"))
+    cache._resolve(("k",), _make_exe, ())
+    assert len(list(tmp_path.glob("*.o"))) == 1
+
+
+def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    root = tmp_path / "aot"
+    monkeypatch.setattr(aot_cache, "cache_root", lambda: root)
+    monkeypatch.setattr(aot_cache, "fingerprint", lambda: "fp_now")
+    cache = aot_cache.FlyDSLAotCache("test_miss_reason")
+    out_dir = cache.directory()
+    assert "the prebuild did not run" in cache._miss_reason(out_dir)
+
+    # Another fingerprint's cache: the manifest says what changed.
+    other = root / "fp_old"
+    other.mkdir(parents=True)
+    monkeypatch.setenv("FLYDSL_COMPILE_OPT_LEVEL", "2")
+    aot_cache._write_manifest(other)
+    monkeypatch.setenv("FLYDSL_COMPILE_OPT_LEVEL", "3")
+    why = cache._miss_reason(out_dir)
+    assert "fp_old" in why and "FLYDSL_COMPILE_OPT_LEVEL: '2' -> '3'" in why, why
+
+    out_dir.mkdir(parents=True)
+    assert "built no test_miss_reason entry" in cache._miss_reason(out_dir)
+
+    cache._sources()
+    current = dict(cache._hashes)
+    sidecar = out_dir / "d-v.json"
+    sidecar.write_text(json.dumps({"sources": current, "env": cache._inputs()}))
+    assert "this key was not prebuilt" in cache._miss_reason(out_dir)
+
+    name = next(iter(current))
+    sidecar.write_text(
+        json.dumps({"sources": {**current, name: "0" * 64}, "env": cache._inputs()})
+    )
+    why = cache._miss_reason(out_dir)
+    assert "stale" in why and name in why, why
+
+
+def _logged(monkeypatch, *modules):
+    """The messages ``modules`` log with ``logger.error`` or
+    ``logger.warning`` from here on."""
     seen = []
     for module in modules:
         monkeypatch.setattr(module.logger, "error", seen.append)
+        monkeypatch.setattr(module.logger, "warning", seen.append)
     return seen
 
 
-def test_every_launch_sent_to_the_jit_path_logs_one_error(monkeypatch, tmp_path):
+def test_every_launch_sent_to_the_jit_path_logs_once(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache, aot_launch
     from aiter.ops.flydsl.kernels import tensor_shim
 
@@ -533,23 +745,25 @@ def test_every_launch_sent_to_the_jit_path_logs_one_error(monkeypatch, tmp_path)
         "_run_compiled",
         lambda exe, *args, specialization_key=None: ran.append(args),
     )
-    errors = _errors(monkeypatch, aot_cache)
+    errors = _logged(monkeypatch, aot_cache)
     exe, cache = _Launcher(), aot_cache.FlyDSLAotCache("test_jit_error")
     bind_aot(exe, cache, ("k",))
     binding = getattr(exe, _ATTR)
     for n in (1, 2, 3):
         assert binding((n,), None)
-    # Launched each time, logged once, and nothing was written.
+    # Launched each time, logged once (this launcher cannot be built), and
+    # nothing was written.
     assert ran == [(1,), (2,), (3,)]
-    assert len(errors) == 1 and "no prebuilt entry" in errors[0], errors
-    assert not list(tmp_path.iterdir())
+    assert len(errors) == 1 and "building it failed" in errors[0], errors
+    assert not list(tmp_path.glob("*.o"))
     # The key's later launches skip the cache lookup.
     assert isinstance(binding.kernels[None], aot_cache._JitKernel)
-    # Another key of the launcher is another error.
+    # Another key of the launcher is logged at INFO only: the first miss
+    # said why the cache has no entry.
     assert binding((4,), "spec")
-    assert len(errors) == 2
+    assert len(errors) == 1
     # A key the cache cannot store.
-    errors2 = _errors(monkeypatch, aot_launch)
+    errors2 = _logged(monkeypatch, aot_launch)
     bind_aot(_Launcher(), cache, (object(),))
     assert len(errors2) == 1 and "JIT path" in errors2[0]
 
@@ -576,7 +790,7 @@ def test_entry_that_does_not_load_is_kept_and_the_launch_traces(monkeypatch, tmp
 
     # Not the file's fault: a launch must not delete a good entry.
     monkeypatch.setattr(aot_cache, "_load_module", no_handles)
-    errors = _errors(monkeypatch, aot_cache)
+    errors = _logged(monkeypatch, aot_cache)
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
     assert obj.exists() and len(errors) == 1 and "failed" in errors[0]
     # Whatever a bad object makes the loader raise.
@@ -735,7 +949,7 @@ def _bound_preload_setup(monkeypatch, tmp_path, name):
     def factory(n):
         return launch
 
-    return factory, events, _errors(monkeypatch, aot_cache)
+    return factory, events, _logged(monkeypatch, aot_cache)
 
 
 def test_preload_of_a_bound_launcher(monkeypatch, tmp_path):
@@ -774,13 +988,26 @@ def test_preload_of_a_bound_launcher(monkeypatch, tmp_path):
 
 
 def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
     from aiter.ops.flydsl.kernels import tensor_shim
 
     factory, events, errors = _bound_preload_setup(
         monkeypatch, tmp_path, "test_preload_bound_miss"
     )
-    # No entry: one error, and the launcher (not the handle) is preloaded on
-    # the JIT path; nothing is written.
+    # By default a preload builds the entry it misses, and loads it; the
+    # cache's first build says why there was no entry.
+    assert tensor_shim._preload_compiled(factory.lazy(9), 1, 2) is not None
+    assert events == ["export", "load"], events
+    assert len(errors) == 1 and "built" in errors[0], errors
+    errors.clear()
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    for f in tmp_path.iterdir():
+        f.unlink()
+    events.clear()
+    aot_cache._CACHES["test_preload_bound_miss"]._miss_logged = False  # a new process
+    # Told not to build: one warning, and the launcher (not the handle) is
+    # preloaded on the JIT path; nothing is written.
+    monkeypatch.setattr(aot_cache, "_RUNTIME_BUILD", False)
     assert tensor_shim._preload_compiled(factory.lazy(5), 1, 2) is None
     assert events == ["jit compile-only"]
     assert len(errors) == 1 and "no prebuilt entry" in errors[0], errors
@@ -791,7 +1018,7 @@ def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
     # A caller that keeps the function gets the JIT one, launched.
     events.clear()
     kept = tensor_shim._compile_and_keep(factory.lazy(6), 7, 8)
-    assert events == ["jit launch"] and len(errors) == 2
+    assert events == ["jit launch"] and len(errors) == 1
     kept()
     assert events == ["jit launch", "jit function"]
     assert not list(tmp_path.iterdir())
@@ -1271,8 +1498,8 @@ def test_moe_gfx942_through_aot_cache():
         assert all(s["entries"] == 0 for s in state.values()), state
         assert not any(Path(cache_dir).rglob("*.o")), "mode 0 wrote the AOT cache"
 
-        # A launch never builds: with no entry it traces, as mode 0 does.
-        miss, state = run_mode("1", cache_dir)
+        # Told not to build, a launch with no entry traces, as mode 0 does.
+        miss, state = run_mode("1", cache_dir, {"AITER_FLYDSL_AOT_RUNTIME_BUILD": "0"})
         state.pop("gemm factories")
         entries = {name: s["entries"] for name, s in state.items()}
         for name, s in state.items():
@@ -1315,18 +1542,20 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
         assert all(s["entries"] == 0 for s in state.values()), state
         assert not any(Path(cache_dir).rglob("*.o")), "mode 0 wrote the AOT cache"
 
-        # A launch never builds: with no entry it traces, as mode 0 does.
-        miss, state = run_mode("1", cache_dir, child=child)
+        # Told not to build, a launch with no entry traces, as mode 0 does.
+        off = {"AITER_FLYDSL_AOT_RUNTIME_BUILD": "0"}
+        miss, state = run_mode("1", cache_dir, off, child=child)
         for name, s in state.items():
             assert s["entries"] == s["jit"] == 2, f"{name}: two misses: {s}"
             assert s["builds"] == 0, f"{name} built at a launch: {s}"
         assert not any(Path(cache_dir).rglob("*.o")), "a launch wrote the AOT cache"
 
-        # The prebuild: the same calls under COMPILE_ONLY export every entry.
-        _, state = run_mode("1", cache_dir, {"COMPILE_ONLY": "1"}, child=child)
+        # By default it builds the entries it misses, for the next process.
+        built_run, state = run_mode("1", cache_dir, child=child)
         for name, s in state.items():
-            assert s["builds"] == 2, f"{name} prebuild: {s}"
+            assert s["builds"] == 2 and s["jit"] == 0, f"{name} launch build: {s}"
         built = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
+        assert built, "a launch built no entry"
 
         hit, state = run_mode("1", cache_dir, child=child)
         for name, s in state.items():
@@ -1335,7 +1564,9 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
         after = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
         assert after == built, "aot hit rewrote the AOT cache"
 
-    assert jit == miss == hit, f"outputs differ:\n{jit}\n{miss}\n{hit}"
+    assert (
+        jit == miss == built_run == hit
+    ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}"
 
 
 if __name__ == "__main__":

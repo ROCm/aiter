@@ -7,8 +7,9 @@ Each mode runs in a fresh process, because trace cost only shows there:
 
 * ``jit``: ``AITER_FLYDSL_AOT_CACHE=0``. FlyDSL traces every config, even
   when its own disk cache is warm.
-* ``aot miss``: ``=1`` with an empty cache directory. Traces, as ``jit``
-  does, and writes nothing. A ``COMPILE_ONLY`` run then prebuilds the entries.
+* ``aot miss``: ``=1`` with an empty cache directory and
+  ``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``. Traces, as ``jit`` does, and writes
+  nothing. A ``COMPILE_ONLY`` run then prebuilds the entries.
 * ``aot hit``: ``=1`` again on the same directory. Loads the ``.o`` with
   ``flyc.load_module``, no trace.
 * ``aot verify``: ``=verify`` on the same directory. Re-traces each hit and
@@ -21,7 +22,8 @@ test skips with a FlyDSL that has no ``flyc.load_module``, where every mode
 would run the JIT.
 
 It also checks that another value of a declared variable selects other
-entries.
+entries, and that a launch builds those it misses (``aot launch build``),
+which the next process hits.
 """
 
 import argparse
@@ -106,6 +108,8 @@ def child(cases):
     # cache declares.
     cache = gemm_kernels._preshuffle_launcher.aot_cache
     cache._env = (*cache._env, TEST_ENV)
+    # As declared before the kernels were imported.
+    cache._env_at_import = cache._variables()
     factories = 0
     compile_fn = gemm_kernels._get_compile_fn
 
@@ -196,8 +200,9 @@ def check_paths(cache_dir, cases):
     assert state["traces"] == n, f"mode 0 did not trace every case: {state}"
     assert not cache_files(cache_dir), "mode 0 wrote the AOT cache"
 
-    # A process that launches never builds: a miss traces, as mode 0 does.
-    RESULTS["aot miss"], state = run_mode("1", cache_dir, cases)
+    # Told not to build, a process that launches traces a miss, as mode 0 does.
+    no_build = {"AITER_FLYDSL_AOT_RUNTIME_BUILD": "0"}
+    RESULTS["aot miss"], state = run_mode("1", cache_dir, cases, no_build)
     assert state["jit"] == state["entries"] > 0, f"aot miss: {state}"
     assert state["builds"] == 0, f"aot miss built an entry: {state}"
     assert not cache_files(cache_dir), "a launch wrote the AOT cache"
@@ -227,9 +232,19 @@ def check_paths(cache_dir, cases):
     assert cache_files(cache_dir) == built, "aot verify rewrote the AOT cache"
 
     # Another value of a declared variable selects other entries: none here.
-    _, state = run_mode("1", cache_dir, cases, {TEST_ENV: "1"})
+    _, state = run_mode("1", cache_dir, cases, {TEST_ENV: "1", **no_build})
     assert state["jit"] == state["entries"] > 0, f"a declared variable hit: {state}"
     assert cache_files(cache_dir) == built, "a miss rewrote the AOT cache"
+
+    # By default a launch builds the entries it misses, for the next process.
+    RESULTS["aot launch build"], state = run_mode(
+        "1", cache_dir, cases, {TEST_ENV: "1"}
+    )
+    assert state["builds"] == entries and state["jit"] == 0, f"launch build: {state}"
+    assert len(cache_files(cache_dir)) == 2 * len(built), "a launch built no entry"
+    _, state = run_mode("1", cache_dir, cases, {TEST_ENV: "1"})
+    expected = {"entries": entries, "jit": 0, "builds": 0, "traces": 0, "factories": 0}
+    assert state == expected, f"what a launch built was not hit: {state}"
 
 
 def test_aot_cache():
