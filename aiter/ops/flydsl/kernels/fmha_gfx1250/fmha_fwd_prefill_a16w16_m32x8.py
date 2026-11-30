@@ -85,6 +85,10 @@ from .fmha_utils import (
     WMMA_M,
     PagedSpec,
     _alloc_lds,
+    WMMA_ISSUE_CYCLES,
+    _bar_arrive,
+    _nbar_declare,
+    _nbar_join,
     _bare_barrier,
     _block_m,
     _concat,
@@ -226,6 +230,43 @@ RESCALE_THRESHOLD = 8.0
 # and softmax's (m_prev - m_new) / fma(s, .., -m) never do -inf arithmetic (NaN).
 # exp2_fastmath(big_neg - real) still underflows to 0. Masked scores themselves stay -inf.
 BIG_NEG = -1.0e30
+
+# Hold each half's ring head out of its SIMD mate's wmma stream, via two named barriers
+# so the two events never share a rendezvous with each other or with the phase wall: id 1
+# is signalled by the leading half's gemm, id 2 by the lagging half's. Member count is the
+# whole workgroup -- 4 waves arrive, 4 arrive-and-wait.
+#
+# Only worth it where the gemm per KV tile dominates softmax. n_block does NOT cancel:
+# the peer reduces, corr, the m/d update and the rescale decision are per ROW, so a wider
+# block makes the gemm relatively heavier.
+#
+# OFF EVERYWHERE at 2.0. The supported (qk, v) pairs score 1.52 at 256/256, 1.14 at
+# 128/256 and 256/128, then 0.95 down to 0.39, and 256/256 -- the only pair a workable
+# threshold reached -- came out SLOWER with it on: +4.20% at sq=16384 (non-overlapping
+# ranges), +2.46% at sq=4096 inside noise, with all 768 correctness rows bit-identical.
+# Before lowering this below 1.52, re-fit the op counts against a phase-split trace and
+# find out where that 4% goes.
+NBAR_LO_WMMA, NBAR_HI_WMMA = 1, 2
+SOFTMAX_VALU_PER_ELEM = 5
+SOFTMAX_VALU_PER_ROW = 16
+RING_HEAD_BAR_MIN_RATIO = 2.0
+
+
+def _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles):
+    """Compile-time: does this shape want the ring-head named barriers?"""
+    wmma_cycles = (
+        WMMA_ISSUE_CYCLES
+        * num_q_tiles
+        * (
+            (v_hdim // WMMA_M) * (n_block // (2 * WMMA_N))
+            + (n_block // WMMA_N) * (qk_hdim // WMMA_K)
+        )
+    )
+    softmax_valu = num_q_tiles * (
+        SOFTMAX_VALU_PER_ELEM * n_block + SOFTMAX_VALU_PER_ROW
+    )
+    return wmma_cycles > RING_HEAD_BAR_MIN_RATIO * softmax_valu
+
 
 # Compile-time Q/K/V loader select. False = V1 (cluster_load_async), True = V2 (TDM,
 # HW OOB, far fewer address VGPRs). The two differ only in transport, so this picks a
@@ -1247,70 +1288,150 @@ def _hi_tdm_pipeline(tensorcnt):
     return groups
 
 
-def _tdm_tap(desc):
+def _gemm_tap(desc=None, signal_bar=None):
     """The gemm's free-WMMA-slot scheduler, as ``(tap, user_data)`` for ``_pv_qk_gemm``.
 
-    One tap owns every inter-wmma gap. Where the ring says it is owed a refill the tap
-    issues it and the gap is spent; the gaps left over are free, and this is what goes in
-    them, in order per copy:
+    ONE tap owns every inter-wmma gap, and every duty it can place is a PLAN: a list of
+    thunks plus a counter, drained in priority order against the gap's cycle budget.
+    A wmma owns the SIMD for ``wmma_cycles``, so a gap fits roughly that much work.
 
-      * one descriptor build STEP per free gap, never more, so no WMMA is asked to hide
-        more than ``_TDM_SALU_PER_SLOT`` SALU (see ``_tdm_load_view_builders`` for where
-        the chain comes apart);
-      * then that copy's ``tensor_load``, at the first free gap at least
-        ``_TDM_ISSUE_GAP`` gaps after its last build step.
+      1. ``refill`` -- the ring's own loads. Sourced from ``user_data["ring_due"]``
+         rather than a thunk list, because the closure is built per fragment inside
+         ``_ring_drive``; the tap only COUNTS them, against ``num_refill_bursts``, so it
+         knows when the last ds_load has entered the wmma stream.
+      2. ``tdm`` -- one descriptor build STEP per free gap, never more, so no WMMA is
+         asked to hide more than ``_TDM_SALU_PER_SLOT`` SALU (see
+         ``_tdm_load_view_builders`` for where the chain comes apart); then that copy's
+         ``tensor_load``, at the first free gap at least ``_TDM_ISSUE_GAP`` gaps after
+         its last build step.
+      3. ``barrier`` -- the arrive, which may only go in a gap after duty 1 is finished.
 
     Placement is by source order, so the scheduler is not involved and the ring pays no
-    fence or wait depth for it. Returns ``(None, None)`` for a descriptor with no TDM
-    copies (the V1 async transport), leaving the ring's own placement exactly as it was.
+    fence or wait depth for it. Returns ``(None, None)`` with no duty at all;
+    ``user_data["has_tdm"]`` tells the caller whether the tap took the TDM copies, since
+    if it did not the caller must still issue them eagerly, and
+    ``user_data["barrier_signal"]["done_cnt"]`` whether the arrive was placed.
     """
-    if desc is None or desc.tensorcnt == 0:
+    has_tdm = desc is not None and desc.tensorcnt > 0
+    if not has_tdm and signal_bar is None:
         return None, None
 
     # (copy, step) in issue order. ``step is None`` is the load; ``step == "tail"`` emits
     # nothing and only declares the second half of the preceding chain's SALU split.
-    plan = []
-    for k in range(desc.tensorcnt):
-        for step in range(desc.num_build_steps(k)):
-            plan.append((k, step))
-            if PVQK_USE_SCHED_GROUPS:
-                # Only meaningful with a group description to carry it: on its own a tail
-                # entry just burns a free slot, which MOVES the load for no reason.
-                plan.append((k, "tail"))
-        plan.append((k, None))
+    tdm_entries = []
+    if has_tdm:
+        for k in range(desc.tensorcnt):
+            for step in range(desc.num_build_steps(k)):
+                tdm_entries.append((k, step))
+                if PVQK_USE_SCHED_GROUPS:
+                    # Only meaningful with a group description to carry it: on its own a
+                    # tail entry just burns a free slot, which MOVES the load for no
+                    # reason.
+                    tdm_entries.append((k, "tail"))
+            tdm_entries.append((k, None))
 
-    def tap(w, prev_cycles, next_cycles, ud):
-        if ud["ring_due"] is not None:
-            ud["ring_due"]()
-            ud["emitted"] = True
-            return
-        if ud["done"] >= len(plan):
-            return
-        copy, step = plan[ud["done"]]
-        if step is None and w < ud["ready_at"]:
-            # The load is next but its address chain is still too fresh: leave the gap
-            # empty rather than eat the bubble.
-            return
-        if step is None:
-            desc.async_load_one(copy)
-            ud["groups"].append((_SG_LDSDMA, 1))
-        elif step == "tail":
-            # Nothing to emit -- this gap's share of the previous chain is already in the
-            # instruction stream, and the group description is what moves it here.
-            ud["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[1]))
-        else:
-            desc.build_step(copy, step)
-            ud["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[0]))
-            ud["ready_at"] = w + _TDM_ISSUE_GAP
-        ud["done"] += 1
-        ud["emitted"] = True
+    def _tdm_thunk(entry):
+        copy, step = entry
+
+        def run(user_data):
+            if step is None:
+                desc.async_load_one(copy)
+                user_data["groups"].append((_SG_LDSDMA, 1))
+            elif step == "tail":
+                # Nothing to emit -- this gap's share of the previous chain is already in
+                # the instruction stream; the group description is what moves it here.
+                user_data["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[1]))
+            else:
+                desc.build_step(copy, step)
+                user_data["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[0]))
+                user_data["ready_at"] = user_data["w"] + _TDM_ISSUE_GAP
+
+        return run
+
+    tdm_plan = [_tdm_thunk(e) for e in tdm_entries]
+
+    def _barrier_thunk(user_data):
+        _bar_arrive(signal_bar)
+        user_data["groups"].append((_SG_SALU, 1))
+
+    barrier_signal_plan = [_barrier_thunk] if signal_bar is not None else []
+
+    def _tdm_gate(w, user_data):
+        """Hold a tensor_load back until its address chain is _TDM_ISSUE_GAP gaps old."""
+        done = user_data["tdm"]["done_cnt"]
+        if done >= len(tdm_entries):
+            return False
+        return not (tdm_entries[done][1] is None and w < user_data["ready_at"])
+
+    def _barrier_gate(w, user_data):
+        """Only once the ring has issued its last refill: that is the first point at
+        which no further ds_load of ours enters the wmma stream. Read from the ring's
+        own ``ring_refilling`` rather than recomputed from burst counts here -- the
+        cadence lives in ``_ring_drive`` and a second copy of it would drift."""
+        return not user_data.get("ring_refilling", True)
+
+    def do_template(w, name, plan, gate, prev_cycles, next_cycles, user_data):
+        """Drain ``plan`` into this gap while its cycle budget lasts. Returns the cycles
+        consumed. A wmma owns the SIMD for WMMA_ISSUE_CYCLES, so that is one slot."""
+        remaining_cycles = prev_cycles
+        done_cnt = user_data[name]["done_cnt"]
+        while remaining_cycles > 0 and done_cnt < len(plan):
+            if gate is not None and not gate(w, user_data):
+                break
+            plan[done_cnt](user_data)
+            done_cnt += 1
+            remaining_cycles -= WMMA_ISSUE_CYCLES
+            user_data["emitted"] = True
+        user_data[name]["done_cnt"] = done_cnt
+        return prev_cycles - remaining_cycles
+
+    def tap(w, prev_cycles, next_cycles, user_data):
+        user_data["w"] = w
+        # Refill is the ring's own cadence: the closure is built per fragment inside
+        # _ring_drive and offered here, so this duty is a one-entry plan rather than a
+        # prebuilt list. The tap still COUNTS the bursts, which is what lets the barrier
+        # gate know the last ds_load has gone out.
+        consumed_cycles = 0
+        if user_data["ring_due"] is not None:
+            # NOT via do_template: that keeps a persistent done_cnt per plan, which only
+            # makes sense for a fixed list. The refill closure is new each fragment, so
+            # a one-entry plan would be "already drained" from the second burst on and
+            # every later refill would be silently dropped.
+            user_data["ring_due"]()
+            user_data["refill"]["done_cnt"] += 1
+            user_data["emitted"] = True
+            consumed_cycles += WMMA_ISSUE_CYCLES
+        if consumed_cycles < prev_cycles:
+            consumed_cycles += do_template(
+                w,
+                "tdm",
+                tdm_plan,
+                _tdm_gate,
+                prev_cycles - consumed_cycles,
+                next_cycles,
+                user_data,
+            )
+        if consumed_cycles < prev_cycles:
+            consumed_cycles += do_template(
+                w,
+                "barrier_signal",
+                barrier_signal_plan,
+                _barrier_gate,
+                prev_cycles - consumed_cycles,
+                next_cycles,
+                user_data,
+            )
 
     return tap, {
-        "done": 0,
+        "refill": {"done_cnt": 0},
+        "tdm": {"done_cnt": 0},
+        "barrier_signal": {"done_cnt": 0},
+        "w": 0,
         "ready_at": 0,
         "ring_due": None,
         "emitted": False,
         "groups": [],
+        "has_tdm": has_tdm,
     }
 
 
@@ -1474,6 +1595,12 @@ def _attention_core_multi_kv_tiles(
     # gemm ring produces and consumes them one at a time.
     _q_state_slots = 2 + 1 + num_kv_frags
     _is_lagging_softmax = not warp_type.is_lo
+    _split_bar = _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles)
+    if _split_bar:
+        # A wave has ONE namedBarId and `s_barrier_wait` always targets it -- the
+        # immediate only picks named-vs-workgroup, not which named barrier. So join
+        # exactly the barrier this half waits on; signals may target either id unjoined.
+        _nbar_join(NBAR_HI_WMMA if warp_type.is_lo else NBAR_LO_WMMA)
     # Only a wmma-paced leading half carries P already narrowed; everything else keeps
     # the f32 carry and narrows at the top of the consuming body.
     _carry_narrow = _is_wmma_bound and not _is_lagging_softmax
@@ -1852,6 +1979,8 @@ def _attention_core_multi_kv_tiles(
             # A USE anchors; sched_barrier does not.
             _keepalive(v_curr + k_curr)
             p_f32, m_new_list, d_new_list, o_resc = _softmax_phase(carry_prev, o_acc)
+            if _split_bar:
+                _bare_barrier(NBAR_LO_WMMA)  # event 1
             # softmax-paced: head first, so the narrowing runs in its shadow rather
             # than behind it. wmma-paced: narrow first, so the head's ds_loads are the
             # last thing before the barrier and do not sit across the v_cvt run.
@@ -1867,6 +1996,9 @@ def _attention_core_multi_kv_tiles(
                 # sink every v_cvt_pk_bf16_f32 into the gemm and interleave it with WMMA.
                 _keepalive([v for pt in p_list for v in pt])
             _phase_barrier()
+            _bar_tap, _bar_ud = _gemm_tap(
+                signal_bar=NBAR_HI_WMMA if _split_bar else None
+            )
             o_out, s_acc = _pv_qk_gemm(
                 v_emit=_v_emit,
                 k_emit=_k_emit,
@@ -1878,7 +2010,14 @@ def _attention_core_multi_kv_tiles(
                 warp_type=warp_type,
                 o_acc_list=o_resc,
                 head=pvqk_head,
+                tap=_bar_tap,
+                user_data=_bar_ud,
             )
+            if _split_bar and not _bar_ud["barrier_signal"]["done_cnt"]:
+                # The tap places the arrive in the first free gap past the last refill.
+                # A gemm that refills to its final gap leaves none, and a missing arrive
+                # is a hang, not a slowdown -- so guarantee it here.
+                _bar_arrive(NBAR_HI_WMMA)
             carry_next = s_acc
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             head_next = []
@@ -1900,8 +2039,10 @@ def _attention_core_multi_kv_tiles(
             rocdl.sched_barrier(0)
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             pvqk_head = _pvqk_head()
-            _tap, _tap_data = _tdm_tap(prefetch_desc)
-            if _tap is None:
+            _tap, _tap_data = _gemm_tap(
+                prefetch_desc, NBAR_LO_WMMA if _split_bar else None
+            )
+            if _tap_data is None or not _tap_data["has_tdm"]:
                 prefetch_desc.async_load()
             o_acc, s_list = _pv_qk_gemm(
                 v_emit=_v_emit,
@@ -1919,6 +2060,11 @@ def _attention_core_multi_kv_tiles(
                 unfence=PVQK_UNFENCE_GEMM,
                 describe=PVQK_USE_SCHED_GROUPS,
             )
+            # As on the lagging half: a missing arrive is a hang, not a slowdown.
+            if _split_bar and not (
+                _tap_data and _tap_data["barrier_signal"]["done_cnt"]
+            ):
+                _bar_arrive(NBAR_LO_WMMA)
             _phase_barrier()
             # Ahead of softmax: nothing here consumes it, so the whole softmax covers
             # the kmcnt wait the next body's descriptor build opens with.
@@ -1941,6 +2087,8 @@ def _attention_core_multi_kv_tiles(
             # at the top of the next body, instead of in this body's tail.
             head_next = []
             if _num_head_carry:
+                if _split_bar:
+                    _bare_barrier(NBAR_HI_WMMA)  # event 2
                 _v_next = v_mgr.ds_ptrs_from_addrs(_vaddr_gen[1])
                 head_next = _issue_head(
                     lambda j: v_mgr.load_one_to_reg(_v_next, j), 0, _num_head_carry
@@ -2859,6 +3007,10 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
+                    if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                        # Once per kernel: a second declaration renumbers the ids.
+                        _nbar_declare(2, NUM_WAVES)
+                        _bare_barrier()
                     # One traced copy of Q's load and the first KV tiles, outside the
                     # warp-type branch; the two halves differ only under its own branches.
                     _prologue = _attention_prologue(
@@ -3019,6 +3171,10 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
+                    if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                        # Once per kernel: a second declaration renumbers the ids.
+                        _nbar_declare(2, NUM_WAVES)
+                        _bare_barrier()
                     # One traced copy of Q's load and the first KV tiles, outside the
                     # warp-type branch; the two halves differ only under its own branches.
                     _prologue = _attention_prologue(
@@ -3160,6 +3316,10 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                 warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
             )
         else:
+            if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                # Once per kernel: a second declaration renumbers the ids.
+                _nbar_declare(2, NUM_WAVES)
+                _bare_barrier()
             # One traced copy of Q's load and the first KV tiles, outside the
             # warp-type branch; the two halves differ only under its own branches.
             _prologue = _attention_prologue(
