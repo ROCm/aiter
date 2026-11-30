@@ -404,6 +404,13 @@ def _check_geometry(fmt, d_qk, kv_lora_rank, qk_rope_head_dim):
         )
 
 
+@functools.lru_cache(maxsize=64)
+def _table_indptr(num_queries, width, device):
+    """kv_indptr of a [num_queries, width] index table."""
+    rows = torch.arange(num_queries + 1, dtype=torch.int32, device=device)
+    return rows * width
+
+
 def _check_index_stream(indptr, indices, num_queries, device, what=""):
     """Both are flat integer tensors, so only the length of indptr can catch a
     swapped pair. No device reads."""
@@ -726,14 +733,15 @@ _H64_ROW = 576
 _H64_TOPK = 2048
 
 
-def _h64_decode_config(q, cache, block_size, kv_indices, out) -> dict | None:
+def _h64_decode_config(q, cache, block_size, table_width, out) -> dict | None:
     """The "_sparse_mla_fp8_h64" config for this call, or None when the 64-head
     kernels do not take it. It reads host metadata only, so it is safe under graph capture.
     """
     C, H, row = q.shape
     if H != _H64_HEADS or row != _H64_ROW or not q.is_contiguous():
         return None
-    if kv_indices.numel() != C * _H64_TOPK:
+    # only a [C, 2048] table proves that no row holds more than 2048 indices
+    if table_width != _H64_TOPK:
         return None
     if block_size != 1 or cache.ndim != 2 or cache.stride() != (row, 1):
         return None
@@ -763,7 +771,7 @@ def _h64_rows() -> dict:
 
 
 def _sparse_mla_fwd_gfx950_fp8_h64(
-    q, q_scale, cache, kv_scale, kv_indptr, kv_indices, softmax_scale, out, cfg
+    q, q_scale, cache, kv_scale, kv_indices, softmax_scale, out, cfg
 ):
     """64-head fp8 decode: one partials launch and one merge launch, with the
     per-row knobs of cfg (see _h64_decode_config). Returns out."""
@@ -776,7 +784,7 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
     pc, mc = cfg["partials"], cfg["merge"]
     if not buffer_cache and not narrow_ok and pc.get("NARROW_FORM"):
         pc = {**pc, "NARROW_FORM": 0}
-    args = (q, kv, kv_indices, kv_indptr)
+    args = (q, kv, kv_indices)
     scales = (float(softmax_scale), q_scale, kv_scale)
     out_args = (out, kv_scale, out.stride(0), out.stride(1))
     f32 = torch.float32
@@ -859,7 +867,7 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
 def sparse_mla_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
-    kv_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor | None,
     kv_indices: torch.Tensor,
     softmax_scale: float,
     *,
@@ -926,8 +934,11 @@ def sparse_mla_fwd(
         qk_rope_head_dim: width of the appended rope. 0 means rope-free, and
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
-        kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indptr: [C + 1] int32 prefix sum of per-query index counts. It is
+            not read, and can be None, when kv_indices is a table.
+        kv_indices: flat int32 GLOBAL slot ids into the pool, or a [C, K] int32
+            table: row c holds the ids of query c, padded with -1
+            (has_invalid=True).
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -936,10 +947,8 @@ def sparse_mla_fwd(
             instead of launching the combine.
         has_invalid: index stream carries -1 sentinels (masked out). Default
             False. On gfx950, a 64-head decode with fp8 q, an fp8_scalar
-            cache, fp8 dots and C * 2048 indices (a -1-padded [C, 2048] top-k
-            table) runs dedicated kernels for the C in the
-            "_sparse_mla_fp8_h64" config. There, no row may hold more than
-            2048 indices.
+            cache, fp8 dots and a [C, 2048] kv_indices table runs dedicated
+            kernels for the C in the "_sparse_mla_fp8_h64" config.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -1001,6 +1010,17 @@ def sparse_mla_fwd(
         fmt,
     )
     _check_geometry(fmt, d_qk, kv_lora_rank, qk_rope_head_dim)
+    table_width = None
+    if torch.is_tensor(kv_indices) and kv_indices.ndim == 2:
+        # a [C, K] table: row c is query c's list, so the rows are K wide
+        if kv_indices.shape[0] != num_queries:
+            raise ValueError(
+                f"a kv_indices table must have C = {num_queries} rows, got "
+                f"{tuple(kv_indices.shape)}"
+            )
+        table_width = kv_indices.shape[1]
+        kv_indices = kv_indices.reshape(-1)
+        kv_indptr = _table_indptr(num_queries, table_width, q.device)
     _check_index_stream(kv_indptr, kv_indices, num_queries, q.device)
     if attn_sink is not None and attn_sink.numel() != num_heads:
         raise ValueError(
@@ -1132,14 +1152,13 @@ def sparse_mla_fwd(
         and kv_splits is None
         and not (skip_reduce or return_lse or has_sink or has_extra or epilogue)
     ):
-        cfg = _h64_decode_config(q, cache, block_size, kv_indices, out)
+        cfg = _h64_decode_config(q, cache, block_size, table_width, out)
         if cfg is not None:
             out = _sparse_mla_fwd_gfx950_fp8_h64(
                 q,
                 q_scale,
                 cache,
                 kv_scale,
-                kv_indptr,
                 kv_indices,
                 softmax_scale,
                 out,

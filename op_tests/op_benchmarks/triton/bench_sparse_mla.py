@@ -115,7 +115,7 @@ def build_case(
     Every sequence owns its own slice of the pool, so there is no cross-request
     KV sharing to inflate the cache hit rate. Per-token KV length is
     min(pos + 1, topk), which is what the index converter emits. padded: each
-    token's list is a topk-wide row padded with -1 (has_invalid=True).
+    token's list is a row of a [C, topk] table padded with -1 (has_invalid=True).
     """
     torch.manual_seed(0)
     gen = torch.Generator(device=device).manual_seed(1)
@@ -151,6 +151,8 @@ def build_case(
             lens.append(row.numel())
 
     indices = torch.cat(rows)
+    if padded:
+        indices = indices.view(len(lens), topk)  # a [C, topk] table
     indptr = torch.zeros(len(lens) + 1, dtype=torch.int32, device=device)
     indptr[1:] = torch.tensor(lens, dtype=torch.int32, device=device).cumsum(0)
 
@@ -320,7 +322,7 @@ def main():
     parser.add_argument(
         "--has_invalid",
         action="store_true",
-        help="pass each token's indices as a topk-wide row padded with -1",
+        help="pass the indices as a [C, topk] table padded with -1",
     )
     parser.add_argument(
         "--no_flush_l2",

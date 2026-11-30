@@ -226,7 +226,6 @@ def _panel_products_refill(
     numerator1,
     Cache,
     Slots,
-    count,
     split,
     TOPK: gl.constexpr,
     WIDTH: gl.constexpr,
@@ -244,7 +243,7 @@ def _panel_products_refill(
         values0 = cache0.slice(slab * 64, 64, dim=0).load(rhs).to(PV_DTYPE)
         values1 = cache1.slice(slab * 64, 64, dim=0).load(rhs).to(PV_DTYPE)
         refill_keys = split * 512 + 256 + slab * 64 + keys
-        slots = gl.load(Slots + refill_keys, refill_keys < count, -1)
+        slots = gl.load(Slots + refill_keys)
         valid = slots >= 0
         next0 = _gather_cache(
             Cache,
@@ -344,7 +343,6 @@ def _attention_split(
     Query,
     Cache,
     Slots,
-    Indptr,
     Partial,
     Stats,
     scale,
@@ -369,9 +367,7 @@ def _attention_split(
     REFILL: gl.constexpr = False,
 ):
     row, head_block, split = (gl.program_id(0), gl.program_id(1), gl.program_id(2))
-    start = gl.load(Indptr + row)
-    count = gl.load(Indptr + row + 1) - start
-    Slots = Slots + start
+    Slots = Slots + row * TOPK
     scale = scale * gl.load(QScale) * gl.load(KScale)
     if PACK_STATS:
         Stats = Partial.to(gl.pointer_type(gl.float32))
@@ -438,7 +434,7 @@ def _attention_split(
         numerator1 = gl.zeros((HEAD_TILE, 256), gl.float32, matrix)
     for tile in gl.static_range(TILES):
         indices = (split * TILES + tile) * 256 + key_offsets
-        slot = gl.load(Slots + indices, indices < count, -1)
+        slot = gl.load(Slots + indices)
         valid = slot >= 0
         if PANEL_CACHE:
             panel_channels = gl.arange(0, 256, gl.SliceLayout(0, load_layout))
@@ -476,9 +472,7 @@ def _attention_split(
         rope_keys = (split * TILES + tile) * 256 + gl.arange(
             0, 256, gl.SliceLayout(0, direct_rope_layout)
         )
-        rope_slots = gl.load(
-            Slots + rope_keys, (rope_keys < TOPK) & (rope_keys < count), -1
-        )
+        rope_slots = gl.load(Slots + rope_keys, rope_keys < TOPK, -1)
         rope_valid = rope_slots >= 0
         rope_mask = rope_valid[None, :] & (rope_channels[:, None] < WIDTH - VALUE)
         rope = _gather_cache(
@@ -535,7 +529,7 @@ def _attention_split(
         score_keys = (split * TILES + tile) * 256 + gl.arange(
             0, 256, gl.SliceLayout(0, matrix)
         )
-        score_slots = gl.load(Slots + score_keys, score_keys < count, -1)
+        score_slots = gl.load(Slots + score_keys)
         valid_scores = score_slots >= 0
         scores = gl.where(valid_scores[None, :], scores, -float("inf"))
         if HEAD_TILE == 64:
@@ -618,7 +612,6 @@ def _attention_split(
                     numerator1,
                     Cache,
                     Slots,
-                    count,
                     split,
                     TOPK,
                     WIDTH,

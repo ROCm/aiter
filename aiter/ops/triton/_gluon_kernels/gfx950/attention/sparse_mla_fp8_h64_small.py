@@ -13,10 +13,9 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 @gluon.jit
-def _row_slots(Slots, Indptr, row):
-    """-> (pointer to the row's first index, the row's index count)."""
-    start = gl.load(Indptr + row)
-    return Slots + start, gl.load(Indptr + row + 1) - start
+def _row_slots(Slots, row):
+    """-> pointer to row's 2048 indices in the [C, 2048] table."""
+    return Slots + row * 2048
 
 
 @gluon.jit
@@ -28,11 +27,12 @@ def _load_cache(KV, offset, mask, BUFFER_CACHE: gl.constexpr):
 
 
 @gluon.jit
-def _load_slots(Slots, count, key, layout: gl.constexpr, BUFFER_SLOTS: gl.constexpr):
+def _load_slots(Slots, key, layout: gl.constexpr, BUFFER_SLOTS: gl.constexpr):
     if BUFFER_SLOTS:
-        return gl.amd.cdna4.buffer_load(Slots, key, key < count, -1)
+        mask = gl.full(key.shape, True, gl.int1, layout)
+        return gl.amd.cdna4.buffer_load(Slots, key, mask, -1)
     else:
-        return gl.load(Slots + key, key < count, -1)
+        return gl.load(Slots + key)
 
 
 @gluon.jit
@@ -183,7 +183,6 @@ def _attention_partials(
     Q,
     KV,
     Slots,
-    Indptr,
     Partial,
     Stats,
     Scale,
@@ -231,7 +230,6 @@ def _attention_partials(
             Q,
             KV,
             Slots,
-            Indptr,
             Partial,
             Stats,
             Scale,
@@ -273,14 +271,13 @@ def _attention_partials(
         )
         layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
         key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, layout)
-        row_slots, count = _row_slots(Slots, Indptr, row)
-        slot = gl.load(row_slots + key, key < count, -1)
+        row_slots = _row_slots(Slots, row)
+        slot = gl.load(row_slots + key)
         if gl.sum((slot >= 0).to(gl.int32), 0) > 0:
             _attention_body(
                 Q,
                 KV,
                 Slots,
-                Indptr,
                 Partial,
                 Stats,
                 Scale,
@@ -327,7 +324,6 @@ def _attention_body(
     Q,
     KV,
     Slots,
-    Indptr,
     Partial,
     Stats,
     Scale,
@@ -366,7 +362,7 @@ def _attention_body(
     row, split, head_group = _coordinates(
         SPLITS, HEAD_BLOCK, SPLIT_MAJOR_GRID, FLAT_ROWS, FLAT_ASSUME
     )
-    row_slots, count = _row_slots(Slots, Indptr, row)
+    row_slots = _row_slots(Slots, row)
     rope_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [4, 1], [1, 0])
     qk_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
@@ -387,9 +383,7 @@ def _attention_body(
     )
     rr = gl.arange(0, ROPE_BLOCK, layout=gl.SliceLayout(0, rope_layout))
     BUFFER_SLOTS: gl.constexpr = HEAD_BLOCK == 8 or KEY_BLOCK == 128
-    slot = _load_slots(
-        row_slots, count, key, gl.SliceLayout(1, rope_layout), BUFFER_SLOTS
-    )
+    slot = _load_slots(row_slots, key, gl.SliceLayout(1, rope_layout), BUFFER_SLOTS)
     valid = slot >= 0
     if NATIVE_SCORES:
         score_layout: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [1, 4], [0, 1])
@@ -404,9 +398,7 @@ def _attention_body(
             [KEY_BLOCK // 64], [64], [4], [0]
         )
         presence_key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, presence_layout)
-        presence = (
-            _load_slots(row_slots, count, presence_key, presence_layout, True) >= 0
-        )
+        presence = _load_slots(row_slots, presence_key, presence_layout, True) >= 0
         populated = gl.sum(presence.to(gl.int32), 0) > 0
     if populated:
         latent_query, rope_query = _load_query(
@@ -421,7 +413,6 @@ def _attention_body(
             value_linear = _stage_cache_async(
                 KV,
                 row_slots,
-                count,
                 split,
                 KEY_BLOCK,
                 PV_BLOCK,
@@ -439,7 +430,6 @@ def _attention_body(
             value_linear = _stage_cache_async(
                 KV,
                 row_slots,
-                count,
                 split,
                 KEY_BLOCK,
                 PV_BLOCK,
@@ -449,7 +439,7 @@ def _attention_body(
             )
         elif not STAGE_IN_BUFFER_STAGER:
             value_linear = _stage_wide_cache_async(
-                KV, row_slots, count, split, KEY_BLOCK, PV_BLOCK, NARROW_FORM
+                KV, row_slots, split, KEY_BLOCK, PV_BLOCK, NARROW_FORM
             )
         value_shared = relayout(
             value_linear,
@@ -473,7 +463,7 @@ def _attention_body(
         )
         if BUFFER_CACHE:
             present = _score_presence(
-                row_slots, count, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
+                row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
             )
         if not LATE_QUERY_READ:
             q_dot, qr_dot = _query_operands(
@@ -513,7 +503,7 @@ def _attention_body(
         scores = gl.convert_layout(scores, score_layout) * Scale
         if not BUFFER_CACHE:
             present = _score_presence(
-                row_slots, count, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
+                row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
             )
         probability, maximum, denominator = _split_softmax(scores, present)
         p_high_dot, p_low_dot = _probability_operands(probability, pv_layout, PACKED_PV)
@@ -1017,7 +1007,6 @@ def _query_operands(
 @gluon.jit
 def _score_presence(
     Slots,
-    count,
     split,
     KEY_BLOCK: gl.constexpr,
     score_layout: gl.constexpr,
@@ -1026,17 +1015,13 @@ def _score_presence(
     key = split * KEY_BLOCK + gl.arange(
         0, KEY_BLOCK, layout=gl.SliceLayout(0, score_layout)
     )
-    return (
-        _load_slots(Slots, count, key, gl.SliceLayout(0, score_layout), BUFFER_SLOTS)
-        >= 0
-    )
+    return _load_slots(Slots, key, gl.SliceLayout(0, score_layout), BUFFER_SLOTS) >= 0
 
 
 @gluon.jit
 def _stage_cache_async(
     KV,
     Slots,
-    count,
     split,
     KEY_BLOCK: gl.constexpr,
     PV_BLOCK: gl.constexpr,
@@ -1056,7 +1041,6 @@ def _stage_cache_async(
         row_key = physical_row % KEY_BLOCK
         row_slot = _load_slots(
             Slots,
-            count,
             split * KEY_BLOCK + row_key,
             gl.SliceLayout(1, gather_layout),
             True,
@@ -1081,9 +1065,7 @@ def _stage_cache_async(
         key = physical // PV_BLOCK % KEY_BLOCK
         column = physical % PV_BLOCK ^ key % (PV_BLOCK // 16) * 16
         column += physical // (KEY_BLOCK * PV_BLOCK) * PV_BLOCK
-        slot = gl.load(
-            Slots + split * KEY_BLOCK + key, split * KEY_BLOCK + key < count, -1
-        )
+        slot = gl.load(Slots + split * KEY_BLOCK + key)
         offset = _cache_row_offset(slot, BUFFER_CACHE, False) + column
     offset = gl.max_contiguous(gl.multiple_of(offset, 16), 16)
     flat = gl.allocate_shared_memory(
@@ -1127,7 +1109,6 @@ def _stage_cache_async(
 def _stage_wide_cache_async(
     KV,
     Slots,
-    count,
     split,
     KEY_BLOCK: gl.constexpr,
     PV_BLOCK: gl.constexpr,
@@ -1138,7 +1119,7 @@ def _stage_wide_cache_async(
     key = physical // PV_BLOCK % KEY_BLOCK
     column = physical % PV_BLOCK ^ key % (PV_BLOCK // 16) * 16
     column += physical // (KEY_BLOCK * PV_BLOCK) * PV_BLOCK
-    slot = gl.load(Slots + split * KEY_BLOCK + key, split * KEY_BLOCK + key < count, -1)
+    slot = gl.load(Slots + split * KEY_BLOCK + key)
     if NARROW_FORM:
         offset = (
             (gl.maximum(slot, 0) if NARROW_FORM == 1 else slot).to(gl.uint32) * 576

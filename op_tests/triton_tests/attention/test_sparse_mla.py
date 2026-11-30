@@ -673,10 +673,9 @@ def test_sparse_mla_fp8_h64_decode(C, draw):
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, draw, seed=C)
     if C > 1:
         ids[1] = -1  # a row with no key comes out 0
-    idx = ids.flatten()
-    assert smd._h64_decode_config(q8, cache, 1, idx, None) is not None
+    assert smd._h64_decode_config(q8, cache, 1, 2048, None) is not None
     out, lse = sparse_mla_fwd(
-        q8, cache, ptr, idx, sm, kv_scale=ks, has_invalid=True,
+        q8, cache, None, ids, sm, kv_scale=ks, has_invalid=True,
         dot_precision="fp8", q_scale=q_scale,
     )  # fmt: skip
     assert lse is None and out.shape == (C, 64, KV_LORA)
@@ -704,10 +703,9 @@ def test_sparse_mla_fp8_h64_decode_big_pool(C, span):
     buffer_cache, narrow_ok = smd._h64_cache_forms(big)
     assert not buffer_cache and narrow_ok == (span == "2g")
     shifted = torch.where(ids >= 0, ids + (rows - live), ids)
-    idx = shifted.flatten()
-    assert smd._h64_decode_config(q8, big, 1, idx, None) is not None
+    assert smd._h64_decode_config(q8, big, 1, 2048, None) is not None
     out, lse = sparse_mla_fwd(
-        q8, big, ptr, idx, sm, kv_scale=ks, has_invalid=True,
+        q8, big, ptr, shifted, sm, kv_scale=ks, has_invalid=True,
         dot_precision="fp8", q_scale=q_scale,
     )  # fmt: skip
     del big
@@ -725,7 +723,7 @@ def test_sparse_mla_fp8_h64_decode_out_buffer():
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "benign")
     buf = torch.full((C, 64, KV_LORA + 64), 7.0, dtype=torch.bfloat16, device="cuda")
     out, _ = sparse_mla_fwd(
-        q8, cache, ptr, ids.flatten(), sm, kv_scale=ks, has_invalid=True,
+        q8, cache, ptr, ids, sm, kv_scale=ks, has_invalid=True,
         dot_precision="fp8", q_scale=q_scale, out=buf,
     )  # fmt: skip
     assert out.data_ptr() == buf.data_ptr() and (buf[..., KV_LORA:] == 7.0).all()
@@ -743,23 +741,39 @@ def test_sparse_mla_fp8_h64_decode_wide_out():
         pytest.skip(arch_info.gluon_dialect_supported()[1])
     C, sm = 8, 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "benign", pool=1 << 16)
-    idx = ids.flatten()
     pitch = (1 << 30) // (C - 1) + 1  # bf16 elements between rows
     base = torch.zeros(
         (C - 1) * pitch + 64 * KV_LORA, dtype=torch.bfloat16, device="cuda"
     )
     buf = base.as_strided((C, 64, KV_LORA), (pitch, KV_LORA, 1))
-    assert smd._h64_decode_config(q8, cache, 1, idx, None) is not None
-    assert smd._h64_decode_config(q8, cache, 1, idx, buf) is None
+    assert smd._h64_decode_config(q8, cache, 1, 2048, None) is not None
+    assert smd._h64_decode_config(q8, cache, 1, 2048, buf) is None
     out, _ = sparse_mla_fwd(
-        q8, cache, ptr, idx, sm, kv_scale=ks, has_invalid=True,
+        q8, cache, ptr, ids, sm, kv_scale=ks, has_invalid=True,
         dot_precision="fp8", q_scale=q_scale, out=buf,
     )  # fmt: skip
     e = rel_err(out, _h64_reference(q8, q_scale, cache, ks, ids, ptr, sm))
     assert e < 7e-2, f"wide out: rel-err {e:.3e}"
 
 
-@pytest.mark.parametrize("case", ["rows3", "bf16_q", "bf16_dots", "no_invalid"])
+def test_sparse_mla_fp8_h64_decode_uneven_rows():
+    """A flat list with C * 2048 indices and a row above 2048 indices keeps the
+    previous path, which reads the whole row."""
+    _skip_unless_supported("fp8", "tensor")
+    C, sm = 2, 0.0625
+    q8, q_scale, cache, ks, _, ids = _h64_inputs(C, "benign", pool=1 << 16)
+    idx = ids.flatten()
+    ptr = torch.tensor([0, C * 2048, C * 2048], dtype=torch.int32, device="cuda")
+    out, _ = sparse_mla_fwd(
+        q8, cache, ptr, idx, sm, kv_scale=ks, has_invalid=True,
+        dot_precision="fp8", q_scale=q_scale,
+    )  # fmt: skip
+    assert (out[1] == 0).all(), "a query with no key must come out 0"
+    e = rel_err(out, _h64_reference(q8, q_scale, cache, ks, ids, ptr, sm))
+    assert e < 7e-2, f"uneven rows: rel-err {e:.3e}"
+
+
+@pytest.mark.parametrize("case", ["rows3", "bf16_q", "bf16_dots", "no_invalid", "flat"])
 def test_sparse_mla_fp8_h64_decode_fallback(case):
     """Calls the 64-head decode kernels do not take keep the previous path."""
     _skip_unless_supported("fp8", "tensor")
@@ -768,7 +782,8 @@ def test_sparse_mla_fp8_h64_decode_fallback(case):
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "benign", pool=1 << 16)
     if case == "no_invalid":
         ids = torch.where(ids < 0, ids[:, :1], ids)
-    idx = ids.flatten()
+    # a flat index list does not prove the row bound, so it is not routed
+    idx = ids.flatten() if case == "flat" else ids
     q, kw = q8, {"dot_precision": "fp8", "q_scale": q_scale}
     if case == "bf16_q":
         q, kw = (q8.float() * q_scale).to(torch.bfloat16), {"dot_precision": "fp8"}
@@ -778,7 +793,10 @@ def test_sparse_mla_fp8_h64_decode_fallback(case):
         q.dtype == torch.float8_e4m3fn
         and kw["dot_precision"] == "fp8"
         and case != "no_invalid"
-        and smd._h64_decode_config(q, cache, 1, idx, None) is not None
+        and smd._h64_decode_config(
+            q, cache, 1, idx.shape[-1] if idx.ndim == 2 else None, None
+        )
+        is not None
     )
     assert not routed
     out, _ = sparse_mla_fwd(

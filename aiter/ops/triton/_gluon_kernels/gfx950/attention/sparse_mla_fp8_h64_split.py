@@ -287,7 +287,6 @@ def _prefetch_panel_value_products(
     PV_KEYS: gl.constexpr,
     Cache,
     Slots,
-    count,
     split,
     WIDTH: gl.constexpr,
     TOPK: gl.constexpr,
@@ -306,7 +305,7 @@ def _prefetch_panel_value_products(
             keys = (split * 2 + 1) * 256 + gl.arange(
                 0, 256, gl.SliceLayout(1, load_layout)
             )
-            slot = gl.load(Slots + keys, keys < count, -1)
+            slot = gl.load(Slots + keys)
             valid = slot >= 0
             if CACHE_BUFFER:
                 base = gl.maximum(slot, 0) * WIDTH
@@ -369,7 +368,6 @@ def _attention_split(
     Query,
     Cache,
     Slots,
-    Indptr,
     Partial,
     Stats,
     scale,
@@ -393,9 +391,7 @@ def _attention_split(
     EARLY_STATS_PLAIN: gl.constexpr = False,
 ):
     row, head_block, split = (gl.program_id(0), gl.program_id(1), gl.program_id(2))
-    start = gl.load(Indptr + row)
-    count = gl.load(Indptr + row + 1) - start
-    Slots = Slots + start
+    Slots = Slots + row * TOPK
     scale = scale * gl.load(QScale) * gl.load(KScale)
     TILES: gl.constexpr = triton.cdiv(TOPK, SPLITS * 256)
     STATS_PITCH: gl.constexpr = (
@@ -474,7 +470,7 @@ def _attention_split(
     numerator1 = gl.zeros((HEAD_TILE, 256), gl.float32, value_matrix)
     for tile in gl.static_range(TILES):
         indices = (split * TILES + tile) * 256 + key_offsets
-        slot = gl.load(Slots + indices, indices < count, -1)
+        slot = gl.load(Slots + indices)
         valid = slot >= 0
         if CACHE_BUFFER:
             base = gl.maximum(slot, 0) * WIDTH
@@ -506,9 +502,7 @@ def _attention_split(
         rope_keys = (split * TILES + tile) * 256 + gl.arange(
             0, 256, gl.SliceLayout(0, direct_rope_layout)
         )
-        rope_slots = gl.load(
-            Slots + rope_keys, (rope_keys < TOPK) & (rope_keys < count), -1
-        )
+        rope_slots = gl.load(Slots + rope_keys, rope_keys < TOPK, -1)
         rope_valid = rope_slots >= 0
         if CACHE_BUFFER:
             rope_base = gl.maximum(rope_slots, 0) * WIDTH
@@ -591,7 +585,7 @@ def _attention_split(
         score_keys = (split * TILES + tile) * 256 + gl.arange(
             0, 256, gl.SliceLayout(0, matrix)
         )
-        score_slots = gl.load(Slots + score_keys, score_keys < count, -1)
+        score_slots = gl.load(Slots + score_keys)
         valid_scores = score_slots >= 0
         scores = gl.where(valid_scores[None, :], scores, -float("inf"))
         tile_max = _key_reduce(
@@ -706,7 +700,6 @@ def _attention_split(
                     64,
                     Cache,
                     Slots,
-                    count,
                     split,
                     WIDTH,
                     TOPK,
