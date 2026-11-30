@@ -13,6 +13,8 @@ unit's rows of ``out`` [T, H, D] and ``lse`` [H, T] (strided).
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils.fast_launch import fast_launch
+
 
 @triton.jit
 def _ps_merge_kernel(
@@ -108,12 +110,8 @@ def _ps_merge_kernel(
         )
 
 
-try:  # bind launch arguments once per shape (eager prefill calls are host-sensitive)
-    from aiter.ops.triton._triton_kernels.kimi_delta_attn.fast_launch import fast_launch
-
-    _ps_merge_kernel = fast_launch(_ps_merge_kernel)
-except ImportError:  # pragma: no cover
-    pass
+# Bind launch arguments once per shape (eager prefill calls are host-sensitive).
+_ps_merge_kernel = fast_launch(_ps_merge_kernel)
 
 _ROWS = 32
 
