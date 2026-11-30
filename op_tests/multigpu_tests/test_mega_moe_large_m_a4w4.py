@@ -138,10 +138,12 @@ def _reference(x, route_weights, ids, ref_weights, rank, world, net, quant):
     return partial[start : start + x.shape[0]]
 
 
-def _build(quant_large, w, net, rank, world, mtpr, slots):
+def _build(quant_large, w, net, rank, world, mtpr, slots, large_mtpr=None):
     w1, w1_s, w2, w2_s = w
     # Stock MegaMoEV2 has no large_m_quant; pass it only for a4w4 so OVR=0 runs work.
     extra = {} if quant_large == "a8w4" else {"large_m_quant": quant_large}
+    if large_mtpr is not None:
+        extra["large_m_max_tok_per_rank"] = large_mtpr
     return MegaMoEV2(
         rank=rank, world_size=world, quant="a8w4", w1=w1, w1_scale=w1_s, w2=w2, w2_scale=w2_s,
         max_tok_per_rank=mtpr, large_m_state_slots=slots, large_m_enabled=True,
@@ -153,6 +155,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--network", choices=NETWORKS, default="kimi_k3_route")
     ap.add_argument("--mtpr", type=int, default=4096)
+    ap.add_argument("--large-mtpr", type=int, default=None,
+                    help="independent large-input capacity (defaults to --mtpr)")
     ap.add_argument("--rows-list", default="", help="per-rank row counts (default: mtpr/4, mtpr/2, mtpr)")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--seed", type=int, default=123)
@@ -163,10 +167,11 @@ def main():
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     rows_list = [int(v) for v in args.rows_list.split(",") if v]
+    capacity = args.mtpr if args.large_mtpr is None else args.large_mtpr
     if not rows_list:
-        rows_list = [args.mtpr // 4, args.mtpr // 2, args.mtpr]
-    if max(rows_list) > args.mtpr:
-        raise ValueError("--mtpr must cover the largest row count")
+        rows_list = [capacity // 4, capacity // 2, capacity]
+    if max(rows_list) > capacity:
+        raise ValueError("large-input capacity must cover the largest row count")
 
     rank, world, device = _setup_dist()
     ok = True
@@ -183,12 +188,14 @@ def main():
         quants = [q for q in ("a8w4", "a4w4") if not args.only or q == args.only]
         moes = {}
         for q in quants:
-            moes[q] = _build(q, kernel_w, net, rank, world, args.mtpr, 1)
+            moes[q] = _build(q, kernel_w, net, rank, world, args.mtpr, 1, args.large_mtpr)
             assert moes[q].large_m_available, f"{q}: large-input path not built"
+            assert moes[q].mtpr == args.mtpr
+            assert moes[q]._large_m.mtpr == capacity
             assert getattr(moes[q]._large_m, "quant", "a8w4") == q  # stock runtime has no .quant (a8w4 only)
             _barrier()
         if rank == 0:
-            print(f"[SETUP] network={args.network} mtpr={args.mtpr} rows={rows_list} zipf={args.zipf} "
+            print(f"[SETUP] network={args.network} mtpr={args.mtpr} large_mtpr={capacity} rows={rows_list} zipf={args.zipf} "
                   f"quants={quants} dest_payload={moes[quants[0]]._large_m.dest_payload}", flush=True)
         for rows in rows_list:
             x = x_full[:rows].contiguous()
@@ -242,6 +249,8 @@ def main():
             torch.cuda.empty_cache()
         if rank == 0:
             print(f"[RESULT] {'ALL PASS' if ok else 'FAIL'}", flush=True)
+        if not ok:
+            raise AssertionError("large-input correctness or determinism check failed")
     finally:
         _cleanup()
 

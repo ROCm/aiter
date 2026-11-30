@@ -191,8 +191,9 @@ class MegaMoEV2:
         # Each path owns its buffers. Callers switching paths may give the
         # large-input path more capacity without enlarging the main workspace.
         large_mtpr = self.mtpr if large_m_max_tok_per_rank is None else large_m_max_tok_per_rank
-        if large_mtpr < self.mtpr or large_mtpr & (large_mtpr - 1):
-            raise ValueError("large_m_max_tok_per_rank must be a power of two >= max_tok_per_rank")
+        check_mtpr(large_mtpr)
+        if large_mtpr < self.mtpr:
+            raise ValueError("large_m_max_tok_per_rank must be >= max_tok_per_rank")
         device_arch = get_gfx_runtime()
         enable_large_m = (
             envs.AITER_MEGA_LARGE_M
