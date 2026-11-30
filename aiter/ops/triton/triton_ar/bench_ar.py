@@ -24,7 +24,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-W = int(os.environ.get("WORLD", "4"))
+# torchrun sets WORLD_SIZE; WORLD (default 4) sizes the aiter path's own spawn
+W = int(os.environ.get("WORLD_SIZE", os.environ.get("WORLD", "4")))
 PROVIDERS = os.environ.get("PROVIDERS", "triton").split(",")
 SIZES = [int(v) for v in os.environ.get(
     "SIZES", ",".join(str(1 << k) for k in range(13, 27))).split(",")]  # 8 KB .. 64 MB
