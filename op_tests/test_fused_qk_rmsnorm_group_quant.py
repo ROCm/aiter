@@ -1024,6 +1024,43 @@ def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512):
             ), f"{label} row {r}: values differ"
 
 
+def test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n, runs=5):
+    """One large input, several runs into fresh NaN-filled outputs: every run gives the first run's result bit for
+    bit, and that result matches the fp32 reference. A kernel whose store data is overwritten before the store has
+    read it gives results that change from run to run at large m."""
+    eps = 1e-6
+    row = torch.randn((m, q_n + k_n + 64 + q_n), dtype=dtype, device="cuda")
+    q, k = row[:, :q_n], row[:, q_n : q_n + k_n]
+    q_w = torch.randn(q_n, dtype=dtype, device="cuda")
+    k_w = torch.randn(k_n, dtype=dtype, device="cuda")
+    label = f"fused_qk_rmsnorm no quant repeated {dtype} ({m}, {q_n} / {k_n})"
+    first = None
+    for run in range(runs):
+        q_out = torch.full((m, q_n), float("nan"), dtype=dtype, device="cuda")
+        k_out = torch.full((m, k_n), float("nan"), dtype=dtype, device="cuda")
+        aiter.fused_qk_rmsnorm(
+            q_out_quantized=q_out,
+            q=q,
+            q_weight=q_w,
+            q_epsilon=eps,
+            k_out=k_out,
+            k=k,
+            k_weight=k_w,
+            k_epsilon=eps,
+            quant_type=aiter.QuantType.No,
+        )
+        if first is None:
+            first = (q_out, k_out)
+            for name, x, w, out in (("q", q, q_w, q_out), ("k", k, k_w, k_out)):
+                ref = F.rms_norm(x.float(), (x.shape[1],), w.float(), eps)
+                err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
+                assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        else:
+            for name, a, b in (("q", first[0], q_out), ("k", first[1], k_out)):
+                bad = (a != b).any(dim=1).sum().item()
+                assert bad == 0, f"{label} {name}: run {run} differs from run 0 in {bad} rows"
+
+
 if __name__ == "__main__":
     l_dtype = ["bf16"]
     l_quant_type = ["fp8"]
@@ -1303,3 +1340,7 @@ if __name__ == "__main__":
         test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n)
     for dtype in (dtypes.bf16, dtypes.fp16):
         test_fused_qk_rmsnorm_no_quant_special(dtype)
+    for dtype, (m, q_n, k_n) in itertools.product(
+        (dtypes.bf16, dtypes.fp16), ((8192, 1536, 512), (4096, 4096, 512))
+    ):
+        test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n)
