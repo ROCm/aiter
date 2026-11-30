@@ -284,7 +284,8 @@ bool binary_scalar(aiter_tensor_t &input,
                    int op,
                    double other,
                    aiter_tensor_t &output) {{
-    if (!input.is_gpu())
+    // the output must be on the input's GPU; a CPU output has device_id -1
+    if (!input.is_gpu() || output.device_id != input.device_id)
         return false;
     HipDeviceGuard device_guard(input.device_id);
 {F_scalar_dispatch}
