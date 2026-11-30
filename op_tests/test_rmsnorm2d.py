@@ -327,6 +327,41 @@ def test_rmsnorm2d_repeatable(dtype, m, n, runs=5):
         assert bad == 0, f"[repeatable] dim: {(m, n)}, run {i}: {bad} elements differ from run 0"
 
 
+def test_rmsnorm2d_extremes(m, n):
+    """bf16 rows at both ends of the range against torch, which forms (x * r) * w. Near the bf16 maximum the sum of
+    squares overflows, r is 0 and the output is 0; with a weight above 1, x * w formed first overflows to inf and
+    gives NaN. Tiny rows (all below 1e-37) with weights below 1 keep their values, scaled up by r; x * w formed first
+    falls below the smallest normal float and is flushed to 0. Denormal inputs are left out: the module is built to
+    flush them to zero, which rms_norm's kernels all do and torch does not."""
+    dtype = dtypes.bf16
+    big = torch.finfo(dtype).max
+    g = torch.Generator(device="cuda").manual_seed(m * n)
+    p = torch.randn((6, n), generator=g, device="cuda")
+    sign = torch.where(p[5] < 0, -1.0, 1.0)
+    p[0] = big
+    p[1] = big
+    p[1, 1::2] = -big
+    p[2] = p[2] * 0.01
+    p[2, n - 1] = big
+    p[3] = 1.2e-38
+    p[4] = torch.finfo(torch.float32).tiny
+    p[5] = (1.2e-38 + torch.rand(n, generator=g, device="cuda") * 8.8e-38) * sign
+    u = torch.rand(n, generator=g, device="cuda")
+    for name, rows, wname, w, rtol in (
+        ("near max", p[:3], "w = 2", torch.full((n,), 2.0, device="cuda"), 0),
+        ("near max", p[:3], "w in [1, 2)", 1 + u, 0),
+        ("tiny", p[3:], "w = 0.5", torch.full((n,), 0.5, device="cuda"), 1e-2),
+        ("tiny", p[3:], "w in [0.25, 1)", 0.25 + 0.75 * u, 1e-2),
+    ):
+        x = rows.to(dtype).repeat(-(-m // 3), 1)[:m].contiguous()
+        w = w.to(dtype)
+        out = aiter.rms_norm(x, w, 1e-5).float()
+        ref = F.rms_norm(x.float(), (n,), w.float(), 1e-5)
+        msg = f"[extremes] dim: {(m, n)!s:<12}, {name}, {wname}"
+        err = checkAllclose(ref, out, rtol=rtol, atol=0, tol_err_ratio=0, msg=msg)
+        assert err == 0, msg
+
+
 def test_rmsnorm2d_tail_dispatch_follows_device():
     """GPU_ARCHS names the build target. A gfx1250 device keeps rows with N % 8 != 0
     off the HIP kernel whatever GPU_ARCHS says."""
@@ -535,6 +570,12 @@ def main():
         # per workgroup (512)
         for m, n in ((16384, 3584), (4096, 1024), (16384, 512)):
             test_rmsnorm2d_repeatable(dtypes.bf16, m, n)
+        # rows near the bf16 maximum and tiny rows: one chunk per thread at 512, 3584 and 7168, two at 3584, and four
+        # rows per workgroup at 512 and 264
+        for m, n in ((8, 512), (8, 3584), (8, 7168), (1024, 3584)) + tuple(
+            (ROWS_MIN_ROWS_PER_CU * cu_count(), n) for n in (512, 264)
+        ):
+            test_rmsnorm2d_extremes(m, n)
         # one-wave rows around the four-row threshold: one row per workgroup just below it, four from it on, also with
         # a partial last workgroup; 520 (two waves) stays on one row per workgroup
         m_rows = ROWS_MIN_ROWS_PER_CU * cu_count()
