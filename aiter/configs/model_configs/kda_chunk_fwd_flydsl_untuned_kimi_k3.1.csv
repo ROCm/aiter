@@ -18,3 +18,5 @@ gfx950,256,12,2048,1,False,True
 gfx950,256,12,4096,1,False,True
 gfx950,256,12,8192,1,False,True
 gfx950,256,12,16384,8,True,True
+gfx950,256,12,1024,1,False,True
+gfx950,256,12,16384,16,True,True
