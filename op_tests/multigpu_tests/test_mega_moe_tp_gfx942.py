@@ -1935,20 +1935,20 @@ def test_dispatch_boundaries(pool, shape):
 # --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry ----------------------
 # Why: the benchmark and the basic tests start every rank's fused kernels together and never time out. Here each fused
 # kernel -- the sum in the Down decode kernel (decode_tp; TP4 8), sum_tp (DeepSeek-V4.1 TP4 64), tp_reduce (TP4 256),
-# the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 2048; TP2 8192 in token chunks
-# with the one-shot SDMA sum, whose queue waits for the peer) -- waits for a rank that starts 0.5 s late (right sums,
-# no error bits); with the wait bound cut to 50 ms, for a rank that skips the call: the others give up within the
-# bound with their kernel's error bit (_timeout_bit), check_errors() raises once and clears it, the skipping rank's
-# call after that is right or has its error bit too (not after sum_tp: an owner that gave up still publishes its sum,
-# which the late rank reads without waiting -- sum_tp rule 3), and reset() (recreating the SDMA queues) restores right
-# sums. prepare() resets every rank and warms up again when one rank's watchdog reports an error, and raises on every
-# rank when it reports one again.
+# the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 4096, below CHUNK_SPEC's token
+# chunks; TP2 8192 in token chunks with the one-shot SDMA sum, whose queue waits for the peer) -- waits for a rank
+# that starts 0.5 s late (right sums, no error bits); with the wait bound cut to 50 ms, for a rank that skips the
+# call: the others give up within the bound with their kernel's error bit (_timeout_bit), check_errors() raises once
+# and clears it, the skipping rank's call after that is right or has its error bit too (not after sum_tp: an owner
+# that gave up still publishes its sum, which the late rank reads without waiting -- sum_tp rule 3), and reset()
+# (recreating the SDMA queues) restores right sums. prepare() resets every rank and warms up again when one rank's
+# watchdog reports an error, and raises on every rank when it reports one again.
 PEER_WAIT_CASES = (
     ("tp4", 8),
     ("ds_layer_tp4", 64),
     ("tp4", 256),
     ("tp4", 1024),
-    ("tp2", 2048),
+    ("tp2", 4096),
     ("tp2", 8192),
 )
 
@@ -2152,11 +2152,14 @@ def test_tp2_token_chunks(pool):
 # the slot-pair Down that computes the shared expert in one more wave (pair, up to DECODE_SHARED_PAIR_TP_MAX_M
 # tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). Pair and fold
 # launch the same Down kernel names, so the rules (_want), the basic tests and 2.12's boundaries do not tell them
-# apart, and the benchmark only times them. Here every M on both sides of a mode change (_shared_mode, from the op's
-# rules: DeepSeek-V4.1 TP4 3 / 4 and 7 / 8, its MTP layer 6 / 7 and 7 / 8) runs on Gaussian routing and on routing
-# with a padding token (-1 everywhere: output 0), a masked first route (its shared expert dropped too), a masked shared
-# column and masked middle routes, against the FP32 reference and the rules; its steps must be the mode's
-# (SHARED_MODE_STEPS: mixed and pair without the side stream, only pair with the row quantization, fold with it).
+# apart, and the benchmark only times them. Here the batches of _shared_mode_tokens -- every M on both sides of a
+# mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's DECODE_TIER_MAX_M; with
+# DeepSeek-V4.1 TP4's limit at 10: 3 / 4 and 7 / 8, its MTP layer 6 / 7 and 7 / 8) and the last M of a mode that
+# changes nowhere on it (a tier of one mode) -- run on Gaussian routing and on routing with a padding token (-1
+# everywhere: output 0), a masked first route (its shared expert dropped too), a masked shared column and masked
+# middle routes, against the FP32 reference and the rules; its steps must be the mode's (SHARED_MODE_STEPS: mixed and
+# pair without the side stream, only pair with the row quantization, fold with it), and the modes run must be the
+# ones the rules give the tier (no mode is required: a lower tier limit leaves fewer).
 SHARED_MODE_SHAPES = ("ds_layer_tp4", "mtp_layer_tp4")
 # mode -> (steps the path has, steps it has not)
 SHARED_MODE_STEPS = {
@@ -2188,14 +2191,19 @@ def _shared_mode(layer, M):
 
 
 def _shared_mode_tokens(layer, dp=False):
-    """The batch sizes (dp: M_r, of world * M_r rows) on both sides of each change of _shared_mode on the decode
-    tier."""
+    """The batch sizes (dp: M_r, of world * M_r rows) to run on the decode tier, each with the mode _shared_mode
+    gives it -- both sides of each change of mode, and the last batch of a mode that changes nowhere (a tier of one
+    mode), so that every mode of the tier runs -- and the modes it gives the whole tier: ({M: mode}, modes).
+    """
     per = layer.cfg.world_size if dp else 1
     last = layer._decode_tier_max_m() // per
-    modes = [_shared_mode(layer, m * per) for m in range(1, last + 1)]
-    return sorted(
-        {m for i in range(1, last) if modes[i] != modes[i - 1] for m in (i, i + 1)}
-    )
+    modes = {m: _shared_mode(layer, m * per) for m in range(1, last + 1)}
+    tokens = {
+        m for i in range(2, last + 1) if modes[i] != modes[i - 1] for m in (i - 1, i)
+    }
+    for mode in set(modes.values()) - {modes[m] for m in tokens}:
+        tokens.add(max(m for m, got in modes.items() if got == mode))
+    return {m: modes[m] for m in sorted(tokens)}, sorted(set(modes.values()))
 
 
 def _pad_routing(ids):
@@ -2215,8 +2223,9 @@ def _job_shared_modes(state, shape):
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
+    tokens, tier_modes = _shared_mode_tokens(layer)
     rows = []
-    for M in _shared_mode_tokens(layer):
+    for M, mode in tokens.items():
         x, tw, ids = state.inputs(shape, M, 2)
         for padded in (False, True):
             inputs = (x, tw, _pad_routing(ids) if padded else ids)
@@ -2226,7 +2235,8 @@ def _job_shared_modes(state, shape):
                 dict(
                     M=M,
                     padded=padded,
-                    mode=_shared_mode(layer, M),
+                    mode=mode,
+                    tier_modes=tier_modes,
                     path=path,
                     want=_want(layer, M),
                     got=_got(path),
@@ -2235,6 +2245,15 @@ def _job_shared_modes(state, shape):
                 )
             )
     return rows
+
+
+def _assert_tier_modes(rows):
+    """Rows ran, and their modes are the ones the rules give the decode tier (_shared_mode_tokens), every one."""
+    tiers = {tuple(r["tier_modes"]) for r in rows}
+    assert len(tiers) == 1, f"no rows, or the ranks' tiers differ: {tiers}"
+    (tier,) = tiers
+    ran = {r["mode"] for r in rows}
+    assert ran == set(tier), f"modes run {sorted(ran)}, the tier's {tier}:\n{rows}"
 
 
 def _assert_mode_steps(rows):
@@ -2251,7 +2270,7 @@ def _assert_mode_steps(rows):
 @pytest.mark.parametrize("shape", SHARED_MODE_SHAPES)
 def test_shared_decode_modes(pool, shape):
     rows = _member_rows(pool.run("shared_modes", shape=shape), shape)
-    assert {"mixed", "pair", "fold"} <= {r["mode"] for r in rows}, rows
+    _assert_tier_modes(rows)
     _assert_verified(rows)
     _assert_paths(rows, True)
     _assert_mode_steps(rows)
@@ -3684,10 +3703,11 @@ def test_dp_entry_bitwise(pool):
 
 
 # --- D.14 the shared expert's decode modes ------------------------------------------------------------------------
-# Why: as 2.15 for the ag_rs mode (world * M_r rows: M_r 1 pair, 2 fold; D.10's boundaries and D.3's padding, M_r 2,
-# do not tell pair from fold). Each M_r on both sides of a mode change runs twice (the same bits) on Gaussian routing
-# and on routing with rank 1's last row padding, rank 0's first route, rank 2's shared column and rank 3's middle
-# routes masked, against the FP32 reference and the rules, with the mode's steps.
+# Why: as 2.15 for the ag_rs mode, of world * M_r rows (with DeepSeek-V4.1 TP4's decode tier limit at 10: M_r 1 pair,
+# 2 fold; D.10's boundaries and D.3's padding do not tell pair from fold). Each M_r of _shared_mode_tokens runs twice
+# (the same bits) on Gaussian routing and on routing with rank 1's last row padding, rank 0's first route, rank 2's
+# shared column and rank 3's middle routes masked, against the FP32 reference and the rules, with the mode's steps;
+# the modes run must be the ones the rules give the tier.
 def _dp_pad_routing(ids, m):
     """A copy of a whole batch's ids masked as above, and the padding rows' mask."""
     ids = ids.clone()
@@ -3703,7 +3723,8 @@ def _dp_pad_routing(ids, m):
 def _job_dp_shared_modes(state):
     layer, raw, shared = state.get(DP_SHAPE)
     world, rows = SHAPES[DP_SHAPE]["world"], []
-    for m in _shared_mode_tokens(layer, dp=True):
+    tokens, tier_modes = _shared_mode_tokens(layer, dp=True)
+    for m, mode in tokens.items():
         x, tw, ids = _dp_full(state, m, 2)
         for padded in (False, True):
             ids_m, pad = _dp_pad_routing(ids, m) if padded else (ids, None)
@@ -3716,7 +3737,8 @@ def _job_dp_shared_modes(state):
                 dict(
                     M=m,
                     padded=padded,
-                    mode=_shared_mode(layer, world * m),
+                    mode=mode,
+                    tier_modes=tier_modes,
                     path=path,
                     want=_want(layer, world * m, dp=True),
                     got=_got(path),
@@ -3730,7 +3752,7 @@ def _job_dp_shared_modes(state):
 
 def test_dp_shared_decode_modes(pool):
     rows = _rank_rows(pool.run("dp_shared_modes"))
-    assert {"pair", "fold"} <= {r["mode"] for r in rows}, rows
+    _assert_tier_modes(rows)
     _assert_dp_verified(rows)
     _assert_dp_paths(rows)
     _assert_mode_steps(rows)

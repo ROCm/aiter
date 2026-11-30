@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 
 <!-- mf:summary -->
-> 由 mf 生成（11-30 20:33）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 1 个里程碑（含本提交 M1） · 最佳累计 1.012× · 下一步：M1a 用例维护：2.15 / D.14 的 shared decode 模式改为按规则推导（不再要求 decode 档必有 fold），为 M2 把 DS TP4 decode 上限 10→6 铺路；之后：M2 Down_tp 吸收 roofline M20：prefill Down_tp 的 C WG 改用 roofline gemm2 的分段 / MFMA–VALU 交织 / 读穿插 / K≥512 收尾延后计算体（gemm2_tp.py 并回 gemm2_a8w4 的 TP 编译变体），DOWN_TUNE / STREAM_SPEC 随之重调（承诺）；M3 按集成后的 kernel 重调 TP 交界与表：流式 / prefill 交界、STREAM_TIER_SPEC(_DP) / FUSED_MIN / DECODE_TIER_MAX_M / DECODE_TP_* / CHUNK_SPEC、TP 下持久化 GU 门槛；decode_tp 吸收 roofline M12 的固定开销改动（承诺）
+> 由 mf 生成（11-30 21:17）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 2 个里程碑（含本提交 M1a） · 最佳累计 — · 下一步：M2 TP 专有路径吸收 roofline 改动并按新 kernel 重调：prefill Down_tp 的 C WG 改用 roofline M20 的计算体（DOWN_TUNE / STREAM_SPEC 随之重测）；DS TP4 decode 上限 10→6；tp2 分块的 Gate/Up 走持久化（PERSIST + CHUNKED）；之后：M3 （待 M2 结果定）同链连发多约 8 µs 的原因（前一调用跑同一串 stream kernel 时，B 与集成后都慢，tp2 M16–64）与 DS 非原子流式 Down 的占用布局（每 CU 3→4 WG）（暂定）
 <!-- /mf:summary -->
 
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
@@ -97,7 +97,7 @@ down_tp    一个 1-D grid：计算 CTA 按列块（宽度可不等）算 Down�
 - 计时：调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I 切片（DP 计 4·M_r 行）。
 - 精度参考：独立 FP32 参考（torch），calc_diff ≤ 1e-3 且 max 误差 ≤ 4.5%·max|ref|；AR 最大 1.1e-4 / 2.0%，DP 1.2e-4 / 2.4%。
 <!-- mf:perf -->
-基线来源（mf 记录）：11-30 15:30 冻结于提交 `19073b8858`，bench 跑 3 次取中位数，GPU0,1,2,3，噪声 ±0.29%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py`。对照实现与精度参考的来源见本节手写部分。
+基线来源（mf 记录）：11-30 20:53 冻结于提交 `19073b8858`，bench 跑 3 次取中位数，GPU0,1,2,3，噪声 ±0.40%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py`。对照实现与精度参考的来源见本节手写部分。
 
 最近的性能里程碑 M1：相对冻结基线 1.012×（mf 复核 V1：同卡 ABBA 4 对，GPU0,1,2,3，噪声 ±0.28%）。
 
@@ -203,7 +203,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 |---|---|---|---|
 | 分档交界两侧（M − 1 / M，含分块 8191 / 8192） | 只取 2 的幂，交界不在两侧 | test_dispatch_boundaries（3）、test_dp_dispatch_boundaries | 过 |
 | 分块：M 9999（不整除）与不分块、重复调用、`reset` 后逐位相同 | bench 只取 8192 的倍数、不比对 | test_tp2_token_chunks（M 8192、9999） | 过 |
-| 等 peer（AR 出口、DP 入口）：晚到仍对；缺席超时置位、报错，`reset` 恢复 | 各卡同时启动 | test_peer_waits_and_timeouts（6）、test_dp_entry_waits（2） | 过 |
+| 等 peer（AR 各出口、DP 入口）：晚到仍对；缺席超时置位、报错，`reset` 恢复 | 各卡同时启动 | test_peer_waits_and_timeouts（6）、test_dp_entry_waits（2） | 过 |
 | DP 入口行逐位等于单卡量化（含奇异行、FP8 平局密集行） | 只用高斯行、按容差判 | test_dp_entry_bitwise（M_r 1、5、1100） | 过 |
 | DP 求和规则逐位（流式参照写 route 行的单卡 op，prefill 参照 inbox 实收值） | 按容差判，换序求和也能过 | test_dp_sum_rule（M_r 1、4、25、300、700） | 过 |
 | 通信器：AR 取快（阈值两侧）、DP 的 AG、有序 RS | forward 到不了这些分支 | test_all_reduce_rule（2）、test_dp_all_gather_reduce_scatter_rule | 过 |
@@ -215,13 +215,13 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 路径判定本身：融合 kernel、shared 步骤、坏路径、DP 拒收 RCCL RS | 判定放行一切时前两类也照过 | test_path_checks、test_dp_path_checks（纯 CPU） | 过 |
 | MTP 层（E128）M4、M1280；真实 shared 权重（误差 ≤ 量化 1.5 倍） | SPEC 形状、随机权重 | test_mtp_layer、test_real_shared_experts_tp4（2） | 过 |
 | DP padding 行得 0；int64 / bf16 / 跨步路由与连续版逐位相同 | 只有真实 token、连续路由 | test_dp_padding_rows、test_dp_routing_dtypes | 过 |
-| decode shared 三档交界两侧（ds、MTP、DP），带 padding 路由 | 只取 2 的幂；槽对与折叠同 kernel 名 | test_shared_decode_modes（2）、DP 同名 | 过 |
+| decode 档 shared 各模式（按规则；ds、MTP、DP），带 padding 与掩码路由 | 只取 2 的幂；槽对与折叠同 kernel 名 | test_shared_decode_modes（2）、DP 同名 | 过 |
 | 形状表选项（SLIM、PIPE、列宽、序言、tile、去补零）表界两侧开 / 关：ds 逐位相同，Qwen 流式按容差 | 不改 kernel 名，表界非 2 的幂 | test_tp_options（3）、DP 同名 | 过 |
 | RTA / XS 按表开（含 Qwen ag_rs）；与关时输出位不同、精度相当 | 不改 kernel 名、按容差判，开关失效也照过 | test_route_row_arithmetic（3）、DP 同名 | 过 |
 
 未覆盖 / 跳过（一行一条，写原因）：
 - 跳过：少于 4 张 gfx942 时多卡用例（常驻池拉不起）、没有真实权重时的真实权重用例；单卡文件 3 例（本机缺权重数据）。
-- 超时：AR 不分块的 prefill Down_tp 未测（tp2_m2048 改走流式；X / Y 等待与流式 Down_tp 同一代码）；DP 只测入口、decode、tp_reduce。
+- 超时：DP 只测入口与 decode、tp_reduce 出口，其余出口与 AR 同一 kernel（AR 各出口都测）。
 - 回退路径：DP 入口不融合（无折叠 shared 的层、env 关闭）只直接测了通信器 AG；SDMA 建不成、graph 捕获中首次分块，不测。
 - TP8、3 个目标形状以外的形状、DP 的真实 shared 权重：不测（TP8 不融合；DP 只要 ds 主干，与 AR 同一单卡入口）。
 - 不支持的用法不测：各卡 M_r 不同而没开 `DEBUG_CHECKS`、多 stream 并发 forward（SDMA 队列每设备共享）；sum_tp 晚到的卡不置位。
@@ -236,10 +236,10 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - 单卡入口：[moe_a8w4.py](../../moe_a8w4.py)（`flydsl_moe_a8w4_ptpc` 与 `_TPHooks` 的 docstring 是接口契约）；单卡设计：[gfx9_fp8 README](../moe_gemm_2stage/gfx9_fp8/README.md)。
 - 里程碑（每个提交写了改了什么、为什么）：本分支提交历史。
 <!-- mf:roadmap -->
-- M1 ✅ 本提交 · 维护 · 功能集成：roofline（bc082d630）的单卡 A8W4 优化逐文件三… · 1.012× 对基线（预期 1×）
-- M2 ⏳ 承诺 · 性能 · Down_tp 吸收 roofline M20：prefill Down_tp… · 预期 1.006×
-- M3 ⏳ 承诺 · 性能 · 按集成后的 kernel 重调 TP 交界与表：流式 / prefill 交界… · 预期 1.006×
-- M1a ⏳ 承诺 · 维护 · 用例维护：2.15 / D.14 的 shared decode 模式改为按规… · 预期 1×
+- M1 ✅ 已推送 · 维护 · 功能集成：roofline（bc082d630）的单卡 A8W4 优化逐文件三… · 1.012× 对基线（预期 1×） · [提交](https://github.com/luocheng25/aiter/commit/fd51f3143bdab766bcf507610b2744167423cd5d)
+- M2 ⏳ 承诺 · 性能 · TP 专有路径吸收 roofline 改动并按新 kernel 重调：pref… · 预期 1.008×
+- M3 · 暂定 · 性能 · （待 M2 结果定）同链连发多约 8 µs 的原因（前一调用跑同一串 stre… · 预期 1.003×
+- M1a ✅ 本提交 · 维护 · 用例维护：2.15 / D.14 的 shared decode 模式改为按规… · 预期 1×
 
-下一步（本提交的承诺）：M1a 用例维护：2.15 / D.14 的 shared decode 模式改为按规则推导（不再要求 decode 档必有 fold），为 M2 把 DS TP4 decode 上限 10→6 铺路；之后：M2 Down_tp 吸收 roofline M20：prefill Down_tp 的 C WG 改用 roofline gemm2 的分段 / MFMA–VALU 交织 / 读穿插 / K≥512 收尾延后计算体（gemm2_tp.py 并回 gemm2_a8w4 的 TP 编译变体），DOWN_TUNE / STREAM_SPEC 随之重调（承诺）；M3 按集成后的 kernel 重调 TP 交界与表：流式 / prefill 交界、STREAM_TIER_SPEC(_DP) / FUSED_MIN / DECODE_TIER_MAX_M / DECODE_TP_* / CHUNK_SPEC、TP 下持久化 GU 门槛；decode_tp 吸收 roofline M12 的固定开销改动（承诺）
+下一步（本提交的承诺）：M2 TP 专有路径吸收 roofline 改动并按新 kernel 重调：prefill Down_tp 的 C WG 改用 roofline M20 的计算体（DOWN_TUNE / STREAM_SPEC 随之重测）；DS TP4 decode 上限 10→6；tp2 分块的 Gate/Up 走持久化（PERSIST + CHUNKED）；之后：M3 （待 M2 结果定）同链连发多约 8 µs 的原因（前一调用跑同一串 stream kernel 时，B 与集成后都慢，tp2 M16–64）与 DS 非原子流式 Down 的占用布局（每 CU 3→4 WG）（暂定）
 <!-- /mf:roadmap -->
