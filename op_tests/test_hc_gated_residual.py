@@ -8,15 +8,17 @@ Checks all public entry points, the no-injection final mixer, decode and tiled
 token counts, both norm-weight layouts, and folded/unfolded weights against the
 float32 oracle. Also checks strided injection, direct-K1 extent guards, skinny
 counter reuse across streams and graphs, and invalid up weights. Finished-gate
-seam checks use FP64 references, four seeds, stress fixtures, both tiled K1 paths,
+seam checks use FP64 references, four seeds (full sweep; ci uses one), stress fixtures, both tiled K1 paths,
 and exact BF16 combine parity.
 
     python op_tests/test_hc_gated_residual.py
     python op_tests/test_hc_gated_residual.py --tokens 512 4096
+    python op_tests/test_hc_gated_residual.py --sweep full   # or AITER_HC_TEST_FULL=1
 """
 
 import argparse
 import dataclasses
+import os
 import sys
 from unittest.mock import patch
 
@@ -80,7 +82,18 @@ SEAM_GATE_MAX_ABS_DEFERRED = 1.5e-3
 # formulation, up to this factor and absolute slack.
 SEAM_DEFERRED_VS_REF_FACTOR = 1.1
 SEAM_DEFERRED_VS_REF_SLACK = 1e-4
-SEAM_SEEDS = (0, 1, 2, 3)
+# Sweep size is data only: the same functions run in both modes. "stress_combos"
+# lists the (combine, next_gate) variants that also run the stress fixtures; ci
+# keeps combine=1, next_gate=1 (includes the heavy-norm M=1 case).
+SWEEPS = {
+    "ci": {"seeds": (0,), "stress_combos": ((1, 1),)},
+    "full": {
+        "seeds": (0, 1, 2, 3),
+        "stress_combos": ((0, 0), (0, 1), (1, 0), (1, 1)),
+    },
+}
+SWEEP = SWEEPS["full" if os.environ.get("AITER_HC_TEST_FULL") == "1" else "ci"]
+SEAM_SEEDS = SWEEP["seeds"]
 SEAM_STRESS = ("heavy-norm", "saturated-gates", "near-zero-rms", "stream-scales")
 SEAM_ROWS = (1, 2, 7, 16, 17, 64, 65, 128, 129, 193, 224, 255, 256)
 
@@ -1658,6 +1671,19 @@ def _seam_args(inp):
     )
 
 
+def _select_sweep(name):
+    global SWEEP, SEAM_SEEDS
+    SWEEP = SWEEPS[name]
+    SEAM_SEEDS = SWEEP["seeds"]
+
+
+def _stresses(combine, next_gate):
+    """Stress fixtures to run for a (combine, next_gate) variant in this sweep."""
+    if (int(combine), int(next_gate)) in SWEEP["stress_combos"]:
+        return (None, *SEAM_STRESS)
+    return (None,)
+
+
 def _seam_rel_l2(a, b):
     a, b = a.double(), b.double()
     return ((a - b).norm() / b.norm()).item()
@@ -2378,7 +2404,7 @@ def _run_seam_row_tiles():
                     for seed in SEAM_SEEDS:
                         _run_seam_case(rows, combine, next_gate, fn=forced, seed=seed)
                         if rows in (16, 64, 128, 256):
-                            for stress in SEAM_STRESS:
+                            for stress in _stresses(combine, next_gate)[1:]:
                                 _run_seam_case(
                                     rows,
                                     combine,
@@ -2414,8 +2440,8 @@ def _run_seam_row_tiles():
 
 def _run_deferred_partials(
     rows_set=(16, 64, 65, 128, 256),
-    seeds=(0, 1, 2, 3),
-    stresses=(None, *SEAM_STRESS),
+    seeds=None,
+    stresses=None,
     **geometry,
 ):
     """Private deferred down: chunk/branch numerics and guarded scratch stores."""
@@ -2429,13 +2455,16 @@ def _run_deferred_partials(
     splits = HC * HS // chunk
     max_stats, max_dot, max_oracle_stats = 0.0, 0.0, 0.0
     count = 0
+    seeds = SEAM_SEEDS if seeds is None else seeds
     for rows in rows_set:
         padded = ((rows + bm - 1) // bm) * bm
         for combine in (False, True):
             builder = _build_down_deferred_partial_pipe(has_combine=combine, **geometry)
             compiled = None
             for seed in seeds:
-                for stress in stresses:
+                for stress in (
+                    _stresses(combine, False) if stresses is None else stresses
+                ):
                     inp = _make_seam_inputs(
                         rows, combine=combine, next_gate=False, seed=seed
                     )
@@ -2567,9 +2596,7 @@ def _run_deferred_partials(
     return max_stats, max_dot
 
 
-def _run_deferred_pipeline(
-    rows_set=(64, 65, 128), seeds=(0, 1, 2, 3), stresses=(None, *SEAM_STRESS)
-):
+def _run_deferred_pipeline(rows_set=(64, 65, 128), seeds=None, stresses=None):
     """K1 block_k/stages overrides, norm dtype and partial M tiles.
 
     BK changes the statistics reduction tree; the existing 1e-5 stats and
@@ -2656,7 +2683,7 @@ def _run_deferred_seam():
         for combine in (False, True):
             for next_gate in (False, True):
                 for seed in SEAM_SEEDS:
-                    for stress in (None, *SEAM_STRESS):
+                    for stress in _stresses(combine, next_gate):
                         _run_seam_case(
                             rows,
                             combine,
@@ -2722,7 +2749,7 @@ def _run_skinny_seam():
         for combine in (False, True):
             for next_gate in (False, True):
                 for seed in SEAM_SEEDS:
-                    for stress in (None, *SEAM_STRESS):
+                    for stress in _stresses(combine, next_gate):
                         _run_seam_case(
                             rows,
                             combine,
@@ -2791,7 +2818,7 @@ def _run_seam_reference():
                 for seed in SEAM_SEEDS:
                     _run_seam_case(rows, combine, next_gate, seed=seed)
                     if rows in (16, 64, 128, 256):
-                        for stress in SEAM_STRESS:
+                        for stress in _stresses(combine, next_gate)[1:]:
                             _run_seam_case(
                                 rows, combine, next_gate, seed=seed, stress=stress
                             )
@@ -2799,6 +2826,38 @@ def _run_seam_reference():
     _run_seam_paths_and_views()
     _run_seam_prepared()
     _run_seam_row_tiles()
+
+
+def test_aot_seam_fp32_norm_jobs():
+    """AOT enrolls FP32-norm seam jobs, and families keyed on the norm dtype differ.
+
+    CPU-only: replays under the AOT dry run, no GPU launch.
+    """
+    from aiter.aot.flydsl import hc_seam as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import requested_kernels
+
+    jobs = [j for j in aot.seam_jobs() if j["op"] == "seam"]
+    fp32 = [j for j in jobs if j["norm_dtype"] == "fp32"]
+    assert fp32 and len(fp32) == len(jobs) // 2
+
+    def kernels(job):
+        with requested_kernels() as found, dry_run("gfx950", 0, python_ops=True):
+            aot.replay(job)
+        return found
+
+    # M=1 (skinny) and M=64 (deferred) name the norm dtype in the kernel identity.
+    for m in (1, 64):
+        pick = {
+            d: next(
+                j
+                for j in jobs
+                if (j["combine"], j["next_gate"], j["m"], j["norm_dtype"])
+                == (1, 1, m, d)
+            )
+            for d in ("bf16", "fp32")
+        }
+        assert kernels(pick["bf16"]).isdisjoint(kernels(pick["fp32"])), m
 
 
 def main():
@@ -2819,7 +2878,14 @@ def main():
         default=[1, 3, 4, 5, 6, 7, 8, 32],
         help="small token counts covering skinny and padded decode paths.",
     )
+    parser.add_argument(
+        "--sweep",
+        choices=tuple(SWEEPS),
+        default="full" if SWEEP is SWEEPS["full"] else "ci",
+        help="seed/stress sweep size; AITER_HC_TEST_FULL=1 selects full.",
+    )
     args = parser.parse_args()
+    _select_sweep(args.sweep)
 
     arch = get_gfx()
     if arch not in ("gfx950", "gfx942"):

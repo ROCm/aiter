@@ -89,6 +89,7 @@ op_tests/test_gemm_group32_interface.py	4
 op_tests/test_gemm_host_dispatch_cache.py	70
 op_tests/test_graph_alloc.py	4
 op_tests/test_groupnorm.py	9
+op_tests/test_hc_gated_residual.py	60
 op_tests/test_hipb_grouped_gemm.py	24
 op_tests/test_hipb_mm.py	28
 op_tests/test_hipblaslt_lifecycle.py	27
