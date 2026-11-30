@@ -129,14 +129,16 @@ def _packed_key(t: torch.Tensor) -> tuple:
     return (t.data_ptr(), t.shape, t.stride(), t.dtype)
 
 
-def _check_packed_cached(device, w, coef, K, n_cols, group, pairs) -> None:
+def _check_packed_cached(device, w, coef, K, n_cols, group, pairs) -> tuple:
+    """Check once per layer; returns the byte ranges of ``w`` and ``coef``."""
     key = (device, *_packed_key(w), *_packed_key(coef), K, n_cols, group, pairs)
-    if key in _PACKED_OK:
-        return
-    _check_packed(device, w, coef, K, n_cols, group, pairs)
-    if len(_PACKED_OK) >= 4096:
-        _PACKED_OK.clear()
-    _PACKED_OK[key] = None
+    ranges = _PACKED_OK.get(key)
+    if ranges is None:
+        _check_packed(device, w, coef, K, n_cols, group, pairs)
+        if len(_PACKED_OK) >= 4096:
+            _PACKED_OK.clear()
+        ranges = _PACKED_OK[key] = (_byte_range(w), _byte_range(coef))
+    return ranges
 
 
 def _check_route(*tensors) -> None:
@@ -154,6 +156,35 @@ def _check_shape(K: int, N: int, group: int) -> None:
 def _overlaps(a: torch.Tensor, b: torch.Tensor, b_bytes: int) -> bool:
     a0, b0 = a.data_ptr(), b.data_ptr()
     return a0 < b0 + b_bytes and b0 < a0 + a.numel() * a.element_size()
+
+
+def _byte_range(t: torch.Tensor) -> tuple[int, int]:
+    """``[first, last + 1)`` bytes a strided tensor addresses."""
+    if t.numel() == 0:
+        return (t.data_ptr(), t.data_ptr())
+    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+    return (t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size())
+
+
+def _dense_range(t: torch.Tensor) -> tuple[int, int]:
+    """``_byte_range`` of a contiguous tensor."""
+    p = t.data_ptr()
+    return (p, p + t.numel() * t.element_size())
+
+
+def _check_disjoint(written, read) -> None:
+    """A kernel writing ``written`` byte ranges while reading ``read`` ones
+    races if they overlap."""
+    for w0, w1 in written:
+        for r0, r1 in read:
+            if w0 < r1 and r0 < w1:
+                raise ValueError("outputs must not overlap the inputs")
+
+
+def _check_out(out: torch.Tensor, *inputs) -> None:
+    _check_disjoint(
+        [_byte_range(out)], [_byte_range(t) for t in inputs if t is not None]
+    )
 
 
 def _on_input_device(fn):
@@ -222,6 +253,7 @@ def moe_align_block_size_rows(
     _require(topk_ids.dtype == torch.int32, "routing tensors must be int32")
     # One thread per expert in a single workgroup.
     _require(0 < num_experts <= 1024, "num_experts must be in 1..1024")
+    _require(block_size > 0, "block_size must be positive")
     return _align(topk_ids, block_size, num_experts)
 
 
@@ -262,6 +294,7 @@ def flydsl_rdna_moe_gemm_reduce(
     """
     _check_arch()
     _require(coef_pairs is not None, "coef_pairs is required")
+    _require(out.dim() == 2 and x.dim() == 2, "out and x must be 2-D")
     _check_dense(out.device, out, x, expert_ids, weights)
     _check_packed(out.device, w, coef, x.shape[1], out.size(1), group_size, coef_pairs)
     _check_route(expert_ids)
@@ -270,6 +303,7 @@ def flydsl_rdna_moe_gemm_reduce(
     n_tokens = weights.size(0)
     _require(out.size(0) == n_tokens, "one output row per token")
     _require(x.size(0) == expert_ids.numel() == weights.numel(), "routed rows")
+    _check_out(out, x, w, coef, expert_ids, weights)
     _gemm_reduce(out, x, w, coef, expert_ids, weights, group_size, coef_pairs)
 
 
@@ -338,7 +372,9 @@ def flydsl_rdna_moe_gemm(
     """Run ``out[r] = W[expert(r)] @ x[r // x_row_div]`` for all routed rows.
 
     ``sorted_ids`` / ``expert_ids`` / ``num_valid`` come from
-    ``moe_align_block_size`` with block size ``BLOCK_M``. When ``sorted_ids``
+    ``moe_align_block_size`` with block size ``BLOCK_M`` over exactly
+    ``out.size(0)`` routed rows: padding rows hold that count, and rows at or
+    above ``out.size(0)`` are not computed (not checkable here). When ``sorted_ids``
     is None, ``expert_ids[r]`` is the expert of row ``r`` and no grouping is
     needed; this is the cheap routing for a few rows with distinct experts.
 
@@ -350,6 +386,7 @@ def flydsl_rdna_moe_gemm(
     _check_arch()
     _require(coef_pairs is not None, "coef_pairs is required")
     route = [t for t in (sorted_ids, expert_ids, num_valid) if t is not None]
+    _require(out.dim() == 2 and x.dim() == 2, "out and x must be 2-D")
     _check_dense(out.device, out, x, *route)
     n_rows, N = out.shape
     if silu_mul:
@@ -364,6 +401,7 @@ def flydsl_rdna_moe_gemm(
     else:
         _require(sorted_ids.numel() == expert_ids.numel() * BLOCK_M, "sorted ids")
         _require(num_valid is not None and num_valid.numel() >= 1, "num_valid")
+    _check_out(out, x, w, coef, sorted_ids, expert_ids, num_valid)
     _gemm(
         out,
         x,
@@ -439,17 +477,39 @@ def topk_weighted_sum(
 ) -> None:
     """``out[t] = sum_k topk_weights[t, k] * rows[t * top_k + k]``, in f32.
     With ``topk_ids``, routes with a negative id are left out."""
+    _require(
+        out.dim() == rows.dim() == topk_weights.dim() == 2,
+        "out, rows and topk_weights must be 2-D",
+    )
     M, top_k = topk_weights.shape
     _require(
         rows.stride(1) == 1 and out.stride(1) == 1,
         "rows and out need unit column stride",
     )
-    _require(out.is_cuda and rows.device == out.device, "tensors must be on one GPU")
+    _require(
+        out.is_cuda
+        and rows.device == topk_weights.device == out.device
+        and (topk_ids is None or topk_ids.device == out.device),
+        "tensors must be on one GPU",
+    )
+    # Rows must not alias each other (an expanded out would race), and the
+    # kernel's offsets are 32-bit.
+    _require(
+        (out.size(0) <= 1 or out.stride(0) >= out.size(1))
+        and (rows.size(0) <= 1 or rows.stride(0) >= rows.size(1)),
+        "rows and out need distinct rows",
+    )
+    _require(
+        max(r1 - r0 for r0, r1 in (_byte_range(out), _byte_range(rows)))
+        < _MAX_SPAN_BYTES,
+        "tensor too large",
+    )
     _require(out.size(0) == M, "one output row per token")
     _require(rows.size(0) == M * top_k and rows.size(1) >= out.size(1), "rows shape")
     _require(
         topk_ids is None or topk_ids.shape == topk_weights.shape, "top-k ids shape"
     )
+    _check_out(out, rows, topk_weights, topk_ids)
     _topk_sum(out, rows, topk_weights, topk_ids)
 
 
@@ -507,6 +567,9 @@ def flydsl_rdna_moe(
     _check_arch()
     _require(w1_pairs is not None and w2_pairs is not None, "w1/w2_pairs required")
     silu_mul = activation is None
+    _require(x.dim() == 2, "x must be [M, K]")
+    _require(topk_ids.dim() == 2, "top-k ids [M, top_k]")
+    _require(w1.dim() == 3 and w2.dim() == 3, "packed layout")
     M, K = x.shape
     top_k = topk_ids.size(1)
     gate_up = w1.size(1) * TILE_N
@@ -523,21 +586,29 @@ def flydsl_rdna_moe(
     _require(workspace.dtype == x.dtype, "workspace dtype must match the activations")
     _require(output.shape == x.shape, "output shape must match x")
     _require(topk_weights.shape == topk_ids.shape, "top-k weights and ids shape")
-    _require(topk_ids.size(0) == M, "one top-k row per token")
+    _require(topk_ids.size(0) == M, "top-k ids [M, top_k]")
     _require(top_k >= 1, "top_k must be at least 1")
     _require(workspace.numel() >= sum(sizes), "workspace too small")
     _require(w1.size(0) == w2.size(0) == num_experts, "expert count")
     # The alignment op of the grouped path runs one thread per expert.
     _require(0 < num_experts <= 1024, "num_experts must be in 1..1024")
     _require(not silu_mul or gate_up == 2 * N, "fused SiLU needs gate_up = 2 N")
-    _check_packed_cached(device, w1, coef1, K, gate_up, group_size, w1_pairs)
-    _check_packed_cached(device, w2, coef2, N, K, group_size, w2_pairs)
+    ranges1 = _check_packed_cached(device, w1, coef1, K, gate_up, group_size, w1_pairs)
+    ranges2 = _check_packed_cached(device, w2, coef2, N, K, group_size, w2_pairs)
     widest = rows * max(widths) * workspace.element_size()
     _require(widest < _MAX_SPAN_BYTES, "too many tokens for 32-bit offsets")
     used = sum(sizes) * workspace.element_size()
     _require(
         not _overlaps(output, workspace, used) and not _overlaps(x, workspace, used),
         "output and x must not overlap the used workspace",
+    )
+    # The kernels write output and the workspace while reading the weights
+    # and the routing tensors. output may alias x: GEMM1 has read all of x
+    # before anything writes output.
+    ws0 = workspace.data_ptr()
+    _check_disjoint(
+        (_dense_range(output), (ws0, ws0 + used)),
+        (*ranges1, *ranges2, _dense_range(topk_weights), _dense_range(topk_ids)),
     )
     if M == 0:
         return
