@@ -496,6 +496,20 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
                     early_b=early_b,
                 )  # fmt: skip
                 idx += 1
+    # Then cluster-local split-K on the 192-wide fill profiles (2179-2205), for
+    # grids that fill the CUs only with K splits (256 x 6144 is 64 128x192
+    # tiles, 256 with four splits).
+    for sk in _SPLIT_K[1:]:
+        for tm, tn, tk, mw, nw, nb in _FILL_COMPUTE_PROFILES:
+            for cm, cn in (*_COMPUTE_CLUSTERS, *_COMPUTE_UNCLUSTERED):
+                if tm % sk or cm * cn * sk > 16:
+                    continue
+                kl[idx] = WmmaKernelInstance(
+                    tm, tn, tk, nb, sk, cm, cn, mw, nw,
+                    name_prefix=COMPUTE_NAME_PREFIX,
+                    fused_splitk=True,
+                )  # fmt: skip
+                idx += 1
     return kl
 
 
@@ -583,8 +597,7 @@ def kernel_fits_shape(
         if ki.fused_splitk and (
             ki.split_k <= 1
             or ki.tile_m % ki.split_k
-            or ki.tile_m & (ki.tile_m - 1)
-            or (ki.m_warp * ki.n_warp * 32) % (ki.tile_n // 4)
+            or ki.tile_n % 64
             or ki.cluster_m * ki.cluster_n * ki.split_k > 16
         ):
             return False

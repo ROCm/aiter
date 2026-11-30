@@ -186,11 +186,8 @@ def launch_gemm_a8w8_256x256(
         split_k > 1 and tile_m % split_k == 0
     ), "a fused split-K epilogue needs split_k > 1 dividing tile_m"
     assert (
-        not fused_splitk or tile_m & (tile_m - 1) == 0
-    ), "the fused split-K row rotation needs a power-of-two tile_m"
-    assert (
-        not fused_splitk or (m_warp * n_warp * 32) % (tile_n // 4) == 0
-    ), "the fused split-K row schedule needs whole rows per wavegroup"
+        not fused_splitk or tile_n % 64 == 0
+    ), "the fused split-K reduction takes 64-column chunks of a row"
     cluster_k = split_k if cluster_splitk else 1
     assert (
         use_cluster or cluster_n * cluster_k == 1
@@ -2161,9 +2158,11 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(cluster_splitk):
                     # Put the locally reduced stripe last so all peer rows form
                     # one contiguous TDM store, with no packing copy in LDS.
-                    row_rel = (
-                        row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
-                    ) & (tile_m - 1)
+                    rot = row_rel + tile_m - (split_idx + 1) * (tile_m // split_k)
+                    if const_expr(tile_m & (tile_m - 1) == 0):
+                        row_rel = rot & (tile_m - 1)
+                    else:
+                        row_rel = (rot >= tile_m).select(rot - tile_m, rot)
                 for wn in range_constexpr(wmma_n_rep):
                     col_rel = wnb + wn * 16 + kgrp * 8
                     h = accs[wm * wmma_n_rep + wn].to(partial_elem)
@@ -2198,6 +2197,7 @@ def launch_gemm_a8w8_256x256(
                     split_idx=split_idx,
                     mn_oob=mn_oob,
                     flat_tile=_flat_tile,
+                    nt_loads=True,
                 )
             else:
                 c_tile = (tile_m, C_LDS_ROW)
