@@ -39,6 +39,7 @@ from .kernels.kda_chunk_bwd import (
     compile_dav_mfma,
     compile_dhu,
     compile_dhu_mfma,
+    compile_dhu_mfma_wcol,
     compile_gate_cumsum,
     compile_intra,
     compile_intra_mfma,
@@ -95,7 +96,27 @@ DEFAULT_FWD_H_BV = 64
 # XCDs of the device (gfx942 / gfx950: 8); fwd_h keeps the V blocks of one
 # state on one XCD so they share its L2.
 _NUM_XCDS = 8
+# AITER_KDA_FLYDSL_DHU_WCOL=0/1 forces the dhu kernel (A/B aid); unset:
+# ``_dhu_wave_columns`` decides.
+_DHU_WCOL = os.environ.get("AITER_KDA_FLYDSL_DHU_WCOL", "")
 _TUNED = None
+
+
+def _dhu_wave_columns(n_states: int, bv: int, device) -> bool:
+    """Whether dhu runs ``compile_dhu_mfma_wcol`` (2 workgroups per CU).
+
+    While every dhu program has a CU of its own the one-workgroup-per-CU
+    ``compile_dhu_mfma`` is faster; once they outnumber the CUs the
+    wave-column kernel, which fits two per CU, wins (kernel trace, us: B8
+    T2048 varlen 1017 vs 1060; B1 T8192 H96, 192 programs: 777 vs 695).
+    """
+    if _DHU_WCOL:
+        return _DHU_WCOL == "1"
+    num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+    return (V_DIM // bv) * n_states > num_cus
+
+
+V_DIM = 128
 
 
 def _tuned_table():
@@ -531,7 +552,11 @@ def chunk_kda_bwd_flydsl_full(
     dv2 = alloc(dv.shape, device=dev, dtype=dv.dtype)
     _run_compiled(
         (
-            compile_dhu_mfma(
+            (
+                compile_dhu_mfma_wcol
+                if _dhu_wave_columns(N * H, dhu_bv, dev)
+                else compile_dhu_mfma
+            )(
                 H,
                 kg.dtype,
                 v.dtype,

@@ -32,7 +32,8 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
+from flydsl.expr.typing import T as T_
 
 BT = 64
 K = 128
@@ -1463,6 +1464,31 @@ def _lds_st_vec(view, off, values, num):
     fx.copy(atom, frag, fx.slice(v2, (0, None)))
 
 
+def _flat_bounded(tensor, base, n, num):
+    """``_flat`` from element ``base`` with hardware range checking: accesses at
+    element ``>= n`` read 0 / are dropped."""
+    nb = num.width // 8
+    pt = fx.PointerType.get(num.ir_type, address_space=fx.AddressSpace.Global, alignment=nb)
+    addr = fx.Int64(ptrtoint(fx.get_iter(tensor))) + fx.Int64(base) * nb
+    view = fx.make_view(fx.inttoptr(pt, addr), fx.make_layout((_EXTENT, 1), (1, 1)))
+    it = fx.get_iter(
+        fx.rocdl.make_buffer_tensor(view, num_records_bytes=fx.Int64(n) * nb)
+    )
+    return fx.Tensor(fx.make_view(it, fx.make_layout((_EXTENT, 1), (1, 1))))
+
+
+def _lds_st_bf16(view, off, values):
+    """Store bf16 ``values`` (4 or 8) at LDS ``off`` in one aligned b64 / b128 write."""
+    n = len(values)
+    atom = fx.make_copy_atom(
+        fx.UniversalCopy128b() if n == 8 else fx.UniversalCopy64b(), fx.BFloat16
+    )
+    frag = fx.make_rmem_tensor(n, fx.BFloat16)
+    frag.store(fx.Vector.from_elements(values, dtype=fx.BFloat16))
+    v2 = fx.make_view(fx.get_iter(view) + off, fx.make_layout((1, n), (n, 1)))
+    fx.copy(atom, frag, fx.slice(v2, (0, None)))
+
+
 def _offset_view(base, off, n):
     return fx.make_view(fx.get_iter(base) + off, fx.make_layout((n, 1), (1, 1)))
 
@@ -2170,6 +2196,28 @@ LDB = BV + 4  # fp32 [64, BV] staging
 LDG = K + 4
 LDQ = K + 8
 LDA = BT + 4
+# dhu token rows: 16-byte aligned for the b128 transposed tile writes.
+LDT8 = BT + 8
+
+
+def _mfma_bf16(a4, b4, c4):
+    """``c4 + A @ B`` for one 16x16x16 bf16 MFMA from register fragments."""
+    return fx.Vector(
+        fx.rocdl.mfma_f32_16x16x16bf16_1k(
+            T_.vec(4, T_.f32),
+            [fx.Vector(a4).bitcast(fx.Int16), fx.Vector(b4).bitcast(fx.Int16), c4],
+        )
+    )
+
+
+def _bf4(vals):
+    return fx.Vector.from_elements(
+        [fx.Float32(v).to(fx.BFloat16) for v in vals], dtype=fx.BFloat16
+    )
+
+
+def _zero4():
+    return fx.Vector.filled(4, 0.0, fx.Float32)
 
 
 @functools.cache
@@ -2522,6 +2570,354 @@ def compile_dhu_mfma(
         )
 
     return launch
+
+
+@functools.cache
+def compile_dhu_mfma_wcol(
+    H: int,
+    k_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+    use_initial_state: bool,
+    use_final_state_gradient: bool,
+    transpose_state: bool,
+    varlen: bool = False,
+    bv: int = BV,
+    num_xcds: int = 8,
+):
+    """``compile_dhu_mfma`` for many states: same arguments, math and launch.
+
+    Per chunk: ``dv2 = dv + kg @ dh`` (B = dh^T in
+    bf16, as Triton's ``b_dh.to(b_k.dtype)``), then the state update
+    ``dh * exp2(g_last) + scale * qg^T do - w^T dv2``, each half of the update
+    from two products so ``scale`` applies after the dot as in Triton.
+
+    Each wave owns 16 columns of the ``bv``-wide V block (``bv / 16`` waves)
+    and every row of K and of the chunk, so nothing but the shared kg / qg / w
+    tiles crosses waves: ``kg @ dh`` and ``w^T dv2`` take their B operand
+    straight from the other product's accumulator (an MFMA 16 x 16 C fragment,
+    rows 4 * (lane // 16) + j of column lane % 16, is the B fragment of K-rows
+    4 * (lane // 16) + j: the same registers), the fp32 state lives in the
+    update's accumulators and ``do`` / ``dv`` are read from global memory in
+    B-fragment order. One barrier pair per chunk publishes the next chunk's
+    prefetched tiles. ``bv`` (16, 32 or 64) is the V-block width per
+    workgroup, a tunable (``AITER_CONFIG_KDA_CHUNK_BWD``). Workgroups are
+    renumbered so the V blocks of one state run on one of the ``num_xcds``
+    XCDs and share its L2 for their common kg / qg / w / g loads.
+
+    Compiled for 2 waves per SIMD (<= 256 registers a lane, 54 KB LDS), so two
+    workgroups share a CU: slower than ``compile_dhu_mfma`` while every
+    program has a CU of its own, faster once they outnumber the CUs (B8
+    T2048 varlen, 1536 programs).
+    """
+    assert bv in (16, 32, 64), bv
+    NV = V // bv
+    NW = bv // 16  # waves; wave w owns V columns [16 w, 16 w + 16) of the block
+    NTH = 64 * NW
+    KN = _num(k_dtype)
+    VN = _num(v_dtype)
+    BF = fx.BFloat16
+    MK = K // 16  # 16-row K tiles of the state
+    MT = BT // 16  # 16-row token tiles of the chunk
+
+    @fx.struct
+    class Smem:
+        kg: fx.Array[fx.BFloat16, BT * LDQ, 16]  # kg[t][k]
+        qgT: fx.Array[fx.BFloat16, K * LDT8, 16]  # qg^T[k][t]
+        wT: fx.Array[fx.BFloat16, K * LDT8, 16]  # w^T[k][t]
+        gl: fx.Array[fx.Float32, K, 16]
+
+    @flyc.kernel(name="kda_bwd_dhu_wcol_mfma_flydsl")
+    def kernel(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so each
+        # XCD gets a contiguous range of (state, V block) programs.
+        n_pid = fx.Int32(fx.grid_dim.y) * NV
+        pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
+        per_xcd = (n_pid + (num_xcds - 1)) // num_xcds
+        tall = n_pid % num_xcds
+        tall = (tall == 0).select(fx.Int32(num_xcds), tall)
+        xcd = pid % num_xcds
+        local = pid // num_xcds
+        pid = (xcd < tall).select(
+            xcd * per_xcd + local,
+            tall * per_xcd + (xcd - tall) * (per_xcd - 1) + local,
+        )
+        i_v = pid % NV
+        i_bh = pid // NV
+        b = i_bh // H
+        h = i_bh % H
+        tid = fx.thread_idx.x
+        wave = tid // 64
+        lane = tid % 64
+        ln = lane % 16  # MFMA column / A row
+        lg = lane // 16  # MFMA 4-row group / A k-group
+        if const_expr(varlen):
+            cu_v = _flat(cu, None)
+            bos = ldi(cu_v, b)
+            T_loc = ldi(cu_v, b + 1) - bos
+            boh = ldi(_flat(co, None), b)
+            row0 = bos
+        else:
+            T_loc = T
+            boh = b * ((T + (BT - 1)) // BT)
+            row0 = b * T
+        NT = (T_loc + (BT - 1)) // BT
+        col = i_v * bv + wave * 16 + ln  # this lane's V column
+
+        lds = fx.SharedAllocator().allocate(Smem)
+        s_kg = _lds(lds.kg.peek(), BT * LDQ)
+        s_qgT = _lds(lds.qgT.peek(), K * LDT8)
+        s_wT = _lds(lds.wT.peek(), K * LDT8)
+        s_gl = _lds(lds.gl.peek(), K)
+        cp_a = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
+
+        def a_frag(view, ld, row0_, k0):
+            """A fragment of the 16 x 16 tile at (row0_, k0) of a row-major LDS tile."""
+            v2 = fx.make_view(
+                fx.get_iter(view) + (row0_ + ln) * ld + k0 + 4 * lg,
+                fx.make_layout((1, 4), (4, 1)),
+            )
+            frag = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(cp_a, fx.slice(v2, (0, None)), frag)
+            return frag.load()
+
+        def state_idx(kk, vv):
+            return vv * K + kk if transpose_state else kk * V + vv
+
+        # State cell (m, j): K row 16 m + 4 lg + j, column col.
+        init = []
+        st_v = _flat(dht, fx.Int64(i_bh) * (K * V))
+        for m in range_constexpr(MK):
+            for j in range_constexpr(4):
+                if const_expr(use_final_state_gradient):
+                    init.append(ldg(st_v, state_idx(16 * m + 4 * lg + j, col), fx.Float32))
+                else:
+                    init.append(_zero())
+
+        # Prefetched [BT, K] tiles: a thread holds rows NVT * (tid // 16) + e
+        # of one 8-column group, so the transposed LDS write packs NVT rows
+        # per column into one write and the row-major one writes b128 rows.
+        NVT = BT * (K // 8) // NTH
+        cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
+
+        def tile_coord(e, transpose):
+            # Row-major (kg): 16 lanes cover one row's 16 column groups, so a
+            # quarter-wave writes 256 contiguous LDS bytes. Transposed (qg /
+            # w): 16 lanes cover rows 4 l + e of one column group, so their b64
+            # column writes are 8 bytes apart instead of on one bank.
+            if const_expr(transpose):
+                return (tid % 16) * NVT + e, tid // 16
+            return (tid // (K // 8)) * NVT + e, tid % (K // 8)
+
+        # Rows past the chunk load row 0 instead of zeros: every product they
+        # enter is masked through a zero do / dv2 row (or an unstored dv2
+        # row), so the tiles move to LDS without per-element selects.
+        def tile_regs(tensor, it_, transpose):
+            t0_, nv_ = _chunk(it_, T_loc)
+            v3 = _view3(
+                tensor, (fx.Int64(row0 + t0_) * H + fx.Int64(h)) * K, BT, H * K, K, BF
+            )
+            out = []
+            for e in range_constexpr(NVT):
+                t_, cv_ = tile_coord(e, transpose)
+                out.append(
+                    _load_vec(cp8, fx.slice(v3, (_sel(nv_ > t_, t_, 0), cv_, None)), 8, BF)
+                )
+            return out
+
+        def tile_store(vecs, dst, ld_dst, transpose):
+            t_, cv_ = tile_coord(0, transpose)
+            vals = [fx.Vector(vecs[e]) for e in range(NVT)]
+            if const_expr(transpose):
+                for p in range_constexpr(8):
+                    _lds_st_bf16(
+                        dst, (cv_ * 8 + p) * ld_dst + t_, [vals[e][p] for e in range(NVT)]
+                    )
+            else:
+                for e in range_constexpr(NVT):
+                    _lds_st_bf16(
+                        dst, (t_ + e) * ld_dst + cv_ * 8, [vals[e][p] for p in range(8)]
+                    )
+
+        # do / dv in B-fragment order: tile n holds token rows 16 n + 4 lg + j
+        # (j < 4) of column col; rows past the chunk read as 0.
+        cps = fx.make_copy_atom(
+            fx.rocdl.BufferCopy16b() if VN is fx.BFloat16 else fx.rocdl.BufferCopy32b(), VN
+        )
+
+        def col_regs(tensor, it_):
+            # Raw loads, consumed a chunk later; rows past the chunk fall
+            # outside the descriptor's range and read 0.
+            t0_, nv_ = _chunk(it_, T_loc)
+            v = _flat_bounded(
+                tensor,
+                (fx.Int64(row0 + t0_) * H + fx.Int64(h)) * V,
+                (nv_ - 1) * (H * V) + V,
+                VN,
+            )
+            out = []
+            for n in range_constexpr(MT):
+                for j in range_constexpr(4):
+                    t_ = 16 * n + 4 * lg + j
+                    frag = fx.make_rmem_tensor(1, VN)
+                    fx.copy(cps, fx.slice(v, (t_ * (H * V) + col, None)), frag)
+                    out.append(frag.load())
+            return out
+
+        def col_f32(x):
+            v = fx.Vector(x)[0]
+            return v if VN is fx.Float32 else v.to(fx.Float32)
+
+        NGL = max(1, K // NTH)  # g_last entries per thread
+
+        def gl_regs(it_):
+            t0_, nv_ = _chunk(it_, T_loc)
+            row = fx.Int64(row0 + t0_ + nv_ - 1)
+            gv = _flat(g, (row * H + fx.Int64(h)) * K)
+            return [ldg(gv, (tid + e * NTH) % K, fx.Float32) for e in range(NGL)]
+
+        def prefetch(it_):
+            return (
+                tile_regs(kg, it_, False)
+                + tile_regs(qg, it_, True)
+                + tile_regs(w, it_, True)
+                + col_regs(do, it_)
+                + col_regs(dv, it_)
+                + gl_regs(it_)
+            )
+
+        NS = 4 * MK  # state registers
+        NCOL = 4 * MT
+        NPF = 3 * NVT + 2 * NCOL + NGL
+        for i, st in range(0, NT, 1, init=init + prefetch(NT - 1)):
+            it = NT - 1 - fx.Int32(i)
+            t0, nvalid = _chunk(it, T_loc)
+            pf = st[NS:]
+            gpu.barrier()  # the previous chunk is done reading the tiles
+            tile_store(pf[0:NVT], s_kg, LDQ, False)
+            tile_store(pf[NVT : 2 * NVT], s_qgT, LDT8, True)
+            tile_store(pf[2 * NVT : 3 * NVT], s_wT, LDT8, True)
+            do_c = pf[3 * NVT : 3 * NVT + NCOL]
+            dv_c = pf[3 * NVT + NCOL : 3 * NVT + 2 * NCOL]
+            for e in range_constexpr(NGL):
+                if tid + e * NTH < K:
+                    lds_st(s_gl, tid + e * NTH, pf[NPF - NGL + e])
+            it_next = (it > 0).select(it - 1, 0)
+            pf_next = prefetch(it_next)
+            # dh snapshot (bf16) from the state registers, issued after the
+            # prefetch loads (memory ops retire in order).
+            dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
+            for m in range_constexpr(MK):
+                for j in range_constexpr(4):
+                    stg(dh_v, (16 * m + 4 * lg + j) * V + col, st[4 * m + j], KN)
+            gpu.barrier()
+
+            # dv2 = dv + kg @ dh: B = dh (K x 16 cols) straight from the state.
+            dh_b = [_bf4(st[4 * m : 4 * m + 4]) for m in range_constexpr(MK)]
+            # K outer, token tiles inner: MT independent accumulator chains.
+            accs = [_zero4() for _ in range(MT)]
+            for m in range_constexpr(MK):
+                for n in range_constexpr(MT):
+                    accs[n] = _mfma_bf16(
+                        a_frag(s_kg, LDQ, 16 * n, 16 * m), dh_b[m], accs[n]
+                    )
+            dv2_c = []
+            for n in range_constexpr(MT):
+                for j in range_constexpr(4):
+                    t_ = 16 * n + 4 * lg + j
+                    dv2_c.append(
+                        _sel(nvalid > t_, accs[n][j] + col_f32(dv_c[4 * n + j]), _zero())
+                    )
+            # Rows past the chunk fall outside the descriptor's range and are
+            # dropped by the hardware: no branches.
+            dv2_v = _flat_bounded(
+                dv2,
+                (fx.Int64(row0 + t0) * H + fx.Int64(h)) * V,
+                (nvalid - 1) * (H * V) + V,
+                VN,
+            )
+            for n in range_constexpr(MT):
+                for j in range_constexpr(4):
+                    t_ = 16 * n + 4 * lg + j
+                    stg(dv2_v, t_ * (H * V) + col, dv2_c[4 * n + j], VN)
+
+            # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2
+            do_b = [
+                _bf4([col_f32(x) for x in do_c[4 * n : 4 * n + 4]])
+                for n in range_constexpr(MT)
+            ]
+            dv2_b = [_bf4(dv2_c[4 * n : 4 * n + 4]) for n in range_constexpr(MT)]
+            # Two K tiles at a time: four independent accumulator chains.
+            new_st = []
+            for mp in range_constexpr(MK // 2):
+                acc_q = [_zero4(), _zero4()]
+                acc_w = [_zero4(), _zero4()]
+                for n in range_constexpr(MT):
+                    for s in range_constexpr(2):
+                        m = 2 * mp + s
+                        acc_q[s] = _mfma_bf16(
+                            a_frag(s_qgT, LDT8, 16 * m, 16 * n), do_b[n], acc_q[s]
+                        )
+                        acc_w[s] = _mfma_bf16(
+                            a_frag(s_wT, LDT8, 16 * m, 16 * n), dv2_b[n], acc_w[s]
+                        )
+                for s in range_constexpr(2):
+                    m = 2 * mp + s
+                    for j in range_constexpr(4):
+                        decay = _decay(lds_ld(s_gl, 16 * m + 4 * lg + j))
+                        upd = acc_q[s][j] * scale - acc_w[s][j]
+                        new_st.append(st[4 * m + j] * decay + upd)
+            res = yield new_st + pf_next
+        final = _results(res, NS + NPF)[:NS]
+        if const_expr(use_initial_state):
+            h0_v = _flat(dh0, fx.Int64(i_bh) * (K * V))
+            for m in range_constexpr(MK):
+                for j in range_constexpr(4):
+                    stg(h0_v, state_idx(16 * m + 4 * lg + j, col), final[4 * m + j], fx.Float32)
+
+    @flyc.jit
+    def launch(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        NBH: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale).launch(
+            grid=(V // bv, NBH, 1), block=(NTH, 1, 1), stream=stream
+        )
+
+    # 2 waves per SIMD (<= 256 VGPRs + AGPRs): two workgroups share a CU
+    # once the programs outnumber the CUs.
+    launch.compile_hints = {"waves_per_eu": 2}
+    return launch
+
+
 
 
 def _mfma16_f32(a_f32x4, b_f32x4, c_f32x4):
