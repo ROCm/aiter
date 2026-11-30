@@ -2637,8 +2637,8 @@ def compile_dhu_mfma_wcol(
     @fx.struct
     class Smem:
         kg: fx.Array[fx.BFloat16, BT * LDQ, 16]  # kg[t][k]
-        qgT: fx.Array[fx.BFloat16, K * LDT8, 16]  # qg^T[k][t]
-        wT: fx.Array[fx.BFloat16, K * LDT8, 16]  # w^T[k][t]
+        qg: fx.Array[fx.BFloat16, BT * LDQ, 16]  # qg[t][k], read transposed
+        w: fx.Array[fx.BFloat16, BT * LDQ, 16]  # w[t][k], read transposed
         gl: fx.Array[fx.Float32, K, 16]
 
     @flyc.kernel(name="kda_bwd_dhu_wcol_mfma_flydsl")
@@ -2695,10 +2695,27 @@ def compile_dhu_mfma_wcol(
 
         lds = fx.SharedAllocator().allocate(Smem)
         s_kg = _lds(lds.kg.peek(), BT * LDQ)
-        s_qgT = _lds(lds.qgT.peek(), K * LDT8)
-        s_wT = _lds(lds.wT.peek(), K * LDT8)
+        s_qg = _lds(lds.qg.peek(), BT * LDQ)
+        s_w = _lds(lds.w.peek(), BT * LDQ)
         s_gl = _lds(lds.gl.peek(), K)
         cp_a = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
+        cp_tr = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), fx.BFloat16)
+
+        def a_frag_t(view, k0, t0_):
+            """A fragment of the 16 x 16 tile (rows k0.., cols t0_..) of X^T
+            from a row-major X[t][k] LDS tile, by ds_read_b64_tr_b16: lane
+            ln addresses X[t0_ + 4 lg + ln // 4][k0 + 4 (ln % 4) ...] and
+            receives X[t0_ + 4 lg + p][k0 + ln] (p < 4)."""
+            v2 = fx.make_view(
+                fx.get_iter(view)
+                + (t0_ + 4 * lg + ln // 4) * LDQ
+                + k0
+                + 4 * (ln % 4),
+                fx.make_layout((1, 4), (4, 1)),
+            )
+            frag = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(cp_tr, fx.slice(v2, (0, None)), frag)
+            return frag.load()
 
         def a_frag(view, ld, row0_, k0):
             """A fragment of the 16 x 16 tile at (row0_, k0) of a row-major LDS tile."""
@@ -2808,8 +2825,8 @@ def compile_dhu_mfma_wcol(
         def prefetch(it_):
             return (
                 tile_regs(kg, it_, False)
-                + tile_regs(qg, it_, True)
-                + tile_regs(w, it_, True)
+                + tile_regs(qg, it_, False)
+                + tile_regs(w, it_, False)
                 + col_regs(do, it_)
                 + col_regs(dv, it_)
                 + gl_regs(it_)
@@ -2824,8 +2841,8 @@ def compile_dhu_mfma_wcol(
             pf = st[NS:]
             gpu.barrier()  # the previous chunk is done reading the tiles
             tile_store(pf[0:NVT], s_kg, LDQ, False)
-            tile_store(pf[NVT : 2 * NVT], s_qgT, LDT8, True)
-            tile_store(pf[2 * NVT : 3 * NVT], s_wT, LDT8, True)
+            tile_store(pf[NVT : 2 * NVT], s_qg, LDQ, False)
+            tile_store(pf[2 * NVT : 3 * NVT], s_w, LDQ, False)
             do_c = pf[3 * NVT : 3 * NVT + NCOL]
             dv_c = pf[3 * NVT + NCOL : 3 * NVT + 2 * NCOL]
             for e in range_constexpr(NGL):
@@ -2885,10 +2902,10 @@ def compile_dhu_mfma_wcol(
                     for s in range_constexpr(2):
                         m = 2 * mp + s
                         acc_q[s] = _mfma_bf16(
-                            a_frag(s_qgT, LDT8, 16 * m, 16 * n), do_b[n], acc_q[s]
+                            a_frag_t(s_qg, 16 * m, 16 * n), do_b[n], acc_q[s]
                         )
                         acc_w[s] = _mfma_bf16(
-                            a_frag(s_wT, LDT8, 16 * m, 16 * n), dv2_b[n], acc_w[s]
+                            a_frag_t(s_w, 16 * m, 16 * n), dv2_b[n], acc_w[s]
                         )
                 for s in range_constexpr(2):
                     m = 2 * mp + s
