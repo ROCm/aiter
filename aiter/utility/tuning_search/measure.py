@@ -237,7 +237,7 @@ def _device_environment() -> dict:
         if not torch.cuda.is_initialized():
             return {}
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    except Exception:  # noqa: BLE001 - discovery is best effort
+    except Exception:  # noqa: BLE001
         return {}
     return {
         "target_id": getattr(props, "gcnArchName", None),
@@ -284,7 +284,7 @@ class _Worker:
             fn, box, done = job
             try:
                 box.append((True, fn()))
-            except BaseException as e:  # noqa: BLE001 - re-raised by the caller
+            except BaseException as e:  # noqa: BLE001
                 box.append((False, e))
             done.set()
 
@@ -559,7 +559,7 @@ class Evaluator:
             return
         try:
             self._call(fn, self.measure_timeout, "recover")
-        except Exception:  # noqa: BLE001 - stays dirty
+        except Exception:  # noqa: BLE001
             return
 
     def _is_dirty(self) -> bool:
@@ -604,7 +604,7 @@ class Evaluator:
                     ),
                     None,
                 )
-            except Exception as e:  # noqa: BLE001 - a backend failure is an outcome
+            except Exception as e:  # noqa: BLE001
                 return (
                     self._fail(
                         t,
@@ -672,7 +672,7 @@ class Evaluator:
             return self._fail(
                 t, key, fid, Status.TIMEOUT, f"check {e}", compile_s, comp.resources
             )
-        except Exception as e:  # noqa: BLE001 - a backend failure is an outcome
+        except Exception as e:  # noqa: BLE001
             return self._fail(
                 t,
                 key,
@@ -758,7 +758,7 @@ class Evaluator:
                         f"{len(items)} (one sample list per config)"
                     )
                 results = got
-            except Exception:  # noqa: BLE001 - isolate the culprit below
+            except Exception:  # noqa: BLE001
                 # One config's failure must not fail its batch-mates: measure
                 # each alone before blaming any of them.
                 batched = False
@@ -770,7 +770,7 @@ class Evaluator:
                     continue
                 try:
                     results.append(self._measure_one(cfg, key, art, fidelity))
-                except Exception as e:  # noqa: BLE001 - a backend failure is an outcome
+                except Exception as e:  # noqa: BLE001
                     results.append(e)
             batch = -1  # measured one by one: not paired
         per = (self.clock() - t0) / max(1, len(items))

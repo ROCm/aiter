@@ -267,7 +267,9 @@ def make_quick_allreduce_mesh_kernel(
             raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
         if epilogue.rs_ahead and super_tile != 1:
             raise ValueError("rs_ahead is built for the super_tile=1 schedule only")
-        if epilogue.help_pair and (super_tile != 1 or epilogue.rows_per_tile != world_size):
+        if epilogue.help_pair and (
+            super_tile != 1 or epilogue.rows_per_tile != world_size
+        ):
             raise ValueError("help_pair needs super_tile=1 and TP8 apr 1")
         if epilogue.help_bal and (
             super_tile != 1
@@ -275,7 +277,9 @@ def make_quick_allreduce_mesh_kernel(
             or not 1 <= epilogue.help_bal // 10 < world_size
             or epilogue.help_bal % 10 < 1
         ):
-            raise ValueError("help_bal = 10*G + S needs super_tile=1, TP8 apr 1, 1 <= G < 8, S >= 1")
+            raise ValueError(
+                "help_bal = 10*G + S needs super_tile=1, TP8 apr 1, 1 <= G < 8, S >= 1"
+            )
         if epilogue.helpers and (
             super_tile != 1
             or epilogue.rows_per_tile != world_size
@@ -361,9 +365,13 @@ def make_quick_allreduce_mesh_kernel(
         for g in range(_n_groups)
     )
     REST_ROWS = tuple(r for g in ROW_GROUPS[1:] for r in g)
-    BAL_KEEP = tuple(sorted((self_rank + i) % world_size for i in range(world_size - bal_g)))
+    BAL_KEEP = tuple(
+        sorted((self_rank + i) % world_size for i in range(world_size - bal_g))
+    )
     BAL_GIVE = tuple(r for r in range(world_size) if r not in BAL_KEEP)
-    PAIR_KEEP = tuple(sorted((self_rank + i) % world_size for i in range(world_size - pair_g)))
+    PAIR_KEEP = tuple(
+        sorted((self_rank + i) % world_size for i in range(world_size - pair_g))
+    )
     PAIR_GIVE = tuple(r for r in range(world_size) if r not in PAIR_KEEP)
     n_push = len(push_peers)
 
@@ -909,7 +917,7 @@ def make_quick_allreduce_mesh_kernel(
                     _pack_reduce_scatter(atoms)
                     gpu.barrier()
                     _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
-                    if i > fx.Int32(0):
+                    if i > fx.Int32(0):  # noqa: SIM102
                         if tid == 0:
                             _wait_flag(rd_addr, last)
                     _publish(PHASE_REDUCE_SCATTER, rank, color)
@@ -1176,7 +1184,9 @@ def make_quick_allreduce_mesh_kernel(
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
                     color = fx.Int32(1)
-        if const_expr(not (super_tile == 1 and (helpers or help_bal or help_pair))):
+        if const_expr(  # noqa: SIM102
+            not (super_tile == 1 and (helpers or help_bal or help_pair))
+        ):
             # (the helpers build stores the main WGs' colours itself)
             if tid == 0:
                 _store_color(color)

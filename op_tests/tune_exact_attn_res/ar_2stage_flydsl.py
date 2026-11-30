@@ -12,15 +12,20 @@ Same algorithm as the HIP kernel:
   stage 2      all-gather: thread t copies pack lane of rank ((t / TNUM) + rank) % 8's tmp into the output.
 The input is first copied into this rank's registered input buffer (as main does on the eager path).
 """
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import range_constexpr, rocdl
-from flydsl.expr.typing import Int32, T
+from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
 from aiter.ops.flydsl.kernels.comm.transport import (
-    _buffer_load, _buffer_ptr, _to_sgpr_i64, atom_bf16_to_f32, atom_f32_to_bf16,
+    _buffer_load,
+    _buffer_ptr,
+    _to_sgpr_i64,
+    atom_bf16_to_f32,
+    atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, current_stream_arg
 
@@ -92,14 +97,19 @@ def _st16(base_i64, pack, vec):
 
 
 def build(npacks, nwg, nwaves, rank, world=WORLD):
-    NPACKS = int(npacks); NWG = int(nwg); NWAVES = int(nwaves); RANK = int(rank)
-    WORLD = int(world)  # TP size; the flag layout keeps the TP8 slots (bid * WORLD + rank < NB * 8)
+    NPACKS = int(npacks)
+    NWG = int(nwg)
+    NWAVES = int(nwaves)
+    RANK = int(rank)
+    WORLD = int(
+        world
+    )  # TP size; the flag layout keeps the TP8 slots (bid * WORLD + rank < NB * 8)
     THREADS = NWAVES * WAVE
     TNUM = THREADS // WORLD
     PART = NPACKS // WORLD
     START = RANK * PART
     END = START + PART
-    assert NPACKS % WORLD == 0, 'packs must split evenly over the ranks'
+    assert NPACKS % WORLD == 0, "packs must split evenly over the ranks"
     STRIDE = NWG * TNUM
     ITER = (PART + STRIDE - 1) // STRIDE  # uniform trip count per block, tail masked
 
@@ -107,9 +117,14 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
     class Shared:
         stage: fx.Array[fx.Int32, THREADS * 4, 16]
 
-    @flyc.kernel(name=f"ar2s_fly_n{NPACKS}_g{NWG}_w{NWAVES}_r{RANK}" + (f"_W{WORLD}" if WORLD != 8 else ""),
-                 known_block_size=[THREADS, 1, 1])
-    def ar2s_kernel(in_tab: fx.Tensor, tmp_tab: fx.Tensor, flag_tab: fx.Tensor, out_ptr: fx.Tensor):
+    @flyc.kernel(
+        name=f"ar2s_fly_n{NPACKS}_g{NWG}_w{NWAVES}_r{RANK}"
+        + (f"_W{WORLD}" if WORLD != 8 else ""),
+        known_block_size=[THREADS, 1, 1],
+    )
+    def ar2s_kernel(
+        in_tab: fx.Tensor, tmp_tab: fx.Tensor, flag_tab: fx.Tensor, out_ptr: fx.Tensor
+    ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         warp_id = tid // fx.Int32(TNUM)
@@ -125,9 +140,13 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
         my_tmp = _buffer_load(tt_tab, fx.Int32(RANK), 1, fx.Int64)[0]
         peer_sel = (tid < fx.Int32(WORLD)).select(tid, fx.Int32(0))
         peer_flags = _buffer_load(ft_tab, peer_sel, 1, fx.Int64)[0]
-        src_in = _buffer_load(it_tab, warp_id, 1, fx.Int64)[0]          # stage 1: rank warp_id's input
+        src_in = _buffer_load(it_tab, warp_id, 1, fx.Int64)[
+            0
+        ]  # stage 1: rank warp_id's input
         g_rank = (warp_id + fx.Int32(RANK)) % fx.Int32(WORLD)
-        src_tmp = _buffer_load(tt_tab, g_rank, 1, fx.Int64)[0]          # stage 2: rank g_rank's tmp
+        src_tmp = _buffer_load(tt_tab, g_rank, 1, fx.Int64)[
+            0
+        ]  # stage 2: rank g_rank's tmp
 
         cnt_addr = my_flags + ((fx.Int32(CNT_OFF) + bid) * fx.Int32(4)).to(fx.Int64)
         flag = C.load_i32_global_system(cnt_addr) + fx.Int32(1)
@@ -135,10 +154,20 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
         # start_sync
         if tid < fx.Int32(WORLD):
             C.store_i32_global_system_monotonic(
-                peer_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
-                flag)
+                peer_flags
+                + (
+                    (fx.Int32(START_OFF) + bid * fx.Int32(WORLD) + fx.Int32(RANK))
+                    * fx.Int32(4)
+                ).to(fx.Int64),
+                flag,
+            )
             C.spin_until_ge_i32_system(
-                my_flags + ((fx.Int32(START_OFF) + bid * fx.Int32(WORLD) + tid) * fx.Int32(4)).to(fx.Int64), flag)
+                my_flags
+                + (
+                    (fx.Int32(START_OFF) + bid * fx.Int32(WORLD) + tid) * fx.Int32(4)
+                ).to(fx.Int64),
+                flag,
+            )
         rocdl.s_barrier()
 
         # stage 1: reduce-scatter into this rank's tmp
@@ -152,12 +181,26 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
             rocdl.s_waitcnt(lgkmcnt=0)
             rocdl.s_barrier()
             if warp_id == fx.Int32(0):
-                acc = atom_bf16_to_f32(fx.Vector.from_elements(
-                    [fx.Int32(sh[lane * fx.Int32(4) + fx.Int32(e)]) for e in range_constexpr(4)], fx.Int32))
+                acc = atom_bf16_to_f32(
+                    fx.Vector.from_elements(
+                        [
+                            fx.Int32(sh[lane * fx.Int32(4) + fx.Int32(e)])
+                            for e in range_constexpr(4)
+                        ],
+                        fx.Int32,
+                    )
+                )
                 for r in range_constexpr(1, WORLD):
                     base = (fx.Int32(r * TNUM) + lane) * fx.Int32(4)
-                    acc = acc + atom_bf16_to_f32(fx.Vector.from_elements(
-                        [fx.Int32(sh[base + fx.Int32(e)]) for e in range_constexpr(4)], fx.Int32))
+                    acc = acc + atom_bf16_to_f32(
+                        fx.Vector.from_elements(
+                            [
+                                fx.Int32(sh[base + fx.Int32(e)])
+                                for e in range_constexpr(4)
+                            ],
+                            fx.Int32,
+                        )
+                    )
                 if live:
                     _st16(my_tmp, idx - fx.Int32(START), atom_f32_to_bf16(acc))
             rocdl.s_waitcnt(lgkmcnt=0)
@@ -170,11 +213,21 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
         flag2 = flag + fx.Int32(1)
         if tid < fx.Int32(WORLD):
             C.store_i32_global_system_release(
-                peer_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD) + fx.Int32(RANK)) * fx.Int32(4)).to(fx.Int64),
-                flag2)
+                peer_flags
+                + (
+                    (fx.Int32(END_OFF) + bid * fx.Int32(WORLD) + fx.Int32(RANK))
+                    * fx.Int32(4)
+                ).to(fx.Int64),
+                flag2,
+            )
             C.spin_until_ge_i32_system(
-                my_flags + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD) + tid) * fx.Int32(4)).to(fx.Int64), flag2,
-                acquire=True)
+                my_flags
+                + ((fx.Int32(END_OFF) + bid * fx.Int32(WORLD) + tid) * fx.Int32(4)).to(
+                    fx.Int64
+                ),
+                flag2,
+                acquire=True,
+            )
         rocdl.s_barrier()
         if tid == fx.Int32(0):
             C.store_i32_global_system_monotonic(cnt_addr, flag2)
@@ -188,9 +241,16 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
             it2 = it2 + fx.Int32(1)
 
     @flyc.jit
-    def launch(in_tab, tmp_tab, flag_tab, out_ptr, stream: fx.Stream = fx.Stream(None)):
+    def launch(
+        in_tab,
+        tmp_tab,
+        flag_tab,
+        out_ptr,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
         ar2s_kernel(in_tab, tmp_tab, flag_tab, out_ptr).launch(
-            grid=(fx.Int64(NWG), 1, 1), block=(THREADS, 1, 1), stream=stream)
+            grid=(fx.Int64(NWG), 1, 1), block=(THREADS, 1, 1), stream=stream
+        )
 
     return launch
 
@@ -198,14 +258,26 @@ def build(npacks, nwg, nwaves, rank, world=WORLD):
 class FlyAR2Stage:
     """IPC buffers (registered input, tmp, flags) on a symmetric heap and the launch, one per (group, max size)."""
 
-    def __init__(self, group, device, rank, max_numel, world=WORLD, data_mem="finegrained"):
+    def __init__(
+        self, group, device, rank, max_numel, world=WORLD, data_mem="finegrained"
+    ):
         from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
-        self.rank = int(rank); self.device = device; self.max_numel = int(max_numel); self.world = int(world)
+
+        self.rank = int(rank)
+        self.device = device
+        self.max_numel = int(max_numel)
+        self.world = int(world)
         assert 2 <= self.world <= WORLD, "the flag layout has TP8 slots"
         from aiter.ops.flydsl.ipc_heap import IpcHeap
 
         def heap(memory):
-            return IpcSymmetricHeap(rank=rank, world_size=self.world, device=device, group=group, memory=memory)
+            return IpcSymmetricHeap(
+                rank=rank,
+                world_size=self.world,
+                device=device,
+                group=group,
+                memory=memory,
+            )
 
         if data_mem in ("coarse_in", "coarse"):
             # hipDeviceMallocDefault (coarse-grained, L2-cached) input buffer, as production CA's torch.empty input
@@ -218,10 +290,17 @@ class FlyAR2Stage:
             self.heap_tmp = self.heap_data
         self.heap_flag = heap("uncached")
         self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
-        self.tmp = self.heap_tmp.create_tensor((self.max_numel // self.world + 64,), torch.bfloat16)
+        self.tmp = self.heap_tmp.create_tensor(
+            (self.max_numel // self.world + 64,), torch.bfloat16
+        )
         self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
-        self.flags.zero_(); torch.cuda.synchronize(device)
-        self._heaps = [self.heap_data] + ([self.heap_tmp] if self.heap_tmp is not self.heap_data else []) + [self.heap_flag]
+        self.flags.zero_()
+        torch.cuda.synchronize(device)
+        self._heaps = (
+            [self.heap_data]
+            + ([self.heap_tmp] if self.heap_tmp is not self.heap_data else [])
+            + [self.heap_flag]
+        )
         for h in self._heaps:
             h.publish()
         self.in_tab = self.heap_data.p2p_table(self.inbuf)
@@ -231,10 +310,20 @@ class FlyAR2Stage:
 
     def all_reduce(self, inp, out, nwg, nwaves):
         n = inp.numel()
-        assert n <= self.max_numel and n % (self.world * 8) == 0 and inp.dtype == torch.bfloat16
+        assert (
+            n <= self.max_numel
+            and n % (self.world * 8) == 0
+            and inp.dtype == torch.bfloat16
+        )
         self.inbuf[:n].copy_(inp.view(-1))  # copy-in, as main's eager path
         key = (n, int(nwg), int(nwaves))
-        args = (self.in_tab, self.tmp_tab, self.flag_tab, out, current_stream_arg(inp.device))
+        args = (
+            self.in_tab,
+            self.tmp_tab,
+            self.flag_tab,
+            out,
+            current_stream_arg(inp.device),
+        )
         if (cf := self._launch.get(key)) is None:
             # compile once per geometry: a plain call of a @flyc.jit function re-traces it (ms of host time)
             cf = flyc.compile(build(n // 8, nwg, nwaves, self.rank, self.world), *args)

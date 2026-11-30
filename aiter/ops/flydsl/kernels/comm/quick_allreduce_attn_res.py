@@ -461,7 +461,9 @@ class MeshAttnResEpilogue:
         # so its mix reads LDS instead of HBM a second time. Same bits.
         self.pf_stash = bool(pf_stash)
         if self.pf_stash and (self.n_pf != 1 or not self.stash_rows):
-            raise ValueError("pf_stash needs exactly one prefetched row and stash_rows > 0")
+            raise ValueError(
+                "pf_stash needs exactly one prefetched row and stash_rows > 0"
+            )
         self.helpers = int(helpers)
         # Balanced helpers (default off): ``help_bal`` = 10*G + S, every main WG
         # hands its last G rows to a helper serving S mains, for launches where
@@ -469,40 +471,76 @@ class MeshAttnResEpilogue:
         # grid 256). Same per-row restrictions as ``helpers``.
         self.help_bal = int(help_bal)
         if self.park_ag and (self.fuse_norm or self.early_prefix or self.lazy_ag):
-            raise ValueError("park_ag is not built with fuse_norm, early_prefix or lazy_ag")
+            raise ValueError(
+                "park_ag is not built with fuse_norm, early_prefix or lazy_ag"
+            )
         # Paired helpers over many tiles (default off): ``help_pair`` = G, the
         # host launches 2 * min(num_tiles, grid // 2) blocks and helper b runs
         # the last G rows of every tile of main b (see the mesh).
         self.help_pair = int(help_pair)
         if self.help_pair and (
             not 1 <= self.help_pair < self.rows_per_tile
-            or self.helpers or self.help_bal or self.n_pf or self.pipe_rows
-            or self.pre_ld or self.lazy_ag or self.stash_dma or self.fuse_norm
-            or self.early_prefix or self.rs_ahead or self.park_ag
+            or self.helpers
+            or self.help_bal
+            or self.n_pf
+            or self.pipe_rows
+            or self.pre_ld
+            or self.lazy_ag
+            or self.stash_dma
+            or self.fuse_norm
+            or self.early_prefix
+            or self.rs_ahead
+            or self.park_ag
         ):
-            raise ValueError("help_pair = G in [1, rows) on the plain per-row epilogue only")
-        if self.helper_pf and (self.n_pf or not (self.helpers or self.help_bal or self.help_pair)):
+            raise ValueError(
+                "help_pair = G in [1, rows) on the plain per-row epilogue only"
+            )
+        if self.helper_pf and (
+            self.n_pf or not (self.helpers or self.help_bal or self.help_pair)
+        ):
             raise ValueError("helper_pf needs helpers or help_bal and no pf_rs/pf_ag")
-        if self.help_bal and (self.helpers or self.n_pf or self.pipe_rows or self.pre_ld
-                              or self.lazy_ag or self.stash_dma or self.fuse_norm
-                              or self.early_prefix or self.rs_ahead):
+        if self.help_bal and (
+            self.helpers
+            or self.n_pf
+            or self.pipe_rows
+            or self.pre_ld
+            or self.lazy_ag
+            or self.stash_dma
+            or self.fuse_norm
+            or self.early_prefix
+            or self.rs_ahead
+        ):
             raise ValueError("help_bal is built for the plain per-row epilogue only")
         if self.helpers not in (0, 1, 3, 7):
-            raise ValueError("helpers must be 0, 1, 3 or 7 (helpers + 1 divides 8 rows)")
+            raise ValueError(
+                "helpers must be 0, 1, 3 or 7 (helpers + 1 divides 8 rows)"
+            )
         if self.helpers and (
-            self.n_pf or self.pipe_rows or self.pre_ld or self.lazy_ag
-            or self.stash_dma or self.fuse_norm or self.early_prefix or self.rs_ahead
+            self.n_pf
+            or self.pipe_rows
+            or self.pre_ld
+            or self.lazy_ag
+            or self.stash_dma
+            or self.fuse_norm
+            or self.early_prefix
+            or self.rs_ahead
         ):
             raise ValueError("helpers is built for the plain per-row epilogue only")
         if self.late_out and (self.fuse_norm or self.early_prefix):
             raise ValueError("late_out is not built with fuse_norm or early_prefix")
         if (self.pre_ld or self.late_pout) and (self.fuse_norm or self.early_prefix):
-            raise ValueError("pre_ld / late_pout are not built with fuse_norm or early_prefix")
+            raise ValueError(
+                "pre_ld / late_pout are not built with fuse_norm or early_prefix"
+            )
         if self.rs_ahead and (self.lazy_ag or self.pf_rs):
             raise ValueError("rs_ahead needs lazy_ag off and pf_rs == 0")
         if self.stash_dma and (
-            self.stash_rows != nvb or self.padded or self.atoms_per_row != 1
-            or self.n_pf or fuse_norm or self.early_prefix
+            self.stash_rows != nvb
+            or self.padded
+            or self.atoms_per_row != 1
+            or self.n_pf
+            or fuse_norm
+            or self.early_prefix
         ):
             raise ValueError(
                 "stash_dma needs stash_rows == nvb, a native one-atom row and no "
@@ -543,13 +581,17 @@ class MeshAttnResEpilogue:
         # row instead of across rows. Same bits.
         self.ld_first = bool(ld_first)
         if self.ld_first and (self.pipe_rows or not self.stash_rows or self.stash_dma):
-            raise ValueError("ld_first needs stash_rows > 0 and no pipe_rows / stash_dma")
+            raise ValueError(
+                "ld_first needs stash_rows > 0 and no pipe_rows / stash_dma"
+            )
         if not 0 <= self.sched <= 5:
             raise ValueError("sched must be in [0, 5]")
         self.touch_slot = 0
         if self.touch_next or self.touch_wait:
             if self.padded or self.fuse_norm or self.n_waves < 2:
-                raise ValueError("touch_* is built for the native multi-wave per-row path")
+                raise ValueError(
+                    "touch_* is built for the native multi-wave per-row path"
+                )
             self.touch_slot = -(-self.partial_floats // 4) * 4
             self.partial_floats = self.touch_slot + 4
         self._partials = (
@@ -853,7 +895,9 @@ class _BoundMeshAttnRes:
         lim = fx.Int32(epi.nvb * epi.row_stride_i32)
         # threads past the nvb rows' lines (none at 896 x 128 B = 8 x 14 KB)
         # touch their row's first line again
-        off = (self.tid * fx.Int32(32) < lim).select(off, self._bank_row_i32(tile, r, 0))
+        off = (self.tid * fx.Int32(32) < lim).select(
+            off, self._bank_row_i32(tile, r, 0)
+        )
         v = _buffer_load(self.bank_buf, off, 1, fx.Int32)[0]
         if const_expr(getattr(self, "_sink", None) is None):
             self._sink = v
@@ -863,7 +907,9 @@ class _BoundMeshAttnRes:
     def _touch_flush(self):
         """Write the sink to the dedicated LDS word (keeps the touches)."""
         if const_expr(getattr(self, "_sink", None) is not None):
-            sink = fx.Vector.from_elements([self._sink], fx.Int32).bitcast(fx.Float32)[0]
+            sink = fx.Vector.from_elements([self._sink], fx.Int32).bitcast(fx.Float32)[
+                0
+            ]
             _LdsWindow(self.lds, fx.Int32(self.epi.touch_slot))[fx.Int32(0)] = sink
             self._sink = None
 
@@ -886,12 +932,16 @@ class _BoundMeshAttnRes:
         self._pre = None
         self._out_pend = None
         order = tuple(range(self.epi.rows_per_tile)) if rows is None else tuple(rows)
-        self._pf_set = frozenset(pre) if isinstance(pre, (tuple, frozenset)) else frozenset()
+        self._pf_set = (
+            frozenset(pre) if isinstance(pre, (tuple, frozenset)) else frozenset()
+        )
         if const_expr(self.epi.park_ag):
             apr = self.epi.atoms_per_row
             for r in order:
                 for a in range_constexpr(apr):
-                    self.io.store(self.out_buf, tile, r * apr + a, gathered[r * apr + a])
+                    self.io.store(
+                        self.out_buf, tile, r * apr + a, gathered[r * apr + a]
+                    )
             # each row's reload must see its store
             rocdl.s_waitcnt(vmcnt=0)
             gathered = _ParkedAtoms(self.io, self.out_buf, tile)
@@ -926,7 +976,9 @@ class _BoundMeshAttnRes:
         prev = None
         for r in range_constexpr(epi.rows_per_tile):
             pv, rows, sums = self._fn_front(tile, r, gathered)
-            totals, tot_prev = self._fn_reduce(r, sums, None if prev is None else prev[2])
+            totals, tot_prev = self._fn_reduce(
+                r, sums, None if prev is None else prev[2]
+            )
             if const_expr(prev is not None):
                 self._fn_store(tile, prev[0], prev[1], tot_prev)
             mix, local = self._fn_mix(tile, r, pv, rows, totals)
@@ -1031,7 +1083,9 @@ class _BoundMeshAttnRes:
                 mix.append(pterm if accs[a] is None else pterm + accs[a])
         local = None
         for a in range_constexpr(apr):
-            s = fx.Float32((mix[a] * mix[a]).reduce(ReductionOp.ADD, fastmath="reassoc"))
+            s = fx.Float32(
+                (mix[a] * mix[a]).reduce(ReductionOp.ADD, fastmath="reassoc")
+            )
             local = s if local is None else local + s
         return mix, local
 
@@ -1140,10 +1194,9 @@ class _BoundMeshAttnRes:
         rsrc = rocdl.get_buffer_rsrc(self.bank_buf)
         wave_base = (self.tid // fx.Int32(WAVE)) * fx.Int32(WAVE)
         for j in range_constexpr(epi.nvb):
-            byte_off = (
-                fx.Int32(epi.stash_base * 4 + j * epi.block * ATOM_I32 * 4)
-                + wave_base * fx.Int32(ATOM_I32 * 4)
-            )
+            byte_off = fx.Int32(
+                epi.stash_base * 4 + j * epi.block * ATOM_I32 * 4
+            ) + wave_base * fx.Int32(ATOM_I32 * 4)
             byte_off = fx.Int32(rocdl.readfirstlane(T.i32, byte_off.ir_value()))
             lds_ptr = fx.to_llvm_ptr(
                 fx.add_offset(
@@ -1167,7 +1220,10 @@ class _BoundMeshAttnRes:
         for a in range_constexpr(self.epi.atoms_per_row):
             off = self._stash_off(j, a)
             bits = fx.Vector.from_elements(
-                [fx.Float32(self.lds[off + fx.Int32(e)]) for e in range_constexpr(ATOM_I32)],
+                [
+                    fx.Float32(self.lds[off + fx.Int32(e)])
+                    for e in range_constexpr(ATOM_I32)
+                ],
                 fx.Float32,
             )
             out.append(bits.bitcast(fx.BFloat16).to(fx.Float32))
@@ -1290,7 +1346,8 @@ class _BoundMeshAttnRes:
         pf = r < epi.n_pf or r in self._pf_set
         if const_expr(epi.ld_first and not pf):
             self._pipe = {
-                j: self._bank_row_raw(tile, r, j) for j in range_constexpr(epi.stash_rows)
+                j: self._bank_row_raw(tile, r, j)
+                for j in range_constexpr(epi.stash_rows)
             }
 
         # prefix = bf16(prefix_in + bf16(all-reduce)), rounded before scoring.
@@ -1400,7 +1457,9 @@ class _BoundMeshAttnRes:
         # so only the running accumulator and one row are live.
         accs = [None] * apr
         for k in range_constexpr(epi.nvb):
-            if const_expr(rows is None and (not pf or epi.pf_stash) and k < epi.stash_rows):
+            if const_expr(
+                rows is None and (not pf or epi.pf_stash) and k < epi.stash_rows
+            ):
                 row = self._stash_row(k)
             else:
                 row = self._bank_row(tile, r, k) if rows is None else rows[k]
@@ -1478,9 +1537,7 @@ def _block_reduce_read(n_rows, *, tid, block: int, lds):
     for p in range_constexpr(n_pass):
         for k in range_constexpr(rows_per_pass):
             if const_expr(p * rows_per_pass + k < n_rows):
-                totals.append(
-                    fx.Float32(rocdl.readlane(T.f32, accs[p], k * seg_width))
-                )
+                totals.append(fx.Float32(rocdl.readlane(T.f32, accs[p], k * seg_width)))
     return totals
 
 

@@ -47,14 +47,14 @@ def _sum_hidden(x, chunk):
     H = x.shape[-1]
     acc = None
     for lo in range(0, H, chunk):
-        p = x[..., lo:min(lo + chunk, H)].sum(-1)
+        p = x[..., lo : min(lo + chunk, H)].sum(-1)
         acc = p if acc is None else acc + p
     return acc
 
 
 def _mix(rows, w, order):
     n = len(rows)
-    terms = [rows[j] * w[:, j: j + 1] for j in range(n)]
+    terms = [rows[j] * w[:, j : j + 1] for j in range(n)]
     if order == "fwd":
         acc = terms[0]
         for t in terms[1:]:
@@ -75,9 +75,24 @@ def _mix(rows, w, order):
     raise ValueError(order)
 
 
-def _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb, *, dtype,
-            chunk=None, order="fwd", softmax_max=False, out_norm=True,
-            tok_chunk=512, pref=None):
+def _member(
+    ar,
+    prefix_in,
+    bank,
+    cw,
+    ow,
+    eps,
+    score_eps,
+    nvb,
+    *,
+    dtype,
+    chunk=None,
+    order="fwd",
+    softmax_max=False,
+    out_norm=True,
+    tok_chunk=512,
+    pref=None
+):
     """One implementation of the AttnRes formula; see the module doc."""
     prefix = _prefix(ar, prefix_in) if pref is None else pref
     cwd, owd = cw.to(dtype), ow.to(dtype)
@@ -88,9 +103,12 @@ def _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb, *, dtype,
         rows.append(prefix[lo:hi].to(dtype))
         H = rows[0].shape[-1]
         scores = torch.stack(
-            [_sum_hidden(r * cwd, chunk)
-             / torch.sqrt(_sum_hidden(r * r, chunk) / H + score_eps)
-             for r in rows], -1
+            [
+                _sum_hidden(r * cwd, chunk)
+                / torch.sqrt(_sum_hidden(r * r, chunk) / H + score_eps)
+                for r in rows
+            ],
+            -1,
         )
         if softmax_max:
             e = torch.exp(scores - scores.max(-1, keepdim=True).values)
@@ -99,8 +117,11 @@ def _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb, *, dtype,
             w = torch.softmax(scores, -1)
         mix = _mix(rows, w, order)
         if out_norm:
-            o = mix * torch.rsqrt(_sum_hidden(mix * mix, chunk) / H + eps
-                                  ).unsqueeze(-1) * owd
+            o = (
+                mix
+                * torch.rsqrt(_sum_hidden(mix * mix, chunk) / H + eps).unsqueeze(-1)
+                * owd
+            )
         else:
             o = mix
         outs.append(o.to(torch.bfloat16))
@@ -109,26 +130,60 @@ def _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb, *, dtype,
 
 
 MEMBERS = (
-    ("m0_base", dict(chunk=None, order="fwd", softmax_max=False)),
-    ("m1_revmix", dict(chunk=None, order="rev", softmax_max=False)),
-    ("m2_pairmix", dict(chunk=None, order="pair", softmax_max=False)),
-    ("m3_chunk256", dict(chunk=256, order="fwd", softmax_max=False)),
-    ("m4_softmax_max", dict(chunk=None, order="fwd", softmax_max=True)),
-    ("m5_chunk512rev", dict(chunk=512, order="rev", softmax_max=False)),
+    ("m0_base", {"chunk": None, "order": "fwd", "softmax_max": False}),
+    ("m1_revmix", {"chunk": None, "order": "rev", "softmax_max": False}),
+    ("m2_pairmix", {"chunk": None, "order": "pair", "softmax_max": False}),
+    ("m3_chunk256", {"chunk": 256, "order": "fwd", "softmax_max": False}),
+    ("m4_softmax_max", {"chunk": None, "order": "fwd", "softmax_max": True}),
+    ("m5_chunk512rev", {"chunk": 512, "order": "rev", "softmax_max": False}),
 )
 
 
-def ensemble(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb, *,
-             out_norm=True, members=MEMBERS, tok_chunk=512):
+def ensemble(
+    ar,
+    prefix_in,
+    bank,
+    cw,
+    ow,
+    eps,
+    score_eps,
+    nvb,
+    *,
+    out_norm=True,
+    members=MEMBERS,
+    tok_chunk=512
+):
     """(ref64_bf16, ref_prefix, {name: bf16 fp32-member output})."""
-    ref64, pref = _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb,
-                          dtype=torch.float64, out_norm=out_norm,
-                          tok_chunk=tok_chunk)
+    ref64, pref = _member(
+        ar,
+        prefix_in,
+        bank,
+        cw,
+        ow,
+        eps,
+        score_eps,
+        nvb,
+        dtype=torch.float64,
+        out_norm=out_norm,
+        tok_chunk=tok_chunk,
+    )
     out = {}
     for name, kw in members:
-        out[name], _ = _member(ar, prefix_in, bank, cw, ow, eps, score_eps, nvb,
-                               dtype=torch.float32, out_norm=out_norm,
-                               tok_chunk=tok_chunk, pref=pref, **kw)
+        out[name], _ = _member(
+            ar,
+            prefix_in,
+            bank,
+            cw,
+            ow,
+            eps,
+            score_eps,
+            nvb,
+            dtype=torch.float32,
+            out_norm=out_norm,
+            tok_chunk=tok_chunk,
+            pref=pref,
+            **kw
+        )
     return ref64, pref, out
 
 
@@ -147,19 +202,19 @@ def stats(x, ref64):
     d = (x.float() - r).abs()
     rms = r.pow(2).mean(-1, keepdim=True).sqrt()
     big = r.abs() > 0.1 * rms
-    ulp = r.abs().clamp_min(2.0 ** -126) * 2.0 ** -8
+    ulp = r.abs().clamp_min(2.0**-126) * 2.0**-8
     u = d / ulp
-    return dict(
-        max_err_rms=float((d / rms).max()),
-        max_ulp_big=float(u[big].max()),
-        miss_frac=float((x != ref64).float().mean()),
-        max_abs=float(d.max()),
+    return {
+        "max_err_rms": float((d / rms).max()),
+        "max_ulp_big": float(u[big].max()),
+        "miss_frac": float((x != ref64).float().mean()),
+        "max_abs": float(d.max()),
         # |ref| of the most extreme element, in row-RMS units. The absolute
         # floor on max_err_rms is two bf16 steps at that element, so it has to
         # travel with the statistics.
-        peak=float((r.abs() / rms).max()),
-        n=int(x.numel()),
-    )
+        "peak": float((r.abs() / rms).max()),
+        "n": int(x.numel()),
+    }
 
 
 KEYS = ("max_err_rms", "max_ulp_big", "miss_frac")
@@ -175,7 +230,7 @@ KEYS = ("max_err_rms", "max_ulp_big", "miss_frac")
 # differ by when they straddle it -- and at most 0.1 % of elements not
 # bit-equal to bf16(exact).
 FLOOR_ULP = 2.0
-FLOOR_STEPS = 2.0      # x one bf16 ulp at the peak element, for max_err_rms
+FLOOR_STEPS = 2.0  # x one bf16 ulp at the peak element, for max_err_rms
 FLOOR_MISS = 1e-3
 # ...but a fraction floor must also sit several elements above zero, or at
 # small outputs it is a statement about individual elements again: at T=1,
@@ -188,10 +243,11 @@ FLOOR_MISS_N = 16
 
 def _floors(kern_stats):
     return {
-        "max_err_rms": FLOOR_STEPS * 2.0 ** -8 * kern_stats["peak"],
+        "max_err_rms": FLOOR_STEPS * 2.0**-8 * kern_stats["peak"],
         "max_ulp_big": FLOOR_ULP,
-        "miss_frac": max(FLOOR_MISS,
-                         FLOOR_MISS_N / max(1, kern_stats.get("n", 0) or 1)),
+        "miss_frac": max(
+            FLOOR_MISS, FLOOR_MISS_N / max(1, kern_stats.get("n", 0) or 1)
+        ),
     }
 
 
@@ -205,10 +261,16 @@ def gate(kern_stats, member_stats, slack=1.0, floors=True):
     has no spread. `slack` multiplies the ensemble half of the bar.
     """
     fl = _floors(kern_stats) if floors else {k: 0.0 for k in KEYS}
-    bars = {k: max(slack * max(m[k] for m in member_stats.values()), fl[k])
-            for k in KEYS}
-    marg = {k: (bars[k] / kern_stats[k] if kern_stats[k] > 0 else float("inf"))
-            for k in KEYS}
-    return dict(ok=all(kern_stats[k] <= bars[k] for k in KEYS),
-                bars=bars, margin=marg,
-                worst=min(KEYS, key=lambda k: marg[k]))
+    bars = {
+        k: max(slack * max(m[k] for m in member_stats.values()), fl[k]) for k in KEYS
+    }
+    marg = {
+        k: (bars[k] / kern_stats[k] if kern_stats[k] > 0 else float("inf"))
+        for k in KEYS
+    }
+    return {
+        "ok": all(kern_stats[k] <= bars[k] for k in KEYS),
+        "bars": bars,
+        "margin": marg,
+        "worst": min(KEYS, key=lambda k: marg[k]),
+    }
