@@ -62,7 +62,8 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
+           -tpr -hd -id -e -k --sim_ep --act --situ_beta --situ_linear_beta
+           --fused_shared_experts --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
@@ -139,9 +140,18 @@ def _import_mori_comm():
 
 
 # Config / quant-path spec
-def resolve_spec(quant_key):
+_ACTIVATIONS = {"silu": ActivationType.Silu, "situv2": ActivationType.Situv2}
+
+
+def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     """How to prepare weights / quantize activations / call fused_moe for a quant
     key.
+
+    ``act`` is the expert FFN's gate activation: ``silu`` (DeepSeek) or
+    ``situv2`` (Kimi-K3 ``hidden_act="situ"``,
+    ``beta*tanh(g/beta)*sigmoid(g) * linear_beta*tanh(u/linear_beta)``), whose
+    two constants ride along in the spec for both the device op and the
+    reference.
 
     Both keys are mxfp4-weight: the weights are per_1x32 either way and -q only
     picks the activation dtype of the grouped GEMM. The gfx1250 grouped MoE GEMM
@@ -152,7 +162,10 @@ def resolve_spec(quant_key):
         "key": quant_key,
         "aiter_qtype": QuantType.per_1x32,
         "gate_mode": GateMode.INTERLEAVE,
-        "activation": ActivationType.Silu,
+        "activation": _ACTIVATIONS[act],
+        "act": act,
+        "situ_beta": float(situ_beta),
+        "situ_linear_beta": float(situ_linear_beta),
     }
 
 
@@ -617,10 +630,16 @@ class RefModel:
             wd = self._cache[g] = (w1d, w2d)
         return wd
 
-    @staticmethod
-    def _ffn(x, w1d, w2d):
+    def _ffn(self, x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
-        return (torch.nn.functional.silu(gate) * up) @ w2d.t()
+        if self.spec["act"] == "situv2":
+            beta, lin = self.spec["situ_beta"], self.spec["situ_linear_beta"]
+            h = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (
+                lin * torch.tanh(up / lin)
+            )
+        else:
+            h = torch.nn.functional.silu(gate) * up
+        return h @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -671,6 +690,7 @@ class DeviceMoEPipeline:
         stage1_fused=False,
         stage2_fused=True,
         combine_quant="none",
+        max_tpr=None,
     ):
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
@@ -680,6 +700,8 @@ class DeviceMoEPipeline:
         self.sw1, self.sw2 = sw1, sw2
         self.routings = routings
         self.ct = ct
+        # Geometry capacity; > ct only under --sim_ep (see there).
+        self.max_tpr = ct if max_tpr is None else int(max_tpr)
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
@@ -719,7 +741,8 @@ class DeviceMoEPipeline:
 
         # The recipe + geometry are per-model, so they are fixed here; the
         # weights are per-layer and go to each forward() call. ONE op, reused by
-        # every layer. max_tokens_per_rank = ct.
+        # every layer. max_tokens_per_rank = ct (ct * sim_ep / world under
+        # --sim_ep).
         recipe = MegaMoERecipe.from_legacy(
             stage1_fused=self.stage1_fused,
             stage2_fused=self.stage2_fused,
@@ -737,7 +760,7 @@ class DeviceMoEPipeline:
             inter_dim=self.idim,
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
-            max_tokens_per_rank=self.ct,
+            max_tokens_per_rank=self.max_tpr,
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -748,7 +771,17 @@ class DeviceMoEPipeline:
             uid,
             per_rank_vmm=MegaMoEGfx1250.required_vmm_bytes(recipe, geometry),
         )
-        self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
+        situ = (
+            {
+                "situ_beta": self.spec["situ_beta"],
+                "situ_linear_beta": self.spec["situ_linear_beta"],
+            }
+            if self.spec["act"] == "situv2"
+            else {}
+        )
+        self.mega = MegaMoEGfx1250.from_recipe(
+            recipe, geometry, communicator=self.comm, **situ
+        )
         self.comm.barrier()
 
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
@@ -1215,7 +1248,15 @@ def main():
     # Set, not setdefault: the wire has to match this, so a stale environment
     # value would otherwise make -q a4w4_mxfp4 silently measure a8w4.
     os.environ["AITER_FORCE_A8W4"] = "0" if args.quant_type == "a4w4_mxfp4" else "1"
-    spec = resolve_spec(args.quant_type)
+    if args.act == "situv2":
+        # SiTUv2 picks its activation dtype from these, not AITER_FORCE_A8W4
+        # (bf16 when neither is set); keep it on what -q names.
+        a4 = args.quant_type == "a4w4_mxfp4"
+        os.environ["AITER_SITUV2_A4W4"] = "1" if a4 else "0"
+        os.environ["AITER_SITUV2_A8W4"] = "0" if a4 else "1"
+    spec = resolve_spec(
+        args.quant_type, args.act, args.situ_beta, args.situ_linear_beta
+    )
     spec["dispatch_wire"] = resolve_dispatch_wire(args.dispatch_wire, args.quant_type)
 
     if get_gfx() != "gfx1250":
@@ -1227,6 +1268,17 @@ def main():
     E, hdim, idim, topk = args.expert, args.hidden, args.inter, args.topk
     n_shared = args.fused_shared_experts
     ct, n_layers = args.token_per_rank, args.layers
+    # --sim_ep N: size the op for N ranks' receive bound (max_recv =
+    # world * max_tokens_per_rank = N * ct) while every rank still sends ct
+    # tokens. The CSV token bucket, the S1F receive cap and the compact plan
+    # width then match a real EP-N deployment; pair it with -e = N_experts *
+    # world / N so experts per rank match too.
+    sim_ep = args.sim_ep or dist_ctx.world
+    assert sim_ep >= dist_ctx.world and (ct * sim_ep) % dist_ctx.world == 0, (
+        f"--sim_ep {sim_ep} needs >= world_size {dist_ctx.world} and "
+        f"tokens/rank*sim_ep divisible by world_size"
+    )
+    max_tpr = ct * sim_ep // dist_ctx.world
     expert_balance = (
         os.environ.get("AITER_MOE_EXPERT_BALANCE", "False").lower() == "true"
     )
@@ -1251,11 +1303,14 @@ def main():
         print(
             f"[cfg] world={dist_ctx.world} layers={n_layers} tokens/rank={ct} hidden={hdim} "
             f"inter={idim} E={E} topk={topk} EPR={E // dist_ctx.world} quant={args.quant_type} "
+            f"sim_ep={sim_ep} max_tpr={max_tpr} max_recv={max_tpr * dist_ctx.world} "
             f"stage1_fused={args.stage1_fused} stage2_fused={args.stage2_fused} "
             f"dispatch_wire={spec['dispatch_wire']} "
             f"combine_quant={args.combine_quant} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
-            f"gate={spec['gate_mode'].name} fused_shared_experts={n_shared} "
+            f"gate={spec['gate_mode'].name} act={args.act}"
+            f"{f' situ_beta={args.situ_beta} situ_linear_beta={args.situ_linear_beta}' if args.act == 'situv2' else ''} "
+            f"fused_shared_experts={n_shared} "
             f"routing={args.routing}"
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
             f"expert_balance={expert_balance} data_init={data_dist} "
@@ -1401,6 +1456,7 @@ def main():
             stage1_fused=stage1_fused,
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
+            max_tpr=max_tpr,
         )
         pipe.setup(x0)
         pipe.capture(x0)
@@ -1492,6 +1548,8 @@ def main():
                     **(routing_load or {}),
                     "hidden": hdim,
                     "intermediate": idim,
+                    "act": args.act,
+                    "sim_ep": sim_ep,
                     "layers": n_layers,
                     "warmup": args.warmup,
                     "iters": args.iters,
@@ -1603,6 +1661,33 @@ def _parse_args():
         "-e", "--expert", type=int, default=384, help="routed experts (global)"
     )
     p.add_argument("-k", "--topk", type=int, default=6, help="top-k")
+    p.add_argument(
+        "--act",
+        type=str.lower,
+        choices=sorted(_ACTIVATIONS),
+        default="silu",
+        help="expert gate activation: silu (DeepSeek) | situv2 (Kimi-K3)",
+    )
+    p.add_argument(
+        "--situ_beta",
+        type=float,
+        default=4.0,
+        help="SiTUv2 gate beta (Kimi-K3 checkpoint: 4.0); --act situv2 only",
+    )
+    p.add_argument(
+        "--situ_linear_beta",
+        type=float,
+        default=25.0,
+        help="SiTUv2 up-projection beta (Kimi-K3 checkpoint: 25.0); --act situv2 only",
+    )
+    p.add_argument(
+        "--sim_ep",
+        type=int,
+        default=0,
+        help="simulate an EP-N deployment on fewer ranks: the op is sized for "
+        "max_recv = N * tokens/rank (CSV token bucket, S1F receive cap, compact "
+        "plan width as at EP-N); set -e so experts per rank match. 0 = world_size",
+    )
     p.add_argument(
         "--fused_shared_experts",
         type=int,
