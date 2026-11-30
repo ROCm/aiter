@@ -1686,6 +1686,18 @@ def _check_varlen_capable(q_format: AttentionFormat, v_format: AttentionFormat) 
         )
 
 
+# The low-rank tilt is built into the gfx950 Sol code objects only. A gfx942 row accepts its
+# kernel arguments and ignores them, so the call would return the untilted result.
+_TILT_CAPABLE_ARCHS = ("gfx950",)
+
+
+def _check_tilt_capable() -> None:
+    """Reject sol_tilt on an arch whose Sol code objects ignore it."""
+    arch = arch_info.get_arch()
+    if arch not in _TILT_CAPABLE_ARCHS:
+        raise NotImplementedError(f"MHA v4 sol_tilt is not implemented on {arch}")
+
+
 def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
     """An FP32 ``[batch, heads, Sq]`` LSE buffer for a BSHD ``q``, or None.
 
@@ -1857,7 +1869,8 @@ def mha_v4_packed(
     dispatch in every block-sparse mode.
 
     sol_tilt, (rank, plane stride in bytes, shift), adds the low-rank pooled value tilt (PoC) on
-    a tilt-enabled Sol row. aiter.ops.triton.attention.sol_tilt.sol_tilt_factors returns it with the
+    a tilt-enabled Sol row. Only gfx950 has one: other arches raise NotImplementedError.
+    aiter.ops.triton.attention.sol_tilt.sol_tilt_factors returns it with the
     factor planes; shift is a one-element int32 device tensor the kernel reads itself, so
     building the factors needs no host sync. The i8fp8 row takes sol_tilt_planes' planes and
     sol_tilt_valu_params' two-element tensor as shift, and the f8f6, f6f6 and f6f4 rows its
@@ -1868,6 +1881,8 @@ def mha_v4_packed(
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
+    if sol_tilt is not None and sol_tilt[0] > 0:
+        _check_tilt_capable()
     if sol_tilt is not None and pooled is None:
         raise ValueError(
             "sol_tilt corrects the Sol-Attn pooled values; it needs the pooled triple"

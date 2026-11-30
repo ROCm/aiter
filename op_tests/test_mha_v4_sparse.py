@@ -80,6 +80,7 @@ from aiter.ops.triton.attention.utils import (
     block_attn_mask_to_ragged_lut,
     sol_prepare,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
@@ -3753,6 +3754,40 @@ def test_mha_v4_sol_sorted_dispatch_needs_a_row_that_declares_it():
     with expect_raises(ValueError, match="sorted_dispatch orders the Sol-Attn launch"):
         mha_v4_packed(
             q, q, q, q, q, q, bf16, bf16, bf16, none, none, none, sorted_dispatch=True
+        )
+
+
+@parametrize(("arch", "refused"), [("gfx942", True), ("gfx950", False)])
+def test_mha_v4_packed_sol_tilt_is_refused_where_the_rows_ignore_it(arch, refused):
+    """A gfx942 Sol row accepts the tilt's kernel arguments and ignores them, so the call has to
+    fail loudly. Where the rows carry the tilt, the call goes on to its next argument check.
+    """
+    dummy = torch.empty(0)
+    bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
+    tilt = (2, 4096, torch.zeros(1, dtype=torch.int32))
+    error, match = (
+        (NotImplementedError, f"sol_tilt is not implemented on {arch}")
+        if refused
+        else (ValueError, "needs the pooled triple")
+    )
+    with (
+        mock.patch.object(arch_info, "get_arch", return_value=arch),
+        expect_raises(error, match=match),
+    ):
+        mha_v4_packed(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            bf16,
+            bf16,
+            bf16,
+            none,
+            none,
+            none,
+            sol_tilt=tilt,
         )
 
 
