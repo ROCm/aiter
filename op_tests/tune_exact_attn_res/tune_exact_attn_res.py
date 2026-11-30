@@ -53,7 +53,8 @@ SENT_VAL = 12345.0
 PROD = "prodca"
 
 GEOM = ("nwg", "nwaves", "wpe", "sched")
-KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g")
+KNOBS = GEOM + ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
+                "rs_wgs", "pf_s")
 SRC_FILES = ("fused_ar_attnres_flydsl.py", "ar_2stage_flydsl.py", "tune_exact_attn_res.py")
 CUS = 256
 

@@ -36,6 +36,10 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              to every rank), the other workgroups read the rows in row_map=2 order as their flags come up, so the
              link-bound reduce-scatter and the HBM-bound read run at the same time on different CUs. Same bits.
              Epoch of the flags: the call index of this geometry's counter slot (one atomic per workgroup).
+  rs_wgs     only the first rs_wgs workgroups run the (LDS) reduce-scatter, the rest go straight to the end sync, so
+             the read phase can use a wider grid than the link-bound reduce-scatter wants. Same bits.
+  pf_s       S of the next row is loaded at the top of the current row (one row of lookahead, carried across the
+             row loop), so the remote S latency of a row hides behind the previous row's bank work. Same bits.
   gbar       grid-barrier counter slot (host-assigned per NWG, so interleaved geometries never share a counter).
 """
 import flydsl.compiler as flyc
@@ -55,7 +59,8 @@ from ar_2stage_flydsl import (CNT_OFF, END_OFF, GBAR_OFF, ROWF_OFF, ROWF_ROWS, R
                               FlyAR2Stage, _ld16, _st16)
 
 ATOM, ATOM_I32 = 8, 4
-KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g")
+KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
+         "rs_wgs", "pf_s")
 
 
 def _dpp_sum(v):
@@ -93,6 +98,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         assert NRS >= 1 and NRD >= 1
         assert gbar < ROWF_SLOTS // 2 and M // int(world) <= ROWF_ROWS, "split: row-flag slots"
     ROWWISE = bool(PIPE or SPLIT)
+    RSW = int(kn.get("rs_wgs", 0)) or NWG
+    assert 1 <= RSW <= NWG and (RSW == NWG or not (RS_DIRECT or ROWWISE)), "rs_wgs: LDS reduce-scatter only"
+    PF_S = bool(kn.get("pf_s", 0))
+    assert not (PF_S and (ROWWISE or PRE_BANK)), "pf_s: plain row loop only"
     if PIPE:
         assert not (PRE_BANK or ROW_MAP or RS_DIRECT), "pipe has its own row walk and reduce-scatter"
         assert gbar < ROWF_SLOTS and M // int(world) <= ROWF_ROWS, "pipe: row-flag slots"
@@ -202,6 +211,31 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     if live:
                         _st16(my_tmp, idx - fx.Int32(START), atom_f32_to_bf16(acc))
                 it = it + fx.Int32(1)
+        elif const_expr(RSW != NWG):
+            STRIDE_R = RSW * TNUM
+            ITER_R = (PART + STRIDE_R - 1) // STRIDE_R
+            if bid < fx.Int32(RSW):
+                itw = fx.Int32(0)
+                while itw < fx.Int32(ITER_R):
+                    idxw = fx.Int32(START) + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
+                    livew = idxw < fx.Int32(START + PART)
+                    vw = _ld16(src_in, livew.select(idxw, fx.Int32(START)))
+                    for e in range_constexpr(4):
+                        fx.ptr_store(vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    rocdl.s_barrier()
+                    if warp_id == fx.Int32(0):
+                        accw = atom_bf16_to_f32(fx.Vector.from_elements(
+                            [fx.Int32(sh[lane * fx.Int32(4) + fx.Int32(e)]) for e in range_constexpr(4)], fx.Int32))
+                        for r in range_constexpr(1, WORLD_):
+                            basew = (fx.Int32(r * TNUM) + lane) * fx.Int32(4)
+                            accw = accw + atom_bf16_to_f32(fx.Vector.from_elements(
+                                [fx.Int32(sh[basew + fx.Int32(e)]) for e in range_constexpr(4)], fx.Int32))
+                        if livew:
+                            _st16(my_tmp, idxw - fx.Int32(START), atom_f32_to_bf16(accw))
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    rocdl.s_barrier()
+                    itw = itw + fx.Int32(1)
         else:
             it = fx.Int32(0)
             while it < fx.Int32(ITER):
@@ -352,7 +386,17 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 q = q + fx.Float32((vs[k] * vs[k]).reduce(ReductionOp.ADD, fastmath="reassoc"))
             return [d, q]
 
-        def row_body(lrow, turn, pre):
+        def s_vec(lrow):
+            """S of a row (clamped into range), the APT packs flattened into one i32 vector (a loop-carried value)"""
+            r_ = phys((lrow < fx.Int32(M)).select(lrow, fx.Int32(M - 1)))
+            ow_ = r_ // fx.Int32(MR)
+            sb_ = _buffer_load(tt_tab, ow_, 1, fx.Int64)[0]
+            sr_ = (r_ - ow_ * fx.Int32(MR)) * fx.Int32(A_TOTAL)
+            vs_ = [_ld16(sb_, sr_ + atoms[k]) for k in range_constexpr(APT)]
+            return fx.Vector.from_elements([vs_[k][e] for k in range_constexpr(APT) for e in range_constexpr(4)],
+                                           fx.Int32)
+
+        def row_body(lrow, turn, pre, s_pre=None):
             row = phys(lrow)
             rbase = row * fx.Int32(ROW_I32)
             bbase = row * fx.Int32(bank_stride_t)
@@ -380,7 +424,11 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 else:
                     praw = _buffer_load(pre_buf, rbase + cols[k], ATOM_I32, fx.Int32)
                 p = atom_bf16_to_f32(praw)
-                sv = atom_bf16_to_f32(_ld16(s_base, s_row + atoms[k]))
+                if const_expr(s_pre is not None):
+                    sv = atom_bf16_to_f32(fx.Vector.from_elements([s_pre[4 * k + e] for e in range_constexpr(4)],
+                                                                  fx.Int32))
+                else:
+                    sv = atom_bf16_to_f32(_ld16(s_base, s_row + atoms[k]))
                 if const_expr(PS_ROUND):
                     pb = atom_f32_to_bf16(p + sv)
                     ps = masked(k, atom_bf16_to_f32(pb))
@@ -559,12 +607,23 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 # turn 0 peeled: it consumes the loads issued before the waits
                 if bid < fx.Int32(M):
                     row_body(bid, fx.Int32(0), pre)
-            turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
-            while turn < fx.Int32(TURNS):
-                row = bid + turn * fx.Int32(NWG)
-                if row < fx.Int32(M):
-                    row_body(row, turn, None)
-                turn = turn + fx.Int32(1)
+            if const_expr(PF_S):
+                s_next = s_vec(bid)
+                turn = fx.Int32(TURNS if DIAG == 1 else 0)
+                while turn < fx.Int32(TURNS):
+                    row = bid + turn * fx.Int32(NWG)
+                    s_cur = s_next
+                    s_next = s_vec(row + fx.Int32(NWG))
+                    if row < fx.Int32(M):
+                        row_body(row, turn, None, s_cur)
+                    turn = turn + fx.Int32(1)
+            else:
+                turn = fx.Int32(TURNS if DIAG == 1 else (1 if PRE_BANK else 0))
+                while turn < fx.Int32(TURNS):
+                    row = bid + turn * fx.Int32(NWG)
+                    if row < fx.Int32(M):
+                        row_body(row, turn, None)
+                    turn = turn + fx.Int32(1)
 
     @flyc.jit
     def launch(in_tab, tmp_tab, flag_tab, prefix_ptr, bank_ptr, cw_ptr, ow_ptr, out_ptr, pout_ptr,
