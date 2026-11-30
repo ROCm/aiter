@@ -272,6 +272,12 @@ def launch_gemm_a8w8_256x256(
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
+    # tile_n 384 keeps its three A-scale panels side by side in one padded LDS row,
+    # so K-step s reads byte (s % 12) * 4 of the row: linear in s, and the panel a
+    # K-step refills always lands in that K-step's slot column.
+    SA_IL = wide and SA_PANEL_STAGES > 1
+    assert not SA_IL or (num_buffers, SA_PANEL_STAGES, KPAIR) == (3, 4, 1)
+    SA_RING_ROW = num_buffers * SA_PANEL_WIDTH + SA_PANEL_PAD if SA_IL else SA_PANEL_ROW
     LDS_PAD_A = 16
     # A-preshuffle: A is shuffle_mxfp8fp4_a-tiled, [M, K] -> [M/2, K/128, 2, 128]
     A_PAIR = 2 if a_preshuffle else 1
@@ -290,13 +296,16 @@ def launch_gemm_a8w8_256x256(
         if mx32
         else SC_K * (((tile_m + 15) // 16) * 16)
     )
+    SA_BYTES = tile_m * SA_RING_ROW if SA_IL else num_buffers * STAGE_SA
+    if SA_IL:
+        STAGE_SA = SA_PANEL_WIDTH  # a slot is a column of the shared row
     SB_ROW = SUPER_K // 32 if b_scale_32x32 else SUPER_K
     STAGE_SB = SB_SUPERS * SB_ROW if mx32 else ((N_BLOCKS + 15) // 16) * 16
     # B first so it keeps a 64-KiB-aligned base; the rest packs behind it.
     PLANAR_B_BASE = 0
     PLANAR_A_BASE = PLANAR_B_BASE + num_buffers * STAGE_B
     PLANAR_SA_BASE = PLANAR_A_BASE + num_buffers * STAGE_A
-    PLANAR_SB_BASE = PLANAR_SA_BASE + num_buffers * STAGE_SA
+    PLANAR_SB_BASE = PLANAR_SA_BASE + SA_BYTES
     PLANAR_END = PLANAR_SB_BASE + num_buffers * STAGE_SB
 
     partial_elem = (
@@ -630,7 +639,7 @@ def launch_gemm_a8w8_256x256(
                 else (tile_m, SA_PANEL_WIDTH)
             )
             SB_SHAPE = (SB_SUPERS, SB_ROW)
-            SA_LDS_STRIDE = SUPER_K if const_expr(a_scale_preshuffled) else SA_PANEL_ROW
+            SA_LDS_STRIDE = SUPER_K if const_expr(a_scale_preshuffled) else SA_RING_ROW
             SB_LDS_STRIDE = SB_ROW
             sa_gstride = (
                 i32_k
@@ -694,7 +703,7 @@ def launch_gemm_a8w8_256x256(
                     sa_gstride,
                     a_mask,
                     sa_bound,
-                    SA_PANEL_PAD,
+                    SA_RING_ROW - SA_PANEL_WIDTH if SA_IL else SA_PANEL_PAD,
                     True,
                 )
             else:
@@ -749,7 +758,10 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(owner == 2)
                     else (sb_step if const_expr(owner == 3) else shape[1])
                 )
-            return desc, shape[0] * lds_stride, step
+            lds_step = shape[0] * lds_stride
+            if const_expr(SA_IL and owner == 2):
+                lds_step = SA_PANEL_WIDTH
+            return desc, lds_step, step
 
         def _owned_tdm_desc(owner):
             desc, lds_step, global_step = _build_tdm_desc(owner)
@@ -949,7 +961,7 @@ def launch_gemm_a8w8_256x256(
                 (
                     (sa_row // 32) * SUPER_K + (sa_row % 32) * 4
                     if const_expr(a_scale_preshuffled)
-                    else sa_row * SA_PANEL_ROW
+                    else sa_row * SA_RING_ROW
                     + (kw * (tile_k // 32) if const_expr(k_waves > 1) else 0)
                 ),
             )
@@ -1044,8 +1056,23 @@ def launch_gemm_a8w8_256x256(
             """
             return fx.Int32(rocdl.perm_b32(word, word, sel))
 
+        SA_RING = num_buffers * SA_PANEL_STAGES
+
         def _stage_load_sa_raw(stage, sm, sa_super):
             if const_expr(mx32):
+                if const_expr(SA_IL):
+                    # sa_super is the K-step, or ("off", byte) already reduced mod SA_RING.
+                    off = (
+                        sa_super[1]
+                        if const_expr(isinstance(sa_super, tuple))
+                        else (fx.Int32(sa_super) % SA_RING) * (SUPER_K // 32)
+                    )
+                    addr = (
+                        _planar_base(PLANAR_SA_BASE, 0, 0)
+                        + sa_byte
+                        + fx.index_cast(T.index, off)
+                    )
+                    return lds_load_b32(addr, sm * 32 * SA_RING_ROW)[0]
                 if const_expr(SA_PANEL_STAGES > 1):
                     panel = sa_super // SA_PANEL_STAGES
                     panel_slot = panel % num_buffers
@@ -1336,6 +1363,7 @@ def launch_gemm_a8w8_256x256(
             fence_extra=0,
             pref_gate=None,
             first_hook=None,
+            wide_rev=None,
         ):
             """One K-tile, four 64x64 quadrants, at most three fragment groups live."""
             if const_expr(WAR_SCHED):
@@ -1353,6 +1381,10 @@ def launch_gemm_a8w8_256x256(
             prep_box = [None]
 
             def _prep():
+                if const_expr(wide_rev is not None):
+                    if const_expr(refill):
+                        prep_box[0] = _wide_refill_desc(future_slot, wide_rev)
+                    return
                 if const_expr(SA_PANEL_STAGES > 1):
                     sa_next_panel = sa_super // SA_PANEL_STAGES + num_buffers
                     sa_refill = (sa_super % SA_PANEL_STAGES == SA_PANEL_STAGES - 1) & (
@@ -1509,7 +1541,11 @@ def launch_gemm_a8w8_256x256(
                     stage,
                     next_stage,
                     has_next,
-                    sa_super + 1,
+                    (
+                        sa_super + 1
+                        if const_expr(wide_rev is None)
+                        else wide_rev["sa"][stage]
+                    ),
                     sa_k,
                     sb_k,
                     _sig,
@@ -1942,9 +1978,80 @@ def launch_gemm_a8w8_256x256(
                 fence_outstanding,
             )
 
+        def _wide_wave_consts():
+            """Per-wave forms of the tile_n 384 refill descriptor that need no select in
+            the K loop: the A-scale wave moves only by its panel, the others by K-steps.
+            """
+            is_sa = w_mn == 2
+            g1 = Vec(tdm_desc.dgroup1)
+            dim0 = (fx.Uint32(g1[1]) >> 16) | ((fx.Uint32(g1[2]) & 0xFFFF) << 16)
+            return {
+                "mask": is_sa.select(fx.Int32(-1), fx.Int32(0)),
+                "step": is_sa.select(fx.Int32(0), tdm_global_step),
+                "last": is_sa.select(fx.Int32(0x7FFFFFFF), last_delta),
+                "ext0": is_sa.select(
+                    i32_k // 32 - fx.Int32(k_elem0 // 32), fx.Int32(dim0)
+                ),
+                "pred": is_sa.select(fx.Int32(0), fx.Int32((1 << num_buffers) - 1)),
+                "g1_lo": fx.Uint32(g1[1]) & 0xFFFF,
+                "g1_hi": fx.Uint32(g1[2]) & fx.Uint32(0xFFFF0000),
+                "g1": g1,
+            }
+
+        def _wide_rev(rev, wc):
+            """A-scale panel state of a steady rev (tile_n 384), shared by its K-steps.
+
+            Rev r runs K-steps 3r..3r+2. With t = r % 4, the A-scale wave refills at
+            K-step cg = t - 1 (none when t is 0), always into slot cg, the panel
+            (3r + t) / 4 + 2; the next stage's scale column is (3r + cg + 1) % 12.
+            """
+            r = fx.Int32(rev)
+            t = r & 3
+            panel = ((r * 3 + t) >> 2) + (num_buffers - 1)
+            sa_delta = (panel * SA_PANEL_WIDTH) & wc["mask"]
+            sa_on = panel < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
+            ext = wc["ext0"] - sa_delta
+            ext = fx.Uint32((ext > 0).select(ext, fx.Int32(0)))
+            g1 = wc["g1"]
+            lanes = [fx.Uint32(g1[i]) for i in range(8)]
+            lanes[1] = wc["g1_lo"] | (ext << 16)
+            lanes[2] = wc["g1_hi"] | (ext >> 16)
+            step_b = SUPER_K // 32
+            col = t * (num_buffers * step_b)
+            return {
+                # The K-step deltas of the non-A-scale waves are rev-linear; sa_delta is
+                # zero for them, and their step is zero on the A-scale wave.
+                "base": sa_delta + r * (num_buffers * wc["step"]),
+                "g1": Vec.from_elements(lanes, fx.Uint32).ir_value(),
+                "pred": sa_on.select((fx.Int32(1) << t) >> 1, fx.Int32(0)) | wc["pred"],
+                "wc": wc,
+                "sa": [
+                    ("off", col + (c + 1) * step_b)
+                    for c in range_constexpr(num_buffers - 1)
+                ]
+                + [("off", ((r + 1) & 3) * (num_buffers * step_b))],
+            }
+
+        def _wide_refill_desc(slot, rv):
+            wc = rv["wc"]
+            delta = rv["base"] + (slot + num_buffers) * wc["step"]
+            delta = (delta < wc["last"]).select(delta, wc["last"])
+            desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
+                tdm_desc, tdm_base_lds + tdm_lds_step * fx.Int32(slot)
+            )
+            desc = tdm_ops.update_tensor_descriptor_2d_addr64(
+                desc, tdm_base_lo, tdm_base_hi, delta
+            )
+            desc = tdm_ops.TDMDescriptor2D(desc.dgroup0, rv["g1"])
+            return tdm_ops.update_tensor_descriptor_2d_pred(
+                desc, (rv["pred"] >> slot) & 1
+            )
+
         def _run_steady(owner_parity):
+            wide_c = _wide_wave_consts() if const_expr(SA_IL) else None
             for rev in range(n_full):
                 rev_delta = (rev * num_buffers) * tdm_global_step
+                wide_rev = _wide_rev(rev, wide_c) if const_expr(SA_IL) else None
                 if const_expr(l2_prefetch > 0):
                     _l2_prefetch_k(
                         fx.Int64(kt_base * tile_k)
@@ -1969,6 +2076,7 @@ def launch_gemm_a8w8_256x256(
                         first_hook=(
                             _first_refill if const_expr(BB_OK and cg == 0) else None
                         ),
+                        wide_rev=wide_rev,
                     )
                 if const_expr(use_cluster):  # noqa: SIM102
                     if do_sync:
