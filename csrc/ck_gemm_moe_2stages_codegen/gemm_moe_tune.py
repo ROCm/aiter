@@ -709,10 +709,19 @@ _GEN_DATA_1STAGE_KEYS = [
 ]
 
 
+def _grouped_padded_m(token):
+    # The grouped runtime module needs FlyDSL, so import it only when a
+    # grouped (gfx1250) tuning run actually normalizes its input rows.
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _get_padded_m
+
+    return _get_padded_m(token)
+
+
 class FmoeTuner(TunerCommon):
     SUPPORTS_FAST_SCAN = False
     SUPPORTS_POWER_SELECT = True
-    USES_TOKEN_BUCKET_CONTRACT = True
+    # The first entry is the default --token-bucket-contract.
+    TOKEN_BUCKET_CONTRACTS: ClassVar[tuple[str, ...]] = ("runtime", "dp_shared")
     swiglu_limit = None
     swiglu_limit_tag = ""
 
@@ -751,25 +760,29 @@ class FmoeTuner(TunerCommon):
         so this normalizer must leave the row unchanged.  A runtime bucket is a
         representative benchmark size: for example, 65536 maps to the 32768
         row for config lookup, while a serving call still keeps its raw M.
+
+        The grouped FlyDSL path looks rows up with its own ``_get_padded_m``
+        (next power of two, capped at 131072, so 65536 stays 65536); the
+        ``"grouped"`` contract uses that function directly.
         """
         if token_bucket_contract == "dp_shared":
             return untunedf
-        if token_bucket_contract != "runtime":
+        if token_bucket_contract == "runtime":
+            bucket = get_padded_M
+        elif token_bucket_contract == "grouped":
+            bucket = _grouped_padded_m
+        else:
             raise ValueError(f"unknown token bucket contract: {token_bucket_contract}")
         if "token" not in untunedf.columns or untunedf.empty:
             return untunedf
         normalized = untunedf.copy()
-        normalized["token"] = normalized["token"].map(
-            lambda token: get_padded_M(int(token))
-        )
+        normalized["token"] = normalized["token"].map(lambda token: bucket(int(token)))
         # Keep the newest row when an online request (for example raw M=96)
         # canonicalizes to a row already present in the file (token=128).
         # ``--last`` must then tune the request that was just appended.
         return normalized.drop_duplicates(keep="last").reset_index(drop=True)
 
     def get_untuned_gemm_list(self, untuned_gemm_file):
-        if not self.USES_TOKEN_BUCKET_CONTRACT:
-            return super().get_untuned_gemm_list(untuned_gemm_file)
         assert os.path.exists(
             untuned_gemm_file
         ), f"Not exist untuned file: {untuned_gemm_file}"
@@ -778,7 +791,8 @@ class FmoeTuner(TunerCommon):
         untunedf = self._normalize_fp8_columns(_read_csv(untuned_gemm_file))
         untunedf = untunedf.drop_duplicates(keep="last").reset_index(drop=True)
         return self._normalize_tuning_tokens(
-            untunedf, getattr(self, "_token_bucket_contract", "runtime")
+            untunedf,
+            getattr(self, "_token_bucket_contract", self.TOKEN_BUCKET_CONTRACTS[0]),
         )
 
     def _setup_specific_arguments(self):
@@ -789,14 +803,14 @@ class FmoeTuner(TunerCommon):
             required=False,
             help="Only last kernel is tuned, if not, only kernels that are not in the tuned_fmoe.csv are tuned",
         )
-        if self.USES_TOKEN_BUCKET_CONTRACT:
-            self.parser.add_argument(
-                "--token-bucket-contract",
-                choices=("runtime", "dp_shared"),
-                default="runtime",
-                help="Token bucket contract used by the input rows. The dp_shared "
-                "online tuner uses its own 16-to-1024 contract.",
-            )
+        self.parser.add_argument(
+            "--token-bucket-contract",
+            choices=self.TOKEN_BUCKET_CONTRACTS,
+            default=self.TOKEN_BUCKET_CONTRACTS[0],
+            help="Token bucket contract used by the input rows. The dp_shared "
+            "online tuner uses its own 16-to-1024 contract; the grouped tuner "
+            "uses the grouped runtime's _get_padded_m.",
+        )
         self.parser.add_argument(
             "--grouped-gemm",
             action="store_true",
@@ -835,8 +849,7 @@ class FmoeTuner(TunerCommon):
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
-        if self.USES_TOKEN_BUCKET_CONTRACT:
-            self._token_bucket_contract = args.token_bucket_contract
+        self._token_bucket_contract = args.token_bucket_contract
         try:
             self.swiglu_limit = normalize_swiglu_limit(args.swiglu_limit)
         except ValueError as exc:
@@ -6815,8 +6828,7 @@ class FmoeTuner(TunerCommon):
 
 
 class GroupedFmoeTuner(FmoeTuner):
-    # Grouped runtime uses its own _get_padded_m; leave its tuner keys unchanged.
-    USES_TOKEN_BUCKET_CONTRACT = False
+    TOKEN_BUCKET_CONTRACTS: ClassVar[tuple[str, ...]] = ("grouped",)
     WARP_TILE_N = 64
     TILE_K = 256
     TILE_M_CANDIDATES = (16, 32, 64, 128)

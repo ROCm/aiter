@@ -70,7 +70,7 @@ def _methods(source, class_name, required=(), optional=()):
     return [found[name] for name in (*required, *optional) if name in found]
 
 
-def _assignment(source, class_name, name, *, required=True):
+def _assignment(source, class_name, name):
     for node in _class(source, class_name).body:
         if isinstance(node, ast.Assign):
             targets = node.targets
@@ -82,8 +82,7 @@ def _assignment(source, class_name, name, *, required=True):
             isinstance(target, ast.Name) and target.id == name for target in targets
         ):
             return node
-    if required:
-        raise AssertionError(f"missing {class_name}.{name}")
+    raise AssertionError(f"missing {class_name}.{name}")
 
 
 def _top_level(source, names):
@@ -122,7 +121,7 @@ def _bucket(path, names, function="get_padded_M"):
     return _compile(_top_level(source, names), path)[function]
 
 
-def _normalizer(runtime_bucket):
+def _normalizer(runtime_bucket, grouped_bucket):
     source = FMOE_TUNER.read_text(encoding="utf-8")
     cls = ast.ClassDef(
         name="FmoeTuner",
@@ -132,9 +131,8 @@ def _normalizer(runtime_bucket):
         type_params=[],
         body=_methods(source, "FmoeTuner", required=("_normalize_tuning_tokens",)),
     )
-    return _compile([cls], FMOE_TUNER, {"get_padded_M": runtime_bucket})[
-        "FmoeTuner"
-    ]._normalize_tuning_tokens
+    namespace = {"get_padded_M": runtime_bucket, "_grouped_padded_m": grouped_bucket}
+    return _compile([cls], FMOE_TUNER, namespace)["FmoeTuner"]._normalize_tuning_tokens
 
 
 class _Dtypes:
@@ -152,7 +150,11 @@ class _Dtypes:
         raise argparse.ArgumentTypeError(value)
 
 
-def _tuner_classes(runtime_bucket):
+def _grouped_runtime_bucket():
+    return _bucket(GROUPED_RUNTIME, {"_next_pow2", "_get_padded_m"}, "_get_padded_m")
+
+
+def _tuner_classes(runtime_bucket, grouped_bucket):
     base = BASE_TUNER.read_text(encoding="utf-8")
     fmoe = FMOE_TUNER.read_text(encoding="utf-8")
     base_names = (
@@ -189,18 +191,15 @@ def _tuner_classes(runtime_bucket):
         body=base_body,
     )
 
-    def tuner_class(name, parent, attributes, methods=(), optional_attributes=()):
-        assignments = [_assignment(fmoe, name, attr) for attr in attributes]
-        for attr in optional_attributes:
-            if (node := _assignment(fmoe, name, attr, required=False)) is not None:
-                assignments.append(node)
+    def tuner_class(name, parent, attributes, methods=()):
         return ast.ClassDef(
             name=name,
             bases=[ast.Name(id=parent, ctx=ast.Load())],
             keywords=[],
             decorator_list=[],
             type_params=[],
-            body=assignments + _methods(fmoe, name, required=methods),
+            body=[_assignment(fmoe, name, attr) for attr in attributes]
+            + _methods(fmoe, name, required=methods),
         )
 
     fmoe_cls = tuner_class(
@@ -208,7 +207,7 @@ def _tuner_classes(runtime_bucket):
         "TunerCommon",
         (
             "ARG_DEFAULTS",
-            "USES_TOKEN_BUCKET_CONTRACT",
+            "TOKEN_BUCKET_CONTRACTS",
             "SUPPORTS_FAST_SCAN",
             "swiglu_limit_tag",
         ),
@@ -222,7 +221,7 @@ def _tuner_classes(runtime_bucket):
         ),
     )
     grouped_cls = tuner_class(
-        "GroupedFmoeTuner", "FmoeTuner", ("ARG_DEFAULTS", "USES_TOKEN_BUCKET_CONTRACT")
+        "GroupedFmoeTuner", "FmoeTuner", ("ARG_DEFAULTS", "TOKEN_BUCKET_CONTRACTS")
     )
     mxfp4_cls = tuner_class(
         "Mxfp4FlydslTuner",
@@ -237,7 +236,6 @@ def _tuner_classes(runtime_bucket):
             "_invocation_configuration",
             "_require_distinct_input_output",
         ),
-        optional_attributes=("USES_TOKEN_BUCKET_CONTRACT",),
     )
     namespace = {
         "Any": Any,
@@ -253,6 +251,7 @@ def _tuner_classes(runtime_bucket):
             float8_e4m3fn="torch.float8_e4m3fn",
         ),
         "get_padded_M": runtime_bucket,
+        "_grouped_padded_m": grouped_bucket,
         "get_gfx_runtime": lambda: "gfx942",
         "gfx_from_cu_num": lambda cu: "gfx942" if int(cu) == 80 else "gfx950",
         "AITER_ROOT_DIR": ROOT,
@@ -320,15 +319,11 @@ class TestFmoeTunerTokenBuckets(unittest.TestCase):
         cls.runtime_bucket = staticmethod(
             _bucket(RUNTIME, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
         )
-        cls.grouped_bucket = staticmethod(
-            _bucket(
-                GROUPED_RUNTIME,
-                {"_next_pow2", "_get_padded_m"},
-                "_get_padded_m",
-            )
-        )
+        cls.grouped_bucket = staticmethod(_grouped_runtime_bucket())
         cls.dp_bucket = staticmethod(_bucket(DP_SHARED, {"nextPow2", "get_padded_M"}))
-        cls.normalize = staticmethod(_normalizer(cls.runtime_bucket))
+        cls.normalize = staticmethod(
+            _normalizer(cls.runtime_bucket, cls.grouped_bucket)
+        )
 
     def test_runtime_bucket_boundaries_match_lookup_contract(self):
         expected = {
@@ -367,6 +362,27 @@ class TestFmoeTunerTokenBuckets(unittest.TestCase):
         )
         pd.testing.assert_frame_equal(rows, original)
 
+    def test_grouped_contract_uses_grouped_runtime_bucket(self):
+        rows = pd.DataFrame({"token": [96, 65536, 131071, 200000]})
+        result = self.normalize(rows, "grouped")
+        self.assertEqual(_tokens(result), [128, 65536, 131072])
+
+    def test_grouped_tuner_bucket_is_the_runtime_get_padded_m(self):
+        source = FMOE_TUNER.read_text(encoding="utf-8")
+        helper = next(
+            n
+            for n in ast.parse(source).body
+            if isinstance(n, ast.FunctionDef) and n.name == "_grouped_padded_m"
+        )
+        imports = [
+            (n.module, [alias.name for alias in n.names])
+            for n in ast.walk(helper)
+            if isinstance(n, ast.ImportFrom)
+        ]
+        self.assertEqual(
+            imports, [("aiter.ops.flydsl.grouped_moe_gfx1250", ["_get_padded_m"])]
+        )
+
     def test_dp_shared_contract_is_passthrough_and_has_its_own_buckets(self):
         rows = pd.DataFrame({"token": [3, 16, 96, 1024]})
         self.assertIs(self.normalize(rows, "dp_shared"), rows)
@@ -379,7 +395,9 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         runtime = _bucket(RUNTIME, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
-        cls.tuner_class, cls.grouped_class, cls.mxfp4_class = _tuner_classes(runtime)
+        cls.tuner_class, cls.grouped_class, cls.mxfp4_class = _tuner_classes(
+            runtime, _grouped_runtime_bucket()
+        )
 
     def _run(self, untuned, tuned, extra=(), tuner_class=None):
         tuner = (tuner_class or self.tuner_class)("review", KEYS, [], "CPU test")
@@ -450,31 +468,40 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
                 self.assertEqual(result.tunedf["gfx"].tolist(), ["gfx950"])
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
 
-    def test_grouped_preserves_raw_keys_when_filtering_tuned_rows(self):
+    def test_grouped_filters_tuned_rows_with_its_own_buckets(self):
         with tempfile.TemporaryDirectory() as tmp:
             untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
             _write(untuned, [_row(96), _row(65536), _row(64)])
             _write(tuned, [_row(128), _row(32768)])
-            result, _ = self._run(
+            result, args = self._run(
                 untuned, tuned, ["--grouped-gemm"], self.grouped_class
             )
-            self.assertEqual(_tokens(result.untunedf), [96, 65536, 64])
+            self.assertEqual(args.token_bucket_contract, "grouped")
+            # 96 -> 128 is already tuned; 65536 stays 65536 instead of the
+            # 32768 runtime tier, so it is still untuned for grouped.
+            self.assertEqual(_tokens(result.untunedf), [65536, 64])
             result, _ = self._run(untuned, tuned)
             self.assertEqual(_tokens(result.untunedf), [64])
 
-    def test_grouped_keeps_main_csv_dedup_order(self):
+    def test_grouped_last_uses_grouped_bucket(self):
         with tempfile.TemporaryDirectory() as tmp:
             untuned, tuned = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
-            _write(untuned, [_row(token) for token in (65536, 64, 65536)])
+            _write(untuned, [_row(token) for token in (128, 64, 96)])
             _write(tuned, [])
-            result, args = self._run(
+            result, _ = self._run(
                 untuned, tuned, ["--grouped-gemm", "--last"], self.grouped_class
             )
-            self.assertFalse(hasattr(args, "token_bucket_contract"))
-            self.assertEqual(
-                _tokens(result.get_untuned_gemm_list(untuned)), [65536, 64]
-            )
-            self.assertEqual(_tokens(result.untunedf), [64])
+            self.assertEqual(_tokens(result.untunedf), [128])
+
+        tuner = self.grouped_class("review", KEYS, [], "CPU test")
+        stderr = io.StringIO()
+        with (
+            _argv(["--grouped-gemm", "--token-bucket-contract", "runtime"]),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
+        ):
+            tuner.parse_args()
+        self.assertIn("invalid choice", stderr.getvalue())
 
     def test_mxfp4_flydsl_last_uses_runtime_bucket(self):
         with tempfile.TemporaryDirectory() as tmp:
