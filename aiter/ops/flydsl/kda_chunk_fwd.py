@@ -171,7 +171,73 @@ def _capturing() -> bool:
         return False
 
 
+_TABLES_MAX_N = 1024  # sequences the one-kernel table builder handles
+
+
+def _tables_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kda_fwd_varlen_tables(
+        cu, cbos, clen, offsets, N, nt_bound, BT: tl.constexpr, NP: tl.constexpr, BLK: tl.constexpr
+    ):
+        """One launch for the varlen chunk tables (see ``_device_tables``)."""
+        n = tl.arange(0, NP)
+        lo = tl.load(cu + n, mask=n < N, other=0)
+        hi = tl.load(cu + n + 1, mask=n < N, other=0)
+        nchunk = (hi - lo + BT - 1) // BT
+        incl = tl.cumsum(nchunk, 0)  # offsets[n + 1]
+        excl = incl - nchunk  # offsets[n]
+        total = tl.sum(nchunk, 0)
+        if tl.program_id(0) == 0:
+            tl.store(offsets + n + 1, incl, mask=n < N)
+            tl.store(offsets + n, excl, mask=n == 0)
+        i = tl.program_id(0) * BLK + tl.arange(0, BLK)
+        # Sequence of chunk i: the number of sequences whose chunks start at or
+        # before i, minus one (empty sequences own none, so ties skip them).
+        own = (excl[None, :] <= i[:, None]) & (n[None, :] < N) & (nchunk[None, :] > 0)
+        seq = tl.max(tl.where(own, n[None, :], -1), 1)
+        seq = tl.maximum(seq, 0)
+        sel = n[None, :] == seq[:, None]
+        s_lo = tl.sum(tl.where(sel, lo[None, :], 0), 1)
+        s_hi = tl.sum(tl.where(sel, hi[None, :], 0), 1)
+        s_off = tl.sum(tl.where(sel, excl[None, :], 0), 1)
+        b0 = s_lo + BT * (i - s_off)
+        ln = tl.minimum(tl.maximum(s_hi - b0, 0), BT)
+        live = (i < total) & (ln > 0)
+        tl.store(cbos + i, tl.where(live, b0, 0), mask=i < nt_bound)
+        tl.store(clen + i, tl.where(live, ln, 0), mask=i < nt_bound)
+
+    return kda_fwd_varlen_tables
+
+
+_TABLES_KERNEL = None
+
+
 def _device_tables(cu_seqlens, T, nt_bound):
+    global _TABLES_KERNEL
+    N = cu_seqlens.numel() - 1
+    if N <= _TABLES_MAX_N:
+        import triton
+
+        if _TABLES_KERNEL is None:
+            _TABLES_KERNEL = _tables_kernel()
+        cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+        cu = cu.contiguous()
+        cbos = torch.empty(nt_bound, device=cu.device, dtype=torch.int32)
+        clen = torch.empty_like(cbos)
+        offsets = torch.empty_like(cu)
+        BLK = 64
+        _TABLES_KERNEL[(triton.cdiv(nt_bound, BLK),)](
+            cu, cbos, clen, offsets, N, nt_bound, BT=BT,
+            NP=max(16, triton.next_power_of_2(N)), BLK=BLK,
+        )
+        return cbos, clen, offsets, cu
+    return _device_tables_torch(cu_seqlens, T, nt_bound)
+
+
+def _device_tables_torch(cu_seqlens, T, nt_bound):
     """Varlen chunk tables built on the device, without a host round trip.
 
     Returns ``(cbos, clen, offsets, kernel_cu)`` as int32. ``cbos`` / ``clen``
@@ -267,8 +333,16 @@ class _Chunks:
         self.NT = nt_bound
         self.grid_t = nt_bound
         if max_seqlen is None:
-            max_seqlen = T
-        self.max_seq_chunks = (min(int(max_seqlen), T) + BT - 1) // BT
+            # No hint: the K5 V block (which never changes the result) follows
+            # the last eager schedule of this cu_seqlens tensor if there was
+            # one, else the even split ceil(T / N), not the worst case T.
+            cached = getattr(cu_seqlens, _CHUNKS_ATTR, None)
+            if cached is not None and cached[0] == T:
+                self.max_seq_chunks = cached[1]["max_seq_chunks"]
+            else:
+                self.max_seq_chunks = (T + N * BT - 1) // (N * BT)
+        else:
+            self.max_seq_chunks = (min(int(max_seqlen), T) + BT - 1) // BT
         self.cbos, self.clen, self.offsets, self.kernel_cu = _device_tables(
             cu_seqlens, T, nt_bound
         )
