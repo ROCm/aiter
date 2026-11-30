@@ -11,6 +11,7 @@
 
 #include <stdexcept>
 
+#include "aiter_hip_common.h"
 #include "aiter_stream.h"
 #include "gfx1201_gemm_a8w8.h"
 
@@ -213,6 +214,11 @@ void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
                                        const aiter_tensor_t& w_scale,
                                        aiter_tensor_t& Y)
 {
+    const int device_id = XQ.device_id;
+    if(!XQ.is_gpu() || WQ.device_id != device_id || x_scale.device_id != device_id ||
+       w_scale.device_id != device_id || Y.device_id != device_id)
+        throw std::invalid_argument(
+            "gfx1201_gemm_a8w8_bpreshuffle: all tensors must be on the same GPU");
     if(XQ.ndim != 2 || WQ.ndim != 2 || Y.ndim != 2)
         throw std::invalid_argument("gfx1201_gemm_a8w8_bpreshuffle: XQ, WQ and Y must be 2-D");
     if(XQ.dtype() != AITER_DTYPE_fp8 || WQ.dtype() != AITER_DTYPE_fp8 ||
@@ -226,9 +232,11 @@ void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
     const int64_t M = XQ.size(0), K = XQ.size(1), N = WQ.size(0);
     if(WQ.size(1) != K || Y.size(0) != M || Y.size(1) != N)
         throw std::invalid_argument("gfx1201_gemm_a8w8_bpreshuffle: shape mismatch");
-    if(M < 1 || N % BN != 0 || K % (2 * BK) != 0)
-        throw std::invalid_argument(
-            "gfx1201_gemm_a8w8_bpreshuffle: needs N % 256 == 0 and K % 128 == 0");
+    if(M < 1)
+        throw std::invalid_argument("gfx1201_gemm_a8w8_bpreshuffle: needs M > 0");
+    if(N < BN || K < 2 * BK || N % BN != 0 || K % (2 * BK) != 0)
+        throw std::invalid_argument("gfx1201_gemm_a8w8_bpreshuffle: needs N a positive "
+                                    "multiple of 256 and K a positive multiple of 128");
     if(M * K >= (int64_t(1) << 31) || N * K >= (int64_t(1) << 31))
         throw std::invalid_argument(
             "gfx1201_gemm_a8w8_bpreshuffle: M * K and N * K must be below 2^31");
@@ -240,6 +248,7 @@ void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
         throw std::invalid_argument(
             "gfx1201_gemm_a8w8_bpreshuffle: x_scale must have M or 1 elements, w_scale N or 1");
     const int blocks = (int)(((M + BM - 1) / BM) * (N / BN));
+    HipDeviceGuard device_guard(device_id);
     hipLaunchKernelGGL(gfx1201_gemm_a8w8_bpreshuffle_kernel,
                        dim3(blocks),
                        dim3(THREADS),
@@ -255,4 +264,5 @@ void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
                        (const float*)w_scale.data_ptr(),
                        xn == 1 ? 0 : 1,
                        wnumel == 1 ? 0 : 1);
+    HIP_CALL_LAUNCH(hipGetLastError());
 }

@@ -5,17 +5,22 @@ import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 from ..utility import dtypes
 
 _BN = 256
 _BK = 64
 
 
-def _require_gfx1201(tensor: Tensor) -> None:
+def _require_gfx1201(*tensors: Tensor) -> None:
+    device = tensors[0].device
+    if device.type != "cuda" or any(t.device != device for t in tensors):
+        raise ValueError(
+            "gemm_a8w8_bpreshuffle_gfx1201 expects all tensors on the same GPU, got "
+            f"{[str(t.device) for t in tensors]}"
+        )
     # The kernel is a stub on other architectures in a multi-arch build.
-    if tensor.device.type != "cuda":
-        raise ValueError("gemm_a8w8_bpreshuffle_gfx1201 expects GPU tensors")
-    arch = torch.cuda.get_device_properties(tensor.device).gcnArchName.split(":")[0]
+    arch = get_gfx_runtime()
     if arch != "gfx1201":
         raise RuntimeError(
             f"gemm_a8w8_bpreshuffle_gfx1201 requires gfx1201, got {arch}"
@@ -37,7 +42,9 @@ def gemm_a8w8_bpreshuffle_gfx1201_supported(
 ) -> bool:
     """True if ``gemm_a8w8_bpreshuffle_gfx1201`` accepts an ``[N, K]`` weight and
     ``dtype`` output."""
-    return n % _BN == 0 and k % (2 * _BK) == 0 and dtype == dtypes.bf16
+    return (
+        n > 0 and k > 0 and n % _BN == 0 and k % (2 * _BK) == 0 and dtype == dtypes.bf16
+    )
 
 
 def shuffle_weight_gfx1201(w: Tensor) -> Tensor:
@@ -81,10 +88,12 @@ def gemm_a8w8_bpreshuffle_gfx1201(
         w_scale: fp32 per-channel ``[N, 1]`` scale, or a per-tensor ``[1]``.
         dtype: output dtype; only ``bf16``.
 
-    Requires ``N % 256 == 0``, ``K % 128 == 0`` and ``M * K``, ``N * K`` below
-    ``2**31``. The kernel accumulates in fp32 and rounds once to bf16.
+    Requires all tensors on the same gfx1201 GPU, ``N`` a positive multiple of
+    256, ``K`` a positive multiple of 128, and ``M * K``, ``N * K`` below ``2**31``.
+    ``M == 0`` returns an empty ``[0, N]`` tensor. The kernel accumulates in fp32
+    and rounds once to bf16.
     """
-    _require_gfx1201(XQ)
+    _require_gfx1201(XQ, WQ, x_scale, w_scale)
     if XQ.dtype != dtypes.fp8 or WQ.dtype != dtypes.fp8:
         raise TypeError(
             f"gemm_a8w8_bpreshuffle_gfx1201 expects fp8 XQ and WQ, got {XQ.dtype}, {WQ.dtype}"
@@ -94,14 +103,19 @@ def gemm_a8w8_bpreshuffle_gfx1201(
     if w_k != k or not gemm_a8w8_bpreshuffle_gfx1201_supported(n, k, dtype):
         raise ValueError(
             "gemm_a8w8_bpreshuffle_gfx1201 needs bf16 output, WQ K == XQ K, "
-            f"N % 256 == 0 and K % 128 == 0, got M={m}, N={n}, K={k}, WQ K={w_k}, {dtype=}"
+            f"N > 0, K > 0, N % 256 == 0 and K % 128 == 0, got M={m}, N={n}, K={k}, "
+            f"WQ K={w_k}, {dtype=}"
         )
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
-    gfx1201_gemm_a8w8_bpreshuffle_hip(
-        XQ.contiguous(),
-        WQ.contiguous(),
-        x_scale.reshape(-1).to(dtypes.fp32).contiguous(),
-        w_scale.reshape(-1).to(dtypes.fp32).contiguous(),
-        Y,
-    )
+    if m == 0:
+        return Y
+    # The launch uses the current stream, so make XQ's device current.
+    with torch.cuda.device(XQ.device):
+        gfx1201_gemm_a8w8_bpreshuffle_hip(
+            XQ.contiguous(),
+            WQ.contiguous(),
+            x_scale.reshape(-1).to(dtypes.fp32).contiguous(),
+            w_scale.reshape(-1).to(dtypes.fp32).contiguous(),
+            Y,
+        )
     return Y
