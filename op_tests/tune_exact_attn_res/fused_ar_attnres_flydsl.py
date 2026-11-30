@@ -172,6 +172,9 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
              helper workgroup of call e zeroes bank (e + 1) % 2 at its start (its last user, call e - 1, is over on
              this rank; all these counters are local), so every call counts from zero and the host no longer keys the
              slot by M (without pm: a slot per M, unbounded for a prefill's varying M). Same bits.
+  gpf        gs readers issue a row's prefix and bank-partial (workspace) loads before waiting for the copied chunk of
+             its S, so only the local S load is left once the chunk lands (needs gs; the workspace is complete once the
+             helper counter is up, before the read loop). Shortens the readers' tail. Same bits.
   ts         diagnostic only (never a timing result): workgroup tid 0 stores s_memrealtime (100 MHz) at kernel start (0),
              after the start sync (1), after the reduce-scatter / bpre work (2), at the phase-2 start (3), at its end
              (4) and, for cpq copiers, after the copy (5), into the flag heap (TS_OFF); outputs unchanged.
@@ -197,7 +200,7 @@ from ar_2stage_flydsl import (CHE_OFF, CHQ_MAX, CHC_OFF, CHF_OFF, AGF_OFF, AGF_R
 
 ATOM, ATOM_I32 = 8, 4
 KNOBS = ("pf", "rs_direct", "rs_unroll", "ps_round", "two_pass", "pre_bank", "row_map", "pipe", "split", "split_g",
-         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm")
+         "rs_wgs", "pf_s", "sync1", "ag", "ag_sync", "ag_rows", "cpin", "stag", "ps_last", "stag_g", "bpre", "p2_wgs", "cpown", "rs_off", "cpq", "cpq_l", "nostart", "ws_uc", "lsync", "own", "gs", "ts", "gsd", "rsd", "ovl", "pm", "gpf")
 _WT = _CM_SC0 | _CM_SC1  # write-through store / L2-bypass load
 
 
@@ -305,6 +308,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     TS = bool(kn.get("ts", 0))
     OVL = int(kn.get("ovl", 0))
     PM = bool(kn.get("pm", 0))
+    GPF = bool(kn.get("gpf", 0))
+    assert not GPF or (int(kn.get("gs", 0)) and BPRE and PS_ROUND and not (PS_LAST or AG or TWO_PASS)), \
+        "gpf: gs readers on the bpre + ps_round path"
     assert not PM or (int(kn.get("own", 0)) in (2, 4) and (int(kn.get("gs", 0)) or RSD) and BPRE and RSW < NWG), \
         "pm: banked dynamic-work counters of own=2/4 (gs or rsd), zeroed by a bpre helper"
     assert not OVL or (OVL in (1, 2, 4, 8) and GSD and RSD and int(kn.get("gs", 0)) and int(kn.get("own", 0)) in (2, 4)), \
@@ -1098,7 +1104,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             return fx.Vector.from_elements([vs_[k][e] for k in range_constexpr(APT) for e in range_constexpr(4)],
                                            fx.Int32)
 
-        def row_body(lrow, turn, pre, s_pre=None, nxt=None):
+        def row_body(lrow, turn, pre, s_pre=None, nxt=None, bp=None):
             """nxt (pf_s=2): logical row whose S is issued after this row's last bank load; returns it"""
             s_nx = []; ows_ = []
 
@@ -1134,7 +1140,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 brow = (bbase + fx.Int32(b) * fx.Int32(bank_stride_b)) // fx.Int32(2)
                 return [_buffer_load(bank_buf, brow + cols[k], ATOM_I32, fx.Int32) for k in range_constexpr(APT)]
 
-            if const_expr(BPRE):
+            if const_expr(BPRE and bp is not None):
+                ob, st2 = bp  # gpf: issued by the caller before its wait
+            elif const_expr(BPRE):
                 # the row's bank partials (local, written before the grid barrier), issued before prefix / S
                 ob = [masked(k, f32x8(ws_rd, (row * fx.Int32(A_TOTAL) + atoms[k]) * fx.Int32(ATOM)))
                       for k in range_constexpr(APT)]
@@ -1550,6 +1558,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                         l = gs_h + n * fx.Int32(NH)
                         if l < fx.Int32(M):
                             gs_o = (l + fx.Int32(RANK)) % fx.Int32(WORLD_)
+                            if const_expr(GPF):
+                                # the row's prefix and bank partials do not depend on the copy: issue them first
+                                g_row = phys(l)
+                                g_pre = [_buffer_load(pre_buf, g_row * fx.Int32(ROW_I32) + cols[k], ATOM_I32, fx.Int32)
+                                         for k in range_constexpr(APT)]
+                                g_ob = [masked(k, f32x8(ws_rd, (g_row * fx.Int32(A_TOTAL) + atoms[k]) * fx.Int32(ATOM)))
+                                        for k in range_constexpr(APT)]
+                                g_st2 = _buffer_load(ws_rd, fx.Int32(WS_ST) + g_row * fx.Int32(2), 2, fx.Float32)
                             if gs_o != fx.Int32(RANK):
                                 # every copier's progress covers the last pack of row l // WORLD of owner gs_o
                                 gs_c = (((l // fx.Int32(WORLD_) + fx.Int32(1)) * fx.Int32(A_TOTAL) - fx.Int32(1))
@@ -1565,7 +1581,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                     C.spin_until_ge_i32_system(faddr(fx.Int32(GP_OFF + GB * OWN_RS) + tid),
                                                                own_ep * fx.Int32(1024) + gs_c + fx.Int32(1))
                                 rocdl.s_barrier()
-                            row_body(l, n, None)
+                            if const_expr(GPF):
+                                row_body(l, n, (g_pre, None), bp=(g_ob, g_st2))
+                            else:
+                                row_body(l, n, None)
                         n = n + fx.Int32(1)
         else:
             if const_expr(PRE_BANK):
