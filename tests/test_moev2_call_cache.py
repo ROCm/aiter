@@ -474,6 +474,25 @@ def test_declines_are_cached_and_clear_cache_forgets(monkeypatch):
     assert not paths._ROUTES.values()
 
 
+def test_a_route_decided_across_a_reload_is_not_cached(monkeypatch):
+    monkeypatch.setenv(MODE, "1")
+    selection = []
+
+    def replaced_meanwhile(call):
+        selection[:] = [replacement]
+        paths.reload()
+        return True
+
+    replaced = _stub_path(replaced_meanwhile)
+    replacement = _stub_path(lambda call: True)
+    selection.append(replaced)
+    monkeypatch.setattr(paths, "active", lambda: tuple(selection))
+    call = _calls()[0][1]
+    assert paths.route_to_v2(dict(call), "op") is replaced
+    assert not paths._ROUTES.values()
+    assert paths.route_to_v2(dict(call), "op") is replacement
+
+
 def test_calls_the_signature_cannot_key_are_decided_afresh():
     entry, call = _calls()[0]
     unhashable = {**call, "block_size_M": [32]}

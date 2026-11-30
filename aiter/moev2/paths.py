@@ -205,7 +205,8 @@ def registered():
 
 _active: tuple | None = None
 _active_entries: frozenset | None = None
-# Bumped by reload(): a selection computed across a reload is returned but not cached.
+# Bumped by reload(): a selection or route computed across a reload is returned but not
+# cached.
 _generation = 0
 # The last selection logged, and the (path, reason) pairs AITER_MOE_EXPLAIN has logged.
 # The selection's log record carries the attribute SELECTION_RECORD.
@@ -314,8 +315,12 @@ def route_to_v2(call: dict, entry: str = "api"):
     key = None if mode == call_cache.OFF else call_cache.signature(call, entry)
     cached = _ROUTES.get(key)
     if cached is call_cache.MISS:
+        with _lock:
+            generation = _generation
         cached = call_cache.Entry(_route(call, entry))
-        _ROUTES.put(key, cached)
+        with _lock:
+            if generation == _generation:
+                _ROUTES.put(key, cached)
     elif mode == call_cache.CHECK:
         call_cache.check(key, "route", cached.path, _route(call, entry))
     call[call_cache.SIGNATURE] = (mode, key, None if key is None else cached)
