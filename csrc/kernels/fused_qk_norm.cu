@@ -157,6 +157,203 @@ __global__ void fused_qk_rmsnorm_kernel(
     }
 }
 
+// q [m, q_n] and k [m, k_n] bf16 rows held whole in registers, one launch: each row of q lives in one hardware wave
+// (CQ 16-byte chunks per lane) and the same row of k in the next (one chunk per lane on 64-lane waves, two on 32-lane
+// waves, so k_n <= 512), fp32 math with one rounding to bf16. A row never spans waves, so its sum is one wave
+// reduction: no LDS and no barrier. Each buffer spans one row, so the chunks past its end load zeros and store
+// nothing (buffer range check). On gfx942 / gfx950 q and k are read with non-temporal buffer loads and the outputs
+// are written with sc1 (write-through) buffer stores. fused_qk_rmsnorm() runs it on gfx950, where it measured faster
+// than fused_qk_rmsnorm_kernel (see launch()).
+namespace qk_row_rmsnorm {
+
+using namespace row_utils;
+
+constexpr int kWave  = 64;
+constexpr int kMaxCQ = 8;
+
+// One row of at most C * WARP_SIZE chunks held by the calling wave, chunk i * WARP_SIZE + lane in lane `lane`:
+// load_row issues the x loads, then the weight loads; norm_row writes out = x * rsqrt(mean(x^2) + eps) * w.
+template <int C>
+__device__ __forceinline__ void load_row(const uint8_t* x,
+                                         const void* w,
+                                         uint32_t nbytes,
+                                         int lane,
+                                         opus::u32x4_t (&xv)[C],
+                                         opus::u32x4_t (&wv)[C])
+{
+    constexpr int WS = WARP_SIZE;
+    auto gx = opus::make_gmem(x, nbytes);
+    auto gw = opus::make_gmem(static_cast<const uint8_t*>(w), nbytes);
+#pragma unroll
+    for(int i = 0; i < C; ++i)
+        xv[i] = __builtin_bit_cast(opus::u32x4_t, gx.load<16>((i * WS + lane) * 16, 0, opus::number<kLoadNT>{}));
+#pragma unroll
+    for(int i = 0; i < C; ++i)
+        wv[i] = __builtin_bit_cast(opus::u32x4_t, gw.load<16>((i * WS + lane) * 16, 0, opus::number<RT>{}));
+}
+
+template <int C>
+__device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
+                                         const opus::u32x4_t (&wv)[C],
+                                         uint8_t* out,
+                                         uint32_t nbytes,
+                                         float eps,
+                                         float inv_n,
+                                         int lane)
+{
+    constexpr int WS = WARP_SIZE;
+    float s = 0.f;
+#pragma unroll
+    for(int i = 0; i < C; ++i)
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+        {
+            const opus::fp32x2_t v = bf16x2_to_f32(xv[i][j]);
+            s                      = __builtin_fmaf(v[0], v[0], s);
+            s                      = __builtin_fmaf(v[1], v[1], s);
+        }
+    s = wave_sum_last<WS>(s);
+    opus::fp32x2_t xw[C][4];
+#pragma unroll
+    for(int i = 0; i < C; ++i)
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            xw[i][j] = bf16x2_to_f32(xv[i][j]) * bf16x2_to_f32(wv[i][j]);
+    s             = wave_bcast<WS>(s, WS - 1);
+    const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
+    auto go       = opus::make_gmem(out, nbytes);
+#pragma unroll
+    for(int i = 0; i < C; ++i)
+    {
+        opus::u32x4_t o;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            o[j] = f32x2_to_bf16x2(xw[i][j] * r);
+        go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + lane) * 16, 0, opus::number<kStoreSC1>{});
+    }
+}
+
+// A workgroup of RPW * 2 * kWave threads holds RPW rows on 64-lane waves and 2 * RPW rows on 32-lane waves; the
+// launch sizes the grid from the device's wave size to match. Even waves take q, odd waves k. The wave size is the
+// device pass's own (not a template argument: the host pass would name another instance on 32-lane targets). The
+// arguments the loads need come first, within the preloaded kernel arguments; the others are read from the kernel
+// argument buffer, and the scheduling barrier keeps the loads from waiting for that read.
+template <int CQ, int RPW>
+__global__ __launch_bounds__(RPW * 2 * kWave) void qk_row_rmsnorm_kernel(const void* __restrict__ q,
+                                                                        const void* __restrict__ k,
+                                                                        const void* __restrict__ wq,
+                                                                        const void* __restrict__ wk,
+                                                                        uint32_t q_row_bytes,
+                                                                        uint32_t k_row_bytes,
+                                                                        uint32_t q_bytes,
+                                                                        uint32_t k_bytes,
+                                                                        int m,
+                                                                        void* __restrict__ q_out,
+                                                                        void* __restrict__ k_out,
+                                                                        uint32_t q_out_row_bytes,
+                                                                        uint32_t k_out_row_bytes,
+                                                                        float q_eps,
+                                                                        float k_eps,
+                                                                        float q_inv_n,
+                                                                        float k_inv_n)
+{
+    constexpr int WS  = WARP_SIZE;
+    constexpr int CPL = kWave / WS;
+    static_assert(kWave % WS == 0, "a row of k is one wave of kWave chunks");
+    // the wave index through readfirstlane, so that it is a scalar: the q / k branch is then a scalar branch and
+    // the row's buffers stay in scalar registers (a per-lane row would make every load and store loop over the
+    // lanes' buffers)
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane(threadIdx.x) / WS;
+    const int lane      = threadIdx.x % WS;
+    const size_t row    = (size_t)blockIdx.x * (RPW * CPL) + wave / 2;
+    if constexpr(RPW * CPL > 1)
+    {
+        if(row >= (size_t)m)
+            return;
+    }
+    if(wave & 1)
+    {
+        opus::u32x4_t xv[CPL], wv[CPL];
+        load_row<CPL>(static_cast<const uint8_t*>(k) + row * k_row_bytes, wk, k_bytes, lane, xv, wv);
+        __builtin_amdgcn_sched_barrier(0);
+        norm_row<CPL>(xv, wv, static_cast<uint8_t*>(k_out) + row * k_out_row_bytes, k_bytes, k_eps, k_inv_n, lane);
+        return;
+    }
+    opus::u32x4_t xv[CQ], wv[CQ];
+    load_row<CQ>(static_cast<const uint8_t*>(q) + row * q_row_bytes, wq, q_bytes, lane, xv, wv);
+    __builtin_amdgcn_sched_barrier(0);
+    norm_row<CQ>(xv, wv, static_cast<uint8_t*>(q_out) + row * q_out_row_bytes, q_bytes, q_eps, q_inv_n, lane);
+}
+
+// Enabled where it was tuned and validated (gfx950). Cached per device, read under the caller's device guard:
+// get_gpu_arch() queries the driver on every call.
+inline bool arch_enabled()
+{
+    static SynchronizedCache<int, bool> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
+}
+
+// bf16 rows of whole 16-byte chunks, 16-byte aligned, every buffer offset below 2 GiB: k at most one wave of kWave
+// chunks, q at most kMaxCQ chunks per lane
+inline bool eligible(const aiter_tensor_t& q, const aiter_tensor_t& k, const aiter_tensor_t& q_weight,
+                     const aiter_tensor_t& k_weight, const aiter_tensor_t& q_out, const aiter_tensor_t& k_out,
+                     int warp_size)
+{
+    const int64_t m = q.size(0), q_n = q.size(1), k_n = k.size(1);
+    if(q.dtype() != AITER_DTYPE_bf16 || q_out.dtype() != AITER_DTYPE_bf16 || k_out.dtype() != AITER_DTYPE_bf16)
+        return false;
+    if(m <= 0 || q_n <= 0 || k_n <= 0 || q_n % 8 != 0 || k_n % 8 != 0 || k_n > kWave * 8 ||
+       q_n > (int64_t)kMaxCQ * warp_size * 8)
+        return false;
+    int64_t max_stride = 0;
+    for(const aiter_tensor_t* t : {&q, &k, &q_out, &k_out})
+    {
+        if(t->stride(0) % 8 != 0)
+            return false;
+        max_stride = std::max<int64_t>(max_stride, t->stride(0));
+    }
+    if(((uintptr_t)q.data_ptr() | (uintptr_t)k.data_ptr() | (uintptr_t)q_weight.data_ptr() |
+        (uintptr_t)k_weight.data_ptr() | (uintptr_t)q_out.data_ptr() | (uintptr_t)k_out.data_ptr()) %
+           16 !=
+       0)
+        return false;
+    return ((m - 1) * max_stride + std::max(q_n, k_n)) * 2 < (int64_t(1) << 31);
+}
+
+template <int CQ>
+void launch_cq(int cq, unsigned grid, const aiter_tensor_t& q, const aiter_tensor_t& k,
+               const aiter_tensor_t& q_weight, const aiter_tensor_t& k_weight, const aiter_tensor_t& q_out,
+               const aiter_tensor_t& k_out, float q_eps, float k_eps, hipStream_t stream)
+{
+    if constexpr(CQ < kMaxCQ)
+    {
+        if(cq > CQ)
+            return launch_cq<CQ + 1>(cq, grid, q, k, q_weight, k_weight, q_out, k_out, q_eps, k_eps, stream);
+    }
+    const int q_n = q.size(1), k_n = k.size(1);
+    qk_row_rmsnorm_kernel<CQ, 1><<<grid, 2 * kWave, 0, stream>>>(
+        q.data_ptr(), k.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(), (uint32_t)(q.stride(0) * 2),
+        (uint32_t)(k.stride(0) * 2), (uint32_t)(q_n * 2), (uint32_t)(k_n * 2), (int)q.size(0), q_out.data_ptr(),
+        k_out.data_ptr(), (uint32_t)(q_out.stride(0) * 2), (uint32_t)(k_out.stride(0) * 2), q_eps, k_eps,
+        1.0f / q_n, 1.0f / k_n);
+}
+
+// One row per pair of waves; q takes as many chunks per lane as its row needs.
+inline void launch(const aiter_tensor_t& q, const aiter_tensor_t& k, const aiter_tensor_t& q_weight,
+                   const aiter_tensor_t& k_weight, const aiter_tensor_t& q_out, const aiter_tensor_t& k_out,
+                   float q_eps, float k_eps, int warp_size, hipStream_t stream)
+{
+    const int64_t m           = q.size(0);
+    const int64_t rows_per_wg = kWave / warp_size;
+    const int cq              = (int)((q.size(1) / 8 + warp_size - 1) / warp_size);
+    launch_cq<1>(cq, (unsigned)((m + rows_per_wg - 1) / rows_per_wg), q, k, q_weight, k_weight, q_out, k_out, q_eps,
+                 k_eps, stream);
+}
+
+} // namespace qk_row_rmsnorm
+
 // ============================================================================
 // Dispatch macros
 // ============================================================================
@@ -222,6 +419,18 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
 
     HipDeviceGuard device_guard(q.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
+
+    // bf16 rows the whole-row kernel serves on this device (see qk_row_rmsnorm above)
+    if(qk_row_rmsnorm::arch_enabled())
+    {
+        const int warp_size = (int)get_warp_size_func();
+        if(qk_row_rmsnorm::eligible(q, k, q_weight, k_weight, q_out, k_out, warp_size))
+        {
+            qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps, warp_size,
+                                   stream);
+            return;
+        }
+    }
 
     if(max_n <= 512)
     {
