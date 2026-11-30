@@ -26,66 +26,7 @@ namespace aiter {
 // add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
 
-using u8x16 = opus::vector_t<uint8_t, 16>;
-
-// the two bf16 of a dword in fp32, and back with round-to-nearest-even on every arch (whatever
-// OPUS_FP32_to_BF16_DEFAULT the build sets)
-__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
-{
-    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
-}
-__device__ __forceinline__ uint32_t f32x2_to_bf16x2(const opus::fp32x2_t& v)
-{
-    return __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(v, opus::number<5>{}));
-}
-
-#if defined(__gfx942__) || defined(__gfx950__)
-// buffer cache-policy bits here: nt = 2, sc1 = 16
-constexpr int kLoadNT   = 2;
-constexpr int kStoreSC1 = 16;
-#else
-constexpr int kLoadNT   = RT;
-constexpr int kStoreSC1 = RT;
-#endif
-
-__device__ __forceinline__ float add_f32(float a, float b) { return a + b; }
-
-// Reductions over WS-lane waves (WS = WARP_SIZE; a smaller WS would split each hardware wave into logical ones).
-// wave_sum_last: the sum is valid in the wave's last lane (wave_reduce without the broadcast, as block_reduce uses
-// it); wave_bcast: that lane's value in every lane of the wave.
-template <int WS>
-__device__ __forceinline__ float wave_sum_last(float v)
-{
-    return wave_reduce<float, decltype(&add_f32), WS, false>(v, add_f32);
-}
-
-template <int WS>
-__device__ __forceinline__ float wave_bcast(float v, int lane)
-{
-    if constexpr(WS == WARP_SIZE)
-        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
-    else
-        return aiter_dpp::shuffle(v, lane, WS);
-}
-
-// 16-byte buffer load / store at a byte offset: load_vector_nbytes / store_vector_nbytes on a byte gmem, so offsets
-// stay in bytes and no scaling is added
-__device__ __forceinline__ opus::gmem<uint8_t> make_buf(const void* base, uint32_t bytes)
-{
-    return opus::make_gmem(static_cast<const uint8_t*>(base), bytes);
-}
-
-template <int AUX>
-__device__ __forceinline__ opus::u32x4_t load16(opus::gmem<uint8_t>& g, int byte_off)
-{
-    return __builtin_bit_cast(opus::u32x4_t, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
-}
-
-template <int AUX>
-__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const opus::u32x4_t& v)
-{
-    store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
-}
+using namespace row_utils;
 
 // out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
 // threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
