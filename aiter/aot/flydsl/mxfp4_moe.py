@@ -286,7 +286,7 @@ def parse_csv(
                         and mxfp4_intermediate
                     ) or (
                         v2_g2["epilog"] == "reduce"
-                        and not stage2_fp8_route_out
+                        and out_dtype != "fp8"
                         and mxfp4_intermediate
                         and route_weight_after_gemm
                         and model_dim % 32 == 0
