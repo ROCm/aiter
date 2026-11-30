@@ -213,6 +213,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     batch: int = 1,
     y_scale_out: Tensor | None = None,
     l2_prefetch: int = 0,
+    split_fence: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -269,6 +270,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] L2 prefetch (_pf) needs a compute kernel with "
             "split_k=1, no persistent tiles and batch 1"
+        )
+    if split_fence and not compute_bound:
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] the split fence (_sf) is a compute-kernel option"
         )
     if w_scale_32x32 and not mx32:
         raise RuntimeError("w_scale_32x32 is supported only for mxfp8_32")
@@ -596,8 +601,9 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             ragged_n,
             int(l2_prefetch),
+            bool(split_fence),
             specialization_key=specialization
-            + (fuse_quant, ragged_n, int(l2_prefetch)),
+            + (fuse_quant, ragged_n, int(l2_prefetch), bool(split_fence)),
         )
     else:
         rank0_splitk = fused and not small_native
@@ -660,6 +666,7 @@ NAME_SUFFIX_RE = (
     r"(?:_ps(?P<persistent_n_tiles>\d+))?"
     r"(?P<early_merge>_eab|_ea|_eb)?"
     r"(?:_pf(?P<l2_prefetch>[12]))?"
+    r"(?P<split_fence>_sf)?"
 )
 MX32_NAME_SUFFIX_RE = (
     NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?" + r"(?:_pd(?P<k_pipe>\d+))?"
@@ -689,6 +696,7 @@ def _parse_name(match):
     early_merge = groups.pop("early_merge", None)
     persistent_n_tiles = groups.pop("persistent_n_tiles", None)
     l2_prefetch = groups.pop("l2_prefetch", None)
+    split_fence = groups.pop("split_fence", None) is not None
     k_pipe = groups.pop("k_pipe", None)
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["k_pipe"] = int(k_pipe) if k_pipe else 0
@@ -699,6 +707,7 @@ def _parse_name(match):
     cfg["early_b"] = early_merge in ("_eb", "_eab")
     cfg["persistent_n_tiles"] = int(persistent_n_tiles) if persistent_n_tiles else 1
     cfg["l2_prefetch"] = int(l2_prefetch) if l2_prefetch else 0
+    cfg["split_fence"] = split_fence
     return cfg
 
 
@@ -768,7 +777,7 @@ def mxfp8_32_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -> bool
                     "tile_m", "tile_n", "tile_k", "num_buffers", "split_k",
                     "cluster_m", "cluster_n", "m_warp", "n_warp",
                     "persistent_n_tiles", "early_a", "early_b", "fused_splitk",
-                    "l2_prefetch",
+                    "l2_prefetch", "split_fence",
                 )
             },
             name_prefix=prefix,
@@ -914,6 +923,7 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         early_a=cfg["early_a"],
         early_b=cfg["early_b"],
         l2_prefetch=cfg["l2_prefetch"],
+        split_fence=cfg["split_fence"],
     )
 
 
@@ -965,6 +975,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         early_a=cfg["early_a"],
         early_b=cfg["early_b"],
         l2_prefetch=cfg["l2_prefetch"],
+        split_fence=cfg["split_fence"],
         k_pipe=cfg["k_pipe"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,

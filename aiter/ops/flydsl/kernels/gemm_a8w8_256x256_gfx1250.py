@@ -19,6 +19,7 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    WGP_BARRIER_ID,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -97,6 +98,7 @@ def launch_gemm_a8w8_256x256(
     fuse_quant_out: Constexpr[bool] = False,
     ragged_n: Constexpr[bool] = False,
     l2_prefetch: Constexpr[int] = 0,
+    split_fence: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -112,7 +114,10 @@ def launch_gemm_a8w8_256x256(
     ``fuse_quant_out``: the C tile is group-32 MXFP8-quantized in the
     epilogue. ``arg_c`` is then the e4m3 C (same layout and ``ldc``) and
     ``arg_out`` the row-major ``[M, ldc // 32]`` e8m0 scale, bit-matching ATOM
-    ``quantize_fp8`` of the bf16 output."""
+    ``quantize_fp8`` of the bf16 output.
+    ``split_fence``: a steady refill waits only for the slot it overwrites to be
+    read out, and a second barrier then publishes the next slot's data, so the
+    refill no longer waits for the previous refill to land."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -342,6 +347,7 @@ def launch_gemm_a8w8_256x256(
         + ("_fq" if fuse_quant_out else "")
         + ("_rn" if ragged_n else "")
         + (f"_pf{l2_prefetch}" if l2_prefetch else "")
+        + ("_sf" if split_fence else "")
     )
 
     def _run_tile(
@@ -1179,9 +1185,23 @@ def launch_gemm_a8w8_256x256(
                 rocdl.s_wait_dscnt(0)
                 rocdl.sched_barrier(0)
 
+            # Split fence: the first barrier only frees this slot for its refill; the
+            # refill is issued before this wave waits for the next slot's TDM load, and
+            # a second barrier publishes that load to every wave.
+            split = const_expr(
+                split_fence
+                and boundary
+                and has_next
+                and refill
+                and not prefetch
+                and fence_extra == 0
+            )
+
             def _sig():
                 _drain_ds()
-                if const_expr(boundary and has_next):
+                if const_expr(split):
+                    rocdl.s_barrier_signal(WGP_BARRIER_ID)
+                elif const_expr(boundary and has_next):
                     if const_expr(fence_extra > 0):
                         if has_next_tile:
                             pipeline_fence_signal(
@@ -1216,6 +1236,12 @@ def launch_gemm_a8w8_256x256(
                             tdm_ops.tensor_load_2d(prep_box[0])
                     elif const_expr(refill):
                         tdm_ops.tensor_load_2d(prep_box[0])
+                    if const_expr(split):
+                        # The next slot's load is this wave's oldest but the refill.
+                        pipeline_fence_signal(
+                            outstanding=fence_outstanding + 1, use_cluster=False
+                        )
+                        pipeline_fence_wait(use_cluster=False)
                 rocdl.sched_barrier(0)
 
             if const_expr(WAR_SCHED):
