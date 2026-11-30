@@ -62,10 +62,10 @@ SWITCH_CASES = tuple(
     for k in (7168, 3584, 7936)
 )
 SWITCH_RATIO_MAX = 1.15
-# M for gemm_a4w4(deterministic=True): partial 32-row blocks, and enough rows for the
+# M for gemm_a4w4(batch_invariant=True): partial 32-row blocks, and enough rows for the
 # heuristic to move between tiles.
-DETERMINISTIC_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
-DETERMINISTIC_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
+BATCH_INVARIANT_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
+BATCH_INVARIANT_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
 # N % 256 != 0. On 256 CUs the heuristic picked full_tile_N kernels in this M sweep
 # before it skipped them: at N=2176, 192x256 from M=4128, and without the persistent
 # kernel 224x256 from 5472 and 256x256 from 6304.
@@ -501,25 +501,25 @@ def operands_by_m(dtype, M_max, N, K):
 
 
 @benchmark()
-def test_gemm_deterministic(dtype, N, K):
-    """gemm_a4w4(deterministic=True) is correct and gives a row the same bits
+def test_gemm_batch_invariant(dtype, N, K):
+    """gemm_a4w4(batch_invariant=True) is correct and gives a row the same bits
     whatever M, and from run to run. That rests on every tile it may pick giving
     the same bits, so each is also run by name."""
-    M_max = max(DETERMINISTIC_M)
+    M_max = max(BATCH_INVARIANT_M)
     args, ref_torch = operands_by_m(dtype, M_max, N, K)
 
     def run(M):
-        return gemm_a4w4(*args(M), dtype=dtype, deterministic=True)
+        return gemm_a4w4(*args(M), dtype=dtype, batch_invariant=True)
 
     ref = run(M_max)
     err = checkAllclose(
         ref_torch.float(),
         ref.float(),
-        msg="deterministic a4w4",
+        msg="batch-invariant a4w4",
         catastrophic_check=True,
     )
     assert torch.equal(run(M_max), ref), f"N={N} K={K}: differs from run to run"
-    for M in DETERMINISTIC_M:
+    for M in BATCH_INVARIANT_M:
         rows = int((run(M) != ref[:M]).any(1).sum())
         assert rows == 0, f"M={M} N={N} K={K}: {rows}/{M} rows differ from M={M_max}"
     a = args(M_max)
@@ -815,13 +815,13 @@ def main():
 
     df = pd.DataFrame(
         [
-            test_gemm_deterministic(dtype, n, k)
+            test_gemm_batch_invariant(dtype, n, k)
             for dtype in args.dtype
-            for n, k in DETERMINISTIC_NK
+            for n, k in BATCH_INVARIANT_NK
         ]
     )
     aiter.logger.info(
-        "gemm_a4w4 deterministic summary (markdown):\n%s", df.to_markdown(index=False)
+        "gemm_a4w4 batch-invariant summary (markdown):\n%s", df.to_markdown(index=False)
     )
 
     df = pd.DataFrame(

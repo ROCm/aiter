@@ -333,7 +333,7 @@ def gemm_a4w4_fake(
     apreshuffle: bool | None = False,
     global_A_scale: Tensor | None = None,  # NVFP4 per-tensor
     global_B_scale: Tensor | None = None,  # NVFP4 per-tensor
-    deterministic: bool = False,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     if dtype == dtypes.fp8:
         raise NotImplementedError(
@@ -450,7 +450,7 @@ def gemm_a4w4(
     apreshuffle: bool | None = False,
     global_A_scale: Tensor | None = None,  # NVFP4 per-tensor
     global_B_scale: Tensor | None = None,  # NVFP4 per-tensor
-    deterministic: bool = False,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """A4W4 GEMM (4-bit quantized matmul) returning one plain-dtype tensor.
 
@@ -458,7 +458,7 @@ def gemm_a4w4(
     kernels per shape. MXFP4 vs NVFP4 is selected by the presence of ``global_A_scale``/
     ``global_B_scale`` (NVFP4 per-tensor global scales).
 
-    ``deterministic=True`` gives bitwise the same output for a row whatever M, and
+    ``batch_invariant=True`` gives bitwise the same output for a row whatever M, and
     from run to run. The tuned table mixes kernel families, and the persistent asm
     kernel sums K in another order, so it skips both: the asm heuristic picks among
     the non-persistent tiles, which all sum K in one order, without split K. Needs
@@ -476,7 +476,7 @@ def gemm_a4w4(
     n = B.shape[0]
     k = A.shape[-1] * 2
     gfx_arch = get_gfx()
-    if deterministic:
+    if batch_invariant:
         if not (
             gfx_arch == "gfx950"
             and dtype == dtypes.bf16
@@ -489,7 +489,7 @@ def gemm_a4w4(
             and beta in (None, 0.0)
         ):
             raise NotImplementedError(
-                "gemm_a4w4(deterministic=True) needs gfx950, MXFP4 (no global "
+                "gemm_a4w4(batch_invariant=True) needs gfx950, MXFP4 (no global "
                 "scales), B preshuffled and A not, a bf16 output, no bias, alpha 1 "
                 "and beta 0"
             )
