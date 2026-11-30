@@ -161,14 +161,9 @@ def _execute_a16w16(
     route_arch: str | None = None,
     route_cu_num: int | None = None,
     instance: OpusGemmInstance | None = None,
-    layout_checked: bool = False,
 ) -> torch.Tensor:
-    """Validate, plan, and launch one exact 3D A16W16 operation.
-
-    Checks the NT layout unless an _execute_a16w16_<layout> already checked its own.
-    """
-    if not layout_checked:
-        _check_a16w16_launch_layout(XQ, WQ, Y)
+    """Validate, plan, and launch one exact 3D A16W16 operation (NT / NN / TT / TN by strides)."""
+    _check_a16w16_layout(XQ, WQ, Y, kid, instance, route_arch, route_cu_num)
     batch, M, K = XQ.shape
     N = Y.shape[2]
 
@@ -230,11 +225,9 @@ def _execute_a16w16(
     return Y
 
 
-# NT / NN / TT / TN: _launch_a16w16_gemm / _bmm pick the layout from the operand strides (batch-first
-# XQ [B,M,K] / WQ [B,N,K]). NT is _execute_a16w16 itself (it checks the NT contract, with no extra
-# call on the common path); each _execute_a16w16_<layout> checks its own, then runs _execute_a16w16.
-# NN / TT / TN need a kid whose launcher takes M/N-contiguous operands (gfx950 4-wave; it loads that
-# layout's image and checks the strides).
+# NT / NN / TT / TN: one launch path; the layout is read from the operand strides (batch-first
+# XQ [B,M,K] / WQ [B,N,K]). Every kid takes NT; NN / TT / TN need a kid whose launcher takes
+# M/N-contiguous operands (gfx950 4-wave: it loads that layout's image and checks the strides).
 #   NT: XQ (K,1)  WQ (K,1)      NN: XQ (K,1)  WQ (1,N)
 #   TT: XQ (1,M)  WQ (K,1)      TN: XQ (1,M)  WQ (1,N)
 def _a16w16_operand_transposed(tensor: torch.Tensor) -> bool:
@@ -252,49 +245,25 @@ def _get_cached_a16w16_instance(
     return get_kernel_instance(arch, "a16w16", kid, cu_num=cu_num)
 
 
-def _require_layout_kid(
-    layout, XQ, *, kid, instance=None, route_arch=None, route_cu_num=None, **_
-):
+def _check_a16w16_layout(XQ, WQ, Y, kid, instance, route_arch, route_cu_num) -> None:
+    """The NT contract, or for a transposed operand a kid that reads it."""
+    # An operand whose row stride is not 1 cannot be stored [K, rows]: NT, nearly every call.
+    if XQ.stride(-2) != 1 and WQ.stride(-2) != 1:
+        return _check_a16w16_launch_layout(XQ, WQ, Y)
+    a_t, b_t = _a16w16_operand_transposed(XQ), _a16w16_operand_transposed(WQ)
+    if not (a_t or b_t):
+        return _check_a16w16_launch_layout(XQ, WQ, Y)
     if instance is None:
         arch, cu_num = route_arch, route_cu_num
         if arch is None or cu_num is None:
             arch, cu_num = _device_arch_and_cu(XQ.device)
         instance = _get_cached_a16w16_instance(arch, cu_num, int(kid))
     if instance is None or instance.kernel_tag not in GFX950_4WAVE_TAGS:
+        layout = ("T" if a_t else "N") + ("N" if b_t else "T")
         raise NotImplementedError(
             f"opus_gemm_a16w16_launch: {layout} operands need a gfx950 a16w16 4-wave kid "
             f"(tags {sorted(GFX950_4WAVE_TAGS)}); kid {kid} takes K-contiguous XQ/WQ only"
         )
-
-
-def _execute_a16w16_nn(XQ, WQ, Y, bias=None, **kwargs):
-    """NN: XQ stored [M,K], WQ the [N,K] view of a [K,N] weight."""
-    _require_layout_kid("NN", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
-
-
-def _execute_a16w16_tt(XQ, WQ, Y, bias=None, **kwargs):
-    """TT: XQ the [M,K] view of a [K,M] activation, WQ stored [N,K]."""
-    _require_layout_kid("TT", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
-
-
-def _execute_a16w16_tn(XQ, WQ, Y, bias=None, **kwargs):
-    """TN: XQ / WQ views of [K,M] / [K,N] storage."""
-    _require_layout_kid("TN", XQ, **kwargs)
-    return _execute_a16w16(XQ, WQ, Y, bias, layout_checked=True, **kwargs)
-
-
-def _a16w16_layout_executor(XQ: torch.Tensor, WQ: torch.Tensor):
-    """The executor of the operand strides: _execute_a16w16 (NT) or _execute_a16w16_<layout>."""
-    # NT is nearly every call: an operand whose row stride is not 1 cannot be
-    # stored [K, rows], so two stride reads settle it.
-    if XQ.stride(-2) != 1 and WQ.stride(-2) != 1:
-        return _execute_a16w16
-    return (
-        (_execute_a16w16, _execute_a16w16_nn),
-        (_execute_a16w16_tt, _execute_a16w16_tn),
-    )[_a16w16_operand_transposed(XQ)][_a16w16_operand_transposed(WQ)]
 
 
 def _launch_a16w16_gemm(
@@ -316,7 +285,7 @@ def _launch_a16w16_gemm(
             "opus_gemm A16W16 expects 2D XQ/WQ/Y; use opus_bmm for "
             "batch-first 3D tensors"
         )
-    _a16w16_layout_executor(XQ, WQ)(
+    _execute_a16w16(
         XQ.unsqueeze(0),
         WQ.unsqueeze(0),
         Y.unsqueeze(0),
@@ -350,7 +319,7 @@ def _launch_a16w16_bmm(
             "opus_bmm A16W16 expects batch-first 3D XQ/WQ/Y; use "
             "opus_gemm for logical 2D tensors"
         )
-    return _a16w16_layout_executor(XQ, WQ)(
+    return _execute_a16w16(
         XQ,
         WQ,
         Y,
@@ -372,7 +341,7 @@ def opus_gemm_a16w16_tune(
     splitK: int = 0,
 ) -> torch.Tensor:
     """Launch the legacy A16W16 GEMM interface by exact kernel id."""
-    return _a16w16_layout_executor(XQ, WQ)(
+    return _execute_a16w16(
         XQ,
         WQ,
         Y,
