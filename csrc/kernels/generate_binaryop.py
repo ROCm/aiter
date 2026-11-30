@@ -59,11 +59,15 @@ class BinaryOpCodegen:
 #include "aiter_operator.h"
 #include "binary_operator.cuh"
 
-// A same-shape contiguous pair that no pattern takes (1-D operands that aren't whole 128-element rows) runs
-// the flat kernel when it applies. Kept out of binary_op_impl: called from there directly, binary_flat_launch
-// is instantiated ahead of the patterns' kernels, and the compiler then generates different code for some of them.
+// A same-shape contiguous pair runs the flat kernel when it applies, including 1-D operands that aren't whole
+// 128-element rows, which no pattern takes. binary_op_impl tries it before it chooses a pattern, and no pattern
+// launches it: a kernel instantiated between pattern 3's kernels and pattern 4's, where a launch from
+// BinaryOperationPattern<4> puts the flat kernels, changes the code generated for some broadcast kernels of
+// patterns 5 to 7 (84 instances on gfx90a, 156 on gfx942 and 156 on gfx950). They recompute the reciprocal setup
+// of their index divisions in each branch; no data arithmetic, memory access or branch differs. Why isn't
+// established.
 template <typename Op, typename T0, typename T1>
-bool binary_flat_tail(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
+bool binary_flat_try(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
 {
   bool same_shape = input.dim() == other.dim() && input.is_contiguous() && other.is_contiguous() &&
                     output.is_contiguous() && output.dtype() == input.dtype() &&
@@ -81,6 +85,8 @@ template <typename Op, typename T0, typename T1>
 bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
 {
   HipDeviceGuard device_guard(input.device_id);
+  if (binary_flat_try<Op, T0, T1>(input, other, output))
+    return true;
   int dim = input.dim();
 
   bool is_support = false;
@@ -275,7 +281,7 @@ bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t
   }
   else
   {
-    return binary_flat_tail<Op, T0, T1>(input, other, output);
+    return false;
   }
 }
 """

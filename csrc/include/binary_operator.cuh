@@ -2302,10 +2302,6 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
         }
 
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        if(output.dtype() == input.dtype() && output.is_contiguous() &&
-           aiter::binary_flat_launch<Operation, _T0, _T1>(
-               buf_a, buf_b, buf_c, (int64_t)output.numel(), stream))
-            return;
         bool types_match         = typeid(_T0) == typeid(_T1);
         int vec                  = 16 / output.element_size();
         hipDevice_t dev;
