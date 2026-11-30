@@ -729,7 +729,7 @@ def _load_gemm_a6w6_configs(
 def clear_gemm_a6w6_config_cache() -> None:
     """Clear cached tuning data after a tuner updates the CSV."""
     _load_gemm_a6w6_configs.cache_clear()
-    get_GEMM_A6W6_config.cache_clear()
+    _get_GEMM_A6W6_config_cached.cache_clear()
     _get_device_gfx_cu.cache_clear()
 
 
@@ -752,27 +752,16 @@ def _default_gemm_a6w6_kernel(M: int, N: int, K: int) -> str:
 
 
 @functools.lru_cache(maxsize=1024)
-def get_GEMM_A6W6_config(
+def _get_GEMM_A6W6_config_cached(
     M: int,
     N: int,
     K: int,
-    tuned_file: str | None = None,
-    device: int | None = None,
+    tuned_file: str,
+    gfx: str,
+    cu_num: int,
+    device_index: int | None = None,
 ) -> dict[str, object] | None:
-    """Return an exact or physical-shape A6W6 tuning record.
-
-    device is a HIP ordinal and defaults to the current device.
-    """
-    tuned_file = tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W6_FILE
-    tuned_file = os.path.abspath(tuned_file)
     configs = _load_gemm_a6w6_configs(tuned_file)
-    if device is None:
-        gfx, cu_num = get_gfx(), get_cu_num()
-    else:
-        try:
-            gfx, cu_num = _get_device_gfx_cu(device)
-        except (AssertionError, IndexError, KeyError, RuntimeError):
-            return None
     candidates = [(M, N, K, "exact")]
     padded = (_ceil(M, _TILE), _ceil(N, _TILE), _ceil(K, _K_TILE))
     if padded != (M, N, K):
@@ -785,7 +774,7 @@ def get_GEMM_A6W6_config(
             gfx,
             cu_num,
             tuned_file,
-            device,
+            device_index,
         )
         if config is not None:
             if AITER_LOG_TUNED_CONFIG:
@@ -816,6 +805,32 @@ def get_GEMM_A6W6_config(
             tuned_file,
         )
     return None
+
+
+def get_GEMM_A6W6_config(
+    M: int,
+    N: int,
+    K: int,
+    tuned_file: str | None = None,
+    *,
+    device: torch.device | None = None,
+) -> dict[str, object] | None:
+    """Return an exact or physical-shape A6W6 tuning record."""
+    tuned_file = os.path.abspath(
+        tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W6_FILE
+    )
+    device_index = None
+    try:
+        if device is None:
+            gfx, cu_num = get_gfx(), get_cu_num()
+        else:
+            device_index = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+            gfx, cu_num = _get_device_gfx_cu(device_index)
+    except (AssertionError, IndexError, KeyError, RuntimeError):
+        return None
+    return _get_GEMM_A6W6_config_cached(M, N, K, tuned_file, gfx, cu_num, device_index)
 
 
 @torch.compiler.assume_constant_result
@@ -860,9 +875,7 @@ def _select_gemm_a6w6_kernel(
             if padM == tuned_M and padN == tuned_N and padK == tuned_K:
                 return tuned_kernel
         return _default_gemm_a6w6_kernel(M, N, K)
-    config = get_GEMM_A6W6_config(
-        M, N, K, device=None if device is None else device.index
-    )
+    config = get_GEMM_A6W6_config(M, N, K, device=device)
     if config is not None:
         return str(config["kernelName"])
     return _default_gemm_a6w6_kernel(M, N, K)

@@ -31,6 +31,13 @@ def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
 
 
+@pytest.fixture(autouse=True)
+def fresh_a6w6_cache():
+    gemm_op_a6w6.clear_gemm_a6w6_config_cache()
+    yield
+    gemm_op_a6w6.clear_gemm_a6w6_config_cache()
+
+
 CASES = [
     (256, 4096, 128, None, "full_chip"),
     (256, 1024, 128, None, "own_128"),
@@ -68,10 +75,8 @@ def test_a6w6_lookup(monkeypatch, cu_num, expected):
     monkeypatch.setattr(gemm_op_a6w6, "_load_gemm_a6w6_configs", lambda _: TABLE)
     monkeypatch.setattr(gemm_op_a6w6, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a6w6, "get_cu_num", lambda: cu_num)
-    gemm_op_a6w6.get_GEMM_A6W6_config.cache_clear()
     config = gemm_op_a6w6.get_GEMM_A6W6_config(256, 4096, 4096, "a6w6.csv")
     assert (config and config["kernelName"]) == expected
-    gemm_op_a6w6.get_GEMM_A6W6_config.cache_clear()
 
 
 @pytest.mark.parametrize("device, expected", [(0, "full_chip"), (1, "own_128")])
@@ -82,9 +87,40 @@ def test_a6w6_eager_lookup_uses_the_device_of_the_input(monkeypatch, device, exp
     monkeypatch.setattr(gemm_op_a6w6, "_get_device_gfx_cu", gpus.get)
     monkeypatch.setattr(gemm_op_a6w6, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a6w6, "get_cu_num", lambda: 128)
-    gemm_op_a6w6.get_GEMM_A6W6_config.cache_clear()
     kernel = gemm_op_a6w6._select_gemm_a6w6_kernel(
         256, 1024, 4096, None, torch.device("cuda", device)
     )
     assert kernel == expected
-    gemm_op_a6w6.get_GEMM_A6W6_config.cache_clear()
+
+
+def test_a6w6_lookup_follows_set_device(monkeypatch):
+    """A cached row of one device does not serve the next current device."""
+    current = {"device": 1}
+    cu_nums = {0: 256, 1: 128}
+    monkeypatch.setattr(gemm_op_a6w6, "_load_gemm_a6w6_configs", lambda _: TABLE)
+    monkeypatch.setattr(gemm_op_a6w6, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_op_a6w6, "get_cu_num", lambda: cu_nums[current["device"]])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current["device"])
+    for device, expected in [(1, "own_128"), (0, "full_chip"), (1, "own_128")]:
+        current["device"] = device
+        config = gemm_op_a6w6.get_GEMM_A6W6_config(256, 1024, 4096, "a6w6.csv")
+        assert config["kernelName"] == expected
+
+
+@pytest.mark.parametrize(
+    "device, expected",
+    [
+        (torch.device("cuda", 0), "full_chip"),
+        (torch.device("cuda", 1), "own_128"),
+        (torch.device("cuda"), "own_128"),
+    ],
+)
+def test_a6w6_lookup_takes_a_torch_device(monkeypatch, device, expected):
+    gpus = {0: ("gfx950", 256), 1: ("gfx950", 128)}
+    monkeypatch.setattr(gemm_op_a6w6, "_load_gemm_a6w6_configs", lambda _: TABLE)
+    monkeypatch.setattr(gemm_op_a6w6, "_get_device_gfx_cu", gpus.get)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    config = gemm_op_a6w6.get_GEMM_A6W6_config(
+        256, 1024, 4096, "a6w6.csv", device=device
+    )
+    assert config["kernelName"] == expected
