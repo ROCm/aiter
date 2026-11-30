@@ -4,6 +4,7 @@
 import inspect
 import itertools
 import sys
+from functools import partial
 
 import pytest
 import torch
@@ -81,6 +82,8 @@ def test_planner_verdict():
     assert _fold("gfx1250", "fp8", 64) == 4
 
 
+
+
 @pytest.mark.parametrize("batch_size,qlen", [(1, 1), (64, 1), (64, 2)])
 @pytest.mark.parametrize("is_sparse", [True, False])
 def test_qh64_metadata_capacity(monkeypatch, batch_size, qlen, is_sparse):
@@ -110,6 +113,59 @@ def test_qh64_metadata_capacity(monkeypatch, batch_size, qlen, is_sparse):
             assert info[5][0] == split_tiles
     finally:
         attention._mla_metadata_info_v1_cached.cache_clear()
+
+
+def test_partial_workspace_bound_for_native_and_folded_plans():
+    from aiter.mla import _mla_decode_workspace_rows
+    from aiter.ops.attention import _MlaHeadPlanKind
+
+    for arch, dtype, heads, max_query, fast in itertools.product(
+        ("gfx942", "gfx950", "gfx1250"),
+        (torch.bfloat16, torch.float8_e4m3fn),
+        (12, 16, 32, 40, 48, 64, 96, 128, 144),
+        (1, 2, 3, 5, 7, 16, 33),
+        (False, True),
+    ):
+        plan = _mla_decode_head_plan(
+            heads,
+            max_query,
+            dtype,
+            dtype,
+            arch=arch,
+            fast_mode=fast,
+            enable_experimental=False,
+            flydsl_ps1=False,
+        )
+        capacity = _mla_decode_workspace_rows(37, max_query, plan, fast)
+        for kv_heads in (2, 4, 8):
+            assert (
+                _mla_decode_workspace_rows(37, max_query, plan, fast, kv_heads)
+                == 37 * max_query
+            )
+        if not fast or plan.plan != _MlaHeadPlanKind.NATIVE:
+            assert capacity == 37 * max_query
+            continue
+        assert 37 <= capacity <= 37 * max_query
+        # Independent producer geometry, including non-divisible head counts
+        # and every shorter query in a variable-length batch.
+        for query in range(1, max_query + 1):
+            packed = plan.packed_qo_len_per_wg
+            tiles = 1
+            if max_query * heads > packed:
+                tiles = (
+                    query
+                    if 2 * heads > packed
+                    else (query * heads + packed - 1) // packed
+                )
+            tile_rows = (query + tiles - 1) // tiles
+            assert 37 * tile_rows <= capacity
+
+    plan = _mla_decode_head_plan(
+        128, 5, torch.float8_e4m3fn, torch.float8_e4m3fn, arch="gfx950"
+    )
+    assert _mla_decode_workspace_rows(37, 5, plan, True) == 37
+
+
 
 
 def _asm_status(arch, heads, qlen, lse):
@@ -573,6 +629,152 @@ def test_decode_update_keeps_planner_work_info():
         torch.cuda.synchronize()
         cols = [0, 4, 5, 6]
         assert torch.equal(winfo[:n_work, cols], planned[:, cols]), msq
+
+
+@requires_gpu
+def test_compact_workspace_matches_oversized_workspace_and_graph_replay():
+    from aiter.mla import _mla_decode_workspace_rows
+
+    torch.manual_seed(29)
+    checked = 0
+    cases = (
+        (16, 5, "bf16", 1),
+        (40, 7, "bf16", 1),
+        (48, 7, "bf16", 1),
+        (64, 3, "fp8", 1),
+        (96, 5, "fp8", 1),
+        (128, 5, "fp8", 8),
+    )
+    for heads, max_query, dtype_name, world in cases:
+        dtype = _dtype(dtype_name)
+        support = get_mla_decode_shape_support(
+            heads,
+            max_query,
+            dtype,
+            dtype,
+            return_lse=True,
+            cp_world_size=world,
+            cp_round_robin=world > 1,
+        )
+        if not support.supported:
+            continue
+        checked += 1
+        # Exercise both uniform and variable query lengths. All metadata comes
+        # from the actual GPU producer, not a host simulation of its map.
+        for lengths in ((max_query, max_query), (max_query, max(1, max_query - 2))):
+            qo = torch.tensor(
+                [0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32
+            )
+            kvptr = torch.tensor([0, 257, 357], device="cuda", dtype=torch.int32)
+            last = torch.ones(2, device="cuda", dtype=torch.int32)
+            info = aiter.get_mla_metadata_info_v1(
+                2,
+                max_query,
+                heads,
+                dtype,
+                dtype,
+                False,
+                num_kv_splits=16,
+                max_split_per_batch=16,
+            )
+            wmd, wind, winfo, rind, rfm, rpm = [
+                torch.zeros(shape, dtype=ty, device="cuda") for shape, ty in info
+            ]
+            aiter.get_mla_metadata_v1(
+                qo,
+                kvptr,
+                last,
+                heads,
+                1,
+                True,
+                wmd,
+                winfo,
+                wind,
+                rind,
+                rfm,
+                rpm,
+                max_seqlen_qo=max_query,
+                uni_seqlen_qo=max_query if lengths[0] == lengths[1] else -1,
+                max_split_per_batch=16,
+                dtype_q=dtype,
+                dtype_kv=dtype,
+                is_cp_round_robin=world > 1,
+            )
+            plan = _mla_decode_head_plan(
+                heads,
+                max_query,
+                dtype,
+                dtype,
+                cp_world_size=world,
+                cp_round_robin=world > 1,
+            )
+            capacity = _mla_decode_workspace_rows(rpm.numel(), max_query, plan, True)
+            # The planner can leave unused trailing CU entries untouched.
+            work = winfo[: int(wind.max())].cpu()
+            split_work = work[work[:, 1] >= 0]
+            assert split_work.numel() > 0
+            assert bool(
+                (
+                    split_work[:, 1] + split_work[:, 3] - split_work[:, 2] <= capacity
+                ).all()
+            )
+            q = (torch.randn(sum(lengths), heads, 576, device="cuda") * 0.1).to(dtype)
+            kv = (torch.randn(357, 1, 1, 576, device="cuda") * 0.1).to(dtype)
+            indices = torch.arange(357, device="cuda", dtype=torch.int32)
+            out = torch.empty(
+                sum(lengths), heads, 512, device="cuda", dtype=torch.bfloat16
+            )
+            scale = torch.ones(1, device="cuda")
+            global_kv = kvptr * world if world > 1 else None
+
+            run = partial(
+                aiter.mla.mla_decode_fwd,
+                q,
+                kv,
+                out,
+                qo,
+                kvptr,
+                indices,
+                last,
+                max_query,
+                num_kv_splits=16,
+                work_meta_data=wmd,
+                work_info_set=winfo,
+                work_indptr=wind,
+                reduce_indptr=rind,
+                reduce_final_map=rfm,
+                reduce_partial_map=rpm,
+                q_scale=scale,
+                kv_scale=scale,
+                g_kv_indptr=global_kv,
+                cp_world_size=world,
+                cp_rank=0,
+                return_lse=True,
+            )
+
+            oversized, expected_lse = run(return_logits=True)
+            expected_out = out.clone()
+            expected_lse = expected_lse.clone()
+            assert oversized.size(0) == rpm.numel() * max_query
+            compact, actual_lse = run(return_logits=False)
+            assert compact.size(0) == capacity
+            torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+            torch.testing.assert_close(actual_lse, expected_lse, rtol=0, atol=0)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    compact, captured_lse = run(return_logits=False)
+                for _ in range(3):
+                    out.fill_(float("nan"))
+                    graph.replay()
+                    torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        captured_lse, expected_lse, rtol=0, atol=0
+                    )
+            torch.cuda.current_stream().wait_stream(stream)
+    assert checked > 0, "no supported MLA workspace regression case on this GPU"
 
 
 if __name__ == "__main__":

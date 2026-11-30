@@ -406,6 +406,7 @@ def test_sparse_mla_rope_free(fmt, dots, tol, H, C, topk, ragged, pool):
     )
 
 
+
 @pytest.mark.parametrize("H", [8, 16, 32, 64, 128])
 @pytest.mark.parametrize(
     "C,topk,ragged,pool",
@@ -496,3 +497,35 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
     e = rel_err(out, ref)
     assert e < 0.1, f"{one_alloc=} {mxfp8=} {splits=}: rel-err {e:.3e}"
+
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_empty_csr_row(kv_splits):
+    """A rank with no selected keys contributes zero output and negative-infinity LSE."""
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("gfx950 empty-row reduction")
+    q, cache, ks, idx, ptr, _ = _build("tensor", 2, 8, 64, 128, False)
+    full, full_lse = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        idx,
+        D_QK**-0.5,
+        kv_scale=ks,
+        kv_splits=kv_splits,
+        return_lse=True,
+    )
+    ptr = torch.tensor([0, 0, 64], device="cuda", dtype=torch.int32)
+    out, lse = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        idx[64:],
+        D_QK**-0.5,
+        kv_scale=ks,
+        kv_splits=kv_splits,
+        return_lse=True,
+    )
+    assert torch.count_nonzero(out[0]) == 0
+    assert torch.isneginf(lse[0]).all()
+    torch.testing.assert_close(out[1], full[1], atol=0, rtol=0)
+    torch.testing.assert_close(lse[1], full_lse[1], atol=0, rtol=0)

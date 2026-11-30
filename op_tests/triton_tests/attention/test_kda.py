@@ -500,6 +500,55 @@ def test_fused_recurrent_vllm_decode(B, T, spec, state_dtype):
     ), "kernel wrote outside its slots"
 
 
+@pytest.mark.skipif(arch != "gfx950", reason="bf16 state requires gfx950")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("padding", [128, 16])
+def test_paged_state_restore_strided(state_dtype, padding):
+    """Restore each accepted snapshot across rounds; preserve hybrid-page padding."""
+    B, T, H, D = 2, 4, 4, 128
+    pool, indices, _ = make_pool(B, T, H, D, dtype=state_dtype)
+    slots = pool.shape[0]
+    page = H * D * D + padding
+    raw = torch.full((slots * page + 1,), POISON, device=DEVICE, dtype=state_dtype)
+    state = raw.as_strided((slots, H, D, D), (page, D * D, D, 1), 1)
+    state.copy_(to_vk(pool))
+    written = torch.zeros_like(raw, dtype=torch.bool)
+    written.as_strided(state.shape, state.stride(), 1)[indices.long()] = True
+    q, k, v = make_qkv(1, B * T, H, H, D, torch.bfloat16)
+    g = F.logsigmoid(torch.randn(1, B * T, H, D, dtype=torch.float32, device=DEVICE))
+    beta = torch.rand(1, B * T, H, dtype=torch.float32, device=DEVICE)
+    q, k = (F.normalize(x.float(), dim=-1).to(v.dtype) for x in (q, k))
+    for counts in ([1, 4], [2, 3]):
+        before = raw.clone()
+        initial = state.clone().transpose(-1, -2)
+        out, _ = fused_recurrent_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=state,
+            ssm_state_indices=indices,
+            num_accepted_tokens=torch.tensor(counts, device=DEVICE, dtype=torch.int32),
+            cu_seqlens=torch.arange(0, B * T + 1, T, device=DEVICE),
+        )
+        for n in range(B):
+            seed = int(indices[n, counts[n] - 1])
+            for t in range(T):
+                begin, end = n * T, n * T + t + 1
+                ref, ht = naive_recurrent_kda(
+                    q[:, begin:end],
+                    k[:, begin:end],
+                    v[:, begin:end],
+                    g[:, begin:end],
+                    beta[:, begin:end],
+                    initial_state=initial[seed : seed + 1],
+                )
+                assert_close("output", ref[:, -1], out[:, end - 1])
+                assert_close("snapshot", ht[0], state[indices[n, t]].transpose(-1, -2))
+        assert torch.equal(raw[~written], before[~written])
+
+
 def _spec_inputs(total_T, H, HV, D, seed, gate=False, beta_headwise=False, dtype=None):
     """Raw spec-decode inputs; l2norm always in-kernel, gate chain optional."""
     dtype = dtype or torch.float32

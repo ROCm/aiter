@@ -38,6 +38,30 @@ _FLYDSL_MLA_REDUCE_TARGET_H = 16
 _FLYDSL_MLA_REDUCE_TARGET_DV = 512
 
 
+def _mla_decode_workspace_rows(
+    partial_count: int, max_seqlen_q: int, head_plan, fast_mode: bool, nhead_kv: int = 1
+) -> int:
+    """Bound partial rows for the metadata producer selected by the caller.
+
+    With one KV head, V1.2 stores one map entry per split query tile.
+    For native heads its tile length is ceil(S / ceil(S * H / P)), or one
+    when 2 * H > P. Both are bounded by ceil(P / H), including variable S.
+    The no-query-split path has S * H <= P and obeys the same bound.
+    See mla_v12_num_qo_tiles and qo_tile_size in metadata/v1_2_device.cuh.
+
+    Keep the original bound for older metadata, multiple KV heads and
+    head-remapping paths.
+    This uses host shape information only; reading the GPU map would break
+    graph capture and add a synchronization to every decode.
+    """
+    rows_per_partial = max_seqlen_q
+    if fast_mode and nhead_kv == 1 and head_plan.plan == _MlaHeadPlanKind.NATIVE:
+        heads = head_plan.kernel_num_heads
+        packed = head_plan.packed_qo_len_per_wg
+        rows_per_partial = min(max_seqlen_q, (packed + heads - 1) // heads)
+    return partial_count * rows_per_partial
+
+
 def _flydsl_mla_reduce_supported(
     partial_output: torch.Tensor,
     partial_lse: torch.Tensor,
@@ -1031,6 +1055,10 @@ def mla_decode_fwd(
 ):
     """MLA decode with explicit KV byte-layout selection.
 
+    Persistent metadata must be generated with the same ``fast_mode`` and
+    head plan as this call. Native V1.2 workspaces with one KV head use a tile bound;
+    ``return_logits=True`` preserves the original workspace capacity.
+
     ``token_major`` preserves the existing segmented page64 dispatch.
     ``kv_shuffled`` on gfx1250 supports FP8 Q/KV, BF16 O and page64.
     QH64 uses CSR metadata, a 768-byte Q head stride, multiple
@@ -1518,13 +1546,19 @@ def mla_decode_fwd(
         else:
             assert False, f"{nhead=} and {max_seqlen_q=} not supported"
 
+        # Preserve the exposed workspace shape for return_logits callers.
+        partial_rows = reduce_partial_map.size(0) * max_seqlen_q
+        if not return_logits:
+            partial_rows = _mla_decode_workspace_rows(
+                reduce_partial_map.size(0), max_seqlen_q, head_plan, fast_mode, nhead_kv
+            )
         logits = torch.empty(
-            (reduce_partial_map.size(0) * max_seqlen_q, 1, nhead, v_head_dim),
+            (partial_rows, 1, nhead, v_head_dim),
             dtype=dtypes.fp32,
             device=device,
         )
         attn_lse = torch.empty(
-            (reduce_partial_map.size(0) * max_seqlen_q, 1, nhead, 1),
+            (partial_rows, 1, nhead, 1),
             dtype=dtypes.fp32,
             device=device,
         )

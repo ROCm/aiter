@@ -307,7 +307,8 @@ def fused_recurrent_kda(
         if t is None:
             return 1, 1
         st = t.stride()
-        assert st[0] % row == 0, "state slot stride must be a whole number of rows"
+        if _ARCH != "gfx950":
+            assert st[0] % row == 0, "state slot stride must be a whole number of rows"
         assert st[1:] == (
             state_shape[1] * state_shape[2],
             state_shape[2],
@@ -406,7 +407,19 @@ def fused_recurrent_kda(
         W=W,
         USE_CONV=use_conv,
         USE_RMS_GATE=use_rms_gate,
-        **({"RESIDENT_STATE": bool(resident_state)} if _ARCH == "gfx950" else {}),
+        **(
+            {
+                "RESIDENT_STATE": bool(resident_state),
+                "STATE_SLOT_TAIL": (
+                    0 if initial_state is None else initial_state.stride(0) % row
+                ),
+                "STATE_OUT_SLOT_TAIL": (
+                    0 if state_dst is None else state_dst.stride(0) % row
+                ),
+            }
+            if _ARCH == "gfx950"
+            else {}
+        ),
         num_warps=num_warps,
         enable_fp_fusion=True,
         **(
@@ -416,6 +429,9 @@ def fused_recurrent_kda(
         ),
     )
     return out, final_state
+
+
+fused_recurrent_kda.supports_unaligned_state_stride = _ARCH == "gfx950"
 
 
 def fused_recurrent_kda_packed_decode(

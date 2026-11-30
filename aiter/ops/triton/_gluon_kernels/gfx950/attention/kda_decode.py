@@ -179,6 +179,8 @@ def fused_recurrent_kda_packed_decode_kernel(
     USE_RMS_GATE: gl.constexpr = False,
     TDM_STORE_BUFS: gl.constexpr = 2,
     RESIDENT_STATE: gl.constexpr = False,  # multi-token: state held in registers
+    STATE_SLOT_TAIL: gl.constexpr = 0,
+    STATE_OUT_SLOT_TAIL: gl.constexpr = 0,
 ):
     gl.static_assert(STATE_V_FIRST, "gfx950 kda decode keeps the state [V, K]")
     gl.static_assert(BV == V and K == V, "gfx950 kda decode needs BV == V == K")
@@ -317,7 +319,11 @@ def fused_recurrent_kda_packed_decode_kernel(
         return
 
     if USE_INITIAL_STATE:
-        s_src = state_ptr + (slot * stride_state_slot_rows + i_hv * V).to(gl.int64) * K
+        s_src = (
+            state_ptr
+            + (slot * stride_state_slot_rows + i_hv * V).to(gl.int64) * K
+            + slot.to(gl.int64) * STATE_SLOT_TAIL
+        )
         s_mask = None
         s_other = None
     else:
@@ -372,20 +378,32 @@ def fused_recurrent_kda_packed_decode_kernel(
                 nxt = gl.where(nxt > 0, nxt, slot)
             slot = nxt
             row_out = slot * stride_state_out_slot_rows + i_hv * V
-            s_dst = state_out_ptr + row_out.to(gl.int64) * K
+            s_dst = (
+                state_out_ptr
+                + row_out.to(gl.int64) * K
+                + slot.to(gl.int64) * STATE_OUT_SLOT_TAIL
+            )
         elif INPLACE_FINAL_STATE and IS_CONTINUOUS_BATCHING and n_tok > 1:
             nxt = gl.load(state_indices_ptr + i_n * stride_indices_seq + t).to(gl.int32)
             if PAD_SLOT_GUARD:
                 nxt = gl.where(nxt > 0, nxt, slot)
             slot = nxt
             row_out = slot * stride_state_out_slot_rows + i_hv * V
-            s_dst = state_out_ptr + row_out.to(gl.int64) * K
+            s_dst = (
+                state_out_ptr
+                + row_out.to(gl.int64) * K
+                + slot.to(gl.int64) * STATE_OUT_SLOT_TAIL
+            )
         elif INPLACE_FINAL_STATE:
             s_dst = s_src
         else:
             n_out = bos + t if IS_CONTINUOUS_BATCHING else i_n
             row_out = n_out * stride_state_out_slot_rows + i_hv * V
-            s_dst = state_out_ptr + row_out.to(gl.int64) * K
+            s_dst = (
+                state_out_ptr
+                + row_out.to(gl.int64) * K
+                + n_out.to(gl.int64) * STATE_OUT_SLOT_TAIL
+            )
         if not USE_INITIAL_STATE:
             s_mask = (off_s >= 0) & (t > 0)
             s_other = 0.0

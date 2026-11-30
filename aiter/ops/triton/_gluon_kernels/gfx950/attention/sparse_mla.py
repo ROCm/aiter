@@ -2705,7 +2705,7 @@ def _sparse_mla(
         else:
             m_final = m_pv
             l_final = l_pv
-        one_over_l = 1.0 / l_final
+        one_over_l = gl.where(l_final == 0, 0.0, 1.0 / l_final)
         out = acc * one_over_l[:, None]
         if INV_ROPE or OUT_MXFP8:
             # The epilogue works on 32 consecutive lanes per thread, so lane pairs
