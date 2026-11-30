@@ -127,6 +127,19 @@ MOE_RTOL = MOE_ATOL = 2e-2
 MOE_TOL_RATIO = 1e-3
 MOE_ROW_TOL = 5e-2
 MOE_ROW_MEDIAN_TOL = 5e-3
+# Whole op against the unquantized bf16 MoE (rel_l2_vs_bf16), by weight and activation
+# format: the cost of MX quantization, which a fault shared by the op and the
+# reference would move. Measured on gfx950 over 1 to 4096 tokens: 0.067-0.074 for
+# E2M3 weights with E2M3 or E4M3 activations, 0.103-0.112 with one E3M2 format and
+# 0.130-0.132 with both; the bounds are 20-25% above the largest.
+MOE_BF16_TOL = {
+    ("e2m3", "e2m3"): 0.09,
+    ("e2m3", "e4m3"): 0.09,
+    ("e2m3", "e3m2"): 0.14,
+    ("e3m2", "e2m3"): 0.14,
+    ("e3m2", "e4m3"): 0.14,
+    ("e3m2", "e3m2"): 0.165,
+}
 
 # run_perftest's default time is the GPU time of the kernels of a call. The op is
 # several launches with host code between them, which is half of a small call's time
@@ -138,21 +151,28 @@ TIMING = {"use_cuda_event": True}
 # ---------------------------------------------------------------------------------
 # torch references (not timed)
 # ---------------------------------------------------------------------------------
-def ref_quant_dequant_e2m3(x):
-    """OCP MX E2M3: E8M0 scale 2^ceil(log2(amax / 7.5)) per 32, round-half-even onto
-    the grid, clamp."""
+# OCP MX element formats: largest value, mantissa bits, smallest normal exponent
+MX_GRIDS = {"e2m3": (7.5, 3, 0), "e3m2": (28.0, 2, -2), "e4m3": (448.0, 3, -6)}
+
+
+def ref_quant_dequant(x, fmt):
+    """OCP MX: E8M0 scale 2^ceil(log2(amax / max)) per 32, round-half-even onto the
+    fmt grid, clamp. Apart from mxfp6_moe_quant: test_quant_rows checks its
+    quant_mx / dequant_mx against this bit for bit."""
+    top, mbits, emin = MX_GRIDS[fmt]
     b = x.float().reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
     amax = b.abs().amax(-1, keepdim=True)
-    e = torch.ceil(torch.log2((amax / 7.5).clamp(min=2.0**-126)))
+    e = torch.ceil(torch.log2((amax / top).clamp(min=2.0**-126)))
     scale = torch.exp2(torch.where(amax > 0, e, torch.full_like(e, -127.0)))
-    u = (b / scale).abs().clamp(max=7.5)
-    step = torch.exp2(torch.floor(torch.log2(u.clamp(min=1.0))) - 3)
+    u = (b / scale).abs().clamp(max=top)
+    step = torch.exp2(torch.floor(torch.log2(u.clamp(min=2.0**emin))) - mbits)
     r = torch.round(u / step) * step
-    return (torch.copysign(r.clamp(max=7.5), b) * scale).reshape(x.shape)
+    return (torch.copysign(r.clamp(max=top), b) * scale).reshape(x.shape)
 
 
 def _qd(x, fmt):
-    return q.dequant_mx(*q.quant_mx(x, fmt), fmt)
+    """The references' quantize-dequantize: the recipe, not the op's quantizer."""
+    return ref_quant_dequant(x, fmt)
 
 
 def run_torch_mx(x, ids, w, w1, w2, wfmt, afmt):
@@ -356,14 +376,16 @@ def test_quant_rows(rows, k, fmt):
     x = x.to(dtypes.bf16)
     x[min(5, rows - 1), :32] = 0
     x[min(6, rows - 1), 64:96] = 1e-30
-    if fmt == "e2m3":
-        ref = ref_quant_dequant_e2m3(x).to(dtypes.bf16).float()
-        host = _qd(x, fmt).to(dtypes.bf16).float()
-        err0 = checkAllclose(
-            ref, host, rtol=0, atol=0, tol_err_ratio=0.0, msg="quant_mx vs recipe: "
-        )
-        assert err0 == 0, "the host quantizer differs from the E2M3 recipe"
     c, s = q.quant_mx(x, fmt)
+    err0 = checkAllclose(
+        ref_quant_dequant(x, fmt),
+        q.dequant_mx(c, s, fmt),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0.0,
+        msg=f"quant_mx {fmt} vs recipe: ",
+    )
+    assert err0 == 0, f"the host quantizer differs from the {fmt} recipe"
     ref_codes, ref_scales = q.pack_rows(c, fmt), q.pack_a_scales(s)
     (codes, scales), us = run_perftest(mk.flydsl_mxfp6_moe_quant_rows, x, fmt, **TIMING)
     ks = k // 128
@@ -549,6 +571,8 @@ def test_mxfp6_moe(tokens, hidden, inter, experts, topk, wfmt, afmt):
     err, row, med = _check_moe(out, ref, f"mxfp6_moe {wfmt}/{afmt}: ")
     bf = run_torch_bf16(x, ids, w, w1, w2).float()
     rel = ((out.float() - bf).norm() / bf.norm()).item()
+    bound = MOE_BF16_TOL[wfmt, afmt]
+    assert rel < bound, f"mxfp6_moe {wfmt}/{afmt}: {rel:.3f} off bf16, bound {bound}"
     flops, nbytes = _moe_work(tokens, hidden, inter, experts, topk, afmt)
     return {
         "gfx": get_gfx_runtime(),
@@ -1626,12 +1650,22 @@ def main():
         help="hidden,inter,experts,topk (hidden 6272: N %% 256 != 0 tiles;\n"
         "E=160 at 4096 tokens: ~100 rows per expert -> 128-row tiles)",
     )
-    parser.add_argument("-t", "--tokens", type=int, nargs="*", default=[300, 4096])
+    parser.add_argument(
+        "-t",
+        "--tokens",
+        type=int,
+        nargs="*",
+        default=[1, 32, 300, 4096],
+        help="token counts of the whole op (1 and 32: decode-sized calls)",
+    )
     parser.add_argument(
         "--wfmt", nargs="*", default=["e2m3", "e3m2"], help="weight format(s)"
     )
     parser.add_argument(
-        "--afmt", nargs="*", default=["e2m3", "e4m3"], help="activation format(s)"
+        "--afmt",
+        nargs="*",
+        default=["e2m3", "e3m2", "e4m3"],
+        help="activation format(s)",
     )
     parser.add_argument(
         "--mfma",
