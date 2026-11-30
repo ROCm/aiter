@@ -4,7 +4,6 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
-
 from triton.language.extra.libdevice import fast_dividef
 
 from aiter.ops.triton._gluon_kernels.gfx1250.quant.fused_mxfp4_quant import (
@@ -14,9 +13,7 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
 )
-from aiter.ops.triton._triton_kernels.moe.activations import _swiglu
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from triton.language.extra.libdevice import fast_dividef
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _MOE_GEMM_A4W4_REPR_KEYS = [
@@ -562,7 +559,7 @@ def unshuffle_weights_gfx1250(
 
 
 @gluon.jit
-def _swiglu(input, alpha, limit, ADD_RESIDUAL: gl.constexpr):
+def _swiglu_gfx1250(input, alpha, limit, ADD_RESIDUAL: gl.constexpr):
     # Gluon-native SwiGLU, avoids the v_min_f32 inline asm in the shared Triton
     # version whose register clobber causes non-deterministic corruption on gfx1250.
     gate, up = gl.split(gl.reshape(input, (input.shape[0], input.shape[1] // 2, 2)))
@@ -1278,7 +1275,7 @@ def _moe_gemm_a4w4_prefill(
 
     # apply activation function
     if APPLY_SWIGLU:
-        out = _swiglu(acc, alpha, limit, ADD_RESIDUAL)
+        out = _swiglu_gfx1250(acc, alpha, limit, ADD_RESIDUAL)
         out = gl.convert_layout(out, WMMA_LAYOUT)
         gl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
@@ -2113,7 +2110,7 @@ def _moe_gemm_a4w4_decode(
 
     # apply activation function
     if APPLY_SWIGLU:
-        out = _swiglu(acc, alpha, limit, ADD_RESIDUAL)
+        out = _swiglu_gfx1250(acc, alpha, limit, ADD_RESIDUAL)
         out = gl.convert_layout(out, WMMA_LAYOUT)
         gl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
