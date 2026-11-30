@@ -696,7 +696,7 @@ def build_space(name, M):
             Param.ordinal("split", (0, 1)),
             Param.categorical("sched", (0, 5)),
             Param.ordinal("wpe", (0, 2)),
-        )
+        ) + ((Param.categorical("data_mem", (0, 1)),) if name == "k4" else ())
 
         def ok3(c):
             if int(c["row_map"]) == 3 and int(c["nwg"]) % WORLD:
