@@ -243,7 +243,9 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
     constexpr int WS  = WARP_SIZE;
     constexpr int CPL = kWave / WS;
     static_assert(kWave % WS == 0, "a row is whole waves of kWave threads");
-    const int row = blockIdx.x * (RPW * CPL) + threadIdx.x / WS;
+    // Every lane of a wave has the same row. readfirstlane tells the compiler so: with a per-lane row the buffer
+    // descriptors built from it are per-lane too, and the loads and stores loop over them.
+    const int row = __builtin_amdgcn_readfirstlane(blockIdx.x * (RPW * CPL) + threadIdx.x / WS);
     const int tid = threadIdx.x % WS;
     if(row >= m)
         return;
