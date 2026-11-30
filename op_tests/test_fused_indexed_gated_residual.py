@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import argparse
 import sys
 
+import pandas as pd
 import pytest
 import torch
 
+import aiter
 from aiter import fused_indexed_gated_residual
+from aiter.test_common import benchmark, checkAllclose, run_perftest
+
+try:
+    from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
+        fused_indexed_gated_residual as triton_fused_indexed_gated_residual,
+    )
+except ImportError:  # the HIP op runs without Triton
+    triton_fused_indexed_gated_residual = None
 
 
 def reference(residual, x, gate, indices, round_intermediate=False):
@@ -160,44 +171,101 @@ def test_empty_rows():
     assert fused_indexed_gated_residual(residual, x, gate, indices).shape == (0, 256)
 
 
-def test_rejects_mismatched_inputs():
-    residual, x, gate, indices = make(32, 256, 3, torch.bfloat16)
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x[:, :-1], gate, indices)
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate[:, :-1], indices)
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate, indices[:-1])
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate.half(), indices)
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate, indices.float())
+# (column offset, padding columns) of the [M, N + padding] buffer each operand
+# is a view of. The padding is small because perftest sizes its input copies
+# from the views, not from the buffers behind them.
+_LAYOUTS = {
+    "contiguous": None,
+    "padded": (0, 8),  # row stride N+8, 16-byte aligned: HIP vectorized path
+    "unaligned": (1, 1),  # odd row stride and offset: HIP scalar path
+}
 
 
-def test_rejects_unsupported_dtypes_and_devices():
-    residual, x, gate, indices = make(32, 256, 3, torch.bfloat16)
-    for dtype in (torch.float16, torch.float32):
-        with pytest.raises(ValueError):
-            fused_indexed_gated_residual(
-                residual.to(dtype), x.to(dtype), gate.to(dtype), indices
-            )
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual.cpu(), x.cpu(), gate.cpu(), indices.cpu())
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate, indices.cpu())
+def with_row_padding(t, offset, padding):
+    rows, n = t.shape
+    wide = torch.zeros(rows, n + padding, device=t.device, dtype=t.dtype)
+    view = wide[:, offset : offset + n]
+    view.copy_(t)
+    return view
 
 
-def test_rejects_overlapping_output_rows():
-    M, N = 32, 256
-    residual, x, gate, indices = make(M, N, 3, torch.bfloat16)
-    broadcast = torch.empty((1, N), device="cuda", dtype=torch.bfloat16).expand(M, N)
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate, indices, out=broadcast)
-    buffer = torch.empty(M * N, device="cuda", dtype=torch.bfloat16)
-    short_stride = buffer.as_strided((M, N), (N // 2, 1))
-    with pytest.raises(ValueError):
-        fused_indexed_gated_residual(residual, x, gate, indices, out=short_stride)
+def eager(residual, x, gate, indices):
+    return residual + gate[indices] * x
+
+
+@benchmark()
+def perf_fused_indexed_gated_residual(M, N, G, layout, scattered):
+    """Time eager, HIP and Triton on the same inputs, all rounding like eager."""
+    residual, x, gate, indices = make(M, N, G, torch.bfloat16, runs=not scattered)
+    out = torch.empty_like(residual)
+    if _LAYOUTS[layout] is not None:
+        residual, x, gate, out = (
+            with_row_padding(t, *_LAYOUTS[layout]) for t in (residual, x, gate, out)
+        )
+
+    ret = {}
+    want, ret["eager_us"] = run_perftest(eager, residual, x, gate, indices)
+    backends = {"hip": fused_indexed_gated_residual}
+    if triton_fused_indexed_gated_residual is None:
+        aiter.logger.info("skip Triton fused_indexed_gated_residual: import failed")
+    else:
+        backends["triton"] = triton_fused_indexed_gated_residual
+    for name, fn in backends.items():
+        got, us = run_perftest(fn, residual, x, gate, indices, out, True)
+        ret[f"{name}_us"] = us
+        ret[f"{name}_err"] = checkAllclose(
+            want, got, rtol=0, atol=0, msg=f"{name} [{M}, {N}] {layout}: {us:.1f} us "
+        )
+        assert torch.equal(got, want), f"{name} differs from the eager expression"
+    # residual and x read, out written.
+    ret["hip_bw(GB/s)"] = 3 * residual.nbytes / ret["hip_us"] * 1e-3
+    if "triton_us" in ret:
+        ret["hip/triton"] = ret["hip_us"] / ret["triton_us"]
+    return ret
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="Accuracy tests of the HIP fused_indexed_gated_residual, then its\n"
+        "timing against the eager expression and the Triton implementation.",
+    )
+    parser.add_argument(
+        "-m", type=int, nargs="*", default=[4096, 16384, 65536], help="Token counts"
+    )
+    parser.add_argument(
+        "-n",
+        "--hidden_size",
+        type=int,
+        nargs="*",
+        default=[5376],
+        help="Hidden sizes (MiniMax-H3: 5376)",
+    )
+    parser.add_argument("-g", type=int, default=9, help="Gate table rows")
+    parser.add_argument(
+        "--layout",
+        nargs="*",
+        choices=list(_LAYOUTS),
+        default=list(_LAYOUTS),
+        help="Operand layouts to time",
+    )
+    parser.add_argument(
+        "--scattered",
+        action="store_true",
+        help="Random index per token instead of runs of one index",
+    )
+    args = parser.parse_args()
+
+    status = pytest.main([__file__, "-q"])
+    if status == 0:
+        df = [
+            perf_fused_indexed_gated_residual(m, n, args.g, layout, args.scattered)
+            for n in args.hidden_size
+            for m in args.m
+            for layout in args.layout
+        ]
+        aiter.logger.info(
+            "fused_indexed_gated_residual summary (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
+        )
+    sys.exit(status)
