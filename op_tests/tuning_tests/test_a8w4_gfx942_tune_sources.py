@@ -108,5 +108,36 @@ class TestA8W4Gfx942TuneSources(unittest.TestCase):
                 self._queued(env)
 
 
+class TestA8W4Gfx942QiTokenLimit(unittest.TestCase):
+    """The tuner offers `_qi` stage 1 (x quantised in-kernel, no pre-quantised x)
+    only up to A8W4_GFX942_QI_MAX_TOKEN, the limit the CSV check enforces."""
+
+    def _stage1_names(self, token):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as gmt
+
+        tuner = gmt.FmoeTuner("testFmoe", KEYS, [], "test parser")
+        info = list(ROW)
+        info[2] = token
+        info[7:12] = [
+            gmt.ActivationType.Situv2,
+            gmt.dtypes.bf16,
+            gmt.dtypes.fp8,
+            gmt.dtypes.fp4x2,
+            gmt.QuantType.per_1x32,
+        ]
+        with mock.patch.object(gmt, "get_gfx_runtime", lambda: "gfx942"):
+            tasks = tuner.gen_flydsl_2stages_task(tuple(info), [16, 32, 64, 128])
+        return {t[0][2] for t in tasks if t[0][1] == "stage1"}
+
+    def test_qi_only_up_to_the_limit(self):
+        from aiter.ops.flydsl.moe_kernels import A8W4_GFX942_QI_MAX_TOKEN as limit
+
+        at = self._stage1_names(limit)
+        above = self._stage1_names(limit + 1)
+        self.assertTrue(any(n.endswith("_qi") for n in at), sorted(at)[:5])
+        self.assertFalse([n for n in above if n.endswith("_qi")])
+        self.assertTrue(above, "no moe_sort stage 1 left above the limit")
+
+
 if __name__ == "__main__":
     unittest.main()

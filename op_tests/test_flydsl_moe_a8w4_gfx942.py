@@ -39,6 +39,7 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
+    A8W4_GFX942_QI_MAX_TOKEN,
     a8w4_gfx942_supported,
     get_flydsl_kernel_params,
     is_a8w4_gfx942_kernel,
@@ -57,9 +58,7 @@ torch.set_default_device("cuda")
 SUPPORTED_GFX = ["gfx942"]  # the a8w4 kernel decodes FP4 -> FP8 for the gfx942 fp8 MFMA
 EXPERT, TOPK = 896, 16  # Kimi-K3 routed experts
 BETA, LINEAR_BETA = 4.0, 25.0  # Kimi-K3 SiTUv2
-QI_MAX_TOKEN = (
-    8  # `_qi` rows (x quantised in stage 1, no pre-quantised x) only up to here
-)
+QI_MAX_TOKEN = A8W4_GFX942_QI_MAX_TOKEN  # `_qi` rows refuse pre-quantised x
 CSV = os.path.join(
     os.path.dirname(aiter.__file__), "configs/model_configs/kimik3_a8w4_tuned_fmoe.csv"
 )

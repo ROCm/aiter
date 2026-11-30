@@ -191,6 +191,10 @@ def resolve_flydsl_stage1_tile_n(inter_dim: int, tile_n: int) -> int:
 
 # in_dtype of the gfx942 a8w4 stage-1 family (the `_g942` names, gemm1_a8w4_gfx942).
 A8W4_GFX942_IN_DTYPE = "a8w4_gfx942"
+# A `_qi` stage 1 quantises x itself and refuses pre-quantised x, so the tuned CSV
+# and the tuner use it only up to this many tokens; above it the moe_sort kernels
+# take an MXFP8 x + a1_scale from a dispatch.
+A8W4_GFX942_QI_MAX_TOKEN = 8
 
 
 def is_a8w4_gfx942_kernel(name_or_params) -> bool:

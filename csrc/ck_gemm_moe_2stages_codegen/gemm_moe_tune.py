@@ -68,6 +68,7 @@ from aiter.ops.flydsl.moe_common import (
     resolve_swiglu_limit,
 )
 from aiter.ops.flydsl.moe_kernels import (
+    A8W4_GFX942_QI_MAX_TOKEN,
     _run_moe_reduction,
     flydsl_moe_stage1,
     flydsl_moe_stage2,
@@ -4408,6 +4409,12 @@ class FmoeTuner(TunerCommon):
             if blockM not in [16, 32, 64, 128] or not use_g1u1:
                 continue
             for kname, kparams in flydsl_s1_kernels.items():
+                if (
+                    g942
+                    and kparams.get("x_layout") == "bf16"
+                    and token > A8W4_GFX942_QI_MAX_TOKEN
+                ):
+                    continue  # `_qi` only where no pre-quantised x must be taken
                 is_splitk = kparams.get("k_batch", 1) > 1
 
                 # Drop k_batch/k_wave splits that do not divide the K axis.
