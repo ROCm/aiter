@@ -412,5 +412,3 @@ def test_op_expert_parallel_rejects_bad_inputs():
             expert_map=expert_map[:-1].contiguous(),
             gate_valid=gate_valid,
         )
-
-

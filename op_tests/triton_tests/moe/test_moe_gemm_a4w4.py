@@ -391,4 +391,3 @@ def test_op_out_mx_quant(
         f"{bad_rows[:8].tolist()}"
     )
     assert_close(ref, fused)
-
