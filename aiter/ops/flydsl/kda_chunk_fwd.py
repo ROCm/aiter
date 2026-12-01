@@ -973,11 +973,23 @@ def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
 _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 
 
+_AFFINE_SEG_CACHE = {}
+
+
 def affine_segments(NT, n_states, device, force=False):
     """Chunks per segment for the affine recurrence, or 0 to keep K5.
 
     ``force`` (the route was picked already, e.g. by the tuned table) returns
-    the model's best segment length even where it predicts no win."""
+    the model's best segment length even where it predicts no win. Memoized:
+    it runs on every dense call, and at H12 T1K the forward is host bound."""
+    key = (NT, n_states, str(device), force)
+    seg = _AFFINE_SEG_CACHE.get(key)
+    if seg is None:
+        seg = _AFFINE_SEG_CACHE[key] = _affine_segments(NT, n_states, device, force)
+    return seg
+
+
+def _affine_segments(NT, n_states, device, force):
     if _AFFINE == "0" or NT < 2:
         return 0
     num_cus = torch.cuda.get_device_properties(device).multi_processor_count
