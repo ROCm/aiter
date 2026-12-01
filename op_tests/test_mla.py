@@ -3,7 +3,6 @@
 
 import argparse
 import itertools
-import math
 import random
 
 import numpy as np
@@ -964,11 +963,8 @@ def _of_ctxs(kind, seed, bs=24):
             _OF_CP_WORLD * (_OF_KV_TILE * int(rng.integers(4, 64)) + 1 + i % 5)
             for i in range(bs)
         ]
-    # lognormal around 66k global tokens
-    return [
-        int(min(max(66000 * math.exp(0.67 * rng.standard_normal()), 2000), 200000))
-        for _ in range(bs)
-    ]
+    # log-uniform between 8k and 256k global tokens
+    return [int(8192 * 32 ** rng.random()) for _ in range(bs)]
 
 
 def _of_local_lens(ctxs, cp_rr):
@@ -1337,9 +1333,9 @@ def check_opus_flat_decode():
     assert not dec._host[(dec._step - 1) & 1].any()
 
     # A small batch is not cut into more pieces than its merge pays for: one request of one
-    # chunk used to take a piece on nearly every workgroup (216 here).
+    # chunk used to take a piece on nearly every workgroup.
     for cp_rr, nhead, q_len, most in ((True, 96, 1, 48), (False, 12, 6, 200)):
-        lens = _of_local_lens([66000 if cp_rr else 66000 * _OF_CP_WORLD], cp_rr)
+        lens = _of_local_lens([131072 if cp_rr else 131072 * _OF_CP_WORLD], cp_rr)
         dec = _of_decoder()
         dec.plan(_of_indptr(lens), q_len, nhead, _OF_CP_WORLD if cp_rr else 1)
         assert 8 <= dec.last["items"] <= most, dec.last

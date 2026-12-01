@@ -26,23 +26,19 @@ only the planner distinguishes the two.
 Requirements: fp8 Q / KV with per-tensor descales, page_size 1, one KV head, a KV cache below
 4 GiB, causal decode, and at most ``128 * max_chunks`` rows (``q_len * num_heads``) for the widest
 request. A plan that needs more than ``item_cap`` work items (1024 by default; 128 heads x 8
-tokens x batch 128 under CP needs 1216) makes ``plan`` raise a ``ValueError`` naming both numbers.
+tokens x batch 128 under CP takes all 1024 at uniform contexts and about 1200 at mixed ones) makes
+``plan`` raise a ``ValueError`` naming both numbers.
 
 When to use it. Speedup over the faster of the two ``mla_decode_fwd`` paths (default asm or
-``AITER_MLA_USE_OPUS=1``), on MI355X at 66k tokens of context per request and batch 1-64:
+``AITER_MLA_USE_OPUS=1``), on MI355X at 8k and 131k tokens of context per request and batch 1-64.
+Rows per request are ``q_len * num_heads``.
 
-- round-robin CP, requests of 96 rows or more (``q_len * num_heads``): 0.9-1.2x at batch 1-8
-  and 1.0-1.4x from batch 16 when the request is a single chunk; with 2+ chunks 0.9-1.6x at
-  batch 1-4 (2.0-2.8x at 768 rows) and 1.0-2.2x from batch 8;
-- no CP, 12 or 16 heads, 2+ tokens per request: 0.7-1.0x at batch 1-2 and 0.9-1.2x from batch
-  4 (on par at 16 heads with 3-4 tokens);
-- no CP, one token per request: 0.6-0.9x at batch 1-4 and 0.9-1.1x from batch 8;
-- round-robin CP, requests under 96 rows (a few tokens at 12-64 heads): 0.55-1.15x up to
-  batch 16, 0.75-1.15x at batch 32 and 0.9-1.2x at batch 64.
-
-So keep ``mla_decode_fwd`` without CP at batch 1-2, at 16 heads with 3-4 tokens and with one
-token per request, and under round-robin CP for requests under 96 rows below batch 32 (64-72
-rows) to batch 64 (12-16 rows).
+- Use it for 2 or more query tokens per request: with round-robin CP (2-, 4- and 8-way) from 96
+  rows per request (0.97-3.54x from batch 8, 0.91-2.90x at batch 1-4), without CP at 48 or 96
+  heads at any batch (1.03-2.23x) and at 12 or 16 heads from batch 4 (0.99-1.32x).
+- Keep ``mla_decode_fwd`` with CP under 96 rows per request (0.59-1.22x), without CP at 12 or 16
+  heads at batch 1-2 (0.90-1.32x at 8k, 0.73-1.08x at 131k), and with one token per request,
+  except from batch 8 at 96 or more heads with CP and at 48 or more heads without (1.02-2.77x).
 
 Toolchain: the kernel keeps O in all 256 AccVGPRs and issues its PV MFMAs as inline asm, so the
 module is built with ``--amdgpu-mfma-vgpr-form`` to keep the compiler's own MFMA results out of
