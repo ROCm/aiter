@@ -520,14 +520,17 @@ def compile_intra(
             gpu.barrier()
 
             # Chunk-local cumsum down each column, in log2, then gc for K5.
+            # Unrolled: every load issues up front, the adds keep the serial order.
             if tid < K:
-                for t, st in range(0, BT, 1, init=[_zero()]):
-                    tq = fx.Int32(t)
-                    run = st[0] + lds_ld(s_g, _swz(tq, tid, K))
+                gv = [lds_ld(s_g, _swz(t, tid, K)) for t in range_constexpr(BT)]
+                run = _zero()
+                for t in range_constexpr(BT):
+                    run = run + gv[t]
                     lds_st(
-                        s_g, _swz(tq, tid, K), _sel(tq < nvalid, run * _RCP_LN2, _zero())
+                        s_g,
+                        _swz(t, tid, K),
+                        _sel(fx.Int32(t) < nvalid, run * _RCP_LN2, _zero()),
                     )
-                    res = yield [run]
             gpu.barrier()
             g_r = []
             for m in range_constexpr(NE // 4):
@@ -556,21 +559,25 @@ def compile_intra(
             aqk_v = _flat(Aqk, hb * BT)
             s_x4 = s_g4
 
-            # Off-diagonal 16x16 tiles (I = wave > J) on MFMA. The decay splits at
+            # Off-diagonal 16x16 tiles (I > J) on MFMA. The decay splits at
             # gn = g[end of block J]: exp2(g_i - gn) and exp2(gn - g_j) are both
             # <= 1 there, so the bf16 operands neither overflow nor need masking.
+            # The six tiles take two rounds: (1,0) (2,0) (2,1) (3,0) on waves
+            # 0..3, then (3,1) (3,2) on waves 0 and 1.
             ia = wave * 16 + lr  # A-operand row
-            for J in range_constexpr(BT // 16 - 1):
-                jb = J * 16 + lr  # B-operand row (column j of the tile)
-                gn_row = _min(fx.Int32(J * 16 + 15), nvalid - 1)
+
+            def _offdiag_tile(tI, tJ):
+                ra = tI * 16 + lr  # A-operand row
+                jb = tJ * 16 + lr  # B-operand row (column j of the tile)
+                gn_row = _min(tJ * 16 + 15, nvalid - 1)
                 acc_q = _zero4()
                 acc_k = _zero4()
                 for kt in range_constexpr(K // 16):
                     kc = kt * 16 + lk
                     gn = lds_ld4(s_g4, _swz(gn_row, kc, K))
-                    gi = lds_ld4(s_g4, _swz(ia, kc, K))
-                    qi = lds_ld4(s_q4, _swz(ia, kc, K), BF)
-                    ki = lds_ld4(s_k4, _swz(ia, kc, K), BF)
+                    gi = lds_ld4(s_g4, _swz(ra, kc, K))
+                    qi = lds_ld4(s_q4, _swz(ra, kc, K), BF)
+                    ki = lds_ld4(s_k4, _swz(ra, kc, K), BF)
                     gj = lds_ld4(s_g4, _swz(jb, kc, K))
                     kj = lds_ld4(s_k4, _swz(jb, kc, K), BF)
                     # min(., 0) only bites on padded rows (g = 0), where it keeps inf * 0 out.
@@ -586,13 +593,24 @@ def compile_intra(
                     acc_k = _mfma(
                         _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]), bj, acc_k
                     )
-                if wave > J:
-                    for vi in range_constexpr(4):
-                        i = wave * 16 + lk + vi
-                        j = J * 16 + lr
-                        lds_st(s_l, _swz(i, j, BT), acc_k[vi] * lds_ld(s_b, bix(i)))
-                        if i < nvalid:
-                            stg(aqk_v, i * (H * BT) + j, acc_q[vi] * scale, AQN)
+                for vi in range_constexpr(4):
+                    i = tI * 16 + lk + vi
+                    j = tJ * 16 + lr
+                    lds_st(s_l, _swz(i, j, BT), acc_k[vi] * lds_ld(s_b, bix(i)))
+                    if i < nvalid:
+                        stg(aqk_v, i * (H * BT) + j, acc_q[vi] * scale, AQN)
+
+            for rnd in range_constexpr(2):
+                if const_expr(rnd == 0):
+                    tI = fx.Int32(1) + (wave + 1) // 2
+                    tJ = (wave == 2).select(fx.Int32(1), fx.Int32(0))
+                    t_on = wave < 4
+                else:
+                    tI = fx.Int32(3)
+                    tJ = wave + 1
+                    t_on = wave < 2
+                if t_on:
+                    _offdiag_tile(tI, tJ)
 
             if const_expr(diag_mfma):
                 # Diagonal tiles on MFMA, decay split at the block's middle row:
@@ -702,7 +720,7 @@ def compile_intra(
                 lds_st(s_k, _swz(cols[e], r, BT), vb_r[e], BF)
 
             # X = (I + L)^-1 blockwise. Each wave inverts its 16x16 diagonal block
-            # by forward substitution (the four in lockstep), then block row I is
+            # by forward substitution, then block row I is
             # X_IJ = -X_II sum_{K < I} L_IK X_KJ on fp32 MFMA (X's upper blocks
             # are zero, so the sum can start at K = 0).
             for e in range_constexpr(BT * BT // NUM_THREADS):
@@ -711,26 +729,28 @@ def compile_intra(
             dbase = wave * 16
             dc = lane // 4
             dseg = lane % 4
-            for i, st in range(0, 16, 1, init=[_zero()]):
-                iq = fx.Int32(i)
+            # Column dc of X_II stays in registers: lane (dc, dseg) holds rows
+            # dseg + 4m, so a row needs no LDS round trip or barrier; the L
+            # loads issue up front.
+            l_d = [
+                [
+                    lds_ld(s_l, _swz(dbase + i, dbase + dseg + 4 * m, BT))
+                    for m in range_constexpr(4)
+                ]
+                for i in range_constexpr(16)
+            ]
+            x_d = [_zero()] * 4
+            for i in range_constexpr(16):
                 part = _zero()
                 for m in range_constexpr(4):
-                    j = dseg + 4 * m
-                    part = part + _sel(
-                        j < iq,
-                        lds_ld(s_l, _swz(dbase + iq, dbase + j, BT))
-                        * lds_ld(s_x, _swz(dbase + j, dbase + dc, BT)),
-                        _zero(),
-                    )
+                    part = part + _sel(dseg + 4 * m < i, l_d[i][m] * x_d[m], _zero())
                 part = _row_sum(part)
-                if dseg == 0:
-                    lds_st(
-                        s_x,
-                        _swz(dbase + iq, dbase + dc, BT),
-                        _sel(iq == dc, fx.Float32(1.0), -part),
-                    )
-                gpu.barrier()
-                res = yield [st[0]]
+                x_d[i // 4] = _sel(
+                    dseg == i % 4, _sel(dc == i, fx.Float32(1.0), -part), x_d[i // 4]
+                )
+            for m in range_constexpr(4):
+                lds_st(s_x, _swz(dbase + dseg + 4 * m, dbase + dc, BT), x_d[m])
+            gpu.barrier()
 
             s_l4 = _lds4(lds.l, BT * BT)
             s_t = s_g
