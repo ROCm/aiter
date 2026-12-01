@@ -126,6 +126,22 @@ _GFX1250_A4W4_GEMM = (
 )
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
+# The gfx1250 grouped GEMM (mxfp4_preshuffle_gfx1250_tdm.py).
+_GROUPED_GEMM_GFX1250 = (
+    "kernels/act.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+    "kernels/mega_moe_gfx1250/types.py",
+    "kernels/quant_utils.py",
+    "../../utility/mx_types.py",
+)
+_GROUPED_GEMM_GFX1250_ENV = (
+    *_GFX1250_GEMM_ENV,
+    "AITER_FLYDSL_EP_DEFER_C_WAIT",
+    "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
+    "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
+    "AITER_FLYDSL_PLANAR_LDS",
+)
 # The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
 _GFX1250_MOE_ROUTE_QUANT = (
     "kernels/act.py",
@@ -419,21 +435,14 @@ AOT_CACHES = {
     },
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/gemm_common_gfx1250.py",
-            "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
-            "kernels/mega_moe_gfx1250/types.py",
-            "kernels/quant_utils.py",
-            "../../utility/mx_types.py",
-        ),
-        "env": (
-            *_GFX1250_GEMM_ENV,
-            "AITER_FLYDSL_EP_DEFER_C_WAIT",
-            "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
-            "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
-            "AITER_FLYDSL_PLANAR_LDS",
-        ),
+        "sources": _GROUPED_GEMM_GFX1250,
+        "env": _GROUPED_GEMM_GFX1250_ENV,
+    },
+    # Its EP-scatter launches (gfx1250 MegaMoE GEMM2), which link MORI's cco
+    # bitcode.
+    "grouped_gemm_a8w4_tdm_ep_gfx1250": {
+        "sources": (*_GROUPED_GEMM_GFX1250, "mori:cco_bitcode"),
+        "env": _GROUPED_GEMM_GFX1250_ENV,
     },
     "moe_gather_reduce": {},
     "moe_fused_quant_preshuffle_route_ksplit": {

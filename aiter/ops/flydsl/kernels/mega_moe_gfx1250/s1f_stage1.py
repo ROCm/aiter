@@ -774,7 +774,6 @@ def make_s1f_stage1(
             tdm_as_in_prologue=0,
             tdm_b_th=0,
             enable_ep_scatter=0,
-            ep_arena_handle=0,
             ep_combine_input_offset=0,
             ep_slot_stride_bytes=0,
             ep_destination_stride=0,
@@ -2077,6 +2076,7 @@ def make_s1f_stage1(
                     f32_swiglu_limit,
                     fx.Float32(1.0),
                     fx.Float32(1.0),
+                    0,
                     m,
                     n,
                 )

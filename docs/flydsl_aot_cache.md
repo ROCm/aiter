@@ -294,7 +294,7 @@ is found then, and that build is not stored. A declared source that cannot
 be read keeps that cache on the JIT path.
 
 Kernels that link MORI's CCO device bitcode (the TP big-M kernels and
-signal read, the gfx1250 MegaMoE kernels) declare the source
+signal read, the gfx1250 MegaMoE kernels and its EP-scatter GEMM2) declare the source
 `"mori:cco_bitcode"`: the bitcode MORI prebuilt for the target arch
 (`FLYDSL_GPU_ARCH`, else the visible GPU), hashed by its contents. MORI is
 not allowed to compile it then (`find_cco_link_libs(arch, build=False)`): without a prebuilt
@@ -859,10 +859,12 @@ wrappers' cached getters of the builders return `builder.lazy(...)`, so a
 hit never builds the kernel; `grouped_gemm_mxfp4` gives the grouped GEMM's
 constexprs one type (`int`).
 
-An EP-scatter launch of the grouped GEMM bakes its arena handle, a value of
-the process, as a constexpr, so no prebuild can write its entry: it launches
-through `launch_gemm_a8w4_tdm_ep()`, an unbound copy of the launcher that stays
-on the JIT path. The activation builders of `moe_kernels.py`
+An EP-scatter launch of the grouped GEMM (the gfx1250 MegaMoE GEMM2) takes
+its arena handle, a value of the process, as a launch argument, and links
+MORI's cco bitcode: it launches through `launch_gemm_a8w4_tdm_ep`, a copy of
+the launcher bound to `grouped_gemm_a8w4_tdm_ep_gfx1250`, so the grouped
+GEMM's own cache does not need MORI. The `mega_moe_gfx1250` replay builds it.
+The activation builders of `moe_kernels.py`
 (`silu_and_mul_fq`, `swiglu_and_mul`) also stay on the JIT path: only split-K
 stage 1 reaches them, and no tuned row selects it.
 

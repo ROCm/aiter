@@ -3,7 +3,6 @@
 
 """Grouped contiguous-M A8W4 preshuffle MoE GEMM for gfx1250 (TDM pipeline)."""
 
-import functools
 import os
 from collections import namedtuple
 
@@ -224,7 +223,6 @@ def build_gemm_a8w4_tdm_task(
     tdm_as_in_prologue,
     tdm_b_th,
     enable_ep_scatter,
-    ep_arena_handle,
     ep_combine_input_offset,
     ep_slot_stride_bytes,
     ep_destination_stride,
@@ -706,6 +704,9 @@ def build_gemm_a8w4_tdm_task(
         else flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     )
     task_index_type = fx.Int32 if persistent_workers else Constexpr[int]
+    # The cco window handle is a kernel argument only of an EP scatter, so the
+    # other kernels keep their kernarg layout (pass 0).
+    ep_arena_type = fx.Int64 if enable_ep_scatter else Constexpr[int]
 
     @task_decorator
     def gemm_task(
@@ -723,6 +724,7 @@ def build_gemm_a8w4_tdm_task(
         f32_swiglu_limit: fx.Float32,
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
+        i64_ep_arena: ep_arena_type,
         task_id: task_index_type,
         schedule_rows: task_index_type,
     ):
@@ -979,7 +981,7 @@ def build_gemm_a8w4_tdm_task(
             # from extending the final compute-to-scatter critical path.
             import mori.cco.device.flydsl as _cco
 
-            ep_win = _cco.Window(fx.Int64(ep_arena_handle))
+            ep_win = _cco.Window(i64_ep_arena)
             _rm_i32 = fx.recast_iter(fx.Int32, arg_ep_row_map)
             _rm_addr = fx.Int64(fx.ptrtoint(_rm_i32))
             # get_iter is otherwise pure, so LLVM sinks its kernarg pointer load
@@ -2984,7 +2986,7 @@ def launch_gemm_a8w4_tdm(
     tdm_as_in_prologue: Constexpr[int] = 0,
     tdm_b_th: Constexpr[int] = 0,
     enable_ep_scatter: Constexpr[int] = 0,
-    ep_arena_handle: Constexpr[int] = 0,
+    i64_ep_arena: fx.Int64 = 0,
     ep_combine_input_offset: Constexpr[int] = 0,
     ep_slot_stride_bytes: Constexpr[int] = 0,
     ep_destination_stride: Constexpr[int] = 0,
@@ -3051,7 +3053,6 @@ def launch_gemm_a8w4_tdm(
         tdm_as_in_prologue=tdm_as_in_prologue,
         tdm_b_th=tdm_b_th,
         enable_ep_scatter=enable_ep_scatter,
-        ep_arena_handle=ep_arena_handle,
         ep_combine_input_offset=ep_combine_input_offset,
         ep_slot_stride_bytes=ep_slot_stride_bytes,
         ep_destination_stride=ep_destination_stride,
@@ -3067,6 +3068,7 @@ def launch_gemm_a8w4_tdm(
         m_align=m_align,
         k_waves=k_waves,
     )
+    ep_arena_type = fx.Int64 if enable_ep_scatter else Constexpr[int]
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
@@ -3084,6 +3086,7 @@ def launch_gemm_a8w4_tdm(
         f32_swiglu_limit: fx.Float32,
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
+        i64_ep_arena: ep_arena_type,
     ):
         if const_expr(INST_PREFETCH):
             prefetch_kernel_code(block // 32)
@@ -3106,6 +3109,7 @@ def launch_gemm_a8w4_tdm(
                 f32_swiglu_limit,
                 f32_situ_beta,
                 f32_situ_linear_beta,
+                i64_ep_arena,
                 task_id,
                 rows,
             )
@@ -3150,6 +3154,7 @@ def launch_gemm_a8w4_tdm(
         f32_swiglu_limit,
         f32_situ_beta,
         f32_situ_linear_beta,
+        i64_ep_arena if enable_ep_scatter else 0,
     )
     grid = (
         (
@@ -3193,12 +3198,11 @@ launch_gemm_a8w4_tdm.compile_hints["llvm_options"] = {
 bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), ())
 
 
-# The ep-scatter variant bakes this process's cco window handle
-# (ep_arena_handle) as a constexpr, so no other process can load it: it stays
-# on the JIT path through its own, unbound launcher, which also keeps the
-# cache above free of the mori bitcode. Built on first use.
-@functools.cache
-def launch_gemm_a8w4_tdm_ep():
-    exe = flyc.jit(launch_gemm_a8w4_tdm.func)
-    exe.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
-    return exe
+# The ep-scatter variant links MORI's cco bitcode (its window lookups), so it
+# has a launcher and a cache of its own, which keeps the cache above free of
+# the bitcode. The window handle is a launch argument, not part of the key.
+launch_gemm_a8w4_tdm_ep = flyc.jit(launch_gemm_a8w4_tdm.func)
+launch_gemm_a8w4_tdm_ep.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+bind_aot(
+    launch_gemm_a8w4_tdm_ep, FlyDSLAotCache("grouped_gemm_a8w4_tdm_ep_gfx1250"), ()
+)

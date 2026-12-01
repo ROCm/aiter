@@ -306,8 +306,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(_select_tdm_b_th(tdm_b_th)),
     )
     ep_spec = (
-        int(enable_ep_scatter),
-        int(stage2_scatter.arena_handle) if enable_ep_scatter else 0,
         int(stage2_scatter.combine_input_offset) if enable_ep_scatter else 0,
         int(stage2_scatter.slot_stride_bytes) if enable_ep_scatter else 0,
         int(ep_destination_stride),
@@ -326,7 +324,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(k_waves),
     )
     _run_compiled(
-        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep if enable_ep_scatter else launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
@@ -343,6 +341,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         *quant_spec,
         ptr_arg(quant_scale_tensor),
         *tdm_spec,
+        int(enable_ep_scatter),
+        # The window handle is this process's: a launch argument, not a key.
+        int(stage2_scatter.arena_handle) if enable_ep_scatter else 0,
         *ep_spec,
         ptr_arg(ep_row_map_tensor, fx.Int32),
         float(situ_beta),
@@ -353,7 +354,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             route_spec,
             quant_spec,
             tdm_spec,
-            ep_spec,
+            (int(enable_ep_scatter), *ep_spec),
             layout_spec,
         ),
     )

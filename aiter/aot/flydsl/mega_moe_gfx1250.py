@@ -18,12 +18,11 @@ runtime allocates and registers its symmetric arena, hands out a fake window,
 so no GPU, process group or NIC is needed.
 
 The kernels bake the EP rank, so every rank is a job of its own. They take
-the window handle at launch, except the grouped GEMM2 that scatters into the
-peers' combine staging: that one bakes this process's handle, stays on the
-JIT path, and is not built here.
+the window handle at launch.
 
-The dispatch, the combine barrier, the compact plan and the stage-1 kernel
-link MORI's cco device bitcode (the ``mori:cco_bitcode`` source of their
+The dispatch, the combine barrier, the compact plan, the stage-1 kernel and
+the grouped GEMM2 that scatters into the peers' combine staging link MORI's
+cco device bitcode (the ``mori:cco_bitcode`` source of their
 caches), so the replay needs mori: without it, it is skipped, and those
 kernels stay on the JIT path.
 
@@ -138,30 +137,18 @@ def _fake_window_view(_pointer, shape, dtype):
 
 @contextmanager
 def _fake_cco():
-    """Arena views as FakeTensors, and no grouped GEMM2 launch that scatters
-    into the window: it bakes the window handle, so it is not cached."""
-    from aiter.ops.flydsl import grouped_gemm_mxfp4
-    from aiter.ops.flydsl.kernels import mxfp4_preshuffle_gfx1250_tdm as tdm
+    """Arena views as FakeTensors."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import arena, types
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import (
         base,
         dispatch_compact,
     )
 
-    run_compiled = grouped_gemm_mxfp4._run_compiled
-
-    def run_cached(exe, *args, **kwargs):
-        if exe is not tdm.launch_gemm_a8w4_tdm_ep():
-            run_compiled(exe, *args, **kwargs)
-
     with ExitStack() as stack:
         for module in (types, arena, base, dispatch_compact):
             stack.enter_context(
                 mock.patch.object(module, "_from_gpu_ptr", _fake_window_view)
             )
-        stack.enter_context(
-            mock.patch.object(grouped_gemm_mxfp4, "_run_compiled", run_cached)
-        )
         yield
 
 

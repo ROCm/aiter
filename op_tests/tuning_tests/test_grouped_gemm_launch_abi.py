@@ -45,7 +45,7 @@ def dispatch(monkeypatch):
 
     def compile_and_run(exe, *args):
         # The ep-scatter variant has its own launcher of the same function.
-        assert exe in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep())
+        assert exe in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep)
         slots = _build_call_spec(signature, args)
         address_slots = {
             names[index]: ctype
@@ -69,14 +69,16 @@ def dispatch(monkeypatch):
         compiled.append(dispatch)
         dispatch(*args)
         assert address_slots == dict.fromkeys(_ADDRESS_ARGS, ctypes.c_void_p)
-        assert not any(
-            index >= 0 and names[index] == "ep_arena_handle"
-            for index, _ctype, _fill in slots
-        )
+        # The arena handle is a launch argument: a 64-bit slot.
+        assert [
+            ctype
+            for index, ctype, _fill in slots
+            if index >= 0 and names[index] == "i64_ep_arena"
+        ] == [ctypes.c_int64]
         return dispatch
 
     monkeypatch.setattr(tensor_shim, "_compile_and_run", compile_and_run)
-    for launcher in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep()):
+    for launcher in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep):
         monkeypatch.setattr(launcher, "_cf_by_specialization", {}, raising=False)
     return compiled, launches
 
@@ -87,7 +89,7 @@ def test_large_buffers_pack_on_first_and_cached_calls(
     dispatch, ep_quant_bits, use_default_buffers
 ):
     # Meta tensors exercise multi-billion-element dimensions without allocating
-    # GPU memory. Arena addresses remain constexprs and are not ABI slots.
+    # GPU memory.
     compiled, launches = dispatch
     arena_handle = 132319086288896
 
@@ -203,12 +205,13 @@ def test_large_device_pointer_is_preserved_by_the_cabi():
     assert state._tls.storages[0].value == address
 
 
-def test_changing_arena_selects_a_new_specialization(dispatch):
+def test_changing_arena_is_a_launch_argument_not_a_new_specialization(dispatch):
     compiled, launches = dispatch
+    handles = (132319086288896, 132319086288896, 132319086292992)
     out = torch.empty((64, 256), dtype=torch.bfloat16, device="meta")
     data = torch.empty((64, 256), dtype=torch.uint8, device="meta")
     ids = torch.empty(64, dtype=torch.int32, device="meta")
-    for handle in (132319086288896, 132319086288896, 132319086292992):
+    for handle in handles:
         scatter = Stage2ScatterContext(handle, 1611085056, 16384, 8192, 4, ids)
         grouped.flydsl_grouped_gemm_a8w4_masked(
             out,
@@ -224,5 +227,5 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
             stream=0,
             stage2_scatter=scatter,
         )
-    assert len(compiled) == 2
-    assert len(launches) == 3
+    assert len(compiled) == 1
+    assert [launch["i64_ep_arena"] for launch in launches] == list(handles)
