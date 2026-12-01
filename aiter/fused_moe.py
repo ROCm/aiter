@@ -5457,6 +5457,11 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
