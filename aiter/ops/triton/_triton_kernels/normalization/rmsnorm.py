@@ -818,6 +818,8 @@ _rmsnorm_bwd_triton_repr = make_kernel_repr(
         "BLOCK_SIZE",
         "USE_BLOCKED",
         "NUM_PRGMS",
+        "HAS_RSIGMA",
+        "NEED_DG",
     ],
 )
 
@@ -834,10 +836,15 @@ def _rmsnorm_bwd_triton(
     output_row_stride,
     n_rows,
     n_cols,
+    epsilon,
     BLOCK_SIZE: tl.constexpr,
     USE_BLOCKED: tl.constexpr,
     NUM_PRGMS: tl.constexpr,
+    HAS_RSIGMA: tl.constexpr,
+    NEED_DG: tl.constexpr,
 ):
+    # HAS_RSIGMA=False: the kernel computes 1 / rms of each row from x and epsilon.
+    # NEED_DG=False: the kernel does not write the partial weight gradients.
     row_start = tl.program_id(0)
     col_offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -846,7 +853,6 @@ def _rmsnorm_bwd_triton(
             row_input_ptr = input_ptr + row_idx * input_row_stride
             row_grad_output_ptr = grad_output_ptr + row_idx * output_row_stride
             row_dx_ptr = dx_ptr + row_idx * input_row_stride
-            row_dg_ptr = dg_ptr + row_idx * input_row_stride
 
             # Compute gradients sum of all colums for each row
             n_cols_blks = tl.cdiv(n_cols, BLOCK_SIZE) - 1
@@ -854,6 +860,7 @@ def _rmsnorm_bwd_triton(
             # comment out for now to make it compatible with triton 3.1
             # grad_sum: tl.float32 = 0.0
             grad_sum = 0.0
+            sum_sq = 0.0
             for blk_idx in tl.range(0, n_cols_blks, num_stages=2):
                 cols = blk_idx * BLOCK_SIZE + col_offsets
                 input_ptrs = row_input_ptr + cols
@@ -867,6 +874,8 @@ def _rmsnorm_bwd_triton(
                 g_ptrs = g_ptr + cols
                 g = tl.load(g_ptrs).to(tl.float32)
                 grad_sum += tl.sum(grad_output * x * g, axis=0)
+                if not HAS_RSIGMA:
+                    sum_sq += tl.sum(x * x, axis=0)
 
             # remainder for grad_sum:
             cols = n_cols_blks * BLOCK_SIZE + col_offsets
@@ -879,8 +888,11 @@ def _rmsnorm_bwd_triton(
             g = tl.load(g_ptrs, mask=mask, other=0.0).to(tl.float32)
             grad_sum += tl.sum(grad_output * x * g, axis=0)
 
-            # Load r_sigma
-            norm_factor = tl.load(rsigma_ptr + row_idx).to(tl.float32)
+            if HAS_RSIGMA:
+                norm_factor = tl.load(rsigma_ptr + row_idx).to(tl.float32)
+            else:
+                sum_sq += tl.sum(x * x, axis=0)
+                norm_factor = tl.rsqrt(sum_sq / n_cols + epsilon)
 
             for blk_idx in tl.range(0, n_cols_blks, num_stages=2):
                 cols = blk_idx * BLOCK_SIZE + col_offsets
@@ -902,9 +914,10 @@ def _rmsnorm_bwd_triton(
                 dx_ptrs = row_dx_ptr + cols
                 tl.store(dx_ptrs, grad_input.to(dx_ptr.type.element_ty))
 
-                dg = grad_output * x * norm_factor
-                dg_ptrs = row_dg_ptr + cols
-                tl.store(dg_ptrs, dg.to(tl.float32))
+                if NEED_DG:
+                    dg = grad_output * x * norm_factor
+                    dg_ptrs = dg_ptr + row_idx * input_row_stride + cols
+                    tl.store(dg_ptrs, dg.to(tl.float32))
 
             # Handle remainder
             cols = n_cols_blks * BLOCK_SIZE + col_offsets
@@ -923,9 +936,10 @@ def _rmsnorm_bwd_triton(
             dx_ptrs = row_dx_ptr + cols
             tl.store(dx_ptrs, grad_input.to(dx_ptr.type.element_ty), mask=mask)
 
-            dg = grad_output * x * norm_factor
-            dg_ptrs = row_dg_ptr + cols
-            tl.store(dg_ptrs, dg.to(tl.float32), mask=mask)
+            if NEED_DG:
+                dg = grad_output * x * norm_factor
+                dg_ptrs = dg_ptr + row_idx * input_row_stride + cols
+                tl.store(dg_ptrs, dg.to(tl.float32), mask=mask)
 
     else:
         mask = col_offsets < n_cols
@@ -946,7 +960,10 @@ def _rmsnorm_bwd_triton(
             grad_output = tl.load(grad_output_ptrs, mask=mask, other=0.0).to(tl.float32)
             g = tl.load(g_ptr + col_offsets, mask=mask, other=0.0).to(tl.float32)
 
-            norm_factor = tl.load(rsigma_ptr + row_idx).to(tl.float32)
+            if HAS_RSIGMA:
+                norm_factor = tl.load(rsigma_ptr + row_idx).to(tl.float32)
+            else:
+                norm_factor = tl.rsqrt(tl.sum(x * x, axis=0) / n_cols + epsilon)
             grad_sum = tl.sum(grad_output * x * g, axis=0)
 
             grad_input = grad_output * norm_factor * g - (
@@ -954,14 +971,16 @@ def _rmsnorm_bwd_triton(
             ) * x * (grad_sum / n_cols)
             tl.store(dx_ptrs, grad_input.to(dx_ptr.type.element_ty), mask=mask)
 
-            dg = grad_output * x * norm_factor
-            dg_col_redux += dg.to(tl.float32)
+            if NEED_DG:
+                dg = grad_output * x * norm_factor
+                dg_col_redux += dg.to(tl.float32)
 
-        tl.store(
-            dg_ptr + tl.program_id(0) * input_row_stride + col_offsets,
-            dg_col_redux,
-            mask=mask,
-        )
+        if NEED_DG:
+            tl.store(
+                dg_ptr + tl.program_id(0) * input_row_stride + col_offsets,
+                dg_col_redux,
+                mask=mask,
+            )
 
 
 _rmsnorm_bwd_dg_reduce_triton_repr = make_kernel_repr(

@@ -193,18 +193,26 @@ def _rmsnorm_forward_with_add(
     )
 
 
-def _rmsnorm_backward(dz, x, gamma, rsigma):
+def _rmsnorm_backward(dz, x, gamma, rsigma, epsilon=None, need_dgamma=True):
+    # rsigma=None: the kernel computes 1 / rms from x and epsilon.
+    # need_dgamma=False: no weight gradient; dgamma is None.
+    if rsigma is None and epsilon is None:
+        raise ValueError("rmsnorm backward needs rsigma or epsilon")
     dz_ = dz.contiguous()
     x_ = x.contiguous()
     gamma_ = gamma.contiguous()
-    rsigma_ = rsigma.contiguous()
+    rsigma_ = rsigma.contiguous() if rsigma is not None else None
 
     dx = torch.empty_like(x_)
-    dgamma = torch.empty_like(gamma_)
+    dgamma = torch.empty_like(gamma_) if need_dgamma else None
 
     M, N = x_.shape
 
-    if _should_use_large_m_small_n(M, N, backward=True):
+    if (
+        rsigma is not None
+        and need_dgamma
+        and _should_use_large_m_small_n(M, N, backward=True)
+    ):
         # Row-parallel tiling for large-M / small-N (q/k per-head norm). Avoids
         # the generic kernel's get_num_sms()-capped grid that serializes rows.
         BLOCK_N = triton.next_power_of_2(N)
@@ -245,7 +253,7 @@ def _rmsnorm_backward(dz, x, gamma, rsigma):
     blk_size = block_size(x_)
     USE_BLOCKED = use_blocked(x_)
     NUM_PRGMS = num_programs(x_)
-    need_reduction = N > 1
+    need_reduction = need_dgamma and N > 1
 
     dg_tmp = (
         torch.empty(
@@ -271,9 +279,12 @@ def _rmsnorm_backward(dz, x, gamma, rsigma):
         dz_.stride(0),
         M,
         N,
+        0.0 if epsilon is None else epsilon,
         blk_size,
         USE_BLOCKED,
         NUM_PRGMS,
+        HAS_RSIGMA=rsigma is not None,
+        NEED_DG=need_dgamma,
         num_warps=8,
     )
 
@@ -358,7 +369,9 @@ class _RMSNorm(torch.autograd.Function):
     def backward(ctx, grad_output):
         x, weight, rsigma = ctx.saved_tensors
 
-        dx, dg = _rmsnorm_backward(grad_output, x, weight, rsigma)
+        dx, dg = _rmsnorm_backward(
+            grad_output, x, weight, rsigma, need_dgamma=ctx.needs_input_grad[1]
+        )
 
         return dx, dg, None, None
 
@@ -407,6 +420,36 @@ def rms_norm(input: torch.Tensor, weight: torch.Tensor, epsilon: float):
         "RMSNORM: input=%s weight=%s ", tuple(input.shape), tuple(weight.shape)
     )
     return _RMSNorm.apply(input, weight, epsilon, torch.is_grad_enabled())
+
+
+def rms_norm_backward(
+    grad_output: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    rsigma: torch.Tensor | None = None,
+    need_weight_grad: bool = True,
+):
+    """
+    Computes the gradients of y = input * rsqrt(mean(input^2) + epsilon) * weight.
+
+    Key parameters:
+    - grad_output: Gradient of y with shape (M, N).
+    - input: Forward input with shape (M, N).
+    - weight: Weight with shape (N,).
+    - epsilon: Value added to the mean square, as in the forward.
+    - rsigma: 1 / rms of each row from the forward, shape (M,). If None, the kernel
+      computes it from input and epsilon, so a forward that does not save rsigma
+      can use this backward.
+    - need_weight_grad: If False, the weight gradient is not computed.
+
+    Returns:
+    - (grad_input, grad_weight): grad_input has the shape and dtype of input.
+      grad_weight is None if need_weight_grad is False.
+    """
+    return _rmsnorm_backward(
+        grad_output, input, weight, rsigma, epsilon, need_dgamma=need_weight_grad
+    )
 
 
 def rmsnorm2d_fwd_with_add(
