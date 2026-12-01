@@ -17,6 +17,10 @@ _TN = f"{_PREFIX}k_grouped_{_TILE}_tn_f32"
 _PLAN = _PREFIX + "latent_moe_bwd_plan"
 _GENERIC = _PREFIX + "latent_moe_bwd_scalar_"
 
+# TN uses 64 token rows per reduction tile and a uint32 byte range for
+# each BF16 input buffer. Include the entire last tile's load addresses.
+_KIMI_WINDOW_ROWS = ((2**32 - 1) // (3584 * 2 * 64)) * 64
+
 
 def _args(name, pointers, strides="", integers=""):
     fields = [
@@ -51,10 +55,17 @@ assert (ct.sizeof(_MArgs), ct.sizeof(_KArgs)) == (88, 80)
 def backward(x, weight, dy, offsets):
     e, n, k = weight.shape
     r = x.shape[0]
+    if not r or not n or not k:
+        return torch.zeros_like(x), torch.zeros_like(weight, dtype=torch.float32)
+    grouped = (n, k) in ((3072, 3584), (3584, 3072)) and all(
+        t.data_ptr() % 16 == 0 for t in (x, weight, dy)
+    )
+    # TN launches 168 tiles per expert including the padded partner.
+    # This HSA work-item bound also keeps flattened tile IDs within int32.
+    if grouped and ((e + 1) // 2) * 336 * 256 > 2**32 - 1:
+        raise ValueError("Kimi wgrad exceeds the gfx950 grid work-item limit")
     dx = torch.empty_like(x)
     dw = torch.empty_like(weight, dtype=torch.float32)
-    if not r or not n or not k:
-        return dx.zero_(), dw.zero_()
     device = x.device.index
     stream = current_raw_stream(device)
     root = (
@@ -66,12 +77,7 @@ def backward(x, weight, dy, offsets):
         func = get_function(str(root / (symbol + ".co")), symbol, device)
         launch_co(func, grid, (threads, 1, 1), args, stream)
 
-    if (
-        (n, k) not in ((3072, 3584), (3584, 3072))
-        or e > 1024
-        or r > 140000
-        or any(t.data_ptr() % 16 for t in (x, weight, dy))
-    ):
+    if not grouped:
         args = _ScalarArgs(
             x.data_ptr(),
             weight.data_ptr(),
@@ -87,11 +93,45 @@ def backward(x, weight, dy, offsets):
         launch(_GENERIC + "tn_f32", (n, e, 1), 256, args)
         return dx, dw
 
-    counts = torch.empty(e, dtype=torch.int32, device=x.device)
+    if r <= _KIMI_WINDOW_ROWS:
+        _grouped_window(x, weight, dy, offsets, dx, dw, launch)
+    else:
+        for start in range(0, r, _KIMI_WINDOW_ROWS):
+            end = min(start + _KIMI_WINDOW_ROWS, r)
+            local = offsets.clamp(min=start, max=end).sub_(start)
+            if start:
+                # Only the expert owning the first token can have an earlier
+                # partial. Keep the index on device, including under graph capture.
+                first = (offsets[1:] <= start).sum().reshape(1)
+                partial = dw.index_select(0, first)
+            _grouped_window(
+                x[start:end],
+                weight,
+                dy[start:end],
+                local,
+                dx[start:end],
+                dw,
+                launch,
+                preserve_empty=bool(start),
+            )
+            if start:
+                dw.index_add_(0, first, partial)
+                del partial
+    return dx, dw
+
+
+def _grouped_window(x, weight, dy, offsets, dx, dw, launch, preserve_empty=False):
+    e, n, k = weight.shape
+    r = x.shape[0]
+    counts = offsets.new_empty(e)
     expert_pairs = (e + 1) // 2
-    table = torch.empty((2 * expert_pairs, 4), dtype=torch.int32, device=x.device)
+    table = offsets.new_empty((2 * expert_pairs, 4))
     plan = _PlanArgs(offsets.data_ptr(), counts.data_ptr(), table.data_ptr(), e)
     launch(_PLAN, ((e + 255) // 256, 1, 1), 256, plan)
+    if preserve_empty:
+        # Negative IDs on empty records tell TN to skip the store. The
+        # first window already initialized every expert's output.
+        table[:e, 0].masked_fill_(counts == 0, -1)
 
     capacity = (r + 255 * e) // 256
     columns = k // 256
@@ -130,4 +170,3 @@ def backward(x, weight, dy, offsets):
     tiles = columns * (n // 256)
     launch(_TN + "_stream", (2 * tiles, expert_pairs, 1), 256, tn)
     launch(_NN + "_compact", (columns * capacity, 1, 1), 256, nn)
-    return dx, dw

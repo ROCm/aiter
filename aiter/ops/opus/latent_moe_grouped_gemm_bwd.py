@@ -36,6 +36,8 @@ def latent_moe_grouped_gemm_bwd(
         raise TypeError("x, weight and dy must be BF16")
     if expert_offsets.dtype != torch.int32:
         raise TypeError("expert_offsets must be int32")
+    if x.shape[0] > 2**31 - 1:
+        raise ValueError("R must fit in the final int32 expert offset")
     for tensor in (weight, dy, expert_offsets):
         if tensor.device != x.device:
             raise ValueError("all inputs must share a device")

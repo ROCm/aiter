@@ -404,6 +404,16 @@ compact NN for BF16 input gradients. TN schedules two consecutive output
 tiles per expert before switching to its partner. Other supported shapes or
 unaligned inputs use the scalar kernels.
 
+For both Kimi widths, TN rebases its input pointers in 64 bits and uses a
+32-bit BF16 byte range within each expert. A window of 599,168 tokens fits
+whole 64-row reduction tiles even at stride 3,584. Larger inputs use consecutive
+windows on the current stream. Only the expert at a window boundary can have
+an earlier partial dW. Its FP32 partial is saved and added back on device.
+dX windows write disjoint rows. Total R must fit the final int32 offset.
+The TN grid uses 336 workgroups of 256 threads per expert pair. Device memory
+for BF16 weights and FP32 dW (63 MiB per expert) limits E on MI355X well
+before the grid limit.
+
 To reproduce the images, point the generator at the `csrc` directory of
 [ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
 The generator checks the two upstream image hashes before reusing their
