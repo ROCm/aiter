@@ -224,20 +224,22 @@ def flydsl_moe_router_topk(
         score_func=score_func,
         experts=experts,
     )
-    _run_compiled(
-        launch,
-        ptr_arg(x),
-        ptr_arg(w),
-        ptr_arg(correction_bias if has_bias else ws),
-        ptr_arg(num_valid_rows if num_valid_rows is not None else ws),
-        ptr_arg(ws),
-        ptr_arg(topk_weights),
-        ptr_arg(topk_ids),
-        m,
-        x.stride(0),
-        int(num_valid_rows is not None),
-        current_stream_arg(),
-    )
+    with torch.cuda.device(dev):
+        _run_compiled(
+            launch,
+            ptr_arg(x),
+            ptr_arg(w),
+            ptr_arg(correction_bias if has_bias else ws),
+            ptr_arg(num_valid_rows if num_valid_rows is not None else ws),
+            ptr_arg(ws),
+            ptr_arg(topk_weights),
+            ptr_arg(topk_ids),
+            m,
+            x.stride(0),
+            int(num_valid_rows is not None),
+            current_stream_arg(dev),
+            specialization_key=(dev.index,),
+        )
     return topk_weights, topk_ids
 
 
