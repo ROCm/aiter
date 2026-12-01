@@ -253,6 +253,13 @@ def _rmsnorm_backward(dz, x, gamma, rsigma, epsilon=None, need_dgamma=True):
     blk_size = block_size(x_)
     USE_BLOCKED = use_blocked(x_)
     NUM_PRGMS = num_programs(x_)
+    num_warps = 8
+    if not need_dgamma:
+        # Without dgamma a program keeps no per-program partial sum, so the
+        # grid can oversubscribe the CUs, as in the forward.
+        _cfg = get_normalization_config("rmsnorm_bwd_dx", get_arch())
+        NUM_PRGMS = min(M, get_num_sms() * _cfg["PROGRAMS_PER_CU"])
+        num_warps = _cfg["num_warps"]
     need_reduction = need_dgamma and N > 1
 
     dg_tmp = (
@@ -285,7 +292,7 @@ def _rmsnorm_backward(dz, x, gamma, rsigma, epsilon=None, need_dgamma=True):
         NUM_PRGMS,
         HAS_RSIGMA=rsigma is not None,
         NEED_DG=need_dgamma,
-        num_warps=8,
+        num_warps=num_warps,
     )
 
     if need_reduction:

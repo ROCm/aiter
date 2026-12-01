@@ -1,0 +1,4 @@
+{
+    "PROGRAMS_PER_CU": 32,
+    "num_warps": 4
+}
