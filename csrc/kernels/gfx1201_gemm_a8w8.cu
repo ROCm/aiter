@@ -9,6 +9,8 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include <atomic>
+#include <cstring>
 #include <stdexcept>
 
 #include "aiter_hip_common.h"
@@ -206,6 +208,25 @@ __global__ void __launch_bounds__(THREADS)
     }
 }
 
+// The kernel has WMMA code for gfx12 only; other targets get a stub that leaves zeros.
+bool is_gfx12_device(int device_id)
+{
+    static std::atomic<int8_t> cache[64] = {};
+    if(device_id < 0 || device_id >= 64)
+        return false;
+    int8_t v = cache[device_id].load(std::memory_order_relaxed);
+    if(v == 0)
+    {
+        hipDeviceProp_t prop;
+        v = (hipGetDeviceProperties(&prop, device_id) == hipSuccess &&
+             std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)
+                ? 1
+                : -1;
+        cache[device_id].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 } // namespace
 
 void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
@@ -241,13 +262,18 @@ void gfx1201_gemm_a8w8_bpreshuffle_hip(const aiter_tensor_t& XQ,
         throw std::invalid_argument(
             "gfx1201_gemm_a8w8_bpreshuffle: M * K and N * K must be below 2^31");
     const int64_t xn = (int64_t)x_scale.numel(), wnumel = (int64_t)w_scale.numel();
-    if(wnumel != 1 && ((uintptr_t)w_scale.data_ptr() & 15) != 0)
+    auto misaligned = [](const void* p) { return ((uintptr_t)p & 15) != 0; };
+    if(misaligned(XQ.data_ptr()) || misaligned(WQ.data_ptr()) || misaligned(Y.data_ptr()) ||
+       (wnumel != 1 && misaligned(w_scale.data_ptr())))
         throw std::invalid_argument(
-            "gfx1201_gemm_a8w8_bpreshuffle: per-channel w_scale must be 16-byte aligned");
+            "gfx1201_gemm_a8w8_bpreshuffle: XQ, WQ, Y and a per-channel w_scale must be "
+            "16-byte aligned");
     if((xn != 1 && xn != M) || (wnumel != 1 && wnumel != N))
         throw std::invalid_argument(
             "gfx1201_gemm_a8w8_bpreshuffle: x_scale must have M or 1 elements, w_scale N or 1");
     const int blocks = (int)(((M + BM - 1) / BM) * (N / BN));
+    if(!is_gfx12_device(device_id))
+        throw std::invalid_argument("gfx1201_gemm_a8w8_bpreshuffle: needs a gfx12 GPU");
     HipDeviceGuard device_guard(device_id);
     hipLaunchKernelGGL(gfx1201_gemm_a8w8_bpreshuffle_kernel,
                        dim3(blocks),

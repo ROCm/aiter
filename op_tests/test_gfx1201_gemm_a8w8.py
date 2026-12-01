@@ -301,6 +301,42 @@ def test_hip_entry_rejects_empty_dimensions(m, n, k):
         gfx1201_gemm_a8w8_bpreshuffle_hip(xq, wq, one, one, y)
 
 
+def _misaligned_copy(t):
+    """Contiguous copy of t whose data pointer is one element past a 16-byte boundary."""
+    es = t.element_size()
+    nbytes = t.numel() * es
+    buf = torch.empty(nbytes + 16, dtype=torch.uint8, device=t.device)
+    out = buf[es : es + nbytes].view(t.dtype).view(t.shape)
+    out.copy_(t)
+    return out
+
+
+@requires_gfx1201
+@pytest.mark.parametrize("operand", ["XQ", "WQ", "Y"])
+def test_hip_entry_rejects_misaligned_operands(operand):
+    # The kernel reads XQ and WQ and writes Y with 16-byte vector accesses.
+    xq, wq, xs, ws = make_case(64, 256, 128)
+    wp = shuffle_weight_gfx1201(wq)
+    y = torch.empty(64, 256, dtype=torch.bfloat16, device=DEVICE)
+    if operand == "XQ":
+        xq = _misaligned_copy(xq)
+    elif operand == "WQ":
+        wp = _misaligned_copy(wp)
+    else:
+        y = _misaligned_copy(y)
+    with pytest.raises((ValueError, RuntimeError), match="16-byte aligned"):
+        gfx1201_gemm_a8w8_bpreshuffle_hip(xq, wp, xs, ws, y)
+
+
+@requires_gfx1201
+def test_wrapper_rejects_misaligned_activation():
+    xq, wq, xs, ws = make_case(64, 256, 128)
+    with pytest.raises((ValueError, RuntimeError), match="16-byte aligned"):
+        gemm_a8w8_bpreshuffle_gfx1201(
+            _misaligned_copy(xq), shuffle_weight_gfx1201(wq), xs, ws
+        )
+
+
 # Benchmark: python3 op_tests/test_gfx1201_gemm_a8w8.py --scenario bench
 
 # MiniMax-H3-Image DiT linear layers: N x K of the weight.
