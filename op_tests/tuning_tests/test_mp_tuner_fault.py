@@ -16,9 +16,12 @@ import contextlib
 import math
 import os
 import signal
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import ClassVar
+from unittest.mock import patch
 
 import torch
 
@@ -51,14 +54,43 @@ _built = False
 
 
 def _slow_build():
-    # Simulate codegen/compilation, not a slow kernel warmup. The separate
-    # JIT cache test checks that build_module actually enters this scope.
-    from aiter.jit.core import _jit_build_scope
+    from aiter.jit import core
 
     global _built
     if not _built:
-        with _jit_build_scope():
+        # Exercise the real decorated build_module inside a tuner worker. Only
+        # the compiler is delayed/stubbed; losing the build observer must make
+        # this candidate exceed TestSlowBuild's execution budget.
+        def compile_stub(name, sources, *, build_directory, **kwargs):
             time.sleep(15)
+            (Path(build_directory) / f"{name}{core.JIT_LIB_EXT}").write_bytes(
+                b"stub library"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="aiter-tuner-build-") as tmp:
+            root = Path(tmp)
+            name = "module_mp_tuner_timeout_test"
+            with (
+                patch.object(core, "bd_dir", str(root / "build")),
+                patch.object(core, "get_user_jit_dir", return_value=str(root)),
+                patch.object(core, "AITER_REBUILD", 0),
+                patch.object(core, "_jit_compile", side_effect=compile_stub),
+            ):
+                core.build_module(
+                    md_name=name,
+                    srcs=[],
+                    flags_extra_cc=[],
+                    flags_extra_hip=[],
+                    blob_gen_cmd=[],
+                    extra_include=[],
+                    extra_ldflags=[],
+                    verbose=False,
+                    is_python_module=True,
+                    is_standalone=False,
+                    torch_exclude=True,
+                    third_party=[],
+                )
+            assert (root / f"{name}{core.JIT_LIB_EXT}").read_bytes() == b"stub library"
         _built = True
 
 

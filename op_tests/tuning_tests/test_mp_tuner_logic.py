@@ -25,7 +25,9 @@ from unittest.mock import patch
 
 
 def _wait_for_release(release, value):
-    release.wait(timeout=5)
+    # Stay blocked beyond the parent's 60-second observation window, so a
+    # timestamp incorrectly recorded at task completion cannot pass the test.
+    release.wait(timeout=120)
     return value
 
 
@@ -441,6 +443,11 @@ class TestTaskExecutionTiming(unittest.TestCase):
         release = manager.Event()
         pool = ctx.Pool(1, initializer=init_start_times, initargs=(start_times,))
         try:
+            # Complete spawn/import startup before observing the tracked tasks.
+            warm_up = pool.apply_async(tuner._elapsed_since_task_start, ([0.0], 0))
+            self.assertIsNone(warm_up.get(timeout=60))
+            self.assertEqual(list(start_times), [0.0, 0.0])
+
             first = pool.apply_async(
                 run_with_tracking, (0, _wait_for_release, (release, "first"))
             )
@@ -448,13 +455,12 @@ class TestTaskExecutionTiming(unittest.TestCase):
                 run_with_tracking, (1, _wait_for_release, (release, "second"))
             )
 
-            # Spawn imports aiter/torch before it can take the first task.
-            # That startup is outside the execution clock being tested.
             deadline = time.monotonic() + 60
             while start_times[0] == 0 and time.monotonic() < deadline:
                 time.sleep(0.01)
 
             self.assertGreater(start_times[0], 0)
+            self.assertFalse(first.ready(), "The first task must still be blocked")
             self.assertEqual(
                 start_times[1],
                 0,

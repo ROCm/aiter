@@ -72,11 +72,16 @@ This does not add a deadline to the JIT builder itself or exclude compilation
 performed outside AITER's `build_module` (for example Triton compilation).
 Dead workers are detected and recovered even if they died during a build.
 
-`test_mp_tuner_logic.py` checks budget accounting and observer cleanup.
+`test_mp_tuner_logic.py` checks budget accounting, observer cleanup and that a
+blocked task receives its start timestamp before returning, after worker startup.
 `test_jit_cache_transaction.py` checks the actual native build boundary with a
 stub compiler. `test_mp_tuner_fault.py` runs real spawned workers and GPU tensor
-operations with an injected slow build, post-build hang and builder death; its
-build delay is a control-flow regression test, not a CKTile compilation benchmark.
+operations. Its slow-build and post-build-hang cases call the real `build_module`
+with an isolated output directory and a delayed stub compiler, connecting the
+build observer to the tuner's parent timeout loop. It also injects builder death.
+The build delay tests control flow, not actual CKTile compilation. These tests
+cover synchronous builds in the tuner worker; they do not establish observer
+propagation to a new OS thread or impose a deadline on a live, stuck compiler.
 
 ```bash
 # Level 0+1 only (no GPU, <10s)
