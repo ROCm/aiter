@@ -112,6 +112,20 @@ def make_inputs(B, T, G, H, N, P, L, dtype):
     return x, a, b, c, d, dt, init_state
 
 
+def _forward_cost(B, T, G, H, N, P, L):
+    """FLOPs and bytes of the chunked forward with bf16 x / B / C / out."""
+    nc = -(-T // L)
+    # Per (chunk, head): state update 2LPN, carried-state term 2LPN, causal C.B^T and P@x ~ L^2 (N + P).
+    flops = B * H * nc * (4 * L * P * N + L * L * (N + P))
+    nbytes = (
+        2 * B * T * H * P * 2  # x in, out
+        + 2 * B * T * G * N * 2  # b, c
+        + 2 * B * H * nc * P * N * 2  # bf16 chunk-entry states written then read
+        + 2 * B * H * P * N * 4  # init / final state
+    )
+    return flops, nbytes
+
+
 @benchmark()
 def test_mamba2_chunk_forward(
     batch, num_tokens, num_groups, num_heads, state_size, head_size, chunk_size, dtype
@@ -157,15 +171,7 @@ def test_mamba2_chunk_forward(
 
         candidates["fla_triton"] = fla_fn
 
-    nc = T // L
-    # Per (chunk, head): state update 2LPN, carried-state term 2LPN, causal C.B^T and P@x ~ L^2 (N + P).
-    flops = B * H * nc * (4 * L * P * N + L * L * (N + P))
-    nbytes = (
-        2 * B * T * H * P * x.element_size()  # x in, out
-        + 2 * B * T * G * N * b.element_size()  # b, c
-        + 2 * B * H * nc * P * N * 2  # bf16 chunk-entry states written then read
-        + 2 * B * H * P * N * 4  # init / final state
-    )
+    flops, nbytes = _forward_cost(B, T, G, H, N, P, L)
 
     # bf16 rounding scales with each element's summed |terms|, not its value, so
     # errors are measured relative to that (the reference run on |inputs|).
@@ -418,6 +424,82 @@ def test_mamba2_chunk_scan_varlen(
     return {"gfx": get_gfx_runtime(), "fwd us": us, "err": max(errs.values())}
 
 
+# Mamba-2 checkpoints (d_inner = 2 * d_model, head dim 64): heads, head dim,
+# state, groups, chunk. The 128-head / 8-group entry is Codestral-Mamba-style.
+MODELS = {
+    "mamba2-130m": (24, 64, 128, 1, 256),
+    "mamba2-370m": (32, 64, 128, 1, 256),
+    "mamba2-780m": (48, 64, 128, 1, 256),
+    "mamba2-1.3b": (64, 64, 128, 1, 256),
+    "mamba2-2.7b": (80, 64, 128, 1, 256),
+    "mamba2-7b-g8": (128, 64, 128, 8, 256),
+}
+
+
+@benchmark()
+def test_mamba2_model_forward(model, batch, num_tokens, dtype):
+    """Prefill as a Mamba-2 layer calls it: raw dt with dt_bias and softplus,
+    per-head D, no initial state, final state returned."""
+    H, P, N, G, L = MODELS[model]
+    B, T = batch, num_tokens
+    x = F.silu(torch.randn(B, T, H, P, dtype=dtype))
+    b = F.silu(torch.randn(B, T, G, N, dtype=dtype))
+    c = F.silu(torch.randn(B, T, G, N, dtype=dtype))
+    dt = torch.randn(B, T, H, dtype=dtype)
+    dt_bias = torch.rand(H, dtype=dtypes.fp32) - 4  # softplus(dt + bias) ~ 0.02-0.1
+    a = -torch.empty(H, dtype=dtypes.fp32).uniform_(1, 16)
+    d = torch.randn(H, dtype=dtypes.fp32)
+    zeros = torch.zeros(B, H, P, N, dtype=dtypes.fp32)
+
+    dt_eff = F.softplus(dt.float() + dt_bias)
+    ref_out, ref_state = run_torch(x, a, b, c, d, dt_eff, zeros, L)
+    out_scale, state_scale = run_torch(
+        x.abs(), a, b.abs(), c.abs(), d.abs(), dt_eff, zeros, L
+    )
+    out_scale, state_scale = out_scale.clamp_min(1e-6), state_scale.clamp_min(1e-6)
+
+    (out, state), us = run_perftest(
+        lambda: mamba_chunk_scan_combined(
+            x,
+            dt,
+            a,
+            b,
+            c,
+            L,
+            D=d,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            return_final_states=True,
+        )
+    )
+    err = checkAllclose(
+        ref_out / out_scale,
+        out.float() / out_scale,
+        rtol=0,
+        atol=_TERM_TOL,
+        tol_err_ratio=_TOL_ERR_RATIO,
+        msg=f"{model}: out",
+    )
+    state_err = checkAllclose(
+        ref_state / state_scale,
+        state / state_scale,
+        rtol=0,
+        atol=_TERM_TOL,
+        tol_err_ratio=_TOL_ERR_RATIO,
+        msg=f"{model}: final_state",
+    )
+    assert err <= _TOL_ERR_RATIO, f"out mismatch ratio {err:.3e}"
+    assert state_err <= _TOL_ERR_RATIO, f"state mismatch ratio {state_err:.3e}"
+    flops, nbytes = _forward_cost(B, T, G, H, N, P, L)
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -464,9 +546,25 @@ def main():
     parser.add_argument(
         "--direction",
         nargs="*",
-        default=["fwd", "bwd", "varlen"],
-        choices=["fwd", "bwd", "varlen"],
-        help="forward, backward, and / or packed ragged sequences (fwd + bwd)",
+        default=["fwd", "bwd", "varlen", "model"],
+        choices=["fwd", "bwd", "varlen", "model"],
+        help="forward, backward, packed ragged sequences (fwd + bwd), and / or "
+        "model-faithful prefill on Mamba-2 checkpoint shapes",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        nargs="*",
+        default=list(MODELS),
+        choices=list(MODELS),
+        help="checkpoint shapes for the model direction",
+    )
+    parser.add_argument(
+        "--model_tokens",
+        type=int,
+        nargs="*",
+        default=[2048, 8192],
+        help="prefill lengths (batch 1) for the model direction",
     )
     parser.add_argument(
         "--seq_lens",
@@ -478,7 +576,12 @@ def main():
 
     tests = {"fwd": test_mamba2_chunk_forward, "bwd": test_mamba2_chunk_backward}
     for direction, dtype in itertools.product(args.direction, args.dtype):
-        if direction == "varlen":
+        if direction == "model":
+            df = [
+                test_mamba2_model_forward(model, 1, t, dtype)
+                for model, t in itertools.product(args.model, args.model_tokens)
+            ]
+        elif direction == "varlen":
             df = [
                 test_mamba2_chunk_scan_varlen(args.seq_lens, g, h, n, p, cs, dtype)
                 for (g, h, n, p), cs in itertools.product(args.shape, args.chunk_size)
