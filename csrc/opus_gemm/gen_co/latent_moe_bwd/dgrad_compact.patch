@@ -1,0 +1,164 @@
+--- a/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh
++++ b/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh
+@@ -13,7 +13,7 @@
+ #if defined(__gfx950__)
+ // The operands and accumulators are pinned to fixed AGPR / VGPR ranges: needs the AGPR-pinning
+ // toolchain (gen_co/build_co.py).
+-#if !__has_cpp_attribute(clang::amdgpu_pin_agpr)
++#if !__has_attribute(amdgpu_pin_agpr) || !__has_attribute(amdgpu_pin_vgpr)
+ #error "opus_gemm a16w16 grouped: [[clang::amdgpu_pin_agpr]] needs the AGPR-pinning toolchain"
+ #endif
+ 
+@@ -264,7 +264,8 @@
+ // The operand is pinned at a[AGPR .. AGPR + 3].
+ template<int AGPR>
+ __device__ inline void set_operand(operand_t& v, const operand_t& x) {
+-    [[clang::amdgpu_pin_agpr(AGPR)]] v = x;
++    __attribute__((amdgpu_pin_agpr(AGPR))) operand_t pinned = x;
++    v = pinned;
+ }
+ 
+ // One MFMA 16x16x32. C_REG >= 0: accumulator pinned at a[C_REG]; C_REG <= -2: at v[-C_REG - 2].
+@@ -272,9 +273,11 @@
+ __device__ inline void mma_bf16(const operand_t& a, const operand_t& b, CF& c) {
+     using base_mma = typename MMA::MMA;
+     if constexpr (C_REG >= 0) {
+-        [[clang::amdgpu_pin_agpr(C_REG)]] c = base_mma{}(a, b, c);
++        __attribute__((amdgpu_pin_agpr(C_REG))) CF pinned = base_mma{}(a, b, c);
++        c = pinned;
+     } else {
+-        [[clang::amdgpu_pin_vgpr(-C_REG - 2)]] c = base_mma{}(a, b, c);
++        __attribute__((amdgpu_pin_vgpr(-C_REG - 2))) CF pinned = base_mma{}(a, b, c);
++        c = pinned;
+     }
+ }
+ 
+@@ -440,8 +443,7 @@
+ }
+ 
+ // Block -> (M tile, N tile): bands of MIXED_BAND M tiles, M fastest, so blocks share a B tile (+8% / +3.5%).
+-constexpr int MIXED_BAND = 4;
+-
++template<int MIXED_BAND = 4>
+ __device__ inline void mixed_band_order(int wgid, int tiles, int tiles_n, int& tile, int& n) {
+     const int per_band = MIXED_BAND * tiles_n;
+     const int first = wgid / per_band * MIXED_BAND, i = wgid % per_band;
+@@ -451,7 +453,7 @@
+ }
+ 
+ // M-grouped tile of block wgid: the tiles of all groups numbered in group order (masked: ptr_first nullptr).
+-template<int H0, int H1, int H2, class K>
++template<int H0, int H1, int H2, bool Compact, class K>
+ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, int& n_tile) {
+     constexpr int ALIGN = OPUS_A16W16_GROUP_ALIGN;
+     constexpr tile_t none = {-1, 0, 0, 0};
+@@ -460,21 +462,33 @@
+     const int groups = kargs.groups, c = ceil_div(groups, 64);
+     auto group_rows = [&](int g) { const int m = kargs.ptr_rows[g]; return m < 0 ? 0 : m < kargs.m ? m : kargs.m; };
+     auto group_tiles = [&](int rows) {
++        // The mixed heights achieve the minimum number of tiles. Compact
++        // offsets provide the exact rows, all in [0, m].
++        if constexpr (Compact) return ceil_div(rows, H0);
+         int counts[3];
+         mixed_counts<H0, H1, H2>(rows, counts);
+         return rows > 0 ? counts[0] + counts[1] + counts[2] : 0;
+     };
+     int lane_tiles = 0;
++    if constexpr (Compact) {
++#pragma clang loop unroll(disable)
++        for (int i = 0; i < c; ++i) {
++            const int g = lane_id * c + i;
++            const int rows = kargs.ptr_rows[min(g, groups - 1)];
++            lane_tiles += g < groups ? ceil_div(rows, H0) : 0;
++        }
++    } else {
+ #pragma clang loop unroll_count(4)
+-    for (int i = 0; i < c; ++i) {
+-        const int g = lane_id * c + i;
+-        lane_tiles += group_tiles(g < groups ? group_rows(g) : 0);
++        for (int i = 0; i < c; ++i) {
++            const int g = lane_id * c + i;
++            lane_tiles += group_tiles(g < groups ? group_rows(g) : 0);
++        }
+     }
+     const int tiles_incl = wave_inclusive_sum(lane_tiles, lane_id);
+     const int tiles = __builtin_amdgcn_readlane(tiles_incl, 63);
+     if (wgid >= tiles * tiles_n) return none;
+     int t;
+-    mixed_band_order(wgid, tiles, tiles_n, t, n_tile);
++    mixed_band_order<Compact ? 8 : 4>(wgid, tiles, tiles_n, t, n_tile);
+     const int l = __builtin_ctzll(__builtin_amdgcn_ballot_w64(t < tiles_incl));
+     int tile_base = __builtin_amdgcn_readlane(tiles_incl, l) - __builtin_amdgcn_readlane(lane_tiles, l);
+     for (int b = 0; b < c; b += 64) {   // lane l's groups, 64 at a time (one step for G <= 4096)
+@@ -488,9 +502,10 @@
+             const int group = l * c + b + q;
+             const int grows = __builtin_amdgcn_readlane(rows, q);
+             int local = t - (__builtin_amdgcn_readlane(t_incl, q) - __builtin_amdgcn_readlane(n, q));
+-            const bool masked = kargs.ptr_first == nullptr;
++            const bool masked = !Compact && kargs.ptr_first == nullptr;
+             const int row0 = masked ? 0 : kargs.ptr_first[group];
+-            const int m_end = masked ? grows : min(row0 + (grows + ALIGN - 1) / ALIGN * ALIGN, kargs.m);
++            const int m_end = Compact ? row0 + grows
++                : masked ? grows : min(row0 + (grows + ALIGN - 1) / ALIGN * ALIGN, kargs.m);
+             int cnt[3];
+             mixed_counts<H0, H1, H2>(grows, cnt);
+             int ofs = 0;
+@@ -513,7 +528,7 @@
+ // ============================================================================
+ // One B_M x B_N tile of C (c_tile, columns from col), LDS smem_ab of at least Traits::LDS_BYTES:
+ // 2 x 2 waves, quadrants C00 / C10 / C01 / C11.
+-template<typename Traits, typename Kargs>
++template<typename Traits, bool WeightNT = false, typename Kargs>
+ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs,
+                                                               const opus_a16w16_grouped::tile_t& c_tile, int col,
+                                                               char* const smem_ab) {
+@@ -654,7 +669,9 @@
+         async_load<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(stage, half_tile_m), ga_offset(half_tile_m, tile_k));
+     };
+     auto prefetch_b = [&](int stage, int tile_k, int half_tile_n) {
+-        async_load<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n), gb_offset(half_tile_n, tile_k));
++        // CDNA4 buffer load to LDS: aux bit 1 requests non-temporal access.
++        async_load<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n),
++                            gb_offset(half_tile_n, tile_k), 0_I, number<WeightNT ? 2 : 0>{});
+     };
+ 
+     // LDS -> registers: v[kk][e] = the operand of MFMA kk (K 32 kk .. 32 kk + 31) of repeat e, 8 bf16 per
+@@ -990,7 +1007,7 @@
+ }
+ 
+ // M-grouped kernel: tile bodies T0 / T1 / T2 (B_M 256 / 192 / 128) picked per group, one shared LDS buffer.
+-template<typename T0, typename T1, typename T2, typename Kargs>
++template<typename T0, typename T1, typename T2, bool Compact = false, typename Kargs>
+ __device__ __forceinline__ void gemm_a16w16_m_grouped_body(const Kargs& kargs) {
+ #ifdef __HIP_DEVICE_COMPILE__
+ #if defined(__gfx950__)
+@@ -1002,14 +1019,25 @@
+     const int num_tiles_n = ceil_div(kargs.n, T0::B_N);
+     const int wgid = opus::block_id_x();
+     int n_tile;
+-    const tile_t tile = m_grouped_tile<T0::B_M, T1::B_M, T2::B_M>(kargs, wgid, num_tiles_n, n_tile);
++    const tile_t tile = m_grouped_tile<T0::B_M, T1::B_M, T2::B_M, Compact>(kargs, wgid, num_tiles_n, n_tile);
+     if (tile.row < 0) return;
+     __shared__ __attribute__((aligned(16))) char smem_ab[LDS_BYTES];
+     const int col = n_tile * T0::B_N;
+     // each body runs to the end: no pinned value crosses the branches
+-    if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0>(kargs, tile, col, smem_ab);
+-    else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1>(kargs, tile, col, smem_ab);
+-    else gemm_a16w16_grouped_tile_body<T2>(kargs, tile, col, smem_ab);
++    auto run = [&](auto weight_nt) {
++        constexpr bool nt = decltype(weight_nt)::value;
++        if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0, nt>(kargs, tile, col, smem_ab);
++        else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1, nt>(kargs, tile, col, smem_ab);
++        else gemm_a16w16_grouped_tile_body<T2, nt>(kargs, tile, col, smem_ab);
++    };
++    if constexpr (Compact) {
++        const int rows = __builtin_amdgcn_readfirstlane(kargs.ptr_rows[tile.group]);
++        if (rows <= T0::B_M) {
++            run(opus::number<1>{});
++            return;
++        }
++    }
++    run(opus::number<0>{});
+ #endif // __gfx950__
+ #endif // __HIP_DEVICE_COMPILE__
+ }

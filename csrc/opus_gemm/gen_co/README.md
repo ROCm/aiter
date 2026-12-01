@@ -416,9 +416,13 @@ before the grid limit.
 
 To reproduce the images, point the generator at the `csrc` directory of
 [ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
-The generator checks the two upstream image hashes before reusing their
-matrix instructions. The build requires ROCm 7.2 and PyYAML.
+Compact NN applies `latent_moe_bwd/dgrad_compact.patch` to the original OPUS C++
+pipeline in a temporary directory and compiles `latent_moe_bwd/dgrad_compact.hip`
+with the `amdgpu-named-reg-pin-std` LLVM branch at
+`583640bc544035fcc87177fee0410e0d87693919`. Stream TN reuses the pinned
+upstream TN code object. The build requires ROCm 7.2, PyYAML and GNU patch.
 
 ```bash
-python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py /path/to/upstream/csrc --rocm /opt/rocm
+python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py /path/to/upstream/csrc \
+    --rocm /opt/rocm --llvm-bin /path/to/pinning-llvm/bin
 ```
