@@ -1078,7 +1078,7 @@ def kernel_unified_attention(
 
     segm_tile_start = 0
     tiles_per_segment = 0
-    if NUM_SEGMENTS_PER_SEQ > 1:
+    if GRID_3D:
         # sequence len for this particular sequence
         seq_len = tl.load(seq_lens_ptr + seq_idx)
         if SLIDING_WINDOW > 0:
