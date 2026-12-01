@@ -754,6 +754,16 @@ def _check_page8_strided(launch, plane, kv_cache, kv_scale):
     )
     torch.cuda.synchronize()
     assert torch.equal(out, plane), "strided pages differ from dense pages"
+    for pad_kv, pad_kvs in ((4097, 1024), (4096, 1025)):
+        try:
+            launch(
+                out=out,
+                kv_cache=_strided_pages(kv_cache, pad_kv),
+                kv_scale=_strided_pages(kv_scale, pad_kvs),
+            )
+        except AssertionError:
+            continue
+        raise AssertionError(f"misaligned page stride accepted: {pad_kv}, {pad_kvs}")
 
 
 def _print_perf_summary():
@@ -876,13 +886,16 @@ def main():
             (4, 2048, 1, 64),
         ]
 
-    if args.kv_block_size == 8:
+    def run_rowgroup():
         for page in (8, 64):
             for b, c, nn, h in configs:
                 test_pa_mqa_logits_fp4_page8(
                     b, c, next_n=nn, heads=h, head_dim=args.head_dim,
                     num_iters=args.num_iters, page=page,
                 )  # fmt: skip
+
+    if args.kv_block_size == 8:
+        run_rowgroup()
         print("  PASS")
         return
 
@@ -924,6 +937,7 @@ def main():
             head_dim=args.head_dim,
             bench=False,
         )
+        run_rowgroup()
 
     if _PERF_SUMMARY:
         _print_perf_summary()
