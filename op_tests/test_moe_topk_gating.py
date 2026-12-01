@@ -24,8 +24,9 @@ import pandas as pd
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.topk import biased_grouped_topk, biased_grouped_topk_hip
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.ops.topk import biased_grouped_topk_hip
+from aiter.ops.triton.moe.moe_routing.topk_gating import exact_sigmoid_biased_topk
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -399,7 +400,7 @@ def bench_topk_sigmoid(num_experts, num_tokens, topk, dtype):
 def bench_biased_grouped_sigmoid(
     num_experts, num_tokens, topk, dtype, renormalize=True, route_scale=1.0
 ):
-    """Compare the gfx1250 caller-owned specialization with its HIP fallback."""
+    """Compare the gfx1250 Triton sigmoid top-k with biased_grouped_topk_hip."""
     torch.random.manual_seed(0)
     gating_output = _make_gating(num_experts, num_tokens, dtype)
     correction_bias = (torch.randn(num_experts) * 0.1).to(torch.bfloat16)
@@ -409,15 +410,15 @@ def bench_biased_grouped_sigmoid(
     hip_ids = torch.empty_like(triton_ids)
 
     def run_triton():
-        biased_grouped_topk(
+        # biased_grouped_topk sends these rows to the HIP kernel except at E=900.
+        exact_sigmoid_biased_topk(
             gating_output,
             correction_bias,
             triton_weights,
             triton_ids,
-            1,
-            1,
             renormalize,
             route_scale,
+            None,
         )
         return triton_weights, triton_ids
 
@@ -975,6 +976,55 @@ def bench_topk_gating_pad_rows(num_experts, num_tokens, topk, score_func, dtype)
     return {"gfx": get_gfx(), "fused us": us, "pad bad": bad}
 
 
+def bench_topk_gating_unaligned(num_experts, num_tokens, topk, score_func, dtype):
+    """Logits one element past an aligned base (odd row stride), aligned logits
+    with an odd row stride, and a bias one element past an aligned base must
+    route bit for bit as the contiguous aligned launch: these take the
+    scalar-load path where the aligned launch takes vector loads."""
+    torch.random.manual_seed(0)
+    gating_output = _make_gating(num_experts, num_tokens, dtype)
+    bias = torch.randn(num_experts, dtype=torch.float32, device="cuda") * 0.1
+    need_renorm = score_func != "softmax"
+
+    def run(logits, b):
+        weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+        ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+        aiter.topk_gating(
+            weights,
+            ids,
+            logits,
+            b,
+            need_renorm=need_renorm,
+            routed_scaling_factor=2.5,
+            score_func=score_func,
+        )
+        return weights, ids
+
+    wide = torch.empty((num_tokens, num_experts + 1), dtype=dtype, device="cuda").fill_(
+        float("nan")
+    )
+    offset_logits = wide[:, 1:]
+    offset_logits.copy_(gating_output)
+    wide2 = torch.empty_like(wide).fill_(float("nan"))
+    strided_logits = wide2[:, :num_experts]
+    strided_logits.copy_(gating_output)
+    bias_buf = torch.empty(num_experts + 1, dtype=torch.float32, device="cuda")
+    offset_bias = bias_buf[1:]
+    offset_bias.copy_(bias)
+
+    w_ref, ids_ref = run(gating_output, bias)
+    bad = 0
+    for logits, b in (
+        (offset_logits, bias),
+        (strided_logits, bias),
+        (gating_output, offset_bias),
+    ):
+        w, ids = run(logits, b)
+        bad += not torch.equal(ids, ids_ref)
+        bad += not torch.equal(w.view(torch.int32), w_ref.view(torch.int32))
+    return {"gfx": get_gfx(), "unaligned bad": bad}
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
@@ -994,8 +1044,9 @@ def main():
     parser.add_argument(
         "--num-tokens",
         type=str2tuple,
-        default=[16384, 4096, 1024, 256, 64, 1],
-        help="Comma-separated list of number of tokens (default: 16384,4096,1024,256,64,1)",
+        default=[16384, 4096, 2048, 1024, 256, 64, 1],
+        help="Comma-separated list of number of tokens "
+        "(default: 16384,4096,2048,1024,256,64,1)",
     )
     parser.add_argument(
         "--topk",
@@ -1025,12 +1076,13 @@ def main():
             "eplb",
             "shared",
             "pad-rows",
+            "unaligned",
         ],
         help="Comma-separated list of sections to run: "
-        "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows "
-        "(default: all except biased-sigmoid). "
+        "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
+        "unaligned (default: all except biased-sigmoid). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
-        "eplb and pad-rows "
+        "eplb, pad-rows and unaligned "
         "each sweep all score functions. --score-func is a deprecated alias.",
     )
     args = parser.parse_args()
@@ -1066,7 +1118,13 @@ def main():
             failed_sections.append("sigmoid")
 
     # -- gfx1250 caller-owned biased sigmoid: Triton versus HIP -------------
-    if "biased-sigmoid" in sections:
+    # The Triton kernel keeps the wave32 tie order, which wave64 HIP does not.
+    if "biased-sigmoid" in sections and get_gfx_runtime() not in (
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        aiter.logger.warning("biased-sigmoid needs gfx1250; skipping")
+    elif "biased-sigmoid" in sections:
         biased_configs = list(
             itertools.product(
                 [e for e in num_experts_list if e in (512, 768, 896, 900, 1024)],
@@ -1280,6 +1338,32 @@ def main():
             print(f"\nERROR: {len(errors)} pad-rows config(s) failed!")
             print(errors.to_string(index=False))
             failed_sections.append("pad-rows")
+
+    # -- unaligned logits / bias: scalar loads route as the vector loads -----
+    # Every T: the gfx1250 single-wave kernels (vector loads at E=384) take any
+    # token count, so the section runs the whole --num-tokens list.
+    if "unaligned" in sections:
+        unaligned_configs = list(
+            itertools.product(
+                num_experts_list,
+                num_tokens_list,
+                topk_list,
+                ["sqrtsoftplus", "sigmoid", "softmax"],
+                dtype_list,
+            )
+        )
+        df = pd.DataFrame(
+            [bench_topk_gating_unaligned(*cfg) for cfg in unaligned_configs]
+        )
+        aiter.logger.info(
+            "topk_gating unaligned summary (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
+        errors = df[df["unaligned bad"] > 0]
+        if len(errors) > 0:
+            print(f"\nERROR: {len(errors)} unaligned config(s) failed!")
+            print(errors.to_string(index=False))
+            failed_sections.append("unaligned")
 
     if failed_sections:
         print(
