@@ -532,6 +532,12 @@ def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", raising=False)
     cache._resolve(("k",), _make_exe, ())
     assert len(list(tmp_path.glob("*.o"))) == 1
+    # A miss refused after a build still says why, once.
+    logged = _logged(monkeypatch, aot_cache)
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    assert isinstance(cache._kernel(("k2",), _make_exe, ()), aot_cache._JitKernel)
+    assert len(logged) == 1 and "RUNTIME_BUILD=0" in logged[0], logged
+    monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD")
     # The same call under COMPILE_ONLY is the prebuild, which finds it.
     monkeypatch.setenv("COMPILE_ONLY", "1")
     assert cache._kernel(("k",), _make_exe, ()) is None
@@ -648,7 +654,8 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
         source_snapshot.HASHES[os.path.realpath(__file__)],
     )
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
-    # A miss, not a failure: one warning, and no more builds in this process.
+    # A miss, not a failure: one warning. The next key is refused before its
+    # trace: the import check still sees the edited hash.
     assert not errors, errors
     assert len(logged) == 1 and "not caching the build" in logged[0], logged
     assert not list(tmp_path.glob("*.o"))

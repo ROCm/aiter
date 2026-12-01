@@ -430,8 +430,8 @@ set). A replay whose entries all exist still traces every request.
 
 A preload (`tensor_shim._preload_compiled`) also turns `COMPILE_ONLY` on for
 the process, to warm one launcher up in a serving or tuning process. That is
-not a prebuild: launches of other threads meanwhile build nothing. (They do
-not run either, as on the JIT path: `COMPILE_ONLY` is read for the whole
+not a prebuild: launches of other threads meanwhile build an entry only as a
+launch may (§4), and load none. (They do not run either, as on the JIT path: `COMPILE_ONLY` is read for the whole
 process. Preload before serving, not beside it.)
 
 A preload of a bound launcher (a `factory.lazy(...)` handle or a `bind_aot`
@@ -439,7 +439,8 @@ launcher) goes through the cache instead. In a prebuild it builds the entry,
 as a launch does. In another process it loads the entry without launching
 (`aot_launch.preload_bound`, `FlyDSLAotCache.preload`) and returns the loaded
 function, which takes the launcher's arguments; later `_run_compiled`
-launches of the key use it too. A key with no entry logs the usual miss and
+launches of the key use it too. A key with no entry is built and loaded as
+a launch would; if the process may not build it, it logs the usual miss and
 is preloaded on the JIT path, as before. A caller that keeps the function
 `flyc.compile` returned and calls it directly (the MegaMoE combine) gets the
 same from `tensor_shim._compile_and_keep`, which launches it.

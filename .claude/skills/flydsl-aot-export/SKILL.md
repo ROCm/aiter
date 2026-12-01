@@ -193,7 +193,8 @@ Two more rules that are not about the key:
 - **A launch builds the entry it misses**, so its next process hits, unless
   a declared source no longer has the contents the process
   imported (`aiter/ops/flydsl/source_snapshot.py`), a declared variable
-  changed since, or `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the
+  changed since, the cache directory cannot be written, or
+  `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the
   JIT path, and the cache's first such miss logs a warning saying why. A launcher no replay
   under `aiter/aot/flydsl/` covers therefore pays one build per shape in the
   first process to run it: add its shapes to a replay.

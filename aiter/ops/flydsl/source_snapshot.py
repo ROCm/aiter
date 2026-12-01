@@ -40,21 +40,26 @@ ENV: dict = {}
 
 def _roots() -> tuple:
     """The directories in aiter that declared sources are in: this one, and
-    those of the declared files outside it (``aiter/aot/flydsl/sources.py``)."""
+    those of the declared files outside it (``aiter/aot/flydsl/sources.py``).
+    Each as found and real: a module's path is checked before it is
+    resolved (``_record``), and the install may be under a symlink."""
     from aiter.aot.flydsl.sources import AOT_CACHES, COMMON_SOURCES
 
-    here = os.path.dirname(os.path.realpath(__file__)) + os.sep
-    roots = {here}
-    for sources in (
-        COMMON_SOURCES,
-        *(c.get("sources", ()) for c in AOT_CACHES.values()),
-    ):
-        for src in sources:
-            path = os.path.realpath(os.path.join(here, src))
-            if not path.startswith(here):
-                roots.add(
-                    (path if os.path.isdir(path) else os.path.dirname(path)) + os.sep
-                )
+    roots = set()
+    for here in (os.path.abspath, os.path.realpath):
+        base = os.path.dirname(here(__file__)) + os.sep
+        roots.add(base)
+        for sources in (
+            COMMON_SOURCES,
+            *(c.get("sources", ()) for c in AOT_CACHES.values()),
+        ):
+            for src in sources:
+                path = here(os.path.join(base, src))
+                if not path.startswith(base):
+                    roots.add(
+                        (path if os.path.isdir(path) else os.path.dirname(path))
+                        + os.sep
+                    )
     return tuple(sorted(roots))
 
 

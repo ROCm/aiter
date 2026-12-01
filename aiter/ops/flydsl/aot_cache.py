@@ -866,7 +866,7 @@ class _BakedArgumentError(RuntimeError):
 class _SourceChanged(RuntimeError):
     """A declared source changed since the digest was made, or the trace ran
     code other than it: a launch does not build (``_Miss``), a prebuild
-    fails."""
+    logs it as an error (``verify`` raises it)."""
 
 
 class _UndeclaredSourceError(RuntimeError):
@@ -910,7 +910,6 @@ class _Miss(RuntimeError):
         super().__init__(
             f"no prebuilt entry in {out_dir}, and not built here: {not_built}"
         )
-        self.out_dir = out_dir
 
 
 class _NoExport(RuntimeError):
@@ -1004,8 +1003,10 @@ class FlyDSLAotCache:
         # Set by invalidate(): this process then runs every key through the JIT.
         self._jit_only = False
         self._jit_logged = False
-        # Set by the first miss, which says why the cache had no entry.
+        # Set by the first miss and the first build at a launch, each of
+        # which says why the cache had no entry.
         self._miss_logged = False
+        self._build_logged = False
         # Bumped by invalidate(), for those who keep a kernel from _mem.
         self.epoch = 0
         # Reentrant: a factory may reset itself (invalidate) while it is built.
@@ -1194,14 +1195,14 @@ class FlyDSLAotCache:
                 self._miss_logged = True
                 logger.warning(
                     f"[FlyDSL AOT] {self.name}: {e} for {key!r}. The cache has "
-                    f"no entry because {self._miss_reason(e.out_dir)}. Tracing "
+                    f"no entry because {self._miss_reason(self.directory())}. Tracing "
                     f"it on the JIT path; later misses of {self.name} are "
                     f"logged at INFO."
                 )
             return _JitKernel(make_exe(), key)
         except (TypeError, ValueError, NotImplementedError, RuntimeError, OSError) as e:
             if (
-                (_MODE == "verify" and not isinstance(e, _LaunchBuildFailed))
+                _MODE == "verify"
                 or isinstance(
                     e, (_StaleEntryError, _UsageError, _UndeclaredSourceError)
                 )
@@ -1231,10 +1232,7 @@ class FlyDSLAotCache:
             found = None  # truncated or foreign: built again below
         if found is None:
             if prebuild:
-                with _file_lock(out_dir / f"{digest}.lock"):
-                    found = self._find(out_dir, digest, args)
-                    if found is None or not _is_object(found.with_suffix(".o")):
-                        found = self._build(make_exe, args, out_dir, sym, digest)
+                found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
@@ -1275,13 +1273,8 @@ class FlyDSLAotCache:
             raise _Miss(out_dir, f"it cannot be created ({e})") from None
         if not os.access(out_dir, os.W_OK):
             raise _Miss(out_dir, "this process cannot write it")
-        why = None if self._miss_logged else self._miss_reason(out_dir)
-        builds = self._builds
         try:
-            with _file_lock(out_dir / f"{digest}.lock"):
-                found = self._find(out_dir, digest, args)
-                if found is None or not _is_object(found.with_suffix(".o")):
-                    found = self._build(make_exe, args, out_dir, sym, digest)
+            return self._find_or_build(make_exe, args, out_dir, sym, digest)
         except (_NoExport, _UsageError):
             raise
         except _SourceChanged as e:
@@ -1293,9 +1286,21 @@ class FlyDSLAotCache:
             raise _LaunchBuildFailed(
                 f"building it failed ({type(e).__name__}: {e})"
             ) from e
-        if why is not None and self._builds != builds:
+
+    def _find_or_build(self, make_exe, args, out_dir, sym, digest):
+        """The entry of ``digest``, built under its lock unless another
+        process built it meanwhile."""
+        with _file_lock(out_dir / f"{digest}.lock"):
+            found = self._find(out_dir, digest, args)
+            if found is not None and _is_object(found.with_suffix(".o")):
+                return found
+            why = None
+            if not _prebuilding() and not self._build_logged:
+                why = self._miss_reason(out_dir)
+            found = self._build(make_exe, args, out_dir, sym, digest)
+        if why is not None:
             # Once: a prebuild that should have built it may be missing or stale.
-            self._miss_logged = True
+            self._build_logged = True
             logger.warning(
                 f"[FlyDSL AOT] {self.name}: built {found}.o at a launch; the "
                 f"cache had no entry because {why}. Later builds of "
