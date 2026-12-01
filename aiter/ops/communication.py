@@ -150,9 +150,7 @@ def sdma_bitcode() -> str:
         from mori.cco.device.bitcode import find_cco_bitcode
 
         path = find_cco_bitcode(6)
-    # (a bitcode string table holds names verbatim, and MORI's wrapper has these two only
-    # where it defines them; op_tests/multigpu_tests/test_mori_smoke.py checks an install
-    # the same way)
+    # a bitcode's string table holds names verbatim; MORI names these only where it defines them
     with open(path, "rb") as f:
         bc = f.read()
     missing = [s for s in _SDMA_SYMBOLS if s.encode() not in bc]
