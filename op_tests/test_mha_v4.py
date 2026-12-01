@@ -1872,6 +1872,41 @@ def test_mha_v4_kv_splits_compile_parity(formats):
     assert torch.equal(eager[1], compiled[1])
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 BF16")
+@parametrize("key_lengths", [param(False, id="dense"), param(True, id="seqlens_k")])
+def test_mha_v4_compiled_bf16_operands_are_stored_once(key_lengths):
+    """A BF16 operand is its own descale. Handed to the launch op twice, torch.compile stored a
+    caller's fused copy of it once per argument: here Q/K/V come from a transpose, as in a
+    sequence-parallel attention layer, and no generated kernel may store one value twice.
+    """
+    from torch._inductor.utils import run_and_get_code
+
+    torch.manual_seed(63)
+    q, k, v = (
+        torch.randn((2, 3, 1024, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    bf16 = (AttentionFormat.BF16,) * 3
+    seqlens_k = (
+        torch.tensor([1024, 1000], device="cuda", dtype=torch.int32)
+        if key_lengths
+        else None
+    )
+
+    def attend(q, k, v):
+        q, k, v = (t.transpose(1, 2).contiguous() for t in (q, k, v))
+        return mha_v4(q, k, v, *bf16, seqlens_k=seqlens_k)
+
+    eager = attend(q, k, v)
+    compiled, codes = run_and_get_code(torch.compile(attend, fullgraph=True), q, k, v)
+    torch.cuda.synchronize()
+
+    for kernel in re.split(r"\ndef (?=triton_)", "\n".join(codes))[1:]:
+        stored = re.findall(r"tl\.store\([^\n]*?, (tmp\d+)", kernel)
+        assert len(stored) == len(set(stored)), kernel.split("(", 1)[0]
+    assert torch.equal(eager, compiled)
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 LSE")
 def test_mha_v4_kv_splits_auto_cost_model_compiles():
     """The cost-model branch of auto runs inside fullgraph torch.compile and splits as eager."""
