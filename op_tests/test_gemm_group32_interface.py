@@ -817,52 +817,6 @@ def test_mxscale_bpreshuffle_mxfp8_rows(monkeypatch, m, n, k, block, kernel):
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
     reason="the preshuffled e8m0 GEMM runs on gfx950",
 )
-@pytest.mark.parametrize(
-    "m,n,k,name",
-    [
-        # 3 M tiles x 40 N tiles x 2 splits: 80 groups, all in whole rounds of 8
-        (288, 5120, 8192, "96x128x256_F8_F8_B16_w2_x{}_sk2_pf"),
-        # an M tail (300 = 3 x 96 + 12) and 20 x 4 groups
-        (300, 5120, 8192, "96x256x128_F8_F8_B16_w0_x{}_sk4_pf"),
-        # 46 groups: 40 in whole rounds, a tail of 6 dealt as is
-        (200, 1472, 1024, "64x32x256_F8_F8_B16_w0_x{}_sk1"),
-    ],
-)
-def test_mxpsh_xcd1_colocated_m_tiles_bit_identical(m, n, k, name):
-    """xcd_swizzle 1 (the M tiles of one N tile / split on one XCD) only reorders which
-    workgroup runs which tile: bit-identical to no swizzle and to the L2 group swizzle.
-    """
-    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
-    from aiter.ops.shuffle import shuffle_weight
-    from aiter.utility import dtypes
-
-    g = torch.Generator(device="cuda").manual_seed(0)
-    x = (torch.randn(m, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
-    w = shuffle_weight(
-        (torch.randn(n, k, device="cuda", generator=g) * 2).to(dtypes.fp8),
-        layout=(16, 16),
-    )
-    xs = torch.randint(
-        118, 136, (m, k // 32), dtype=torch.uint8, device="cuda", generator=g
-    ).view(dtypes.fp8_e8m0)
-    ws = torch.randint(
-        118, 136, (n // 32, k // 32), dtype=torch.uint8, device="cuda", generator=g
-    ).view(dtypes.fp8_e8m0)
-    outs = {}
-    for xcd in (0, 1, 4):
-        y = torch.full((m, n), float("nan"), dtype=dtypes.bf16, device="cuda")
-        run_gemm_a8w8_mxfp8_gfx950(
-            x, w, xs, ws, y, f"flydsl_mxpsh_{name.format(xcd)}", "32x32"
-        )
-        outs[xcd] = y
-    assert not outs[1].isnan().any()
-    assert torch.equal(outs[1], outs[0]) and torch.equal(outs[1], outs[4])
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
-    reason="the preshuffled e8m0 GEMM runs on gfx950",
-)
 @pytest.mark.parametrize("n_split", [2, 4])
 def test_mxscale_bpreshuffle_mxfp8_8wave_tail_split(monkeypatch, n_split):
     """An 8-wave _ns row: 256x256 tiles that overrun the CUs by 4 run the

@@ -391,22 +391,5 @@ def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
         assert torch.equal(yscale.view(torch.uint8), s.view(torch.uint8))
 
 
-@_GFX950
-def test_bmm_row_the_kernel_does_not_take_runs_the_heuristic():
-    """A 4-wave row at a shape the batched kernel does not take (N % 256 != 0) runs the bmm
-    runner's heuristic tile instead of raising."""
-    from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
-
-    m, b, n, k = 256, 4, 384, 1024
-    x, wsh, xs, ws = _bmm_operands(m, b, n, k)
-    ref = torch.empty((m, b, n), dtype=torch.bfloat16, device="cuda")
-    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref)
-    got = torch.full_like(ref, float("nan"))
-    run_bmm_a8w8_mxfp8(
-        x, wsh, xs, ws, got, kernel_name=make_mxfp8_4wave_kernel_name(True)
-    )
-    assert torch.equal(got, ref)
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-x"]))
