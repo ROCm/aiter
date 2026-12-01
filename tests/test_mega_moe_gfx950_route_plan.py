@@ -16,7 +16,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
 
 import hashlib
-from dataclasses import astuple, fields
+from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
@@ -464,7 +464,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
 # table.
-_EP4_FUSED_DIGEST = "8099b23f9592c0eaecdeecac707a4dacff777d9b95ad112ac10f2c2a67aa2fab"
+_EP4_FUSED_DIGEST = "b1218fbd741d721f7764c6c060675330721539bcc81039b92df71041b76c84a5"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -521,7 +521,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "5fec03b5026cd86721330d7e016843a704d5d0543fe2039fed7beda35fcf4b90"
+    "68d80b489f02d4c9aa1040e34f8fc2996a981b77d35b801667bf7672fa75f464"
 )
 
 
@@ -767,7 +767,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "ee6447ea4a394e0fa9ed96677afa2661cbd427ac2a7251bfe5bc7bfd949d818f"
+_EP2_FUSED_DIGEST = "0382e26f301aad80928886b60ce484cf34022c5692de4e532e93f6ad887d2bc5"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1051,7 +1051,8 @@ def test_large_m_buckets():
 def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
-    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune)."""
+    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
+    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group)."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
     for mtpr in LARGE_M_MTPRS:
@@ -1060,7 +1061,15 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             if quant == "a8w4" and (shape or mtpr < MAX_MTPR_CLASS):
-                assert config == capacity, (mtpr, bucket)
+                if shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE):
+                    same = replace(
+                        config,
+                        stage1=replace(config.stage1, b_nt=capacity.stage1.b_nt),
+                        fused_stage2=replace(config.fused_stage2, m_group=capacity.fused_stage2.m_group),
+                    )
+                    assert same == capacity, (mtpr, bucket)
+                else:
+                    assert config == capacity, (mtpr, bucket)
 
 
 # The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune): every small-input bucket
@@ -1074,10 +1083,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "02cb1e09de48c0c07e5107d26a03dbef213d680cdfc7b1adc7e6be39c3dd5f52",
-    "v41_flash_ep8": "3f693ea052bc694190e5f415b2a2d4f4afd88e080c3896d28ab48073156972be",
-    "v41_flash_ep4": "02348338ca7fe0329a2c642875c3b21d892c177e9f3233ff6d1d33e979bea89e",
-    "v41_flash_ep2": "602205aa4ad05cd1e4642ff40755921a1321f07302f955d571831c4aa4c61fe4",
+    "v4_pro_ep8": "c152885f90466ae24b43be958f73a6fc823b042009f09512aa86b985b170b93c",
+    "v41_flash_ep8": "73acd5a6d0f971db79bb616ff2dbcef5adb8fc6177aa4164373f8bb471c1a6f1",
+    "v41_flash_ep4": "a5a2edad1c6969a3366a07f88c812cfb98ca699f039a690fa38c9f77b529fbf1",
+    "v41_flash_ep2": "5c19b7ef2bf3f2783f1eb3cd6623a9222e0a8e3ae6615816ae0bb2fab2a6ce3f",
 }
 
 
