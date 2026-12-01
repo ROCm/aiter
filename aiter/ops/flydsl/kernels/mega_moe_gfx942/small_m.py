@@ -1254,6 +1254,16 @@ SMALL_KEY = {
     "BCM1": 2,
     "BCM2": 2,
 }
+# MI308X (80 CUs on the HBM of MI300X): a CU streams ~4x the W bytes of an MI300X CU, so
+# more loads in flight win: two workgroups per CU, smaller m-tiles and A K tiles, prefetch
+# 1 (EP4 DeepSeek-V4.1-Flash, 2 .. 1024 rows per rank, round-robin and random routing:
+# -4 .. -20% vs SMALL_KEY). Batches of up to SMALL_TINY_ROWS rows per rank (decode) run
+# BM 16. The variants share the buffers: they depend on TMAX only. BM only changes how
+# a rank tiles its own experts' rows (both have the same GRID and producers), so the
+# protocol holds even if ranks picked different variants.
+SMALL_KEY_CU80 = dict(SMALL_KEY, BM=32, ARB=128, PF=1, WPC=2)
+SMALL_KEY_CU80_TINY = dict(SMALL_KEY, BM=16, PF=1, WPC=2)
+SMALL_TINY_ROWS = 64
 
 
 class SmallMRuntime:
@@ -1346,31 +1356,44 @@ class SmallMRuntime:
         self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
         self.a2s = torch.empty((rows, I // 128), dtype=torch.float32, device=dev)
         self.out = torch.empty((tmax, H), dtype=torch.bfloat16, device=dev)
+        build = {
+            "H": H,
+            "I": I,
+            "TOPK": self.topk,
+            "E_LOCAL": e_local,
+            "TMAX": self.tmax,
+            "NUM_CU": int(num_cu),
+            "XCDS": int(xcds),
+            "NPES": int(world_size),
+            "ACT": act,
+            "QX": qx_of(x_quant),
+        }
+        mi308x = int(num_cu) == 80
         self.kernel = host.launcher(
             ep_mega_small_kernel,
             dev.index,
-            H=H,
-            I=I,
-            TOPK=self.topk,
-            E_LOCAL=e_local,
-            TMAX=self.tmax,
-            NUM_CU=int(num_cu),
-            XCDS=int(xcds),
-            NPES=int(world_size),
-            ACT=act,
-            QX=qx_of(x_quant),
-            **SMALL_KEY,
+            **build,
+            **(SMALL_KEY_CU80 if mi308x else SMALL_KEY),
+        )
+        self.kernel_tiny = (
+            host.launcher(
+                ep_mega_small_kernel, dev.index, **build, **SMALL_KEY_CU80_TINY
+            )
+            if mi308x
+            else self.kernel
         )
 
-    def forward(self, x, ids, wts, W, situ):
+    def forward(self, x, ids, wts, W, situ, max_tokens=None):
         """x bf16 [T, H], ids int32 [T, topk], wts f32 [T, topk]; ``W`` the weights
-        dict, ``situ`` the five activation scalars. Returns bf16 [T, H], a view of the
-        output buffer (valid until the next call)."""
+        dict, ``situ`` the five activation scalars; ``max_tokens``: the most rows of
+        this call on any rank (None: the capacity), which picks the kernel variant.
+        Returns bf16 [T, H], a view of the output buffer (valid until the next call)."""
         from . import host
 
         T = x.shape[0]
+        tiny = max_tokens is not None and int(max_tokens) <= SMALL_TINY_ROWS
         host.launch(
-            self.kernel,
+            self.kernel_tiny if tiny else self.kernel,
             x.contiguous(),
             ids,
             wts,

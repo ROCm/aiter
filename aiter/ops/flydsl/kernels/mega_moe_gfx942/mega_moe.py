@@ -518,7 +518,9 @@ class MegaMoEGfx942:
     ):
         """MegaMoEV2's small-input call: the small kernel (a8w4), the main path at the
         small-input capacity (a8w8). ``max_tokens``: the most rows of this call on any
-        EP rank, the same on every rank."""
+        EP rank, the same on every rank; on MI308X (80 CUs) it also picks the small
+        kernel's variant (``small_m.SMALL_KEY_CU80_TINY`` up to
+        ``small_m.SMALL_TINY_ROWS`` rows)."""
         if self._small is None:
             raise RuntimeError("the small-input path is off (small_m_enabled)")
         if x_bf16.dtype != torch.bfloat16:
@@ -533,4 +535,8 @@ class MegaMoEGfx942:
         pad = self._small if self.quant == "a8w8" else None
         with _on(stream):
             ids, w = self._routes(x_bf16, topk_ids, wts, pad)
+            if self.quant == "a8w4":
+                return self._small.forward(
+                    x_bf16, ids, w, self._W, self._situ, max_tokens=need
+                )
             return self._small.forward(x_bf16, ids, w, self._W, self._situ)
