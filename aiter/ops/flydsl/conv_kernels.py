@@ -625,7 +625,7 @@ def _dispatch(exe, *args, stream=None):
     if cf is not None:
         cf(*args, *exe.extra_args, _as_stream(stream))
         return
-    with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+    with CompilationContext.compile_hints(getattr(exe, "compile_hints", CONV_COMPILE_HINTS)):
         # None under COMPILE_ONLY (a prebuild): nothing was launched.
         exe._cf = _compile_and_keep(
             exe.launcher, *args, *exe.extra_args, _as_stream(stream)
