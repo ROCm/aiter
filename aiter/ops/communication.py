@@ -104,7 +104,8 @@ def destroy_dist_env():
 # (KFD's SVM-range overlap check, reported as out of memory); hipMalloc'd memory is not affected.
 #
 # Needs MORI built with ``BUILD_CCO_SDMA=ON`` whose CCO device wrapper (libmori_cco_device.bc)
-# provides ``cco_sdma_put_ptr_rsig__thread`` / ``cco_sdma_signal_slot``, and ``MORI_ENABLE_SDMA=1``.
+# provides ``cco_sdma_put_ptr_rsig__thread`` / ``cco_sdma_signal_slot`` (ROCm/mori#786, v1.2.5
+# and later; sdma_bitcode checks), and ``MORI_ENABLE_SDMA=1``.
 # MORI and FlyDSL are imported on first use (not when aiter is imported).
 
 
@@ -137,12 +138,32 @@ def _mori():
     return Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE
 
 
+# the MORI device functions the big-M kernel and compile_signal_read link
+_SDMA_SYMBOLS = ("cco_sdma_put_ptr_rsig__thread", "cco_sdma_signal_slot")
+
+
 def sdma_bitcode() -> str:
-    """MORI's CCO device bitcode (code object version 6), which the big-M kernel links."""
+    """MORI's CCO device bitcode (code object version 6), which the big-M kernel links.
+    Raises if it lacks _SDMA_SYMBOLS: a code object linked against it compiles, then fails
+    to load (hipErrorNoBinaryForGpu)."""
     with _mori_env():
         from mori.cco.device.bitcode import find_cco_bitcode
 
-        return find_cco_bitcode(6)
+        path = find_cco_bitcode(6)
+    # (a bitcode string table holds names verbatim, and MORI's wrapper has these two only
+    # where it defines them; op_tests/multigpu_tests/test_mori_smoke.py checks an install
+    # the same way)
+    with open(path, "rb") as f:
+        bc = f.read()
+    missing = [s for s in _SDMA_SYMBOLS if s.encode() not in bc]
+    if missing:
+        raise RuntimeError(
+            f"MORI's CCO device bitcode {path} lacks {', '.join(missing)}, which the "
+            "big-M MegaMoE TP kernel links. Use MORI v1.2.5 or later (ROCm/mori#786), "
+            "installed with BUILD_CCO_SDMA=ON (the default) and without BUILD_CCO_SDMA=OFF "
+            "in the environment; MORI_CCO_BC, if set, overrides the file."
+        )
+    return path
 
 
 class SdmaComm:
