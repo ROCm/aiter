@@ -460,8 +460,8 @@ def gemm_a4w4(
 
     ``batch_invariant=True`` gives bitwise the same output for a row whatever M, and
     from run to run. The tuned table mixes kernel families, and the persistent asm
-    kernel sums K in another order, so it skips both: the asm heuristic picks among
-    the non-persistent tiles, which all sum K in one order, without split K. Needs
+    kernel gives other bits, so it skips both: the asm heuristic picks among the
+    non-persistent tiles, which all give the same bits, without split K. Needs
     gfx950, MXFP4 (no global scales), B preshuffled and A not, a bf16 output, no
     bias, alpha 1 and beta 0; anything else raises NotImplementedError.
     """

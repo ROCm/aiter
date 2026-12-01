@@ -66,6 +66,7 @@ SWITCH_RATIO_MAX = 1.15
 # heuristic to move between tiles.
 BATCH_INVARIANT_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
 BATCH_INVARIANT_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
+SCALE_SPREAD = 15
 # N % 256 != 0. On 256 CUs the heuristic picked full_tile_N kernels in this M sweep
 # before it skipped them: at N=2176, 192x256 from M=4128, and without the persistent
 # kernel 224x256 from 5472 and 256x256 from 6304.
@@ -481,22 +482,24 @@ def test_gemm_splitk(dtype, M, N, K, log2_k_split):
 
 def operands_by_m(dtype, M_max, N, K):
     """The gemm_a4w4 operands of the first M of M_max rows, quantized for that M, and
-    the torch reference of all M_max rows."""
+    the torch reference of all M_max rows. B is random fp4 codes with e8m0 scales
+    127 +- SCALE_SPREAD: randn quantized per 1x32 sums exactly in fp32 in any K order,
+    so bitwise checks with it can't see the order change."""
     quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
     x = torch.randn((M_max, K), dtype=dtype)
-    w = torch.randn((N, K), dtype=dtype)
-    _, x_scales = quant_func(x, shuffle=False)
-    _, w_scales = quant_func(w, shuffle=False)
-    w, w_scales_shuffle = quant_func(w, shuffle=True)
+    xq, x_scales = quant_func(x, shuffle=False)
+    w = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8).view(xq.dtype)
+    w_scales = torch.randint(
+        127 - SCALE_SPREAD, 128 + SCALE_SPREAD, (N, K // 32), dtype=torch.uint8
+    )
+    w_scales_shuffle = fp4_utils.e8m0_shuffle(w_scales.view(x_scales.dtype))
     wshuffle = shuffle_weight(w, layout=(16, 16))
 
     def args(M):
         xq, xs = quant_func(x[:M], shuffle=True)
         return xq, wshuffle, xs, w_scales_shuffle
 
-    ref = run_torch(
-        args(M_max)[0], w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtype
-    )
+    ref = run_torch(args(M_max)[0], w, x_scales.view(torch.uint8), w_scales, dtype)
     return args, ref
 
 
