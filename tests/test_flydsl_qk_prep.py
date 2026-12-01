@@ -95,6 +95,9 @@ def test_operand_layouts():
     # A host that applies no column scales.
     columns = WAN.pack_columns(None, bias, roles, heads, n=3 * role)
     assert torch.equal(columns, torch.cat(expected[1:]))
+    # Nothing per column: no scales, no bias and no column vectors.
+    rope_only = PrepSpec("none", "interleaved", False, False)
+    assert rope_only.pack_columns(None, None, [{}], heads, n=role) is None
     cos, sin = torch.rand(3, 64), torch.rand(3, 64)
     assert torch.equal(
         WAN.pack_tables({"cos": cos, "sin": sin}), torch.cat((cos, sin), dim=1)

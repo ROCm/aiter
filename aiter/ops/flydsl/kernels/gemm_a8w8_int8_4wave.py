@@ -882,7 +882,14 @@ def compile_int8_gemm_4w(
             # workgroup counts on an epilogue before it, so the first block also
             # waits for tile 1 here.
             block0 = fx.Int32(fx.block_idx.x)
-            coords = list(block_coords(block0, role))
+            first = block0
+            if const_expr(roles > 1):
+                # The roles grid is num_cu workgroups whatever the role's block count, and
+                # the swizzled order maps a block past the role to arbitrary coordinates,
+                # even negative ones. A workgroup without a block of the role prefetches
+                # the role's last block instead; the loop below then runs none for it.
+                first = (block0 < block_end).select(block0, block_end - 1)
+            coords = list(block_coords(first, role))
             voffsets = ([], [])
             for _, operand, emit in voffset_ops():
                 voffsets[operand].append(emit(coords))

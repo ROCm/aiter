@@ -439,6 +439,10 @@ class PrepSpec:
         role (one for a single projection; Q and K of a fused Q/K/V weight), a dict of the
         column vectors by name, ``[heads * 128]`` or one head's ``[128]``; the roles after
         them (V) take ones. Each vector is multiplied by its gain (``gains``).
+
+        Returns None when there is nothing per column (no scales, no bias and no column
+        vectors): the epilogue then reads no column operand, and the host passes any FP32
+        tensor in its place.
         """
         parts = [] if scales is None else [scales.float().reshape(-1)]
         n = n if scales is None else scales.numel()
@@ -452,6 +456,8 @@ class PrepSpec:
             if rest:
                 device = vectors[0].device
                 parts.append(torch.ones(rest * heads * HEAD_DIM, device=device))
+        if not parts:
+            return None
         return torch.cat(parts).contiguous()
 
     def pack_tables(self, tables):

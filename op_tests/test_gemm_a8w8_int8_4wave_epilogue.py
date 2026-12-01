@@ -293,6 +293,73 @@ def test_roles_under_a_skewed_block_order():
 
 
 @torch.no_grad()
+def test_roles_on_an_underfilled_grid():
+    """Two roles of 8 blocks each on 16 workgroups, at M = 1793. The swizzled order has
+    no block for workgroup 15's index (its group has no rows left), so its prologue
+    prefetches a block of the role instead."""
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
+    from aiter.ops.flydsl.kernels.gemm_hooks import GemmHooks
+    from aiter.ops.flydsl.kernels.qk_prep import PrepSpec
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    m, k, roles, role_cols, num_cu = 1793, 512, 2, 256, 16
+    spec = PrepSpec("rms_across_heads", "interleaved", True, False, eps=EPS)
+    case = _case(m, roles * role_cols, k, True, seed=23)
+    params = {"weight": case["params"]["weight"][:role_cols]}
+    columns = spec.pack_columns(
+        case["w_scale"], case["bias"], [params], role_cols // HEAD
+    )
+    tables = spec.pack_tables(case["tables"])
+    out = torch.full(
+        (roles, m, role_cols), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    partials = torch.full(
+        (2, m, roles * role_cols // HEAD), float("nan"), device="cuda"
+    )
+    aux = torch.zeros(16, dtype=torch.int32, device="cuda")
+    kernel = compile_int8_gemm_4w(
+        K=k,
+        num_cu=num_cu,
+        prep=spec,
+        roles=roles,
+        role_cols=role_cols,
+        hooks=GemmHooks(key="underfilled"),
+    )
+    _run_compiled(
+        kernel,
+        case["x"].view(-1),
+        case["w_shuffled"].view(-1),
+        out.view(-1),
+        case["x_scale"].view(-1),
+        columns,
+        tables.view(-1),
+        partials.view(-1),
+        aux.data_ptr(),
+        *([0] * 6),
+        m,
+        roles * role_cols,
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    torch.cuda.synchronize()
+
+    acc = _projection(case)
+    stored_q, sums, maxima_q = _reference(
+        acc[:, :role_cols], spec, params, case["tables"]
+    )
+    stored_v, _, maxima_v = _reference(acc[:, role_cols:])
+    heads = role_cols // HEAD
+    _check(stored_q, out[0], 2**-7, "role 0")
+    _check(stored_v, out[1], 2**-7, "role 1")
+    _check(sums, partials[0, :, :heads], 1e-5, "role 0 row partials", atol=0)
+    _check(maxima_q, partials[1, :, :heads], 2**-7, "role 0 head maxima")
+    _check(maxima_v, partials[1, :, heads:], 2**-7, "role 1 head maxima")
+    blocks = -(-m // 256) * (role_cols // 256)
+    assert aux[:roles].tolist() == [blocks] * roles
+
+
+@torch.no_grad()
 def test_first_block_and_role_end_hooks_run_once_per_workgroup():
     """No-op first-block and role-end hooks count their calls per workgroup. With 8
     blocks per role on 16 workgroups, the first-block hook runs once on each workgroup

@@ -31,7 +31,10 @@ What the host provides
       the role (per-head maxima and row-factor partials, and optional per-column maxima).
     - Block counters: one Int32 per role at ``aux + 4 * role``. Thread 0 of the workgroup
       adds 1 per block with an agent-scope release, after every wave's stores of the block
-      and the tile hook have completed. The host never resets the counters: a caller that
+      and the tile hook have completed. Nothing waits for the add itself, and the hooks
+      after it start without a barrier: only thread 0 is ordered after its own adds. Any
+      other thread, of this workgroup or another, sees a count once an acquire load
+      observes it, as a spin-wait does. The host never resets the counters: a caller that
       reuses ``aux`` across calls waits for ``call * blocks_per_role``.
     - Order: each workgroup takes its blocks of role 0, then role 1, and so on. All of its
       blocks of a role are counted before its first block of the next role starts.
@@ -50,12 +53,14 @@ When each hook runs
     the waves have met at a barrier; before the block is counted. A hook that writes global
     memory waits for its stores (vmcnt 0) and meets the other waves at a barrier before
     returning, so the count's release covers them.
-    ``first_block(role, aux, args, c_m)``: roles 1 and later, right after the workgroup's
-    first block of the role is counted. It runs only on workgroups with a block of the role
-    (at M = 1184 and role_cols = 5120, 156 of 256 workgroups have none). Work deferred from
-    the previous role (its quantize and copies) runs here, under the role's blocks.
-    ``role_end(role, aux, args, c_m)``: every workgroup, after its last block of the role is
-    counted and its loads have drained, including a workgroup with no block of the role.
+    ``first_block(role, aux, args, c_m)``: roles 1 and later, right after thread 0 counts
+    the workgroup's first block of the role (see Block counters). It runs only on
+    workgroups with a block of the role (at M = 1184 and role_cols = 5120, 156 of 256
+    workgroups have none). Work deferred from the previous role (its quantize and copies)
+    runs here, under the role's blocks.
+    ``role_end(role, aux, args, c_m)``: every workgroup, after thread 0 counts its last
+    block of the role and its loads have drained, including a workgroup with no block of
+    the role.
 
 Rules for hooks
     - Hooks are FlyDSL functions traced into the kernel (``@flyc.jit``); the host does not
@@ -172,8 +177,9 @@ def make_host_steps(hooks):
 
     ``after_block(role, aux, args, c_m, row_base, col_base, block, block0)``, right after
     the block's stores are issued: waits for every wave's stores of the block (vmcnt 0)
-    and meets the waves at a barrier, then runs the tile hook, counts the block and, for
-    the workgroup's first block of a role after the first, runs the first-block hook.
+    and meets the waves at a barrier, then runs the tile hook, counts the block (thread 0's
+    release add, with no barrier after it) and, for the workgroup's first block of a role
+    after the first, runs the first-block hook.
     ``end_role(role, aux, args, c_m)``, after the workgroup's last block of the role once
     its loads have drained: the role-end hook.
     """
