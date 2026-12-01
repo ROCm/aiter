@@ -97,11 +97,9 @@ from .transport import (
     _i32_to_bytes,
     _lds_free,
     _load_flag,
-    _load_peers,
     _release_inbox,
     _store_flag_peer,
     _store_v4i32_peer,
-    _to_sgpr_i64,
     fanout_quad,
     fanout_stripes,
     make_pack_storage,
@@ -368,7 +366,6 @@ def make_quick_allreduce_mesh_kernel(
         num_tiles: fx.Int32,
         inp_ptr: fx.Int64,
         out_ptr: fx.Int64,
-        peer_ptrs: fx.Int64,
         colors_ptr: fx.Int64,
         n_blocks: fx.Int32,
         res_in_ptr: fx.Int64,
@@ -378,6 +375,14 @@ def make_quick_allreduce_mesh_kernel(
         w_bias: fx.Float32,
         q_ptr: fx.Int64,
         q_scale_ptr: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
         divisor: fx.Float32 = fx.Float32(DEFAULT_DIVISOR),  # noqa: B008
     ):
         _clamp_fp16_overflow()
@@ -413,10 +418,9 @@ def make_quick_allreduce_mesh_kernel(
         lds = allocator.allocate(PackStorage).peek()
         pack = lds.pack.view(pack_layout)
         smem_ptr = lds.pack.ptr
-        peers = _load_peers(peer_ptrs, world_size)
-        peer_vec = fx.Vector.from_elements(peers, dtype=fx.Int64)
-        inbox = _buffer_ptr(_to_sgpr_i64(peer_vec[rank]), T.i32, 4)
-        inbox_base = peers[self_rank]
+        peers = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7][:world_size]
+        self_inbox = peers[self_rank]
+        inbox = _buffer_ptr(self_inbox, T.i32, 4)
 
         def _push_base(j):
             """Inbox base of destination *j*, a lane-varying ``push_peers`` index."""
@@ -682,7 +686,7 @@ def make_quick_allreduce_mesh_kernel(
                 elem = _sub_tile_i32(phase, spin_src, fx.Int32(0)) + fx.Int32(
                     release_i32_off
                 )
-                _wait_flag(peer_vec[rank] + _i32_to_bytes(elem), color)
+                _wait_flag(self_inbox + _i32_to_bytes(elem), color)
             gpu.barrier()
             # Unconditional and after the join. Only `tid < n_push` spun,
             # so scoping the acquire to the spin would leave the other waves
@@ -833,7 +837,7 @@ def make_quick_allreduce_mesh_kernel(
             )
             if const_expr(knobs.recv_order == "per_source"):
                 first = lamport_first_reads(inbox, offs)
-                addrs = lamport_addrs(inbox_base, offs)
+                addrs = lamport_addrs(self_inbox, offs)
                 span = len(offs) // n_push
 
                 def _fetch(src):
@@ -852,7 +856,7 @@ def make_quick_allreduce_mesh_kernel(
                     }
 
                 return _LazyPolled(_fetch, lambda: _lamport_rearm(rearm))
-            got = lamport_poll(inbox, inbox_base, offs, knobs.poll_sleep)
+            got = lamport_poll(inbox, self_inbox, offs, knobs.poll_sleep)
             _lamport_rearm(rearm)
             return {
                 key: (words, _scale_from_word(c, word, pair_in_slot))
@@ -1137,7 +1141,14 @@ def make_quick_allreduce_mesh_kernel(
         num_tiles: fx.Int32,
         inp_ptr: fx.Int64,
         out_ptr: fx.Int64,
-        peer_ptrs: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
         colors_ptr: fx.Int64,
         grid_x: fx.Int32,
         divisor: fx.Float32 = fx.Float32(DEFAULT_DIVISOR),  # noqa: B008
@@ -1149,7 +1160,6 @@ def make_quick_allreduce_mesh_kernel(
             num_tiles,
             inp_ptr,
             out_ptr,
-            peer_ptrs,
             colors_ptr,
             grid_x,
             fx.Int64(0),
@@ -1159,6 +1169,14 @@ def make_quick_allreduce_mesh_kernel(
             fx.Float32(0.0),
             fx.Int64(0),
             fx.Int64(0),
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
             divisor,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(
@@ -1174,7 +1192,14 @@ def make_quick_allreduce_mesh_kernel(
         num_tiles: fx.Int32,
         inp_ptr: fx.Int64,
         out_ptr: fx.Int64,
-        peer_ptrs: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
         colors_ptr: fx.Int64,
         grid_x: fx.Int32,
         res_in_ptr: fx.Int64,
@@ -1192,7 +1217,6 @@ def make_quick_allreduce_mesh_kernel(
             num_tiles,
             inp_ptr,
             out_ptr,
-            peer_ptrs,
             colors_ptr,
             grid_x,
             res_in_ptr,
@@ -1202,6 +1226,14 @@ def make_quick_allreduce_mesh_kernel(
             w_bias,
             q_ptr,
             q_scale_ptr,
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
             fx.Float32(DEFAULT_DIVISOR),
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(
@@ -1257,5 +1289,6 @@ def make_quick_allreduce_mesh_kernel(
         "knobs": knobs,
         # Byte every inbox byte starts as: the Lamport sentinel, or 0.
         "inbox_fill": LAMPORT_FILL_BYTE if lamport else 0,
+        "device_colors": True,
         **epilogue.spec(),
     }

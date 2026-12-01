@@ -141,11 +141,9 @@ from .transport import (
     _i32_to_bytes,
     _lds_free,
     _load_flag,
-    _load_peers,
     _release_inbox,
     _store_flag_peer,
     _store_v4i32_peer,
-    _to_sgpr_i64,
     fanout_quad,
     fanout_stripes,
     make_pack_storage,
@@ -373,7 +371,14 @@ def make_quick_allreduce_hier_kernel(
         num_tiles: fx.Int32,
         inp_ptr: fx.Int64,
         out_ptr: fx.Int64,
-        peer_ptrs: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
         colors_ptr: fx.Int64,
         n_blocks: fx.Int32,
     ):
@@ -401,11 +406,11 @@ def make_quick_allreduce_hier_kernel(
             for c in (rs, xc, ag)
         }
 
-        peers = _load_peers(peer_ptrs, world_size)
+        peers = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7][:world_size]
         self_base = peers[self_rank]
         partner_base = peers[partner]
         next_base = peers[nxt]
-        inbox = _buffer_ptr(_to_sgpr_i64(self_base), T.i32, 4)
+        inbox = _buffer_ptr(self_base, T.i32, 4)
 
         ep = epilogue.bind(
             tid=tid,
@@ -1160,7 +1165,14 @@ def make_quick_allreduce_hier_kernel(
         num_tiles: fx.Int32,
         inp_ptr: fx.Int64,
         out_ptr: fx.Int64,
-        peer_ptrs: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
         colors_ptr: fx.Int64,
         grid_x: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
@@ -1171,7 +1183,14 @@ def make_quick_allreduce_hier_kernel(
             num_tiles,
             inp_ptr,
             out_ptr,
-            peer_ptrs,
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
             colors_ptr,
             grid_x,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
