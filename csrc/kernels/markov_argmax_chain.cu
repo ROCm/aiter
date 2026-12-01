@@ -25,7 +25,9 @@
 // does not run included), so a slot can only carry the current tag if this launch wrote it,
 // whatever K the previous launches ran. The waits are bounded: a workgroup that never becomes
 // resident (other work holding CUs) cannot hang the launch, it sets bit k of `err` for a step k
-// whose wait gave up, and that step's ids are not to be trusted.
+// whose wait gave up. The waiting workgroup then reduces with the stale slot and carries its own
+// winner on, so a wrong x_{k+1} (possibly different per workgroup) feeds every later step, whose
+// waits may succeed with their bits clear: any set bit k invalidates ids[k+1:] and rows_out[k+1:].
 
 #include "aiter_tensor.h"
 

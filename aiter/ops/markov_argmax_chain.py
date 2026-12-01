@@ -20,10 +20,12 @@ chain); the argmax takes the lowest id among equal maxima, never a NaN, and
 id 0 for a step without a non-NaN logit.
 
 The exchange needs every workgroup resident at once. Its waits are bounded so
-that other work holding CUs cannot hang the launch: a wait that gives up sets
-bit ``k`` of ``workspace.err`` and step ``k``'s ids are not to be trusted.
-``err`` is sticky; the caller reads it (without synchronizing, if it likes)
-and clears it.
+that other work holding CUs cannot hang the launch: a wait of step ``k`` that
+gives up sets bit ``k`` of ``workspace.err``. Any set bit ``k`` invalidates
+``ids[k + 1:]`` and ``rows_out[k + 1:]``: the workgroup goes on with a possibly
+wrong ``x_{k+1}`` (not necessarily the same in every workgroup), which feeds
+every later step, and those steps' own bits may stay clear. ``err`` is sticky;
+the caller reads it (without synchronizing, if it likes) and clears it.
 """
 
 import functools
@@ -137,7 +139,8 @@ class MarkovArgmaxChainWorkspace(NamedTuple):
     ``slots``: ``[max_steps, num_workgroups]`` int64, the exchange slots; its
     column count is the grid. Zeroed once, then kept: each launch reads the
     tag of the one before from it. ``err``: ``[1]`` int32, bit ``k`` set when
-    a wait of step ``k`` gave up; sticky until the caller clears it.
+    a wait of step ``k`` gave up, which invalidates ``ids[k + 1:]`` and
+    ``rows_out[k + 1:]``; sticky until the caller clears it.
 
     One launch at a time: launches sharing a workspace must be ordered (one
     stream, or synchronized).
