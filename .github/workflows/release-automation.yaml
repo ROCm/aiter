@@ -189,6 +189,14 @@ jobs:
               git tag "${release_tag}" "${branch_commit}"
               git push origin "refs/tags/${release_tag}"
               tag_exists=true
+
+              # The App's push starts a release run with the workflows at the tag.
+              if [ "${release_branch}" = "release/${base_tag}" ] &&
+                 git diff --quiet HEAD "${branch_commit}" -- \
+                   .github/workflows/release-automation.yaml .github/workflows/aiter-release.yaml; then
+                should_run=false
+                skip_reason="The tag push for ${release_tag} will build and publish the wheels."
+              fi
             fi
           fi
 
@@ -233,7 +241,7 @@ jobs:
             exit 1
           fi
 
-          if [ "${EVENT_NAME}" != "push" ] && [ "${FORCE_REBUILD}" != "true" ]; then
+          if [ "${should_run}" = "true" ] && [ "${EVENT_NAME}" != "push" ] && [ "${FORCE_REBUILD}" != "true" ]; then
             published_wheels="$(gh release view "${release_tag}" --json assets --jq '[.assets[].name | select(endswith(".whl"))] | length' 2>/dev/null || echo 0)"
             if [ "${published_wheels}" -ge "${EXPECTED_WHEEL_COUNT}" ]; then
               should_run=false
