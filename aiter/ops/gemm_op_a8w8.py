@@ -777,6 +777,11 @@ def gemm_a8w8_ASM(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[-1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the asm kernel launch below.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
     kernelName = ""
     asm_config = None
     if x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32:
@@ -824,6 +829,11 @@ def gemm_a8w8_CK(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[-1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the CK kernel launch below.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
 
     q_dtype_w = WQ.dtype if WQ.dtype in [dtypes.fp8, dtypes.i8] else dtypes.i8
     ck_config = get_GEMM_config_with_quant_type(
@@ -1101,6 +1111,12 @@ def _gemm_a8w8_bpreshuffle_into(
     k = XQ.shape[-1]
     w_k = WQ.shape[-1]
     dtype = Y.dtype
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup below (gemm_a8w8_bpreshuffle_out already does this itself,
+        # so this mainly protects gemm_a8w8_bpreshuffle).
+        return Y
     is_int8 = XQ.dtype == dtypes.i8
 
     config = _bpreshuffle_config(XQ, WQ)
@@ -1909,6 +1925,11 @@ def _gemm_a8w8_blockscale_native(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before any of the
+        # branches below reach a tuned lookup or a kernel launch.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
     if isBpreshuffled:
         if is_group32:
             assert (
@@ -2181,6 +2202,12 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before any of the
+        # branches below reach a tuned lookup or a kernel launch.
+        return Y
 
     if scales_preshuffled:
         # The 8-wave kernel of the tuned row, on scales it reads as given: a
@@ -2627,6 +2654,12 @@ def gemm_a8w8_blockscale_abpreshuffle(
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the arch
+        # check, the tuned lookup and the kernel launch below.
+        return Y
 
     if not (
         is_gfx1250_family(get_gfx())
@@ -3241,6 +3274,11 @@ def gemm_a8w8_mxfp8(
         raise NotImplementedError(
             f"gfx1250 a8w8 MXFP8 GEMM requires N%16==0, got N={N}"
         )
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the preshuffle guard below, which is moot for M=0.
+        return torch.empty((0, N), dtype=dtype, device=A.device)
     if a_preshuffle and M % 2 != 0:  # A (m/2,k/128) preshuffle
         raise NotImplementedError(
             f"gfx1250 a8w8 MXFP8 GEMM a_preshuffle requires M%2==0, got M={M}"
