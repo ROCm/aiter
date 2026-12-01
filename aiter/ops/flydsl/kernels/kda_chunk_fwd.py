@@ -541,13 +541,17 @@ def compile_intra(
                 _row_st(_vflat(gc, hk, 4), r * (H * K), c0, g_r, fx.Float32)
             # qg / kg now, while the rows are in registers: nothing after this
             # keeps q_r / k_r / g_r alive through the MFMA tiles.
-            qg_r, kg_r = [], []
+            # beta k exp2(g) too, from the bf16 k the MFMA tiles use; it waits in
+            # registers for the transposed store after the tiles.
+            qg_r, kg_r, kb_r = [], [], []
             for m in range_constexpr(NE // 4):
                 gl4 = lds_ld4(s_g4, _swz(nvalid - 1, c0 + 4 * m, K))
                 for vi in range_constexpr(4):
                     e = 4 * m + vi
-                    qg_r.append(q_r[e] * _exp2(g_r[e]))
+                    eg = _exp2(g_r[e])
+                    qg_r.append(q_r[e] * eg)
                     kg_r.append(k_r[e] * _exp2(gl4[vi] - g_r[e]))
+                    kb_r.append(k_r[e].to(BF).to(fx.Float32) * beta_r * eg)
             if rv:
                 _row_st(_vflat(qg, hk, 8), r * (H * K), c0, qg_r, BF)
                 _row_st(_vflat(kg, hk, 8), r * (H * K), c0, kg_r, BF)
@@ -557,60 +561,72 @@ def compile_intra(
             lr = lane % 16
             lk = (lane // 16) * 4
             aqk_v = _flat(Aqk, hb * BT)
+            aqk_v4 = _vflat(Aqk, hb * BT, 4)
+            s_l4 = _lds4(lds.l, BT * BT)
             s_x4 = s_g4
 
             # Off-diagonal 16x16 tiles (I > J) on MFMA. The decay splits at
             # gn = g[end of block J]: exp2(g_i - gn) and exp2(gn - g_j) are both
             # <= 1 there, so the bf16 operands neither overflow nor need masking.
-            # The six tiles take two rounds: (1,0) (2,0) (2,1) (3,0) on waves
-            # 0..3, then (3,1) (3,2) on waves 0 and 1.
+            # Tiles of one block column J share gn and the B operand, so a wave
+            # takes them together: (1,0) (2,0) on wave 0, (2,1) (3,1) on wave 1,
+            # (3,0) on wave 2 and (3,2) on wave 3.
             ia = wave * 16 + lr  # A-operand row
 
-            def _offdiag_tile(tI, tJ):
-                ra = tI * 16 + lr  # A-operand row
+            def _offdiag_tiles(tIs, tJ):
                 jb = tJ * 16 + lr  # B-operand row (column j of the tile)
                 gn_row = _min(tJ * 16 + 15, nvalid - 1)
-                acc_q = _zero4()
-                acc_k = _zero4()
+                accs = [[_zero4(), _zero4()] for _ in tIs]
                 for kt in range_constexpr(K // 16):
                     kc = kt * 16 + lk
                     gn = lds_ld4(s_g4, _swz(gn_row, kc, K))
-                    gi = lds_ld4(s_g4, _swz(ra, kc, K))
-                    qi = lds_ld4(s_q4, _swz(ra, kc, K), BF)
-                    ki = lds_ld4(s_k4, _swz(ra, kc, K), BF)
                     gj = lds_ld4(s_g4, _swz(jb, kc, K))
                     kj = lds_ld4(s_k4, _swz(jb, kc, K), BF)
-                    # min(., 0) only bites on padded rows (g = 0), where it keeps inf * 0 out.
-                    di = [
-                        _exp2(_min(gi[vi] - gn[vi], _zero())) for vi in range_constexpr(4)
-                    ]
                     bj = _bf4(
                         [kj[vi] * _exp2(gn[vi] - gj[vi]) for vi in range_constexpr(4)]
                     )
-                    acc_q = _mfma(
-                        _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]), bj, acc_q
+                    for n in range_constexpr(len(tIs)):
+                        ra = tIs[n] * 16 + lr  # row i of the tile
+                        gi = lds_ld4(s_g4, _swz(ra, kc, K))
+                        qi = lds_ld4(s_q4, _swz(ra, kc, K), BF)
+                        ki = lds_ld4(s_k4, _swz(ra, kc, K), BF)
+                        # min(., 0) only bites on padded rows (g = 0), where it keeps inf * 0 out.
+                        di = [
+                            _exp2(_min(gi[vi] - gn[vi], _zero()))
+                            for vi in range_constexpr(4)
+                        ]
+                        accs[n][0] = _mfma(
+                            bj,
+                            _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]),
+                            accs[n][0],
+                        )
+                        accs[n][1] = _mfma(
+                            bj,
+                            _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]),
+                            accs[n][1],
+                        )
+                # Operands swapped (the tile transposed): lane (lr, lk) holds row
+                # i = 16 tI + lr, columns j0 .. j0 + 3.
+                j0 = tJ * 16 + lk
+                for n in range_constexpr(len(tIs)):
+                    acc_q, acc_k = accs[n]
+                    i = tIs[n] * 16 + lr
+                    beta_i = lds_ld(s_b, bix(i))
+                    lds_st4(
+                        s_l4, _swz(i, j0, BT), [acc_k[vi] * beta_i for vi in range_constexpr(4)]
                     )
-                    acc_k = _mfma(
-                        _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]), bj, acc_k
-                    )
-                for vi in range_constexpr(4):
-                    i = tI * 16 + lk + vi
-                    j = tJ * 16 + lr
-                    lds_st(s_l, _swz(i, j, BT), acc_k[vi] * lds_ld(s_b, bix(i)))
                     if i < nvalid:
-                        stg(aqk_v, i * (H * BT) + j, acc_q[vi] * scale, AQN)
+                        stg_n(
+                            aqk_v4,
+                            i * (H * BT) + j0,
+                            [acc_q[vi] * scale for vi in range_constexpr(4)],
+                            AQN,
+                        )
 
-            for rnd in range_constexpr(2):
-                if const_expr(rnd == 0):
-                    tI = fx.Int32(1) + (wave + 1) // 2
-                    tJ = (wave == 2).select(fx.Int32(1), fx.Int32(0))
-                    t_on = wave < 4
-                else:
-                    tI = fx.Int32(3)
-                    tJ = wave + 1
-                    t_on = wave < 2
-                if t_on:
-                    _offdiag_tile(tI, tJ)
+            if wave < 2:
+                _offdiag_tiles([wave + 1, wave + 2], wave)
+            else:
+                _offdiag_tiles([fx.Int32(3)], (wave - 2) * 2)
 
             if const_expr(diag_mfma):
                 # Diagonal tiles on MFMA, decay split at the block's middle row:
@@ -637,26 +653,33 @@ def compile_intra(
                         ]
                     )
                     acc_q = _mfma(
-                        _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]), bj, acc_q
+                        bj, _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]), acc_q
                     )
                     acc_k = _mfma(
-                        _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]), bj, acc_k
+                        bj, _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]), acc_k
                     )
-                for vi in range_constexpr(4):
-                    i = wave * 16 + lk + vi
-                    j = wave * 16 + lr
-                    lds_st(
-                        s_l,
-                        _swz(i, j, BT),
-                        _sel(j < i, acc_k[vi] * lds_ld(s_b, bix(i)), _zero()),
+                # Transposed as the off-diagonal tiles: row i, columns j0 .. j0 + 3.
+                i = wave * 16 + lr
+                j0 = wave * 16 + lk
+                beta_i = lds_ld(s_b, bix(i))
+                lds_st4(
+                    s_l4,
+                    _swz(i, j0, BT),
+                    [
+                        _sel(j0 + vi < i, acc_k[vi] * beta_i, _zero())
+                        for vi in range_constexpr(4)
+                    ],
+                )
+                if i < nvalid:
+                    stg_n(
+                        aqk_v4,
+                        i * (H * BT) + j0,
+                        [
+                            _sel(j0 + vi <= i, acc_q[vi] * scale, _zero())
+                            for vi in range_constexpr(4)
+                        ],
+                        AQN,
                     )
-                    if i < nvalid:
-                        stg(
-                            aqk_v,
-                            i * (H * BT) + j,
-                            _sel(j <= i, acc_q[vi] * scale, _zero()),
-                            AQN,
-                        )
             else:
                 # Diagonal tiles in fp32 with the exact pairwise decay: wave I, row
                 # 16I + lane // 4, columns 16I + lane % 4 + 4p.
@@ -701,13 +724,6 @@ def compile_intra(
                     if j // 16 > r // 16:
                         stg(aqk_v, r * (H * BT) + j, _zero(), fx.Float32)
 
-            # beta k exp2(g), rebuilt from the LDS tiles (the MFMA operands use
-            # the same bf16 k).
-            kb_r = []
-            for m in range_constexpr(NE // 4):
-                k4 = lds_ld4(s_k4, _swz(r, c0 + 4 * m, K), BF)
-                g4 = lds_ld4(s_g4, _swz(r, c0 + 4 * m, K))
-                kb_r += [k4[vi] * beta_r * _exp2(g4[vi]) for vi in range_constexpr(4)]
             vb_r = [
                 x * beta_r
                 for x in _row_ld(_vflat(v, hk, 128 // _bits(VN)), row, c0, rv, VN)
@@ -787,12 +803,12 @@ def compile_intra(
             if rv and const_expr(not compact):
                 akk_v4 = _vflat(Akk, hb * BT, 4)
                 for m in range_constexpr(4):
-                    j0 = seg * 16 + 4 * m
-                    x4 = lds_ld4(s_x4, _swz(r, j0, BT))
+                    ja = seg * 16 + 4 * m
+                    x4 = lds_ld4(s_x4, _swz(r, ja, BT))
                     stg_n(
                         akk_v4,
-                        r * (H * BT) + j0,
-                        [_sel(j0 + vi <= r, x4[vi], _zero()) for vi in range_constexpr(4)],
+                        r * (H * BT) + ja,
+                        [_sel(ja + vi <= r, x4[vi], _zero()) for vi in range_constexpr(4)],
                         fx.Float32,
                     )
 
@@ -807,23 +823,24 @@ def compile_intra(
                 c = nt * 16 + lr
                 acc_w = _zero4()
                 acc_u = _zero4()
+                # Operands swapped (w^T = kb^T X^T): lane (lr, lk) gets row
+                # 16 wave + lr, columns c .. c + 3, so the staging is 64-bit.
                 for jt in range_constexpr(BT // 16):
                     tj = jt * 16 + lk
                     acc_w = _mfma(
-                        xa[jt], _bf4(list(lds_ld4(s_q4, _swz(c, tj, BT), BF))), acc_w
+                        _bf4(list(lds_ld4(s_q4, _swz(c, tj, BT), BF))), xa[jt], acc_w
                     )
                     acc_u = _mfma(
-                        xa[jt], _bf4(list(lds_ld4(s_k4, _swz(c, tj, BT), BF))), acc_u
+                        _bf4(list(lds_ld4(s_k4, _swz(c, tj, BT), BF))), xa[jt], acc_u
                     )
                 accs_w.append(acc_w)
                 accs_u.append(acc_u)
             # Stage w / u row-major in the (now dead) kb / vb tiles for 128-bit stores.
             gpu.barrier()
             for nt in range_constexpr(K // 16):
-                for vi in range_constexpr(4):
-                    o = _swz(wave * 16 + lk + vi, nt * 16 + lr, K)
-                    lds_st(s_q, o, accs_w[nt][vi], BF)
-                    lds_st(s_k, o, accs_u[nt][vi], BF)
+                o4 = _swz(wave * 16 + lr, nt * 16 + lk, K)
+                lds_st_n(s_q4, o4, [accs_w[nt][vi] for vi in range_constexpr(4)], BF)
+                lds_st_n(s_k4, o4, [accs_u[nt][vi] for vi in range_constexpr(4)], BF)
             gpu.barrier()
             if rv:
                 w_v8 = _vflat(w, hk, 8)
