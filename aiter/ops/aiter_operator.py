@@ -45,7 +45,7 @@ binary_mul_build_args = partial(cmdGenFunc, "mul")
 binary_div_build_args = partial(cmdGenFunc, "div")
 
 
-# binary_scalar's op values; BINARY_SCALAR_ADD / _SUB / _MUL in csrc/include/aiter_operator.h
+# binary_host_scalar's op values; BINARY_SCALAR_ADD / _SUB / _MUL in csrc/include/aiter_operator.h
 # must match. div has none: it runs as mul by the reciprocal.
 _BINARY_SCALAR_ADD = 0
 _BINARY_SCALAR_SUB = 1
@@ -56,6 +56,11 @@ _BINARY_SCALAR_OPS = {
     _BINARY_SCALAR_SUB: "sub",
     _BINARY_SCALAR_MUL: "mul",
 }
+# binary_host_scalar's results; BINARY_SCALAR_DECLINED / _DONE / _BUILD_FLUSHES in
+# csrc/include/aiter_operator.h must match
+_BINARY_SCALAR_DECLINED = 0
+_BINARY_SCALAR_DONE = 1
+_BINARY_SCALAR_BUILD_FLUSHES = 2
 
 
 def binary_scalar_build_args(input: Tensor, op: int, *_args) -> dict[str, Any]:
@@ -165,43 +170,56 @@ def _div_kernel_(input: Tensor, other: Tensor) -> bool: ...
 
 @compile_ops(
     MD_NAME,
-    fc_name="binary_scalar",
+    fc_name="binary_host_scalar",
     develop=True,
     gen_func=binary_scalar_build_args,
     gen_fake=binary_scalar_fake_shape,
 )
 def _binary_scalar_kernel(
     input: Tensor, op: int, other: float, output: Tensor
-) -> bool: ...
+) -> int: ...
 
 
-# (op value, dtype) of the binary modules found without the binary_scalar binding. The JIT loads a
-# cached module as it is, so one built before the binding existed lacks it, and an imported
-# extension cannot be replaced in the same process: host-scalar calls of that op and dtype run in
-# torch until the cached module is rebuilt. The wrappers test it after _flat_scalar_ok and only
-# while it holds something, so a call that torch takes anyway pays nothing for it.
-_scalar_binding_missing: set[tuple[int, torch.dtype]] = set()
+# (op value, dtype) of the binary modules that take no host scalar for the rest of the process, so
+# the wrappers send those calls to torch without asking the binding:
+# - a module without the binary_host_scalar binding. The JIT loads a cached module as it is, so one
+#   built before the binding existed lacks it, and an imported extension cannot be replaced in the
+#   same process; deleting the cached module has it rebuilt.
+# - a module whose binding answered _BINARY_SCALAR_BUILD_FLUSHES: it was built without
+#   -fno-gpu-flush-denormals-to-zero (aiter/jit/optCompilerConfig.json), and its kernel would read
+#   subnormal inputs and results as zero. Only that answer is remembered; _BINARY_SCALAR_DECLINED
+#   holds for one call.
+# The wrappers test it after _flat_scalar_ok and only while it holds something, so a call that torch
+# takes anyway pays nothing for it.
+_scalar_to_torch: set[tuple[int, torch.dtype]] = set()
 
 
 def _binary_scalar(input: Tensor, op: int, scalar: float, output: Tensor) -> bool:
     try:
-        return _binary_scalar_kernel(input, op, scalar, output)
+        result = _binary_scalar_kernel(input, op, scalar, output)
     except AttributeError as error:
         # only compile_ops' lookup of the binding in the module it loaded
-        if "has no attribute 'binary_scalar'" not in str(error):
+        if "has no attribute 'binary_host_scalar'" not in str(error):
             raise
         stale = getattr(getattr(error, "obj", None), "__file__", None)
-    md_name = _binary_scalar_module_args(op, input.dtype)["md_name"]
-    _scalar_binding_missing.add((op, input.dtype))
-    logger.warning(
-        f"[{md_name}] has no binary_scalar binding: it was built before the binding existed. "
-        f"Host-scalar calls that need it run in torch; delete {stale or 'the cached module'} "
-        "to have it rebuilt."
-    )
-    return False
+        md_name = _binary_scalar_module_args(op, input.dtype)["md_name"]
+        _scalar_to_torch.add((op, input.dtype))
+        logger.warning(
+            f"[{md_name}] has no binary_host_scalar binding: it was built before the binding "
+            "existed. Host-scalar calls that need it run in torch; delete "
+            f"{stale or 'the cached module'} to have it rebuilt."
+        )
+        return False
+    if result == _BINARY_SCALAR_BUILD_FLUSHES:
+        _scalar_to_torch.add((op, input.dtype))
+        return False
+    return result == _BINARY_SCALAR_DONE
 
 
-_FLAT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+# The host-scalar path's dtypes. fp16 runs in torch: torch's fp16 kernels on gfx942 give +0.0 for
+# some zero results whose IEEE sign is negative (-0.0 * 0.5, 1 * -0.0, -2 / inf), and the flat scalar
+# kernel, computing in fp32, keeps the sign.
+_SCALAR_DTYPES = (torch.float32, torch.bfloat16)
 # aiter_tensor_t's limit: torch_to_aiter_pybind (aiter/utility/dtypes.py) asserts on more dimensions
 _MAX_DIMS = 8
 _DIV_RECIPROCAL_IN_DOUBLE = is_torch_equal_or_newer("2.10.0")
@@ -224,7 +242,7 @@ def _flat_scalar_ok(input: Tensor, other: Any) -> bool:
     # as well: the binding's tensor conversion refuses them.
     if (
         isinstance(other, bool)
-        or input.dtype not in _FLAT_DTYPES
+        or input.dtype not in _SCALAR_DTYPES
         or input.ndim > _MAX_DIMS
         or not input.is_contiguous()
         or torch.compiler.is_compiling()
@@ -274,7 +292,7 @@ def _scalar_op(
     op: int, torch_op, input: Tensor, other: Any, reciprocal=False
 ) -> Tensor:
     if _flat_scalar_ok(input, other) and not (
-        _scalar_binding_missing and (op, input.dtype) in _scalar_binding_missing
+        _scalar_to_torch and (op, input.dtype) in _scalar_to_torch
     ):
         try:
             scalar = _host_reciprocal(other) if reciprocal else float(other)
@@ -290,7 +308,7 @@ def _scalar_op_(
     op: int, torch_op_, input: Tensor, other: Any, reciprocal=False
 ) -> Tensor:
     if _flat_scalar_ok(input, other) and not (
-        _scalar_binding_missing and (op, input.dtype) in _scalar_binding_missing
+        _scalar_to_torch and (op, input.dtype) in _scalar_to_torch
     ):
         try:
             scalar = _host_reciprocal(other) if reciprocal else float(other)
@@ -330,8 +348,9 @@ def sub(input: Tensor, other: Tensor | float) -> Tensor:
 
 
 def mul(input: Tensor, other: Tensor | float) -> Tensor:
-    """input * other. Like torch, the result is always a new tensor, also for a host scalar
-    other == 1 (the scalar kernel then writes an exact copy of input)."""
+    """input * other. Like torch, the result is always a new tensor, also for a host
+    scalar other == 1 (for bf16 and fp32 the scalar kernel then writes an exact copy of
+    input)."""
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_MUL, torch.mul, input, other)
     if not other.is_cuda:
@@ -372,10 +391,16 @@ def sub_(input: Tensor, other: Tensor | float) -> Tensor:
 
 
 def mul_(input: Tensor, other: Tensor | float) -> Tensor:
-    """input *= other in place. A host scalar other == 1 on a floating-point input changes
-    nothing, so it launches nothing and returns input."""
+    """input *= other in place. A host scalar other == 1 on a floating-point input other than
+    fp16 changes nothing, so it launches nothing and returns input. fp16 runs in torch, whose
+    fp16 kernel on gfx942 turns -0.0 into +0.0 there (see _SCALAR_DTYPES)."""
     if _is_host_scalar(other):
-        if other == 1 and not isinstance(other, bool) and input.dtype.is_floating_point:
+        if (
+            other == 1
+            and not isinstance(other, bool)
+            and input.dtype.is_floating_point
+            and input.dtype != torch.float16
+        ):
             return input
         return _scalar_op_(_BINARY_SCALAR_MUL, Tensor.mul_, input, other)
     if not other.is_cuda or not _mul_kernel_(input, other):

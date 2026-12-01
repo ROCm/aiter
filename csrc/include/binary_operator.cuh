@@ -1233,14 +1233,6 @@ inline bool binary_flat_partial_overlap(const void* c, const void* p, int64_t nb
     return x != y && (x < y ? y - x : x - y) < (uintptr_t)nbytes;
 }
 
-// Whether x is a subnormal fp32, read from its bits: a floating-point compare would answer
-// differently on a host that treats denormals as zero.
-inline bool binary_is_subnormal(float x)
-{
-    const uint32_t bits = __builtin_bit_cast(uint32_t, x);
-    return (bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0;
-}
-
 // The flat kernels' cache-policy bits are measured on gfx950 and gfx942; other archs keep the
 // general kernels. _FLAT_GFX in aiter/ops/aiter_operator.py must list the same archs.
 inline bool binary_flat_arch_supported()
@@ -2418,13 +2410,13 @@ void binary_operation_process(aiter_tensor_t& input,
 // output = input (op) scalar for a host scalar, output contiguous with input's dtype and shape (it
 // may be input itself, and may not overlap it otherwise). Runs operator_flat_scalar_kernel on a
 // whole number of 16-byte vectors below 2 GiB on a supported arch, streaming where
-// binary_flat_scalar_streams() says so; returns false when it does not apply. A subnormal scalar
-// does not apply: a build that flushes fp32 denormals would read it as zero, where torch applies
-// it as it is.
+// binary_flat_scalar_streams() says so; returns false when it does not apply. fp16 does not apply:
+// torch's fp16 kernels on gfx942 give +0.0 for some zero results whose IEEE sign is negative, and
+// this kernel, computing in fp32, keeps the sign.
 template <typename Operation, class _T0>
 bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& output)
 {
-    if constexpr(!aiter::flat_supported_v<_T0>)
+    if constexpr(!aiter::flat_supported_v<_T0> || std::is_same_v<_T0, _Float16>)
         return false;
     else
     {
@@ -2441,8 +2433,8 @@ bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& 
         void* c              = output.data_ptr();
         const int64_t nbytes = n * (int64_t)sizeof(_T0);
         if(((uintptr_t)a | (uintptr_t)c) % 16 != 0 || nbytes % 16 != 0 ||
-           nbytes >= (int64_t(1) << 31) || aiter::binary_is_subnormal(scalar) ||
-           aiter::binary_flat_partial_overlap(c, a, nbytes) || !aiter::binary_flat_arch_supported())
+           nbytes >= (int64_t(1) << 31) || aiter::binary_flat_partial_overlap(c, a, nbytes) ||
+           !aiter::binary_flat_arch_supported())
             return false;
         const int grid           = (int)((nbytes / 16 + 511) / 512);
         const hipStream_t stream = aiter::getCurrentHIPStream();

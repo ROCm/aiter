@@ -4,7 +4,7 @@
 import argparse
 import itertools
 import time
-from functools import partial
+from functools import cache, partial
 from unittest import mock
 
 import pandas as pd
@@ -107,29 +107,15 @@ INPLACE_OPS = {
 FLAT_GFX = ["gfx950", "gfx942"]
 
 
+@cache
 def keeps_denormals():
-    # whether this build compiles the binary modules with -fno-gpu-flush-denormals-to-zero:
-    # module_aiter_operator in aiter/jit/optCompilerConfig.json asks for it only when every arch
-    # the build targets (GPU_ARCHS, else the native one) is gfx942 or gfx950. Every other build
-    # flushes fp32 denormals to zero, as the binary modules always did; torch keeps them.
+    # whether this build compiles the binary modules with -fno-gpu-flush-denormals-to-zero and
+    # AITER_BINARY_KEEP_DENORMALS: module_aiter_operator in aiter/jit/optCompilerConfig.json asks
+    # for both only when every arch the build targets (GPU_ARCHS, else the native one) is gfx942 or
+    # gfx950. Every other build flushes fp32 denormals to zero, as the binary modules always did, and
+    # runs no flat kernel: tensor pairs run as on main and host scalars in torch.
     flags = get_args_of_build("module_aiter_operator")["flags_extra_hip"]
     return "-fno-gpu-flush-denormals-to-zero" in flags
-
-
-def subnormal_scalar(op, scalar):
-    # whether the fp32 value the flat scalar kernel would apply is subnormal: the scalar, or for
-    # div the reciprocal the wrapper forms. A build that flushes denormals would read it as zero,
-    # so binary_scalar_process leaves these calls to torch in every build.
-    if isinstance(scalar, bool):
-        return False
-    try:
-        value = (
-            aiter_operator._host_reciprocal(scalar) if op == "div" else float(scalar)
-        )
-    except OverflowError:
-        return False
-    value = torch.tensor(value, dtype=torch.float32)
-    return bool(0 < value.abs() < torch.finfo(torch.float32).tiny)
 
 
 # output sizes around the flat kernel's limits: whole 16-byte vectors, and the 1 MiB switch to streaming
@@ -210,7 +196,11 @@ def test_same_shape(case, op, dtype, inplace, rank):
     nbytes = a.numel() * a.element_size()
     gfx = get_gfx_runtime()
     eligible = (
-        gfx in FLAT_GFX and op != "div" and nbytes % 16 == 0 and a.data_ptr() % 16 == 0
+        gfx in FLAT_GFX
+        and keeps_denormals()
+        and op != "div"
+        and nbytes % 16 == 0
+        and a.data_ptr() % 16 == 0
     )
     ref = run_torch(op, a.clone(), b)
     fn = INPLACE_OPS[op] if inplace else OPS[op][0]
@@ -299,38 +289,38 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
             return {"gfx": get_gfx_runtime(), "flat": False, "torch error": True}
         raise AssertionError(f"{msg}torch raises {ref_err!r}, aiter does not")
 
-    unit = op == "mul" and scalar == 1 and not isinstance(scalar, bool)
+    # mul_(x, 1) returns x without a launch, except for fp16, which runs in torch
+    shortcut = (
+        inplace
+        and op == "mul"
+        and scalar == 1
+        and not isinstance(scalar, bool)
+        and dtype != dtypes.fp16
+    )
     gfx = get_gfx_runtime()
     nbytes = x.numel() * x.element_size()
+    # a build that flushes denormals takes no host scalar, and fp16 host scalars run in torch
     expect_flat = (
         gfx in FLAT_GFX
+        and keeps_denormals()
+        and dtype != dtypes.fp16
         and not isinstance(scalar, bool)
-        and not (inplace and unit)
+        and not shortcut
         and 0 < nbytes
         and nbytes % 16 == 0
-        and not subnormal_scalar(op, scalar)
     )
-    # every case that launches a kernel (flat or torch's) re-profiles; mul_(x, 1) and [0] launch
+    # every case that launches a kernel (flat or torch's) re-profiles; the shortcut and [0] launch
     # nothing
-    launches = nbytes > 0 and not (inplace and unit)
+    launches = nbytes > 0 and not shortcut
     fresh = (lambda: partial(fn, x_bits.clone(), scalar)) if launches else None
     out, names = flat_kernels_launched(
         lambda: fn(x, scalar), fresh, label, pattern="operator_flat_scalar_kernel"
     )
-    if unit:
-        # x * 1 is x exactly, so x is accepted as well as torch's result, which may differ in the
-        # sign of zero (torch on gfx942 gives +0.0 for an fp16 -0.0 * 1)
-        try:
-            err = compare(out, ref, msg)
-        except AssertionError:
-            assert_bitwise(out, x_bits, msg)
-            err = 0
-    else:
-        err = compare(out, ref, msg)
+    err = compare(out, ref, msg)
 
     if inplace:
         assert out is x, f"{msg}must return its input"
-        if unit:
+        if shortcut:
             assert_bitwise(x, x_bits, f"{msg}input changed")
     else:
         assert out is not x, f"{msg}returns its input"
@@ -359,14 +349,14 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
 
 
 def test_stale_scalar_module(dtype):
-    """The JIT loads a cached binary module as it is, so one built before binary_scalar existed
+    """The JIT loads a cached binary module as it is, so one built before binary_host_scalar existed
     has no such binding. A host-scalar call then returns torch's result instead of raising, warns
     once, and does not try that module's binding again."""
     name = str(dtype).split(".")[1]
 
     def no_binding(*_args, **_kwargs):
         raise AttributeError(
-            f"module 'module_aiter_mul_{name}_{name}' has no attribute 'binary_scalar'"
+            f"module 'module_aiter_mul_{name}_{name}' has no attribute 'binary_host_scalar'"
         )
 
     shape = HOST_SCALAR_SHAPES[0]
@@ -377,8 +367,10 @@ def test_stale_scalar_module(dtype):
         (aiter.div, torch.div, 3),
         (aiter.mul_, torch.mul, 0.5),
     ]
-    missing = aiter_operator._scalar_binding_missing
+    missing = aiter_operator._scalar_to_torch
     saved = set(missing)
+    # earlier calls may have filled it: a build that flushes denormals answers BUILD_FLUSHES
+    missing.clear()
     try:
         with mock.patch.object(
             aiter_operator, "_binary_scalar_kernel", side_effect=no_binding
@@ -391,11 +383,45 @@ def test_stale_scalar_module(dtype):
         assert_bitwise(
             out, torch_fn(x, s), f"stale module, {fn.__name__} {dtype} {s!r}"
         )
-    # mul and div by a scalar share the mul module, which is tried once; other archs never try it
-    tried = int(get_gfx_runtime() in FLAT_GFX)
+    # mul and div by a scalar share the mul module, which is tried once; other archs and fp16, which
+    # runs in torch, never try it
+    tried = int(get_gfx_runtime() in FLAT_GFX and dtype != dtypes.fp16)
     assert (
         kernel.call_count == tried and warning.call_count == tried
     ), f"stale module {dtype}: {kernel.call_count} binding calls, {warning.call_count} warnings"
+
+
+def test_scalar_build_flushes(dtype):
+    """A module built without -fno-gpu-flush-denormals-to-zero answers BINARY_SCALAR_BUILD_FLUSHES:
+    no host scalar of its op and dtype applies, so the wrappers remember that and stop calling the
+    binding. BINARY_SCALAR_DECLINED holds for one call only, and the next call asks the
+    binding again."""
+    if get_gfx_runtime() not in FLAT_GFX or dtype == dtypes.fp16:
+        return  # the binding is never called there
+    shape = HOST_SCALAR_SHAPES[0]
+    x = make_input(shape, (shape[1], 1), dtype)
+    memo = aiter_operator._scalar_to_torch
+    saved = set(memo)
+    try:
+        for answer, calls in (
+            (aiter_operator._BINARY_SCALAR_BUILD_FLUSHES, 1),
+            (aiter_operator._BINARY_SCALAR_DECLINED, 3),
+        ):
+            memo.clear()
+            with mock.patch.object(
+                aiter_operator, "_binary_scalar_kernel", return_value=answer
+            ) as kernel:
+                outs = [aiter.mul(x, 0.5) for _ in range(3)]
+            for out in outs:
+                assert_bitwise(
+                    out, torch.mul(x, 0.5), f"binding answer {answer}, mul {dtype}"
+                )
+            assert (
+                kernel.call_count == calls
+            ), f"binding answer {answer}, {dtype}: {kernel.call_count} binding calls, expected {calls}"
+    finally:
+        memo.clear()
+        memo.update(saved)
 
 
 def assert_raises_like_torch(fn, torch_fn, args, msg):
@@ -573,9 +599,9 @@ def test_subnormal_result(shape, other_shape, layout, op, dtype, inplace):
 
 
 def test_subnormal_scalar_result(op, dtype, inplace):
-    """A normal host scalar that puts every result below the dtype's smallest normal: a build that
-    keeps denormals must give torch's subnormal results through the flat scalar kernel. (A scalar
-    that is itself subnormal in fp32 goes to torch in every build: test_host_scalar.)"""
+    """A normal host scalar that puts every result below the dtype's smallest normal: every build
+    gives torch's subnormal results. One that keeps denormals runs the flat scalar kernel (bf16 and
+    fp32); one that flushes them runs torch, as fp16 does in every build."""
     shape = SUBNORMAL_CASES[0][0]
     k = 10 if dtype == dtypes.fp16 else 30
     scalar = 2.0 ** (k if op == "div" else -k)
@@ -594,8 +620,39 @@ def test_subnormal_scalar_result(op, dtype, inplace):
         label,
         pattern="operator_flat_scalar_kernel",
     )
-    if get_gfx_runtime() in FLAT_GFX:
-        assert names, f"{msg}the flat scalar kernel did not run"
+    expect_flat = (
+        get_gfx_runtime() in FLAT_GFX and keeps_denormals() and dtype != dtypes.fp16
+    )
+    assert (
+        bool(names) == expect_flat
+    ), f"{msg}expected flat scalar kernel: {expect_flat}, launched {names}"
+    if inplace:
+        assert out is a, f"{msg}must return its input"
+    compare(out, ref, msg)
+
+
+def test_subnormal_tail_result(op, dtype, inplace):
+    """Subnormal results of a 1-D pair whose length is whole 16-byte vectors but not whole
+    128-element rows: no pattern takes it, so main runs torch. Every build must give torch's bits:
+    one that keeps denormals runs mul in the flat kernel (div has none), one that flushes them runs
+    torch as main does."""
+    n = 32784 // (torch.finfo(dtype).bits // 8)
+    a, b = subnormal_operands((n,), (n,), "contiguous", op, dtype)
+    ref = run_torch(op, a.clone(), b)
+    label = f"{op}{'_' if inplace else ''} {dtype} ({n},)"
+    msg = f"{label}: "
+    subnormal = (ref != 0) & (ref.abs() < torch.finfo(dtype).tiny)
+    assert bool(subnormal.all()), f"{msg}not every torch result is subnormal"
+    fn = INPLACE_OPS[op] if inplace else OPS[op][0]
+    out, names = flat_kernels_launched(
+        lambda: fn(a, b),
+        lambda: partial(fn, *subnormal_operands((n,), (n,), "contiguous", op, dtype)),
+        label,
+    )
+    expect_flat = get_gfx_runtime() in FLAT_GFX and keeps_denormals() and op != "div"
+    assert (
+        bool(names) == expect_flat
+    ), f"{msg}expected flat kernel: {expect_flat}, launched {names}"
     if inplace:
         assert out is a, f"{msg}must return its input"
     compare(out, ref, msg)
@@ -798,18 +855,23 @@ def main():
     summarize("host_scalar", rows)
     for dtype in args.dtype:
         test_stale_scalar_module(dtype)
+        test_scalar_build_flushes(dtype)
         test_rank_over_limit(dtype)
         test_cpu_other(dtype)
         test_other_gpu(dtype)
         test_partial_overlap(dtype)
 
-    # a build that flushes denormals flushes subnormal inputs and results in every binary kernel,
-    # as the binary modules always did, so these cases run only in a build that keeps them
+    # torch's subnormal results, in every build: through the flat kernels where the build keeps
+    # denormals, through torch where it flushes them
+    for dtype, op, inplace in itertools.product(
+        args.dtype, [op for op in args.op if op in ("mul", "div")], [False, True]
+    ):
+        test_subnormal_scalar_result(op, dtype, inplace)
+        test_subnormal_tail_result(op, dtype, inplace)
+
+    # main's general kernels flush subnormal inputs and results in a build that flushes denormals,
+    # as they always did, so these cases run only in a build that keeps them
     if keeps_denormals():
-        for dtype, op, inplace in itertools.product(
-            args.dtype, [op for op in args.op if op in ("mul", "div")], [False, True]
-        ):
-            test_subnormal_scalar_result(op, dtype, inplace)
         rows = [
             test_subnormal_result(shape, other_shape, layout, op, dtype, inplace)
             for dtype, op, (shape, other_shape, layout), inplace in itertools.product(
