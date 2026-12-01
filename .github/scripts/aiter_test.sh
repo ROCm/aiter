@@ -333,7 +333,7 @@ done
 if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
     # Non-causal fp8 decode with qlen > 1 runs mla_a8w8_qh128_m32x4_n16x2_msk0 (gfx950 only).
     mla_arch=$(python3 -c \
-        "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())")
+        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
     if [[ "$mla_arch" == "gfx950" ]]; then
         mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
     fi
