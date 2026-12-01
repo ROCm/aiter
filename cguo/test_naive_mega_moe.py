@@ -9,9 +9,10 @@ of fp4 payload with e8m0 rows wider than hidden/32, global expert ids over
 4 x 97 experts, and only the first num_valid rows live. Tiles come from the CSV
 row production would pick for R recv rows.
 
-Reference: fp32 GEMM1 on the dequantized operands, rounded to bf16, then the same
-act_mul_and_mxfp4_quant the kernel path uses, fp32 GEMM2, weighted sum over the
-row's local routes. Rows past num_valid must stay untouched.
+Reference: fp32 GEMM1 on the dequantized operands, SiLU(gate) * up and MXFP4 on
+the fp32 result (act_mul_and_mxfp4_quant, the RoundUp scales GEMM1's epilogue
+uses), fp32 GEMM2, weighted sum over the row's local routes. Rows past num_valid
+must stay untouched.
 """
 
 import argparse
@@ -85,7 +86,7 @@ def run_case(recv, num_valid, rank, seed):
     for e in torch.unique(live_ids[(live_ids >= 0) & (live_ids < EPR)]).tolist():
         hit = live_ids == e
         rows = hit.any(dim=1).nonzero().flatten()
-        h = (xf[rows] @ dequant(w1_q[e], w1_s[e]).T).to(torch.bfloat16)
+        h = xf[rows] @ dequant(w1_q[e], w1_s[e]).T
         a2, a2_s = act_mul_and_mxfp4_quant(h, "silu", scaling_mode="roundup")
         y = dequant(a2, a2_s[:, : INTER // 32]) @ dequant(w2_q[e], w2_s[e]).T
         ref[rows] += (wts[rows] * hit[rows]).sum(dim=1, keepdim=True) * y

@@ -12,16 +12,17 @@ only the expert compute between them -- ``MegaMoEGfx1250._compute``, which calls
        psum[e] = start[e] + rows[e]
     2. A rows -> contiguous order and their scales straight into GEMM1's
        (M tile, K tile) layout (naive_moe_route: gather kernel)
-    3. GEMM1, naive kernel: bf16 [rows, 2 * inter], gate columns before up columns
-    4. SiLU(gate) * up -> MXFP4 (act_mul_and_mxfp4_quant), scales grouped again
-    5. GEMM2, naive kernel: bf16 [rows, hidden]
-    6. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce),
+    3. GEMM1, naive kernel, SiLU(gate) * up -> MXFP4 in its epilogue: fp4
+       [rows, inter / 2], scales straight into GEMM2's (M tile, K tile) layout
+       (w1's gate / up rows are paired in 16-row blocks, interleave_gate_up)
+    4. GEMM2, naive kernel: bf16 [rows, hidden]
+    5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce),
        written into the combine's staging rows
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
 exit early in the GEMMs. Steps 1 and 2 run over every recv route (dead and
-remote ones exit at once), steps 4 and 6 over the worst-case rows.
+remote ones exit at once), step 5 over the recv rows.
 
 Tiles come from the same tuned-CSV row production looks up for this step
 (``expert = experts per rank, topk = -1, token = recv rows rounded up to a power
@@ -45,13 +46,12 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
 )
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
-from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from naive_grouped_gemm_mxfp4 import (
     WMMA_K,
+    interleave_gate_up,
     naive_grouped_gemm_mxfp4,
-    preshuffle_act_scale,
     preshuffle_weights,
 )
 from naive_moe_route import naive_route_gather
@@ -141,8 +141,9 @@ def naive_moe_experts(
     x            [R, hidden/2] fp4 payload, x_scale [R, >= hidden/32] e8m0 rows
     topk_ids     [R, K] int32 global ids, topk_weights [R, K] fp32
     num_valid    [1] int32, rows past it are left out (and out keeps them as is)
-    w1 / w2      naive layouts from naive_expert_weights, [E, 2*inter, hidden/2] /
-                 [E, hidden, inter/2]; experts [first_expert, first_expert + E)
+    w1 / w2      naive layouts from naive_expert_weights, [E, 2*inter, hidden/2]
+                 (gate / up interleaved) / [E, hidden, inter/2]; experts
+                 [first_expert, first_expert + E)
     tiles        (gemm1, gemm2) GemmTile
     out          [R, hidden] bf16: sum over the row's local routes of w * expert(x)
     """
@@ -161,12 +162,11 @@ def naive_moe_experts(
         x, x_scale, topk_ids, num_valid, first_expert=first_expert, experts=E,
         align=align, m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
     )  # fmt: skip
-    h = naive_grouped_gemm_mxfp4(a, a_scale, w1, w1_scale, psum, **t1.kwargs())
-    a2, a2_scale = act_mul_and_mxfp4_quant(h, "silu", scaling_mode="roundup")
-    y = naive_grouped_gemm_mxfp4(
-        a2, preshuffle_act_scale(a2_scale, t2.tile_m, t2.tile_k), w2, w2_scale, psum,
-        **t2.kwargs(),
+    a2, a2_scale = naive_grouped_gemm_mxfp4(
+        a, a_scale, w1, w1_scale, psum, **t1.kwargs(),
+        silu_mxfp4=(t2.tile_m, t2.tile_k),
     )  # fmt: skip
+    y = naive_grouped_gemm_mxfp4(a2, a2_scale, w2, w2_scale, psum, **t2.kwargs())
     flydsl_moe_gather_reduce(
         y.view(1, m_rows, hidden), route_rows, topk_weights, out=out,
         num_valid_tokens=num_valid,
@@ -177,19 +177,24 @@ def naive_moe_experts(
 def naive_expert_weights(w1_qt, w1_scale, w2_qt, w2_scale):
     """Quantized experts -> the naive kernel's layouts.
 
-    w1_qt [E, 2*inter, hidden/2] fp4 with its gate rows before its up rows (what
-    act_mul_and_mxfp4_quant splits), w2_qt [E, hidden, inter/2]; the scales are
-    one e8m0 per 32 K, any shape that views as [E, N, K/32]. K is padded to a
+    w1_qt [E, 2*inter, hidden/2] fp4 with its gate rows before its up rows,
+    w2_qt [E, hidden, inter/2]; the scales are one e8m0 per 32 K, any shape that
+    views as [E, N, K/32]. w1's rows (and scales) are then paired into 16 gate +
+    16 up rows (interleave_gate_up) for GEMM1's SiLU epilogue. K is padded to a
     multiple of 128, so every tile_k dividing the padded K reads the same layout.
     Returns (w1, w2, w1_scale, w2_scale), the order bench_mega_moe's
     shuffle_group returns them in.
     """
 
-    def one(w, s):
+    def one(w, s, gate_up=False):
+        w = w.view(torch.uint8)
         E, N, _ = w.shape
-        return preshuffle_weights(w, s.view(torch.uint8).reshape(E, N, -1), WMMA_K)
+        s = s.view(torch.uint8).reshape(E, N, -1)
+        if gate_up:
+            w, s = interleave_gate_up(w), interleave_gate_up(s)
+        return preshuffle_weights(w, s, WMMA_K)
 
-    w1, w1s = one(w1_qt, w1_scale)
+    w1, w1s = one(w1_qt, w1_scale, gate_up=True)
     w2, w2s = one(w2_qt, w2_scale)
     return w1, w2, w1s, w2s
 

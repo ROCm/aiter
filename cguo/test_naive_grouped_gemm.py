@@ -6,7 +6,9 @@
         --num-buffers 4
 
 Every case checks (1) the valid rows against dequant(a) @ dequant(w[e]).T and
-(2) that the padding rows between experts were not written.
+(2) that the padding rows between experts were not written. The silu_mxfp4
+cases (GEMM1 with SiLU(gate) * up + MXFP4 in its epilogue) compare the fp4
+values and the e8m0 scales with act_mul_and_mxfp4_quant of the fp32 reference.
 """
 
 import argparse
@@ -17,9 +19,11 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
 from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
 
 from naive_grouped_gemm_mxfp4 import (
+    interleave_gate_up,
     naive_grouped_gemm_mxfp4,
     preshuffle_act_scale,
     preshuffle_weights,
@@ -97,6 +101,72 @@ def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb,
     return ok
 
 
+def run_silu_case(
+    E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, tile_m2, tile_k2, seed
+):  # fmt: skip
+    """a4w4 GEMM1 [rows, 2*inter] with the silu_mxfp4 epilogue for GEMM2 tiles
+    (tile_m2, tile_k2)."""
+    tag = (
+        f"silu_mxfp4 E={E} N={2 * inter} K={K} max_rows={max_rows} "
+        f"tile={tile_m}x{tile_n}x{tile_k} w{m_warp}x{n_warp} b{nb} "
+        f"gemm2 tile_m={tile_m2} tile_k={tile_k2}"
+    )
+    gen = torch.Generator().manual_seed(seed)
+    rows = torch.randint(0, max_rows + 1, (E,), generator=gen).tolist()
+    rows[0] = max(rows[0], 1)
+    starts, psum, M = build_layout(rows, max(tile_m, tile_m2))
+
+    def rand_u8(*shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, generator=gen, dtype=torch.uint8).cuda()
+
+    # e8m0 122..123 (2^-5, 2^-4) on both operands keeps |gate| near 1, where SiLU bends.
+    w = rand_u8(E, 2 * inter, K // 2)
+    w_scale = rand_u8(E, 2 * inter, K // 32, lo=122, hi=124)
+    a = rand_u8(M, K // 2)
+    a_scale = rand_u8(M, K // 32, lo=122, hi=124)
+    psum = psum.cuda()
+
+    sentinel = 0xFF
+    out = torch.full((M, inter // 2), sentinel, dtype=torch.uint8, device="cuda")
+    w_shuf, w_scale_shuf = preshuffle_weights(
+        interleave_gate_up(w), interleave_gate_up(w_scale), tile_k
+    )
+    _, out_scale = naive_grouped_gemm_mxfp4(
+        a, preshuffle_act_scale(a_scale, tile_m, tile_k), w_shuf, w_scale_shuf, psum,
+        out=out, tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp,
+        n_warp=n_warp, num_buffers=nb, silu_mxfp4=(tile_m2, tile_k2),
+    )  # fmt: skip
+    torch.cuda.synchronize()
+
+    a_f32 = dequant(a, a_scale, True)
+    valid = torch.zeros(M, dtype=torch.bool, device="cuda")
+    h = torch.zeros(M, 2 * inter, dtype=torch.float32, device="cuda")
+    for e in range(E):
+        r0, r1 = starts[e], int(psum[e])
+        if r1 > r0:
+            h[r0:r1] = a_f32[r0:r1] @ dequant(w[e], w_scale[e], True).T
+            valid[r0:r1] = True
+    q_ref, s_ref = act_mul_and_mxfp4_quant(h[valid], "silu", scaling_mode="roundup")
+
+    got_q = out[valid]
+    got_s = out_scale.permute(0, 2, 1, 3).reshape(M, inter // 32)[valid]
+    value_miss = (mxfp4_to_f32(got_q) != mxfp4_to_f32(q_ref)).float().mean().item()
+    scale_miss = (got_s != s_ref[:, : inter // 32]).float().mean().item()
+    cosine = F.cosine_similarity(
+        dequant(got_q, got_s, True).flatten(),
+        dequant(q_ref, s_ref[:, : inter // 32], True).flatten(),
+        dim=0,
+    ).item()
+    padding_untouched = bool((out[~valid] == sentinel).all())
+    ok = value_miss < 1e-3 and scale_miss < 1e-3 and padding_untouched
+    print(
+        f"[{'PASS' if ok else 'FAIL'}] {tag}: rows={sum(rows)} M={M} "
+        f"fp4_mismatch={value_miss:.2e} e8m0_mismatch={scale_miss:.2e} cos={cosine:.6f} "
+        f"padding_untouched={padding_untouched}"
+    )
+    return ok
+
+
 DEFAULT_CASES = [
     # fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers
     ("a4w4", 8, 256, 512, 40, 16, 32, 128, 1, 1, 1),  # single buffer
@@ -117,6 +187,14 @@ DEFAULT_CASES = [
     ("a4w4", 6, 5120, 576, 300, 16, 512, 128, 1, 8, 2),  # 8 waves: 4 issue, 4 don't
 ]
 
+SILU_CASES = [
+    # E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers,
+    # GEMM2 tile_m, tile_k
+    (8, 256, 512, 40, 16, 64, 128, 1, 1, 2, 16, 128),
+    (6, 2304, 5120, 70, 32, 256, 256, 1, 4, 2, 32, 128),  # DSV4.1 Flash EP4 tpr 256
+    (6, 2304, 5120, 300, 128, 256, 256, 2, 2, 2, 32, 256),  # 2 MX blocks per wave
+]
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -132,18 +210,22 @@ def main():
     p.add_argument("--n-warp", type=int, default=1)
     p.add_argument("--num-buffers", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--cases", choices=("all", "bf16", "silu"), default="all",
+        help="built-in cases to run when --fmt is not given",
+    )  # fmt: skip
     args = p.parse_args()
 
-    cases = (
-        [
-            (args.fmt, args.E, args.N, args.K, args.max_rows)
-            + (args.tile_m, args.tile_n, args.tile_k, args.m_warp, args.n_warp)
-            + (args.num_buffers,)
-        ]
-        if args.fmt
-        else DEFAULT_CASES
-    )
-    results = [run_case(*case, seed=args.seed) for case in cases]
+    if args.fmt:
+        case = (args.fmt, args.E, args.N, args.K, args.max_rows)
+        case += (args.tile_m, args.tile_n, args.tile_k, args.m_warp, args.n_warp)
+        results = [run_case(*case, args.num_buffers, seed=args.seed)]
+    else:
+        results = []
+        if args.cases != "silu":
+            results += [run_case(*case, seed=args.seed) for case in DEFAULT_CASES]
+        if args.cases != "bf16":
+            results += [run_silu_case(*case, seed=args.seed) for case in SILU_CASES]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
 

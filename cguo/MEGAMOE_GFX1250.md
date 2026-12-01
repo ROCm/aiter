@@ -22,6 +22,9 @@
 - **naive 第 1 步完成**（「naive MegaMoE / 第 1 步」）：路由映射和 A 搬运换成 3 个 FlyDSL kernel（route、psum、gather），
   tpr 256 从 437.6 降到 260.6 us/层，是线上分离（241.8）的 1.08 倍（第 0 步 1.81 倍）。路由映射本身 5.3 us，比线上的 9.3 us 少；
   剩下的差距几乎全是单独的 act + quant（17.3 us）和 GEMM2 A scale 的 torch 排布（3.5 us），即第 2 步的目标。
+- **naive 第 2 步完成**（「naive MegaMoE / 第 2 步」）：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue，e8m0 直接写成 GEMM2 的
+  A scale 布局。tpr 256 从 260.5 降到 240.4 us/层，和线上分离（242.5）持平（0.99 倍），少的 20.1 us 正是第 1 步预计的 20.8 us。
+  只跑了一轮（20261109 镜像那台机器），没抓 kernel 表。
 - **20261111 镜像、另一台机器**（「环境」）：第 0 步的三个速度复现了，437.6 / 241.2 / 202.0（上面 432 / 235 / 197），
   整体高 1–2.5%，比值一致。镜像自带的 mori 跑分离 recipe 会卡死，要用 mori_v2（「mori 版本」）；这台机器的 torch profiler
   默认抓不到 kernel，`--profile_table 1` 要套 `kineto_clock_fix.py`。
@@ -36,7 +39,7 @@
 - [x] naive 第 1 步：路由映射换成 kernel（route + psum + remap，A 搬运和 A scale 排布合成一个），目标回到线上分离版本附近。
   tpr 256：260.6 对线上分离 241.8（1.08 倍）。
 - [ ] naive 第 1 步在 tpr 512–8192 上测（`/home/cguo/gemm_repro_1111/mega/run_mega.sh "512 1024 ..." 2`）。
-- [ ] naive 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue。
+- [x] naive 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue。tpr 256：240.4 对线上分离 242.5（0.99 倍），一轮。
 - [ ] naive 第 3 步：dispatch 换成 FlyDSL compact plan，GEMM2 的 epilogue 直接写对端，去掉 mori combine。
 - [ ] naive 第 4 步：dispatch 融进 GEMM1（S1F），对齐 #5899。
 - [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
@@ -238,6 +241,12 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
     每次 profile 结束前多等这么久。kernel 时长不受影响，导出的 trace 里 kernel 整体右移约 8.9 s。
   - 批量跑用 `/home/cguo/gemm_repro_1111/mega/run_mega.sh`（等空闲、按 cgroup 判断外来进程并重跑，分离 → naive → 完整交替），
     kernel 表用同目录的 `prof_tables.sh`；结果在 `results*.tsv`、`logs*/`。
+- 12-01 下午又换到 `ct-heliosr-2b805-c3-2`：容器 `cguo_dsv41`（镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-20261109-dsv41`，
+  挂载 `/home/cguo`），FlyDSL 0.5.3、torch 2.11，aiter 同样 editable 安装 `/home/cguo/aiter`。
+  - 镜像的 mori 是 `c1f2f646`，和 1104 镜像相同：分离 recipe 要 mori_v2，照「mori 版本」的命令在这里也编了一份
+    `/home/cguo/mori_v2`（`74ec17cb6`，约 70 s）。
+  - 机器是共享的，别的容器会起 ATOM 服务占卡，机器也会重启。批量跑用 `/home/cguo/mega_bench/series_naive2.sh`
+    （等空闲、按 cgroup 判断外来进程并重跑）。
 
 ## naive MegaMoE
 
@@ -434,13 +443,54 @@ kernel 分解（`--profile_table 1`，HIP classic graph 路径，每次调用的
 - 默认 graph 路径下 naive 那份表丢了记录，相邻 kernel 的名字错位：每个 rank 上 GEMM1 + gather 合计都是 87–92 us，单项在
   rank 之间却差到 7 倍。所以两份都改在 classic 路径上抓（bench 说这条路径计时慢约 1%）。
 
+### 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue
+
+`naive_grouped_gemm_mxfp4(..., silu_mxfp4=(tile_m2, tile_k2))`：GEMM1 的 epilogue 不再写 bf16 `[rows, 2*inter]`，直接写
+GEMM2 的 A（fp4 `[rows, inter/2]`）和它的 e8m0。单独的 `act_mul_and_mxfp4_quant` 和 GEMM2 前的 `preshuffle_act_scale` 都去掉了，
+每行写回从 9216 B 降到 1152 + 72 B。
+
+- **gate / up 配对**：`naive_expert_weights` 把 `w1` 的行（和 scale）按 32 行一组重排成 16 行 gate 加同样 16 列的 up
+  （`interleave_gate_up`）。WMMA 块（32 个 W 行 × 16 个 A 行）里，lane 的第 v 个值和第 v+8 个值正好是同一列的 gate 和 up，
+  每个 lane 每块出 8 个激活后的列，不用跨 lane，一条 `v_cvt_scalef32_pk8_fp4_f32` 转完。线上是逐列 GUGU 交错，每块每个 lane
+  只有 4 对，要两块才凑满一次 pk8 转换。
+- **MX 块**：相邻两个 WMMA 块是一个 32 列的 MX 块，一半在 lane l、一半在 l^16。amax 用线上的 `emit_amax_e8m0_native_scale`
+  （lane 内取最大，再 `shuffle_xor(16)`），RoundUp 规则，和第 1 步 `act_mul_and_mxfp4_quant(scaling_mode="roundup")` 相同。
+  SiLU 用线上的 tanh 写法（一条 TRANS），fp4 直接从 fp32 转，不经过 bf16。
+- **写回**：fp4 每个 lane 每块一条 `ds_store_b32` 进 LDS（行距 tile_n/4 + 16 B），再每个 wave 一条 TDM store，越界行由 TDM 丢掉。
+  e8m0 由 khalf = 0 的 lane 按字节直接写到全局，布局就是 GEMM2 的 `[M/tile_m2][K/tile_k2][tile_m2][tile_k2/32]`（线上也是按字节
+  `buffer_store`）。
+- 限制：a4w4；每个 wave 的 N（tile_n / n_warp）是 64 的倍数；inter 是 tile_k2 的倍数。
+
+正确性：
+- `test_naive_grouped_gemm.py` 新增 3 个 silu_mxfp4 用例：16x64x128；tpr 256 的 32x256x256 w1x4（GEMM2 tile_m 32、tile_k 128）；
+  128x256x256 w2x2（每个 wave 2 个 MX 块，GEMM2 tile_m 32、tile_k 256）。fp4 值和 e8m0 与 `act_mul_and_mxfp4_quant`
+  （fp32 输入）逐字节一致，padding 行没写。原来 15 个 bf16 用例照旧通过。
+- `test_naive_mega_moe.py` 的参考改成在 fp32 的 GEMM1 结果上做 act + quant（之前先舍入成 bf16，对应当时 GEMM1 的 bf16 输出）：
+  5/5，rel_err 4.5e-3 / 3.4e-3 / 4.4e-3 / 4.7e-3 / 3.8e-3。`test_naive_moe_route.py` 7/7。
+- 4 卡 2 层 MEGA-CHECK PASS，logits diff 0.042265（第 1 步 0.042318，容差 0.0636）。
+
+速度：tpr 256，20261109 镜像那台机器（「环境」）。先跑一轮线上分离预热丢掉，再按 分离 → naive 第 2 步 → naive 第 1 步 → 完整
+跑一轮；第 2 轮没跑。naive 第 1 步用的是 `2e3447297f` 的 `cguo/`（`/home/cguo/mega_bench/naive_step1/`）。单位 us/层：
+
+| 配置 | per_layer_us |
+|---|---|
+| naive 第 1 步 | 260.5 |
+| **naive 第 2 步** | **240.4** |
+| 线上分离 | 242.5（预热轮 242.2） |
+| 线上完整 MegaMoE | 202.6 |
+
+- 第 2 步比第 1 步少 20.1 us，和第 1 步 kernel 分解里的 act + quant（17.3）加 GEMM2 A scale 排布（3.5）共 20.8 us 一致。
+  naive / 线上分离从 1.07 降到 0.99。
+- 第 1 步和三个线上配置的数和 20261111 那台机器（260.6 / 241.8 / 201.9）差 0.4% 以内。
+- 结果在 `/home/cguo/mega_bench/results_naive2.tsv`，日志在 `logs_naive2/`。
+
 ### 后续步骤
 
 每一步都用 `bench_naive_mega_moe.py` 在 97 专家表的 tpr 上测，和线上同一层级的配置比：
 
 1. **路由映射换成 kernel**（已完成，见「第 1 步」）：route + psum + remap（线上 `moe_route_g2l_lds` +
    `moe_contiguous_psum_remap`），A 搬运和 A scale 排布合成一个（线上 `moe_fused_quant_preshuffle`）。
-2. **SiLU·mul + MXFP4 融进 GEMM1 的 epilogue**（`README.md` 后续方案第 9 条）：GEMM1 每行写回从 9216 B（bf16，2×inter 列）
+2. **SiLU·mul + MXFP4 融进 GEMM1 的 epilogue**（已完成，见「第 2 步」；`README.md` 后续方案第 9 条）：GEMM1 每行写回从 9216 B（bf16，2×inter 列）
    降到 1224 B（fp4 + e8m0），去掉单独的 act + quant，scale 直接写成 GEMM2 要的 (M tile, K tile) 布局，去掉 GEMM2 前的
    torch 排布。tpr 256 上这两项共 20.8 us，做完预计和线上分离持平。
 3. **gemm2 的 epilogue 直接写对端**：dispatch 换成 FlyDSL compact plan，gemm2 融合 P2P scatter + FlyDSL reduce，去掉 mori combine。
