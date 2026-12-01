@@ -52,6 +52,8 @@ _LOOKAHEAD = 6
 MAX_REDUCE_ROWS = 8
 # Up to this many tokens every routed row gets its own wave (the row and
 # reduce kernels); more tokens are grouped into BLOCK_M-row blocks per expert.
+# The default; gfx1150 uses 3 at intermediate sizes above 512
+# (moe_w4a16_rdna._row_path_max_tokens).
 ROW_PATH_MAX_TOKENS = 5
 
 # A packed dword holds the nibbles of four element pairs, pair p at bits 4p

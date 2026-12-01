@@ -5,7 +5,8 @@
 reference.
 
 The sweep covers the three routing paths: the row and top-k-sum kernels (up to
-ROW_PATH_MAX_TOKENS tokens), the grouped GEMM with a separate top-k sum, and
+ROW_PATH_MAX_TOKENS tokens; fewer on gfx1150 at intermediate sizes above
+512), the grouped GEMM with a separate top-k sum, and
 GEMM1 with SiLU-and-multiply in its epilogue or as a separate activation.
 Further cases cover routes without an expert (id -1) and shapes whose operands
 do not fit the LDS of the row or top-k-sum kernels. The workspace starts out
@@ -25,6 +26,7 @@ from aiter.ops.flydsl.moe_w4a16_rdna import (
     BLOCK_M,
     ROW_PATH_MAX_TOKENS,
     TILE_N,
+    _row_path_max_tokens,
     flydsl_rdna_moe,
     flydsl_rdna_moe_gemm,
     flydsl_rdna_moe_gemm_reduce,
@@ -408,6 +410,17 @@ def main():
             )
             # Both GEMMs need K to be a multiple of the group size.
             if shape[0] % group_size == 0 and shape[1] % group_size == 0
+        ]
+        # The row/grouped boundary where it is not at ROW_PATH_MAX_TOKENS
+        # (gfx1150 at intermediate sizes above 512).
+        rows += [
+            test_flydsl_moe_w4a16_rdna(tokens, *shape, 32, zp, True, dtype)
+            for shape in MODEL_SHAPES
+            for tokens in sorted(
+                {_row_path_max_tokens(shape[1]), _row_path_max_tokens(shape[1]) + 1}
+                - {ROW_PATH_MAX_TOKENS, ROW_PATH_MAX_TOKENS + 1}
+            )
+            for zp in (False, True)
         ]
         # Routes of id -1 (with zero points), the edge shapes (also with zero
         # points and a separate activation) and weights without the padded
