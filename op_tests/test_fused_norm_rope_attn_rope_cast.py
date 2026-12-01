@@ -1660,6 +1660,47 @@ def check_native_split_integer_width_and_error_recovery(bad_splits):
         )
 
 
+def check_h64_wide_decode(tokens, position_dtype):
+    args = make_benchmark_inputs(
+        tokens, 64, 512, 128, 1024, torch.bfloat16, "unprepared", "decode", "separate"
+    )
+    device = args["q"].device
+    args["positions"] = args["positions"].flip(0).to(position_dtype)
+    # Keep the capture capacities fixed while varying the work per six queries.
+    lengths = (torch.arange(tokens, device=device) // 6 * 73) % 513
+    indices = args["kv_indices_prefix"]
+    live = indices.reshape(tokens, 512)[
+        torch.arange(512, device=device) < lengths[:, None]
+    ]
+    indices[: live.numel()].copy_(live)
+    args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
+    expected = run_torch(args)
+
+    # The same rows start at byte 2**32 in the wide value buffer. Zero-valued
+    # low rows make an accidentally truncated byte offset observable.
+    first_row = 2**23
+    for key in ("unified_kv", "unified_kv_scale"):
+        compact = args[key]
+        wide = compact.new_empty((first_row + len(compact), compact.size(1)))
+        wide[: len(compact)].view(torch.uint8).fill_(
+            127 if key.endswith("scale") else 0
+        )
+        wide[first_row:].copy_(compact)
+        args[key] = wide
+    indices[: live.numel()].add_(first_row)
+    out, scales = public_v41(**args)[:2]
+    _check_output(dequantize(out, scales), expected)
+    if 257 <= tokens <= 264 or 513 <= tokens <= 576:
+        bulk = 512 if tokens > 512 else 256
+        splits = 2 if tokens > 560 else 8 if 513 <= tokens <= 520 else 4
+        workspace = torch.empty(tokens - bulk, splits, 64, 516, device=device)
+        split_args = dict(args, num_splits=splits, workspace=workspace)
+        split_out, split_scales = public_v41(**split_args)[:2]
+        for direct, split in ((out, split_out), (scales, split_scales)):
+            torch.testing.assert_close(direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8))
+        _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
+
+
 def check_prefill_address_width(wide_view, rows, tokens, heads=64, topk=1024):
     row_stride = 2**30 + 4
     kwargs = {}
@@ -2565,6 +2606,10 @@ def run_contract_checks():
     )
     checks = [
         (check_raw_q_dtype_contract, [("direct", [False, True])]),
+        (
+            check_h64_wide_decode,
+            [("tokens", [257, 264, 513, 520, 521, 536, 537, 540, 560, 561, 564, 576, 768]), ("position_dtype", [torch.int32, torch.int64])],
+        ),
         (
             check_h64_short_split_boundary,
             [
