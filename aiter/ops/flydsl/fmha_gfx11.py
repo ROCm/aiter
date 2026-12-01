@@ -628,9 +628,9 @@ def gfx11_varlen_unsupported_reason(
 ) -> str | None:
     """None when the gfx11 varlen kernel takes the call, else why not. It takes
     packed THD bf16 / f16 with ``head_dim % 8 == 0``, GQA by head ratio, int32
-    ``cu_seqlens`` of equal length on the device, a float ``softmax_scale`` and
-    an ``out`` of q's shape, dtype and device. Causal takes separate tables: the
-    mask is bottom-right aligned, as in flash-attn."""
+    ``cu_seqlens`` of equal length on the device, a float ``softmax_scale`` of at
+    least 1e-28 and an ``out`` of q's shape, dtype and device. Causal takes
+    separate tables: the mask is bottom-right aligned, as in flash-attn."""
     if not (torch.is_tensor(q) and q.is_cuda):
         return "q must be a CUDA tensor"
     if not (k.device == q.device and v.device == q.device):
@@ -670,6 +670,12 @@ def gfx11_varlen_unsupported_reason(
         torch.is_tensor(softmax_scale) or not (0 < float(softmax_scale) < float("inf"))
     ):
         return "softmax_scale must be a positive finite float"
+    if softmax_scale is not None and float(softmax_scale) < _MIN_SOFTMAX_SCALE:
+        return (
+            f"softmax_scale must be at least {_MIN_SOFTMAX_SCALE:g}: the kernel "
+            "masks keys at -1e30 in raw score units and applies the scale "
+            "afterwards, so a smaller scale lets masked keys leak probability"
+        )
     if out is not None and not (
         out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
     ):
@@ -801,7 +807,8 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     has checked the arch. Returns ``[total, H, D]`` (``out`` if given), or None
     when the call is not supported here, so the caller keeps its unfused path:
     bf16 / f16 qkv, ``head_dim % 16 == 0``, int32 ``cu_seqlens``, bf16 or fp32
-    ``cos`` / ``sin`` of ``[total, D/2]``."""
+    ``cos`` / ``sin`` of ``[total, D/2]``, a float ``softmax_scale`` of at least
+    1e-28."""
     if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
         return None
     if qkv.dtype not in (torch.bfloat16, torch.float16):
@@ -860,8 +867,9 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     if max_seqlen < 1:
         return None
     if softmax_scale is not None:
+        # Below the floor masked tail keys would leak probability.
         if torch.is_tensor(softmax_scale) or not (
-            0 < float(softmax_scale) < float("inf")
+            _MIN_SOFTMAX_SCALE <= float(softmax_scale) < float("inf")
         ):
             return None
         softmax_scale = float(softmax_scale)

@@ -1823,6 +1823,36 @@ def test_flydsl_fmha_gfx11_varlen_rejects():
         fwd(q, k, v, cu, cu, 128, 128, softmax_scale=0.0)
 
 
+@_gfx11_only
+@pytest.mark.parametrize("causal", [False, True])
+def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
+    """The varlen kernel masks causal / tail keys at -1e30 in raw score units
+    too: at the smallest accepted scale they still get no probability (q = k =
+    0 and one constant v per sequence: every row is its sequence's constant),
+    and a smaller scale is rejected."""
+    floor = flydsl_fmha_gfx11._MIN_SOFTMAX_SCALE
+    lens = [5, 33, 100]
+    q = torch.zeros(sum(lens), 1, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.cat(
+        [
+            torch.full((n, 1, 64), 1.0 + i, dtype=torch.bfloat16, device="cuda")
+            for i, n in enumerate(lens)
+        ]
+    )
+    cu = _cu_seqlens(lens)
+    for scale in (1e-3, floor):
+        out = flydsl_flash_attn_varlen_func(
+            q, q, v, cu, cu.clone(), 100, 100, softmax_scale=scale, causal=causal
+        )
+        assert torch.allclose(
+            out, v, rtol=0, atol=1e-2
+        ), f"scale {scale}: max abs err {(out.float() - v.float()).abs().max().item()}"
+    with pytest.raises(ValueError, match="softmax_scale must be at least"):
+        flydsl_flash_attn_varlen_func(
+            q, q, v, cu, cu.clone(), 100, 100, softmax_scale=floor / 100, causal=causal
+        )
+
+
 def test_flydsl_fmha_gfx11_varlen_config():
     """Non-causal, head_dim 64: 128-row blocks with 2-key transpose writes and
     32 keys at 193-511 tokens, 64 keys at 640-767 and from 1024; the first
@@ -2036,6 +2066,10 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_falls_through():
         lens, 4, 72, torch.bfloat16, torch.bfloat16, "s_w"
     )
     assert fwd(qkv72, 4, cos72, sin72, cu, 128) is None  # head_dim % 16 != 0
+    # under the scale floor masked tail keys would leak probability
+    floor = flydsl_fmha_gfx11._MIN_SOFTMAX_SCALE
+    assert fwd(qkv, 4, cos, sin, cu, 128, softmax_scale=floor) is not None
+    assert fwd(qkv, 4, cos, sin, cu, 128, softmax_scale=floor / 100) is None
 
 
 def test_flydsl_fmha_gfx11_varlen_rope_config():
