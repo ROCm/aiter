@@ -49,6 +49,16 @@ Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / 
 ``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes); LOAD_ORDER / LOAD_AT,
 EPI_AT and WRITE_AT are the trace-time tables of the loads, epilogue tiles and the BF16 tile's LDS write per step.
 
+``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``down_tp.compile_down_tp``): the streamed Down_tp of
+``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``NSPLIT`` column blocks one after the other (part-major) and runs
+the cross-rank sum of the finished blocks in workgroups of the same launch inserted between the compute workgroups
+(``DownTP.segments``, ``down_tp`` docstring); route and ``loc`` stores take its cache policy (``ROUTE_AUX``); its
+``PRO`` / ``PG`` move loads ahead in the prologue and ``LAS`` (K < 512) puts block n-1's store stage after block n's
+compute stage (the same results; ``DownTP`` docstring); with ``CW`` the column blocks have widths of their own (the
+block loop's bound is then a run-time value); ``RTA`` / ``XS`` round the route rows to nearest, ties away / leave
+their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk. Without ``TP`` the kernel is
+exactly the one above (the TP arguments are compile-time ``None``).
+
 Pipeline rules, to keep when editing the kernel body:
 
 1. Prefetch distance one block: block n+1's loads go into slot 1 - s during block n's steps, in LOAD_ORDER (each
@@ -65,6 +75,10 @@ Pipeline rules, to keep when editing the kernel body:
    scale, RNE) keep their order by data dependence, so the output is bit-identical to any other order.
 5. decode W(n, 0) stays in the stage head: moved into block n-1's last step (under its MFMAs) it shortens the
    distance of the loads it waits for by a step and measured 0.6-2.1% slower (K = 192 worst).
+6. vmcnt counts loads and stores in issue order: a wait for block n+1's loads also waits for every store issued
+   before them. With the late epilogue the store stage of block n-1 follows block n's compute stage (and its loads);
+   without it TP's LAS moves it there too (block n-1's tile in C[1 - s] is read before the s_barrier that precedes
+   its next write, rule 3), as the route stores of Down_tp are written through and slow to retire.
 """
 
 import flydsl.compiler as flyc
@@ -95,6 +109,8 @@ def compile_a8w4_gemm2(
     XCD_CHUNK=0,
     LOC_TOPK=None,
     OUT_AUX=0,
+    TP=None,
+    CHUNKED=False,
 ):
     """Build the A8W4 Down launcher.
 
@@ -110,11 +126,19 @@ def compile_a8w4_gemm2(
     ``LOC_TOPK`` (default ``TOPK``): the columns of ``loc``, [M, LOC_TOPK] (a fused shared expert's column after the
     routed ones, which this kernel leaves alone).
     ``OUT_AUX``: the cache policy bits of the BF16 output stores (0: the default policy; 2: non-temporal).
-    Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
+    ``TP``: the streamed Down (module docstring, ``TP.TOPK == LOC_TOPK``, ``OUT_AUX`` 0: the stores take
+    ``TP.ROUTE_AUX``); the launcher then takes ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit,
+    task_num, stream after ``loc`` (``down_tp.compile_down_tp``).
+    ``CHUNKED`` (with ``TP``): ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the
+    sorted-block positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
+    (``chunks_a8w4.chunk_bound``); the TP roles take the chunk's tokens (``TPArgs.t_lo`` / ``t_hi`` / ``chunk``).
+    Not cached here: ``aiter.ops.flydsl.moe_a8w4`` (``down_tp.compile_down_tp`` with ``TP``) caches the launcher.
     """
     BM = BLOCK_TILE_SIZE_M
     LOC_TOPK = TOPK if LOC_TOPK is None else LOC_TOPK
     assert LOC_TOPK >= TOPK
+    assert TP is None or (TP.TOPK == LOC_TOPK and OUT_AUX == 0), (TP, LOC_TOPK, OUT_AUX)
+    assert not CHUNKED or TP is not None, "CHUNKED is a TP hook"
     assert (N // 64) % (
         2 * NSPLIT
     ) == 0, f"Down N={N} must split into {NSPLIT} parts of an even number of 64 rows"
@@ -143,6 +167,21 @@ def compile_a8w4_gemm2(
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
     CHUNK = XCD_CHUNK * NSPLIT  # workgroups of one XCD chunk
+    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; RTA / XS: the route rows
+    # rounded to nearest, ties away / without the row scales (the reduce workgroups apply them).
+    EARLY = TP is not None and TP.PRO
+    PG = TP is not None and TP.PG
+    assert not (EARLY and PG), TP
+    RTA = TP is not None and TP.RTA
+    XS = TP is not None and TP.XS
+    # DownTP.LAS (K < 512, the epilogue right after the block): block n-1's store stage after block n's compute
+    # stage, so that the loads of block n+1 there go out before the route stores (written through) and the decode of
+    # block n+1 does not wait for them (vmcnt counts loads and stores in issue order).
+    LAS = TP is not None and TP.LAS
+    STORE_AUX = OUT_AUX if TP is None else TP.ROUTE_AUX
+    # The TP arguments: kernel arguments with TP, else compile-time None (not in the kernel's signature).
+    TPPtr = fx.Pointer if TP is not None else fx.Constexpr[int]
+    TPInt = fx.Int32 if TP is not None else fx.Constexpr[int]
     # Loads of a block in issue order (each delta dword ahead of the weights it decodes, the channel factors last),
     # and the ones that step k of the previous block's compute stage issues.
     LOAD_ORDER = []
@@ -170,13 +209,22 @@ def compile_a8w4_gemm2(
         for bm, at in EPI_AT.items()
     }
     # VALU ops of one 64-K decode and of one epilogue tile (4 x row scale, 4 x 2 RNE, 2 v_perm): the shares of the
-    # sched_group_barrier pattern.
+    # sched_group_barrier pattern (TP: RTA 4 x 1 for the rounding, XS no row scale).
     DECODE_VALU = 20
-    EPILOGUE_TILE_VALU = 14
+    EPILOGUE_TILE_VALU = (0 if XS else 4) + (4 if RTA else 8) + 2
 
     def _part(part):
-        """This workgroup's part of the hidden dimension (grid x without XCD_CHUNK)."""
-        return part if XCD_CHUNK > 0 else fx.Int32(fx.gpu.block_idx.x)
+        """This workgroup's part of the hidden dimension (grid x without XCD_CHUNK and TP)."""
+        return part if XCD_CHUNK > 0 or TP is not None else fx.Int32(fx.gpu.block_idx.x)
+
+    def _chunk_tokens(p_desc):
+        """TP roles of a ``CHUNKED`` launch: the chunk's tokens ``[desc[1], desc[2])`` and its index ``desc[3]``."""
+        desc = fxh.view_as_torch_tensor(p_desc, (4,), fx.Int32)
+        return {
+            "t_lo": fx.Int32(desc[1]),
+            "t_hi": fx.Int32(desc[2]),
+            "chunk": fx.Int32(desc[3]),
+        }
 
     def _rne_bits(value):
         bits = value.bitcast(fx.Uint32)
@@ -192,7 +240,19 @@ def compile_a8w4_gemm2(
         ]
         return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
-    @flyc.kernel
+    def _pack_bf16_rta(values):
+        # Finite f32 -> BF16 round to nearest, ties away from zero (DownTP.RTA): one add per value.
+        words = [
+            a8w4._perm(
+                values[2 * i + 1].bitcast(fx.Uint32) + fx.Uint32(0x8000),
+                values[2 * i].bitcast(fx.Uint32) + fx.Uint32(0x8000),
+                0x07060302,
+            )
+            for i in range_constexpr(values.numel // 2)
+        ]
+        return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
+
+    @(flyc.kernel if TP is None else flyc.kernel(name="a8w4_down_prefill_tp"))
     def a8w4_down_prefill(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,
@@ -206,11 +266,31 @@ def compile_a8w4_gemm2(
         p_a_scale: fx.Pointer,
         p_loc: fx.Pointer,
         M: fx.Int32,
+        p_out: TPPtr = None,
+        p_ctr: TPPtr = None,
+        p_tab: TPPtr = None,
+        p_epoch: TPPtr = None,
+        p_err: TPPtr = None,
+        rank: TPInt = None,
+        tpq: TPInt = None,
+        limit: TPInt = None,
+        task_pad: TPInt = None,
     ):
         # The cache holds IR of one trace, and a launcher can be traced again.
         flyobj.clear_all()
         tid = fx.gpu.thread_idx.x
-        if const_expr(XCD_CHUNK > 0):
+        if const_expr(TP is not None):
+            if const_expr(TP.TRACE):
+                TP.trace(p_ctr, task_pad, 0)
+            role, idx, part = TP.roles(fx.Int32(fx.gpu.block_idx.x), task_pad)
+            if const_expr(XCD_CHUNK > 0):
+                step = idx // a8w4.XCDS
+                e_idx = (
+                    (step // XCD_CHUNK) * a8w4.XCDS + idx % a8w4.XCDS
+                ) * XCD_CHUNK + step % XCD_CHUNK
+            else:
+                e_idx = idx
+        elif const_expr(XCD_CHUNK > 0):
             wg = fx.Int32(fx.gpu.block_idx.x)
             step = wg // a8w4.XCDS
             work = ((step // CHUNK) * a8w4.XCDS + wg % a8w4.XCDS) * CHUNK + step % CHUNK
@@ -219,9 +299,18 @@ def compile_a8w4_gemm2(
         else:
             e_idx = fx.gpu.block_idx.y
             part = e_idx  # unused: _part reads grid x
-        max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
+        if const_expr(CHUNKED):
+            # The reduce / owner workgroups read position 0 (their idx may pass the chunk's bound).
+            pos = (role == 0).select(e_idx, fx.Int32(0))
+            active, e_idx = a8w4.chunk_block(p_num_valid_ids, pos)
+        else:
+            max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
+            active = e_idx * BM < max_valid_id
+        if const_expr(TP is not None):
+            # Role 0: compute (down_tp.ROLE_COMPUTE).
+            active = (role == 0) & active
 
-        if e_idx * BM < max_valid_id:
+        if active:
             arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
             arg_p_output = fxh.view_as_torch_tensor(
                 fxh._as_ptr(p_output, fx.BFloat16) + fx.Int64(e_idx) * (BM * N), (BM, N)
@@ -289,11 +378,57 @@ def compile_a8w4_gemm2(
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
-            gather_A(ldsA0, 0)
+            def gather_issue(part, k0):
+                """``gather_A``'s loads into registers (``PG``): [(LDS atom, registers)] for ``gather_store``."""
+                cp_ldsA0 = flatten_A(part)
+                cp_rows = flatten_A(
+                    fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
+                )
+                cp_cols = flatten_A(
+                    fxh.make_1d_coord_tensor(part, 1, fx.make_int_tuple(k0))
+                )
+                staged = []
+                for dst, row, col in fxh.all_copy_atoms(
+                    cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
+                ):
+                    sorted_id = row[0].bitcast(fx.Uint32)
+                    atom_A = fxh.atom_tensor(
+                        arg_p_input,
+                        (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
+                        128,
+                    )
+                    regs = fx.make_fragment_like(dst)
+                    fx.copy(cp_atom, atom_A, regs)
+                    staged.append((dst, regs))
+                return staged
 
-            nBN = N // BLOCK_N // NSPLIT
-            # First 64-row block of this workgroup's part of the hidden dimension.
-            n0 = _part(part) * nBN if NSPLIT > 1 else 0
+            def gather_store(staged):
+                """The LDS stores of ``gather_issue``'s loads, then a barrier."""
+                lds_atom = flyobj.get_universal_copy_atom(fp8, 128)
+                for dst, regs in staged:
+                    fx.copy(lds_atom, regs, dst)
+                fx.gpu.barrier()
+
+            if const_expr(PG):
+                # The sorted id of row BM/2 (the half-block branch below) and both gather passes load at once.
+                half_sid = arg_p_sorted_ids[BM // 2] if BM % 64 == 0 else None
+                staged_A = [gather_issue(ldsA0, 0)] + [
+                    gather_issue(lds_A(A_COLS[p]), A_K0[p])
+                    for p in range(1, len(A_COLS))
+                ]
+                gather_store(staged_A[0])
+            elif const_expr(not EARLY):
+                gather_A(ldsA0, 0)
+
+            if const_expr(TP is not None and TP.CW):
+                # Column blocks of TP.CW widths (512 columns: 8 blocks of 64 rows); the block loop runs to a
+                # run-time bound.
+                nBN = TP._width_of(part) * (512 // BLOCK_N)
+                n0 = TP._col0(part) // BLOCK_N
+            else:
+                nBN = N // BLOCK_N // NSPLIT
+                # First 64-row block of this workgroup's part of the hidden dimension.
+                n0 = _part(part) * nBN if NSPLIT > 1 else 0
             # The second mode (tokens, the MMA's N) broadcasts the per-channel scale with stride 0 and spans
             # one whole N tile (16): FlyDSL >= 0.5.1 rejects a fragment view whose extent is not a multiple
             # of the tile.
@@ -314,67 +449,8 @@ def compile_a8w4_gemm2(
                 num_records_bytes=fx.Int64(M) * TOPK * 4,
             )
 
-            def body(bm, ops):
-                # Computes the first bm sorted rows; ops is a fresh builder cache per variant.
-                ldsA = fx.flat_divide(ldsA0, (bm, BLOCK_K))
-                layoutC = fx.make_composed_layout(
-                    fx.static(swz), fx.make_ordered_layout((bm, BLOCK_N, 2), (1, 0, 2))
-                )
-                layoutCt = fx.make_composed_layout(
-                    fx.static(swz), fx.make_ordered_layout((BLOCK_N, bm, 2), (0, 1, 2))
-                )
-                ldsC = lds.C.peek().view(layoutC)
-                ldsCt = lds.C.peek().view(layoutCt)
-                mm = ops.create_thr_mma(fp8, (4, 1, 1))
-
-                c_fake_tensor = fx.make_view(
-                    fx.get_iter(arg_p_input),
-                    fx.make_ordered_layout((BLOCK_N, bm), (0, 1)),
-                )
-                fragC = [
-                    mm.make_fragment_C(c_fake_tensor),
-                    mm.make_fragment_C(c_fake_tensor),
-                ]
-                fragC_bf16 = fx.make_fragment_like(fragC[0], fx.BFloat16)
-
-                frag_act = [
-                    ops.load_tiled_mma_fragB(
-                        mm, ldsA, [None, None, 0, None], copy_atom_bits=128
-                    )
-                ]
-                for p in range_constexpr(1, len(A_COLS)):
-                    fx.gpu.barrier()  # Every wave has read the previous part before it is overwritten.
-                    part = lds_A(A_COLS[p])
-                    gather_A(part, A_K0[p])
-                    frag_act.append(
-                        ops.load_tiled_mma_fragB(
-                            mm,
-                            fx.flat_divide(part, (bm, BLOCK_K)),
-                            [None, None, 0, None],
-                            copy_atom_bits=128,
-                        )
-                    )
-                fx.gpu.barrier()  # Finish reading ldsA before ldsC reuses its storage.
-
-                # One row scale (activation scale x routing weight) per 16-row MMA tile, as every value of a lane's
-                # C fragment in tile t belongs to token 16 t + lane % 16.
-                lane = fx.Int32(tid) % 64
-                row_scale = []
-                for t in range_constexpr(bm // 16):
-                    row = lane % 16 + t * 16
-                    sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
-                    a_sc = arg_a_scale_flat[
-                        fx.Int32(sorted_id & 0xFFFFFF) * TOPK
-                        + fx.Int32(sorted_id >> 24)
-                    ]
-                    row_scale.append(a_sc * arg_p_sorted_weights[row])
-
-                # Decoded FP8 weight operand of one 64-row block: (8, 1, 2, KB).
-                w_fake = fx.make_view(
-                    fx.get_iter(arg_p_input),
-                    fx.make_layout((BLOCK_N, BLOCK_K, KB), (K, 1, BLOCK_K)),
-                )
-                frag_w = mm.make_fragment_A(w_fake)
+            def weight_state(ops, mm):
+                """Registers of two weight blocks (slot = block parity) and their loader ``load_g2r``."""
                 w_voff, d_voff = a8w4.lane_offsets(tid, K)
                 w_regs = [
                     [
@@ -429,6 +505,111 @@ def compile_a8w4_gemm2(
                                 frag_pc_scales[slot],
                             )
 
+                return w_regs, d_regs, frag_pc_scales, load_g2r
+
+            if const_expr(EARLY):
+                # PRO: all loads of the first two weight blocks and loc's sorted row go out before the activations
+                # are gathered (they depend on the expert and the sorted ids only; live across the half-block
+                # branch, so block 1's loads cannot ride in block 0's steps).
+                mm_early = flyobj.create_thr_mma(fp8, (4, 1, 1))
+                early_w = weight_state(flyobj, mm_early)
+                early_w[3](0, 0, LOAD_ORDER)
+                early_w[3](1, 1, LOAD_ORDER)
+                loc_sid = arg_p_sorted_ids[fx.Int32(tid) % BM]
+                gather_A(ldsA0, 0)
+
+            def body(bm, ops):
+                # Computes the first bm sorted rows; ops is a fresh builder cache per variant.
+                ldsA = fx.flat_divide(ldsA0, (bm, BLOCK_K))
+                layoutC = fx.make_composed_layout(
+                    fx.static(swz), fx.make_ordered_layout((bm, BLOCK_N, 2), (1, 0, 2))
+                )
+                layoutCt = fx.make_composed_layout(
+                    fx.static(swz), fx.make_ordered_layout((BLOCK_N, bm, 2), (0, 1, 2))
+                )
+                ldsC = lds.C.peek().view(layoutC)
+                ldsCt = lds.C.peek().view(layoutCt)
+                mm = mm_early if EARLY else ops.create_thr_mma(fp8, (4, 1, 1))
+
+                c_fake_tensor = fx.make_view(
+                    fx.get_iter(arg_p_input),
+                    fx.make_ordered_layout((BLOCK_N, bm), (0, 1)),
+                )
+                fragC = [
+                    mm.make_fragment_C(c_fake_tensor),
+                    mm.make_fragment_C(c_fake_tensor),
+                ]
+                fragC_bf16 = fx.make_fragment_like(fragC[0], fx.BFloat16)
+
+                def load_act():
+                    """The activation fragments (B operand), the second gather pass between the two reads."""
+                    frag_act = [
+                        ops.load_tiled_mma_fragB(
+                            mm, ldsA, [None, None, 0, None], copy_atom_bits=128
+                        )
+                    ]
+                    for p in range_constexpr(1, len(A_COLS)):
+                        fx.gpu.barrier()  # Every wave has read the previous part before it is overwritten.
+                        part = lds_A(A_COLS[p])
+                        if const_expr(PG):
+                            gather_store(staged_A[p])
+                        else:
+                            gather_A(part, A_K0[p])
+                        frag_act.append(
+                            ops.load_tiled_mma_fragB(
+                                mm,
+                                fx.flat_divide(part, (bm, BLOCK_K)),
+                                [None, None, 0, None],
+                                copy_atom_bits=128,
+                            )
+                        )
+                    fx.gpu.barrier()  # Finish reading ldsA before ldsC reuses its storage.
+                    return frag_act
+
+                def load_row_scales():
+                    # One row scale (activation scale x routing weight) per 16-row MMA tile, as every value of a
+                    # lane's C fragment in tile t belongs to token 16 t + lane % 16.
+                    lane = fx.Int32(tid) % 64
+                    row_scale = []
+                    for t in range_constexpr(bm // 16):
+                        row = lane % 16 + t * 16
+                        sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                        a_sc = arg_a_scale_flat[
+                            fx.Int32(sorted_id & 0xFFFFFF) * TOPK
+                            + fx.Int32(sorted_id >> 24)
+                        ]
+                        row_scale.append(a_sc * arg_p_sorted_weights[row])
+                    return row_scale
+
+                row_scale = None
+                if const_expr(PG):
+                    # The row scales and block 0's loads go out before the activation fragments are read from LDS
+                    # (inside the branch: nothing live across it but the second gather pass).
+                    pg_w = weight_state(ops, mm)
+                    if const_expr(not XS):
+                        row_scale = load_row_scales()
+                    pg_w[3](0, 0, LOAD_ORDER)
+                    frag_act = load_act()
+                elif const_expr(EARLY):
+                    # The row scales' loads go out before the activation fragments are read from LDS.
+                    if const_expr(not XS):
+                        row_scale = load_row_scales()
+                    frag_act = load_act()
+                else:
+                    frag_act = load_act()
+                    if const_expr(not XS):
+                        row_scale = load_row_scales()
+
+                # Decoded FP8 weight operand of one 64-row block: (8, 1, 2, KB).
+                w_fake = fx.make_view(
+                    fx.get_iter(arg_p_input),
+                    fx.make_layout((BLOCK_N, BLOCK_K, KB), (K, 1, BLOCK_K)),
+                )
+                frag_w = mm.make_fragment_A(w_fake)
+                w_regs, d_regs, frag_pc_scales, load_g2r = (
+                    early_w if EARLY else (pg_w if PG else weight_state(ops, mm))
+                )
+
                 def decode(slot, kb):
                     """FP4 -> FP8 of the weights of 64-K block kb in ``slot`` (DECODE_VALU ops)."""
                     lut = a8w4.fp8_lut(
@@ -450,23 +631,31 @@ def compile_a8w4_gemm2(
 
                 def epilogue_tile(acc, t):
                     """Row scale and RNE BF16 of 16-row tile t of a C fragment (channel factor applied) into
-                    fragC_bf16 (EPILOGUE_TILE_VALU ops)."""
+                    fragC_bf16 (EPILOGUE_TILE_VALU ops; TP: RTA rounds ties away, XS keeps the row scale out).
+                    """
                     vals = acc[None, 0, t].load()
-                    fragC_bf16[None, 0, t].store(
-                        _pack_bf16_rne(
-                            Vec.from_elements(
-                                [vals[v] * row_scale[t] for v in range_constexpr(4)],
-                                fx.Float32,
+                    pack = _pack_bf16_rta if RTA else _pack_bf16_rne
+                    if const_expr(XS):
+                        fragC_bf16[None, 0, t].store(pack(vals))
+                    else:
+                        fragC_bf16[None, 0, t].store(
+                            pack(
+                                Vec.from_elements(
+                                    [
+                                        vals[v] * row_scale[t]
+                                        for v in range_constexpr(4)
+                                    ],
+                                    fx.Float32,
+                                )
                             )
                         )
-                    )
 
                 def write_r2s(buf):
                     fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, buf])
 
                 out_tiles = fx.flat_divide(arg_p_output, (bm, BLOCK_N))
                 cp_atom_out_128b = fx.make_copy_atom(
-                    fx.rocdl.BufferCopy(128, OUT_AUX), fx.BFloat16
+                    fx.rocdl.BufferCopy(128, STORE_AUX), fx.BFloat16
                 )
                 thrv_out = tcopyLDS.partition_D(out_tiles)
                 fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
@@ -551,6 +740,11 @@ def compile_a8w4_gemm2(
                         compute_block(slot, load_n)
                         fx.gpu.barrier()
                         store_s2g(n - 1, 1 - slot)
+                    elif const_expr(LAS):
+                        compute_block(slot, load_n)
+                        store_s2g(n - 1, 1 - slot)
+                        epilogue(slot)
+                        fx.gpu.barrier()
                     else:
                         store_s2g(n - 1, 1 - slot)
                         compute_block(slot, load_n)
@@ -558,8 +752,12 @@ def compile_a8w4_gemm2(
                         fx.gpu.barrier()
 
                 # ======== Prologue: all loads of block 0, its compute stage ========
-                load_g2r(0, 0, LOAD_ORDER)  # VMEM of block 0
-                compute_block(0, 1, prev=False)
+                if const_expr(TP is not None and TP.TRACE == 2):
+                    TP.trace(p_ctr, task_pad, 16)
+                if const_expr(not (EARLY or PG)):
+                    load_g2r(0, 0, LOAD_ORDER)  # VMEM of block 0
+                # PRO: block 1's loads went out with block 0's (before the gather).
+                compute_block(0, None if EARLY else 1, prev=False)
                 if const_expr(not LATE_EPILOGUE):
                     epilogue(0)
                     fx.gpu.barrier()
@@ -574,13 +772,17 @@ def compile_a8w4_gemm2(
                     epilogue(1)
                     fx.gpu.barrier()
                 store_s2g(nBN - 1, 1)
+                if const_expr(TP is not None and TP.TRACE == 2):
+                    TP.trace(p_ctr, task_pad, 20)
 
             if const_expr(BM % 64 == 0):
                 # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice. Raw
                 # readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the
                 # shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
                 half_id = fx.Int32(
-                    rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 2])
+                    rocdl.readfirstlane(
+                        T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
+                    )
                 )
                 if (half_id & 0xFFFFFF) >= M:
                     body(BM // 2, fxh.FlyObjCache())
@@ -592,7 +794,7 @@ def compile_a8w4_gemm2(
             # Sorted row of each valid route (padding rows store nothing). Stored after the main loop:
             # at the start the store made the whole kernel ~30% slower (Qwen TP2).
             row = fx.Int32(tid) % BM
-            sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+            sid = (loc_sid if EARLY else arg_p_sorted_ids[row]).bitcast(fx.Uint32)
             token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
             route = (token * LOC_TOPK + fx.Int32(sid >> 24)) * 4
             past = fx.Int32(0x7FFF0000)
@@ -603,6 +805,38 @@ def compile_a8w4_gemm2(
                 _buffer_rsrc(p_loc, fx.Int64(M) * (LOC_TOPK * 4)),
                 fx.Int32(e_idx) * BM + row,
                 first.select((token < M).select(route, past), past),
+                0 if TP is None else TP.ROUTE_AUX,
+            )
+
+        if const_expr(TP is not None):
+            TP.finish(
+                role,
+                idx,
+                part,
+                TP.args(
+                    p_loc=p_loc,
+                    p_routes=p_output,
+                    p_out=p_out,
+                    p_ctr=p_ctr,
+                    p_tab=p_tab,
+                    p_epoch=p_epoch,
+                    p_err=p_err,
+                    M=M,
+                    rank=rank,
+                    tpq=tpq,
+                    limit=limit,
+                    task_pad=task_pad,
+                    **(_chunk_tokens(p_num_valid_ids) if CHUNKED else {}),
+                    **(
+                        {
+                            "p_a_scale": p_a_scale,
+                            "p_weights": p_sorted_weights,
+                            "topk": TOPK,
+                        }
+                        if XS
+                        else {}
+                    ),
+                ),
             )
 
     @flyc.jit
@@ -650,4 +884,65 @@ def compile_a8w4_gemm2(
         ).launch(grid=grid, block=(256, 1, 1), stream=stream)
 
     launch.compile_hints["target_features"] = "-packed-fp32-ops"
-    return launch
+    if TP is None:
+        return launch
+
+    @flyc.jit
+    def launch_tp(
+        p_input: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_w_delta: fx.Pointer,
+        p_output: fx.Pointer,
+        p_sorted_ids: fx.Pointer,
+        p_sorted_weights: fx.Pointer,
+        p_sorted_expert_ids: fx.Pointer,
+        p_num_valid_ids: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_a_scale: fx.Pointer,
+        p_loc: fx.Pointer,
+        p_out: fx.Pointer,
+        p_ctr: fx.Pointer,
+        p_tab: fx.Pointer,
+        p_epoch: fx.Pointer,
+        p_err: fx.Pointer,
+        M: fx.Int32,
+        rank: fx.Int32,
+        tpq: fx.Int32,
+        limit: fx.Int32,
+        task_num: fx.Int32,
+        stream: fx.Stream,
+    ):
+        CompilationContext.get_current()
+        features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
+        # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
+        per = a8w4.XCDS * max(XCD_CHUNK, 1)
+        task_pad = (task_num + (per - 1)) // per * per
+        a8w4_down_prefill(
+            p_input,
+            p_weight,
+            p_w_delta,
+            p_output,
+            p_sorted_ids,
+            p_sorted_weights,
+            p_sorted_expert_ids,
+            p_num_valid_ids,
+            p_w_scale,
+            p_a_scale,
+            p_loc,
+            M,
+            p_out,
+            p_ctr,
+            p_tab,
+            p_epoch,
+            p_err,
+            rank,
+            tpq,
+            limit,
+            task_pad,
+            value_attrs={"llvm.target_features": features},
+        ).launch(grid=(TP.grid(task_pad), 1, 1), block=(256, 1, 1), stream=stream)
+
+    launch_tp.compile_hints["target_features"] = "-packed-fp32-ops"
+    if TP.WPE:
+        launch_tp.compile_hints["waves_per_eu"] = TP.WPE
+    return launch_tp

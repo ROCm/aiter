@@ -54,6 +54,8 @@ flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 
 - 流式：GU 每 wave 管 G 对 gate/up 块，权重直读 VGPR 提前 P 步，激活经 LDS 环（4 子块时提前一步解码）；Down 激活留 VGPR/LDS，权重提前 1–2 对
 - prefill：GU 4 wave 或每 CU 1 WG 持久化乒乓（两组各走项流、一算一装），权重提前 2 tile；Down 的 mq 驻留 VGPR，逐 64 列块：解码与下块读穿插 MFMA、K≥512 收尾延后
 - 多卡层（`MegaMoeTPGfx942`）经 `_TPHooks` 换末步（跨卡求和）、开几个只由它用的编译期选项；单卡入口不传，kernel 不变（[多卡 README](../../mega_moe_tp_gfx942/README.md)）
+  - prefill Down 的 `TP=` / `CHUNKED=` 编译变体即多卡 Down_tp 的计算体；持久化 Gate/Up 也收 `CHUNKED`（规则 PT11）
+  - 两者见[多卡 kernels.md](../../mega_moe_tp_gfx942/kernels.md)「Down_tp 的 prefill 计算体」「token 分块」节
 ## 3. 关键决策
 <!-- 3–6 条；“为什么”给一个关键数字。 -->
 routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同（只改读取宽度、解码、量化与预取）；shared 小工作量时并进 decode，其余复用 xq、折进末次规约。

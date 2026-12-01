@@ -908,9 +908,9 @@ def pool():
 # =====================================================================================================================
 # Region 1: basic tests (-m basic): one case per path of this layer x shape -- the decode tier with the sum in the
 # Down decode kernel (per route, by slot pair on pre-quantized rows, the mixed routed + shared decode -- from two rows
-# on with the exchange deferred --, the mixed Gate/Up with the slot-pair Down computing the shared expert's Down, the
-# shared expert folded into the slot-pair Down), the streaming tier with the
-# custom all-reduce, with sum_tp, with tp_reduce (copying after the atomic streaming Down) and with the sum streamed
+# on with the exchange deferred --, the mixed Gate/Up with the slot-pair Down computing the shared expert's Down), the
+# streaming tier with the custom all-reduce, with sum_tp (DeepSeek-V4.1 TP4 from DECODE_TIER_MAX_M's 6 rows on, the
+# shared expert on a side stream), with tp_reduce (copying after the atomic streaming Down) and with the sum streamed
 # out of the Down (down_tp), the prefill tier with down_tp (TP2 from CHUNK_SPEC's 8192 rows on in token chunks with
 # the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
 # family and the fused communication kernels the rules give that M (_want; each case's comment names today's),
@@ -942,7 +942,7 @@ BASIC = [
     (
         "ds_layer_tp4",
         8,
-    ),  # fold: the same Down, the shared GEMMs on a side stream; Gate/Up deduplicated by expert
+    ),  # past the decode tier (6): a8w4_down_stream_bm16 > a8w4_route_sum_tp, the shared GEMMs on a side stream
     # streaming tier: weights streamed once per expert block
     ("tp2", 256),  # the custom all-reduce after the atomic streaming Down
     ("ds_layer_tp4", 64),  # a8w4_route_sum_tp: the route sum and the sum in one kernel
@@ -1250,11 +1250,10 @@ def test_set_weights(pool):
 # Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
 # prepare(), forward is captured once (static input / output buffers) and replayed on two other input groups, once
 # per exit: the sum in the Down decode kernel (TP2 6; DeepSeek-V4.1 TP4 1, the mixed decode, 2, the same with the
-# exchange deferred, 4, the mixed Gate/Up with the slot-pair Down, and 8, the shared expert on its side stream), the
-# custom all-reduce (TP4 64), sum_tp
-# (DeepSeek-V4.1 TP4 64 with the side stream), the sum streamed out of the streaming Down (TP4 2048) and of the
-# prefill Down (TP2 4096, DeepSeek-V4.1 TP4 2048; TP2 8192 in token chunks with the one-shot SDMA sum, the queues
-# acquired by prepare()). The captured path is the one the rules give (_want).
+# exchange deferred, and 4, the mixed Gate/Up with the slot-pair Down), the custom all-reduce (TP4 64), sum_tp
+# (DeepSeek-V4.1 TP4 8 and 64, the shared expert on its side stream), the sum streamed out of the streaming Down
+# (TP4 2048) and of the prefill Down (TP2 4096, DeepSeek-V4.1 TP4 2048; TP2 8192 in token chunks with the one-shot
+# SDMA sum, the queues acquired by prepare()). The captured path is the one the rules give (_want).
 GRAPH_CASES = [
     ("tp2", 6),
     ("tp4", 64),
@@ -2092,12 +2091,13 @@ def test_peer_waits_and_timeouts(pool, shape, M):
 
 # --- 2.14 TP2's token chunks ----------------------------------------------------------------------------------------
 # Why: the benchmark takes TP2's token chunks (CHUNK_SPEC) at multiples of 8192 rows only and always chunked; 2.12
-# tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens) take
+# tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens; only
+# the first chunk's Gate/Up persistent, moe_a8w4._prefill_chunks) and 32768 (both chunks' Gate/Up persistent) take
 # the rules' path (one one-shot Down per chunk, then tp_reduce) with right sums, and each is bitwise the same as the
 # path without chunks (CHUNK_DOWN off: one prefill Down whose owners sum), as itself again after that path (the
 # modes share down_tp's flags, epochs and block counters) and after reset() (the SDMA queues recreated), with no
 # error bits.
-CHUNK_TOKENS = (8192, 9999)
+CHUNK_TOKENS = (8192, 9999, 32768)
 
 
 def _job_chunks(state):
@@ -2154,7 +2154,7 @@ def test_tp2_token_chunks(pool):
 # launch the same Down kernel names, so the rules (_want), the basic tests and 2.12's boundaries do not tell them
 # apart, and the benchmark only times them. Here the batches of _shared_mode_tokens -- every M on both sides of a
 # mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's DECODE_TIER_MAX_M; with
-# DeepSeek-V4.1 TP4's limit at 10: 3 / 4 and 7 / 8, its MTP layer 6 / 7 and 7 / 8) and the last M of a mode that
+# DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed) and the last M of a mode that
 # changes nowhere on it (a tier of one mode) -- run on Gaussian routing and on routing with a padding token (-1
 # everywhere: output 0), a masked first route (its shared expert dropped too), a masked shared column and masked
 # middle routes, against the FP32 reference and the rules; its steps must be the mode's (SHARED_MODE_STEPS: mixed and
@@ -2741,6 +2741,70 @@ def test_route_row_arithmetic(pool, shape):
     _assert_route_rows(rows, ROUTE_ROWS[shape][1], r"a8w4_down_prefill_bm\d+_tp")
 
 
+# --- 2.19 the prefill Down_tp's store order and prologue (DownTP.LAS / PRO) -----------------------------------------
+# Why: DOWN_TUNE's LAS (K < 512: block n-1's route stores after block n's compute stage) and PRO (the first weight
+# blocks' loads ahead of the activations' gather) change neither a kernel name nor the bits; the basic tests and the
+# benchmark check the tolerance only, and 2.16 turns off CW / PG alone. Here Qwen TP2 (LAS) and TP4 (PRO and LAS) at
+# M 4096, the prefill Down_tp, run twice on the same inputs, with DOWN_TUNE and with LAS / PRO off: the same path,
+# the same bits, against the FP32 reference, no error bits.
+STORE_ORDER_TOKENS = 4096
+STORE_ORDER_FIELDS = ("LAS", "PRO")
+
+
+def _job_store_order(state, shape):
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    M, saved = STORE_ORDER_TOKENS, mod.DOWN_TUNE
+    spec = saved[(SHAPES[shape]["world"], SHAPES[shape]["H"])]
+    if not isinstance(spec, dict):
+        spec = next(f for up_to, f in spec if up_to is None or M <= up_to)
+
+    def strip(fields):
+        return {k: v for k, v in fields.items() if k not in STORE_ORDER_FIELDS}
+
+    off = {
+        k: strip(v) if isinstance(v, dict) else tuple((u, strip(f)) for u, f in v)
+        for k, v in saved.items()
+    }
+    inputs = state.inputs(shape, M, 3)
+    layer._seen.clear()  # a first call's wait bound: either run may compile
+    y = layer.forward(*inputs).clone()
+    path = ">".join(layer.last_path)
+    layer._seen.clear()
+    mod.DOWN_TUNE = off
+    try:
+        y_off = layer.forward(*inputs)
+    finally:
+        mod.DOWN_TUNE = saved
+    return [
+        dict(
+            M=M,
+            path=path,
+            path_off=">".join(layer.last_path),
+            want=_want(layer, M),
+            got=_got(path),
+            fields=sorted(set(spec) & set(STORE_ORDER_FIELDS)),
+            same=torch.equal(y, y_off),
+            bits=layer.poll_errors(),
+            **_verify(state, shape, raw, shared, inputs, y),
+        )
+    ]
+
+
+@pytest.mark.parametrize("shape", ("tp2", "tp4"))
+def test_store_order(pool, shape):
+    rows = _member_rows(pool.run("store_order", shape=shape), shape)
+    _assert_verified(rows)
+    _assert_paths(rows, SHAPES[shape]["shared"])
+    for r in rows:
+        assert "LAS" in r["fields"] and r["path_off"] == r["path"], r
+        assert re.search(r"a8w4_down_prefill_bm\d+_tp", r["path"]), r
+        assert r["same"] and r["bits"] == 0, r
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -2983,8 +3047,9 @@ def test_dp_all_gather_reduce_scatter_rule(pool):
 # Why: the benchmark and the basic tests send real tokens only. Serving pads every rank to the same M_r with rows
 # routed to -1 in every column (output 0, no shared expert) and may mask a token's first route (its shared expert
 # dropped as well, its other routes kept). Rank r pads its last 0, 1, M_r / 2, M_r rows (the last rank only padding,
-# random x in every padding row) and masks the first route of its first real row; M_r 2 (decode: the sum in the Down
-# decode kernel), 300 (streaming: tp_reduce), 1024 (prefill: the sum streamed out of the Down).
+# random x in every padding row) and masks the first route of its first real row; M_r 2 (8 rows, past the decode
+# tier: sum_tp; padding on the decode tier: D.14), 300 (streaming: tp_reduce), 1024 (prefill: the sum streamed out of
+# the Down).
 DP_PAD_TOKENS = (2, 300, 1024)
 
 
@@ -3124,10 +3189,10 @@ def test_dp_cuda_graph(pool, m):
 
 # --- D.6 out=, M_r = 0 ------------------------------------------------------------------------------------------
 # Why: the benchmark and the basic tests never pass ``out`` and never send M_r = 0. ``out`` (NaN-filled) must hold
-# the output and be returned at every exit: M_r 2 (decode: this rank's rows copied into it), 8 (sum_tp), 300
+# the output and be returned at every exit: M_r 1 (decode: this rank's rows copied into it), 8 (sum_tp), 300
 # (tp_reduce) and 1024 (the prefill Down's sum), which store the sums straight into it; M_r = 0 on every rank returns
 # an empty output, launches nothing and communicates nothing.
-DP_OUT_TOKENS = (2, 8, 300, 1024)
+DP_OUT_TOKENS = (1, 8, 300, 1024)
 
 
 def _job_dp_out_arg(state):
@@ -3703,8 +3768,9 @@ def test_dp_entry_bitwise(pool):
 
 
 # --- D.14 the shared expert's decode modes ------------------------------------------------------------------------
-# Why: as 2.15 for the ag_rs mode, of world * M_r rows (with DeepSeek-V4.1 TP4's decode tier limit at 10: M_r 1 pair,
-# 2 fold; D.10's boundaries and D.3's padding do not tell pair from fold). Each M_r of _shared_mode_tokens runs twice
+# Why: as 2.15 for the ag_rs mode, of world * M_r rows (with DeepSeek-V4.1 TP4's decode tier limit at 6: M_r 1, pair;
+# D.10's boundaries and D.3's padding check neither the mode's steps nor padding there). Each M_r of
+# _shared_mode_tokens runs twice
 # (the same bits) on Gaussian routing and on routing with rank 1's last row padding, rank 0's first route, rank 2's
 # shared column and rank 3's middle routes masked, against the FP32 reference and the rules, with the mode's steps;
 # the modes run must be the ones the rules give the tier.

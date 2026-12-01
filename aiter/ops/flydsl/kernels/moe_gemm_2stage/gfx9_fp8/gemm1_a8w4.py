@@ -120,6 +120,12 @@ PT9. Weight lanes as gemm_1x4 (lanes 0..7 / 8..15 of a lane group read 128 conti
      lanes holding a channel's gate and up without the swap read two 64-byte segments per lane quad (1.05x).
 PT10. The next item's buffers and N offsets are built in tail memory stage T0 through ``_sgpr_pin`` (LLVM would
      hoist them to the item start).
+PT11. ``CHUNKED`` (``moe_a8w4._prefill_chunks``): the item positions are those of the token chunk's block list
+     (``chunks_a8w4``; dealt to the XCDs and N tiles as the sorted blocks are, bounded by its length ``desc[4]``).
+     The prologue looks up the sorted blocks of items 0 and 1; an item looks up the one two items ahead with one
+     more metadata load in head memory stage 0 (``PT_META_LATE``) and reads it into an SGPR in compute stage 2: memory
+     stage 2 already waited for tiles issued after that load (rule PT2), so neither costs a wait, and the expert id
+     load of memory stage 3 takes the block.
 """
 
 import functools
@@ -136,6 +142,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from . import common as fxh
 from . import common_a8w4 as a8w4
+from .chunks_a8w4 import DESC_WORDS
 from .common import make_gemm_helpers
 
 # Prefetch distance of the persistent Gate/Up in K tiles (rule PT2): A and W of tile k + PT_AHEAD are issued in
@@ -269,8 +276,8 @@ def compile_a8w4_gemm1(
     K >= 2560), one workgroup per CU (``CUS`` CUs, by default the current device's) dealing chunks of ``PT_CHUNK``
     sorted blocks to the XCDs; ``XCD_CHUNK`` does not apply to it.
     ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
-    positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
-    (``chunks_a8w4.chunk_bound``); it does not apply to ``PERSIST``.
+    positions are those of its block list (``common_a8w4.chunk_block``; with ``PERSIST`` rule PT11), task_num its
+    bound (``chunks_a8w4.chunk_bound``).
     Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
     """
     BM, BN = BLOCK_TILE_SIZE_M, BLOCK_TILE_SIZE_N
@@ -284,7 +291,6 @@ def compile_a8w4_gemm1(
     a_lds_size = BM * TILE_K
     assert 2 * a_lds_size <= 64 * 1024, f"A ping-pong needs {2 * a_lds_size} B of LDS"
     if PERSIST:
-        assert not CHUNKED, "PERSIST takes no CHUNKED"
         assert (BM, BN, TILE_K) == (64, 128, 128), "PERSIST: BM64 BN128 TK128 only"
         assert (
             K % (4 * TILE_K) == 0 and K >= 20 * TILE_K
@@ -862,6 +868,11 @@ def compile_a8w4_gemm1(
         -3: [("rows23", 16)],
     }
     PT_META_LOADS = {"e2": 1, "ids_nxt": 2, "ids_all": 1, "asc_all": 1}
+    if CHUNKED:
+        # Rule PT11: the block list entry of the item two ahead, read into an SGPR before the expert id load ("e2").
+        PT_META_LATE = {0: ["blk2"], **PT_META_LATE}
+        PT_META_COMP = {2: [("b2", 1)], **PT_META_COMP}
+        PT_META_LOADS = {**PT_META_LOADS, "blk2": 1}
 
     assert (
         pt_chunk > 0 and pt_chunk & (pt_chunk - 1) == 0
@@ -903,9 +914,11 @@ def compile_a8w4_gemm1(
         p_w_delta,
         p_sorted_ids,
         p_sorted_expert_ids,
+        p_desc,
     ):
         # One group stream: items q, q + PT_SPX, ... of its XCD, each a sorted block's 64 rows by one N tile.
-        # a_base: LDS pointer of the group's A ping buffer (pong follows).
+        # a_base: LDS pointer of the group's A ping buffer (pong follows). CHUNKED: p_desc the chunk's descriptor
+        # row, and the items' blocks are positions of its block list (rule PT11).
         TILE_M = BM
         contiguous_n = BN // 2
         I = N // 2
@@ -963,6 +976,15 @@ def compile_a8w4_gemm1(
             max_size=False,
             num_records_bytes=fx.Int64(task_num) * 4,
         )
+        if const_expr(CHUNKED):
+            # The chunk's block list (rule PT11; task_num: the call's sorted blocks, which bound its entries).
+            desc_buf = fx.rocdl.make_buffer_tensor(
+                fx.make_view(
+                    fx.recast_iter(fx.Int32, fxh._as_ptr(p_desc)), fx.make_layout(1, 1)
+                ),
+                max_size=False,
+                num_records_bytes=fx.Int64(task_num + DESC_WORDS) * 4,
+            )
         gather_ids_voff = [
             fx.Int32((a_lane_row + _thrs_m * j) * 4) for j in range(A_PASSES)
         ]
@@ -1295,6 +1317,11 @@ def compile_a8w4_gemm1(
         def load_expert(block):
             return fx.Int32(a8w4.load_dword(eid_buf, zero_voff, fx.Int32(block * 4))[0])
 
+        def load_block(pos):
+            # CHUNKED: the sorted block at position pos of the chunk's block list (rule PT11).
+            word = fx.Int32((pos + DESC_WORDS) * 4)
+            return fx.Int32(a8w4.load_dword(desc_buf, zero_voff, word)[0])
+
         def uniform(value):
             return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(value))))
 
@@ -1483,6 +1510,9 @@ def compile_a8w4_gemm1(
         lb1, n1 = _pt_next(lb0, n0)
         lb1, n1 = has1.select(lb1, lb0), has1.select(n1, n0)
         b1 = _pt_block(lb1, xcd)
+        if const_expr(CHUNKED):
+            b0 = uniform(load_block(b0))
+            b1 = uniform(load_block(b1))
         e0 = uniform(load_expert(b0))
         e1 = uniform(load_expert(b1))
         a_voff0 = gather_voff(load_ids(b0, gather_ids_voff))
@@ -1507,12 +1537,22 @@ def compile_a8w4_gemm1(
 
         def item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2):
             # The metadata units of an item by name (rule PT8); ``meta`` / ``ids_epi`` collect their results.
+            # CHUNKED: b_nxt2 is the block list position of the item two ahead, its sorted block meta["b_nxt2"].
             def rows(h):
                 for n in range_constexpr(2 * h, 2 * h + 2):
                     meta[("st", n)] = _pin(epi_row(ids_epi[n]))
 
+            def blk2():
+                meta["b_raw2"] = load_block(b_nxt2)
+
+            def b2():
+                meta["b_nxt2"] = uniform(meta["b_raw2"])
+
             def e2():
-                meta["e_raw2"] = load_expert(b_nxt2)
+                if const_expr(CHUNKED):
+                    meta["e_raw2"] = load_expert(meta["b_nxt2"])
+                else:
+                    meta["e_raw2"] = load_expert(b_nxt2)
 
             def ids_nxt():
                 meta["ids_nxt"] = load_ids(b_nxt, gather_ids_voff)
@@ -1555,6 +1595,8 @@ def compile_a8w4_gemm1(
                 "gather": gather,
                 "rows01": functools.partial(rows, 0),
                 "rows23": functools.partial(rows, 1),
+                "blk2": blk2,
+                "b2": b2,
             }
 
         def hooks(fns, names):
@@ -1715,6 +1757,8 @@ def compile_a8w4_gemm1(
             nstate = [c_even.load(), c_odd.load()] + meta["a_voff_nxt"]
             nstate += [meta[("st", n)] for n in range(_n_reps)]
             nstate += [meta[("asc", n)] for n in range(_n_reps)]
+            if const_expr(CHUNKED):
+                b_nxt2 = meta["b_nxt2"]
             nstate += [
                 e_nxt,
                 uniform(meta["e_raw2"]),
@@ -1795,6 +1839,13 @@ def compile_a8w4_gemm1(
         num_valid = fx.Int32(rocdl.readfirstlane(T.i32, _raw(num_valid_buf[0])))
         # Items of this XCD: its blocks (chunks of pt_chunk dealt to the XCDs in turn) times the N tiles.
         n_blocks = (num_valid + (BM - 1)) // BM
+        blocks = task_num
+        if const_expr(CHUNKED):
+            # Rule PT11: the positions of the chunk's block list (its length desc[4]); the call's sorted blocks
+            # (desc[0]: the whole call's valid count) bound the list's entries.
+            blocks = n_blocks
+            desc = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids))
+            n_blocks = fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(desc[4]))))
         n_blocks = (n_blocks < task_num).select(n_blocks, task_num)
         per = pt_chunk * a8w4.XCDS
         full = n_blocks // per
@@ -1821,7 +1872,7 @@ def compile_a8w4_gemm1(
                 arg_p_input,
                 a_base,
                 M,
-                task_num,
+                blocks,
                 p_output,
                 p_w_scale,
                 p_a_scale,
@@ -1829,6 +1880,7 @@ def compile_a8w4_gemm1(
                 p_w_delta,
                 p_sorted_ids,
                 p_sorted_expert_ids,
+                p_num_valid_ids,
             )
 
     @flyc.jit

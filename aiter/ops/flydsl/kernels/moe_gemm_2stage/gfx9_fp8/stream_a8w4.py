@@ -1731,7 +1731,7 @@ def compile_a8w4_down_stream(
         assert TP.COPY == int(ATOMIC) and TP.H == N, TP
         # loc's columns: the routed ones, then a folded shared expert's.
         assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
-        assert not (TP.PRO or TP.SB or TP.LAS), TP
+        assert not (TP.PRO or TP.LAS), TP
         ROUTE_AUX = TP.ROUTE_AUX
 
     def _tail_act(x_rsrc, r, lane):

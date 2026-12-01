@@ -3,7 +3,7 @@
 
 """Down with the cross-rank sum streamed out of it (``MegaMoeTPGfx942``, fused batches), gfx942.
 
-``DownTP`` makes the Down kernel -- the prefill one (``gemm2_tp``, ``TP=``, ``compile_down_tp``) or the
+``DownTP`` makes the Down kernel -- the prefill one (``gfx9_fp8.gemm2_a8w4``, ``TP=``, ``compile_down_tp``) or the
 streaming one (``gfx9_fp8.stream_a8w4``, ``TP=``, ``compile_down_stream_tp``) -- the first of the two kernels of the
 fused cross-rank sum, which it hides under the Down: while the compute workgroups produce the hidden dimension one
 column block after the other, workgroups of the same launch (inserted between them) reduce the finished blocks over
@@ -145,6 +145,7 @@ from ..communication_ops_utils import (
     atomic_add_global_at,
     atomic_or_global_at,
 )
+from ..moe_gemm_2stage.gfx9_fp8.gemm2_a8w4 import compile_a8w4_gemm2
 from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
     _DROP,
     _address,
@@ -155,7 +156,6 @@ from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
     compile_a8w4_down_stream,
 )
 from . import sdma
-from .gemm2_tp import compile_a8w4_gemm2_tp
 from .tp_reduce import (
     _EPOCH_BITS,
     ERR_TIMEOUT,
@@ -342,16 +342,16 @@ class DownTP:
     only and store this rank's partials into ``out``, the SDMA queue pushes them to the peer (rule 12); the chunk's
     block counters are ``ctr`` words ``chunk * NSPLIT_MAX`` on.
 
-    Compute workgroups' schedule (the prefill Down, ``gemm2_tp.compile_a8w4_gemm2_tp``; the results are the same bits): ``PRO``
-    issues the loads of the first two weight blocks, of the row scales and of ``loc``'s sorted row before the
-    activations are gathered; ``SB`` puts a scheduling barrier after the middle barrier of the block loop (else the
-    compiler hoists the next half's dequantization and MFMAs above it, next to their weight loads, whose wait then
-    also waits for the route stores issued before them: ``vmcnt`` counts loads and stores in issue order); ``LAS``
-    issues each half's weight loads before its route stores. ``WPE``: the kernel's ``waves_per_eu`` compile hint
-    (0: none); ``SB`` / ``LAS`` raise the VGPRs: with ``WPE`` they keep the occupancy. ``PG`` (not with ``PRO``):
-    the activations' gather passes load at once (the second's held in registers until the first is read), and the
-    row scales and the first two weight blocks load before the activation fragments are read -- fewer serial memory
-    round trips before the block loop, without ``PRO``'s registers live across the half-block branch.
+    Compute workgroups' schedule (the prefill Down, ``gemm2_a8w4.compile_a8w4_gemm2``'s body; the results are the same
+    bits): ``PRO`` issues the loads of the first two weight blocks, of the row scales and of ``loc``'s sorted row before
+    the activations are gathered (block 1's loads then do not ride in block 0's steps). ``WPE``: the kernel's
+    ``waves_per_eu`` compile hint (0: none). ``PG`` (not with ``PRO``): the activations' gather passes load at once
+    (the second's held in registers until the first is read), and the row scales and block 0's loads go out before
+    the activation fragments are read -- fewer serial memory round trips before the block loop, without ``PRO``'s
+    registers live across the half-block branch. ``LAS`` (K < 512, whose epilogue follows its block): block n-1's
+    store stage after block n's compute stage, so that block n+1's loads, spread over block n's steps, go out before
+    block n-1's route stores (written through) and block n+1's decode does not wait for those (``vmcnt`` counts loads
+    and stores in issue order); from K = 512 on (late epilogue) the store stage follows the compute stage anyway.
 
     ``CW`` (the prefill Down without ``OS``; empty: ``H / NSPLIT`` columns each): the widths of the ``NSPLIT`` column
     blocks in units of 512 columns, in grid order (block q: the columns from ``512 * sum(CW[:q])`` on). The last
@@ -367,9 +367,7 @@ class DownTP:
     (``acc = fma(scale, row, acc)`` in slot order, rounded once): the scale of slot k < ``TPArgs.topk`` of token t is
     ``x_scale[t, k] * sorted_weights[loc[t, k]]`` (the f32 product the compute workgroups take without ``XS``), 1
     for a folded shared expert's column (its rows are scaled by the shared expert's own Down) and 0 for a missing
-    route. ``XS`` moves registers from the compute workgroups' block loop to the reduce workgroups' sum: with ``SB``
-    / ``LAS`` (DeepSeek-V4.1 TP4's ``DOWN_TUNE``) the kernel then takes 276 VGPRs (one wave per SIMD), 256 with
-    ``WPE`` 2.
+    route. ``XS`` moves registers from the compute workgroups' block loop to the reduce workgroups' sum.
     """
 
     WORLD: int
@@ -394,7 +392,6 @@ class DownTP:
     OS: int = 0
     STAMP: int = 0
     PRO: int = 0
-    SB: int = 0
     LAS: int = 0
     PG: int = 0
     CW: tuple = ()
@@ -1248,11 +1245,11 @@ class TPArgs:
 def compile_down_tp(
     *, N, K, TOPK, LOC_TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp
 ):
-    """The streamed prefill Down launcher (``gemm2_tp.compile_a8w4_gemm2_tp`` with ``TP=tp``, ``CHUNKED`` with ``tp.OS``;
+    """The streamed prefill Down launcher (``gemm2_a8w4.compile_a8w4_gemm2`` with ``TP=tp``, ``CHUNKED`` with ``tp.OS``;
     ``LOC_TOPK``: ``loc``'s columns, ``tp.TOPK``): the arguments of the prefill Down up to ``loc``, then ``out``,
     ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit, task_num, stream."""
     assert tp.TOPK == LOC_TOPK, (tp.TOPK, LOC_TOPK)
-    return compile_a8w4_gemm2_tp(
+    return compile_a8w4_gemm2(
         N=N,
         K=K,
         TOPK=TOPK,

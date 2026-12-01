@@ -418,10 +418,13 @@ MID_MAX_M = {(4, 5120): 1024}
 # The op's decode tier stops at DECODE_TIER_MAX_M[(world size, hidden size)] rows in these layers (other shapes: the
 # op's limit; ``moe_a8w4._TPHooks.decode_max_m``, both modes): with the inter dim sharded the streaming tier and the
 # custom all-reduce overtake the decode kernels with the fused sum (decode_tp) well below the op's DECODE_MAX_M. MI308X,
-# bench protocol, same-GPU ABBA, streaming / decode, Qwen3.8 TP4 M 8 / 10 / 12 / 14 / 16 / 24 / 32: 1.04 / 1.01 /
-# 0.955 / 0.91 / 0.90 / 0.85 / 0.83x; TP2 M 5 / 6 / 7 / 8 / 16 / 24 / 32: 1.10 / 1.01 / 0.97 / 0.92 / 0.925 / 0.89 /
-# 0.84x.
-DECODE_TIER_MAX_M = {(2, 2560): 6, (4, 2560): 10}
+# bench protocol, paired in one process (3 rounds), streaming / decode: Qwen3.8 TP2 M 4 / 5 / 6 / 7 / 8 / 10: 1.18 /
+# 1.11 / 1.03 / 0.99 / 0.94 / 0.90x; TP4 M 6 / 8 / 10 / 12 / 14 / 16: 1.23 / 1.11 / 1.09 / 0.99 / 0.94 / 0.89x. With
+# DeepSeek-V4.1's shared expert the streaming tier (sum_tp) overtakes the slot-pair modes and the fold
+# (``moe_a8w4._moe_shared``) earlier than the op's DECODE_WIDE_MAX_M: the main TP4 layer M 4 / 5 / 6 / 7 / 8 / 10
+# 1.02 / 1.04 / 0.98 / 0.94 / 0.93 / 0.90x (the base arm skipped, M 6-10: 0.97 / 0.91 / 0.88 / 0.85x), its MTP layer
+# (mixed up to M 6) M 6 / 7 / 8 / 10 1.05 / 0.99 / 0.90 / 0.93x, ag_rs M_r 1 / 2 1.05 / 0.97x.
+DECODE_TIER_MAX_M = {(2, 2560): 6, (4, 2560): 10, (4, 5120): 6}
 # Fused batches on the prefill path stream the sum out of the Down kernel (down_tp), those on the stream path out of
 # the streaming Down (four waves of STREAM_TP_R row blocks); 0 in the environment variable keeps the Down kernels and
 # tp_reduce of the other fused batches.
@@ -490,19 +493,24 @@ STREAM_SPEC = {
     (4, 2560): (5, 64, 32, 8, {"UX": 1, "RTA": 1, "XS": 1}),
     (4, 5120): (5, 32, 16, 4, {"GX": 8, "GY": 4, "RTA": 1}),
 }
-# Schedule of the compute workgroups of the streamed prefill Down (STREAM_SPEC; down_tp.DownTP PRO / SB / LAS with
-# WPE, and ROUTE_AUX: the same bits) by (world, hidden size), or pairs (largest batch, fields) as there. Paired
-# timing on MI308X against none: TP4 0.97-0.98 (M 8192-32768), TP2 0.98-0.99 (M 2048-32768), DeepSeek-V4.1 TP4
-# 0.98-0.99 (M 2048-32768, 5 column blocks). down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192,
-# TP2 and DeepSeek-V4.1 TP4 (the reduce workgroups' reads of the rows then miss more).
-_DOWN_TUNE_TP4 = {"PRO": 1, "SB": 1, "WPE": 4}
+# Schedule of the compute workgroups of the streamed prefill Down (STREAM_SPEC; down_tp.DownTP PRO / LAS / PG with
+# WPE, and ROUTE_AUX: the same bits) by (world, hidden size), or pairs (largest batch, fields) as there. On the
+# compute body of gfx9_fp8/gemm2_a8w4.py, the Down_tp kernel paired against the body before it (rocprofv3, ABBA, 2-4
+# rounds; with the old tables): DeepSeek-V4.1 TP4 0.94-0.98x the time at M 2048-32768, ag_rs 0.90-0.95x at M_r
+# 512-8192; Qwen3.8 TP2 with LAS and without PRO 1.00 / 0.98 / 0.97 / 0.97x at M 4096 / 8192 / 16384 / 32768 (PRO
+# and LAS 0.97-0.98x from M 8192, neither 1.00x), TP4 with PRO and LAS 0.98 / 1.01 / 1.00 / 1.00x (LAS -1% at each
+# M). DeepSeek-V4.1 TP4 there: without PG 1.00-1.02x, PRO 1.29-1.41x (its registers live across the half-block
+# branch), five blocks of 1024 columns 0.99-1.01x, four (4 / 3 / 2 / 1) 1.00-1.04x, down_tp.SYS_NT 1.00x.
+# down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192, TP2 and DeepSeek-V4.1 TP4 (the reduce
+# workgroups' reads of the rows then miss more; measured on the body before).
+_DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
 DOWN_TUNE = {
-    (2, 2560): {"PRO": 1, "LAS": 1, "WPE": 3},
+    (2, 2560): {"LAS": 1, "WPE": 3},
     (4, 2560): (
         (8192, _DOWN_TUNE_TP4),
         (None, {**_DOWN_TUNE_TP4, "ROUTE_AUX": down_tp.SYS_NT}),
     ),
-    (4, 5120): {"SB": 1, "LAS": 1, "PG": 1, "CW": (3, 3, 2, 1, 1)},
+    (4, 5120): {"PG": 1, "CW": (3, 3, 2, 1, 1)},
 }
 # The same for the fused batches on the stream path (the streaming Down's own column blocks, DownTP.COPY set by the
 # caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 / 0.89 (M 512 / 1024), TP4
@@ -563,9 +571,13 @@ GATHER_FROM = 2048
 # recommended engine, sdma.push_order) pushes each chunk's partials into the peer's landing block by block while the
 # Downs go on; the gather sums both ranks'. Only with SDMA queues on every rank (else the batch takes the path
 # without chunks). Paired timing on MI308X against the path without chunks: TP2 0.93 / 0.91 / 0.90 (M 8192 / 16384 /
-# 32768) but 1.01-1.04 at M 4096 and 1.17 at M 2048; one chunk 0.99-1.02; the split at 0.72 / 0.84 instead of 0.78
-# 1.01-1.02 / 1.02-1.03. TP4 with an SDMA all-gather of the owners' sums instead: 0.99 at M 32768, 1.01-1.06 at
-# M 8192 - 16384; DeepSeek-V4.1 TP4 1.01-1.04 (M 16384 / 32768): none. The one-shot Down has no owner workgroups
+# 32768) but 1.01-1.04 at M 4096 and 1.17 at M 2048; one chunk 0.99-1.02. With a chunk's Gate/Up persistent from
+# GATEUP_PERSIST_MIN_ROUTES of its routes on (moe_a8w4._prefill_chunks), paired in one process (3 rounds): 0.955 /
+# 0.925 / 0.909 against the path without chunks, 0.985 / 0.966 / 0.953 against chunks that never persist (every chunk
+# persistent 0.991 / 0.970 / 0.952: the second chunk's 20k / 40k routes at M 8192 / 16384 take longer persistent);
+# the split at 0.74 / 0.82 / 0.86 instead of 0.78 1.008-1.011 / 1.013-1.029 / 1.032-1.048. TP4 with an SDMA
+# all-gather of the owners' sums instead: 0.99 at M 32768, 1.01-1.06 at M 8192 - 16384; DeepSeek-V4.1 TP4 1.01-1.04
+# (M 16384 / 32768): none. The one-shot Down has no owner workgroups
 # (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
 # within 0.3 %). AITER_MEGA_MOE_TP_CHUNK=0: no token chunks.
 CHUNK_SPEC = {

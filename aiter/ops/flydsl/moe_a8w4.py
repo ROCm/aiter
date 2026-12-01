@@ -2469,7 +2469,8 @@ class _TPHooks:
       sorts these calls); ``desc(grid)`` returns the chunk descriptors on the device, int32 [chunks,
       ``chunks_a8w4.desc_row_words(grid)``] (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set
       by the host, the valid count and the chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk,
-      Gate/Up (``CHUNKED``) of its blocks, the quantization of the routes from its first token on, then
+      Gate/Up (``CHUNKED``; persistent from ``_gateup_persist``'s routes of the chunk on) of its blocks, the
+      quantization of the routes from its first token on, then
       ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in ``routing``
       and ``grid`` the chunk's block bound (``chunks_a8w4.chunk_bound``): the routes of the tokens below a chunk's end
       are complete after its call.
@@ -3302,7 +3303,7 @@ def _check_routing(topk_ids, experts, shared):
 
 def _prefill_chunks(
     down,
-    gateup,
+    gateup_for,
     gateup_name,
     xq,
     xs,
@@ -3320,10 +3321,11 @@ def _prefill_chunks(
 ):
     """The prefill tier after the sort in token chunks (``_TPHooks.prefill_down`` with ``chunks``): the chunks'
     sorted-block lists (``a8w4_chunk_blocks``, ``gfx9_fp8/chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
-    of its blocks, the quantization of the routes from the chunk's first token on (the later ones again with the later
-    chunks: a sorted block of the chunk may hold routes of later tokens) and ``prefill_down``; the kernels of a chunk
-    launch the bound of its blocks (``chunks_a8w4.chunk_bound``). A folded shared expert (``shared``) forks after
-    the first Gate/Up and joins before the first Down, which may read any token's shared row.
+    of its blocks (``gateup_for(routes)``: persistent where the chunk's routes reach ``_gateup_persist``'s limit), the
+    quantization of the routes from the chunk's first token on (the later ones again with the later chunks: a sorted
+    block of the chunk may hold routes of later tokens) and ``prefill_down``; the kernels of a chunk launch the bound
+    of its blocks (``chunks_a8w4.chunk_bound``). A folded shared expert (``shared``) forks after the first Gate/Up
+    and joins before the first Down, which may read any token's shared row.
     """
     starts, chunk_desc = down.chunks
     sorted_ids, sorted_weights, sorted_experts, num_valid = routing
@@ -3347,7 +3349,7 @@ def _prefill_chunks(
         chunk = (sorted_ids, sorted_weights, sorted_experts, desc[c])
         _launch(
             gateup_name,
-            gateup,
+            gateup_for((end - first) * topk),
             xq,
             weight.w1,
             weight.w1_delta,
@@ -3491,29 +3493,32 @@ def _moe_routed(
 
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
     tile = (block_m, block_n, tile_k)
-    # The token chunks' Gate/Up runs without PERSIST.
-    persist = chunks is None and _gateup_persist(H, I, E, M * topk, tile)
-    xcd_chunk = 0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
-    gateup = _gateup_kernel(
-        2 * I,
-        H,
-        topk,
-        block_m,
-        block_n,
-        tile_k,
-        E,
-        limit,
-        xcd_chunk,
-        device.index,
-        _trace_constants(),
-        **({"persist": True} if persist else {}),
-        **({} if chunks is None else {"chunked": True}),
-    )
+
+    def gateup_for(routes, chunked=False):
+        # The Gate/Up of ``routes`` routes (the call's, or a token chunk's: _prefill_chunks): PERSIST where
+        # _gateup_persist takes them, else the XCD chunks of the call's routes.
+        persist = _gateup_persist(H, I, E, routes, tile)
+        return _gateup_kernel(
+            2 * I,
+            H,
+            topk,
+            block_m,
+            block_n,
+            tile_k,
+            E,
+            limit,
+            0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk),
+            device.index,
+            _trace_constants(),
+            **({"persist": True} if persist else {}),
+            **({"chunked": True} if chunked else {}),
+        )
+
     gateup_name = f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}"
     if chunks is not None:
         return _prefill_chunks(
             hooks.prefill_down,
-            gateup,
+            functools.partial(gateup_for, chunked=True),
             gateup_name,
             xq,
             xs,
@@ -3530,7 +3535,7 @@ def _moe_routed(
         )
     _launch(
         gateup_name,
-        gateup,
+        gateup_for(M * topk),
         xq,
         weight.w1,
         weight.w1_delta,
