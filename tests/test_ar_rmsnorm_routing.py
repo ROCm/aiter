@@ -16,6 +16,7 @@ import torch
 from aiter import dtypes
 from aiter.dist import ar_rms_quant, parallel_state
 from aiter.dist.device_communicators import communicator_cuda as cc
+from aiter.dist.device_communicators import custom_all_reduce as car
 from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 from aiter.ops.enum import QuantType
 
@@ -180,7 +181,7 @@ def test_mxfp8_route(m, n, gluon, expected):
     ca = SimpleNamespace(
         disabled=False,
         _lamport_max_bytes=8 << 20,
-        lamport_fused_ar_rms_group_quant=Mock(return_value=out),
+        lamport_fused_ar_rms_quant=Mock(return_value=out),
     )
     ca.should_lamport_ar_rms = MethodType(CustomAllreduce.should_lamport_ar_rms, ca)
     comm = SimpleNamespace(
@@ -199,16 +200,63 @@ def test_mxfp8_route(m, n, gluon, expected):
         )
     taken = {
         "gluon": gluon_op.called,
-        "lamport": ca.lamport_fused_ar_rms_group_quant.called,
+        "lamport": ca.lamport_fused_ar_rms_quant.called,
         "split": quant.called and comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
     if expected == "lamport":
-        spec = ca.lamport_fused_ar_rms_group_quant.call_args.args[4]
-        assert spec == ar_rms_quant.GROUP_QUANTS["mxfp8"]
+        call = ca.lamport_fused_ar_rms_quant.call_args
+        assert call.args[3:] == (1e-6, False)
+        assert call.kwargs == {"quant": ar_rms_quant.GROUP_QUANTS["mxfp8"]}
     if expected == "split":
         kwargs = quant.call_args.kwargs
         assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
+
+
+@pytest.mark.parametrize("quant", [None, "mxfp8"])
+def test_the_lamport_wrapper_lays_out_the_quant_outputs(quant):
+    """One Lamport wrapper for every quant epilogue: per-token without ``quant``,
+    a group quant's outputs from its spec; the C++ entry gets no bf16/fp16
+    output pointer unless emit_bf16."""
+    x = torch.zeros((5, 6144), dtype=torch.bfloat16)
+    weight = torch.ones(6144, dtype=torch.bfloat16)
+    spec = None if quant is None else ar_rms_quant.GROUP_QUANTS[quant]
+    ca = SimpleNamespace(_ptr=0)
+    with patch.object(
+        car.ops, "fused_allreduce_rmsnorm_quant_lamport_gfx1250", create=True
+    ) as op:
+        out, res_out, scale = CustomAllreduce.lamport_fused_ar_rms_quant(
+            ca, x, x, weight, 1e-6, True, quant=spec
+        )
+    args = op.call_args.args
+    assert args[3] is res_out and args[4] is out and args[5] is scale
+    assert args[-1] == 0
+    if spec is None:
+        assert (out.dtype, scale.shape, scale.dtype) == (
+            dtypes.fp8,
+            (5, 1),
+            torch.float32,
+        )
+    else:
+        assert (out.dtype, scale.shape, scale.dtype) == (
+            spec.quant_dtype,
+            (5, 6144 // spec.group_size),
+            spec.scale_dtype,
+        )
+
+
+def test_the_lamport_wrapper_writes_bf16_only_with_the_per_token_quant():
+    x = torch.zeros((5, 6144), dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        CustomAllreduce.lamport_fused_ar_rms_quant(
+            SimpleNamespace(_ptr=0),
+            x,
+            x,
+            torch.ones(6144, dtype=torch.bfloat16),
+            1e-6,
+            emit_bf16=True,
+            quant=ar_rms_quant.GROUP_QUANTS["mxfp8"],
+        )
 
 
 @pytest.mark.parametrize(

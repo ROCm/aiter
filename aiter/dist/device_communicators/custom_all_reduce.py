@@ -2638,18 +2638,34 @@ class CustomAllreduce:
         eps: float,
         gemma_norm: bool = False,
         emit_bf16: bool = False,
+        quant: ar_rms_quant.GroupQuant | None = None,
     ):
-        """lamport_fused_ar_rms with the per-token FP8 quant in the same kernel.
+        """lamport_fused_ar_rms with a quant in the same kernel.
 
-        Returns (out, residual_out, scale), and the bf16/fp16 output with
-        emit_bf16, bit for bit those of custom_fused_ar_rms_quant. Check
-        should_lamport_ar_rms first.
+        ``quant`` None: the per-token FP8 quant. Returns (out, residual_out,
+        scale), and the bf16/fp16 output with emit_bf16, bit for bit those of
+        custom_fused_ar_rms_quant.
+
+        ``quant`` a group quant (ar_rms_quant.GroupQuant): ``quant.quant_dtype``
+        out and row-major ``quant.scale_dtype`` scales (rows, hidden /
+        group_size), the bytes of lamport_fused_ar_rms followed by that quant.
+        The kernel has the MXFP8 one (the bytes of per_1x32_mx_quant_hip); its
+        C++ entry picks the epilogue by the scale's layout, rejects other scales,
+        and writes no bf16/fp16 output with it.
+
+        Check should_lamport_ar_rms first.
         """
-        out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
+        if quant is None:  # per-token: one FP32 scale a row
+            out_dtype, scale_dtype = fp8, torch.float32
+            scale_shape = inp.shape[:-1] + (1,)
+        elif emit_bf16:
+            raise ValueError("emit_bf16 is per-token only")
+        else:
+            out_dtype, scale_dtype = quant.quant_dtype, quant.scale_dtype
+            scale_shape = ar_rms_quant.scale_shape(quant, inp.shape)
+        out = torch.empty(inp.shape, dtype=out_dtype, device=inp.device)
         res_out = torch.empty_like(inp)
-        scale_out = torch.empty(
-            inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device
-        )
+        scale_out = torch.empty(scale_shape, dtype=scale_dtype, device=inp.device)
         bf16_out = torch.empty_like(inp) if emit_bf16 else None
         ops.fused_allreduce_rmsnorm_quant_lamport_gfx1250(
             self._ptr,
@@ -2666,44 +2682,6 @@ class CustomAllreduce:
         if emit_bf16:
             return out, res_out, scale_out, bf16_out
         return out, res_out, scale_out
-
-    def lamport_fused_ar_rms_group_quant(
-        self,
-        inp: torch.Tensor,
-        res_inp: torch.Tensor,
-        w: torch.Tensor,
-        eps: float,
-        quant: ar_rms_quant.GroupQuant,
-        gemma_norm: bool = False,
-    ):
-        """lamport_fused_ar_rms with a group-quant out in the same kernel.
-
-        Returns (out, residual_out, scale): ``quant.quant_dtype`` out and
-        row-major ``quant.scale_dtype`` scales (rows, hidden / group_size), the
-        bytes of lamport_fused_ar_rms followed by that quant. The kernel has the
-        MXFP8 epilogue (group 32, E4M3 values, E8M0 scales: the bytes of
-        per_1x32_mx_quant_hip); its C++ entry rejects other scales. Check
-        should_lamport_ar_rms first.
-        """
-        out = torch.empty(inp.shape, dtype=quant.quant_dtype, device=inp.device)
-        res_out = torch.empty_like(inp)
-        scale = torch.empty(
-            ar_rms_quant.scale_shape(quant, inp.shape),
-            dtype=quant.scale_dtype,
-            device=inp.device,
-        )
-        ops.fused_allreduce_rmsnorm_quant_lamport_gfx1250(
-            self._ptr,
-            _lamport_aligned(inp),
-            _lamport_aligned(res_inp),
-            res_out,
-            out,
-            scale,
-            _lamport_aligned(w),
-            eps,
-            gemma_norm,
-        )
-        return out, res_out, scale
 
     def should_lamport_ar_add(self, inp: torch.Tensor, other: torch.Tensor) -> bool:
         """Whether lamport_ar_add takes this call (gfx1250, IPC transport).

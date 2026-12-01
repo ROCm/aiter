@@ -389,8 +389,8 @@ def _dispatch_worker(rank, init_method):
                 wraps=plain.all_reduce_rmsnorm_mxfp8_quant,
             ) as op, patch.object(
                 ca,
-                "lamport_fused_ar_rms_group_quant",
-                wraps=ca.lamport_fused_ar_rms_group_quant,
+                "lamport_fused_ar_rms_quant",
+                wraps=ca.lamport_fused_ar_rms_quant,
             ) as lamport:
                 outs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                     xs[rank],

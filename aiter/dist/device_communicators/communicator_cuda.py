@@ -913,8 +913,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
         ):
             _route(route, f"lamport_{quant}", input_, gemma_norm)
-            return ca_comm.lamport_fused_ar_rms_group_quant(
-                input_, res_inp_, weight_, eps, spec, gemma_norm
+            return ca_comm.lamport_fused_ar_rms_quant(
+                input_, res_inp_, weight_, eps, gemma_norm, quant=spec
             )
         gluon_op = _gluon_group_quant_op(quant)
         if gluon_op is not None and _use_gluon_ar_norm(
