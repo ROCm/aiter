@@ -10,10 +10,21 @@
 #include "ck2stages_moe_stage2_heuristic_dispatch.hpp"
 #include "moe_ck.h"
 #include "aiter_logger.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
+#include <vector>
 
-using MoeKernelMap = std::unordered_map<std::string, MoeKernel>;
+struct MoeKernelEntry
+{
+    MoeKernel kernel;
+    // The archs the kernel has device code for; empty when it has it for every
+    // arch the module is built for.
+    std::vector<std::string_view> archs;
+};
+
+using MoeKernelMap = std::unordered_map<std::string, MoeKernelEntry>;
 
 // Map aiter ActivationType (stage1) to the CK stage1 activation op value.
 // CK act values: gelu=0, silu=1, swiglu(OAI swiglu_oai)=3, gelu_tanh_and_mul=4.
@@ -49,14 +60,28 @@ MoeKernel moe_dispatch(std::string &kernelName, int block_m, int inter_dim, at::
     if (kernelName != "")
     {
         auto it = lookup.find(kernelName);
-        if (it != lookup.end())
+        if (it == lookup.end())
         {
-            auto kernel = it->second;
-            return kernel;
+            TORCH_CHECK(!require_exact, "Unknown or incompatible CK MoE kernel: ", kernelName,
+                        "; regenerate instances or retune this configuration");
+            AITER_LOG_WARNING("ck kernel not found: " << kernelName);
         }
-        TORCH_CHECK(!require_exact, "Unknown or incompatible CK MoE kernel: ", kernelName,
-                    "; regenerate instances or retune this configuration");
-        AITER_LOG_WARNING("ck kernel not found: " << kernelName);
+        else
+        {
+            const auto &archs = it->second.archs;
+            if (archs.empty())
+            {
+                return it->second.kernel;
+            }
+            const std::string_view gfx = get_device_gfx();
+            if (std::find(archs.begin(), archs.end(), gfx) != archs.end())
+            {
+                return it->second.kernel;
+            }
+            TORCH_CHECK(!require_exact, "CK MoE kernel ", kernelName, " is not built for ", gfx,
+                        "; retune this configuration for ", gfx);
+            AITER_LOG_WARNING("ck kernel " << kernelName << " is not built for " << gfx);
+        }
     }
     if constexpr (stage == 1)
     {

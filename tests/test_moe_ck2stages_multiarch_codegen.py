@@ -7,8 +7,10 @@ arch's kernel table, not only the last arch's (#5766).
 """
 
 import os
+import re
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -61,6 +63,22 @@ def instances(out):
     return {path.stem: path.read_text() for path in (out / "instances").glob("*.cu")}
 
 
+LOOKUP_ENTRY = re.compile(
+    r'\{"(moe_ck2stages_\w+)",[\s\\]*\{ck_moe_stage[12]_gemm<.*?>, \{([^}]*)\}\}\}'
+)
+
+
+def lookup_archs(out):
+    """Each kernel's arch lists in the lookup: one per entry, however many."""
+    text = (out / "gemm_moe_ck2stages_lookup.h").read_text()
+    entries = LOOKUP_ENTRY.findall(text)
+    assert len(entries) == text.count('{"moe_ck2stages_')
+    listed = defaultdict(set)
+    for name, archs in entries:
+        listed[name].add(tuple(re.findall(r'"([^"]+)"', archs)))
+    return listed
+
+
 def dispatch(out, header):
     text = (out / header).read_text()
     return text[len(HEADS[header]) : -len(gen_instances.heuristic_dispatch_end)]
@@ -75,14 +93,19 @@ def test_multi_arch_module_carries_each_arch_table(tmp_path, config):
 
     multi_instances = instances(multi)
     assert set(multi_instances) == set.union(*tables.values())
+    listed = lookup_archs(multi)
+    assert set(listed) == set(multi_instances)
     for name, text in multi_instances.items():
         used = [arch for arch in ARCHS if name in tables[arch]]
         guard = f"#if !defined(__HIP_DEVICE_COMPILE__) || defined(__{used[0]}__)\n"
         assert text.startswith(guard) == (len(used) == 1), name
+        # moe_dispatch() takes a kernel by name only on the archs it lists.
+        assert listed[name] == {tuple(used) if len(used) == 1 else ()}, name
 
     for arch in ARCHS:
         single = generate(tmp_path / arch, args, arch)
         assert set(instances(single)) == tables[arch]
+        assert all(archs == {()} for archs in lookup_archs(single).values())
         for header in HEADS:
             # Each arch runs the dispatch a build for it alone has, on it only.
             branch = f'if (gfx == "{arch}")\n    {{{dispatch(single, header)}    }}'
@@ -147,3 +170,20 @@ def test_runtime_variant_of_a_listed_arch_gets_its_table(tmp_path, monkeypatch):
         )
     guard = "defined(__gfx1250__) || defined(__gfx1250_strict__)"
     assert any(guard in text for text in instances(out).values())
+    assert {("gfx1250", "gfx1250-strict")} in lookup_archs(out).values()
+
+
+@pytest.mark.parametrize("gpu_archs", ["gfx942;gfx950", "gfx942;gfx950;gfx1250"])
+def test_lookup_lists_the_archs_each_instance_is_built_for(tmp_path, gpu_archs):
+    out = generate(tmp_path / "out", "", gpu_archs)
+    built = instances(out)
+    listed = lookup_archs(out)
+    assert set(listed) == set(built)
+    assert any(arch_lists != {()} for arch_lists in listed.values())
+    for name, arch_lists in listed.items():
+        (archs,) = arch_lists
+        if archs:
+            guard = gen_instances.arch_guard(archs, "").split("\n")[0]
+            assert built[name].startswith(guard + "\n"), name
+        else:
+            assert "__HIP_DEVICE_COMPILE__" not in built[name], name

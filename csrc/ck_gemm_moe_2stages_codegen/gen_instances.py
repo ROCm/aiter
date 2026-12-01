@@ -35,7 +35,7 @@ LOOKUP_head = """#pragma once
 
 LOOKUP_template = """
        {{"{kernel_tag}",                                                                                                       \\
-        ck_moe_stage{Stage}_gemm<{A0DataType}, {B0DataType}, {AccDataType}, {EDataType}, {CDEElementOp}, V{PipelineVer}, {BlockSize}, {MPerBlock}, {NPerBlock}, {KPerBlock}, {MWaves}, {NWaves}, {Nswizzle}, {Quant} == static_cast<int>(QuantType::per_Tensor), {MulRoutedWeight}, {ActOP}{RuntimeSwigluLimitArg}>}},                       \\"""
+        {{ck_moe_stage{Stage}_gemm<{A0DataType}, {B0DataType}, {AccDataType}, {EDataType}, {CDEElementOp}, V{PipelineVer}, {BlockSize}, {MPerBlock}, {NPerBlock}, {KPerBlock}, {MWaves}, {NWaves}, {Nswizzle}, {Quant} == static_cast<int>(QuantType::per_Tensor), {MulRoutedWeight}, {ActOP}{RuntimeSwigluLimitArg}>, {{{KernelArchs}}}}}}},                       \\"""
 
 LOOKUP_end = """
    }
@@ -1024,10 +1024,9 @@ class ck_moe_2stage_gemm_codegen:
                     stage_instance = (
                         "#ifndef __gfx942__\n" + stage_instance + "\n#endif\n"
                     )
-                if kernel.name in instance_archs:
-                    stage_instance = arch_guard(
-                        sorted(instance_archs[kernel.name]), stage_instance
-                    )
+                kernel_archs = sorted(instance_archs.get(kernel.name, ()))
+                if kernel_archs:
+                    stage_instance = arch_guard(kernel_archs, stage_instance)
                 write_if_changed(f_instance, stage_instance)
 
                 ## generate lookUpTable
@@ -1057,6 +1056,7 @@ class ck_moe_2stage_gemm_codegen:
                     MulRoutedWeight=str(
                         self.mul_routed_weight_stage == kernel.stage
                     ).lower(),
+                    KernelArchs=", ".join(f'"{arch}"' for arch in kernel_archs),
                 )
                 f_lookup.write(lookup_ele)
 
