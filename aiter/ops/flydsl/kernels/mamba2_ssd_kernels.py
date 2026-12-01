@@ -43,10 +43,18 @@ TILE = 16  # WMMA M = N = K
 MAX_THREADS = 1024  # per workgroup; compute_out runs one wave per 16 chunk tokens
 
 
-def fwd_pass_state_lds_bytes(rm, rn, ks):
+def fwd_pass_state_lds_bytes(rm, rn, ks, wn=1):
     """LDS of one fwd_pass_state block: transposed x / B slabs, weights, scale."""
     sl = TILE * ks
-    return (TILE * rm + TILE * rn) * (sl + 8) * 2 + sl * 4 + 4
+    return (TILE * rm + TILE * rn * wn) * (sl + 8) * 2 + sl * 4 + 4
+
+
+def fwd_pass_state_supported(rm, rn, ks, wn):
+    """Every thread of the block loads whole 128-bit units of each slab."""
+    sl, threads = TILE * ks, WAVE * wn
+    return (sl * TILE * rm // 8) % threads == 0 and (
+        sl * TILE * rn * wn // 8
+    ) % threads == 0
 
 
 def compute_out_lds_bytes(chunk_size, rp):
@@ -302,9 +310,13 @@ def build_fwd_pass_state(
     ks,
     backward=False,
     state_f32=False,
+    wn=1,
 ):
     """Carry the state across chunks; one wave owns a (16*rm) x (16*rn) state tile
     of one (sequence, head), walking that sequence's chunks (``seq_chunks``).
+    A block holds ``wn`` waves side by side along the state columns: they share
+    the x slab (x is reread once per column tile, so this divides its traffic by
+    ``wn``) and split the loading.
 
     ``backward`` runs the adjoint recurrence instead: chunks in reverse order,
     with ``x`` <- dout, ``b`` <- c and weights ``w[t] = exp2(d[t])``, giving the
@@ -328,19 +340,22 @@ def build_fwd_pass_state(
     OK = W.op_k
     SL = TILE * ks  # tokens per slab
     SPC = L // SL  # slabs per chunk
-    W_PASSES = (SL + WAVE - 1) // WAVE
+    THREADS = WAVE * wn
+    W_PASSES = (SL + THREADS - 1) // THREADS
     BP, BN = TILE * rm, TILE * rn
+    BNB = BN * wn  # state columns of the block
     STATE_ELEM = fx.Float32 if state_f32 else fx.BFloat16
-    assert P % BP == 0 and N % BN == 0 and L % SL == 0
+    assert P % BP == 0 and N % BNB == 0 and L % SL == 0
+    assert fwd_pass_state_supported(rm, rn, ks, wn)
 
     # Transposed slab tiles xT[p][t] and bT[n][t]; rows padded by 8 elements.
     XS = SL + 8
     X_OFF = 0
     B_OFF = X_OFF + BP * XS * 2
-    W_OFF = B_OFF + BN * XS * 2
+    W_OFF = B_OFF + BNB * XS * 2
     SCALE_OFF = W_OFF + SL * 4
     LDS_TOTAL = SCALE_OFF + 4
-    assert LDS_TOTAL == fwd_pass_state_lds_bytes(rm, rn, ks)
+    assert LDS_TOTAL == fwd_pass_state_lds_bytes(rm, rn, ks, wn)
 
     @fx.struct
     class SharedStorage:
@@ -368,11 +383,14 @@ def build_fwd_pass_state(
         seq_r = ptr_buf_tensor(seq_chunks, fx.Int32)
         lds = _lds_base(SharedStorage)
 
-        lane = fx.thread_idx.x
+        tid = fx.thread_idx.x
+        lane = tid % WAVE
+        wave = tid // WAVE
         l16 = lane % 16
         hi = lane // 16
         p0 = fx.block_idx.x * BP
-        n0 = fx.block_idx.y * BN
+        nb0 = fx.block_idx.y * BNB  # the block's first state column
+        n0 = nb0 + wave * BN  # this wave's
         seq = fx.block_idx.z // H
         h = fx.block_idx.z % H
         g = h // HPG
@@ -404,20 +422,22 @@ def build_fwd_pass_state(
             t0 = c * L + step * SL
             row0 = t0
             xv = []
-            for k in range_constexpr(SL * BP // (8 * WAVE)):
-                u = lane + k * WAVE
+            for k in range_constexpr(SL * BP // (8 * THREADS)):
+                u = tid + k * THREADS
                 off = (row0 + u // (BP // 8)) * x_row + h * P + p0 + u % (BP // 8) * 8
                 xv.append(buf_copy_load(x_rows, off, fx.BFloat16, unit_elems=8))
             bv = []
-            for k in range_constexpr(SL * BN // (8 * WAVE)):
-                u = lane + k * WAVE
-                off = (row0 + u // (BN // 8)) * b_row + g * N + n0 + u % (BN // 8) * 8
+            for k in range_constexpr(SL * BNB // (8 * THREADS)):
+                u = tid + k * THREADS
+                off = (
+                    (row0 + u // (BNB // 8)) * b_row + g * N + nb0 + u % (BNB // 8) * 8
+                )
                 bv.append(buf_copy_load(b_rows, off, fx.BFloat16, unit_elems=8))
             d_last = fx.Float32(dec_r[tok_base + c * L + L - 1])
             w = []
             for k in range_constexpr(W_PASSES):
                 t = (
-                    tok_base + t0 + (lane + k * WAVE) % SL
+                    tok_base + t0 + (tid + k * THREADS) % SL
                 )  # wrapped lanes are not stored
                 if const_expr(backward):
                     w.append(fx.Float32(dec_r[t]).exp2())
@@ -431,23 +451,23 @@ def build_fwd_pass_state(
         def store_slab(xv, bv, w, scale):
             """Registers -> LDS, transposing x and B to token-contiguous rows."""
             for k in range_constexpr(len(xv)):
-                u = lane + k * WAVE
+                u = tid + k * THREADS
                 s, pc = u // (BP // 8), u % (BP // 8) * 8
                 for e in range_constexpr(8):
                     _lds_store(
                         lds, X_OFF + ((pc + e) * XS + s) * 2, fx.BFloat16, xv[k][e]
                     )
             for k in range_constexpr(len(bv)):
-                u = lane + k * WAVE
-                s, nc = u // (BN // 8), u % (BN // 8) * 8
+                u = tid + k * THREADS
+                s, nc = u // (BNB // 8), u % (BNB // 8) * 8
                 for e in range_constexpr(8):
                     _lds_store(
                         lds, B_OFF + ((nc + e) * XS + s) * 2, fx.BFloat16, bv[k][e]
                     )
             for k in range_constexpr(W_PASSES):
-                if lane + k * WAVE < SL:
-                    _lds_store(lds, W_OFF + (lane + k * WAVE) * 4, fx.Float32, w[k])
-            if lane == 0:
+                if tid + k * THREADS < SL:
+                    _lds_store(lds, W_OFF + (tid + k * THREADS) * 4, fx.Float32, w[k])
+            if tid == 0:
                 _lds_store(lds, SCALE_OFF, fx.Float32, scale)
 
         # Accumulator element (i, j, si) is state[p0 + 16*i + acc_row(si), n0 + 16*j + l16].
@@ -517,7 +537,10 @@ def build_fwd_pass_state(
                 b_ops = []
                 for j in range_constexpr(rn):
                     b_raw = _lds_load(
-                        lds, B_OFF + ((TILE * j + l16) * XS + t0) * 2, fx.BFloat16, OK
+                        lds,
+                        B_OFF + ((wave * BN + TILE * j + l16) * XS + t0) * 2,
+                        fx.BFloat16,
+                        OK,
                     )
                     bw = [fx.Float32(b_raw[k]) * wv[k] for k in range_constexpr(OK)]
                     b_hi = _bf16_vec(bw)
@@ -575,8 +598,8 @@ def build_fwd_pass_state(
             seq_chunks,
             num_tokens,
         ).launch(
-            grid=(P // BP, N // BN, fx.Int64(num_seqs * H)),
-            block=(WAVE, 1, 1),
+            grid=(P // BP, N // BNB, fx.Int64(num_seqs * H)),
+            block=(THREADS, 1, 1),
             stream=stream,
         )
 

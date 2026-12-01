@@ -44,6 +44,7 @@ from .kernels.mamba2_ssd_kernels import (
     chunk_cumsum_staged_supported,
     compute_out_lds_bytes,
     fwd_pass_state_lds_bytes,
+    fwd_pass_state_supported,
 )
 
 # RDNA3 / RDNA3.5 and RDNA4: wave32 bf16 16x16x16 WMMA (see ``wmma_layout``).
@@ -60,26 +61,33 @@ SUPPORTED_GFX = [
 
 _CUMSUM_BLOCK_H = 32
 _TILE_REPEATS = (1, 2, 4)  # 16-wide WMMA tiles per wave along a dimension
+_STATE_WAVES = (1, 2)  # pass_state waves per block, side by side on the state columns
 _AUTOTUNE = os.environ.get("AITER_MAMBA2_AUTOTUNE", "0") == "1"
 _tuned = {}
 
-# Measured defaults (gfx1150, Mamba-2 model and synthetic shapes): each kernel
-# takes the first valid entry. They were within 7% of the best config on 8 of 9
-# shapes (12% on the last); autotuning only replaces one that a candidate beats.
-_STATE_FWD_PREF = ((4, 4, 1), (4, 2, 1), (2, 2, 2), (2, 2, 1))  # (rm, rn, ks)
-_STATE_BWD_PREF = ((4, 2, 1), (2, 4, 1), (2, 2, 2), (2, 2, 1))  # fp32: no spill
+# Measured defaults (gfx1150, Mamba-2 checkpoint and synthetic shapes): each
+# kernel takes the first valid entry, (rm, rn, ks, wn). Two waves sharing the x
+# slab win the forward up to state 128 (every Mamba-2 checkpoint); one wide wave
+# wins beyond. Autotuning only replaces a default that a candidate clearly beats.
+_STATE_FWD_PREF = ((4, 2, 2, 2), (4, 4, 1, 1), (4, 2, 1, 1), (2, 2, 2, 1), (2, 2, 1, 1))
+_STATE_FWD_WIDE_PREF = ((4, 4, 1, 1), (4, 2, 1, 1), (2, 2, 2, 1), (2, 2, 1, 1))
+_STATE_BWD_PREF = ((4, 2, 1, 2), (4, 2, 1, 1), (2, 4, 1, 1), (2, 2, 2, 1), (2, 2, 1, 1))
 _TUNE_ROUNDS = 3
 _TUNE_MARGIN = 0.97  # a candidate must be 3% faster than the default
 
 
 def _state_configs(P, N, L):
     lds = get_lds_capacity_bytes(get_gfx_runtime())
-    for rm, rn, ks in itertools.product(_TILE_REPEATS, _TILE_REPEATS, _TILE_REPEATS):
-        if P % (16 * rm) or N % (16 * rn) or L % (16 * ks):
+    for wn, rm, rn, ks in itertools.product(
+        _STATE_WAVES, _TILE_REPEATS, _TILE_REPEATS, _TILE_REPEATS
+    ):
+        if P % (16 * rm) or N % (16 * rn * wn) or L % (16 * ks):
             continue
-        if fwd_pass_state_lds_bytes(rm, rn, ks) > lds:
+        if not fwd_pass_state_supported(rm, rn, ks, wn):
             continue
-        yield {"rm": rm, "rn": rn, "ks": ks}
+        if fwd_pass_state_lds_bytes(rm, rn, ks, wn) > lds:
+            continue
+        yield {"rm": rm, "rn": rn, "ks": ks, "wn": wn}
 
 
 def _out_configs(P, N, L):
@@ -107,15 +115,18 @@ def _cumsum_configs(num_heads, chunk_size):
 
 
 def _first_preferred(configs, prefs):
-    for rm, rn, ks in prefs:
-        cfg = {"rm": rm, "rn": rn, "ks": ks}
+    for rm, rn, ks, wn in prefs:
+        cfg = {"rm": rm, "rn": rn, "ks": ks, "wn": wn}
         if cfg in configs:
             return cfg
     return configs[-1]
 
 
-def _default_state(configs, backward):
-    return _first_preferred(configs, _STATE_BWD_PREF if backward else _STATE_FWD_PREF)
+def _default_state(configs, backward, state_size):
+    if backward:
+        return _first_preferred(configs, _STATE_BWD_PREF)
+    wide = state_size > 128
+    return _first_preferred(configs, _STATE_FWD_WIDE_PREF if wide else _STATE_FWD_PREF)
 
 
 def _default_out(configs, state_size):
@@ -134,7 +145,7 @@ def _default_cumsum(configs):
 def default_config(head_size, state_size, chunk_size, num_heads=1):
     """The measured defaults for one shape (forward state walk)."""
     state = _default_state(
-        list(_state_configs(head_size, state_size, chunk_size)), False
+        list(_state_configs(head_size, state_size, chunk_size)), False, state_size
     )
     out = _default_out(
         list(_out_configs(head_size, state_size, chunk_size)), state_size
@@ -155,9 +166,9 @@ def _cumsum(device, H, L, staged=False):
 
 
 @functools.cache
-def _state(device, H, G, P, N, L, rm, rn, ks, backward=False, state_f32=False):
+def _state(device, H, G, P, N, L, rm, rn, ks, backward=False, state_f32=False, wn=1):
     return build_fwd_pass_state(
-        get_gfx_runtime(), H, G, P, N, L, rm, rn, ks, backward, state_f32
+        get_gfx_runtime(), H, G, P, N, L, rm, rn, ks, backward, state_f32, wn
     )
 
 
@@ -387,6 +398,7 @@ def _pass_state(
                 cfg["ks"],
                 backward,
                 state_dtype == torch.float32,
+                cfg.get("wn", 1),
             ),
             x,
             b,
@@ -403,7 +415,7 @@ def _pass_state(
 
     configs = list(_state_configs(head_size, state_size, chunk_size))
     key = _tuning_key(x, b, num_seqs, chunk_size, backward, state_dtype)
-    default = _default_state(configs, backward)
+    default = _default_state(configs, backward, state_size)
     launch(_tuned_config("pass_state", key, configs, launch, config, default))
     return hiddens, final_state
 
