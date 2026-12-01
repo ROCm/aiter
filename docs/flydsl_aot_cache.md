@@ -184,8 +184,9 @@ path, as before this cache (logged as described below), and FlyDSL's own
 cache still saves the LLVM compile. So does a launch whose check fails only
 after its trace, or that finds a declared source edited on disk since the
 process hashed it; that process then builds no other entry of the cache. A
-failed build, an undeclared source among them, logs an error and the
-process builds no other entry of that cache (it raises under `verify`,
+failed build, an undeclared source among them, logs an error, the
+process builds no other entry of that cache, and each key that misses it
+later logs an error too, saying the build failed (it raises under `verify`,
 unless the cache directory cannot be written: `EACCES`, `EPERM`, `EROFS`,
 `ENOSPC`, `EDQUOT`); a prebuild raises it. A launch waits at most
 10 minutes for another process building the same entry, then traces. Every

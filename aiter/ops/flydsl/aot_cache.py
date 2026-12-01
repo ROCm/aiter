@@ -35,7 +35,7 @@ every tensor dtype and layout that can vary, as for ``_run_compiled``'s
 ``specialization_key``.
 
 If an entry cannot be built or loaded (an argument type ``export_to_c``
-does not support), ``launch`` logs an error once and runs that key through
+does not support), ``launch`` logs an error for that key and runs it through
 ``_run_compiled``; a launch that does not build a missing entry logs a
 warning for the cache's first such miss. A FlyDSL without
 ``flyc.load_module`` runs every key that way.
@@ -1086,8 +1086,9 @@ class FlyDSLAotCache:
         # Set by the first miss, which says why the cache had no entry.
         self._miss_logged = False
         # Why this process builds no other entry at a launch: one failed, or
-        # a declared source changed under it.
+        # a declared source changed under it. And why the build failed.
         self._no_builds = None
+        self._build_failed = None
         # Bumped by invalidate(), for those who keep a kernel from _mem.
         self.epoch = 0
         # Reentrant: a factory may reset itself (invalidate) while it is built.
@@ -1345,12 +1346,18 @@ class FlyDSLAotCache:
 
         Errors that are bugs raise. A declared source that changed under the
         process (``_SourceChanged``) is a miss. Any other failure, an
-        undeclared source among them, raises once, as an error ``_kernel``
-        logs (it raises under ``verify``, but for a cache directory that
-        cannot be written). Either way the process builds no other entry of
-        this cache: one that failed would likely fail again, and pay a trace
-        and a compile for every key.
+        undeclared source among them, raises as an error ``_kernel`` logs
+        (it raises under ``verify``, but for a cache directory that cannot be
+        written), and so does every later miss of this cache, once per key.
+        Either way the process builds no other entry of this cache: one that
+        failed would likely fail again, and pay a trace and a compile for
+        every key.
         """
+        if self._build_failed:
+            raise _LaunchBuildFailed(
+                f"not built: a build of {self.name} failed earlier in this "
+                f"process ({self._build_failed})"
+            )
         if fly_env.compile.compile_only:
             # Another thread's preload has COMPILE_ONLY on for the process.
             raise _Miss(out_dir, "a preload has COMPILE_ONLY on", passing=True)
@@ -1375,9 +1382,9 @@ class FlyDSLAotCache:
         except Exception as e:
             # Also an undeclared source (_check_declared): a bug in the
             # declarations, which a prebuild raises, but a launch need not.
-            failed = f"{type(e).__name__}: {e}"
+            failed = self._build_failed = f"{type(e).__name__}: {e}"
             self._no_builds = f"a build of {self.name} failed earlier ({failed})"
-            self._miss_logged = True  # the error says it; later misses at INFO
+            self._miss_logged = True  # the errors say why
             if _MODE == "verify" and not (
                 isinstance(e, OSError) and e.errno in _UNWRITABLE
             ):

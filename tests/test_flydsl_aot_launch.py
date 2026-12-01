@@ -660,7 +660,7 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
     assert miss.value.passing
 
 
-def test_failed_launch_build_logs_once_and_builds_no_more(monkeypatch, tmp_path):
+def test_failed_launch_build_logs_each_key_and_builds_no_more(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache
 
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
@@ -677,10 +677,11 @@ def test_failed_launch_build_logs_once_and_builds_no_more(monkeypatch, tmp_path)
     monkeypatch.setattr(aot_cache.flyc, "compile", lambda *a, **k: _Broken())
     for key in (("a",), ("b",), ("c",)):
         assert isinstance(cache._kernel(key, _make_exe, ()), aot_cache._JitKernel)
-    # One trace and one error; the other keys skip the build.
-    assert len(traced) == 1 and len(errors) == 1, (traced, errors)
+    # One trace; the other keys skip the build, and each logs an error too.
+    assert len(traced) == 1 and len(errors) == 3, (traced, errors)
     assert "building it failed" in errors[0] and "no other" in errors[0]
-    with pytest.raises(aot_cache._Miss, match="failed earlier"):
+    assert all("failed earlier" in e for e in errors[1:]), errors
+    with pytest.raises(aot_cache._LaunchBuildFailed, match="failed earlier"):
         cache._resolve(("d",), _make_exe, ())
     # Under verify the failure raises, but for a directory it cannot write.
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_failure")
@@ -809,17 +810,16 @@ def test_every_launch_sent_to_the_jit_path_logs_once(monkeypatch, tmp_path):
     binding = getattr(exe, _ATTR)
     for n in (1, 2, 3):
         assert binding((n,), None)
-    # Launched each time, logged once (this launcher cannot be built), and
+    # Launched each time, logged once for the key (this launcher cannot be built), and
     # nothing was written.
     assert ran == [(1,), (2,), (3,)]
     assert len(errors) == 1 and "building it failed" in errors[0], errors
     assert not list(tmp_path.glob("*.o"))
     # The key's later launches skip the cache lookup.
     assert isinstance(binding.kernels[None], aot_cache._JitKernel)
-    # Another key of the launcher is logged at INFO only: the first miss
-    # said why the cache has no entry.
+    # Another key of the launcher logs an error too: no build was tried.
     assert binding((4,), "spec")
-    assert len(errors) == 1
+    assert len(errors) == 2 and "failed earlier" in errors[1], errors
     # A key the cache cannot store.
     errors2 = _logged(monkeypatch, aot_launch)
     bind_aot(_Launcher(), cache, (object(),))
