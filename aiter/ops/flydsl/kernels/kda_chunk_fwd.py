@@ -1079,6 +1079,7 @@ def compile_recurrence(
     bv: int = 64,
     fuse_output: bool = True,
     num_xcds: int = 8,
+    a_dtype: torch.dtype = torch.float32,
 ):
     """KDA's chunk recurrence with the state in MFMA registers.
 
@@ -1099,9 +1100,11 @@ def compile_recurrence(
     those of K5 + ``compile_output``, so the outputs match them bit for bit.
 
     Launch: ``(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, cu, co, T, scale,
-    NBH, stream)``; token-major ``[B, T, H, *]`` inputs, gk fp32 log2, Aqk
-    fp32; ``h0`` / ``fs`` fp32 ``[N, H, V, K]``; with ``cu`` / ``co`` the
-    varlen ``cu_seqlens`` and K5 ``chunk_offsets`` (B = 1).
+    NBH, stream)``; token-major ``[B, T, H, *]`` inputs, gk fp32 log2 (only
+    each chunk's last row is read), Aqk fp32 or (``a_dtype``) the compact
+    intra's bf16 with its tiles above the diagonal unwritten: entries past the
+    diagonal then read as 0; ``h0`` / ``fs`` fp32 ``[N, H, V, K]``; with
+    ``cu`` / ``co`` the varlen ``cu_seqlens`` and K5 ``chunk_offsets`` (B = 1).
     """
     from flydsl.compiler.protocol import dsl_size_of
     from flydsl.expr import rocdl
@@ -1112,7 +1115,9 @@ def compile_recurrence(
     NW = bv // 16  # waves; each owns 16 V columns
     NTH = 64 * NW
     NVT = BT * (K // 8) // NTH  # 16-byte vectors per thread of a [64, 128] bf16 tile
-    NAV = BT * BT // 4 // NTH  # 16-byte vectors per thread of the fp32 Aqk tile
+    NAV = BT * BT // 4 // NTH  # 4-element vectors per thread of the Aqk tile
+    A_BF = a_dtype == torch.bfloat16
+    assert A_BF or a_dtype == torch.float32, a_dtype
     MT = BT // 16  # token tiles
     NS = K // 16  # state tiles (K rows) per wave
     LQ = K + 8  # [t][k] row stride (bf16) of w / qg
@@ -1225,6 +1230,10 @@ def compile_recurrence(
 
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
         cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+        cpa4 = (
+            fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF) if A_BF else cpf4
+        )
+        AQT = BF if A_BF else fx.Float32
         tok_base = (bos_s * H + fx.Int64(h)) * K
         w3 = _bview(w, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
         k3 = _bview(kg, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
@@ -1286,9 +1295,7 @@ def compile_recurrence(
                 for e in range_constexpr(NAV):
                     t, jq = a_pos(e)
                     out.append(
-                        _ld_vec(
-                            cpf4, fx.slice(a3, (clamp(t0 + t), jq, None)), 4, fx.Float32
-                        )
+                        _ld_vec(cpa4, fx.slice(a3, (clamp(t0 + t), jq, None)), 4, AQT)
                     )
             return out
 
@@ -1329,10 +1336,19 @@ def compile_recurrence(
                 o_ += NVT
                 for e in range_constexpr(NAV):
                     t, jq = a_pos(e)
-                    a4 = fx.Vector(regs[o_ + e], (4,), fx.Float32)
-                    fx.ptr_store(
-                        a4.to(BF), lptr(buf + A_OFF + (t * LT + jq * 4) * 2, BF)
-                    )
+                    if const_expr(A_BF):
+                        # Compact Aqk: zero the unwritten entries past the diagonal.
+                        a4 = fx.Vector(regs[o_ + e], (4,), BF).to(fx.Float32)
+                        a4 = fx.Vector.from_elements(
+                            [
+                                (jq * 4 + p <= t).select(a4[p], fx.Float32(0.0))
+                                for p in range(4)
+                            ],
+                            dtype=fx.Float32,
+                        ).to(BF)
+                    else:
+                        a4 = fx.Vector(regs[o_ + e], (4,), fx.Float32).to(BF)
+                    fx.ptr_store(a4, lptr(buf + A_OFF + (t * LT + jq * 4) * 2, BF))
 
         NTR = 2 * NVT + 3 + (NVT + NAV if fuse_output else 0)
         st0 = []

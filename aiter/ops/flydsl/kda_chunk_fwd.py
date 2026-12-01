@@ -627,7 +627,8 @@ def _fwd_recurrence(
     stream = torch.cuda.current_stream()
     _run_compiled(
         compile_recurrence(
-            H, h0 is not None, fs is not None, chunks.varlen, bv, fuse
+            H, h0 is not None, fs is not None, chunks.varlen, bv, fuse,
+            a_dtype=Aqk.dtype,
         ),
         kg,
         w,
@@ -649,7 +650,9 @@ def _fwd_recurrence(
     )
     if not fuse:
         _run_compiled(
-            compile_output(H, h.dtype, v_new.dtype, o.dtype, chunks.varlen, out_bv),
+            compile_output(
+                H, h.dtype, v_new.dtype, o.dtype, chunks.varlen, out_bv, Aqk.dtype
+            ),
             qg,
             h,
             v_new,
