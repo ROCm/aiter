@@ -965,35 +965,28 @@ ONESHOT_LADDER: dict[tuple[str, str, int], tuple[OneShotRung, ...]] = {
 # The one knob the TP2/TP4 Lamport rungs set: one fanout stripe per rank-tile.
 _STRIPE_FULL = MeshKnobs(stripe="full")
 
-# Mesh, ``TwoShotRung``.
+# Mesh, ``TwoShotRung``. A rung's super-tile only takes effect once the tiles
+# outnumber its grid; until then the mesh runs ST=1.
 #
-#   xGMI  gfx942: ST=1 everywhere, except TP4 below 4 MiB and TP8 from 6 MiB (ST=8).
-#           Block 512 from 4 MiB.
-#         gfx950: the Lamport handshake (``HANDSHAKES``), which has no
-#           publish to batch. Rungs and ``MeshKnobs`` picked by a knob search
-#           (Step 0, a search over knobs x block x ST x cap per TP and size,
-#           leave-one-out, then a dense size sweep for the switch points). A
-#           rung's super-tile runs ST=1 until the tiles outnumber its grid.
-#           - TP2: b128 ST=8 cap256, b256 ST=8 cap384 from 4 MiB (both
-#             stripe=full), b256 ST=1 cap256 from 12 MiB. Cap 384 takes the
-#             8-12 MiB payloads past cap 256's second pass (1.07-1.09x).
-#           - TP4 stripe=full: b128 ST=1 cap1024, b256 ST=8 cap768 from
-#             4.5 MiB, b128 again from 10 MiB; b256 ST=1 cap1024 (default
-#             knobs) from 32 MiB.
-#           - TP8 cap384: b128 ST=1, then b256 ST=2 fanout=peer prio=1 from
-#             4 MiB. ST=2 beats ST=8 by 2-11 % from 14 MiB and ST=1 by 4-5 %
-#             from 80 MiB, and ties both below.
-#           Against the previous Lamport ladder: 1.02-1.06x at 2-4 MiB,
-#           1.07-1.09x at TP2 8-9 MiB, 1.03-1.11x at TP8 from 28 MiB.
-#   PCIe  The Lamport handshake, with rungs and ``MeshKnobs`` from a knob
-#         search (2026-11-19; a portfolio search at six anchor payloads from
-#         256 KiB to 128 MiB per TP, then a dense 128 KiB-128 MiB sweep of the
-#         winners and the former flag rungs, fitted to at most four rungs).
-#         Against the flag ladders it replaces, per size: 1.03-1.19x at TP2,
-#         0.95-1.52x at TP4 (ties from 12 MiB up) and 1.4-2.4x at TP8. The mesh runs ST=1 almost
-#         everywhere (TP2 ST=2 from 12 MiB); the large rungs use ``fanout=peer``
-#         or a poll sleep, the small ones ``stripe=full``, ``lds_bufs=2`` and
-#         ``prio``. The search ran on one socket's GPUs for TP2 and TP4.
+#   xGMI, gfx942 (flag handshake)
+#
+#     ST=1 at block 256, block 512 from 4 MiB. TP4 runs ST=8 below 4 MiB and
+#     TP8 ST=8 from 6 MiB.
+#
+#   xGMI, gfx950 (Lamport handshake: no publish to batch)
+#
+#     TP2  ST=8 with stripe=full to 12 MiB, then ST=1.
+#     TP4  ST=1 with stripe=full, except an ST=8 band from 4.5 to 10 MiB;
+#          default knobs from 32 MiB.
+#     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
+#
+#     Block 128 at the small end of each ladder, block 256 at the large end.
+#
+#   PCIe, gfx950 (Lamport handshake)
+#
+#     ST=1 almost everywhere (TP2 runs ST=2 from 12 MiB). The small rungs use
+#     stripe=full, lds_bufs=2 and prio; the large ones fanout=peer or a poll
+#     sleep. TP2 and TP4 were tuned on one socket's GPUs.
 MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     # --- gfx942 (MI300X) / xGMI ----------------------------------------------
     ("gfx942", "xgmi", 2): (
@@ -1177,9 +1170,18 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ),
 }
 
-# Ring, ``TwoShotRung``. The ring publishes ``2(N-1)`` times per super-tile, so
-# a larger payload wants a larger super-tile. Only the platforms whose policy
-# rings have a row: gfx950/xGMI and gfx950/PCIe at TP2 never use ring algorithm.
+# Ring, ``TwoShotRung``. The ring publishes ``2(N-1)`` times per super-tile,
+# so a larger payload wants a larger super-tile. Only platforms whose policy
+# picks the ring have a row: gfx950/xGMI and gfx950/PCIe TP2 never do.
+#
+#   xGMI, gfx942
+#
+#     Block 256. TP2 and TP4 run ST=8, ST=16 from 24 MiB; TP4 ST=32 from
+#     48 MiB. TP8 runs ST=16, ST=32 from 48 MiB.
+#
+#   PCIe, gfx950
+#
+#     TP4 and TP8: one rung, ST=32 at block 512.
 RING_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     # --- gfx942 (MI300X) / xGMI ----------------------------------------------
     ("gfx942", "xgmi", 2): (
@@ -1205,10 +1207,13 @@ RING_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
 }
 
 # Hierarchical, ``HierRung``. Only for hosts whose ranks split into two
-# uniform groups, and only from its window's start, 28 MiB, where it overtakes
-# the Lamport mesh. Rungs from the same search as the PCIe mesh's (2026-11-19):
-# the exchange runs INT5, a mesh reduce-scatter and a ring all-gather up to
-# 96 MiB, then the INT6 exchange between mesh laps at ST=8.
+# uniform groups, and only from the start of its window (28 MiB), where it
+# overtakes the Lamport mesh.
+#
+#   PCIe, gfx950, TP8 (Lamport handshake)
+#
+#     Mesh reduce-scatter (INT4), INT5 exchange and ring all-gather (INT5) at
+#     ST=16; from 96 MiB, mesh laps (INT4) around the INT6 exchange at ST=8.
 HIER_ST_LADDER: dict[tuple[str, str, int], tuple[HierRung, ...]] = {
     ("gfx950", "pcie", 8): (
         HierRung(
