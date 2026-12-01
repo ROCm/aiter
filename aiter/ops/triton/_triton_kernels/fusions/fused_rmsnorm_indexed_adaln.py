@@ -9,11 +9,61 @@ from aiter.ops.triton._triton_kernels.fusions.indexed_table import (
     _load_block_indices,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 _fused_rmsnorm_indexed_adaln_repr = make_kernel_repr(
     "_fused_rmsnorm_indexed_adaln_kernel",
-    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE"],
+    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE", "IS_LAYERNORM", "HAS_WEIGHT"],
 )
+
+_fused_indexed_adaln_bwd_repr = make_kernel_repr(
+    "_fused_indexed_adaln_bwd_kernel",
+    ["BLOCK_M", "BLOCK_N", "IS_LAYERNORM", "HAS_WEIGHT", "NEED_DSCALE"],
+)
+
+
+def _get_bwd_config() -> dict:
+    config_dir = resolve_config_dir("fusions", "FUSED_INDEXED_ADALN_BWD")
+    return dict(load_config_json(f"{config_dir}/DEFAULT.json", required=True)["any"])
+
+
+@triton.jit
+def _adaln_row_stats(
+    x_ptr,
+    row_off,
+    row_mask,
+    N,
+    eps,
+    IS_LAYERNORM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Mean (zero for RMSNorm) and 1 / std of BLOCK_M rows, in fp32."""
+    mean = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for start in tl.range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        col_mask = cols < N
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        x = tl.load(
+            x_ptr + row_off[:, None] + cols[None, :], mask=mask2d, other=0.0
+        ).to(tl.float32)
+        if IS_LAYERNORM:
+            # Merge the mean and the sum of squared deviations of each tile
+            # (Chan et al.), so that the variance needs no extra pass over x.
+            n_a = start * 1.0
+            n_b = tl.minimum(N * 1.0 - n_a, BLOCK_N * 1.0)
+            tile_mean = tl.sum(x, axis=1) / n_b
+            d = tl.where(mask2d, x - tile_mean[:, None], 0.0)
+            delta = tile_mean - mean
+            mean += delta * (n_b / (n_a + n_b))
+            acc += tl.sum(d * d, axis=1) + delta * delta * (n_a * n_b / (n_a + n_b))
+        else:
+            acc += tl.sum(x * x, axis=1)
+    # torch.nn.RMSNorm and LayerNorm reduce in fp32 for reduced-precision input;
+    # match that rather than the storage dtype, or the norm drifts on long rows.
+    rstd = tl.rsqrt(acc / N + eps)
+    return mean, rstd
 
 
 @triton.jit(repr=_fused_rmsnorm_indexed_adaln_repr)
@@ -34,11 +84,16 @@ def _fused_rmsnorm_indexed_adaln_kernel(
     ROUND_INTERMEDIATE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    IS_LAYERNORM: tl.constexpr = False,
+    HAS_WEIGHT: tl.constexpr = True,
 ):
-    """out[m] = rmsnorm(x[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
+    """out[m] = norm(x[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
+
+    norm is RMSNorm, or LayerNorm when IS_LAYERNORM. The weight is optional
+    (HAS_WEIGHT); LayerNorm has no bias.
 
     One program owns BLOCK_M rows and walks the row in BLOCK_N column tiles:
-    once to accumulate the sum of squares, once to normalise and modulate. The
+    once to accumulate the row statistics, once to normalise and modulate. The
     row is small enough to still be in cache on the second pass, so x is read
     from memory once and written once -- against read/write/read/write for a
     separate norm followed by a separate modulation.
@@ -51,20 +106,16 @@ def _fused_rmsnorm_indexed_adaln_kernel(
         idx_ptr, row_block, rows, row_mask, BLOCK_M
     )
 
-    acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    for start in tl.range(0, N, BLOCK_N):
-        cols = start + tl.arange(0, BLOCK_N)
-        col_mask = cols < N
-        x = tl.load(
-            x_ptr + rows[:, None] * stride_x_row + cols[None, :],
-            mask=row_mask[:, None] & col_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(x * x, axis=1)
-
-    # torch.nn.RMSNorm reduces in fp32 for reduced-precision input; match that
-    # rather than the storage dtype, or the norm drifts on long rows.
-    rstd = tl.rsqrt(acc / N + eps)
+    mean, rstd = _adaln_row_stats(
+        x_ptr,
+        rows * stride_x_row,
+        row_mask,
+        N,
+        eps,
+        IS_LAYERNORM,
+        BLOCK_M,
+        BLOCK_N,
+    )
 
     for start in tl.range(0, N, BLOCK_N):
         cols = start + tl.arange(0, BLOCK_N)
@@ -76,8 +127,13 @@ def _fused_rmsnorm_indexed_adaln_kernel(
             mask=mask2d,
             other=0.0,
         ).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-        normed = x * rstd[:, None] * w[None, :]
+        if IS_LAYERNORM:
+            normed = (x - mean[:, None]) * rstd[:, None]
+        else:
+            normed = x * rstd[:, None]
+        if HAS_WEIGHT:
+            w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            normed = normed * w[None, :]
         if ROUND_INTERMEDIATE:
             # The eager path stores the normalised activation before modulating
             # it, so it rounds here. Reproduce that when bit-comparability with
@@ -119,3 +175,132 @@ def _fused_rmsnorm_indexed_adaln_kernel(
             out.to(out_ptr.dtype.element_ty),
             mask=mask2d,
         )
+
+
+@triton.jit(repr=_fused_indexed_adaln_bwd_repr)
+def _fused_indexed_adaln_bwd_kernel(
+    dx_ptr,
+    dscale_ptr,
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    scale_ptr,
+    idx_ptr,
+    M,
+    N,
+    stride_x_row,
+    stride_dy_row,
+    stride_dx_row,
+    stride_dscale_row,
+    stride_scale_row,
+    eps,
+    IS_LAYERNORM: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    NEED_DSCALE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Input gradient of out = norm(x) * (1 + scale[idx]) + shift[idx].
+
+    With g = dy * (1 + scale[idx]) * w and xhat the normalised x:
+    RMSNorm:   dx = rstd * (g - xhat * mean(g * xhat))
+    LayerNorm: dx = rstd * (g - mean(g) - xhat * mean(g * xhat))
+
+    The kernel computes the row statistics again from x. With NEED_DSCALE it
+    also writes dy * norm(x), the per-row gradient of scale[idx].
+    """
+    row_block = tl.program_id(0)
+    rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < M
+    # M * N can exceed the int32 range for long sequences.
+    rows64 = rows.to(tl.int64)
+    x_off = rows64 * stride_x_row
+    dy_off = rows64 * stride_dy_row
+
+    idx, first, uniform = _load_block_indices(
+        idx_ptr, row_block, rows, row_mask, BLOCK_M
+    )
+    mean, rstd = _adaln_row_stats(
+        x_ptr, x_off, row_mask, N, eps, IS_LAYERNORM, BLOCK_M, BLOCK_N
+    )
+
+    sum_gx = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    sum_g = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for start in tl.range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        col_mask = cols < N
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        x = tl.load(x_ptr + x_off[:, None] + cols[None, :], mask=mask2d, other=0.0).to(
+            tl.float32
+        )
+        dy = tl.load(
+            dy_ptr + dy_off[:, None] + cols[None, :], mask=mask2d, other=0.0
+        ).to(tl.float32)
+        scale = _gather_indexed_rows(
+            scale_ptr,
+            stride_scale_row,
+            idx,
+            first,
+            uniform,
+            cols,
+            row_mask,
+            col_mask,
+            BLOCK_M,
+            BLOCK_N,
+        )
+        xhat = tl.where(mask2d, (x - mean[:, None]) * rstd[:, None], 0.0)
+        g = dy * (1.0 + scale)
+        if HAS_WEIGHT:
+            w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            g = g * w[None, :]
+        sum_gx += tl.sum(g * xhat, axis=1)
+        if IS_LAYERNORM:
+            sum_g += tl.sum(g, axis=1)
+    c1 = sum_gx / N
+    c2 = sum_g / N
+
+    for start in tl.range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        col_mask = cols < N
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        x = tl.load(x_ptr + x_off[:, None] + cols[None, :], mask=mask2d, other=0.0).to(
+            tl.float32
+        )
+        dy = tl.load(
+            dy_ptr + dy_off[:, None] + cols[None, :], mask=mask2d, other=0.0
+        ).to(tl.float32)
+        scale = _gather_indexed_rows(
+            scale_ptr,
+            stride_scale_row,
+            idx,
+            first,
+            uniform,
+            cols,
+            row_mask,
+            col_mask,
+            BLOCK_M,
+            BLOCK_N,
+        )
+        xhat = (x - mean[:, None]) * rstd[:, None]
+        g = dy * (1.0 + scale)
+        if HAS_WEIGHT:
+            w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            g = g * w[None, :]
+        if IS_LAYERNORM:
+            dx = (g - c2[:, None] - xhat * c1[:, None]) * rstd[:, None]
+        else:
+            dx = (g - xhat * c1[:, None]) * rstd[:, None]
+        tl.store(
+            dx_ptr + rows64[:, None] * stride_dx_row + cols[None, :],
+            dx.to(dx_ptr.dtype.element_ty),
+            mask=mask2d,
+        )
+        if NEED_DSCALE:
+            normed = xhat
+            if HAS_WEIGHT:
+                normed = normed * w[None, :]
+            tl.store(
+                dscale_ptr + rows64[:, None] * stride_dscale_row + cols[None, :],
+                (dy * normed).to(dscale_ptr.dtype.element_ty),
+                mask=mask2d,
+            )
