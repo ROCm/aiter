@@ -10,6 +10,7 @@
 | `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`preshuffle_act_scale`（A scale 按 (M tile, K tile) 分块）、`naive_grouped_gemm_mxfp4`（host 入口） |
 | `test_naive_grouped_gemm.py` | 正确性：和 torch fp32 参考对比，并检查专家之间的 padding 行没有被写 |
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
+| `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 

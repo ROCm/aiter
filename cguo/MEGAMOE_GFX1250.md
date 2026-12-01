@@ -5,6 +5,35 @@
 
 只关心 gfx1250。MegaMoEV2（`aiter/ops/flydsl/kernels/mega_moe/`）只支持 gfx950，不在范围内。
 
+## 当前结论（12-01）
+
+- **#5899 的 97 专家表复现了**（下面「复现：97 专家表」）：8 个 tpr 的 after/before 都和 PR 一致（tpr 256 都是 −3.6%，
+  1152 起 −13% 到 −16%，PR −10% 到 −15%）。绝对值 tpr ≤ 4096 比 PR 低 1–5%，8192 高约 1%。当前 `cguo/gfx1250` 和 PR 的
+  after 在 ±1.5% 以内，#5899 之后的改动对这个 case 没有影响。
+- **#5899 的其余数据复现了一部分**（「复现：#5899 的其余数据」）：EP4 96 专家 5 个点、EP2 192 专家 tpr 8–1024 的 5 个点，
+  this head 相对 main 的变化都和 PR 一致；EP4 tpr 4096 / 8192 的收益比 PR 略大（−14.5% / −16.7%，PR −11.1% / −14.1%）。
+  plan 改成按流顺序执行没有影响，和 PR 一样。
+- **分离 recipe 要更新的 mori**：镜像里的 mori 没有 ROCm/mori#844，`--stage1_fused false` 在 arena setup 报错。
+  原地编一份新 mori（`/home/cguo/mori_v2`）后，线上分离版本能正常录 graph，以前记的"录 graph 失败"没有复现。
+- **naive MegaMoE 第 0 步搭好了**（「naive MegaMoE」）：mori dispatch + naive GEMM + mori combine，bench 不改，
+  per_layer_us 和上面的表同一口径。精度和 PR 相同（2 层 logits diff 0.0422–0.0423）。速度是线上分离版本的 1.7–1.8 倍
+  （tpr 256：432 对 235，完整 MegaMoE 197）。两个 GEMM 已经在线上的 6% 以内，差距几乎全在 torch 写的路由映射
+  （约 196 us）和单独的 act + quant（17.5 us）。
+- **线上完整版比分离版快 19–35%**，来自两处融合：dispatch 进 GEMM1（S1F）、GEMM2 直接写对端。这是 naive 第 3、4 步的目标。
+- bench 自己的 torch RMSNorm 每层 30–40 us，所有配置都有，PR 的数据里也有。
+
+## TODO
+
+- [ ] #5899 的其余数据还剩约 94 个点：EP2 tpr 4096 / 8192，top-7 recv cap，预填充 recv cap，EP2 kernel 分解，2 层精度，
+  `6eacb1c4e` 的 61 层数据。`/home/cguo/mega_bench/series_pr.sh` 在排队，GPU 空了就从断点续跑（11-30 09:12 起 4 张卡
+  被另一个容器的 ATOM 服务占着），跑完用 `summarize_pr.py` 出表填进下面。
+- [ ] naive 第 1 步：路由映射换成 kernel（route + psum + remap，A 搬运和 A scale 排布合成一个），目标回到线上分离版本附近。
+- [ ] naive 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue。
+- [ ] naive 第 3 步：dispatch 换成 FlyDSL compact plan，GEMM2 的 epilogue 直接写对端，去掉 mori combine。
+- [ ] naive 第 4 步：dispatch 融进 GEMM1（S1F），对齐 #5899。
+- [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
+- [ ] 「后续复现计划」的第 2–5 项（#7921、#7960、#8728、#8667）。
+
 ## 线上测试方式
 
 脚本：`op_tests/multigpu_tests/bench_mega_moe.py`，torchrun 每卡一个进程。
@@ -27,8 +56,8 @@
 - 带 stage1_fused 的配置会自动跑两遍：先在 `DEBUG_HIP_GRAPH_CLASSIC_PATH=1` 下 profile（kernel 表的名字才对），
   再 exec 一个新进程在默认 graph 路径上计时和查精度。
 - `AITER_MEGA_PLAN_PREFETCH=0` 表示不提前给下一层的 `next_topk_ids`，和模型里一样（下一层的路由依赖这一层的输出）。
-- 分离版本之前测过，在录 graph 那一步失败（11-05 在另一个容器里的 both/both 也卡在 capture 预热，见 `~/mega.md`），
-  所以这次只跑 `s1_true_s2_true`。
+- 分离版本以前记的是在录 graph 那一步失败（11-05 在另一个容器里的 both/both 也卡在 capture 预热，见 `~/mega.md`）。
+  这次在镜像的 mori 上它停在 arena setup（缺 ROCm/mori#844）；换成新 mori 后能正常录 graph，见「naive MegaMoE / mori 版本」。
 
 ## baseline case：DSV4.1 Flash EP4，融合 shared expert，tpr 256
 
@@ -92,33 +121,240 @@ tpr 256 / 512 的第一轮 before 跑到 245.0 / 246.5，被当作冷启动剔�
 - 之后改到 S1F / GEMM 代码的只有 #7921：256 行 tile 只在接收量 ≥ 65536 时启用；GEMM2 的 `defer_c_wait` 只作用于
   persistent bf16 scatter 的行；另外加了指令预取。所以 tpr 256 预计接近 202.7。
 
-## 复现的做法
+## 复现：97 专家表
 
-脚本：`/home/cguo/mega_bench/run_ep4_mega.sh`（容器 `cguo_dsv41`，日志也在 `/home/cguo/mega_bench/`）。
+做法：
+- before / after 跑的就是 PR 的两个提交。`2f81baa03` 是 `94cb8f546` 的下一个提交，只在 `dsv41_tuned_grouped_fmoe.csv`
+  里加了 13 行 `expert=97`，代码相同。所以只建一个 worktree（`/home/cguo/aiter_pr5899`，`2f81baa03`），每轮开跑前把这份
+  CSV 换成对应提交的版本，日志里记它的 md5 和 97 专家行数。日志也确认了 before 在 token=1024 是 `config miss`（默认 tile），
+  after 选中 32x256x256 / 32x512x128。
+- PR 时期的代码要 FlyDSL 0.4.1（`cguo/gfx1250` 要 0.5.3）：镜像自带的 0.4.1 拷到 `/home/cguo/mega_bench/pydeps_flydsl041`，
+  和 worktree 一起放在 `PYTHONPATH` 最前面，不动 editable 安装。
+- 另加一列 cur：当前的 `cguo/gfx1250`（11-30 的 main，97 专家行和 `2f81baa03` 一字不差）。
+- 每个 tpr 先跑一轮 before 预热，丢掉；再按 before → after → cur 交替两轮，取平均。命令和 PR 相同，只多了
+  `MORI_GPU_ARCHS=gfx1250`。
+- 每轮开跑前等 `rocm-smi --showpids` 连续 3 次（间隔 10 s）没有 KFD 进程。运行中每 5 s 采样一次，按 `/proc/<pid>/cgroup`
+  判断进程是不是本容器的：有别人的进程，这一轮作废重跑；采样时已经退出的 pid（本容器 rank 启动和退出时的短命子进程）只计数。
 
-| 轮次 | 参数 | 用途 |
-|---|---|---|
-| `pr5899_tpr256_cold` | PR 命令 | 冷启动，丢掉 |
-| `pr5899_tpr256_r1` / `r2` | PR 命令 | 取平均，和 202.7 对比 |
-| `pr5899_tpr256_kernels` | 加 `--profile_table 1` | kernel 分解 |
-| `pr5899_tpr256_acc` | 加 `--layers 2 --acc_verify 1` | 精度 |
+结果，单位 us/层：
 
-- 命令和 PR 一样，只多了环境变量 `MORI_GPU_ARCHS=gfx1250`（mori 的编译目标，不改测量参数）。
-- 每一轮开跑前，先等 `rocm-smi --showpids` 连续 3 次（间隔 30 s）没有别人的进程；运行中每 5 s 采样一次，
-  别人的进程记在 `foreign_<轮次>.log`，有记录的那轮作废重跑。
+| tokens/rank | before | before（PR） | after | after（PR） | after/before | after/before（PR） | cur |
+|---|---|---|---|---|---|---|---|
+| **256** | 206.0 | 210.3 | **198.5** | **202.7** | 0.964 | 0.964 | 197.4 |
+| 512 | 223.8 | 225.6 | 220.7 | 225.2 | 0.986 | 0.998 | 220.6 |
+| 1024 | 286.6 | 293.6 | 287.6 | 293.9 | 1.003 | 1.001 | 288.2 |
+| 1152 | 326.6 | 333.3 | 283.3 | 297.9 | 0.868 | 0.894 | 284.9 |
+| 1536 | 363.5 | 370.3 | 309.8 | 327.5 | 0.852 | 0.884 | 313.9 |
+| 2048 | 413.6 | 422.1 | 361.6 | 379.1 | 0.874 | 0.898 | 366.0 |
+| 4096 | 658.7 | 676.2 | 553.8 | 574.5 | 0.841 | 0.850 | 553.7 |
+| 8192 | 1190.3 | 1180.2 | 1007.8 | 999.8 | 0.847 | 0.847 | 1004.2 |
 
-结果：待测（11-30 中午 GPU 被另一个 4 卡 ATOM 服务占满）。
+- 绝对值：tpr ≤ 4096 比 PR 低（before 约 2%，after 2–5%），8192 高约 1%（PR 这一档是 4 轮的中位数）。
+- after/before 和 PR 一致：tpr 256 都是 −3.6%，512 / 1024 不变，1152 起 −13% 到 −16%（PR −10% 到 −15%），8192 都是 −15.3%。
+- 预热轮和正式轮一样（tpr 256 / 512 是 205.8 / 224.6），没有出现 PR 里 245 的冷启动。两轮之间差别在 1.2% 以内，
+  也没有出现 PR 在 8192 碰到的 1168 那种离群值。
+- cur 和 after 在 ±1.5% 以内：#5899 之后的改动在这个 case 上没有影响。
+
+脚本和数据在 `/home/cguo/mega_bench/`：`run_bench.sh`（容器内跑一次）、`bench_lib.sh`（等空闲、采样、重跑、续跑、
+`PAUSE` 文件暂停）、`series_97.sh`、`summarize.py`（出上表），结果在 `results_97.tsv`，每轮日志在 `logs/<轮次>.log`。
+
+## 复现：#5899 的其余数据（进行中）
+
+`series_pr.sh` 按 PR 正文里每张表用的提交和参数跑，规则和 97 专家表一样（每点先预热一轮丢掉，再在几个版本之间交替两轮取平均）。
+每个提交一个 worktree（`/home/cguo/aiter_wt_<提交>`），11-10 之前的提交用 FlyDSL 0.4.1，`6eacb1c4e` 用 0.5.0
+（`/home/cguo/mega_bench/pydeps_flydsl050`）。
+
+| PR 里的数据 | 提交 | 对比 | 状态 |
+|---|---|---|---|
+| EP4 96 专家，top-6，`--iters 8` | main `6d8c8e9c2` / previous head `891de7fd8` / this head `13808714a` | 交替 | 完成 |
+| EP2 192 专家，top-6（tpr 256 / 512 用 `--iters 50`） | 同上 | 交替 | tpr 8–1024 完成，4096 / 8192 待测 |
+| plan 改成按流顺序执行，EP2 | `8cf0c8c09` 对 `13808714a` | 并入 EP2 | tpr 8 / 1024 完成，8192 待测 |
+| top-7 recv cap，EP2 / EP4 tpr 4096 / 8192，EP4 tpr 8 | `5f8706427`，`AITER_S1F_MAX_RECV=4096` 对默认 | 交替 | 待测 |
+| 预填充 recv cap，EP4 top-7 zipf 0.2，tpr 2048–6144，`--iters 20` | `dc5ef4e6d`，`AITER_S1F_MAX_RECV=6144` 对 0 | 交替 | 待测 |
+| EP2 kernel 分解（`--profile_table 1`） | `13808714a` | — | 待测 |
+| 2 层精度（PR Testing 一节的 17 个点） | 各自的提交 | — | 待测 |
+| 自查：EP4 top-7，61 层，zipf 0.2，tpr 8 / 2048 / 6144 | `6eacb1c4e` | — | 待测 |
+
+- 预填充那张表 PR 是在作者的本地集成分支上测的，这里直接用 `dc5ef4e6d`（它已经内置了那些 S1F 默认值，recipe 里另外几个
+  环境变量在这个提交里已经不存在），只看两种 cap 之间的相对变化。
+- 不复现：端到端 ATOM serving、去重上界测试、"首个 forward 直接录 graph"、eager 变 bound 测试（依赖作者的本地集成分支或
+  定制脚本，bench 没有对应开关）。
+
+EP4，96 专家，单位 us/层：
+
+| tokens/rank | main | main（PR） | previous head | previous head（PR） | this head | this head（PR） | this head 对 main | PR |
+|---|---|---|---|---|---|---|---|---|
+| 8 | 111.5 | 111.7 | | | 105.5 | 105.8 | −5.4% | −5.3% |
+| 64 | 181.1 | 184.8 | | | 176.5 | 179.8 | −2.5% | −2.7% |
+| 1024 | 257.1 | 266.0 | | | 257.9 | 267.5 | +0.3% | +0.6% |
+| 4096 | 599.1 | 605.3 | 600.6 | 614.9 | 512.3 | 538.1 | −14.5% | −11.1% |
+| 8192 | 1038.3 | 1045.1 | 1056.5 | 1063.2 | 864.9 | 898.2 | −16.7% | −14.1% |
+
+EP2，192 专家（已完成的点），单位 us/层：
+
+| tokens/rank | main | main（PR） | previous head | previous head（PR） | this head | this head（PR） | this head 对 main | PR |
+|---|---|---|---|---|---|---|---|---|
+| 8 | 115.2 | 116.9 | 120.1 | 120.4 | 107.8 | 108.5 | −6.4% | −7.2% |
+| 64 | 262.7 | 267.3 | 266.6 | 272.9 | 257.7 | 261.3 | −1.9% | −2.2% |
+| 256 | 296.7 | 299.7 | | | 293.4 | 297.9 | −1.1% | −0.6% |
+| 512 | 309.0 | 312.2 | | | 305.7 | 309.9 | −1.1% | −0.7% |
+| 1024 | 335.8 | 346.1 | 336.2 | 346.6 | 336.2 | 343.8 | +0.1% | −0.7% |
+
+plan 改成按流顺序执行（EP2，`13808714a` → `8cf0c8c09`）：tpr 8 107.8 → 107.5（−0.3%，PR +0.1%），
+tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
+
+- 和 97 专家表一样，相对变化和 PR 一致，绝对值低 1–4%。
+- EP2 tpr 4096 的 main 只跑完一轮：第一次那轮跑的时候另一个容器的 ATOM 服务正好起来（采样记到 3 次外来进程），作废重跑过，
+  之后就一直在等 GPU。
 
 ## 环境
 
-- 容器 `cguo_dsv41`（镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-20261109-dsv41`，挂载 `/home/cguo`）。
+- 容器 `cguo_dsv41_1104`（镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-20261104-dsv41`，挂载 `/home/cguo`）。
 - aiter：`/home/cguo/aiter`（editable 安装），分支 `cguo/gfx1250` merge 了上游 `origin/main` `68f7f67502`（11-30）。
   merge 前的基点是 11-25 的 `ffbd9c6ac7`，中间的 99 个提交里和这个 case 有关的见下面的清单。
-- mori 1.2.5（`/app/mori`，`c1f2f646`，和线上 recipe 同一版本），FlyDSL 0.5.3，torch 2.11。
+  镜像的系统 Python 开了 PEP 668，`pip install` 要加 `--break-system-packages`；setup.py 自己装 FlyDSL 也会被挡，
+  所以先单独装 `flydsl==0.5.3` 再装 aiter。
+- FlyDSL 0.5.3，torch 2.11。mori 1.2.5（`/app/mori`，`c1f2f646`，和线上 recipe 同一版本）给完整 MegaMoE（compact）用；
+  分离 recipe 要更新的 mori，见下面「mori 版本」。
 - 运行时架构是 `gfx1250`（不是 A0 的 gfx1250-strict），a4w4 和 fp4 dispatch 不受 #8670 的 strict 回退影响。
-- 不能在 `/tmp` 下运行：`/tmp/aiter` 会遮住 aiter 包。
-- 预编好的 JIT `.so` 只有 `module_aiter_core`、`module_gemm_a8w8_blockscale`、`module_moe_asm`。
-  merge 后只有 `module_moe_asm` 的源码变了（top-k kernel 的内部实现，接口不变），bench 用 torch 生成路由，用不到它。
+- 不能在含 `aiter/` 子目录的目录下运行（`/tmp`、`/home/cguo`）：那个目录会被当成命名空间包，遮住 aiter 包
+  （`aiter.__file__` 变成 None）。bench 都在 `/home/cguo/mega_bench` 下跑。
+- 新 worktree 第一次运行时 JIT 编 `module_aiter_core` / `module_quant`，约 25 s，在计时之前。
+
+## naive MegaMoE
+
+目标：在 naive grouped MXFP4 GEMM（`README.md`）上搭 MegaMoE，测法和 `bench_mega_moe.py` 完全一样，per_layer_us 可以
+直接和上面的表比，然后一步一步逼近 #5899。
+
+### 第 0 步：mori dispatch + naive 专家 + mori combine
+
+- 用 MegaMoE 的分离 recipe（`--stage1_fused false --stage2_fused false`）：dispatch 和 combine 都是 mori，只换中间的专家计算。
+  线上这一段是 `MegaMoEGfx1250._compute` 调 `fused_moe`；`NaiveMegaMoE` 继承 `MegaMoEGfx1250`，只重写 `_compute`。
+- bench 一行不改：`bench_naive_mega_moe.py` 导入 `bench_mega_moe`，换掉它的 `DeviceMoEPipeline`，setup 时用
+  `NaiveMegaMoE` 和 naive 的权重布局。权重、token、逐层路由、fp32 参考（MEGA-CHECK）、8 层 graph 计时和汇总表都是 bench 自己的。
+
+| 文件 | 作用 |
+|---|---|
+| `naive_mega_moe.py` | `naive_moe_experts`（专家计算）、`NaiveMegaMoE`、`naive_expert_weights`（权重转 naive 布局）、`naive_tiles`（查调优表） |
+| `bench_naive_mega_moe.py` | bench 入口，参数和 `bench_mega_moe.py` 相同 |
+| `test_naive_mega_moe.py` | 单卡正确性，不走 mori：模拟 fp4 wire 的接收行，和 fp32 参考比，并检查 `num_valid` 之后的行没被写 |
+
+专家计算（`naive_moe_experts`），输入是 mori 交过来的 token-major 接收行（fp4 payload、e8m0 行、全局 topk id 和权重、
+设备上的接收行数）：
+
+| 步骤 | 实现 | 说明 |
+|---|---|---|
+| 1. 路由映射 | torch（`route_map`） | 每条本地路由分一个 contiguous 行；专家起点按 tile 对齐，`psum[e] = start[e] + rows[e]`，和 naive GEMM 的约定相同 |
+| 2. A 行和 A scale 换成 contiguous 顺序 | `flydsl_moe_scatter_copy_token` + `preshuffle_act_scale` | |
+| 3. GEMM1 | naive | bf16 `[rows, 2*inter]`。w1 保持 gate 行在前、up 行在后（不用线上的 GUGU 交错） |
+| 4. SiLU(gate)·up → MXFP4 | `act_mul_and_mxfp4_quant`（Triton），scale 再按 (M tile, K tile) 排 | 线上融在 GEMM1 的 epilogue 里 |
+| 5. GEMM2 | naive | bf16 `[rows, hidden]` |
+| 6. 每个接收行的加权和 | `flydsl_moe_gather_reduce` | 直接写进 mori combine 的 staging 行 |
+
+- 所有 launch 都是静态 grid，最坏情况的行数和线上同一个公式（`contiguous_rows`，即 `_grouped_a8w4_tdm_moe` 的
+  `contiguous_m`），psum 之后的 tile 在 GEMM 里提前退出，整层可以录进 graph。代价是 1、2、4、6 按最坏情况处理：
+  EP4 均匀路由下，最坏情况约是实际路由数的 4 倍。
+- tile：和线上查同一个调优表、同一行（`expert=97, topk=-1, token=接收行数向上取 2 的幂`），只取 tile / wave 网格 /
+  buffer 数；split-K、cluster、persistent、tdm_b_th 等不管。两个 GEMM 的 tile_m 不同时，专家起点按大的那个对齐。
+
+### mori 版本
+
+- 镜像里的 mori 没有 ROCm/mori#844 的 `Plan.describe()`，MegaMoE 的 mori dispatch / combine 在 arena setup 就报错
+  （`MegaMoE sizes mori's arena regions with Plan.describe(), which needs ROCm/mori#844 or later`）。#5899 正文里
+  `--stage1_fused false` 停在 arena setup 也是这个原因。
+- 分离 recipe（线上 fused_moe 和 naive 都一样）用一份原地编译的新 mori：`/home/cguo/mori_v2`，main `74ec17cb6`
+  （11-30，1.2.6.dev106），在容器里
+  `BUILD_UMBP=OFF ROCM_PATH=/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel python3 setup.py build_ext --inplace`
+  （`ROCM_PATH` 要指 `_rocm_sdk_devel`，镜像默认的 `_rocm_sdk_core` 没有 HIP 的 CMake 配置）。
+- 运行时 `PYTHONPATH=/home/cguo/mori_v2/python`，`MORI_JIT_CACHE_DIR` 另给一个目录（两个 mori 默认共用 `~/.mori/jit`）。
+  镜像里的 mori 不动。
+- 用新 mori，线上的分离 recipe 能正常录 graph；以前记的"分离版本录 graph 失败"没有复现。
+
+### 运行
+
+```bash
+# 单卡正确性：接收行数 32 / 1024 / 4096 / 4608 / 8192（tpr 8 / 256 / 1024 / 1152 / 2048 的 tile）
+HIP_VISIBLE_DEVICES=0 python cguo/test_naive_mega_moe.py
+
+# 4 卡，和 97 专家表同样的参数；在不含 aiter/ 子目录的目录下运行
+PYTHONPATH=/home/cguo/mori_v2/python MORI_JIT_CACHE_DIR=/root/.mori/jit_mori_v2 \
+AITER_MEGA_PLAN_PREFETCH=0 MORI_GPU_ARCHS=gfx1250 HIP_VISIBLE_DEVICES=0,1,2,3 \
+torchrun --standalone --nproc_per_node=4 /home/cguo/aiter/cguo/bench_naive_mega_moe.py \
+  -q a4w4_mxfp4 -e 384 -k 6 -hd 5120 -id 2304 --fused_shared_experts 1 --layers 8 \
+  --stage1_fused false --stage2_fused false --dispatch_wire fp4 \
+  --profile_table 0 --acc_verify 0 --warmup 3 --iters 20 -tpr 256
+```
+
+kernel 表加 `--profile_table 1`，精度加 `--layers 2 --acc_verify 1`。线上的分离版本是同一条命令换成
+`op_tests/multigpu_tests/bench_mega_moe.py`。批量跑用 `/home/cguo/mega_bench/series_naive.sh`。
+
+### 结果（tpr 256）
+
+- 正确性：单卡 5/5（rel_err ≤ 4.9e-3，cos 0.999997，`num_valid` 之后的行没被写）。4 卡 2 层 MEGA-CHECK PASS，
+  logits diff 0.0423（容差 0.0636；#5899 的 EP4 top-7 也是 0.042x）。
+- 速度，单位 us/层：
+
+| 配置 | per_layer_us |
+|---|---|
+| naive 第 0 步（mori + naive + mori） | 430.0 |
+| 线上分离（mori + fused_moe + mori） | 235.8 |
+| 线上完整 MegaMoE（上表 cur） | 197.4 |
+| #5899 的 97 专家行 | 202.7 |
+
+- kernel 分解（`--profile_table 1`，每次调用的 us，按阶段对齐）：
+
+| 阶段 | naive 第 0 步 | 线上分离 | 线上完整 MegaMoE |
+|---|---|---|---|
+| 路由映射 | torch 约 196 | 7.4（`moe_route_g2l_lds` 3.4、`moe_contiguous_psum_remap` 4.0） | 11.6（`tdm_compact_plan`） |
+| A 行换成按专家顺序 | 8.0（scatter copy） | 5.4（`moe_fused_quant_preshuffle`，A scale 排布一起做） | 在 S1F 里（接收时直接写到位） |
+| dispatch | 35.8（mori） | 39.5（mori） | 在 S1F 里 |
+| GEMM1 | 81.2（bf16 输出） | 79.2（epilogue 做 SiLU·mul + MXFP4） | 91.2（S1F：dispatch + GEMM1 + act + quant） |
+| act + quant | 17.5 | 在 GEMM1 里 | 在 S1F 里 |
+| GEMM2 | 47.8 | 45.1 | 51.3（epilogue 乘权重，直接写到对端） |
+| 加权求和 + combine | 5.7 + 20.9（mori） | 5.3 + 17.9（mori） | 6.9（sync）+ 3.9（reduce） |
+| bench 的 RMSNorm、残差和发送端量化 | 约 40 | 约 43 | 约 32 |
+
+  S1F 编译时带 `stage1_act` 和 `stage1_quant_out=1`（`s1f_stage1.py` 第 761–763 行），分离版本 GEMM1 的 kernel 名里是
+  `act1_q1`：act + quant 在线上两个版本里都融在 GEMM1 里。完整 MegaMoE 那一次 profiler 丢了约 7% 的记录，所以这张表都用
+  每次调用的平均值。
+- 这一档两个 GEMM 已经在线上的 6% 以内。和线上分离版本约 195 us 的差距几乎全在 torch 写的路由映射和单独的 act + quant 上。
+  torch 那 196 us 里最大的几项：`arange < num_valid` 的比较 20 us、`scatter_add` 计数（原子冲突）14 us、排序 25 us，
+  其余是几十个 2–4 us 的小 kernel。
+- 线上完整版比分离版快的部分来自两处融合：dispatch 进 GEMM1（S1F 91 us，对分离版 dispatch + GEMM1 共 119 us），
+  GEMM2 直接写对端（51 + 7 + 4 = 62 us，对分离版 GEMM2 + 加权求和 + mori combine 共 68 us）。
+- bench 自己的 torch RMSNorm 每层 30–40 us，所有配置都有，#5899 的数据里也有。
+
+### 结果（全部 tpr）
+
+EP4，`--fused_shared_experts 1`，`--iters 20`。每个 tpr 先跑一轮线上分离预热，再按 线上分离 → naive 交替两轮取平均，
+两轮差别在 1% 以内。完整 MegaMoE 一列是上面 97 专家表的 cur。单位 us/层：
+
+| tokens/rank | naive 第 0 步 | 线上分离 | naive / 线上分离 | 线上完整 MegaMoE | #5899 97 专家行 |
+|---|---|---|---|---|---|
+| 256 | 432.1 | 235.3 | 1.84 | 197.4 | 202.7 |
+| 512 | 482.4 | 268.6 | 1.80 | 220.6 | 225.2 |
+| 1024 | 612.2 | 351.5 | 1.74 | 288.2 | 293.9 |
+| 1152 | 662.0 | 366.8 | 1.80 | 284.9 | 297.9 |
+| 1536 | 718.4 | 403.0 | 1.78 | 313.9 | 327.5 |
+| 2048 | 839.7 | 480.6 | 1.75 | 366.0 | 379.1 |
+| 4096 | 1284.1 | 747.5 | 1.72 | 553.7 | 574.5 |
+| 8192 | 2237.8 | 1315.2 | 1.70 | 1004.2 | 999.8 |
+
+- naive 在每一档都是线上分离的 1.7–1.8 倍。
+- 线上分离比完整 MegaMoE 慢 19%（tpr 256）到 35%（tpr 4096），这是后面第 3、4 步要拿回来的部分。
+- 精度（2 层）：tpr 256 / 1152 / 8192 的 logits diff 是 0.0423 / 0.0423 / 0.0422，都 PASS（#5899 在 1152 / 8192 是 0.0423 / 0.0422）。
+- 数据在 `/home/cguo/mega_bench/results_naive.tsv`，`summarize_naive.py` 出上表。
+
+### 后续步骤
+
+每一步都用 `bench_naive_mega_moe.py` 在 97 专家表的 tpr 上测，和线上同一层级的配置比：
+
+1. **路由映射换成 kernel**：route + psum + remap（线上 `moe_route_g2l_lds` + `moe_contiguous_psum_remap`），A 搬运和
+   A scale 排布合成一个（线上 `moe_fused_quant_preshuffle`）。目标是回到线上分离版本附近（tpr 256 约 236）。
+2. **SiLU·mul + MXFP4 融进 GEMM1 的 epilogue**（`README.md` 后续方案第 9 条）：GEMM1 每行写回从 9216 B（bf16，2×inter 列）
+   降到 1224 B（fp4 + e8m0），去掉单独的 act + quant。
+3. **gemm2 的 epilogue 直接写对端**：dispatch 换成 FlyDSL compact plan，gemm2 融合 P2P scatter + FlyDSL reduce，去掉 mori combine。
+4. **dispatch 融进 GEMM1（S1F）**：即完整 MegaMoE（`s1_true_s2_true`），对齐 #5899。
 
 ## 后续复现计划（只看 gfx1250）
 
@@ -154,7 +390,7 @@ tpr 256 / 512 的第一轮 before 跑到 245.0 / 246.5，被当作冷启动剔�
 
 ### 顺序
 
-1. #5899 的其余点：97 专家 tpr 512 / 1024 / 1152 / 4096 / 8192，96 专家 tpr 8 / 64 / 1024 / 4096 / 8192（值见上面两张表）。
+1. #5899 的其余点：97 专家表已完成，EP4 96 专家已完成，其余见「复现：#5899 的其余数据」。
 2. #7921：96 专家 tpr 512（214.7），prefill tpr 16384 / 32768（1654 / 3111）。
 3. #7960：`test_moe_ep.py` 单测 GEMM，和它的表对照。
 4. #8728：端到端收益最大的未合入 PR，做 `AITER_MOE_LOC` A/B。
