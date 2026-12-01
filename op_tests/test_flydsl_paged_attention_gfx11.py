@@ -235,6 +235,37 @@ def test_flydsl_paged_attention_gfx11_descale(seq_lens, H, HKV, D, page, descale
 
 
 @_gfx11_only
+def test_flydsl_paged_attention_gfx11_softmax_scale_floor():
+    """The prefill and decode kernels mask causal / tail keys at -1e30 in raw
+    score units and apply the scale afterwards: at the smallest accepted scale
+    they still get no probability (q = k = 0 and one constant v per sequence:
+    every row is its sequence's constant), and a smaller scale is refused."""
+    floor = pa._MIN_SOFTMAX_SCALE
+    seq_lens = [(100, 100), (1, 77), (3, 17), (37, 100)]  # prefill and decode
+    H, HKV, D, page = 8, 2, 256, 16
+    q, k_cache, v_cache, cu, sk, bt = _make(seq_lens, H, HKV, D, page, torch.bfloat16)
+    q.zero_()
+    k_cache.zero_()
+    ref = torch.empty_like(q)
+    for b, (_, kv) in enumerate(seq_lens):
+        v_cache[bt[b, : -(-kv // page)].long()] = 1.0 + b
+        ref[cu[b] : cu[b + 1]] = 1.0 + b
+    args = (cu, 100, sk, 100)
+    tail = (True, (-1, -1), bt, 0, None, None, None)
+    for scale in (1e-3, floor):
+        out = torch.zeros_like(q)
+        pa.flydsl_unified_attention(q, k_cache, v_cache, out, *args, scale, *tail)
+        err = (out.float() - ref.float()).abs().max().item()
+        assert err <= 1e-2, f"scale {scale}: max abs err {err}"
+    out = torch.zeros_like(q)
+    with pytest.raises(ValueError, match="softmax_scale must be finite and at least"):
+        pa.flydsl_unified_attention(q, k_cache, v_cache, out, *args, floor / 100, *tail)
+    for bad in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            pa.flydsl_unified_attention(q, k_cache, v_cache, out, *args, bad, *tail)
+
+
+@_gfx11_only
 def test_flydsl_paged_attention_gfx11_gate():
     """The gate takes bf16 / f16 caches of any stride with int32 tables and
     unit descales, refuses what the kernels have no code for, and names it."""
@@ -258,9 +289,12 @@ def test_flydsl_paged_attention_gfx11_gate():
         kw.get("sinks", None),
         kw.get("qq", None),
         kw.get("oscale", None),
+        kw.get("scale", None),
     )
     ok = lambda **kw: why(**kw) is None  # noqa: E731
     assert ok()
+    assert ok(scale=128**-0.5) and ok(scale=pa._MIN_SOFTMAX_SCALE)
+    assert not ok(scale=pa._MIN_SOFTMAX_SCALE / 100)
     assert why(causal=False) == "not causal"
     assert why(window=(64, -1)) == "sliding window"
     assert why(softcap=30.0) == "softcap"

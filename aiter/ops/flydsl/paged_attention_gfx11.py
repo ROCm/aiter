@@ -24,7 +24,7 @@ import math
 
 import torch
 
-from aiter.ops.flydsl.fmha_gfx11 import _gfx11_varlen_config
+from aiter.ops.flydsl.fmha_gfx11 import _MIN_SOFTMAX_SCALE, _gfx11_varlen_config
 from aiter.ops.flydsl.kernels.flash_attn_paged_decode_gfx11 import (
     build_flash_attn_paged_decode_module_gfx11,
 )
@@ -298,12 +298,16 @@ def gfx11_paged_unsupported_reason(
     sinks=None,
     qq_bias=None,
     output_scale=None,
+    softmax_scale=None,
 ):
     """None when the FlyDSL kernels take the call, else why not. They take:
     causal, no window / softcap / alibi / sinks / qq_bias / output scale /
-    q descale; bf16 or f16 q, caches and out; k / v descales absent or one
-    fp32 each (the softmax scale and the output take them); ``[blocks, page,
-    kv_heads, head_dim]`` caches of any (block, token, head) strides that are
+    q descale; a finite ``softmax_scale`` of at least 1e-28 (None is not
+    checked: the wrapper's default is ``head_dim ** -0.5``); bf16 or f16 q,
+    caches and out; k / v descales absent or one fp32 each (the softmax scale
+    and the output take them; the K descale lives on the device and is not
+    read back, so the caller keeps ``softmax_scale * k_descale`` at 1e-28 or
+    above); ``[blocks, page, kv_heads, head_dim]`` caches of any (block, token, head) strides that are
     multiples of 8 elements with unit stride along the head dim (vLLM's
     interleaved K / V views included), page a multiple of 8, ``head_dim % 8 ==
     0``; packed q / out; int32 tables on the device."""
@@ -322,6 +326,14 @@ def gfx11_paged_unsupported_reason(
     ):
         if x is not None:
             return name
+    if softmax_scale is not None and not (
+        _MIN_SOFTMAX_SCALE <= float(softmax_scale) < float("inf")
+    ):
+        return (
+            f"softmax_scale must be finite and at least {_MIN_SOFTMAX_SCALE:g}: the "
+            "kernels mask keys at -1e30 in raw score units and apply the scale "
+            "afterwards, so a smaller scale lets masked keys leak probability"
+        )
     if not (_descale_ok(k_descale) and _descale_ok(v_descale)):
         return "k_descale / v_descale must be one fp32 on the device"
     if q.dtype not in _DTYPE_STR:
@@ -418,6 +430,7 @@ def flydsl_unified_attention(
         sinks,
         qq_bias,
         output_scale,
+        softmax_scale,
     )
     if why is not None:
         raise ValueError(
