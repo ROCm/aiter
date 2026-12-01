@@ -53,6 +53,9 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
 
+# Optional shared-down pointers must have a JIT-compatible default.
+_NULL_SHARED_PTR = flyc.from_c_void_p(fx.Uint8, 0)
+
 # Toggle for the amdgpu-expert-scheduling-mode compile hint of this kernel
 # (its only user; it was read in tensor_shim.py, a source of every AOT cache).
 # On by default; set AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE=0 to disable it.
@@ -245,6 +248,7 @@ def build_gemm_a8w4_tdm_task(
     tdm_snop=0,
     k_waves=1,
     out_preshuffled=None,
+    inline_task=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -257,7 +261,8 @@ def build_gemm_a8w4_tdm_task(
     ``persistent_workers`` the body is instead an inlinable ``flyc.jit`` helper
     that ends in a workgroup barrier, which is how the S1F stage-1 kernel
     (``mega_moe_gfx1250/s1f_stage1.py``) runs GEMM1 per claimed work item.
-    Knobs for that persistent use:
+    ``inline_task`` also exposes the helper for a caller-owned static grid.
+    Knobs for that inlined use:
 
     - ``explicit_tile``: ``task_id`` is the m-tile and ``schedule_rows`` the
       n-tile, replacing the DeepGEMM swizzle of a linear task id (1x1
@@ -299,6 +304,7 @@ def build_gemm_a8w4_tdm_task(
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
     """
+    task_inline = bool(persistent_workers or inline_task)
     if a_is_fp4:
         # The fp4-activation body always emits v_wmma_scale_f32_32x16x128_f4.
         # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, and LLVM then
@@ -687,10 +693,10 @@ def build_gemm_a8w4_tdm_task(
     # whose task coordinates are runtime values inside the worker loop.
     task_decorator = (
         flyc.jit
-        if persistent_workers
+        if task_inline
         else flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     )
-    task_index_type = fx.Int32 if persistent_workers else Constexpr[int]
+    task_index_type = fx.Int32 if task_inline else Constexpr[int]
 
     @task_decorator
     def gemm_task(
@@ -712,7 +718,7 @@ def build_gemm_a8w4_tdm_task(
         schedule_rows: task_index_type,
     ):
         # A persistent task runs inside a kernel that has already prefetched.
-        if const_expr(INST_PREFETCH and not persistent_workers):
+        if const_expr(INST_PREFETCH and not task_inline):
             prefetch_kernel_code(block // WAVE)
         A_KROW = K // A_PACK
         Kp16 = (K // 2) * 16
@@ -720,7 +726,7 @@ def build_gemm_a8w4_tdm_task(
         K4 = K128 * 32
 
         tid = fx.thread_idx.x
-        bid_x = task_id if persistent_workers else fx.block_idx.x
+        bid_x = task_id if task_inline else fx.block_idx.x
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
         k_group = 0
         if const_expr(k_waves > 1):
@@ -738,7 +744,7 @@ def build_gemm_a8w4_tdm_task(
         TILES_PER_GROUP = 16
         assert TILES_PER_GROUP % cluster_m == 0
         total_n_tiles = ceildiv(i32_n, tile_n)
-        total_m_tiles = ceildiv(schedule_rows if persistent_workers else i32_m, tile_m)
+        total_m_tiles = ceildiv(schedule_rows if task_inline else i32_m, tile_m)
         swz_id = bid_x // cluster_n if cluster_n > 1 else bid_x
         local_n = bid_x - swz_id * cluster_n if cluster_n > 1 else 0
         n_units = total_n_tiles // cluster_n if cluster_n > 1 else total_n_tiles
@@ -2912,7 +2918,7 @@ def build_gemm_a8w4_tdm_task(
                 # Same region as drain_start / epi_start (inside has_work).
                 item_hooks[0]["epi_end"]()
 
-        if const_expr(persistent_workers > 0):
+        if const_expr(task_inline):
             if const_expr(raw_drain or defer_c_wait):
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either
@@ -2992,8 +2998,24 @@ def launch_gemm_a8w4_tdm(
     a_preshuffled: Constexpr[int] = 0,
     m_align: Constexpr[int] = 0,
     k_waves: Constexpr[int] = 1,
+    shared_down: Constexpr[tuple] = (),
+    arg_shared_c: fx.Pointer = _NULL_SHARED_PTR,
+    arg_shared_a: fx.Pointer = _NULL_SHARED_PTR,
+    arg_shared_b: fx.Pointer = _NULL_SHARED_PTR,
+    arg_shared_scale_a: fx.Pointer = _NULL_SHARED_PTR,
+    arg_shared_scale_b: fx.Pointer = _NULL_SHARED_PTR,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
+
+    Optional ``shared_down=(M, N, K, tile_m, tile_n, tile_k, nb)`` appends
+    local FP8 down-projection tasks in this same launch. Supply all five
+    ``arg_shared_*`` buffers: BF16 output, row-major FP8 input, 16x16
+    preshuffled FP8 weights, row-major 1x32 input scales and raw 32x32 weight
+    scales (both E8M0 byte pointers). This initial path requires non-persistent
+    GEMM2 with k_waves=1, split-K=1 for shared, and shared tile_m >= M.
+    An optional eighth tuple entry selects one or two shared experts. All
+    five buffers then have a contiguous leading expert dimension; each expert
+    receives its own FP8 activation from its gate/up stage, without dispatch.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can
@@ -3019,6 +3041,59 @@ def launch_gemm_a8w4_tdm(
        check -- so the callers that choose cluster_n enforce it
        (batched_gemm_mxfp4._pick_cluster_n and its assert).
     """
+    # Shared down uses local row-major MXFP8 input/scales and losslessly
+    # preshuffled FP8 weights with raw 32x32 E8M0 scales. One N-slab task
+    # covers all local rows, reusing each loaded weight block across M.
+    shared_lds = [None] if shared_down else None
+    if const_expr(bool(shared_down)):
+        if len(shared_down) not in (7, 8):
+            raise ValueError(
+                "shared_down must be (M, N, K, tile_m, tile_n, tile_k, nb[, experts])"
+            )
+        sm, sn, sk, stm, stn, stk, snb = shared_down[:7]
+        shared_experts = shared_down[7] if len(shared_down) == 8 else 1
+        if shared_experts not in (1, 2):
+            raise ValueError("shared_down supports one or two shared experts")
+        if stage1_act or stage1_quant_out or has_bias or out_is_f16:
+            raise ValueError("shared_down requires an unbiased BF16 GEMM2")
+        if persistent_workers or k_waves != 1:
+            raise ValueError("shared_down currently requires non-persistent k_waves=1")
+        if min(sm, sn, sk, stm, stn, stk) <= 0:
+            raise ValueError("shared_down dimensions must be positive")
+        if not all(
+            (
+                sm <= stm,
+                snb >= 2,
+                stm % (16 * m_warp) == 0,
+                stn % (16 * n_warp) == 0,
+                stn % 32 == 0,
+                sn % stn == 0,
+                stk % 128 == 0,
+                sk % 32 == 0,
+                (sk + stk - 1) // stk >= snb - 1,
+            )
+        ):
+            raise ValueError("Invalid shared_down shape or pipeline configuration")
+        from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
+
+        shared_task, shared_block, shared_name, shared_layout = build_gemm_a8w8_task(
+            tile_m=stm,
+            tile_n=stn,
+            tile_k=stk,
+            m_warp=m_warp,
+            n_warp=n_warp,
+            out_is_f16=0,
+            num_buffers=snb,
+            cluster_m=1,
+            cluster_n=1,
+            is_mxscale=True,
+            block_size=32,
+            b_scale_32x32=True,
+            k_tail=bool(sk % stk),
+            inline_task=True,
+            lds_base=shared_lds,
+        )
+
     gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
         K=K,
         tile_m=tile_m,
@@ -3056,7 +3131,13 @@ def launch_gemm_a8w4_tdm(
         a_preshuffled=a_preshuffled,
         m_align=m_align,
         k_waves=k_waves,
+        lds_base=shared_lds,
+        inline_task=bool(shared_down),
     )
+
+    if const_expr(bool(shared_down)):
+        assert block == shared_block
+        _kname += f"_shared_e{shared_experts}_m{sm}_{shared_name}"
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
@@ -3074,7 +3155,20 @@ def launch_gemm_a8w4_tdm(
         f32_swiglu_limit: fx.Float32,
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
+        shared_c: fx.Pointer,
+        shared_a: fx.Pointer,
+        shared_b: fx.Pointer,
+        shared_scale_a: fx.Pointer,
+        shared_scale_b: fx.Pointer,
+        # Keep the dense task's runtime dimension ABI, including singleton M.
+        shared_m: fx.Int32,
+        shared_n: fx.Int32,
+        shared_k: fx.Int32,
     ):
+        if const_expr(shared_down):
+            arena = fx.SharedAllocator(static=False)
+            arena.allocate(max(layout["arena"], shared_layout["arena"]))
+            shared_lds[0] = arena.base_ptr
         if const_expr(INST_PREFETCH):
             prefetch_kernel_code(block // 32)
 
@@ -3116,6 +3210,49 @@ def launch_gemm_a8w4_tdm(
                 run_task(task_id, rows)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
+        elif const_expr(shared_down):
+            routed_x = ceildiv(ceildiv(i32_m, tile_m), cluster_m) * ceildiv(
+                i32_n, tile_n
+            )
+            if fx.block_idx.x < routed_x:
+                run_task(fx.block_idx.x, i32_m)
+                if const_expr(layout["defer_c_wait"]):
+                    tdm_ops.tensor_wait(0)
+            else:
+                # The appended range starts on a full physical cluster.
+                # Shared tasks use no multicast or cluster barrier, and each
+                # CTA owns one independent N slab in local token order.
+                slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
+                if slab < shared_experts * (sn // stn):
+                    expert = slab // (sn // stn)
+                    # Offset bytes explicitly: callers' pointer element types
+                    # differ between the payloads, scales and BF16 output.
+                    out = fx.recast_iter(fx.Int8, shared_c) + expert * (sm * sn * 2)
+                    a = fx.recast_iter(fx.Int8, shared_a) + expert * (sm * sk)
+                    b = fx.recast_iter(fx.Int8, shared_b) + expert * (sn * sk)
+                    sa = fx.recast_iter(fx.Int8, shared_scale_a) + expert * (
+                        sm * sk // 32
+                    )
+                    sb = fx.recast_iter(fx.Int8, shared_scale_b) + expert * (
+                        sn * sk // 1024
+                    )
+                    shared_task(
+                        out,
+                        a,
+                        b,
+                        sa,
+                        sb,
+                        shared_m,
+                        shared_n,
+                        shared_k,
+                        shared_k // 32,
+                        shared_k,
+                        shared_n,
+                        out,
+                        fx.Int32(0),
+                        fx.Int32(slab % (sn // stn)),
+                        fx.Int32(0),
+                    )
         else:
             run_task(fx.block_idx.x, i32_m)
 
@@ -3150,8 +3287,25 @@ def launch_gemm_a8w4_tdm(
         cluster_m,
         1,
     )
-    launch_kernel = kernel if persistent_workers else gemm_task
-    launch_args = kargs if persistent_workers else kargs + (0, 0)
+    if const_expr(bool(shared_down)):
+        shared_clusters = ceildiv(shared_experts * (sn // stn), cluster_m * cluster_n)
+        grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
+    launch_kernel = kernel if persistent_workers or shared_down else gemm_task
+    launch_args = (
+        kargs
+        + (
+            arg_shared_c if shared_down else arg_c,
+            arg_shared_a if shared_down else arg_c,
+            arg_shared_b if shared_down else arg_c,
+            arg_shared_scale_a if shared_down else arg_c,
+            arg_shared_scale_b if shared_down else arg_c,
+            fx.Int32(sm if shared_down else 0),
+            fx.Int32(sn if shared_down else 0),
+            fx.Int32(sk if shared_down else 0),
+        )
+        if persistent_workers or shared_down
+        else kargs + (0, 0)
+    )
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the
         # cluster never forms and the TDM loads silently fall back to per-load.
