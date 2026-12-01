@@ -67,9 +67,9 @@ SWITCH_RATIO_MAX = 1.15
 BATCH_INVARIANT_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
 BATCH_INVARIANT_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
 SCALE_SPREAD = 15
-# N % 256 != 0. On 256 CUs the heuristic picked full_tile_N kernels in this M sweep
-# before it skipped them: at N=2176, 192x256 from M=4128, and without the persistent
-# kernel 224x256 from 5472 and 256x256 from 6304.
+# N % 256 != 0. On 256 CUs, without the persistent kernel, the heuristic would pick
+# full_tile_N kernels in this M sweep if it didn't skip them: 192x256 from M=4512,
+# 224x256 from 5408 and 256x256 from 6304.
 N_TAIL_NK = ((2112, 1024), (2176, 1024), (2240, 1024))
 N_TAIL_M = tuple(range(32, 16385, 32))
 pd.set_option("display.max_columns", 30)
