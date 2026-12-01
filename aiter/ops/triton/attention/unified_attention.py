@@ -132,7 +132,7 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
-WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
+WARP_SIZE = 32 if (IS_DEVICE_ARCH_GFX12 or DEVICE_ARCH.startswith(('gfx11', 'gfx12'))) else 64
 
 _GLUON_SUPPORTED_ARCHS = ("gfx1250", "gfx1250-strict", "gfx950")
 
@@ -463,6 +463,11 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         # measured crossover is cu_count / 4, and target_num_prgms is
         # cu_count * 4, hence the // 16.
         gate = params.target_num_prgms // 16
+    elif DEVICE_ARCH == "gfx1201":
+        # On gfx1201 (64 CU wave32), 2D attention avoids 3D FP32 segm_output +
+        # reduce_segments overhead for short/mid contexts (<=2048) even at low
+        # batch sizes (B=1..4); 3D split-KV only pays off at long contexts.
+        gate = 0 if params.max_seqlen_k <= 2048 else (params.target_num_prgms // 16)
 
     return (
         (params.sliding_window > 0)
