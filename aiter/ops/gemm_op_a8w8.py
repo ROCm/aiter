@@ -33,6 +33,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .gemm_exact_config import get_kimik3_fp8_exact_config
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -1076,13 +1077,19 @@ def _gemm_a8w8_bpreshuffle_into(
     # weights must resolve against the effective launch K. Preserve the
     # historical logical-first lookup for FP8.
     lookup_k = w_k if is_int8 else k
-    config = get_GEMM_config_with_quant_type(
-        m,
-        n,
-        lookup_k,
-        q_dtype,
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
-    )
+    config = None
+    if not is_int8:
+        config = get_kimik3_fp8_exact_config(
+            "ptpc", XQ, WQ, x_scale, w_scale, Y, gfx=get_gfx(), cu_num=get_cu_num()
+        )
+    if config is None:
+        config = get_GEMM_config_with_quant_type(
+            m,
+            n,
+            lookup_k,
+            q_dtype,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
+        )
     if not is_int8 and config is None and w_k > k:
         config = get_GEMM_config_with_quant_type(
             m,
@@ -1853,9 +1860,13 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         and w_scale.dtype == dtypes.fp8_e8m0
     )
     if use_gfx1250_flydsl_or_triton_mxfp8_128:
-        config = get_mxscale_bpreshuffle_config(
-            m, n, k, mxscale_w_scale_block(tuple(w_scale.shape), n, k)
+        config = get_kimik3_fp8_exact_config(
+            "e8m0", XQ, WQ, x_scale, w_scale, Y, gfx=get_gfx(), cu_num=get_cu_num()
         )
+        if config is None:
+            config = get_mxscale_bpreshuffle_config(
+                m, n, k, mxscale_w_scale_block(tuple(w_scale.shape), n, k)
+            )
         # A tuned triton/gluon row wins over flydsl on the SAME mxfp8_128
         # operands: gemm_afp8wfp8_preshuffle consumes the e8m0 scales natively
         # (wmma_scaled on gluon / dot_scaled on triton), so unlike the fp32

@@ -17,14 +17,19 @@ The first two and the routing contract run on CPU; the numerical checks run
 on any GPU whose arch has the kernel and skip elsewhere.
 """
 
+import csv
 import itertools
+import json
 import logging
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from aiter import dtypes
-from aiter.ops import gemm_op_a8w8
+from aiter.ops import gemm_exact_config, gemm_op_a8w8
 from aiter.ops.flydsl import batched_gemm_a8w8_gfx1250 as bmm
 from aiter.ops.gemm_op_common import find_padded_m_row
 
@@ -252,6 +257,369 @@ def test_blockscale_bpreshuffle_nested_matches_op(m, n, k, w_rows):
         x, w_shuf, xs, ws, dtypes.bf16
     )
     assert torch.equal(nested, via_op)
+
+
+class _ExactTensorMeta:
+    def __init__(self, shape, dtype, *, contiguous=True):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self._contiguous = contiguous
+        self.device = "cpu"
+
+    def is_contiguous(self):
+        return self._contiguous
+
+    def contiguous(self):
+        return self
+
+
+def _exact_fp8_cases():
+    path = Path(__file__).parent / "fixtures/kimik3_fp8_exact_dispatch.json"
+    with path.open(encoding="utf-8") as stream:
+        fixture = json.load(stream)
+    assert fixture["source_commit"] == "c99781c9c1314b3363ee39e5f253a084728b486d"
+    return fixture["cases"]
+
+
+def _exact_fp8_operands(case, m=None):
+    m = case["M"] if m is None else m
+    n, k = case["N"], case["K"]
+    x = _ExactTensorMeta((m, k), "torch.float8_e4m3fn")
+    w = _ExactTensorMeta((n, k), "torch.float8_e4m3fn")
+    out = _ExactTensorMeta((m, n), "torch.bfloat16")
+    if case["scheme"] == "e8m0":
+        xs = _ExactTensorMeta((m, k // 128), "torch.float8_e8m0fnu")
+        ws = _ExactTensorMeta((n // 128, k // 128), "torch.float8_e8m0fnu")
+    else:
+        xs = _ExactTensorMeta((m, 1), "torch.float32")
+        ws = _ExactTensorMeta((n, 1), "torch.float32")
+    return [x, w, xs, ws, out]
+
+
+def _exact_fp8_lookup(case, operands=None, *, m=None, gfx="gfx1250", cu_num=256):
+    if operands is None:
+        operands = _exact_fp8_operands(case, m)
+    return gemm_exact_config.get_kimik3_fp8_exact_config(
+        case["scheme"], *operands, gfx=gfx, cu_num=cu_num
+    )
+
+
+@pytest.fixture
+def exact_fp8_cases(monkeypatch):
+    for name in (
+        "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE",
+        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
+        "AITER_SELECT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    gemm_exact_config._load_exact_configs.cache_clear()
+    yield _exact_fp8_cases()
+    gemm_exact_config._load_exact_configs.cache_clear()
+
+
+def test_kimik3_exact_fp8_accepted_recommendations(exact_fp8_cases):
+    assert len(exact_fp8_cases) == 675
+    counts = {"retuned": 0, "c997_default": 0, None: 0}
+    compatibility = set()
+    recommended = {"exact": 0, "default": 0}
+    for case in exact_fp8_cases:
+        selected = _exact_fp8_lookup(case)
+        got = None if selected is None else selected["kernelName"]
+        assert got == case["expected_exact_kernel"], (case["shape"], case["M"])
+        provenance = case["expected_override_provenance"]
+        counts[provenance] += 1
+        recommended[case["selection"]] += 1
+        if provenance == "c997_default":
+            assert case["selection"] == "default"
+            assert got == case["expected_default_requested_kernel"]
+            assert case["expected_effective_kernel"] == case["expected_default_kernel"]
+            compatibility.add((case["shape"], case["M"]))
+        if selected is not None:
+            assert selected["libtype"] == "flydsl"
+            # A caller cannot corrupt the cached row through its private copy.
+            selected["kernelName"] = "corrupted"
+            assert _exact_fp8_lookup(case)["kernelName"] == got
+    assert counts == {"retuned": 162, "c997_default": 3, None: 510}
+    assert recommended == {"exact": 162, "default": 513}
+    assert compatibility == {("mla_q_b", 256), ("ffn_down", 120), ("ffn_down", 128)}
+    m48 = next(c for c in exact_fp8_cases if c["shape"] == "mla_qkv_a" and c["M"] == 48)
+    assert m48["selection"] == "default" and _exact_fp8_lookup(m48) is None
+
+
+def test_kimik3_exact_fp8_unmeasured_neighbors_miss(exact_fp8_cases):
+    measured = {(c["scheme"], c["M"], c["N"], c["K"]) for c in exact_fp8_cases}
+    for case in exact_fp8_cases:
+        if case["expected_exact_kernel"] is None:
+            continue
+        for m in (case["M"] - 1, case["M"] + 1):
+            if (case["scheme"], m, case["N"], case["K"]) not in measured:
+                assert _exact_fp8_lookup(case, m=m) is None, (case["shape"], m)
+
+
+@pytest.mark.parametrize("scheme", ["e8m0", "ptpc"])
+def test_kimik3_exact_fp8_contract_guards(exact_fp8_cases, scheme):
+    case = next(
+        c
+        for c in exact_fp8_cases
+        if c["scheme"] == scheme and c["selection"] == "exact"
+    )
+    assert _exact_fp8_lookup(case) is not None
+    for gfx, cu in (
+        ("gfx950", 256),
+        ("gfx1250a0", 256),
+        ("gfx1250", 255),
+        ("gfx942", 304),
+    ):
+        assert _exact_fp8_lookup(case, gfx=gfx, cu_num=cu) is None
+    for index, dtype in (
+        (0, "torch.int8"),
+        (1, "torch.float8_e4m3fnuz"),
+        (4, "torch.float16"),
+        (2, "torch.float16"),
+        (3, "torch.float16"),
+    ):
+        args = _exact_fp8_operands(case)
+        args[index].dtype = dtype
+        assert _exact_fp8_lookup(case, args) is None
+    for index in range(5):
+        args = _exact_fp8_operands(case)
+        args[index]._contiguous = False
+        assert _exact_fp8_lookup(case, args) is None
+    for index, shape in (
+        (0, (1, case["M"], case["K"])),
+        (1, (case["N"], case["K"] + 128)),
+        (2, (1, case["M"])),
+        (3, (1, case["N"])),
+        (4, (case["M"], case["N"] + 1)),
+    ):
+        args = _exact_fp8_operands(case)
+        args[index].shape = shape
+        assert _exact_fp8_lookup(case, args) is None
+    # Shape-identical metadata in the other quantization mode must miss.
+    other = dict(case, scheme="ptpc" if scheme == "e8m0" else "e8m0")
+    assert _exact_fp8_lookup(other, _exact_fp8_operands(case)) is None
+
+
+@pytest.mark.parametrize("scheme", ["e8m0", "ptpc"])
+def test_kimik3_exact_fp8_explicit_selection_wins(exact_fp8_cases, monkeypatch, scheme):
+    case = next(
+        c
+        for c in exact_fp8_cases
+        if c["scheme"] == scheme and c["selection"] == "exact"
+    )
+    env_name = (
+        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE"
+        if scheme == "e8m0"
+        else "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE"
+    )
+    monkeypatch.setenv(env_name, "caller_selected.csv")
+    assert _exact_fp8_lookup(case) is None
+    monkeypatch.delenv(env_name)
+    assert _exact_fp8_lookup(case) is not None
+    monkeypatch.setenv("AITER_SELECT", " POWER ")
+    assert _exact_fp8_lookup(case) is None
+    monkeypatch.setenv("AITER_SELECT", "latency")
+    assert _exact_fp8_lookup(case) is not None
+
+
+def test_kimik3_exact_fp8_csv_injection_and_duplicate(
+    exact_fp8_cases, monkeypatch, tmp_path
+):
+    path = tmp_path / "injected.csv"
+    row = {
+        "scheme": "ptpc",
+        "gfx": "gfx1250",
+        "cu_num": 256,
+        "M": 7,
+        "N": 24576,
+        "K": 512,
+        "libtype": "flydsl",
+        "splitK": 1,
+        "kernelName": "injected_kernel",
+        "provenance": "retuned",
+    }
+
+    def write_rows(rows):
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerows(rows)
+        gemm_exact_config._load_exact_configs.cache_clear()
+
+    monkeypatch.setattr(gemm_exact_config, "_TABLE", path)
+    case = dict(scheme="ptpc", M=7, N=24576, K=512)
+    write_rows([row])
+    assert _exact_fp8_lookup(case)["kernelName"] == "injected_kernel"
+    assert _exact_fp8_lookup(case, m=6) is None
+    write_rows([])
+    assert _exact_fp8_lookup(case) is None
+    write_rows([row, row])
+    with pytest.raises(ValueError, match="Duplicate exact FP8 configuration"):
+        _exact_fp8_lookup(case)
+
+
+@pytest.fixture
+def exact_native_dispatch(monkeypatch):
+    # Model the GPU operand metadata on CPU; no backend is compiled or launched.
+    kinds = SimpleNamespace(
+        bf16="torch.bfloat16",
+        fp16="torch.float16",
+        fp8="torch.float8_e4m3fn",
+        fp8_e8m0="torch.float8_e8m0fnu",
+        fp32="torch.float32",
+        i8="torch.int8",
+    )
+    monkeypatch.setattr(gemm_op_a8w8, "dtypes", kinds)
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(gemm_op_a8w8, "get_cu_num", lambda: 256)
+    calls = {"lookup": [], "launch": []}
+    default = {"libtype": "flydsl", "splitK": 1, "kernelName": "existing_default"}
+
+    def lookup(*args):
+        calls["lookup"].append(args)
+        return default
+
+    def launch(x, w, xs, ws, y, config):
+        calls["launch"].append((x, w, xs, ws, y, config))
+        return y
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_GEMM_config_with_quant_type", lookup)
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lookup)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_bpreshuffle_flydsl", launch)
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_mxfp8_128_bpreshuffle_flydsl", launch)
+
+    def run(case, operands=None):
+        args = _exact_fp8_operands(case) if operands is None else operands
+        calls["lookup"].clear()
+        calls["launch"].clear()
+        if case["scheme"] == "ptpc":
+            result = gemm_op_a8w8._gemm_a8w8_bpreshuffle_into(*args)
+        else:
+            result = gemm_op_a8w8._gemm_a8w8_blockscale_bpreshuffle_native(
+                *args[:4], dtype=args[4].dtype, out=args[4]
+            )
+        assert result is args[4]
+        return calls
+
+    return run
+
+
+def test_kimik3_exact_fp8_native_entry_selection(
+    exact_fp8_cases, exact_native_dispatch
+):
+    for case in exact_fp8_cases:
+        calls = exact_native_dispatch(case)
+        assert len(calls["launch"]) == 1
+        config = calls["launch"][0][-1]
+        if case["expected_exact_kernel"] is None:
+            assert len(calls["lookup"]) == 1
+            assert config["kernelName"] == "existing_default"
+        else:
+            assert calls["lookup"] == []
+            assert config["kernelName"] == case["expected_exact_kernel"]
+
+
+@pytest.mark.parametrize("scheme", ["e8m0", "ptpc"])
+def test_kimik3_exact_fp8_native_precedence(
+    exact_fp8_cases, exact_native_dispatch, monkeypatch, scheme
+):
+    case = next(
+        c
+        for c in exact_fp8_cases
+        if c["scheme"] == scheme and c["selection"] == "exact"
+    )
+    env = gemm_exact_config._CONFIG_ENV[scheme]
+    for name, value in ((env, "custom.csv"), ("AITER_SELECT", "power")):
+        monkeypatch.setenv(name, value)
+        calls = exact_native_dispatch(case)
+        assert len(calls["lookup"]) == 1
+        assert calls["launch"][0][-1]["kernelName"] == "existing_default"
+        monkeypatch.delenv(name)
+    # A neighboring unmeasured M must still enter the original selector.
+    neighbor = dict(case, M=case["M"] + 1)
+    assert _exact_fp8_lookup(neighbor) is None
+    calls = exact_native_dispatch(neighbor)
+    assert len(calls["lookup"]) == 1
+    assert calls["launch"][0][-1]["kernelName"] == "existing_default"
+
+
+def test_kimik3_exact_fp8_ptpc_padding_and_int8_preserved(
+    exact_fp8_cases, exact_native_dispatch, monkeypatch
+):
+    case = next(
+        c
+        for c in exact_fp8_cases
+        if c["scheme"] == "ptpc" and c["selection"] == "exact"
+    )
+    args = _exact_fp8_operands(case)
+    padded_k = case["K"] + 128
+    args[1].shape = (case["N"], padded_k)
+    lookups = []
+
+    def lookup(m, n, k, *rest):
+        lookups.append(k)
+        if k == padded_k:
+            return {"libtype": "flydsl", "splitK": 1, "kernelName": "padded_default"}
+        return None
+
+    padding = []
+
+    def pad(x, extent, value):
+        padding.append((extent, value))
+        return _ExactTensorMeta((case["M"], padded_k), x.dtype)
+
+    monkeypatch.setattr(gemm_op_a8w8, "get_GEMM_config_with_quant_type", lookup)
+    monkeypatch.setattr(gemm_op_a8w8.F, "pad", pad)
+    calls = exact_native_dispatch(case, args)
+    assert lookups == [case["K"], padded_k]
+    assert padding == [((0, 128), 0)]
+    assert calls["launch"][0][0].shape == (case["M"], padded_k)
+    assert calls["launch"][0][-1]["kernelName"] == "padded_default"
+
+    # INT8 must not ask the FP8 helper and must look up physical K directly.
+    lookups.clear()
+    args[0].dtype = args[1].dtype = "torch.int8"
+    monkeypatch.setattr(gemm_op_a8w8, "_int8_row_runs_on_flydsl", lambda *a: True)
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "get_kimik3_fp8_exact_config",
+        lambda *a, **kw: pytest.fail("INT8 entered the FP8 exact lookup"),
+    )
+    exact_native_dispatch(case, args)
+    assert lookups == [padded_k]
+
+
+def test_kimik3_exact_fp8_group32_preserved(
+    exact_fp8_cases, exact_native_dispatch, monkeypatch
+):
+    case = next(
+        c
+        for c in exact_fp8_cases
+        if c["scheme"] == "e8m0" and c["selection"] == "exact"
+    )
+    args = _exact_fp8_operands(case)
+    args[2].shape = (case["M"], case["K"] // 32)
+    args[3].shape = (case["N"] // 32, case["K"] // 32)
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.flydsl.batched_gemm_a8w8",
+        SimpleNamespace(bmm_a8w8_mxfp8_supported=lambda block: True),
+    )
+    seen = []
+
+    def group32(*operands):
+        seen.append(operands)
+        return operands[-1]
+
+    monkeypatch.setattr(gemm_op_a8w8, "_gemm_mxscale_bpreshuffle", group32)
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "get_kimik3_fp8_exact_config",
+        lambda *a, **kw: pytest.fail("group32 entered the 1x128 exact lookup"),
+    )
+    calls = exact_native_dispatch(case, args)
+    assert seen == [tuple(args)]
+    assert calls == {"lookup": [], "launch": []}
 
 
 if __name__ == "__main__":
