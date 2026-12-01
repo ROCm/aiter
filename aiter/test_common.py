@@ -70,7 +70,17 @@ def perftest(
                 # Before free memory is read, so the copies leave room for it.
                 llc_flush_buffer(gpu_id)
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
-                if 2 * _device_tensor_bytes(args, kwargs, gpu_id) <= free_memory:
+                passed = _device_tensor_bytes(args, kwargs, gpu_id) + 1
+                # The flush colds the first pass; a ring that reads 2 x LLC keeps later
+                # passes cold. A sparse call reads less than it is passed (a MoE reads
+                # only its routed experts), so the ring is sized by what one call reads.
+                read = passed
+                if working_set_bytes is not None:
+                    read = max(1, min(int(working_set_bytes), passed))
+                wanted = min(math.ceil(2 * llc_bytes(gpu_id) / read), num_iters)
+                # A one-slot ring never reads the snapshot, so it must not take memory
+                # from the profiling call.
+                if wanted > 1 and 2 * passed <= free_memory:
                     pristine = copy.deepcopy((args, kwargs))
                 iter_used_memory, inputSize, _, _ = device_memory_profiling(
                     func, *args, **kwargs
@@ -79,16 +89,10 @@ def perftest(
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
                     free_memory += _device_tensor_bytes(*pristine, gpu_id)
-                # The flush colds the first pass; a ring that reads 2 x LLC keeps later
-                # passes cold. A sparse call reads less than it is passed (a MoE reads
-                # only its routed experts), so the ring is sized by what one call reads.
-                read = inputSize
-                if working_set_bytes is not None:
-                    read = max(1, min(int(working_set_bytes), inputSize))
                 copies_fit = (
                     (free_memory - iter_used_memory + inputSize) * 0.9 / inputSize
                 )
-                num = math.ceil(max(min(2 * llc_bytes(gpu_id) / read, copies_fit), 0))
+                num = math.ceil(max(min(wanted, copies_fit), 0))
             num = min(num, num_iters)
 
             rotate_args = input_copies(args, kwargs, num, pristine, num_iters)

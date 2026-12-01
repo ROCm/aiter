@@ -276,6 +276,26 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                     perftest(num_iters=40, working_set_bytes=working_set)(func)(x, out)
                 self.assertEqual(len(set(trace[-40:])), copies)
 
+    def test_one_slot_ring_takes_no_snapshot(self):
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+        deepcopy = test_common.copy.deepcopy
+
+        # 128 KiB passed: a 1 KiB LLC wants one slot and copies nothing; a 256 KiB
+        # LLC wants four, the caller's set plus the snapshot and two copies of it.
+        for llc, deepcopies in ((1 << 10, 0), (256 << 10, 3)):
+            with self.subTest(llc=llc):
+                with (
+                    patch.object(test_common, "flush_llc"),
+                    patch.object(test_common, "llc_bytes", return_value=llc),
+                    patch.object(
+                        test_common.copy, "deepcopy", side_effect=deepcopy
+                    ) as spy,
+                ):
+                    perftest(num_iters=40)(lambda x, out: out.copy_(x))(x, out)
+                top_level = [c for c in spy.call_args_list if len(c.args) == 1]
+                self.assertEqual(len(top_level), deepcopies)
+
     def test_flush_buffer_is_twice_the_llc_and_kept(self):
         device = torch.cuda.current_device()
         buf = measure.llc_flush_buffer(device)
@@ -383,7 +403,12 @@ class TestMoeWorkingSet(unittest.TestCase):
         from pathlib import Path
 
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+        # The tuner sets the process-wide default device to CUDA on import.
+        self.default_device = torch.get_default_device()
+        try:
+            from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+        finally:
+            torch.set_default_device(self.default_device)
 
         self.tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
         self.info = lambda token: (
@@ -416,6 +441,9 @@ class TestMoeWorkingSet(unittest.TestCase):
             kwargs["working_set_bytes"],
             self.tuner.working_set_bytes(self.info(1), "stage1"),
         )
+
+    def test_import_keeps_the_default_device(self):
+        self.assertEqual(torch.get_default_device(), self.default_device)
 
 
 if __name__ == "__main__":
