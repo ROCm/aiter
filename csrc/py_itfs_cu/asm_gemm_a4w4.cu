@@ -100,10 +100,8 @@ static int k_slices(int K, int split)
     return (K + k_per_tg - 1) / k_per_tg;
 }
 
-// full_tile_N=1 kernels store all tile_N columns of the last N tile; past row N of B they read 0,
-// so those columns hold 0. When N % tile_N != 0 a plain store of them overwrites the start of the
-// next output row, racing with the tile that owns it. With K slices > 1 the output is zeroed and
-// accumulated into, so they only add 0.
+// full_tile_N kernels store the whole last N tile; at N % tile_N != 0 the extra (zero) columns
+// overwrite the next row unless split K accumulates them into a zeroed output.
 static bool full_tile_N_ok(const f4gemmConfig& cfg, int64_t N, int slices)
 {
     return !cfg.full_tile_N || N % cfg.tile_N == 0 || slices > 1;
@@ -137,6 +135,9 @@ std::tuple<std::string, int> get_heuristic_kernel(int M,
                                                   bool ps_ok,
                                                   CFG* cfgs)
 {
+    // A split with one K slice is no split, so the non-split kernels may take it
+    if(log2_k_split > 0 && k_slices(K, 1 << log2_k_split) == 1)
+        log2_k_split = 0;
     hipDevice_t dev;
     hipDeviceProp_t dev_prop;
     HIP_CALL(hipGetDevice(&dev));
