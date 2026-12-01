@@ -157,12 +157,16 @@ def _s1f_warps(tile_m: int) -> tuple:
 #: Per-XCC GEMM1 queues (``make_s1f_stage1(xcc_queues=1)``) up to this tile_m;
 #: 0 keeps them off. They cut the XCCs reading each decode m-tile's A, yet the
 #: stage-1 kernel ran 5-9 us slower with them at tile_m 32-96 (EP4, DSV4.1
-#: Flash and DeepSeek-R1).
+#: Flash and DeepSeek-R1) on unplaced weights.
 _S1F_XCC_QUEUE_MAX_TILE_M = 0
 #: Placed W1: per-IOD-domain GEMM1 queues from this tile_m on. At tile_m 32
 #: they ran the stage-1 kernel ~7% slower than the global order on unplaced
 #: weights, so smaller tiles keep the global order.
 _S1F_LOC_QUEUE_MIN_TILE_M = 128
+#: Placed W1 below _S1F_LOC_QUEUE_MIN_TILE_M without the fixed-stride walk
+#: (``_s1f_loc_static``) takes the per-XCC queues, kept domain-aware: DSV4.1
+#: Flash EP4 stage 1 at tpr 192 (tile_m 32) 83.4 vs 90.3 us and tpr 384
+#: (tile_m 64) 90.1 vs 95.0 against the global order.
 
 
 def _s1f_mode(name: str) -> str:
@@ -172,11 +176,14 @@ def _s1f_mode(name: str) -> str:
     return mode
 
 
-def _s1f_xcc_queues(tile_m: int) -> int:
+def _s1f_xcc_queues(tile_m: int, iod_loc: int = 0) -> int:
     """``AITER_MEGA_S1F_XCC_QUEUE``: auto (default), 0 or 1."""
     mode = _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE")
     if mode == "auto":
-        return int(int(tile_m) <= _S1F_XCC_QUEUE_MAX_TILE_M)
+        t = int(tile_m)
+        if iod_loc and t < _S1F_LOC_QUEUE_MIN_TILE_M:
+            return 1
+        return int(t <= _S1F_XCC_QUEUE_MAX_TILE_M)
     return int(mode)
 
 
@@ -595,6 +602,8 @@ class _Stage1Fusion:
         producers, block_runs = self._variant(tokens)
         xcc_queues = _s1f_xcc_queues(tile_m)
         loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if iod_loc else 0
+        if iod_loc and not loc_static:
+            xcc_queues = _s1f_xcc_queues(tile_m, iod_loc)
         loc_queues = (
             int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if iod_loc else 0
         )
