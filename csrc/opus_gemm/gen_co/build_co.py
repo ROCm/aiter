@@ -1122,6 +1122,8 @@ def main():
     p.add_argument("--keep-temps", action="store_true")
     args = p.parse_args()
 
+    if args.family in GROUPED_FAMILIES and args.arch != "gfx950":
+        p.error(f"--family {args.family} needs --arch gfx950")
     args.offload_arch = args.offload_arch or args.arch
     if args.offload_arch != args.arch and (args.arch, args.offload_arch) != (
         "gfx1250",

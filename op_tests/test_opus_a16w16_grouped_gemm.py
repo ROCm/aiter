@@ -810,6 +810,52 @@ def test_repeat(kind, G, N, K, dist, mean, seg_len, launches):
     }
 
 
+def test_m_grouped_layout_check():
+    """The M-grouped layout check: every group one run of rows starting at a multiple of 128."""
+    N, K = 256, 192
+    align = get_mk_alignment_for_contiguous_layout()
+
+    def call(layout, G):
+        layout = torch.tensor(layout, dtype=dtypes.i32)
+        a = torch.randn(len(layout), K, dtype=dtypes.bf16)
+        b = torch.randn(G, N, K, dtype=dtypes.bf16)
+        d = torch.full((len(layout), N), float("nan"), dtype=dtypes.bf16)
+        m_grouped_bf16_gemm_nt_contiguous(a, b, d, layout, check_layout=True)
+        return a, b, d, layout
+
+    pad = [-1] * (align - 100)
+    # accepted: padded groups, in any order, an empty group, ids >= G read as padding
+    for layout, G in (
+        ([0] * 100 + pad + [1] * align, 2),
+        ([2] * 100 + pad + [0] * 100 + pad, 3),
+        ([0] * 100 + [7] * (align - 100), 1),
+    ):
+        a, b, d, layout = call(layout, G)
+        for g in range(G):
+            rows = layout == g
+            if rows.any():
+                ref = run_torch(a[rows], b[g], "nt")
+                err = checkAllclose(
+                    ref, d[rows].float(), rtol=1e-2, atol=1e-2, msg=f"group {g} "
+                )
+                assert err == 0, f"m_grouped layout: group {g}: {err:.2%} outside"
+    # rejected: packed groups, a group in two runs, interleaved rows
+    for layout, G in (
+        ([0] * 100 + [1] * 100 + [-1] * (2 * align - 200), 2),
+        ([0] * 50 + pad + [0] * 50 + [1] * align, 2),
+        ([0, 1] * align, 2),
+    ):
+        try:
+            call(layout, G)
+        except ValueError as e:
+            assert "multiple of 128" in str(e), e
+        else:
+            raise AssertionError(
+                "an M-grouped layout breaking the contract was accepted"
+            )
+    aiter.logger.info("m_grouped layout check: passed")
+
+
 def test_k_grouped_layout_check():
     """The K-grouped layout check: groups start at multiples of 128 rows, the last one unpadded."""
     N, K = 128, 192
@@ -1086,6 +1132,7 @@ def main():
                 ],
             ),
         )
+        test_m_grouped_layout_check()
         test_k_grouped_layout_check()
         test_k_grouped_bad_layout()
         test_launcher_checks()

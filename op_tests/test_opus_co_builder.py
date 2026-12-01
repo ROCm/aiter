@@ -58,6 +58,16 @@ class NamedRegisterEvidenceTests(unittest.TestCase):
             source.index("#define __gfx1250__ 1"), source.index('#include "gfx1250/')
         )
 
+    def test_grouped_family_needs_gfx950(self):
+        argv = ["build_co.py", "--arch", "gfx1250", "--family", "a16w16_grouped"]
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch("sys.stderr"),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            builder.main()
+        self.assertEqual(raised.exception.code, 2)
+
     def test_parallel_build_order_takes_rejected_records(self):
         # a rejected gfx950 pin variant has no symbol (build_one_gfx950)
         built = [

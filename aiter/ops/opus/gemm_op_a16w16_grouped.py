@@ -103,6 +103,34 @@ def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
         op(*args)
 
 
+def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
+    """Reject an M-grouped contiguous layout whose groups are not each one run of rows starting at
+    a multiple of _GROUP_ALIGN: the kernel takes a group's rows from its first row on and sizes its
+    grid for aligned groups, so such a layout leaves rows of d wrong or unwritten. Reads
+    grouped_layout on the host."""
+    if grouped_layout.dim() != 1 or grouped_layout.is_floating_point():
+        return  # the launcher rejects it
+    layout = grouped_layout.to("cpu", torch.int64)
+    rows = torch.arange(layout.numel(), device="cpu")
+    # the kernel reads anything else as padding
+    valid = (layout >= 0) & (layout < groups)
+    layout, rows = layout[valid], rows[valid]
+    sizes = torch.bincount(layout, minlength=groups)
+    first = layout.new_full((groups,), grouped_layout.numel())
+    first = first.scatter_reduce(0, layout, rows, "amin")
+    last = layout.new_full((groups,), -1).scatter_reduce(0, layout, rows, "amax")
+    bad = (
+        (sizes > 0) & ((last - first + 1 != sizes) | (first % _GROUP_ALIGN != 0))
+    ).nonzero()
+    if bad.numel():
+        g = int(bad[0])
+        raise ValueError(
+            f"m_grouped grouped_layout: group {g} ({int(sizes[g])} rows, rows {int(first[g])} to "
+            f"{int(last[g])}) must be one run of rows starting at a multiple of {_GROUP_ALIGN} "
+            f"(pad every group to {_GROUP_ALIGN} rows with -1)"
+        )
+
+
 def _launch(a, b, d, group, kid, masked):
     # contiguous: the plan kernel's rows / first row per group (int32 [2 G])
     workspace = torch.empty(
@@ -119,8 +147,14 @@ def m_grouped_bf16_gemm_nt_contiguous(
     d: torch.Tensor,
     grouped_layout: torch.Tensor,
     kid: int | None = None,
+    check_layout: bool = False,
 ) -> None:
-    """d[rows of group g] = a[rows of group g] @ b[g].T; b [G, N, K]."""
+    """d[rows of group g] = a[rows of group g] @ b[g].T; b [G, N, K].
+    check_layout: True raises ValueError for a layout that breaks the contract (packed or
+    interleaved groups). It reads grouped_layout on the host, which waits for the device, so it is
+    off by default; an unchecked bad layout leaves rows of d wrong or unwritten."""
+    if check_layout:
+        _check_m_grouped_layout(grouped_layout, b.shape[0])
     if kid is None:
         kid = _kid_for(b.shape[1])
     _launch(a, b, d, grouped_layout, kid, False)
@@ -132,8 +166,14 @@ def m_grouped_bf16_gemm_nn_contiguous(
     d: torch.Tensor,
     grouped_layout: torch.Tensor,
     kid: int | None = None,
+    check_layout: bool = False,
 ) -> None:
-    """d[rows of group g] = a[rows of group g] @ b[g]; b [G, K, N]."""
+    """d[rows of group g] = a[rows of group g] @ b[g]; b [G, K, N].
+    check_layout: True raises ValueError for a layout that breaks the contract (packed or
+    interleaved groups). It reads grouped_layout on the host, which waits for the device, so it is
+    off by default; an unchecked bad layout leaves rows of d wrong or unwritten."""
+    if check_layout:
+        _check_m_grouped_layout(grouped_layout, b.shape[0])
     if kid is None:
         kid = _kid_for(b.shape[2])
     _launch(a, b.transpose(1, 2), d, grouped_layout, kid, False)
