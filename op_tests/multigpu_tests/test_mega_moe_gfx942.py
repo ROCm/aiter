@@ -18,6 +18,9 @@ DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6, silu with swiglu_limit 
 MiMo-V2.6-Flash (H 4096, I 2048, 256 experts, top-8, silu) or Kimi-K3 (routed experts
 in its 3584-wide latent space: H 3584, I 3072, 896 experts, top-16, SiTUv2 with beta 4
 and linear_beta 25). A layer that ``eligible()`` does not take is skipped.
+``--redundant R`` adds R experts to the layer, as redundant copies of experts do
+(sglang's ``--ep-num-redundant-experts``): more experts per rank (e.g. 49 on
+DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
 
 - test_mega_moe_gfx942: every path (main and large_M, each also on x quantized
   beforehand by aiter's per_1x128 quant ("main pq", "large pq", timed with that quant),
@@ -119,13 +122,14 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _use_model(name, world=None):
+def _use_model(name, world=None, redundant=0):
     """Point the layer shape (H, I, E, TOPK, ACT, SWIGLU_LIMIT, E_LOCAL) at ``name``'s
-    over ``world`` ranks (None: as it is)."""
+    over ``world`` ranks (None: as it is), with ``redundant`` more experts."""
     global H, I, E, TOPK, ACT, SWIGLU_LIMIT, E_LOCAL, WORLD
     if world is not None:
         WORLD = int(world)
     H, I, E, TOPK, ACT, SWIGLU_LIMIT = MODELS[name]
+    E += int(redundant)
     E_LOCAL = E // WORLD
 
 
@@ -707,7 +711,7 @@ def _watchdog(rank):
 
 
 def _worker(rank, port, args):
-    _use_model(args.model, args.world)
+    _use_model(args.model, args.world, args.redundant)
     os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "localhost", str(port)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -746,7 +750,9 @@ def _worker(rank, port, args):
             test_mega_moe_gfx942(tokens, graph)
             for tokens, graph in itertools.product(args.tokens, args.graph)
         ]
-        title = f"MegaMoEGfx942 {quant} {args.model}"
+        title = f"MegaMoEGfx942 {quant} {args.model}" + (
+            f" +{args.redundant} experts" if args.redundant else ""
+        )
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
         rows = []
         for mtpr in args.mtpr:
@@ -793,6 +799,13 @@ def main():
         help="whose MoE layer, split over the ranks",
     )
     parser.add_argument(
+        "--redundant",
+        type=int,
+        default=0,
+        help="experts added to the layer, as redundant copies of experts are (the "
+        "sum a multiple of --world)",
+    )
+    parser.add_argument(
         "-t",
         "--tokens",
         type=dtypes.str2tuple,
@@ -827,7 +840,9 @@ def main():
         help="routing of the full-capacity calls",
     )
     args = parser.parse_args()
-    _use_model(args.model, args.world)
+    _use_model(args.model, args.world, args.redundant)
+    if args.redundant < 0 or E % WORLD:
+        parser.error(f"--redundant {args.redundant}: {E} experts over {WORLD} ranks")
     args.tokens = args.tokens or WORLD_TOKENS[WORLD]
     # 16384: the plan kernels' limit. There the receive rows pass 2 GiB (the wide
     # kernels) on 8 ranks, and on 4 at top-8.

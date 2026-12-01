@@ -34,7 +34,10 @@ Layers (``eligible``): DeepSeek-V4-Flash's (H 4096, I 2048, 256 experts, top-6),
 MiMo-V2.6-Flash's (the same with top-8) and DeepSeek-V4.1-Flash's (H 5120, I 2304, 384
 experts, top-6), on every path, over 8 or 4 EP ranks (EP4: twice the local experts, 96
 on DeepSeek-V4.1-Flash; a8w8 only where a rank's fp8 w1 stays below 2 GiB, which
-DeepSeek-V4.1-Flash's EP4 does not).
+DeepSeek-V4.1-Flash's EP4 does not). ``experts`` may count redundant copies of experts
+as well (sglang's ``--ep-num-redundant-experts``, up to half the layer's experts, a
+multiple of world_size in all): the kernels see experts per rank only, and the caller
+routes each token to one copy.
 
 Every rank builds the same instances in the same order (after MORI shmem is
 initialized) and makes the same calls in the same order, as with MegaMoEV2. Each rank
@@ -91,9 +94,9 @@ from .protocol import BUFFER_BYTES_MAX, EP_SIZES
 # MI308X (4 XCDs of 20 CUs). The kernels size their persistent grids by the CUs and map
 # their 8 per-XCD task queues onto the XCDs (atomic._home_queue).
 _XCDS = {304: 8, 80: 4}
-# The layers this build runs, (H, I, experts) -> top-k values: DeepSeek-V4-Flash (top-6)
-# and MiMo-V2.6-Flash (top-8), DeepSeek-V4.1-Flash.
-_LAYERS = {(4096, 2048, 256): (6, 8), (5120, 2304, 384): (6,)}
+# The layers this build runs, (H, I) -> (routed experts, top-k values): DeepSeek-V4-Flash
+# (top-6) and MiMo-V2.6-Flash (top-8), DeepSeek-V4.1-Flash.
+_LAYERS = {(4096, 2048): (256, (6, 8)), (5120, 2304): (384, (6,))}
 # a8w4: mxfp4 experts (fd2 W); a8w8: fp8 experts with 128x128 block scales (W in the
 # (16, 16) preshuffle)
 _WQ = {"a8w4": "fp4", "a8w8": "fp8"}
@@ -106,16 +109,19 @@ def eligible(
     (MI308X), EP4 or EP8 and the MoE layer of DeepSeek-V4-Flash (H 4096, I 2048, 256
     experts, top-6), MiMo-V2.6-Flash (the same with top-8) or DeepSeek-V4.1-Flash (H 5120,
     I 2304, 384 experts, top-6), a8w4 or a8w8 (a8w8: a rank's fp8 w1 below 2 GiB, the
-    GEMM cores address W with i32 offsets)."""
+    GEMM cores address W with i32 offsets). ``experts`` may add redundant copies of
+    experts, up to half the layer's own count, as long as world_size divides the sum."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
     if world_size not in EP_SIZES or experts % world_size:
         return False
+    routed, topks = _LAYERS.get((model_dim, inter_dim), (0, ()))
     w1_bytes = experts // world_size * 2 * inter_dim * model_dim
     return (
         get_gfx_runtime() == "gfx942"
         and get_cu_num() in _XCDS
-        and topk in _LAYERS.get((model_dim, inter_dim, experts), ())
+        and routed <= experts <= routed + routed // 2
+        and topk in topks
         and quant in _WQ
         and (quant == "a8w4" or w1_bytes < BUFFER_BYTES_MAX)
         and act == "silu"
@@ -171,7 +177,8 @@ class MegaMoEGfx942:
             raise ValueError(
                 "MegaMoEGfx942 runs gfx942 (304 or 80 CUs), EP4 or EP8, a8w4 or a8w8 "
                 "silu, H 4096, I 2048, 256 experts, top-6 or top-8, or H 5120, I 2304, "
-                "384 experts, top-6 (a8w8: a rank's fp8 w1 below 2 GiB); got "
+                "384 experts, top-6 (plus up to half as many redundant experts; a8w8: "
+                "a rank's fp8 w1 below 2 GiB); got "
                 f"world_size={world_size} "
                 f"model_dim={model_dim} inter_dim={inter_dim} experts={experts} "
                 f"topk={topk} quant={quant} act={act}"

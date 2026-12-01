@@ -34,8 +34,9 @@ from .comm import (
 from .gateup import OOB_OFFSET, SORT_BLOCK_M
 from .mega import ep_mega
 
-# (H, I, experts) of the layers the mega kernel runs: DeepSeek-V4-Flash / MiMo-V2.6-Flash and DeepSeek-V4.1-Flash.
-_LAYERS = ((4096, 2048, 256), (5120, 2304, 384))
+# (H, I) -> routed experts of the layers the mega kernel runs: DeepSeek-V4-Flash / MiMo-V2.6-Flash and
+# DeepSeek-V4.1-Flash. A layer may add redundant copies of experts, up to half its own count.
+_LAYERS = {(4096, 2048): 256, (5120, 2304): 384}
 _MAX_TOPK = 8
 # Producer workgroups of the mega kernel and the units Down lags GateUp by. On DSV4-Flash (8x MI300X, cold weights)
 # 32 producers are 3-5% faster at 512 tokens per rank and 2-4% slower at 8192 and all-to-one; lag 1 or 3 is within
@@ -44,14 +45,16 @@ _PRODUCERS, _LAG = 16, 2
 
 
 def eligible(*, world_size, model_dim, inter_dim, experts, topk, act="silu"):
-    """Whether the mega kernel runs the layer: gfx942, EP4 or EP8, one of _LAYERS, top-k <= 8, silu."""
+    """Whether the mega kernel runs the layer: gfx942, EP4 or EP8, one of _LAYERS (with up to half as many
+    redundant experts), top-k <= 8, silu."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
+    routed = _LAYERS.get((model_dim, inter_dim), 0)
     return (
         get_gfx_runtime() == "gfx942"
         and world_size in EP_SIZES
         and experts % world_size == 0
-        and (model_dim, inter_dim, experts) in _LAYERS
+        and 0 < routed <= experts <= routed + routed // 2
         and 0 < topk <= _MAX_TOPK
         and act == "silu"
     )
