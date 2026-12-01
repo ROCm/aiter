@@ -145,8 +145,24 @@
     "SEGMENT_TILE_MAX": 64
   },
   "kv_split": {
-    "D_LEQ_128.DT_any_bf16": {
+    "D_EQ_64.DT_any_bf16": {
       "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 2,
+      "MAX_SEGMENTS": 128,
+      "SEGMENT_TILE_MAX": 16,
+      "TILE_SIZE_MIN": 16,
+      "TILE_SIZE_MAX": 16
+    },
+    "D_EQ_128.DT_any_bf16": {
+      "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 2,
+      "MAX_SEGMENTS": 128,
+      "SEGMENT_TILE_MAX": 16,
+      "TILE_SIZE_MIN": 16,
+      "TILE_SIZE_MAX": 16
+    },
+    "D_LEQ_128.DT_any_bf16": {
+      "MIN_SEGMENTS": 2,
       "SEGMENTS_PER_CU": 2,
       "MAX_SEGMENTS": 128,
       "SEGMENT_TILE_MAX": 16,
@@ -161,8 +177,16 @@
       "TILE_SIZE_MIN": 16,
       "TILE_SIZE_MAX": 16
     },
-    "D_LEQ_1024.DT_any_bf16": {
+    "D_EQ_512.DT_any_bf16": {
       "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 32,
+      "SEGMENT_TILE_MAX": 32,
+      "TILE_SIZE_MIN": 32,
+      "TILE_SIZE_MAX": 32
+    },
+    "D_LEQ_1024.DT_any_bf16": {
+      "MIN_SEGMENTS": 2,
       "SEGMENTS_PER_CU": 16,
       "MAX_SEGMENTS": 32,
       "SEGMENT_TILE_MAX": 32,
