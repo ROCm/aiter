@@ -398,13 +398,16 @@ issue 4 in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
 
 The Python operator `aiter.ops.opus.latent_moe_grouped_gemm_bwd` loads BF16
 M-grouped NN and K-grouped TN images from `gfx950/a16w16_grouped`. Each image
-exports the symbol given by its filename stem. The operator selects the NN and
-TN variants independently and writes FP32 weight gradients.
+exports the symbol given by its filename stem. For the optimized Kimi
+projections, a compact plan feeds stream TN for FP32 weight gradients and
+compact NN for BF16 input gradients. TN schedules two consecutive output
+tiles per expert before switching to its partner. Other supported shapes or
+unaligned inputs use the scalar kernels.
 
 To reproduce the images, point the generator at the `csrc` directory of
 [ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
 The generator checks the two upstream image hashes before reusing their
-matrix instructions. The build requires ROCm 7.2, PyYAML and GNU patch.
+matrix instructions. The build requires ROCm 7.2 and PyYAML.
 
 ```bash
 python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py /path/to/upstream/csrc --rocm /opt/rocm

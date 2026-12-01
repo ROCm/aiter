@@ -2,7 +2,6 @@
 """Build the gfx950 latent MoE backward images from the pinned OPUS grouped kernels."""
 import argparse
 import hashlib
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -44,12 +43,12 @@ def assemble(llvm, image, name, suffix, source, out, work):
         if len(r := line.split()) == 8 and r[3] in ("OBJECT", "FUNC")
     }
     kd = bytearray(at_address(elf, addresses[name + ".kd"], 64))
-    if suffix in ("_descriptor", "_stream"):
+    if suffix == "_stream":
         kd[53] |= 1  # Enable workgroup_id_y in COMPUTE_PGM_RSRC2.
     body_size = 50272 if name == NN else 0x5000
     body = at_address(elf, addresses[name], body_size)
     (work / "body.bin").write_bytes(body)
-    if name == NN and suffix == "_compact":
+    if name == NN:
         # In the pinned NN image, s[8:11] describes W. Stream its 16-byte
         # buffer-to-LDS loads and keep the existing cache policy for dY.
         streaming = bytearray(body)
@@ -60,7 +59,7 @@ def assemble(llvm, image, name, suffix, source, out, work):
                 struct.pack_into("<I", streaming, offset, opcode | (1 << 17))
                 patched += 1
         if patched != 120:
-            raise ValueError(f"unexpected number of compact NN weight loads: {patched}")
+            raise ValueError(f"unexpected number of NN weight loads: {patched}")
         (work / "weight_nt.bin").write_bytes(streaming)
     notes = subprocess.check_output(
         [llvm / "llvm-readelf", "--notes", image], text=True
@@ -125,7 +124,6 @@ def assemble(llvm, image, name, suffix, source, out, work):
 def build(csrc, rocm, output):
     llvm = rocm / "llvm/bin"
     base = csrc / "opus_gemm"
-    arch = base / "include/gfx950"
     stock = base / "gen_co/gfx950/a16w16_grouped"
     for name, digest in HASHES.items():
         if hashlib.sha256((stock / (name + ".co")).read_bytes()).hexdigest() != digest:
@@ -136,7 +134,6 @@ def build(csrc, rocm, output):
         work = Path(tmp)
         for name, suffix, asm in [
             (NN, "_compact", "dgrad_compact.s"),
-            (NN, "_descriptor", "dgrad_descriptor.s"),
             (TN, "_stream", "wgrad_stream.s"),
         ]:
             assemble(
@@ -148,32 +145,8 @@ def build(csrc, rocm, output):
                 output / (name + suffix + ".co"),
                 work,
             )
-        shutil.copyfile(stock / (TN + ".co"), output / (TN + ".co"))
-        shutil.copyfile(
-            arch / "opus_gemm_pipeline_a16w16_grouped_gfx950.cuh",
-            work / "short_pipeline.cuh",
-        )
-        subprocess.run(
-            ["patch", "--batch", "-p1", "-i", HERE / "short_pipeline.patch"],
-            cwd=work,
-            check=True,
-        )
         for symbol, source, flags in [
-            (
-                TN + "_shortk",
-                "shortk.hip",
-                [
-                    "-D__HIPCC_RTC__",
-                    "-DOPUS_ENABLE_RUNTIME_QUERY=0",
-                    "-I" + str(csrc / "include"),
-                    "-I" + str(base / "include"),
-                    "-I" + str(arch),
-                    "-I" + str(work),
-                ],
-            ),
-            (PREFIX + "latent_moe_bwd_plan", "plan.hip", ["-DCOMPACT_PLAN"]),
-            (NN + "_descriptor_plan", "plan.hip", ["-DDESCRIPTOR_PLAN"]),
-            (TN + "_sort_plan", "plan.hip", ["-DSORT_PLAN"]),
+            (PREFIX + "latent_moe_bwd_plan", "plan.hip", []),
             (PREFIX + "latent_moe_bwd_scalar_nn", "scalar.hip", ["-DDGRAD"]),
             (PREFIX + "latent_moe_bwd_scalar_tn_f32", "scalar.hip", []),
         ]:

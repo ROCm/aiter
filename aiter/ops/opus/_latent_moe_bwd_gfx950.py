@@ -14,10 +14,7 @@ _PREFIX = "opus_gemm_gfx950_bf16_"
 _TILE = "256x256x256x64_2x2_16x16x32_0x0x0"
 _NN = f"{_PREFIX}m_grouped_{_TILE}_nn"
 _TN = f"{_PREFIX}k_grouped_{_TILE}_tn_f32"
-_SHORT = _TN + "_shortk"
 _PLAN = _PREFIX + "latent_moe_bwd_plan"
-_DESC = _NN + "_descriptor_plan"
-_SORT = _TN + "_sort_plan"
 _GENERIC = _PREFIX + "latent_moe_bwd_scalar_"
 
 
@@ -47,12 +44,6 @@ _KArgs = _args(
     "m n lda ldb ldc write_empty",
 )
 _PlanArgs = _args("PlanArgs", "offsets counts table", integers="experts")
-_DescArgs = _args(
-    "DescriptorArgs",
-    "dy weight dx offsets table descriptors",
-    integers="experts n k capacity",
-)
-_SortArgs = _args("SortArgs", "offsets counts table", integers="experts descending")
 _ScalarArgs = _args("ScalarArgs", "x weight dy offsets dx dw", integers="experts n k")
 assert (ct.sizeof(_MArgs), ct.sizeof(_KArgs)) == (88, 80)
 
