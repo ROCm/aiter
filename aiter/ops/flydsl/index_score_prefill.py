@@ -142,32 +142,33 @@ def index_score_prefill_nvfp4(
         fold_max=bool(fold_max),
         pad_lds=bool(pad_lds),
     )
-    _run_compiled(
-        compiled["launch"],
-        ptr_arg(idx_q, fx.BFloat16),
-        ptr_arg(payload, fx.Uint8),
-        ptr_arg(scale, fx.Uint8),
-        ptr_arg(score, fx.Float32),
-        ptr_arg(block_table, fx.Int32),
-        ptr_arg(cu_seqlens_q, fx.Int32),
-        ptr_arg(seq_lens, fx.Int32),
-        ptr_arg(prefix_lens, fx.Int32),
-        heads,
-        sm_scale_log2e(sm_scale),
-        chunk_blocks,
-        idx_q.stride(0),
-        idx_q.stride(1),
-        payload.stride(0),
-        scale.stride(0),
-        score.stride(0),
-        score.stride(1),
-        block_table.stride(0),
-        q_tiles,
-        batch,
-        chunks,
-        torch.cuda.current_stream(dev),
-        specialization_key=(dev.index,),
-    )
+    with torch.cuda.device(dev):
+        _run_compiled(
+            compiled["launch"],
+            ptr_arg(idx_q, fx.BFloat16),
+            ptr_arg(payload, fx.Uint8),
+            ptr_arg(scale, fx.Uint8),
+            ptr_arg(score, fx.Float32),
+            ptr_arg(block_table, fx.Int32),
+            ptr_arg(cu_seqlens_q, fx.Int32),
+            ptr_arg(seq_lens, fx.Int32),
+            ptr_arg(prefix_lens, fx.Int32),
+            heads,
+            sm_scale_log2e(sm_scale),
+            chunk_blocks,
+            idx_q.stride(0),
+            idx_q.stride(1),
+            payload.stride(0),
+            scale.stride(0),
+            score.stride(0),
+            score.stride(1),
+            block_table.stride(0),
+            q_tiles,
+            batch,
+            chunks,
+            torch.cuda.current_stream(dev),
+            specialization_key=(dev.index,),
+        )
 
 
 # Blocks a workgroup of the fused scorer + top-16 owns: a row hands on ``TOPK``
@@ -278,11 +279,13 @@ def index_topk_prefill_nvfp4(
     among the blocks ``[z, z + 1) * chunk_blocks`` it may attend, as the keys of
     ATOM's ``_pack_score_key`` (score, then the larger block; a NaN last; the
     first ``init_blocks`` and the row's last ``local_blocks`` blocks pinned),
-    in no order, 0 for no block. The 16 largest keys of a row are its selection,
-    in order: every one of its 16 best blocks is in its chunk's 16, though a
-    chunk may hold fewer than its own 16 best (blocks another chunk's rule out).
-    Chunks from ``ceil(blocks of r / chunk_blocks)`` on hold no key or are not
-    written; rows past a request's ``cu_seqlens_q`` are not written.
+    in no order, 0 for no block. The 16 largest keys of row r's first
+    ``ceil(blocks of r / chunk_blocks)`` chunks are its selection, in order:
+    every one of its 16 best blocks is in its chunk's 16, though a chunk may
+    hold fewer than its own 16 best (blocks another chunk's rule out). The
+    output is not initialised: r's later chunks hold no key or are not written
+    (nor are rows past a request's ``cu_seqlens_q``), so the caller masks those
+    chunks before taking a row's 16 largest keys.
 
     ``chunk_blocks`` defaults to :func:`index_topk_prefill_chunk_blocks`; it,
     the tile, ``fold_max``, ``pad_lds`` and ``sel32`` change no selection (see
@@ -323,30 +326,31 @@ def index_topk_prefill_nvfp4(
         sel32=bool(sel32),
     )
     dev = idx_q.device
-    _run_compiled(
-        compiled["launch"],
-        ptr_arg(idx_q, fx.BFloat16),
-        ptr_arg(payload, fx.Uint8),
-        ptr_arg(scale, fx.Uint8),
-        ptr_arg(keys, fx.Int64),
-        ptr_arg(block_table, fx.Int32),
-        ptr_arg(cu_seqlens_q, fx.Int32),
-        ptr_arg(seq_lens, fx.Int32),
-        ptr_arg(prefix_lens, fx.Int32),
-        heads,
-        sm_scale_log2e(sm_scale),
-        chunk_blocks,
-        idx_q.stride(0),
-        idx_q.stride(1),
-        payload.stride(0),
-        scale.stride(0),
-        keys.stride(0),
-        keys.stride(1),
-        block_table.stride(0),
-        (max_query_len + block_q - 1) // block_q,
-        batch,
-        chunks,
-        torch.cuda.current_stream(dev),
-        specialization_key=(dev.index,),
-    )
+    with torch.cuda.device(dev):
+        _run_compiled(
+            compiled["launch"],
+            ptr_arg(idx_q, fx.BFloat16),
+            ptr_arg(payload, fx.Uint8),
+            ptr_arg(scale, fx.Uint8),
+            ptr_arg(keys, fx.Int64),
+            ptr_arg(block_table, fx.Int32),
+            ptr_arg(cu_seqlens_q, fx.Int32),
+            ptr_arg(seq_lens, fx.Int32),
+            ptr_arg(prefix_lens, fx.Int32),
+            heads,
+            sm_scale_log2e(sm_scale),
+            chunk_blocks,
+            idx_q.stride(0),
+            idx_q.stride(1),
+            payload.stride(0),
+            scale.stride(0),
+            keys.stride(0),
+            keys.stride(1),
+            block_table.stride(0),
+            (max_query_len + block_q - 1) // block_q,
+            batch,
+            chunks,
+            torch.cuda.current_stream(dev),
+            specialization_key=(dev.index,),
+        )
     return keys[:, :, 1:]
