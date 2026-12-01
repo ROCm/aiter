@@ -732,7 +732,8 @@ def _fwd_recurrence(
         # needs more than one round (a second barrier per chunk otherwise).
         nbuf = _R16_NBUF or (1 if (V // bv) * N * H > _num_cus(dev) else 2)
         kernel = compile_recurrence16(
-            H, h0 is not None, fs is not None, chunks.varlen, bv, nbuf=nbuf
+            H, h0 is not None, fs is not None, chunks.varlen, bv, nbuf=nbuf,
+            lds_pf=_R16_PF,
         )
     else:
         kernel = compile_recurrence(
@@ -1165,7 +1166,9 @@ def _affine_fused16(kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_st
     a = torch.empty(NSH, K, K, device=dev, dtype=torch.bfloat16)
     b = torch.empty(NSH, V, K, device=dev, dtype=torch.float32)
     _run_compiled(
-        compile_recurrence16(H, False, False, True, bv, nbuf=nbuf, ab=True),
+        compile_recurrence16(
+            H, False, False, True, bv, nbuf=nbuf, ab=True, lds_pf=_R16_PF
+        ),
         kg, w, v, gc, qg, Aqk, dummy, a, dummy, dummy, b, bt, mx, cu, cu, T,
         float(scale), NSH, stream,
     )
@@ -1175,7 +1178,7 @@ def _affine_fused16(kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_st
     )
     o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
     _run_compiled(
-        compile_recurrence16(H, True, False, True, bv, nbuf=nbuf),
+        compile_recurrence16(H, True, False, True, bv, nbuf=nbuf, lds_pf=_R16_PF),
         kg, w, v, gc, qg, Aqk, b, dummy, dummy, o, dummy, bt, mx, cu, cu, T,
         float(scale), NSH, stream,
     )
@@ -1198,6 +1201,8 @@ _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 _AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))
 # compile_recurrence16 LDS stages, 1 / 2 (unset: by the grid size).
 _R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
+# compile_recurrence16 loads a tile's LDS operands during the previous tile.
+_R16_PF = _truthy(os.environ.get("AITER_KDA_FWD_R16_PF", "1"))
 # compile_affine_scan (V columns, row groups) per workgroup, "<bv>x<nm>".
 _SCAN_CFG = tuple(
     int(x) for x in os.environ.get("AITER_KDA_FWD_SCAN", "16x4").split("x")

@@ -2210,6 +2210,7 @@ def compile_recurrence16(
     num_xcds: int = 8,
     nbuf: int = 2,
     ab: bool = False,
+    lds_pf: bool = True,
 ):
     """``compile_recurrence`` (fused output) with the state advanced every 16
     tokens, on the ``rsolve=3`` intra's outputs.
@@ -2224,7 +2225,8 @@ def compile_recurrence16(
     No block below the diagonal is formed.
 
     ``nbuf=1`` stages one chunk's tiles in LDS instead of two (a second
-    barrier per chunk), so two workgroups fit on a CU.
+    barrier per chunk), so two workgroups fit on a CU. ``lds_pf`` loads a
+    16-token tile's LDS operands during the previous tile's MFMAs.
 
     Launch as ``compile_recurrence`` (``hs`` / ``vn`` unused).
 
@@ -2578,15 +2580,34 @@ def compile_recurrence16(
         a_k = KT_OFF + (l16 * LT + l4 * 4) * 2
         a_d = (l16 * LD + l4 * 4) * 2
 
-        def solve(buf, t0, ti, s_, v_):
+        def frags(buf, ti):
+            """Tile ti's LDS operands, loaded ahead of their MFMAs."""
+            f = {
+                "w": [lload4(buf + a_w + (ti * 16 * LQ + ks * 16) * 2) for ks in range_constexpr(NS)],
+                "b4": lload(buf + BETA_OFF + (ti * 16 + l4 * 4) * 4, 4, fx.Float32),
+                "mx": lload4(buf + MX_OFF + a_d + ti * 16 * LD * 2),
+                "kt": [lload4(buf + a_k + (mt * 16 * LT + ti * 16) * 2) for mt in range_constexpr(NS)],
+                "dec": [
+                    lload(buf + G_OFF + (ti * K + mt * 16 + l4 * 4) * 4, 4, fx.Float32)
+                    for mt in range_constexpr(NS)
+                ],
+            }
+            if const_expr(not ab):
+                f["qg"] = [
+                    lload4(buf + QG_OFF + a_w + (ti * 16 * LQ + ks * 16) * 2)
+                    for ks in range_constexpr(NS)
+                ]
+                f["ad"] = lload4(buf + AD_OFF + a_d + ti * 16 * LD * 2)
+            return f
+
+        def solve(f, t0, ti, s_, v_):
             """v_new_I (bf16, masked) of the run with state ``s_``; ``v_`` None
             for the A run (v = 0)."""
             sb = [_pk_bf16x4(s_[ks]) for ks in range_constexpr(NS)]
             acc = zeros4()
             for ks in range_constexpr(NS):
-                acc = mfma(lload4(buf + a_w + (ti * 16 * LQ + ks * 16) * 2), sb[ks], acc)
-            if const_expr(v_ is not None):
-                b4 = lload(buf + BETA_OFF + (ti * 16 + l4 * 4) * 4, 4, fx.Float32)
+                acc = mfma(f["w"][ks], sb[ks], acc)
+            b4 = f["b4"]
             # Rows past the end read row 0's tiles: zero them before
             # (I + L_II)^-1 mixes them into valid rows.
             rr = fx.Vector.from_elements(
@@ -2600,7 +2621,7 @@ def compile_recurrence16(
                 dtype=fx.Float32,
             )
             xs = mfma(
-                lload4(buf + MX_OFF + a_d + ti * 16 * LD * 2),
+                f["mx"],
                 _pk_bf16x4(rr),
                 zeros4(),
             )
@@ -2613,15 +2634,10 @@ def compile_recurrence16(
             ))
             return sb, gated
 
-        def advance(buf, ti, s_, gated):
+        def advance(f, s_, gated):
             # h = h * exp2(gk_I) + kg_I^T @ v_new_I
             for mt in range_constexpr(NS):
-                dec = lload(buf + G_OFF + (ti * K + mt * 16 + l4 * 4) * 4, 4, fx.Float32)
-                s_[mt] = mfma(
-                    lload4(buf + a_k + (mt * 16 * LT + ti * 16) * 2),
-                    gated,
-                    s_[mt] * dec,
-                )
+                s_[mt] = mfma(f["kt"][mt], gated, s_[mt] * f["dec"][mt])
 
         for i, s in range(0, NT, 1, init=init):
             it = fx.Int32(i)
@@ -2641,23 +2657,23 @@ def compile_recurrence16(
             else:
                 buf = 0
             t0 = it * BT
+            fr = frags(buf, 0)
             for ti in range_constexpr(MT):
-                sb, gated = solve(buf, t0, ti, st, vf[ti])
+                f = fr if const_expr(lds_pf or ti == 0) else frags(buf, ti)
+                if const_expr(lds_pf and ti + 1 < MT):
+                    fr = frags(buf, ti + 1)
+                sb, gated = solve(f, t0, ti, st, vf[ti])
                 if const_expr(ab):
-                    _, gated_a = solve(buf, t0, ti, sa, None)
-                advance(buf, ti, st, gated)
+                    _, gated_a = solve(f, t0, ti, sa, None)
+                advance(f, st, gated)
                 if const_expr(ab):
-                    advance(buf, ti, sa, gated_a)
+                    advance(f, sa, gated_a)
                 else:
                     # o_I = scale * qg_I @ h + Aqk_II @ v_new_I
                     acc_h = zeros4()
                     for ks in range_constexpr(NS):
-                        acc_h = mfma(
-                            lload4(buf + QG_OFF + a_w + (ti * 16 * LQ + ks * 16) * 2),
-                            sb[ks],
-                            acc_h,
-                        )
-                    acc_v = mfma(lload4(buf + AD_OFF + a_d + ti * 16 * LD * 2), gated, zeros4())
+                        acc_h = mfma(f["qg"][ks], sb[ks], acc_h)
+                    acc_v = mfma(f["ad"], gated, zeros4())
                     for p in range_constexpr(4):
                         fx.ptr_store(
                             (acc_h[p] * scale + acc_v[p]).to(BF),
