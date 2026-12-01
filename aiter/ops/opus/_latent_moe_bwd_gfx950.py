@@ -100,10 +100,17 @@ def backward(x, weight, dy, offsets):
             end = min(start + _KIMI_WINDOW_ROWS, r)
             local = offsets.clamp(min=start, max=end).sub_(start)
             if start:
-                # Only the expert owning the first token can have an earlier
-                # partial. Keep the index on device, including under graph capture.
+                # The preceding token always has initialized dW. If the boundary
+                # starts a new expert, that expert has no partial to add.
+                previous = (offsets[1:] < start).sum().reshape(1)
                 first = (offsets[1:] <= start).sum().reshape(1)
-                partial = dw.index_select(0, first)
+                partial = dw.index_select(0, previous)
+                partial.masked_fill_(previous != first, 0)
+                skip = local[1:] == local[:-1]
+            else:
+                # Future nonempty experts get their first store in a later
+                # window. Globally empty experts still need one zero store.
+                skip = (offsets[:-1] >= end) & (offsets[1:] > offsets[:-1])
             _grouped_window(
                 x[start:end],
                 weight,
@@ -112,7 +119,7 @@ def backward(x, weight, dy, offsets):
                 dx[start:end],
                 dw,
                 launch,
-                preserve_empty=bool(start),
+                skip=skip,
             )
             if start:
                 dw.index_add_(0, first, partial)
@@ -120,7 +127,7 @@ def backward(x, weight, dy, offsets):
     return dx, dw
 
 
-def _grouped_window(x, weight, dy, offsets, dx, dw, launch, preserve_empty=False):
+def _grouped_window(x, weight, dy, offsets, dx, dw, launch, skip=None):
     e, n, k = weight.shape
     r = x.shape[0]
     counts = offsets.new_empty(e)
@@ -128,10 +135,8 @@ def _grouped_window(x, weight, dy, offsets, dx, dw, launch, preserve_empty=False
     table = offsets.new_empty((2 * expert_pairs, 4))
     plan = _PlanArgs(offsets.data_ptr(), counts.data_ptr(), table.data_ptr(), e)
     launch(_PLAN, ((e + 255) // 256, 1, 1), 256, plan)
-    if preserve_empty:
-        # Negative IDs on empty records tell TN to skip the store. The
-        # first window already initialized every expert's output.
-        table[:e, 0].masked_fill_(counts == 0, -1)
+    if skip is not None:
+        table[:e, 0].masked_fill_(skip, -1)
 
     capacity = (r + 255 * e) // 256
     columns = k // 256

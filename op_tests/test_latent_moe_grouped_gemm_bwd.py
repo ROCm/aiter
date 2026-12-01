@@ -122,8 +122,13 @@ def test_windowed_kimi_replay(monkeypatch, k, n):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             dx, dw = latent_moe_grouped_gemm_bwd(*args)
-        for ends in ((0, 2, 24, 24, 24, 27), (0, 8, 8, 8, 25, 27)):
+        for ends in (
+            (0, 2, 24, 24, 24, 27),
+            (0, 8, 8, 8, 25, 27),
+            (0, 0, 8, 16, 27, 27),
+        ):
             args[3].copy_(torch.tensor(ends, device=args[3].device, dtype=torch.int32))
+            dw.fill_(float("nan"))
             graph.replay()
             ref_dx, ref_dw = _reference(*args)
             torch.testing.assert_close(
