@@ -142,9 +142,8 @@ def _gemm_a16wfp4_kernel(
                 a_bf16 = tl.load(a_ptrs)
                 b = tl.load(b_ptrs, cache_modifier=cache_modifier)
             else:
-                # Mask the scale tail too, not only the data. An OOB e8m0 scale
-                # can be 0xFF (NaN) and propagates through dot_scaled even when
-                # the masked data is zero (0 * NaN = NaN). other=127 is e8m0 1.0.
+                # An out-of-bounds e8m0 scale can be 0xFF (NaN) and turns the dot_scaled
+                # tile NaN even when the masked data is zero. Mask it with 127 (e8m0 1.0).
                 scale_mask = offs_scale_k[None, :] < (
                     2 * K // SCALE_GROUP_SIZE - k * (BLOCK_SIZE_K // SCALE_GROUP_SIZE)
                 )
