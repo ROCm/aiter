@@ -1776,11 +1776,11 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     4096 tokens, measured on gfx950 (4 ranks, routes suite, MTPR 16384)."""
     if bucket >= 4096:
         # GEMM-bound launches: cached W1 (the m-tiles of an expert reread its slab from L2), fewer producer CTAs
-        # and an earlier GEMM2 start: 4-5% at 4096..16384.
+        # and an earlier GEMM2 start than A8W4's (early_p 5 for its 7).
         return replace(
             config,
             stage1=replace(config.stage1, b_nt=0, num_dispatch_cu=64),
-            fused_stage2=replace(config.fused_stage2, early_p=2),
+            fused_stage2=replace(config.fused_stage2, early_p=5),
         )
     return config
 
@@ -1900,10 +1900,7 @@ def _fused_config(
     if mtpr in LARGE_M_MTPRS:
         config = _large_m_config(expert_waves)
         if layout == V41_FLASH_EP4_LAYOUT:
-            # The 16384-row schedule is measured for A8W4 only; A4W4 keeps the base tune.
-            config = (
-                _tune_v41_flash_ep4_large_base(config) if quant == "a4w4" else _tune_v41_flash_ep4_large(config)
-            )
+            config = _tune_v41_flash_ep4_large(config)
         elif layout == V41_FLASH_EP2_LAYOUT:
             config = _tune_v41_flash_ep2_large(config)
         elif layout == V41_FLASH_EP8_LAYOUT:
