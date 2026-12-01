@@ -283,6 +283,10 @@ HOST_SCALARS = [
     -1e-40,
     1e39,
     3.4028235e38,
+    2**53,
+    2**53 + 2**29 + 1,
+    2**54 + 2**30 + 1,
+    2**64 + 1,
     True,
 ]
 
@@ -324,12 +328,14 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
     )
     gfx = get_gfx_runtime()
     nbytes = x.numel() * x.element_size()
-    # a build that flushes denormals takes no host scalar, and fp16 host scalars run in torch
+    # a build that flushes denormals takes no host scalar; fp16 host scalars, and ints that aren't
+    # exact as doubles, run in torch
     expect_flat = (
         gfx in FLAT_GFX
         and keeps_denormals()
         and dtype != dtypes.fp16
         and not isinstance(scalar, bool)
+        and not (isinstance(scalar, int) and abs(scalar) > 2**53)
         and not shortcut
         and 0 < nbytes
         and nbytes % 16 == 0
@@ -537,6 +543,114 @@ def test_other_gpu(dtype):
         assert_bitwise(
             b, b_bits, f"other on cuda:{there}, {dtype} {shape}: other changed"
         )
+
+
+def test_input_on_other_device(dtype):
+    """Operands on a GPU other than the current one: compile_ops installs the current device's
+    stream, so no flat kernel may launch for them, whether a side stream is current there or on
+    the operands' GPU. Host scalars and the 1-D lengths that main sends to torch then run in torch.
+    With the operands' own GPU current the flat kernels run. Main's own shapes are left out: main's
+    kernels launch there as on main. Needs two visible GPUs."""
+    if torch.cuda.device_count() < 2:
+        return
+    here = torch.cuda.current_device()
+    there = (here + 1) % torch.cuda.device_count()
+    esize = torch.finfo(dtype).bits // 8
+    flat_build = get_gfx_runtime() in FLAT_GFX and keeps_denormals()
+    shape = HOST_SCALAR_SHAPES[0]
+    with torch.cuda.device(there):
+        # one 16-byte vector, and whole 16-byte vectors that aren't whole 128-element rows
+        pairs = [
+            (make_input((n,), (1,), dtype), make_input((n,), (1,), dtype))
+            for n in (16 // esize, 32784 // esize)
+        ]
+        x = make_input(shape, (shape[1], 1), dtype)
+    torch.cuda.synchronize(there)
+
+    def profiled(call):
+        # call() inside the profile, with a wait for the operands' GPU
+        def run():
+            out = call()
+            torch.cuda.synchronize(there)
+            return out
+
+        return run
+
+    def check(call, ref, expect, label, pattern):
+        out, names = flat_kernels_launched(
+            profiled(call), lambda: profiled(call), label, pattern=pattern
+        )
+        assert (
+            bool(names) == expect
+        ), f"{label}: expected flat: {expect}, launched {names}"
+        assert_bitwise(out, ref, label)
+
+    def on_copy(fn, t, other):
+        # fn on a copy of t, so that every call and every re-profile starts from the same operands
+        return fn(t.clone(), other)
+
+    def check_all(where, flat):
+        for a, b in pairs:
+            for op in ("add", "sub", "mul"):
+                label = f"{op} {dtype} ({a.numel()},) {where}"
+                check(
+                    partial(OPS[op][0], a, b),
+                    OPS[op][1](a, b),
+                    flat,
+                    label,
+                    "operator_flat_kernel",
+                )
+                check(
+                    partial(on_copy, INPLACE_OPS[op], a, b),
+                    getattr(torch.Tensor, f"{op}_")(a.clone(), b),
+                    flat,
+                    f"{label}, in place",
+                    "operator_flat_kernel",
+                )
+        for op in OPS:
+            label = f"{op} {dtype} {shape} * 0.5 {where}"
+            check(
+                partial(OPS[op][0], x, 0.5),
+                OPS[op][1](x, 0.5),
+                flat and dtype != dtypes.fp16,
+                label,
+                "operator_flat_scalar_kernel",
+            )
+            check(
+                partial(on_copy, INPLACE_OPS[op], x, 0.5),
+                getattr(torch.Tensor, f"{op}_")(x.clone(), 0.5),
+                flat and dtype != dtypes.fp16,
+                f"{label}, in place",
+                "operator_flat_scalar_kernel",
+            )
+
+    # Binary modules built without the current-device check would launch below with the current
+    # device's side stream. With no side stream such a launch is harmless (it runs on the operands'
+    # GPU), so this probe stops the test on such modules before the cases that could do harm. Each
+    # op and dtype has its own module, and a host scalar runs in its op's module (div in mul's), so
+    # the pair's add, sub and mul reach every module the cases call.
+    name = str(dtype).split(".")[1]
+    with torch.cuda.device(here):
+        for op in ("add", "sub", "mul"):
+            call = partial(OPS[op][0], *pairs[0])
+            _, names = flat_kernels_launched(
+                profiled(call), partial(profiled, call), f"probe {op} {dtype}"
+            )
+            assert not names, (
+                f"{op} {dtype}: a flat kernel ran for operands on cuda:{there} with cuda:{here} "
+                f"current: module_aiter_{op}_{name}_{name} predates the current-device check; "
+                "rebuild it"
+            )
+    side_here = torch.cuda.Stream(device=here)
+    side_there = torch.cuda.Stream(device=there)
+    with torch.cuda.device(here), torch.cuda.stream(side_here):
+        check_all(f"on cuda:{there}, cuda:{here} current with a side stream", False)
+    with torch.cuda.stream(side_there), torch.cuda.device(here):
+        check_all(f"on cuda:{there} with a side stream, cuda:{here} current", False)
+    with torch.cuda.device(there), torch.cuda.stream(side_there):
+        check_all(f"on cuda:{there}, current with a side stream", flat_build)
+    side_here.synchronize()
+    side_there.synchronize()
 
 
 def test_partial_overlap(dtype):
@@ -887,6 +1001,7 @@ def main():
         test_rank_over_limit(dtype)
         test_cpu_other(dtype)
         test_other_gpu(dtype)
+        test_input_on_other_device(dtype)
         test_partial_overlap(dtype)
 
     # torch's subnormal results, in every build: through the flat kernels where the build keeps

@@ -82,7 +82,7 @@ bool binary_flat_try(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_
   }
   return same_shape &&
          aiter::binary_flat_launch<Op, T0, T1>(input.data_ptr(), other.data_ptr(), output.data_ptr(),
-                                               output.numel(), aiter::getCurrentHIPStream());
+                                               output.numel(), input.device_id, aiter::getCurrentHIPStream());
 #else
   return false;
 #endif
@@ -91,9 +91,10 @@ bool binary_flat_try(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_
 template <typename Op, typename T0, typename T1>
 bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
 {
-  HipDeviceGuard device_guard(input.device_id);
+  // ahead of the device guard: the flat kernels run only on the current device (binary_flat_arch)
   if (binary_flat_try<Op, T0, T1>(input, other, output))
     return true;
+  HipDeviceGuard device_guard(input.device_id);
   int dim = input.dim();
 
   bool is_support = false;
@@ -320,10 +321,10 @@ int binary_host_scalar(aiter_tensor_t &input,
                        double other,
                        aiter_tensor_t &output) {{
 #if defined(AITER_BINARY_KEEP_DENORMALS)
-    // the output must be on the input's GPU; a CPU output has device_id -1
+    // the output must be on the input's GPU; a CPU output has device_id -1. No device guard: the
+    // kernel runs only on the current device (binary_flat_arch)
     if (!input.is_gpu() || output.device_id != input.device_id)
         return BINARY_SCALAR_DECLINED;
-    HipDeviceGuard device_guard(input.device_id);
 {F_scalar_dispatch}
     return BINARY_SCALAR_DECLINED;
 #else

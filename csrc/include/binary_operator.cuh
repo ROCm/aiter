@@ -1237,9 +1237,11 @@ inline bool binary_flat_partial_overlap(const void* c, const void* p, int64_t nb
     return x != y && (x < y ? y - x : x - y) < (uintptr_t)nbytes;
 }
 
-// The arch whose cache-policy bits the flat kernels take on the current device; none: they don't
-// run there. The bits are measured on gfx950 and gfx942 only; other archs keep the general kernels.
-// _FLAT_GFX in aiter/ops/aiter_operator.py must list the same archs.
+// The arch whose cache-policy bits the flat kernels take for operands on device_id; none: they
+// don't run there, nor for any device_id but the current one: compile_ops installs the stream of
+// torch's current device (HIP's on ROCm), which a launch on another device can't use. The bits
+// are measured on gfx950 and gfx942 only; other archs keep the general kernels. _FLAT_GFX in
+// aiter/ops/aiter_operator.py must list the same archs.
 enum class FlatArch
 {
     none,
@@ -1247,11 +1249,13 @@ enum class FlatArch
     gfx950
 };
 
-inline FlatArch binary_flat_arch()
+inline FlatArch binary_flat_arch(int device_id)
 {
     static SynchronizedCache<int, FlatArch> cache;
     int device = -1;
     HIP_CALL(hipGetDevice(&device));
+    if(device != device_id)
+        return FlatArch::none;
     return cache.get_or_create(device, []() {
         const std::string arch = get_gpu_arch();
         return arch == "gfx950"   ? FlatArch::gfx950
@@ -1262,14 +1266,16 @@ inline FlatArch binary_flat_arch()
 
 // Launches operator_flat_kernel when it applies (same dtype everywhere, add / sub / mul, 16-byte
 // aligned, a whole number of 16-byte vectors, < 2 GiB, c equal to a or b or apart from them,
-// supported arch); returns false otherwise. Its cache-policy bits, by output size:
+// supported arch, the operands' device_id current); returns false otherwise. Its cache-policy
+// bits, by output size:
 // - gfx942: plain loads and sc1 stores below 1 MiB, nt loads and sc0 nt stores from 1 MiB.
 // - gfx950: plain loads at every size: with the inputs in cache nt loads lost more than they gained
 //   with the inputs out of the caches. sc0 nt stores from 1.5 MiB when c is neither operand, sc1
 //   stores otherwise.
 // flat_bits() in op_tests/test_aiter_add.py must match.
 template <typename Operation, class _T0, class _T1>
-bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStream_t stream)
+bool binary_flat_launch(
+    const void* a, const void* b, void* c, int64_t n, int device_id, hipStream_t stream)
 {
     if constexpr(!std::is_same_v<_T0, _T1> || std::is_same_v<Operation, DivOp> ||
                  !flat_supported_v<_T0>)
@@ -1282,7 +1288,7 @@ bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStr
            ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) % 16 != 0 ||
            binary_flat_partial_overlap(c, a, nbytes) || binary_flat_partial_overlap(c, b, nbytes))
             return false;
-        const FlatArch arch = binary_flat_arch();
+        const FlatArch arch = binary_flat_arch(device_id);
         if(arch == FlatArch::none)
             return false;
         const int grid = (int)((nbytes / 16 + 255) / 256);
@@ -2417,10 +2423,10 @@ void binary_operation_process(aiter_tensor_t& input,
 
 // output = input (op) scalar for a host scalar, output contiguous with input's dtype and shape (it
 // may be input itself, and may not overlap it otherwise). Runs operator_flat_scalar_kernel on a
-// whole number of 16-byte vectors below 2 GiB on a supported arch; returns false when it does not
-// apply. fp16 does not apply: torch's fp16 kernels on gfx942 give +0.0 for some zero results whose
-// IEEE sign is negative, and this kernel, computing in fp32, keeps the sign. Its cache-policy bits,
-// by output size:
+// whole number of 16-byte vectors below 2 GiB on a supported arch, input on the current device;
+// returns false when it does not apply. fp16 does not apply: torch's fp16 kernels on gfx942 give
+// +0.0 for some zero results whose IEEE sign is negative, and this kernel, computing in fp32, keeps
+// the sign. Its cache-policy bits, by output size:
 // - gfx942: nt loads; sc0 nt stores from 1.25 MiB when the output overwrites the input and from
 //   2.5 MiB otherwise, where sc1 stores fall behind, and sc1 stores below.
 // - gfx950: plain loads, as binary_flat_launch's. Plain stores from 4 MiB up to 48 MiB when the
@@ -2450,7 +2456,7 @@ bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& 
         if(((uintptr_t)a | (uintptr_t)c) % 16 != 0 || nbytes % 16 != 0 ||
            nbytes >= (int64_t(1) << 31) || aiter::binary_flat_partial_overlap(c, a, nbytes))
             return false;
-        const aiter::FlatArch arch = aiter::binary_flat_arch();
+        const aiter::FlatArch arch = aiter::binary_flat_arch(input.device_id);
         if(arch == aiter::FlatArch::none)
             return false;
         const bool in_place      = a == c;

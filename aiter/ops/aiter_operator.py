@@ -222,6 +222,9 @@ def _binary_scalar(input: Tensor, op: int, scalar: float, output: Tensor) -> boo
 _SCALAR_DTYPES = (torch.float32, torch.bfloat16)
 # aiter_tensor_t's limit: torch_to_aiter_pybind (aiter/utility/dtypes.py) asserts on more dimensions
 _MAX_DIMS = 8
+# An int beyond this isn't exact as a double, and rounding that double to fp32 can differ from
+# torch's one rounding of the int: 2**54 + 2**30 + 1 gives 2**54, where torch gives 2**54 + 2**31.
+_EXACT_INT = 1 << 53
 _DIV_RECIPROCAL_IN_DOUBLE = is_torch_equal_or_newer("2.10.0")
 
 
@@ -234,14 +237,17 @@ def _flat_scalar_ok(input: Tensor, other: Any) -> bool:
     # the conditions binary_scalar_process puts on input (dtype, contiguity, 16-byte alignment, a
     # whole number of 16-byte vectors below 2 GiB, device arch), checked before an output is
     # allocated: an eager binding call costs more than torch's own call, so an input the C++ would
-    # reject goes straight to torch. A strided view is turned away by the first three tests. Under
-    # torch.compile the wrappers call torch, which keeps the graph whole (they branch on the
-    # binding's result); that test follows the ones Dynamo can trace and precedes data_ptr(), which
-    # it cannot. Zero elements pass (torch calls them contiguous, and binary_scalar_process returns
-    # true for them); the C++ checks stay authoritative. More than _MAX_DIMS dimensions go to torch
-    # as well: the binding's tensor conversion refuses them.
+    # reject goes straight to torch. Whether input is on the current device isn't tested here: that
+    # would cost a device query on every call, so an input on another GPU has its output allocated
+    # and goes to torch once the binding declines. A strided view is turned away by the first three
+    # tests. Under torch.compile the wrappers call torch, which keeps the graph whole (they branch
+    # on the binding's result); that test follows the ones Dynamo can trace and precedes data_ptr(),
+    # which it cannot. Zero elements pass (torch calls them contiguous, and binary_scalar_process
+    # returns true for them); the C++ checks stay authoritative. More than _MAX_DIMS dimensions go
+    # to torch as well: the binding's tensor conversion refuses them.
     if (
         isinstance(other, bool)
+        or (isinstance(other, int) and not -_EXACT_INT <= other <= _EXACT_INT)
         or input.dtype not in _SCALAR_DTYPES
         or input.ndim > _MAX_DIMS
         or not input.is_contiguous()
