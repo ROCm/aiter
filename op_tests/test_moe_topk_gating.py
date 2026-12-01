@@ -1123,6 +1123,109 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
     }
 
 
+# routed_scaling_factor is a runtime FP32 argument of the FlyDSL kernel: every
+# value, the signed zeros, +-Inf and NaN included, must match HIP bit for bit
+# and share one build. +0.0 runs before -0.0 on purpose.
+_FLYDSL_SQRTSOFTPLUS_SCALES = (
+    1.0,
+    2.5,
+    0.0,
+    -0.0,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+)
+
+
+def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
+    from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
+        build_sqrtsoftplus_topk_module,
+    )
+    from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
+
+    exe = _launcher_on(
+        build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device
+    )
+    return exe, getattr(exe, "_cf", None), len(getattr(exe, "_mem_cache", {}))
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, renorm):
+    """Every routed_scaling_factor in _FLYDSL_SQRTSOFTPLUS_SCALES against HIP, bit
+    for bit (NaN weights compared as bits), and the FlyDSL build is the same
+    compiled kernel before and after the sweep."""
+    logits = _sqrtsoftplus_logits("special", num_experts, num_tokens)
+    g = torch.Generator(device="cuda").manual_seed(num_tokens + 1)
+    bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
+    device = logits.device.index
+    bad = 0
+    builds = set()
+    for scale in _FLYDSL_SQRTSOFTPLUS_SCALES:
+        w_fly = torch.full((num_tokens, topk), 7.0, device="cuda")
+        i_fly = torch.full((num_tokens, topk), 7, dtype=torch.int32, device="cuda")
+        w_hip, i_hip = w_fly.clone(), i_fly.clone()
+        aiter.topk_gating(
+            w_fly,
+            i_fly,
+            logits,
+            bias,
+            need_renorm=renorm,
+            routed_scaling_factor=scale,
+            score_func="sqrtsoftplus",
+        )
+        topk_gating_fwd(
+            w_hip, i_hip, logits, bias, renorm, scale, "sqrtsoftplus", 0, None
+        )
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device)
+        builds.add((id(exe), id(cf), n_mem))
+    return {
+        "E": num_experts,
+        "k": topk,
+        "T": num_tokens,
+        "renorm": renorm,
+        "builds": len(builds),
+        "bad": bad,
+    }
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_device(num_experts, topk, num_tokens):
+    """The current device is cuda:0 and every tensor is on cuda:1: the FlyDSL
+    call (its first build included, eager and in a CUDA graph) matches HIP on
+    cuda:1 bit for bit and leaves cuda:0 current."""
+    dev = torch.device("cuda", 1)
+    with torch.cuda.device(dev):
+        logits = _sqrtsoftplus_logits("special", num_experts, num_tokens)
+        g = torch.Generator(device=dev).manual_seed(num_tokens + 2)
+        bias = torch.randn(num_experts, device=dev, generator=g) * 0.1
+    nvr = torch.tensor([max(1, num_tokens - 1)], dtype=torch.int32, device=dev)
+    bad = 0
+    torch.cuda.set_device(0)
+    for scale, renorm, valid in ((1.5, True, None), (2.5, False, nvr)):
+        w_fly = torch.full((num_tokens, topk), 7.0, device=dev)
+        i_fly = torch.full((num_tokens, topk), 7, dtype=torch.int32, device=dev)
+        w_hip, i_hip = w_fly.clone(), i_fly.clone()
+        args = (logits, bias, renorm, scale, "sqrtsoftplus")
+        aiter.topk_gating(w_fly, i_fly, *args, num_valid_rows=valid)
+        topk_gating_fwd(w_hip, i_hip, *args, 0, valid)
+        torch.cuda.synchronize(dev)
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+        bad += torch.cuda.current_device() != 0
+        # captured on cuda:1, replayed with cuda:0 current
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.device(dev):
+            w_fly.fill_(7.0)
+            i_fly.fill_(7)
+            with torch.cuda.graph(graph):
+                aiter.topk_gating(w_fly, i_fly, *args, num_valid_rows=valid)
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+    return {"E": num_experts, "k": topk, "T": num_tokens, "bad": bad}
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
@@ -1176,10 +1279,13 @@ def main():
             "pad-rows",
             "unaligned",
             "flydsl-sqrtsoftplus",
+            "flydsl-sqrtsoftplus-scale",
+            "flydsl-sqrtsoftplus-device",
         ],
         help="Comma-separated list of sections to run: "
         "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
-        "unaligned,flydsl-sqrtsoftplus (default: all except biased-sigmoid). "
+        "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
+        "flydsl-sqrtsoftplus-device (default: all except biased-sigmoid). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
         "eplb, pad-rows and unaligned "
         "each sweep all score functions. --score-func is a deprecated alias.",
@@ -1483,6 +1589,58 @@ def main():
                 print(f"\nERROR: {len(errors)} flydsl-sqrtsoftplus config(s) failed!")
                 print(errors.to_string(index=False))
                 failed_sections.append("flydsl-sqrtsoftplus")
+
+    # -- FlyDSL sqrtsoftplus router: special routed_scaling_factor, one build --
+    if "flydsl-sqrtsoftplus-scale" in sections:
+        if get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
+                    for (E, k), T, renorm in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256), (True, False)
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus scale sweep vs HIP (markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[(df["bad"] > 0) | (df["builds"] != 1)]
+            if len(errors) > 0:
+                print(
+                    f"\nERROR: {len(errors)} flydsl-sqrtsoftplus-scale config(s) failed!"
+                )
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus-scale")
+
+    # -- FlyDSL sqrtsoftplus router: tensors on another GPU than the current one
+    if "flydsl-sqrtsoftplus-device" in sections:
+        if torch.cuda.device_count() < 2:
+            print("SKIP: flydsl-sqrtsoftplus-device needs 2 GPUs")
+        elif get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus-device needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus_device(E, k, T)
+                    for (E, k), T in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256)
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus cross-device vs HIP (markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[df["bad"] > 0]
+            if len(errors) > 0:
+                print(
+                    f"\nERROR: {len(errors)} flydsl-sqrtsoftplus-device config(s) failed!"
+                )
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus-device")
 
     if failed_sections:
         print(

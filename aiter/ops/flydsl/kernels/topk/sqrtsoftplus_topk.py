@@ -15,8 +15,9 @@ kernel's ``sort_network_desc<N>``, and the wave picks the k-th winner with the
 same DPP max and lowest-lane tie break. The renorm sum runs in selection order,
 rows at or past ``num_valid_rows[0]`` get id -1 / weight 0.
 
-The row count and the row strides are launch arguments, so one binary serves
-every row count (each CUDA graph batch size and every eager step).
+The row count, the row strides and ``routed_scaling_factor`` are launch
+arguments, so one binary serves every row count (each CUDA graph batch size and
+every eager step) and every scale, including -0.0, +-Inf and NaN.
 
 Ported from the plugin_poc ``ops/router_top6`` kernel
 (https://github.com/coderfeli/plugin_poc/pull/129).
@@ -161,7 +162,7 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
             fx.rocdl.readlane(T.i32, ow.bitcast(Int32).ir_value(), Int32(k).ir_value())
         ).bitcast(Float32)
         total = total + weight
-    factor = Float32(scale)
+    factor = scale
     if const_expr(renorm):
         factor = factor / fx.maxnumf(total, Float32(1e-20))
     return ow, oi, factor
@@ -181,12 +182,12 @@ def _flush_fp32_denormals():
 
 @cache
 def build_sqrtsoftplus_topk_module(
-    experts: int, topk: int, has_valid: bool, scale: float, renorm: bool
+    experts: int, topk: int, has_valid: bool, renorm: bool
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
     both [rows, >= topk] with row stride ``out_stride``, num_valid_rows (int32,
-    read when ``has_valid``), rows."""
+    read when ``has_valid``), routed_scaling_factor (fp32), rows."""
     if (experts, topk) not in SQRTSOFTPLUS_TOPK_SHAPES:
         raise ValueError(f"unsupported sqrtsoftplus top-k shape {(experts, topk)}")
 
@@ -198,7 +199,6 @@ def build_sqrtsoftplus_topk_module(
         e=experts,
         k=topk,
         nv=has_valid,
-        s=round(scale * 1000),
         rn=renorm,
     )
 
@@ -211,6 +211,7 @@ def build_sqrtsoftplus_topk_module(
         nvr: Int64,
         x_stride: Int32,
         out_stride: Int32,
+        scale: Float32,
     ):
         _flush_fp32_denormals()
         scores = (
@@ -259,11 +260,12 @@ def build_sqrtsoftplus_topk_module(
         nvr: Int64,
         x_stride: Int32,
         out_stride: Int32,
+        scale: Float32,
         rows: Int32,
         stream: fx.Stream,
     ):
         sqrtsoftplus_topk_kernel(
-            x, bias, out_w, out_i, nvr, x_stride, out_stride
+            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
         ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
 
     launch.func.__name__ = f"launch_{name}"

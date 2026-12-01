@@ -97,19 +97,31 @@ def sqrtsoftplus_topk(
 ) -> None:
     """Writes ``topk_weights`` / ``topk_indices`` in place, for a call
     ``sqrtsoftplus_topk_supported`` accepts."""
+    device = gating_output.device.index
+    if torch._C._cuda_getDevice() != device:
+        # The launcher lookup, a first build and the launch all run on the
+        # tensors' GPU: FlyDSL loads a build into, and launches on, the current
+        # device.
+        with torch.cuda.device(device):
+            sqrtsoftplus_topk(
+                topk_weights,
+                topk_indices,
+                gating_output,
+                correction_bias,
+                need_renorm,
+                routed_scaling_factor,
+                num_valid_rows,
+            )
+        return
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
     launcher = build_sqrtsoftplus_topk_module(
-        experts,
-        topk,
-        num_valid_rows is not None,
-        float(routed_scaling_factor),
-        bool(need_renorm),
+        experts, topk, num_valid_rows is not None, bool(need_renorm)
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
     # One launcher a GPU: a FlyDSL build is loaded on the GPU that first ran it.
-    exe = _launcher_on(launcher, gating_output.device.index)
+    exe = _launcher_on(launcher, device)
     _run_compiled(
         exe,
         gating_output.data_ptr(),
@@ -119,6 +131,9 @@ def sqrtsoftplus_topk(
         nvr.data_ptr(),
         gating_output.stride(0) if rows > 1 else experts,
         topk_indices.stride(0) if rows > 1 else topk,
+        # A runtime FP32 argument, as the HIP kernel takes it: any value, -0.0,
+        # +-Inf and NaN included, shares one build.
+        float(routed_scaling_factor),
         rows,
         current_stream_arg(gating_output.device),
     )
