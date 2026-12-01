@@ -27,7 +27,7 @@ import struct
 
 import torch
 
-from aiter import logger
+from aiter import dtypes, logger
 from aiter.jit.core import AITER_CONFIGS
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
@@ -258,6 +258,41 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
     if err is not None:
         raise ValueError(f"mxfp8_qkv_norm_rope_nvfp4_insert: {err}")
     n = chain_heads(nq, nkv, niq) * hd
+    # Raw pointers: every operand on x's device, and the three tables int64 (the
+    # kernel reads an entry as the low dword of an int64 and stores K/V/index rows
+    # at (slot >> 7) * page stride, so an int32 table writes outside the pools).
+    tables = {
+        "positions": positions,
+        "slot_mapping": slot_mapping,
+        "index_slot_mapping": index_slot_mapping,
+    }
+    norms = (q_norm_weight, k_norm_weight, index_q_norm_weight, index_k_norm_weight)
+    operands = (
+        x_scale, w, w_scale, *norms, cos_sin_cache, *tables.values(), k_cache,
+        v_cache, k_scale, v_scale, index_cache, index_scale, q_out, index_q_out,
+    )  # fmt: skip
+    if any(t.device != x.device for t in (*operands, qkv_out) if t is not None):
+        raise ValueError("mxfp8_qkv_norm_rope_nvfp4_insert: tensors not on x's device")
+    for name, t in tables.items():
+        if t.dtype != torch.int64 or not t.is_contiguous() or t.numel() < m:
+            raise ValueError(
+                f"mxfp8_qkv_norm_rope_nvfp4_insert: {name} needs {m} contiguous int64"
+            )
+    e8m0 = (torch.uint8, dtypes.fp8_e8m0)
+    if (
+        x.dtype != torch.float8_e4m3fn
+        or w.dtype != torch.float8_e4m3fn
+        or x_scale.dtype not in e8m0
+        or w_scale.dtype not in e8m0
+        or any(
+            t.dtype != torch.bfloat16 or not t.is_contiguous() or t.numel() < hd
+            for t in norms
+        )
+    ):
+        raise ValueError(
+            "mxfp8_qkv_norm_rope_nvfp4_insert: dtypes (e4m3 x / w, e8m0 scales, "
+            "bf16 norm weights)"
+        )
     cfg = tuple(config or mxfp8_qkv_chain_config(m, nq, nkv, hd, rot, kdim, niq) or ())
     if len(cfg) != len(_CFG_COLS) or chain_config_error(kdim, *cfg[:8]) is not None:
         raise ValueError(f"mxfp8_qkv_norm_rope_nvfp4_insert: no config for M={m}")
@@ -288,6 +323,10 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
         or index_cache.stride()[1:] != (hd // 2, 1)
         or index_scale.stride()[1:] != (hd // 16, 1)
         or any(v % 2 for v in even)
+        or any(
+            t.element_size() != 1
+            for t in (k_cache, v_cache, k_scale, v_scale, index_cache, index_scale)
+        )
     ):
         raise ValueError("mxfp8_qkv_norm_rope_nvfp4_insert: NVFP4 row-layout caches")
     if (
@@ -301,6 +340,14 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
         or cos_sin_cache.shape[1] != rot
         or not cos_sin_cache.is_contiguous()
         or eps < 2.0**-126  # v_rsq_f32 without ocml's denormal scaling
+        or (
+            qkv_out is not None
+            and (
+                qkv_out.dtype != torch.bfloat16
+                or not qkv_out.is_contiguous()
+                or tuple(qkv_out.shape) != (m, n)
+            )
+        )
     ):
         raise ValueError("mxfp8_qkv_norm_rope_nvfp4_insert: outputs / rope / eps")
     tile_m, ks = cfg[0], cfg[2]

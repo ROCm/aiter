@@ -153,6 +153,19 @@ def test_chain_gate():
         assert not ok(64, *m3)
 
 
+def test_operand_checks():
+    """An int32 slot_mapping (the kernel reads int64 slots) raises ValueError
+    before the launch; CPU tensors, so it runs on every CI runner."""
+    c = make_case(4, 2, 3, 2, 120, 1152, pages=1)
+    c["slots"] = c["slots"].int()
+    try:
+        run_fused(c, c["pools"]())
+    except ValueError as e:
+        assert "slot_mapping" in str(e), e
+        return
+    raise AssertionError("int32 slot_mapping accepted")
+
+
 def main():
     parser = argparse.ArgumentParser(description="fused MXFP8 QKV chain (gfx1250)")
     parser.add_argument(
@@ -161,6 +174,7 @@ def main():
     )  # fmt: skip
     args = parser.parse_args()
     test_chain_gate()
+    test_operand_checks()
     if get_gfx_runtime() != "gfx1250":
         aiter.logger.warning("the fused QKV chain runs on gfx1250 only; skipping")
         return
