@@ -96,7 +96,14 @@ def _gfx11_strides(t: torch.Tensor) -> tuple[int, int]:
 
 
 def _gfx11_config(
-    arch: str, seq_q: int, seq_kv: int, num_heads: int, head_dim: int
+    arch: str,
+    seq_q: int,
+    seq_kv: int,
+    num_heads: int,
+    head_dim: int,
+    *,
+    batch: int,
+    causal: bool,
 ) -> tuple[int, int, int | None]:
     """(num_waves, block_n, head_group) for the gfx11 kernel.
 
@@ -105,9 +112,25 @@ def _gfx11_config(
     live at once: 1.02x-1.10x with seq_q and seq_kv of 4096 or more. Short
     sequences, short K/V (cross-attention), head_dim below 128 and head_dim
     160 / 256 measured flat or slower with it, so they keep (16, 32, all heads).
+
+    On gfx1100 (96 CUs) the same long head_dim-128 attention runs faster with
+    128-row query blocks (8 waves), 1.04x-1.35x, all heads walked together;
+    from 512 query blocks (batch x heads x 512-row blocks) 512-row blocks are
+    faster still, 1.17x-1.20x, where 128-row blocks give 1.07x-1.10x. Between
+    96 and 300 blocks the 512-row blocks swing from 0.80x to 1.25x with the
+    block count, so they are not used there. Non-causal attention takes the
+    gfx1100 configs only when the K/V length is not a multiple of 32: the
+    256-row build loses about a fifth on the K/V tail block, while at K/V
+    lengths that are multiples of 32 the 128-row blocks measured up to 9%
+    slower and the 512-row ones up to 12% slower, so those keep
+    (16, 32, all heads).
     """
-    if arch == "gfx1151" and head_dim == 128 and min(seq_q, seq_kv) >= 4096:
+    long_128 = head_dim == 128 and min(seq_q, seq_kv) >= 4096
+    if arch == "gfx1151" and long_128:
         return 32, 32, max(g for g in range(1, 9) if num_heads % g == 0)
+    if arch == "gfx1100" and long_128 and (causal or seq_kv % 32 != 0):
+        blocks = batch * num_heads * -(-seq_q // 512)
+        return (32 if blocks >= 512 else 8), 32, None
     return 16, 32, None
 
 
@@ -218,7 +241,13 @@ def flash_attn_func_gfx11(
         )
 
     num_waves, block_n, head_group = _gfx11_config(
-        arch, seq_q, seq_kv, num_heads, head_dim
+        arch,
+        seq_q,
+        seq_kv,
+        num_heads,
+        head_dim,
+        batch=batch,
+        causal=causal,
     )
     with torch.cuda.device(q.device.index):
         launch_stream = (

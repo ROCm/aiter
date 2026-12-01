@@ -1355,11 +1355,18 @@ def test_flydsl_fmha_gfx11_rejects_fp8():
 
 
 def test_flydsl_fmha_gfx11_config():
-    """Long head_dim-128 attention on gfx1151 takes the measured faster config."""
-    config = flydsl_fmha_gfx11._gfx11_config
-    # Wan2.1: 12 heads; head_group is the largest divisor of num_heads up to 8.
+    """Long head_dim-128 attention on gfx1151 and gfx1100 takes the measured
+    faster configs; everything else keeps (16, 32, all heads)."""
+
+    def config(arch, seq_q, seq_kv, num_heads, head_dim, batch=1, causal=False):
+        return flydsl_fmha_gfx11._gfx11_config(
+            arch, seq_q, seq_kv, num_heads, head_dim, batch=batch, causal=causal
+        )
+
+    # gfx1151. Wan2.1: 12 heads; head_group is the largest divisor of num_heads up to 8.
     assert config("gfx1151", 32760, 32760, 12, 128) == (32, 32, 6)
     assert config("gfx1151", 38181, 38181, 56, 128) == (32, 32, 8)
+    assert config("gfx1151", 4096, 4096, 32, 128, causal=True) == (32, 32, 8)
     # Short K/V, small heads, short sequences and other gfx11 targets keep the default.
     assert config("gfx1151", 32760, 512, 12, 128) == (16, 32, None)
     assert config("gfx1151", 4096, 4096, 8, 40) == (16, 32, None)
@@ -1367,7 +1374,33 @@ def test_flydsl_fmha_gfx11_config():
     # head_dim 160 / 256 measured slower with the long config.
     assert config("gfx1151", 8192, 8192, 16, 160) == (16, 32, None)
     assert config("gfx1151", 8192, 8192, 8, 256) == (16, 32, None)
-    assert config("gfx1100", 32760, 32760, 12, 128) == (16, 32, None)
+    assert config("gfx1103", 32760, 32760, 12, 128) == (16, 32, None)
+
+    # gfx1100: 128-row blocks (8 waves); 512-row blocks from 512 query blocks.
+    # Wan2.1 / Wan2.2 self-attention: K/V tail block, 768 / 1296 blocks.
+    assert config("gfx1100", 32760, 32760, 12, 128) == (32, 32, None)
+    assert config("gfx1100", 27280, 27280, 24, 128) == (32, 32, None)
+    # Causal: 256 blocks; 64 blocks; 512 blocks; batch counts (2 x 16 x 16).
+    assert config("gfx1100", 4096, 4096, 32, 128, causal=True) == (8, 32, None)
+    assert config("gfx1100", 4096, 4096, 8, 128, causal=True) == (8, 32, None)
+    assert config("gfx1100", 8192, 8192, 32, 128, causal=True) == (32, 32, None)
+    assert config("gfx1100", 8192, 8192, 16, 128, batch=2, causal=True) == (
+        32,
+        32,
+        None,
+    )
+    # Non-causal: only a K/V length that is not a multiple of 32 leaves the default.
+    assert config("gfx1100", 4096, 4096, 32, 128) == (16, 32, None)
+    assert config("gfx1100", 32768, 32768, 16, 128) == (16, 32, None)
+    assert config("gfx1100", 4120, 4120, 32, 128) == (8, 32, None)
+    assert config("gfx1100", 32760, 32760, 8, 128) == (32, 32, None)
+    assert config("gfx1100", 4096, 4120, 32, 128) == (8, 32, None)
+    assert config("gfx1100", 4120, 4096, 32, 128) == (16, 32, None)
+    # Cross-attention, short sequences and other head_dims keep the default.
+    assert config("gfx1100", 32760, 512, 12, 128) == (16, 32, None)
+    assert config("gfx1100", 2048, 2048, 32, 128, causal=True) == (16, 32, None)
+    assert config("gfx1100", 4096, 4096, 32, 64, causal=True) == (16, 32, None)
+    assert config("gfx1100", 4120, 4120, 16, 256) == (16, 32, None)
 
 
 @_gfx11_only
