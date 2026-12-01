@@ -730,6 +730,22 @@ def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
     assert len(errors) == 1 and "_UndeclaredSourceError" in errors[0], errors
 
 
+def test_entries_share_flydsls_cache_directory(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    # By default under FlyDSL's own cache directory, read at each call.
+    monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "fly"))
+    assert aot_cache.cache_root() == tmp_path / "fly" / "aot"
+    cache = aot_cache.FlyDSLAotCache("test_cache_root")
+    assert cache.directory().parent.parent == tmp_path / "fly" / "aot"
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "late"))
+    assert aot_cache.cache_root() == tmp_path / "late" / "aot"
+    # AITER_FLYDSL_AOT_CACHE_DIR still overrides it.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "own"))
+    assert aot_cache.cache_root() == tmp_path / "own"
+
+
 def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache
 

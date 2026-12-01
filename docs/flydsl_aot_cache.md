@@ -357,11 +357,19 @@ Modes, set with `AITER_FLYDSL_AOT_CACHE`:
   `export_to_c` is deterministic, so a mismatch always means the key or the
   fingerprint missed an input. Use it in CI and after FlyDSL bumps.
 
-The cache root is `AITER_FLYDSL_AOT_CACHE_DIR`, or by default `flydsl_aot`
-in aiter's JIT directory (`get_user_jit_dir()`: `AITER_JIT_DIR`, else
-`aiter/jit/` when writable, else `~/.aiter/jit/`). Entries a
-`PREBUILD_KERNELS` build writes therefore stay with the package tree, as its
-JIT modules do, and a container image that copies the tree carries them.
+The cache root is `AITER_FLYDSL_AOT_CACHE_DIR`, or by default `aot` in
+FlyDSL's own cache directory (`FLYDSL_RUNTIME_CACHE_DIR`, else
+`~/.flydsl/cache`), so the entries and FlyDSL's JIT artifacts share one
+directory. A `PREBUILD_KERNELS` build writes both to `aiter/jit/flydsl_cache`,
+and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
+the entries ship with the package and a container image that copies the tree
+carries them:
+
+```
+aiter/jit/flydsl_cache/
+├── <kernel function>/<key>.pkl        FlyDSL JIT artifacts
+└── aot/<fingerprint>/<cache>/<digest>.{o,json}   export_to_c entries
+```
 
 ### 4.3 Launching
 
