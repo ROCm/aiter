@@ -2459,6 +2459,11 @@ def _store_o_lse(
             has_old = lse_old2 > _neg_inf
             if carry_ok is not None:
                 has_old = has_old & carry_ok
+                # A raw split part (carry_ok false) must not take its rescale point from a
+                # state it does not fold in: with the old LSE >~128 (log2) above the part's,
+                # exp2(m - mx) goes subnormal, 1/tot overflows, the part's O is stored as
+                # inf, and the split merge's zero weight turns it into NaN.
+                lse_old2 = fx.Float32(has_old.select(lse_old2, _neg_inf))
             has_cur = d_final > _zero
             lse_cur2 = fx.Float32(has_cur.select(m_final + fx.log2(d_final), _neg_inf))
             mx = fx.Float32((lse_cur2 > lse_old2).select(lse_cur2, lse_old2))
