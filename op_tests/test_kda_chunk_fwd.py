@@ -324,6 +324,85 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     return ret
 
 
+EMPTY_SEQ_LENS = (0, 700, 0, 65, 1, 130, 0)
+EMPTY_SEQ_ROUTES = ("k5", "reg", "fused", "affine")
+
+
+@benchmark()
+def test_kda_chunk_fwd_empty_seq(h, d, route, with_state):
+    """Varlen batch with zero-length sequences at the start, in the middle and
+    at the end, on every recurrence route (``affine`` is dense only, so a varlen
+    call falls back to ``k5``). The outputs of the non-empty sequences match the
+    fp32 reference run per sequence; an empty sequence's final state is its
+    initial state (zeros without one)."""
+    from aiter.ops.flydsl.kda_chunk_fwd import chunk_kda_fwd_flydsl
+
+    lens = EMPTY_SEQ_LENS
+    n, t = len(lens), sum(lens)
+    scale = d**-0.5
+    x, kw = make_inputs(1, t, h, d, dtypes.bf16, "kimi")
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    h0 = torch.randn(n, h, d, d, generator=gen) * 0.1 if with_state else None
+    bounds = [0]
+    for ln in lens:
+        bounds.append(bounds[-1] + ln)
+    cu = torch.tensor(bounds, dtype=torch.int32)
+
+    o_ref = torch.zeros(1, t, h, d, dtype=dtypes.fp32)
+    s_ref = torch.zeros(n, h, d, d, dtype=dtypes.fp32)
+    for i, ln in enumerate(lens):
+        if ln == 0:
+            if with_state:
+                s_ref[i] = h0[i]
+            continue
+        a, b = bounds[i], bounds[i + 1]
+        o_i, s_i = run_torch(
+            **{nm: x[nm][:, a:b] for nm in ("q", "k", "v", "g", "beta")},
+            **kw,
+            scale=scale,
+            initial_state=h0[i : i + 1] if with_state else None,
+        )
+        o_ref[:, a:b] = o_i
+        s_ref[i] = s_i[0]
+
+    cfg = {"k5_bv": 64, "diag_mfma": True, "out_bv": 128, "rec": route}
+    o, fs = chunk_kda_fwd_flydsl(
+        **x,
+        **kw,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        cu_seqlens=cu,
+        config=cfg,
+    )
+    assert torch.isfinite(o).all(), f"{route}: o not finite"
+    assert torch.isfinite(fs).all(), f"{route}: final state not finite"
+    err = checkAllclose(
+        o_ref,
+        o.to(dtypes.fp32),
+        rtol=2e-2,
+        atol=2e-2,
+        tol_err_ratio=1e-3,
+        msg=f"{route}: empty-seq varlen o vs fp32 [h={h} state={with_state}]",
+    )
+    s_err = checkAllclose(
+        s_ref,
+        fs.to(dtypes.fp32),
+        rtol=2e-2,
+        atol=2e-2,
+        tol_err_ratio=1e-3,
+        msg=f"{route}: empty-seq varlen final state vs fp32 [h={h} state={with_state}]",
+    )
+    assert err <= 1e-3, f"{route}: o {err:.2%} outside rtol/atol"
+    assert s_err <= 1e-3, f"{route}: final state {s_err:.2%} outside rtol/atol"
+    for i, ln in enumerate(lens):
+        if ln == 0:
+            assert torch.equal(fs[i], s_ref[i]), (
+                f"{route}: empty sequence {i} final state differs from its initial state"
+            )
+    return {"gfx": get_gfx_runtime(), "o err": err, "state err": s_err}
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -417,6 +496,16 @@ def main():
         ]
         aiter.logger.info(
             "kda chunk fwd intermediates (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
+        )
+        df = [
+            test_kda_chunk_fwd_empty_seq(h, d, route, with_state)
+            for route, h, d, with_state in itertools.product(
+                EMPTY_SEQ_ROUTES, args.heads, args.head_dim, (False, True)
+            )
+        ]
+        aiter.logger.info(
+            "kda chunk fwd empty-sequence varlen (markdown):\n%s",
             pd.DataFrame(df).to_markdown(index=False),
         )
 

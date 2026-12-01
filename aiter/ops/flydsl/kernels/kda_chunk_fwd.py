@@ -1286,7 +1286,11 @@ def compile_recurrence(
                     _ld_vec(cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF)
                 )
             end = t0 + BT
-            last = clamp((end < T_loc).select(end, T_loc) - 1)
+            # An empty sequence has no last row: clamp(-1) keeps -1 (-1 < 0 == T_loc)
+            # and the gk load would read before the tensor.
+            last = (T_loc > 0).select(
+                clamp((end < T_loc).select(end, T_loc) - 1), fx.Int32(0)
+            )
             out.append(_ld_vec(cpf4, fx.slice(gk3, (last, g_q, None)), 4, fx.Float32))
             if const_expr(fuse_output):
                 for e in range_constexpr(NVT):
