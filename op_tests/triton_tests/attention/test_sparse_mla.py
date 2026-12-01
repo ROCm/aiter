@@ -772,3 +772,141 @@ def test_gfx942_pp_fallback(case, monkeypatch):
         block=64 if case == "paged_pitch" else None,
     )
     assert routed and not any(routed)
+
+
+@pytest.mark.parametrize("case", ["sentinels"])
+def test_gfx942_pp_fallback_sentinels(case, monkeypatch):
+    """has_invalid asks for -1 handling, which the ping-pong kernel does not do: the call
+    stays on the Gluon kernel even with no -1 in the stream."""
+    _skip_unless_gfx942()
+    routed = _spy_pp_route(monkeypatch)
+    _run_and_check(
+        "bf16", C=512, H=16, topk=1024, ragged=False, rope=0, has_invalid=True
+    )
+    assert routed and not any(routed)
+
+
+@pytest.mark.parametrize("case", ["same_shape", "wider"])
+def test_gfx942_pp_out(case, monkeypatch):
+    """A caller's out: [C, 16, 512] contiguous routes and is written in place; a wider
+    buffer stays on the Gluon kernel, which writes its leading 512 columns only."""
+    _skip_unless_gfx942()
+    routed = _spy_pp_route(monkeypatch)
+    sm = KV_LORA**-0.5
+    q, kv, idx, ptr = _pp_case(512, 1024)
+    width = KV_LORA if case == "same_shape" else KV_LORA + 128
+    out = torch.full((512, 16, width), 7.0, dtype=torch.bfloat16, device="cuda")
+    res, _ = sparse_mla_fwd(q, kv, ptr, idx, sm, qk_rope_head_dim=0, out=out)
+    assert routed == [case == "same_shape"]
+    assert res.data_ptr() == out.data_ptr()
+    e = rel_err(out[..., :KV_LORA], reference(q, kv, idx, ptr, sm))
+    assert e < 2e-2, f"{case}: rel-err {e:.3e}"
+    if case == "wider":
+        assert (out[..., KV_LORA:] == 7.0).all(), "columns past kv_lora_rank changed"
+
+
+@pytest.mark.parametrize("case", ["scale", "repeat"])
+def test_gfx942_pp_route_options(case, monkeypatch):
+    """scale: a non-default softmax_scale reaches the kernel; repeat: two identical
+    calls give identical bits (no atomics, no run-to-run order change)."""
+    _skip_unless_gfx942()
+    routed = _spy_pp_route(monkeypatch)
+    sm = 0.05 if case == "scale" else KV_LORA**-0.5
+    q, kv, idx, ptr = _pp_case(512, 1024)
+    out, _ = sparse_mla_fwd(q, kv, ptr, idx, sm, qk_rope_head_dim=0)
+    assert routed == [True]
+    e = rel_err(out, reference(q, kv, idx, ptr, sm))
+    assert e < 2e-2, f"{case}: rel-err {e:.3e}"
+    if case == "repeat":
+        again, _ = sparse_mla_fwd(q, kv, ptr, idx, sm, qk_rope_head_dim=0)
+        assert torch.equal(out, again)
+
+
+def test_gfx942_pp_graph_capture(monkeypatch):
+    """Proving the CSR uniform syncs on the device, so under CUDA graph capture the route
+    steps aside and the captured call is the Gluon kernel; replay is correct."""
+    _skip_unless_gfx942()
+    routed = _spy_pp_route(monkeypatch)
+    sm = KV_LORA**-0.5
+    q, kv, idx, ptr = _pp_case(512, 1024)
+    out = torch.empty_like(q)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):  # warm up off the capture: compiles, allocations
+        sparse_mla_fwd(q, kv, ptr, idx, sm, qk_rope_head_dim=0, out=out)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sparse_mla_fwd(q, kv, ptr, idx, sm, qk_rope_head_dim=0, out=out)
+    assert routed == [True, False], routed  # the warm-up routed, the capture did not
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    e = rel_err(out, reference(q, kv, idx, ptr, sm))
+    assert e < 2e-2, f"graph replay: rel-err {e:.3e}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["fp16_q", "fp16_kv", "heads", "head_dim", "strided_q", "topk_not_32", "out_shape",
+     "strided_out", "scale_zero", "scale_inf", "sink_size"],
+)  # fmt: skip
+def test_gfx942_pp_contract_rejected(case):
+    """The ping-pong kernel's public entry refuses inputs outside its contract, with a
+    ValueError, instead of launching on them."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_fwd_flydsl
+
+    C, H, topk = 8, 16, 64
+    dev, bf16 = "cuda", torch.bfloat16
+    q = torch.randn(C, H, KV_LORA, device=dev).to(bf16)
+    kv = torch.randn(1024, KV_LORA, device=dev).to(bf16)
+    idx = torch.randint(0, 1024, (C * topk,), device=dev, dtype=torch.int32)
+    kw = {}
+    if case == "fp16_q":
+        q = q.half()
+    elif case == "fp16_kv":
+        kv = kv.half()
+    elif case == "heads":
+        q = q[:, :8].contiguous()
+    elif case == "head_dim":
+        q = torch.randn(C, H, KV_LORA + 64, device=dev).to(bf16)
+    elif case == "strided_q":
+        q = torch.randn(H, C, KV_LORA, device=dev).to(bf16).transpose(0, 1)
+    elif case == "topk_not_32":
+        idx = idx[: C * 48]
+    elif case == "out_shape":
+        kw["out"] = torch.empty(C, H, KV_LORA + 64, device=dev, dtype=bf16)
+    elif case == "strided_out":
+        kw["out"] = torch.empty(H, C, KV_LORA, device=dev, dtype=bf16).transpose(0, 1)
+    elif case == "scale_zero":
+        kw["softmax_scale"] = 0.0
+    elif case == "scale_inf":
+        kw["softmax_scale"] = float("inf")
+    elif case == "sink_size":
+        kw["attn_sink"] = torch.zeros(8, device=dev)
+    with pytest.raises(ValueError):
+        sparse_mla_pp_fwd_flydsl(q, kv, idx, **kw)
+
+
+@pytest.mark.parametrize(
+    "tokens,kv_rows,topk,expected",
+    [
+        (1024, (1 << 22) - 1, 2048, True),  # the largest pool: slot * 512 < 2^31
+        (1024, 1 << 22, 2048, False),
+        ((1 << 18) - 1, 4096, 32, True),  # the most tokens: token * 16 * 512 < 2^31
+        (1 << 18, 4096, 32, False),
+        (1024, 4096, (1 << 20) - 32, True),  # index span: T * topk * 4 <= 2^32 - 1
+        (1024, 4096, 1 << 20, False),
+    ],
+)
+def test_gfx942_pp_supported_bounds(tokens, kv_rows, topk, expected):
+    """The int32-offset limits of sparse_mla_pp_supported, on meta tensors (no memory):
+    past them sparse_mla_fwd keeps the Gluon kernel."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_supported
+
+    q = torch.empty(tokens, 16, KV_LORA, dtype=torch.bfloat16, device="meta")
+    kv = torch.empty(kv_rows, KV_LORA, dtype=torch.bfloat16, device="meta")
+    assert sparse_mla_pp_supported(q, kv, tokens * topk) is expected
