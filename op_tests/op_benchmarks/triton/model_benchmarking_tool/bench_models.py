@@ -16,7 +16,17 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from triton.runtime.errors import OutOfResources
 
-from aiter.ops.triton.gated_delta_net import fused_gdn_prefill_qkvz as gdn_prefill
+# Import the constants from the submodule by its dotted path. Importing the module
+# object from the package (``from ...gated_delta_net import fused_gdn_prefill_qkvz``)
+# returns the function of the same name that the package ``__init__`` re-exports.
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _HEAD_DIM as GDN_PREFILL_HEAD_DIM,
+    _K_HEADS as GDN_PREFILL_K_HEADS,
+    _MAX_BATCH as GDN_PREFILL_MAX_BATCH,
+    _MAX_TOKENS as GDN_PREFILL_MAX_TOKENS,
+    _MIN_TOKENS as GDN_PREFILL_MIN_TOKENS,
+    _V_HEADS as GDN_PREFILL_V_HEADS,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from op_tests.op_benchmarks.triton.bench_attn_res import main as bench_attn_res_main
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
@@ -795,10 +805,10 @@ class GatedDeltaNetKernelHandler(KernelHandler):
                 f"this shape has dqk={dqk}, dv={dv}"
             )
         supported = (
-            gdn_prefill._K_HEADS,
-            gdn_prefill._V_HEADS,
-            gdn_prefill._HEAD_DIM,
-            gdn_prefill._HEAD_DIM,
+            GDN_PREFILL_K_HEADS,
+            GDN_PREFILL_V_HEADS,
+            GDN_PREFILL_HEAD_DIM,
+            GDN_PREFILL_HEAD_DIM,
         )
         if (hk, hv, dqk, dv) == supported:
             return None
@@ -832,8 +842,8 @@ class GatedDeltaNetKernelHandler(KernelHandler):
             raise ValueError(
                 "The fused prefill kernel has no tile for "
                 f"batch={self._batch_size}, tokens={self._M}. It covers "
-                f"{gdn_prefill._MIN_TOKENS}-{gdn_prefill._MAX_TOKENS} tokens "
-                f"and batch <= {gdn_prefill._MAX_BATCH}."
+                f"{GDN_PREFILL_MIN_TOKENS}-{GDN_PREFILL_MAX_TOKENS} tokens "
+                f"and batch <= {GDN_PREFILL_MAX_BATCH}."
             )
         values = lines[-1].split()
         # Prefill rows: batch, seqlen, tokens, tile, us, Mtok/s, TB/s, %peak.
