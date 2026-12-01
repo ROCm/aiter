@@ -14,21 +14,33 @@ with ``{{``/``}}`` (extra nested scopes) and launches kernels with
 collide with that literal text, so we rebind them to ``[[ ]]`` / ``[% %]`` /
 ``[# #]``. Those three sequences never occur in any generated OPUS source, so
 the templates can carry C++ through verbatim with no brace-escaping.
+
+``jinja2`` itself is imported on first template build, not at module import:
+the arch modules are also read for their name maps alone (e.g.
+``gen_co/build_co.py --help`` imports them but never renders), so a
+stdlib-only interpreter (``python3 -S``) must be able to import this module
+without jinja2 installed.
 """
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from jinja2.environment import Template
+if TYPE_CHECKING:  # pragma: no cover - import for type checkers only
+    from jinja2 import Environment
+    from jinja2.environment import Template
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 
-template_env = None
+template_env: "Environment | None" = None
 
 
-def get_template(template_name: str) -> Template:
+def get_template_env() -> "Environment":
+    """Build the shared Environment on first use (deferring the jinja2
+    import so stdlib-only callers never load it)."""
     global template_env
     if template_env is None:
+        from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
         template_env = Environment(
             loader=FileSystemLoader(str(_TEMPLATES_DIR)),
             undefined=StrictUndefined,
@@ -41,7 +53,11 @@ def get_template(template_name: str) -> Template:
             comment_start_string="[#",
             comment_end_string="#]",
         )
-    return template_env.get_template(template_name)
+    return template_env
+
+
+def get_template(template_name: str) -> "Template":
+    return get_template_env().get_template(template_name)
 
 
 def stream(template_name: str, output_file, **ctx) -> None:
