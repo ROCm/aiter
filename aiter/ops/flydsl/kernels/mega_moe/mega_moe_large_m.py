@@ -10,6 +10,7 @@ mega_moe_config.LARGE_M_MTPRS.
 
 import functools
 import hashlib
+import os
 from enum import IntEnum
 
 import flydsl.compiler as flyc
@@ -80,6 +81,8 @@ from .mega_moe_stage1 import (
 )
 from .mega_moe_stage2 import (
     _SC0_SC1_CACHE,
+    _LdsTable,
+    _fp8_quant_1x32_lean,
     Stage2Meta,
     _stage2_lds_bytes,
     p2p_scatter_epilog,
@@ -95,6 +98,34 @@ from .weights import (
     contiguous_weights,
     weight_spec,
 )
+
+
+# L7 pre_reduce diagnostics: bounded waits that log (code, a0, a1, value) to the queue buffer's debug words.
+_L7_DBG = os.environ.get("AITER_MEGA_L7_DBG", "0") == "1"
+# Debug only: 8 = the reduced rows are not sent (timing probe; the output is then wrong).
+_L7_BIS = int(os.environ.get("AITER_MEGA_L7_BIS", "0"))
+
+
+@flyc.jit
+def _l7_spin(addr, val, gt, dbg, code, a0, a1):
+    """Spin until the i32 at ``addr`` is > val (gt) or == val; past ~0.5 s log it to ``dbg`` and give up."""
+    t0 = comm_ops.memrealtime()
+    cur = fx.Int32(comm_ops.load_i32_acquire(addr))
+    done = (cur > fx.Int32(val)) if const_expr(gt) else (cur == fx.Int32(val))
+    late = fx.Int32(0)
+    while (~done) & (late == fx.Int32(0)):
+        cur = fx.Int32(comm_ops.load_i32_acquire(addr))
+        done = (cur > fx.Int32(val)) if const_expr(gt) else (cur == fx.Int32(val))
+        late = ((comm_ops.memrealtime() - t0) > fx.Int64(50000000)).select(fx.Int32(1), fx.Int32(0))
+    if late != fx.Int32(0):
+        slot = fx.Int32(comm_ops.atomic_add_agent(dbg, fx.Int32(1)))
+        if slot < fx.Int32(64):
+            rec = dbg + fx.Int64(64) + fx.Int64(slot) * fx.Int64(16)
+            comm_ops.store_i32_global(rec, fx.Int32(code))
+            comm_ops.store_i32_global(rec + fx.Int64(4), fx.Int32(a0))
+            comm_ops.store_i32_global(rec + fx.Int64(8), fx.Int32(a1))
+            comm_ops.store_i32_global(rec + fx.Int64(12), cur)
+    return cur
 
 
 class DispatchSlot(IntEnum):
@@ -1442,7 +1473,7 @@ _BUFFER_OFFSET_ABI_BYTES = 1 << 31
 # fmt: off
 def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM, BN, BK, NW=4,
     a_dtype="fp8", recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none",
-    publish=False, meta_rows=None):
+    publish=False, meta_rows=None, xlist_rows=0):
 # fmt: on
     """Validate one Stage2 single-unit geometry and derive its LDS layout and transport sizes."""
     if NW not in (4, 8):
@@ -1466,7 +1497,9 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
     lds_weight_off = lds_packed_off + meta_rows * 4
     lds_peer_off = lds_weight_off + meta_rows * 4
     lds_flag_off = lds_peer_off + npes * 8
-    lds_bytes = lds_flag_off + (16 if publish else 0)
+    # L7 pre_reduce: a counter word and xlist_rows entries of the tokens this unit's closer completed.
+    lds_xlist_off = lds_flag_off + (16 if publish else 0)
+    lds_bytes = lds_xlist_off + ((int(xlist_rows) + 1) * 4 if xlist_rows else 0)
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
     _row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant_type)
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
@@ -1476,7 +1509,7 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
         "is_f8": is_f8, "aStages": aStages, "KH_TILE_A": KH_TILE_A,
         "compute_lds_bytes": compute_lds_bytes, "lds_packed_off": lds_packed_off,
         "lds_weight_off": lds_weight_off, "lds_peer_off": lds_peer_off, "lds_flag_off": lds_flag_off,
-        "lds_bytes": lds_bytes, "recv_cap": _recv_cap, "comb_inp_nbytes": _comb_inp_nbytes,
+        "lds_xlist_off": lds_xlist_off, "lds_bytes": lds_bytes, "recv_cap": _recv_cap, "comb_inp_nbytes": _comb_inp_nbytes,
         "row_nbytes": _row_nbytes, "log2_max_tok": max_tok.bit_length() - 1, "mask_max_tok": max_tok - 1,
         "N_OUT": model_dim, "NW": NW,
     }
@@ -1487,7 +1520,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False):
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, tok_bits=False):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -1511,7 +1544,9 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     c = derive_stage2_emit_constants(model_dim=model_dim, topk=topk, npes=npes,
         max_tok=max_tok, experts=experts, BM=BM, BN=BN, BK=BK, NW=NW, a_dtype=a_dtype,
         recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, g2_bf16_lds=g2_bf16_lds,
-        p2p_quant_type=p2p_quant_type, publish=publish, meta_rows=BM + FOLD)
+        p2p_quant_type=p2p_quant_type, publish=publish, meta_rows=BM + FOLD,
+        xlist_rows=(BM + FOLD) if (tok_bits and publish) else 0)
+    lds_xlist_off = c["lds_xlist_off"]
     is_f8, aStages, KH_TILE_A = c["is_f8"], c["aStages"], c["KH_TILE_A"]
     if g2_as_lds:
         # The A-scale copy sits past the A slots, inside the epilogue's C region (dead during the K-loop).
@@ -1581,6 +1616,10 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         # The caller's next claim goes out ahead of the drain: its RMW returns while the peer stores retire.
         if const_expr(claim_ahead is not None):
             claim_ahead()
+        if const_expr(tok_bits):
+            # L7: this unit's list of completed tokens starts empty (read by the caller after the publish).
+            if tx_i32 == fx.Int32(0):
+                fx.ptr_store(fx.Int32(0), _LdsTable(lds_base_i32, lds_xlist_off, T.i32, 4) + 0)
         # The peer payload/scale stores are cache-19 write-through (system coherent), so each
         # wave only has to drain them and order them at workgroup scope before the barrier; an
         # agent-scope release here would write back the whole L2 once per (m, n) unit.
@@ -1617,9 +1656,27 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 valid = (t < fx.Int32(_recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
                 if valid:
                     peer_ready = ptr_buf_tensor(addr_p2p_tok_ready, fx.Int64)[dest_pe]
-                    comm_ops.atomic_add_system(
-                        peer_ready + fx.Int64(dest_lid) * fx.Int64(4), fx.Int32(1)
-                    )
+                    if const_expr(tok_bits):
+                        # L7 pre_reduce: the arrival is the slot's bit, so the word holds the set of slots that
+                        # arrived (each (token, slot) row closes once: the add is an or). A row bound for another
+                        # rank lands in this rank's mask block (table entry != the real one, npes entries on); the
+                        # closer that completes the token's expected mask (the owner wrote it at max_tok words on)
+                        # lists the token in LDS for its unit to reduce and send right after this publish.
+                        x_bit = fx.Int32(1) << s
+                        x_old = fx.Int32(comm_ops.atomic_add_system(
+                            peer_ready + fx.Int64(dest_lid) * fx.Int64(4), x_bit))
+                        x_real = ptr_buf_tensor(addr_p2p_tok_ready, fx.Int64)[dest_pe + fx.Int32(npes)]
+                        if peer_ready != x_real:
+                            x_exp = comm_ops.load_i32_system(peer_ready + fx.Int64(max_tok * 4), dest_lid)
+                            if (x_old | x_bit) == x_exp:
+                                # This row completed the token here: the unit reduces and sends it next.
+                                x_l = _LdsTable(lds_base_i32, lds_xlist_off, T.i32, 4)
+                                x_pos = fx.Int32(fx.atomic_add(x_l + 0, fx.Int32(1), syncscope="workgroup"))
+                                fx.ptr_store((dest_pe << fx.Int32(24)) | dest_lid, x_l + (x_pos + fx.Int32(1)))
+                    else:
+                        comm_ops.atomic_add_system(
+                            peer_ready + fx.Int64(dest_lid) * fx.Int64(4), fx.Int32(1)
+                        )
 
     # fmt: off
     @flyc.jit
@@ -1860,6 +1917,10 @@ def large_m_kernel_specs(
         c_spec += (("tok_wait", True),)
     if k2.route_i8:
         c_spec += (("route_i8", True),)
+    if k2.pre_reduce:
+        # L7: remote GEMM2 rows are staged rank-locally and leave summed, one row per (token, rank).
+        assert npes > 1 and topk <= 8 and k2.epi_lean
+        c_spec += (("xred", int(dict(s2_spec).get("p2p_row_nbytes", row_nbytes))),)
     # fmt: on
     return s2_spec, c_spec
 
@@ -2056,11 +2117,16 @@ def compile_mega_moe_stage1(
         _emit_kw["a_dma_uniform"] = True
     if dict(fused_combine).get("tok_wait") and _s2.get("g2_scale_stage", 0):
         _emit_kw["scale_close_sync"] = True
+    # L7 pre_reduce: the row stride of the staged / sent rows (0: off). The closers publish slot bits.
+    XRED_ROW = int(dict(fused_combine).get("xred", 0))
+    if XRED_ROW:
+        _emit_kw["tok_bits"] = True
     _emit_stage2_body, _s2c = make_stage2_body_emitter(**_emit_kw, publish=True)
     if G2_NT_SINGLE:
         _emit_stage2_body_nt, _s2c_nt = make_stage2_body_emitter(**{**_emit_kw, "use_nt": True}, publish=True)
         assert _s2c_nt["lds_bytes"] == _s2c["lds_bytes"]
     S2_LDS_BYTES = _s2c["lds_bytes"]
+    S2_XLIST_OFF = _s2c["lds_xlist_off"]
     # Stage1 and Stage2 lifetimes never overlap inside a CTA: the pool is their max.
     lds_pool_bytes = max(lds_pool_bytes, S2_LDS_BYTES)
     G1_OUT_CACHE = 17
@@ -2097,6 +2163,14 @@ def compile_mega_moe_stage1(
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
+    # L7 pre_reduce: one other rank's block of the mask buffer (slot masks, expected masks, token count; must match
+    # LargeMRuntime._l7_tables) and the 16-byte scale groups of a row.
+    XRED_BLOCK_BYTES = (2 * C_MTPR + 16) * 4
+    XRED_SCALE_GROUPS = (XRED_ROW - model_dim) // 16
+    if XRED_ROW:
+        assert C_ROUTE_I8 or not _c.get("route_i8")
+        assert model_dim % 512 == 0 and (XRED_ROW - model_dim) % 16 == 0
+        assert model_dim // 512 <= XRED_SCALE_GROUPS <= 64 and C_MTPR % NUM_WAVES == 0
     if fz_npes * fz_mtpr > 1 << 24:
         raise ValueError("MegaMoE v2 source-token encoding exceeds 24 bits")
     if fz_k > 1 << 8:
@@ -2136,6 +2210,7 @@ def compile_mega_moe_stage1(
         f"{swiglu_suffix}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
+        f"{'_l7dbg' if (_L7_DBG and XRED_ROW) else ''}{f'_b{_L7_BIS}' if (_L7_BIS and XRED_ROW) else ''}"
     )
 
     def _g2_decode(unit, total_m):
@@ -2210,6 +2285,88 @@ def compile_mega_moe_stage1(
             skw = {"soffset_bytes": u * 512} if u > 0 else {}
             buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
                 cache_modifier=C_STORE_CACHE, **skw)
+    @flyc.jit
+    def _xred_token(x_comb_addr, x_ready_addr, x_ent, lane):
+        # L7 pre-reduce of one (other rank, token) by one wave: the token's rows staged here (as that rank's
+        # combine input, through the GEMM2 peer tables) are summed in slot order, requantized with the epilogue's
+        # quantizer and sent as one row to the token's lowest slot here; then that slot's bit goes to the owner's
+        # arrival word and the token's mask is cleared for the next launch.
+        x_comb_tab = ptr_buf_tensor(x_comb_addr, fx.Int64)
+        x_ready_tab = ptr_buf_tensor(x_ready_addr, fx.Int64)
+        x_pe = x_ent >> fx.Int32(24)
+        x_lid = x_ent & fx.Int32(0xFFFFFF)
+        x_mask_addr = _wave_uniform_i64(x_ready_tab[x_pe] + fx.Int64(x_lid) * fx.Int64(4))
+        x_m = fx.Int32(fx.rocdl.readfirstlane(T.i32, comm_ops.load_i32_system(x_mask_addr, fx.Int32(0))))
+        x_stage = _wave_uniform_i64(x_comb_tab[x_pe])
+        x_dst = _wave_uniform_i64(x_comb_tab[x_pe + fx.Int32(fz_npes)])
+        x_rdy = _wave_uniform_i64(x_ready_tab[x_pe + fx.Int32(fz_npes)])
+        x_k0 = fx.Int32(C_TOPK)
+        for x_k in range_constexpr(C_TOPK - 1, -1, -1):
+            x_k0 = (((x_m >> fx.Int32(x_k)) & fx.Int32(1)) != fx.Int32(0)).select(fx.Int32(x_k), x_k0)
+        x_on = []
+        x_srcs = []
+        for x_k in range_constexpr(C_TOPK):
+            x_on.append(((x_m >> fx.Int32(x_k)) & fx.Int32(1)) != fx.Int32(0))
+            # One row each, so a masked (redirected out-of-range) access is dropped by the hardware.
+            x_srcs.append(create_buffer_resource_from_addr(_wave_uniform_i64(
+                x_stage + fx.Int64(x_lid * fx.Int32(C_TOPK) + fx.Int32(x_k)) * fx.Int64(XRED_ROW)),
+                num_records_bytes=XRED_ROW))
+        x_drsrc = create_buffer_resource_from_addr(_wave_uniform_i64(
+            x_dst + fx.Int64(x_lid * fx.Int32(C_TOPK) + x_k0) * fx.Int64(XRED_ROW)),
+            num_records_bytes=XRED_ROW)
+        x_scw = [fx.Int32(0) for _ in range(4)]
+        for x_it in range_constexpr(model_dim // 512):
+            # Lane l: values 8 l .. 8 l + 7 of this 512-value stripe (two i32 words, one scale byte).
+            x_wi = fx.Int32(x_it * 128) + lane * fx.Int32(2)
+            x_si = fx.Int32(model_dim + x_it * 16) + lane // fx.Int32(4)
+            x_w = []
+            x_s = []
+            for x_k in range_constexpr(C_TOPK):
+                x_w.append(buffer_load(x_srcs[x_k], x_wi, vec_width=2, dtype=T.i32,
+                    mask=x_on[x_k], cache_modifier=C_LOAD_CACHE))
+                x_s.append(buffer_load(x_srcs[x_k], x_si, vec_width=1, dtype=T.i8,
+                    mask=x_on[x_k], cache_modifier=C_LOAD_CACHE))
+            x_acc = [fx.Float32(0.0) for _ in range(8)]
+            for x_k in range_constexpr(C_TOPK):
+                x_sb = fx.Uint8(x_s[x_k]).to(fx.Uint32).bitcast(fx.Int32)
+                x_sb = x_on[x_k].select(x_sb, fx.Int32(0))
+                x_sc = (x_sb << fx.Int32(23)).bitcast(fx.Float32)
+                x_wv = Vec(x_w[x_k])
+                for x_h in range_constexpr(2):
+                    x_word = x_on[x_k].select(fx.Int32(x_wv[x_h]), fx.Int32(0))
+                    if const_expr(C_ROUTE_I8):
+                        for x_b in range_constexpr(4):
+                            x_qv = ((x_word >> fx.Int32(8 * x_b)) & fx.Int32(0xFF)).to(fx.Float32)
+                            x_acc[4 * x_h + x_b] = x_acc[4 * x_h + x_b] + (x_qv - fx.Float32(128.0)) * x_sc
+                    else:
+                        x_lo = Vec(cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=x_word, word_sel=False))
+                        x_hi = Vec(cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=x_word, word_sel=True))
+                        x_f = [x_lo[0], x_lo[1], x_hi[0], x_hi[1]]
+                        for x_b in range_constexpr(4):
+                            x_acc[4 * x_h + x_b] = x_acc[4 * x_h + x_b] + fx.Float32(x_f[x_b]) * x_sc
+            x_e8, x_pay = _fp8_quant_1x32_lean(x_acc, C_ROUTE_I8)
+            if const_expr(not (_L7_BIS & 8)):
+                buffer_store(x_pay, x_drsrc, x_wi, cache_modifier=C_LOAD_CACHE)
+            # Scale bytes of this stripe: lanes 0, 4, .., 60 (one per 32 values) -> 16 bytes kept in
+            # lane x_it, sent below as whole lines.
+            x_e8 = fx.Int32(x_e8) & fx.Int32(0xFF)
+            for x_j in range_constexpr(4):
+                x_word = fx.Int32(0)
+                for x_b in range_constexpr(4):
+                    x_word = x_word | (fx.Int32(rocdl.readlane(T.i32, x_e8, 16 * x_j + 4 * x_b))
+                        << fx.Int32(8 * x_b))
+                x_scw[x_j] = (lane == fx.Int32(x_it)).select(x_word, x_scw[x_j])
+        # Scale lines up to the row end (lanes past the stripes send zeros, as the staged scales do).
+        if const_expr(not (_L7_BIS & 8)):
+            buffer_store(Vec.from_elements(x_scw, fx.Int32), x_drsrc,
+                fx.Int32(model_dim // 4) + lane * fx.Int32(4),
+                mask=lane < fx.Int32(XRED_SCALE_GROUPS), cache_modifier=C_LOAD_CACHE)
+        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        comm_ops.fence_release(fx.rocdl.SyncScope.WorkgroupOneAs)
+        if lane == fx.Int32(0):
+            comm_ops.atomic_add_system(x_rdy + fx.Int64(x_lid) * fx.Int64(4), fx.Int32(1) << x_k0)
+            comm_ops.store_i32_system(x_mask_addr, fx.Int32(0), fx.Int32(0))
+
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
@@ -2350,7 +2507,41 @@ def compile_mega_moe_stage1(
                     buf_copy_store(comb_ctr_rsrc, fx.Int32(1), c_gen_new)
                     buf_copy_store(comb_ctr_rsrc, fx.Int32(0), fx.Int32(0))
                     buf_copy_store(comb_ctr_rsrc, fx.Int32(2), fx.Int32(0))
+                    if const_expr(XRED_ROW):
+                        # L7: debug record count.
+                        if const_expr(_L7_DBG):
+                            comm_ops.store_i32_global(ptr_buf_tensor(s2_p2p_tok_ready, fx.Int64)[fx.Int32(2 * fz_npes)]
+                                + fx.Int64((16 + (fz_npes - 1) * C_MTPR) * 4), fx.Int32(0))
 
+            if const_expr(XRED_ROW):
+                # L7: tell every other rank, for each of this rank's tokens, which top-k slots it will send back
+                # (its expected slot mask, 0: none), before this launch-ready store: the peer's closers compare
+                # against it only after rows of this launch, which follow it.
+                x_tab = ptr_buf_tensor(s2_p2p_tok_ready, fx.Int64)
+                x_idx = AddrBuffer(addr_in_idx)
+                x_peer_blk = []
+                for x_pe in range_constexpr(fz_npes):
+                    # This rank's block in peer x_pe's mask buffer: (rank - pe - 1) mod npes.
+                    x_b = i32_rank - fx.Int32(x_pe + 1)
+                    x_b = (x_b < fx.Int32(0)).select(x_b + fx.Int32(fz_npes), x_b)
+                    x_peer_blk.append(x_tab[fx.Int32(2 * fz_npes + 1 + x_pe)] + fx.Int64(x_b) * fx.Int64(XRED_BLOCK_BYTES))
+                for x_ti in range_constexpr(ceildiv(fz_mtpr, TOTAL_THREADS)):
+                    x_tok = tid + fx.Int32(x_ti * TOTAL_THREADS)
+                    x_in = x_tok < i32_cur_tok
+                    x_ms = [fx.Int32(0) for _ in range(fz_npes)]
+                    for x_k in range_constexpr(fz_k):
+                        x_eid = load_at(x_idx, x_in.select(x_tok, fx.Int32(0)) * fx.Int32(fz_k) + fx.Int32(x_k), fx.Int32, 1)
+                        x_ok = x_in & (x_eid >= fx.Int32(0)) & (x_eid < fx.Int32(fz_total_experts))
+                        x_r = x_eid // fx.Int32(fz_epr)
+                        for x_pe in range_constexpr(fz_npes):
+                            x_ms[x_pe] = (x_ok & (x_r == fx.Int32(x_pe))).select(
+                                x_ms[x_pe] | fx.Int32(1 << x_k), x_ms[x_pe])
+                    for x_pe in range_constexpr(fz_npes):
+                        if (x_in & (i32_rank != fx.Int32(x_pe))):
+                            comm_ops.store_i32_global(
+                                x_peer_blk[x_pe] + fx.Int64(fz_mtpr * 4) + fx.Int64(x_tok) * fx.Int64(4), x_ms[x_pe])
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                fx.barrier()
             if const_expr(DISP_EARLY_CLEAR):
                 # The cleared words are rank-local (no peer writes them), so they are cleared while the
                 # launch-ready stores travel and the peers' arrive.
@@ -3003,6 +3194,14 @@ def compile_mega_moe_stage1(
                         g2_m_b * fx.Int32(g2_num_n_blocks) + g2_n_b, g2_m_b, tid, s2_lane, s2_wave,
                         s2_close_ctr, s2_p2p_tok_ready, s2_scale_stage, fold=g2_fold_b, claim_ahead=_g2_claim_ahead)
                     # fmt: on
+                    if const_expr(XRED_ROW):
+                        # L7: the tokens this unit's closer completed leave now, one per wave.
+                        fx.barrier()
+                        x_list = _LdsTable(s2_lds_base, S2_XLIST_OFF, T.i32, 4)
+                        x_n = fx.Int32(fx.rocdl.readfirstlane(T.i32, x_list[0]))
+                        for x_i in range(s2_wave, x_n, S2_NW):
+                            x_ent = fx.Int32(fx.rocdl.readfirstlane(T.i32, x_list[x_i + fx.Int32(1)]))
+                            _xred_token(s2_p2p_comb_inp, s2_p2p_tok_ready, x_ent, s2_lane)
 
                 if const_expr(G2_NT_SINGLE):
                     if g2_nt_b:
@@ -3022,6 +3221,9 @@ def compile_mega_moe_stage1(
         # visible before any rank starts decoding Combine input.
         c_lane = tid % fx.Int32(64)
         c_wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
+        if const_expr(XRED_ROW and _L7_DBG):
+            x_dbg = ptr_buf_tensor(s2_p2p_tok_ready, fx.Int64)[fx.Int32(2 * fz_npes)] + fx.Int64(
+                (16 + (fz_npes - 1) * C_MTPR) * 4)
         if const_expr(not C_TOK_WAIT):
             c_gen = buf_copy_load(ptr_buf_tensor(c_comb_ctr, fx.Int32), fx.Int32(1), cache_modifier=_SC0_CACHE)
             fx.barrier()
@@ -3035,7 +3237,8 @@ def compile_mega_moe_stage1(
                     comm_ops.fence_system_release()
                     ready_table = ptr_buf_tensor(s2_p2p_tok_ready, fx.Int64)
                     for peer in range_constexpr(fz_npes):
-                        peer_ready = ready_table[fx.Int32(peer)]
+                        # (L7: the real peer table is the second half.)
+                        peer_ready = ready_table[fx.Int32(peer + (fz_npes if XRED_ROW else 0))]
                         comm_ops.store_i32_system(
                             peer_ready,
                             fx.Int32(C_MTPR) + i32_rank,
@@ -3071,21 +3274,39 @@ def compile_mega_moe_stage1(
                 c_rsrcs = []
                 c_srsrcs = []
                 c_valid = []
+                c_erank = []
                 for c_k in range_constexpr(C_TOPK):
                     c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
                     c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
                     c_srsrcs.append(create_buffer_resource_from_addr(c_base_k + fx.Int64(model_dim)))
                     c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
                     c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
+                    if const_expr(XRED_ROW):
+                        c_erank.append(c_eid // fx.Int32(fz_epr))
+                if const_expr(XRED_ROW):
+                    # L7: another rank's slots arrive as one summed row in that rank's lowest slot.
+                    c_keep = []
+                    for c_k in range_constexpr(C_TOPK):
+                        c_first = c_erank[c_k] == i32_rank
+                        c_dup = c_first & ~c_first
+                        for c_j in range_constexpr(c_k):
+                            c_dup = c_dup | (c_valid[c_j] & (c_erank[c_j] == c_erank[c_k]))
+                        c_keep.append(c_valid[c_k] & (c_first | ~c_dup))
+                    c_valid = c_keep
                 c_out_rsrc = create_buffer_resource_from_addr(
                     _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
                 )
                 if const_expr(C_TOK_WAIT):
                     c_nvalid = fx.Int32(0)
                     for c_k in range_constexpr(C_TOPK):
-                        c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
+                        # (L7: the arrival word holds slot bits.)
+                        c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32((1 << c_k) if XRED_ROW else 1), fx.Int32(0))
                     if c_lane == fx.Int32(0):
-                        comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                        if const_expr(_L7_DBG and XRED_ROW):
+                            _l7_spin(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid, False, x_dbg, 2, c_tok,
+                                     c_nvalid)
+                        else:
+                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
                 # U-way unrolled reducer: each lane step issues U*topk independent i32
                 # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
                 # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
@@ -3754,8 +3975,10 @@ class LargeMRuntime:
             if nbytes >= _BUFFER_OFFSET_ABI_BYTES:
                 raise ValueError("the GEMM2 scale staging buffer exceeds the 32-bit buffer-resource ABI")
             self._fused_scale_stage = torch.empty(nbytes, dtype=torch.uint8, device=self.dev)
+        # Words 0-2: combine claim head, generation, G2-finished CTAs; 4-5 (L7 pre_reduce): rank-local G2-done CTAs and
+        # the pre-reduce claim head.
         self._fused_comb_ctr_arena = _zeroed_sym(
-            (self.state_slots, 4), torch.int32
+            (self.state_slots, 8), torch.int32
         )
         self._tok_ready_arena = _zeroed_sym(
             (self.state_slots, self.mtpr + 8), torch.int32
@@ -3771,6 +3994,54 @@ class LargeMRuntime:
             )
             for slot in range(self.state_slots)
         ]
+
+    def _l7_tables(self, comb_inp_nbytes: int):
+        """L7 pre_reduce buffers (allocated on first use, collectively: every rank selects the same config).
+
+        Returns the 2 x npes combine-input table (first half: this rank's own entry, rank-local staging for every
+        other rank; second half: the real peer table) and one such slot-arrival table per layer slot.
+        """
+        if getattr(self, "_l7", None) is not None:
+            assert self._l7["nbytes"] == comb_inp_nbytes
+            return self._l7["comb_tab"], self._l7["ready_tabs"]
+        W, r = self.world_size, self.rank
+        nrem = W - 1
+        # Rank-local staged rows of the other ranks' tokens, laid out as their combine inputs.
+        stage = torch.empty(nrem * comb_inp_nbytes, dtype=torch.uint8, device=self.dev)
+        # Per other rank, a block of its tokens' slot bits (system atomics: fine-grained symmetric memory; cleared by
+        # the reducer), their expected slot masks and its token count (both written by that rank every launch).
+        # One buffer per layer slot: a peer writes the next launch's expected masks while this rank may still be in
+        # its launch of the other slot.
+        blk = 2 * self.mtpr + 16
+        masks = [_zeroed_sym((nrem * blk,), torch.int32) for _ in range(self.state_slots)]
+        # Rank-local ready queue: word 0 the tail (cleared every launch), entries from word 16 (cleared when taken),
+        # then 512 debug words (_L7_DBG).
+        queue = _zeroed_sym((16 + nrem * self.mtpr + 512,), torch.int32)
+        torch.cuda.synchronize()
+        ms.shmem_barrier_all()
+        mask_peers = [[int(v) for v in build_p2p_table(m, r, W, self.dev).cpu().tolist()] for m in masks]
+
+        def rem(pe):
+            return (pe - r - 1) % W
+
+        real_comb = [int(v) for v in self.comb_op._p2p_comb_inp.cpu().tolist()]
+        comb = list(real_comb) + list(real_comb)
+        for pe in range(W):
+            if pe != r:
+                comb[pe] = stage.data_ptr() + rem(pe) * comb_inp_nbytes
+        comb_tab = torch.tensor(comb, dtype=torch.int64, device=self.dev)
+        ready_tabs = []
+        for slot in range(self.state_slots):
+            real = [int(v) for v in self._p2p_tok_ready_by_slot[slot].cpu().tolist()]
+            tab = list(real) + list(real)
+            for pe in range(W):
+                if pe != r:
+                    tab[pe] = masks[slot].data_ptr() + rem(pe) * blk * 4
+            tab += [queue.data_ptr()] + mask_peers[slot]
+            ready_tabs.append(torch.tensor(tab, dtype=torch.int64, device=self.dev))
+        self._l7 = dict(nbytes=comb_inp_nbytes, stage=stage, masks=masks, queue=queue, comb_tab=comb_tab,
+                        ready_tabs=ready_tabs)
+        return comb_tab, ready_tabs
 
     def _fused_all_kwargs(self, cur_tok: int, config: MegaMoEConfig):
         """Stage1 config plus the fused Stage2/Combine specs (hashable) and runtime args."""
@@ -3794,6 +4065,11 @@ class LargeMRuntime:
             self._fused_comb_mtile_ctr.data_ptr(), self._p2p_tok_ready.data_ptr(),
         )
         assert len(s2_args) == 13
+        if config.fused_stage2.pre_reduce:
+            # L7: the GEMM2 peer tables point the remote rows / slot bits at rank-local staging; the real tables follow.
+            comb_tab, ready_tabs = self._l7_tables(int(dict(s2_spec)["comb_inp_nbytes"]))
+            s2_args = (*s2_args[:10], comb_tab.data_ptr(), s2_args[11],
+                       ready_tabs[self._active_layer_slot].data_ptr())
         row_nbytes = int(dict(s2_spec)["comb_inp_nbytes"]) // (int(inv["max_tok"]) * int(inv["topk"]))
         scale_stage = 0
         if config.fused_stage2.scale_stage:

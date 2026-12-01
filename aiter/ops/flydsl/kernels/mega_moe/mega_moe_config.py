@@ -350,6 +350,14 @@ class FusedStage2Knobs:
     # completion order from a per-launch done queue, and the early GEMM2 CTAs leave GEMM1 at their limit there too,
     # so a hot expert's GEMM2 overlaps GEMM1 instead of starting after it. Other launches are unchanged.
     done_order: bool = False
+    # Large-input fused kernel (L7, prototype): a GEMM2 row bound for another rank is staged rank-locally; once
+    # this rank's GEMM2 is done, the rows of one (token, destination rank) are summed and sent as one row (to the
+    # slot of the token's lowest top-k slot on this rank), so the combine moves one row per (token, rank) instead
+    # of one per (token, slot). Off by default; AITER_MEGA_L7=1 turns it on for large-input configs.
+    pre_reduce: bool = False
+
+
+_L7_ENV = os.environ.get("AITER_MEGA_L7", "0") == "1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,6 +500,7 @@ def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
         k2.comb_tok_wait,
         k2.row_align,
         k2.scale_stage,
+        k2.pre_reduce,
     )
 
 
@@ -1894,7 +1903,7 @@ def select_fused_config(
         raise ValueError(
             f"experts_per_rank must be in [1, 256], got {experts_per_rank}"
         )
-    return _fused_config(
+    config = _fused_config(
         nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS),
         mtpr,
         world_size,
@@ -1903,3 +1912,6 @@ def select_fused_config(
         inter_dim,
         quant,
     )
+    if _L7_ENV and mtpr > SMALL_M_MAX_MTPR and world_size > 1:
+        config = replace(config, fused_stage2=replace(config.fused_stage2, pre_reduce=True))
+    return config
