@@ -197,6 +197,11 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         check_tensor(positions, "positions", AITER_DTYPE_i64);
         check_tensor(cos_cache, "cos_cache", AITER_DTYPE_bf16);
         check_tensor(sin_cache, "sin_cache", AITER_DTYPE_bf16);
+        // The kernel uses these pointers on the GPU of `q_nope`.
+        for(const aiter_tensor_t* p : {out_scale, positions, cos_cache, sin_cache})
+            AITER_CHECK(p->device_id == q_nope->device_id,
+                        "mla_sparse_prefill_fp8_asm: `out_scale`, `positions`, `cos_cache` and "
+                        "`sin_cache` must be on the GPU of `q_nope`");
         AITER_CHECK(out_scale->numel() == static_cast<size_t>(t * h * kHeadDim / kQuantGroup),
                     "mla_sparse_prefill_fp8_asm: `out_scale` must hold ",
                     h * kHeadDim / kQuantGroup, " scales per token");
