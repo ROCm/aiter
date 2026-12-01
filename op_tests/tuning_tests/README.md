@@ -68,20 +68,26 @@ The tuners' `--timeout` is an execution budget for each task group. Native
 AITER JIT source generation, compilation and waits for another process's
 build do not consume it (#5264). Execution before and after a build counts
 toward the same budget; kernel warmup, timing and validation are still bounded.
-This does not add a deadline to the JIT builder itself or exclude compilation
-performed outside AITER's `build_module` (for example Triton compilation).
-Dead workers are detected and recovered even if they died during a build.
+Each build has its own limit instead, `AITER_TUNE_BUILD_TIMEOUT` (default
+7200 s, `0` disables), so a hung compiler or a live peer that never releases
+the build lock cannot stall the run. A build past it fails its candidate; the
+worker and its compiler processes are killed and the pool restarts. Compilation
+performed outside AITER's `build_module` (for example Triton compilation) is
+not excluded from the execution budget. Dead workers are detected and
+recovered even if they died during a build.
 
-`test_mp_tuner_logic.py` checks budget accounting, observer cleanup and that a
-blocked task receives its start timestamp before returning, after worker startup.
-`test_jit_cache_transaction.py` checks the actual native build boundary with a
-stub compiler. `test_mp_tuner_fault.py` runs real spawned workers and GPU tensor
-operations. Its slow-build and post-build-hang cases call the real `build_module`
-with an isolated output directory and a delayed stub compiler, connecting the
-build observer to the tuner's parent timeout loop. It also injects builder death.
-The build delay tests control flow, not actual CKTile compilation. These tests
-cover synchronous builds in the tuner worker; they do not establish observer
-propagation to a new OS thread or impose a deadline on a live, stuck compiler.
+`test_mp_tuner_logic.py` checks budget accounting, observer cleanup, the build
+limit in the parent loop and that a blocked task receives its start timestamp
+before returning, after worker startup. `test_jit_cache_transaction.py` checks
+the actual native build boundary with a stub compiler. `test_mp_tuner_fault.py`
+runs real spawned workers and GPU tensor operations. Its slow-build,
+post-build-hang and stuck-build cases call the real `build_module` with an
+isolated output directory and a stub compiler, connecting the build observer to
+the tuner's parent timeout loop; the stuck build's compiler is a child process
+that must not outlive the limit. It also injects builder death. The build tests
+control flow, not actual CKTile compilation. These tests cover synchronous
+builds in the tuner worker; they do not establish observer propagation to a new
+OS thread.
 
 ```bash
 # Level 0+1 only (no GPU, <10s)

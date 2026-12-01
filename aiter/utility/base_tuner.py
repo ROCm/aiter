@@ -268,7 +268,9 @@ class TunerCommon:
             default=defaults["timeout"],
             help="per-task execution watchdog in seconds, excluding native "
             "AITER JIT builds and build-lock waits. Kernel warmup and execution "
-            "still count; an expired task is failed and the pool restarted.",
+            "still count; an expired task is failed and the pool restarted. "
+            "Each build has its own limit, AITER_TUNE_BUILD_TIMEOUT "
+            "(default 7200s, 0 disables).",
         )
         self.parser.add_argument(
             "--run_config",

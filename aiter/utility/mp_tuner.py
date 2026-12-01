@@ -5,12 +5,13 @@ import math
 import multiprocessing as mp
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from multiprocessing import TimeoutError as MPTimeoutError
 from queue import Empty
 from typing import Any, NamedTuple
 
+import psutil
 import torch
 
 from aiter import dtypes, logger
@@ -21,6 +22,10 @@ from aiter_worker_limits import configure_worker_subprocesses
 
 _TASK_START_TIMES = None
 _TASK_PIDS = None
+# Native JIT builds do not consume the execution timeout, but a build (or wait
+# for a peer's build) still running after this many seconds is presumed stuck:
+# a hung compiler, or a live peer that never releases the build lock. 0 disables.
+AITER_TUNE_BUILD_TIMEOUT = int(os.getenv("AITER_TUNE_BUILD_TIMEOUT", "7200"))
 # rocprofiler-sdk exports these (setenv, so os.environ doesn't see them) when this
 # process initializes the GPU runtime. Spawned workers inherit them, and then the
 # torch profiler there records no GPU kernels, so every candidate times as 0 us.
@@ -133,6 +138,38 @@ def _elapsed_since_task_start(task_start_times, task_index, now=None):
         return None
     current_time = time.monotonic() if now is None else now
     return current_time - started_at
+
+
+def _elapsed_since_build_start(task_start_times, task_index, now=None):
+    started_at = task_start_times[task_index]
+    if started_at >= 0:
+        return None
+    current_time = time.monotonic() if now is None else now
+    # A building task's slot holds the negated build start.
+    return current_time + started_at
+
+
+def _kill_worker_tree(pid):
+    """Kill a worker and every process under it. Terminating the pool stops
+    only the worker; an orphaned compiler would keep writing the build
+    directory the next attempt reuses once it breaks the dead holder's lock."""
+    if pid <= 0:
+        return
+    try:
+        worker = psutil.Process(pid)
+        # The pid may have been reused since the task started.
+        if worker.ppid() != os.getpid():
+            return
+        # Stopped first, so it cannot start another compiler while we collect.
+        worker.suspend()
+        procs = [*worker.children(recursive=True), worker]
+    except psutil.Error:
+        return
+    # Not waited for: the pool reaps its own worker, and reaping it here would
+    # hide its exit from the pool.
+    for proc in procs:
+        with suppress(psutil.Error):
+            proc.kill()
 
 
 def _reset_task_start_times(task_start_times, task_indices, task_pids=None):
@@ -611,6 +648,7 @@ def mp_tuner(
     policy=None,
     final_timing=None,
     return_status=False,
+    build_timeout=AITER_TUNE_BUILD_TIMEOUT,
 ):
     """Multi-process tuner with one long-lived worker per selected GPU.
 
@@ -634,6 +672,10 @@ def mp_tuner(
         final_timing: whether these times pick the winner (default: not fast_mode).
             Only a final timing pass is power-sampled.
         return_status: Also return each candidate's status and detail
+        build_timeout: Limit in seconds on one native JIT build, including the
+            wait for a peer's build (None or 0 = no limit). A build that
+            exceeds it fails its candidate, and its worker and compiler
+            processes are killed. Defaults to AITER_TUNE_BUILD_TIMEOUT.
 
     A candidate that faults the GPU, kills its worker or hangs fails alone: the
     pool restarts and the group's remaining candidates are resubmitted, keeping
@@ -816,10 +858,13 @@ def mp_tuner(
     remaining_tasks = list(enumerate(rets))
 
     check_interval = 10  # Check every 10 seconds for responsive polling
+    build_timeout = build_timeout or None
 
     timeout_msg = (
         f"timeout={timeout}s each" if timeout is not None else "no timeout limit"
     )
+    if build_timeout is not None:
+        timeout_msg += f", JIT builds up to {build_timeout}s"
     print(f"Waiting for {len(remaining_tasks)} tasks to complete ({timeout_msg})...")
 
     # Process tasks as they complete
@@ -882,6 +927,28 @@ def mp_tuner(
                         "crash",
                         f"worker process {task_pids[k]} exited; "
                         "likely a GPU memory fault",
+                    ):
+                        completed_this_round.append((k, async_result))
+                    pool_restart_needed = True
+                    break
+                build_elapsed = _elapsed_since_build_start(task_start_times, k)
+                if (
+                    build_timeout is not None
+                    and build_elapsed is not None
+                    and build_elapsed > build_timeout
+                ):
+                    print(
+                        f"[!] Task {k} JIT build still running after {build_elapsed:.1f}s "
+                        f"(limit: {build_timeout}s) - likely a hung compiler or build lock",
+                        flush=True,
+                    )
+                    _kill_worker_tree(task_pids[k])
+                    failed_tasks.append((k, "build timeout"))
+                    if settle_fault(
+                        k,
+                        "timeout",
+                        f"JIT build exceeded {build_timeout}s after "
+                        f"{build_elapsed:.1f}s; likely a hung compiler or build lock",
                     ):
                         completed_this_round.append((k, async_result))
                     pool_restart_needed = True
@@ -1046,7 +1113,10 @@ def mp_tuner(
     # Print summary
     if failed_tasks:
         timeout_count = sum(1 for _, reason in failed_tasks if reason == "timeout")
-        crash_count = len(failed_tasks) - timeout_count
+        build_timeout_count = sum(
+            1 for _, reason in failed_tasks if reason == "build timeout"
+        )
+        crash_count = len(failed_tasks) - timeout_count - build_timeout_count
         summary = (
             f"\n{'=' * 60}\n"
             f"Tuning Summary:\n"
@@ -1054,6 +1124,7 @@ def mp_tuner(
             f"  Successful: {len(rets) - len(failed_tasks)}\n"
             f"  Failed: {len(failed_tasks)}\n"
             f"    - Timeouts (GPU hang): {timeout_count}\n"
+            f"    - Build timeouts (stuck JIT build): {build_timeout_count}\n"
             f"    - Crashes (memory fault): {crash_count}\n"
             f"{'=' * 60}"
         )

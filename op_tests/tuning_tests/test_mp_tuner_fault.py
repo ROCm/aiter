@@ -16,6 +16,7 @@ import contextlib
 import math
 import os
 import signal
+import subprocess
 import tempfile
 import time
 import unittest
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
+import psutil
 import torch
 
 
@@ -53,45 +55,74 @@ def _die(x):
 _built = False
 
 
+def _build_with_compiler(compile_stub):
+    """Run the real decorated build_module in this tuner worker, with only the
+    compiler replaced, and return the installed library's bytes."""
+    from aiter.jit import core
+
+    with tempfile.TemporaryDirectory(prefix="aiter-tuner-build-") as tmp:
+        root = Path(tmp)
+        name = "module_mp_tuner_timeout_test"
+        with (
+            patch.object(core, "bd_dir", str(root / "build")),
+            patch.object(core, "get_user_jit_dir", return_value=str(root)),
+            patch.object(core, "AITER_REBUILD", 0),
+            patch.object(core, "_jit_compile", side_effect=compile_stub),
+        ):
+            core.build_module(
+                md_name=name,
+                srcs=[],
+                flags_extra_cc=[],
+                flags_extra_hip=[],
+                blob_gen_cmd=[],
+                extra_include=[],
+                extra_ldflags=[],
+                verbose=False,
+                is_python_module=True,
+                is_standalone=False,
+                torch_exclude=True,
+                third_party=[],
+            )
+        return (root / f"{name}{core.JIT_LIB_EXT}").read_bytes()
+
+
 def _slow_build():
     from aiter.jit import core
 
     global _built
     if not _built:
-        # Exercise the real decorated build_module inside a tuner worker. Only
-        # the compiler is delayed/stubbed; losing the build observer must make
-        # this candidate exceed TestSlowBuild's execution budget.
+        # Only the compiler is delayed/stubbed; losing the build observer must
+        # make this candidate exceed TestSlowBuild's execution budget.
         def compile_stub(name, sources, *, build_directory, **kwargs):
             time.sleep(15)
             (Path(build_directory) / f"{name}{core.JIT_LIB_EXT}").write_bytes(
                 b"stub library"
             )
 
-        with tempfile.TemporaryDirectory(prefix="aiter-tuner-build-") as tmp:
-            root = Path(tmp)
-            name = "module_mp_tuner_timeout_test"
-            with (
-                patch.object(core, "bd_dir", str(root / "build")),
-                patch.object(core, "get_user_jit_dir", return_value=str(root)),
-                patch.object(core, "AITER_REBUILD", 0),
-                patch.object(core, "_jit_compile", side_effect=compile_stub),
-            ):
-                core.build_module(
-                    md_name=name,
-                    srcs=[],
-                    flags_extra_cc=[],
-                    flags_extra_hip=[],
-                    blob_gen_cmd=[],
-                    extra_include=[],
-                    extra_ldflags=[],
-                    verbose=False,
-                    is_python_module=True,
-                    is_standalone=False,
-                    torch_exclude=True,
-                    third_party=[],
-                )
-            assert (root / f"{name}{core.JIT_LIB_EXT}").read_bytes() == b"stub library"
+        assert _build_with_compiler(compile_stub) == b"stub library"
         _built = True
+
+
+def _compiler_pid_file(tuner_pid):
+    """Where a stuck build in a worker of ``tuner_pid`` names its compiler."""
+    return Path(tempfile.gettempdir()) / f"aiter-stuck-compiler-{tuner_pid}.pid"
+
+
+def _stuck_build_copy(x):
+    def compile_stub(name, sources, *, build_directory, **kwargs):
+        compiler = subprocess.Popen(["sleep", "600"])
+        _compiler_pid_file(os.getppid()).write_text(str(compiler.pid))
+        compiler.wait()
+
+    _build_with_compiler(compile_stub)
+    return x.clone()
+
+
+def _running(pid):
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
 
 
 def _slow_build_copy(x):
@@ -158,11 +189,14 @@ class _FaultCase:
     NEXT = ()
     FAILED: ClassVar[dict] = {}
     TIMEOUT = 120
+    BUILD_TIMEOUT = None  # mp_tuner's default
     DEADLINE = 300
 
     def _run(self, **kwargs):
         from aiter.utility.mp_tuner import mp_tuner
 
+        if self.BUILD_TIMEOUT is not None:
+            kwargs.setdefault("build_timeout", self.BUILD_TIMEOUT)
         groups = [group for group in (self.GROUP, self.NEXT) if group]
         with _deadline(self.DEADLINE):
             return mp_tuner(
@@ -270,6 +304,29 @@ class TestWorkerDeathDuringBuild(_FaultCase, unittest.TestCase):
     TIMEOUT = 600
     GROUP = (_candidate("dying", _die_during_build), _candidate("behind", _copy))
     FAILED: ClassVar[dict] = {"dying": ("crash", "exited")}
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestStuckBuild(_FaultCase, unittest.TestCase):
+    """A build past its limit fails only its candidate, and the compiler it
+    started does not outlive the worker."""
+
+    TIMEOUT = 10
+    BUILD_TIMEOUT = 15
+    GROUP = (_candidate("stuck", _stuck_build_copy), _candidate("behind", _copy))
+    NEXT = (_candidate("next", _copy, NEXT_SHAPE),)
+    FAILED: ClassVar[dict] = {"stuck": ("timeout", "JIT build exceeded 15s")}
+
+    def _run(self, **kwargs):
+        pid_file = _compiler_pid_file(os.getpid())
+        pid_file.unlink(missing_ok=True)
+        try:
+            results = super()._run(**kwargs)
+            compiler = int(pid_file.read_text())
+        finally:
+            pid_file.unlink(missing_ok=True)
+        self.assertFalse(_running(compiler), "the stuck compiler outlived its build")
+        return results
 
 
 if __name__ == "__main__":

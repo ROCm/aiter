@@ -429,6 +429,14 @@ class TestTaskExecutionTiming(unittest.TestCase):
         self.assertIsNone(elapsed_since_start([0.0], 0, now=100.0))
         self.assertEqual(elapsed_since_start([55.0], 0, now=100.0), 45.0)
 
+    def test_build_time_is_measured_only_while_building(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        for slot, expected in ((0.0, None), (55.0, None), (-40.0, 60.0)):
+            with self.subTest(slot=slot):
+                self.assertEqual(
+                    tuner._elapsed_since_build_start([slot], 0, now=100.0), expected
+                )
+
     def test_worker_records_start_only_when_task_leaves_queue(self):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
         init_start_times = getattr(tuner, "_init_task_start_times", None)
@@ -811,6 +819,46 @@ class _FakePool:
     terminate = join = close
 
 
+_BUILDER_PID = 4242
+
+
+class _BuildingAsync:
+    """A task sitting in a JIT build that started ``age`` seconds ago. It
+    finishes after ``polls`` polls (never, if None), then runs as _FakeAsync."""
+
+    def __init__(self, func, args, age, polls):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        k = args[0]
+        tuner._TASK_START_TIMES[k] = -(time.monotonic() - age)
+        tuner._TASK_PIDS[k] = _BUILDER_PID
+        self.func, self.args, self.polls = func, args, polls
+
+    def ready(self):
+        return False
+
+    def get(self, timeout=None):
+        if self.polls is None or self.polls > 0:
+            if self.polls is not None:
+                self.polls -= 1
+            raise MPTimeoutError("building")
+        return _FakeAsync(self.func, self.args).get()
+
+
+class _BuildingPool(_FakePool):
+    """_FakePool whose next task submissions build first: ``builds`` holds an
+    (age, polls) pair for each, consumed across pool restarts."""
+
+    def __init__(self, submissions, builds):
+        super().__init__(submissions)
+        self.builds = builds
+
+    def apply_async(self, func, args=()):
+        if func.__name__ == "_run_with_start_tracking" and self.builds:
+            self.submissions.append(args[2][4])
+            return _BuildingAsync(func, args, *self.builds.pop(0))
+        return super().apply_async(func, args)
+
+
 def _faulting_work_group(
     gpu_map,
     fast_mode,
@@ -838,7 +886,12 @@ class TestMpTunerResubmission(unittest.TestCase):
     """mp_tuner's parent loop with an in-process pool."""
 
     def run_tuner(
-        self, names, work_group=_faulting_work_group, in_datas=None, **kwargs
+        self,
+        names,
+        work_group=_faulting_work_group,
+        in_datas=None,
+        pool_cls=_FakePool,
+        **kwargs,
     ):
         """``names`` are candidate names of one shape, or (shape, name) pairs."""
         import queue as queue_module
@@ -850,7 +903,7 @@ class TestMpTunerResubmission(unittest.TestCase):
 
         def new_pool(parallel_num, start_times, pids):
             tuner._TASK_START_TIMES, tuner._TASK_PIDS = start_times, pids
-            return _FakePool(submissions)
+            return pool_cls(submissions)
 
         tasks = [
             (name if isinstance(name, tuple) else ("shape", name),) for name in names
@@ -944,6 +997,43 @@ class TestMpTunerResubmission(unittest.TestCase):
                 )
                 self.assertEqual([info for info, *_ in results], names)
                 self.assertEqual(seen, [("s1", "s1 data"), ("s3", "s3 data")])
+
+    def run_building(self, names, builds, **kwargs):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        with (
+            patch.object(tuner, "_task_worker_exited", return_value=False),
+            patch.object(tuner, "_kill_worker_tree") as kill,
+        ):
+            out = self.run_tuner(
+                names,
+                pool_cls=lambda submissions: _BuildingPool(submissions, builds),
+                return_status=True,
+                **kwargs,
+            )
+        return out, kill
+
+    def test_a_build_past_its_limit_fails_its_candidate_and_kills_the_worker(self):
+        ((_, statuses), submissions), kill = self.run_building(
+            ["stuck", "b", "c"], [(100.0, None)], timeout=1, build_timeout=50
+        )
+        self.assertEqual([status for status, _ in statuses], ["timeout", "ok", "ok"])
+        self.assertIn("JIT build exceeded 50s", statuses[0][1])
+        self.assertEqual(submissions, [["stuck", "b", "c"], ["b", "c"]])
+        kill.assert_called_once_with(_BUILDER_PID)
+
+    def test_a_build_within_its_limit_has_no_execution_timeout(self):
+        # An old build with the limit disabled, or a young one under it.
+        for build_timeout, age in ((50, 10.0), (0, 1e6), (None, 1e6)):
+            with self.subTest(build_timeout=build_timeout):
+                ((_, statuses), submissions), kill = self.run_building(
+                    ["building", "b"],
+                    [(age, 3)],
+                    timeout=1,
+                    build_timeout=build_timeout,
+                )
+                self.assertEqual([status for status, _ in statuses], ["ok", "ok"])
+                self.assertEqual(submissions, [["building", "b"]])
+                kill.assert_not_called()
 
 
 if __name__ == "__main__":
