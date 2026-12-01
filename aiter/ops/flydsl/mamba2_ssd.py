@@ -18,7 +18,7 @@ import functools
 import itertools
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import flydsl.expr as fx
 import torch
@@ -577,9 +577,19 @@ def _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config):
     return out, final_state
 
 
+# The backward's own chunk length. The chunked math is exact for any chunking and
+# the backward recomputes the chunk states anyway, so it splits each forward chunk
+# into sub-chunks: the per-chunk work over [L, L] tiles scales with T * L.
+_BWD_CHUNK = 64
+
+
 def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, config):
     """Chunk states (fp32) and state gradients come from the pass_state kernel run
     both ways; the per-chunk gradients are computed from them in torch."""
+    if _BWD_CHUNK and chunk_size % _BWD_CHUNK == 0 and chunk_size > _BWD_CHUNK:
+        split = chunk_size // _BWD_CHUNK  # sequences start on forward chunks
+        layout = replace(layout, seq_chunks=layout.seq_chunks * split)
+        chunk_size = _BWD_CHUNK
     with torch.cuda.device(x.device):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
         decay_ht, dt_ht = _chunk_cumsum(a, dt, chunk_size, stream, config)
