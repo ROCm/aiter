@@ -1000,8 +1000,8 @@ def validate_and_update_archs(resolve_native: bool = False):
 
     # clang's `--offload-arch=native` shells out to offload-arch, which cannot
     # detect the GPU on Windows, so resolve the arch ourselves instead.
-    if IS_WINDOWS:
-        resolve_native = True
+    if IS_WINDOWS and archs == ["native"]:
+        archs = _detect_native()
 
     if resolve_native and "native" in archs:
         try:

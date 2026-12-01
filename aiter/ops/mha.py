@@ -1305,10 +1305,12 @@ def cmdGenFunc_mha_varlen_fwd(
         blob_gen_cmd = [
             f"{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd "
             "--receipt 200 --filter {} --output_dir {{}}".format('" "')
+            + _ck_targets_flag()
         ]
         blob_gen_cmd.append(
             f"{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv "
             "--receipt 200 --filter {} --output_dir {{}}".format(filter_fwd_splitkv)
+            + _ck_targets_flag()
         )
     return {
         "md_name": md_name,
