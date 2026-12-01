@@ -956,18 +956,26 @@ class ck_moe_2stage_gemm_codegen:
                 tag,
                 gemm1_kernel_list,
                 gemm2_kernel_list,
+                all_archs,
                 instance_archs,
                 archs if len(tables) > 1 else None,
             )
 
     def generate_table(
-        self, tag, gemm1_kernel_list, gemm2_kernel_list, instance_archs, dispatch_archs
+        self,
+        tag,
+        gemm1_kernel_list,
+        gemm2_kernel_list,
+        module_archs,
+        instance_archs,
+        dispatch_archs,
     ):
         """Write one kernel table's instances, lookup entries and dispatch.
 
-        instance_archs maps the kernels that only some tables have to the archs
-        to build them for; dispatch_archs is the table's archs when the module
-        has more than one table, else None.
+        module_archs are the archs the module is built for; instance_archs maps
+        the kernels that only some tables have to the archs to build them for;
+        dispatch_archs is the table's archs when the module has more than one
+        table, else None.
         """
         kernel_list = list(gemm1_kernel_list.values()) + list(
             gemm2_kernel_list.values()
@@ -1024,10 +1032,18 @@ class ck_moe_2stage_gemm_codegen:
                     stage_instance = (
                         "#ifndef __gfx942__\n" + stage_instance + "\n#endif\n"
                     )
-                kernel_archs = sorted(instance_archs.get(kernel.name, ()))
-                if kernel_archs:
-                    stage_instance = arch_guard(kernel_archs, stage_instance)
+                guard_archs = sorted(instance_archs.get(kernel.name, ()))
+                if guard_archs:
+                    stage_instance = arch_guard(guard_archs, stage_instance)
                 write_if_changed(f_instance, stage_instance)
+                built_archs = set(guard_archs or module_archs)
+                if "FP4" in self.b_dtype:
+                    built_archs.discard("gfx942")
+                # Empty when built for every module arch. A gfx942-only module
+                # has no FP4 device code at all, so it can't run either way.
+                kernel_archs = (
+                    sorted(built_archs) if built_archs != module_archs else []
+                )
 
                 ## generate lookUpTable
                 lookup_ele = LOOKUP_template.format(

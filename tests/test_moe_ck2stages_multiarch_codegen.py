@@ -173,17 +173,31 @@ def test_runtime_variant_of_a_listed_arch_gets_its_table(tmp_path, monkeypatch):
     assert {("gfx1250", "gfx1250-strict")} in lookup_archs(out).values()
 
 
+def device_code_archs(instance, module_archs):
+    """The module archs an instance's guards leave its device code in."""
+    archs = set(module_archs)
+    guard = re.match(r"#if !defined\(__HIP_DEVICE_COMPILE__\) \|\| (.*)\n", instance)
+    if guard:
+        archs = {a for a in archs if f"defined(__{a.replace('-', '_')}__)" in guard[1]}
+    if "#ifndef __gfx942__" in instance:
+        archs.discard("gfx942")
+    return archs
+
+
 @pytest.mark.parametrize("gpu_archs", ["gfx942;gfx950", "gfx942;gfx950;gfx1250"])
 def test_lookup_lists_the_archs_each_instance_is_built_for(tmp_path, gpu_archs):
+    module_archs = set(gpu_archs.split(";"))
     out = generate(tmp_path / "out", "", gpu_archs)
     built = instances(out)
     listed = lookup_archs(out)
     assert set(listed) == set(built)
-    assert any(arch_lists != {()} for arch_lists in listed.values())
     for name, arch_lists in listed.items():
         (archs,) = arch_lists
-        if archs:
-            guard = gen_instances.arch_guard(archs, "").split("\n")[0]
-            assert built[name].startswith(guard + "\n"), name
-        else:
-            assert "__HIP_DEVICE_COMPILE__" not in built[name], name
+        has_code = device_code_archs(built[name], module_archs)
+        assert set(archs) == (has_code if has_code != module_archs else set()), name
+    assert any("FP4" not in name and archs != {()} for name, archs in listed.items())
+    # FP4 instances have no gfx942 device code even where both tables have them.
+    assert any(
+        "FP4" in name and "#ifndef __gfx942__" in built[name] and archs != {()}
+        for name, archs in listed.items()
+    )
