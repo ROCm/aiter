@@ -55,6 +55,8 @@ V4_MODEL_DIM, V4_INTER_DIM = 7168, 3072
 # EP4 / EP2 DeepSeek-V4.1-Flash: (world_size, experts_per_rank, model_dim, inter_dim).
 V41_FLASH_EP4_LAYOUT = (4, 96, 5120, 2304)
 V41_FLASH_EP2_LAYOUT = (2, 192, 5120, 2304)
+# The smallest EP2 V4.1-Flash A8W4 large-input capacity that takes the combine pre-reduction (pre_reduce).
+V41_FLASH_EP2_PRE_REDUCE_MTPR = 2048
 # EP8 DeepSeek-V4.1-Flash: V4-Pro's rank / expert geometry with V4.1-Flash's dims.
 V41_FLASH_EP8_LAYOUT = (8, 48, 5120, 2304)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
@@ -391,6 +393,10 @@ class FusedStage2Knobs:
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
     route_i8: bool = False
+    # Large-input fused kernel (with batch_rows, scale_stage and epi_lean): a token's rows for another rank
+    # are summed on the expert rank and sent as one row (to the token's lowest top-k slot there) instead of one row
+    # per route; the Combine reads that row for them.
+    pre_reduce: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1910,6 +1916,10 @@ def _fused_config(
             config = _tune_v41_flash_ep8_large(config)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket)
+        if layout == V41_FLASH_EP2_LAYOUT and mtpr >= V41_FLASH_EP2_PRE_REDUCE_MTPR:
+            config = replace(
+                config, fused_stage2=replace(config.fused_stage2, pre_reduce=True)
+            )
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
         return config
