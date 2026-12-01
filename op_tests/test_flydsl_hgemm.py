@@ -1812,6 +1812,31 @@ def test_hgemm_split_cat(m, heads, k_size, v_size, rope_size, k, pad, split_k, d
     return {"gemm+cat us": ref_us, "split_cat us": us, "err": err}
 
 
+def check_split_cat_contracts(dtype):
+    """A head-major k_out, whose rows do not hold their heads, is rejected
+    instead of having heads >= 1 stored outside the kernel's buffer range."""
+    m, heads, k_size, v_size, rope_size, k = 37, 3, 64, 32, 16, 256
+    a = torch.randn(m, k, device="cuda", dtype=dtype)
+    w = torch.randn(heads * (k_size + v_size), k, device="cuda", dtype=dtype)
+    k_out = torch.empty(heads, m, k_size + rope_size, device="cuda", dtype=dtype)
+    v_out = torch.empty(m, heads, v_size, device="cuda", dtype=dtype)
+    rope = torch.randn(m, rope_size, device="cuda", dtype=dtype)
+    try:
+        flydsl_hgemm(
+            a,
+            w,
+            k_out=k_out.transpose(0, 1),
+            v_out=v_out,
+            k_rope=rope,
+            split_sizes=(k_size, v_size),
+            **_SPLIT_CAT_TILE,
+        )
+    except AssertionError as e:
+        assert "k_out rows" in str(e), e
+        return
+    raise AssertionError("split-cat accepted a head-major k_out")
+
+
 def summarize(title, rows):
     df = pd.DataFrame(rows)
     if df.empty:
@@ -1942,6 +1967,7 @@ def main():
                 f"split-cat HGEMM {dtype}",
                 [test_hgemm_split_cat(*case, dtype) for case in _SPLIT_CAT],
             )
+            check_split_cat_contracts(dtype)
         return
     torch.set_default_device("cuda")
     wanted = set(args.mnk)
