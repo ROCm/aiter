@@ -426,8 +426,8 @@ def test_stage1_kernel(
 
 
 def test_gate_off_mi325x():
-    """Off MI325X the a8w4 stage 1 must refuse (it is slower than a16w4 at large M on
-    MI300X) rather than run; checked before any tensor is read."""
+    """Off MI325X the a8w4 stage 1 must refuse (on MI300X it is slower than a16w4)
+    rather than run; checked before any tensor is read."""
     from aiter.fused_moe import _flydsl_stage1_wrapper
 
     x = torch.zeros((1, 256), dtype=dtypes.bf16)
@@ -560,7 +560,7 @@ def main():
         test_gate_off_mi325x()
         aiter.logger.warning(
             "a8w4 gfx942 MoE through fused_moe is enabled on MI325X only (on MI300X "
-            "it is slower than a16w4 at large M); skipping it on %s",
+            "it is slower than a16w4); skipping it on %s",
             torch.cuda.get_device_name(),
         )
         return

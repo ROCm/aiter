@@ -702,8 +702,8 @@ def a8w4_gfx942_supported(device=None) -> bool:
     """True on the gfx942 parts the a8w4 stage1 is enabled on (MI325X).
 
     MI300X (0x74A1) is the same gfx942 / 304 CU part, so it shares the tuned CSV rows,
-    but there a8w4 is slower than a16w4 at large M (latency-bound stage 1; 0.81-0.89x
-    at M >= 1024).
+    but there a8w4 is slower than a16w4 at the M the rows serve (0.92-0.99x at
+    M = 128-512, inter 384).
     """
     if os.getenv("AITER_AOT_REPLAY") == "1":
         # An AOT replay has no device and compiles for the arch GPU_ARCHS names; the
@@ -1970,7 +1970,7 @@ def _flydsl_moe_stage1_impl(
             if not a8w4_gfx942_supported(dev):
                 raise NotImplementedError(
                     "gfx942 a8w4 stage1 is enabled on MI325X only: on MI300X it is "
-                    "slower than a16w4 at large M (0.81-0.89x at M>=1024); "
+                    "slower than a16w4 (0.92-0.99x at M=128-512, inter 384); "
                     "use a16w4"
                 )
             if _fuse_any_quant or _is_splitk or gate_up_interleave or bias is not None:
