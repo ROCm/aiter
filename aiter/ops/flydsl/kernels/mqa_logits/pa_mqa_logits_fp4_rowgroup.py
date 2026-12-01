@@ -1666,9 +1666,15 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         kv_cache[0].numel(),
         kv_scale[0].numel(),
     ), "the plan's heads and page size must be the operands'"
-    for t in (kv_cache, kv_scale):
-        # the kernel specializes on each operand physical page stride
+    for t, align in ((kv_cache, 16), (kv_scale, 4)):
+        # the kernel specializes on each operand physical page stride; its
+        # page loads are align-byte vectors
+        assert t.element_size() == 1, t.dtype
         assert t[0].is_contiguous() and t.stride(0) >= t[0].numel(), t.stride()
+        assert t.stride(0) % align == 0 and t.data_ptr() % align == 0, (
+            t.stride(0),
+            t.data_ptr() % align,
+        )
     # callers may hand over buffers sized for a larger batch: rows past
     # the last sequence's are not read
     assert block_tables.dtype == torch.int32 and block_tables.stride(1) == 1
