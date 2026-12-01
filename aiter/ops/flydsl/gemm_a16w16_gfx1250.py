@@ -160,13 +160,25 @@ def gemm_a16w16(
         assert rope_size <= v_size and all(
             size % 8 == 0 for size in (k_size, v_size, rope_size)
         ), "split-cat needs sizes that are multiples of 8 and rope <= v_size"
+
+        def row_stride(name, t, width):
+            # The kernel bounds each output by M * row stride: a row must hold
+            # its heads, which must not overlap (the default path's ldy >= N).
+            extent = (heads - 1) * t.stride(1) + width
+            ld = t.stride(0) if M > 1 else extent
+            assert (heads == 1 or t.stride(1) >= width) and ld >= extent, (
+                f"{name} rows must hold {heads} heads of {width}, "
+                f"got strides {tuple(t.stride())}"
+            )
+            return ld
+
         split_cat = (k_size, v_size, rope_size)
-        y_buf, ldy = k_out, k_out.stride(0)
+        y_buf, ldy = k_out, row_stride("k_out", k_out, k_size + rope_size)
         split_cat_args = (
             _p(v_out),
             _p(k_rope),
             k_out.stride(1),
-            v_out.stride(0),
+            row_stride("v_out", v_out, v_size),
             v_out.stride(1),
             k_rope.stride(0),
         )
