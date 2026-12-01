@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark the fused MLA qkv_a projection + q/kv RMSNorm op.
-
-Times the fused op under CUDA graph replay with rotating input buffers, and with
-``--baseline`` also the AITER chain it replaces: ``per_1x128`` FP8 quant ->
-``gemm_a8w8_blockscale_bpreshuffle`` -> ``fused_qk_rmsnorm``. Reports device time per
-call and the achieved bandwidth over the compulsory traffic (weight + scales + activation
-+ outputs). Usage:
-    python3 bench_fused_mla_qkv_a_proj_rmsnorm.py
-    python3 bench_fused_mla_qkv_a_proj_rmsnorm.py --batches 1,8,32 --baseline
+"""Benchmark fused_mla_qkv_a_proj_rmsnorm under CUDA graph replay with rotating inputs.
+--baseline also times gemm_a16w8_blockscale_preshuffle + fused_reduce_rms_fp8_group_quant.
 """
 
 import functools
@@ -17,11 +10,16 @@ import sys
 
 import torch
 
+from aiter import logger
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.fusions.fused_mla_qkv_a_proj_rmsnorm import (
     fused_mla_qkv_a_proj_rmsnorm,
     fused_mla_qkv_a_proj_rmsnorm_supported,
 )
+from aiter.ops.triton.gemm.basic.gemm_a16w8_blockscale import (
+    gemm_a16w8_blockscale_preshuffle,
+)
+from aiter.ops.triton.quant.fused_fp8_quant import fused_reduce_rms_fp8_group_quant
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
@@ -31,31 +29,33 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.fusions.test_fused_mla_qkv_a_proj_rmsnorm import (
+    _EPS,
+    _K,
+    _KV,
+    _Q,
+    _ROPE,
+    generate_inputs,
+)
 
 _PEAK_BW = {"gfx950": 8.0e12}
-# GLM-5.2: q_lora_rank 2048, kv_lora_rank 512, qk_rope_head_dim 64, hidden 6144.
-_Q, _KV, _ROPE, _K = 2048, 512, 64, 6144
 _N = _Q + _KV + _ROPE
-_EPS = 1e-5
 _DEFAULT_BATCHES = "1,2,4,8,16,32"
 _KEYS = ["hidden", "weight", "weight_scale", "q_norm_weight", "kv_norm_weight"]
+# Fastest tiles of the baseline pair at this shape with prequant=True, from a sweep of
+# BLOCK_SIZE_M/N, NUM_KSPLIT and num_warps on gfx950. Keys: the largest M of the tile.
+_PAIR_TILES = {
+    16: {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "NUM_KSPLIT": 24, "num_warps": 2},
+    32: {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "NUM_KSPLIT": 24, "num_warps": 4},
+}
 
 
-def make_inputs(m, device="cuda"):
-    weight = (0.25 * torch.randn(_N, _K, dtype=torch.float32, device=device)).to(
-        torch.float8_e4m3fn
+def make_inputs(m):
+    hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
+        m, "benign"
     )
-    weight_scale = torch.rand(
-        -(-_N // 128), _K // 128, dtype=torch.float32, device=device
-    )
-    weight_scale = (0.5 + weight_scale) * 2.0**-6
-    return (
-        torch.randn(m, _K, dtype=torch.bfloat16, device=device),
-        shuffle_weight(weight, layout=(16, 16)),
-        weight_scale.contiguous(),
-        torch.randn(_Q, dtype=torch.bfloat16, device=device),
-        torch.randn(_KV, dtype=torch.bfloat16, device=device),
-    )
+    shuffled = shuffle_weight(weight, layout=(16, 16))
+    return hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight
 
 
 def bytes_moved(m):
@@ -67,49 +67,41 @@ def bytes_moved(m):
     return total
 
 
-def fused_op(hidden, weight, weight_scale, q_norm_weight, kv_norm_weight):
-    return fused_mla_qkv_a_proj_rmsnorm(
+def triton_pair(
+    hidden, weight, weight_scale, q_norm_weight, kv_norm_weight, config=None
+):
+    """The two existing Triton ops that do the same work in two launches."""
+    partials = gemm_a16w8_blockscale_preshuffle(
         hidden,
-        weight,
+        weight.view(_N // 16, _K * 16),
         weight_scale,
+        prequant=True,
+        skip_reduce=True,
+        config=config,
+    )
+    outputs = fused_reduce_rms_fp8_group_quant(
+        partials[..., :_Q],
         q_norm_weight,
-        kv_norm_weight,
-        rope_dim=_ROPE,
-        eps=_EPS,
+        _EPS,
+        inp2=partials[..., _Q : _Q + _KV],
+        inp2_weight=kv_norm_weight,
+        inp2_epsilon=_EPS,
+        inp3=partials[..., _Q + _KV :],
+        dtype=torch.bfloat16,
+        output_unquantized_inp1=True,
     )
+    return outputs[1], outputs[2], outputs[4]
 
 
-def aiter_chain(hidden, weight, weight_scale, q_norm_weight, kv_norm_weight):
-    from aiter import dtypes
-    from aiter.ops.enum import QuantType
-    from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
-    from aiter.ops.quant import get_hip_quant
+def tuned_pair(m, hidden, weight, weight_scale, q_norm_weight, kv_norm_weight):
+    """triton_pair with the installed config of this M and its _PAIR_TILES tile."""
+    from aiter.ops.triton.gemm.basic.gemm_a16w8_blockscale import _get_config
 
-    m = hidden.shape[0]
-    # transpose_scale writes the column-major scale the bpreshuffle GEMM reads (M >= 2).
-    x_fp8, x_scale = get_hip_quant(QuantType.per_1x128)(
-        hidden, quant_dtype=dtypes.fp8, transpose_scale=m >= 2
+    config, _ = _get_config(m, _N, _K, True)
+    config.update(_PAIR_TILES[16 if m <= 16 else 32])
+    return triton_pair(
+        hidden, weight, weight_scale, q_norm_weight, kv_norm_weight, config=config
     )
-    if m >= 2:
-        x_scale = x_scale.as_strided((m, _K // 128), (1, m))
-    projected = gemm_a8w8_blockscale_bpreshuffle(
-        x_fp8, weight, x_scale, weight_scale, dtypes.bf16
-    )
-    q = torch.empty((m, _Q), dtype=torch.bfloat16, device=hidden.device)
-    kv = torch.empty((m, _KV), dtype=torch.bfloat16, device=hidden.device)
-    fused_qk_rmsnorm(
-        q_out_quantized=q,
-        q=projected[:, :_Q],
-        q_weight=q_norm_weight,
-        q_epsilon=_EPS,
-        k_out=kv,
-        k=projected[:, _Q : _Q + _KV],
-        k_weight=kv_norm_weight,
-        k_epsilon=_EPS,
-        quant_type=QuantType.No,
-    )
-    return q, kv, projected[:, _Q + _KV :]
 
 
 def bench_one(bencher, m, fn):
@@ -123,43 +115,47 @@ def main():
     ap.add_argument(
         "--baseline",
         action="store_true",
-        help="also time the AITER quant -> bpreshuffle GEMM -> fused_qk_rmsnorm chain",
+        help="also time the Triton GEMM + reduce/RMSNorm pair, installed and tuned tile",
     )
     args = ap.parse_args()
 
     arch = get_arch()
-    inputs = make_inputs(1)
-    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(*inputs, rope_dim=_ROPE)
+    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(*make_inputs(1))
     if not ok:
-        print(f"fused_mla_qkv_a_proj_rmsnorm is not supported here: {reason}")
+        logger.info("fused_mla_qkv_a_proj_rmsnorm is not supported here: %s", reason)
         return 0
     peak = _PEAK_BW.get(arch)
-    print(
-        f"fused_mla_qkv_a_proj_rmsnorm on {torch.cuda.get_device_name(0)} ({arch}), "
-        f"N={_N} K={_K} (q {_Q}, kv {_KV}, rope {_ROPE})"
+    logger.info(
+        "fused_mla_qkv_a_proj_rmsnorm on %s (%s), N=%d K=%d (q %d, kv %d, rope %d)",
+        torch.cuda.get_device_name(0),
+        arch,
+        _N,
+        _K,
+        _Q,
+        _KV,
+        _ROPE,
     )
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
     header = f"{'M':>6}{'fused us':>10}{'TB/s':>8}{'%pk':>6}"
     if args.baseline:
-        header += f"{'chain us':>10}{'speedup':>9}"
-    print(header)
+        header += f"{'pair us':>10}{'tuned us':>10}{'speedup':>9}"
+    logger.info("%s", header)
     for m in (int(b) for b in args.batches.split(",")):
-        ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(
-            *make_inputs(m), rope_dim=_ROPE
-        )
+        ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(*make_inputs(m))
         if not ok:
-            print(f"{m:>6}{'(uncovered: ' + reason + ')':>10}")
+            logger.info("%6d (uncovered: %s)", m, reason)
             continue
-        us = bench_one(bencher, m, fused_op)
+        us = bench_one(bencher, m, fused_mla_qkv_a_proj_rmsnorm)
         tbs = bytes_moved(m) / (us * 1e-6) / 1e12
         pct = 100.0 * tbs * 1e12 / peak if peak else float("nan")
         line = f"{m:>6}{us:>10.2f}{tbs:>8.2f}{pct:>5.0f}%"
         if args.baseline:
-            chain_us = bench_one(bencher, m, aiter_chain)
-            line += f"{chain_us:>10.2f}{chain_us / us:>9.2f}"
-        print(line)
+            pair_us = bench_one(bencher, m, triton_pair)
+            tuned_us = bench_one(bencher, m, functools.partial(tuned_pair, m))
+            line += f"{pair_us:>10.2f}{tuned_us:>10.2f}{tuned_us / us:>9.2f}"
+        logger.info("%s", line)
     return 0
 
 

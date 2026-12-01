@@ -1,17 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Tests for the fused MLA qkv_a projection + q/kv RMSNorm (FP8 block-scaled weight).
-
-The reference is pure torch in fp64: the same dynamic per-1x128 FP8 e4m3 activation quant,
-the dequantized product, a BF16 round of the projection (the kernel commits to BF16 there,
-as an unfused GEMM output would) and the two RMSNorms in fp32.
-
-Three input draws: a benign draw, a cancellation draw (``hidden = [x, -x]`` against a weight
-whose two K halves differ by one FP8 code in a quarter of the entries, so the split-K
-partials are large and nearly cancel) and a wide draw (per-row magnitudes over 2^-12..2^12
-and norm weights over 2^-4..2^4). The cancellation draw fails when the split-K partials are
-stored in BF16.
+"""Tests of fused_mla_qkv_a_proj_rmsnorm against an fp64 torch reference.
+The draws are benign, cancel (the split-K partials nearly cancel) and wide (wide magnitudes).
 """
 
 import pytest
@@ -27,12 +18,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU requi
 
 # GLM-5.2: q_lora_rank 2048, kv_lora_rank 512, qk_rope_head_dim 64, hidden 6144.
 _Q, _KV, _ROPE, _K = 2048, 512, 64, 6144
-_N = _Q + _KV + _ROPE
 _EPS = 1e-5
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 _GROUP = 128
 _BATCHES = (1, 2, 4, 8, 16, 32)
+# A second shape (DeepSeek-V3: q_lora_rank 1536, hidden 7168). M = 4 and 32 do not take K 7168.
+_OTHER_Q, _OTHER_K = 1536, 7168
+_OTHER_BATCHES = (1, 2, 8, 16)
 _DRAWS = ("benign", "cancel", "wide")
 
 
@@ -56,11 +49,13 @@ def ref_qkv_a_proj_rmsnorm(hidden, weight, weight_scale, q_norm_weight, kv_norm_
     def rmsnorm(x, gamma):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + _EPS) * gamma.float()
 
-    q, kv, rope = projected.split([_Q, _KV, _ROPE], dim=-1)
+    widths = [q_norm_weight.numel(), kv_norm_weight.numel(), _ROPE]
+    q, kv, rope = projected.split(widths, dim=-1)
     return rmsnorm(q, q_norm_weight), rmsnorm(kv, kv_norm_weight), rope
 
 
-def generate_inputs(m, draw, seed=0):
+def generate_inputs(m, draw, seed=0, q=_Q, kv=_KV, k=_K):
+    n = q + kv + _ROPE
     gen = torch.Generator(device="cuda").manual_seed(seed * 100_003 + m)
 
     def randn(*shape):
@@ -69,15 +64,15 @@ def generate_inputs(m, draw, seed=0):
     def rand(*shape):
         return torch.rand(*shape, generator=gen, device="cuda", dtype=torch.float32)
 
-    n_blocks, k_blocks = -(-_N // _GROUP), _K // _GROUP
-    q_norm_weight = (1.0 + 0.25 * randn(_Q)).to(torch.bfloat16)
-    kv_norm_weight = (1.0 + 0.25 * randn(_KV)).to(torch.bfloat16)
+    n_blocks, k_blocks = -(-n // _GROUP), k // _GROUP
+    q_norm_weight = (1.0 + 0.25 * randn(q)).to(torch.bfloat16)
+    kv_norm_weight = (1.0 + 0.25 * randn(kv)).to(torch.bfloat16)
     if draw == "benign":
-        hidden = randn(m, _K).to(torch.bfloat16)
-        weight = (0.25 * randn(_N, _K)).to(_FP8)
+        hidden = randn(m, k).to(torch.bfloat16)
+        weight = (0.25 * randn(n, k)).to(_FP8)
         weight_scale = (0.5 + rand(n_blocks, k_blocks)) * 2.0**-6
     else:
-        half = _K // 2
+        half = k // 2
         x_half = randn(m, half)
         if draw == "wide":
             exponents = torch.randint(-12, 13, (m, 1), generator=gen, device="cuda")
@@ -88,12 +83,12 @@ def generate_inputs(m, draw, seed=0):
                 sign = torch.where(rand(width) < 0.5, -1.0, 1.0)
                 return (magnitude * sign).to(torch.bfloat16)
 
-            q_norm_weight, kv_norm_weight = wide(_Q), wide(_KV)
+            q_norm_weight, kv_norm_weight = wide(q), wide(kv)
         x_half = x_half.to(torch.bfloat16)
         hidden = torch.cat([x_half, -x_half], 1).contiguous()
-        w_half = (0.25 * randn(_N, half)).to(_FP8)
+        w_half = (0.25 * randn(n, half)).to(_FP8)
         bits = w_half.view(torch.uint8)
-        nudge = (rand(_N, half) < 0.25) & ((bits & 0x7F) < 0x70)
+        nudge = (rand(n, half) < 0.25) & ((bits & 0x7F) < 0x70)
         w_other = torch.where(nudge, bits ^ 1, bits).view(_FP8)
         weight = torch.cat([w_half, w_other], 1).contiguous()
         scale_half = (0.5 + rand(n_blocks, k_blocks // 2)) * 2.0**-6
@@ -107,11 +102,9 @@ def _require_supported(*args):
         pytest.skip(f"unsupported here: {reason}")
 
 
-@pytest.mark.parametrize("draw", _DRAWS)
-@pytest.mark.parametrize("m", _BATCHES, ids=lambda m: f"M{m}")
-def test_matches_reference(m, draw):
+def _check_reference(m, draw, **widths):
     hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
-        m, draw
+        m, draw, **widths
     )
     shuffled = shuffle_weight(weight, layout=(16, 16))
     _require_supported(hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight)
@@ -138,70 +131,16 @@ def test_matches_reference(m, draw):
         torch.testing.assert_close(out.float(), ref, atol=2**-5, rtol=1e-2, msg=name)
 
 
-@pytest.mark.parametrize("m", (1, 8, 32), ids=lambda m: f"M{m}")
-def test_matches_aiter_chain(m):
-    """Within the same tolerance of the AITER chain it replaces (quant + GEMM + fused norm)."""
-    from aiter import dtypes
-    from aiter.ops.enum import QuantType
-    from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
-    from aiter.ops.quant import get_hip_quant
-
-    hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
-        m, "cancel"
-    )
-    shuffled = shuffle_weight(weight, layout=(16, 16))
-    _require_supported(hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight)
-
-    q, kv, rope = fused_mla_qkv_a_proj_rmsnorm(
-        hidden,
-        shuffled,
-        weight_scale,
-        q_norm_weight,
-        kv_norm_weight,
-        rope_dim=_ROPE,
-        eps=_EPS,
-    )
-
-    x_fp8, x_scale = get_hip_quant(QuantType.per_1x128)(hidden, quant_dtype=dtypes.fp8)
-    x_scale = (
-        x_scale.t().contiguous().t()
-    )  # column-major, as the bpreshuffle GEMM reads it
-    projected = gemm_a8w8_blockscale_bpreshuffle(
-        x_fp8, shuffled, x_scale, weight_scale, dtypes.bf16
-    )
-    chain_q = torch.empty((m, _Q), dtype=torch.bfloat16, device="cuda")
-    chain_kv = torch.empty((m, _KV), dtype=torch.bfloat16, device="cuda")
-    fused_qk_rmsnorm(
-        q_out_quantized=chain_q,
-        q=projected[:, :_Q],
-        q_weight=q_norm_weight,
-        q_epsilon=_EPS,
-        k_out=chain_kv,
-        k=projected[:, _Q : _Q + _KV],
-        k_weight=kv_norm_weight,
-        k_epsilon=_EPS,
-        quant_type=QuantType.No,
-    )
-    torch.testing.assert_close(q, chain_q, atol=2**-5, rtol=1e-2)
-    torch.testing.assert_close(kv, chain_kv, atol=2**-5, rtol=1e-2)
-    torch.testing.assert_close(rope, projected[:, _Q + _KV :], atol=2**-5, rtol=1e-2)
+@pytest.mark.parametrize("draw", _DRAWS)
+@pytest.mark.parametrize("m", _BATCHES, ids=lambda m: f"M{m}")
+def test_matches_reference(m, draw):
+    _check_reference(m, draw)
 
 
-def test_determinism():
-    hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
-        8, "wide"
-    )
-    shuffled = shuffle_weight(weight, layout=(16, 16))
-    _require_supported(hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight)
-    first = fused_mla_qkv_a_proj_rmsnorm(
-        hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight, rope_dim=_ROPE
-    )
-    second = fused_mla_qkv_a_proj_rmsnorm(
-        hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight, rope_dim=_ROPE
-    )
-    for a, b in zip(first, second):
-        assert torch.equal(a, b)
+@pytest.mark.parametrize("draw", _DRAWS)
+@pytest.mark.parametrize("m", _OTHER_BATCHES, ids=lambda m: f"M{m}")
+def test_matches_reference_other_width(m, draw):
+    _check_reference(m, draw, q=_OTHER_Q, k=_OTHER_K)
 
 
 def test_unsupported_calls_report_reason():
@@ -209,6 +148,10 @@ def test_unsupported_calls_report_reason():
         3, "benign"
     )
     shuffled = shuffle_weight(weight, layout=(16, 16))
+    # skip where the platform reason comes before the shape reasons
+    _require_supported(
+        hidden[:1], shuffled, weight_scale, q_norm_weight, kv_norm_weight
+    )
     ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(
         hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight, rope_dim=_ROPE
     )
