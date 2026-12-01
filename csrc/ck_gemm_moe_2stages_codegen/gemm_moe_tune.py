@@ -3359,6 +3359,26 @@ class FmoeTuner(TunerCommon):
 
         return (out * topk_weight.view(B, -1, 1)).sum(dim=1).to(dtype)
 
+    def working_set_bytes(self, info, stage):
+        """Expected bytes one call reads: the experts `token` rows route to, not every expert."""
+        token, model_dim, inter_dim, expert, topk = info[2:7]
+        dtype, q_dtype_w, use_g1u1 = info[8], info[10], info[12]
+        used = expert * (1 - (1 - topk / expert) ** token)
+        packed = 2 if q_dtype_w in (dtypes.fp4x2, dtypes.i4x2) else 1
+        w_bpe = self.get_bpe(q_dtype_w) / packed
+        w1 = (2 if use_g1u1 else 1) * inter_dim * model_dim * w_bpe
+        w2 = model_dim * inter_dim * w_bpe
+        per_expert = {"stage1": w1, "stage2": w2}.get(stage, w1 + w2)
+        activations = token * (model_dim + topk * inter_dim) * self.get_bpe(dtype)
+        return int(used * per_expert + activations)
+
+    def with_working_set(self, task):
+        """`task` with its perftest kwargs sized by `working_set_bytes`, not by every expert passed in."""
+        tag, kwargs = task[0], task[5]
+        assert isinstance(kwargs, dict), tag
+        kwargs = {**kwargs, "working_set_bytes": self.working_set_bytes(tag[0], tag[1])}
+        return (*task[:5], kwargs, *task[6:])
+
     def calculate(self, results, bpes=(1, 1, 2)):
         key, stage, _kernelName, _block_m, us, _err = results
         (
@@ -5932,6 +5952,9 @@ class FmoeTuner(TunerCommon):
             pattern = re.compile(kernel_regex)
             all_tasks = [task for task in all_tasks if pattern.search(task[0][2])]
             print(f"filtered tuning tasks with {kernel_regex!r}: {len(all_tasks)}")
+        # EP tasks route over a rank's local experts, which this estimate does not model.
+        if not args.ep_size:
+            all_tasks = [self.with_working_set(task) for task in all_tasks]
         # Record dispatched cases
         dispatched = {}
         for i, task in enumerate(all_tasks):

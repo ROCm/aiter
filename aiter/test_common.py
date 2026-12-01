@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import copy
 import inspect
+import math
 import multiprocessing as mp
 import os
 from functools import wraps
@@ -56,6 +57,7 @@ def perftest(
     needTrace=False,
     use_cuda_event=False,
     profile_warm_iters=1,
+    working_set_bytes=None,
 ):
     def decorator(func):
         def wrapper(*args, **kwargs):
@@ -77,13 +79,16 @@ def perftest(
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
                     free_memory += _device_tensor_bytes(*pristine, gpu_id)
-                # The flush colds the first pass; a 2 x LLC ring keeps later passes cold.
-                cache_size = min(
-                    2 * llc_bytes(gpu_id),
-                    (free_memory - iter_used_memory + inputSize) * 0.9,
+                # The flush colds the first pass; a ring that reads 2 x LLC keeps later
+                # passes cold. A sparse call reads less than it is passed (a MoE reads
+                # only its routed experts), so the ring is sized by what one call reads.
+                read = inputSize
+                if working_set_bytes is not None:
+                    read = max(1, min(int(working_set_bytes), inputSize))
+                copies_fit = (
+                    (free_memory - iter_used_memory + inputSize) * 0.9 / inputSize
                 )
-                cache_size = max(cache_size, 0)
-                num = int((cache_size + inputSize - 1) // inputSize)
+                num = math.ceil(max(min(2 * llc_bytes(gpu_id) / read, copies_fit), 0))
             num = min(num, num_iters)
 
             rotate_args = input_copies(args, kwargs, num, pristine, num_iters)
@@ -323,8 +328,15 @@ def run_perftest(
     needTrace=False,
     use_cuda_event=False,
     profile_warm_iters=1,
+    working_set_bytes=None,
     **kwargs,
 ):
+    """Time `func(*args, **kwargs)` on rotated input copies.
+
+    Pass `working_set_bytes` when one call reads much less than it is passed, so the
+    copies are sized by what it reads; it is ignored when `num_rotate_args` is set.
+    """
+
     @perftest(
         num_iters=num_iters,
         num_warmup=num_warmup,
@@ -333,6 +345,7 @@ def run_perftest(
         needTrace=needTrace,
         use_cuda_event=use_cuda_event,
         profile_warm_iters=profile_warm_iters,
+        working_set_bytes=working_set_bytes,
     )
     @wraps(func)
     def worker(*args, **kwargs):

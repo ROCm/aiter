@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import torch
 
-from aiter import smi_monitor, test_common
+from aiter import dtypes, smi_monitor, test_common
 from aiter.test_common import device_memory_profiling, input_copies, perftest
 from aiter.utility import measure
 
@@ -256,6 +256,26 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         # 128 KiB of inputs against a 1 MiB LLC: 16 copies make the 2 MiB ring.
         self.assertEqual(len(set(trace[-40:])), 16)
 
+    def test_working_set_sizes_the_ring(self):
+        trace = []
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+
+        def func(x, out):
+            trace.append(out.data_ptr())
+            return out.copy_(x)
+
+        # 128 KiB passed against a 256 KiB LLC; a ring must read 512 KiB.
+        for working_set, copies in ((None, 4), (32 << 10, 16), (1 << 30, 4)):
+            with self.subTest(working_set_bytes=working_set):
+                trace.clear()
+                with (
+                    patch.object(test_common, "flush_llc"),
+                    patch.object(test_common, "llc_bytes", return_value=256 << 10),
+                ):
+                    perftest(num_iters=40, working_set_bytes=working_set)(func)(x, out)
+                self.assertEqual(len(set(trace[-40:])), copies)
+
     def test_flush_buffer_is_twice_the_llc_and_kept(self):
         device = torch.cuda.current_device()
         buf = measure.llc_flush_buffer(device)
@@ -354,6 +374,47 @@ class TestLlcOnDevice(unittest.TestCase):
             llc = measure.llc_bytes(device)
         self.assertGreaterEqual(
             llc, torch.cuda.get_device_properties(device).L2_cache_size
+        )
+
+
+class TestMoeWorkingSet(unittest.TestCase):
+    def setUp(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        self.tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
+        self.info = lambda token: (
+            "gfx950", 256, token, 2048, 1024, 256, 8, None,
+            dtypes.bf16, dtypes.fp8, dtypes.fp8,
+            None, True, False,
+        )  # fmt: skip
+
+    def test_one_token_reads_its_eight_experts(self):
+        w1_expert = 2 * 1024 * 2048
+        ws = self.tuner.working_set_bytes(self.info(1), "stage1")
+        self.assertAlmostEqual(ws / (8 * w1_expert), 1, delta=0.01)
+        self.assertAlmostEqual(
+            self.tuner.working_set_bytes(self.info(1), "stage2") / (8 * w1_expert / 2),
+            1,
+            delta=0.01,
+        )
+
+    def test_many_tokens_read_every_expert(self):
+        ws = self.tuner.working_set_bytes(self.info(4096), "stage1")
+        self.assertGreaterEqual(ws, 256 * 2 * 1024 * 2048)
+
+    def test_task_kwargs_keep_their_own_options(self):
+        task = (
+            (self.info(1), "stage1", "k", 16), None, (), None, (), {"use_nt": 1}, None, (), {}, None,
+        )  # fmt: skip
+        kwargs = self.tuner.with_working_set(task)[5]
+        self.assertEqual(kwargs["use_nt"], 1)
+        self.assertEqual(
+            kwargs["working_set_bytes"],
+            self.tuner.working_set_bytes(self.info(1), "stage1"),
         )
 
 
