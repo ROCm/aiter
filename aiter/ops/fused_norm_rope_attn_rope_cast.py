@@ -7,7 +7,7 @@ import math
 import torch
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import get_gfx_runtime
+from ..jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 
 # The ctypes ABI follows these signatures positionally. Keep argument order in
 # sync with csrc/kernels/mla/fused_norm_rope_attn_rope_cast/fused_norm_rope_attn_rope_cast.cu.
@@ -16,7 +16,51 @@ MD_NAME = "module_fused_norm_rope_attn_rope_cast"
 __all__ = [
     "fused_norm_rope_attn_rope_cast",
     "fused_norm_rope_attn_rope_cast_bf16",
+    "is_fused_norm_rope_attn_rope_cast_supported",
 ]
+
+
+def is_fused_norm_rope_attn_rope_cast_supported(
+    num_heads: int = 16,
+    head_dim: int = 512,
+    *,
+    q_dtype: torch.dtype = torch.bfloat16,
+    cos_dtype: torch.dtype = torch.bfloat16,
+    sin_dtype: torch.dtype = torch.bfloat16,
+    rope_dim: int = 64,
+    backend: str | None = None,
+    arch: str | None = None,
+    device: torch.device | int | None = None,
+) -> bool:
+    """Query the two-source MXFP8 entry's shape/dtype/architecture support.
+
+    This is the capability predicate used by
+    :func:`fused_norm_rope_attn_rope_cast`, not the BF16-KV entry. It does not
+    compile or launch a kernel, allocate tensors, or inspect tensor contents.
+    A true result still requires the documented MXFP8 KV/scale layouts, CSR,
+    strides, alignment, buffer ownership and finite-value contracts.
+
+    ``rope_dim`` counts rotary channels, twice the cos/sin table width.
+    Explicit ``arch`` supports offline queries without a GPU. Otherwise use
+    the selected Torch device (the current device by default), independent of
+    build-time GPU_ARCHS. No available ROCm device returns False; device-query
+    errors propagate rather than hiding a broken runtime.
+    """
+    if (
+        num_heads not in (16, 32, 64, 128)
+        or head_dim != 512
+        or q_dtype != torch.bfloat16
+        or cos_dtype != torch.bfloat16
+        or sin_dtype != torch.bfloat16
+        or rope_dim != 64
+        or backend not in (None, "opus")
+    ):
+        return False
+    if arch is None:
+        if torch.version.hip is None or not torch.cuda.is_available():
+            return False
+        arch = get_gfx_runtime_for_device(device)
+    return arch == "gfx950"
 
 
 @compile_ops(MD_NAME, ffi_type="ctypes")
@@ -182,8 +226,35 @@ def _fused_norm_rope_attn_rope_cast_fwd(
     norm_eps: float,
     num_splits: int = 1,
     workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
 ) -> None:
     """Write outputs for the two-source FP8 interface, optionally with split-KV."""
+
+
+# An H64 two-way split whose CTA pairs reduce in-kernel synchronizes each pair
+# through zeroed flag words (one 128-byte line per token) that the kernel leaves
+# zero. Launches that may run concurrently need separate flags, so the default
+# flags belong to a (device, stream): kernels on one stream run in order.
+_SPLIT_FLAG_WORDS = 32
+_SPLIT_FLAG_TOKENS = 4096
+_split_flags_by_stream: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _stream_split_flags(device: torch.device, tokens: int) -> torch.Tensor | None:
+    if tokens > _SPLIT_FLAG_TOKENS:
+        return None
+    key = (device.index, torch.cuda.current_stream(device).cuda_stream)
+    flags = _split_flags_by_stream.get(key)
+    if flags is None:
+        # Zeroing inside a graph would repeat on every replay. Until an eager
+        # call on this stream allocates them, use the separate reduction.
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        flags = torch.zeros(
+            _SPLIT_FLAG_TOKENS * _SPLIT_FLAG_WORDS, dtype=torch.int32, device=device
+        )
+        _split_flags_by_stream[key] = flags
+    return flags
 
 
 def fused_norm_rope_attn_rope_cast(
@@ -211,6 +282,7 @@ def fused_norm_rope_attn_rope_cast(
     norm_eps: float = 1e-6,
     num_splits: int = 0,
     workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fuse Q preparation, two-source FP8 attention and output RoPE/quantization.
 
@@ -270,6 +342,16 @@ def fused_norm_rope_attn_rope_cast(
     its shape must match the selected count for the current input capacities.
     No workspace is used with one split.
 
+    H64 decode with two splits can reduce inside the attention kernel. Its CTA
+    pairs synchronize through ``split_flags``, a zeroed contiguous int32 buffer
+    of at least ``32*T`` elements that every launch leaves zero, so graph
+    replay needs no reset. Launches that may run concurrently must not share
+    it. When omitted, each (device, stream) gets its own buffer on its first
+    eager call; a graph captured on a stream without one uses the separate
+    reduction. Graphs captured on one stream share its buffer: replay them in
+    order or pass distinct ``split_flags``. Results are bitwise identical
+    either way.
+
     All tensors must be on q.device. Output buffers must be contiguous and
     disjoint from inputs and each other. Warm up before graph capture.
     """
@@ -277,13 +359,33 @@ def fused_norm_rope_attn_rope_cast(
         raise ValueError("backend must be None or 'opus'")
     if not isinstance(q, torch.Tensor) or q.ndim != 3 or q.device.type != "cuda":
         raise ValueError("q must be a GPU tensor [T,H,512]")
-    if q.dtype != torch.bfloat16:
-        raise ValueError("q must have dtype torch.bfloat16")
     t, h, d = q.shape
-    if h not in (16, 32, 64, 128) or d != 512:
-        raise ValueError("two-source FP8 attention requires H16/H32/H64/H128 and D512")
+    if (
+        not isinstance(cos, torch.Tensor)
+        or not isinstance(sin, torch.Tensor)
+        or cos.ndim != 2
+        or sin.shape != cos.shape
+    ):
+        raise ValueError("cos and sin must have matching [P,32] shapes")
+    if not is_fused_norm_rope_attn_rope_cast_supported(
+        h,
+        d,
+        q_dtype=q.dtype,
+        cos_dtype=cos.dtype,
+        sin_dtype=sin.dtype,
+        rope_dim=cos.shape[-1] * 2,
+        backend=backend,
+        device=q.device,
+    ):
+        raise ValueError(
+            "two-source FP8 attention requires gfx950, H16/H32/H64/H128, "
+            "D512, BF16 q/cos/sin dtype and 64 rotary channels"
+        )
     if type(num_splits) is not int or not 0 <= num_splits <= 32:
         raise ValueError("num_splits must be an integer in [0,32]")
+    pair_flags = split_flags
+    if pair_flags is None and h == 64 and t > 48:
+        pair_flags = _stream_split_flags(q.device, t)
     if num_splits == 0:
         num_splits = 1
         if t:
@@ -347,6 +449,8 @@ def fused_norm_rope_attn_rope_cast(
         )
     if num_splits == 1 and workspace is not None:
         raise ValueError("workspace requires num_splits > 1")
+    if num_splits == 2:
+        split_flags = pair_flags
     if out is None:
         out = torch.empty((t, h // 8, 4096), device=q.device, dtype=torch.float8_e4m3fn)
     if out_scale is None:
@@ -377,6 +481,7 @@ def fused_norm_rope_attn_rope_cast(
         float(norm_eps),
         num_splits,
         workspace,
+        split_flags,
     )
     return out, out_scale, lse
 
