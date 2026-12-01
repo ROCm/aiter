@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # ruff: noqa: PIE808
-# The kernel source is kept as written: the traced loops spell out their start.
+# PIE808: the traced loops spell out their start.
 
 """BM128 pipeline of the gfx942 FP8 block-scale MoE GateUp / Down kernels: every sorted block with no route at row 128.
 
@@ -53,7 +53,12 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .helpers import BufferTensor, pack_bf16x2_rne
+from .helpers import (
+    _buffer_load_dword,
+    _buffer_load_dwordx4,
+    _buffer_resource,
+    pack_bf16x2_rne,
+)
 from .moe_gateup_a8w8_blockscale_gfx942_lds import (
     FP8_MAX,
     LOG2E,
@@ -63,7 +68,6 @@ from .moe_gateup_a8w8_blockscale_gfx942_lds import (
     TILE_K,
     TOKEN_MASK,
     _lds_dwords,
-    _rsrc_of,
 )
 
 WAVES = 8
@@ -95,14 +99,14 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     """emit(ctx): the BM128 pipeline of the task (ctx.block, ctx.n_tile) of the GateUp ("gateup": n_dim = inter_dim,
     k_dim = hidden_dim) or Down ("down": n_dim = hidden_dim, k_dim = inter_dim) kernel; see the module doc.
 
-    ctx: the kernel's pointers (pA, pB, pOut, pScaleA, pScaleB, pSortedIds, pExpertIds; GateUp: pScaleOut; Down:
-    pSortedWeights and, with single_store, pRouteCounts), num_tokens, num_blocks, tid (0..511), block, n_tile and
+    ctx: the kernel's pointers (argA, argB, argC, argScaleA, argScaleB, argSortedIds, argExpertIds; GateUp: argScaleC;
+    Down: argSortedWeights and, with single_store, argRouteCounts), num_tokens, num_blocks, tid (0..511), block, n_tile and
     lds, an Int32 pointer to LDS_DWORDS dwords of LDS.
     """
     assert mode in ("gateup", "down"), mode
     gateup = mode == "gateup"
     assert not (gateup and single_store)
-    KB = k_dim // TILE_K
+    num_k_tiles = k_dim // TILE_K
     if gateup:
         I = n_dim
         tile_n = 128
@@ -122,12 +126,12 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     side_groups = GROUPS // sides
 
     def emit(ctx):
-        pA, pB, pOut, pScaleA, pScaleB = (
-            ctx.pA,
-            ctx.pB,
-            ctx.pOut,
-            ctx.pScaleA,
-            ctx.pScaleB,
+        argA, argB, argC, argScaleA, argScaleB = (
+            ctx.argA,
+            ctx.argB,
+            ctx.argC,
+            ctx.argScaleA,
+            ctx.argScaleB,
         )
         num_tokens, num_blocks, block, n_tile = (
             ctx.num_tokens,
@@ -152,15 +156,8 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
 
         # Indices equal to the BM256 pipeline's would be shared with it (SimplifyCFG / GVN) and live through it.
         tid = opaque(ctx.tid, "bm128 tid")
-        lane = tid % 64
-        wave = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 64).ir_value()))
-
-        def load_i32(rsrc, voffset):
-            return fx.Int32(
-                rocdl.raw_ptr_buffer_load(
-                    T.i32, rsrc, fx.Int32(voffset).ir_value(), zero, zero
-                )
-            )
+        lane_id = tid % 64
+        wave_id = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 64).ir_value()))
 
         def uniform(value):
             return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
@@ -168,62 +165,51 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         def decode(fused):
             """(token, valid) of a sorted ID."""
             token = fused & TOKEN_MASK
-            slot = (fused >> 24) & 255
-            return token, (token < num_tokens) & (slot < topk)
+            topk_slot = (fused >> 24) & 255
+            return token, (token < num_tokens) & (topk_slot < topk)
 
         row_base = block * SORT_BLOCK_M
         capacity = num_blocks * SORT_BLOCK_M
-        sorted_rsrc = _rsrc_of(ctx.pSortedIds, capacity * 4)
-        expert_rsrc = _rsrc_of(ctx.pExpertIds, num_blocks * 4)
-        expert = uniform(load_i32(expert_rsrc, block * 4))
+        sorted_rsrc = _buffer_resource(ctx.argSortedIds, capacity * 4)
+        expert_rsrc = _buffer_resource(ctx.argExpertIds, num_blocks * 4)
+        expert = uniform(_buffer_load_dword(expert_rsrc, block * 4))
         # An expert's blocks follow each other: a block that continues the previous block's expert shares its weights
         # with that expert's BM256 tasks. Block 0 loads nothing for its predecessor.
         shares_weights = (block > 0) & (
-            uniform(load_i32(expert_rsrc, (block - 1) * 4)) == expert
+            uniform(_buffer_load_dword(expert_rsrc, (block - 1) * 4)) == expert
         )
 
-        b_tensor = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                pB
-                + (
-                    fx.Int64(expert) * (expert_rows * k_dim // 4)
-                    + fx.Int64(n_tile) * (tile_n * k_dim // 4)
-                ),
-                fx.make_layout(1, 1),
+        b_rsrc = _buffer_resource(
+            argB
+            + (
+                fx.Int64(expert) * (expert_rows * k_dim // 4)
+                + fx.Int64(n_tile) * (tile_n * k_dim // 4)
             ),
-            max_size=False,
-            num_records_bytes=tile_rows * k_dim,
+            tile_rows * k_dim,
         )
-        b_packet = BufferTensor(
-            fx.make_view(fx.get_iter(b_tensor), fx.make_layout(4, 1))
-        )
-        # Lane l, load j of a group's K block: weight row l % 16, K 64 j + 16 (l // 16) + [0, 16).
-        b_voffset = lane * 16
-        # The A reads take the same K: row lane % 16 of a slice, 16 B column 4 j + lane // 16.
-        a_read = [_lds_dwords(lane % 16, j * 4 + lane // 16) for j in range(2)]
+        # Lane l, load half_k of a group's K block: weight row l % 16, K 64 half_k + 16 (l // 16) + [0, 16).
+        b_src_offset = lane_id * 16
+        # The A reads take the same K: row lane_id % 16 of a slice, 16-byte chunk 4 half_k + lane_id // 16.
+        ldsA_rd = [
+            _lds_dwords(lane_id % 16, half_k * 4 + lane_id // 16)
+            for half_k in range_constexpr(2)
+        ]
 
         # GateUp: a [tokens, K] with a_scale_t [K/128, tokens]; Down: GateUp's sorted rows [capacity, K] and scales.
         a_rows_total = num_tokens if const_expr(gateup) else capacity
-        a_tensor = fx.rocdl.make_buffer_tensor(
-            fx.make_view(pA, fx.make_layout(1, 1)),
-            max_size=False,
-            num_records_bytes=a_rows_total * k_dim,
-        )
-        a_packet = BufferTensor(
-            fx.make_view(fx.get_iter(a_tensor), fx.make_layout(4, 1))
-        )
-        sa_rsrc = _rsrc_of(pScaleA, a_rows_total * (KB * 4))
-        sa_base = fx.recast_iter(fx.Float32, ctx.lds + 2 * A_TILE_DWORDS)
+        a_rsrc = _buffer_resource(argA, a_rows_total * k_dim)
+        scaleA_rsrc = _buffer_resource(argScaleA, a_rows_total * (num_k_tiles * 4))
+        lds_scaleA_base = fx.recast_iter(fx.Float32, ctx.lds + 2 * A_TILE_DWORDS)
         row_max_base = fx.recast_iter(fx.Float32, ctx.lds + A_TILE_DWORDS)
         if const_expr(not gateup):
             # One SSA value for every branch: per-branch copies would meet in a phi if LLVM sank the stores.
-            out_base = fx.Int64(fx.ptrtoint(pOut)).ir_value()
+            out_base = fx.Int64(fx.ptrtoint(argC)).ir_value()
 
         def lds_view(dwords, count=4):
             return fx.make_view(ctx.lds + dwords, fx.make_layout(count, 1))
 
-        def sa_view(index, count):
-            return fx.make_view(sa_base + index, fx.make_layout(count, 1))
+        def lds_scaleA_view(index, count):
+            return fx.make_view(lds_scaleA_base + index, fx.make_layout(count, 1))
 
         def row_max_view(index, count):
             return fx.make_view(row_max_base + index, fx.make_layout(count, 1))
@@ -233,43 +219,43 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
 
-        def block_soffset(k_block, stride):
+        def block_soffset(ki, stride):
             # Past the last K block the load points out of every descriptor and moves no data.
-            return (k_block < KB).select(k_block * stride, fx.Int32(OOB_OFFSET))
+            return (ki < num_k_tiles).select(ki * stride, fx.Int32(OOB_OFFSET))
 
         def k_loop(body, tag):
             """body(K block, its position 0 / 1 in the loop's body of two blocks) for every K block. An odd K / 128
             runs its first block ahead of the loop, as position 1."""
-            first_local = KB % 2
-            if const_expr(first_local):
+            first_slot = num_k_tiles % 2
+            if const_expr(first_slot):
                 body(fx.Int32(0), 1)
             # An opaque trip count keeps the K loop a loop: with one iteration LLVM flattens it and the straight-line
             # code spills, and these launches have no scratch.
             loops = fx.Int32(
                 llvm.inline_asm(
                     T.i32,
-                    [fx.Int32(KB // 2).ir_value()],
+                    [fx.Int32(num_k_tiles // 2).ir_value()],
                     f"s_mov_b32 $0, $1 ; {tag}",
                     "=s,s",
                     has_side_effects=True,
                 )
             )
-            for k_outer in range(0, loops):
-                for k_local in range_constexpr(2):
-                    body(fx.Int32(k_outer) * 2 + (k_local + first_local), k_local)
+            for kidx in range(0, loops):
+                for slot in range_constexpr(2):
+                    body(fx.Int32(kidx) * 2 + (slot + first_slot), slot)
 
         def silu_mul(gate_values, up_values):
             result = []
-            for element in range_constexpr(4):
-                gate = gate_values[element]
+            for elem in range_constexpr(4):
+                gate = gate_values[elem]
                 exponent = fx.Float32(rocdl.exp2(T.f32, (gate * -LOG2E).ir_value()))
                 inverse = fx.Float32(rocdl.rcp(T.f32, (exponent + 1.0).ir_value()))
-                result.append(gate * inverse * up_values[element])
+                result.append(gate * inverse * up_values[elem])
             return result
 
         def run(S, aux, tag):
             """The task on S 16-row slices (16 S >= the rows the block uses), B loaded with cache policy aux."""
-            if wave < COMPUTE_WAVES:
+            if wave_id < COMPUTE_WAVES:
                 compute(S, aux, tag)
             else:
                 feed(S, tag)
@@ -285,274 +271,295 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             copy_block = 8 * FEED_WAVES
             copies = -(-S * SLICE_ROWS // copy_block)
             copy_rows = [ftid // 8 + copy_block * c for c in range_constexpr(copies)]
-            a_offsets = []
+            a_src_offsets = []
             for c in range_constexpr(copies):
                 token, valid = decode(
-                    load_i32(sorted_rsrc, (row_base + copy_rows[c]) * 4)
+                    _buffer_load_dword(sorted_rsrc, (row_base + copy_rows[c]) * 4)
                 )
                 a_row = token if const_expr(gateup) else row_base + copy_rows[c]
-                a_offsets.append(
+                a_src_offsets.append(
                     valid.select(a_row * k_dim + ftid % 8 * 16, fx.Int32(OOB_OFFSET))
                 )
             # One A scale per thread and K block: row ftid % 128 (two threads load each one, so the K loop needs no
             # branch). Padding rows load zeros.
-            sa_row = ftid % SMALL_M_ROWS
-            sa_token, sa_valid = decode(load_i32(sorted_rsrc, (row_base + sa_row) * 4))
-            sa_offset = sa_valid.select(
-                (sa_token if gateup else row_base + sa_row) * 4, fx.Int32(OOB_OFFSET)
+            scaleA_row = ftid % SMALL_M_ROWS
+            scaleA_token, scaleA_valid = decode(
+                _buffer_load_dword(sorted_rsrc, (row_base + scaleA_row) * 4)
             )
-            a_write = [
+            scaleA_src_offset = scaleA_valid.select(
+                (scaleA_token if gateup else row_base + scaleA_row) * 4,
+                fx.Int32(OOB_OFFSET),
+            )
+            ldsA_wr = [
                 _lds_dwords(copy_rows[c], ftid % 8) for c in range_constexpr(copies)
             ]
-            # Staging slot and LDS tile k_local hold K block k, k_local its position in the K loop's body.
-            a_stage = fx.make_rmem_tensor(
+            # Staging slot and LDS tile `slot` hold K block k; slot is its position in the K loop's body of two blocks.
+            a_prefetch_reg = fx.make_rmem_tensor(
                 fx.make_layout((4, 2 * copies), (1, 4)), fx.Int32
             )
-            sa_stage = fx.make_rmem_tensor(fx.make_layout((1, 2), (1, 1)), fx.Float32)
+            scaleA_prefetch_reg = fx.make_rmem_tensor(
+                fx.make_layout((1, 2), (1, 1)), fx.Float32
+            )
 
-            def issue_a(k_block, k_local):
-                soffset = block_soffset(k_block, TILE_K)
+            def load_A(ki, slot):
+                soffset = block_soffset(ki, TILE_K)
                 for c in range_constexpr(copies):
-                    a_stage[None, k_local * copies + c].store(
-                        a_packet.load(voffset_bytes=a_offsets[c], soffset_bytes=soffset)
+                    a_prefetch_reg[None, slot * copies + c].store(
+                        _buffer_load_dwordx4(a_rsrc, a_src_offsets[c], soffset)
                     )
-                soffset = block_soffset(k_block, a_rows_total * 4)
-                value = rocdl.raw_ptr_buffer_load(
-                    T.f32,
-                    sa_rsrc,
-                    fx.Int32(sa_offset).ir_value(),
-                    fx.Int32(soffset).ir_value(),
-                    zero,
+                soffset = block_soffset(ki, a_rows_total * 4)
+                value = _buffer_load_dword(
+                    scaleA_rsrc, scaleA_src_offset, soffset, dtype=fx.Float32
                 )
-                sa_stage[None, k_local].store(
-                    Vec.from_elements([fx.Float32(value)], fx.Float32)
+                scaleA_prefetch_reg[None, slot].store(
+                    Vec.from_elements([value], fx.Float32)
                 )
 
-            def write_a(k_local):
-                """The A rows and scale staged in slot k_local into LDS tile k_local."""
+            def lds_wr_A(slot):
+                """The A rows and scale staged in slot `slot` into LDS tile `slot`."""
                 for c in range_constexpr(copies):
-                    lds_view(a_write[c] + k_local * A_TILE_DWORDS).store(
-                        a_stage[None, k_local * copies + c].load()
+                    lds_view(ldsA_wr[c] + slot * A_TILE_DWORDS).store(
+                        a_prefetch_reg[None, slot * copies + c].load()
                     )
-                sa_view(k_local * SMALL_M_ROWS + sa_row, 1).store(
-                    sa_stage[None, k_local].load()
+                lds_scaleA_view(slot * SMALL_M_ROWS + scaleA_row, 1).store(
+                    scaleA_prefetch_reg[None, slot].load()
                 )
 
-            def feed_block(k_block, k_local):
+            def feed_k_tile(ki, slot):
                 # A of k + 2 into the staging slot A of k left, and A of k + 1 into the LDS tile the compute waves do
                 # not read in block k.
-                issue_a(k_block + 2, k_local)
-                write_a(1 - k_local)
+                load_A(ki + 2, slot)
+                lds_wr_A(1 - slot)
                 # The compute waves' barrier of block k.
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
 
             # Prologue in the K loop's VMEM order: a wait in the loop then holds for its first iteration and its back
             # edge alike.
-            first_local = KB % 2
-            issue_a(fx.Int32(0), first_local)
+            first_slot = num_k_tiles % 2
+            load_A(fx.Int32(0), first_slot)
             rocdl.sched_barrier(0)
-            issue_a(fx.Int32(1), 1 - first_local)
+            load_A(fx.Int32(1), 1 - first_slot)
             rocdl.sched_barrier(0)
-            write_a(first_local)
+            lds_wr_A(first_slot)
             rocdl.s_waitcnt(lgkmcnt=0)
             barrier()
-            k_loop(feed_block, f"bm128 feed loops, {tag}")
+            k_loop(feed_k_tile, f"bm128 feed loops, {tag}")
 
         def compute(S, aux, tag):
             """Waves 0..3: B of the wave's 4 weight groups straight into VGPRs, the A slices from LDS, MFMAs, dequant
             and the epilogue."""
             b_group_offsets = [
-                (wave * (16 * side_groups) + group_rows[g]) * k_dim
+                (wave_id * (16 * side_groups) + group_rows[g]) * k_dim
                 for g in range(GROUPS)
             ]
-            # The B scales of every K block of the wave in one VGPR, read with v_readlane.
+            # The B scales of every K block of the wave in one VGPR, read with readlane_scale_b.
             if const_expr(gateup):
-                # Lane side * KB + k: side 0 gate, 1 up.
-                scale_side = lane // KB
+                # Lane side * num_k_tiles + k: side 0 gate, 1 up.
+                scale_side = lane_id // num_k_tiles
                 scale_offset = (
-                    (expert * scale_groups + n_tile + scale_side * (I // 128)) * KB
-                    + lane
-                    - scale_side * KB
+                    (expert * scale_groups + n_tile + scale_side * (I // 128))
+                    * num_k_tiles
+                    + lane_id
+                    - scale_side * num_k_tiles
                 ) * 4
-                scale_valid = lane < 2 * KB
+                scale_valid = lane_id < 2 * num_k_tiles
             else:
                 # A wave's rows lie in one 128-row scale group; the task's 256 rows span two.
                 scale_offset = (
-                    (expert * scale_groups + n_tile * 2 + wave * (16 * GROUPS) // 128)
-                    * KB
-                    + lane
+                    (
+                        expert * scale_groups
+                        + n_tile * 2
+                        + wave_id * (16 * GROUPS) // 128
+                    )
+                    * num_k_tiles
+                    + lane_id
                 ) * 4
-                scale_valid = lane < KB
-            sb_lanes = fx.Float32(
-                rocdl.raw_ptr_buffer_load(
-                    T.f32,
-                    _rsrc_of(pScaleB, num_experts * scale_groups * (KB * 4)),
-                    scale_valid.select(scale_offset, fx.Int32(OOB_OFFSET)).ir_value(),
-                    zero,
-                    zero,
-                )
+                scale_valid = lane_id < num_k_tiles
+            scaleB_lanes = _buffer_load_dword(
+                _buffer_resource(
+                    argScaleB, num_experts * scale_groups * (num_k_tiles * 4)
+                ),
+                scale_valid.select(scale_offset, fx.Int32(OOB_OFFSET)),
+                dtype=fx.Float32,
             )
 
-            def scale_b(side, k_block):
-                index = k_block + side * KB if const_expr(gateup) else k_block
+            def readlane_scale_b(side, ki):
+                index = ki + side * num_k_tiles if const_expr(gateup) else ki
                 return fx.Float32(
                     rocdl.readlane(
-                        T.f32, sb_lanes.ir_value(), fx.Int32(index).ir_value()
+                        T.f32, scaleB_lanes.ir_value(), fx.Int32(index).ir_value()
                     )
                 )
 
-            # B ring slot (buffer * GROUPS + group) * 2 + j: K block k uses buffer k_local, its position in the K
-            # loop's body of two blocks.
-            b_ring = fx.make_rmem_tensor(
+            # b_prefetch_reg column (slot * GROUPS + g) * 2 + half_k: weight group g of the K block in slot `slot`
+            # (its position in the K loop's body of two blocks); B goes from these VGPRs straight into the MFMAs.
+            b_prefetch_reg = fx.make_rmem_tensor(
                 fx.make_layout((4, 4 * GROUPS), (1, 4)), fx.Int32
             )
-            accum = fx.make_rmem_tensor(
+            frag_C = fx.make_rmem_tensor(
                 fx.make_layout((4, GROUPS * S), (1, 4)), fx.Float32
             )
             # A K block's MFMA chains of a slice: pair p holds weight groups 2 p, 2 p + 1 (GateUp: the gate pair, then
             # the up pair).
-            partial = fx.make_rmem_tensor(
+            frag_P = fx.make_rmem_tensor(
                 fx.make_layout((4, GROUPS), (1, 4)), fx.Float32
             )
-            partial_scale = fx.make_rmem_tensor(
+            fifo_dq_scale = fx.make_rmem_tensor(
                 fx.make_layout((1, 2), (1, 1)), fx.Float32
             )
 
-            def issue_b(k_block, k_local):
-                soffset = block_soffset(k_block, B_GROUP_K_BYTES)
+            def load_B(ki, slot):
+                soffset = block_soffset(ki, B_GROUP_K_BYTES)
                 for g in range_constexpr(GROUPS):
-                    for j in range_constexpr(2):
-                        b_ring[None, (k_local * GROUPS + g) * 2 + j].store(
-                            b_packet.load(
-                                voffset_bytes=b_voffset + j * 1024,
-                                soffset_bytes=b_group_offsets[g] + soffset,
+                    for half_k in range_constexpr(2):
+                        b_prefetch_reg[None, (slot * GROUPS + g) * 2 + half_k].store(
+                            _buffer_load_dwordx4(
+                                b_rsrc,
+                                b_src_offset + half_k * 1024,
+                                b_group_offsets[g] + soffset,
                                 aux=aux,
                             )
                         )
 
-            def read_a(k_local, s, j):
-                """A words of 64-K half j of slice s."""
-                return Vec(
-                    lds_view(
-                        a_read[j]
-                        + (k_local * A_TILE_DWORDS + s * SLICE_ROWS * ROW_DWORDS)
-                    ).load()
-                ).bitcast(fx.Int64)
+            def lds_rd_A(slot, s):
+                """A of slice s in LDS tile `slot` as i64 MFMA operand words: frag_A[half_k][word]."""
+                return [
+                    Vec(
+                        lds_view(
+                            ldsA_rd[half_k]
+                            + (slot * A_TILE_DWORDS + s * SLICE_ROWS * ROW_DWORDS)
+                        ).load()
+                    ).bitcast(fx.Int64)
+                    for half_k in range_constexpr(2)
+                ]
 
-            def read_sa(k_local, s):
+            def lds_rd_scale_a(slot, s):
                 return Vec(
-                    sa_view(
-                        k_local * SMALL_M_ROWS + s * SLICE_ROWS + lane % 16, 1
+                    lds_scaleA_view(
+                        slot * SMALL_M_ROWS + s * SLICE_ROWS + lane_id % 16, 1
                     ).load()
                 )[0]
 
             def retire(s, pair, index):
-                """acc += partial * scale for element `index` (0..7) of a finished pair of chains."""
+                """frag_C += frag_P * fifo_dq_scale for element `index` (0..7) of a finished pair of chains."""
                 group = pair * 2 + index // 4
-                target = accum[None, s * GROUPS + group]
-                target[index % 4] = fx.fma(
-                    Vec(partial[None, group].load())[index % 4],
-                    Vec(partial_scale[None, pair].load())[0],
-                    target[index % 4],
+                sub_frag_C = frag_C[None, s * GROUPS + group]
+                sub_frag_C[index % 4] = fx.fma(
+                    Vec(frag_P[None, group].load())[index % 4],
+                    Vec(fifo_dq_scale[None, pair].load())[0],
+                    sub_frag_C[index % 4],
                 )
 
-            def k_block_body(k_block, k_local):
-                """K block k_block: its MFMAs and dequant on LDS tile k_local, and the B loads of the next block."""
+            def do_gemm(s, frag_A, frag_B, dq_scale_a, dq_scale_b):
+                # The MFMAs of slice s: two pairs of weight groups, 16 MFMA (2 pairs x 4 K steps x 2 groups), A and
+                # B swapped (D[n][m]). Each MFMA is followed by one FP32 FMA that retires one element of the pair
+                # before (for pair 0: the last pair of the slice, or K block, before).
+                for pair in range_constexpr(2):
+                    old_slice = s if pair == 1 else (s - 1 if s > 0 else S - 1)
+                    for k_step in range_constexpr(4):
+                        half_k, word = divmod(k_step, 2)
+                        for n0 in range_constexpr(2):
+                            g = pair * 2 + n0
+                            accumulator = (
+                                Vec.filled(4, 0.0, fx.Float32)
+                                if k_step == 0
+                                else Vec(frag_P[None, g].load())
+                            )
+                            # Raw MFMA, not an MMA atom with fx.gemm: one instruction at a time on i64 words of the
+                            # B registers and the LDS A fragment, A and B swapped (D[n][m]), each followed by one
+                            # scale FMA under sched_barrier.
+                            frag_P[None, g].store(
+                                Vec(
+                                    rocdl.mfma_f32_16x16x32_fp8_fp8(
+                                        T.f32x4,
+                                        [
+                                            frag_B[g][half_k][word],
+                                            frag_A[half_k][word],
+                                            accumulator,
+                                            0,
+                                            0,
+                                            0,
+                                        ],
+                                    )
+                                )
+                            )
+                            # Keep MFMA -> FMA order: the retired partial has MFMAs of XDL latency cover.
+                            rocdl.sched_barrier(0)
+                            retire(old_slice, 1 - pair, k_step * 2 + n0)
+                            rocdl.sched_barrier(0)
+                    # This pair's scale, for its retirement under the next pair (its slot's last use is over).
+                    fifo_dq_scale[None, pair].store(
+                        Vec.from_elements(
+                            [dq_scale_a * dq_scale_b[pair * sides // 2]], fx.Float32
+                        )
+                    )
+
+            def run_k_tile(ki, slot):
+                """K block ki: its MFMAs and dequant on LDS tile `slot`, and the B loads of the next block."""
                 # B of the next K block goes first: no wait.
-                issue_b(k_block + 1, 1 - k_local)
-                sb = [scale_b(side, k_block) for side in range_constexpr(sides)]
-                b_words = [
+                load_B(ki + 1, 1 - slot)
+                dq_scale_b = [
+                    readlane_scale_b(side, ki) for side in range_constexpr(sides)
+                ]
+                frag_B = [
                     [
                         Vec(
-                            b_ring[None, (k_local * GROUPS + g) * 2 + j].load()
+                            b_prefetch_reg[
+                                None, (slot * GROUPS + g) * 2 + half_k
+                            ].load()
                         ).bitcast(fx.Int64)
-                        for j in range_constexpr(2)
+                        for half_k in range_constexpr(2)
                     ]
                     for g in range_constexpr(GROUPS)
                 ]
-                a_words = [read_a(k_local, 0, j) for j in range_constexpr(2)]
-                sa = read_sa(k_local, 0)
+                frag_A = lds_rd_A(slot, 0)
+                dq_scale_a = lds_rd_scale_a(slot, 0)
                 for s in range_constexpr(S):
-                    a_next, sa_next = None, None
+                    frag_A_next, dq_scale_a_next = None, None
                     if const_expr(s + 1 < S):
                         # Slice s + 1 is read before the MFMAs of slice s, which hide its LDS latency.
-                        a_next = [read_a(k_local, s + 1, j) for j in range_constexpr(2)]
-                        sa_next = read_sa(k_local, s + 1)
-                    for pair in range_constexpr(2):
-                        # Retired under this pair's MFMAs: the pair before (the last one of the slice, or K block,
-                        # before for pair 0).
-                        old_slice = s if pair == 1 else (s - 1 if s > 0 else S - 1)
-                        for step in range_constexpr(4):
-                            j, h = divmod(step, 2)
-                            for inner in range_constexpr(2):
-                                g = pair * 2 + inner
-                                accumulator = (
-                                    Vec.filled(4, 0.0, fx.Float32)
-                                    if step == 0
-                                    else Vec(partial[None, g].load())
-                                )
-                                partial[None, g].store(
-                                    Vec(
-                                        rocdl.mfma_f32_16x16x32_fp8_fp8(
-                                            T.f32x4,
-                                            [
-                                                b_words[g][j][h],
-                                                a_words[j][h],
-                                                accumulator,
-                                                0,
-                                                0,
-                                                0,
-                                            ],
-                                        )
-                                    )
-                                )
-                                # Keep MFMA -> FMA order: the retired partial has MFMAs of XDL latency cover.
-                                rocdl.sched_barrier(0)
-                                retire(old_slice, 1 - pair, step * 2 + inner)
-                                rocdl.sched_barrier(0)
-                        # This pair's scale, for its retirement under the next pair (its slot's last use is over).
-                        partial_scale[None, pair].store(
-                            Vec.from_elements([sa * sb[pair * sides // 2]], fx.Float32)
-                        )
-                    a_words, sa = a_next, sa_next
-                # One barrier per K block: the feed waves have written tile 1 - k_local and every compute wave is done
-                # with tile k_local, which the next block overwrites. The LDS reads must have returned by then:
+                        frag_A_next = lds_rd_A(slot, s + 1)
+                        dq_scale_a_next = lds_rd_scale_a(slot, s + 1)
+                    do_gemm(s, frag_A, frag_B, dq_scale_a, dq_scale_b)
+                    frag_A, dq_scale_a = frag_A_next, dq_scale_a_next
+                # One barrier per K block: the feed waves have written tile 1 - slot and every compute wave is done
+                # with tile slot, which the next block overwrites. The LDS reads must have returned by then:
                 # instruction selection may move the MFMAs that consume them past the barrier.
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
 
-            issue_b(fx.Int32(0), KB % 2)
+            load_B(fx.Int32(0), num_k_tiles % 2)
             rocdl.sched_barrier(0)
-            accum.fill(0)
+            frag_C.fill(0)
             # The first pair retires these zeros as the "previous" one.
             for index in range_constexpr(GROUPS):
-                partial[None, index].store(Vec.filled(4, 0.0, fx.Float32))
+                frag_P[None, index].store(Vec.filled(4, 0.0, fx.Float32))
             for index in range_constexpr(2):
-                partial_scale[None, index].store(Vec.filled(1, 0.0, fx.Float32))
+                fifo_dq_scale[None, index].store(Vec.filled(1, 0.0, fx.Float32))
             # The feed waves have written the first K block's tile.
             barrier()
-            k_loop(k_block_body, f"bm128 k loops, {tag}")
+            k_loop(run_k_tile, f"bm128 k loops, {tag}")
             # The last pair has no later MFMA shadow.
             for index in range_constexpr(8):
                 retire(S - 1, 1, index)
 
             # From another copy of tid: indices equal to the K loop's would otherwise live across it.
             if const_expr(gateup):
-                gateup_epilogue(S, accum, opaque(tid, f"bm128 epilogue, {tag}"))
+                gateup_epilogue(S, frag_C, opaque(tid, f"bm128 epilogue, {tag}"))
             else:
-                down_epilogue(S, accum, opaque(tid, f"bm128 epilogue, {tag}"))
+                down_epilogue(S, frag_C, opaque(tid, f"bm128 epilogue, {tag}"))
 
-        def gateup_epilogue(S, accum, tid):
+        def gateup_epilogue(S, frag_C, tid):
             """FP8 per (row, 128 columns) of SiLU(gate) * up, through LDS: every dwordx4 store writes 16 B of a row."""
-            lane = tid % 64
+            lane_id = tid % 64
             half = GROUPS // 2
             # values[s][sub]: the wave's 16-column subtile `sub` of slice s.
             values = [
                 [
                     silu_mul(
-                        Vec(accum[None, s * GROUPS + sub].load()),
-                        Vec(accum[None, s * GROUPS + half + sub].load()),
+                        Vec(frag_C[None, s * GROUPS + sub].load()),
+                        Vec(frag_C[None, s * GROUPS + half + sub].load()),
                     )
                     for sub in range_constexpr(half)
                 ]
@@ -567,13 +574,13 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 for shift in (16, 32):
                     other = rocdl.ds_bpermute(
                         T.i32,
-                        fx.Int32((lane ^ shift) * 4).ir_value(),
+                        fx.Int32((lane_id ^ shift) * 4).ir_value(),
                         peak.bitcast(fx.Int32).ir_value(),
                     )
                     peak = fx.arith.maxnumf(peak, fx.Int32(other).bitcast(fx.Float32))
-                if lane < 16:
+                if lane_id < 16:
                     row_max_view(
-                        (s * SLICE_ROWS + lane) * COMPUTE_WAVES + wave, 1
+                        (s * SLICE_ROWS + lane_id) * COMPUTE_WAVES + wave_id, 1
                     ).store(Vec.from_elements([peak], fx.Float32))
             rocdl.s_waitcnt(lgkmcnt=0)
             barrier()
@@ -586,7 +593,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 return peak
 
             for s in range_constexpr(S):
-                row = s * SLICE_ROWS + lane % 16
+                row = s * SLICE_ROWS + lane_id % 16
                 amax = row_amax(row)
                 # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding.
                 inverse = (amax > 0.0).select(
@@ -594,19 +601,16 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                     fx.Float32(0.0),
                 )
                 for sub in range_constexpr(half):
-                    q = [
-                        values[s][sub][element] * inverse
-                        for element in range_constexpr(4)
-                    ]
+                    q = [values[s][sub][elem] * inverse for elem in range_constexpr(4)]
                     low = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
                     word = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
-                    # The subtile is 16 B chunk wave * half + sub of the 128 B row; lane group g holds 4 g .. 4 g + 3.
-                    lds_view(_lds_dwords(row, wave * half + sub) + lane // 16, 1).store(
-                        Vec.from_elements([word], fx.Int32)
-                    )
+                    # The subtile is 16 B chunk wave_id * half + sub of the 128 B row; lane group g holds 4 g .. 4 g + 3.
+                    lds_view(
+                        _lds_dwords(row, wave_id * half + sub) + lane_id // 16, 1
+                    ).store(Vec.from_elements([word], fx.Int32))
             rocdl.s_waitcnt(lgkmcnt=0)
             barrier()
-            out_rsrc = _rsrc_of(pOut, capacity * I)
+            c_store_rsrc = _buffer_resource(argC, capacity * I)
             # 8 threads per row: 8 * COMPUTE_WAVES rows per store.
             store_rows = 8 * COMPUTE_WAVES
             for part in range_constexpr(-(-S * SLICE_ROWS // store_rows)):
@@ -618,7 +622,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                     )
                 rocdl.raw_ptr_buffer_store(
                     Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()).ir_value(),
-                    out_rsrc,
+                    c_store_rsrc,
                     offset.ir_value(),
                     zero,
                     aux=ir.IntegerAttr.get(T.i32, 0),
@@ -627,7 +631,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             scale_offset = (n_tile * capacity + row_base + scale_row) * 4
             rocdl.raw_ptr_buffer_store(
                 (row_amax(scale_row) * (1.0 / FP8_MAX)).ir_value(),
-                _rsrc_of(ctx.pScaleOut, (I // 128) * capacity * 4),
+                _buffer_resource(ctx.argScaleC, (I // 128) * capacity * 4),
                 (tid < S * SLICE_ROWS)
                 .select(scale_offset, fx.Int32(OOB_OFFSET))
                 .ir_value(),
@@ -635,54 +639,45 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 aux=ir.IntegerAttr.get(T.i32, 0),
             )
 
-        def down_epilogue(S, accum, tid):
+        def down_epilogue(S, frag_C, tid):
             """routing weight * row in BF16, through a per-wave LDS transpose per pair of weight groups: 4 rows x 64 B
             per store / atomic."""
-            lane = tid % 64
-            lane_rows = [s * SLICE_ROWS + lane % 16 for s in range_constexpr(S)]
-            weight_rsrc = _rsrc_of(ctx.pSortedWeights, capacity * 4)
+            lane_id = tid % 64
+            lane_rows = [s * SLICE_ROWS + lane_id % 16 for s in range_constexpr(S)]
+            weight_rsrc = _buffer_resource(ctx.argSortedWeights, capacity * 4)
             weights = [
-                fx.Float32(
-                    rocdl.raw_ptr_buffer_load(
-                        T.f32,
-                        weight_rsrc,
-                        ((row_base + row) * 4).ir_value(),
-                        zero,
-                        zero,
-                    )
-                )
+                _buffer_load_dword(weight_rsrc, (row_base + row) * 4, dtype=fx.Float32)
                 for row in lane_rows
             ]
             token_offsets = []
             for row in lane_rows:
-                token, valid = decode(load_i32(sorted_rsrc, (row_base + row) * 4))
+                token, valid = decode(
+                    _buffer_load_dword(sorted_rsrc, (row_base + row) * 4)
+                )
                 row_offset = token * (H * 2)
                 if const_expr(single_store):
                     # Bit 0 marks the token's only local route: a plain store, no other route adds to it.
-                    routes = load_i32(
-                        _rsrc_of(ctx.pRouteCounts, num_tokens * 4),
+                    routes = _buffer_load_dword(
+                        _buffer_resource(ctx.argRouteCounts, num_tokens * 4),
                         valid.select(token * 4, fx.Int32(OOB_OFFSET)),
                     )
                     row_offset = row_offset | (routes == 1).select(
                         fx.Int32(1), fx.Int32(0)
                     )
                 token_offsets.append(valid.select(row_offset, fx.Int32(-1)))
-            transpose = wave * (16 * TRANSPOSE_PITCH)
-            write_base = transpose + lane % 16 * TRANSPOSE_PITCH + lane // 16 * 2
-            read_base = transpose + lane // 16 * TRANSPOSE_PITCH + lane % 16
-            column = n_tile * (tile_n * 2) + wave * (32 * GROUPS) + lane % 16 * 4
+            transpose = wave_id * (16 * TRANSPOSE_PITCH)
+            write_base = transpose + lane_id % 16 * TRANSPOSE_PITCH + lane_id // 16 * 2
+            read_base = transpose + lane_id // 16 * TRANSPOSE_PITCH + lane_id % 16
+            column = n_tile * (tile_n * 2) + wave_id * (32 * GROUPS) + lane_id % 16 * 4
             # LLVM does not count the asm stores: retire every load first so no later vmcnt wait covers them.
             rocdl.s_waitcnt(vmcnt=0)
             for s in range_constexpr(S):
                 row_offsets = None
                 for pair in range_constexpr(GROUPS // 2):
                     for side in range_constexpr(2):
-                        values = Vec(accum[None, s * GROUPS + pair * 2 + side].load())
+                        values = Vec(frag_C[None, s * GROUPS + pair * 2 + side].load())
                         words = pack_bf16x2_rne(
-                            [
-                                values[element] * weights[s]
-                                for element in range_constexpr(4)
-                            ]
+                            [values[elem] * weights[s] for elem in range_constexpr(4)]
                         )
                         lds_view(write_base + side * 8, 2).store(
                             Vec.from_elements(words, fx.Int32)
@@ -693,7 +688,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                             fx.Int32(
                                 rocdl.ds_bpermute(
                                     T.i32,
-                                    ((4 * i + lane // 16) * 4).ir_value(),
+                                    ((4 * i + lane_id // 16) * 4).ir_value(),
                                     token_offsets[s].ir_value(),
                                 )
                             )
@@ -765,8 +760,12 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             run(SLICE_COUNTS[-1], B_AUX_SHARED, "shared weights")
         else:
             # Rows the block uses (its highest route + 1, at most 128), the same in every wave.
-            low_valid = decode(load_i32(sorted_rsrc, (row_base + lane) * 4))[1]
-            high_valid = decode(load_i32(sorted_rsrc, (row_base + 64 + lane) * 4))[1]
+            low_valid = decode(
+                _buffer_load_dword(sorted_rsrc, (row_base + lane_id) * 4)
+            )[1]
+            high_valid = decode(
+                _buffer_load_dword(sorted_rsrc, (row_base + 64 + lane_id) * 4)
+            )[1]
             low_mask = fx.Int64(rocdl.ballot(fx.Int64.ir_type, low_valid.ir_value()))
             high_mask = fx.Int64(rocdl.ballot(fx.Int64.ir_type, high_valid.ir_value()))
             dispatch(
