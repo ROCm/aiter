@@ -132,7 +132,9 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
-WARP_SIZE = 32 if (IS_DEVICE_ARCH_GFX12 or DEVICE_ARCH.startswith(('gfx11', 'gfx12'))) else 64
+WARP_SIZE = (
+    32 if (IS_DEVICE_ARCH_GFX12 or DEVICE_ARCH.startswith(("gfx11", "gfx12"))) else 64
+)
 
 _GLUON_SUPPORTED_ARCHS = ("gfx1250", "gfx1250-strict", "gfx950")
 
