@@ -1065,6 +1065,13 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
             i64_idx_st,
             i32_iq_st,
             i32_eps,
+            value_attrs={
+                # The accumulators stay in AGPRs (``_mfma`` / ``_pin_accumulators``, ``=a``), 4 registers each. LLVM
+                # takes that budget from the ``=a`` operands when the kernel names none, but FlyDSL >= 0.5.5 gives a
+                # workgroup of more than 256 threads ``amdgpu-agpr-alloc=0`` unless the kernel sets it, which leaves
+                # the ``=a`` operands no register and aborts the compile.
+                "llvm.passthrough": [["amdgpu-agpr-alloc", str(4 * NI * RT)]],
+            },
         ).launch(grid=(KS * NB, 1, 1), block=(64 * NWG, 1, 1), stream=stream)
 
     launch_qkv_cooperative_satomic.kernel_name = name

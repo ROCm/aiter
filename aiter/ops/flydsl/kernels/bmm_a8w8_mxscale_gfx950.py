@@ -1034,7 +1034,7 @@ def launch_bmm_a8w8_mxscale(
                 steady state (tail None) stage t + num_buffers - 1 and B tile
                 t + b_ahead are fetched; tail j fetches no stage and only B tiles
                 that exist."""
-                fence(num_buffers - 2 - (tail or 0))
+                fence(num_buffers - 2 - (0 if tail is None else tail))
                 if const_expr(b_direct and unroll == 1):
                     for dst, src in zip(b_regs[0], b_regs[1]):
                         dst.store(src.load())

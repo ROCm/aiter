@@ -4,7 +4,6 @@
 """FP8/BF16 operand conversion and QK/PV MFMA/WMMA operations."""
 
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
@@ -206,7 +205,6 @@ class Gfx1250Gemm:
                 fx.as_ir_value(a),
                 fx.as_ir_value(b),
                 fx.as_ir_value(acc),
-                modC=ir.Attribute.parse("#rocdl<wmma_c_modifier none>"),
                 reuseA=False,
                 reuseB=False,
             ).result
@@ -220,7 +218,6 @@ class Gfx1250Gemm:
                 fx.as_ir_value(a),
                 fx.as_ir_value(b),
                 fx.as_ir_value(acc),
-                modC=ir.Attribute.parse("#rocdl<wmma_c_modifier none>"),
                 reuseA=False,
                 reuseB=False,
             ).result
