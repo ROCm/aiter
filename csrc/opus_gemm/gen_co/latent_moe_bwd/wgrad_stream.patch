@@ -1,0 +1,65 @@
+--- a/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh
++++ b/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh
+@@ -528,7 +528,7 @@
+ // ============================================================================
+ // One B_M x B_N tile of C (c_tile, columns from col), LDS smem_ab of at least Traits::LDS_BYTES:
+ // 2 x 2 waves, quadrants C00 / C10 / C01 / C11.
+-template<typename Traits, bool WeightNT = false, typename Kargs>
++template<typename Traits, bool WeightNT = false, bool Stream = false, typename Kargs>
+ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs,
+                                                               const opus_a16w16_grouped::tile_t& c_tile, int col,
+                                                               char* const smem_ab) {
+@@ -601,7 +601,8 @@
+         __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(c_m_rem * stride_out * sizeof(D_OUT)));
+     auto g_c = make_gmem(ptr_out, c_range);
+     // K-grouped fp32 C = src + sum of segments: segment 0 reads src (none: 0), later ones C itself.
+-    constexpr bool RMW = T::K_GROUPED && T::C_F32;
++    static_assert(!Stream || (T::K_GROUPED && T::C_F32 && T::B_M == 256 && T::B_N == 256));
++    constexpr bool RMW = T::K_GROUPED && T::C_F32 && !Stream;
+     auto g_src = [&] {
+         if constexpr (RMW) {
+             const D_OUT* const src = c_tile.seg > 0 ? ptr_out
+@@ -869,15 +870,19 @@
+     // rows of a fragment step across the banks): as one image of the tile when it fits (one region per
+     // quadrant, no reuse), else quadrant by quadrant in 2 regions (C00 / C01 -> 0, C10 / C11 -> 1).
+     // Per quadrant: stage -> sync -> 16-byte copies (non-temporal), columns >= N dropped.
+-    constexpr bool FULL = T::C_STAGE_FULL;
+-    constexpr int c_lds_stride = FULL ? T::B_N + 8 : T::HALF_B_N + 8;
++    constexpr bool FULL = !Stream && T::C_STAGE_FULL;
++    // run1 stages one 128x128 FP32 quadrant at a time, with four padding
++    // elements per LDS row. 16-byte non-temporal copies drain each quadrant.
++    constexpr int c_lds_stride = Stream ? 132 : (FULL ? T::B_N + 8 : T::HALF_B_N + 8);
++    constexpr int stage_rows = Stream ? T::HALF_B_M : T::B_M;
+     constexpr int VEC_OUT = 16 / sizeof(D_OUT);
+-    static_assert((FULL ? T::B_M : 2 * T::HALF_B_M) * c_lds_stride * sizeof(D_OUT) <= T::LDS_BYTES);
++    static_assert(stage_rows * c_lds_stride * sizeof(D_OUT) <= T::LDS_BYTES);
+     auto s_c = make_smem(reinterpret_cast<D_OUT*>(smem_ab));
+     auto p_coord_c = opus::make_tuple(wave_id_m, lane_id % mma.grpn_c, wave_id_n, lane_id / mma.grpn_c);
+     auto u_sc = partition_layout_c<T::VEC_C>(mma, opus::make_tuple(opus::number<c_lds_stride>{}, 1_I), p_coord_c);
+     auto sc_offset = [&](int half_tile_m, int half_tile_n) {
+-        return half_tile_m * T::HALF_B_M * c_lds_stride + (FULL ? half_tile_n * T::HALF_B_N : 0);
++        if constexpr (Stream) return 0;
++        else return half_tile_m * T::HALF_B_M * c_lds_stride + (FULL ? half_tile_n * T::HALF_B_N : 0);
+     };
+     // K-grouped: thread id recomputed here (opaque mbcnt), not kept live through the main loop (spills).
+     const int output_thread_id = [&] {
+@@ -902,7 +907,8 @@
+                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
+                 const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
+                 const int cl = linear % T::HALF_B_N, c = cl + half_tile_n * T::HALF_B_N;
+-                const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + (FULL ? c : cl));
++                const int lds_row = Stream ? r - half_tile_m * T::HALF_B_M : r;
++                const auto value = load<VEC_OUT>(s_c, lds_row * c_lds_stride + (FULL ? c : cl));
+                 if constexpr (RMW)
+                     store<VEC_OUT>(g_c, value + src[decltype(i)::value], c < c_n_rem ? r * stride_out + c : OOB, 0,
+                                    opus::number<2>{});
+@@ -925,7 +931,8 @@
+         opus::static_for<T::E_M * T::E_N>([&](auto f) {
+             opus::set_slice(quad, acc[f.value], opus::number<f.value * MMA::mma_c_len>{}, opus::number<(f.value + 1) * MMA::mma_c_len>{});
+         });
+-        if constexpr (!FULL && hn == 1) {   // region hm is reused: every wave is done copying (hm, 0) out
++        // Wait until every wave has finished reading the reused LDS region.
++        if constexpr (Stream ? (hm != 0 || hn != 0) : (!FULL && hn == 1)) {
+             s_waitcnt_lgkmcnt(0_I);
+             sync_threads();
+         }

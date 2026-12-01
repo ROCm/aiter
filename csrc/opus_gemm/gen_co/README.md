@@ -419,8 +419,10 @@ To reproduce the images, point the generator at the `csrc` directory of
 Compact NN applies `latent_moe_bwd/dgrad_compact.patch` to the original OPUS C++
 pipeline in a temporary directory and compiles `latent_moe_bwd/dgrad_compact.hip`
 with the `amdgpu-named-reg-pin-std` LLVM branch at
-`583640bc544035fcc87177fee0410e0d87693919`. Stream TN reuses the pinned
-upstream TN code object. The build requires ROCm 7.2, PyYAML and GNU patch.
+`583640bc544035fcc87177fee0410e0d87693919`. The same compiler builds
+`latent_moe_bwd/wgrad_stream.hip` after applying `latent_moe_bwd/wgrad_stream.patch`.
+Stream TN uses the run1 expert-pair order and a 132-element LDS pitch for
+its non-temporal FP32 epilogue. The build requires ROCm 7.2 and GNU patch.
 
 ```bash
 python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py /path/to/upstream/csrc \
