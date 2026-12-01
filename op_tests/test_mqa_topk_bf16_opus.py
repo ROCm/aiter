@@ -2,10 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Tests for aiter.ops.opus.mqa_topk_bf16 on packed causal documents seen from one context-parallel
 rank: the output contract, the dense logits against an FP32 torch reference, the fused top-k bit for
-bit against a stable sort of the dense logits and its recall against the FP32 reference, and
-(--perf) the time of both ops. Every option takes a list; the run is their cartesian product.
+bit against a stable sort of the dense logits and its recall against the FP32 reference, (--bwd)
+mqa_topk_bf16_bwd against an FP32 gather reference, and (--perf) the time of the ops. Every option
+takes a list; the run is their cartesian product.
 
     python3 op_tests/test_mqa_topk_bf16_opus.py                          # the default matrix
+    python3 op_tests/test_mqa_topk_bf16_opus.py --bwd                    # and the backward
     # GLM-5.3 (Lumen#37 profile): one 69632-token document, CP 4 -> 17408 rows x 69632 keys
     python3 op_tests/test_mqa_topk_bf16_opus.py -d 69632 --cp 4 --cp-rank 0 -k 2048 --relu 1 \\
         -i randn --perf
@@ -38,6 +40,7 @@ from aiter.ops.opus.mqa_topk_bf16 import (
     HEADS,
     mqa_logits_bf16,
     mqa_topk_bf16,
+    mqa_topk_bf16_bwd,
     mqa_topk_bf16_config,
 )
 from aiter.test_common import benchmark, run_perftest
@@ -174,6 +177,42 @@ def test_reference_ties():
     assert torch.equal(idx, want)
 
 
+def reference_bwd(q, k, weights, indices, dvalues, relu=True, chunk=64):
+    """FP32 (dq, dk, dw) of the values at `indices`, gathering each row's keys; -1 slots ignored."""
+    dq = torch.empty(q.shape, device=q.device)
+    dk = torch.zeros(k.shape, device=q.device)
+    dw = torch.empty(weights.shape, device=q.device)
+    for r in range(0, q.shape[0], chunk):
+        sl = slice(r, r + chunk)
+        valid = indices[sl] >= 0
+        s = indices[sl].long().clamp(min=0)
+        g = torch.where(valid, dvalues[sl], 0.0)
+        qf, kg = q[sl].float(), k.float()[s]  # [r, h, d], [r, W, d]
+        dot = torch.einsum("rhd,rwd->rhw", qf, kg)
+        dw[sl] = torch.einsum("rw,rhw->rh", g, dot.relu() if relu else dot)
+        p = g[:, None] * weights[sl, :, None] * ((dot > 0) if relu else 1.0)
+        dq[sl] = torch.einsum("rhw,rwd->rhd", p, kg)
+        dk.index_add_(0, s[valid], torch.einsum("rhw,rhd->rwd", p, qf)[valid])
+    return dq, dk, dw
+
+
+@pytest.mark.parametrize("relu", [True, False])
+def test_reference_bwd(relu):
+    # The gather reference against autograd through the dense FP32 scores.
+    q, k, w, rs, re = make_inputs([64, 256, 32, 512], 2, 1, "cpu")
+    idx, _ = reference(q, k, w, rs, re, topk=48, relu=relu)
+    valid = idx >= 0
+    dv = torch.randn(idx.shape).masked_fill(~valid, float("nan"))  # -1 slots: ignored
+    qf, kf, wf = (t.float().requires_grad_() for t in (q, k, w))
+    s = reference_logits(qf, kf, wf, rs, re, relu)
+    vals = s.gather(1, idx.long().clamp(min=0))
+    (vals[valid] * dv[valid]).sum().backward()
+    for got, want in zip(reference_bwd(q, k, w, idx, dv, relu), (qf, kf, wf)):
+        # FP32 sums in another order: |err| against the largest gradient
+        err = (got - want.grad).abs().max() / want.grad.abs().max()
+        assert err <= 1e-5, f"{err:.2e} of max |grad| against autograd"
+
+
 def row_hits(got, want, keys):
     """Per row, how many of got's keys are among want's: both ascending, -1 padded."""
     big = torch.full_like(want, keys)
@@ -184,7 +223,7 @@ def row_hits(got, want, keys):
     return ((sorted_want.gather(1, pos) == got) & (got >= 0)).sum(1)
 
 
-def check(q, k, w, rs, re, cfg, idx, val, topk, relu):
+def check(q, k, w, rs, re, cfg, idx, val, topk, relu, ties=False):
     """The op's dense logits against FP32, its top-k against a stable sort of them (bit for bit)
     and against the FP32 top-k (recall); a chunk of rows at a time, about 1 GiB of scores each.
     """
@@ -213,7 +252,9 @@ def check(q, k, w, rs, re, cfg, idx, val, topk, relu):
         total += int((fp32_idx >= 0).sum())
     assert err <= 1e-5, f"logits max |err| {err:.3e} of max |s| against FP32"
     recall = hits / max(total, 1)
-    assert recall >= 0.9995, f"recall {recall:.6f} against the FP32 reference"
+    # Exact ties (dup_keys): FP32 GEMMs may round equal columns apart, so recall means nothing;
+    # the smallest-index tie-break is checked bit for bit above.
+    assert ties or recall >= 0.9995, f"recall {recall:.6f} against the FP32 reference"
     return err, recall
 
 
@@ -243,7 +284,9 @@ def run_case(
     )
     assert torch.equal(idx, idx2) and torch.equal(val, val2), "bitwise deterministic"
     if do_check:
-        err, recall = check(q, k, w, rs, re, cfg, idx, val, topk, bool(relu))
+        err, recall = check(
+            q, k, w, rs, re, cfg, idx, val, topk, bool(relu), inputs == "dup_keys"
+        )
         ret.update({"logits rel err": f"{err:.1e}", "recall": f"{recall:.6f}"})
     if perf:
         # Rotated copies keep the inputs cold (about 1 GiB of them, past the 256 MB MALL), but
@@ -355,6 +398,74 @@ def test_registry_beside_mxfp4():
     assert pa_mqa_logits_mxfp4._instances(dev), "MXFP4 registry"
 
 
+BWD_PENDING = "gfx950 OPUS mqa_topk_bf16_bwd kernels are pending"
+# Provisional budgets, |err| / max |ref| per tensor: dq and dk go through bf16 P on the MFMAs,
+# dw only through the scores.
+BWD_TOL = {"dq": 2e-2, "dk": 2e-2, "dw": 1e-5}
+
+
+@benchmark()
+def run_bwd_case(docs, cp, cp_rank, topk, relu, inputs, perf=False):
+    q, k, w, rs, re = make_inputs(docs, cp, cp_rank, "cuda", inputs)
+    rows, keys = q.shape[0], k.shape[0]
+    cfg = mqa_topk_bf16_config(
+        q.device, topk=topk, max_rows=rows, max_keys=keys, relu=bool(relu)
+    )
+    idx, _ = mqa_topk_bf16(q, k, w, rs, re, cfg=cfg)
+    valid = idx >= 0
+    dv = torch.randn(idx.shape, device=q.device).masked_fill(~valid, float("nan"))
+    got = mqa_topk_bf16_bwd(q, k, w, idx, dv, cfg=cfg, check_indices=True)
+    again = mqa_topk_bf16_bwd(q, k, w, idx, dv, cfg=cfg)
+    assert torch.equal(got[0], again[0]) and torch.equal(got[2], again[2]), "dq, dw"
+    assert (
+        got[0].dtype == torch.bfloat16 and got[1].dtype == got[2].dtype == torch.float32
+    )
+    want = reference_bwd(q, k, w, idx, dv, bool(relu))
+    ret = {"rows": rows, "keys": keys, "selected (M)": round(int(valid.sum()) / 1e6, 1)}
+    for name, a, b in zip(("dq", "dk", "dw"), got, want):
+        err = (a.float() - b).abs().max().item() / max(b.abs().max().item(), 1e-30)
+        assert err <= BWD_TOL[name], f"{name} max |err| {err:.3e} of max |ref|"
+        ret[f"{name} rel err"] = f"{err:.1e}"
+    if perf:
+        _, us = run_perftest(mqa_topk_bf16_bwd, q, k, w, idx, dv, cfg=cfg)
+        ret["bwd us"] = round(us, 1)
+    return ret
+
+
+@pytest.mark.parametrize(
+    "docs,cp,cp_rank,topk,relu,inputs",
+    [
+        ((256, 512, 64, 1024, 128), 4, 0, 64, 1, "randn"),
+        ((1000, 776), 1, 0, 64, 0, "randn"),
+        ((16384, 8192), 4, 3, 2048, 1, "randn"),
+        ((16384,), 4, 0, 2048, 1, "dup_keys"),
+        ((16384,), 2, 1, 2048, 1, "zero_rows"),
+        ((12288,), 1, 0, 2048, 1, "random_windows"),
+    ],
+)
+def test_mqa_topk_bf16_bwd(docs, cp, cp_rank, topk, relu, inputs):
+    if not _gfx950():
+        pytest.skip("requires gfx950")
+    try:
+        run_bwd_case(docs, cp, cp_rank, topk, relu, inputs)
+    except NotImplementedError:
+        pytest.skip(BWD_PENDING)
+
+
+def test_mqa_topk_bf16_bwd_checks():
+    if not _gfx950():
+        pytest.skip("requires gfx950")
+    q, k, w, rs, re = make_inputs((256, 512), 1, 0, "cuda")
+    cfg = mqa_topk_bf16_config(q.device, topk=64, max_rows=q.shape[0], max_keys=768)
+    idx, _ = mqa_topk_bf16(q, k, w, rs, re, cfg=cfg)
+    dv = torch.randn(idx.shape, device=q.device)
+    with pytest.raises(ValueError, match="dvalues"):
+        mqa_topk_bf16_bwd(q, k, w, idx, dv.double(), cfg=cfg)
+    for bad in (idx.flip(1), idx.clamp(min=0), torch.full_like(idx, 768)):
+        with pytest.raises(ValueError, match="indices"):
+            mqa_topk_bf16_bwd(q, k, w, bad, dv, cfg=cfg, check_indices=True)
+
+
 def doc_pack(v):
     """'16384,16384' -> (16384, 16384): the lengths of one pack of documents."""
     return tuple(int(x) for x in v.strip("()").split(",") if x.strip())
@@ -390,7 +501,8 @@ def main():
     parser.add_argument(
         "--low-memory", type=int, nargs="*", default=[0], choices=[0, 1]
     )
-    parser.add_argument("--perf", action="store_true", help="also time both ops")
+    parser.add_argument("--bwd", action="store_true", help="also test the backward")
+    parser.add_argument("--perf", action="store_true", help="also time the ops")
     parser.add_argument(
         "--no-check",
         action="store_true",
@@ -401,7 +513,9 @@ def main():
     test_reference_ties()
     for cp_size, cp_rank in ((1, 0), (4, 0), (4, 3)):
         test_reference_contract(cp_size, cp_rank)
-    aiter.logger.info("mqa_topk_bf16 reference contract: ok")
+    for relu in (True, False):
+        test_reference_bwd(relu)
+    aiter.logger.info("mqa_topk_bf16 reference contract and backward: ok")
     if not _gfx950():
         aiter.logger.warning("mqa_topk_bf16 requires gfx950; skipping the op")
         return
@@ -448,6 +562,24 @@ def main():
     aiter.logger.info(
         "mqa_topk_bf16 summary (markdown):\n%s", df.to_markdown(index=False)
     )
+    if args.bwd:
+        bwd_rows = []
+        for docs, cp, rank, topk, relu, inputs in sorted({c[:6] for c in seen}):
+            try:
+                bwd_rows.append(
+                    run_bwd_case(docs, cp, rank, topk, relu, inputs, args.perf)
+                )
+            except NotImplementedError:
+                aiter.logger.warning(BWD_PENDING)
+                break
+            except torch.OutOfMemoryError:
+                skipped.append(("bwd",) + (docs, cp, rank, topk, relu, inputs))
+                torch.cuda.empty_cache()
+        if bwd_rows:
+            df = pd.DataFrame(bwd_rows).drop(columns=["perf"], errors="ignore")
+            aiter.logger.info(
+                "mqa_topk_bf16_bwd summary (markdown):\n%s", df.to_markdown(index=False)
+            )
     if skipped:
         aiter.logger.warning(
             "mqa_topk_bf16: %d cases skipped, out of memory: %s", len(skipped), skipped

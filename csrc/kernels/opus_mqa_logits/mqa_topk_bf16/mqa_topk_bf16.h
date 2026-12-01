@@ -197,3 +197,15 @@ void mqa_logits_bf16_launch(int64_t q,
                             int instance,
                             int device,
                             int64_t stream);
+
+// -- the backward (pending) --------------------------------------------------------------------
+// mqa_topk_bf16_bwd: the gradients of values for q, k and weights, over each row's selected keys.
+// With g = dvalues[t, j], s = indices[t, j] >= 0, L = q[t, h] . k[s], m = L > 0 (1 without relu):
+//   dw[t, h] = sum_j g relu(L)
+//   dq[t, h] = sum_j g w[t, h] m k[s]
+//   dk[s]   += sum_{t, h} g w[t, h] m q[t, h]
+// indices keep the forward's form (ascending, unique, then -1); -1 slots of dvalues are ignored,
+// whatever they hold. dq is bf16, dk and dw fp32, all accumulated in fp32; dk is zeroed and then
+// summed with atomics, dq and dw are deterministic. A pre-pass groups 8 consecutive rows and sends
+// a group whose union of selected keys is small to a kernel that walks that union once for the
+// whole group (one dk update a key and dim), the others to a kernel that walks each row alone.

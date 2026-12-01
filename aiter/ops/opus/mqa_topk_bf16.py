@@ -29,6 +29,11 @@ holds ``min(n, W)`` of them in ascending order, no duplicates, then ``-1``. Rows
 selected scores (``-0`` as ``+0``), ``-inf`` at ``-1``. Scores use BF16 MFMA with FP32
 accumulation in a fixed order, the same in every stage and in ``mqa_logits_bf16``, so the results
 are bitwise deterministic. NaN or Inf inputs are undefined.
+
+BACKWARD: ``mqa_topk_bf16_bwd`` is the gradient of ``values`` with respect to ``q``, ``k`` and
+``weights`` (the indices carry none), for a trainable indexer::
+
+    dq, dk, dw = mqa_topk_bf16_bwd(q, k, weights, indices, dvalues, cfg=cfg)
 """
 
 import functools
@@ -48,6 +53,7 @@ MAX_KEYS = 1 << 24  # exclusive: keys x 256 B fits in 32 bits
 MAX_TOPK = 4096  # select keeps a row's 3 x topk candidates in registers
 _CHUNK_KEYS = 8192  # keys (samples, for the sample stage) a work item walks
 _MIN_CAP = 1024
+_BWD_PENDING = "gfx950 OPUS mqa_topk_bf16_bwd kernels are pending"
 
 
 # == JIT stubs: signatures must match MQA_TOPK_BF16_PYBIND exactly ===============================
@@ -347,27 +353,23 @@ def _config(
 
 
 # == the ops ========================================================================================
-def _check_inputs(cfg, q, k, weights, row_starts, row_ends) -> tuple[int, int]:
+def _check_qkw(cfg, q, k, weights) -> tuple[int, int]:
     rows, keys = q.shape[0], k.shape[0]
-    expect = (
-        ("q", q, torch.bfloat16, (rows, cfg.heads, cfg.head_dim)),
-        ("k", k, torch.bfloat16, (keys, cfg.head_dim)),
-        ("weights", weights, torch.float32, (rows, cfg.heads)),
-        ("row_starts", row_starts, torch.int32, (rows,)),
-        ("row_ends", row_ends, torch.int32, (rows,)),
-    )
-    for name, t, dtype, shape in expect:
-        if t.dtype != dtype or tuple(t.shape) != shape:
-            raise ValueError(
-                f"{name} must be {dtype} {shape}, got {t.dtype} {tuple(t.shape)}"
-            )
-        if t.device != cfg.device or not t.is_contiguous():
-            raise ValueError(f"{name} must be contiguous on {cfg.device}")
+    _check_out("q", q, torch.bfloat16, (rows, cfg.heads, cfg.head_dim), cfg.device)
+    _check_out("k", k, torch.bfloat16, (keys, cfg.head_dim), cfg.device)
+    _check_out("weights", weights, torch.float32, (rows, cfg.heads), cfg.device)
     if rows > cfg.max_rows or not 1 <= keys <= cfg.max_keys:
         raise ValueError(
             f"rows {rows} / keys {keys} exceed the config bounds "
             f"{cfg.max_rows} / {cfg.max_keys}"
         )
+    return rows, keys
+
+
+def _check_inputs(cfg, q, k, weights, row_starts, row_ends) -> tuple[int, int]:
+    rows, keys = _check_qkw(cfg, q, k, weights)
+    _check_out("row_starts", row_starts, torch.int32, (rows,), cfg.device)
+    _check_out("row_ends", row_ends, torch.int32, (rows,), cfg.device)
     return rows, keys
 
 
@@ -469,3 +471,54 @@ def mqa_logits_bf16(
             cfg._instance.id,
         )
     return out
+
+
+def _check_index_contract(indices: torch.Tensor, keys: int) -> None:
+    """Raise unless every row is ascending and unique in [0, keys), then -1 (host sync)."""
+    valid = indices >= 0
+    if (valid[:, 1:] & ~valid[:, :-1]).any():
+        raise ValueError("indices: a valid entry follows a -1")
+    if (indices >= keys).any() or (indices < -1).any():
+        raise ValueError(f"indices: entries must be -1 or in [0, {keys})")
+    if ((indices[:, 1:] <= indices[:, :-1]) & valid[:, 1:]).any():
+        raise ValueError("indices: valid entries must be ascending without repeats")
+
+
+def mqa_topk_bf16_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    indices: torch.Tensor,
+    dvalues: torch.Tensor,
+    *,
+    cfg: MqaTopkConfig,
+    check_indices: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The gradients of ``values`` for ``q``, ``k`` and ``weights``; returns (dq, dk, dw).
+
+    ``q``, ``k``, ``weights`` and ``cfg`` are the forward call's; ``indices [rows, W]`` int32 must
+    keep the forward's form (ascending, unique, then ``-1``), and ``dvalues [rows, W]`` fp32 is
+    the incoming gradient, ignored where the index is ``-1``. With ``g = dvalues[t, j]``,
+    ``s = indices[t, j]`` and ``L = q[t, h] . k[s]`` (``m = L > 0``, or 1 without relu)::
+
+        dw[t, h] = sum_j g * relu(L)
+        dq[t, h] = sum_j g * weights[t, h] * m * k[s]
+        dk[s]   += sum_{t, h} g * weights[t, h] * m * q[t, h]
+
+    Returns ``dq [rows, 32, 128]`` bf16, ``dk [keys, 128]`` fp32 and ``dw [rows, 32]`` fp32,
+    accumulated in fp32. dq and dw are bitwise deterministic; dk is summed with atomics. Indices
+    from ``torch.topk`` (any order, ``-1`` anywhere) are put in this form first::
+
+        big = torch.iinfo(torch.int32).max
+        key, order = torch.where(idx >= 0, idx, big).sort(dim=1)
+        indices, dvalues = torch.where(key == big, -1, key), dvalues.gather(1, order)
+
+    ``check_indices`` validates the index form on the host (it waits for the device).
+    """
+    rows, keys = _check_qkw(cfg, q, k, weights)
+    width = min(cfg.topk, keys)
+    _check_out("indices", indices, torch.int32, (rows, width), cfg.device)
+    _check_out("dvalues", dvalues, torch.float32, (rows, width), cfg.device)
+    if check_indices:
+        _check_index_contract(indices, keys)
+    raise NotImplementedError(_BWD_PENDING)
