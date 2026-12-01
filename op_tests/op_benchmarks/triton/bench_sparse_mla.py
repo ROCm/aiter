@@ -6,7 +6,7 @@
 Separated rope by default; --qk_rope_head_dim 0 runs the rope-free geometry.
 On gfx942 a rope-free call with a uniform top-k runs the FlyDSL ping-pong kernel
 instead where it is faster (see sparse_mla_fwd); op_benchmarks/flydsl/
-bench_sparse_mla_pp.py compares the two on production-like paged indices.
+bench_sparse_mla.py compares the two on production-like paged indices.
 The cache is flushed between iterations by default. Leaving it warm lets the loop
 re-read its KV and flatters decode shapes badly.
 
