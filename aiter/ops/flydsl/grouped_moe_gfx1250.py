@@ -2791,6 +2791,7 @@ def _get_compiled_topk_route_quant_prefill(
     shared: bool = False,
     row_major_scale: bool = False,
     gather_payload: bool = False,
+    tdm_store: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import (
         build_moe_topk_route_quant_prefill_module,
@@ -2807,6 +2808,7 @@ def _get_compiled_topk_route_quant_prefill(
         shared=shared,
         row_major_scale=row_major_scale,
         gather_payload=gather_payload,
+        tdm_store=tdm_store,
     )
 
 
@@ -2961,6 +2963,40 @@ def _prefill_geometry(token_num: int, device) -> tuple[int, int, int, int]:
     return grid, tpw, -(-tpw // waves), waves
 
 
+def _prefill_tdm_geometry(
+    tpw: int,
+    feat_dim: int,
+    topk: int,
+    quant_mode: str = "fp4",
+    gather_payload: bool = False,
+):
+    """(slots, waves) of the TDM-store variant, or None to keep the register
+    store. It replaces the 32-wave launches (more than 16 tokens a workgroup)
+    by 16 waves holding twice the slots; AITER_MOE_PREFILL_TDM_STORE=0 opts out.
+
+    Same outputs as the register store with ``shared``, ``row_major_scale`` and
+    fp8 (MXFP8 rows: fewer slots fit in LDS, so 32768 tokens keep the register
+    store). Never with ``gather_payload`` (AITER_MOE_GATHER_A): that path writes
+    each token's payload row once, before the all-workgroup wait, and has no
+    per-route payload stores for the TDM store to replace, so it keeps its own
+    kernel and geometry unchanged."""
+    from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import tdm_store_fits
+
+    if (
+        gather_payload
+        or os.environ.get("AITER_MOE_PREFILL_TDM_STORE", "1") == "0"
+        or tpw <= 16
+    ):
+        return None
+    waves = 16
+    slots = -(-int(tpw) // waves)
+    return (
+        (slots, waves)
+        if tdm_store_fits(feat_dim, topk, slots, waves, quant_mode)
+        else None
+    )
+
+
 def fused_topk_route_quant_prefill_supported(
     gating_output: torch.Tensor,
     hidden_states: torch.Tensor,
@@ -3038,6 +3074,10 @@ def fused_topk_route_quant_prefill(
     token-major (1, token_num, payload_bytes), one row a token, and an eighth
     return value is ``row_to_token`` (contiguous_m,) int32 (route rows only;
     tile padding unwritten) for MoE1's TDM gather of its A rows.
+
+    Above 16 tokens a workgroup the payload goes out by TDM gather stores from
+    LDS (16 waves, see ``_prefill_tdm_geometry``; not with ``gather_payload``);
+    AITER_MOE_PREFILL_TDM_STORE=0 keeps the register store.
     """
     if gather_payload and not row_major_scale:
         raise ValueError("gather_payload needs row_major_scale")
@@ -3087,6 +3127,11 @@ def fused_topk_route_quant_prefill(
     else:
         nvr = num_valid_rows.reshape(-1)[:1].to(dtype=torch.int32)
     grid, tpw, slots, waves = _prefill_geometry(token_num, device)
+    tdm = _prefill_tdm_geometry(
+        tpw, int(feat_dim), int(topk), quant_mode, bool(gather_payload)
+    )
+    if tdm is not None:
+        slots, waves = tdm
     _get_compiled_topk_route_quant_prefill(
         experts,
         int(topk),
@@ -3098,6 +3143,7 @@ def fused_topk_route_quant_prefill(
         bool(shared),
         bool(row_major_scale),
         bool(gather_payload),
+        tdm is not None,
     )(
         ptr_arg(gating_output),
         ptr_arg(hidden_states),
