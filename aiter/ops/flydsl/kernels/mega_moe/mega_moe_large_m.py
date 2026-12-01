@@ -1703,6 +1703,7 @@ _SC0_CACHE = 1
 CTL_PUB = 0  # last finished G1 stripe (-1 = none), published at the next claim
 CTL_READY_ORDER = 1  # the plan's ready-order choice
 CTL_EPOCH = 2  # launch epoch the G1 row waits compare against
+CTL_DONE = 3  # g2_done_order active for this launch (ready queue and a hot expert of enough m-tiles)
 CTL_WORK = 4  # claimed G1 unit, broadcast to the waves
 CTL_HAS_WORK = 5  # whether that claim found work
 CTL_EARLY = 6  # g2_early: claim limit << 3 | the head this CTA claims from
@@ -1789,6 +1790,9 @@ def large_m_kernel_specs(
     if k2.early_xcd:
         assert k2.early_k
         s2_spec += (("g2_early_xcd", 1),)
+    if k2.done_order:
+        assert k2.skip_pad and s2_bm * 2 == int(s1.sort_block_m)
+        s2_spec += (("g2_done_order", 1),)
     if k2.epi_lean:
         assert p2p_quant == "fp8_blockwise_1x32"
         s2_spec += (("epi_lean", True),)
@@ -1980,12 +1984,23 @@ def compile_mega_moe_stage1(
     # G1 completion entries occupy [0, MAX_G2_M_BLOCKS) of the arena; G2 claim heads follow,
     # one 64-byte line per shard, so the two domains never alias.
     G2_HEAD_BYTE_OFF = MAX_G2_M_BLOCKS * 4
+    # g2_done_order: with the skewed-routing ready queue (GEMM1 takes m-tiles in payload completion order), the
+    # stripe that completes an m-tile appends it to a per-launch done queue and GEMM2 claims queue positions, so
+    # GEMM2 follows GEMM1 instead of waiting on m-tiles in index order (and the early GEMM2 CTAs leave GEMM1 at
+    # their limit there too). The queue tail takes the 64-byte line after the claim heads; entries (m-tile + 1)
+    # follow it.
+    G2_DONE = bool(_s2.get("g2_done_order", 0))
+    # The queue pays off once the hottest expert holds enough m-tiles: below this (e.g. a hot expert at 768-1024 tokens
+    # a rank, 16-21 m-tiles) GEMM1 ends too soon and launches with the queue ran 4-7% slower, so they keep index order.
+    G2_DONE_MIN_EXPERT_TILES = 24
+    G2_DONE_TAIL = G2_HEAD_BYTE_OFF // 4 + 8 * 16
+    G2_DONE_Q = G2_DONE_TAIL + 16
     _emit_kw = {
         k: v for k, v in _s2.items()
         if k not in ("max_g2_m_blocks", "inter_dim", "g2_xcd_chunk", "g1_short_rows", "g1_mid_rows", "g2_scale_stage",
             "g1_fold_tail", "plan_par", "g1_epi_vec", "g1_dedup", "disp_merge_rel",
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
-            "plan_lean", "plan_tag", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_pmb_small", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single",
+            "plan_lean", "plan_tag", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_pmb_small", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_done_order",
             "g2_early_mid", "disp_early_hist", "disp_peer_hoist",
             "disp_early_clear")
     }
@@ -2323,6 +2338,11 @@ def compile_mega_moe_stage1(
                     clr = tid + fx.Int32(_ci * TOTAL_THREADS)
                     if clr < fx.Int32(MAX_G2_M_BLOCKS):
                         buf_copy_store(ctr_rsrc, clr, fx.Int32(0))
+                        if const_expr(G2_DONE):
+                            buf_copy_store(ctr_rsrc, clr + fx.Int32(G2_DONE_Q), fx.Int32(0))
+                if const_expr(G2_DONE):  # noqa: SIM102
+                    if tid == fx.Int32(0):
+                        buf_copy_store(ctr_rsrc, fx.Int32(G2_DONE_TAIL), fx.Int32(0))
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 # Combine generation lifecycle: bump the layer-local generation,
                 # rewind its claim head, and clear the local G2-finished CTA count.
@@ -2566,6 +2586,13 @@ def compile_mega_moe_stage1(
                 fx.ptr_store((early_thr << fx.Int32(3)) | work_shard, early_word)
             ready_order = ptr_buf_tensor(_disp_ptr(DispatchSlot.READY_TILE_TAIL), fx.Int32)[fx.Int32(1)]
             fx.ptr_store(ready_order, ready_slot_ptr)
+            if const_expr(G2_DONE):
+                done_hot = ptr_buf_tensor(_disp_ptr(DispatchSlot.MAX_EXPERT_TILES), fx.Int32)[fx.Int32(0)]
+                fx.ptr_store(
+                    ((ready_order != fx.Int32(0)) & (done_hot >= fx.Int32(G2_DONE_MIN_EXPERT_TILES))).select(
+                        fx.Int32(1), fx.Int32(0)),
+                    ctl + CTL_DONE,
+                )
             fx.ptr_store(
                 (payload_expected // fx.Int32(fz_npes)) * fx.Int32(2) - payload_parity,
                 epoch_slot_ptr,
@@ -2578,20 +2605,35 @@ def compile_mega_moe_stage1(
             fx.barrier()
             if tid == fx.Int32(0):
                 done_work = fx.Int32(fx.ptr_load(pub_slot, result_type=T.i32))
+                def _g1_tile_done(done_tile):
+                    # One stripe of m-tile done_tile finished. With g2_done_order active (ready queue, enough
+                    # m-tiles) the increment returns its old value and the stripe that completes the m-tile appends
+                    # it to the done queue; otherwise it stays the original fire-and-forget increment (a returning
+                    # atomic stalls the publishing thread: 4-8% at 768-1024 tokens a rank with a hot expert).
+                    done_ctr = addr_mtile_ctr + fx.Int64(done_tile) * fx.Int64(4)
+                    if const_expr(G2_DONE):
+                        if fx.Int32(fx.ptr_load(ctl + CTL_DONE, result_type=T.i32)) != fx.Int32(0):
+                            done_old = fx.Int32(comm_ops.atomic_add_system(done_ctr, fx.Int32(1)))
+                            if done_old == fx.Int32(N_TILES - 1):
+                                done_pos = fx.Int32(comm_ops.atomic_add_system(
+                                    addr_mtile_ctr + fx.Int64(G2_DONE_TAIL * 4), fx.Int32(1)))
+                                comm_ops.store_i32_system(
+                                    addr_mtile_ctr + fx.Int64(G2_DONE_Q * 4), done_pos, done_tile + fx.Int32(1))
+                        else:
+                            comm_ops.atomic_add_system(done_ctr, fx.Int32(1))
+                    else:
+                        comm_ops.atomic_add_system(done_ctr, fx.Int32(1))
+
                 if const_expr(G1_FOLD):
                     # Bit 30: a folded stripe, which also completes the next m-tile's stripe.
                     if done_work >= fx.Int32(0):
-                        done_ctr = addr_mtile_ctr + fx.Int64(
-                            (done_work & fx.Int32(0x3FFFFFFF)) // fx.Int32(N_TILES)) * fx.Int64(4)
-                        comm_ops.atomic_add_system(done_ctr, fx.Int32(1))
+                        done_t0 = (done_work & fx.Int32(0x3FFFFFFF)) // fx.Int32(N_TILES)
+                        _g1_tile_done(done_t0)
                         if done_work >= fx.Int32(1 << 30):
-                            comm_ops.atomic_add_system(done_ctr + fx.Int64(4), fx.Int32(1))
+                            _g1_tile_done(done_t0 + fx.Int32(1))
                 else:
                     if done_work >= fx.Int32(0):
-                        comm_ops.atomic_add_system(
-                            addr_mtile_ctr + fx.Int64(done_work // fx.Int32(N_TILES)) * fx.Int64(4),
-                            fx.Int32(1),
-                        )
+                        _g1_tile_done(done_work // fx.Int32(N_TILES))
                 work = fx.Int32(0)
                 if fx.Int32(fx.ptr_load(ready_slot_ptr, result_type=T.i32)) == fx.Int32(0):
                     if const_expr(G2_EARLY_K > 0):
@@ -2617,8 +2659,17 @@ def compile_mega_moe_stage1(
                         work = work_shard + local_work * fx.Int32(WORK_SHARDS)
                 else:
                     # One shared head; unit `work` is n-tile (work % N_TILES) of the
-                    # (work // N_TILES)-th m-tile to complete.
-                    work = fx.Int32(comm_ops.atomic_add_agent(a_work_head, fx.Int32(1)))
+                    # (work // N_TILES)-th m-tile to complete. g2_done_order: an early CTA stops taking GEMM1
+                    # work once the head passes its limit (a peek: no claimed unit is dropped).
+                    work = total_work
+                    rq_take = fx.Int32(1)
+                    if const_expr(G2_EARLY_K > 0 and G2_DONE):  # noqa: SIM102
+                        if fx.Int32(fx.ptr_load(ctl + CTL_DONE, result_type=T.i32)) != fx.Int32(0):
+                            rq_peek = fx.Int32(comm_ops.atomic_add_agent(a_work_head, fx.Int32(0)))
+                            rq_take = (rq_peek < (fx.ptr_load(early_word) >> fx.Int32(3))).select(
+                                fx.Int32(1), fx.Int32(0))
+                    if rq_take != fx.Int32(0):
+                        work = fx.Int32(comm_ops.atomic_add_agent(a_work_head, fx.Int32(1)))
                     if work < total_work:
                         ready_slot = work // fx.Int32(N_TILES)
                         comm_ops.wait_i32_until_equals(
@@ -2733,12 +2784,20 @@ def compile_mega_moe_stage1(
         s2_wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
         s2_lds_base = fx.Int32(fx.ptrtoint(lds.pool.ptr))
         g2_num_n_blocks = model_dim // S2_BN
-        g2_total = ceildiv(num_valid, fx.Int32(S2_BM)) * fx.Int32(g2_num_n_blocks)
+        # g2_real_m: the m-blocks with rows. Under the ready queue g2_done_order claims are queue positions over
+        # every m-tile's two m-blocks (a short last m-tile's padding m-block is claimed and skipped); otherwise
+        # they are the m-blocks themselves, as without it.
+        g2_real_m = ceildiv(num_valid, fx.Int32(S2_BM))
+        if const_expr(G2_DONE):
+            g2_rq = fx.Int32(fx.ptr_load(ctl + CTL_DONE, result_type=T.i32)) != fx.Int32(0)
+            g2_total_m = g2_rq.select(ceildiv(num_valid, fx.Int32(S2_SBM)) * fx.Int32(2), g2_real_m)
+        else:
+            g2_total_m = g2_real_m
+        g2_total = g2_total_m * fx.Int32(g2_num_n_blocks)
         g2_scratch = fx.recast_iter(fx.Int32, a_scale_lds.ptr)
         g2_scratch_view = fx.make_view(g2_scratch, fx.make_layout(1, 1))
         g2_shard = ticket & fx.Int32(G2_SHARDS - 1)
         g2_head = addr_mtile_ctr + fx.Int64(G2_HEAD_BYTE_OFF) + fx.Int64(g2_shard) * fx.Int64(64)
-        g2_total_m = ceildiv(num_valid, fx.Int32(S2_BM))
 
         # Chunked claims pay off once the m-blocks of an expert repeat its W2 slab often: many rows on this
         # rank, or one expert with many rows (skewed routing, longer chunks). Otherwise m-major units start
@@ -2818,7 +2877,7 @@ def compile_mega_moe_stage1(
             # bit 1 folding its expert's tail, bit 2 its expert's only m-block. The loop head's barrier orders it.
             g2_class = fx.recast_iter(fx.Int8, a_scale_lds.ptr) + G2_CLASS_BYTE
             g2_sm = AddrBuffer(_disp_ptr(DispatchSlot.SRCMAP))
-            for g2_cm in range(tid, g2_total_m, fx.Int32(TOTAL_THREADS)):
+            for g2_cm in range(tid, g2_real_m, fx.Int32(TOTAL_THREADS)):
                 pc_pad_tile = g2_cm * fx.Int32(S2_BM) // fx.Int32(S2_SBM)
                 pc_pad_row = trb_rsrc[pc_pad_tile] + (g2_cm * fx.Int32(S2_BM) - pc_pad_tile * fx.Int32(S2_SBM))
                 pc_pad_src = load_at(g2_sm, pc_pad_row, fx.Int32, 1)
@@ -2832,7 +2891,7 @@ def compile_mega_moe_stage1(
                         else:
                             pc_next = g2_cm + fx.Int32(1)
                             pc_shared = fx.Int32(0)
-                            if pc_next < g2_total_m:
+                            if pc_next < g2_real_m:
                                 pc_row0 = load_at(g2_sm, trb_rsrc[pc_next // fx.Int32(2)]
                                     + (pc_next & fx.Int32(1)) * fx.Int32(S2_BM), fx.Int32, 1)
                                 if (pc_row0 & fx.Int32(0xFFFFFF)) < fx.Int32(fz_npes * fz_mtpr):
@@ -2872,6 +2931,31 @@ def compile_mega_moe_stage1(
                     g2_wait_m = g2_unit // fx.Int32(g2_num_n_blocks)
                     if g2_chunked != fx.Int32(0):
                         g2_wait_m = _g2_decode(g2_unit, g2_total_m)[0]
+                g2_pack = fx.Int32(0)
+                if const_expr(G2_DONE):
+                    # m-block g2_wait_m is half (g2_wait_m & 1) of an m-tile: the (g2_wait_m // 2)-th to complete
+                    # under the ready queue (its queue entry also means it is complete), m-tile g2_wait_m // 2
+                    # otherwise. The broadcast carries (n-block << 16) | m-block.
+                    if const_expr(G2_M_GROUP > 0):
+                        g2_n_l = _g2_group_decode(g2_unit, g2_total_m)[1]
+                    elif const_expr(G2_XCD_CHUNK > 0):
+                        g2_n_l = g2_unit // g2_total_m
+                    else:
+                        g2_n_l = g2_unit - (g2_unit // fx.Int32(g2_num_n_blocks)) * fx.Int32(g2_num_n_blocks)
+                        if g2_chunked != fx.Int32(0):
+                            g2_n_l = _g2_decode(g2_unit, g2_total_m)[1]
+                    g2_phys = g2_wait_m
+                    if g2_rq & (g2_has != fx.Int32(0)):
+                        g2_pos = g2_wait_m // fx.Int32(2)
+                        g2_q_addr = addr_mtile_ctr + fx.Int64(G2_DONE_Q * 4) + fx.Int64(g2_pos) * fx.Int64(4)
+                        comm_ops.wait_i32_until_greater_than(g2_q_addr, fx.Int32(0))
+                        comm_ops.fence_agent_acquire()
+                        g2_entry = fx.Int32(comm_ops.load_i32_system(g2_q_addr, fx.Int32(0)))
+                        g2_phys = (g2_entry - fx.Int32(1)) * fx.Int32(2) + (g2_wait_m - g2_pos * fx.Int32(2))
+                        if g2_phys >= g2_real_m:
+                            g2_has = fx.Int32(2)
+                    g2_wait_m = g2_phys
+                    g2_pack = (g2_n_l << fx.Int32(16)) | g2_phys
                 if const_expr(G2_SKIP_PAD):
                     # 2: claimed but skipped. All of an m-block's units skip, so none touches its close counter.
                     g2_cls = fx.Int32(0)
@@ -2881,11 +2965,16 @@ def compile_mega_moe_stage1(
                             g2_has = fx.Int32(2)
                     g2_go = g2_has == fx.Int32(1)
                     g2_claimed = g2_go.select(
-                        g2_unit | ((g2_cls & fx.Int32(2)) << fx.Int32(29)) | ((g2_cls & fx.Int32(4)) << fx.Int32(27)),
+                        (g2_pack if G2_DONE else g2_unit)
+                        | ((g2_cls & fx.Int32(2)) << fx.Int32(29)) | ((g2_cls & fx.Int32(4)) << fx.Int32(27)),
                         (g2_has == fx.Int32(2)).select(fx.Int32(-2), fx.Int32(-1)))
                 else:
                     g2_go = g2_has != fx.Int32(0)
-                if g2_go:
+                # (g2_done_order under the ready queue: the queue entry above already means the m-tile is complete.)
+                g2_ctr_wait = g2_go
+                if const_expr(G2_DONE):
+                    g2_ctr_wait = g2_go & ~g2_rq
+                if g2_ctr_wait:
                     g1_tile = g2_wait_m * fx.Int32(S2_BM) // fx.Int32(S2_SBM)
                     comm_ops.wait_i32_until_greater_than(
                         addr_mtile_ctr + fx.Int64(g1_tile) * fx.Int64(4), fx.Int32(N_TILES - 1)
@@ -2911,7 +3000,10 @@ def compile_mega_moe_stage1(
             if g2_unit_b >= fx.Int32(0):
                 g2_m_b = fx.Int32(0)
                 g2_n_b = fx.Int32(0)
-                if const_expr(G2_M_GROUP > 0):
+                if const_expr(G2_DONE):
+                    g2_m_b = g2_unit_b & fx.Int32(0xFFFF)
+                    g2_n_b = (g2_unit_b >> fx.Int32(16)) & fx.Int32(0x1FFF)
+                elif const_expr(G2_M_GROUP > 0):
                     g2_m_b, g2_n_b = _g2_group_decode(g2_unit_b, g2_total_m)
                 elif const_expr(G2_XCD_CHUNK > 0):
                     g2_m_b, g2_n_b = _g2_decode(g2_unit_b, g2_total_m)
@@ -3656,9 +3748,10 @@ class LargeMRuntime:
         # Finest Stage2 BM is 16: sizes below cover every selectable Stage2/Stage1 tile pairing.
         self._fused_max_blocks = (nvm + 15) // 16
         # Counters take system-scope atomics, so they live on the (fine-grained) symmetric heap.
-        # [0, max_g2_m_blocks): G1 m-tile completion entries; then 8 x 64-byte G2 claim heads.
+        # [0, max_g2_m_blocks): G1 m-tile completion entries; then 8 x 64-byte G2 claim heads; then
+        # (FusedStage2Knobs.done_order) a 64-byte queue tail line and the GEMM1 done queue.
         self._fused_mtile_ctr_arena = _zeroed_sym(
-            (self.state_slots, self._fused_max_blocks + 8 * 16), torch.int32
+            (self.state_slots, 2 * self._fused_max_blocks + 8 * 16 + 16), torch.int32
         )
         # Per-G2-m-block n-block close counters (self-clearing by the closing block).
         self._fused_comb_mtile_ctr_arena = _zeroed_sym(

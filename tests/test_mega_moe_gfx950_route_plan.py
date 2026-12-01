@@ -441,6 +441,8 @@ def test_ep8_fused_configs_keep_fused_knobs_off():
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune): they enter the
 # table only when set, so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = ("stream_w",)
+# FusedStage2Knobs fields added after the digests: they enter a table only when set.
+_LATE_KNOBS_2 = ("done_order",)
 
 
 def _knob_table(config):
@@ -457,6 +459,8 @@ def _knob_table(config):
         tuple(
             (f.name, getattr(config.fused_stage2, f.name))
             for f in fields(FusedStage2Knobs)
+            if f.name not in _LATE_KNOBS_2
+            or getattr(config.fused_stage2, f.name) != f.default
         ),
     )
 
@@ -464,7 +468,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
 # table.
-_EP4_FUSED_DIGEST = "8099b23f9592c0eaecdeecac707a4dacff777d9b95ad112ac10f2c2a67aa2fab"
+_EP4_FUSED_DIGEST = "b3b62d34ce425d5eda900a93e644755484d4c3959bf701911174a92aa36f3e70"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -521,7 +525,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "5fec03b5026cd86721330d7e016843a704d5d0543fe2039fed7beda35fcf4b90"
+    "ca0f9ef4aa4dbc6692bace5cc5fc30318eb9e2f0e0b2773cb6c4c39a243039e2"
 )
 
 
@@ -767,7 +771,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "ee6447ea4a394e0fa9ed96677afa2661cbd427ac2a7251bfe5bc7bfd949d818f"
+_EP2_FUSED_DIGEST = "b9a6708ebadeb6a649efe011097941bc884df42b534d7392a68a9f6b2662fc6c"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1074,10 +1078,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "02cb1e09de48c0c07e5107d26a03dbef213d680cdfc7b1adc7e6be39c3dd5f52",
-    "v41_flash_ep8": "3f693ea052bc694190e5f415b2a2d4f4afd88e080c3896d28ab48073156972be",
-    "v41_flash_ep4": "02348338ca7fe0329a2c642875c3b21d892c177e9f3233ff6d1d33e979bea89e",
-    "v41_flash_ep2": "602205aa4ad05cd1e4642ff40755921a1321f07302f955d571831c4aa4c61fe4",
+    "v4_pro_ep8": "20912753f2850003a8deede071bee32afaa11a493ba5dd79a5e16539e5a4762a",
+    "v41_flash_ep8": "b86cd877f045969a8d3b57b0a0714326f2c02d36c60e86fe097e02969b7752dc",
+    "v41_flash_ep4": "f6d9e6919712d1c088778e45b769ceb8553f0f272202d435bbfb3694a9e508cd",
+    "v41_flash_ep2": "d9f99bab112b7061a8c1d56dadfd1de816e62d511c960ed4d31af1edc445bf00",
 }
 
 
