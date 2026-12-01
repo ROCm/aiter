@@ -429,7 +429,9 @@ class ScaleGatherLDS:
         # the shuffled scale layout interleaves a 32-row group, so the bound is whole groups
         # (the quantizer pads the rows to 32; a bound of M rows zeroes the last group's scales)
         if a_rowmajor:
-            a_bytes = a_rows * a_row_bytes  # rows past M read zero (their output is dropped)
+            a_bytes = (
+                a_rows * a_row_bytes
+            )  # rows past M read zero (their output is dropped)
         else:
             a_rows = (a_rows + 31) // 32 * 32
             a_bytes = a_rows * row_bytes
@@ -505,13 +507,16 @@ class ScaleGatherLDS:
         soff_v = fx.Int32(soff) if isinstance(soff, int) else soff
         if const_expr(self.a_rowmajor):
             # A: 8 bytes per row per 256-K block (soff / 32); W: 256 bytes (soff)
-            soff_r = _uniform_i32(fx.arith.select(self._is_a, soff_v // fx.Int32(32), soff_v))
+            soff_r = _uniform_i32(
+                fx.arith.select(self._is_a, soff_v // fx.Int32(32), soff_v)
+            )
             for p in range_constexpr(4):
+                # s_add_u32 writes SCC: clobber it too (see G2SLoaderAsm._emit)
                 _asm_void(
                     [fx.as_ir_value(m0_s), self._voff_p[p], self._rsrc, soff_r],
                     f"s_add_u32 m0, $0, {p * 256}\nbuffer_load_dword $1, $2, $3 offen lds",
                     "s,v,s,s",
-                    _M0_CLOBBER,
+                    _M0_CLOBBER + ",~{scc}",
                 )
             return
         asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"
@@ -527,7 +532,9 @@ class ScaleLoaderLDS:
     """The wave's scale dwords of a block: lane (klane, r) reads the dword of group
     (half, gi) at its (klane, mlane) position -- the layout the MFMA wants."""
 
-    def __init__(self, n_tiles, lane_id, quarter, lds_base_ptr, region_off, rowmajor=False):
+    def __init__(
+        self, n_tiles, lane_id, quarter, lds_base_ptr, region_off, rowmajor=False
+    ):
         assert n_tiles % _PACK == 0
         self.n_groups = n_tiles // _PACK
         self.lane_id = lane_id
@@ -584,7 +591,9 @@ class ScaleLoaderLDS:
                 )
                 rows.append(Vec(_llvm.LoadOp(vec2, lds_ptr, alignment=8).result))
             lo = fx.Int32(_rocdl.perm_b32(rows[1][0], rows[0][0], self._sel))  # cols k
-            hi = fx.Int32(_rocdl.perm_b32(rows[1][1], rows[0][1], self._sel))  # cols k + 4
+            hi = fx.Int32(
+                _rocdl.perm_b32(rows[1][1], rows[0][1], self._sel)
+            )  # cols k + 4
             out.append(fx.Int32(_rocdl.perm_b32(hi, lo, fx.Int32(0x05040100))))
         return out
 
@@ -724,7 +733,9 @@ class StoreCLds:
         vec4 = _ir.VectorType.get([4], fx.Int32.ir_type)
         data = Vec(_llvm.LoadOp(vec4, ptr, alignment=16).result)
         if const_expr(self.quant):
-            self._quant_store(data, base_row + ti * 16 + h * self.rows_per_read, base_col)
+            self._quant_store(
+                data, base_row + ti * 16 + h * self.rows_per_read, base_col
+            )
             return
         off = (
             (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
@@ -973,7 +984,11 @@ def compile_mxfp8_gemm_4w(
             lane_id,
             wave_id,
             _scale_base_ptr,
-            m_pad * fx.Int32(BATCH) if const_expr(BATCH > 1 and not A_SCALE_RM) else c_m,
+            (
+                m_pad * fx.Int32(BATCH)
+                if const_expr(BATCH > 1 and not A_SCALE_RM)
+                else c_m
+            ),
             c_n,
             N_TILES_A,
             N_TILES_B,
@@ -989,17 +1004,25 @@ def compile_mxfp8_gemm_4w(
                 fx.Int32(scale_gather._wave_base_s) + fx.Int32(_SCALE_SLOT_BYTES)
             ),
         )
+
         def _tile_group(ti, tj):
             a_row = ti * BLOCK_M
             if const_expr(A_SCALE_RM):
-                a_col = _batch_of(tj) * fx.Int32(K // 32) if const_expr(BATCH > 1) else 0
+                a_col = (
+                    _batch_of(tj) * fx.Int32(K // 32) if const_expr(BATCH > 1) else 0
+                )
                 return (scale_gather.tile_group(a_row, tj * BLOCK_N), a_col)
             if const_expr(BATCH > 1):
                 a_row = a_row + _batch_of(tj) * m_pad
             return scale_gather.tile_group(a_row, tj * BLOCK_N)
 
         a_scale_ld = ScaleLoaderLDS(
-            N_TILES_A, lane_id, wave_i, _scale_base_ptr, _SCALE_A_REGION, rowmajor=A_SCALE_RM
+            N_TILES_A,
+            lane_id,
+            wave_i,
+            _scale_base_ptr,
+            _SCALE_A_REGION,
+            rowmajor=A_SCALE_RM,
         )
         b_scale_ld = ScaleLoaderLDS(
             N_TILES_B, lane_id, wave_j, _scale_base_ptr, _SCALE_B_REGION

@@ -160,7 +160,15 @@ def _shuffled_scale(scale: Tensor) -> Tensor:
     # per-element _shuffle_scale_kernel: 2-4x faster at M >= 8192)
     KB = 8
     _shuffle_scale_rm_kernel[(padded // 32, triton.cdiv(cols // 8, KB), 1)](
-        scale.view(torch.uint8), out, rows, cols, 0, cols, cols // 8, padded // 32, KB=KB
+        scale.view(torch.uint8),
+        out,
+        rows,
+        cols,
+        0,
+        cols,
+        cols // 8,
+        padded // 32,
+        KB=KB,
     )
     return out
 
@@ -185,11 +193,13 @@ def _w_scale_shuffled(w_scale: Tensor, n: int | None = None) -> Tensor:
 
     from .kernels.tensor_shim import env
 
+    rows = n or w_scale.shape[0]
     key = (
         w_scale.device,
         w_scale.data_ptr(),
         tuple(w_scale.shape),
         tuple(w_scale.stride()),
+        rows,  # the expanded row count: one 32x32 scale tensor can serve several N
         # inference tensors (created under torch.inference_mode(), e.g. weights loaded there)
         # have no version counter, so an in-place update of one is not detected: the scales
         # of a loaded weight are read-only by contract
@@ -203,9 +213,9 @@ def _w_scale_shuffled(w_scale: Tensor, n: int | None = None) -> Tensor:
         or torch.cuda.is_current_stream_capturing()
         or len(_W_SCALE_CACHE) >= _W_SCALE_CACHE_MAX
     ):
-        return _shuffled_scale(_expand_w_scale(w_scale, n or w_scale.shape[0]))
+        return _shuffled_scale(_expand_w_scale(w_scale, rows))
     with persistent_alloc(w_scale.device):
-        shuffled = _shuffled_scale(_expand_w_scale(w_scale, n or w_scale.shape[0]))
+        shuffled = _shuffled_scale(_expand_w_scale(w_scale, rows))
     # the shuffle runs on the current stream: finish it before another stream can find the entry
     torch.cuda.current_stream(w_scale.device).synchronize()
     _W_SCALE_CACHE[key] = (w_scale, shuffled)
@@ -424,13 +434,17 @@ def flydsl_mxfp8_4wave_bmm(
     m, b, k = XQ.shape
     bw, n, kw = WQ.shape
     if fuse_quant:
-        assert Out.dtype == torch.uint8 and Out.numel() == m * b * n * 33 // 32, Out.shape
+        assert (
+            Out.dtype == torch.uint8 and Out.numel() == m * b * n * 33 // 32
+        ), Out.shape
     else:
         assert tuple(Out.shape) == (m, b, n) and Out.dtype == torch.bfloat16, Out.shape
     assert bw == b and kw == k, (XQ.shape, WQ.shape)
     assert n % BLOCK_N == 0 and k % K_ALIGN == 0 and k >= K_MIN, (n, k)
     assert Out.is_contiguous() and XQ.is_contiguous()
-    assert m * b * k < _I32_MAX and m * b * n * 2 < _I32_MAX
+    # 32-bit buffer sizes: A, the bf16 output and the flattened weight (the kernel's
+    # weight descriptor size is the i32 product of its N_total and K)
+    assert m * b * k < _I32_MAX and m * b * n * 2 < _I32_MAX and b * n * k < _I32_MAX
     if m == 0:
         return Out
     n_tot = b * n
@@ -446,7 +460,9 @@ def flydsl_mxfp8_4wave_bmm(
         x_scale_rowmajor = parents <= get_cu_num()
     with torch.cuda.device(XQ.device):
         if x_scale_rowmajor:  # the kernel reads [M, b, K / 32] as is
-            assert x_scale.is_contiguous() and x_scale.numel() == m * b * (k // SCALE_GROUP)
+            assert x_scale.is_contiguous() and x_scale.numel() == m * b * (
+                k // SCALE_GROUP
+            )
             xs_s = x_scale.view(torch.uint8).view(-1)
         else:
             xs_s = _shuffled_batched_x_scale(x_scale, m, b, k)
@@ -507,6 +523,7 @@ def bmm_4wave_runs(m: int, b: int, n: int, k: int, scale_args) -> bool:
         and k >= K_MIN
         and m * b * k < _I32_MAX
         and m * b * n * 2 < _I32_MAX
+        and b * n * k < _I32_MAX
     )
 
 
@@ -526,8 +543,10 @@ def run_bmm_a8w8_mxfp8_4wave(
     written in place, others through a scratch buffer."""
     cfg = parse_mxfp8_4wave_kernel_name(kernel_name)
     if cfg is None:
-        raise ValueError(f"[FlyDSL mxfp8 4wave] unrecognised kernelName: {kernel_name!r}")
-    kw = dict(xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"])
+        raise ValueError(
+            f"[FlyDSL mxfp8 4wave] unrecognised kernelName: {kernel_name!r}"
+        )
+    kw = {"xcd_remap": cfg["xcd_remap"], "store_nt": cfg["store_nt"]}
     if y_scale_out is None:
         return flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, Out, **kw)
     from .kernels.tensor_shim import env
@@ -547,7 +566,9 @@ def run_bmm_a8w8_mxfp8_4wave(
     )
     if adjacent:
         buf = torch.empty(0, dtype=torch.uint8, device=Out.device).set_(
-            Out.untyped_storage(), Out.storage_offset() * Out.element_size(), (nq + nq // 32,)
+            Out.untyped_storage(),
+            Out.storage_offset() * Out.element_size(),
+            (nq + nq // 32,),
         )
         flydsl_mxfp8_4wave_bmm(XQ, WQ, x_scale, w_scale, buf, fuse_quant=True, **kw)
         return Out

@@ -598,6 +598,8 @@ def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
                 seen.add(ki.name)
                 out.append(ki.name)
     return out
+
+
 MXSCALE_BMM_KERNEL_ID = "bmm"
 
 

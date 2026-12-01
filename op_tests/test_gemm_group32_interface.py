@@ -830,7 +830,8 @@ def test_mxscale_bpreshuffle_mxfp8_rows(monkeypatch, m, n, k, block, kernel):
 )
 def test_mxpsh_xcd1_colocated_m_tiles_bit_identical(m, n, k, name):
     """xcd_swizzle 1 (the M tiles of one N tile / split on one XCD) only reorders which
-    workgroup runs which tile: bit-identical to no swizzle and to the L2 group swizzle."""
+    workgroup runs which tile: bit-identical to no swizzle and to the L2 group swizzle.
+    """
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility import dtypes

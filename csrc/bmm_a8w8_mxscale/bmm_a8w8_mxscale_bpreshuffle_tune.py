@@ -58,7 +58,9 @@ def _four_wave_names(b, m, n, k, block):
     ):
         return ()
     return tuple(
-        make_mxfp8_4wave_kernel_name(xcd, nt) for xcd in (True, False) for nt in (False, True)
+        make_mxfp8_4wave_kernel_name(xcd, nt)
+        for xcd in (True, False)
+        for nt in (False, True)
     )
 
 

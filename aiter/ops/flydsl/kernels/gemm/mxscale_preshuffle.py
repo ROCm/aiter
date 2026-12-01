@@ -483,7 +483,9 @@ def _launch_gemm_impl(
             _gy = N // BN
             _groups = _gy * (batch * k_batch)
             _full = _groups // 8 * 8
-            _L = fx.Int32(bid_x) + _gx * (fx.Int32(bid_y) + fx.Int32(_gy) * fx.Int32(bid_z))
+            _L = fx.Int32(bid_x) + _gx * (
+                fx.Int32(bid_y) + fx.Int32(_gy) * fx.Int32(bid_z)
+            )
             _in_full = _L < _gx * fx.Int32(_full)
             _q = _L // fx.Int32(8)
             _m_f = _q % _gx

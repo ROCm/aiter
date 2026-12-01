@@ -133,10 +133,20 @@ def test_dispatch_bit_identical_to_8wave(m, n, k, xcd, nt):
     ],
 )
 @pytest.mark.parametrize("xcd", [True, False])
-def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd):
+def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
     """A 32x32 block w_scale [N/32, K/32] (DeepSeek-V4.1): the backend expands it to 1x32
-    rows; the output equals the 8-wave kernel's on the same 32x32 scale."""
+    rows; the output equals the 8-wave kernel's on the same 32x32 scale. A spy on the 4-wave
+    entry makes a dispatch that falls back to another kernel fail."""
+    import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    calls = []
+    orig = backend.run_gemm_a8w8_mxfp8_4wave
+    monkeypatch.setattr(
+        backend,
+        "run_gemm_a8w8_mxfp8_4wave",
+        lambda *a, **kw: calls.append(a[5]) or orig(*a, **kw),
+    )
 
     xq, xs, wsh, _ = _operands(m, n, k)
     g = torch.Generator(device="cuda").manual_seed(1)
@@ -146,9 +156,9 @@ def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd):
     ref = _nan_out(m, n)
     run_gemm_a8w8_mxfp8_gfx950(xq, wsh, xs, ws, ref, _8W)
     got = _nan_out(m, n)
-    run_gemm_a8w8_mxfp8_gfx950(
-        xq, wsh, xs, ws, got, make_mxfp8_4wave_kernel_name(xcd, True)
-    )
+    name = make_mxfp8_4wave_kernel_name(xcd, True)
+    run_gemm_a8w8_mxfp8_gfx950(xq, wsh, xs, ws, got, name)
+    assert calls == [name], "the call did not run the 4-wave kernel"
     assert torch.equal(got, ref)
 
 
@@ -337,18 +347,32 @@ _BMM_REF = "flydsl_bmm_mxfp8_mfma_t256x256x128_w1x4_nb2_sk1_bd1_xcd"
 )
 @pytest.mark.parametrize("xcd", [True, False])
 @pytest.mark.parametrize("nt", [False, True])
-def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt):
+def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
     """The batched 4-wave GEMM (row-major x_scale read in the kernel) through the bmm runner:
-    bf16 out equals the bmm kernel's; the fused group-32 quant equals quantize_fp8 of it."""
+    bf16 out equals the bmm kernel's; the fused group-32 quant equals quantize_fp8 of it.
+    A spy on the kernel build makes a dispatch that falls back to the bmm heuristic fail.
+    """
+    import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
     from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
+    builds = []
+    orig = backend.compile_mxfp8_4wave_gemm
+    monkeypatch.setattr(
+        backend,
+        "compile_mxfp8_4wave_gemm",
+        lambda **kw: builds.append(kw) or orig(**kw),
+    )
     x, wsh, xs, ws = _bmm_operands(m, b, n, k)
     name = make_mxfp8_4wave_kernel_name(xcd, nt)
     ref = torch.full((m, b, n), float("nan"), dtype=torch.bfloat16, device="cuda")
     run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref, kernel_name=_BMM_REF)
     got = torch.full_like(ref, float("nan"))
     run_bmm_a8w8_mxfp8(x, wsh, xs, ws, got, kernel_name=name)
+    assert builds and all(
+        kw["batch"] == b and kw["n_per_batch"] == n and not kw["fuse_quant"]
+        for kw in builds
+    ), "the call did not run the batched 4-wave kernel"
     assert torch.equal(got, ref)
     q, s = per_1x32_mx_quant_hip(
         ref.view(m, b * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
@@ -360,7 +384,9 @@ def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt):
     o8 = torch.empty((m, b, n), dtype=dtypes.fp8, device="cuda")
     os_ = torch.empty((m, b * n // 32), dtype=torch.uint8, device="cuda")
     for yq, yscale in ((y8, ys), (o8, os_)):
+        builds.clear()
         run_bmm_a8w8_mxfp8(x, wsh, xs, ws, yq, kernel_name=name, y_scale_out=yscale)
+        assert builds and all(kw["fuse_quant"] for kw in builds), "no fused quant"
         assert torch.equal(yq.view(torch.uint8), q.view(torch.uint8).view(m, b, n))
         assert torch.equal(yscale.view(torch.uint8), s.view(torch.uint8))
 
@@ -376,7 +402,9 @@ def test_bmm_row_the_kernel_does_not_take_runs_the_heuristic():
     ref = torch.empty((m, b, n), dtype=torch.bfloat16, device="cuda")
     run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref)
     got = torch.full_like(ref, float("nan"))
-    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, got, kernel_name=make_mxfp8_4wave_kernel_name(True))
+    run_bmm_a8w8_mxfp8(
+        x, wsh, xs, ws, got, kernel_name=make_mxfp8_4wave_kernel_name(True)
+    )
     assert torch.equal(got, ref)
 
 

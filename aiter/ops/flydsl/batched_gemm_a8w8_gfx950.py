@@ -472,7 +472,13 @@ def run_bmm_a8w8_mxfp8_gfx950(
 
         if bmm_4wave_runs(m, b, n, k, scale_args):
             return run_bmm_a8w8_mxfp8_4wave(
-                XQ, WQ, x_scale, w_scale, Out, kernel_name, y_scale_out if fuse else None
+                XQ,
+                WQ,
+                x_scale,
+                w_scale,
+                Out,
+                kernel_name,
+                y_scale_out if fuse else None,
             )
         kernel_name = None
 
