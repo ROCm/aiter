@@ -377,17 +377,6 @@ class FusedStage2Knobs:
     xcd_n: bool = False
     # Debug: with a_ahead, claim the successor early but never preload it.
     a_ahead_claim_only: bool = False
-    # Large-input fused kernel (with skip_pad, scale_stage, comb_tok_wait and a parallel plan): GEMM2 stores the rows
-    # (and row scales) of other ranks' tokens into a rank-local staging buffer at their sorted position, and once an
-    # expert's m-blocks are closed its rows leave as one SDMA put per source rank (MORI copy engine, SdmaComm arena)
-    # instead of XGMI shader stores; the Combine reads them from its receive regions through the inverse route map.
-    ret_sdma: bool = False
-    # With ret_sdma: rows per return put. A source's rows are staged dense in its receive order, and put i carries
-    # its rows [i * ret_chunk_rows, (i + 1) * ret_chunk_rows) once the experts that fill them are closed.
-    ret_chunk_rows: int = 1536
-    # With ret_sdma, measurement only: bit 0 records how many m-blocks were closed when each return put was posted
-    # (LargeMRuntime._ret_profile prints it); bit 1 posts every put when GEMM2 starts (timing only, wrong outputs).
-    ret_debug: int = 0
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
     route_i8: bool = False
@@ -533,7 +522,6 @@ def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
         k2.comb_tok_wait,
         k2.row_align,
         k2.scale_stage,
-        k2.ret_sdma,
     )
 
 
