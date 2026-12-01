@@ -60,7 +60,7 @@ void
   kargs.stride_c_batch = (int)Y.stride(1);
 
   const int split_m = (num_tiles_m + m_per_wg - 1) / m_per_wg;
-  constexpr int NUM_XCD = 8;
+  constexpr int NUM_XCD = [[ num_xcd ]];
   const int m_grp_per_xcd = (split_m + NUM_XCD - 1) / NUM_XCD;
   kargs.stride_ws = split_m;
   kargs.stride_ws_batch = m_grp_per_xcd;

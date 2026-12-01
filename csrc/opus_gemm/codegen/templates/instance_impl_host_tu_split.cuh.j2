@@ -2,6 +2,6 @@
 #include "[[ traits_header ]]"
 template<typename Traits[[ fwd_decl_kargs_tpl ]]>
 __global__ void [[ kernel_func ]]([[ fwd_decl_kargs_fnarg ]] kargs);
-#else
-#include "[[ pipeline_header ]]"
-#endif
+[[ extra_forward_decls ]]#else
+[% for header in pipeline_headers %]#include "[[ header ]]"
+[% endfor %]#endif

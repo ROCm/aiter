@@ -19,10 +19,11 @@ _gemm_a16w16_gated_repr = make_kernel_repr(
         "BLOCK_SIZE_K",
         "GROUP_SIZE_M",
         "EVEN_K",
-        "GRID_MN",
         "cache_modifier",
         "activation",
         "use_activation",
+        "ADD_BIAS",
+        "GATE_FIRST",
     ],
 )
 
@@ -30,14 +31,13 @@ _gemm_a16w16_gated_repr = make_kernel_repr(
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
 @triton.jit(repr=_gemm_a16w16_gated_repr)
 def _gemm_a16_w16_gated_kernel(
     a_ptr,
     b_ptr,
+    bias_ptr,
     c_ptr,
     M,
     N,
@@ -54,10 +54,11 @@ def _gemm_a16_w16_gated_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     EVEN_K: tl.constexpr,
-    GRID_MN: tl.constexpr,
     cache_modifier: tl.constexpr,
     activation: tl.constexpr,
     use_activation: tl.constexpr,
+    ADD_BIAS: tl.constexpr,
+    GATE_FIRST: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -77,7 +78,8 @@ def _gemm_a16_w16_gated_kernel(
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
 
-    remap_xcd(pid, GRID_MN)
+    grid_mn = num_pid_m * num_pid_n
+    remap_xcd(pid, grid_mn)
 
     pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
 
@@ -138,10 +140,22 @@ def _gemm_a16_w16_gated_kernel(
         b0_ptrs += BLOCK_SIZE_K * stride_bk
         b1_ptrs += BLOCK_SIZE_K * stride_bk
 
-    if use_activation:
-        acc0 = activation(acc0)
+    if ADD_BIAS:
+        acc0 += tl.load(bias_ptr + offs_bn0).to(acc_dtype)[None, :]
+        acc1 += tl.load(bias_ptr + offs_bn1).to(acc_dtype)[None, :]
 
-    acc_gated = acc0 * acc1
+    # GATE_FIRST: the first half of the N outputs is the gate (SwiGLU style).
+    # Otherwise the second half is the gate (diffusers GEGLU style).
+    if GATE_FIRST:
+        gate = acc0
+        value = acc1
+    else:
+        gate = acc1
+        value = acc0
+    if use_activation:
+        gate = activation(gate)
+
+    acc_gated = gate * value
     c = acc_gated.to(c_ptr.type.element_ty)
 
     # Write back the block of the output matrix C with masks.

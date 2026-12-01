@@ -48,7 +48,8 @@ void
   kargs.m = M; kargs.n = N; kargs.k = K; kargs.batch = batch;
 
   const int tiles = (M + Traits::B_M - 1) / Traits::B_M * (N / Traits::B_N);
-  dim3 grid_main((tiles * batch + 7) / 8 * 8);
+  constexpr int NUM_XCD = Traits::NUM_XCD;
+  dim3 grid_main((tiles * batch + NUM_XCD - 1) / NUM_XCD * NUM_XCD);
   dim3 block_main(Traits::BLOCK_SIZE);
   if (Y.dtype() == AITER_DTYPE_bf16)
     [[ kernel ]]<Traits, __bf16><<<grid_main, block_main, 0, stream>>>(kargs);
