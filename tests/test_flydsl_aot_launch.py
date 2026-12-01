@@ -755,7 +755,7 @@ def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
     current = dict(cache._hashes)
     sidecar = out_dir / "d-v.json"
     sidecar.write_text(json.dumps({"sources": current, "env": cache._inputs()}))
-    assert "this key was not prebuilt" in cache._miss_reason(out_dir)
+    assert "this key was not built" in cache._miss_reason(out_dir)
 
     name = next(iter(current))
     sidecar.write_text(

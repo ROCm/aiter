@@ -376,7 +376,7 @@ alignment: a non-null pointer counts as a live device argument and
 `_run_compiled` takes its JIT path unchanged. Keys that cannot be exported
 or loaded (an argument type `export_to_c` does not support) use
 `_JitKernel`, which calls `_run_compiled(exe, *args,
-specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
+specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
 miss it does not build logs one warning that says why it did not build
 (a source changed since it was imported, the directory cannot be written,
 the switch is off), and the first build at a launch one that says why the cache had no
@@ -951,11 +951,11 @@ module global), which an entry on disk would not reflect.
    fallback and compile-only.
 5. **Test it.** CI runs every op test under `AITER_FLYDSL_AOT_CACHE=verify`
    (`.github/scripts/aiter_test.sh`): an entry a test loads from disk, built by
-   the wheel's prebuild, is re-traced and compared. `verify` checks
-   disk hits only, so locally prebuild first (run
-   the op's replay, or its test once under `COMPILE_ONLY=1`, on a cache
-   directory), then run the test under `verify` on that directory, and add a
-   bitwise check against the JIT path.
+   the wheel's prebuild or an earlier launch, is re-traced and compared.
+   `verify` checks disk hits only, so locally run the test once on a cache
+   directory (its launches build the entries; or run the op's replay), then
+   again under `verify` on that directory, and add a bitwise check against
+   the JIT path.
 
 ## 7. Limitations and next steps
 

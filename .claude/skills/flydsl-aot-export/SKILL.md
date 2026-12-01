@@ -192,8 +192,9 @@ Two more rules that are not about the key:
 
 - **A launch builds the entry it misses**, so its next process hits, unless
   a declared source no longer has the contents the process
-  imported (`aiter/ops/flydsl/source_snapshot.py`), a declared variable
-  changed since, the cache directory cannot be written, or
+  imported (`aiter/ops/flydsl/source_snapshot.py`), was imported again with
+  other contents or before it could be hashed, a declared variable changed
+  since, the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the
   JIT path, and the cache's first such miss logs a warning saying why. A launcher no replay
   under `aiter/aot/flydsl/` covers therefore pays one build per shape in the
@@ -278,7 +279,7 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
 | `one launcher bound to keys ... and ...` | Two factories or keys return one launcher object | One factory per launcher; for shared launchers use `bind_aot` at the build |
 | `cannot bind a dict` / `tuple` | The factory returns several launchers | `bind_aot` each launcher where it is built |
 | `... launching through the JIT path` at bind time | A key element the cache cannot store | Convert it to a plain value at the call site |
-| `no prebuilt entry in ..., and not built here: <why>` | A launch found no entry and did not build it (a source or variable changed since it was imported, the cache directory cannot be written, `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`) | Restart the process, make the directory writable, or run the op's replay in `aiter/aot/flydsl` |
+| `no prebuilt entry in ..., and not built here: <why>` | A launch found no entry and did not build it (a source or variable changed since it was imported, a source reloaded or imported before it could be hashed, the cache directory cannot be written, `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`) | Restart the process, make the directory writable, or run the op's replay in `aiter/aot/flydsl` |
 | `changed after this process hashed it` | A declared source was edited while a prebuild ran | Rerun the prebuild |
 | `does not declare [...], which its sources import` | A declared kernel file imports a kernel file missing from the cache's `"sources"` in `aiter/aot/flydsl/sources.py` | Add it to the cache's `"sources"` |
 | `links [...], which it does not declare` | The kernel links bitcode missing from the cache's `"sources"` | Add its path there |

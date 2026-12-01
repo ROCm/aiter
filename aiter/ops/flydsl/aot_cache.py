@@ -11,8 +11,9 @@ specialization once with CPU placeholders and exports it with
 ``CompiledFunction.export_to_c``. A process that launches kernels loads the
 object with ``flyc.load_module``, so a hit never traces. A launch with no
 entry on disk builds it, so the next process loads it, unless a declared
-source it imported no longer has the contents the entry would be
-filed under (``source_snapshot``): it then traces on the JIT path, and the
+source or variable it imported is not what the entry would be filed under
+(``source_snapshot``), the cache directory cannot be written, or
+``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``: it then traces on the JIT path, and the
 cache's first such miss logs a warning saying why.
 
 See ``docs/flydsl_aot_cache.md`` for the design and how cache entries are
@@ -72,9 +73,8 @@ include the files under ``aiter/ops/flydsl`` those import.
 * ``verify``: like ``1``, but each disk hit is re-traced, and the traced IR
   must be what the entry was built from (FlyDSL's key of it; the exported
   objects are compared byte for byte when an entry has none). A failure to
-  load an entry, or to build one (but for a cache directory that cannot be
-  written), raises instead of falling back. A launch that does not build a
-  missing entry still takes the JIT path.
+  load an entry, or to build one, raises instead of falling back. A launch
+  that does not build a missing entry (``_Miss``) still takes the JIT path.
 
 Every launch a bound launcher sends to the JIT path for an error is logged
 once per key with ``logger.error`` (not under ``0``); outside ``verify``
@@ -1125,8 +1125,9 @@ class FlyDSLAotCache:
 
     def preload(self, key, make_exe, *args):
         """Load the entry for ``key`` into this process without launching it,
-        and return the loaded function; None if there is none to load (no
-        entry, mode ``0``, a prebuild). For a caller that warms a launcher up
+        and return the loaded function, building a missing entry as a launch
+        does; None if there is none to load (not built, mode ``0``, a
+        prebuild). For a caller that warms a launcher up
         before serving."""
         if _MODE == "0" or _prebuilding():
             return None
@@ -1359,7 +1360,7 @@ class FlyDSLAotCache:
             }
             if not files and not names:
                 return (
-                    "this key was not prebuilt (no tuned row the prebuild replayed "
+                    "this key was not built (no tuned row the prebuild replayed "
                     "reaches it, e.g. an untuned shape on a heuristic config)"
                 )
             changed |= files

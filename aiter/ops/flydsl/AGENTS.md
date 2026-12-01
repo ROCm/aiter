@@ -38,7 +38,8 @@ version below.
   read; an edit to a file that is not declared leaves stale entries. A prebuild (`COMPILE_ONLY`,
   the replays in `aiter/aot/flydsl`) builds entries, and so does a launch that
   misses one, unless a declared source or variable changed since its process
-  imported it, the cache directory cannot be written, or
+  imported it (or a source was reloaded, or imported before it could be
+  hashed), the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
   first such miss logs a warning saying why. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
