@@ -25,11 +25,7 @@ from flydsl.expr.typing import Float8E4M3FN, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
-
-
-def _buffer_resource(tensor, num_records_bytes):
-    buffer = rocdl.make_buffer_tensor(tensor, num_records_bytes=num_records_bytes)
-    return rocdl.get_buffer_rsrc(fx.get_iter(buffer))
+from aiter.ops.flydsl.kernels.tensor_shim import buf_scalar_load
 
 
 def _lds_byte_ptr(ptr, byte_offset):
@@ -201,10 +197,10 @@ def compile_gemm_fp8_blockscale_gfx950(
         lds = fx.SharedAllocator().allocate(LDS).peek()
 
         # ScaleB still needs a global descriptor for the two scalar K-tile loads.
-        scaleB_rsrc = _buffer_resource(
-            argScaleB,
-            num_records_bytes=ceildiv(N, 128) * scaleA_stride * 4,
+        scaleB = rocdl.make_buffer_tensor(
+            argScaleB, num_records_bytes=ceildiv(N, 128) * scaleA_stride * 4
         )
+        scaleB_rsrc = rocdl.get_buffer_rsrc(fx.get_iter(scaleB))
 
         ### read LDS layout and write LDS layout. AC copy tile
         ### LDS using dual padding to avoid swizzle. each 8 rows padded 16 elements and each 16 rows padded another 32 elements.
@@ -367,16 +363,13 @@ def compile_gemm_fp8_blockscale_gfx950(
                 fx.Float32,
             )
 
-        from aiter.ops.flydsl.kernels import buffer_ops
-
         def load_scale_b_buffer(ki):
             offset = bid_y * scaleB_elems + ki
-            scale_l = buffer_ops.buffer_load(
-                scaleB_rsrc, offset, vec_width=1, is_scalar=True
-            )
-            scale_r = buffer_ops.buffer_load(
-                scaleB_rsrc, offset + scaleA_stride, vec_width=1, is_scalar=True
-            )
+            scale_l = buf_scalar_load(scaleB, offset)
+            scale_r = buf_scalar_load(scaleB, offset + scaleA_stride)
+            # Keep both SMEM loads ahead of this phase's A DMA. Left free, the
+            # scheduler sinks them to the lgkmcnt wait: 1.2% slower on gfx950.
+            rocdl.sched_barrier(0)
             return Vec.from_elements(
                 [
                     fx.Int32(scale_l).bitcast(fx.Float32),
@@ -385,13 +378,12 @@ def compile_gemm_fp8_blockscale_gfx950(
                 fx.Float32,
             )
 
-        # Default use the s_buffer_load_dword inline version because of current LLVM version bug.
-        # scalar buffer lowering pass: SITargetLowering::lowerSBuffer()  can't accept MachineMemOperand argument
-        # LLVM can't know the buffer source location. So extra waitcnt would be added by LLVM later and perf drop greatly.
-        # LLVM upstreaming version llvm.amdgcn.ptr.s.buffer.load can handle this.
-        # WA: use the inline for now and avoid the performance drop caused by the current LLVM bug.
-
-        load_scale_b = load_scale_b_inline
+        # load_scale_b_inline is the former workaround: the legacy
+        # llvm.amdgcn.s.buffer.load waited (vmcnt) on in-flight LDS DMA before
+        # each scalar load. load_scale_b_buffer emits llvm.amdgcn.ptr.s.buffer.load
+        # and matches it on gfx950 (same waits, 0.999x time). Switch here to
+        # compare ISA and performance.
+        load_scale_b = load_scale_b_buffer
 
         def lds_rd_scale_a(buf, bottom, m_slice=0):
             half_offset = bottom * BLOCK_M

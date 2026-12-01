@@ -165,9 +165,8 @@ def buf_scalar_load(t, index, cache_modifier=0):
     descriptor, which otherwise goes through a readfirstlane waterfall.
 
     The layout API has no scalar spelling: ``t[i]`` and every ``BufferCopy*``
-    atom lower to ``rocdl.raw.ptr.buffer.load`` (VGPR), and ROCDL exposes no
-    ``s.buffer.load`` op to wrap. Reuse the scalar buffer path, which emits the
-    intrinsic with its required v4i32 resource operand.
+    atom lower to ``rocdl.raw.ptr.buffer.load`` (VGPR). Reuse the scalar buffer
+    path, which emits ``rocdl.ptr.s.buffer.load`` on the buffer resource.
     """
     from aiter.ops.flydsl.kernels import buffer_ops
 

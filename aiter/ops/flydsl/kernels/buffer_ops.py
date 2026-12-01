@@ -32,10 +32,12 @@ Example:
 from __future__ import annotations
 
 import inspect
+import typing
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import rocdl as _mlir_rocdl
 from flydsl._mlir.extras import types as T
 from flydsl.expr.meta import dsl_loc_tracing
 from flydsl.runtime.device import is_rdna_arch
@@ -45,6 +47,13 @@ from flydsl.runtime.device import is_rdna_arch
 _RAW_PTR_BUFFER_AUX_IS_ATTRIBUTE = (
     inspect.signature(fx.rocdl.RawPtrBufferLoadOp).parameters["aux"].kind
     is inspect.Parameter.KEYWORD_ONLY
+)
+
+# Newer FlyDSL's fx.rocdl.s_buffer_load also takes a raw buffer resource and 2, 8
+# or 16 words, and emits llvm.amdgcn.ptr.s.buffer.load. Older FlyDSL (the pinned
+# 0.5.3) takes only an fx.Pointer and 1 or 4 words.
+_S_BUFFER_LOAD_TAKES_RSRC = ir.Value in typing.get_args(
+    inspect.signature(fx.rocdl.s_buffer_load).parameters["ptr"].annotation
 )
 
 
@@ -116,19 +125,6 @@ def _unwrap_value(value):
             break
         depth += 1
     return value
-
-
-@dsl_loc_tracing
-def _ptr8_to_v4i32(ptr8_val) -> ir.Value:
-    """Reinterpret a buffer resource (!llvm.ptr<8>) as a <4 x i32> vector.
-
-    Required by the scalar ``s.buffer.load`` intrinsic, whose resource operand is
-    a v4i32 rather than the opaque buffer pointer used by the vector path.
-    """
-    i128_ty = ir.IntegerType.get_signless(128)
-    v4i32_ty = ir.VectorType.get([4], ir.IntegerType.get_signless(32))
-    i128_val = llvm.ptrtoint(i128_ty, _unwrap_value(ptr8_val))
-    return llvm.bitcast(v4i32_ty, i128_val)
 
 
 @dsl_loc_tracing
@@ -387,6 +383,30 @@ def create_buffer_resource(
 
 
 @dsl_loc_tracing
+def _s_buffer_load(
+    rsrc: ir.Value, offset: fx.Int32, count: int, cache_modifier: int
+) -> ir.Value:
+    """``count`` i32 words at i32 element ``offset`` through SMEM."""
+    if _S_BUFFER_LOAD_TAKES_RSRC:
+        return fx.rocdl.s_buffer_load(
+            rsrc, offset, count=count, cache_modifier=cache_modifier
+        ).ir_value()
+    # Raw rocdl op until requirements.txt pins a FlyDSL whose s_buffer_load takes
+    # a raw resource. The pinned one emits the legacy <4 x i32>
+    # llvm.amdgcn.s.buffer.load, whose memory operand has no address space, so
+    # the backend waits (vmcnt) on in-flight LDS DMA before it: two extra
+    # s_waitcnt vmcnt(0) per K step in gemm_a8w8_blockscale_8wave (1.38x slower
+    # on gfx950). This is the op the newer fx.rocdl.s_buffer_load emits.
+    i32 = ir.IntegerType.get_signless(32)
+    return _mlir_rocdl.ptr_s_buffer_load(
+        i32 if count == 1 else ir.VectorType.get([count], i32),
+        rsrc,
+        (offset * 4).ir_value(),
+        aux=ir.IntegerAttr.get(i32, cache_modifier),
+    )
+
+
+@dsl_loc_tracing
 def buffer_load(
     rsrc: ir.Value,
     offset: ir.Value,
@@ -412,7 +432,8 @@ def buffer_load(
         soffset_bytes: Optional scalar offset (in BYTES) added by the buffer instruction (soffset).
                       Use this to fold small constant deltas into the instruction instead of emitting
                       extra VGPR address arithmetic.
-        is_scalar: Emit a uniform/SGPR scalar load (llvm.amdgcn.s.buffer.load) instead of the
+        is_scalar: Emit a uniform/SGPR scalar load (fx.rocdl.s_buffer_load,
+                      llvm.amdgcn.ptr.s.buffer.load) instead of the
                       vector buffer load. Use only for wave-uniform addresses to route through the
                       SMEM cache and land the result directly in SGPRs. Restricted to vec_width 1, 4, 8 or 16;
                       dtype is forced to i32 (the result is raw i32 dwords). mask and soffset_bytes
@@ -428,8 +449,7 @@ def buffer_load(
         >>> # Load with mask
         >>> data = buffer_load(rsrc, offset, vec_width=4, mask=valid)
     """
-    # Scalar (uniform) loads return raw i32 dwords; force the element type so the
-    # element->byte offset math below uses 4 and the result type is i32 / v4i32.
+    # Scalar (uniform) loads return raw i32 dwords: i32, or vector<vec_width x i32>.
     if is_scalar:
         if vec_width not in (1, 4, 8, 16):
             raise ValueError(
@@ -439,9 +459,14 @@ def buffer_load(
             raise ValueError(
                 "buffer_load(is_scalar=True) does not support mask or soffset_bytes"
             )
-        dtype = T.i32()
+        return _s_buffer_load(
+            _unwrap_value(rsrc),
+            fx.Int32(_unwrap_value(offset)),
+            vec_width,
+            cache_modifier,
+        )
     # Default dtype to f32
-    elif dtype is None:
+    if dtype is None:
         dtype = T.f32()
     # Accept DSL Numeric class (e.g. fx.Int32) as dtype: unwrap to ir.Type
     elif hasattr(dtype, "ir_type"):
@@ -464,20 +489,6 @@ def buffer_load(
         result_type = dtype
     else:
         result_type = ir.VectorType.get([vec_width], dtype)
-
-    # Scalar/uniform load path: emit s.buffer.load with a v4i32 resource and the
-    # byte offset computed above. Returns i32 (vec_width 1) or v4i32 / v8i32.
-    if is_scalar:
-        rsrc_v4 = _ptr8_to_v4i32(rsrc)
-        cache_policy = fx.Int32(cache_modifier).ir_value()
-        suffix = "i32" if vec_width == 1 else f"v{vec_width}i32"
-        return llvm.call_intrinsic(
-            result_type,
-            f"llvm.amdgcn.s.buffer.load.{suffix}",
-            [rsrc_v4, offset.ir_value(), cache_policy],
-            [],
-            [],
-        )
 
     # Create instruction offset and aux flags
     soffset = fx.Int32(
