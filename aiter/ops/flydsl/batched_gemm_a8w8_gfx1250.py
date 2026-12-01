@@ -1011,7 +1011,7 @@ def run_gate_up_silu_mxfp8_32_gfx1250(
         limit,
     )
     _run_compiled(
-        _launch_gemm_a8w8,
+        gemm_a8w8_launcher.lazy(),
         _ptr_arg(Out),
         _ptr_arg(XQ),
         _ptr_arg(WQ),
