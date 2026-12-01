@@ -141,15 +141,50 @@ op wrapper ──► _run_compiled(launcher, *launcher_args)
                          os.replace(.json), then os.replace(.o) last
 ```
 
-**Who writes the cache.** Only a prebuild: a launch under `COMPILE_ONLY`,
-which is what the replays in `aiter/aot/flydsl` run in their worker
-processes (§4.4). A process that launches kernels loads entries and never
-builds one; with no entry on disk it logs an error and traces on the JIT
-path, as it did before this cache, and FlyDSL's own cache still saves the
-LLVM compile. The reason is that Python code is imported once: a process
-that has run for a while traces what it imported, which may no longer be
-what its source files say, and nothing reliable tells the two apart. A
-prebuild worker imports its sources, hashes them and builds within seconds.
+**Who writes the cache.** A prebuild, a launch under `COMPILE_ONLY`
+(what the replays in `aiter/aot/flydsl` run in their worker processes,
+§4.4), builds every entry it requests. A process that launches kernels
+builds the entry it misses too, under the same file lock, so the next
+process loads it: a shape no tuned row reaches misses once, not in every
+run. Python code is imported once, so a process that has run for a while
+may trace code that is no longer what its files say (a `git pull` under a
+running server), and its entry would be filed under the digest of the new
+files. So a launch builds only if what the process imported has the
+contents the entry is filed under, compared by content, never by file
+times:
+
+- `aiter/ops/flydsl/__init__.py` first installs `source_snapshot`, a meta
+  path finder that hashes (sha256) each source as it is imported: those in
+  a directory of declared sources, and any outside aiter and the installed
+  libraries (about 5 ms per process). A module in a directory of
+  declared aiter sources is also run from the very bytes hashed: its
+  `.pyc` is used only if it is a checked-hash one of those bytes, and is
+  rewritten as one otherwise, because Python picks a timestamp `.pyc` by
+  the source's mtime and size, which a quick edit keeping the size leaves
+  stale. Sources imported before the package (`chip_info`, a test file
+  creating a cache) are hashed when it is installed, a moment later, and
+  ran from the `.pyc` Python picked. It also records the environment, and
+  each source imported again with other contents (a reload, or one file
+  under two module names: other modules may still hold the first one's
+  functions).
+- A launch builds only if every declared source this process imported has
+  the hash the entry's digest is made from; none of them was imported again with other contents; and every declared variable has the
+  value it had when the snapshot was installed (kernels read many at
+  import). The check runs again after the trace, which imports more. A forked worker
+  inherits the record with its parent's modules.
+
+A launch that may not build, a launch whose check fails only after its
+trace or that finds a declared source edited on disk since the process
+hashed it, a launch that cannot write the cache directory, and every launch
+under `AITER_FLYDSL_AOT_RUNTIME_BUILD=0` (which `aiter/utility/base_tuner.py`
+sets for the tuners: their candidates are not worth keeping) trace on the
+JIT path, as before this cache (logged as described below), and FlyDSL's
+own cache still saves the LLVM compile. A failed build, an undeclared
+source among them, logs an error for its key and traces; each key tries its
+own build. `verify` raises it, and so does a prebuild. A launch waits for
+another process building the same entry, as a prebuild does. Every shape a
+process meets adds an entry and a lock file: nothing deletes them, so clear
+the directory if it grows too big.
 
 ### 4.1 Keys
 
@@ -272,8 +307,9 @@ one, both when an entry is built, so a hit pays nothing:
   (`aot_cache.py`, `aot_launch.py`) are exempt.
 - **Bitcode.** The files the compiled kernel links must be declared.
 
-Either one raises `_UndeclaredSourceError`, in every mode; the launch does
-not fall back to the JIT path. `tests/test_flydsl_aot_launch.py` runs the
+Either one raises `_UndeclaredSourceError` in a prebuild and under
+`verify`, so it does not fall back to the JIT path; a launch that builds the
+entry logs it as an error for the key and traces on the JIT path. `tests/test_flydsl_aot_launch.py` runs the
 first check over every cache in the tree, so CI reports a forgotten file
 without building anything. The checks do not follow imports of a wrapper
 outside `kernels/` (a wrapper imports other families' wrappers), a dynamic
@@ -340,7 +376,16 @@ alignment: a non-null pointer counts as a live device argument and
 `_run_compiled` takes its JIT path unchanged. Keys that cannot be exported
 or loaded (an argument type `export_to_c` does not support) use
 `_JitKernel`, which calls `_run_compiled(exe, *args,
-specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`; nothing raises and the launch runs. Caller bugs
+specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
+miss it does not build logs one warning that says why it did not build
+(a source changed since it was imported, the directory cannot be written,
+the switch is off), and the first build at a launch one that says why the cache had no
+entry (no cache for this fingerprint,
+with the parts that differ from the fingerprints present, recorded in each
+fingerprint directory's `fingerprint.manifest`; nothing built for the
+launcher; every entry built from other sources or variable values; or only
+this key not built), and its later misses are logged at INFO, since their
+cause is usually the same. Nothing raises and the launch runs. Caller bugs
 (`_UsageError`: an unsupported element in a key passed to `launch` directly;
 a bound launcher with such a `specialization_key` takes the JIT path, §6) and
 `verify` failures
@@ -385,8 +430,8 @@ set). A replay whose entries all exist still traces every request.
 
 A preload (`tensor_shim._preload_compiled`) also turns `COMPILE_ONLY` on for
 the process, to warm one launcher up in a serving or tuning process. That is
-not a prebuild: launches of other threads meanwhile build nothing. (They do
-not run either, as on the JIT path: `COMPILE_ONLY` is read for the whole
+not a prebuild: launches of other threads meanwhile build an entry only as a
+launch may (§4), and load none. (They do not run either, as on the JIT path: `COMPILE_ONLY` is read for the whole
 process. Preload before serving, not beside it.)
 
 A preload of a bound launcher (a `factory.lazy(...)` handle or a `bind_aot`
@@ -394,7 +439,8 @@ launcher) goes through the cache instead. In a prebuild it builds the entry,
 as a launch does. In another process it loads the entry without launching
 (`aot_launch.preload_bound`, `FlyDSLAotCache.preload`) and returns the loaded
 function, which takes the launcher's arguments; later `_run_compiled`
-launches of the key use it too. A key with no entry logs the usual error and
+launches of the key use it too. A key with no entry is built and loaded as
+a launch would; if the process may not build it, it logs the usual miss and
 is preloaded on the JIT path, as before. A caller that keeps the function
 `flyc.compile` returned and calls it directly (the MegaMoE combine) gets the
 same from `tensor_shim._compile_and_keep`, which launches it.
@@ -720,7 +766,7 @@ which the replay does not compile. The combine's launch geometry comes from a
 tuning CSV and the device name; both reach the kernel only as `block_num`
 and `warp_num_per_block`, which are in its key. `per_1x32_mx_quant` is also
 the internode MegaMoE's quant, which so launches through `mega_moe_mx_quant`
-too; an `n` the intranode replay does not build logs one error and traces.
+too; an `n` the intranode replay does not build is built at its first launch.
 
 Host cost of the lookups that changed, per launch (CPU only, measured
 before/after): Stage2 2.7 to 1.6 us, Stage1 bundle 1.7 to 2.5 us (the
@@ -753,6 +799,93 @@ two `=0` runs as much as `=0` and `=1`, with identical input IR: LLVM does not
 make the same bytes of some prepare kernels twice, so compare these
 artifacts by name and IR, not bytes. Runtime on gfx950 with MORI is still to
 be checked.
+
+### 5.7 gfx1250: GEMMs
+
+Their sources are in `aiter/aot/flydsl/sources.py`, like every cache's. The
+a8w8 and a4w4 caches also declare `AITER_FLYDSL_INST_PREFETCH`, which
+`kernels/gemm_common_gfx1250.py` reads.
+
+| Cache | Wrapper | Key |
+|---|---|---|
+| `gemm_a8w8_gfx1250`, `gemm_a8w8_256x256_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250`, `bpreshuffle_gemm_gfx1250`, `batched_gemm_a8w8_gfx1250` | `specialization_key`: the launcher's constexprs |
+| `gemm_a8w8_splitk_reduce_gfx1250` | the first two wrappers above | `(split_k, out_dtype, partial_dtype)` |
+| `gemm_a4w4_gfx1250`, `gemm_a4w4_256x256_gfx1250` | `a4w4_mxscale_bpreshuffle_gemm_gfx1250` | `specialization_key`: the launcher's constexprs |
+| `gemm_a16w16_gfx1250` | `gemm_a16w16_gfx1250.gemm_a16w16` | the compile config (`N`, `K`, tiles, dtypes, ...) |
+| `gemm_a16w16_tdm_gfx1250` | `gemm_a16w16_tdm` | `build_gemm_gfx1250`'s arguments; the device keys the launcher in memory only, one entry on disk serves every device |
+
+The a8w8 and a4w4 kernel launchers are module-level `@flyc.jit` functions that
+take their constexprs as launch arguments. Their factory takes no argument and
+only imports the kernel module; the launch passes the constexprs in
+`specialization_key`, as it did on the JIT path, and each entry stores them
+under `baked` (§6). The mxfp8 wrapper gives its flags one type first (`False`,
+not `0`), since the values are compared. One launcher has one cache, also when
+several wrappers launch it: `launch_gemm_a8w8` serves the mxfp8, the plain
+bpreshuffle and the batched GEMM through `gemm_a8w8_launcher`. These wrappers
+no longer import the kernel modules themselves, so a hit skips their
+`@flyc.kernel` definitions (about 0.7 s for each a8w8 module).
+
+These caches serve what
+`GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.gemm` prebuilds: the tuned rows
+that select one of these kernels. `preload_a4w4_kernel`, which the a4w4 tuner
+runs in its workers, preloads under the key its launches look up
+(`_preload_compiled`, §4.4): it loads an entry that exists and otherwise
+preloads on the JIT path, as before. A tuner's candidates have no entry;
+`base_tuner` sets `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`, so their launches trace
+instead of building one each. A shape with no tuned row, which a heuristic
+kernel serves, is built by the first launch that meets it (§7).
+
+Not converted, since no replay would prebuild them: the gfx1250 attention
+kernels (fmha, MLA, PA decode), the gather projection and the split-K reduce
+of the ASM GEMM (`gemm_op_a8w8._reduce_mxfp8_partials`). The batched A8W4
+wrapper keeps its JIT launcher as well; the grouped MoE GEMM is in §5.8.
+
+Validated compile-only on gfx942 (FlyDSL 0.5.3), without gfx1250 hardware:
+
+- `GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.gemm` on 29 tuned rows (plain
+  bpreshuffle, mxfp8_32 general and compute-bound, a4w4 general and
+  compute-bound, bmm mxfp8_128) and 12 bf16 rows: 64 and 12 `.o`. A second run
+  writes nothing, and `verify` passes.
+- `gemm_a16w16_tdm`, called under `dry_run("gfx1250", 256)`: one `.o`; a
+  second run writes nothing and `verify` passes.
+- No launch took the JIT path in these runs.
+
+An earlier revision of this conversion, on the cache as it was before the
+declared sources, ran on gfx1250 hardware (256 CUs): sampled GEMM cases gave
+bitwise equal outputs through the cache and through the JIT path. That is not
+a run of this revision.
+
+### 5.8 gfx1250: grouped MoE
+
+`aiter.aot.flydsl.moe` replays the gfx1250 rows of the grouped tables. Of the
+FlyDSL kernels those rows reach, the three with the most specializations
+launch through this cache:
+
+| Cache | Kernel | How |
+|---|---|---|
+| `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
+| `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
+| `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
+
+The caches are created in the kernel files, not in the wrappers
+(`grouped_moe_gfx1250.py`, `moe_kernels.py`): the file that creates a cache is
+one of its sources, and those wrappers read a dozen host-side variables (debug
+switches, table paths) that would then have to be inputs of the entries. The
+wrappers' cached getters of the two builders return `builder.lazy(...)`, so a
+hit never builds the kernel; `grouped_gemm_mxfp4` gives the grouped GEMM's
+constexprs one type (`int`).
+
+An EP launch of the grouped GEMM bakes its arena handle, a value of the
+process, so no prebuild can write its entry: it traces as before, with the
+error of a missing entry once per config in each process.
+
+Validated compile-only on gfx942, without gfx1250 hardware:
+`GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.moe` on 44 rows of the grouped
+tables (232 jobs) writes 87, 21 and 21 `.o`. A second run writes nothing,
+`verify` passes and mode `0` replays the same jobs.
+
+The other kernels of these rows (the route maps, the contiguous prefix sums,
+the token multi-destination quant, the scatter copies) still trace.
 
 ## 6. Adopting it for another op
 
@@ -818,11 +951,11 @@ module global), which an entry on disk would not reflect.
    fallback and compile-only.
 5. **Test it.** CI runs every op test under `AITER_FLYDSL_AOT_CACHE=verify`
    (`.github/scripts/aiter_test.sh`): an entry a test loads from disk, built by
-   the wheel's prebuild, is re-traced and compared. `verify` checks
-   disk hits only, and a launch never builds, so locally prebuild first (run
-   the op's replay, or its test once under `COMPILE_ONLY=1`, on a cache
-   directory), then run the test under `verify` on that directory, and add a
-   bitwise check against the JIT path.
+   the wheel's prebuild or an earlier launch, is re-traced and compared.
+   `verify` checks disk hits only, so locally run the test once on a cache
+   directory (its launches build the entries; or run the op's replay), then
+   again under `verify` on that directory, and add a bitwise check against
+   the JIT path.
 
 ## 7. Limitations and next steps
 
@@ -856,8 +989,8 @@ path's). Issue 4 is in the JIT path and remains.
   after an hour.
 - The prebuild replays tuned CSV rows only. A shape with no tuned row, such
   as a batched mxfp8 GEMM that falls back to its heuristic config, has no
-  entry: it traces on the JIT path in every process, with one error per key;
-  tuning the shape adds it to the prebuild.
+  prebuilt entry: the first process that launches it builds the entry
+  (§4); tuning the shape adds it to the prebuild.
 - No replay prebuilds the gfx942 whole-MoE launchers (`moe_gfx942_gemm`,
   `moe_gfx942_sorted_sum`, `moe_gfx942_absmax`, `moe_gfx942_quant_per_tensor`):
   `aiter.aot.flydsl.moe` builds only the 2-stage ones for gfx942. Until one
@@ -865,10 +998,12 @@ path's). Issue 4 is in the JIT path and remains.
 - Only the launchers in §5 are converted: those of the AOT replays on gfx942
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
-  intranode MegaMoE). Other FlyDSL kernels, e.g. the gfx1250 GEMMs and MoE,
-  the gfx1250, TP and internode MegaMoE, the other attention kernels and
-  the a8w4 `comm_fused_moe`, still trace and compile on their first call in
-  each process. (`moe_reduction` is not
+  intranode MegaMoE), and the GEMMs and three grouped-MoE kernels of gfx1250
+  (§5.8). Other FlyDSL kernels, e.g. the rest of the gfx1250 MoE, the
+  gfx1250, TP and internode MegaMoE, the other attention
+  kernels and the a8w4 `comm_fused_moe`, still trace and compile on their
+  first call in each process. The gfx1250 attention kernels need a replay
+  that prebuilds them first. (`moe_reduction` is not
   specific to an arch, so a gfx1250 MoE that calls it launches it through the
   cache, and so does `plan_pa_decode` on gfx1250; neither is validated.)
 - A full gfx950 prebuild (`GPU_ARCHS=gfx950 python -m aiter.aot.flydsl.gemm`,
