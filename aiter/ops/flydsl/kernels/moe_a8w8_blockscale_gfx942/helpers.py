@@ -10,6 +10,7 @@ range, the wave-uniformity of soffset and the wait / barrier contract of the pip
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -75,6 +76,52 @@ def _buffer_store(vdata, rsrc, voffset_bytes, soffset_bytes=0):
         fx.Int32(soffset_bytes).ir_value(),
         aux=ir.IntegerAttr.get(T.i32, 0),
     )
+
+
+def _global_ptr(base, offset_bytes, dtype):
+    """4-byte aligned global pointer to dtype at base + offset_bytes (a non-negative Int32, zero-extended)."""
+    # The zero extension lets LLVM select the saddr form: SGPR base plus one 32-bit VGPR offset.
+    return fx.inttoptr(
+        fx.PointerType.get(dtype.ir_type, fx.AddressSpace.Global, 4),
+        fx.ptrtoint(base) + fx.Int64(fx.Uint32(offset_bytes)),
+    )
+
+
+def _global_store_dword(base, offset_bytes, word):
+    """global_store_dword of the Int32 word at base + offset_bytes."""
+    fx.generic_store(_global_ptr(base, offset_bytes, fx.Int32), word)
+
+
+def _global_atomic_pk_add_bf16(base, offset_bytes, word):
+    """global_atomic_pk_add_bf16 without return of the BF16 pair in the Int32 word at base + offset_bytes."""
+    previous = fx.llvm.atomic_add(
+        _global_ptr(base, offset_bytes, fx.BFloat16),
+        Vec.from_elements([word], fx.Int32).bitcast(fx.BFloat16),
+        syncscope=fx.rocdl.SyncScope.Agent,
+    )
+    # The outputs are device memory, neither fine-grained nor remote: LLVM keeps the native atomic and never expands
+    # it into a CAS loop. fx.llvm.atomic_add takes no memory attributes.
+    atomic = previous.ir_value().owner
+    atomic.attributes["rocdl.no_fine_grained_memory"] = ir.UnitAttr.get()
+    atomic.attributes["rocdl.no_remote_memory"] = ir.UnitAttr.get()
+
+
+def _opaque_copies(values):
+    """The Int32 values through one empty inline asm: their loads complete together, before it."""
+    # Inline asm (it emits no instruction): LLVM can sink none of the loads into the branch that uses its value, which
+    # in the Down epilogues serializes the LDS round trips. Volatile loads or identity DPP moves keep the loads out of
+    # the branches without asm, but measured 0.1-0.2% slower (no ds_read2 pairs, or one more VALU per value).
+    copies = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * len(values)) + ")>"),
+        [value.ir_value() for value in values],
+        "",
+        ",".join(["=v"] * len(values) + [str(index) for index in range(len(values))]),
+        has_side_effects=True,
+    )
+    return [
+        fx.Int32(llvm.extractvalue(T.i32, copies, [index]))
+        for index in range(len(values))
+    ]
 
 
 def _readfirstlane(value):

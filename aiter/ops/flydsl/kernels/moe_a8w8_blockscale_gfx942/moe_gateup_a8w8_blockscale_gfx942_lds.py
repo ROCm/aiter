@@ -39,7 +39,6 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -151,6 +150,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
         argNumValid: fx.Pointer,
         num_tokens: fx.Int32,
         num_blocks: fx.Int32,
+        bm128_k_pairs: fx.Int32,
     ):
         tid = fx.thread_idx.x
         lane_id = tid % 64
@@ -685,11 +685,8 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                     )
                 )
             )
-            # Distinct last instructions: SimplifyCFG must not sink the pipelines' common tail into one block.
-            # ISA audits split the ISA into the pipelines at these comments.
             if has_row_128:
                 run_task()
-                llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
             else:
                 bm128_task(
                     SimpleNamespace(
@@ -703,13 +700,13 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                         argExpertIds=argExpertIds,
                         num_tokens=num_tokens,
                         num_blocks=num_blocks,
+                        k_pairs=bm128_k_pairs,
                         tid=tid,
                         block=block,
                         n_tile=n_tile,
                         lds=lds.ab.ptr,
                     )
                 )
-                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
 
     @flyc.jit
     def launch_gateup(
@@ -724,6 +721,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
         argNumValid: fx.Pointer,
         num_tokens: fx.Int32,
         num_blocks: fx.Int32,
+        bm128_k_pairs: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         # A multiple of 8 workgroups: the kernel deals tasks to the 8 XCDs by pid & 7.
@@ -741,6 +739,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             argNumValid,
             num_tokens,
             num_blocks,
+            bm128_k_pairs,
             value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
         ).launch(
             grid=(grid_x, 1, 1),
@@ -801,6 +800,8 @@ def moe_gateup_a8w8_blockscale_gfx942_lds(
         ptr_arg(num_valid_ids, fx.Int32),
         tokens,
         num_blocks,
+        # The BM128 K loop's trip count, as a runtime argument (compile_moe_bm128).
+        hidden_dim // 256,
         current_stream_arg(a.device),
         specialization_key=a.device,
     )

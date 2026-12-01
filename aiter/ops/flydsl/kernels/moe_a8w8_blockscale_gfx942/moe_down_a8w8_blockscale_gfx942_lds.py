@@ -27,8 +27,6 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -41,6 +39,10 @@ from .helpers import (
     _buffer_ptr,
     _buffer_resource,
     _buffer_store,
+    _global_atomic_pk_add_bf16,
+    _global_ptr,
+    _global_store_dword,
+    _opaque_copies,
     _readfirstlane,
     pack_bf16x2_rne,
 )
@@ -142,6 +144,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
         argRouteCounts: fx.Pointer,
         num_tokens: fx.Int32,
         num_blocks: fx.Int32,
+        bm128_k_pairs: fx.Int32,
     ):
         tid = fx.thread_idx.x
         lane_id = tid % 64
@@ -579,16 +582,13 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                         fx.Int32(1), fx.Int32(0)
                     )
                 token_offsets.append(out_valid.select(row_offset, fx.Int32(-1)))
-            out_base = fx.ptrtoint(argC).ir_value()
             transpose = wave_id * (16 * TRANSPOSE_PITCH)
             write_base = transpose + lane_id % 16 * TRANSPOSE_PITCH + lane_id // 16 * 2
             read_base = transpose + lane_id // 32 * TRANSPOSE_PITCH + lane_id % 32
             column_base = n_tile * (TILE_N * 2) + wave_n * wave_bytes + lane_id % 32 * 4
             finish_k_loop()
-            # The output goes out through inline asm, not fx.llvm.atomic_add or a store: the asm pins the exact
-            # instruction (global_atomic_pk_add_bf16 without return, or global_store_dword for a single-route row)
-            # and its saddr form, SGPR base out_base + one 32-bit VGPR offset. LLVM does not count asm memory
-            # instructions: retire every load first so no later vmcnt wait covers them.
+            # Retire every load before the output: with loads and output atomics / stores both in flight, LLVM can
+            # wait for a load only with vmcnt(0), which also waits for the output.
             rocdl.s_waitcnt(vmcnt=0)
             for j in range_constexpr(m_slices):
                 # Atomic i of a group covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63) of slice j. Raw
@@ -610,56 +610,28 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                                 weighted_words(j, c * 4 + n_local, weights[j]), fx.Int32
                             )
                         )
-                    # One opaque copy of all 8 LDS reads: one wait, and LLVM cannot sink a read into its
-                    # atomic's branch (which serializes 8 LDS round trips).
-                    reads = [
-                        Vec(lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load())[
-                            0
-                        ].ir_value()
-                        for i in range_constexpr(8)
-                    ]
-                    copies = llvm.inline_asm(
-                        ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * 8) + ")>"),
-                        reads,
-                        "",
-                        ",".join(["=v"] * 8 + [str(i) for i in range(8)]),
-                        has_side_effects=True,
+                    # Through one opaque copy: the 8 reads complete together, none sunk into its atomic's branch.
+                    reads = _opaque_copies(
+                        [
+                            Vec(
+                                lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load()
+                            )[0]
+                            for i in range_constexpr(8)
+                        ]
                     )
                     for i in range_constexpr(8):
-                        value = fx.Int32(llvm.extractvalue(T.i32, copies, [i]))
+                        value = reads[i]
                         row_offset = row_offsets[i]
                         if const_expr(single_store):
-                            address = (
-                                (row_offset & -2) + column_base + c * 128
-                            ).ir_value()
+                            address = (row_offset & -2) + column_base + c * 128
                             if (row_offset >= 0) & ((row_offset & 1) == 1):
-                                llvm.inline_asm(
-                                    None,
-                                    [address, value.ir_value(), out_base],
-                                    "global_store_dword $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
-                                )
+                                _global_store_dword(argC, address, value)
                             if (row_offset >= 0) & ((row_offset & 1) == 0):
-                                llvm.inline_asm(
-                                    None,
-                                    [address, value.ir_value(), out_base],
-                                    "global_atomic_pk_add_bf16 $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
-                                )
+                                _global_atomic_pk_add_bf16(argC, address, value)
                         else:
                             if row_offset >= 0:
-                                llvm.inline_asm(
-                                    None,
-                                    [
-                                        (row_offset + column_base + c * 128).ir_value(),
-                                        value.ir_value(),
-                                        out_base,
-                                    ],
-                                    "global_atomic_pk_add_bf16 $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
+                                _global_atomic_pk_add_bf16(
+                                    argC, row_offset + column_base + c * 128, value
                                 )
 
         if active:
@@ -671,11 +643,8 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                     )
                 )
             )
-            # Distinct last instructions: SimplifyCFG must not sink the pipelines' common tail into one block (phis of
-            # the atomics' SGPR base miscompile).
             if has_row_128:
                 run_task()
-                llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
             else:
                 bm128_task(
                     SimpleNamespace(
@@ -690,13 +659,13 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                         argRouteCounts=argRouteCounts,
                         num_tokens=num_tokens,
                         num_blocks=num_blocks,
+                        k_pairs=bm128_k_pairs,
                         tid=tid,
                         block=block,
                         n_tile=n_tile,
                         lds=lds.ab.ptr,
                     )
                 )
-                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
 
     @flyc.jit
     def launch_down(
@@ -712,6 +681,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
         argRouteCounts: fx.Pointer,
         num_tokens: fx.Int32,
         num_blocks: fx.Int32,
+        bm128_k_pairs: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         # A multiple of 8 workgroups: the kernel deals tasks to the 8 XCDs by pid & 7.
@@ -730,6 +700,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
             argRouteCounts,
             num_tokens,
             num_blocks,
+            bm128_k_pairs,
             value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
         ).launch(
             grid=(grid_x, 1, 1),
@@ -760,17 +731,10 @@ def compile_moe_route_counts(topk):
         token = fused & TOKEN_MASK
         topk_slot = (fused >> 24) & 255
         if (token < num_tokens) & (topk_slot < topk) & (position < valid_rows):
-            # Inline asm, as the Down epilogue: global_atomic_add without return, SGPR base + 32-bit VGPR offset.
-            llvm.inline_asm(
-                None,
-                [
-                    (token * 4).ir_value(),
-                    fx.Int32(1).ir_value(),
-                    fx.ptrtoint(argCounts).ir_value(),
-                ],
-                "global_atomic_add $0, $1, $2",
-                "v,v,s",
-                has_side_effects=True,
+            fx.llvm.atomic_add(
+                _global_ptr(argCounts, token * 4, fx.Int32),
+                fx.Int32(1),
+                syncscope=fx.rocdl.SyncScope.Agent,
             )
 
     @flyc.jit
@@ -946,6 +910,8 @@ def moe_down_a8w8_blockscale_gfx942_lds(
         ptr_arg(route_counts if single_store else out, fx.Int32),
         tokens,
         num_blocks,
+        # The BM128 K loop's trip count, as a runtime argument (compile_moe_bm128).
+        inter_dim // 256,
         current_stream_arg(out.device),
         specialization_key=out.device,
     )

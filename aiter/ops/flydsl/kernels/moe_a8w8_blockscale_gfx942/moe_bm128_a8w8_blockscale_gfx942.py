@@ -47,8 +47,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -59,6 +57,9 @@ from .helpers import (
     _buffer_load_dwordx4,
     _buffer_resource,
     _buffer_store,
+    _global_atomic_pk_add_bf16,
+    _global_store_dword,
+    _opaque_copies,
     _readfirstlane,
     pack_bf16x2_rne,
     silu_mul,
@@ -103,8 +104,9 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     k_dim = hidden_dim) or Down ("down": n_dim = hidden_dim, k_dim = inter_dim) kernel; see the module doc.
 
     ctx: the kernel's pointers (argA, argB, argC, argScaleA, argScaleB, argSortedIds, argExpertIds; GateUp: argScaleC;
-    Down: argSortedWeights and, with single_store, argRouteCounts), num_tokens, num_blocks, tid (0..511), block, n_tile and
-    lds, an Int32 pointer to LDS_DWORDS dwords of LDS.
+    Down: argSortedWeights and, with single_store, argRouteCounts), num_tokens, num_blocks, k_pairs (k_dim // 256 as a
+    runtime Int32: the K loop's trip count), tid (0..511), block, n_tile and lds, an Int32 pointer to LDS_DWORDS dwords
+    of LDS.
     """
     assert mode in ("gateup", "down"), mode
     gateup = mode == "gateup"
@@ -144,21 +146,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             ctx.n_tile,
         )
 
-        def opaque(value, tag):
-            # A VGPR copy with its own comment: what is computed from it cannot be merged with, or hoisted next to,
-            # equal code of another branch.
-            return fx.Int32(
-                llvm.inline_asm(
-                    T.i32,
-                    [value.ir_value()],
-                    f"v_mov_b32 $0, $1 ; {tag}",
-                    "=v,v",
-                    has_side_effects=True,
-                )
-            )
-
-        # Indices equal to the BM256 pipeline's would be shared with it (SimplifyCFG / GVN) and live through it.
-        tid = opaque(ctx.tid, "bm128 tid")
+        tid = ctx.tid
         lane_id = tid % 64
         wave_id = _readfirstlane(tid // 64)
 
@@ -201,9 +189,6 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         scaleA_rsrc = _buffer_resource(argScaleA, a_rows_total * (num_k_tiles * 4))
         lds_scaleA_base = fx.recast_iter(fx.Float32, ctx.lds + 2 * A_TILE_DWORDS)
         row_max_base = fx.recast_iter(fx.Float32, ctx.lds + A_TILE_DWORDS)
-        if const_expr(not gateup):
-            # One SSA value for every branch: per-branch copies would meet in a phi if LLVM sank the stores.
-            out_base = fx.ptrtoint(argC).ir_value()
 
         def lds_view(dwords, count=4):
             return fx.make_view(ctx.lds + dwords, fx.make_layout(count, 1))
@@ -225,41 +210,28 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             # Past the last K block the load points out of every descriptor and moves no data.
             return (ki < num_k_tiles).select(ki * stride, fx.Int32(OOB_OFFSET))
 
-        def k_loop(body, tag):
+        def k_loop(body):
             """body(K block, its position 0 / 1 in the loop's body of two blocks) for every K block. An odd K / 128
             runs its first block ahead of the loop, as position 1."""
             first_slot = num_k_tiles % 2
             if const_expr(first_slot):
                 body(fx.Int32(0), 1)
-            # An opaque trip count keeps the K loop a loop: with one iteration LLVM flattens it and the straight-line
-            # code spills, and these launches have no scratch.
-            loops = fx.Int32(
-                llvm.inline_asm(
-                    T.i32,
-                    [fx.Int32(num_k_tiles // 2).ir_value()],
-                    f"s_mov_b32 $0, $1 ; {tag}",
-                    "=s,s",
-                    has_side_effects=True,
-                )
-            )
-            for kidx in range(0, loops):
+            # A runtime trip count keeps the K loop a loop: with a constant one pass LLVM flattens it and the
+            # straight-line code spills, and with any constant it restructures (peels) the loop.
+            for kidx in range(0, ctx.k_pairs):
                 for slot in range_constexpr(2):
                     body(fx.Int32(kidx) * 2 + (slot + first_slot), slot)
 
-        def run(S, aux, tag):
+        def run(S, aux):
             """The task on S 16-row slices (16 S >= the rows the block uses), B loaded with cache policy aux."""
             if wave_id < COMPUTE_WAVES:
-                compute(S, aux, tag)
+                compute(S, aux)
             else:
-                feed(S, tag)
-            # Distinct last instructions: SimplifyCFG must not sink the common tail of two branches into one block.
-            llvm.inline_asm(None, [], f"; bm128 done, {tag}", "", has_side_effects=True)
+                feed(S)
 
-        def feed(S, tag):
+        def feed(S):
             """Waves 4..7: the A rows and scales of S slices into the LDS tiles, loaded two K blocks ahead."""
-            # Indices from a per-branch copy of tid: LLVM would hoist the prologue loads the branches share above the
-            # dispatch, and the structurized branches would keep them alive through every branch's K loop.
-            ftid = opaque(tid, f"bm128 feed, {tag}") - COMPUTE_WAVES * 64
+            ftid = tid - COMPUTE_WAVES * 64
             # 8 threads (8 x 16 B) per row: 8 * FEED_WAVES rows per load.
             copy_block = 8 * FEED_WAVES
             copies = ceildiv(S * SLICE_ROWS, copy_block)
@@ -337,9 +309,9 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             lds_wr_A(first_slot)
             rocdl.s_waitcnt(lgkmcnt=0)
             barrier()
-            k_loop(feed_k_tile, f"bm128 feed loops, {tag}")
+            k_loop(feed_k_tile)
 
-        def compute(S, aux, tag):
+        def compute(S, aux):
             """Waves 0..3: B of the wave's 4 weight groups straight into VGPRs, the A slices from LDS, MFMAs, dequant
             and the epilogue."""
             b_group_offsets = [
@@ -531,16 +503,15 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 fifo_dq_scale[None, index].store(Vec.filled(1, 0.0, fx.Float32))
             # The feed waves have written the first K block's tile.
             barrier()
-            k_loop(run_k_tile, f"bm128 k loops, {tag}")
+            k_loop(run_k_tile)
             # The last pair has no later MFMA shadow.
             for index in range_constexpr(8):
                 retire(S - 1, 1, index)
 
-            # From another copy of tid: indices equal to the K loop's would otherwise live across it.
             if const_expr(gateup):
-                gateup_epilogue(S, frag_C, opaque(tid, f"bm128 epilogue, {tag}"))
+                gateup_epilogue(S, frag_C, tid)
             else:
-                down_epilogue(S, frag_C, opaque(tid, f"bm128 epilogue, {tag}"))
+                down_epilogue(S, frag_C, tid)
 
         def gateup_epilogue(S, frag_C, tid):
             """FP8 per (row, 128 columns) of SiLU(gate) * up, through LDS: every dwordx4 store writes 16 B of a row."""
@@ -657,9 +628,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             write_base = transpose + lane_id % 16 * TRANSPOSE_PITCH + lane_id // 16 * 2
             read_base = transpose + lane_id // 16 * TRANSPOSE_PITCH + lane_id % 16
             column = n_tile * (tile_n * 2) + wave_id * (32 * GROUPS) + lane_id % 16 * 4
-            # The output goes out through inline asm as in the BM256 Down epilogue (the exact instruction in its
-            # saddr form). LLVM does not count asm memory instructions: retire every load first so no later vmcnt
-            # wait covers them.
+            # Retire every load before the output, as in the BM256 Down epilogue.
             rocdl.s_waitcnt(vmcnt=0)
             for s in range_constexpr(S):
                 row_offsets = None
@@ -684,70 +653,43 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                             )
                             for i in range_constexpr(4)
                         ]
-                    reads = [
-                        Vec(lds_view(read_base + 4 * i * TRANSPOSE_PITCH, 1).load())[
-                            0
-                        ].ir_value()
-                        for i in range_constexpr(4)
-                    ]
-                    # One opaque copy of the 4 LDS reads: one wait, and LLVM cannot sink a read into a store branch.
-                    copied = llvm.inline_asm(
-                        ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * 4) + ")>"),
-                        reads,
-                        "",
-                        ",".join(["=v"] * 4 + [str(i) for i in range(4)]),
-                        has_side_effects=True,
+                    # Through one opaque copy, as in the BM256 Down epilogue.
+                    reads = _opaque_copies(
+                        [
+                            Vec(
+                                lds_view(read_base + 4 * i * TRANSPOSE_PITCH, 1).load()
+                            )[0]
+                            for i in range_constexpr(4)
+                        ]
                     )
                     pair_column = column + pair * 64
                     for i in range_constexpr(4):
-                        value = fx.Int32(
-                            llvm.extractvalue(T.i32, copied, [i])
-                        ).ir_value()
+                        value = reads[i]
                         row_offset = row_offsets[i]
                         if const_expr(single_store):
-                            address = ((row_offset & -2) + pair_column).ir_value()
+                            address = (row_offset & -2) + pair_column
                             if (row_offset >= 0) & ((row_offset & 1) == 1):
-                                llvm.inline_asm(
-                                    None,
-                                    [address, value, out_base],
-                                    "global_store_dword $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
-                                )
+                                _global_store_dword(argC, address, value)
                             if (row_offset >= 0) & ((row_offset & 1) == 0):
-                                llvm.inline_asm(
-                                    None,
-                                    [address, value, out_base],
-                                    "global_atomic_pk_add_bf16 $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
-                                )
+                                _global_atomic_pk_add_bf16(argC, address, value)
                         else:
                             if row_offset >= 0:
-                                llvm.inline_asm(
-                                    None,
-                                    [
-                                        (row_offset + pair_column).ir_value(),
-                                        value,
-                                        out_base,
-                                    ],
-                                    "global_atomic_pk_add_bf16 $0, $1, $2",
-                                    "v,v,s",
-                                    has_side_effects=True,
+                                _global_atomic_pk_add_bf16(
+                                    argC, row_offset + pair_column, value
                                 )
 
         def dispatch(index, used_rows):
             slices = SLICE_COUNTS[index]
             if const_expr(index == len(SLICE_COUNTS) - 1):
-                run(slices, B_AUX_STREAM, f"{slices} slices")
+                run(slices, B_AUX_STREAM)
             else:
                 if used_rows <= slices * SLICE_ROWS:
-                    run(slices, B_AUX_STREAM, f"{slices} slices")
+                    run(slices, B_AUX_STREAM)
                 else:
                     dispatch(index + 1, used_rows)
 
         if shares_weights:
-            run(SLICE_COUNTS[-1], B_AUX_SHARED, "shared weights")
+            run(SLICE_COUNTS[-1], B_AUX_SHARED)
         else:
             # Rows the block uses (its highest route + 1, at most 128), the same in every wave. Raw ballot: fx has
             # no wave vote.
