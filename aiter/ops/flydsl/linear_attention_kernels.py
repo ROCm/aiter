@@ -190,7 +190,7 @@ def _kda_tiling(
         or head_v_dim != 128
     ):
         return None
-    cfg = _KDA_DECODE_BY_PART.get((GDR_GPU_ARCH, get_num_sms()), {}).get(batch_size)
+    cfg = _KDA_DECODE_BY_PART.get((_gdr_gpu_arch(), get_num_sms()), {}).get(batch_size)
     if cfg is None:
         return None
     num_blocks, num_warps, warp_threads_k = cfg
