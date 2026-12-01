@@ -319,11 +319,13 @@ def _tuned_decode_config(
 ):
     """Measured overrides of select_3d_config's attention config, keyed on query
     heads per KV head (H), sequences (B) and max_seqlen_kv (KV). Empty where
-    nothing was measured."""
+    nothing was measured. Only the 96-CU gfx1250 tree has a table."""
     cfg_dir = resolve_config_dir(
         "attention", "MLA-DECODE", backend="gluon", arch=DEVICE_ARCH
     )
-    table = load_config_json(f"{cfg_dir}/DEFAULT.json")
+    table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    if table is None:
+        return {}
     # Zero means max_seqlen_kv is unknown (graph capture), not a short context.
     # The kernel reads each sequence length at run time. Thus the table can
     # supply the entry of a fixed KV, if the arch's table gives that KV.

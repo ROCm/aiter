@@ -653,6 +653,18 @@ def test_mla_decode_fwd_lds_pipeline_ring_wraparound(
         assert (storage[..., :offset].float() == 16).all()
 
 
+def _has_tuned_mla_decode_table():
+    """True when this device reads a tuned MLA decode table. Only the 96-CU
+    gfx1250 tree has one."""
+    from aiter.ops.triton.utils.config_utils import (
+        load_config_json,
+        resolve_config_dir,
+    )
+
+    cfg_dir = resolve_config_dir("attention", "MLA-DECODE", backend="gluon")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) is not None
+
+
 @pytest.mark.parametrize(
     "kv_lora_rank, block_size, dtype",
     [
@@ -672,6 +684,8 @@ def test_mla_decode_fwd_unshuffled_pipeline_ring_wraparound(
 
     import aiter.ops.triton.attention.mla as mla_module
 
+    # Without a tuned table, every geometry keeps the heuristic config.
+    tuned_table = _has_tuned_mla_decode_table()
     kernel = mla_module.gluon_mla_decode_fwd_kernel
     launches = []
     heuristic_configs = []
@@ -689,7 +703,7 @@ def test_mla_decode_fwd_unshuffled_pipeline_ring_wraparound(
             def launch(*args, **kwargs):
                 launches.append(kwargs)
                 assert not kwargs["SHUFFLED_KV_CACHE"]
-                if block_size == 128:
+                if block_size == 128 or not tuned_table:
                     for key, value in heuristic_configs[-1].items():
                         assert kwargs[key] == value
                     assert not kwargs.get("Q_FROM_LDS", False)
@@ -709,7 +723,7 @@ def test_mla_decode_fwd_unshuffled_pipeline_ring_wraparound(
     max_seqlen_kv = 16385
     # Mixed lengths cover page boundaries, ring reuse and partial final pages.
     # Rank 64 uses direct stores despite the tuned TDM store flag.
-    if block_size == 128 and dtype == e4m3_dtype:
+    if block_size == 128 and dtype == e4m3_dtype and tuned_table:
         tuned = mla_module._tuned_decode_config(
             "pipelined_unshuffled",
             "fp8",
@@ -960,6 +974,8 @@ def test_mla_decode_fwd_unshuffled_tuned_h64(
     skip_reduce."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("unshuffled LDS pipeline requires gfx1250")
+    if not _has_tuned_mla_decode_table():
+        pytest.skip("no tuned MLA decode table for this CU count")
 
     import triton
 
@@ -1036,6 +1052,8 @@ def test_mla_decode_fwd_unshuffled_tuned_tp8_bf16(
     entry keeps the untuned path."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("unshuffled LDS pipeline requires gfx1250")
+    if not _has_tuned_mla_decode_table():
+        pytest.skip("no tuned MLA decode table for this CU count")
 
     import aiter.ops.triton.attention.mla as mla_module
 
@@ -1096,6 +1114,8 @@ def test_mla_decode_fwd_unshuffled_tuned_tp8_bf16_unknown_kv(
     count has no length limit, and the output stays correct."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("unshuffled LDS pipeline requires gfx1250")
+    if not _has_tuned_mla_decode_table():
+        pytest.skip("no tuned MLA decode table for this CU count")
 
     import aiter.ops.triton.attention.mla as mla_module
 
