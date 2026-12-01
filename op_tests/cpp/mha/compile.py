@@ -8,14 +8,21 @@ import sys
 # from aiter.jit import core
 this_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, f"{this_dir}/../../../aiter/")
-from jit.core import AITER_CSRC_DIR, AITER_META_DIR, CK_DIR, compile_ops, validate_and_update_archs
-
+from jit.core import (
+    AITER_CSRC_DIR,
+    AITER_META_DIR,
+    CK_DIR,
+    compile_ops,
+    validate_and_update_archs,
+)
 
 FWD_CODEGEN_CMD = [f"{AITER_META_DIR}/hsa/codegen.py -m fmha_v3_fwd --output_dir {{}}"]
 BWD_CODEGEN_CMD = [f"{AITER_META_DIR}/hsa/codegen.py -m fmha_v3_bwd --output_dir {{}}"]
 
+
 def _ck_codegen_targets():
     return "--targets " + ",".join(validate_and_update_archs(resolve_native=True))
+
 
 def cmdGenFunc_mha_fwd(ck_exclude: bool):
     if ck_exclude:
@@ -51,6 +58,8 @@ def cmdGenFunc_mha_fwd(ck_exclude: bool):
     fc_name="compile_mha_fwd",
     gen_func=cmdGenFunc_mha_fwd,
 )
+
+
 def compile_mha_fwd(ck_exclude: bool): ...
 
 
@@ -77,6 +86,8 @@ def cmdGenFunc_mha_bwd(ck_exclude: bool):
     fc_name="compile_mha_bwd",
     gen_func=cmdGenFunc_mha_bwd,
 )
+
+
 def compile_mha_bwd(ck_exclude: bool = False): ...
 
 
