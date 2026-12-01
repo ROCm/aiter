@@ -537,34 +537,36 @@ def gemm_a16w16_opus(
 # launcher picks the layout image from their strides. a16w16_4wave kids launch
 # directly; a16w16_4wave_ws kids are the same tiles with an fp32 split-K
 # workspace and take a bf16 [N] bias. Y [M, N] is bf16 in every layout.
-#   NT: XQ (K,1)  WQ (K,1)      NN: XQ (K,1)  WQ (1,N)
-#   TT: XQ (1,M)  WQ (K,1)      TN: XQ (1,M)  WQ (1,N)
+#   NT: XQ (>=K,1)  WQ (>=K,1)      NN: XQ (>=K,1)  WQ (1,>=N)
+#   TT: XQ (1,>=M)  WQ (>=K,1)      TN: XQ (1,>=M)  WQ (1,>=N)
 _A16W16_4WAVE_WS_TAG = "a16w16_4wave_ws"
+
+
+def _a16w16_operand_storage(tensor: torch.Tensor) -> str | None:
+    """How a logical [rows, K] operand is stored, by the launcher's predicates:
+    "K" for [rows, K] (strides (>= K, 1); one row is K-contiguous whatever its
+    row stride), "rows" for [K, rows] (strides (1, >= rows)), else None. The
+    larger stride is the leading dimension, so padded storage is read in place."""
+    rows, K = tensor.shape
+    stride_row, stride_k = tensor.stride()
+    if stride_k == 1 and (rows == 1 or stride_row >= K):
+        return "K"
+    if stride_row == 1 and stride_k >= rows:
+        return "rows"
+    return None
 
 
 def _a16w16_direction(XQ: torch.Tensor, WQ: torch.Tensor) -> str | None:
     """Storage of logical XQ [M, K] / WQ [N, K] as the kernel names spell it.
 
-    First letter A, second B. A "N" is stored [M, K] (strides (K, 1)), A "T"
-    [K, M] (strides (1, M)); B "T" is stored [N, K] (strides (K, 1)), B "N"
-    [K, N] (strides (1, N)). A single row is K-contiguous whatever its row
-    stride (as the launcher reads it): M == 1 is "N", N == 1 is "T". Returns
-    "NN", "TT", "TN", "NT" or None.
+    First letter A, second B. A "N" is stored [M, K], A "T" [K, M]; B "T" is
+    stored [N, K], B "N" [K, N] (see ``_a16w16_operand_storage``). Returns "NN",
+    "TT", "TN", "NT" or None.
     """
-    (M, K), N = XQ.shape, WQ.shape[0]
-    if XQ.stride() == (K, 1) or (M == 1 and XQ.stride(1) == 1):
-        a = "N"
-    elif XQ.stride() == (1, M):
-        a = "T"
-    else:
+    a, b = _a16w16_operand_storage(XQ), _a16w16_operand_storage(WQ)
+    if a is None or b is None:
         return None
-    if WQ.stride() == (K, 1) or (N == 1 and WQ.stride(1) == 1):
-        b = "T"
-    elif WQ.stride() == (1, N):
-        b = "N"
-    else:
-        return None
-    return a + b
+    return ("N" if a == "K" else "T") + ("T" if b == "K" else "N")
 
 
 def _a16w16_single_row_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -721,7 +723,9 @@ def gemm_a16w16_layout_opus(
 
     Computes Y[M, N] = XQ[M, K] @ WQ[N, K]^T (+ bias) on logical shapes; the
     storage is read from the strides (see ``_a16w16_direction``), so pass the
-    transposed view of a [K, M] A or of a [K, N] B, never a copy. K % 64 == 0
+    transposed view of a [K, M] A or of a [K, N] B, never a copy. Rows may be
+    padded (a slice of a wider buffer) when the leading dimension is a multiple
+    of 8 elements and the data 16-byte aligned. K % 64 == 0
     and K >= 128; A stored [K, M] needs M % 8, B stored [K, N] N % 8. bias is a
     contiguous bf16 [N] (split-K kids only). Output is BF16.
 

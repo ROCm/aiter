@@ -458,6 +458,35 @@ def test_gfx950_layout_api_single_row_any_storage(b_layout):
     _assert_matches_golden(actual, A, B)
 
 
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", (None, 1003, 1011))
+def test_gfx950_layout_api_padded_leading_dimension(kid, layout):
+    """Operands sliced from a wider buffer (strides (P, 1) / (1, P), P above the
+    extent) are read in place, as the launcher takes them."""
+    from aiter.ops.opus.gemm_op_a16w16 import _a16w16_direction
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    M, N, K = 328, 344, 2112
+    torch.manual_seed(0x4A82)
+
+    def padded(rows, transposed):
+        if transposed:  # stored [K, rows + 24], the logical view is its transpose
+            return torch.randn((K, rows + 24), device="cuda", dtype=torch.bfloat16)[
+                :, :rows
+            ].t()
+        return torch.randn((rows, K + 64), device="cuda", dtype=torch.bfloat16)[:, :K]
+
+    XQ, WQ = padded(M, layout[0] == "T"), padded(N, layout[1] == "N")
+    assert not XQ.is_contiguous() and not WQ.is_contiguous()
+    assert XQ.stride() == ((1, M + 24) if layout[0] == "T" else (K + 64, 1))
+    assert WQ.stride() == ((1, N + 24) if layout[1] == "N" else (K + 64, 1))
+    assert _a16w16_direction(XQ, WQ) == layout
+    actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+    torch.cuda.synchronize()
+    _assert_matches_golden(actual, XQ.contiguous(), WQ.contiguous())
+
+
 def test_layout_kid_pick_is_cached(monkeypatch):
     """The shape-based kid pick filters the registry once per distinct shape."""
     from aiter.ops.opus import gemm_op_a16w16
