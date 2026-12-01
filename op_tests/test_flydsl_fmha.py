@@ -1265,17 +1265,27 @@ def _check_lse_gfx11(lse, q, k, causal, scale, heads=None):
 
 
 def _check_gfx11(out, q, k, v, causal, scale, heads=None):
+    """Elementwise fp32 check against _ref_head_fp32 on every head of the last
+    batch plus head 0 of batch 0 (the last batch / head is where a narrow
+    offset would wrap first). Every element must be within rtol / atol (bf16
+    1e-2, f16 5e-3; the grid measures at most 0.0075 / 0.0011 absolute), so one
+    corrupted row fails, which a whole-head norm hides at long sequences."""
     batch, _, num_heads, _ = q.shape
     assert out.shape == q.shape and out.dtype == q.dtype
     assert not torch.isnan(out).any()
-    tol = 1e-2 if q.dtype == torch.bfloat16 else 2e-3
-    # Every head of the last batch, plus head 0 of batch 0: the last batch/head
-    # is where a narrow offset would wrap first.
+    tol = 1e-2 if q.dtype == torch.bfloat16 else 5e-3
     pairs = heads or ([(batch - 1, h) for h in range(num_heads)] + [(0, 0)])
     for b, h in pairs:
         ref = _ref_head_fp32(q, k, v, b, h, causal, scale)
-        rel = ((out[b, :, h].float() - ref).norm() / ref.norm()).item()
-        assert rel < tol, f"(b={b}, h={h}) rel_err={rel:.3e} >= {tol}"
+        err = checkAllclose(
+            ref,
+            out[b, :, h].float(),
+            rtol=tol,
+            atol=tol,
+            tol_err_ratio=0,
+            msg=f"gfx11 (b={b}, h={h})",
+        )
+        assert err == 0, f"(b={b}, h={h}) {err:.2%} of elements outside {tol}"
 
 
 @_gfx11_only
