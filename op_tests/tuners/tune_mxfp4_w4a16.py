@@ -78,6 +78,41 @@ _TRAVERSAL = "traversal_group_m"
 _WAVE_PAIRS = {(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (4, 1)}
 _LEFT_CACHE = "left_cache_modifier"
 _RIGHT_CACHE = "right_cache_modifier"
+_GATE_UP_NK = (34816, 5120)
+_GATE_UP_PROFILES = {
+    16: {
+        "group_tile_n": (64, 128, 256),
+        "stage_k": (16, 32),
+        "split_k": (1, 2),
+    },
+    32: {
+        "group_tile_n": (64, 128, 256),
+        "stage_k": (16, 32),
+        "split_k": (1,),
+        "left_in_registers": (True,),
+        "waves_per_group_m": (1,),
+    },
+    64: {
+        "group_tile_n": (64, 128, 256),
+        "split_k": (1, 2),
+        "waves_per_group_m": (1, 2),
+        "k_unroll": (1, 2, 4),
+    },
+    128: {
+        "group_tile_n": (64, 128),
+        "split_k": (1,),
+        "waves_per_group_m": (1, 2),
+        "wave_groups_n": (1,),
+    },
+    256: {
+        "group_tile_n": (64, 128, 256),
+        "split_k": (1, 2),
+        "k_unroll": (1, 2, 4),
+        "left_in_registers": (False,),
+        "wave_groups_m": (1,),
+        "wave_groups_n": (1,),
+    },
+}
 _BOOL_FIELDS = {f.name for f in fields(MXFP4W4A16Config) if f.type is bool}
 _CONFIG_FIELDS = [f.name for f in fields(MXFP4W4A16Config)]
 _RESULT_FIELDS = ["status", "median_us", "detail"]
@@ -162,14 +197,22 @@ def _ceildiv(value, divisor):
 
 def _pruned_strategies(shape, axes):
     m, n, k = shape
-    gate_up = m <= 8 and (n, k) == (34816, 5120)
+    gate_up = (n, k) == _GATE_UP_NK
+    small_gate_up = gate_up and m <= 8
+    profile = _GATE_UP_PROFILES.get(min(m, 256), {}) if gate_up else {}
+    waves = {(1, 4), (2, 2)} if gate_up and m >= 256 else _WAVE_PAIRS
     geometry = _GEOMETRY | {
-        "group_tile_n": (32, 64, 128, 256) if gate_up else (16, 32, 64, 128, 256),
+        "group_tile_n": (32, 64, 128, 256) if small_gate_up else (16, 32, 64, 128, 256),
         "stage_k": (16, 32, 64),
         "waves_per_group_m": (1, 2, 4),
         "waves_per_group_n": (1, 2, 4),
         "right_in_registers": (False,),
     }
+    if profile:
+        geometry["group_tile_m"] = (min(m, 128),)
+        geometry.update(
+            {name: values for name, values in profile.items() if name in geometry}
+        )
     for field, extent in zip(("group_tile_m", "group_tile_n", "stage_k"), shape):
         cap = max(16, 1 << (extent - 1).bit_length())
         geometry[field] = tuple(tile for tile in geometry[field] if tile <= cap)
@@ -180,12 +223,19 @@ def _pruned_strategies(shape, axes):
     left = axes.get(_LEFT_CACHE, (0, 2))
     right = axes.get(_RIGHT_CACHE, (0, 2, 4))
     baseline_a = 0 if 0 in left else left[0]
-    baseline_b = tuple(v for v in ((0,) if gate_up else (0, 2)) if v in right)
-    unroll = sorted(set((1, 2, 4, 8)) & set(axes.get("k_unroll", (1, 2, 4, 8))))
-    splits = axes.get("split_k", _SCHEDULE["split_k"])
+    baseline_b = tuple(v for v in ((0,) if small_gate_up else (0, 2)) if v in right)
+    default_unroll = profile.get("k_unroll", (1, 2, 4, 8))
+    unroll = [v for v in default_unroll if v in axes.get("k_unroll", default_unroll)]
+    default_splits = profile.get("split_k", _SCHEDULE["split_k"])
+    splits = [v for v in axes.get("split_k", default_splits) if v in default_splits]
     for config, _ in _legal_geometries(shape, geometry, None):
+        # Keep probes at alternate widths to catch ranking changes as M grows.
+        width_probe = gate_up and m >= 1024 and config.group_tile_n != 128
+        large_core = gate_up and m >= 2048 and config.group_tile_n == 128
+        if width_probe and config.stage_k == 16:
+            continue
         if (
-            (config.waves_per_group_m, config.waves_per_group_n) not in _WAVE_PAIRS
+            (config.waves_per_group_m, config.waves_per_group_n) not in waves
             or (config.wave_groups_m, config.wave_groups_n) not in _WAVE_PAIRS
             or config.wave_groups_m > _ceildiv(m, config.group_tile_m)
             or config.wave_groups_n > _ceildiv(n, config.group_tile_n)
@@ -199,9 +249,13 @@ def _pruned_strategies(shape, axes):
         )
         stages = _ceildiv(k, config.stage_k)
         for split in splits:
+            if width_probe and split != 1:
+                continue
+            if large_core and split != 1 and config.stage_k != 64:
+                continue
             slots = _ceildiv(stages, split)
             if (split - 1) * slots >= stages or (
-                gate_up and config.group_tile_n == 32 and split == 4
+                small_gate_up and config.group_tile_n == 32 and split == 4
             ):
                 continue
             # Any unroll beyond these steps leaves only the unrolled tail.
@@ -210,6 +264,9 @@ def _pruned_strategies(shape, axes):
             for width, unroll_k, cache_b in product(
                 widths, unrolls, baseline_b or right[:1]
             ):
+                schedule_probe = large_core and (split != 1 or config.stage_k == 16)
+                if (width_probe or schedule_probe) and unroll_k != 1:
+                    continue
                 yield replace(
                     config,
                     traversal_group_m=width,
@@ -251,8 +308,22 @@ def _cache_candidates(strategies, history, args):
     ]
 
 
-def _pruned_phases(shape, history, args):
+def _pruned_phases(shape, history, args, identity):
     strategies = list(_pruned_strategies(shape, args.axes))
+    if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
+        incumbent = gemm.select_mxfp4_w4a16_config(
+            identity["gfx"], *shape, int(identity["cu_count"])
+        )
+        if not args.axes and incumbent not in strategies:
+            strategies.append(incumbent)
+        # Get a measured baseline and try the wider layouts early at larger M.
+        strategies.sort(
+            key=lambda config: (
+                config != incumbent,
+                -config.group_tile_m,
+                abs(config.group_tile_n - incumbent.group_tile_n),
+            )
+        )
     yield "strategy", len(strategies), strategies, _phase_summary(strategies, history)
     cache = _cache_candidates(strategies, history, args)
     if cache:
@@ -845,7 +916,7 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
         last_error = ""
         complete = True
         if pruned:
-            phases = _pruned_phases(shape, history[m], args)
+            phases = _pruned_phases(shape, history[m], args, identity)
         else:
             geometries = list(
                 _legal_geometries(shape, geometry, args.axes.get(_TRAVERSAL))
@@ -874,6 +945,8 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
             continue
         latency, config = best
         winners[f"M_EQ_{m}"] = asdict(config)
+        if args.output is not None:
+            _write_winners(args.output, {f"M_EQ_{m}": winners[f"M_EQ_{m}"]})
         print(f"{shape} best {latency:.3f} us {json.dumps(asdict(config))}", flush=True)
     return winners, failed
 
