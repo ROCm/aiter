@@ -153,6 +153,55 @@ class TestCSVValidation(unittest.TestCase):
             ],
         )
 
+    # Cells (gfx, cu_num, N, K) with a decode row at M = 4 and no M = 3 row that had
+    # no M = 4 row before the decode rows either, so M = 3 already took the default.
+    NO_M4_ROW_BEFORE_DECODE: ClassVar[set] = {
+        ("gfx942", 304, 6288, 7168),
+        ("gfx942", 304, 7168, 3072),
+        ("gfx942", 304, 7168, 768),
+        ("gfx942", 304, 896, 7168),
+        ("gfx950", 256, 7168, 3072),
+    }
+
+    @staticmethod
+    def _decode_m4_cells_missing_m3(df):
+        """(gfx, cu_num, N, K) whose M = 4 row is a FlyDSL decode row and has no M = 3 row."""
+        cell = ["gfx", "cu_num", "N", "K", "bias", "dtype", "outdtype"]
+        m3 = set(df[df["M"] == 3][cell].itertuples(index=False, name=None))
+        m4 = df[(df["M"] == 4) & df["kernelName"].str.startswith("flydsl_decode_")]
+        return {
+            c[:4] for c in m4[cell].itertuples(index=False, name=None) if c not in m3
+        }
+
+    def test_bf16_decode_m4_rows_keep_m3_covered(self):
+        """get_padded_m sends M = 3 to the M = 4 row, but decode rows are exact-M,
+        so a cell whose M = 4 row is a decode row needs its own M = 3 row."""
+        for path in sorted(
+            os.path.join(root, name)
+            for root, _, names in os.walk(CONFIGS_DIR)
+            for name in names
+            if name.endswith("bf16_tuned_gemm.csv")
+        ):
+            missing = self._decode_m4_cells_missing_m3(pd.read_csv(path))
+            self.assertFalse(missing - self.NO_M4_ROW_BEFORE_DECODE, path)
+        row = {
+            "gfx": "gfx950",
+            "cu_num": 256,
+            "M": 4,
+            "N": 64,
+            "K": 64,
+            "bias": False,
+            "dtype": "torch.bfloat16",
+            "outdtype": "torch.bfloat16",
+            "kernelName": "flydsl_decode_agfx950_m4_n64_k64_x",
+        }
+        self.assertEqual(
+            self._decode_m4_cells_missing_m3(pd.DataFrame([row])),
+            {("gfx950", 256, 64, 64)},
+        )
+        m3 = dict(row, M=3, kernelName="flydsl_hgemm_x")
+        self.assertFalse(self._decode_m4_cells_missing_m3(pd.DataFrame([row, m3])))
+
     def test_bf16_batched_no_duplicates(self):
         self._check_no_duplicates("bf16_batched")
 

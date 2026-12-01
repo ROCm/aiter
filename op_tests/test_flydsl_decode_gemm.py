@@ -21,6 +21,7 @@ import aiter
 import aiter.ops.flydsl.gemm_kernels as flydsl_gemm_kernels
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.flydsl.gemm_a16w16_policy import get_flydsl_a16w16_decode_configs
 from aiter.ops.flydsl.gemm_kernels import (
     ActivationSource,
     BlockMfmaDecodeConfig,
@@ -28,6 +29,7 @@ from aiter.ops.flydsl.gemm_kernels import (
     ReductionMode,
     WaveDecodeConfig,
     gemm_decode_bf16,
+    get_flydsl_decode_kernel_params,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.tuned_gemm import (
@@ -262,6 +264,26 @@ def _shipped_decode_rows() -> list[tuple]:
         for key, row in get_GEMM_A16W16_config_().items()
         if is_flydsl_decode_config(row) and key[0] == ARCH and int(key[1]) == cu_num
     )
+
+
+def check_decode_name_round_trip() -> None:
+    """A decode tuner candidate's kernel name parses back to its own config."""
+    checked = 0
+    for m, n, k in ((1, 896, 7168), (4, 1536, 7168), (5, 2112, 7168)):
+        for has_bias in (False, True):
+            candidates = get_flydsl_a16w16_decode_configs(
+                m, n, k, torch.bfloat16, has_bias
+            )
+            assert candidates, f"no decode candidates for M={m} ({n},{k})"
+            for _, name, config in candidates:
+                params = get_flydsl_decode_kernel_params(name)
+                assert params is not None, f"cannot parse {name}"
+                got = (params["arch"], params["m"], params["n"], params["k"])
+                assert got == (ARCH, m, n, k), f"{name}: parsed {got}"
+                assert params["config"] == config, f"{name}: config differs"
+                assert params["has_bias"] == has_bias, f"{name}: bias differs"
+                checked += 1
+    aiter.logger.info("decode name round trip: %d candidates", checked)
 
 
 def check_tuned_rows_dispatch() -> None:
@@ -519,6 +541,7 @@ CORRECTNESS_CASES = (
     check_block_mfma_global,
     check_block_mfma_lds_k_padding,
     check_block_mfma_persistent_n,
+    check_decode_name_round_trip,
     check_tuned_rows_dispatch,
     check_strided_activation,
     check_strided_activation_overlap,
