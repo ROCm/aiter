@@ -6,6 +6,14 @@ SHARD_TOTAL=${SHARD_TOTAL:-5}
 SHARD_IDX=${SHARD_IDX:-0}
 export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 
+# FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
+# byte for byte with the cached object, so an input missing from a cache key
+# fails here rather than loading a stale kernel in production. A failure to
+# load an entry also fails. A launch with no prebuilt entry builds it (a failed
+# build fails too), so a test shape the wheel's prebuild did not cover is not
+# re-traced here.
+export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
+
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
 # parallelism) by resolving the current GPU arch once for this job.
 if [[ -z "${GPU_ARCHS:-}" ]]; then
@@ -43,7 +51,6 @@ skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_v2.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_mega_moe_tp.py"
-    "op_tests/multigpu_tests/test_mega_moe_v2.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
     "op_tests/multigpu_tests/test_dispatch_combine.py"
@@ -55,6 +62,7 @@ skip_tests=(
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
     "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
+    "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
 )
 
 # When AITER_TEST is set, files are already the exact list for this shard (from artifact).
@@ -96,7 +104,7 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
@@ -112,7 +120,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
@@ -125,6 +133,11 @@ for file in "${sharded_files[@]}"; do
         op_tests/test_mla_v4_nm.py)
             # The test cases are pytest functions; the script entry point is an
             # opt-in perf sweep that exits 0 without running anything by default.
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
+        op_tests/test_mla_nvfp4.py|op_tests/test_mla_nvfp4_decode_prep.py)
+            # The test cases are pytest functions; test_mla_nvfp4.py has no script
+            # entry point and the decode prep's is a benchmark. Both skip off gfx1250.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/multigpu_tests/bench_mega_moe.py)
@@ -184,6 +197,38 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
+        op_tests/multigpu_tests/test_mega_moe_v2.py)
+            {
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+            } | tee -a latest_test.log
+            # The staged, small-input and large-input routes as production builds
+            # them: accuracy against the fp32 reference and the staged route, layer
+            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())")
+                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
+                    if [[ "$arch" != "gfx950" || "$ngpu" -lt 8 ]]; then
+                        echo "Skipping $test_file: requires 8 gfx950 GPUs, got $ngpu x $arch"
+                        exit 0
+                    fi
+                    if ! python3 -c "import mori" 2>/dev/null; then
+                        echo "Skipping $test_file: mori is not installed"
+                        exit 0
+                    fi
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network v41_flash
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network v41_flash --quant a4w4
+                '
+                _ "$file"
+            )
+            ;;
         op_tests/multigpu_tests/test_attention_a2a.py)
             {
                 echo "Running fused A2A at world sizes 2/4/8 with heads 8 and 40"
@@ -234,7 +279,7 @@ for file in "${sharded_files[@]}"; do
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
             ;;
-        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py)
+        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_f4gemm.py)
