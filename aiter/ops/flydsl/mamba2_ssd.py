@@ -9,7 +9,8 @@ differentiable.
 Internally every batch is one flat run of whole chunks: each sequence starts a
 new chunk, and a ragged sequence's last chunk is padded with ``dt = 0`` tokens,
 which change neither the state nor any gradient. Tile configs are autotuned
-once per shape bucket; set ``AITER_MAMBA2_AUTOTUNE=0`` to use the defaults.
+per kernel from measured defaults; ``AITER_MAMBA2_AUTOTUNE=1`` tunes them once
+per shape bucket instead.
 """
 
 import collections
@@ -59,8 +60,16 @@ SUPPORTED_GFX = [
 
 _CUMSUM_BLOCK_H = 32
 _TILE_REPEATS = (1, 2, 4)  # 16-wide WMMA tiles per wave along a dimension
-_AUTOTUNE = os.environ.get("AITER_MAMBA2_AUTOTUNE", "1") == "1"
+_AUTOTUNE = os.environ.get("AITER_MAMBA2_AUTOTUNE", "0") == "1"
 _tuned = {}
+
+# Measured defaults (gfx1150, Mamba-2 model and synthetic shapes): each kernel
+# takes the first valid entry. They were within 7% of the best config on 8 of 9
+# shapes (12% on the last); autotuning only replaces one that a candidate beats.
+_STATE_FWD_PREF = ((4, 4, 1), (4, 2, 1), (2, 2, 2), (2, 2, 1))  # (rm, rn, ks)
+_STATE_BWD_PREF = ((4, 2, 1), (2, 4, 1), (2, 2, 2), (2, 2, 1))  # fp32: no spill
+_TUNE_ROUNDS = 3
+_TUNE_MARGIN = 0.97  # a candidate must be 3% faster than the default
 
 
 def _state_configs(P, N, L):
@@ -97,11 +106,44 @@ def _cumsum_configs(num_heads, chunk_size):
     yield {"cumsum": "direct"}
 
 
-def default_config(head_size, state_size, chunk_size):
-    """Untuned fallback: widest tiles that divide the sizes and fit in LDS."""
-    state = list(_state_configs(head_size, state_size, chunk_size))[-1]
-    out = list(_out_configs(head_size, state_size, chunk_size))[-1]
-    return {**state, **out, "cumsum": "direct"}
+def _first_preferred(configs, prefs):
+    for rm, rn, ks in prefs:
+        cfg = {"rm": rm, "rn": rn, "ks": ks}
+        if cfg in configs:
+            return cfg
+    return configs[-1]
+
+
+def _default_state(configs, backward):
+    return _first_preferred(configs, _STATE_BWD_PREF if backward else _STATE_FWD_PREF)
+
+
+def _default_out(configs, state_size):
+    # Widest P tile, plain grid; unroll the state loop up to 16 tiles (more spills).
+    nk = state_size // 16
+    ku = nk if nk <= 16 else 4
+    plain = [c for c in configs if not c["persistent"]]
+    same_ku = [c for c in plain if c["ku"] == ku] or plain or configs
+    return max(same_ku, key=lambda c: c["rp"])
+
+
+def _default_cumsum(configs):
+    return configs[0]  # staged when it is supported and fits, else direct
+
+
+def default_config(head_size, state_size, chunk_size, num_heads=1):
+    """The measured defaults for one shape (forward state walk)."""
+    state = _default_state(
+        list(_state_configs(head_size, state_size, chunk_size)), False
+    )
+    out = _default_out(
+        list(_out_configs(head_size, state_size, chunk_size)), state_size
+    )
+    return {
+        **state,
+        **out,
+        **_default_cumsum(list(_cumsum_configs(num_heads, chunk_size))),
+    }
 
 
 # Compiled handles are per device (``_run_compiled`` caches one per launcher),
@@ -141,23 +183,33 @@ def _tuning_key(x, b, num_seqs, *flags):
     )
 
 
-def _tuned_config(name, key, configs, launch, config):
-    """Tune once / cache / launch: an explicit ``config`` wins, else
-    benchmark every candidate once per shape and keep the fastest."""
+def _tuned_config(name, key, configs, launch, config, default):
+    """An explicit ``config`` wins; else the measured ``default``, which
+    autotuning (opt-in) replaces only with a clearly faster candidate."""
     if config is not None:
         return config
     if not _AUTOTUNE:
-        return configs[-1]
+        return default
     if (name, key) not in _tuned:
-        timed = []
         for cfg in configs:
             launch(cfg)  # compile outside the timed region
-            timed.append((do_bench(lambda cfg=cfg: launch(cfg)), cfg))
-        ms, best = min(timed, key=lambda t: t[0])
+        # Interleaved rounds and a median: on a shared-memory iGPU, clocks and
+        # cache state drift between back-to-back timings of single candidates.
+        rounds = [
+            [do_bench(lambda cfg=cfg: launch(cfg)) for cfg in configs]
+            for _ in range(_TUNE_ROUNDS)
+        ]
+        ms = [
+            sorted(r[i] for r in rounds)[_TUNE_ROUNDS // 2] for i in range(len(configs))
+        ]
+        best = min(range(len(configs)), key=ms.__getitem__)
+        base = ms[configs.index(default)]
+        pick = configs[best] if ms[best] < _TUNE_MARGIN * base else default
         logger.info(
-            f"mamba2 {name}: {best} ({ms * 1e3:.1f} us, best of {len(timed)} configs)"
+            f"mamba2 {name}: {pick} ({min(ms[best], base) * 1e3:.1f} us; "
+            f"default {base * 1e3:.1f} us, {len(configs)} configs)"
         )
-        _tuned[name, key] = best
+        _tuned[name, key] = pick
     return _tuned[name, key]
 
 
@@ -288,7 +340,11 @@ def _chunk_cumsum(a, dt, chunk_size, stream, config=None):
     if config is not None:
         config = {"cumsum": config.get("cumsum", "direct")}
     key = _tuning_key(dt, a, 1, chunk_size)
-    launch(_tuned_config("chunk_cumsum", key, configs, launch, config))
+    launch(
+        _tuned_config(
+            "chunk_cumsum", key, configs, launch, config, _default_cumsum(configs)
+        )
+    )
     return decay_ht, dt_ht
 
 
@@ -347,7 +403,8 @@ def _pass_state(
 
     configs = list(_state_configs(head_size, state_size, chunk_size))
     key = _tuning_key(x, b, num_seqs, chunk_size, backward, state_dtype)
-    launch(_tuned_config("pass_state", key, configs, launch, config))
+    default = _default_state(configs, backward)
+    launch(_tuned_config("pass_state", key, configs, launch, config, default))
     return hiddens, final_state
 
 
@@ -390,7 +447,8 @@ def _compute_out(x, b, c, d, dt_ht, decay_ht, hiddens, chunk_size, stream, confi
 
     configs = list(_out_configs(head_size, state_size, chunk_size))
     key = _tuning_key(x, b, 1, chunk_size)
-    launch(_tuned_config("compute_out", key, configs, launch, config))
+    default = _default_out(configs, state_size)
+    launch(_tuned_config("compute_out", key, configs, launch, config, default))
     return out
 
 
@@ -683,7 +741,7 @@ def mamba_chunk_scan_combined(
         layout.num_tokens // chunk_size,
     )
     if config is not None:
-        config = {**default_config(headdim, dstate, chunk_size), **config}
+        config = {**default_config(headdim, dstate, chunk_size, nheads), **config}
 
     def flat(t):
         return _pad(t.reshape(num_tokens, *t.shape[2:]).contiguous(), layout)
