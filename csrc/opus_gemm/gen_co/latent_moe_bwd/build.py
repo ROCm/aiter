@@ -47,7 +47,21 @@ def assemble(llvm, image, name, suffix, source, out, work):
     if suffix in ("_descriptor", "_stream"):
         kd[53] |= 1  # Enable workgroup_id_y in COMPUTE_PGM_RSRC2.
     body_size = 50272 if name == NN else 0x5000
-    (work / "body.bin").write_bytes(at_address(elf, addresses[name], body_size))
+    body = at_address(elf, addresses[name], body_size)
+    (work / "body.bin").write_bytes(body)
+    if name == NN and suffix == "_compact":
+        # In the pinned NN image, s[8:11] describes W. Stream its 16-byte
+        # buffer-to-LDS loads and keep the existing cache policy for dY.
+        streaming = bytearray(body)
+        patched = 0
+        for offset in range(0x1500, len(body) - 7, 4):
+            opcode, operands = struct.unpack_from("<II", body, offset)
+            if opcode == 0xE05D1000 and (operands >> 16) & 31 == 2:
+                struct.pack_into("<I", streaming, offset, opcode | (1 << 17))
+                patched += 1
+        if patched != 120:
+            raise ValueError(f"unexpected number of compact NN weight loads: {patched}")
+        (work / "weight_nt.bin").write_bytes(streaming)
     notes = subprocess.check_output(
         [llvm / "llvm-readelf", "--notes", image], text=True
     )

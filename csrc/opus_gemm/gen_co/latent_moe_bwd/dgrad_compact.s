@@ -21,8 +21,29 @@
     s_cmp_lg_u32 s3, 0
     s_cbranch_scc1 .Lcount
     s_branch .Lprefix
+    // A weight tile has one row-tile consumer if this expert fits in 256 rows.
+.Lweight_policy:
+    s_lshl_b32 s0, s53, 2
+    s_load_dword s1, s[42:43], s0
+    s_waitcnt lgkmcnt(0)
+    s_cmp_gt_u32 s1, 256
+    s_cbranch_scc0 .Lsingle_consumer
+    s_ashr_i32 s1, s22, 31
+    s_branch .Lshared_weight
     .org .Lentry+0xe1c
 .Lprefix:
-    .incbin "body.bin", 0xe1c, 0x14fc-0xe1c
+    // Group eight row tiles per band before moving to the next output column.
+    .incbin "body.bin", 0xe1c, 0xf6c-0xe1c
+    s_lshl_b32 s16, s16, 3
+    .incbin "body.bin", 0xf70, 0xfe0-0xf70
+    s_lshl_b32 s18, s17, 3
+    s_sub_i32 s3, s3, s18
+    s_min_i32 s3, s3, 8
+    .incbin "body.bin", 0xfec, 0x14fc-0xfec
     s_add_i32 s46, s15, s16
-    .incbin "body.bin", 0x1500, 50272-0x1500
+    .incbin "body.bin", 0x1500, 0x17ec-0x1500
+    s_branch .Lweight_policy
+.Lshared_weight:
+    .incbin "body.bin", 0x17f0, 50272-0x17f0
+.Lsingle_consumer:
+    .incbin "weight_nt.bin", 0x17ec, 50272-0x17ec
