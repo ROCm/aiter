@@ -28,8 +28,10 @@ import torch
 from .kernels.kda_chunk_fwd import (
     BT,
     compile_intra,
+    compile_intra16,
     compile_output,
     compile_recurrence,
+    compile_recurrence16,
 )
 from .kernels.tensor_shim import _run_compiled
 from .linear_attention_prefill_kernels import (
@@ -459,6 +461,7 @@ def chunk_kda_fwd_prepare_flydsl(
     diag_mfma=None,
     compact=False,
     rsolve_out=None,
+    rsolve_mode=None,
 ):
     """``(q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)``, as the Triton prepare.
 
@@ -481,6 +484,8 @@ def chunk_kda_fwd_prepare_flydsl(
     ``rsolve_out`` (internal, a list; needs ``compact``) runs the ``rsolve``
     intra for ``compile_recurrence(rsolve=True)``: ``w`` is
     ``beta k exp2(g)``, ``u`` is None, and ``(mx, bt)`` are appended to it.
+    ``rsolve_mode`` (default ``AITER_KDA_FWD_RSOLVE``) picks the intra's
+    ``rsolve`` variant.
     """
     rsolve = rsolve_out is not None
     if rsolve and not compact:
@@ -509,19 +514,42 @@ def chunk_kda_fwd_prepare_flydsl(
     kg = torch.empty_like(qg)
     w = torch.empty_like(qg)
     u = None if rsolve else torch.empty(B, T, H, V, device=dev, dtype=bf)
+    # The lower_bound gate bounds the per-token decay, which the MFMA
+    # diagonal tiles need; any other gate keeps them in fp32.
+    diag = bool(
+        use_gate_in_kernel
+        and lower_bound is not None
+        and (diag_mfma is None or bool(diag_mfma))
+    )
+    mode = (rsolve_mode or _RSOLVE) if rsolve else 0
+    if mode == 3 and not diag:
+        raise ValueError("rsolve 3 needs the lower_bound gate.")
+    # rsolve 3 keeps only the diagonal 16x16 blocks, head-major.
+    a_shape = (B * H, T, 16) if mode == 3 else (B, T, H, BT)
     mx = bt = None
     if rsolve:
-        mx = torch.empty(B, T, H, BT, device=dev, dtype=bf)
+        mx = torch.empty(a_shape, device=dev, dtype=bf)
         bt = torch.empty(B * H, T + BT, **f32)
         rsolve_out += [mx, bt]
     if compact:
-        Aqk = torch.empty(B, T, H, BT, device=dev, dtype=bf)
+        Aqk = torch.empty(a_shape, device=dev, dtype=bf)
         Akk = None
     else:
         Aqk = torch.empty(B, T, H, BT, **f32)
         Akk = torch.empty_like(Aqk)
-    _run_compiled(
-        compile_intra(
+    if mode == 3:
+        intra = compile_intra16(
+            H,
+            q.dtype,
+            beta.dtype,
+            use_qk_l2norm_in_kernel,
+            use_beta_sigmoid_in_kernel,
+            varlen,
+            g.dtype,
+            use_bias,
+        )
+    else:
+        intra = compile_intra(
             H,
             q.dtype,
             v.dtype,
@@ -530,18 +558,16 @@ def chunk_kda_fwd_prepare_flydsl(
             use_beta_sigmoid_in_kernel,
             store_qkb,
             varlen,
-            # The lower_bound gate bounds the per-token decay, which the MFMA
-            # diagonal tiles need; any other gate keeps them in fp32.
-            use_gate_in_kernel
-            and lower_bound is not None
-            and (diag_mfma is None or bool(diag_mfma)),
+            diag,
             g.dtype,
             use_gate_in_kernel,
             use_bias,
             lower_bound is not None,
             compact,
-            _RSOLVE if rsolve else 0,
-        ),
+            mode,
+        )
+    _run_compiled(
+        intra,
         q,
         k,
         v,
@@ -666,12 +692,13 @@ def kda_fwd_h_flydsl(
 
 def _fwd_recurrence(
     kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-    state_v_first, chunks, fuse, out_bv=128, bv=64, rsolve=None,
+    state_v_first, chunks, fuse, out_bv=128, bv=64, rsolve=None, rsolve_mode=None,
 ):
     """``(o, final_state)`` from ``compile_recurrence`` (state in registers);
     ``fuse=False`` writes h / v_new and runs ``compile_output`` after it.
     ``bv`` stays 64: 32 / 16 measured slower on every benchmark shape.
-    ``rsolve`` = ``(mx, bt)`` of the ``rsolve`` intra, with ``u`` = ``v``."""
+    ``rsolve`` = ``(mx, bt)`` of the ``rsolve`` intra, with ``u`` = ``v``;
+    ``rsolve_mode`` 3 (fused only) runs ``compile_recurrence16``."""
     B, T, H, K = kg.shape
     V = u.shape[-1]
     N = chunks.N
@@ -698,11 +725,17 @@ def _fwd_recurrence(
         h = kg.new_empty(B, chunks.NT, H, V, K)
         v_new = kg.new_empty(B, H, T, V)
     stream = torch.cuda.current_stream()
-    _run_compiled(
-        compile_recurrence(
+    mode = (rsolve_mode or _RSOLVE) if rsolve is not None else 0
+    if mode == 3:
+        assert fuse
+        kernel = compile_recurrence16(H, h0 is not None, fs is not None, chunks.varlen, bv)
+    else:
+        kernel = compile_recurrence(
             H, h0 is not None, fs is not None, chunks.varlen, bv, fuse,
-            a_dtype=Aqk.dtype, rsolve=_RSOLVE if rsolve is not None else 0,
-        ),
+            a_dtype=Aqk.dtype, rsolve=mode,
+        )
+    _run_compiled(
+        kernel,
         kg,
         w,
         u,
@@ -838,6 +871,16 @@ def chunk_kda_fwd_flydsl(
         if not return_intermediates and rec in ("reg", "fused") and _RSOLVE
         else None
     )
+    # The 16-token path (rsolve 3) has only a fused recurrence and needs the
+    # lower_bound gate's bounded decay; elsewhere it runs rsolve 1.
+    rsolve_mode = _RSOLVE
+    if _RSOLVE == 3 and not (
+        rec == "fused"
+        and lb_gate
+        and (config.get("diag_mfma") is None or bool(config.get("diag_mfma")))
+        and _INTRA16
+    ):
+        rsolve_mode = 1
     qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_prepare_flydsl(
         q,
         k,
@@ -856,6 +899,7 @@ def chunk_kda_fwd_flydsl(
         diag_mfma=config.get("diag_mfma"),
         compact=not return_intermediates,
         rsolve_out=rsolve_out,
+        rsolve_mode=rsolve_mode,
     )
     timer.mark("intra")
     if rec in ("reg", "fused"):
@@ -863,7 +907,7 @@ def chunk_kda_fwd_flydsl(
             kg, w, v if rsolve_out is not None else u, gc, qg, Aqk, scale,
             initial_state, output_final_state, state_v_first, chunks,
             fuse=rec == "fused", out_bv=config.get("out_bv", 128),
-            rsolve=rsolve_out,
+            rsolve=rsolve_out, rsolve_mode=rsolve_mode,
         )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
@@ -1073,8 +1117,12 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
 _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 # Where the reg / fused routes apply (I + L)^-1: "1" the recurrence, by
 # forward substitution over 16-row blocks; "2" the recurrence, with the
-# intra's inverse; "0" the intra (w / u).
-_RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "1"))
+# intra's inverse; "3" compile_intra16 + compile_recurrence16 (per 16-token
+# tile; fused route with the lower_bound gate, else as "1"); "0" the intra
+# (w / u).
+_RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
+# Off, rsolve 3 runs as 1.
+_INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 
 
 _AFFINE_SEG_CACHE = {}
