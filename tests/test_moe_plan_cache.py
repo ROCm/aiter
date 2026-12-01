@@ -50,6 +50,7 @@ KEY_PARAMETERS = {
     "swiglu_limit",
     "topk_ids",
     "w1",
+    "w1_scale",
     "w2",
 }
 SKIP_PARAMETERS = {
@@ -63,19 +64,22 @@ SKIP_PARAMETERS = {
     "_stage2_override",
     "deterministic",
     "herd_topk",
+    "post_gemm2_rms_weight",
     "splitk",
     "stage2_scatter",
     "w1_global_scale",
     "w2_global_scale",
 }
 # Read per call by validation/execution, or only by an already excluded route
-# (herd_routed_scaling_factor needs herd_topk). None changes a cacheable plan.
+# (herd_routed_scaling_factor needs herd_topk; RMS scalars need its weight).
+# None changes a cacheable plan.
 EXECUTION_PARAMETERS = {
     "herd_routed_scaling_factor",
     "moe_sorting_dispatch_policy",
     "output",
+    "post_gemm2_rms_eps",
+    "post_gemm2_rms_zero_centered",
     "topk_weight",
-    "w1_scale",
     "w2_scale",
 }
 
@@ -253,8 +257,8 @@ class PlanCacheTests(unittest.TestCase):
     def test_signature_roles_are_disjoint_complete_and_match_source_reads(self):
         params = set(inspect.signature(self.scope["_fused_moe_impl"]).parameters)
         roles = (KEY_PARAMETERS, SKIP_PARAMETERS, EXECUTION_PARAMETERS)
-        self.assertEqual(len(params), 44)
-        self.assertEqual(tuple(map(len, roles)), (24, 14, 6))
+        self.assertEqual(len(params), 47)
+        self.assertEqual(tuple(map(len, roles)), (25, 15, 7))
         self.assertEqual(set.union(*roles), params)
         for i, role in enumerate(roles):
             for other in roles[i + 1 :]:
@@ -354,6 +358,45 @@ class PlanCacheTests(unittest.TestCase):
         self.assertEqual(self.events.count("resolve"), 1)
         self.assertEqual(self.events.count("run"), 1)
         self.assertIs(self.scope["_MOE_PLANS"][key], plan)
+
+    def test_post_gemm2_norm_preserves_checks_after_an_unchecked_hit(self):
+        key, plan = self.seed()
+        weight = Tensor((64,))
+        weight.ndim = 1
+        with mock.patch.dict(os.environ, {"AITER_MOE_PLAN_CHECK": "0"}):
+            with self.assertRaisesRegex(ValueError, "eps must be positive"):
+                self.call(post_gemm2_rms_weight=weight, post_gemm2_rms_eps=0)
+            with self.assertRaisesRegex(NotImplementedError, "post-GEMM2 RMSNorm"):
+                self.call(post_gemm2_rms_weight=weight)
+        self.assertNotIn("run", self.events)
+        self.assertEqual(list(self.scope["_MOE_PLANS"]), [key])
+        self.assertIs(self.scope["_MOE_PLANS"][key], plan)
+
+    def test_post_gemm2_scalars_without_weight_keep_the_plain_hit(self):
+        self.seed()
+        with mock.patch.dict(os.environ, {"AITER_MOE_PLAN_CHECK": "0"}):
+            self.call(post_gemm2_rms_eps=0, post_gemm2_rms_zero_centered=True)
+        self.assertNotIn("resolve", self.events)
+        self.assertEqual(self.events.count("run"), 1)
+
+    def test_changed_gfx942_weight_layout_tags_cannot_reuse_a_plain_plan(self):
+        key, plan = self.seed()
+        for name in ("w1", "w1_scale"):
+            with self.subTest(name=name):
+                tensor = self.inputs["w1"] if name == "w1" else Tensor((4, 32, 1))
+                tensor.a8w4_gfx942_layout = True
+                self.events.clear()
+                try:
+                    with (
+                        mock.patch.dict(os.environ, {"AITER_MOE_PLAN_CHECK": "0"}),
+                        self.assertRaisesRegex(ValueError, "a8w4_gfx942_layout"),
+                    ):
+                        self.call(**{name: tensor})
+                finally:
+                    del tensor.a8w4_gfx942_layout
+                self.assertNotIn("run", self.events)
+                self.assertEqual(list(self.scope["_MOE_PLANS"]), [key])
+                self.assertIs(self.scope["_MOE_PLANS"][key], plan)
 
     def test_mismatch_is_before_store_or_execution(self):
         key, plan = self.seed()
