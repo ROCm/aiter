@@ -1410,11 +1410,23 @@ DINLINE float lamport_row_sum(const float (&v)[PACKS], int row_groups, int waves
     return r;
 }
 
-// OutT is T, or an FP8 type: then output gets the per-token quant of
-// ar_rmsnorm_gfx1250, scale_out a scale a row and bf16_output (unless null)
-// the T output. With MX the FP8 output is MXFP8 instead, the bytes of
-// per_1x32_mx_quant_hip(fp8, e8m0) of the T output: scale_out holds the
-// row-major E8M0 bytes, one a group of 32, and bf16_output is not written.
+// The quant epilogue of lamport_ar_rmsnorm_gfx1250 when its output is FP8: how
+// the FP8 values are scaled. A new one is an enumerator, its branch in the
+// kernel's epilogue, and the scale layout fused_allreduce_rmsnorm_quant_lamport
+// recognizes (lamport_rms_quant_of).
+enum class LamportRmsQuant : int
+{
+    // the per-token quant of ar_rmsnorm_gfx1250: one FP32 scale a row, and the T
+    // output at bf16_output unless null
+    kPerToken,
+    // MXFP8, the bytes of per_1x32_mx_quant_hip(fp8, e8m0) of the T output: one
+    // E8M0 byte a group of 32, row-major; bf16_output is not written
+    kMxfp8,
+};
+
+// OutT is T, or an FP8 type: then output gets the QUANT_KIND quant of the T
+// output and scale_out its scales (see LamportRmsQuant); QUANT_KIND is not read
+// for a T output.
 // MAX_THREADS only bounds the block; blockDim.x = hidden / 8 / PACKS. SPLIT:
 // the first `senders` blocks send send_packs packs each (see the comment on
 // top); the row blocks follow.
@@ -1430,7 +1442,7 @@ template <typename T,
           int MAX_THREADS,
           int PACKS,
           bool SPLIT,
-          bool MX = false>
+          LamportRmsQuant QUANT_KIND = LamportRmsQuant::kPerToken>
 __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     const T* __restrict__ input,
     const T* __restrict__ residual_inp,
@@ -1634,7 +1646,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 
     // FP8: the row amax, merged by an LDS atomic max after the sum barrier
     __shared__ uint32_t amax_bits;
-    if constexpr(QUANT && !MX)
+    if constexpr(QUANT && QUANT_KIND == LamportRmsQuant::kPerToken)
         if(threadIdx.x == 0)
             amax_bits = 0;
     const int row_groups = row_packs / kLamportWave;
@@ -1659,7 +1671,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
         for(int k = 0; k < PACKS; ++k)
             reinterpret_cast<P*>(output)[tid[k]] = o[k];
     }
-    else if constexpr(MX)
+    else if constexpr(QUANT_KIND == LamportRmsQuant::kMxfp8)
     {
         // the steps of per_1x32_mx_quant_hip on gfx1250: a group of 32 is pack k
         // of 4 neighbouring lanes (the block is whole waves), its amax starts at
@@ -1695,6 +1707,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     }
     else
     {
+        static_assert(QUANT_KIND == LamportRmsQuant::kPerToken,
+                      "a LamportRmsQuant without its branch in the epilogue");
         // the steps of ar_rmsnorm_gfx1250 (amax of the T output, scale = amax /
         // max, multiply by rcp(scale), clamp, cvt_pk), so the FP8 paths match bit
         // for bit. amax starts at 0 and fmaxf drops NaNs: it is never negative
@@ -2463,9 +2477,9 @@ struct LamportArRms
         return packs;
     }
 
-    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), MX
-    // picks MXFP8 over per-token FP8; see lamport_ar_rmsnorm_gfx1250
-    template <typename T, typename OutT, bool MX = false>
+    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null) in the
+    // QUANT_KIND quant; see LamportRmsQuant and lamport_ar_rmsnorm_gfx1250
+    template <typename T, typename OutT, LamportRmsQuant QUANT_KIND = LamportRmsQuant::kPerToken>
     void run(hipStream_t stream,
              const T* input,
              const T* residual_inp,
@@ -2516,7 +2530,7 @@ struct LamportArRms
         peers.ptrs[5], peers.ptrs[6], peers.ptrs[7]
 #define LAUNCH_LAMPORT_RMS_PK(NG, PK, SPLIT)                                                \
     lamport_ar_rmsnorm_gfx1250<T, OutT, NG, (kLamportRowMaxThreads / PK + 31) / 32 * 32, PK, \
-                               SPLIT, MX>                                                   \
+                               SPLIT, QUANT_KIND>                                           \
         <<<senders + (int)rows, row_threads, 0, stream>>>(LAMPORT_RMS_ARGS)
 #define LAUNCH_LAMPORT_RMS(NG)                                                              \
     if(split)                                                                               \
@@ -3454,9 +3468,9 @@ public:
         lamport_ = std::move(state);
     }
 
-    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null), MX
-    // picks MXFP8 over per-token FP8; see lamport_ar_rmsnorm_gfx1250
-    template <typename T, typename OutT, bool MX = false>
+    // OutT: T, or an FP8 type with scale_out (and bf16_out unless null) in the
+    // QUANT_KIND quant; see LamportRmsQuant and lamport_ar_rmsnorm_gfx1250
+    template <typename T, typename OutT, LamportRmsQuant QUANT_KIND = LamportRmsQuant::kPerToken>
     void fused_allreduce_rmsnorm_lamport(hipStream_t stream,
                                          const T* input,
                                          const T* residual_inp,
@@ -3473,8 +3487,9 @@ public:
         if(!lamport_)
             throw std::runtime_error("fused_allreduce_rmsnorm_lamport: call init_lamport_ar_rms "
                                      "first");
-        lamport_->run<T, OutT, MX>(stream, input, residual_inp, residual_out, output, weight,
-                                   scale_out, bf16_out, eps, tokens, hidden, gemma_norm);
+        lamport_->run<T, OutT, QUANT_KIND>(stream, input, residual_inp, residual_out, output,
+                                           weight, scale_out, bf16_out, eps, tokens, hidden,
+                                           gemma_norm);
     }
 
     // Lamport all-reduce of input + other on the same inbox, see lamport_ar_1shot_gfx1250.
