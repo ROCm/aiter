@@ -25,17 +25,26 @@ struct __attribute__((packed)) MlaSparsePrefillKargs
     const void* kv_nope;           // 0x20  [total_tokens, 512] fp8  <- extend source
     const void* kv_rope;           // 0x28  [total_tokens, 64]  bf16
     const void* attn_sink;         // 0x30  [H] fp32
-    void* out;                     // 0x38  [T, H, 512] bf16 (read_write)
+    void* out;                     // 0x38  [T, H, 512] bf16 or fp8 (read_write)
     const void* kv_indptr_prefix;  // 0x40  [T+1] int32
     const void* kv_indices_prefix; // 0x48  [nnz_prefix] int32
     const void* kv_indptr_extend;  // 0x50  [T+1] int32
     const void* kv_indices_extend; // 0x58  [nnz_extend] int32
     float softmax_scale;           // 0x60  f32 by_value
     unsigned int _tail_pad;        // 0x64
+    // Only the ropeQuant=1 kernel (fp8 `out`) uses these fields; the bf16 packet
+    // stops at 0x68. That kernel writes DeepSeek-V4's wo_a input: the bytes that
+    // aiter.inverse_rope_group_quant(scale_layout="row") gives for the bf16 output.
+    void* out_scale;               // 0x68  [T, H * 4] e8m0 (u8)
+    const void* positions;         // 0x70  [>= T] int64
+    const void* cos_cache;         // 0x78  [max_pos, 32] bf16
+    const void* sin_cache;         // 0x80  [max_pos, 32] bf16
 };
 
-static_assert(sizeof(MlaSparsePrefillKargs) == 104,
-              "kernarg packet must stay 104 bytes (.kernarg_segment_size in the .co)");
+static_assert(offsetof(MlaSparsePrefillKargs, out_scale) == 104,
+              "bf16 packet must stay 104 bytes (.kernarg_segment_size in its .co)");
+static_assert(sizeof(MlaSparsePrefillKargs) == 136,
+              "ropeQuant packet must be 136 bytes (.kernarg_segment_size in its .co)");
 static_assert(offsetof(MlaSparsePrefillKargs, q_nope) == 0x00, "kernarg offset drift");
 static_assert(offsetof(MlaSparsePrefillKargs, q_rope) == 0x08, "kernarg offset drift");
 static_assert(offsetof(MlaSparsePrefillKargs, unified_kv_nope) == 0x10, "kernarg offset drift");
@@ -49,10 +58,14 @@ static_assert(offsetof(MlaSparsePrefillKargs, kv_indices_prefix) == 0x48, "kerna
 static_assert(offsetof(MlaSparsePrefillKargs, kv_indptr_extend) == 0x50, "kernarg offset drift");
 static_assert(offsetof(MlaSparsePrefillKargs, kv_indices_extend) == 0x58, "kernarg offset drift");
 static_assert(offsetof(MlaSparsePrefillKargs, softmax_scale) == 0x60, "kernarg offset drift");
+static_assert(offsetof(MlaSparsePrefillKargs, positions) == 0x70, "kernarg offset drift");
+static_assert(offsetof(MlaSparsePrefillKargs, cos_cache) == 0x78, "kernarg offset drift");
+static_assert(offsetof(MlaSparsePrefillKargs, sin_cache) == 0x80, "kernarg offset drift");
 
-constexpr int kHeads      = 128; // == the CSV's Gqa for the one prefill row
+constexpr int kHeads      = 128; // == the CSV's Gqa for the prefill rows
 constexpr int kHeadDim    = 512; // NoPE packed row: 448 fp8 + 14 e8m0 scales + 50 pad
 constexpr int kRopeDim    = 64;
+constexpr int kQuantGroup = 128; // values per e8m0 scale (ropeQuant=1)
 constexpr int kBlockDim   = 128; // 4 x wave32
 
 std::string dtype_name(const aiter_tensor_t* t)
@@ -109,8 +122,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
      aiter_tensor_t* kv_indices_extend,   // [nnz_extend] int32
      aiter_tensor_t* kv_indptr_extend,    // [T+1] int32
      aiter_tensor_t* attn_sink,           // [H] fp32
-     aiter_tensor_t* out,                 // [T, H, 512] bf16 (written)
+     aiter_tensor_t* out,                 // [T, H, 512] bf16, or fp8 (written)
      float softmax_scale,
+     aiter_tensor_t* out_scale,           // fp8 `out` only: [T, H * 4] u8 (written)
+     aiter_tensor_t* positions,           // fp8 `out` only: [>= T] int64
+     aiter_tensor_t* cos_cache,           // fp8 `out` only: [max_pos, 32] bf16
+     aiter_tensor_t* sin_cache,           // fp8 `out` only: [max_pos, 32] bf16
      hipStream_t stream),
     (q_nope,
      q_rope,
@@ -125,6 +142,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
      attn_sink,
      out,
      softmax_scale,
+     out_scale,
+     positions,
+     cos_cache,
+     sin_cache,
      stream))
 {
     const std::string arch_id = get_gpu_arch();
@@ -138,7 +159,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     check_tensor(kv_nope, "kv_nope", AITER_DTYPE_fp8);
     check_tensor(kv_rope, "kv_rope", AITER_DTYPE_bf16);
     check_tensor(attn_sink, "attn_sink", AITER_DTYPE_fp32);
-    check_tensor(out, "out", AITER_DTYPE_bf16);
+    // An fp8 `out` selects the ropeQuant=1 kernel (see MlaSparsePrefillKargs).
+    const int rope_quant = out != nullptr && out->dtype() == AITER_DTYPE_fp8;
+    check_tensor(out, "out", rope_quant ? AITER_DTYPE_fp8 : AITER_DTYPE_bf16);
 
     AITER_CHECK(q_nope->dim() == 3,
                 "mla_sparse_prefill_fp8_asm: `q_nope` must be 3-D [T, H, 512], got ndim=",
@@ -168,12 +191,29 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(out->dim() == 3 && out->size(0) == t && out->size(1) == h &&
                     out->size(2) == kHeadDim,
                 "mla_sparse_prefill_fp8_asm: `out` must be [", t, ", ", h, ", ", kHeadDim, "]");
+    if(rope_quant)
+    {
+        check_tensor(out_scale, "out_scale", AITER_DTYPE_u8);
+        check_tensor(positions, "positions", AITER_DTYPE_i64);
+        check_tensor(cos_cache, "cos_cache", AITER_DTYPE_bf16);
+        check_tensor(sin_cache, "sin_cache", AITER_DTYPE_bf16);
+        AITER_CHECK(out_scale->numel() == static_cast<size_t>(t * h * kHeadDim / kQuantGroup),
+                    "mla_sparse_prefill_fp8_asm: `out_scale` must hold ",
+                    h * kHeadDim / kQuantGroup, " scales per token");
+        AITER_CHECK(positions->numel() >= static_cast<size_t>(t),
+                    "mla_sparse_prefill_fp8_asm: `positions` must have at least T=", t,
+                    " elements, got ", positions->numel());
+        AITER_CHECK(cos_cache->dim() == 2 && cos_cache->size(1) == kRopeDim / 2 &&
+                        sin_cache->dim() == 2 && sin_cache->size(0) == cos_cache->size(0) &&
+                        sin_cache->size(1) == kRopeDim / 2,
+                    "mla_sparse_prefill_fp8_asm: `cos_cache` / `sin_cache` must be [max_pos, ",
+                    kRopeDim / 2, "]");
+    }
 
     check_csr(kv_indptr_prefix, kv_indices_prefix, "kv_indptr_prefix", "kv_indices_prefix", t);
     check_csr(kv_indptr_extend, kv_indices_extend, "kv_indptr_extend", "kv_indices_extend", t);
 
     MlaSparsePrefillKargs args;
-    size_t arg_size          = sizeof(args);
     args.q_nope              = q_nope->data_ptr();
     args.q_rope              = q_rope->data_ptr();
     args.unified_kv_nope     = unified_kv_nope->data_ptr();
@@ -188,6 +228,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.kv_indices_extend   = kv_indices_extend->data_ptr();
     args.softmax_scale       = softmax_scale;
     args._tail_pad           = 0;
+    args.out_scale           = rope_quant ? out_scale->data_ptr() : nullptr;
+    args.positions           = rope_quant ? positions->data_ptr() : nullptr;
+    args.cos_cache           = rope_quant ? cos_cache->data_ptr() : nullptr;
+    args.sin_cache           = rope_quant ? sin_cache->data_ptr() : nullptr;
+
+    // Each .co declares its kernarg size: 104 bytes (bf16) or 136 (ropeQuant=1).
+    size_t arg_size = rope_quant ? sizeof(args) : offsetof(MlaSparsePrefillKargs, out_scale);
 
     CFG* config_map = &cfg_mla_v4_asm;
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
@@ -197,7 +244,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     // part of the key -- otherwise a decode row with a matching Gqa would be picked
     // and launched with the wrong kernarg packet. Gqa is the head count (one
     // workgroup serves one query token x Gqa heads) and qSeqLen is 1 by
-    // construction on this path.
+    // construction on this path. ropeQuant must match too: 1 for an fp8 `out`,
+    // 0 for bf16.
     std::string kernelName;
     for(const auto& el : *config_map)
     {
@@ -208,14 +256,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
             continue;
         if(cfg.qType != "fp8" || cfg.kvType != "fp8")
             continue;
-        if(cfg.Gqa != static_cast<int>(h) || cfg.qSeqLen != 1)
+        if(cfg.Gqa != static_cast<int>(h) || cfg.qSeqLen != 1 || cfg.ropeQuant != rope_quant)
             continue;
         kernelName = el.first;
         break;
     }
     AITER_CHECK(!kernelName.empty(),
                 "mla_sparse_prefill_fp8_asm: no prefill kernel for arch=", arch_id,
-                " qType=fp8 kvType=fp8 Gqa=", h);
+                " qType=fp8 kvType=fp8 Gqa=", h, " ropeQuant=", rope_quant);
 
     auto it = config_map->find(kernelName);
     AITER_CHECK(it != config_map->end(),
