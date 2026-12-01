@@ -2505,8 +2505,8 @@ def test_output_buffer_contract():
 
 
 def test_relu2_gate_only_regression():
-    if get_gfx() != "gfx950":
-        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx())
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
         return
     model_dim, inter_dim, E, topk = 7168, 256, 257, 9
     dispatched = []
@@ -2552,9 +2552,9 @@ def test_relu2_rejects_unsupported_quant_configs():
     """ReLU2 must reject quant/dtype combinations with no validated kernel
     instance (e.g. per_1x128 FP8 blockscale) instead of silently dispatching
     to an untested instance."""
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
-            "skip Relu2 unsupported-quant-config rejection on %s", get_gfx()
+            "skip Relu2 unsupported-quant-config rejection on %s", get_gfx_runtime()
         )
         return
     model_dim, inter_dim, E, topk = 7168, 256, 257, 9
