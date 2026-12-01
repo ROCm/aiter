@@ -12,6 +12,7 @@ which change neither the state nor any gradient. Tile configs are autotuned
 once per shape bucket; set ``AITER_MAMBA2_AUTOTUNE=0`` to use the defaults.
 """
 
+import collections
 import functools
 import itertools
 import math
@@ -29,13 +30,6 @@ from aiter.jit.utils.chip_info import (
     get_lds_capacity_bytes,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from aiter.ops.triton._triton_kernels.gated_delta_net.gated_delta_rule_utils import (
-    tensor_cache,
-)
-from aiter.ops.triton._triton_kernels.gated_delta_net.utils.index import (
-    prepare_chunk_offsets,
-    prepare_lens,
-)
 
 from .kernels.mamba2_ssd_kernels import (
     MAX_THREADS,
@@ -45,6 +39,7 @@ from .kernels.mamba2_ssd_kernels import (
     build_chunk_cumsum_staged,
     build_compute_out,
     build_fwd_pass_state,
+    chunk_cumsum_staged_lds_bytes,
     chunk_cumsum_staged_supported,
     compute_out_lds_bytes,
     fwd_pass_state_lds_bytes,
@@ -94,7 +89,10 @@ def _out_configs(P, N, L):
 
 def _cumsum_configs(num_heads, chunk_size):
     # The direct kernel comes last, so it stays the untuned default.
-    if chunk_cumsum_staged_supported(num_heads, chunk_size, _CUMSUM_BLOCK_H):
+    lds = get_lds_capacity_bytes(get_gfx_runtime())
+    if chunk_cumsum_staged_supported(
+        num_heads, chunk_size, _CUMSUM_BLOCK_H
+    ) and lds >= chunk_cumsum_staged_lds_bytes(num_heads, chunk_size, _CUMSUM_BLOCK_H):
         yield {"cumsum": "staged"}
     yield {"cumsum": "direct"}
 
@@ -178,39 +176,60 @@ class _Layout:
     dst: torch.Tensor | None  # padded position of each token; None if no padding
 
 
-@tensor_cache  # one layout per cu_seqlens tensor, shared by every layer
-def _layout(cu_seqlens, chunk_size):
-    lens = prepare_lens(cu_seqlens)
-    offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
-    first, last, shortest, ragged, num_chunks = torch.stack(  # one host sync
-        [
-            cu_seqlens[0],
-            cu_seqlens[-1],
-            lens.min(),
-            (lens % chunk_size).any(),
-            offsets[-1],
-        ]
-    ).tolist()
-    if first != 0 or shortest < 0:
+_LAYOUTS = collections.OrderedDict()  # (kind, ...) -> _Layout, most recent last
+_MAX_LAYOUTS = 64
+
+
+def _cached_layout(key, build):
+    """Layouts are keyed by value (cu_seqlens contents, not the tensor, which
+    callers may refill). A miss builds device tensors, so it must not happen
+    while a CUDA graph is being captured."""
+    if key in _LAYOUTS:
+        _LAYOUTS.move_to_end(key)
+        return _LAYOUTS[key]
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "mamba_chunk_scan_combined: run it once eagerly with the same shapes "
+            "and cu_seqlens before capturing a CUDA graph"
+        )
+    _LAYOUTS[key] = build()
+    if len(_LAYOUTS) > _MAX_LAYOUTS:
+        _LAYOUTS.popitem(last=False)
+    return _LAYOUTS[key]
+
+
+def _build_layout(cu, chunk_size, device):
+    """cu: cu_seqlens as a Python list."""
+    lens = [e - s for s, e in itertools.pairwise(cu)]
+    if cu[0] != 0 or min(lens) < 0:
         raise ValueError("cu_seqlens must start at 0 and never decrease")
+    chunks = [-(-n // chunk_size) for n in lens]
+    offsets = [0, *itertools.accumulate(chunks)]
     dst = None
-    if ragged:  # repeat_interleave, as empty sequences have no position 0
-        seq = torch.repeat_interleave(torch.arange(len(lens), device=lens.device), lens)
-        pos = torch.arange(last, device=lens.device) - cu_seqlens[seq]
-        dst = offsets[seq] * chunk_size + pos
-    return _Layout(last, num_chunks * chunk_size, offsets.int(), dst)
+    if any(n % chunk_size for n in lens):
+        lens_t = torch.tensor(lens, device=device)
+        seq = torch.repeat_interleave(torch.arange(len(lens), device=device), lens_t)
+        pos = torch.arange(cu[-1], device=device) - torch.tensor(cu, device=device)[seq]
+        dst = torch.tensor(offsets, device=device)[seq] * chunk_size + pos
+    seq_chunks = torch.tensor(offsets, dtype=torch.int32, device=device)
+    return _Layout(cu[-1], offsets[-1] * chunk_size, seq_chunks, dst)
 
 
-@functools.lru_cache(maxsize=64)
+def _packed_layout(cu_seqlens, chunk_size):
+    if torch.cuda.is_current_stream_capturing():  # .tolist() would sync
+        raise RuntimeError(
+            "mamba_chunk_scan_combined: packed sequences are not supported "
+            "inside CUDA graph capture"
+        )
+    cu = cu_seqlens.tolist()  # one host sync per call
+    key = ("packed", tuple(cu), chunk_size, cu_seqlens.device)
+    return _cached_layout(key, lambda: _build_layout(cu, chunk_size, cu_seqlens.device))
+
+
 def _uniform_layout(batch, seqlen, chunk_size, device):
-    """Layout of ``batch`` equal-length sequences, without a host sync."""
-    per_seq = -(-seqlen // chunk_size)
-    offsets = torch.arange(batch + 1, device=device, dtype=torch.int32) * per_seq
-    dst = None
-    if seqlen % chunk_size:
-        rows = torch.arange(batch, device=device)[:, None] * (per_seq * chunk_size)
-        dst = (rows + torch.arange(seqlen, device=device)).flatten()
-    return _Layout(batch * seqlen, batch * per_seq * chunk_size, offsets, dst)
+    cu = [b * seqlen for b in range(batch + 1)]
+    key = ("uniform", batch, seqlen, chunk_size, device)
+    return _cached_layout(key, lambda: _build_layout(cu, chunk_size, device))
 
 
 def _pad(t, layout):
@@ -643,13 +662,15 @@ def mamba_chunk_scan_combined(
             num_seqs, nheads, headdim, dstate, dtype=torch.float32
         )
     d_head = (
-        D.float() if D is not None and D.dim() == 1 else A.new_zeros(nheads).float()
+        D.float().contiguous()
+        if D is not None and D.dim() == 1
+        else A.new_zeros(nheads).float()
     )
 
     if cu is None:
         layout = _uniform_layout(batch, seqlen, chunk_size, x.device)
     else:
-        layout = _layout(cu, chunk_size)
+        layout = _packed_layout(cu, chunk_size)
     if layout.real_tokens != batch * seqlen:
         raise ValueError(f"cu_seqlens must end at seqlen={seqlen}")
     num_tokens = batch * seqlen

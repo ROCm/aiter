@@ -196,6 +196,11 @@ def build_chunk_cumsum(num_heads, chunk_size, block_h):
     return launch
 
 
+def chunk_cumsum_staged_lds_bytes(num_heads, chunk_size, block_h):
+    """LDS of one staged chunk_cumsum block: decay and dt rows of its heads."""
+    return 2 * min(block_h, num_heads) * chunk_size * 4
+
+
 def chunk_cumsum_staged_supported(num_heads, chunk_size, block_h):
     """The staged variant writes rows in block_h-wide stores."""
     return chunk_size % block_h == 0
@@ -216,6 +221,7 @@ def build_chunk_cumsum_staged(num_heads, chunk_size, block_h):
     ROWS = min(BH, H)  # heads handled per workgroup
     DT_OFF = ROWS * L * 4  # decay rows, then dt rows
     LDS_TOTAL = 2 * ROWS * L * 4
+    assert LDS_TOTAL == chunk_cumsum_staged_lds_bytes(H, L, BH)
 
     @fx.struct
     class SharedStorage:
@@ -391,6 +397,10 @@ def build_fwd_pass_state(
             and the state decay to apply before it (1 except on a chunk's first slab).
             """
             c, step = chunk_of(it), it % SPC
+            # The views are not allocation-bounded: an empty sequence's prologue
+            # load would address a chunk past either end. Its values go unused.
+            c = (c < num_chunks).select(c, num_chunks - 1)
+            c = (c < 0).select(fx.Int32(0), c)
             t0 = c * L + step * SL
             row0 = t0
             xv = []
