@@ -728,7 +728,12 @@ def _fwd_recurrence(
     mode = (rsolve_mode or _RSOLVE) if rsolve is not None else 0
     if mode == 3:
         assert fuse
-        kernel = compile_recurrence16(H, h0 is not None, fs is not None, chunks.varlen, bv)
+        # One LDS stage fits two workgroups on a CU: a win once the grid
+        # needs more than one round (a second barrier per chunk otherwise).
+        nbuf = _R16_NBUF or (1 if (V // bv) * N * H > _num_cus(dev) else 2)
+        kernel = compile_recurrence16(
+            H, h0 is not None, fs is not None, chunks.varlen, bv, nbuf=nbuf
+        )
     else:
         kernel = compile_recurrence(
             H, h0 is not None, fs is not None, chunks.varlen, bv, fuse,
@@ -1123,6 +1128,18 @@ _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 _RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
 # Off, rsolve 3 runs as 1.
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
+# compile_recurrence16 LDS stages, 1 / 2 (unset: by the grid size).
+_R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
+_NUM_CUS = {}
+
+
+def _num_cus(device):
+    n = _NUM_CUS.get(str(device))
+    if n is None:
+        n = _NUM_CUS[str(device)] = torch.cuda.get_device_properties(
+            device
+        ).multi_processor_count
+    return n
 
 
 _AFFINE_SEG_CACHE = {}

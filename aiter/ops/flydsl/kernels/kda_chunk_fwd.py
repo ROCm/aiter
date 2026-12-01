@@ -2196,6 +2196,7 @@ def compile_recurrence16(
     varlen: bool = False,
     bv: int = 64,
     num_xcds: int = 8,
+    nbuf: int = 2,
 ):
     """``compile_recurrence`` (fused output) with the state advanced every 16
     tokens, on the ``rsolve=3`` intra's outputs.
@@ -2208,6 +2209,9 @@ def compile_recurrence16(
     the tile's total (log2) on that row, and ``mx`` / ``Aqk`` hold only the
     diagonal 16x16 blocks, head-major ``[B * H, T, 16]`` (``compile_intra16``).
     No block below the diagonal is formed.
+
+    ``nbuf=1`` stages one chunk's tiles in LDS instead of two (a second
+    barrier per chunk), so two workgroups fit on a CU.
 
     Launch as ``compile_recurrence`` (``hs`` / ``vn`` unused).
     """
@@ -2238,7 +2242,8 @@ def compile_recurrence16(
     QG_OFF = BETA_OFF + BT * 4
     OS_OFF = QG_OFF + BT * LQ * 2
     BUF = OS_OFF + BT * LV * 2
-    assert 2 * BUF <= 160 * 1024, BUF
+    assert nbuf in (1, 2), nbuf
+    assert nbuf * BUF <= 160 * 1024, BUF
     NVV = BT * bv // 8 // NTH  # b128 o stores per thread
     NTR = 3 * NVT + NGT + 2 * NAD + MT + 1
     BF = fx.BFloat16
@@ -2246,7 +2251,7 @@ def compile_recurrence16(
 
     @fx.struct
     class Smem:
-        buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
+        buf: fx.Array[fx.Int32, nbuf * BUF // 4, 16]
 
     @flyc.kernel(name="kda_fwd_recurrence16_flydsl")
     def kernel(
@@ -2534,17 +2539,20 @@ def compile_recurrence16(
 
         for i, s in range(0, NT, 1, init=init):
             it = fx.Int32(i)
-            buf = (it % 2) * BUF
-            nbuf = BUF - buf
             st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
             tr = list(s[NS : NS + NTR])
             vf = [
                 mfma(fx.Vector(s[NS + NTR + mt], (4,), BF).bitcast(I16), eye, zeros4())
                 for mt in range_constexpr(MT)
             ]
-            flush(it - 1, nbuf, it > 0)
-            tile_store(tr, nbuf, it + 1)
-            nxt = tile_regs(it + 2) + tr[NTR - 1 - MT : NTR - 1]
+            if const_expr(nbuf == 2):
+                buf = (it % 2) * BUF
+                obuf = BUF - buf
+                flush(it - 1, obuf, it > 0)
+                tile_store(tr, obuf, it + 1)
+                nxt = tile_regs(it + 2) + tr[NTR - 1 - MT : NTR - 1]
+            else:
+                buf = 0
             t0 = it * BT
             for ti in range_constexpr(MT):
                 sb = [st[ks].to(BF).bitcast(I16) for ks in range_constexpr(NS)]
@@ -2596,9 +2604,15 @@ def compile_recurrence16(
                         lptr(buf + OS_OFF + ((ti * 16 + l4 * 4 + p) * LV + cl) * 2, BF),
                     )
             gpu.barrier()
+            if const_expr(nbuf == 1):
+                flush(it, 0, True)
+                tile_store(tr, 0, it + 1)
+                nxt = tile_regs(it + 2) + tr[NTR - 1 - MT : NTR - 1]
+                gpu.barrier()
             res = yield st + nxt
-        last_c = NT - 1
-        flush(last_c, (last_c % 2) * BUF, NT > 0)
+        if const_expr(nbuf == 2):
+            last_c = NT - 1
+            flush(last_c, (last_c % 2) * BUF, NT > 0)
         if const_expr(store_fs):
             fin = _results(res, NS + NTR + MT)[:NS]
             fs3 = _bview(fs, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
