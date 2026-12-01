@@ -52,8 +52,8 @@ Real examples: PR#5708 narrowed `enable_bias` from `_needs_swiglu_bias_support()
 
 **A5 — Tuned/untuned rows changed on one side only** ⚠️
 A PR that adds tuned rows for some shapes should add the same untuned input rows; one that removes rows on one side should remove them on the other (or say why not).
-**Evidence:** `$WORK/tuning_coverage.txt` lists, per name-paired CSV, the PR's added/removed rows that have no counterpart: `TUNED_NOT_IN_UNTUNED`, `UNTUNED_NOT_IN_TUNED`, `TUNED_REMOVED_UNTUNED_KEPT`, `UNTUNED_REMOVED_TUNED_KEPT`. `CHECKED` = pair matched; `UNPAIRED`/`NOT_CHECKED` = not compared; `SKIPPED:` = the helper failed.
-FP self-check: the helper is best-effort. Confirm against `pr.diff` and `head/` that the row is not in another tuned file the runtime merges or a shared untuned input (an `[also at head in ...]` hint usually means a move), and never flag rows the PR did not touch.
+**Evidence:** `$WORK/tuning_coverage.txt` lists, per name-paired CSV, the PR's added/removed rows that have no counterpart: `TUNED_NOT_IN_UNTUNED`, `UNTUNED_NOT_IN_TUNED`, `TUNED_REMOVED_UNTUNED_KEPT`, `UNTUNED_REMOVED_TUNED_KEPT`. `UNPAIRED`/`NOT_CHECKED` = not compared; `SKIPPED:` = the helper failed.
+FP self-check: the helper is a hint. Confirm against `pr.diff` and `head/` that the row is not a rename or move, not in another tuned file the runtime merges, and not in a shared untuned input; never flag rows the PR did not touch.
 → `⚠️ A5: [file:line] [adds/removes] workload [key] without the matching [untuned/tuned] row in [paired file] — update the paired CSV or explain`
 
 ---

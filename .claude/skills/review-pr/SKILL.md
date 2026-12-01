@@ -53,19 +53,18 @@ so what follows is the map, not the manual.**
 | `reviewers.txt` | this PR's reviewers + the changed paths' authors — the Step 7.8 routing roster | a design question routed to someone who has never touched the code |
 | `evidence.txt` | how a removed guard is handled on head — **only written when a guard or signature changed** | prose telling you to grep was read and not acted on (#5143) |
 
-A `SKIPPED:` artifact means that axis or file was **not checked** —
-say so rather than reading silence as clean. A forensic that ran and found nothing says so
-in words.
+A `SKIPPED:` artifact means that axis was **not checked** — say so rather than reading
+silence as clean. A forensic that ran and found nothing says so in words.
 
 **Tuning workload coverage (A5):** when a PR adds tuned rows for some shapes it should
 add the same rows to the paired untuned CSV, and when it removes rows on one side it should
-remove them on the other. `tuning_coverage.txt` is a best-effort helper for that judgement:
-it pairs tuned/untuned CSVs by file name, compares only the rows this PR adds or removes,
-and lists the four mismatch kinds (`TUNED_NOT_IN_UNTUNED`, `UNTUNED_NOT_IN_TUNED`,
-`TUNED_REMOVED_UNTUNED_KEPT`, `UNTUNED_REMOVED_TUNED_KEPT`). It does not know about
-runtime-merged tuned files or shared inputs, so read `pr.diff` before firing: a hint such
-as `[also at head in ...]` usually means a move, and `UNPAIRED`/`NOT_CHECKED` lines are
-for you to judge, not findings. Never flag legacy rows the PR did not touch.
+remove them on the other. `tuning_coverage.txt` is a hint for that judgement: it pairs
+tuned/untuned CSVs by file name, compares only the rows this PR adds or removes, and lists
+the four mismatch kinds (`TUNED_NOT_IN_UNTUNED`, `UNTUNED_NOT_IN_TUNED`,
+`TUNED_REMOVED_UNTUNED_KEPT`, `UNTUNED_REMOVED_TUNED_KEPT`). It does not model renames,
+moves between tuned files, runtime-merged tuned files or shared inputs, so confirm each
+line in `pr.diff` before firing. `UNPAIRED`/`NOT_CHECKED` lines are for you to judge, not
+findings. Never flag legacy rows the PR did not touch.
 
 **Read `$WORK/rules_expanded.txt` — it is the full text of exactly the rules in
 `$WORK/rules.txt`, and it is the rule list for this review.** They are derived from paths, added/deleted
@@ -417,8 +416,7 @@ happen; go back to it rather than reporting.**
 # Then write the card to $WORK/card.md and run the remaining gates against it. The four gates
 # above check that the work happened; the card gate checks that the card reports THAT work.
 "$SKILLS_ROOT/review-pr/triage.py" card "$WORK/card.md" "$WORK/verdicts.txt" \
-  "$WORK/ai_diagnostic.txt" "$WORK/answers.txt" "$WORK/pr.diff" "$WORK/late_findings.txt" \
-  "$WORK/tuning_coverage.txt" || {
+  "$WORK/ai_diagnostic.txt" "$WORK/answers.txt" "$WORK/pr.diff" "$WORK/late_findings.txt" || {
   echo "a finding in the card is not nailed down — fix or drop it before reporting" >&2
   exit 1
 }

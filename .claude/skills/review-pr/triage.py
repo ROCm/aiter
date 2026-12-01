@@ -1060,15 +1060,7 @@ def derive(files, title="", raw_diff=""):
                 for p, f in files.items())
     if repin:
         hit("submodule-repin", "HK20")
-    def _is_tuning_toml(p):
-        pl = p.lower()
-        return pl.endswith(".toml") and (
-            "tuned" in pl
-            or any(part in {"config", "configs", "model_configs", "tuning"}
-                   for part in pathlib.PurePosixPath(pl).parts)
-        )
-    if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg"))
-                     or (p.endswith(".toml") and not _is_tuning_toml(p))
+    if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg", ".toml"))
                      or "/docs/" in p for p in paths):
         return t or [("infra-only", "NONE")]
     # Pure submodule / version-pointer bump: subproject commit lines and nothing else
@@ -1088,8 +1080,7 @@ def derive(files, title="", raw_diff=""):
     if re.search(r"tl\.constexpr", add) or re.search(r"['\"]gfx\d+['\"]", add):
         hit("new-routing-value", "A4 B4 C4")
     if any(p.endswith((".csv", ".yaml", ".yml")) or
-           (p.endswith(".json") and ("config" in p or "tuned" in p or "tuning" in p)) or
-           _is_tuning_toml(p) for p in paths):
+           (p.endswith(".json") and ("config" in p or "tuned" in p)) for p in paths):
         hit("tuning-config", "D3 HK4 A5")
     if re.search(r"^\s*(el)?if .*(dtype|arch|layout|quant|backend|activation)", add, re.M):
         hit("dispatch-change", "A4 B1 B3 B4 A3")
@@ -1500,7 +1491,7 @@ def expected_rules(rules_text):
 # boundary, `gemm_a8w8_blockscale_cktile_common.cuh` matched as `...common.cu`, a file the
 # PR changes read as one it does not. `=` belongs in the class because tuned-config names
 # carry it -- `gfx1201-GEMM-A8W8_BLOCKSCALE-N=1024-K=1024.json` matched as `1024.json`.
-CITATION = re.compile(r"([\w./=-]+\.(?:cuh|hpp|yaml|yml|json|toml|csv|cpp|hip|py|cu|cc|co|h|md|sh))"
+CITATION = re.compile(r"([\w./=-]+\.(?:cuh|hpp|yaml|yml|json|csv|cpp|hip|py|cu|cc|co|h|md|sh))"
                       r"(?![\w])(?::(\d+))?")
 
 
@@ -2371,27 +2362,8 @@ def backdated_artifacts(*paths):
     return out
 
 
-# Only the helper's mismatch blocks are evidence. CHECKED / UNPAIRED / NOT_CHECKED and
-# SKIPPED: lines name the same files but say "matched" or "not compared"; letting them
-# back a card finding would turn "nothing found" into support for one.
-COVERAGE_FINDING_TAGS = ("TUNED_NOT_IN_UNTUNED ", "UNTUNED_NOT_IN_TUNED ",
-                         "TUNED_REMOVED_UNTUNED_KEPT ", "UNTUNED_REMOVED_TUNED_KEPT ")
-
-
-def _coverage_findings(text):
-    kept, inside = [], False
-    for line in (text or "").splitlines():
-        if line.startswith(COVERAGE_FINDING_TAGS):
-            inside = True
-        elif not line.startswith("  "):
-            inside = False
-        if inside:
-            kept.append(line)
-    return "\n".join(kept)
-
-
 def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_text,
-               late_text="", answers_path=None, tuning_coverage_text=""):
+               late_text="", answers_path=None):
     """Every finding in the card must trace back to something already adjudicated.
 
     The three gates before this one check that the work happened. None of them checks
@@ -2421,8 +2393,7 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
                                        and re.search(rf"(?<![\w/]){re.escape(p)}(?![\w/])",
                                                      m.group(2))]
     backing = _fold_punct((verdicts_text or "") + "\n" + (diagnostic_text or "")
-                          + "\n" + (answers_text or "")
-                          + "\n" + _coverage_findings(tuning_coverage_text))
+                          + "\n" + (answers_text or ""))
     problems = []
     findings = []
     for line in (card_text or "").splitlines():
@@ -2465,7 +2436,7 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
             # `torch.cu` and `x.contiguous.cuda()` as `x.contiguous.cu`. Those are the
             # two most ordinary words in a HIP review, so the gate produced a citation
             # complaint about a path nobody wrote.
-            r"([\w./=-]+\.(?:cuh|hpp|yaml|yml|json|toml|csv|cpp|hip|py|cu|cc|co|h|md|sh)(?![\w]))",
+            r"([\w./=-]+\.(?:cuh|hpp|yaml|yml|json|csv|cpp|hip|py|cu|cc|co|h|md|sh)(?![\w]))",
             text)]
         def _is_touched(c):
             # NOT lstrip("./"): it strips every leading dot and slash, so
@@ -2771,7 +2742,7 @@ if __name__ == "__main__":
               "       triage.py refutations <refutations.txt> <diff> <card.md>\n"
               "       triage.py independent <independent.txt> <card.md>\n"
               "       triage.py design <design.txt> <card.md> <reviewers.txt> <pr_meta.json> [diff]\n"
-              "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings] [tuning_coverage]", file=sys.stderr)
+              "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
         raise SystemExit(2)
 
     if mode == "independent":
@@ -2909,8 +2880,7 @@ if __name__ == "__main__":
             raise SystemExit(1)
         findings, problems = audit_card(_read(2), _read(3), _read(4), _read(5), _read(6),
                                         _read(7),
-                                        sys.argv[5] if len(sys.argv) > 5 else None,
-                                        _read(8))
+                                        sys.argv[5] if len(sys.argv) > 5 else None)
         if not findings and not problems:
             print("CARD: no findings, and no verdict fired")
             raise SystemExit(0)
