@@ -62,6 +62,7 @@ import sys
 import time
 import zlib
 from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager
 from unittest import mock
 
@@ -78,6 +79,7 @@ from aiter.aot.flydsl.common import (
     replay_env,
     resolve_target_arch,
     run_jobs_parallel,
+    shared_worker_slots,
     worker_waves,
 )
 from aiter.aot.flydsl.replay import requested_kernels
@@ -91,6 +93,11 @@ DEFAULT_CSVS = [
     AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
     AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
 ]
+# The runtime serves the shapes of this table with its rows only under the switch
+# (get_2stage_cfgs). The test of _flydsl_stage2_fp8_enabled, without importing
+# aiter.ops.flydsl in this process.
+if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
+    DEFAULT_CSVS.append(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
 MOE_AOT_ARCH_DEFAULT = "gfx950"
 
 _ROW_FIELDS = (
@@ -151,9 +158,11 @@ def _is_grouped(row: dict) -> bool:
 def _reaches_flydsl(row: dict) -> bool:
     kernel1 = (row.get("kernelName1") or "").strip()
     kernel2 = (row.get("kernelName2") or "").strip()
-    # A cktile stage1 finishes with a FlyDSL activation epilogue.
+    # A cktile stage1 finishes with a FlyDSL activation epilogue. An impl__
+    # row is a whole-graph backend (fused_moe_gfx942) that launches FlyDSL
+    # kernels itself, so its name does not start with flydsl_.
     return (
-        kernel1.startswith(("flydsl_", "cktile_"))
+        kernel1.startswith(("flydsl_", "cktile_", "impl__flydsl_"))
         or kernel2.startswith("flydsl_")
         or _is_grouped(row)
     )
@@ -456,6 +465,13 @@ def _replay(job: dict) -> None:
         linear_beta=job["linear_beta"],
         quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
+    if _is_grouped(job):
+        # Replay above skips the post-GEMM2 RMSNorm
+        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import (
+            preload_rmsnorm_gfx1250,
+        )
+
+        preload_rmsnorm_gfx1250(_int(job["model_dim"]), row_map=True)
 
 
 @contextmanager
@@ -689,10 +705,17 @@ def _replay_arch(jobs: list[dict], arch: str) -> int:
     return failed + probes_failed
 
 
-def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int:
+def run(
+    csv_paths: list[str],
+    *,
+    edges: bool = True,
+    check: bool = False,
+    prepared: Callable[[], None] | None = None,
+) -> int:
     """Replay every FlyDSL row of ``csv_paths`` whose arch ``GPU_ARCHS`` names
     (every row when it names none), one process per arch. Returns the number of
-    archs whose replay failed."""
+    archs whose replay failed. ``prepared`` is called once the C++ modules the
+    replays import are built, before the first replay starts."""
     jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
     targets = aot_target_archs()
     available = [job_arch(job) for job in jobs]
@@ -750,19 +773,24 @@ def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int
             )
         command = [sys.executable, "-c", prepare]
         subprocess.run(command, env=replay_env(arch), check=True)
+    if prepared is not None:
+        prepared()
     failed = 0
-    for wave in worker_waves(workers, jobs_per_arch):
-        replays = []
-        for arch, share in wave.items():
-            command = [sys.executable, "-m", "aiter.aot.flydsl.moe", "--arch", arch]
-            command += ["--csv"]
-            command += csv_paths
-            if not edges:
-                command.append("--row-tokens-only")
-            if check:
-                command.append("--check")
-            replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
-        failed += sum(replay.wait() != 0 for replay in replays)
+    # The archs' pools share the budget worker by worker, so that an arch that
+    # finishes leaves its workers to the others.
+    with shared_worker_slots(workers):
+        for wave in worker_waves(workers, jobs_per_arch):
+            replays = []
+            for arch, share in wave.items():
+                command = [sys.executable, "-m", "aiter.aot.flydsl.moe"]
+                command += ["--arch", arch, "--csv"]
+                command += csv_paths
+                if not edges:
+                    command.append("--row-tokens-only")
+                if check:
+                    command.append("--check")
+                replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
+            failed += sum(replay.wait() != 0 for replay in replays)
     return failed
 
 
@@ -827,7 +855,10 @@ def main():
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     total_t0 = time.time()

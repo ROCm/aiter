@@ -25,7 +25,7 @@ from aiter import (
 from aiter import (
     fused_norm_rope_attn_rope_cast_bf16 as public_bf16,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.fused_norm_rope_attn_rope_cast import (
     _fused_norm_rope_attn_rope_cast_bf16_fwd as fused_norm_rope_attn_rope_cast_fwd,
 )
@@ -1612,6 +1612,72 @@ def check_mid_batch_attention_capacity(tokens, heads, capacity, mode):
     )
 
 
+def check_h64_split_pair_reduce(tokens, mode, layout):
+    # Two-way H64 decode can reduce each CTA pair inside the attention kernel.
+    # It must match the separate reduction bit for bit and leave its flags zero.
+    kwargs, _ = two_source_inputs(64, layout, mode, wide=True)
+    selected = (torch.arange(tokens, device="cuda") + 5) % kwargs["q"].shape[0]
+    q = kwargs["q"]
+    kwargs["q"] = q.view(torch.uint8).index_select(0, selected).view(q.dtype)
+    kwargs["positions"] = kwargs["positions"].index_select(0, selected)
+    for source in ("prefix", "extend"):
+        ptr = kwargs[f"kv_indptr_{source}"].tolist()
+        ids = kwargs[f"kv_indices_{source}"]
+        rows = [ids[ptr[i] : ptr[i + 1]] for i in selected.tolist()]
+        ids, ptr = csr(rows, torch.int32, 2**31 - 1)
+        kwargs[f"kv_indices_{source}"] = ids
+        kwargs[f"kv_indptr_{source}"] = ptr
+    stats = torch.empty((tokens, 64), device="cuda")
+    kwargs.update(num_splits=2, max_logits=stats, lse=torch.empty_like(stats))
+    with patch(
+        "aiter.ops.fused_norm_rope_attn_rope_cast._stream_split_flags",
+        return_value=None,
+    ):
+        reference = [x.clone() for x in fused_v41(**kwargs)]
+    # 128-byte aligned flags with sentinels on both sides.
+    storage = torch.full(
+        (tokens * 32 + 64,), 0x5A5A5A5A, device="cuda", dtype=torch.int32
+    )
+    flags = storage[32:-32]
+    flags.zero_()
+
+    def check(outputs):
+        for value, ref in zip(outputs, reference):
+            torch.testing.assert_close(
+                value.view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0
+            )
+        assert not bool(flags.any())
+        assert bool((storage[:32] == 0x5A5A5A5A).all())
+        assert bool((storage[-32:] == 0x5A5A5A5A).all())
+
+    with patch(
+        "aiter.ops.fused_norm_rope_attn_rope_cast._fused_norm_rope_attn_rope_cast_fwd",
+        wraps=fused_v41_fwd,
+    ) as native:
+        for _ in range(3):
+            check(fused_v41(**kwargs, split_flags=flags))
+            assert native.call_args.args[23] is flags
+        # Default flags are cached per (device, stream).
+        check(fused_v41(**kwargs))
+        if tokens > 48:
+            assert native.call_args.args[23] is not None
+    outputs = fused_v41(**kwargs, split_flags=flags)
+    kwargs.update(out=outputs[0], out_scale=outputs[1], split_flags=flags)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_v41(**kwargs)
+    for _ in range(3):
+        for value in outputs:
+            value.view(torch.uint8).fill_(255)
+        graph.replay()
+        torch.cuda.synchronize()
+        check(outputs)
+    with _raises(RuntimeError, match="split_flags"):
+        fused_v41(**dict(kwargs, split_flags=flags[: tokens * 32 - 1]))
+    with _raises(RuntimeError, match="split_flags"):
+        fused_v41(**dict(kwargs, split_flags=flags.float()))
+
+
 def check_h64_large_prefill_capacity(tokens, capacity, mode, layout, valid_indices):
     # Spare CSR allocation must not turn padding into attended keys at the route boundary.
     _check_shared_kv_wave_boundary(
@@ -2033,7 +2099,7 @@ def test_fused_norm_rope_attn_rope_cast(
         tensor = args[key]
         if tensor is not None:
             nbytes += tensor.numel() * tensor.element_size()
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime_for_device()}
     for name, fn in candidates.items():
         out, us = run_perftest(fn, testGraph=True, num_rotate_args=1)
         actual = dequantize(*out[:2]).to(dtypes.fp32)
@@ -2525,8 +2591,30 @@ def check_raw_q_dtype_contract(direct):
         (fused_v41_fwd if direct else fused_v41)(**kwargs)
 
 
+def check_public_support_query():
+    kwargs, _ = two_source_inputs()
+    q = kwargs["q"]
+    supports = public_v41.__globals__["is_fused_norm_rope_attn_rope_cast_supported"]
+    assert supports(
+        q.shape[1],
+        q.shape[2],
+        q_dtype=q.dtype,
+        cos_dtype=kwargs["cos"].dtype,
+        sin_dtype=kwargs["sin"].dtype,
+        rope_dim=kwargs["cos"].shape[-1] * 2,
+        device=q.device,
+    )
+    # The public entry must consult the exported query before launching.
+    with patch.dict(
+        public_v41.__globals__,
+        {"is_fused_norm_rope_attn_rope_cast_supported": lambda *a, **kw: False},
+    ), _raises(ValueError, match="two-source FP8 attention requires"):
+        public_v41(**kwargs)
+
+
 def run_contract_checks():
     """Run every correctness case during the same direct invocation used by CI."""
+    check_public_support_query()
     bf16_outputs = ("out", "out_scale", "max_logits", "lse")
     bf16_inputs = (
         "q",
@@ -3029,6 +3117,14 @@ def run_contract_checks():
             ],
         ),
         (
+            check_h64_split_pair_reduce,
+            [
+                ("layout", ["interleaved", "padded"]),
+                ("mode", ["raw", "rotated", "norm"]),
+                ("tokens", [48, 49, 64, 66, 96, 128, 200, 512]),
+            ],
+        ),
+        (
             check_mid_batch_attention_capacity,
             [
                 ("mode", ["raw"]),
@@ -3131,7 +3227,10 @@ def run_contract_checks():
 
 
 def main():
-    if not torch.cuda.is_available() or get_gfx() not in SUPPORTED_GFX:
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime_for_device() not in SUPPORTED_GFX
+    ):
         aiter.logger.warning("fused_norm_rope_attn_rope_cast requires gfx950; skipping")
         return
     parser = argparse.ArgumentParser(
