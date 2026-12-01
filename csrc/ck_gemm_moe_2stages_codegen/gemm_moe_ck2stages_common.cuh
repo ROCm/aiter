@@ -290,10 +290,12 @@ void ck_moe_stage2_gemm(const hipStream_t& stream,
     static constexpr ck::index_t CShuffleNXDLPerWave =
         ck::is_same_v<B0DataType, I4> ? 2 : NXDLPerWave;
     static constexpr ck::index_t EVec = 2;
-    // Each lane must write a single EVec-wide pair per row: a wider slice per lane splits every
-    // 64-byte output atomic into partial ones.
+    // Each lane writes one EVec-wide pair per row, so every 64-byte output atomic is full.
+    // 64-column tiles keep their original layout.
     static constexpr ck::index_t CShuffleNLane =
-        ck::is_same_v<B0DataType, I4> ? 32 : CShuffleNXDLPerWave * NWaves * MNPerXDL / EVec;
+        ck::is_same_v<B0DataType, I4> ? 32
+        : NPerBlock == 64             ? NPerBlock / 2 / NXDLPerWave
+                                      : CShuffleNXDLPerWave * NWaves * MNPerXDL / EVec;
     static constexpr ck::index_t CShuffleMLane = BLOCKSIZE / CShuffleNLane;
     // Note: some fp8 instances didn't compile with AK1/BK1=16
     static constexpr ck::index_t K1 =
