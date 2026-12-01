@@ -13,8 +13,12 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from aiter import dtypes
+from aiter.dist import communication_op, parallel_state
+from aiter.dist.ar_rms_group_quant import AR_RMS_GROUP_QUANTS
 from aiter.dist.device_communicators import communicator_cuda as cc
 from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+from aiter.ops.enum import QuantType
 
 CALLS = torch.zeros(2 * 8192 + 1, dtype=torch.int32)  # all_reduce_init(4 MiB)
 CAP = cc._GLUON_AR_NORM_MAX_TOKENS
@@ -177,7 +181,7 @@ def test_mxfp8_route(m, n, gluon, expected):
     ca = SimpleNamespace(
         disabled=False,
         _lamport_max_bytes=8 << 20,
-        lamport_fused_ar_rms_mxfp8=Mock(return_value=out),
+        lamport_fused_ar_rms_group_quant=Mock(return_value=out),
     )
     ca.should_lamport_ar_rms = MethodType(CustomAllreduce.should_lamport_ar_rms, ca)
     comm = SimpleNamespace(
@@ -191,12 +195,78 @@ def test_mxfp8_route(m, n, gluon, expected):
     with patch(
         "aiter.ops.triton.comms.all_reduce.all_reduce_rmsnorm_mxfp8_quant", gluon_op
     ), patch("aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)) as quant:
-        cc.CudaCommunicator.fused_allreduce_rmsnorm_mxfp8_quant(
-            comm, x, x, weight, 1e-6
+        cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
+            comm, x, x, weight, 1e-6, "mxfp8"
         )
     taken = {
         "gluon": gluon_op.called,
-        "lamport": ca.lamport_fused_ar_rms_mxfp8.called,
+        "lamport": ca.lamport_fused_ar_rms_group_quant.called,
         "split": quant.called and comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
+    if expected == "lamport":
+        spec = ca.lamport_fused_ar_rms_group_quant.call_args.args[4]
+        assert spec == AR_RMS_GROUP_QUANTS["mxfp8"]
+    if expected == "split":
+        kwargs = quant.call_args.kwargs
+        assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
+
+
+@pytest.mark.parametrize(
+    "quant_type,quant_dtype,expected",
+    [
+        # Each supported pair, in every spelling the API takes.
+        ("per_token", None, "per_token"),
+        ("fp8", None, "per_token"),
+        (QuantType.per_Token, None, "per_token"),
+        (QuantType.per_Token, dtypes.fp8, "per_token"),
+        ("per_group", None, "per_group"),
+        ("per_1x128", dtypes.fp8, "per_group"),
+        (QuantType.per_1x128, None, "per_group"),
+        ("per_1x32", None, "mxfp4"),  # FP4: what per_1x32 meant before quant_dtype
+        ("mxfp4", None, "mxfp4"),
+        (QuantType.per_1x32, dtypes.fp4x2, "mxfp4"),
+        (QuantType.per_1x32, dtypes.fp8, "mxfp8"),
+        (QuantType.per_1x32.value, dtypes.fp8, "mxfp8"),
+        ("per_1x32", dtypes.fp8, "mxfp8"),
+        ("MXFP8", None, "mxfp8"),
+        ("mxfp8", dtypes.fp8, "mxfp8"),
+        # A format name and another element type; pairs no route takes; names
+        # the fused op does not take.
+        ("mxfp8", dtypes.fp4x2, ValueError),
+        ("fp8", dtypes.fp4x2, ValueError),
+        (QuantType.per_Token, dtypes.fp4x2, ValueError),
+        (QuantType.per_1x128, dtypes.fp4x2, ValueError),
+        ("per_1x32", torch.bfloat16, ValueError),
+        ("nvfp4", None, ValueError),
+        (QuantType.No, None, ValueError),
+    ],
+)
+def test_quant_type_and_dtype_pick_one_route(quant_type, quant_dtype, expected):
+    pick = communication_op._canonical_fused_ar_rms_quant_type
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            pick(quant_type, quant_dtype)
+    else:
+        assert pick(quant_type, quant_dtype) == expected
+
+
+def test_each_group_quant_route_is_its_pair():
+    """A group quant's spec and the (granularity, element type) pair the public API
+    maps to it say the same: per_1xN with N its group size, the same element type."""
+    quants = communication_op._FUSED_AR_RMS_QUANTS
+    pairs = {route: pair for pair, route in quants.items()}
+    for key, spec in AR_RMS_GROUP_QUANTS.items():
+        granularity, quant_dtype = pairs[key]
+        assert granularity == f"per_1x{spec.group_size}"
+        assert quant_dtype == spec.quant_dtype
+
+
+def test_the_group_quant_fake_follows_its_spec():
+    x = torch.zeros((5, 6144), dtype=torch.bfloat16)
+    out, res_out, scale = parallel_state.fused_allreduce_rmsnorm_group_quant_fake(
+        x, x, torch.ones(6144, dtype=torch.bfloat16), 1e-6, "tp", "mxfp8"
+    )
+    assert (out.shape, out.dtype) == (x.shape, dtypes.fp8)
+    assert (res_out.shape, res_out.dtype) == (x.shape, x.dtype)
+    assert (scale.shape, scale.dtype) == ((5, 6144 // 32), dtypes.fp8_e8m0)

@@ -388,10 +388,18 @@ def _dispatch_worker(rank, init_method):
                 "all_reduce_rmsnorm_mxfp8_quant",
                 wraps=plain.all_reduce_rmsnorm_mxfp8_quant,
             ) as op, patch.object(
-                ca, "lamport_fused_ar_rms_mxfp8", wraps=ca.lamport_fused_ar_rms_mxfp8
+                ca,
+                "lamport_fused_ar_rms_group_quant",
+                wraps=ca.lamport_fused_ar_rms_group_quant,
             ) as lamport:
                 outs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
-                    xs[rank], res, w, EPS, quant_type="mxfp8", gemma_norm=True
+                    xs[rank],
+                    res,
+                    w,
+                    EPS,
+                    quant_type=aiter.QuantType.per_1x32,
+                    quant_dtype=dtypes.fp8,
+                    gemma_norm=True,
                 )
             if gluon:
                 y, res_out = all_reduce_rmsnorm_per_token_quant(

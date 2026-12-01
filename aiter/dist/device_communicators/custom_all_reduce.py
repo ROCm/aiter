@@ -32,11 +32,12 @@ from torch.distributed import ProcessGroup
 # from vllm import _custom_ops as ops
 import aiter as ops
 from aiter import logger
+from aiter.dist.ar_rms_group_quant import ArRmsGroupQuant, group_quant_scale_shape
 from aiter.dist.parallel_state import in_the_same_node_as
 from aiter.dist.utils import env_flag
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.sp_head_exchange import all_to_all as a2a_op
-from aiter.utility.dtypes import fp8, fp8_e8m0
+from aiter.utility.dtypes import fp8
 
 from .flydsl_backends import (
     FlyDSLAllReduceRMSNorm,
@@ -2666,24 +2667,30 @@ class CustomAllreduce:
             return out, res_out, scale_out, bf16_out
         return out, res_out, scale_out
 
-    def lamport_fused_ar_rms_mxfp8(
+    def lamport_fused_ar_rms_group_quant(
         self,
         inp: torch.Tensor,
         res_inp: torch.Tensor,
         w: torch.Tensor,
         eps: float,
+        quant: ArRmsGroupQuant,
         gemma_norm: bool = False,
     ):
-        """lamport_fused_ar_rms with an MXFP8 out in the same kernel.
+        """lamport_fused_ar_rms with a group-quant out in the same kernel.
 
-        Returns (out, residual_out, scale): E4M3 out and row-major E8M0
-        scales (rows, hidden / 32), the bytes of lamport_fused_ar_rms followed
-        by per_1x32_mx_quant_hip. Check should_lamport_ar_rms first.
+        Returns (out, residual_out, scale): ``quant.quant_dtype`` out and
+        row-major ``quant.scale_dtype`` scales (rows, hidden / group_size), the
+        bytes of lamport_fused_ar_rms followed by that quant. The kernel has the
+        MXFP8 epilogue (group 32, E4M3 values, E8M0 scales: the bytes of
+        per_1x32_mx_quant_hip); its C++ entry rejects other scales. Check
+        should_lamport_ar_rms first.
         """
-        out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
+        out = torch.empty(inp.shape, dtype=quant.quant_dtype, device=inp.device)
         res_out = torch.empty_like(inp)
         scale = torch.empty(
-            inp.shape[:-1] + (inp.shape[-1] // 32,), dtype=fp8_e8m0, device=inp.device
+            group_quant_scale_shape(quant, inp.shape),
+            dtype=quant.scale_dtype,
+            device=inp.device,
         )
         ops.fused_allreduce_rmsnorm_quant_lamport_gfx1250(
             self._ptr,
