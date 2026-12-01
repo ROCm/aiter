@@ -2657,6 +2657,61 @@ def test_relu2_rejects_unsupported_quant_configs():
     )
 
 
+def test_relu2_stage1_rejects_unsafe_args():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    E, model_dim, inter_dim, topk, token = 4, 128, 64, 2, 8
+    w1 = torch.randn(E, inter_dim, model_dim, dtype=torch.bfloat16, device=device)
+    w2 = torch.randn(E, model_dim, inter_dim, dtype=torch.bfloat16, device=device)
+    hidden_states = torch.randn(token, model_dim, dtype=torch.bfloat16, device=device)
+    sorted_token_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    sorted_expert_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    num_valid_ids = torch.tensor([token * topk], dtype=torch.int32, device=device)
+
+    def make_out(width):
+        return torch.empty(token * topk, width, dtype=torch.bfloat16, device=device)
+
+    # sorted_weights must be rejected for Relu2, regardless of output shape.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim),
+            topk,
+            sorted_weights=torch.ones(token * topk, dtype=torch.float32, device=device),
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 + sorted_weights, none raised"
+        )
+    except ValueError:
+        pass
+
+    # A gated-style half-width output buffer must be rejected for Relu2.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim // 2),
+            topk,
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 with undersized output, none raised"
+        )
+    except ValueError:
+        pass
+
+    aiter.logger.info("moe_2stage: Relu2 stage1 unsafe-args rejection test passed")
+
+
 def test_swiglu_mxfp4_nonsplit_nobias_dispatch():
     if get_gfx() != "gfx950":
         aiter.logger.info(
