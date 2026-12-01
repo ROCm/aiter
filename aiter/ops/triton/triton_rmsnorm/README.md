@@ -29,6 +29,7 @@ out, residual_out = op(x, residual, weight, eps, scale)   # fp8 e4m3fn out
 ```
 
 Requirements:
+- `residual` and `weight` identical on all ranks, as in tensor parallelism. Two-shot mode adds the owner's residual before rounding once and sends the result to every rank, so different residuals per rank would give a mixed `residual_out`. `TL2_CHECK_REPLICATED=1` checks this on every eager call (debug only, slow).
 - bf16 input; hidden a power of 2 from 512 to 16384; up to `max_rows` rows; 2, 4 or 8 GPUs.
 - The inbox is about 193 MB per GPU at H=8192 with 2048 rows.
 
@@ -36,8 +37,9 @@ Requirements:
 |---|---|
 | `tl_lamport2.py` | the op and both kernels |
 | `csrc/lamport_ipc.cpp` | uncached IPC inbox (`hipExtMallocWithFlags` + hipIpc), JIT-built into `~/.aiter/triton_rmsnorm/torch-<version>/` (`TRITON_RMSNORM_BUILD_DIR` overrides) |
-| `test_tl_lamport2.py` | correctness: one-shot and two-shot, uneven parts, modes alternating back to back, graph replay with new data; bf16 and fp8 |
 | `bench_lam2.py` | graph-replay latency vs CAR + norm, aiter fused and RCCL + norm |
+
+Test: `op_tests/multigpu_tests/triton_test/test_triton_rmsnorm.py`, in the multi-GPU CI suite. It covers correctness for one-shot and two-shot, uneven parts, modes alternating back to back, and graph replay with new data, in bf16 and fp8; and the replicated-residual check. It runs on 2 and 4 GPUs, as a script or with pytest.
 
 ## Results (2026-11-17)
 
@@ -87,8 +89,7 @@ Breakdown, bf16:
 
 ```bash
 cd aiter/ops/triton/triton_rmsnorm && export HIP_VISIBLE_DEVICES=0,1,2,3
-torchrun --nproc_per_node=4 test_tl_lamport2.py                       # PASS
-ROWS=1,3,5,7,33,100,1027,2 torchrun --nproc_per_node=4 test_tl_lamport2.py
+python3 ../../../../op_tests/multigpu_tests/triton_test/test_triton_rmsnorm.py   # or: python3 -m pytest -q <same file>
 PROVIDERS=lam2 ROWS=1,64,512 torchrun --nproc_per_node=4 bench_lam2.py
 PROVIDERS=car,car_fused ROWS=1,64,512 python3 bench_lam2.py
 ```

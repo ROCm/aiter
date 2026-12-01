@@ -24,6 +24,7 @@ per-tensor fp8 out), CALLS (10), REPLAYS (50), TRIALS (3). On some ROCm
 stacks a process looping over many sizes hung or crashed: run one provider,
 or one row count, per process if that happens.
 """
+
 import contextlib
 import os
 
@@ -33,7 +34,9 @@ import torch.multiprocessing as mp
 
 W = int(os.environ.get("WORLD", "4"))
 H = int(os.environ.get("H", "8192"))
-ROWS = [int(r) for r in os.environ.get("ROWS", "1,4,16,64,128,256,512,1024,2048").split(",")]
+ROWS = [
+    int(r) for r in os.environ.get("ROWS", "1,4,16,64,128,256,512,1024,2048").split(",")
+]
 PROVIDERS = os.environ.get("PROVIDERS", "lam2").split(",")
 FP8 = os.environ.get("FP8", "0") == "1"
 CALLS = int(os.environ.get("CALLS", "10"))
@@ -68,8 +71,15 @@ def _worker(rank, init):
         g = dist.group.WORLD
         lam = TlLamport2RMSNorm(rank, W, H, max(ROWS))
         lam.register(g)
-    w = (torch.rand(H, generator=torch.Generator(device=dev).manual_seed(5),
-                    dtype=torch.float32, device=dev) + 0.5).to(torch.bfloat16)
+    w = (
+        torch.rand(
+            H,
+            generator=torch.Generator(device=dev).manual_seed(5),
+            dtype=torch.float32,
+            device=dev,
+        )
+        + 0.5
+    ).to(torch.bfloat16)
     sc = torch.tensor([SCALE], dtype=torch.float32, device=dev) if FP8 else None
     res = {}
     try:
@@ -78,41 +88,61 @@ def _worker(rank, init):
             gen = torch.Generator(device=dev).manual_seed(rows + rank)
             keep[rows] = (
                 torch.randn(rows, H, generator=gen, dtype=torch.bfloat16, device=dev),
-                torch.randn(rows, H, generator=gen, dtype=torch.bfloat16, device=dev))
+                torch.randn(rows, H, generator=gen, dtype=torch.bfloat16, device=dev),
+            )
         for rows in ROWS:
             x, r = keep[rows]
             out, ro = torch.empty_like(x), torch.empty_like(x)
             q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
             xa = x.clone()  # rccl reduces in place; values grow, timing does not change
-            fns = {}
+            # the tensors are bound as default arguments: each closure keeps
+            # this row count's tensors (ruff B023)
             if use_aiter:
-                def car():
+
+                def car(x=x, r=r, out=out, ro=ro, q=q):
                     y = tensor_model_parallel_all_reduce(x)
                     rmsnorm2d_fwd_with_add(out, y, r, ro, w, EPS)
                     if FP8:
                         aiter.static_per_tensor_quant(q, out, sc)
 
-                def rccl():
+                def rccl(xa=xa, r=r, out=out, ro=ro, q=q):
                     dist.all_reduce(xa, group=nccl_group)
                     rmsnorm2d_fwd_with_add(out, xa, r, ro, w, EPS)
                     if FP8:
                         aiter.static_per_tensor_quant(q, out, sc)
 
-                fused = ((lambda: tensor_model_parallel_fused_allreduce_rmsnorm_quant(
-                              x, r, w, EPS, prefill_support=True, quant_type="per_token"))
-                         if FP8 else
-                         (lambda: tensor_model_parallel_fused_allreduce_rmsnorm(
-                              x, r, w, EPS, prefill_support=True)))
+                def car_fused(x=x, r=r):
+                    if FP8:
+                        return tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+                            x, r, w, EPS, prefill_support=True, quant_type="per_token"
+                        )
+                    return tensor_model_parallel_fused_allreduce_rmsnorm(
+                        x, r, w, EPS, prefill_support=True
+                    )
+
+                def car_ar(x=x):
+                    return tensor_model_parallel_all_reduce(x)
+
+                def aiter_norm(x=x, r=r, out=out, ro=ro):
+                    rmsnorm2d_fwd_with_add(out, x, r, ro, w, EPS)
+
                 fns = {
                     "car": car,
                     "rccl": rccl,
-                    "car_ar": lambda: tensor_model_parallel_all_reduce(x),
-                    "aiter_norm": lambda: rmsnorm2d_fwd_with_add(out, x, r, ro, w, EPS),
-                    "car_fused": fused,
+                    "car_ar": car_ar,
+                    "aiter_norm": aiter_norm,
+                    "car_fused": car_fused,
                 }
             else:
-                parts = {"lam2": ("ar", "norm"), "lam2_ar": ("ar",), "lam2_norm": ("norm",)}
-                fns = {p: (lambda pp=pp: lam(x, r, w, EPS, sc, parts=pp)) for p, pp in parts.items()}
+                parts = {
+                    "lam2": ("ar", "norm"),
+                    "lam2_ar": ("ar",),
+                    "lam2_norm": ("norm",),
+                }
+                fns = {
+                    p: (lambda pp=pp, x=x, r=r: lam(x, r, w, EPS, sc, parts=pp))
+                    for p, pp in parts.items()
+                }
             for p in PROVIDERS:
                 fn = fns[p]
                 for _ in range(3):
@@ -120,7 +150,7 @@ def _worker(rank, init):
                 torch.cuda.synchronize()
                 dist.barrier(g)
                 gr = torch.cuda.CUDAGraph()
-                with (graph_capture() if use_aiter else contextlib.nullcontext()) as c:
+                with graph_capture() if use_aiter else contextlib.nullcontext() as c:
                     stream = c.stream if use_aiter and p.startswith("car") else None
                     with torch.cuda.graph(gr, stream=stream):
                         for _ in range(CALLS):

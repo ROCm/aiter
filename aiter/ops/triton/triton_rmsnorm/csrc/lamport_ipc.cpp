@@ -8,7 +8,9 @@
 // loads without cache maintenance (Gluon CDNA4 cache hints never affect
 // coherence). aiter's gfx9 Lamport kernels use the same kind of inbox.
 //
-//   UncachedIpcBuffer(rank, nGPU, bytes, fill_byte)
+//   UncachedIpcBuffer(rank, nGPU, bytes, fill_byte, device)
+//     rank: position in the group; device: local HIP ordinal (they differ
+//     e.g. for a group on devices 4-7, or one visible GPU per process)
 //     .exchange(gloo_group)   collective
 //     .get_peer_bases_cpu()   int64 CPU tensor[nGPU]
 //     .local_view()           uint8 CUDA tensor over the local allocation
@@ -27,10 +29,15 @@ namespace py = pybind11;
 
 class UncachedIpcBuffer {
 public:
-    UncachedIpcBuffer(int rank, int nGPU, size_t bytes, int fill)
-        : rank_(rank), nGPU_(nGPU), bytes_(bytes)
+    UncachedIpcBuffer(int rank, int nGPU, size_t bytes, int fill, int device)
+        : rank_(rank), dev_(device), nGPU_(nGPU), bytes_(bytes)
     {
-        HIP_CALL(hipSetDevice(rank_));
+        HIP_CALL(hipSetDevice(dev_));
+        // >= 2 MiB (coarse grained) so the IPC handle always exports, as aiter's
+        // own Lamport buffer (custom_all_reduce.py); small uncached
+        // allocations can fail to export
+        constexpr size_t granularity = 2 * 1024 * 1024;
+        bytes_ = ((bytes_ + granularity - 1) / granularity) * granularity;
         HIP_CALL(hipExtMallocWithFlags(&base_, bytes_, hipDeviceMallocUncached));
         HIP_CALL(hipMemset(base_, fill, bytes_));
         HIP_CALL(hipDeviceSynchronize());
@@ -38,7 +45,7 @@ public:
 
     ~UncachedIpcBuffer()
     {
-        (void)hipSetDevice(rank_);
+        (void)hipSetDevice(dev_);
         for (int r = 0; r < (int)peers_.size(); ++r)
             if (r != rank_ && peers_[r]) (void)hipIpcCloseMemHandle(peers_[r]);
         if (base_) (void)hipFree(base_);
@@ -50,7 +57,7 @@ public:
     void exchange(py::object& gloo_group)
     {
         if (!peers_.empty()) return;
-        HIP_CALL(hipSetDevice(rank_));
+        HIP_CALL(hipSetDevice(dev_));
         hipIpcMemHandle_t h;
         HIP_CALL(hipIpcGetMemHandle(&h, base_));
         const int n = (int)sizeof(h);
@@ -85,12 +92,12 @@ public:
 
     at::Tensor local_view() const
     {
-        auto opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA, rank_);
+        auto opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA, dev_);
         return torch::from_blob(base_, {(int64_t)bytes_}, opts);
     }
 
 private:
-    int rank_, nGPU_;
+    int rank_, dev_, nGPU_;
     size_t bytes_;
     void* base_ = nullptr;
     std::vector<void*> peers_;
@@ -99,8 +106,8 @@ private:
 PYBIND11_MODULE(_lamport_ipc, m)
 {
     py::class_<UncachedIpcBuffer>(m, "UncachedIpcBuffer", py::module_local())
-        .def(py::init<int, int, size_t, int>(), py::arg("rank"), py::arg("nGPU"),
-             py::arg("bytes"), py::arg("fill"))
+        .def(py::init<int, int, size_t, int, int>(), py::arg("rank"), py::arg("nGPU"),
+             py::arg("bytes"), py::arg("fill"), py::arg("device"))
         .def("exchange", &UncachedIpcBuffer::exchange, py::arg("gloo_group"))
         .def("get_peer_bases_cpu", &UncachedIpcBuffer::get_peer_bases_cpu)
         .def("local_view", &UncachedIpcBuffer::local_view, py::keep_alive<0, 1>());
