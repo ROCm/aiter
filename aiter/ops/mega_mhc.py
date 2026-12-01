@@ -12,7 +12,9 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .. import logger
 from ..jit.core import compile_ops
+from ..jit.utils.asm_guard import is_gfx1250_asm_supported
 from ..jit.utils.chip_info import get_gfx_runtime
 
 __all__ = [
@@ -57,6 +59,9 @@ _STREAM_VARIANTS = (
     "gfx1250_split5",
     "gfx1250_split10",
     "gfx1250_split14",
+    "gfx1250_split3",
+    "mid768",  # gfx950, H=5120, T=513..768: five column splits.
+    "post192",  # gfx950, H=5120, T=129..256: register-local post-mix, ten waves.
 )
 
 _DISTRIBUTED_VARIANTS = frozenset(
@@ -72,6 +77,8 @@ _DISTRIBUTED_VARIANTS = frozenset(
         "mid512",
         "mid1024",
         "mid2048",
+        "mid768",
+        "post192",
         "gfx1250_split32",
         "gfx1250_split16",
         "gfx1250_split8",
@@ -80,6 +87,7 @@ _DISTRIBUTED_VARIANTS = frozenset(
         "gfx1250_split5",
         "gfx1250_split10",
         "gfx1250_split14",
+        "gfx1250_split3",
     )
 )
 
@@ -93,9 +101,11 @@ _GFX1250_SPLITS = (32, 16, 8, 4, 2)
 # On 256 CUs, (split, most token tiles) per hidden size from a gfx1250 sweep
 # of all split counts that divide H / 32. Splits 10 and 14 fill up to 240 and
 # 252 CUs where 16 or 8 would leave a third idle; clusters of 5 (three per
-# 16-WGP shader engine) hold up to 48 tiles.
+# 16-WGP shader engine) hold up to 48 tiles. Split 3 deals 128-column units
+# (1792/1664/1664 for H = 5120) and fills up to 240 CUs from 65 to 80 tiles;
+# 81..128 tiles stay on split 2.
 _GFX1250_SPLIT_TABLE = {
-    5120: ((32, 8), (10, 24), (8, 32), (5, 48), (4, 64), (2, 128)),
+    5120: ((32, 8), (10, 24), (8, 32), (5, 48), (4, 64), (3, 80), (2, 128)),
     7168: ((32, 8), (14, 18), (8, 32), (4, 64), (2, 128)),
 }
 
@@ -103,6 +113,13 @@ _GFX1250_SPLIT_TABLE = {
 def _select_stream_variant(tokens, hidden=5120):
     if tokens == 0:
         return "generic", 1
+    # H=5120 specializations: post192 replaces mid256 over 9..16 token tiles
+    # (no-post shares mid256's kernel), and mid768 replaces mid1024 over
+    # 33..48 tiles, where five splits keep the grid within 240 CUs.
+    if 128 < tokens <= 256 and hidden == 5120:
+        return "post192", 16
+    if 512 < tokens <= 768 and hidden == 5120:
+        return "mid768", 5
     if tokens == 4:
         return "decode4", 32
     if tokens < 4:
@@ -120,7 +137,8 @@ def _select_stream_variant(tokens, hidden=5120):
             if limit == 384 and hidden != 5120:
                 split = 8
             return f"mid{limit}", split
-    if tokens == 4160:
+    # One to eight tiles past whole rounds of 256 CUs: split them over H.
+    if tokens > 4096 and 1 <= (tokens + 15) // 16 % 256 <= 8:
         return "tail", 1
     return "large", 1
 
@@ -139,6 +157,160 @@ def _select_gfx1250_variant(tokens, cu, hidden=5120):
         if blocks * split <= cu:
             return f"gfx1250_split{split}", split
     return "gfx1250_large", 1
+
+
+# gfx1250 H=5120 asm kernels (hsa/gfx1250/mega_mhc), on by default on the
+# validated 256-CU configuration; AITER_MEGA_MHC_ASM=0 keeps the HIP kernels.
+# Per output: (token tile, largest T).
+# Tiles 16/32 are one cluster of 16 split workgroups per tile, up to the T
+# whose grid fills 256 CUs once (a second round costs 4-7 us); tile 64 is the
+# persistent 16-cluster kernel and takes any T, except without post-mix, where
+# the HIP kernels are faster from four 1024-token rounds (T > 3072) on.
+_ASM_PS_NO_POST_MAX = 3072
+# The HIP split-3 kernels (65..80 token tiles) beat PS's partial second round.
+_ASM_PS_HIP_RANGE = (1025, 1280)
+_ASM_TILES = {
+    "bf16": ((16, 256), (32, 512), (64, None)),
+    "mxfp8": ((16, 256), (32, 512), (64, None)),
+}
+# Collapse mode 2: the collapse reads the BF16-rounded updated residual, the
+# RMS sum of squares the unrounded FP32 values.
+_ASM_CS = 2
+_ASM_SPLITS = 16
+# The asm grids were validated on 256 CUs (16 shader engines of 16 CUs).
+_ASM_CUS = 256
+
+
+@cache
+def _device_cus(index):
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _asm_enabled(arch, hidden):
+    """Whether the current device may run the asm kernels at all."""
+    return (
+        arch == "gfx1250"
+        and hidden == 5120
+        and os.environ.get("AITER_MEGA_MHC_ASM", "1") != "0"
+        and all(
+            os.environ.get(name) is None
+            for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+        )
+        and is_gfx1250_asm_supported()
+        and _device_cus(torch.cuda.current_device()) == _ASM_CUS
+    )
+
+
+def _asm_partial_words(tokens):
+    """FP32 partials of every asm kernel: [16][T][32], then SQC's [16][T]."""
+    return _ASM_SPLITS * tokens * 33
+
+
+def _select_asm_tile(tokens, out_dtype):
+    for tile, most in _ASM_TILES[out_dtype]:
+        if most is None or tokens <= most:
+            return tile
+    return None
+
+
+def _asm_scratch_tokens(tokens):
+    """Whether some (post, pre, output) call with this T can run an asm kernel."""
+    tile = _select_asm_tile(tokens, "mxfp8")
+    return tile is not None and not (
+        tile == 64 and _ASM_PS_HIP_RANGE[0] <= tokens <= _ASM_PS_HIP_RANGE[1]
+    )
+
+
+@compile_ops("module_mega_mhc_asm", fc_name="mega_mhc_asm_available", ffi_type="ctypes")
+def _mega_mhc_gfx1250_asm_available(
+    tile_tokens: int,
+    mxfp8: bool,
+    scale_row_major: bool,
+    has_post: bool,
+    identity_pre: bool,
+    cs: int,
+) -> int: ...
+
+
+@cache
+def _asm_available(tile_tokens, mxfp8, scale_row_major, has_post, identity_pre):
+    try:
+        return bool(
+            _mega_mhc_gfx1250_asm_available(
+                tile_tokens, mxfp8, scale_row_major, has_post, identity_pre, _ASM_CS
+            )
+        )
+    except Exception as e:  # noqa: BLE001
+        # A module that cannot build or load must not break the default path.
+        logger.warning("mega_mhc asm kernels unavailable, using HIP: %s", e)
+        return False
+
+
+def _asm_tile(
+    arch,
+    tokens,
+    hidden,
+    out_dtype,
+    has_post,
+    identity_pre,
+    scale_row_major=False,
+    res_preshuffle=False,
+    sinkhorn_repeat=20,
+):
+    """Token tile of the asm kernel a mega_mhc call runs, None for HIP."""
+    if (
+        not tokens
+        or res_preshuffle
+        or sinkhorn_repeat != 20
+        or not _asm_enabled(arch, hidden)
+    ):
+        return None
+    tile = _select_asm_tile(tokens, out_dtype)
+    if tile == 64 and (
+        (not has_post and tokens > _ASM_PS_NO_POST_MAX)
+        or _ASM_PS_HIP_RANGE[0] <= tokens <= _ASM_PS_HIP_RANGE[1]
+    ):
+        return None
+    mxfp8 = out_dtype == "mxfp8"
+    if tile is None or not _asm_available(
+        tile, mxfp8, mxfp8 and scale_row_major, has_post, identity_pre
+    ):
+        return None
+    return tile
+
+
+@compile_ops("module_mega_mhc_asm", fc_name="mega_mhc_asm", ffi_type="ctypes")
+def _mega_mhc_gfx1250_asm_launch(
+    residual_out: Tensor,
+    post_out: Tensor,
+    comb_out: Tensor,
+    layer_input: Tensor,
+    quant_out: Tensor | None,
+    quant_scale: Tensor | None,
+    next_pre: Tensor,
+    residual: Tensor,
+    fn_packed: Tensor,
+    hc_scale: Tensor,
+    hc_base: Tensor,
+    pre_mix: Tensor | None,
+    sublayer_out: Tensor | None,
+    post_mix: Tensor | None,
+    comb_mix: Tensor | None,
+    norm_weight: Tensor,
+    partials: Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult: float,
+    norm_eps: float,
+    sinkhorn_repeat: int,
+    tile_tokens: int,
+    mxfp8: bool,
+    scale_row_major: bool,
+    has_post: bool,
+    identity_pre: bool,
+    cs: int,
+) -> None: ...
 
 
 def mega_mhc_shuffle_fn(fn):
@@ -234,6 +406,8 @@ class MegaMHCWorkspace:
     variant: str = "generic"
     generic_partials: Tensor | None = None
     generic_counters: Tensor | None = None
+    # FP32 partials for the gfx1250 asm kernels; None when they are off.
+    asm_partials: Tensor | None = None
 
 
 def _require_tensor(x, name, shape, dtype, device):
@@ -324,6 +498,13 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             )
         blocks = (tokens + 15) // 16
         cu = torch.cuda.get_device_properties(device).multi_processor_count
+        asm_words = (
+            _asm_partial_words(tokens)
+            if split_k is None
+            and _asm_enabled(arch, hidden)
+            and _asm_scratch_tokens(tokens)
+            else 0
+        )
         if arch == "gfx950" and hidden in _STREAM_HIDDEN_SIZES:
             variant, selected_split = _select_stream_variant(tokens, hidden)
         elif arch == "gfx1250" and hidden in _STREAM_HIDDEN_SIZES:
@@ -346,10 +527,13 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             variant, selected_split, distributed = "generic", 1, False
         tagged = variant in _TAGGED_VARIANTS
         split_k = selected_split
+        # Split 3 deals whole 128-column units (ragged for H = 5120).
         if (
             not isinstance(split_k, int)
             or not 1 <= split_k <= 32
-            or hidden % (32 * split_k)
+            or (
+                hidden % 128 if variant == "gfx1250_split3" else hidden % (32 * split_k)
+            )
         ):
             raise ValueError("split_k must be 1..32 and H divisible by 32*split_k")
         # The distributed kernels have a bounded wait and handoff path;
@@ -360,15 +544,16 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             else ((blocks + 7) // 8) * split_k > 32
         ):
             raise ValueError("distributed split grid exceeds one workgroup per CU")
+        hip_words = split_k * blocks * 16 * 32
+        # The HIP and asm kernels share one partial buffer: a call runs one of them.
         if reuse_scratch:
             storage, generic_counters, distributed_counters = _SCRATCH.get(
-                device, split_k * blocks * 16 * 32, blocks * 32
+                device, max(hip_words, asm_words), blocks * 32
             )
-            generic_partials = storage.view(split_k, blocks, 16, 32)
             counters = distributed_counters if tagged else generic_counters
         else:
-            generic_partials = torch.empty(
-                (split_k, blocks, 16, 32), device=device, dtype=torch.float32
+            storage = torch.empty(
+                max(hip_words, asm_words), device=device, dtype=torch.float32
             )
             # Initialize both protocols in one operation for a private workspace.
             counter_storage = torch.zeros(
@@ -378,6 +563,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             )
             counters = counter_storage[0]
             generic_counters = counter_storage[1] if tagged else counters
+        generic_partials = storage[:hip_words].view(split_k, blocks, 16, 32)
         partials = (
             generic_partials.view(-1)[: split_k * tokens * 32]
             if tagged
@@ -393,6 +579,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             variant,
             generic_partials,
             generic_counters,
+            storage[:asm_words] if asm_words else None,
         )
 
 
@@ -452,11 +639,29 @@ def mega_mhc(
     capture stream with sufficient scratch capacity before graph capture.
     Calls and graphs sharing that scratch must execute serially. The read-only
     pack can be shared across streams after the loading stream has finished.
-    Pass an explicit workspace to own private scratch instead. Raw FP32 fn is
-    not accepted; w_preshuffle_bf16 must be True, with or without a workspace.
+    Pass an explicit workspace to own private scratch instead.
+
+    w_preshuffle_bf16=False takes the raw FP32 fn (24, 4*H) instead. On gfx942
+    with H=5120, post-mix and BF16 output it runs the ASM seam kernels
+    (aiter.mhc_fused_post_pre_delayed) and aiter.rms_norm, writing into
+    residual_out; workspace is unused there. The norm then rounds the layer
+    input to BF16 before RMSNorm, so it can differ by one BF16 ulp. Elsewhere
+    fn is packed with mega_mhc_shuffle_fn on every call before the HIP kernel;
+    pack once and pass w_preshuffle_bf16=True to avoid that cost.
     H=5120/7168 on gfx950 and gfx1250 uses stream dispatch for Sinkhorn=20;
     other positive repeat counts use the generic stream kernel with the same
     pack.
+
+    On gfx1250 B0+ with 256 CUs and no CU mask, H=5120, Sinkhorn=20 and the
+    plain residual layout run the asm kernels of hsa/gfx1250/mega_mhc by
+    default, for BF16 and both MXFP8 scale layouts, when the (post, pre,
+    output) specialization is shipped and T is in their range (see
+    hsa/gfx1250/mega_mhc/README.md). Other calls and other GPUs keep the HIP
+    kernels, as does AITER_MEGA_MHC_ASM=0. Set the variable before preparing
+    the workspace, which sizes the partials for the asm kernels. They use the
+    same pack; the collapse reads the updated residual rounded to BF16 and the
+    RMS sum of squares the unrounded FP32 values, so results are not bitwise
+    equal to the HIP kernels.
 
     out_dtype="mxfp8" (gfx950 and gfx1250) returns (norm, q, e8m0) in place of
     norm: the BF16 norm (T, H), float8_e4m3fn q (T, H) and uint8 E8M0 exponent
@@ -483,7 +688,6 @@ def mega_mhc(
     resS[k // 32][stream][token][k % 32] in the same (T, 4, H) shape.
     sublayer_out and the layer input stay plain.
     """
-    assert w_preshuffle_bf16, "mega_mhc requires w_preshuffle_bf16=True"
     if not residual.is_cuda or residual.ndim != 3 or residual.shape[1] != 4:
         raise ValueError("residual must be a GPU (T, 4, H) tensor")
     t, _, h = residual.shape
@@ -491,7 +695,10 @@ def mega_mhc(
     if out_dtype not in ("bf16", "mxfp8"):
         raise ValueError("out_dtype must be 'bf16' or 'mxfp8'")
     _require_tensor(residual, "residual", (t, 4, h), torch.bfloat16, device)
-    _require_tensor(fn, "fn", (h // 32, 4, 3, 4, 16, 4), torch.int32, device)
+    if w_preshuffle_bf16:
+        _require_tensor(fn, "fn", (h // 32, 4, 3, 4, 16, 4), torch.int32, device)
+    else:
+        _require_tensor(fn, "fn", (24, 4 * h), torch.float32, device)
     _require_tensor(hc_scale, "hc_scale", (3,), torch.float32, device)
     _require_tensor(hc_base, "hc_base", (24,), torch.float32, device)
     _require_tensor(norm_weight, "norm_weight", (h,), torch.bfloat16, device)
@@ -541,6 +748,33 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        if not w_preshuffle_bf16:
+            from .mhc import mhc_fused_post_pre_delayed_asm_supported
+
+            if (
+                has_post
+                and out_dtype == "bf16"
+                and mhc_fused_post_pre_delayed_asm_supported(h, 4, arch)
+            ):
+                return _mega_mhc_asm(
+                    residual,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    pre_mix,
+                    sublayer_out,
+                    post_layer_mix,
+                    comb_res_mix,
+                    norm_weight,
+                    norm_eps,
+                    residual_out,
+                )
+            fn = mega_mhc_shuffle_fn(fn)
         if workspace is None:
             scratch = _prepare_scratch(device, t, h)
         else:
@@ -568,14 +802,74 @@ def mega_mhc(
                 (scale_rows, h // 32), device=device, dtype=torch.uint8
             )
             layer_input = (norm, quant_out, quant_scale)
+        tile = (
+            _asm_tile(
+                arch,
+                t,
+                h,
+                out_dtype,
+                has_post,
+                pre_mix is None,
+                scale_row_major,
+                res_preshuffle,
+                sinkhorn_repeat,
+            )
+            if scratch.asm_partials is not None
+            else None
+        )
+        if tile is not None:
+            mxfp8 = out_dtype == "mxfp8"
+            _mega_mhc_gfx1250_asm_launch(
+                residual_out,
+                post_out,
+                comb_out,
+                norm,
+                quant_out if mxfp8 else None,
+                quant_scale if mxfp8 else None,
+                next_pre,
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                pre_mix,
+                sublayer_out,
+                post_layer_mix,
+                comb_res_mix,
+                norm_weight,
+                scratch.asm_partials,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                norm_eps,
+                sinkhorn_repeat,
+                tile,
+                mxfp8,
+                mxfp8 and scale_row_major,
+                has_post,
+                pre_mix is None,
+                _ASM_CS,
+            )
+            return residual_out, post_out, comb_out, layer_input, next_pre
         partials, counters = scratch.partials, scratch.counters
         variant = scratch.variant
+        split_k = scratch.split_k
         if sinkhorn_repeat != 20:
             variant = "generic"
             partials, counters = (
                 scratch.generic_partials,
                 scratch.generic_counters,
             )
+            # The generic kernel needs a split that divides H / 32; split 3
+            # scratch holds more than two splits.
+            if h % (32 * split_k):
+                split_k = 2
+                partials = partials[:split_k]
+        elif res_preshuffle and variant == "gfx1250_split3":
+            # The shuffled residual has no ragged split; split 2 fits the same
+            # tagged scratch and one workgroup per CU.
+            variant, split_k = "gfx1250_split2", 2
+            partials = partials[: split_k * t * 32]
         launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
         launch(
             residual_out,
@@ -602,7 +896,7 @@ def mega_mhc(
             hc_post_mult_value,
             norm_eps,
             sinkhorn_repeat,
-            scratch.split_k,
+            split_k,
             has_post,
             pre_mix is None,
             _STREAM_VARIANTS.index(variant),
@@ -611,6 +905,61 @@ def mega_mhc(
             scale_row_major,
         )
     return residual_out, post_out, comb_out, layer_input, next_pre
+
+
+def _mega_mhc_asm(
+    residual,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix,
+    sublayer_out,
+    post_layer_mix,
+    comb_res_mix,
+    norm_weight,
+    norm_eps,
+    residual_out,
+):
+    """gfx942 H=5120 path of mega_mhc: ASM seam kernels, then aiter.rms_norm."""
+    from .mhc import _mhc_seam_asm_launch
+    from .rmsnorm import rms_norm
+
+    t, _, h = residual.shape
+    device = residual.device
+    post_out = torch.empty((t, 4, 1), device=device, dtype=torch.float32)
+    comb_out = torch.empty((t, 4, 4), device=device, dtype=torch.float32)
+    next_pre = torch.empty((t, 4), device=device, dtype=torch.float32)
+    if not t:
+        norm = torch.empty((0, h), device=device, dtype=torch.bfloat16)
+        return residual_out, post_out, comb_out, norm, next_pre
+    layer_input = torch.empty((t, h), device=device, dtype=torch.bfloat16)
+    _mhc_seam_asm_launch(
+        residual_out,
+        layer_input,
+        post_out,
+        comb_out,
+        next_pre,
+        residual,
+        sublayer_out,
+        post_layer_mix.view(t, 4),
+        comb_res_mix,
+        pre_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+    norm = rms_norm(layer_input, norm_weight, norm_eps)
+    return residual_out, post_out, comb_out, norm, next_pre
 
 
 # ---------------------------------------------------------------------------
