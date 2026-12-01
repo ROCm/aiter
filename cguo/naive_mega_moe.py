@@ -7,10 +7,11 @@ only the expert compute between them -- ``MegaMoEGfx1250._compute``, which calls
 ``fused_moe`` there -- is replaced by ``naive_moe_experts``:
 
     recv rows: token-major, fp4 wire payload + e8m0 rows, global topk ids / weights
-    1. route map (torch, static shapes): every (row, k) on a local expert gets a
-       contiguous row; experts start on a tile boundary, psum[e] = start[e] + rows[e]
-    2. A rows and their scale rows -> contiguous order (flydsl_moe_scatter_copy_token),
-       A scales grouped per (M tile, K tile) (preshuffle_act_scale)
+    1. route map (naive_moe_route: route + psum kernels): every (row, k) on a local
+       expert gets a contiguous row; experts start on a tile boundary,
+       psum[e] = start[e] + rows[e]
+    2. A rows -> contiguous order and their scales straight into GEMM1's
+       (M tile, K tile) layout (naive_moe_route: gather kernel)
     3. GEMM1, naive kernel: bf16 [rows, 2 * inter], gate columns before up columns
     4. SiLU(gate) * up -> MXFP4 (act_mul_and_mxfp4_quant), scales grouped again
     5. GEMM2, naive kernel: bf16 [rows, hidden]
@@ -19,7 +20,8 @@ only the expert compute between them -- ``MegaMoEGfx1250._compute``, which calls
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
-exit early in the GEMMs. Steps 1, 2, 4 and 6 run over that worst case.
+exit early in the GEMMs. Steps 1 and 2 run over every recv route (dead and
+remote ones exit at once), steps 4 and 6 over the worst-case rows.
 
 Tiles come from the same tuned-CSV row production looks up for this step
 (``expert = experts per rank, topk = -1, token = recv rows rounded up to a power
@@ -40,11 +42,9 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     _find_grouped_config,
     _get_padded_m,
     flydsl_moe_gather_reduce,
-    flydsl_moe_scatter_copy_token,
 )
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
-from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
 from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +54,7 @@ from naive_grouped_gemm_mxfp4 import (
     preshuffle_act_scale,
     preshuffle_weights,
 )
+from naive_moe_route import naive_route_gather
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,49 +121,6 @@ def contiguous_rows(routes, experts, topk, align):
     return max(align, (bound + align - 1) // align * align)
 
 
-def route_map(topk_ids, num_valid, first_expert, experts, align, m_rows):
-    """Contiguous-M layout of this rank's routes, with static shapes only.
-
-    topk_ids  [R, K] global expert ids; rows >= num_valid ([1] int32) are dead
-    Returns
-      route_rows   [R, K] int32 contiguous row of each route, DROPPED_ROUTE_ROW
-                   for routes on other ranks and dead rows
-      row_to_token [m_rows] int32 recv row of each contiguous row, -1 for padding
-      psum         [experts] int32, expert e owns rows [start[e], psum[e]),
-                   start[e] a multiple of align
-    """
-    R, K = topk_ids.shape
-    dev = topk_ids.device
-    local = topk_ids.long() - first_expert
-    live = torch.arange(R, device=dev).unsqueeze(1) < num_valid.reshape(1, 1)
-    keep = live & (local >= 0) & (local < experts)
-    key = torch.where(keep, local, experts).reshape(-1)  # `experts` = dropped
-    counts = torch.zeros(experts + 1, dtype=torch.long, device=dev)
-    counts.scatter_add_(0, key, torch.ones_like(key))
-    rows = counts[:experts]
-    padded = (rows + align - 1) // align * align
-    starts = torch.cumsum(padded, 0) - padded
-    psum = (starts + rows).to(torch.int32)
-
-    # A stable sort keeps each expert's routes in (row, k) order.
-    sorted_key, order = torch.sort(key, stable=True)
-    first_slot = torch.cumsum(counts, 0) - counts
-    rank_in_expert = torch.arange(key.numel(), device=dev) - first_slot[sorted_key]
-    starts_ext = torch.cat((starts, starts.new_zeros(1)))
-    row_sorted = torch.where(
-        sorted_key < experts, starts_ext[sorted_key] + rank_in_expert, DROPPED_ROUTE_ROW
-    )
-    route_rows = torch.empty_like(key).scatter_(0, order, row_sorted)
-    # Dropped routes all land on the extra slot past m_rows.
-    row_to_token = torch.full((m_rows + 1,), -1, dtype=torch.int32, device=dev)
-    row_to_token.scatter_(
-        0,
-        torch.where(row_sorted >= 0, row_sorted, m_rows),
-        torch.div(order, K, rounding_mode="floor").to(torch.int32),
-    )
-    return route_rows.view(R, K).to(torch.int32), row_to_token[:m_rows], psum
-
-
 def naive_moe_experts(
     x,
     x_scale,
@@ -199,20 +157,11 @@ def naive_moe_experts(
     ), f"tile_m {t1.tile_m} / {t2.tile_m}: both must divide the larger one"
     m_rows = contiguous_rows(R * K, E, K, align)
 
-    route_rows, row_to_token, psum = route_map(
-        topk_ids, num_valid, first_expert, E, align, m_rows
-    )
-    a = torch.empty((m_rows, hidden // 2), dtype=torch.uint8, device=x.device)
-    a_scale = torch.empty((m_rows, hidden // 32), dtype=torch.uint8, device=x.device)
-    flydsl_moe_scatter_copy_token(
-        x, x_scale[:, : hidden // 32], row_to_token, 1, m_rows,
-        grouped_a1=a.view(1, m_rows, -1), a1_scale_raw=a_scale.view(1, m_rows, -1),
+    route_rows, psum, a, a_scale = naive_route_gather(
+        x, x_scale, topk_ids, num_valid, first_expert=first_expert, experts=E,
+        align=align, m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
     )  # fmt: skip
-
-    h = naive_grouped_gemm_mxfp4(
-        a, preshuffle_act_scale(a_scale, t1.tile_m, t1.tile_k), w1, w1_scale, psum,
-        **t1.kwargs(),
-    )  # fmt: skip
+    h = naive_grouped_gemm_mxfp4(a, a_scale, w1, w1_scale, psum, **t1.kwargs())
     a2, a2_scale = act_mul_and_mxfp4_quant(h, "silu", scaling_mode="roundup")
     y = naive_grouped_gemm_mxfp4(
         a2, preshuffle_act_scale(a2_scale, t2.tile_m, t2.tile_k), w2, w2_scale, psum,

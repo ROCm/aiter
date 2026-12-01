@@ -11,6 +11,7 @@
 | `test_naive_grouped_gemm.py` | 正确性：和 torch fp32 参考对比，并检查专家之间的 padding 行没有被写 |
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
+| `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel 和它们的单卡测试 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 
@@ -18,6 +19,11 @@
 HIP_VISIBLE_DEVICES=0 python cguo/test_naive_grouped_gemm.py
 HIP_VISIBLE_DEVICES=0 python cguo/bench_vs_prod.py --tokens 1 16 128 1024 8192 32768
 ```
+
+20261111 镜像那台机器上 torch profiler 默认抓不到 kernel，`bench_vs_prod.py` 打出 0 us，要套
+`/home/cguo/gemm_repro_1111/kineto_clock_fix.py` 运行（原因见 `MEGAMOE_GFX1250.md`「环境」）。在那里复现的 T=8192（3 轮）：
+gemm1 线上 130.4–134.9 / naive 128.5–136.2 us（0.98–1.01 倍），gemm2 线上 121.3–122.5 / naive 104.9–106.8 us（0.86–0.88 倍）；
+gemm1 和下表一致，gemm2 的线上比下表的 115.1 慢约 6%。
 
 shape：E=384，topk=6，gemm1 N=1152 K=5120，gemm2 N=5120 K=576；均衡路由（与 tuner 一致）。
 
