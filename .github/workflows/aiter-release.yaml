@@ -115,6 +115,11 @@ on:
         type: string
         required: false
         default: ''
+      release_version:
+        description: 'Explicit base version for a manylinux release wheel, for example 0.1.30 or 0.1.30.post1'
+        type: string
+        required: false
+        default: ''
       artifact_suffix:
         description: 'Optional suffix for uploaded wheel artifact names'
         type: string
@@ -178,6 +183,7 @@ jobs:
       DOCKER_USERNAME_SECRET: ${{ inputs.docker_login && needs.ci_config.outputs.docker_username_secret || '' }}
       DOCKER_PASSWORD_SECRET: ${{ inputs.docker_login && needs.ci_config.outputs.docker_password_secret || '' }}
       BUILD_REF: ${{ inputs.commit || github.event.inputs.commit || '' }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
       ARTIFACT_SUFFIX: ${{ inputs.artifact_suffix || '' }}
       DOCKER_LOGIN: ${{ inputs.docker_login }}
 
@@ -423,7 +429,9 @@ jobs:
           echo "Building aiter whl in pytorch/manylinux2_28-builder for Python ${PYTHON_VERSION}..."
 
           # Compose SETUPTOOLS_SCM_PRETEND_VERSION
-          if [ "${ADD_DATE_STAMP}" = "true" ] && [ -n "${{ steps.version.outputs.nightly_version }}" ]; then
+          if [ -n "${RELEASE_VERSION}" ]; then
+            BASE_VER="${RELEASE_VERSION}"
+          elif [ "${ADD_DATE_STAMP}" = "true" ] && [ -n "${{ steps.version.outputs.nightly_version }}" ]; then
             BASE_VER="${{ steps.version.outputs.nightly_version }}"
           else
             BASE_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.1.0)"
