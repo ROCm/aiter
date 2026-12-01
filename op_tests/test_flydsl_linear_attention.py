@@ -653,7 +653,7 @@ def test_flydsl_gdr_decode_kda_tiling_is_kda_only():
     kda_config = {"NUM_BLOCKS_PER_V_DIM": 4, "NUM_WARPS": 2, "WARP_THREADS_K": 32}
     dtypes_key = ("torch.bfloat16", "torch.float32")
     geometry = (4, 1, 12, 12, 128, 128)
-    part = (lak.GDR_GPU_ARCH, lak.get_num_sms())
+    part = (lak._gdr_gpu_arch(), lak.get_num_sms())
     saved = lak._KDA_DECODE_BY_PART
     try:
         lak._KDA_DECODE_BY_PART = {part: {4: (4, 2, 32)}}
@@ -670,7 +670,7 @@ def test_flydsl_gdr_decode_kda_tiling_is_kda_only():
 def test_flydsl_gdr_decode_kda_tiling_needs_this_parts_row():
     dtypes_key = ("torch.bfloat16", "torch.float32")
     geometry = (4, 1, 12, 12, 128, 128)
-    foreign = (lak.GDR_GPU_ARCH, lak.get_num_sms() + 1)
+    foreign = (lak._gdr_gpu_arch(), lak.get_num_sms() + 1)
     saved = lak._KDA_DECODE_BY_PART
     try:
         lak._KDA_DECODE_BY_PART = {foreign: {4: (4, 2, 32)}}
@@ -1137,7 +1137,7 @@ def main():
     summarize("FlyDSL GDR decode", rows)
 
     # Every tuned tiling for this part; `_kda_tiling` accepts only this shape.
-    tuned = lak._KDA_DECODE_BY_PART.get((lak.GDR_GPU_ARCH, lak.get_num_sms()), {})
+    tuned = lak._KDA_DECODE_BY_PART.get((lak._gdr_gpu_arch(), lak.get_num_sms()), {})
     summarize(
         "FlyDSL KDA decode, tuned tilings",
         [
