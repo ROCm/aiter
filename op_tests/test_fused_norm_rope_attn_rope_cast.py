@@ -1763,7 +1763,9 @@ def check_h64_wide_decode(tokens, position_dtype):
         split_args = dict(args, num_splits=splits, workspace=workspace)
         split_out, split_scales = public_v41(**split_args)[:2]
         for direct, split in ((out, split_out), (scales, split_scales)):
-            torch.testing.assert_close(direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8))
+            torch.testing.assert_close(
+                direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8)
+            )
         _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
 
 
@@ -2674,7 +2676,13 @@ def run_contract_checks():
         (check_raw_q_dtype_contract, [("direct", [False, True])]),
         (
             check_h64_wide_decode,
-            [("tokens", [257, 264, 513, 520, 521, 536, 537, 540, 560, 561, 564, 576, 768]), ("position_dtype", [torch.int32, torch.int64])],
+            [
+                (
+                    "tokens",
+                    [257, 264, 513, 520, 521, 536, 537, 540, 560, 561, 564, 576, 768],
+                ),
+                ("position_dtype", [torch.int32, torch.int64]),
+            ],
         ),
         (
             check_h64_short_split_boundary,
