@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 import argparse
+import functools
 import glob
 import json
 import os
 from pathlib import Path
 
-import pandas as pd
 from codegen import gen_instances_gfx942 as _gfx942  # noqa: F401
 
 # Architecture modules register their code emitters at import time.
@@ -663,8 +663,12 @@ class opus_gemm_codegen:
         dispatch_emit(self, k, **emit_kwargs)
 
     # Shared host-side bias validation + kargs population. Consumed by gfx950
-    # noscale + gfx950 flatmm_splitk + gfx942 splitk emit modules.
-    BIAS_HOST_VALIDATE = render_template("bias_host_validate.cuh.j2")
+    # noscale + gfx950 flatmm_splitk + gfx942 splitk emit modules.  Rendered
+    # on first emitted kernel, not at import: reading this module's name maps
+    # (or --help) must not pull in jinja2.
+    @functools.cached_property
+    def BIAS_HOST_VALIDATE(self):
+        return render_template("bias_host_validate.cuh.j2")
 
     def gen_a16w16_kid_dispatch(self, kernels_dict):
         """Emit per-arch A16W16 direct and workspace launcher tables."""
@@ -1243,6 +1247,10 @@ if __name__ == "__main__":
         for kid, instance in get_registry(family, gfx, cu).items()
     }
     csv_keys = set()
+    # pandas is needed only to read tuned CSVs; keeping the import out of the
+    # module header lets `--help` run without site-packages (python3 -S).
+    import pandas as pd
+
     for path in _expand_tune_paths(args.tune_files):
         try:
             df = pd.read_csv(path)
