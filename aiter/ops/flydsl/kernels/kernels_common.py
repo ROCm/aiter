@@ -122,16 +122,12 @@ def pin_i32(value, *deps):
     return fx.Int32(llvm.inline_asm(T.i32, operands, "", "=v,0" + ",v" * len(deps)))
 
 
-# Cross-lane-group reductions, spelled like ``fx.coop``'s warp collectives.
+# Cross-lane-group reductions.
 #
-# Every ``fx.coop`` warp collective in FlyDSL 0.4.1 (``warp_reduce``,
-# ``warp_reduce_batched[_to_blocked|_to_striped]``, and the ROCm DPP override
-# of ``warp_reduce``) folds *contiguous* groups of ``width`` lanes, i.e. XOR
-# distances 1 .. width/2. An MFMA accumulator needs the opposite: fold the
-# lanes that differ only in the bits at and above ``stride`` (the lane groups
+# Every ``fx.coop`` warp collective folds *contiguous* groups of ``width``
+# lanes, i.e. XOR distances 1 .. width/2. An MFMA accumulator needs the opposite:
+# fold the lanes that differ only in the bits at and above ``stride`` (the lane groups
 # holding different M rows) while keeping the low bits (the N column) apart.
-# These keep the ``fx.coop`` signatures plus ``stride``, so they can be
-# replaced once ``fx.coop`` grows a lane-stride option.
 
 
 def _combine(op, lhs, rhs):
@@ -142,17 +138,9 @@ def _combine(op, lhs, rhs):
     raise TypeError(f"unsupported ReductionOp, got {op!r}")
 
 
-def _permlane_swap(swap, x, y):
-    """``v_permlane{32,16}_swap`` on two 32-bit float registers -> ``(x', y')``.
-
-    permlane32: ``x' = [x lanes 0-31, y lanes 0-31]``,
-    ``y' = [x lanes 32-63, y lanes 32-63]``. permlane16 does the same within
-    each 32-lane half, on 16-lane rows. gfx950 only.
-
-    Raw ROCDL boundary: FlyDSL 0.4.1 exposes only the generated op, which
-    takes i32 ``ir.Value`` operands and returns an ``!llvm.struct<(i32, i32)>``.
-    """
-    pair = swap(
+def _permlane_swap(swap_op, x, y):
+    """``v_permlane{32,16}_swap`` on two 32-bit float registers -> ``(x', y')``."""
+    pair = swap_op(
         _llvm.StructType.get_literal([T.i32, T.i32]),
         x.bitcast(fx.Int32).ir_value(),
         y.bitcast(fx.Int32).ir_value(),
@@ -166,13 +154,7 @@ def _permlane_swap(swap, x, y):
 
 
 def warp_reduce_strided(value, op, *, stride, width=64):
-    """Reduce *value* over the lanes ``l ^ (k * stride)``; every lane gets its result.
-
-    The ``width // stride`` lanes sharing ``l % stride`` are folded together.
-    Distinct ``l % stride`` stay independent. Lowered as an XOR butterfly over
-    ``stride, 2*stride, .. width/2``. On gfx950 LLVM already turns the
-    XOR-32 shuffle into ``v_permlane32_swap``.
-    """
+    """Reduce *value* over the lanes ``l ^ (k * stride)``. Every lane gets its result."""
     sh = stride
     while sh < width:
         value = _combine(op, value, value.shuffle_xor(sh, width))
@@ -181,15 +163,7 @@ def warp_reduce_strided(value, op, *, stride, width=64):
 
 
 def warp_reduce_scatter_strided(values, op, *, stride):
-    """Strided reduce of ``64 // stride`` batches, with lane ``l`` owning one result.
-
-    ``values[g]`` is this lane's contribution to batch ``(g, l % stride)``.
-    Lane ``l`` returns the fold over its ``64 // stride`` lane groups of batch
-    ``(l // stride, l % stride)``, so the ``64 // stride`` results come out
-    tile-major across the wave. One permlane swap + combine per batch pair
-    replaces a full butterfly per batch, and every lane ends up with a distinct
-    result. gfx950 (``v_permlane{32,16}_swap``), ``stride`` 32 or 16.
-    """
+    """Strided reduce of ``64 // stride`` batches, with lane ``l`` owning one result."""
     assert len(values) == 64 // stride, (len(values), stride)
     if stride == 32:
         x, y = _permlane_swap(fx.rocdl.permlane32_swap, values[0], values[1])
