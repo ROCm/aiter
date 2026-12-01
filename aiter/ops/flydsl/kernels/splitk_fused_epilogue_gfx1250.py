@@ -9,7 +9,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import T
 
-from .gemm_common_gfx1250 import workgroup_barrier
+from .gemm_common_gfx1250 import flush_lds_store, workgroup_barrier
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 CPOL_DEVICE = 16
@@ -37,6 +37,7 @@ def emit_fused_splitk_epilogue(
     mn_oob,
     flat_tile,
     n_oob=None,
+    flush_addr=None,
 ):
     """Reduce disjoint row ranges using all of a tile's split-K workgroups.
 
@@ -235,6 +236,9 @@ def emit_fused_splitk_epilogue(
                 _store(row, acc)
 
     if const_expr(not lean):
+        if const_expr(flush_addr is not None):
+            # The reduced rows go LDS -> TDM: flush them first (see flush_lds_store).
+            flush_lds_store(flush_addr)
         workgroup_barrier(use_cluster=False)
         out_tile2 = (reduce_m, c_lds_row)
         # The view carries the store's bounds, so the N clamp has to live here.

@@ -33,6 +33,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .gemm_exact_config import get_kimik3_fp8_exact_config
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -1058,8 +1059,12 @@ def gemm_a8w8_bpreshuffle(
     return _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, Y)
 
 
-def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
-    """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on, or None."""
+def _bpreshuffle_config(
+    XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, Y: Tensor
+) -> dict | None:
+    """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on, or None.
+    ``Y`` is the output, or any tensor of its shape and dtype (only those are
+    read: the Kimi-K3 exact rows match on them)."""
     m, n, k, w_k = XQ.shape[0], WQ.shape[0], XQ.shape[-1], WQ.shape[-1]
     is_int8 = XQ.dtype == dtypes.i8
     q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
@@ -1067,13 +1072,19 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     # weights must resolve against the effective launch K. Preserve the
     # historical logical-first lookup for FP8.
     lookup_k = w_k if is_int8 else k
-    config = get_GEMM_config_with_quant_type(
-        m,
-        n,
-        lookup_k,
-        q_dtype,
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
-    )
+    config = None
+    if not is_int8:
+        config = get_kimik3_fp8_exact_config(
+            "ptpc", XQ, WQ, x_scale, w_scale, Y, gfx=get_gfx(), cu_num=get_cu_num()
+        )
+    if config is None:
+        config = get_GEMM_config_with_quant_type(
+            m,
+            n,
+            lookup_k,
+            q_dtype,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
+        )
     if not is_int8 and config is None and w_k > k:
         config = get_GEMM_config_with_quant_type(
             m,
@@ -1100,7 +1111,7 @@ def _gemm_a8w8_bpreshuffle_into(
     dtype = Y.dtype
     is_int8 = XQ.dtype == dtypes.i8
 
-    config = _bpreshuffle_config(XQ, WQ)
+    config = _bpreshuffle_config(XQ, WQ, x_scale, w_scale, Y)
     # A K-padded WQ is preshuffled in blocks laid out over K_w, and every
     # kernel takes a single K for both operands, so run all of them at K_w
     # with XQ zero-padded to match.
@@ -1199,7 +1210,9 @@ def _splitk_views(entry) -> tuple[Tensor, Tensor]:
     )
 
 
-def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
+def _splitk_deferrable(
+    XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, dtype, max_m: int
+):
     """(kernelName, split_k) when gemm_a8w8_bpreshuffle would run the gfx1250
     PTPC GEMM with split_k in (2, 4, 8) for this call and M <= max_m, else None.
     Anything else goes through gemm_a8w8_bpreshuffle and its input checks."""
@@ -1214,7 +1227,9 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
         or WQ.shape[1] != XQ.shape[1]
     ):
         return None
-    config = _bpreshuffle_config(XQ, WQ)
+    # The output's shape and dtype pick the Kimi-K3 exact rows; it is not allocated yet.
+    y_meta = torch.empty((XQ.shape[0], WQ.shape[0]), dtype=dtype, device="meta")
+    config = _bpreshuffle_config(XQ, WQ, x_scale, w_scale, y_meta)
     # _gemm_a8w8_bpreshuffle_into hands a flydsl row to gemm_a8w8_bpreshuffle_flydsl,
     # which runs run_gemm_a8w8_bpreshuffle_gfx1250 on gfx1250.
     if (
@@ -1277,7 +1292,7 @@ def gemm_a8w8_bpreshuffle_splitk_deferred(
     new deferred output finishes the oldest with the standalone reduce (or
     raises, under graph capture).
     """
-    deferred = _splitk_deferrable(XQ, WQ, dtype, max_m)
+    deferred = _splitk_deferrable(XQ, WQ, x_scale, w_scale, dtype, max_m)
     if deferred is None:
         return gemm_a8w8_bpreshuffle(XQ, WQ, x_scale, w_scale, dtype=dtype)
     from .flydsl.bpreshuffle_gemm_gfx1250 import run_gemm_a8w8_bpreshuffle_gfx1250
@@ -1634,22 +1649,6 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
             n,
             k,
         )
-    if row is not None and row.get("libtype") == "flydsl":
-        from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-            is_compute_wmma_kernel_name,
-            parse_wmma_kernel_name,
-        )
-
-        kernel_name = str(row["kernelName"])
-        wmma_config = parse_wmma_kernel_name(kernel_name)
-        # A padded row must not send a decode M below a compute kernel's
-        # full M tile; kernel_fits_shape rejects that cluster-barrier case.
-        if (
-            wmma_config is not None
-            and is_compute_wmma_kernel_name(kernel_name)
-            and m < wmma_config["tile_m"]
-        ):
-            row = None
     if row is None:
         report_key = (gfx, n, k, w_scale_block)
         if report_key not in _MXSCALE_UNTUNED_REPORTED:
@@ -1916,13 +1915,18 @@ def _flydsl_mxfp8_fallback_kernel(
 ):
     """Best-effort gfx1250 mxfp8 kernel for a shape with no tuned row.
 
+    Takes the unfused, unsplit tile of up to 256 columns with the lowest
+    ``waves * sqrt(tile area)`` (a compute kernel counts 0.8x): few big tiles while the
+    CUs stay full. Ties go to the (2, 4), (4, 2), (1, 2) clusters, then the larger
+    tile_k, then more buffers.
     ``mx32``: A scale is row-major 1x32 and B scale is 32x4 shuffled;
     tile_n must be a multiple of 32.
     """
     from ..ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
-        fallback_kernels,
         is_compute_kernel,
+        is_pow2_geometry,
         kernel_fits_shape,
+        kernels_list,
     )
 
     # A-preshuffle packs adjacent row pairs, so an odd M has no valid pairing.
@@ -1930,27 +1934,32 @@ def _flydsl_mxfp8_fallback_kernel(
         return None
     fits = [
         ki
-        for ki in fallback_kernels()
-        if kernel_fits_shape(ki, m, n, k)
+        for ki in kernels_list.values()
+        if ki.split_k == 1
+        and not ki.fused_splitk
+        and ki.tile_n <= 256  # wider tiles measured slower
+        and is_pow2_geometry(ki)
+        # Underfilled compute tiles are tuned rows only: the pick here is unmeasured.
+        and not (is_compute_kernel(ki) and m < ki.tile_m)
+        and kernel_fits_shape(ki, m, n, k)
         and not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
     ]
-    if not fits:
-        return None
-    want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
-    compute = [ki for ki in fits if is_compute_kernel(ki)]
-    if compute:
-        return min(
-            compute,
-            key=lambda x: (
-                abs(x.tile_m - want_tm),
-                -(x.cluster_m * x.cluster_n),
-                x.split_k,
-                x.persistent_n_tiles,
-                -x.tile_n,
-                -x.num_buffers,
-            ),
+    num_cu = get_cu_num() or 256
+    cluster_pref = ((2, 4), (4, 2), (1, 2))
+
+    def key(ki):
+        tiles = math.ceil(m / ki.tile_m) * math.ceil(n / ki.tile_n)
+        cost = math.ceil(tiles / num_cu) * math.sqrt(ki.tile_m * ki.tile_n)
+        cluster = (ki.cluster_m, ki.cluster_n)
+        pref = cluster_pref.index(cluster) if cluster in cluster_pref else 3
+        return (
+            cost * (0.8 if is_compute_kernel(ki) else 1),
+            pref,
+            -ki.tile_k,
+            -ki.num_buffers,
         )
-    return min(fits, key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k))
+
+    return min(fits, key=key, default=None)
 
 
 def gemm_a8w8_blockscale_bpreshuffle_fake(
@@ -2056,9 +2065,13 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         and w_scale.dtype == dtypes.fp8_e8m0
     )
     if use_gfx1250_flydsl_or_triton_mxfp8_128:
-        config = get_mxscale_bpreshuffle_config(
-            m, n, k, mxscale_w_scale_block(tuple(w_scale.shape), n, k)
+        config = get_kimik3_fp8_exact_config(
+            "e8m0", XQ, WQ, x_scale, w_scale, Y, gfx=get_gfx(), cu_num=get_cu_num()
         )
+        if config is None:
+            config = get_mxscale_bpreshuffle_config(
+                m, n, k, mxscale_w_scale_block(tuple(w_scale.shape), n, k)
+            )
         # A tuned triton/gluon row wins over flydsl on the SAME mxfp8_128
         # operands: gemm_afp8wfp8_preshuffle consumes the e8m0 scales natively
         # (wmma_scaled on gluon / dot_scaled on triton), so unlike the fp32
