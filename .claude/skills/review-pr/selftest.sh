@@ -250,6 +250,16 @@ Size: 25 lines / 1 files
 Design (advisory): route the expert through the per-expert gate rather than the shared one
 Human: recommend alice review whether the per-expert gate in fused_moe.py holds at TP=8' \
     "$dg_roster" "$dg_meta_small")" "SELF-ROUTED"
+dg_author_meta='{"title":"fix the moe gate","author":{"login":"alice","name":"Alice Smith"},"files":[{"path":"aiter/fused_moe.py","additions":20,"deletions":5}]}'
+dg_no_reviewer='N/A -- nobody independent has worked on these paths'
+t "the author by Git display name does not make a roster routable" \
+  "$(design_gate "${dg_design%HUMAN:*}HUMAN: $dg_no_reviewer" \
+    "${dg_card%Human:*}Human: $dg_no_reviewer" 'Alice Smith (git-log, fused_moe.py)' \
+    "$dg_author_meta")" "routed"
+dg_self_route='recommend ALICE SMITH review whether the per-expert gate in fused_moe.py holds at TP=8'
+t "routing to the author by display name is rejected" \
+  "$(design_gate "${dg_design%HUMAN:*}HUMAN: $dg_self_route" \
+    "${dg_card%Human:*}Human: $dg_self_route" 'Alice Smith' "$dg_author_meta")" "SELF-ROUTED"
 t "a question about nothing in the PR is rejected" \
   "$(design_gate 'DESIGN: route the expert through the per-expert gate rather than the shared one
 HUMAN: recommend bob review whether this overall approach makes sense at all' \
@@ -289,9 +299,7 @@ echo "[reviewer roster]"
 # authors, so it routed nowhere exactly when it was newest. Drive the shipping roster
 # block against a fake PR and a fake worktree.
 roster_of() {  # <pr_meta.json> <worktree> -> the roster fetch.sh would write
-  { sed -n '/^  python3 - "\$WORK\/pr_meta.json" "\$TARGET_WT" <<.PYEOF./,/^PYEOF$/p' "$S/fetch.sh" \
-      | sed "1s|.*|python3 - \"$1\" \"$2\" <<'PYEOF'|"
-  } | bash
+  python3 "$S/triage.py" reviewers "$1" "$2"
 }
 rr=$(mktemp -d)
 git -C "$rr" init -q . && git -C "$rr" config user.email carol@amd.com && git -C "$rr" config user.name Carol
@@ -306,6 +314,11 @@ t "the human reviewer and the path authors do" \
 printf '%s' '{"author":{"login":"alice"},"reviews":[],"files":[{"path":"sub/brand_new.py","additions":900,"deletions":0}]}' > "$rr/meta2.json"
 t "an all-new-file PR falls back to the parent dir's authors" \
   "$(roster_of "$rr/meta2.json" "$rr" | grep -cE '^(Carol|dave)$')" "2"
+git -C "$rr" config user.email alice@amd.com && git -C "$rr" config user.name "Alice Smith"
+echo z > "$rr/sub/author_only.py" && git -C "$rr" add . && git -C "$rr" commit -qm three
+printf '%s' '{"author":{"login":"alice","name":"Alice Smith"},"reviews":[{"author":{"login":"alice"}}],"files":[{"path":"sub/author_only.py"}]}' > "$rr/meta3.json"
+t "an author-only path falls back to independent parent contributors" \
+  "$(roster_of "$rr/meta3.json" "$rr" | tr -d '\r' | paste -sd, -)" "dave,Carol"
 rm -rf "$rr"
 
 echo "[derive]"
