@@ -34,12 +34,13 @@ from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, range_constexpr
+
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
-from flydsl.expr import const_expr, gpu, range_constexpr
 
 WAVE = 64
 NUM_HEADS = 16
@@ -178,10 +179,13 @@ def _with_q_reads(acts, q_reg, q_lds, first):
 
 
 @lru_cache(maxsize=8)
-def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
+def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
     """Launcher of the ping-pong kernel. ``n_cu``: CUs of the device (one 8-wave WG per
-    CU), which sizes the tail split. Launch: q, kv, idx, out, n_tok, topk, scale, sink,
-    ceil(n_tok / TOKENS_PER_WG), stream; the launcher adds the tail split's WGs."""
+    CU), which sizes the tail split. ``device``: the GPU index the launcher is for, only
+    to key this cache: FlyDSL keeps a launcher's loaded kernel, and one loaded on a GPU
+    does not launch on another (hipErrorInvalidDevice). Launch: q, kv, idx, out, n_tok,
+    topk, scale, sink, ceil(n_tok / TOKENS_PER_WG), stream; the launcher adds the tail
+    split's WGs."""
     HAS_SINK = bool(has_sink)
     N_CU_B = int(n_cu)
     module_name = (

@@ -64,6 +64,17 @@ def _index_span_ok(n_tok: int, topk: int) -> bool:
     return 0 < n_tok * topk * 4 <= 0xFFFFFFFF
 
 
+def scale_ok(scale: float) -> bool:
+    """softmax_scale in the kernel's range: finite and positive."""
+    return 0 < scale < float("inf")
+
+
+def same_device(q: torch.Tensor, *tensors: torch.Tensor | None) -> bool:
+    """q on a GPU and every given tensor on q's device: the kernel takes raw device
+    pointers, so a host or another GPU's tensor must not reach it."""
+    return q.is_cuda and all(t is None or t.device == q.device for t in tensors)
+
+
 def sparse_mla_pp_preferred(n_tok: int, topk: int) -> bool:
     """Whether this kernel is at least 1.1x faster than the Gluon kernel for T = n_tok
     at this top-k."""
@@ -75,7 +86,8 @@ def sparse_mla_pp_supported(
 ) -> bool:
     """Whether the kernel takes this call: gfx942, bf16 contiguous q [T, 16, 512] and kv
     [N, 512], T * topk == n_indices with topk % 32 == 0, int32 offsets in range. Host
-    metadata only: no sync. The caller still owns the uniform-CSR guarantee."""
+    metadata only: no sync. Devices are same_device's to check, and the uniform CSR is
+    the caller's to guarantee."""
     if get_gfx_runtime() != "gfx942":
         return False
     if q.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16:
@@ -125,10 +137,15 @@ def sparse_mla_pp_fwd_flydsl(
             f"range; got q {tuple(q.shape)} {q.dtype}, kv {tuple(kv.shape)} {kv.dtype}, "
             f"{kv_indices.numel()} indices"
         )
+    if not same_device(q, kv, kv_indices, out, attn_sink):
+        raise ValueError(
+            "sparse_mla_pp needs q on a GPU and kv, kv_indices, out and attn_sink on its "
+            f"device ({q.device})"
+        )
     n_tok = q.shape[0]
     topk = kv_indices.numel() // n_tok
     scale = 1.0 / math.sqrt(HEAD_DIM) if softmax_scale is None else float(softmax_scale)
-    if not 0 < scale < float("inf"):
+    if not scale_ok(scale):
         raise ValueError(f"softmax_scale must be finite and positive, got {scale}")
     if out is None:
         out = torch.empty_like(q)
@@ -140,7 +157,9 @@ def sparse_mla_pp_fwd_flydsl(
     else:
         attn_sink = torch.empty(1, dtype=torch.float32, device=q.device)
     idx = kv_indices.reshape(-1).to(torch.int32).contiguous()
-    kernel = compile_sparse_mla_pp(has_sink, n_cu=_cu_count(_device_index(q.device)))
+    device = _device_index(q.device)
+    # a launcher per GPU: one loaded on a GPU does not launch on another
+    kernel = compile_sparse_mla_pp(has_sink, n_cu=_cu_count(device), device=device)
     _run_compiled(
         kernel,
         ptr_arg(q, fx.BFloat16),

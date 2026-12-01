@@ -36,6 +36,7 @@ GFX942_LAUNCH_PATHS = (
     SRC + "_triton_kernels/attention/sparse_attention_dsv4.py",
     "op_tests/triton_tests/attention/test_pa_prefill_sparse.py",
     SRC + "attention/sparse_mla.py",
+    TEST_SPARSE_MLA,
     *SPARSE_MLA_PP_PATHS,
 )
 TESTS = "op_tests/triton_tests/"

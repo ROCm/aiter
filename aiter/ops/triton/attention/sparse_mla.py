@@ -733,14 +733,17 @@ def _sparse_mla_fwd_gfx942_pp(
 ):
     """(out, None) from the FlyDSL ping-pong kernel (aiter/ops/flydsl/sparse_mla_pp.py),
     or None to stay on the Gluon kernel. It takes rope-free bf16 H=16 D=512 calls with a
-    uniform top-k (kv_indptr[t] == t * topk, topk % 32 == 0), no split-K, LSE, sentinel or
-    epilogue request, and a (tokens, top-k) where it is at least 1.1x faster
+    uniform top-k (kv_indptr[t] == t * topk, topk % 32 == 0), a finite positive
+    softmax_scale, every tensor on q's device, no split-K, LSE, sentinel or epilogue
+    request, and a (tokens, top-k) where it is at least 1.1x faster
     (sparse_mla_pp_preferred). Proving the CSR uniform syncs on the device, so it is
     skipped under CUDA graph capture."""
     if not routable or kv_lora_rank != 512 or qk_rope_head_dim != 0:
         return None
     try:
         from aiter.ops.flydsl.sparse_mla_pp import (
+            same_device,
+            scale_ok,
             sparse_mla_pp_fwd_flydsl,
             sparse_mla_pp_preferred,
             sparse_mla_pp_supported,
@@ -754,6 +757,11 @@ def _sparse_mla_fwd_gfx942_pp(
         return None
     kv = kv_buffer.view(-1, kv_buffer.shape[-1])
     if not sparse_mla_pp_supported(q, kv, n_idx, out):
+        return None
+    # the Gluon kernel takes what this one refuses (e.g. a zero scale): decline, not raise
+    if not scale_ok(float(softmax_scale)):
+        return None
+    if not same_device(q, kv, kv_indptr, kv_indices, out, attn_sink):
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
