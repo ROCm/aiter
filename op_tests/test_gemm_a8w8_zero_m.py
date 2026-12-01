@@ -11,11 +11,11 @@ import torch
 
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_ASM,
-    gemm_a8w8_CK,
     gemm_a8w8_blockscale,
     gemm_a8w8_blockscale_abpreshuffle,
     gemm_a8w8_blockscale_bpreshuffle,
     gemm_a8w8_bpreshuffle,
+    gemm_a8w8_CK,
     gemm_a8w8_mxfp8,
 )
 from aiter.utility import dtypes
