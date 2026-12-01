@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Decode rewrite of ``fused_gemm_a16w16_router_shared_expert_topk`` (router GEMM + bf16 shared expert +
-MoE top-k / routing / MXFP4 activation quant, <= 16 rows; 17 .. 48 rows with ATOM_FOLD_ROUTER_MAX_ROWS): same
+MoE top-k / routing / MXFP4 or MXFP8 activation quant, <= 16 rows; 17 .. 48 rows with ATOM_FOLD_ROUTER_MAX_ROWS): same
 signature, same outputs bit for bit, about 2 us less a launch on gfx1250 (3 .. 3.7 us less than the native pair at
 20 .. 48 rows). See the kernel file for the schedule."""
 
@@ -177,17 +177,24 @@ def fused_gemm_a16w16_router_shared_expert_topk_v2(
     logits: torch.Tensor | None = None,
     shared: torch.Tensor | None = None,
     prenorm: tuple | None = None,
+    quant_mode: str = "fp4",
 ):
     """As ``fused_gemm_a16w16_router_shared_expert_topk``: ``(logits, shared, routed)``, bitwise the same.
 
     prenorm = (ssq, norm_weight, eps) (ATOM_FOLD_POSTNORM, <= 16 rows): x is the residual sum before the
     post-attention RMSNorm, ssq (M, NSSQ power of two) fp32 its per-tile sums of squares, and w_router / w_gate_up
-    are pre-scaled by (1 + norm_weight) along K. Not bitwise the unfolded path (the norm moves past the GEMMs)."""
+    are pre-scaled by (1 + norm_weight) along K. Not bitwise the unfolded path (the norm moves past the GEMMs).
+
+    quant_mode "fp4" (MXFP4 rows, the A4W4 grouped MoE) or "fp8" (MXFP8 e4m3 rows, the A8W4 one): the routed
+    payload and e8m0 scales as ``fused_topk_route_quant`` writes them for that mode."""
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.fused.fused_gemm_a16w16_router_shared_expert_topk_v2 import (
         _gemm_a16w16_router_shared_expert_topk_v2_kernel,
         _gemm_a16w16_router_shared_expert_topk_v2w_kernel,
     )
 
+    if quant_mode not in ("fp4", "fp8"):
+        raise NotImplementedError(f"the router kernel's route quant writes fp4 or fp8, not {quant_mode}")
+    fp8 = quant_mode == "fp8"
     M, K = x.shape
     dev = x.device
     nr_rows, ngu, nd = w_router.shape[0], w_gate_up.shape[0], w_down.shape[0]
@@ -202,7 +209,7 @@ def fused_gemm_a16w16_router_shared_expert_topk_v2(
     rows = torch.empty((M, TOPK), dtype=torch.int32, device=dev)
     mm = torch.empty(EXPERTS, dtype=torch.int32, device=dev)
     ps = torch.empty(EXPERTS, dtype=torch.int32, device=dev)
-    payload = torch.empty((1, contiguous_m, K // 2), dtype=torch.uint8, device=dev)
+    payload = torch.empty((1, contiguous_m, K if fp8 else K // 2), dtype=torch.uint8, device=dev)
     scale = torch.empty((1, contiguous_m // wmma_rep, (K // 32) * wmma_rep), dtype=torch.uint8, device=dev)
     ws = _workspace(dev)
     fws, lsc = _state(dev)
@@ -226,6 +233,6 @@ def fused_gemm_a16w16_router_shared_expert_topk_v2(
         x, w_router, w_gate_up, w_down, logits, h, shared, ws, fws, lsc, nvr, tw, tid, rows, mm, ps,
         payload.view(torch.int32), scale.view(torch.int32), M, x.stride(0), logits.stride(0), h.stride(0),
         shared.stride(0), K=K, NR=n_router, NR_ROWS=nr_rows, NGU=ngu, ND=nd, ALIGN_M=align_m,
-        WMMA_REP=wmma_rep, HAS_NVR=has_nvr, **meta, **extra,
+        WMMA_REP=wmma_rep, HAS_NVR=has_nvr, FP8=int(fp8), **meta, **extra,
     )
     return logits, shared, (tw, tid, mm, rows, ps, payload, scale)

@@ -521,10 +521,39 @@ def _build_g2l_lut(
     return lut, None, None
 
 
-def _gather_a_ok(tile_m, m_warp, n_warp) -> bool:
+def _gather_a_ok(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import gather_a_supported
 
-    return gather_a_supported(tile_m, m_warp, n_warp)
+    return gather_a_supported(tile_m, m_warp, n_warp, scale_prologue)
+
+
+_WARNED_GATHER_TILE_M = False
+
+
+def _gather_tile_is_align(tile_m, align_m) -> bool:
+    """Whether MoE1 can gather A at this tile height: only when it is the
+    experts' row alignment (max(tile_m, tile_m2)).
+
+    psum holds each expert's unpadded end, so a gemm1 tile shorter than the
+    alignment can start inside an expert's tile padding; the bisect then maps
+    it to the next expert and counts the padding rows as valid. Their
+    row_to_token entries are never written in gather mode (the route/quant
+    writes route rows only), so the gather would read token rows at arbitrary
+    16-bit indices, up to 64 MB past the token-major payload: a GPU page fault
+    (2026-11-19: gemm1 64x256 under a 128-row alignment at 2048 rows; MES hung).
+    At tile_m == alignment every tile starts on a route row."""
+    global _WARNED_GATHER_TILE_M
+    if int(tile_m) == int(align_m):
+        return True
+    if not _WARNED_GATHER_TILE_M:
+        _WARNED_GATHER_TILE_M = True
+        logger.warning(
+            "MoE A gather off: gemm1 tile_m %d is not the experts' row alignment %d "
+            "(max of the stage tiles); the gather needs them equal",
+            int(tile_m),
+            int(align_m),
+        )
+    return False
 
 
 def _tdm_align_up(x: int, a: int) -> int:
@@ -619,7 +648,11 @@ def _grouped_a8w4_tdm_moe(
     a1_scale=None,
     allow_gather_defer=True,
     shared=None,
+    moe_gather=None,
+    gather_scale_prologue=None,
 ):
+    # moe_gather=False: no A gather at this size (AITER_MOE_GATHER_CFG "off").
+    # gather_scale_prologue: the gather's scale prologue (None: the environment).
     import functools
 
     import torch
@@ -850,7 +883,13 @@ def _grouped_a8w4_tdm_moe(
                 _pre is not None
                 and _fusable
                 and not _fused_sh
-                and _quant_mode_early == "fp4"
+                # the router kernel quantized for this call's activation dtype
+                and _pre[1][5].shape[-1]
+                == (
+                    hidden_states.shape[1]
+                    if _quant_mode_early == "fp8"
+                    else hidden_states.shape[1] // 2
+                )
                 and _pre[0] == (int(_align_m), int(contiguous_m), int(wmma_rep))
                 and _pre[1][0].data_ptr() == topk_weight.data_ptr()
                 and _pre[1][1].data_ptr() == topk_ids.data_ptr()
@@ -881,7 +920,6 @@ def _grouped_a8w4_tdm_moe(
                 )
             elif (
                 _fusable
-                and _quant_mode_early == "fp4"
                 and fused_topk_route_quant_prefill_supported(
                     _deferred.gating_output,
                     hidden_states,
@@ -896,8 +934,10 @@ def _grouped_a8w4_tdm_moe(
                 _gather_a = (
                     _prepared_row_major
                     and moe_gather_a()
+                    and moe_gather is not False
                     and int(token_num) < 0xFFFF
-                    and _gather_a_ok(tile_m, m_warp, n_warp)
+                    and _gather_a_ok(tile_m, m_warp, n_warp, gather_scale_prologue)
+                    and _gather_tile_is_align(tile_m, _align_m)
                 )
                 _prepared_a1 = fused_topk_route_quant_prefill(
                     _deferred.gating_output,
@@ -906,6 +946,7 @@ def _grouped_a8w4_tdm_moe(
                     align_m=_align_m,
                     contiguous_m=contiguous_m,
                     wmma_rep=wmma_rep,
+                    quant_mode=_quant_mode_early,
                     num_valid_rows=_deferred.num_valid_rows,
                     topk_weights=topk_weight,
                     topk_ids=topk_ids,
@@ -1400,6 +1441,7 @@ def _grouped_a8w4_tdm_moe(
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
             a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
     else:
@@ -1441,6 +1483,7 @@ def _grouped_a8w4_tdm_moe(
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
             a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
         a2_payload, a2_scale = flydsl_moe_fused_quant_preshuffle(
@@ -2085,21 +2128,24 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["n_warp"] = _base_nw
             _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
             _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
-        # AITER_MOE_GATHER_CFG=tile_m,tile_n,tile_k,m_warp,n_warp,num_buffers:
-        # MoE1's tiles when it gathers A (AITER_MOE_GATHER_A), from
-        # AITER_MOE_GATHER_CFG_MIN_TOKENS tokens on (default 2048); MoE2 keeps
+        # AITER_MOE_GATHER_CFG (see moe_gather_cfg): MoE1's tiles when it
+        # gathers A (AITER_MOE_GATHER_A), per token-count bucket; MoE2 keeps
         # its own.
-        _gcfg = os.environ.get("AITER_MOE_GATHER_CFG")
-        if (
-            _gcfg
-            and (
+        _gspec = (
+            moe_gather_cfg(int(token_num), "fp4" if data_format == "fp4" else "fp8")
+            if (
                 moe_gather_a()
                 # A/B of a tile config without the gather (benchmarks).
                 or os.environ.get("AITER_MOE_GEMM1_CFG_ANY", "0") == "1"
             )
-            and int(token_num)
-            >= int(os.environ.get("AITER_MOE_GATHER_CFG_MIN_TOKENS", "2048"))
-        ):
+            else None
+        )
+        if _gspec == "off":
+            _tdm_kw["moe_gather"] = False
+        elif _gspec is not None:
+            _gcfg, _gsp = _gspec
+            if _gsp is not None:
+                _tdm_kw["gather_scale_prologue"] = _gsp
             _s1 = {
                 "tile_m": _tdm_kw.get("tile_m", tile_m),
                 "tile_n": _tdm_kw.get("tile_n", int(n_warp) * 64),
@@ -2113,7 +2159,7 @@ def grouped_gemm_gfx1250_a8w4(
                 _k2 = _k1 + "2"
                 if _tdm_kw.get(_k2) is None:
                     _tdm_kw[_k2] = _s1[_k1]
-            for _k1, _v in zip(_s1, (int(x) for x in _gcfg.split(","))):
+            for _k1, _v in zip(_s1, _gcfg):
                 _tdm_kw[_k1] = _v
         return _grouped_a8w4_tdm_moe(
             hidden_states,
@@ -2593,10 +2639,15 @@ def fused_topk_route_quant_supported(
 _TOPK_ROUTE_QUANT_GEOMETRY: dict = {}
 
 
-def topk_route_quant_decode_geometry(token_num: int, feat_dim: int, topk: int):
-    """``(align_m, contiguous_m, wmma_rep)`` of this row count's fp4 decode call, once an
-    unfused call has run (e.g. the warmup), else None."""
-    return _TOPK_ROUTE_QUANT_GEOMETRY.get((int(token_num), int(feat_dim), int(topk)))
+def topk_route_quant_decode_geometry(
+    token_num: int, feat_dim: int, topk: int, quant_mode: str = "fp4"
+):
+    """``(align_m, contiguous_m, wmma_rep)`` of this row count's decode call in
+    ``quant_mode`` ("fp4" or "fp8"), once an unfused call has run (e.g. the
+    warmup), else None."""
+    return _TOPK_ROUTE_QUANT_GEOMETRY.get(
+        (int(token_num), int(feat_dim), int(topk), quant_mode)
+    )
 
 
 def fused_topk_route_quant(
@@ -2634,9 +2685,9 @@ def fused_topk_route_quant(
     token_num, feat_dim = hidden_states.shape
     experts = int(gating_output.shape[1]) - int(shared)
     n_out = int(topk) + int(shared)
-    if quant_mode == "fp4" and not shared:
+    if not shared:
         _TOPK_ROUTE_QUANT_GEOMETRY.setdefault(
-            (int(token_num), int(feat_dim), int(topk)),
+            (int(token_num), int(feat_dim), int(topk), quant_mode),
             (int(align_m), int(contiguous_m), int(wmma_rep)),
         )
     if topk_weights is None:
@@ -2766,6 +2817,72 @@ def moe_gather_a() -> bool:
     token and MoE1 TDM-gathers its A rows by index, instead of reading the
     top-k copies the route/quant writes otherwise."""
     return os.environ.get("AITER_MOE_GATHER_A", "0") in _TRUTHY_ENV
+
+
+def moe_gather_cfg(token_num: int, quant_mode: str = "fp4"):
+    """MoE1's tile for a ``token_num``-row call from AITER_MOE_GATHER_CFG
+    (``quant_mode`` "fp4") or AITER_MOE_GATHER_CFG_FP8 (``quant_mode`` "fp8",
+    the a8w4 MoE: MXFP8 rows are twice as wide, so its tiles are its own; unset,
+    every fp8 call keeps its CSV tile):
+    None keeps the CSV tile (which gathers A when it can), ``"off"`` turns the
+    gather off, otherwise ``((tile_m, tile_n, tile_k, m_warp, n_warp,
+    num_buffers), scale_prologue or None)``.
+
+    AITER_MOE_GATHER_CFG is ``entry[;entry...]``, each ``[min_tokens:]spec``
+    with ``spec`` one of ``tile_m,tile_n,tile_k,m_warp,n_warp,num_buffers``
+    (an optional 7th value: the gather's scale prologue 0..3, as
+    AITER_TDM_GATHER_SCALE_PROLOGUE), ``csv`` or ``off``. An entry holds from
+    its ``min_tokens`` up to the next larger bound; an entry without one starts
+    at AITER_MOE_GATHER_CFG_MIN_TOKENS (default 2048), so the single-tile form
+    ``AITER_MOE_GATHER_CFG=128,256,256,2,4,3`` keeps its meaning. Below the
+    smallest bound the CSV tile runs."""
+    raw = os.environ.get(
+        "AITER_MOE_GATHER_CFG" if quant_mode == "fp4" else "AITER_MOE_GATHER_CFG_FP8", ""
+    )
+    if not raw.strip():
+        return None
+    entries = _parse_moe_gather_cfg(
+        raw, int(os.environ.get("AITER_MOE_GATHER_CFG_MIN_TOKENS", "2048"))
+    )
+    spec = None
+    for bound, value in entries:
+        if int(token_num) < bound:
+            break
+        spec = value
+    return None if spec == "csv" else spec
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_moe_gather_cfg(raw: str, default_min: int):
+    """AITER_MOE_GATHER_CFG's entries as ((min_tokens, spec), ...) sorted by
+    bound (see moe_gather_cfg)."""
+    entries = {}
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        bound, sep, spec = part.rpartition(":")
+        bound = int(bound) if sep else int(default_min)
+        spec = spec.strip().lower()
+        if spec not in ("csv", "off"):
+            vals = tuple(int(v) for v in spec.split(","))
+            # Fewer than six values override a prefix, as the single-tile form
+            # always did.
+            if not 1 <= len(vals) <= 7:
+                raise ValueError(
+                    "AITER_MOE_GATHER_CFG: a tile is tile_m,tile_n,tile_k,m_warp,"
+                    f"n_warp,num_buffers[,scale_prologue], got {part!r}"
+                )
+            sp = vals[6] if len(vals) == 7 else None
+            if sp is not None and sp not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"AITER_MOE_GATHER_CFG: the scale prologue is 0..3, got {part!r}"
+                )
+            spec = (vals[:6], sp)
+        if bound in entries:
+            raise ValueError(f"AITER_MOE_GATHER_CFG: bound {bound} given twice")
+        entries[bound] = spec
+    return tuple(sorted(entries.items()))
 
 
 @functools.cache
@@ -2909,7 +3026,8 @@ def fused_topk_route_quant_prefill(
     rows) in one kernel, then the e8m0 rows into MoE1's WMMA-interleaved
     layout (``moe_scatter_preshuffle_scale``'s pass, bounded by psum). Same
     returns and layouts as ``fused_topk_route_quant`` (rows inside an expert in
-    another order). fp4 only (the a8w4 / fp4 MoE's activation format).
+    another order). ``quant_mode`` "fp4" (MXFP4 rows, the fp4 MoE) or "fp8"
+    (MXFP8 rows, the a8w4 MoE); the e8m0 rows are the same either way.
     ``shared`` as for ``fused_topk_route_quant``.
 
     ``row_major_scale``: one launch; the scale comes back row-major
@@ -2923,8 +3041,8 @@ def fused_topk_route_quant_prefill(
     """
     if gather_payload and not row_major_scale:
         raise ValueError("gather_payload needs row_major_scale")
-    if quant_mode != "fp4":
-        raise NotImplementedError("the prefill route/quant writes MXFP4 only")
+    if quant_mode not in ("fp4", "fp8"):
+        raise NotImplementedError(f"the prefill route/quant writes fp4 or fp8, not {quant_mode}")
     device = hidden_states.device
     token_num, feat_dim = hidden_states.shape
     experts = int(gating_output.shape[1]) - int(shared)
