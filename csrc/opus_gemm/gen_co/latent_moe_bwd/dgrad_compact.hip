@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-#include "opus_gemm_pipeline_a16w16_grouped_gfx950.cuh"
+#include "gfx950/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh"
 
 using Full = opus_gemm_a16w16_grouped_traits_gfx950<256, 256, true>;
 using Mid = opus_gemm_a16w16_grouped_traits_gfx950<192, 256, true>;

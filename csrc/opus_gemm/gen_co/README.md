@@ -414,17 +414,15 @@ The TN grid uses 336 workgroups of 256 threads per expert pair. Device memory
 for BF16 weights and FP32 dW (63 MiB per expert) limits E on MI355X well
 before the grid limit.
 
-To reproduce the images, point the generator at the `csrc` directory of
-[ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
-Compact NN applies `latent_moe_bwd/dgrad_compact.patch` to the original OPUS C++
-pipeline in a temporary directory and compiles `latent_moe_bwd/dgrad_compact.hip`
-with the `amdgpu-named-reg-pin-std` LLVM branch at
-`583640bc544035fcc87177fee0410e0d87693919`. The same compiler builds
-`latent_moe_bwd/wgrad_stream.hip` after applying `latent_moe_bwd/wgrad_stream.patch`.
+The compact NN and stream TN HIP entries include the local
+[`opus_gemm_pipeline_a16w16_grouped_gfx950.cuh`](../include/gfx950/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh).
+The pipeline is derived from [ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
 Stream TN uses the run1 expert-pair order and a 132-element LDS pitch for
-its non-temporal FP32 epilogue. The build requires ROCm 7.2 and GNU patch.
+its non-temporal FP32 epilogue. Build from this checkout with ROCm 7.2 and
+the `amdgpu-named-reg-pin-std` LLVM branch at
+`583640bc544035fcc87177fee0410e0d87693919`.
 
 ```bash
-python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py /path/to/upstream/csrc \
+python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py \
     --rocm /opt/rocm --llvm-bin /path/to/pinning-llvm/bin
 ```
