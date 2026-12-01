@@ -2162,7 +2162,7 @@ def check_fp8_gqa32_q_kv_lds_reuse(calls: int = 3000) -> None:
                     **splits,
                 )
                 err = (out.float() - ref).abs().amax(-1)
-                num_bad[decode_qlen] += int((err > 0.03).any())
+                num_bad[decode_qlen] += int(not (err <= 0.03).all())
     finally:
         load.kill()
         load.wait()
