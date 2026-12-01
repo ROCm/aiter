@@ -11,6 +11,7 @@ bits. Runs on 2 and 4 gfx950 GPUs.
     python3 op_tests/multigpu_tests/triton_test/test_triton_ar_fp8.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_ar_fp8.py
 """
+
 import multiprocessing as mp
 
 import pytest
@@ -46,30 +47,44 @@ def _worker(rank, world, init_method):
 
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
-    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=rank, world_size=world
+    )
     try:
         ar = TritonAllReduce(rank, world, max_bytes=max(SIZES) * 2, fp8=True)
         ar.register(dist.group.WORLD)
         failures = []
         for dtype in (torch.bfloat16, torch.float16):
 
-            def inputs(n, seed):
+            def inputs(n, seed, dtype=dtype):
                 g = torch.Generator(device=dev).manual_seed(seed)
-                xs = [torch.randn(n, generator=g, device=dev).to(dtype) for _ in range(world)]
+                xs = [
+                    torch.randn(n, generator=g, device=dev).to(dtype)
+                    for _ in range(world)
+                ]
                 return xs[rank], sum(t.float() for t in xs)
 
-            def check(tag, n, y, s):
+            def check(tag, n, y, s, dtype=dtype):
                 ref = _qref(s, dtype)
                 # one fp8 step (12.5% of the value, or the subnormal step) of
                 # slack: values at a rounding tie may round either way
                 d = (y.float() - ref.float()).abs()
-                sc = torch.nn.functional.pad(s.abs(), (0, (-n) % 128)).view(-1, 128).amax(
-                    1, keepdim=True) / 448
-                tol = 0.126 * ref.float().abs() + sc.expand(-1, 128).flatten()[:n] * 2.0 ** -8
+                sc = (
+                    torch.nn.functional.pad(s.abs(), (0, (-n) % 128))
+                    .view(-1, 128)
+                    .amax(1, keepdim=True)
+                    / 448
+                )
+                tol = (
+                    0.126 * ref.float().abs()
+                    + sc.expand(-1, 128).flatten()[:n] * 2.0**-8
+                )
                 bad = (d > tol) | y.isnan()
                 if bad.any():
-                    failures.append(f"rank {rank} {tag} n={n}: {int(bad.sum())} values off the "
-                                    f"fp8 reference (first at {bad.nonzero().flatten()[:4].tolist()})")
+                    failures.append(
+                        f"rank {rank} {tag} n={n}: {int(bad.sum())} values off the "
+                        f"fp8 reference (first at {bad.nonzero().flatten()[:4].tolist()})"
+                    )
                 mine = y.view(torch.int16).int().cpu()  # gloo has no int16
                 parts = [torch.empty_like(mine) for _ in range(world)]
                 dist.all_gather(parts, mine)
@@ -114,7 +129,9 @@ def _run(world):
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world) as pool:
-        results = [pool.apply_async(_worker, (r, world, init_method)) for r in range(world)]
+        results = [
+            pool.apply_async(_worker, (r, world, init_method)) for r in range(world)
+        ]
         return [f for r in results for f in r.get(timeout=1800)]
 
 
@@ -132,7 +149,9 @@ if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
     else:
         for world in WORLDS:
             if torch.cuda.device_count() < world:
-                logger.warning(f"test_triton_ar_fp8: {world} GPUs skipped, not enough GPUs")
+                logger.warning(
+                    f"test_triton_ar_fp8: {world} GPUs skipped, not enough GPUs"
+                )
                 continue
             test_triton_ar_fp8(world)
             logger.info(f"test_triton_ar_fp8: {world} GPUs passed")

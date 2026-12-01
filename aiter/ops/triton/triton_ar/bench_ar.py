@@ -17,6 +17,7 @@ fp8 all-gather providers (lossy; DTYPE=fp16, the only dtype aiter quantises):
   car_fp8     tensor_model_parallel_all_reduce(x, open_fp8_quant=True); aiter
               quantises only fp16 with numel >= 262144, else plain CAR
 """
+
 import os
 
 import torch
@@ -27,8 +28,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # torchrun sets WORLD_SIZE; WORLD (default 4) sizes the aiter path's own spawn
 W = int(os.environ.get("WORLD_SIZE", os.environ.get("WORLD", "4")))
 PROVIDERS = os.environ.get("PROVIDERS", "triton").split(",")
-SIZES = [int(v) for v in os.environ.get(
-    "SIZES", ",".join(str(1 << k) for k in range(13, 27))).split(",")]  # 8 KB .. 64 MB
+SIZES = [
+    int(v)
+    for v in os.environ.get(
+        "SIZES", ",".join(str(1 << k) for k in range(13, 27))
+    ).split(",")
+]  # 8 KB .. 64 MB
 CALLS = int(os.environ.get("CALLS", "10"))
 REPLAYS = int(os.environ.get("REPLAYS", "50"))
 TRIALS = int(os.environ.get("TRIALS", "3"))
@@ -37,6 +42,7 @@ DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}[os.environ.get("DTYPE", 
 
 def _worker(rank, init):
     import contextlib
+
     dev = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(dev)
     use_aiter = init is not None
@@ -44,17 +50,21 @@ def _worker(rank, init):
         import aiter
         from aiter.dist.communication_op import tensor_model_parallel_all_reduce
         from aiter.dist.parallel_state import get_tp_group, graph_capture
+
         aiter.init_dist_env(W, rank, distributed_init_method=init)
         g = get_tp_group().cpu_group
         nccl_group = get_tp_group().device_group
     else:
         from aiter.ops.triton.triton_ar import TritonAllReduce
+
         dist.init_process_group("gloo")
         g = dist.group.WORLD
         kw = {}
         if os.environ.get("ONE_SHOT_BYTES"):
             kw["one_shot_bytes"] = int(os.environ["ONE_SHOT_BYTES"])
-        ar = TritonAllReduce(rank, W, max_bytes=max(SIZES), fp8="triton_fp8" in PROVIDERS, **kw)
+        ar = TritonAllReduce(
+            rank, W, max_bytes=max(SIZES), fp8="triton_fp8" in PROVIDERS, **kw
+        )
         ar.register(g)
     res = {}
     try:
@@ -68,13 +78,31 @@ def _worker(rank, init):
             xa = x.clone()  # rccl reduces in place; values grow, timing does not change
             fns = {}
             if use_aiter:
-                fns["car"] = ((lambda: tensor_model_parallel_all_reduce(x)), graph_capture)
-                fns["car_fp8"] = ((lambda: tensor_model_parallel_all_reduce(x, open_fp8_quant=True)),
-                                  graph_capture)
-                fns["rccl"] = ((lambda: dist.all_reduce(xa, group=nccl_group)), graph_capture)
+                fns["car"] = (
+                    (lambda x=x: tensor_model_parallel_all_reduce(x)),
+                    graph_capture,
+                )
+                fns["car_fp8"] = (
+                    (
+                        lambda x=x: tensor_model_parallel_all_reduce(
+                            x, open_fp8_quant=True
+                        )
+                    ),
+                    graph_capture,
+                )
+                fns["rccl"] = (
+                    (lambda xa=xa: dist.all_reduce(xa, group=nccl_group)),
+                    graph_capture,
+                )
             else:
-                fns["triton"] = ((lambda: ar(x, out)), contextlib.nullcontext)
-                fns["triton_fp8"] = ((lambda: ar(x, out, fp8=True)), contextlib.nullcontext)
+                fns["triton"] = (
+                    (lambda x=x, out=out: ar(x, out)),
+                    contextlib.nullcontext,
+                )
+                fns["triton_fp8"] = (
+                    (lambda x=x, out=out: ar(x, out, fp8=True)),
+                    contextlib.nullcontext,
+                )
             for p in PROVIDERS:
                 fn, ctx = fns[p]
                 for _ in range(3):
@@ -117,13 +145,20 @@ def _print(res):
     print(f"{os.environ.get('DTYPE', 'bf16')}, us/call (algbw GB/s = bytes / time)")
     print("size  " + " ".join(f"{p:>16}" for p in PROVIDERS))
     for nb in SIZES:
-        print(f"{_fmt(nb):>5} " + " ".join(
-            f"{res[(nb, p)]:>8.2f} ({nb / res[(nb, p)] / 1e3:>5.1f})" for p in PROVIDERS))
+        print(
+            f"{_fmt(nb):>5} "
+            + " ".join(
+                f"{res[(nb, p)]:>8.2f} ({nb / res[(nb, p)] / 1e3:>5.1f})"
+                for p in PROVIDERS
+            )
+        )
 
 
 def main():
     if "RANK" in os.environ:
-        assert not {"rccl", "car", "car_fp8"} & set(PROVIDERS), "rccl / car need the aiter path"
+        assert not {"rccl", "car", "car_fp8"} & set(
+            PROVIDERS
+        ), "rccl / car need the aiter path"
         res = _worker(int(os.environ["RANK"]), None)
         if int(os.environ["RANK"]) == 0:
             _print(res)
@@ -131,6 +166,7 @@ def main():
         return
     from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
     from aiter.test_common import ensure_spawn_method
+
     ensure_spawn_method()
     init = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(W) as pool:

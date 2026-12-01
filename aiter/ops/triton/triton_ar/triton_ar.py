@@ -41,6 +41,7 @@ Rules found the hard way (see README.md):
     a [NGPU, 32] tile, not a 1-D [NGPU] vector (that deadlocked);
   * Triton's AMD buffer-ops pass is switched off for these kernels.
 """
+
 import contextlib
 import os
 
@@ -68,28 +69,37 @@ def _load_ipc():
     global _ipc
     if _ipc is None:
         from torch.utils.cpp_extension import load
+
         rocm = os.environ.get("ROCM_PATH", "/opt/rocm")
         tag = torch.__version__.replace("+", "_")
-        root = os.environ.get("TRITON_AR_BUILD_DIR",
-                              os.path.join(os.path.expanduser("~"), ".aiter", "triton_ar"))
+        root = os.environ.get(
+            "TRITON_AR_BUILD_DIR",
+            os.path.join(os.path.expanduser("~"), ".aiter", "triton_ar"),
+        )
         build = os.path.join(root, f"torch-{tag}")
         os.makedirs(build, exist_ok=True)
-        _ipc = load(name="_lamport_ipc",
-                    sources=[os.path.join(_HERE, "csrc", "lamport_ipc.cpp")],
-                    extra_include_paths=[os.path.join(_HERE, "csrc"),
-                                         os.path.join(rocm, "include")],
-                    extra_cflags=["-D__HIP_PLATFORM_AMD__"],
-                    extra_ldflags=[f"-L{rocm}/lib", "-lamdhip64"],
-                    build_directory=build, verbose=False)
+        _ipc = load(
+            name="_lamport_ipc",
+            sources=[os.path.join(_HERE, "csrc", "lamport_ipc.cpp")],
+            extra_include_paths=[
+                os.path.join(_HERE, "csrc"),
+                os.path.join(rocm, "include"),
+            ],
+            extra_cflags=["-D__HIP_PLATFORM_AMD__"],
+            extra_ldflags=[f"-L{rocm}/lib", "-lamdhip64"],
+            build_directory=build,
+            verbose=False,
+        )
     return _ipc
 
 
 def _no_buffer_ops():
     try:
         from triton import knobs
+
         amd = knobs.amd
         assert hasattr(amd, "use_buffer_ops")
-    except Exception:
+    except (ImportError, AttributeError, AssertionError):  # Triton without the knob
         return contextlib.nullcontext()
 
     @contextlib.contextmanager
@@ -97,6 +107,7 @@ def _no_buffer_ops():
         with amd.scope():
             amd.use_buffer_ops = False
             yield
+
     return scope()
 
 
@@ -188,10 +199,25 @@ def _pack(f_lo, f_hi, BF16: tl.constexpr):
 
 
 @triton.jit
-def _ar_one_shot(x_ptr, out_ptr, cnt_ptr, nw,
-                 B0, B1, B2, B3, B4, B5, B6, B7,
-                 RANK: tl.constexpr, NGPU: tl.constexpr, SLOT: tl.constexpr,
-                 BLK: tl.constexpr, BF16: tl.constexpr):
+def _ar_one_shot(
+    x_ptr,
+    out_ptr,
+    cnt_ptr,
+    nw,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    B6,
+    B7,
+    RANK: tl.constexpr,
+    NGPU: tl.constexpr,
+    SLOT: tl.constexpr,
+    BLK: tl.constexpr,
+    BF16: tl.constexpr,
+):
     pid = tl.program_id(0)
     g = tl.arange(0, NGPU)[:, None]
     loc = _hint(pid * BLK + tl.arange(0, BLK))
@@ -205,8 +231,9 @@ def _ar_one_shot(x_ptr, out_ptr, cnt_ptr, nw,
 
     xw = tl.load(x_ptr + loc, mask=m, other=0)
     x2 = g * 0 + xw[None, :]
-    dst = tl.multiple_of((bases + (c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
-                         [16, 1])
+    dst = tl.multiple_of(
+        (bases + (c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)), [16, 1]
+    )
     tl.store(dst + loc2, _canon(x2), mask=peer, cache_modifier=".wt")
     src = me + c * BUF + g * SLOT + loc2
     w = tl.load(src, cache_modifier=".cv")
@@ -218,16 +245,37 @@ def _ar_one_shot(x_ptr, out_ptr, cnt_ptr, nw,
     hi = tl.sum(_hi(w, BF16), axis=0)
     tl.store(out_ptr + loc, _pack(lo, hi, BF16), mask=m)
     full = tl.full([NGPU, BLK], -1, tl.int32)
-    tl.store(me + ((c + 2) % 3) * BUF + g * SLOT + loc2, full, mask=(g != RANK), cache_modifier=".wt")
+    tl.store(
+        me + ((c + 2) % 3) * BUF + g * SLOT + loc2,
+        full,
+        mask=(g != RANK),
+        cache_modifier=".wt",
+    )
     tl.debug_barrier()
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
 @triton.jit
-def _ar_two_shot(x_ptr, out_ptr, cnt_ptr, nw,
-                 B0, B1, B2, B3, B4, B5, B6, B7,
-                 RANK: tl.constexpr, NGPU: tl.constexpr, SLOT: tl.constexpr,
-                 BLK: tl.constexpr, BF16: tl.constexpr, BASE: tl.constexpr):
+def _ar_two_shot(
+    x_ptr,
+    out_ptr,
+    cnt_ptr,
+    nw,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    B6,
+    B7,
+    RANK: tl.constexpr,
+    NGPU: tl.constexpr,
+    SLOT: tl.constexpr,
+    BLK: tl.constexpr,
+    BF16: tl.constexpr,
+    BASE: tl.constexpr,
+):
     pid = tl.program_id(0)
     g = tl.arange(0, NGPU)[:, None]
     loc = _hint(pid * BLK + tl.arange(0, BLK))
@@ -245,8 +293,10 @@ def _ar_two_shot(x_ptr, out_ptr, cnt_ptr, nw,
     gpos2 = g * PART + loc2
     peer = (g != RANK) & (loc2 < PART) & (gpos2 < nw)
     xv = tl.load(x_ptr + gpos2, mask=peer, other=0)
-    dst1 = tl.multiple_of((bases + (R1 + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
-                          [16, 1])
+    dst1 = tl.multiple_of(
+        (bases + (R1 + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
+        [16, 1],
+    )
     tl.store(dst1 + loc2, _canon(xv), mask=peer, cache_modifier=".wt")
     gme = _hint(RANK * PART + loc)
     mm = (loc < PART) & (gme < nw)
@@ -262,8 +312,10 @@ def _ar_two_shot(x_ptr, out_ptr, cnt_ptr, nw,
     red = _pack(tl.sum(_lo(w, BF16), axis=0), tl.sum(_hi(w, BF16), axis=0), BF16)
     tl.store(out_ptr + gme, red, mask=mm)
     red2 = g * 0 + _canon(red)[None, :]
-    dst2 = tl.multiple_of((bases + (R2 + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
-                          [16, 1])
+    dst2 = tl.multiple_of(
+        (bases + (R2 + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
+        [16, 1],
+    )
     tl.store(dst2 + loc2, red2, mask=mine, cache_modifier=".wt")
     src2 = me + R2 + c * BUF + g * SLOT + loc2
     v = tl.load(src2, cache_modifier=".cv")
@@ -273,18 +325,46 @@ def _ar_two_shot(x_ptr, out_ptr, cnt_ptr, nw,
     tl.store(out_ptr + gpos2, v, mask=peer)
     r = (c + 2) % 3
     full = tl.full([NGPU, BLK], -1, tl.int32)
-    tl.store(me + R1 + r * BUF + g * SLOT + loc2, full, mask=(g != RANK), cache_modifier=".wt")
-    tl.store(me + R2 + r * BUF + g * SLOT + loc2, full, mask=(g != RANK), cache_modifier=".wt")
+    tl.store(
+        me + R1 + r * BUF + g * SLOT + loc2,
+        full,
+        mask=(g != RANK),
+        cache_modifier=".wt",
+    )
+    tl.store(
+        me + R2 + r * BUF + g * SLOT + loc2,
+        full,
+        mask=(g != RANK),
+        cache_modifier=".wt",
+    )
     tl.debug_barrier()
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
 @triton.jit
-def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
-                     B0, B1, B2, B3, B4, B5, B6, B7,
-                     RANK: tl.constexpr, NGPU: tl.constexpr, SLOT: tl.constexpr,
-                     QSLOT: tl.constexpr, BF16: tl.constexpr, BASE: tl.constexpr,
-                     QBASE: tl.constexpr, dbg_ptr=None, MAXIT: tl.constexpr = 0):
+def _ar_two_shot_fp8(
+    x_ptr,
+    out_ptr,
+    cnt_ptr,
+    nw,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    B6,
+    B7,
+    RANK: tl.constexpr,
+    NGPU: tl.constexpr,
+    SLOT: tl.constexpr,
+    QSLOT: tl.constexpr,
+    BF16: tl.constexpr,
+    BASE: tl.constexpr,
+    QBASE: tl.constexpr,
+    dbg_ptr=None,
+    MAXIT: tl.constexpr = 0,
+):
     """Two-shot with an fp8 all-gather (aiter CAR's open_fp8_quant scheme):
     phase 1 pushes full precision; phase 2 pushes the reduced part as e4m3fn
     with one fp32 scale (amax / 448) per 128 values -- one 64-word tile. The
@@ -310,8 +390,10 @@ def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
     gpos2 = g * PART + loc2
     peer = (g != RANK) & (gpos2 < nw)
     xv = tl.load(x_ptr + gpos2, mask=peer, other=0)
-    dst1 = tl.multiple_of((bases + (BASE + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
-                          [16, 1])
+    dst1 = tl.multiple_of(
+        (bases + (BASE + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
+        [16, 1],
+    )
     tl.store(dst1 + loc2, _canon(xv), mask=peer, cache_modifier=".wt")
     gme = _hint(RANK * PART + loc)
     mm = gme < nw
@@ -326,7 +408,10 @@ def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
         if MAXIT > 0:
             it += 1
             if it > MAXIT:
-                tl.atomic_add(dbg_ptr, tl.sum(tl.sum((_sentinel(w) & mine).to(tl.int32), axis=1), axis=0))
+                tl.atomic_add(
+                    dbg_ptr,
+                    tl.sum(tl.sum((_sentinel(w) & mine).to(tl.int32), axis=1), axis=0),
+                )
                 w = tl.where(_sentinel(w), 0, w)
     xme = tl.load(x_ptr + (g * 0 + gme[None, :]), mask=(g == RANK) & mm2, other=0)
     w = tl.where(g == RANK, xme, tl.where(mine, w, 0))
@@ -349,15 +434,22 @@ def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
     j = tl.arange(0, QW)
     qloc2 = g * 0 + (pid * QW + j)[None, :]
     qmine = (g != RANK) & ((RANK * PART + pid * BLK + 2 * j)[None, :] < nw)
-    dq2 = tl.multiple_of((bases + (QBASE + c * QBUF + RANK * QSLOT) * 4).to(tl.pointer_type(tl.int32)),
-                         [16, 1])
+    dq2 = tl.multiple_of(
+        (bases + (QBASE + c * QBUF + RANK * QSLOT) * 4).to(tl.pointer_type(tl.int32)),
+        [16, 1],
+    )
     tl.store(dq2 + qloc2, g * 0 + qword[None, :], mask=qmine, cache_modifier=".wt")
     # the scale word: lane j == 0 of row g (1-D [NGPU] vectors deadlocked)
     zq = qloc2 * 0
-    sdst = (bases + (QBASE + c * QBUF + RANK * QSLOT + QD + pid) * 4).to(tl.pointer_type(tl.int32))
-    tl.store(sdst + zq, zq + scale.to(tl.int32, bitcast=True),
-             mask=(g != RANK) & (j[None, :] == 0) & (RANK * PART + pid * BLK < nw),
-             cache_modifier=".wt")
+    sdst = (bases + (QBASE + c * QBUF + RANK * QSLOT + QD + pid) * 4).to(
+        tl.pointer_type(tl.int32)
+    )
+    tl.store(
+        sdst + zq,
+        zq + scale.to(tl.int32, bitcast=True),
+        mask=(g != RANK) & (j[None, :] == 0) & (RANK * PART + pid * BLK < nw),
+        cache_modifier=".wt",
+    )
 
     qsrc = me + QBASE + c * QBUF + g * QSLOT + qloc2
     ssrc = me + QBASE + c * QBUF + g * QSLOT + QD + pid + zq
@@ -384,20 +476,40 @@ def _ar_two_shot_fp8(x_ptr, out_ptr, cnt_ptr, nw,
     # elements than threads (2026-11-30).
     sc = sv.to(tl.float32, bitcast=True)
     f0 = (qv & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
-    f1 = ((qv >> 8) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
-    f2 = ((qv >> 16) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
-    f3 = ((qv >> 24) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc
+    f1 = ((qv >> 8) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(
+        tl.float32
+    ) * sc
+    f2 = ((qv >> 16) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(
+        tl.float32
+    ) * sc
+    f3 = ((qv >> 24) & 0xFF).to(tl.int8).to(tl.float8e4nv, bitcast=True).to(
+        tl.float32
+    ) * sc
     opos = g * PART + pid * BLK + 2 * j[None, :]
     tl.store(out_ptr + opos, _pack(f0, f1, BF16), mask=qpeer)
-    tl.store(out_ptr + opos + 1, _pack(f2, f3, BF16), mask=(g != RANK) & (opos + 1 < nw))
+    tl.store(
+        out_ptr + opos + 1, _pack(f2, f3, BF16), mask=(g != RANK) & (opos + 1 < nw)
+    )
 
     r = (c + 2) % 3
-    tl.store(me + BASE + r * BUF + g * SLOT + loc2, tl.full([NGPU, BLK], -1, tl.int32),
-             mask=(g != RANK), cache_modifier=".wt")
-    tl.store(me + QBASE + r * QBUF + g * QSLOT + qloc2, tl.full([NGPU, QW], -1, tl.int32),
-             mask=(g != RANK), cache_modifier=".wt")
-    tl.store(me + QBASE + r * QBUF + g * QSLOT + QD + pid + zq, tl.full([NGPU, QW], -1, tl.int32),
-             mask=(g != RANK) & (j[None, :] == 0), cache_modifier=".wt")
+    tl.store(
+        me + BASE + r * BUF + g * SLOT + loc2,
+        tl.full([NGPU, BLK], -1, tl.int32),
+        mask=(g != RANK),
+        cache_modifier=".wt",
+    )
+    tl.store(
+        me + QBASE + r * QBUF + g * QSLOT + qloc2,
+        tl.full([NGPU, QW], -1, tl.int32),
+        mask=(g != RANK),
+        cache_modifier=".wt",
+    )
+    tl.store(
+        me + QBASE + r * QBUF + g * QSLOT + QD + pid + zq,
+        tl.full([NGPU, QW], -1, tl.int32),
+        mask=(g != RANK) & (j[None, :] == 0),
+        cache_modifier=".wt",
+    )
     tl.debug_barrier()
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
@@ -410,17 +522,30 @@ class TritonAllReduce:
     rank is the position in the group; device is the local GPU (default: the
     current device). They differ when each process sees only its own GPU."""
 
-    def __init__(self, rank, nGPU, max_bytes=64 << 20, one_shot_bytes=64 << 10, fp8=False,
-                 device=None):
+    def __init__(
+        self,
+        rank,
+        nGPU,
+        max_bytes=64 << 20,
+        one_shot_bytes=64 << 10,
+        fp8=False,
+        device=None,
+    ):
         assert nGPU in (2, 4, 8) and 0 <= rank < nGPU
         self.rank, self.nGPU = rank, nGPU
         if device is None:
             device = torch.cuda.current_device()
-        dev = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        dev = (
+            torch.device("cuda", device)
+            if isinstance(device, int)
+            else torch.device(device)
+        )
         assert dev.type == "cuda" and dev.index is not None, "device must name one GPU"
         self.max_bytes, self.one_shot_bytes = max_bytes, one_shot_bytes
         max_words = triton.cdiv(max_bytes, 4)
-        self.slot1 = triton.cdiv(min(one_shot_bytes, max_bytes) // 4, SLOT_ALIGN) * SLOT_ALIGN
+        self.slot1 = (
+            triton.cdiv(min(one_shot_bytes, max_bytes) // 4, SLOT_ALIGN) * SLOT_ALIGN
+        )
         self.slot2 = triton.cdiv(triton.cdiv(max_words, nGPU), SLOT_ALIGN) * SLOT_ALIGN
         self.base2 = 3 * nGPU * self.slot1
         self.inbox_bytes = 3 * nGPU * (self.slot1 + 2 * self.slot2) * 4
@@ -432,7 +557,9 @@ class TritonAllReduce:
         self.base_q = self.base_f1 + 3 * nGPU * self.slot2
         if fp8:
             self.inbox_bytes += 3 * nGPU * (self.slot2 + self.qslot) * 4
-        self._buf = _load_ipc().UncachedIpcBuffer(rank, nGPU, self.inbox_bytes, 0xFF, dev.index)
+        self._buf = _load_ipc().UncachedIpcBuffer(
+            rank, nGPU, self.inbox_bytes, 0xFF, dev.index
+        )
         n_prog = max(self.slot1 // BLK1, self.slot2 // min(BLK2, 64))
         self.cnt = torch.zeros((3, n_prog), dtype=torch.int32, device=dev)
         self._bases = None
@@ -457,12 +584,16 @@ class TritonAllReduce:
         n = x.numel()
         nbytes = n * x.element_size()
         assert n % 8 == 0 and x.data_ptr() % 16 == 0 and nbytes <= self.max_bytes
-        assert x.is_cuda and x.device == self.cnt.device, "x must be on this rank's device"
+        assert (
+            x.is_cuda and x.device == self.cnt.device
+        ), "x must be on this rank's device"
         out = torch.empty_like(x) if out is None else out
         # out is written with x's size: a smaller or mismatched out would be
         # written past its end
         assert out.shape == x.shape and out.dtype == x.dtype
-        assert out.device == x.device and out.is_contiguous() and out.data_ptr() % 16 == 0
+        assert (
+            out.device == x.device and out.is_contiguous() and out.data_ptr() % 16 == 0
+        )
         if n == 0:
             return out
         nw = n // 2
@@ -474,18 +605,50 @@ class TritonAllReduce:
                 assert self.fp8, "construct with fp8=True"
                 part = triton.cdiv(triton.cdiv(nw, self.nGPU), 64) * 64
                 _ar_two_shot_fp8[(part // 64,)](
-                    xi, oi, self.cnt[2], nw, *self._bases, RANK=self.rank, NGPU=self.nGPU,
-                    SLOT=self.slot2, QSLOT=self.qslot, BF16=bf16, BASE=self.base_f1,
-                    QBASE=self.base_q, num_warps=self.nGPU, **self._dbg_kw())
+                    xi,
+                    oi,
+                    self.cnt[2],
+                    nw,
+                    *self._bases,
+                    RANK=self.rank,
+                    NGPU=self.nGPU,
+                    SLOT=self.slot2,
+                    QSLOT=self.qslot,
+                    BF16=bf16,
+                    BASE=self.base_f1,
+                    QBASE=self.base_q,
+                    num_warps=self.nGPU,
+                    **self._dbg_kw(),
+                )
             elif nbytes <= self.one_shot_bytes:
                 _ar_one_shot[(triton.cdiv(nw, BLK1),)](
-                    xi, oi, self.cnt[0], nw, *self._bases, RANK=self.rank, NGPU=self.nGPU,
-                    SLOT=self.slot1, BLK=BLK1, BF16=bf16, num_warps=self.nGPU)
+                    xi,
+                    oi,
+                    self.cnt[0],
+                    nw,
+                    *self._bases,
+                    RANK=self.rank,
+                    NGPU=self.nGPU,
+                    SLOT=self.slot1,
+                    BLK=BLK1,
+                    BF16=bf16,
+                    num_warps=self.nGPU,
+                )
             else:
                 blk2 = BLK2
                 part = triton.cdiv(triton.cdiv(nw, self.nGPU), blk2) * blk2
                 _ar_two_shot[(part // blk2,)](
-                    xi, oi, self.cnt[1], nw, *self._bases, RANK=self.rank, NGPU=self.nGPU,
-                    SLOT=self.slot2, BLK=blk2, BF16=bf16, BASE=self.base2,
-                    num_warps=self.nGPU)
+                    xi,
+                    oi,
+                    self.cnt[1],
+                    nw,
+                    *self._bases,
+                    RANK=self.rank,
+                    NGPU=self.nGPU,
+                    SLOT=self.slot2,
+                    BLK=blk2,
+                    BF16=bf16,
+                    BASE=self.base2,
+                    num_warps=self.nGPU,
+                )
         return out

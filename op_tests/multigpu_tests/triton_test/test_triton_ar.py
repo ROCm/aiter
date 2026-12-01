@@ -11,6 +11,7 @@ get the same bits. Runs on 2 and 4 gfx950 GPUs, with one-shot forced up to
     python3 op_tests/multigpu_tests/triton_test/test_triton_ar.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_ar.py
 """
+
 import multiprocessing as mp
 import os
 
@@ -25,8 +26,21 @@ from aiter.test_common import ensure_spawn_method
 
 # Elements. One-shot is <= 32768 bf16 elements (64 KB); 32776, 65544, 1048584
 # give uneven two-shot parts.
-SIZES = [8, 1024, 4096, 32768, 32776, 65536, 65544, 262144, 1048576, 1048584,
-         8, 4194304, 1024]
+SIZES = [
+    8,
+    1024,
+    4096,
+    32768,
+    32776,
+    65536,
+    65544,
+    262144,
+    1048576,
+    1048584,
+    8,
+    4194304,
+    1024,
+]
 # odd last dimension, numel a multiple of 8: one-shot and two-shot sizes
 ODD_SHAPES = [(8, 3), (16, 1027), (2048, 1025)]
 # (GPUs, one_shot_bytes, one visible GPU per rank)
@@ -42,7 +56,9 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
     local = 0 if own_gpu else rank
     torch.cuda.set_device(local)
     dev = torch.device("cuda", local)
-    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=rank, world_size=world
+    )
     try:
         kw = {"one_shot_bytes": one_shot_bytes} if one_shot_bytes else {}
         ar = TritonAllReduce(rank, world, max_bytes=max(SIZES) * 2, **kw)
@@ -50,8 +66,10 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
 
         def inputs(n, seed, dtype):
             g = torch.Generator(device=dev).manual_seed(seed)
-            xs = [torch.randn(n, generator=g, dtype=torch.float32, device=dev).to(dtype)
-                  for _ in range(world)]
+            xs = [
+                torch.randn(n, generator=g, dtype=torch.float32, device=dev).to(dtype)
+                for _ in range(world)
+            ]
             ref = xs[0].float()
             for t in xs[1:]:
                 ref = ref + t.float()
@@ -65,8 +83,10 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
             d = (y.view(torch.int16).int() - ref.view(torch.int16).int()).abs()
             if (d > 1).any():
                 idx = (d > 1).nonzero().flatten()[:8].tolist()
-                failures.append(f"rank {rank} {tag} n={n}: {int((d > 1).sum())} values off "
-                                f"by > 1 ulp from the fp32 sum (first at {idx})")
+                failures.append(
+                    f"rank {rank} {tag} n={n}: {int((d > 1).sum())} values off "
+                    f"by > 1 ulp from the fp32 sum (first at {idx})"
+                )
             mine = y.view(torch.int16).to(torch.int32).cpu()  # gloo has no int16
             parts = [torch.empty_like(mine) for _ in range(world)]
             dist.all_gather(parts, mine)
@@ -106,7 +126,9 @@ def _worker(rank, world, init_method, one_shot_bytes, own_gpu):
                 y = ar(x.view(shape))
                 torch.cuda.synchronize()
                 if y.shape != shape:
-                    failures.append(f"rank {rank} {tag} shape {shape}: output shape {tuple(y.shape)}")
+                    failures.append(
+                        f"rank {rank} {tag} shape {shape}: output shape {tuple(y.shape)}"
+                    )
                 check(f"shape {shape} {tag}", x.numel(), y.view(-1), ref)
         dist.barrier()
         return failures
@@ -120,8 +142,12 @@ def _run(world, one_shot_bytes, own_gpu):
     _load_ipc()  # build the IPC helper once, before the ranks start
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
-    env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
-    visible = env.split(",") if env else [str(i) for i in range(torch.cuda.device_count())]
+    env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
+    visible = (
+        env.split(",") if env else [str(i) for i in range(torch.cuda.device_count())]
+    )
     # One process per rank. With own_gpu, each starts with HIP_VISIBLE_DEVICES
     # naming only its GPU (device 0 in that process, so device != rank); it
     # must be in the environment at spawn, as importing this module already
@@ -134,8 +160,10 @@ def _run(world, one_shot_bytes, own_gpu):
         for r in range(world):
             if own_gpu:
                 os.environ["HIP_VISIBLE_DEVICES"] = visible[r]
-            p = ctx.Process(target=_proc, args=(queue, r, world, init_method, one_shot_bytes,
-                                                own_gpu))
+            p = ctx.Process(
+                target=_proc,
+                args=(queue, r, world, init_method, one_shot_bytes, own_gpu),
+            )
             p.start()
             procs.append(p)
     finally:
@@ -156,7 +184,8 @@ def _run(world, one_shot_bytes, own_gpu):
 def _proc(queue, *args):
     try:
         queue.put(_worker(*args))
-    except Exception as e:  # report instead of leaving the parent waiting
+    # any error is reported, so the parent never waits for a dead rank
+    except Exception as e:  # noqa: BLE001
         queue.put([f"rank {args[0]}: {type(e).__name__}: {e}"])
 
 
@@ -177,5 +206,7 @@ if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
                 logger.warning(f"test_triton_ar: {world} GPUs skipped, not enough GPUs")
                 continue
             test_triton_ar(world, one_shot_bytes, own_gpu)
-            logger.info(f"test_triton_ar: {world} GPUs, one_shot_bytes={one_shot_bytes}, "
-                        f"own_gpu={own_gpu} passed")
+            logger.info(
+                f"test_triton_ar: {world} GPUs, one_shot_bytes={one_shot_bytes}, "
+                f"own_gpu={own_gpu} passed"
+            )
