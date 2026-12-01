@@ -26,6 +26,7 @@ from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.layout_utils import crd2idx
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
     _e8m0_byte_to_f32,
+    _expert_i32_buffer_tiles,
     _global_i32_buffer_tiles,
     _global_i32_buffer_view,
     global_typed_ptr,
@@ -435,6 +436,8 @@ class _BLoader(NamedTuple):
     # same per-K-step f32 scales that load_scale returns.
     load_scale_raw: Callable | None = None
     convert_scale: Callable | None = None
+    # W resource starts at expert ``e`` (indices are within the expert).
+    w_per_expert_base: bool = False
 
 
 # gfx942 MXFP4: E2M1 mag 0..7 as E4M3FNUZ fp8 bytes for one v_perm_b32.
@@ -547,11 +550,15 @@ def make_b_loader(
     _is_int4 = w_dtype == "int4"
     _is_bf16 = w_dtype == "bf16"
     _is_fp8 = w_dtype == "fp8"
+    _is_fp4 = w_dtype == "fp4"
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     assert not (_is_fp8 and _is_gfx942), "fp8 (MXFP8) W needs gfx950 cvt_scalef32"
     assert not _is_fp8 or TILE_K % 128 == 0, "fp8 W needs TILE_K % 128 == 0"
+    # 4-bit W bytes: one 32-bit buffer over them mis-addresses experts past 4 GiB.
+    _w_bytes = NE * N_OUT * (K // 2)
+    assert not (_is_int4 and _w_bytes > 0xFFFFFFFF), "int4 W past 4 GiB: not re-based"
     # W tensors whose per-expert base is folded into the buffer resource address.
-    _w_per_expert_base = _is_bf16 or _is_fp8
+    _w_per_expert_base = _is_bf16 or _is_fp8 or (_is_fp4 and _w_bytes > 0xFFFFFFFF)
     # Emitted before the layouts/resources below: this is where the stages used to
     # compute it, and the ISA is sensitive to the order operands are materialized in.
     expert_off = e * fx.Int32(N_OUT)
@@ -617,17 +624,15 @@ def make_b_loader(
     # ---- buffer resources -----------------------------------------------------
     # bf16 W [E, N_OUT, K] whole-tensor extent overflows the 32-bit num_records/i32
     # byte-offset at large E (E896: 6.6GB): fold the per-expert base into the i64
-    # resource addr and index within the expert (fp8 W too). mxfp4/int4 keep the
-    # whole-tensor path.
+    # resource addr and index within the expert (fp8 W too; mxfp4 past 4 GiB, e.g.
+    # E896 at TP1: 9.9GB). int4 and smaller mxfp4 keep the whole-tensor path.
     if const_expr(_w_per_expert_base):
-        _w_per_expert_bytes = N_OUT * (K * (2 if _is_bf16 else 1))
-        w_base_i64 = fx.Int64(arg_bq) + fx.Int64(e) * fx.Int64(_w_per_expert_bytes)
-        w_tiles = _global_i32_buffer_tiles(
-            w_base_i64, min(_w_per_expert_bytes, 0xFFFFFFFF), 4
+        _w_per_expert_bytes = N_OUT * (
+            K_HALF if _is_fp4 else K * (2 if _is_bf16 else 1)
         )
+        w_tiles = _expert_i32_buffer_tiles(arg_bq, e, _w_per_expert_bytes, 4)
     else:
-        _w_bytes = NE * N_OUT * K_HALF
-        w_tiles = _global_i32_buffer_tiles(arg_bq, min(_w_bytes, 0xFFFFFFFF), 4)
+        w_tiles = _global_i32_buffer_tiles(arg_bq, _w_bytes, 4)
     # W dwordx4 load via BufferCopy128b atom (cache modifier in the aux field).
     w_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(b_cache_mod), fx.Int32)
     w_reg_lay = fx.make_layout(4, 1)
@@ -636,7 +641,7 @@ def make_b_loader(
         # port MFMA-K32 block is two such slots 128 B apart (see load_b_raw_int4).
         w_copy_atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(b_cache_mod), fx.Int32)
         w_reg_lay2 = fx.make_layout(2, 1)
-        w_tiles8 = _global_i32_buffer_tiles(arg_bq, min(_w_bytes, 0xFFFFFFFF), 2)
+        w_tiles8 = _global_i32_buffer_tiles(arg_bq, _w_bytes, 2)
     if _is_int4:
         # int4 groupwise scale buffer (E, G//2, N_OUT, 2) bf16 -> G//2 dwords per N.
         _sw_bytes = NE * N_OUT * _g_half * 4
@@ -690,7 +695,7 @@ def make_b_loader(
     def col(*n_terms):
         """Address one 16-wide N block; this lane owns row ``sum(n_terms) + lane``."""
         col_g = _sum(n_terms[0], n_terms[1:]) + lane_mod_16
-        # bf16/fp8 W fold the expert into the resource base (above); mxfp4/int4 index it.
+        # A per-expert W resource (above) already starts at the expert; else index it.
         _row_expert_off = fx.Int32(0) if const_expr(_w_per_expert_base) else expert_off
         row = _row_expert_off + col_g
         n_blk = row // fx.Int32(16)
@@ -977,4 +982,5 @@ def make_b_loader(
         upconvert=upconvert_b,
         load_scale_raw=load_scale_raw,
         convert_scale=convert_scale,
+        w_per_expert_base=_w_per_expert_base,
     )
