@@ -1174,14 +1174,25 @@ _LAYOUTS = {
 }
 
 
+_STRIDED_SHAPES = {
+    # (T, H, sequence lengths)
+    "varlen": (1024, 4, [300, 200, 524]),
+    # One sequence with GLM-5.3-Flash's 16 heads per TP4 rank and a partial last chunk.
+    "glm tp4": (777, 16, None),
+}
+
+
 @pytest.mark.parametrize("chunks_per_seg", [0, 4])
+@pytest.mark.parametrize("shape", list(_STRIDED_SHAPES))
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
-def test_strided_operands_match_packed(layout, chunks_per_seg, monkeypatch):
+def test_strided_operands_match_packed(layout, shape, chunks_per_seg, monkeypatch):
     """Strided q, k, v and g give the packed answer, to the bit."""
+    T, H, lens = _STRIDED_SHAPES[shape]
     if layout == "batched bands":
-        args, kw = make_inputs(2, 512, 4), {}
+        args, kw = make_inputs(2, T // 2, H), {}
     else:
-        args, kw = make_inputs(1, 1024, 4), {"cu_seqlens": _varlen([300, 200, 524])}
+        args = make_inputs(1, T, H)
+        kw = {"cu_seqlens": _varlen(lens)} if lens else {}
     kw.update(
         output_final_state=True, state_v_first=True, chunks_per_seg=chunks_per_seg
     )
