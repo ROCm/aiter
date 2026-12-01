@@ -128,21 +128,18 @@ def _issue_tile_load(
             k_desc,
             [row, 0, (page_off * K_X).to(gl.int32)],
             k_smem.index(buf),
-            warp_used_hint=0b0011,
         )
         if VALUE_TRANSPOSED:
             gl.amd.gfx1250.tdm.async_load(
                 v_desc,
                 [row, (page_off // V_X).to(gl.int32), 0, 0],
                 v_smem.index(buf),
-                warp_used_hint=0b1100,
             )
         else:
             gl.amd.gfx1250.tdm.async_load(
                 v_desc,
                 [row, 0, page_off.to(gl.int32)],
                 v_smem.index(buf),
-                warp_used_hint=0b1100,
             )
 
 
@@ -364,17 +361,26 @@ def _process_tile(
         scores = scores * (tile_k_scale * qk_scale)[None, :]
     else:
         scores = scores * qk_scale
-    if QUERY_QUANT_MODE == 1:
-        scores = scores * per_token_q_scale[:, None]
+    # The per-token Q scale is positive: it scales the row maximum and is
+    # fused into the exponent, instead of multiplying every score.
 
     # Query row t sees keys [ctx - SW + t + 1, ctx - qlen + t].
-    mask = row_valid[:, None] & col_valid[None, :]
-    if IS_CAUSAL:
-        causal_ext = query_seq_len - 1 - row_pos
-        mask = mask & ((causal_ext[:, None] + cols[None, :]) < context_length)
     if SLIDING_WINDOW > 0:
+        mask = row_valid[:, None] & col_valid[None, :]
+        if IS_CAUSAL:
+            causal_ext = query_seq_len - 1 - row_pos
+            mask = mask & ((causal_ext[:, None] + cols[None, :]) < context_length)
         mask = mask & (cols[None, :] >= window_lo + row_pos[:, None])
-    scores = gl.where(mask, scores, float("-inf"))
+        scores = gl.where(mask, scores, float("-inf"))
+    else:
+        # Interior tiles: every column is visible to every query row, and padded
+        # rows (zero Q) stay finite and are never stored. Skip the mask there.
+        if tile_start + TILE_SIZE + query_seq_len - 1 > context_length:
+            mask = row_valid[:, None] & col_valid[None, :]
+            if IS_CAUSAL:
+                causal_ext = query_seq_len - 1 - row_pos
+                mask = mask & ((causal_ext[:, None] + cols[None, :]) < context_length)
+            scores = gl.where(mask, scores, float("-inf"))
 
     # Online softmax in the log2 domain.
     ROW_QK: gl.constexpr = gl.SliceLayout(1, QK_LAYOUT)
@@ -404,10 +410,15 @@ def _process_tile(
         )
     else:
         tile_max = gl.max(scores, axis=1)
+    if QUERY_QUANT_MODE == 1:
+        tile_max = tile_max * per_token_q_scale
     m_new = gl.maximum(m_i, tile_max)
     m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
     alpha = gl.exp2(m_i - m_safe)
-    p = gl.exp2(scores - m_safe[:, None])
+    if QUERY_QUANT_MODE == 1:
+        p = gl.exp2(scores * per_token_q_scale[:, None] - m_safe[:, None])
+    else:
+        p = gl.exp2(scores - m_safe[:, None])
     if DEFER_ROW_SUM:
         # Warps split the tile: add p per column and sum the row once, after
         # the loop. This removes a cross-warp reduction from each tile.
@@ -807,8 +818,8 @@ def _pa_decode_gluon_gfx1250(
                     V_SMEM_LAYOUT,
                 )
 
-        # TDM ops each warp issues per tile: a gather is issued by all warps.
-        TDM_OPS: gl.constexpr = 2 if KV_GATHER else 1
+        # TDM ops each warp issues per tile: all warps issue the K and the V op.
+        TDM_OPS: gl.constexpr = 2
 
         # ==================== Prologue: NUM_BUFFERS tiles in flight ====================
         for j in gl.static_range(NUM_BUFFERS):
