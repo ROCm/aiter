@@ -47,8 +47,8 @@ def canon(v):
         f = float(v)
         return str(int(f)) if f.is_integer() else repr(f)
     except ValueError:
-        low = v.lower()
-        return ALIAS.get(low, low if low in ("true", "false") else v)
+        low = v.lower()  # pandas rewrites True/TRUE; no key differs only by case
+        return ALIAS.get(low, low)
 
 
 def tokens(path, marker):

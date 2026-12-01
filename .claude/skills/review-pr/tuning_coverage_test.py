@@ -57,6 +57,15 @@ class TuningCoverageTest(unittest.TestCase):
                         "gfx950,256,9,9,9,False,k,4\ngfx950,256,4,5,6.0,false,k,2\n")
         self.assertIn("No tuned/untuned row mismatches", out)
 
+    def test_moe_quant_type_spellings_match(self):
+        moe_in, moe_out = "token,q_type\n", "cu_num,token,q_type,us\n"
+        base = self.commit({"m/x_untuned_fmoe.csv": moe_in, "m/x_tuned_fmoe.csv": moe_out})
+        head = self.commit({"m/x_untuned_fmoe.csv": moe_in + "16,QuantType.per_128x128\n",
+                            "m/x_tuned_fmoe.csv": moe_out + "256,16,QuantType.per_1x128,3\n"})
+        r = subprocess.run([sys.executable, str(SCRIPT), str(self.repo), base, head],
+                           capture_output=True, text=True)
+        self.assertIn("No tuned/untuned row mismatches", r.stdout)
+
     def test_unpaired_and_ambiguous_names(self):
         out = self.scan("1,2,3,False\n9,9,9,False\n",
                         "gfx950,256,1,2,3,False,k,4\ngfx950,256,9,9,9,False,k,4\n",
