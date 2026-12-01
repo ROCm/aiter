@@ -38,7 +38,7 @@ import torch.distributed
 from torch.distributed import Backend, ProcessGroup
 
 from aiter import logger, torch_compile_guard
-from aiter.dist.ar_rms_group_quant import AR_RMS_GROUP_QUANTS, group_quant_scale_shape
+from aiter.dist import ar_rms_quant
 from aiter.dist.device_communicators.pynccl_wrapper import ncclDataTypeEnum
 from aiter.dist.utils import env_flag
 
@@ -250,19 +250,19 @@ def fused_allreduce_rmsnorm_group_quant_fake(
     prefill_support: bool = False,
     gemma_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    spec = AR_RMS_GROUP_QUANTS[quant]
+    spec = ar_rms_quant.GROUP_QUANTS[quant]
     return (
         torch.empty_like(inp, dtype=spec.quant_dtype),
         torch.empty_like(res_inp),
         torch.empty(
-            group_quant_scale_shape(spec, inp.shape),
+            ar_rms_quant.scale_shape(spec, inp.shape),
             dtype=spec.scale_dtype,
             device=inp.device,
         ),
     )
 
 
-# The group quants of ar_rms_group_quant.AR_RMS_GROUP_QUANTS, by key (quant).
+# The group quants of ar_rms_quant.GROUP_QUANTS, by key (quant).
 # mutates_args=[]: Inductor does not remove an auto_functionalized_v2 that
 # returns E8M0 ("auto_functionalized_v2 was not removed").
 @torch_compile_guard(gen_fake=fused_allreduce_rmsnorm_group_quant_fake, mutates_args=[])
@@ -977,7 +977,7 @@ class GroupCoordinator:
         # "per_group"/"mxfp4"/"mxfp8") from the public API and its helpers.
         if hadamard_rotate and quant_type != "mxfp4":
             raise ValueError("hadamard_rotate is MXFP4-only")
-        if quant_type in AR_RMS_GROUP_QUANTS:
+        if quant_type in ar_rms_quant.GROUP_QUANTS:
             if emit_bf16:
                 raise ValueError(f"emit_bf16 is not supported with {quant_type}")
             return fused_allreduce_rmsnorm_group_quant_(

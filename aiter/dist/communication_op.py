@@ -20,9 +20,7 @@ from typing import Any
 import torch
 import torch.distributed
 
-from aiter.ops.enum import QuantType
-from aiter.utility.dtypes import fp4x2, fp8
-
+from . import ar_rms_quant
 from .parallel_state import (
     get_custom_group,
     get_dp_group,
@@ -31,143 +29,6 @@ from .parallel_state import (
     get_tp_group,
     has_custom_group,
 )
-
-# Fused AR + RMSNorm + quant: which epilogue a (quant_type, quant_dtype) pair asks
-# for. quant_type names the quant block (the granularity) or a format, which is a
-# granularity and an element type in one name; quant_dtype picks the element type.
-# Each supported pair takes one route, named by a trace-safe key.
-
-# Granularity names (and QuantType.per_Token / per_1x128 / per_128x128 / per_1x32).
-_FUSED_AR_RMS_GRANULARITY_ALIASES = {
-    "per_token": "per_token",
-    "per-token": "per_token",
-    "per_group": "per_1x128",
-    "per-group": "per_1x128",
-    "per_1x128": "per_1x128",
-    "per_1x32": "per_1x32",
-}
-# Format names: a granularity and an element type.
-_FUSED_AR_RMS_FORMAT_ALIASES = {
-    "fp8": ("per_token", fp8),
-    "fp8_per_token": ("per_token", fp8),
-    "per_token_fp8": ("per_token", fp8),
-    "fp8_per_group": ("per_1x128", fp8),
-    "per_group_fp8": ("per_1x128", fp8),
-    "fp4": ("per_1x32", fp4x2),
-    "fp4_e2m1": ("per_1x32", fp4x2),
-    "mx_fp4": ("per_1x32", fp4x2),
-    "mxfp4": ("per_1x32", fp4x2),
-    "mxfp8": ("per_1x32", fp8),
-}
-# The supported (granularity, element type) pairs and the route each takes. A
-# group quant (fused_allreduce_rmsnorm_group_quant) also has an entry in
-# ar_rms_group_quant.AR_RMS_GROUP_QUANTS.
-_FUSED_AR_RMS_QUANTS = {
-    ("per_token", fp8): "per_token",
-    ("per_1x128", fp8): "per_group",
-    ("per_1x32", fp4x2): "mxfp4",
-    ("per_1x32", fp8): "mxfp8",
-}
-# quant_dtype left out: the element type each granularity meant before it.
-_FUSED_AR_RMS_DEFAULT_DTYPE = {"per_token": fp8, "per_1x128": fp8, "per_1x32": fp4x2}
-# Every quant_type string by the route it takes with quant_dtype left out.
-_FUSED_AR_RMS_QUANT_ALIASES = {
-    **{
-        name: _FUSED_AR_RMS_QUANTS[(g, _FUSED_AR_RMS_DEFAULT_DTYPE[g])]
-        for name, g in _FUSED_AR_RMS_GRANULARITY_ALIASES.items()
-    },
-    **{
-        name: _FUSED_AR_RMS_QUANTS[fmt]
-        for name, fmt in _FUSED_AR_RMS_FORMAT_ALIASES.items()
-    },
-}
-
-# Lookup sets for trace-safe dispatch: `enum == enum` graph-breaks Dynamo, so
-# match on int `.value` / string membership instead.
-_PER_GROUP_QUANT_ALIASES = frozenset(
-    k for k, v in _FUSED_AR_RMS_QUANT_ALIASES.items() if v == "per_group"
-)
-_PER_GROUP_QUANT_VALUES = frozenset(
-    q.value
-    for q in (
-        getattr(QuantType, "per_1x128", None),
-        getattr(QuantType, "per_128x128", None),
-    )
-    if q is not None
-)
-_PER_TOKEN_QUANT_VALUES = frozenset(
-    q.value for q in (getattr(QuantType, "per_Token", None),) if q is not None
-)
-_PER_1X32_QUANT_VALUES = frozenset(
-    q.value for q in (getattr(QuantType, "per_1x32", None),) if q is not None
-)
-
-
-def _is_per_group_quant(quant_type):
-    if isinstance(quant_type, str):
-        return quant_type.lower() in _PER_GROUP_QUANT_ALIASES
-    return getattr(quant_type, "value", quant_type) in _PER_GROUP_QUANT_VALUES
-
-
-def _fused_ar_rms_granularity(quant_type):
-    """(granularity, the element type its name fixes or None); granularity None
-    for a quant_type the fused op does not take."""
-    if isinstance(quant_type, str):
-        name = quant_type.lower()
-        fmt = _FUSED_AR_RMS_FORMAT_ALIASES.get(name)
-        if fmt is not None:
-            return fmt
-        return _FUSED_AR_RMS_GRANULARITY_ALIASES.get(name), None
-    v = getattr(quant_type, "value", quant_type)
-    if v in _PER_GROUP_QUANT_VALUES:
-        return "per_1x128", None
-    if v in _PER_TOKEN_QUANT_VALUES:
-        return "per_token", None
-    if v in _PER_1X32_QUANT_VALUES:
-        return "per_1x32", None
-    return None, None
-
-
-def _canonical_fused_ar_rms_quant_type(quant_type, quant_dtype=None):
-    """Trace-safe route key ("per_token" / "per_group" / "mxfp4" / "mxfp8") of a
-    (quant_type, quant_dtype) pair.
-
-    quant_type is a granularity (a QuantType or its name) or a format name;
-    quant_dtype picks the element type, and None keeps the one the format names
-    or the granularity meant before quant_dtype (FP4 for per_1x32, else FP8).
-    Reduces the pybind enum via int ``.value`` (never ``enum == enum``, which
-    graph-breaks Dynamo) so downstream string guards match under torch.compile.
-    """
-    granularity, named_dtype = _fused_ar_rms_granularity(quant_type)
-    if granularity is None:
-        raise ValueError(
-            "unsupported fused AR+RMSNorm quant_type="
-            f"{quant_type!r}; expected per_token, per_group/per_1x128, per_1x32, "
-            "mxfp4 or mxfp8"
-        )
-    if quant_dtype is None:
-        quant_dtype = (
-            _FUSED_AR_RMS_DEFAULT_DTYPE[granularity]
-            if named_dtype is None
-            else named_dtype
-        )
-    elif named_dtype is not None and quant_dtype != named_dtype:
-        raise ValueError(
-            f"quant_type={quant_type!r} names {named_dtype}, "
-            f"not quant_dtype={quant_dtype}"
-        )
-    route = _FUSED_AR_RMS_QUANTS.get((granularity, quant_dtype))
-    if route is None:
-        supported = ", ".join(f"{g} {d}" for g, d in _FUSED_AR_RMS_QUANTS)
-        raise ValueError(
-            f"unsupported fused AR+RMSNorm quant {granularity} {quant_dtype}; "
-            f"supported: {supported}"
-        )
-    return route
-
-
-def _normalize_fused_ar_rms_quant_type(quant_type):
-    return _canonical_fused_ar_rms_quant_type(quant_type)
 
 
 def _assert_no_custom_group(op_name: str):
@@ -283,13 +144,13 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 
     # Enum -> string up front (trace-safe) so downstream string guards match
     # under torch.compile instead of falling to the untraced pybind path.
-    quant_type = _canonical_fused_ar_rms_quant_type(quant_type, quant_dtype)
+    quant_type = ar_rms_quant.canonical_quant_type(quant_type, quant_dtype)
     if hadamard_rotate and quant_type != "mxfp4":
         raise ValueError("hadamard_rotate is MXFP4-only")
 
     # Per-group has its own traceable torch.library method; the generic path would
     # hit raw pybind and graph-break.
-    if _is_per_group_quant(quant_type):
+    if ar_rms_quant.is_per_group_quant(quant_type):
         return get_tp_group().fused_allreduce_rmsnorm_quant_per_group(
             input_,
             residual_inp_,

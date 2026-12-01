@@ -32,7 +32,7 @@ from torch.distributed import ProcessGroup
 # from vllm import _custom_ops as ops
 import aiter as ops
 from aiter import logger
-from aiter.dist.ar_rms_group_quant import ArRmsGroupQuant, group_quant_scale_shape
+from aiter.dist import ar_rms_quant
 from aiter.dist.parallel_state import in_the_same_node_as
 from aiter.dist.utils import env_flag
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -2673,7 +2673,7 @@ class CustomAllreduce:
         res_inp: torch.Tensor,
         w: torch.Tensor,
         eps: float,
-        quant: ArRmsGroupQuant,
+        quant: ar_rms_quant.GroupQuant,
         gemma_norm: bool = False,
     ):
         """lamport_fused_ar_rms with a group-quant out in the same kernel.
@@ -2688,7 +2688,7 @@ class CustomAllreduce:
         out = torch.empty(inp.shape, dtype=quant.quant_dtype, device=inp.device)
         res_out = torch.empty_like(inp)
         scale = torch.empty(
-            group_quant_scale_shape(quant, inp.shape),
+            ar_rms_quant.scale_shape(quant, inp.shape),
             dtype=quant.scale_dtype,
             device=inp.device,
         )

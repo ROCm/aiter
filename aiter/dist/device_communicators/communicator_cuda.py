@@ -8,12 +8,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 from aiter import get_hip_quant, logger
-from aiter.dist.ar_rms_group_quant import (
-    AR_RMS_GROUP_QUANTS,
-    ArRmsGroupQuant,
-    check_group_quant_input,
-    group_quant_scale_shape,
-)
+from aiter.dist import ar_rms_quant
 from aiter.dist.parallel_state import is_global_first_rank
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.enum import QuantType
@@ -67,8 +62,8 @@ def _use_gluon_ar_norm(comm, input_, res_inp_, weight_, lamport: bool) -> bool:
     )
 
 
-# The group quants (ar_rms_group_quant) the Lamport one-shot has the epilogue of:
-# its C++ entry picks the epilogue by the scale's dtype and shape.
+# The group quants (ar_rms_quant.GROUP_QUANTS) the Lamport one-shot has the
+# epilogue of: its C++ entry picks the epilogue by the scale's dtype and shape.
 _LAMPORT_GROUP_QUANTS = frozenset({"mxfp8"})
 
 
@@ -82,7 +77,7 @@ def _gluon_group_quant_op(quant: str):
     return None
 
 
-def _group_quant(x: torch.Tensor, spec: ArRmsGroupQuant):
+def _group_quant(x: torch.Tensor, spec: ar_rms_quant.GroupQuant):
     """``x`` quantized by group quant ``spec`` in a launch of its own: the split
     route's second half."""
     if spec.group_size == 32 and spec.scale_dtype == fp8_e8m0:
@@ -723,7 +718,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # "per_group"/"mxfp4"/"mxfp8") from the public API.
         if hadamard_rotate and quant_type != "mxfp4":
             raise ValueError("hadamard_rotate is MXFP4-only")
-        if quant_type in AR_RMS_GROUP_QUANTS:
+        if quant_type in ar_rms_quant.GROUP_QUANTS:
             return self.fused_allreduce_rmsnorm_group_quant(
                 input_, res_inp_, weight_, eps, quant_type, prefill_support, gemma_norm
             )
@@ -892,7 +887,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         gemma_norm: bool = False,
     ):
         """(out, residual_out, scale) of the group quant ``quant`` (a key of
-        ar_rms_group_quant.AR_RMS_GROUP_QUANTS): ``quant_dtype`` out and row-major
+        ar_rms_quant.GROUP_QUANTS): ``quant_dtype`` out and row-major
         ``scale_dtype`` scales, one per ``group_size`` values of a row, the bytes
         of the AR + RMSNorm it runs followed by that quant. One launch of the
         Lamport one-shot where it has the epilogue and can take the call
@@ -901,11 +896,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
         one or faster at every measured shape (TP4 graph replay, hidden 1024 to
         8192, 1 to 256 rows, and up to the 8 MiB cap)."""
-        spec = AR_RMS_GROUP_QUANTS[quant]
-        check_group_quant_input(quant, spec, input_)
+        spec = ar_rms_quant.GROUP_QUANTS[quant]
+        ar_rms_quant.check_input(quant, spec, input_)
         if input_.shape[0] == 0:
             scale = input_.new_empty(
-                group_quant_scale_shape(spec, input_.shape), dtype=spec.scale_dtype
+                ar_rms_quant.scale_shape(spec, input_.shape), dtype=spec.scale_dtype
             )
             return input_.to(spec.quant_dtype), torch.empty_like(res_inp_), scale
         route = "fused_allreduce_rmsnorm_group_quant"

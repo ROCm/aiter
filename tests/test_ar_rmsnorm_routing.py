@@ -14,8 +14,7 @@ import pytest
 import torch
 
 from aiter import dtypes
-from aiter.dist import communication_op, parallel_state
-from aiter.dist.ar_rms_group_quant import AR_RMS_GROUP_QUANTS
+from aiter.dist import ar_rms_quant, parallel_state
 from aiter.dist.device_communicators import communicator_cuda as cc
 from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 from aiter.ops.enum import QuantType
@@ -206,7 +205,7 @@ def test_mxfp8_route(m, n, gluon, expected):
     assert taken == {path: path == expected for path in taken}, taken
     if expected == "lamport":
         spec = ca.lamport_fused_ar_rms_group_quant.call_args.args[4]
-        assert spec == AR_RMS_GROUP_QUANTS["mxfp8"]
+        assert spec == ar_rms_quant.GROUP_QUANTS["mxfp8"]
     if expected == "split":
         kwargs = quant.call_args.kwargs
         assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
@@ -243,7 +242,7 @@ def test_mxfp8_route(m, n, gluon, expected):
     ],
 )
 def test_quant_type_and_dtype_pick_one_route(quant_type, quant_dtype, expected):
-    pick = communication_op._canonical_fused_ar_rms_quant_type
+    pick = ar_rms_quant.canonical_quant_type
     if expected is ValueError:
         with pytest.raises(ValueError):
             pick(quant_type, quant_dtype)
@@ -254,9 +253,9 @@ def test_quant_type_and_dtype_pick_one_route(quant_type, quant_dtype, expected):
 def test_each_group_quant_route_is_its_pair():
     """A group quant's spec and the (granularity, element type) pair the public API
     maps to it say the same: per_1xN with N its group size, the same element type."""
-    quants = communication_op._FUSED_AR_RMS_QUANTS
+    quants = ar_rms_quant.QUANTS
     pairs = {route: pair for pair, route in quants.items()}
-    for key, spec in AR_RMS_GROUP_QUANTS.items():
+    for key, spec in ar_rms_quant.GROUP_QUANTS.items():
         granularity, quant_dtype = pairs[key]
         assert granularity == f"per_1x{spec.group_size}"
         assert quant_dtype == spec.quant_dtype
