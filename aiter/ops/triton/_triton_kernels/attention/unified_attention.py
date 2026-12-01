@@ -256,6 +256,7 @@ class KVLoader:
     dim_mask: tl.tensor
     v_dim_mask: tl.tensor
     max_seq_prefix_len: tl.tensor
+    last_block_idx: tl.tensor
 
     @triton.constexpr_function
     def __init__(
@@ -279,6 +280,7 @@ class KVLoader:
         dim_mask,
         v_dim_mask,
         max_seq_prefix_len,
+        last_block_idx,
     ):
         self.cfg = cfg
         self.key_cache_ptr = key_cache_ptr
@@ -299,6 +301,7 @@ class KVLoader:
         self.dim_mask = dim_mask
         self.v_dim_mask = v_dim_mask
         self.max_seq_prefix_len = max_seq_prefix_len
+        self.last_block_idx = last_block_idx
 
     @triton.jit
     def tile_mask(self, seq_offset, MASKED: tl.constexpr):
@@ -329,7 +332,10 @@ class KVLoader:
         cfg = self.cfg
         row_ptr = self.block_tables_ptr + self.block_table_offset
         if not cfg.SHUFFLED_KV_CACHE:
-            block_idx = tl.load(row_ptr + seq_offset // cfg.BLOCK_SIZE)
+            # The last tile can run past the sequence; keep its block-table reads inside the table.
+            block_idx = tl.load(
+                row_ptr + tl.minimum(seq_offset // cfg.BLOCK_SIZE, self.last_block_idx)
+            )
         elif cfg.TILE_SIZE == cfg.BLOCK_SIZE:
             block_idx = tl.load(row_ptr + j)
         elif cfg.NUM_SLOTS > 1:
@@ -1188,6 +1194,7 @@ def kernel_unified_attention(
         dim_mask,
         v_dim_mask,
         pgm.max_seq_prefix_len,
+        tl.maximum(pgm.max_seq_prefix_len - 1, 0) // BLOCK_SIZE,
     )
 
     masked_tile_start = pgm.tile_start
