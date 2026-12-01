@@ -1354,6 +1354,56 @@ def test_flydsl_fmha_gfx11_rejects_fp8():
         flydsl_flash_attn_func(q, q.clone(), q.clone())
 
 
+@_gfx11_only
+def test_flydsl_fmha_gfx11_softmax_scale_floor():
+    """Masked keys sit at -1e30 in raw score units and the scale is applied
+    afterwards: at the smallest accepted scale a masked tail block still gets
+    no probability (one real key: output 1, LSE 0; 33 equal keys: output 1),
+    and a smaller scale is rejected."""
+    floor = flydsl_fmha_gfx11._MIN_SOFTMAX_SCALE
+    q = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.ones(1, 1, 1, 64, dtype=torch.bfloat16, device="cuda")
+    for scale in (1e-3, floor):
+        out, lse = flydsl_flash_attn_func(q, q, v, softmax_scale=scale, return_lse=True)
+        assert torch.equal(out, v), f"scale {scale}: {out.flatten()[:4].tolist()}"
+        assert torch.equal(
+            lse, torch.zeros_like(lse)
+        ), f"scale {scale}: lse {lse.item()}"
+    q33 = torch.zeros(1, 33, 1, 64, dtype=torch.bfloat16, device="cuda")
+    v33 = torch.ones(1, 33, 1, 64, dtype=torch.bfloat16, device="cuda")
+    out = flydsl_flash_attn_func(q33, q33, v33, softmax_scale=floor)
+    assert torch.allclose(out, v33, rtol=0, atol=1e-2), out.flatten()[:4].tolist()
+    with pytest.raises(ValueError, match="softmax_scale must be at least"):
+        flydsl_flash_attn_func(q, q, v, softmax_scale=floor / 100)
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_padded_slice_bound():
+    """The kernel drops the rows it pads past seq_q through the descriptor
+    bound, which only works while their offsets cannot wrap at 2**32 bytes: a
+    256-row query block pads seq_q 2 to 256, so with a 32 MiB token stride
+    padded row 128 would land on row 0. Such a slice is rejected; the largest
+    accepted one (padded slice under 2 GiB) computes row 0 exactly (causal:
+    key 0 only, i.e. v[0, 0, 0]) and row 1 against fp32."""
+    dim = 256
+    g = torch.Generator(device="cuda").manual_seed(0)
+    k = torch.randn(1, 2, 1, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, 2, 1, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    q = torch.empty(1, 2, 65536, dim, dtype=torch.bfloat16, device="cuda")  # 64 MiB
+    with pytest.raises(ValueError, match="padded"):
+        flydsl_flash_attn_func(q, k, v, causal=True)
+    heads = 8192  # 256 padded rows x 4 MiB = 1 GiB
+    q = torch.randn(1, 2, heads, dim, generator=g, dtype=torch.bfloat16, device="cuda")
+    out = flydsl_flash_attn_func(q, k, v, causal=True)
+    assert torch.equal(out[0, 0], v[0, 0, 0].expand(heads, dim))
+    s = (q[0, 1].float() @ k[0, :, 0].float().t()) / math.sqrt(dim)
+    ref1 = torch.softmax(s, dim=-1) @ v[0, :, 0].float()
+    err = checkAllclose(
+        ref1, out[0, 1].float(), rtol=1e-2, atol=1e-2, tol_err_ratio=0, msg="row 1"
+    )
+    assert err == 0
+
+
 def test_flydsl_fmha_gfx11_config():
     """Long head_dim-128 attention on gfx1151 and gfx1100 takes the measured
     faster configs; everything else keeps (16, 32, all heads)."""

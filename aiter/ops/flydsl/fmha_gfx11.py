@@ -32,6 +32,11 @@ from .kernels.flash_attn_func_gfx11 import build_flash_attn_func_module_gfx11
 
 __all__ = ["flash_attn_func_gfx11"]
 
+# The kernel masks causal / tail keys at -1e30 in raw score units and applies
+# softmax_scale afterwards; exp2 of their scaled, max-shifted score must be 0,
+# which needs 1e30 * scale * log2(e) >= 128. 1e-28 gives 144.
+_MIN_SOFTMAX_SCALE = 1e-28
+
 
 @lru_cache(maxsize=64)
 def _get_kernel_gfx11(
@@ -204,6 +209,13 @@ def flash_attn_func_gfx11(
         softmax_scale = float(softmax_scale)
         if not math.isfinite(softmax_scale) or softmax_scale <= 0:
             raise ValueError("softmax_scale must be finite and positive")
+        if softmax_scale < _MIN_SOFTMAX_SCALE:
+            raise ValueError(
+                f"softmax_scale must be at least {_MIN_SOFTMAX_SCALE:g} on gfx11: "
+                "the kernel masks keys at -1e30 in raw score units and applies "
+                "the scale afterwards, so a smaller scale lets masked keys leak "
+                "probability"
+            )
 
     if q.dtype in _FP8_DTYPES:
         raise ValueError("the gfx11 kernel supports bf16/f16 only, got FP8 input")
@@ -251,21 +263,23 @@ def flash_attn_func_gfx11(
         causal=causal,
     )
     # A call on the current stream of the current device needs no device or
-    # stream switch and no record_stream: the output is allocated and the
-    # kernel launched on that same stream. The two context managers cost about
-    # as much host time as the kernel takes on a 256-token call, so they are
-    # entered only for an explicit stream or a tensor on another device.
+    # stream switch: the output is allocated and the kernel launched on that
+    # same stream. The two context managers cost about as much host time as the
+    # kernel takes on a 256-token call, so they are entered only for an explicit
+    # stream or a tensor on another device. record_stream stays unconditional:
+    # the caller may sit inside torch.cuda.stream(side) with tensors allocated
+    # on another stream, whose allocator must not reuse the storage before this
+    # launch has run.
     own_stream = stream is None and q.device.index == torch.cuda.current_device()
     with nullcontext() if own_stream else torch.cuda.device(q.device.index):
         launch_stream = (
             stream if stream is not None else torch.cuda.current_stream(q.device)
         )
         with nullcontext() if own_stream else torch.cuda.stream(launch_stream):
-            if not own_stream:
-                for tensor in (q, k, v):
-                    tensor.record_stream(launch_stream)
-                if out is not None:
-                    out.record_stream(launch_stream)
+            for tensor in (q, k, v):
+                tensor.record_stream(launch_stream)
+            if out is not None:
+                out.record_stream(launch_stream)
 
             # Plain BSHD and packed views (e.g. qkv[:, :, i] of [B, S, 3, H, D])
             # are read in place; anything else is copied. .contiguous() returns
@@ -282,14 +296,20 @@ def flash_attn_func_gfx11(
 
             q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
             strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
-            for t, seq, (tok, _) in zip(
-                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), strides
+            # Per-batch buffer descriptors address with 32-bit byte offsets. The
+            # kernel reads and writes whole query / key blocks and relies on the
+            # descriptor bound to drop the rows past seq_q / seq_kv, so the
+            # padded rows must stay below 2 GiB as well: a padded row's own
+            # offset (row x token stride) must not wrap onto a valid row.
+            blocks = (16 * num_waves, block_n, block_n)
+            for t, seq, block, (tok, _) in zip(
+                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
             ):
-                # Per-batch buffer descriptors address with 32-bit byte offsets.
-                rows = (seq - 1) * tok + t.shape[2] * head_dim
+                rows = (-(-seq // block) * block - 1) * tok + t.shape[2] * head_dim
                 if rows * t.element_size() >= 2**31:
                     raise ValueError(
-                        "one batch slice of q/k/v must be smaller than 2 GiB"
+                        "one batch slice of q/k/v, padded to the kernel's query / "
+                        "key block, must be smaller than 2 GiB"
                     )
             # The kernel writes O as plain BSHD: allocate it that way (empty_like
             # would keep the strides of a dense permuted q, e.g. a seq-first
