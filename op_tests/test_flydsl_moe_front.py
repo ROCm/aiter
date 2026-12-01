@@ -23,12 +23,16 @@ E = 128
 # Selection values (score + bias) closer than this may rank either way: the
 # kernels round the logits to bf16 (0.5 ulp moves a sigmoid score <= 9e-4).
 NEAR_TIE = 2e-3
+# Cases that change what the kernel compiles in, as (need_renorm,
+# routed_scaling_factor); "no_bias" also drops the expert bias. Every other
+# case runs with a bias, renorm and scale 1.
+OPTIONS = {"no_bias": (True, 2.5), "no_renorm": (False, 2.5)}
 
 
 def make_inputs(m, n, k, case):
     x = torch.randn(m, k).to(torch.bfloat16)
     w = (torch.randn(n, k) * 0.02).to(torch.bfloat16)
-    bias = torch.randn(n) * 0.05
+    bias = None if case == "no_bias" else torch.randn(n) * 0.05
     nvr = torch.tensor([m - 2], dtype=torch.int32) if case == "pad_rows" else None
     if case == "ties":  # equal experts across lanes and inside one lane
         for a, b in ((5, 77), (3, 35), (64, 96), (0, 127)):
@@ -42,19 +46,21 @@ def run_torch(x, w, topk, bias):
     """fp32 reference: each expert's sigmoid score and selection value (score +
     bias), and the top-k selection values in rank order."""
     scores = torch.sigmoid(x.float() @ w.float().t())
-    sel = scores + bias
+    sel = scores if bias is None else scores + bias
     return scores, sel, sel.topk(topk, dim=1).values
 
 
-def check_routes(ref, out_w, out_i, nvr):
+def check_routes(ref, out_w, out_i, nvr, renorm, scale):
     """Rows where (out_w, out_i) is no top-k of ``run_torch``: an id whose
     selection value is more than NEAR_TIE off that rank's, a repeated id, or
-    weights off the renormalized scores of its ids. Rows at or past
-    ``nvr`` must be padding (weight 0, id -1)."""
+    weights off ``scale`` times the scores of its ids (renormalized when
+    ``renorm``). Rows at or past ``nvr`` must be padding (weight 0, id -1)."""
     scores, sel, vals = ref
     ids = out_i.long().clamp(0, sel.shape[1] - 1)
     w = scores.gather(1, ids)
-    w = w / w.sum(1, keepdim=True)
+    if renorm:
+        w = w / w.sum(1, keepdim=True)
+    w = w * scale
     bad = (out_i < 0).any(1) | (ids.sort(1).values.diff(1) == 0).any(1)
     bad |= (sel.gather(1, ids) - vals).abs().amax(1) > NEAR_TIE
     bad |= ~torch.isclose(out_w, w, rtol=1e-2, atol=1e-3).all(1)
@@ -64,12 +70,12 @@ def check_routes(ref, out_w, out_i, nvr):
     return int(bad.sum())
 
 
-def run_unfused(x, w, topk, bias, nvr):
+def run_unfused(x, w, topk, bias, nvr, renorm, scale):
     tw = torch.empty(x.shape[0], topk, dtype=torch.float32)
     ti = torch.empty(x.shape[0], topk, dtype=torch.int32)
     logits = tgemm.mm(x, w, None, otype=torch.bfloat16)
     topk_gating(
-        tw, ti, logits, bias, True, 1.0, score_func="sigmoid", num_valid_rows=nvr
+        tw, ti, logits, bias, renorm, scale, score_func="sigmoid", num_valid_rows=nvr
     )
     return tw, ti
 
@@ -77,17 +83,18 @@ def run_unfused(x, w, topk, bias, nvr):
 @benchmark()
 def test_moe_router_topk(m, k, topk, split_k, case):
     x, w, bias, nvr = make_inputs(m, E, k, case)
+    renorm, scale = OPTIONS.get(case, (True, 1.0))
     ref = run_torch(x, w, topk, bias)
     candidates = {
-        "unfused": (run_unfused, x, w, topk, bias, nvr),
-        "fused": (flydsl_moe_router_topk, x, w, topk, bias),
+        "unfused": (run_unfused, x, w, topk, bias, nvr, renorm, scale),
+        "fused": (flydsl_moe_router_topk, x, w, topk, bias, renorm, scale),
     }
     kwargs = {"fused": {"num_valid_rows": nvr, "split_k": split_k}}
     ret = {}
     for name, (fn, *args) in candidates.items():
         (out_w, out_i), us = run_perftest(fn, *args, **kwargs.get(name, {}))
         ret[f"{name} us"] = us
-        ret[f"{name} err"] = check_routes(ref, out_w, out_i, nvr)
+        ret[f"{name} err"] = check_routes(ref, out_w, out_i, nvr, renorm, scale)
     assert ret["fused err"] == ret["unfused err"] == 0, f"routes differ: {ret}"
     return ret
 
@@ -123,7 +130,7 @@ def main():
     ap.add_argument("--topk", type=int, nargs="*", default=[1, 4, 32])
     ap.add_argument("--split_k", type=int, nargs="*", default=[1, 2, 4, 8, 16])
     ap.add_argument(
-        "--case", nargs="*", default=["rand", "ties", "saturate", "pad_rows"]
+        "--case", nargs="*", default=["rand", "ties", "saturate", "pad_rows", *OPTIONS]
     )
     args = ap.parse_args()
     check_supported()
