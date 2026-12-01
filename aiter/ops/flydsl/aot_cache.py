@@ -80,9 +80,10 @@ Every launch a bound launcher sends to the JIT path for an error is logged
 once per key with ``logger.error`` (not under ``0``); outside ``verify``
 nothing raises.
 
-``AITER_FLYDSL_AOT_CACHE_DIR`` sets the cache root. The default is
-``flydsl_aot`` in aiter's JIT directory (``get_user_jit_dir``), so entries a
-prebuild writes ship with the package, like its JIT modules.
+``AITER_FLYDSL_AOT_CACHE_DIR`` sets the cache root. The default is ``aot`` in
+FlyDSL's own cache directory (``FLYDSL_RUNTIME_CACHE_DIR``), so the entries
+and FlyDSL's JIT artifacts share one directory: a prebuild writes both to
+``aiter/jit/flydsl_cache``, which ships with the package.
 """
 
 from __future__ import annotations
@@ -174,16 +175,10 @@ def aot_cache_mode() -> str:
     return _MODE
 
 
-@functools.cache
-def _default_root() -> Path:
-    from aiter.jit.core import get_user_jit_dir
-
-    return Path(get_user_jit_dir()) / "flydsl_aot"
-
-
 def cache_root() -> Path:
     root = os.environ.get("AITER_FLYDSL_AOT_CACHE_DIR")
-    return Path(root) if root else _default_root()
+    # Read at each call, as FlyDSL reads its own: a prebuild sets it late.
+    return Path(root) if root else Path(fly_env.runtime.cache_dir) / "aot"
 
 
 def _hash_tree(h, root: Path, patterns, *, contents: bool) -> None:
