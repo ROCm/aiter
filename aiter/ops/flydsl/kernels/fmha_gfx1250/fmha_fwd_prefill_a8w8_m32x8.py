@@ -328,11 +328,10 @@ USE_W128 = os.environ.get("AITER_FMHA_A8W8_W128", "1") != "0"
 # TRANS result feeds the next VALU (no v_nop hazard padding).
 # AITER_FMHA_A8W8_VEC_SOFTMAX=0 restores the scalar path.
 USE_VSM = os.environ.get("AITER_FMHA_A8W8_VEC_SOFTMAX", "1") != "0"
-# Softmax row sum by WMMA (all-ones A against the FP8 P that also feeds PV) instead of
-# a VALU add tree, on calls without band masking. O is normalized by the sum of the P
-# it actually used; LSE then carries P's FP8 rounding (same as the ASM FP8 kernel).
-# AITER_FMHA_A8W8_WMMA_ROWSUM=0 restores the f32 VALU row sum everywhere.
-USE_WSUM = os.environ.get("AITER_FMHA_A8W8_WMMA_ROWSUM", "1") != "0"
+# The row sum stays an f32 sum of the f32 P. A sum of the FP8 P that feeds PV is not a
+# substitute: P below e4m3's smallest subnormal (2^-9 of the running max) rounds to 0, so
+# a row with one dominant key and thousands of small ones loses the small ones' mass
+# from its denominator, and the LSE that merges context chunks comes out low.
 _VSM_NO_REASSOC = (
     _fx_arith.FastMathFlags.nnan
     | _fx_arith.FastMathFlags.ninf
@@ -383,7 +382,6 @@ def _softmax(
     q_min_list=None,
     kv_len=None,
     s_scale,
-    need_sum=True,
 ):
     """Online-softmax update for one KV tile, for ALL num_q_tiles q-WMMA-tiles this wave owns.
 
@@ -565,7 +563,7 @@ def _softmax(
             )
         rocdl.sched_barrier(0)
         # Row sum: balanced v8 add tree across the frags (v_pk_add_f32), then 8 -> 1.
-        for r in range(num_q_tiles if need_sum else 0):
+        for r in range(num_q_tiles):
             cur = list(p_list[r])
             with _fx_arith.fastmath(_VSM_NO_REASSOC):
                 while len(cur) > 1:
@@ -598,13 +596,8 @@ def _softmax(
         # ---- Row sum: interleaved balanced sum-trees. fadd_t drops reassoc so LLVM's
         # Reassociate does not re-linearize the tree into a serial chain. ----
         add3 = lambda a, b, c: fadd_no_reassoc(fadd_no_reassoc(a, b), c)
-        local_sum_list = (
-            _tree_reduce_multi(p_flat_list, add3, fadd_no_reassoc) if need_sum else None
-        )
+        local_sum_list = _tree_reduce_multi(p_flat_list, add3, fadd_no_reassoc)
 
-    if not need_sum:
-        # WSUM: the row sum rides the O accumulator (rescaled with it); d is unused.
-        return p_list, m_new_list, list(d_prev_list), corr_list, rescale_masks
     d_new_list = []
     for r in range(num_q_tiles):
         d_new_list.append(
@@ -685,16 +678,9 @@ def _pv_qk_gemm(
     num_k_frags = num_kv_frags * num_k_tiles if do_qk else 0
     num_vld = vld_per_frag * num_v_frags
 
-    # WSUM: an extra trailing O tile carries the softmax row sum, accumulated by
-    # WMMA against an all-ones A (every element of the tile = sum_kv P8[kv, q]).
-    _wsum = o_acc_list is not None and len(o_acc_list[0]) == d_tiles + 1 and do_pv
-    out_list = [[None] * (d_tiles + int(_wsum)) for _ in range(num_q_tiles)]
+    out_list = [[None] * d_tiles for _ in range(num_q_tiles)]
     if not do_pv:
         out_list = [list(row) for row in o_acc_list]
-    _ones8 = None
-    if _wsum:
-        _one_byte = 0x38 if kv_dtype == fx.Float8E4M3FN else 0x3C
-        _ones8 = fx.Vector.filled(8, _one_byte * 0x01010101, fx.Int32)
     s_acc_list = [[None] * num_kv_frags for _ in range(num_q_tiles)]
     p_frags = (
         {}
@@ -747,25 +733,6 @@ def _pv_qk_gemm(
                         v_frag, p_frag, acc, a_dtype=kv_dtype, b_dtype=P_DTYPE
                     )
                     rocdl.sched_barrier(0)
-                if _wsum and i == num_v_frags - 1:
-                    for q_tile_idx in range(num_q_tiles):
-                        p = p_list[q_tile_idx]
-                        sacc = o_acc_list[q_tile_idx][d_tiles]
-                        for kt in range(num_contract_tiles):
-                            sacc = _wmma(
-                                _ones8,
-                                _concat(
-                                    [
-                                        p[num_p_parts * kt + t]
-                                        for t in range(num_p_parts)
-                                    ]
-                                ),
-                                sacc,
-                                a_dtype=kv_dtype,
-                                b_dtype=P_DTYPE,
-                            )
-                        out_list[q_tile_idx][d_tiles] = sacc
-                        rocdl.sched_barrier(0)
                 return
             for q_tile_idx in range(num_q_tiles):
                 acc = out_list[q_tile_idx][d_tile_idx]
@@ -1461,16 +1428,6 @@ def _attention_core_multi_kv_tiles(
     d_tiles = v_hdim // WMMA_M
     num_q_tiles = num_q_tiles_per_wave
     num_kv_frags = n_block // WMMA_N
-    # WSUM: one extra O tile holds the row sum (needs the 128-deep PV pairing).
-    # Band-masked (causal / windowed) calls keep the f32 VALU row sum: their short rows (a
-    # handful of keys) would carry the fp8 rounding of P into the LSE (up to ~2e-2 measured).
-    _WS = int(
-        USE_WSUM
-        and USE_W128
-        and (n_block // (v_mgr.loads_per_frag * WMMA_N)) % 2 == 0
-        and not mask_left
-        and not mask_right
-    )
     # Per-q-tile carried state: [m, d, O, P_0 .. P_{num_kv_frags-1}]. The lagging half
     # carries the f32 s_acc in the P slots instead of bf16 P; the slot count is the same.
     # O travels the back edge as ONE tuple (see _o_pack); the P slots do not, because the
@@ -1494,16 +1451,7 @@ def _attention_core_multi_kv_tiles(
     _init = []
     for q_tile_idx in range(num_q_tiles):
         _init += (
-            [
-                _raw(m_init[q_tile_idx]),
-                _raw(
-                    fx.Vector.from_elements(
-                        [d_init[q_tile_idx]], fx.Float32
-                    ).broadcast_to(8)
-                    if _WS
-                    else d_init[q_tile_idx]
-                ),
-            ]
+            [_raw(m_init[q_tile_idx]), _raw(d_init[q_tile_idx])]
             + [_raw(fx.Vector.filled(8 * d_tiles, 0.0, fx.Float32))]
             + [
                 _raw(
@@ -1602,16 +1550,11 @@ def _attention_core_multi_kv_tiles(
             for q_tile_idx in range(num_q_tiles)
         ]
         d_prev = [
-            (
-                fx.Float32(0.0)
-                if _WS
-                else fx.Float32(state[q_tile_idx * _q_state_slots + 1])
-            )
+            fx.Float32(state[q_tile_idx * _q_state_slots + 1])
             for q_tile_idx in range(num_q_tiles)
         ]
         o_acc = [
             _o_unpack(fx.Vector(state[q_tile_idx * _q_state_slots + 2]), d_tiles)
-            + ([fx.Vector(state[q_tile_idx * _q_state_slots + 1])] if _WS else [])
             for q_tile_idx in range(num_q_tiles)
         ]
         # Carried gemm/softmax hand-off: P(tile_idx-1) on the leading half, S(tile_idx-1) on the
@@ -1735,7 +1678,6 @@ def _attention_core_multi_kv_tiles(
                 q_min_list=q_min_list,
                 kv_len=kv_len,
                 s_scale=_s_scale,
-                need_sum=not _WS,
             )
 
             # Rescale each q-tile's running O by this tile's corr. The leading half
@@ -1755,7 +1697,7 @@ def _attention_core_multi_kv_tiles(
             o_vecs = [
                 [
                     fx.Vector(_ir(o_in[q_tile_idx][d_tile_idx]))
-                    for d_tile_idx in range(len(o_in[q_tile_idx]))
+                    for d_tile_idx in range(d_tiles)
                 ]
                 for q_tile_idx in range(num_q_tiles)
             ]
@@ -1788,17 +1730,13 @@ def _attention_core_multi_kv_tiles(
                         [
                             corr_vecs[q_tile_idx]
                             for q_tile_idx in range(num_q_tiles)
-                            for _ in range(d_tiles + _WS)
+                            for _ in range(d_tiles)
                         ],
                         mask_any != fx.Int32(0),
                     )
                 )
                 o_resc_list = [
-                    o_flat[
-                        q_tile_idx
-                        * (d_tiles + _WS) : (q_tile_idx + 1)
-                        * (d_tiles + _WS)
-                    ]
+                    o_flat[q_tile_idx * d_tiles : (q_tile_idx + 1) * d_tiles]
                     for q_tile_idx in range(num_q_tiles)
                 ]
             return p_list, m_new_list, d_new_list, o_resc_list
@@ -1891,11 +1829,8 @@ def _attention_core_multi_kv_tiles(
         out = []
         for q_tile_idx in range(num_q_tiles):
             out += (
-                [
-                    _raw(m_new_list[q_tile_idx]),
-                    _raw(o_out[q_tile_idx][d_tiles] if _WS else d_new_list[q_tile_idx]),
-                ]
-                + [_raw(_o_pack(o_out[q_tile_idx][:d_tiles]))]
+                [_raw(m_new_list[q_tile_idx]), _raw(d_new_list[q_tile_idx])]
+                + [_raw(_o_pack(o_out[q_tile_idx]))]
                 + [_raw(cv) for cv in carry_next[q_tile_idx]]
             )
         rotation = list(range(1, N_KV_PP)) + [0]
@@ -2107,27 +2042,19 @@ def _attention_core_multi_kv_tiles(
     # ``_attention_epilogue`` supplies, since a wave only retires its own copies and O's
     # chunk halves are shared by wave pairs.
     _copy_wait(*_kv_drain)
-    _o_fin = [
-        _o_unpack(fx.Vector(final[q_tile_idx * _q_state_slots + 2]), d_tiles)
-        for q_tile_idx in range(num_q_tiles)
-    ]
-    if _WS:
-        _d_fin = [
-            fx.Float32(fx.Vector(final[q * _q_state_slots + 1])[0])
-            for q in range(num_q_tiles)
-        ]
-    else:
-        _d_fin = [
-            fx.Float32(final[q_tile_idx * _q_state_slots + 1])
-            for q_tile_idx in range(num_q_tiles)
-        ]
     return _epi_state(
         m_list=[
             fx.Float32(final[q_tile_idx * _q_state_slots + 0])
             for q_tile_idx in range(num_q_tiles)
         ],
-        d_list=_d_fin,
-        o_list=[o[:d_tiles] for o in _o_fin],
+        d_list=[
+            fx.Float32(final[q_tile_idx * _q_state_slots + 1])
+            for q_tile_idx in range(num_q_tiles)
+        ],
+        o_list=[
+            _o_unpack(fx.Vector(final[q_tile_idx * _q_state_slots + 2]), d_tiles)
+            for q_tile_idx in range(num_q_tiles)
+        ],
         o_lds_warp=o_lds_warp,
     )
 
