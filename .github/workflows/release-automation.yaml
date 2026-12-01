@@ -27,7 +27,7 @@ on:
         type: boolean
         default: true
       force_rebuild:
-        description: 'Rebuild an existing tag even if its release already has the published wheels.'
+        description: 'Build and upload even if the GitHub Release already has the expected wheel assets.'
         type: boolean
         default: false
 
@@ -47,6 +47,7 @@ jobs:
       contents: read
     outputs:
       should_run: ${{ steps.resolve.outputs.should_run }}
+      skip_reason: ${{ steps.resolve.outputs.skip_reason }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       release_branch: ${{ steps.resolve.outputs.release_branch }}
       release_version: ${{ steps.resolve.outputs.release_version }}
@@ -131,7 +132,6 @@ jobs:
           fi
 
           tag_exists=false
-          tag_created=false
           if git rev-parse -q --verify "refs/tags/${release_tag}^{commit}" >/dev/null; then
             tag_exists=true
           fi
@@ -161,7 +161,6 @@ jobs:
               git tag "${release_tag}" "${branch_commit}"
               git push origin "refs/tags/${release_tag}"
               tag_exists=true
-              tag_created=true
             fi
           fi
 
@@ -206,31 +205,17 @@ jobs:
             exit 1
           fi
 
-          # App-authenticated tag pushes trigger a second run using the workflows at the tag.
-          # Keep building here for custom branches or tags with older workflow definitions.
-          if [ "${tag_created}" = "true" ] &&
-             [ "${release_branch}" = "release/${base_tag}" ] &&
-             git diff --quiet HEAD "${tag_commit}" -- .github/workflows/release-automation.yaml .github/workflows/aiter-release.yaml; then
-            should_run=false
-            skip_reason="The tag push for ${release_tag} will build and publish the wheels."
-          elif [ "${FORCE_REBUILD}" != "true" ]; then
-            # The final publish step adds the wheel links after every asset has uploaded.
-            published_wheels="$(gh release view "${release_tag}" --json assets,body --jq '
-              .body as $notes
-              | [.assets[] | select(.name | endswith(".whl")) | .url] as $wheel_urls
-              | if all($wheel_urls[]; . as $url | $notes | contains("(" + $url + ")"))
-                then ($wheel_urls | length)
-                else 0
-                end
-            ' 2>/dev/null || echo 0)"
-            if [ "${published_wheels}" -eq "${EXPECTED_WHEEL_COUNT}" ]; then
+          if [ "${EVENT_NAME}" != "push" ] && [ "${FORCE_REBUILD}" != "true" ]; then
+            published_wheels="$(gh release view "${release_tag}" --json assets --jq '[.assets[].name | select(endswith(".whl"))] | length' 2>/dev/null || echo 0)"
+            if [ "${published_wheels}" -ge "${EXPECTED_WHEEL_COUNT}" ]; then
               should_run=false
-              skip_reason="GitHub Release ${release_tag} already lists all ${published_wheels} published wheels."
+              skip_reason="GitHub Release ${release_tag} already has ${published_wheels} wheel assets."
             fi
           fi
 
           {
             echo "should_run=${should_run}"
+            echo "skip_reason=${skip_reason}"
             echo "release_tag=${release_tag}"
             echo "release_branch=${release_branch}"
             echo "release_version=${release_tag#v}"
@@ -286,8 +271,7 @@ jobs:
       add_date_stamp: false
       use_manylinux: true
       docker_login: false
-      commit: refs/tags/${{ needs.prepare.outputs.release_tag }}
-      release_version: ${{ needs.prepare.outputs.release_version }}
+      commit: ${{ needs.prepare.outputs.release_tag }}
       artifact_suffix: rocm${{ matrix.rocm_version }}
       torch_index_url: ${{ matrix.torch_index_url }}
       torch_pin: ${{ matrix.torch_pin }}
