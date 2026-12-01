@@ -447,6 +447,25 @@ def test_fused_splitk_whole_row_passes():
     assertAllclose(ref, out.float(), tol_err_ratio=0, msg=f"{name}: ")
 
 
+def test_fused_splitk_large_row_stride():
+    """A split_k 2 stripe past 4 GiB of Out takes rank0, not the 32-bit lean epilogue."""
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    m, n, k, ldc = 8, 128, 1024, 1 << 29
+    assert not flydsl_gemm.lean_stripe_fits(32, 2, ldc)
+    name = "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb2_sk2_cm1_cn1_fsk"
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(128, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (128, 128), x_block=128)
+    x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    out = torch.full(((m - 1) * ldc + n,), float("nan"), dtype=dtypes.bf16)
+    out = out.as_strided((m, n), (ldc, 1))
+    flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+        xq, shuffle_weight(weight, layout=(16, 16)), x_scale, w_scale, out, name
+    )
+    assertAllclose(ref, out.float(), tol_err_ratio=0, msg=f"{name} ldc={ldc}: ")
+
+
 def tuned_shapes():
     table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE)
     table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
@@ -579,6 +598,7 @@ if __name__ == "__main__":
         test_untuned_fallback_pick()
         test_tuner_catalog()
         test_fused_splitk_whole_row_passes()
+        test_fused_splitk_large_row_stride()
         df = pd.DataFrame(
             [
                 test_fused_splitk(block, name, m, n, k)
