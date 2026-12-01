@@ -73,6 +73,12 @@ def build_flash_attn_paged_fp8_module(
 
     if not gpu_arch.startswith("gfx950"):
         raise RuntimeError(f"paged FP8 flash attention requires gfx950, got {gpu_arch}")
+    if kv_cache_layout == "linear" and page_size == 64:
+        # The page-64 K/V loads (paged_op_lds.py) only address the vectorized
+        # 5D layout; NHD needs its own K address and V transpose first.
+        raise NotImplementedError(
+            "paged FP8 NHD (linear) caches with page size 64 are not implemented yet"
+        )
     native_cache_layout = (
         page_size == 1 and kv_cache_layout in ("linear", "linear3d")
     ) or (page_size in (16, 64, 1024) and kv_cache_layout == "vectorized")
