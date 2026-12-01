@@ -1152,10 +1152,16 @@ __global__ void operator_contiguous_kernel(const void* __restrict a,
     }
 }
 
+// The flat kernels' buffer cache-policy bits, applied on gfx942 and gfx950 only.
+constexpr int kFlatPlain = RT;
+constexpr int kFlatNT    = 2;
+constexpr int kFlatSC1   = 16;
+constexpr int kFlatSC0NT = GROUP_NT;
+
 // c = a (op) b for a whole number of 16-byte vectors, one per thread; out-of-range vectors of the
-// last block are dropped by the buffer descriptor. fp32 math, one rounding to _T. streaming: nt
-// loads and sc0 nt stores instead of plain loads and sc1 stores.
-template <class _T, typename Operation, bool streaming>
+// last block are dropped by the buffer descriptor. fp32 math, one rounding to _T. load_bits and
+// store_bits: the cache-policy bits of its loads and stores (kFlat*).
+template <class _T, typename Operation, int load_bits, int store_bits>
 __global__ __launch_bounds__(256) void operator_flat_kernel(void* __restrict__ c,
                                                             const void* __restrict__ a,
                                                             const void* __restrict__ b,
@@ -1164,9 +1170,8 @@ __global__ __launch_bounds__(256) void operator_flat_kernel(void* __restrict__ c
     constexpr int VEC = 16 / sizeof(_T);
     using fvec_t      = opus::vector_t<float, VEC>;
 #if defined(__gfx942__) || defined(__gfx950__)
-    // buffer cache-policy bits here: sc0 = 1, nt = 2, sc1 = 16
-    constexpr int load_aux  = streaming ? 2 : RT;
-    constexpr int store_aux = streaming ? GROUP_NT : 16;
+    constexpr int load_aux  = load_bits;
+    constexpr int store_aux = store_bits;
 #else
     constexpr int load_aux  = RT;
     constexpr int store_aux = RT;
@@ -1187,9 +1192,8 @@ __global__ __launch_bounds__(256) void operator_flat_kernel(void* __restrict__ c
         gc, __builtin_convertvector(r, opus::vector_t<_T, VEC>), i);
 }
 
-// c = a (op) scalar, otherwise as operator_flat_kernel; nt loads and sc1 stores. streaming: sc0 nt
-// stores instead of sc1 stores, as operator_flat_kernel's streaming variant.
-template <class _T, typename Operation, bool streaming>
+// c = a (op) scalar, otherwise as operator_flat_kernel.
+template <class _T, typename Operation, int load_bits, int store_bits>
 __global__ __launch_bounds__(512) void operator_flat_scalar_kernel(void* __restrict__ c,
                                                                    const void* __restrict__ a,
                                                                    uint32_t nbytes,
@@ -1198,8 +1202,8 @@ __global__ __launch_bounds__(512) void operator_flat_scalar_kernel(void* __restr
     constexpr int VEC = 16 / sizeof(_T);
     using fvec_t      = opus::vector_t<float, VEC>;
 #if defined(__gfx942__) || defined(__gfx950__)
-    constexpr int load_aux  = 2;
-    constexpr int store_aux = streaming ? GROUP_NT : 16;
+    constexpr int load_aux  = load_bits;
+    constexpr int store_aux = store_bits;
 #else
     constexpr int load_aux  = RT;
     constexpr int store_aux = RT;
@@ -1233,40 +1237,37 @@ inline bool binary_flat_partial_overlap(const void* c, const void* p, int64_t nb
     return x != y && (x < y ? y - x : x - y) < (uintptr_t)nbytes;
 }
 
-// The flat kernels' cache-policy bits are measured on gfx950 and gfx942; other archs keep the
-// general kernels. _FLAT_GFX in aiter/ops/aiter_operator.py must list the same archs.
-inline bool binary_flat_arch_supported()
+// The arch whose cache-policy bits the flat kernels take on the current device; none: they don't
+// run there. The bits are measured on gfx950 and gfx942 only; other archs keep the general kernels.
+// _FLAT_GFX in aiter/ops/aiter_operator.py must list the same archs.
+enum class FlatArch
 {
-    static SynchronizedCache<int, bool> cache;
+    none,
+    gfx942,
+    gfx950
+};
+
+inline FlatArch binary_flat_arch()
+{
+    static SynchronizedCache<int, FlatArch> cache;
     int device = -1;
     HIP_CALL(hipGetDevice(&device));
     return cache.get_or_create(device, []() {
         const std::string arch = get_gpu_arch();
-        return arch == "gfx950" || arch == "gfx942";
+        return arch == "gfx950"   ? FlatArch::gfx950
+               : arch == "gfx942" ? FlatArch::gfx942
+                                  : FlatArch::none;
     });
-}
-
-// Whether operator_flat_scalar_kernel streams an output of nbytes. On gfx942 its sc1 stores fall
-// behind streaming from 1.25 MiB when the output overwrites the input and from 2.5 MiB otherwise;
-// gfx950 keeps sc1 stores at every size. Below 1.25 MiB, the smallest threshold, the device is not
-// looked up. SCALAR_STREAM_FROM in op_tests/test_aiter_add.py must match.
-inline bool binary_flat_scalar_streams(int64_t nbytes, bool in_place)
-{
-    constexpr int64_t in_place_from = int64_t(5) << 18;
-    constexpr int64_t other_from    = int64_t(5) << 19;
-    if(nbytes < in_place_from)
-        return false;
-    static SynchronizedCache<int, bool> cache;
-    int device = -1;
-    HIP_CALL(hipGetDevice(&device));
-    if(!cache.get_or_create(device, []() { return get_gpu_arch() == "gfx942"; }))
-        return false;
-    return nbytes >= (in_place ? in_place_from : other_from);
 }
 
 // Launches operator_flat_kernel when it applies (same dtype everywhere, add / sub / mul, 16-byte
 // aligned, a whole number of 16-byte vectors, < 2 GiB, c equal to a or b or apart from them,
-// supported arch); returns false otherwise. Outputs from 1 MiB on stream.
+// supported arch); returns false otherwise. Its cache-policy bits, by output size:
+// - gfx942: plain loads and sc1 stores below 1 MiB, nt loads and sc0 nt stores from 1 MiB.
+// - gfx950: plain loads at every size: with the inputs in cache nt loads lost more than they gained
+//   with the inputs out of the caches. sc0 nt stores from 1.5 MiB when c is neither operand, sc1
+//   stores otherwise.
+// flat_bits() in op_tests/test_aiter_add.py must match.
 template <typename Operation, class _T0, class _T1>
 bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStream_t stream)
 {
@@ -1275,18 +1276,25 @@ bool binary_flat_launch(const void* a, const void* b, void* c, int64_t n, hipStr
         return false;
     else
     {
+        using T              = flat_native_t<_T0>;
         const int64_t nbytes = n * (int64_t)sizeof(_T0);
         if(nbytes == 0 || nbytes % 16 != 0 || nbytes >= (int64_t(1) << 31) ||
            ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) % 16 != 0 ||
-           binary_flat_partial_overlap(c, a, nbytes) || binary_flat_partial_overlap(c, b, nbytes) ||
-           !binary_flat_arch_supported())
+           binary_flat_partial_overlap(c, a, nbytes) || binary_flat_partial_overlap(c, b, nbytes))
+            return false;
+        const FlatArch arch = binary_flat_arch();
+        if(arch == FlatArch::none)
             return false;
         const int grid = (int)((nbytes / 16 + 255) / 256);
-        if(nbytes < (int64_t(1) << 20))
-            operator_flat_kernel<flat_native_t<_T0>, Operation, false>
+        if(arch == FlatArch::gfx942 ? nbytes < (int64_t(1) << 20)
+                                    : c == a || c == b || nbytes < (int64_t(3) << 19))
+            operator_flat_kernel<T, Operation, kFlatPlain, kFlatSC1>
+                <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
+        else if(arch == FlatArch::gfx942)
+            operator_flat_kernel<T, Operation, kFlatNT, kFlatSC0NT>
                 <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
         else
-            operator_flat_kernel<flat_native_t<_T0>, Operation, true>
+            operator_flat_kernel<T, Operation, kFlatPlain, kFlatSC0NT>
                 <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
         return true;
     }
@@ -2409,10 +2417,16 @@ void binary_operation_process(aiter_tensor_t& input,
 
 // output = input (op) scalar for a host scalar, output contiguous with input's dtype and shape (it
 // may be input itself, and may not overlap it otherwise). Runs operator_flat_scalar_kernel on a
-// whole number of 16-byte vectors below 2 GiB on a supported arch, streaming where
-// binary_flat_scalar_streams() says so; returns false when it does not apply. fp16 does not apply:
-// torch's fp16 kernels on gfx942 give +0.0 for some zero results whose IEEE sign is negative, and
-// this kernel, computing in fp32, keeps the sign.
+// whole number of 16-byte vectors below 2 GiB on a supported arch; returns false when it does not
+// apply. fp16 does not apply: torch's fp16 kernels on gfx942 give +0.0 for some zero results whose
+// IEEE sign is negative, and this kernel, computing in fp32, keeps the sign. Its cache-policy bits,
+// by output size:
+// - gfx942: nt loads; sc0 nt stores from 1.25 MiB when the output overwrites the input and from
+//   2.5 MiB otherwise, where sc1 stores fall behind, and sc1 stores below.
+// - gfx950: plain loads, as binary_flat_launch's. Plain stores from 4 MiB up to 48 MiB when the
+//   output overwrites the input, where sc1 stores fell behind torch with the input in cache, and
+//   sc1 stores otherwise.
+// flat_scalar_bits() in op_tests/test_aiter_add.py must match.
 template <typename Operation, class _T0>
 bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& output)
 {
@@ -2429,20 +2443,33 @@ bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& 
         for(int i = 0; i < input.dim(); ++i)
             if(input.size(i) != output.size(i))
                 return false;
+        using T              = aiter::flat_native_t<_T0>;
         const void* a        = input.data_ptr();
         void* c              = output.data_ptr();
         const int64_t nbytes = n * (int64_t)sizeof(_T0);
         if(((uintptr_t)a | (uintptr_t)c) % 16 != 0 || nbytes % 16 != 0 ||
-           nbytes >= (int64_t(1) << 31) || aiter::binary_flat_partial_overlap(c, a, nbytes) ||
-           !aiter::binary_flat_arch_supported())
+           nbytes >= (int64_t(1) << 31) || aiter::binary_flat_partial_overlap(c, a, nbytes))
             return false;
+        const aiter::FlatArch arch = aiter::binary_flat_arch();
+        if(arch == aiter::FlatArch::none)
+            return false;
+        const bool in_place      = a == c;
         const int grid           = (int)((nbytes / 16 + 511) / 512);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        if(!aiter::binary_flat_scalar_streams(nbytes, a == c))
-            aiter::operator_flat_scalar_kernel<aiter::flat_native_t<_T0>, Operation, false>
+        if(arch == aiter::FlatArch::gfx942)
+        {
+            if(nbytes < (in_place ? int64_t(5) << 18 : int64_t(5) << 19))
+                aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatNT, aiter::kFlatSC1>
+                    <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+            else
+                aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatNT, aiter::kFlatSC0NT>
+                    <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+        }
+        else if(in_place && nbytes >= (int64_t(4) << 20) && nbytes < (int64_t(48) << 20))
+            aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatPlain, aiter::kFlatPlain>
                 <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
         else
-            aiter::operator_flat_scalar_kernel<aiter::flat_native_t<_T0>, Operation, true>
+            aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatPlain, aiter::kFlatSC1>
                 <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
         return true;
     }

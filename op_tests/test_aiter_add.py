@@ -118,14 +118,16 @@ def keeps_denormals():
     return "-fno-gpu-flush-denormals-to-zero" in flags
 
 
-# output sizes around the flat kernel's limits: whole 16-byte vectors, and the 1 MiB switch to streaming
-# Each case runs as (1, n) and as 1-D (n,) operands; the general kernels take 1-D ones
-# only for n a multiple of 128 elements.
+# output sizes around the flat kernel's limits: whole 16-byte vectors, and its switches of
+# cache-policy bits (1 MiB on gfx942, 1.5 MiB out of place on gfx950). Each case runs as (1, n) and
+# as 1-D (n,) operands; the general kernels take 1-D ones only for n a multiple of 128 elements.
 SAME_SHAPE_CASES = {
     "16B": 16,
     "1MiB-16": (1 << 20) - 16,
     "1MiB": 1 << 20,
     "1MiB+16": (1 << 20) + 16,
+    "1.5MiB-16": (3 << 19) - 16,
+    "1.5MiB": 3 << 19,
     "2MiB": 2 << 20,
     "1MiB+2": (1 << 20) + 2,
     "misaligned": 1 << 20,
@@ -180,14 +182,32 @@ def flat_kernels_launched(fn, fresh=None, label="", pattern="operator_flat_kerne
     return out, names
 
 
-def assert_flat_variant(names, kernel, streaming, msg):
-    # exactly one flat kernel ran, with the expected streaming flag; the profiler may report the
-    # name demangled (", false>") or mangled ("Lb0E")
-    flag = "true" if streaming else "false"
-    bool_arg = (f", {flag}>", "Lb1E" if streaming else "Lb0E")
+# the flat kernels' cache-policy bits (kFlat* in binary_operator.cuh)
+PLAIN, NT, SC1, SC0NT = 0, 2, 16, 3
+
+
+def flat_bits(gfx, nbytes, inplace):
+    # operator_flat_kernel's (load, store) bits; must match binary_flat_launch()
+    if gfx == "gfx942":
+        return (NT, SC0NT) if nbytes >= 1 << 20 else (PLAIN, SC1)
+    return (PLAIN, SC0NT) if not inplace and nbytes >= 3 << 19 else (PLAIN, SC1)
+
+
+def flat_scalar_bits(gfx, nbytes, inplace):
+    # operator_flat_scalar_kernel's (load, store) bits; must match binary_scalar_process()
+    if gfx == "gfx942":
+        return (NT, SC0NT) if nbytes >= (5 << 18 if inplace else 5 << 19) else (NT, SC1)
+    return (PLAIN, PLAIN) if inplace and 4 << 20 <= nbytes < 48 << 20 else (PLAIN, SC1)
+
+
+def assert_flat_variant(names, kernel, bits, msg):
+    # exactly one flat kernel ran, with the expected cache-policy bits as its last two template
+    # arguments; the profiler may report the name demangled (", 0, 16>") or mangled ("Li0ELi16E")
+    load, store = bits
+    forms = (f", {load}, {store}>", f"Li{load}ELi{store}E")
     assert len(names) == 1 and any(
-        t in names[0] for t in bool_arg
-    ), f"{msg}expected {kernel}<..., {flag}>, got {names}"
+        t in names[0] for t in forms
+    ), f"{msg}expected {kernel}<..., {load}, {store}>, got {names}"
 
 
 @benchmark()
@@ -217,7 +237,9 @@ def test_same_shape(case, op, dtype, inplace, rank):
     err = compare(out, ref, msg)
 
     if eligible:
-        assert_flat_variant(names, "operator_flat_kernel", nbytes >= (1 << 20), msg)
+        assert_flat_variant(
+            names, "operator_flat_kernel", flat_bits(gfx, nbytes, inplace), msg
+        )
     else:
         assert not names, f"{msg}unexpected flat kernel {names}"
 
@@ -232,15 +254,18 @@ def test_same_shape(case, op, dtype, inplace, rank):
 
 
 HOST_SCALAR_SHAPES = [(256, 7168), (3, 5), (1, 1), (0,)]
-# output bytes from which operator_flat_scalar_kernel streams, out of place and in place, per arch;
-# other flat archs never stream. Must match binary_flat_scalar_streams() in binary_operator.cuh.
-SCALAR_STREAM_FROM = {"gfx942": {False: 5 << 19, True: 5 << 18}}
-# bf16 1-D outputs on both sides of those thresholds: (shape, inplace) for mul by 0.5
-SCALAR_STREAM_CASES = [
+# bf16 1-D outputs on both sides of each arch's switches of the scalar kernel's cache-policy bits
+# (flat_scalar_bits): (shape, inplace) for mul by 0.5
+SCALAR_BITS_CASES = [
     ((((5 << 18) - 16) // 2,), True),
     (((5 << 18) // 2,), True),
     ((((5 << 19) - 16) // 2,), False),
     (((5 << 19) // 2,), False),
+    ((((4 << 20) - 16) // 2,), True),
+    (((4 << 20) // 2,), True),
+    (((4 << 20) // 2,), False),
+    ((((48 << 20) - 16) // 2,), True),
+    (((48 << 20) // 2,), True),
 ]
 HOST_SCALARS = [
     0.5,
@@ -331,9 +356,12 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
         bool(names) == expect_flat
     ), f"{msg}expected flat scalar kernel: {expect_flat}, launched {names}"
     if names:
-        stream_from = SCALAR_STREAM_FROM.get(gfx)
-        streams = stream_from is not None and nbytes >= stream_from[inplace]
-        assert_flat_variant(names, "operator_flat_scalar_kernel", streams, msg)
+        assert_flat_variant(
+            names,
+            "operator_flat_scalar_kernel",
+            flat_scalar_bits(gfx, nbytes, inplace),
+            msg,
+        )
 
     ret = {
         "gfx": gfx,
@@ -850,7 +878,7 @@ def main():
     if dtypes.bf16 in args.dtype and "mul" in args.op:
         rows += [
             test_host_scalar(shape, 0.5, "mul", dtypes.bf16, inplace)
-            for shape, inplace in SCALAR_STREAM_CASES
+            for shape, inplace in SCALAR_BITS_CASES
         ]
     summarize("host_scalar", rows)
     for dtype in args.dtype:

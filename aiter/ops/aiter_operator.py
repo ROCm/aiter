@@ -256,7 +256,7 @@ def _flat_scalar_ok(input: Tensor, other: Any) -> bool:
     )
 
 
-# must match binary_flat_arch_supported() in csrc/include/binary_operator.cuh, which stays the
+# must match binary_flat_arch() in csrc/include/binary_operator.cuh, which stays the
 # authoritative gate; this copy only keeps other archs from allocating an output torch then replaces
 _FLAT_GFX = ("gfx950", "gfx942")
 # None until the first eager host-scalar call, then whether every visible device is a _FLAT_GFX arch
