@@ -47,6 +47,11 @@ __all__ = [
     "gfx11_varlen_unsupported_reason",
 ]
 
+# The kernel masks causal / tail keys at -1e30 in raw score units and applies
+# softmax_scale afterwards; exp2 of their scaled, max-shifted score must be 0,
+# which needs 1e30 * scale * log2(e) >= 128. 1e-28 gives 144.
+_MIN_SOFTMAX_SCALE = 1e-28
+
 
 @lru_cache(maxsize=64)
 def _get_kernel_gfx11(
@@ -112,7 +117,14 @@ def _gfx11_strides(t: torch.Tensor) -> tuple[int, int]:
 
 
 def _gfx11_config(
-    arch: str, seq_q: int, seq_kv: int, num_heads: int, head_dim: int
+    arch: str,
+    seq_q: int,
+    seq_kv: int,
+    num_heads: int,
+    head_dim: int,
+    *,
+    batch: int,
+    causal: bool,
 ) -> tuple[int, int, int | None]:
     """(num_waves, block_n, head_group) for the gfx11 kernel.
 
@@ -121,9 +133,25 @@ def _gfx11_config(
     live at once: 1.02x-1.10x with seq_q and seq_kv of 4096 or more. Short
     sequences, short K/V (cross-attention), head_dim below 128 and head_dim
     160 / 256 measured flat or slower with it, so they keep (16, 32, all heads).
+
+    On gfx1100 (96 CUs) the same long head_dim-128 attention runs faster with
+    128-row query blocks (8 waves), 1.04x-1.35x, all heads walked together;
+    from 512 query blocks (batch x heads x 512-row blocks) 512-row blocks are
+    faster still, 1.17x-1.20x, where 128-row blocks give 1.07x-1.10x. Between
+    96 and 300 blocks the 512-row blocks swing from 0.80x to 1.25x with the
+    block count, so they are not used there. Non-causal attention takes the
+    gfx1100 configs only when the K/V length is not a multiple of 32: the
+    256-row build loses about a fifth on the K/V tail block, while at K/V
+    lengths that are multiples of 32 the 128-row blocks measured up to 9%
+    slower and the 512-row ones up to 12% slower, so those keep
+    (16, 32, all heads).
     """
-    if arch == "gfx1151" and head_dim == 128 and min(seq_q, seq_kv) >= 4096:
+    long_128 = head_dim == 128 and min(seq_q, seq_kv) >= 4096
+    if arch == "gfx1151" and long_128:
         return 32, 32, max(g for g in range(1, 9) if num_heads % g == 0)
+    if arch == "gfx1100" and long_128 and (causal or seq_kv % 32 != 0):
+        blocks = batch * num_heads * -(-seq_q // 512)
+        return (32 if blocks >= 512 else 8), 32, None
     return 16, 32, None
 
 
@@ -196,6 +224,13 @@ def flash_attn_func_gfx11(
         softmax_scale = float(softmax_scale)
         if not math.isfinite(softmax_scale) or softmax_scale <= 0:
             raise ValueError("softmax_scale must be finite and positive")
+        if softmax_scale < _MIN_SOFTMAX_SCALE:
+            raise ValueError(
+                f"softmax_scale must be at least {_MIN_SOFTMAX_SCALE:g} on gfx11: "
+                "the kernel masks keys at -1e30 in raw score units and applies "
+                "the scale afterwards, so a smaller scale lets masked keys leak "
+                "probability"
+            )
 
     if q.dtype in _FP8_DTYPES:
         raise ValueError("the gfx11 kernel supports bf16/f16 only, got FP8 input")
@@ -234,13 +269,28 @@ def flash_attn_func_gfx11(
         )
 
     num_waves, block_n, head_group = _gfx11_config(
-        arch, seq_q, seq_kv, num_heads, head_dim
+        arch,
+        seq_q,
+        seq_kv,
+        num_heads,
+        head_dim,
+        batch=batch,
+        causal=causal,
     )
-    with torch.cuda.device(q.device.index):
+    # A call on the current stream of the current device needs no device or
+    # stream switch: the output is allocated and the kernel launched on that
+    # same stream. The two context managers cost about as much host time as the
+    # kernel takes on a 256-token call, so they are entered only for an explicit
+    # stream or a tensor on another device. record_stream stays unconditional:
+    # the caller may sit inside torch.cuda.stream(side) with tensors allocated
+    # on another stream, whose allocator must not reuse the storage before this
+    # launch has run.
+    own_stream = stream is None and q.device.index == torch.cuda.current_device()
+    with nullcontext() if own_stream else torch.cuda.device(q.device.index):
         launch_stream = (
             stream if stream is not None else torch.cuda.current_stream(q.device)
         )
-        with torch.cuda.stream(launch_stream):
+        with nullcontext() if own_stream else torch.cuda.stream(launch_stream):
             for tensor in (q, k, v):
                 tensor.record_stream(launch_stream)
             if out is not None:
@@ -261,14 +311,20 @@ def flash_attn_func_gfx11(
 
             q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
             strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
-            for t, seq, (tok, _) in zip(
-                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), strides
+            # Per-batch buffer descriptors address with 32-bit byte offsets. The
+            # kernel reads and writes whole query / key blocks and relies on the
+            # descriptor bound to drop the rows past seq_q / seq_kv, so the
+            # padded rows must stay below 2 GiB as well: a padded row's own
+            # offset (row x token stride) must not wrap onto a valid row.
+            blocks = (16 * num_waves, block_n, block_n)
+            for t, seq, block, (tok, _) in zip(
+                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
             ):
-                # Per-batch buffer descriptors address with 32-bit byte offsets.
-                rows = (seq - 1) * tok + t.shape[2] * head_dim
+                rows = (-(-seq // block) * block - 1) * tok + t.shape[2] * head_dim
                 if rows * t.element_size() >= 2**31:
                     raise ValueError(
-                        "one batch slice of q/k/v must be smaller than 2 GiB"
+                        "one batch slice of q/k/v, padded to the kernel's query / "
+                        "key block, must be smaller than 2 GiB"
                     )
             # The kernel writes O as plain BSHD: allocate it that way (empty_like
             # would keep the strides of a dense permuted q, e.g. a seq-first
@@ -496,7 +552,13 @@ def _gfx11_varlen_config(
             return 12, 64, None, 2
         return pad_least((12, 16)), 64, None, 2
     num_waves, block_n, head_group = _gfx11_config(
-        arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim
+        arch,
+        max_seqlen_q,
+        max_seqlen_k,
+        num_heads,
+        head_dim,
+        batch=batch,
+        causal=causal,
     )
     return num_waves, block_n, head_group, 4 if block_n >= 64 else 2
 
