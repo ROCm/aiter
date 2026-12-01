@@ -20,6 +20,7 @@ PREPROCESS_AUTOTUNE_KEYS = [
     "max_seqlen_q",
     "ACTUAL_HEAD_DIM_V",
     "IS_VARLEN",
+    "USE_INT64_STRIDES",
 ]
 
 CAUSAL_AUTOTUNE_KEYS = [
@@ -29,6 +30,7 @@ CAUSAL_AUTOTUNE_KEYS = [
     "ACTUAL_HEAD_DIM_QK",
     "ACTUAL_HEAD_DIM_V",
     "IS_VARLEN",
+    "USE_INT64_STRIDES",
     "HQ",
     "HK",
 ]
@@ -40,6 +42,7 @@ NONCAUSAL_AUTOTUNE_KEYS = [
     "ACTUAL_HEAD_DIM_QK",
     "ACTUAL_HEAD_DIM_V",
     "IS_VARLEN",
+    "USE_INT64_STRIDES",
     "HQ",
     "HK",
 ]
@@ -818,20 +821,21 @@ def _bwd_preprocess(
     ACTUAL_HEAD_DIM_V: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_FP8: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
 ):
-    # Cast strides to int64 to prevent int32 overflow for large sequences (>2^31 elements).
-    # Keeps function signature unchanged to retain 32-bit vectorized load specialization.
-    stride_ob = tl.cast(stride_ob, tl.int64)
-    stride_oh = tl.cast(stride_oh, tl.int64)
-    stride_om = tl.cast(stride_om, tl.int64)
-    stride_od = tl.cast(stride_od, tl.int64)
-    stride_dob = tl.cast(stride_dob, tl.int64)
-    stride_doh = tl.cast(stride_doh, tl.int64)
-    stride_dom = tl.cast(stride_dom, tl.int64)
-    stride_dod = tl.cast(stride_dod, tl.int64)
-    stride_delta_b = tl.cast(stride_delta_b, tl.int64)
-    stride_delta_h = tl.cast(stride_delta_h, tl.int64)
-    stride_delta_m = tl.cast(stride_delta_m, tl.int64)
+    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    if USE_INT64_STRIDES:
+        stride_ob = tl.cast(stride_ob, tl.int64)
+        stride_oh = tl.cast(stride_oh, tl.int64)
+        stride_om = tl.cast(stride_om, tl.int64)
+        stride_od = tl.cast(stride_od, tl.int64)
+        stride_dob = tl.cast(stride_dob, tl.int64)
+        stride_doh = tl.cast(stride_doh, tl.int64)
+        stride_dom = tl.cast(stride_dom, tl.int64)
+        stride_dod = tl.cast(stride_dod, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m, tl.int64)
 
     pid_m = tl.program_id(0)
     bid = tl.program_id(1)
@@ -1469,6 +1473,7 @@ def bwd_kernel_fused_causal(  # grid = (nheads_k, tl.cdiv(max_seqlen_q // BLOCK_
     WINDOW_SIZE_RIGHT: tl.constexpr,
     DEBUG_TRITON: tl.constexpr,
     DEBUG_TRITON_DETAIL: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
     NUM_XCD: tl.constexpr = 1,
 ):
     # The forward's dropout state, read on the device: no host sync, and capture stays legal.
@@ -1478,52 +1483,52 @@ def bwd_kernel_fused_causal(  # grid = (nheads_k, tl.cdiv(max_seqlen_q // BLOCK_
     else:
         philox_seed = 0
         philox_offset_base = 0
-    # Cast strides to int64 to prevent int32 overflow for large sequences (>2^31 elements).
-    # Keeps function signature unchanged to retain 32-bit vectorized load specialization.
-    stride_qb = tl.cast(stride_qb, tl.int64)
-    stride_qh = tl.cast(stride_qh, tl.int64)
-    stride_qm = tl.cast(stride_qm, tl.int64)
-    stride_qd = tl.cast(stride_qd, tl.int64)
-    stride_kb = tl.cast(stride_kb, tl.int64)
-    stride_kh = tl.cast(stride_kh, tl.int64)
-    stride_kn = tl.cast(stride_kn, tl.int64)
-    stride_kd = tl.cast(stride_kd, tl.int64)
-    stride_vb = tl.cast(stride_vb, tl.int64)
-    stride_vh = tl.cast(stride_vh, tl.int64)
-    stride_vn = tl.cast(stride_vn, tl.int64)
-    stride_vd = tl.cast(stride_vd, tl.int64)
-    stride_dqb = tl.cast(stride_dqb, tl.int64)
-    stride_dqh = tl.cast(stride_dqh, tl.int64)
-    stride_dqm = tl.cast(stride_dqm, tl.int64)
-    stride_dqd = tl.cast(stride_dqd, tl.int64)
-    stride_dkb = tl.cast(stride_dkb, tl.int64)
-    stride_dkh = tl.cast(stride_dkh, tl.int64)
-    stride_dkn = tl.cast(stride_dkn, tl.int64)
-    stride_dkd = tl.cast(stride_dkd, tl.int64)
-    stride_dvb = tl.cast(stride_dvb, tl.int64)
-    stride_dvh = tl.cast(stride_dvh, tl.int64)
-    stride_dvn = tl.cast(stride_dvn, tl.int64)
-    stride_dvd = tl.cast(stride_dvd, tl.int64)
-    stride_lse_b = tl.cast(stride_lse_b, tl.int64)
-    stride_lse_h = tl.cast(stride_lse_h, tl.int64)
-    stride_lse_m = tl.cast(stride_lse_m, tl.int64)
-    stride_delta_b = tl.cast(stride_delta_b, tl.int64)
-    stride_delta_h = tl.cast(stride_delta_h, tl.int64)
-    stride_delta_m = tl.cast(stride_delta_m, tl.int64)
-    stride_dob = tl.cast(stride_dob, tl.int64)
-    stride_doh = tl.cast(stride_doh, tl.int64)
-    stride_dom = tl.cast(stride_dom, tl.int64)
-    stride_dod = tl.cast(stride_dod, tl.int64)
-    stride_dropoutb = tl.cast(stride_dropoutb, tl.int64)
-    stride_dropouth = tl.cast(stride_dropouth, tl.int64)
-    stride_dropoutm = tl.cast(stride_dropoutm, tl.int64)
-    stride_dropoutn = tl.cast(stride_dropoutn, tl.int64)
-    if IS_FP8:
-        stride_descale_q_z = tl.cast(stride_descale_q_z, tl.int64)
-        stride_descale_k_z = tl.cast(stride_descale_k_z, tl.int64)
-        stride_descale_v_z = tl.cast(stride_descale_v_z, tl.int64)
-    stride_az = tl.cast(stride_az, tl.int64)
-    stride_ah = tl.cast(stride_ah, tl.int64)
+    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    if USE_INT64_STRIDES:
+        stride_qb = tl.cast(stride_qb, tl.int64)
+        stride_qh = tl.cast(stride_qh, tl.int64)
+        stride_qm = tl.cast(stride_qm, tl.int64)
+        stride_qd = tl.cast(stride_qd, tl.int64)
+        stride_kb = tl.cast(stride_kb, tl.int64)
+        stride_kh = tl.cast(stride_kh, tl.int64)
+        stride_kn = tl.cast(stride_kn, tl.int64)
+        stride_kd = tl.cast(stride_kd, tl.int64)
+        stride_vb = tl.cast(stride_vb, tl.int64)
+        stride_vh = tl.cast(stride_vh, tl.int64)
+        stride_vn = tl.cast(stride_vn, tl.int64)
+        stride_vd = tl.cast(stride_vd, tl.int64)
+        stride_dqb = tl.cast(stride_dqb, tl.int64)
+        stride_dqh = tl.cast(stride_dqh, tl.int64)
+        stride_dqm = tl.cast(stride_dqm, tl.int64)
+        stride_dqd = tl.cast(stride_dqd, tl.int64)
+        stride_dkb = tl.cast(stride_dkb, tl.int64)
+        stride_dkh = tl.cast(stride_dkh, tl.int64)
+        stride_dkn = tl.cast(stride_dkn, tl.int64)
+        stride_dkd = tl.cast(stride_dkd, tl.int64)
+        stride_dvb = tl.cast(stride_dvb, tl.int64)
+        stride_dvh = tl.cast(stride_dvh, tl.int64)
+        stride_dvn = tl.cast(stride_dvn, tl.int64)
+        stride_dvd = tl.cast(stride_dvd, tl.int64)
+        stride_lse_b = tl.cast(stride_lse_b, tl.int64)
+        stride_lse_h = tl.cast(stride_lse_h, tl.int64)
+        stride_lse_m = tl.cast(stride_lse_m, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m, tl.int64)
+        stride_dob = tl.cast(stride_dob, tl.int64)
+        stride_doh = tl.cast(stride_doh, tl.int64)
+        stride_dom = tl.cast(stride_dom, tl.int64)
+        stride_dod = tl.cast(stride_dod, tl.int64)
+        stride_dropoutb = tl.cast(stride_dropoutb, tl.int64)
+        stride_dropouth = tl.cast(stride_dropouth, tl.int64)
+        stride_dropoutm = tl.cast(stride_dropoutm, tl.int64)
+        stride_dropoutn = tl.cast(stride_dropoutn, tl.int64)
+        if IS_FP8:
+            stride_descale_q_z = tl.cast(stride_descale_q_z, tl.int64)
+            stride_descale_k_z = tl.cast(stride_descale_k_z, tl.int64)
+            stride_descale_v_z = tl.cast(stride_descale_v_z, tl.int64)
+        stride_az = tl.cast(stride_az, tl.int64)
+        stride_ah = tl.cast(stride_ah, tl.int64)
 
     # program ids
     hkid = tl.program_id(0)
@@ -2156,6 +2161,7 @@ def bwd_kernel_fused_noncausal(
     WINDOW_SIZE_RIGHT: tl.constexpr,
     DEBUG_TRITON: tl.constexpr,
     DEBUG_TRITON_DETAIL: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
     NUM_XCD: tl.constexpr = 1,
 ):
     # The forward's dropout state, read on the device: no host sync, and capture stays legal.
@@ -2165,52 +2171,52 @@ def bwd_kernel_fused_noncausal(
     else:
         philox_seed = 0
         philox_offset_base = 0
-    # Cast strides to int64 to prevent int32 overflow for large sequences (>2^31 elements).
-    # Keeps function signature unchanged to retain 32-bit vectorized load specialization.
-    stride_qb = tl.cast(stride_qb, tl.int64)
-    stride_qh = tl.cast(stride_qh, tl.int64)
-    stride_qm = tl.cast(stride_qm, tl.int64)
-    stride_qd = tl.cast(stride_qd, tl.int64)
-    stride_kb = tl.cast(stride_kb, tl.int64)
-    stride_kh = tl.cast(stride_kh, tl.int64)
-    stride_kn = tl.cast(stride_kn, tl.int64)
-    stride_kd = tl.cast(stride_kd, tl.int64)
-    stride_vb = tl.cast(stride_vb, tl.int64)
-    stride_vh = tl.cast(stride_vh, tl.int64)
-    stride_vn = tl.cast(stride_vn, tl.int64)
-    stride_vd = tl.cast(stride_vd, tl.int64)
-    stride_dqb = tl.cast(stride_dqb, tl.int64)
-    stride_dqh = tl.cast(stride_dqh, tl.int64)
-    stride_dqm = tl.cast(stride_dqm, tl.int64)
-    stride_dqd = tl.cast(stride_dqd, tl.int64)
-    stride_dkb = tl.cast(stride_dkb, tl.int64)
-    stride_dkh = tl.cast(stride_dkh, tl.int64)
-    stride_dkn = tl.cast(stride_dkn, tl.int64)
-    stride_dkd = tl.cast(stride_dkd, tl.int64)
-    stride_dvb = tl.cast(stride_dvb, tl.int64)
-    stride_dvh = tl.cast(stride_dvh, tl.int64)
-    stride_dvn = tl.cast(stride_dvn, tl.int64)
-    stride_dvd = tl.cast(stride_dvd, tl.int64)
-    stride_lse_b = tl.cast(stride_lse_b, tl.int64)
-    stride_lse_h = tl.cast(stride_lse_h, tl.int64)
-    stride_lse_m = tl.cast(stride_lse_m, tl.int64)
-    stride_delta_b = tl.cast(stride_delta_b, tl.int64)
-    stride_delta_h = tl.cast(stride_delta_h, tl.int64)
-    stride_delta_m = tl.cast(stride_delta_m, tl.int64)
-    stride_dob = tl.cast(stride_dob, tl.int64)
-    stride_doh = tl.cast(stride_doh, tl.int64)
-    stride_dom = tl.cast(stride_dom, tl.int64)
-    stride_dod = tl.cast(stride_dod, tl.int64)
-    stride_dropoutb = tl.cast(stride_dropoutb, tl.int64)
-    stride_dropouth = tl.cast(stride_dropouth, tl.int64)
-    stride_dropoutm = tl.cast(stride_dropoutm, tl.int64)
-    stride_dropoutn = tl.cast(stride_dropoutn, tl.int64)
-    if IS_FP8:
-        stride_descale_q_z = tl.cast(stride_descale_q_z, tl.int64)
-        stride_descale_k_z = tl.cast(stride_descale_k_z, tl.int64)
-        stride_descale_v_z = tl.cast(stride_descale_v_z, tl.int64)
-    stride_az = tl.cast(stride_az, tl.int64)
-    stride_ah = tl.cast(stride_ah, tl.int64)
+    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    if USE_INT64_STRIDES:
+        stride_qb = tl.cast(stride_qb, tl.int64)
+        stride_qh = tl.cast(stride_qh, tl.int64)
+        stride_qm = tl.cast(stride_qm, tl.int64)
+        stride_qd = tl.cast(stride_qd, tl.int64)
+        stride_kb = tl.cast(stride_kb, tl.int64)
+        stride_kh = tl.cast(stride_kh, tl.int64)
+        stride_kn = tl.cast(stride_kn, tl.int64)
+        stride_kd = tl.cast(stride_kd, tl.int64)
+        stride_vb = tl.cast(stride_vb, tl.int64)
+        stride_vh = tl.cast(stride_vh, tl.int64)
+        stride_vn = tl.cast(stride_vn, tl.int64)
+        stride_vd = tl.cast(stride_vd, tl.int64)
+        stride_dqb = tl.cast(stride_dqb, tl.int64)
+        stride_dqh = tl.cast(stride_dqh, tl.int64)
+        stride_dqm = tl.cast(stride_dqm, tl.int64)
+        stride_dqd = tl.cast(stride_dqd, tl.int64)
+        stride_dkb = tl.cast(stride_dkb, tl.int64)
+        stride_dkh = tl.cast(stride_dkh, tl.int64)
+        stride_dkn = tl.cast(stride_dkn, tl.int64)
+        stride_dkd = tl.cast(stride_dkd, tl.int64)
+        stride_dvb = tl.cast(stride_dvb, tl.int64)
+        stride_dvh = tl.cast(stride_dvh, tl.int64)
+        stride_dvn = tl.cast(stride_dvn, tl.int64)
+        stride_dvd = tl.cast(stride_dvd, tl.int64)
+        stride_lse_b = tl.cast(stride_lse_b, tl.int64)
+        stride_lse_h = tl.cast(stride_lse_h, tl.int64)
+        stride_lse_m = tl.cast(stride_lse_m, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m, tl.int64)
+        stride_dob = tl.cast(stride_dob, tl.int64)
+        stride_doh = tl.cast(stride_doh, tl.int64)
+        stride_dom = tl.cast(stride_dom, tl.int64)
+        stride_dod = tl.cast(stride_dod, tl.int64)
+        stride_dropoutb = tl.cast(stride_dropoutb, tl.int64)
+        stride_dropouth = tl.cast(stride_dropouth, tl.int64)
+        stride_dropoutm = tl.cast(stride_dropoutm, tl.int64)
+        stride_dropoutn = tl.cast(stride_dropoutn, tl.int64)
+        if IS_FP8:
+            stride_descale_q_z = tl.cast(stride_descale_q_z, tl.int64)
+            stride_descale_k_z = tl.cast(stride_descale_k_z, tl.int64)
+            stride_descale_v_z = tl.cast(stride_descale_v_z, tl.int64)
+        stride_az = tl.cast(stride_az, tl.int64)
+        stride_ah = tl.cast(stride_ah, tl.int64)
 
     # program ids
     hkid = tl.program_id(0)
@@ -2889,6 +2895,16 @@ def attention_backward_triton_impl(
         assert delta.device == q.device, "delta must be on same device as q"
         stride_delta_b, stride_delta_h, stride_delta_m = delta.stride()
 
+    # int32 offsets overflow when a tensor spans more than 2**31 - 1 elements.
+    def max_offset(t):
+        return sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+
+    use_int64_strides = max(
+        max_offset(t) for t in (q, k, v, o, do, dq, dk, dv, softmax_lse, delta)
+    ) > 2**31 - 1 or (
+        use_dropout and batch * nheads_q * max_seqlen_q * max_seqlen_k > 2**31 - 1
+    )
+
     def pre_grid(META):
         return (
             triton.cdiv(max_seqlen_q, META["PRE_BLOCK"]),
@@ -2917,6 +2933,7 @@ def attention_backward_triton_impl(
         ACTUAL_HEAD_DIM_V=ACTUAL_HEAD_DIM_V,
         IS_VARLEN=IS_VARLEN,
         IS_FP8=IS_FP8,
+        USE_INT64_STRIDES=use_int64_strides,
     )
 
     if DEBUG:
@@ -3040,6 +3057,7 @@ def attention_backward_triton_impl(
             WINDOW_SIZE_RIGHT=window_size_right,
             DEBUG_TRITON=DEBUG_TRITON,
             DEBUG_TRITON_DETAIL=DEBUG_TRITON_DETAIL,
+            USE_INT64_STRIDES=use_int64_strides,
             NUM_XCD=num_xcd,
         )
     else:
@@ -3130,5 +3148,6 @@ def attention_backward_triton_impl(
             WINDOW_SIZE_RIGHT=window_size_right,
             DEBUG_TRITON=DEBUG_TRITON,
             DEBUG_TRITON_DETAIL=DEBUG_TRITON_DETAIL,
+            USE_INT64_STRIDES=use_int64_strides,
             NUM_XCD=num_xcd,
         )
