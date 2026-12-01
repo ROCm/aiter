@@ -4,6 +4,9 @@
 """Benchmark for sparse_mla_fwd (gluon MLA; gfx950 and gfx942).
 
 Separated rope by default; --qk_rope_head_dim 0 runs the rope-free geometry.
+On gfx942 a rope-free call with a uniform top-k runs the FlyDSL ping-pong kernel
+instead where it is faster (see sparse_mla_fwd); op_benchmarks/flydsl/
+bench_sparse_mla_pp.py compares the two on production-like paged indices.
 The cache is flushed between iterations by default. Leaving it warm lets the loop
 re-read its KV and flatters decode shapes badly.
 
@@ -44,8 +47,9 @@ D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 E4M3_DTYPE = get_fp8_e4m3_dtype()
 E4M3_MAX = torch.finfo(E4M3_DTYPE).max
 
-# Picks up the main kernel and _sparse_mla_reduce, nothing else.
-KERNEL_MATCH = "_sparse_mla"
+# Picks up the main kernel and _sparse_mla_reduce, and on gfx942 the FlyDSL
+# ping-pong kernel that rope-free prefill routes to; nothing else.
+KERNEL_MATCH = ("_sparse_mla", "sparse_mla_pp")
 FLUSH_BYTES = 512 << 20
 
 _flush_buf = None
@@ -74,7 +78,7 @@ def device_time_ms(func, warmup=25, rep=100, flush=True):
         e.self_device_time_total
         for e in prof.key_averages()
         if e.device_type == DeviceType.CUDA
-        and KERNEL_MATCH in e.key
+        and any(k in e.key for k in KERNEL_MATCH)
         and e.self_device_time_total > 0
     )
     if total == 0:

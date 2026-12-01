@@ -166,14 +166,6 @@ _LAZY_IMPORTS = {
         ".gemm_a16wfp4",
         "prepare_gemm_a16wfp4_weight",
     ),
-    "sparse_mla_one_query_fwd_flydsl": (
-        ".sparse_mla_qblock_kernels",
-        "sparse_mla_one_query_fwd_flydsl",
-    ),
-    "sparse_mla_qblock_fwd_flydsl": (
-        ".sparse_mla_qblock_kernels",
-        "sparse_mla_qblock_fwd_flydsl",
-    ),
     "gather_kv_b_proj_flydsl_fp8_supported": (
         ".gather_kv_b_proj",
         "gather_kv_b_proj_flydsl_fp8_supported",
@@ -278,6 +270,9 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "BM256_FROM_TOKENS",
     ),
+    "sparse_mla_pp_fwd_flydsl": (".sparse_mla_pp", "sparse_mla_pp_fwd_flydsl"),
+    "sparse_mla_pp_preferred": (".sparse_mla_pp", "sparse_mla_pp_preferred"),
+    "sparse_mla_pp_supported": (".sparse_mla_pp", "sparse_mla_pp_supported"),
     "sparse_pa_nvfp4_decode": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode",
@@ -377,8 +372,9 @@ __all__ = [
     "plan_pa_decode",
     "prepare_gemm_a16wfp4_weight",
     "prepare_pa_decode_plan",
-    "sparse_mla_one_query_fwd_flydsl",
-    "sparse_mla_qblock_fwd_flydsl",
+    "sparse_mla_pp_fwd_flydsl",
+    "sparse_mla_pp_preferred",
+    "sparse_mla_pp_supported",
     "sparse_pa_nvfp4_decode",
     "sparse_pa_nvfp4_decode_alloc",
     "sparse_pa_nvfp4_prefill",
