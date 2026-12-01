@@ -6,6 +6,12 @@
 from importlib import import_module
 from types import ModuleType
 
+# Before FlyDSL and any kernel is imported: what each source held when this
+# process imported it, for the AOT cache to build an entry from it.
+from .source_snapshot import install as _record_sources
+
+_record_sources()
+
 import flydsl as _flydsl
 from packaging.version import Version
 
