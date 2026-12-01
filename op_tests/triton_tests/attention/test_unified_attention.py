@@ -570,35 +570,28 @@ def test_triton_unified_attn_3d(
     )
 
 
-@pytest.mark.parametrize("num_seqs", [1, 16])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("seq_lens", [[(1, 1328), (1, 523), (1, 37), (1, 2011)]])
+@pytest.mark.parametrize("num_heads", [(16, 8), (32, 4)])
+@pytest.mark.parametrize("head_size", [64, 128, 256, 512])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@pytest.mark.parametrize("soft_cap", [None, 50.0])
 @torch.inference_mode()
-def test_triton_unified_attn_3d_decode_d512_gfx942(
-    num_seqs: int, dtype: torch.dtype, monkeypatch
+def test_triton_unified_attn_decode_page_size_1(
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    sliding_window: int | None,
+    soft_cap: float | None,
 ) -> None:
-    """Head-512 decode over an 8k context on gfx942 runs the 3D Triton kernel.
-    bf16 selects the attn_3d entry with waves_per_eu 1, fp8 the one with 2."""
-    if DEVICE_ARCH != "gfx942":
-        pytest.skip("gfx942 attn_3d table")
-    module = sys.modules[unified_attention.__module__]
-    lookup = module.get_unified_attention_config
-    attn_3d_configs = []
-
-    def spy(op, params, *args, **kwargs):
-        config = lookup(op, params, *args, **kwargs)
-        if op == "attn_3d":
-            attn_3d_configs.append(dict(config))
-        return config
-
-    monkeypatch.setattr(module, "get_unified_attention_config", spy)
-    seq_lens = [(1, 8192)] * num_seqs
+    """bf16 decode with one token per KV page, so each tile spans many pages."""
+    query_lens = [x[0] for x in seq_lens]
     (
         query,
         key_cache,
         value_cache,
         _,
         _,
-        _sinks,
+        _,
         output,
         cu_query_lens,
         kv_lens,
@@ -609,19 +602,17 @@ def test_triton_unified_attn_3d_decode_d512_gfx942(
         block_tables,
         _,
         _,
-        q_descale,
-        k_descale,
-        v_descale,
+        _,
+        _,
+        _,
         _,
     ) = generate_data(
         seq_lens=seq_lens,
-        num_blocks=2048,
-        block_size=64,
-        head_size=512,
-        num_heads=(32, 4),
-        q_dtype=dtype,
-        kv_dtype=dtype,
-        out_dtype=torch.bfloat16,
+        block_size=1,
+        head_size=head_size,
+        num_heads=num_heads,
+        sliding_window=sliding_window,
+        device="cuda",
     )
 
     unified_attention(
@@ -637,39 +628,34 @@ def test_triton_unified_attn_3d_decode_d512_gfx942(
         causal=True,
         window_size=window_size,
         block_table=block_tables,
-        softcap=0,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        softcap=soft_cap if soft_cap is not None else 0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
     )
-
-    assert len(attn_3d_configs) == 1, "decode did not take the 3D Triton path"
-    expected_waves = 1 if dtype == torch.bfloat16 else 2
-    assert attn_3d_configs[0]["waves_per_eu"] == expected_waves, attn_3d_configs[0]
 
     ref_output = ref_paged_attn(
         query=query,
         key_cache=key_cache,
         value_cache=value_cache,
-        query_lens=[q for q, _ in seq_lens],
+        query_lens=query_lens,
         kv_lens=kv_lens,
         block_tables=block_tables,
         scale=scale,
         out_dtype=torch.bfloat16,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        sliding_window=sliding_window,
+        soft_cap=soft_cap,
     )
-    atol, rtol = (1.5e-2, 1e-2) if dtype == torch.bfloat16 else (1.5e-1, 1.5e-1)
+
     tol_err_ratio = 0.01
     assert (
         checkAllclose(
             output,
-            ref_output,
-            atol=atol,
-            rtol=rtol,
+            ref_output.to(torch.bfloat16),
+            atol=1.5e-2,
+            rtol=1e-2,
             tol_err_ratio=tol_err_ratio,
-            msg="unified_attn_3d d512 decode output",
+            msg="unified_attn decode output",
         )
         <= tol_err_ratio
     )
