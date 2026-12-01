@@ -1,4 +1,5 @@
 import argparse
+import gc
 import io
 import json
 import logging
@@ -6,6 +7,7 @@ import math
 import os
 import re
 import shlex
+import sys
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -14,6 +16,7 @@ from typing import TypeAlias
 
 import matplotlib.pyplot as plt
 import pandas as pd
+import torch
 from triton.runtime.errors import OutOfResources
 
 # Import the constants from the submodule by its dotted path. Importing the module
@@ -993,6 +996,29 @@ def validate_result(value: float | str, handler: KernelHandler) -> float | str:
     return value
 
 
+def release_gpu_memory() -> None:
+    """Free GPU memory left behind by the last benchmark call.
+
+    Every call builds its own weights and inputs. Those can stay alive through
+    reference cycles after the call returns, and PyTorch's caching allocator
+    keeps the freed blocks reserved. Without this, one model's tensors can push
+    the next model into an out-of-memory error in the same process.
+
+    Set BENCH_MODELS_MEM_TRACE=1 to print allocated and reserved GiB after each
+    call, to check that the memory is released.
+    """
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    if os.environ.get("BENCH_MODELS_MEM_TRACE"):
+        gib = 2**30
+        print(
+            f"[mem] allocated={torch.cuda.memory_allocated() / gib:.2f} GiB "
+            f"reserved={torch.cuda.memory_reserved() / gib:.2f} GiB",
+            file=sys.stderr,
+        )
+
+
 def call_function(
     bench_fn: Callable[[list[str]], None], handler: KernelHandler
 ) -> float | str:
@@ -1047,6 +1073,7 @@ def call_function(
 
     # Close matplotlib figures to silence errors and avoid memory leaks.
     plt.close("all")
+    release_gpu_memory()
     return result
 
 
