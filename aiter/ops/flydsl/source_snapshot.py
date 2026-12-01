@@ -13,8 +13,8 @@ edited file. A forked process inherits the record with the modules it holds.
 Only contents are compared, never file times. A module in a directory of
 declared aiter sources also runs from the very bytes that were hashed
 (``_HashedLoader``): Python picks a ``.pyc`` by the source's mtime and size,
-which a quick edit that keeps the size leaves stale. Elsewhere (FlyDSL,
-modules imported before this), the ``.pyc`` Python picks is trusted.
+which a quick edit that keeps the size leaves stale. Elsewhere (modules
+imported before this), the ``.pyc`` Python picks is trusted.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ import marshal
 import os
 import sys
 import sysconfig
-import tempfile
 from importlib.machinery import PathFinder, SourceFileLoader
 
 # Real path of a source -> sha256 of its contents when this process imported it.
@@ -44,7 +43,7 @@ def _roots() -> tuple:
     those of the declared files outside it (``aiter/aot/flydsl/sources.py``)."""
     from aiter.aot.flydsl.sources import AOT_CACHES, COMMON_SOURCES
 
-    here = os.path.dirname(os.path.realpath(__file__))
+    here = os.path.dirname(os.path.realpath(__file__)) + os.sep
     roots = {here}
     for sources in (
         COMMON_SOURCES,
@@ -52,8 +51,11 @@ def _roots() -> tuple:
     ):
         for src in sources:
             path = os.path.realpath(os.path.join(here, src))
-            roots.add(path if os.path.isdir(path) else os.path.dirname(path))
-    return tuple(sorted(r + os.sep for r in roots))
+            if not path.startswith(here):
+                roots.add(
+                    (path if os.path.isdir(path) else os.path.dirname(path)) + os.sep
+                )
+    return tuple(sorted(roots))
 
 
 def _library_roots() -> tuple:
@@ -76,12 +78,10 @@ _SKIPPED = (
 
 def tracked(path: str) -> bool:
     """Whether a source at ``path`` is recorded: those in a directory of
-    declared sources, FlyDSL's, and any outside aiter and the installed
-    libraries (a test creating its own cache). Hashing every module aiter
-    and torch import would cost tens of ms."""
-    return (
-        path.startswith(_ROOTS) or "/flydsl/" in path or not path.startswith(_SKIPPED)
-    )
+    declared sources, and any outside aiter and the installed libraries (a
+    cache created by code outside aiter). Hashing every module aiter and
+    torch import would cost tens of ms."""
+    return path.startswith(_ROOTS) or not path.startswith(_SKIPPED)
 
 
 def _record(path: str) -> bytes | None:
@@ -142,26 +142,16 @@ class _HashedLoader(SourceFileLoader):
             pass
         code = self.source_to_code(self._data, self.path)
         if not sys.dont_write_bytecode:
-            header = (
+            # Written as Python's own loader writes a .pyc (atomically, the
+            # source's mode; errors ignored).
+            self._cache_bytecode(
+                self.path,
+                pyc,
                 importlib.util.MAGIC_NUMBER
                 + _CHECKED_HASH.to_bytes(4, "little")
                 + source_hash
+                + marshal.dumps(code),
             )
-            tmp = None
-            try:
-                os.makedirs(os.path.dirname(pyc), exist_ok=True)
-                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(pyc), suffix=".tmp")
-                with os.fdopen(fd, "wb") as f:
-                    f.write(header + marshal.dumps(code))
-                # As Python's own loader: the source's mode, writable.
-                os.chmod(tmp, (os.stat(self.path).st_mode & 0o777) | 0o200)
-                os.replace(tmp, pyc)
-            except OSError:  # a read-only install compiles at every import
-                if tmp is not None:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
         return code
 
 

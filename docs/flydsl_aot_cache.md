@@ -155,8 +155,8 @@ times:
 
 - `aiter/ops/flydsl/__init__.py` first installs `source_snapshot`, a meta
   path finder that hashes (sha256) each source as it is imported: those in
-  a directory of declared sources, FlyDSL's, and any outside aiter and the
-  installed libraries (about 5 ms per process). A module in a directory of
+  a directory of declared sources, and any outside aiter and the installed
+  libraries (about 5 ms per process). A module in a directory of
   declared aiter sources is also run from the very bytes hashed: its
   `.pyc` is used only if it is a checked-hash one of those bytes, and is
   rewritten as one otherwise, because Python picks a timestamp `.pyc` by
@@ -168,27 +168,23 @@ times:
   under two module names: other modules may still hold the first one's
   functions).
 - A launch builds only if every declared source this process imported has
-  the hash the entry's digest is made from, and every FlyDSL module it
-  imported the hash the fingerprint was made from; none of them was
-  imported again with other contents; and every declared variable has the
+  the hash the entry's digest is made from; none of them was imported again with other contents; and every declared variable has the
   value it had when the snapshot was installed (kernels read many at
   import). The check runs again after the trace, which imports more. A forked worker
   inherits the record with its parent's modules.
 
-A launch that may not build, a launch while a preload has `COMPILE_ONLY` on,
-and every launch under `AITER_FLYDSL_AOT_RUNTIME_BUILD=0` trace on the JIT
-path, as before this cache (logged as described below), and FlyDSL's own
-cache still saves the LLVM compile. So does a launch whose check fails only
-after its trace, or that finds a declared source edited on disk since the
-process hashed it; that process then builds no other entry of the cache. A
-failed build, an undeclared source among them, logs an error, the
-process builds no other entry of that cache, and each key that misses it
-later logs an error too, saying the build failed (it raises under `verify`,
-unless the cache directory cannot be written: `EACCES`, `EPERM`, `EROFS`,
-`ENOSPC`, `EDQUOT`); a prebuild raises it. A launch waits at most
-10 minutes for another process building the same entry, then traces. Every
-shape a process meets adds an entry and a lock file: nothing deletes them,
-so clear the directory if it grows too big.
+A launch that may not build, a launch whose check fails only after its
+trace or that finds a declared source edited on disk since the process
+hashed it, a launch that cannot write the cache directory, and every launch
+under `AITER_FLYDSL_AOT_RUNTIME_BUILD=0` (which `aiter/utility/base_tuner.py`
+sets for the tuners: their candidates are not worth keeping) trace on the
+JIT path, as before this cache (logged as described below), and FlyDSL's
+own cache still saves the LLVM compile. A failed build, an undeclared
+source among them, logs an error for its key and traces; each key tries its
+own build. `verify` raises it, and so does a prebuild. A launch waits for
+another process building the same entry, as a prebuild does. Every shape a
+process meets adds an entry and a lock file: nothing deletes them, so clear
+the directory if it grows too big.
 
 ### 4.1 Keys
 
@@ -313,8 +309,7 @@ one, both when an entry is built, so a hit pays nothing:
 
 Either one raises `_UndeclaredSourceError` in a prebuild and under
 `verify`, so it does not fall back to the JIT path; a launch that builds the
-entry logs it as an error, traces on the JIT path, and builds no other entry
-of that cache. `tests/test_flydsl_aot_launch.py` runs the
+entry logs it as an error for the key and traces on the JIT path. `tests/test_flydsl_aot_launch.py` runs the
 first check over every cache in the tree, so CI reports a forgotten file
 without building anything. The checks do not follow imports of a wrapper
 outside `kernels/` (a wrapper imports other families' wrappers), a dynamic
@@ -383,8 +378,8 @@ or loaded (an argument type `export_to_c` does not support) use
 `_JitKernel`, which calls `_run_compiled(exe, *args,
 specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
 miss it does not build logs one warning that says why it did not build
-(a source changed since it was imported, the switch is off; after a failed
-build each later miss logs an error instead), and the first build at a launch one that says why the cache had no
+(a source changed since it was imported, the directory cannot be written,
+the switch is off), and the first build at a launch one that says why the cache had no
 entry (no cache for this fingerprint,
 with the parts that differ from the fingerprints present, recorded in each
 fingerprint directory's `fingerprint.manifest`; nothing built for the
@@ -834,10 +829,10 @@ These caches serve what
 that select one of these kernels. `preload_a4w4_kernel`, which the a4w4 tuner
 runs in its workers, preloads under the key its launches look up
 (`_preload_compiled`, §4.4): it loads an entry that exists and otherwise
-preloads on the JIT path, as before. A tuner's candidates have no entry, so
-their launches trace, with one error each, unless it runs under
-`AITER_FLYDSL_AOT_CACHE=0`. So does a shape with no tuned row, which a
-heuristic kernel serves (§7).
+preloads on the JIT path, as before. A tuner's candidates have no entry;
+`base_tuner` sets `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`, so their launches trace
+instead of building one each. A shape with no tuned row, which a heuristic
+kernel serves, is built by the first launch that meets it (§7).
 
 Not converted, since no replay would prebuild them: the gfx1250 attention
 kernels (fmha, MLA, PA decode), the gather projection and the split-K reduce
@@ -993,8 +988,8 @@ path's). Issue 4 is in the JIT path and remains.
   after an hour.
 - The prebuild replays tuned CSV rows only. A shape with no tuned row, such
   as a batched mxfp8 GEMM that falls back to its heuristic config, has no
-  entry: it traces on the JIT path in every process, with one error per key;
-  tuning the shape adds it to the prebuild.
+  prebuilt entry: the first process that launches it builds the entry
+  (§4); tuning the shape adds it to the prebuild.
 - No replay prebuilds the gfx942 whole-MoE launchers (`moe_gfx942_gemm`,
   `moe_gfx942_sorted_sum`, `moe_gfx942_absmax`, `moe_gfx942_quant_per_tensor`):
   `aiter.aot.flydsl.moe` builds only the 2-stage ones for gfx942. Until one

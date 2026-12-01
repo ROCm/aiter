@@ -450,8 +450,9 @@ def _preload_compiled(exe, *args, specialization_key=None):
     with _PRELOAD_COMPILE_LOCK:
         old_compile_only = os.environ.get("COMPILE_ONLY")
         # Not a prebuild: a launch of another thread, which sees COMPILE_ONLY
-        # meanwhile, must not build an AOT cache entry in this process. The
-        # flag covers the whole time COMPILE_ONLY is on: set before, reset
+        # meanwhile, builds an AOT cache entry only as a launch may
+        # (aot_cache._runtime_build_refused), and launches nothing. The flag
+        # covers the whole time COMPILE_ONLY is on: set before, reset
         # after, and to what it was (preloads may nest).
         was_preloading = getattr(aot_cache, "_preloading", False)
         if aot_cache is not None:

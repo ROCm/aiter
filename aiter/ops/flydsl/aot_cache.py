@@ -11,7 +11,7 @@ specialization once with CPU placeholders and exports it with
 ``CompiledFunction.export_to_c``. A process that launches kernels loads the
 object with ``flyc.load_module``, so a hit never traces. A launch with no
 entry on disk builds it, so the next process loads it, unless a declared
-source (or FlyDSL) it imported no longer has the contents the entry would be
+source it imported no longer has the contents the entry would be
 filed under (``source_snapshot``): it then traces on the JIT path, and the
 cache's first such miss logs a warning saying why.
 
@@ -89,7 +89,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import errno
 import fcntl
 import functools
 import hashlib
@@ -128,13 +127,6 @@ _SCHEMA = 7
 _MODE = os.environ.get("AITER_FLYDSL_AOT_CACHE", "1").strip().lower()
 if _MODE not in ("0", "1", "verify"):
     raise ValueError(f"AITER_FLYDSL_AOT_CACHE must be 0, 1 or verify, got {_MODE!r}")
-# Whether a launching process builds the entry it misses (_runtime_build_refused).
-_RUNTIME_BUILD = os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip() != "0"
-# How long a launch waits for another process building the same entry.
-_RUNTIME_LOCK_SECONDS = 600
-# A cache directory that cannot be written: a failed build that verify, too,
-# takes the JIT path for.
-_UNWRITABLE = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOSPC, errno.EDQUOT)
 
 
 def _flydsl_cache_env() -> tuple | None:
@@ -279,25 +271,12 @@ def _env_in_fingerprint(name: str) -> bool:
     )
 
 
+@functools.cache
 def _toolchain_digest() -> str:
     """Hash of the FlyDSL install: its Python sources and native libraries."""
-    return _toolchain()[0]
-
-
-@functools.cache
-def _toolchain() -> tuple:
-    """``_toolchain_digest()``, and the sha256 of each FlyDSL source it was
-    made from, by real path: a FlyDSL module imported with other contents
-    is not what the digest describes (``_imported_unlike``)."""
     h = hashlib.sha256()
     fly_root = Path(flydsl.__file__).parent
-    files = {}
-    # _hash_tree(h, fly_root, ("*.py",), contents=True), reading each once.
-    for p in sorted(p for p in fly_root.rglob("*.py") if p.is_file()):
-        data = p.read_bytes()
-        h.update(str(p.relative_to(fly_root)).encode())
-        h.update(data)
-        files[os.path.realpath(p)] = hashlib.sha256(data).hexdigest()
+    _hash_tree(h, fly_root, ("*.py",), contents=True)
     record = _wheel_record(fly_root)
     if record is not None:
         # Content hashes, so a reinstall of the same wheel (e.g. in another
@@ -306,7 +285,7 @@ def _toolchain() -> tuple:
     else:
         # A source build has no wheel RECORD.
         _hash_tree(h, fly_root, ("*.so", "*.so.*", "*.a"), contents=False)
-    return h.hexdigest(), files
+    return h.hexdigest()
 
 
 def _device_bitcode_digest() -> str:
@@ -332,45 +311,34 @@ def fingerprint() -> str:
     declared per cache instead (``FlyDSLAotCache``). Only the FlyDSL hash is
     cached: an AOT build switches arch and environment within one process.
     """
-    return hashlib.sha256(repr(_fingerprint_parts()).encode()).hexdigest()[:16]
+    parts = list(_fingerprint_parts().values())
+    return hashlib.sha256(repr(parts).encode()).hexdigest()[:16]
 
 
-# What each of _fingerprint_parts() is, for a miss to say which one changed.
-_FINGERPRINT_FIELDS = (
-    "schema",
-    "python",
-    "machine",
-    "flydsl version",
-    "torch HIP",
-    "arch",
-    "CU count",
-    "FlyDSL install",
-    "device bitcode",
-    "environment",
-)
 _MANIFEST = "fingerprint.manifest"  # JSON; not *.json, which names entries
 
 
-def _fingerprint_parts() -> list:
+def _fingerprint_parts() -> dict:
+    """What the fingerprint is made from, by name: a miss says which changed."""
     env_items = sorted((k, v) for k, v in os.environ.items() if _env_in_fingerprint(k))
-    return [
-        _SCHEMA,
-        sys.version_info[:2],
-        platform.machine(),
-        flydsl.__version__,
-        torch.version.hip,
-        _target_arch(),
-        _cu_num(),
-        _toolchain_digest(),
-        _device_bitcode_digest(),
-        env_items,
-    ]
+    return {
+        "schema": _SCHEMA,
+        "python": sys.version_info[:2],
+        "machine": platform.machine(),
+        "flydsl version": flydsl.__version__,
+        "torch HIP": torch.version.hip,
+        "arch": _target_arch(),
+        "CU count": _cu_num(),
+        "FlyDSL install": _toolchain_digest(),
+        "device bitcode": _device_bitcode_digest(),
+        "environment": env_items,
+    }
 
 
 def _fingerprint_record() -> dict:
     """``_fingerprint_parts()`` by name, as JSON stores it (tuples as lists),
     so that it compares equal to a manifest read back."""
-    return json.loads(json.dumps(dict(zip(_FINGERPRINT_FIELDS, _fingerprint_parts()))))
+    return json.loads(json.dumps(_fingerprint_parts()))
 
 
 def _write_manifest(fp_dir: Path) -> None:
@@ -490,7 +458,6 @@ _NOT_KERNEL_CODE = (
     "__init__.py",
     "aot_cache.py",
     "aot_launch.py",
-    "source_snapshot.py",
 )
 
 
@@ -648,36 +615,15 @@ def _baked_current(baked: dict, args) -> bool:
 
 
 class _LaunchBuildFailed(RuntimeError):
-    """A launch could not build its missing entry; it takes the JIT path,
-    under ``verify`` too (which raises the failures that are not the cache
-    directory's instead)."""
-
-
-class _LockTimeout(RuntimeError):
-    """Another process held a build lock longer than a launch waits."""
+    """A launch could not build its missing entry; it takes the JIT path.
+    ``verify`` raises the failure instead."""
 
 
 @contextlib.contextmanager
-def _file_lock(path: Path, timeout: float | None = None):
-    """Hold an exclusive lock on ``path``; raise ``_LockTimeout`` after
-    ``timeout`` seconds without it (None: wait as long as it takes)."""
+def _file_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
-        if timeout is None:
-            fcntl.flock(f, fcntl.LOCK_EX)
-        else:
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() > deadline:
-                        raise _LockTimeout(
-                            f"another process has been building it for over "
-                            f"{timeout:.0f} s"
-                        ) from None
-                    time.sleep(0.1)
+        fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
         finally:
@@ -925,13 +871,14 @@ class _SourceChanged(RuntimeError):
 
 class _UndeclaredSourceError(RuntimeError):
     """A cache's kernels are built from a file it does not declare. A
-    prebuild or ``verify`` raises it; a launch logs it once and builds no
-    more (``_launch_build``)."""
+    prebuild or ``verify`` raises it; a launch logs it as an error for the
+    key (``_launch_build``)."""
 
 
 # Set (under tensor_shim's preload lock) while a preload has COMPILE_ONLY on
 # for the whole process to warm one launcher up: that is not a prebuild, and
-# the launches of other threads it turns into compile-only ones build nothing.
+# the launches of other threads it turns into compile-only ones build only as
+# a launch may (_runtime_build_refused).
 _preloading = False
 
 
@@ -1059,10 +1006,6 @@ class FlyDSLAotCache:
         self._jit_logged = False
         # Set by the first miss, which says why the cache had no entry.
         self._miss_logged = False
-        # Why this process builds no other entry at a launch: one failed, or
-        # a declared source changed under it. And why the build failed.
-        self._no_builds = None
-        self._build_failed = None
         # Bumped by invalidate(), for those who keep a kernel from _mem.
         self.epoch = 0
         # Reentrant: a factory may reset itself (invalidate) while it is built.
@@ -1318,54 +1261,37 @@ class FlyDSLAotCache:
         """Build the missing entry at a launch, for this process and the
         next ones; raise ``_Miss`` if it must not.
 
-        Errors that are bugs raise. A declared source that changed under the
-        process (``_SourceChanged``) is a miss. Any other failure, an
-        undeclared source among them, raises as an error ``_kernel`` logs
-        (it raises under ``verify``, but for a cache directory that cannot be
-        written), and so does every later miss of this cache, once per key.
-        Either way the process builds no other entry of this cache: one that
-        failed would likely fail again, and pay a trace and a compile for
-        every key.
+        A declared source that changed under the process (``_SourceChanged``)
+        or a cache directory it cannot write is a miss. Any other failure, an
+        undeclared source among them, is an error ``_kernel`` logs for the
+        key (``verify`` raises it); each key tries its own build.
         """
-        if fly_env.compile.compile_only:
-            # Another thread's preload has COMPILE_ONLY on for the process.
-            raise _Miss(out_dir, "a preload has COMPILE_ONLY on")
-        if self._build_failed:
-            raise _LaunchBuildFailed(
-                f"not built: a build of {self.name} failed earlier in this "
-                f"process ({self._build_failed})"
-            )
         refused = self._runtime_build_refused()
         if refused:
             raise _Miss(out_dir, refused)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise _Miss(out_dir, f"it cannot be created ({e})") from None
+        if not os.access(out_dir, os.W_OK):
+            raise _Miss(out_dir, "this process cannot write it")
         why = None if self._miss_logged else self._miss_reason(out_dir)
         builds = self._builds
         try:
-            with _file_lock(out_dir / f"{digest}.lock", _RUNTIME_LOCK_SECONDS):
+            with _file_lock(out_dir / f"{digest}.lock"):
                 found = self._find(out_dir, digest, args)
                 if found is None or not _is_object(found.with_suffix(".o")):
                     found = self._build(make_exe, args, out_dir, sym, digest)
-        except (_NoExport, _UsageError, _StaleEntryError):
+        except (_NoExport, _UsageError):
             raise
-        except _LockTimeout as e:
-            raise _Miss(out_dir, str(e)) from None
         except _SourceChanged as e:
             # The next process builds it from the new contents.
-            self._no_builds = str(e)
-            raise _Miss(out_dir, self._no_builds) from None
+            raise _Miss(out_dir, str(e)) from None
         except Exception as e:
-            # Also an undeclared source (_check_declared): a bug in the
-            # declarations, which a prebuild raises, but a launch need not.
-            failed = self._build_failed = f"{type(e).__name__}: {e}"
-            self._no_builds = f"a build of {self.name} failed earlier ({failed})"
-            self._miss_logged = True  # the errors say why
-            if _MODE == "verify" and not (
-                isinstance(e, OSError) and e.errno in _UNWRITABLE
-            ):
+            if _MODE == "verify":
                 raise
             raise _LaunchBuildFailed(
-                f"building it failed ({failed}); this process builds no other "
-                f"{self.name} entry"
+                f"building it failed ({type(e).__name__}: {e})"
             ) from e
         if why is not None and self._builds != builds:
             # Once: a prebuild that should have built it may be missing or stale.
@@ -1473,8 +1399,7 @@ class FlyDSLAotCache:
 
     def _build(self, make_exe, args, out_dir, sym, digest):
         out_dir.mkdir(parents=True, exist_ok=True)
-        if out_dir == self.directory():  # not a test's own directory
-            _write_manifest(out_dir.parent)
+        _write_manifest(out_dir.parent)
         _remove_stale_tmp(out_dir)
         tmp = Path(tempfile.mkdtemp(dir=out_dir, prefix=".tmp-"))
         try:
@@ -1520,21 +1445,20 @@ class FlyDSLAotCache:
         """Why this launching process must not build an entry; None if it may.
 
         It may if the code it would trace is what the entry's digest says:
-        every declared source and FlyDSL module it imported still has the
+        every declared source it imported still has the
         contents it had then, and so has every declared variable
         (``_imported_unlike``); ``_build`` checks the same again after the
         trace, which imports more.
         """
-        if not _RUNTIME_BUILD:
+        # Read at each miss: a tuner sets it after aiter is imported.
+        if os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip() == "0":
             return "AITER_FLYDSL_AOT_RUNTIME_BUILD=0"
-        if self._no_builds:
-            return self._no_builds
         return self._imported_unlike()
 
     def _imported_unlike(self) -> str | None:
-        """A declared source, FlyDSL module or declared variable this process
-        imported (``source_snapshot``) with other contents or another value
-        than the entry would be filed under; None if there is none."""
+        """A declared source or declared variable this process imported
+        (``source_snapshot``) with other contents or another value than the
+        entry would be filed under; None if there is none."""
         self._sources()
         loaded = None
         for f, digest in self._read.items():
@@ -1555,15 +1479,6 @@ class FlyDSLAotCache:
                 return (
                     f"{_portable(f)} was imported again with other contents (a "
                     f"reload?); modules may still run the first ones"
-                )
-        fly_files = _toolchain()[1]
-        for f, seen in list(source_snapshot.HASHES.items()):
-            if f in fly_files and (
-                seen != fly_files[f] or f in source_snapshot.CHANGED
-            ):
-                return (
-                    f"FlyDSL's {f} was edited (FlyDSL upgraded?) after this "
-                    f"process imported it"
                 )
         # Kernels read many variables at import, before any cache is created.
         changed = sorted(
