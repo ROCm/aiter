@@ -142,6 +142,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     stage2_scatter: Stage2ScatterContext | None = None,
     ep_destination_stride=0,
     ep_row_map=None,
+    post_gemm2_rmsnorm=False,
     situ_beta=1.0,
     situ_linear_beta=1.0,
     row_major_ascale=0,
@@ -195,7 +196,10 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
-    from .kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep,
+    )
 
     if stream is None:
         stream = current_stream_arg()
@@ -309,6 +313,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"(N={N}, tile_n={tile_n}) to be an exact multiple"
         )
     enable_ep_scatter = stage2_scatter is not None
+    if post_gemm2_rmsnorm and not enable_ep_scatter:
+        raise ValueError("post_gemm2_rmsnorm requires the MegaMoE stage2 scatter")
     if enable_ep_scatter and stage2_scatter.combine_quant_bits:
         # N is the payload plane's length and so the scale plane's base, which
         # has to land on a cache line; fp4 packs two elements to the byte and
@@ -364,6 +370,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(a_preshuffled),
         int(m_align),
         int(k_waves),
+        int(bool(post_gemm2_rmsnorm)),
     )
     expert_tile_map_ptr = ptr_arg(
         m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
@@ -382,7 +389,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
     _run_compiled(
-        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
