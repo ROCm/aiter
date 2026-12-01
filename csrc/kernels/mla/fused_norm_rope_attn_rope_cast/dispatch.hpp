@@ -66,7 +66,7 @@ inline constexpr int h64_compact_tail_base(int tokens, int splits)
         return 256;
     if((tokens > 512 && tokens <= 520 && splits == 8) ||
        (tokens > 520 && tokens <= 560 && splits == 4) ||
-       (tokens > 560 && tokens <= 576 && splits == 2))
+       (tokens > 560 && tokens <= 600 && splits == 2))
         return 512;
     return 0;
 }

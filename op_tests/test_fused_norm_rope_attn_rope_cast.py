@@ -1756,7 +1756,7 @@ def check_h64_wide_decode(tokens, position_dtype):
     indices[: live.numel()].add_(first_row)
     out, scales = public_v41(**args)[:2]
     _check_output(dequantize(out, scales), expected)
-    if 257 <= tokens <= 264 or 513 <= tokens <= 576:
+    if 257 <= tokens <= 264 or 513 <= tokens <= 600:
         bulk = 512 if tokens > 512 else 256
         splits = 2 if tokens > 560 else 8 if 513 <= tokens <= 520 else 4
         workspace = torch.empty(tokens - bulk, splits, 64, 516, device=device)
@@ -1767,6 +1767,10 @@ def check_h64_wide_decode(tokens, position_dtype):
                 direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8)
             )
         _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
+    elif tokens == 601:
+        workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
+        with _raises(RuntimeError, match="workspace"):
+            public_v41(**args, num_splits=2, workspace=workspace)
 
 
 def check_prefill_address_width(wide_view, rows, tokens, heads=64, topk=1024):
@@ -2679,7 +2683,25 @@ def run_contract_checks():
             [
                 (
                     "tokens",
-                    [257, 264, 513, 520, 521, 536, 537, 540, 560, 561, 564, 576, 768],
+                    [
+                        257,
+                        264,
+                        513,
+                        520,
+                        521,
+                        536,
+                        537,
+                        540,
+                        560,
+                        561,
+                        564,
+                        576,
+                        577,
+                        582,
+                        600,
+                        601,
+                        768,
+                    ],
                 ),
                 ("position_dtype", [torch.int32, torch.int64]),
             ],
