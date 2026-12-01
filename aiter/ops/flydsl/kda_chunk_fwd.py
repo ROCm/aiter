@@ -871,20 +871,23 @@ def chunk_kda_fwd_flydsl(
 
     timer = _Timer()
     rec, seg = _select_route(config, chunks, B, H, q.device, auto=auto_route)
-    rsolve_out = (
-        []
-        if not return_intermediates and rec in ("reg", "fused") and _RSOLVE
-        else None
-    )
-    # The 16-token path (rsolve 3) has only a fused recurrence and needs the
-    # lower_bound gate's bounded decay; elsewhere it runs rsolve 1.
-    rsolve_mode = _RSOLVE
-    if _RSOLVE == 3 and not (
-        rec == "fused"
+    # The 16-token path (rsolve 3) needs the lower_bound gate's bounded decay;
+    # it runs the fused route and (one dense sequence) the affine one.
+    r16 = (
+        _RSOLVE == 3
         and lb_gate
         and (config.get("diag_mfma") is None or bool(config.get("diag_mfma")))
         and _INTRA16
-    ):
+        and not return_intermediates
+    )
+    aff16 = r16 and rec == "affine" and _AFFINE16 and B == 1 and not chunks.varlen
+    rsolve_out = (
+        []
+        if (not return_intermediates and rec in ("reg", "fused") and _RSOLVE) or aff16
+        else None
+    )
+    rsolve_mode = _RSOLVE
+    if _RSOLVE == 3 and not (r16 and (rec == "fused" or aff16)):
         rsolve_mode = 1
     qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_prepare_flydsl(
         q,
@@ -920,10 +923,16 @@ def chunk_kda_fwd_flydsl(
             return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
         return o, fs
     if rec == "affine":
-        o, fs = _affine_fused(
-            kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-            state_v_first, chunks, seg,
-        )
+        if aff16:
+            o, fs = _affine_fused16(
+                kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_state,
+                state_v_first, chunks, seg, rsolve_out,
+            )
+        else:
+            o, fs = _affine_fused(
+                kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
+                state_v_first, chunks, seg,
+            )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
         if return_intermediates:
@@ -1029,19 +1038,14 @@ def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
                          state_v_first, L, n_seg, bv=64):
     """``(b, final_state)``: ``b`` fp32 ``[n_seg * B * H, V, K]`` holds each
     segment's entry state (V-first, rows ``[seg][b][h]``)."""
-    from .kernels.kda_fwd_affine import compile_affine_scan, compile_seg_rec
+    from .kernels.kda_fwd_affine import compile_seg_rec
 
     B, T, H, K = kg.shape
     V = u.shape[-1]
     dev = kg.device
     NBH = B * H
     dummy, _ = _placeholder_pair(dev)
-    h0 = None
-    if initial_state is not None:
-        h0 = initial_state.to(torch.float32)
-        if not state_v_first:
-            h0 = h0.transpose(-1, -2)
-        h0 = h0.contiguous()
+    h0 = _v_first_h0(initial_state, state_v_first)
     a = torch.empty(n_seg * NBH, K, K, device=dev, dtype=torch.bfloat16)
     b = torch.empty(n_seg * NBH, V, K, device=dev, dtype=torch.float32)
     stream = torch.cuda.current_stream()
@@ -1049,6 +1053,28 @@ def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
         compile_seg_rec(H, "ab", False, bv),
         kg, w, u, g_cumsum, dummy, dummy, dummy, a, b, T, L, n_seg, NBH, stream,
     )
+    return _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H)
+
+
+def _v_first_h0(initial_state, state_v_first):
+    if initial_state is None:
+        return None
+    h0 = initial_state.to(torch.float32)
+    if not state_v_first:
+        h0 = h0.transpose(-1, -2)
+    return h0.contiguous()
+
+
+def _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H):
+    """``compile_affine_scan`` over the segment maps ``(a, b)``: ``(b,
+    final_state)`` with ``b`` the entry states; ``h0`` fp32 V-first or None."""
+    from .kernels.kda_fwd_affine import compile_affine_scan
+
+    NBH = B * H
+    V, K = b.shape[-2:]
+    dev = b.device
+    dummy, _ = _placeholder_pair(dev)
+    stream = torch.cuda.current_stream()
     fs = (
         torch.empty(NBH, V, K, device=dev, dtype=torch.float32)
         if output_final_state
@@ -1116,6 +1142,44 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
     return o, fs
 
 
+def _affine_fused16(kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_state,
+                    state_v_first, chunks, seg_chunks, rsolve, bv=64):
+    """``_affine_fused`` on the ``rsolve=3`` intra's outputs (one dense
+    sequence): ``compile_recurrence16(ab=True)`` builds the segment maps and
+    ``compile_recurrence16`` replays the segments, both on the segments as
+    varlen sequences."""
+    mx, bt = rsolve
+    B, T, H, K = kg.shape
+    assert B == 1
+    V = v.shape[-1]
+    dev = kg.device
+    L = int(seg_chunks)
+    n_seg = (chunks.NT + L - 1) // L
+    NSH = n_seg * H
+    cu = _segment_table(B, T, L, n_seg, dev)
+    dummy, _ = _placeholder_pair(dev)
+    stream = torch.cuda.current_stream()
+    nbuf = _R16_NBUF or (1 if (V // bv) * NSH > _num_cus(dev) else 2)
+    a = torch.empty(NSH, K, K, device=dev, dtype=torch.bfloat16)
+    b = torch.empty(NSH, V, K, device=dev, dtype=torch.float32)
+    _run_compiled(
+        compile_recurrence16(H, False, False, True, bv, nbuf=nbuf, ab=True),
+        kg, w, v, gc, qg, Aqk, dummy, a, dummy, dummy, b, bt, mx, cu, cu, T,
+        float(scale), NSH, stream,
+    )
+    b, fs = _affine_scan(
+        a, b, _v_first_h0(initial_state, state_v_first), output_final_state,
+        state_v_first, n_seg, B, H,
+    )
+    o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
+    _run_compiled(
+        compile_recurrence16(H, True, False, True, bv, nbuf=nbuf),
+        kg, w, v, gc, qg, Aqk, b, dummy, dummy, o, dummy, bt, mx, cu, cu, T,
+        float(scale), NSH, stream,
+    )
+    return o, fs
+
+
 # Chunk-parallel recurrence selection. Kernel trace, gfx950, per serial step
 # (us): K5 chunk 2.05; segment producer / replay chunk ~2.9 each; scan
 # segment ~3.3; ~5 per extra launch. One 64-column workgroup per CU.
@@ -1128,6 +1192,8 @@ _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
 _RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
 # Off, rsolve 3 runs as 1.
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
+# rsolve 3 on the affine route (one dense sequence); off, it runs rsolve 0.
+_AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))
 # compile_recurrence16 LDS stages, 1 / 2 (unset: by the grid size).
 _R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
 # compile_affine_scan (V columns, row groups) per workgroup, "<bv>x<nm>".
