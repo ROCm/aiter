@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-# This file origins from pytorch:
+# This file origins from pytorch
 # https://github.com/pytorch/pytorch/blob/main/torch/utils/cpp_extension.py
 # We make slight changes to enable ninja response file
 # mypy: allow-untyped-defs
