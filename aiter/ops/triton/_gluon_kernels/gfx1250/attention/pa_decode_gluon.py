@@ -576,9 +576,9 @@ def _pa_decode_gluon_gfx1250(
         WMMA_K_PV: gl.constexpr = 32
         K_WIDTH: gl.constexpr = 8
 
-    # With 64+ rows, warps split rows and the softmax stays inside a warp
-    # (FP8 is slower so). Else warps split N: tokens for QK, value head for PV.
-    if BLOCK_M >= 16 * NUM_WARPS and not IS_FP8:
+    # With 64+ rows, warps split rows and the softmax stays inside a warp.
+    # Else warps split N: tokens for QK, value head for PV.
+    if BLOCK_M >= 16 * NUM_WARPS:
         WARP_BASES: gl.constexpr = [[1, 0], [2, 0]]
         DEFER_ROW_SUM: gl.constexpr = False
     else:

@@ -4645,10 +4645,9 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
         ONE_SHOT = num_splits <= 1
         IS_HEAD1 = num_kv_heads == 1
         if IS_HEAD1 and query_seq_len > 1:
-            # Rows (query positions x heads) per program. 16-bit compute takes
-            # up to 64 rows and reads the KV cache once for them; FP8 compute
-            # is faster with 16 rows.
-            max_rows = 16 if COMPUTE_TYPE.is_fp8() else 64
+            # Rows (query positions x heads) per program: up to 64, so that
+            # one program reads the KV cache once for all of them.
+            max_rows = 64
             positions_per_program = max(1, max_rows // ONE_QUERY_GROUP_SIZE_POW2)
             QUERY_SEQ_LEN_POW2 = min(QUERY_SEQ_LEN_POW2, positions_per_program)
             grid = (
