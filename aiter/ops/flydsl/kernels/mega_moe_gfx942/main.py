@@ -1283,7 +1283,8 @@ class MainRuntime:
 
     ``wq``: "fp4" (a8w4's fd2 MXFP4 experts) or "fp8" (a8w8's FP8 128x128 block-scale
     experts); ``qx``: 1 for x quantized per 1x128, 0 per token; ``xcds``: XCDs of the
-    GPU. Construction is collective (MORI symmetric buffers)."""
+    GPU; ``rows``: a ``host.RowBuffers`` whose buffers to use (shared with large_M)
+    instead of its own. Construction is collective (MORI symmetric buffers)."""
 
     @staticmethod
     def check_capacity(*, world_size, model_dim, experts, topk, mtpr):
@@ -1326,6 +1327,7 @@ class MainRuntime:
         act,
         qx,
         xcds,
+        rows=None,
     ):
         import mori.shmem as ms
 
@@ -1342,14 +1344,25 @@ class MainRuntime:
         )
         self.s_cap, self.nblk = s_cap, s_cap // BLOCK_M
         sym = host.symmetric
-        bufs = {
-            "recv_a": sym((s_cap, H), torch.uint8),
-            "recv_scale": sym((s_cap, H // 128), torch.float32),
-            "down_ids": sym((s_cap,), torch.int32),
-            "recv_w": sym((s_cap,), torch.float32),
-            "ws": sym((arrived + self.nblk,), torch.int32),
-            "out": sym((tcap, H), torch.bfloat16),
-        }
+        if rows is None:
+            shared = {}
+            bufs = {
+                "recv_a": sym((s_cap, H), torch.uint8),
+                "recv_scale": sym((s_cap, H // 128), torch.float32),
+                "down_ids": sym((s_cap,), torch.int32),
+                "recv_w": sym((s_cap,), torch.float32),
+                "ws": sym((arrived + self.nblk,), torch.int32),
+                "out": sym((tcap, H), torch.bfloat16),
+            }
+        else:
+            # the receive rows, output rows and a2 are shared; the workspace is ours
+            shared = rows.take(s_cap, tcap)
+            bufs = {
+                name: shared[name]
+                for name in ("recv_a", "recv_scale", "down_ids", "recv_w")
+            }
+            bufs["ws"] = sym((arrived + self.nblk,), torch.int32)
+            bufs["out"] = shared["out"]
         torch.cuda.synchronize()
         ms.shmem_barrier_all()
         # every rank's address of each symmetric buffer
@@ -1372,8 +1385,13 @@ class MainRuntime:
         self.expert_ids = torch.zeros(self.nblk, **i32)
         self.sched = torch.zeros(SCHED_EXPECTED + 2 * self.nblk, **i32)
         self.slices = _PRODUCERS * 8
-        self.a2 = torch.empty((s_cap, I), dtype=torch.uint8, device=dev)
-        self.a2_scale = torch.empty((s_cap, I // 128), dtype=torch.float32, device=dev)
+        if shared:
+            self.a2, self.a2_scale = shared["a2"], shared["a2_scale"]
+        else:
+            self.a2 = torch.empty((s_cap, I), dtype=torch.uint8, device=dev)
+            self.a2_scale = torch.empty(
+                (s_cap, I // 128), dtype=torch.float32, device=dev
+            )
         self.x8 = torch.empty((tcap, H), dtype=torch.uint8, device=dev)
         self.xs = torch.empty((tcap, H // 128), dtype=torch.float32, device=dev)
         self.grid = min(

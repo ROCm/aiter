@@ -63,7 +63,8 @@ def _on(stream):
 
 class LargeMRuntime:
     """One rank's EP4 / EP8 MoE layer on the LDS mega kernel; ``xcds``: XCDs of the GPU, 8 (MI300X)
-    or 4 (MI308X)."""
+    or 4 (MI308X); ``rows``: a ``host.RowBuffers`` whose buffers to use (shared with the main path)
+    instead of its own."""
 
     @staticmethod
     def check_capacity(*, world_size, model_dim, experts, topk, max_tok_per_rank):
@@ -109,6 +110,7 @@ class LargeMRuntime:
         w1_scale=None,
         w2=None,
         w2_scale=None,
+        rows=None,
     ):
         if not eligible(
             world_size=world_size,
@@ -151,12 +153,20 @@ class LargeMRuntime:
         self.slices = _PRODUCERS * 8
         self.dev = torch.device("cuda", torch.cuda.current_device())
         H, I, S, dev = model_dim, inter_dim, self.s_cap, self.dev
-        self.recv_a = symmetric((S, H), torch.uint8)
-        self.recv_scale = symmetric((S, H // 128), torch.float32)
-        self.down_ids = symmetric((S,), torch.int32)
-        self.recv_w = symmetric((S,), torch.float32)
-        self.ws = symmetric((o["ARRIVED"] + S // SORT_BLOCK_M,), torch.int32)
-        self.out = symmetric((self.tcap, H), torch.bfloat16)
+        if rows is None:
+            shared = {}
+            self.recv_a = symmetric((S, H), torch.uint8)
+            self.recv_scale = symmetric((S, H // 128), torch.float32)
+            self.down_ids = symmetric((S,), torch.int32)
+            self.recv_w = symmetric((S,), torch.float32)
+            self.ws = symmetric((o["ARRIVED"] + S // SORT_BLOCK_M,), torch.int32)
+            self.out = symmetric((self.tcap, H), torch.bfloat16)
+        else:
+            # the receive rows, output rows and a2 are shared; the workspace is ours
+            shared = rows.take(S, self.tcap)
+            for name in ("recv_a", "recv_scale", "down_ids", "recv_w", "out"):
+                setattr(self, name, shared[name])
+            self.ws = symmetric((o["ARRIVED"] + S // SORT_BLOCK_M,), torch.int32)
         torch.cuda.synchronize()
         ms.shmem_barrier_all()
         names = ["recv_a", "recv_scale", "down_ids", "recv_w", "ws", "out"]
@@ -182,8 +192,13 @@ class LargeMRuntime:
         self.epoch = zeros(1)
         # The mega kernel's GateUp A scales, transposed block by block from recv_scale; GateUp's FP8 output.
         self.recv_scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
-        self.a2 = torch.empty((S, I), dtype=torch.uint8, device=dev)
-        self.a2_scale_t = torch.empty((I // 128, S), dtype=torch.float32, device=dev)
+        if shared:
+            self.a2, self.a2_scale_t = shared["a2"], shared["a2_scale_t"]
+        else:
+            self.a2 = torch.empty((S, I), dtype=torch.uint8, device=dev)
+            self.a2_scale_t = torch.empty(
+                (I // 128, S), dtype=torch.float32, device=dev
+            )
         self._quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
         self.w1 = self.w1_scale = self.w2 = self.w2_scale = None
         if w1 is not None:

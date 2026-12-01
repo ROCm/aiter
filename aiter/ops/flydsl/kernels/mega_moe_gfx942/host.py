@@ -47,3 +47,55 @@ def peer_table(t, rank, world_size):
         dtype=torch.int64,
         device=t.device,
     )
+
+
+class RowBuffers:
+    """The big buffers of an instance's extend paths, which its main path and large_M
+    share: in the MORI heap, the receive rows of the routes sent to this rank (fp8 x
+    [rows, H], its f32 scales per 128 columns [rows, H / 128], destination ids [rows],
+    route weights [rows]) and the bf16 output rows of this rank's tokens [tokens, H]
+    (the peers add into them); in device memory, GEMM1's fp8 output [rows, I] and its
+    rows * I / 128 f32 scales (the main path stores them by row, large_M by 128-column
+    group).
+
+    Sharing is safe because the two paths never overlap: a call runs one of them, every
+    rank makes the same calls, and every call starts with a count exchange that all
+    ranks must enter (no peer writes into this rank's buffers before this rank's call
+    began) and ends with a finish barrier after every rank's mega kernel (no peer
+    reads or adds into them after the call). Each path keeps its own workspace and
+    epoch. Construction is collective: every rank allocates the same tensors in the
+    same order."""
+
+    def __init__(self, rows, tokens, model_dim, inter_dim):
+        rows, tokens = int(rows), int(tokens)
+        H, I = int(model_dim), int(inter_dim)
+        self.rows, self.tokens, self.groups = rows, tokens, I // 128
+        self.recv_a = symmetric((rows, H), torch.uint8)
+        self.recv_scale = symmetric((rows, H // 128), torch.float32)
+        self.down_ids = symmetric((rows,), torch.int32)
+        self.recv_w = symmetric((rows,), torch.float32)
+        self.out = symmetric((tokens, H), torch.bfloat16)
+        dev = self.out.device
+        self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
+        self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
+
+    def take(self, rows, tokens):
+        """Views of the first ``rows`` receive rows and ``tokens`` output rows: what a
+        path of that capacity would allocate (``a2_scale`` [rows, I / 128] by row,
+        ``a2_scale_t`` [I / 128, rows] by group, the same values)."""
+        if rows > self.rows or tokens > self.tokens:
+            raise ValueError(
+                f"{rows} receive rows / {tokens} tokens: the shared buffers hold "
+                f"{self.rows} / {self.tokens}"
+            )
+        scales = self.a2_scale[: rows * self.groups]
+        return {
+            "recv_a": self.recv_a[:rows],
+            "recv_scale": self.recv_scale[:rows],
+            "down_ids": self.down_ids[:rows],
+            "recv_w": self.recv_w[:rows],
+            "out": self.out[:tokens],
+            "a2": self.a2[:rows],
+            "a2_scale": scales.view(rows, self.groups),
+            "a2_scale_t": scales.view(self.groups, rows),
+        }

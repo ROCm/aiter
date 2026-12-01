@@ -5,9 +5,11 @@
 
 The layer is DeepSeek-V4-Flash's MoE: H 4096, I 2048, 256 experts (32 per rank, 64 on 4
 ranks), top-6, silu with swiglu_limit 10. Every output is checked against an fp32 reference
-with the clamp. An instance holds either the main path or large_M, so the test builds
-one of each; small_M runs on the large_M one (the small kernel for a8w4, the main path
-at the small-input capacity for a8w8).
+with the clamp. The test's instance with large_M also holds the main path, on the same
+buffers (``set_large_m_enabled`` picks one per call), and small_M (the small kernel for
+a8w4, the main path at the small-input capacity for a8w8): each case runs the paths in
+turn on it, so every path starts on buffers another one wrote. "alone" is the main path
+of an instance built without large_M.
 ``--quant a8w8`` runs the layer on FP8 128x128 block-scale experts instead of MXFP4
 ones; some of their blocks have scale 0 over non-zero bytes (they must contribute
 nothing).
@@ -404,8 +406,9 @@ def _prequant(x):
 def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 0)):
     """Run each path on ``inputs`` (after one call on ``stale`` inputs, so a row the call
     does not write keeps a stale value) and check it; fills ``ret``. ``layers``: the
-    instances by name ("main", "large"; small_M runs on "large"), the test's by default;
-    ``gains``: the weights' (``run_torch``).
+    instances by name ("large": the one with large_M, which runs every path but "alone";
+    "alone": one without large_M), the test's by default; ``gains``: the weights'
+    (``run_torch``).
     """
     rank = _STATE["rank"]
     layers = layers or _STATE["layers"]
@@ -414,12 +417,14 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
     routed = ((ids >= 0) & (ids < E)).any(dim=-1)
     flops, nbytes = _perf(tokens, rank, routes)
     for path in paths:
-        # "main" / "main pq" on the main path's instance, the others on large_M's.
-        mega = layers[path.split()[0] if path != "small" else "large"]
+        mega = layers["alone" if path == "alone" else "large"]
 
         def call(x, wts, ids, path=path, mega=mega):
             if path == "small":
                 return mega.forward_small_m(x, wts, ids, max_tokens=max(tokens))
+            if mega.large_m_available:
+                # large_M or the main path on its buffers, for this call on
+                mega.set_large_m_enabled(path.startswith("large"))
             if path.endswith(" pq"):
                 return mega.forward_prequant(*_prequant(x), wts, ids)
             return mega.forward(x, wts, ids)
@@ -472,6 +477,7 @@ def test_mega_moe_gfx942(tokens, graph):
     # small_M takes decode batches only.
     if max(tokens) <= layers["large"].small_m_mtpr:
         paths.append("small")
+    paths.append("alone")
     return _run_paths(tokens, paths, inputs, stale, graph, {"gfx": get_gfx_runtime()})
 
 
@@ -729,7 +735,7 @@ def _worker(rank, port, args):
         _STATE.update(rank=rank, ref_weights=ref_weights)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),
-            "main": _layer(rank, weights, MTPR, small=False, large=False),
+            "alone": _layer(rank, weights, MTPR, small=False, large=False),
         }
         test_input_checks()
         test_nan_rows_in_two_stage_block()
@@ -744,9 +750,9 @@ def _worker(rank, port, args):
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
         rows = []
         for mtpr in args.mtpr:
+            # main and large_M on one instance's buffers
             _STATE["layers"] = {
                 "large": _layer(rank, weights, mtpr, small=False, large=True),
-                "main": _layer(rank, weights, mtpr, small=False, large=False),
             }
             rows += [
                 test_mega_moe_gfx942_capacity(mtpr, routing) for routing in args.routing

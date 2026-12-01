@@ -213,21 +213,32 @@ def _bench(rank, args):
             large_m_enabled=large,
         )
 
-    # path: (instance, call). As sglang builds them: small_M and large_M on one
-    # instance; the main path on another.
+    # path: (instance, call). small_M, large_M and the main path (on large_M's buffers,
+    # picked per call by set_large_m_enabled) on one instance; main128 on another.
     paths = {p for c in args.configs for p in CONFIGS[c]}
-    sl = layer(MTPR, True, True) if paths & {"small", "large"} else None
+    sl = layer(MTPR, True, True) if paths & {"small", "large", "main"} else None
+
+    def extend(large):
+        def call(m, x, w, i):
+            m.set_large_m_enabled(large)
+            return m.forward(x, w, i)
+
+        return call
+
     small = (
         sl,
         lambda m, x, w, i: m.forward_small_m(x, w, i, max_tokens=args.decode_mtpr),
     )
-    run_path = {"small": small, "large": (sl, lambda m, x, w, i: m.forward(x, w, i))}
-    for name, mtpr in (("main", MTPR), ("main128", args.decode_mtpr)):
-        if name in paths:
-            run_path[name] = (
-                layer(mtpr, False, False),
-                lambda m, x, w, i: m.forward(x, w, i),
-            )
+    run_path = {
+        "small": small,
+        "large": (sl, extend(True)),
+        "main": (sl, extend(False)),
+    }
+    if "main128" in paths:
+        run_path["main128"] = (
+            layer(args.decode_mtpr, False, False),
+            lambda m, x, w, i: m.forward(x, w, i),
+        )
     gen = torch.Generator(device="cuda").manual_seed(rank)
     x_all = torch.randn((MTPR, H), dtype=dtypes.bf16, device="cuda", generator=gen)
     w_all = torch.randn((MTPR, TOPK), device="cuda", generator=gen).softmax(dim=-1)

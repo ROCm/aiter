@@ -22,9 +22,13 @@ MI308X), shaped like MegaMoEV2, with its three paths:
   FP8 by the W loaders) that skip the MFMAs of a block's padding rows; faster than the
   main path from about 1000 tokens per rank. No co-residency needed.
 
-The main path is built only while large_M is off: unlike MegaMoEV2, an instance holds
-either the main path or large_M, and ``set_large_m_enabled`` cannot switch to the other
-one. ``x_quant="per_token"`` runs every call on the main path.
+The main path and large_M: an instance with large_M builds the main path too, on the
+same receive rows, output rows and GEMM1 output (``host.RowBuffers``: their calls never
+overlap, and every call is fenced by the ranks' count exchange and finish barrier), and
+``set_large_m_enabled`` picks the one ``forward`` / ``forward_prequant`` run, as on
+MegaMoEV2. The main path then adds only its own small buffers (x quantized, the route
+tables and its workspace). Without large_M an instance builds the main path alone.
+``x_quant="per_token"`` runs every call on the main path.
 
 Layers (``eligible``): DeepSeek-V4-Flash's (H 4096, I 2048, 256 experts, top-6),
 MiMo-V2.6-Flash's (the same with top-8) and DeepSeek-V4.1-Flash's (H 5120, I 2304, 384
@@ -43,7 +47,9 @@ max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8; EP4 about half): 0.42 / 0.82 /
 4096 at top-8; EP4: past 8192 at top-8) the kernels address them and a2 from a 64-bit
 base per block, as their i32 offsets cannot (the kernels' wide variants, built only for
 such capacities).
-large_M takes about the same, small_M at 128 tokens per rank 0.18 GiB of the heap; its
+large_M takes about the same (with the main path next to it, the larger of the two:
+large_M pads each expert to 256 rows, the main path to 128), small_M at 128 tokens per
+rank 0.18 GiB of the heap; its
 fixed slots (world_size x small-input tokens per rank, per local expert: the same rows
 for EP4 and EP8) stay below 2 GiB up to 2040 tokens per rank (1088 on
 DeepSeek-V4.1-Flash's layer). A capacity past these is refused before any symmetric
@@ -127,8 +133,9 @@ class MegaMoEGfx942:
     while another device is current is refused.
 
     ``small_m_enabled`` builds small_M, which takes up to max(``small_m_mtprs``)
-    tokens per rank. With ``large_m_enabled``, ``forward`` runs large_M and the main
-    path is not built. Both are off by default."""
+    tokens per rank. With ``large_m_enabled``, ``forward`` runs large_M, and after
+    ``set_large_m_enabled(False)`` the main path, which shares large_M's receive rows,
+    output rows and GEMM1 output. Both are off by default."""
 
     def __init__(
         self,
@@ -202,11 +209,14 @@ class MegaMoEGfx942:
         # large_M quantizes x per 1x128 only.
         large_on = bool(large_m_enabled) and x_quant == "per_1x128"
         small_mtpr = max(int(m) for m in small_m_mtprs) if small_m_enabled else 0
-        self._check_capacities(large_on, small_mtpr)
-        self._large = None
+        rows = self._check_capacities(large_on, small_mtpr)
+        self._large, shared = None, None
         if large_on:
+            from .host import RowBuffers
             from .large_m.host import LargeMRuntime
 
+            tokens = 1 << max((self.mtpr - 1).bit_length(), 1)
+            shared = RowBuffers(rows, tokens, model_dim, inter_dim)
             self._large = LargeMRuntime(
                 rank=rank,
                 world_size=world_size,
@@ -222,9 +232,11 @@ class MegaMoEGfx942:
                 w1_scale=w1_scale,
                 w2=w2,
                 w2_scale=w2_scale,
+                rows=shared,
             )
         self._large_on = self._large is not None
-        self._main = None if self._large_on else self._main_runtime(self.mtpr)
+        # next to large_M on its buffers (set_large_m_enabled(False)), else on its own
+        self._main = self._main_runtime(self.mtpr, shared)
         self._small, self._small_mtpr = None, small_mtpr
         if small_m_enabled:
             if quant == "a8w4":
@@ -249,7 +261,9 @@ class MegaMoEGfx942:
 
     def _check_capacities(self, large_on, small_mtpr):
         """Refuse a capacity whose buffers the kernels cannot address before the first
-        collective allocation: every rank raises, and none keeps symmetric buffers."""
+        collective allocation: every rank raises, and none keeps symmetric buffers.
+        -> the receive rows the extend paths need (with large_M, the larger of its and
+        the main path's)."""
         shape = {
             "world_size": self.world_size,
             "model_dim": self.model_dim,
@@ -258,14 +272,15 @@ class MegaMoEGfx942:
         }
         from .main import MainRuntime
 
+        rows = MainRuntime.check_capacity(**shape, mtpr=self.mtpr)
         if large_on:
             from .large_m.host import LargeMRuntime
 
-            LargeMRuntime.check_capacity(**shape, max_tok_per_rank=self.mtpr)
-        else:
-            MainRuntime.check_capacity(**shape, mtpr=self.mtpr)
+            rows = max(
+                rows, LargeMRuntime.check_capacity(**shape, max_tok_per_rank=self.mtpr)
+            )
         if not small_mtpr:
-            return
+            return rows
         if self.quant == "a8w4":
             from .small_m import SmallMRuntime
 
@@ -274,8 +289,9 @@ class MegaMoEGfx942:
             )
         else:
             MainRuntime.check_capacity(**shape, mtpr=small_mtpr)
+        return rows
 
-    def _main_runtime(self, mtpr):
+    def _main_runtime(self, mtpr, rows=None):
         from .main import MainRuntime
 
         return MainRuntime(
@@ -290,6 +306,7 @@ class MegaMoEGfx942:
             act=self._act,
             qx=self._qx,
             xcds=self._xcds,
+            rows=rows,
         )
 
     # ---- weights ---------------------------------------------------------------
@@ -398,18 +415,14 @@ class MegaMoEGfx942:
         return self._large is not None
 
     def set_large_m_enabled(self, enabled):
-        """MegaMoEV2's switch between large_M and the main path; every rank must make the
-        same choice. An instance holds only one of the two, so this only checks that the
-        path asked for is the one built."""
+        """MegaMoEV2's switch between large_M and the main path for the next
+        ``forward`` / ``forward_prequant`` calls; every rank must make the same choice.
+        An instance built with large_M holds both (on the same buffers); one built
+        without it holds the main path only."""
         if enabled and self._large is None:
             raise RuntimeError(
                 "the large-input path is not built (large_m_enabled, "
                 "x_quant='per_1x128')"
-            )
-        if not enabled and self._main is None:
-            raise RuntimeError(
-                "the main path is not built: this instance runs large_M "
-                "(large_m_enabled=False builds the main path instead)"
             )
         self._large_on = bool(enabled)
 
