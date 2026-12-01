@@ -49,6 +49,8 @@ TICKET_STRIDE = 16
 CTL_PROD = 2048  # + 32 * parity: routes produced
 CTL_CLOSE = 3072  # + 32 * parity: GEMM2 units closed (+1 for the counter reset)
 CTL_QHEAD = 4096  # + 32 * parity: the GEMM work queue head
+# Four N queues fit the unused QHEAD page, without more allocation.
+CTL_G2Q = CTL_QHEAD + 64  # + 128 * parity + 32 * queue (dwords)
 CTL_ERR = 5120  # routes dropped for a full expert slot (never expected)
 CTL_FAIL = 5121  # + wait site: AITER_DMK_NOTRAP's timed-out waits (debug)
 CTL_TALLY = 5248  # + 32 * parity: compact layout, tally CTAs done
@@ -401,6 +403,13 @@ def start(kc):
                     rsrc_ctl,
                     fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
                     cache_modifier=SCOPE_DEV,
+                )
+        if const_expr(STREAM and int(getattr(kc, 'G2_NQUEUES', 1)) == 4):
+            if lane < fx.Int32(4):
+                buffer_store(
+                    fx.Int32(0), rsrc_ctl,
+                    fx.Int32(CTL_G2Q) + other * fx.Int32(128)
+                    + lane * fx.Int32(32), cache_modifier=SCOPE_DEV,
                 )
         if const_expr(STREAM):  # noqa: SIM102 - preserve DSL staging
             if lane < fx.Int32(2):
@@ -929,9 +938,36 @@ def gemm_queue(kc, n_mt):
         return i
 
     XQ = bool(STREAM and kc.XQ)
+    ROLE_G2_PER_XCC = int(getattr(kc, "ROLE_G2_PER_XCC", 0))
+    ROLE_G1_HELP_G2 = int(getattr(kc, "ROLE_G1_HELP_G2", 0))
+    G2_BOOTSTRAP_G1 = bool(getattr(kc, 'G2_BOOTSTRAP_G1', False))
+    if const_expr(G2_BOOTSTRAP_G1):
+        assert XQ and ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
+        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
+    if const_expr(ROLE_G2_PER_XCC):
+        assert (XQ and DEFER_SC and not SCATTER_ASYNC and G == 512 and TM == 128
+                and NT1 == 16 and NT2 == 28 and kc.READY_MIX == 0
+                and ROLE_G2_PER_XCC in (24, 32) and ROLE_G1_HELP_G2 in (0, 1))
+    role_g2 = ((bid >> fx.Int32(3)) < fx.Int32(ROLE_G2_PER_XCC)
+               if ROLE_G2_PER_XCC else fx.Boolean(False))
+    G2_NQUEUES = int(getattr(kc, 'G2_NQUEUES', 1))
+    if const_expr(G2_NQUEUES != 1):
+        assert G2_NQUEUES == 4 and XQ and NT2 == 28 and G2_BOOTSTRAP_G1
+        assert ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
+        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
+    G2_ROWMAP_AFTER_READY = bool(getattr(kc, 'G2_ROWMAP_AFTER_READY', False))
+    if const_expr(G2_ROWMAP_AFTER_READY):
+        assert STREAM and G2_NQUEUES == 4 and G2_BOOTSTRAP_G1
+        assert TM == 128 and EPR == 65 and DEFER_SC and not SCATTER_ASYNC
+    G2_ITEMS_PER_M = NT2 // G2_NQUEUES
+    g2_queue = ((bid & fx.Int32(7)) >> fx.Int32(1)
+                if G2_NQUEUES == 4 else fx.Int32(0))
     MIX = int(kc.READY_MIX) if XQ else 0
     MIX_BURST = int(kc.READY_BURST) if XQ else 1
     q_head = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
+    if const_expr(G2_NQUEUES == 4):
+        q_head = (fx.Int32(CTL_G2Q * 4) + par * fx.Int32(512)
+                  + g2_queue * fx.Int32(128))
     if const_expr(XQ):
         # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
         # so the m-tiles of one expert read each W1 slice through one L2.
@@ -946,7 +982,8 @@ def gemm_queue(kc, n_mt):
         NTX = NT1 // NXCC
         xcc = bid & fx.Int32(NXCC - 1)
         U1 = n_mt * fx.Int32(NTX)
-        U = U1 + n_mt * fx.Int32(NT2)
+        # Queue-local exit bound; close still counts all NT2 N slices.
+        U = U1 + n_mt * fx.Int32(G2_ITEMS_PER_M)
         x_head = fx.Int32(CTL_XQ * 4) + par * fx.Int32(XQ_PAR * 4) + xcc * fx.Int32(128)
 
         def order_x(w):
@@ -972,13 +1009,23 @@ def gemm_queue(kc, n_mt):
             """t0: a GEMM1 claim past the group's items takes a GEMM2 one."""
             nq = c
             if c >= U1:
-                nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                if const_expr(ROLE_G2_PER_XCC):
+                    nq = U
+                    if role_g2 | fx.Boolean(bool(ROLE_G1_HELP_G2)):
+                        nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                else:
+                    nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
             return nq
 
     if const_expr(XQ):
+        # Bootstrap roles claim at most one G1, then permanently G2.
+        claim_g1 = (is_t0 if G2_BOOTSTRAP_G1 else
+                    (is_t0 & ~role_g2 if ROLE_G2_PER_XCC else is_t0))
         c0 = _buffer_atomic_add_ret(
-            rsrc_ctl, fx.Int32(is_t0.select(x_head, fx.Int32(_OOB))), 1, SCOPE_DEV
+            rsrc_ctl, fx.Int32(claim_g1.select(x_head, fx.Int32(_OOB))), 1, SCOPE_DEV
         )
+        if const_expr(ROLE_G2_PER_XCC and not G2_BOOTSTRAP_G1):
+            c0 = fx.Int32(role_g2.select(U1, c0))
         if is_t0:
             if const_expr(MIX):
                 comm_ops.store_i32_lds(mix_g1, c0)
@@ -1021,7 +1068,9 @@ def gemm_queue(kc, n_mt):
             rsrc_ctl,
             fx.Int32(
                 is_t0.select(
-                    fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head,
+                    (fx.Int32(((u < U1) & ~role_g2).select(x_head, q_head))
+                     if G2_BOOTSTRAP_G1 else
+                     (fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head)),
                     fx.Int32(_OOB),
                 )
             ),
@@ -1107,14 +1156,20 @@ def gemm_queue(kc, n_mt):
                     stamp(TR_FIRST_G2)
             n2_done = n2_done + fx.Int32(1)
             v = u - U1
-            i, n = order(v, NT2, kc.GM2 if STREAM else 1)
+            i, n = order(v, G2_ITEMS_PER_M, kc.GM2 if STREAM else 1)
+            if const_expr(G2_NQUEUES == 4):
+                n = g2_queue + n * fx.Int32(4)
             i = rot(i)
             e_, mt_idx, rows = decode_mtile(i)
             if const_expr(STREAM):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready: every wave waits for the m-tile's flags first
                 # (set long since, but by another CTA's GEMM1 item).
-                wait_tiles(i)
+                # The narrow delayed-rowmap task instead acquires G1
+                # ready and crosses its original input join first. G1
+                # publication already includes dispatch rowmap readiness.
+                if const_expr(not G2_ROWMAP_AFTER_READY):
+                    wait_tiles(i)
             elif const_expr(COMPACT or EARLY):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready, and compact / EARLY start the queue before
@@ -1195,7 +1250,11 @@ def gemm_queue(kc, n_mt):
                 else:
                     nxq = U1 + claim
                     if u < U1:
-                        nxq = xq_next(claim)
+                        if const_expr(G2_BOOTSTRAP_G1):
+                            if not role_g2:
+                                nxq = xq_next(claim)
+                        else:
+                            nxq = xq_next(claim)
                     comm_ops.store_i32_lds(bc_next, nxq)
             else:
                 comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)

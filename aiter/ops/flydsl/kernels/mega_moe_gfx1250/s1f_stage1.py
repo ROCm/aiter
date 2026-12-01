@@ -1049,8 +1049,9 @@ def s1f_produce(pc):
                     kk + fx.Int32(1),
                 )
 
-    # ===================== W2 / W3: storers (op parity) =====================
-    if wave >= fx.Int32(2):
+    # W2/W3 own the two storer parities. Additional GEMM waves participate
+    # in mailbox initialization and the closing WG barriers, then compute.
+    if (wave >= fx.Int32(2)) & (wave < fx.Int32(4)):
         sid = wave - fx.Int32(2)
         z4s = fx.Vector.from_elements([TDM._i32(0)] * 4)
         z8s = fx.Vector.from_elements([TDM._i32(0)] * 8)

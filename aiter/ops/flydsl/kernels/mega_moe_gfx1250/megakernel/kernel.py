@@ -175,6 +175,28 @@ def make_megakernel(
         and H == 7168 and I == 2048 and EPR == 65 and K == 9
         and int(max_tok_per_rank) == 8192
     )
+    # The frozen three-round accepted profile uses these host defaults.
+    # Keep all task-call sites and the protocol identical to that source.
+    default_env = os.environ.get("AITER_NATIVE_TDM_DEFAULTS", "1")
+    if default_env not in ("0", "1"):
+        raise ValueError("AITER_NATIVE_TDM_DEFAULTS must be 0 or 1")
+    NATIVE_TDM_DEFAULTS = bool(
+        default_env == "1" and APRE and G == 512 and int(ctas_per_cu) == 2
+        and int(tile_n) == int(tile_n2) == 256 and int(tile_k) == 256
+        and int(num_buffers) == 3 and int(tile_k2) == 128 and int(num_buffers2) == 3
+        and os.environ.get("AITER_MEGAKERNEL_XQ", "1") == "1"
+        and os.environ.get("AITER_MEGAKERNEL_STREAM_DEFER_SC", "1") == "1"
+        and os.environ.get("AITER_MEGAKERNEL_SCATTER_ASYNC", "0") == "0"
+        and os.environ.get("AITER_MEGAKERNEL_SCATTER_SDMA", "0") == "0"
+        and os.environ.get("AITER_MEGAKERNEL_READY_MIX", "0") == "0"
+    )
+    ROLE_G2_PER_XCC = int(os.environ.get("AITER_NATIVE_TDM_G2_ROLE_QUOTA", "32" if NATIVE_TDM_DEFAULTS else "0"))
+    ROLE_G1_HELP_G2 = int(os.environ.get("AITER_NATIVE_TDM_G1_HELP_G2", "1" if NATIVE_TDM_DEFAULTS else "0"))
+    if ROLE_G2_PER_XCC:
+        assert (APRE and G == 512 and TM == 128 and NT1 == 16 and NT2 == 28
+                and ROLE_G2_PER_XCC in (24, 32) and ROLE_G1_HELP_G2 in (0, 1))
+    elif ROLE_G1_HELP_G2:
+        raise ValueError("one-way G1 helpers require an explicit G2 role quota")
     st_kw = {}
     if STREAM:
         from ..compact_plan import S1F_SHARED_FIRST
@@ -219,7 +241,7 @@ def make_megakernel(
             and int(tile_k2) == 128 and int(num_buffers2) == 3
         )
         mix_slots = int(os.environ.get(
-            "AITER_MEGAKERNEL_READY_MIX", "4" if mix_supported else "0"
+            "AITER_MEGAKERNEL_READY_MIX", "0" if NATIVE_TDM_DEFAULTS else ("4" if mix_supported else "0")
         ))
         mix_burst = int(os.environ.get(
             "AITER_MEGAKERNEL_READY_BURST", "2" if mix_supported else "4"
@@ -229,6 +251,8 @@ def make_megakernel(
         if not 0 <= mix_slots <= 4 or not 1 <= mix_burst <= 8:
             raise ValueError("ready mix needs 0..4 slots and a burst of 1..8")
         st_kw = dict(  # noqa: C408 - KCtx fields
+            ROLE_G2_PER_XCC=ROLE_G2_PER_XCC,
+            ROLE_G1_HELP_G2=ROLE_G1_HELP_G2,
             READY_MIX=mix_slots,
             READY_BURST=mix_burst,
             XQ=XQ,
@@ -467,6 +491,15 @@ def make_megakernel(
             tile_k=tile_k,
             num_buffers=min(num_buffers, max(1, H // tile_k)),
             stage1_act=stage1_act,
+            # The accepted first-use schedule belongs to this native TDM
+            # profile. Explicit serpentine/reuse opt-outs keep it off.
+            native_g1_lds_first_use=2 if (
+                NATIVE_TDM_DEFAULTS
+                and bool(int(os.environ.get('AITER_NATIVE_MMA_SERP_MASK', '1')) & 1)
+                and bool(int(os.environ.get('AITER_NATIVE_MMA_REUSE_MASK', '1')) & 1)
+            ) else 0,
+            native_mma_serpentine=int(bool(int(os.environ.get('AITER_NATIVE_MMA_SERP_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 1)),
+            native_mma_reuse=int(bool(int(os.environ.get('AITER_NATIVE_MMA_REUSE_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 1)),
             stage1_quant_out=1,
             quant_wmma_rep=rep2,
             enable_ep_scatter=0,
@@ -495,6 +528,10 @@ def make_megakernel(
             tile_k=tile_k2,
             num_buffers=min(num_buffers2, max(1, I // tile_k2)),
             stage1_act=0,
+            native_input_ready_ahead=int(NATIVE_TDM_DEFAULTS),
+            native_rowmap_after_ready=int(NATIVE_TDM_DEFAULTS),
+            native_mma_serpentine=int(bool(int(os.environ.get('AITER_NATIVE_MMA_SERP_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 2)),
+            native_mma_reuse=int(bool(int(os.environ.get('AITER_NATIVE_MMA_REUSE_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 2)),
             stage1_quant_out=0,
             quant_wmma_rep=1,
             enable_ep_scatter=1,
@@ -516,6 +553,8 @@ def make_megakernel(
             scatter_cache_policy=SCOPE_SYS,
             a_preshuffled=int(APRE),
             ep_scatter_async=SCATTER_ASYNC,
+            ep_scatter_wave_split=int(stream_defer_supported and DEFER_SC
+                and os.environ.get('AITER_NATIVE_TDM_WAVE_SPLIT', '1' if NATIVE_TDM_DEFAULTS else '0') == '1'),
             defer_ep_wait=DEFER_SC,
             **common,
         )
@@ -543,10 +582,13 @@ def make_megakernel(
             ("mega_compact" if COMPACT else "mega_slots")
             + f"_w{G}_r{rank}of{npes}_c{CAP if not COMPACT else MT_CAP * TM}"
             + knob_sfx
+            + (f"_tdmrolesq{ROLE_G2_PER_XCC}h{ROLE_G1_HELP_G2}" if ROLE_G2_PER_XCC else "")
             + (
                 f"_ready{st_kw['READY_MIX']}b{st_kw['READY_BURST']}"
                 if STREAM and st_kw["READY_MIX"] else ""
             )
+            + ("_g2bootg1once" if NATIVE_TDM_DEFAULTS else "")
+            + ("_g2nq4" if NATIVE_TDM_DEFAULTS else "")
             + f"__{g1_name}__{g2_name}"
         )
         # Keep the separate-kernel launcher in this cache key's dependency set.
@@ -554,6 +596,9 @@ def make_megakernel(
 
         lctx = KCtx(
             static,
+            G2_BOOTSTRAP_G1=NATIVE_TDM_DEFAULTS,
+            G2_NQUEUES=4 if NATIVE_TDM_DEFAULTS else 1,
+            G2_ROWMAP_AFTER_READY=NATIVE_TDM_DEFAULTS,
             g1_task=g1_task,
             g2_task=g2_task,
             meta1_holder=meta1_holder,
