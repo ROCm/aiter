@@ -598,22 +598,6 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     source_snapshot.install()
     recorders = [f for f in sys.meta_path if isinstance(f, source_snapshot._Recorder)]
     assert len(recorders) == 1
-    # aiter linked into the libraries' directory from a checkout is recorded.
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "aiter").symlink_to(tmp_path, target_is_directory=True)
-    monkeypatch.setattr(
-        source_snapshot, "_SKIPPED", (*source_snapshot._SKIPPED, f"{site}{os.sep}")
-    )
-    monkeypatch.delitem(source_snapshot.HASHES, path)
-    assert source_snapshot._record(str(site / "aiter" / mod.name)) is not None
-    assert path in source_snapshot.HASHES
-    # Uninstalled when aiter.ops.flydsl fails to import (no FlyDSL).
-    source_snapshot.uninstall()
-    try:
-        assert not any(isinstance(f, source_snapshot._Recorder) for f in sys.meta_path)
-    finally:
-        source_snapshot.install()
 
 
 def test_launch_build_refuses_flydsl_and_variables_changed_since_import(
@@ -626,19 +610,15 @@ def test_launch_build_refuses_flydsl_and_variables_changed_since_import(
         monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
     )
     assert cache._runtime_build_refused() is None
-    # A declared variable set after the kernels were imported.
+    # A declared variable set after the kernels were imported, even before
+    # the cache was created.
     monkeypatch.setenv("TEST_AOT_RUNTIME_VAR", "1")
     assert "TEST_AOT_RUNTIME_VAR changed" in cache._runtime_build_refused()
-    # Or set before the cache was created, but after FlyDSL and the common
-    # sources were imported, which may have read it.
     cache = _runtime_cache(
         monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
     )
     assert "TEST_AOT_RUNTIME_VAR changed" in cache._runtime_build_refused()
     monkeypatch.delenv("TEST_AOT_RUNTIME_VAR")
-    cache = _runtime_cache(
-        monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
-    )
     assert cache._runtime_build_refused() is None
     # A declared source imported again with other contents.
     monkeypatch.setattr(source_snapshot, "CHANGED", {os.path.realpath(__file__)})
@@ -649,10 +629,6 @@ def test_launch_build_refuses_flydsl_and_variables_changed_since_import(
     monkeypatch.setitem(source_snapshot.HASHES, fly, "0" * 64)
     assert "FlyDSL upgraded" in cache._runtime_build_refused()
     monkeypatch.delitem(source_snapshot.HASHES, fly)
-    # A FlyDSL library replaced under the process.
-    monkeypatch.setattr(aot_cache, "_replaced_libraries", lambda: ["/x/libfly.so"])
-    assert "was replaced" in cache._runtime_build_refused()
-    monkeypatch.setattr(aot_cache, "_replaced_libraries", list)
     # A declared source loaded where nothing recorded it.
     monkeypatch.delitem(source_snapshot.HASHES, os.path.realpath(__file__))
     assert "before it could be hashed" in cache._runtime_build_refused()
@@ -683,14 +659,12 @@ def test_launch_build_checks_again_what_the_trace_imported(monkeypatch, tmp_path
     assert not list(tmp_path.glob("*.o"))
     with pytest.raises(aot_cache._Miss, match="not caching the build"):
         cache._resolve(("k2",), _make_exe, ())
-    # A preload's moment is logged at INFO, leaving the warning to a miss
-    # that says why the cache misses.
+    # A launch while a preload has COMPILE_ONLY on does not build.
     cache = _runtime_cache(monkeypatch, tmp_path, "test_runtime_trace_import")
     monkeypatch.setattr(aot_cache, "_preloading", True)
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    with pytest.raises(aot_cache._Miss) as miss:
+    with pytest.raises(aot_cache._Miss, match="preload"):
         cache._resolve(("k",), _make_exe, ())
-    assert miss.value.passing
 
 
 def test_failed_launch_build_logs_each_key_and_builds_no_more(monkeypatch, tmp_path):

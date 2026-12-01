@@ -86,9 +86,8 @@ def tracked(path: str) -> bool:
 
 def _record(path: str) -> bytes | None:
     """Hash the source at ``path`` if it is tracked; return what was read."""
-    # Most modules are the libraries': skipped before the costlier realpath,
-    # but for aiter's, which may be linked in from a checkout.
-    if not path.endswith(".py") or not (tracked(path) or "/aiter/" in path):
+    # Most modules are the libraries': skipped before the costlier realpath.
+    if not path.endswith(".py") or not tracked(path):
         return None
     path = os.path.realpath(path)
     if not tracked(path):
@@ -203,8 +202,3 @@ def install() -> None:
         if isinstance(f, str):
             _record(f)
     sys.meta_path.insert(0, _Recorder())
-
-
-def uninstall() -> None:
-    """Stop recording imports (``aiter.ops.flydsl`` failed to import)."""
-    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _Recorder)]

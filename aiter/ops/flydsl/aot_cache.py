@@ -135,9 +135,6 @@ _RUNTIME_LOCK_SECONDS = 600
 # A cache directory that cannot be written: a failed build that verify, too,
 # takes the JIT path for.
 _UNWRITABLE = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOSPC, errno.EDQUOT)
-# Where the declared sources are, resolved now: a symlinked install switched
-# to another release later must not be hashed for the code imported from this one.
-_BASE = os.path.dirname(os.path.realpath(__file__))
 
 
 def _flydsl_cache_env() -> tuple | None:
@@ -312,23 +309,6 @@ def _toolchain() -> tuple:
     return h.hexdigest(), files
 
 
-def _replaced_libraries() -> list:
-    """FlyDSL native libraries this process maps whose file was replaced
-    since (an upgrade): the digest hashes the new ones."""
-    root = os.path.realpath(os.path.dirname(flydsl.__file__)) + os.sep
-    try:
-        with open("/proc/self/maps") as f:
-            return sorted(
-                {
-                    line.split(None, 5)[5].removesuffix(" (deleted)")
-                    for line in f
-                    if line.rstrip().endswith(" (deleted)") and root in line
-                }
-            )
-    except (OSError, IndexError):
-        return []
-
-
 def _device_bitcode_digest() -> str:
     """Hash of the AMDGCN device libraries (ocml, ockl, ...) FlyDSL links into
     a kernel that calls them. Bundled with FlyDSL they are in its wheel, but
@@ -489,9 +469,10 @@ def _input(name: str):
 def _source_files(sources) -> list:
     """The files a cache declares: each path as given if absolute, else under
     ``aiter/ops/flydsl``; a directory stands for every ``.py`` below it."""
+    base = os.path.dirname(os.path.realpath(__file__))
     files = set()
     for src in sources:
-        path = os.path.realpath(os.path.join(_BASE, os.fspath(src)))
+        path = os.path.realpath(os.path.join(base, os.fspath(src)))
         if os.path.isdir(path):
             found = [str(f) for f in Path(path).rglob("*.py")]
             if not found:
@@ -978,14 +959,11 @@ class _SourceListError(RuntimeError):
 class _Miss(RuntimeError):
     """No entry on disk for a launch, and this process did not build one."""
 
-    def __init__(self, out_dir: Path, not_built: str, passing: bool = False):
+    def __init__(self, out_dir: Path, not_built: str):
         super().__init__(
             f"no prebuilt entry in {out_dir}, and not built here: {not_built}"
         )
         self.out_dir = out_dir
-        # Not why this cache misses (a preload's moment): logged at INFO, so
-        # the first warning is left to the next miss.
-        self.passing = passing
 
 
 class _NoExport(RuntimeError):
@@ -1065,10 +1043,6 @@ class FlyDSLAotCache:
         self._resolved = None
         env = {env} if isinstance(env, str) else set(env)
         self._env = tuple(sorted(env | set(_COMMON_ENV)))
-        # The declared variables as the creating module imported its kernels:
-        # many read them at import, so a process that changed one since
-        # traces the old value, and must not build under the new one.
-        self._env_at_import = self._variables()
         # [(source, sha256)] and its hash, once the files were read (_sources),
         # and the same hashes by path (_check_unchanged).
         self._hashes = None
@@ -1271,7 +1245,7 @@ class FlyDSLAotCache:
             # process must not build it. The first miss also says why the
             # cache has no entry; the cause is usually the same for the
             # launcher's other keys.
-            if self._miss_logged or e.passing:
+            if self._miss_logged:
                 logger.info(f"[FlyDSL AOT] {self.name}: {e} for {key!r}; JIT path")
             else:
                 self._miss_logged = True
@@ -1355,7 +1329,7 @@ class FlyDSLAotCache:
         """
         if fly_env.compile.compile_only:
             # Another thread's preload has COMPILE_ONLY on for the process.
-            raise _Miss(out_dir, "a preload has COMPILE_ONLY on", passing=True)
+            raise _Miss(out_dir, "a preload has COMPILE_ONLY on")
         if self._build_failed:
             raise _LaunchBuildFailed(
                 f"not built: a build of {self.name} failed earlier in this "
@@ -1555,8 +1529,6 @@ class FlyDSLAotCache:
             return "AITER_FLYDSL_AOT_RUNTIME_BUILD=0"
         if self._no_builds:
             return self._no_builds
-        if os.path.dirname(os.path.realpath(__file__)) != _BASE:
-            return f"aiter's install moved from {_BASE} since it was imported"
         return self._imported_unlike()
 
     def _imported_unlike(self) -> str | None:
@@ -1593,20 +1565,14 @@ class FlyDSLAotCache:
                     f"FlyDSL's {f} was edited (FlyDSL upgraded?) after this "
                     f"process imported it"
                 )
-        replaced = _replaced_libraries()
-        if replaced:
-            return f"FlyDSL's {replaced[0]} was replaced after this process loaded it"
-        # Against the environment before FlyDSL and the common sources were
-        # imported, and as this cache's own kernels were.
+        # Kernels read many variables at import, before any cache is created.
         changed = sorted(
-            n
-            for n, v in self._variables().items()
-            if source_snapshot.ENV.get(n) != v or self._env_at_import.get(n) != v
+            n for n, v in self._variables().items() if source_snapshot.ENV.get(n) != v
         )
         if changed:
             return (
-                f"{', '.join(changed)} changed after FlyDSL or {self.name}'s "
-                f"kernels were imported, which may read them at import"
+                f"{', '.join(changed)} changed after aiter's FlyDSL kernels were "
+                f"imported, which may read them at import"
             )
         return None
 

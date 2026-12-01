@@ -108,8 +108,6 @@ def child(cases):
     # cache declares.
     cache = gemm_kernels._preshuffle_launcher.aot_cache
     cache._env = (*cache._env, TEST_ENV)
-    # As declared before the kernels were imported.
-    cache._env_at_import = cache._variables()
     factories = 0
     compile_fn = gemm_kernels._get_compile_fn
 

@@ -169,13 +169,10 @@ times:
   functions).
 - A launch builds only if every declared source this process imported has
   the hash the entry's digest is made from, and every FlyDSL module it
-  imported the hash the fingerprint was made from; no FlyDSL library it
-  maps was replaced since (`/proc/self/maps`); none of them was imported
-  again with other contents; every declared variable has the value it had
-  when the snapshot was installed and when the cache was created (kernels
-  read many at import); and aiter's install was not moved (a switched
-  symlink). The
-  check runs again after the trace, which imports more. A forked worker
+  imported the hash the fingerprint was made from; none of them was
+  imported again with other contents; and every declared variable has the
+  value it had when the snapshot was installed (kernels read many at
+  import). The check runs again after the trace, which imports more. A forked worker
   inherits the record with its parent's modules.
 
 A launch that may not build, a launch while a preload has `COMPILE_ONLY` on,

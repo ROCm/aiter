@@ -4547,14 +4547,12 @@ def _can_reroute_bf16_to_a16wmix(
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
 # fallback this process reported.
 _untuned_flydsl_reported = set()
-# Where get_2stage_cfgs's row key holds the token count.
-_KEY_TOKEN = 2
 
 
 def _warn_untuned_flydsl(keys, fallback: str) -> None:
     """Report an untuned FlyDSL fallback once per shape and process:
     get_2stage_cfgs runs once per padded token count."""
-    shape = keys[:_KEY_TOKEN] + keys[_KEY_TOKEN + 1 :]
+    shape = keys[:2] + keys[3:]  # keys[2] is the token count
     if shape in _untuned_flydsl_reported:
         logger.debug(f"[fused_moe] no tuned FlyDSL config for {keys}, using {fallback}")
         return
@@ -4706,7 +4704,7 @@ def get_2stage_cfgs(
             cfg_2stages_by_file[tune_file] = active_cfg_2stages
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
-    keys = (  # token at _KEY_TOKEN
+    keys = (
         gfx,
         cu_num,
         token,
