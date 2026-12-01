@@ -1297,11 +1297,12 @@ class FlyDSLAotCache:
                 return found
             why = None
             if not _prebuilding() and not self._build_logged:
+                # Once, even if this build fails: a scan of every sidecar.
+                self._build_logged = True
                 why = self._miss_reason(out_dir)
             found = self._build(make_exe, args, out_dir, sym, digest)
         if why is not None:
             # Once: a prebuild that should have built it may be missing or stale.
-            self._build_logged = True
             logger.warning(
                 f"[FlyDSL AOT] {self.name}: built {found}.o at a launch; the "
                 f"cache had no entry because {why}. Later builds of "
@@ -1321,23 +1322,30 @@ class FlyDSLAotCache:
     def _why_missing(self, out_dir: Path) -> str:
         fp_dir, root = out_dir.parent, out_dir.parent.parent
         rebuild = "rerun the AOT prebuild for this environment"
-        if not fp_dir.is_dir():
-            others = (
-                sorted(p for p in root.glob("*") if p.is_dir()) if root.is_dir() else []
-            )
-            if not others:
-                return f"{root} holds no AOT cache: the prebuild did not run there"
-            now = _fingerprint_record()
-            return (
-                f"{root} holds no AOT cache for this toolchain and environment "
-                f"({fp_dir.name}), only for "
-                + "; ".join(
-                    f"{p.name} (differs in {_fingerprint_diff(p, now)})" for p in others
-                )
-                + f"; {rebuild}"
-            )
         sidecars = sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []
         if not sidecars:
+            # Other fingerprints' entries say what changed. This one's
+            # directory may hold only what launches built since, so those
+            # with entries of this launcher come first.
+            others = (
+                sorted(p for p in root.glob("*") if p.is_dir() and p != fp_dir)
+                if root.is_dir()
+                else []
+            )
+            with_entries = [p for p in others if any((p / self.name).glob("*.json"))]
+            if with_entries or (others and not fp_dir.is_dir()):
+                now = _fingerprint_record()
+                return (
+                    f"{root} holds no {self.name} entry for this toolchain and "
+                    f"environment ({fp_dir.name}), only caches for "
+                    + "; ".join(
+                        f"{p.name} (differs in {_fingerprint_diff(p, now)})"
+                        for p in with_entries or others
+                    )
+                    + f"; {rebuild}"
+                )
+            if not fp_dir.is_dir():
+                return f"{root} holds no AOT cache: the prebuild did not run there"
             return f"the prebuild built no {self.name} entry in {fp_dir}"
         self._sources()
         current, inputs = dict(self._hashes), self._inputs()

@@ -612,6 +612,7 @@ def test_launch_build_refuses_sources_and_variables_changed_since_import(
     from aiter.ops.flydsl import source_snapshot
 
     monkeypatch.delenv("TEST_AOT_RUNTIME_VAR", raising=False)
+    monkeypatch.delitem(source_snapshot.ENV, "TEST_AOT_RUNTIME_VAR", raising=False)
     cache = _runtime_cache(
         monkeypatch, tmp_path, "test_runtime_inputs", env=("TEST_AOT_RUNTIME_VAR",)
     )
@@ -750,6 +751,12 @@ def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
 
     out_dir.mkdir(parents=True)
     assert "built no test_miss_reason entry" in cache._miss_reason(out_dir)
+    # Once the other fingerprint holds entries of this launcher, it is still
+    # named after a launch created this one's directory.
+    (other / "test_miss_reason").mkdir()
+    (other / "test_miss_reason" / "d-v.json").write_text("{}")
+    why = cache._miss_reason(out_dir)
+    assert "fp_old" in why and "FLYDSL_COMPILE_OPT_LEVEL: '2' -> '3'" in why, why
 
     cache._sources()
     current = dict(cache._hashes)
