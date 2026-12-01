@@ -455,7 +455,11 @@ __global__ void radix_topk_one_block_kernel(
     }
     const IdxT row_len = rowEnd - rowStart;
 
-    const IdxT k_actual = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    const IdxT requested_k = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    // Sampling uses -1/0 to disable top-k. Normalize on-device for per-row k,
+    // without changing the behavior of the generic top-k selection API.
+    const IdxT k_actual = (renorm_pivot != nullptr && requested_k <= 0)
+                             ? row_len : requested_k;
 
     if (threadIdx.x == 0) {
         counter.k = k_actual;
@@ -1425,7 +1429,8 @@ static void topk_renorm_from_probs(
     hipStream_t stream)
 {
     int max_k = top_k_val;
-    if (max_k <= 0) max_k = 50;
+    // Match the per-row disabled-top-k semantics for the scalar overload.
+    if (max_k <= 0) max_k = vocab_size;
     if (max_k > vocab_size) max_k = vocab_size;
 
     size_t radix_buf_size = 0;
