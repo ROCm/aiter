@@ -538,6 +538,7 @@ def s1f_produce(pc):
         pc.OP_STORES,
     )
     PAY_ITERS, R, RBK, S = pc.PAY_ITERS, pc.R, pc.RBK, pc.S
+    R_LOG2 = int(pc.R).bit_length() - 1
     SC_CHUNKS, SC_ITERS, ST_CAP, WAIT_STEPS = (
         pc.SC_CHUNKS,
         pc.SC_ITERS,
@@ -583,6 +584,12 @@ def s1f_produce(pc):
     )
     tid, topk, wave, win_base = pc.tid, pc.topk, pc.wave, pc.win_base
     win_stride, wts_cap = pc.win_stride, pc.wts_cap
+    rowmap_prepare = getattr(pc, "rowmap_prepare", None)
+    INPUT_RECEIVER = bool(getattr(pc, "INPUT_RECEIVER", False))
+    input_wire_stride = getattr(pc, "INPUT_WIRE_STRIDE", 0)
+    input_wts_stride = getattr(pc, "INPUT_WTS_STRIDE", 0)
+    wait_metadata = getattr(pc, "wait_metadata", None)
+    wait_tokens = getattr(pc, "wait_tokens", None)
     slot_bytes = R * row_stride
     mb = s1f_producer_lds(run_rows=R, row_stride=row_stride)
     MB_REC, MB_SM, MB_FULL, MB_FREE = mb["REC"], mb["SM"], mb["FULL"], mb["FREE"]
@@ -640,6 +647,9 @@ def s1f_produce(pc):
         return ring + fx.Int32(MB_SM) + _sidx(kk) * fx.Int32(MB_SM_B)
 
     def flag_va(dest_v, tile_v):
+        if const_expr(INPUT_RECEIVER):
+            return (win_base + fx.Int64(rank) * win_stride + fx.Int64(off_tile_flag)
+                    + fx.Int64(tile_v) * fx.Int64(FLAG_STRIDE) + fx.Int64(dest_v) * 4)
         return (
             win_base
             + fx.Int64(dest_v) * win_stride
@@ -786,6 +796,9 @@ def s1f_produce(pc):
             pslot_l = (ps + pidx_l) & fx.Int32(MB_NPC - 1)
             nb = (b_own | (fx.Int32(1) << own_hi)) & ~(below | lane_bit)
             nops_l = _ctz(nb) - lane
+            if const_expr(INPUT_RECEIVER):
+                wait_metadata(dest_l, owned)
+                meta0 = dest_l * fx.Int32(meta_stride)
             # ---- routes (the only round trip before the records) ----
             routes = []
             for kk in range_constexpr(R):
@@ -811,6 +824,10 @@ def s1f_produce(pc):
                 )
             if _uniform(ballot(T.i32, bad)) != fx.Int32(0):
                 _trap()
+            if const_expr(INPUT_RECEIVER):
+                # W1 has no outstanding Tensor requests: perform the acquire
+                # here before posting REC, rather than in the TDM loader wave.
+                wait_tokens(dest_l, routes, n_l, owned)
             # ---- next claim (in flight until the block's end) ----
             more = nblk + fx.Int32(1) < blk_cap
             nxt = _buffer_atomic_add_ret(
@@ -880,7 +897,8 @@ def s1f_produce(pc):
                     fx.Int32(
                         buffer_load(
                             rsrc_wts,
-                            routes[kk],
+                            routes[kk] + (dest_l * fx.Int32(input_wts_stride)
+                                          if INPUT_RECEIVER else fx.Int32(0)),
                             vec_width=1,
                             dtype=T.i32,
                             mask=live,
@@ -888,16 +906,25 @@ def s1f_produce(pc):
                     )
                 )
             if owned:
+                rowmeta = [meta0 + routes[kk] for kk in range_constexpr(R)]
+                if const_expr(rowmap_prepare is not None):
+                    rowmeta = rowmap_prepare(soff_l, routes, n_l)
                 for h4 in range_constexpr(R // 2):
                     _vst4(
                         rec + fx.Int32(32 + 16 * h4),
                         [
-                            meta0 + routes[2 * h4],
+                            rowmeta[2 * h4],
                             wts[2 * h4],
-                            meta0 + routes[2 * h4 + 1],
+                            rowmeta[2 * h4 + 1],
                             wts[2 * h4 + 1],
                         ],
                     )
+            if const_expr(rowmap_prepare is not None):
+                # The loader waits MB_WSEQ before exposing rowmap to the
+                # storers. Retiring origin-local inv first therefore puts
+                # it before this run's input-ready -> G1 -> G2 -> scatter
+                # completion chain, including self/shared routes.
+                rocdl.s_wait_storecnt(0)
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_WSEQ), kb + m_ops)
             ps = ps + n_pc
@@ -967,6 +994,10 @@ def s1f_produce(pc):
                 ):
                     _trap()
                 sl = slot_lds(k)
+                if const_expr(INPUT_RECEIVER):
+                    source_wire = inp_tok + fx.Int64(dest) * fx.Int64(input_wire_stride)
+                    wire_lo = _uniform(_i32_lo(source_wire))
+                    wire_hi = _uniform(_i32_hi(source_wire) | fx.Int32(-(1 << 31)))
                 g0 = fx.Vector.from_elements(
                     [
                         TDM._i32(0x80000001),
@@ -989,7 +1020,8 @@ def s1f_produce(pc):
                 )
                 rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8, cache_policy=gather_policy)
                 s_nop(0)
-                dva = win_base + fx.Int64(dest) * win_stride + fx.Int64(off_out_tok)
+                output_rank = fx.Int32(rank) if INPUT_RECEIVER else dest
+                dva = win_base + fx.Int64(output_rank) * win_stride + fx.Int64(off_out_tok)
                 if const_expr(not APRE):
                     dva = dva + fx.Int64(row0) * fx.Int64(row_stride)
                 if lane == fx.Int32(0):
@@ -1168,7 +1200,7 @@ def s1f_produce(pc):
                             num_records_bytes=compact_cap * scale_bytes,
                         )
                         p_r = lane & fx.Int32(R - 1)
-                        p_c = lane >> fx.Int32(R.bit_length() - 1)
+                        p_c = lane >> fx.Int32(R_LOG2)
                         p_row = row0_s + p_r
                         p_ok = p_r < n
                         p_off = (p_row >> fx.Int32(4)) * fx.Int32(
@@ -1231,7 +1263,7 @@ def s1f_produce(pc):
                     if lane < n:
                         _store_i64_sys(
                             win_base
-                            + fx.Int64(dest_s) * win_stride
+                            + fx.Int64(fx.Int32(rank) if INPUT_RECEIVER else dest_s) * win_stride
                             + fx.Int64(off_ep_rowmap)
                             + fx.Int64(row0_s + lane) * fx.Int64(8),
                             _vld64(sm_at(k) + fx.Int32(16) + lane * fx.Int32(8)),

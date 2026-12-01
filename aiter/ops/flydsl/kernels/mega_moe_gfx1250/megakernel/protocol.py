@@ -358,6 +358,11 @@ def start(kc):
             fx.Int64(bc + fx.Int32(16)),
             _i32_lo(l64 % fx.Int64(65535)) + fx.Int32(1),
         )
+        if const_expr(kc.SDMA_BULK):
+            fx.ptr_store(l64 + fx.Int64(1), fx.inttoptr(
+                fx.PointerType.get(T.i64, fx.AddressSpace.Shared, 8),
+                bc + fx.Int32(32),
+            ))
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
@@ -747,6 +752,17 @@ def gemm_queue(kc, n_mt):
     the rank's total units)."""
     COMPACT, DEFER_SC, EARLY, EPR = kc.COMPACT, kc.DEFER_SC, kc.EARLY, kc.EPR
     SCATTER_ASYNC = kc.SCATTER_ASYNC
+    SCATTER_SDMA = kc.SCATTER_SDMA
+    SDMA_BULK = kc.SDMA_BULK
+    G2_FRONT_READY = int(getattr(kc, "G2_FRONT_READY", 0))
+    G2_ROUTED_FIRST = False
+    if const_expr(SDMA_BULK):
+        from .scatter_sdma_bulk import publish_tile
+        # The tracer only short-circuits Python bool operands. SDMA_BULK is
+        # an int, so guard the optional layout before forming a BoolOp.
+        G2_ROUTED_FIRST = kc.BULK_LAY.g2_routed_first
+    if const_expr(SCATTER_SDMA):
+        sdma_drain = kc.sdma_drain
     EPR_CH, G, GATE_P, GATE_R, H = kc.EPR_CH, kc.G, kc.GATE_P, kc.GATE_R, kc.H
     MT_PER_E, N1, NT1, NT2 = kc.MT_PER_E, kc.N1, kc.NT1, kc.NT2
     POLL_SL, TM, TRACE, addr_ctl = kc.POLL_SL, kc.TM, kc.TRACE, kc.addr_ctl
@@ -922,8 +938,14 @@ def gemm_queue(kc, n_mt):
             m = base + r - n * gsz
         return m, n
 
-    def rot(i):
-        if const_expr(STREAM and kc.SF):
+    def rot(i, gemm2=False):
+        # Shared-first lets G1 start before remote dispatch lands. For bulk
+        # SDMA, routed-first G2 attempts to submit remote output earlier,
+        # while its local-only shared output can finish behind those copies.
+        # The body and look-ahead ready check must use the same permutation.
+        if const_expr(STREAM and kc.SF and not (
+            gemm2 and G2_ROUTED_FIRST
+        )):
             j = i + m_sh
             return fx.Int32((j >= n_mt).select(j - n_mt, j))
         return i
@@ -931,6 +953,41 @@ def gemm_queue(kc, n_mt):
     XQ = bool(STREAM and kc.XQ)
     MIX = int(kc.READY_MIX) if XQ else 0
     MIX_BURST = int(kc.READY_BURST) if XQ else 1
+    QB2 = bool(STREAM and kc.QB2)
+    SQHOIST = bool(QB2 and kc.SQHOIST)
+    if const_expr(QB2):
+        # Three dwords remain in the existing 64-byte broadcast region, outside
+        # both GEMMs' arenas. Only t0 owns the reserved item and pending count.
+        g2_reserved = fx.Int64(bc + fx.Int32(32))
+        pending_chunk = fx.Int64(bc + fx.Int32(36))
+        pending_ready = fx.Int64(bc + fx.Int32(40))
+        if is_t0:
+            comm_ops.store_i32_lds(g2_reserved, fx.Int32(-1))
+            comm_ops.store_i32_lds(pending_chunk, fx.Int32(-1))
+            comm_ops.store_i32_lds(pending_ready, fx.Int32(0))
+
+    def flush_ready():
+        n = fx.Int32(comm_ops.load_i32_lds(pending_ready))
+        chunk = fx.Int32(comm_ops.load_i32_lds(pending_chunk))
+        if n > fx.Int32(0):
+            comm_ops.atomic_add_agent(kc.bulk_local + fx.Int64(kc.BULK_LAY.off_ready)
+                                      + fx.Int64(chunk) * fx.Int64(128), n)
+            comm_ops.store_i32_lds(pending_ready, fx.Int32(0))
+
+    def finish_g2(m):
+        # Both contributions follow their full S retirement and WG join.
+        # A different chunk, G1 transition, and final exit flush the old one.
+        chunk = m // fx.Int32(kc.BULK_LAY.chunk)
+        n = fx.Int32(comm_ops.load_i32_lds(pending_ready))
+        previous = fx.Int32(comm_ops.load_i32_lds(pending_chunk))
+        if (n > fx.Int32(0)) & (previous == chunk):
+            comm_ops.atomic_add_agent(kc.bulk_local + fx.Int64(kc.BULK_LAY.off_ready)
+                                      + fx.Int64(chunk) * fx.Int64(128), n + 1)
+            comm_ops.store_i32_lds(pending_ready, fx.Int32(0))
+        else:
+            flush_ready()
+            comm_ops.store_i32_lds(pending_chunk, chunk)
+            comm_ops.store_i32_lds(pending_ready, fx.Int32(1))
     q_head = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
     if const_expr(XQ):
         # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
@@ -968,11 +1025,23 @@ def gemm_queue(kc, n_mt):
             # including the producers when they join the compute queue.
             prefer_g2 = ((bid >> fx.Int32(3)) & fx.Int32(3)) < fx.Int32(MIX)
 
+        def take_g2_claim():
+            if const_expr(QB2):
+                c = fx.Int32(comm_ops.load_i32_lds(g2_reserved))
+                if c < fx.Int32(0):
+                    c = _buffer_atomic_add_ret(rsrc_ctl, q_head, 2, SCOPE_DEV)
+                    comm_ops.store_i32_lds(g2_reserved, c + 1)
+                else:
+                    comm_ops.store_i32_lds(g2_reserved, fx.Int32(-1))
+            else:
+                c = _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+            return c
+
         def xq_next(c):
             """t0: a GEMM1 claim past the group's items takes a GEMM2 one."""
             nq = c
             if c >= U1:
-                nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                nq = U1 + take_g2_claim()
             return nq
 
     if const_expr(XQ):
@@ -988,7 +1057,7 @@ def gemm_queue(kc, n_mt):
                 first = c0
                 if c0 >= U1:
                     # A producer can join after its XCC's G1 head is exhausted.
-                    first = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                    first = U1 + take_g2_claim()
                     comm_ops.store_i32_lds(mix_g2, first)
                 comm_ops.store_i32_lds(bc_next, first)
             else:
@@ -1012,23 +1081,100 @@ def gemm_queue(kc, n_mt):
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
             u = _uniform(comm_ops.load_i32_lds(bc_next))
+    def set_queue_hooks(hooks):
+        # Match set_meta1/set_meta2: this is tracing-only state, not
+        # an IR value carried by the device's while loop.
+        kc.queue_hooks_holder[0] = hooks
+
+    def choose_next_item(current, current_claim):
+        if const_expr(XQ):
+            if const_expr(MIX):
+                pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
+                pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
+                burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
+                ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
+                new_g2 = fx.Int32(0)
+                if current < U1:
+                    # The look-ahead G1 current_claim retains this XCC's N tiles.
+                    pending1 = current_claim
+                    burst = fx.Int32(0)
+                else:
+                    pending2 = U1 + current_claim
+                    burst = burst + fx.Int32(1)
+                    new_g2 = fx.Int32(1)
+                if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
+                    pending2 = U1 + take_g2_claim()
+                    new_g2 = fx.Int32(1)
+                if (new_g2 != fx.Int32(0)) & (pending2 < U):
+                    ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
+                    ready_m = rot(ready_m, True)
+                ready = fx.Int32(0)
+                if (pending2 >= U1) & (pending2 < U):
+                    ready = _load_i32_dev(rsrc_ctl,
+                        fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
+                take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
+                nxq = fx.Int32(take_g2.select(pending2, pending1))
+                if pending1 >= U1:
+                    # All this WG's G1 claims are consumed: use the ordinary
+                    # G2 path, whose original ready wait remains mandatory.
+                    nxq = pending2
+                comm_ops.store_i32_lds(mix_g1, pending1)
+                comm_ops.store_i32_lds(mix_g2, pending2)
+                comm_ops.store_i32_lds(mix_burst, burst)
+                comm_ops.store_i32_lds(mix_g2_m, ready_m)
+                comm_ops.store_i32_lds(bc_next, nxq)
+            else:
+                nxq = U1 + current_claim
+                if current < U1:
+                    nxq = xq_next(current_claim)
+                comm_ops.store_i32_lds(bc_next, nxq)
+        else:
+            comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + current_claim)
+
+    def queue_noop():
+        # A compiler scheduling marker has no device memory effect.
+        fx.rocdl.sched_barrier(0)
+
     n2_done = fx.Int32(0)
     n_items = fx.Int32(0)
     while u < U:
         n_items = n_items + fx.Int32(1)
         stamp(TR_LAST_ITEM)
-        claim = _buffer_atomic_add_ret(
-            rsrc_ctl,
-            fx.Int32(
-                is_t0.select(
-                    fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head,
-                    fx.Int32(_OOB),
-                )
-            ),
-            1,
-            SCOPE_DEV,
-        )
+        if const_expr(QB2):
+            claim = fx.Int32(0)
+            if is_t0:
+                if u < U1:
+                    claim = _buffer_atomic_add_ret(rsrc_ctl, x_head, 1, SCOPE_DEV)
+                else:
+                    claim = take_g2_claim()
+        else:
+            claim = _buffer_atomic_add_ret(
+                rsrc_ctl,
+                fx.Int32(
+                    is_t0.select(
+                        fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head,
+                        fx.Int32(_OOB),
+                    )
+                ),
+                1,
+                SCOPE_DEV,
+            )
+        if const_expr(SQHOIST):
+            def queue_epi_start(current=u, current_claim=claim):
+                if is_t0:
+                    choose_next_item(current, current_claim)
+            # Plan before conversion/output retirement, but publish the
+            # current G1/G2 item only at its original completion point.
+            # The body's closing LDS join also covers bc_next. Every
+            # wave consumes it before the next body's first LDS join.
+            set_queue_hooks({
+                "drain_start": queue_noop, "epi_start": queue_epi_start,
+                "epi_end": queue_noop,
+            })
         if u < U1:
+            if const_expr(QB2):
+                if is_t0:
+                    flush_ready()
             i, n = order_x(u) if XQ else order(u, NT1, kc.GM1 if STREAM else 1)
             i = rot(i)
             e_, mt_idx, rows = decode_mtile(i)
@@ -1056,7 +1202,7 @@ def gemm_queue(kc, n_mt):
                 set_meta1((e_, rows), a_ready1)
             else:
                 set_meta1((e_, rows))
-            if const_expr(STREAM and DEFER_SC):
+            if const_expr(STREAM and DEFER_SC and not SCATTER_SDMA and not SDMA_BULK):
                 # G2 C lies outside its input arena but aliases G1 input.
                 # Every wave retires its previous scatter before G1 writes
                 # any LDS; G2-to-G2 keeps the existing deferred restage.
@@ -1108,9 +1254,27 @@ def gemm_queue(kc, n_mt):
             n2_done = n2_done + fx.Int32(1)
             v = u - U1
             i, n = order(v, NT2, kc.GM2 if STREAM else 1)
-            i = rot(i)
+            i = rot(i, True)
             e_, mt_idx, rows = decode_mtile(i)
-            if const_expr(STREAM):
+            def await_full_g1(i=i):
+                rdy_w = fx.Int32(CTL_G1 + G1_READY) + i * fx.Int32(G1_STRIDE)
+                cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
+                t_end = spin_end()
+                live = fx.Int32(1)
+                while (cur != gen) & (live != fx.Int32(0)):
+                    fx.rocdl.s_sleep(POLL_SL)
+                    cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
+                    live = alive(t_end)
+                if cur != gen:
+                    spin_fail(4)
+            if const_expr(G2_FRONT_READY):
+                # G1-ready follows all G1 N slices' output retirement; their
+                # A owners already acquired the producer's input/rowmap flag.
+                # Keep the same generation load and timeout before any G2
+                # rowmap read. This also delays B prologue on an unready tile;
+                # the complete layer benchmark decides that tradeoff.
+                await_full_g1()
+            elif const_expr(STREAM):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready: every wave waits for the m-tile's flags first
                 # (set long since, but by another CTA's GEMM1 item).
@@ -1124,16 +1288,8 @@ def gemm_queue(kc, n_mt):
 
             def a_ready(i=i):
                 stamp(12)
-                rdy_w = fx.Int32(CTL_G1 + G1_READY) + i * fx.Int32(G1_STRIDE)
-                cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
-                t_end = spin_end()
-                live = fx.Int32(1)
-                while (cur != gen) & (live != fx.Int32(0)):
-                    fx.rocdl.s_sleep(POLL_SL)
-                    cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
-                    live = alive(t_end)
-                if cur != gen:
-                    spin_fail(4)
+                if const_expr(not G2_FRONT_READY):
+                    await_full_g1(i)
                 stamp(13)
 
             set_meta2((e_, rows), a_ready)
@@ -1155,55 +1311,72 @@ def gemm_queue(kc, n_mt):
                 mt_idx,
                 n,
             )
-        if is_t0:
-            if const_expr(XQ):
-                if const_expr(MIX):
-                    pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
-                    pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
-                    burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
-                    ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
-                    new_g2 = fx.Int32(0)
-                    if u < U1:
-                        # The look-ahead G1 claim retains this XCC's N tiles.
-                        pending1 = claim
-                        burst = fx.Int32(0)
-                    else:
-                        pending2 = U1 + claim
-                        burst = burst + fx.Int32(1)
-                        new_g2 = fx.Int32(1)
-                    if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
-                        pending2 = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-                        new_g2 = fx.Int32(1)
-                    if (new_g2 != fx.Int32(0)) & (pending2 < U):
-                        ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
-                        ready_m = rot(ready_m)
-                    ready = fx.Int32(0)
-                    if (pending2 >= U1) & (pending2 < U):
-                        ready = _load_i32_dev(rsrc_ctl,
-                            fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
-                    take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
-                    nxq = fx.Int32(take_g2.select(pending2, pending1))
-                    if pending1 >= U1:
-                        # All this WG's G1 claims are consumed: use the ordinary
-                        # G2 path, whose original ready wait remains mandatory.
-                        nxq = pending2
-                    comm_ops.store_i32_lds(mix_g1, pending1)
-                    comm_ops.store_i32_lds(mix_g2, pending2)
-                    comm_ops.store_i32_lds(mix_burst, burst)
-                    comm_ops.store_i32_lds(mix_g2_m, ready_m)
-                    comm_ops.store_i32_lds(bc_next, nxq)
+            if const_expr(SDMA_BULK):
+                if const_expr(QB2):
+                    if is_t0:
+                        finish_g2(i)
                 else:
-                    nxq = U1 + claim
-                    if u < U1:
-                        nxq = xq_next(claim)
-                    comm_ops.store_i32_lds(bc_next, nxq)
-            else:
-                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
-        rocdl.s_wait_dscnt(0)
+                    publish_tile(kc, i)
+        if const_expr(not SQHOIST):
+            if is_t0:
+                if const_expr(XQ):
+                    if const_expr(MIX):
+                        pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
+                        pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
+                        burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
+                        ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
+                        new_g2 = fx.Int32(0)
+                        if u < U1:
+                            # The look-ahead G1 claim retains this XCC's N tiles.
+                            pending1 = claim
+                            burst = fx.Int32(0)
+                        else:
+                            pending2 = U1 + claim
+                            burst = burst + fx.Int32(1)
+                            new_g2 = fx.Int32(1)
+                        if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
+                            pending2 = U1 + take_g2_claim()
+                            new_g2 = fx.Int32(1)
+                        if (new_g2 != fx.Int32(0)) & (pending2 < U):
+                            ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
+                            ready_m = rot(ready_m, True)
+                        ready = fx.Int32(0)
+                        if (pending2 >= U1) & (pending2 < U):
+                            ready = _load_i32_dev(rsrc_ctl,
+                                fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
+                        take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
+                        nxq = fx.Int32(take_g2.select(pending2, pending1))
+                        if pending1 >= U1:
+                            # All this WG's G1 claims are consumed: use the ordinary
+                            # G2 path, whose original ready wait remains mandatory.
+                            nxq = pending2
+                        comm_ops.store_i32_lds(mix_g1, pending1)
+                        comm_ops.store_i32_lds(mix_g2, pending2)
+                        comm_ops.store_i32_lds(mix_burst, burst)
+                        comm_ops.store_i32_lds(mix_g2_m, ready_m)
+                        comm_ops.store_i32_lds(bc_next, nxq)
+                    else:
+                        nxq = U1 + claim
+                        if u < U1:
+                            nxq = xq_next(claim)
+                        comm_ops.store_i32_lds(bc_next, nxq)
+                else:
+                    comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
+        u = _uniform(comm_ops.load_i32_lds(bc_next))
+    if const_expr(QB2):
+        if is_t0:
+            flush_ready()
+    if const_expr(SCATTER_SDMA):
+        # SDMA reads global staging, so G2-to-G1 does not need a scatter LDS
+        # fence. The last output must land before close() publishes completion.
+        if n2_done > fx.Int32(0):
+            sdma_drain()
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
-        u = _uniform(comm_ops.load_i32_lds(bc_next))
-    if const_expr(DEFER_SC):
+    elif const_expr(DEFER_SC):
         # The last GEMM2 item's scatter: every wave retires its own
         # before the barrier that precedes the close.
         if const_expr(SCATTER_ASYNC):
@@ -1266,6 +1439,10 @@ def reduce(kc):
     # CTA 0 alone polls the peers' comb_flag, then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
         poll_peer_flags(CF_OFF, 5)
+        if const_expr(kc.SDMA_BULK):
+            from .scatter_sdma_bulk import wait_signals
+
+            wait_signals(kc)
         stamp(18)
         open_gates(GATE_C, GATE_STRIDE)
         stamp(19)
@@ -1279,6 +1456,9 @@ def reduce(kc):
     # base (past ~14.6 k tokens x top-9 the region outgrows i32 offsets);
     # otherwise one resource and i32 offsets.
     comb_base = peer_va(rank, off_comb_inp)
+    SDMA_BULK = kc.SDMA_BULK
+    if const_expr(SDMA_BULK):
+        bulk_base, bulk_inv, bulk_lay = kc.bulk_local, kc.bulk_inv, kc.BULK_LAY
     if const_expr(not RED_B64):
         rsrc_comb_all = create_buffer_resource_from_addr(comb_base)
     rsrc_out = create_buffer_resource_from_addr(addr_out)
@@ -1298,9 +1478,30 @@ def reduce(kc):
             row_ch = (w - row_t * fx.Int32(RED_CH // RED_UN)) * fx.Int32(RED_UN)
             row_gids = []
             for rk in range_constexpr(K):
-                row_gids.append(fx.Int32(buffer_load(
-                    rsrc_ids, row_t * fx.Int32(K) + fx.Int32(rk),
-                    vec_width=1, dtype=T.i32, is_scalar=True)))
+                if const_expr(SDMA_BULK):
+                    from ...tensor_shim import buf_copy_load, buf_scalar_load
+
+                    if const_expr(bulk_lay.inv_scalar):
+                        # row_t is wave-uniform. Keep inv in an SGPR so each
+                        # per-row resource avoids a VGPR readfirstlane waterfall.
+                        row_gids.append(fx.Int32(buf_scalar_load(
+                            bulk_inv, row_t * fx.Int32(K) + fx.Int32(rk),
+                            cache_modifier=SCOPE_SYS)))
+                    else:
+                        inv_value = fx.Int32(buf_copy_load(
+                            bulk_inv, row_t * fx.Int32(K) + fx.Int32(rk),
+                            cache_modifier=SCOPE_SYS))
+                        if const_expr(bulk_lay.inv_uniform):
+                            # The coverage oracle proves this index wave-uniform.
+                            # One extraction makes the full row resource scalar;
+                            # a plain BufferCopy load otherwise causes descriptor
+                            # waterfalls (runtime V2 ISA, paired reduce loop).
+                            inv_value = _uniform(inv_value)
+                        row_gids.append(inv_value)
+                else:
+                    row_gids.append(fx.Int32(buffer_load(
+                        rsrc_ids, row_t * fx.Int32(K) + fx.Int32(rk),
+                        vec_width=1, dtype=T.i32, is_scalar=True)))
         # Every item's loads first, then each item's sum in k order (the
         # staged reduce's arithmetic). An item past the end reloads the
         # first one and skips its store.
@@ -1326,7 +1527,24 @@ def reduce(kc):
                 tok_b = t * fx.Int32(K * int(comb_slot_stride))
             vals = []
             for k in range_constexpr(K):
-                if const_expr(RED_ROW2):
+                if const_expr(SDMA_BULK):
+                    if const_expr(RED_ROW2):
+                        inv_row = row_gids[k]
+                    else:
+                        from ...tensor_shim import buf_copy_load, buf_scalar_load
+
+                        if const_expr(bulk_lay.inv_scalar):
+                            inv_row = fx.Int32(buf_scalar_load(bulk_inv,
+                                t * fx.Int32(K) + fx.Int32(k), cache_modifier=SCOPE_SYS))
+                        else:
+                            inv_row = fx.Int32(buf_copy_load(bulk_inv,
+                                t * fx.Int32(K) + fx.Int32(k), cache_modifier=SCOPE_SYS))
+                            if const_expr(bulk_lay.inv_uniform):
+                                inv_row = _uniform(inv_row)
+                    gid = fx.Int32(buffer_load(rsrc_ids,
+                        t * fx.Int32(K) + fx.Int32(k), vec_width=1,
+                        dtype=T.i32, is_scalar=True))
+                elif const_expr(RED_ROW2):
                     gid = row_gids[k]
                 else:
                     gid = fx.Int32(
@@ -1338,6 +1556,13 @@ def reduce(kc):
                     )
                 valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
                 slot_b = tok_b + fx.Int32(k * int(comb_slot_stride))
+                if const_expr(SDMA_BULK):
+                    valid = valid & (inv_row >= fx.Int32(0)) & (
+                        inv_row < fx.Int32(bulk_lay.send_rows + bulk_lay.recv_rows))
+                    safe_row = fx.Int32(valid.select(inv_row, fx.Int32(0)))
+                    rsrc_comb = create_buffer_resource_from_addr(
+                        bulk_base + fx.Int64(safe_row) * fx.Int64(bulk_lay.row_bytes))
+                    slot_b = fx.Int32(0)
                 for j in range_constexpr(2):
                     raw = buffer_load(
                         rsrc_comb,

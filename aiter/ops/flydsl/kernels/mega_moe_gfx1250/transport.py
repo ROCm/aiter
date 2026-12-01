@@ -167,4 +167,5 @@ class _EpDispatcher:
         finally:
             # The plans hold the window and their kernels dereference it, so
             # they go before the arena does.
-            _close_all((self._combine, self._dispatch, self.res))
+            kernels = [mk for mk in (self.slots, self.compact) if mk is not None]
+            _close_all((*kernels, self._combine, self._dispatch, self.res))

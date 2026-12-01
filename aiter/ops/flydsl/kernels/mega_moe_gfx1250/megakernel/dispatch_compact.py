@@ -74,6 +74,7 @@ def produce(kc, n_mine, n_routes):
     rsrc_x, spin_end, spin_fail, stamp = kc.rsrc_x, kc.spin_end, kc.spin_fail, kc.stamp
     tag16, tid, tok, wait_gate, wave = kc.tag16, kc.tid, kc.tok, kc.wait_gate, kc.wave
     STREAM = kc.STREAM
+    INPUT_SDMA = bool(kc.SDMA_BULK and kc.BULK_LAY.dispatch)
     if const_expr(STREAM):
         GATE_R, P, SEGCAP, gen = kc.GATE_R, kc.P, kc.SEGCAP, kc.gen
         is_prod, l_st = kc.is_prod, kc.l_st
@@ -167,6 +168,20 @@ def produce(kc, n_mine, n_routes):
                     mask=ok_v,
                     cache_modifier=SCOPE_DEV,
                 )
+                if const_expr(INPUT_SDMA):
+                    # The self source needs no COPY. Preserve the same atomic
+                    # send-list order as every remote receiver's metadata.
+                    self_send = create_buffer_resource_from_addr(
+                        kc.bulk_local + fx.Int64(kc.BULK_LAY.off_input_recv),
+                        num_records_bytes=4 * kc.SEND_N,
+                    )
+                    buffer_store(
+                        r0 + i, self_send,
+                        fx.Int32(ok_v.select(sg * fx.Int32(SEGCAP) + hb
+                                           + (v >> fx.Int32(SEG_BITS)), fx.Int32(0))),
+                        mask=ok_v & (sg // fx.Int32(EPR) == fx.Int32(rank)),
+                        cache_modifier=SCOPE_DEV,
+                    )
             else:
                 slot = fx.Int32(
                     (v >= fx.Int32(0)).select(
@@ -345,6 +360,11 @@ def produce(kc, n_mine, n_routes):
                         )
         _rawbar()
         if const_expr(STREAM):
+            if const_expr(kc.SDMA_BULK):
+                if const_expr(kc.BULK_LAY.addrprep):
+                    from .scatter_sdma_bulk import prepare_dispatch_addresses
+
+                    prepare_dispatch_addresses(kc)
             # The producers need only the segment table and the wire rows:
             # their gate (GATE_R) opens before the plan and the masks.
             stream_segtable(kc)
@@ -362,6 +382,15 @@ def produce(kc, n_mine, n_routes):
                     live = alive(t_end)
                 if qd < fx.Int32(G - 1):
                     spin_fail(1)
+            if const_expr(INPUT_SDMA):
+                from .dispatch_sdma import submit_input
+
+                # QDONE covers every tally/send-list and token wire write.
+                # Four waves issue independent peers; the compute gates still
+                # open while the asynchronous token chunks are in flight.
+                _rawbar()
+                submit_input(kc)
+            if wave == fx.Int32(0):
                 for c in range_constexpr((P + WAVE - 1) // WAVE):
                     b_ = lane + fx.Int32(c * WAVE + 1)
                     buffer_store(
@@ -384,6 +413,12 @@ def produce(kc, n_mine, n_routes):
             lead_plan_lds(cnts)
         _rawbar()
         lead_plan_replicas()
+        if const_expr(kc.SDMA_BULK):
+            from .scatter_sdma_bulk import plan_layout
+
+            # X1 and this rank's sorted expert starts still live in CTA 0's
+            # scratch. Build scatter runs before publishing compute gates.
+            plan_layout(kc)
         if const_expr(STREAM):
             stream_masks(kc)
             stamp(16)
@@ -485,6 +520,17 @@ def produce(kc, n_mine, n_routes):
                     )
                 sc_dw.append(w_)
             if const_expr(STREAM):
+                if const_expr(INPUT_SDMA):
+                    input_wts = create_buffer_resource_from_addr(
+                        kc.bulk_local + fx.Int64(kc.BULK_LAY.off_input_wts)
+                        + fx.Int64(rank * kc.BULK_LAY.input_wts_stride),
+                        num_records_bytes=4 * MAXR,
+                    )
+                    if lane < fx.Int32(K):
+                        wbits = buffer_load(rsrc_wts, t * fx.Int32(K) + lane,
+                                           vec_width=1, dtype=T.i32)
+                        buffer_store(wbits, input_wts, t * fx.Int32(K) + lane,
+                                     cache_modifier=SCOPE_DEV)
                 for jj in range_constexpr(NG):
                     buffer_store(
                         packed_v[jj],
@@ -568,6 +614,13 @@ def produce(kc, n_mine, n_routes):
                     addr_ctl + fx.Int64(CTL_QDONE * 4) + fx.Int64(par) * 128,
                     fx.Int32(1),
                 )
+        if const_expr(INPUT_SDMA):
+            if bid == fx.Int32(1):
+                from .dispatch_sdma import receive_progress
+
+                # This CTA has no TDM input/store in flight. Acquire and
+                # publish input chunk readiness without draining producer W0.
+                receive_progress(kc)
         if is_prod:
             stream_produce(kc)
     return n_mine
@@ -612,8 +665,17 @@ def stream_segtable(kc):
         d = j + fx.Int32(rank)
         d = fx.Int32((d >= fx.Int32(npes)).select(d - fx.Int32(npes), d))
         seg = fx.Int32(valid.select(d * fx.Int32(EPR) + le, fx.Int32(0)))
-        c_raw = lds(l_m + (fx.Int32(rank * SEGS_PAD) + seg) * fx.Int32(4))
-        sb = lds(l_sb + seg * fx.Int32(4))
+        if const_expr(kc.SDMA_BULK and kc.BULK_LAY.dispatch):
+            # In receiver mode d names the origin source. Expert-major rows
+            # and source-rank prefixes match the original compact layout.
+            c_raw = lds(l_m + (d * fx.Int32(SEGS_PAD) + fx.Int32(rank * EPR) + le) * fx.Int32(4))
+            sb = lds(kc.l_st + le * fx.Int32(4))
+            for src in range_constexpr(npes):
+                before = lds(l_m + (fx.Int32(src * SEGS_PAD + rank * EPR) + le) * fx.Int32(4))
+                sb = sb + fx.Int32((d > fx.Int32(src)).select(before, fx.Int32(0)))
+        else:
+            c_raw = lds(l_m + (fx.Int32(rank * SEGS_PAD) + seg) * fx.Int32(4))
+            sb = lds(l_sb + seg * fx.Int32(4))
         end = imin(sb + c_raw, i32_rows)
         c = end - sb
         c = fx.Int32(((c > fx.Int32(0)) & valid).select(c, fx.Int32(0)))
@@ -765,34 +827,78 @@ def stream_produce(kc):
         w1 = ((seg * fx.Int32(SEGCAP) + row0 - sb) << fx.Int32(4)) | n
         return w0, w1
 
+    INPUT_SDMA = bool(kc.SDMA_BULK and kc.BULK_LAY.dispatch)
+    input_fields = {}
+    if const_expr(INPUT_SDMA):
+        from .dispatch_sdma import producer_input_fields
+
+        input_fields = producer_input_fields(kc)
     PAYLOAD_B = H // 2
     SCALE_B = H // 32
+    rowmap_prepare = None
+    ADDR_PREP = False
+    if const_expr(kc.SDMA_BULK):
+        ADDR_PREP = kc.BULK_LAY.addrprep
+    if const_expr(ADDR_PREP):
+        from ...tensor_shim import buf_copy_load, buf_copy_store
+
+        def prepare_rowmap(soff, routes, n):
+            seg = soff // fx.Int32(SEGCAP)
+            j = soff - seg * fx.Int32(SEGCAP)
+            sbase = fx.Int32(buf_copy_load(kc.bulk_sbase, seg, cache_modifier=SCOPE_DEV))
+            ibase = fx.Int32(buf_copy_load(kc.bulk_ibase, seg, cache_modifier=SCOPE_DEV))
+            rows = []
+            for kk in range_constexpr(R):
+                rows.append(sbase + j + fx.Int32(kk))
+                if fx.Int32(kk) < n:
+                    # inv stays local to this origin. W1 retires these SYS
+                    # stores before MB_WSEQ exposes this run's rowmap.
+                    buf_copy_store(kc.bulk_inv, routes[kk], ibase + j + fx.Int32(kk),
+                                   cache_modifier=SCOPE_SYS)
+            return rows
+
+        rowmap_prepare = prepare_rowmap
+    G1_APRE = bool(getattr(kc, "G1_APRE", False))
+    PAY_ITERS = (PAYLOAD_B // 16) // (WAVE // R)
+    SC_CHUNKS = SCALE_B // 16
+    SC_ITERS = (R * SC_CHUNKS + WAVE - 1) // WAVE
+    OP_STORES = PAY_ITERS + SC_ITERS + 1 if G1_APRE else 1
+    if G1_APRE:
+        assert INPUT_SDMA and CAP % 16 == 0 and PAYLOAD_B % (16 * (WAVE // R)) == 0
+        assert CAP * (PAYLOAD_B + SCALE_B) <= CAP * ROW
+        assert max(CAP * PAYLOAD_B, CAP * SCALE_B) <= 0x7FFFFFFF
+    # A 7168-wide run issues 61 stores. Round an unavailable wait64 down
+    # to wait63: it over-waits one younger request, preserving retirement.
+    WAIT_STEPS = sorted({0, 1, 2, 3} | ({min(63, OP_STORES + p) for p in range(4)} if G1_APRE else set()))
     s1f_produce(
         _PCtx(
-            APRE=False,
-            APRE_SCALE_OFF=0,
+            APRE=G1_APRE,
+            APRE_SCALE_OFF=CAP * PAYLOAD_B if G1_APRE else 0,
             FSH=FSH,
-            OP_STORES=1,
-            PAY_ITERS=0,
+            OP_STORES=OP_STORES,
+            PAY_ITERS=PAY_ITERS if G1_APRE else 0,
             R=R,
             RBK=RBK,
             S=S1F_SLOTS,
-            SC_CHUNKS=0,
-            SC_ITERS=0,
+            SC_CHUNKS=SC_CHUNKS if G1_APRE else 0,
+            SC_ITERS=SC_ITERS if G1_APRE else 0,
             ST_CAP=(min(3, (S1F_SLOTS + 1) // 2), min(3, S1F_SLOTS // 2)),
-            WAIT_STEPS=[0, 1, 2, 3],
+            WAIT_STEPS=WAIT_STEPS,
             addr_ph=kc.addr_ctl
             + fx.Int64(CTL_PHEAD * 4)
             + fx.Int64(par) * fx.Int64(128),
             addr_runs=kc.addr_segt,
-            addr_send=kc.addr_send,
+            addr_send=(kc.bulk_local + fx.Int64(kc.BULK_LAY.off_input_recv)
+                       if INPUT_SDMA else kc.addr_send),
             block=4 * WAVE,
             compact_cap=CAP,
             gather_policy=SCOPE_DEV,
             gen=gen,
             inp_cur_tok=tok,
-            inp_tok=kc.addr_wire,
-            inp_wts=kc.addr_wts,
+            inp_tok=(kc.bulk_local + fx.Int64(kc.BULK_LAY.off_input_wire)
+                     if INPUT_SDMA else kc.addr_wire),
+            inp_wts=(kc.bulk_local + fx.Int64(kc.BULK_LAY.off_input_wts)
+                     if INPUT_SDMA else kc.addr_wts),
             lane=lane,
             meta_stride=kc.DEST_STRIDE,
             n_runs_in=n_runs,
@@ -808,6 +914,7 @@ def stream_produce(kc):
             row_stride=ROW,
             run_cap=MAXR,
             run_entry=run_entry,
+            rowmap_prepare=rowmap_prepare,
             run_hdr=0,
             scale_bytes=SCALE_B,
             send_cache=SCOPE_DEV,
@@ -817,7 +924,8 @@ def stream_produce(kc):
             wave=wave,
             win_base=kc.win_base,
             win_stride=kc.win_stride,
-            wts_cap=MAXR,
+            wts_cap=(npes * MAXR if INPUT_SDMA else MAXR),
+            **input_fields,
         )
     )
     stamp(TR_PROD1)

@@ -29,7 +29,8 @@ from ..s1f_stage1 import (
     SCOPE_SYS,
     _uniform,
 )
-from . import dispatch_compact, dispatch_slots, protocol
+from . import dispatch_compact, dispatch_slots, protocol, scatter_sdma_bulk
+from .scatter_sdma import SDMA_QUEUES
 from .protocol import (
     FLAG_SPAN,
     N_TICKET,
@@ -85,6 +86,8 @@ def make_megakernel(
     mt_cap=None,
     stream=False,
     producers=64,
+    scatter_sdma=0,
+    sdma_bulk_options=None,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -100,7 +103,9 @@ def make_megakernel(
     ``arena`` (window handle), ``x``, ``ids``, ``wts``, ``out``, ``ctl``, then
     ``i32_tok`` (this rank's tokens), ``i32_rows`` (rows the GEMMs may see),
     ``addr_route`` (compact: the route slots, i32 per route; STREAM: its
-    scratch, config.stream_layout), ``f32_swiglu_limit``, ``stream``.
+    scratch, config.stream_layout), ``addr_sdma_comm``, ``addr_scatter_send``
+    (zero unless device-SDMA scatter is enabled; the latter is a window handle
+    in chunk mode), ``f32_swiglu_limit``, ``stream``.
 
     ``stream`` (compact only): the dispatch is S1F's producer pipeline
     (config.STREAM).
@@ -170,10 +175,29 @@ def make_megakernel(
     STREAM = bool(stream) and COMPACT
     # The accepted DSR1 EP4 prefill profile writes activation/scale directly
     # in APRE layout and consumes it without an intervening reshuffle.
+    M256_NATIVE = bool(
+        os.environ.get("AITER_NATIVE_M256_STREAM", "0") == "1"
+        and STREAM and TM == 256 and npes == 4
+        and H == 7168 and I == 2048 and EPR == 65 and K == 9
+        and int(max_tok_per_rank) == 8192 and G == 256 and int(ctas_per_cu) == 1
+        and int(tile_n) == int(tile_n2) == int(tile_k) == int(tile_k2) == 256
+        and int(num_buffers) == int(num_buffers2) == 4 and scatter_sdma == 2
+    )
+    if os.environ.get("AITER_NATIVE_M256_STREAM", "0") == "1" and not M256_NATIVE:
+        raise ValueError("M256 native builder profile mismatch")
+    G1_APRE = bool(M256_NATIVE and os.environ.get("AITER_NATIVE_M256_G1_APRE", "0") == "1")
     APRE = bool(
-        STREAM and TM == 128 and npes == 4
+        STREAM and (TM == 128 or M256_NATIVE) and npes == 4
         and H == 7168 and I == 2048 and EPR == 65 and K == 9
         and int(max_tok_per_rank) == 8192
+    )
+    # Production defaults of merged_trace11ready_default01. Keep the accepted
+    # tile/residency scope and use the same SDMA options as the host resource.
+    native_sdma_defaults = bool(
+        APRE and TM == 128 and G == 512 and int(ctas_per_cu) == 2
+        and int(tile_n) == int(tile_n2) == 256
+        and int(tile_k) == 256 and int(tile_k2) == 128
+        and int(num_buffers) == int(num_buffers2) == 3 and scatter_sdma == 2
     )
     st_kw = {}
     if STREAM:
@@ -215,8 +239,8 @@ def make_megakernel(
         # Nine interleaved full-layer runs accepted this profile. Preserve
         # producer progress and G1 XCC ownership; consume only ready M tiles.
         mix_supported = bool(
-            APRE and G == 512 and XQ
-            and int(tile_k2) == 128 and int(num_buffers2) == 3
+            APRE and XQ and ((G == 512 and int(tile_k2) == 128
+            and int(num_buffers2) == 3) or M256_NATIVE)
         )
         mix_slots = int(os.environ.get(
             "AITER_MEGAKERNEL_READY_MIX", "4" if mix_supported else "0"
@@ -228,15 +252,38 @@ def make_megakernel(
             mix_slots = 0
         if not 0 <= mix_slots <= 4 or not 1 <= mix_burst <= 8:
             raise ValueError("ready mix needs 0..4 slots and a burst of 1..8")
+        # Keep the accepted device body and select its scoped default here.
+        queue_batch2 = os.environ.get(
+            "AITER_MEGAKERNEL_QUEUE_BATCH2",
+            "1" if (APRE and TM == 128 and G == 512 and int(ctas_per_cu) == 2
+                    and int(tile_n) == int(tile_n2) == 256
+                    and int(tile_k) == 256 and int(tile_k2) == 128
+                    and int(num_buffers) == int(num_buffers2) == 3
+                    and mix_supported and mix_slots and scatter_sdma == 2) else "0",
+        ) == "1"
+        if queue_batch2 and not (mix_supported and mix_slots and scatter_sdma == 2):
+            raise ValueError("queue batch2 requires the resident mixed native SDMA profile")
         st_kw = dict(  # noqa: C408 - KCtx fields
+            QB2=int(queue_batch2),
+            SQHOIST=int(queue_batch2 and os.environ.get(
+                "AITER_MEGAKERNEL_QUEUE_EPI",
+                "1" if (STREAM and APRE and TM == 128 and G == 512 and int(ctas_per_cu) == 2
+                    and int(tile_n) == int(tile_n2) == 256
+                    and int(tile_k) == 256 and int(tile_k2) == 128
+                    and int(num_buffers) == int(num_buffers2) == 3
+                    and mix_supported and mix_slots and scatter_sdma == 2) else "0") == "1"),
             READY_MIX=mix_slots,
             READY_BURST=mix_burst,
             XQ=XQ,
             NXCC=NXCC,
-            GMX=int(os.environ.get("AITER_MEGAKERNEL_GMX", "32")),
+            GMX=int(os.environ.get(
+                "AITER_MEGAKERNEL_GMX",
+                "8" if APRE and G == 512 and scatter_sdma == 2 else "32",
+            )),
             GM1=int(os.environ.get("AITER_MEGAKERNEL_GM1", "32")),
             GM2=int(os.environ.get(
-                "AITER_MEGAKERNEL_GM2", "64" if mix_supported and mix_slots else "32"
+                "AITER_MEGAKERNEL_GM2",
+                "8" if native_sdma_defaults else ("64" if mix_supported and mix_slots else "32")
             )),
             FM=FM,
             FSH=FM.bit_length() - 1,
@@ -262,7 +309,8 @@ def make_megakernel(
 
     from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
 
-    rep2 = get_wmma_m_rep(TM, int(tile_n2), 1, 4, "gemm2")
+    rep2 = get_wmma_m_rep(TM, int(tile_n2), 2 if M256_NATIVE else 1,
+                           2 if M256_NATIVE else 4, "gemm2")
     # Debug: AITER_DMK_TRACE=1 stamps each CTA's phase boundaries into the
     # trace words after the control block.
     TRACE = int(os.environ.get("AITER_DMK_TRACE", "0"))
@@ -282,10 +330,10 @@ def make_megakernel(
     # Three interleaved accepted rounds retain scatter across consecutive G2
     # items. The protocol drains every wave before G1 can reuse their LDS.
     stream_defer_supported = bool(
-        APRE and G == 512 and not st_kw.get("LOC", 0)
-        and int(tile_n) == int(tile_n2) == 256
-        and int(tile_k) == 256 and int(num_buffers) == 3
-        and int(tile_k2) == 128 and int(num_buffers2) == 3
+        APRE and not st_kw.get("LOC", 0)
+        and ((G == 512 and int(tile_n) == int(tile_n2) == 256
+              and int(tile_k) == 256 and int(num_buffers) == 3
+              and int(tile_k2) == 128 and int(num_buffers2) == 3) or M256_NATIVE)
     )
     stream_defer = bool(
         stream_defer_supported
@@ -298,10 +346,60 @@ def make_megakernel(
     if scatter_async_env not in ("0", "1"):
         raise ValueError("AITER_MEGAKERNEL_SCATTER_ASYNC must be 0 or 1")
     SCATTER_ASYNC = int(stream_defer_supported and scatter_async_env == "1")
+    if scatter_sdma not in (0, 1, 2):
+        raise ValueError("scatter_sdma must be off, legacy, or chunk (0/1/2)")
+    SCATTER_SDMA = int(scatter_sdma == 1)
+    SDMA_BULK = int(scatter_sdma == 2)
+    if M256_NATIVE:
+        # Bulk S stores are retired inside each task. No C LDS request
+        # survives into the following GEMM, so reuse the drained input arena.
+        DEFER_SC = 0
+    if (SCATTER_SDMA or SDMA_BULK) and not stream_defer_supported:
+        raise ValueError("SDMA scatter requires the native APRE STREAM profile")
+    if (SCATTER_SDMA or SDMA_BULK) and SCATTER_ASYNC:
+        raise ValueError("SDMA and direct async LDS scatter are mutually exclusive")
+    if SDMA_BULK and not st_kw.get("XQ", 0):
+        raise ValueError("chunk SDMA requires the native XCC GEMM queue")
+    bulk_lay = None
+    if SDMA_BULK:
+        options = (sdma_bulk_options if sdma_bulk_options is not None else
+                   scatter_sdma_bulk.bulk_options(production=native_sdma_defaults))
+        chunk, inv_g2 = options[:2]
+        reuse_x1 = options[2] if len(options) > 2 else False
+        bulk_queues = options[3] if len(options) > 3 else 1
+        bulk_inv_scalar = options[4] if len(options) > 4 else False
+        bulk_inv_uniform = options[5] if len(options) > 5 else False
+        bulk_g2_routed_first = options[6] if len(options) > 6 else False
+        input_options = options[7:11] if len(options) >= 11 else (False, 0, 256, 1)
+        bulk_addrprep = options[11] if len(options) > 11 else False
+        if bulk_addrprep and (TM != 128 or not stream_defer_supported):
+            raise ValueError("prepared S rows require the verified M128 native STREAM profile")
+        bulk_lay = scatter_sdma_bulk.BulkLayout(
+            npes=npes, epr=EPR, send_rows=CAP, recv_rows=DEST_STRIDE,
+            hidden=H, mt_cap=MT_CAP, chunk=chunk, inv_g2=inv_g2, reuse_x1=reuse_x1,
+            queues=bulk_queues,
+            inv_scalar=bulk_inv_scalar,
+            inv_uniform=bulk_inv_uniform,
+            g2_routed_first=bulk_g2_routed_first,
+            dispatch=input_options[0], dispatch_queues=input_options[1],
+            input_chunk_rows=input_options[2], input_batch=input_options[3],
+            max_tokens=max_tok_per_rank, topk=K, wire_row_bytes=row_stride,
+            addrprep=bulk_addrprep,
+        )
     # Three interleaved full-layer rounds accepted packed APRE output
     # scales. Keep the explicit builder opt-in within the verified profile.
+    # The live-row count is uniform across this WG. Keep full input DMAs,
+    # accumulator initialization and retirement; omit only invalid M16 rows.
+    live_half_env = os.environ.get("AITER_MEGAKERNEL_LIVE_M_HALF", "1")
+    if live_half_env not in ("0", "1"):
+        raise ValueError("AITER_MEGAKERNEL_LIVE_M_HALF must be 0 or 1")
+    LIVE_M_HALF = int(live_half_env == "1" and SDMA_BULK and stream_defer_supported and not M256_NATIVE)
     scale_pack = (int(os.environ.get("AITER_NATIVE_SCALE_OUTPUT_PACK", "2"))
                   if stream_defer_supported and int(stage1_act) == 1 else 0)
+    if M256_NATIVE:
+        # General APRE scale stores cover both M128 wave cohorts. The
+        # native M128 packed-store specialization is adapted separately.
+        scale_pack = 0
     if scale_pack not in (0, 1, 2):
         raise ValueError("native scale output packing needs mode 0, 1, or 2")
     # slots: a source signals "reserved" once its slot atomics returned, before
@@ -322,7 +420,7 @@ def make_megakernel(
     # Three interleaved eight-layer rounds retained adjacent-chunk ID reuse
     # within the accepted native APRE profile, with k-order sums unchanged.
     RED_ROW2 = int(
-        stream_defer_supported and DEFER_SC and scale_pack == 2
+        (M256_NATIVE or (stream_defer_supported and DEFER_SC and scale_pack == 2))
         and os.environ.get("AITER_NATIVE_REDUCE_ROW2", "1") == "1"
     )
     # The reduce reads comb_inp through one resource and i32 offsets while the
@@ -336,6 +434,24 @@ def make_megakernel(
             ("xq", st_kw["XQ"] * st_kw["GMX"] if STREAM else 32, 32),
             ("rr", RED_ROW2, 0),
             ("as", SCATTER_ASYNC, 0),
+            ("sdma", SCATTER_SDMA, 0),
+            ("m256", int(M256_NATIVE), 0),
+            ("a1p", int(G1_APRE), 0),
+            ("sdmab", bulk_lay.chunk if SDMA_BULK else 0, 0),
+            ("mh", 11 * LIVE_M_HALF, 0),
+            ("si", int(bulk_lay.inv_g2) if SDMA_BULK else 0, 0),
+            ("sx", int(bulk_lay.reuse_x1) if SDMA_BULK else 0, 0),
+            ("sq", bulk_lay.queues if SDMA_BULK else 1, 1),
+            ("di", int(bulk_lay.dispatch) if SDMA_BULK else 0, 0),
+            ("dsq", int(bulk_lay.dispatch) if SDMA_BULK else 0, 0),
+            ("de", int(bulk_lay.dispatch) if SDMA_BULK else 0, 0),
+            ("dq", bulk_lay.dispatch_queues if SDMA_BULK else 0, 0),
+            ("dc", bulk_lay.input_chunk_rows if SDMA_BULK and bulk_lay.dispatch else 0, 0),
+            ("db", bulk_lay.input_batch if SDMA_BULK and bulk_lay.dispatch else 0, 0),
+            ("ivs", int(bulk_lay.inv_scalar) if SDMA_BULK else 0, 0),
+            ("ivu", int(bulk_lay.inv_uniform) if SDMA_BULK else 0, 0),
+            ("gr", int(bulk_lay.g2_routed_first) if SDMA_BULK else 0, 0),
+            ("dap", int(bulk_lay.addrprep) if SDMA_BULK else 0, 0),
             ("ds", DEFER_SC, 1),
             ("ep", EARLY, 1),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
@@ -343,12 +459,29 @@ def make_megakernel(
         if val != default
     )
 
+    G2_FRONT_READY = int(os.getenv("AITER_MEGAKERNEL_G2_FRONT_READY",
+        "1" if (SDMA_BULK and APRE and G == 512 and TM == 128 and LIVE_M_HALF
+                    and bulk_lay.addrprep and bulk_lay.inv_g2 and not bulk_lay.dispatch
+                    and H == 7168 and I == 2048 and EPR == 65 and npes == 4
+                    and int(max_tok_per_rank) == 8192 and st_kw.get("QB2", 0)) else "0"))
+    assert G2_FRONT_READY in (0, 1)
+    if G2_FRONT_READY:
+        assert SDMA_BULK and APRE and G == 512 and TM == 128 and LIVE_M_HALF
+        assert bulk_lay.addrprep and bulk_lay.inv_g2 and not bulk_lay.dispatch
+        assert H == 7168 and I == 2048 and EPR == 65 and npes == 4
+        assert int(max_tok_per_rank) == 8192 and st_kw.get("QB2", 0)
+        knob_sfx += "_g2fr1"
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         CAP=CAP,
+        G2_FRONT_READY=G2_FRONT_READY,
+        G1_APRE=G1_APRE,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
         SCATTER_ASYNC=SCATTER_ASYNC,
+        SCATTER_SDMA=SCATTER_SDMA,
+        SDMA_BULK=SDMA_BULK,
+        BULK_LAY=bulk_lay,
         DEFER_SC=DEFER_SC,
         DEST_STRIDE=DEST_STRIDE,
         E=E,
@@ -426,6 +559,8 @@ def make_megakernel(
         i32_tok: fx.Int32,
         i32_rows: fx.Int32,
         addr_route: fx.Int64,
+        addr_sdma_comm: fx.Int64,
+        addr_scatter_send: fx.Int64,
         f32_swiglu_limit: fx.Float32,
         stream: fx.Stream,
     ):
@@ -434,9 +569,12 @@ def make_megakernel(
         ready1_holder = [None]
         meta2_holder = [None]
         ready2_holder = [None]
+        queue_hooks_holder = [None] if st_kw.get("SQHOIST", 0) else None
+        sdma_holder = [None] if SCATTER_SDMA else None
+        bulk_holder = [None] if SDMA_BULK else None
         common = dict(  # noqa: C408 - the builder's keyword names
-            m_warp=1,
-            n_warp=4,
+            m_warp=2 if M256_NATIVE else 1,
+            n_warp=2 if M256_NATIVE else 4,
             out_is_f16=0,
             a_is_fp4=1,
             n_experts=EPR,
@@ -457,11 +595,13 @@ def make_megakernel(
             tdm_native_coordinates=int(APRE),
             lds_base=lds_holder,
             raw_drain=True,
+            item_hooks=queue_hooks_holder,
             defer_c_wait=False,
             tdm_snop=True,
         )
         g1_task, block, g1_name, _, lay1 = build_gemm_a8w4_tdm_task(
             K=H,
+            native_live_m_half=LIVE_M_HALF,
             tile_m=TM,
             tile_n=tile_n,
             tile_k=tile_k,
@@ -477,19 +617,20 @@ def make_megakernel(
             ep_world_size=0,
             ep_quant_bits=0,
             row_major_ascale=1,
-            a_row_stride_bytes=ROW,
-            a_scale_row_stride_bytes=ROW,
+            a_row_stride_bytes=0 if G1_APRE else ROW,
+            a_scale_row_stride_bytes=H // 32 if G1_APRE else ROW,
             tile_meta=meta1_holder,
             a_ready=ready1_holder if (COMPACT or EARLY) else None,
             a_cache_modifier=0,
             c_cache_modifier=SCOPE_DEV,
-            a_preshuffled=0,
+            a_preshuffled=int(G1_APRE),
             out_preshuffled=int(APRE),
             tdm_native_scale_output_pack=scale_pack,
             **common,
         )
         g2_task, block2, g2_name, _, lay2 = build_gemm_a8w4_tdm_task(
             K=I,
+            native_live_m_half=LIVE_M_HALF,
             tile_m=TM,
             tile_n=tile_n2,
             tile_k=tile_k2,
@@ -516,6 +657,8 @@ def make_megakernel(
             scatter_cache_policy=SCOPE_SYS,
             a_preshuffled=int(APRE),
             ep_scatter_async=SCATTER_ASYNC,
+            ep_scatter_sdma=sdma_holder,
+            ep_scatter_sdma_bulk=bulk_holder,
             defer_ep_wait=DEFER_SC,
             **common,
         )
@@ -547,6 +690,8 @@ def make_megakernel(
                 f"_ready{st_kw['READY_MIX']}b{st_kw['READY_BURST']}"
                 if STREAM and st_kw["READY_MIX"] else ""
             )
+            + ("_qb2" if STREAM and st_kw["QB2"] else "")
+            + ("_qepi2" if STREAM and st_kw["SQHOIST"] else "")
             + f"__{g1_name}__{g2_name}"
         )
         # Keep the separate-kernel launcher in this cache key's dependency set.
@@ -560,6 +705,7 @@ def make_megakernel(
             ready1_holder=ready1_holder,
             meta2_holder=meta2_holder,
             ready2_holder=ready2_holder,
+            queue_hooks_holder=queue_hooks_holder,
         )
 
         @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
@@ -582,6 +728,8 @@ def make_megakernel(
             i32_tok: fx.Int32,
             i32_rows: fx.Int32,
             addr_route: fx.Int64,
+            addr_sdma_comm: fx.Int64,
+            addr_scatter_send: fx.Int64,
             f32_swiglu_limit: fx.Float32,
         ):
             tid = fx.Int32(fx.thread_idx.x)
@@ -657,6 +805,23 @@ def make_megakernel(
             )
             protocol.bind_base(kc)
             peer_va, stamp = kc.peer_va, kc.stamp
+            if const_expr(SCATTER_SDMA):
+                sdma_qid = bid % fx.Int32(SDMA_QUEUES)
+
+                def sdma_drain():
+                    # One lane per remote peer drains this worker's queue.
+                    # The caller follows this with a WG barrier before reuse.
+                    if (wave == fx.Int32(0)) & (lane < fx.Int32(npes)) & (lane != fx.Int32(rank)):
+                        cco.DevComm(addr_sdma_comm).sdma().quiet_queue(lane, sdma_qid)
+
+                sdma_holder[0] = {
+                    "comm": addr_sdma_comm,
+                    "send": addr_scatter_send + fx.Int64(bid) * fx.Int64(TM * int(tile_n2) * 2),
+                    "qid": sdma_qid,
+                    "rank": rank,
+                    "drain": sdma_drain,
+                }
+                kc.sdma_drain = sdma_drain
 
             my_ctl = peer_va(rank, off_ctl)
             rsrc_ctl = create_buffer_resource_from_addr(
@@ -668,6 +833,14 @@ def make_megakernel(
             tok = fx.Int32(i32_tok)
             kc.rsrc_ctl, kc.rsrc_actl, kc.tok = rsrc_ctl, rsrc_actl, tok
             kc.gen, kc.par, kc.tag16 = protocol.start(kc)
+            if const_expr(SDMA_BULK):
+                # Entry tickets count native calls in i64; unlike gen, the
+                # SDMA completion target must not wrap at GEN_MOD.
+                kc.bulk_phase = fx.Int64(fx.ptr_load(fx.inttoptr(
+                    fx.PointerType.get(T.i64, fx.AddressSpace.Shared, 8),
+                    bc + fx.Int32(32),
+                )))
+                scatter_sdma_bulk.bind(kc, bulk_holder, addr_scatter_send, addr_sdma_comm)
             protocol.bind_protocol(kc)
 
             # ======================== 1. DISPATCH ========================
@@ -685,6 +858,12 @@ def make_megakernel(
                 kc.addr_segt = addr_route + fx.Int64(lay_s["segt"])
                 kc.addr_tsrc = addr_route + fx.Int64(lay_s["tsrc"])
                 kc.addr_wire = addr_route + fx.Int64(lay_s["wire"])
+                if const_expr(SDMA_BULK and bulk_lay.dispatch):
+                    # Quant writes the registered token wire directly, without
+                    # an extra packing kernel or GPU-to-GPU expert replication.
+                    kc.addr_send = kc.bulk_local + fx.Int64(bulk_lay.off_input_send)
+                    kc.addr_wire = (kc.bulk_local + fx.Int64(bulk_lay.off_input_wire)
+                                    + fx.Int64(rank * bulk_lay.input_wire_stride))
                 kc.is_prod = (bid >= fx.Int32(1)) & (bid <= fx.Int32(st_kw["P"]))
             if const_expr(COMPACT):
                 n_mine = dispatch_compact.produce(kc, n_mine, n_routes)
@@ -699,9 +878,19 @@ def make_megakernel(
             if const_expr(PREF_B):
                 dispatch_slots.prefetch_w1(kc)
             n_mt = protocol.plan(kc)
-            n2_done, total_units = protocol.gemm_queue(kc, n_mt)
-            protocol.close(kc, n2_done, total_units)
+            if const_expr(SDMA_BULK):
+                # XCC claims are dynamic, so reserving CTA 0 introduces no
+                # unclaimed static GEMM item. The other CTAs keep G1/G2 fusion.
+                if bid == fx.Int32(0):
+                    scatter_sdma_bulk.comm_role(kc, n_mt)
+                else:
+                    protocol.gemm_queue(kc, n_mt)
+            else:
+                n2_done, total_units = protocol.gemm_queue(kc, n_mt)
+                protocol.close(kc, n2_done, total_units)
             protocol.reduce(kc)
+            if const_expr(SDMA_BULK):
+                scatter_sdma_bulk.consumed(kc)
 
         kernel(
             arg_a2,
@@ -722,6 +911,8 @@ def make_megakernel(
             i32_tok,
             i32_rows,
             addr_route,
+            addr_sdma_comm,
+            addr_scatter_send,
             f32_swiglu_limit,
             value_attrs={"rocdl.waves_per_eu": str(WPE)} if WPE else {},
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)

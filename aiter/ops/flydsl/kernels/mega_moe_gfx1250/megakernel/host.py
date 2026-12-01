@@ -94,7 +94,9 @@ class MegaKernel:
         self.rows = rows
         from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
 
-        rep2 = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 1, 4, "gemm2")
+        native_m256 = os.environ.get("AITER_NATIVE_M256_STREAM", "0") == "1" and t["tile_m"] == 256
+        rep2 = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 2 if native_m256 else 1,
+                             2 if native_m256 else 4, "gemm2")
         inter = geo.inter_dim
         # Zeroed once: the control region's counters, parity words and
         # generation flags. Done before construction returns: the peers' first
@@ -107,6 +109,28 @@ class MegaKernel:
         )
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
+        from . import scatter_sdma
+
+        self.sdma_scatter = None
+        sdma_supported = scatter_sdma.supports(
+            config, t, self.workers, self.stream
+        )
+        if scatter_sdma.requested(
+            default=sdma_supported and t["tile_m"] == 128
+        ) and sdma_supported:
+            from .scatter_sdma_bulk import BulkSdmaScatter, selected
+
+            if selected():
+                from aiter.ops.communication import _mori_env
+
+                # MORI materializes queues at communicator creation, before
+                # capture. Enable its SDMA setup locally, then restore the env.
+                with _mori_env():
+                    self.sdma_scatter = BulkSdmaScatter(device, config, rows, t)
+            else:
+                self.sdma_scatter = scatter_sdma.SdmaScatter(
+                    arena._communicator, device, self.workers, t
+                )
         # Per-call switch for in-process A/B against the staged path. All
         # ranks must flip it together (the paths share no protocol state).
         self.enabled = True
@@ -170,6 +194,23 @@ class MegaKernel:
                 mt_cap=self.mt_cap,
                 stream=self.stream,
                 producers=STREAM_PRODUCERS,
+                scatter_sdma=(getattr(self.sdma_scatter, "mode", 1)
+                              if self.sdma_scatter is not None else 0),
+                # Keep the compiled layout/options identical to the allocated
+                # resource even if process environment changes after init.
+                sdma_bulk_options=((self.sdma_scatter.layout.chunk,
+                                    self.sdma_scatter.layout.inv_g2,
+                                    self.sdma_scatter.layout.reuse_x1,
+                                    self.sdma_scatter.layout.queues,
+                                    self.sdma_scatter.layout.inv_scalar,
+                                    self.sdma_scatter.layout.inv_uniform,
+                                    self.sdma_scatter.layout.g2_routed_first,
+                                    self.sdma_scatter.layout.dispatch,
+                                    self.sdma_scatter.layout.dispatch_queues,
+                                    self.sdma_scatter.layout.input_chunk_rows,
+                                    self.sdma_scatter.layout.input_batch,
+                                    self.sdma_scatter.layout.addrprep)
+                                   if getattr(self.sdma_scatter, "mode", 0) == 2 else None),
                 **self.tile,
             )
             self._act_key = stage1_act
@@ -239,7 +280,10 @@ class MegaKernel:
         args = (
             ptr(self.a2.data_ptr()),
             ptr(disp),
-            ptr(disp + self.config.hidden_dim // 2),
+            ptr(disp + (self.cap * (self.config.hidden_dim // 2)
+                        if os.environ.get("AITER_NATIVE_M256_G1_APRE", "0") == "1"
+                        and self.tile["tile_m"] == 256
+                        else self.config.hidden_dim // 2)),
             ptr(w1_u8.data_ptr()),
             ptr(w1_scale.data_ptr()),
             ptr(self.a2_scale.data_ptr()),
@@ -255,6 +299,11 @@ class MegaKernel:
             tokens,
             rows,
             route,
+            self.sdma_scatter.dev_comm.ptr if self.sdma_scatter is not None else 0,
+            (self.sdma_scatter.window.handle
+             if getattr(self.sdma_scatter, "mode", 0) == 2
+             else self.sdma_scatter.send.data_ptr())
+            if self.sdma_scatter is not None else 0,
             sl,
             fx.Stream(torch.cuda.current_stream()),
         )
@@ -276,6 +325,12 @@ class MegaKernel:
         if os.environ.get("AITER_DMK_TRACE", "0") != "0":
             self._print_trace(-1)
 
+    def close(self):
+        # EpTransport has synchronized the stream before closing these resources.
+        if self.sdma_scatter is not None:
+            self.sdma_scatter.close()
+            self.sdma_scatter = None
+
     def _print_trace(self, tokens):
         import torch
 
@@ -285,7 +340,8 @@ class MegaKernel:
         dump = os.environ.get("AITER_DMK_TRACE_DUMP", "")
         if dump:
             torch.save(
-                tr.cpu(), f"{dump}_r{self.config.rank}_{self.layout}_{self._traced}.pt"
+                tr.cpu(), f"{dump}_r{self.config.rank}_{self.layout}_{self._traced}"
+                f"_ctl{self.ctl.data_ptr():x}.pt"
             )
         tr = tr.cpu().double()
         t0 = tr[:, 0].min()
@@ -349,6 +405,13 @@ class MegaKernel:
                 for b in late
             )
         )
+        if getattr(self.sdma_scatter, "mode", 0) == 2:
+            # Only the dedicated comm CTA uses these slots this way; compute
+            # CTAs retain the ordinary GEMM item/first-G2/producer meanings.
+            bulk_names = ("first_chunk_ready", "last_chunk_ready", "wait_signal0", "wait_signal1")
+            cols.append("bulk:" + ",".join(
+                f"{name}={rel[0, 24 + k]:.1f}"
+                for k, name in enumerate(bulk_names) if tr[0, 24 + k] >= t0))
         print(
             f"[dmk trace r{self.config.rank} T={tokens}] (min/med/max us) "
             + " ".join(cols),
@@ -428,6 +491,11 @@ class CompactMegaSet:
     def report(self):
         for v in self.variants:
             v.report()
+
+    def close(self):
+        from ..stages.base import _close_all
+
+        _close_all(self.variants)
 
     def __getattr__(self, name):
         if name == "variants":

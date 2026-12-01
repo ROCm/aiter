@@ -239,6 +239,19 @@ def compact_variants(config) -> list:
         for kv in env.split(","):
             k, v = kv.split("=")
             out[-1][2][k.strip()] = int(v)
+    if os.environ.get("AITER_NATIVE_M256_STREAM", "0") == "1" and out:
+        tile = out[-1][2]
+        geo = config.geometry
+        if not (config.world_size == 4 and config.hidden_dim == 7168
+                and geo.inter_dim == 2048 and config.experts_per_rank == 65
+                and config.topk == 9 and geo.max_tokens_per_rank == 8192
+                and tile["tile_m"] == tile["tile_n"] == tile["tile_n2"] == 256
+                and tile["tile_k"] == tile["tile_k2"] == 256
+                and tile["num_buffers"] == tile["num_buffers2"] == 4
+                and os.environ.get("AITER_MEGAKERNEL_DISPATCH_SDMA") == "1"
+                and os.environ.get("AITER_MEGAKERNEL_SDMA_LAYOUT") == "chunk"):
+            raise ValueError("M256 STREAM requires the shared SDMA four-wave profile")
+        out[-1] = (*out[-1][:3], 1)
     return out
 
 
