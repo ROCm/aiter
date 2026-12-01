@@ -1214,8 +1214,9 @@ def compile_intra16(
 
     @fx.struct
     class Smem:
-        l: fx.Array[fx.Float32, 4 * 256, 16]  # L_II of each wave's tile
-        x: fx.Array[fx.Float32, 4 * 256, 16]  # (I + L_II)^-1
+        # L_II of each wave's tile, then (I + L_II)^-1 over it (the wave reads
+        # its L_II into registers first).
+        l: fx.Array[fx.Float32, 4 * 256, 16]
         o: fx.Array[fx.BFloat16, 4 * 3 * 16 * K, 16]  # qg / kg / w staging
 
     @flyc.kernel(name="kda_fwd_intra16_flydsl")
@@ -1350,9 +1351,9 @@ def compile_intra16(
             j0 = l4 * 4
             lbase = wave * 256
             s_l = _lds(lds.l, 4 * 256)
-            s_x = _lds(lds.x, 4 * 256)
+            s_x = s_l
             s_l4 = _lds4(lds.l, 4 * 256)
-            s_x4 = _lds4(lds.x, 4 * 256)
+            s_x4 = s_l4
             lds_st4(
                 s_l4,
                 lbase + lr * 16 + j0,
