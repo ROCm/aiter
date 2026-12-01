@@ -465,18 +465,34 @@ def _compute_out(x, b, c, d, dt_ht, decay_ht, hiddens, chunk_size, stream, confi
 
 
 def _chunked(t, chunk_size):
-    """[T, H, ...] -> [1, H, num_chunks, chunk_size, ...]."""
-    T, H = t.shape[:2]
-    return t.reshape(T // chunk_size, chunk_size, H, *t.shape[2:]).movedim(2, 0)[None]
+    """[T, K, ...] -> contiguous [K, num_chunks, chunk_size, ...]."""
+    T, K = t.shape[:2]
+    return (
+        t.reshape(T // chunk_size, chunk_size, K, *t.shape[2:])
+        .movedim(2, 0)
+        .contiguous()
+    )
 
 
 def _unchunked(t):
-    """[1, H, num_chunks, chunk_size, ...] -> [T, H, ...]."""
-    H, nc, L = t.shape[1:4]
-    return t[0].movedim(0, 2).reshape(nc * L, H, *t.shape[4:])
+    """[K, num_chunks, chunk_size, ...] -> [T, K, ...]."""
+    K, nc, L = t.shape[:3]
+    return t.movedim(0, 2).reshape(nc * L, K, *t.shape[3:])
 
 
-def _chunk_grads(x, a, b, c, d, dt_bht, decay_bht, hiddens, dout, dhiddens, L):
+def _bmm_f32(a, b):
+    """bf16 x bf16 -> fp32 batched matmul over leading dims: exact products, fp32
+    sums, so as accurate as an fp32 matmul of the same values, on WMMA."""
+    lead = a.shape[:-2]
+    out = torch.bmm(
+        a.reshape(-1, *a.shape[-2:]),
+        b.reshape(-1, *b.shape[-2:]),
+        out_dtype=torch.float32,
+    )
+    return out.view(*lead, *out.shape[-2:])
+
+
+def _chunk_grads(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L):
     """Per-chunk gradients from the chunk states and state gradients (fp32).
 
     Numerics: no small quantity is formed as a difference of large, separately
@@ -485,15 +501,26 @@ def _chunk_grads(x, a, b, c, d, dt_bht, decay_bht, hiddens, dout, dhiddens, L):
     gradient of the shift-invariant terms -- those depending only on d_t - d_s
     within a chunk -- is re-centred to sum to exactly zero, as the exact
     gradient does.
+
+    B and C are shared by the heads of a group and their gradients are summed
+    over them, so C B^T and the dB / dC matmuls run once per group, on the
+    head-summed dcb. Shapes: [heads or groups, chunks, L, ...].
     """
     T, H, _ = x.shape
-    B, G, N = 1, b.shape[1], b.shape[2]
-    HPG = H // G
-    X, DO = _chunked(x.float(), L), _chunked(dout.float(), L)
-    Bm = _chunked(b.float().repeat_interleave(HPG, 1), L)
-    Cm = _chunked(c.float().repeat_interleave(HPG, 1), L)
-    DT = dt_bht.view(B, H, T // L, L)
-    dec = decay_bht.view(B, H, T // L, L) * math.log(2.0)  # log2 -> natural units
+    G = b.shape[1]
+    HPG, nc = H // G, T // L
+
+    def per_head(t):  # [G, ...] -> [G, 1, ...], broadcast over a group's heads
+        return t[:, None]
+
+    def grouped(t):  # [H, ...] -> [G, HPG, ...]
+        return t.view(G, HPG, *t.shape[1:])
+
+    Xb, DOb = _chunked(x, L), _chunked(dout, L)  # bf16 [H, nc, L, P]
+    Bb, Cb = _chunked(b, L), _chunked(c, L)  # bf16 [G, nc, L, N]
+    X, DO, Bm, Cm = Xb.float(), DOb.float(), Bb.float(), Cb.float()
+    DT = grouped(dt_ht.view(H, nc, L))
+    dec = grouped(decay_ht.view(H, nc, L)) * math.log(2.0)  # log2 -> natural units
     gl = dec[..., -1]
     causal = torch.ones(L, L, dtype=torch.bool, device=x.device).tril()
     seg = torch.exp(  # mask before exp: the upper triangle would overflow
@@ -501,36 +528,40 @@ def _chunk_grads(x, a, b, c, d, dt_bht, decay_bht, hiddens, dout, dhiddens, L):
     )
     w_b = DT * torch.exp(gl[..., None] - dec)  # weight of B_s in the state update
 
-    cb_raw = Cm @ Bm.transpose(-1, -2)
+    cb_raw = per_head(_bmm_f32(Cb, Bb.transpose(-1, -2)))  # exact: bf16 operands
     cb = cb_raw * seg
-    hm = DO @ X.transpose(-1, -2)  # dout_t . x_s, without dt
+    hm = grouped(_bmm_f32(DOb, Xb.transpose(-1, -2)))  # dout_t . x_s, without dt
     dcb = hm * DT[..., None, :] * seg
     m = dcb * cb_raw
+    hid, dhid = grouped(hiddens), grouped(dhiddens)
+    Xg, DOg = grouped(X), grouped(DO)
 
-    dx = DO * d[None, :, None, None, None] + DT[..., None] * (cb.transpose(-1, -2) @ DO)
-    dx = dx + (Bm * w_b[..., None]) @ dhiddens.transpose(-1, -2)
-    u = X @ dhiddens
-    q = torch.exp(gl[..., None] - dec) * (u * Bm).sum(-1)
+    dx = DOg * d.view(G, HPG, 1, 1, 1) + DT[..., None] * (cb.transpose(-1, -2) @ DOg)
+    dx = dx + (per_head(Bm) * w_b[..., None]) @ dhid.transpose(-1, -2)
+    u = Xg @ dhid
+    q = torch.exp(gl[..., None] - dec) * (u * per_head(Bm)).sum(-1)
     ddt = (cb * hm).sum(-2) + q
-    dD = (DO * X).sum((2, 3, 4))  # [B, H]
+    dD = (DOg * Xg).sum((2, 3, 4))  # [G, HPG]
 
-    v = DO @ hiddens
+    v = DOg @ hid
     e_d = torch.exp(dec)[..., None]
-    dc = v * e_d + dcb @ Bm
-    db = dcb.transpose(-1, -2) @ Cm + u * w_b[..., None]
+    dcb_sum = dcb.sum(1)  # over the group's heads
+    dc = (v * e_d).sum(1) + dcb_sum @ Bm
+    db = dcb_sum.transpose(-1, -2) @ Cm + (u * w_b[..., None]).sum(1)
 
-    dd = (v * Cm * e_d).sum(-1)
+    dd = (v * per_head(Cm) * e_d).sum(-1)
     dd_shift = m.sum(-1) - m.sum(-2) - DT * q
     dd_shift[..., -1] += (DT * q).sum(-1)
     dd = dd + dd_shift - dd_shift.mean(-1, keepdim=True)
-    dd[..., -1] += (dhiddens * hiddens).sum((-1, -2)) * torch.exp(gl)
+    dd[..., -1] += (dhid * hid).sum((-1, -2)) * torch.exp(gl)
     dd_rev = dd.flip(-1).cumsum(-1).flip(-1)  # suffix scan
-    ddt = ddt + dd_rev * a[None, :, None, None]
-    da = (DT * dd_rev).sum((0, 2, 3))
+    ddt = ddt + dd_rev * a.view(G, HPG, 1, 1)
+    da = (DT * dd_rev).sum((2, 3)).reshape(H)
 
-    db = _unchunked(db).reshape(T, G, HPG, N).sum(2)
-    dc = _unchunked(dc).reshape(T, G, HPG, N).sum(2)
-    return _unchunked(dx), da, db, dc, dD.sum(0), _unchunked(ddt)
+    def flat(t):  # [G, HPG, nc, L, ...] -> [T, H, ...]
+        return _unchunked(t.reshape(H, *t.shape[2:]))
+
+    return flat(dx), da, _unchunked(db), _unchunked(dc), dD.reshape(H), flat(ddt)
 
 
 def _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config):
@@ -578,19 +609,8 @@ def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, c
             backward=True,
             **fp32,
         )
-        # pass_state keeps states as [H, C, P, N]; the torch stage wants [1, H, C, ...].
         dx, da, db, dc, dd, ddt = _chunk_grads(
-            x,
-            a,
-            b,
-            c,
-            d,
-            dt_ht[None],
-            decay_ht[None],
-            hiddens[None],
-            dout,
-            dhiddens[None],
-            chunk_size,
+            x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, chunk_size
         )
     return dx.to(x.dtype), ddt, da, db.to(b.dtype), dc.to(c.dtype), dd, dinit
 
