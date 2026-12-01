@@ -1055,7 +1055,7 @@ def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
         else None
     )
     _run_compiled(
-        compile_affine_scan(h0 is not None, fs is not None, bv),
+        compile_affine_scan(h0 is not None, fs is not None, *_SCAN_CFG),
         a, b, h0 if h0 is not None else dummy, fs if fs is not None else dummy,
         n_seg, NBH, stream,
     )
@@ -1130,6 +1130,10 @@ _RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "3"))
 _INTRA16 = _truthy(os.environ.get("AITER_KDA_FWD_INTRA16", "1"))
 # compile_recurrence16 LDS stages, 1 / 2 (unset: by the grid size).
 _R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
+# compile_affine_scan (V columns, row groups) per workgroup, "<bv>x<nm>".
+_SCAN_CFG = tuple(
+    int(x) for x in os.environ.get("AITER_KDA_FWD_SCAN", "16x4").split("x")
+)
 _NUM_CUS = {}
 
 

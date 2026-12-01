@@ -460,30 +460,38 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
 
 
 @functools.cache
-def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64):
+def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1):
     """Serial scan over a state's segments: ``E <- A bf16(E) + B``.
 
     Launch: ``(a, b, h0, fs, n_seg, NBH, stream)``, grid ``(V // bv, NBH)``:
     a bf16 ``[n_seg * NBH, K, K]``, b fp32 ``[n_seg * NBH, V, K]`` (``B^T``;
     overwritten with each segment's entry state ``E^T``), h0 / fs fp32
-    ``[NBH, V, K]``. Each wave owns 16 V columns of ``E`` in the MFMA
-    accumulator layout; ``A`` (bf16) is staged in LDS a segment ahead.
+    ``[NBH, V, K]``. ``bv // 16 * nm`` waves: each owns 16 V columns and
+    ``K // 16 // nm`` 16-row blocks of ``E`` in the MFMA accumulator layout;
+    with ``nm > 1`` the waves of a column group exchange bf16 ``E`` through
+    LDS. ``A`` (bf16) is staged in LDS a segment ahead. The products and
+    their order do not depend on ``bv`` / ``nm``.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
 
     NV = V // bv
-    NW = bv // 16
+    NC = bv // 16
+    NW = NC * nm
     NTH = 64 * NW
     NS = K // 16
+    NMW = NS // nm
     LA = K + 8
     NAV = K * K // 8 // NTH  # b128 A vectors per thread
+    E_OFF = K * LA * 2
+    LDS_BYTES = E_OFF + (NS * 4 * bv * 8 if nm > 1 else 0)
+    assert NS % nm == 0 and K * K // 8 % NTH == 0
     BF = fx.BFloat16
     I16 = fx.Int16
 
     @fx.struct
     class Smem:
-        buf: fx.Array[fx.Int32, K * LA * 2 // 4, 16]
+        buf: fx.Array[fx.Int32, LDS_BYTES // 4, 16]
 
     @flyc.kernel(name="kda_fwd_affine_scan_flydsl")
     def kernel(a: fx.Tensor, b: fx.Tensor, h0: fx.Tensor, fs: fx.Tensor, n_seg: fx.Int32):
@@ -495,12 +503,21 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64):
         lane = tid % 64
         l16 = lane % 16
         l4 = lane // 16
-        col = i_v * bv + wid * 16 + l16
+        cw = (wid % NC) * 16 + l16
+        mg = wid // NC
+        col = i_v * bv + cw
         lds = fx.SharedAllocator().allocate(Smem).peek()
         lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
         lptr, lload4 = _lds_helpers(lds_base, BF, I16)
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
         cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+
+        def mrow(j):
+            # 16-row block of E held in this wave's slot j.
+            return mg * NMW + j
+
+        def e_off(mt):
+            return E_OFF + ((mt * 4 + l4) * bv + cw) * 8
 
         def a_regs(s):
             sc = (s < n_seg).select(s, n_seg - 1)
@@ -514,20 +531,29 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64):
         def b_view(s):
             return _bview(b, fx.Int64(s * NBH + i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
 
+        def b_regs(s):
+            # Read a segment ahead, before the step that overwrites it.
+            b3 = b_view((s < n_seg).select(s, n_seg - 1))
+            return [
+                _load_vec(cpf4, fx.slice(b3, (col, mrow(j) * 4 + l4, None)), 4, fx.Float32)
+                for j in range_constexpr(NMW)
+            ]
+
         e0 = []
-        for mt in range_constexpr(NS):
+        for j in range_constexpr(NMW):
             if const_expr(use_h0):
                 h3 = _bview(h0, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
-                e0.append(_load_vec(cpf4, fx.slice(h3, (col, mt * 4 + l4, None)), 4, fx.Float32))
+                e0.append(_load_vec(cpf4, fx.slice(h3, (col, mrow(j) * 4 + l4, None)), 4, fx.Float32))
             else:
                 e0.append(fx.Vector.filled(4, 0.0, fx.Float32))
         a_off = (l16 * LA + l4 * 4) * 2
-        for i, s in range(0, n_seg, 1, init=e0 + a_regs(fx.Int32(0))):
+        init = e0 + a_regs(fx.Int32(0)) + b_regs(fx.Int32(0))
+        for i, s in range(0, n_seg, 1, init=init):
             sg = fx.Int32(i)
-            e = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
-            ar = list(s[NS:])
+            e = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NMW)]
+            ar = list(s[NMW : NMW + NAV])
+            bb = list(s[NMW + NAV :])
             b3 = b_view(sg)
-            bb = [_load_vec(cpf4, fx.slice(b3, (col, mt * 4 + l4, None)), 4, fx.Float32) for mt in range_constexpr(NS)]
             gpu.barrier()
             for j in range_constexpr(NAV):
                 v = j * NTH + tid
@@ -535,25 +561,31 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64):
                     fx.Vector(ar[j], (8,), BF),
                     lptr(((v // (K // 8)) * LA + (v % (K // 8)) * 8) * 2, BF),
                 )
+            if const_expr(nm > 1):
+                for j in range_constexpr(NMW):
+                    fx.ptr_store(e[j].to(BF), lptr(e_off(mrow(j)), BF))
             # Entry state of segment sg replaces its B.
-            for mt in range_constexpr(NS):
-                _store_vec(cpf4, e[mt], 4, fx.Float32, fx.slice(b3, (col, mt * 4 + l4, None)))
-            nxt = a_regs(sg + 1)
+            for j in range_constexpr(NMW):
+                _store_vec(cpf4, e[j], 4, fx.Float32, fx.slice(b3, (col, mrow(j) * 4 + l4, None)))
+            nxt = a_regs(sg + 1) + b_regs(sg + 1)
             gpu.barrier()
-            acc = [fx.Vector(bb[mt], (4,), fx.Float32) for mt in range_constexpr(NS)]
+            acc = [fx.Vector(bb[j], (4,), fx.Float32) for j in range_constexpr(NMW)]
             for ks in range_constexpr(NS):
-                b_op = e[ks].to(BF).bitcast(I16)
-                for mt in range_constexpr(NS):
-                    a_op = lload4(a_off + (mt * 16 * LA + ks * 16) * 2)
-                    acc[mt] = fx.Vector(
-                        rocdl.mfma_f32_16x16x16bf16_1k(TT.f32x4, [a_op, b_op, acc[mt], 0, 0, 0])
+                if const_expr(nm > 1):
+                    b_op = lload4(e_off(ks))
+                else:
+                    b_op = e[ks].to(BF).bitcast(I16)
+                for j in range_constexpr(NMW):
+                    a_op = lload4(a_off + (mrow(j) * 16 * LA + ks * 16) * 2)
+                    acc[j] = fx.Vector(
+                        rocdl.mfma_f32_16x16x16bf16_1k(TT.f32x4, [a_op, b_op, acc[j], 0, 0, 0])
                     )
             res = yield acc + nxt
         if const_expr(store_fs):
-            fin = list(res)[:NS]
+            fin = list(res)[:NMW]
             f3 = _bview(fs, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
-            for mt in range_constexpr(NS):
-                _store_vec(cpf4, fx.Vector(fin[mt], (4,), fx.Float32), 4, fx.Float32, fx.slice(f3, (col, mt * 4 + l4, None)))
+            for j in range_constexpr(NMW):
+                _store_vec(cpf4, fx.Vector(fin[j], (4,), fx.Float32), 4, fx.Float32, fx.slice(f3, (col, mrow(j) * 4 + l4, None)))
 
     @flyc.jit
     def launch(a: fx.Tensor, b: fx.Tensor, h0: fx.Tensor, fs: fx.Tensor, n_seg: fx.Int32, NBH: fx.Int32, stream: fx.Stream):
