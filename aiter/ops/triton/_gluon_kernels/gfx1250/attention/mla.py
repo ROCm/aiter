@@ -2868,7 +2868,13 @@ def _mla_decode_fwd_kernel(
         seq_offset = (pgm.tile_end - 1) * cfg.TILE_SIZE + gl.arange(
             0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
         )
-        seq_mask = seq_offset[None, :] < pgm.context_len + pgm.query_pos_qk + 1
+        mask_pos = pgm.query_pos_qk
+        if ROWSPLIT:
+            # Rows 8-15 hold the lo split of the token in rows 0-7, not a
+            # second token: they take its causal bound, so the folded S of
+            # rows r and r + 8 gets one mask and one softmax (M, L, P).
+            mask_pos = gl.minimum(mask_pos, num_tokens_per_seq - 1)
+        seq_mask = seq_offset[None, :] < pgm.context_len + mask_pos + 1
         S = gl.where(seq_mask, S, float("-inf"))
         p, alpha, M = pgm.softmax_part0(S, M)
         if KV_CACHE_DTYPE == "nvfp4":

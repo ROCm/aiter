@@ -906,17 +906,33 @@ def _check_tuned_unshuffled_output(ref_args, msg):
         *args, q_descale=q_descale, kv_descale=kv_descale, o_dtype=torch.float32
     )
     assert torch.isfinite(output).all()
+    atol = rtol = 1.5e-1
     tol_err_ratio = 0.01
-    assert (
-        checkAllclose(
-            output.float(),
-            ref_output,
-            atol=1.5e-1,
-            rtol=1.5e-1,
-            tol_err_ratio=tol_err_ratio,
-            msg=msg,
-        )
-        <= tol_err_ratio
+    # Logs the global mismatch detail.
+    checkAllclose(
+        output.float(),
+        ref_output,
+        atol=atol,
+        rtol=rtol,
+        tol_err_ratio=tol_err_ratio,
+        msg=msg,
+    )
+    # The limit applies to each sequence. A global ratio can hide one fully
+    # wrong sequence in a large batch.
+    cu_seqlens_q = args[2].long()
+    mismatch = ~torch.isclose(output.float(), ref_output, atol=atol, rtol=rtol)
+    counts = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.int64, device="cuda"),
+            mismatch.flatten(1).sum(dim=1).cumsum(0),
+        ]
+    )
+    seq_numel = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]) * output[0].numel()
+    seq_ratio = (counts[cu_seqlens_q[1:]] - counts[cu_seqlens_q[:-1]]) / seq_numel
+    worst = int(seq_ratio.argmax())
+    assert seq_ratio[worst] <= tol_err_ratio, (
+        f"{msg}: sequence {worst} mismatch ratio "
+        f"{seq_ratio[worst].item():.4f} > {tol_err_ratio}"
     )
 
 
