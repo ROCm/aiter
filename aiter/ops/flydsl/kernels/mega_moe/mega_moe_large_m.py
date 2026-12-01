@@ -1989,6 +1989,10 @@ def compile_mega_moe_stage1(
     # their limit there too). The queue tail takes the 64-byte line after the claim heads; entries (m-tile + 1)
     # follow it.
     G2_DONE = bool(_s2.get("g2_done_order", 0))
+    # Below this many GEMM1 m-tiles on a rank (about 2048 tokens a rank under uniform top-6 routing) GEMM1 ends too
+    # soon for the early GEMM2 CTAs to pay off (a hot expert at 768-1024 tokens ran 4-7% slower with the queue): those
+    # launches keep index order.
+    G2_DONE_MIN_MTILES = 96
     G2_DONE_TAIL = G2_HEAD_BYTE_OFF // 4 + 8 * 16
     G2_DONE_Q = G2_DONE_TAIL + 16
     _emit_kw = {
@@ -2601,7 +2605,8 @@ def compile_mega_moe_stage1(
                         addr_mtile_ctr + fx.Int64(done_tile) * fx.Int64(4), fx.Int32(1)))
                     if const_expr(G2_DONE):  # noqa: SIM102
                         if (done_old == fx.Int32(N_TILES - 1)) & (
-                            fx.Int32(fx.ptr_load(ready_slot_ptr, result_type=T.i32)) != fx.Int32(0)):
+                            fx.Int32(fx.ptr_load(ready_slot_ptr, result_type=T.i32)) != fx.Int32(0)) & (
+                            total_work >= fx.Int32(G2_DONE_MIN_MTILES * N_TILES)):
                             done_pos = fx.Int32(comm_ops.atomic_add_system(
                                 addr_mtile_ctr + fx.Int64(G2_DONE_TAIL * 4), fx.Int32(1)))
                             comm_ops.store_i32_system(
@@ -2648,8 +2653,8 @@ def compile_mega_moe_stage1(
                     rq_take = fx.Int32(1)
                     if const_expr(G2_EARLY_K > 0 and G2_DONE):
                         rq_peek = fx.Int32(comm_ops.atomic_add_agent(a_work_head, fx.Int32(0)))
-                        rq_take = (rq_peek < (fx.ptr_load(early_word) >> fx.Int32(3))).select(
-                            fx.Int32(1), fx.Int32(0))
+                        rq_take = ((rq_peek < (fx.ptr_load(early_word) >> fx.Int32(3)))
+                            | (total_work < fx.Int32(G2_DONE_MIN_MTILES * N_TILES))).select(fx.Int32(1), fx.Int32(0))
                     if rq_take != fx.Int32(0):
                         work = fx.Int32(comm_ops.atomic_add_agent(a_work_head, fx.Int32(1)))
                     if work < total_work:
@@ -2771,7 +2776,8 @@ def compile_mega_moe_stage1(
         # they are the m-blocks themselves, as without it.
         g2_real_m = ceildiv(num_valid, fx.Int32(S2_BM))
         if const_expr(G2_DONE):
-            g2_rq = fx.Int32(fx.ptr_load(ctl + CTL_READY_ORDER, result_type=T.i32)) != fx.Int32(0)
+            g2_rq = (fx.Int32(fx.ptr_load(ctl + CTL_READY_ORDER, result_type=T.i32)) != fx.Int32(0)) & (
+                ceildiv(num_valid, fx.Int32(S2_SBM)) >= fx.Int32(G2_DONE_MIN_MTILES))
             g2_total_m = g2_rq.select(ceildiv(num_valid, fx.Int32(S2_SBM)) * fx.Int32(2), g2_real_m)
         else:
             g2_total_m = g2_real_m
