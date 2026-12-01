@@ -469,6 +469,11 @@ def test_gemm_afp4_wfp4_preshuffle_bf16_splitk_output_dtype(
         # relative terms while staying small, so the comparison needs an
         # absolute floor scaled to the size of the result rather than the tight
         # default atol.
+        # Measured on MI350P (gfx950): torch's default bf16 tolerance (rtol
+        # 1.6e-2, atol 1e-5) fails 6.6% and 6.8% of the elements at the two
+        # shapes, and the largest absolute error is 4.0 and 16.0 against this
+        # atol of 10.2 and 19.2. The rtol of 1e-2 is a little tighter than
+        # bf16's default; the absolute floor carries the cancellation cases.
         atol = 0.05 * torch_out.abs().float().mean().item()
         triton.testing.assert_close(torch_out, triton_out, atol=atol, rtol=1e-2)
 
