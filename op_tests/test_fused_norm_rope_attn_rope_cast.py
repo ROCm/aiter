@@ -1612,6 +1612,24 @@ def check_mid_batch_attention_capacity(tokens, heads, capacity, mode):
     )
 
 
+def check_h64_unused_split_flags():
+    # Exercise wrapper dispatch without requiring the wide KV pool for a compact tail.
+    kwargs, _ = two_source_inputs(64, "separate", "raw")
+    tokens = 582
+    kwargs["q"] = kwargs["q"][:1].expand(tokens, -1, -1)
+    compact = torch.empty(tokens - 512, 2, 64, 516, device="cuda")
+    module = "aiter.ops.fused_norm_rope_attn_rope_cast"
+    with (
+        patch(f"{module}._stream_split_flags") as lookup,
+        patch(f"{module}._fused_norm_rope_attn_rope_cast_fwd") as native,
+    ):
+        public_v41(**kwargs)
+        assert native.call_args.args[21] == 1
+        public_v41(**kwargs, num_splits=2, workspace=compact)
+        assert native.call_args.args[23] is None
+        lookup.assert_not_called()
+
+
 def check_h64_split_pair_reduce(tokens, mode, layout):
     # Two-way H64 decode can reduce each CTA pair inside the attention kernel.
     # It must match the separate reduction bit for bit and leave its flags zero.
@@ -3191,6 +3209,7 @@ def run_contract_checks():
                 ),
             ],
         ),
+        (check_h64_unused_split_flags, []),
         (
             check_h64_split_pair_reduce,
             [

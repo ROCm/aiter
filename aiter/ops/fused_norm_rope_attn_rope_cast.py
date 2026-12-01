@@ -351,15 +351,16 @@ def fused_norm_rope_attn_rope_cast(
     of 512*T and 128*T respectively. Benchmark on the actual CSR lengths.
     No workspace is used with one split.
 
-    H64 decode with two splits can reduce inside the attention kernel. Its CTA
-    pairs synchronize through ``split_flags``, a zeroed contiguous int32 buffer
-    of at least ``32*T`` elements that every launch leaves zero, so graph
-    replay needs no reset. Launches that may run concurrently must not share
-    it. When omitted, each (device, stream) gets its own buffer on its first
-    eager call; a graph captured on a stream without one uses the separate
-    reduction. Graphs captured on one stream share its buffer: replay them in
-    order or pass distinct ``split_flags``. Results are bitwise identical
-    either way.
+    H64 decode with two splits and a full-size workspace can reduce inside
+    the attention kernel. Each CTA pair synchronizes through ``split_flags``,
+    a zeroed contiguous int32 buffer of at least ``32*T`` elements. The kernel
+    leaves the buffer zero for graph replay. Concurrent launches need disjoint
+    flags. When flags are omitted and ``48 < T <= 4096``, the first eager call
+    using this path on a given device and stream creates its default buffer.
+    Capture on a stream without default or explicit flags uses the separate
+    reduction. Graphs captured with the same default buffer must replay in
+    order. Pass distinct flags for concurrent replay. Both reductions produce
+    bitwise identical results.
 
     All tensors must be on q.device. Output buffers must be contiguous and
     disjoint from inputs and each other. Warm up before graph capture.
@@ -392,9 +393,6 @@ def fused_norm_rope_attn_rope_cast(
         )
     if type(num_splits) is not int or not 0 <= num_splits <= 32:
         raise ValueError("num_splits must be an integer in [0,32]")
-    pair_flags = split_flags
-    if pair_flags is None and h == 64 and t > 48:
-        pair_flags = _stream_split_flags(q.device, t)
     if num_splits == 0:
         num_splits = 1
         if t:
@@ -458,8 +456,15 @@ def fused_norm_rope_attn_rope_cast(
         )
     if num_splits == 1 and workspace is not None:
         raise ValueError("workspace requires num_splits > 1")
-    if num_splits == 2:
-        split_flags = pair_flags
+    if (
+        split_flags is None
+        and num_splits == 2
+        and h == 64
+        and t > 48
+        and isinstance(workspace, torch.Tensor)
+        and workspace.shape == (t, 2, h, 516)
+    ):
+        split_flags = _stream_split_flags(q.device, t)
     if out is None:
         out = torch.empty((t, h // 8, 4096), device=q.device, dtype=torch.float8_e4m3fn)
     if out_scale is None:
