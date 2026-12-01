@@ -578,11 +578,12 @@ def mla_decode_fwd(
             NUM_HEAD_BLOCKS = (num_queries_per_kv + BLOCK_M - 1) // BLOCK_M
             total_num_q_blocks = num_seqs * NUM_HEAD_BLOCKS
         # ROWSPLIT puts the lo split parts in the padding rows 8-15 of a
-        # 16-row tile: only valid for one query token per sequence and 8 heads.
+        # 16-row tile: only valid for one query token per sequence and exactly
+        # 8 query heads per KV head (the kernel asserts the exact relation).
         if tuned.get("ROWSPLIT") and not (
             total_num_tokens == num_seqs
             and BLOCK_M == 16
-            and num_queries_per_kv == 8
+            and num_query_heads == 8 * num_kv_heads
             and tuned.get("SPLIT_FP8")
             and tuned.get("EARLY_PRIME")
             and tuned.get("num_stages", attn_config["num_stages"]) == 2
