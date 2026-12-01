@@ -598,6 +598,22 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     source_snapshot.install()
     recorders = [f for f in sys.meta_path if isinstance(f, source_snapshot._Recorder)]
     assert len(recorders) == 1
+    # aiter linked into the libraries' directory from a checkout is recorded.
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "aiter").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(
+        source_snapshot, "_SKIPPED", (*source_snapshot._SKIPPED, f"{site}{os.sep}")
+    )
+    monkeypatch.delitem(source_snapshot.HASHES, path)
+    assert source_snapshot._record(str(site / "aiter" / mod.name)) is not None
+    assert path in source_snapshot.HASHES
+    # Uninstalled when aiter.ops.flydsl fails to import (no FlyDSL).
+    source_snapshot.uninstall()
+    try:
+        assert not any(isinstance(f, source_snapshot._Recorder) for f in sys.meta_path)
+    finally:
+        source_snapshot.install()
 
 
 def test_launch_build_refuses_flydsl_and_variables_changed_since_import(

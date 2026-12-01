@@ -86,8 +86,9 @@ def tracked(path: str) -> bool:
 
 def _record(path: str) -> bytes | None:
     """Hash the source at ``path`` if it is tracked; return what was read."""
-    # Most modules are the libraries': skipped before the costlier realpath.
-    if not path.endswith(".py") or not tracked(path):
+    # Most modules are the libraries': skipped before the costlier realpath,
+    # but for aiter's, which may be linked in from a checkout.
+    if not path.endswith(".py") or not (tracked(path) or "/aiter/" in path):
         return None
     path = os.path.realpath(path)
     if not tracked(path):
@@ -153,7 +154,8 @@ class _HashedLoader(SourceFileLoader):
                 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(pyc), suffix=".tmp")
                 with os.fdopen(fd, "wb") as f:
                     f.write(header + marshal.dumps(code))
-                os.chmod(tmp, 0o644)
+                # As Python's own loader: the source's mode, writable.
+                os.chmod(tmp, (os.stat(self.path).st_mode & 0o777) | 0o200)
                 os.replace(tmp, pyc)
             except OSError:  # a read-only install compiles at every import
                 if tmp is not None:
@@ -201,3 +203,8 @@ def install() -> None:
         if isinstance(f, str):
             _record(f)
     sys.meta_path.insert(0, _Recorder())
+
+
+def uninstall() -> None:
+    """Stop recording imports (``aiter.ops.flydsl`` failed to import)."""
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _Recorder)]

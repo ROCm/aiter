@@ -8,33 +8,41 @@ from types import ModuleType
 
 # Before FlyDSL and any kernel is imported: what each source held when this
 # process imported it, for the AOT cache to build an entry from it.
-from .source_snapshot import install as _record_sources
+from . import source_snapshot as _source_snapshot
 
-_record_sources()
+_source_snapshot.install()
 
-import flydsl as _flydsl
 from packaging.version import Version
-
-from aiter.fused_moe_registry import register_fused_moe_impl
-
-from .moe_common import GateMode
 
 # 0.5.0 keys the JIT cache on the traced IR; aiter no longer adds its own key
 # material to separate configs, so an older FlyDSL would share their binaries.
 _MIN_FLYDSL_VERSION = Version("0.5.0")
 
-installed_flydsl_version = getattr(_flydsl, "__version__", None)
-if installed_flydsl_version is None:
-    raise ImportError("`flydsl` is importable but its version cannot be determined.")
+try:
+    import flydsl as _flydsl
 
-# base_version drops dev/local suffixes, so 0.5.0.dev1018 and 0.5.0+abc pass.
-_base_version = Version(Version(installed_flydsl_version).base_version)
-if _base_version < _MIN_FLYDSL_VERSION:
-    raise ImportError(
-        "Unsupported `flydsl` version: "
-        f"expected >=`{_MIN_FLYDSL_VERSION}`, "
-        f"got `{installed_flydsl_version}`."
-    )
+    installed_flydsl_version = getattr(_flydsl, "__version__", None)
+    if installed_flydsl_version is None:
+        raise ImportError(
+            "`flydsl` is importable but its version cannot be determined."
+        )
+
+    # base_version drops dev/local suffixes, so 0.5.0.dev1018 and 0.5.0+abc pass.
+    _base_version = Version(Version(installed_flydsl_version).base_version)
+    if _base_version < _MIN_FLYDSL_VERSION:
+        raise ImportError(
+            "Unsupported `flydsl` version: "
+            f"expected >=`{_MIN_FLYDSL_VERSION}`, "
+            f"got `{installed_flydsl_version}`."
+        )
+except ImportError:
+    # aiter goes on without FlyDSL: nothing to record imports for.
+    _source_snapshot.uninstall()
+    raise
+
+from aiter.fused_moe_registry import register_fused_moe_impl
+
+from .moe_common import GateMode
 
 _LAZY_IMPORTS = {
     "flydsl_gemm_a16w16_tdm": (".gemm_a16w16_tdm", "gemm_a16w16_tdm"),
