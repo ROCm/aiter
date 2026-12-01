@@ -256,6 +256,7 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     its own recompute.
     """
     from aiter.ops.flydsl.kda_chunk_bwd import chunk_kda_bwd_flydsl
+    from aiter.ops.flydsl import kda_chunk_fwd as fwd_mod
     from aiter.ops.flydsl.kda_chunk_fwd import chunk_kda_fwd_flydsl
     from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_delta_attn_fwd
 
@@ -271,7 +272,19 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
         **x, scale=scale, cu_seqlens=cu, return_intermediates=True, **kw
     )
     o_plain, _ = chunk_kda_fwd_flydsl(**x, scale=scale, cu_seqlens=cu, **kw)
-    assert torch.equal(o, o_plain), "return_intermediates changed o"
+    if fwd_mod._RSOLVE:
+        # Without intermediates the reg / fused routes apply (I + L)^-1 in the
+        # recurrence (rsolve) instead of the intra: equal up to rounding.
+        o_err = checkAllclose(
+            o.float(),
+            o_plain.float(),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=f"return_intermediates vs plain o [t={t} h={h} {mode}]",
+        )
+        assert o_err <= 1e-3, f"return_intermediates changed o ({o_err:.2%})"
+    else:
+        assert torch.equal(o, o_plain), "return_intermediates changed o"
     _, _, *ref = chunk_delta_attn_fwd(
         **x,
         scale=scale,

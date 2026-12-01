@@ -458,6 +458,7 @@ def chunk_kda_fwd_prepare_flydsl(
     disable_recompute=True,
     diag_mfma=None,
     compact=False,
+    rsolve_out=None,
 ):
     """``(q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)``, as the Triton prepare.
 
@@ -476,7 +477,14 @@ def chunk_kda_fwd_prepare_flydsl(
     returns only what the K5 recurrence and ``output`` read: Akk is None,
     g_cumsum holds only each chunk's last row (other rows are unset) and Aqk
     is bf16 with its tiles above the diagonal unset.
+
+    ``rsolve_out`` (internal, a list; needs ``compact``) runs the ``rsolve``
+    intra for ``compile_recurrence(rsolve=True)``: ``w`` is
+    ``beta k exp2(g)``, ``u`` is None, and ``(mx, bt)`` are appended to it.
     """
+    rsolve = rsolve_out is not None
+    if rsolve and not compact:
+        raise ValueError("rsolve needs compact.")
     B, T, H, K = q.shape
     V = v.shape[-1]
     dev = q.device
@@ -500,7 +508,12 @@ def chunk_kda_fwd_prepare_flydsl(
     qg = torch.empty(B, T, H, K, device=dev, dtype=bf)
     kg = torch.empty_like(qg)
     w = torch.empty_like(qg)
-    u = torch.empty(B, T, H, V, device=dev, dtype=bf)
+    u = None if rsolve else torch.empty(B, T, H, V, device=dev, dtype=bf)
+    mx = bt = None
+    if rsolve:
+        mx = torch.empty(B, T, H, BT, device=dev, dtype=bf)
+        bt = torch.empty(B * H, T + BT, **f32)
+        rsolve_out += [mx, bt]
     if compact:
         Aqk = torch.empty(B, T, H, BT, device=dev, dtype=bf)
         Akk = None
@@ -527,6 +540,7 @@ def chunk_kda_fwd_prepare_flydsl(
             use_bias,
             lower_bound is not None,
             compact,
+            _RSOLVE if rsolve else 0,
         ),
         q,
         k,
@@ -542,9 +556,11 @@ def chunk_kda_fwd_prepare_flydsl(
         qg,
         kg,
         w,
-        u,
+        u if u is not None else dummy,
         Aqk,
         Akk if Akk is not None else dummy,
+        mx if rsolve else dummy,
+        bt if rsolve else dummy,
         chunks.cbos,
         chunks.clen,
         T,
@@ -650,11 +666,12 @@ def kda_fwd_h_flydsl(
 
 def _fwd_recurrence(
     kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-    state_v_first, chunks, fuse, out_bv=128, bv=64,
+    state_v_first, chunks, fuse, out_bv=128, bv=64, rsolve=None,
 ):
     """``(o, final_state)`` from ``compile_recurrence`` (state in registers);
     ``fuse=False`` writes h / v_new and runs ``compile_output`` after it.
-    ``bv`` stays 64: 32 / 16 measured slower on every benchmark shape."""
+    ``bv`` stays 64: 32 / 16 measured slower on every benchmark shape.
+    ``rsolve`` = ``(mx, bt)`` of the ``rsolve`` intra, with ``u`` = ``v``."""
     B, T, H, K = kg.shape
     V = u.shape[-1]
     N = chunks.N
@@ -684,7 +701,7 @@ def _fwd_recurrence(
     _run_compiled(
         compile_recurrence(
             H, h0 is not None, fs is not None, chunks.varlen, bv, fuse,
-            a_dtype=Aqk.dtype,
+            a_dtype=Aqk.dtype, rsolve=_RSOLVE if rsolve is not None else 0,
         ),
         kg,
         w,
@@ -697,6 +714,8 @@ def _fwd_recurrence(
         v_new if v_new is not None else dummy,
         o,
         fs if fs is not None else dummy,
+        rsolve[1] if rsolve is not None else dummy,
+        rsolve[0] if rsolve is not None else dummy,
         chunks.kernel_cu,
         chunks.offsets,
         T,
@@ -813,6 +832,12 @@ def chunk_kda_fwd_flydsl(
         )
 
     timer = _Timer()
+    rec, seg = _select_route(config, chunks, B, H, q.device, auto=auto_route)
+    rsolve_out = (
+        []
+        if not return_intermediates and rec in ("reg", "fused") and _RSOLVE
+        else None
+    )
     qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_prepare_flydsl(
         q,
         k,
@@ -830,14 +855,15 @@ def chunk_kda_fwd_flydsl(
         chunks=chunks,
         diag_mfma=config.get("diag_mfma"),
         compact=not return_intermediates,
+        rsolve_out=rsolve_out,
     )
     timer.mark("intra")
-    rec, seg = _select_route(config, chunks, B, H, q.device, auto=auto_route)
     if rec in ("reg", "fused"):
         o, fs = _fwd_recurrence(
-            kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-            state_v_first, chunks, fuse=rec == "fused",
-            out_bv=config.get("out_bv", 128),
+            kg, w, v if rsolve_out is not None else u, gc, qg, Aqk, scale,
+            initial_state, output_final_state, state_v_first, chunks,
+            fuse=rec == "fused", out_bv=config.get("out_bv", 128),
+            rsolve=rsolve_out,
         )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
@@ -1035,7 +1061,7 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
     o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
     _run_compiled(
         compile_recurrence(H, True, False, True, bv, True, a_dtype=Aqk.dtype),
-        kg, w, u, gc, qg, Aqk, b, dummy, dummy, o, dummy, cu, cu, B * T,
+        kg, w, u, gc, qg, Aqk, b, dummy, dummy, o, dummy, dummy, dummy, cu, cu, B * T,
         float(scale), B * n_seg * H, torch.cuda.current_stream(),
     )
     return o, fs
@@ -1045,6 +1071,10 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
 # (us): K5 chunk 2.05; segment producer / replay chunk ~2.9 each; scan
 # segment ~3.3; ~5 per extra launch. One 64-column workgroup per CU.
 _AFFINE = os.environ.get("AITER_KDA_FWD_AFFINE", "")  # "0" / "1" force
+# Where the reg / fused routes apply (I + L)^-1: "1" the recurrence, by
+# forward substitution over 16-row blocks; "2" the recurrence, with the
+# intra's inverse; "0" the intra (w / u).
+_RSOLVE = int(os.environ.get("AITER_KDA_FWD_RSOLVE", "1"))
 
 
 _AFFINE_SEG_CACHE = {}
