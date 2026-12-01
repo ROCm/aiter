@@ -5,11 +5,9 @@
 share.
 
 An unwritten inbox dword holds the sentinel (``LAMPORT_SENTINEL``, the inbox
-starts filled with ``LAMPORT_FILL_BYTE``), and a producer keeps its packets
-off that value (``quick_allreduce_codec.lamport_fix``). Hence, a dword that is not
-the sentinel has landed. Each dword is written once per round, so a torn 16 B
-arrival needs no special handling: a dword that has not landed yet still reads
-as the sentinel.
+starts filled with ``LAMPORT_FILL_BYTE``), and a producer keeps its packets off
+that value (``quick_allreduce_codec.lamport_safe_plane_words``). Hence, a dword
+that is not the sentinel has landed.
 
 **Receive.** A thread reads every dword it decodes from a set of packets
 (``lamport_offsets``) before it tests any, past L1 and L2 (``lamport_poll``),
@@ -84,8 +82,7 @@ def lamport_rearm_modifier(inbox_memory: str) -> int:
 def lamport_defers_rearm(inbox_memory: str) -> bool:
     """Whether the mesh and the ring re-arm a round late on *inbox_memory*
     (``lamport_rearm_span``) rather than right after the poll
-    (``lamport_rearm_dwords``): on a cacheable inbox, whose pushes a release
-    writes back out of the writer's L2."""
+    (``lamport_rearm_dwords``)"""
     return _INBOX_POLICY[inbox_memory]["release"] is not None
 
 
@@ -126,11 +123,9 @@ def lamport_addrs(inbox_base, offs):
 
 @ASTRewriter.transform
 def lamport_spin(got, addrs, poll_sleep=0):
-    """Re-read *addrs* until no dword of *got* is the sentinel; return them.
+    """Re-read *addrs* until no dword of *got* is the sentinel.
 
-    *poll_sleep* is the mesh's ``poll_sleep`` knob: ``s_sleep`` is a pure
-    issue-rate hint. It orders nothing and the loop exit still depends on the loaded
-    values, so it cannot change which value a poll accepts.
+    Returns the received dwords.
     """
     while _any_sentinel(got):
         if const_expr(poll_sleep != 0):
@@ -157,12 +152,13 @@ def lamport_packets(codec, got, n_packets):
 
 @ASTRewriter.transform
 def lamport_rearm_dwords(inbox, rearm, cache_modifier):
-    """Put the sentinel back in the polled dwords *rearm* (``lamport_offsets``)
-    of the buffer pointer *inbox*, each by the one thread its predicate picks.
+    """Reset the polled dwords of *inbox* to the sentinel for the next round.
 
-    ``vmcnt(0)`` first: it drains the re-arm of the round before this one,
-    which was issued before these reads and must land before our next push.
+    *rearm* is the ``(offset, predicate)`` list from ``lamport_offsets``. A
+    dword is written only by the thread whose predicate is true.
     """
+    # ``vmcnt(0)`` first: it drains the re-arm of the round before this one,
+    # which was issued before these reads and must land before our next push.
     rocdl.s_waitcnt(vmcnt=0)
     armed = fx.Vector.from_elements([fx.Int32(LAMPORT_SENTINEL)], fx.Int32)
     for off, pred in rearm:

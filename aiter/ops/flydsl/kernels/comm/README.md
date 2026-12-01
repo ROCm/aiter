@@ -128,20 +128,20 @@ ways (`TwoShotRung.handshake`, or the `handshake` argument of
   a cacheable inbox an L2 writeback), then writes a colour into a 64 B sector
   at the tail of the slot. The receiver spins on that sector.
 * `lamport`: no flag. An unwritten inbox dword holds a sentinel, all ones, and
-  the sender keeps its packets off that value (`lamport_fix` in
+  the sender keeps its packets off that value (`lamport_safe_plane_words` in
   `quick_allreduce_codec.py`). Each thread polls the packet words that it
   reads until none is the sentinel, then writes the sentinel back. This
   removes the drain, the flag store and two barriers from each lap. The poll,
   the re-arm and the release are in `quick_allreduce_lamport.py`.
 
-`lamport_fix` keeps every polled dword off the sentinel, per plane:
+`lamport_safe_plane_words` keeps every polled dword off the sentinel, per plane:
 
 * The scale dword (four E5M2 bytes) cannot be the sentinel, because the scale
   encode clamps its exponent field to 30. A finite fp16 extremum gives at most
   28; `-Inf`, `+Inf` and NaN land on the clamp, not on `0xFF`, which four
   `-Inf` pairs would turn into the sentinel.
 * The INT6 and INT5 extra planes and the INT5/INT6 nibble words are fixed as
-  the docstring of `lamport_fix` describes.
+  the docstring of `lamport_safe_plane_words` describes.
 * An INT4 nibble word whose eight values are all at code 15 moves one of them
   down one step. This needs eight values at -7/8 of their group's extremum,
   which sits in the neighbour thread, so it is rare; a crafted input that hits

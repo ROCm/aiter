@@ -51,11 +51,11 @@ Lamport handshake (``handshake="lamport"``)
 -------------------------------------------
 No flags and no handshake sectors, on all three laps. An unwritten inbox dword
 holds the sentinel (the inbox starts filled with ``LAMPORT_FILL_BYTE``), every
-packet goes through ``lamport_fix`` before it is staged, and a reader polls
-the dwords it reads, one sub-tile at a time, until none is the sentinel. On a
-cacheable inbox each wave writes its pushes back out of L2 with a release
-after every lap (every hop on the ring); there is no drain barrier and no flag
-round trip.
+packet goes through ``lamport_safe_plane_words`` before it is staged, and a
+reader polls the dwords it reads, one sub-tile at a time, until none is the
+sentinel. On a cacheable inbox each wave writes its pushes back out of L2 with
+a release after every lap (every hop on the ring); there is no drain barrier
+and no flag round trip.
 
 A slot is **re-armed one super-tile group late**. On a fine-grained inbox a
 push can reach the reader by eviction before the writer's release writes the
@@ -111,7 +111,7 @@ from .quick_allreduce_codec import (
     _scale_from_word,
     codecs_for_block,
     is_scale_leader,
-    lamport_fix,
+    lamport_safe_plane_words,
     scale_slot_of,
     thread_lane,
 )
@@ -838,7 +838,7 @@ def make_quick_allreduce_hier_kernel(
                     for k in range_constexpr(rank_atoms):
                         atom = _load_atom(tile, push_locals[j] * rank_atoms + k)
                         words, scale, is_leader = _codec_quant(rs, atom, lane, tid)
-                        words = lamport_fix(rs, words, tid)
+                        words = lamport_safe_plane_words(rs, words, tid)
                         _lds_write_packet(
                             rs, fx.Int32(j * rank_atoms + k), words, scale, is_leader
                         )
@@ -874,7 +874,7 @@ def make_quick_allreduce_hier_kernel(
                         else:
                             pass
                         words, scale, is_leader = _codec_quant(rs, acc, lane, tid)
-                        words = lamport_fix(rs, words, tid)
+                        words = lamport_safe_plane_words(rs, words, tid)
                         _lds_write_packet(rs, fx.Int32(k), words, scale, is_leader)
                     gpu.barrier()
                     _store_rows(rs, next_base, _rs_slot(fx.Int32(h - 1), s, buf))
@@ -969,7 +969,7 @@ def make_quick_allreduce_hier_kernel(
                     for k in range_constexpr(rank_atoms):
                         acc = _group_partial(tile, s, k, polled)
                         words, scale, is_leader = _codec_quant(xc, acc, lane, tid)
-                        words = lamport_fix(xc, words, tid)
+                        words = lamport_safe_plane_words(xc, words, tid)
                         _lds_write_packet(xc, fx.Int32(k), words, scale, is_leader)
                     gpu.barrier()
                     _store_rows(xc, partner_base, _x_slot(xbuf, my_group, s))
@@ -1015,7 +1015,7 @@ def make_quick_allreduce_hier_kernel(
                         words, scale, is_leader = _codec_quant(ag, acc, lane, tid)
                         # Before our own decode below, so it decodes what the
                         # peers do.
-                        words = lamport_fix(ag, words, tid)
+                        words = lamport_safe_plane_words(ag, words, tid)
                         for j in range_constexpr(_local_rows(local_ag, G)):
                             _lds_write_packet(
                                 ag,

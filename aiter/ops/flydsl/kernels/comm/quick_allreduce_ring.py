@@ -47,7 +47,7 @@ from .quick_allreduce_codec import (
     _scale_from_word,
     codecs_for_block,
     is_scale_leader,
-    lamport_fix,
+    lamport_safe_plane_words,
     scale_slot_of,
     thread_lane,
 )
@@ -597,7 +597,7 @@ def make_quick_allreduce_ring_kernel(
 
             def _fix(codec, words):
                 if const_expr(lamport):
-                    return lamport_fix(codec, words, tid)
+                    return lamport_safe_plane_words(codec, words, tid)
                 return words
 
             if const_expr(k == 1):

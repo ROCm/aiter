@@ -659,7 +659,7 @@ def _codec_dequant(codec, words, scale, tid, acc=None):
     return fx.Vector.from_elements(out, fx.Int32)
 
 
-def lamport_fix(codec, words, tid):
+def lamport_safe_plane_words(codec, words, tid):
     """*words* of one packet, with no dword equal to the Lamport sentinel.
 
     A Lamport receiver (``handshake="lamport"``) takes a dword as landed once it

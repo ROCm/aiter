@@ -59,7 +59,7 @@ from .quick_allreduce_codec import (
     _scale_from_word,
     _splat_f16x2,
     codecs_for_block,
-    lamport_fix,
+    lamport_safe_plane_words,
     scale_slot_of,
     thread_lane,
 )
@@ -536,7 +536,7 @@ def make_quick_allreduce_mesh_kernel(
                         c, atoms[dest * rank_atoms + k], lane, tid
                     )
                     if const_expr(lamport):
-                        words = lamport_fix(c, words, tid)
+                        words = lamport_safe_plane_words(c, words, tid)
                     _lds_write_packet(
                         _row_in(row0, fx.Int32(j * rank_atoms + k)),
                         words,
@@ -558,7 +558,7 @@ def make_quick_allreduce_mesh_kernel(
                 if const_expr(lamport):
                     # Before our own decode below, so it decodes what the
                     # peers do.
-                    words = lamport_fix(c, words, tid)
+                    words = lamport_safe_plane_words(c, words, tid)
                 for j in range_constexpr(n_push):
                     _lds_write_packet(
                         _row_in(row0, fx.Int32(j * rank_atoms + k)),
