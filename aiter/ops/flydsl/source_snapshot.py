@@ -19,6 +19,7 @@ modules imported before this), the ``.pyc`` Python picks is trusted.
 
 from __future__ import annotations
 
+import _imp
 import hashlib
 import importlib.util
 import marshal
@@ -132,7 +133,11 @@ class _HashedLoader(SourceFileLoader):
                     and int.from_bytes(head[4:8], "little") == _CHECKED_HASH
                     and head[8:] == source_hash
                 ):
-                    return marshal.loads(f.read())
+                    code = marshal.loads(f.read())
+                    # As Python's own loader: a copied tree keeps the path
+                    # it was compiled at, which FlyDSL reads kernels from.
+                    _imp._fix_co_filename(code, self.path)
+                    return code
         except (OSError, ValueError, EOFError, TypeError):
             pass
         code = self.source_to_code(self._data, self.path)

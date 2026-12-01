@@ -1353,14 +1353,14 @@ class FlyDSLAotCache:
         failed would likely fail again, and pay a trace and a compile for
         every key.
         """
+        if fly_env.compile.compile_only:
+            # Another thread's preload has COMPILE_ONLY on for the process.
+            raise _Miss(out_dir, "a preload has COMPILE_ONLY on", passing=True)
         if self._build_failed:
             raise _LaunchBuildFailed(
                 f"not built: a build of {self.name} failed earlier in this "
                 f"process ({self._build_failed})"
             )
-        if fly_env.compile.compile_only:
-            # Another thread's preload has COMPILE_ONLY on for the process.
-            raise _Miss(out_dir, "a preload has COMPILE_ONLY on", passing=True)
         refused = self._runtime_build_refused()
         if refused:
             raise _Miss(out_dir, refused)

@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -577,6 +578,22 @@ def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     del sys.modules["snap_mod_for_test"]
     assert importlib.import_module("snap_mod_for_test").X == 2
     assert path not in source_snapshot.CHANGED
+    # A copy of the tree, pycs included, runs with its own path, which
+    # FlyDSL reads kernel sources from.
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path, copy, ignore=shutil.ignore_patterns("copy"))
+    monkeypatch.setattr(
+        source_snapshot,
+        "_ROOTS",
+        (*source_snapshot._ROOTS, os.path.realpath(copy) + os.sep),
+    )
+    monkeypatch.syspath_prepend(str(copy))
+    del sys.modules["snap_mod_for_test"]
+    moved = importlib.import_module("snap_mod_for_test")
+    assert moved.__file__ == str(copy / "snap_mod_for_test.py")
+    assert moved.__spec__.loader.get_code("snap_mod_for_test").co_filename == str(
+        copy / "snap_mod_for_test.py"
+    )
     # Installing twice adds one recorder.
     source_snapshot.install()
     recorders = [f for f in sys.meta_path if isinstance(f, source_snapshot._Recorder)]

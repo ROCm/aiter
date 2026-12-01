@@ -386,8 +386,8 @@ or loaded (an argument type `export_to_c` does not support) use
 `_JitKernel`, which calls `_run_compiled(exe, *args,
 specialization_key=key)`. Every launch sent to the JIT path, whatever the reason (no entry, a failed load or export, a key the cache cannot store, a launcher it cannot bind, a factory that was reset), logs one error per key with `logger.error`, except a missing entry: the first
 miss it does not build logs one warning that says why it did not build
-(a source changed since it was imported, an earlier build failed, the switch
-is off), and the first build at a launch one that says why the cache had no
+(a source changed since it was imported, the switch is off; after a failed
+build each later miss logs an error instead), and the first build at a launch one that says why the cache had no
 entry (no cache for this fingerprint,
 with the parts that differ from the fingerprints present, recorded in each
 fingerprint directory's `fingerprint.manifest`; nothing built for the
