@@ -140,6 +140,7 @@ def test_problem_round_trips_through_the_legacy_key():
         {"is_ep": True, "has_activation_scales": True},
         {"has_activation_scales": True, "_has_input_activation_scales": True},
         {"_exclude_mxmoe": True},
+        {"_exclude_flydsl_blockscale": True},
         {"is_shuffled": False},
         {"is_shuffled": True, "opus_weights_shuffled": False},
         {"config_file": "/tmp/t.csv", "_disable_inline_sort": True},

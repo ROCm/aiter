@@ -63,6 +63,36 @@ Staged screening can miss a faster pair. Use `full` to check the selected
 kernel, and keep activation limits and stage2 settings consistent across
 tuning, AOT and production; see [MXFP4 settings](../../aiter/aot/flydsl/README.md#mxfp4-activation-and-stage2-settings).
 
+#### `--e2e_tune` and `--ep-size`
+
+`--e2e_tune` times whole `fused_moe` calls instead of single kernels. For every
+shape it times the call with the rows of the output file (when that file does
+not exist yet, with the rows `fused_moe` reads by default), then each
+configuration of the whole-graph FlyDSL backends that supports the shape, and
+writes a row `impl__<backend>__<config>` only where a backend is faster:
+
+- `flydsl_gfx942`: gfx942 BF16, per-token and per-tensor FP8 MoE;
+- `flydsl_gfx942_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU,
+  BF16 output, `model_dim <= 4096`), FlyDSL GateUp + Down in 256-row sorted
+  blocks. Its configs choose how the output is written: `atomic`,
+  `sort_clear` (moe_sorting clears it) or `single_store` (single-route tokens
+  are stored, only the other rows cleared). Its rows also serve expert-parallel
+  calls (`expert_mask`, `num_local_tokens`) and FP8 activations that come with
+  their `a1_scale`.
+
+With `--ep-size N`, every timed call runs on rank 0 of N-way expert parallelism:
+`token` is the dispatch buffer row count, `expert` the local expert count, and
+only the received rows (`num_local_tokens`) are checked. To compare against
+tuned asm/CK kernels, first tune the shapes without `--e2e_tune` into the same
+output file, then run `--e2e_tune` with `--all`:
+
+```bash
+python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py \
+  -i <untuned.csv> -o <tuned.csv>
+python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py \
+  -i <untuned.csv> -o <tuned.csv> --e2e_tune --ep-size 8 --all
+```
+
 #### `--last`
 - **Type**: Flag (boolean)
 - **Default**: `False`

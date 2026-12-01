@@ -60,7 +60,7 @@ from aiter.jit.core import (
     AITER_ROOT_DIR,
     get_asm_dir,
 )
-from aiter.jit.utils.chip_info import get_gfx, gfx_from_cu_num
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -1037,7 +1037,10 @@ class FmoeTuner(TunerCommon):
             "amd_moe_bench_share/bench_moe.py, and only rank 0's local routes "
             "are computed, laid out as op_tests/test_moe_ep.py --ep-mode real "
             "does. Tunes flydslv2 only, or with --mxfp4-flydsl MXMOE GEMM1 "
-            "with atomic/reduce layout GEMM2. 0 (default) keeps the dense data.",
+            "with atomic/reduce layout GEMM2, or with --e2e_tune times the "
+            "whole fused_moe call (expert_mask, num_local_tokens) of the "
+            "baseline and of the whole-graph rows. 0 (default) keeps the "
+            "dense data.",
         )
         self.parser.add_argument(
             "--ep-seed",
@@ -1081,10 +1084,10 @@ class FmoeTuner(TunerCommon):
             self.parser.error("--ep-size must be >= 0")
         if args.ep_seed and not args.ep_size:
             self.parser.error("--ep-seed requires --ep-size")
-        if args.ep_size and (args.grouped_gemm or args.e2e_tune):
+        if args.ep_size and args.grouped_gemm:
             self.parser.error(
-                "--ep-size applies to the default fmoe tuner and --mxfp4-flydsl "
-                "only, not --grouped-gemm / --e2e_tune"
+                "--ep-size applies to the default fmoe tuner, --mxfp4-flydsl "
+                "and --e2e_tune only, not --grouped-gemm"
             )
         if getattr(args, "fast_scan", False) and not self.SUPPORTS_FAST_SCAN:
             self.parser.error("--fast-scan requires --mxfp4-flydsl")
@@ -5393,6 +5396,8 @@ class FmoeTuner(TunerCommon):
 
         if target_fused_moe is None:
             target_fused_moe = fused_moe
+        # Only the e2e tuner times the EP call; the other benchmarks keep dense data.
+        ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
         results = []
         for i in range(len(untunedf)):
@@ -5591,8 +5596,28 @@ class FmoeTuner(TunerCommon):
                 w1_qt_fmoe.is_shuffled = True
                 w2_qt_fmoe.is_shuffled = True
 
-                score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                # e2e tuning with --ep-size times the whole EP call: rank 0's
+                # routes over the global experts, expert_mask and the received
+                # row count; rows past it are unspecified and not compared.
+                ep_kwargs = {}
+                ref_topk_ids = None
+                valid_rows = token
+                if ep_size:
+                    (
+                        topk_weights,
+                        topk_ids,
+                        ref_topk_ids,
+                        expert_mask,
+                        num_local_tokens,
+                    ) = _ep_route(hidden, expert, topk, ep_size, args.ep_seed)
+                    ep_kwargs = {
+                        "expert_mask": expert_mask,
+                        "num_local_tokens": num_local_tokens,
+                    }
+                    valid_rows = int(num_local_tokens.item())
+                else:
+                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
+                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -5655,6 +5680,7 @@ class FmoeTuner(TunerCommon):
                     w1_scale=w1_scale_fmoe,
                     w2_scale=w2_scale_fmoe,
                     dtype=dtype,
+                    **ep_kwargs,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
                 )
@@ -5671,7 +5697,7 @@ class FmoeTuner(TunerCommon):
                     w1_qt_ref,
                     w2_qt_ref,
                     topk_weights,
-                    topk_ids,
+                    topk_ids if ref_topk_ids is None else ref_topk_ids,
                     a1_scale=a1_scale,
                     w1_scale=w1_scale,
                     w2_scale=w2_scale,
@@ -5681,6 +5707,7 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
+                out, ref = out[:valid_rows], ref[:valid_rows]
                 if not _all_finite(out) or not _all_finite(ref):
                     diag = tensor_compare_diagnostics(ref, out)
                     status = f"error:nonfinite output or reference; {diag}"
@@ -6898,6 +6925,90 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
+    @staticmethod
+    def _flydsl_blockscale_e2e_candidates():
+        """e2e candidates of the gfx942 FP8 block-scale whole-MoE backend
+        (aiter.ops.flydsl.fused_moe_blockscale_gfx942) for per_1x128 FP8
+        SiLU rows with BF16 output."""
+        if get_gfx_runtime() != "gfx942":
+            return []
+        from functools import partial
+
+        from aiter.ops.flydsl import fused_moe_blockscale_gfx942 as blockscale
+
+        def eligible(row):
+            q_type = eval(str(row["q_type"]))
+            return (
+                q_type in (QuantType.per_1x128, QuantType.per_128x128)
+                and eval(str(row["act_type"])) == ActivationType.Silu
+                and eval(str(row["dtype"])) == dtypes.bf16
+                and dtypes.normalize_fp8_dtype(eval(str(row["q_dtype_a"])))
+                == dtypes.fp8
+                and dtypes.normalize_fp8_dtype(eval(str(row["q_dtype_w"])))
+                == dtypes.fp8
+                and bool(row["use_g1u1"])
+                and not bool(row["doweight_stage1"])
+                and blockscale.shape_unsupported_reason(
+                    int(row["token"]),
+                    int(row["model_dim"]),
+                    int(row["inter_dim"]),
+                    int(row["topk"]),
+                    int(row["expert"]),
+                )
+                is None
+            )
+
+        def target(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            expert_mask=None,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.No,
+            doweight_stage1=False,
+            w1_scale=None,
+            w2_scale=None,
+            num_local_tokens=None,
+            moe_sorting_dispatch_policy=0,
+            dtype=None,
+            config_string="",
+            swiglu_limit=None,
+            beta=None,
+            linear_beta=None,
+        ):
+            del activation, quant_type, dtype, beta, linear_beta
+            if doweight_stage1 or swiglu_limit:
+                raise NotImplementedError(
+                    "gfx942 FlyDSL FP8 block-scale tuning does not support "
+                    "doweight_stage1 or swiglu_limit"
+                )
+            return blockscale.run_flydsl_moe_blockscale_gfx942(
+                hidden_states,
+                w1,
+                w2,
+                topk_weight,
+                topk_ids,
+                w1_scale,
+                w2_scale,
+                expert_mask=expert_mask,
+                num_local_tokens=num_local_tokens,
+                moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+                config_string=config_string,
+            )
+
+        return [
+            (
+                blockscale.IMPL_NAME,
+                config_string,
+                blockscale.SORT_BLOCK_M,
+                partial(target, config_string=config_string),
+                eligible,
+            )
+            for config_string in blockscale.get_tune_space()
+        ]
+
     def e2e_tune(self, args):
         """
         Choosing best kernels based on (stage1_us + stage2_us) or (single_stage_us)
@@ -6912,10 +7023,13 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
+        # Without the output file yet the baseline is what fused_moe runs today:
+        # a missing table would fail every baseline and admit any candidate.
+        out_file = self.get_out_file(args.tune_file)
         results_base = self._run_config_for_shapes(
             args,
             self.untunedf,
-            config_file=self.get_out_file(args.tune_file),
+            config_file=out_file if os.path.exists(out_file) else None,
         )
         better_kernels = {}
 
@@ -6985,25 +7099,46 @@ class FmoeTuner(TunerCommon):
         YELLOW = "\033[1;33m"
         RED = "\033[0;31m"
         END = "\033[0m"
+        # (impl name, config, block_m, target, row filter) of every candidate.
+        candidates = []
         for config_string in get_tune_space():
             config = Config.from_string(config_string)
+
+            def eligible(row, config=config):
+                return (
+                    not bool(row["doweight_stage1"])
+                    and config.unsupported_reason(
+                        _Problem(
+                            batch=int(row["token"]),
+                            experts=int(row["expert"]),
+                            gateup_dim=int(row["inter_dim"]) * 2,
+                            hidden_dim=int(row["model_dim"]),
+                            model_dim=int(row["model_dim"]),
+                            inter_dim=int(row["inter_dim"]),
+                            topk=int(row["topk"]),
+                            quant_type=(
+                                "no" if row["q_type"] == str(QuantType.No) else ""
+                            ),
+                        )
+                    )
+                    is None
+                )
+
+            candidates.append(
+                (
+                    "flydsl_gfx942",
+                    config_string,
+                    config.BLOCK_M,
+                    partial(target_fused_moe, config_string=config_string),
+                    eligible,
+                )
+            )
+        candidates += self._flydsl_blockscale_e2e_candidates()
+        for impl_name, config_string, block_m, target, eligible in candidates:
             eligible_indices = [
                 position
                 for position, (_, row) in enumerate(self.untunedf.iterrows())
-                if not bool(row["doweight_stage1"])
-                and config.unsupported_reason(
-                    _Problem(
-                        batch=int(row["token"]),
-                        experts=int(row["expert"]),
-                        gateup_dim=int(row["inter_dim"]) * 2,
-                        hidden_dim=int(row["model_dim"]),
-                        model_dim=int(row["model_dim"]),
-                        inter_dim=int(row["inter_dim"]),
-                        topk=int(row["topk"]),
-                        quant_type=("no" if row["q_type"] == str(QuantType.No) else ""),
-                    )
-                )
-                is None
+                if eligible(row)
             ]
             if not eligible_indices:
                 continue
@@ -7012,9 +7147,7 @@ class FmoeTuner(TunerCommon):
             try:
                 results_cur = self.run_config(
                     args,
-                    target_fused_moe=partial(
-                        target_fused_moe, config_string=config_string
-                    ),
+                    target_fused_moe=target,
                     config_string=config_string,
                 )
             except Exception as e:  # noqa: BLE001
@@ -7022,14 +7155,11 @@ class FmoeTuner(TunerCommon):
                 continue
             finally:
                 self.untunedf = all_untunedf
-            block_m = config.BLOCK_M
             ksplit = 0
             run_1stage = 0
             err1 = "0%"
             err2 = "0%"
-            kernelName1 = make_fused_moe_impl_kernel_name(
-                "flydsl_gfx942", config_string
-            )
+            kernelName1 = make_fused_moe_impl_kernel_name(impl_name, config_string)
             kernelName2 = ""
             xbf16 = 0
             for result_index, i in enumerate(eligible_indices):

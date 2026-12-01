@@ -1241,6 +1241,25 @@ def fused_moe_(
     )
 
 
+# Tuned rows of the gfx942 FP8 block-scale FlyDSL whole-MoE backend
+# (aiter.ops.flydsl.fused_moe_blockscale_gfx942).
+_FLYDSL_BLOCKSCALE_KERNEL_PREFIX = "impl__flydsl_gfx942_blockscale__"
+_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.fused_moe_blockscale_gfx942"
+
+
+def _is_flydsl_blockscale_metadata(metadata) -> bool:
+    implementation = getattr(metadata.full_impl, "implementation", None)
+    return getattr(implementation, "__module__", None) == _FLYDSL_BLOCKSCALE_MODULE
+
+
+@functools.cache
+def _warn_flydsl_blockscale_fallback(reason: str) -> None:
+    logger.warning(
+        "[fused_moe] the tuned gfx942 FlyDSL FP8 block-scale MoE cannot run this "
+        f"call ({reason}); using default heuristics"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values, the get_2stage_cfgs key and the launches, in
 # aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
@@ -1611,7 +1630,9 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False):
+    def _resolve_metadata(
+        disable_inline_sort=False, exclude_mxmoe=False, exclude_flydsl_blockscale=False
+    ):
         metadata = get_2stage_cfgs(
             get_padded_M(config_M),
             model_dim,
@@ -1641,6 +1662,7 @@ def _fused_moe_impl(
             config_file=_metadata_config_file,
             _disable_inline_sort=disable_inline_sort,
             _exclude_mxmoe=exclude_mxmoe,
+            _exclude_flydsl_blockscale=exclude_flydsl_blockscale,
             q_dtype_a2=quant_dtype_a2,
             input_dtype=hidden_states.dtype,
             has_stage2_scatter=stage2_scatter is not None,
@@ -1691,6 +1713,30 @@ def _fused_moe_impl(
                 raise NotImplementedError(
                     f"No fallback backend supports block_size_M={block_size_M}; "
                     f"resolved backend requires block_m={metadata.block_m}"
+                )
+        if _is_flydsl_blockscale_metadata(metadata):
+            # The tuned row covers a token bucket; this call's own sizes and
+            # layouts may still be out of the backend's reach.
+            from aiter.ops.flydsl.fused_moe_blockscale_gfx942 import (
+                call_unsupported_reason,
+            )
+
+            reason = call_unsupported_reason(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                a1_scale,
+                topk_ids,
+                num_local_tokens,
+                block_size_M,
+            )
+            if reason is not None:
+                _warn_flydsl_blockscale_fallback(reason)
+                metadata = _resolve_metadata(
+                    disable_inline_sort=bool(herd_topk),
+                    exclude_flydsl_blockscale=True,
                 )
         if herd_topk and (
             metadata.flat or metadata.output_aux or metadata.full_impl is not None
@@ -1819,6 +1865,7 @@ def _fused_moe_impl(
             q_dtype_w=q_dtype_w,
             w1_global_scale=w1_global_scale,
             w2_global_scale=w2_global_scale,
+            output=output,
         )
         full_call = functools.partial(metadata.full_impl, request)
         # NOTE: aiter.moev2 is under active development (MoE v2 migration, not
@@ -4585,6 +4632,7 @@ def get_2stage_cfgs(
     _exclude_mxmoe=False,
     _has_input_activation_scales=False,
     has_global_scale=False,
+    _exclude_flydsl_blockscale=False,
 ):
     gate_mode = GateMode(gate_mode)
     if q_dtype_w == dtypes.fp4x2 and has_global_scale:
@@ -5168,7 +5216,53 @@ def get_2stage_cfgs(
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
-    if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+    # The FP8 block-scale backend also takes EP, num_local_tokens and FP8 input
+    # with its a1_scale, which the other whole-graph rows decline.
+    flydsl_blockscale_row = full_impl is not None and kernel_name1.startswith(
+        _FLYDSL_BLOCKSCALE_KERNEL_PREFIX
+    )
+    if flydsl_blockscale_row:
+        from aiter.ops.flydsl.fused_moe_blockscale_gfx942 import (
+            dispatch_unsupported_reason,
+        )
+
+        if _exclude_flydsl_blockscale:
+            unsupported = "excluded for this invocation"
+        else:
+            unsupported = dispatch_unsupported_reason(
+                gfx=gfx,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                expert=expert,
+                topk=topk,
+                dtype=dtype,
+                q_dtype_a=q_dtype_a,
+                q_dtype_w=q_dtype_w,
+                q_type=q_type,
+                use_g1u1=use_g1u1,
+                activation=activation,
+                doweight_stage1=doweight_stage1,
+                weights_shuffled=weights_shuffled,
+                has_bias=has_stage1_bias or has_stage2_bias,
+                input_dtype=input_dtype,
+                has_stage2_scatter=has_stage2_scatter,
+                has_a1_scale=_has_input_activation_scales,
+                has_a2_scale=has_activation_scales and not _has_input_activation_scales,
+                hidden_pad=hidden_pad,
+                intermediate_pad=intermediate_pad,
+                gate_mode_is_separated=gate_mode is GateMode.SEPARATED
+                and gate_up_interleave is not True,
+                swiglu_limit_active=_swiglu_limit_is_active(swiglu_limit),
+            )
+        if unsupported is not None:
+            cfg = None
+            full_impl = None
+            flydsl_blockscale_row = False
+            logger.warning(
+                f"[fused_moe] discarding FlyDSL FP8 block-scale config for {keys}: "
+                f"unsupported {unsupported}; using default heuristics"
+            )
+    elif full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
@@ -5229,7 +5323,7 @@ def get_2stage_cfgs(
         kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", flydsl_config)
         full_impl = resolve_fused_moe_impl(kernel_name1)
         cfg = {"block_m": int(flydsl_config.split("_", 1)[0]), "ksplit": 0}
-    if is_ep and full_impl is not None:
+    if is_ep and full_impl is not None and not flydsl_blockscale_row:
         cfg = None
         full_impl = None
     if full_impl is not None:
