@@ -30,7 +30,8 @@ segment is off by whole terms of a tile, far above DOT_EPS at the sizes checked 
 ``main()`` first runs the correctness cases the sweep does not reach (empty groups, row counts
 that are not a multiple of the 256-row tile, in-place accumulation, an explicit split, a group
 of 32768 segments, the plan kernels launched back to back, the host layout checks with
-check_layout=True, the launcher's shape limits) and then the perf sweep, one
+check_layout=True, the plan kernels' traps on an illegal layout without it (child processes),
+the launcher's shape limits) and then the perf sweep, one
 markdown table per pass. A weight ``W [N, K]`` gives the three GEMMs of a layer:
 
     fwd    M_e x N x K     a [G M_e, K], b [G, N, K]
@@ -45,6 +46,10 @@ Usage:
 
 import argparse
 import itertools
+import os
+import resource
+import subprocess
+import sys
 
 import pandas as pd
 import torch
@@ -531,7 +536,7 @@ def check_layout_validation():
         "32-bit offsets", _check_k_grouped_layout, layout([383, 384]), 1024, 383, False
     )
 
-    # an out-of-place fp32 split whose layout overruns R (unchecked: the plan kernel traps)
+    # an out-of-place fp32 split whose layout overruns R (unchecked: check_layout_traps)
     r_total, m, n = 1024, 256, 256
     a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
     a_scale, b_scale = rand_e8m0(r_total // ALIGN, m), rand_e8m0(r_total // ALIGN, n)
@@ -567,6 +572,72 @@ def check_layout_validation():
     )
     torch.cuda.synchronize()
     assert bool((d == 777.0).all()) and bool((d16 == 777.0).all())
+
+
+# A layout outside the contract traps in the plan kernel, which fails the process: every case runs
+# in a child process (this file with --trap-case). The "valid" cases are the controls: the same
+# launch returns when only the layout is legal.
+_M_TRAP_LAYOUTS = {
+    "m_valid": [0] * 100 + [-1] * 28 + [2] * 128 + [1] * 128,
+    "m_id_past_g": [0] * 128 + [3] * 128 + [1] * 128,
+    "m_start_off_128": [0] * 100 + [1] * 156 + [2] * 128,
+    "m_resumed_after_pad": [0] * 100 + [-1] + [0] * 27 + [1] * 256,
+    "m_two_runs": [0] * 128 + [1] * 128 + [0] * 128,
+}
+_K_TRAP_LAYOUTS = {
+    "k_valid": [512, 512],
+    "k_no_split_valid": [500, 512],
+    "k_past_r": [1024, 640],
+    "k_past_r_no_split": [600, 512],
+}
+TRAP_CASES = [*_M_TRAP_LAYOUTS, *_K_TRAP_LAYOUTS]
+
+
+def run_trap_case(case):
+    """One unchecked launch of a trap case (the child process of check_layout_traps)."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if case in _M_TRAP_LAYOUTS:
+        layout = torch.tensor(_M_TRAP_LAYOUTS[case], dtype=torch.int32, device=DEV)
+        for kind in ("nt", "nn"):
+            a, a_scale, b, b_scale = m_grouped_inputs(kind, [128] * 3, 256, 128)
+            d = torch.empty(384, 256, dtype=dtypes.bf16, device=DEV)
+            _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout)
+            torch.cuda.synchronize()
+    else:  # R = 1024 rows: an fp32 split, or bf16 (no split)
+        r_total, m, n = 1024, 256, 256
+        a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
+        a_scale = rand_e8m0(r_total // ALIGN, m)
+        b_scale = rand_e8m0(r_total // ALIGN, n)
+        layout = torch.tensor(_K_TRAP_LAYOUTS[case], dtype=torch.int32, device=DEV)
+        split = "no_split" not in case
+        d = torch.empty(2, m, n, dtype=_DT["fp32" if split else "bf16"], device=DEV)
+        k_grouped_fp8_blockscale_gemm_tn_contiguous(
+            a, a_scale, b, b_scale, d, layout, seg_len=512 if split else None
+        )
+        torch.cuda.synchronize()
+
+
+def check_layout_traps():
+    """Without check_layout a layout outside the contract fails the process (the plan kernel traps:
+    the runtime aborts, or the next launch raises a HIP launch failure) instead of computing the
+    wrong rows; a legal layout returns."""
+    for case in TRAP_CASES:
+        child = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--trap-case", case],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if case.endswith("_valid"):
+            assert child.returncode == 0, f"{case}: {child.stderr[-2000:]}"
+            continue
+        trapped = (
+            "HSA_STATUS_ERROR_EXCEPTION" in child.stderr
+            or "launch failure" in child.stderr
+        )
+        assert (
+            child.returncode != 0 and trapped
+        ), f"{case}: exit {child.returncode}, no trap: {child.stderr[-2000:]}"
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +792,13 @@ def main():
         choices=["fwd", "fwd_masked", "dgrad", "wgrad"],
         help="which GEMMs of the layer to sweep",
     )
+    parser.add_argument(
+        "--trap-case", choices=TRAP_CASES, default=None, help=argparse.SUPPRESS
+    )
     args = parser.parse_args()
+    if args.trap_case is not None:
+        run_trap_case(args.trap_case)
+        return
 
     check_m_grouped_edges()
     check_m_grouped_masked()
@@ -729,6 +806,7 @@ def main():
     check_k_grouped_many_segments()
     check_repeated_launches()
     check_layout_validation()
+    check_layout_traps()
     check_launcher_limits()
     aiter.logger.info("opus FP8 blockscale grouped GEMM: correctness cases passed")
 
