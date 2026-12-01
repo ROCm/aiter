@@ -68,8 +68,8 @@ BATCH_INVARIANT_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
 BATCH_INVARIANT_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
 # N % 256 != 0. On 256 CUs the heuristic picked full_tile_N kernels in this M sweep
 # before it skipped them: at N=2176, 192x256 from M=4128, and without the persistent
-# kernel 224x256 from 5472 and 256x256 from 6304. At K = 256 a split is one K slice.
-N_TAIL_NK = ((2112, 1024, 0), (2176, 1024, 0), (2240, 1024, 0), (2112, 256, 1))
+# kernel 224x256 from 5472 and 256x256 from 6304.
+N_TAIL_NK = ((2112, 1024), (2176, 1024), (2240, 1024))
 N_TAIL_M = tuple(range(32, 16385, 32))
 pd.set_option("display.max_columns", 30)
 pd.set_option("display.width", 1000)
@@ -535,7 +535,7 @@ def test_gemm_batch_invariant(dtype, N, K):
 
 
 @benchmark()
-def test_gemm_n_tail(dtype, N, K, log2_k_split):
+def test_gemm_n_tail(dtype, N, K):
     """At N % 256 != 0 the asm heuristic, with and without the persistent kernel,
     picks for every M a kernel that stores nothing past column N and gets the
     product right. A full_tile_N kernel stores the whole last N tile, so by name
@@ -547,13 +547,11 @@ def test_gemm_n_tail(dtype, N, K, log2_k_split):
         a = args(M)
         for allow_ps in (True, False):
             buf = torch.full(((M + 31) // 32 * 32, N + 512), float("nan"), dtype=dtype)
-            aiter.gemm_a4w4_asm(
-                *a, buf[:, :N], log2_k_split=log2_k_split, allow_ps=allow_ps
-            )
+            aiter.gemm_a4w4_asm(*a, buf[:, :N], log2_k_split=0, allow_ps=allow_ps)
             past_N = int((~buf[:, N:].isnan()).sum())
             wrong = int(((buf[:M, :N].float() - ref[:M]).abs() > tol).sum())
             assert past_N == 0 and wrong == 0, (
-                f"M={M} N={N} K={K} log2_k_split={log2_k_split} allow_ps={allow_ps}: "
+                f"M={M} N={N} K={K} allow_ps={allow_ps}: "
                 f"{past_N} stores past column N, {wrong} wrong"
             )
 
@@ -562,13 +560,13 @@ def test_gemm_n_tail(dtype, N, K, log2_k_split):
     for kn in _asm_f4_kernels():
         if not kn.full_tile_N or N % kn.tile_N == 0:
             continue
-        # log2_k_split=1 on a splitK=0 kernel still runs one K slice
+        # a splitK=0 kernel ignores log2_k_split
         for split in (0,) if kn.splitK else (0, 1):
             out = torch.empty(256, N, dtype=dtype)
             try:
                 aiter.gemm_a4w4_asm(*a, out, kn.knl_name, log2_k_split=split)
             except RuntimeError as e:
-                assert "needs N %" in str(e), str(e)
+                assert "not supported without split K" in str(e), str(e)
                 refused += 1
             else:
                 raise AssertionError(f"{kn.knl_name} ran at N={N} log2_k_split={split}")
@@ -845,9 +843,9 @@ def main():
 
     df = pd.DataFrame(
         [
-            test_gemm_n_tail(dtype, n, k, s)
+            test_gemm_n_tail(dtype, n, k)
             for dtype in args.dtype
-            for n, k, s in N_TAIL_NK
+            for n, k in N_TAIL_NK
         ]
     )
     aiter.logger.info(

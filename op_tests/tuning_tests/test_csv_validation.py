@@ -213,7 +213,7 @@ class TestCSVValidation(unittest.TestCase):
 
     def test_a4w4_full_tile_N_rows_launch(self):
         """asm_gemm_a4w4.cu refuses a full_tile_N f4gemm kernel at N % tile_N != 0
-        with one K slice, so no tuned row may name one there."""
+        without split K, so no tuned row may name one there."""
         full_tile_N = {}
         hsa_dir = os.path.join(AITER_ROOT, "hsa")
         for gfx in os.listdir(hsa_dir):
@@ -223,7 +223,7 @@ class TestCSVValidation(unittest.TestCase):
             df = pd.read_csv(path, comment="#")
             if "full_tile_N" in df.columns:
                 for r in df[df["full_tile_N"] == 1].itertuples():
-                    full_tile_N[(gfx, r.knl_name)] = r.tile_N
+                    full_tile_N[(gfx, r.knl_name)] = (r.tile_N, r.splitK)
         self.assertTrue(full_tile_N, "no f4gemm kernel is marked full_tile_N")
         refused = []
 
@@ -234,17 +234,15 @@ class TestCSVValidation(unittest.TestCase):
                 path = os.path.join(root, filename)
                 df = pd.read_csv(path)
                 for index, row in df.iterrows():
-                    tile_N = full_tile_N.get((row["gfx"], str(row["kernelName"])))
-                    if tile_N is None or row["N"] % tile_N == 0:
+                    kernel = full_tile_N.get((row["gfx"], str(row["kernelName"])))
+                    if kernel is None or row["N"] % kernel[0] == 0:
                         continue
-                    # k_slices in asm_gemm_a4w4.cu
-                    K, split = int(row["K"]), 1 << int(row["splitK"])
-                    k_per_tg = (K // split + 255) // 256 * 256
-                    if (K + k_per_tg - 1) // k_per_tg == 1:
+                    # a splitK=0 kernel ignores the row's splitK
+                    if row["splitK"] == 0 or kernel[1] == 0:
                         relative_path = os.path.relpath(path, AITER_ROOT)
                         refused.append(
                             f"{relative_path}:{index + 2}: M={row['M']} N={row['N']} "
-                            f"K={K} splitK={row['splitK']} {row['kernelName']}"
+                            f"K={row['K']} splitK={row['splitK']} {row['kernelName']}"
                         )
 
         self.assertFalse(

@@ -93,18 +93,10 @@ static bool ps_supported(const f4gemmConfig& cfg,
            N * b_row < lim && int64_t(cfg.tile_M) * out->stride(0) * 2 < lim / 2;
 }
 
-// Workgroups along K of a split-K launch: K / split, rounded up to 256, per workgroup
-static int k_slices(int K, int split)
+// full_tile_N kernels store the whole last N tile; split K adds it into the zeroed output instead
+static bool full_tile_N_ok(const f4gemmConfig& cfg, int64_t N, bool split_k)
 {
-    int k_per_tg = (K / split + 255) / 256 * 256;
-    return (K + k_per_tg - 1) / k_per_tg;
-}
-
-// full_tile_N kernels store the whole last N tile; at N % tile_N != 0 the extra (zero) columns
-// overwrite the next row unless split K accumulates them into a zeroed output.
-static bool full_tile_N_ok(const f4gemmConfig& cfg, int64_t N, int slices)
-{
-    return !cfg.full_tile_N || N % cfg.tile_N == 0 || slices > 1;
+    return !cfg.full_tile_N || N % cfg.tile_N == 0 || split_k;
 }
 
 static CFG* get_cfg(AiterDtype inp_dtype, AiterDtype out_dtype)
@@ -135,9 +127,6 @@ std::tuple<std::string, int> get_heuristic_kernel(int M,
                                                   bool ps_ok,
                                                   CFG* cfgs)
 {
-    // A split with one K slice is no split, so the non-split kernels may take it
-    if(log2_k_split > 0 && k_slices(K, 1 << log2_k_split) == 1)
-        log2_k_split = 0;
     hipDevice_t dev;
     hipDeviceProp_t dev_prop;
     HIP_CALL(hipGetDevice(&dev));
@@ -182,7 +171,7 @@ std::tuple<std::string, int> get_heuristic_kernel(int M,
                 for(auto& splitK : splitK_list)
                 {
                     // Workaround until full_tile_N kernels mask stores at N: see full_tile_N_ok
-                    if(!full_tile_N_ok(cfg, N, k_slices(K, splitK)))
+                    if(!full_tile_N_ok(cfg, N, splitK > 1))
                         continue;
                     int tg_num_M         = (M + cfg.tile_M - 1) / cfg.tile_M;
                     int tg_num_N         = (N + cfg.tile_N - 1) / cfg.tile_N;
@@ -342,25 +331,30 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
             args.log2_k_split = selectedksplit;
             int k_num         = 1 << args.log2_k_split;
             AITER_CHECK(Kdim % k_num == 0, __func__, " Kdim % (1 << args.log2_k_split) != 0 !");
+            auto k_slices = [&](int split) {
+                int k_per_tg = Kdim / split;
+                k_per_tg     = ((k_per_tg + 256 - 1) / 256) * 256;
+                return (Kdim + k_per_tg - 1) / k_per_tg;
+            };
             // ps=1 kernels drop K slices until each work item has a CU; same rule here
             const int64_t tiles = int64_t((Mdim + SUBM - 1) / SUBM) * ((Ndim + SUBN - 1) / SUBN);
-            while(cfg.ps && k_num > 1 && tiles * k_slices(Kdim, k_num) > num_cu)
+            while(cfg.ps && k_num > 1 && tiles * k_slices(k_num) > num_cu)
             {
                 k_num /= 2;
                 --args.log2_k_split;
             }
-            gdz = k_slices(Kdim, k_num);
+            if(k_num > 1)
+                hipMemsetAsync(out->ptr, 0, out->numel() * out->element_size(), stream);
+            gdz = k_slices(k_num);
         }
-        AITER_CHECK(full_tile_N_ok(cfg, Ndim, gdz),
+        AITER_CHECK(full_tile_N_ok(cfg, Ndim, args.log2_k_split > 0),
                     __func__,
                     " ",
                     kname,
-                    ": stores the whole last N tile, needs N % ",
+                    ": stores the whole last N tile, N % ",
                     SUBN,
-                    " == 0 or split K, got N = ",
+                    " != 0 not supported without split K, got N = ",
                     Ndim);
-        if(args.log2_k_split > 0)
-            hipMemsetAsync(out->ptr, 0, out->numel() * out->element_size(), stream);
 
         impl_ptr =
             &impl_ptr_map.get_or_create(name, [&]() { return AiterAsmKernel(name, co_name); });
