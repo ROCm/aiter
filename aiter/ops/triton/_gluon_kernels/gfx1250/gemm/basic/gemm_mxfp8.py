@@ -2359,7 +2359,7 @@ def _sliced_final_wmma_store(
         _epi_slice(a11, cur_A, cur_AS, b11, s11, c_bufs, c3_desc, 3, off_m, off_n3, Q, CTAS_N, wmma_acc_layout, dot_b_layout, b_scale_layout_epi, A_FMT, B_FMT)  # fmt: skip
 
 
-_gemm_mxfp8_preshuffle_repr = make_kernel_repr(
+_gemm_mxfp8_preshuffle_base_repr = make_kernel_repr(
     "_gemm_mxfp8_preshuffle_gfx1250_kernel",
     [
         "BLOCK_SIZE_M",
@@ -2370,6 +2370,38 @@ _gemm_mxfp8_preshuffle_repr = make_kernel_repr(
         "num_ctas",
     ],
 )
+
+
+def _gemm_mxfp8_preshuffle_repr(specialization):
+    # NUM_KSPLIT only in split-K names: unsplit kernels keep their names.
+    name = _gemm_mxfp8_preshuffle_base_repr(specialization)
+    splits = specialization.constants.get("NUM_KSPLIT", 1)
+    return name if splits in (None, 1) else f"{name}_NUM_KSPLIT_{splits}"
+
+
+@gluon.jit
+def _splitk_arrive(cnt_ptr, NUM_WARPS: gl.constexpr):
+    """Count this CTA in its tile's counter (one device-scope add, from lane 0 of
+    wave 0) and return the count before it, the same value in every lane. The
+    caller has completed its partial stores (s_wait_storecnt + barrier)."""
+    L: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0])
+    lanes = gl.arange(0, 32, layout=gl.SliceLayout(0, L))
+    waves = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L))
+    zero = waves[:, None] * 0 + lanes[None, :] * 0
+    lead = (waves[:, None] + lanes[None, :]) == 0
+    old = gl.atomic_add(cnt_ptr + zero, zero + 1, mask=lead, sem="relaxed", scope="gpu")
+    return gl.max(gl.max(gl.where(lead, old, 0), axis=1), axis=0)
+
+
+@gluon.jit
+def _splitk_reset(cnt_ptr, NUM_WARPS: gl.constexpr):
+    """Zero the tile's counter for the next launch (lane 0 of wave 0)."""
+    L: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0])
+    lanes = gl.arange(0, 32, layout=gl.SliceLayout(0, L))
+    waves = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L))
+    zero = waves[:, None] * 0 + lanes[None, :] * 0
+    lead = (waves[:, None] + lanes[None, :]) == 0
+    gl.atomic_xchg(cnt_ptr + zero, zero, mask=lead, sem="relaxed", scope="gpu")
 
 
 @gluon.jit(repr=_gemm_mxfp8_preshuffle_repr)
@@ -2424,7 +2456,33 @@ def _gemm_mxfp8_preshuffle_kernel(
     b_scale_layout_epi: gl.constexpr = None,
     shared_C_epi: gl.constexpr = None,
     b_scale_layout4: gl.constexpr = None,
+    res_ptr=None,
+    ssq_ptr=None,
+    stride_res_m=0,
+    stride_ssq_m=0,
+    RES_SSQ: gl.constexpr = 0,
+    RES_EARLY: gl.constexpr = 0,
+    XCD_TILES: gl.constexpr = 1,
+    NUM_KSPLIT: gl.constexpr = 1,
+    ws_ptr=None,
+    cnt_ptr=None,
+    k_split=0,
 ):
+    # RES_SSQ (ATOM_FOLD_POSTNORM, the post-attention RMSNorm folded away): the epilogue adds the bf16
+    # residual (fp32 add of the bf16-rounded GEMM output, as _gluon_fused_rms_kernel), stores the sum
+    # rounded to c's dtype as c, and stores the row's fp32 sum of squares over this tile's columns
+    # (unrounded sum, as the norm) at ssq[row, tile_n]. The consumer (the fold D router kernel) applies
+    # the norm. One CTA a tile (num_ctas == 1), EPI_SPLIT == 1.
+    # RES_EARLY: the residual tile is loaded before the K loop (its latency hides under the weight stream).
+    # XCD_TILES > 1: XCD_TILES consecutive N tiles run on one XCD, so the 256 B lines of the output / residual rows
+    # that narrow tiles share are written / read through one L2 (workgroups go round robin over the 8 XCDs in
+    # dispatch order). Both change only which program does what and when: bitwise.
+    # Split-K (NUM_KSPLIT > 1): program pid runs K range [s, s + 1) * k_split
+    # (s = pid % NUM_KSPLIT; k_split a multiple of BLOCK_SIZE_K) of output tile
+    # pid // NUM_KSPLIT and stores its fp32 partial to ws_ptr (tile, s). The tile's
+    # last program to arrive (cnt_ptr[tile], device scope) sums the partials in
+    # split order, stores the output and zeroes the counter. No program waits on
+    # another, and the result does not depend on which program arrives last.
     # async_wait counts TDM ops in flight. The compiler fuses each stage's four
     # copies into one op (two with 2 warps, which fuse in pairs).
     if num_warps == 2:
@@ -2502,6 +2560,24 @@ def _gemm_mxfp8_preshuffle_kernel(
 
     pid = gl.program_id(axis=0)
     tiles_n = gl.cdiv(N, BLOCK_SIZE_N)
+    if NUM_KSPLIT > 1:
+        # a tile's splits on consecutive pids: one L2 half for NUM_KSPLIT <= 4
+        gl.static_assert(num_ctas == 1)
+        gl.static_assert(EPI_SPLIT == 1)
+        split = pid % NUM_KSPLIT
+        pid = pid // NUM_KSPLIT
+    tile_id = pid
+
+    if XCD_TILES > 1:
+        # within full groups of 8 * XCD_TILES programs: program p -> tile (p % 8) * XCD_TILES + p // 8
+        GRP: gl.constexpr = 8 * XCD_TILES
+        g0 = (pid // GRP) * GRP
+        q = pid - g0
+        pid = gl.where(
+            g0 + GRP <= gl.cdiv(M, BLOCK_SIZE_M) * tiles_n,
+            g0 + (q % 8) * XCD_TILES + q // 8,
+            pid,
+        )
 
     if GROUP_M == 1:
         tile_m = pid // tiles_n
@@ -2515,26 +2591,63 @@ def _gemm_mxfp8_preshuffle_kernel(
         tile_m = first_m + (pid % group_size) % gm
         tile_n = (pid % group_size) // gm
 
-    K_bytes = K_elems // ELEMS_PER_BYTE
+    if NUM_KSPLIT > 1:
+        # this split's K range: the descriptors start at k_lo and end at k_lo + K_local
+        k_lo = split * k_split
+        K_local = min(k_split, K_elems - k_lo)
+    else:
+        K_local = K_elems
+    K_bytes = K_local // ELEMS_PER_BYTE
     k_tiles = gl.cdiv(K_bytes, BLOCK_K_BYTES)
 
     # =====================================================================
     # TDM descriptors (HBM tensor layout for async loads)
     # =====================================================================
+    # Operand bases at (tile, K start). Split-K moves each one to its split's K start.
+    if A_DATA_PRESHUFFLE:
+        A_KMUL: gl.constexpr = 16
+        a_base = a_fp8_ptr + tile_m * (BLOCK_SIZE_M // 16) * stride_a_m
+    else:
+        A_KMUL: gl.constexpr = 1
+        a_base = a_fp8_ptr + tile_m * BLOCK_SIZE_M * stride_a_m
+    b_base = b_preshuf_ptr + tile_n * (BLOCK_SIZE_N // 16) * stride_b_n16
+    if A_SCALE_GROUP == 128:
+        as_base = a_scale_ptr + tile_m * BLOCK_SIZE_M * stride_as_k
+    else:
+        as_base = (
+            a_scale_ptr + tile_m * (BLOCK_SIZE_M // A_PRESHUFFLE_FACTOR) * stride_as_m
+        )
+    if W_SCALE_BN == 1:
+        bs_base = (
+            b_scale_ptr + tile_n * (BLOCK_SIZE_N // PRESHUFFLE_FACTOR) * stride_bs_n
+        )
+    else:
+        bs_base = b_scale_ptr + tile_n * (BLOCK_SIZE_N // W_SCALE_BN) * stride_bs_n
+    if NUM_KSPLIT > 1:
+        # k_lo is a multiple of BLOCK_SIZE_K (>= 128): whole scale groups and stripes
+        a_base += k_lo // ELEMS_PER_BYTE * A_KMUL * stride_a_kbytes
+        b_base += k_lo // ELEMS_PER_BYTE * 16 * stride_b_kshuf
+        if A_SCALE_GROUP == 128:
+            as_base += (k_lo // 128) * stride_as_m
+        else:
+            as_base += (k_lo // SCALE_GROUP_ELEMS) * A_PRESHUFFLE_FACTOR * stride_as_k
+        if W_SCALE_BN == 1:
+            bs_base += (k_lo // SCALE_GROUP_ELEMS) * PRESHUFFLE_FACTOR * stride_bs_k
+        else:
+            bs_base += (k_lo // W_SCALE_BK) * stride_bs_k
+
     if A_DATA_PRESHUFFLE:
         # A raw layout (M // 16, K_bytes * 16); strides are of that tensor
-        A_KMUL: gl.constexpr = 16
         a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_fp8_ptr + tile_m * (BLOCK_SIZE_M // 16) * stride_a_m,
+            base=a_base,
             shape=(gl.cdiv(M, 16) - tile_m * (BLOCK_SIZE_M // 16), K_bytes * 16),
             strides=(stride_a_m, stride_a_kbytes),
             block_shape=(BLOCK_SIZE_M // 16, BLOCK_K_BYTES * 16),
             layout=shared_A,
         )
     else:
-        A_KMUL: gl.constexpr = 1
         a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_fp8_ptr + tile_m * BLOCK_SIZE_M * stride_a_m,
+            base=a_base,
             shape=(M - tile_m * BLOCK_SIZE_M, K_bytes),
             strides=(stride_a_m, stride_a_kbytes),
             block_shape=(BLOCK_SIZE_M, BLOCK_K_BYTES),
@@ -2542,28 +2655,27 @@ def _gemm_mxfp8_preshuffle_kernel(
         )
 
     b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=b_preshuf_ptr + tile_n * (BLOCK_SIZE_N // 16) * stride_b_n16,
+        base=b_base,
         shape=(gl.cdiv(N, 16) - tile_n * (BLOCK_SIZE_N // 16), K_bytes * 16),
         strides=(stride_b_n16, stride_b_kshuf),
         block_shape=(BLOCK_SIZE_N // 16, BLOCK_K_BYTES * 16),
         layout=shared_B,
     )
 
-    k_scale_cols = K_elems // SCALE_GROUP_ELEMS
+    k_scale_cols = K_local // SCALE_GROUP_ELEMS
 
     if A_SCALE_GROUP == 128:
         # x scales (K // 128, M): stride_as_m / stride_as_k are its dim-0 / dim-1 strides
         as_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_scale_ptr + tile_m * BLOCK_SIZE_M * stride_as_k,
-            shape=(gl.cdiv(K_elems, 128), M - tile_m * BLOCK_SIZE_M),
+            base=as_base,
+            shape=(gl.cdiv(K_local, 128), M - tile_m * BLOCK_SIZE_M),
             strides=(stride_as_m, stride_as_k),
             block_shape=(1, BLOCK_SIZE_M),
             layout=shared_AS,
         )
     else:
         as_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_scale_ptr
-            + tile_m * (BLOCK_SIZE_M // A_PRESHUFFLE_FACTOR) * stride_as_m,
+            base=as_base,
             shape=(
                 gl.cdiv(M, A_PRESHUFFLE_FACTOR)
                 - tile_m * (BLOCK_SIZE_M // A_PRESHUFFLE_FACTOR),
@@ -2579,8 +2691,7 @@ def _gemm_mxfp8_preshuffle_kernel(
 
     if W_SCALE_BN == 1:
         bs_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_scale_ptr
-            + tile_n * (BLOCK_SIZE_N // PRESHUFFLE_FACTOR) * stride_bs_n,
+            base=bs_base,
             shape=(
                 gl.cdiv(N, PRESHUFFLE_FACTOR)
                 - tile_n * (BLOCK_SIZE_N // PRESHUFFLE_FACTOR),
@@ -2597,10 +2708,10 @@ def _gemm_mxfp8_preshuffle_kernel(
         BS_COLS: gl.constexpr = K_GROUPS * PRESHUFFLE_FACTOR
     else:
         bs_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_scale_ptr + tile_n * (BLOCK_SIZE_N // W_SCALE_BN) * stride_bs_n,
+            base=bs_base,
             shape=(
                 gl.cdiv(N, W_SCALE_BN) - tile_n * (BLOCK_SIZE_N // W_SCALE_BN),
-                gl.cdiv(K_elems, W_SCALE_BK),
+                gl.cdiv(K_local, W_SCALE_BK),
             ),
             strides=(stride_bs_n, stride_bs_k),
             block_shape=(BLOCK_SIZE_N // W_SCALE_BN, BS_STEP),
@@ -2608,6 +2719,19 @@ def _gemm_mxfp8_preshuffle_kernel(
         )
         BS_ROWS: gl.constexpr = BLOCK_SIZE_N // W_SCALE_BN
         BS_COLS: gl.constexpr = BS_STEP
+
+    if RES_SSQ and RES_EARLY:
+        rr_e = tile_m * BLOCK_SIZE_M + gl.arange(
+            0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_acc_layout)
+        )
+        cc_e = tile_n * BLOCK_SIZE_N + gl.arange(
+            0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_acc_layout)
+        )
+        rv_early = gl.load(
+            res_ptr + rr_e[:, None] * stride_res_m + cc_e[None, :],
+            mask=(rr_e < M)[:, None] & (cc_e < N)[None, :],
+            other=0.0,
+        )
 
     # =====================================================================
     # Allocate shared memory
@@ -2920,10 +3044,62 @@ def _gemm_mxfp8_preshuffle_kernel(
             layout=shared_C,
         )
 
-        c_buffer.store(acc.to(c_ptr.type.element_ty))
+        if RES_SSQ:
+            gl.static_assert(num_ctas == 1)
+            gl.static_assert(NUM_KSPLIT == 1)
+            rr = tile_m * BLOCK_SIZE_M + gl.arange(
+                0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_acc_layout)
+            )
+            cc = tile_n * BLOCK_SIZE_N + gl.arange(
+                0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_acc_layout)
+            )
+            rmask = rr < M
+            msk = rmask[:, None] & (cc < N)[None, :]
+            if RES_EARLY:
+                rv = rv_early
+            else:
+                rv = gl.load(
+                    res_ptr + rr[:, None] * stride_res_m + cc[None, :], mask=msk, other=0.0
+                )
+            sv = acc.to(c_ptr.type.element_ty).to(gl.float32) + rv.to(gl.float32)
+            gl.store(
+                ssq_ptr + rr * stride_ssq_m + tile_n,
+                gl.sum(sv * sv, axis=1),
+                mask=rmask,
+            )
+            c_buffer.store(sv.to(c_ptr.type.element_ty))
+            gl.amd.gfx1250.tdm.async_store(
+                c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_buffer
+            )
+        elif NUM_KSPLIT > 1:
+            # fp32 partial to slot `split` of the tile, device scope. Count the CTA
+            # in when its stores are complete; the last one sums the slots in order.
+            TILE_ELEMS: gl.constexpr = BLOCK_SIZE_M * BLOCK_SIZE_N
+            rows = gl.arange(0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_acc_layout))
+            cols = gl.arange(0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_acc_layout))
+            part_offs = rows[:, None] * BLOCK_SIZE_N + cols[None, :]
+            tile_ws = ws_ptr + tile_id.to(gl.int64) * (NUM_KSPLIT * TILE_ELEMS)
+            gl.amd.gfx1250.buffer_store(
+                acc, tile_ws + split * TILE_ELEMS, part_offs, cache=".cg"
+            )
+            gl.inline_asm("s_wait_storecnt 0x0", "~{memory}", [], [], is_pure=False)
+            gl.barrier()
+            if _splitk_arrive(cnt_ptr + tile_id, num_warps) == NUM_KSPLIT - 1:
+                _splitk_reset(cnt_ptr + tile_id, num_warps)
+                total = gl.amd.gfx1250.buffer_load(tile_ws, part_offs, cache=".cg")
+                for s in gl.static_range(1, NUM_KSPLIT):
+                    total += gl.amd.gfx1250.buffer_load(
+                        tile_ws + s * TILE_ELEMS, part_offs, cache=".cg"
+                    )
+                c_buffer.store(total.to(c_ptr.type.element_ty))
+                gl.amd.gfx1250.tdm.async_store(
+                    c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_buffer
+                )
+        else:
+            c_buffer.store(acc.to(c_ptr.type.element_ty))
 
-        gl.amd.gfx1250.tdm.async_store(
-            c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_buffer
-        )
+            gl.amd.gfx1250.tdm.async_store(
+                c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_buffer
+            )
 
     gl.amd.gfx1250.tdm.async_wait(0)

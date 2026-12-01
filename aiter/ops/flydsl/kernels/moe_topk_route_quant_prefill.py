@@ -144,15 +144,18 @@ def _load_agent(base_i64, index):
     )
 
 
-def tdm_store_fits(feat_dim: int, topk: int, slots: int, waves: int) -> bool:
+def tdm_store_fits(
+    feat_dim: int, topk: int, slots: int, waves: int, quant_mode: str = "fp4"
+) -> bool:
     """Whether the TDM-store variant serves this geometry: 8-token gather groups
-    dealt evenly over the waves, and the payload rows next to the hidden
-    staging in LDS."""
+    dealt evenly over the waves, and the payload rows (MXFP4 feat_dim / 2 B,
+    MXFP8 feat_dim B) next to the hidden staging in LDS."""
     tokens = slots * waves
     if slots > MAX_SLOTS_TDM or tokens % 8 or (topk * tokens // 8) % waves:
         return False
+    pay_row = feat_dim if quant_mode == "fp8" else feat_dim // 2
     staging = min(slots, 2) * waves * feat_dim * 2
-    payload = tokens * (feat_dim // 2 + 4 * topk)  # MXFP4 rows + route-row table
+    payload = tokens * (pay_row + 4 * topk)  # payload rows + route-row table
     return staging + payload <= LDS_BUDGET
 
 
@@ -165,6 +168,9 @@ def build_moe_topk_route_quant_prefill_module(
     slots: int,
     waves: int = 32,
     quant_mode: str = "fp4",
+    shared: bool = False,
+    row_major_scale: bool = False,
+    gather_payload: bool = False,
     tdm_store: bool = False,
 ):
     """JIT launcher ``(logits, hidden, num_valid_rows, topk_weights, topk_ids,
@@ -175,13 +181,57 @@ def build_moe_topk_route_quant_prefill_module(
     token_num`` and ``grid_wgs`` at most the workgroups the GPU holds at once
     (one a CU). ``compact_scale`` (token-major e8m0) and ``row_to_token`` feed
     ``build_moe_prefill_scale_preshuffle_module``.
+
+    ``shared`` (FHMoE): one shared expert after the ``experts`` routed ones. Its
+    gate logit is column ``experts`` of ``logits``. Every row also gets route
+    ``topk``: id ``experts`` (on padding rows too, as the prefilled shared
+    column has it), weight ``sigmoid(logit)`` (0 on padding rows) and grouped
+    row ``start + token``: the shared segment follows the routed experts'
+    tile-aligned segments and holds every row of the batch in token order.
+    ``masked_m`` / ``psum`` get the shared entry last. The shared rows are not
+    quantized (no payload, no compact e8m0 row, no ``row_to_token``): the
+    FHMoE GEMM reads the shared expert's activations from ``hidden``.
+
+    ``row_major_scale``: ``compact_scale`` is instead the grouped rows' e8m0,
+    row-major ((contiguous_m, feat_dim // 32), each route's row written like
+    its payload) for a MoE1 that reads row-major scales; no preshuffle pass,
+    and ``row_to_token`` is not written. Tile padding rows stay unwritten
+    (MoE1 bounds its scale loads by the expert's rows).
+
+    ``gather_payload`` (needs ``row_major_scale``): ``grouped_payload`` is
+    instead token-major ((token_num, payload_bytes), each token's MXFP4 row
+    written once, right after its quant, before the all-workgroup wait), and
+    ``row_to_token`` gets every route row's token: MoE1 gathers its A rows
+    from the token rows (TDM gather) instead of reading topk copies. The e8m0
+    rows stay per route (row-major).
+
+    ``tdm_store``: every route's payload row goes out by TDM gather stores
+    from LDS instead of from the quantizing wave's registers (see C above);
+    the same bytes at the same grouped rows. It composes with ``shared`` (the
+    shared route has no payload: only the routed top-k go through the LDS
+    route table), ``row_major_scale`` (the e8m0 rows still go to each route's
+    row from the registers) and fp8 (MXFP8 rows, twice as wide, 16 KB a
+    gather op). Not with ``gather_payload``: that writes each token's row once
+    in A2 and has no per-route payload stores for the TDM store to replace.
     """
+    if gather_payload and not row_major_scale:
+        raise NotImplementedError("gather_payload needs row_major_scale")
+    if gather_payload and shared:
+        raise NotImplementedError("gather_payload without a shared expert")
+    if tdm_store and gather_payload:
+        raise NotImplementedError(
+            "tdm_store replaces the per-route payload stores; gather_payload has none"
+        )
     if experts != 256:
         raise NotImplementedError(
             f"prefill top-k/route/quant: 256 experts, got {experts}"
         )
     if not 1 <= topk <= min(LANES_PER_ROW, 16):
         raise NotImplementedError(f"topk {topk} unsupported")
+    # Routes a row: the routed top-k, then the shared expert's.
+    n_out = topk + int(shared)
+    if n_out > LANES_PER_ROW:
+        raise NotImplementedError(f"{n_out} routes a row exceed a top-k wave")
     if align_m <= 0 or align_m & (align_m - 1):
         raise ValueError(f"align_m {align_m} must be a power of two")
     max_slots = MAX_SLOTS_TDM if tdm_store else MAX_SLOTS
@@ -207,11 +257,12 @@ def build_moe_topk_route_quant_prefill_module(
     buf_bytes = waves * row_bytes
     if nbuf * buf_bytes > LDS_BUDGET:
         raise NotImplementedError(f"hidden staging {nbuf * buf_bytes} B exceeds LDS")
-    if tdm_store and not tdm_store_fits(feat_dim, topk, slots, waves):
+    if tdm_store and not tdm_store_fits(feat_dim, topk, slots, waves, quant_mode):
         raise NotImplementedError(
             f"TDM store does not fit slots {slots} x waves {waves}"
         )
     n_tok_wg = slots * waves
+    pay_dw_per_lane = L.payload_bytes_per_lane // 4  # 1 MXFP4, 2 MXFP8
     n_pad_items = experts * align_m
     st_depart = _status_depart(experts)
     st_error = _status_error(experts)
@@ -226,7 +277,7 @@ def build_moe_topk_route_quant_prefill_module(
             start: fx.Array[fx.Int32, experts, 16]
             tot: fx.Array[fx.Int32, experts, 16]
             misc: fx.Array[fx.Int32, 4, 16]
-            # a slot-major token's MXFP4 row (token slot * waves + wave)
+            # a slot-major token's payload row (token slot * waves + wave)
             pay: fx.Array[fx.Int32, n_tok_wg * L.payload_bytes_per_row // 4, 16]
             # that token's grouped row of each route (the OOB bound if none)
             rmap: fx.Array[fx.Int32, n_tok_wg * topk, 16]
@@ -244,7 +295,11 @@ def build_moe_topk_route_quant_prefill_module(
     module_name = (
         f"moe_topk_route_quant_prefill_e{experts}_k{topk}_fd{feat_dim}"
         f"_a{align_m}_s{slots}_w{waves}_{quant_mode}_{L.native_tag}"
-    ) + ("_tdm" if tdm_store else "")
+        f"{'_sh' if shared else ''}"
+        f"{'_rms' if row_major_scale else ''}"
+        f"{'_gp' if gather_payload else ''}"
+        f"{'_tdm' if tdm_store else ''}"
+    )
 
     @flyc.kernel(name=module_name, known_block_size=[block, 1, 1])
     def prefill_kernel(
@@ -378,6 +433,20 @@ def build_moe_topk_route_quant_prefill_module(
                     )
                 ).bitcast(fx.Int32)
             )
+        sh_dw = []
+        if const_expr(shared):
+            # Each slot's shared gate logit (column `experts`): the dword of
+            # columns experts - 1 and experts, which ends inside the row.
+            for i in range_constexpr(slots):
+                r_eff = (rows[i] < t_end).select(rows[i], fx.Uint32(0))
+                off = fx.Int32(r_eff) * row_bytes_l + fx.Int32((experts - 1) * 2)
+                sh_dw.append(
+                    fx.Vector(
+                        buffer_ops.buffer_load(
+                            logits_rsrc, off >> c1_i32, vec_width=2, dtype=T.i16
+                        )
+                    ).bitcast(fx.Int32)
+                )
 
         if tid < fx.Uint32(experts):
             lds_cnt[tid] = c0_i32
@@ -435,10 +504,20 @@ def build_moe_topk_route_quant_prefill_module(
                 e_g = is_k.select(top_e[k], e_g)
                 n_g = is_k.select(numer[k], n_g)
             w_g = nz.select(n_g * scale, n_g)
-            route = fx.Int32(row) * fx.Int32(topk) + fx.Int32(g)
+            route = fx.Int32(row) * fx.Int32(n_out) + fx.Int32(g)
             if (row < t_end) & is_route:
                 w_t[route] = live.select(w_g, c0_f32)
                 ids_t[route] = live.select(e_g, fx.Int32(-1))
+            if const_expr(shared):
+                # Lane `topk`: the shared route, weight the sigmoid gate
+                # (1 / (1 + expf(-logit)), as topk_softmax scores it).
+                if (row < t_end) & (g == fx.Uint32(topk)):
+                    x_sh = (fx.Uint32(sh_dw[i][0]) & c_hi16).bitcast(fx.Float32)
+                    sig = fx.Float32(1.0) / (
+                        fx.Float32(1.0) + fx.exp(c0_f32 - x_sh)
+                    )
+                    w_t[route] = live.select(sig, c0_f32)
+                    ids_t[route] = fx.Int32(experts)
             ls = c0_i32
             if live & is_route:
                 ls = fx.Int32(
@@ -451,10 +530,17 @@ def build_moe_topk_route_quant_prefill_module(
         c_lanes_per_block = fx.Int32(L.lanes_per_mx_block)
         block_in_wave = lane // fx.Uint32(c_lanes_per_block)
         lane_in_block = lane - block_in_wave * c_lanes_per_block
-        cs_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            fx.Int64(ptrtoint(compact_scale)),
-            num_records_bytes=fx.Int32(n_tok * fx.Uint32(sd_per_row * 4)),
-        )
+        # Row-major grouped scales: every route row is below contiguous_m by
+        # construction (the kernel does not know it), so no record bound.
+        if const_expr(row_major_scale):
+            cs_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                fx.Int64(ptrtoint(compact_scale))
+            )
+        else:
+            cs_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                fx.Int64(ptrtoint(compact_scale)),
+                num_records_bytes=fx.Int32(n_tok * fx.Uint32(sd_per_row * 4)),
+            )
 
         def _qc(row, preloaded):
             return SimpleNamespace(
@@ -497,6 +583,7 @@ def build_moe_topk_route_quant_prefill_module(
             )
 
         quant = []
+        scale_rows = []  # row_major_scale: each slot's e8m0 row (lanes 0..15)
         it_of = lane >> fx.Uint32(1)
         hi_of = (lane & fx.Uint32(1)) == fx.Uint32(1)
         for i in range_constexpr(slots):
@@ -518,13 +605,32 @@ def build_moe_topk_route_quant_prefill_module(
             if const_expr(tdm_store):
                 # The payload to this token's LDS row (the byte layout of
                 # _emit_payload_stores); it does not stay in VGPRs across B.
+                # A lane's bytes: one dword (MXFP4) or two (MXFP8, v2i32).
                 j_tok = fx.Int32(i * waves) + fx.Int32(wid)
                 for mx_block, payload_val, _ in results:
-                    lds.pay.ptr[
+                    dw0 = (
                         j_tok * fx.Int32(L.payload_bytes_per_row // 4)
                         + fx.Int32(mx_block) * fx.Int32(L.payload_bytes_per_block // 4)
-                        + fx.Int32(lane_in_block)
-                    ] = fx.Int32(payload_val)
+                        + fx.Int32(lane_in_block) * fx.Int32(pay_dw_per_lane)
+                    )
+                    if const_expr(pay_dw_per_lane == 1):
+                        lds.pay.ptr[dw0] = fx.Int32(payload_val)
+                    else:
+                        pv = fx.Vector(payload_val)
+                        for d in range_constexpr(pay_dw_per_lane):
+                            lds.pay.ptr[dw0 + fx.Int32(d)] = fx.Int32(pv[d])
+            if const_expr(gather_payload):
+                # The token's own row, once: its position needs no count.
+                tok_live = rows[i] < valid_end
+                tok_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                    fx.Int64(ptrtoint(grouped_payload))
+                    + fx.Uint64(fx.Uint32(rows[i])) * L.payload_bytes_per_row,
+                    num_records_bytes=tok_live.select(
+                        fx.Int32(L.payload_bytes_per_row), c0_i32
+                    ),
+                )
+                for mx_block, payload_val, _ in results:
+                    _emit_payload_stores(qc, [tok_rsrc], payload_val, mx_block)
             if const_expr(i + nbuf < slots):
                 # The buffer is free once this slot's LDS reads have landed.
                 rocdl.s_wait_dscnt(0)
@@ -538,12 +644,15 @@ def build_moe_topk_route_quant_prefill_module(
                 lo = fx.Int32(rocdl.readlane(i32, packed, 0))
                 hi = fx.Int32(rocdl.readlane(i32, packed, 16))
                 sel = (it_of == fx.Uint32(it)).select(hi_of.select(hi, lo), sel)
-            if (rows[i] < valid_end) & (lane < fx.Uint32(sd_per_row)):
-                buffer_ops.buffer_store(
-                    sel,
-                    cs_rsrc,
-                    fx.Int32(rows[i]) * fx.Int32(sd_per_row) + fx.Int32(lane),
-                )
+            if const_expr(row_major_scale):
+                scale_rows.append(sel)
+            else:
+                if (rows[i] < valid_end) & (lane < fx.Uint32(sd_per_row)):
+                    buffer_ops.buffer_store(
+                        sel,
+                        cs_rsrc,
+                        fx.Int32(rows[i]) * fx.Int32(sd_per_row) + fx.Int32(lane),
+                    )
 
         # ---- B: claim the runs, wait for every workgroup's counts --------
         _lds_barrier()
@@ -597,15 +706,32 @@ def build_moe_topk_route_quant_prefill_module(
                 if is_writer:
                     ptr_buf_tensor(masked_m)[e0 + fx.Int32(q)] = cnts[q]
                     ptr_buf_tensor(psum)[e0 + fx.Int32(q)] = start + cnts[q]
+            if const_expr(shared):
+                # The shared segment after every routed one: all the rows of
+                # the batch, in token order.
+                start_sh = fx.Int32(rocdl.readlane(i32, lane_incl, wave_size - 1))
+                if lane == fx.Uint32(0):
+                    lds_misc[1] = start_sh
+                    if is_writer:
+                        ptr_buf_tensor(masked_m)[fx.Int32(experts)] = fx.Int32(n_tok)
+                        ptr_buf_tensor(psum)[fx.Int32(experts)] = start_sh + fx.Int32(
+                            n_tok
+                        )
         _lds_barrier()
 
         # ---- C: the maps and every route's payload ----------------------
-        # TDM gather OOB bound: above every grouped row (a route's row is below
-        # token_num * topk + experts * align_m); the hardware drops indices >= it.
-        oob_row = fx.Int32(token_num) * fx.Int32(topk) + fx.Int32(experts * align_m)
         rows_t = ptr_buf_tensor(topids_to_rows)
         r2t_t = ptr_buf_tensor(row_to_token)
         pay_base = fx.Int64(ptrtoint(grouped_payload))
+        oob_row = None
+        if const_expr(tdm_store):
+            # TDM gather OOB bound: above every routed grouped row (a route's
+            # row is below token_num * topk + experts * align_m; the shared
+            # segment is never in the gather's table); the hardware drops
+            # indices >= it.
+            oob_row = fx.Int32(token_num) * fx.Int32(topk) + fx.Int32(
+                experts * align_m
+            )
         for i in range_constexpr(slots):
             row = rows[i]
             live = row < valid_end
@@ -616,24 +742,35 @@ def build_moe_topk_route_quant_prefill_module(
                 fx.Int32(DROPPED_ROUTE_ROW),
             )
             if (row < t_end) & is_route:
-                rows_t[fx.Int32(row) * fx.Int32(topk) + fx.Int32(g)] = l_row
-            if l_valid:
-                r2t_t[l_row] = fx.Int32(row)
+                rows_t[fx.Int32(row) * fx.Int32(n_out) + fx.Int32(g)] = l_row
+            if const_expr(shared):
+                if (row < t_end) & (g == fx.Uint32(topk)):
+                    rows_t[fx.Int32(row) * fx.Int32(n_out) + fx.Int32(g)] = fx.Int32(
+                        lds_misc[1]
+                    ) + fx.Int32(row)
+            if const_expr(not row_major_scale or gather_payload):  # noqa: SIM102
+                if l_valid:
+                    r2t_t[l_row] = fx.Int32(row)
             if const_expr(tdm_store):
-                # Route g's grouped row for the gather stores below.
+                # Route g's grouped row (routed lanes only: the shared route
+                # has no payload) for the gather stores below.
                 if is_route:
                     lds.rmap.ptr[
                         (fx.Int32(i * waves) + fx.Int32(wid)) * fx.Int32(topk)
                         + fx.Int32(g)
                     ] = l_valid.select(l_row, oob_row)
-            else:
-                # From the registers, a grouped row at a time (whole 1 KB runs).
-                # Every route's descriptor first: rebuilding one in the SGPRs the
-                # previous row's stores read makes each row wait (s_wait_xcnt).
-                qc, results = quant[i]
-                rsrcs = []
-                for k in range_constexpr(topk):
-                    r_k = live.select(fx.Int32(rocdl.readlane(i32, l_row, k)), c0_i32)
+            # From the registers, a grouped row at a time (whole 1 KB runs).
+            # Every route's descriptor first: rebuilding one in the SGPRs the
+            # previous row's stores read makes each row wait (s_wait_xcnt).
+            # (tdm_store: no payload here, the gather stores below write it;
+            # the route rows are still needed for the row-major e8m0 rows.)
+            qc, results = quant[i]
+            rsrcs = []
+            route_rows = []
+            for k in range_constexpr(topk):
+                r_k = live.select(fx.Int32(rocdl.readlane(i32, l_row, k)), c0_i32)
+                route_rows.append(r_k)
+                if const_expr(not tdm_store):
                     rsrcs.append(
                         buffer_ops.create_buffer_resource_from_addr(
                             pay_base
@@ -643,9 +780,19 @@ def build_moe_topk_route_quant_prefill_module(
                             ),
                         )
                     )
+            if const_expr(not gather_payload and not tdm_store):
                 for rsrc in rsrcs:
                     for mx_block, payload_val, _ in results:
                         _emit_payload_stores(qc, [rsrc], payload_val, mx_block)
+            if const_expr(row_major_scale):  # noqa: SIM102 - preserve DSL staging
+                # The token's 64 B e8m0 row to each route's grouped row.
+                if live & (lane < fx.Uint32(sd_per_row)):
+                    for k in range_constexpr(topk):
+                        buffer_ops.buffer_store(
+                            scale_rows[i],
+                            cs_rsrc,
+                            route_rows[k] * fx.Int32(sd_per_row) + fx.Int32(lane),
+                        )
 
         if const_expr(tdm_store):
             # Every wave stores 8-token x 1-route groups: the LDS rows of tokens
@@ -693,21 +840,22 @@ def build_moe_topk_route_quant_prefill_module(
                 )
             tdm_ops.tensor_wait(0)
 
-        # row_to_token -1 on each expert's tile padding rows: workgroup w
-        # takes items [w * chunk, (w + 1) * chunk) of experts x align_m.
-        # (Rows past the last expert stay unwritten: the preshuffle bounds
-        # them by psum.)
-        for idx in range(
-            fx.Int32(bid) * fx.Int32(block) + fx.Int32(tid),
-            fx.Int32(n_pad_items),
-            fx.Int32(n_wg) * fx.Int32(block),
-        ):
-            e_p = idx >> fx.Int32(align_m.bit_length() - 1)
-            p = idx & fx.Int32(align_m - 1)
-            cnt_e = fx.Int32(lds_tot[e_p])
-            pad_e = (cnt_e + fx.Int32(align_m - 1)) & fx.Int32(-align_m)
-            if cnt_e + p < pad_e:
-                r2t_t[fx.Int32(lds_start[e_p]) + cnt_e + p] = fx.Int32(-1)
+        if const_expr(not row_major_scale):
+            # row_to_token -1 on each expert's tile padding rows: workgroup w
+            # takes items [w * chunk, (w + 1) * chunk) of experts x align_m.
+            # (Rows past the last expert stay unwritten: the preshuffle
+            # bounds them by psum.)
+            for idx in range(
+                fx.Int32(bid) * fx.Int32(block) + fx.Int32(tid),
+                fx.Int32(n_pad_items),
+                fx.Int32(n_wg) * fx.Int32(block),
+            ):
+                e_p = idx >> fx.Int32(align_m.bit_length() - 1)
+                p = idx & fx.Int32(align_m - 1)
+                cnt_e = fx.Int32(lds_tot[e_p])
+                pad_e = (cnt_e + fx.Int32(align_m - 1)) & fx.Int32(-align_m)
+                if cnt_e + p < pad_e:
+                    r2t_t[fx.Int32(lds_start[e_p]) + cnt_e + p] = fx.Int32(-1)
 
         # The last workgroup out zeroes the status for the next launch.
         if tid == fx.Uint32(0):

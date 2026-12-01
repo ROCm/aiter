@@ -103,14 +103,13 @@ def fused_gdn_verify_mx32_supported(
     seqs: int,
 ) -> bool:
     """Whether ``fused_gdn_verify_qkvz(..., out_scale=...)`` (the 1x32 MXFP8 output) takes
-    this shape: it runs on ``_fused_gdn_verify_chunk`` only (not the token loop, nor the
-    experimental compact / matrix forms). Host-side only; nothing is launched."""
+    this shape: it runs on the chunk-form kernel and on its matrix form (with the split
+    and unrolled variants), not on the token loop nor the experimental compact form.
+    Host-side only; nothing is launched."""
     _, v_heads, head_k_dim, head_v_dim = checkpoint.shape
     if head_v_dim % 32 or (v_heads * head_v_dim) % 128:
         return False
     if os.environ.get("AITER_GDN_VERIFY_COMPACT", "0") == "1":
-        return False
-    if os.environ.get("AITER_GDN_VERIFY_MATRIX", "0") == "1":
         return False
     if seqs == 0:
         return True
@@ -152,6 +151,7 @@ def fused_gdn_verify_qkvz(
     pad_slot_id: int = PAD_SLOT_ID,
     out_scale: torch.Tensor | None = None,
     out_scale_rows: int | None = None,
+    grouped_replay_keys: bool = False,
 ) -> torch.Tensor:
     """One speculative-verify step of a Gated DeltaNet layer on ReplaySSM state.
 
@@ -199,8 +199,11 @@ def fused_gdn_verify_qkvz(
             followed by the standalone quant (per_group_quant_hip(group_size=32,
             scale_type=fp8_e8m0, scale_layout_m32k4=True), or per_1x32_mx_quant_hip for
             ``R < 32``). Rows of padded sequences, rows past ``tokens`` and the n32k4 pad
-            rows are not written. Chunk-form kernel only: check
+            rows are not written. Chunk-form kernel and its matrix form only: check
             ``fused_gdn_verify_mx32_supported`` first.
+
+        grouped_replay_keys: The caller guarantees identical committed key rows for
+            all value heads of each key head. Independent state pools use the default.
 
     Returns:
         ``out``.
@@ -281,6 +284,7 @@ def fused_gdn_verify_qkvz(
     # AITER_GDN_VERIFY_COMPACT=1 selects its compact form and
     # AITER_GDN_VERIFY_MATRIX=1 its matrix form (experiments, off by default).
     chunk_warps = _chunk_warps(seqs)
+    bf16_flush = os.environ.get("AITER_GDN_VERIFY_FLUSH_BF16")
     if chunk_warps and _chunk_kernel_fits(
         head_k_dim, head_v_dim, ratio, max_query_len, cap, chunk_warps
     ):
@@ -297,18 +301,28 @@ def fused_gdn_verify_qkvz(
             and os.environ.get("AITER_GDN_VERIFY_UNROLL", "0") == "1"
         ):
             tile_args = {"UNROLL_HEADS": True}
+        # Keep FP32 checkpoint products unless the caller requests the BF16 flush.
+        if kernel is _fused_gdn_verify_chunk_mat and bf16_flush == "1":
+            tile_args["FLUSH_BF16"] = True
         # AITER_GDN_VERIFY_SPLIT=2: the matrix form with the value heads of a key
         # head over that many programs, at up to the config's split_max_seqs
         # sequences and with its split_num_warps waves (an experiment, off by
         # default). The q|k side runs in each program of the group.
         split = int(os.environ.get("AITER_GDN_VERIFY_SPLIT", "1"))
         split_warps = config.get("split_num_warps", num_warps)
+        split_max = config.get("split_max_seqs", 0)
+        # AITER_GDN_VERIFY_TICKET_RELAXED=1: the split form's ticket as a relaxed
+        # atomic (every conv input is read before it; the same bits; an experiment,
+        # off by default), up to the config's ticket_relaxed_split_max_seqs.
+        ticket_relaxed = os.environ.get("AITER_GDN_VERIFY_TICKET_RELAXED", "0") == "1"
+        if ticket_relaxed:
+            split_max = config.get("ticket_relaxed_split_max_seqs", split_max)
         if (
             kernel is _fused_gdn_verify_chunk_mat
             and split > 1
             and ratio % split == 0
             and split & (split - 1) == 0
-            and seqs <= config.get("split_max_seqs", 0)
+            and seqs <= split_max
             and _chunk_kernel_fits(
                 head_k_dim, head_v_dim, ratio // split, max_query_len, cap, split_warps
             )
@@ -318,14 +332,45 @@ def fused_gdn_verify_qkvz(
             )
             if tickets is not None:
                 tile_args = {**tile_args, "SPLIT": split, "Tickets": tickets}
+                if ticket_relaxed:
+                    tile_args["TICKET_SEM"] = "relaxed"
                 grid_split, num_warps = split, split_warps
     if mx32:
-        if kernel is not _fused_gdn_verify_chunk:
+        if kernel not in (_fused_gdn_verify_chunk, _fused_gdn_verify_chunk_mat):
             raise ValueError(
-                "the 1x32 MXFP8 out is implemented in the chunk-form kernel only "
-                "(fused_gdn_verify_mx32_supported)"
+                "the 1x32 MXFP8 out is implemented in the chunk-form kernel and its "
+                "matrix form only (fused_gdn_verify_mx32_supported)"
             )
-        tile_args = {"OUT_MX32": True, "N32K4": scale_rows >= 32, "OutScale": out_scale}
+        tile_args = {
+            **tile_args,
+            "OUT_MX32": True,
+            "N32K4": scale_rows >= 32,
+            "OutScale": out_scale,
+        }
+    if (
+        grouped_replay_keys
+        and kernel is _fused_gdn_verify_chunk_mat
+        and tile_args.get("UNROLL_HEADS", False)
+        and grid_split == 1
+        and (ratio, max_query_len, cap, head_k_dim, head_v_dim) == (2, 4, 16, 128, 128)
+    ):
+        tile_args["GROUPED_REPLAY"] = True
+        if (
+            num_warps == 8
+            and bf16_flush in (None, "1")
+            and os.environ.get("AITER_GDN_VERIFY_LDS_OPT", "0") == "1"
+        ):
+            num_warps = 4
+            tile_args.update(FLUSH_BF16=True, REGISTER_REPLAY=True)
+        elif (
+            num_warps == 8
+            and bf16_flush is None
+            and os.environ.get("AITER_GDN_VERIFY_LDS_OPT", "0") == "2"
+        ):
+            # AITER_GDN_VERIFY_LDS_OPT=2: the register replay at four waves with the
+            # FP32 flush (the default's bits).
+            num_warps = 4
+            tile_args["REGISTER_REPLAY"] = True
     kernel[(seqs * k_heads * grid_split,)](
         query_start_loc,
         slot_idx,

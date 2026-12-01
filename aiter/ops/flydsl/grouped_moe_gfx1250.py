@@ -521,6 +521,41 @@ def _build_g2l_lut(
     return lut, None, None
 
 
+def _gather_a_ok(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import gather_a_supported
+
+    return gather_a_supported(tile_m, m_warp, n_warp, scale_prologue)
+
+
+_WARNED_GATHER_TILE_M = False
+
+
+def _gather_tile_is_align(tile_m, align_m) -> bool:
+    """Whether MoE1 can gather A at this tile height: only when it is the
+    experts' row alignment (max(tile_m, tile_m2)).
+
+    psum holds each expert's unpadded end, so a gemm1 tile shorter than the
+    alignment can start inside an expert's tile padding; the bisect then maps
+    it to the next expert and counts the padding rows as valid. Their
+    row_to_token entries are never written in gather mode (the route/quant
+    writes route rows only), so the gather would read token rows at arbitrary
+    16-bit indices, up to 64 MB past the token-major payload: a GPU page fault
+    (2026-11-19: gemm1 64x256 under a 128-row alignment at 2048 rows; MES hung).
+    At tile_m == alignment every tile starts on a route row."""
+    global _WARNED_GATHER_TILE_M
+    if int(tile_m) == int(align_m):
+        return True
+    if not _WARNED_GATHER_TILE_M:
+        _WARNED_GATHER_TILE_M = True
+        logger.warning(
+            "MoE A gather off: gemm1 tile_m %d is not the experts' row alignment %d "
+            "(max of the stage tiles); the gather needs them equal",
+            int(tile_m),
+            int(align_m),
+        )
+    return False
+
+
 def _tdm_align_up(x: int, a: int) -> int:
     return ((int(x) + a - 1) // a) * a
 
@@ -612,7 +647,12 @@ def _grouped_a8w4_tdm_moe(
     situ_linear_beta=1.0,
     a1_scale=None,
     allow_gather_defer=True,
+    shared=None,
+    moe_gather=None,
+    gather_scale_prologue=None,
 ):
+    # moe_gather=False: no A gather at this size (AITER_MOE_GATHER_CFG "off").
+    # gather_scale_prologue: the gather's scale prologue (None: the environment).
     import functools
 
     import torch
@@ -627,6 +667,13 @@ def _grouped_a8w4_tdm_moe(
     device = hidden_states.device
     token_num, topk = topk_ids.shape
     enable_ep_scatter = stage2_scatter is not None
+    # FHMoE bf16 shared activations: the shared expert (E - 1) routed in token
+    # order, so its tiles read hidden_states rows directly.
+    _sh_bf16 = (
+        shared is not None
+        and os.environ.get("AITER_FHMOE_SHARED_ACT", "bf16") == "bf16"
+    )
+    _sh_token_order = int(E) - 1 if _sh_bf16 else -1
     _compact_ctx = _flydsl_dispatch_context()
     _compact = bool(
         _compact_ctx is not None and getattr(_compact_ctx, "compact_layout", False)
@@ -707,6 +754,8 @@ def _grouped_a8w4_tdm_moe(
     # surplus tiles fall past ``psum`` and exit early. The TDM batched GEMMs
     # themselves are EP-agnostic: they operate on the routed contiguous layout.
     _is_ep = expert_mask is not None
+    # The prefill route/quant wrote MoE1's A scales row-major (no preshuffle).
+    _prepared_row_major = False
     _g2l_lut = None
     _g2l_counter = None
     _gather_w_buf = None
@@ -716,6 +765,8 @@ def _grouped_a8w4_tdm_moe(
     _route_psum_fused = False
     # Set when a deferred top-k was fused with the routing and the quant.
     _prepared_a1 = None
+    # gather_a: MoE1's grouped row -> token map (A rows token-major).
+    _a_row_map = None
     ep_rowmap = None
     if _compact or _is_ep:
         resolve_deferred_topk()
@@ -812,23 +863,52 @@ def _grouped_a8w4_tdm_moe(
         _deferred = _take_deferred_topk(topk_ids, topk_weight)
         if _deferred is not None:
             _quant_mode_early = "fp4" if data_format == "fp4" else "fp8"
+            # FHMoE on bf16 shared activations: the fused kernels route the
+            # shared expert (the deferral's shared column) in token order and
+            # leave its rows unquantized, as its tiles read hidden_states.
+            _dsh = int(_deferred.num_shared)
+            _fused_sh = _dsh == 1
+            _fused_topk = int(topk) - _dsh
             _fusable = (
                 not _compact
                 and a1_scale is None
                 and hidden_states.dim() == 2
                 and int(E) == _deferred.gating_output.shape[1]
                 and _same_count(_deferred.num_valid_rows, num_local_tokens)
+                and _fused_sh == _sh_bf16
+                and (shared is None or _sh_bf16)
             )
-            if _fusable and fused_topk_route_quant_supported(
+            _pre = _deferred.prepared
+            if (
+                _pre is not None
+                and _fusable
+                and not _fused_sh
+                # the router kernel quantized for this call's activation dtype
+                and _pre[1][5].shape[-1]
+                == (
+                    hidden_states.shape[1]
+                    if _quant_mode_early == "fp8"
+                    else hidden_states.shape[1] // 2
+                )
+                and _pre[0] == (int(_align_m), int(contiguous_m), int(wmma_rep))
+                and _pre[1][0].data_ptr() == topk_weight.data_ptr()
+                and _pre[1][1].data_ptr() == topk_ids.data_ptr()
+                and _same_count(_pre[2], _deferred.num_valid_rows)
+            ):
+                # The router kernel already computed this deferral's top-k, routing and
+                # activation quant (fused_gemm_a16w16_router_shared_expert_topk).
+                _prepared_a1 = _pre[1]
+            elif _fusable and fused_topk_route_quant_supported(
                 _deferred.gating_output,
                 hidden_states,
-                topk,
+                _fused_topk,
                 _deferred.renormalize,
+                shared=_fused_sh,
             ):
                 _prepared_a1 = fused_topk_route_quant(
                     _deferred.gating_output,
                     hidden_states,
-                    topk,
+                    _fused_topk,
                     align_m=_align_m,
                     contiguous_m=contiguous_m,
                     wmma_rep=wmma_rep,
@@ -836,30 +916,46 @@ def _grouped_a8w4_tdm_moe(
                     num_valid_rows=_deferred.num_valid_rows,
                     topk_weights=topk_weight,
                     topk_ids=topk_ids,
+                    shared=_fused_sh,
                 )
             elif (
                 _fusable
-                and _quant_mode_early == "fp4"
                 and fused_topk_route_quant_prefill_supported(
                     _deferred.gating_output,
                     hidden_states,
-                    topk,
+                    _fused_topk,
                     _deferred.renormalize,
+                    shared=_fused_sh,
                 )
             ):
                 # Prefill sizes: the same outputs from two launches in place of
-                # the eight of the split path below.
+                # the eight of the split path below (one with row-major scales).
+                _prepared_row_major = topk_route_quant_prefill_row_major_scale()
+                _gather_a = (
+                    _prepared_row_major
+                    and moe_gather_a()
+                    and moe_gather is not False
+                    and int(token_num) < 0xFFFF
+                    and _gather_a_ok(tile_m, m_warp, n_warp, gather_scale_prologue)
+                    and _gather_tile_is_align(tile_m, _align_m)
+                )
                 _prepared_a1 = fused_topk_route_quant_prefill(
                     _deferred.gating_output,
                     hidden_states,
-                    topk,
+                    _fused_topk,
                     align_m=_align_m,
                     contiguous_m=contiguous_m,
                     wmma_rep=wmma_rep,
+                    quant_mode=_quant_mode_early,
                     num_valid_rows=_deferred.num_valid_rows,
                     topk_weights=topk_weight,
                     topk_ids=topk_ids,
+                    shared=_fused_sh,
+                    row_major_scale=_prepared_row_major,
+                    gather_payload=_gather_a,
                 )
+                if _gather_a:
+                    _a_row_map = _prepared_a1[7]
             else:
                 _deferred.resolve()
         # TP with a per-pass real row count (ATOM's `Context.scheduled_tokens_gpu`):
@@ -890,15 +986,17 @@ def _grouped_a8w4_tdm_moe(
             and int(E) <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
         )
         if _prepared_a1 is not None:
-            _, _, _masked_m, topids_to_rows, psum, _, _ = _prepared_a1
+            _masked_m, topids_to_rows, psum = _prepared_a1[2:5]
             _route_psum_fused = True
         elif _route_psum_fused:
             # Same alignment as contiguous_psum_remap below.
             _masked_m, topids_to_rows, psum = fused_route_psum_remap(
-                topk_ids, E, max_m, _align_m
+                topk_ids, E, max_m, _align_m, shared_expert=_sh_token_order
             )
         else:
-            _masked_m, topids_to_rows = flydsl_moe_topids_to_rows(topk_ids, E, max_m)
+            _masked_m, topids_to_rows = flydsl_moe_topids_to_rows(
+                topk_ids, E, max_m, shared_expert=_sh_token_order
+            )
     # EP gemm2-fused scatter: the ep_rowmap was allocated (and sentinel-filled by
     # the route kernel) above; build the scatter params dict for contiguous_psum_remap.
     ep_scatter_params = None
@@ -1060,6 +1158,9 @@ def _grouped_a8w4_tdm_moe(
         and os.environ.get("AITER_TDM_ROW_MAJOR_A1_SCALE", "1") in ("1", "true", "True")
     )
     _row_major_ascale = (_compact and _prequantized) or _row_major_a1
+    # 2: row-major and bounded by the expert's rows (the prefill route/quant
+    # leaves tile padding rows unwritten).
+    _row_major_ascale = 2 if _prepared_row_major else int(_row_major_ascale)
     # Local quant instead writes one compact row-major row per token and rebuilds
     # the interleaved layout gemm1 reads in a second pass, so neither write lands
     # 4 B per cache line. A compact plan drives the GEMM off recv rows and passes
@@ -1144,6 +1245,13 @@ def _grouped_a8w4_tdm_moe(
                 scale_k_per_tile=tile_k // 32,
             )
 
+    # The routing and the activation quant are launched: a caller's hook
+    # (``after_routing_launched``) may fork work onto another stream here, so it
+    # runs beside the expert GEMMs and not beside the routing.
+    _routing_hook = _take_routing_hook()
+    if _routing_hook is not None:
+        _routing_hook()
+
     # Fuse gemm1 activation + MX quantization + scale preshuffle into the
     # kernel epilogue, eliminating the standalone
     # flydsl_moe_fused_quant_preshuffle call between gemm1 and gemm2.
@@ -1153,6 +1261,33 @@ def _grouped_a8w4_tdm_moe(
     _fuse_quant = _b1 is None and not disable_gemm1_requant
     w1_u8 = _grouped_weight_uint8(w1)
     w1s_i32 = w1_scale.reshape(-1).view(torch.int32)
+    # FHMoE (see fhmoe_shared_weights): the last expert's tiles read fp8 weights.
+    sh1 = sh2 = {}
+    if shared is not None:
+        sw1, sw2, sw1s, sw2s = shared
+        sh1 = {"shared_w": sw1, "shared_w_scales": sw1s, "shared_rows": token_num}
+        sh2 = {"shared_w": sw2, "shared_w_scales": sw2s, "shared_rows": token_num}
+        persistent_workers = persistent_workers2 = 0
+        if _sh_bf16:
+            # The shared expert on bf16 activations. Routed in token order (see
+            # _sh_token_order), its segment's row r is token r: its stage-1 A is
+            # hidden_states itself and its stage-1 SiLU output a bf16 side
+            # buffer in token order, which stage 2 reads.
+            if (
+                topids_to_rows is None
+                or int(tile_m2) != int(tile_m)
+                or hidden_states.dtype != torch.bfloat16
+            ):
+                raise NotImplementedError(
+                    "FHMoE bf16 shared activations need the TP route kernels, "
+                    "bf16 hidden states and equal stage tile_m"
+                )
+            act_sh = torch.empty(
+                (int(token_num), inter_dim), dtype=torch.bfloat16, device=device
+            )
+            x_sh = hidden_states.reshape(-1, model_dim).contiguous()
+            sh1 = dict(sh1, shared_a=x_sh, shared_c=act_sh)
+            sh2 = dict(sh2, shared_a=act_sh)
 
     if _fuse_quant:
         # Pre-allocate MX payload + preshuffled e8m0 scale for gemm1 output.
@@ -1170,6 +1305,103 @@ def _grouped_a8w4_tdm_moe(
         # The gemm1 kernel writes fp8 payload to `a2_payload` (passed as
         # `out` / arg_c) and preshuffled e8m0 scale to `a2_scale` (passed via
         # quant_scale / arg_quant_scale).
+    _f12 = None
+    if _fuse_quant and os.environ.get("AITER_MOE_FUSED12", "0") == "1":
+        from aiter.ops.flydsl.moe_fused12 import (
+            fused12_eligible,
+            fused12_overrides,
+            fused12_stage2_waves,
+        )
+
+        # Fused-launch tile overrides (scheduling only, bitwise): s1 keeps its
+        # tile_m / m_warp (the a2 scale layout), the rest may change.
+        _f12c = dict(
+            tile_n=tile_n, tile_k=tile_k, n_warp=n_warp, num_buffers=num_buffers,
+            tile_n2=tile_n2, tile_k2=tile_k2, n_warp2=n_warp2,
+            num_buffers2=num_buffers2, waves_per_tensor_tdm=waves_per_tensor_tdm,
+            waves_per_tensor_tdm2=waves_per_tensor_tdm2,
+        )
+        _f12o = fused12_overrides(_get_padded_m(token_num))
+        _f12c.update({k: int(v) for k, v in (_f12o or {}).items() if k in _f12c})
+        _f12_w2 = (
+            None
+            if _f12o is None
+            else fused12_stage2_waves(
+                m_warp, _f12c["n_warp"], _f12c["tile_n2"], m_warp2, _f12c["n_warp2"]
+            )
+        )
+        if (
+            _f12_w2 is not None
+            and not (enable_ep_scatter or _compact or _is_ep or shared is not None)
+            and _b1 is None
+            and _b2 is None
+            and kernel_bench_callable is None
+            and tile_m2 // _f12_w2[0] // 16 == wmma_rep2
+            and fused12_eligible(
+                token_num=token_num, tile_m=tile_m, tile_m2=tile_m2,
+                cluster_m=cluster_m, cluster_n=cluster_n, cluster_m2=cluster_m2,
+                cluster_n2=cluster_n2, persistent_workers=persistent_workers,
+                persistent_workers2=persistent_workers2,
+                n_tiles1=(two_inter + _f12c["tile_n"] - 1) // _f12c["tile_n"],
+                n_tiles2=(model_dim + _f12c["tile_n2"] - 1) // _f12c["tile_n2"],
+                device=device,
+            )
+        ):
+            _f12 = _f12_w2
+    if _f12 is not None:
+        from aiter.ops.flydsl.moe_fused12 import flydsl_moe_fused12_a8w4
+
+        grouped_out = torch.empty(
+            (1, contiguous_m, model_dim), dtype=dtype, device=device
+        )
+        flydsl_moe_fused12_a8w4(
+            grouped_out,
+            a1_payload,
+            w1_u8,
+            a1_scale,
+            w1s_i32,
+            a2_payload,
+            a2_scale,
+            _grouped_weight_uint8(w2),
+            w2_scale.reshape(-1).view(torch.int32),
+            psum,
+            n_experts=E,
+            contiguous_m=contiguous_m,
+            N1=two_inter,
+            K1=model_dim,
+            N2=model_dim,
+            K2=inter_dim,
+            tile_m=tile_m,
+            tile_n=_f12c["tile_n"],
+            tile_k=_f12c["tile_k"],
+            m_warp=m_warp,
+            n_warp=_f12c["n_warp"],
+            num_buffers=_f12c["num_buffers"],
+            tile_n2=_f12c["tile_n2"],
+            tile_k2=_f12c["tile_k2"],
+            m_warp2=_f12[0],
+            n_warp2=_f12[1],
+            num_buffers2=_f12c["num_buffers2"],
+            out_is_f16=out_is_f16,
+            a_is_fp4=_a_is_fp4,
+            stage1_act=stage1_act,
+            swiglu_limit=sl,
+            quant_wmma_rep=wmma_rep2,
+            waves_per_tensor_tdm=_f12c["waves_per_tensor_tdm"],
+            waves_per_tensor_tdm2=_f12c["waves_per_tensor_tdm2"],
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            row_major_ascale=_row_major_ascale,
+            a_row_stride_bytes=_a1_wire_stride,
+            a_scale_row_stride_bytes=_a1_wire_stride,
+            a_row_map=_a_row_map,
+            max_routes=int(token_num) * int(topk),
+            **_situ_kw,
+        )
+    elif _fuse_quant:
         flydsl_grouped_gemm_a8w4_masked(
             a2_payload.view(torch.uint8),
             a1_payload,
@@ -1189,6 +1421,7 @@ def _grouped_a8w4_tdm_moe(
             out_is_f16=out_is_f16,
             a_is_fp4=_a_is_fp4,
             stage1_act=stage1_act,
+            **sh1,
             bias=_b1,
             swiglu_limit=sl,
             num_buffers=num_buffers,
@@ -1204,9 +1437,11 @@ def _grouped_a8w4_tdm_moe(
             tdm_b_th=tdm_b_th,
             lds_soa_load_interleave=lds_soa_load_interleave,
             rolled_drain=rolled_drain,
-            row_major_ascale=int(_row_major_ascale),
+            row_major_ascale=_row_major_ascale,
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
+            a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
     else:
@@ -1231,6 +1466,7 @@ def _grouped_a8w4_tdm_moe(
             out_is_f16=out_is_f16,
             a_is_fp4=_a_is_fp4,
             stage1_act=stage1_act,
+            **sh1,
             bias=_b1,
             swiglu_limit=sl,
             num_buffers=num_buffers,
@@ -1243,9 +1479,11 @@ def _grouped_a8w4_tdm_moe(
             tdm_b_th=tdm_b_th,
             lds_soa_load_interleave=lds_soa_load_interleave,
             rolled_drain=rolled_drain,
-            row_major_ascale=int(_row_major_ascale),
+            row_major_ascale=_row_major_ascale,
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
+            a_row_map=_a_row_map,
+            gather_scale_prologue=gather_scale_prologue,
             **_situ_kw,
         )
         a2_payload, a2_scale = flydsl_moe_fused_quant_preshuffle(
@@ -1258,41 +1496,46 @@ def _grouped_a8w4_tdm_moe(
             topids_to_rows=None,
         )
 
-    grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
+    if _f12 is None:
+        grouped_out = torch.empty(
+            (1, contiguous_m, model_dim), dtype=dtype, device=device
+        )
     w2_u8 = _grouped_weight_uint8(w2)
     w2s_i32 = w2_scale.reshape(-1).view(torch.int32)
-    flydsl_grouped_gemm_a8w4_masked(
-        grouped_out,
-        a2_payload,
-        w2_u8,
-        a2_scale,
-        w2s_i32,
-        psum,
-        n_experts=E,
-        contiguous_m=contiguous_m,
-        N=model_dim,
-        K=inter_dim,
-        tile_m=tile_m2,
-        tile_n=tile_n2,
-        tile_k=tile_k2,
-        m_warp=m_warp2,
-        n_warp=n_warp2,
-        out_is_f16=out_is_f16,
-        a_is_fp4=_a_is_fp4,
-        stage1_act=0,
-        bias=_b2,
-        num_buffers=num_buffers2,
-        persistent_workers=persistent_workers2,
-        cluster_m=cluster_m2,
-        cluster_n=cluster_n2,
-        waves_per_tensor_tdm=waves_per_tensor_tdm2,
-        next_stage_prefetch=next_stage_prefetch,
-        tdm_as_in_prologue=tdm_as_in_prologue,
-        tdm_b_th=tdm_b_th,
-        lds_soa_load_interleave=lds_soa_load_interleave,
-        rolled_drain=rolled_drain,
-        **_ep_gemm2_kwargs,
-    )
+    if _f12 is None:
+        flydsl_grouped_gemm_a8w4_masked(
+            grouped_out,
+            a2_payload,
+            w2_u8,
+            a2_scale,
+            w2s_i32,
+            psum,
+            n_experts=E,
+            contiguous_m=contiguous_m,
+            N=model_dim,
+            K=inter_dim,
+            tile_m=tile_m2,
+            tile_n=tile_n2,
+            tile_k=tile_k2,
+            m_warp=m_warp2,
+            n_warp=n_warp2,
+            out_is_f16=out_is_f16,
+            a_is_fp4=_a_is_fp4,
+            stage1_act=0,
+            **sh2,
+            bias=_b2,
+            num_buffers=num_buffers2,
+            persistent_workers=persistent_workers2,
+            cluster_m=cluster_m2,
+            cluster_n=cluster_n2,
+            waves_per_tensor_tdm=waves_per_tensor_tdm2,
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            **_ep_gemm2_kwargs,
+        )
 
     if kernel_bench_callable is not None:
         kernel_bench_callable.append(
@@ -1358,6 +1601,7 @@ def _grouped_a8w4_tdm_moe(
                         out_is_f16=out_is_f16,
                         a_is_fp4=_a_is_fp4,
                         stage1_act=stage1_act,
+                        **sh1,
                         bias=_b1,
                         swiglu_limit=sl,
                         num_buffers=num_buffers,
@@ -1372,7 +1616,7 @@ def _grouped_a8w4_tdm_moe(
                         tdm_as_in_prologue=tdm_as_in_prologue,
                         tdm_b_th=tdm_b_th,
                         lds_soa_load_interleave=lds_soa_load_interleave,
-                        row_major_ascale=int(_row_major_ascale),
+                        row_major_ascale=_row_major_ascale,
                         rolled_drain=rolled_drain,
                         **_situ_kw,
                     ),
@@ -1402,6 +1646,7 @@ def _grouped_a8w4_tdm_moe(
                         out_is_f16=out_is_f16,
                         a_is_fp4=_a_is_fp4,
                         stage1_act=stage1_act,
+                        **sh1,
                         bias=_b1,
                         swiglu_limit=sl,
                         num_buffers=num_buffers,
@@ -1413,7 +1658,7 @@ def _grouped_a8w4_tdm_moe(
                         tdm_as_in_prologue=tdm_as_in_prologue,
                         tdm_b_th=tdm_b_th,
                         lds_soa_load_interleave=lds_soa_load_interleave,
-                        row_major_ascale=int(_row_major_ascale),
+                        row_major_ascale=_row_major_ascale,
                         rolled_drain=rolled_drain,
                         **_situ_kw,
                     ),
@@ -1442,6 +1687,7 @@ def _grouped_a8w4_tdm_moe(
                     out_is_f16=out_is_f16,
                     a_is_fp4=_a_is_fp4,
                     stage1_act=0,
+                    **sh2,
                     bias=_b2,
                     num_buffers=num_buffers2,
                     persistent_workers=persistent_workers2,
@@ -1497,6 +1743,65 @@ def _grouped_a8w4_tdm_moe(
     return moe_out
 
 
+def fhmoe_shared_weights(
+    w1: torch.Tensor,
+    shared_w1: torch.Tensor,
+    shared_w2: torch.Tensor,
+    shared_w1_scale: torch.Tensor,
+    shared_w2_scale: torch.Tensor,
+    shared_expert_id: int,
+    clamp_shared: bool = True,
+):
+    """Check the gfx1250 FHMoE shared expert and return its grouped-GEMM operands.
+
+    The shared expert is expert ``E - 1``: a dummy row of the routed weights,
+    which the grouped GEMMs never read. Each token routes to it, with the shared
+    expert gate as its top-k weight. Its weights are fp8 e4m3 in the routed
+    weight layout: ``shared_w1`` [1, 2*I, D] is
+    ``moe_shuffle_weight(raw, experts_cnt=1, is_guinterleave=True, gate_up=True)``
+    and ``shared_w2`` [1, D, I] is ``moe_shuffle_weight(raw, experts_cnt=1)``.
+    The scales are e8m0 per 32 along K in the routed scale layout:
+    ``moe_shuffle_scale(raw, experts_cnt=1, is_guinterleave=True, gate_up=True)``
+    for w1 and ``moe_shuffle_scale(raw, experts_cnt=1)`` for w2.
+
+    Returns (w1 bytes [2*I, D], w2 bytes [D, I], w1 scales, w2 scales).
+    """
+    from aiter import dtypes
+
+    tensors = (shared_w1, shared_w2, shared_w1_scale, shared_w2_scale)
+    if any(t is None for t in tensors):
+        raise ValueError("FHMoE needs shared_w1, shared_w2 and both scales")
+    experts = w1.shape[0]
+    if shared_expert_id != experts - 1:
+        raise ValueError(
+            f"FHMoE needs shared_expert_id == E - 1 = {experts - 1}, "
+            f"got {shared_expert_id}"
+        )
+    if not clamp_shared:
+        raise NotImplementedError("gfx1250 FHMoE has no unclamped shared SiLU")
+    if shared_w1.dtype != dtypes.fp8 or shared_w2.dtype != dtypes.fp8:
+        raise ValueError(f"FHMoE shared weights must be {dtypes.fp8}")
+    two_inter, model_dim = shared_w1.shape[-2:]
+    model_dim2, inter = shared_w2.shape[-2:]
+    if two_inter != 2 * inter or model_dim != model_dim2:
+        raise ValueError(
+            f"FHMoE shared weights: w1 {tuple(shared_w1.shape)} does not match "
+            f"w2 {tuple(shared_w2.shape)}"
+        )
+    for name, t, rows, k in (
+        ("shared_w1_scale", shared_w1_scale, two_inter, model_dim),
+        ("shared_w2_scale", shared_w2_scale, model_dim, inter),
+    ):
+        if t.numel() * t.element_size() != rows * (k // 32):
+            raise ValueError(f"{name}: {rows * (k // 32)} e8m0 bytes expected")
+    return (
+        shared_w1.view(torch.uint8).reshape(two_inter, model_dim),
+        shared_w2.view(torch.uint8).reshape(model_dim, inter),
+        shared_w1_scale.reshape(-1).view(torch.int32),
+        shared_w2_scale.reshape(-1).view(torch.int32),
+    )
+
+
 def grouped_gemm_gfx1250_a8w4(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1529,8 +1834,11 @@ def grouped_gemm_gfx1250_a8w4(
     a1_scale: torch.Tensor | None = None,
     num_valid_routes: torch.Tensor | None = None,
     allow_gather_defer: bool = True,
+    shared=None,
 ):
     """Grouped a8w4/a4w4 MoE on the TDM batched GEMM (gfx1250).
+
+    ``shared``: the FHMoE shared expert, from ``fhmoe_shared_weights``.
 
     ``w1`` MUST be GUGU: gate/up row-interleaved ([g0,u0,g1,u1,...]), i.e. what
     ``moe_shuffle_weight(..., is_guinterleave=True, gate_up=True)`` produces.
@@ -1820,6 +2128,39 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["n_warp"] = _base_nw
             _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
             _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
+        # AITER_MOE_GATHER_CFG (see moe_gather_cfg): MoE1's tiles when it
+        # gathers A (AITER_MOE_GATHER_A), per token-count bucket; MoE2 keeps
+        # its own.
+        _gspec = (
+            moe_gather_cfg(int(token_num), "fp4" if data_format == "fp4" else "fp8")
+            if (
+                moe_gather_a()
+                # A/B of a tile config without the gather (benchmarks).
+                or os.environ.get("AITER_MOE_GEMM1_CFG_ANY", "0") == "1"
+            )
+            else None
+        )
+        if _gspec == "off":
+            _tdm_kw["moe_gather"] = False
+        elif _gspec is not None:
+            _gcfg, _gsp = _gspec
+            if _gsp is not None:
+                _tdm_kw["gather_scale_prologue"] = _gsp
+            _s1 = {
+                "tile_m": _tdm_kw.get("tile_m", tile_m),
+                "tile_n": _tdm_kw.get("tile_n", int(n_warp) * 64),
+                "tile_k": _tdm_kw.get("tile_k", 128),
+                "m_warp": _tdm_kw.get("m_warp", 1),
+                "n_warp": _tdm_kw.get("n_warp", n_warp),
+                "num_buffers": _tdm_kw.get("num_buffers", num_buffers),
+            }
+            # MoE2 keeps the tiles it had (its own, or MoE1's before this).
+            for _k1 in _s1:
+                _k2 = _k1 + "2"
+                if _tdm_kw.get(_k2) is None:
+                    _tdm_kw[_k2] = _s1[_k1]
+            for _k1, _v in zip(_s1, _gcfg):
+                _tdm_kw[_k1] = _v
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,
@@ -1846,6 +2187,7 @@ def grouped_gemm_gfx1250_a8w4(
             situ_linear_beta=situ_linear_beta,
             a1_scale=a1_scale,
             allow_gather_defer=allow_gather_defer,
+            shared=shared,
             **_tdm_kw,
         )
 
@@ -1856,6 +2198,8 @@ def grouped_gemm_gfx1250_a8w4(
     # TODO(aot): AOT has no coverage for the TDM batched GEMM
     # (batched_gemm_mxfp4); grouped kernels are JIT-compiled at first use
     # until that is added back.
+    if shared is not None:
+        raise NotImplementedError("FHMoE needs the grouped TDM MoE path")
     return None
 
 
@@ -1920,13 +2264,13 @@ def _get_compiled_contiguous_psum_remap():
 
 @functools.cache
 @fast_jit_result
-def _get_compiled_route_psum_fused():
+def _get_compiled_route_psum_fused(shared_expert: int = -1, topk: int = 0):
     """Compile and cache the single-TG fused route+atomic+psum+remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_route_psum_fused_module,
     )
 
-    return build_moe_route_psum_fused_module()
+    return build_moe_route_psum_fused_module(shared_expert, topk)
 
 
 # One workgroup handles every route. NUMEL is advisory -- the route sweep is
@@ -1942,6 +2286,7 @@ def fused_route_psum_remap(
     experts: int,
     max_m: int,
     tile_m: int,
+    shared_expert: int = -1,
 ):
     """Single-launch route+atomic+psum+remap for small token counts.
 
@@ -1967,7 +2312,11 @@ def fused_route_psum_remap(
     masked_m = torch.empty(experts, dtype=torch.int32, device=device)
     starts = torch.empty(experts, dtype=torch.int32, device=device)
     psum = torch.empty(experts, dtype=torch.int32, device=device)
-    launch = _get_compiled_route_psum_fused()
+    launch = (
+        _get_compiled_route_psum_fused()
+        if shared_expert < 0
+        else _get_compiled_route_psum_fused(int(shared_expert), int(topk))
+    )
     launch(
         ptr_arg(topk_ids.to(torch.int32).reshape(-1)),
         ptr_arg(topids_to_rows),
@@ -1989,31 +2338,61 @@ class _DeferredTopk:
 
     __slots__ = (
         "gating_output",
+        "num_shared",
         "num_valid_rows",
+        "prepared",
         "renormalize",
         "topk_ids",
         "topk_weights",
     )
 
-    def __init__(self, topk_weights, topk_ids, gating_output, renormalize, nvr):
+    def __init__(
+        self,
+        topk_weights,
+        topk_ids,
+        gating_output,
+        renormalize,
+        nvr,
+        num_shared=0,
+        prepared=None,
+    ):
         self.topk_weights = topk_weights
         self.topk_ids = topk_ids
         self.gating_output = gating_output
         self.renormalize = renormalize
         self.num_valid_rows = nvr
+        self.num_shared = num_shared
+        self.prepared = prepared
 
     def resolve(self):
         from aiter import topk_softmax
 
-        token_expert_indices = torch.empty_like(self.topk_ids)
+        ids = self.topk_ids
+        if self.num_shared:
+            # The shared columns: ids after the routed experts, weights the
+            # sigmoid of their logits (topk_softmax scores them).
+            n_routed = ids.shape[1] - self.num_shared
+            n_experts = self.gating_output.shape[1] - self.num_shared
+            ids[:, n_routed:].copy_(
+                torch.arange(
+                    n_experts,
+                    n_experts + self.num_shared,
+                    dtype=ids.dtype,
+                    device=ids.device,
+                ).expand(ids.shape[0], -1)
+            )
+            ids = ids[:, :n_routed]
+        token_expert_indices = torch.empty(
+            ids.shape, dtype=ids.dtype, device=ids.device
+        )
         topk_softmax(
             self.topk_weights,
-            self.topk_ids,
+            ids,
             token_expert_indices,
             self.gating_output,
             self.renormalize,
-            0,
-            "",
+            self.num_shared,
+            "sigmoid" if self.num_shared else "",
             self.num_valid_rows,
         )
 
@@ -2027,10 +2406,17 @@ def defer_topk_softmax(
     gating_output: torch.Tensor,
     renormalize: bool,
     num_valid_rows: torch.Tensor | None = None,
+    num_fused_shared_experts: int = 0,
+    prepared=None,
 ) -> None:
     """Leave ``topk_softmax(topk_weights, topk_ids, gating_output,
     renormalize, num_valid_rows=...)`` to the next ``fused_moe`` on these
     buffers.
+
+    ``num_fused_shared_experts=1`` (FHMoE): ``gating_output`` ends in the
+    shared expert's gate logit and the buffers in its column (id after the
+    routed experts, weight the sigmoid of the logit), as ``topk_softmax`` with
+    one fused shared expert and sigmoid scoring fills them.
 
     On gfx1250 the TP grouped path then computes the top-k, the routing and the
     activation quant in one launch (``fused_topk_route_quant``) when it can,
@@ -2038,10 +2424,23 @@ def defer_topk_softmax(
     plain top-k before it reads the buffers. Nothing may read them in between,
     and the next MoE call (or ``resolve_deferred_topk``) must follow: a
     deferral replaces the previous one only after filling its buffers.
+
+    ``prepared`` (``((align_m, contiguous_m, wmma_rep), routed, num_valid_rows)``):
+    the buffers are already filled and ``routed`` is ``fused_topk_route_quant``'s
+    result for that geometry and row count (the folded router kernel); the decode path uses it in place of the
+    launch when its geometry matches (else the plain top-k refills the buffers).
     """
     resolve_deferred_topk()
+    if num_fused_shared_experts not in (0, 1):
+        raise NotImplementedError("one fused shared expert at most")
     _deferred_topk_state.pending = _DeferredTopk(
-        topk_weights, topk_ids, gating_output, renormalize, num_valid_rows
+        topk_weights,
+        topk_ids,
+        gating_output,
+        renormalize,
+        num_valid_rows,
+        num_fused_shared_experts,
+        prepared,
     )
 
 
@@ -2124,6 +2523,39 @@ class defer_gather_reduce:  # a context manager, named as one
         _gather_defer_state.req = self.prev
 
 
+_routing_hook_state = threading.local()
+
+
+class after_routing_launched:  # a context manager, named as one
+    """Call ``fn()`` once, on the host, inside the next grouped MoE call on this
+    thread: after its routing / activation-quant launches, before its first
+    expert GEMM. A caller forks a side stream there (e.g. the shared expert),
+    so the side work overlaps the expert GEMMs. Paths that never reach the
+    GEMMs leave the hook uncalled; the caller checks ``called``."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.called = False
+
+    def _run(self):
+        self.called = True
+        self.fn()
+
+    def __enter__(self):
+        self.prev = getattr(_routing_hook_state, "hook", None)
+        _routing_hook_state.hook = self._run
+        return self
+
+    def __exit__(self, *exc):
+        _routing_hook_state.hook = self.prev
+
+
+def _take_routing_hook():
+    hook = getattr(_routing_hook_state, "hook", None)
+    _routing_hook_state.hook = None
+    return hook
+
+
 def _take_gather_defer_request() -> GatherReduceDeferral | None:
     """The scope's untaken deferral, if any."""
     req = getattr(_gather_defer_state, "req", None)
@@ -2141,6 +2573,7 @@ def _get_compiled_topk_route_quant(
     quant_mode: str,
     local: bool,
     max_rows: int,
+    shared: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_topk_route_quant import (
         build_moe_topk_route_quant_module,
@@ -2155,7 +2588,19 @@ def _get_compiled_topk_route_quant(
         quant_mode=quant_mode,
         max_rows=max_rows,
         local=local,
+        shared=shared,
     )
+
+
+@functools.cache
+def topk_route_quant_decode_max_rows() -> int:
+    """Rows up to which the one-launch decode kernel serves the fused top-k /
+    route / quant; larger steps take the prefill kernel. Default its
+    ``MAX_ROWS``; AITER_TOPK_ROUTE_QUANT_DECODE_MAX_ROWS lowers it."""
+    from aiter.ops.flydsl.kernels.moe_topk_route_quant import MAX_ROWS
+
+    raw = os.environ.get("AITER_TOPK_ROUTE_QUANT_DECODE_MAX_ROWS", "")
+    return min(MAX_ROWS, int(raw)) if raw.strip() else MAX_ROWS
 
 
 def fused_topk_route_quant_supported(
@@ -2163,16 +2608,19 @@ def fused_topk_route_quant_supported(
     hidden_states: torch.Tensor,
     topk: int,
     renormalize: bool,
+    shared: bool = False,
 ) -> bool:
     """Whether ``fused_topk_route_quant`` serves this call (gfx1250, bf16, 256
-    routed experts, renormalized top-k, at most ``MAX_ROWS`` rows)."""
-    from aiter.ops.flydsl.kernels.moe_topk_route_quant import MAX_ROWS
+    routed experts, renormalized top-k, at most
+    ``topk_route_quant_decode_max_rows()`` rows; ``shared``: the logits end in
+    one shared expert's gate column)."""
+    MAX_ROWS = topk_route_quant_decode_max_rows()
 
     return (
         renormalize
         and 1 <= topk <= 16
         and gating_output.dim() == 2
-        and gating_output.shape[1] == 256
+        and gating_output.shape[1] == 256 + int(shared)
         and gating_output.dtype == torch.bfloat16
         and gating_output.stride(1) == 1
         and hidden_states.dim() == 2
@@ -2182,6 +2630,23 @@ def fused_topk_route_quant_supported(
         and gating_output.shape[0] == hidden_states.shape[0]
         and hidden_states.shape[1] % 256 == 0
         and get_gfx() == "gfx1250"
+    )
+
+
+# (token_num, feat_dim, topk) -> (align_m, contiguous_m, wmma_rep) of the grouped MoE's
+# decode fp4 calls, recorded by fused_topk_route_quant: what a router kernel that computes
+# the routing itself (fused_gemm_a16w16_router_shared_expert_topk) must produce.
+_TOPK_ROUTE_QUANT_GEOMETRY: dict = {}
+
+
+def topk_route_quant_decode_geometry(
+    token_num: int, feat_dim: int, topk: int, quant_mode: str = "fp4"
+):
+    """``(align_m, contiguous_m, wmma_rep)`` of this row count's decode call in
+    ``quant_mode`` ("fp4" or "fp8"), once an unfused call has run (e.g. the
+    warmup), else None."""
+    return _TOPK_ROUTE_QUANT_GEOMETRY.get(
+        (int(token_num), int(feat_dim), int(topk), quant_mode)
     )
 
 
@@ -2197,9 +2662,16 @@ def fused_topk_route_quant(
     num_valid_rows: torch.Tensor | None = None,
     topk_weights: torch.Tensor | None = None,
     topk_ids: torch.Tensor | None = None,
+    shared: bool = False,
 ):
     """One launch for ``topk_softmax(renormalize)`` + ``fused_route_psum_remap``
     + ``flydsl_moe_fused_quant_preshuffle(topids_to_rows=...)`` at small M.
+
+    ``shared`` (FHMoE): ``gating_output`` ends in one shared expert's gate
+    column and ``topk`` counts the routed experts only. The outputs get the
+    shared route last (id and weight as ``topk_softmax`` with one sigmoid-scored
+    shared expert writes them), its grouped rows in token order after the
+    routed experts, its ``masked_m`` / ``psum`` entry last and no quant.
 
     ``gating_output`` is (M, 256) bf16 with unit column stride (any row stride,
     e.g. the routed columns of a router GEMM that also emits a shared-expert
@@ -2211,16 +2683,22 @@ def fused_topk_route_quant(
     """
     device = hidden_states.device
     token_num, feat_dim = hidden_states.shape
-    experts = int(gating_output.shape[1])
+    experts = int(gating_output.shape[1]) - int(shared)
+    n_out = int(topk) + int(shared)
+    if not shared:
+        _TOPK_ROUTE_QUANT_GEOMETRY.setdefault(
+            (int(token_num), int(feat_dim), int(topk), quant_mode),
+            (int(align_m), int(contiguous_m), int(wmma_rep)),
+        )
     if topk_weights is None:
         topk_weights = torch.empty(
-            (token_num, topk), dtype=torch.float32, device=device
+            (token_num, n_out), dtype=torch.float32, device=device
         )
     if topk_ids is None:
-        topk_ids = torch.empty((token_num, topk), dtype=torch.int32, device=device)
-    topids_to_rows = torch.empty(token_num * topk, dtype=torch.int32, device=device)
-    masked_m = torch.empty(experts, dtype=torch.int32, device=device)
-    psum = torch.empty(experts, dtype=torch.int32, device=device)
+        topk_ids = torch.empty((token_num, n_out), dtype=torch.int32, device=device)
+    topids_to_rows = torch.empty(token_num * n_out, dtype=torch.int32, device=device)
+    masked_m = torch.empty(experts + int(shared), dtype=torch.int32, device=device)
+    psum = torch.empty(experts + int(shared), dtype=torch.int32, device=device)
     payload_bytes = feat_dim if quant_mode == "fp8" else feat_dim // 2
     payload = torch.empty(
         (1, contiguous_m, payload_bytes), dtype=torch.uint8, device=device
@@ -2254,7 +2732,7 @@ def fused_topk_route_quant(
         # Clusters past the first publish their ids here (the first uses
         # topk_ids); only a cluster's own workgroups ever read its row.
         exchange = torch.empty(
-            (clusters - 1, token_num * topk), dtype=torch.int32, device=device
+            (clusters - 1, token_num * n_out), dtype=torch.int32, device=device
         )
         # The scale cluster's per-token e8m0 rows (a dword per 4 MX blocks).
         scale_exchange = torch.empty(
@@ -2269,6 +2747,7 @@ def fused_topk_route_quant(
         quant_mode,
         local,
         topk_route_quant_max_rows(token_num, local),
+        bool(shared),
     )
     launch(
         ptr_arg(gating_output),
@@ -2292,7 +2771,7 @@ def fused_topk_route_quant(
         topk_weights,
         topk_ids,
         masked_m,
-        topids_to_rows.view(token_num, topk),
+        topids_to_rows.view(token_num, n_out),
         psum,
         payload,
         scale,
@@ -2309,6 +2788,9 @@ def _get_compiled_topk_route_quant_prefill(
     slots: int,
     waves: int,
     quant_mode: str,
+    shared: bool = False,
+    row_major_scale: bool = False,
+    gather_payload: bool = False,
     tdm_store: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import (
@@ -2323,7 +2805,95 @@ def _get_compiled_topk_route_quant_prefill(
         slots=slots,
         waves=waves,
         quant_mode=quant_mode,
+        shared=shared,
+        row_major_scale=row_major_scale,
+        gather_payload=gather_payload,
         tdm_store=tdm_store,
+    )
+
+
+@functools.cache
+def moe_gather_a() -> bool:
+    """AITER_MOE_GATHER_A=1: at prefill sizes (the prefill top-k / route /
+    quant with row-major scales) the activation's MXFP4 rows are written once a
+    token and MoE1 TDM-gathers its A rows by index, instead of reading the
+    top-k copies the route/quant writes otherwise."""
+    return os.environ.get("AITER_MOE_GATHER_A", "0") in _TRUTHY_ENV
+
+
+def moe_gather_cfg(token_num: int, quant_mode: str = "fp4"):
+    """MoE1's tile for a ``token_num``-row call from AITER_MOE_GATHER_CFG
+    (``quant_mode`` "fp4") or AITER_MOE_GATHER_CFG_FP8 (``quant_mode`` "fp8",
+    the a8w4 MoE: MXFP8 rows are twice as wide, so its tiles are its own; unset,
+    every fp8 call keeps its CSV tile):
+    None keeps the CSV tile (which gathers A when it can), ``"off"`` turns the
+    gather off, otherwise ``((tile_m, tile_n, tile_k, m_warp, n_warp,
+    num_buffers), scale_prologue or None)``.
+
+    AITER_MOE_GATHER_CFG is ``entry[;entry...]``, each ``[min_tokens:]spec``
+    with ``spec`` one of ``tile_m,tile_n,tile_k,m_warp,n_warp,num_buffers``
+    (an optional 7th value: the gather's scale prologue 0..3, as
+    AITER_TDM_GATHER_SCALE_PROLOGUE), ``csv`` or ``off``. An entry holds from
+    its ``min_tokens`` up to the next larger bound; an entry without one starts
+    at AITER_MOE_GATHER_CFG_MIN_TOKENS (default 2048), so the single-tile form
+    ``AITER_MOE_GATHER_CFG=128,256,256,2,4,3`` keeps its meaning. Below the
+    smallest bound the CSV tile runs."""
+    raw = os.environ.get(
+        "AITER_MOE_GATHER_CFG" if quant_mode == "fp4" else "AITER_MOE_GATHER_CFG_FP8", ""
+    )
+    if not raw.strip():
+        return None
+    entries = _parse_moe_gather_cfg(
+        raw, int(os.environ.get("AITER_MOE_GATHER_CFG_MIN_TOKENS", "2048"))
+    )
+    spec = None
+    for bound, value in entries:
+        if int(token_num) < bound:
+            break
+        spec = value
+    return None if spec == "csv" else spec
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_moe_gather_cfg(raw: str, default_min: int):
+    """AITER_MOE_GATHER_CFG's entries as ((min_tokens, spec), ...) sorted by
+    bound (see moe_gather_cfg)."""
+    entries = {}
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        bound, sep, spec = part.rpartition(":")
+        bound = int(bound) if sep else int(default_min)
+        spec = spec.strip().lower()
+        if spec not in ("csv", "off"):
+            vals = tuple(int(v) for v in spec.split(","))
+            # Fewer than six values override a prefix, as the single-tile form
+            # always did.
+            if not 1 <= len(vals) <= 7:
+                raise ValueError(
+                    "AITER_MOE_GATHER_CFG: a tile is tile_m,tile_n,tile_k,m_warp,"
+                    f"n_warp,num_buffers[,scale_prologue], got {part!r}"
+                )
+            sp = vals[6] if len(vals) == 7 else None
+            if sp is not None and sp not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"AITER_MOE_GATHER_CFG: the scale prologue is 0..3, got {part!r}"
+                )
+            spec = (vals[:6], sp)
+        if bound in entries:
+            raise ValueError(f"AITER_MOE_GATHER_CFG: bound {bound} given twice")
+        entries[bound] = spec
+    return tuple(sorted(entries.items()))
+
+
+@functools.cache
+def topk_route_quant_prefill_row_major_scale() -> bool:
+    """AITER_TOPK_ROUTE_QUANT_PREFILL_ROW_MAJOR_SCALE=1: the prefill top-k /
+    route / quant writes each route's e8m0 row row-major next to its payload
+    and MoE1 reads the scales row-major: no scale preshuffle launch."""
+    return os.environ.get("AITER_TOPK_ROUTE_QUANT_PREFILL_ROW_MAJOR_SCALE", "0") in (
+        _TRUTHY_ENV
     )
 
 
@@ -2382,23 +2952,49 @@ def _prefill_geometry(token_num: int, device) -> tuple[int, int, int, int]:
 
     idx = device.index if device.index is not None else torch.cuda.current_device()
     grid = max(1, min(_num_cus(idx), int(token_num)))
-    tpw = -(-int(token_num) // grid)
+    # AITER_TOPK_ROUTE_QUANT_PREFILL_MIN_TOKENS_PER_WG: fewer, fuller workgroups
+    # (fewer arrivals at the all-workgroup wait) for small steps.
+    tpw = max(
+        -(-int(token_num) // grid),
+        int(os.environ.get("AITER_TOPK_ROUTE_QUANT_PREFILL_MIN_TOKENS_PER_WG", "1")),
+    )
     grid = -(-int(token_num) // tpw)
     waves = next((w for w in WAVE_CHOICES if w >= tpw), WAVE_CHOICES[-1])
     return grid, tpw, -(-tpw // waves), waves
 
 
-def _prefill_tdm_geometry(tpw: int, feat_dim: int, topk: int):
+def _prefill_tdm_geometry(
+    tpw: int,
+    feat_dim: int,
+    topk: int,
+    quant_mode: str = "fp4",
+    gather_payload: bool = False,
+):
     """(slots, waves) of the TDM-store variant, or None to keep the register
     store. It replaces the 32-wave launches (more than 16 tokens a workgroup)
-    by 16 waves holding twice the slots; AITER_MOE_PREFILL_TDM_STORE=0 opts out."""
+    by 16 waves holding twice the slots; AITER_MOE_PREFILL_TDM_STORE=0 opts out.
+
+    Same outputs as the register store with ``shared``, ``row_major_scale`` and
+    fp8 (MXFP8 rows: fewer slots fit in LDS, so 32768 tokens keep the register
+    store). Never with ``gather_payload`` (AITER_MOE_GATHER_A): that path writes
+    each token's payload row once, before the all-workgroup wait, and has no
+    per-route payload stores for the TDM store to replace, so it keeps its own
+    kernel and geometry unchanged."""
     from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import tdm_store_fits
 
-    if os.environ.get("AITER_MOE_PREFILL_TDM_STORE", "1") == "0" or tpw <= 16:
+    if (
+        gather_payload
+        or os.environ.get("AITER_MOE_PREFILL_TDM_STORE", "1") == "0"
+        or tpw <= 16
+    ):
         return None
     waves = 16
     slots = -(-int(tpw) // waves)
-    return (slots, waves) if tdm_store_fits(feat_dim, topk, slots, waves) else None
+    return (
+        (slots, waves)
+        if tdm_store_fits(feat_dim, topk, slots, waves, quant_mode)
+        else None
+    )
 
 
 def fused_topk_route_quant_prefill_supported(
@@ -2406,11 +3002,11 @@ def fused_topk_route_quant_prefill_supported(
     hidden_states: torch.Tensor,
     topk: int,
     renormalize: bool,
+    shared: bool = False,
 ) -> bool:
     """Whether ``fused_topk_route_quant_prefill`` serves this call: the decode
-    kernel's operand rules, more than its ``MAX_ROWS`` rows and at most
-    ``MAX_SLOTS * 32`` a CU."""
-    from aiter.ops.flydsl.kernels.moe_topk_route_quant import MAX_ROWS
+    kernel's operand rules, more than ``topk_route_quant_decode_max_rows()``
+    rows and at most ``MAX_SLOTS * 32`` a CU."""
     from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import (
         MAX_SLOTS,
         WAVE_CHOICES,
@@ -2420,7 +3016,7 @@ def fused_topk_route_quant_prefill_supported(
         renormalize
         and 1 <= topk <= 16
         and gating_output.dim() == 2
-        and gating_output.shape[1] == 256
+        and gating_output.shape[1] == 256 + int(shared)
         and gating_output.dtype == torch.bfloat16
         and gating_output.stride(1) == 1
         and hidden_states.dim() == 2
@@ -2437,7 +3033,11 @@ def fused_topk_route_quant_prefill_supported(
     idx = hidden_states.device.index
     if idx is None:
         idx = torch.cuda.current_device()
-    return MAX_ROWS < m <= _num_cus(idx) * MAX_SLOTS * WAVE_CHOICES[-1]
+    return (
+        topk_route_quant_decode_max_rows()
+        < m
+        <= _num_cus(idx) * MAX_SLOTS * WAVE_CHOICES[-1]
+    )
 
 
 def fused_topk_route_quant_prefill(
@@ -2452,6 +3052,9 @@ def fused_topk_route_quant_prefill(
     num_valid_rows: torch.Tensor | None = None,
     topk_weights: torch.Tensor | None = None,
     topk_ids: torch.Tensor | None = None,
+    shared: bool = False,
+    row_major_scale: bool = False,
+    gather_payload: bool = False,
 ):
     """Two launches for the prefill front end of the grouped MoE, in place of
     eight: ``topk_softmax(renormalize)`` + the route/psum/remap + the
@@ -2459,40 +3062,74 @@ def fused_topk_route_quant_prefill(
     rows) in one kernel, then the e8m0 rows into MoE1's WMMA-interleaved
     layout (``moe_scatter_preshuffle_scale``'s pass, bounded by psum). Same
     returns and layouts as ``fused_topk_route_quant`` (rows inside an expert in
-    another order). fp4 only (the a8w4 / fp4 MoE's activation format).
+    another order). ``quant_mode`` "fp4" (MXFP4 rows, the fp4 MoE) or "fp8"
+    (MXFP8 rows, the a8w4 MoE); the e8m0 rows are the same either way.
+    ``shared`` as for ``fused_topk_route_quant``.
+
+    ``row_major_scale``: one launch; the scale comes back row-major
+    (1, contiguous_m, feat_dim // 32) for MoE1's ``row_major_ascale`` (tile
+    padding rows unwritten: MoE1 bounds them by the expert's rows).
+
+    ``gather_payload`` (with ``row_major_scale``): the payload comes back
+    token-major (1, token_num, payload_bytes), one row a token, and an eighth
+    return value is ``row_to_token`` (contiguous_m,) int32 (route rows only;
+    tile padding unwritten) for MoE1's TDM gather of its A rows.
+
+    Above 16 tokens a workgroup the payload goes out by TDM gather stores from
+    LDS (16 waves, see ``_prefill_tdm_geometry``; not with ``gather_payload``);
+    AITER_MOE_PREFILL_TDM_STORE=0 keeps the register store.
     """
-    if quant_mode != "fp4":
-        raise NotImplementedError("the prefill route/quant writes MXFP4 only")
+    if gather_payload and not row_major_scale:
+        raise ValueError("gather_payload needs row_major_scale")
+    if quant_mode not in ("fp4", "fp8"):
+        raise NotImplementedError(f"the prefill route/quant writes fp4 or fp8, not {quant_mode}")
     device = hidden_states.device
     token_num, feat_dim = hidden_states.shape
-    experts = int(gating_output.shape[1])
+    experts = int(gating_output.shape[1]) - int(shared)
+    n_out = int(topk) + int(shared)
     from aiter.ops.flydsl.kernels.moe_topk_route_quant_prefill import COUNT_BITS
 
     assert token_num * topk < (1 << COUNT_BITS), "status words count 20-bit routes"
     if topk_weights is None:
         topk_weights = torch.empty(
-            (token_num, topk), dtype=torch.float32, device=device
+            (token_num, n_out), dtype=torch.float32, device=device
         )
     if topk_ids is None:
-        topk_ids = torch.empty((token_num, topk), dtype=torch.int32, device=device)
-    topids_to_rows = torch.empty(token_num * topk, dtype=torch.int32, device=device)
-    masked_m = torch.empty(experts, dtype=torch.int32, device=device)
-    psum = torch.empty(experts, dtype=torch.int32, device=device)
+        topk_ids = torch.empty((token_num, n_out), dtype=torch.int32, device=device)
+    topids_to_rows = torch.empty(token_num * n_out, dtype=torch.int32, device=device)
+    masked_m = torch.empty(experts + int(shared), dtype=torch.int32, device=device)
+    psum = torch.empty(experts + int(shared), dtype=torch.int32, device=device)
     payload_bytes = feat_dim if quant_mode == "fp8" else feat_dim // 2
     payload = torch.empty(
-        (1, contiguous_m, payload_bytes), dtype=torch.uint8, device=device
+        (1, token_num if gather_payload else contiguous_m, payload_bytes),
+        dtype=torch.uint8,
+        device=device,
     )
     # The kernel writes row_to_token for every route row and -1 on each
     # expert's tile padding; the preshuffle bounds the rest by psum, so
     # neither buffer needs a fill.
-    compact = torch.empty((token_num, feat_dim // 32), dtype=torch.uint8, device=device)
-    row_to_token = torch.empty(int(contiguous_m), dtype=torch.int32, device=device)
+    if row_major_scale:
+        compact = torch.empty(
+            (1, int(contiguous_m), feat_dim // 32), dtype=torch.uint8, device=device
+        )
+        row_to_token = (
+            torch.empty(int(contiguous_m), dtype=torch.int32, device=device)
+            if gather_payload
+            else compact  # not written
+        )
+    else:
+        compact = torch.empty(
+            (token_num, feat_dim // 32), dtype=torch.uint8, device=device
+        )
+        row_to_token = torch.empty(int(contiguous_m), dtype=torch.int32, device=device)
     if num_valid_rows is None:
         nvr = torch.empty(0, dtype=torch.int32, device=device)
     else:
         nvr = num_valid_rows.reshape(-1)[:1].to(dtype=torch.int32)
     grid, tpw, slots, waves = _prefill_geometry(token_num, device)
-    tdm = _prefill_tdm_geometry(tpw, int(feat_dim), int(topk))
+    tdm = _prefill_tdm_geometry(
+        tpw, int(feat_dim), int(topk), quant_mode, bool(gather_payload)
+    )
     if tdm is not None:
         slots, waves = tdm
     _get_compiled_topk_route_quant_prefill(
@@ -2503,6 +3140,9 @@ def fused_topk_route_quant_prefill(
         slots,
         waves,
         quant_mode,
+        bool(shared),
+        bool(row_major_scale),
+        bool(gather_payload),
         tdm is not None,
     )(
         ptr_arg(gating_output),
@@ -2523,6 +3163,16 @@ def fused_topk_route_quant_prefill(
         int(grid),
         stream=torch.cuda.current_stream(),
     )
+    if row_major_scale:
+        return (
+            topk_weights,
+            topk_ids,
+            masked_m,
+            topids_to_rows.view(token_num, topk),
+            psum,
+            payload,
+            compact,
+        ) + ((row_to_token,) if gather_payload else ())
     scale_w = feat_dim // 32
     scale = torch.empty(
         (1, contiguous_m // wmma_rep, scale_w * wmma_rep),
@@ -2533,6 +3183,7 @@ def fused_topk_route_quant_prefill(
         ptr_arg(compact),
         ptr_arg(scale),
         ptr_arg(row_to_token),
+        # The last routed expert's end (the shared rows have no MX scales).
         ptr_arg(psum[experts - 1 :]),
         int(contiguous_m) // (int(wmma_rep) * 16),
         stream=torch.cuda.current_stream(),
@@ -2541,7 +3192,7 @@ def fused_topk_route_quant_prefill(
         topk_weights,
         topk_ids,
         masked_m,
-        topids_to_rows.view(token_num, topk),
+        topids_to_rows.view(token_num, n_out),
         psum,
         payload,
         scale,

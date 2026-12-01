@@ -65,6 +65,50 @@ def mx_e8m0_scale(amax, EXP_OFFSET: gl.constexpr):
 
 
 @gluon.jit
+def mx32_e4m3_groups(y):
+    """1x32 MXFP8 of bf16-valued fp32 ``y`` [groups, 32], one group a row, as the
+    standalone 1x32 quant (per_group_quant_hip, scale_type e8m0, group 32): amax from
+    the 1e-10 floor (capped at 448 * 2^119), e = RoundUp ceil_pow2(amax / 448) as the
+    e8m0 byte, the value y * 2^(127 - e) clamped to +-448. Returns (the clamped fp32
+    values, which convert to e4m3 by RNE, and the e8m0 bytes as int32 [groups])."""
+    amax = gl.max(gl.abs(y), 1)
+    amax = gl.minimum(gl.maximum(amax, 1.0e-10), 448.0 * 6.646139978924579e35)
+    bits = (amax * (1.0 / 448.0)).to(gl.uint32, bitcast=True)
+    expo = ((bits >> 23) & 0xFF).to(gl.int32)
+    expo = expo + (((bits & 0x7FFFFF) != 0) & (expo < 0xFF)).to(gl.int32)
+    inv = ((254 - gl.minimum(expo, 253)).to(gl.uint32) << 23).to(
+        gl.float32, bitcast=True
+    )
+    return gl.minimum(gl.maximum(y * inv[:, None], -448.0), 448.0), expo
+
+
+@gluon.jit
+def e4m3_bits(v):
+    """fp32 ``v``, |v| <= 448, to its e4m3fn byte by RNE (uint8), in integer and fp32
+    arithmetic: the bits of the hardware conversion. A kernel without an fp8 conversion
+    does not set the MODE register at entry, so its uniform loads stay scalar."""
+    bits = v.to(gl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    mag = bits & 0x7FFFFFFF
+    # normal (|v| >= 2^-6): round the mantissa to 3 bits (RNE), rebias 127 -> 7
+    nrm = ((mag + 0x7FFFF + ((mag >> 20) & 1)) >> 20) - (120 << 3)
+    # subnormal: |v| / 2^-9 rounded to an integer (RNE by the 2^23 trick)
+    a = mag.to(gl.float32, bitcast=True)
+    sub = ((a * 512.0 + 8388608.0) - 8388608.0).to(gl.uint32)
+    return (gl.where(mag < 0x3C800000, sub, nrm) | sign).to(gl.uint8)
+
+
+@gluon.jit
+def mx32_scale_offsets(row, group, KG: gl.constexpr, N32K4: gl.constexpr):
+    """Byte offset of the e8m0 scale of (row, 32-column group) in the 1x32 GEMM's
+    x-scale buffer, KG groups a row: n32k4 (rows padded to 32) or row-major."""
+    if N32K4:
+        return (row // 32) * (KG * 32) + (group // 4) * 128 + (row % 32) * 4 + group % 4
+    else:
+        return row * KG + group
+
+
+@gluon.jit
 def load_interleaved_cos_sin(
     cos_ptr,
     sin_ptr,

@@ -137,6 +137,20 @@ class AttentionConfig:
     Q_NVFP4: gl.constexpr
     KV_NVFP4: gl.constexpr  # the K cache (and the V cache unless V_NVFP4 says otherwise)
     V_NVFP4: gl.constexpr
+    # A8K4V4PT: an fp4pt V (e2m1 in the NVFP4-V layout + one fp32 scale per token at the page row's tail)
+    V_FP4PT: gl.constexpr
+    # an e2m1 V (NVFP4 or fp4pt): the shuffled e2m1 page data, its second TDM op and the ds_load_tr4 repacking load
+    V_FP4: gl.constexpr
+    # fp4pt PV variant (1 SCALE_ON_P: bf16 PV on the upcast V; 2 PV_FP8FP4: fp8 P x e2m1 V scaled WMMA)
+    V_PT_MODE: gl.constexpr
+    PT_FP8_PV: gl.constexpr
+    # fp4pt: the per-token fp32 scales, as P's columns; PV_FP8FP4: the e8m0 scales of the fp8 P operand
+    v_pt_scales_layout: gl.constexpr
+    p_scales_layout: gl.constexpr
+    # PV_FP8FP4: the scales read again 8 a lane (warps broadcast) for the tile's maximum, and P's e8m0 scales in
+    # the scaled fp8 downcast's layout (the accumulator's, quotient by 32 keys)
+    v_pt_scales_max_layout: gl.constexpr
+    p_dc_scales_layout: gl.constexpr
     SCALE_PRESHUFFLE: gl.constexpr
     K_OPS: gl.constexpr
     V_OPS: gl.constexpr
@@ -202,6 +216,8 @@ class AttentionConfig:
         Q_NVFP4=False,
         KV_NVFP4=False,
         V_NVFP4=None,
+        V_FP4PT=False,
+        V_PT_MODE=2,
     ):
         self.HEAD_SIZE = gl.constexpr(HEAD_SIZE)
         self.BLOCK_SIZE = gl.constexpr(BLOCK_SIZE)
@@ -294,11 +310,19 @@ class AttentionConfig:
         V_NVFP4 = KV_NVFP4 if V_NVFP4 is None else V_NVFP4
         assert V_NVFP4 == KV_NVFP4 or (KV_NVFP4 and Q_FP8)
         self.V_NVFP4 = gl.constexpr(V_NVFP4)
+        # A8K4V4PT: NVFP4 K (as A8K4V8) with an fp4pt V, fp8 Q
+        assert not V_FP4PT or (KV_NVFP4 and not V_NVFP4 and Q_FP8)
+        self.V_FP4PT = gl.constexpr(V_FP4PT)
+        self.V_FP4 = gl.constexpr(V_NVFP4 or V_FP4PT)
+        assert V_PT_MODE in (1, 2)
+        self.V_PT_MODE = gl.constexpr(V_PT_MODE)
+        self.PT_FP8_PV = gl.constexpr(V_FP4PT and V_PT_MODE == 2)
         # NVFP4 scales are preshuffled in groups of this many page rows (128, or the page when shorter)
         self.SCALE_PRESHUFFLE = gl.constexpr(min(128, BLOCK_SIZE))
         # TDM ops per page load: data, plus the scales of an NVFP4 cache (see _tdm_ops_after)
         self.K_OPS = gl.constexpr(2 if KV_NVFP4 else 1)
-        self.V_OPS = gl.constexpr(2 if V_NVFP4 else 1)
+        # (fp4pt V: the e2m1 data, then the per-token fp32 tail scales)
+        self.V_OPS = gl.constexpr(2 if self.V_FP4 else 1)
         # Q elements per row in memory: packed e2m1 holds two per byte
         self.HEAD_SIZE_Q = gl.constexpr(HEAD_SIZE // 2 if Q_NVFP4 else HEAD_SIZE)
         if KV_NVFP4:
@@ -311,6 +335,9 @@ class AttentionConfig:
             # several pages through the gather loader
             if V_NVFP4:
                 assert BLOCK_SIZE == 128 and TILE_SIZE == BLOCK_SIZE
+            elif V_FP4PT:
+                # fp4pt V: 128-token pages, tiles of one or more pages (the tail scales are per page row)
+                assert BLOCK_SIZE == 128 and TILE_SIZE % BLOCK_SIZE == 0
             else:
                 assert BLOCK_SIZE in (64, 128) and TILE_SIZE % BLOCK_SIZE == 0
             assert Q_FP8 or Q_NVFP4
@@ -331,7 +358,13 @@ class AttentionConfig:
                 gl.amd.AMDWMMALayout(
                     version=3,
                     transposed=True,
-                    instr_shape=[16, 16, 32] if V_NVFP4 else [16, 16, FP8_K_DIM_PV],
+                    # bf16 PV for an NVFP4 V and fp4pt SCALE_ON_P; fp8 (A8K4V8) or the scaled fp8 x e2m1
+                    # 16x16x128 (fp4pt PV_FP8FP4, P as Q and V as K in the QK) otherwise
+                    instr_shape=(
+                        [16, 16, 32]
+                        if V_NVFP4 or (V_FP4PT and not self.PT_FP8_PV)
+                        else [16, 16, FP8_K_DIM_PV]
+                    ),
                     warp_bases=warp_bases,
                 )
             )
@@ -357,14 +390,15 @@ class AttentionConfig:
                     self.k_layout, [TILE_SIZE // 2, HEAD_SIZE // 16], scale_factor=16
                 )
             )
-            # 8 packed bytes (16 e2m1) per lane: unpacks to the k_width-16 bf16 V operand
+            # 8 packed bytes (16 e2m1) per lane: unpacks to the k_width-16 bf16 V operand. fp4pt PV_FP8FP4: 16
+            # bytes (32 e2m1), the scaled WMMA's packed B operand, as K's in the QK.
             self.v_packed_layout = gl.constexpr(
                 gl.DotOperandLayout(
                     1,
                     gl.amd.AMDWMMALayout(
                         version=3, transposed=True, instr_shape=[16, 16, 64], warp_bases=warp_bases
                     ),
-                    8,
+                    16 if self.PT_FP8_PV else 8,
                 )
             )
             # V scales broadcast over the 16 values of their group, in the V operand's register order (key rows,
@@ -382,6 +416,50 @@ class AttentionConfig:
                 )
             )
             self.SCALE_K_WIDTH = gl.constexpr(min(16, HEAD_SIZE // 16))
+            # fp4pt: the tile's [TILE_SIZE] per-token scales multiply P's columns (the S / P accumulator)
+            self.v_pt_scales_layout = gl.constexpr(
+                gl.SliceLayout(0, self.pv_layout) if V_FP4PT else None
+            )
+            # PV_FP8FP4: one e8m0 scale per (P row, 32 keys), all the tile's power of two, for the WMMA ...
+            self.p_scales_layout = gl.constexpr(
+                gl.amd.gfx1250.get_wmma_scale_layout(
+                    self.p_layout, [BLOCK_M, TILE_SIZE // 32], scale_factor=32
+                )
+                if self.PT_FP8_PV
+                else None
+            )
+            # ... and for the fp8 downcast of P * s, which divides by it: the accumulator layout (transposed WMMA:
+            # registers N 1 / 2 / 4, lanes M 1..8 and N 8, registers N 16.. then M past the warps' rows, warps M
+            # 16..) with the N bases below 32 dropped
+            n_groups = int(math.log2(TILE_SIZE // 32))
+            m_reps = int(math.log2(BLOCK_M // (16 * NUM_WARPS)))
+            self.p_dc_scales_layout = gl.constexpr(
+                gl.DistributedLinearLayout(
+                    reg_bases=[[0, 2**i] for i in range(n_groups)]
+                    + [[16 * NUM_WARPS * 2**i, 0] for i in range(m_reps)],
+                    lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]],
+                    warp_bases=[
+                        [16 * 2**i, 0] for i in range(int(math.log2(NUM_WARPS)))
+                    ],
+                    block_bases=[],
+                    shape=[BLOCK_M, TILE_SIZE // 32],
+                )
+                if self.PT_FP8_PV
+                else None
+            )
+            # the scales as P's columns are TILE_SIZE / 2 a lane in the transposed accumulator layout; their maximum
+            # is taken over a second, compact read: TILE_SIZE / 32 a lane, every warp the whole tile
+            self.v_pt_scales_max_layout = gl.constexpr(
+                gl.DistributedLinearLayout(
+                    reg_bases=[[2**i] for i in range(int(math.log2(TILE_SIZE // 32)))],
+                    lane_bases=[[(TILE_SIZE // 32) * 2**i] for i in range(5)],
+                    warp_bases=[[0]] * int(math.log2(NUM_WARPS)),
+                    block_bases=[],
+                    shape=[TILE_SIZE],
+                )
+                if self.PT_FP8_PV
+                else None
+            )
         else:
             self.q_scales_layout = gl.constexpr(None)
             self.k_scales_layout = gl.constexpr(None)
@@ -389,6 +467,10 @@ class AttentionConfig:
             self.v_packed_layout = gl.constexpr(None)
             self.v_scales_layout = gl.constexpr(None)
             self.SCALE_K_WIDTH = gl.constexpr(0)
+            self.v_pt_scales_layout = gl.constexpr(None)
+            self.p_scales_layout = gl.constexpr(None)
+            self.v_pt_scales_max_layout = gl.constexpr(None)
+            self.p_dc_scales_layout = gl.constexpr(None)
 
         ELEMENT_SIZE = 8 if Q_FP8 else 16
         MAX_LOAD = 128
@@ -522,7 +604,10 @@ class TDMKVLoader:
         kv_head_idx,
         block_table_stride,
         REMOVE_INDIRECT_ACCESS,
+        num_blocks,
     ):
+        # num_blocks: the KV pool's page count, only the TDM descriptors' row bound: cfg.num_blocks (a
+        # constexpr), or the runtime i32 of NUM_BLOCKS_RUNTIME (AITER_UA_FP4PT_NO_SPECIALIZE)
         kv_cfg = TDMKVLoaderConfig(cfg, REMOVE_INDIRECT_ACCESS)
         if cfg.KV_NVFP4:
             return TDMKVLoader.initialize_nvfp4(
@@ -533,14 +618,15 @@ class TDMKVLoader:
                 block_tables_ptr_shifted,
                 kv_head_idx,
                 block_table_stride,
+                num_blocks,
             )
         else:
             k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=key_cache_ptr,
                 shape=(
-                    (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
+                    (num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
-                    else (cfg.num_blocks * cfg.BLOCK_SIZE, cfg.NUM_KV_HEADS * cfg.HEAD_SIZE)
+                    else (num_blocks * cfg.BLOCK_SIZE, cfg.NUM_KV_HEADS * cfg.HEAD_SIZE)
                 ),
                 strides=(cfg.stride_k_cache_1, 1),
                 block_shape=(
@@ -553,9 +639,9 @@ class TDMKVLoader:
             v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=value_cache_ptr,
                 shape=(
-                    (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
+                    (num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
-                    else (cfg.num_blocks * cfg.BLOCK_SIZE, cfg.NUM_KV_HEADS * cfg.HEAD_SIZE)
+                    else (num_blocks * cfg.BLOCK_SIZE, cfg.NUM_KV_HEADS * cfg.HEAD_SIZE)
                 ),
                 strides=(cfg.stride_v_cache_1, 1),
                 block_shape=(
@@ -610,12 +696,13 @@ class TDMKVLoader:
         block_tables_ptr_shifted,
         kv_head_idx,
         block_table_stride,
+        num_blocks,
     ):
         # A shuffled NVFP4 page row (one block, one KV head) is BLOCK_SIZE * HEAD_SIZE / 2 bytes of packed e2m1
         # followed by BLOCK_SIZE * HEAD_SIZE / 16 e4m3 scales; each part gets its own descriptor and LDS buffer.
         DATA: gl.constexpr = cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2
         SCALES: gl.constexpr = cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 16
-        ROWS = cfg.num_blocks * cfg.NUM_KV_HEADS
+        ROWS = num_blocks * cfg.NUM_KV_HEADS
         k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=key_cache_ptr,
             shape=(ROWS, DATA),
@@ -645,6 +732,26 @@ class TDMKVLoader:
                 block_shape=(1, SCALES),
                 layout=kv_cfg.shared_v_layout,
             )
+        elif cfg.V_FP4PT:
+            # A8K4V4PT: a (block, kv head) row is [DATA B e2m1, shuffled as NVFP4 V | BLOCK_SIZE fp32 scales]; the
+            # scales are a second descriptor on the row's tail, in fp32 elements (the row stride is 128 B aligned
+            # for 128-token pages), its extent exactly the tensor's
+            v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=value_cache_ptr,
+                shape=(ROWS, DATA),
+                strides=(cfg.stride_v_cache_1, 1),
+                block_shape=(1, DATA),
+                layout=kv_cfg.shared_v_layout,
+            )
+            v_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=(value_cache_ptr + DATA).to(
+                    gl.pointer_type(gl.float32), bitcast=True
+                ),
+                shape=(ROWS, cfg.BLOCK_SIZE),
+                strides=(cfg.stride_v_cache_1 // 4, 1),
+                block_shape=(1, cfg.BLOCK_SIZE),
+                layout=kv_cfg.shared_v_layout,
+            )
         else:
             # A8K4V8: an fp8 V page, as the A8W8 loader reads it
             v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -662,7 +769,11 @@ class TDMKVLoader:
         )
         v_shared = gl.allocate_shared_memory(
             value_cache_ptr.type.element_ty,
-            [cfg.NUM_BUFFERS, 1, DATA if cfg.V_NVFP4 else cfg.BLOCK_SIZE * cfg.HEAD_SIZE],
+            [
+                cfg.NUM_BUFFERS,
+                1,
+                DATA if cfg.V_FP4 else cfg.BLOCK_SIZE * cfg.HEAD_SIZE,
+            ],
             layout=kv_cfg.shared_v_layout,
         )
         k_scales_shared = gl.allocate_shared_memory(
@@ -674,6 +785,12 @@ class TDMKVLoader:
             v_scales_shared = gl.allocate_shared_memory(
                 value_cache_ptr.type.element_ty,
                 [cfg.NUM_BUFFERS, 1, SCALES],
+                layout=kv_cfg.shared_v_layout,
+            )
+        elif cfg.V_FP4PT:
+            v_scales_shared = gl.allocate_shared_memory(
+                gl.float32,
+                [cfg.NUM_BUFFERS, 1, cfg.BLOCK_SIZE],
                 layout=kv_cfg.shared_v_layout,
             )
         else:
@@ -729,7 +846,8 @@ class TDMKVLoader:
         gl.amd.gfx1250.tdm.async_load(
             self.v_desc, offsets, self.v_shared.index(buffer_id)
         )
-        if self.cfg.V_NVFP4:
+        if self.cfg.V_FP4:
+            # NVFP4 V's e4m3 block scales; fp4pt V's per-token fp32 tail
             gl.amd.gfx1250.tdm.async_load(
                 self.v_scales_desc, offsets, self.v_scales_shared.index(buffer_id)
             )
@@ -789,7 +907,12 @@ class TDMKVLoader:
         # later: the loads issued after this one ("K" / "V" each), which may stay in flight
         if not skip_wait:
             gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
-        if self.cfg.V_NVFP4:
+        if self.cfg.V_FP4PT:
+            # fp4pt: the packed e2m1 V (compute_pv_fp4pt upcasts it or feeds it to the scaled WMMA)
+            return gl.amd.gfx1250.load_shared_fp4_repacked(
+                self.lds_unshuffle_v(buffer_id), layout=self.cfg.v_packed_layout
+            )
+        elif self.cfg.V_NVFP4:
             # V in bf16 for the PV WMMA: e2m1 upcast (unit e8m0 scale), times its e4m3 group scales
             v = gl.amd.gfx1250.load_shared_fp4_repacked(
                 self.lds_unshuffle_v(buffer_id), layout=self.cfg.v_packed_layout
@@ -823,6 +946,16 @@ class TDMKVLoader:
             )
 
     @gluon.jit
+    def load_v_pt_scales(self, buffer_id, layout: gl.constexpr):
+        # fp4pt: the tile's [TILE_SIZE] per-token fp32 scales (load_v_from_shared waited for them: they are the page's
+        # second V op). Read right after V, before a later load can refill the buffer.
+        return (
+            self.v_scales_shared.index(buffer_id)
+            .reshape((self.cfg.TILE_SIZE,))
+            .load(layout=layout)
+        )
+
+    @gluon.jit
     def load_block_ids(self, i):
         if self.kv_cfg.REMOVE_INDIRECT_ACCESS:
             return i
@@ -850,7 +983,7 @@ class TDMKVLoader:
 
     @gluon.jit
     def lds_unshuffle_v(self, buffer_id):
-        if self.cfg.V_NVFP4:
+        if self.cfg.V_FP4:
             # packed e2m1: [BLOCK_SIZE, HEAD_SIZE // 2] bytes
             return (
                 self.v_shared.index(buffer_id)
@@ -896,6 +1029,9 @@ class TDMGatherKVLoader:
     # NVFP4 K only (aliases of the K ones otherwise): the K pages' scales
     k_scales_shared: gl.shared_memory_descriptor
     k_scales_desc: gl.amd.gfx1250.tdm.tensor_descriptor
+    # fp4pt V only (aliases of the V ones otherwise): the V pages' per-token fp32 tail scales
+    v_scales_shared: gl.shared_memory_descriptor
+    v_scales_desc: gl.amd.gfx1250.tdm.tensor_descriptor
 
     @gluon.constexpr_function
     def __init__(
@@ -911,6 +1047,8 @@ class TDMGatherKVLoader:
         block_table_stride,
         k_scales_shared=None,
         k_scales_desc=None,
+        v_scales_shared=None,
+        v_scales_desc=None,
     ):
         self.cfg = cfg
         self.kv_cfg = kv_cfg
@@ -923,6 +1061,10 @@ class TDMGatherKVLoader:
         self.block_table_stride = block_table_stride
         self.k_scales_shared = k_scales_shared if k_scales_shared is not None else k_shared
         self.k_scales_desc = k_scales_desc if k_scales_desc is not None else k_desc
+        self.v_scales_shared = (
+            v_scales_shared if v_scales_shared is not None else v_shared
+        )
+        self.v_scales_desc = v_scales_desc if v_scales_desc is not None else v_desc
 
     @gluon.jit
     def initialize(
@@ -933,14 +1075,17 @@ class TDMGatherKVLoader:
         kv_head_idx,
         block_table_stride,
         REMOVE_INDIRECT_ACCESS,
+        num_blocks,
     ):
+        # num_blocks: the KV pool's page count, only the TDM descriptors' row bound: cfg.num_blocks (a
+        # constexpr), or the runtime i32 of NUM_BLOCKS_RUNTIME (AITER_UA_FP4PT_NO_SPECIALIZE)
         kv_cfg = TDMKVLoaderConfig(cfg, REMOVE_INDIRECT_ACCESS)
         if cfg.KV_NVFP4:
             # NVFP4 K pages (data and scales, two gathers) with fp8 V pages; an NVFP4 V runs one page per tile
             gl.static_assert(not cfg.V_NVFP4, "an NVFP4 V runs one page per tile")
             DATA: gl.constexpr = cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2
             SCALES: gl.constexpr = cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 16
-            ROWS = cfg.num_blocks * cfg.NUM_KV_HEADS
+            ROWS = num_blocks * cfg.NUM_KV_HEADS
             k_shared = gl.allocate_shared_memory(
                 key_cache_ptr.type.element_ty,
                 [cfg.NUM_BUFFERS, cfg.NUM_KV_BLOCKS, DATA],
@@ -951,11 +1096,28 @@ class TDMGatherKVLoader:
                 [cfg.NUM_BUFFERS, cfg.NUM_KV_BLOCKS, SCALES],
                 layout=kv_cfg.shared_k_layout,
             )
-            v_shared = gl.allocate_shared_memory(
-                value_cache_ptr.type.element_ty,
-                [cfg.NUM_BUFFERS, cfg.NUM_KV_BLOCKS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE],
-                layout=kv_cfg.shared_v_layout,
-            )
+            if cfg.V_FP4PT:
+                # fp4pt V pages: the e2m1 data and the per-token fp32 tails, two gathers
+                v_shared = gl.allocate_shared_memory(
+                    value_cache_ptr.type.element_ty,
+                    [cfg.NUM_BUFFERS, cfg.NUM_KV_BLOCKS, DATA],
+                    layout=kv_cfg.shared_v_layout,
+                )
+                v_scales_shared = gl.allocate_shared_memory(
+                    gl.float32,
+                    [cfg.NUM_BUFFERS, cfg.NUM_KV_BLOCKS, cfg.BLOCK_SIZE],
+                    layout=kv_cfg.shared_v_layout,
+                )
+            else:
+                v_shared = gl.allocate_shared_memory(
+                    value_cache_ptr.type.element_ty,
+                    [
+                        cfg.NUM_BUFFERS,
+                        cfg.NUM_KV_BLOCKS,
+                        cfg.BLOCK_SIZE * cfg.HEAD_SIZE,
+                    ],
+                    layout=kv_cfg.shared_v_layout,
+                )
             k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=key_cache_ptr,
                 shape=(ROWS, DATA),
@@ -970,26 +1132,59 @@ class TDMGatherKVLoader:
                 block_shape=(cfg.NUM_KV_BLOCKS, SCALES),
                 layout=kv_cfg.shared_k_layout,
             )
-            v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                base=value_cache_ptr,
-                shape=(ROWS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
-                strides=(cfg.stride_v_cache_1, 1),
-                block_shape=(cfg.NUM_KV_BLOCKS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
-                layout=kv_cfg.shared_v_layout,
-            )
-            return TDMGatherKVLoader(
-                cfg,
-                kv_cfg,
-                block_tables_ptr_shifted,
-                k_shared,
-                v_shared,
-                k_desc,
-                v_desc,
-                kv_head_idx,
-                block_table_stride,
-                k_scales_shared,
-                k_scales_desc,
-            )
+            if cfg.V_FP4PT:
+                v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                    base=value_cache_ptr,
+                    shape=(ROWS, DATA),
+                    strides=(cfg.stride_v_cache_1, 1),
+                    block_shape=(cfg.NUM_KV_BLOCKS, DATA),
+                    layout=kv_cfg.shared_v_layout,
+                )
+                v_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                    base=(value_cache_ptr + DATA).to(
+                        gl.pointer_type(gl.float32), bitcast=True
+                    ),
+                    shape=(ROWS, cfg.BLOCK_SIZE),
+                    strides=(cfg.stride_v_cache_1 // 4, 1),
+                    block_shape=(cfg.NUM_KV_BLOCKS, cfg.BLOCK_SIZE),
+                    layout=kv_cfg.shared_v_layout,
+                )
+                return TDMGatherKVLoader(
+                    cfg,
+                    kv_cfg,
+                    block_tables_ptr_shifted,
+                    k_shared,
+                    v_shared,
+                    k_desc,
+                    v_desc,
+                    kv_head_idx,
+                    block_table_stride,
+                    k_scales_shared,
+                    k_scales_desc,
+                    v_scales_shared,
+                    v_scales_desc,
+                )
+            else:
+                v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                    base=value_cache_ptr,
+                    shape=(ROWS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
+                    strides=(cfg.stride_v_cache_1, 1),
+                    block_shape=(cfg.NUM_KV_BLOCKS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
+                    layout=kv_cfg.shared_v_layout,
+                )
+                return TDMGatherKVLoader(
+                    cfg,
+                    kv_cfg,
+                    block_tables_ptr_shifted,
+                    k_shared,
+                    v_shared,
+                    k_desc,
+                    v_desc,
+                    kv_head_idx,
+                    block_table_stride,
+                    k_scales_shared,
+                    k_scales_desc,
+                )
         else:
             k_shared = gl.allocate_shared_memory(
                 key_cache_ptr.type.element_ty,
@@ -1004,7 +1199,7 @@ class TDMGatherKVLoader:
 
             k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=key_cache_ptr,
-                shape=(cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
+                shape=(num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
                 strides=(
                     (cfg.stride_k_cache_1, 1)
                     if cfg.SHUFFLED_KV_CACHE
@@ -1015,7 +1210,7 @@ class TDMGatherKVLoader:
             )
             v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=value_cache_ptr,
-                shape=(cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
+                shape=(num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
                 strides=(
                     (cfg.stride_v_cache_1, 1)
                     if cfg.SHUFFLED_KV_CACHE
@@ -1052,6 +1247,12 @@ class TDMGatherKVLoader:
             gl.int32
         )
         _tdm_gather(self.v_desc, src_row_indices, self.v_shared.index(buffer_id))
+        if self.cfg.V_FP4PT:
+            _tdm_gather(
+                self.v_scales_desc,
+                src_row_indices,
+                self.v_scales_shared.index(buffer_id),
+            )
 
     @gluon.jit
     def load_k_from_shared(
@@ -1092,15 +1293,21 @@ class TDMGatherKVLoader:
     ):
         if not skip_wait:
             gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
-        if self.cfg.SHUFFLED_KV_CACHE:
+        if self.cfg.V_FP4PT:
+            # fp4pt: the tile's packed e2m1 V, as TDMKVLoader's
+            return gl.amd.gfx1250.load_shared_fp4_repacked(
+                self.lds_unshuffle_v(buffer_id), layout=self.cfg.v_packed_layout
+            )
+        elif self.cfg.SHUFFLED_KV_CACHE:
             return (self.lds_unshuffle_v(buffer_id).load(layout=self.cfg.v_layout)).to(
                 target_dtype
             )
-        return (
-            self.v_shared.index(buffer_id)
-            .reshape([self.cfg.TILE_SIZE, self.cfg.HEAD_SIZE])
-            .load(layout=self.cfg.v_layout)
-        ).to(target_dtype)
+        else:
+            return (
+                self.v_shared.index(buffer_id)
+                .reshape([self.cfg.TILE_SIZE, self.cfg.HEAD_SIZE])
+                .load(layout=self.cfg.v_layout)
+            ).to(target_dtype)
 
     @gluon.jit
     def load_k_scales_from_shared(self, wait_count=0, buffer_id=0):
@@ -1156,22 +1363,49 @@ class TDMGatherKVLoader:
         )
 
     @gluon.jit
-    def lds_unshuffle_v(self, buffer_id):
-        # (NUM_KV_BLOCKS, BS*D) -> (NUM_KV_BLOCKS, BS/x, D, x)
-        # -> permute (0,1,3,2) -> (NUM_KV_BLOCKS, BS/x, x, D) -> reshape -> (TILE_SIZE, HEAD_SIZE)
+    def load_v_pt_scales(self, buffer_id, layout: gl.constexpr):
+        # fp4pt: the tile's [TILE_SIZE] per-token fp32 scales (its pages' tails)
         return (
-            self.v_shared.index(buffer_id)
-            .reshape(
-                (
-                    self.cfg.NUM_KV_BLOCKS,
-                    self.cfg.BLOCK_SIZE // self.cfg.K_WIDTH_PV,
-                    self.cfg.HEAD_SIZE,
-                    self.cfg.K_WIDTH_PV,
-                )
-            )
-            .permute((0, 1, 3, 2))
-            .reshape((self.cfg.TILE_SIZE, self.cfg.HEAD_SIZE))
+            self.v_scales_shared.index(buffer_id)
+            .reshape((self.cfg.TILE_SIZE,))
+            .load(layout=layout)
         )
+
+    @gluon.jit
+    def lds_unshuffle_v(self, buffer_id):
+        if self.cfg.V_FP4PT:
+            # packed e2m1 of the tile's pages: [TILE_SIZE, HEAD_SIZE // 2] bytes (each page's 16-token groups follow
+            # the previous page's, so the pages concatenate as one longer page)
+            return (
+                self.v_shared.index(buffer_id)
+                .reshape(
+                    (
+                        self.cfg.TILE_SIZE // 16,
+                        (self.cfg.HEAD_SIZE // 2) // (2 * self.cfg.K_WIDTH_PV),
+                        2,
+                        16,
+                        self.cfg.K_WIDTH_PV,
+                    )
+                )
+                .permute((0, 3, 1, 2, 4))
+                .reshape((self.cfg.TILE_SIZE, self.cfg.HEAD_SIZE // 2))
+            )
+        else:
+            # (NUM_KV_BLOCKS, BS*D) -> (NUM_KV_BLOCKS, BS/x, D, x)
+            # -> permute (0,1,3,2) -> (NUM_KV_BLOCKS, BS/x, x, D) -> reshape -> (TILE_SIZE, HEAD_SIZE)
+            return (
+                self.v_shared.index(buffer_id)
+                .reshape(
+                    (
+                        self.cfg.NUM_KV_BLOCKS,
+                        self.cfg.BLOCK_SIZE // self.cfg.K_WIDTH_PV,
+                        self.cfg.HEAD_SIZE,
+                        self.cfg.K_WIDTH_PV,
+                    )
+                )
+                .permute((0, 1, 3, 2))
+                .reshape((self.cfg.TILE_SIZE, self.cfg.HEAD_SIZE))
+            )
 
 
 @aggregate
@@ -1193,6 +1427,8 @@ class AttentionProgram:
     context_len_q_pos_qk: gl.tensor
     QK_scale: gl.tensor
     out_scale: gl.tensor
+    # the keys this query block reads end here (max_seq_prefix_len): fp4pt masks the tail scales past it
+    kv_end: gl.tensor
 
     @gluon.constexpr_function
     def __init__(
@@ -1209,6 +1445,7 @@ class AttentionProgram:
         context_len_q_pos_qk,
         QK_scale,
         out_scale,
+        kv_end,
         q_scales=None,
     ):
         self.cfg = cfg
@@ -1224,6 +1461,7 @@ class AttentionProgram:
         self.context_len_q_pos_qk = context_len_q_pos_qk
         self.QK_scale = QK_scale
         self.out_scale = out_scale
+        self.kv_end = kv_end
 
     @gluon.jit
     def initialize(
@@ -1293,9 +1531,18 @@ class AttentionProgram:
         # split_idx==0 / NUM_SPLITS==1 is a no-op
         if NUM_SPLITS > 1:
             active_tiles = tile_end - tile_start
-            tiles_per_split = (active_tiles + NUM_SPLITS - 1) // NUM_SPLITS
+            # the reordered loop variants run a prologue tile and two epilogue tiles,
+            # so a range past tile 0 needs at least 3: 3 tiles a split at least, and
+            # a tail of 1-2 tiles joins the split before it (the next one is empty)
+            tiles_per_split = gl.maximum(
+                (active_tiles + NUM_SPLITS - 1) // NUM_SPLITS, 3
+            )
             split_start = tile_start + split_idx * tiles_per_split
-            tile_end = gl.minimum(split_start + tiles_per_split, tile_end)
+            split_end = gl.minimum(split_start + tiles_per_split, tile_end)
+            split_end = gl.where(tile_end - split_end < 3, tile_end, split_end)
+            tail = (split_idx > 0) & (tile_end - split_start < 3)
+            split_start = gl.where(tail, tile_end, split_start)
+            tile_end = split_end
             tile_start = split_start
 
         safe_tile_end = gl.minimum(safe_tile_end, tile_end - 1)
@@ -1328,6 +1575,7 @@ class AttentionProgram:
             context_len_q_pos_qk,
             QK_scale,
             out_scale,
+            max_seq_prefix_len,
             q_scales,
         )
 
@@ -1423,7 +1671,10 @@ class AttentionProgram:
     def softmax_part1(self, p, L, acc, alpha, target_dtype=gl.bfloat16):
         acc = acc * alpha[:, None]
         l_ij = gl.sum(p, 1)
-        if target_dtype != gl.bfloat16 and not self.cfg.V_NVFP4:
+        if self.cfg.V_FP4PT:
+            # fp4pt: P stays fp32 until scale_p_v_pt multiplies in the per-token scales (L takes the unscaled P)
+            pass
+        elif target_dtype != gl.bfloat16 and not self.cfg.V_NVFP4:
             p = p.to(target_dtype)
         else:
             # NVFP4 V: the PV WMMA is BF16 whatever the Q dtype
@@ -1435,6 +1686,104 @@ class AttentionProgram:
     def compute_pv(self, p, v, acc):
         p = gl.convert_layout(p, self.cfg.p_layout)
         return gl.amd.gfx1250.wmma(p, v, acc)
+
+    @gluon.jit
+    def mask_v_pt_scales(self, s, j, layout: gl.constexpr):
+        """Zero the scales of the keys past this block's kv_end, so unwritten page slots (NaN / inf, or a padding
+        page's garbage) cannot reach the accumulator through 0 * s, nor (PV_FP8FP4) the tile's maximum. Only on the
+        loop's epilogue tiles, the only ones that can reach past kv_end."""
+        keys_left = self.kv_end - j * self.cfg.TILE_SIZE
+        offs = gl.arange(0, self.cfg.TILE_SIZE, layout=layout)
+        return gl.where(offs < keys_left, s, 0.0)
+
+    @gluon.jit
+    def v_pt_exponent(self, s_max):
+        """PV_FP8FP4: the biased exponent e of the tile's power of two 2^E > max s (P * s / 2^E < 1 keeps e4m3's
+        range): the fp8 P operand's e8m0 scale."""
+        e = (s_max.to(gl.int32, bitcast=True) >> 23) & 0xFF
+        return gl.minimum(e + 1, 253)
+
+    @gluon.jit
+    def scale_p_v_pt(self, p, s, e):
+        """A8K4V4PT: P[:, t] * s[t] (fp32 P, after the row sum L took the unscaled P), cast for the PV WMMA.
+        SCALE_ON_P: bf16 (rtz) P. PV_FP8FP4: fp8 P * s / 2^E (the scaled downcast divides by e), and 2^E the fp8
+        P operand's e8m0 scale (V's stays 1.0). Returns (P, its e8m0 scales; SCALE_ON_P: e, unused).
+        """
+        if self.cfg.PT_FP8_PV:
+            p_dc_scales = (
+                gl.zeros(
+                    [self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 32],
+                    gl.int32,
+                    layout=self.cfg.p_dc_scales_layout,
+                )
+                + e
+            ).to(gl.uint8)
+            p = gl.amd.gfx1250.scaled_downcast(
+                p * s[None, :], p_dc_scales, "e4m3", axis=1
+            )
+            p_scales = (
+                gl.zeros(
+                    [self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 32],
+                    gl.int32,
+                    layout=self.cfg.p_scales_layout,
+                )
+                + e
+            ).to(gl.uint8)
+            return p, p_scales
+        else:
+            return (p * s[None, :]).to(gl.bfloat16, fp_downcast_rounding="rtz"), e
+
+    @gluon.jit
+    def scale_p_v_pt_rows(self, p, s, e, l_ij):
+        """Fixed-max loop, PV_FP8FP4: scale_p_v_pt with a per-row power of two on top of the tile's 2^E. P is
+        relative to the fixed reference max, not to the tile's max, so a tile's P can sit far below 1 (where e4m3
+        flushes it) or above e4m3's 448. Since max(P * s) / 2^E <= max(P) <= l_ij (the row sum L takes anyway),
+        the row's e8m0 scale 2^E * 2^(floor(log2 l_ij) - 7) keeps the row's largest value below 256 and at or
+        above 2^-7 * 256 / 128 = 1 whenever its 128 keys are equal (the normalization of the running-max loop),
+        higher when a few keys dominate. Costs one exponent extract and add per row, no reduction."""
+        le = (l_ij.to(gl.int32, bitcast=True) >> 23) & 0xFF
+        er = gl.minimum(gl.maximum(le + (e - 134), 1), 254)
+        er_dc = gl.convert_layout(er, gl.SliceLayout(1, self.cfg.p_dc_scales_layout))
+        p_dc_scales = (
+            gl.zeros([self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 32], gl.int32, layout=self.cfg.p_dc_scales_layout)
+            + er_dc[:, None]
+        ).to(gl.uint8)
+        p = gl.amd.gfx1250.scaled_downcast(p * s[None, :], p_dc_scales, "e4m3", axis=1)
+        er_w = gl.convert_layout(er, gl.SliceLayout(1, self.cfg.p_scales_layout))
+        p_scales = (
+            gl.zeros([self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 32], gl.int32, layout=self.cfg.p_scales_layout)
+            + er_w[:, None]
+        ).to(gl.uint8)
+        return p, p_scales
+
+    @gluon.jit
+    def compute_pv_fp4pt(self, p, v, acc, p_scales):
+        """A8K4V4PT PV on the packed e2m1 V (one tile, or one head-dim half of it), P from scale_p_v_pt.
+        PV_FP8FP4: the scaled 16x16x128 WMMA, fp8 P (e8m0 p_scales) x e2m1 V (unit scale).
+        SCALE_ON_P: V upcast to bf16 (unit e8m0 scale), bf16 16x16x32 WMMA."""
+        p = gl.convert_layout(p, self.cfg.p_layout)
+        if self.cfg.PT_FP8_PV:
+            return gl.amd.gfx1250.wmma_scaled(p, p_scales, "e4m3", v, None, "e2m1", acc)
+        else:
+            v_unit_scales = gl.full(
+                (v.shape[0] * 2, v.shape[1]),
+                127,
+                dtype=gl.uint8,
+                layout=self.cfg.v_layout,
+            )  # 1.0 in e8m0
+            v = gl.amd.gfx1250.scaled_upcast(v, v_unit_scales, gl.bfloat16, axis=0)
+            v = gl.convert_layout(v, self.cfg.v_layout, assert_trivial=True)
+            return gl.amd.gfx1250.wmma(p, v, acc)
+
+    @gluon.jit
+    def pv_tile(self, p, v, s, e, acc):
+        """One tile's PV: fp4pt scales P (scale_p_v_pt) and runs compute_pv_fp4pt; other formats compute_pv
+        (s, e unused)."""
+        if self.cfg.V_FP4PT:
+            p, p_scales = self.scale_p_v_pt(p, s, e)
+            return self.compute_pv_fp4pt(p, v, acc, p_scales)
+        else:
+            return self.compute_pv(p, v, acc)
 
     @gluon.jit
     def store_output(
@@ -1658,9 +2007,10 @@ class AttentionProgram:
         cur_batch_query_len,
         NUM_SPLITS: gl.constexpr,
     ):
-        """Split-KV partials: store the *un-reduced* M (raw row max), L (exp sum)
-        and acc (un-normalized PV accumulator) for this split. The cross-split
-        reduction (flash rescale by exp2((M_s - max_s M)*QK_scale)) is done later.
+        """Split-KV partials in the reduce_segments format: M (row max, scaled to
+        the exp2 domain by QK_scale), L (exp sum) and acc (un-normalized PV
+        accumulator, times out_scale: the V descale when the launch passes no
+        out_scale, as reduce_segments applies the output scale).
 
         Buffers are contiguous:
             partial_acc : [num_tokens, NUM_QUERY_HEADS, NUM_SPLITS, HEAD_SIZE]
@@ -1688,12 +2038,12 @@ class AttentionProgram:
             + split_idx * cfg.HEAD_SIZE
             + offs_d[None, :]
         )
-        gl.store(partial_acc_ptr + acc_offs, acc, mask=row_mask[:, None])
+        gl.store(partial_acc_ptr + acc_offs, acc * self.out_scale, mask=row_mask[:, None])
 
         # M, L: [BLOCK_M]
         ml_stride_0: gl.constexpr = cfg.NUM_QUERY_HEADS * NUM_SPLITS
         ml_offs = query_offset_0 * ml_stride_0 + query_offset_1 * NUM_SPLITS + split_idx
-        gl.store(partial_m_ptr + ml_offs, M, mask=row_mask)
+        gl.store(partial_m_ptr + ml_offs, M * self.QK_scale, mask=row_mask)
         gl.store(partial_l_ptr + ml_offs, L, mask=row_mask)
 
     @gluon.jit
@@ -1703,6 +2053,11 @@ class AttentionProgram:
             dtype=gl.float32,
             layout=self.cfg.qk_layout,
         )
+        return self.compute_qk_subtile_from(k, k_scales, S)
+
+    @gluon.jit
+    def compute_qk_subtile_from(self, k, k_scales, S):
+        """compute_qk_subtile accumulating onto S (the fixed-max loop seeds it with -M)."""
         if self.cfg.KV_NVFP4:
             # NVFP4 K: the scaled WMMA of compute_qk on one key half
             return gl.amd.gfx1250.wmma_scaled(
@@ -1784,6 +2139,68 @@ class AttentionProgram:
 
 
 @gluon.jit
+def _v_pt_scales(pgm, kv_loader, v, buffer_id, j, MASK: gl.constexpr):
+    """fp4pt: the tile's per-token scales as P's columns, read right after load_v_from_shared (same wait, before
+    the buffer can be refilled), masked past kv_end on the epilogue tiles (MASK); and PV_FP8FP4's exponent e of the
+    tile's power of two (from a second, compact read). Returns (s, e); other formats (v, v), unused by pv_tile /
+    _p_for_pv / _softmax_part1_pv."""
+    cfg = pgm.cfg
+    if cfg.V_FP4PT:
+        s = kv_loader.load_v_pt_scales(buffer_id, cfg.v_pt_scales_layout)
+        if MASK:
+            s = pgm.mask_v_pt_scales(s, j, cfg.v_pt_scales_layout)
+        if cfg.PT_FP8_PV:
+            s_c = kv_loader.load_v_pt_scales(buffer_id, cfg.v_pt_scales_max_layout)
+            if MASK:
+                s_c = pgm.mask_v_pt_scales(s_c, j, cfg.v_pt_scales_max_layout)
+            return s, pgm.v_pt_exponent(gl.max(s_c, axis=0))
+        else:
+            return s, s
+    else:
+        return v, v
+
+
+@gluon.jit
+def _p_for_pv(pgm, p, s, e, target_dtype):
+    """The loop's P cast for the PV WMMA, at the point where it would be cast anyway (the scales are in registers
+    by then), so no fp32 P stays live across the next K load. fp4pt: P * s (scale_p_v_pt), giving (P, P's e8m0
+    scales); other formats: (P cast to target_dtype, P)."""
+    if pgm.cfg.V_FP4PT:
+        return pgm.scale_p_v_pt(p, s, e)
+    else:
+        p = p.to(target_dtype)
+        return p, p
+
+
+@gluon.jit
+def _p_for_pv_fm(pgm, p, s, e, target_dtype, l_ij, PSCALE: gl.constexpr):
+    """_p_for_pv of the fixed-max loop: PSCALE (fp4pt PV_FP8FP4) adds the per-row power of two from l_ij."""
+    if PSCALE:
+        return pgm.scale_p_v_pt_rows(p, s, e, l_ij)
+    else:
+        return _p_for_pv(pgm, p, s, e, target_dtype)
+
+
+@gluon.jit
+def _softmax_part1_pv(pgm, p, L, acc, alpha, target_dtype, s, e):
+    """softmax_part1 (L from the unscaled P), then fp4pt's P * s; returns (P, P's e8m0 scales or P, L, acc)."""
+    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=target_dtype)
+    if pgm.cfg.V_FP4PT:
+        p, p_scales = pgm.scale_p_v_pt(p, s, e)
+        return p, p_scales, L, acc
+    else:
+        return p, p, L, acc
+
+
+@gluon.jit
+def _pv_half(pgm, p, v, acc, p_scales):
+    if pgm.cfg.V_FP4PT:
+        return pgm.compute_pv_fp4pt(p, v, acc, p_scales)
+    else:
+        return pgm.compute_pv(p, v, acc)
+
+
+@gluon.jit
 def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
     """Double-buffered attention loop, safe/masked tile split.
 
@@ -1825,7 +2242,8 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
             later="KV",
             wait_count=2, target_dtype=q.dtype, buffer_id=buffer_id
         )
-        acc = pgm.compute_pv(p, v, acc)
+        vs, ve = _v_pt_scales(pgm, kv_loader, v, buffer_id, j, False)
+        acc = pgm.pv_tile(p, v, vs, ve, acc)
         buffer_id = 1 - buffer_id
         next_physical_block_idx = next2_physical_block_idx
 
@@ -1852,7 +2270,8 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
                 later="KV",
                 wait_count=2, target_dtype=q.dtype, buffer_id=buffer_id
             )
-            acc = pgm.compute_pv(p, v, acc)
+            vs, ve = _v_pt_scales(pgm, kv_loader, v, buffer_id, j, False)
+            acc = pgm.pv_tile(p, v, vs, ve, acc)
             buffer_id = 1 - buffer_id
             next_physical_block_idx = next2_physical_block_idx
 
@@ -1873,7 +2292,9 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
         later="",
         wait_count=0, target_dtype=q.dtype, buffer_id=buffer_id
     )
-    acc = pgm.compute_pv(p, v, acc)
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buffer_id, pgm.tile_end - 1, True)
+    # the last tile: the only one with keys past kv_end
+    acc = pgm.pv_tile(p, v, vs, ve, acc)
 
     return M, L, acc
 
@@ -1957,6 +2378,7 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
             target_dtype=q.dtype,
             skip_wait=MERGE_LOOP_TDM_WAITS,
         )
+        vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_cur, j, False)
         # N=2: must land after QK so K ds_reads have drained (+ barrier); N=3: slot is distinct
         kv_loader.load_k_to_shared(
             next3_physical_block_idx,
@@ -1966,7 +2388,7 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
             kv_loader.load_v_to_shared(
                 next2_physical_block_idx, buffer_id=buf_tile_next2
             )
-        p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
+        p, p_scales, L, acc = _softmax_part1_pv(pgm, p, L, acc, alpha, q.dtype, vs, ve)
         k_wait: gl.constexpr = (
             3 if (MERGE_LOOP_TDM_WAITS and cfg.NUM_BUFFERS == 3) else 2
         )
@@ -1978,7 +2400,7 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
             skip_wait=MERGE_LOOP_TDM_WAITS,
         )
         k_scales = kv_loader.load_k_scales_from_shared(buffer_id=buf_tile_next2)
-        acc = pgm.compute_pv(p, v, acc)
+        acc = _pv_half(pgm, p, v, acc, p_scales)
 
         # --- S2: PV + SM0 + V TDM store ---
         S = gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
@@ -2027,7 +2449,9 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
-    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_cur, tile_end - 3, True)
+    # the epilogue's tiles may lie past kv_end (tile_end is at least 3): fp4pt masks their scales
+    p, p_scales, L, acc = _softmax_part1_pv(pgm, p, L, acc, alpha, q.dtype, vs, ve)
     if cfg.NUM_BUFFERS == 2 or not MERGE_EPI_TDM_WAITS:
         kv_loader.load_v_to_shared(next2_physical_block_idx, buffer_id=buf_tile_next2)
     k = kv_loader.load_k_from_shared(
@@ -2038,7 +2462,7 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
     k_scales = kv_loader.load_k_scales_from_shared(buffer_id=buf_tile_next2)
-    acc = pgm.compute_pv(p, v, acc)
+    acc = _pv_half(pgm, p, v, acc, p_scales)
     S = gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
     if SPLIT_SOFTMAX0_EPI:
         p1, p21, q_shift22, alpha, M = pgm.softmax_part0_w_split(S, M)
@@ -2054,13 +2478,14 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_next, epilogue_t_2, True)
     S = pgm.compute_qk(k, k_scales)
     S = pgm.apply_mask_qk(S, epilogue_t_3)
     if SPLIT_SOFTMAX0_EPI:
         p22 = gl.exp2(q_shift22)
         p = pgm.combine_ps(p1, p21, p22)
-    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
-    acc = pgm.compute_pv(p, v, acc)
+    p, p_scales, L, acc = _softmax_part1_pv(pgm, p, L, acc, alpha, q.dtype, vs, ve)
+    acc = _pv_half(pgm, p, v, acc, p_scales)
     v = kv_loader.load_v_from_shared(
         later="",
         wait_count=0,
@@ -2068,11 +2493,12 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_next2, epilogue_t_3, True)
 
     S = gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
     p, alpha, M = pgm.softmax_part0(S, M)
-    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
-    acc = pgm.compute_pv(p, v, acc)
+    p, p_scales, L, acc = _softmax_part1_pv(pgm, p, L, acc, alpha, q.dtype, vs, ve)
+    acc = _pv_half(pgm, p, v, acc, p_scales)
 
     return M, L, acc
 
@@ -2086,8 +2512,22 @@ def attention_loop_tensor_subtile_split(
     L,
     acc0,
     acc1,
+    FIXED_MAX: gl.constexpr = False,
+    PEEK_RECENT: gl.constexpr = False,
+    PSCALE: gl.constexpr = False,
+    SEED_MASK: gl.constexpr = False,
 ):
     """Reordered pipeline with tensor-register K/V subtile splitting.
+
+    FIXED_MAX (full attention only; port of the ROCm cagri_ua2d_muse_opt fixed reference max): the steady loop
+    and the 3-tile epilogue keep each row's softmax reference max at the prologue's value instead of tracking
+    the running max, so they skip the row max, alpha's exp2 and the accumulator rescale. The QK WMMA starts
+    from -M, so p = exp2(qk * scale). L sums every p, so L <= 2^100 bounds every p and acc; the caller reruns
+    the running-max loop for the program if any row's L passed 2^100 (or is inf / NaN).
+    PEEK_RECENT: the reference also covers the last fully visible tile before the causal diagonal.
+    SEED_MASK: the last epilogue tile masks the QK seed before its WMMA instead of the QK result after it.
+    PSCALE (fp4pt PV_FP8FP4): P is relative to the fixed reference, not to its tile's max, so its fp8 cast
+    takes a per-row power of two from the row sum (scale_p_v_pt_rows) instead of the tile's V exponent only.
 
     Per iter (one WMMA + one softmax slice per stage):
         stage 1: QK-0 + SM1-A
@@ -2117,6 +2557,25 @@ def attention_loop_tensor_subtile_split(
     else:
         buf_tile_next2: gl.int32 = 0  # aliases buf_tile_cur
 
+    if FIXED_MAX and PEEK_RECENT:
+        # Score the last fully visible tile (no causal mask needed) once, before any pipeline TDM is issued.
+        peek_tile = gl.maximum(pgm.safe_tile_end - 1, pgm.tile_start)
+        kv_loader.load_k_to_shared(kv_loader.load_block_ids(peek_tile), buffer_id=buf_tile_cur)
+        k_peek = kv_loader.load_k_from_shared(wait_count=0, buffer_id=buf_tile_cur, target_dtype=q.dtype)
+        kp0, kp1 = pgm.split_subtile(k_peek)
+        if cfg.KV_NVFP4:
+            ksp0, ksp1 = pgm.split_k_scales(kv_loader.load_k_scales_from_shared(buffer_id=buf_tile_cur))
+            sp0 = pgm.compute_qk_subtile(kp0, ksp0)
+            sp1 = pgm.compute_qk_subtile(kp1, ksp1)
+        else:
+            sp0 = pgm.compute_qk_subtile(kp0)
+            sp1 = pgm.compute_qk_subtile(kp1)
+        sp0 = gl.convert_layout(sp0, cfg.pv_layout, assert_trivial=True)
+        sp1 = gl.convert_layout(sp1, cfg.pv_layout, assert_trivial=True)
+        m_peek = reduce_max_prop_nan(pgm.concat_subtile(sp0, sp1), -1)
+        # no fully visible tile (short chunks): the peeked tile may hold masked keys, so ignore it
+        m_peek = gl.where(pgm.safe_tile_end > pgm.tile_start, m_peek, float("-inf"))
+        gl.barrier()
     # ---- Prologue ----
     kv_loader.load_k_to_shared(physical_block_idx, buffer_id=buf_tile_cur)
     kv_loader.load_k_to_shared(next_physical_block_idx, buffer_id=buf_tile_next)
@@ -2148,6 +2607,8 @@ def attention_loop_tensor_subtile_split(
     qk1 = gl.convert_layout(qk1, cfg.pv_layout, assert_trivial=True)
     qk = pgm.concat_subtile(qk0, qk1)
     m = reduce_max_prop_nan(qk, -1)
+    if FIXED_MAX and PEEK_RECENT:
+        m = elementwise_max_prop_nan(m, m_peek)
     m_ij = elementwise_max_prop_nan(M, m)
     m_ij_scaled = m_ij * QK_scale
     m_diff_scaled = M * QK_scale - m_ij_scaled
@@ -2169,6 +2630,17 @@ def attention_loop_tensor_subtile_split(
     # At iter j entry 3 TDMs outstanding: V_j, K_{j+2}, V_{j+1}.
     # Merged: one async_wait(1) drains V_j + K_{j+2}; V_{j+1} stays pending into next iter.
     tile_end = gl.maximum(3, pgm.tile_end)
+    if FIXED_MAX:
+        # apply the prologue's alpha now; the loop keeps M (and so alpha == 1) fixed
+        acc0 = acc0 * alpha[:, None]
+        acc1 = acc1 * alpha[:, None]
+        L = L * alpha
+        alpha = gl.full_like(alpha, 1.0)
+        # seed the QK accumulator with the raw -M so the loop needs only exp2(qk * scale)
+        qk_seed = (
+            gl.zeros([cfg.BLOCK_M, cfg.TILE_SIZE // 2], dtype=gl.float32, layout=cfg.qk_layout)
+            - gl.convert_layout(M, gl.SliceLayout(1, cfg.qk_layout))[:, None]
+        )
     for j in range(pgm.tile_start, tile_end - 3):
         next4_physical_block_idx = kv_loader.load_block_ids(j + 4)
 
@@ -2179,7 +2651,9 @@ def attention_loop_tensor_subtile_split(
             ks0, ks1 = pgm.split_k_scales(k_scales)
 
         # --- S1: QK sub 0 + SM1-A ---
-        if cfg.KV_NVFP4:
+        if FIXED_MAX:
+            qk0 = pgm.compute_qk_subtile_from(k0_s, ks0 if cfg.KV_NVFP4 else None, qk_seed)
+        elif cfg.KV_NVFP4:
             qk0 = pgm.compute_qk_subtile(k0_s, ks0)
         else:
             qk0 = pgm.compute_qk_subtile(k0_s)
@@ -2198,9 +2672,11 @@ def attention_loop_tensor_subtile_split(
             target_dtype=q.dtype,
             skip_wait=MERGE_LOOP_TDM_WAITS,
         )
+        vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_cur, j, False)
         p1 = gl.exp2(qk1_shifted)
-        acc0 = acc0 * alpha[:, None]
-        acc1 = acc1 * alpha[:, None]
+        if not FIXED_MAX:
+            acc0 = acc0 * alpha[:, None]
+            acc1 = acc1 * alpha[:, None]
 
         v0_s, v1_s = pgm.split_subtile(v)
         if not MERGE_LOOP_TDM_WAITS or cfg.NUM_BUFFERS == 2:
@@ -2211,14 +2687,20 @@ def attention_loop_tensor_subtile_split(
             )
 
         # --- S2: QK sub 1 + SM1-B ---
-        if cfg.KV_NVFP4:
+        if FIXED_MAX:
+            qk1 = pgm.compute_qk_subtile_from(k1_s, ks1 if cfg.KV_NVFP4 else None, qk_seed)
+        elif cfg.KV_NVFP4:
             qk1 = pgm.compute_qk_subtile(k1_s, ks1)
         else:
             qk1 = pgm.compute_qk_subtile(k1_s)
         p = pgm.concat_subtile(p0, p1)
         l_ij = gl.sum(p, 1)
-        L = L * alpha + l_ij
-        p = p.to(q.dtype)
+        if FIXED_MAX:
+            L = L + l_ij
+            p, p_scales = _p_for_pv_fm(pgm, p, vs, ve, q.dtype, l_ij, PSCALE)
+        else:
+            L = L * alpha + l_ij
+            p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
         k = kv_loader.load_k_from_shared(
             later="VK",
             wait_count=2,
@@ -2230,25 +2712,30 @@ def attention_loop_tensor_subtile_split(
             k_scales = kv_loader.load_k_scales_from_shared(buffer_id=buf_tile_next2)
 
         # --- S3: PV sub 0 + SM0-A ---
-        acc0 = pgm.compute_pv(p, v0_s, acc0)
+        acc0 = _pv_half(pgm, p, v0_s, acc0, p_scales)
         qk0 = gl.convert_layout(qk0, cfg.pv_layout, assert_trivial=True)
         qk1 = gl.convert_layout(qk1, cfg.pv_layout, assert_trivial=True)
-        qk = pgm.concat_subtile(qk0, qk1)
-        m = reduce_max_prop_nan(qk, -1)
-        m_ij = elementwise_max_prop_nan(M, m)
-        m_ij_scaled = m_ij * QK_scale
-        m_diff_scaled = M * QK_scale - m_ij_scaled
-        M = m_ij
-        alpha = gl.exp2(m_diff_scaled)
+        if not FIXED_MAX:
+            qk = pgm.concat_subtile(qk0, qk1)
+            m = reduce_max_prop_nan(qk, -1)
+            m_ij = elementwise_max_prop_nan(M, m)
+            m_ij_scaled = m_ij * QK_scale
+            m_diff_scaled = M * QK_scale - m_ij_scaled
+            M = m_ij
+            alpha = gl.exp2(m_diff_scaled)
         if not MERGE_LOOP_TDM_WAITS or cfg.NUM_BUFFERS == 2:
             kv_loader.load_v_to_shared(
                 next2_physical_block_idx, buffer_id=buf_tile_next2
             )
 
         # --- S4: PV sub 1 + SM0-B ---
-        acc1 = pgm.compute_pv(p, v1_s, acc1)
-        qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
-        qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+        acc1 = _pv_half(pgm, p, v1_s, acc1, p_scales)
+        if FIXED_MAX:
+            qk0_shifted = qk0 * QK_scale
+            qk1_shifted = qk1 * QK_scale
+        else:
+            qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+            qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
         p0 = gl.exp2(qk0_shifted)
 
         next2_physical_block_idx, next3_physical_block_idx = (
@@ -2281,13 +2768,16 @@ def attention_loop_tensor_subtile_split(
         ks0, ks1 = pgm.split_k_scales(k_scales)
 
     # --- S1: QK sub 0 for L+1 + SM1-A for L ---
-    if cfg.KV_NVFP4:
+    if FIXED_MAX:
+        qk0 = pgm.compute_qk_subtile_from(k0_s, ks0 if cfg.KV_NVFP4 else None, qk_seed)
+    elif cfg.KV_NVFP4:
         qk0 = pgm.compute_qk_subtile(k0_s, ks0)
     else:
         qk0 = pgm.compute_qk_subtile(k0_s)
     p1 = gl.exp2(qk1_shifted)
-    acc0 = acc0 * alpha[:, None]
-    acc1 = acc1 * alpha[:, None]
+    if not FIXED_MAX:
+        acc0 = acc0 * alpha[:, None]
+        acc1 = acc1 * alpha[:, None]
 
     if cfg.CAUSAL and epilogue_t_2 >= pgm.safe_tile_end:
         qk0 = pgm.apply_mask_qk_subtile(qk0, epilogue_t_2, 0)
@@ -2299,9 +2789,12 @@ def attention_loop_tensor_subtile_split(
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_cur, tile_end - 3, True)
 
     # --- S2: QK sub 1 for L+1 + SM1-B for L ---
-    if cfg.KV_NVFP4:
+    if FIXED_MAX:
+        qk1 = pgm.compute_qk_subtile_from(k1_s, ks1 if cfg.KV_NVFP4 else None, qk_seed)
+    elif cfg.KV_NVFP4:
         qk1 = pgm.compute_qk_subtile(k1_s, ks1)
     else:
         qk1 = pgm.compute_qk_subtile(k1_s)
@@ -2309,8 +2802,13 @@ def attention_loop_tensor_subtile_split(
         qk1 = pgm.apply_mask_qk_subtile(qk1, epilogue_t_2, 1)
     p = pgm.concat_subtile(p0, p1)
     l_ij = gl.sum(p, 1)
-    L = L * alpha + l_ij
-    p = p.to(q.dtype)
+    # the epilogue's tiles may lie past kv_end (tile_end is at least 3): fp4pt masks their scales
+    if FIXED_MAX:
+        L = L + l_ij
+        p, p_scales = _p_for_pv_fm(pgm, p, vs, ve, q.dtype, l_ij, PSCALE)
+    else:
+        L = L * alpha + l_ij
+        p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
 
     if cfg.NUM_BUFFERS == 2 or not MERGE_EPI_TDM_WAITS:
         kv_loader.load_v_to_shared(next2_physical_block_idx, buffer_id=buf_tile_next2)
@@ -2326,21 +2824,26 @@ def attention_loop_tensor_subtile_split(
         k_scales = kv_loader.load_k_scales_from_shared(buffer_id=buf_tile_next2)
 
     # --- S3: PV sub 0 for L + SM0 for L+1 ---
-    acc0 = pgm.compute_pv(p, v0_s, acc0)
+    acc0 = _pv_half(pgm, p, v0_s, acc0, p_scales)
     qk0 = gl.convert_layout(qk0, cfg.pv_layout, assert_trivial=True)
     qk1 = gl.convert_layout(qk1, cfg.pv_layout, assert_trivial=True)
-    qk = pgm.concat_subtile(qk0, qk1)
-    m = reduce_max_prop_nan(qk, -1)
-    m_ij = elementwise_max_prop_nan(M, m)
-    m_ij_scaled = m_ij * QK_scale
-    m_diff_scaled = M * QK_scale - m_ij_scaled
-    M = m_ij
-    alpha = gl.exp2(m_diff_scaled)
+    if not FIXED_MAX:
+        qk = pgm.concat_subtile(qk0, qk1)
+        m = reduce_max_prop_nan(qk, -1)
+        m_ij = elementwise_max_prop_nan(M, m)
+        m_ij_scaled = m_ij * QK_scale
+        m_diff_scaled = M * QK_scale - m_ij_scaled
+        M = m_ij
+        alpha = gl.exp2(m_diff_scaled)
 
     # --- S4: PV sub 1 for L + SM0-B for L+1 ---
-    acc1 = pgm.compute_pv(p, v1_s, acc1)
-    qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
-    qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+    acc1 = _pv_half(pgm, p, v1_s, acc1, p_scales)
+    if FIXED_MAX:
+        qk0_shifted = qk0 * QK_scale
+        qk1_shifted = qk1 * QK_scale
+    else:
+        qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+        qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
     p0_next = gl.exp2(qk0_shifted)
 
     if MERGE_EPI_TDM_WAITS:
@@ -2353,46 +2856,68 @@ def attention_loop_tensor_subtile_split(
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_next, epilogue_t_2, True)
 
     k0_s, k1_s = pgm.split_subtile(k)
     if cfg.KV_NVFP4:
         ks0, ks1 = pgm.split_k_scales(k_scales)
 
     # --- S1: QK sub 0 for L+2 + SM1-A for L+1 ---
-    if cfg.KV_NVFP4:
+    if FIXED_MAX and SEED_MASK:
+        # mask the seed (-inf where masked) instead of the WMMA result: -inf + finite products stays -inf
+        qk0 = pgm.compute_qk_subtile_from(
+            k0_s, ks0 if cfg.KV_NVFP4 else None, pgm.apply_mask_qk_subtile(qk_seed, epilogue_t_3, 0)
+        )
+    elif FIXED_MAX:
+        qk0 = pgm.compute_qk_subtile_from(k0_s, ks0 if cfg.KV_NVFP4 else None, qk_seed)
+    elif cfg.KV_NVFP4:
         qk0 = pgm.compute_qk_subtile(k0_s, ks0)
     else:
         qk0 = pgm.compute_qk_subtile(k0_s)
-    acc0 = acc0 * alpha[:, None]
-    acc1 = acc1 * alpha[:, None]
+    if not FIXED_MAX:
+        acc0 = acc0 * alpha[:, None]
+        acc1 = acc1 * alpha[:, None]
     p1_next = gl.exp2(qk1_shifted)
     p = pgm.concat_subtile(p0_next, p1_next)
 
-    qk0 = pgm.apply_mask_qk_subtile(qk0, epilogue_t_3, 0)
+    if not (FIXED_MAX and SEED_MASK):
+        qk0 = pgm.apply_mask_qk_subtile(qk0, epilogue_t_3, 0)
 
     # --- S2: QK sub 1 for L+2 + SM1-B for L+1 ---
-    if cfg.KV_NVFP4:
+    if FIXED_MAX and SEED_MASK:
+        qk1 = pgm.compute_qk_subtile_from(
+            k1_s, ks1 if cfg.KV_NVFP4 else None, pgm.apply_mask_qk_subtile(qk_seed, epilogue_t_3, 1)
+        )
+    elif FIXED_MAX:
+        qk1 = pgm.compute_qk_subtile_from(k1_s, ks1 if cfg.KV_NVFP4 else None, qk_seed)
+    elif cfg.KV_NVFP4:
         qk1 = pgm.compute_qk_subtile(k1_s, ks1)
     else:
         qk1 = pgm.compute_qk_subtile(k1_s)
     l_ij = gl.sum(p, 1)
-    L = L * alpha + l_ij
-    p = p.to(q.dtype)
-    qk1 = pgm.apply_mask_qk_subtile(qk1, epilogue_t_3, 1)
+    if FIXED_MAX:
+        L = L + l_ij
+        p, p_scales = _p_for_pv_fm(pgm, p, vs, ve, q.dtype, l_ij, PSCALE)
+    else:
+        L = L * alpha + l_ij
+        p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
+    if not (FIXED_MAX and SEED_MASK):
+        qk1 = pgm.apply_mask_qk_subtile(qk1, epilogue_t_3, 1)
 
     v0_s, v1_s = pgm.split_subtile(v)
 
     # --- S3: PV sub 0 for L+1 + SM0 for L+2 ---
-    acc0 = pgm.compute_pv(p, v0_s, acc0)
+    acc0 = _pv_half(pgm, p, v0_s, acc0, p_scales)
     qk0 = gl.convert_layout(qk0, cfg.pv_layout, assert_trivial=True)
     qk1 = gl.convert_layout(qk1, cfg.pv_layout, assert_trivial=True)
-    qk = pgm.concat_subtile(qk0, qk1)
-    m = reduce_max_prop_nan(qk, -1)
-    m_ij = elementwise_max_prop_nan(M, m)
-    m_ij_scaled = m_ij * QK_scale
-    m_diff_scaled = M * QK_scale - m_ij_scaled
-    M = m_ij
-    alpha = gl.exp2(m_diff_scaled)
+    if not FIXED_MAX:
+        qk = pgm.concat_subtile(qk0, qk1)
+        m = reduce_max_prop_nan(qk, -1)
+        m_ij = elementwise_max_prop_nan(M, m)
+        m_ij_scaled = m_ij * QK_scale
+        m_diff_scaled = M * QK_scale - m_ij_scaled
+        M = m_ij
+        alpha = gl.exp2(m_diff_scaled)
 
     v = kv_loader.load_v_from_shared(
         later="",
@@ -2401,25 +2926,35 @@ def attention_loop_tensor_subtile_split(
         target_dtype=q.dtype,
         skip_wait=MERGE_EPI_TDM_WAITS,
     )
+    vs, ve = _v_pt_scales(pgm, kv_loader, v, buf_tile_next2, epilogue_t_3, True)
     # --- S4: PV sub 1 for L+1 + SM0-B for L+2 ---
-    acc1 = pgm.compute_pv(p, v1_s, acc1)
-    qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
-    qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+    acc1 = _pv_half(pgm, p, v1_s, acc1, p_scales)
+    if FIXED_MAX:
+        qk0_shifted = qk0 * QK_scale
+        qk1_shifted = qk1 * QK_scale
+    else:
+        qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+        qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
     p0_next = gl.exp2(qk0_shifted)
     p1_next = gl.exp2(qk1_shifted)
     p = pgm.concat_subtile(p0_next, p1_next)
 
     # ---- Final SM1 + PV for L+2 ----
-    acc0 = acc0 * alpha[:, None]
     l_ij = gl.sum(p, 1)
-    L = L * alpha + l_ij
-    p = p.to(q.dtype)
+    if FIXED_MAX:
+        L = L + l_ij
+        p, p_scales = _p_for_pv_fm(pgm, p, vs, ve, q.dtype, l_ij, PSCALE)
+    else:
+        acc0 = acc0 * alpha[:, None]
+        L = L * alpha + l_ij
+        p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
 
     v0_s, v1_s = pgm.split_subtile(v)
-    acc0 = pgm.compute_pv(p, v0_s, acc0)
-    acc1 = acc1 * alpha[:, None]
+    acc0 = _pv_half(pgm, p, v0_s, acc0, p_scales)
+    if not FIXED_MAX:
+        acc1 = acc1 * alpha[:, None]
 
-    acc1 = pgm.compute_pv(p, v1_s, acc1)
+    acc1 = _pv_half(pgm, p, v1_s, acc1, p_scales)
     acc = pgm.concat_subtile(acc0, acc1)
 
     return M, L, acc
@@ -2495,7 +3030,7 @@ def find_seq_idx(
     return left - 1
 
 
-unified_attention_gluon_kernel_2d_repr = make_kernel_repr(
+_unified_attention_gluon_kernel_2d_base_repr = make_kernel_repr(
     "_unified_attention_gluon_kernel_2d",
     [
         "NUM_QUERY_HEADS",
@@ -2521,9 +3056,18 @@ unified_attention_gluon_kernel_2d_repr = make_kernel_repr(
 )
 
 
+def unified_attention_gluon_kernel_2d_repr(specialization):
+    """The kernel name; an fp4pt V (A8K4V4PT) also names its PV variant, so the other formats keep their names."""
+    name = _unified_attention_gluon_kernel_2d_base_repr(specialization)
+    constants = specialization.constants
+    if constants.get("V_FP4PT"):
+        name += f"_V_FP4PT_V_PT_MODE_{constants.get('V_PT_MODE')}"
+    return name
+
+
 @gluon.jit(
     repr=unified_attention_gluon_kernel_2d_repr,
-    do_not_specialize=["block_table_stride", "num_seqs"],
+    do_not_specialize=["block_table_stride", "num_seqs", "num_blocks_rt"],
 )
 def _unified_attention_gluon_kernel_2d(
     query_ptr,  # [num_tokens, num_query_heads, head_size]
@@ -2588,6 +3132,10 @@ def _unified_attention_gluon_kernel_2d(
     Q_NVFP4: gl.constexpr = False,
     KV_NVFP4: gl.constexpr = False,
     V_NVFP4: gl.constexpr = None,  # None: as KV_NVFP4; False with KV_NVFP4: A8K4V8 (NVFP4 K, fp8 V)
+    # A8K4V4PT (with KV_NVFP4, V_NVFP4 False): an fp4pt V cache (uint8 bytes: e2m1 shuffled as NVFP4 V + one fp32
+    # scale per token at each page row's tail); V_PT_MODE its PV variant, 1 SCALE_ON_P or 2 PV_FP8FP4
+    V_FP4PT: gl.constexpr = False,
+    V_PT_MODE: gl.constexpr = 2,
     query_scales_ptr=None,  # Q_NVFP4: [num_tokens, num_query_heads, head_size // 16]
     query_scales_stride_0=0,
     query_scales_stride_1=0,
@@ -2596,6 +3144,21 @@ def _unified_attention_gluon_kernel_2d(
     gate_ptr=None,
     gate_stride_0=0,
     GATE: gl.constexpr = False,
+    # AITER_UA_FP4PT_NO_SPECIALIZE: the KV pool's page count as a runtime i32 (num_blocks_rt, never specialized)
+    # instead of the num_blocks constexpr. The count only bounds the TDM descriptors' rows, but as a constexpr it
+    # keys the compile, and a served pool's count is the memory profile's: per DP rank and per restart.
+    NUM_BLOCKS_RUNTIME: gl.constexpr = False,
+    # fixed reference max in loop variant 2 (AITER_UA_2D_FIXED_MAX / AITER_UA_2D_CONFIG FM_* keys; off = today's loop)
+    FM_FIXED_MAX: gl.constexpr = False,
+    FM_PEEK_RECENT: gl.constexpr = True,
+    FM_PSCALE: gl.constexpr = True,
+    FM_SEED_MASK: gl.constexpr = False,
+    num_blocks_rt=None,
+    # AITER_UA_2D_LPT: prefill programs in longest-first order (seq_order_ptr, int32, from ua2d_seq_order: [0] the
+    # q block count, then one (seq, q block, query start, query len) row per program in dispatch order). Each
+    # program computes what it computes in the default order: the output is bitwise the same.
+    SEQ_ORDER: gl.constexpr = False,
+    seq_order_ptr=None,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     kv_head_idx = gl.program_id(0)
@@ -2641,6 +3204,8 @@ def _unified_attention_gluon_kernel_2d(
         Q_NVFP4,
         KV_NVFP4,
         V_NVFP4,
+        V_FP4PT,
+        V_PT_MODE,
     )
     if KV_NVFP4:
         # the wait sites of loop variants 0, 1 and 2 (two buffers) name their later loads
@@ -2672,6 +3237,16 @@ def _unified_attention_gluon_kernel_2d(
         # or out written; the search path does the same through its zero length.
         if gl.load(seq_lens_ptr + seq_idx) == 0:
             return
+    elif SEQ_ORDER:
+        # longest-first order: one row per program (a single dependent load, no search)
+        v = gl.program_id(1)
+        if v >= gl.load(seq_order_ptr):
+            return
+        row = seq_order_ptr + 4 + v * 4
+        seq_idx = gl.load(row)
+        q_block_local_idx = gl.load(row + 1)
+        cur_batch_in_all_start_index = gl.load(row + 2)
+        cur_batch_query_len = gl.load(row + 3)
     elif not ALL_DECODE:
         seq_idx = find_seq_idx(
             query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
@@ -2803,10 +3378,23 @@ def _unified_attention_gluon_kernel_2d(
             cur_batch_query_len,
         )
 
-    # This split owns no tiles (more splits than active tiles). The partial
-    # buffers are pre-filled with neutral values (M=-inf, L=0, acc=0) so the
-    # later reduction simply ignores it.
+    # This split owns no tiles (more splits than active tiles): store neutral
+    # partials (M=-inf, L=0, acc=0), which the reduction ignores.
     if NUM_SPLITS > 1 and pgm.tile_start >= pgm.tile_end:
+        pgm.store_partial(
+            gl.full([BLOCK_M], float("-inf"), gl.float32, gl.SliceLayout(1, cfg.pv_layout)),
+            gl.zeros([BLOCK_M], gl.float32, gl.SliceLayout(1, cfg.pv_layout)),
+            gl.zeros([BLOCK_M, HEAD_SIZE], gl.float32, cfg.pv_layout),
+            partial_m_ptr,
+            partial_l_ptr,
+            partial_acc_ptr,
+            split_idx,
+            q_block_local_idx,
+            cur_batch_in_all_start_index,
+            kv_head_idx,
+            cur_batch_query_len,
+            NUM_SPLITS,
+        )
         return
 
     # Pick the KV loader based on TILE_SIZE and LOOP_VARIANT
@@ -2822,6 +3410,10 @@ def _unified_attention_gluon_kernel_2d(
     # sequence's own pages; the overhang then re-reads its last page, which
     # the mask drops like any key past seq_len.
     seq_pages = gl.minimum((seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE, block_table_stride)
+    if NUM_BLOCKS_RUNTIME:
+        kv_num_blocks = num_blocks_rt
+    else:
+        kv_num_blocks: gl.constexpr = cfg.num_blocks
     kv_loader = KVLoader.initialize(
         cfg,
         key_cache_ptr,
@@ -2830,6 +3422,7 @@ def _unified_attention_gluon_kernel_2d(
         kv_head_idx,
         gl.maximum(seq_pages, 1),
         REMOVE_INDIRECT_ACCESS,
+        kv_num_blocks,
     )
 
     if not USE_SINKS:
@@ -2906,15 +3499,37 @@ def _unified_attention_gluon_kernel_2d(
         acc1 = gl.zeros(
             [BLOCK_M, HEAD_SIZE // 2], dtype=gl.float32, layout=cfg.pv_layout
         )
-        M, L, acc = attention_loop_tensor_subtile_split(
-            pgm,
-            kv_loader,
-            q,
-            M,
-            L,
-            acc0,
-            acc1,
-        )
+        if FM_FIXED_MAX:
+            # fixed reference max (env AITER_UA_2D_FIXED_MAX, off by default); rerun the program with the
+            # running-max loop if some row's L left the safe range (> 2^100, inf or NaN)
+            gl.static_assert(
+                SLIDING_WINDOW == 0 and not USE_SINKS and cfg.CAUSAL,
+                "the fixed-max loop takes causal full attention without sinks",
+            )
+            gl.static_assert(
+                cfg.PT_FP8_PV or not (V_FP4PT or KV_FP8),
+                "the fixed-max loop takes fp4pt PV mode 2 or a bf16 / fp16 P",
+            )
+            M_init = M
+            L_init = L
+            M, L, acc = attention_loop_tensor_subtile_split(
+                pgm, kv_loader, q, M_init, L_init, acc0, acc1, True, FM_PEEK_RECENT, FM_PSCALE and cfg.PT_FP8_PV, FM_SEED_MASK
+            )
+            n_overflow = gl.sum(gl.where(L <= 1.2676506002282294e30, 0, 1), axis=0)
+            if n_overflow > 0:
+                M, L, acc = attention_loop_tensor_subtile_split(
+                    pgm, kv_loader, q, M_init, L_init, acc0, acc1
+                )
+        else:
+            M, L, acc = attention_loop_tensor_subtile_split(
+                pgm,
+                kv_loader,
+                q,
+                M,
+                L,
+                acc0,
+                acc1,
+            )
 
     if NUM_SPLITS > 1:
         # Split-KV: emit un-reduced partials; the reduction happens separately.

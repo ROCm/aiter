@@ -98,6 +98,26 @@ def _select_num_waves_per_tensor_tdm(csv_num_waves: int) -> int:
     return num_waves
 
 
+def _grid_m_cap(max_routes, contiguous_m, tile_m):
+    """m tiles to launch (a multiple of the swizzle's 16-tile group) when that trims the worst-case grid, else 0."""
+    if max_routes is None:
+        return 0
+    all_tiles = (int(contiguous_m) + int(tile_m) - 1) // int(tile_m)
+    cap = (int(max_routes) + 15) // 16 * 16
+    return cap if cap < all_tiles else 0
+
+
+_KTRACE = {}
+
+
+def _ktrace_buffer(device, stage1):
+    """AITER_MOE_KTRACE debug buffer per (device, stage): 65536 blocks x 8 i32; returns its address."""
+    key = (str(device), int(stage1))
+    if key not in _KTRACE:
+        _KTRACE[key] = torch.zeros(65536 * 8, dtype=torch.int32, device=device)
+    return int(_KTRACE[key].data_ptr())
+
+
 @functools.cache
 def _launch_gemm_a8w4_tdm():
     from .kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
@@ -149,11 +169,34 @@ def flydsl_grouped_gemm_a8w4_masked(
     a_scale_row_stride_bytes=0,
     persistent_workers=0,
     rolled_drain=0,
+    shared_w=None,
+    shared_w_scales=None,
+    shared_rows=0,
+    shared_a=None,
+    shared_c=None,
+    a_row_map=None,
+    gather_scale_prologue=None,
+    max_routes=None,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
+    ``a_row_map`` (gemm1): ``a`` is token-major [tokens, K bytes] and this int32
+    (contiguous_m,) map gives each grouped row's token; the kernel gathers its
+    A rows by TDM gather (``gather_a``). Tokens must stay below 0xFFFF.
+    ``gather_scale_prologue`` (0..3, with ``a_row_map``): the gather's scale
+    prologue (see ``_gather_scale_prologue``); None reads the environment.
+
     A positive persistent_workers bounds the grid independently of the routing
     buffer capacity. Workers traverse the live device-side tile range.
+
+    ``shared_w`` / ``shared_w_scales`` (FHMoE): the last of ``n_experts`` is a
+    shared expert with fp8 weights in the routed weight preshuffle and e8m0
+    scales in the routed B-scale layout (see
+    ``grouped_moe_gfx1250.fhmoe_shared_weights``). ``shared_rows``: its row
+    count (the token count), which sizes the grid for its second N halves.
+    ``shared_a`` (bf16 [rows, K]) makes the shared tiles read bf16 activations
+    in the shared segment's row order; ``shared_c`` (bf16 [rows, N / 2]) takes
+    their stage-1 activation (see the kernel's ``shared_a16``).
     """
     launch_gemm_a8w4_tdm = _launch_gemm_a8w4_tdm()
 
@@ -214,6 +257,12 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
     ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
+    if a_row_map is not None:
+        if enable_ep_scatter or shared_w is not None:
+            raise ValueError("a_row_map: no EP scatter or shared expert")
+        if a.reshape(-1, a.shape[-1]).shape[0] >= 0xFFFF:
+            raise ValueError("a_row_map: token rows must stay below 0xFFFF")
+        ep_row_map_tensor = a_row_map
     launch_gemm_a8w4_tdm(
         out,
         ptr_arg(a),
@@ -269,5 +318,64 @@ def flydsl_grouped_gemm_a8w4_masked(
         lds_soa_load_interleave=int(lds_soa_load_interleave),
         persistent_workers=persistent_workers,
         rolled_drain=rolled_drain,
+        # Without a shared expert the kernel ignores these: pass the routed B.
+        shared_b=int(shared_w is not None),
+        arg_shared_b=ptr_arg(w if shared_w is None else shared_w),
+        arg_shared_scale_b=(
+            w_scales if shared_w_scales is None else shared_w_scales
+        ).view(torch.int32),
+        shared_mode=int(os.environ.get("AITER_FHMOE_SHARED_MODE", "2")),
+        shared_rows=int(shared_rows),
+        shared_a16=int(shared_a is not None),
+        arg_shared_a=ptr_arg(a if shared_a is None else shared_a),
+        arg_shared_c=ptr_arg(a if shared_c is None else shared_c),
+        gather_a=int(a_row_map is not None),
+        scale_prologue=(
+            _gather_scale_prologue(gather_scale_prologue)
+            if a_row_map is not None
+            else 0
+        ),
+        # AITER_MOE_EXPERT_VEC=1 (default off): one-round-trip expert lookup instead of the scalar bisect (same expert)
+        **({"expert_vec": 1} if os.environ.get("AITER_MOE_EXPERT_VEC", "0") == "1" else {}),
+        # AITER_MOE_B_L2PF=D (default off): L2-prefetch the weight k tile D ahead of the TDM pipeline
+        **({"b_l2pf": int(os.environ["AITER_MOE_B_L2PF"])} if int(os.environ.get("AITER_MOE_B_L2PF", "0") or 0) else {}),
+        # AITER_MOE_MT_PAIR=1 (default off): consecutive m tiles of a 16-tile group on one XCD (task order only)
+        **({"mt_pair": 1} if os.environ.get("AITER_MOE_MT_PAIR", "0") == "1" else {}),
+        # AITER_MOE_GRID_TRIM (via max_routes from grouped_moe): grid covers the first ceil16(routes) m tiles only
+        **(
+            {"grid_m_cap": _grid_m_cap(max_routes, contiguous_m, tile_m)}
+            if max_routes is not None and _grid_m_cap(max_routes, contiguous_m, tile_m)
+            and not persistent_workers
+            else {}
+        ),
+        # AITER_MOE_KTRACE=1 (debug): per-block timeline into a persistent buffer (_ktrace_buffer), stage-tagged
+        **({"ktrace_addr": _ktrace_buffer(out.device, int(stage1_act))} if os.environ.get("AITER_MOE_KTRACE", "0") == "1" else {}),
     )
     return out
+
+
+def _gather_scale_prologue(value=None) -> int:
+    """AITER_TDM_GATHER_SCALE_PROLOGUE (gather_a): 1 A scales, 2 B scales, 3 both
+    loaded once a tile instead of each stage. A ``value`` given (not None) wins
+    over the environment."""
+    if value is None:
+        value = os.environ.get("AITER_TDM_GATHER_SCALE_PROLOGUE", "0")
+    value = int(value)
+    if value not in (0, 1, 2, 3):
+        raise ValueError("the gather scale prologue must be 0..3")
+    return value
+
+
+def gather_a_supported(tile_m, m_warp, n_warp, scale_prologue=None) -> bool:
+    """Whether the TDM GEMM can gather its A rows at this tile / wave grid
+    (``scale_prologue``: as for ``_gather_scale_prologue``)."""
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm import _gather_owners_if
+
+    sp = _gather_scale_prologue(scale_prologue)
+    try:
+        _gather_owners_if(
+            True, int(m_warp) * int(n_warp), int(tile_m), bool(sp & 1), bool(sp & 2)
+        )
+    except ValueError:
+        return False
+    return True

@@ -1205,6 +1205,93 @@ def test_gemm_afp8wfp8_preshuffle_cluster_config(EPI_SPLIT, x_preshuffled):
     preshuffle_check(y, preshuffle_reference(x, w, xs, ws))
 
 
+PRESHUFFLE_SPLITK_CONFIG = dict(
+    BLOCK_SIZE_M=64,
+    BLOCK_SIZE_N=64,
+    BLOCK_SIZE_K=256,
+    num_warps=4,
+    NUM_BUFFERS=4,
+    num_ctas=1,
+    GROUP_M=1,
+    B2B_WMMA=1,
+    NUM_KSUB=1,
+    EPI_SPLIT=1,
+)
+
+
+@_requires_gluon_preshuffle
+@pytest.mark.parametrize(
+    "M, N, K", [(96, 2048, 4096), (160, 12352, 2048), (33, 1024, 1536)]
+)
+@pytest.mark.parametrize("splits", [2, 4, 8])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {},
+        dict(BLOCK_SIZE_M=128, BLOCK_SIZE_K=512, NUM_BUFFERS=2),
+        dict(BLOCK_SIZE_K=512, NUM_KSUB=2, GROUP_M=4),
+    ],
+)
+def test_gemm_afp8wfp8_preshuffle_split_k(M, N, K, splits, variant):
+    """Split-K matches the reference and the unsplit config (also a short split)."""
+    x, w, xs, ws = preshuffle_generate_inputs(M, N, K, seed=2)
+    x_k, w_k, xs_k, ws_k = preshuffle_prepare(x, w, xs, ws, "n32k4", False)
+    config = dict(PRESHUFFLE_SPLITK_CONFIG, **variant)
+    y1 = gemm_afp8wfp8_preshuffle(x_k, w_k, xs_k, ws_k, config=config)
+    ys = gemm_afp8wfp8_preshuffle(
+        x_k, w_k, xs_k, ws_k, config=dict(config, NUM_KSPLIT=splits)
+    )
+    preshuffle_check(ys, preshuffle_reference(x, w, xs, ws))
+    # only the summation order differs: within a bf16 ULP of the values or of the range
+    torch.testing.assert_close(
+        ys.float(), y1.float(), atol=2**-8 * y1.abs().max().item(), rtol=2**-7
+    )
+    # the counters are zero again: a second launch gives the same bits
+    assert torch.equal(
+        gemm_afp8wfp8_preshuffle(
+            x_k, w_k, xs_k, ws_k, config=dict(config, NUM_KSPLIT=splits)
+        ),
+        ys,
+    )
+
+
+@_requires_gluon_preshuffle
+def test_gemm_afp8wfp8_preshuffle_split_k_graph_replay():
+    """A captured split-K launch reads its live inputs on every replay."""
+    M, N, K = 128, 2048, 4096
+    config = dict(PRESHUFFLE_SPLITK_CONFIG, NUM_KSPLIT=4)
+    x, w, xs, ws = preshuffle_generate_inputs(M, N, K, seed=3)
+    x_k, w_k, xs_k, ws_k = preshuffle_prepare(x, w, xs, ws, "n32k4", False)
+    y = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        gemm_afp8wfp8_preshuffle(x_k, w_k, xs_k, ws_k, y=y, config=config)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        gemm_afp8wfp8_preshuffle(x_k, w_k, xs_k, ws_k, y=y, config=config)
+    for seed in (4, 5):
+        x2, _, xs2, _ = preshuffle_generate_inputs(M, N, K, seed=seed)
+        x2_k, _, xs2_k, _ = preshuffle_prepare(x2, w, xs2, ws, "n32k4", False)
+        x_k.copy_(x2_k)
+        xs_k.copy_(xs2_k)
+        graph.replay()
+        torch.cuda.synchronize()
+        want = gemm_afp8wfp8_preshuffle(x_k, w_k, xs_k, ws_k, config=config)
+        assert torch.equal(y, want)
+        preshuffle_check(y, preshuffle_reference(x2, w, xs2, ws))
+
+
+@_requires_gluon_preshuffle
+def test_gemm_afp8wfp8_preshuffle_split_k_rejects_clusters():
+    x, w, xs, ws = preshuffle_generate_inputs(128, 1024, 1024)
+    x_k, w_k, xs_k, ws_k = preshuffle_prepare(x, w, xs, ws, "n32k4", False)
+    config = dict(PRESHUFFLE_SPLITK_CONFIG, BLOCK_SIZE_N=128, num_ctas=2, NUM_KSPLIT=2)
+    with pytest.raises(ValueError):
+        gemm_afp8wfp8_preshuffle(x_k, w_k, xs_k, ws_k, config=config)
+
+
 @_requires_gluon_preshuffle
 def test_gemm_afp8wfp8_preshuffle_rejects_layout_config_keys():
     x, w, xs, ws = preshuffle_generate_inputs(256, 256, 256)
@@ -1252,7 +1339,16 @@ def preshuffle_reference_fmt(x, w, xs, ws, x_group, w_block):
 
 
 def preshuffle_run_fmt(
-    M, N, K, a_fmt, b_fmt, x_group, w_block, scale_layout="n32k4", x_preshuffled=False
+    M,
+    N,
+    K,
+    a_fmt,
+    b_fmt,
+    x_group,
+    w_block,
+    scale_layout="n32k4",
+    x_preshuffled=False,
+    config=None,
 ):
     x, w, xs, ws = preshuffle_generate_inputs_fmt(
         M, N, K, a_fmt, b_fmt, x_group, w_block
@@ -1277,6 +1373,7 @@ def preshuffle_run_fmt(
         scale_layout=scale_layout,
         x_scale_group_size=x_group,
         w_scale_block_size=w_block,
+        config=config,
     )
     preshuffle_check(y, preshuffle_reference_fmt(x, w, xs, ws, x_group, w_block))
 
@@ -1357,6 +1454,42 @@ def test_gemm_afp8wfp8_preshuffle_w_blocks(M, N, K, w_block, scale_layout):
 
 
 @_requires_gluon_preshuffle
+@pytest.mark.parametrize(
+    "x_group, w_block, scale_layout, x_preshuffled",
+    [
+        (32, (1, 32), "n32k4", True),
+        (32, (1, 32), "128row", False),
+        (32, (32, 32), "n32k4", False),
+        (128, (128, 128), "n32k4", False),
+        (128, (32, 32), "n32k4", True),
+    ],
+)
+def test_gemm_afp8wfp8_preshuffle_split_k_scales(
+    x_group, w_block, scale_layout, x_preshuffled
+):
+    """Split-K moves every operand to its split's K start: all scale layouts."""
+    config = dict(
+        PRESHUFFLE_SPLITK_CONFIG,
+        BLOCK_SIZE_M=128,
+        BLOCK_SIZE_N=128,
+        NUM_BUFFERS=3,
+        NUM_KSPLIT=4,
+    )
+    preshuffle_run_fmt(
+        256,
+        2048,
+        2048,
+        "e4m3",
+        "e4m3",
+        x_group,
+        w_block,
+        scale_layout=scale_layout,
+        x_preshuffled=x_preshuffled,
+        config=config,
+    )
+
+
+@_requires_gluon_preshuffle
 def test_gemm_afp8wfp8_preshuffle_rejects_bad_args():
     x, w, xs, ws = preshuffle_generate_inputs_fmt(
         256, 256, 256, "e4m3", "e4m3", 128, (128, 128)
@@ -1384,3 +1517,28 @@ def test_gemm_afp8wfp8_preshuffle_rejects_bad_args():
             x_scale_group_size=128,
             w_scale_block_size=(128, 128),
         )
+
+
+@_requires_gluon_preshuffle
+@pytest.mark.parametrize("M, N, K", [(4, 2048, 4096), (16, 2048, 4096), (9, 2048, 2048)])
+@pytest.mark.parametrize("splits", [1, 4])
+def test_gemm_afp8wfp8_preshuffle_residual_ssq(M, N, K, splits):
+    """The residual + sum-of-squares epilogue runs unsplit, also under a split-K config."""
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import residual_ssq_tiles
+
+    x, w, xs, ws = preshuffle_generate_inputs(M, N, K, seed=3)
+    x_k, w_k, xs_k, ws_k = preshuffle_prepare(x, w, xs, ws, "n32k4", False)
+    res = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    tiles = residual_ssq_tiles(M, N)
+    ssq = torch.full((M, tiles), float("nan"), dtype=torch.float32, device="cuda")
+    config = dict(PRESHUFFLE_SPLITK_CONFIG, NUM_KSPLIT=splits)
+    y = gemm_afp8wfp8_preshuffle(
+        x_k, w_k, xs_k, ws_k, config=config, residual=res, ssq=ssq
+    )
+    o = preshuffle_reference(x, w, xs, ws).to(torch.bfloat16)
+    s = o.float() + res.float()
+    torch.testing.assert_close(
+        y.float(), s, atol=2**-7 * s.abs().max().item(), rtol=2**-7
+    )
+    want = (s * s).view(M, tiles, N // tiles).sum(-1)
+    torch.testing.assert_close(ssq, want, atol=1e-3 * want.abs().max().item(), rtol=2e-2)

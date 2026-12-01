@@ -1807,7 +1807,9 @@ def test_unified_attn_split_reduce_k4v8(
         [(1, 41000), (1, 9001), (1, 23456), (1, 3), (1, 65000), (1, 2048), (1, 0)],
     ],
 )
-@pytest.mark.parametrize("config", [None, (64, 0, 2), (64, 64, 1), (32, 16, 4)])
+@pytest.mark.parametrize(
+    "config", [None, (64, 0, 2), (64, 64, 1), (32, 16, 4), "auto512", "auto2048"]
+)
 @torch.inference_mode()
 def test_unified_attn_split_reduce_oneshot_k4v8(
     seq_lens, config, gate: bool, select: bool, monkeypatch
@@ -1816,7 +1818,8 @@ def test_unified_attn_split_reduce_oneshot_k4v8(
     reduce_segments_split_gluon (the same statistics reduction, the same merge steps in
     the same order), on the 3D kernel's own partials under the gfx1250 token split, with
     and without the gate / row-selection epilogue, speculative or not, over one or
-    several LDS passes."""
+    several LDS passes; "auto<programs>": AITER_GFX12_SPLIT_REDUCE_ONESHOT_AUTO's
+    (CHUNK, SPEC, warps) from the launch shape, with that token split size."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
     from op_tests.op_benchmarks.triton import bench_unified_attention as bench
@@ -1826,7 +1829,12 @@ def test_unified_attn_split_reduce_oneshot_k4v8(
     monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES", 16)
     monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MAX_TILES", 128)
     monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
-    if config is not None:
+    if isinstance(config, str):
+        monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_AUTO", True)
+        monkeypatch.setattr(
+            module, "_GFX12_TOKEN_SPLIT_PROGRAMS", int(config[len("auto") :])
+        )
+    elif config is not None:
         monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_CONFIG", config)
     torch.manual_seed(0)
     block_size, head_size, num_heads = 128, 256, (16, 2)
@@ -1912,3 +1920,594 @@ def test_unified_attn_split_reduce_oneshot_k4v8(
     )
     assert not new[live].isnan().any()
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "shape, expected",
+    [
+        # (rows, query heads, segments, seqs, KV heads, head size v): Qwen3.5 decode,
+        # token split of 512 programs, split reduce SB 8
+        ((4, 16, 79, 1, 2, 256), (128, 64, 4)),  # 1 seq: ~79 live segments, one pass
+        ((128, 16, 79, 32, 2, 256), (32, 0, 2)),  # 32 seqs: 8 live, LDS caps CHUNK
+        ((480, 16, 128, 120, 2, 256), (8, 8, 2)),  # 120 seqs: CHUNK = SB
+    ],
+)
+def test_gfx12_split_reduce_oneshot_config(shape, expected, monkeypatch):
+    """AITER_GFX12_SPLIT_REDUCE_ONESHOT_AUTO's (CHUNK, SPEC, warps) rule; off, the
+    fixed AITER_GFX12_SPLIT_REDUCE_ONESHOT_CONFIG."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_CONFIG", (8, 2, 1))
+    monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_CONFIG", (16, 8, 2))
+    monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_AUTO", False)
+    assert module.gfx12_split_reduce_oneshot_config(*shape) == (16, 8, 2)
+    monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_AUTO", True)
+    monkeypatch.setattr(module, "_GFX12_SPLIT_REDUCE_ONESHOT_AUTO_LDS", 64 << 20)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT", True)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_PROGRAMS", 512)
+    assert module.gfx12_split_reduce_oneshot_config(*shape) == expected
+
+
+def _mx32_standalone(y: torch.Tensor):
+    """The standalone 1x32 MXFP8 quant of bf16 [m, k] in the 1x32 GEMM's x-scale layout:
+    (fp8 codes as uint8 [m, k], flat uint8 scales of pad32(m) * k / 32 bytes; n32k4 with
+    0x7F pad rows from 32 rows, row-major in the first m * k / 32 bytes below)."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip, per_group_quant_hip
+
+    m, k = y.shape
+    flat = torch.full(
+        ((m + 31) // 32 * 32 * (k // 32),), 0x7F, dtype=torch.uint8, device=y.device
+    )
+    if m >= 32:
+        q, s = per_group_quant_hip(
+            y,
+            quant_dtype=dtypes.fp8,
+            group_size=32,
+            scale_type=dtypes.fp8_e8m0,
+            scale_layout_m32k4=True,
+        )
+        flat.copy_(s.view(torch.uint8).reshape(-1))
+    else:
+        q, s = per_1x32_mx_quant_hip(
+            y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
+        )
+        s = s.view(torch.uint8)[:m, : k // 32].contiguous()
+        flat[: s.numel()].copy_(s.reshape(-1))
+    return q.view(torch.uint8).view(m, k), flat
+
+
+@pytest.mark.parametrize("path", ["oneshot", "split", "triton", "one_segment", "2d"])
+@pytest.mark.parametrize("v_format", ["k4v8", "k4v4pt"])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        # 32 verify rows (n32k4 scales) with two pad sequences
+        [(4, 35000), (4, 9000), (4, 74000), (4, 130), (4, 56000), (4, 2049)]
+        + [(4, 0)] * 2,
+        # 12 rows: row-major scales
+        [(4, 20000), (4, 3000), (4, 0)],
+        # 36 rows: n32k4 with 28 pad rows
+        [(4, 41000), (4, 777)] * 4 + [(4, 65537)],
+    ],
+)
+@torch.inference_mode()
+def test_unified_attn_output_mx32_gfx1250(seq_lens, v_format, path, monkeypatch):
+    """unified_attention(output_gate=g, output_mx32=(q, s)) is bitwise the bf16
+    unified_attention(output_gate=g) followed by the standalone 1x32 quant, on every
+    path: the one-shot split reduce (MX32 epilogue), and the paths that run the gate +
+    quant launch after the attention (the non-one-shot split reduce, the Triton reduce,
+    one segment, the 2D kernel). Pad sequences (context 0) are compared only for their
+    n32k4 pad scale bytes."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT", path != "one_segment")
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES_FP4PT", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MAX_TILES", 128)
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": path == "2d"
+    )
+    if path == "one_segment":
+        monkeypatch.setattr(
+            module, "_split_launch_config", lambda config: (1, int(config["TILE_SIZE"]))
+        )
+    torch.manual_seed(0)
+    block_size, head_size, num_heads = 128, 256, (16, 2)
+    num_blocks = sum((k + block_size - 1) // block_size for _, k in seq_lens) + 16
+    inp = bench.make_inputs(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        fp8_q=True,
+        fp8_kv=True,
+        fp8_output=False,
+        out_scale_value=1.0,
+        nvfp4_kv=True,
+        nvfp4_ref=False,
+        nvfp4_v=False,
+    )
+    if v_format == "k4v4pt":
+        value_cache, _, v_descale = _fp4pt_v(inp)
+    else:
+        value_cache, v_descale = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1], None
+    tokens = inp["q_fp8"].shape[0]
+    width = num_heads[0] * head_size
+    qkvg = 3 * torch.randn(tokens, 2 * width + 1024, dtype=torch.bfloat16, device="cuda")
+    gate = qkvg[:, :width]
+
+    def run(mx32):
+        out = torch.full(
+            (tokens, num_heads[0], head_size),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        unified_attention(
+            q=inp["q_fp8"],
+            k=inp["k_nvfp4"],
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=inp["cu_query_lens"],
+            seqused_k=inp["kv_lens"],
+            max_seqlen_q=inp["max_query_len"],
+            max_seqlen_k=inp["max_kv_len"],
+            softmax_scale=inp["scale"],
+            causal=True,
+            window_size=(-1, -1),
+            block_table=inp["block_tables"],
+            softcap=0,
+            q_descale=inp["q_descale"],
+            k_descale=inp["k_descale"],
+            v_descale=inp["v_descale"] if v_descale is None else v_descale,
+            shuffled_kv_cache=True,
+            equal_seqlen_q=True,
+            backend="gluon",
+            split_reduce=path in ("oneshot", "split"),
+            split_reduce_oneshot=path == "oneshot",
+            output_gate=gate,
+            output_mx32=mx32,
+        )
+        return out
+
+    ref_q, ref_s = _mx32_standalone(run(None).view(tokens, width))
+    q = torch.empty(tokens, width, dtype=e4m3_dtype, device="cuda")
+    s = torch.empty(
+        (tokens + 31) // 32 * 32 * (width // 32), dtype=torch.uint8, device="cuda"
+    )
+    run((q, s))
+    live = torch.tensor([k > 0 for n, k in seq_lens for _ in range(n)], device="cuda")
+    kg = width // 32
+    rows = torch.arange(tokens, device="cuda")[:, None]
+    groups = torch.arange(kg, device="cuda")[None, :]
+    if tokens >= 32:
+        offs = (rows // 32) * (kg * 32) + (groups // 4) * 128 + (rows % 32) * 4
+        offs = offs + groups % 4
+        pad = torch.ones_like(s, dtype=torch.bool)
+        pad[offs.reshape(-1)] = False
+        assert bool((s[pad] == 0x7F).all()), "n32k4 pad rows must hold 0x7F"
+    else:
+        offs = rows * kg + groups
+    assert torch.equal(q.view(torch.uint8)[live], ref_q[live])
+    assert torch.equal(s[offs][live], ref_s[offs][live])
+
+
+def _fp4pt_v(inp):
+    """A8K4V4PT: make_inputs' value cache as an fp4pt V cache, its fp32 reference, and the
+    v_descale of 1 the kernels take with it."""
+    from op_tests.triton_tests.attention.test_unified_attention_k4v4pt import (
+        fp4pt_quant_v_cache,
+    )
+
+    v, v_ref = fp4pt_quant_v_cache(inp["value_cache"])
+    return v, v_ref, torch.ones(1, dtype=torch.float32, device="cuda")
+
+
+@pytest.mark.parametrize("num_heads", [(16, 2), (8, 2)])
+@pytest.mark.parametrize("kv", ["k4v8", "k4v4pt", "fp8", "bf16"])
+@pytest.mark.parametrize("token_split", [False, True])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        # verifies wider than one query block (BLOCK_M 16: 2 tokens a block at GQA 8)
+        [(5, 3000), (5, 129), (5, 7000)] * 2,  # 3 blocks, 2 warps x 32 rows
+        [(6, 41000), (6, 2049), (6, 130)],
+        [(8, 23456), (8, 300), (8, 9001), (8, 9)],  # 4 blocks
+        [(8, 30000), (8, 77)],  # a small batch: 4 warps x 16 rows
+        [(12, 9000), (12, 77)],  # 2 packed workgroups a sequence, on one XCD
+        [(16, 20011), (16, 129), (16, 5000)],
+        [(6, 50000)],  # one sequence of 3 blocks: blocks as workgroups, on one XCD
+        [(8, 50000)],
+        [(16, 2049)] * 2 + [(16, 0)],  # a trailing pad sequence without rows
+        # ragged verifies keep their launch
+        [(17, 23456), (4, 9000), (4, 130), (4, 5)],
+    ],
+)
+@torch.inference_mode()
+def test_unified_attn_qpack_gfx1250(
+    seq_lens, token_split: bool, kv: str, num_heads: tuple[int, int], monkeypatch
+) -> None:
+    """gfx1250 3D kernel, A8K4V8 / A8K4V4PT / fp8 / bf16, GQA 8 / 4 (2 kv heads, d 256, page 128):
+    a token-split speculative-decode verify of several query blocks a sequence runs them
+    as the warps of one workgroup over one copy of each KV tile (_GFX12_3D_QPACK),
+    bitwise the output of one block a workgroup (every warp runs the per-row
+    instructions of a block), and for A8K4V8 / A8K4V4PT within the reference's bound; without the
+    token split, and for a ragged batch, the launch is the tuned one."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Gluon kernels")
+    from aiter.ops.triton.utils import unified_attention_utils as ua_utils
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT", token_split)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MAX_TILES", 128)
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
+    # a ragged verify longer than 16 rows takes the prefill split (its own test)
+    monkeypatch.setattr(module, "_GFX12_3D_PREFILL_SPLIT", False)
+    torch.manual_seed(0)
+    block_size, head_size = 128, 256
+    # make_inputs draws the block tables from a permutation of num_seqs x the longest
+    # context's pages
+    num_blocks = (
+        len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
+        + 16
+    )
+    inp = bench.make_inputs(
+        seq_lens=[(q, max(k, 1)) for q, k in seq_lens],
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        fp8_q=kv != "bf16",
+        fp8_kv=kv != "bf16",
+        fp8_output=False,
+        out_scale_value=1.0,
+        nvfp4_kv=kv in ("k4v8", "k4v4pt"),
+        nvfp4_v=False,
+    )
+    if kv == "bf16":
+        k_shuf, v_shuf = shuffle_kv_cache(inp["key_cache"], inp["value_cache"])
+    else:
+        k_shuf, v_shuf = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])
+    value_ref, v_descale = inp["value_ref"], inp["v_descale"]
+    if kv == "k4v4pt":
+        v_shuf, value_ref, v_descale = _fp4pt_v(inp)
+    key_cache = inp["k_nvfp4"] if kv in ("k4v8", "k4v4pt") else k_shuf
+    kv_lens = inp["kv_lens"].clone()
+    pad = torch.tensor([k == 0 for _, k in seq_lens], device=kv_lens.device)
+    kv_lens[pad] = 0
+    q_lens = [q for q, _ in seq_lens]
+    equal_q = len(set(q_lens)) == 1
+    query = inp["query"] if kv == "bf16" else inp["q_fp8"]
+    if pad.any():
+        # pad sequences have no query rows behind them
+        query = query[: sum(q for (q, k) in seq_lens if k > 0)]
+    launches = []
+    qpack_fn = module._gfx12_3d_qpack
+
+    def spy(params, config, split):
+        launches.append(
+            (config["BLOCK_M"], config["num_warps"], qpack_fn(params, config, split))
+        )
+        return launches[-1][2]
+
+    monkeypatch.setattr(module, "_gfx12_3d_qpack", spy)
+
+    def run(qpack):
+        monkeypatch.setattr(module, "_GFX12_3D_QPACK", qpack)
+        # _GFX12_3D_QPACK is read at import in production and is not part of the
+        # fast-launch key: drop the recorded plans, so this call takes the launch path
+        ua_utils._plans.clear()
+        out = torch.full(
+            (query.shape[0], num_heads[0], head_size),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=v_shuf,
+            out=out,
+            cu_seqlens_q=inp["cu_query_lens"],
+            seqused_k=kv_lens,
+            max_seqlen_q=max(q_lens),
+            max_seqlen_k=inp["max_kv_len"],
+            softmax_scale=inp["scale"],
+            causal=True,
+            window_size=(-1, -1),
+            block_table=inp["block_tables"],
+            softcap=0,
+            q_descale=inp["q_descale"],
+            k_descale=inp["k_descale"],
+            v_descale=v_descale,
+            shuffled_kv_cache=True,
+            equal_seqlen_q=equal_q,
+            split_reduce=equal_q,
+            split_reduce_oneshot=equal_q,
+            backend="gluon",
+        )
+        return out
+
+    single = run(False)
+    packed = run(True)
+    assert len(launches) == 2
+    (tuned_m, tuned_w, off), (_, _, on) = launches
+    assert off == (tuned_m, tuned_w, False)
+    if (
+        token_split
+        and equal_q
+        and max(q_lens) > tuned_m // (num_heads[0] // num_heads[1])
+    ):
+        assert on != off, on  # packed, or the XCD placement
+    else:
+        assert on == off, on
+    assert not packed.isnan().any()
+    assert torch.equal(packed.view(torch.int16), single.view(torch.int16))
+    if kv not in ("k4v8", "k4v4pt") or pad.any():
+        return
+    ref = ref_paged_attn(
+        query=inp["query_ref"],
+        key_cache=inp["key_ref"],
+        value_cache=value_ref,
+        query_lens=inp["query_lens"],
+        kv_lens=inp["kv_lens"],
+        block_tables=inp["block_tables"],
+        scale=inp["scale"],
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=inp["k_descale"],
+        v_descale=v_descale,
+        output_scale=None,
+        out_dtype=torch.bfloat16,
+    ).float()
+    out = packed.float()
+    rel = ((out - ref).norm() / ref.norm()).item()
+    assert rel < 0.04, f"relative L2 error {rel:.4f}"
+    assert (out - ref).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(256, 30000)],
+        [(455, 114000)],
+        [(128, 200000)],
+        [(64, 9000)],
+        [(512, 20000)],
+        [(128, 50000), (300, 20000)],
+        [(200, 4000), (40, 60000), (17, 3000)],
+        [(17, 23456), (4, 9000), (4, 130), (4, 5)],  # a ragged verify over 16 rows
+    ],
+)
+@pytest.mark.parametrize("kv", ["k4v8", "k4v4pt"])
+@torch.inference_mode()
+def test_unified_attn_prefill_split_gfx1250(seq_lens, kv, monkeypatch) -> None:
+    """gfx1250 3D kernel, A8K4V8 / A8K4V4PT (16 q / 2 kv heads, d 256, page 128), token split on:
+    a prefill chunk that the attn_3d entry routes to the 3D split takes the entry's
+    PREFILL_SPLIT_* workgroups and KV split (_gfx12_prefill_split), within the
+    reference's bound, as the decode token split's launch is."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Gluon kernels")
+    from aiter.ops.triton.utils import unified_attention_utils as ua_utils
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT", True)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MIN_TILES", 16)
+    monkeypatch.setattr(module, "_GFX12_TOKEN_SPLIT_MAX_TILES", 128)
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
+    torch.manual_seed(0)
+    block_size, head_size, num_heads = 128, 256, (16, 2)
+    kv_total = [q + k for q, k in seq_lens]
+    num_blocks = len(seq_lens) * max(triton.cdiv(k, block_size) for k in kv_total) + 16
+    inp = bench.make_inputs(
+        seq_lens=[(q, q + k) for q, k in seq_lens],
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        fp8_q=True,
+        fp8_kv=True,
+        fp8_output=False,
+        out_scale_value=1.0,
+        nvfp4_kv=True,
+        nvfp4_v=False,
+    )
+    v_shuf = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    value_ref, v_descale = inp["value_ref"], inp["v_descale"]
+    if kv == "k4v4pt":
+        v_shuf, value_ref, v_descale = _fp4pt_v(inp)
+    splits = []
+    split_fn = module._gfx12_prefill_split
+
+    def spy(params, route, tile_size):
+        splits.append(split_fn(params, route, tile_size)[0])
+        return split_fn(params, route, tile_size)
+
+    monkeypatch.setattr(module, "_gfx12_prefill_split", spy)
+
+    def run(prefill_split):
+        monkeypatch.setattr(module, "_GFX12_3D_PREFILL_SPLIT", prefill_split)
+        ua_utils._plans.clear()
+        out = torch.full(
+            (inp["q_fp8"].shape[0], num_heads[0], head_size),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        unified_attention(
+            q=inp["q_fp8"],
+            k=inp["k_nvfp4"],
+            v=v_shuf,
+            out=out,
+            cu_seqlens_q=inp["cu_query_lens"],
+            seqused_k=inp["kv_lens"],
+            max_seqlen_q=max(q for q, _ in seq_lens),
+            max_seqlen_k=inp["max_kv_len"],
+            softmax_scale=inp["scale"],
+            causal=True,
+            window_size=(-1, -1),
+            block_table=inp["block_tables"],
+            softcap=0,
+            q_descale=inp["q_descale"],
+            k_descale=inp["k_descale"],
+            v_descale=v_descale,
+            shuffled_kv_cache=True,
+            backend="gluon",
+        )
+        return out.float()
+
+    token_split = run(False)
+    assert not splits
+    prefill = run(True)
+    assert len(splits) == 1 and 2 <= splits[0] <= 32, splits
+    assert not prefill.isnan().any()
+    ref = ref_paged_attn(
+        query=inp["query_ref"],
+        key_cache=inp["key_ref"],
+        value_cache=value_ref,
+        query_lens=inp["query_lens"],
+        kv_lens=inp["kv_lens"],
+        block_tables=inp["block_tables"],
+        scale=inp["scale"],
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=inp["k_descale"],
+        v_descale=v_descale,
+        output_scale=None,
+        out_dtype=torch.bfloat16,
+    ).float()
+    for out in (token_split, prefill):
+        rel = ((out - ref).norm() / ref.norm()).item()
+        assert rel < 0.04, f"relative L2 error {rel:.4f}"
+        assert (out - ref).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize(
+    "seq_lens, splits",
+    [
+        ([(128, 30000)], None),
+        ([(455, 114000)], None),
+        ([(1024, 30000)], None),
+        ([(768, 20000)], None),
+        ([(300, 20000), (64, 50000)], None),
+        # few tiles a split: ranges of 3+ tiles, a short tail joins the split before
+        ([(128, 5000)], 16),
+        ([(455, 5000)], 32),
+        ([(64, 2500)], 8),
+        ([(1024, 30000)], 32),
+    ],
+)
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("kv", ["k4v8", "k4v4pt"])
+@torch.inference_mode()
+def test_unified_attn_prefill_2d_split_gfx1250(seq_lens, splits, gate, kv, monkeypatch) -> None:
+    """gfx1250 2D kernel, A8K4V8 / A8K4V4PT (16 q / 2 kv heads, d 256, page 128): a prefill that
+    the attn_2d entry's SPLIT_* keys split (_gfx12_2d_split) writes per-split partials
+    that reduce_splits_heads merges (with the output gate), within the reference's
+    bound; ``splits`` forces the split count."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Gluon kernels")
+    from aiter.ops.triton.utils import unified_attention_utils as ua_utils
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": True)
+    chosen = []
+    split_fn = module._gfx12_2d_split
+
+    def spy(params, config):
+        n, cfg = split_fn(params, dict(config, SPLIT_MIN_KV=0) if splits else config)
+        if splits:
+            n, cfg = splits, split_fn(params, dict(config, SPLIT_MIN_KV=0, SPLIT_PROGRAMS=1 << 20, SPLIT_MAX=splits, SPLIT_MIN_TILES=1))[1]
+        chosen.append(n)
+        return n, cfg
+
+    monkeypatch.setattr(module, "_gfx12_2d_split", spy)
+    torch.manual_seed(0)
+    block_size, head_size, num_heads = 128, 256, (16, 2)
+    num_blocks = len(seq_lens) * max(triton.cdiv(q + k, block_size) for q, k in seq_lens) + 16
+    inp = bench.make_inputs(
+        seq_lens=[(q, q + k) for q, k in seq_lens],
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        fp8_q=True,
+        fp8_kv=True,
+        fp8_output=False,
+        out_scale_value=1.0,
+        nvfp4_kv=True,
+        nvfp4_v=False,
+    )
+    v_shuf = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    value_ref, v_descale = inp["value_ref"], inp["v_descale"]
+    if kv == "k4v4pt":
+        v_shuf, value_ref, v_descale = _fp4pt_v(inp)
+    num_tokens = inp["q_fp8"].shape[0]
+    output_gate = (
+        torch.randn((num_tokens, num_heads[0] * head_size), dtype=torch.bfloat16, device="cuda")
+        if gate
+        else None
+    )
+    ua_utils._plans.clear()
+    out = torch.full(
+        (num_tokens, num_heads[0], head_size), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    unified_attention(
+        q=inp["q_fp8"],
+        k=inp["k_nvfp4"],
+        v=v_shuf,
+        out=out,
+        cu_seqlens_q=inp["cu_query_lens"],
+        seqused_k=inp["kv_lens"],
+        max_seqlen_q=max(q for q, _ in seq_lens),
+        max_seqlen_k=inp["max_kv_len"],
+        softmax_scale=inp["scale"],
+        causal=True,
+        window_size=(-1, -1),
+        block_table=inp["block_tables"],
+        softcap=0,
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=v_descale,
+        shuffled_kv_cache=True,
+        backend="gluon",
+        output_gate=output_gate,
+    )
+    assert chosen and chosen[0] >= 2, chosen
+    assert not out.isnan().any()
+    ref = ref_paged_attn(
+        query=inp["query_ref"],
+        key_cache=inp["key_ref"],
+        value_cache=value_ref,
+        query_lens=inp["query_lens"],
+        kv_lens=inp["kv_lens"],
+        block_tables=inp["block_tables"],
+        scale=inp["scale"],
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=inp["k_descale"],
+        v_descale=v_descale,
+        output_scale=None,
+        out_dtype=torch.bfloat16,
+    ).float()
+    if gate:
+        g = torch.sigmoid(output_gate.float()).view(num_tokens, num_heads[0], head_size)
+        ref = (ref.to(torch.bfloat16).float() * g)
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert rel < 0.04, f"relative L2 error {rel:.4f}"
+    assert (out.float() - ref).abs().max().item() < 0.15

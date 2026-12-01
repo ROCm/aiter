@@ -59,6 +59,7 @@ Block : (BLOCK_THREADS, 1, 1)
 """
 
 from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -211,7 +212,39 @@ def _arch_has_native_scaled_cvt(arch: str) -> bool:
     return arch.startswith(_NATIVE_SCALED_CVT_ARCHS)
 
 
-def _quant_layout(feat_dim: int, quant_mode: str, wmma_rep: int) -> SimpleNamespace:
+class QuantLayout(NamedTuple):
+    """``_quant_layout``'s geometry. A tuple on purpose: FlyDSL's disk-cache key
+    folds a kernel's closure values in only when they are scalars or tuples, so
+    a SimpleNamespace here left ``quant_mode`` out of the key of every kernel
+    that reads it only through the layout (``L.is_fp8``, ``L.mx_dtype``, the
+    payload widths): the fp8 build of such a kernel then loaded the fp4 build
+    of the same tile from the cache (2026-11-26: the a8w4 MoE's fused top-k /
+    route / quant kernels wrote MXFP4 rows into MXFP8 buffers)."""
+
+    is_fp8: bool
+    arch: str
+    use_native: bool
+    use_pk8: bool
+    elems_per_lane: int
+    lanes_per_mx_block: int
+    mx_dtype: Any
+    payload_bytes_per_row: int
+    payload_bytes_per_block: int
+    payload_bytes_per_lane: int
+    wave_size: int
+    warps_per_block: int
+    mx_blocks_per_wave_iter: int
+    mx_blocks_per_row: int
+    scale_bytes_per_row: int
+    scale_dwords_per_row: int
+    rows_per_tile: int
+    dst_scale_dwords_per_row: int
+    block_iters: int
+    amax_shuffle_dists: tuple
+    native_tag: str
+
+
+def _quant_layout(feat_dim: int, quant_mode: str, wmma_rep: int) -> QuantLayout:
     """Shared per-block quant + e8m0 scale-preshuffle geometry.
 
     ``feat_dim`` is the activation feature dim being quantized along K
@@ -282,7 +315,7 @@ def _quant_layout(feat_dim: int, quant_mode: str, wmma_rep: int) -> SimpleNamesp
         dist *= 2
 
     native_tag = "pk8" if use_pk8 else ("nat" if use_native else "sw")
-    return SimpleNamespace(
+    return QuantLayout(
         is_fp8=is_fp8,
         arch=arch,
         use_native=use_native,
@@ -302,7 +335,7 @@ def _quant_layout(feat_dim: int, quant_mode: str, wmma_rep: int) -> SimpleNamesp
         rows_per_tile=rows_per_tile,
         dst_scale_dwords_per_row=dst_scale_dwords_per_row,
         block_iters=block_iters,
-        amax_shuffle_dists=amax_shuffle_dists,
+        amax_shuffle_dists=tuple(amax_shuffle_dists),
         native_tag=native_tag,
     )
 

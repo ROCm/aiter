@@ -10,6 +10,8 @@ logits are read once. Only the k largest columns of each row get a
 probability.
 """
 
+import os
+
 import torch
 import triton
 
@@ -38,6 +40,13 @@ __all__ = [
 MAX_K = 64
 # the Gluon select packs a group index in 13 bits and a chunk index in 10 bits
 _GLUON_SELECT_MAX_VOCAB = 8192 * 32
+# AITER_TOPK_SELECT_FAST=1: the Gluon select's exact first-k (taken when a
+# bound leaves more than CAP candidates) as 5-way searches, four thresholds a
+# reduction, its tie search only when ties are cut: the same mask, fewer steps.
+_SELECT_FAST = os.environ.get("AITER_TOPK_SELECT_FAST", "0") == "1"
+# with AITER_TOPK_SELECT_FAST: the pairwise ranks' capacities (groups, columns)
+_CAP1 = int(os.environ.get("AITER_TOPK_SELECT_CAP1", "128"))
+_CAP2 = int(os.environ.get("AITER_TOPK_SELECT_CAP2", "64"))
 
 
 def _get_config(rows: int) -> tuple[dict, dict]:
@@ -91,6 +100,11 @@ def topk_topp_sample(
     presence: dict | None = None,
     gluon_select: bool = False,
     philox: tuple[int, int] | None = None,
+    rng_state: tuple[torch.Tensor, int] | None = None,
+    out2: torch.Tensor | None = None,
+    record: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    stats: torch.Tensor | None = None,
+    advance: dict | None = None,
 ) -> torch.Tensor:
     """Sample one token a row from ``softmax(logits / t)`` under top-k and top-p.
 
@@ -134,6 +148,26 @@ def topk_topp_sample(
             Philox-4x32-10 at key ``seed`` and counter ``(r, offset)``, made
             in the kernel, in place of ``uniform``. Use a new offset for
             each call.
+        rng_state: ``(state, seed)``, gluon_select only: the uniform of row r
+            is ``tl.rand(seed, state[0] + r)`` and ``state[0] += n`` (int64
+            device counter), the draw of atom's ``_draft_uniform_kernel``,
+            made in the kernels in place of ``uniform``.
+        out2: int32 [n], gluon_select only: a second copy of the tokens.
+        stats: int32 [n, V / 256, 8], gluon_select without row maps only: a
+            32-byte record for each row and 256-column tile of the
+            presence-penalized logits, already made (the draft LM head's
+            epilogue, ``gemm_a8w8_lmhead_stats``): its 8 32-column group
+            keys (int16), the softmax partial max / t (f32 word 4) and sum
+            of exp(x / t - max / t) (word 5). No stats kernel.
+            With ``rng_state``, ``state[0]`` was advanced by n with them.
+        advance: gluon_select without row maps only (atom
+            ATOM_MTP_ADVANCE_IN_SELECT): a draft pass's advance in the select
+            kernel, as atom ``eagle_fused_glue`` builds it (`select_advance_args`):
+            ``{"kw": kernel keyword args, "mid": bool}``; ``mid`` adds one
+            program (the metadata) to the grid.
+        record: ``(ctx, pos, width)``, gluon_select only: after the draw,
+            ``ctx[r * width + 1 + pos[r]] = token`` (when ``pos[r] < width -
+            1``) and ``pos[r] += 1`` (atom ``DraftPresencePenalty.record``).
 
     Returns:
         int32 [n] token ids.
@@ -159,7 +193,14 @@ def topk_topp_sample(
         philox is None and not anchor
     ), "philox and anchor need gluon_select"
     assert philox is None or uniform is None, "philox replaces uniform"
-    if uniform is None and philox is None:
+    assert gluon_select or (
+        rng_state is None and out2 is None and record is None
+    ), "rng_state, out2 and record need gluon_select"
+    assert rng_state is None or (
+        uniform is None and philox is None
+    ), "rng_state replaces uniform"
+    assert stats is None or gluon_select, "stats needs gluon_select"
+    if uniform is None and philox is None and rng_state is None:
         uniform = torch.rand(n, dtype=torch.float32, device=device)
     _LOGGER.info(
         "TOPK_TOPP_SAMPLE: logits=%s rows=%d k=%d", tuple(logits.shape), n, top_k
@@ -172,9 +213,10 @@ def topk_topp_sample(
     NG_P2 = triton.next_power_of_2(NG)
     KB = max(16, triton.next_power_of_2(top_k))
     block_bs = max(16, triton.next_power_of_2(max(n_cu, 1)))
-    m = torch.empty((n, NCH), dtype=torch.float32, device=device)
-    z = torch.empty((n, NCH), dtype=torch.float32, device=device)
-    g = torch.empty((n, NG), dtype=torch.int16, device=device)
+    if stats is None:
+        m = torch.empty((n, NCH), dtype=torch.float32, device=device)
+        z = torch.empty((n, NCH), dtype=torch.float32, device=device)
+        g = torch.empty((n, NG), dtype=torch.int16, device=device)
     penalty = presence is not None
     if penalty:
         pen = (
@@ -204,35 +246,56 @@ def topk_topp_sample(
         gcfg = _get_gluon_select_config(n)
         # 4 waves a chunk: the Triton stats kernel's reduction order
         gcpp = gcfg["stats_chunks"]
-        _topk_topp_sample_stats_gluon_kernel[(n, triton.cdiv(NCH, gcpp))](
-            logits,
-            logits.stride(0),
-            verify_rows,
-            bonus_rows,
-            cu_num_draft_tokens,
-            temperatures,
-            m,
-            z,
-            g,
-            *pen,
-            n_verify,
-            n_cu,
-            V,
-            NG,
-            NCH,
-            ROW_MAP=row_map,
-            BLOCK_BS=block_bs,
-            PENALTY=penalty,
-            MAX_EXTRA=max_extra,
-            ANCHOR=anchor,
-            GROUPS=groups,
-            CPP=gcpp,
-            NW=4 * gcpp,
-            num_warps=4 * gcpp,
-        )
+        np_ = NCH
+        if stats is not None:
+            assert not row_map and not anchor, "stats: one row a request, no anchor"
+            np_ = stats.shape[1]
+            assert stats.dtype == torch.int32 and stats.is_contiguous()
+            assert stats.shape[0] >= n and stats.shape[2] == 8 and np_ * 8 == NG
+            m = z = stats.view(torch.float32)
+            g = stats.view(torch.int16)
+        else:
+            _topk_topp_sample_stats_gluon_kernel[(n, triton.cdiv(NCH, gcpp))](
+                logits,
+                logits.stride(0),
+                verify_rows,
+                bonus_rows,
+                cu_num_draft_tokens,
+                temperatures,
+                m,
+                z,
+                g,
+                *pen,
+                n_verify,
+                n_cu,
+                V,
+                NG,
+                NCH,
+                rng_state[0] if rng_state is not None else out,
+                ROW_MAP=row_map,
+                BLOCK_BS=block_bs,
+                PENALTY=penalty,
+                MAX_EXTRA=max_extra,
+                ANCHOR=anchor,
+                GROUPS=groups,
+                CPP=gcpp,
+                NW=4 * gcpp,
+                RNG_ADV=rng_state is not None,
+                num_warps=4 * gcpp,
+            )
         nw = gcfg["num_warps"]
-        seed, offset = philox if philox is not None else (0, 0)
-        _topk_topp_sample_select_gluon_kernel[(n,)](
+        if rng_state is not None:
+            seed, offset = int(rng_state[1]), 0
+        else:
+            seed, offset = philox if philox is not None else (0, 0)
+        adv_kw = {}
+        grid_n = n
+        if advance is not None:
+            assert not row_map and debug is not None, "advance: one row a request"
+            adv_kw = advance["kw"]
+            assert adv_kw["adv_n"] == n
+            grid_n = n + (1 if advance["mid"] else 0)
+        _topk_topp_sample_select_gluon_kernel[(grid_n,)](
             logits,
             logits.stride(0),
             verify_rows,
@@ -260,6 +323,11 @@ def topk_topp_sample(
             NCH,
             top_k,
             eps,
+            rng_state[0] if rng_state is not None else out,
+            out2 if out2 is not None else out,
+            record[0] if record is not None else out,
+            record[1] if record is not None else out,
+            np_,
             ROW_MAP=row_map,
             BLOCK_BS=block_bs,
             PENALTY=penalty,
@@ -273,7 +341,14 @@ def topk_topp_sample(
             PHILOX=philox is not None,
             DEBUG=debug is not None,
             NW=nw,
+            FAST=_SELECT_FAST,
+            RNG_STATE=rng_state is not None,
+            OUT2=out2 is not None,
+            REC_CTX=int(record[2]) if record is not None else 0,
             num_warps=nw,
+            **({"CAP1_": _CAP1, "CAP2_": _CAP2} if _SELECT_FAST else {}),
+            NP_P2=triton.next_power_of_2(np_) if stats is not None else 0,
+            **adv_kw,
         )
         return out
     cpp = stats_cfg["CHUNKS_PER_PROGRAM"]
