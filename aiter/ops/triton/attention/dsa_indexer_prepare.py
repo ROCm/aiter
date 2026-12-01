@@ -1,35 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Fused DSA (DeepSeek Sparse Attention) indexer prepare for decode, with
-block-FP8 indexer weights.
+"""Fused DSA (DeepSeek Sparse Attention) indexer prepare for decode, with block-FP8 weights.
 
-Two launches replace the decode chain a DSA indexer runs before its top-k
-logits: three projections (``wq_b``, ``wk`` as block-FP8 GEMMs with the 1x128
-activation quant, ``weights_proj`` in bf16) and the
-``indexer_qk_rope_quant_and_cache`` epilogue -- K LayerNorm, RoPE, Hadamard(128),
-ue8m0 FP8 quant, the preshuffled index-K cache write and the head gate weights.
-In SGLang that is five to six kernels (two per_1x128 quants, two block-FP8
-GEMMs, one bf16 GEMM, the fused writer); here the projections are one launch
-of single-wave split-K tiles and the epilogue a second one.
-
-Why a new op: no aiter op owns the projections together with the epilogue.
-``indexer_qk_rope_quant_and_cache`` (``aiter/ops/cache.py``) takes the
-projected q/k/gate and omits the Hadamard rotation; this op produces the
-rotated index-K the stock gfx950 SGLang decode path reads back.
-
-Support is narrow and is reported by :func:`dsa_indexer_prepare_supported`
-rather than asserted, so callers fall back to the unfused chain. gfx950 only:
-the kernels use ``mfma_scaled`` e4m3 MFMAs, CDNA4 buffer loads and explicit
-register layouts, in the Gluon dialect of Triton 3.8.
+Two launches do the wq_b, wk and weights_proj projections and the K LayerNorm, RoPE,
+Hadamard, ue8m0 FP8 quant, index-K cache write and head gate weights.
+dsa_indexer_prepare_supported reports the calls that are covered (gfx950, Triton 3.8).
 """
 
 import functools
-import re
 
 import torch
 import triton
 
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -48,40 +32,6 @@ CACHE_STRIDE = HEAD_DIM + 4
 PAD_SLOT_ID = -1
 # Decode rows the single-wave projection tiles are tuned for (see DEFAULT.json).
 MAX_TOKENS = 32
-
-
-def _arch_supported() -> tuple[bool, str]:
-    """gfx950 probe, guarded so architecture detection never raises at import."""
-    try:
-        from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-        arch = get_arch()
-    except Exception as exc:  # noqa: BLE001
-        return False, f"architecture detection failed ({exc})"
-    if arch != "gfx950":
-        return False, f"gfx950 only, got {arch}"
-    return True, ""
-
-
-@functools.lru_cache(maxsize=1)
-def _gluon_supported() -> tuple[bool, str]:
-    """Cached probe: can this Triton compile the kernels' Gluon dialect?
-
-    The kernels are written against the Gluon dialect of Triton **3.8**
-    (``gl.amd.cdna4.mfma_scaled``, ``buffer_load``); ROCm backported an
-    earlier, incompatible Gluon into some 3.7 builds where the import works
-    but the layout ops fail, so the gate is a version check, not an import
-    probe. Mirrors ``fused_gdn_decode_qkvz._gluon_supported``.
-    """
-    version = triton.__version__
-    matched = re.match(r"(\d+)\.(\d+)", version or "")
-    if matched is None or (int(matched.group(1)), int(matched.group(2))) < (3, 8):
-        return False, f"Triton >= 3.8 required for this Gluon dialect, got {version}"
-    try:
-        from triton.experimental import gluon  # noqa: F401
-    except ImportError:
-        return False, f"triton.experimental.gluon unavailable (Triton {version})"
-    return True, ""
 
 
 @functools.cache
@@ -124,10 +74,10 @@ def dsa_indexer_prepare_supported(
     Returns ``(True, "")`` or ``(False, reason)``. The reason is meant to be
     logged once by the caller on its fallback path.
     """
-    ok, reason = _arch_supported()
-    if not ok:
-        return False, reason
-    ok, reason = _gluon_supported()
+    arch = arch_info.get_arch()
+    if arch != "gfx950":
+        return False, f"gfx950 only, got {arch}"
+    ok, reason = arch_info.gluon_dialect_supported()
     if not ok:
         return False, reason
 
@@ -175,7 +125,7 @@ def dsa_indexer_prepare_supported(
         if qk % 512:
             return False, f"q_lora_rank must be a multiple of 512, got {qk}"
         heads = weights_proj.shape[0]
-        if heads % 32 or heads > 64:
+        if heads not in (32, 64):
             return False, f"index heads must be 32 or 64, got {heads}"
         if not _is_shuffled_fp8(wq_b, heads * HEAD_DIM, qk):
             return False, (
@@ -221,6 +171,8 @@ def dsa_indexer_prepare_supported(
                 False,
                 f"{name} must be bf16 [max_pos, {ROPE_DIM // 2}] with dense rows, got {t.dtype} {tuple(t.shape)}",
             )
+    if cos_cache.shape[0] != sin_cache.shape[0] or cos_cache.shape[0] == 0:
+        return False, "cos_cache and sin_cache must have the same, non-zero, row count"
     for name, t in (("positions", positions), ("slot_mapping", slot_mapping)):
         if t.shape != (tokens,) or t.dtype is not torch.int64 or not t.is_contiguous():
             return (
@@ -390,6 +342,7 @@ def dsa_indexer_prepare(
             cache,
             cache,
             key_partials,
+            cos_cache.shape[0],
             tokens,
             1,
             key_parts,
@@ -440,6 +393,21 @@ def dsa_indexer_prepare(
         )
     if weights_out is None:
         weights_out = torch.empty((tokens, heads), dtype=torch.float32, device=device)
+    # the finish writes dense [T, H, 128] and [T, H] offsets
+    for name, t, shape, dtype in (
+        ("q_out", q_out, (tokens, heads, HEAD_DIM), torch.float8_e4m3fn),
+        ("weights_out", weights_out, (tokens, heads), torch.float32),
+    ):
+        if (
+            tuple(t.shape) != shape
+            or t.dtype is not dtype
+            or t.device != device
+            or not t.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous {dtype} {shape} tensor on {device}, "
+                f"got {t.dtype} {tuple(t.shape)} on {t.device}"
+            )
     tiles = triton.cdiv(tokens, 16)
     tasks = tiles * (
         (128 // kn) * kg
@@ -490,6 +458,7 @@ def dsa_indexer_prepare(
         cache,
         q_out,
         weights_out,
+        cos_cache.shape[0],
         tokens,
         heads,
         kg,

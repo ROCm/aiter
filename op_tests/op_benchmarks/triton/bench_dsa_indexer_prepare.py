@@ -61,7 +61,7 @@ _ROT_KEYS = [
 _FIXED_KEYS = ["kv_cache"]
 
 
-def make_inputs(tokens, hidden, q_rank, heads, max_pos, device="cuda"):
+def make_inputs(tokens, hidden, q_rank, heads, max_pos, pages, device="cuda"):
     bf16 = {"dtype": torch.bfloat16, "device": device}
     f32 = {"dtype": torch.float32, "device": device}
     fp8 = torch.float8_e4m3fn
@@ -81,7 +81,7 @@ def make_inputs(tokens, hidden, q_rank, heads, max_pos, device="cuda"):
         "positions": torch.randint(0, max_pos, (tokens,), device=device),
         "cos_cache": angles.cos().to(torch.bfloat16),
         "sin_cache": angles.sin().to(torch.bfloat16),
-        "slot_mapping": torch.randperm(4096 * PAGE, device=device)[
+        "slot_mapping": torch.randperm(pages * PAGE, device=device)[
             :tokens
         ].contiguous(),
     }
@@ -166,7 +166,7 @@ def unfused(key_only, **kw):
 
 
 def bench_one(bencher, tokens, pages, max_pos, key_only, fn):
-    gen = functools.partial(make_inputs, tokens, HID, QK, H, max_pos)
+    gen = functools.partial(make_inputs, tokens, HID, QK, H, max_pos, pages)
     bencher.build_pool(
         [gen], [_ROT_KEYS], [functools.partial(make_cache, pages)], [_FIXED_KEYS]
     )
@@ -176,7 +176,7 @@ def bench_one(bencher, tokens, pages, max_pos, key_only, fn):
 def eager_us(tokens, pages, max_pos, key_only, fn, iters=200):
     """Host-side wall time per eager call (no graph), after warmup."""
     kw = dict(
-        zip(_ROT_KEYS, make_inputs(tokens, HID, QK, H, max_pos)),
+        zip(_ROT_KEYS, make_inputs(tokens, HID, QK, H, max_pos, pages)),
         kv_cache=make_cache(pages)[0],
     )
     for _ in range(20):
@@ -224,7 +224,7 @@ def main():
         header += f"{'fused eager':>13}{'unfused eager':>15}"
     print(header)
     for t in [int(v) for v in args.tokens.split(",")]:
-        probe = make_inputs(t, HID, QK, H, args.max_pos)
+        probe = make_inputs(t, HID, QK, H, args.max_pos, args.pages)
         ok, reason = dsa_indexer_prepare_supported(
             *probe[:6], *probe[6:13], make_cache(args.pages)[0], args.key_only
         )

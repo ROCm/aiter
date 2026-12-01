@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Tests for the fused DSA indexer prepare op (block-FP8 indexer weights).
-
-The reference projects in fp64 after the same 1x128 activation quant the
-kernel applies, rounds to bf16 where every implementation materializes bf16
-(GEMM output, after the norm, after RoPE, after the Hadamard), and compares
-the dequantized fp8 values relative to each row's amax: one e4m3 code at the
-top binade is 32/448 of amax, so that is the bound. The ue8m0 scale may land
-one power of two away from the reference when a row's amax sits on a binade
-edge under a different rounding chain; the value check covers that case.
+"""Tests of dsa_indexer_prepare against an fp64 torch reference.
+The fp8 values are compared relative to the row amax, one e4m3 code at the top binade.
 """
 
 import pytest
@@ -384,6 +377,26 @@ def test_dsa_indexer_prepare_pad_rows_skip_cache_and_keep_q():
     assert torch.isfinite(weights).all() and q_fp8.shape == (8, H, D)
 
 
+def test_dsa_indexer_prepare_pad_rows_clamp_positions():
+    """A padded row can hold any position. The op clamps it to the rotary tables."""
+    _requires_gfx950()
+    inp = make_inputs(8, 0, pad=3)
+    max_pos = inp["cos_cache"].shape[0]
+    inp["positions"][-3:] = torch.tensor([-7, max_pos, 1 << 40], device=device)
+    clamped = dict(inp, positions=inp["positions"].clamp(0, max_pos - 1))
+    before = inp["kv_cache"].clone()
+    q_fp8, weights = _run(inp)
+    q_ref, w_ref = _run(dict(clamped, kv_cache=before.clone()))
+    torch.cuda.synchronize()
+    assert torch.equal(q_fp8.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(weights, w_ref)
+    _check_cache(inp, before, ref_prepare(clamped))
+    inp["kv_cache"].copy_(before)
+    _run(inp, key_only=True)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref_prepare(clamped))
+
+
 def test_dsa_indexer_prepare_int64_path_matches_buffer_path():
     """A cache >= 2 GiB takes the int64 addressing arm; same bytes as the 32-bit arm."""
     _requires_gfx950()
@@ -416,6 +429,24 @@ def test_dsa_indexer_prepare_preallocated_outputs():
     w_out = torch.empty((4, H), dtype=torch.float32, device=device)
     q, w = _run(inp, q_out=q_out, weights_out=w_out)
     assert q is q_out and w is w_out
+
+
+@pytest.mark.parametrize("bad", ["q_small", "q_dtype", "q_strided", "w_small"])
+def test_dsa_indexer_prepare_rejects_bad_outputs(bad):
+    _requires_gfx950()
+    inp = make_inputs(4, 0)
+    q_out = torch.empty((4, H, D), dtype=FP8, device=device)
+    w_out = torch.empty((4, H), dtype=torch.float32, device=device)
+    if bad == "q_small":
+        q_out = q_out[:2]
+    elif bad == "q_dtype":
+        q_out = q_out.view(torch.uint8)
+    elif bad == "q_strided":
+        q_out = torch.empty((4, H, 2 * D), dtype=FP8, device=device)[..., ::2]
+    else:
+        w_out = w_out[:, : H // 2]
+    with pytest.raises(ValueError):
+        _run(inp, q_out=q_out, weights_out=w_out)
 
 
 def test_dsa_indexer_prepare_determinism():
@@ -474,3 +505,11 @@ def test_dsa_indexer_prepare_supported_rejects():
     bad[12] = inp["slot_mapping"].to(torch.int32)
     ok, reason = dsa_indexer_prepare_supported(*bad)
     assert not ok and "slot_mapping" in reason
+    bad = list(args)
+    bad[6] = inp["weights_proj"][:0]
+    ok, reason = dsa_indexer_prepare_supported(*bad)
+    assert not ok and "index heads" in reason
+    bad = list(args)
+    bad[11] = inp["sin_cache"][:-1]
+    ok, reason = dsa_indexer_prepare_supported(*bad)
+    assert not ok and "row count" in reason

@@ -1,22 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Fused DSA indexer prepare for decode, gfx950 (Gluon).
-
-Two launches. ``_projections`` computes the three indexer projections as fp32
-split-K partials: ``q = q_lora @ wq_b.T`` and ``k = x @ wk.T`` from block-FP8
-weights with the 1x128 activation quant fused in, ``gate = x @ weights_proj.T``
-in bf16. One program is one 16-row x BN-column x (128*bundle)-K tile; it runs a
-single wave. ``_finish`` merges the partials per (row, head) and runs the
-epilogue: K LayerNorm, interleaved RoPE, Hadamard(128), ue8m0 FP8 quant, the
-preshuffled index-K cache write, and the gate weights. ``_packed_key`` is the
-key-only projection: four 128-wide K groups of up to four rows share one
-16x(BN*4)x128 MFMA.
-
-Weights are AITER ``shuffle_weight(layout=(16, 16))`` bytes, read directly in
-that order. Offsets are 32-bit buffer loads when every operand is below 2 GiB
-(``BUFFER``), int64 otherwise.
-"""
+"""Gluon (gfx950) kernels of dsa_indexer_prepare: split-K projections and a finish.
+The wrapper (attention/dsa_indexer_prepare.py) has the contract."""
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -431,11 +417,22 @@ def _butterfly(x, BIT: gl.constexpr):
 
 @gluon.jit
 def _load_rope(
-    Cos, Sin, Positions, row, SC: gl.constexpr, SS: gl.constexpr, BUFFER: gl.constexpr
+    Cos,
+    Sin,
+    Positions,
+    Slots,
+    row,
+    max_pos,
+    SC: gl.constexpr,
+    SS: gl.constexpr,
+    BUFFER: gl.constexpr,
 ):
-    """cos/sin of the row's position, 32 pairs; lanes >= 32 get (1, 0) = identity."""
+    """cos/sin of the row's position, 32 pairs; lanes >= 32 get (1, 0) = identity.
+    A padded row (slot < 0) can hold any position, so it is clamped to the tables."""
     pair = gl.arange(0, 64, gl.BlockedLayout([1], [64], [1], [0]))
     pos = gl.load(Positions + row)
+    padded = gl.load(Slots + row) < 0
+    pos = gl.where(padded, gl.minimum(gl.maximum(pos, 0), max_pos - 1), pos)
     if BUFFER:
         pos = pos.to(gl.int32)
     c = _load(Cos, pos * SC + pair, pair < 32, 1.0, BUFFER).to(gl.float32)
@@ -477,6 +474,7 @@ def _key_finish(
     Slots,
     Cache,
     row,
+    max_pos,
     KG: gl.constexpr,
     KG_P2: gl.constexpr,
     SC: gl.constexpr,
@@ -490,7 +488,7 @@ def _key_finish(
     write (codes in 16x16 tiles, fp32 scale tail). Rows with slot < 0 skip the write."""
     x = _merge(P, row, 0, 1, KG, KG_P2, KV, BUFFER)
     d = gl.arange(0, 128, x.type.layout)
-    c, s = _load_rope(Cos, Sin, Positions, row, SC, SS, BUFFER)
+    c, s = _load_rope(Cos, Sin, Positions, Slots, row, max_pos, SC, SS, BUFFER)
     raw_slot = gl.load(Slots + row)
     active = raw_slot >= 0
     slot = raw_slot.to(gl.int32 if BUFFER else gl.int64)
@@ -542,10 +540,12 @@ def _query_finish(
     Cos,
     Sin,
     Positions,
+    Slots,
     Out,
     Weights,
     row,
     head,
+    max_pos,
     M: gl.constexpr,
     HEADS: gl.constexpr,
     QG: gl.constexpr,
@@ -560,7 +560,7 @@ def _query_finish(
     """RoPE -> Hadamard -> ue8m0 quant of one query head; weights = gate * q_scale * WEIGHTS_SCALE."""
     gate = _gate(GP, row, head, M, HEADS, GG, GG_P2, BUFFER)
     x = _merge(QP, row, head, HEADS, QG, QG_P2, 2, BUFFER)
-    c, s = _load_rope(Cos, Sin, Positions, row, SC, SS, BUFFER)
+    c, s = _load_rope(Cos, Sin, Positions, Slots, row, max_pos, SC, SS, BUFFER)
     x = _rotate_hadamard(x, c, s)
     q, scale = _quantize_head(x)
     d = gl.arange(0, 128, q.type.layout)
@@ -587,6 +587,7 @@ def _finish(
     Cache,
     Out,
     Weights,
+    max_pos,
     M: gl.constexpr,
     HEADS: gl.constexpr,
     KG: gl.constexpr,
@@ -620,6 +621,7 @@ def _finish(
             Slots,
             Cache,
             row,
+            max_pos,
             KG,
             KG_P2,
             SC,
@@ -636,10 +638,12 @@ def _finish(
             Cos,
             Sin,
             Positions,
+            Slots,
             Out,
             Weights,
             row,
             head,
+            max_pos,
             M,
             HEADS,
             QG,
