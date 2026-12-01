@@ -2887,6 +2887,10 @@ def mha_v4(
     Q and K formats must match. Formats select the canonical quantizers and
     scale modes unless all three scale-mode arguments select another supported
     recipe.
+    Q, K and V may be BSHD views with a contiguous last dimension, so a
+    sequence crop of a packed QKV tensor needs no copy. At head dimension 256
+    the MXFP4 and MXFP6 operands, and MXFP8's Q and K, still need contiguous
+    inputs.
     K and V may have fewer heads than Q for GQA. The Q-to-KV head ratio must
     be a power of two no greater than 16; output retains Q's head count.
     ``block_mask`` is optional boolean tile metadata: ``[B, H, Qtiles, KVtiles]``

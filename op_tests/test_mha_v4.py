@@ -39,6 +39,7 @@ from aiter.ops.mha_v4 import (
     mha_v4_kv_tile,
     mha_v4_operands,
     mha_v4_packed,
+    mha_v4_sol,
     native_fp8_format,
     scale_modes_for_formats,
 )
@@ -1015,6 +1016,23 @@ def test_mha_v4_runs_on_a_sequence_crop_of_packed_qkv(formats):
 
     expected = mha_v4(q.contiguous(), k.contiguous(), v.contiguous(), *formats)
     actual = mha_v4(q, k, v, *formats)
+
+    assert not torch.isnan(actual).any()
+    assert torch.equal(actual, expected)
+
+
+# Every format the list runs has a Sol-Attn row: gfx942 has none for an MX operand, and the
+# list already skips those there, so a missing row here is a failure rather than a skip.
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 rows")
+@parametrize("formats", _PACKED_QKV_CROP_FORMATS)
+def test_mha_v4_sol_runs_on_a_sequence_crop_of_packed_qkv(formats):
+    """mha_v4_sol on views of a cropped packed QKV needs no copy and changes nothing."""
+    formats = _native_formats(formats)
+    torch.manual_seed(43)
+    q, k, v = _crop_qkv(_packed_qkv())
+
+    expected = mha_v4_sol(q.contiguous(), k.contiguous(), v.contiguous(), *formats)
+    actual = mha_v4_sol(q, k, v, *formats)
 
     assert not torch.isnan(actual).any()
     assert torch.equal(actual, expected)
