@@ -4762,10 +4762,6 @@ def get_2stage_cfgs(
                 _unsupported_reasons.append(
                     "opus_weights_shuffled=False (expected True)"
                 )
-            if get_gfx_runtime() != "gfx950":
-                _unsupported_reasons.append(
-                    f"gfx runtime={get_gfx_runtime()!r} (expected gfx950)"
-                )
             if _unsupported_reasons:
                 raise NotImplementedError(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
