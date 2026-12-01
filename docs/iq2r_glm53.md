@@ -962,6 +962,25 @@ copy of the shared expert per GPU at TP4 (not measured in the budget).
 
 ## Quality against MXFP4
 
+Precisions compared (non-expert layers PTPC FP8 in every arm): IQ2R is A8W2, ~2.4-bit expert weights decoded to
+E4M3 in registers with MXFP8 activations (scaled FP8 x FP8 MFMA). MXFP4 A4W4 has MXFP4 weights and MXFP4 activations
+(FP4 x FP4); it is what ATOM runs for GLM-5.3 with MXFP4 experts. MXFP4 A8W4 has MXFP4 weights and MXFP8 activations
+(FP8 x FP4); ATOM does not expose it for GLM-5.3, so it was enabled with a local change (FusedMoE
+`mxfp4_fp8_activations`) and runs untuned (heuristic) FlyDSL kernels. MXFP4 arms quantize routed and shared
+experts at load from the FP8 checkpoint.
+
+**1,024 entries with LDLQ, GSM8K.** ATOM's CI command (lm_eval 0.4.13 `local-chat-completions`, chat
+template, 5-shot, all 1,319 questions, temperature 0, up to 16,384 generated tokens), TP4, the same aiter and ATOM
+code for every arm:
+
+| | IQ2R A8W2 | MXFP4 A4W4 | MXFP4 A8W4 |
+|---|---|---|---|
+| flexible-extract | 0.9750 (± 0.0043) | 0.9712 (± 0.0046) | 0.9697 (± 0.0047) |
+| strict-match | 0.9757 (± 0.0042) | 0.9719 (± 0.0045) | 0.9704 (± 0.0047) |
+
+All three are within noise of each other (paired exact McNemar on flexible-extract: IQ2R vs A4W4 13 to 8,
+p = 0.38; IQ2R vs A8W4 15 to 8, p = 0.21) and above ATOM's 0.96 gate for GLM-5.3.
+
 **1,024 entries with LDLQ, full SWE-bench Lite.** All 300 tasks
 (`princeton-nlp/SWE-bench_Lite`, test split), one attempt per task per arm,
 both arms at the same time on one host with 8 MI350X (IQ2R on 4 GPUs, MXFP4
@@ -997,6 +1016,9 @@ limits), 8 tasks at a time per arm, thinking capped at 16,384 tokens plus
 | Solved by both / only this arm | 56 / 4 | 56 / 6 |
 | Infrastructure errors | 0 | 0 |
 
+- MXFP4 A8W4, run later with the same settings (two servers splitting the tasks): 58 / 89 (65.2%). Against
+  IQ2R: both 53, only IQ2R 7, only A8W4 5 (exact McNemar p = 0.77); against A4W4 p = 0.39. All three are within
+  noise.
 - On par with MXFP4: the two arms disagree on 10 tasks, 4 to 6, which is
   within run-to-run noise (exact McNemar test p = 0.75). One attempt per task
   moves an 89-task score by a few tasks between runs.
