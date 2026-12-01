@@ -35,6 +35,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     large_m_buckets,
     nearest_token_bucket,
     select_fused_config,
+    select_mega_moe_config,
     small_m_cu_supported,
     small_m_mtprs_for,
 )
@@ -436,6 +437,18 @@ def test_max_tokens_is_the_route_switch():
     assert moe._route(7, 300) == (ROUTE_SMALL_M, 512)
     assert moe._route(7, 300, small_m=False) == (ROUTE_LARGE_M, 8192)
     assert moe._route(4096, 4096) == (ROUTE_LARGE_M, 8192)
+
+
+@pytest.mark.parametrize("mtpr", MTPRS)
+def test_staged_m_tile_follows_rank_rows(mtpr):
+    """On the staged route m_tile() is the sort_block_m of the config of the rank's rows (an idle rank's: 1 row)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr, small=(), large=False)
+    for rows in sorted({0, 1, 3, min(48, mtpr), mtpr}):
+        expected = select_mega_moe_config(max(rows, 1), mtpr).stage1.sort_block_m
+        assert moe.m_tile(mtpr, rows) == expected, rows
 
 
 def test_ep8_h7168_fused_configs():
@@ -984,6 +997,25 @@ def test_routed_instance_routes(layout, quant, mtpr):
             assert capacity == min(m for m in small if m >= max_tokens)
         else:
             assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
+        # m_tile(): the small-input route's config follows the rank's rows, the large-input route's max_tokens.
+        for rows in sorted({min(max_tokens, 1), max_tokens}):
+            if route == ROUTE_SMALL_M:
+                tokens, config_mtpr = rows, capacity
+            else:
+                tokens, config_mtpr = max(max_tokens, LARGE_M_MIN_TOKENS), mtpr
+            config = select_fused_config(
+                tokens,
+                config_mtpr,
+                world_size=world,
+                experts_per_rank=epr,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                quant=quant,
+            )
+            assert moe.m_tile(max_tokens, rows) == config.stage1.sort_block_m, (
+                max_tokens,
+                rows,
+            )
         if large:
             assert moe._route(min(max_tokens, 1), max_tokens, small_m=False) == (
                 ROUTE_LARGE_M,

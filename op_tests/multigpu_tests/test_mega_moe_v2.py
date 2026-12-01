@@ -13,7 +13,8 @@ the staged, small-input (MTPR 256 and 512) and large-input routes side by side,
 each call's route picked by forward(max_tokens=...). Accuracy against the fp32
 reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
-rows, CUDA graph replay against eager, and paired timing against the staged route.
+rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
+launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks, or
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
@@ -49,6 +50,7 @@ import argparse
 import contextlib
 import os
 from dataclasses import replace
+from itertools import pairwise
 from types import SimpleNamespace
 
 os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "40G")
@@ -67,6 +69,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    TOKEN_BUCKETS,
     FusedStage1Knobs,
     FusedStage2Knobs,
     fused_layout_supported,
@@ -1603,6 +1606,66 @@ def _routes_graph(ctx, args):
     _barrier()
 
 
+def _routes_m_tile(ctx, args):
+    """m_tile() against the m-tile of the config each routed call launched, at every route and token-bucket
+    boundary up to the capacity; rank r holds (world - r) / world of the call's max_tokens rows.
+    """
+    moe, rank, world, device, net = ctx.moe, ctx.rank, ctx.world, ctx.device, ctx.net
+    points = {1, moe.mtpr}
+    for buckets in (TOKEN_BUCKETS, FUSED_TOKEN_BUCKETS):
+        for lo, hi in pairwise(buckets):
+            # nearest_token_bucket takes hi from the midpoint up.
+            mid = (lo + hi + 1) // 2
+            points |= {mid - 1, mid}
+    for capacity in moe._bundle_plan.small_m_mtprs:
+        points |= {capacity, capacity + 1}
+    points = sorted(p for p in points if 1 <= p <= moe.mtpr)
+    x, w, ids = _make_inputs(
+        moe.mtpr,
+        net["model_dim"],
+        net["experts"],
+        net["topk"],
+        rank,
+        args.seed + 700,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    ctx.bind(0, 0)
+    holders = (moe, *moe._fused_runtimes())
+    mism = []
+    for max_tokens in points:
+        rows = max(1, max_tokens * (world - rank) // world)
+        for holder in holders:
+            holder._active_config = None
+        _routed(moe, x[:rows], w[:rows], ids[:rows], max_tokens)
+        _barrier()
+        launched = [h._active_config for h in holders if h._active_config is not None]
+        expected = moe.m_tile(max_tokens, rows)
+        if len(launched) != 1 or launched[0].stage1.sort_block_m != expected:
+            mism.append(
+                (max_tokens, rows, expected, [c.stage1.sort_block_m for c in launched])
+            )
+    total = torch.tensor(len(mism), device=device)
+    dist.all_reduce(total)
+    ok = int(total.item()) == 0
+    if not ok:
+        print(
+            f"[M-TILE] rank {rank} mismatches (max_tokens, rows, m_tile, launched): {mism}",
+            flush=True,
+        )
+    if rank == 0:
+        print(
+            f"[M-TILE] max_tokens={points} mismatches={int(total.item())} "
+            f"{'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+    if not ok:
+        ctx.failures.append("m_tile")
+    _barrier()
+
+
 def _routes_timing(ctx, args):
     """Per --time-bs: the routed call against the staged route, each a graph of
     --time-calls calls; --check-time-acc first checks every route at that size."""
@@ -1956,6 +2019,7 @@ def _run_routes(args, rank, world, device):
         if wrap_mism:
             ctx.failures.append("epoch wrap")
         _routes_graph(ctx, args)
+        _routes_m_tile(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
     if ctx.failures:
