@@ -8,11 +8,23 @@ import triton
 from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_indexed_adaln import (
     _fused_indexed_adaln_bwd_kernel,
     _fused_rmsnorm_indexed_adaln_kernel,
-    _get_bwd_config,
+    _get_config,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+
+
+def _tiles(op, M, N):
+    """BLOCK_M, BLOCK_N and launch options of one op, fitted to the shape."""
+    config = _get_config(op)
+    block_m = config.pop("BLOCK_M")
+    # Fewer rows than one block: one row per program.
+    block_m = block_m if M >= block_m else 1
+    # A row that fits in BLOCK_N is loaded once; a wider row is walked in tiles
+    # instead of padded to the next power of two.
+    block_n = min(config.pop("BLOCK_N"), triton.next_power_of_2(N))
+    return block_m, block_n, config
 
 
 def _check_table(x, shift_or_scale, indices, name):
@@ -45,12 +57,8 @@ def _adaln_forward(
     if M == 0 or N == 0:
         return out
 
-    # Wide rows are walked in tiles rather than padded to the next power of two:
-    # a 5376-wide row would mask off a third of every access at 8192.
-    BLOCK_N = 1024 if N >= 1024 else triton.next_power_of_2(N)
-    # Several rows per program so the modulation table is fetched once for a run
-    # of tokens that share an index, which is the common case.
-    BLOCK_M = 8 if M >= 8 else 1
+    op = "layernorm_fwd" if is_layernorm else "rmsnorm_fwd"
+    BLOCK_M, BLOCK_N, config = _tiles(op, M, N)
 
     _fused_rmsnorm_indexed_adaln_kernel[(triton.cdiv(M, BLOCK_M),)](
         out,
@@ -71,7 +79,8 @@ def _adaln_forward(
         BLOCK_N=BLOCK_N,
         IS_LAYERNORM=is_layernorm,
         HAS_WEIGHT=weight is not None,
-        num_warps=4,
+        SINGLE_TILE=BLOCK_N >= N,
+        **config,
     )
     return out
 
@@ -101,9 +110,8 @@ def _adaln_backward(
     if M == 0 or N == 0:
         return grad_x, grad_scale
 
-    config = _get_bwd_config()
-    BLOCK_N = min(config.pop("BLOCK_N"), triton.next_power_of_2(N))
-    BLOCK_M = min(config.pop("BLOCK_M"), triton.next_power_of_2(M))
+    op = "layernorm_bwd" if is_layernorm else "rmsnorm_bwd"
+    BLOCK_M, BLOCK_N, config = _tiles(op, M, N)
 
     _fused_indexed_adaln_bwd_kernel[(triton.cdiv(M, BLOCK_M),)](
         grad_x,
@@ -126,6 +134,7 @@ def _adaln_backward(
         NEED_DSCALE=need_scale_grad,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
+        SINGLE_TILE=BLOCK_N >= N,
         **config,
     )
     return grad_x, grad_scale

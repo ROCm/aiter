@@ -237,10 +237,19 @@ def test_layernorm_matches_norm_then_gathered_affine(
     )
     assert got.shape == x.shape and got.dtype == x.dtype
     if round_intermediate and dtype != torch.float32:
-        tol = 2 * torch.finfo(dtype).eps
+        # The fp32 statistics of kernel and reference differ in the last bits,
+        # so each of the three roundings can go to the other neighbour: one ulp
+        # of the normalised value (scaled by 1 + scale), of the product and of
+        # the output. Large intermediates can cancel to a small output.
+        w = None if weight is None else weight.float()
+        normed = torch.nn.functional.layer_norm(x.float(), (N,), w, None, 1e-6).abs()
+        one_plus = (1.0 + scale.index_select(0, indices).float()).abs()
+        bound = torch.finfo(dtype).eps * (2 * normed * one_plus + want.float().abs())
+        err = (got.float() - want.float()).abs()
+        assert (err <= bound + 1e-6).all(), f"max excess {(err - bound).max()}"
     else:
         tol = {torch.float32: 1e-5, torch.float16: 4e-3, torch.bfloat16: 3e-2}[dtype]
-    torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
+        torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
