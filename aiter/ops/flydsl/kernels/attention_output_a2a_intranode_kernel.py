@@ -98,8 +98,6 @@ def make_attention_output_a2a_kernel(
         raise ValueError(f"expected head_dim=128, got {head_dim}")
     if codec not in {"e4m3", "e4m3_external_scale"}:
         raise ValueError(f"the push kernel quantizes only E4M3 codecs, got {codec!r}")
-    if codec == "e4m3_external_scale" and arch != "gfx950":
-        raise RuntimeError(f"{codec} attention output requires gfx950")
 
     heads_total = heads_local * npes
     rows_per_peer = seq_local * heads_local
