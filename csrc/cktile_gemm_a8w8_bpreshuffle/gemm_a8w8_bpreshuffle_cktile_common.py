@@ -15,7 +15,7 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx, get_lds_capacity_bytes
+from chip_info import _detect_native, get_gfx, get_lds_capacity_bytes
 
 DEFAULT_PIPELINE = "flatmm_v1"
 
@@ -161,7 +161,10 @@ def filter_lds_kernels(kernels_dict, gfx=None, *, verbose=False):
     """Prune oversized flatmm tuning tiles without renumbering IDs."""
     targets = (gfx or os.environ.get("GPU_ARCHS") or get_gfx()).split(";")
     targets = [target.strip().split(":")[0].lower() for target in targets]
-    targets = [get_gfx() if target == "native" else target for target in targets]
+    # get_gfx() follows GPU_ARCHS and can return an explicit build target.
+    targets = [
+        _detect_native()[0] if target == "native" else target for target in targets
+    ]
     limits = {
         target: get_lds_capacity_bytes(target)
         for target in targets

@@ -1000,7 +1000,7 @@ def test_cktile_tuning_lds_filter():
                 "oversized tiles removed; surviving IDs unchanged", list(kept) == [0, 7]
             )
             _check("input catalog unchanged", list(candidates) == [0, 1, 3, 7])
-            with patch.object(common, "get_gfx", return_value="gfx950"):
+            with patch.object(common, "_detect_native", return_value=["gfx950"]):
                 _check(
                     "native target uses the detected architecture",
                     common.filter_lds_kernels(candidates, "native") == kept,
@@ -1056,6 +1056,18 @@ def test_cktile_tuning_lds_filter():
                     f"all build targets constrain LDS: {targets}",
                     not common.filter_lds_kernels({9: double}, targets),
                 )
+            native_bad = replace(good, MTile=128, NTile=256, KTile=512)
+            for targets in ("native;gfx950", "gfx950;native"):
+                with (
+                    patch.dict(os.environ, GPU_ARCHS=targets),
+                    patch.object(common, "_detect_native", return_value=["gfx942"]),
+                ):
+                    _check(
+                        f"mixed targets retain the native LDS limit: {targets}",
+                        common.filter_lds_kernels({0: good, 9: native_bad}) == {0: good}
+                        and common.filter_lds_kernels({0: good, 9: native_bad}, targets)
+                        == {0: good},
+                    )
             _check(
                 "unknown architectures retain existing behavior",
                 common.filter_lds_kernels({1: bad}, "gfx999") == {1: bad},
