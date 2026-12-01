@@ -8,6 +8,18 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GATE_SCRIPT = REPO_ROOT / ".github" / "scripts" / "check_heavy_ci_gate.sh"
+HEAD_SHA = "abc123"
+OLD_SHA = "def456"
+
+
+def _review(state, *, author="reviewer", commit_id=HEAD_SHA):
+    return {
+        "state": state,
+        "author": author,
+        "commit_id": commit_id,
+        "submitted_at": "2026-12-01T00:00:00Z",
+        "id": 1,
+    }
 
 # `gh` is faked below, `jq` is not: the gate parses the event JSON with it. A
 # GitHub runner ships jq, which is also the only place this script runs for
@@ -27,7 +39,10 @@ def _run_gate(
     draft=False,
     base_ref="main",
     changed_files=("aiter/ops/triton/kernel.py",),
-    review_decision="",
+    reviews=(),
+    live_head_sha=HEAD_SHA,
+    event_head_sha=HEAD_SHA,
+    pr_author="author",
     review_query_fails=False,
 ):
     event_path = tmp_path / "event.json"
@@ -41,6 +56,8 @@ def _run_gate(
             "number": 2166,
             "draft": draft,
             "base": {"ref": base_ref},
+            "head": {"sha": event_head_sha, "ref": "feature-branch"},
+            "user": {"login": pr_author},
             "labels": [{"name": label} for label in labels],
         }
     if event_name == "pull_request_review":
@@ -55,11 +72,16 @@ def _run_gate(
 set -euo pipefail
 if [[ " $* " == *"/pulls/"*"/files"* ]]; then
   printf '%s\\n' "${FAKE_CHANGED_FILES:-aiter/ops/triton/kernel.py}"
-elif [[ "${2:-}" == "graphql" ]]; then
+elif [[ " $* " == *"/pulls/"*"/reviews"* ]]; then
   if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
     exit 1
   fi
-  printf '%s\\n' "${FAKE_REVIEW_DECISION:-}"
+  printf '%s\\n' "${FAKE_REVIEWS_JSONL:-}"
+elif [[ " $* " == *"/pulls/"* ]]; then
+  if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
+    exit 1
+  fi
+  printf '%s\\t%s\\n' "${FAKE_LIVE_HEAD_SHA:-abc123}" "${FAKE_PR_AUTHOR:-author}"
 elif [[ " $* " == *" /labels "* ]]; then
   exit 0
 else
@@ -82,7 +104,11 @@ fi
             "GITHUB_REPOSITORY": "ROCm/aiter",
             "CI_GATE_PATHS_IGNORE": "docs/**",
             "FAKE_CHANGED_FILES": "\n".join(changed_files),
-            "FAKE_REVIEW_DECISION": review_decision,
+            "FAKE_REVIEWS_JSONL": "\n".join(
+                json.dumps(review) for review in reviews
+            ),
+            "FAKE_LIVE_HEAD_SHA": live_head_sha,
+            "FAKE_PR_AUTHOR": pr_author,
             "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
         }
     )
@@ -101,16 +127,19 @@ def test_label_does_not_authorize_without_review(tmp_path):
 
 
 def test_current_approval_runs_without_label(tmp_path):
-    result = _run_gate(tmp_path, review_decision="APPROVED")
+    result = _run_gate(tmp_path, reviews=(_review("APPROVED"),))
 
     assert result["should_run"] == "true"
     assert result["reason"] == "current-approval"
     assert result["review_decision"] == "APPROVED"
+    assert result["approval_count"] == "1"
 
 
 def test_approved_review_event_runs(tmp_path):
     result = _run_gate(
-        tmp_path, event_name="pull_request_review", review_decision="APPROVED"
+        tmp_path,
+        event_name="pull_request_review",
+        reviews=(_review("APPROVED"),),
     )
 
     assert result["should_run"] == "true"
@@ -118,17 +147,19 @@ def test_approved_review_event_runs(tmp_path):
 
 
 def test_dismissed_or_superseded_review_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, review_decision="REVIEW_REQUIRED")
+    result = _run_gate(tmp_path, reviews=(_review("APPROVED", commit_id=OLD_SHA),))
 
     assert result["should_run"] == "false"
     assert result["reason"] == "not-approved"
+    assert result["approval_count"] == "0"
 
 
 def test_changes_requested_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, review_decision="CHANGES_REQUESTED")
+    result = _run_gate(tmp_path, reviews=(_review("CHANGES_REQUESTED"),))
 
     assert result["should_run"] == "false"
     assert result["reason"] == "changes-requested"
+    assert result["changes_requested_count"] == "1"
 
 
 def test_review_query_failure_fails_closed(tmp_path):
@@ -139,7 +170,7 @@ def test_review_query_failure_fails_closed(tmp_path):
 
 
 def test_draft_pr_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, draft=True, review_decision="APPROVED")
+    result = _run_gate(tmp_path, draft=True, reviews=(_review("APPROVED"),))
 
     assert result["should_run"] == "false"
     assert result["reason"] == "draft-pull-request"
@@ -147,7 +178,7 @@ def test_draft_pr_does_not_run(tmp_path):
 
 def test_ignored_paths_only_does_not_run(tmp_path):
     result = _run_gate(
-        tmp_path, changed_files=("docs/ci.md",), review_decision="APPROVED"
+        tmp_path, changed_files=("docs/ci.md",), reviews=(_review("APPROVED"),)
     )
 
     assert result["should_run"] == "false"
@@ -155,7 +186,9 @@ def test_ignored_paths_only_does_not_run(tmp_path):
 
 
 def test_non_main_base_branch_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, base_ref="release/1.0", review_decision="APPROVED")
+    result = _run_gate(
+        tmp_path, base_ref="release/1.0", reviews=(_review("APPROVED"),)
+    )
 
     assert result["should_run"] == "false"
     assert result["reason"] == "non-main-base-branch"
@@ -166,3 +199,25 @@ def test_non_pr_event_keeps_existing_behavior(tmp_path):
 
     assert result["should_run"] == "true"
     assert result["reason"] == "non-pull-request-event"
+
+
+def test_pr_author_approval_does_not_authorize(tmp_path):
+    result = _run_gate(
+        tmp_path, pr_author="author", reviews=(_review("APPROVED", author="author"),)
+    )
+
+    assert result["should_run"] == "false"
+    assert result["reason"] == "not-approved"
+    assert result["approval_count"] == "0"
+
+
+def test_stale_event_head_does_not_run(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        event_head_sha=OLD_SHA,
+        live_head_sha=HEAD_SHA,
+        reviews=(_review("APPROVED"),),
+    )
+
+    assert result["should_run"] == "false"
+    assert result["reason"] == "stale-head"
