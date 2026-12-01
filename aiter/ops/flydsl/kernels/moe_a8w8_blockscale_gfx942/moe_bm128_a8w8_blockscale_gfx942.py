@@ -45,23 +45,26 @@ single-route tokens (single_store).
 
 import functools
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..kernels_common import ceildiv
 from .helpers import (
     _buffer_load_dword,
     _buffer_load_dwordx4,
     _buffer_resource,
+    _buffer_store,
+    _readfirstlane,
     pack_bf16x2_rne,
+    silu_mul,
 )
 from .moe_gateup_a8w8_blockscale_gfx942_lds import (
     FP8_MAX,
-    LOG2E,
     OOB_OFFSET,
     SMALL_M_ROWS,
     SORT_BLOCK_M,
@@ -125,6 +128,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     # 16-row weight groups of a side (GateUp: gate or up; Down: all) per compute wave.
     side_groups = GROUPS // sides
 
+    @flyc.jit
     def emit(ctx):
         argA, argB, argC, argScaleA, argScaleB = (
             ctx.argA,
@@ -139,7 +143,6 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             ctx.block,
             ctx.n_tile,
         )
-        zero = fx.Int32(0).ir_value()
 
         def opaque(value, tag):
             # A VGPR copy with its own comment: what is computed from it cannot be merged with, or hoisted next to,
@@ -147,7 +150,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             return fx.Int32(
                 llvm.inline_asm(
                     T.i32,
-                    [fx.Int32(value).ir_value()],
+                    [value.ir_value()],
                     f"v_mov_b32 $0, $1 ; {tag}",
                     "=v,v",
                     has_side_effects=True,
@@ -157,10 +160,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         # Indices equal to the BM256 pipeline's would be shared with it (SimplifyCFG / GVN) and live through it.
         tid = opaque(ctx.tid, "bm128 tid")
         lane_id = tid % 64
-        wave_id = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 64).ir_value()))
-
-        def uniform(value):
-            return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
+        wave_id = _readfirstlane(tid // 64)
 
         def decode(fused):
             """(token, valid) of a sorted ID."""
@@ -172,11 +172,11 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         capacity = num_blocks * SORT_BLOCK_M
         sorted_rsrc = _buffer_resource(ctx.argSortedIds, capacity * 4)
         expert_rsrc = _buffer_resource(ctx.argExpertIds, num_blocks * 4)
-        expert = uniform(_buffer_load_dword(expert_rsrc, block * 4))
+        expert = _readfirstlane(_buffer_load_dword(expert_rsrc, block * 4))
         # An expert's blocks follow each other: a block that continues the previous block's expert shares its weights
         # with that expert's BM256 tasks. Block 0 loads nothing for its predecessor.
         shares_weights = (block > 0) & (
-            uniform(_buffer_load_dword(expert_rsrc, (block - 1) * 4)) == expert
+            _readfirstlane(_buffer_load_dword(expert_rsrc, (block - 1) * 4)) == expert
         )
 
         b_rsrc = _buffer_resource(
@@ -203,7 +203,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         row_max_base = fx.recast_iter(fx.Float32, ctx.lds + A_TILE_DWORDS)
         if const_expr(not gateup):
             # One SSA value for every branch: per-branch copies would meet in a phi if LLVM sank the stores.
-            out_base = fx.Int64(fx.ptrtoint(argC)).ir_value()
+            out_base = fx.ptrtoint(argC).ir_value()
 
         def lds_view(dwords, count=4):
             return fx.make_view(ctx.lds + dwords, fx.make_layout(count, 1))
@@ -215,6 +215,8 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             return fx.make_view(row_max_base + index, fx.make_layout(count, 1))
 
         def barrier():
+            # A bare s_barrier between scheduling fences, as in the BM256 pipelines: they issue their own
+            # lgkmcnt / vmcnt waits, and gpu.barrier() adds workgroup-scope memory fences that reschedule them.
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
@@ -244,15 +246,6 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 for slot in range_constexpr(2):
                     body(fx.Int32(kidx) * 2 + (slot + first_slot), slot)
 
-        def silu_mul(gate_values, up_values):
-            result = []
-            for elem in range_constexpr(4):
-                gate = gate_values[elem]
-                exponent = fx.Float32(rocdl.exp2(T.f32, (gate * -LOG2E).ir_value()))
-                inverse = fx.Float32(rocdl.rcp(T.f32, (exponent + 1.0).ir_value()))
-                result.append(gate * inverse * up_values[elem])
-            return result
-
         def run(S, aux, tag):
             """The task on S 16-row slices (16 S >= the rows the block uses), B loaded with cache policy aux."""
             if wave_id < COMPUTE_WAVES:
@@ -269,7 +262,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             ftid = opaque(tid, f"bm128 feed, {tag}") - COMPUTE_WAVES * 64
             # 8 threads (8 x 16 B) per row: 8 * FEED_WAVES rows per load.
             copy_block = 8 * FEED_WAVES
-            copies = -(-S * SLICE_ROWS // copy_block)
+            copies = ceildiv(S * SLICE_ROWS, copy_block)
             copy_rows = [ftid // 8 + copy_block * c for c in range_constexpr(copies)]
             a_src_offsets = []
             for c in range_constexpr(copies):
@@ -385,11 +378,10 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             )
 
             def readlane_scale_b(side, ki):
+                # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
                 index = ki + side * num_k_tiles if const_expr(gateup) else ki
                 return fx.Float32(
-                    rocdl.readlane(
-                        T.f32, scaleB_lanes.ir_value(), fx.Int32(index).ir_value()
-                    )
+                    rocdl.readlane(T.f32, scaleB_lanes.ir_value(), index.ir_value())
                 )
 
             # b_prefetch_reg column (slot * GROUPS + g) * 2 + half_k: weight group g of the K block in slot `slot`
@@ -569,15 +561,16 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 peak = fx.Float32(0.0)
                 for sub in range_constexpr(half):
                     for value in values[s][sub]:
-                        peak = fx.arith.maxnumf(peak, fx.math.absf(value))
-                # Lanes l, l ^ 16, l ^ 32, l ^ 48 hold this wave's other columns of row l % 16.
+                        peak = fx.maxnumf(peak, fx.absf(value))
+                # Lanes l, l ^ 16, l ^ 32, l ^ 48 hold this wave's other columns of row l % 16; raw ds_bpermute as in
+                # the BM256 GateUp epilogue.
                 for shift in (16, 32):
                     other = rocdl.ds_bpermute(
                         T.i32,
-                        fx.Int32((lane_id ^ shift) * 4).ir_value(),
+                        ((lane_id ^ shift) * 4).ir_value(),
                         peak.bitcast(fx.Int32).ir_value(),
                     )
-                    peak = fx.arith.maxnumf(peak, fx.Int32(other).bitcast(fx.Float32))
+                    peak = fx.maxnumf(peak, fx.Int32(other).bitcast(fx.Float32))
                 if lane_id < 16:
                     row_max_view(
                         (s * SLICE_ROWS + lane_id) * COMPUTE_WAVES + wave_id, 1
@@ -589,13 +582,14 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 maxima = Vec(row_max_view(row * COMPUTE_WAVES, COMPUTE_WAVES).load())
                 peak = maxima[0]
                 for index in range_constexpr(1, COMPUTE_WAVES):
-                    peak = fx.arith.maxnumf(peak, maxima[index])
+                    peak = fx.maxnumf(peak, maxima[index])
                 return peak
 
             for s in range_constexpr(S):
                 row = s * SLICE_ROWS + lane_id % 16
                 amax = row_amax(row)
-                # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding.
+                # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding. Raw v_rcp_f32 and
+                # v_cvt_pk_fp8_f32 as in the BM256 GateUp epilogue.
                 inverse = (amax > 0.0).select(
                     fx.Float32(rocdl.rcp(T.f32, amax.ir_value())) * FP8_MAX,
                     fx.Float32(0.0),
@@ -613,30 +607,24 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             c_store_rsrc = _buffer_resource(argC, capacity * I)
             # 8 threads per row: 8 * COMPUTE_WAVES rows per store.
             store_rows = 8 * COMPUTE_WAVES
-            for part in range_constexpr(-(-S * SLICE_ROWS // store_rows)):
+            for part in range_constexpr(ceildiv(S * SLICE_ROWS, store_rows)):
                 out_row = part * store_rows + tid // 8
                 offset = (row_base + out_row) * I + n_tile * tile_n + tid % 8 * 16
                 if const_expr(S * SLICE_ROWS % store_rows != 0):
                     offset = (out_row < S * SLICE_ROWS).select(
                         offset, fx.Int32(OOB_OFFSET)
                     )
-                rocdl.raw_ptr_buffer_store(
-                    Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()).ir_value(),
+                _buffer_store(
+                    Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()),
                     c_store_rsrc,
-                    offset.ir_value(),
-                    zero,
-                    aux=ir.IntegerAttr.get(T.i32, 0),
+                    offset,
                 )
             scale_row = tid % SMALL_M_ROWS
             scale_offset = (n_tile * capacity + row_base + scale_row) * 4
-            rocdl.raw_ptr_buffer_store(
-                (row_amax(scale_row) * (1.0 / FP8_MAX)).ir_value(),
+            _buffer_store(
+                row_amax(scale_row) * (1.0 / FP8_MAX),
                 _buffer_resource(ctx.argScaleC, (I // 128) * capacity * 4),
-                (tid < S * SLICE_ROWS)
-                .select(scale_offset, fx.Int32(OOB_OFFSET))
-                .ir_value(),
-                zero,
-                aux=ir.IntegerAttr.get(T.i32, 0),
+                (tid < S * SLICE_ROWS).select(scale_offset, fx.Int32(OOB_OFFSET)),
             )
 
         def down_epilogue(S, frag_C, tid):
@@ -669,7 +657,9 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             write_base = transpose + lane_id % 16 * TRANSPOSE_PITCH + lane_id // 16 * 2
             read_base = transpose + lane_id // 16 * TRANSPOSE_PITCH + lane_id % 16
             column = n_tile * (tile_n * 2) + wave_id * (32 * GROUPS) + lane_id % 16 * 4
-            # LLVM does not count the asm stores: retire every load first so no later vmcnt wait covers them.
+            # The output goes out through inline asm as in the BM256 Down epilogue (the exact instruction in its
+            # saddr form). LLVM does not count asm memory instructions: retire every load first so no later vmcnt
+            # wait covers them.
             rocdl.s_waitcnt(vmcnt=0)
             for s in range_constexpr(S):
                 row_offsets = None
@@ -683,7 +673,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                             Vec.from_elements(words, fx.Int32)
                         )
                     if const_expr(pair == 0):
-                        # Store i covers rows 4 i .. 4 i + 3 of the slice (lane // 16), 64 B each.
+                        # Store i covers rows 4 i .. 4 i + 3 of the slice (lane_id // 16), 64 B each.
                         row_offsets = [
                             fx.Int32(
                                 rocdl.ds_bpermute(
@@ -759,7 +749,8 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
         if shares_weights:
             run(SLICE_COUNTS[-1], B_AUX_SHARED, "shared weights")
         else:
-            # Rows the block uses (its highest route + 1, at most 128), the same in every wave.
+            # Rows the block uses (its highest route + 1, at most 128), the same in every wave. Raw ballot: fx has
+            # no wave vote.
             low_valid = decode(
                 _buffer_load_dword(sorted_rsrc, (row_base + lane_id) * 4)
             )[1]
@@ -771,9 +762,9 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
             dispatch(
                 0,
                 (high_mask != fx.Int64(0)).select(
-                    fx.Int64(128) - fx.math.ctlz(high_mask),
-                    fx.Int64(64) - fx.math.ctlz(low_mask),
+                    fx.Int64(128) - fx.ctlz(high_mask),
+                    fx.Int64(64) - fx.ctlz(low_mask),
                 ),
             )
 
-    return ASTRewriter.transform(emit)
+    return emit

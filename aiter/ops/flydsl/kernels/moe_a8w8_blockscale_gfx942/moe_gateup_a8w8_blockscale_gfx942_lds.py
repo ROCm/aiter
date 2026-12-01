@@ -39,14 +39,21 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from .helpers import _buffer_load_dword, _buffer_load_dwordx4, _buffer_resource
+from .helpers import (
+    _buffer_load_dword,
+    _buffer_load_dwordx4,
+    _buffer_resource,
+    _buffer_store,
+    _readfirstlane,
+    silu_mul,
+)
 
 SORT_BLOCK_M = 256
 # A block with no route at this row holds at most this many routes.
@@ -56,7 +63,6 @@ TILE_K = 128
 TOKEN_MASK = 0xFFFFFF
 # Past every descriptor used here; stays out of range after adding a tile-local byte offset.
 OOB_OFFSET = 0x7FFF0000
-LOG2E = 1.4426950408889634
 # A and B tiles are four LDS packets of 64 rows x 128 bytes; stage p of a K tile computes the streamed packet p.
 PACKET_ROWS = 64
 NUM_PACKETS = SORT_BLOCK_M // PACKET_ROWS
@@ -149,18 +155,16 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
         tid = fx.thread_idx.x
         lane_id = tid % 64
         wave_id = tid // 64
-        # No fx op makes a value wave-uniform: readfirstlane keeps wave_m / wave_n in SGPRs, so the staggered
-        # `if wave_m == ...` barriers branch on scalars.
-        wave_m = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 256).ir_value()))
-        wave_n = fx.Int32(rocdl.readfirstlane(T.i32, (wave_id % 4).ir_value()))
-        pid = fx.Int32(fx.block_idx.x)
+        # Wave indices in SGPRs (_readfirstlane): the staggered `if wave_m == ...` barriers branch on scalars.
+        wave_m = _readfirstlane(tid // 256)
+        wave_n = _readfirstlane(wave_id % 4)
+        pid = fx.block_idx.x
 
-        def uniform(value):
-            return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
-
-        valid_rows = uniform(_buffer_load_dword(_buffer_resource(argNumValid, 4), 0))
-        valid_blocks = (valid_rows + (SORT_BLOCK_M - 1)) // SORT_BLOCK_M
-        valid_blocks = (valid_blocks < num_blocks).select(valid_blocks, num_blocks)
+        valid_rows = _readfirstlane(
+            _buffer_load_dword(_buffer_resource(argNumValid, 4), 0)
+        )
+        valid_blocks = ceildiv(valid_rows, SORT_BLOCK_M)
+        valid_blocks = fx.min(valid_blocks, num_blocks)
         lds = fx.SharedAllocator().allocate(LDS).peek()
         num_tasks = valid_blocks * n_tiles
         # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
@@ -210,7 +214,6 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             scaleC_store_rsrc = _buffer_resource(
                 argScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4)
             )
-            zero = fx.Int32(0).ir_value()
 
             def load_scale_b(expert, n_tile):
                 """ScaleB of (side, K tile) in lane side * num_k_tiles + K tile, read with readlane_scale_b."""
@@ -284,7 +287,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             )
 
             ### The task's expert, A rows and B tile.
-            expert = uniform(_buffer_load_dword(expert_rsrc, block * 4))
+            expert = _readfirstlane(_buffer_load_dword(expert_rsrc, block * 4))
             a_ids = route_ids(
                 block,
                 [
@@ -381,6 +384,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 )
 
             def readlane_scale_b(quadrant_n, ki):
+                # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
                 index = fx.Int32(quadrant_n * num_k_tiles) + ki
                 return fx.Float32(
                     rocdl.readlane(T.f32, scaleB_lanes.ir_value(), index.ir_value())
@@ -490,6 +494,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 # | 2     | A1 B1    | A2      | A2     | B2 B3  | SA3        |
                 # | 3     | A2 B2 B3 | A3      | A3     | -      | SA0 (ki+1) |
                 # The last tile re-fetches clamped tiles so it stays inside the loop body.
+                # A select, not fx.min: the min changes this scheduler-tuned loop's ISA.
                 ki_next = (ki + 1 < num_k_tiles).select(ki + 1, num_k_tiles - 1)
                 for packet in range_constexpr(NUM_PACKETS):
                     if const_expr(packet == 0):
@@ -558,22 +563,13 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 if wave_m == 0:
                     barrier()
 
-            def silu_mul(gate_values, up_values):
-                result = []
-                for elem in range_constexpr(4):
-                    gate = gate_values[elem]
-                    exponent = fx.Float32(rocdl.exp2(T.f32, (gate * -LOG2E).ir_value()))
-                    inverse = fx.Float32(rocdl.rcp(T.f32, (exponent + 1.0).ir_value()))
-                    result.append(gate * inverse * up_values[elem])
-                return result
-
             def row_max(row):
                 wave_maxima = Vec(
                     lds_view(ROW_MAX_BASE + row * 4, col_waves).load()
                 ).bitcast(fx.Float32)
                 peak = wave_maxima[0]
                 for wave_col in range_constexpr(1, col_waves):
-                    peak = fx.arith.maxnumf(peak, wave_maxima[wave_col])
+                    peak = fx.maxnumf(peak, wave_maxima[wave_col])
                 return peak
 
             def epilogue(block, n_tile):
@@ -597,17 +593,17 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                     peak = fx.Float32(0.0)
                     for gate_values in values[m_slice]:
                         for value in gate_values:
-                            peak = fx.arith.maxnumf(peak, fx.math.absf(value))
-                    # Lanes l, l ^ 16, l ^ 32, l ^ 48 hold this wave's other columns of row l % 16.
+                            peak = fx.maxnumf(peak, fx.absf(value))
+                    # Lanes l, l ^ 16, l ^ 32, l ^ 48 hold this wave's other columns of row l % 16. Raw
+                    # ds_bpermute with the byte index from lane_id: fx's gpu.shuffle adds width / validity
+                    # selects this exchange does not need.
                     for shift in (16, 32):
                         other = rocdl.ds_bpermute(
                             T.i32,
-                            fx.Int32((lane_id ^ shift) * 4).ir_value(),
+                            ((lane_id ^ shift) * 4).ir_value(),
                             peak.bitcast(fx.Int32).ir_value(),
                         )
-                        peak = fx.arith.maxnumf(
-                            peak, fx.Int32(other).bitcast(fx.Float32)
-                        )
+                        peak = fx.maxnumf(peak, fx.Int32(other).bitcast(fx.Float32))
                     if lane_id < 16:
                         lds_view(
                             ROW_MAX_BASE + (slice_rows[m_slice] + lane_id) * 4 + wave_n,
@@ -618,7 +614,8 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 for m_slice in range_constexpr(m_slices):
                     row = slice_rows[m_slice] + lane_id % 16
                     amax = row_max(row)
-                    # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding.
+                    # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding. Raw v_rcp_f32: fx
+                    # has no reciprocal, and 1.0 / amax would expand to the IEEE division sequence.
                     inverse = (amax > 0.0).select(
                         fx.Float32(rocdl.rcp(T.f32, amax.ir_value())) * FP8_MAX,
                         fx.Float32(0.0),
@@ -628,6 +625,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                             values[m_slice][gate][elem] * inverse
                             for elem in range_constexpr(4)
                         ]
+                        # Raw v_cvt_pk_fp8_f32: fx has no packed FP32 -> FP8 E4M3FNUZ conversion for gfx942.
                         low = rocdl.cvt_pk_fp8_f32(
                             T.i32, q[0], q[1], fx.Int32(0), False
                         )
@@ -644,29 +642,21 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 barrier()
                 for part in range_constexpr(SORT_BLOCK_M // 64):
                     out_row = part * 64 + tid // 8
-                    rocdl.raw_ptr_buffer_store(
-                        Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()).ir_value(),
+                    _buffer_store(
+                        Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()),
                         c_store_rsrc,
-                        (
-                            (block * SORT_BLOCK_M + out_row) * I
-                            + n_tile * TILE_N
-                            + tid % 8 * 16
-                        ).ir_value(),
-                        zero,
-                        aux=ir.IntegerAttr.get(T.i32, 0),
+                        (block * SORT_BLOCK_M + out_row) * I
+                        + n_tile * TILE_N
+                        + tid % 8 * 16,
                     )
                 scale_row = tid % SORT_BLOCK_M
                 scale_offset = (
                     (n_tile * num_blocks + block) * SORT_BLOCK_M + scale_row
                 ) * 4
-                rocdl.raw_ptr_buffer_store(
-                    (row_max(scale_row) * (1.0 / FP8_MAX)).ir_value(),
+                _buffer_store(
+                    row_max(scale_row) * (1.0 / FP8_MAX),
                     scaleC_store_rsrc,
-                    (tid < SORT_BLOCK_M)
-                    .select(scale_offset, fx.Int32(OOB_OFFSET))
-                    .ir_value(),
-                    zero,
-                    aux=ir.IntegerAttr.get(T.i32, 0),
+                    (tid < SORT_BLOCK_M).select(scale_offset, fx.Int32(OOB_OFFSET)),
                 )
 
             ### Prologue: K tile 0 and its scales into LDS / registers.
@@ -689,7 +679,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
         if active:
             # Routes fill a block from row 0: no route at row 128 leaves rows 128..255 empty.
             _, has_row_128 = decode(
-                uniform(
+                _readfirstlane(
                     _buffer_load_dword(
                         sorted_rsrc, (block * SORT_BLOCK_M + SMALL_M_ROWS) * 4
                     )
@@ -736,7 +726,9 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
         num_blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        grid_x = (num_blocks * n_tiles + 7) // 8 * 8
+        # A multiple of 8 workgroups: the kernel deals tasks to the 8 XCDs by pid & 7.
+        grid_x = ceildiv(num_blocks * n_tiles, 8) * 8
+        # Keep the dequant FMAs scalar: v_pk_fma_f32 pairs would break the one-FMA-per-MFMA interleave.
         gateup_kernel(
             argA,
             argB,
@@ -756,7 +748,6 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             stream=stream,
         )
 
-    launch_gateup.compile_hints["target_features"] = "-packed-fp32-ops"
     return launch_gateup
 
 

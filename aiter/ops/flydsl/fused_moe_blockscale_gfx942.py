@@ -45,6 +45,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.fused_moe_registry import FusedMoeRequest
 
+from .kernels.kernels_common import ceildiv
 from .kernels.moe_a8w8_blockscale_gfx942.moe_down_a8w8_blockscale_gfx942_lds import (
     moe_down_a8w8_blockscale_gfx942_lds,
     moe_route_counts,
@@ -102,7 +103,7 @@ def get_tune_space():
 
 def max_sorted_blocks(tokens, topk, local_experts):
     """Upper bound on the 256-row blocks the sort emits: at most one partial block per local expert."""
-    return -(-tokens * min(topk, local_experts) // SORT_BLOCK_M) + local_experts
+    return ceildiv(tokens * min(topk, local_experts), SORT_BLOCK_M) + local_experts
 
 
 def shape_unsupported_reason(tokens, hidden_dim, inter_dim, topk, local_experts):

@@ -33,11 +33,15 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .helpers import (
     _buffer_load_dword,
     _buffer_load_dwordx4,
+    _buffer_ptr,
     _buffer_resource,
+    _buffer_store,
+    _readfirstlane,
     pack_bf16x2_rne,
 )
 from .moe_bm128_a8w8_blockscale_gfx942 import LDS_DWORDS as BM128_LDS_DWORDS
@@ -142,19 +146,18 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
         tid = fx.thread_idx.x
         lane_id = tid % 64
         wave_id = tid // 64
-        # No fx op makes a value wave-uniform: readfirstlane keeps the wave indices in SGPRs, so the staggered
-        # `if wave_group == ...` barriers branch on scalars. wave_group = wave_id // 4: waves 4-7 trail waves 0-3.
-        wave_group = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 256).ir_value()))
-        wave_m = fx.Int32(rocdl.readfirstlane(T.i32, (wave_id // 2).ir_value()))
-        wave_n = fx.Int32(rocdl.readfirstlane(T.i32, (wave_id % 2).ir_value()))
-        pid = fx.Int32(fx.block_idx.x)
+        # Wave indices in SGPRs (_readfirstlane): the staggered `if wave_group == ...` barriers branch on scalars.
+        # wave_group = wave_id // 4: waves 4-7 trail waves 0-3.
+        wave_group = _readfirstlane(tid // 256)
+        wave_m = _readfirstlane(wave_id // 2)
+        wave_n = _readfirstlane(wave_id % 2)
+        pid = fx.block_idx.x
 
-        def uniform(value):
-            return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
-
-        valid_rows = uniform(_buffer_load_dword(_buffer_resource(argNumValid, 4), 0))
-        valid_blocks = (valid_rows + (SORT_BLOCK_M - 1)) // SORT_BLOCK_M
-        valid_blocks = (valid_blocks < num_blocks).select(valid_blocks, num_blocks)
+        valid_rows = _readfirstlane(
+            _buffer_load_dword(_buffer_resource(argNumValid, 4), 0)
+        )
+        valid_blocks = ceildiv(valid_rows, SORT_BLOCK_M)
+        valid_blocks = fx.min(valid_blocks, num_blocks)
         lds = fx.SharedAllocator().allocate(LDS).peek()
         num_tasks = valid_blocks * n_tiles
         # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
@@ -179,7 +182,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                 argSortedWeights, num_blocks * (SORT_BLOCK_M * 4)
             )
             a2_rows = num_blocks * SORT_BLOCK_M
-            expert = uniform(
+            expert = _readfirstlane(
                 _buffer_load_dword(
                     _buffer_resource(argExpertIds, num_blocks * 4), block * 4
                 )
@@ -332,10 +335,9 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                 )
 
             def readlane_scale_b(ki):
+                # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
                 return fx.Float32(
-                    rocdl.readlane(
-                        T.f32, scaleB_lanes.ir_value(), fx.Int32(ki).ir_value()
-                    )
+                    rocdl.readlane(T.f32, scaleB_lanes.ir_value(), ki.ir_value())
                 )
 
             def barrier():
@@ -468,6 +470,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                 # | 2     | B1 A1    | B2      | A2 A3  | B2     | -             |
                 # | 3     | B2 A2 A3 | B3      | -      | B3     | -             |
                 # The last tile re-fetches clamped tiles so it stays inside the loop body.
+                # A select, not fx.min: the min changes this scheduler-tuned loop's ISA.
                 ki_next = (ki + 1 < num_k_tiles).select(ki + 1, num_k_tiles - 1)
                 tock = 1 - tick
                 for packet in range_constexpr(NUM_PACKETS):
@@ -576,16 +579,20 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                         fx.Int32(1), fx.Int32(0)
                     )
                 token_offsets.append(out_valid.select(row_offset, fx.Int32(-1)))
-            out_base = fx.Int64(fx.ptrtoint(argC)).ir_value()
+            out_base = fx.ptrtoint(argC).ir_value()
             transpose = wave_id * (16 * TRANSPOSE_PITCH)
             write_base = transpose + lane_id % 16 * TRANSPOSE_PITCH + lane_id // 16 * 2
             read_base = transpose + lane_id // 32 * TRANSPOSE_PITCH + lane_id % 32
             column_base = n_tile * (TILE_N * 2) + wave_n * wave_bytes + lane_id % 32 * 4
             finish_k_loop()
-            # LLVM does not count the asm atomics: retire every load first so no later vmcnt wait covers them.
+            # The output goes out through inline asm, not fx.llvm.atomic_add or a store: the asm pins the exact
+            # instruction (global_atomic_pk_add_bf16 without return, or global_store_dword for a single-route row)
+            # and its saddr form, SGPR base out_base + one 32-bit VGPR offset. LLVM does not count asm memory
+            # instructions: retire every load first so no later vmcnt wait covers them.
             rocdl.s_waitcnt(vmcnt=0)
             for j in range_constexpr(m_slices):
-                # Atomic i of a group covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63) of slice j.
+                # Atomic i of a group covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63) of slice j. Raw
+                # ds_bpermute broadcasts each lane's row offset (fx's gpu.shuffle adds width / validity selects).
                 row_offsets = [
                     fx.Int32(
                         rocdl.ds_bpermute(
@@ -658,7 +665,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
         if active:
             # Routes fill a block from row 0: no route at row 128 leaves rows 128..255 empty.
             _, has_row_128 = decode(
-                uniform(
+                _readfirstlane(
                     _buffer_load_dword(
                         sorted_rsrc, (block * SORT_BLOCK_M + SMALL_M_ROWS) * 4
                     )
@@ -707,7 +714,9 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
         num_blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        grid_x = (num_blocks * n_tiles + 7) // 8 * 8
+        # A multiple of 8 workgroups: the kernel deals tasks to the 8 XCDs by pid & 7.
+        grid_x = ceildiv(num_blocks * n_tiles, 8) * 8
+        # Keep the dequant FMAs scalar: v_pk_fma_f32 pairs would break the one-FMA-per-MFMA interleave.
         down_kernel(
             argA,
             argB,
@@ -728,7 +737,6 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
             stream=stream,
         )
 
-    launch_down.compile_hints["target_features"] = "-packed-fp32-ops"
     return launch_down
 
 
@@ -744,7 +752,7 @@ def compile_moe_route_counts(topk):
         num_tokens: fx.Int32,
         num_rows: fx.Int32,
     ):
-        position = fx.Int32(fx.block_idx.x) * SORT_BLOCK_M + fx.thread_idx.x
+        position = fx.block_idx.x * SORT_BLOCK_M + fx.thread_idx.x
         valid_rows = _buffer_load_dword(_buffer_resource(argNumValid, 4), 0)
         fused = _buffer_load_dword(
             _buffer_resource(argSortedIds, num_rows * 4), position * 4
@@ -752,12 +760,13 @@ def compile_moe_route_counts(topk):
         token = fused & TOKEN_MASK
         topk_slot = (fused >> 24) & 255
         if (token < num_tokens) & (topk_slot < topk) & (position < valid_rows):
+            # Inline asm, as the Down epilogue: global_atomic_add without return, SGPR base + 32-bit VGPR offset.
             llvm.inline_asm(
                 None,
                 [
                     (token * 4).ir_value(),
                     fx.Int32(1).ir_value(),
-                    fx.Int64(fx.ptrtoint(argCounts)).ir_value(),
+                    fx.ptrtoint(argCounts).ir_value(),
                 ],
                 "global_atomic_add $0, $1, $2",
                 "v,v,s",
@@ -774,7 +783,7 @@ def compile_moe_route_counts(topk):
         stream: fx.Stream = fx.Stream(None),
     ):
         count_kernel(argSortedIds, argNumValid, argCounts, num_tokens, num_rows).launch(
-            grid=((num_rows + SORT_BLOCK_M - 1) // SORT_BLOCK_M, 1, 1),
+            grid=(ceildiv(num_rows, SORT_BLOCK_M), 1, 1),
             block=(SORT_BLOCK_M, 1, 1),
             stream=stream,
         )
@@ -818,42 +827,24 @@ def compile_moe_zero_rows(hidden_dim, bounded=False):
         argNumRows: fx.Pointer,
         num_tokens: fx.Int32,
     ):
-        wave_id = fx.Int32(
-            rocdl.readfirstlane(T.i32, (fx.thread_idx.x // 64).ir_value())
-        )
+        wave_id = _readfirstlane(fx.thread_idx.x // 64)
         lane_id = fx.thread_idx.x % 64
-        counts = fx.get_iter(
-            fx.rocdl.make_buffer_tensor(
-                fx.make_view(argCounts, fx.make_layout(1, 1)),
-                max_size=False,
-                num_records_bytes=num_tokens * 4,
-            )
-        )
+        counts = _buffer_ptr(argCounts, num_tokens * 4)
         limit = num_tokens
         if const_expr(bounded):
-            num_rows = fx.get_iter(
-                fx.rocdl.make_buffer_tensor(
-                    fx.make_view(argNumRows, fx.make_layout(1, 1)),
-                    max_size=False,
-                    num_records_bytes=4,
-                )
-            )
-            limit = fx.Int32(rocdl.s_buffer_load(num_rows, fx.Int32(0)))
+            limit = rocdl.s_buffer_load(_buffer_ptr(argNumRows, 4), fx.Int32(0))
         c_store_rsrc = _buffer_resource(argC, num_tokens * (H * 2))
         for slot in range_constexpr(tokens_per_wave):
-            token = (fx.Int32(fx.block_idx.x) * 4 + wave_id) * tokens_per_wave + slot
+            token = (fx.block_idx.x * 4 + wave_id) * tokens_per_wave + slot
             # Past num_tokens the count reads 0 and the stores fall out of the descriptor.
-            if (fx.Int32(rocdl.s_buffer_load(counts, token)) != 1) & (token < limit):
-                for part in range_constexpr((chunks + 63) // 64):
+            if (rocdl.s_buffer_load(counts, token) != 1) & (token < limit):
+                for part in range_constexpr(ceildiv(chunks, 64)):
                     chunk = lane_id + part * 64
-                    rocdl.raw_ptr_buffer_store(
-                        Vec.filled(4, 0, fx.Int32).ir_value(),
+                    _buffer_store(
+                        Vec.filled(4, 0, fx.Int32),
                         c_store_rsrc,
-                        (chunk < chunks)
-                        .select(chunk * 16, fx.Int32(OOB_OFFSET))
-                        .ir_value(),
-                        (token * (H * 2)).ir_value(),
-                        aux=ir.IntegerAttr.get(T.i32, 0),
+                        (chunk < chunks).select(chunk * 16, fx.Int32(OOB_OFFSET)),
+                        token * (H * 2),
                     )
 
     @flyc.jit
@@ -865,11 +856,7 @@ def compile_moe_zero_rows(hidden_dim, bounded=False):
         stream: fx.Stream = fx.Stream(None),
     ):
         zero_kernel(argCounts, argC, argNumRows, num_tokens).launch(
-            grid=(
-                (num_tokens + 4 * tokens_per_wave - 1) // (4 * tokens_per_wave),
-                1,
-                1,
-            ),
+            grid=(ceildiv(num_tokens, 4 * tokens_per_wave), 1, 1),
             block=(256, 1, 1),
             stream=stream,
         )

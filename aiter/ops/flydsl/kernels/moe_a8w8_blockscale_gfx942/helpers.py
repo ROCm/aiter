@@ -1,27 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Buffer, load and conversion helpers of the gfx942 FP8 block-scale MoE kernels.
+"""Buffer, lane, load / store and conversion helpers of the gfx942 FP8 block-scale MoE kernels.
 
 Names follow the gfx942 FP8 block-scale GEMM (gemm_a8w8_blockscale_8wave_gfx942.py). Offsets are bytes from the
-descriptor base. A load prepares no address and inserts no wait: the caller owns alignment, the buffer range, the
-wave-uniformity of soffset and the wait / barrier contract of the pipeline.
+descriptor base. A load or store prepares no address and inserts no wait: the caller owns alignment, the buffer
+range, the wave-uniformity of soffset and the wait / barrier contract of the pipeline.
 """
 
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..kernels_common import LOG2E
+
+
+def _buffer_ptr(ptr, num_records_bytes):
+    """Buffer-descriptor pointer of num_records_bytes bytes from ptr (rocdl.s_buffer_load takes it as is)."""
+    return fx.get_iter(
+        rocdl.make_buffer_tensor(
+            fx.make_view(ptr, fx.make_layout(1, 1)),
+            max_size=False,
+            num_records_bytes=num_records_bytes,
+        )
+    )
+
 
 def _buffer_resource(ptr, num_records_bytes):
     """Buffer descriptor of num_records_bytes bytes from ptr: loads past them return zero, stores are dropped."""
-    buffer = rocdl.make_buffer_tensor(
-        fx.make_view(ptr, fx.make_layout(1, 1)),
-        max_size=False,
-        num_records_bytes=num_records_bytes,
-    )
-    return rocdl.get_buffer_rsrc(fx.get_iter(buffer))
+    return rocdl.get_buffer_rsrc(_buffer_ptr(ptr, num_records_bytes))
 
 
 def _buffer_load_dwordx4(rsrc, voffset_bytes, soffset_bytes, aux=0):
@@ -55,9 +64,46 @@ def _buffer_load_dword(rsrc, voffset_bytes, soffset_bytes=0, dtype=fx.Int32):
     )
 
 
+def _buffer_store(vdata, rsrc, voffset_bytes, soffset_bytes=0):
+    """One buffer_store_dword{,x4} ... offen of vdata at byte voffset + soffset; stores past the descriptor drop."""
+    # Raw store, not fx.copy(BufferCopy*b): the stores take a precomputed voffset (OOB_OFFSET drops a lane's store)
+    # and, for the rows the zero kernel clears, the row offset in soffset.
+    rocdl.raw_ptr_buffer_store(
+        vdata.ir_value(),
+        rsrc,
+        fx.Int32(voffset_bytes).ir_value(),
+        fx.Int32(soffset_bytes).ir_value(),
+        aux=ir.IntegerAttr.get(T.i32, 0),
+    )
+
+
+def _readfirstlane(value):
+    """An Int32 the whole wave shares, as the scalar (SGPR) value of the first active lane."""
+    # Raw readfirstlane: no fx op makes a value wave-uniform. The kernels take it for values every lane already
+    # holds (wave indices, the valid-row count, sorted and expert IDs), so branches on them and addresses from them
+    # stay scalar.
+    return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
+
+
+def silu_mul(gate_values, up_values):
+    """SiLU(gate) * up of the four values a lane holds: exp2 / v_rcp_f32 as act.silu_mul_batch, per element."""
+    # Not act.silu_mul_batch itself: it emits all exponentials before the reciprocals, the same instructions in an
+    # order that changes the GateUp epilogues' ISA. Raw rcp: fx has no reciprocal.
+    result = []
+    for elem in range(4):
+        gate = gate_values[elem]
+        exponent = fx.exp2(gate * -LOG2E, fastmath="afn")
+        inverse = fx.Float32(rocdl.rcp(T.f32, (exponent + 1.0).ir_value()))
+        result.append(gate * inverse * up_values[elem])
+    return result
+
+
 def pack_bf16x2_rne(values):
     """Four FP32 -> two BF16x2 dwords, rounded to nearest even."""
-    bits = [fx.Float32(values[index]).bitcast(fx.Int32) for index in range(4)]
+    # Integer rounding, not .to(fx.BFloat16): gfx942 has no BF16 convert instruction, and LLVM's expansion adds a
+    # NaN check per value to this epilogue. The bits match it for every non-NaN input; a NaN with mantissa <= 0x8000
+    # comes out as +-Inf.
+    bits = [values[index].bitcast(fx.Int32) for index in range(4)]
     rounded = [bit + (0x7FFF + (bit >> 16 & 1)) for bit in bits]
     return [
         rounded[pair * 2] >> 16 & 0xFFFF | rounded[pair * 2 + 1] & -65536
