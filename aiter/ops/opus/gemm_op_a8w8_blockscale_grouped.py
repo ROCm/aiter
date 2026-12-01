@@ -16,17 +16,21 @@ M-grouped: a_scale 1x128 (storage [K/128, M]), b_scale 128x128; K-grouped: scale
 M-grouped grouped_layout: int32 [M], group of each row (-1 padding, groups 128-aligned); masked_m: int32 [G].
 K-grouped grouped_layout: int32 [G], rows of each group.
 
-Layout contract (the kernels cannot report a violation: they read grouped_layout on the GPU):
+Layout contract (the kernels read grouped_layout on the GPU, nothing is synchronized on the host):
     M-grouped contiguous: the rows of a group are consecutive, start at a multiple of 128 rows and are
         followed by -1 rows up to the next multiple of 128; ids are < G.
     K-grouped: group g takes the rows after the previous groups, each rounded up to 128 rows, so
         sum(ceil(grouped_layout / 128) * 128) <= R; without a split (bf16 d, seg_len 0) a group has at
         most INT_MAX / max(row pitch of a, b) - 128 rows.
-check_layout=True verifies it on the host and raises ValueError. That reads grouped_layout back, one
-device-to-host synchronization per call: the call returns only after the GPU work queued before it
-(not ~20 us after it was made) and the host spends 20 - 150 us on the check (M 4096 - 262144;
-K-grouped ~25 us). It is off by default (nothing is synchronized on the host); pass True to debug a
-layout.
+A violation never computes the wrong rows silently. The plan kernel traps on an M-grouped layout
+outside the contract, on K-grouped groups that sum past R and on a segment past the 32-bit offsets:
+the process fails (the runtime aborts, or the next launch raises a HIP launch failure), without
+naming the row.
+check_layout=True verifies the layout on the host first and raises a ValueError that names the row /
+group. That reads grouped_layout back, one device-to-host synchronization per call: the call returns
+only after the GPU work queued before it (not ~20 us after it was made) and the host spends
+20 - 150 us on the check (M 4096 - 262144; K-grouped ~25 us). It is off by default; pass True to
+debug a layout.
 """
 
 import functools
@@ -209,8 +213,10 @@ def m_grouped_fp8_blockscale_gemm_nt_contiguous(
     """d[rows of group g] = (a * a_scale)[rows of g] @ (b[g] * b_scale[g]).T; b [G, N, K].
 
     grouped_layout: int32 [M], the group of each row; the rows of a group are consecutive, start at a
-    multiple of 128 rows and are padded with -1 to the next multiple of 128.
-    check_layout: True verifies that on the host (one device-to-host synchronization; ValueError).
+    multiple of 128 rows and are padded with -1 to the next multiple of 128. Anything else traps in
+    the plan kernel (the process fails).
+    check_layout: True verifies that on the host first (one device-to-host synchronization;
+    ValueError naming the row).
     """
     if kid is None:
         kid = _kid_for(b.shape[1])

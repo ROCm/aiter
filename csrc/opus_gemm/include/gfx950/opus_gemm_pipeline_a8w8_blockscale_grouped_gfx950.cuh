@@ -459,9 +459,11 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_gro
             const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
             const int rem = rows - f * k.seg_len;
             const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
-            // More full segments than R holds (the groups sum past R): a later segment would wait for a
-            // dropped one forever, so fail loudly.
-            if (full_g + f > k.full_items) __builtin_trap();
+            // The groups sum past R: this one would lose rows (and, split, a later segment would wait for a
+            // dropped one forever), so fail loudly. The first such group sees no wrapped sum.
+            if (static_cast<unsigned>(off_g) + static_cast<unsigned>(padded) > static_cast<unsigned>(k.rows) ||
+                full_g + f > k.full_items)
+                __builtin_trap();
             for (int s = 0; s < f; ++s)
                 entry(full_g + s, g, off_g + s * k.seg_len, k.seg_len, s, nseg);
             entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + f * k.seg_len, rem, f, nseg);
@@ -482,33 +484,58 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_gro
 }
 
 // M-grouped plan (one workgroup, contiguous): the rows and the first row of each group of grouped_layout.
+// A layout outside the contract would compute the wrong rows silently, so it traps (as the K-grouped plan):
+// an id >= G, a group that starts off a multiple of ALIGN rows, a group in more than one run of rows.
 __device__ inline void m_grouped_plan_body(const opus_gemm_a8w8_blockscale_m_grouped_plan_kargs_gfx950& k) {
-    __shared__ int s_rows[OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS], s_first[OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS];
+    constexpr int NT = OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS, MAX_G = OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS;
+    constexpr int ALIGN = OPUS_A8W8_BS_GROUP_ALIGN;
+    __shared__ int s_rows[MAX_G], s_first[MAX_G], s_runs[MAX_G];
     const int tid = opus::thread_id_x(), lane_id = tid % 64;
     auto add = [](int* p, int v) { __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
     auto lower = [](int* p, int v) { __hip_atomic_fetch_min(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
-    for (int g = tid; g < k.groups; g += OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS) {
+    for (int g = tid; g < k.groups; g += NT) {
         s_rows[g] = 0;
         s_first[g] = k.m;
+        s_runs[g] = 0;
     }
     opus::sync_threads();
-    for (int base = tid - lane_id; base < k.m; base += OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS) {
-        const int r = base + lane_id;
-        const int g = r < k.m ? k.layout[r] : -1;
-        const bool valid = g >= 0 && g < k.groups;
-        const int g0 = __builtin_amdgcn_readfirstlane(g);
-        if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
-            if (lane_id == 0 && valid) {
-                add(&s_rows[g], min(64, k.m - base));
+    // U rows a thread per step, each with the row before it, loaded together: the scan is bound by the
+    // latency of the loads (M 917504: 524 us without the checks, 856 / 534 / 463 us with U 1 / 4 / 8;
+    // U 8 costs 0.6 us at M 4096).
+    constexpr int U = 4;
+    for (int base = tid - lane_id; base < k.m; base += U * NT) {
+        int at[U], before_at[U];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < U; ++j) {
+            const int r = base + j * NT + lane_id, rc = r < k.m ? r : k.m - 1;
+            at[j] = k.layout[rc];
+            before_at[j] = k.layout[rc > 0 ? rc - 1 : 0];
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < U; ++j) {
+            const int row0 = base + j * NT, r = row0 + lane_id;
+            const int g = r < k.m ? at[j] : -1, before = r > 0 ? before_at[j] : -1;
+            if (g >= k.groups) __builtin_trap();
+            // A run starts where the id differs from the row before: only at a multiple of ALIGN rows.
+            if (g >= 0 && g != before) {
+                if (r % ALIGN != 0) __builtin_trap();
+                add(&s_runs[g], 1);
+            }
+            const int g0 = __builtin_amdgcn_readfirstlane(g);
+            if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
+                if (lane_id == 0 && g >= 0) {
+                    add(&s_rows[g], min(64, k.m - row0));
+                    lower(&s_first[g], r);
+                }
+            } else if (g >= 0) {
+                add(&s_rows[g], 1);
                 lower(&s_first[g], r);
             }
-        } else if (valid) {
-            add(&s_rows[g], 1);
-            lower(&s_first[g], r);
         }
     }
     opus::sync_threads();
-    for (int g = tid; g < k.groups; g += OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS) {
+    for (int g = tid; g < k.groups; g += NT) {
+        if (s_runs[g] > 1) __builtin_trap();
         k.rows[g] = s_rows[g];
         k.first[g] = s_rows[g] > 0 ? s_first[g] : 0;
     }

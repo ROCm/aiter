@@ -11,7 +11,7 @@
   "hipcc": "/opt/rocm/bin/hipcc",
   "kernels": [
     {
-      "co_sha256": "3d78048a23eac817ff7cbcf0ed180d89a5439ec10d605065ad22533d73c96930",
+      "co_sha256": "4d22793abedfb8bd2771baec526d9bdce169760e4ad1ed9be05ede382a7d41e3",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -52,7 +52,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "fdcc79bcbcd8a1b6753415a4d65e8bab90983481900a9506ca61d01366de1b72",
+      "co_sha256": "cd06aa8d1809c34c4ed84db3c2c1ea4246b21d91fe7797b11fe8c8aa0c15176a",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -93,7 +93,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "92fb2d5fcc6a2e83116e4507e0ab8fe4f0246bbefa7ce975610a02203c5f457b",
+      "co_sha256": "47bd08490730b92c40b441f3b48135ea9bd4ccadaa9ebc3124487309099cd342",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -134,7 +134,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "71e33316d489917b577210404cf94b01718825a1cd9d5b21c4380d0ccfbd1cd2",
+      "co_sha256": "bc8e42015fc8c01ec15fa83fb65d74eef33f1dfdf8acad7bcfddc83b2345b7f8",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -175,7 +175,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d210ac862a0dcc86bcf123662cb04050c1e29bc39e9a0899bca4a636bcf42b74",
+      "co_sha256": "d9bcb37ad347645fbdb8dd62701ef24c375eed3f69b722e8ebf52361f75e071a",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -216,7 +216,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ffd3f5d0218e0672856855c5c1e8dee255b2e6da1819d9573e61b2baff461aa4",
+      "co_sha256": "99b3d9d85e2d0ba410c09aff85b9549c3e9708ee4ce6a51ebc580d6e67543722",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
