@@ -66,7 +66,10 @@ import triton
 import aiter
 import aiter.ops.triton.utils.unified_attention_utils as ua_configs
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.unified_attention_kernels import _launch, is_flydsl_available
+from aiter.ops.flydsl.unified_attention_kernels_gfx942 import (
+    _launch,
+    is_flydsl_available,
+)
 from aiter.ops.triton.attention.unified_attention import (
     unified_attention as triton_unified_attention,
 )
