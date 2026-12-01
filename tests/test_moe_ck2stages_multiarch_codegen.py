@@ -125,3 +125,25 @@ def test_native_entry_of_an_arch_list_is_the_build_gpu(monkeypatch):
     monkeypatch.setattr(common, "get_gfx_runtime", lambda: "gfx942")
     tables = common.get_gemm_kernel_tables("B16", "B16", "B16", False, 0, "silu", 2)
     assert [archs for archs, _, _ in tables.values()] == [["gfx942"], ["gfx950"]]
+
+
+def test_runtime_variant_of_a_listed_arch_gets_its_table(tmp_path, monkeypatch):
+    # GPU_ARCHS="gfx950;gfx1250" on a gfx1250-strict GPU: build_module() also
+    # builds for gfx1250-strict, and get_device_gfx() returns "gfx1250-strict".
+    monkeypatch.setattr(common, "get_gfx_list", lambda: ["gfx950", "gfx1250"])
+    monkeypatch.setattr("chip_info.get_gfx_runtime", lambda: "gfx1250-strict")
+    out = tmp_path / "out"
+    out.mkdir()
+    gen_instances.generate_instance_and_lookUpTable_head(str(out))
+    gen_instances.ck_moe_2stage_gemm_codegen(
+        str(out), "b16", "b16", "b16", 0, "silu", 2, False, False
+    ).generate_instance_and_lookUpTable()
+    gen_instances.generate_instance_and_lookUpTable_end(str(out))
+
+    for header in HEADS:
+        assert (
+            'if (gfx == "gfx1250" || gfx == "gfx1250-strict")'
+            in (out / header).read_text()
+        )
+    guard = "defined(__gfx1250__) || defined(__gfx1250_strict__)"
+    assert any(guard in text for text in instances(out).values())
