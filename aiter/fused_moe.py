@@ -4620,6 +4620,25 @@ def _can_reroute_bf16_to_a16wmix(
     return _swiglu_limit_is_active(swiglu_limit)
 
 
+# Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
+# fallback this process reported.
+_untuned_flydsl_reported = set()
+
+
+def _warn_untuned_flydsl(keys, fallback: str) -> None:
+    """Report an untuned FlyDSL fallback once per shape and process:
+    get_2stage_cfgs runs once per padded token count."""
+    shape = keys[:2] + keys[3:]  # keys[2] is the token count
+    if shape in _untuned_flydsl_reported:
+        logger.debug(f"[fused_moe] no tuned FlyDSL config for {keys}, using {fallback}")
+        return
+    _untuned_flydsl_reported.add(shape)
+    logger.warning(
+        f"[fused_moe] no tuned FlyDSL config for {keys}, using {fallback}. "
+        f"(Reported once per shape; other untuned token counts are not logged.)"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (per-tensor fp8 today): the tuned lookup, row
 # checks and log lines in aiter/moev2/dispatch/resolver.py, each default branch in
@@ -5883,10 +5902,7 @@ def get_2stage_cfgs(
         kn2 = flydsl_kernel_name(
             2, "bf16", "int4", _out_str, _tile_m, _tile_n, _tile_k, "atomic"
         )
-        logger.warning(
-            f"[fused_moe] no tuned FlyDSL config for {keys}, "
-            f"using untuned a16wi4 fallback ({kn1=}, {kn2=})"
-        )
+        _warn_untuned_flydsl(keys, f"untuned a16wi4 fallback ({kn1=}, {kn2=})")
         return MOEMetadata(
             functools.partial(
                 _flydsl_stage1_wrapper,
@@ -5978,9 +5994,8 @@ def get_2stage_cfgs(
         _g1_sfx = f"_xcd{_g1_swz}" if _g1_swz > 1 else ""
         _kn1 = f"flydsl_mxmoe_g1_a4w4_{_bm}x256x256_situv2{_g1_sfx}"
         _kn2 = f"flydsl_moe2_layout_afp4_wfp4_bf16_t{_bm}x256x128_reduce_sbm{_bm}"
-        logger.warning(
-            f"[fused_moe] no tuned FlyDSL config for {keys}, "
-            f"using heuristic MXMOE fallback (kn1={_kn1!r}, kn2={_kn2!r})"
+        _warn_untuned_flydsl(
+            keys, f"heuristic MXMOE fallback (kn1={_kn1!r}, kn2={_kn2!r})"
         )
         return _make_mxfp4_metadata(_kn1, _kn2, gate_mode, 0, block_m=_bm)
 
@@ -6035,10 +6050,7 @@ def get_2stage_cfgs(
         if get_flydsl_kernel_params(kn2) is None:
             kn2 = _base_kn2
 
-        logger.warning(
-            f"[fused_moe] no tuned FlyDSL config for {keys}, "
-            f"using heuristic FlyDSL fallback ({kn1=}, {kn2=})"
-        )
+        _warn_untuned_flydsl(keys, f"heuristic FlyDSL fallback ({kn1=}, {kn2=})")
         enable_bias = (
             activation == ActivationType.Swiglu
             and _needs_swiglu_bias_support(dtype, q_type)
