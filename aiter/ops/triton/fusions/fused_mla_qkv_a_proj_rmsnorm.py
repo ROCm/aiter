@@ -3,31 +3,16 @@
 
 """Fused MLA qkv_a projection + q/kv latent RMSNorm for FP8 block-scaled weights.
 
-One call replaces the decode chain ``per-1x128 FP8 quant -> gemm_a8w8_blockscale_bpreshuffle
--> fused_qk_rmsnorm`` of an MLA attention layer with a fused ``q_a_proj``/``kv_a_proj_with_mqa``
-weight (GLM-5.x, DeepSeek-V3 style). The output is the BF16 ``q_lora`` after ``q_a_layernorm``,
-the BF16 ``kv_lora`` after ``kv_a_layernorm`` and the BF16 ``k_pe`` (rope) slice.
-
-The kernels are Gluon split-K schedules for small decode batches (M = 1, 2, 4, 8, 16, 32)
-on gfx950, tuned for the GLM-5.2 FP8 shape. Each M has one schedule in
-``configs/gfx950/gluon/fusions/fused_mla_qkv_a_proj_rmsnorm/DEFAULT.json``. The split-K
-partials are FP32.
-
-Support is narrow and is reported by :func:`fused_mla_qkv_a_proj_rmsnorm_supported`.
-A caller probes it once and keeps the three-kernel chain as the fallback. Two hard gates:
-
-* gfx950 only: the kernels use CDNA4 buffer addressing, ``mfma_scaled`` and explicit
-  register layouts.
-* Triton >= 3.8: the kernels are written in the Gluon dialect. On an older Triton the gate
-  returns ``False`` and this module stays importable (the Gluon kernels are imported lazily).
+Gluon split-K schedules for decode batches M = 1, 2, 4, 8, 16, 32 on gfx950.
+fused_mla_qkv_a_proj_rmsnorm_supported reports the calls that are covered.
 """
 
 import functools
-import re
 
 import torch
 import triton
 
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -41,37 +26,6 @@ __all__ = [
 _CONFIG_NAME = "FUSED_MLA_QKV_A_PROJ_RMSNORM"
 _GROUP = 128  # FP8 quant group of the activation and block size of the weight scales
 _WEIGHT_DTYPE = torch.float8_e4m3fn
-
-
-def _arch_supported() -> tuple[bool, str]:
-    """gfx950 probe; a detection failure is reported as unsupported."""
-    try:
-        from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-        arch = get_arch()
-    except Exception as exc:  # noqa: BLE001
-        return False, f"architecture detection failed ({exc})"
-    if arch != "gfx950":
-        return False, f"gfx950 only, got {arch}"
-    return True, ""
-
-
-@functools.lru_cache(maxsize=1)
-def _gluon_supported() -> tuple[bool, str]:
-    """Cached probe: Triton >= 3.8 with the Gluon dialect (mirrors fused_gdn_prefill_qkvz)."""
-    try:
-        import triton
-    except ImportError as exc:
-        return False, f"triton not importable ({exc})"
-    version = triton.__version__
-    matched = re.match(r"(\d+)\.(\d+)", version or "")
-    if matched is None or (int(matched.group(1)), int(matched.group(2))) < (3, 8):
-        return False, f"Triton >= 3.8 required for this Gluon dialect, got {version}"
-    try:
-        import triton.experimental.gluon
-    except ImportError:
-        return False, f"triton.experimental.gluon unavailable (Triton {version})"
-    return True, ""
 
 
 @functools.cache
@@ -96,17 +50,13 @@ def fused_mla_qkv_a_proj_rmsnorm_supported(
     kv_norm_weight: torch.Tensor,
     rope_dim: int = 64,
 ) -> tuple[bool, str]:
-    """Report whether this call is covered, and if not, why.
-
-    Returns ``(True, "")`` or ``(False, reason)``. Every consumed tensor is checked (shape,
-    dtype, device, layout): the kernels use fixed-stride addressing, so a permissive gate
-    would let them read out of bounds. The reason is meant to be logged once by the caller
-    on its fallback path.
+    """(True, "") when this call is covered, else (False, reason). It checks the
+    shape, dtype, device and layout of every tensor, because the kernels use fixed strides.
     """
-    arch_ok, arch_reason = _arch_supported()
-    if not arch_ok:
-        return False, arch_reason
-    gluon_ok, gluon_reason = _gluon_supported()
+    arch = arch_info.get_arch()
+    if arch != "gfx950":
+        return False, f"gfx950 only, got {arch}"
+    gluon_ok, gluon_reason = arch_info.gluon_dialect_supported()
     if not gluon_ok:
         return False, gluon_reason
 
@@ -241,8 +191,9 @@ def _run_small(
         cfg["narrow_rope"],
         cfg["buffer_q_gamma"],
         cfg["buffer_q_output"],
+        cfg["q_vec"],
         cfg["kv_vec"],
-        num_warps=4,
+        num_warps=cfg["finish_num_warps"],
         enable_fp_fusion=False,
     )
     return q_out, kv_out, rope_out

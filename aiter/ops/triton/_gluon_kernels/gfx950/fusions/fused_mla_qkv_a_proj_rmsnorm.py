@@ -1,18 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Gluon kernels for the fused MLA qkv_a projection + q/kv RMSNorm (gfx950/CDNA4).
-
-Each call is two launches. A producer launch quantizes the BF16 activation per
-1x128 group to FP8 e4m3, multiplies it with the (16, 16)-preshuffled FP8 weight
-(128x128 block scales) and writes split-K partial sums in FP32. A finish launch
-adds the partials, rounds the projection to BF16, applies RMSNorm to the q and
-kv slices and copies the rope slice.
-
-The split-K partials and the intra-CTA wave exchange are kept in FP32: storing
-them in BF16/FP16 loses accuracy when the partial sums cancel.
-
-The host code is in ``aiter/ops/triton/fusions/fused_mla_qkv_a_proj_rmsnorm.py``.
+"""Gluon (gfx950) kernels of fused_mla_qkv_a_proj_rmsnorm: a split-K producer and a finish.
+The split-K partials are FP32, because BF16 or FP16 partials lose accuracy when they cancel.
 """
 
 from triton.experimental import gluon
@@ -84,6 +74,7 @@ def _store_partial(
 
 @gluon.jit
 def _diagonal_two(dot, M: gl.constexpr, BN: gl.constexpr, WAVES: gl.constexpr):
+    # dot holds 2 x 2 (activation group, weight group) blocks: keep the 2 matching pairs.
     blocks = dot.reshape((WAVES, 2, M, 2, BN)).permute((0, 1, 2, 4, 3))
     a, b = gl.split(blocks.reshape((WAVES, 2, M, BN, 2)))
     group = gl.arange(
@@ -94,6 +85,7 @@ def _diagonal_two(dot, M: gl.constexpr, BN: gl.constexpr, WAVES: gl.constexpr):
 
 @gluon.jit
 def _diagonal_eight(dot, M: gl.constexpr, BN: gl.constexpr):
+    # dot holds 8 x 8 (activation group, weight group) blocks: keep the 8 matching pairs.
     blocks = dot.reshape((8, M, 8, BN)).permute((0, 1, 3, 2))
     even, odd = gl.split(blocks.reshape((8, M, BN, 4, 2)))
     ae, cg = gl.split(even.reshape((8, M, BN, 2, 2)))
@@ -325,20 +317,7 @@ def _project_stream(
         gl.float32, (WAVES, M, BN), gl.SwizzledSharedLayout(4, 1, 8, [2, 1, 0])
     )
     for frag in gl.static_range(BN // FN):
-        if M == 16:
-            bk = gb[:, None, None] * 128 + kb[None, :, None]
-            bn = nb[None, None, :]
-            wo = (
-                bn // 16 * K * 16
-                + bk // 32 * 512
-                + bk // 16 % 2 * 256
-                + bn % 16 * 16
-                + bk % 16
-            )
-        else:
-            wo = _packed_offset(
-                kb[None, :, None], nb[None, None, :], K, gb[:, None, None]
-            )
+        wo = _packed_offset(kb[None, :, None], nb[None, None, :], K, gb[:, None, None])
         b = gl.convert_layout(
             gl.amd.cdna4.buffer_load(
                 W + (tile * BN + frag * FN) * K + first * 2048, wo
@@ -380,11 +359,11 @@ def _finish_row(
     BUFFER_OUTPUT: gl.constexpr = False,
 ):
     LOAD_WIDTH: gl.constexpr = WIDTH if NARROW_TAIL else WIDTH + TAIL
-    layout: gl.constexpr = gl.BlockedLayout([VEC], [64], [4], [0])
+    layout: gl.constexpr = gl.BlockedLayout([VEC], [64], [gl.num_warps()], [0])
     d = gl.arange(0, BLOCK, layout)
     acc = gl.full((BLOCK,), 0, gl.float32, layout)
     if NARROW_TAIL:
-        rope_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+        rope_layout: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
         rd = gl.arange(0, TAIL_BLOCK, rope_layout)
         racc = gl.full((TAIL_BLOCK,), 0, gl.float32, rope_layout)
     for part in gl.static_range(PARTS):
@@ -448,7 +427,18 @@ def _finish_row(
 
 
 _finish_repr = make_kernel_repr(
-    "fused_mla_qkv_a_proj_rmsnorm_finish", ["M", "PARTS", "QS", "KS", "NARROW_ROPE"]
+    "fused_mla_qkv_a_proj_rmsnorm_finish",
+    [
+        "M",
+        "PARTS",
+        "QS",
+        "KS",
+        "NARROW_ROPE",
+        "BUFFER_Q_GAMMA",
+        "BUFFER_Q_OUTPUT",
+        "Q_VEC",
+        "KV_VEC",
+    ],
 )
 
 
@@ -475,6 +465,7 @@ def _finish(
     NARROW_ROPE: gl.constexpr,
     BUFFER_Q_GAMMA: gl.constexpr,
     BUFFER_Q_OUTPUT: gl.constexpr,
+    Q_VEC: gl.constexpr,
     KV_VEC: gl.constexpr,
 ):
     # grid (M, QS + KS): q shards first, then kv shards (kv shard 0 also writes rope).
@@ -497,7 +488,7 @@ def _finish(
             EPS,
             PARTS,
             QS,
-            8,
+            Q_VEC,
             BLOCK_Q,
             BLOCK_R,
             False,
@@ -536,9 +527,7 @@ def _finish(
 def _m32_indices(
     g: gl.constexpr, rows: gl.constexpr, cols: gl.constexpr, layout: gl.constexpr
 ):
-    gi = gl.arange(0, g, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
-    ri = gl.arange(0, rows, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
-    ci = gl.arange(0, cols, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
+    gi, ri, ci = _axes3(g, rows, cols, layout)
     return (gi[:, None, None], ri[None, :, None], ci[None, None, :])
 
 
@@ -556,15 +545,15 @@ def _m32_apply_record(record, zeros):
     x, w, sw = record
     ml: gl.constexpr = zeros.type.layout
     ad: gl.constexpr = gl.DotOperandLayout(0, ml, 16)
-    x = x.to(gl.float32)
-    scale = gl.maximum(gl.max(gl.abs(x), 2), 1e-10) * (1.0 / 448.0)
-    a = gl.convert_layout((x * gl.div_rn(1.0, scale)[:, :, None]).to(w.dtype), ad)
+    quantized, scale = _quantize_block(x.to(gl.float32), w.dtype)
+    a = gl.convert_layout(quantized, ad)
     sa = gl.convert_layout(scale, gl.SliceLayout(2, ml))
     return gl.amd.cdna4.mfma(a, w, zeros) * (sa * sw[:, None])[:, :, None]
 
 
 _m32_project_repr = make_kernel_repr(
-    "fused_mla_qkv_a_proj_rmsnorm_m32_project", ["M", "BN", "SPLIT", "CHAINS"]
+    "fused_mla_qkv_a_proj_rmsnorm_m32_project",
+    ["M", "BN", "SPLIT", "CHAINS", "FOLD_VEC", "FOLD_ROW_LANES", "FOLD_ORDER"],
 )
 
 
@@ -605,8 +594,7 @@ def _m32_project(
     gb, kb, nb = _m32_indices(CHAINS, 128, BN, bd)
     gs = gl.arange(0, CHAINS, gl.SliceLayout(1, gl.SliceLayout(2, ml)))
     ao = ra * SX + ka + ga * 128
-    wo = nb // 16 * K * 16 + kb // 32 * 512
-    wo += kb // 16 % 2 * 256 + nb % 16 * 16 + kb % 16 + gb * 2048
+    wo = _packed_offset(kb, nb, K, gb)
     W += ni * BN * K
     WS += ni * BN // 128 * (K // 128)
     offsets = (ao, wo, gs)
