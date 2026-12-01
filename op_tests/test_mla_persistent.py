@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -2087,6 +2088,9 @@ while time.time() < end:
 """
 
 
+@mock.patch.dict(
+    os.environ, {"AITER_MLA_USE_OPUS": "0", "AITER_ENABLE_EXPERIMENTAL": "0"}
+)
 def check_fp8_gqa32_q_kv_lds_reuse(calls: int = 3000) -> None:
     """gfx950 fp8 128-head decode with qlen 1 and 4 (qh32 qseqlen4 gqa32 kernel).
     The first KV prefetch overwrites LDS that still holds the tail of Q. Without
