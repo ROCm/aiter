@@ -39,7 +39,7 @@ def sparse_mla_pp_fwd_flydsl(
     uniform_topk: int | None = None,
     verify_csr: bool = True,
     mfma_transpose: bool = True,
-    q_lds: int = 3,
+    q_lds: int = 6,
     gather_split: int = 4,
     slp: bool = False,
     coalesce: bool = True,

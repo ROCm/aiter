@@ -139,7 +139,7 @@ def compile_sparse_mla_pp(
     skew=True,
     setprio=True,
     mfma_transpose=True,
-    q_lds=3,
+    q_lds=6,
     gather_split=4,
     slp=False,
     coalesce=True,
