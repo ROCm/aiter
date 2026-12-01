@@ -58,8 +58,6 @@ def cmdGenFunc_mha_fwd(ck_exclude: bool):
     fc_name="compile_mha_fwd",
     gen_func=cmdGenFunc_mha_fwd,
 )
-
-
 def compile_mha_fwd(ck_exclude: bool): ...
 
 
@@ -86,8 +84,6 @@ def cmdGenFunc_mha_bwd(ck_exclude: bool):
     fc_name="compile_mha_bwd",
     gen_func=cmdGenFunc_mha_bwd,
 )
-
-
 def compile_mha_bwd(ck_exclude: bool = False): ...
 
 
