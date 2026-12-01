@@ -40,9 +40,9 @@ For an arch in ``SCAN_ARCHS``, the sizes of a job's range that
 their launches stopped at their cache identity (:func:`identified_kernels`,
 nothing compiled), and one size per set of kernels not yet built is replayed
 for real. A runtime whose choices are not monotonic in the size needs that,
-as a gfx1250 GEMM's are: it fits cluster_m to the number of M tiles and
-specializes a ragged last tile, so M=5120 and M=6144 can request one kernel
-and M=5632 another.
+as a gfx1250 GEMM's are: its kernels follow M's tile counts (the heuristics'
+picks, the plain kernel where cluster_m fits to one workgroup), so two sizes
+that request one kernel can bound a size that requests another.
 
 Otherwise, where a job's two ends request different FlyDSL kernels, the sizes
 between them are bisected down to every size at which the runtime switches
@@ -90,6 +90,7 @@ from aiter.aot.flydsl.common import (
     replay_env,
     resolve_target_arch,
     run_jobs_parallel,
+    shared_worker_slots,
     worker_waves,
 )
 
@@ -566,30 +567,38 @@ def run(
     if not archs:
         return 0
     failed = 0
-    waves = worker_waves(get_max_workers(total), dict(target_of))
-    for wave in waves:
-        replays = []
-        for arch, share in wave.items():
-            command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
-            process_env = replay_env(arch, share)
-            process_env.update(env or {})
-            replays.append(subprocess.Popen(command, env=process_env))
-        failed += sum(replay.wait() != 0 for replay in replays)
+    workers = get_max_workers(total)
+    # The archs' pools share the budget worker by worker, so that an arch that
+    # finishes leaves its workers to the others.
+    with shared_worker_slots(workers):
+        for wave in worker_waves(workers, dict(target_of)):
+            replays = []
+            for arch, share in wave.items():
+                command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
+                process_env = replay_env(arch, share)
+                process_env.update(env or {})
+                replays.append(subprocess.Popen(command, env=process_env))
+            failed += sum(replay.wait() != 0 for replay in replays)
     return failed
 
 
-def run_default(module_name: str) -> int:
-    """Replay a module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
-    ``default_jobs()``), as ``setup.py``'s :func:`~.common.run_aot` does.
-    Returns the number of archs whose replay failed."""
+def default_replay(
+    module_name: str,
+) -> tuple[list, list[str], dict[str, str] | None]:
+    """A module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
+    ``default_jobs()``), with the ``argv`` and ``env`` of :func:`run` that
+    replay them."""
     module = importlib.import_module(module_name)
     csv_paths = [p for p in module.DEFAULT_CSVS if os.path.isfile(p)]
-    return run(
-        module_name,
-        _jobs(module, csv_paths, None),
-        ["--csv", *csv_paths] if csv_paths else [],
-        env=_child_env(module, csv_paths),
-    )
+    argv = ["--csv", *csv_paths] if csv_paths else []
+    return _jobs(module, csv_paths, None), argv, _child_env(module, csv_paths)
+
+
+def run_default(module_name: str) -> int:
+    """Replay a module's default jobs (:func:`default_replay`). Returns the
+    number of archs whose replay failed."""
+    jobs, argv, env = default_replay(module_name)
+    return run(module_name, jobs, argv, env=env)
 
 
 def _default_arch(module: Any) -> str:
