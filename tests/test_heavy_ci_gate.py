@@ -21,6 +21,7 @@ def _review(state, *, author="reviewer", commit_id=HEAD_SHA):
         "id": 1,
     }
 
+
 # `gh` is faked below, `jq` is not: the gate parses the event JSON with it. A
 # GitHub runner ships jq, which is also the only place this script runs for
 # real, so skipping here costs nothing there. Worth knowing that it costs
@@ -104,9 +105,7 @@ fi
             "GITHUB_REPOSITORY": "ROCm/aiter",
             "CI_GATE_PATHS_IGNORE": "docs/**",
             "FAKE_CHANGED_FILES": "\n".join(changed_files),
-            "FAKE_REVIEWS_JSONL": "\n".join(
-                json.dumps(review) for review in reviews
-            ),
+            "FAKE_REVIEWS_JSONL": "\n".join(json.dumps(review) for review in reviews),
             "FAKE_LIVE_HEAD_SHA": live_head_sha,
             "FAKE_PR_AUTHOR": pr_author,
             "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
@@ -186,9 +185,7 @@ def test_ignored_paths_only_does_not_run(tmp_path):
 
 
 def test_non_main_base_branch_does_not_run(tmp_path):
-    result = _run_gate(
-        tmp_path, base_ref="release/1.0", reviews=(_review("APPROVED"),)
-    )
+    result = _run_gate(tmp_path, base_ref="release/1.0", reviews=(_review("APPROVED"),))
 
     assert result["should_run"] == "false"
     assert result["reason"] == "non-main-base-branch"
