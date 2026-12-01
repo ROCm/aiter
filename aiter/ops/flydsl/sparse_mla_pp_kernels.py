@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import flydsl.expr as fx
 import torch
@@ -27,6 +28,17 @@ from aiter.ops.flydsl.sparse_mla_qblock_kernels import (
 __all__ = ["sparse_mla_pp_fwd_flydsl"]
 
 
+@lru_cache(maxsize=None)
+def _cu_count_of(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _cu_count(device: torch.device) -> int:
+    """CUs of the launch device: the kernel's tail split works on the grid's last partial round
+    of one WG per CU."""
+    return _cu_count_of(device.index if device.index is not None else torch.cuda.current_device())
+
+
 def sparse_mla_pp_fwd_flydsl(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -46,13 +58,14 @@ def sparse_mla_pp_fwd_flydsl(
     prefetch_depth: int = 1,
     q_read_at: int = 2,
     xcd_remap: bool = True,
-    gather_in_m: int = 4,
+    gather_in_m: int = 2,
     imm_gather: bool = True,
     pin_vt: bool = False,
     live_mask: bool = True,
     p_fma: bool = False,
     pack_ahead: int = 0,
     pack_in_v: bool = True,
+    tail_split: bool = True,
 ):
     """Same contract as sparse_mla_one_query_fwd_flydsl; topk must be a multiple of 32."""
     _require_gfx942()
@@ -85,6 +98,8 @@ def sparse_mla_pp_fwd_flydsl(
         p_fma=bool(p_fma),
         pack_ahead=int(pack_ahead),
         pack_in_v=bool(pack_in_v),
+        tail_split=bool(tail_split),
+        n_cu=_cu_count(q.device),
     )
     n_tiles = -(-n_tok // TOKENS_PER_WG)
     idx = flat.to(dtype=torch.int32).contiguous()

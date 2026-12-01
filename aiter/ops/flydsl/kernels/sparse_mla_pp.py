@@ -70,6 +70,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 NWAVE = 8
 TOKENS_PER_WG = 4
 N_XCD = 8
+N_CU = 304  # default CU count (MI300X / MI325X: 8 XCDs x 38 CUs); the wrapper passes the device's
 BLOCK_THREADS = NWAVE * WAVE
 BLOCK_K = 16
 HALF = HEAD_DIM // 2
@@ -147,13 +148,15 @@ def compile_sparse_mla_pp(
     prefetch_depth=1,
     q_read_at=2,
     xcd_remap=True,
-    gather_in_m=4,
+    gather_in_m=2,
     imm_gather=True,
     pin_vt=False,
     live_mask=True,
     p_fma=False,
     pack_ahead=0,
     pack_in_v=True,
+    tail_split=True,
+    n_cu=N_CU,
 ):
     """Launcher of the ping-pong kernel; grid = ceil(T / TOKENS_PER_WG) workgroups.
 
@@ -203,6 +206,9 @@ def compile_sparse_mla_pp(
     PD = int(prefetch_depth)
     # tokens -> XCD-contiguous: concurrent WGs on one XCD (one L2) take adjacent tokens
     XCD_REMAP = bool(xcd_remap)
+    TAIL_SPLIT = bool(tail_split)
+    # one 8-wave WG per CU: the tail split acts on the grid's last partial round of n_cu WGs
+    N_CU_B = int(n_cu)
     # gather_in_m: pairs 0 .. GM-1 of the next tile's gather are issued in M, each right after
     # the ds_bpermute that drains its register (one load per few MFMAs, from both groups);
     # the rest stay spread through V's softmax
@@ -265,6 +271,8 @@ def compile_sparse_mla_pp(
         + ("" if PACK_V or not MFMA_T or PACK_AHEAD else "_nopackv")
         + ("" if LIVE_MASK else "_nolive")
         + ("_pfma" if P_FMA else "")
+        + ("" if TAIL_SPLIT else "_notail")
+        + ("" if N_CU_B == N_CU else f"_cu{N_CU_B}")
     )
     BIG = 1 << 24
     CHUNKS = HEAD_DIM // VEC
@@ -334,22 +342,58 @@ def compile_sparse_mla_pp(
         else:
             ld_row, ld_chunk = lane_row, lane_g
         block = fx.Int32(gpu.block_id("x"))
+        # ---- tail split: the last (partial) grid round's tiles become 2 WGs each, every WG
+        # 2 tokens with each token's KV range halved over 2 slots (slot // 2), merged in LDS
+        nt_all = fx.get_(
+            fx.idx2crd(
+                fx.Int32(n_tok) + fx.Int32(TOKENS_PER_WG - 1),
+                _colmajor(TOKENS_PER_WG, BIG),
+            ),
+            1,
+        ).unpack()
+        rc = fx.idx2crd(nt_all, _colmajor(N_CU_B, BIG))
+        n_full = fx.get_(rc, 1).unpack() * fx.Int32(N_CU_B)
+        n_tail = fx.get_(rc, 0).unpack()
+        nkc = fx.idx2crd(fx.Int32(n_unique) + fx.Int32(BLOCK_K - 1), _colmajor(BLOCK_K, BIG))
+        n_kt_e = fx.get_(nkc, 1).unpack()
+        k4 = fx.idx2crd(n_kt_e, _colmajor(4, BIG))
+        can_split = (
+            (n_full > fx.Int32(0))
+            & (n_tail * fx.Int32(2) <= fx.Int32(N_CU_B))
+            & (fx.get_(k4, 0).unpack() == fx.Int32(0))
+            & (n_kt_e >= fx.Int32(8))
+        )
+        if const_expr(TAIL_SPLIT):
+            is_split = can_split & (block >= n_full)
+        else:
+            is_split = block < fx.Int32(0)
+        kpart = fx.get_(fx.idx2crd(slot, _colmajor(2, 2)), 1).unpack()
+        tk = fx.get_(fx.idx2crd(slot, _colmajor(2, 2)), 0).unpack()
+        if const_expr(TAIL_SPLIT):
+            n_tiles_x = is_split.select(
+                n_tail * fx.Int32(2), can_split.select(n_full, nt_all)
+            )
+        else:
+            n_tiles_x = nt_all
+        blk_x = is_split.select(block - n_full, block)
+        block = blk_x
         if const_expr(XCD_REMAP):
             # workgroups go round-robin over the XCDs (XCD = block % N_XCD): give XCD x the
             # contiguous tiles [x q + min(x, r), +q + (x < r)), q, r = divmod(n_tiles, N_XCD)
-            n_tiles = fx.get_(
-                fx.idx2crd(
-                    fx.Int32(n_tok) + fx.Int32(TOKENS_PER_WG - 1),
-                    _colmajor(TOKENS_PER_WG, BIG),
-                ),
-                1,
-            ).unpack()
+            # full WGs: the n_full whole-round tiles (or all tiles); split WGs: 2 n_tail
+            n_tiles = n_tiles_x
             nc = fx.idx2crd(n_tiles, _colmajor(N_XCD, BIG))
             xcd_r, xcd_q = fx.get_(nc, 0).unpack(), fx.get_(nc, 1).unpack()
             bc = fx.idx2crd(block, _colmajor(N_XCD, BIG))
             xcd, xcd_i = fx.get_(bc, 0).unpack(), fx.get_(bc, 1).unpack()
             block = xcd * xcd_q + (xcd < xcd_r).select(xcd, xcd_r) + xcd_i
-        t_idx = fx.get_scalar(fx.crd2idx((slot, block), _colmajor(TOKENS_PER_WG, BIG)))
+        t_idx_f = fx.get_scalar(fx.crd2idx((slot, block), _colmajor(TOKENS_PER_WG, BIG)))
+        t_idx_s = n_full * fx.Int32(TOKENS_PER_WG) + block * fx.Int32(2) + tk
+        t_idx = is_split.select(t_idx_s, t_idx_f)
+        n_loop = is_split.select(fx.get_(fx.idx2crd(n_kt_e, _colmajor(2, BIG)), 1).unpack(), n_kt_e)
+        k_base = (is_split & (kpart == fx.Int32(1))).select(fx.Int32(1), fx.Int32(0))
+        k_mul = is_split.select(fx.Int32(2), fx.Int32(1))
+        is_sec = is_split & (kpart == fx.Int32(1))
         n_tok_i = fx.Int32(n_tok)
         live = t_idx < n_tok_i
         q_row = live.select(t_idx, fx.Int32(0))
@@ -458,7 +502,7 @@ def compile_sparse_mla_pp(
                 q_park[warp, pr - Q_REG, lane, None].store(fx.Vector(raw))
 
         def _load_idx(kt):
-            kt = (kt < n_kt).select(kt, fx.Int32(0))
+            kt = (kt < n_loop).select(kt, fx.Int32(0)) * k_mul + k_base
             off = fx.get_scalar(fx.crd2idx(((0, 0), (q_row, kt)), idx_tiles))
             atom = fx.atom_set_value(idx_atom, "soffset", off)
             r = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
@@ -850,7 +894,7 @@ def compile_sparse_mla_pp(
             return [m_i, l_i, p_b] + idxs + acc + vt + [v for bb in bufs for v in bb]
 
         loop_init = [m_i, l_i, p_b, idx0, idx1] + acc + vt + [v for bb in bufs for v in bb]
-        last = n_kt - fx.Int32(2)
+        last = n_loop - fx.Int32(2)
         for kt, state in range(fx.Int32(0), last, fx.Int32(2), init=loop_init):
             results = yield _trip(fx.Int32(kt), state, (True, True))
         m_i, l_i, p_b, _idxs, acc, vt, _bufs = _unflat(
@@ -861,6 +905,58 @@ def compile_sparse_mla_pp(
         if const_expr(SKEW):  # noqa: SIM102
             if not is_g0:
                 _phase_barrier()
+
+        if const_expr(TAIL_SPLIT):
+            # merge the two KV halves of a split token: the secondary slot (2, 3) of D-half h
+            # parks m, l and acc (fp32 bits as bf16 pairs) in the Q-park LDS, the primary
+            # merges. One pass per D-half: 2 writers x 17 slots of [64 lanes][16 B].
+            NSL = N_ACC + 1
+            mrg = storage.q.view(_rowmajor(NWAVE * max(1, Q_LDS), WAVE, VEC))
+            for h in range_constexpr(2):
+                gpu.barrier()
+                if is_sec & (half == fx.Int32(h)):
+                    for i in range_constexpr(N_ACC):
+                        mrg[tk * fx.Int32(NSL) + fx.Int32(i), lane, None].store(
+                            fx.Vector(acc[i]).bitcast(fx.BFloat16)
+                        )
+                    ml = fx.Vector.from_elements(
+                        [m_i, l_i, m_i, l_i], fx.Float32
+                    ).bitcast(fx.BFloat16)
+                    mrg[tk * fx.Int32(NSL) + fx.Int32(N_ACC), lane, None].store(ml)
+                gpu.barrier()
+                rd = is_split & (kpart == fx.Int32(0)) & (half == fx.Int32(h))
+                ml1 = fx.Vector(
+                    mrg[tk * fx.Int32(NSL) + fx.Int32(N_ACC), lane, None].load()
+                ).bitcast(fx.Float32)
+                m1 = rd.select(fx.Float32(ml1[0]), neg_inf)
+                l1 = rd.select(fx.Float32(ml1[1]), zero_f)
+                m_n = (m1 > m_i).select(m1, m_i)
+                a0 = (m_i == neg_inf).select(zero_f, _exp2((m_i - m_n) * qk_scale))
+                a1 = (m1 == neg_inf).select(zero_f, _exp2((m1 - m_n) * qk_scale))
+                a0 = rd.select(a0, one_f)
+                a1 = rd.select(a1, zero_f)
+                l_i = l_i * a0 + l1 * a1
+                new_acc = []
+                for i in range_constexpr(N_ACC):
+                    o = fx.Vector(
+                        mrg[tk * fx.Int32(NSL) + fx.Int32(i), lane, None].load()
+                    ).bitcast(fx.Float32)
+                    a = fx.Vector(acc[i])
+                    new_acc.append(
+                        fx.Vector.from_elements(
+                            [
+                                rd.select(
+                                    fx.Float32(a[e]) * a0 + fx.Float32(o[e]) * a1,
+                                    fx.Float32(a[e]),
+                                )
+                                for e in range_constexpr(4)
+                            ],
+                            fx.Float32,
+                        )
+                    )
+                acc = new_acc
+                m_i = rd.select(m_n, m_i)
+            live = is_sec.select(t_idx < fx.Int32(0), live)
 
         for sh in head_xor:
             l_i = l_i + l_i.shuffle_xor(sh, WAVE)
@@ -917,10 +1013,25 @@ def compile_sparse_mla_pp(
         n_tiles: fx.Int32,
         stream: fx.Stream,
     ):
+        g = n_tiles
+        if const_expr(TAIL_SPLIT):
+            rc = fx.idx2crd(fx.Int32(n_tiles), _colmajor(N_CU_B, BIG))
+            n_full = fx.get_(rc, 1).unpack() * fx.Int32(N_CU_B)
+            n_tail = fx.get_(rc, 0).unpack()
+            nkc = fx.idx2crd(fx.Int32(n_unique) + fx.Int32(BLOCK_K - 1), _colmajor(BLOCK_K, BIG))
+            n_kt_e = fx.get_(nkc, 1).unpack()
+            k4 = fx.idx2crd(n_kt_e, _colmajor(4, BIG))
+            can_split = (
+                (n_full > fx.Int32(0))
+                & (n_tail * fx.Int32(2) <= fx.Int32(N_CU_B))
+                & (fx.get_(k4, 0).unpack() == fx.Int32(0))
+                & (n_kt_e >= fx.Int32(8))
+            )
+            g = fx.Int32(n_tiles) + can_split.select(n_tail, fx.Int32(0))
         sparse_mla_pp_kernel(
             q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr
         ).launch(
-            grid=(fx.Int64(n_tiles), 1, 1),
+            grid=(fx.Int64(g), 1, 1),
             block=(BLOCK_THREADS, 1, 1),
             stream=stream,
         )
