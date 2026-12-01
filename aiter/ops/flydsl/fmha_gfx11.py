@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from contextlib import nullcontext
 from functools import lru_cache
 
 import torch
@@ -249,15 +250,22 @@ def flash_attn_func_gfx11(
         batch=batch,
         causal=causal,
     )
-    with torch.cuda.device(q.device.index):
+    # A call on the current stream of the current device needs no device or
+    # stream switch and no record_stream: the output is allocated and the
+    # kernel launched on that same stream. The two context managers cost about
+    # as much host time as the kernel takes on a 256-token call, so they are
+    # entered only for an explicit stream or a tensor on another device.
+    own_stream = stream is None and q.device.index == torch.cuda.current_device()
+    with nullcontext() if own_stream else torch.cuda.device(q.device.index):
         launch_stream = (
             stream if stream is not None else torch.cuda.current_stream(q.device)
         )
-        with torch.cuda.stream(launch_stream):
-            for tensor in (q, k, v):
-                tensor.record_stream(launch_stream)
-            if out is not None:
-                out.record_stream(launch_stream)
+        with nullcontext() if own_stream else torch.cuda.stream(launch_stream):
+            if not own_stream:
+                for tensor in (q, k, v):
+                    tensor.record_stream(launch_stream)
+                if out is not None:
+                    out.record_stream(launch_stream)
 
             # Plain BSHD and packed views (e.g. qkv[:, :, i] of [B, S, 3, H, D])
             # are read in place; anything else is copied. .contiguous() returns
