@@ -335,7 +335,8 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
-    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False):
+    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
+    stage_rows=None):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -366,6 +367,9 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     ``route_i8`` (epi_lean): offset int8 row values instead of E4M3.
     ``wide_bf16`` (dynamic, no lean / tok_off): when ``fp8_rows`` is 0 the BF16 rows are stored by
     _scatter_bf16_rows_wide (every lane, several rows per store) instead of one row per wave store.
+    ``stage_rows = (rank, row0)`` (per-wave rows only): a row for another rank goes to row ``row0 + row`` of
+    its ``meta.peer`` entry (the caller points those at this unit's rows of a rank-local staging buffer) instead of
+    the destination's (token, top-k slot) row.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
     """
@@ -400,6 +404,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert not route_i8 or epi_lean
     assert scale_stage is None or quant_fp8
     assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)
+    assert stage_rows is None or (lean < 2 and tok_off is None and not wide_bf16)
 
     def store_peer(peer_base, byte_off, value, elem, unit_elems, cache_modifier):
         # elem_view_stores: units overlap at element stride, so the index counts elements, not units.
@@ -496,6 +501,8 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             else:
                 peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
             slot = dest_lid * fx.Int32(topk) + s
+            if const_expr(stage_rows is not None):
+                slot = (dest_pe == stage_rows[0]).select(slot, row + fx.Int32(stage_rows[1]))
             row_base = slot * fx.Int32(token_nbytes)
             if const_expr(not dynamic):
                 row_off = row_base + n_block_idx * fx.Int32(BN * out_elem_bytes)
