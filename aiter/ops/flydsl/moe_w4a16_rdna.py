@@ -513,6 +513,18 @@ def topk_weighted_sum(
     _topk_sum(out, rows, topk_weights, topk_ids)
 
 
+def _row_path_max_tokens(N: int) -> int:
+    """Most tokens the row and top-k-sum kernels take before the grouped
+    GEMM is faster. Measured on a gfx1150 Radeon 890M at 2.2 GHz (hidden
+    2048/2816, top 8): the grouped GEMM wins from 4 tokens at intermediate
+    sizes 704 and 768 (3-5% at 4 tokens, 2-10% at 5), while at 512 the row
+    path stays 0-17% faster up to 5 tokens. Other sizes above 512 are
+    assumed to follow 704/768."""
+    if N > 512 and get_gfx_runtime() == "gfx1150":
+        return 3
+    return ROW_PATH_MAX_TOKENS
+
+
 def flydsl_rdna_moe_path(
     M: int, K: int, N: int, top_k: int, group_size: int, weights_dtype
 ) -> str:
@@ -520,7 +532,7 @@ def flydsl_rdna_moe_path(
     the top-k sum), ``"row"`` (row GEMMs, ``topk_weighted_sum``) or
     ``"grouped"``. The row and reduce kernels need their operands in LDS."""
     lds = lds_capacity_bytes()
-    if M > ROW_PATH_MAX_TOKENS or row_lds_bytes(K, group_size) > lds:
+    if M > _row_path_max_tokens(N) or row_lds_bytes(K, group_size) > lds:
         return "grouped"
     if (
         top_k <= MAX_REDUCE_ROWS
