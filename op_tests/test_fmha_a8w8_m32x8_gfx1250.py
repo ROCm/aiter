@@ -166,6 +166,30 @@ def test_cached_prefix_chunks_carry(cached, new):
         row += n
 
 
+@pytest.mark.parametrize("persistent", ["1", "0"])
+def test_carry_state_far_above_chunk(persistent, monkeypatch):
+    """carry_state when the running LSE sits 60..120 nats above the chunk's (large logits,
+    e.g. a QK-clipped model, earlier chunks hold the row's real match): the result is the
+    running state, with no NaN. The 4096-row sequence makes the launch pick the 256-row
+    m-tile (the persistent kernel's), and the 300-row one with 32K keys has few enough
+    units that the persistent launch cuts its keys into parts."""
+    monkeypatch.setenv("AITER_FMHA_A8W8_PERSISTENT", persistent)
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    lq, lk = [4096, 300], [512, 32768]
+    k = torch.randn(sum(lk), H, DQK, device="cuda", generator=gen).to(FP8)
+    v = torch.randn(sum(lk), H, DV, device="cuda", generator=gen).to(FP8)
+    q = torch.randn(sum(lq), H, DQK, device="cuda", generator=gen).to(FP8)
+    _, chunk_lse = _call(q, k, v, lq, lk, causal=False)
+    gap = torch.cat([torch.linspace(60.0, 120.0, n, device="cuda") for n in lq])[None]
+    o_old = torch.randn(sum(lq), H, DV, device="cuda", generator=gen).to(torch.bfloat16)
+    lse_old = (chunk_lse + gap).contiguous()
+    o, lse = o_old.clone(), lse_old.clone()
+    _call(q, k, v, lq, lk, False, out=o, lse=lse, carry_state=True)
+    assert not torch.isnan(o).any() and not torch.isnan(lse).any()
+    assert _rel(o, o_old.float()) < 1e-2
+    assert float((lse - lse_old).abs().max()) < 1e-3
+
+
 def test_cached_prefix_single_pass_causal():
     """One bottom-right causal call over cached + new keys (the single-pass path)."""
     gen = torch.Generator(device="cuda").manual_seed(5)
