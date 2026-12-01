@@ -71,6 +71,14 @@ and the kernel's own `should_skip(config)` in `kernels.py` (what the kernel asse
 counts its wrapper clamps so they would only repeat another candidate). Every rule returns True
 to reject. If the kernel rejects every tile that fits the shape (a kernel that needs 64-row tiles
 at M=16), block sizes above the shape are allowed for that M and the plan says so.
+Each shape is also classified against the arch's ridge point (`bound_class` in `space.py`):
+arithmetic intensity, GEMM FLOPs / (A + B bytes at the kernel's element widths + a 16-bit C),
+against peak TFLOPS of the wider operand / HBM TB/s (`PEAKS`). Only clear cases count: compute
+bound at `RIDGE_MARGIN` (2) x the ridge or more, memory bound at half of it or less; a shape near
+the ridge keeps the full space. A compute-bound shape sweeps only BLOCK_SIZE_M/N of 128 or more,
+BLOCK_SIZE_K of 32 or more (never above what the shape allows), num_warps 4 and 8,
+waves_per_eu 1 and 2, and no split-K (NUM_KSPLIT 1). A memory-bound shape keeps the full space.
+The plan prints the class. kpack is pinned outside gfx942: it has no effect on gfx950 and gfx1250.
 There are no command-line overrides: edit the table. A one-value list pins a key. Keys the wrapper
 never reads (`ignored_keys` in the spec) and `matrix_instr_nonkdim`/`kpack` under gluon stay at
 their `DEFAULT.json` value. The driver prints the candidates per key, the config count and an ETA

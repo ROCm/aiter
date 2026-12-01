@@ -60,6 +60,22 @@ TRITON_ONLY_KEYS = {"matrix_instr_nonkdim", "kpack"}
 # spec.vector_tiles sweeps them.
 MIN_DOT_TILE = 8
 
+# Dense peaks per arch: HBM TB/s and TFLOPS by operand width in bits. They set the ridge point
+# (FLOPs per byte) that classifies a shape as compute bound or memory bound.
+PEAKS = {
+    "gfx1250": {"hbm_tbps": 17.0, "tflops": {16: 2000.0, 8: 6000.0, 4: 12000.0}},
+    "gfx950": {"hbm_tbps": 8.0, "tflops": {16: 2500.0, 8: 5000.0, 4: 10000.0}},
+    "gfx942": {"hbm_tbps": 5.3, "tflops": {16: 1307.0, 8: 2615.0}},
+}
+# Only the clear cases are classified: compute bound at RIDGE_MARGIN x the ridge or more,
+# memory bound at 1 / RIDGE_MARGIN of it or less. A shape near the ridge keeps the full space.
+RIDGE_MARGIN = 2.0
+# What a compute-bound shape sweeps: large tiles, 4 or 8 warps, low waves_per_eu, no split-K.
+COMPUTE_BOUND_MIN_BLOCK_MN = 128
+COMPUTE_BOUND_MIN_BLOCK_K = 32
+COMPUTE_BOUND_NUM_WARPS = (4, 8)
+COMPUTE_BOUND_MAX_WAVES_PER_EU = 2
+
 
 class UnknownConfigKey(Exception):
     pass
@@ -120,7 +136,30 @@ def default_values(spec, backend, M, keys, buckets, cu_num=None):
     return values
 
 
-def candidate_values(spec, backend, keys, defaults, default_path):
+def bound_class(spec, shape, arch):
+    """'compute' or 'memory' for a shape far from the ridge point, else None.
+
+    Arithmetic intensity is the GEMM FLOPs over the bytes of A, B (at the kernel's element
+    widths, spec.bits) and a 16-bit C. The peak TFLOPS is the one of the wider operand; for an
+    unknown arch or width the shape is not classified.
+    """
+    peaks = PEAKS.get(arch.removesuffix("-strict"))
+    width = max(spec.bits)
+    if peaks is None or width not in peaks["tflops"]:
+        return None
+    B, M, N, K = shape.get("B", 1), shape["M"], shape["N"], shape["K"]
+    flops = 2.0 * B * M * N * K
+    nbytes = B * (M * K * spec.bits[0] + N * K * spec.bits[1] + M * N * 16) / 8
+    ridge = peaks["tflops"][width] / peaks["hbm_tbps"]  # FLOPs per byte
+    intensity = flops / nbytes
+    if intensity >= RIDGE_MARGIN * ridge:
+        return "compute"
+    if intensity <= ridge / RIDGE_MARGIN:
+        return "memory"
+    return None
+
+
+def candidate_values(spec, backend, arch, keys, defaults, default_path):
     """Candidate list per key. A one-element list means the key is pinned (not swept)."""
     values, pinned = {}, []
     for key in keys:
@@ -138,7 +177,9 @@ def candidate_values(spec, backend, keys, defaults, default_path):
         gluon_never_reads = backend == "gluon" and (
             key in spec.gluon_ignored_keys or name in TRITON_ONLY_KEYS
         )
-        if gluon_never_reads:
+        # kpack has an effect on gfx942 only: Triton ignores it on gfx950, gfx1250 has none
+        kpack_no_effect = name == "kpack" and arch != "gfx942"
+        if gluon_never_reads or kpack_no_effect:
             candidates = [
                 defaults[key]
             ]  # sweeping it would only repeat the same kernel
@@ -148,16 +189,21 @@ def candidate_values(spec, backend, keys, defaults, default_path):
     return values, pinned
 
 
-def filter_by_shape(key, values, shape, backend, allow_oversized_tiles):
+def filter_by_shape(key, values, shape, backend, allow_oversized_tiles, bound):
     """Drop values the shape makes pointless; always keep at least one.
 
     Block sizes above the next power of two of their dimension are dropped unless
-    allow_oversized_tiles; NUM_KSPLIT values that do not divide K are always dropped.
+    allow_oversized_tiles (K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
+    elements). NUM_KSPLIT values that do not divide K are always dropped. A compute-bound shape
+    (bound_class) keeps only large tiles, 4 or 8 warps, low waves_per_eu and no split-K.
     """
     name = ALIASES.get(key, key)
     M, N, K = shape["M"], shape["N"], shape["K"]
+    compute_bound = bound == "compute"
     if name == "NUM_KSPLIT":
         kept = [v for v in values if K % v == 0]
+        if compute_bound:
+            kept = [v for v in kept if v == 1]  # no split-K for a compute-bound shape
     elif name in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"):
         if name == "BLOCK_SIZE_M" and backend == "gluon":
             values = [
@@ -169,6 +215,19 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles):
             if allow_oversized_tiles
             else [v for v in values if v <= next_pow2(dim)]
         )
+        if compute_bound:
+            smallest = (
+                COMPUTE_BOUND_MIN_BLOCK_K
+                if name == "BLOCK_SIZE_K"
+                else COMPUTE_BOUND_MIN_BLOCK_MN
+            )
+            # never above the largest tile the dimension allows
+            smallest = min(smallest, max(kept or values))
+            kept = [v for v in kept if v >= smallest]
+    elif name == "num_warps" and compute_bound:
+        kept = [v for v in values if v in COMPUTE_BOUND_NUM_WARPS]
+    elif name == "waves_per_eu" and compute_bound:
+        kept = [v for v in values if v <= COMPUTE_BOUND_MAX_WAVES_PER_EU]
     else:
         return values
     return kept or [min(values)]
@@ -259,14 +318,15 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
     cu_num picks the tree whose DEFAULT.json gives the keys (config_tree)."""
     keys, buckets, default_path = load_defaults(spec, backend, cu_num)
     defaults = default_values(spec, backend, shape["M"], keys, buckets, cu_num)
-    values, pinned = candidate_values(spec, backend, keys, defaults, default_path)
+    values, pinned = candidate_values(spec, backend, arch, keys, defaults, default_path)
+    bound = bound_class(spec, shape, arch)
 
     def shape_filtered(allow_oversized_tiles):
         return {
             k: (
                 v
                 if k in pinned
-                else filter_by_shape(k, v, shape, backend, allow_oversized_tiles)
+                else filter_by_shape(k, v, shape, backend, allow_oversized_tiles, bound)
             )
             for k, v in values.items()
         }
@@ -307,6 +367,7 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
         "pinned": pinned,
         "candidate_values": shape_filtered_values,
         "oversized_tiles_allowed": allow_oversized_tiles,
+        "bound": bound,
         "raw": math.prod(len(v) for v in shape_filtered_values.values()),
         "skipped": skipped,
         "final": len(configs),

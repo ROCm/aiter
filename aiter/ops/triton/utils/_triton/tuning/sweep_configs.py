@@ -184,6 +184,10 @@ def print_plan(plan_, shape):
     )
     for key, values in plan_["candidate_values"].items():
         print(f"  {key}: {values}" + ("  (pinned)" if key in plan_["pinned"] else ""))
+    if plan_.get("bound"):
+        print(
+            f"  {plan_['bound']} bound: the space.py {plan_['bound']}-bound rules apply"
+        )
     if plan_["oversized_tiles_allowed"]:
         print(
             "  the kernel rejects every tile that fits the shape: block sizes above the shape are allowed"
