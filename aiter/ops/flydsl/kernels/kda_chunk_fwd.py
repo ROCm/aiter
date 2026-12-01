@@ -245,6 +245,18 @@ def lds_ld4(view4, i, num=fx.Float32):
     return fx.Vector(frag.load())
 
 
+def _pk_bf16x4(v):
+    """fp32x4 -> bf16x4 (RNE) as an MFMA operand (i16x4), converted in pairs:
+    `v.to(BF).bitcast(I16)` converts element by element and repacks."""
+    words = [
+        fx.Vector.from_elements([v[2 * i], v[2 * i + 1]], dtype=fx.Float32)
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)[0]
+        for i in range(2)
+    ]
+    return fx.Vector.from_elements(words, dtype=fx.Int32).bitcast(fx.Int16)
+
+
 def _bf4(vals):
     return fx.Vector.from_elements(
         [fx.Float32(x).to(fx.BFloat16) for x in vals], dtype=fx.BFloat16
@@ -2569,7 +2581,7 @@ def compile_recurrence16(
         def solve(buf, t0, ti, s_, v_):
             """v_new_I (bf16, masked) of the run with state ``s_``; ``v_`` None
             for the A run (v = 0)."""
-            sb = [s_[ks].to(BF).bitcast(I16) for ks in range_constexpr(NS)]
+            sb = [_pk_bf16x4(s_[ks]) for ks in range_constexpr(NS)]
             acc = zeros4()
             for ks in range_constexpr(NS):
                 acc = mfma(lload4(buf + a_w + (ti * 16 * LQ + ks * 16) * 2), sb[ks], acc)
@@ -2589,16 +2601,16 @@ def compile_recurrence16(
             )
             xs = mfma(
                 lload4(buf + MX_OFF + a_d + ti * 16 * LD * 2),
-                rr.to(BF).bitcast(I16),
+                _pk_bf16x4(rr),
                 zeros4(),
             )
-            gated = fx.Vector.from_elements(
+            gated = _pk_bf16x4(fx.Vector.from_elements(
                 [
                     (t0 + ti * 16 + l4 * 4 + p < T_loc).select(xs[p], fx.Float32(0.0))
                     for p in range(4)
                 ],
                 dtype=fx.Float32,
-            ).to(BF).bitcast(I16)
+            ))
             return sb, gated
 
         def advance(buf, ti, s_, gated):
