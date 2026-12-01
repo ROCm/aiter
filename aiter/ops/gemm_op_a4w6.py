@@ -260,7 +260,9 @@ def gemm_a4w6(
     if float(alpha) != 1.0:
         raise ValueError("gemm_a4w6 currently supports only alpha=1.0")
     if M < 0 or N <= 0 or K <= 0:
-        raise ValueError(f"gemm_a4w6 requires positive N, K and non-negative M, got {(M, N, K)}")
+        raise ValueError(
+            f"gemm_a4w6 requires positive N, K and non-negative M, got {(M, N, K)}"
+        )
     if M == 0:
         # No rows to compute -- e.g. the dummy step an idle data-parallel rank
         # runs to stay in its group's collectives. Answer before the tuned
