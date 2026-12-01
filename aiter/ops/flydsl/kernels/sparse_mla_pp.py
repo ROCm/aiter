@@ -34,16 +34,12 @@ from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import fly as fly_dialect
-from flydsl._mlir.dialects import llvm as _llvm
-from flydsl.expr import arith, const_expr, gpu, range_constexpr
-from flydsl.expr.typing import T
-
-from aiter.ops.flydsl.kernels.kernels_common import LOG2E, pin_i32
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
+from flydsl.expr import const_expr, gpu, range_constexpr
 
 WAVE = 64
 NUM_HEADS = 16
@@ -66,13 +62,6 @@ IDX_AHEAD = 3  # index loads run this many tiles ahead of their M phase
 T_BATCH = 2  # QK pairs transposed per batch, packed before the next batch issues
 
 
-def _mfma_ssa(mma, a, b, acc):
-    out = fly_dialect.mma_atom_call_ssa(
-        [fx.Vector.make_type(4, fx.Float32)], mma, a, b, acc
-    )
-    return fx.Vector(out[0] if isinstance(out, (list, tuple)) else out)
-
-
 def _elem(acc4, i):
     return fx.Vector(acc4)[i]
 
@@ -82,7 +71,8 @@ def _zero4():
 
 
 def _exp2(x):
-    return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, x.ir_value()))
+    # approximate (afn): v_exp_f32 alone, also under the sink epilogue's fastmath(none)
+    return fx.Float32(fx.exp2(x, fastmath=fx.FastMathFlags.afn))
 
 
 def _to_bf16(v):
@@ -146,16 +136,6 @@ def _phase_barrier():
     fx.rocdl.sched_barrier(0)
     fx.rocdl.s_barrier()
     fx.rocdl.sched_barrier(0)
-
-
-def _pin_here(v):
-    """v out of an empty side-effecting asm: LLVM can neither sink its producer past it
-    nor move it across barriers. No fx op pins a value in place."""
-    return fx.Int32(
-        _llvm.inline_asm(
-            T.i32, [fx.Int32(v).ir_value()], "", "=v,0", has_side_effects=True
-        )
-    )
 
 
 def _bp_mfma_schedule(pv_blocks, qk_pairs, halves):
@@ -259,7 +239,10 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
         tid = fx.Int32(gpu.thread_id("x"))
         tc = fx.idx2crd(tid, _colmajor(WAVE, NWAVE))
         lane = fx.get_(tc, 0).unpack()
-        warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.get_(tc, 1).unpack()))
+        # rocdl.readfirstlane: FlyDSL has no typed wave-uniform value; the wave index in an SGPR
+        warp = fx.Int32(
+            fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.get_(tc, 1).unpack())
+        )
         wc = fx.idx2crd(
             warp, _colmajor(2, TOKENS_PER_WG)
         )  # wave -> (D-half, token slot)
@@ -271,13 +254,11 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
         lane_g = fx.get_(lc, 1).unpack()
         head_xor = [_py(fx.crd2idx((0, b), lanes)) for b in (1, 2)]
         # gather lane order: row = lane // 4, 16-B chunk = lane % 4. MFMA lane (r, g) takes
-        # load lane 4 r + g; ds_bpermute addresses are bytes.
+        # load lane 4 r + g.
         lc_ld = fx.idx2crd(lane, _colmajor(4, 16))
         ld_chunk = fx.get_(lc_ld, 0).unpack()
         ld_row = fx.get_(lc_ld, 1).unpack()
-        perm_addr = fx.get_scalar(
-            fx.crd2idx((lane_g, lane_row), _colmajor(4, 16))
-        ) * fx.Int32(4)
+        perm_lane = fx.get_scalar(fx.crd2idx((lane_g, lane_row), _colmajor(4, 16)))
 
         # ---- workgroup -> tokens. Whole rounds: 4 tokens per WG. Tail split: 2 tokens,
         # slot = (token tk, KV part kpart); part p walks tiles 2 kt + p.
@@ -321,6 +302,10 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
             t_idx, fx.Int32(0)
         )  # dead tokens read token 0, store nothing
         is_g0 = warp < fx.Int32(NWAVE // 2)
+        # 0 at run time (n_tok >= 0) that the compiler cannot prove: see _pack_vt
+        rt_zero = fx.Int32(
+            fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(n_tok) >> fx.Int32(31))
+        )
 
         # ---- global views (elements)
         q_g = fx.make_view(
@@ -348,16 +333,15 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
         frag_ty = fx.Vector.make_type(4, fx.Int32)
 
         def _row_loader(idx_v):
-            """pr -> the lane's 16 B of pair pr of row idx_v: one opaque VGPR base per row
-            (so LLVM cannot fold a pair offset back into it) and the 64-B pair offset in
-            the buffer_load immediate. The buffer copy atom has no immediate offset."""
-            base = pin_i32(idx_v * fx.Int32(HEAD_DIM * 2) + lane_bytes)
+            """pr -> the lane's 16 B of pair pr of row idx_v: one VGPR base per row and the
+            64-B pair offset in the buffer_load immediate (no per-load address VALU).
+            rocdl.raw_ptr_buffer_load: the buffer copy atom has no immediate offset."""
+            base = idx_v * fx.Int32(HEAD_DIM * 2) + lane_bytes
 
             def load(pr):
                 off = _py(fx.crd2idx((0, pr, 0), g_chunks)) * VEC * 2
                 raw = fx.rocdl.raw_ptr_buffer_load(
-                    frag_ty, kv_rsrc, (base + fx.Int32(off)).ir_value(),
-                    fx.Int32(0).ir_value(), aux=0,
+                    frag_ty, kv_rsrc, base + fx.Int32(off), fx.Int32(0), aux=0,
                 )  # fmt: skip
                 return fx.Vector(raw).bitcast(fx.BFloat16)
 
@@ -384,10 +368,21 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
         part_own = own_ptr.view(part_l)
 
         qk_scale = fx.Float32(scale) * fx.Float32(LOG2E)
-        neg_inf = fx.Float32(arith.constant(NEG_INF, type=T.f32))
-        zero_f = fx.Float32(arith.constant(0.0, type=T.f32))
-        one_f = fx.Float32(arith.constant(1.0, type=T.f32))
+        neg_inf = fx.Float32(NEG_INF)
+        zero_f = fx.Float32(0.0)
+        one_f = fx.Float32(1.0)
         mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
+        # one MFMA on register fragments shared by every call: acc + a @ b^T, 4 values each
+        a_frag = fx.make_rmem_tensor(4, fx.BFloat16)
+        b_frag = fx.make_rmem_tensor(4, fx.BFloat16)
+        c_frag = fx.make_rmem_tensor(4, fx.Float32)
+
+        def _mfma(a, b, acc):
+            a_frag.store(fx.Vector(a))
+            b_frag.store(fx.Vector(b))
+            c_frag.store(fx.Vector(acc))
+            fx.mma_atom_call(mma, c_frag, a_frag, b_frag, c_frag)
+            return fx.Vector(c_frag.load())
 
         # identity B operand: lane (r, g) holds I[r][4 g + e], e = 0..3
         eye = fx.Vector.from_elements(
@@ -427,13 +422,16 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
             return [load(pr) for pr in range_constexpr(QK_PAIRS)]
 
         def _pack_vt(c):
-            # fp32 transpose -> PV A operand: the high bf16 of each fp32, pinned in place
+            # fp32 transpose -> PV A operand: the high bf16 of each fp32. The `| rt_zero`
+            # keeps the packs here in V: plain, LLVM sinks them in front of each PV MFMA in
+            # M (an s_nop each) and carries the fp32 transposes (+20 VGPR) across V,
+            # 0.92x on paged T=16384; the or costs 0.5-1% (128 v_or a trip)
             hi = fx.Vector(c).bitcast(fx.BFloat16)
             w = fx.Vector.from_elements(
                 [hi[2 * i + 1] for i in range_constexpr(4)], fx.BFloat16
             ).bitcast(fx.Int32)
             return fx.Vector.from_elements(
-                [_pin_here(w[j]) for j in range_constexpr(2)], fx.Int32
+                [fx.Int32(w[j]) | rt_zero for j in range_constexpr(2)], fx.Int32
             ).bitcast(fx.BFloat16)
 
         def _pv(acc, vt, p_b):
@@ -441,7 +439,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
             for g in range_constexpr(PV_GROUPS):
                 for h in range_constexpr(H4):
                     t = _py(fx.crd2idx((h, g), acc_l))
-                    acc[t] = _mfma_ssa(mma, vt[t], p_b, acc[t])
+                    acc[t] = _mfma(vt[t], p_b, acc[t])
             return acc
 
         def _transpose(frags):
@@ -453,8 +451,8 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
                 for pr in range_constexpr(b0, b0 + T_BATCH):
                     k = _halves(frags[pr], halves)
                     for hf in range_constexpr(HALVES):
-                        ops[_py(fx.crd2idx((hf, pr), blk_l))] = _mfma_ssa(
-                            mma, k[hf], eye, _zero4()
+                        ops[_py(fx.crd2idx((hf, pr), blk_l))] = _mfma(
+                            k[hf], eye, _zero4()
                         )
                 fx.rocdl.sched_barrier(0)
             return ops
@@ -484,16 +482,14 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
                 elif const_expr(act[0] == "bp"):
                     pr, i = act[1] // 4, act[1] % 4
                     # read at issue, so the pair's register is free once its 4th goes out
-                    moved[pr][i] = fx.Int32(
-                        fx.rocdl.ds_bpermute(T.i32, perm_addr, fx.Int32(dw[pr][i]))
-                    )
+                    moved[pr][i] = fx.shuffle_idx(fx.Int32(dw[pr][i]), perm_lane, WAVE)
                     if const_expr(prefetch and i == 3 and pr < GM):
                         if const_expr(load_next is None):
                             load_next = _row_loader(idx_next)
                         m_new[pr] = load_next(pr)
                 elif const_expr(act[0] == "pv"):
                     t = _py(fx.crd2idx((act[2], act[1]), acc_l))
-                    acc[t] = _mfma_ssa(mma, vt[t], p_b, acc[t])
+                    acc[t] = _mfma(vt[t], p_b, acc[t])
                 else:
                     pr, h = act[1], act[2]
                     if const_expr(kops[pr] is None):
@@ -503,7 +499,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
                             ),
                             halves,
                         )
-                    s_accs[h] = _mfma_ssa(mma, kops[pr][h], q_all[pr][h], s_accs[h])
+                    s_accs[h] = _mfma(kops[pr][h], q_all[pr][h], s_accs[h])
                 fx.rocdl.sched_barrier(0)
             s_acc = s_accs[0]
             for a in s_accs[1:]:
@@ -535,6 +531,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
             for i in range_constexpr(1, 4):
                 m_w = (m_w > scores[i]).select(m_w, scores[i])
             _at(hooks, 1)
+            # rocdl.ballot: FlyDSL has no typed lane-mask vote
             moved = fx.Int64(
                 fx.rocdl.ballot(
                     fx.Int64.ir_type, (m_w - m_i) * qk_scale > fx.Float32(RESCALE_TAU)
@@ -723,7 +720,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU):
                 fx.rocdl.make_buffer_ptr(sink_ptr), fx.make_layout(NUM_HEADS, 1)
             )[head]
             # no `contract`: the backend would fuse m_i * scale - m_final into one FMA
-            with arith.fastmath(arith.FastMathFlags.none):
+            with fx.fastmath(fx.FastMathFlags.none):
                 m_scaled = m_i * fx.Float32(scale)
                 m_final = (sink > m_scaled).select(sink, m_scaled)
                 alpha_q = _exp2((m_scaled - m_final) * fx.Float32(LOG2E))
