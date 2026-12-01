@@ -43,7 +43,7 @@ def find_seq_idx(
     right = num_seqs
     while left < right:
         mid = (left + right) // 2
-        val = tl.load(query_start_len_ptr + mid)
+        val = tl.load(query_start_len_ptr + mid).to(tl.int32)
         mid_val = val // BLOCK_Q + mid if use_q_block_mode else val
 
         if mid_val <= target_idx:
@@ -1064,12 +1064,19 @@ def kernel_unified_attention(
             query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
         )
 
-        q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
+        # seq metadata may be int64; positions fit int32, addresses widen to int64
+        q_block_start_idx = (
+            tl.load(query_start_len_ptr + seq_idx).to(tl.int32) // BLOCK_Q + seq_idx
+        )
 
         q_block_local_idx = q_block_global_idx - q_block_start_idx
 
-        cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
-        cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
+        cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx).to(
+            tl.int32
+        )
+        cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1).to(
+            tl.int32
+        )
 
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
 
@@ -1080,7 +1087,7 @@ def kernel_unified_attention(
     tiles_per_segment = 0
     if GRID_3D:
         # sequence len for this particular sequence
-        seq_len = tl.load(seq_lens_ptr + seq_idx)
+        seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
         if SLIDING_WINDOW > 0:
             tile_lo, window_tiles = split_window_tiles(
                 seq_len, cur_batch_query_len, TILE_SIZE, SLIDING_WINDOW
@@ -1147,7 +1154,7 @@ def kernel_unified_attention(
 
     if NUM_SEGMENTS_PER_SEQ == 1:
         # sequence len for this particular sequence
-        seq_len = tl.load(seq_lens_ptr + seq_idx)
+        seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
 
     pgm = AttentionProgram.initialize(
         cfg,
