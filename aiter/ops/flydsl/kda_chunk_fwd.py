@@ -845,9 +845,15 @@ def chunk_kda_fwd_flydsl(
             return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
         return o, fs
     if rec == "affine":
-        h, v_new, fs = kda_fwd_h_affine(
-            kg, w, u, gc, initial_state, output_final_state, state_v_first, chunks, seg
+        o, fs = _affine_fused(
+            kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
+            state_v_first, chunks, seg,
         )
+        timer.mark(rec)
+        timer.report(f"B={B} T={T} H={H} N={chunks.N}")
+        if return_intermediates:
+            return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+        return o, fs
     else:
         h, v_new, fs = kda_fwd_h_flydsl(
             kg,
@@ -921,15 +927,39 @@ def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
     segment entry states (and the final state), and ``compile_seg_rec("rec")``
     replays the segments in parallel from them, writing h and v_new.
     """
+    from .kernels.kda_fwd_affine import compile_seg_rec
+
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    NT = chunks.NT
+    NBH = B * H
+    L = int(seg_chunks)
+    n_seg = (NT + L - 1) // L
+    dummy, _ = _placeholder_pair(kg.device)
+    b, fs = _affine_entry_states(
+        kg, w, u, g_cumsum, initial_state, output_final_state, state_v_first,
+        L, n_seg, bv,
+    )
+    h = kg.new_empty(B, NT, H, V, K)
+    v_new = kg.new_empty(B, H, T, V)
+    _run_compiled(
+        compile_seg_rec(H, "rec", True, bv),
+        kg, w, u, g_cumsum, b, h, v_new, dummy, dummy, T, L, n_seg, NBH,
+        torch.cuda.current_stream(),
+    )
+    return h, v_new, fs
+
+
+def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
+                         state_v_first, L, n_seg, bv=64):
+    """``(b, final_state)``: ``b`` fp32 ``[n_seg * B * H, V, K]`` holds each
+    segment's entry state (V-first, rows ``[seg][b][h]``)."""
     from .kernels.kda_fwd_affine import compile_affine_scan, compile_seg_rec
 
     B, T, H, K = kg.shape
     V = u.shape[-1]
     dev = kg.device
-    NT = chunks.NT
     NBH = B * H
-    L = int(seg_chunks)
-    n_seg = (NT + L - 1) // L
     dummy, _ = _placeholder_pair(dev)
     h0 = None
     if initial_state is not None:
@@ -954,17 +984,61 @@ def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
         a, b, h0 if h0 is not None else dummy, fs if fs is not None else dummy,
         n_seg, NBH, stream,
     )
-    h = kg.new_empty(B, NT, H, V, K)
-    v_new = kg.new_empty(B, H, T, V)
-    _run_compiled(
-        compile_seg_rec(H, "rec", True, bv),
-        kg, w, u, g_cumsum, b, h, v_new, dummy, dummy, T, L, n_seg, NBH, stream,
-    )
     if fs is not None:
         fs = fs.view(B, H, V, K)
         if not state_v_first:
             fs = fs.transpose(-1, -2).contiguous()
-    return h, v_new, fs
+    return b, fs
+
+
+_SEG_TABLES = {}
+
+
+def _segment_table(B, T, L, n_seg, device):
+    """int32 ``[B * n_seg + 1]`` token bounds of the segments, ordered
+    ``[b][seg]``: the replay runs them as varlen sequences."""
+    key = (B, T, L, str(device))
+    cu = _SEG_TABLES.get(key)
+    if cu is None:
+        starts = torch.arange(n_seg, device=device, dtype=torch.int32) * (L * BT)
+        starts = starts[None, :] + torch.arange(
+            B, device=device, dtype=torch.int32
+        )[:, None] * T
+        cu = torch.cat(
+            [starts.flatten(), torch.full((1,), B * T, device=device, dtype=torch.int32)]
+        )
+        # A table made under capture lives in the graph's pool: not cached.
+        if not _capturing():
+            _SEG_TABLES[key] = cu
+    return cu
+
+
+def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
+                  state_v_first, chunks, seg_chunks, bv=64):
+    """``(o, final_state)`` of the affine route: the entry states of
+    ``_affine_entry_states``, then ``compile_recurrence`` replays every
+    segment as a varlen sequence from its entry state and computes ``o``
+    (no h / v_new in HBM, no ``output`` launch). Products and roundings are
+    those of ``kda_fwd_h_affine`` + ``output``."""
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    dev = kg.device
+    L = int(seg_chunks)
+    n_seg = (chunks.NT + L - 1) // L
+    b, fs = _affine_entry_states(
+        kg, w, u, gc, initial_state, output_final_state, state_v_first, L, n_seg, bv
+    )
+    if B > 1:
+        b = b.view(n_seg, B, H, V, K).transpose(0, 1).contiguous()
+    cu = _segment_table(B, T, L, n_seg, dev)
+    dummy, _ = _placeholder_pair(dev)
+    o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
+    _run_compiled(
+        compile_recurrence(H, True, False, True, bv, True, a_dtype=Aqk.dtype),
+        kg, w, u, gc, qg, Aqk, b, dummy, dummy, o, dummy, cu, cu, B * T,
+        float(scale), B * n_seg * H, torch.cuda.current_stream(),
+    )
+    return o, fs
 
 
 # Chunk-parallel recurrence selection. Kernel trace, gfx950, per serial step
