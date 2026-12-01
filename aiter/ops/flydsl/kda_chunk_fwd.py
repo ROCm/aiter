@@ -1129,8 +1129,10 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
     b, fs = _affine_entry_states(
         kg, w, u, gc, initial_state, output_final_state, state_v_first, L, n_seg, bv
     )
+    # Rows [b][seg][h], kept 3-D: the launcher reuses its first compiled
+    # callable, which fixes the rank of every tensor argument.
     if B > 1:
-        b = b.view(n_seg, B, H, V, K).transpose(0, 1).contiguous()
+        b = b.view(n_seg, B, H, V, K).transpose(0, 1).reshape(-1, V, K)
     cu = _segment_table(B, T, L, n_seg, dev)
     dummy, _ = _placeholder_pair(dev)
     o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
