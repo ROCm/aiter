@@ -350,6 +350,45 @@ def _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
     return True
 
 
+def _finite_min_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
+    """Is a finite selection score of -FLT_MAX still a valid expert?
+
+    Row 0 has one valid expert, the last, and a correction bias of -FLT_MAX
+    puts its selection score at the bottom of the finite range; every other
+    expert is NaN. The kernels keep an invalid expert above the marker of a
+    selected one, so that marker must not be a finite value, or this expert
+    ties with the NaN ones and loses the slot to expert 0. It must be selected,
+    and only it may carry weight. Reuses the sweep's token count to keep the
+    same dispatch path as the measured case.
+    """
+    last = num_experts - 1
+    gating_output = _make_gating(num_experts, num_tokens, dtype)
+    gating_output[0, :] = float("nan")
+    gating_output[0, last] = 0.0
+    bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+    bias[last] = torch.finfo(torch.float32).min
+
+    topk_weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+    topk_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+    aiter.topk_gating(
+        topk_weights,
+        topk_ids,
+        gating_output,
+        bias,
+        need_renorm=score_func != "softmax",
+        routed_scaling_factor=2.5,
+        score_func=score_func,
+    )
+
+    if not topk_weights.isfinite().all().item():
+        return False
+    ids = topk_ids[0].tolist()
+    if last not in ids or len(set(ids)) != topk:
+        return False
+    others = topk_weights[0][topk_ids[0] != last]
+    return not (others != 0.0).any().item()
+
+
 # ---------------------------------------------------------------------------
 # topk_sigmoid (Llama4 routing, via topk_gating score_func="sigmoid")
 # ---------------------------------------------------------------------------
@@ -679,6 +718,9 @@ def bench_topk_gating_nan(num_experts, num_tokens, topk, score_func, dtype):
     nan_leak = bool(topk_weights.isnan().any().item())
     inf_leak = bool(topk_weights.isinf().any().item())
     starved_ok = _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype)
+    finite_min_ok = _finite_min_rows_ok(
+        num_experts, num_tokens, topk, score_func, dtype
+    )
 
     nbytes = (
         num_tokens * num_experts * gating_output.element_size()
@@ -691,6 +733,7 @@ def bench_topk_gating_nan(num_experts, num_tokens, topk, score_func, dtype):
     ret["nan_leak"] = nan_leak
     ret["inf_leak"] = inf_leak
     ret["starved ok"] = starved_ok
+    ret["finite min ok"] = finite_min_ok
     return ret
 
 
@@ -1219,11 +1262,13 @@ def main():
             | (df["nan_leak"])
             | (df["inf_leak"])
             | (~df["starved ok"])
+            | (~df["finite min ok"])
         ]
         if len(errors) > 0:
             print(
                 f"\nERROR: {len(errors)} nan config(s) failed "
-                f"(err>0, nan/inf leak, or a mis-weighted starved row)!"
+                f"(err>0, nan/inf leak, a mis-weighted starved row, or a lost "
+                f"finite -FLT_MAX expert)!"
             )
             print(errors.to_string(index=False))
             failed_sections.append("nan")

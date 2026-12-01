@@ -100,6 +100,35 @@ def test_topk_softmax_nan_rows_distinct_ids(num_experts, need_renorm):
     _check_nan_rows(topk_weights, topk_indices, num_experts, topk, valid)
 
 
+
+@pytest.mark.parametrize("num_experts", [64, 256, 512, 160])
+@pytest.mark.parametrize("need_renorm", [True, False])
+def test_topk_softmax_finite_min_rows(num_experts, need_renorm):
+    """-FLT_MAX is a finite logit, not an invalid one. Row 0 is all -FLT_MAX and
+    softmaxes to a uniform 1/E like any constant row; rows 1 and 2 hold one
+    -FLT_MAX expert among -inf and NaN ones, and it takes the whole weight."""
+    topk = 8
+    fmin = torch.finfo(torch.float32).min
+    gating_output = torch.full((3, num_experts), fmin, dtype=torch.float32)
+    gating_output[1] = float("-inf")
+    gating_output[2] = float("nan")
+    gating_output[1:, 3] = fmin
+    topk_weights, topk_indices = _run_topk_softmax(gating_output, topk, need_renorm)
+
+    for row in range(3):
+        ids = topk_indices[row].tolist()
+        assert len(set(ids)) == topk, f"Row {row}: repeated ids {ids}"
+        assert all(0 <= i < num_experts for i in ids), f"Row {row}: {ids}"
+    uniform = 1.0 / (topk if need_renorm else num_experts)
+    torch.testing.assert_close(
+        topk_weights[0], torch.full((topk,), uniform), atol=1e-6, rtol=1e-5
+    )
+    for row in (1, 2):
+        ids = topk_indices[row].tolist()
+        weights = dict(zip(ids, topk_weights[row].tolist()))
+        assert weights.pop(3, None) == pytest.approx(1.0), f"Row {row}: {ids}"
+        assert all(w == 0 for w in weights.values()), f"Row {row}: {weights}"
+
 def test_topk_softmax_n_zero():
     pytest.skip(
         "topk_softmax ASM kernel does not support 0 tokens (invalid HIP launch)"
@@ -120,3 +149,7 @@ def test_topk_softmax_bf16_input():
         assert set(topk_indices[row].tolist()) == set(
             ids_ref[row].tolist()
         ), f"Row {row}: expert sets differ"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
