@@ -19,6 +19,7 @@ from aiter.ops.triton._triton_kernels.conv.causal_conv1d_update_single_token imp
     _causal_conv1d_update_single_token_kernel,
     _reshape_causal_conv1d_update_single_token_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 
 def _default_conv_state_indices(batch: int, device: torch.device) -> torch.Tensor:
@@ -139,7 +140,8 @@ def causal_conv1d_update_single_token(
         IS_APC_ENABLED=block_idx_last_scheduled_token is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        BLOCK_N=512 if get_arch() == "gfx1201" else 256,
+        num_warps=2 if get_arch() == "gfx1201" else 4,
     )
     if unsqueeze:
         out = out.squeeze(-1)
