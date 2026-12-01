@@ -35,7 +35,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels.kernels_common import LOG2E
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E, pin_i32
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
 WAVE = 32
@@ -452,7 +452,20 @@ def build_fwd_pass_state(
 
         # Accumulator element (i, j, si) is state[p0 + 16*i + acc_row(si), n0 + 16*j + l16].
         def state_off(i, j, si):
-            return (p0 + TILE * i + W.acc_row(si, hi)) * N + n0 + TILE * j + l16
+            return lane_off + const_off(i, j, si)
+
+        # acc_row is linear in (si, hi), so an offset is a per-lane part plus a
+        # compile-time constant. Wide tiles pin the per-lane part to a
+        # loop-varying value: otherwise all rm * rn * 8 offsets are hoisted out
+        # of the chunk loop and spill (64x64: 772 bytes of scratch). Small tiles
+        # keep the hoisted offsets, which fit and measured faster.
+        def pin(value, dep):
+            return pin_i32(value, dep) if const_expr(rm * rn >= 8) else value
+
+        lane_off = (p0 + W.acc_row(0, hi)) * N + n0 + l16
+
+        def const_off(i, j, si):
+            return (TILE * i + W.acc_row(si, 0)) * N + TILE * j
 
         state_base = (seq * H + h) * (P * N)
         accs = []
@@ -478,13 +491,14 @@ def build_fwd_pass_state(
             if it % SPC == 0:
                 # State entering the chunk (leaving it, for backward).
                 hid_base = (h * num_chunks + chunk_of(it)) * (P * N)
+                base = pin(hid_base + lane_off, it)
                 for i in range_constexpr(rm):
                     for j in range_constexpr(rn):
                         acc = s_accs[i * rn + j]
                         for si in range_constexpr(8):
-                            hid_w[hid_base + state_off(i, j, si)] = fx.Float32(
-                                acc[si]
-                            ).to(STATE_ELEM)
+                            hid_w[base + const_off(i, j, si)] = fx.Float32(acc[si]).to(
+                                STATE_ELEM
+                            )
 
             # Prefetch the next slab (the last iteration reloads its own, harmlessly).
             nxt = load_slab((it + 1 < num_slabs).select(it + 1, it))
@@ -528,11 +542,13 @@ def build_fwd_pass_state(
             gpu.barrier()
             results = yield s_accs
 
+        final = _carried(results)
+        base = pin(state_base + lane_off, fx.Float32(final[0][0]).bitcast(fx.Int32))
         for i in range_constexpr(rm):
             for j in range_constexpr(rn):
-                acc = _carried(results)[i * rn + j]
+                acc = final[i * rn + j]
                 for si in range_constexpr(8):
-                    fin_w[state_base + state_off(i, j, si)] = fx.Float32(acc[si])
+                    fin_w[base + const_off(i, j, si)] = fx.Float32(acc[si])
 
     @flyc.jit
     def launch(
