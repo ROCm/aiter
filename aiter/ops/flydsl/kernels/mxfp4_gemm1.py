@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
+import functools
+import logging
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -43,6 +45,17 @@ from .mxfp4_gemm_common import (
     kStages,
     lds_acc_bytes_for,
 )
+
+logger = logging.getLogger("aiter")
+
+
+@functools.cache
+def _warn_k_split_tokens_dropped(variant: str) -> None:
+    logger.warning(
+        f"MXMOE GEMM1 {variant}: _ks/_ad/_ps apply only to fp4 BM128/BN256 "
+        "4-wave k_wave 1 with separated gate/up and no bias; compiling without them"
+    )
+
 
 ACC_LDS_PAD_DW = 4
 
@@ -155,8 +168,13 @@ def _gemm1_body(
     e = rocdl.readfirstlane(T.i32, as_ir_value(_global_i32_at(arg_eids, m_block_idx)))
     m_row = m_block_idx * fx.Int32(BM)
 
-    # pad_skip: a sort block's token rows are a prefix (moe_sorting pads at the
-    # end), so n_live (wave-uniform) counts the 16-row chunks whose first row is one.
+    # pad_skip: n_live (wave-uniform) counts the 16-row chunks whose first row is a
+    # token and is used as a prefix length, so it needs every BM block to hold its
+    # tokens first and its padding (m_indices >= n_tokens) last. The BM128 sorters
+    # do: the fused aux sort (moe_3stage_sort.cuh) and moe_sorting_opus (all its
+    # kernels) write an expert's routes from its block-aligned start and pad to its
+    # end. Opus with num_local_tokens pads with the local count, which can be below
+    # n_tokens: such pad chunks read as live and are computed, as without _ps.
     n_live = None
     if const_expr(pad_skip):
         n_live = fx.Int32(1)
@@ -1759,6 +1777,10 @@ def compile_gemm1_a4w4_port(
         and not enable_bias
     ):
         # the name's interleaved and bias variants compile without these tokens
+        if pad_skip or a_depth != 2 or k_stages:
+            _warn_k_split_tokens_dropped(
+                f"BM{BM} BN{BN} a_{a_dtype} interleave={interleave} bias={enable_bias}"
+            )
         pad_skip, a_depth, k_stages = False, 2, 0
     k_stages_req = k_stages
     if not k_stages:
