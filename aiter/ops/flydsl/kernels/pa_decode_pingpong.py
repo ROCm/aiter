@@ -25,7 +25,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 
 from .pa_decode.op_lds import PaDecodeLds
 from .pa_decode.traits import KV_COMPUTE_BLOCK, LOG2E, WAVE
-from .tensor_shim import buf_base_i64, buf_copy_store, buf_scalar_load, ptr_buf_tensor
+from .tensor_shim import buf_base_i64, buf_copy_store, ptr_buf_tensor
 from .utils import afn_rcp_f32 as _rcp
 from .utils import any_lane, lds_dma_16b, no_packed_fp32_attrs
 from .utils import pin_vector as _pin
@@ -323,8 +323,9 @@ def compile_pa_decode_pingpong(
             # tail math.
             tok0 = tile * TILE
             phys = fx.Int32(
-                buf_scalar_load(
-                    bt, table_seq * max_blocks_per_seq + (tile >> page_shift)
+                fx.rocdl.s_buffer_load(
+                    fx.get_iter(bt),
+                    table_seq * max_blocks_per_seq + (tile >> page_shift),
                 )
             )
             row_idx = (tok0 & (block_size - 1)) * n_kv + kv_h
