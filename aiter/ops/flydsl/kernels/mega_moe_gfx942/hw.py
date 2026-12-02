@@ -69,8 +69,8 @@ def _opaque_tx(tx):
     )
     return (
         t,
-        t % fx.Int32(64),
-        _u(t // fx.Int32(64)),
+        t % 64,
+        _u(t // 64),
     )
 
 

@@ -26,7 +26,7 @@ def _latomic_add(lds_i32, idx, val):
     """old = LDS i32 [idx] += val, workgroup scope."""
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4),
-        fx.Int64(lds_i32 + idx * fx.Int32(4)),
+        fx.Int64(lds_i32 + idx * 4),
     )
     return fx.atomic_add(ptr, fx.Int32(val), syncscope="workgroup")
 

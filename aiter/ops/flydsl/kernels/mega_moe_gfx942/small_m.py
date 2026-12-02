@@ -227,19 +227,19 @@ def ep_mega_small_kernel(
         )
         lds = ctx.lds
         tx0 = fx.Int32(fx.thread_idx.x)
-        lane0 = tx0 % fx.Int32(64)
-        wave0 = _u(tx0 // fx.Int32(64))
+        lane0 = tx0 % 64
+        wave0 = _u(tx0 // 64)
         bid = fx.Int32(fx.block_idx.x)
         ctl0 = fx.Int64(args["ctl"])
         sym0 = fx.Int64(args["sym"])
-        epoch = _u(_sys_load_at(ctl0 + fx.Int64(SC_EPOCH * 4))) + fx.Int32(1)
+        epoch = _u(_sys_load_at(ctl0 + SC_EPOCH * 4)) + 1
 
         def ctl_at(i):
             return ctl0 + fx.Int64(fx.Int32(i) * fx.Int32(4))
 
         def to_all(v, slot):
             """wave 0's uniform ``v`` -> every wave (LDS word ``slot``)."""
-            if wave0 == fx.Int32(0):
+            if wave0 == 0:
                 _store(lds, fx.Int32(L_BC + slot), v)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
@@ -250,22 +250,16 @@ def ep_mega_small_kernel(
 
         def wait_flags(base, target):
             """wave 0: until the NPES i32 words at base + s * LINE all hold ``target``."""
-            if wave0 == fx.Int32(0):
-                addr = base + fx.Int64(
-                    fx.min(lane0, fx.Int32(NPES - 1)) * fx.Int32(LINE)
-                )
+            if wave0 == 0:
+                addr = base + fx.Int64(fx.min(lane0, fx.Int32(NPES - 1)) * LINE)
                 seen = _sys_load_at(addr)
                 # ballot is unstable (not in fx.rocdl.__all__) and FlyDSL 0.5.3 has no
                 # stable wave vote: one scalar compare ends the spin of the whole wave.
-                pending = fx.Int64(
-                    rocdl.ballot(T.i64, _raw(seen != target))
-                ) != fx.Int64(0)
+                pending = fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
                 while pending:
                     _sleep(2)
                     seen = _sys_load_at(addr)
-                    pending = fx.Int64(
-                        rocdl.ballot(T.i64, _raw(seen != target))
-                    ) != fx.Int64(0)
+                    pending = fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
             gpu.barrier()
 
         def reload():
@@ -279,9 +273,7 @@ def ep_mega_small_kernel(
                     Vec(
                         _ld(
                             x_rs,
-                            t * fx.Int32(H // 2)
-                            + fx.Int32(c * 512 + h * 4)
-                            + lane * fx.Int32(8),
+                            t * (H // 2) + (c * 512 + h * 4) + lane * 8,
                             4,
                         )
                     )
@@ -304,14 +296,10 @@ def ep_mega_small_kernel(
                 words, sc = _quant_fp8(vals, 8)
                 qs.append(Vec.from_elements(words, fx.Int32))
                 ss.append(sc.bitcast(fx.Int32))
-            src = (lane % fx.Int32(8)) * fx.Int32(
-                8
-            )  # group g: chunk g // 8, lane (g % 8) * 8
+            src = (lane % 8) * 8  # group g: chunk g // 8, lane (g % 8) * 8
             sv = fx.Int32(0)
             for c in range_constexpr(CH):
-                sv = (lane // fx.Int32(8) == fx.Int32(c)).select(
-                    _bcast_lane(ss[c], src), sv
-                )
+                sv = (lane // 8 == c).select(_bcast_lane(ss[c], src), sv)
             return qs, sv
 
         def produce(a, lane, wave):
@@ -319,93 +307,87 @@ def ep_mega_small_kernel(
             batch spreads over the producers: one CU's remote stores are slow)."""
             n_ = a["n"]
             tab_rs = _rsrc(a["stab"], NPES * 8)
-            peer = (lane & fx.Int32(NPES - 1)) * fx.Int32(2)
+            peer = (lane & (NPES - 1)) * 2
             base_lo = fx.Int32(_ld(tab_rs, peer))  # lane: rank lane % 8's heap base
-            base_hi = fx.Int32(_ld(tab_rs, peer + fx.Int32(1)))
-            x_rs = _rsrc(a["x"], fx.Int64(n_) * fx.Int64(H * 2))
-            ids_rs = _rsrc(a["ids"], fx.Int64(n_) * fx.Int64(TOPK * 4))
-            tw_rs = _rsrc(a["tw"], fx.Int64(n_) * fx.Int64(TOPK * 4))
-            kl = lane < fx.Int32(TOPK)
-            t = bid + wave * fx.Int32(P)
+            base_hi = fx.Int32(_ld(tab_rs, peer + 1))
+            x_rs = _rsrc(a["x"], fx.Int64(n_) * (H * 2))
+            ids_rs = _rsrc(a["ids"], fx.Int64(n_) * (TOPK * 4))
+            tw_rs = _rsrc(a["tw"], fx.Int64(n_) * (TOPK * 4))
+            kl = lane < TOPK
+            t = bid + wave * P
             while t < n_:
-                ri = t * fx.Int32(TOPK) + lane
+                ri = t * TOPK + lane
                 g = kl.select(fx.Int32(_ld(ids_rs, ri, mask=kl)), fx.Int32(-1))
                 wbits = fx.Int32(_ld(tw_rs, ri, mask=kl))
                 raw = load_row(
                     x_rs, t, lane
                 )  # in flight during the atomic's round trip
-                valid = (g >= fx.Int32(0)) & (g < fx.Int32(E_GLOBAL))
+                valid = (g >= 0) & (g < E_GLOBAL)
                 gs = valid.select(g, fx.Int32(0))
-                dest = gs // fx.Int32(E_LOCAL)
-                e = gs % fx.Int32(E_LOCAL)
+                dest = gs // E_LOCAL
+                e = gs % E_LOCAL
                 lo = _bcast_lane(base_lo, dest)
                 hi = _bcast_lane(base_hi, dest)
                 slot = fx.Int32(0)
                 if valid:
                     slot = _atomic_add_at(
-                        _addr(lo, hi) + fx.Int64(O_RUN) + fx.Int64(e * fx.Int32(LINE)),
+                        _addr(lo, hi) + fx.Int64(O_RUN) + fx.Int64(e * LINE),
                         1,
                         "one-as",
                     )
-                ok = (valid & (slot < fx.Int32(CAP))).select(fx.Int32(1), fx.Int32(0))
-                row = e * fx.Int32(CAP) + slot
+                ok = (valid & (slot < CAP)).select(fx.Int32(1), fx.Int32(0))
+                row = e * CAP + slot
                 qs, sv = quant_row(raw, lane)
                 for k in range_constexpr(TOPK):
-                    if _readlane(ok, k) != fx.Int32(0):
+                    if _readlane(ok, k) != 0:
                         rk = fx.Int64(_readlane(row, k))
                         db = _addr(_readlane(lo, k), _readlane(hi, k))
-                        rx_rs = _rsrc(db + fx.Int64(O_RX) + rk * fx.Int64(H), H)
+                        rx_rs = _rsrc(db + fx.Int64(O_RX) + rk * H, H)
                         for c in range_constexpr(CH):
                             buffer_store(
                                 qs[c],
                                 rx_rs,
-                                fx.Int32(c * 256) + lane * fx.Int32(4),
+                                c * 256 + lane * 4,
                                 cache_modifier=P2P,
                             )
                         buffer_store(
                             sv,
-                            _rsrc(
-                                db + fx.Int64(O_RS) + rk * fx.Int64(G1N * 4), G1N * 4
-                            ),
+                            _rsrc(db + fx.Int64(O_RS) + rk * (G1N * 4), G1N * 4),
                             lane,
-                            mask=lane < fx.Int32(G1N),
+                            mask=lane < G1N,
                             cache_modifier=P2P,
                         )
-                        sid = fx.Int32(k << 24) | (a["me"] << fx.Int32(16)) | t
-                        first = lane == fx.Int32(0)
+                        sid = (k << 24) | (a["me"] << 16) | t
+                        first = lane == 0
                         buffer_store(
                             _readlane(wbits, k),
-                            _rsrc(db + fx.Int64(O_RW) + rk * fx.Int64(4), 4),
+                            _rsrc(db + fx.Int64(O_RW) + rk * 4, 4),
                             fx.Int32(0),
                             mask=first,
                             cache_modifier=P2P,
                         )
                         buffer_store(
                             sid,
-                            _rsrc(db + fx.Int64(O_RID) + rk * fx.Int64(4), 4),
+                            _rsrc(db + fx.Int64(O_RID) + rk * 4, 4),
                             fx.Int32(0),
                             mask=first,
                             cache_modifier=P2P,
                         )
-                t = t + fx.Int32(P * NW)
+                t = t + P * NW
 
         # -------------------------------------------------------------- plan
         def plan():
             """wave 0: rows of each local expert -> LDS cnt[e], tb[e] (its first m-tile),
             tb[E_LOCAL] (m-tiles in all). Lane l takes experts l, l + 64, ...: a scan per
             64 experts, each pass offset by the m-tiles of the passes before."""
-            if wave0 == fx.Int32(0):
+            if wave0 == 0:
                 before = fx.Int32(0)
                 for p in range_constexpr(PLAN_PASSES):
-                    le = lane0 + fx.Int32(p * 64)
+                    le = lane0 + p * 64
                     e = fx.min(le, fx.Int32(E_LOCAL - 1))
-                    c = _sys_load_at(
-                        sym0 + fx.Int64(O_RUN) + fx.Int64(e * fx.Int32(LINE))
-                    )
-                    c = (le < fx.Int32(E_LOCAL)).select(
-                        fx.min(c, fx.Int32(CAP)), fx.Int32(0)
-                    )
-                    nt = (c + fx.Int32(BM - 1)) // fx.Int32(BM)
+                    c = _sys_load_at(sym0 + O_RUN + fx.Int64(e * LINE))
+                    c = (le < E_LOCAL).select(fx.min(c, fx.Int32(CAP)), fx.Int32(0))
+                    nt = (c + fx.Int32(BM - 1)) // BM
                     inc = nt
                     for bit in range_constexpr(6):
                         d = 1 << bit
@@ -413,10 +395,10 @@ def ep_mega_small_kernel(
                             inc, fx.max(lane0 - fx.Int32(d), fx.Int32(0))
                         )
                         inc = inc + (lane0 >= fx.Int32(d)).select(other, fx.Int32(0))
-                    if le < fx.Int32(E_LOCAL):
-                        _store(lds, fx.Int32(L_CNT) + le, c)
-                        _store(lds, fx.Int32(L_TB) + le, before + inc - nt)
-                    if le == fx.Int32(E_LOCAL - 1):
+                    if le < E_LOCAL:
+                        _store(lds, L_CNT + le, c)
+                        _store(lds, L_TB + le, before + inc - nt)
+                    if le == E_LOCAL - 1:
                         _store(lds, fx.Int32(L_TB + E_LOCAL), before + inc)
                     if const_expr(p + 1 < PLAN_PASSES):
                         before = before + _readlane(inc, 63)
@@ -431,30 +413,28 @@ def ep_mega_small_kernel(
                     fx.Int32(1), fx.Int32(0)
                 )
             e = _u(e)
-            j = tile - _u(lds[fx.Int32(L_TB) + e])
-            rows = fx.min(_u(lds[fx.Int32(L_CNT) + e]) - j * fx.Int32(BM), fx.Int32(BM))
-            return e, rows, e * fx.Int32(CAP) + j * fx.Int32(BM)
+            j = tile - _u(lds[L_TB + e])
+            rows = fx.min(_u(lds[L_CNT + e]) - j * BM, fx.Int32(BM))
+            return e, rows, e * CAP + j * BM
 
         # -------------------------------------------------------------- gemm1
         def gemm1_unit(a, u, tx, lane, wave):
             th = task_thread(tx, lane, wave)
-            tile = u // fx.Int32(NG)
-            nb = u - tile * fx.Int32(NG)
+            tile = u // NG
+            nb = u - tile * NG
             e, n_valid, row0 = locate(tile)
-            arow = tile * fx.Int32(BM)
+            arow = tile * BM
 
             def row_base16(row):  # rows past the m-tile's valid ones read past the end
                 return (row < n_valid).select(
-                    (row0 + row) * fx.Int32(H // 16), fx.Int32(ROWS * (H // 16))
+                    (row0 + row) * (H // 16), fx.Int32(ROWS * (H // 16))
                 )
 
             def srow_of(rr):  # padding rows read past the end: 0 (acts as 1)
-                return (rr < n_valid).select(
-                    (row0 + rr) * fx.Int32(G1N), fx.Int32(ROWS * G1N)
-                )
+                return (rr < n_valid).select((row0 + rr) * G1N, fx.Int32(ROWS * G1N))
 
             def done():
-                lane0_add(lane0, ctl_at(fx.Int32(SC_TILE) + tile * fx.Int32(16)), 1)
+                lane0_add(lane0, ctl_at(SC_TILE + tile * 16), 1)
 
             gemm1_task(
                 ctx,
@@ -478,18 +458,18 @@ def ep_mega_small_kernel(
         def gemm2_unit(a, u, tx, lane, wave):
             th = task_thread(tx, lane, wave)
             lane_div_16 = th[3]
-            tile = u // fx.Int32(ND)
-            nb = u - tile * fx.Int32(ND)
+            tile = u // ND
+            nb = u - tile * ND
             e, n_valid, row0 = locate(tile)
-            arow = tile * fx.Int32(BM)
+            arow = tile * BM
 
             def row_base16(row):
-                return (arow + row) * fx.Int32(I // 16)
+                return (arow + row) * (I // 16)
 
             def wait():  # every gemm1 unit of the m-tile done
-                if wave == fx.Int32(0):
+                if wave == 0:
                     spin_ge(
-                        ctl_at(fx.Int32(SC_TILE) + tile * fx.Int32(16)),
+                        ctl_at(SC_TILE + tile * 16),
                         fx.Int32(NG),
                         "agent-one-as",
                     )
@@ -510,7 +490,7 @@ def ep_mega_small_kernel(
                     [
                         _buffer_i32_scalar_read(
                             sw_tiles,
-                            row0 + fx.Int32(mi * 16 + v) + lane_div_16 * fx.Int32(4),
+                            row0 + (mi * 16 + v) + lane_div_16 * 4,
                             sw_atom,
                         )
                         for v in range(4)
@@ -519,7 +499,7 @@ def ep_mega_small_kernel(
                 ]
                 rid_rs = _rsrc(a["sym"] + fx.Int64(O_RID), ROWS * 4)
                 sids = [
-                    fx.Int32(_ld(rid_rs, row0 + fx.Int32(p * NW) + wave))
+                    fx.Int32(_ld(rid_rs, row0 + p * NW + wave))
                     for p in range(-(-R // NW))
                 ]
                 return wts, sids
@@ -530,25 +510,22 @@ def ep_mega_small_kernel(
                 stores fall outside an empty range)."""
                 sids = data[1]
                 for p in range_constexpr(-(-R // NW)):
-                    r = fx.Int32(p * NW) + wave
+                    r = p * NW + wave
                     sid = _u(sids[p])
-                    src = (sid >> fx.Int32(16)) & fx.Int32(NPES - 1)
-                    slot = (sid & fx.Int32(0xFFFF)) * fx.Int32(TOPK) + (
-                        (sid >> fx.Int32(24)) & fx.Int32(0xFF)
-                    )
+                    src = (sid >> 16) & (NPES - 1)
+                    slot = (sid & 0xFFFF) * TOPK + ((sid >> 24) & 0xFF)
                     base = _addr(
-                        lds[fx.Int32(L_PEER) + src * fx.Int32(2)],
-                        lds[fx.Int32(L_PEER + 1) + src * fx.Int32(2)],
+                        lds[L_PEER + src * 2],
+                        lds[L_PEER + 1 + src * 2],
                     )
                     dst = (
                         base
                         + fx.Int64(O_CIN)
-                        + (fx.Int64(slot) * fx.Int64(H) + fx.Int64(nb * fx.Int32(NO)))
-                        * fx.Int64(2)
+                        + (fx.Int64(slot) * H + fx.Int64(nb * NO)) * 2
                     )
                     pk = lds_vec_load(
                         ctx.lds_i32,
-                        (r * fx.Int32(NO) + lane * fx.Int32(2 * VW)) * fx.Int32(2),
+                        (r * NO + lane * (2 * VW)) * 2,
                         Vec.make_type(VW, fx.Int32) if VW > 1 else T.i32,
                         fx.Int32,
                         align=4 * VW,
@@ -556,7 +533,7 @@ def ep_mega_small_kernel(
                     buffer_store(
                         pk,
                         _rsrc(dst, (r < n_valid).select(fx.Int32(NO * 2), fx.Int32(0))),
-                        lane * fx.Int32(VW),
+                        lane * VW,
                         cache_modifier=P2P,
                     )
 
@@ -589,20 +566,18 @@ def ep_mega_small_kernel(
                 gemm2_unit(a, b2 + i - n1, tx, lane, wave)
 
         def produce_if(a):
-            if bid < fx.Int32(P):
+            if bid < P:
                 _tx, lane, wave = _opaque_tx(tx0)
                 produce(a, lane, wave)
                 rocdl.s_waitcnt(vmcnt=0)  # this wave's P2P stores landed
                 gpu.barrier()
                 # this producer's share of done[me] on every rank (nested runtime ifs:
                 # FlyDSL lowers each to its own branch, as the kernel was validated)
-                if wave0 == fx.Int32(0):  # noqa: SIM102
-                    if lane0 < fx.Int32(NPES):
+                if wave0 == 0:  # noqa: SIM102
+                    if lane0 < NPES:
                         tab = global_typed_ptr(a["stab"], T.i64, align=8)
                         _atomic_add_at(
-                            fx.Int64(tab[lane0])
-                            + fx.Int64(O_DONE)
-                            + fx.Int64(a["me"] * fx.Int32(LINE)),
+                            fx.Int64(tab[lane0]) + O_DONE + fx.Int64(a["me"] * LINE),
                             DONE_UNIT // P,
                             "one-as",
                         )
@@ -611,42 +586,32 @@ def ep_mega_small_kernel(
             """count this workgroup out; the last one resets the counters and tells every
             rank that its rows are sent."""
             top = fx.Int32(-1)
-            if wave0 == fx.Int32(0):
-                g = bid % fx.Int32(8)
-                n_in_g = (fx.Int32(GRID + 7) - g) // fx.Int32(8)
-                old = _u(
-                    lane0_add(lane0, ctl_at(fx.Int32(SC_SUB) + g * fx.Int32(16)), 1)
-                )
-                if old == n_in_g - fx.Int32(1):
+            if wave0 == 0:
+                g = bid % 8
+                n_in_g = (GRID + 7 - g) // 8
+                old = _u(lane0_add(lane0, ctl_at(SC_SUB + g * 16), 1))
+                if old == n_in_g - 1:
                     top = _u(lane0_add(lane0, ctl_at(SC_TOP), 1))
-            if to_all(top, 2) == fx.Int32(7):
+            if to_all(top, 2) == 7:
                 for i in range(tx0, units_t, NT):
+                    _sys_store_at(ctl_at(SC_TILE + i * fx.Int32(16)), fx.Int32(0))
+                if tx0 < 8:
+                    _sys_store_at(ctl_at(SC_HEAD + tx0 * 16), fx.Int32(0))
+                    _sys_store_at(ctl_at(SC_SUB + tx0 * 16), fx.Int32(0))
+                if tx0 < E_LOCAL:
                     _sys_store_at(
-                        ctl_at(fx.Int32(SC_TILE) + i * fx.Int32(16)), fx.Int32(0)
-                    )
-                if tx0 < fx.Int32(8):
-                    _sys_store_at(
-                        ctl_at(fx.Int32(SC_HEAD) + tx0 * fx.Int32(16)), fx.Int32(0)
-                    )
-                    _sys_store_at(
-                        ctl_at(fx.Int32(SC_SUB) + tx0 * fx.Int32(16)), fx.Int32(0)
-                    )
-                if tx0 < fx.Int32(E_LOCAL):
-                    _sys_store_at(
-                        sym0 + fx.Int64(O_RUN) + fx.Int64(tx0 * fx.Int32(LINE)),
+                        sym0 + O_RUN + fx.Int64(tx0 * LINE),
                         fx.Int32(0),
                     )
-                if tx0 == fx.Int32(0):
+                if tx0 == 0:
                     _sys_store_at(ctl_at(SC_TOP), fx.Int32(0))
                     _sys_store_at(ctl_at(SC_EPOCH), epoch)
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
-                if tx0 < fx.Int32(NPES):
+                if tx0 < NPES:
                     tab = global_typed_ptr(a["stab"], T.i64, align=8)
                     _sys_store_at(
-                        fx.Int64(tab[tx0])
-                        + fx.Int64(O_CFLAG)
-                        + fx.Int64(a["me"] * fx.Int32(LINE)),
+                        fx.Int64(tab[tx0]) + O_CFLAG + fx.Int64(a["me"] * LINE),
                         epoch,
                     )
 
@@ -656,28 +621,26 @@ def ep_mega_small_kernel(
             end before all ranks finished it, or this rank's next call adds to ``done``
             on a rank whose plan still waits for this call's count."""
             if bid < fx.max(a["n"], fx.Int32(1)):
-                wait_flags(sym0 + fx.Int64(O_CFLAG), epoch)
-                cin_rs = _rsrc(sym0 + fx.Int64(O_CIN), TMAX * TOPK * H * 2)
-                out_rs = _rsrc(a["out"], fx.Int64(a["n"]) * fx.Int64(H * 2))
+                wait_flags(sym0 + O_CFLAG, epoch)
+                cin_rs = _rsrc(sym0 + O_CIN, TMAX * TOPK * H * 2)
+                out_rs = _rsrc(a["out"], fx.Int64(a["n"]) * (H * 2))
                 ids_p = global_typed_ptr(a["ids"], T.i32)
                 t = bid
                 while t < a["n"]:
                     for p in range_constexpr(-(-UNITS // NT)):
                         # this thread's 16 B of the row; a pass past its end is masked
-                        u = tx0 if p == 0 else tx0 + fx.Int32(p * NT)
+                        u = tx0 if p == 0 else tx0 + p * NT
                         full = (p + 1) * NT <= UNITS
                         acc = Vec.filled(8, 0.0, fx.Float32)
                         for k in range_constexpr(TOPK):
-                            g = _u(fx.Int32(ids_p[t * fx.Int32(TOPK) + fx.Int32(k)]))
-                            ok = (g >= fx.Int32(0)) & (g < fx.Int32(E_GLOBAL))
+                            g = _u(fx.Int32(ids_p[t * TOPK + k]))
+                            ok = (g >= 0) & (g < E_GLOBAL)
                             if const_expr(not full):
-                                ok = ok & (u < fx.Int32(UNITS))
+                                ok = ok & (u < UNITS)
                             v = Vec(
                                 buffer_load(
                                     cin_rs,
-                                    (t * fx.Int32(TOPK) + fx.Int32(k))
-                                    * fx.Int32(H // 2)
-                                    + u * fx.Int32(4),
+                                    (t * TOPK + k) * (H // 2) + u * 4,
                                     vec_width=4,
                                     dtype=T.i32,
                                     mask=ok,
@@ -689,47 +652,47 @@ def ep_mega_small_kernel(
                             buffer_store(
                                 acc.to(fx.BFloat16).bitcast(fx.Int32),
                                 out_rs,
-                                t * fx.Int32(H // 2) + u * fx.Int32(4),
+                                t * (H // 2) + u * 4,
                             )
                         else:
                             buffer_store(
                                 acc.to(fx.BFloat16).bitcast(fx.Int32),
                                 out_rs,
-                                t * fx.Int32(H // 2) + u * fx.Int32(4),
-                                mask=u < fx.Int32(UNITS),
+                                t * (H // 2) + u * 4,
+                                mask=u < UNITS,
                             )
-                    t = t + fx.Int32(GRID)
+                    t = t + GRID
 
         a0 = reload()
-        if tx0 < fx.Int32(2 * NPES):  # every rank's heap base -> LDS (gemm2's scatter)
+        if tx0 < 2 * NPES:  # every rank's heap base -> LDS (gemm2's scatter)
             _store(
                 lds,
-                fx.Int32(L_PEER) + tx0,
+                L_PEER + tx0,
                 fx.Int32(_ld(_rsrc(a0["stab"], NPES * 8), tx0)),
             )
         produce_if(a0)
-        wait_flags(sym0 + fx.Int64(O_DONE), epoch * fx.Int32(DONE_UNIT))
+        wait_flags(sym0 + O_DONE, epoch * DONE_UNIT)
         plan()
         tiles = _u(lds[fx.Int32(L_TB + E_LOCAL)])
         home = _u(_home_queue(XCDS))
-        u1 = tiles * fx.Int32(NG)
-        u2 = tiles * fx.Int32(ND)
+        u1 = tiles * NG
+        u2 = tiles * ND
         # slice c (XCD c's on 8 XCDs): gemm1 units [c u1 / 8, (c + 1) u1 / 8), then gemm2
         # units [c u2 / 8, (c + 1) u2 / 8) on its counter; the own slice first, then the
         # others' leftovers (a plain load first: an atomic per leftover workgroup slows the
         # units still running)
         q = fx.Int32(0)
-        while q < fx.Int32(8):
-            cand = (home + q) & fx.Int32(7)
-            b1 = cand * u1 // fx.Int32(8)
-            n1 = (cand + fx.Int32(1)) * u1 // fx.Int32(8) - b1
-            b2 = cand * u2 // fx.Int32(8)
-            nall = n1 + (cand + fx.Int32(1)) * u2 // fx.Int32(8) - b2
-            head = ctl_at(fx.Int32(SC_HEAD) + cand * fx.Int32(16))
+        while q < 8:
+            cand = (home + q) & 7
+            b1 = cand * u1 // 8
+            n1 = (cand + 1) * u1 // 8 - b1
+            b2 = cand * u2 // 8
+            nall = n1 + (cand + 1) * u2 // 8 - b2
+            head = ctl_at(SC_HEAD + cand * 16)
             got = nall
-            if wave0 == fx.Int32(0):
-                take = q == fx.Int32(0)  # the own slice: no probe
-                if q != fx.Int32(0):
+            if wave0 == 0:
+                take = q == 0  # the own slice: no probe
+                if q != 0:
                     take = _u(_atomic_load_at(head, "agent-one-as")) < nall
                 if take:
                     got = _u(lane0_add(lane0, head, 1))
@@ -738,7 +701,7 @@ def ep_mega_small_kernel(
                 run_unit(reload(), i, n1, b1, b2)
                 gpu.barrier()  # the unit's LDS reads are done
             else:
-                q = q + fx.Int32(1)
+                q = q + 1
         rocdl.s_waitcnt(vmcnt=0)  # this workgroup's rows are sent
         gpu.barrier()
         a1 = reload()

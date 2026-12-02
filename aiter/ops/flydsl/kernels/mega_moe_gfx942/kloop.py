@@ -114,8 +114,8 @@ def _make_core(
     WS_BYTES = W_ROWS * K // 32
     SC_STRIDE_N0 = (K // 256) * 64  # scale dwords per 32-col block
     CH = ARB // 16  # 16 B A chunks per row per tile
-    lane_div_16 = lane // fx.Int32(16)
-    lane_mod_16 = lane % fx.Int32(16)
+    lane_div_16 = lane // 16
+    lane_mod_16 = lane % 16
 
     w_tiles = _global_i32_buffer_tiles(arg_w, W_BYTES, 4)
     w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(bcm), fx.Int32)
@@ -125,11 +125,11 @@ def _make_core(
     # lane L holds 16 B unit L of a 128-K chunk of a 16-row block
     w_base, npack, s_base, skey_of = {}, {}, {}, {}
     for key, n0, skey in cols:
-        w_base[key] = (n0 // fx.Int32(16)) * fx.Int32(W_K0 * 64) + lane
-        npack[key] = (n0 // fx.Int32(16)) % fx.Int32(2)
+        w_base[key] = (n0 // 16) * (W_K0 * 64) + lane
+        npack[key] = (n0 // 16) % 2
         skey_of[key] = skey
         if skey not in s_base:
-            s_base[skey] = (n0 // fx.Int32(32)) * fx.Int32(SC_STRIDE_N0) + lane
+            s_base[skey] = (n0 // 32) * SC_STRIDE_N0 + lane
 
     def new_wbuf():
         return {
@@ -148,12 +148,10 @@ def _make_core(
         for (k, g), r in buf["w"].items():
             fx.copy(
                 w_atom,
-                fx.slice(
-                    w_tiles, (None, w_base[k] + (k128 + fx.Int32(g)) * fx.Int32(64))
-                ),
+                fx.slice(w_tiles, (None, w_base[k] + (k128 + g) * 64)),
                 r,
             )
-        s_off = (k128 // fx.Int32(2)) * fx.Int32(64)  # 256-K scale block
+        s_off = (k128 // 2) * 64  # 256-K scale block
         for sk, r in buf["s"].items():
             fx.copy(ws_atom, fx.slice(ws_tiles, (None, s_base[sk] + s_off)), r)
 
@@ -167,10 +165,8 @@ def _make_core(
             v4 = Vec(fx.memref_load_vec(r))
             raw[k, g] = [fx.Int32(v4[j]) for j in range(4)]
             p = packed[skey_of[k]]
-            kpack = (kt * fx.Int32(KG) + fx.Int32(g)) % fx.Int32(
-                2
-            )  # 128-K chunk parity
-            sel = (kpack * fx.Int32(2) + npack[k]) * fx.Int32(0x01010101)
+            kpack = (kt * fx.Int32(KG) + g) % 2  # 128-K chunk parity
+            sel = (kpack * 2 + npack[k]) * 0x01010101
             lut[k, g] = _fp8_lut_predelta(_perm_u32(p, p, sel))
         return raw, lut
 
@@ -187,19 +183,19 @@ def _make_core(
     mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
 
     def swz(row, col16):
-        return col16 ^ (row & fx.Int32(CH - 1))
+        return col16 ^ (row & (CH - 1))
 
     def run(R, row_base16, hook=None, pre_a=None, post_a=None):
         MR = R // 16
         A_LOADS = -(-(R * CH) // NT)  # 16 B A chunks per thread per tile
         a_src, a_dst, a_ok, a_row, a_c16 = [], [], [], [], []
         for i in range_constexpr(A_LOADS):
-            ch = tx + fx.Int32(i * NT)
-            row = ch // fx.Int32(CH)
-            c16 = ch % fx.Int32(CH)
-            ok = row < fx.Int32(R)
+            ch = tx + i * NT
+            row = ch // CH
+            c16 = ch % CH
+            ok = row < R
             rowc = ok.select(row, fx.Int32(0))
-            a_dst.append(rowc * fx.Int32(CH) + swz(rowc, c16))
+            a_dst.append(rowc * CH + swz(rowc, c16))
             a_ok.append(ok)
             a_row.append(rowc)
             a_c16.append(c16)
@@ -218,7 +214,7 @@ def _make_core(
                 fx.copy(a_atom, fx.slice(a_tiles, (None, a_src[i] + k16)), a_regs[i])
 
         def store_a(slot):
-            s16 = fx.Int32(slot) * fx.Int32(SLOT // 16)
+            s16 = fx.Int32(slot) * (SLOT // 16)
             for i in range_constexpr(A_LOADS):
                 dst = fx.slice(lds16, (None, a_dst[i] + s16))
                 src = a_regs[i]
@@ -231,13 +227,9 @@ def _make_core(
             """16 B = the A fragments of MFMA steps s, s+1 (s even): one
             ds_read_b128 (conflict-free with the 16 B XOR swizzle; two b64 reads of
             the same bytes are 2-way bank conflicted)."""
-            row = lane_mod_16 + fx.Int32(mi * 16)
-            byte = fx.Int32((s // 4) * 128 + (s % 4) * 8) + lane_div_16 * fx.Int32(32)
-            off16 = (
-                row * fx.Int32(CH)
-                + swz(row, byte // fx.Int32(16))
-                + fx.Int32(slot) * fx.Int32(SLOT // 16)
-            )
+            row = lane_mod_16 + mi * 16
+            byte = (s // 4) * 128 + (s % 4) * 8 + lane_div_16 * 32
+            off16 = row * CH + swz(row, byte // 16) + fx.Int32(slot) * (SLOT // 16)
             r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
             fx.copy_atom_call(lds_r2_atom, fx.slice(lds16, (None, off16)), r)
             return Vec(fx.memref_load_vec(r))
@@ -318,7 +310,7 @@ def _make_core(
                 if const_expr(s == W_STEP and more_w):
                     load_w(wbufs[u][1 - p], kt + fx.Int32(PF))
                 if const_expr(s == ST_STEP and store_next):
-                    store_a(fx.Int32(1) - slot)
+                    store_a(1 - slot)
                     if const_expr(load_next2):
                         load_a(kt + fx.Int32(2))
                 a_cur = [
@@ -348,7 +340,7 @@ def _make_core(
         def _k_loop():
             for it in range((KT - KT_REST) // (2 * PF) - 1):
                 for q in range_constexpr(2 * PF):
-                    kt = fx.Int32(it) * fx.Int32(2 * PF) + fx.Int32(q)
+                    kt = fx.Int32(it) * (2 * PF) + q
                     tile_step(kt, q % PF, q // PF, True, True, True)
 
         _k_loop()

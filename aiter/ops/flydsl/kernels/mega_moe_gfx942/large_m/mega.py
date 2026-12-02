@@ -201,9 +201,7 @@ def compile_ep_mega(
                     open_mask = fx.Int32(0)
                     prod_mask = fx.Int32(0)
                     for q in range_constexpr(queues):
-                        seen = _uniform(
-                            _atomic_load_at(sched + fx.Int64(q * 4), "agent-one-as")
-                        )
+                        seen = _uniform(_atomic_load_at(sched + q * 4, "agent-one-as"))
                         bit = fx.Int32(1 << q)
                         open_mask = open_mask | (
                             seen < queue_tasks(fx.Int32(q))

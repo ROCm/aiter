@@ -84,15 +84,13 @@ def _ratio_store(k, item, G, raw=False):
     if const_expr(not raw):
         cur = cur_ok
         prv = (prv == fx.Float32(0.0)).select(one, prv)
-    ratio = (g == fx.Int32(0)).select(one, prv / cur_ok)
-    _lds_f32_store_masked(
-        k.lds_f32, fx.Int32(k.RATIO // 4) + g * fx.Int32(k.BM) + rr, ratio, ok
-    )
+    ratio = (g == 0).select(one, prv / cur_ok)
+    _lds_f32_store_masked(k.lds_f32, k.RATIO // 4 + g * k.BM + rr, ratio, ok)
     _lds_f32_store_masked(
         k.lds_f32,
-        fx.Int32(k.RATIO // 4 + G * k.BM) + rr,
+        k.RATIO // 4 + G * k.BM + rr,
         cur,
-        ok & (g == fx.Int32(G - 1)),
+        ok & (g == G - 1),
     )
 
 
@@ -107,10 +105,10 @@ def _ratios(k, split, scale_src, G, R, srow_of, tx, raw=False):
         tiles = _global_i32_buffer_tiles(*scale_src(), 1)
         atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
         for p in range_constexpr(-(-(R * G) // NT)):
-            idx = tx + fx.Int32(p * NT)
-            r = idx // fx.Int32(G)
-            g = idx % fx.Int32(G)
-            ok = r < fx.Int32(R)
+            idx = tx + p * NT
+            r = idx // G
+            g = idx % G
+            ok = r < R
             rr = ok.select(r, fx.Int32(0))
             srow = srow_of(rr)
             item = (
@@ -118,9 +116,7 @@ def _ratios(k, split, scale_src, G, R, srow_of, tx, raw=False):
                 g,
                 ok,
                 _buffer_i32_scalar_read(tiles, srow + g, atom),
-                _buffer_i32_scalar_read(
-                    tiles, srow + fx.max(g - fx.Int32(1), fx.Int32(0)), atom
-                ),
+                _buffer_i32_scalar_read(tiles, srow + fx.max(g - 1, fx.Int32(0)), atom),
             )
             if const_expr(split):
                 loaded.append(item)
@@ -142,15 +138,15 @@ def _group_hook(k, acc_rows):
         kk = s * 32  # K offset of MFMA step s in the ARB-K tile
         if const_expr(kk % 128 != 0):
             return
-        gidx = kt * fx.Int32(k.ARB // 128) + fx.Int32(kk // 128)
-        acc_rows(acc, gidx * fx.Int32(k.BM))
+        gidx = kt * (k.ARB // 128) + fx.Int32(kk // 128)
+        acc_rows(acc, gidx * k.BM)
 
     return hook
 
 
 def task_thread(tx, lane, wave):
     """(tx, lane, wave, lane // 16, lane % 16): a GEMM task's view of its thread."""
-    return tx, lane, wave, lane // fx.Int32(16), lane % fx.Int32(16)
+    return tx, lane, wave, lane // 16, lane % 16
 
 
 @flyc.jit
@@ -183,22 +179,17 @@ def gemm1_task(
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G1N, G2N = k.H, k.I, k.BM, k.G1N, k.G2N
     N2 = 2 * I
-    col0 = nb * fx.Int32(NI) + wave * fx.Int32(NIW)
+    col0 = nb * NI + wave * NIW
     cols = []
     for gu in range_constexpr(2):
         for c in range_constexpr(NC1):
-            n0 = e * fx.Int32(N2) + fx.Int32(gu * I) + col0 + fx.Int32(c * 16)
+            n0 = e * N2 + gu * I + col0 + c * 16
             cols.append(((gu, c), n0, (gu, c // 2)))
     exps = {
         (gu, c, v): fx.Int32(
             _global_i32_at(
                 a["w1e"],
-                e * fx.Int32(N2)
-                + fx.Int32(gu * I)
-                + col0
-                + fx.Int32(c * 16)
-                + lane_div_16 * fx.Int32(4)
-                + fx.Int32(v),
+                e * N2 + gu * I + col0 + c * 16 + lane_div_16 * 4 + v,
             )
         )
         for gu in range(2)
@@ -229,7 +220,7 @@ def gemm1_task(
     def acc_rows(acc, goff):
         for key in acc:
             for mi in range_constexpr(len(acc[key])):  # TR: lane = row mi*16 + L%16
-                rt = k.lds_f32[fx.Int32(k.RATIO // 4 + mi * 16) + goff + lane_mod_16]
+                rt = k.lds_f32[k.RATIO // 4 + mi * 16 + goff + lane_mod_16]
                 a4 = Vec(acc[key][mi].load())
                 acc[key][mi].store(
                     Vec.from_elements([a4[v] * rt for v in range(4)], fx.Float32)
@@ -242,12 +233,10 @@ def gemm1_task(
         GPW = NI // 128  # quant groups per row of the task, waves per group
         WPG = NW // GPW
         MR = R // 16
-        rows = [fx.Int32(mi * 16) + lane_mod_16 for mi in range(MR)]
+        rows = [mi * 16 + lane_mod_16 for mi in range(MR)]
         valid = [r < n_valid for r in rows]
         fac = {key: _channel_factor(v) for key, v in exps.items()}
-        rsc = [
-            fx.Float32(k.lds_f32[fx.Int32(k.RATIO // 4 + G1N * BM) + r]) for r in rows
-        ]
+        rsc = [fx.Float32(k.lds_f32[k.RATIO // 4 + G1N * BM + r]) for r in rows]
         ys = {}
         for mi in range_constexpr(MR):
             for c in range_constexpr(NC1):
@@ -259,7 +248,7 @@ def gemm1_task(
                     ys[mi, c] = silu_clamped_mul_batch(gv, uv, fx.Float32(-k.LIMIT))
                 else:
                     ys[mi, c] = silu_mul_batch(gv, uv)
-        col = nb * fx.Int32(NI) + wave * fx.Int32(NIW) + lane_div_16 * fx.Int32(4)
+        col = nb * NI + wave * NIW + lane_div_16 * 4
         for mi in range_constexpr(MR):
             am = fx.Int32(0)
             for c in range_constexpr(NC1):
@@ -267,19 +256,19 @@ def gemm1_task(
                     am = fx.max(am, _abs_bits(ys[mi, c][v]))
             am = fx.max(am, am.shuffle_xor(16, 64))
             am = fx.max(am, am.shuffle_xor(32, 64))
-            k.lds[rows[mi] * fx.Int32(NW) + wave] = am  # 4 lanes, same value
+            k.lds[rows[mi] * NW + wave] = am  # 4 lanes, same value
         gpu.barrier()
         if const_expr(wide):  # a2's descriptor starts at the block
-            out_rs = _rsrc(a["a2"] + fx.Int64(row0) * fx.Int64(I), BM * I)
+            out_rs = _rsrc(a["a2"] + fx.Int64(row0) * I, BM * I)
         else:
-            out_rs = _rsrc(a["a2"], fx.Int64(row0 + fx.Int32(BM)) * fx.Int64(I))
-        os_rs = _rsrc(a["a2s"], fx.Int64(row0 + fx.Int32(BM)) * fx.Int64(G2N * 4))
-        grp = wave // fx.Int32(WPG)
+            out_rs = _rsrc(a["a2"], fx.Int64(row0 + BM) * I)
+        os_rs = _rsrc(a["a2s"], fx.Int64(row0 + BM) * (G2N * 4))
+        grp = wave // WPG
         for mi in range_constexpr(MR):
             pv = Vec(
                 lds_vec_load(
                     k.lds_i32,
-                    (rows[mi] * fx.Int32(NW) + grp * fx.Int32(WPG)) * fx.Int32(4),
+                    (rows[mi] * NW + grp * WPG) * 4,
                     Vec.make_type(WPG, fx.Int32),
                     fx.Int32,
                     align=4 * WPG,
@@ -300,17 +289,15 @@ def gemm1_task(
                 buffer_store(
                     q,
                     out_rs,
-                    (arow * fx.Int32(I) + col + fx.Int32(c * 16)) // fx.Int32(4),
+                    (arow * I + col + c * 16) // 4,
                     mask=valid[mi],
                     cache_modifier=WT_AUX,
                 )
             buffer_store(
                 s,
                 os_rs,
-                srow * fx.Int32(G2N) + nb * fx.Int32(GPW) + grp,
-                mask=valid[mi]
-                & (lane_div_16 == fx.Int32(0))
-                & (wave % fx.Int32(WPG) == fx.Int32(0)),
+                srow * G2N + nb * GPW + grp,
+                mask=valid[mi] & (lane_div_16 == 0) & (wave % WPG == 0),
                 cache_modifier=WT_AUX,
             )
 
@@ -328,7 +315,7 @@ def gemm1_task(
         epilogue(R, acc)
         rocdl.s_waitcnt(vmcnt=0)  # a2 written through
         gpu.barrier()
-        if wave == fx.Int32(0):
+        if wave == 0:
             done()
 
     _dispatch_rows(k.ROWV, [n_valid <= fx.Int32(r) for r in k.ROWV[:-1]], run_rows)
@@ -366,17 +353,10 @@ def gemm2_task(
     ``raw_scales``: _ratio_store's ``raw``."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G2N, NO, NOW, NC2 = k.H, k.I, k.BM, k.G2N, k.NO, k.NOW, k.NC2
-    col0 = nb * fx.Int32(NO) + wave * fx.Int32(NOW)
-    cols = [
-        ((0, c), e * fx.Int32(H) + col0 + fx.Int32(c * 16), (0, c // 2))
-        for c in range(NC2)
-    ]
+    col0 = nb * NO + wave * NOW
+    cols = [((0, c), e * H + col0 + c * 16, (0, c // 2)) for c in range(NC2)]
     exps = [
-        fx.Int32(
-            _global_i32_at(
-                a["w2e"], e * fx.Int32(H) + col0 + fx.Int32(c * 16) + lane_mod_16
-            )
-        )
+        fx.Int32(_global_i32_at(a["w2e"], e * H + col0 + c * 16 + lane_mod_16))
         for c in range(NC2)
     ]
     arg_a, a_num_bytes = a_src()
@@ -402,7 +382,7 @@ def gemm2_task(
 
     def ratio4(base_f32, mi):
         """this lane's 4 rows (L//16)*4 + v of 16-row block mi from an f32 [BM] row."""
-        off = (base_f32 + fx.Int32(mi * 16) + lane_div_16 * fx.Int32(4)) * fx.Int32(4)
+        off = (base_f32 + mi * 16 + lane_div_16 * 4) * 4
         return Vec(
             lds_vec_load(
                 k.lds_i32, off, Vec.make_type(4, fx.Float32), fx.Float32, align=16
@@ -411,7 +391,7 @@ def gemm2_task(
 
     def acc_rows(acc, goff):
         for mi in range_constexpr(len(acc[0, 0])):
-            rt = ratio4(fx.Int32(k.RATIO // 4) + goff, mi)
+            rt = ratio4(k.RATIO // 4 + goff, mi)
             for c in range_constexpr(NC2):
                 a4 = Vec(acc[0, c][mi].load())
                 acc[0, c][mi].store(
@@ -433,12 +413,12 @@ def gemm2_task(
                 vals[mi, c] = [a4[v] * (wts[v] * fac[c]) for v in range(4)]
         gpu.barrier()  # ratio table / A region free for the staging tile
         for mi in range_constexpr(MR):
-            rows4 = fx.Int32(mi * 16) + lane_div_16 * fx.Int32(4)
+            rows4 = mi * 16 + lane_div_16 * 4
             for c in range_constexpr(NC2):
-                col = wave * fx.Int32(NOW) + fx.Int32(c * 16) + lane_mod_16
+                col = wave * NOW + c * 16 + lane_mod_16
                 bf4 = Vec.from_elements(vals[mi, c], fx.Float32).to(fx.BFloat16)
                 for v in range_constexpr(4):
-                    lds_bf16[(rows4 + fx.Int32(v)) * fx.Int32(NO) + col] = bf4[v]
+                    lds_bf16[(rows4 + v) * NO + col] = bf4[v]
         if const_expr(lgkm_wait):
             rocdl.s_waitcnt(lgkmcnt=0)
         gpu.barrier()
@@ -452,7 +432,7 @@ def gemm2_task(
             lambda: (a["a2s"], a2s_bytes()),
             G2N,
             R,
-            lambda rr: (row0 + rr) * fx.Int32(G2N),
+            lambda rr: (row0 + rr) * G2N,
             tx,
             raw_scales,
         )

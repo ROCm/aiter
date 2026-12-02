@@ -182,8 +182,8 @@ def ep_mega_kernel(
     def dest_rank(info):
         """The rank of a send info's global expert (the route's destination)."""
         if const_expr(E_LOCAL == 1 << E_SHIFT):
-            return info >> fx.Int32(ROW_BITS + E_SHIFT)
-        return (info >> fx.Int32(ROW_BITS)) // fx.Int32(E_LOCAL)
+            return info >> (ROW_BITS + E_SHIFT)
+        return (info >> ROW_BITS) // E_LOCAL
 
     def kernel(**args):
         lds_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
@@ -202,26 +202,23 @@ def ep_mega_kernel(
         )
         lds = ctx.lds
         tx0 = fx.Int32(fx.thread_idx.x)
-        lane0 = tx0 % fx.Int32(64)
-        wave0 = _u(tx0 // fx.Int32(64))
+        lane0 = tx0 % 64
+        wave0 = _u(tx0 // 64)
         sched0 = fx.Int64(args["sched"])
         nblk0 = args["nblk"]
         blocks = fx.min(
-            (_u(_global_i32_at(args["nv"], fx.Int32(0))) + fx.Int32(BM - 1))
-            // fx.Int32(BM),
+            (_u(_global_i32_at(args["nv"], fx.Int32(0))) + (BM - 1)) // BM,
             nblk0,
         )
 
         def queue_layout(q):
             """(first block, blocks) of queue q: a contiguous eighth of the blocks."""
-            first = blocks * q // fx.Int32(QUEUES)
-            return first, blocks * (q + fx.Int32(1)) // fx.Int32(QUEUES) - first
+            first = blocks * q // QUEUES
+            return first, blocks * (q + fx.Int32(1)) // QUEUES - first
 
         def queue_tasks(q):
             own = queue_layout(q)[1]
-            return fx.Int32(QPROD) + fx.Int32(UNIT * PAIR) * (
-                (own + fx.Int32(PAIR - 1)) // fx.Int32(PAIR)
-            )
+            return QPROD + UNIT * PAIR * ((own + (PAIR - 1)) // PAIR)
 
         def take_ticket(after_task):
             """(queue, ticket) of this workgroup's next task; ticket -1 when all queues are
@@ -234,39 +231,33 @@ def ep_mega_kernel(
             is left."""
             if const_expr(after_task):
                 gpu.barrier()  # the previous task's LDS reads are done
-            if wave0 == fx.Int32(0):
+            if wave0 == 0:
                 home = _home_queue(XCDS)
                 open_mask = fx.Int32(0)
                 prod_mask = fx.Int32(0)
                 for q in range_constexpr(QUEUES):
-                    seen = _u(
-                        _atomic_load_at(
-                            sched0 + fx.Int64(q * QSTRIDE * 4), "agent-one-as"
-                        )
-                    )
+                    seen = _u(_atomic_load_at(sched0 + q * QSTRIDE * 4, "agent-one-as"))
                     bit = fx.Int32(1 << q)
                     open_mask = open_mask | (seen < queue_tasks(fx.Int32(q))).select(
                         bit, fx.Int32(0)
                     )
-                    prod_mask = prod_mask | (seen < fx.Int32(QPROD)).select(
-                        bit, fx.Int32(0)
-                    )
-                mask = (prod_mask != fx.Int32(0)).select(prod_mask, open_mask)
+                    prod_mask = prod_mask | (seen < QPROD).select(bit, fx.Int32(0))
+                mask = (prod_mask != 0).select(prod_mask, open_mask)
                 got = fx.Int32(-1)
                 cand = home
                 tries = fx.Int32(0)
-                while (got < fx.Int32(0)) & (tries < fx.Int32(QUEUES)):
-                    cand = (home + tries) & fx.Int32(QUEUES - 1)
-                    if ((mask >> cand) & fx.Int32(1)) != fx.Int32(0):
+                while (got < 0) & (tries < QUEUES):
+                    cand = (home + tries) & (QUEUES - 1)
+                    if ((mask >> cand) & 1) != 0:
                         taken = _u(
                             lane0_add(
                                 lane0,
-                                sched0 + fx.Int64(cand * fx.Int32(QSTRIDE * 4)),
+                                sched0 + fx.Int64(cand * (QSTRIDE * 4)),
                                 1,
                             )
                         )
                         got = (taken < queue_tasks(cand)).select(taken, fx.Int32(-1))
-                    tries = tries + fx.Int32(1)
+                    tries = tries + 1
                 _store(lds, fx.Int32(0), cand)
                 _store(lds, fx.Int32(1), got)
             rocdl.s_waitcnt(lgkmcnt=0)
@@ -282,22 +273,20 @@ def ep_mega_kernel(
             """Wave j of producer ``index`` sends the routes the plan kernel sorted into slice
             8 index + j, in order, CHUNK at a time: all loads of a chunk, then the P2P
             stores, a vmcnt wait, and one arrived[block] increment per route."""
-            rows_cap = a["nblk"] * fx.Int32(BM)
+            rows_cap = a["nblk"] * BM
             n_routes = a["routes"]
-            x_rs = _rsrc(a["x8"], fx.Int64(a["tokens"]) * fx.Int64(H))
-            xs_rs = _rsrc(a["xs"], fx.Int64(a["tokens"]) * fx.Int64(SCALE_LANES * 16))
-            w_rs = _rsrc(a["tw"], fx.Int64(n_routes) * fx.Int64(4))
-            route_rs = _rsrc(a["route"], fx.Int64(n_routes) * fx.Int64(4))
-            info_rs = _rsrc(a["info"], fx.Int64(n_routes) * fx.Int64(4))
-            scale_lane = lane < fx.Int32(SCALE_LANES)
+            x_rs = _rsrc(a["x8"], fx.Int64(a["tokens"]) * H)
+            xs_rs = _rsrc(a["xs"], fx.Int64(a["tokens"]) * (SCALE_LANES * 16))
+            w_rs = _rsrc(a["tw"], fx.Int64(n_routes) * 4)
+            route_rs = _rsrc(a["route"], fx.Int64(n_routes) * 4)
+            info_rs = _rsrc(a["info"], fx.Int64(n_routes) * 4)
+            scale_lane = lane < SCALE_LANES
             # lane r < NPES (and every lane, mod NPES): (lo, hi) of rank r's buffer bases
-            peer = (lane & fx.Int32(NPES - 1)) * fx.Int32(2)
+            peer = (lane & (NPES - 1)) * 2
             bases = []
             for t in ("tab_a", "tab_s", "tab_id", "tab_w", "tab_ws"):
                 t_rs = _rsrc(a[t], NPES * 8)
-                bases.append(
-                    (fx.Int32(_ld(t_rs, peer)), fx.Int32(_ld(t_rs, peer + fx.Int32(1))))
-                )
+                bases.append((fx.Int32(_ld(t_rs, peer)), fx.Int32(_ld(t_rs, peer + 1))))
 
             def lane_value(values, j):
                 return fx.Int32(fx.gpu.shuffle_idx(fx.Int32(values), fx.Int32(j), 64))
@@ -308,35 +297,31 @@ def ep_mega_kernel(
                 lo, hi = [fx.Uint32(_readlane(h, rank)) for h in bases[which]]
                 base = fx.Int64((fx.Uint64(hi) << fx.Uint64(32)) | fx.Uint64(lo))
                 if const_expr(row is not None):
-                    base = base + fx.Int64(row) * fx.Int64(H)
+                    base = base + fx.Int64(row) * H
                 return _rsrc(base, nbytes)
 
-            per_slice = (n_routes + fx.Int32(PRODUCERS * 8 - 1)) // fx.Int32(
-                PRODUCERS * 8
-            )
-            start = (index * fx.Int32(8) + wave) * per_slice
+            per_slice = (n_routes + (PRODUCERS * 8 - 1)) // (PRODUCERS * 8)
+            start = (index * 8 + wave) * per_slice
             stop = fx.min(start + per_slice, n_routes)
             nxt = start
             while nxt < stop:
                 pos = nxt + lane
-                mine = (lane < fx.Int32(CHUNK)) & (pos < stop)
+                mine = (lane < CHUNK) & (pos < stop)
                 rts = fx.Int32(_ld(route_rs, pos, mask=mine))
                 infos = fx.Int32(_ld(info_rs, pos, mask=mine))
-                send = mine & (infos >= fx.Int32(0))
+                send = mine & (infos >= 0)
                 sends = send.select(fx.Int32(1), fx.Int32(0))
                 # all loads of the chunk before any store (a store may alias a later load
                 # for all LLVM knows)
                 pending = []
                 for j in range_constexpr(CHUNK):
                     rt = lane_value(rts, j)
-                    ok = lane_value(sends, j) != fx.Int32(0)
-                    token = rt >> fx.Int32(TOPK_SHIFT)
+                    ok = lane_value(sends, j) != 0
+                    token = rt >> TOPK_SHIFT
                     data = [
                         _ld(
                             x_rs,
-                            lane * fx.Int32(4)
-                            + fx.Int32(part * 256)
-                            + token * fx.Int32(H // 4),
+                            lane * 4 + part * 256 + token * (H // 4),
                             4,
                             ok,
                         )
@@ -344,7 +329,7 @@ def ep_mega_kernel(
                     ]
                     scales = _ld(
                         xs_rs,
-                        lane * fx.Int32(4) + token * fx.Int32(SCALE_LANES * 4),
+                        lane * 4 + token * (SCALE_LANES * 4),
                         4,
                         ok & scale_lane,
                     )
@@ -353,7 +338,7 @@ def ep_mega_kernel(
                         (rt, lane_value(infos, j), ok, token, data, scales, weight)
                     )
                 for rt, inf, ok, token, data, scales, weight in pending:
-                    row = inf & fx.Int32(ROW_MASK)
+                    row = inf & ROW_MASK
                     dest = ok.select(dest_rank(inf), fx.Int32(0))
                     if const_expr(WIDE):
                         # a route not sent: an empty descriptor drops the stores, so
@@ -361,9 +346,9 @@ def ep_mega_kernel(
                         nbytes = _u(ok.select(fx.Int32(H), fx.Int32(0)))
                         a_dst = peer_rsrc(0, dest, nbytes, row=_u(row))
                     else:
-                        a_dst = peer_rsrc(0, dest, fx.Int64(rows_cap) * fx.Int64(H))
+                        a_dst = peer_rsrc(0, dest, fx.Int64(rows_cap) * H)
                     for part in range_constexpr(H // 1024):
-                        a_off = lane * fx.Int32(4) + fx.Int32(part * 256)
+                        a_off = lane * 4 + part * 256
                         if const_expr(WIDE):
                             buffer_store(
                                 data[part], a_dst, a_off, cache_modifier=P2P_AUX
@@ -372,76 +357,72 @@ def ep_mega_kernel(
                             buffer_store(
                                 data[part],
                                 a_dst,
-                                a_off + row * fx.Int32(H // 4),
+                                a_off + row * (H // 4),
                                 mask=ok,
                                 cache_modifier=P2P_AUX,
                             )
                     buffer_store(
                         scales,
-                        peer_rsrc(
-                            1, dest, fx.Int64(rows_cap) * fx.Int64(SCALE_LANES * 16)
-                        ),
-                        lane * fx.Int32(4) + row * fx.Int32(SCALE_LANES * 4),
+                        peer_rsrc(1, dest, fx.Int64(rows_cap) * (SCALE_LANES * 16)),
+                        lane * 4 + row * (SCALE_LANES * 4),
                         mask=ok & scale_lane,
                         cache_modifier=P2P_AUX,
                     )
-                    first = ok & (lane == fx.Int32(0))
+                    first = ok & (lane == 0)
                     down_id = ((a["me"] << fx.Int32(token_shift)) | token) | (
-                        (rt & fx.Int32(TOPK - 1)) << fx.Int32(24)
+                        (rt & (TOPK - 1)) << 24
                     )
                     buffer_store(
                         _raw(down_id),
-                        peer_rsrc(2, dest, fx.Int64(rows_cap) * fx.Int64(4)),
+                        peer_rsrc(2, dest, fx.Int64(rows_cap) * 4),
                         row,
                         mask=first,
                         cache_modifier=P2P_AUX,
                     )
                     buffer_store(
                         weight,
-                        peer_rsrc(3, dest, fx.Int64(rows_cap) * fx.Int64(4)),
+                        peer_rsrc(3, dest, fx.Int64(rows_cap) * 4),
                         row,
                         mask=first,
                         cache_modifier=P2P_AUX,
                     )
                 rocdl.s_waitcnt(vmcnt=0)
-                src = dest_rank(infos) & fx.Int32(NPES - 1)
+                src = dest_rank(infos) & (NPES - 1)
                 ws_lo, ws_hi = [
                     fx.Uint32(fx.gpu.shuffle_idx(h, src, 64)) for h in bases[4]
                 ]
-                blk = (infos & fx.Int32(ROW_MASK)) // fx.Int32(BM)
+                blk = (infos & ROW_MASK) // BM
                 arrived = fx.Int64(
                     (fx.Uint64(ws_hi) << fx.Uint64(32)) | fx.Uint64(ws_lo)
-                ) + fx.Int64((fx.Int32(ARRIVED) + blk) * fx.Int32(4))
+                ) + fx.Int64((ARRIVED + blk) * 4)
                 if send:
                     _atomic_add_at(arrived, 1, "one-as")
-                nxt = nxt + fx.Int32(CHUNK)
+                nxt = nxt + CHUNK
 
         # ------------------------------------------------------------------ gemm1
         def gemm1(a, block, nb, tx, lane, wave):
             th = task_thread(tx, lane, wave)
             e = _u(_global_i32_at(a["eids"], block))
-            n_valid = _u(_global_i32_at(a["sched"], fx.Int32(SCHED_EXPECTED) + block))
-            rows_cap = a["nblk"] * fx.Int32(BM)
-            bx_m = block * fx.Int32(BM)
+            n_valid = _u(_global_i32_at(a["sched"], SCHED_EXPECTED + block))
+            rows_cap = a["nblk"] * BM
+            bx_m = block * BM
 
             def row_base16(row):  # sorted rows of the block; padding: past the end
                 if const_expr(WIDE):  # A's descriptor starts at the block
                     return (row < n_valid).select(
-                        row * fx.Int32(H // 16), fx.Int32(BM * (H // 16))
+                        row * (H // 16), fx.Int32(BM * (H // 16))
                     )
                 return (row < n_valid).select(
-                    (bx_m + row) * fx.Int32(H // 16), rows_cap * fx.Int32(H // 16)
+                    (bx_m + row) * (H // 16), rows_cap * (H // 16)
                 )
 
             def srow_of(rr):  # a padding row's scales read past the end: 0
-                return (rr < n_valid).select(
-                    (bx_m + rr) * fx.Int32(G1N), rows_cap * fx.Int32(G1N)
-                )
+                return (rr < n_valid).select((bx_m + rr) * G1N, rows_cap * G1N)
 
             def wait():  # every route of the block arrived
-                if wave == fx.Int32(0):
+                if wave == 0:
                     spin_ge(
-                        a["ws"] + fx.Int64((fx.Int32(ARRIVED) + block) * fx.Int32(4)),
+                        a["ws"] + fx.Int64((ARRIVED + block) * 4),
                         n_valid,
                         "one-as",
                     )
@@ -450,10 +431,7 @@ def ep_mega_kernel(
             def done():
                 lane0_add(
                     lane0,
-                    a["sched"]
-                    + fx.Int64(
-                        (fx.Int32(SCHED_EXPECTED) + a["nblk"] + block) * fx.Int32(4)
-                    ),
+                    a["sched"] + fx.Int64((SCHED_EXPECTED + a["nblk"] + block) * 4),
                     1,
                 )
 
@@ -467,11 +445,11 @@ def ep_mega_kernel(
                 th,
                 bcm=BCM1,
                 a_src=lambda: (
-                    (a["ra"] + fx.Int64(bx_m) * fx.Int64(H) if WIDE else a["ra"]),
-                    (fx.Int64(BM * H) if WIDE else fx.Int64(rows_cap) * fx.Int64(H)),
+                    (a["ra"] + fx.Int64(bx_m) * H if WIDE else a["ra"]),
+                    (fx.Int64(BM * H) if WIDE else fx.Int64(rows_cap) * H),
                 ),
                 row_base16=row_base16,
-                scale_src=lambda: (a["rs"], fx.Int64(rows_cap) * fx.Int64(G1N * 4)),
+                scale_src=lambda: (a["rs"], fx.Int64(rows_cap) * (G1N * 4)),
                 srow_of=srow_of,
                 wait=wait,
                 split=False,
@@ -483,22 +461,19 @@ def ep_mega_kernel(
         def gemm2(a, block, nb, tx, lane, wave):
             th = task_thread(tx, lane, wave)
             e = _u(_global_i32_at(a["eids"], block))
-            n_valid = _u(_global_i32_at(a["sched"], fx.Int32(SCHED_EXPECTED) + block))
-            rows_cap = a["nblk"] * fx.Int32(BM)
-            bx_m = block * fx.Int32(BM)
+            n_valid = _u(_global_i32_at(a["sched"], SCHED_EXPECTED + block))
+            rows_cap = a["nblk"] * BM
+            bx_m = block * BM
 
             def row_base16(row):
                 if const_expr(WIDE):  # A's descriptor starts at the block
-                    return row * fx.Int32(I // 16)
-                return (bx_m + row) * fx.Int32(I // 16)
+                    return row * (I // 16)
+                return (bx_m + row) * (I // 16)
 
             def wait():  # every gemm1 task of the block done
-                if wave == fx.Int32(0):
+                if wave == 0:
                     spin_ge(
-                        a["sched"]
-                        + fx.Int64(
-                            (fx.Int32(SCHED_EXPECTED) + a["nblk"] + block) * fx.Int32(4)
-                        ),
+                        a["sched"] + fx.Int64((SCHED_EXPECTED + a["nblk"] + block) * 4),
                         fx.Int32(NG),
                         "agent-one-as",
                     )
@@ -506,15 +481,13 @@ def ep_mega_kernel(
 
             def weights(R, data, mi):
                 """the route weights of this lane's rows (L//16)*4 + v of block mi."""
-                tiles = _global_i32_buffer_tiles(
-                    a["rw"], fx.Int64(rows_cap) * fx.Int64(4), 1
-                )
+                tiles = _global_i32_buffer_tiles(a["rw"], fx.Int64(rows_cap) * 4, 1)
                 atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-                rows4 = fx.Int32(mi * 16) + th[3] * fx.Int32(4)
+                rows4 = fx.Int32(mi * 16) + th[3] * 4
                 return [
-                    _buffer_i32_scalar_read(
-                        tiles, bx_m + rows4 + fx.Int32(v), atom
-                    ).bitcast(fx.Float32)
+                    _buffer_i32_scalar_read(tiles, bx_m + rows4 + v, atom).bitcast(
+                        fx.Float32
+                    )
                     for v in range(4)
                 ]
 
@@ -523,19 +496,19 @@ def ep_mega_kernel(
                 route's source rank (128 B per row per pass)."""
                 tab = global_typed_ptr(a["tab_out"], T.i64, align=8)
                 rid = global_typed_ptr(a["rid"], T.i32)
-                cs = (tx % fx.Int32(32)) * fx.Int32(2)
+                cs = (tx % 32) * 2
                 rows = []
                 for p in range_constexpr(-(-R // RPS)):
-                    rib = fx.Int32(p * RPS) + tx // fx.Int32(32)
+                    rib = p * RPS + tx // 32
                     sid = fx.Int32(rid[bx_m + fx.min(rib, fx.Int32(R - 1))])
-                    ok = (rib < fx.Int32(R)) & (rib < n_valid) & (sid >= fx.Int32(0))
+                    ok = (rib < R) & (rib < n_valid) & (sid >= 0)
                     rank = ok.select(
-                        (sid >> fx.Int32(token_shift)) & fx.Int32(NPES - 1), fx.Int32(0)
+                        (sid >> fx.Int32(token_shift)) & (NPES - 1), fx.Int32(0)
                     )
                     row_addr = (
                         fx.Int64(tab[rank])
-                        + fx.Int64(sid & fx.Int32(TOKEN_MASK)) * fx.Int64(H * 2)
-                        + fx.Int64((nb * fx.Int32(NO) + cs) * fx.Int32(2))
+                        + fx.Int64(sid & TOKEN_MASK) * (H * 2)
+                        + fx.Int64((nb * NO + cs) * 2)
                     )
                     rows.append((rib, row_addr, ok))
                 for rib, row_addr, ok in rows:
@@ -543,8 +516,7 @@ def ep_mega_kernel(
                         for s in range_constexpr(NO // 64):
                             pk = lds_vec_load(
                                 ctx.lds_i32,
-                                (rib * fx.Int32(NO) + cs + fx.Int32(s * 64))
-                                * fx.Int32(2),
+                                (rib * NO + cs + s * 64) * 2,
                                 Vec.make_type(2, fx.BFloat16),
                                 fx.BFloat16,
                                 align=4,
@@ -567,11 +539,11 @@ def ep_mega_kernel(
                 th,
                 bcm=BCM2,
                 a_src=lambda: (
-                    (a["a2"] + fx.Int64(bx_m) * fx.Int64(I) if WIDE else a["a2"]),
-                    (fx.Int64(BM * I) if WIDE else fx.Int64(rows_cap) * fx.Int64(I)),
+                    (a["a2"] + fx.Int64(bx_m) * I if WIDE else a["a2"]),
+                    (fx.Int64(BM * I) if WIDE else fx.Int64(rows_cap) * I),
                 ),
                 row_base16=row_base16,
-                a2s_bytes=lambda: fx.Int64(rows_cap) * fx.Int64(G2N * 4),
+                a2s_bytes=lambda: fx.Int64(rows_cap) * (G2N * 4),
                 before=lambda R: None,
                 wait=wait,
                 split=False,
@@ -583,14 +555,14 @@ def ep_mega_kernel(
         # ------------------------------------------------------------------ tasks
         def run_task(a, queue, ticket):
             tx, lane, wave = _opaque_tx(tx0)
-            if ticket < fx.Int32(QPROD):
-                produce(a, queue * fx.Int32(QPROD) + ticket, lane, wave)
+            if ticket < QPROD:
+                produce(a, queue * QPROD + ticket, lane, wave)
             else:
-                index = ticket - fx.Int32(QPROD)
+                index = ticket - QPROD
                 first, own = queue_layout(queue)
                 # groups of PAIR blocks; their tasks alternate between the blocks tile by
                 # tile, so both blocks of a group read each W tile at about the same time
-                groups = (own + fx.Int32(PAIR - 1)) // fx.Int32(PAIR)
+                groups = (own + (PAIR - 1)) // PAIR
                 gate_tasks, down_tasks = PAIR * NG, PAIR * ND
                 group_tasks = gate_tasks + down_tasks
                 lead = fx.min(groups, fx.Int32(LAG))
@@ -621,8 +593,8 @@ def ep_mega_kernel(
                         tail % fx.Int32(down_tasks),
                     ),
                 )
-                local = group * fx.Int32(PAIR) + sub % fx.Int32(PAIR)
-                tile = sub // fx.Int32(PAIR)
+                local = group * PAIR + sub % PAIR
+                tile = sub // PAIR
                 block = first + local
                 if (
                     local < own
@@ -633,7 +605,7 @@ def ep_mega_kernel(
                         gemm2(a, block, tile, tx, lane, wave)
 
         queue, ticket = take_ticket(False)
-        while ticket >= fx.Int32(0):
+        while ticket >= 0:
             run_task(reload_kernargs(PARAMS), queue, ticket)
             queue, ticket = take_ticket(True)
 
