@@ -44,6 +44,8 @@ RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
 # gfx1250 decode kernel checks: ragged, one-tile and multi-tile M.
 DECODE_MNK = [(1, 6144, 2048), (8, 6144, 2048), (33, 6144, 2048), (128, 6144, 2048)]
 DECODE_MNK += [(8, 2304, 6144), (24, 6144, 3072), (72, 6144, 6144)]
+# DP-attention (TP1) o_proj and QKV: full-M with a 3-rank K split at 96 and 128 rows
+DECODE_MNK += [(96, 6144, 8192), (96, 9856, 6144), (128, 9856, 6144)]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
