@@ -398,6 +398,57 @@ class PlanCacheTests(unittest.TestCase):
                 self.assertEqual(list(self.scope["_MOE_PLANS"]), [key])
                 self.assertIs(self.scope["_MOE_PLANS"][key], plan)
 
+    def test_requested_block_size_reaches_miss_and_checked_or_unchecked_hit(self):
+        lookup = mock.Mock(wraps=self.scope["get_2stage_cfgs"])
+        self.scope["get_2stage_cfgs"] = lookup
+        for requested in (None, 16, 32, 64):
+            for checking in ("0", "1"):
+                with self.subTest(requested=requested, checking=checking):
+                    self.scope["_MOE_PLANS"].clear()
+                    self.call(block_size_M=requested)
+                    (plan,) = self.scope["_MOE_PLANS"].values()
+                    # None must stay None in the lookup even after the plan
+                    # resolves its sorting block from metadata.block_m.
+                    self.assertEqual(plan.cfg_kwargs["block_size_M"], requested)
+                    self.assertEqual(lookup.call_args.kwargs["block_size_M"], requested)
+                    lookup.reset_mock()
+                    self.events.clear()
+                    with mock.patch.dict(
+                        os.environ, {"AITER_MOE_PLAN_CHECK": checking}
+                    ):
+                        self.call(block_size_M=requested)
+                    self.assertEqual(lookup.call_count, 1 + int(checking))
+                    for call in lookup.call_args_list:
+                        self.assertEqual(call.kwargs["block_size_M"], requested)
+                    self.assertEqual(self.events.count("resolve"), int(checking))
+                    self.assertEqual(self.events.count("run"), 1)
+
+    def test_changed_block_size_cannot_reuse_the_previous_tuned_plan(self):
+        fallback = types.SimpleNamespace(**(vars(self.metadata) | {"block_m": 16}))
+
+        def lookup(*args, block_size_M, **kwargs):
+            self.events.append("lookup")
+            # Model the upstream a16w4 row check: a mismatched caller block
+            # chooses a different backend. This is host control-flow coverage.
+            return fallback if block_size_M == 16 else self.metadata
+
+        self.scope["get_2stage_cfgs"] = lookup
+        run = mock.Mock(wraps=self.scope["_fused_moe_run"])
+        self.scope["_fused_moe_run"] = run
+        with mock.patch.dict(os.environ, {"AITER_MOE_PLAN_CHECK": "0"}):
+            for requested in (32, 16, None, 16, 32):
+                with self.subTest(requested=requested):
+                    self.call(block_size_M=requested)
+                    plan = run.call_args.args[0]
+                    self.assertIs(
+                        plan.metadata, fallback if requested == 16 else self.metadata
+                    )
+                    self.assertEqual(plan.cfg_kwargs["block_size_M"], requested)
+                    self.assertEqual(plan.block_size_M, requested or 32)
+        self.assertEqual(len(self.scope["_MOE_PLANS"]), 3)
+        self.assertEqual(self.events.count("resolve"), 3)
+        self.assertEqual(self.events.count("run"), 5)
+
     def test_mismatch_is_before_store_or_execution(self):
         key, plan = self.seed()
         # Change current-call resolution without changing its public inputs.
