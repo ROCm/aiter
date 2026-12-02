@@ -309,6 +309,22 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
+### KV compressor (`kv_compressor`)
+
+| Field            | Type | Description                                                          |
+|------------------|------|----------------------------------------------------------------------|
+| `compress_ratio` | int  | Context length divided by compressed keys. Use 4 (CSA) or 128 (HCA). |
+| `head_dim`       | int  | Head dimension of the compressed key. The bench supports only 512.   |
+
+This is the DeepSeek-V4 fused compress, norm, RoPE and cache-store kernel. The
+bench has tuned variants for compress ratios 4 and 128, and it uses the
+DeepSeek-V4-Pro TP4 state layout for both. The tool skips other ratios, so
+DeepSeek-V4.1 (ratios 2 and 1) has no shape. The bench runs M = `batch_size` x
+`seq_len` tokens in one launch and needs about 3 MB of device memory for each
+token, for each rotating buffer. Use a small `--batch_size` and `--seq_len`.
+It supports the `time` and `bandwidth` metrics. The bandwidth counts the state
+rows that the kernel gathers and the record that it writes.
+
 ### Indexer logits (`fp8_mqa_logits`, `pa_mqa_logits_mxfp4`)
 
 | Field            | Type | Description                                                 |

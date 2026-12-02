@@ -59,6 +59,12 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
     main as bench_fused_clamp_act_mul_main,
 )
+from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
+    VARIANTS as KV_COMPRESSOR_VARIANTS,
+)
+from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
+    main as bench_fused_kv_compress_main,
+)
 from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
     main as bench_fused_gdn_decode_main,
 )
@@ -165,6 +171,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     # Only the top-k part of the router and of the indexer. Router: top-k of the
     # expert scores. It has no sigmoid or sqrtsoftplus, bias or renorm.
     # Indexer: top-k of the scores of the compressed keys.
+    "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
     "pa_mqa_logits_mxfp4": bench_pa_mqa_logits_mxfp4_main,
     "topk_router": bench_topk_main,
@@ -201,10 +208,14 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
     "mhc_fused_post_pre": ("time", "bandwidth"),
     "causal_conv1d_prefill": ("time", "bandwidth"),
+    "kv_compressor": ("time", "bandwidth"),
     "fp8_mqa_logits": ("time", "throughput"),
     "topk_router": ("time",),
     "topk_indexer": ("time",),
 }
+
+# The fused KV compressor bench supports only this head dimension.
+KV_COMPRESSOR_HEAD_DIM = 512
 
 # Decode kernels that use batch_size as token concurrency and take their
 # context or state size from the shape, so only the first seq_len runs.
@@ -971,6 +982,66 @@ class PaMqaLogitsMxfp4KernelHandler(IndexerLogitsKernelHandler):
         return float(row["tflops"])
 
 
+class KvCompressorKernelHandler(KernelHandler):
+    """Handler for the DeepSeek-V4 fused KV compressor.
+
+    The bench runs M = batch_size x seq_len tokens in one launch. It has tuned
+    variants only for the compress ratios in KV_COMPRESSOR_VARIANTS.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        return [shape.copy() for shape in shapes]
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        ratios = sorted(
+            int(v["compress_ratio"]) for v in KV_COMPRESSOR_VARIANTS.values()
+        )
+        ratio = int(shape["compress_ratio"])
+        head_dim = int(shape["head_dim"])
+        if ratio not in ratios:
+            return (
+                f"the compressor bench has variants for compress ratios {ratios}; "
+                f"this shape has compress_ratio={ratio}"
+            )
+        if head_dim != KV_COMPRESSOR_HEAD_DIM:
+            return (
+                f"the compressor bench supports only head_dim={KV_COMPRESSOR_HEAD_DIM}; "
+                f"this shape has head_dim={head_dim}"
+            )
+        return None
+
+    def build_args(self) -> str:
+        return f"--variant cr{self._shape['compress_ratio']} --tokens {self._M}"
+
+    def parse_stdout(self, stdout: str) -> float:
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        # Row: tokens, single (us), 2-stage (us), single GB/s, us/token, speedup.
+        last_line = lines[-1] if lines else ""
+        values = last_line.split()
+        error = f"Unexpected compressor bench output: {last_line!r}"
+        if len(values) != 6:
+            raise ValueError(error)
+        try:
+            if self._metric == "time":
+                return float(values[1]) * 1e-3  # us -> ms
+            return float(values[3])  # GB/s
+        except ValueError as exc:
+            raise ValueError(error) from exc
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "compress_ratio": shape["compress_ratio"],
+            "head_dim": shape["head_dim"],
+            self._metric: bench_result,
+        }
+
+
 class MhcKernelHandler(KernelHandler):
     """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
 
@@ -1412,6 +1483,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k.startswith("topk_"), TopkKernelHandler),
+    (lambda k: k == "kv_compressor", KvCompressorKernelHandler),
     (lambda k: k == "fp8_mqa_logits", Fp8MqaLogitsKernelHandler),
     (lambda k: k == "pa_mqa_logits_mxfp4", PaMqaLogitsMxfp4KernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
