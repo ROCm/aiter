@@ -103,18 +103,20 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
 
 namespace aiter::mxfp4_moe {
 
-constexpr int kHiddenSize    = 4096;
 constexpr int kBlockM        = 32;
 constexpr int kThreads       = 1024;
 constexpr int kSortQuantCtas = 16;
-constexpr int kScaleCols     = kHiddenSize / 32;
+constexpr int kMxGroupSize   = 32;
 
-// Routed-MoE shapes the sort kernel is instantiated for. NumExperts and TopK
-// are template parameters (the expert histogram lives in LDS), so widening the
-// support surface means adding a row here.
+// (NumExperts, TopK, HiddenSize) shapes the kernel is instantiated for. All
+// three are template parameters (the expert histogram lives in LDS and the
+// hidden size fixes the per-token group count), so widening the support
+// surface means adding a row here and to _FUSED_DECODE_SORT_QUANT_ROUTES in
+// aiter/fused_moe.py.
 #define AITER_MXFP4_SORT_QUANT_ROUTES(_) \
-    _(512, 10)                           \
-    _(513, 11)
+    _(512, 10, 4096)                     \
+    _(513, 11, 4096)                     \
+    _(513, 11, 2560)
 
 __device__ __forceinline__ int pack_token_topk_id(int token_id, int topk_id)
 {
@@ -169,13 +171,15 @@ __device__ __forceinline__ int dpp_inclusive_scan_wave(int value)
 #endif
 }
 
-template <int NumCtas>
+template <int NumCtas, int HiddenSize>
 __device__ __forceinline__ void zero_moe_output(void* output, int tokens)
 {
+    // A BF16/FP16 row must split into whole int4 stores.
+    static_assert((HiddenSize * 2) % sizeof(int4) == 0, "moe_buf rows must be whole int4 vectors");
     if(output == nullptr)
         return;
 
-    constexpr long long row_bytes = static_cast<long long>(kHiddenSize) * 2;
+    constexpr long long row_bytes = static_cast<long long>(HiddenSize) * 2;
     const long long total_vecs = (static_cast<long long>(tokens) * row_bytes) / sizeof(int4);
     const long long global_thread =
         static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -290,15 +294,18 @@ __device__ __forceinline__ void build_sorted_metadata(
     }
 }
 
-template <int QuantCtas>
-__device__ __forceinline__ void quantize_activations_compact(
-    const hip_bfloat16* hidden_states,
-    uint8_t* activation_quant,
-    uint8_t* activation_scale_token,
-    int tokens)
+template <int QuantCtas, int HiddenSize>
+__device__ __forceinline__ void quantize_activations_compact(const hip_bfloat16* hidden_states,
+                                                             uint8_t* activation_quant,
+                                                             uint8_t* activation_scale_token,
+                                                             int tokens)
 {
     using bf16x2_t = __bf16 __attribute__((ext_vector_type(2)));
-    constexpr int groups_per_token = kHiddenSize / 32;
+    // Groups are numbered flat across [tokens, HiddenSize / 32], so the
+    // payload and scale offsets below are row-major for any whole-group H.
+    static_assert(HiddenSize % kMxGroupSize == 0,
+                  "hidden size must be a whole number of MX groups");
+    constexpr int groups_per_token = HiddenSize / kMxGroupSize;
     constexpr int groups_per_wave = 16;
     constexpr int groups_per_cta = (kThreads / 64) * groups_per_wave;
 
@@ -370,25 +377,24 @@ __device__ __forceinline__ void quantize_activations_compact(
     }
 }
 
-template <int NumExperts, int TopK>
-__global__ void __launch_bounds__(kThreads) moe_sort_quant_kernel(
-    const hip_bfloat16* hidden_states,
-    const int32_t* topk_ids,
-    const float* topk_weights,
-    int32_t* sorted_token_ids,
-    float* sorted_weights,
-    int32_t* sorted_expert_ids,
-    int32_t* num_valid_ids,
-    void* moe_buf,
-    uint8_t* activation_quant,
-    uint8_t* activation_scale_token,
-    int tokens,
-    const int32_t* num_local_tokens)
+template <int NumExperts, int TopK, int HiddenSize>
+__global__ void __launch_bounds__(kThreads) moe_sort_quant_kernel(const hip_bfloat16* hidden_states,
+                                                                  const int32_t* topk_ids,
+                                                                  const float* topk_weights,
+                                                                  int32_t* sorted_token_ids,
+                                                                  float* sorted_weights,
+                                                                  int32_t* sorted_expert_ids,
+                                                                  int32_t* num_valid_ids,
+                                                                  void* moe_buf,
+                                                                  uint8_t* activation_quant,
+                                                                  uint8_t* activation_scale_token,
+                                                                  int tokens,
+                                                                  const int32_t* num_local_tokens)
 {
     // moe_buf is zeroed whole, so a row past the local-token count reads 0
     // rather than what the buffer held; only the local rows are sorted and
     // quantized, as moe_sorting_opus_fwd sorts them.
-    zero_moe_output<kSortQuantCtas>(moe_buf, tokens);
+    zero_moe_output<kSortQuantCtas, HiddenSize>(moe_buf, tokens);
     if(num_local_tokens != nullptr)
         tokens = min(tokens, *num_local_tokens);
     if(blockIdx.x == 0)
@@ -404,7 +410,7 @@ __global__ void __launch_bounds__(kThreads) moe_sort_quant_kernel(
     }
     else
     {
-        quantize_activations_compact<kSortQuantCtas - 1>(
+        quantize_activations_compact<kSortQuantCtas - 1, HiddenSize>(
             hidden_states, activation_quant, activation_scale_token, tokens);
     }
 }
@@ -490,19 +496,19 @@ void mxfp4_moe_sort_quant_fwd(aiter_tensor_t& hidden_states,
                 ": expected int32 sorted_token_ids, fp32 sorted_weights, int32 "
                 "sorted_expert_ids, and int32 num_valid_ids");
     const int topk = topk_ids.dim() == 2 ? static_cast<int>(topk_ids.size(1)) : 0;
+    const int hidden = hidden_states.dim() == 2 ? static_cast<int>(hidden_states.size(1)) : 0;
 
-#define AITER_MXFP4_SORT_QUANT_MATCH(NUM_EXPERTS, TOPK) \
-    || (num_experts == (NUM_EXPERTS) && topk == (TOPK))
+#define AITER_MXFP4_SORT_QUANT_MATCH(NUM_EXPERTS, TOPK, HIDDEN) \
+    || (num_experts == (NUM_EXPERTS) && topk == (TOPK) && hidden == (HIDDEN))
     const bool route_supported =
         false AITER_MXFP4_SORT_QUANT_ROUTES(AITER_MXFP4_SORT_QUANT_MATCH);
 #undef AITER_MXFP4_SORT_QUANT_MATCH
 
-    AITER_CHECK(hidden_states.dim() == 2 && hidden_states.size(1) == kHiddenSize &&
-                    topk_ids.dim() == 2 && topk_ids.size(0) == hidden_states.size(0) &&
-                    route_supported,
+    AITER_CHECK(hidden_states.dim() == 2 && topk_ids.dim() == 2 &&
+                    topk_ids.size(0) == hidden_states.size(0) && route_supported,
                 __func__,
-                ": only H=4096 with (num_experts, topk) in "
-                "{(512,10), (513,11)} is supported");
+                ": only (num_experts, topk, H) in "
+                "{(512,10,4096), (513,11,4096), (513,11,2560)} is supported");
     AITER_CHECK(hidden_states.is_contiguous() && topk_ids.is_contiguous() &&
                     topk_weights.is_contiguous() && sorted_token_ids.is_contiguous() &&
                     sorted_weights.is_contiguous() && sorted_expert_ids.is_contiguous() &&
@@ -534,17 +540,15 @@ void mxfp4_moe_sort_quant_fwd(aiter_tensor_t& hidden_states,
     AITER_CHECK(topk_weights.numel() == topk_ids.numel() &&
                     activation_quant.numel() == hidden_states.numel() / 2 &&
                     activation_scale_token.numel() ==
-                        hidden_states.size(0) * kScaleCols &&
+                        hidden_states.size(0) * (hidden / kMxGroupSize) &&
                     num_valid_ids.numel() >= 2,
                 __func__,
                 ": incompatible fused sort/quant tensor sizes");
     AITER_CHECK(moe_buf.numel() == 0 ||
-                    ((moe_buf.dtype() == AITER_DTYPE_bf16 ||
-                      moe_buf.dtype() == AITER_DTYPE_fp16) &&
-                     moe_buf.numel() >=
-                         static_cast<int64_t>(tokens) * kHiddenSize),
+                    ((moe_buf.dtype() == AITER_DTYPE_bf16 || moe_buf.dtype() == AITER_DTYPE_fp16) &&
+                     moe_buf.numel() >= static_cast<int64_t>(tokens) * hidden),
                 __func__,
-                ": moe_buf must be empty or contain at least M*4096 BF16/FP16 elements");
+                ": moe_buf must be empty or contain at least M*H BF16/FP16 elements");
 
     AITER_CHECK(sorted_token_ids.numel() >= required_sorted &&
                     sorted_weights.numel() >= required_sorted &&
@@ -571,23 +575,22 @@ void mxfp4_moe_sort_quant_fwd(aiter_tensor_t& hidden_states,
         num_local_tokens.has_value()
             ? static_cast<const int32_t*>(num_local_tokens.value().data_ptr())
             : nullptr;
-#define AITER_MXFP4_SORT_QUANT_LAUNCH(NUM_EXPERTS, TOPK)                            \
-    if(num_experts == (NUM_EXPERTS) && topk == (TOPK))                              \
-    {                                                                               \
-        aiter::mxfp4_moe::moe_sort_quant_kernel<(NUM_EXPERTS), (TOPK)>              \
-            <<<dim3(kSortQuantCtas), dim3(kThreads), 0, stream>>>(                  \
-                hidden_ptr,                                                         \
-                topk_ids_ptr,                                                       \
-                topk_weights_ptr,                                                   \
-                sorted_ids_ptr,                                                     \
-                sorted_weights_ptr,                                                 \
-                sorted_experts_ptr,                                                 \
-                num_valid_ptr,                                                      \
-                moe_buf_ptr,                                                        \
-                activation_quant_ptr,                                               \
-                activation_scale_token_ptr,                                         \
-                tokens,                                                             \
-                num_local_tokens_ptr);                                              \
+#define AITER_MXFP4_SORT_QUANT_LAUNCH(NUM_EXPERTS, TOPK, HIDDEN)                              \
+    if(num_experts == (NUM_EXPERTS) && topk == (TOPK) && hidden == (HIDDEN))                  \
+    {                                                                                         \
+        aiter::mxfp4_moe::moe_sort_quant_kernel<(NUM_EXPERTS), (TOPK), (HIDDEN)>              \
+            <<<dim3(kSortQuantCtas), dim3(kThreads), 0, stream>>>(hidden_ptr,                 \
+                                                                  topk_ids_ptr,               \
+                                                                  topk_weights_ptr,           \
+                                                                  sorted_ids_ptr,             \
+                                                                  sorted_weights_ptr,         \
+                                                                  sorted_experts_ptr,         \
+                                                                  num_valid_ptr,              \
+                                                                  moe_buf_ptr,                \
+                                                                  activation_quant_ptr,       \
+                                                                  activation_scale_token_ptr, \
+                                                                  tokens,                     \
+                                                                  num_local_tokens_ptr);      \
     }
     AITER_MXFP4_SORT_QUANT_ROUTES(AITER_MXFP4_SORT_QUANT_LAUNCH)
 #undef AITER_MXFP4_SORT_QUANT_LAUNCH
