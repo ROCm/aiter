@@ -364,8 +364,8 @@ def compile_a6w6_gemm_4w(
         c_m: fx.Int32,
         c_n: fx.Int32,
     ):
-        m_blocks = c_m // BLOCK_M
-        n_blocks = c_n // BLOCK_N
+        m_blocks = ceildiv(c_m, BLOCK_M)
+        n_blocks = ceildiv(c_n, BLOCK_N)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         stage_ptrs = [lds.stage_0.ptr, lds.stage_1.ptr, lds.stage_2.ptr]
@@ -502,9 +502,9 @@ def compile_a6w6_gemm_4w(
                         if const_expr(new_a[ii] is None and sched.last_a[ii] <= idx):
                             new_a[ii] = read_a(next_stage, ii)
                             fx.rocdl.sched_barrier(0)
-            while const_expr(len(vmem) > 0):
-                vmem.pop(0)()
-                fx.rocdl.sched_barrier(0)
+            # A tile that prefetches has a next tile, so each of its TILE_VMEM ops got
+            # one of the schedule's TILE_VMEM slots.
+            assert not vmem
             if const_expr(epilogue):
                 for (pi, pg), done in sched.pair_done.items():
                     if const_expr(done + EPI_LAG >= len(sched.order)):

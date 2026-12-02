@@ -17,6 +17,7 @@ import torch
 from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds, get_gfx_runtime
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 BLOCK_M = 256
 BLOCK_N = 256
@@ -27,21 +28,20 @@ TILE_BYTES = BLOCK_M * BLOCK_K * 6 // 8
 SCALE_TILE_BYTES = BLOCK_M * BLOCK_K // 32
 DEFAULT_XCD_SWIZZLE = 4
 
-_compile = None
 _run_compiled = None
 _fx = None
 
 
 def _lazy_import() -> None:
-    global _compile, _run_compiled, _fx
-    if _compile is not None:
+    """The launch helpers. Only the factory imports the kernel module, so a launch
+    that the AOT cache serves does not."""
+    global _run_compiled, _fx
+    if _run_compiled is not None:
         return
     import flydsl.expr as fx_mod
 
-    from .kernels.gemm_a6w6_4wave import compile_a6w6_gemm_4w
     from .kernels.tensor_shim import _run_compiled as run_compiled
 
-    _compile = compile_a6w6_gemm_4w
     _run_compiled = run_compiled
     _fx = fx_mod
 
@@ -53,6 +53,7 @@ _KERNEL_NAME_RE = re.compile(
 )
 
 
+@functools.cache
 def make_kernel_name(
     *,
     xcd_swizzle: int = DEFAULT_XCD_SWIZZLE,
@@ -85,27 +86,31 @@ def compile_a6w6_gemm(
 ):
     """Compile and memoize the current device's launcher for the padded contraction
     dimension ``K``."""
-    return _compile_a6w6_gemm(
-        torch.cuda.current_device(), int(K), int(xcd_swizzle), int(mblk_n), bar
-    )
+    return _compile_a6w6_gemm(*_launcher_key(K, xcd_swizzle, mblk_n, bar))
 
 
-@functools.lru_cache(maxsize=256)
-def _compile_a6w6_gemm(device, K, xcd_swizzle, mblk_n, bar):
-    # device only keys the cache: a launcher runs on the device that first ran it.
-    _lazy_import()
+def _launcher_key(K, xcd_swizzle, mblk_n, bar):
+    """``_compile_a6w6_gemm``'s arguments for the current device."""
     if K < MIN_K or K % BLOCK_K:
         raise ValueError(
             f"[FlyDSL A6W6 4wave] padded K must be a multiple of {BLOCK_K} of at "
             f"least {MIN_K}, got {K}"
         )
     num_xcds = get_cdna4_num_xcds() if xcd_swizzle > 0 else 8
-    return _compile(
-        K=int(K),
-        xcd_swizzle=int(xcd_swizzle),
-        num_xcds=int(num_xcds),
-        mblk_n=int(mblk_n),
-        bar=bar,
+    device = torch.device("cuda", torch.cuda.current_device())
+    return device, int(K), int(xcd_swizzle), int(num_xcds), int(mblk_n), bar
+
+
+@aot_factory("gemm_a6w6_4wave")
+@functools.lru_cache(maxsize=256)
+def _compile_a6w6_gemm(device: torch.device, K, xcd_swizzle, num_xcds, mblk_n, bar):
+    """The launcher for ``device``, the current one. The device keeps one launcher
+    per device on the JIT path; an AOT entry serves every device with ``num_xcds``
+    XCDs."""
+    from .kernels.gemm_a6w6_4wave import compile_a6w6_gemm_4w
+
+    return compile_a6w6_gemm_4w(
+        K=K, xcd_swizzle=xcd_swizzle, num_xcds=num_xcds, mblk_n=mblk_n, bar=bar
     )
 
 
@@ -166,9 +171,9 @@ def run_gemm_a6w6_4wave(
             return run_gemm_a6w6_4wave(
                 A, B, A_scale, B_scale, out, K, xcd_swizzle, mblk_n, bar
             )
-    executable = _compile_a6w6_gemm(device, int(K), int(xcd_swizzle), int(mblk_n), bar)
+    _lazy_import()
     _run_compiled(
-        executable,
+        _compile_a6w6_gemm.lazy(*_launcher_key(K, xcd_swizzle, mblk_n, bar)),
         A.view(-1),
         B.view(-1),
         out.view(-1),

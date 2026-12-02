@@ -374,9 +374,9 @@ def compile_a6w6_host_4w(
                             ):
                                 new_a[ii] = read_a(next_stage, ii)
                                 fx.rocdl.sched_barrier(0)
-                    while const_expr(len(vmem) > 0):
-                        vmem.pop(0)()
-                        fx.rocdl.sched_barrier(0)
+                    # A tile that prefetches has a next tile, so each of its TILE_VMEM
+                    # ops got one of the schedule's TILE_VMEM slots.
+                    assert not vmem
                     return accs, new_a, new_b, new_scales
 
                 def static_step(accs, a_ops, b_ops, scales, t, k_tile=k_tile):
