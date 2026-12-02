@@ -428,6 +428,14 @@ def flydsl_mxfp8_4wave_bmm(
     [b, N/32, K/32] (32x32 blocks) or [b, N, K/32] (1x32); Out bf16 [M, b, N] contiguous.
     N a multiple of 256, K a multiple of 256 and >= 512. Runs as one persistent GEMM over
     b * N columns (``compile_mxfp8_4wave_gemm(batch=b)``)."""
+    from .kernels.tensor_shim import check_e8m0
+
+    # the operands are flattened into byte buffers below: check what that relies on
+    if XQ.dim() != 3 or WQ.dim() != 3:
+        raise ValueError(
+            f"[FlyDSL mxfp8 4wave] bmm A/B must be 3-D, got {tuple(XQ.shape)}, "
+            f"{tuple(WQ.shape)}"
+        )
     m, b, k = XQ.shape
     bw, n, kw = WQ.shape
     if bw != b or kw != k:
@@ -435,6 +443,25 @@ def flydsl_mxfp8_4wave_bmm(
             f"[FlyDSL mxfp8 4wave] bmm shapes A {tuple(XQ.shape)}, B {tuple(WQ.shape)} "
             "do not agree"
         )
+    if XQ.element_size() != 1 or WQ.element_size() != 1:
+        raise ValueError("[FlyDSL mxfp8 4wave] bmm A/B must be 1-byte fp8 storage")
+    if XQ.device.type != "cuda" or any(
+        t.device != XQ.device for t in (WQ, x_scale, w_scale, Out)
+    ):
+        raise ValueError(
+            "[FlyDSL mxfp8 4wave] every operand must be on A's CUDA device"
+        )
+    owner = "FlyDSL mxfp8 4wave"
+    check_e8m0(x_scale, "x_scale", owner, (m, b, k // SCALE_GROUP))
+    if tuple(w_scale.shape) not in (
+        (b, n, k // SCALE_GROUP),
+        (b, n // SCALE_GROUP, k // SCALE_GROUP),
+    ):
+        raise ValueError(
+            f"[FlyDSL mxfp8 4wave] bmm w_scale must be [b, N, K/32] (1x32) or "
+            f"[b, N/32, K/32] (32x32), got {tuple(w_scale.shape)}"
+        )
+    check_e8m0(w_scale, "w_scale", owner)
     if fuse_quant:
         out_ok = Out.dtype == torch.uint8 and Out.numel() == m * b * n * 33 // 32
     else:
@@ -462,11 +489,6 @@ def flydsl_mxfp8_4wave_bmm(
 
         parents = -(-m // BLOCK_M) * (n_tot // BLOCK_N)
         x_scale_rowmajor = parents <= get_cu_num()
-    if x_scale.numel() != m * b * (k // SCALE_GROUP) or not x_scale.is_contiguous():
-        raise ValueError(
-            f"[FlyDSL mxfp8 4wave] bmm x_scale must be a contiguous [M, b, K/32] e8m0, "
-            f"got {tuple(x_scale.shape)}"
-        )
     with torch.cuda.device(XQ.device):
         if x_scale_rowmajor:  # the kernel reads [M, b, K / 32] as is
             xs_s = x_scale.view(torch.uint8).view(-1)

@@ -766,6 +766,9 @@ class StoreCLds:
         e8 = emit_mx_e8m0_scale(
             amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
         )
+        # a group holding an Inf (bf16 output overflow) gets the largest finite scale,
+        # 2^127 (0xFE), as per_1x32_mx_quant_hip's mxfp8_cap_scale does
+        e8 = _min(fx.Int32(e8), fx.Int32(254))
         scale = (fx.Int32(e8) << fx.Int32(23)).bitcast(fx.Float32)
         codes = []
         for d in range_constexpr(2):
