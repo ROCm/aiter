@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""MiniMax-M3 TP4 decode QKV chain in one gfx1250 launch.
+"""MiniMax-M3 decode QKV chain in one gfx1250 launch.
 
-The native-MXFP8 QKV GEMM (rows [q | k | v | index-q | index-k], 128-wide heads,
-K 6144) with the Gemma q/k RMS norm, partial NeoX RoPE (rotary 64), bf16 q /
-index-q and the NVFP4 K / V / index-K row inserts fused into its tail.
+The native-MXFP8 QKV GEMM (rows [q | k | v | index-q | index-k], 128-wide heads:
+``nq`` q, ``nkv`` k and ``nkv`` v heads, ``niq`` index-q heads and the index-k
+head a rank; K = the hidden size) with the Gemma q/k RMS norm, partial NeoX RoPE
+(rotary 64), bf16 q / index-q and the NVFP4 K / V / index-K row inserts fused
+into its tail. The module constants ``NQ``, ``NKV``, ``K_DIM`` are the TP4 rank's
+(16, 1, 6144), the defaults of every helper and of the launch.
 
 Grid (ns * ks, heads, ceil(M / tile_m)); the ns * ks workgroups of one (head, row
 tile) are one hardware cluster (a cluster sits inside one 16-CU shader engine, so
@@ -32,10 +35,10 @@ reaches it exactly once (no early exit) and grid x is the cluster size.
 
 Layouts: A [M, K] e4m3 row-major (row stride a multiple of 16 bytes), A scale
 [M, K / 32] e8m0 row-major, W [N, K] e4m3 (16, 16) preshuffled, W scale [N, K / 32]
-e8m0 32x4 shuffled. K / V caches: NVFP4 row layout, payload [pages, 1, 128, 64] u8
-+ E4M3 scale planes [pages, 1, 128, 8]; index cache payload [pages, 128, 64] +
-scales [pages, 128, 8]. One KV head (TP4); the head strides are accepted for the
-host contract and unused.
+e8m0 32x4 shuffled. K / V caches: NVFP4 row layout, payload [pages, nkv, 128, 64]
+u8 + E4M3 scale planes [pages, nkv, 128, 8] (any page and head strides); index
+cache payload [pages, 128, 64] + scales [pages, 128, 8]. KV head h of a k / v head
+row is ``head - nq`` / ``head - nq - nkv``.
 
 Measured on gfx1250 (MI455X, 256 CUs as 16 shader engines of 16): a CU reads
 ~150 GB/s, global writes cost ~4x reads past ~8 MB, and a cluster stays inside a
@@ -73,12 +76,14 @@ A_BATCH = 32  # 16-byte activation units a thread has in flight while staging
 P_PAD = 16  # LDS row pad of the partial tile
 
 
-def chain_heads(niq: int) -> int:
-    return NQ + 2 * NKV + niq + 1
+def chain_heads(niq: int, nq: int = NQ, nkv: int = NKV) -> int:
+    return nq + 2 * nkv + niq + 1
 
 
-def chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage=1):
-    steps_total = K_DIM // WMMA_K
+def chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage=1, k=K_DIM):
+    if k % WMMA_K:
+        return f"K={k} must be a multiple of {WMMA_K}"
+    steps_total = k // WMMA_K
     if ns not in (1, 2, 4, 8) or ns * ks > 16 or ns * ks < 2:
         return f"ns={ns} x ks={ks} must be a 2..16 cluster"
     if steps_total % (ks * kw):
@@ -93,11 +98,11 @@ def chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage=1):
         return "more than 32 waves"
     if astage == 1 and (tile_m * steps * 8) % block:
         return "staged activation does not divide over the block"
-    if astage == 2 and ((K_DIM // ks) % A_KC or block // WAVE < (K_DIM // ks) // A_KC):
+    if astage == 2 and ((k // ks) % A_KC or block // WAVE < (k // ks) // A_KC):
         return f"TDM activation: whole {A_KC}-byte K chunks, one wave a chunk"
     if depth < 1:
         return "depth >= 1"
-    if chain_lds_bytes(tile_m, ns, ks, kw, astage) > 320 * 1024:
+    if chain_lds_bytes(tile_m, ns, ks, kw, astage, k) > 320 * 1024:
         return "LDS over 320 KB"
     return None
 
@@ -106,11 +111,11 @@ A_KC = 512  # K bytes of one TDM activation chunk (the pad interval must be <= 1
 A_PAD = 16  # its LDS row pad (the production GEMMs' LDS_PAD_A)
 
 
-def chain_lds_bytes(tile_m, ns, ks, kw, astage=1):
+def chain_lds_bytes(tile_m, ns, ks, kw, astage=1, k=K_DIM):
     if astage == 2:
-        a = (K_DIM // ks) // A_KC * tile_m * (A_KC + A_PAD)
+        a = (k // ks) // A_KC * tile_m * (A_KC + A_PAD)
     else:
-        a = tile_m * (K_DIM // ks) if astage else 0
+        a = tile_m * (k // ks) if astage else 0
     p = kw * tile_m * (D // ns * 4 + P_PAD)
     return max(a, p)
 
@@ -250,6 +255,9 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
     astage: Constexpr[int] = 1,
     wcpol: Constexpr[int] = 0,
     owner_keeps: Constexpr[int] = 0,
+    nq: Constexpr[int] = NQ,
+    nkv: Constexpr[int] = NKV,
+    kdim: Constexpr[int] = K_DIM,
 ):
     # astage 1: the activation slab is staged in LDS through VGPRs; 2: by TDM in
     # 512-byte K chunks into padded LDS rows (the production gfx1250 GEMMs'
@@ -259,11 +267,15 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
     # policy (1: non-temporal; every weight byte is read once). owner_keeps: a rank's
     # own K-part of the rows it reduces stays in its LDS K-wave planes (and padding
     # rows are never written), so only the other ranks' rows cross the slab.
-    err = chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage)
+    # nq / nkv / kdim: the rank's q and kv heads and the hidden size (the TP4 rank's
+    # by default).
+    err = chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage, kdim)
     if err is not None:
         raise ValueError(f"qkv chain: {err}")
-    K = K_DIM
-    HEADS = chain_heads(niq)
+    if nq < 1 or nkv < 1 or niq < 1:
+        raise ValueError(f"qkv chain: heads nq={nq}, nkv={nkv}, niq={niq}")
+    K = kdim
+    HEADS = chain_heads(niq, nq, nkv)
     N = HEADS * D
     csize = ns * ks
     steps = K // WMMA_K // ks  # K steps of a workgroup
@@ -282,18 +294,20 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
     sa_loads = mbw // 2 if sa_opsel else mbw
     KB4 = K // 128  # activation-scale dwords of a row
     per_thr = tile_m * CPR // block
-    lds_bytes = chain_lds_bytes(tile_m, ns, ks, kw, astage)
+    lds_bytes = chain_lds_bytes(tile_m, ns, ks, kw, astage, K)
     P_ROW = cols * 4 + P_PAD  # LDS pitch of a partial row
     P_PLANE = tile_m * P_ROW
     p_units = tile_m * cols // 4  # float4s of a partial tile
     U_ROW = cols // 4
     rpr = (tile_m + csize - 1) // csize  # rows a cluster rank reduces
     row_iters = (rpr + waves - 1) // waves
-    IQ0 = NQ + 2 * NKV  # first index-q head
+    IQ0 = nq + 2 * nkv  # first index-q head
     IK = IQ0 + niq  # the index-k head
     cpol = CPOL_DEV
+    # the TP4 rank's heads keep their kernel names
+    shape_tag = "" if (nq, nkv, K) == (NQ, NKV, K_DIM) else f"_q{nq}kv{nkv}k{K}"
     kernel_name = (
-        f"mxfp8_qkv_norm_rope_nvfp4_insert_gfx1250_n{N}_t{tile_m}_ns{ns}_ks{ks}"
+        f"mxfp8_qkv_norm_rope_nvfp4_insert_gfx1250_n{N}{shape_tag}_t{tile_m}_ns{ns}_ks{ks}"
         f"_w{kw}x{wm}x{wn}_d{depth}{'_wq' if write_qkv else ''}{'' if astage == 1 else ('_tdmA' if astage == 2 else '_dA')}"
         f"{f'_c{wcpol}' if wcpol else ''}{'_ok' if owner_keeps else ''}"
     )
@@ -575,9 +589,13 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
             compute_step(st, afr)
 
         # ---- epilogue inputs that are not partials: in flight across the barrier ----
-        is_q = head < NQ
-        is_k = head == NQ
-        is_v = head == NQ + NKV
+        is_q = head < nq
+        if const_expr(nkv == 1):
+            is_k = head == nq
+            is_v = head == nq + 1
+        else:
+            is_k = (head >= nq) & (head < nq + nkv)
+            is_v = (head >= nq + nkv) & (head < IQ0)
         is_iq = (head >= IQ0) & (head < IK)
         is_ik = head == IK
         hl = lane
@@ -669,7 +687,7 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
                     part = Vec(lds_load_b128(lds_idx, k * P_PLANE + rl * P_ROW + cl * 16)).bitcast(fx.Float32)
                     own = part if own is None else own + part
                 owns.append(own)
-        q_buf = ptr_buf_tensor(arg_q, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (NQ * D * 2))
+        q_buf = ptr_buf_tensor(arg_q, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (nq * D * 2))
         iq_buf = ptr_buf_tensor(arg_iq, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (niq * D * 2))
         qkv_buf = ptr_buf_tensor(arg_qkv, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (N * 2))
         w = _bf16x4(nw)
@@ -715,7 +733,7 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
             yw = yb.bitcast(fx.Int32)
             if valid:
                 if is_q:
-                    buf_copy_store(q_buf, (row * (NQ * D) + head * D) // 4 + hl, yw, fx.Int32, 2)
+                    buf_copy_store(q_buf, (row * (nq * D) + head * D) // 4 + hl, yw, fx.Int32, 2)
                 if is_iq:
                     buf_copy_store(
                         iq_buf, (row * (niq * D) + (head - IQ0) * D) // 4 + hl, yw, fx.Int32, 2
@@ -728,12 +746,19 @@ def launch_mxfp8_qkv_norm_rope_nvfp4_insert(
             page = fx.Int64(slot >> 7)
             pos = fx.Int64(slot & 127)
             kv = is_k | is_v
+            kp_row = page * i64_kp_page + pos * 64
+            ks_row = page * i64_ks_page + pos * 8
+            if const_expr(nkv > 1):
+                # this row's KV head inside the page (its head stride)
+                kvh = fx.Int64(is_k.select(head - nq, head - (nq + nkv)))
+                kp_row = kp_row + kvh * i64_kp_head
+                ks_row = ks_row + kvh * i64_ks_head
             pay = kv.select(
-                is_k.select(kp_base, vp_base) + page * i64_kp_page + pos * 64,
+                is_k.select(kp_base, vp_base) + kp_row,
                 ip_base + page * i64_ip_page + pos * 64,
             )
             sca = kv.select(
-                is_k.select(ksc_base, vsc_base) + page * i64_ks_page + pos * 8,
+                is_k.select(ksc_base, vsc_base) + ks_row,
                 isc_base + page * i64_is_page + pos * 8,
             )
             if valid & (slot >= 0) & (kv | is_ik):

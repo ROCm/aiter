@@ -10,6 +10,13 @@ The bytes are those of ``gemm_a8w8_blockscale(isBpreshuffled=True)`` followed by
 pre-norm rows: the tail reproduces fused_qknorm_idxrqknorm bit for bit, the GEMM
 rows differ from the tuned GEMM's only by its FP32 K order (~1e-4 of the bf16
 values flip one ulp).
+
+A rank's head shape -- q heads, kv heads, index-q heads and the hidden size (TP4:
+16, 1, 1 or 4 under the indexer CP, 6144; TP1 / DP attention: 64, 4, 4, 6144) -- is
+served where ``_CHAIN_ROWS`` has rows for it; any other shape or row count keeps
+the unfused GEMM + fused_qknorm_idxrqknorm (``mxfp8_qkv_chain_supported`` False).
+Rows for a new shape come from ``python op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py``
+(its sweep prints the winning configs against the unfused path).
 """
 
 from __future__ import annotations
@@ -22,23 +29,22 @@ import torch
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 D = 128
-NQ, NKV, ROT = 16, 1, 64
+NQ, NKV, ROT = 16, 1, 64  # the TP4 rank's q / kv heads (the defaults); rotary 64
 K_DIM = 6144
-# (max rows, config) per number of index-q heads; config = (tile_m, ns, ks, kw,
-# wm, wn, depth, astage, wcpol, owner_keeps). Graph-replay sweeps on MI455X,
-# MiniMax-M3.1 TP4 shapes, cold weights (bench_qkv_chain.py / validate_k3.py). A
-# cluster is one head's ns x ks workgroups; head-aligned clusters with ns = 1 take a
-# whole head (128 columns) a workgroup and keep the cluster count <= the concurrent
-# cluster slots (16 shader engines x 16 // (ns * ks)), so every cluster is resident.
+# (num_heads, num_kv_heads, num_index_heads, hidden) of a rank -> [(max rows,
+# config)]; config = (tile_m, ns, ks, kw, wm, wn, depth, astage, wcpol, owner_keeps).
+# Graph-replay sweeps on MI455X, cold weights. A cluster is one head's ns x ks
+# workgroups; head-aligned clusters with ns = 1 take a whole head (128 columns) a
+# workgroup and keep the cluster count <= the concurrent cluster slots (16 shader
+# engines x 16 // (ns * ks)), so every cluster is resident.
 _CHAIN_ROWS = {
-    # niq: [(max rows, cfg)]. Cold-weight graph replay on MI455X (24 weight
-    # copies): non-temporal weight loads (wcpol 1) everywhere; one m-tile up to 96
-    # rows (65-96: 6 K-waves, owner-kept rows), 64-row tiles past that; from 49
-    # rows the activation slab goes to LDS by TDM (astage 2). Up to 16 rows a head
-    # is 4 column-split x 4 K-split workgroups (clusters of 16, 32 columns a
-    # workgroup): -0.6..-0.9 us a call against ns 2 at 1-16 rows (same K order, same
-    # bytes).
-    1: [
+    # MiniMax-M3.1 TP4 (bench_qkv_chain.py / validate_k3.py, 24 weight copies):
+    # non-temporal weight loads (wcpol 1) everywhere; one m-tile up to 96 rows
+    # (65-96: 6 K-waves, owner-kept rows), 64-row tiles past that; from 49 rows the
+    # activation slab goes to LDS by TDM (astage 2). Up to 16 rows a head is 4
+    # column-split x 4 K-split workgroups (clusters of 16, 32 columns a workgroup):
+    # -0.6..-0.9 us a call against ns 2 at 1-16 rows (same K order, same bytes).
+    (NQ, NKV, 1, K_DIM): [
         (16, (16, 4, 4, 6, 1, 2, 2, 1, 1, 0)),
         (32, (32, 2, 4, 6, 1, 2, 2, 1, 1, 0)),
         (48, (48, 2, 4, 6, 1, 2, 2, 1, 1, 0)),
@@ -47,9 +53,10 @@ _CHAIN_ROWS = {
         (96, (96, 2, 4, 6, 1, 2, 2, 2, 1, 1)),
         (192, (64, 2, 4, 4, 1, 2, 2, 2, 1, 1)),
     ],
-    # indexer CP (4 index-q heads, 23 heads): past 128 rows the 69 clusters of the
-    # 64-row tiles outrun the shader engines and the unfused chain is as fast.
-    4: [
+    # TP4 under the indexer CP (4 index-q heads, 23 heads): past 128 rows the 69
+    # clusters of the 64-row tiles outrun the shader engines and the unfused chain
+    # is as fast.
+    (NQ, NKV, 4, K_DIM): [
         (16, (16, 4, 4, 6, 1, 2, 2, 1, 1, 0)),
         (32, (32, 2, 4, 6, 1, 2, 2, 1, 1, 0)),
         (48, (48, 2, 4, 6, 1, 2, 2, 1, 1, 0)),
@@ -62,10 +69,18 @@ _CHAIN_ROWS = {
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)
 
 
-def mxfp8_qkv_chain_config(m: int, num_index_heads: int = 1):
-    """The chain config for ``m`` tokens (10 fields), or None where the unfused GEMM +
-    fused_qknorm_idxrqknorm keeps the call."""
-    for max_rows, cfg in _CHAIN_ROWS.get(num_index_heads, ()):
+def mxfp8_qkv_chain_config(
+    m: int,
+    num_index_heads: int = 1,
+    *,
+    num_heads: int = NQ,
+    num_kv_heads: int = NKV,
+    hidden_size: int = K_DIM,
+):
+    """The chain config for ``m`` tokens of a rank's head shape (10 fields), or None
+    where the unfused GEMM + fused_qknorm_idxrqknorm keeps the call."""
+    key = (num_heads, num_kv_heads, num_index_heads, hidden_size)
+    for max_rows, cfg in _CHAIN_ROWS.get(key, ()):
         if 0 < m <= max_rows:
             return cfg
     return None
@@ -75,14 +90,21 @@ def mxfp8_qkv_chain_supported(
     m: int, num_heads: int, num_kv_heads: int, head_dim: int, rotary_dim: int,
     hidden_size: int, num_index_heads: int = 1,
 ) -> bool:  # fmt: skip
-    """Whether the fused chain takes this call (gfx1250, the M3 TP4 head shape)."""
+    """Whether the fused chain takes this call: gfx1250, 128-wide heads with rotary
+    64, and a ``_CHAIN_ROWS`` row for the rank's head shape at ``m`` tokens."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     return (
         get_gfx_runtime() == "gfx1250"
-        and mxfp8_qkv_chain_config(m, num_index_heads) is not None
-        and (num_heads, num_kv_heads, head_dim, rotary_dim, hidden_size)
-        == (NQ, NKV, D, ROT, K_DIM)
+        and (head_dim, rotary_dim) == (D, ROT)
+        and mxfp8_qkv_chain_config(
+            m,
+            num_index_heads,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            hidden_size=hidden_size,
+        )
+        is not None
     )
 
 
@@ -135,21 +157,24 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
     qkv_out: torch.Tensor | None = None,
     config: tuple | None = None,
 ) -> None:
-    """One launch of the QKV chain.
+    """One launch of the QKV chain. The rank's head shape is read off the operands:
+    nq = ``q_out``'s width / 128, nkv = the caches' head dimension, niq =
+    ``num_index_heads``, K = ``x``'s width.
 
     Args:
-        x, x_scale: e4m3 [M, 6144] (unit column stride, 16-byte row stride) and its
-            row-major e8m0 [M, 192] (the AR + RMSNorm + MXFP8 producer's output).
-        w, w_scale: the (16, 16)-preshuffled e4m3 [N, 6144] QKV weight, N =
-            (16 + 2 + num_index_heads + 1) * 128 ([q | k | v | index-q | index-k]),
-            and its 32x4-shuffled e8m0 [N, 192] (shuffle_mxfp8_bpreshuffle_scale).
+        x, x_scale: e4m3 [M, K] (unit column stride, 16-byte row stride) and its
+            row-major e8m0 [M, K / 32] (the AR + RMSNorm + MXFP8 producer's output).
+        w, w_scale: the (16, 16)-preshuffled e4m3 [N, K] QKV weight, N =
+            (nq + 2 nkv + niq + 1) * 128 ([q | k | v | index-q | index-k]), and its
+            32x4-shuffled e8m0 [N, K / 32] (shuffle_mxfp8_bpreshuffle_scale).
         cos_sin_cache: bf16 [max_pos, 64] ([cos | sin], rotary 64); positions,
             slot_mapping, index_slot_mapping: int64 [M] (slot -1 skips the token).
-        k_cache, v_cache: u8 [pages, 1, 128, 64] NVFP4 payloads; k_scale, v_scale:
-            their E4M3 planes [pages, 1, 128, 8] (u8 / e4m3 views, shared strides).
+        k_cache, v_cache: u8 [pages, nkv, 128, 64] NVFP4 payloads; k_scale, v_scale:
+            their E4M3 planes [pages, nkv, 128, 8] (u8 / e4m3 views, shared strides).
         index_cache, index_scale: u8 [pages, 128, 64] and [pages, 128, 8].
-        q_out: bf16 [M, 2048]; index_q_out: bf16 [M, num_index_heads * 128].
+        q_out: bf16 [M, nq * 128]; index_q_out: bf16 [M, niq * 128].
         qkv_out: optional bf16 [M, N], the reduced pre-norm rows (for checks).
+        config: a config to run instead of the table's (the sweep's candidates).
     """
     from .kernels.tensor_shim import _run_compiled, ptr_arg
     import flydsl.expr as fx
@@ -158,23 +183,33 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
     if m == 0:
         return
     niq = num_index_heads
-    n = (NQ + 2 * NKV + niq + 1) * D
-    cfg = config or mxfp8_qkv_chain_config(m, num_index_heads)
+    k = x.shape[1]
+    if q_out.dim() != 2 or q_out.shape[1] % D or k_cache.dim() != 4:
+        raise ValueError("mxfp8_qkv_norm_rope_nvfp4_insert: q_out / cache ranks")
+    nq = q_out.shape[1] // D
+    nkv = k_cache.shape[1]
+    n = (nq + 2 * nkv + niq + 1) * D
+    cfg = config or mxfp8_qkv_chain_config(
+        m, niq, num_heads=nq, num_kv_heads=nkv, hidden_size=k
+    )
     if cfg is None:
-        raise ValueError(f"mxfp8_qkv_norm_rope_nvfp4_insert: no config for M={m}")
+        raise ValueError(
+            f"mxfp8_qkv_norm_rope_nvfp4_insert: no config for M={m} at heads "
+            f"(q {nq}, kv {nkv}, index-q {niq}), K={k}"
+        )
     if (
-        tuple(w.shape) != (n, K_DIM)
-        or x.shape[1] != K_DIM
+        tuple(w.shape) != (n, k)
+        or k % 128
         or x.stride(1) != 1
         or x.stride(0) % 16
-        or tuple(x_scale.shape) != (m, K_DIM // 32)
-        or tuple(w_scale.shape) != (n, K_DIM // 32)
+        or tuple(x_scale.shape) != (m, k // 32)
+        or tuple(w_scale.shape) != (n, k // 32)
         or not (x_scale.is_contiguous() and w_scale.is_contiguous() and w.is_contiguous())
     ):
         raise ValueError("mxfp8_qkv_norm_rope_nvfp4_insert: operand shapes / strides")
     if (
-        k_cache.shape[1:] != (NKV, 128, D // 2)
-        or k_scale.shape[1:] != (NKV, 128, D // 16)
+        k_cache.shape[1:] != (nkv, 128, D // 2)
+        or k_scale.shape[1:] != (nkv, 128, D // 16)
         or k_cache.stride() != v_cache.stride()
         or k_scale.stride() != v_scale.stride()
         or k_cache.stride()[2:] != (D // 2, 1)
@@ -188,7 +223,7 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
     if (
         q_out.dtype != torch.bfloat16
         or not q_out.is_contiguous()
-        or tuple(q_out.shape) != (m, NQ * D)
+        or q_out.shape[0] != m
         or index_q_out.dtype != torch.bfloat16
         or not index_q_out.is_contiguous()
         or tuple(index_q_out.shape) != (m, niq * D)
@@ -204,7 +239,10 @@ def mxfp8_qkv_norm_rope_nvfp4_insert(
     write_qkv = qkv_out is not None
     eps_bits = struct.unpack("<i", struct.pack("<f", float(eps)))[0]
     stream = torch.cuda.current_stream(x.device)
-    spec = (tile_m, ns, ks, kw, wm, wn, depth, niq, write_qkv, astage, wcpol, owner_keeps)
+    spec = (
+        tile_m, ns, ks, kw, wm, wn, depth, niq, write_qkv, astage, wcpol, owner_keeps,
+        nq, nkv, k,
+    )  # fmt: skip
     _run_compiled(
         _launcher(),
         ptr_arg(x), ptr_arg(x_scale), ptr_arg(w), ptr_arg(w_scale), ptr_arg(slab),

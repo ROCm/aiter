@@ -4,27 +4,40 @@
 """gfx1250 fused MiniMax-M3 decode QKV chain (mxfp8_qkv_norm_rope_nvfp4_insert).
 
 Against the unfused chain the model runs: gemm_a8w8_blockscale(isBpreshuffled=True)
-+ fused_qknorm_idxrqknorm (NVFP4 row-layout K/V and index rows).
++ fused_qknorm_idxrqknorm (NVFP4 row-layout K/V and index rows), at a rank's head
+shapes (q, kv, index-q heads): TP4 (16, 1, 1) and under the indexer CP (16, 1, 4),
+TP2 (32, 2, 2) and TP1 / DP attention (64, 4, 4).
   * the fused kernel's pre-norm rows (qkv_out) are within the GEMM's tolerance of an
     fp64 reference and equal the tuned GEMM's bf16 rows but for rare one-ulp flips;
   * fused_qknorm_idxrqknorm on those rows reproduces every byte the fused kernel
-    wrote: q, index-q, K/V payload + scales, index payload + scales, and nothing
-    else of the pools (pad slots -1 included);
+    wrote: q, index-q, K/V payload + scales (every KV head), index payload + scales,
+    and nothing else of the pools (pad slots -1 included);
   * a second launch without qkv_out writes the same bytes (deterministic).
+A head shape without table rows runs the TP4 rows' configs (their legality does not
+depend on the heads).
 
-Run with: python -m pytest -q op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py
+Run the checks with: python -m pytest -q op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py
+Sweep configs against the unfused path (prints _CHAIN_ROWS rows for a head shape):
+    python op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py --heads 64,4,4 -m 8 16 32 64 96 128
 """
 
+import argparse
+import itertools
+
+import pandas as pd
 import pytest
 import torch
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 D, PAGE, K = 128, 128, 6144
-NQ, NKV, ROT = 16, 1, 64
+ROT = 64
 EPS = 1e-6
+# (q, kv, index-q heads) of a rank
+TP4, TP4_CP, TP2, TP1 = (16, 1, 1), (16, 1, 4), (32, 2, 2), (64, 4, 4)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -33,10 +46,11 @@ def _gpu():
         pytest.skip("gfx1250 only")
 
 
-def make_case(m, niq, seed, pages=512):
+def make_case(m, heads, seed, pages=512):
+    nq, nkv, niq = heads
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(seed)
-    n = (NQ + 2 * NKV + niq + 1) * D
+    n = (nq + 2 * nkv + niq + 1) * D
 
     def e8m0(shape, lo, hi):
         return (
@@ -47,8 +61,9 @@ def make_case(m, niq, seed, pages=512):
 
     x = torch.randn(m, K, generator=g, device=dev).clamp(-8, 8).to(torch.float8_e4m3fn)
     w = (torch.randn(n, K, generator=g, device=dev) * 0.5).clamp(-8, 8).to(torch.float8_e4m3fn)
-    c = dict(m=m, n=n, niq=niq, x=x, xs=e8m0((m, K // 32), 120, 127), w=w,
-             ws=e8m0((n, K // 32), 118, 126), pages=pages)  # fmt: skip
+    c = {"m": m, "n": n, "nq": nq, "nkv": nkv, "niq": niq, "x": x,
+         "xs": e8m0((m, K // 32), 120, 127), "w": w, "ws": e8m0((n, K // 32), 118, 126),
+         "pages": pages}  # fmt: skip
     c["w_sh"] = shuffle_weight(w, layout=(16, 16))
     c["ws_sh"] = shuffle_mxfp8_bpreshuffle_scale(c["ws"])
     c["nw"] = [(torch.randn(D, generator=g, device=dev) * 0.3).to(torch.bfloat16) for _ in range(4)]
@@ -63,16 +78,16 @@ def make_case(m, niq, seed, pages=512):
 
 
 def pools(c):
-    dev, p, m = c["x"].device, c["pages"], c["m"]
+    dev, p, m, nkv = c["x"].device, c["pages"], c["m"], c["nkv"]
     u8 = dict(dtype=torch.uint8, device=dev)
     return dict(
-        kp=torch.full((p, NKV, PAGE, D // 2), 0xEE, **u8),
-        vp=torch.full((p, NKV, PAGE, D // 2), 0xEE, **u8),
-        ksc=torch.full((p, NKV, PAGE, D // 16), 0xEE, **u8),
-        vsc=torch.full((p, NKV, PAGE, D // 16), 0xEE, **u8),
+        kp=torch.full((p, nkv, PAGE, D // 2), 0xEE, **u8),
+        vp=torch.full((p, nkv, PAGE, D // 2), 0xEE, **u8),
+        ksc=torch.full((p, nkv, PAGE, D // 16), 0xEE, **u8),
+        vsc=torch.full((p, nkv, PAGE, D // 16), 0xEE, **u8),
         ip=torch.full((p, PAGE, D // 2), 0xEE, **u8),
         isc=torch.full((p, PAGE, D // 16), 0xEE, **u8),
-        q=torch.full((m, NQ * D), -7.0, dtype=torch.bfloat16, device=dev),
+        q=torch.full((m, c["nq"] * D), -7.0, dtype=torch.bfloat16, device=dev),
         iq=torch.full((m, c["niq"] * D), -7.0, dtype=torch.bfloat16, device=dev),
     )
 
@@ -80,14 +95,23 @@ def pools(c):
 def run_tail(c, qkv, o):
     nw = c["nw"]
     aiter.fused_qknorm_idxrqknorm(
-        qkv, nw[0], nw[1], c["cos_sin"], c["pos"], NQ, NKV, ROT, EPS, nw[2], nw[3],
-        c["niq"], c["slots"], o["kp"], o["vp"], o["ip"], PAGE, o["q"], o["iq"],
+        qkv, nw[0], nw[1], c["cos_sin"], c["pos"], c["nq"], c["nkv"], ROT, EPS, nw[2],
+        nw[3], c["niq"], c["slots"], o["kp"], o["vp"], o["ip"], PAGE, o["q"], o["iq"],
         c["slots"], kv_cache_dtype="nvfp4", index_cache_dtype="nvfp4",
         k_scale=o["ksc"], v_scale=o["vsc"], asm_layout=False, index_scale=o["isc"],
     )  # fmt: skip
 
 
-def run_fused(c, o, qkv_out=None):
+def run_unfused(c, o):
+    """The model's unfused path: the tuned GEMM, then fused_qknorm_idxrqknorm."""
+    qkv = aiter.gemm_a8w8_blockscale(
+        c["x"], c["w_sh"], c["xs"], c["ws_sh"], dtype=torch.bfloat16, isBpreshuffled=True
+    )
+    run_tail(c, qkv, o)
+    return o["q"]
+
+
+def run_fused(c, o, qkv_out=None, config=None):
     from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import (
         mxfp8_qkv_norm_rope_nvfp4_insert,
     )
@@ -97,8 +121,9 @@ def run_fused(c, o, qkv_out=None):
         c["x"], c["xs"], c["w_sh"], c["ws_sh"], nw[0], nw[1], nw[2], nw[3],
         c["cos_sin"], c["pos"], c["slots"], c["slots"], o["kp"], o["vp"], o["ksc"],
         o["vsc"], o["ip"], o["isc"], o["q"], o["iq"], EPS,
-        num_index_heads=c["niq"], qkv_out=qkv_out,
+        num_index_heads=c["niq"], qkv_out=qkv_out, config=config,
     )  # fmt: skip
+    return o["q"]
 
 
 def deq(codes, scales):
@@ -106,14 +131,29 @@ def deq(codes, scales):
     return (codes.double().view(codes.shape[0], -1, 32) * s[..., None]).view(codes.shape[0], -1)
 
 
-@pytest.mark.parametrize("m, niq", [(1, 1), (16, 1), (33, 1), (64, 1), (80, 1), (96, 1),
-                                    (100, 1), (128, 1), (150, 1), (192, 1), (64, 4),
-                                    (96, 4), (128, 4)])  # fmt: skip
-def test_fused_chain(m, niq):
-    c = make_case(m, niq, seed=m * 7 + niq)
+def table_or_tp4_config(m, heads):
+    """The table's config for (m, heads), else the TP4 row's for m (head-independent)."""
+    from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import mxfp8_qkv_chain_config
+
+    nq, nkv, niq = heads
+    cfg = mxfp8_qkv_chain_config(m, niq, num_heads=nq, num_kv_heads=nkv, hidden_size=K)
+    return cfg or mxfp8_qkv_chain_config(m, niq if niq in (1, 4) else 1)
+
+
+CASES = [(m, TP4) for m in (1, 16, 33, 64, 80, 96, 100, 128, 150, 192)]
+CASES += [(m, TP4_CP) for m in (64, 96, 128)]
+CASES += [(m, TP2) for m in (8, 64, 96)]
+CASES += [(m, TP1) for m in (1, 8, 16, 33, 64, 80, 96, 128)]
+
+
+@pytest.mark.parametrize("m, heads", CASES)
+def test_fused_chain(m, heads):
+    cfg = table_or_tp4_config(m, heads)
+    assert cfg is not None, (m, heads)
+    c = make_case(m, heads, seed=m * 7 + sum(heads))
     of = pools(c)
     qkv = torch.full((m, c["n"]), float("nan"), dtype=torch.bfloat16, device="cuda")
-    run_fused(c, of, qkv_out=qkv)
+    run_fused(c, of, qkv_out=qkv, config=cfg)
     ref = deq(c["x"], c["xs"]) @ deq(c["w"], c["ws"]).T
     cur = aiter.gemm_a8w8_blockscale(
         c["x"], c["w_sh"], c["xs"], c["ws_sh"], dtype=torch.bfloat16, isBpreshuffled=True
@@ -127,9 +167,113 @@ def test_fused_chain(m, niq):
     ot = pools(c)
     run_tail(c, qkv.clone(), ot)
     o2 = pools(c)
-    run_fused(c, o2)
+    run_fused(c, o2, config=cfg)
     torch.cuda.synchronize()
     for key in of:
         a = of[key].view(torch.uint8)
         assert torch.equal(a, ot[key].view(torch.uint8)), key
         assert torch.equal(a, o2[key].view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("heads", [TP4, TP4_CP, TP1])
+def test_supported_follows_the_table(heads):
+    """The chain takes a head shape exactly where its table has rows: TP4 always,
+    any other shape only once rows for it are added."""
+    from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import (
+        _CHAIN_ROWS,
+        MAX_TOKENS,
+        mxfp8_qkv_chain_supported,
+    )
+
+    nq, nkv, niq = heads
+    rows = _CHAIN_ROWS.get((nq, nkv, niq, K), [])
+    top = max((r for r, _ in rows), default=0)
+    for m in (1, 8, 96, top, top + 1, MAX_TOKENS + 1):
+        want = 0 < m <= top
+        assert mxfp8_qkv_chain_supported(m, nq, nkv, D, ROT, K, num_index_heads=niq) == want, m
+    # 128-wide heads and rotary 64 only
+    assert not mxfp8_qkv_chain_supported(8, nq, nkv, 64, ROT, K, num_index_heads=niq)
+    assert not mxfp8_qkv_chain_supported(8, nq, nkv, D, 128, K, num_index_heads=niq)
+
+
+# ---- config sweep against the unfused path (python op_tests/test_...py) ----
+
+
+def candidate_configs(m, heads):
+    """Chain configs worth timing at m rows: one m-tile (or 64-row tiles past 96), ns 1
+    or 2 column splits, ks 2..4 K splits, the K-waves and staging of the TP4 rows."""
+    from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import chain_config_error
+
+    tiles = [t for t in (16, 32, 48, 64, 80, 96) if t >= m][:1] or [64]
+    out = []
+    for tile_m, ns, ks in itertools.product(tiles, (1, 2, 4), (2, 3, 4)):
+        kw = 6 if tile_m <= 96 else 4
+        astage = 2 if tile_m > 48 else 1
+        for owner_keeps in (0, 1) if tile_m > 64 else (0,):
+            cfg = (tile_m, ns, ks, kw, 1, 2, 2, astage, 1, owner_keeps)
+            if chain_config_error(*cfg[:8], k=K) is None:
+                out.append(cfg)
+    tp4 = table_or_tp4_config(m, heads)
+    if tp4 is not None and tp4 not in out:
+        out.append(tuple(tp4))
+    return out
+
+
+@benchmark()
+def bench_chain(m, nq, nkv, niq):
+    heads = (nq, nkv, niq)
+    c = make_case(m, heads, seed=m * 7 + sum(heads))
+    n = c["n"]
+    nbytes = n * K + m * K + 2 * m * n  # weight + activation + bf16 rows
+    ret = {}
+    ref_q = run_unfused(c, pools(c)).float()
+    _, us = run_perftest(run_unfused, c, pools(c), testGraph=True)
+    ret["unfused us"] = us
+    ret["unfused TFLOPS"] = 2 * m * n * K / us / 1e6
+    ret["unfused TB/s"] = nbytes / us / 1e6
+    best = (us, "unfused")
+    for cfg in candidate_configs(m, heads):
+        name = "chain" + "_".join(str(v) for v in cfg)
+        try:
+            q, us = run_perftest(run_fused, c, pools(c), None, cfg, testGraph=True)
+        except Exception as e:  # noqa: BLE001 -- a config the kernel refuses
+            aiter.logger.info(f"{name}: {e}")
+            continue
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = 2 * m * n * K / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = checkAllclose(ref_q, q.float(), atol=2e-2, rtol=2e-2, msg=name)
+        if us < best[0]:
+            best = (us, cfg)
+    ret["best"] = str(best[1])
+    ret["best us"] = best[0]
+    return ret
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("-m", type=int, nargs="+", default=[8, 16, 32, 48, 64, 80, 96, 112, 128])
+    ap.add_argument("--heads", type=str, nargs="+", default=["64,4,4"],
+                    help="q,kv,index-q heads of a rank (e.g. 16,1,1 for TP4, 64,4,4 for TP1)")
+    args = ap.parse_args()
+    if get_gfx_runtime() != "gfx1250":
+        aiter.logger.info("mxfp8_qkv_norm_rope_nvfp4_insert: gfx1250 only, skipped")
+        return
+    rows = []
+    for heads, m in itertools.product(args.heads, args.m):
+        nq, nkv, niq = (int(v) for v in heads.split(","))
+        rows.append(bench_chain(m, nq, nkv, niq))
+    df = pd.DataFrame(rows)
+    keep = ["m", "nq", "nkv", "niq", "unfused us", "best us", "best"]
+    aiter.logger.info("qkv chain vs unfused:\n%s", df[keep].to_markdown(index=False))
+    for (nq, nkv, niq), grp in df.groupby(["nq", "nkv", "niq"]):
+        wins = grp[grp["best"] != "unfused"].sort_values("m")
+        aiter.logger.info(
+            "_CHAIN_ROWS[(%d, %d, %d, %d)] candidates (max rows, cfg) where the chain wins:\n%s",
+            nq, nkv, niq, K,
+            "\n".join(f"    ({r.m}, {r.best})," for r in wins.itertuples()),
+        )
+
+
+if __name__ == "__main__":
+    main()
