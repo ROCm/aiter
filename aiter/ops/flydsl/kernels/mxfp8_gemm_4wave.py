@@ -928,7 +928,7 @@ def compile_mxfp8_gemm_4w(
     gathered one block ahead (at even steps) and read at the following odd step."""
     N_TILES_A, N_TILES_B = tiles
     # batch > 1: a batched GEMM C[M, b, N] = A[M, b, K] @ W[b, N, K]^T run as one GEMM over
-    # N_total = batch * n_per_batch columns: W [b, N, K] preshuffled, its (expanded) scales
+    # N_total = batch * n_per_batch columns: W [b, N, K] preshuffled, its scales
     # and C [M, b * N] are laid out as the dense N_total case; only A differs -- a column
     # tile of batch b = col // n_per_batch reads rows of A[:, b, :] (row stride batch * K) and
     # the A scales of batch b (shuffled per batch, stacked [b, M_pad, K / 32]).

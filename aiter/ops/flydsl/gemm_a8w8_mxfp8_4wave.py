@@ -316,7 +316,7 @@ def flydsl_mxfp8_4wave_gemm(
                 store_nt=store_nt,
             )
         _launch(
-            XQ.view(torch.int8).view(-1),
+            XQ.contiguous().view(torch.int8).view(-1),
             WQ.contiguous().view(torch.int8).view(-1),
             Out.view(-1),
             _shuffled_scale(x_scale),
@@ -404,10 +404,20 @@ def run_gemm_a8w8_mxfp8_4wave(
         raise ValueError(
             f"[FlyDSL mxfp8 4wave] reads a 1x32 or 32x32 w_scale, got {w_scale_block!r}"
         )
-    return flydsl_mxfp8_4wave_gemm(
-        XQ, WQ, x_scale, w_scale, Out,
+    # the kernel writes packed rows: an Out the other backends take (e.g. a column slice of
+    # a wider buffer) gets a contiguous scratch copied back, as the 8-wave backend does
+    out_c = (
+        Out
+        if Out.is_contiguous()
+        else torch.empty_like(Out, memory_format=torch.contiguous_format)
+    )
+    flydsl_mxfp8_4wave_gemm(
+        XQ, WQ, x_scale, w_scale, out_c,
         xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"],
     )  # fmt: skip
+    if out_c is not Out:
+        Out.copy_(out_c)
+    return Out
 
 
 def flydsl_mxfp8_4wave_bmm(

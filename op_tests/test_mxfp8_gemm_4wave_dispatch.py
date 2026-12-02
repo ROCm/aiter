@@ -134,8 +134,8 @@ def test_dispatch_bit_identical_to_8wave(m, n, k, xcd, nt):
 )
 @pytest.mark.parametrize("xcd", [True, False])
 def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
-    """A 32x32 block w_scale [N/32, K/32] (DeepSeek-V4.1): the backend expands it to 1x32
-    rows; the output equals the 8-wave kernel's on the same 32x32 scale. A spy on the 4-wave
+    """A 32x32 block w_scale [N/32, K/32] (DeepSeek-V4.1): the kernel reads it as is; the
+    output equals the 8-wave kernel's on the same 32x32 scale. A spy on the 4-wave
     entry makes a dispatch that falls back to another kernel fail."""
     import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
