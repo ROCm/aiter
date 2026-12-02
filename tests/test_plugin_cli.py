@@ -128,7 +128,16 @@ def test_validate_flags_an_op_aiter_does_not_route(monkeypatch, capsys):
 
 
 def test_validate_passes_a_well_formed_provider(monkeypatch, capsys):
-    provider = _Provider("mylib", op_versions={"rmsnorm": {2}})
+    # Route a test-local op rather than naming a real one (e.g. "rmsnorm"):
+    # this suite also runs against the standalone plugin stub (see
+    # tests/conftest.py), where no real op is routed and the provider would
+    # fail validate() for the same reason test_validate_flags_an_op_aiter_
+    # does_not_route exercises on purpose.
+    @plugin.route(op="test.cli_validate_demo", version=1)
+    def demo(value: int) -> int:
+        return value
+
+    provider = _Provider("mylib", op_versions={"test.cli_validate_demo": {1}})
     monkeypatch.setattr(
         plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
     )
@@ -136,7 +145,7 @@ def test_validate_passes_a_well_formed_provider(monkeypatch, capsys):
     assert cli.main(["validate", "mylib"]) == 0
 
     out = capsys.readouterr().out
-    assert '"rmsnorm": "ok"' in out
+    assert '"test.cli_validate_demo": "ok"' in out
 
 
 def test_validate_reports_a_provider_that_is_not_installed_at_all(monkeypatch, capsys):
