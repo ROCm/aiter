@@ -52,35 +52,33 @@ def make_inputs(lens, query_len, heads, dev="cuda", seed=0):
     """The pool as ATOM lays it out: one [pages, 9216] byte buffer, the payload
     its first 8192 bytes a page and the scales the last 1024; pages of a
     request scattered by the block table."""
-    g = torch.Generator(device=dev).manual_seed(seed)
+    g = torch.Generator().manual_seed(seed)
     nbs = [-(-n // PAGE) for n in lens]
     pages = sum(nbs) + 2
-    pool = torch.randint(
-        0, 256, (pages, PAGE_BYTES), dtype=torch.uint8, device=dev, generator=g
-    )
-    payload = pool[:, : PAGE * D // 2].unflatten(1, (PAGE, D // 2))
-    scale = pool[:, PAGE * D // 2 :].unflatten(1, (PAGE, D // 16))
-    # Finite scales of mixed magnitude: a constant scale would hide a scale-row
-    # mix-up, a NaN one the comparison.
-    scale.copy_(
-        (torch.rand(pages, PAGE, D // 16, device=dev, generator=g) * 2 + 0.01)
+    pool = torch.randint(0, 256, (pages, PAGE_BYTES), dtype=torch.uint8, generator=g)
+    pool[:, PAGE * D // 2 :] = (
+        (torch.rand(pages, PAGE * D // 16, generator=g) * 2 + 0.01)
         .to(torch.float8_e4m3fn)
         .view(torch.uint8)
-    )
+    )  # finite scales of mixed magnitude: a constant one would hide a scale-row
+    # mix-up, a NaN one the comparison
+    pool = pool.to(dev)
+    payload = pool[:, : PAGE * D // 2].unflatten(1, (PAGE, D // 2))
+    scale = pool[:, PAGE * D // 2 :].unflatten(1, (PAGE, D // 16))
     # A few queries outside E4M3's range (the clamp) and a few zero rows (+-0
     # scores: ties for the selector).
-    q = torch.randn(len(lens) * query_len, heads, D, device=dev, generator=g) * 3
+    q = torch.randn(len(lens) * query_len, heads, D, generator=g) * 3
     q[::7, :, ::31] = 600.0
     q[3::11] = 0
-    q = q.to(torch.bfloat16)
-    perm = torch.randperm(pages, device=dev, generator=g).int()
-    bt = torch.zeros(len(lens), max(nbs), dtype=torch.int32, device=dev)
+    q = q.to(torch.bfloat16).to(dev)
+    perm = torch.randperm(pages, generator=g).int()
+    bt = torch.zeros(len(lens), max(nbs), dtype=torch.int32)
     s = 0
     for i, nb in enumerate(nbs):
         bt[i, :nb] = perm[s : s + nb]
         bt[i, 1:nb:3] = bt[i, 0 : max(nb - 1, 0) : 3]  # a third of the blocks tie
         s += nb
-    return q, payload, scale, bt, torch.tensor(lens, dtype=torch.int32, device=dev)
+    return q, payload, scale, bt.to(dev), torch.tensor(lens, dtype=torch.int32).to(dev)
 
 
 # The scaled WMMA does not sum its 128 products exactly in fp32: on MI455X a dot
@@ -89,10 +87,11 @@ def make_inputs(lens, query_len, heads, dev="cuda", seed=0):
 SCALED_DOT_REL = 2.0**-9
 
 
-def run_torch(q, payload, scale, bt, seq_lens, sm_scale, query_len, max_block):
-    """Reference only: FP32 math. Returns (score, live, tol) -- the value of
-    each block the kernel must write (the rest of ``score`` is NaN), which
-    those are, and the error a WMMA score may have there."""
+def run_torch(q, payload, scale, bt, lens, sm_scale, query_len, max_block):
+    """Reference only: FP32 math on CPU tensors (a GPU matmul does not repeat
+    run to run). Returns (score, live, tol) -- the value of each block the
+    kernel must write (the rest of ``score`` is NaN), which those are, and the
+    error a WMMA score may have there."""
     from aiter.ops.flydsl.kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 
     rows, heads, _ = q.shape
@@ -102,24 +101,27 @@ def run_torch(q, payload, scale, bt, seq_lens, sm_scale, query_len, max_block):
     q_eff = hi + lo / 16
     q_mag = hi.abs() + lo.abs() / 16
     c = sm_scale_log2e(sm_scale)
-    score = torch.full((heads, rows, max_block), float("nan"), device=q.device)
+    score = torch.full((heads, rows, max_block), float("nan"))
     tol = torch.zeros_like(score)
     live = torch.zeros_like(score, dtype=torch.bool)
-    for b, n in enumerate(seq_lens.tolist()):
+    t = torch.arange(query_len)
+    for b, n in enumerate(lens):
         nb = min(-(-n // PAGE), max_block)
         if nb == 0:
             continue
         pages = bt[b, :nb].long()
         k = dequant(payload[pages], scale[pages]).reshape(-1, D)
-        pos = torch.arange(nb * PAGE, device=q.device)
-        for t in range(query_len):
-            r = b * query_len + t
-            hidden = pos[None] >= n - query_len + t + 1
-            dots = (q_eff[r] @ k.T).masked_fill(hidden, float("-inf"))
-            mags = (q_mag[r] @ k.abs().T).masked_fill(hidden, 0.0)
-            score[:, r, :nb] = dots.view(heads, nb, PAGE).amax(-1) * c
-            tol[:, r, :nb] = mags.view(heads, nb, PAGE).amax(-1) * c * SCALED_DOT_REL
-            live[:, r, :nb] = True
+        r = slice(b * query_len, (b + 1) * query_len)
+        # [query rows, 1, keys]: the keys at or past each row's cutoff
+        hidden = torch.arange(nb * PAGE) >= (n - query_len + t + 1)[:, None]
+        hidden = hidden[:, None]
+        dots = (q_eff[r] @ k.T).masked_fill(hidden, float("-inf"))
+        mags = (q_mag[r] @ k.abs().T).masked_fill(hidden, 0.0)
+        best = dots.view(-1, heads, nb, PAGE).amax(-1).transpose(0, 1)
+        score[:, r, :nb] = best * c
+        mags = mags.view(-1, heads, nb, PAGE).amax(-1).transpose(0, 1)
+        tol[:, r, :nb] = mags * c * SCALED_DOT_REL
+        live[:, r, :nb] = True
     return score, live, tol + 1e-6
 
 
@@ -168,9 +170,7 @@ def ref_emit(topk_idx, seq_lens, bt, query_len, pages_per_block, block_page_stri
         self_blk = int((causal - 1) / PAGE)  # Triton's division truncates
         for h in range(heads):
             blk = ids[h, r].tolist()
-            ok = [x >= 0 and x <= self_blk for x in blk]
-            if pages_per_block == 1:
-                ok = [o and causal > 0 for o in ok]
+            ok = [causal > 0 and 0 <= x <= self_blk for x in blk]
             full = [o and x < self_blk for o, x in zip(ok, blk)]
             n_full, n_ok = sum(full), sum(ok)
             e = r * heads + h
@@ -189,7 +189,7 @@ def ref_emit(topk_idx, seq_lens, bt, query_len, pages_per_block, block_page_stri
                 if has_tail
                 else min(n_ok * PAGE, causal)
             )
-            sctx[e] = max(ctx, 0) if pages_per_block == 1 else ctx
+            sctx[e] = max(ctx, 0)
     return sbt, sctx
 
 
@@ -238,11 +238,10 @@ def test_index_topk_decode_nvfp4(
     finally:
         op.get_cu_num = get_cu_num
 
-    ref, live, tol = run_torch(
-        q, payload, scale, bt, seq_lens, sm_scale, query_len, blocks
-    )
-    out = score[:, :rows, :blocks]
-    unwritten = score.isnan()
+    host = (x.cpu() for x in (q, payload, scale, bt))
+    ref, live, tol = run_torch(*host, lens, sm_scale, query_len, blocks)
+    out = score[:, :rows, :blocks].cpu()
+    unwritten = score.isnan().cpu()
     assert unwritten[:, rows:].all() and unwritten[:, :rows, blocks:].all()
     assert torch.equal(unwritten[:, :rows, :blocks], ~live), "written blocks differ"
     # A row whose cutoff is not positive sees no key: -inf, exactly.
@@ -259,8 +258,8 @@ def test_index_topk_decode_nvfp4(
     )
     assert err == 0, f"{err:.2%} of the scores outside the WMMA bound"
     # The selection of the op's own scores (they are not bitwise the reference's).
-    want = ref_select(out, seq_lens, query_len, topk, *pins)
-    assert torch.equal(ids[:, :rows], want), "top-k ids differ from ATOM's selection"
+    want = ref_select(out, seq_lens.cpu(), query_len, topk, *pins)
+    assert torch.equal(ids[:, :rows].cpu(), want), "top-k ids differ from ATOM's"
     assert (ids[:, rows:] == -7).all(), "wrote a row past the batch"
     if emit:
         rsbt, rsctx = ref_emit(want, seq_lens, bt, query_len, *emit)

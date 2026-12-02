@@ -366,9 +366,8 @@ def compile_index_select_decode(
                 self_blk = (
                     (causal_len > zero).select(causal_len - 1, zero)
                 ) >> BLOCK_SHIFT
-                ok = (blk >= zero) & (blk <= self_blk)
-                if const_expr(PPB == 1):
-                    ok = ok & (causal_len > zero)
+                # a pad row (causal_len <= 0) has no key: no slot, context 0
+                ok = (blk >= zero) & (blk <= self_blk) & (causal_len > zero)
                 is_tail = ok & (blk == self_blk)
                 is_full = ok & (blk < self_blk)
                 full_mask = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(is_full)))
@@ -405,8 +404,7 @@ def compile_index_select_decode(
                 no_tail = n_valid * BLOCK
                 no_tail = (no_tail < causal_len).select(no_tail, causal_len)
                 ctx = has_tail.select(with_tail, no_tail)
-                if const_expr(PPB == 1):
-                    ctx = (ctx < zero).select(zero, ctx)
+                ctx = (ctx < zero).select(zero, ctx)
                 if lane == zero:
                     sctx[erow] = ctx
 

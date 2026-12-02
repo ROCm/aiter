@@ -3,9 +3,9 @@
 
 """MiniMax-M3 decode indexer over the NVFP4 index cache (gfx1250).
 
-:func:`index_topk_decode_nvfp4` is two launches: the block scores ATOM's
-Triton ``_decode_index_score_transposed_kernel`` computes on the FP4 index
-cache, with the same instructions (``kernels.index_score_decode_nvfp4_gfx1250``),
+:func:`index_topk_decode_nvfp4` is two launches: the block scores of ATOM's
+Triton ``_decode_index_score_tiled_kernel``, here on the FP4 index cache
+(``kernels.index_score_decode_nvfp4_gfx1250``),
 then what its ``_topk_index_packed_kernel`` selects in decode mode, sparse-table
 emit included (``kernels.index_select_decode_gfx1250``).
 """
@@ -66,9 +66,9 @@ def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device)
 
 def _plane_supported(score, topk: int) -> bool:
     """An fp32 plane ``[heads, rows, max_block]`` the selector serves at
-    ``topk``: ``topk`` within a wave, block ids within the packed key's 16
-    bits, a row's LDS (8 B a column at top-16) within half a CU's -- two
-    selector workgroups a CU, as D's ~500 rows on 256 CUs need -- and the rows
+    ``topk``: ``topk`` within a wave, a row's LDS (8 B a column at top-16)
+    within half a CU's -- two selector workgroups a CU, as D's ~500 rows on 256
+    CUs need; it also keeps block ids within the packed key's 16 bits -- and the rows
     16 B aligned and readable in whole 128-block steps."""
     if not (
         score.dim() == 3
@@ -83,7 +83,6 @@ def _plane_supported(score, topk: int) -> bool:
     storage = score.untyped_storage()
     return (
         1 <= topk <= WAVE
-        and score.shape[2] < 0xFFFF
         and lds_bytes(topk, cols) <= get_lds_capacity_bytes("gfx1250") // 2
         and score.stride(1) % 4 == 0
         and score.stride(0) % 4 == 0

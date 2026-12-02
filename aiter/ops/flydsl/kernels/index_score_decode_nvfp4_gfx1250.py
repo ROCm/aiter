@@ -3,7 +3,7 @@
 
 """gfx1250 MiniMax-M3 lightning-indexer DECODE block scores over the NVFP4 index cache.
 
-What ATOM's Triton ``_decode_index_score_transposed_kernel`` computes on the
+The block scores of ATOM's Triton ``_decode_index_score_tiled_kernel``, on the
 FP4 index cache: for request b, its query row t (of ``query_len``), index head h and
 128-token block blk,
 
@@ -39,9 +39,6 @@ query is converted once a workgroup and staged through LDS. 8 WMMAs a block
 and wave cover all 32 query rows; the four waves' partial maxima meet by LDS
 atomic max; after the loop one barrier, and each store instruction writes one
 row's consecutive blocks (coalesced).
-
-Ported from ATOM's indexer context-parallel scorer, which scores one rank's
-shard of the blocks the same way; this is its one-GPU form.
 """
 
 import functools
