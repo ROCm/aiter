@@ -1093,6 +1093,115 @@ def _can_use_bf16_g1u1_small_m_direct(
     )
 
 
+# (experts, model_dim, inter_dim, topk) of the Gluon kernels in
+# aiter.ops.triton.moe.moe_mxfp4_a8w4_small_m, and their largest token count.
+_MXFP4_A8W4_SMALL_M_DIRECT_SHAPE = (384, 7168, 384, 6)
+_MXFP4_A8W4_SMALL_M_DIRECT_MAX_M = 2
+
+# Internal benchmark/test hook (not a public switch): set True to keep these
+# calls on the tuned two-stage path, so both can be measured from one build.
+_mxfp4_a8w4_small_m_direct_disabled = False
+
+
+@functools.lru_cache(maxsize=1)
+def _get_mxfp4_a8w4_small_m():
+    """The Gluon small-M a8w4 MoE, or None when Triton cannot import it."""
+    try:
+        from aiter.ops.triton.moe.moe_mxfp4_a8w4_small_m import (
+            moe_mxfp4_a8w4_small_m,
+        )
+    except ImportError:
+        return None
+    return moe_mxfp4_a8w4_small_m
+
+
+def _can_use_mxfp4_a8w4_small_m_direct(
+    *,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    shape: tuple[int, int, int, int],
+    use_g1u1: bool,
+    activation: ActivationType,
+    quant_type: QuantType,
+    q_dtype_a: torch.dtype,
+    quant_dtype_a2: torch.dtype | None,
+    dtype: torch.dtype,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    swiglu_limit: float | None,
+    gate_mode: GateMode,
+    block_size_M: int | None,
+    moe_sorting_dispatch_policy: int,
+    hidden_pad: int,
+    intermediate_pad: int,
+    splitk: int,
+    must_be_unset: tuple,
+) -> bool:
+    """Whether the 1- and 2-token Gluon kernels serve this a8w4 MXFP4 call.
+
+    ``must_be_unset`` holds the arguments that must all be None: the kernels
+    take no masks, biases, caller scales or sorts, and no dispatch overrides.
+    """
+    M = topk_ids.shape[0]
+    if (
+        not 1 <= M <= _MXFP4_A8W4_SMALL_M_DIRECT_MAX_M
+        or shape != _MXFP4_A8W4_SMALL_M_DIRECT_SHAPE
+        or w1.dtype != dtypes.fp4x2
+        or _mxfp4_a8w4_small_m_direct_disabled
+        # The tuner times the stages of the two-stage path through this hook.
+        or kernel_bench_callable is not None
+        or any(value is not None for value in must_be_unset)
+    ):
+        return False
+    experts, model_dim, inter_dim, topk = shape
+    device = hidden_states.device
+    return (
+        get_gfx_runtime() == "gfx950"
+        and quant_type == QuantType.per_1x32
+        and activation == ActivationType.Silu
+        and q_dtype_a == dtypes.fp8
+        and quant_dtype_a2 in (None, dtypes.fp8)
+        and dtype == dtypes.bf16
+        and use_g1u1
+        and gate_mode == GateMode.INTERLEAVE
+        and getattr(w1, "gate_up_interleave", None) is not False
+        # The kernels always clamp; an unclamped SiLU keeps the two-stage path.
+        and swiglu_limit is not None
+        and 0 < swiglu_limit < math.inf
+        and not doweight_stage1
+        and block_size_M is None
+        and moe_sorting_dispatch_policy == 0
+        and hidden_pad == 0
+        and intermediate_pad == 0
+        and splitk in (0, 1)
+        and hidden_states.dtype == dtypes.bf16
+        and hidden_states.shape == (M, model_dim)
+        and hidden_states.is_contiguous()
+        and device.type == "cuda"
+        and w2.dtype == dtypes.fp4x2
+        and bool(getattr(w1, "is_shuffled", False))
+        and bool(getattr(w2, "is_shuffled", False))
+        and topk_ids.dtype == dtypes.i32
+        and topk_weight.dtype == dtypes.fp32
+        and topk_weight.shape == (M, topk)
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.element_size() == 1
+        and w2_scale.element_size() == 1
+        and w1_scale.numel() == experts * 2 * inter_dim * _padded_scale_cols(model_dim)
+        and w2_scale.numel() == experts * model_dim * _padded_scale_cols(inter_dim)
+        and all(
+            t.device == device and t.is_contiguous()
+            for t in (w1, w2, w1_scale, w2_scale, topk_ids, topk_weight)
+        )
+        and _get_mxfp4_a8w4_small_m() is not None
+    )
+
+
 # Version 2: v1 ended at `deterministic`; v2 adds `w1_global_scale` and
 # `w2_global_scale`, which turn fp4x2 weights from MXFP4 into NVFP4. A v1
 # provider built for 40 arguments cannot bind 42, and a forwarder that binds
@@ -1628,6 +1737,66 @@ def _fused_moe_impl(
             topk_weight,
             topk_ids,
             dtype=dtype,
+            output=output,
+        )
+
+    if _can_use_mxfp4_a8w4_small_m_direct(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weight=topk_weight,
+        topk_ids=topk_ids,
+        shape=(E, model_dim, inter_dim, topk),
+        use_g1u1=isG1U1,
+        activation=activation,
+        quant_type=quant_type,
+        q_dtype_a=q_dtype_a,
+        quant_dtype_a2=quant_dtype_a2,
+        dtype=dtype,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        swiglu_limit=swiglu_limit,
+        gate_mode=gate_mode,
+        block_size_M=block_size_M,
+        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        splitk=splitk,
+        must_be_unset=(
+            expert_mask,
+            a1_scale,
+            a2_scale,
+            num_local_tokens,
+            bias1,
+            bias2,
+            beta,
+            linear_beta,
+            stage2_scatter,
+            presorted_aux,
+            herd_topk or None,
+            deterministic or None,
+            w1_global_scale,
+            w2_global_scale,
+            _q_dtype_a,
+            _metadata_transform,
+            _metadata_config_file,
+            _stage1_extra_args,
+            _stage2_extra_args,
+            _stage2_override,
+            _enforce_metadata_block_size or None,
+            _config_shape,
+        ),
+    ):
+        return _get_mxfp4_a8w4_small_m()(
+            hidden_states,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            topk_weight,
+            topk_ids,
+            swiglu_limit=swiglu_limit,
             output=output,
         )
 

@@ -1260,6 +1260,136 @@ def test_dsv4_fhmoe_fp8_route_out_matches_fp32(
     assert vs_bf16 <= 5e-2, f"FP8 against BF16 route rows: {vs_bf16:.3e}"
 
 
+def _dsv4_routed_call(weights: _Weights, m: int, uniform: bool) -> tuple:
+    """fused_moe arguments of the DSV4-Pro TP8 routed experts without the shared one."""
+    profile = _Profile(7168, 384, 384, 385, 6)
+    hidden, routed_weight, routed_ids, _, _ = _route_inputs(
+        profile, m, weights.routed_w1.device, weights.routed_expert_ids
+    )
+    if uniform:
+        # Each token keeps three of the six weighted experts and takes three that
+        # no other token takes.
+        token = torch.arange(m, device=hidden.device, dtype=dtypes.i32)[:, None]
+        slot = torch.arange(3, device=hidden.device, dtype=dtypes.i32)[None, :]
+        routed_ids[:, 3:] = 64 + 3 * token + slot
+    routed_e = profile.experts - 1
+    kwargs = _common_kwargs(
+        profile,
+        weights.routed_s1[: routed_e * 2 * profile.inter],
+        weights.routed_s2[: routed_e * profile.hidden],
+    )
+    args = (
+        hidden,
+        _mark_shuffled(weights.routed_w1[:routed_e]),
+        _mark_shuffled(weights.routed_w2[:routed_e]),
+        routed_weight,
+        routed_ids,
+    )
+    return profile, args, kwargs
+
+
+def _record_small_m_direct(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Token counts of the calls that fused_moe sends to the Gluon small-M kernels."""
+    import importlib
+
+    fused_moe_module = importlib.import_module("aiter.fused_moe")
+    small_m = fused_moe_module._get_mxfp4_a8w4_small_m()
+    assert small_m is not None
+    launches = []
+
+    def record(hidden, *args, **kwargs):
+        launches.append(hidden.shape[0])
+        return small_m(hidden, *args, **kwargs)
+
+    monkeypatch.setattr(fused_moe_module, "_get_mxfp4_a8w4_small_m", lambda: record)
+    return launches
+
+
+@pytest.mark.parametrize("m", (1, 2, 3, 4))
+@pytest.mark.parametrize("uniform", (False, True))
+def test_dsv4_small_m_direct_matches_fp32(
+    monkeypatch: pytest.MonkeyPatch,
+    dsv4_weights: _Weights,
+    m: int,
+    uniform: bool,
+):
+    """M 1 and 2 run on the Gluon small-M kernels; M 3 and 4 keep the tuned rows."""
+    import importlib
+
+    fused_moe_module = importlib.import_module("aiter.fused_moe")
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")
+    profile, args, kwargs = _dsv4_routed_call(dsv4_weights, m, uniform)
+    launches = _record_small_m_direct(monkeypatch)
+
+    direct = fused_moe(*args, **kwargs)
+    assert launches == ([m] if m <= 2 else [])
+    monkeypatch.setattr(fused_moe_module, "_mxfp4_a8w4_small_m_direct_disabled", True)
+    two_stage = fused_moe(*args, **kwargs)
+    assert len(launches) == (1 if m <= 2 else 0)
+
+    expected = _torch_routed_reference(
+        args[0],
+        args[3],
+        args[4],
+        dsv4_weights,
+        profile,
+        swiglu_limit=_swiglu_limit(profile),
+    )
+    assert torch.isfinite(direct).all()
+    # Measured on gfx950: at most 2.4e-3 against the reference and 3.1e-3 between
+    # the two paths.
+    assert _rel_l2(direct, expected) <= 1e-2
+    assert _rel_l2(direct, two_stage) <= 1e-2
+
+
+@pytest.mark.parametrize("m", (1, 2))
+def test_dsv4_small_m_direct_writes_output_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+    dsv4_weights: _Weights,
+    m: int,
+):
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")
+    _, args, kwargs = _dsv4_routed_call(dsv4_weights, m, uniform=True)
+    launches = _record_small_m_direct(monkeypatch)
+
+    expected = fused_moe(*args, **kwargs)
+    output = torch.zeros_like(expected)
+    assert fused_moe(*args, output=output, **kwargs) is output
+    assert launches == [m, m]
+    assert torch.equal(output, expected)
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"swiglu_limit": None},
+        {"block_size_M": 32},
+        {"num_local_tokens": 2},
+    ),
+    ids=lambda override: next(iter(override)),
+)
+def test_dsv4_small_m_direct_declines_other_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    dsv4_weights: _Weights,
+    override: dict,
+):
+    """A call that the small-M kernels do not cover keeps the path it had."""
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")
+    _, args, kwargs = _dsv4_routed_call(dsv4_weights, 2, uniform=False)
+    launches = _record_small_m_direct(monkeypatch)
+    if "num_local_tokens" in override:
+        override = {
+            "num_local_tokens": torch.tensor(
+                [override["num_local_tokens"]], dtype=dtypes.i32, device=args[0].device
+            )
+        }
+    kwargs.update(override)
+
+    output = fused_moe(*args, **kwargs)
+    assert launches == []
+    assert torch.isfinite(output).all()
+
+
 def test_mxfp8_shared_k_offsets_cover_multiple_tiles(
     monkeypatch: pytest.MonkeyPatch,
     mxfp8_weights: _Weights,
