@@ -1108,7 +1108,7 @@ class MegaMoEV2:
 
     def forward(
         self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
-        max_tokens=None,
+        max_tokens=None, shared_in=None,
     ):
         """``mask_invalid_slots``: ids may contain -1 (skipped, contributing zero).
         None or False leaves the check off (it costs prefill time); the small-
@@ -1123,12 +1123,56 @@ class MegaMoEV2:
         call. ``slice_output=False`` returns the whole buffer: as many rows as
         the route's capacity (the instance MTPR, or the small-input capacity the
         route took), of which rows past this rank's own are undefined.
+
+        ``shared_in`` (a weights.SharedExpertInput, V4.1-Flash's FP8 shared
+        expert): the output is ``routed + shared``, bit for bit
+        ``routed + shared_in.dense()`` on BF16 tensors. On the V4.1-Flash
+        main-model layouts the small-input kernel computes the shared expert
+        itself, and the large-input route runs its dense launches into the
+        call's output (a new tensor of this rank's rows), to which its combine
+        adds the routed sum; any other call runs ``shared_in.dense()`` and adds
+        it to the combine buffer (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0
+        takes the dense path everywhere.
         """
         route = self._route(int(x_bf16.shape[0]), max_tokens)
+        if shared_in is not None:
+            return self._forward_shared(
+                route, x_bf16, wts, topk_ids, shared_in, stream=stream, slice_output=slice_output,
+                mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
+            )
         return self._forward_route(
             route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
             mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
         )
+
+    def _forward_shared(
+        self, route, x_bf16, wts, topk_ids, shared_in, *, stream, slice_output, mask_invalid_slots, max_tokens,
+    ):
+        """forward(shared_in=): the routed call with the shared expert in a kernel where one takes it, else
+        ``shared_in.dense()`` added to the routed rows. Every launch runs on the caller's stream."""
+        rows = int(x_bf16.shape[0])
+        kind, capacity = route
+        launch_stream = torch_stream(stream)
+        with torch.cuda.stream(launch_stream):
+            if kind == ROUTE_SMALL_M:
+                runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+                if runtime.shared_in_ready(rows, shared_in):
+                    return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
+            elif kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
+                return self._large_m.forward(
+                    x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
+                )
+            # A rank without rows has no shared rows to add (and a dense launch of none may fail).
+            shared = shared_in.dense() if rows else None
+            out = self._forward_route(
+                route, x_bf16, wts, topk_ids, stream=None, slice_output=slice_output,
+                mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
+            )
+            # In place into the routed rows: the same rounding as ``out + shared``, and the combine buffer's
+            # view as without shared_in.
+            if shared is not None:
+                out[:rows].add_(shared)
+            return out
 
     def _forward_route(
         self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
