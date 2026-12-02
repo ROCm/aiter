@@ -1139,6 +1139,123 @@ def pa_decode_bf16_asm(
     )
 
 
+# ---------------------------------------------------------------------------
+# pa_muse_fp8_asm (gfx1250) -- Muse Spark paged attention: decode (q_len 1) and
+# speculative verify (q_len 8), full causal or 2048-token sliding window.
+#
+# FP8 e4m3fn Q/K/V with unit per-tensor scales, BF16 output, head_dim 64, page 64,
+# GQA 8, kv_heads 2 (TP8) or 4 (TP4). One workgroup per (sequence, KV split)
+# covers all KV heads and query rows, so each K/V page is read from HBM once.
+# Splits > 1 are merged by a second (reduce) kernel. All GPU tensors are
+# allocated here; the C++ entry point only fills kernel arguments and launches.
+# ---------------------------------------------------------------------------
+@compile_ops(
+    "module_pa_muse_fp8_asm",
+    fc_name="pa_muse_fp8_asm",
+    ffi_type="ctypes",
+)
+def _pa_muse_fp8_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    out: torch.Tensor,
+    partial_o: torch.Tensor | None,
+    partial_lse: torch.Tensor | None,
+    q_len: int,
+    window_left: int,
+    splits: int,
+    ring_slots: int,
+) -> None: ...
+
+
+def pa_muse_fp8_splits(
+    batch: int,
+    q_len: int,
+    kv_heads: int,
+    max_kv_len: int,
+    window_left: int = -1,
+    num_cu: int | None = None,
+) -> int:
+    """KV split count for :func:`pa_muse_fp8_asm`.
+
+    Doubles S while the grid stays within 4 waves per CU for decode (16 for
+    verify) and every split keeps at least 4 pages, capped at 32. Within 3% of
+    the best power of two on average over the Muse decode/SWA/verify shapes.
+    """
+    pages = -(-max_kv_len // 64)
+    if window_left >= 0:
+        pages = min(pages, (window_left + q_len + 63) // 64 + 1)
+    waves_per_workgroup = q_len * kv_heads // 2
+    target = (4 if q_len == 1 else 16) * (num_cu or get_cu_num())
+    splits = 1
+    while (
+        splits < 32
+        and batch * 2 * splits * waves_per_workgroup <= target
+        and pages // (2 * splits) >= 4
+    ):
+        splits *= 2
+    return splits
+
+
+def pa_muse_fp8_asm(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    q_len: int = 1,
+    window_left: int = -1,
+    splits: int | None = None,
+    ring_slots: int = 4,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Muse Spark FP8 paged attention on gfx1250.
+
+    q          : [batch * q_len, kv_heads * 8, 64] float8_e4m3fn
+    k_cache    : [num_pages, 64, kv_heads, 64] float8_e4m3fn (v_cache likewise)
+    page_table : [batch, max_pages] int32, rows may be wider than needed
+    kv_lens    : [batch] int32, KV length including the q_len new tokens
+    q_len      : 1 (decode) or 8 (speculative verify, per-row causal mask)
+    window_left: -1 (full attention) or 2047 (2048-token window incl. the query)
+    splits     : KV splits (power of two <= 32); None picks pa_muse_fp8_splits()
+                 from the page_table width, without a device sync.
+    The softmax scale is fixed to 1/sqrt(64); Q/K/V scales are 1. Returns bf16
+    [batch * q_len, kv_heads * 8, 64].
+    """
+    require_gfx1250_asm("pa_muse_fp8_asm")
+    batch, kv_heads = page_table.shape[0], k_cache.shape[2]
+    if splits is None:
+        splits = pa_muse_fp8_splits(
+            batch, q_len, kv_heads, page_table.shape[1] * 64, window_left
+        )
+    if out is None:
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    partial_o = partial_lse = None
+    if splits > 1:
+        rows = batch * q_len * kv_heads * 8
+        partial_o = torch.empty(
+            rows * splits * 64, dtype=torch.float32, device=q.device
+        )
+        partial_lse = torch.empty(rows * splits, dtype=torch.float32, device=q.device)
+    _pa_muse_fp8_asm(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        kv_lens,
+        out,
+        partial_o,
+        partial_lse,
+        q_len,
+        window_left,
+        splits,
+        ring_slots,
+    )
+    return out
+
+
 def pa_reduce_v1(
     partial_output: torch.Tensor,
     partial_lse: torch.Tensor,
