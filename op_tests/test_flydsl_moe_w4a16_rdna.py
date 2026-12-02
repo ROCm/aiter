@@ -4,12 +4,12 @@
 """W4A16 MoE on the gfx115x FlyDSL WMMA kernels against a dequantized torch
 reference.
 
-The sweep covers the three routing paths: the row and top-k-sum kernels (up to
-ROW_PATH_MAX_TOKENS tokens; fewer on gfx1150 at intermediate sizes above
-512), the grouped GEMM with a separate top-k sum, and
+The sweep covers the three routing paths: the row and fused-reduce kernels
+(up to ROW_PATH_MAX_TOKENS tokens; fewer on gfx1150 at intermediate sizes
+above 512), the grouped GEMM with a separate top-k sum, and
 GEMM1 with SiLU-and-multiply in its epilogue or as a separate activation.
 Further cases cover routes without an expert (id -1) and shapes whose operands
-do not fit the LDS of the row or top-k-sum kernels. The workspace starts out
+do not fit the LDS of the row or fused-reduce kernels. The workspace starts out
 as NaN, so rows the op does not write show up.
 """
 
@@ -54,7 +54,7 @@ MODEL_SHAPES = [
 
 # (hidden, intermediate, experts, top_k, group_size) off the default dispatch:
 # GEMM1 of the row kernel needs 68 KiB of LDS (grouped path at 1 token), the
-# top-k-sum kernel 128 KiB (row GEMM2 + topk_weighted_sum), and top_k above
+# fused-reduce kernel 128 KiB (row GEMM2 + topk_weighted_sum), and top_k above
 # MAX_REDUCE_ROWS, an odd top_k and top_k = 1.
 EDGE_SHAPES = [
     (2048, 2048, 8, 8, 2048),
@@ -224,6 +224,10 @@ def check_rejects_raw_pointer_misuse():
     args = (w1, c1, w2, c2, weights, ids, ws, group, experts, inter, None)
     args += (False, False)
     strided = torch.randn((2, 2 * hidden), dtype=x.dtype, device="cuda")[:, :hidden]
+    # Contiguous, 8 B past a 16 B boundary.
+    misaligned = torch.empty(4 + out.numel(), dtype=out.dtype, device="cuda")
+    misaligned = misaligned[4:].view(out.shape)
+    misaligned_ws = torch.empty(4 + ws.numel(), dtype=ws.dtype, device="cuda")[4:]
     cases = (
         ("contiguous", out, strided, ws),
         ("one device", out, x.cpu(), ws),
@@ -231,6 +235,8 @@ def check_rejects_raw_pointer_misuse():
         ("workspace dtype", out.half(), x.half(), ws),
         ("shape", out[:, :TILE_N].contiguous(), x, ws),
         ("w1/w2_pairs required", out, x, ws),
+        ("16 B aligned", misaligned, x, ws),
+        ("16 B aligned", out, x, misaligned_ws),
     )
     for msg, bad_out, bad_x, bad_ws in cases:
         bad_args = args[:6] + (bad_ws,) + args[7:]
@@ -273,6 +279,16 @@ def check_rejects_raw_pointer_misuse():
             ),
         ),
         ("one output row", lambda: topk_weighted_sum(out[:1], gate_up, weights)),
+        ("16 B multiples", lambda: topk_weighted_sum(out[:, :252], gate_up, weights)),
+        ("16 B multiples", lambda: topk_weighted_sum(misaligned, gate_up, weights)),
+        (
+            "must be int32",
+            lambda: topk_weighted_sum(out, gate_up, weights, ids.long()),
+        ),
+        (
+            "int32 or int64",
+            lambda: flydsl_rdna_moe(out, x, *args[:5], ids.float(), *args[6:]),
+        ),
         (
             "overlap the inputs",
             lambda: flydsl_rdna_moe_gemm(
@@ -303,11 +319,16 @@ def check_rejects_raw_pointer_misuse():
             raise AssertionError(f"accepted: {msg}")
     # flydsl_rdna_moe: an output on the routing weights races; an output
     # that is x is fine (GEMM1 has read x before anything writes it).
-    shared = torch.ones(2 * top_k + hidden, dtype=torch.float32, device="cuda")
-    on_weights = shared[top_k : top_k + hidden].view(dtypes.bf16).view(2, hidden)
+    # The output starts 16 B aligned at the buffer and covers the weights.
+    shared = torch.ones(8 + hidden, dtype=torch.float32, device="cuda")
+    on_weights = shared[:hidden].view(dtypes.bf16).view(2, hidden)
     try:
         flydsl_rdna_moe(
-            on_weights, x, *args[:4], shared[: 2 * top_k].view(2, top_k), *args[5:]
+            on_weights,
+            x,
+            *args[:4],
+            shared[4 : 4 + 2 * top_k].view(2, top_k),
+            *args[5:],
         )
     except ValueError as e:
         assert "overlap the inputs" in str(e), e
@@ -334,9 +355,52 @@ def check_rejects_raw_pointer_misuse():
     )
 
 
+def check_topk_sum():
+    """topk_weighted_sum against an f32 torch sum. Per token one route has no
+    expert (at a random position), a NaN row and an inf weight: it must add
+    nothing. Column counts: not a multiple of the 256-column blocks, and a
+    single partial block with padded row strides of out and rows (the padding
+    must stay untouched)."""
+    M, top_k = 7, 8
+    for K, pad in ((2056, 0), (136, 8)):
+        ids = torch.randint(0, 16, (M, top_k), dtype=torch.int32, device="cuda")
+        drop = torch.randint(0, top_k, (M,), device="cuda")
+        ids[torch.arange(M, device="cuda"), drop] = -1
+        valid = (ids >= 0)[..., None]
+        weights = torch.rand((M, top_k), device="cuda").where(valid[..., 0], torch.inf)
+        for dtype in (dtypes.bf16, dtypes.fp16):
+            rows = torch.randn((M, top_k, K + pad), dtype=dtype, device="cuda")
+            rows = rows.where(valid, torch.nan)
+            rows2d = rows.view(M * top_k, K + pad)[:, :K]
+            ref = rows[..., :K].float().where(valid, 0)
+            ref = (ref * weights[..., None].where(valid, 0)).sum(1)
+            buf = torch.full((M, K + pad), torch.nan, dtype=dtype, device="cuda")
+            topk_weighted_sum(buf[:, :K], rows2d, weights, ids)
+            assert buf[:, :K].isfinite().all(), "topk_weighted_sum: non-finite output"
+            assert buf[:, K:].isnan().all(), "topk_weighted_sum wrote past K"
+            torch.testing.assert_close(
+                buf[:, :K].float(), ref.to(dtype).float(), rtol=1e-2, atol=1e-2
+            )
+            # Bit-exact: with ids each product is rounded, then added in
+            # route order (no fma), like the Triton sum this replaced.
+            exact = torch.zeros((M, K), device="cuda")
+            for k in range(top_k):
+                p = rows[:, k, :K].float() * weights[:, k, None]
+                exact = exact + p.where(valid[:, k], 0.0)
+            assert torch.equal(buf[:, :K], exact.to(dtype)), "top-k sum not bit-exact"
+            # Without ids every route counts.
+            finite, w = rows2d.nan_to_num(0), weights.nan_to_num(posinf=1.0)
+            all_ref = (finite.float().view(M, top_k, K) * w[..., None]).sum(1)
+            out_all = torch.empty((M, K), dtype=dtype, device="cuda")
+            topk_weighted_sum(out_all, finite.contiguous(), w)
+            torch.testing.assert_close(
+                out_all.float(), all_ref.to(dtype).float(), rtol=1e-2, atol=1e-2
+            )
+
+
 def check_zero_weights_cancel():
     """Weights with q == zp are zero. With x = 1 every partial sum is exact,
-    so the row, grouped and top-k-sum kernels must return exactly 0 for any
+    so the row, grouped and fused-reduce kernels must return exactly 0 for any
     scale and zero point, in bf16 and fp16."""
     experts, n, k, group = 4, 128, 2048, 128
     zp = torch.randint(0, 16, (experts, n, k // group), device="cuda")
@@ -357,7 +421,7 @@ def check_zero_weights_cancel():
         weights = torch.ones((1, experts), dtype=torch.float32, device="cuda")
         flydsl_rdna_moe_gemm_reduce(out, x, w, c, ids, weights, group, True)
         outs.append(out)
-        for path, out in zip(("row", "grouped", "top-k sum"), outs):
+        for path, out in zip(("row", "grouped", "fused reduce"), outs):
             err = out.float().abs().max().item()
             assert err == 0, f"q == zp weights give {err}, not 0 ({path}, {dtype})"
 
@@ -395,6 +459,7 @@ def main():
     args = parser.parse_args()
     check_rejects_raw_pointer_misuse()
     check_zero_weights_cancel()
+    check_topk_sum()
 
     for dtype in args.dtype:
         rows = [
