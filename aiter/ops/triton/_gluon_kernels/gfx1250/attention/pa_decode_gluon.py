@@ -106,6 +106,11 @@ def _issue_tile_load(
     V_X: gl.constexpr,
     VALUE_TRANSPOSED: gl.constexpr,
     KV_GATHER: gl.constexpr,
+    ks_desc=None,
+    vs_desc=None,
+    ks_smem=None,
+    vs_smem=None,
+    SCALE_TDM: gl.constexpr = False,
 ):
     if KV_GATHER:
         # The tile is several whole pages: one TDM gather of page rows each.
@@ -117,13 +122,16 @@ def _issue_tile_load(
         rows = (pages * num_kv_heads + kv_head_idx).to(gl.int32)
         gl.amd.gfx1250.tdm.async_gather(k_desc, rows, k_smem.index(buf))
         gl.amd.gfx1250.tdm.async_gather(v_desc, rows, v_smem.index(buf))
+        if SCALE_TDM:
+            gl.amd.gfx1250.tdm.async_gather(ks_desc, rows, ks_smem.index(buf))
+            gl.amd.gfx1250.tdm.async_gather(vs_desc, rows, vs_smem.index(buf))
     else:
         # The tile is inside one page. Tiles past the context are never issued.
         token = tile_idx * TILE_SIZE
         page = gl.load(block_tables_base + token // KV_BLOCK_SIZE)
         page_off = token % KV_BLOCK_SIZE
         row = (page * num_kv_heads + kv_head_idx).to(gl.int32)
-        # Warps 0-1 load K and warps 2-3 load V: one TDM op per warp per tile.
+        # All warps issue each TDM op of the tile.
         gl.amd.gfx1250.tdm.async_load(
             k_desc,
             [row, 0, (page_off * K_X).to(gl.int32)],
@@ -140,6 +148,14 @@ def _issue_tile_load(
                 v_desc,
                 [row, 0, page_off.to(gl.int32)],
                 v_smem.index(buf),
+            )
+        if SCALE_TDM:
+            # Per-token scales of the tile: TILE_SIZE contiguous floats.
+            gl.amd.gfx1250.tdm.async_load(
+                ks_desc, [row, page_off.to(gl.int32)], ks_smem.index(buf)
+            )
+            gl.amd.gfx1250.tdm.async_load(
+                vs_desc, [row, page_off.to(gl.int32)], vs_smem.index(buf)
             )
 
 
@@ -251,6 +267,26 @@ def _load_kv_scales(
         return k_scales, v_scales
     else:
         return 0.0, 0.0
+
+
+@gluon.jit
+def _read_tile_scales(
+    ks_smem,
+    vs_smem,
+    buf,
+    tile_idx,
+    context_length,
+    TILE_SIZE: gl.constexpr,
+    QK_LAYOUT: gl.constexpr,
+):
+    # Read the per-token scales of a tile from LDS. Slots past the context can
+    # hold any value: set them to zero.
+    COL_LAYOUT: gl.constexpr = gl.SliceLayout(0, QK_LAYOUT)
+    cols = tile_idx * TILE_SIZE + gl.arange(0, TILE_SIZE, layout=COL_LAYOUT)
+    valid = cols < context_length
+    k_scales = ks_smem.index(buf).reshape([TILE_SIZE]).load(COL_LAYOUT)
+    v_scales = vs_smem.index(buf).reshape([TILE_SIZE]).load(COL_LAYOUT)
+    return gl.where(valid, k_scales, 0.0), gl.where(valid, v_scales, 0.0)
 
 
 @gluon.jit
@@ -817,8 +853,45 @@ def _pa_decode_gluon_gfx1250(
                     V_SMEM_LAYOUT,
                 )
 
-        # TDM ops each warp issues per tile: all warps issue the K and the V op.
-        TDM_OPS: gl.constexpr = 2
+        # Per-token KV scales with warps on columns (up to 32 rows): TDM loads
+        # into LDS next to K and V, which removes the register path and its
+        # LDS exchange. With warps on rows, the register path is faster.
+        SCALE_TDM: gl.constexpr = KV_QUANT_MODE == 1 and DEFER_ROW_SUM
+        SCALE_REG_MODE: gl.constexpr = -1 if SCALE_TDM else KV_QUANT_MODE
+        ks_desc = k_desc
+        vs_desc = v_desc
+        ks_smem = k_smem
+        vs_smem = v_smem
+        if SCALE_TDM:
+            SCALE_ROWS: gl.constexpr = PAGES if KV_GATHER else 1
+            SCALE_COLS: gl.constexpr = KV_BLOCK_SIZE if KV_GATHER else TILE_SIZE
+            SCALE_SMEM_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(
+                vec=1, per_phase=1, max_phase=1, order=[1, 0]
+            )
+            # Rows are (page, KV head) as for K and V; columns are page tokens.
+            ks_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=key_scale,
+                shape=(num_blocks * num_kv_heads, KV_BLOCK_SIZE),
+                strides=(kv_scale_stride_1, 1),
+                block_shape=(SCALE_ROWS, SCALE_COLS),
+                layout=SCALE_SMEM_LAYOUT,
+            )
+            vs_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=value_scale,
+                shape=(num_blocks * num_kv_heads, KV_BLOCK_SIZE),
+                strides=(kv_scale_stride_1, 1),
+                block_shape=(SCALE_ROWS, SCALE_COLS),
+                layout=SCALE_SMEM_LAYOUT,
+            )
+            ks_smem = gl.allocate_shared_memory(
+                gl.float32, [NUM_BUFFERS, SCALE_ROWS, SCALE_COLS], SCALE_SMEM_LAYOUT
+            )
+            vs_smem = gl.allocate_shared_memory(
+                gl.float32, [NUM_BUFFERS, SCALE_ROWS, SCALE_COLS], SCALE_SMEM_LAYOUT
+            )
+
+        # TDM ops each warp issues per tile: all warps issue K, V and the scales.
+        TDM_OPS: gl.constexpr = 4 if SCALE_TDM else 2
 
         # ==================== Prologue: NUM_BUFFERS tiles in flight ====================
         for j in gl.static_range(NUM_BUFFERS):
@@ -827,6 +900,7 @@ def _pa_decode_gluon_gfx1250(
                     split_tile_start + j, j, k_desc, v_desc, k_smem, v_smem,
                     block_tables_base, last_page, num_kv_heads, kv_head_idx,
                     KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED, KV_GATHER,
+                    ks_desc, vs_desc, ks_smem, vs_smem, SCALE_TDM,
                 )  # fmt: skip
         # Q was loaded before the KV TDM loads: convert it now, so that its
         # load and the first KV loads are in flight together.
@@ -837,7 +911,7 @@ def _pa_decode_gluon_gfx1250(
             split_tile_start,
             block_tables_base,
             last_page,
-            KV_QUANT_MODE,
+            SCALE_REG_MODE,
             KV_BLOCK_SIZE,
             TILE_SIZE,
         )
@@ -850,7 +924,7 @@ def _pa_decode_gluon_gfx1250(
             kv_scale_stride_0,
             kv_scale_stride_1,
             kv_head_idx,
-            KV_QUANT_MODE,
+            SCALE_REG_MODE,
             KV_BLOCK_SIZE,
             TILE_SIZE,
         )
@@ -858,7 +932,7 @@ def _pa_decode_gluon_gfx1250(
             split_tile_start + 1,
             block_tables_base,
             last_page,
-            KV_QUANT_MODE,
+            SCALE_REG_MODE,
             KV_BLOCK_SIZE,
             TILE_SIZE,
         )
@@ -867,7 +941,7 @@ def _pa_decode_gluon_gfx1250(
         for i in range(num_tiles - (NUM_BUFFERS - 1)):
             tile_idx = split_tile_start + i
             k_scales, v_scales = _scales_to_columns(
-                k_raw, v_raw, scale_smem, KV_QUANT_MODE, QK_LAYOUT
+                k_raw, v_raw, scale_smem, SCALE_REG_MODE, QK_LAYOUT
             )
             k_raw, v_raw = _load_kv_scales(
                 tile_idx + 1,
@@ -878,7 +952,7 @@ def _pa_decode_gluon_gfx1250(
                 kv_scale_stride_0,
                 kv_scale_stride_1,
                 kv_head_idx,
-                KV_QUANT_MODE,
+                SCALE_REG_MODE,
                 KV_BLOCK_SIZE,
                 TILE_SIZE,
             )
@@ -886,11 +960,21 @@ def _pa_decode_gluon_gfx1250(
                 tile_idx + 2,
                 block_tables_base,
                 last_page,
-                KV_QUANT_MODE,
+                SCALE_REG_MODE,
                 KV_BLOCK_SIZE,
                 TILE_SIZE,
             )
             gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
+            if SCALE_TDM:
+                k_scales, v_scales = _read_tile_scales(
+                    ks_smem,
+                    vs_smem,
+                    i % NUM_BUFFERS,
+                    tile_idx,
+                    context_length,
+                    TILE_SIZE,
+                    QK_LAYOUT,
+                )
             m_i, l_acc, acc = _process_tile(
                 tile_idx, i % NUM_BUFFERS, None, None, k_scales, v_scales, q_dot,
                 m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
@@ -908,6 +992,7 @@ def _pa_decode_gluon_gfx1250(
                     tile_idx + NUM_BUFFERS, i % NUM_BUFFERS, k_desc, v_desc, k_smem,
                     v_smem, block_tables_base, last_page, num_kv_heads, kv_head_idx,
                     KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED, KV_GATHER,
+                    ks_desc, vs_desc, ks_smem, vs_smem, SCALE_TDM,
                 )  # fmt: skip
 
         # ==================== Epilogue: the last NUM_BUFFERS - 1 tiles ====================
@@ -915,7 +1000,7 @@ def _pa_decode_gluon_gfx1250(
             i = num_tiles - (NUM_BUFFERS - 1) + j
             if i >= 0:
                 k_scales, v_scales = _scales_to_columns(
-                    k_raw, v_raw, scale_smem, KV_QUANT_MODE, QK_LAYOUT
+                    k_raw, v_raw, scale_smem, SCALE_REG_MODE, QK_LAYOUT
                 )
                 k_raw, v_raw = _load_kv_scales(
                     split_tile_start + i + 1,
@@ -926,7 +1011,7 @@ def _pa_decode_gluon_gfx1250(
                     kv_scale_stride_0,
                     kv_scale_stride_1,
                     kv_head_idx,
-                    KV_QUANT_MODE,
+                    SCALE_REG_MODE,
                     KV_BLOCK_SIZE,
                     TILE_SIZE,
                 )
@@ -934,11 +1019,21 @@ def _pa_decode_gluon_gfx1250(
                     split_tile_start + i + 2,
                     block_tables_base,
                     last_page,
-                    KV_QUANT_MODE,
+                    SCALE_REG_MODE,
                     KV_BLOCK_SIZE,
                     TILE_SIZE,
                 )
                 gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 2 - j))
+                if SCALE_TDM:
+                    k_scales, v_scales = _read_tile_scales(
+                        ks_smem,
+                        vs_smem,
+                        i % NUM_BUFFERS,
+                        split_tile_start + i,
+                        context_length,
+                        TILE_SIZE,
+                        QK_LAYOUT,
+                    )
                 # The last tile can hold slots past the context: mask V.
                 m_i, l_acc, acc = _process_tile(
                     split_tile_start + i, i % NUM_BUFFERS, None, None, k_scales,
