@@ -18,6 +18,10 @@ import pandas as pd
 import torch
 from triton.runtime.errors import OutOfResources
 
+from aiter.ops.triton.fusions.fused_clamp_act_mul import (
+    N_HALF_MULTIPLE as CLAMP_ACT_MUL_N_MULTIPLE,
+)
+
 # Import the constants from the submodule by its dotted path. Importing the module
 # object from the package (``from ...gated_delta_net import fused_gdn_prefill_qkvz``)
 # returns the function of the same name that the package ``__init__`` re-exports.
@@ -45,6 +49,9 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 )
 from op_tests.op_benchmarks.triton.bench_chunk_kda import (
     main as bench_chunk_kda_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
+    main as bench_fused_clamp_act_mul_main,
 )
 from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
     main as bench_fused_gdn_decode_main,
@@ -124,6 +131,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
     "gated_delta_net_decode": bench_fused_gdn_decode_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
+    "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
 }
 
@@ -148,6 +156,12 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
     "gfx1250": "v4_a8w8",
     "gfx1250-strict": "v4_a8w8",
     "gfx950": "v4_a16w8",
+}
+
+# Kernels whose bench does not report every metric, and the metrics it reports.
+# run_benchmarks skips such a kernel for the other metrics.
+KERNEL_METRICS: dict[str, tuple[str, ...]] = {
+    "fused_clamp_act_mul": ("time", "bandwidth"),
 }
 
 # Decode kernels that use batch_size as token concurrency and take their
@@ -953,6 +967,58 @@ class GatedDeltaNetKernelHandler(KernelHandler):
         return row
 
 
+class FusedClampActMulKernelHandler(KernelHandler):
+    """Handler for SwiGLU with clamp (bench_fused_clamp_act_mul.py)."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["N"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        n = int(shape["N"])
+        if n % CLAMP_ACT_MUL_N_MULTIPLE:
+            return (
+                f"the bench needs N to be a multiple of {CLAMP_ACT_MUL_N_MULTIPLE}; "
+                f"this shape has N={n} at TP={self._tp}"
+            )
+        return None
+
+    def _rows(self) -> int:
+        """Return the rows of the bench: one per token and per selected expert."""
+        return self._M * int(self._shape.get("topk", 1))
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--shape {self._rows()} {shape['N']} "
+            f"--swiglu-limit {shape['swiglu_limit']} "
+            f"--quant {shape.get('quant', 'none')} --weighted 0 "
+            f"--metric {self._metric}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "fused_clamp_act_mul")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": None,
+            "seq_len": None,
+            "M": self._M,
+            "N": shape["N"],
+            "topk": int(shape.get("topk", 1)),
+            "swiglu_limit": f"{float(shape['swiglu_limit']):g}",
+            "quant": shape.get("quant", "none"),
+            self._metric: bench_result,
+        }
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -1027,6 +1093,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
+    (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
 
@@ -1271,6 +1338,13 @@ def run_benchmarks(
                     )
                     continue
 
+            if metric not in KERNEL_METRICS.get(kernel, (metric,)):
+                print(
+                    f"Skipping {kernel}: the {metric} metric is not supported; "
+                    f"use --metric {' or '.join(KERNEL_METRICS[kernel])}."
+                )
+                continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -1389,7 +1463,9 @@ def parse_args(
             "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
             "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms). "
-            "mhc, attn_res, KDA and Gated DeltaNet skip throughput."
+            "mhc, attn_res, KDA and Gated DeltaNet skip throughput. "
+            "Other kernels skip a metric that their bench does not report "
+            "(see KERNEL_METRICS)."
         ),
     )
     parser.add_argument(

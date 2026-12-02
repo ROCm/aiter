@@ -248,6 +248,21 @@ example, Qwen3.5-35B-A3B (16 key heads) runs only with `--TP 4`. The kernel
 also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
 <= 64. Other combinations report `N/A`. Decode needs `dv` = `dqk`.
 
+### SwiGLU with clamp (`fused_clamp_act_mul`)
+
+| Field          | Type   | Description                                                                                             |
+|----------------|--------|---------------------------------------------------------------------------------------------------------|
+| `N`            | int    | Intermediate size, the width of the output. The tool divides this value by TP.                          |
+| `swiglu_limit` | float  | Clamp limit of the gate and the up input. It is 10.0 for DeepSeek-V4.                                   |
+| `quant`        | string | Optional. Output quant: `"none"`, `"fp8"` (FP32 scales), or `"ue8m0"` (MXFP8). The default is `"none"`. |
+| `topk`         | int    | Optional. Experts per token, for a routed expert. The bench runs M x `topk` rows. The default is 1.     |
+
+The bench input has width 2 x `N`. `N` must be a multiple of 32 after the TP
+split. The tool does not use per-row weights. Use `"ue8m0"` for the MXFP8
+activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
+blockscale GEMM. The bench reports no FLOPs, so the tool skips the
+`throughput` metric.
+
 ## Example
 
 ```json
