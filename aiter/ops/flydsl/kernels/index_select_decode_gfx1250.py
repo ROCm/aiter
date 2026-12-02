@@ -73,8 +73,8 @@ ASYNC_CAP = 24
 
 def plane_columns(max_block: int) -> int:
     """The width a score plane's rows need (``max_block`` rounded up to whole
-    steps): the copy of a row reads whole steps."""
-    return -(-max_block // STEP) * STEP
+    steps, at least one): the copy of a row reads whole steps."""
+    return max(1, -(-max_block // STEP)) * STEP
 
 
 def survivor_cap(topk: int, columns: int) -> int:
@@ -117,10 +117,6 @@ def compile_index_select_decode(
     floor no winner is under); a wave's survivors go to its own quarter of the
     buffer (no LDS atomics), and the waves split the ranking. The output and
     the emit are wave 0's. Four barriers."""
-    if not 1 <= topk <= WAVE:
-        raise ValueError(f"topk must be in [1, {WAVE}], got {topk}")
-    if columns <= 0 or columns % STEP:
-        raise ValueError(f"columns must be a positive multiple of {STEP}")
     seg = wave_segment(topk, columns)  # a wave's survivors
     K = topk
     PPB = pages_per_block
@@ -175,7 +171,6 @@ def compile_index_select_decode(
         causal_len = prefix + t + 1
         # (prefix + t + 128) // 128: never negative (seq_len >= 0, query_len < 128)
         valid = (prefix + t + BLOCK) >> 7
-        valid = (valid < zero).select(zero, valid)
         n = (valid < i32_max_block).select(valid, i32_max_block)
         local_start = n - i32_local
         local_start = (local_start < zero).select(zero, local_start)
