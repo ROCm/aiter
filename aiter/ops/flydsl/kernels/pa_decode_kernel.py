@@ -97,7 +97,6 @@ from .pa_decode.pipeline import (
     PaDecodePipeline,
 )
 from .pa_decode.pipeline_nvfp4 import Gfx1250Nvfp4WavePipeline
-from .tensor_shim import buf_base_i64
 from .pa_decode.traits import (
     FP8_KV_DTYPES,
     FP8_PACK_K,
@@ -116,6 +115,7 @@ from .pa_decode_plan import CLUSTER_PARTITIONS, CLUSTER_STEP_TOKENS
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    buf_base_i64,
 )
 
 __all__ = [
