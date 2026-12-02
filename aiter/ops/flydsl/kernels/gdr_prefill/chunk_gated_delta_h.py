@@ -618,7 +618,9 @@ def compile_chunk_gated_delta_h(
                         )
                         out.append(u_bf16.to(fx.Float32))
                 end = (chunk + 1) * BT
-                last = _clamp_row((end < T_local).select(end, T_local) - 1)
+                last = (end < T_local).select(end, T_local) - 1
+                # T_local == 0 (empty sequence) would give row -1.
+                last = _clamp_row((last > 0).select(last, fx.Int32(0)))
                 for kb in range_constexpr(NUM_K_BLOCKS):
                     gk_elems = []
                     for elem_i in range_constexpr(4):

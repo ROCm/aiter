@@ -223,6 +223,14 @@ def tuned_config(N: int, T: int, H: int, varlen: bool) -> dict:
     return _tuned_table().get(key, {})
 
 
+def _is_triton_prepare(fn) -> bool:
+    from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_fwd import (
+        chunk_delta_attn_fwd_prepare,
+    )
+
+    return fn is chunk_delta_attn_fwd_prepare
+
+
 def _fwd_prepare_fn(prepare, tuned=None):
     name = prepare or os.environ.get("AITER_KDA_BWD_PREPARE")
     if not name:
@@ -335,11 +343,128 @@ def kda_bwd_flydsl_supported(
     )
 
 
+def _capturing() -> bool:
+    try:
+        return torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        return False
+
+
+_TABLES_MAX_N = 1024  # sequences the one-kernel table builder handles
+
+
+@functools.cache
+def _tables_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kda_bwd_varlen_tables(
+        cu,
+        ci,
+        co,
+        cu_ext,
+        N,
+        nt_bound,
+        pad_pos,
+        BT: tl.constexpr,
+        NP: tl.constexpr,
+        BLK: tl.constexpr,
+    ):
+        """One launch for the bounded varlen tables (see ``_bounded_tables``)."""
+        n = tl.arange(0, NP)
+        lo = tl.load(cu + n, mask=n < N, other=0).to(tl.int32)
+        hi = tl.load(cu + n + 1, mask=n < N, other=0).to(tl.int32)
+        nchunk = (hi - lo + BT - 1) // BT
+        incl = tl.cumsum(nchunk, 0)  # chunk_offsets[n + 1]
+        excl = incl - nchunk  # chunk_offsets[n]
+        total = tl.sum(nchunk, 0)
+        if tl.program_id(0) == 0:
+            tl.store(co + n + 1, incl, mask=n < N)
+            tl.store(co + n, excl, mask=n == 0)
+            tl.store(cu_ext + n, lo, mask=n < N)
+            tl.store(cu_ext + n + 1, hi, mask=n == N - 1)
+            tl.store(cu_ext + N + 1 + n, tl.zeros([NP], tl.int32) + pad_pos, mask=n < 2)
+        i = tl.program_id(0) * BLK + tl.arange(0, BLK)
+        # Sequence of chunk i: the last non-empty one whose chunks start at or
+        # before i (empty sequences own no chunk).
+        own = (excl[None, :] <= i[:, None]) & (n[None, :] < N) & (nchunk[None, :] > 0)
+        seq = tl.max(tl.where(own, n[None, :], -1), 1)
+        off = tl.sum(tl.where(n[None, :] == seq[:, None], excl[None, :], 0), 1)
+        live = i < total
+        tl.store(ci + 2 * i, tl.where(live, seq, N + 1), mask=i < nt_bound)
+        tl.store(ci + 2 * i + 1, tl.where(live, i - off, 0), mask=i < nt_bound)
+
+    return kda_bwd_varlen_tables
+
+
+def _bounded_tables(cu_seqlens, T, nt_bound):
+    """``(cu, ci, co)`` int32 built on the device, without a host round trip.
+
+    ``ci`` has ``nt_bound`` entries: the real chunks in ``chunk_indices``
+    order, then padding entries ``(N + 1, 0)``. ``cu`` is ``cu_seqlens``
+    followed by two copies of ``T - 1``, so sequence ``N + 1`` is empty and
+    starts on a real row: every stage reads its padding chunks in bounds (row
+    0 of the chunk and the row before it) and writes nothing for them.
+    """
+    N = cu_seqlens.numel() - 1
+    dev = cu_seqlens.device
+    pad = max(T - 1, 0)
+    ci = torch.empty(nt_bound, 2, device=dev, dtype=torch.int32)
+    co = torch.empty(N + 1, device=dev, dtype=torch.int32)
+    cu_ext = torch.empty(N + 3, device=dev, dtype=torch.int32)
+    if N <= _TABLES_MAX_N:
+        import triton
+
+        BLK = 64
+        _tables_kernel()[(triton.cdiv(nt_bound, BLK),)](
+            cu_seqlens.contiguous(),
+            ci,
+            co,
+            cu_ext,
+            N,
+            nt_bound,
+            pad,
+            BT=BT,
+            NP=max(16, triton.next_power_of_2(N)),
+            BLK=BLK,
+        )
+        return cu_ext, ci, co
+    cu = cu_seqlens.to(torch.int32)
+    nchunk = (cu[1:] - cu[:-1] + (BT - 1)) // BT
+    co[0] = 0
+    torch.cumsum(nchunk, 0, dtype=torch.int32, out=co[1:])
+    i = torch.arange(nt_bound, device=dev, dtype=torch.int32)
+    seq = (torch.searchsorted(co, i, right=True).to(torch.int32) - 1).clamp_(0, N - 1)
+    live = i < co[-1]
+    ci[:, 0] = torch.where(live, seq, N + 1)
+    ci[:, 1] = torch.where(live, i - co[seq.long()], 0)
+    cu_ext[: N + 1] = cu
+    cu_ext[N + 1 :] = pad
+    return cu_ext, ci, co
+
+
 class _Varlen:
     """Chunk schedule of a varlen call: int32 ``cu_seqlens``, ``chunk_indices``
-    (``[NT, 2]`` ``(sequence, chunk)``) and ``chunk_offsets`` (``[N + 1]``)."""
+    (``[NT, 2]`` ``(sequence, chunk)``) and ``chunk_offsets`` (``[N + 1]``).
 
-    def __init__(self, cu_seqlens, chunk_indices):
+    Eager calls read the exact chunk count back from ``cu_seqlens``. Under
+    CUDA / HIP graph capture nothing is read back (``bounded``): the tables are
+    built on the device, ``NT`` is the bound ``ceil(T / BT) + N - 1`` (no
+    packing of T tokens into N sequences has more chunks), the stages run on
+    that many chunks and the padding ones do nothing, so a captured call
+    replays correctly for any ``cu_seqlens`` contents with the same N and T.
+    The bounded tables need the token count ``T``.
+    """
+
+    def __init__(self, cu_seqlens, chunk_indices, T=None):
+        self.N = cu_seqlens.numel() - 1
+        self.bounded = T is not None and _capturing()
+        if self.bounded:
+            self.NT = max((T + BT - 1) // BT + self.N - 1, 1)
+            self.cu, self.ci, self.co = _bounded_tables(cu_seqlens, T, self.NT)
+            self.chunk_indices = self.ci
+            return
         from aiter.ops.triton._triton_kernels.gated_delta_net.utils.index import (
             prepare_chunk_offsets,
         )
@@ -353,8 +478,74 @@ class _Varlen:
         self.cu = cu_seqlens.to(torch.int32).contiguous()
         self.ci = chunk_indices.to(torch.int32).contiguous()
         self.co = prepare_chunk_offsets(cu_seqlens, BT).to(torch.int32).contiguous()
-        self.N = cu_seqlens.numel() - 1
         self.NT = chunk_indices.shape[0]
+
+
+@functools.cache
+def _gate_sum_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kda_bwd_varlen_gate_sum(
+        dA_part,
+        db_part,
+        dA,
+        db,
+        co,
+        N,
+        HK,
+        K: tl.constexpr,
+        BR: tl.constexpr,
+        HAS_DB: tl.constexpr,
+    ):
+        h = tl.program_id(0)
+        nt = tl.load(co + N)
+        r = tl.arange(0, BR)
+        c = tl.arange(0, K)
+        acc_a = tl.zeros([K], dtype=tl.float32)
+        acc_b = tl.zeros([K], dtype=tl.float32)
+        for r0 in range(0, nt, BR):
+            rows = r0 + r
+            m = (rows < nt)[:, None]
+            off = rows[:, None].to(tl.int64) * HK + h * K + c[None, :]
+            acc_a += tl.sum(tl.load(dA_part + off, mask=m, other=0.0), 0)
+            if HAS_DB:
+                acc_b += tl.sum(tl.load(db_part + off, mask=m, other=0.0), 0)
+        tl.store(dA + h, tl.sum(acc_a, 0))
+        if HAS_DB:
+            tl.store(db + h * K + c, acc_b)
+
+    return kda_bwd_varlen_gate_sum
+
+
+def _varlen_gate_sums(dA_part, db_part, co, N):
+    """``dA_log`` ``[H]`` and ``dt_bias`` ``[H * K]`` (or None) gradients, fp32.
+
+    Sums the per-chunk partials (``[rows, 1, H, K]``) over the real chunks only
+    (``co[N]`` of them, read on the device) in a fixed order: 64-row tree sums
+    accumulated in sequence. The result does not depend on the row count, so a
+    captured call (rows padded to the chunk bound) matches the eager one bit
+    for bit.
+    """
+    _, _, H, K = dA_part.shape
+    dA = torch.empty(H, device=dA_part.device, dtype=torch.float32)
+    db = None
+    if db_part is not None:
+        db = torch.empty(H * K, device=dA_part.device, dtype=torch.float32)
+    _gate_sum_kernel()[(H,)](
+        dA_part,
+        db_part if db_part is not None else dA_part,
+        dA,
+        db if db is not None else dA,
+        co,
+        N,
+        H * K,
+        K=K,
+        BR=64,
+        HAS_DB=db_part is not None,
+    )
+    return dA, db
 
 
 def _fwd_h_wk2(programs, chunks_per_seq, is_varlen):
@@ -416,7 +607,15 @@ def _fwd_h_gate_state(g_cumsum, initial_state, state_v_first):
 
 
 def kda_bwd_fwd_h_flydsl(
-    kg, w, u, g_cumsum, initial_state, state_v_first, cu_seqlens=None, bv=None
+    kg,
+    w,
+    u,
+    g_cumsum,
+    initial_state,
+    state_v_first,
+    cu_seqlens=None,
+    bv=None,
+    sched=None,
 ):
     """Per-chunk states and ``v_new = u - w @ h`` on the K5 kernel.
 
@@ -424,7 +623,8 @@ def kda_bwd_fwd_h_flydsl(
     g_cumsum: ``[B, T, H, K]`` log2 chunk cumsum. Returns ``h`` as
     ``[B, NT, H, V, K]`` and ``v_new`` as ``[B, H, T, V]``. With
     ``cu_seqlens`` (``B = 1``) each sequence starts from its own state and
-    ``NT`` counts the chunks of all sequences.
+    ``NT`` counts the chunks of all sequences. A bounded ``_Varlen`` ``sched``
+    (graph capture) supplies the device tables and ``NT``.
     """
     from .linear_attention_prefill_kernels import _resolve_prologue
 
@@ -432,7 +632,9 @@ def kda_bwd_fwd_h_flydsl(
     V = u.shape[-1]
     is_varlen = cu_seqlens is not None
     dummy, int32_dummy = _placeholder_pair(kg.device)
-    if is_varlen:
+    if is_varlen and sched is not None and sched.bounded:
+        NT, N, cu_arg, co_arg = sched.NT, sched.N, sched.cu, sched.co
+    elif is_varlen:
         NT, chunk_offsets, kernel_cu, N, _ = _resolve_prologue(cu_seqlens, BT, 0, 0, T)
         cu_arg = kernel_cu.to(torch.int32).contiguous()
         co_arg = chunk_offsets.to(torch.int32).contiguous()
@@ -530,7 +732,9 @@ def chunk_kda_bwd_flydsl_full(
     stop at sequence edges, every sequence has its own state (``initial_state``
     / ``dht`` / ``dh0`` are ``[N, H, *, *]``), and tokens past
     ``cu_seqlens[-1]`` get zero gradients, as in the Triton backward.
-    ``prepare`` names the forward-recompute backend (see
+    Varlen calls can be captured in a CUDA / HIP graph (see ``_Varlen``): the
+    replay is bit-exact vs eager for any ``cu_seqlens`` contents with the same
+    N and T. ``prepare`` names the forward-recompute backend (see
     ``register_fwd_prepare``); None reads ``AITER_KDA_BWD_PREPARE``, default
     ``"triton"``. ``dhu_bv`` / ``fwd_h_bv`` override the V-block widths of
     ``dhu`` and the K5 recurrence. Unset tunables come from the tuned configs
@@ -555,10 +759,11 @@ def chunk_kda_bwd_flydsl_full(
     if varlen:
         if B != 1:
             raise ValueError(f"varlen inputs must be flattened to B = 1, got B = {B}.")
-        sched = _Varlen(cu_seqlens, chunk_indices)
+        sched = _Varlen(cu_seqlens, chunk_indices, T)
         chunk_indices, NT, N = sched.chunk_indices, sched.NT, sched.N
         cu, ci, co = sched.cu, sched.ci, sched.co
     else:
+        sched = None
         NT, N = (T + BT - 1) // BT, B
         cu = ci = co = int32_dummy
     NBH = B * H
@@ -593,6 +798,14 @@ def chunk_kda_bwd_flydsl_full(
         and B * T * H >= _CONC_MIN_ROWS
     )
     chunk_delta_attn_fwd_prepare = _fwd_prepare_fn(prepare, cfg.get("prepare"))
+    prep_cu, prep_ci = cu_seqlens, chunk_indices
+    if sched is not None and sched.bounded:
+        # The Triton prepare runs on the bounded tables; a registered backend
+        # gets cu_seqlens only and builds its own capturable schedule.
+        if _is_triton_prepare(chunk_delta_attn_fwd_prepare):
+            prep_cu = cu
+        else:
+            prep_ci = None
     # No zero fill: every stage writes all valid rows of its chunks and reads
     # them under the chunk's valid-row mask, and varlen calls cover every token
     # (fwd_h's prologue requires cu_seqlens[-1] == T), so no row stays unwritten.
@@ -616,8 +829,8 @@ def chunk_kda_bwd_flydsl_full(
             g=g,
             beta=beta,
             scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            cu_seqlens=prep_cu,
+            chunk_indices=prep_ci,
             chunk_size=BT,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
@@ -636,7 +849,15 @@ def chunk_kda_bwd_flydsl_full(
         side.wait_event(fork)
         with torch.cuda.stream(side):
             h, v_new = kda_bwd_fwd_h_flydsl(
-                kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
+                kg,
+                w,
+                u,
+                gc,
+                initial_state,
+                state_v_first,
+                cu_seqlens,
+                bv=fwd_h_bv,
+                sched=sched,
             )
             join.record(side)
         h.record_stream(stream)
@@ -646,7 +867,15 @@ def chunk_kda_bwd_flydsl_full(
         v_new = kg.new_empty(B, H, T, V)
     else:
         h, v_new = kda_bwd_fwd_h_flydsl(
-            kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
+            kg,
+            w,
+            u,
+            gc,
+            initial_state,
+            state_v_first,
+            cu_seqlens,
+            bv=fwd_h_bv,
+            sched=sched,
         )
         _check("fwd_h", h=h, v_new=v_new)
         timer.mark("fwd_h")
@@ -919,8 +1148,15 @@ def chunk_kda_bwd_flydsl_full(
     _check("gate_cumsum", dg=dg_out, dA_part=dA_part, db_part=db_part)
     timer.mark("gate_cumsum")
     timer.report(f"B={B} T={T} H={H} varlen={varlen}")
-    dA_log = dA_part.sum((0, 1, 3)).to(A_log.dtype) if use_gate_in_kernel else None
-    ddt_bias = db_part.sum((0, 1)).reshape(-1).to(dt_bias.dtype) if use_bias else None
+    dA_log = ddt_bias = None
+    if use_gate_in_kernel and varlen:
+        dA_log, ddt_bias = _varlen_gate_sums(dA_part, db_part, co, N)
+        dA_log = dA_log.to(A_log.dtype)
+        ddt_bias = ddt_bias.to(dt_bias.dtype) if use_bias else None
+    elif use_gate_in_kernel:
+        dA_log = dA_part.sum((0, 1, 3)).to(A_log.dtype)
+        if use_bias:
+            ddt_bias = db_part.sum((0, 1)).reshape(-1).to(dt_bias.dtype)
     return (
         dq2,
         dk2,

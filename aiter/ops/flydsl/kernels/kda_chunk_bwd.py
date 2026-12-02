@@ -2325,6 +2325,11 @@ def compile_dhu_mfma(
             boh = b * ((T + (BT - 1)) // BT)
             row0 = b * T
         NT = (T_loc + (BT - 1)) // BT
+        if const_expr(varlen):
+            # An empty sequence runs no chunk; its (unused) prologue prefetch
+            # reads the input's first chunk instead, so it stays in range.
+            row0 = _sel(NT > 0, row0, fx.Int32(0))
+            T_loc = _sel(NT > 0, T_loc, _min(T, fx.Int32(BT)))
         v0 = i_v * bv
 
         lds = alloc()
@@ -2476,7 +2481,8 @@ def compile_dhu_mfma(
             )
 
         NPF = 3 * NVT + 2 * NDV + 1
-        for i, st in range(0, NT, 1, init=init + prefetch(NT - 1)):
+        it_first = _sel(NT > 0, NT - 1, fx.Int32(0))
+        for i, st in range(0, NT, 1, init=init + prefetch(it_first)):
             it = NT - 1 - fx.Int32(i)
             t0, nvalid = _chunk(it, T_loc)
             gpu.barrier()
@@ -2752,6 +2758,11 @@ def compile_dhu_mfma_wcol(
             boh = b * ((T + (BT - 1)) // BT)
             row0 = b * T
         NT = (T_loc + (BT - 1)) // BT
+        if const_expr(varlen):
+            # An empty sequence runs no chunk; its (unused) prologue prefetch
+            # reads the input's first chunk instead, so it stays in range.
+            row0 = _sel(NT > 0, row0, fx.Int32(0))
+            T_loc = _sel(NT > 0, T_loc, _min(T, fx.Int32(BT)))
         col = i_v * bv + wave * 16 + ln  # this lane's V column
 
         lds = fx.SharedAllocator().allocate(Smem)
@@ -2896,7 +2907,8 @@ def compile_dhu_mfma_wcol(
         NS = 4 * MK  # state registers
         NCOL = 4 * MT
         NPF = 3 * NVT + 2 * NCOL + NGL
-        for i, st in range(0, NT, 1, init=init + prefetch(NT - 1)):
+        it_first = _sel(NT > 0, NT - 1, fx.Int32(0))
+        for i, st in range(0, NT, 1, init=init + prefetch(it_first)):
             it = NT - 1 - fx.Int32(i)
             t0, nvalid = _chunk(it, T_loc)
             pf = st[NS:]
