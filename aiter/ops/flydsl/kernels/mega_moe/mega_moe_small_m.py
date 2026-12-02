@@ -76,7 +76,6 @@ from .v41_shared_expert import (
     dense_gate_up_ksplit,
     make_v41_shared_gemm1,
     make_v41_shared_gemm2,
-    v41_shared_enabled,
     v41_shared_in_layout,
     v41_shared_lds_bytes,
     v41_shared_tile,
@@ -1988,7 +1987,7 @@ class SmallMRuntime:
             config = self._select_config(bucket)
             key = (config.stage1, config.stage2, config.fused_stage1, config.fused_stage2)
             variants = [(0, ())]
-            if self._v41_shared and v41_shared_enabled() and not config.fused_stage1.tok_done:
+            if self._v41_shared and not config.fused_stage1.tok_done:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 variants += v41_shared_variants(bucket, self.mtpr)
             for v41_shared, tile in variants:
@@ -2001,10 +2000,10 @@ class SmallMRuntime:
     def shared_in_ready(self, tokens: int, shared) -> int:
         """The GEMM1 K split (1 or 2) with which this runtime's kernel computes ``shared`` (a
         weights.SharedExpertInput) for a ``tokens``-row call, bit for bit ``routed + shared.dense()``; 0 when it
-        does not: not a V4.1-Flash main-model layout, AITER_MEGA_SHARED_IN=0, the call's bucket takes tok_done, the
-        tensors do not fit, or the dense tuned table runs a split the tiles do not reproduce at that row count
-        (v41_shared_expert.dense_gate_up_ksplit)."""
-        if not (self._v41_shared and v41_shared_enabled() and 0 < tokens <= self.mtpr):
+        does not: not a V4.1-Flash main-model layout, the call's bucket takes tok_done, the tensors do not fit, or
+        the dense tuned table runs a split the tiles do not reproduce at that row count
+        (v41_shared_expert.dense_gate_up_ksplit). AITER_MEGA_SHARED_IN is MegaMoEV2's switch, not read here."""
+        if not (self._v41_shared and 0 < tokens <= self.mtpr):
             return 0
         config = self._configs[nearest_token_bucket(tokens, FUSED_TOKEN_BUCKETS)]
         if config.fused_stage1.tok_done or not shared.fits(tokens, self.model_dim, self.inter_dim, self.dev):

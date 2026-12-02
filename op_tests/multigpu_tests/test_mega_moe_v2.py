@@ -45,6 +45,7 @@ The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 from dataclasses import replace
 from types import SimpleNamespace
@@ -61,12 +62,14 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
     FusedStage1Knobs,
     FusedStage2Knobs,
     fused_layout_supported,
+    nearest_token_bucket,
     small_m_cu_supported,
 )
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
@@ -1752,10 +1755,48 @@ def _shared_in_expert(device, seed):
     return shared_in
 
 
+@contextlib.contextmanager
+def _env(name, value):
+    """``name`` set to ``value`` inside the block, restored (or unset) after it."""
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
+def _shared_in_expected_fused(moe, n, max_tokens):
+    """Whether forward(shared_in=) computes this rank's shared expert in a kernel (AITER_MEGA_SHARED_IN=1), from
+    the route and the dense tuned table rather than the runtimes' own shared_in_ready: the small-input route at a
+    bucket without tok_done where the dense gate_up / down kernels are ones the tiles reproduce, and the
+    large-input route."""
+    from aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert import (
+        dense_gate_up_ksplit,
+    )
+
+    if n == 0:
+        return False
+    kind, capacity = moe._route(n, max_tokens)
+    if kind == ROUTE_LARGE_M:
+        return True
+    if kind != ROUTE_SMALL_M:
+        return False
+    runtime = moe._small_m_runtimes[moe._bundle_plan.small_m_mtprs.index(capacity)]
+    config = runtime._configs[nearest_token_bucket(n, FUSED_TOKEN_BUCKETS)]
+    return not config.fused_stage1.tok_done and bool(
+        dense_gate_up_ksplit(n, moe.model_dim, moe.inter_dim)
+    )
+
+
 def _routes_shared_in(ctx, args):
     """V4.1-Flash shared_in: forward(shared_in=S) == forward() + S.dense() bit for bit on every route and rank
     count (uneven and idle ranks), computed in the kernels where they take it; AITER_MEGA_SHARED_IN=0 runs it
-    dense. Times the call against routed + dense."""
+    dense. Every rank that should take the kernel path (_shared_in_expected_fused) must take it. Times the call
+    against routed + dense."""
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
     experts = ctx.net["experts"]
     shared_in = _shared_in_expert(device, args.seed + 5)
@@ -1773,7 +1814,7 @@ def _routes_shared_in(ctx, args):
             ([min(4096, moe.mtpr), 0, 777, 3] * 2)[:world],
         ]
     ctx.bind(0, 0)
-    bad = fused_ranks = dense_ranks = 0
+    bad = fused_ranks = dense_ranks = expected_fused = wrong_path = 0
     for i, rows in enumerate(rows_cases):
         n, max_tokens = rows[rank], max(rows)
         x, w, ids = _make_inputs(
@@ -1789,26 +1830,38 @@ def _routes_shared_in(ctx, args):
             force_padding_boundary=False,
         )
         x, w, ids = x[:n].contiguous(), w[:n].contiguous(), ids[:n].contiguous()
+        expect = _shared_in_expected_fused(moe, n, max_tokens)
+        expected_fused += int(expect)
         for env in ("1", "0"):
-            os.environ["AITER_MEGA_SHARED_IN"] = env
-            s_ref, s_in = shared_in(x), shared_in(x)
-            routed = moe.forward(x, w, ids, max_tokens=max_tokens)[:n]
-            ref = (routed + s_ref.dense()) if n else routed.clone()
-            out = moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=s_in)[:n]
+            with _env("AITER_MEGA_SHARED_IN", env):
+                s_ref, s_in = shared_in(x), shared_in(x)
+                routed = moe.forward(x, w, ids, max_tokens=max_tokens)[:n]
+                ref = (routed + s_ref.dense()) if n else routed.clone()
+                out = moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=s_in)[:n]
             bad += int((out.view(torch.int16) != ref.view(torch.int16)).sum().item())
             if n and env == "1":
                 fused_ranks += int(not s_in.used_dense)
+                wrong_path += int(s_in.used_dense == expect)
             if n and env == "0":
                 dense_ranks += int(s_in.used_dense)
-    os.environ.pop("AITER_MEGA_SHARED_IN", None)
-    totals = torch.tensor([bad, fused_ranks, dense_ranks], device=device)
+    totals = torch.tensor(
+        [bad, fused_ranks, dense_ranks, expected_fused, wrong_path], device=device
+    )
     dist.all_reduce(totals)
-    bad, fused_ranks, dense_ranks = (int(v) for v in totals.tolist())
+    bad, fused_ranks, dense_ranks, expected_fused, wrong_path = (
+        int(v) for v in totals.tolist()
+    )
     nonzero = sum(1 for rows in rows_cases for v in rows if v)
-    ok = bad == 0 and dense_ranks == nonzero and fused_ranks > 0
+    ok = (
+        bad == 0
+        and dense_ranks == nonzero
+        and wrong_path == 0
+        and fused_ranks == expected_fused > 0
+    )
     if rank == 0:
         print(
-            f"[SHARED_IN] cases={len(rows_cases)} bad_elements={bad} fused_rank_calls={fused_ranks} "
+            f"[SHARED_IN] cases={len(rows_cases)} bad_elements={bad} "
+            f"fused_rank_calls={fused_ranks}/{expected_fused} expected wrong_path={wrong_path} "
             f"dense_rank_calls(env 0)={dense_ranks}/{nonzero} {'PASS' if ok else 'FAIL'}",
             flush=True,
         )
@@ -1853,6 +1906,11 @@ def _routes_shared_in(ctx, args):
             )
 
 
+def _shared_in_applies(args):
+    """The [SHARED_IN] check runs with V4.1-Flash's FP8 route (its shared expert's layout), not on --time-only."""
+    return args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only
+
+
 def _run_routes(args, rank, world, device):
     ctx = _routes_instance(args, rank, world, device)
     moe = ctx.moe
@@ -1862,7 +1920,7 @@ def _run_routes(args, rank, world, device):
             f"large_m={ctx.large_m} world={world}",
             flush=True,
         )
-    if args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only:
+    if _shared_in_applies(args):
         _routes_shared_in(ctx, args)
     if args.shared_in_only:
         _barrier()
@@ -2130,6 +2188,10 @@ def main():
             return
         if args.network not in ("v4_pro", "v41_flash"):
             raise ValueError("--suite routes needs --network v4_pro or v41_flash")
+        if args.shared_in_only and not _shared_in_applies(args):
+            raise ValueError(
+                "--shared-in-only needs --network v41_flash --quant a8w4 without --time-only"
+            )
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:
             args.rtol = 0.25 if args.quant == "a4w4" else 0.08

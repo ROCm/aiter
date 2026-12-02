@@ -68,6 +68,10 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
+        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
+        # its own factory arguments (v41_shared, its tile, shared_add).
+        "AITER_MEGA_SHARED_IN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -445,7 +449,7 @@ AOT_CACHES = {
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR", "AITER_MEGA_SHARED_IN"),
+        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
     "mega_moe_large_m_stage1": {
         "sources": (
@@ -470,7 +474,7 @@ AOT_CACHES = {
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR", "AITER_MEGA_SHARED_IN"),
+        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
     "mega_moe_stage2": {
         "sources": (

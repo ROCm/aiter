@@ -19,10 +19,13 @@ library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), 
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
 kernel does. The arithmetic helpers and the epilogue order follow ROCm/aiter#8491 (zhiding512).
 
-Only the V4.1-Flash layouts use this module (``v41_shared_in_layout``); a tile is 32 rows.
+Only the V4.1-Flash layouts use this module (``v41_shared_in_layout``); an m-tile is 32 or 64 rows
+(``v41_shared_tile``).
 """
 
+import logging
 import os
+import re
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -58,8 +61,10 @@ from .mega_moe_config import (
 
 __all__ = [
     "SHARED_ROWS",
+    "SHARED_TILES",
     "V41_SHARED_ENV",
     "dense_gate_up_ksplit",
+    "kernel_name_ksplit",
     "make_v41_shared_gemm1",
     "make_v41_shared_gemm2",
     "v41_shared_enabled",
@@ -70,15 +75,17 @@ __all__ = [
     "v41_shared_variants",
 ]
 
-# Rows of a shared-expert m-tile (of the call's own rows): 32 or 64 (SHARED_TILE_ROWS).
+# Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS; SHARED_ROWS is the default bm.
 SHARED_ROWS = 32
 SHARED_TILE_ROWS = (32, 64)
-# Activation columns of a GEMM1 unit (its gate and up rows interleaved per wave) and hidden columns of a GEMM2 unit:
-# (128, 256) or, for more and shorter units, (64, 128).
+# Default activation columns of a GEMM1 unit (its gate and up rows interleaved per wave) and hidden columns of a
+# GEMM2 unit: (128, 256), or for more and shorter units (64, 128) (v41_shared_tile picks them per call).
 _G1_COLS = 128
 _G2_COLS = 256
 _NW = 4
-# The one switch: "0" runs every shared_in call's shared expert dense (routed + shared_in.dense()).
+# The one switch: "0" runs every shared_in call's shared expert dense (routed + shared_in.dense()). Only
+# MegaMoEV2's dispatch reads it: it selects kernels and never changes one (sources.py ENV_NOT_CODE), so it is not
+# part of any AOT entry's key.
 V41_SHARED_ENV = "AITER_MEGA_SHARED_IN"
 # Ring stages of the shared GEMMs: weights pf 128-K steps ahead, nbuf LDS stages.
 _PF1, _NB1 = 2, 4
@@ -99,8 +106,8 @@ _OOB_UNIT8 = 1 << 27
 
 
 def v41_shared_enabled() -> bool:
-    """AITER_MEGA_SHARED_IN (default 1); read per call."""
-    return os.environ.get(V41_SHARED_ENV, "1") != "0"
+    """AITER_MEGA_SHARED_IN (default 1); read per call by MegaMoEV2.forward(shared_in=)."""
+    return os.environ.get("AITER_MEGA_SHARED_IN", "1") != "0"
 
 
 def v41_shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> bool:
@@ -118,17 +125,15 @@ def v41_shared_units(model_dim, inter_dim, g1_cols=_G1_COLS, g2_cols=_G2_COLS):
 
 # The shared expert's tile (m-tile rows, activation columns of a GEMM1 unit, hidden columns of a GEMM2 unit) by
 # this rank's rows: below _TILE_LARGE_FROM rows short units (more of them in flight, the m-tiles few), from it
-# 64-row m-tiles (fewer reads of the weights). _TILE_OVERRIDE (tests): every call's tile.
+# 64-row m-tiles (fewer reads of the weights).
 _TILE_SMALL = (32, 64, 128)
 _TILE_LARGE = (64, 128, 256)
 _TILE_LARGE_FROM = 128
-_TILE_OVERRIDE = None
+SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
 
 
 def v41_shared_tile(rows):
     """The shared expert's tile for a ``rows``-row call (see _TILE_SMALL / _TILE_LARGE)."""
-    if _TILE_OVERRIDE is not None:
-        return tuple(_TILE_OVERRIDE)
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
@@ -145,27 +150,58 @@ def v41_shared_variants(bucket, mtpr):
     return sorted((split, tile) for split in (1, 2) for tile in tiles)
 
 
+# Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
+# accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
+# order the tiles reproduce. op_tests/test_mega_moe_v41_shared.py checks the tiles bit for bit against the dense
+# launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
+_SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
+_REPORTED_NAMES = set()
+
+
+def kernel_name_ksplit(name):
+    """The K split of the dense kernel ``name`` (a tuned row's kernelName) when the tiles reproduce it, else 0.
+
+    flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_*: their ``_sk<N>``. flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
+    (N > 1) the tail columns' K is split through an FP32 workspace and a reduce, another order: 0.
+    """
+    name = str(name)
+    if name.startswith("flydsl_mxfp8_8w_"):
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
+            parse_mxfp8_8wave_kernel_name,
+        )
+
+        cfg = parse_mxfp8_8wave_kernel_name(name)
+        return 1 if cfg is not None and cfg["n_split"] == 1 else 0
+    m = _SPLIT_K_NAME.match(name)
+    return int(m.group(1)) if m else 0
+
+
 def dense_kernel_ksplit(rows, n, k):
     """The K split of the kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for
-    ``rows x k -> n`` (32x32 weight scales): read from the tuned row's kernel name, the lookup the dense
-    launch makes (aiter.ops.gemm_op_a8w8._gemm_mxscale_bpreshuffle). 0: no tuned row (a heuristic kernel)
-    or a name without a recognised split. None: no AITER lookup in this process."""
+    ``rows x k -> n`` (32x32 weight scales): ``kernel_name_ksplit`` of the tuned row the dense launch takes
+    (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config). 0: no tuned row (a heuristic kernel) or a kernel the
+    tiles are not known to reproduce (logged once a name). None: no AITER GEMM in this process.
+    """
     try:
         from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
-
-        row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
-    except Exception:  # noqa: BLE001
+    except ImportError:
         return None
+    row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
     if row is None:
         return 0
     name = str(row.get("kernelName", ""))
-    if "_sk" not in name and "mxfp8_8w_" in name:
-        # The 8-wave kernel names a split "_ks<N>" and none when unsplit; it runs one 16x16x128 scaled
-        # MFMA per 128-K step from zero, K ascending.
-        split = name.rpartition("_ks")[2].split("_")[0] if "_ks" in name else "1"
-    else:
-        split = name.rpartition("_sk")[2].split("_")[0]
-    return int(split) if split.isdigit() else 0
+    split = kernel_name_ksplit(name)
+    if split == 0 and name not in _REPORTED_NAMES:
+        _REPORTED_NAMES.add(name)
+        logging.getLogger("aiter").info(
+            "[MegaMoE shared_in] rows=%d n=%d k=%d: dense kernel %r is not one the shared tiles reproduce; "
+            "those calls run the shared expert dense",
+            rows,
+            n,
+            k,
+            name,
+        )
+    return split
 
 
 def dense_gate_up_ksplit(rows, model_dim=5120, inter_dim=2304):
@@ -523,7 +559,7 @@ def make_v41_shared_gemm1(
         fx.gpu.barrier()
 
         # Accumulator c = 2 j + gu of row block mi: lane (l16, q16) holds gate (gu 0) / up (gu 1) of
-        # activation columns 16 j + 4 q16 .. + 4 of the wave's 32, tile row 16 mi + l16. Gate / up are
+        # activation columns 16 j + 4 q16 .. + 4 of the wave's 16 nj, tile row 16 mi + l16. Gate / up are
         # rounded to BF16 in the kernel's float mode, the rest runs with FP32 denormals flushed.
         rounded = [
             [
@@ -731,7 +767,7 @@ def make_v41_shared_gemm2(
             mma=mma,
             w_ring=w_ring,
         )
-        # Lane (l16, q16) of accumulator (mi, c): hidden columns 16 c + 4 q16 .. + 4 of the wave's 64, row
+        # Lane (l16, q16) of accumulator (mi, c): hidden columns 16 c + 4 q16 .. + 4 of the wave's g2_cols / _NW, row
         # 16 mi + l16 -- four BF16 values, one 8-byte store.
         out_rows = ptr_buf_tensor(
             out,
@@ -772,7 +808,7 @@ def compile_v41_shared_test(
     g1_cols=_G1_COLS,
     g2_cols=_G2_COLS,
 ):
-    """A standalone kernel of one shared GEMM (tests): one workgroup a unit.
+    """A standalone kernel of one shared GEMM (op_tests/test_mega_moe_v41_shared.py): one workgroup a unit.
 
     ``which`` 1: (x, xs, w, sw, q, qs, -, rows) -> GEMM1; 2: (q, qs, w, sw, out, -, -, rows) -> GEMM2.
     """

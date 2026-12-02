@@ -38,6 +38,7 @@ from .mega_moe_config import (
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
+from .v41_shared_expert import v41_shared_enabled
 from .weights import (
     check_bindable,
     check_forward_inputs,
@@ -1153,12 +1154,14 @@ class MegaMoEV2:
         rows = int(x_bf16.shape[0])
         kind, capacity = route
         launch_stream = torch_stream(stream)
+        # AITER_MEGA_SHARED_IN=0: dense everywhere. Read here only: it selects kernels, never changes one.
+        fused = v41_shared_enabled()
         with torch.cuda.stream(launch_stream):
-            if kind == ROUTE_SMALL_M:
+            if fused and kind == ROUTE_SMALL_M:
                 runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
                 if runtime.shared_in_ready(rows, shared_in):
                     return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
-            elif kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
+            elif fused and kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
                 return self._large_m.forward(
                     x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
                 )

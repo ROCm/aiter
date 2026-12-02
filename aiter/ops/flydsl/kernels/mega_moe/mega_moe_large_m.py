@@ -89,7 +89,7 @@ from .mega_moe_stage2 import (
 __all__ = ["LargeMRuntime"]
 from .quant import _get_launcher as _get_quant_launcher
 from .quant import per_1x32_mx_quant
-from .v41_shared_expert import v41_shared_enabled, v41_shared_in_layout
+from .v41_shared_expert import v41_shared_in_layout
 from .weights import (
     check_bindable,
     check_forward_inputs,
@@ -3780,7 +3780,7 @@ class LargeMRuntime:
         )
         wts = torch.empty((rows, self.topk), dtype=torch.float32, device=self.dev)
         topk_ids = torch.empty((rows, self.topk), dtype=torch.int32, device=self.dev)
-        shared = self._v41_shared and v41_shared_enabled()
+        shared = self._v41_shared
         if shared:
             # The MXFP8 quant of the shared expert's SiLU-mul rows (shared_in's dense launches).
             mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
@@ -3832,10 +3832,10 @@ class LargeMRuntime:
 
     def shared_in_ready(self, tokens: int, shared) -> bool:
         """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
-        main-model layout, AITER_MEGA_SHARED_IN not 0, and the tensors in the layout the dense launches read."""
+        main-model layout and the tensors in the layout the dense launches read (AITER_MEGA_SHARED_IN is MegaMoEV2's
+        switch, not read here)."""
         return (
             self._v41_shared
-            and v41_shared_enabled()
             and 0 < tokens <= self.mtpr
             and shared.fits(tokens, self.model_dim, self.inter_dim, self.dev)
         )

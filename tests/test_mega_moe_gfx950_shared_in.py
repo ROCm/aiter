@@ -4,10 +4,13 @@
 and which run it dense, the input contract and the AOT declarations -- no GPU needed.
 
 The kernels' numbers (bit for bit ``routed + shared_in.dense()``) are checked on GPUs by
+op_tests/test_mega_moe_v41_shared.py (the tiles against the dense launches, one GPU) and
 op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes --network v41_flash (its [SHARED_IN] check).
 """
 
 import contextlib
+import csv
+import os
 import types
 
 import pytest
@@ -17,7 +20,8 @@ pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
 
 import torch
 
-from aiter.aot.flydsl.sources import AOT_CACHES
+from aiter.aot.flydsl.sources import AOT_CACHES, ENV_NOT_CODE
+from aiter.ops.flydsl import aot_cache
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
 from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -131,21 +135,65 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
     "name, expected",
     [
         ("flydsl_bmm_mxfp8_mfma_t48x64x512_w1x4_nb4_sk2_bd2_xcd", 2),
+        ("flydsl_bmm_mxfp8_mfma_t16x32x256_w1x1_nb8_sk1_bd3_nt_sps", 1),
+        ("flydsl_bmm_mxfp8_mfma_t16x16x256_w1x1_nb6_sk4_nt_sps", 4),
         ("flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_pf", 1),
+        ("flydsl_mxpsh_16x32x512_F8_F8_B16_w0_x0_sk1_pf_nt", 1),
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4", 1),
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 2),
+        # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
+        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
+        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 0),  # not an 8-wave name
+        (
+            "flydsl_newfamily_t16x32x128_sk1",
+            0,
+        ),  # a family the tiles are not checked against
         ("some_kernel_without_a_split", 0),
+        ("", 0),
     ],
 )
 def test_dense_split_names(monkeypatch, name, expected):
     import aiter.ops.gemm_op_a8w8 as gemm
 
+    assert v41.kernel_name_ksplit(name) == expected
     monkeypatch.setattr(
         gemm, "get_mxscale_bpreshuffle_config", lambda *a: {"kernelName": name}
     )
     assert v41.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == expected
     monkeypatch.setattr(gemm, "get_mxscale_bpreshuffle_config", lambda *a: None)
     assert v41.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == 0
+
+
+def _v41_tuned_rows():
+    path = os.path.join(
+        os.path.dirname(aot_cache.__file__),
+        "..",
+        "..",
+        "configs",
+        "model_configs",
+        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
+    )
+    with open(path, newline="") as f:
+        return [
+            row
+            for row in csv.DictReader(f)
+            if row["gfx"] == "gfx950" and row["w_scale_block"] == "32x32"
+        ]
+
+
+def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
+    """The small-input route computes the shared expert in its tiles for up to 512 rows a rank: every V4.1-Flash
+    tuned row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K
+    2, down unsplit). A re-tuned row outside them only turns those calls dense; this test flags it for that check.
+    """
+    rows = _v41_tuned_rows()
+    shapes = {(2 * INTER_DIM, MODEL_DIM): (1, 2), (MODEL_DIM, INTER_DIM): (1,)}
+    seen = {shape: 0 for shape in shapes}
+    for row in rows:
+        shape = (int(row["N"]), int(row["K"]))
+        if shape in shapes and int(row["M"]) <= 512:
+            seen[shape] += 1
+            assert v41.kernel_name_ksplit(row["kernelName"]) in shapes[shape], row
+    assert all(seen.values()), seen
 
 
 def test_tiles_fit_two_workgroups_a_cu():
@@ -205,7 +253,6 @@ def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):
 
 
 def test_small_route_takes_shared_in(monkeypatch):
-    monkeypatch.delenv(v41.V41_SHARED_ENV, raising=False)
     monkeypatch.setattr(
         "aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m.dense_gate_up_ksplit",
         lambda rows, *a: 2 if 33 <= rows <= 64 else 1,
@@ -222,12 +269,13 @@ def test_small_route_takes_shared_in(monkeypatch):
     assert ready(stub, 0, _shared(1)) == 0
     assert ready(stub, 513, _shared(513)) == 0
     assert ready(_small_stub(layout_ok=False), 8, _shared(8)) == 0
+    # The switch is MegaMoEV2's (test_forward_shared_dispatch), not the runtime's.
+    before = [ready(stub, rows, _shared(rows)) for rows in (8, 40, 192)]
     monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
-    assert ready(stub, 8, _shared(8)) == 0
+    assert [ready(stub, rows, _shared(rows)) for rows in (8, 40, 192)] == before
 
 
 def test_large_route_takes_shared_in(monkeypatch):
-    monkeypatch.delenv(v41.V41_SHARED_ENV, raising=False)
     stub = types.SimpleNamespace(
         _v41_shared=True, mtpr=16384, model_dim=MODEL_DIM, inter_dim=INTER_DIM, dev=CPU
     )
@@ -239,7 +287,7 @@ def test_large_route_takes_shared_in(monkeypatch):
         types.SimpleNamespace(**{**vars(stub), "_v41_shared": False}), 600, _shared(600)
     )
     monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
-    assert not ready(stub, 600, _shared(600))
+    assert ready(stub, 600, _shared(600))
 
 
 class _Runtime:
@@ -271,19 +319,26 @@ def _v2_stub(small_ready=1, large_ready=True):
 
 
 @pytest.mark.parametrize(
-    "route, small_ready, large_ready, slice_output, path",
+    "route, small_ready, large_ready, slice_output, env, path",
     [
-        ((ROUTE_SMALL_M, 512), 1, True, True, "small"),
-        ((ROUTE_SMALL_M, 512), 0, True, True, "dense"),
-        ((ROUTE_LARGE_M, 16384), 1, True, True, "large"),
-        ((ROUTE_LARGE_M, 16384), 1, False, True, "dense"),
-        ((ROUTE_LARGE_M, 16384), 1, True, False, "dense"),
-        ((ROUTE_STAGED, 16384), 1, True, True, "dense"),
+        ((ROUTE_SMALL_M, 512), 1, True, True, None, "small"),
+        ((ROUTE_SMALL_M, 512), 1, True, True, "1", "small"),
+        ((ROUTE_SMALL_M, 512), 1, True, True, "0", "dense"),
+        ((ROUTE_SMALL_M, 512), 0, True, True, None, "dense"),
+        ((ROUTE_LARGE_M, 16384), 1, True, True, None, "large"),
+        ((ROUTE_LARGE_M, 16384), 1, True, True, "0", "dense"),
+        ((ROUTE_LARGE_M, 16384), 1, False, True, None, "dense"),
+        ((ROUTE_LARGE_M, 16384), 1, True, False, None, "dense"),
+        ((ROUTE_STAGED, 16384), 1, True, True, None, "dense"),
     ],
 )
 def test_forward_shared_dispatch(
-    monkeypatch, route, small_ready, large_ready, slice_output, path
+    monkeypatch, route, small_ready, large_ready, slice_output, env, path
 ):
+    if env is None:
+        monkeypatch.delenv(v41.V41_SHARED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(v41.V41_SHARED_ENV, env)
     monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: None)
     monkeypatch.setattr(
         mega_moe_v2.torch.cuda, "stream", lambda s: contextlib.nullcontext()
@@ -344,6 +399,13 @@ def test_forward_shared_without_rows(monkeypatch):
 
 
 def test_aot_caches_declare_the_shared_expert():
+    # The switch selects kernels and changes none: it must not key the stage1 entries (setting it would miss
+    # every prebuilt one), and the AOT source check accepts its read as not code.
+    assert v41.V41_SHARED_ENV in aot_cache._env_reads(v41.__file__)
+    assert v41.V41_SHARED_ENV in ENV_NOT_CODE
     for name in ("mega_moe_small_m_stage1", "mega_moe_large_m_stage1"):
         assert "kernels/mega_moe/v41_shared_expert.py" in AOT_CACHES[name]["sources"]
-        assert v41.V41_SHARED_ENV in AOT_CACHES[name]["env"]
+        assert v41.V41_SHARED_ENV not in AOT_CACHES[name].get("env", ())
+        assert not aot_cache._undeclared_env(
+            [v41.__file__], AOT_CACHES[name].get("env", ())
+        )
