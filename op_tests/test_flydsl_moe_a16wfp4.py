@@ -587,6 +587,54 @@ def test_stage2_lds_variants_have_distinct_cache_keys():
     assert keys[0] and keys[1] and keys[0].isdisjoint(keys[1])
 
 
+@pytest.mark.parametrize(
+    "arch,epilog,shared_tile_n,reuse",
+    [
+        ("gfx942", "atomic", None, True),
+        ("gfx942", "reduce", None, False),
+        ("gfx942", "atomic", 256, False),
+        ("gfx950", "atomic", None, False),
+    ],
+)
+def test_stage2_reuse_lds_default(arch, epilog, shared_tile_n, reuse):
+    # reuse_lds=None must trace to the kernel of an explicit reuse_lds=True on gfx942
+    # fp4 atomic, and to that of reuse_lds=False elsewhere. The cache key covers the
+    # kernel name and its LDS allocation; nothing is compiled or run.
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import identified_kernels
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+
+    shared_args = () if shared_tile_n is None else (0, 0, 0)
+
+    def kernels(reuse_lds):
+        launcher = compile_gemm2_a16w4_port(
+            BM=32,
+            NE=384,
+            N_OUT=5120,
+            D_INTER=384,
+            TILE_N=256,
+            TILE_K=128,
+            rocm_arch=arch,
+            epilog=epilog,
+            topk=6,
+            reuse_lds=reuse_lds,
+            shared_tile_n=shared_tile_n,
+        )
+        with identified_kernels() as launched:
+            launcher(
+                *(0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0),
+                *shared_args,
+                torch.cuda.current_stream(),
+            )
+        return launched
+
+    with dry_run(arch, 304 if arch == "gfx942" else 256):
+        default = kernels(None)
+        assert default and default == kernels(reuse)
+        if reuse:
+            assert default.isdisjoint(kernels(False))
+
+
 def _cos_diff(x, y):
     x, y = x.double(), y.double()
     denom = (x * x + y * y).sum()
