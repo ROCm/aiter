@@ -291,7 +291,7 @@ def _launch(
 ):  # fmt: skip
     slab = torch.empty((KS, m, N), dtype=torch.float32, device=dev)
     _run_compiled(
-        compile_qkv_cooperative((m + 15) // 16 * 16),
+        compile_qkv_cooperative.lazy((m + 15) // 16 * 16),
         activation.data_ptr(),
         weight.data_ptr(),
         activation_scale.data_ptr(),
@@ -320,7 +320,7 @@ def _launch(
         cos_sin_cache.shape[0],
         struct.unpack("<i", struct.pack("<f", eps))[0],
         torch.cuda.current_stream(dev),
-        specialization_key=("dev", dev.index),
+        specialization_key=dev,
     )
 
 
@@ -371,7 +371,7 @@ def qkv_chain_split_insert(
             activation, activation_scale, weight, weight_scale, cfg=cfg, ks=ks
         )
         _run_compiled(
-            compile_qkv_reduce_insert(ks),
+            compile_qkv_reduce_insert.lazy(ks),
             slab.data_ptr(),
             q_out.data_ptr(),
             index_q_out.data_ptr(),
@@ -394,7 +394,7 @@ def qkv_chain_split_insert(
             cos_sin_cache.shape[0],
             struct.unpack("<i", struct.pack("<f", eps))[0],
             torch.cuda.current_stream(dev),
-            specialization_key=("dev", dev.index),
+            specialization_key=dev,
         )
 
 

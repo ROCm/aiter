@@ -30,6 +30,7 @@ import torch
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.qkv_chain_cooperative import (
     PRELOAD_HINTS,
@@ -73,6 +74,7 @@ def row_config(m: int) -> tuple[int, int, bool, bool]:
     raise AssertionError(m)
 
 
+@aot_factory("mxfp8_gemm_decode_splitk")
 @functools.cache
 def compile_mxfp8_gemm_decode_splitk(
     *,
@@ -384,7 +386,7 @@ def mxfp8_gemm_decode_splitk(
     dev = activation.device
     with torch.cuda.device(dev):
         _run_compiled(
-            compile_mxfp8_gemm_decode_splitk(
+            compile_mxfp8_gemm_decode_splitk.lazy(
                 RT=rt, NI=ni, OUT_NT=nt, INTERLEAVE=il, N=n, K=k, KS=ks
             ),
             activation.data_ptr(),
@@ -396,6 +398,6 @@ def mxfp8_gemm_decode_splitk(
             n_mb,
             grid,
             torch.cuda.current_stream(dev),
-            specialization_key=("dev", dev.index),
+            specialization_key=dev,
         )
     return out

@@ -50,6 +50,7 @@ ENV_NOT_CODE = frozenset(
         "COMPILE_ONLY",
         "AITER_FLYDSL_AOT_CACHE",
         "AITER_FLYDSL_AOT_CACHE_DIR",
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
         "AITER_FLYDSL_AOT_MAX_RETRIES",
         "AITER_FLYDSL_AOT_TIMEOUT",
         "AITER_FLYDSL_AOT_TRACEBACK",
@@ -67,6 +68,10 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
+        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
+        # its own factory arguments (v41_shared, its tile, shared_add).
+        "AITER_MEGA_SHARED_IN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -115,6 +120,19 @@ _GFX1250_A4W4_GEMM = (
 )
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
+# The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
+_GFX1250_MOE_ROUTE_QUANT = (
+    "kernels/act.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/moe_route_maps.py",
+    "kernels/quant_utils.py",
+    "kernels/tdm_ops_gfx1250.py",
+    "../../utility/mx_types.py",
+)
+_QKV_FRONT = (
+    "kernels/qkv_chain_cooperative.py",
+    "kernels/qkv_front_common.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
@@ -174,6 +192,23 @@ AOT_CACHES = {
             "../../utility/mx_types.py",
             "kernels/quant_utils.py",
         ),
+    },
+    "gemm_a8w8_mxfp8_4wave": {
+        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+    },
+    "gemm_a16w16_ring_gfx950": {},
+    "gemm_a16w16_cat_x_ring_gfx950": {
+        "sources": ("kernels/gemm_a16w16_ring_gfx950.py",),
+    },
+    # QKV front
+    "qkv_chain_cooperative": {
+        "sources": ("kernels/qkv_front_common.py",),
+    },
+    "qkv_reduce_insert": {
+        "sources": _QKV_FRONT,
+    },
+    "mxfp8_gemm_decode_splitk": {
+        "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
         "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
@@ -307,16 +342,40 @@ AOT_CACHES = {
     },
     "moe_gather_reduce": {},
     "moe_fused_quant_preshuffle_route_ksplit": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_token_multidest_quant": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_token_multidest_compact_quant": {
+        "sources": _GFX1250_MOE_ROUTE_QUANT,
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_apre_quant": {
         "sources": (
-            "kernels/act.py",
-            "kernels/gemm_common_gfx1250.py",
-            "kernels/moe_route_maps.py",
-            "kernels/quant_utils.py",
-            "kernels/tdm_ops_gfx1250.py",
-            "../../utility/mx_types.py",
+            *_GFX1250_MOE_ROUTE_QUANT,
+            "kernels/moe_fused_route_quant_scatter.py",
         ),
         "env": _GFX1250_GEMM_ENV,
     },
+    "moe_apre_scatter": {
+        "sources": (
+            *_GFX1250_MOE_ROUTE_QUANT,
+            "kernels/moe_fused_route_quant_scatter.py",
+        ),
+        "env": _GFX1250_GEMM_ENV,
+    },
+    "moe_topids_to_rows": {},
+    "moe_topids_to_rows_lds": {},
+    "moe_contiguous_psum_remap": {
+        "sources": ("kernels/moe_route_maps.py",),
+    },
+    "moe_route_psum_fused": {
+        "sources": ("kernels/moe_route_maps.py",),
+    },
+    "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
@@ -338,6 +397,12 @@ AOT_CACHES = {
     },
     "conv3d_transpose_ncdhw_ndhwc": {
         "sources": ("kernels/conv/conv3d_gfx950_utils.py",),
+    },
+    "conv3d_implicit_gfx1250": {
+        "sources": (
+            "kernels/conv/conv3d_gfx1250_utils.py",
+            "kernels/conv/conv3d_gfx950_utils.py",
+        ),
     },
     # gfx950 intranode MegaMoE
     "mega_moe_prepare": {
@@ -381,6 +446,7 @@ AOT_CACHES = {
             "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
+            "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
@@ -398,12 +464,14 @@ AOT_CACHES = {
             "kernels/mega_moe/dispatch.py",
             "kernels/mega_moe/gemm1.py",
             "kernels/mega_moe/gemm2.py",
+            "kernels/mega_moe/gemm_ring.py",
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
             "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
+            "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),

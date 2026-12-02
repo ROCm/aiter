@@ -65,6 +65,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import itertools
 import os
 import re
 import subprocess
@@ -447,11 +448,15 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
 def _batches(jobs: list[dict]) -> list[list[dict]]:
     """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
-    that no two workers start on the same kernels."""
-    ordered = sorted(jobs, key=lambda job: repr(sorted(job.items())))
+    that no two workers start on the same kernels. A run holds one CU count:
+    host code may cache what it reads of the device for the life of the
+    process, which a worker replaying another CU count would then read."""
+    cu_num = lambda job: int(job.get("cu_num") or 0)
+    ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
     batches = [
-        ordered[start : start + _JOBS_PER_WORKER]
-        for start in range(0, len(ordered), _JOBS_PER_WORKER)
+        run[start : start + _JOBS_PER_WORKER]
+        for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
+        for start in range(0, len(run), _JOBS_PER_WORKER)
     ]
     batches.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
     return batches
@@ -694,7 +699,10 @@ def main(module_name: str, description: str) -> None:
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     started = time.time()
