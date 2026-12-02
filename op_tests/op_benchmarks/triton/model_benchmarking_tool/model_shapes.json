@@ -1764,6 +1764,25 @@
                 "state_dtype": "fp32",
                 "fp8": false
             }
+        ],
+        "fused_rms_gated_mxfp4_quant": [
+            {
+                "num_heads": 32,
+                "head_dim": 128,
+                "activation": "silu"
+            }
+        ],
+        "causal_conv1d_prefill": [
+            {
+                "k_dim": 2048,
+                "v_dim": 4096
+            }
+        ],
+        "topk_router": [
+            {
+                "N": 256,
+                "topk": 8
+            }
         ]
     }
 }
