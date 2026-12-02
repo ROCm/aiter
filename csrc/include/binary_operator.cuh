@@ -1270,8 +1270,10 @@ inline FlatArch binary_flat_arch(int device_id)
 // bits, by output size:
 // - gfx942: plain loads and sc1 stores below 1 MiB, nt loads and sc0 nt stores from 1 MiB.
 // - gfx950: plain loads at every size: with the inputs in cache nt loads lost more than they gained
-//   with the inputs out of the caches. sc0 nt stores from 1.5 MiB when c is neither operand, sc1
-//   stores otherwise.
+//   with the inputs out of the caches. sc0 nt stores from 1.5 MiB when c is neither operand, and in
+//   place from 8 MiB up to 16.75 MiB: with the inputs in cache, sc1 stores were behind torch's
+//   kernel in place from 9 to 16.5 MiB, where sc0 nt stores were ahead of it in bf16, and from
+//   18 MiB sc1 stores are the faster. sc1 stores otherwise.
 // flat_bits() in op_tests/test_aiter_add.py must match.
 template <typename Operation, class _T0, class _T1>
 bool binary_flat_launch(
@@ -1291,9 +1293,14 @@ bool binary_flat_launch(
         const FlatArch arch = binary_flat_arch(device_id);
         if(arch == FlatArch::none)
             return false;
-        const int grid = (int)((nbytes / 16 + 255) / 256);
-        if(arch == FlatArch::gfx942 ? nbytes < (int64_t(1) << 20)
-                                    : c == a || c == b || nbytes < (int64_t(3) << 19))
+        const int grid      = (int)((nbytes / 16 + 255) / 256);
+        const bool in_place = c == a || c == b;
+        const bool sc1_store =
+            arch == FlatArch::gfx942
+                ? nbytes < (int64_t(1) << 20)
+                : (in_place ? nbytes < (int64_t(8) << 20) || nbytes >= (int64_t(67) << 18)
+                            : nbytes < (int64_t(3) << 19));
+        if(sc1_store)
             operator_flat_kernel<T, Operation, kFlatPlain, kFlatSC1>
                 <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
         else if(arch == FlatArch::gfx942)

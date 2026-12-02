@@ -119,8 +119,9 @@ def keeps_denormals():
 
 
 # output sizes around the flat kernel's limits: whole 16-byte vectors, and its switches of
-# cache-policy bits (1 MiB on gfx942, 1.5 MiB out of place on gfx950). Each case runs as (1, n) and
-# as 1-D (n,) operands; the general kernels take 1-D ones only for n a multiple of 128 elements.
+# cache-policy bits (1 MiB on gfx942; on gfx950 1.5 MiB out of place, 8 MiB and 16.75 MiB in
+# place). Each case runs as (1, n) and as 1-D (n,) operands; the general kernels take 1-D ones
+# only for n a multiple of 128 elements.
 SAME_SHAPE_CASES = {
     "16B": 16,
     "1MiB-16": (1 << 20) - 16,
@@ -129,6 +130,10 @@ SAME_SHAPE_CASES = {
     "1.5MiB-16": (3 << 19) - 16,
     "1.5MiB": 3 << 19,
     "2MiB": 2 << 20,
+    "8MiB-16": (8 << 20) - 16,
+    "8MiB": 8 << 20,
+    "16.75MiB-16": (67 << 18) - 16,
+    "16.75MiB": 67 << 18,
     "1MiB+2": (1 << 20) + 2,
     "misaligned": 1 << 20,
     "partial_block": None,
@@ -190,7 +195,9 @@ def flat_bits(gfx, nbytes, inplace):
     # operator_flat_kernel's (load, store) bits; must match binary_flat_launch()
     if gfx == "gfx942":
         return (NT, SC0NT) if nbytes >= 1 << 20 else (PLAIN, SC1)
-    return (PLAIN, SC0NT) if not inplace and nbytes >= 3 << 19 else (PLAIN, SC1)
+    if inplace:
+        return (PLAIN, SC0NT) if 8 << 20 <= nbytes < 67 << 18 else (PLAIN, SC1)
+    return (PLAIN, SC0NT) if nbytes >= 3 << 19 else (PLAIN, SC1)
 
 
 def flat_scalar_bits(gfx, nbytes, inplace):
@@ -708,6 +715,45 @@ def subnormal_operands(shape, other_shape, layout, op, dtype):
     return a, b.transpose(1, 2) if layout == "transposed" else b
 
 
+def self_inplace(fn, t):
+    # fn(t, t): the output is both operands
+    return fn(t, t)
+
+
+def self_inplace_call(fn, n, dtype):
+    return partial(self_inplace, fn, make_input((n,), (1,), dtype))
+
+
+def test_inplace_self(dtype):
+    """x op= x, the output being both operands, 16 B below and at each edge of gfx950's in-place
+    band from 8 MiB up to 16.75 MiB. Results against torch's own x.op_(x)."""
+    esize = torch.finfo(dtype).bits // 8
+    gfx = get_gfx_runtime()
+    flat = gfx in FLAT_GFX and keeps_denormals()
+    for op in ("add", "sub", "mul"):
+        fn = INPLACE_OPS[op]
+        for nbytes in ((8 << 20) - 16, 8 << 20, (67 << 18) - 16, 67 << 18):
+            n = nbytes // esize
+            x = make_input((n,), (1,), dtype)
+            ref = x.clone()
+            getattr(ref, f"{op}_")(ref)
+            label = f"{op}_ {dtype} ({n},) on itself"
+            out, names = flat_kernels_launched(
+                partial(self_inplace, fn, x),
+                partial(self_inplace_call, fn, n, dtype),
+                label,
+            )
+            msg = f"{label}: "
+            assert out is x, f"{msg}{op}_ must return its input"
+            compare(out, ref, msg)
+            if flat:
+                assert_flat_variant(
+                    names, "operator_flat_kernel", flat_bits(gfx, nbytes, True), msg
+                )
+            else:
+                assert not names, f"{msg}unexpected flat kernel {names}"
+
+
 @benchmark()
 def test_subnormal_result(shape, other_shape, layout, op, dtype, inplace):
     # the binary modules keep subnormal inputs and results, as torch does; every case must run an
@@ -1003,6 +1049,7 @@ def main():
         test_other_gpu(dtype)
         test_input_on_other_device(dtype)
         test_partial_overlap(dtype)
+        test_inplace_self(dtype)
 
     # torch's subnormal results, in every build: through the flat kernels where the build keeps
     # denormals, through torch where it flushes them
