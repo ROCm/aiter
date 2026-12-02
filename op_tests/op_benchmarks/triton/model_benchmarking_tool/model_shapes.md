@@ -58,10 +58,10 @@ Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
 
-DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
-`batched_gemm_a8w8` as a stand-in. vLLM, SGLang and ATOM run it as
-`batched_gemm_bf16` or as an FP8 mxscale batched GEMM, and neither is in
-`KERNEL_DICT` yet. Move the shapes to `batched_gemm_bf16` once it is wired.
+DeepSeek-V4's grouped low-rank output projection (`wo_a`) and the Kimi-K3 MLA
+absorb batched GEMMs are listed under `batched_gemm_bf16`. vLLM, SGLang and
+ATOM run `wo_a` in BF16 (or as an FP8 mxscale batched GEMM, which `KERNEL_DICT`
+does not have). The reference runs the Kimi-K3 absorb batched GEMMs in BF16.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 

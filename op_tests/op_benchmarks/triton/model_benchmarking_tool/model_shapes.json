@@ -1386,7 +1386,7 @@
         ]
     },
     "DeepSeek-V4.1-Flash": {
-        "gemm_a8w8_blockscale": [
+        "gemm_afp8wfp8": [
             {
                 "N": 1792,
                 "K": 5120,
@@ -1448,14 +1448,6 @@
                 "N": 512,
                 "K": 5120,
                 "TP_dim": null
-            }
-        ],
-        "batched_gemm_a8w8": [
-            {
-                "B": 8,
-                "N": 1024,
-                "K": 4096,
-                "TP_dim": "B"
             }
         ],
         "moe_op_gemm_a8w4": [
@@ -1549,6 +1541,89 @@
                 "n": 4,
                 "C": 5120,
                 "op": "head"
+            }
+        ],
+        "batched_gemm_bf16": [
+            {
+                "B": 8,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "fused_clamp_act_mul": [
+            {
+                "comment": "Routed experts",
+                "N": 2304,
+                "swiglu_limit": 10.0,
+                "quant": "ue8m0",
+                "topk": 6
+            },
+            {
+                "comment": "Shared expert",
+                "N": 2304,
+                "swiglu_limit": 10.0,
+                "quant": "ue8m0"
+            }
+        ],
+        "topk_router": [
+            {
+                "N": 384,
+                "topk": 6
+            }
+        ],
+        "topk_indexer": [
+            {
+                "comment": "Compress ratio 2",
+                "compress_ratio": 2,
+                "topk": 512
+            },
+            {
+                "comment": "Compress ratio 1",
+                "compress_ratio": 1,
+                "topk": 512
+            }
+        ],
+        "fp8_mqa_logits": [
+            {
+                "comment": "Compress ratio 2",
+                "num_heads_q": 32,
+                "head_dim": 128,
+                "compress_ratio": 2
+            },
+            {
+                "comment": "Compress ratio 1",
+                "num_heads_q": 32,
+                "head_dim": 128,
+                "compress_ratio": 1
+            }
+        ],
+        "pa_mqa_logits_mxfp4": [
+            {
+                "comment": "Compress ratio 2",
+                "num_heads_q": 32,
+                "head_dim": 128,
+                "compress_ratio": 2
+            },
+            {
+                "comment": "Compress ratio 1",
+                "num_heads_q": 32,
+                "head_dim": 128,
+                "compress_ratio": 1
+            }
+        ],
+        "mhc_fused_post_pre": [
+            {
+                "comment": "Regular seam",
+                "n": 4,
+                "C": 5120,
+                "mode": "post"
+            },
+            {
+                "comment": "Engram seam",
+                "n": 4,
+                "C": 5120,
+                "mode": "no_post"
             }
         ]
     },
