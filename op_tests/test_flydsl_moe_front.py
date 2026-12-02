@@ -70,10 +70,10 @@ def check_routes(ref, out_w, out_i, nvr, renorm, scale):
     return int(bad.sum())
 
 
-def run_unfused(x, w, topk, bias, nvr, renorm, scale):
+def run_unfused(x, w, topk, bias, nvr, renorm, scale, otype=torch.bfloat16):
     tw = torch.empty(x.shape[0], topk, dtype=torch.float32)
     ti = torch.empty(x.shape[0], topk, dtype=torch.int32)
-    logits = tgemm.mm(x, w, None, otype=torch.bfloat16)
+    logits = tgemm.mm(x, w, None, otype=otype)
     topk_gating(
         tw, ti, logits, bias, renorm, scale, score_func="sigmoid", num_valid_rows=nvr
     )
@@ -139,7 +139,26 @@ def check_supported():
         raise AssertionError(f"no ValueError for {args[2:]}")
 
 
+def check_router_topk_gating():
+    """``aiter.router_topk_gating`` is the fused launch where it takes the call,
+    else ``tgemm.mm`` + ``topk_gating`` (another expert count, fp32 logits,
+    another GPU): bit for bit either way."""
+    for n, otype in ((E, None), (96, None), (E, torch.float32)):
+        x, w, bias, _ = make_inputs(33, n, 6144, "rand")
+        tw = torch.empty(33, 4, dtype=torch.float32)
+        ti = torch.empty(33, 4, dtype=torch.int32)
+        aiter.router_topk_gating(
+            tw, ti, x, w, bias, True, 1.0, "sigmoid", logits_dtype=otype
+        )
+        if otype is None and flydsl_moe_router_topk_supported(x, w, 4, bias):
+            want = flydsl_moe_router_topk(x, w, 4, bias)
+        else:
+            want = run_unfused(x, w, 4, bias, None, True, 1.0, otype or x.dtype)
+        assert torch.equal(tw, want[0]) and torch.equal(ti, want[1]), (n, otype)
+
+
 def main():
+    check_router_topk_gating()
     if get_gfx_runtime() != "gfx1250":
         aiter.logger.warning("flydsl_moe_router_topk is gfx1250-only; skipping")
         return
