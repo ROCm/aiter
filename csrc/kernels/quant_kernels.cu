@@ -3883,11 +3883,11 @@ void fused_dynamic_mx_quant_moe_sort_hip_bounded(aiter_tensor_t& output,
 // correctness.
 constexpr long MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX = 700000;
 
-// Rows of exactly this many scale bytes (scaleN_pad) take the coalesced path
-// whatever the grid: Kimi-K3.1's prefill MoE (dim 3584 -> 112 bytes, 896
-// experts, block_m 256, M = 16384) has a product of ~1.7M, and there the
-// per-byte scatter takes ~48 us against ~22 us coalesced. Only that width was
-// timed; other widths keep the product gate above until they are measured.
+// On gfx950, rows of exactly this many scale bytes (scaleN_pad) take the
+// coalesced path whatever the grid: Kimi-K3.1's prefill MoE (dim 3584 -> 112
+// bytes, 896 experts, block_m 256, M = 16384) has a product of ~1.7M, and on
+// MI355X the per-byte scatter takes ~48 us against ~22 us coalesced. Only that
+// width and arch were timed; the rest keep the product gate above.
 constexpr int MXFP4_MOE_SORT_COALESCE_COLS = 112;
 
 // Bytes per buffer load of a mxfp4_moe_sort_kernel thread's scale bytes.
@@ -3958,7 +3958,10 @@ __global__ void mxfp4_moe_sort_kernel(
     // (long) casts avoid int32 overflow of the product.
     if constexpr (num_rows == 32)
     {
-      if(scaleN_pad == MXFP4_MOE_SORT_COALESCE_COLS ||
+      if(
+#if defined(__gfx950__)
+         scaleN_pad == MXFP4_MOE_SORT_COALESCE_COLS ||
+#endif
          ((long)scaleN_pad * (long)num_blocks) <= MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX)
       {
         // LDS holds 32 rows x scaleN_pad bytes (upper bound is compile-time:

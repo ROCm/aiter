@@ -53,6 +53,52 @@ SUPPORTED_GFX = ["gfx950"]
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
+@pytest.mark.parametrize("a_dtype, act", [("fp4", "situv2f"), ("fp8", "situv2")])
+def test_situv2f_is_a4w4_only(monkeypatch, a_dtype, act):
+    """Beta-4 SiTUv2 takes situv2f on FP4 activations only; A8W4 keeps situv2."""
+    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
+
+    class Picked(Exception):
+        pass
+
+    def pick(**kw):
+        raise Picked(kw["act"])
+
+    monkeypatch.setattr(g1, "_SITUV2_FAST", True)
+    monkeypatch.setattr(g1, "_assert_supported", pick)
+    # unused: the act is picked before any operand is read
+    args = dict.fromkeys(
+        (
+            "a_quant",
+            "a_scale_sorted_shuffled",
+            "w1_u8",
+            "w1_scale_u8",
+            "sorted_expert_ids",
+            "cumsum_tensor",
+            "m_indices",
+            "inter_sorted_quant",
+            "inter_sorted_shuffled_scale",
+            "hidden_states",
+        )
+    )
+    with pytest.raises(Picked) as picked:
+        g1.flydsl_mxfp4_gemm1(
+            **args,
+            n_tokens=1,
+            BM=32,
+            use_nt=False,
+            inline_quant=False,
+            NE=E,
+            D_HIDDEN=D,
+            D_INTER=INTER,
+            topk=TOPK,
+            a_dtype=a_dtype,
+            act="situv2",
+            situ_beta=BETA,
+        )
+    assert picked.value.args == (act,)
+
+
 def make_weights(seed=0):
     """Shuffled MXFP4 weights for fused_moe and the raw ones for the reference."""
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
