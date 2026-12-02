@@ -223,7 +223,7 @@ a8w4_gemm1_kernels_list_gfx950= {
     # 0: kernelInstance(       1,        256,       16,        128,       256,           16,         16,          128,          1,        4,            2,),
     # 5: kernelInstance(       2,        256,       16,        512,       256,           16,         16,          32,          1,        4,            4,),
     1: kernelInstance(       1,        256,       32,        256,       256,           16,         16,          128,          1,        4,            2,),
-    3: kernelInstance(       1,        256,       64,        256,       256,           16,         16,          128,          1,        4,            1,),
+    # 3: kernelInstance(       1,        256,       64,        256,       256,           16,         16,          128,          1,        4,            1,),  # wrong results, ROCm/aiter#9099
     # 4: kernelInstance(       2,        256,      128,        256,       128,           16,         16,          32,          1,        4,            1,),
     # 4: kernelInstance(       2,        256,      256,        256,       256,           16,         16,          32,          1,        4,),
     # 4: kernelInstance(       2,        256,      256,        128,       128,           16,         16,          32,          1,        4,),
@@ -234,7 +234,7 @@ a8w4_gemm2_kernels_list_gfx950= {
     # 0: kernelInstance(       2,        256,       16,        128,       256,           16,         16,          128,          1,        4,            2,),
     # 5: kernelInstance(       2,        256,       16,        512,       256,           16,         16,          32,          1,        4,            4,),
     1: kernelInstance(       2,        256,       32,        256,       256,           16,         16,          128,          1,        4,            2,),
-    3: kernelInstance(       2,        256,       64,        256,       256,           16,         16,          128,          1,        4,            1,),
+    # 3: kernelInstance(       2,        256,       64,        256,       256,           16,         16,          128,          1,        4,            1,),  # wrong results, ROCm/aiter#9099
     # 4: kernelInstance(       2,        256,      128,        256,       128,           16,         16,          32,          1,        4,            1,),
     # 4: kernelInstance(       2,        256,      256,        256,       256,           16,         16,          32,          1,        4,),
     # 4: kernelInstance(       2,        256,      256,        128,       128,           16,         16,          32,          1,        4,),
@@ -479,7 +479,11 @@ struct moe_gemm1_heuristic_dispatcher<{(a_data_type)}, {(b_data_type)}, {(acc_da
         }}
         else if (block_m == 64)
         {{
-            return {(1, 3)}<{(a_data_type)}, {(b_data_type)}, {(acc_data_type)}, {(c_data_type)}>;
+            // The fp8 x MXFP4 block_m=64 tile (4 M iterations per wave on the 1 x 4 wave
+            // layout the pipeline requires) returns wrong results: ROCm/aiter#9099.
+            TORCH_CHECK(false,
+                        "CK-Tile a8w4 MoE gemm1 does not support block_m=64 on gfx950 "
+                        "(wrong results, ROCm/aiter#9099); use block_m=32");
         }}
         else
         {{
@@ -503,7 +507,11 @@ struct moe_gemm2_heuristic_dispatcher<{(a_data_type)}, {(b_data_type)}, {(acc_da
         }}
         else if (block_m == 64)
         {{
-            return {(2, 3)}<{(a_data_type)}, {(b_data_type)}, {(acc_data_type)}, {(c_data_type)}>;
+            // The fp8 x MXFP4 block_m=64 tile (4 M iterations per wave on the 1 x 4 wave
+            // layout the pipeline requires) returns wrong results: ROCm/aiter#9099.
+            TORCH_CHECK(false,
+                        "CK-Tile a8w4 MoE gemm2 does not support block_m=64 on gfx950 "
+                        "(wrong results, ROCm/aiter#9099); use block_m=32");
         }}
         else
         {{
