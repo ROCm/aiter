@@ -33,6 +33,7 @@ SHAPES = [
     (32, 5120, 2304, 2),  # dsv4.1 DSpark EP
     (32, 5120, 2304, 3),  # dsv4.1 DSpark EP
     (256, 4096, 256, 6),  # dsv4_lite (H=4096)
+    (256, 4096, 512, 6),  # dsv4_lite TP=4; reuses existing aux keys
     (256, 4096, 2048, 6),  # dsv4_lite TP=1; reuses existing aux keys
     (385, 7168, 1536, 7),  # dsv4 NE=385 TOPK=7 (tp2)
     (385, 7168, 768, 7),  # dsv4 NE=385 TOPK=7 (tp4)
