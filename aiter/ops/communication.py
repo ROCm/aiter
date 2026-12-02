@@ -194,14 +194,27 @@ class SdmaComm:
     def offset(self, name: str) -> int:
         return self._slices[name].offset
 
+    def _raise_on_any_rank(self, err: str) -> None:
+        """Collective: raise on every rank if any rank's ``err`` is set."""
+        errs: list = [None] * self.world
+        dist.all_gather_object(errs, err, group=self.group)
+        bad = {r: e for r, e in enumerate(errs) if e}
+        if bad:
+            raise RuntimeError(f"SdmaComm: MORI SDMA setup failed on ranks {bad}")
+
     def commit(self) -> "SdmaComm":
+        err = ""
+        try:
+            sdma_bitcode()
+        except Exception as exc:  # noqa: BLE001 (reported on every rank below)
+            err = f"{type(exc).__name__}: {exc}"
+        # every rank checks the bitcode (precompile traces each kernel on one rank), and the
+        # ranks agree before Communicator.init, which is collective
+        self._raise_on_any_rank(err)
         uid = [self._comm_cls.get_unique_id() if self.rank == 0 else None]
         src0 = dist.get_global_rank(self.group, 0) if self.group else 0
         dist.broadcast_object_list(uid, src=src0, group=self.group)
-        err = ""
         try:
-            # every rank checks the bitcode here; precompile traces each kernel on one rank
-            sdma_bitcode()
             with _mori_env():
                 # (per_rank_vmm: only a virtual-address reservation, rounded up to 4 GiB by
                 # MORI; no MORI window is used, the data lives in the hipIpc arena)
@@ -216,11 +229,7 @@ class SdmaComm:
                 self.dev_comm = self.comm.create_dev_comm(reqs)
         except Exception as exc:  # noqa: BLE001 (reported on every rank below)
             err = f"{type(exc).__name__}: {exc}"
-        errs: list = [None] * self.world
-        dist.all_gather_object(errs, err, group=self.group)
-        bad = {r: e for r, e in enumerate(errs) if e}
-        if bad:
-            raise RuntimeError(f"SdmaComm: MORI SDMA setup failed on ranks {bad}")
+        self._raise_on_any_rank(err)
         try:
             self.arena.commit()  # (raises on every rank if any rank fails)
         except BaseException:

@@ -30,14 +30,18 @@ def test_sdma_bitcode(monkeypatch, tmp_path, present):
             comm.sdma_bitcode()
 
 
-def test_commit_checks_bitcode_on_every_rank(monkeypatch):
-    def reject():
-        raise RuntimeError("lacks x")
+@pytest.mark.parametrize("mine", ["lacks x", ""], ids=["both_reject", "peer_rejects"])
+def test_commit_checks_bitcode_on_every_rank(monkeypatch, mine):
+    # rank 1 rejects the bitcode; rank 0 (here) rejects it too, or passes and must not
+    # enter Communicator.init, a collective that rank 1 never joins
+    def check():
+        if mine:
+            raise RuntimeError(mine)
 
     def gather(out, obj, group=None):
-        out[:] = [obj] * len(out)  # both ranks reject
+        out[:] = [obj, "RuntimeError: lacks y"]
 
-    monkeypatch.setattr(comm, "sdma_bitcode", reject)
+    monkeypatch.setattr(comm, "sdma_bitcode", check)
     monkeypatch.setattr(comm.dist, "broadcast_object_list", lambda *a, **k: None)
     monkeypatch.setattr(comm.dist, "all_gather_object", gather)
     # commit() without __init__ (no MORI, no GPU); reaching Communicator.init would
@@ -45,6 +49,9 @@ def test_commit_checks_bitcode_on_every_rank(monkeypatch):
     sd = comm.SdmaComm.__new__(comm.SdmaComm)
     sd.group, sd.rank, sd.world = None, 0, 2
     sd._comm_cls = types.SimpleNamespace(get_unique_id=lambda: None)
-    err = "'RuntimeError: lacks x'"
-    with pytest.raises(RuntimeError, match=rf"ranks \{{0: {err}, 1: {err}\}}$"):
+    bad = {1: "RuntimeError: lacks y"}
+    if mine:
+        bad = {0: f"RuntimeError: {mine}", **bad}
+    with pytest.raises(RuntimeError) as exc:
         sd.commit()
+    assert str(exc.value) == f"SdmaComm: MORI SDMA setup failed on ranks {bad}"
