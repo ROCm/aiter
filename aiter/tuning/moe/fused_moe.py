@@ -451,6 +451,12 @@ class FmoeTuner(TunerCommon):
         return gen_2stages_task(key, blockMs, self.swiglu_limit)
 
     def calculate(self, results, bpes=(1, 1, 2)):
+        """TFLOPS and bandwidth (GB/s) of one timed result.
+
+        stage1 and stage2 count their own GEMM; any other stage counts the
+        whole MoE. The byte counts are rough: they count every expert's
+        weights and no scales.
+        """
         key, stage, _kernelName, _block_m, us, _err = results
         (
             _gfx,
@@ -474,7 +480,7 @@ class FmoeTuner(TunerCommon):
         data_bytes = 0
         if stage == "stage1":
             ## gemm1
-            # input [token, topk, inter_dim]
+            # input [token, model_dim], output [token, topk, inter_dim]
             # weight [exprt, 2*inter_dim, model_dim]
             m = token
             k = model_dim
@@ -485,7 +491,7 @@ class FmoeTuner(TunerCommon):
             flop = m * n * k * topk * 2
             data_bytes = (
                 m * k * self.get_bpe(q_dtype_a)
-                + m * n * self.get_bpe(dtype)
+                + m * topk * inter_dim * self.get_bpe(dtype)
                 + k * n * self.get_bpe(q_dtype_w) * expert
             )
         elif stage == "stage2":
