@@ -12,6 +12,7 @@ Usage examples
 python bench_causal_conv1d_prefill.py
 python bench_causal_conv1d_prefill.py --seqlens 1112 1112 1112 1112 --row-stride 4608
 python bench_causal_conv1d_prefill.py --k-dim 3072 --v-dim 3072 --row-stride 12288 --seqlens 3100
+python bench_causal_conv1d_prefill.py --seqlens 4096 --one-path --metric time
 """
 
 import itertools
@@ -22,13 +23,13 @@ from functools import partial
 import torch
 
 import aiter.ops.triton.gated_delta_net.causal_conv1d_prefill as conv_prefill
-from aiter import logger
 from aiter.ops.prefill_batch_metadata import build_causal_conv_prefill_metadata
 from aiter.ops.triton.gated_delta_net import causal_conv1d_split_qkv_triton_tile_fn
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
     get_parser,
     get_rot_bufs_kwargs,
+    override_parser_action,
 )
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
@@ -109,14 +110,11 @@ def run(args):
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
-    logger.info(
-        "%-40s %12s %12s %8s %10s",
-        "case",
-        "2D tile (us)",
-        "window (us)",
-        "speedup",
-        "TB/s",
-    )
+    if not args.one_path:
+        print(
+            f"{'case':<40} {'2D tile (us)':>12} {'window (us)':>12} "
+            f"{'speedup':>8} {'TB/s':>10}"
+        )
     for name, (seqlens, has_init, row_stride) in cases.items():
         gen = partial(
             _gen_inputs, seqlens, has_init, args.k_dim, args.v_dim, max(row_stride, dim)
@@ -131,6 +129,15 @@ def run(args):
             metadata=_prebuilt_metadata(seqlens),
             preserve_input_dtype=True,
         )
+        # x read once and q/k/v written once; weights and conv states are small.
+        nbytes = 2 * sum(seqlens) * dim * DTYPE.itemsize
+        if args.one_path:
+            # The path that vLLM runs: the window path, or the 2D tile if the
+            # window path does not apply. One plain row: "<case> <value>".
+            us = _time_us(bencher, fn, window=True)
+            value = us * 1e-3 if args.metric == "time" else nbytes / us * 1e-3
+            print(f"{name} {value:.6f}")
+            continue
         old_us = _time_us(bencher, fn, window=False)
         os.environ["AITER_CONV1D_SPLIT_QKV_WINDOW"] = "1"
         window_config = conv_prefill._window_config(
@@ -142,30 +149,37 @@ def run(args):
             conv_prefill.PAD_SLOT_ID,
         )
         if window_config is None:
-            logger.info("%-40s %12.2f %12s", name, old_us, "n/a (2D)")
+            print(f"{name:<40} {old_us:>12.2f} {'n/a (2D)':>12}")
             continue
         new_us = _time_us(bencher, fn, window=True)
-        # x read once and q/k/v written once; weights and conv states are small.
-        nbytes = 2 * sum(seqlens) * dim * DTYPE.itemsize
-        logger.info(
-            "%-40s %12.2f %12.2f %7.1fx %10.2f",
-            name,
-            old_us,
-            new_us,
-            old_us / new_us,
-            nbytes / new_us / 1e6,
+        print(
+            f"{name:<40} {old_us:>12.2f} {new_us:>12.2f} {old_us / new_us:>7.1f}x "
+            f"{nbytes / new_us / 1e6:>10.2f}"
         )
     os.environ.pop("AITER_CONV1D_SPLIT_QKV_WINDOW", None)
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = get_parser("causal_conv1d_split_qkv_triton_tile_fn (prefill)")
     parser.add_argument("--seqlens", type=int, nargs="+", default=None)
     parser.add_argument("--row-stride", type=int, default=6288)
     parser.add_argument("--k-dim", type=int, default=1536)
     parser.add_argument("--v-dim", type=int, default=1536)
-    return parser.parse_args()
+    parser.add_argument(
+        "--one-path",
+        action="store_true",
+        help="Time only the path that vLLM runs and print one row per case: "
+        "<case> <value>. The value follows --metric.",
+    )
+    override_parser_action(
+        parser, action="--metric", choices=["time", "bandwidth"], default="time"
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    run(parse_args(argv))
 
 
 if __name__ == "__main__":
-    run(parse_args())
+    main()
