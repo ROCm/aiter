@@ -37,6 +37,8 @@ from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
+from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+
 from .kernels.pa_decode_plan import build_query_block_map
 from .kernels.tensor_shim import (
     _run_compiled,
@@ -63,6 +65,14 @@ from .kernels.utils import (
 from .kernels.utils import (
     uniform_i64 as uniform64,
 )
+from .unified_attention_bf16 import (
+    _GQA,
+    _HEAD_DIM,
+    _MAX_PSEUDO_SEQS,
+    _QUERY_BLOCK,
+    _VALUE_DIM,
+    _pseudo_capacity,
+)
 
 __all__ = ["run", "workspace_requirements"]
 
@@ -77,16 +87,10 @@ LDS_READ_LEAD = 8
 # after the exp2 of these softmax values (0 .. M * CH * 4 - 1).
 DMA_AFTER_EXP = (4, 10, 16, 22, 28)
 
-LDS_BYTES = 160 * 1024
+LDS_BYTES = get_lds_capacity_bytes("gfx950")
 WAVE = 64
 LOG2E = 1.4426950408889634
 
-_HEAD_DIM = 192
-_VALUE_DIM = 128
-_GQA = 16
-_QUERY_BLOCK = 16
-# Query blocks the planner's LDS holds.
-_MAX_PSEUDO_SEQS = 40000
 KV_COMPUTE_BLOCK = 256
 # The TAIL_ROWS shortest live blocks, dispatched last, split into up to TAIL_SPLIT
 # tasks each, so the last CTAs to finish run short tasks.
@@ -1458,25 +1462,16 @@ def compile_tail_reduce():
 # --- host -----------------------------------------------------------------------
 
 
-def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
-    # Sequence i has ceil(q_i / b) <= q_i / b + (b - 1) / b query blocks.
-    return -(-num_tokens // block) + num_seqs
-
-
-def _plan_capacity(num_seqs, num_kv_heads, num_cu):
-    # The generic planner's default: a 2-per-CU task budget, at least one per sequence.
-    return min(num_seqs * num_cu, max(num_seqs, -(-2 * num_cu // num_kv_heads)))
-
-
 def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
     """Managed-buffer requirements of a call, from host-visible shapes only, so the
     router can reserve them before launch: ``(need, blocks, capacity, tail_lo)``.
 
-    ``None`` means the generic planner would split blocks (fewer query blocks than
-    task slots) or the blocks exceed the planner's LDS: not this specialization.
+    ``None`` means fewer query blocks than the 2-per-CU task budget (the generic
+    varlen kernel splits blocks there) or more blocks than the planner's LDS
+    holds: not this specialization.
     """
-    pseudo = _pseudo_capacity(num_tokens, num_seqs)
-    if _plan_capacity(pseudo, 1, num_cu) != pseudo or pseudo > _MAX_PSEUDO_SEQS:
+    pseudo = _pseudo_capacity(num_tokens, num_seqs, _QUERY_BLOCK)
+    if pseudo < 2 * num_cu or pseudo > _MAX_PSEUDO_SEQS:
         return None
     # Live blocks are a prefix of at least pseudo - num_seqs rows, so the last
     # `tail` of them sit at or past tail_lo.
@@ -1501,14 +1496,25 @@ def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
 
 
 def run(
-    q, k, v, out, cu_seqlens_q, seqused_k, block_table, softmax_scale, workspace, num_cu
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    block_table,
+    softmax_scale,
+    workspace,
+    num_cu,
+    spec,
 ):
-    """Launch the specialization on caller-owned, graph-stable workspace."""
+    """Launch the specialization on caller-owned, graph-stable workspace.
+
+    ``spec`` is this call's non-None ``workspace_requirements``; the router
+    has checked dtypes, layouts and the page-128 / one-KV-head geometry.
+    """
     if k.shape[2] != 1 or q.shape[1] != _GQA:
         raise RuntimeError("the optimized varlen kernel takes one KV head")
-    spec = workspace_requirements(q.shape[0], seqused_k.numel(), num_cu)
-    if spec is None:
-        raise RuntimeError("the optimized varlen kernel requires a direct-output plan")
     need, pseudo, capacity, tail_lo = spec
     for name, (size, dtype) in need.items():
         tensor = workspace[name]

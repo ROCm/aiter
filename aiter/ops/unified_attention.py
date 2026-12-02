@@ -119,10 +119,14 @@ def unified_attention(
     every kernel specialization is compiled. A FlyDSL CUDA graph may replay only
     while the tensor-held lengths remain within the host bounds captured in that
     graph. In particular, exceeding the captured ``max_seqlen_k`` can silently
-    omit reducer partitions. When q holds ``num_seqs * max_seqlen_q`` tokens
-    with ``max_seqlen_q <= 8``, they require
-    ``cu_seqlens_q == arange(num_seqs + 1) * max_seqlen_q``, which is not
-    checked on the GPU. ``AITER_UNIFIED_ATTN_FLYDSL=0`` disables automatic use.
+    omit reducer partitions, and auto routing of uniform decode follows the
+    captured ``max_seqlen_k``, so capture with the bound replays will use. When
+    q holds ``num_seqs * max_seqlen_q`` tokens with ``max_seqlen_q <= 8``, they
+    require ``cu_seqlens_q == arange(num_seqs + 1) * max_seqlen_q``, which is
+    not checked on the GPU (so do not pad q rows up to that count).
+    ``softmax_scale`` is a compile-time constant of the BF16 kernels.
+    ``AITER_UNIFIED_ATTN_FLYDSL=0`` disables the BF16 FlyDSL routes, so
+    ``backend="flydsl"`` then raises for BF16 calls.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair

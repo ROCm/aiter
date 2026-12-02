@@ -541,7 +541,7 @@ def test_varlen_optimized_route_is_narrow(monkeypatch):
     q = torch.empty((8192, HQ, D), dtype=torch.bfloat16)
     k = torch.empty((1, 128, 1, D), dtype=torch.bfloat16)
     out = torch.empty((8192, HQ, DV), dtype=torch.bfloat16)
-    eligible = flydsl_ua._use_varlen_optimized
+    eligible = flydsl_ua._varlen_optimized_spec
 
     assert eligible(q, k, out, 1, 8192, 256)
     assert not eligible(q, k[:, :64], out, 1, 8192, 256)
