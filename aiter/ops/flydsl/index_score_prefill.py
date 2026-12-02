@@ -15,6 +15,7 @@ from aiter.jit.utils.chip_info import get_cu_num
 from .index_nvfp4 import int32_meta_supported, launch, nvfp4_index_cache_supported
 from .kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 from .kernels.index_score_prefill_nvfp4_gfx1250 import (
+    BLOCK_Q,
     CHUNK_MAX,
     INT32_MIN,
     TOPK,
@@ -142,12 +143,6 @@ def index_score_prefill_nvfp4(
     sm_scale: float,
     max_query_len: int,
     chunk_blocks: int,
-    *,
-    block_q: int = 256,
-    waves: int = 4,
-    ring: int = 4,
-    fold_max: bool = True,
-    pad_lds: bool = True,
 ) -> None:
     """For query row ``r`` of request ``b`` (at position ``prefix_lens[b] + r -
     cu_seqlens_q[b]``), index head ``h`` and 128-key block ``blk`` of ``b``'s pages
@@ -158,11 +153,10 @@ def index_score_prefill_nvfp4(
                            * (sm_scale * log2(e))
 
     ``-inf`` for a block past the row's own. Written for the blocks up to that of
-    the last row of r's ``block_q``-row tile, at most those ``score`` and a
+    the last row of r's ``BLOCK_Q``-row tile, at most those ``score`` and a
     ``block_table`` row both hold; later entries are left as they are.
     ``chunk_blocks`` (blocks a CTA scores, at least 1) is clamped to
-    ``CHUNK_MAX``; the scores do not depend on it, nor on the tile, ``fold_max``
-    or ``pad_lds`` (see ``compile_index_score_prefill_nvfp4``).
+    ``CHUNK_MAX``; the scores do not depend on it.
 
     What only the device can see is the caller's to guarantee: ``cu_seqlens_q``
     ends at ``total_q``, ``max_query_len`` covers every request, and the pages
@@ -182,17 +176,10 @@ def index_score_prefill_nvfp4(
     if _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len):
         return
     chunk_blocks = min(chunk_blocks, CHUNK_MAX)
-    launcher = compile_index_score_prefill_nvfp4(
-        block_q=block_q,
-        waves=waves,
-        ring=ring,
-        fold_max=bool(fold_max),
-        pad_lds=bool(pad_lds),
-    )
-    grid = (-(-max_query_len // block_q), -(-max_block // chunk_blocks))
+    grid = (-(-max_query_len // BLOCK_Q), -(-max_block // chunk_blocks))
     _launch(
-        launcher, idx_q, payload, scale, score, meta, scale_log2e, chunk_blocks,
-        max_block, grid,
+        compile_index_score_prefill_nvfp4(), idx_q, payload, scale, score, meta,
+        scale_log2e, chunk_blocks, max_block, grid,
     )  # fmt: skip
 
 
@@ -209,13 +196,10 @@ TOPK_WORKGROUPS_PER_CU = 16
 TOPK_MERGE_MAX = 1024
 
 
-def index_topk_prefill_chunk_blocks(
-    idx_q, max_query_len, batch, max_block, *, block_q=256, **_launch
-) -> int:
+def index_topk_prefill_chunk_blocks(idx_q, max_query_len, batch, max_block) -> int:
     """The default ``chunk_blocks`` of :func:`index_topk_prefill_nvfp4` for this
-    grid (the other launch keywords are accepted and do not matter). A power of
-    two, so a caller compiling per chunk sees few values."""
-    tiles = batch * idx_q.shape[1] * -(-max_query_len // block_q)
+    grid. A power of two, so a caller compiling per chunk sees few values."""
+    tiles = batch * idx_q.shape[1] * -(-max_query_len // BLOCK_Q)
     floor = TOPK_CHUNK_MIN
     while floor < TOPK_CHUNK_MAX and -(-max_block // floor) * TOPK > TOPK_MERGE_MAX:
         floor *= 2
@@ -229,8 +213,9 @@ def index_topk_prefill_chunk_blocks(
 
 
 # Where the fused op is the faster indexer (MI455X, 4 index heads, the fused op
-# against the scorer at block_q=128, waves=2, ring=2, fold_max, pad_lds + ATOM's
-# Triton selector, us):
+# against the scorer + ATOM's Triton selector, us). Measured with the scorer at
+# 128 rows a CTA, 2 waves and a ring of 2; today's build is within a few percent
+# of that one (14336 rows on 99968: 264.9 vs 262.9; 32768 on 384K: 2288 vs 2343):
 #     32.7K rows on 384K / 600K / 300K context  2897 / 4362 / 2537 vs 3370 / 5994 / 2889
 #     32.7K rows on 150K                        1310 vs 1322
 #     32.7K rows on 50K                          587 vs  408
@@ -294,12 +279,6 @@ def index_topk_prefill_nvfp4(
     local_blocks: int,
     *,
     chunk_blocks: int | None = None,
-    block_q: int = 256,
-    waves: int = 4,
-    ring: int = 3,
-    fold_max: bool = True,
-    pad_lds: bool = True,
-    sel32: bool = True,
 ) -> torch.Tensor:
     """The prefill scorer and ATOM's top-16 block selection in one launch: the
     scores of :func:`index_score_prefill_nvfp4` never reach memory.
@@ -317,10 +296,8 @@ def index_topk_prefill_nvfp4(
     (nor are rows past a request's ``cu_seqlens_q``), so the caller masks those
     chunks before taking a row's 16 largest keys.
 
-    ``chunk_blocks`` defaults to :func:`index_topk_prefill_chunk_blocks`; it,
-    the tile, ``fold_max``, ``pad_lds`` and ``sel32`` change no selection (see
-    ``compile_index_score_prefill_nvfp4``). The defaults are the fastest build
-    measured on MI455X. Raises ``ValueError`` where
+    ``chunk_blocks`` defaults to :func:`index_topk_prefill_chunk_blocks` and
+    changes no selection. Raises ``ValueError`` where
     :func:`index_topk_prefill_nvfp4_supported` is False."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
     if not _topk_inputs_supported(idx_q, payload, scale, meta, sm_scale, max_block):
@@ -332,7 +309,7 @@ def index_topk_prefill_nvfp4(
     batch = cu_seqlens_q.shape[0] - 1
     if chunk_blocks is None:
         chunk_blocks = index_topk_prefill_chunk_blocks(
-            idx_q, max_query_len, batch, max_block, block_q=block_q
+            idx_q, max_query_len, batch, max_block
         )
     if chunk_blocks < 1:
         raise ValueError(f"chunk_blocks must be positive, got {chunk_blocks}")
@@ -344,16 +321,8 @@ def index_topk_prefill_nvfp4(
     if _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len):
         return keys[:, :, 1:]
     keys[:, :, 0] = INT32_MIN
-    launcher = compile_index_score_prefill_nvfp4(
-        block_q=block_q,
-        waves=waves,
-        ring=ring,
-        select=(init_blocks, local_blocks),
-        fold_max=bool(fold_max),
-        pad_lds=bool(pad_lds),
-        sel32=bool(sel32),
-    )
-    grid = (-(-max_query_len // block_q), chunks)
+    launcher = compile_index_score_prefill_nvfp4(select=(init_blocks, local_blocks))
+    grid = (-(-max_query_len // BLOCK_Q), chunks)
     _launch(
         launcher, idx_q, payload, scale, keys, meta, sm_scale_log2e(sm_scale),
         chunk_blocks, min(max_block, block_table.shape[1]), grid,
