@@ -748,6 +748,39 @@ def test_gdn_prefill_front_pad_slot(with_is):
 
 
 @_gdn_front_only
+def test_gdn_prefill_front_flag_dtypes(monkeypatch):
+    """has_initial_state as bool or uint8 is read as bytes (no conversion launch);
+    int32 and int64 give the same result, and so does a byte view at an odd address.
+    More sequences than the grid allows are rejected."""
+    from aiter.ops.flydsl import gdn_prefill
+    from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
+
+    cu = [0, 64, 130, 300, 301]
+    qkvz, w, cs, ci, hi, qsl = make_gdn_front_inputs(cu, 8, 24, True)
+    hi[1] = False
+    wide = torch.zeros(len(cu), dtype=torch.bool, device="cuda")
+    wide[1:] = hi
+    flags = {
+        "bool": hi,
+        "uint8": hi.to(torch.uint8),
+        "int32": hi.to(torch.int32),
+        "int64": hi.to(torch.int64),
+        "bool at an odd address": wide[1:],
+    }
+    outs = {}
+    for name, flag in flags.items():
+        cs_work = cs.clone()
+        q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, flag, qsl, 8, 24, 170)
+        outs[name] = (q, k, v, cs_work)
+    for name, got in outs.items():
+        for a, b in zip(outs["int32"], got):
+            assert torch.equal(a, b), f"has_initial_state as {name} differs"
+    monkeypatch.setattr(gdn_prefill, "_MAX_GRID_YZ", 3)
+    with pytest.raises(ValueError, match="at most 3 sequences"):
+        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, 170)
+
+
+@_gdn_front_only
 def test_gdn_prefill_front_accumulates_products_in_fp32():
     """Taps whose bf16-rounded products cancel: (1 + 2**-7)**2 rounds to 1 + 2**-6 and
     1.015625 * -1 is exact, so a kernel that rounds each product writes y = 0 while the

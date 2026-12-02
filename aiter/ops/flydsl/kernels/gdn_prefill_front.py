@@ -80,12 +80,14 @@ def _load8(view, unit_idx):
 
 @functools.cache
 def create_gdn_prefill_front_kernel(
-    num_k_heads: int, num_v_heads: int, l2_eps: float = 1e-6
+    num_k_heads: int, num_v_heads: int, l2_eps: float = 1e-6, flag_bytes: bool = False
 ):
+    """``flag_bytes``: has_initial_state holds one byte per sequence (bool or uint8)
+    instead of an int32, so callers pass a bool tensor without a conversion launch."""
     H, HV, D = num_k_heads, num_v_heads, _D
     QK_DIM = 2 * H * D
     NG = 2 * H + HV
-    name = f"gdn_prefill_front_h{H}x{HV}_d{D}"
+    name = f"gdn_prefill_front_h{H}x{HV}_d{D}" + ("_b8" if flag_bytes else "")
 
     @flyc.kernel(name=name, known_block_size=[_NT, 1, 1])
     def kernel(
@@ -93,7 +95,7 @@ def create_gdn_prefill_front_kernel(
         conv_w_mem: fx.Tensor,  # [conv_dim, 4] bf16, contiguous
         conv_state_mem: fx.Tensor,  # [slots, conv_dim, 3] bf16, slot rows contiguous
         cache_idx_mem: fx.Tensor,  # int32 [N]
-        has_init_mem: fx.Tensor,  # int32 [N]
+        has_init_mem: fx.Tensor,  # int32 [N], or bool/uint8 [N] with flag_bytes
         cu_mem: fx.Tensor,  # int32 [N + 1]
         q_mem: fx.Tensor,  # bf16 [T, H, D]
         k_mem: fx.Tensor,  # bf16 [T, H, D]
@@ -115,7 +117,11 @@ def create_gdn_prefill_front_kernel(
         start = _sload_i32(cu_mem, seq)
         seqlen = _sload_i32(cu_mem, seq + fx.Int32(1)) - start
         slot = _sload_i32(cache_idx_mem, seq)
-        has_init = _sload_i32(has_init_mem, seq) != fx.Int32(0)
+        if fx.const_expr(flag_bytes):
+            flags = ptr_buf_tensor(has_init_mem, fx.Uint8)
+            has_init = fx.Uint8(flags[seq]).to(fx.Int32) != fx.Int32(0)
+        else:
+            has_init = _sload_i32(has_init_mem, seq) != fx.Int32(0)
 
         oct_ = tid % fx.Int32(_LANES_PER_TOK)
         tgi = tid // fx.Int32(_LANES_PER_TOK)

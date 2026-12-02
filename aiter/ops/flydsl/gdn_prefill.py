@@ -32,6 +32,8 @@ _QKVZ_LAYOUT = "flat"
 # with its 8 KiB qkvz rows the time is 133 or 210 us on MI308X depending on where
 # qkvz and q/k/v sit relative to each other; 16 and 32 KiB rows (TP2, TP1) are stable.
 _QWEN38_HEADS = ((16, 48), (8, 24))
+# HIP grid limit of the y (chunks) and z (sequences) dimensions
+_MAX_GRID_YZ = 65535
 
 
 def _span_bytes(t: torch.Tensor) -> int:
@@ -103,10 +105,12 @@ def gdn_prefill_front_supported(
 
 
 @functools.cache
-def _launcher(device_index: int, num_k_heads: int, num_v_heads: int):
+def _launcher(device_index: int, num_k_heads: int, num_v_heads: int, flag_bytes: bool):
     """One launcher per GPU: a compiled handle built on one device does not launch
     on another, and ``_run_compiled`` caches the first handle it builds."""
-    return create_gdn_prefill_front_kernel.__wrapped__(num_k_heads, num_v_heads)
+    return create_gdn_prefill_front_kernel.__wrapped__(
+        num_k_heads, num_v_heads, flag_bytes=flag_bytes
+    )
 
 
 def _require(ok: bool, msg: str):
@@ -169,6 +173,9 @@ def flydsl_gdn_prefill_front(
     v = qkvz.new_empty(1, T, HV, D)
     if T == 0 or N == 0:
         return q, k, v
+    # one workgroup row per sequence on grid.z (and per 128-token chunk on grid.y)
+    _require(N <= _MAX_GRID_YZ, f"at most {_MAX_GRID_YZ} sequences, got {N}")
+    flag_bytes = False
     if has_initial_state is None:
         has_init = torch.zeros(N, dtype=torch.int32, device=qkvz.device)
     else:
@@ -177,21 +184,28 @@ def flydsl_gdn_prefill_front(
             "has_initial_state must be a 1-D tensor of N entries",
         )
         _require(
-            has_initial_state.dtype in (torch.bool, torch.int32, torch.int64),
-            "has_initial_state must be bool, int32 or int64",
+            has_initial_state.dtype
+            in (torch.bool, torch.uint8, torch.int32, torch.int64),
+            "has_initial_state must be bool, uint8, int32 or int64",
         )
         _require(
             has_initial_state.device == qkvz.device,
             f"has_initial_state must be on {qkvz.device}",
         )
-        has_init = has_initial_state.to(torch.int32).contiguous()
+        # bool/uint8 is read as bytes by the kernel: no conversion launch
+        flag_bytes = has_initial_state.dtype in (torch.bool, torch.uint8)
+        if flag_bytes:
+            has_init = has_initial_state.contiguous().view(torch.uint8)
+        else:
+            has_init = has_initial_state.to(torch.int32).contiguous()
     if max_seqlen is None:
         max_seqlen = int(query_start_loc.diff().max())
     # No sequence is longer than T: a larger value only adds empty workgroups.
     max_seqlen = min(int(max_seqlen), T)
     max_chunks = max(1, (max_seqlen + CHUNK_TOKENS - 1) // CHUNK_TOKENS)
+    _require(max_chunks <= _MAX_GRID_YZ, f"at most {_MAX_GRID_YZ} chunks of 128 tokens")
     with torch.cuda.device(qkvz.device):
-        exe = _launcher(torch.cuda.current_device(), H, HV)
+        exe = _launcher(torch.cuda.current_device(), H, HV, flag_bytes)
         _run_compiled(
             exe,
             qkvz,
