@@ -23,6 +23,7 @@ from aiter import ActivationType
 
 from ..tensor_shim import _run_compiled, ptr_arg
 from .arena import _align_up
+from .config import _WAVE_SIZE
 
 _log = logging.getLogger("aiter")
 
@@ -64,7 +65,8 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 _S1F_VARIANTS = {16: (4, 2), 32: (4, 2), 64: (3, 2), 128: (3, 2), 256: (3, 1)}
 #: GEMM1 (m_warp, n_warp) per tile_m (default 1x4). 2x2 at 256 rows takes the
 #: GEMM body's pinned-VGPR / wmma_2x4 prefill schedule (waves_per_eu=1, which
-#: the one-CTA-per-CU 256 variant already implies).
+#: the one-CTA-per-CU 256 variant already implies). Only with packed A (see
+#: _s1f_gemm_opts); without it the 256 variant keeps 1x4.
 _S1F_WARPS = {256: (2, 2)}
 #: The grouped-MoE prefill GEMM1 options, by tile_m. Packed A (the storers
 #: write disp_out as M16 x K32 slabs) is what lets the others pay off: on
@@ -72,10 +74,16 @@ _S1F_WARPS = {256: (2, 2)}
 #: against 686 without packed A and 676 with none.
 _S1F_GEMM_OPTS = {256: {"a_preshuffled": 1, "lds_soa": 1, "next_stage_prefetch": 1}}
 #: The smallest recv bound whose step widens GEMM1 to the 256-row prefill tile,
-#: by (world_size, topk); the 256 alignment costs GEMM2 more than it saves below
-#: it. DSV4.1 Flash EP4 per layer, 128 tile vs 256 prefill tile: tpr 8192
-#: 894 vs 907 us, 16384 1704 vs 1646, 32768 3264 vs 3168.
-_S1F_PREFILL_MIN_RECV_BY_SHAPE: dict = {(4, 6): 65536}
+#: by (world_size, topk, hidden_dim); the 256 alignment costs GEMM2 more than it
+#: saves below it. DSV4.1 Flash EP4 per layer, 128 tile vs 256 prefill tile:
+#: tpr 8192 894 vs 907 us, 16384 1704 vs 1646, 32768 3264 vs 3168. Other
+#: hidden sizes (DeepSeek-V4-Pro: 7168) are not measured and do not widen.
+_S1F_PREFILL_MIN_RECV_BY_SHAPE: dict = {(4, 6, 5120): 65536}
+#: Rows per producer run; make_s1f_stage1 lays the producer out for 8.
+_S1F_RUN_ROWS = 8
+#: Largest count s_wait_storecnt encodes (6 bits), and so the most VMEM stores a
+#: wave can have outstanding.
+_S1F_STORECNT_MAX = 63
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
@@ -135,21 +143,52 @@ def s1f_max_recv(world_size: int, topk: int) -> int:
     return _S1F_MAX_RECV_BY_SHAPE.get(shape, _S1F_MAX_RECV)
 
 
-def s1f_prefill_tile(world_size: int, topk: int, recv_bound: int) -> int:
+def s1f_packed_a_op_stores(payload_bytes: int, scale_bytes: int) -> int:
+    """VMEM stores one packed-A storer op issues in make_s1f_stage1: the
+    payload slabs, the e8m0 rows, then the rowmap store."""
+    lanes_per_row = _WAVE_SIZE // _S1F_RUN_ROWS
+    pay_iters = (int(payload_bytes) // 16) // lanes_per_row
+    sc_iters = (_S1F_RUN_ROWS * (int(scale_bytes) // 16) + _WAVE_SIZE - 1) // _WAVE_SIZE
+    return pay_iters + sc_iters + 1
+
+
+def s1f_packed_a_fits(payload_bytes: int, scale_bytes: int) -> bool:
+    """Whether packed A is supported for this wire row: one storer op must not
+    issue more VMEM stores than a wave can have outstanding (the storecnt
+    maximum). That is 44 for DSV4.1 Flash (hidden 5120, fp4 wire) and 61 for
+    DeepSeek-V4-Pro / DSR1 (hidden 7168). A retiring storer's wait (an op's
+    stores plus up to 3 flag stores) can then reach 64, which make_s1f_stage1
+    caps at the 6-bit s_wait_storecnt limit; see WAIT_STEPS there. Wider rows
+    run without packed A."""
+    return s1f_packed_a_op_stores(payload_bytes, scale_bytes) <= _S1F_STORECNT_MAX
+
+
+def _s1f_packed_a_ok(config) -> bool:
+    return s1f_packed_a_fits(config.dispatch_token_nbytes, config.dispatch_scale_nbytes)
+
+
+def _s1f_gemm_opts(config, tile_m: int) -> dict:
+    """_S1F_GEMM_OPTS for tile_m, or none of them where packed A does not fit
+    (the others pay off only with it)."""
+    opts = _S1F_GEMM_OPTS.get(int(tile_m), {})
+    if opts.get("a_preshuffled") and not _s1f_packed_a_ok(config):
+        return {}
+    return opts
+
+
+def s1f_prefill_tile(config, recv_bound: int) -> int:
     """GEMM1 tile_m the stage-1 kernel runs for this recv bound instead of the
-    CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off)."""
-    if not read_s1f_mode():
+    CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off).
+    Never widens a shape whose packed A does not fit."""
+    if not read_s1f_mode() or not _s1f_packed_a_ok(config):
         return 0
     env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
-    lo = (
-        int(env)
-        if env
-        else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get((int(world_size), int(topk)), 0)
-    )
+    shape = (int(config.world_size), int(config.topk), int(config.hidden_dim))
+    lo = int(env) if env else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get(shape, 0)
     return 256 if lo > 0 and int(recv_bound) >= lo else 0
 
 
-def _s1f_warps(tile_m: int) -> tuple:
+def _s1f_warps(config, tile_m: int) -> tuple:
     """GEMM1 (m_warp, n_warp); ``AITER_MEGA_S1F_WARPS=MxN`` forces one grid."""
     env = os.environ.get("AITER_MEGA_S1F_WARPS", "").strip().lower()
     if env:
@@ -157,6 +196,8 @@ def _s1f_warps(tile_m: int) -> tuple:
         if m * n != 4:
             raise ValueError(f"AITER_MEGA_S1F_WARPS={env!r} must be a 4-wave grid")
         return m, n
+    if not _s1f_packed_a_ok(config):
+        return 1, 4
     return _S1F_WARPS.get(int(tile_m), (1, 4))
 
 
@@ -659,15 +700,15 @@ class _Stage1Fusion:
 
         a2_preshuffled = int(bool(a2_preshuffled))
         num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
+        config = self.d.config
         if a2_preshuffled:
             # Pinned EP4 prefill: row-major wire in, APRE A2 out, 2x2 waves.
             m_warp, n_warp = 2, 2
             num_buffers = self._apre_buffers()
             gemm_opts = {}
         else:
-            m_warp, n_warp = _s1f_warps(tile_m)
-            gemm_opts = _S1F_GEMM_OPTS.get(tile_m, {})
-        config = self.d.config
+            m_warp, n_warp = _s1f_warps(config, tile_m)
+            gemm_opts = _s1f_gemm_opts(config, tile_m)
         step = getattr(self.d, "_step", None)
         recv_bound = config.max_recv if step is None else step.recv_bound
         # The instance's dense BF16 pitch already applies the shared pin,
@@ -894,6 +935,7 @@ class _Stage1Fusion:
             "variant": align_m if align_m in _S1F_VARIANTS else sorted(_S1F_VARIANTS),
             "a_preshuffled": a2_pre,
         }
+        config = self.d.config
         if a2_hook:
             apre_buffers = self._apre_buffers()
             got.update(m_warp=m_warp, n_warp=n_warp, num_buffers=num_buffers)
@@ -906,10 +948,7 @@ class _Stage1Fusion:
         else:
             # The row-major stage-1 kernel runs its own 256x256 n/k tiles.
             got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
-            config = self.d.config
-            prefill = s1f_prefill_tile(
-                config.world_size, config.topk, self.d._step.recv_bound
-            )
+            prefill = s1f_prefill_tile(config, self.d._step.recv_bound)
             if prefill == align_m and int(tile_m) <= align_m:
                 # fused_moe keeps the CSV GEMM1 tile; this step widened it.
                 got["tile"] = (align_m,)
@@ -931,9 +970,7 @@ class _Stage1Fusion:
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m, a2=a2_pre):
             # The pinned APRE-A2 variant reads the wire row-major; otherwise the
             # tile's GEMM options decide whether the storers pack A.
-            packed = (not a2) and _S1F_GEMM_OPTS.get(int(tile), {}).get(
-                "a_preshuffled", 0
-            )
+            packed = (not a2) and _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
             return (
                 out,
                 ptr_arg(a),

@@ -104,6 +104,11 @@ from .compact_plan import (
     compact_tile_capacity,
 )
 from .config import _WAVE_SIZE as WAVE
+from .s1f_ctl import (
+    _S1F_STORECNT_MAX,
+    s1f_packed_a_fits,
+    s1f_packed_a_op_stores,
+)
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
 SCOPE_DEV = 2 << 3
@@ -721,12 +726,18 @@ def make_s1f_stage1(
     PAY_ITERS = PAY_CHUNKS // (WAVE // R)
     SC_ITERS = (R * SC_CHUNKS + WAVE - 1) // WAVE
     # VMEM store instructions per op: payload, scales, then the rowmap store.
-    OP_STORES = (PAY_ITERS + SC_ITERS + 1) if APRE else 1
+    OP_STORES = s1f_packed_a_op_stores(payload_bytes, scale_bytes) if APRE else 1
+    assert not APRE or OP_STORES == PAY_ITERS + SC_ITERS + 1, OP_STORES
     if APRE:
         if compact_cap % 16 or PAY_CHUNKS % (WAVE // R):
             raise ValueError("packed A needs M16 rows and whole lane groups")
         if APRE_SCALE_OFF + compact_cap * scale_bytes > compact_cap * row_stride:
             raise ValueError("packed A and its e8m0 rows overflow disp_out")
+        if not s1f_packed_a_fits(payload_bytes, scale_bytes):
+            raise ValueError(
+                f"an op's {OP_STORES} stores exceed the {_S1F_STORECNT_MAX} a wave "
+                "can have outstanding"
+            )
         # buffer_store drops a masked lane by rewriting its offset to
         # 0x7FFFFFFF, which is only out of range when num_records stays at or
         # below that sentinel. One resource for the whole region crosses it
@@ -743,10 +754,9 @@ def make_s1f_stage1(
     # stalls until the oldest retires. So once d >= 63 younger stores have been
     # issued, the op being retired already completed, and wait(63) holds either
     # way.
-    _STORECNT_MAX = 63
     WAIT_STEPS = sorted(
         {0, 1, 2, 3}
-        | ({min(_STORECNT_MAX, OP_STORES + p) for p in range(4)} if APRE else set())
+        | ({min(_S1F_STORECNT_MAX, OP_STORES + p) for p in range(4)} if APRE else set())
     )
     # Producer LDS map (offsets from the arena base).
     MB_REC = ring_bytes

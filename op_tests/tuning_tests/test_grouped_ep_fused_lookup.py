@@ -138,6 +138,9 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
             dispatch_wire="fp4",
             max_recv=32768,
             hidden_dim=7168,
+            # The fp4 wire row of hidden 7168: payload bytes, then e8m0 scales.
+            dispatch_token_nbytes=3584,
+            dispatch_scale_nbytes=224,
             experts_per_rank=65,
             topk=9,
             world_size=4,

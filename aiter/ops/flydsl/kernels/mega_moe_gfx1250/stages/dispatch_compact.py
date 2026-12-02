@@ -172,7 +172,7 @@ def _compact_gemm_tiles(
         # The stage-1 kernel widens GEMM1 (and so the plan alignment) to its
         # prefill tile; fused_moe's own GEMM1 tile is then clamped below it.
         bound = config.max_recv if recv_bound is None else int(recv_bound)
-        tile_m = max(tile_m, s1f_prefill_tile(config.world_size, config.topk, bound))
+        tile_m = max(tile_m, s1f_prefill_tile(config, bound))
     return int(tile_m), int(tile_m2), int(m_warp2), a2_pre, _select_tdm_b_th(b_th)
 
 
