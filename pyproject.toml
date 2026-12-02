@@ -8,7 +8,8 @@ requires = [
     "psutil",
     "ninja",
     "pandas",
-    "flydsl==0.5.3; sys_platform != 'win32'"
+    "flydsl==0.5.3; sys_platform != 'win32'",
+    "jinja2==3.1.6",
 ]
 
 [tool.ruff]
