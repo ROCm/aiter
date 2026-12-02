@@ -6,9 +6,9 @@
 out[t, h] = softmax_j(scale * q[t, h] . k[j, h // 16]) @ v[j, h // 16], causal
 bottom-right per sequence. bf16 q/k/v/out, Q/K head dim 192, V/out head dim 128,
 16 query heads on one KV head, a linear KV cache [blocks, page, 1, dim] of
-128-token pages. The router selects it on a 256-CU device when
-the batch has at least one query block per task slot, so every block runs as
-exactly one task and writes ``out`` directly.
+128-token pages. The router selects it on a 256-CU device when some context
+reaches 4096 tokens and the batch has at least two query blocks per CU, so
+nearly every block runs as one task and writes ``out`` directly.
 
 Each sequence's queries split into blocks of _QUERY_BLOCK (16): 16 queries x 16
 heads = 256 rows. A call launches, in order:
@@ -47,24 +47,12 @@ from .kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
-from .kernels.utils import (
-    afn_rcp_f32 as rcp_f32,
-)
-from .kernels.utils import (
-    opaque_i32 as opaque,
-)
-from .kernels.utils import (
-    permlane16_swap_i32 as permlane16_swap,
-)
-from .kernels.utils import (
-    pin_vector as _pin,
-)
-from .kernels.utils import (
-    uniform_i32 as uniform,
-)
-from .kernels.utils import (
-    uniform_i64 as uniform64,
-)
+from .kernels.utils import afn_rcp_f32 as _rcp
+from .kernels.utils import opaque_i32 as opaque
+from .kernels.utils import permlane16_swap_i32 as permlane16_swap
+from .kernels.utils import pin_vector as _pin
+from .kernels.utils import uniform_i32 as uniform
+from .kernels.utils import uniform_i64 as uniform64
 from .unified_attention_bf16 import (
     _GQA,
     _HEAD_DIM,
@@ -750,6 +738,7 @@ def compile_tile_kernel(block_size, softmax_scale):
             fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS, lgkmcnt=0)
             gpu.barrier()
             # The wave in its MFMA phase wins issue over the sibling's softmax.
+            # FlyDSL has no stable wave-priority op, so this is the raw one.
             fx.rocdl.s_setprio(1)
             # The last tile's lookahead QK reads a stale stage; it is unused.
             state = pv_accumulate(
@@ -764,7 +753,7 @@ def compile_tile_kernel(block_size, softmax_scale):
             fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
             if const_expr(srel is not None):
                 # Unrolled steps share a block: keep the next step's DMA prep (SALU)
-                # out of this MFMA phase's tail. 0.5.0 has no stable sched_barrier.
+                # out of this MFMA phase's tail. FlyDSL has no stable sched_barrier.
                 fx.rocdl.sched_barrier(0)
             gpu.barrier()
             if const_expr(srel is not None):
@@ -838,7 +827,7 @@ def compile_tile_kernel(block_size, softmax_scale):
                     safe = (mm > neg_inf).select(mm, zero)
                     w = fx.Float32(fx.exp2(mm - safe, fastmath="fast"))
                     lt = l_fin[m] * w
-                    inv = (lt > zero).select(fx.Float32(rcp_f32(lt)), zero)
+                    inv = (lt > zero).select(fx.Float32(_rcp(lt)), zero)
                     wb = fx.full(4, w * inv, fx.Float32)
                     row = queries[m] * GQA + l16
                     if const_expr(fp32_part):
@@ -1086,10 +1075,9 @@ def compile_tile_kernel(block_size, softmax_scale):
             reduce_info,
             ticket,
             n_ctas,
-            # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs; with
-            # it, 40-47 more SGPR spills and 13x the output error. 0.5.0's
-            # target-features compile hint has no effect, so the kernel attribute
-            # sets it.
+            # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs and
+            # added 40-47 SGPR spills. FlyDSL has no LLVM target-features compile
+            # hint, so the kernel attribute sets it.
             value_attrs={
                 "llvm.target_features": ir.Attribute.parse(
                     '#llvm.target_features<["-packed-fp32-ops"]>'
@@ -1125,8 +1113,10 @@ def compile_plan(max_batch, threads):
         ends: fx.Array[fx.Int32, max_batch, 16]
 
     def visible_tiles(ctx):
-        """256-token KV tiles of a context."""
-        return (fx.max(fx.Int64(ctx), fx.Int64(0)) + 255) // 256
+        """KV_COMPUTE_BLOCK-token plan tiles of a context."""
+        return (
+            fx.max(fx.Int64(ctx), fx.Int64(0)) + (KV_COMPUTE_BLOCK - 1)
+        ) // KV_COMPUTE_BLOCK
 
     # Lookup reaches rows below max_batch, so it needs one fewer level than
     # max_batch.bit_length() at power-of-two buckets.
@@ -1416,7 +1406,7 @@ def compile_tail_reduce():
                 with fx.arith.fastmath("fast"):
                     exp_sum = exp_sum + fx.Float32(fx.gpu.shuffle_xor(exp_sum, o, WAVE))
             weight = weight * fx.Float32(
-                rcp_f32((exp_sum > zero_f).select(exp_sum, fx.Float32(1.0)))
+                _rcp((exp_sum > zero_f).select(exp_sum, fx.Float32(1.0)))
             )
             acc = fx.full(2, 0.0, fx.Float32)
             for part in fx.range_constexpr(parts):

@@ -9,7 +9,8 @@ from flydsl.expr.typing import T
 
 
 def rcp_f32(value):
-    """Public FlyDSL reciprocal intrinsic, lowering directly to ``v_rcp_f32``."""
+    """``v_rcp_f32`` through the raw ROCDL op, which is not stable FlyDSL API:
+    no stable expression lowers to it alone (see ``afn_rcp_f32``)."""
     return rocdl.rcp(T.f32, value)
 
 
@@ -26,7 +27,7 @@ def afn_rcp_f32(value):
 def pin_vector(value):
     """Materialize ``value`` here through tied asm.
 
-    FlyDSL 0.5.3 has no optimization-barrier expression. This prevents LLVM
+    FlyDSL has no optimization-barrier expression. This prevents LLVM
     from sinking schedule-sensitive softmax work across a barrier.
     """
     value = fx.Vector(value)
@@ -44,7 +45,8 @@ def pin_vector(value):
 
 
 def uniform_i32(value):
-    """Move lane 0's i32 to an SGPR with FlyDSL's public ROCDL intrinsic."""
+    """Move lane 0's i32 to an SGPR with the raw ``readfirstlane`` ROCDL op,
+    which is not stable FlyDSL API: none broadcasts a lane to an SGPR."""
     return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(value)))
 
 
@@ -57,7 +59,10 @@ def uniform_i64(value):
 
 
 def permlane16_swap_i32(x, y):
-    """Swap 16-lane halves between two i32 values with ``v_permlane16``."""
+    """Swap 16-lane halves between two i32 values with ``v_permlane16_swap``.
+
+    FlyDSL has no stable cross-lane swap, so this builds the raw ROCDL op and
+    unpacks its two-value LLVM struct."""
     swapped = rocdl.permlane16_swap(
         ir.Type.parse("!llvm.struct<(i32, i32)>"),
         x.ir_value(),
@@ -71,7 +76,10 @@ def permlane16_swap_i32(x, y):
 
 
 def opaque_i32(value):
-    """Hide a known i32 constant from LLVM without imposing a schedule barrier."""
+    """Hide a known i32 constant from LLVM without imposing a schedule barrier.
+
+    FlyDSL has no opaque-value expression, so this uses side-effect-free tied
+    asm."""
     return fx.Int32(
         llvm.inline_asm(
             T.i32,

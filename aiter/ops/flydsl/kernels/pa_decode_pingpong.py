@@ -6,13 +6,15 @@
 One CTA owns a task's full query block (``query_length * 16`` rows of one KV
 head) and streams 64-token K/V tiles into an LDS ring by async DMA. Its waves
 split the block into row blocks of ``M_TILES`` 16-row tiles and each tile's
-tokens into token slots of 16 or 32 tokens; wave ``w`` owns row block
+tokens into token slots of 16, 32 or 64 tokens; wave ``w`` owns row block
 ``w % ROW_BLOCKS`` and token slot ``w // ROW_BLOCKS``, so the waves sharing a
 SIMD work on the same rows. Each wave keeps its own online softmax, P stays in
 registers (the QK accumulator layout is PV's B operand), and the token slots
-merge through LDS at the end into the shared reducer's partial layout.
-Query lengths that do not fill the last row block pad it; padded rows are
-computed but never stored.
+merge through LDS at the end, into the shared reducer's partial layout or, for
+window and direct-output launches, into normalized output.
+Query lengths that do not fill the last row block pad it. Uniform padded rows
+are computed but never stored; varlen padded queries repeat the last valid one
+and the reducer drops them.
 """
 
 from functools import cache
@@ -26,18 +28,10 @@ from flydsl.expr.typing import T
 from .pa_decode.op_lds import PaDecodeLds
 from .pa_decode.traits import KV_COMPUTE_BLOCK, LOG2E, WAVE
 from .tensor_shim import buf_base_i64, buf_copy_store, buf_scalar_load, ptr_buf_tensor
-from .utils import (
-    afn_rcp_f32 as _rcp,
-)
-from .utils import (
-    pin_vector as _pin,
-)
-from .utils import (
-    uniform_i32 as _uni,
-)
-from .utils import (
-    uniform_i64 as _uni64,
-)
+from .utils import afn_rcp_f32 as _rcp
+from .utils import pin_vector as _pin
+from .utils import uniform_i32 as _uni
+from .utils import uniform_i64 as _uni64
 
 TILE = 64
 # Scores may exceed the row's reference max by 2**RESCALE_LOG2 before P is
@@ -308,10 +302,10 @@ def compile_pa_decode_pingpong(
 
         def dma_fire(addr, nbytes, voffs, copies, lds_off):
             # Raw LDS DMA: cdna4.BufferLoadAsyncLDS fixes the cache policy at 0
-            # and tracks completion by asyncmark, while the paged KV stream is
-            # non-temporal (aux 2) and its issuer groups wait on vmcnt. No copy
-            # atom exposes both that CPOL field and the partial-vmcnt schedule,
-            # so the byte offsets above intentionally remain explicit.
+            # and tracks completion by asyncmark, while the uniform route
+            # streams its paged KV non-temporally (aux 2, see dma_aux) and each
+            # issuer group waits for its own DMAs with vmcnt(0). No copy atom
+            # exposes that CPOL field, so the byte offsets above stay explicit.
             rs = fx.rocdl.get_buffer_rsrc(
                 fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nbytes)))
             )
@@ -994,8 +988,8 @@ def compile_pa_decode_pingpong(
             # Direct varlen output takes the unused key_scale slot.
             key_scale,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            # FlyDSL 0.5.0's target-features compile hint has no effect, so the
-            # kernel attribute sets it.
+            # FlyDSL has no LLVM target-features compile hint, so the kernel
+            # attribute sets it.
             value_attrs={
                 "llvm.target_features": ir.Attribute.parse(
                     '#llvm.target_features<["-packed-fp32-ops"]>'
@@ -1093,8 +1087,8 @@ def compile_pa_decode_pingpong(
             query_map,
             num_kv_heads,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            # FlyDSL 0.5.0's target-features compile hint has no effect, so the
-            # kernel attribute sets it.
+            # FlyDSL has no LLVM target-features compile hint, so the kernel
+            # attribute sets it.
             value_attrs={
                 "llvm.target_features": ir.Attribute.parse(
                     '#llvm.target_features<["-packed-fp32-ops"]>'
