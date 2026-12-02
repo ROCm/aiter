@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Decode-shaped native-MXFP8 GEMM on gfx1250 (MiniMax-M3 TP4 o_proj, N 6144 x K 2048).
+"""Decode-shaped native-MXFP8 GEMM on gfx1250.
 
 out[M, N] (bf16) = A[M, K] (e4m3, row-major, + row-major e8m0 per 32) x W[N, K]^T
 ((16, 16)-preshuffled e4m3 + 32x4-shuffled e8m0): the operands and output of
@@ -61,7 +61,8 @@ def decode_gemm_lds_bytes(tile_m, nb, kw, K=0, ks=1, atdm=0):
     return planes + (tile_m * (A_KC + A_PAD) * (K // ks // A_KC) if atdm else 0)
 
 
-def decode_gemm_config_error(N, K, tile_m, nb, ks, kw, wn, wdepth, atdm=0):
+def decode_gemm_config_error(N, K, tile_m, nb, ks, kw, wn, wdepth, atdm=0, kint=0):
+    del kint  # any K-step order is legal
     if K % (WMMA_K * ks * kw):
         return f"ks={ks} x kw={kw} must divide {K // WMMA_K} K steps"
     if N % (nb * 16):
@@ -74,8 +75,8 @@ def decode_gemm_config_error(N, K, tile_m, nb, ks, kw, wn, wdepth, atdm=0):
         return f"ks={ks}: a 2..16 cluster dividing tile_m"
     if kw * wn * WAVE > 1024:
         return "more than 32 waves"
-    if atdm and ((K // ks) % A_KC or kw * wn < (K // ks) // A_KC):
-        return f"TDM activation: whole {A_KC}-byte K chunks, one wave a chunk"
+    if atdm and (K // ks) % A_KC:
+        return f"TDM activation: whole {A_KC}-byte K chunks"
     if decode_gemm_lds_bytes(tile_m, nb, kw, K, ks, atdm) > 320 * 1024:
         return "LDS over 320 KB"
     if wdepth < 1:
@@ -112,6 +113,7 @@ def launch_mxfp8_decode_gemm(
     wdepth: Constexpr[int],
     wcpol: Constexpr[int] = 0,
     atdm: Constexpr[int] = 0,
+    kint: Constexpr[int] = 0,
 ):
     # atdm: the activation tile goes global -> LDS by TDM in the production gfx1250
     # GEMMs' descriptor form (no multicast, pipeline_fence), and the waves read
@@ -134,13 +136,14 @@ def launch_mxfp8_decode_gemm(
     A_ROW = A_KC + A_PAD
     A_STAGE = tile_m * A_ROW
     n_chunks = (K // ks) // A_KC
+    n_waves = kw * wn
     P_ROW = cols * 4 + P_PAD
     P_PLANE = tile_m * P_ROW
     U_ROW = cols // 4  # float4s of a tile row
     rpr = tile_m // ks  # rows a cluster rank reduces (ks > 1)
     kernel_name = (
         f"mxfp8_decode_gemm_gfx1250_n{N}_k{K}_t{tile_m}x{cols}_ks{ks}_w{kw}x{wn}_d{wdepth}"
-        f"{f'_c{wcpol}' if wcpol else ''}{'_at' if atdm else ''}"
+        f"{f'_c{wcpol}' if wcpol else ''}{'_at' if atdm else ''}{'_ki' if kint else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -167,7 +170,13 @@ def launch_mxfp8_decode_gemm(
         lane16 = lane % 16
         kgrp = lane // 16
         m0 = mgrp * tile_m
-        ks0 = kpart * steps + w_k * steps_w  # first global K step of the wave
+        ks_wg = kpart * steps  # first global K step of the workgroup
+
+        def wave_step(i):
+            """The wave's i-th K step inside the workgroup range: a contiguous run
+            of steps_w steps, or with kint every kw-th step from w_k, so the kw
+            waves read neighbouring 2 KB weight pieces at the same time."""
+            return i * kw + w_k if const_expr(kint) else w_k * steps_w + i
 
         arena = fx.SharedAllocator(static=False)
         arena.allocate(lds_bytes)
@@ -176,39 +185,41 @@ def launch_mxfp8_decode_gemm(
         lds_load_b128, lds_store_b128 = make_lds_copy_ops(128)
 
         if const_expr(atdm):
-            # Wave c < n_chunks moves activation chunk c ([tile_m, 512 B] of the
-            # workgroup's K range) into LDS rows of 512 + 16 B; rows past M are
-            # zero-filled, not fetched.
+            # Wave w moves activation chunks w, w + n_waves, ... ([tile_m, 512 B]
+            # of the workgroup's K range) into LDS rows of 512 + 16 B; rows past M
+            # are zero-filled, not fetched.
             gA_base = fx.recast_iter(fx.Int8, arg_a)
-            if wave < n_chunks:
-                c_off = fx.Int64(m0) * fx.Int64(i32_lda) + fx.Int64(
-                    kpart * (K // ks) + wave * A_KC
-                )
-                desc = tdm_ops.make_tensor_descriptor_2d(
-                    global_ptr=fx.Tensor(
-                        fx.make_view(
-                            fx.add_offset(gA_base, c_off),
-                            fx.make_layout((tile_m, A_KC), (A_KC, 1)),
-                        )
-                    ),
-                    lds_memref=fx.Tensor(
-                        fx.make_view(
-                            fx.add_offset(base_ptr, PLANES + wave * A_STAGE),
-                            fx.make_layout((tile_m, A_KC), (A_ROW, 1)),
-                        )
-                    ),
-                    global_offset=(0, 0),
-                    tensor_shape=(tile_m, A_KC),
-                    strides=(i32_lda, 1),
-                    tile_shape=(tile_m, A_KC),
-                    elem_bytes=1,
-                    pad_interval=A_KC,
-                    pad_amount=A_PAD,
-                    num_warps=1,
-                    workgroup_mask=0,
-                    oob_outer_bound=i32_m - m0,
-                )
-                tdm_ops.tensor_load_2d(desc)
+            for rnd in range_constexpr((n_chunks + n_waves - 1) // n_waves):
+                chunk = wave + rnd * n_waves
+                if chunk < n_chunks:
+                    c_off = fx.Int64(m0) * fx.Int64(i32_lda) + fx.Int64(
+                        kpart * (K // ks) + chunk * A_KC
+                    )
+                    desc = tdm_ops.make_tensor_descriptor_2d(
+                        global_ptr=fx.Tensor(
+                            fx.make_view(
+                                fx.add_offset(gA_base, c_off),
+                                fx.make_layout((tile_m, A_KC), (A_KC, 1)),
+                            )
+                        ),
+                        lds_memref=fx.Tensor(
+                            fx.make_view(
+                                fx.add_offset(base_ptr, PLANES + chunk * A_STAGE),
+                                fx.make_layout((tile_m, A_KC), (A_ROW, 1)),
+                            )
+                        ),
+                        global_offset=(0, 0),
+                        tensor_shape=(tile_m, A_KC),
+                        strides=(i32_lda, 1),
+                        tile_shape=(tile_m, A_KC),
+                        elem_bytes=1,
+                        pad_interval=A_KC,
+                        pad_amount=A_PAD,
+                        num_warps=1,
+                        workgroup_mask=0,
+                        oob_outer_bound=i32_m - m0,
+                    )
+                    tdm_ops.tensor_load_2d(desc)
 
         # Activation rows past M read zeros (buffer range); their outputs are dropped.
         a_buf = ptr_buf_tensor(
@@ -239,7 +250,7 @@ def launch_mxfp8_decode_gemm(
             return v01.shuffle(v23, list(range(16)))
 
         def load_step(i):
-            ksg = ks0 + i
+            ksg = ks_wg + wave_step(i)
             bfr = [
                 [
                     buf_copy_load(
@@ -273,7 +284,7 @@ def launch_mxfp8_decode_gemm(
             return bfr, sb, sa, afr
 
         def lds_a_frag(mi, i):
-            s_ = w_k * steps_w + i  # K step inside the workgroup range
+            s_ = wave_step(i)  # K step inside the workgroup range
             base = (
                 PLANES
                 + (s_ // 4) * A_STAGE
