@@ -62,6 +62,7 @@ from .kernels_common import create_llvm_ptr
 WAVES = 4  # a row; faster than one wave at every context measured (see the op)
 THREADS = WAVES * WAVE
 BLOCK = 128  # tokens a block
+BLOCK_SHIFT = BLOCK.bit_length() - 1
 KEY_LIVE = 1 << 48
 KEY_BITS = 49  # bit 48 down to bit 0
 COL_STEP = 4  # columns a lane takes a step (one 16 B copy)
@@ -170,7 +171,7 @@ def compile_index_select_decode(
         prefix = length - query_len
         causal_len = prefix + t + 1
         # (prefix + t + 128) // 128: never negative (seq_len >= 0, query_len < 128)
-        valid = (prefix + t + BLOCK) >> 7
+        valid = (prefix + t + BLOCK) >> BLOCK_SHIFT
         n = (valid < i32_max_block).select(valid, i32_max_block)
         local_start = n - i32_local
         local_start = (local_start < zero).select(zero, local_start)
@@ -256,6 +257,9 @@ def compile_index_select_decode(
                 lane_max = (k > lane_max).select(k, lane_max)
 
         # ---- 3. cut: the topk-th largest chunk maximum ---------------------
+        # Raw ballot (here and below): the lanes' predicate as a wave mask; raw
+        # mbcnt_lo (below): the mask's bits under each lane, its place in a
+        # compaction. fx has neither cross-lane operation.
         cut = fx.Int64(0)
         for bit in range_constexpr(KEY_BITS):
             probe = cut | fx.Int64(1 << (KEY_BITS - 1 - bit))
@@ -359,7 +363,9 @@ def compile_index_select_decode(
                 ] = blk
 
             if const_expr(emit):
-                self_blk = ((causal_len > zero).select(causal_len - 1, zero)) >> 7
+                self_blk = (
+                    (causal_len > zero).select(causal_len - 1, zero)
+                ) >> BLOCK_SHIFT
                 ok = (blk >= zero) & (blk <= self_blk)
                 if const_expr(PPB == 1):
                     ok = ok & (causal_len > zero)

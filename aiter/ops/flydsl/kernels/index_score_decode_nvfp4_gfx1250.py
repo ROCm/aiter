@@ -3,8 +3,8 @@
 
 """gfx1250 MiniMax-M3 lightning-indexer DECODE block scores over the NVFP4 index cache.
 
-Drop-in for ATOM's Triton ``_decode_index_score_transposed_kernel`` on the FP4
-index cache: for request b, its query row t (of ``query_len``), index head h and
+What ATOM's Triton ``_decode_index_score_transposed_kernel`` computes on the
+FP4 index cache: for request b, its query row t (of ``query_len``), index head h and
 128-token block blk,
 
     score[h, b * query_len + t, blk] =
@@ -40,9 +40,8 @@ and wave cover all 32 query rows; the four waves' partial maxima meet by LDS
 atomic max; after the loop one barrier, and each store instruction writes one
 row's consecutive blocks (coalesced).
 
-Ported from ATOM's indexer context-parallel scorer
-(``atom/model_ops/minimax_m3/indexer_cp_score_flydsl.py``), which scores one
-rank's shard of the blocks the same way; this is its one-GPU form.
+Ported from ATOM's indexer context-parallel scorer, which scores one rank's
+shard of the blocks the same way; this is its one-GPU form.
 """
 
 import functools
@@ -66,7 +65,9 @@ MAX_BLOCKS = 128  # blocks a workgroup owns at most (four block-table VGPRs)
 # maxima, inside the 64 KiB an LDS offset immediate reaches.
 RING = 4
 SLOT_PAYLOAD = 32 * 64  # a wave's quarter block: 32 key rows (16 B pieces swizzled)
-SLOT = SLOT_PAYLOAD + 32 * 8  # + their 32 scale rows
+SLOT_SCALES = 32 * 8  # and their 32 scale rows
+SLOT = SLOT_PAYLOAD + SLOT_SCALES
+PAGE_SHIFT = PAGE.bit_length() - 1
 RING_BYTES = WAVES * RING * SLOT
 PART = MAX_BLOCKS * MAX_ROWS  # maxima [block][row], combined by LDS atomic max
 QOP_LANE = 64  # LDS bytes of one lane's 16-dword B operand (16 B pieces swizzled)
@@ -243,6 +244,8 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                 incl = incl + (lane >= (1 << d)).select(up, zero)
             excl = first + incl - n_r
             hit = ok & (excl <= b) & (b < excl + n_r)
+            # Raw ballot: the lanes' predicate as a wave mask (fx has no
+            # cross-lane mask).
             hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(hit)))
             at = fx.Int32(fx.cttz(hits)) & (WAVE - 1)
 
@@ -285,7 +288,7 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
 
         # Blocks from `mid` on may hold keys at or past a row's cutoff.
         min_cutoff = length - ql + 1
-        first_masked = ((min_cutoff - PAGE) >> 7) + 1
+        first_masked = ((min_cutoff - PAGE) >> PAGE_SHIFT) + 1
         mid = (first_masked < zero).select(zero, first_masked)
         if nblk > zero:
             windows = load_windows(block_of)
@@ -323,13 +326,14 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
             # copy c of a quarter: lane's 16 B chunk 32 c + lane of the 2 KiB
             # (row (32 c + lane) // 4, 16 B piece lane % 4), pieces swizzled.
             cp_src = [
-                fx.Int64(wave * 2048 + c * 512 + lane * 16) for c in range_constexpr(4)
+                fx.Int64(wave * SLOT_PAYLOAD + c * (SLOT_PAYLOAD // 4) + lane * 16)
+                for c in range_constexpr(4)
             ]
             cp_dst = [
                 fx.Int64(_swz((c * 32 + lane) // 4, lane % 4))
                 for c in range_constexpr(4)
             ]
-            sc_src = fx.Int64(wave * 256 + lane * 8)
+            sc_src = fx.Int64(wave * SLOT_SCALES + lane * 8)
             sc_dst = fx.Int64(SLOT_PAYLOAD + lane * 8)
 
             def page_of(j):
