@@ -200,14 +200,14 @@ def test_supported_follows_the_table(heads):
 
 
 def candidate_configs(m, heads):
-    """Chain configs worth timing at m rows: one m-tile (or 64-row tiles past 96), ns 1
-    or 2 column splits, ks 2..4 K splits, the K-waves and staging of the TP4 rows."""
+    """Chain configs worth timing at m rows: one m-tile (or 64-row tiles past 96), ns 1,
+    2 or 4 column splits, ks 2..4 K splits (3 fills more CUs at many heads), 4 / 6 / 8
+    K-waves (the legal ones), TDM staging from 49 rows as the TP4 rows do."""
     from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import chain_config_error
 
     tiles = [t for t in (16, 32, 48, 64, 80, 96) if t >= m][:1] or [64]
     out = []
-    for tile_m, ns, ks in itertools.product(tiles, (1, 2, 4), (2, 3, 4)):
-        kw = 6 if tile_m <= 96 else 4
+    for tile_m, ns, ks, kw in itertools.product(tiles, (1, 2, 4), (2, 3, 4), (4, 6, 8)):
         astage = 2 if tile_m > 48 else 1
         for owner_keeps in (0, 1) if tile_m > 64 else (0,):
             cfg = (tile_m, ns, ks, kw, 1, 2, 2, astage, 1, owner_keeps)
