@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Gluon BF16/FP16 GEMM for gfx950, compute-bound variant.
+"""Compute-bound Gluon BF16/FP16 GEMM for gfx950, from ROCm/gfx950-gluon-tutorials (a16w16 v9).
 
-The kernel is the a16w16 v9 kernel of ROCm/gfx950-gluon-tutorials
-(kernels/gemm/intra_wave/a16w16). It splits each tile into four quadrants,
-keeps a 2-deep LDS pipeline and pins the accumulators to AGPRs. The wrapper
-launches it with the MFMA scheduler of Triton (``schedule_hint``).
+The wrapper launches it with the MFMA scheduler of Triton (``schedule_hint``).
 """
 
 import math
