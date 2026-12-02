@@ -412,6 +412,12 @@ def make_case(
                 # The 1x128 torch quant takes rows; routes keep their own scales.
                 x = x.reshape(-1, x.shape[-1])
             return torch_quant(x, quant_dtype=q_dtype)
+        if q_type == QuantType.per_1x128:
+            # One scale per row and 128 columns, as the block-scaled batch-1
+            # kernels round their BF16 activations.
+            groups = x.reshape(-1, x.shape[-1] // 128, 128)
+            xq, xs = aiter.pertoken_quant(groups, quant_dtype=q_dtype)
+            return xq.view_as(x), xs.view(*x.shape[:-1], -1)
         return x, torch.ones(1, dtype=torch.float32)
 
     def quantize_blocks(w):
@@ -741,6 +747,9 @@ def cross_config_cases(rows):
 # (token, model_dim, inter_dim, experts, topk, quant, activation, routing, config)
 # and optionally swiglu_limit.
 EDGE_CASES = [
+    # 128x128 weight block scales on the batch-1 kernels: two activation groups
+    # per Down row, and Gate/Up scale rows that differ between gate and up.
+    (1, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False:default:0"),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
     *(
         (

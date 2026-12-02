@@ -92,15 +92,30 @@ class Config:
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
             return "batch 1 uses the 16_16_16 config"
-        if problem.quant_type == "per_1x128":
-            # Block scales are folded once per 128 of K: only the prefill
-            # Gate/Up with BLOCK_K=128 and the default Down do that.
-            if not self.use_prefill or self.BLOCK_K != 128:
+        if problem.quant_type == "per_1x128" and self.use_prefill:
+            # Block scales are folded once per 128 of K: of the sorted pipelines
+            # only the prefill Gate/Up with BLOCK_K=128 and the default Down do.
+            if self.BLOCK_K != 128:
                 return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
             if self.down_path != "default":
                 return "per_1x128 requires the default Down path"
             if problem.inter_dim % 128 != 0 or problem.hidden_dim % 128 != 0:
                 return "per_1x128 requires hidden_dim and inter_dim divisible by 128"
+        elif problem.quant_type == "per_1x128":
+            # Without the prefill pipeline only the batch-1 kernels fold them.
+            if problem.batch != 1 and not self.use_batch1_algorithm:
+                return (
+                    "per_1x128 requires the prefill pipeline with BLOCK_K=128 "
+                    "or the batch-1 kernels"
+                )
+            if problem.inter_dim % 128 or problem.model_dim % 128:
+                return "per_1x128 block scales require dimensions divisible by 128"
+            # Down keeps each route's rounded row and its partial result in LDS.
+            chunks = -(-problem.inter_dim // (16 * 64)) * 64
+            groups = -(-problem.inter_dim // (128 * 4)) * 4
+            row = max(problem.inter_dim + 64, 2 * chunks)
+            if problem.topk * (4 * groups + 2 * row + 4 * 64) > 64 * 1024:
+                return "block-scaled batch-1 Down exceeds the 64 KiB LDS capacity"
         if self.down_path != "default":
             if self.BLOCK_M != 64:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
@@ -521,6 +536,10 @@ def _run_batch1(
     # Gate/Up zeroes the output itself when the output row matches its input row.
     fused_down_clear = problem.model_dim == problem.hidden_dim
     allocate_output = torch.empty if fused_down_clear else torch.zeros
+    if problem.quant_type == "per_1x128":
+        # The block-scaled Down stores every output row; it adds to nothing.
+        fused_down_clear = False
+        allocate_output = torch.empty
     cur_out = allocate_output(
         [problem.batch, problem.model_dim],
         dtype=hidden_states.dtype,
@@ -739,7 +758,7 @@ def run_flydsl_moe_gfx942(
         or doweight_stage1
     ):
         # Only per_1x128 gets here on a supported call: GELU and the stage-1
-        # routing weight are compiled variants of its prefill kernels alone.
+        # routing weight are compiled variants of its kernels alone.
         # Every other quant type passes the checks above as before.
         block_scale = (
             hidden_states.dtype == torch.bfloat16
@@ -778,6 +797,11 @@ def run_flydsl_moe_gfx942(
         if activation == ActivationType.Gelu:
             activation_str = "gelu"
             swiglu_limit = None  # GELU has no clamp
+        if not config.use_prefill and (
+            activation != ActivationType.Silu or swiglu_limit or doweight_stage1
+        ):
+            # The block-scaled batch-1 kernels run plain SiLU only.
+            raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:

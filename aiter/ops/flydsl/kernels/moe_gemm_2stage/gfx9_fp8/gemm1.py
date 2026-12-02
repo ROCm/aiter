@@ -73,6 +73,22 @@ def compile_moe_gemm1(
             sorted_lds: fx.Array[fx.Int32, 256, 16]
             c_reduce_lds: fx.Array[fx.Float32, c_reduce_lds_size, 16]
 
+    elif alg == "batch1" and weight_quant_type == "per_1x128":
+        c_reduce_lds_size = 16 * 64 * 4
+        assert N % 256 == 0, "block-scaled Gate/Up requires inter_dim divisible by 128"
+        a_scale_lds_size, a_lds_size = fxh.block_scale_lds_sizes(K, 256)
+
+        @fx.struct
+        class BlockScaleBuffers:
+            a_scale_lds: fx.Array[fx.Float32, a_scale_lds_size, 16]
+            a_lds: fx.Array[fx.BFloat16, a_lds_size, 16]
+
+        # The K loop reads the rounded row; the split-K reduction follows it.
+        @fx.union
+        class SharedStorage:
+            c_reduce_lds: fx.Array[fx.Float32, c_reduce_lds_size, 16]
+            a: BlockScaleBuffers
+
     elif alg == "batch1":
         c_reduce_lds_size = 16 * 64 * 4
 
@@ -886,12 +902,38 @@ def compile_moe_gemm1(
             # Rows at and past the count (CUDA-graph padding) run no route.
             num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
             expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        if const_expr(weight_quant_type == "per_1x128"):
+            lds = fx.SharedAllocator().allocate(SharedStorage)
+            lds.c_reduce_lds = lds.c_reduce_lds.peek()
+            lds.a = lds.a.peek()
+        else:
+            lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         contiguous_n = min(64, BLOCK_TILE_SIZE_N // 2)
 
         # Routing gives pad rows expert -1, which sorting would drop.
         if expert_id >= 0:
             arg_p_weight = _make_gateup_weight_view(p_weight, expert_id, contiguous_n)
+
+            block_scale = None
+            if const_expr(weight_quant_type == "per_1x128"):
+                # a1 takes its per-1x128 e4m3 rounding here, not in a quant launch.
+                fxh.block_quant_to_lds(
+                    arg_p_input, K, lds.a.a_scale_lds.ptr, lds.a.a_lds.ptr, tid, 256
+                )
+
+                def _gateup_scale_row(atom):
+                    # Tile columns: contiguous_n gate channels, then their up ones.
+                    is_up = (16 * atom) // contiguous_n
+                    column = fx.Int32(blk_n) * contiguous_n + (16 * atom) % contiguous_n
+                    return column // fxh.BLOCK_SCALE_K + is_up * (N // 256)
+
+                block_scale = fxh.BlockScale(
+                    lds.a.a_lds.ptr,
+                    lds.a.a_scale_lds.ptr,
+                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
+                    + expert_id * ((N // 128) * (K // 128)),
+                    _gateup_scale_row,
+                )
 
             c_frag = gemm_splitk(
                 BLOCK_TILE_SIZE_M,
@@ -903,6 +945,7 @@ def compile_moe_gemm1(
                 lds,
                 splitk_waves=4,
                 a_with_index=False,
+                block_scale=block_scale,
             )
 
             c_frag_bf16 = _apply_scale_gateup_bf16(
