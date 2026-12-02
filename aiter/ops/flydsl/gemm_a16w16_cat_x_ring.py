@@ -192,17 +192,16 @@ def _launch(
     ldc = out.stride(0) if m > 1 else n
     with torch.cuda.device(w.device):
         stream = torch.cuda.current_stream()
-        exe = compile_cat_ring(
-            n,
-            seg_k,
-            tune_mt or (m + 15) // 16,
-            ks,
-            r or _ring_depth(NSEG * seg_k // 64 // ks),
-            w.device.index,
-            layout=layout,
-        )
         _run_compiled(
-            exe,
+            compile_cat_ring.lazy(
+                n,
+                seg_k,
+                tune_mt or (m + 15) // 16,
+                ks,
+                r or _ring_depth(NSEG * seg_k // 64 // ks),
+                w.device,
+                layout=layout,
+            ),
             *ptrs,
             w.data_ptr(),
             workspace.data_ptr(),
