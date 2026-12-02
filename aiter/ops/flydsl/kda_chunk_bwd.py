@@ -119,11 +119,60 @@ def _dhu_wave_columns(n_states: int, bv: int, device) -> bool:
     """
     if _DHU_WCOL:
         return _DHU_WCOL == "1"
-    num_cus = torch.cuda.get_device_properties(device).multi_processor_count
-    return (V_DIM // bv) * n_states > num_cus
+    return (V_DIM // bv) * n_states > _num_cus(device)
 
 
 V_DIM = 128
+
+# AITER_KDA_FLYDSL_DHU_AUTO_BV=0 keeps DEFAULT_DHU_BV when neither the caller
+# nor the tuned configs set dhu_bv.
+_DHU_AUTO_BV = os.environ.get("AITER_KDA_FLYDSL_DHU_AUTO_BV", "1") == "1"
+# AITER_KDA_FLYDSL_CONC_REC=0 keeps fwd_h and dhu in sequence on one stream.
+_CONC_REC = os.environ.get("AITER_KDA_FLYDSL_CONC_REC", "1") == "1"
+# The side stream costs host time (one more dav launch, two cross-stream
+# waits; ~40 us per call on gfx950). It only pays once the recurrences are
+# long and the GPU, not the host, sets the call time (eager, gfx950, us,
+# sequenced -> concurrent: T4096 H12 692 -> 565, B2 T2048 H12 534 -> 482,
+# T2048 H16 429 -> 402, T2048 H12 396 -> 402, T2048 H8 348 -> 380,
+# B2 T1000 H12 340 -> 389, T1500 H12 342 -> 387).
+_CONC_MIN_CHUNKS = 32
+_CONC_MIN_ROWS = 32768
+_SIDE_STREAMS = {}
+
+
+@functools.cache
+def _num_cus(device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _auto_dhu_bv(n_states: int, device) -> int:
+    """The narrowest dhu V block whose grid still fits the CUs, else the default.
+
+    dhu is a serial walk over the chunks with one workgroup per CU; with few
+    states its grid leaves most CUs idle, and a narrower V block shortens each
+    chunk step on more CUs (kernel trace, gfx950, dhu us: B2 T4096 H12 299 at
+    bv = 64; whole call B2 T4096 H12 1072 -> 957, H16 1249 -> 1142, B1 T1000
+    H48 485 -> 463 with bv 16 / 16 / 32). The products are per V column: the
+    outputs do not depend on bv. Many states (H96: 192 programs at bv = 64)
+    keep 64.
+    """
+    for bv in (16, 32):
+        if (V_DIM // bv) * n_states <= _num_cus(device):
+            return bv
+    return DEFAULT_DHU_BV
+
+
+def _side_stream(device):
+    """A side stream and two reusable events (fork, join) for the device.
+    A wait takes the event's last record at enqueue time, so reuse is safe."""
+    key = torch.device(device).index
+    if key not in _SIDE_STREAMS:
+        _SIDE_STREAMS[key] = (
+            torch.cuda.Stream(device=device),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        )
+    return _SIDE_STREAMS[key]
 
 
 def _tuned_table():
@@ -502,8 +551,24 @@ def chunk_kda_bwd_flydsl_full(
         cu = ci = co = int32_dummy
     NBH = B * H
     cfg = tuned_config(N, T // N if varlen else T, H, varlen)
-    dhu_bv = dhu_bv or cfg.get("dhu_bv") or DEFAULT_DHU_BV
+    dhu_bv = (
+        dhu_bv
+        or cfg.get("dhu_bv")
+        or (_auto_dhu_bv(N * H, dev) if _DHU_AUTO_BV and _MFMA else DEFAULT_DHU_BV)
+    )
     fwd_h_bv = fwd_h_bv or cfg.get("fwd_h_bv")
+    # With few states fwd_h and dhu each leave most CUs idle, and they are
+    # independent (dhu reads dv, not v_new): fwd_h runs on a side stream next
+    # to dav's dv part and dhu, as Triton's fused fwd_h_dhu launch does, and
+    # dav's dA part follows once fwd_h is done. Same kernels and products.
+    conc = (
+        _CONC_REC
+        and _MFMA
+        and not (_CHECK or _PROFILE)
+        and (V // (fwd_h_bv or DEFAULT_FWD_H_BV) + V // dhu_bv) * N * H <= _num_cus(dev)
+        and (NT // N if varlen else NT) >= _CONC_MIN_CHUNKS
+        and B * T * H >= _CONC_MIN_ROWS
+    )
     chunk_delta_attn_fwd_prepare = _fwd_prepare_fn(prepare, cfg.get("prepare"))
     # No zero fill: every stage writes all valid rows of its chunks and reads
     # them under the chunk's valid-row mask, and varlen calls cover every token
@@ -542,32 +607,61 @@ def chunk_kda_bwd_flydsl_full(
         )
     timer.mark("fwd_prepare")
     _check("fwd_prepare (Triton)", q=qn, k=kn, g=gc, w=w, u=u, qg=qg, kg=kg, Akk=Akk)
-    h, v_new = kda_bwd_fwd_h_flydsl(
-        kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
-    )
-    _check("fwd_h", h=h, v_new=v_new)
-    timer.mark("fwd_h")
+    if conc:
+        side, fork, join = _side_stream(dev)
+        fork.record(stream)
+        side.wait_event(fork)
+        with torch.cuda.stream(side):
+            h, v_new = kda_bwd_fwd_h_flydsl(
+                kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
+            )
+            join.record(side)
+        h.record_stream(stream)
+        v_new.record_stream(stream)
+    else:
+        h, v_new = kda_bwd_fwd_h_flydsl(
+            kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
+        )
+        _check("fwd_h", h=h, v_new=v_new)
+        timer.mark("fwd_h")
     do = do.contiguous()
 
     dAqk = alloc(B, T, H, BT, **f32)
     dv = alloc(v.shape, device=dev, dtype=v.dtype)
-    _run_compiled(
-        (compile_dav_mfma if _MFMA else compile_dav)(H, v.dtype, Aqk.dtype, varlen),
-        v_new,
-        Aqk,
-        do,
-        dAqk,
-        dv,
-        cu,
-        ci,
-        T,
-        float(scale),
-        NT,
-        NBH,
-        stream,
-    )
-    _check("dav", dAqk=dAqk, dv=dv)
-    timer.mark("dav")
+    if conc:
+        _run_compiled(
+            compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, False, True),
+            dummy,
+            Aqk,
+            do,
+            dummy,
+            dv,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+        )
+    else:
+        _run_compiled(
+            (compile_dav_mfma if _MFMA else compile_dav)(H, v.dtype, Aqk.dtype, varlen),
+            v_new,
+            Aqk,
+            do,
+            dAqk,
+            dv,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+        )
+        _check("dav", dAqk=dAqk, dv=dv)
+        timer.mark("dav")
 
     dh = q.new_empty(B, NT, H, K, V)
     dh0 = (
@@ -622,6 +716,23 @@ def chunk_kda_bwd_flydsl_full(
     )
     _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
     timer.mark("dhu")
+    if conc:
+        stream.wait_event(join)
+        _run_compiled(
+            compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, True, False),
+            v_new,
+            Aqk,
+            do,
+            dAqk,
+            dummy,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+        )
 
     dq = alloc(B, T, H, K, **f32)
     dk = alloc(B, T, H, K, **f32)

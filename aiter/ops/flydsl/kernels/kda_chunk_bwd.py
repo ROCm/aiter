@@ -2053,9 +2053,20 @@ def compile_wy_dqkg_mfma(
 # ---------------------------------------------------------------------------
 @functools.cache
 def compile_dav_mfma(
-    H: int, v_dtype: torch.dtype, a_dtype: torch.dtype, varlen: bool = False
+    H: int,
+    v_dtype: torch.dtype,
+    a_dtype: torch.dtype,
+    varlen: bool = False,
+    compute_da: bool = True,
+    compute_dv: bool = True,
 ):
-    """``compile_dav`` on 16x16x16 bf16 MFMA; same arguments and launch."""
+    """``compile_dav`` on 16x16x16 bf16 MFMA; same arguments and launch.
+    ``compute_da`` / ``compute_dv`` select the outputs, as in Triton's
+    ``chunk_delta_attn_bwd_kernel_dav``: dv does not read ``vnew``, so it can
+    run before fwd_h has finished (the other output's pointer is unused).
+    Either output alone is the same products as both together, bit for bit.
+    """
+    assert compute_da or compute_dv
     VN = _num(v_dtype)
     AN = _num(a_dtype)
     BF = fx.BFloat16
@@ -2101,25 +2112,30 @@ def compile_dav_mfma(
         c_tile = fx.make_view(fx.get_iter(s_c), fx.make_layout((BT, 64), (LDC, 1)))
         mma = _Mma(tid)
 
-        _stage(do_v, H * V, s_do, LDK, BT, V, nvalid, tid, VN, BF)
-        _stage(do_v, H * V, s_doT, LDT, BT, V, nvalid, tid, VN, BF, transpose=True)
-        _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF)
-        # amT[s][t] = A[t, s] for t >= s (Aqk's upper triangle is never written).
-        # 16-byte row loads; the transposed LDS writes walk 8 x 8 blocks.
-        a_vec = 8 if AN is fx.BFloat16 else 4
-        a_cv = BT // a_vec
-        a3 = _view3(A, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, AN)
-        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), AN)
-        for e in range_constexpr(BT * a_cv // NUM_THREADS):
-            t, cvi = _tcoord(tid + e * NUM_THREADS, BT, a_cv)
-            ok_t = t < nvalid
-            vals = _load_vec(
-                a_atom, fx.slice(a3, (_sel(ok_t, t, 0), cvi, None)), a_vec, AN
-            )
-            for p in range_constexpr(a_vec):
-                s = cvi * a_vec + p
-                x = vals[p] if AN is fx.Float32 else vals[p].to(fx.Float32)
-                lds_st(s_amT, s * LDT + t, _sel(ok_t & (t >= s), x, _zero()), BF)
+        if const_expr(compute_da):
+            _stage(do_v, H * V, s_do, LDK, BT, V, nvalid, tid, VN, BF)
+        if const_expr(compute_dv):
+            _stage(do_v, H * V, s_doT, LDT, BT, V, nvalid, tid, VN, BF, transpose=True)
+        if const_expr(compute_da):
+            _stage(vn_v, V, s_vn, LDK, BT, V, nvalid, tid, VN, BF)
+        if const_expr(compute_dv):
+            # amT[s][t] = A[t, s] for t >= s (Aqk's upper triangle is never
+            # written). 16-byte row loads; the transposed LDS writes walk 8 x 8
+            # blocks.
+            a_vec = 8 if AN is fx.BFloat16 else 4
+            a_cv = BT // a_vec
+            a3 = _view3(A, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, AN)
+            a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), AN)
+            for e in range_constexpr(BT * a_cv // NUM_THREADS):
+                t, cvi = _tcoord(tid + e * NUM_THREADS, BT, a_cv)
+                ok_t = t < nvalid
+                vals = _load_vec(
+                    a_atom, fx.slice(a3, (_sel(ok_t, t, 0), cvi, None)), a_vec, AN
+                )
+                for p in range_constexpr(a_vec):
+                    s = cvi * a_vec + p
+                    x = vals[p] if AN is fx.Float32 else vals[p].to(fx.Float32)
+                    lds_st(s_amT, s * LDT + t, _sel(ok_t & (t >= s), x, _zero()), BF)
         gpu.barrier()
 
         # Row r, 16 contiguous columns from seg * 16: 16-byte global stores.
@@ -2132,37 +2148,44 @@ def compile_dav_mfma(
             gpu.barrier()
             return out
 
-        acc = mma.acc(c_tile)
-        mma.gemm(acc, s_do, LDK, s_vn, LDK, 64, V)
-        b_da = to_regs(acc)
-        acc_dv = []
-        for half in range_constexpr(2):
+        b_da = []
+        if const_expr(compute_da):
             acc = mma.acc(c_tile)
-            mma.gemm(
-                acc,
-                s_amT,
-                LDT,
-                _offset_view(s_doT, half * 64 * LDT, 64 * LDT),
-                LDT,
-                64,
-                BT,
-            )
-            acc_dv.append(to_regs(acc))
-        if r < nvalid:
-            da3 = _view3(dA, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, fx.Float32)
-            _stv(
-                da3,
-                r,
-                c0,
-                [
-                    _sel(c0 + e <= r, b_da[e] * scale, _zero())
-                    for e in range_constexpr(16)
-                ],
-                fx.Float32,
-            )
-            dv3 = _view3(dv, (tok * H + fx.Int64(h)) * V, BT, H * V, V, VN)
+            mma.gemm(acc, s_do, LDK, s_vn, LDK, 64, V)
+            b_da = to_regs(acc)
+        acc_dv = []
+        if const_expr(compute_dv):
             for half in range_constexpr(2):
-                _stv(dv3, r, half * 64 + c0, acc_dv[half], VN)
+                acc = mma.acc(c_tile)
+                mma.gemm(
+                    acc,
+                    s_amT,
+                    LDT,
+                    _offset_view(s_doT, half * 64 * LDT, 64 * LDT),
+                    LDT,
+                    64,
+                    BT,
+                )
+                acc_dv.append(to_regs(acc))
+        if r < nvalid:
+            if const_expr(compute_da):
+                da3 = _view3(
+                    dA, (tok * H + fx.Int64(h)) * BT, BT, H * BT, BT, fx.Float32
+                )
+                _stv(
+                    da3,
+                    r,
+                    c0,
+                    [
+                        _sel(c0 + e <= r, b_da[e] * scale, _zero())
+                        for e in range_constexpr(16)
+                    ],
+                    fx.Float32,
+                )
+            if const_expr(compute_dv):
+                dv3 = _view3(dv, (tok * H + fx.Int64(h)) * V, BT, H * V, V, VN)
+                for half in range_constexpr(2):
+                    _stv(dv3, r, half * 64 + c0, acc_dv[half], VN)
 
     @flyc.jit
     def launch(
