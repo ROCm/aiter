@@ -29,8 +29,8 @@ from flydsl.expr import const_expr, range_constexpr
 
 from .communication_ops_utils import (
     _to_ptr_global,
-    load_i32_global_agent,
     spin_until_ge_i64,
+    spin_until_reached_i32_agent,
 )
 from .pre_attention_monokernel_quant import THREADS, make_row_quantize
 from .qk_prep import HEAD_DIM
@@ -65,18 +65,6 @@ FACTORS = 64
 
 def _align(value, to=256):
     return (value + to - 1) // to * to
-
-
-@flyc.jit
-def _spin_until_reached(addr_i64, target):
-    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``. The
-    counters are never reset and wrap at 2**32 as ``target`` does, so the wait compares
-    their difference, which stays within 2**31 of the target."""
-    target = fx.Int32(target)
-    cur = fx.Int32(load_i32_global_agent(addr_i64))
-    while cur - target < fx.Int32(0):
-        fx.rocdl.s_sleep(1)
-        cur = fx.Int32(load_i32_global_agent(addr_i64))
 
 
 def _head_chunks(table, base, count):
@@ -284,7 +272,7 @@ def make_hooks(
             counters,
         ) = unpack(role, args)
         if tid == 0:
-            _spin_until_reached(aux + role * 4, gen * blocks_per_role)
+            spin_until_reached_i32_agent(aux + role * 4, gen * blocks_per_role)
         fx.barrier()
         fx.memory_fence(
             ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -365,7 +353,7 @@ def make_hooks(
             if const_expr(tile_amax):
                 # The tile hooks' atomics land before each block is counted.
                 if tid == 0:
-                    _spin_until_reached(aux + role * 4, gen * blocks_per_role)
+                    spin_until_reached_i32_agent(aux + role * 4, gen * blocks_per_role)
                 fx.barrier()
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Acquire,
@@ -373,7 +361,7 @@ def make_hooks(
                 )
             else:
                 if tid == 0:
-                    _spin_until_reached(counters + AMAXED, gen * workgroups)
+                    spin_until_reached_i32_agent(counters + AMAXED, gen * workgroups)
                 fx.barrier()
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Acquire,
@@ -496,7 +484,7 @@ def make_hooks(
             counters,
         ) = unpack(role, args)
         if tid == 0:
-            _spin_until_reached(aux + role * 4, gen * blocks_per_role)
+            spin_until_reached_i32_agent(aux + role * 4, gen * blocks_per_role)
         fx.barrier()
         fx.memory_fence(
             ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -531,7 +519,7 @@ def make_hooks(
             count(own + ctl + PC_COUNT)
         if bid == coord:
             if tid == 0:
-                _spin_until_reached(own + ctl + PC_COUNT, gen * workgroups)
+                spin_until_reached_i32_agent(own + ctl + PC_COUNT, gen * workgroups)
             fx.barrier()
             if tid < world:
                 peer = tid
@@ -606,7 +594,7 @@ def make_hooks(
         kind = kinds[role]
         if const_expr(kind != "block"):
             if tid == 0:
-                _spin_until_reached(counters + READY, gen)
+                spin_until_reached_i32_agent(counters + READY, gen)
             fx.barrier()
             fx.memory_fence(
                 ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent
@@ -632,7 +620,7 @@ def make_hooks(
         # Workgroups go to the XCDs round robin, so the last xcds cover every L2.
         if bid >= workgroups - xcds:
             if tid == 0:
-                _spin_until_reached(counters + DONE, gen * workgroups)
+                spin_until_reached_i32_agent(counters + DONE, gen * workgroups)
                 # Every row is in some L2: write this XCD's back for the copy engines.
                 fx.memory_fence(
                     ordering=fx.AtomicOrdering.Release,
@@ -662,7 +650,7 @@ def make_hooks(
         sdma = cco.DevComm(dc).sdma()
         if bid == coord:
             if tid == 0:
-                _spin_until_reached(counters + FLUSHED, gen * xcds)
+                spin_until_reached_i32_agent(counters + FLUSHED, gen * xcds)
             fx.barrier()
             if tid < world:
                 peer = tid
