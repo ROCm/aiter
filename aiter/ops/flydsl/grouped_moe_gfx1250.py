@@ -1018,6 +1018,40 @@ def _grouped_a8w4_tdm_moe(
     _ep_nvt = None
     _fuse_ep_route_quant = False
     ep_rowmap = None
+    _is_fp4 = data_format == "fp4"
+    _quant_mode = "fp4" if _is_fp4 else "fp8"
+    _a_is_fp4 = 1 if _is_fp4 else 0
+
+    # Bound once, because the quant pass below rebinds a1_scale to the
+    # PRESHUFFLED GROUPED scale. Both are uint8 and both have a plausible
+    # shape, so nothing downstream could tell which one it was handed.
+    src_a1_scale = a1_scale
+    if src_a1_scale is not None and src_a1_scale.dtype == torch.float8_e8m0fnu:
+        # MoRI preserves the typed E8M0 scale from the sender. FlyDSL reads
+        # exponent bytes; reinterpret their storage without converting values.
+        src_a1_scale = src_a1_scale.view(torch.uint8)
+
+    # Pre-quantized activation: an MX payload plus its e8m0 row is what a
+    # quantizing EP dispatch delivers, and it is also aiter's standing meaning
+    # for this pair.
+    _prequantized = src_a1_scale is not None and hidden_states.dtype in (
+        dtypes.fp8,
+        torch.uint8,
+        dtypes.fp4x2,
+    )
+    # Local quant instead writes one compact row-major row per token and rebuilds
+    # the interleaved layout gemm1 reads in a second pass, so neither write lands
+    # 4 B per cache line. A compact plan drives the GEMM off recv rows and passes
+    # dummy topk_ids, so its token count cannot size a per-token scale buffer.
+    _compact_ascale = (
+        not _compact
+        and not _prequantized
+        and not a_preshuffled
+        and not _is_ep
+        and _use_fused_quant_preshuffle(
+            model_dim, wmma_rep, _quant_mode, token_num, topk
+        )
+    )
     # Small TP batches: one workgroup counts, scans and remaps every route, in
     # place of the counter fill, route and psum-remap launches. By default the
     # activation quant does this itself (_fuse_tp_route_quant below); otherwise
@@ -1179,40 +1213,6 @@ def _grouped_a8w4_tdm_moe(
                 "max_tok": int(stage2_scatter.max_tokens_per_rank),
                 "slot_stride": int(stage2_scatter.max_tokens_per_rank) * int(topk),
             }
-    _is_fp4 = data_format == "fp4"
-    _quant_mode = "fp4" if _is_fp4 else "fp8"
-    _a_is_fp4 = 1 if _is_fp4 else 0
-
-    # Bound once, because the quant pass below rebinds a1_scale to the
-    # PRESHUFFLED GROUPED scale. Both are uint8 and both have a plausible
-    # shape, so nothing downstream could tell which one it was handed.
-    src_a1_scale = a1_scale
-    if src_a1_scale is not None and src_a1_scale.dtype == torch.float8_e8m0fnu:
-        # MoRI preserves the typed E8M0 scale from the sender. FlyDSL reads
-        # exponent bytes; reinterpret their storage without converting values.
-        src_a1_scale = src_a1_scale.view(torch.uint8)
-
-    # Pre-quantized activation: an MX payload plus its e8m0 row is what a
-    # quantizing EP dispatch delivers, and it is also aiter's standing meaning
-    # for this pair.
-    _prequantized = src_a1_scale is not None and hidden_states.dtype in (
-        dtypes.fp8,
-        torch.uint8,
-        dtypes.fp4x2,
-    )
-    # Local quant instead writes one compact row-major row per token and rebuilds
-    # the interleaved layout gemm1 reads in a second pass, so neither write lands
-    # 4 B per cache line. A compact plan drives the GEMM off recv rows and passes
-    # dummy topk_ids, so its token count cannot size a per-token scale buffer.
-    _compact_ascale = (
-        not _compact
-        and not _prequantized
-        and not a_preshuffled
-        and _ep_nvr is None
-        and _use_fused_quant_preshuffle(
-            model_dim, wmma_rep, _quant_mode, token_num, topk
-        )
-    )
     # The fused TP route then rides the activation quant: each quant workgroup
     # re-derives the counts and prefix in LDS, so the route launch disappears
     # without a grid-wide wait. bf16 in, no A-preshuffle, and not the batches

@@ -128,24 +128,13 @@ class _EpPsumScanStorage:
 TP_ROUTE_MAX_EXPERTS = BLOCK_THREADS
 # Most routes one quant block owns: a token-multidest block of 8 tokens, topk 8.
 TP_ROUTE_MAX_OWN = 64
-# Ids per thread every TP route build loads at least: 8 x 256 threads cover the
-# 2048 routes the grouped MoE hands it, so one build serves every batch instead
-# of one per power-of-two bucket of routes.
-TP_ROUTE_MIN_SLOTS = 8
-# Most routes a TP route build takes: the TP_ROUTE_MIN_SLOTS build. The wrapper
-# refuses more, so the build never needs more id slots.
-TP_ROUTE_MAX_NUMEL = TP_ROUTE_MIN_SLOTS * BLOCK_THREADS
-
-
-def tp_route_slots(numel: int) -> int:
-    """``tp_route_slots`` for ``numel`` routes (at most TP_ROUTE_MAX_NUMEL):
-    ids each thread of the block loads. Always TP_ROUTE_MIN_SLOTS, so the batch
-    is not part of the compile key. A slot wholly past ``numel`` skips its
-    load; in the last partly used slot, threads past ``numel`` load the last id
-    and count nothing."""
-    if numel > TP_ROUTE_MAX_NUMEL:
-        raise ValueError(f"TP route takes at most {TP_ROUTE_MAX_NUMEL} routes")
-    return TP_ROUTE_MIN_SLOTS
+# Ids per thread a TP route build loads: 8 x 256 threads cover the 2048 routes
+# the grouped MoE hands it, so one build serves every batch. A slot wholly past
+# ``numel`` skips its load; in the last partly used slot, threads past ``numel``
+# load the last id and count nothing.
+TP_ROUTE_SLOTS = 8
+# Most routes a TP route build takes; the wrapper refuses more.
+TP_ROUTE_MAX_NUMEL = TP_ROUTE_SLOTS * BLOCK_THREADS
 
 
 @fx.struct

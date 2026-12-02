@@ -3814,9 +3814,6 @@ def flydsl_moe_fused_quant_preshuffle(
 
     wave_size = get_warp_size()
     warps_per_block = 256 // wave_size
-    if tp_route_params is not None and topids_to_rows is None:
-        # The row-indexed branch would leave the route outputs unwritten.
-        raise ValueError("tp_route_params needs the route-indexed quant")
     if topids_to_rows is not None:
         topids_to_rows_i32 = topids_to_rows.to(
             device=device, dtype=torch.int32
@@ -3831,7 +3828,7 @@ def flydsl_moe_fused_quant_preshuffle(
             from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
                 TP_ROUTE_MAX_EXPERTS,
                 TP_ROUTE_MAX_NUMEL,
-                tp_route_slots,
+                TP_ROUTE_SLOTS,
             )
 
             tp_experts = int(tp_route_params["experts"])
@@ -3893,7 +3890,7 @@ def flydsl_moe_fused_quant_preshuffle(
                     f"elements on {device}, and {n_rows} >= numel + "
                     "min(experts, numel) * (tile_m - 1) grouped rows"
                 )
-            tp_slots = tp_route_slots(numel)
+            tp_slots = TP_ROUTE_SLOTS
         if fuse_ep_psum:
             if int(ep_psum_params["experts"]) > 256:
                 raise ValueError(
@@ -4119,6 +4116,9 @@ def flydsl_moe_fused_quant_preshuffle(
         )
         return out_payload, out_scale
 
+    if tp_route_params is not None:
+        # This row-indexed kernel would leave the route outputs unwritten.
+        raise ValueError("tp_route_params needs the route-indexed quant")
     grid_blocks = (n_rows + warps_per_block - 1) // warps_per_block
 
     launch = _get_compiled_fused_quant_preshuffle(
