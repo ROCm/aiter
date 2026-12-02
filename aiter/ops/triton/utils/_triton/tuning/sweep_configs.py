@@ -186,7 +186,7 @@ def print_plan(plan_, shape):
         print(f"  {key}: {values}" + ("  (pinned)" if key in plan_["pinned"] else ""))
     if plan_.get("bound"):
         print(
-            f"  {plan_['bound']} bound: the space.py {plan_['bound']}-bound rules apply"
+            f"  {plan_['bound']} bound (space.bound_class): its rules in space.py apply"
         )
     if plan_["oversized_tiles_allowed"]:
         print(

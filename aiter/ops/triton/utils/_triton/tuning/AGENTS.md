@@ -35,17 +35,13 @@ here. Update this file in the same change as any behaviour change.
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
    gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
-   The shape filters also apply the compute-bound rules: `bound_class` compares the shape's
-   arithmetic intensity with the arch's ridge point (`PEAKS`, `RIDGE_MARGIN` 2); only a shape
-   clearly above it is compute bound, and only then are tiles, num_warps, waves_per_eu and
-   NUM_KSPLIT narrowed (the `COMPUTE_BOUND_*` constants). A memory-bound shape sweeps num_warps
-   up to `MEMORY_BOUND_MAX_NUM_WARPS` (4), drops the shallow NUM_BUFFERS of
-   `MEMORY_BOUND_DROP_BUFFERS` (K tiles of one split: 4 or more drops NUM_BUFFERS 2),
-   and keeps only the
-   configs with `num_tiles` >= min(`MIN_TILES`, the most tiles any of its configs has); this
-   runs after the other rules, so it never empties a space. A shape near the ridge keeps the
-   full space. BLOCK_SIZE_K is capped at the logical K: the fp4
-   kernels count it in elements too. kpack is pinned outside gfx942.
+   `bound_class` classifies only clear cases (`PEAKS`, `RIDGE_MARGIN` 2), and only a classified
+   shape is narrowed further: compute bound by the `COMPUTE_BOUND_*` constants in the shape
+   filters, memory bound by the `MEMORY_BOUND_*` constants (num_warps in the shape filters,
+   `should_skip_shallow_buffers` per config, and the `num_tiles` rule last, so that it never
+   empties a space). A shape near the ridge keeps the full space. Change these rules only
+   together with the README table. BLOCK_SIZE_K is capped at the logical K: the fp4 kernels
+   count it in elements too. kpack is pinned outside gfx942.
 4. Results always install into the plain folder, `resolve_config_dir(..., cu_num=None)`, or with
    `--cu-dir` into the `<cu_num>cu/` tree of the device's CU count (`space.config_tree`), which
    must already have its own `DEFAULT.json`; the tuner never writes one. No export directory, no

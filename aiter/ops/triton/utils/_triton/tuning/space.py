@@ -60,29 +60,26 @@ TRITON_ONLY_KEYS = {"matrix_instr_nonkdim", "kpack"}
 # spec.vector_tiles sweeps them.
 MIN_DOT_TILE = 8
 
-# Dense peaks per arch: HBM TB/s and TFLOPS by operand width in bits. They set the ridge point
-# (FLOPs per byte) that classifies a shape as compute bound or memory bound.
+# Dense peaks per arch: HBM TB/s, and TFLOPS per operand width in bits. They give the ridge point
+# (FLOPs per byte) that bound_class compares a shape's arithmetic intensity with.
 PEAKS = {
     "gfx1250": {"hbm_tbps": 17.0, "tflops": {16: 2000.0, 8: 6000.0, 4: 12000.0}},
     "gfx950": {"hbm_tbps": 8.0, "tflops": {16: 2500.0, 8: 5000.0, 4: 10000.0}},
     "gfx942": {"hbm_tbps": 5.3, "tflops": {16: 1307.0, 8: 2615.0}},
 }
-# Only the clear cases are classified: compute bound at RIDGE_MARGIN x the ridge or more,
-# memory bound at 1 / RIDGE_MARGIN of it or less. A shape near the ridge keeps the full space.
+# Only clear cases are classified: compute bound at RIDGE_MARGIN x the ridge or more, memory
+# bound at 1 / RIDGE_MARGIN of it or less. A shape between the two keeps the full space.
 RIDGE_MARGIN = 2.0
-# What a compute-bound shape sweeps: large tiles, 4 or 8 warps, low waves_per_eu, no split-K.
+# A compute-bound shape sweeps large tiles, 4 or 8 warps, low waves_per_eu and no split-K.
 COMPUTE_BOUND_MIN_BLOCK_MN = 128
 COMPUTE_BOUND_MIN_BLOCK_K = 32
 COMPUTE_BOUND_NUM_WARPS = (4, 8)
 COMPUTE_BOUND_MAX_WAVES_PER_EU = 2
-# A memory-bound shape keeps only configs with at least this many output tiles (num_tiles), or
-# with the most tiles any of its configs has when the shape cannot reach this many.
-MIN_TILES = 64
-# The largest num_warps a memory-bound shape sweeps.
+# A memory-bound shape sweeps at most 4 warps, NUM_BUFFERS 2 only for a short K loop of one
+# split, and only configs with enough output tiles (num_tiles) to spread the reads over the GPU.
 MEMORY_BOUND_MAX_NUM_WARPS = 4
-# (K tiles of one split at least, NUM_BUFFERS dropped): with enough K steps a memory-bound shape
-# does not sweep the shallow pipelines.
-MEMORY_BOUND_DROP_BUFFERS = ((4, 2),)
+MEMORY_BOUND_MAX_K_TILES_2_BUFFERS = 3
+MEMORY_BOUND_MIN_TILES = 64
 
 
 class UnknownConfigKey(Exception):
@@ -148,10 +145,10 @@ def bound_class(spec, shape, arch):
     """'compute' or 'memory' for a shape far from the ridge point, else None.
 
     Arithmetic intensity is the GEMM FLOPs over the bytes of A, B (at the kernel's element
-    widths, spec.bits) and a 16-bit C. The peak TFLOPS is the one of the wider operand; for an
-    unknown arch or width the shape is not classified.
+    widths, spec.bits) and a 16-bit C. The peak is the one of the wider operand. A shape on an
+    arch or width without a peak is not classified.
     """
-    peaks = PEAKS.get(arch.removesuffix("-strict"))
+    peaks = PEAKS.get(arch.removesuffix("-strict"))  # gfx1250-strict is the same chip
     width = max(spec.bits)
     if peaks is None or width not in peaks["tflops"]:
         return None
@@ -185,7 +182,7 @@ def candidate_values(spec, backend, arch, keys, defaults, default_path):
         gluon_never_reads = backend == "gluon" and (
             key in spec.gluon_ignored_keys or name in TRITON_ONLY_KEYS
         )
-        # kpack has an effect on gfx942 only: Triton ignores it on gfx950, gfx1250 has none
+        # kpack changes the kernel on gfx942 only: Triton ignores it on gfx950 and gfx1250
         kpack_no_effect = name == "kpack" and arch != "gfx942"
         if gluon_never_reads or kpack_no_effect:
             candidates = [
@@ -201,10 +198,10 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles, bound):
     """Drop values the shape makes pointless; always keep at least one.
 
     Block sizes above the next power of two of their dimension are dropped unless
-    allow_oversized_tiles (K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
-    elements). NUM_KSPLIT values that do not divide K are always dropped. A compute-bound shape
-    (bound_class) keeps only large tiles, 4 or 8 warps, low waves_per_eu and no split-K; a
-    memory-bound shape keeps at most MEMORY_BOUND_MAX_NUM_WARPS warps.
+    allow_oversized_tiles. K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
+    elements. NUM_KSPLIT values that do not divide K are always dropped. bound is bound_class:
+    a compute-bound shape keeps only large tiles, 4 or 8 warps, low waves_per_eu and no
+    split-K; a memory-bound shape keeps at most MEMORY_BOUND_MAX_NUM_WARPS warps.
     """
     name = ALIASES.get(key, key)
     M, N, K = shape["M"], shape["N"], shape["K"]
@@ -230,8 +227,9 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles, bound):
                 if name == "BLOCK_SIZE_K"
                 else COMPUTE_BOUND_MIN_BLOCK_MN
             )
-            # never above the largest tile the dimension allows
-            smallest = min(smallest, max(kept or values))
+            smallest = min(
+                smallest, max(kept or values)
+            )  # a small dimension keeps its largest tile
             kept = [v for v in kept if v >= smallest]
     elif name == "num_warps" and compute_bound:
         kept = [v for v in values if v in COMPUTE_BOUND_NUM_WARPS]
@@ -324,23 +322,17 @@ def exceeds_lds(config, spec, arch, backend):
     return buffers * tile_bytes > _LDS_CAP_BYTES.get(arch, 64 * 1024)
 
 
-def shallow_buffers(shape, config):
-    """True when a memory-bound config pipelines too few buffers for its K steps
-    (MEMORY_BOUND_DROP_BUFFERS)."""
-    num_buffers = config.get("NUM_BUFFERS")
+def should_skip_shallow_buffers(shape, config):
+    """Memory-bound rule: NUM_BUFFERS 2 only when one split has a short K loop. True = reject."""
     block_k = config.get("BLOCK_SIZE_K", config.get("BLOCK_K"))
-    if num_buffers is None or block_k is None:
+    if config.get("NUM_BUFFERS") != 2 or block_k is None:
         return False
     k_tiles = cdiv(cdiv(shape["K"], config.get("NUM_KSPLIT", 1)), block_k)
-    return any(
-        k_tiles >= min_k_tiles and num_buffers == dropped
-        for min_k_tiles, dropped in MEMORY_BOUND_DROP_BUFFERS
-    )
+    return k_tiles > MEMORY_BOUND_MAX_K_TILES_2_BUFFERS
 
 
 def num_tiles(shape, config):
-    """Output tiles the launch works on: M tiles x N tiles x K splits (one per CTA without
-    persistence)."""
+    """Output tiles of the launch: M tiles x N tiles x K splits (x batch)."""
     block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M", 1))
     block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N", 1))
     tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n)
@@ -367,7 +359,14 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
 
     def prune(candidate_lists):
         configs = []
-        skipped = {"generic rules": 0, "LDS": 0, "registers": 0, "kernel rules": 0}
+        skipped = {
+            "generic rules": 0,
+            "LDS": 0,
+            "registers": 0,
+            "kernel rules": 0,
+            "shallow NUM_BUFFERS": 0,
+            "too few tiles": 0,
+        }
         for combination in itertools.product(*candidate_lists.values()):
             config = dict(zip(keys, combination))
             if should_skip_generic(shape, config, backend):
@@ -382,16 +381,16 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
             if kernel_should_skip is not None and kernel_should_skip(config):
                 skipped["kernel rules"] += 1
                 continue
-            if bound == "memory" and shallow_buffers(shape, config):
-                skipped["shallow NUM_BUFFERS"] = (
-                    skipped.get("shallow NUM_BUFFERS", 0) + 1
-                )
+            if bound == "memory" and should_skip_shallow_buffers(shape, config):
+                skipped["shallow NUM_BUFFERS"] += 1
                 continue
             configs.append(config)
         if bound == "memory" and configs:
-            # enough tiles to spread the reads over the GPU: MIN_TILES, or as many as any
-            # config that passed the rules above has when the shape cannot reach that
-            need = min(MIN_TILES, max(num_tiles(shape, c) for c in configs))
+            # MEMORY_BOUND_MIN_TILES, or the most tiles a config has when the shape cannot reach
+            # that many: it runs last, so it never empties the space
+            need = min(
+                MEMORY_BOUND_MIN_TILES, max(num_tiles(shape, c) for c in configs)
+            )
             kept = [c for c in configs if num_tiles(shape, c) >= need]
             skipped["too few tiles"] = len(configs) - len(kept)
             configs = kept

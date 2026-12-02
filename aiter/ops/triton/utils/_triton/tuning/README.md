@@ -71,25 +71,34 @@ and the kernel's own `should_skip(config)` in `kernels.py` (what the kernel asse
 counts its wrapper clamps so they would only repeat another candidate). Every rule returns True
 to reject. If the kernel rejects every tile that fits the shape (a kernel that needs 64-row tiles
 at M=16), block sizes above the shape are allowed for that M and the plan says so.
-Each shape is also classified against the arch's ridge point (`bound_class` in `space.py`):
-arithmetic intensity, GEMM FLOPs / (A + B bytes at the kernel's element widths + a 16-bit C),
-against peak TFLOPS of the wider operand / HBM TB/s (`PEAKS`). Only clear cases count: compute
-bound at `RIDGE_MARGIN` (2) x the ridge or more, memory bound at half of it or less; a shape near
-the ridge keeps the full space. A compute-bound shape sweeps only BLOCK_SIZE_M/N of 128 or more,
-BLOCK_SIZE_K of 32 or more (never above what the shape allows), num_warps 4 and 8,
-waves_per_eu 1 and 2, and no split-K (NUM_KSPLIT 1). A memory-bound shape sweeps num_warps up to
-4 (`MEMORY_BOUND_MAX_NUM_WARPS`), drops NUM_BUFFERS 2 when one split has 4 or more K tiles
-(`MEMORY_BOUND_DROP_BUFFERS`, "shallow NUM_BUFFERS" in the skip counts), and keeps only configs
-with
-at least `MIN_TILES` (64) output tiles, cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N) x NUM_KSPLIT
-(`num_tiles`), so the reads spread over the GPU; when no config of the shape reaches 64, the
-configs with the most tiles stay ("too few tiles" in the plan's skip counts).
-The plan prints the class. kpack is pinned outside gfx942: it has no effect on gfx950 and gfx1250.
 There are no command-line overrides: edit the table. A one-value list pins a key. Keys the wrapper
 never reads (`ignored_keys` in the spec) and `matrix_instr_nonkdim`/`kpack` under gluon stay at
 their `DEFAULT.json` value. The driver prints the candidates per key, the config count and an ETA
 before it starts, with the number of combinations each rule removed; a full Triton space (10 keys)
 is around 10^5 configs per M, a gluon family a few hundred to a few thousand.
+
+## Compute-bound and memory-bound shapes
+
+`bound_class` in `space.py` compares the arithmetic intensity of the shape with the ridge point
+of the arch. The intensity is the GEMM FLOPs divided by the bytes of A and B (at the element
+widths of the kernel, `bits`) and of a 16-bit C. The ridge point is the peak TFLOPS of the wider
+operand divided by the HBM TB/s (`PEAKS`). Only clear cases get a class:
+
+- compute bound: the intensity is at least `RIDGE_MARGIN` (2) times the ridge point;
+- memory bound: the intensity is at most the ridge point divided by `RIDGE_MARGIN`;
+- any other shape, and an arch without `PEAKS`, keeps the full space.
+
+The plan prints the class. Each class narrows the space:
+
+| Class | Rule | Where |
+| --- | --- | --- |
+| Compute bound | BLOCK_SIZE_M and BLOCK_SIZE_N of 128 or more, BLOCK_SIZE_K of 32 or more (a smaller dimension keeps its largest tile) | shape filters |
+| Compute bound | num_warps 4 and 8, waves_per_eu 1 and 2, NUM_KSPLIT 1 | shape filters |
+| Memory bound | num_warps 4 or less | shape filters |
+| Memory bound | no NUM_BUFFERS 2 when one split has more than 3 K tiles | "shallow NUM_BUFFERS" |
+| Memory bound | cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N) x NUM_KSPLIT of 64 or more (`num_tiles`); a shape that cannot reach 64 tiles keeps the configs with the most tiles | "too few tiles", after all other rules |
+
+kpack is pinned outside gfx942: it changes the kernel only on gfx942.
 
 ## Backends
 
