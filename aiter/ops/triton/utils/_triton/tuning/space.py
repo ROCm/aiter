@@ -75,6 +75,14 @@ COMPUTE_BOUND_MIN_BLOCK_MN = 128
 COMPUTE_BOUND_MIN_BLOCK_K = 32
 COMPUTE_BOUND_NUM_WARPS = (4, 8)
 COMPUTE_BOUND_MAX_WAVES_PER_EU = 2
+# A memory-bound shape keeps only configs with at least this many output tiles (num_tiles), or
+# with the most tiles any of its configs has when the shape cannot reach this many.
+MIN_TILES = 64
+# The largest num_warps a memory-bound shape sweeps.
+MEMORY_BOUND_MAX_NUM_WARPS = 4
+# (K tiles of one split at least, NUM_BUFFERS dropped): with enough K steps a memory-bound shape
+# does not sweep the shallow pipelines.
+MEMORY_BOUND_DROP_BUFFERS = ((4, 2),)
 
 
 class UnknownConfigKey(Exception):
@@ -195,7 +203,8 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles, bound):
     Block sizes above the next power of two of their dimension are dropped unless
     allow_oversized_tiles (K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
     elements). NUM_KSPLIT values that do not divide K are always dropped. A compute-bound shape
-    (bound_class) keeps only large tiles, 4 or 8 warps, low waves_per_eu and no split-K.
+    (bound_class) keeps only large tiles, 4 or 8 warps, low waves_per_eu and no split-K; a
+    memory-bound shape keeps at most MEMORY_BOUND_MAX_NUM_WARPS warps.
     """
     name = ALIASES.get(key, key)
     M, N, K = shape["M"], shape["N"], shape["K"]
@@ -226,6 +235,8 @@ def filter_by_shape(key, values, shape, backend, allow_oversized_tiles, bound):
             kept = [v for v in kept if v >= smallest]
     elif name == "num_warps" and compute_bound:
         kept = [v for v in values if v in COMPUTE_BOUND_NUM_WARPS]
+    elif name == "num_warps" and bound == "memory":
+        kept = [v for v in values if v <= MEMORY_BOUND_MAX_NUM_WARPS]
     elif name == "waves_per_eu" and compute_bound:
         kept = [v for v in values if v <= COMPUTE_BOUND_MAX_WAVES_PER_EU]
     else:
@@ -313,6 +324,29 @@ def exceeds_lds(config, spec, arch, backend):
     return buffers * tile_bytes > _LDS_CAP_BYTES.get(arch, 64 * 1024)
 
 
+def shallow_buffers(shape, config):
+    """True when a memory-bound config pipelines too few buffers for its K steps
+    (MEMORY_BOUND_DROP_BUFFERS)."""
+    num_buffers = config.get("NUM_BUFFERS")
+    block_k = config.get("BLOCK_SIZE_K", config.get("BLOCK_K"))
+    if num_buffers is None or block_k is None:
+        return False
+    k_tiles = cdiv(cdiv(shape["K"], config.get("NUM_KSPLIT", 1)), block_k)
+    return any(
+        k_tiles >= min_k_tiles and num_buffers == dropped
+        for min_k_tiles, dropped in MEMORY_BOUND_DROP_BUFFERS
+    )
+
+
+def num_tiles(shape, config):
+    """Output tiles the launch works on: M tiles x N tiles x K splits (one per CTA without
+    persistence)."""
+    block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M", 1))
+    block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N", 1))
+    tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n)
+    return shape.get("B", 1) * tiles * config.get("NUM_KSPLIT", 1)
+
+
 def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
     """All configs to benchmark for one shape, plus a report of how the space was built.
     cu_num picks the tree whose DEFAULT.json gives the keys (config_tree)."""
@@ -348,7 +382,19 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
             if kernel_should_skip is not None and kernel_should_skip(config):
                 skipped["kernel rules"] += 1
                 continue
+            if bound == "memory" and shallow_buffers(shape, config):
+                skipped["shallow NUM_BUFFERS"] = (
+                    skipped.get("shallow NUM_BUFFERS", 0) + 1
+                )
+                continue
             configs.append(config)
+        if bound == "memory" and configs:
+            # enough tiles to spread the reads over the GPU: MIN_TILES, or as many as any
+            # config that passed the rules above has when the shape cannot reach that
+            need = min(MIN_TILES, max(num_tiles(shape, c) for c in configs))
+            kept = [c for c in configs if num_tiles(shape, c) >= need]
+            skipped["too few tiles"] = len(configs) - len(kept)
+            configs = kept
         return configs, skipped
 
     allow_oversized_tiles = False

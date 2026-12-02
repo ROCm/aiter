@@ -77,7 +77,13 @@ against peak TFLOPS of the wider operand / HBM TB/s (`PEAKS`). Only clear cases 
 bound at `RIDGE_MARGIN` (2) x the ridge or more, memory bound at half of it or less; a shape near
 the ridge keeps the full space. A compute-bound shape sweeps only BLOCK_SIZE_M/N of 128 or more,
 BLOCK_SIZE_K of 32 or more (never above what the shape allows), num_warps 4 and 8,
-waves_per_eu 1 and 2, and no split-K (NUM_KSPLIT 1). A memory-bound shape keeps the full space.
+waves_per_eu 1 and 2, and no split-K (NUM_KSPLIT 1). A memory-bound shape sweeps num_warps up to
+4 (`MEMORY_BOUND_MAX_NUM_WARPS`), drops NUM_BUFFERS 2 when one split has 4 or more K tiles
+(`MEMORY_BOUND_DROP_BUFFERS`, "shallow NUM_BUFFERS" in the skip counts), and keeps only configs
+with
+at least `MIN_TILES` (64) output tiles, cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N) x NUM_KSPLIT
+(`num_tiles`), so the reads spread over the GPU; when no config of the shape reaches 64, the
+configs with the most tiles stay ("too few tiles" in the plan's skip counts).
 The plan prints the class. kpack is pinned outside gfx942: it has no effect on gfx950 and gfx1250.
 There are no command-line overrides: edit the table. A one-value list pins a key. Keys the wrapper
 never reads (`ignored_keys` in the spec) and `matrix_instr_nonkdim`/`kpack` under gluon stay at
