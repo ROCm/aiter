@@ -121,6 +121,14 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
         # Defined and tested only for SwiGLU with MXFP4 output.
         raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
+    k_split_tile = (nums["BM"], nums["BN"], nums.get("k_wave", 1)) == (128, 256, 1)
+    if ("PS" in flags or "a_depth" in nums or "k_stages" in nums) and not (
+        k_split_tile
+        and parsed["mode"].get("a_dtype", "fp4") == "fp4"
+        and not flags & {"F16IN", "W2"}
+    ):
+        # compile_gemm1_a4w4_port drops them on any other tile.
+        raise ValueError(f"{kname}: _ks/_ad/_ps need an a4w4 128x256 4-wave tile")
     return {
         "BM": nums["BM"],
         "BN": nums["BN"],

@@ -183,6 +183,20 @@ def test_aot_stage1_jobs_carry_bf16_act_quant(monkeypatch):
     assert seen[0]["bf16_act_quant"] is True
 
 
+@pytest.mark.parametrize(
+    "kn",
+    [
+        "flydsl_mxmoe_g1_a4w4_64x256x256_swiglu_ps",
+        "flydsl_mxmoe_g1_a4w4_128x128x256_swiglu_ks2",
+        "flydsl_mxmoe_g1_a8w4_128x256x256_swiglu_ad1",
+        G1 + "_w2_ps",
+    ],
+)
+def test_k_split_tokens_rejected_on_other_tiles(kn):
+    with pytest.raises(ValueError, match="_ks/_ad/_ps"):
+        _parse_mxfp4_g1_kname(kn)
+
+
 def test_k_split_tokens_reach_the_aot_stage1_jobs():
     from aiter.aot.flydsl import mxfp4_moe
 
