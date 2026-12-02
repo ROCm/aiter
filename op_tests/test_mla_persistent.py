@@ -2078,7 +2078,7 @@ def test_mla_xcd_wave_cap():
                 "pick a cell whose plan spills past one wave"
             )
             on, off = outs["1"].float(), outs["0"].float()
-            bad = (on - off).abs().amax(-1) > 0.02 * off.abs().amax(-1)
+            bad = ~((on - off).abs().amax(-1) <= 0.02 * off.abs().amax(-1))  # NaN fails
             assert not bad.any(), (
                 f"{dtype}: {int(bad.sum())} (query, head) rows differ between the "
                 "re-cut and the uncut plan by more than accumulation order"
