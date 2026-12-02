@@ -11,7 +11,7 @@ that take a set of counters across their 32-bit wrap):
   - Q's and K's row factors (the prep's row-factor op) against PyTorch;
   - every role's received payload and scale bytes against AttentionA2AIntraNodeOp's packed
     push of the same projections, bit for bit;
-then times one call.
+then times one call. Before the worlds run, MORI_ENABLE_SDMA off must be refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
@@ -430,6 +430,33 @@ def _run_world(world_size, cases):
     raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
 
 
+def _check_sdma_refusal():
+    """MORI_ENABLE_SDMA off leaves the communicator without the SDMA queue the session's
+    puts need: the configuration is refused, not run with puts that move no bytes."""
+    from aiter.ops.flydsl.pre_attention_monokernel import (
+        pre_attention_monokernel_unsupported,
+    )
+
+    saved = os.environ.get("MORI_ENABLE_SDMA")
+    try:
+        for value in ("0", "off"):
+            os.environ["MORI_ENABLE_SDMA"] = value
+            reason = pre_attention_monokernel_unsupported(
+                world_size=2,
+                rows=1024,
+                K=2048,
+                heads=16,
+                profile="e4m3-e4m3",
+                gemm="int8",
+            )
+            assert reason is not None and "MORI_ENABLE_SDMA" in reason, (value, reason)
+    finally:
+        if saved is None:
+            os.environ.pop("MORI_ENABLE_SDMA", None)
+        else:
+            os.environ["MORI_ENABLE_SDMA"] = saved
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -499,6 +526,7 @@ def main():
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the pre-attention monokernel needs gfx950; skipping")
         return 0
+    _check_sdma_refusal()
     shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     rows = []
     for world_size in args.world_sizes:

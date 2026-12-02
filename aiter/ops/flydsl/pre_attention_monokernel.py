@@ -47,6 +47,8 @@ HOSTS = {"int8": gemm_a8w8_int8_4wave, "a6w6": gemm_a6w6_4wave_host}
 GEMMS = tuple(HOSTS)
 # A CU mask can leave workgroups of the persistent kernel without a CU.
 _CU_MASK_ENV = ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+# The values of MORI_ENABLE_SDMA that MORI reads as off.
+_SDMA_OFF = ("", "0", "false", "no", "off")
 
 
 class _DeviceBytes:
@@ -110,6 +112,12 @@ def pre_attention_monokernel_unsupported(
     masked = [name for name in _CU_MASK_ENV if os.environ.get(name)]
     if masked:
         return f"a CU mask is set ({', '.join(masked)}): residency is unknown"
+    sdma = os.environ.get("MORI_ENABLE_SDMA")
+    if sdma is not None and sdma.strip().lower() in _SDMA_OFF:
+        return (
+            f"MORI_ENABLE_SDMA={sdma!r} gives the communicator no SDMA queue, so the "
+            "session's puts would move no bytes"
+        )
     if heads % world_size:
         return f"{heads} heads do not split over {world_size} ranks"
     host = HOSTS[gemm]
@@ -130,9 +138,6 @@ def pre_attention_monokernel_unsupported(
             return f"valid_kv_len needs a profile with direct K/V output, not {profile.name}"
         if not seq_full - rows < valid_kv_len <= seq_full:
             return "valid_kv_len must leave padding only in the last rank's rows"
-    codecs = profile.codecs
-    if codecs[2] == "mxfp4" and rows % 128:
-        return "MXFP4 V needs rows per rank divisible by 128"
     try:
         role_layouts(profile, 0, world_size, rows, heads, valid_kv_len)
     except ValueError as error:
@@ -197,13 +202,10 @@ class PreAttentionMonokernel:
         valid_kv_len=None,
         softmax_scale=None,
     ):
-        from mori.cco import (
-            GDA_CONNECTION_NONE,
-            CCODevCommRequirements,
-            Communicator,
-        )
-
+        from ..communication import _mori, _mori_env
         from .kernels.pre_attention_monokernel_hooks import FACTORS, Plan, make_hooks
+
+        Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE = _mori()
 
         self.profile = _resolve_profile(profile)
         if not isinstance(prep, PrepSpec):
@@ -259,129 +261,139 @@ class PreAttentionMonokernel:
 
         uid = [Communicator.get_unique_id() if rank == 0 else None]
         dist.broadcast_object_list(uid, src=dist.get_global_rank(group, 0), group=group)
-        # MORI builds the SDMA queues at communicator creation. Enabling SDMA process-wide
-        # would also make MORI shmem (the A2A op) take queues and exhaust them.
-        sdma_env = os.environ.get("MORI_ENABLE_SDMA")
-        os.environ["MORI_ENABLE_SDMA"] = "1"
+        # A construction that fails from here on releases this rank's communicator
+        # alone: the other ranks may be waiting in the barrier at the end.
         try:
-            per_rank_vmm = max(1 << 30, -(-plan.window_bytes // (1 << 30)) << 30)
-            self.comm = Communicator.init(
-                world_size, rank, uid[0], per_rank_vmm=per_rank_vmm
+            # MORI builds the SDMA queues at communicator creation. Enabling SDMA
+            # process-wide would also make MORI shmem (the A2A op) take queues and
+            # exhaust them.
+            with _mori_env():
+                per_rank_vmm = max(1 << 30, -(-plan.window_bytes // (1 << 30)) << 30)
+                self.comm = Communicator.init(
+                    world_size, rank, uid[0], per_rank_vmm=per_rank_vmm
+                )
+                self.mem = self.comm.alloc_mem(plan.window_bytes)
+                self.win = self.comm.register_window(self.mem.ptr, self.mem.size)
+                reqs = CCODevCommRequirements()
+                reqs.gda_connection_type = GDA_CONNECTION_NONE
+                reqs.gda_signal_count = 0
+                reqs.gda_counter_count = 0
+                reqs.sdma_queue_count = 1
+                self.dev_comm = self.comm.create_dev_comm(reqs)
+            # Only MORI versions that report the queue count are checked here; with
+            # the others, the eligibility check refuses MORI_ENABLE_SDMA off.
+            if getattr(self.dev_comm, "sdma_num_queue", None) == 0:
+                raise ValueError(
+                    "pre-attention monokernel: the communicator has no SDMA queue, so "
+                    "the session's puts would move no bytes"
+                )
+            if self.dev_comm.lsa_size != world_size:
+                raise ValueError(
+                    f"pre-attention monokernel: the group must be on one node; MORI "
+                    f"reaches {self.dev_comm.lsa_size} of its {world_size} ranks by "
+                    f"load/store"
+                )
+            self.bytes = torch.as_tensor(
+                _DeviceBytes(self.win.local_ptr, plan.window_bytes), device=self.device
             )
-            self.mem = self.comm.alloc_mem(plan.window_bytes)
-            self.win = self.comm.register_window(self.mem.ptr, self.mem.size)
-            reqs = CCODevCommRequirements()
-            reqs.gda_connection_type = GDA_CONNECTION_NONE
-            reqs.gda_signal_count = 0
-            reqs.gda_counter_count = 0
-            reqs.sdma_queue_count = 1
-            self.dev_comm = self.comm.create_dev_comm(reqs)
-        finally:
-            if sdma_env is None:
-                os.environ.pop("MORI_ENABLE_SDMA")
+            self.bytes.zero_()
+
+            # Each receive buffer is a tensor of its own, as the A2A op's are: consumers
+            # address a packed buffer from the start of its storage. One set per call
+            # parity.
+            def buffer(offset, nbytes):
+                return torch.as_tensor(
+                    _DeviceBytes(self.win.local_ptr + offset, nbytes),
+                    device=self.device,
+                )
+
+            self._payloads = [
+                [
+                    buffer(
+                        p * plan.parity_bytes + plan.recv_payload[role],
+                        layout.payload_bytes,
+                    )
+                    for role, layout in enumerate(self.layouts)
+                ]
+                for p in range(2)
+            ]
+            self._scales = [
+                [
+                    buffer(
+                        p * plan.parity_bytes + plan.recv_scale[role],
+                        layout.scale_bytes,
+                    )
+                    for role, layout in enumerate(self.layouts)
+                ]
+                for p in range(2)
+            ]
+            self.generation = 0
+            self.staging = torch.zeros(
+                plan.staging_bytes, dtype=torch.uint8, device=self.device
+            )
+            self.aux = torch.zeros(
+                plan.aux_bytes // 4, dtype=torch.float32, device=self.device
+            )
+            self.planar = torch.empty(
+                3 * rows * self.role_cols, dtype=torch.bfloat16, device=self.device
+            )
+            self.partials = torch.empty(
+                2 * rows * 3 * heads, dtype=torch.float32, device=self.device
+            )
+
+            kernels = HOSTS[gemm]
+            self.blocks_per_role = blocks_per_role = -(-rows // kernels.BLOCK_M) * (
+                self.role_cols // kernels.BLOCK_N
+            )
+            role_hook, first_block_hook, tile_hook = make_hooks(
+                rank,
+                world_size,
+                rows,
+                self.role_cols,
+                self.layouts,
+                plan,
+                blocks_per_role,
+                workgroups,
+                xcds,
+                row_factor=self.prep.row_factor,
+                head_dim=HEAD_DIM,
+            )
+            # Everything the hooks were built from that the GEMM's name does not
+            # cover; the prep's tags, the row-factor op's among them, are in the
+            # GEMM's name.
+            key = (
+                f"pam{_source_key()}{self.profile.name.replace('-', '')}m{rows}"
+                f"k{self.layouts[1].sequence}r{rank}w{world_size}c{workgroups}x{xcds}"
+                + (f"s{softmax_scale:g}" if softmax_scale is not None else "")
+            )
+            host = {
+                "xcd_swizzle": 8,
+                "num_cu": workgroups,
+                "num_xcds": xcds,
+                "prep": self.prep,
+                "roles": 3,
+                "role_cols": self.role_cols,
+                "hooks": GemmHooks(
+                    tile=tile_hook,
+                    first_block=first_block_hook,
+                    role_end=role_hook,
+                    key=key,
+                ),
+                "col_amax_offset": (
+                    plan.vpc if self.layouts[2].scale == "channel" else None
+                ),
+            }
+            if gemm == "a6w6":
+                self.launch = kernels.compile_a6w6_host_4w(
+                    K=-(-K // kernels.BLOCK_K) * kernels.BLOCK_K, **host
+                )
             else:
-                os.environ["MORI_ENABLE_SDMA"] = sdma_env
-        if self.dev_comm.lsa_size != world_size:
-            reached = self.dev_comm.lsa_size
-            self.close()
-            raise ValueError(
-                f"pre-attention monokernel: the group must be on one node; MORI reaches "
-                f"{reached} of its {world_size} ranks by load/store"
-            )
-        self.bytes = torch.as_tensor(
-            _DeviceBytes(self.win.local_ptr, plan.window_bytes), device=self.device
-        )
-        self.bytes.zero_()
-
-        # Each receive buffer is a tensor of its own, as the A2A op's are: consumers
-        # address a packed buffer from the start of its storage. One set per call parity.
-        def buffer(offset, nbytes):
-            return torch.as_tensor(
-                _DeviceBytes(self.win.local_ptr + offset, nbytes), device=self.device
-            )
-
-        self._payloads = [
-            [
-                buffer(
-                    p * plan.parity_bytes + plan.recv_payload[role],
-                    layout.payload_bytes,
-                )
-                for role, layout in enumerate(self.layouts)
-            ]
-            for p in range(2)
-        ]
-        self._scales = [
-            [
-                buffer(
-                    p * plan.parity_bytes + plan.recv_scale[role], layout.scale_bytes
-                )
-                for role, layout in enumerate(self.layouts)
-            ]
-            for p in range(2)
-        ]
-        self.generation = 0
-        self.staging = torch.zeros(
-            plan.staging_bytes, dtype=torch.uint8, device=self.device
-        )
-        self.aux = torch.zeros(
-            plan.aux_bytes // 4, dtype=torch.float32, device=self.device
-        )
-        self.planar = torch.empty(
-            3 * rows * self.role_cols, dtype=torch.bfloat16, device=self.device
-        )
-        self.partials = torch.empty(
-            2 * rows * 3 * heads, dtype=torch.float32, device=self.device
-        )
-
-        kernels = HOSTS[gemm]
-        self.blocks_per_role = blocks_per_role = -(-rows // kernels.BLOCK_M) * (
-            self.role_cols // kernels.BLOCK_N
-        )
-        role_hook, first_block_hook, tile_hook = make_hooks(
-            rank,
-            world_size,
-            rows,
-            self.role_cols,
-            self.layouts,
-            plan,
-            blocks_per_role,
-            workgroups,
-            xcds,
-            row_factor=self.prep.row_factor,
-            head_dim=HEAD_DIM,
-        )
-        # Everything the hooks were built from that the GEMM's name does not cover; the
-        # prep's tags, the row-factor op's among them, are in the GEMM's name.
-        key = (
-            f"pam{_source_key()}{self.profile.name.replace('-', '')}m{rows}"
-            f"k{self.layouts[1].sequence}r{rank}w{world_size}c{workgroups}x{xcds}"
-            + (f"s{softmax_scale:g}" if softmax_scale is not None else "")
-        )
-        host = {
-            "xcd_swizzle": 8,
-            "num_cu": workgroups,
-            "num_xcds": xcds,
-            "prep": self.prep,
-            "roles": 3,
-            "role_cols": self.role_cols,
-            "hooks": GemmHooks(
-                tile=tile_hook,
-                first_block=first_block_hook,
-                role_end=role_hook,
-                key=key,
-            ),
-            "col_amax_offset": (
-                plan.vpc if self.layouts[2].scale == "channel" else None
-            ),
-        }
-        if gemm == "a6w6":
-            self.launch = kernels.compile_a6w6_host_4w(
-                K=-(-K // kernels.BLOCK_K) * kernels.BLOCK_K, **host
-            )
-        else:
-            self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
-        torch.cuda.synchronize()
-        self.comm.barrier()
+                self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
+            torch.cuda.synchronize()
+            self.comm.barrier()
+        except BaseException:
+            self._release()
+            raise
 
     def __call__(self, x_q, x_scale, weight, columns, tables=None, weight_scale=None):
         """One call; returns the packed (payload, scale) of Q, K and V.
@@ -551,10 +563,19 @@ class PreAttentionMonokernel:
         comm = getattr(self, "comm", None)
         if comm is None:
             return
-        self.comm = None
         torch.cuda.synchronize()
         comm.barrier()
-        self.dev_comm.close()
+        self._release()
+
+    def _release(self):
+        """This rank's communicator and what it holds, without meeting the other ranks."""
+        comm = getattr(self, "comm", None)
+        if comm is None:
+            return
+        self.comm = None
+        dev_comm = getattr(self, "dev_comm", None)
+        if dev_comm is not None:
+            dev_comm.close()
         comm.destroy()
 
     def __del__(self):

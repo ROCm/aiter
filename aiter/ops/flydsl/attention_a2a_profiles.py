@@ -2,10 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Packed Attention A2A profiles: what ``AttentionA2AIntraNodeOp(return_packed=True)``
-sends for each dense MHA-v4 backend, and how that backend reads it.
+sends, by name.
 
-Frameworks pick a profile per attention backend and construct the op from it; producers of
-the same packed buffers (the pre-attention monokernel) lay them out from it.
+Frameworks map their attention backends to these names and construct the op from a
+profile; producers of the same packed buffers (the pre-attention monokernel) lay them out
+from it.
 """
 
 from dataclasses import dataclass
@@ -22,12 +23,10 @@ _SCALE_KINDS = {
 @dataclass(frozen=True)
 class AttentionA2AProfile:
     name: str
-    # Transport codecs of Q, K and V, and the codecs the MHA reads them as.
+    # Transport codecs of Q, K and V.
     codecs: tuple
-    consumer_codecs: tuple
     # Per role: "f32_per_tensor", "f32_per_channel" or "e8m0_per_1x32".
     scale_modes: tuple
-    attention_backend: str
     v_pack: AttentionPack = AttentionPack.DEFAULT
     # Whether Q and K take the Hadamard before quantization by default.
     hadamard: bool = True
@@ -54,46 +53,29 @@ _FP6_P = AttentionPack.V_FOR_FP6_P
 ATTENTION_A2A_PROFILES = {
     profile.name: profile
     for profile in (
+        AttentionA2AProfile("e4m3-e4m3", ("e4m3",) * 3, (_TENSOR,) * 3),
         AttentionA2AProfile(
-            "e4m3-e4m3", ("e4m3",) * 3, ("e4m3",) * 3, (_TENSOR,) * 3, "aiter_fp8"
+            "int8-e4m3", ("int8", "int8", "e4m3"), (_TENSOR,) * 3, hadamard=False
         ),
         AttentionA2AProfile(
-            "int8-e4m3",
-            ("int8", "int8", "e4m3"),
-            ("int8", "int8", "e4m3"),
-            (_TENSOR,) * 3,
-            "aiter_i8fp8",
-            hadamard=False,
-        ),
-        AttentionA2AProfile(
-            "mxfp8-e4m3",
-            ("mxfp8", "mxfp8", "e4m3"),
-            ("e4m3",) * 3,
-            (_BLOCK, _BLOCK, _TENSOR),
-            "aiter_mxfp8",
+            "mxfp8-e4m3", ("mxfp8", "mxfp8", "e4m3"), (_BLOCK, _BLOCK, _TENSOR)
         ),
         AttentionA2AProfile(
             "e4m3-mxfp6",
             ("e4m3", "e4m3", "mxfp6_p"),
-            ("e4m3", "e4m3", "mxfp6"),
             (_TENSOR, _TENSOR, _BLOCK),
-            "aiter_f8f6",
             v_pack=_FP6_P,
         ),
         AttentionA2AProfile(
             "mxfp6-e4m3",
             ("mxfp6", "mxfp6", "e4m3_pc"),
-            ("mxfp6", "mxfp6", "e4m3"),
             (_BLOCK, _BLOCK, _CHANNEL),
-            "aiter_mxfp6",
             block_num=256,
         ),
         AttentionA2AProfile(
             "mxfp6-mxfp6",
             ("mxfp6", "mxfp6", "mxfp6_p"),
-            ("mxfp6",) * 3,
             (_BLOCK,) * 3,
-            "aiter_f6f6",
             v_pack=_FP6_P,
             block_num=256,
             direct_kv_output=True,
@@ -101,18 +83,14 @@ ATTENTION_A2A_PROFILES = {
         AttentionA2AProfile(
             "mxfp4-mxfp4",
             ("mxfp4",) * 3,
-            ("mxfp4",) * 3,
             (_BLOCK,) * 3,
-            "aiter_mxfp4",
             v_pack=_FP6_P,
             direct_kv_output=True,
         ),
         AttentionA2AProfile(
             "mxfp6-mxfp4",
             ("mxfp6", "mxfp6", "mxfp4"),
-            ("mxfp6", "mxfp6", "mxfp4"),
             (_BLOCK,) * 3,
-            "aiter_f6f4",
             v_pack=_FP6_P,
             block_num=256,
             direct_kv_output=True,
