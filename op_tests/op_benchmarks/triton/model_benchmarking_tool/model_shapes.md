@@ -280,6 +280,20 @@ example, Qwen3.5-35B-A3B (16 key heads) runs only with `--TP 4`. The kernel
 also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
 <= 64. Other combinations report `N/A`. Decode needs `dv` = `dqk`.
 
+### Short causal conv (`causal_conv1d_prefill`)
+
+| Field        | Type | Description                                                                                                                                         |
+|--------------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `k_dim`      | int  | Total width of the key (and query) channels. The tool divides this value by TP.                                                                     |
+| `v_dim`      | int  | Total width of the value channels. The tool divides this value by TP.                                                                               |
+| `row_stride` | int  | Optional. Row stride of the input, if the input is a slice of a wider row. The tool divides this value by TP. The default is 2 x `k_dim` + `v_dim`. |
+
+This is the conv of Kimi KDA (kernel width 4) and of Qwen Gated DeltaNet. It
+runs on q, k and v together (2 x `k_dim` + `v_dim` channels). It runs
+`causal_conv1d_split_qkv_triton_tile_fn` for `batch_size` sequences of
+`seq_len` tokens. It times the path that vLLM runs and does not compare it
+with the 2D-tile path. It supports the `time` and `bandwidth` metrics.
+
 ### SwiGLU with clamp (`fused_clamp_act_mul`)
 
 | Field          | Type   | Description                                                                                             |
