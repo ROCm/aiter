@@ -1052,7 +1052,8 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
     per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
-    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group).
+    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group), and the
+    EP8 one, whose decode buckets (up to 1024 tokens) take streamed W1 and an earlier GEMM2 start (early_p).
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
@@ -1062,12 +1063,18 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             if quant == "a8w4" and (shape or mtpr < MAX_MTPR_CLASS):
-                if shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE):
+                if shape in (
+                    V41_FLASH_EP4_SHAPE,
+                    V41_FLASH_EP2_SHAPE,
+                    V41_FLASH_EP8_SHAPE,
+                ):
                     same = replace(
                         config,
                         stage1=replace(config.stage1, b_nt=capacity.stage1.b_nt),
                         fused_stage2=replace(
-                            config.fused_stage2, m_group=capacity.fused_stage2.m_group
+                            config.fused_stage2,
+                            m_group=capacity.fused_stage2.m_group,
+                            early_p=capacity.fused_stage2.early_p,
                         ),
                     )
                     assert same == capacity, (mtpr, bucket)
@@ -1087,7 +1094,7 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "c152885f90466ae24b43be958f73a6fc823b042009f09512aa86b985b170b93c",
-    "v41_flash_ep8": "1251c7805f70f58b2aa689b9ee61044f71eb11c380173f84ae890fef2d49f0df",
+    "v41_flash_ep8": "121b763affbfe5d1a084d54511bbf7095f3b22716bb3828a73e192c1eca1b30f",
     "v41_flash_ep4": "a5a2edad1c6969a3366a07f88c812cfb98ca699f039a690fa38c9f77b529fbf1",
     "v41_flash_ep2": "5c19b7ef2bf3f2783f1eb3cd6623a9222e0a8e3ae6615816ae0bb2fab2a6ce3f",
 }

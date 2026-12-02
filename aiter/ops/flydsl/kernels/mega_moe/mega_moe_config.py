@@ -1688,18 +1688,19 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
-def _tune_v41_flash_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
+def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 DeepSeek-V4.1-Flash large-input kernel (48 experts per rank), measured on gfx950 at MTPR 16384 (8 ranks;
     uniform, hot-expert and zipf routes). It serves every large-input capacity (LARGE_M_MTPRS) unchanged.
 
-    The EP4 schedule (_tune_v41_flash_ep4_large: xcd_n, ordered_rows, skew_gate, early_p 7) with cached W1 and GEMM2
-    claim groups of 16 at every bucket, and without the per-token combine wait; the measurements are in the PR.
+    The EP4 schedule (_tune_v41_flash_ep4_large: xcd_n, ordered_rows, skew_gate, early_p 7) with cached W1 (streamed
+    at the decode buckets) and GEMM2 claim groups of 16 at every bucket, and without the per-token combine wait; the
+    measurements are in the PR.
     """
     config = _tune_v41_flash_ep4_large_base(config)
     # big_tokens 3072: twice EP4's rows an expert, so uniform routing gains from 4096 tokens a rank (it loses below).
     # early_p_base 16: a launch the gate leaves on the base schedule keeps every CTA in GEMM1 to its end.
     # comb_tok_wait off: a runtime whose ranks can end apart keeps its own route-major payload (GiBs per GPU).
-    return replace(
+    config = replace(
         config,
         stage1=replace(config.stage1, b_nt=0),
         fused_stage1=replace(
@@ -1718,6 +1719,15 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
             comb_tok_wait=False,
         ),
     )
+    if bucket <= 1024:
+        # Decode: streamed W1 and an earlier GEMM2 start, 1.02-1.06x uniform and 1.00-1.05x zipf / hot-expert
+        # at 576-768 tokens a rank (A4W4 and A8W4, outputs bitwise identical).
+        config = replace(
+            config,
+            stage1=replace(config.stage1, b_nt=3),
+            fused_stage2=replace(config.fused_stage2, early_p=4),
+        )
+    return config
 
 
 def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -1895,7 +1905,7 @@ def _fused_config(
         elif layout == V41_FLASH_EP2_LAYOUT:
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
-            config = _tune_v41_flash_ep8_large(config)
+            config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket)
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
