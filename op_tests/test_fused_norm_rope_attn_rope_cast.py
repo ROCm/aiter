@@ -2670,10 +2670,13 @@ def check_public_support_query():
         device=q.device,
     )
     # The public entry must consult the exported query before launching.
-    with patch.dict(
-        public_v41.__globals__,
-        {"is_fused_norm_rope_attn_rope_cast_supported": lambda *a, **kw: False},
-    ), _raises(ValueError, match="two-source FP8 attention requires"):
+    with (
+        patch.dict(
+            public_v41.__globals__,
+            {"is_fused_norm_rope_attn_rope_cast_supported": lambda *a, **kw: False},
+        ),
+        _raises(ValueError, match="two-source FP8 attention requires"),
+    ):
         public_v41(**kwargs)
 
 
