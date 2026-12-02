@@ -235,9 +235,6 @@ def flydsl_grouped_gemm_a8w4_masked(
 
     loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
     iod_loc = iod_mode() if loc_phase is not None else 0
-    if iod_loc in (1, 2):
-        # A cluster must sit inside one run of a domain's n-tiles.
-        cluster_n = min(cluster_n, loc_group * b_placed)
     cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
     if m_align:
         # A tile skipped for starting in an expert's padding never reaches the
@@ -273,29 +270,41 @@ def flydsl_grouped_gemm_a8w4_masked(
         )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
     loc_sched = 0
-    if loc_phase is not None:
-        if not (waves_per_tensor_tdm == 2 and m_warp * n_warp == 4):
-            raise ValueError(
-                "an IOD-placed weight needs waves_per_tensor_tdm 2 and four "
-                f"waves, got waves_per_tensor_tdm {waves_per_tensor_tdm}, "
-                f"waves {m_warp} x {n_warp}"
-            )
-        # The schedule is persistent, which the EP scatter serves only unquantized.
-        if iod_loc in (1, 2) and not (
-            stage2_scatter is not None and stage2_scatter.combine_quant_bits
-        ):
-            loc_sched = iod_loc
-            # Workgroups in all, four per CU by default: fewer leave the tail
-            # of the per-domain task list on too few CUs (measured on 256 CUs,
-            # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
-            pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
-            if not pw:
-                from aiter.jit.utils.chip_info import get_cu_num
+    # The schedule is persistent, which the EP scatter serves only unquantized.
+    if iod_loc in (1, 2) and not (
+        stage2_scatter is not None and stage2_scatter.combine_quant_bits
+    ):
+        loc_sched = iod_loc
+        # Workgroups in all, four per CU by default: fewer leave the tail
+        # of the per-domain task list on too few CUs (measured on 256 CUs,
+        # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
+        pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
+        if not pw:
+            from aiter.jit.utils.chip_info import get_cu_num
 
-                pw = 4 * int(get_cu_num())
-            # The grid's x extent, whole groups of 8 clusters.
-            step = 8 * cluster_n
-            persistent_workers = max(step, pw // cluster_m // step * step)
+            pw = 4 * int(get_cu_num())
+        # The grid's x extent, whole groups of 8 clusters.
+        step = 8 * cluster_n
+        persistent_workers = max(step, pw // cluster_m // step * step)
+        if cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW"):
+            # An M x N cluster waits for cluster_m * cluster_n free CUs: give
+            # each at most one task, enough clusters for the busier domain's
+            # worst case, so the dispatcher balances them (persistent 4x4 ran
+            # GEMM1 ~30 us behind the stock grid, DSR1 EP4 tpr 8192).
+            from .iod_locality import domain_tile, schedule_run
+
+            m_tiles = -(-int(contiguous_m) // tile_m)
+            n_mu = -(-m_tiles // cluster_m)
+            _, _, busiest = domain_tile(
+                0,
+                0,
+                n_mu,
+                n_tiles,
+                schedule_run(tile_n, cluster_n, loc_group),
+                cluster_n,
+                lambda c, a, b: a if c else b,
+            )
+            persistent_workers = step * max(1, -(-busiest // 4))
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
         raise ValueError("rolled_drain must be 0 or 1")

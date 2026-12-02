@@ -34,8 +34,8 @@ def iod(monkeypatch):
 
     placed = []
 
-    def place(w, s, E, N, K, tile_n, tile_k, group):
-        placed.append((w.data_ptr(), s.data_ptr(), E, N, K, tile_n, tile_k, group))
+    def place(w, s, E, N, K):
+        placed.append((w.data_ptr(), s.data_ptr(), E, N, K))
         return None if mod._fail else torch.zeros(4, dtype=torch.int32)
 
     monkeypatch.setattr(mod, "_storage_unfit", unfit)
@@ -72,15 +72,14 @@ def test_misaligned_scale_is_realigned_and_rebound(iod):
         _misaligned(E * N // 32 * K, 6656, shape=(E, N // 32, K)), False
     )
     w_ptr, s_bytes = w.data_ptr(), s.detach().clone()
-    assert iod.place_w13(w, s, E)
+    assert iod.place(w, s, E)
     assert w.data_ptr() == w_ptr
     assert s.data_ptr() % 65536 == 0
     assert torch.equal(s.detach(), s_bytes)
     assert iod._calls[-1][:2] == (w.data_ptr(), s.data_ptr())
-    tile, group = iod.W13_TILE, iod.W13_GROUP
-    table, b_placed, g = iod.lookup(w, s, N, K, *tile)
-    assert table is not None and b_placed == 1 and g == group
-    assert iod.pin_tile(w, tile[0]) == tile
+    table, b_placed, g = iod.lookup(w, s, N, K, 256, 256)
+    assert table is not None and b_placed == 1 and g == iod.GROUP
+    assert iod.is_placed(w)
 
 
 def test_misaligned_weight_is_realigned_and_rebound(iod):
@@ -88,10 +87,10 @@ def test_misaligned_weight_is_realigned_and_rebound(iod):
     w = _misaligned(E * N * K // 2, 13312, shape=(E, N, K // 2))
     s = _misaligned(E * N // 32 * K, 0, shape=(E, N // 32, K))
     w_bytes, s_ptr = w.clone(), s.data_ptr()
-    assert iod.place_w2(w, s, E)
+    assert iod.place(w, s, E)
     assert w.data_ptr() % 65536 == 0 and s.data_ptr() == s_ptr
     assert torch.equal(w, w_bytes)
-    assert iod.placed_tile(w) == iod.W2_TILE
+    assert iod.is_placed(w)
 
 
 def test_failed_placement_leaves_tensors_untouched(iod):
@@ -100,9 +99,9 @@ def test_failed_placement_leaves_tensors_untouched(iod):
     w = _misaligned(E * N * K // 2, 0, shape=(E, N, K // 2))
     s = _misaligned(E * N // 32 * K, 2560, shape=(E, N // 32, K))
     ptrs = (w.data_ptr(), s.data_ptr())
-    assert not iod.place_w13(w, s, E)
+    assert not iod.place(w, s, E)
     assert (w.data_ptr(), s.data_ptr()) == ptrs
-    assert iod.lookup(w, s, N, K, *iod.W13_TILE) == (None, 0, 0)
+    assert iod.lookup(w, s, N, K, 256, 256) == (None, 0, 0)
 
 
 def test_not_whole_granule_pairs_stays_unplaced(iod):
@@ -114,7 +113,7 @@ def test_not_whole_granule_pairs_stays_unplaced(iod):
     monkey_supported = iod.supported
     iod.supported = lambda *a, **k: True
     try:
-        assert not iod.place_w13(w, s, E)
+        assert not iod.place(w, s, E)
     finally:
         iod.supported = monkey_supported
     assert (w.data_ptr(), s.data_ptr()) == ptrs

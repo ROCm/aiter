@@ -19,6 +19,7 @@ from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
+from ..iod_locality import domain_tile, schedule_run
 from .buffer_ops import buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
@@ -306,15 +307,12 @@ def build_gemm_a8w4_tdm_task(
       rows fit the last stage; the persistent launcher then drains.
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
-    - ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout
-      (see ``iod_locality``) and ``arg_loc_phase`` their page offsets and phases.
-      The layout tiling is (b_placed tile_n) x (tile_k / b_placed); its unit
-      (expert e, n-tile n) lives on domain (n / loc_group) % 2, local index
-      lu = e NT/2 + (n / (2 loc_group)) loc_group + n % loc_group, its B at
-      local granules ``lu * 2 LOC_KT + j``, j = 4 (m / 2) + 2 h + m % 2 for half h of layout
-      k-tile m, its scales at local byte ``(lu * LOC_KT + m) * 2 KiB``. With
-      b_placed 2 a tile is one half and a k-tile one layout pair, loaded as a
-      3-D [rows, pair, row] tensor.
+    - ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout of
+      256 x 128 atoms (``iod_locality``), and ``arg_loc_phase`` its table: per
+      (expert, 256-column) the column's first local granule on each domain and
+      the granules' page bits. Each atom is a contiguous 16 KiB of B and 1 KiB
+      of scales, so any tile of whole atoms or of one atom's rows reads it.
+      ``loc_group`` columns come to a domain run.
     - ``loc_sched``: only tags the kernel name (the launcher's schedule).
     """
     if a_is_fp4:
@@ -462,18 +460,18 @@ def build_gemm_a8w4_tdm_task(
         and tile_m == tile_n == tile_k == 256
         and m_warp == n_warp == 2
     )
-    LOC_GRAN = 16384
-    LOC_STAGE = 2048
-    # The layout tiling is (b_placed tile_n) x (tile_k / b_placed).
-    LOC_KT = K_TILES * max(b_placed, 1)
+    # Placed B (iod_locality): 256 x 128 atoms, one 16 KiB granule of B and
+    # 1 KiB of scales each. A tile is LOC_NCOL columns (or one row range of
+    # one) by LOC_KB k-blocks of atoms.
+    LOC_ENTRY = 16
+    LOC_NCOL = max(1, tile_n // 256)
+    LOC_KB = tile_k // 128
+    LOC_ROWS = min(tile_n, 256) // 16
     if b_placed:
-        # One wave's B half of a layout k-tile is one granule, a layout k-tile's
-        # B scales one 2 KiB stage; a unit's B and its scales each span at most
-        # two pages.
-        assert b_placed in (1, 2)
-        assert tile_n * tile_k == 4 * LOC_GRAN and (tile_n * b_placed) % 128 == 0
-        assert m_warp * n_warp == 4 and loc_group in (1, 2, 4)
-        assert not HAS_K_TAIL and LOC_KT % 2 == 0 and 2 * LOC_KT <= 64
+        assert b_placed == 1
+        assert tile_k % 128 == 0 and tile_n % 32 == 0
+        assert tile_n in (256, 512) or 256 % tile_n == 0
+        assert not HAS_K_TAIL and K % 128 == 0 and K // 128 <= 64
         assert k_waves == 1, "placed B is laid out for one k_waves group"
     if enable_ep_scatter:
         if stage1_act != 0:
@@ -525,15 +523,14 @@ def build_gemm_a8w4_tdm_task(
     LDS_PAD_A = 0 if a_preshuffled else 16
     A_LDS_ROW = A_ROW_B + LDS_PAD_A
     B_LDS_ROW = PACK_TK * 16
-    # b_placed 2: an LDS B stage holds the tile's two layout k-tiles as two
-    # (tile_n/16, B_LDS_ROW/2) blocks, so each placed granule lands contiguous.
-    B_ROW_STRIDE = B_LDS_ROW // 2 if b_placed == 2 else B_LDS_ROW
-    B_KHALF = (tile_n // 16) * B_ROW_STRIDE
-    B_KSL_HALF = KWS // 2
+    # Placed B: an LDS B stage holds the tile's k-blocks as LOC_KB
+    # (tile_n/16, 1 KiB) blocks, so each atom's rows land contiguous.
+    B_ROW_STRIDE = 1024 if b_placed else B_LDS_ROW
+    B_KBLOCK = (tile_n // 16) * 1024
 
     def b_ksl_off(ksl):
-        if const_expr(b_placed == 2):
-            return (ksl // B_KSL_HALF) * B_KHALF + (ksl % B_KSL_HALF) * 1024
+        if const_expr(b_placed):
+            return ksl * B_KBLOCK
         return ksl * 1024
 
     STAGE_A = ceildiv(tile_m * A_LDS_ROW, 16) * 16
@@ -541,14 +538,13 @@ def build_gemm_a8w4_tdm_task(
 
     SC_INNER = tile_k // 4
     SB_SUPERS = tile_n // 32
-    # Scales likewise: two (SB_SUPERS, SC_INNER/2) dword blocks, one per
-    # layout k-tile, each a contiguous half of its placed scale stage.
-    SB_ROW_STRIDE = SC_INNER // 2 if b_placed == 2 else SC_INNER
-    SB_KHALF = SB_SUPERS * SB_ROW_STRIDE
+    # Scales likewise: LOC_KB (SB_SUPERS, 32 dword) blocks.
+    SB_ROW_STRIDE = 32 if b_placed else SC_INNER
+    SB_KBLOCK = SB_SUPERS * 32
 
     def sb_ksl_off(ksl):
-        if const_expr(b_placed == 2):
-            return (ksl // B_KSL_HALF) * SB_KHALF + (ksl % B_KSL_HALF) * 32
+        if const_expr(b_placed):
+            return ksl * SB_KBLOCK
         return ksl * 32
 
     AS_KSTEPS = tile_k // 128
@@ -1072,52 +1068,39 @@ def build_gemm_a8w4_tdm_task(
         b_off0 = b_outer_row * Kp16
         sb_off0 = (blk_n64 // 32) * SB_OUTER_STRIDE + sb_batch_off
         if const_expr(b_placed):
-            loc_nt = blk_n // tile_n
-            loc_sub = loc_nt & (b_placed - 1)
-            loc_nt = loc_nt >> (b_placed - 1)
+            # The table entries of the tile's columns (iod_locality): first
+            # local index on each domain, split flag, B and scale granule bits.
             loc_e = (expert < n_experts).select(expert, 0)
-            loc_gs = loc_group.bit_length() - 1
-            loc_gi = loc_nt >> loc_gs
-            loc_r = loc_nt & (loc_group - 1)
-            loc_lu = ((loc_gi >> 1) << loc_gs) + loc_r
-            if const_expr(loc_group > 1):
-                # An odd last group splits: its first half on domain 0.
-                loc_ng = (total_n_tiles >> (b_placed - 1)) >> loc_gs
-                loc_last = ((loc_ng & 1) == 1) & (loc_gi == loc_ng - 1)
-                loc_lu = loc_last.select(
-                    ((loc_ng >> 1) << loc_gs) + (loc_r & (loc_group // 2 - 1)),
-                    loc_lu,
-                )
-            loc_u = loc_e * (total_n_tiles >> b_placed) + loc_lu
-            loc_gb = loc_u * (2 * LOC_KT)
-            loc_sb = loc_u * (LOC_KT * LOC_STAGE)
-            loc_sg = loc_sb >> 14
-            # The unit's B and scale masks: bit j picks the domain's granule of
-            # pair (first pair) + j.
+            loc_r0 = (blk_n & 255) >> 4
             loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
-            loc_ti = (loc_e * (total_n_tiles >> (b_placed - 1)) + loc_nt) * 4
+            loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
+            loc_ent = [
+                [loc_tab[loc_ti + cp * LOC_ENTRY + i] for i in range_constexpr(10)]
+                for cp in range_constexpr(LOC_NCOL)
+            ]
 
-            def loc_mask(i):
-                lo = fx.Int64(loc_tab[loc_ti + i]) & 0xFFFFFFFF
-                return lo | (fx.Int64(loc_tab[loc_ti + i + 1]) << 32)
+            def loc_u64(lo, hi):
+                return (fx.Int64(lo) & 0xFFFFFFFF) | (fx.Int64(hi) << 32)
 
-            loc_mb = loc_mask(0)
-            loc_ms = loc_mask(2)
-            assert 2 * LOC_KT <= 64 and LOC_KT * LOC_STAGE <= 63 * LOC_GRAN
-
-            def loc_gran(g0, mask, j):
-                """Byte offset of the unit's domain's granule in pair g0 + j."""
-                bit = fx.Int64(mask >> fx.Int64(j)) & 1
-                return (fx.Int64(g0 + j) << 15) + (bit << 14)
-
-            def loc_addr(j):
-                """Byte offset of the unit's B granule j in ``arg_b``."""
-                return loc_gran(loc_gb, loc_mb, j)
-
-            def loc_scale(lm):
-                """Byte offset of the unit's layout k-tile lm scale stage in ``arg_scale_b``."""
-                s = (loc_sb & (LOC_GRAN - 1)) + lm * LOC_STAGE
-                return loc_gran(loc_sg, loc_ms, s >> 14) + fx.Int64(s & (LOC_GRAN - 1))
+            def loc_atom(cp, a):
+                """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the atom of
+                column cp (constexpr) of the tile, k-block a."""
+                w = loc_ent[cp]
+                split = w[2] != 0
+                d1 = (
+                    split.select(a & 1, (w[0] < 0).select(fx.Int32(1), fx.Int32(0)))
+                    == 1
+                )
+                j = split.select(a >> 1, a)
+                g0 = d1.select(w[1], w[0])
+                g = g0 + j
+                mb = d1.select(loc_u64(w[6], w[7]), loc_u64(w[4], w[5]))
+                ms = fx.Int64(d1.select(w[9], w[8])) & 0xFFFFFFFF
+                b_off = (fx.Int64(g) << 15) + (((mb >> fx.Int64(j)) & 1) << 14)
+                sg = g >> 4
+                s_bit = (ms >> fx.Int64(sg - (g0 >> 4))) & 1
+                s_off = (fx.Int64(sg) << 15) + (s_bit << 14) + fx.Int64((g & 15) << 10)
+                return b_off, s_off
 
         assert num_waves_per_tensor_tdm in (
             1,
@@ -1148,8 +1131,6 @@ def build_gemm_a8w4_tdm_task(
             waves = [wave_groups[i % len(wave_groups)] for i in range(4)]
             # Number of rotating A/B/A-scale/B-scale loads issued by each wave.
             TDM_PER = 4 * num_waves_per_tensor_tdm // num_waves
-        if const_expr(b_placed):
-            assert len(waves[1]) == 2, "placed B needs two B owner waves"
         base_i32 = fx.recast_iter(p32_shared, base_ptr)
 
         # Waves in one ``wv`` differ only in which share of the tile they issue,
@@ -1324,7 +1305,7 @@ def build_gemm_a8w4_tdm_task(
         add_tdm_loads(
             gB_base,
             b_off0,
-            PACK_TK * 16 // b_placed if b_placed else Kp16,
+            Kp16,
             None,
             PACK_TK * 16,
             tile_n // 16,
@@ -1408,7 +1389,7 @@ def build_gemm_a8w4_tdm_task(
         add_tdm_loads(
             gSB_base,
             sb_off0,
-            SC_INNER // b_placed if b_placed else SB_OUTER_STRIDE,
+            SB_OUTER_STRIDE,
             None,
             SC_INNER,
             SB_SUPERS,
@@ -1419,7 +1400,6 @@ def build_gemm_a8w4_tdm_task(
             k_adv=SC_INNER * 4,
             wv=waves[3],
             loc="S" if b_placed else None,
-            pair_stride=LOC_STAGE // 4 if b_placed == 2 else None,
         )
 
         # Wave ids are runtime, so one stream serves every wave and one test per
@@ -1437,74 +1417,61 @@ def build_gemm_a8w4_tdm_task(
             base_i8 = fx.recast_iter(p8_shared, base_ptr)
 
             def emit_placed(j, base):
-                lds0 = base + j.lds_off + s * j.lds_stage
-                if const_expr(j.loc == "B" and b_placed == 1):
-                    # Each B owner's half of the tile is one placed granule, and
-                    # the two halves' distance follows the page phases, so every
-                    # owner issues its own half.
-                    wl = wave - j.waves[0]
-                    seg = j.outer // 2
-                    g_ptr = j.g_base + loc_addr(4 * (kt // 2) + 2 * wl + kt % 2)
-                    lds0 = lds0 + wl * (seg * j.lds_row)
-                    nw, wcoord = 1, 0
-                elif const_expr(j.loc == "B"):
-                    # The tile is half loc_sub of the layout tile: its rows' two
-                    # inner halves are layout k-tiles 2 kt, 2 kt + 1, a granule
-                    # each, so every owner copies one granule whole into its
-                    # LDS block.
-                    wl = wave - j.waves[0]
-                    seg = j.outer
-                    g_ptr = j.g_base + loc_addr(4 * kt + 2 * loc_sub + wl)
-                    lds0 = lds0 + wl * B_KHALF
-                    nw, wcoord = 1, 0
-                else:
-                    # A layout k-tile's scale stage is 2 KiB, rows of tile_k /
-                    # b_placed bytes; this tile's rows start loc_sub SB_SUPERS in.
-                    assert SB_SUPERS * SC_INNER * 4 == LOC_STAGE
-                    off = loc_scale(kt * b_placed)
-                    if const_expr(b_placed == 2):
-                        off = off + fx.Int64(loc_sub * (SB_SUPERS * SC_INNER * 2))
-                    seg = j.outer
-                    g_ptr = j.g_base + (off >> 2)
-                    nw, wcoord = j.nw, wave - j.waves[0]
-                if const_expr(j.loc == "S" and b_placed == 2):
-                    # The two layout k-tiles' halves, a stage apart, each one
-                    # contiguous LDS block.
-                    tile = (2, SB_KHALF)
-                    g_str = (j.pair, 1)
-                    l_str = (SB_KHALF, 1)
-                    rest = (0, None)
-                elif const_expr(j.loc == "B" and b_placed == 2):
-                    tile = (seg, B_ROW_STRIDE)
-                    g_str = (j.g_stride, 1)
-                    l_str = (B_ROW_STRIDE, 1)
-                    rest = (0, None)
-                else:
-                    tile = (seg, j.inner)
-                    g_str = (j.g_stride, 1)
-                    l_str = (j.lds_row, 1)
-                    rest = (0, None)
+                # k-tile kt's atoms: LOC_NCOL x LOC_KB pieces the owners take
+                # in turn, each one contiguous box at its column's table address.
+                n_piece = LOC_NCOL * LOC_KB
+                n_round = ceildiv(n_piece, j.nw)
+                wl = wave - j.waves[0]
+                for i in range_constexpr(n_round):
+                    p = wl + i * j.nw
+                    cp = p // LOC_KB
+                    kb = p - cp * LOC_KB
+                    offs = loc_atom(0, fx.Int32(kt) * LOC_KB + kb)
+                    if const_expr(LOC_NCOL > 1):
+                        offs1 = loc_atom(1, fx.Int32(kt) * LOC_KB + kb)
+                        offs = [(cp == 1).select(y, x) for x, y in zip(offs, offs1)]
+                    lds0 = base + j.lds_off + s * j.lds_stage
+                    if const_expr(j.loc == "B"):
+                        g_ptr = j.g_base + offs[0] + fx.Int64(loc_r0 * 1024)
+                        tile = (LOC_ROWS, 1024)
+                        lds0 = lds0 + kb * B_KBLOCK + cp * (LOC_ROWS * 1024)
+                    else:
+                        # 128 B of scales per super-row (two row groups).
+                        g_ptr = j.g_base + ((offs[1] + fx.Int64(loc_r0 * 64)) >> 2)
+                        tile = (LOC_ROWS // 2, 32)
+                        lds0 = lds0 + kb * SB_KBLOCK + cp * (LOC_ROWS // 2 * 32)
+                    if const_expr(n_piece % j.nw and i == n_round - 1):
+                        if p < n_piece:
+                            issue_box(j, g_ptr, tile, lds0)
+                    else:
+                        issue_box(j, g_ptr, tile, lds0)
+
+            def issue_box(j, g_ptr, tile, lds0):
+                """One wave's TDM copy of a dense (rows, row) box."""
+                l_str = (tile[1], 1)
                 atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
                     fx.rocdl.TensorLoad(cache_modifier=j.cm),
-                    tensor_view(g_ptr, tile, g_str),
+                    tensor_view(g_ptr, tile, l_str),
                     fx.make_layout(tile, l_str),
                     tile,
-                    num_warps=nw,
+                    num_warps=1,
                 )
                 if const_expr(j.mask is not None):
                     atom = fx.atom_set_value(atom, "workgroup_mask", fx.Int32(j.mask))
                     atom = fx.atom_set_value(
                         atom, "early_timeout", fx.Int32(int(tdm_early_timeout))
                     )
-                dst = lds_view(lds0, (tile, 1), (l_str, seg * j.lds_row))
+                dst = lds_view(lds0, (tile, 1), (l_str, tile[0] * tile[1]))
                 ts, tg = fx.rocdl.cdna5.tdm_partition(
                     atom,
-                    wcoord,
-                    fx.make_layout(nw, 1),
+                    0,
+                    fx.make_layout(1, 1),
                     dst,
-                    fx.zipped_divide(coord, tile)[None, rest],
+                    fx.zipped_divide(coord, tile)[None, (0, None)],
                 )
                 fx.copy(atom, tg[None, 0], ts[None, 0])
+                if const_expr(tdm_snop):
+                    rocdl.s_nop(0)
 
             def emit(j):
                 base = base_i32 if j.on_i32 else base_i8
@@ -1520,7 +1487,7 @@ def build_gemm_a8w4_tdm_task(
                         j.atom, wave - j.waves[0], fx.make_layout(j.nw, 1), dst, j.blk
                     )
                     fx.copy(j.atom, tg[None, fx.Int32(kt)], ts[None, 0])
-                if const_expr(tdm_snop):
+                if const_expr(tdm_snop and j.loc is None):
                     # A branch must never directly follow a TDM issue (see
                     # mega_moe_gfx1250.tdm_prims); the owner test around this
                     # copy would otherwise end its block on the tensor_load.
@@ -3193,6 +3160,13 @@ def build_gemm_a8w4_tdm_task(
     return gemm_task, block, _kname, cluster_m, layout
 
 
+def loc_sel(c, a, b):
+    """``a if c else b`` for ``iod_locality.domain_tile`` on traced or Python ints."""
+    if isinstance(c, bool):
+        return a if c else b
+    return c.select(fx.Int32(a), fx.Int32(b))
+
+
 @flyc.jit
 def launch_gemm_a8w4_tdm(
     arg_c: fx.Pointer,
@@ -3258,8 +3232,7 @@ def launch_gemm_a8w4_tdm(
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
     n-tiles of that domain (1) or of the other one (2, the remote-only
-    control). A domain's n-tiles come in runs of ``loc_group * b_placed``,
-    which cluster_n must divide.
+    control), in the order of ``iod_locality.domain_tile``.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can
@@ -3328,12 +3301,11 @@ def launch_gemm_a8w4_tdm(
         loc_sched=loc_sched,
         loc_group=loc_group,
     )
-    LOC_RUN = loc_group * max(b_placed, 1)
+    LOC_RUN = schedule_run(tile_n, cluster_n, loc_group)
     if loc_sched:
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
-        assert LOC_RUN % cluster_n == 0
     # The cache key follows only this body's globals, not the kernel's below.
-    _ = launch_rotation
+    _ = launch_rotation, domain_tile, loc_sel
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
@@ -3397,40 +3369,16 @@ def launch_gemm_a8w4_tdm(
                 if const_expr(loc_sched == 2):
                     dom = 1 - dom
                 crank = (cid >> 3) * 4 + (xr & 3)
-                run_sh = LOC_RUN.bit_length() - 1
                 n_mu = ceildiv(ceildiv(rows, tile_m), cluster_m)
-                # Runs of LOC_RUN n-tiles alternate domains; an odd last run
-                # splits in halves (iod_locality).
-                n_run = ceildiv(i32_n, tile_n) >> run_sh
-                last_nt = (n_run - 1) * LOC_RUN
-                cols = (n_run >> 1) * (LOC_RUN // cluster_n)
-                if const_expr(cluster_n <= LOC_RUN // 2):
-                    # The last run's half on this domain: more local columns.
-                    nu = cols + (n_run & 1) * (LOC_RUN // 2 // cluster_n)
-                    tasks = n_mu * nu
-                else:
-                    # A cluster spans the last run: the domains take its
-                    # m-units in turn, after their own columns.
-                    nu = (cols > 0).select(cols, 1)
-                    tasks = n_mu * cols + (n_run & 1) * ((n_mu + 1 - dom) >> 1)
+                n_nt = ceildiv(i32_n, tile_n)
+                _, _, tasks = domain_tile(
+                    crank, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
+                )
                 for t in range(crank, tasks, persistent_workers // cluster_n // 2):
                     # n fastest: a domain's clusters share each m-unit's A.
-                    mu = t // nu
-                    c = t - mu * nu
-                    i = c * cluster_n
-                    nt = (
-                        ((i >> run_sh) << (run_sh + 1))
-                        | (dom << run_sh)
-                        | (i & (LOC_RUN - 1))
+                    mu, nt, _ = domain_tile(
+                        t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
                     )
-                    if const_expr(cluster_n <= LOC_RUN // 2):
-                        nt = (c < cols).select(
-                            nt, last_nt + dom * (LOC_RUN // 2) + (c - cols) * cluster_n
-                        )
-                    else:
-                        shared = t >= n_mu * cols
-                        mu = shared.select(((t - n_mu * cols) << 1) + dom, mu)
-                        nt = shared.select(last_nt, nt)
                     run_task(mu, nt)
             else:
                 tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)

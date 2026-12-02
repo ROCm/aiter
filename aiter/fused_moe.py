@@ -1589,9 +1589,9 @@ def _fused_moe_impl(
             "post-GEMM2 RMSNorm is currently drafted only for the gfx1250 "
             "grouped FlyDSL MoE path"
         )
-    from aiter.ops.flydsl.iod_locality import placed_tile
+    from aiter.ops.flydsl.iod_locality import is_placed
 
-    if placed_tile(w1) or placed_tile(w2):
+    if is_placed(w1) or is_placed(w2):
         raise ValueError(
             "MoE weights placed by moe_shuffle_weight_scale are readable only by "
             "the gfx1250 grouped MoE path, which this call does not take"

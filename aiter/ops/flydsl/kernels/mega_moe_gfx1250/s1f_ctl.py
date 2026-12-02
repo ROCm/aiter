@@ -189,6 +189,28 @@ def _s1f_loc_queues(tile_m: int, xcc_queues: int) -> int:
     return int(mode)
 
 
+#: Placed W1: the domain queues walked with a fixed stride instead of claims
+#: up to these tokens per rank (a producer bucket edge) and tile_m. EP4, LOC1,
+#: stage-1 kernel: DSR1 (top-9) 87.7 -> 80.5 us at 192 tokens/rank (tile_m
+#: 128), DSV4.1 Flash 86.3 -> 78.2 at 192 (32) and 98.2 -> 89.7 at 768 (96);
+#: at 4096 it ran 12% slower on both, at 1536 12% slower with tile_m 256.
+_S1F_LOC_STATIC_MAX_TOKENS = 1024
+_S1F_LOC_STATIC_MAX_TILE_M = 128
+
+
+def _s1f_loc_static(tile_m: int, tokens: int, xcc_queues: int) -> int:
+    """``AITER_MEGA_S1F_LOC_STATIC``: auto (default), 0 or 1."""
+    if xcc_queues:
+        return 0
+    mode = _s1f_mode("AITER_MEGA_S1F_LOC_STATIC")
+    if mode == "auto":
+        return int(
+            int(tokens) <= _S1F_LOC_STATIC_MAX_TOKENS
+            and int(tile_m) <= _S1F_LOC_STATIC_MAX_TILE_M
+        )
+    return int(mode)
+
+
 def read_s1f_mode() -> bool:
     """Dispatch and GEMM1 as one persistent stage-1 kernel; on by default.
 
@@ -560,19 +582,22 @@ class _Stage1Fusion:
         self,
         *,
         tile_m,
-        producers,
+        tokens,
         group_m,
         stage1_act,
         quant_wmma_rep,
-        block_runs,
         tdm_b_th,
         tdm_as_in_prologue=0,
         iod_loc=0,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
+        producers, block_runs = self._variant(tokens)
         xcc_queues = _s1f_xcc_queues(tile_m)
-        loc_queues = _s1f_loc_queues(tile_m, xcc_queues) if iod_loc else 0
+        loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if iod_loc else 0
+        loc_queues = (
+            int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if iod_loc else 0
+        )
         key = (
             tile_m,
             producers,
@@ -585,6 +610,7 @@ class _Stage1Fusion:
             xcc_queues,
             iod_loc,
             loc_queues,
+            loc_static,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -596,6 +622,7 @@ class _Stage1Fusion:
                 xcc_queues=xcc_queues,
                 iod_loc=iod_loc,
                 loc_queues=loc_queues,
+                loc_static=loc_static,
                 rank=config.rank,
                 npes=config.world_size,
                 experts_per_rank=config.experts_per_rank,
@@ -685,14 +712,12 @@ class _Stage1Fusion:
         )
         seen = set()
         for tok in (1, 129, 1025, 2049):
-            producers, block_runs = self._variant(tok)
             launch = self._launcher(
                 tile_m=tile_m,
-                producers=producers,
+                tokens=tok,
                 group_m=group_m,
                 stage1_act=stage1_act,
                 quant_wmma_rep=quant_wmma_rep,
-                block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
                 tdm_as_in_prologue=tdm_as_in_prologue,
                 iod_loc=iod_loc,
@@ -790,7 +815,6 @@ class _Stage1Fusion:
                 "the tiles fused_moe does"
             )
         tokens = int(step["token_count"])
-        producers, block_runs = self._variant(tokens)
         group_m = _S1F_GROUP_M
         bufs = {**self.d._slot_bufs(step["slot"])}
         if stream is None:
@@ -854,11 +878,10 @@ class _Stage1Fusion:
                 )
         launch = self._launcher(
             tile_m=align_m,
-            producers=producers,
+            tokens=tokens,
             group_m=group_m,
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
-            block_runs=block_runs,
             tdm_b_th=b_th,
             tdm_as_in_prologue=asp,
             iod_loc=loc,

@@ -513,8 +513,7 @@ def moe_shuffle_weight_scale(
         from aiter.ops.flydsl import iod_locality
 
         if iod_locality.mode():
-            place = iod_locality.place_w13 if gate_up else iod_locality.place_w2
-            place(weight, weight_scale, experts_cnt)
+            iod_locality.place(weight, weight_scale, experts_cnt)
     return weight, weight_scale
 
 
