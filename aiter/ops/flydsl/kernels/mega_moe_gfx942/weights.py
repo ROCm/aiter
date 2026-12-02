@@ -28,90 +28,7 @@ the returned f32 scales the largest scale of its 128-row block row (1 if that ro
 zero), so the K loop's ratios of consecutive scales stay within the checked span.
 """
 
-import functools
-
-import flydsl.compiler as flyc
-import flydsl.expr as fx
 import torch
-from flydsl.expr import gpu, range_constexpr
-
-from ..tensor_shim import _run_compiled
-from .mem import _pointer
-
-
-def _scale_index(row, group, groups):
-    # shuffle_scale_a16w4: [rows/32, groups/8, 4, 16, 2, 2].
-    return (
-        (row // 32) * (groups * 32)
-        + (group // 8) * 256
-        + (group % 4) * 64
-        + (row % 16) * 4
-        + ((group // 4) % 2) * 2
-        + (row % 32) // 16
-    )
-
-
-@functools.cache
-def _channel_exp_launcher(rows, cols, device):
-    """Launcher of the channel-exponent kernel for ``rows`` x ``cols`` weights on
-    ``device`` (a compiled launcher runs on one device only)."""
-    groups = cols // 32
-    rows_per_wave = 4 if cols >= 4096 else 16
-    partitions = 64 // rows_per_wave
-    if groups % partitions:
-        raise ValueError("unsupported scale group geometry")
-    rounds = groups // partitions
-    rows_per_block = 4 * rows_per_wave
-
-    @flyc.kernel(known_block_size=(256, 1, 1))
-    def kernel(scales: fx.Int64, output: fx.Int64):
-        tid = fx.Int32(gpu.thread_id("x"))
-        row = (
-            fx.Int32(gpu.block_id("x")) * rows_per_block
-            + (tid // 64) * rows_per_wave
-            + tid % rows_per_wave
-        )
-        part = (tid % 64) // rows_per_wave
-        if row < rows:
-            largest = fx.Int32(0)
-            for j in range(rounds):
-                group = part + j * partitions
-                code = fx.ptr_load(
-                    fx.add_offset(
-                        _pointer(scales, fx.Uint8, 1),
-                        fx.Int64(_scale_index(row, group, groups)),
-                    )
-                )
-                largest = fx.max(largest, code.to(fx.Int32) & 255)
-            for bit in range_constexpr(partitions.bit_length() - 1):
-                largest = fx.max(largest, largest.shuffle_xor(rows_per_wave << bit, 64))
-            if part == 0:
-                fx.ptr_store(largest, fx.add_offset(_pointer(output, fx.Int32, 4), row))
-
-    @flyc.jit
-    def launch(scales: fx.Int64, output: fx.Int64, stream: fx.Stream):
-        kernel(scales, output).launch(
-            grid=((rows + rows_per_block - 1) // rows_per_block,),
-            block=(256,),
-            stream=stream,
-        )
-
-    return launch
-
-
-def channel_exponents(packed, scales):
-    """int32 [E, N]: per output channel, the largest e8m0 code of the preshuffled
-    ``scales`` of ``packed`` [E, N, K/2]."""
-    experts, n, kp = packed.shape
-    result = torch.empty((experts, n), device=packed.device, dtype=torch.int32)
-    launch = _channel_exp_launcher(experts * n, kp * 2, packed.device.index)
-    _run_compiled(
-        launch,
-        scales.data_ptr(),
-        result.data_ptr(),
-        torch.cuda.current_stream(packed.device),
-    )
-    return result
 
 
 def _fast_decode(w_u8):
@@ -119,28 +36,27 @@ def _fast_decode(w_u8):
     (k_j | k_{j+4} << 4), and -0 (0x8) -> +0."""
     b = w_u8.reshape(-1, 4)
     nib = torch.stack([b & 0xF, b >> 4], dim=-1).reshape(-1, 8)  # k0..k7
-    nib = torch.where(nib == 8, torch.zeros_like(nib), nib)
+    nib.masked_fill_(nib == 8, 0)
     return (nib[:, :4] | (nib[:, 4:] << 4)).contiguous().view(-1)
 
 
-def _predelta(w_u8, scale_u8, exp):
-    """fd2 scales from the standard preshuffled W / e8m0 scale bytes: scale byte ->
-    min(max_code - code, 11) * 8. The kernels decode a group with max_code - code > 11
-    to 0, so its W must be all zero (ValueError otherwise). ``exp``:
-    ``channel_exponents`` of the original scales.
+def _predelta(w_u8, scale_u8):
+    """-> (fd2 scales, int32 per-output-channel max e8m0 code ``max_code``) from the
+    standard preshuffled W / e8m0 scale bytes: scale byte -> min(max_code - code, 11) * 8.
+    The kernels decode a group with max_code - code > 11 to 0, so its W must be all zero
+    (ValueError otherwise).
 
     W bytes are (N/16, K/128, klane 4, nlane 16, 16 B): 16 B = the 32-K group
     kg = k128*4 + klane of column n = n16*16 + nlane. Scale bytes are (N/32, K/256,
     klane 4, nlane 16, kpack 2, npack 2): column n32*32 + npack*16 + nlane, group
     k256*8 + kpack*4 + klane."""
-    NT = exp.numel()  # all experts' output channels
+    NT = w_u8.shape[0] * w_u8.shape[1]  # all experts' output channels
     K = w_u8.numel() * 2 // NT
     G = K // 32
     assert K % 256 == 0 and NT % 32 == 0 and scale_u8.numel() == NT * G
     s6 = scale_u8.reshape(NT // 32, K // 256, 4, 16, 2, 2)
     code = s6.permute(0, 5, 3, 1, 4, 2).reshape(NT, G).to(torch.int32)
-    max_code = exp.reshape(NT, 1).to(torch.int32)
-    assert torch.equal(code.amax(-1, keepdim=True), max_code), "channel max mismatch"
+    max_code = code.amax(-1, keepdim=True)
     diff = max_code - code
     d8 = (diff.clamp(max=11) * 8).to(torch.uint8)
     s = d8.view(NT // 32, 2, 16, K // 256, 2, 4).permute(0, 3, 5, 2, 4, 1)
@@ -152,7 +68,7 @@ def _predelta(w_u8, scale_u8, exp):
             f"{lost} 32-K groups hold nonzero weights more than 11 binades below their "
             "output channel's largest scale; the kernels' FP8 decode would flush them"
         )
-    return s.contiguous().view(-1)
+    return s.contiguous().view(-1), max_code.view(-1)
 
 
 def prepare_weights(w1, w1_scale, w2, w2_scale):
@@ -163,7 +79,7 @@ def prepare_weights(w1, w1_scale, w2, w2_scale):
         raise ValueError(f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} do not match")
     out = []
     for w, s in ((w1, w1_scale), (w2, w2_scale)):
-        # channel_exponents reads the scales through a raw pointer on W's GPU.
+        # The fd2 form is built where the kernels read it: on W's GPU.
         if w.device.type != "cuda" or s.device != w.device:
             raise ValueError(
                 f"W on {w.device}, its scales on {s.device}: expected one GPU"
@@ -179,9 +95,8 @@ def prepare_weights(w1, w1_scale, w2, w2_scale):
         # e8m0 0xFF is NaN: the fd2 form has no NaN, so it would come out finite.
         if bool((s_u8 == 0xFF).any()):
             raise ValueError("an e8m0 scale is 0xFF (NaN): expected finite scales")
-        exp = channel_exponents(w_u8, s_u8)  # from the original scales
-        s_u8 = _predelta(w_u8, s_u8, exp)
-        tail = exp.contiguous().view(-1).view(torch.uint8)
+        s_u8, exp = _predelta(w_u8, s_u8)
+        tail = exp.view(torch.uint8)
         out += [_fast_decode(w_u8).view(w_u8.shape), torch.cat([s_u8, tail])]
     return tuple(out)
 

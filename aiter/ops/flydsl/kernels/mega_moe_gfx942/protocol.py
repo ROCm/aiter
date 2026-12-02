@@ -18,6 +18,21 @@ def qx_of(x_quant):
 # The EP sizes (ranks, NPES) the kernels take: powers of two of at most 8 (a rank is a
 # lane mask into a peer table, and a route's source id keeps 3 bits for its rank).
 EP_SIZES = (4, 8)
+# The MoE layers the kernels run, (H, I) -> (routed experts, top-k values):
+# DeepSeek-V4-Flash (top-6) and MiMo-V2.6-Flash (top-8), DeepSeek-V4.1-Flash. A layer
+# is matched by (H, I): another one with these dimensions, an expert count in range
+# and one of these top-k values runs as well.
+LAYERS = {(4096, 2048): (256, (6, 8)), (5120, 2304): (384, (6,))}
+
+
+def layer_takes(model_dim, inter_dim, experts, topk):
+    """Whether (H, I) is one of LAYERS with one of its top-k values, and ``experts``
+    its routed experts plus up to half as many redundant copies of experts (sglang's
+    ``--ep-num-redundant-experts``)."""
+    routed, topks = LAYERS.get((model_dim, inter_dim), (0, ()))
+    return 0 < routed <= experts <= routed + routed // 2 and topk in topks
+
+
 QUEUES = 8
 QSTRIDE = 16  # i32 between two ticket counters (separate cache lines)
 SCHED_EXPECTED = QUEUES * QSTRIDE

@@ -257,9 +257,7 @@ def _bench(rank, args):
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
     weights, _ = _make_weights(rank, args.quant)
-    weights = MegaMoEGfx942.prepare_weights(
-        *weights, w1_gate_up_interleaved=False, quant=args.quant
-    )
+    weights = MegaMoEGfx942.prepare_weights(*weights, quant=args.quant)
     copies = [weights] + [
         tuple(t.clone() for t in weights) for _ in range(args.copies - 1)
     ]
@@ -512,8 +510,8 @@ def _fit(cases, times, paths, tol=0.02):
 
 
 def _tune_report(args, cases, times, paths, policy):
-    from aiter.jit.utils.chip_info import get_cu_num
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import RoutePolicy
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942.mega_moe import device_cus
 
     fitted = RoutePolicy(*_fit(cases, times, paths))
     names = {"small_M": "small", "main": "main", "large_M": "large"}
@@ -546,7 +544,7 @@ def _tune_report(args, cases, times, paths, policy):
         policy,
         100 * (totals["measured"] / totals["best"] - 1),
     )
-    key = (get_cu_num(), WORLD, H, I, E // WORLD, TOPK, args.quant)
+    key = (device_cus(), WORLD, H, I, E // WORLD, TOPK, args.quant)
     log("routes.py _TUNED row:\n    %s: %s,", key, fitted)
 
 

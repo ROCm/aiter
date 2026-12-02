@@ -91,22 +91,29 @@ normal FP8 for its largest values. large_M's ``forward`` quantizes x with aiter'
 per_1x128 quant, which floors amax at 1e-10 instead.
 """
 
-import os
 from contextlib import nullcontext
 
 import torch
 
 from . import weights as _weights
-from .protocol import BUFFER_BYTES_MAX, EP_SIZES
+from .protocol import BUFFER_BYTES_MAX, EP_SIZES, layer_takes
 from .routes import LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_for
 
 # The gfx942 GPUs this build runs, CUs -> XCDs: MI300X / MI325X (8 XCDs of 38 CUs) and
 # MI308X (4 XCDs of 20 CUs). The kernels size their persistent grids by the CUs and map
 # their 8 per-XCD task queues onto the XCDs (atomic._home_queue).
 _XCDS = {304: 8, 80: 4}
-# The layers this build runs, (H, I) -> (routed experts, top-k values): DeepSeek-V4-Flash
-# (top-6) and MiMo-V2.6-Flash (top-8), DeepSeek-V4.1-Flash.
-_LAYERS = {(4096, 2048): (256, (6, 8)), (5120, 2304): (384, (6,))}
+
+
+def device_cus():
+    """The current device's CUs (``multi_processor_count``, which the grids get), not
+    ``chip_info.get_cu_num()``: CU_NUM, set to pick tuned configs, may name another
+    GPU, and the XCD count and the route policy must be the device's own."""
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+
+
 # a8w4: mxfp4 experts (fd2 W); a8w8: fp8 experts with 128x128 block scales (W in the
 # (16, 16) preshuffle)
 _WQ = {"a8w4": "fp4", "a8w8": "fp8"}
@@ -118,22 +125,22 @@ def eligible(
     """Whether this build runs the layer: gfx942 with 304 CUs (MI300X / MI325X) or 80
     (MI308X), EP4 or EP8 and the MoE layer of DeepSeek-V4-Flash (H 4096, I 2048, 256
     experts, top-6), MiMo-V2.6-Flash (the same with top-8) or DeepSeek-V4.1-Flash (H 5120,
-    I 2304, 384 experts, top-6), a8w4 or a8w8 (a8w8: a rank's fp8 w1 below 2 GiB, the
-    GEMM cores address W with i32 offsets). ``experts`` may add redundant copies of
-    experts, up to half the layer's own count, as long as world_size divides the sum."""
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    I 2304, 384 experts, top-6), a8w4 or a8w8 with a rank's w1 below 2 GiB (the GEMM
+    cores address W with i32 offsets; a8w8's fp8 w1 is twice a8w4's). ``experts`` may
+    add redundant copies of experts, up to half the layer's own count, as long as
+    world_size divides the sum."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if world_size not in EP_SIZES or experts % world_size:
+    if world_size not in EP_SIZES or experts % world_size or quant not in _WQ:
         return False
-    routed, topks = _LAYERS.get((model_dim, inter_dim), (0, ()))
     w1_bytes = experts // world_size * 2 * inter_dim * model_dim
+    if quant == "a8w4":
+        w1_bytes //= 2  # two fp4 values a byte
     return (
         get_gfx_runtime() == "gfx942"
-        and get_cu_num() in _XCDS
-        and routed <= experts <= routed + routed // 2
-        and topk in topks
-        and quant in _WQ
-        and (quant == "a8w4" or w1_bytes < BUFFER_BYTES_MAX)
+        and device_cus() in _XCDS
+        and layer_takes(model_dim, inter_dim, experts, topk)
+        and w1_bytes < BUFFER_BYTES_MAX
         and act == "silu"
     )
 
@@ -153,7 +160,9 @@ class MegaMoEGfx942:
     same receive rows, output rows and GEMM1 output. Both are off by default.
     ``forward(..., counts=)`` runs each call on the path ``route_policy`` (default:
     ``routes.policy_for`` this device and layer) picks for every rank's rows; a call
-    without them runs large_M, or the main path after ``set_large_m_enabled(False)``."""
+    without them runs large_M, or the main path after ``set_large_m_enabled(False)``.
+    ``check_route`` (debugging) has every call compare the ranks' paths first
+    (``_check_route``)."""
 
     def __init__(
         self,
@@ -177,6 +186,7 @@ class MegaMoEGfx942:
         large_m_enabled=False,
         x_quant="per_1x128",
         route_policy=None,
+        check_route=False,
     ):
         if not eligible(
             world_size=world_size,
@@ -190,8 +200,8 @@ class MegaMoEGfx942:
             raise ValueError(
                 "MegaMoEGfx942 runs gfx942 (304 or 80 CUs), EP4 or EP8, a8w4 or a8w8 "
                 "silu, H 4096, I 2048, 256 experts, top-6 or top-8, or H 5120, I 2304, "
-                "384 experts, top-6 (plus up to half as many redundant experts; a8w8: "
-                "a rank's fp8 w1 below 2 GiB); got "
+                "384 experts, top-6 (plus up to half as many redundant experts), a "
+                "rank's w1 below 2 GiB; got "
                 f"world_size={world_size} "
                 f"model_dim={model_dim} inter_dim={inter_dim} experts={experts} "
                 f"topk={topk} quant={quant} act={act}"
@@ -204,11 +214,9 @@ class MegaMoEGfx942:
             raise ValueError(f"swiglu_limit={swiglu_limit} must be non-negative")
         if route_policy is not None and not isinstance(route_policy, RoutePolicy):
             raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
-        from aiter.jit.utils.chip_info import get_cu_num
-
         from .protocol import qx_of
 
-        self._cus = get_cu_num()
+        self._cus = device_cus()
         self._xcds = _XCDS[self._cus]
         self.rank, self.world_size = int(rank), int(world_size)
         self.model_dim, self.inter_dim = int(model_dim), int(inter_dim)
@@ -225,6 +233,7 @@ class MegaMoEGfx942:
             quant=quant,
         )
         self.dev = torch.device("cuda", torch.cuda.current_device())
+        self._check_routes = bool(check_route)
         limit = float(swiglu_limit)
         # As MegaMoEV2: a limit of 0 means no clamp.
         self._act = "silu_clamped" if limit > 0 else "silu"
@@ -344,18 +353,12 @@ class MegaMoEGfx942:
     # ---- weights ---------------------------------------------------------------
 
     @staticmethod
-    def prepare_weights(
-        w1, w1_scale, w2, w2_scale, *, w1_gate_up_interleaved=False, quant="a8w4"
-    ):
+    def prepare_weights(w1, w1_scale, w2, w2_scale, *, quant="a8w4"):
         """One layer's local experts -> ``(w1, w1_scale, w2, w2_scale)`` as the kernels
-        read them. a8w4: the standard aiter a16w4 preshuffle -> fd2; a8w8: fp8 in aiter's
-        (16, 16) preshuffle with f32 128x128 block scales, read as they are (the W of
-        zero-scale blocks zeroed in place, their returned scales nonzero). Load time,
-        once per layer."""
-        if w1_gate_up_interleaved:
-            raise NotImplementedError(
-                "MegaMoEGfx942 takes w1 shuffled with gate_up=False for now"
-            )
+        read them. a8w4: the standard aiter a16w4 preshuffle (w1 shuffled with
+        gate_up=False) -> fd2; a8w8: fp8 in aiter's (16, 16) preshuffle with f32 128x128
+        block scales, read as they are (the W of zero-scale blocks zeroed in place, their
+        returned scales nonzero). Load time, once per layer."""
         if quant == "a8w8":
             return _weights.prepare_weights_a8w8(w1, w1_scale, w2, w2_scale)
         if quant != "a8w4":
@@ -512,12 +515,12 @@ class MegaMoEGfx942:
             )
         if route == LARGE_M and self._large is None:
             raise ValueError("large_M is not built (large_m_enabled)")
-        if os.environ.get("AITER_MEGA_GFX942_CHECK_ROUTE") == "1":
+        if self._check_routes:
             self._check_route(route)
         return route, busiest
 
     def _check_route(self, route):
-        """AITER_MEGA_GFX942_CHECK_ROUTE=1 (debugging): the ranks' paths compared over
+        """``check_route=True`` (debugging): the ranks' paths compared over
         torch.distributed's default group, when it spans the EP ranks and outside graph
         capture, so that ranks given different counts raise instead of hanging."""
         import torch.distributed as dist
@@ -635,7 +638,8 @@ class MegaMoEGfx942:
         float8_e4m3fnuz [T, H] and x_scale f32 [T, H / 128] ("per_1x128") or [T]
         ("per_token"), on the main path or large_M. A row's per_1x128 scales must stay
         within the span the module docstring gives (about 2^99 below an earlier group's
-        at most)."""
+        at most). As ``forward``, the output is always sliced to T rows
+        (``slice_output`` has no effect)."""
         T, H = x_q.shape
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
@@ -665,7 +669,8 @@ class MegaMoEGfx942:
         small-input capacity (a8w8). ``max_tokens``: the most rows of this call on any
         EP rank, the same on every rank; on MI308X (80 CUs) it also picks the small
         kernel's variant (``small_m.SMALL_KEY_CU80_TINY`` up to
-        ``small_m.SMALL_TINY_ROWS`` rows)."""
+        ``small_m.SMALL_TINY_ROWS`` rows). As ``forward``, the output is always sliced
+        to this rank's rows (``slice_output`` has no effect)."""
         if self._small is None:
             raise RuntimeError("the small-input path is off (small_m_enabled)")
         if x_bf16.dtype != torch.bfloat16:

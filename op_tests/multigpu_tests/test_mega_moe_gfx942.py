@@ -766,8 +766,8 @@ def test_routes():
     refuses counts that are not one per rank within max_tok_per_rank, and takes its
     layer's measured policy, the nearest one's (other experts per rank) or its device's
     default."""
-    from aiter.jit.utils.chip_info import get_cu_num
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import routes
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942.mega_moe import device_cus
 
     small, main, large = routes.SMALL_M, routes.MAIN, routes.LARGE_M
     policy = routes.RoutePolicy(small_max=128, main_max=999, main_total=2500)
@@ -824,7 +824,7 @@ def test_routes():
     )
     shape = {"model_dim": H, "inter_dim": I, "topk": TOPK, "quant": _STATE["quant"]}
     assert alone.route_policy == routes.policy_for(
-        cus=get_cu_num(), world_size=WORLD, experts=E, **shape
+        cus=device_cus(), world_size=WORLD, experts=E, **shape
     )
 
 
@@ -870,9 +870,7 @@ def _worker(rank, port, args):
         if quant == "a8w4":
             test_prepare_weights_checks()
         weights, ref_weights = _make_weights(rank, quant)
-        weights = MegaMoEGfx942.prepare_weights(
-            *weights, w1_gate_up_interleaved=False, quant=quant
-        )
+        weights = MegaMoEGfx942.prepare_weights(*weights, quant=quant)
         _STATE.update(rank=rank, ref_weights=ref_weights)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),

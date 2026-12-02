@@ -212,7 +212,7 @@ def compile_ep_mega(
                 # loads find the queues that may still hold tasks: once all are handed out, the leftover workgroups
                 # of the (over-sized) grid exit after one round of loads instead of contending atomics (an atomic
                 # per leftover workgroup, even on the home queue only, slows the tasks still running).
-                home = _home_queue(xcds)
+                home = _home_queue(xcds) & (queues - 1)
                 cand = home
                 got = fx.Int32(-1)
                 if const_expr(prefetched is not None):
@@ -421,7 +421,7 @@ def compile_ep_mega(
             holder = []
 
             def hook():
-                queue_addr = sched + fx.Int64(_home_queue(xcds) * 4)
+                queue_addr = sched + fx.Int64((_home_queue(xcds) & (queues - 1)) * 4)
                 taken = fx.Int32(-1)
                 if wave == 0:
                     # Read back only at the next take_ticket: the epilogue's own loads retire it on the way.

@@ -282,7 +282,7 @@ def main():
             H, net["inter_dim"], E // world, rank, args.seed, device
         )
         w1, w1_scale, w2, w2_scale = MegaMoEGfx942.prepare_weights(
-            *kernel_w, w1_gate_up_interleaved=False, quant="a8w4"
+            *kernel_w, quant="a8w4"
         )
         del kernel_w
         x, wts, ids = _make_inputs(
