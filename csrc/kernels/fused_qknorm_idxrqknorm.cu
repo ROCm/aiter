@@ -438,8 +438,10 @@ __device__ __forceinline__ void storeCacheElems(cache_t* __restrict__ dst,
     {
         storeElems(dst, elems);
     }
-    else if constexpr(sizeof(cache_t) == 1 && sizeof(scalar_t) == 2 && kElemsPerLane == 4)
+    else
     {
+        // every quantized cache is fp8: four bytes, one 32-bit store
+        static_assert(sizeof(cache_t) == 1 && sizeof(scalar_t) == 2 && kElemsPerLane == 4);
         float rounded[kElemsPerLane];
         unpackElems<scalar_t>(roundPackElems<scalar_t>(elems), rounded);
         uint32_t packed = 0;
@@ -450,15 +452,6 @@ __device__ __forceinline__ void storeCacheElems(cache_t* __restrict__ dst,
             packed |= static_cast<uint32_t>(__builtin_bit_cast(uint8_t, q)) << (8 * i);
         }
         storePacked(dst, packed);
-    }
-    else
-    {
-#pragma unroll
-        for(int i = 0; i < kElemsPerLane; ++i)
-        {
-            const scalar_t rounded = static_cast<scalar_t>(elems[i]);
-            dst[i] = opus::cast<cache_t>(static_cast<float>(rounded) / scale);
-        }
     }
 }
 
