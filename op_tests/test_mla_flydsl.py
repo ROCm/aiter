@@ -85,7 +85,7 @@ PS1_Q_SEQ_LENS = {
     # Past 128 / nhead rows the planner cuts the query into several qo tiles.
     32: (1, 2, 3, 4, 5, 6, 7, 8),
     64: (1, 2, 3, 4, 5, 6, 7, 8),
-    96: (1, 2, 3, 4, 5, 6, 8),
+    96: (1, 2, 3, 4, 5, 6, 7, 8),
     128: (1,),
 }
 # Query lengths ps1-vs-asm compares at (those ASM PS64 has kernels for).
@@ -106,7 +106,7 @@ ASM_PADDED_HEADS = {96: 128}
 # below it a longer query is cut into several qo tiles.
 PLANNER_PACKED_Q_BUDGET = 128
 # FP8 shapes eligible for row packing.
-ROW_PACKED_SHAPES = ((96, 5),)
+ROW_PACKED_SHAPES = ((96, 5), (96, 7), (96, 8))
 ROW_PACK_MIN_BATCHES = 16
 
 
