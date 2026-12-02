@@ -322,12 +322,14 @@ def test_release_frees_workspaces_and_kernels(route_spy):
     _call(q, k, v, out, cu, used, table, qlen=1, backend="flydsl")
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() > baseline
-    assert compile_pa_decode_pingpong.cache_info().currsize > 0
+    # Launch handles: an AOT cache hit never calls the factory itself.
+    assert compile_pa_decode_pingpong.lazy.cache_info().currsize > 0
     release_flydsl_resources()
     assert torch.cuda.memory_allocated() == baseline
     assert flydsl_ua._WORKSPACES == {}
+    assert compile_pa_decode_pingpong.lazy.cache_info().currsize == 0
     assert compile_pa_decode_pingpong.cache_info().currsize == 0
-    assert compile_query_block_map.cache_info().currsize == 0
+    assert compile_query_block_map.lazy.cache_info().currsize == 0
     out.zero_()
     _call(q, k, v, out, cu, used, table, qlen=1, backend="flydsl")
     _check(out, _reference(q, k, v, used, table, 1))
@@ -386,8 +388,9 @@ def test_sliding_window_shares_ctas_across_queries(qlen, batch, monkeypatch, rou
 
     def spy(**kw):
         ctas.append(kw["query_length"])
-        return compile_launch(**kw)
+        return compile_launch.lazy(**kw)
 
+    spy.lazy = spy
     monkeypatch.setattr(pingpong, "compile_pa_decode_pingpong", spy)
     lengths = (300, 129, 4097, 64) * (batch // 4)
     q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=qlen)
@@ -1017,7 +1020,9 @@ def test_paired_graph_replay_follows_new_lengths(
 
     def spy(**kw):
         paired.append(kw.get("pair_ctas", False))
-        return compile_launch(**kw)
+        return compile_launch.lazy(**kw)
+
+    spy.lazy = spy
 
     monkeypatch.setattr(pingpong, "compile_pa_decode_pingpong", spy)
     q, k, v, out, cu, used, table = _inputs(lengths, 128, qlen=qlen, hkv=hkv)

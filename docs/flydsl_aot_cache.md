@@ -666,6 +666,14 @@ and gfx950:
 | Replay | Arch | Cache | Launcher | How |
 |---|---|---|---|---|
 | `pa_decode_plan` | gfx942, gfx950 | `pa_decode_plan` | `kernels/pa_decode_plan.py:compile_pa_decode_plan` | `aot_factory`, `plan_pa_decode` launches `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `pa_decode_pingpong` | `kernels/pa_decode_pingpong.py:compile_pa_decode_pingpong` | `aot_factory`; the BF16 unified-attention routes launch `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `pa_decode_query_block_map` | `kernels/pa_decode_plan.py:compile_query_block_map` | `aot_factory`, `build_query_block_map` launches `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `pa_decode_ps_reduce` | `kernels/pa_decode_reduce.py:pa_decode_ps_reduce_launcher` | `aot_factory` over `compile_pa_decode_ps_reduce`, whose dict holds two launchers: it returns the one `query_map` selects; `launch_pa_decode_ps_reduce` (also `pa_decode`'s) launches `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `unified_attention_varlen_tile`, `_plan`, `_tail_reduce` | `unified_attention_varlen.py:compile_tile_kernel`, `compile_plan`, `compile_tail_reduce` | `aot_factory` + `.lazy`; sources include `unified_attention_bf16.py`, whose geometry constants the kernels bake |
+| `unified_attention_bf16` | gfx950 | `pa_decode_pingpong` | `kernels/pa_decode_pingpong.py:compile_pa_decode_pingpong` | `aot_factory`; the BF16 unified-attention routes launch `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `pa_decode_query_block_map` | `kernels/pa_decode_plan.py:compile_query_block_map` | `aot_factory`, `build_query_block_map` launches `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `pa_decode_ps_reduce` | `kernels/pa_decode_reduce.py:pa_decode_ps_reduce_launcher` | `aot_factory` over `compile_pa_decode_ps_reduce`, whose dict holds two launchers: it returns the one `query_map` selects; `launch_pa_decode_ps_reduce` (also `pa_decode`'s) launches `.lazy(...)` |
+| `unified_attention_bf16` | gfx950 | `unified_attention_varlen_tile`, `_plan`, `_tail_reduce` | `unified_attention_varlen.py:compile_tile_kernel`, `compile_plan`, `compile_tail_reduce` | `aot_factory` + `.lazy`; sources include `unified_attention_bf16.py`, whose geometry constants the kernels bake |
 | `chunk_gdn_h` | gfx942 | `chunk_gated_delta_h` | `linear_attention_prefill_kernels._get_or_compile_opt` | `aot_factory` + `.lazy`; the flags the caller passes are coerced with `bool()` |
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdr_prefill/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
@@ -680,7 +688,24 @@ kept on the builder's result); `conv_kernels._dispatch` now launches the
 (`tensor_shim._compile_and_keep`, under the same, empty, `CONV_COMPILE_HINTS`)
 and calls the function it got directly afterwards.
 `op_tests/test_flydsl_pa_decode.py` spies on `compile_pa_decode_plan`; its
-spy now wraps `.lazy`.
+spy now wraps `.lazy`. `op_tests/test_unified_attention_bf16.py` spies on
+`compile_pa_decode_pingpong` the same way, and counts the `.lazy` handles
+that `release_flydsl_resources` drops: a hit never calls the factory.
+
+The BF16 unified attention's replay is not in `AOT_MODULES`, so a build does
+not run it: run `python -m aiter.aot.flydsl.unified_attention_bf16` to
+prebuild its entries. It was validated on gfx950 (MI355X, FlyDSL 0.5.3):
+its op test and `op_tests/test_flydsl_pa_decode.py` pass on an empty cache
+directory (building the entries), again on it (no builds), under `verify`
+and under mode `0`; a benchmark of its routes, which never releases, builds
+every UA cache once, then loads them with no JIT fallback and passes under
+`verify`. Each loaded object disassembles to the JIT's instructions, and
+kernel and graph times, and host time per eager call, match the JIT path.
+A fresh process's first call with a warm FlyDSL cache took 725-970 ms
+(trace) and takes 20-25 ms on the window and optimized-varlen routes, and
+300 ms on the others, nearly all of it importing `pa_decode` for the
+reducer launcher. `release_flydsl_resources` resets these factories, which
+keeps them on the JIT path for the rest of that process.
 
 No key needed a value moved to the caller: every value these factories read
 is one of their arguments (tuned BV, tile, split count, the gfx942 schedule
@@ -1046,9 +1071,10 @@ path's). Issue 4 is in the JIT path and remains.
   does, they take the JIT path.
 - Only the launchers in §5 are converted: those of the AOT replays on gfx942
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
-  prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
-  intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
-  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  prefill kernels, conv3d, the gfx950 FP8 attention, the gfx950 BF16
+  unified attention and the gfx950 intranode MegaMoE), the GEMMs and
+  grouped MoE of gfx1250 (§5.8), and the QKV front, ring HGEMMs and gfx1250
+  conv3d (§5.9). Other FlyDSL kernels,
   e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay

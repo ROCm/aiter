@@ -68,6 +68,13 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # Route switches and tuning file of unified_attention_bf16.py: they
+        # pick the route, and tuned values reach kernels as factory arguments.
+        "AITER_UNIFIED_ATTN_FLYDSL",
+        "AITER_UNIFIED_ATTN_FLYDSL_SWA",
+        "AITER_UNIFIED_ATTN_FLYDSL_TUNING",
+        "AITER_UNIFIED_ATTN_FLYDSL_VARLEN",
+        "AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -132,6 +139,12 @@ _QKV_FRONT = (
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
+)
+# The optimized varlen BF16 unified attention: its kernels take the geometry
+# constants (head dims, GQA, query block) of unified_attention_bf16.py.
+_UA_VARLEN = (
+    "kernels/utils.py",
+    "unified_attention_bf16.py",
 )
 
 # Cache name -> {"sources": (...), "env": (...)}; either may be left out.
@@ -374,6 +387,30 @@ AOT_CACHES = {
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
+    "pa_decode_query_block_map": {},
+    "pa_decode_ps_reduce": {
+        "sources": ("kernels/dpp_utils.py", "kernels/utils.py"),
+    },
+    "pa_decode_pingpong": {
+        "sources": (
+            "kernels/pa_decode/op_lds.py",
+            "kernels/pa_decode/traits.py",
+            "kernels/utils.py",
+            "kernels/dpp_utils.py",
+            "kernels/mxfp4_gemm_common.py",
+            "kernels/act.py",
+            "kernels/layout_utils.py",
+        ),
+    },
+    "unified_attention_varlen_tile": {
+        "sources": _UA_VARLEN,
+    },
+    "unified_attention_varlen_plan": {
+        "sources": _UA_VARLEN,
+    },
+    "unified_attention_varlen_tail_reduce": {
+        "sources": _UA_VARLEN,
+    },
     "chunk_gated_delta_h": {
         "sources": (
             "kernels/gdr_prefill/chunk_gated_delta_h.py",

@@ -3,12 +3,13 @@
 
 """Partitioned-softmax reduction kernel for FlyDSL paged attention."""
 
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .dpp_utils import dpp_xor_f32
 from .tensor_shim import (
@@ -1112,3 +1113,40 @@ def compile_pa_decode_ps_reduce(
         "launch_varlen": launch_pa_decode_ps_reduce_varlen,
         "kernel": pa_decode_reduce_kernel,
     }
+
+
+@aot_factory("pa_decode_ps_reduce")
+@cache
+def pa_decode_ps_reduce_launcher(
+    *,
+    architecture: str | None = None,
+    max_context_partition_num: int,
+    head_size: int,
+    output_dtype_str: str,
+    logits_dtype_str: str,
+    sink_dtype_str: str,
+    use_sinks: bool,
+    query_group_size: int,
+    pairs: bool = False,
+    parallel_groups: int = 1,
+    num_xcds: int = 0,
+    query_map: bool = False,
+):
+    """The launch ``compile_pa_decode_ps_reduce`` builds for these arguments:
+    its varlen launch (which takes the query map) when ``query_map``. The AOT
+    cache binds one launcher per key, not the factory's dict."""
+    compiled = compile_pa_decode_ps_reduce(
+        architecture=architecture,
+        max_context_partition_num=max_context_partition_num,
+        head_size=head_size,
+        output_dtype_str=output_dtype_str,
+        logits_dtype_str=logits_dtype_str,
+        sink_dtype_str=sink_dtype_str,
+        use_sinks=use_sinks,
+        query_group_size=query_group_size,
+        pairs=pairs,
+        parallel_groups=parallel_groups,
+        num_xcds=num_xcds,
+        query_map=query_map,
+    )
+    return compiled["launch_varlen" if query_map else "launch"]

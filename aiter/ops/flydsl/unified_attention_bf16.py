@@ -456,7 +456,8 @@ def release_flydsl_resources() -> None:
     will replay again: replays read the freed workspaces, and dropping a compiled
     kernel unloads its HIP module. Do not call it concurrently with a
     unified-attention call on any thread or stream. The next call allocates and
-    compiles again, so capture once more needs an uncaptured warmup.
+    compiles again, on the JIT path rather than from the FlyDSL AOT cache for
+    the rest of the process, so capture once more needs an uncaptured warmup.
     """
     import sys
 
@@ -726,7 +727,7 @@ def _unified_attention_varlen(
                 ptr_arg(psum, fx.Float32),
                 ptr_arg(pout, fx.BFloat16),
             )
-        compiled = compile_pa_decode_pingpong(
+        compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
             query_group_size=group,
@@ -734,7 +735,7 @@ def _unified_attention_varlen(
             block_size=k.shape[1],
             softmax_scale=float(softmax_scale),
             varlen=True,
-            direct_output=direct,
+            direct_output=bool(direct),
         )
         _run_compiled(
             compiled,
@@ -858,7 +859,7 @@ def _unified_attention_uniform(
         live_task_upper_bound = num_kv_heads * min(
             capacity, num_seqs * -(-int(max_seqlen_k) // _PLAN_TILE_TOKENS)
         )
-        compiled = compile_pa_decode_pingpong(
+        compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
             query_group_size=group,
@@ -1007,7 +1008,7 @@ def _unified_attention_window(
             contexts = seqused_k
             grid_seqs = num_seqs * (query_length // cta_queries)
         sink_dtype = None if sinks is None else _SINK_DTYPES[sinks.dtype]
-        compiled = compile_pa_decode_pingpong(
+        compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
             query_group_size=group,

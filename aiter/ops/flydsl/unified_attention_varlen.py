@@ -37,6 +37,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
+from .aot_launch import aot_factory
 from .kernels.pa_decode_plan import build_query_block_map
 from .kernels.tensor_shim import (
     _run_compiled,
@@ -124,6 +125,7 @@ def shared_ptr(elem_ty):
 # pad it; padded rows are computed but never stored.
 
 
+@aot_factory("unified_attention_varlen_tile")
 @cache
 def compile_tile_kernel(block_size, softmax_scale):
     """The tile kernel's launch for one page size and scale.
@@ -1085,6 +1087,7 @@ def compile_tile_kernel(block_size, softmax_scale):
 # --- plan -----------------------------------------------------------------------
 
 
+@aot_factory("unified_attention_varlen_plan")
 @cache
 def compile_plan(max_batch, threads):
     """One task per live block, except the last TAIL_ROWS live blocks at or past row
@@ -1285,6 +1288,7 @@ def compile_plan(max_batch, threads):
 # --- tail reducer ---------------------------------------------------------------
 
 
+@aot_factory("unified_attention_varlen_tail_reduce")
 @cache
 def compile_tail_reduce():
     """Merge the FP32 partials of each split block into its bf16 rows of out.
@@ -1533,7 +1537,9 @@ def run(
     # Also zeroes ``ticket``; recorded in graph capture, so every replay starts the
     # persistent queue from the same state.
     _run_compiled(
-        compile_plan(max_batch, max(64, min(1024, 1 << (capacity - 1).bit_length()))),
+        compile_plan.lazy(
+            max_batch, max(64, min(1024, 1 << (capacity - 1).bit_length()))
+        ),
         ptr_arg(contexts, fx.Int32),
         ptr_arg(work_info, fx.Int32),
         ptr_arg(reduce_info, fx.Int32),
@@ -1546,7 +1552,7 @@ def run(
         stream,
     )
     _run_compiled(
-        compile_tile_kernel(k.shape[1], float(softmax_scale)),
+        compile_tile_kernel.lazy(k.shape[1], float(softmax_scale)),
         ptr_arg(pmax, fx.Float32),
         ptr_arg(psum, fx.Float32),
         flyc.from_c_void_p(fx.Float32, pout_addr),
@@ -1569,7 +1575,7 @@ def run(
     # Rows of the split blocks (at or past tail_lo) in out.
     blocks = pseudo - tail_lo
     _run_compiled(
-        compile_tail_reduce(),
+        compile_tail_reduce.lazy(),
         ptr_arg(out, fx.BFloat16),
         ptr_arg(psum, fx.Float32),
         ptr_arg(pmax, fx.Float32),

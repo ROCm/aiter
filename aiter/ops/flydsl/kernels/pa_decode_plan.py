@@ -260,6 +260,7 @@ def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
 _QUERY_MAP_MAX_CTAS = 1024
 
 
+@aot_factory("pa_decode_query_block_map")
 @cache
 def compile_query_block_map(max_batch, threads, query_block, longest_first=False):
     """Split varlen queries into blocks of ``query_block`` in sequence order.
@@ -472,7 +473,9 @@ def build_query_block_map(
     threads = 1024
     per_cta = threads // 64 if longest_first else threads
     num_ctas = max(1, min(-(-capacity // per_cta), _QUERY_MAP_MAX_CTAS))
-    launch = compile_query_block_map(max_batch, threads, query_block, longest_first)
+    launch = compile_query_block_map.lazy(
+        max_batch, threads, query_block, bool(longest_first)
+    )
     _run_compiled(
         launch,
         ptr_arg(cu_seqlens_q, fx.Int32),

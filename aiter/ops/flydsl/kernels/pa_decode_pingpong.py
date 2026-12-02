@@ -23,6 +23,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from .pa_decode.op_lds import PaDecodeLds
 from .pa_decode.traits import KV_COMPUTE_BLOCK, LOG2E, WAVE
 from .tensor_shim import buf_base_i64, buf_copy_store, ptr_buf_tensor
@@ -53,6 +55,7 @@ def pingpong_layout(query_length):
     return 2, 8, 4
 
 
+@aot_factory("pa_decode_pingpong")
 @cache
 def compile_pa_decode_pingpong(
     *,
