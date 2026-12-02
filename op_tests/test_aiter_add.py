@@ -119,7 +119,7 @@ def keeps_denormals():
 
 
 # output sizes around the flat kernel's limits: whole 16-byte vectors, and its switches of
-# cache-policy bits (1 MiB on gfx942; on gfx950 1.5 MiB out of place, 8 MiB and 16.75 MiB in
+# cache-policy bits (1 MiB on gfx942; on gfx950 1.5 MiB out of place, 4 MiB and 16.75 MiB in
 # place). Each case runs as (1, n) and as 1-D (n,) operands; the general kernels take 1-D ones
 # only for n a multiple of 128 elements.
 SAME_SHAPE_CASES = {
@@ -130,8 +130,8 @@ SAME_SHAPE_CASES = {
     "1.5MiB-16": (3 << 19) - 16,
     "1.5MiB": 3 << 19,
     "2MiB": 2 << 20,
-    "8MiB-16": (8 << 20) - 16,
-    "8MiB": 8 << 20,
+    "4MiB-16": (4 << 20) - 16,
+    "4MiB": 4 << 20,
     "16.75MiB-16": (67 << 18) - 16,
     "16.75MiB": 67 << 18,
     "1MiB+2": (1 << 20) + 2,
@@ -196,7 +196,7 @@ def flat_bits(gfx, nbytes, inplace):
     if gfx == "gfx942":
         return (NT, SC0NT) if nbytes >= 1 << 20 else (PLAIN, SC1)
     if inplace:
-        return (PLAIN, SC0NT) if 8 << 20 <= nbytes < 67 << 18 else (PLAIN, SC1)
+        return (PLAIN, SC0NT) if 4 << 20 <= nbytes < 67 << 18 else (PLAIN, SC1)
     return (PLAIN, SC0NT) if nbytes >= 3 << 19 else (PLAIN, SC1)
 
 
@@ -713,13 +713,13 @@ def self_inplace_call(fn, n, dtype):
 
 def test_inplace_self(dtype):
     """x op= x, the output being both operands, 16 B below and at each edge of gfx950's in-place
-    band from 8 MiB up to 16.75 MiB. Results against torch's own x.op_(x)."""
+    band from 4 MiB up to 16.75 MiB. Results against torch's own x.op_(x)."""
     esize = torch.finfo(dtype).bits // 8
     gfx = get_gfx_runtime()
     flat = gfx in FLAT_GFX and keeps_denormals()
     for op in ("add", "sub", "mul"):
         fn = INPLACE_OPS[op]
-        for nbytes in ((8 << 20) - 16, 8 << 20, (67 << 18) - 16, 67 << 18):
+        for nbytes in ((4 << 20) - 16, 4 << 20, (67 << 18) - 16, 67 << 18):
             n = nbytes // esize
             x = make_input((n,), (1,), dtype)
             ref = x.clone()
