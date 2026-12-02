@@ -67,6 +67,10 @@ def _score_order(score):
 
 
 class _Lds(Gfx1250Memory):
+    """pa_decode's LDS accessors and tensor DMA (``pointer``, ``load``,
+    ``store``, ``fp8``, ``tdm_copy``) over this kernel's own LDS: they read
+    only ``base`` and the DMA's element type, so no tile context is built."""
+
     class _T:
         kv_dtype = fx.BFloat16
 
@@ -194,6 +198,9 @@ def compile_index_score_prefill_nvfp4(
         stride_bt_b: fx.Int32,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
+        # Raw readfirstlane (here and for the selection's step count): makes a
+        # wave-uniform value an SGPR, which fx cannot state about one derived
+        # from the thread id or from a cross-lane max.
         warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // WAVE))
         lane = tid % WAVE
         lane16, half = lane % 16, lane // 16

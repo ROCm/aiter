@@ -21,7 +21,7 @@ CASES = {
 }
 
 
-# Fused scorer + top-16: batches, (init, local) pins, launch options (the same keys)
+# Fused scorer + top-16: batches and (init, local) pins
 TOPK_CASES = {
     "1req": [(300, 0)],
     "ends_empty": [(77, 1000), (259, 5000), (0, 9), (40, 100)],
@@ -30,19 +30,6 @@ TOPK_CASES = {
     "m31_ragged": [(1100, 48900), (900, 149100), (1024, 299000)],
 }
 TOPK_PINS = [(0, 1), (2, 3), (0, 0)]
-TOPK_OPTS = {
-    "default": {},
-    "c64_128x2": {"chunk_blocks": 64, "block_q": 128, "waves": 2, "ring": 2},
-    "c1000_512x8": {"chunk_blocks": 1000, "block_q": 512, "waves": 8, "ring": 2},
-    "c256_plain": {
-        "chunk_blocks": 256,
-        "ring": 4,
-        "fold_max": 0,
-        "pad_lds": 0,
-        "sel32": 0,
-    },
-    "c1024_pad64": {"chunk_blocks": 1024, "ring": 4, "fold_max": 0, "sel32": 0},
-}
 
 
 def make(reqs, heads, paged, onehot, dev="cuda", ties=False):
@@ -76,8 +63,9 @@ def make(reqs, heads, paged, onehot, dev="cuda", ties=False):
     cu = torch.cat([lens.new_zeros(1), lens.cumsum(0)]).int()
     prefix = torch.tensor([c for _, c in reqs], dtype=torch.int32)
     meta = (bt, cu, prefix, prefix + lens)
+    # idx_q as a strided view (a wider tensor's first ``heads`` heads)
     return (
-        q.bfloat16().to(dev),
+        torch.cat([q, q[:, :1]], 1).bfloat16().to(dev)[:, :heads],
         payload.to(dev),
         scale.to(dev),
         *(t.to(dev) for t in meta),
@@ -102,23 +90,30 @@ def run_torch(reqs, q, payload, scale, bt, cu, c, max_block, block_q=256):
         dots = torch.einsum("nhd,kd->hnk", qe[cu[b] : cu[b + 1]], kb)
         blk = dots.masked_fill(~visible, float("-inf")).unflatten(-1, (nb, 128))
         blk = (blk.amax(-1) * c).masked_fill(~written, float("nan"))
-        ref[:, cu[b] : cu[b + 1], :nb] = blk
+        nb = min(nb, max_block)
+        ref[:, cu[b] : cu[b + 1], :nb] = blk[..., :nb]
     return ref
 
 
 @benchmark()
-def test_index_score_prefill_nvfp4(case, onehot):
+def test_index_score_prefill_nvfp4(case, onehot, blocks=0, dev="cuda"):
     from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
     from aiter.ops.flydsl.kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 
     reqs, heads, paged = CASES[case]
-    q, payload, scale, bt, cu, prefix, seq = make(reqs, heads, paged, onehot)
-    max_block = (int(seq.max()) + 127) // 128
-    score = torch.full((heads, q.shape[0], max_block), float("nan"), device="cuda")
-    args = (q, payload, scale, score, bt, cu, seq, prefix, 128**-0.5)
+    q, payload, scale, bt, cu, prefix, seq = make(reqs, heads, paged, onehot, dev)
+    # ``blocks``: the score and the table hold fewer blocks than a request has.
+    max_block = blocks or (int(seq.max()) + 127) // 128
+    # A strided, over-long view: the guard row and columns show a write past it.
+    full = torch.full(
+        (heads, q.shape[0] + 1, bt.shape[1] + 3), float("nan"), device=dev
+    )
+    score = full[:, :, :max_block]
+    args = (q, payload, scale, score, bt[:, :max_block], cu, seq, prefix, 128**-0.5)
     max_q, chunk = max(n for n, _ in reqs), 5 if onehot else 37  # 37 -> CHUNK_MAX
     _, us = run_perftest(index_score_prefill_nvfp4, *args, max_q, chunk)
-    score = score.cpu()
+    assert full[:, -1].isnan().all() and full[:, :, max_block:].isnan().all()
+    score = score[:, :-1].cpu()
     host = (t.cpu() for t in (q, payload, scale, bt, cu))
     ref = run_torch(reqs, *host, sm_scale_log2e(128**-0.5), max_block)
     assert torch.equal(score.isnan(), ref.isnan()), "written blocks differ"
@@ -126,31 +121,7 @@ def test_index_score_prefill_nvfp4(case, onehot):
     atol, rtol = (0, 0) if onehot else (2e-3, 1e-4)  # dense: 128-deep WMMA sum
     err = checkAllclose(ref, score, rtol=rtol, atol=atol, mask=ref.isfinite())
     assert err == 0, f"{case} onehot={onehot}: {err:.2%} mismatched"
-    return {"us": us, "err": err}
-
-
-@benchmark()
-def test_index_score_prefill_nvfp4_opts(case):
-    """fold_max / pad_lds / the tile change the schedule, not a score (a smaller
-    tile only writes fewer -inf blocks past a row's own)."""
-    from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
-
-    reqs, heads, paged = CASES[case]
-    q, payload, scale, bt, cu, prefix, seq = make(reqs, heads, paged, False)
-    max_block = (int(seq.max()) + 127) // 128
-    want = torch.full((heads, q.shape[0], max_block), float("nan"), device="cuda")
-    args = (bt, cu, seq, prefix, 128**-0.5, max(n for n, _ in reqs), 32)
-    index_score_prefill_nvfp4(q, payload, scale, want, *args)
-    for opts in (
-        {"fold_max": True, "pad_lds": True},
-        {"block_q": 128, "waves": 2, "ring": 2, "fold_max": True, "pad_lds": True},
-    ):
-        got = torch.full_like(want, float("nan"))
-        index_score_prefill_nvfp4(q, payload, scale, got, *args, **opts)
-        written = ~got.isnan()
-        assert torch.equal(got.isfinite(), want.isfinite()), opts
-        assert torch.equal(got[written], want[written]), opts
-    return {"ok": 1}
+    return {"gfx": get_gfx_runtime(), "us": us, "err": err}
 
 
 def triton_selection(score, valid_blocks, init_blocks, local_blocks, k=16):
@@ -174,7 +145,7 @@ def triton_selection(score, valid_blocks, init_blocks, local_blocks, k=16):
 
 
 @benchmark()
-def test_index_topk_prefill_nvfp4(case, pins, opts):
+def test_index_topk_prefill_nvfp4(case, pins, chunk_blocks=None):
     """The 16 largest keys of a row are, index for index and in order, ATOM's
     Triton selection of the scores ``index_score_prefill_nvfp4`` writes."""
     from aiter.ops.flydsl.index_score_prefill import (
@@ -190,13 +161,13 @@ def test_index_topk_prefill_nvfp4(case, pins, opts):
     score = torch.full((heads, q.shape[0], max_block), float("nan"), device="cuda")
     meta = (bt, cu, seq, prefix, 128**-0.5, max_q)
     index_score_prefill_nvfp4(q, payload, scale, score, *meta, 32)
-    kw = TOPK_OPTS[opts]
-    chunk = kw.get("chunk_blocks") or index_topk_prefill_chunk_blocks(
+    chunk = chunk_blocks or index_topk_prefill_chunk_blocks(
         q, max_q, len(reqs), max_block
     )
     keys, us = run_perftest(
-        index_topk_prefill_nvfp4, q, payload, scale, *meta, max_block, *pins, **kw
-    )
+        index_topk_prefill_nvfp4, q, payload, scale, *meta, max_block, *pins,
+        chunk_blocks=chunk_blocks,
+    )  # fmt: skip
     assert keys.shape == (heads, q.shape[0], -(-max_block // chunk) * 16)
     for b, (n, cached) in enumerate(reqs):
         rows = slice(int(cu[b]), int(cu[b + 1]))
@@ -212,34 +183,61 @@ def test_index_topk_prefill_nvfp4(case, pins, opts):
             got = ((top & 0xFFFF) - 1).masked_fill(
                 torch.arange(16, device="cuda")[None] >= vb[:, None], -1
             )
-            assert torch.equal(got, want), (case, pins, opts, b, h)
-    return {"us": us}
+            assert torch.equal(got, want), (case, pins, chunk, b, h)
+    return {"gfx": get_gfx_runtime(), "us": us}
+
+
+def check_refusals():
+    """Inputs the op must refuse before it compiles anything (the fused op
+    shares the check). The arch is faked, so this runs on any GPU."""
+    import aiter.ops.flydsl.index_nvfp4 as host
+    import aiter.ops.flydsl.index_score_prefill as op
+
+    q, payload, scale, bt, cu, prefix, seq = make(CASES["1req"][0], 1, True, False)
+    score = torch.empty(1, q.shape[0], bt.shape[1], device="cuda")
+    base = [q, payload, scale, score, bt, cu, seq, prefix, 128**-0.5]
+    saved = host.get_gfx_runtime, op.launch
+    host.get_gfx_runtime = lambda: "gfx1250"
+    op.launch = None  # a call that gets past the check fails
+    try:
+        assert op.index_score_prefill_nvfp4_supported(*base)
+        # pages differ from the scales'; not on the query's GPU; not 2-D; int64
+        for at, bad in ((1, payload[:-1]), (4, bt.cpu()), (4, bt[0]), (6, seq.long())):
+            args = base[:at] + [bad] + base[at + 1 :]
+            try:
+                op.index_score_prefill_nvfp4(*args, 64, 32)
+            except ValueError:
+                continue
+            raise AssertionError(f"argument {at} was not refused")
+    finally:
+        host.get_gfx_runtime, op.launch = saved
 
 
 def main():
+    names = list(dict.fromkeys([*CASES, *TOPK_CASES]))
     parser = argparse.ArgumentParser(description="NVFP4 prefill index scores")
-    parser.add_argument(
-        "-c", "--case", nargs="*", default=list(CASES), choices=list(CASES)
-    )
+    parser.add_argument("-c", "--case", nargs="*", default=names, choices=names)
     args = parser.parse_args()
+    if torch.cuda.is_available():
+        check_refusals()
     if get_gfx_runtime() != "gfx1250":
         aiter.logger.warning(
             "NVFP4 prefill index scorer runs on gfx1250 only; skipping"
         )
         return
-    df = [test_index_score_prefill_nvfp4(c, o) for c in args.case for o in (1, 0)]
+    cases = [c for c in args.case if c in CASES]
+    cells = [(c, o, {}) for c in cases for o in (1, 0)]
+    # The score and the table narrower than a request; not the current device.
+    cells += [("ends_empty", 0, {"blocks": 33})] * ("ends_empty" in cases)
+    cells += [(c, 0, {"dev": "cuda:1"}) for c in cases[: torch.cuda.device_count() > 1]]
+    df = [test_index_score_prefill_nvfp4(c, o, **kw) for c, o, kw in cells]
     aiter.logger.info(
         "index_score_prefill_nvfp4:\n%s", pd.DataFrame(df).to_markdown(index=False)
     )
-    df = [test_index_score_prefill_nvfp4_opts(c) for c in args.case]
-    aiter.logger.info(
-        "index_score_prefill_nvfp4 options (same bits):\n%s",
-        pd.DataFrame(df).to_markdown(index=False),
-    )
-    # Every pin set at the defaults, every launch option at the first pins.
-    runs = [(p, "default") for p in TOPK_PINS]
-    runs += [(TOPK_PINS[0], o) for o in TOPK_OPTS if o != "default"]
-    df = [test_index_topk_prefill_nvfp4(c, p, o) for c in TOPK_CASES for p, o in runs]
+    # Every pin set at the default chunk, the first also at a short one.
+    runs = [(p, None) for p in TOPK_PINS] + [(TOPK_PINS[0], 64)]
+    cases = [c for c in args.case if c in TOPK_CASES]
+    df = [test_index_topk_prefill_nvfp4(c, p, o) for c in cases for p, o in runs]
     aiter.logger.info(
         "index_topk_prefill_nvfp4:\n%s", pd.DataFrame(df).to_markdown(index=False)
     )
