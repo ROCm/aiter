@@ -104,9 +104,24 @@ def _unsupported_reason(
         tensors.append(num_valid_rows)
     for out, dtype in ((topk_weights, torch.float32), (topk_ids, torch.int32)):
         if out is not None:
-            if out.shape != (m, topk) or out.dtype != dtype or not out.is_contiguous():
-                return f"topk outputs must be contiguous [{m}, {topk}] float32 / int32"
+            if (
+                out.shape != (m, topk)
+                or out.dtype != dtype
+                or out.stride(1) != 1
+                or (m > 1 and out.stride(0) < topk)
+            ):
+                return (
+                    f"topk outputs must be [{m}, {topk}] float32 / int32 with "
+                    "unit column stride and rows at least topk apart"
+                )
             tensors.append(out)
+    if (
+        topk_weights is not None
+        and topk_ids is not None
+        and m > 1
+        and topk_weights.stride(0) != topk_ids.stride(0)
+    ):
+        return "topk_weights and topk_ids must share a row stride"
     if not x.is_cuda or any(t.device != x.device for t in tensors):
         return "every tensor must be on the same GPU"
     if tuned and router_topk_config(m, experts, k, topk) is None:
@@ -177,7 +192,8 @@ def flydsl_moe_router_topk(
     """``topk_gating(topk_weights, topk_ids, tgemm.mm(x, w), correction_bias,
     need_renorm, routed_scaling_factor, score_func,
     num_valid_rows=num_valid_rows)`` in one launch: returns ``(topk_weights
-    fp32 [M, topk], topk_ids int32 [M, topk])``, allocated when not given.
+    fp32 [M, topk], topk_ids int32 [M, topk])``, allocated when not given;
+    given outputs may be views whose rows are further apart than topk.
 
     x is [M, K] and w [E, K], both bfloat16. The logits are summed in fp32 in
     this kernel's order and rounded to bf16, so near ties may rank otherwise
@@ -204,10 +220,14 @@ def flydsl_moe_router_topk(
         split_k = cfg["split_k"]
         prefetch = cfg["prefetch"] if prefetch is None else prefetch
     dev = x.device
+    # Both outputs share one row stride: a missing one takes the given one's.
+    given = topk_weights if topk_weights is not None else topk_ids
+    ldo = given.stride(0) if given is not None and m > 1 else topk
     if topk_weights is None:
-        topk_weights = torch.empty((m, topk), dtype=torch.float32, device=dev)
+        topk_weights = torch.empty((m, ldo), dtype=torch.float32, device=dev)
+        topk_weights = topk_weights[:, :topk]
     if topk_ids is None:
-        topk_ids = torch.empty((m, topk), dtype=torch.int32, device=dev)
+        topk_ids = torch.empty((m, ldo), dtype=torch.int32, device=dev)[:, :topk]
     if m == 0:
         return topk_weights, topk_ids
     tiles = (m + _TILE - 1) // _TILE
@@ -236,6 +256,7 @@ def flydsl_moe_router_topk(
             ptr_arg(topk_ids),
             m,
             x.stride(0),
+            ldo,
             int(num_valid_rows is not None),
             current_stream_arg(dev),
             specialization_key=(dev.index,),

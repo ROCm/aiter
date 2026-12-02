@@ -89,13 +89,20 @@ def test_moe_router_topk(m, k, topk, split_k, case):
         "unfused": (run_unfused, x, w, topk, bias, nvr, renorm, scale),
         "fused": (flydsl_moe_router_topk, x, w, topk, bias, renorm, scale),
     }
-    kwargs = {"fused": {"num_valid_rows": nvr, "split_k": split_k}}
+    fused_kw = {"num_valid_rows": nvr, "split_k": split_k}
+    if case == "strided_out":  # the first columns of wider rows, as ATOM passes
+        wide_w = torch.full((m, topk + 3), -1.0)
+        wide_i = torch.full((m, topk + 3), -2, dtype=torch.int32)
+        fused_kw.update(topk_weights=wide_w[:, :topk], topk_ids=wide_i[:, :topk])
+    kwargs = {"fused": fused_kw}
     ret = {}
     for name, (fn, *args) in candidates.items():
         (out_w, out_i), us = run_perftest(fn, *args, **kwargs.get(name, {}))
         ret[f"{name} us"] = us
         ret[f"{name} err"] = check_routes(ref, out_w, out_i, nvr, renorm, scale)
     assert ret["fused err"] == ret["unfused err"] == 0, f"routes differ: {ret}"
+    if case == "strided_out":
+        assert (wide_w[:, topk:] == -1).all() and (wide_i[:, topk:] == -2).all()
     return ret
 
 
@@ -130,7 +137,9 @@ def main():
     ap.add_argument("--topk", type=int, nargs="*", default=[1, 4, 32])
     ap.add_argument("--split_k", type=int, nargs="*", default=[1, 2, 4, 8, 16])
     ap.add_argument(
-        "--case", nargs="*", default=["rand", "ties", "saturate", "pad_rows", *OPTIONS]
+        "--case",
+        nargs="*",
+        default=["rand", "ties", "saturate", "pad_rows", "strided_out", *OPTIONS],
     )
     args = ap.parse_args()
     check_supported()
