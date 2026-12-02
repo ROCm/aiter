@@ -16,7 +16,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
@@ -1376,11 +1376,12 @@ def mla_decode_fwd(
             mgc = 32
         # gfx950 bf16 gqa128 kernel (a16w16_qh128_qseqlen4, non-persistent) does
         # the same with SUB_KV=32 tiles. The subQ128 kernel it replaced used 16.
+        # Stage 1 picks the kernel from the live device, so match it here.
         if (
             nhead == 128
             and q.dtype == dtypes.bf16
             and kv_buffer.dtype == dtypes.bf16
-            and get_gfx() == "gfx950"
+            and get_gfx_runtime() == "gfx950"
         ):
             mgc = 32
         # gfx950 fp8 gqa16 qlen1 kernel (a8w8_qh16_qseqlen1) does the same with
