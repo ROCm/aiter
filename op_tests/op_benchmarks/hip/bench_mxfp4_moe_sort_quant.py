@@ -4,9 +4,10 @@
 
 """Graph-replay benchmark for MXFP4 MoE pre-GEMM plumbing.
 
-Copy this identical harness to both pinned checkouts. --arm main measures
-sort + quant with sorted scales, including H2560 on main. --arm candidate
-measures the fused helper + scale sorting with the same output contract.
+Copy this identical harness to both pinned checkouts. --arm main uses the
+fused helper for existing H4096 routes and generic sort/quant for H2560.
+--arm candidate uses the fused helper for all supported routes, with the
+same sorted-scale output contract.
 --arm diagnostic compares variants within one build; it is not revision A/B.
 CSV summaries have a JSON sidecar containing every timing sample and metadata.
 No end-to-end model speedup is inferred from these operator measurements.
@@ -38,6 +39,7 @@ from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
     per_1x32_f4_quant,
 )
+from aiter.ops.shuffle import shuffle_scale
 
 DEVICE = "cuda"
 BLOCK_M = 32
@@ -144,7 +146,7 @@ def bench_sort_quant_latency(tokens, experts, topk, model_dim, args):
         base_quant.view(torch.uint8), ref_quant.view(torch.uint8), rtol=0, atol=0
     )
     variants = {"sort_quant_sorted_scale": baseline_sort_quant}
-    if args.arm != "main":
+    if (experts, topk, model_dim) in supported_shapes():
         pairs = tokens * topk
         capacity = ((pairs + min(experts, pairs) * 31 + 31) // 32) * 32
         ids = torch.empty(capacity, dtype=dtypes.i32, device=DEVICE)
@@ -195,14 +197,31 @@ def bench_sort_quant_latency(tokens, experts, topk, model_dim, args):
             sorted_weights=weights,
             num_experts_upper_bound=experts,
         )
-        size = valid[0].item() * (model_dim // 32)
-        torch.testing.assert_close(
-            expanded.view(torch.uint8).flatten()[:size],
-            generic_scale.view(torch.uint8).flatten()[:size],
-            rtol=0,
-            atol=0,
+        # Padding scales are undefined in the generic path; validate only
+        # real routes, then check them against the Torch per-token reference.
+        valid_rows = valid[0].item()
+        token_ids = ids[:valid_rows] & 0xFFFFFF
+        real_rows = token_ids < tokens
+        row_mask = torch.zeros(
+            (ids.numel(), model_dim // 32), dtype=torch.uint8, device=DEVICE
         )
-        if args.arm == "candidate":
+        row_mask[:valid_rows] = real_rows[:, None].to(torch.uint8)
+        mask = shuffle_scale(row_mask).flatten()[: expanded.numel()].bool()
+        assert mask.sum().item() == real_rows.sum().item() * (model_dim // 32)
+        expanded_bytes = expanded.view(torch.uint8).flatten()
+        generic_bytes = generic_scale.view(torch.uint8).flatten()
+        torch.testing.assert_close(
+            expanded_bytes[mask], generic_bytes[mask], rtol=0, atol=0
+        )
+        row_reference = torch.zeros_like(row_mask)
+        row_reference[:valid_rows][real_rows] = ref_scale.view(torch.uint8)[
+            token_ids[real_rows].long()
+        ]
+        expected_bytes = shuffle_scale(row_reference).flatten()[: expanded.numel()]
+        torch.testing.assert_close(
+            expanded_bytes[mask], expected_bytes[mask], rtol=0, atol=0
+        )
+        if args.arm != "diagnostic":
             variants = {"fused_sort_quant_sorted_scale": fused_sorted_scale}
         else:
             variants.update(
@@ -231,7 +250,7 @@ def metadata(args):
     except (OSError, subprocess.CalledProcessError):
         head, dirty = None, None
     return {
-        "protocol": "mxfp4-sort-quant-graph-v1",
+        "protocol": "mxfp4-sort-quant-graph-v2",
         "arm": args.arm,
         "declared_revision": args.revision,
         "main_revision": args.main_revision,

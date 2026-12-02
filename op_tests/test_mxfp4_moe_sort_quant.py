@@ -7,6 +7,10 @@ Run on gfx950 with: pytest -q op_tests/test_mxfp4_moe_sort_quant.py
 No latency assertions: performance is measured separately on pinned revisions.
 """
 
+import json
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -18,6 +22,7 @@ from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
     per_1x32_f4_quant,
 )
+from aiter.ops.shuffle import shuffle_scale
 
 ROUTES = [(513, 11, 2560), (513, 11, 4096), (512, 10, 4096)]
 BLOCK_M = 32
@@ -151,12 +156,28 @@ def check_result(x, ids, weights, buffers, guards, experts, local=None):
             tokens,
             hidden,
         )
-        size = valid_rows * (hidden // 32)
+        # The generic quantizer leaves padding scales undefined. Compare only
+        # real routes, in the published E8M0 swizzle layout.
+        token_ids = sorted_ids[:valid_rows] & 0xFFFFFF
+        real_rows = token_ids < tokens
+        row_mask = torch.zeros(
+            (sorted_ids.numel(), hidden // 32), dtype=torch.uint8, device=x.device
+        )
+        row_mask[:valid_rows] = real_rows[:, None].to(torch.uint8)
+        mask = shuffle_scale(row_mask).flatten()[: expanded.numel()].bool()
+        assert mask.sum().item() == real_rows.sum().item() * (hidden // 32)
+        expanded_bytes = expanded.view(torch.uint8).flatten()
+        generic_bytes = generic_scale.view(torch.uint8).flatten()
         torch.testing.assert_close(
-            expanded.view(torch.uint8).flatten()[:size],
-            generic_scale.view(torch.uint8).flatten()[:size],
-            rtol=0,
-            atol=0,
+            expanded_bytes[mask], generic_bytes[mask], rtol=0, atol=0
+        )
+        row_reference = torch.zeros_like(row_mask)
+        row_reference[:valid_rows][real_rows] = ref_scale.view(torch.uint8)[
+            token_ids[real_rows].long()
+        ]
+        expected_bytes = shuffle_scale(row_reference).flatten()[: expanded.numel()]
+        torch.testing.assert_close(
+            expanded_bytes[mask], expected_bytes[mask], rtol=0, atol=0
         )
     assert torch.all(moe == 0)
     assert torch.all(quant[count * hidden // 2 :] == 77)
@@ -222,17 +243,7 @@ def test_graph_replay_changes_inputs_and_local_count():
     ],
 )
 def test_reject_invalid_buffers(case, message):
-    x, ids, weights = inputs(16, 513, 11, 2560)
-    buffers, _ = outputs(16, 513, 11, 2560)
-    if case == "hidden":
-        x = x.float()
-    elif case == "noncontiguous":
-        x = x.T.contiguous().T
-    else:
-        index = {"quant": 5, "scale": 6, "moe": 4, "routing": 0}[case]
-        buffers[index] = buffers[index][:-1]
-    with pytest.raises(RuntimeError, match=message):
-        invoke(x, ids, weights, buffers, 513)
+    _assert_rejected({"buffer": case}, message)
 
 
 @pytest.mark.parametrize(
@@ -240,10 +251,10 @@ def test_reject_invalid_buffers(case, message):
     [(512, 10, 2560, 16), (513, 11, 2048, 16), (513, 11, 2560, 129)],
 )
 def test_reject_unsupported_shapes(experts, topk, hidden, tokens):
-    x, ids, weights = inputs(tokens, experts, topk, hidden)
-    buffers, _ = outputs(tokens, experts, topk, hidden)
-    with pytest.raises(RuntimeError, match="only"):
-        invoke(x, ids, weights, buffers, experts)
+    message = (
+        "only decode M in [1, 128]" if tokens > 128 else "only (num_experts, topk, H)"
+    )
+    _assert_rejected({"shape": [experts, topk, hidden, tokens]}, message)
 
 
 def test_python_gate_preserves_fallback(monkeypatch):
@@ -279,3 +290,44 @@ def test_python_gate_preserves_fallback(monkeypatch):
         )
     monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx942")
     assert not fm._is_fused_decode_sort_quant_enabled(x, ids, weights, **kwargs)
+
+
+def _assert_rejected(request, message):
+    # The torch-free binding currently aborts on AITER_CHECK. Isolate rejected
+    # inputs so a native assertion cannot terminate the whole regression suite.
+    result = subprocess.run(
+        [sys.executable, __file__, json.dumps(request)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode in (-6, 1), output  # SIGABRT or uncaught Python error.
+    assert message in output, output
+
+
+def _rejection_worker(request):
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if "shape" in request:
+        experts, topk, hidden, tokens = request["shape"]
+        x, ids, weights = inputs(tokens, experts, topk, hidden)
+        buffers, _ = outputs(tokens, experts, topk, hidden)
+        invoke(x, ids, weights, buffers, experts)
+        return
+    x, ids, weights = inputs(16, 513, 11, 2560)
+    buffers, _ = outputs(16, 513, 11, 2560)
+    case = request["buffer"]
+    if case == "hidden":
+        x = x.float()
+    elif case == "noncontiguous":
+        x = x.T.contiguous().T
+    else:
+        index = {"quant": 5, "scale": 6, "moe": 4, "routing": 0}[case]
+        buffers[index] = buffers[index][:-1]
+    invoke(x, ids, weights, buffers, 513)
+
+
+if __name__ == "__main__":
+    _rejection_worker(json.loads(sys.argv[1]))
