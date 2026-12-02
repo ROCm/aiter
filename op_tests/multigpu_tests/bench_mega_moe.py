@@ -47,6 +47,21 @@ enough to reach the power limit (``--warmup`` / ``--iters`` in the hundreds):
 a path that draws more power runs at a lower clock there, which a short run
 does not show.
 
+``--act situv2`` runs Kimi-K3's SiTUv2 (``--situ_beta`` / ``--situ_linear_beta``,
+4 and 25 as K3 ships them) in the expert GEMMs and the reference instead of
+SiLU, so the grouped-MoE CSV lookup finds K3's SiTUv2 rows.
+
+``--max_tpr`` sizes the MegaMoE instance the way a model does, for its largest
+step (ATOM: ``max_num_batched_tokens``) rather than for ``-tpr``, and
+``--recv_bound`` is the per-step receive bound the model passes down (ATOM: the
+group's running tokens; default ``world * tpr`` once ``--max_tpr`` is larger
+than ``-tpr``). The step's plan alignment, GEMM tiles and stage-1 verdict follow
+the bound. ``--sim_ep N`` runs each rank as a rank of an EP-N group would at the
+same ``-tpr``: an arena of ``N * max_tpr`` rows and ``--recv_bound N * tpr``.
+Pair it with ``-e`` at EP-N's experts per rank times the world size (Kimi-K3,
+EP8 on 4 GPUs: ``-e 448 --sim_ep 8``): the expert GEMMs then see EP-N's rows
+per expert and tiles, while dispatch and combine still cross ``world`` ranks.
+
 Two isolated paths (never touch each other's intermediates; they only share the
 config, the bf16 weights and the per-layer routings):
 
@@ -85,6 +100,7 @@ Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
            --routing_dir --max_tpr --recv_bound
            --data-init --seed --warmup --iters --prof_replays
+           --act --situ_beta --situ_linear_beta --max_tpr --recv_bound --sim_ep
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
 ``aiter.benchmark_data_init.add_data_init_args``. ``--scale-init`` is accepted
@@ -167,7 +183,7 @@ def _import_mori_comm():
 
 
 # Config / quant-path spec
-def resolve_spec(quant_key):
+def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     """How to prepare weights / quantize activations / call fused_moe for a quant
     key.
 
@@ -175,13 +191,25 @@ def resolve_spec(quant_key):
     picks the activation dtype of the grouped GEMM. The gfx1250 grouped MoE GEMM
     reads GUGU (gate/up row-interleaved) w1 only, so both ask for INTERLEAVE --
     a SEPARATED layout is rejected outright by ``fused_moe`` on this arch.
+    ``act`` picks the expert activation: silu, or situv2 with its two betas.
     """
     return {
         "key": quant_key,
         "aiter_qtype": QuantType.per_1x32,
         "gate_mode": GateMode.INTERLEAVE,
-        "activation": ActivationType.Silu,
+        "activation": _ACTIVATIONS[act],
+        "situ_beta": float(situ_beta),
+        "situ_linear_beta": float(situ_linear_beta),
     }
+
+
+_ACTIVATIONS = {"silu": ActivationType.Silu, "situv2": ActivationType.Situv2}
+
+
+def _situv2(gate, up, beta, linear_beta):
+    """SiTUv2 as ``aiter.fused_moe.situv2`` and the GEMM1 epilogue define it."""
+    gate_act = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    return gate_act * (linear_beta * torch.tanh(up / linear_beta))
 
 
 # The dispatch wire, honoured by every configuration.
@@ -212,6 +240,35 @@ def resolve_dispatch_wire(wire, quant_key):
             "would hand the GEMM the wrong payload width"
         )
     return wire
+
+
+def resolve_step_bounds(args, world):
+    """(max_tokens_per_rank, recv_token_bound) of the MegaMoE instance and its
+    steps, from --max_tpr / --recv_bound, or --sim_ep N: a rank of an EP-N group
+    at -tpr (an arena of N * max_tpr rows, bound N * tpr). A None bound leaves
+    each step at the arena's capacity, world * max_tokens_per_rank."""
+    ct = args.token_per_rank
+    max_tpr = args.max_tpr or ct
+    recv_bound = args.recv_bound
+    if max_tpr < ct:
+        raise ValueError(f"--max_tpr {max_tpr} is below -tpr {ct}")
+    if args.sim_ep:
+        if recv_bound is not None:
+            raise ValueError("--sim_ep sets the receive bound; drop --recv_bound")
+        if args.sim_ep < world:
+            raise ValueError(f"--sim_ep {args.sim_ep} is below the world size {world}")
+        max_tpr = -(-max_tpr * args.sim_ep // world)
+        recv_bound = args.sim_ep * ct
+    if recv_bound is None and max_tpr > ct:
+        recv_bound = world * ct
+    # A rank can receive every peer's -tpr rows, and a bound below what arrives
+    # drops rows; the arena holds world * max_tpr.
+    if recv_bound is not None and not world * ct <= recv_bound <= world * max_tpr:
+        raise ValueError(
+            f"--recv_bound {recv_bound} must be in [world * tpr, world * max_tpr] "
+            f"= [{world * ct}, {world * max_tpr}]"
+        )
+    return max_tpr, recv_bound
 
 
 def resolve_data_init(data_init):
@@ -682,10 +739,15 @@ class RefModel:
             wd = self._cache[g] = (w1d, w2d)
         return wd
 
-    @staticmethod
-    def _ffn(x, w1d, w2d):
+    def _ffn(self, x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
-        return (torch.nn.functional.silu(gate) * up) @ w2d.t()
+        if self.spec["activation"] == ActivationType.Situv2:
+            act = _situv2(
+                gate, up, self.spec["situ_beta"], self.spec["situ_linear_beta"]
+            )
+        else:
+            act = torch.nn.functional.silu(gate) * up
+        return act @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -747,6 +809,8 @@ class DeviceMoEPipeline:
         self.sw1, self.sw2 = sw1, sw2
         self.routings = routings
         self.ct = ct
+        self.max_tokens_per_rank = max_tokens_per_rank or ct
+        self.recv_bound = recv_bound
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
@@ -819,7 +883,15 @@ class DeviceMoEPipeline:
             uid,
             per_rank_vmm=MegaMoEGfx1250.required_vmm_bytes(recipe, geometry),
         )
-        self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
+        situ = {}
+        if self.spec["activation"] == ActivationType.Situv2:
+            situ = {
+                "situ_beta": self.spec["situ_beta"],
+                "situ_linear_beta": self.spec["situ_linear_beta"],
+            }
+        self.mega = MegaMoEGfx1250.from_recipe(
+            recipe, geometry, communicator=self.comm, **situ
+        )
         self.comm.barrier()
 
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
@@ -841,6 +913,8 @@ class DeviceMoEPipeline:
             w2_scale=self.w2_s,
             recv_token_bound=self.recv_bound,
             next_topk_ids=next_ids,
+            # A prefetched plan has to be started with the bound its step runs.
+            next_recv_token_bound=None if next_ids is None else self.recv_bound,
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
@@ -850,7 +924,9 @@ class DeviceMoEPipeline:
     def _pipeline(self, x0):
         x = x0
         if _PLAN_PREFETCH:
-            self.mega.prefetch_compact_plan(self.routings[0][0])
+            self.mega.prefetch_compact_plan(
+                self.routings[0][0], recv_token_bound=self.recv_bound
+            )
         for layer_idx in range(self.n_layers):
             x = self._layer_step(x, layer_idx)
         return x
@@ -1359,7 +1435,9 @@ def main():
     # Set, not setdefault: the wire has to match this, so a stale environment
     # value would otherwise make -q a4w4_mxfp4 silently measure a8w4.
     os.environ["AITER_FORCE_A8W4"] = "0" if args.quant_type == "a4w4_mxfp4" else "1"
-    spec = resolve_spec(args.quant_type)
+    spec = resolve_spec(
+        args.quant_type, args.act, args.situ_beta, args.situ_linear_beta
+    )
     spec["dispatch_wire"] = resolve_dispatch_wire(args.dispatch_wire, args.quant_type)
 
     if get_gfx() != "gfx1250":
@@ -1389,14 +1467,7 @@ def main():
             f"{args.routing} / AITER_MOE_EXPERT_BALANCE"
         )
     routing_name = "file" if args.routing_dir else args.routing
-    max_tpr = args.max_tpr or ct
-    if max_tpr < ct:
-        raise ValueError(f"--max_tpr {max_tpr} is below -tpr {ct}")
-    # What ATOM passes down: the group's running tokens, once that is less
-    # than the instance was sized for.
-    recv_bound = args.recv_bound
-    if recv_bound is None and max_tpr > ct:
-        recv_bound = dist_ctx.world * ct
+    max_tpr, recv_bound = resolve_step_bounds(args, dist_ctx.world)
 
     data_dist = resolve_data_init(args.data_init)
 
@@ -1418,6 +1489,7 @@ def main():
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
             f"max_tpr={max_tpr} recv_bound={recv_bound} "
             f"expert_balance={expert_balance} data_init={data_dist} "
+            f"act={args.act} max_tpr={max_tpr} recv_bound={recv_bound} "
             f"seed={args.seed} gfx={get_gfx()} "
             f"hip_graph={'classic' if classic_graph else 'default'} pass={run_pass}",
             flush=True,
@@ -1667,6 +1739,7 @@ def main():
                     "tokens_per_rank": ct,
                     "max_tokens_per_rank": max_tpr,
                     "recv_bound": recv_bound,
+                    "act": args.act,
                     "experts": E,
                     "topk": topk,
                     "fused_shared_experts": n_shared,
@@ -1842,6 +1915,45 @@ def _parse_args():
         "--max_tpr is larger than -tpr, else none",
     )
     p.add_argument("--layers", type=int, default=61, help="number of MoE layers")
+    p.add_argument(
+        "--act",
+        type=str.lower,
+        choices=sorted(_ACTIVATIONS),
+        default="silu",
+        help="expert activation: silu, or situv2 (Kimi-K3) with --situ_beta / "
+        "--situ_linear_beta",
+    )
+    p.add_argument(
+        "--situ_beta", type=float, default=4.0, help="SiTUv2 gate beta (Kimi-K3: 4)"
+    )
+    p.add_argument(
+        "--situ_linear_beta",
+        type=float,
+        default=25.0,
+        help="SiTUv2 up beta (Kimi-K3: 25)",
+    )
+    p.add_argument(
+        "--max_tpr",
+        type=int,
+        default=None,
+        help="max_tokens_per_rank the MegaMoE instance is sized for (a model: its "
+        "max_num_batched_tokens); default -tpr",
+    )
+    p.add_argument(
+        "--recv_bound",
+        type=int,
+        default=None,
+        help="receive bound each step passes down; default world * tpr once "
+        "--max_tpr is larger than -tpr, else none (the arena's capacity)",
+    )
+    p.add_argument(
+        "--sim_ep",
+        type=int,
+        default=0,
+        help="run each rank as a rank of an EP-N group at -tpr: an arena of "
+        "N * max_tpr rows and --recv_bound N * tpr; pair with -e at EP-N's "
+        "experts per rank times the world size (see the module docstring)",
+    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
