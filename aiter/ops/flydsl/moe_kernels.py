@@ -3622,19 +3622,23 @@ def _routeks_ep_psum_args(device, ep_psum_params: dict | None):
 def _check_mxfp8_copy_out(hidden: torch.Tensor, mxfp8_copy_out) -> tuple:
     feat_dim = hidden.shape[-1]
     payload, scale = mxfp8_copy_out
-    if hidden.dtype != torch.bfloat16 or feat_dim % 32 or not feat_dim:
-        raise ValueError("the MXFP8 copy quantizes bf16 rows with K divisible by 32")
+    # fp16 is the HIP quant's alone: a quant that folds the copy asserted bf16.
+    floats = (torch.bfloat16, torch.float16)
+    if hidden.dtype not in floats or feat_dim % 32 or not feat_dim:
+        raise ValueError("the MXFP8 copy quantizes bf16/fp16 rows, K divisible by 32")
     rows = hidden.numel() // feat_dim
     for t, shape in ((payload, (rows, feat_dim)), (scale, (rows, feat_dim // 32))):
         if (
-            t.shape != shape
+            t is None
+            or t.shape != shape
             or t.element_size() != 1
             or not t.is_contiguous()
             or t.device != hidden.device
         ):
+            got = t if t is None else f"{tuple(t.shape)} {t.dtype} on {t.device}"
             raise ValueError(
-                f"mxfp8_copy_out wants contiguous 1-byte {shape} tensors on "
-                f"{hidden.device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+                f"mxfp8_copy_out wants two contiguous 1-byte tensors, here {shape} "
+                f"on {hidden.device}, got {got}"
             )
     return payload, scale
 

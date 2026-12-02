@@ -217,7 +217,7 @@ def _emit_pk8_lane_amax(bf16x8, c):
 _MXFP8_COPY_AMAX_FLOOR = 1e-10
 
 
-def mxfp8_copy_dest(payload_ptr, scale_ptr, row, live, feat_dim: int):
+def _mxfp8_copy_dest(payload_ptr, scale_ptr, row, live, feat_dim: int):
     """Buffer descriptors for one row of the MXFP8 copy of the source rows.
 
     The copy is row-major: ``feat_dim`` E4M3 bytes and ``feat_dim // 32`` E8M0
@@ -421,7 +421,7 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
     ``c.feat_bytes_per_row`` sized for the payload, not for bf16): the first pass
     loads what it would otherwise have computed, and the store pass is unchanged.
 
-    ``c.mxfp8_copy`` (from :func:`mxfp8_copy_dest`) also writes the source row
+    ``c.mxfp8_copy`` (from :func:`_mxfp8_copy_dest`) also writes the source row
     as MXFP8 from the same block amax; pk8 quant only.
     """
     i32 = c.i32
@@ -1787,23 +1787,12 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
     to the sender, because its destination is a function of the grouped row THIS
     rank assigns, which no sender knows.
 
-    ``mxfp8_copy`` (bf16 source rows, ``source_topk`` > 0): the launch takes two
+    ``mxfp8_copy`` (only with bf16 source rows and ``source_topk`` > 0, without
+    remap, EP psum or A-preshuffle -- the caller's check): the launch takes two
     more pointers and each source row's first route also writes that row as
-    MXFP8, as in :func:`build_moe_token_multidest_quant_module` -- whether or
-    not the route itself has a grouped row.
+    MXFP8, as in :func:`build_moe_token_multidest_quant_module`, mapped or not.
     """
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
-    if mxfp8_copy and (
-        source_topk <= 0
-        or prequantized
-        or remap_rows
-        or fuse_ep_psum
-        or payload_preshuffled
-    ):
-        raise ValueError(
-            "mxfp8_copy quantizes bf16 source rows: it needs source_topk and "
-            "takes no prequantized, remap, EP psum or A-preshuffle mode"
-        )
     if payload_preshuffled and (quant_mode != "fp4" or feat_dim % 128):
         raise ValueError("preshuffled payload requires MXFP4 and K divisible by 128")
     if not L.use_pk8:
@@ -2135,7 +2124,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
                 row_major_scale=row_major_scale,
             )
             if const_expr(mxfp8_copy):
-                qc.mxfp8_copy = mxfp8_copy_dest(
+                qc.mxfp8_copy = _mxfp8_copy_dest(
                     *mxfp8_copy_out, feat_row_i32, copy_writer, feat_dim
                 )
                 # An unmapped route is here only for the copy: its own row's
@@ -2624,7 +2613,7 @@ def build_moe_token_multidest_quant_module(
             )
             if const_expr(mxfp8_copy):
                 # Every valid token, live routes or not.
-                qc.mxfp8_copy = mxfp8_copy_dest(
+                qc.mxfp8_copy = _mxfp8_copy_dest(
                     *mxfp8_copy_out, token_eff, valid, feat_dim
                 )
             _emit_quant_block_loop(qc)
@@ -2967,7 +2956,7 @@ def build_moe_token_multidest_compact_quant_module(
                 mx_group_base=None,
             )
             if const_expr(mxfp8_copy):
-                qc.mxfp8_copy = mxfp8_copy_dest(
+                qc.mxfp8_copy = _mxfp8_copy_dest(
                     *mxfp8_copy_out, token_eff, valid, feat_dim
                 )
             _emit_quant_block_loop(qc)

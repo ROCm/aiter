@@ -672,9 +672,10 @@ def fused_moe(
     post_gemm2_rms_zero_centered: bool = False,
     # (payload, scale): also write hidden_states as MXFP8 for a consumer of the
     # unrouted rows (e.g. a shared expert run outside this call): row-major
-    # (M, model_dim) E4M3 and (M, model_dim // 32) E8M0, the bytes of
-    # per_1x32_mx_quant_hip(quant_dtype=fp8, scale_type=fp8_e8m0). The gfx1250
-    # grouped path folds it into its A1 quant; elsewhere it is its own launch.
+    # (M, model_dim) E4M3 and (M, model_dim // 32) E8M0, for finite inputs the
+    # bytes of per_1x32_mx_quant_hip(quant_dtype=fp8, scale_type=fp8_e8m0). The
+    # gfx1250 grouped A1 quant folds it in, except for A-preshuffled shapes and
+    # EP; there and elsewhere it is its own launch. A prequantized input raises.
     mxfp8_copy_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
@@ -1178,8 +1179,8 @@ def fused_moe_(
     ``output`` itself is returned. Nothing else is written through the
     arguments, except under the stage-2 scatter below and into
     ``mxfp8_copy_payload`` / ``mxfp8_copy_scale`` when given: ``hidden_states``
-    as MXFP8, the bytes of ``per_1x32_mx_quant_hip(fp8, e8m0)``, which a
-    provider must write too or decline the call.
+    as MXFP8, for finite inputs the bytes of ``per_1x32_mx_quant_hip(fp8,
+    e8m0)``, which a provider must write too or decline the call.
 
     This is the layer beneath the public ``fused_moe``, whose signature stays
     as callers know it. That function sends a call with shared experts (any

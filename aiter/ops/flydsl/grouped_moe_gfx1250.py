@@ -867,6 +867,7 @@ def _grouped_a8w4_tdm_moe(
 
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
     from aiter.ops.flydsl.moe_kernels import (
+        _check_mxfp8_copy_out,
         flydsl_moe_fused_ep_route_quant_compact,
         flydsl_moe_fused_quant_preshuffle,
         flydsl_moe_topids_to_rows,
@@ -1367,9 +1368,9 @@ def _grouped_a8w4_tdm_moe(
     _a1_wire_stride = (
         int(stage2_scatter.compact_wire_row_stride) if _compact and _prequantized else 0
     )
-    if mxfp8_copy_out is not None and hidden_states.dtype != torch.bfloat16:
-        # The two prequantized branches below never reach the quant that fills it.
-        raise ValueError("mxfp8_copy_out quantizes bf16 rows, not a payload")
+    if mxfp8_copy_out is not None and _prequantized:
+        # Raises: a wire payload is not requantized; two branches below skip the check.
+        _check_mxfp8_copy_out(hidden_states, mxfp8_copy_out)
     if _compact and _prequantized:
         a1_payload = hidden_states[:contiguous_m].reshape(1, contiguous_m, _src_width)
         a1_scale = src_a1_scale

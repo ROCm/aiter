@@ -30,16 +30,15 @@ SUPPORTED_GFX = ["gfx1250"]
 # MiniMax-M3.1: hidden 6144, 128 routed experts, top-4, TP4 slice of 3072.
 MODEL_DIM, INTER_DIM, EXPERTS, TOPK = 6144, 768, 128, 4
 NO_COMPACT = {"AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS": "1000000"}
-# (tokens, env, quant kernel that writes the copy; None: the copy's own launch).
-# One case per quant the MoE can take: the three it takes by default, the two
-# behind an env switch, and one that cannot fold the copy.
+# (tokens, env, name tag of the quant build that writes the copy; None: its own
+# launch): the three quants taken by default, two behind an env switch, no fold.
 CASES = [
-    (8, {}, "routeks"),  # K-split
-    (192, {}, "multidest_quant_k"),  # K-split
+    (8, {}, f"srctk{TOPK}_mx8cp"),  # routeks, K-split
+    (192, {}, "scpk_ks"),  # multidest, K-split
     (4096, {}, "fusepre"),  # compact scale
-    (16384, NO_COMPACT, "multidest_quant_k"),  # TDM-staged rows
-    (4096, {**NO_COMPACT, "AITER_FLYDSL_TOKEN_MULTIDEST_QUANT": "0"}, "routeks"),
-    (8, {"AITER_GROUPED_A4W4_A_PRESHUFFLE": "1"}, None),
+    (16384, NO_COMPACT, "scpk_hidtdm"),  # multidest, TDM-staged rows
+    (4096, {**NO_COMPACT, "AITER_FLYDSL_TOKEN_MULTIDEST_QUANT": "0"}, "noKS"),
+    (4096, {"AITER_GROUPED_A4W4_A_PRESHUFFLE": "1"}, None),
 ]
 
 
@@ -160,7 +159,7 @@ def test_host_copy_out_is_checked():
     x = torch.zeros(4, 64, dtype=torch.bfloat16)
     q = torch.empty(4, 64, dtype=torch.uint8)
     with pytest.raises(ValueError):
-        mk._check_mxfp8_copy_out(x, (q, torch.empty(4, 3)))
+        mk._check_mxfp8_copy_out(x, (q, torch.empty(4, 3, dtype=torch.uint8)))
     mk._check_mxfp8_copy_out(x, (q, torch.empty(4, 2, dtype=torch.uint8)))
 
 
