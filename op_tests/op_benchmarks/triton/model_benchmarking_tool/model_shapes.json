@@ -1290,6 +1290,38 @@
         ]
     },
     "DeepSeek-V4.1-Flash": {
+        "gemm_a8w8_blockscale": [
+            {
+                "N": 1792,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 32768,
+                "K": 1280,
+                "TP_dim": "N"
+            },
+            {
+                "N": 5120,
+                "K": 8192,
+                "TP_dim": "K"
+            },
+            {
+                "N": 4096,
+                "K": 1280,
+                "TP_dim": null
+            },
+            {
+                "N": 4608,
+                "K": 5120,
+                "TP_dim": "N"
+            },
+            {
+                "N": 5120,
+                "K": 2304,
+                "TP_dim": "K"
+            }
+        ],
         "gemm_a16w16": [
             {
                 "N": 32,
@@ -1305,9 +1337,40 @@
                 "N": 129280,
                 "K": 5120,
                 "TP_dim": "N"
+            },
+            {
+                "N": 384,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 1024,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 512,
+                "K": 5120,
+                "TP_dim": null
+            }
+        ],
+        "batched_gemm_a8w8": [
+            {
+                "B": 8,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
             }
         ],
         "moe_op_gemm_a8w4": [
+            {
+                "E": 384,
+                "Dim1": 5120,
+                "Dim2": 4608,
+                "TopK": 6
+            }
+        ],
+        "moe_op_gemm_a4w4": [
             {
                 "E": 384,
                 "Dim1": 5120,
@@ -1337,6 +1400,42 @@
                 "two_inputs": "true",
                 "positions": "true",
                 "rotate_style": "gptj"
+            }
+        ],
+        "sparse_mqa": [
+            {
+                "comment": "SWA",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "extra_len": 0,
+                "page": 64
+            },
+            {
+                "comment": "Compress ratio 2, index top-k 512",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 2,
+                "extra_len": 512,
+                "page": 64,
+                "extra_page": 64
+            },
+            {
+                "comment": "Compress ratio 1, index top-k 512",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 1,
+                "extra_len": 512,
+                "page": 64,
+                "extra_page": 64
             }
         ],
         "mhc": [

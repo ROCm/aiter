@@ -162,7 +162,9 @@ skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
 For DeepSeek-V4, `kv_len` is the 128-key sliding window. CSA layers
 use `compress_ratio` 4 and `extra_len` set to the indexer top-k
 (`index_topk` in the model config). HCA layers use `compress_ratio` 128
-and read all compressed keys.
+and read all compressed keys. DeepSeek-V4.1 layers use `compress_ratio` 2 or
+1 with top-k 512. V4.1 stores compressed keys as FP4, but the bench reads
+FP8 keys. Treat the V4.1 results as a stand-in.
 
 ### Manifold-constrained hyper-connections (`mhc`)
 
