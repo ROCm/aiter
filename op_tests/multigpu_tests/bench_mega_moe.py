@@ -117,6 +117,7 @@ from aiter import (
     dtypes,
     get_gfx,
     get_torch_quant,
+    logger,
 )
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
@@ -960,11 +961,30 @@ class DeviceMoEPipeline:
         a2 = _mxfp8_dequant(shared.a2, shared.a2_scale)
         expected_a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
         differences = []
-        for name, actual, expected in (
-            ("gate/up", a2, expected_a2),
-            ("down", shared.output, output),
+        for name, actual, expected, atol, rtol in (
+            ("gate/up", a2, expected_a2, 0.001, 0.063),
+            ("down", shared.output, output, 0.02, 0.02),
         ):
             for expert in range(actual.shape[0]):
+                mismatch = checkAllclose(
+                    expected[expert].float(),
+                    actual[expert].float(),
+                    atol=atol,
+                    rtol=rtol,
+                    tol_err_ratio=0,
+                    printLog=False,
+                )
+                if mismatch:
+                    logger.warning(
+                        "local FP8 shared rank %d %s expert %d: %.2f%% outside "
+                        "atol=%g, rtol=%g; logits_diff determines accuracy",
+                        self.dist_ctx.rank,
+                        name,
+                        expert,
+                        mismatch * 100,
+                        atol,
+                        rtol,
+                    )
                 difference = _calc_diff(expected[expert], actual[expert])
                 passed = difference < _SHARED_LOGITS_DIFF_TOL
                 errors += int(not passed)
