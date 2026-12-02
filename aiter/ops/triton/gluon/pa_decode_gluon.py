@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import math
 from functools import lru_cache
 
 import torch
@@ -103,23 +102,43 @@ def get_occupancy():
     return 2
 
 
-def _gfx1250_recommended_splits(programs, query_length, max_context_length):
-    """Splits for the gfx1250 kernel: about three programs per CU in total.
+def _pow2_floor(x):
+    return 1 << max(0, int(x).bit_length() - 1) if x >= 1 else 1
 
-    Each query position counts as a program. With a context hint, each split
-    keeps at least 128 tokens. Fitted on gfx1250 sweeps of 1 to 512 splits.
+
+def _gfx1250_recommended_splits(
+    programs,
+    query_length,
+    max_context_length,
+    fp8=True,
+    kv_block_size=None,
+    rows_per_program=None,
+):
+    """Splits for the gfx1250 kernel, fitted on gfx1250 sweeps of 1 to 512 splits.
+
+    programs is the program count without splits (sequences x KV heads x row
+    groups). The target is the CTAs per CU that fit: 64-row programs fit one
+    (FP8) or two (16-bit) per CU, other FP8 programs three and 16-bit two. With
+    a context hint, each split keeps at least one 128-token tile, and on pages
+    of 128 tokens or more at least two tiles (four for 64-row programs) while
+    the grid stays at half a CTA per CU or more.
     """
     num_cu = torch.cuda.get_device_properties().multi_processor_count
-    target = 3 * num_cu / (programs * query_length)
-    log_target = math.log2(max(target, 1.0))
-    # Single-query decode is faster with the lower power of two.
-    splits = 1 << max(
-        0, math.floor(log_target) if query_length == 1 else round(log_target)
-    )
+    wide = rows_per_program >= 64 if rows_per_program else query_length > 1
+    if wide:
+        target = 1 if fp8 else 2
+    else:
+        target = 3 if fp8 else 2
+    splits = _pow2_floor(target * num_cu / programs)
     if max_context_length is None:
         return min(splits, 256)
-    tokens_cap = 1 << max(0, (max(1, max_context_length // 128)).bit_length() - 1)
-    return min(splits, tokens_cap, 512)
+    splits = min(splits, _pow2_floor(max(1, max_context_length // 128)), 512)
+    if kv_block_size is None or kv_block_size >= 128:
+        min_tokens = 512 if wide else 256
+        longer = _pow2_floor(max(1, max_context_length // min_tokens))
+        if splits > longer and programs * longer * 2 >= num_cu:
+            splits = longer
+    return splits
 
 
 def get_recommended_splits(
@@ -129,10 +148,19 @@ def get_recommended_splits(
     *,
     query_length=1,
     max_context_length=None,
+    fp8=True,
+    kv_block_size=None,
+    rows_per_program=None,
+    row_groups=1,
 ):
     if _IS_GFX1250:
         return _gfx1250_recommended_splits(
-            num_sequences * num_kv_heads, query_length, max_context_length
+            num_sequences * num_kv_heads * row_groups,
+            query_length,
+            max_context_length,
+            fp8=fp8,
+            kv_block_size=kv_block_size,
+            rows_per_program=rows_per_program,
         )
     props = torch.cuda.get_device_properties()
     num_sm = props.multi_processor_count * get_occupancy()
@@ -4666,6 +4694,16 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
             # FP8: 128-token tiles use the K=128 WMMA for PV and spread the
             # per-tile cost; smaller pages are gathered.
             TILE_SIZE = 128
+            if KV_BLOCK_SIZE < 64:
+                # Small pages with two or more CTAs per CU and at most 256
+                # tokens per split: two 64-token tiles per split are faster.
+                num_cu = torch.cuda.get_device_properties().multi_processor_count
+                ctas = grid[0] * grid[1] * grid[2]
+                split_tokens = triton.cdiv(
+                    block_tables_ptr.shape[1] * KV_BLOCK_SIZE, grid[2]
+                )
+                if ctas >= 2 * num_cu and split_tokens <= 256:
+                    TILE_SIZE = 64
         value_x = 16 // value_cache_ptr.dtype.itemsize if VALUE_TRANSPOSED else 1
         _pa_decode_gluon_gfx1250[grid](
             exp_sums_ptr,
@@ -5371,14 +5409,32 @@ def pa_decode_gluon(
         # Without a context bound, short contexts get many empty splits.
         if max_context_length is None:
             max_context_length = block_tables.shape[1] * kv_block_size
+        # Rows per program as the gfx1250 wrapper groups them: one KV head
+        # takes up to 64 rows of query positions per program.
+        group_pow2 = triton.next_power_of_2(query_group_size)
+        row_groups = 1
+        rows_per_program = triton.next_power_of_2(query_length) * group_pow2
+        if num_kv_heads == 1 and query_length > 1:
+            positions = max(1, 64 // group_pow2)
+            row_groups = triton.cdiv(query_length, positions)
+            rows_per_program = (
+                min(triton.next_power_of_2(query_length), positions) * group_pow2
+            )
+        split_kwargs = {
+            "query_length": query_length,
+            "fp8": compute_type == aiter.dtypes.fp8,
+            "kv_block_size": kv_block_size,
+            "rows_per_program": rows_per_program,
+            "row_groups": row_groups,
+        }
         # The bound only lowers the count: long contexts keep the measured count.
         splits = min(
-            get_recommended_splits(batch_size, num_kv_heads, query_length=query_length),
+            get_recommended_splits(batch_size, num_kv_heads, **split_kwargs),
             get_recommended_splits(
                 batch_size,
                 num_kv_heads,
-                query_length=query_length,
                 max_context_length=max_context_length,
+                **split_kwargs,
             ),
         )
         if sliding_window > 0:

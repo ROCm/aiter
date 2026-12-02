@@ -1217,6 +1217,16 @@ def test_head_192_full_context_regression(context_length, ps):
         (3, {"max_context_length": 220000}, 256),
         (1, {"max_context_length": 131072}, 512),
         (8, {"max_context_length": 32768, "query_length": 4}, 32),
+        # Two 128-token tiles per split when the grid keeps half a CTA per CU.
+        (8, {"max_context_length": 8192, "kv_block_size": 128}, 32),
+        # 16-bit decode: two CTAs per CU.
+        (3, {"max_context_length": 220000, "fp8": False, "kv_block_size": 128}, 128),
+        # 16-bit 64-row MTP: two CTAs per CU and at least four tiles per split.
+        (3, {"max_context_length": 225280, "query_length": 4, "fp8": False}, 128),
+        (3, {"max_context_length": 32768, "query_length": 4, "fp8": False}, 64),
+        (8, {"max_context_length": 32768, "query_length": 4, "fp8": False}, 64),
+        # Small pages do not take the minimum tile count.
+        (32, {"max_context_length": 2048, "kv_block_size": 16}, 16),
     ],
 )
 def test_get_recommended_splits_gfx1250(monkeypatch, num_seqs, kwargs, expected):
