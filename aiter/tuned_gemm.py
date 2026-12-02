@@ -477,6 +477,12 @@ def _gemm_a16w16(
             and ``B`` dequant, output); all None for a plain 16-bit GEMM.
         out: ``[M, N]`` buffer of ``otype``, or one shaped like the result;
             None allocates the result.
+
+    An ``M == 0`` input (e.g. an idle data-parallel rank's dummy step) answers
+    immediately with the empty ``[*A.shape[:-1], N]`` result, before the tuned
+    backend is looked up; it never reaches a kernel. ``K == 0`` is unrelated
+    to that path: it still reaches the normal tuned dispatch, so it is only as
+    well-defined as the selected backend's handling of a zero contraction.
     """
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
