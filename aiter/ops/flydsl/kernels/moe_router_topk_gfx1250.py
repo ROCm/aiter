@@ -94,8 +94,8 @@ def build_moe_router_topk_module(
     experts: int = 128,
 ):
     """Launcher ``(x, w, bias, num_valid_rows, ws, topk_weights, topk_ids, m,
-    lda, has_nvr, stream)``; ``ws`` holds ``ceil(m/16) * split_k * 16 *
-    experts`` fp32."""
+    lda, ldo, has_nvr, stream)``; ``ldo`` is the row stride of both outputs,
+    ``ws`` holds ``ceil(m/16) * split_k * 16 * experts`` fp32."""
     if score_func not in SCORE_FUNCS:
         raise ValueError(f"score_func {score_func!r} is not one of {SCORE_FUNCS}")
     if experts not in EXPERT_COUNTS:
@@ -132,6 +132,7 @@ def build_moe_router_topk_module(
         topk_ids: fx.Pointer,
         m: Int32,
         lda: Int32,
+        ldo: Int32,
         has_nvr: Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
@@ -223,8 +224,8 @@ def build_moe_router_topk_module(
                     lane,
                 )
                 if lane < topk:
-                    buffer_ops.buffer_store(out_w, tw_rsrc, row * topk + lane)
-                    buffer_ops.buffer_store(out_id, ti_rsrc, row * topk + lane)
+                    buffer_ops.buffer_store(out_w, tw_rsrc, row * ldo + lane)
+                    buffer_ops.buffer_store(out_id, ti_rsrc, row * ldo + lane)
 
     def _gate_row(ws_rsrc, ws_row, bias_rsrc, nvr_rsrc, has_nvr, row, lane):
         """(weight, id) of top-k slot ``lane`` (lanes < topk) of one row."""
@@ -335,6 +336,7 @@ def build_moe_router_topk_module(
         topk_ids: fx.Pointer,
         m: fx.Int32,
         lda: fx.Int32,
+        ldo: fx.Int32,
         has_nvr: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
@@ -349,6 +351,7 @@ def build_moe_router_topk_module(
             topk_ids,
             m,
             lda,
+            ldo,
             has_nvr,
         ).launch(
             grid=(fx.Int64(tiles * grid_per_tile), 1, 1),
