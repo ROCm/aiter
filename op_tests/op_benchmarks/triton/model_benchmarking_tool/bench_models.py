@@ -27,10 +27,20 @@ from aiter.ops.triton.fusions.fused_clamp_act_mul import (
 # returns the function of the same name that the package ``__init__`` re-exports.
 from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _HEAD_DIM as GDN_PREFILL_HEAD_DIM,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _K_HEADS as GDN_PREFILL_K_HEADS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _MAX_BATCH as GDN_PREFILL_MAX_BATCH,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _MAX_TOKENS as GDN_PREFILL_MAX_TOKENS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _MIN_TOKENS as GDN_PREFILL_MIN_TOKENS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _V_HEADS as GDN_PREFILL_V_HEADS,
 )
 from aiter.ops.triton.utils._triton import arch_info
@@ -41,11 +51,11 @@ from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a16wfp4 import (
     main as bench_batched_gemm_a16wfp4_main,
 )
-from op_tests.op_benchmarks.triton.bench_batched_gemm_bf16 import (
-    main as bench_batched_gemm_bf16_main,
-)
 from op_tests.op_benchmarks.triton.bench_batched_gemm_afp4wfp4 import (
     main as bench_batched_gemm_afp4wfp4_main,
+)
+from op_tests.op_benchmarks.triton.bench_batched_gemm_bf16 import (
+    main as bench_batched_gemm_bf16_main,
 )
 from op_tests.op_benchmarks.triton.bench_causal_conv1d_prefill import (
     main as bench_causal_conv1d_prefill_main,
@@ -56,20 +66,23 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 from op_tests.op_benchmarks.triton.bench_chunk_kda import (
     main as bench_chunk_kda_main,
 )
+from op_tests.op_benchmarks.triton.bench_fp8_mqa_logits import (
+    main as bench_fp8_mqa_logits_main,
+)
 from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
     main as bench_fused_clamp_act_mul_main,
-)
-from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
-    VARIANTS as KV_COMPRESSOR_VARIANTS,
-)
-from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
-    main as bench_fused_kv_compress_main,
 )
 from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
     main as bench_fused_gdn_decode_main,
 )
 from op_tests.op_benchmarks.triton.bench_fused_gdn_prefill_qkvz import (
     main as bench_fused_gdn_prefill_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
+    VARIANTS as KV_COMPRESSOR_VARIANTS,
+)
+from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
+    main as bench_fused_kv_compress_main,
 )
 from op_tests.op_benchmarks.triton.bench_fused_rms_gated_mxfp4_quant import (
     main as bench_fused_rms_gated_mxfp4_quant_main,
@@ -85,9 +98,6 @@ from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
 )
 from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
     main as bench_gemm_afp4wfp4_main,
-)
-from op_tests.op_benchmarks.triton.bench_fp8_mqa_logits import (
-    main as bench_fp8_mqa_logits_main,
 )
 from op_tests.op_benchmarks.triton.bench_gemm_afp8wfp8 import (
     main as bench_gemm_afp8wfp8_main,
@@ -111,12 +121,14 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
-from op_tests.op_benchmarks.triton.bench_pa_mqa_logits_mxfp4 import (
-    main as bench_pa_mqa_logits_mxfp4_main,
-)
 from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
     _INPUT_CACHE as SPARSE_MQA_INPUT_CACHE,
+)
+from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
     main as bench_pa_decode_sparse_main,
+)
+from op_tests.op_benchmarks.triton.bench_pa_mqa_logits_mxfp4 import (
+    main as bench_pa_mqa_logits_mxfp4_main,
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
@@ -322,7 +334,7 @@ class KernelHandler(ABC):
 
         Called once per (model, kernel), before release_gpu_memory().
         """
-        return None
+        return
 
     @abstractmethod
     def build_args(self) -> str:
