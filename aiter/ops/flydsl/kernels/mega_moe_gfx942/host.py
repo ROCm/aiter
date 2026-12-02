@@ -3,14 +3,16 @@
 """Host side of the MegaMoEGfx942 kernels: one compiled launcher per (builder, device,
 compile-time key), launched on the current stream through ``tensor_shim._run_compiled``.
 
-Every launcher takes raw i64 addresses (``fx.Int64``), i32 / f32 scalars and the
-stream, so its compiled form depends on the device and the compile-time key only."""
+Every launcher takes raw i64 addresses (``fx.Int64``; large_M's take ``fx.Pointer``s),
+i32 scalars and the stream, so its compiled form depends on the device and the
+compile-time key only."""
 
 import functools
 
+import flydsl.expr as fx
 import torch
 
-from ..tensor_shim import _run_compiled, current_stream_arg
+from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 
 @functools.cache
@@ -19,13 +21,16 @@ def launcher(builder, device, **key):
     return builder(**key)
 
 
-def launch(fn, *args):
-    """Launch ``fn`` on the current stream; a tensor goes in as its address, None as 0."""
-    raw = [
-        a.data_ptr() if isinstance(a, torch.Tensor) else 0 if a is None else a
-        for a in args
-    ]
-    _run_compiled(fn, *raw, current_stream_arg())
+def launch(fn, *args, pointers=False):
+    """Launch ``fn`` on the current stream; a tensor goes in as its address (``pointers``:
+    as an ``fx.Pointer``), None as 0."""
+
+    def arg(a):
+        if isinstance(a, torch.Tensor):
+            return ptr_arg(a, fx.Int32) if pointers else a.data_ptr()
+        return 0 if a is None else a
+
+    _run_compiled(fn, *map(arg, args), current_stream_arg())
 
 
 def symmetric(shape, dtype):

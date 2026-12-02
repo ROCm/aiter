@@ -26,13 +26,13 @@ from ..host import launch, launcher, peer_table, symmetric
 from .comm import (
     ROW_BITS,
     SCHED_EXPECTED,
-    ep_plan,
-    ep_prep,
+    compile_ep_plan,
+    compile_ep_prep,
     layout,
     row_bits,
 )
 from .kloop import OOB_OFFSET, SORT_BLOCK_M
-from .mega import ep_mega
+from .mega import compile_ep_mega, mega_grid
 
 # Producer workgroups of the mega kernel and the units Down lags GateUp by. On DSV4-Flash (8x MI300X, cold weights)
 # 32 producers are 3-5% faster at 512 tokens per rank and 2-4% slower at 8192 and all-to-one; lag 1 or 3 is within
@@ -152,8 +152,33 @@ class LargeMRuntime:
         # The calls completed: ep_prep and the finish kernel use calls[0] + 1 as this call's epoch, the finish
         # kernel stores it.
         self.calls = zeros(1)
+        npes = world_size
+        self.prep_k = launcher(compile_ep_prep, dev.index, E_LOCAL=e_local, NPES=npes)
+        self.plan_k = launcher(
+            compile_ep_plan, dev.index, E_LOCAL=e_local, NPES=npes, wide=self.wide
+        )
+        self.mega_k = launcher(
+            compile_ep_mega,
+            dev.index,
+            hidden_dim=H,
+            inter_dim=I,
+            topk=topk,
+            e_local=e_local,
+            token_shift=self.token_shift,
+            producers=_PRODUCERS,
+            lag=_LAG,
+            swiglu_limit=self.swiglu_limit,
+            xcds=self.xcds,
+            npes=npes,
+            wide=self.wide,
+        )
+        # Persistent: about one workgroup per CU.
+        self.grid = min(
+            mega_grid(self, _PRODUCERS),
+            torch.cuda.get_device_properties(dev).multi_processor_count,
+        )
         self.finish_k = launcher(
-            main_comm.mega_finish_kernel, dev.index, E_LOCAL=e_local, NPES=world_size
+            main_comm.mega_finish_kernel, dev.index, E_LOCAL=e_local, NPES=npes
         )
         # The mega kernel's GateUp A scales, transposed block by block from recv_scale; GateUp's FP8 output.
         self.recv_scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
@@ -251,30 +276,25 @@ class LargeMRuntime:
                 self.quant_k, src, x8, xs, out, T, int(src is not None), -(-waves // 4)
             )
         routes = T * self.topk
-        ep_prep(
-            self.e_local,
-            self.world,
+        launch(
+            self.prep_k,
             ids,
-            routes,
-            self.rank,
-            self.calls,
             self.route_idx,
             self.ws,
             t["ws"],
             self.num_valid,
-            self.s_cap,
             self.sched,
             self.plan,
-        )
-        ep_plan(
-            self.e_local,
-            self.world,
-            self.slices,
-            ids,
-            self.route_idx,
+            self.calls,
             routes,
             self.rank,
             self.s_cap,
+            pointers=True,
+        )
+        launch(
+            self.plan_k,
+            ids,
+            self.route_idx,
             self.plan,
             self.ws,
             self.send_route,
@@ -283,8 +303,47 @@ class LargeMRuntime:
             self.down_ids,
             self.expert_ids,
             self.sched,
-            wide=self.wide,
+            routes,
+            self.rank,
+            self.s_cap,
+            self.slices,
+            pointers=True,
         )
-        ep_mega(self, x8, xs, w, _PRODUCERS, _LAG)
+        launch(
+            self.mega_k,
+            self.recv_a,
+            self.w1,
+            self.a2,
+            self.a2_scale_t,
+            self.recv_scale,
+            self.w1_scale,
+            self.gu_ids,
+            self.w2,
+            self.w2_scale,
+            self.down_ids,
+            self.recv_w,
+            t["out"],
+            self.expert_ids,
+            self.num_valid,
+            self.sched,
+            self.ws,
+            x8,
+            xs,
+            w,
+            self.send_route,
+            self.send_info,
+            t["recv_a"],
+            t["recv_scale"],
+            t["down_ids"],
+            t["recv_w"],
+            t["ws"],
+            self.recv_scale_t,
+            routes,
+            T,
+            self.rank,
+            self.s_cap // SORT_BLOCK_M,
+            self.grid,
+            pointers=True,
+        )
         launch(self.finish_k, self.ws, t["ws"], self.calls, self.rank)
         return out

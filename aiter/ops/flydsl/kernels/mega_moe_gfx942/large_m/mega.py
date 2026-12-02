@@ -20,13 +20,11 @@ scaled[b], which the block's other GateUp tiles wait for.
 """
 
 import flydsl.expr as fx
-import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from ..atomic import (
     _atomic_add_at,
     _atomic_load_at,
@@ -35,7 +33,6 @@ from ..atomic import (
     lane0_add,
     spin_ge,
 )
-from ..host import launcher
 from ..hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
 from ..hw import _u as _uniform
 from .comm import SCHED_EXPECTED, layout, row_bits
@@ -616,8 +613,8 @@ def compile_ep_mega(
             queue, ticket = take_ticket(True, next_ticket)
 
     return kernel_launcher(
-        PARAMS,
         mega_kernel,
+        params=PARAMS,
         name=(
             f"a8w4_megamoe_large_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
             f"_p{producers}_l{lag}"
@@ -641,69 +638,4 @@ def mega_grid(op, producers):
     """Workgroups covering every task (each queue may add one empty pair partner)."""
     return producers + (op.hidden // 256 + op.inter // 128) * (
         op.s_cap // SORT_BLOCK_M + 8
-    )
-
-
-def ep_mega(op, x_fp8, x_scale, topk_w, producers, lag):
-    """Run the mega kernel for a LargeMRuntime `op` whose ep_prep and ep_plan ran for this call."""
-    launch = launcher(
-        compile_ep_mega,
-        x_fp8.device.index,
-        hidden_dim=op.hidden,
-        inter_dim=op.inter,
-        topk=op.topk,
-        e_local=op.e_local,
-        token_shift=op.token_shift,
-        producers=producers,
-        lag=lag,
-        swiglu_limit=op.swiglu_limit,
-        xcds=op.xcds,
-        npes=op.world,
-        wide=op.wide,
-    )
-    # Persistent: about one workgroup per CU.
-    grid = min(
-        mega_grid(op, producers),
-        torch.cuda.get_device_properties(x_fp8.device).multi_processor_count,
-    )
-    t = op.tables
-
-    def ptr(tensor):
-        return ptr_arg(tensor, fx.Int32)
-
-    _run_compiled(
-        launch,
-        ptr(op.recv_a),
-        ptr(op.w1),
-        ptr(op.a2),
-        ptr(op.a2_scale_t),
-        ptr(op.recv_scale),
-        ptr(op.w1_scale),
-        ptr(op.gu_ids),
-        ptr(op.w2),
-        ptr(op.w2_scale),
-        ptr(op.down_ids),
-        ptr(op.recv_w),
-        ptr(t["out"]),
-        ptr(op.expert_ids),
-        ptr(op.num_valid),
-        ptr(op.sched),
-        ptr(op.ws),
-        ptr(x_fp8),
-        ptr(x_scale),
-        ptr(topk_w),
-        ptr(op.send_route),
-        ptr(op.send_info),
-        ptr(t["recv_a"]),
-        ptr(t["recv_scale"]),
-        ptr(t["down_ids"]),
-        ptr(t["recv_w"]),
-        ptr(t["ws"]),
-        ptr(op.recv_scale_t),
-        x_fp8.shape[0] * op.topk,
-        x_fp8.shape[0],
-        op.rank,
-        op.s_cap // SORT_BLOCK_M,
-        grid,
-        current_stream_arg(),
     )

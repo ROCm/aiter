@@ -20,10 +20,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
-from ...tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from ..atomic import _atomic_add_at
-from ..host import launcher
-from ..hw import _sleep
+from ..hw import _sleep, kernel_launcher
 from ..mem import _pointer
 from ..protocol import ws_layout
 from .util import _load_i32, _rsrc_of
@@ -222,7 +220,7 @@ def _route_key(g, row, s_cap, lds, qstart, E_LOCAL):
     return (row >= s_cap).select(fx.Int32(MAX_KEYS - 1), key)
 
 
-def _compile_ep_prep(E_LOCAL, NPES):
+def compile_ep_prep(E_LOCAL, NPES):
     """One workgroup of 1024 threads per rank: count exchange and plan tables (ep_plan then plans the routes).
     route_idx [T*TOPK]: rank of each route among this rank's routes to its global expert (unset for no route).
     num_valid [1]: rows this rank receives (capped at s_cap).
@@ -251,7 +249,6 @@ def _compile_ep_prep(E_LOCAL, NPES):
     class Shared:
         words: fx.Array[fx.Int32, P_INTS, 16]
 
-    @flyc.kernel(known_block_size=[PREP_THREADS, 1, 1])
     def ep_prep_kernel(
         pTopkIds: fx.Pointer,
         pRouteIdx: fx.Pointer,
@@ -397,39 +394,10 @@ def _compile_ep_prep(E_LOCAL, NPES):
             my_rows = _lds_load(lds, P_BASE + E_GLOBAL + me)
             _store(_addr(pNumValid, 0), _min(my_rows, s_cap))
 
-    @flyc.jit
-    def launch(
-        pTopkIds: fx.Pointer,
-        pRouteIdx: fx.Pointer,
-        pWs: fx.Pointer,
-        pWsPeers: fx.Pointer,
-        pNumValid: fx.Pointer,
-        pSched: fx.Pointer,
-        pPlan: fx.Pointer,
-        pCalls: fx.Pointer,
-        num_routes: fx.Int32,
-        me: fx.Int32,
-        s_cap: fx.Int32,
-        stream: fx.Stream,
-    ):
-        ep_prep_kernel(
-            pTopkIds,
-            pRouteIdx,
-            pWs,
-            pWsPeers,
-            pNumValid,
-            pSched,
-            pPlan,
-            pCalls,
-            num_routes,
-            me,
-            s_cap,
-        ).launch(grid=(1, 1, 1), block=(PREP_THREADS, 1, 1), stream=stream)
-
-    return launch
+    return kernel_launcher(ep_prep_kernel, threads=PREP_THREADS, grid=1)
 
 
-def _compile_ep_plan(E_LOCAL, NPES, wide=False):
+def compile_ep_plan(E_LOCAL, NPES, wide=False):
     """Routing plan, one workgroup of 256 threads per slice of this rank's routes:
     send_route / send_info [T*TOPK]: all routes sorted by when the destinations' mega-kernel queues need them (block
     position in the queue, the send key): workgroup j places the routes of slice j at their key's base (ep_prep) plus
@@ -455,7 +423,6 @@ def _compile_ep_plan(E_LOCAL, NPES, wide=False):
     class Shared:
         words: fx.Array[fx.Int32, L_INTS, 16]
 
-    @flyc.kernel(known_block_size=[PLAN_THREADS, 1, 1])
     def ep_plan_kernel(
         pTopkIds: fx.Pointer,
         pRouteIdx: fx.Pointer,
@@ -553,121 +520,4 @@ def _compile_ep_plan(E_LOCAL, NPES, wide=False):
             if tid >= block_n:
                 _store(_addr(pDownIds, pos), -1)
 
-    @flyc.jit
-    def launch(
-        pTopkIds: fx.Pointer,
-        pRouteIdx: fx.Pointer,
-        pPlan: fx.Pointer,
-        pWs: fx.Pointer,
-        pSendRoute: fx.Pointer,
-        pSendInfo: fx.Pointer,
-        pGuIds: fx.Pointer,
-        pDownIds: fx.Pointer,
-        pExpertIds: fx.Pointer,
-        pSched: fx.Pointer,
-        num_routes: fx.Int32,
-        me: fx.Int32,
-        s_cap: fx.Int32,
-        num_slices: fx.Int32,
-        stream: fx.Stream,
-    ):
-        ep_plan_kernel(
-            pTopkIds,
-            pRouteIdx,
-            pPlan,
-            pWs,
-            pSendRoute,
-            pSendInfo,
-            pGuIds,
-            pDownIds,
-            pExpertIds,
-            pSched,
-            num_routes,
-            me,
-            s_cap,
-            num_slices,
-        ).launch(grid=(num_slices, 1, 1), block=(PLAN_THREADS, 1, 1), stream=stream)
-
-    return launch
-
-
-def _ptr(tensor):
-    return ptr_arg(tensor, fx.Int32)
-
-
-def ep_prep(
-    e_local,
-    npes,
-    topk_ids,
-    num_routes,
-    me,
-    calls,
-    route_idx,
-    ws,
-    ws_peers,
-    num_valid,
-    s_cap,
-    sched,
-    plan,
-):
-    """e_local: experts per rank, npes: ranks; calls: the int32 [1] epoch counter (device memory)."""
-    _run_compiled(
-        launcher(_compile_ep_prep, topk_ids.device.index, E_LOCAL=e_local, NPES=npes),
-        _ptr(topk_ids),
-        _ptr(route_idx),
-        _ptr(ws),
-        _ptr(ws_peers),
-        _ptr(num_valid),
-        _ptr(sched),
-        _ptr(plan),
-        _ptr(calls),
-        num_routes,
-        me,
-        s_cap,
-        current_stream_arg(),
-    )
-
-
-def ep_plan(
-    e_local,
-    npes,
-    num_slices,
-    topk_ids,
-    route_idx,
-    num_routes,
-    me,
-    s_cap,
-    plan,
-    ws,
-    send_route,
-    send_info,
-    gu_ids,
-    down_ids,
-    expert_ids,
-    sched,
-    wide=False,
-):
-    _run_compiled(
-        launcher(
-            _compile_ep_plan,
-            topk_ids.device.index,
-            E_LOCAL=e_local,
-            NPES=npes,
-            wide=wide,
-        ),
-        _ptr(topk_ids),
-        _ptr(route_idx),
-        _ptr(plan),
-        _ptr(ws),
-        _ptr(send_route),
-        _ptr(send_info),
-        _ptr(gu_ids),
-        _ptr(down_ids),
-        _ptr(expert_ids),
-        _ptr(sched),
-        num_routes,
-        me,
-        s_cap,
-        num_slices,
-        current_stream_arg(),
-    )
+    return kernel_launcher(ep_plan_kernel, threads=PLAN_THREADS, grid="num_slices")

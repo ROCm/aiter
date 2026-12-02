@@ -746,8 +746,8 @@ def ep_mega_small_kernel(
         combine(a1)
 
     return kernel_launcher(
-        SMALL_PARAMS,
         kernel,
+        params=SMALL_PARAMS,
         name=kname,
         threads=NT,
         grid=GRID,

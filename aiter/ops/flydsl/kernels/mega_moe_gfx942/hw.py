@@ -87,32 +87,31 @@ def _with_params(fn, params):
     return fn
 
 
-def kernel_launcher(params, body, *, name, threads, grid=None, attrs=None):
-    """The FlyDSL kernel ``name`` over ``params`` ((name, fx type) pairs, in kernarg
-    order) that runs ``body(**args)`` on workgroups of ``threads`` threads -> its
+def kernel_launcher(body, *, threads, name=None, params=None, grid=None, attrs=None):
+    """The FlyDSL kernel that runs ``body`` on workgroups of ``threads`` threads -> its
     launcher, which takes the kernel's arguments, then (``grid`` None) the grid as an
-    i32 and the stream. ``attrs``: the kernel call's value_attrs."""
-    kernel = flyc.kernel(name=name, known_block_size=[threads, 1, 1])(
-        _with_params(body, params)
-    )
+    i32 and the stream. The arguments are ``body``'s annotated parameters, or
+    ``params`` ((name, fx type) pairs, in kernarg order) for a ``body(**args)``.
+    ``name``: the kernel's (None: FlyDSL's, after ``body``); ``grid``: the workgroups,
+    an int or the name of the argument that holds them; ``attrs``: the kernel call's
+    value_attrs."""
+    if params is None:
+        params = [
+            (p.name, p.annotation) for p in inspect.signature(body).parameters.values()
+        ]
+    else:
+        body = _with_params(body, params)
+    kernel = flyc.kernel(name=name, known_block_size=[threads, 1, 1])(body)
     names = [n for n, _ in params]
     kw = {"value_attrs": attrs} if attrs else {}
     if grid is None:
+        params, grid = params + [("i32_grid", fx.Int32)], "i32_grid"
 
-        def launch(**a):
-            kernel(*[a[n] for n in names], **kw).launch(
-                grid=(fx.Int64(a["i32_grid"]), 1, 1),
-                block=(threads, 1, 1),
-                stream=a["stream"],
-            )
-
-        params = params + [("i32_grid", fx.Int32)]
-    else:
-
-        def launch(**a):
-            kernel(*[a[n] for n in names], **kw).launch(
-                grid=(grid, 1, 1), block=(threads, 1, 1), stream=a["stream"]
-            )
+    def launch(**a):
+        workgroups = fx.Int64(a[grid]) if isinstance(grid, str) else grid
+        kernel(*[a[n] for n in names], **kw).launch(
+            grid=(workgroups, 1, 1), block=(threads, 1, 1), stream=a["stream"]
+        )
 
     return flyc.jit(_with_params(launch, params + [("stream", fx.Stream)]))
 

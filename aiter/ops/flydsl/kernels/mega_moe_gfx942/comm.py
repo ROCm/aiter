@@ -30,7 +30,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from .atomic import _latomic_add, _sys_load_at, _sys_store_at
 from .cvt import _quant_fp8
-from .hw import _sleep, _u
+from .hw import _sleep, _u, kernel_launcher
 from .mem import (
     _ld,
     _rsrc,
@@ -108,7 +108,6 @@ def mega_quant_kernel(*, H):
     G = H // 128
     assert H % 512 == 0, H
 
-    @flyc.kernel(name=f"a8w4_megamoe_quant_h{H}", known_block_size=[NT, 1, 1])
     def kernel(
         x: fx.Int64,
         x8: fx.Int64,
@@ -153,22 +152,7 @@ def mega_quant_kernel(*, H):
                     mask=lane % fx.Int32(16) == fx.Int32(0),
                 )
 
-    @flyc.jit
-    def launch(
-        x: fx.Int64,
-        x8: fx.Int64,
-        xs: fx.Int64,
-        out: fx.Int64,
-        tokens: fx.Int32,
-        quant: fx.Int32,
-        i32_grid: fx.Int32,
-        stream: fx.Stream,
-    ):
-        kernel(x, x8, xs, out, tokens, quant).launch(
-            grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream
-        )
-
-    return launch
+    return kernel_launcher(kernel, name=f"a8w4_megamoe_quant_h{H}", threads=NT)
 
 
 # =============================================================================
@@ -204,10 +188,6 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
     class SharedStorage:
         raw: fx.Array[fx.Uint8, LDS_INTS * 4, 16]
 
-    @flyc.kernel(
-        name=f"a8w4_megamoe_prep_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
-        known_block_size=[NT, 1, 1],
-    )
     def kernel(
         topk_ids: fx.Int64,
         route_idx: fx.Int64,
@@ -358,36 +338,12 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
             rows = lds[fx.Int32(L_BASE + E_GLOBAL) + me]
             _store(global_typed_ptr(num_valid, T.i32), fx.Int32(0), fx.min(rows, s_cap))
 
-    @flyc.jit
-    def launch(
-        topk_ids: fx.Int64,
-        route_idx: fx.Int64,
-        ws: fx.Int64,
-        ws_tab: fx.Int64,
-        num_valid: fx.Int64,
-        calls: fx.Int64,
-        sched: fx.Int64,
-        plan: fx.Int64,
-        num_routes: fx.Int32,
-        me: fx.Int32,
-        s_cap: fx.Int32,
-        stream: fx.Stream,
-    ):
-        kernel(
-            topk_ids,
-            route_idx,
-            ws,
-            ws_tab,
-            num_valid,
-            calls,
-            sched,
-            plan,
-            num_routes,
-            me,
-            s_cap,
-        ).launch(grid=(1, 1, 1), block=(NT, 1, 1), stream=stream)
-
-    return launch
+    return kernel_launcher(
+        kernel,
+        name=f"a8w4_megamoe_prep_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
+        threads=NT,
+        grid=1,
+    )
 
 
 # =============================================================================
@@ -418,10 +374,6 @@ def mega_plan_kernel(*, E_LOCAL, NPES):
     class SharedStorage:
         raw: fx.Array[fx.Uint8, LDS_INTS * 4, 16]
 
-    @flyc.kernel(
-        name=f"a8w4_megamoe_plan_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
-        known_block_size=[NT, 1, 1],
-    )
     def kernel(
         topk_ids: fx.Int64,
         route_idx: fx.Int64,
@@ -530,37 +482,11 @@ def mega_plan_kernel(*, E_LOCAL, NPES):
             if (tid < fx.Int32(BLOCK_M)) & (tid >= n):
                 _store(down_p, row0 + tid, fx.Int32(-1))
 
-    @flyc.jit
-    def launch(
-        topk_ids: fx.Int64,
-        route_idx: fx.Int64,
-        plan: fx.Int64,
-        send_route: fx.Int64,
-        send_info: fx.Int64,
-        down_ids: fx.Int64,
-        expert_ids: fx.Int64,
-        sched: fx.Int64,
-        num_routes: fx.Int32,
-        me: fx.Int32,
-        s_cap: fx.Int32,
-        i32_grid: fx.Int32,
-        stream: fx.Stream,
-    ):
-        kernel(
-            topk_ids,
-            route_idx,
-            plan,
-            send_route,
-            send_info,
-            down_ids,
-            expert_ids,
-            sched,
-            num_routes,
-            me,
-            s_cap,
-        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream)
-
-    return launch
+    return kernel_launcher(
+        kernel,
+        name=f"a8w4_megamoe_plan_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
+        threads=NT,
+    )
 
 
 # =============================================================================
@@ -574,10 +500,6 @@ def mega_finish_kernel(*, E_LOCAL, NPES):
     ``E_LOCAL``: experts per rank, ``NPES``: ranks (the workspace layout)."""
     _, _, FFLAG, _ = ws_layout(E_LOCAL, NPES)
 
-    @flyc.kernel(
-        name=f"a8w4_megamoe_finish_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
-        known_block_size=[64, 1, 1],
-    )
     def kernel(ws: fx.Int64, ws_tab: fx.Int64, calls: fx.Int64, me: fx.Int32):
         tid = fx.Int32(fx.thread_idx.x)
         calls_p = global_typed_ptr(calls, T.i32)
@@ -594,16 +516,9 @@ def mega_finish_kernel(*, E_LOCAL, NPES):
         if tid == fx.Int32(0):  # one wave: every lane's wait is over
             _store(calls_p, fx.Int32(0), epoch)
 
-    @flyc.jit
-    def launch(
-        ws: fx.Int64,
-        ws_tab: fx.Int64,
-        calls: fx.Int64,
-        me: fx.Int32,
-        stream: fx.Stream,
-    ):
-        kernel(ws, ws_tab, calls, me).launch(
-            grid=(1, 1, 1), block=(64, 1, 1), stream=stream
-        )
-
-    return launch
+    return kernel_launcher(
+        kernel,
+        name=f"a8w4_megamoe_finish_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
+        threads=64,
+        grid=1,
+    )

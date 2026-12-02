@@ -637,7 +637,7 @@ def ep_mega_kernel(
             run_task(reload_kernargs(PARAMS), queue, ticket)
             queue, ticket = take_ticket(True)
 
-    return kernel_launcher(PARAMS, kernel, name=kname, threads=NT)
+    return kernel_launcher(kernel, params=PARAMS, name=kname, threads=NT)
 
 
 def max_tasks(nblk, H, I):
