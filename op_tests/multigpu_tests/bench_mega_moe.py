@@ -306,15 +306,15 @@ def _mxfp8_quant(value, block_rows=1):
         *value.shape[:-2], rows // block_rows, block_rows, columns // 32, 32
     )
     amax = blocks.abs().amax(dim=(-3, -1), keepdim=True).clamp_min(1e-10)
-    exponent = torch.ceil(torch.log2(amax / 448)).clamp(-127, 127)
-    payload = (blocks / torch.exp2(exponent)).to(torch.float8_e4m3fn)
-    scales = (exponent + 127).to(torch.uint8).squeeze(-1).squeeze(-2)
+    scales = fp4_utils.f32_to_mx_e8m0_scale(amax, dtype=fp4_utils.MxDtypeInt.FP8_E4M3)
+    payload = (blocks / fp4_utils.e8m0_to_f32(scales)).to(torch.float8_e4m3fn)
+    scales = scales.view(torch.uint8).squeeze(-1).squeeze(-2)
     return payload.reshape(value.shape), scales.contiguous()
 
 
 def _mxfp8_dequant(payload, scales, block_rows=1):
     """Decode the unshuffled logical payload and E8M0 block scales."""
-    scale = torch.exp2(scales.float() - 127)
+    scale = fp4_utils.e8m0_to_f32(scales)
     scale = scale.repeat_interleave(block_rows, -2).repeat_interleave(32, -1)
     return payload.float() * scale
 

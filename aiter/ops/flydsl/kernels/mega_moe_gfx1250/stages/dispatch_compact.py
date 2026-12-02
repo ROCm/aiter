@@ -77,10 +77,10 @@ def _env_int(name: str) -> int | None:
 def _compact_gemm_tiles(
     config: "MegaMoEConfig", recv_bound: int | None = None
 ) -> tuple[int, int, int, int]:
-    """``(tile_m, tile_m2, m_warp2, tdm_b_th)`` for this receive bound.
-
-    Tiles precede the plan alignment clamp. The weight TDM temporal hint
-    includes ``AITER_TDM_B_TH`` and also reaches the embedded S1F GEMM1.
+    """``(tile_m, tile_m2, m_warp2, tdm_b_th)`` fused_moe resolves for this recv
+    bound, before it clamps both tiles to the plan alignment. ``tdm_b_th`` is
+    the row's weight TDM temporal hint after ``AITER_TDM_B_TH``, which the
+    stage-1 kernel's embedded GEMM1 takes too.
 
     Same precedence as ``grouped_gemm_gfx1250_a8w4``: the grouped-GEMM CSV row
     for ``_get_padded_m(recv_bound)``, or a row that splits that bucket at a
