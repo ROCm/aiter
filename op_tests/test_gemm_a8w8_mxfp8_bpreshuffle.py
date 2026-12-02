@@ -531,7 +531,9 @@ def test_tuner_catalog():
         flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common as catalog,
     )
 
-    kernel = {ki.name: ki for ki in catalog.kernels_list.values()}
+    assert catalog.kernels_list.keys().isdisjoint(catalog.k128_sweep_kernels)
+    kernels_by_id = catalog.kernels_list | catalog.k128_sweep_kernels
+    kernel = {ki.name: ki for ki in kernels_by_id.values()}
     prefix = "flydsl_mxfp8_128_bpreshuffle_wmma_"
     ki = kernel[prefix + "t16x64x256_mw1_nw4_nb4_sk5_cm1_cn1_fsk"]
     fits = lambda k: catalog.kernel_fits_shape(ki, 16, 1536, k)
@@ -567,7 +569,7 @@ def test_tuner_catalog():
         assert not catalog.is_pow2_geometry(kernel[name])
     table = Path(aiter.__file__).parent / "configs/model_configs" / K3_TABLE
     for row in pd.read_csv(table).query("gfx == 'gfx1250'").itertuples():
-        assert catalog.kernels_list[row.kernelId].name == row.kernelName, row
+        assert kernels_by_id[row.kernelId].name == row.kernelName, row
 
 
 if __name__ == "__main__":

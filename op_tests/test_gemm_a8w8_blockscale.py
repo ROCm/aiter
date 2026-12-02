@@ -20,6 +20,7 @@ import aiter
 from aiter import benchmark_data_init as bench_init
 from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_blockscale_ck,
@@ -272,8 +273,8 @@ def test_k128_sweep_dispatch():
     """A ragged M uses the production padded-M lookup for both public output forms."""
     import pytest
 
-    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
-        pytest.skip("requires gfx1250")
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250" or get_cu_num() != 256:
+        pytest.skip("the K3 sweep rows target gfx1250 with 256 CUs")
 
     from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import _k128_sweep_launcher
 
@@ -571,6 +572,11 @@ def main():
             parser.error(f"no matching shapes in {args.csv}")
         print(f"Loaded {len(shapes)} shapes from {args.csv}", flush=True)
     else:
+        if args.m is None and args.nk is None and get_gfx() == "gfx1250":
+            test_k128_output_strides()
+            if get_cu_num() == 256:  # the installed K3 sweep rows
+                test_k128_sweep_dispatch()
+            aiter.logger.info("K=128 blockscale regression checks passed")
         ms = args.m if args.m is not None else DEFAULT_MS
         nks = args.nk if args.nk is not None else [(24576, 1536)]
         shapes = [(m, n, k) for m, (n, k) in product(ms, nks)]
