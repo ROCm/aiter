@@ -268,7 +268,11 @@ AOT_CACHES = {
         "env": _GFX1250_GEMM_ENV,
     },
     "mxfp8_fullm_gemm_gfx1250": {
-        "sources": ("kernels/mxfp8_fullm_gemm_gfx1250.py", *_GFX1250_MX32_B1),
+        "sources": (
+            "kernels/mxfp8_fullm_gemm_gfx1250.py",
+            "kernels/mxfp8_skdec_gemm_gfx1250.py",
+            *_GFX1250_MX32_B1,
+        ),
         "env": _GFX1250_GEMM_ENV,
     },
     "gemm_a4w4_gfx1250": {

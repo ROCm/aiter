@@ -153,6 +153,31 @@ def _slab(device, numel):
     return _slab_cached(device, torch.cuda.current_stream(device).cuda_stream, bucket)
 
 
+def _check_operands(label, XQ, WQ, x_scale, w_scale, Out):
+    """The layouts the decode, balanced decode and full-M kernels read: an fp8 A
+    with unit column stride and a 16-byte row stride, contiguous B and scales,
+    and a contiguous bf16 C."""
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    if (
+        XQ.element_size() != 1
+        or tuple(WQ.shape) != (n, k)
+        or XQ.stride(1) != 1
+        or XQ.stride(0) % 16
+        or tuple(x_scale.shape) != (m, k // 32)
+        or not x_scale.is_contiguous()
+        or tuple(w_scale.shape) != (n, k // 32)
+        or not (WQ.is_contiguous() and w_scale.is_contiguous())
+        or Out.dtype != torch.bfloat16
+        or tuple(Out.shape) != (m, n)
+        or not Out.is_contiguous()
+    ):
+        raise ValueError(
+            f"[FlyDSL gfx1250 {label}] needs an fp8 A with a 16-byte row stride, "
+            "contiguous B and scales, and a contiguous bf16 C"
+        )
+
+
 def run_gemm_a8w8_mxfp8_32_decode_gfx1250(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -175,23 +200,7 @@ def run_gemm_a8w8_mxfp8_32_decode_gfx1250(
             f"[FlyDSL gfx1250 decode] {kernel_name!r} cannot run N={n} K={k}"
         )
     cfg = parse_mxfp8_32_decode_kernel_name(kernel_name)
-    if (
-        XQ.element_size() != 1
-        or tuple(WQ.shape) != (n, k)
-        or XQ.stride(1) != 1
-        or XQ.stride(0) % 16
-        or tuple(x_scale.shape) != (m, k // 32)
-        or not x_scale.is_contiguous()
-        or tuple(w_scale.shape) != (n, k // 32)
-        or not (WQ.is_contiguous() and w_scale.is_contiguous())
-        or Out.dtype != torch.bfloat16
-        or tuple(Out.shape) != (m, n)
-        or not Out.is_contiguous()
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250 decode] needs an fp8 A with a 16-byte row stride, "
-            "contiguous B and scales, and a contiguous bf16 C"
-        )
+    _check_operands("decode", XQ, WQ, x_scale, w_scale, Out)
     if m == 0:
         return Out
     tile_m, ks = cfg["tile_m"], cfg["ks"]
@@ -317,23 +326,7 @@ def run_gemm_a8w8_mxfp8_32_skdec_gfx1250(
             f"[FlyDSL gfx1250 skdec] {kernel_name!r} cannot run N={n} K={k}"
         )
     cfg = parse_mxfp8_32_skdec_kernel_name(kernel_name)
-    if (
-        XQ.element_size() != 1
-        or tuple(WQ.shape) != (n, k)
-        or XQ.stride(1) != 1
-        or XQ.stride(0) % 16
-        or tuple(x_scale.shape) != (m, k // 32)
-        or not x_scale.is_contiguous()
-        or tuple(w_scale.shape) != (n, k // 32)
-        or not (WQ.is_contiguous() and w_scale.is_contiguous())
-        or Out.dtype != torch.bfloat16
-        or tuple(Out.shape) != (m, n)
-        or not Out.is_contiguous()
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250 skdec] needs an fp8 A with a 16-byte row stride, "
-            "contiguous B and scales, and a contiguous bf16 C"
-        )
+    _check_operands("skdec", XQ, WQ, x_scale, w_scale, Out)
     if m == 0:
         return Out
     tile_m = cfg["tile_m"]
@@ -468,23 +461,7 @@ def run_gemm_a8w8_mxfp8_32_fullm_gfx1250(
             f"[FlyDSL gfx1250 fullm] {kernel_name!r} cannot run M={m} N={n} K={k}"
         )
     cfg = parse_mxfp8_32_fullm_kernel_name(kernel_name)
-    if (
-        XQ.element_size() != 1
-        or tuple(WQ.shape) != (n, k)
-        or XQ.stride(1) != 1
-        or XQ.stride(0) % 16
-        or tuple(x_scale.shape) != (m, k // 32)
-        or not x_scale.is_contiguous()
-        or tuple(w_scale.shape) != (n, k // 32)
-        or not (WQ.is_contiguous() and w_scale.is_contiguous())
-        or Out.dtype != torch.bfloat16
-        or tuple(Out.shape) != (m, n)
-        or not Out.is_contiguous()
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250 fullm] needs an fp8 A with a 16-byte row stride, "
-            "contiguous B and scales, and a contiguous bf16 C"
-        )
+    _check_operands("fullm", XQ, WQ, x_scale, w_scale, Out)
     if m == 0:
         return Out
     ks = cfg["ks"]
