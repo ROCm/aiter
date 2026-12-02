@@ -325,14 +325,6 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
             return {"gfx": get_gfx_runtime(), "flat": False, "torch error": True}
         raise AssertionError(f"{msg}torch raises {ref_err!r}, aiter does not")
 
-    # mul_(x, 1) returns x without a launch, except for fp16, which runs in torch
-    shortcut = (
-        inplace
-        and op == "mul"
-        and scalar == 1
-        and not isinstance(scalar, bool)
-        and dtype != dtypes.fp16
-    )
     gfx = get_gfx_runtime()
     nbytes = x.numel() * x.element_size()
     # a build that flushes denormals takes no host scalar; fp16 host scalars, and ints that aren't
@@ -343,14 +335,11 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
         and dtype != dtypes.fp16
         and not isinstance(scalar, bool)
         and not (isinstance(scalar, int) and abs(scalar) > 2**53)
-        and not shortcut
         and 0 < nbytes
         and nbytes % 16 == 0
     )
-    # every case that launches a kernel (flat or torch's) re-profiles; the shortcut and [0] launch
-    # nothing
-    launches = nbytes > 0 and not shortcut
-    fresh = (lambda: partial(fn, x_bits.clone(), scalar)) if launches else None
+    # every case that launches a kernel (flat or torch's) re-profiles; [0] launches nothing
+    fresh = (lambda: partial(fn, x_bits.clone(), scalar)) if nbytes > 0 else None
     out, names = flat_kernels_launched(
         lambda: fn(x, scalar), fresh, label, pattern="operator_flat_scalar_kernel"
     )
@@ -358,8 +347,6 @@ def test_host_scalar(shape, scalar, op, dtype, inplace):
 
     if inplace:
         assert out is x, f"{msg}must return its input"
-        if shortcut:
-            assert_bitwise(x, x_bits, f"{msg}input changed")
     else:
         assert out is not x, f"{msg}returns its input"
         assert x.numel() == 0 or out.data_ptr() != x.data_ptr(), f"{msg}aliases input"
@@ -754,6 +741,217 @@ def test_inplace_self(dtype):
                 assert not names, f"{msg}unexpected flat kernel {names}"
 
 
+def contiguous_input(shape, dtype):
+    stride = tuple(int(torch.Size(shape[i + 1 :]).numel()) for i in range(len(shape)))
+    return make_input(shape, stride, dtype)
+
+
+def signs(shape, dtype):
+    # +1 or -1 per element: a product with it is exact in every dtype and every build
+    return torch.where(torch.randn(shape, device="cuda") > 0, 1.0, -1.0).to(dtype)
+
+
+def fresh_call(fn, make, other):
+    # fn on a new operand make() and other, for flat_kernels_launched's re-profiles
+    return partial(fn, make(), other)
+
+
+def exp_then_backward(fn, a, other):
+    # a.exp() saves its result b for backward; b changed in place through a detached alias
+    b = a.exp()
+    fn(b.detach(), other)
+    b.sum().backward()
+
+
+def test_requires_grad(dtype):
+    """aiter's kernels record no autograd history, so a call with an operand that requires grad
+    runs in torch while grad mode is on: its result has torch's history and gradients, and an
+    in-place change of a leaf that requires grad raises as in torch. Under torch.no_grad() and
+    torch.inference_mode() the kernels run. An in-place call that a kernel took advances the
+    input's version counter, as torch's own in-place ops do."""
+    gfx = get_gfx_runtime()
+    flat = gfx in FLAT_GFX and keeps_denormals()
+    flat_scalar = flat and dtype != dtypes.fp16
+    big = HOST_SCALAR_SHAPES[0]
+
+    def leaf(shape):
+        return contiguous_input(shape, dtype).requires_grad_()
+
+    # grad on, out of place: torch's history and gradients, for a host scalar and for either
+    # operand of a pair. A (8,) pair only the flat kernel takes; 1024 elements are whole
+    # 128-element rows, which main's patterns take as well
+    for op, s in (("add", 1.5), ("sub", 1.5), ("mul", 0.5), ("div", 3)):
+        for shape in ((8,), big):
+            x = leaf(shape)
+            xr = x.detach().clone().requires_grad_()
+            msg = f"{op} {dtype} {shape} {s!r} on a leaf that requires grad"
+            out, ref = OPS[op][0](x, s), OPS[op][1](xr, s)
+            assert out.grad_fn is not None, f"{msg}: no grad_fn"
+            assert_bitwise(out.detach(), ref.detach(), msg)
+            out.sum().backward()
+            ref.sum().backward()
+            assert_bitwise(x.grad, xr.grad, f"{msg}: gradient")
+    for op in OPS:
+        for n, side in itertools.product((8, 1024), (0, 1)):
+            pair = [contiguous_input((n,), dtype) for _ in range(2)]
+            pair[side].requires_grad_()
+            refs = [t.detach().clone().requires_grad_(t.requires_grad) for t in pair]
+            msg = f"{op} {dtype} ({n},) pair, operand {side} requires grad"
+            out, ref = OPS[op][0](*pair), OPS[op][1](*refs)
+            assert out.grad_fn is not None, f"{msg}: no grad_fn"
+            assert_bitwise(out.detach(), ref.detach(), msg)
+            out.sum().backward()
+            ref.sum().backward()
+            assert_bitwise(pair[side].grad, refs[side].grad, f"{msg}: gradient")
+
+    # no_grad and inference_mode: the kernels run for operands that require grad, an nn.Parameter
+    # among them, with torch's values and no history. In place, the leaf's version advances and it
+    # stays a leaf that requires grad, as with torch. Operands are made outside the mode, so none is
+    # an inference tensor
+    for mode in (torch.no_grad, torch.inference_mode):
+        how = f"under torch.{mode.__name__}()"
+        p = torch.nn.Parameter(contiguous_input((8,), dtype))
+        for fn, other, make, pattern, expect in (
+            (
+                aiter.mul,
+                0.5,
+                partial(leaf, big),
+                "operator_flat_scalar_kernel",
+                flat_scalar,
+            ),
+            (
+                aiter.mul,
+                p,
+                partial(contiguous_input, (8,), dtype),
+                "operator_flat_kernel",
+                flat,
+            ),
+            (
+                aiter.mul_,
+                0.5,
+                partial(leaf, big),
+                "operator_flat_scalar_kernel",
+                flat_scalar,
+            ),
+            (aiter.add_, p, partial(leaf, (8,)), "operator_flat_kernel", flat),
+        ):
+            # the first operand and three for re-profiles
+            operands = [make() for _ in range(4)]
+            t = operands.pop()
+            plain = other.detach() if isinstance(other, torch.Tensor) else other
+            ref = getattr(torch, fn.__name__.rstrip("_"))(t.detach(), plain)
+            version = t._version
+            what = "a Parameter" if isinstance(other, torch.Tensor) else repr(other)
+            label = f"{fn.__name__} {dtype} {tuple(t.shape)} {what} {how}"
+            msg = f"{label}: "
+            with mode():
+                out, names = flat_kernels_launched(
+                    partial(fn, t, other),
+                    partial(fresh_call, fn, operands.pop, other),
+                    label,
+                    pattern,
+                )
+                assert (
+                    bool(names) == expect
+                ), f"{msg}expected {pattern}: {expect}, launched {names}"
+                assert out.grad_fn is None, f"{msg}has a grad_fn"
+                assert_bitwise(out, ref, label)
+            if fn.__name__.endswith("_"):
+                assert out is t, f"{msg}{fn.__name__} must return its input"
+                assert t._version > version, f"{msg}the version did not advance"
+                assert (
+                    t.is_leaf and t.requires_grad
+                ), f"{msg}no longer a leaf that requires grad"
+
+    # grad on, in place on a leaf that requires grad: torch raises, and so must aiter
+    y = contiguous_input((8,), dtype)
+    for fn, other in (
+        (aiter.add_, 1.5),
+        (aiter.sub_, 1.5),
+        (aiter.mul_, 0.5),
+        (aiter.mul_, 1),
+        (aiter.div_, 3),
+        (aiter.add_, y),
+        (aiter.sub_, y),
+        (aiter.mul_, y),
+        (aiter.div_, y),
+    ):
+        what = "a pair" if isinstance(other, torch.Tensor) else repr(other)
+        assert_raises_like_torch(
+            fn,
+            getattr(torch.Tensor, fn.__name__),
+            (leaf((8,)), other),
+            f"{fn.__name__} {dtype} (8,) {what} on a leaf that requires grad",
+        )
+    # grad on, in place on a tensor computed from a leaf: torch's gradients
+    for other in (0.5, y):
+        a = leaf((8,))
+        ar = a.detach().clone().requires_grad_()
+        b, br = a * 2, ar * 2
+        what = "a pair" if isinstance(other, torch.Tensor) else repr(other)
+        msg = f"mul_ {dtype} (8,) {what} on a tensor computed from a leaf"
+        assert aiter.mul_(b, other) is b, f"{msg}: mul_ must return its input"
+        br.mul_(other)
+        b.sum().backward()
+        br.sum().backward()
+        assert_bitwise(a.grad, ar.grad, f"{msg}: gradient")
+    # an expanded tensor: its elements share memory, so torch refuses to write it in place; it isn't
+    # contiguous, so it reaches torch
+    t = torch.zeros(1, device="cuda", dtype=dtype).expand(16)
+    for s in (1, 0.5):
+        assert_raises_like_torch(
+            aiter.mul_, torch.Tensor.mul_, (t, s), f"mul_ {dtype} expanded (16,) {s!r}"
+        )
+
+    # the version advances wherever an in-place call ran: in the flat scalar kernel, for every op and
+    # for mul_ by 1, in the flat kernel, which has no div, and in main's patterns, which take
+    # (1001, 1003), no whole number of 16-byte vectors
+    for fn, shape, other, pattern, expect in (
+        (aiter.add_, big, 1.5, "operator_flat_scalar_kernel", flat_scalar),
+        (aiter.sub_, big, 1.5, "operator_flat_scalar_kernel", flat_scalar),
+        (aiter.mul_, big, 0.5, "operator_flat_scalar_kernel", flat_scalar),
+        (aiter.mul_, big, 1, "operator_flat_scalar_kernel", flat_scalar),
+        (aiter.div_, big, 3, "operator_flat_scalar_kernel", flat_scalar),
+        (aiter.add_, (8,), None, "operator_flat_kernel", flat),
+        (aiter.sub_, (8,), None, "operator_flat_kernel", flat),
+        (aiter.mul_, (1001, 1003), None, "operator_", True),
+        (aiter.div_, (1001, 1003), None, "operator_", True),
+    ):
+        make = partial(contiguous_input, shape, dtype)
+        x = make()
+        o = signs(shape, dtype) if other is None else other
+        ref = getattr(torch.Tensor, fn.__name__)(x.clone(), o)
+        version = x._version
+        what = "a pair" if other is None else repr(other)
+        label = f"{fn.__name__} {dtype} {shape} {what}"
+        out, names = flat_kernels_launched(
+            partial(fn, x, o), partial(fresh_call, fn, make, o), label, pattern
+        )
+        msg = f"{label}: "
+        assert out is x, f"{msg}{fn.__name__} must return its input"
+        assert (
+            bool(names) == expect
+        ), f"{msg}expected {pattern}: {expect}, launched {names}"
+        assert x._version > version, f"{msg}the version did not advance"
+        assert_bitwise(x, ref, label)
+
+    # a tensor saved for backward and changed through a detached alias: backward raises, as in
+    # torch, whether the change ran in aiter's kernel or in torch
+    for other in (0.5, signs((8,), dtype)):
+        what = "a pair" if isinstance(other, torch.Tensor) else repr(other)
+        assert_raises_like_torch(
+            partial(exp_then_backward, aiter.mul_),
+            partial(exp_then_backward, torch.Tensor.mul_),
+            (leaf((8,)), other),
+            f"mul_ {dtype} (8,) {what} on a detached alias of a saved tensor",
+        )
+
+    # under torch.func.vmap a host-scalar call runs in torch: a batched tensor has no storage
+    x = contiguous_input((4, 8), dtype)
+    out = torch.func.vmap(lambda t: aiter.mul(t, 0.5))(x)
+    assert_bitwise(out, torch.mul(x, 0.5), f"mul {dtype} (4, 8) 0.5 under vmap")
+
+
 @benchmark()
 def test_subnormal_result(shape, other_shape, layout, op, dtype, inplace):
     # the binary modules keep subnormal inputs and results, as torch does; every case must run an
@@ -1050,6 +1248,7 @@ def main():
         test_input_on_other_device(dtype)
         test_partial_overlap(dtype)
         test_inplace_self(dtype)
+        test_requires_grad(dtype)
 
     # torch's subnormal results, in every build: through the flat kernels where the build keeps
     # denormals, through torch where it flushes them

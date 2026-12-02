@@ -244,22 +244,28 @@ def _flat_scalar_ok(input: Tensor, other: Any) -> bool:
     # on the binding's result); that test follows the ones Dynamo can trace and precedes data_ptr(),
     # which it cannot. Zero elements pass (torch calls them contiguous, and binary_scalar_process
     # returns true for them); the C++ checks stay authoritative. More than _MAX_DIMS dimensions go
-    # to torch as well: the binding's tensor conversion refuses them.
+    # to torch as well: the binding's tensor conversion refuses them, and so does an input that
+    # requires grad while grad mode is on (see _increment_version).
     if (
         isinstance(other, bool)
         or (isinstance(other, int) and not -_EXACT_INT <= other <= _EXACT_INT)
         or input.dtype not in _SCALAR_DTYPES
         or input.ndim > _MAX_DIMS
         or not input.is_contiguous()
+        or (input.requires_grad and torch.is_grad_enabled())
         or torch.compiler.is_compiling()
     ):
         return False
     nbytes = input.nbytes
-    return (
-        (not nbytes or (nbytes < 1 << 31 and (input.data_ptr() | nbytes) % 16 == 0))
-        and input.is_cuda
-        and (_all_devices_flat or _flat_device_ok(input))
-    )
+    if nbytes:
+        try:
+            ptr = input.data_ptr()
+        except RuntimeError:
+            # a tensor without storage, such as a batched one under torch.func.vmap
+            return False
+        if nbytes >= 1 << 31 or (ptr | nbytes) % 16:
+            return False
+    return input.is_cuda and (_all_devices_flat or _flat_device_ok(input))
 
 
 # must match binary_flat_arch() in csrc/include/binary_operator.cuh, which stays the
@@ -294,6 +300,17 @@ def _host_reciprocal(other: Any) -> float:
     return math.copysign(math.inf, other) if other == 0.0 else 1.0 / other
 
 
+# A call that would record autograd history goes to torch: an operand that requires grad while grad
+# mode is on. aiter's kernels write through raw pointers, so their result would carry no grad_fn,
+# and torch refuses an in-place change of a leaf that requires grad. requires_grad is read first, so
+# is_grad_enabled() is asked only for such an operand. Under torch.no_grad() and
+# torch.inference_mode() the kernels run, an nn.Parameter operand included.
+# After an in-place call that a kernel took, the input's version counter advances, as torch's own
+# in-place ops advance it: a tensor saved for backward and then written through a detached alias
+# makes backward raise instead of using the new values. Bound once, as it runs on every such call.
+_increment_version = torch.autograd.graph.increment_version
+
+
 def _scalar_op(
     op: int, torch_op, input: Tensor, other: Any, reciprocal=False
 ) -> Tensor:
@@ -321,6 +338,7 @@ def _scalar_op_(
         except OverflowError:
             scalar = None
         if scalar is not None and _binary_scalar(input, op, scalar, input):
+            _increment_version(input)
             return input
     torch_op_(input, other)
     return input
@@ -329,12 +347,15 @@ def _scalar_op_(
 # In the wrappers below a CPU tensor other goes to torch before an output is allocated or a module is
 # built for its dtype: torch takes a 0-dim CPU tensor of any dtype with a GPU tensor, and raises for
 # any other CPU tensor. The bindings refuse a CPU other too, but only once its dtype's module exists.
+# A call that would record autograd history goes to torch at the same point (see _increment_version).
 
 
 def add(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_ADD, torch.add, input, other)
-    if not other.is_cuda:
+    if not other.is_cuda or (
+        (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+    ):
         return torch.add(input, other)
     output = _make_output(input, other)
     if not _add_kernel(input, other, output):
@@ -345,7 +366,9 @@ def add(input: Tensor, other: Tensor | float) -> Tensor:
 def sub(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_SUB, torch.sub, input, other)
-    if not other.is_cuda:
+    if not other.is_cuda or (
+        (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+    ):
         return torch.sub(input, other)
     output = _make_output(input, other)
     if not _sub_kernel(input, other, output):
@@ -359,7 +382,9 @@ def mul(input: Tensor, other: Tensor | float) -> Tensor:
     input)."""
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_MUL, torch.mul, input, other)
-    if not other.is_cuda:
+    if not other.is_cuda or (
+        (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+    ):
         return torch.mul(input, other)
     output = _make_output(input, other)
     if not _mul_kernel(input, other, output):
@@ -372,7 +397,9 @@ def div(input: Tensor, other: Tensor | float) -> Tensor:
     torch divides by a CPU scalar, so the bits match torch's."""
     if _is_host_scalar(other):
         return _scalar_op(_BINARY_SCALAR_MUL, torch.div, input, other, reciprocal=True)
-    if not other.is_cuda:
+    if not other.is_cuda or (
+        (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+    ):
         return torch.div(input, other)
     output = _make_output(input, other)
     if not _div_kernel(input, other, output):
@@ -383,7 +410,15 @@ def div(input: Tensor, other: Tensor | float) -> Tensor:
 def add_(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op_(_BINARY_SCALAR_ADD, Tensor.add_, input, other)
-    if not other.is_cuda or not _add_kernel_(input, other):
+    if (
+        other.is_cuda
+        and not (
+            (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+        )
+        and _add_kernel_(input, other)
+    ):
+        _increment_version(input)
+    else:
         input.add_(other)
     return input
 
@@ -391,25 +426,31 @@ def add_(input: Tensor, other: Tensor | float) -> Tensor:
 def sub_(input: Tensor, other: Tensor | float) -> Tensor:
     if _is_host_scalar(other):
         return _scalar_op_(_BINARY_SCALAR_SUB, Tensor.sub_, input, other)
-    if not other.is_cuda or not _sub_kernel_(input, other):
+    if (
+        other.is_cuda
+        and not (
+            (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+        )
+        and _sub_kernel_(input, other)
+    ):
+        _increment_version(input)
+    else:
         input.sub_(other)
     return input
 
 
 def mul_(input: Tensor, other: Tensor | float) -> Tensor:
-    """input *= other in place. A host scalar other == 1 on a floating-point input other than
-    fp16 changes nothing, so it launches nothing and returns input. fp16 runs in torch, whose
-    fp16 kernel on gfx942 turns -0.0 into +0.0 there (see _SCALAR_DTYPES)."""
     if _is_host_scalar(other):
-        if (
-            other == 1
-            and not isinstance(other, bool)
-            and input.dtype.is_floating_point
-            and input.dtype != torch.float16
-        ):
-            return input
         return _scalar_op_(_BINARY_SCALAR_MUL, Tensor.mul_, input, other)
-    if not other.is_cuda or not _mul_kernel_(input, other):
+    if (
+        other.is_cuda
+        and not (
+            (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+        )
+        and _mul_kernel_(input, other)
+    ):
+        _increment_version(input)
+    else:
         input.mul_(other)
     return input
 
@@ -419,7 +460,15 @@ def div_(input: Tensor, other: Tensor | float) -> Tensor:
         return _scalar_op_(
             _BINARY_SCALAR_MUL, Tensor.div_, input, other, reciprocal=True
         )
-    if not other.is_cuda or not _div_kernel_(input, other):
+    if (
+        other.is_cuda
+        and not (
+            (input.requires_grad or other.requires_grad) and torch.is_grad_enabled()
+        )
+        and _div_kernel_(input, other)
+    ):
+        _increment_version(input)
+    else:
         input.div_(other)
     return input
 
