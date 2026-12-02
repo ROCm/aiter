@@ -28,6 +28,10 @@
 // whose wait gave up. The waiting workgroup then reduces with the stale slot and carries its own
 // winner on, so a wrong x_{k+1} (possibly different per workgroup) feeds every later step, whose
 // waits may succeed with their bits clear: any set bit k invalidates ids[k+1:] and rows_out[k+1:].
+//
+// Toolchain. The gfx1250 kernel needs ROCm 10.1 (clang 23) or newer: Opus TDM issues the
+// six-operand __builtin_amdgcn_tensor_load_to_lds, which ROCm 7.2's clang 22 takes with five
+// operands. The gfx942 / gfx950 passes build an empty placeholder and are not affected.
 
 #include "aiter_tensor.h"
 
@@ -528,10 +532,11 @@ inline bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 
 
 AITER_CTYPES_ERROR_DEF
 
-// base_logits [K, V] bf16 (unit stride along V); ids [K + 1] int32 / int64, any stride (ids[0] is
-// read, ids[1:] written); w1, w2 [V, R] bf16 contiguous, R 128 or 256; rows_out [K, R] bf16 (unit
-// stride along R, 16-B aligned rows); slots [S, C] int64 contiguous, S >= K, C the grid (<= the CU
-// count, <= 256); err [1] int32.
+// base_logits [K, V] bf16 (unit stride along V); ids [K + 1] int32 / int64, any positive stride
+// (ids[0] is read, ids[1:] written); w1, w2 [V, R] bf16 contiguous, R 128 or 256; rows_out [K, R]
+// bf16 (unit stride along R, rows at least R apart, 16-B aligned rows); slots [S, C] int64
+// contiguous, S >= K, C the grid (<= the CU count, <= 256); err [1] int32. ids and rows_out must
+// not overlap each other or the inputs.
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(markov_argmax_chain_fwd,
                                     (aiter_tensor_t * base_logits,
                                      aiter_tensor_t* ids,
@@ -582,15 +587,19 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(markov_argmax_chain_fwd,
     AITER_CHECK(aligned16(w1->data_ptr()) && aligned16(w2->data_ptr()),
                 "markov_argmax_chain: w1 and w2 must be 16-byte aligned");
 
-    AITER_CHECK(ids->dim() == 1 && ids->size(0) == K + 1 &&
+    // The outputs must not overlap themselves: every step writes its own id and its own row, so a
+    // zero-stride (expanded) ids or rows closer than R apart would let later steps overwrite earlier
+    // ones.
+    AITER_CHECK(ids->dim() == 1 && ids->size(0) == K + 1 && ids->stride(0) > 0 &&
                     (ids->dtype() == AITER_DTYPE_i32 || ids->dtype() == AITER_DTYPE_i64),
-                "markov_argmax_chain: ids must be int32 or int64 [K + 1]");
+                "markov_argmax_chain: ids must be int32 or int64 [K + 1] with a positive stride");
     AITER_CHECK(
         rows_out->dim() == 2 && rows_out->dtype() == AITER_DTYPE_bf16 && rows_out->size(0) == K &&
-            rows_out->size(1) == R && rows_out->stride(1) == 1 && rows_out->stride(0) % 8 == 0 &&
+            rows_out->size(1) == R && rows_out->stride(1) == 1 &&
+            (K == 1 || rows_out->stride(0) >= R) && rows_out->stride(0) % 8 == 0 &&
             aligned16(rows_out->data_ptr()),
-        "markov_argmax_chain: rows_out must be bf16 [K, R] with unit stride along R and 16-byte "
-        "aligned rows");
+        "markov_argmax_chain: rows_out must be bf16 [K, R] with unit stride along R, rows at least "
+        "R apart and 16-byte aligned rows");
     AITER_CHECK(
         slots->dim() == 2 && slots->dtype() == AITER_DTYPE_i64 && slots->is_contiguous() &&
             slots->size(0) >= K && slots->size(0) <= kMaxSteps,

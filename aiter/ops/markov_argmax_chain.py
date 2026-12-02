@@ -26,6 +26,11 @@ gives up sets bit ``k`` of ``workspace.err``. Any set bit ``k`` invalidates
 wrong ``x_{k+1}`` (not necessarily the same in every workgroup), which feeds
 every later step, and those steps' own bits may stay clear. ``err`` is sticky;
 the caller reads it (without synchronizing, if it likes) and clears it.
+
+Toolchain: the gfx1250 kernel needs ROCm 10.1 (clang 23) or newer. Opus TDM
+issues the six-operand ``__builtin_amdgcn_tensor_load_to_lds``, which ROCm
+7.2's clang 22 takes with five operands, so the module does not build for
+gfx1250 there. Other archs build an empty placeholder.
 """
 
 import functools
@@ -197,13 +202,19 @@ def markov_argmax_chain(
     """Run the K-step chain in one launch; return ``rows_out``.
 
     ``base_logits``: ``[K, V]`` bf16, unit stride along V (any row stride).
-    ``ids``: ``[K + 1]`` int32 or int64, any stride; ``ids[0]`` (in
+    ``ids``: ``[K + 1]`` int32 or int64, any positive stride; ``ids[0]`` (in
     ``[0, V)``) is the anchor, ``ids[1:]`` receive the K argmaxes.
     ``w1``, ``w2``: ``[V, R]`` bf16, contiguous, 16-byte aligned.
-    ``rows_out``: ``[K, R]`` bf16 with unit stride along R and 16-byte
-    aligned rows, receives ``W1[x_k]``; allocated when None.
+    ``rows_out``: ``[K, R]`` bf16 with unit stride along R, rows at least R
+    elements apart and 16-byte aligned, receives ``W1[x_k]``; allocated when
+    None.
     ``workspace``: from :func:`markov_argmax_chain_workspace`, with at least K
     rows, on the same device.
+
+    The outputs must not overlap: every id and every row of ``rows_out`` is
+    its own storage (the launcher rejects a zero-stride ``ids`` and rows
+    closer than R apart), and neither output may alias the other or an
+    input.
 
     The shape must pass :func:`markov_argmax_chain_supported` for the
     workspace's column count; the launcher re-checks every condition and
