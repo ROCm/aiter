@@ -194,10 +194,12 @@ def q8(x):
     return per_tensor_quant(x, quant_dtype=torch.float8_e4m3fn)
 
 
-def make_case(query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV):
+def make_case(
+    query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV, page=PAGE
+):
     heads = HKV * group
     g = torch.Generator(device="cuda").manual_seed(seed)
-    pages = [max(0, (n + PAGE - 1) // PAGE) for n in kv_lens]
+    pages = [max(0, (n + page - 1) // page) for n in kv_lens]
     n_pages = max(1, sum(pages))
     q, qs = q8(
         torch.randn(
@@ -206,12 +208,12 @@ def make_case(query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV):
     )
     k, ks = q8(
         torch.randn(
-            n_pages, PAGE, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
         )
     )
     v, vs = q8(
         torch.randn(
-            n_pages, PAGE, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
         )
     )
     perm = torch.randperm(
@@ -363,6 +365,52 @@ def test_prefill(dtype, causal, kind, layout):
             FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
             "small-Sq graph",
         )
+    return ret
+
+
+# 16- and 32-token pages (vLLM ROCM_AITER_FA's cache) run on the packed body only,
+# so these cases use group 8; 64 is the same body's control. Causal batches are
+# uniform in query length (the no-decode proof); KV tails end mid-page. The
+# empty-KV row is non-causal only (bottom-right causal needs kv >= q).
+GEOMETRY_CASES = {
+    "single": ([777], [2011]),
+    "uniform": ([256, 256], [1000, 3001]),
+    "empty_row": ([256, 64], [3001, 0]),
+}
+# Block-table entries past a row's pages: vLLM pads with -1 (or a sentinel);
+# a table entry the kernel dereferences there faults rather than mis-reads.
+TABLE_PADS = (-1, 2**30)
+
+
+def poison_kv_tails(case, kv_lens):
+    """Fill K and V past each row's last valid token in its last page with fp8 NaN bytes."""
+    page = case["k"].shape[1]
+    for row, n in enumerate(kv_lens):
+        if n % page:
+            pid = int(case["block_table"][row, n // page])
+            for key in ("k", "v"):
+                case[key].view(torch.uint8)[pid, n % page :] = 0x7F
+
+
+@benchmark()
+def test_geometry(dtype, causal, page, kind, layout):
+    query_lens, kv_lens = GEOMETRY_CASES[kind]
+    case = make_case(query_lens, kv_lens, dtype, causal, group=8, page=page)
+    poison_kv_tails(case, kv_lens)
+    # An empty-KV row has no softmax support; the kernel writes zeros there.
+    want = torch.nan_to_num(reference(case, query_lens, kv_lens))
+    for row, n in enumerate(kv_lens):
+        case["block_table"][row, -(-n // page) :] = TABLE_PADS[row % len(TABLE_PADS)]
+    apply_layout(case, layout)
+    with spy_backends() as spies:
+        ret = measure(
+            {"flydsl": partial(ua.unified_attention, **case, backend="flydsl")},
+            case,
+            want,
+            query_lens,
+            kv_lens,
+        )
+    assert called(spies) == {"fmha"}, f"page={page}: ran {called(spies)}"
     return ret
 
 
@@ -765,6 +813,72 @@ def check_strided_kv_gate(dtype):
         raise AssertionError("head-major KV did not decline")
 
 
+def check_subpage_gate(dtype):
+    """16-token pages reach FlyDSL with vLLM ROCM_AITER_FA's inputs
+    (descales broadcast to [num_seqs, num_kv_heads] with expand) and decline what
+    the packed sub-page path cannot run."""
+    kernels = _kernels()
+    query_lens, kv_lens = [256, 256], [1000, 3001]
+
+    def run(case, backend=None):
+        case["out"].fill_(float("nan"))
+        with spy_backends() as spies:
+            ua.unified_attention(**case, backend=backend)
+        return called(spies)
+
+    case = make_case(query_lens, kv_lens, dtype, group=8, page=16)
+    want = reference(case, query_lens, kv_lens)
+    apply_layout(case, "packed")
+    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    seqs = len(query_lens)
+    wide = dict(
+        case,
+        k_descale=case["k_descale"].reshape(1, 1).expand(seqs, HKV),
+        v_descale=case["v_descale"].reshape(1, 1).expand(seqs, HKV),
+    )
+    assert run(wide, "flydsl") == {"fmha"}
+    compare(want, wide["out"], atol, "broadcast descales")
+    # One sequence and one KV head: a [1, 1] descale must reach the kernel as [1].
+    unit = torch.ones(1, device="cuda").reshape(1, 1)
+    assert kernels._as_1d_descale(unit.expand(1, 1)).shape == (1,)
+    # One sequence: expand keeps the size-1 axis's nonzero stride.
+    one = make_case([777], [2011], dtype, group=8, page=16)
+    one_want = reference(one, [777], [2011])
+    apply_layout(one, "packed")
+    one.update(
+        k_descale=one["k_descale"].reshape(1, 1).expand(1, HKV),
+        v_descale=one["v_descale"].reshape(1, 1).expand(1, HKV),
+    )
+    assert run(one, "flydsl") == {"fmha"}
+    compare(one_want, one["out"], atol, "broadcast descales, one sequence")
+
+    def declines(case, label):
+        try:
+            run(case, "flydsl")
+        except RuntimeError as error:
+            assert "does not support this configuration" in str(error), label
+        else:
+            raise AssertionError(f"{label} did not decline")
+
+    per_head = dict(case, k_descale=case["k_descale"].reshape(1, 1).repeat(seqs, HKV))
+    declines(per_head, "per-head k descale")
+    g2 = make_case(query_lens, kv_lens, dtype, group=2, page=16)
+    declines(g2, "16-token pages off the packed body")
+
+    # Under FLYDSL_RUNTIME_RUN_ONLY only the AOT-built sub-page keys serve: causal,
+    # vLLM's K|V-packed strides, (Hkv, group) in _AOT_SUBPAGE_HEADS.
+    assert (HKV, 8) in kernels._AOT_SUBPAGE_HEADS
+    run_only = mock.patch.object(kernels, "_flydsl_runtime", mock.Mock(run_only=True))
+    dense = make_case(query_lens, kv_lens, dtype, group=8, page=16)
+    noncausal = make_case(query_lens, kv_lens, dtype, causal=False, group=8, page=16)
+    apply_layout(noncausal, "packed")
+    with run_only:
+        assert run(case, "flydsl") == {"fmha"}
+        compare(want, case["out"], atol, "run-only 16-token K|V-packed")
+        declines(dense, "run-only 16-token dense")
+        declines(noncausal, "run-only non-causal 16-token")
+
+
 def check_auto_occupancy_guard(dtype):
     """Auto causal prefill below two FlyDSL workgroups per CU runs Triton; a device
     it fills and forced FlyDSL run the fmha kernel."""
@@ -1108,9 +1222,9 @@ def check_decode_workspace_growth(dtype):
 
 
 @benchmark()
-def test_paged_addressing(pool_blocks, layout):
+def test_paged_addressing(pool_blocks, layout, page=PAGE):
     # Shuffling or packing temporarily holds both linear pools and their rewrite.
-    required_bytes = (2 if layout == "linear" else 4) * pool_blocks * PAGE * HKV * D
+    required_bytes = (2 if layout == "linear" else 4) * pool_blocks * page * HKV * D
     free_bytes, _ = torch.cuda.mem_get_info()
     if required_bytes + 256 * 1024**2 > free_bytes:
         aiter.logger.warning(
@@ -1121,15 +1235,17 @@ def test_paged_addressing(pool_blocks, layout):
             free_bytes,
         )
         return {"gfx": get_gfx_runtime(), "skipped": "insufficient device memory"}
-    query_lens, kv_lens = [128], [256]
-    original = make_case(query_lens, kv_lens, dtypes.bf16)
+    # Sub-64 pages run on the packed body only (group 8); 250 ends mid-page.
+    query_lens, kv_lens = [128], [256 if page == PAGE else 250]
+    group = H // HKV if page == PAGE else 8
+    original = make_case(query_lens, kv_lens, dtypes.bf16, group=group, page=page)
     want = reference(original, query_lens, kv_lens)
     count = original["k"].shape[0]
     case = dict(original, out=torch.empty_like(original["out"]))
     ids = [pool_blocks - 1 - i for i in range(count)]
     for key in ("k", "v"):
         pool = torch.zeros(
-            pool_blocks, PAGE, HKV, D, device="cuda", dtype=original[key].dtype
+            pool_blocks, page, HKV, D, device="cuda", dtype=original[key].dtype
         )
         for logical, pid in enumerate(ids):
             pool[pid] = original[key][int(original["block_table"][0, logical])]
@@ -1193,15 +1309,40 @@ def main():
             ],
         ),
         (
+            "geometry",
+            test_geometry,
+            [
+                (d, c, p, k, lay)
+                for d, c, p, k, lay in itertools.product(
+                    args.dtype,
+                    args.causal,
+                    (16, 32, 64),
+                    list(GEOMETRY_CASES),
+                    ("linear", "packed"),
+                )
+                if not (c and k == "empty_row")
+            ],
+        ),
+        (
             "decode",
             test_decode,
             itertools.product(args.dtype, args.decode_depth, args.layout),
         ),
-        # The 65537-page pool puts page 65536 at byte offset 2**31.
+        # The last of 2**31 / (page * HKV * D) + 1 pages starts at byte offset 2**31;
+        # vLLM's per-layer pools are larger still.
         (
             "paged addressing",
             test_paged_addressing,
-            itertools.product([65535, 65537], args.layout),
+            [
+                (n, lay, PAGE)
+                for n, lay in itertools.product([65535, 65537], args.layout)
+            ]
+            + [
+                (2**31 // (page * HKV * D) + extra, lay, page)
+                for page, extra, lay in itertools.product(
+                    (16, 32), (-1, 1), ("linear", "packed")
+                )
+            ],
         ),
     ]
     for name, fn, parameters in sweeps:
@@ -1215,6 +1356,7 @@ def main():
         check_noncausal_decline(dtype)
         check_batch_limits(dtype)
         check_strided_kv_gate(dtype)
+        check_subpage_gate(dtype)
         check_auto_occupancy_guard(dtype)
         check_auto_precheck(dtype)
         check_bucket_crossings(dtype)
