@@ -59,6 +59,7 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.jit.utils.hip_runtime import load_hip_runtime
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
@@ -1181,9 +1182,21 @@ def _check_checkpoints(state, offsets, indices, N, H, V, K):
 _GRAPH_HELD = {}
 
 
+@contextlib.contextmanager
+def _relaxed_capture():
+    # A global-mode capture rejects hipHostMalloc: allow it on this thread.
+    hip, mode = load_hip_runtime(), ctypes.c_int(2)  # hipStreamCaptureModeRelaxed
+    hip.hipThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+    try:
+        yield
+    finally:
+        hip.hipThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+
+
 def _upload(rows, device, scope, dtype=torch.int32):
     # Pinned and non-blocking: a pageable copy would wait for the GPU queue.
-    src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
+    with contextlib.nullcontext() if scope[1] is None else _relaxed_capture():
+        src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
     with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
         out = src.to(device, non_blocking=True)
     if scope[1] is not None:
