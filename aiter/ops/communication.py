@@ -104,8 +104,7 @@ def destroy_dist_env():
 # (KFD's SVM-range overlap check, reported as out of memory); hipMalloc'd memory is not affected.
 #
 # Needs MORI built with ``BUILD_CCO_SDMA=ON`` whose CCO device wrapper (libmori_cco_device.bc)
-# provides ``cco_sdma_put_ptr_rsig__thread`` / ``cco_sdma_signal_slot`` (ROCm/mori#786, v1.2.5
-# and later; sdma_bitcode checks), and ``MORI_ENABLE_SDMA=1``.
+# provides ``cco_sdma_put_ptr_rsig__thread`` / ``cco_sdma_signal_slot``, and ``MORI_ENABLE_SDMA=1``.
 # MORI and FlyDSL are imported on first use (not when aiter is imported).
 
 
@@ -201,6 +200,8 @@ class SdmaComm:
         dist.broadcast_object_list(uid, src=src0, group=self.group)
         err = ""
         try:
+            # every rank checks the bitcode here; precompile traces each kernel on one rank
+            sdma_bitcode()
             with _mori_env():
                 # (per_rank_vmm: only a virtual-address reservation, rounded up to 4 GiB by
                 # MORI; no MORI window is used, the data lives in the hipIpc arena)
