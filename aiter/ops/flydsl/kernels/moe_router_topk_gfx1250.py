@@ -317,7 +317,7 @@ def build_moe_router_topk_module(
         nvr = fx.Int32(
             buffer_ops.buffer_load(nvr_rsrc, fx.Int32(0), vec_width=1, dtype=T.i32)
         )
-        vals, orig, idxs = [], [], []
+        orig, idxs, keys = [], [], []
         for i in range_constexpr(ept):
             total = parts[0][i]
             for sidx in range_constexpr(1, split_k):
@@ -329,43 +329,45 @@ def build_moe_router_topk_module(
             if has_bias:
                 v = v + bias_v[i]
             v = (v != v).select(fx.Float32(neg_inf), v)  # noqa: PLR0124
-            vals.append(v)
+            # Order-preserving int key of the selection value (never NaN or
+            # -0.0 here): integer compares and an integer butterfly max.
+            bits = v.bitcast(fx.Int32)
+            keys.append((bits < 0).select(bits ^ 0x7FFFFFFF, bits))
             idxs.append(lane + WAVE * i)
 
         def cas(a, b):
-            sw = vals[a] < vals[b]
-            vals[a], vals[b] = sw.select(vals[b], vals[a]), sw.select(vals[a], vals[b])
+            sw = keys[a] < keys[b]
+            keys[a], keys[b] = sw.select(keys[b], keys[a]), sw.select(keys[a], keys[b])
             orig[a], orig[b] = sw.select(orig[b], orig[a]), sw.select(orig[a], orig[b])
             idxs[a], idxs[b] = sw.select(idxs[b], idxs[a]), sw.select(idxs[a], idxs[b])
 
         for a, b in network:
             cas(a, b)
 
-        cursor = fx.Int32(0)
+        # Each round's winner lane drops its head; it shifts in an exhausted
+        # lane's (-inf, 0, 0).
         wsum = fx.Float32(0.0)
         my_id = fx.Int32(0)
         my_w = fx.Float32(0.0)
+        key_ninf = fx.Int32(-2139095041)  # key(-inf) = 0x807fffff
         for k in range_constexpr(topk):
-            head_v = fx.Float32(neg_inf)
-            head_i = fx.Int32(0)
-            head_o = fx.Float32(0.0)
-            for i in range_constexpr(ept - 1, -1, -1):
-                at = cursor == i
-                head_v = at.select(vals[i], head_v)
-                head_i = at.select(idxs[i], head_i)
-                head_o = at.select(orig[i], head_o)
-            mx = head_v
+            mx = keys[0]
             for off in (16, 8, 4, 2, 1):
-                mx = fx.maxnumf(mx, mx.shuffle_xor(fx.Int32(off), fx.Int32(WAVE)))
-            mask = fx.Int32(rocdl.ballot(T.i32, head_v == mx))
+                mx = fx.max(mx, mx.shuffle_xor(fx.Int32(off), fx.Int32(WAVE)))
+            mask = fx.Int32(rocdl.ballot(T.i32, keys[0] == mx))
             win = (mask != 0).select(fx.Int32(fx.cttz(mask)), fx.Int32(0))
-            win_id = fx.Int32(rocdl.readlane(T.i32, head_i, win))
-            won = (cursor < ept) & (head_i == win_id)
-            mine = won.select(head_o, fx.Float32(0.0))
-            cursor = cursor + won.select(fx.Int32(1), fx.Int32(0))
+            win_id = fx.Int32(rocdl.readlane(T.i32, idxs[0], win))
             weight = fx.Int32(
-                rocdl.readlane(T.i32, mine.bitcast(fx.Int32), win_id & (WAVE - 1))
+                rocdl.readlane(T.i32, orig[0].bitcast(fx.Int32), win)
             ).bitcast(fx.Float32)
+            won = lane == win
+            for i in range_constexpr(ept - 1):
+                keys[i] = won.select(keys[i + 1], keys[i])
+                idxs[i] = won.select(idxs[i + 1], idxs[i])
+                orig[i] = won.select(orig[i + 1], orig[i])
+            keys[ept - 1] = won.select(key_ninf, keys[ept - 1])
+            idxs[ept - 1] = won.select(fx.Int32(0), idxs[ept - 1])
+            orig[ept - 1] = won.select(fx.Float32(0.0), orig[ept - 1])
             is_k = lane == k
             my_id = is_k.select(win_id, my_id)
             my_w = is_k.select(weight, my_w)
