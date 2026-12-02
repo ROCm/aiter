@@ -604,6 +604,18 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "f'{AITER_META_DIR}/hsa/codegen.py -m f4gemm --output_dir {{}}'"
     },
+    "module_mega_mhc_asm": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_mega_mhc.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "f'{AITER_META_DIR}/hsa/codegen.py -m mega_mhc --output_dir {{}}'"
+    },
     "module_mxfp8fp4gemm_asm": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_mxfp8fp4gemm.cu'"
@@ -1789,6 +1801,26 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_mqa_topk_bf16_opus": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16_gfx950.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16_pybind.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-fno-honor-nans'"
+        ],
+        "flags_extra_hip_per_source": {
+            "*mqa_topk_bf16_gfx950.cu": [
+                "-mllvm -enable-post-misched=1"
+            ]
+        },
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_mha_fwd": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mha_common.cu'",
@@ -2212,7 +2244,8 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
-            "'-DAITER_FUSED_AR_MHC_MODULE'"
+            "'-DAITER_FUSED_AR_MHC_MODULE'",
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -2282,7 +2315,9 @@
             "f'{AITER_CSRC_DIR}/kernels/mhc_post_pre_gfx950.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -2403,6 +2438,7 @@
     "module_mla_decode_opus": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mla/opus_mla_decode_fwd.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_decode_a8w8_flat_32mx4_64nx1.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_decode_mxfp8_16mx8_32nx1.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_decode_a8w8_16mx1_32nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_global_load.hpp'",
@@ -2411,7 +2447,8 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
-            "'-ffast-math'"
+            "'-ffast-math'",
+            "'-mllvm --amdgpu-mfma-vgpr-form'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
