@@ -763,10 +763,17 @@ a8w8 and a4w4 caches also declare `AITER_FLYDSL_INST_PREFETCH`, which
 | Cache | Wrapper | Key |
 |---|---|---|
 | `gemm_a8w8_gfx1250`, `gemm_a8w8_256x256_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250`, `bpreshuffle_gemm_gfx1250`, `batched_gemm_a8w8_gfx1250` | `specialization_key`: the launcher's constexprs |
+| `gemm_a8w8_k128_sweep_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250` | `specialization_key` holds N, the M tile and wave count, N sweep length and M-tile divisibility. The device keys the in-memory launcher. |
 | `gemm_a8w8_splitk_reduce_gfx1250` | the first two wrappers above | `(split_k, out_dtype, partial_dtype)` |
 | `gemm_a4w4_gfx1250`, `gemm_a4w4_256x256_gfx1250` | `a4w4_mxscale_bpreshuffle_gemm_gfx1250` | `specialization_key`: the launcher's constexprs |
 | `gemm_a16w16_gfx1250` | `gemm_a16w16_gfx1250.gemm_a16w16` | the compile config (`N`, `K`, tiles, dtypes, ...) |
 | `gemm_a16w16_tdm_gfx1250` | `gemm_a16w16_tdm` | `build_gemm_gfx1250`'s arguments; the device keys the launcher in memory only, one entry on disk serves every device |
+
+A tuned K=128 sweep row replays dense BF16 and FP16, row-strided BF16, and
+the A-preshuffle entry in both output dtypes. Dense BF16 selects the sweep.
+The other layouts and dtypes reach the generic GEMM through public dispatch.
+Row-strided FP16 shares its entry with dense FP16. Exact rows and range probes
+use the true M so full tiles and ragged tiles get their respective entries.
 
 The a8w8 and a4w4 kernel launchers are module-level `@flyc.jit` functions that
 take their constexprs as launch arguments. Their factory takes no argument and

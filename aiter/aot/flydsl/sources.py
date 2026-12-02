@@ -189,6 +189,10 @@ AOT_CACHES = {
         ),
         "env": _GFX1250_GEMM_ENV,
     },
+    "gemm_a8w8_k128_sweep_gfx1250": {
+        "sources": ("kernels/gemm_a8w8_k128_sweep_gfx1250.py", *_GFX1250_GEMM),
+        "env": _GFX1250_GEMM_ENV,
+    },
     "gemm_a8w8_256x256_gfx1250": {
         "sources": (
             "kernels/gemm_a8w8_256x256_gfx1250.py",
