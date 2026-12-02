@@ -45,6 +45,9 @@ def _run_gate(
     event_head_sha=HEAD_SHA,
     pr_author="author",
     review_query_fails=False,
+    existing_run=False,
+    existing_job_conclusion="success",
+    existing_job_status="completed",
 ):
     event_path = tmp_path / "event.json"
     output_path = tmp_path / "output.txt"
@@ -83,6 +86,10 @@ elif [[ " $* " == *"/pulls/"* ]]; then
     exit 1
   fi
   printf '%s\\t%s\\n' "${FAKE_LIVE_HEAD_SHA:-abc123}" "${FAKE_PR_AUTHOR:-author}"
+elif [[ " $* " == *"/actions/runs/123/jobs"* ]]; then
+  printf '%s\\n' "${FAKE_EXISTING_JOBS_JSONL:-}"
+elif [[ " $* " == *"/actions/runs"* ]]; then
+  printf '%s\\n' "${FAKE_EXISTING_RUNS_JSONL:-}"
 elif [[ " $* " == *" /labels "* ]]; then
   exit 0
 else
@@ -103,12 +110,39 @@ fi
             "GITHUB_EVENT_NAME": event_name,
             "GITHUB_EVENT_PATH": str(event_path),
             "GITHUB_REPOSITORY": "ROCm/aiter",
+            "GITHUB_RUN_ID": "456",
+            "GITHUB_WORKFLOW": "Aiter Test",
             "CI_GATE_PATHS_IGNORE": "docs/**",
+            "CI_GATE_DUPLICATE_JOB_PATTERNS": "build_aiter_wheels\nStandard Tests (1 GPU)",
             "FAKE_CHANGED_FILES": "\n".join(changed_files),
             "FAKE_REVIEWS_JSONL": "\n".join(json.dumps(review) for review in reviews),
             "FAKE_LIVE_HEAD_SHA": live_head_sha,
             "FAKE_PR_AUTHOR": pr_author,
             "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
+            "FAKE_EXISTING_RUNS_JSONL": (
+                json.dumps(
+                    {
+                        "id": 123,
+                        "name": "Aiter Test",
+                        "event": "pull_request",
+                        "status": "in_progress",
+                        "conclusion": None,
+                    }
+                )
+                if existing_run
+                else ""
+            ),
+            "FAKE_EXISTING_JOBS_JSONL": (
+                json.dumps(
+                    {
+                        "name": "build_aiter_wheels",
+                        "status": existing_job_status,
+                        "conclusion": existing_job_conclusion,
+                    }
+                )
+                if existing_run
+                else ""
+            ),
         }
     )
     subprocess.run(["bash", str(GATE_SCRIPT)], check=True, env=env)
@@ -139,6 +173,31 @@ def test_approved_review_event_runs(tmp_path):
         tmp_path,
         event_name="pull_request_review",
         reviews=(_review("APPROVED"),),
+    )
+
+    assert result["should_run"] == "true"
+    assert result["reason"] == "current-approval"
+
+
+def test_approved_review_event_skips_when_heavy_ci_already_exists(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        event_name="pull_request_review",
+        reviews=(_review("APPROVED"),),
+        existing_run=True,
+    )
+
+    assert result["should_run"] == "false"
+    assert result["reason"] == "existing-heavy-ci-run"
+
+
+def test_approved_review_event_runs_when_existing_heavy_ci_was_skipped(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        event_name="pull_request_review",
+        reviews=(_review("APPROVED"),),
+        existing_run=True,
+        existing_job_conclusion="skipped",
     )
 
     assert result["should_run"] == "true"

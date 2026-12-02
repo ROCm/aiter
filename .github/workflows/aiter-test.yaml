@@ -18,7 +18,7 @@ concurrency:
   # Keep scheduled main runs from blocking push-triggered validation.
   # Keep PR validation to one active run per PR and opt-in label.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.number && 'pr' || github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name || 'default' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && (github.event_name != 'pull_request_review' || github.event.review.state == 'approved') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 env:
   GPU_ARCH_LIST: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
@@ -192,6 +192,11 @@ jobs:
             .github/scripts/sglang_downstream.py
             .claude/*
             op_tests/windows/*
+          CI_GATE_DUPLICATE_JOB_PATTERNS: |
+            build_aiter_wheels
+            Standard Tests (1 GPU)
+            Standard Test Results
+            Aiter Test Gate
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

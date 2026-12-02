@@ -14,6 +14,8 @@ SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
 EVENT_NAME="${GITHUB_EVENT_NAME:-}"
 EVENT_PATH="${GITHUB_EVENT_PATH:-}"
 REPO="${GITHUB_REPOSITORY:-}"
+RUN_ID="${GITHUB_RUN_ID:-}"
+WORKFLOW_NAME="${GITHUB_WORKFLOW:-}"
 
 check_relevant_paths() {
   if [ -z "${CI_GATE_PATHS_IGNORE:-}" ]; then
@@ -75,6 +77,105 @@ PY
   fi
 
   echo "${filter_result}"
+}
+
+heavy_ci_already_running_or_finished() {
+  if [ "${EVENT_NAME}" != "pull_request_review" ]; then
+    return 1
+  fi
+  if [ -z "${CI_GATE_DUPLICATE_JOB_PATTERNS:-}" ] || [ -z "${CURRENT_HEAD_SHA:-}" ] || [ -z "${WORKFLOW_NAME}" ]; then
+    return 1
+  fi
+
+  local candidate_runs
+  if ! candidate_runs="$(gh api --paginate "repos/${OWNER}/${NAME}/actions/runs?head_sha=${CURRENT_HEAD_SHA}&per_page=100" --jq '.workflow_runs[] | {id: .id, name: .name, event: .event, status: .status, conclusion: .conclusion} | @json')"; then
+    echo "Failed to query workflow runs for duplicate heavy CI detection; continuing with this run."
+    return 1
+  fi
+
+  local run_ids
+  if ! run_ids="$(
+    CANDIDATE_RUNS="${candidate_runs}" CURRENT_RUN_ID="${RUN_ID}" WORKFLOW_NAME="${WORKFLOW_NAME}" python3 - <<'PY'
+import json
+import os
+import sys
+
+current_run_id = os.environ.get("CURRENT_RUN_ID", "")
+workflow_name = os.environ.get("WORKFLOW_NAME", "")
+
+for raw in os.environ.get("CANDIDATE_RUNS", "").splitlines():
+    if not raw.strip():
+        continue
+    try:
+        run = json.loads(raw)
+    except json.JSONDecodeError:
+        sys.exit(1)
+
+    run_id = str(run.get("id") or "")
+    if not run_id or run_id == current_run_id:
+        continue
+    if run.get("name") != workflow_name:
+        continue
+    if run.get("event") not in {"pull_request", "pull_request_review"}:
+        continue
+    if run.get("status") not in {"queued", "in_progress", "completed"}:
+        continue
+    print(run_id)
+PY
+  )"; then
+    echo "Failed to evaluate workflow runs for duplicate heavy CI detection; continuing with this run."
+    return 1
+  fi
+
+  if [ -z "${run_ids}" ]; then
+    return 1
+  fi
+
+  local run_id jobs_result matching_job
+  while IFS= read -r run_id; do
+    [ -n "${run_id}" ] || continue
+    if ! jobs_result="$(gh api --paginate "repos/${OWNER}/${NAME}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[] | {name: .name, status: .status, conclusion: .conclusion} | @json')"; then
+      echo "Failed to query jobs for workflow run ${run_id}; continuing with this run."
+      continue
+    fi
+
+    if matching_job="$(HEAVY_JOBS="${jobs_result}" CI_GATE_DUPLICATE_JOB_PATTERNS="${CI_GATE_DUPLICATE_JOB_PATTERNS}" python3 - <<'PY'
+import json
+import os
+import sys
+
+patterns = [
+    pattern.strip()
+    for pattern in os.environ.get("CI_GATE_DUPLICATE_JOB_PATTERNS", "").splitlines()
+    if pattern.strip()
+]
+
+for raw in os.environ.get("HEAVY_JOBS", "").splitlines():
+    if not raw.strip():
+        continue
+    job = json.loads(raw)
+    name = job.get("name") or ""
+    if not any(pattern in name for pattern in patterns):
+        continue
+
+    status = job.get("status")
+    conclusion = job.get("conclusion")
+    if status in {"queued", "in_progress"}:
+        print(name)
+        sys.exit(0)
+    if conclusion in {"success", "failure"}:
+        print(name)
+        sys.exit(0)
+
+sys.exit(1)
+PY
+    )"; then
+      echo "Heavy CI already exists for this head in workflow run ${run_id} (${matching_job}); skipping duplicate approval-triggered run."
+      return 0
+    fi
+  done <<< "${run_ids}"
+
+  return 1
 }
 
 emit_decision() {
@@ -273,6 +374,10 @@ done <<< "${REVIEW_RESULT}"
 
 case "${REVIEW_DECISION}" in
   APPROVED)
+    if heavy_ci_already_running_or_finished; then
+      emit_decision "false" "existing-heavy-ci-run" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
+      exit 0
+    fi
     emit_decision "true" "current-approval" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
     ;;
   CHANGES_REQUESTED)

@@ -40,7 +40,7 @@ concurrency:
   # all its jobs skip. Each push to main gets a group of its own, so no merge
   # cancels the run of an earlier one.
   group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:triton-300x", "ci:triton-355"]'), github.event.label.name) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && (github.event_name != 'pull_request_review' || github.event.review.state == 'approved') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 jobs:
   ci-gate:
@@ -76,6 +76,10 @@ jobs:
             docs/**
             LICENSE
             .gitignore
+          CI_GATE_DUPLICATE_JOB_PATTERNS: |
+            prepare_triton_wheel
+            Triton Tests (
+            Triton Test Results
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
