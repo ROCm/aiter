@@ -28,6 +28,8 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
+    # MiniMax-M3.1 EP4 with its SwiGLU-OAI activation, staged route:
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --network m31 --bs-list 1,104,512 --accuracy-max-bs 512
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --compare-main --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # against a same-MTPR staged route, timing only:
@@ -113,6 +115,16 @@ NETWORKS = {
         "situ_beta": 4.0,
         "situ_linear_beta": 25.0,
     },
+    # MiniMax-M3.1 EP4 layout and activation: SwiGLU-OAI (alpha 1.702, up + 1)
+    # clamped at the checkpoint's swiglu_limit of 7.
+    "m31": {
+        "model_dim": 6144,
+        "inter_dim": 3072,
+        "experts": 128,
+        "topk": 4,
+        "swiglu_limit": 7.0,
+        "act": "swigluoai",
+    },
 }
 
 
@@ -171,6 +183,29 @@ def _mismatched_rows(output, reference, frac=0.5):
     bad = (diff.norm(dim=-1) > frac * reference.norm(dim=-1)).sum().to(torch.int64)
     dist.all_reduce(bad)
     return int(bad.item())
+
+
+def _mx_round(v, fmt, round_up=True):
+    """Round-trip through MXFP8 (``fmt`` "fp8") or MXFP4 ("fp4"): 1x32 blocks, E8M0 scales. The FP8 scale is
+    ceil_pow2(amax / 448); the FP4 one ceil_pow2(amax / 6) with ``round_up`` (the op's input quant), else amax
+    rounded to the nearest power of two (a mantissa of 1.5 or more rounds up) divided by 4 (the staged GEMM1
+    epilogue). E4M3 / E2M1 values, nearest even."""
+    blocks = v.float().reshape(*v.shape[:-1], -1, 32)
+    amax = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    if fmt == "fp8":
+        scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+        return ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).reshape(
+            v.shape
+        )
+    if round_up:
+        scale = torch.exp2(torch.ceil(torch.log2(amax / 6.0)))
+    else:
+        rounded = ((amax.view(torch.int32) + 0x400000) & -0x800000).view(torch.float32)
+        scale = rounded / 4.0
+    q = fp4_utils.mxfp4_to_f32(fp4_utils.f32_to_mxfp4(blocks / scale)).view(
+        blocks.shape
+    )
+    return (q * scale).reshape(v.shape)
 
 
 def _all_ranks(flag, device):
@@ -378,7 +413,10 @@ def _reference(
     act="silu",
     situ_beta=1.0,
     situ_linear_beta=1.0,
+    quantize=None,
 ):
+    """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
+    its input and of the GEMM1 activation output."""
     x_all, token_counts = _all_gather_variable(x)
     weights_all, _ = _all_gather_variable(route_weights, token_counts)
     ids_all, _ = _all_gather_variable(ids, token_counts)
@@ -400,6 +438,8 @@ def _reference(
         )
         w2 = _dequant_expert(w2_q[local_id], w2_scale[local_id], model_dim, inter_dim)
         inp = x_all[rows].float()
+        if quantize:
+            inp = _mx_round(inp, quantize[0])
         gate = inp @ w1[:inter_dim].T
         up = inp @ w1[inter_dim:].T
         if act == "situv2":
@@ -408,6 +448,10 @@ def _reference(
             gate = situ_beta * torch.tanh(gate / situ_beta) * torch.sigmoid(gate)
             up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
             hidden = gate * up
+        elif act == "swigluoai":
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(-swiglu_limit, swiglu_limit)
+            hidden = gate * torch.sigmoid(1.702 * gate) * (up + 1)
         else:
             # MegaMoEV2 treats swiglu_limit <= 0 as "no clamp"; clamping here
             # unconditionally turns up into zeros at the operator's own default of
@@ -416,6 +460,8 @@ def _reference(
                 gate = gate.clamp(max=swiglu_limit)
                 up = up.clamp(-swiglu_limit, swiglu_limit)
             hidden = F.silu(gate) * up
+        if quantize:
+            hidden = _mx_round(hidden, quantize[1], round_up=False)
         out = (hidden @ w2.T) * weights_all[rows, slots, None]
         partial.index_add_(0, rows, out)
         del w1, w2, inp, hidden, out
@@ -424,8 +470,8 @@ def _reference(
     return partial[start : start + x.shape[0]]
 
 
-def _moe_reference(moe, x, route_weights, ids, ref_weights):
-    """_reference() for the layout and activation of ``moe``."""
+def _moe_reference(moe, x, route_weights, ids, ref_weights, quantize=None):
+    """_reference() for the layout and activation of ``moe``; ``quantize`` as there."""
     return _reference(
         x,
         route_weights,
@@ -440,6 +486,7 @@ def _moe_reference(moe, x, route_weights, ids, ref_weights):
         moe.act,
         moe.situ_beta,
         moe.situ_linear_beta,
+        quantize,
     )
 
 
