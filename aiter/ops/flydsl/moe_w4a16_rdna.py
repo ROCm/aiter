@@ -11,8 +11,6 @@ float16.
 import functools
 
 import torch
-import triton
-import triton.language as tl
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
@@ -20,9 +18,11 @@ from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
     MAX_REDUCE_ROWS,
     ROW_PATH_MAX_TOKENS,
     TILE_N,
+    TOPK_SUM_COLS,
     _build_gemm,
     _build_gemm_reduce,
     _build_gemm_row,
+    _build_topk_sum,
     _check_coef,
     _check_w,
     _expert_stride_dwords,
@@ -188,8 +188,8 @@ def _check_out(out: torch.Tensor, *inputs) -> None:
 
 
 def _on_input_device(fn):
-    """Run ``fn`` with the device of its first tensor argument current: FlyDSL,
-    Triton and the aiter alignment op launch on the current device."""
+    """Run ``fn`` with the device of its first tensor argument current: FlyDSL
+    and the aiter alignment op launch on the current device."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -289,8 +289,9 @@ def flydsl_rdna_moe_gemm_reduce(
     W[expert_ids[t * top_k + e]] @ x[t * top_k + e]``.
 
     ``weights`` is float32 ``[tokens, top_k]`` with at most
-    ``MAX_REDUCE_ROWS`` experts per token. ``coef_pairs`` (required) is
-    whether the weights were packed with zero points.
+    ``MAX_REDUCE_ROWS`` experts per token. Routes with expert id -1 get
+    weight 0, so their ``x`` rows must be finite. ``coef_pairs`` (required)
+    is whether the weights were packed with zero points.
     """
     _check_arch()
     _require(coef_pairs is not None, "coef_pairs is required")
@@ -374,9 +375,10 @@ def flydsl_rdna_moe_gemm(
     ``sorted_ids`` / ``expert_ids`` / ``num_valid`` come from
     ``moe_align_block_size`` with block size ``BLOCK_M`` over exactly
     ``out.size(0)`` routed rows: padding rows hold that count, and rows at or
-    above ``out.size(0)`` are not computed (not checkable here). When ``sorted_ids``
-    is None, ``expert_ids[r]`` is the expert of row ``r`` and no grouping is
-    needed; this is the cheap routing for a few rows with distinct experts.
+    above ``out.size(0)`` are not computed; negative rows are invalid (not
+    checkable here). When ``sorted_ids`` is None, ``expert_ids[r]`` is the
+    expert of row ``r`` and no grouping is needed; this is the cheap routing
+    for a few rows with distinct experts.
 
     With ``silu_mul`` the weights are in ``gate_up_tile_order`` and ``out``
     receives ``silu(gate) * up``, half as many columns as the weights have.
@@ -417,54 +419,24 @@ def flydsl_rdna_moe_gemm(
     )
 
 
-@triton.jit
-def _topk_weighted_sum_kernel(
-    out_ptr,
-    rows_ptr,
-    weights_ptr,
-    ids_ptr,
-    K,
-    out_stride,
-    rows_stride,
-    TOP_K: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    HAS_IDS: tl.constexpr,
-):
-    # Column blocks vary fastest: concurrent programs then read different
-    # 256 B DRAM channels instead of the same offset of 4 KB-strided rows.
-    t = tl.program_id(1)
-    cols = tl.program_id(0) * BLOCK_K + tl.arange(0, BLOCK_K)
-    mask = cols < K
-    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        w = tl.load(weights_ptr + t * TOP_K + k)
-        row = tl.load(rows_ptr + (t * TOP_K + k) * rows_stride + cols, mask=mask)
-        prod = w * row.to(tl.float32)
-        if HAS_IDS:
-            # Routes without an expert (id -1) add nothing, even if not finite.
-            prod = tl.where(tl.load(ids_ptr + t * TOP_K + k) >= 0, prod, 0.0)
-        acc += prod
-    tl.store(
-        out_ptr + t * out_stride + cols, acc.to(out_ptr.dtype.element_ty), mask=mask
-    )
-
-
 def _topk_sum(out, rows, topk_weights, topk_ids):
     M, top_k = topk_weights.shape
+    if M == 0:
+        return
     K = out.size(1)
-    block_k = 256
-    _topk_weighted_sum_kernel[(triton.cdiv(K, block_k), M)](
+    weights = topk_weights.float().contiguous()
+    launch = _build_topk_sum(top_k, out.dtype == torch.float16, topk_ids is not None)
+    _launch(
+        launch,
         out,
         rows,
-        topk_weights.contiguous(),
-        topk_weights if topk_ids is None else topk_ids.contiguous(),
+        weights,
+        weights if topk_ids is None else topk_ids,
         K,
         out.stride(0),
         rows.stride(0),
-        TOP_K=top_k,
-        BLOCK_K=block_k,
-        HAS_IDS=topk_ids is not None,
-        num_warps=8,
+        -(-K // TOPK_SUM_COLS),
+        M,
     )
 
 
@@ -476,7 +448,10 @@ def topk_weighted_sum(
     topk_ids: torch.Tensor | None = None,
 ) -> None:
     """``out[t] = sum_k topk_weights[t, k] * rows[t * top_k + k]``, in f32.
-    With ``topk_ids``, routes with a negative id are left out."""
+    With ``topk_ids`` (int32), routes with a negative id are left out, even if
+    their row or weight is not finite. ``out`` and ``rows`` are bf16 or fp16
+    with 16 B aligned rows of a multiple of 8 elements."""
+    _check_arch()
     _require(
         out.dim() == rows.dim() == topk_weights.dim() == 2,
         "out, rows and topk_weights must be 2-D",
@@ -509,12 +484,25 @@ def topk_weighted_sum(
     _require(
         topk_ids is None or topk_ids.shape == topk_weights.shape, "top-k ids shape"
     )
+    _check_act(out, rows)
+    _require(
+        topk_ids is None
+        or (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()),
+        "routing tensors must be int32",
+    )
+    # The kernel moves 8 elements (16 B) per lane.
+    _require(
+        out.size(1) >= 8
+        and out.size(1) % 8 == 0
+        and all(t.stride(0) % 8 == 0 and t.data_ptr() % 16 == 0 for t in (out, rows)),
+        "rows of 16 B multiples, 16 B aligned",
+    )
     _check_out(out, rows, topk_weights, topk_ids)
     _topk_sum(out, rows, topk_weights, topk_ids)
 
 
 def _row_path_max_tokens(N: int) -> int:
-    """Most tokens the row and top-k-sum kernels take before the grouped
+    """Most tokens the row and fused-reduce kernels take before the grouped
     GEMM is faster. Measured on a gfx1150 Radeon 890M at 2.2 GHz (hidden
     2048/2816, top 8): the grouped GEMM wins from 4 tokens at intermediate
     sizes 704 and 768 (3-5% at 4 tokens, 2-10% at 5), while at 512 the row
@@ -581,6 +569,9 @@ def flydsl_rdna_moe(
     silu_mul = activation is None
     _require(x.dim() == 2, "x must be [M, K]")
     _require(topk_ids.dim() == 2, "top-k ids [M, top_k]")
+    _require(
+        topk_ids.dtype in (torch.int32, torch.int64), "top-k ids must be int32 or int64"
+    )
     _require(w1.dim() == 3 and w2.dim() == 3, "packed layout")
     M, K = x.shape
     top_k = topk_ids.size(1)
@@ -594,6 +585,11 @@ def flydsl_rdna_moe(
     _check_dense(device, output, x, topk_weights, topk_ids)
     _require(workspace.device == device, "tensors must be on one device")
     _require(workspace.is_contiguous(), "tensors must be contiguous")
+    # The top-k sum moves 16 B per lane.
+    _require(
+        output.data_ptr() % 16 == 0 and workspace.data_ptr() % 16 == 0,
+        "output and workspace must be 16 B aligned",
+    )
     _check_act(output, x)
     _require(workspace.dtype == x.dtype, "workspace dtype must match the activations")
     _require(output.shape == x.shape, "output shape must match x")
@@ -659,4 +655,4 @@ def flydsl_rdna_moe(
         return
     _gemm(down_out, act_out, w2, coef2, *route, 1, group_size, False, w2_pairs)
     # Rows are in routing order, so the top-k sum needs no permutation.
-    _topk_sum(output, down_out, topk_weights, topk_ids)
+    _topk_sum(output, down_out, topk_weights, ids)
