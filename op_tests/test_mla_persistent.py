@@ -1994,7 +1994,9 @@ def test_mla_xcd_wave_cap():
     # gfx950's XCD planner re-cuts a plan that spills past one wave of works
     # (AITER_MLA_XCD_WAVE_CAP, on by default). 128 heads, qlen 2, ctx 8192,
     # batch 11 spills: decode must match the reference with the cap on and
-    # off, and the two plans must differ, so this cell keeps covering the re-cut.
+    # off, the two plans must differ (so this cell keeps covering the re-cut),
+    # and the same inputs decoded under both plans must agree row by row: they
+    # differ only in where the KV is split, so a lost or doubled fragment shows.
     if get_gfx() != "gfx950":
         return
     nhead, qlen, ctx_len, batch_size = 128, 2, 8192, 11
@@ -2004,10 +2006,15 @@ def test_mla_xcd_wave_cap():
     qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
     kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * ctx_len
     last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    kv_indices = torch.randperm(batch_size * ctx_len, dtype=torch.int)
+    one = torch.ones(1, dtype=torch.float)
     saved = os.environ.get("AITER_MLA_XCD_WAVE_CAP")
     try:
         for dtype in (dtypes.bf16, dtypes.fp8):
-            plans = {}
+            kv = torch.randn(batch_size * ctx_len, 1, 1, 576).to(dtype)
+            q = torch.randn(batch_size * qlen, nhead, 576).to(dtype)
+            scales = {} if dtype == dtypes.bf16 else {"q_scale": one, "kv_scale": one}
+            plans, outs = {}, {}
             for cap in ("1", "0"):
                 os.environ["AITER_MLA_XCD_WAVE_CAP"] = cap
                 meta = _make_mla_metadata(
@@ -2025,6 +2032,23 @@ def test_mla_xcd_wave_cap():
                 )
                 works = int(meta["work_indptr"][-1].item())
                 plans[cap] = meta["work_info_set"][:works].cpu()
+                outs[cap] = torch.empty(
+                    batch_size * qlen, nhead, 512, dtype=torch.bfloat16
+                )
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv,
+                    outs[cap],
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    last_page_lens,
+                    qlen,
+                    sm_scale=576**-0.5,
+                    causal=True,
+                    **scales,
+                    **meta,
+                )
                 ret = test_mla(
                     ctx_lens=ctx_len,
                     batch_size=batch_size,
@@ -2052,6 +2076,12 @@ def test_mla_xcd_wave_cap():
             assert not torch.equal(plans["1"], plans["0"]), (
                 f"{dtype}: batch {batch_size} is no longer re-cut by the wave cap; "
                 "pick a cell whose plan spills past one wave"
+            )
+            on, off = outs["1"].float(), outs["0"].float()
+            bad = (on - off).abs().amax(-1) > 0.02 * off.abs().amax(-1)
+            assert not bad.any(), (
+                f"{dtype}: {int(bad.sum())} (query, head) rows differ between the "
+                "re-cut and the uncut plan by more than accumulation order"
             )
     finally:
         if saved is None:

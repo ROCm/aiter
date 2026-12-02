@@ -133,8 +133,9 @@ def _check_gated_combine(group, hl, dim, tokens, max_tokens, row_counts, gen):
     for bad, why in (
         (gate.float(), "bf16"),
         (wide, "[tokens, heads * dim]"),
-        # the right shape, but stride(-1) 2: only the dense-last-dim check rejects it
+        # the right shapes, but stride(-1) 2: only the dense-last-dim checks reject them
         (every_other, "dense last dimension"),
+        (every_other.view(tokens, hl, dim), "dense last dimension"),
         (wide[:, 1 : hl * dim + 1], "32-bit"),
     ):
         try:
