@@ -13,6 +13,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     is_fp8,
     remap_xcd,
 )
+from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 
@@ -823,7 +824,7 @@ def _bwd_preprocess(
     IS_FP8: tl.constexpr,
     USE_INT64_STRIDES: tl.constexpr,
 ):
-    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    # 64-bit offsets only above 2**31 - 1 bytes: they add register pressure.
     if USE_INT64_STRIDES:
         stride_ob = tl.cast(stride_ob, tl.int64)
         stride_oh = tl.cast(stride_oh, tl.int64)
@@ -1483,7 +1484,7 @@ def bwd_kernel_fused_causal(  # grid = (nheads_k, tl.cdiv(max_seqlen_q // BLOCK_
     else:
         philox_seed = 0
         philox_offset_base = 0
-    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    # 64-bit offsets only above 2**31 - 1 bytes: they add register pressure.
     if USE_INT64_STRIDES:
         stride_qb = tl.cast(stride_qb, tl.int64)
         stride_qh = tl.cast(stride_qh, tl.int64)
@@ -2171,7 +2172,7 @@ def bwd_kernel_fused_noncausal(
     else:
         philox_seed = 0
         philox_offset_base = 0
-    # 64-bit offsets only above 2**31 - 1 elements: they add register pressure.
+    # 64-bit offsets only above 2**31 - 1 bytes: they add register pressure.
     if USE_INT64_STRIDES:
         stride_qb = tl.cast(stride_qb, tl.int64)
         stride_qh = tl.cast(stride_qh, tl.int64)
@@ -2895,14 +2896,12 @@ def attention_backward_triton_impl(
         assert delta.device == q.device, "delta must be on same device as q"
         stride_delta_b, stride_delta_h, stride_delta_m = delta.stride()
 
-    # int32 offsets overflow when a tensor spans more than 2**31 - 1 elements.
-    def max_offset(t):
-        return sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
-
-    use_int64_strides = max(
-        max_offset(t) for t in (q, k, v, o, do, dq, dk, dv, softmax_lse, delta)
-    ) > 2**31 - 1 or (
-        use_dropout and batch * nheads_q * max_seqlen_q * max_seqlen_k > 2**31 - 1
+    # Buffer ops take a 32-bit byte offset, so a tensor that spans more than 2**31 - 1
+    # bytes needs 64-bit offsets. The dropout offsets are RNG counters, not addresses.
+    indexed = (q, k, v, o, do, dq, dk, dv, softmax_lse, delta, alibi_slopes)
+    indexed += (descale_q, descale_k, descale_v)
+    use_int64_strides = any(
+        max_addressable_bytes(t) > 2**31 - 1 for t in indexed if t is not None
     )
 
     def pre_grid(META):
