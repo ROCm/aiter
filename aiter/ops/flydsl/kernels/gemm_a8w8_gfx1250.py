@@ -59,6 +59,7 @@ def build_gemm_a8w8_task(
     fuse_quant_out: Constexpr[bool] = False,
     inline_task=False,
     lds_base=None,
+    gate_up: Constexpr[bool] = False,
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
 
@@ -77,13 +78,11 @@ def build_gemm_a8w8_task(
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
     # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
     # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
-    # quantize_fp8 after this GEMM is removed. Batched mxfp8_32 only.
-    if fuse_quant_out and not (
-        is_mxscale and block_size == 32 and batched and split_k == 1
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250] fuse_quant_out needs batched mxfp8_32, split_k==1"
-        )
+    # quantize_fp8 after this GEMM is removed. MXFP8 group-32 only.
+    if fuse_quant_out and not (is_mxscale and block_size == 32 and split_k == 1):
+        raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
+    if gate_up and (not fuse_quant_out or batched or tile_n % 64):
+        raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     if a_scale_preshuffled and not mx32:
@@ -240,6 +239,7 @@ def build_gemm_a8w8_task(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + ("_gateup" if gate_up else "")
     )
 
     task_decorator = (
@@ -1028,28 +1028,46 @@ def build_gemm_a8w8_task(
             c8 = fx.recast_iter(fx.Int8, arg_c)
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
-            GN = tile_n // 32  # quant groups per row (constexpr)
+            width_divisor = 2 if gate_up else 1
+            GN = tile_n // (32 * width_divisor)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
             n32_64 = fx.Int64(i32_n) // 32
             srow = ldc64 // 32  # scale row stride = (B*N)//32
             sbase_blk = (
                 bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // 32
+            ) + blk_n64 // (32 * width_divisor)
             cbase_blk = (
                 bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64
+            ) + blk_n64 // width_divisor
             for gi in range_constexpr(GPT):
                 gidx = fx.Int32(tid) + gi * block
                 r = gidx // GN
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
-                    vals = [
-                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
-                        for e in range_constexpr(32)
-                    ]
+                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32 * width_divisor
+                    if const_expr(gate_up):
+                        from aiter.ops.flydsl.kernels.act import silu_mul_batch
+
+                        gates = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
+                            for e in range_constexpr(32)
+                        ]
+                        ups = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
+                            for e in range_constexpr(32)
+                        ]
+                        # Match separate BF16 gate/up, SiLU, then MXFP8 quant.
+                        vals = [
+                            v.to(fx.BFloat16).to(fx.Float32)
+                            for v in silu_mul_batch(gates, ups)
+                        ]
+                    else:
+                        vals = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + e))
+                            for e in range_constexpr(32)
+                        ]
                     amax = abs(vals[0])
                     for e in range_constexpr(1, 32):
                         amax = fx.maxnumf(amax, abs(vals[e]))
@@ -1124,6 +1142,7 @@ def launch_gemm_a8w8(
     k_tail: Constexpr[bool] = False,
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    gate_up: Constexpr[bool] = False,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -1145,6 +1164,7 @@ def launch_gemm_a8w8(
         b_scale_32x32=b_scale_32x32,
         k_tail=k_tail,
         fuse_quant_out=fuse_quant_out,
+        gate_up=gate_up,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m

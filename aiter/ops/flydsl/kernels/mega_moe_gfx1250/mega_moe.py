@@ -19,6 +19,7 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.shared_expert import SharedExperts
 
 from .arena import (
     _CCO_VMM_GRANULARITY,
@@ -54,6 +55,7 @@ __all__ = [
     "MegaMoEGfx1250",
     "MegaMoERecipe",
     "Routing",
+    "SharedExperts",
     "read_dispatch_wire_env",
 ]
 
@@ -317,17 +319,20 @@ class MegaMoEGfx1250:
         recv_counter_is_zero: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts: SharedExperts | None = None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
         ``recv_token_bound`` caps how many recv slots the GEMM is shown. Dispatch
         always fills a world_size*max_tokens_per_rank arena, so a caller that
-        knows a tighter static bound (e.g. graph_bs*topk*world_size for a uniform
-        decode batch) can shrink the GEMM's grid with it. It must be a python int
+        knows a tighter static bound (e.g. the global input token count before
+        top-k expansion) can shrink the GEMM's grid with it. It must be a Python int
         so the shape stays static under graph capture, and must not cut below the
         received count -- the kernels skip the tail past the device-side count on
         their own. Every rank must pass the same bound: on the compact dispatch
         it picks the row alignment all senders lay their rows out with.
+        For unequal local token counts, use their global sum, not this rank's
+        count times world_size. Omitting the bound uses the common arena capacity.
 
         ``next_topk_ids`` (and optional ``next_recv_token_bound``) issue the next
         layer's compact plan right after this dispatch, on the same stream (the
@@ -350,6 +355,18 @@ class MegaMoEGfx1250:
         needs no separate add. ``shared_ready``, when given, is waited on by
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
+
+        ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
+        down alongside GEMM2, then adds each shared output in combine.
+        It requires S1F and fused scatter; pass neither shared_add nor
+        shared_ready. Its input/scales describe the local hidden_states in
+        original token order and bypass dispatch. Shared down uses the
+        non-persistent, k_waves=1 GEMM2 path. Shared experts use the same S1F
+        eligibility as routed-only execution, without a separate token limit.
+        Shared tiles follow the routed configuration selected by that common
+        receive bound; local shared input M only determines the local work size.
+        If S1F is unavailable, compute shared experts separately and pass
+        their output via ``shared_add`` instead.
         """
         if combine_wire is not None:
             if combine_quant is not None:
@@ -380,6 +397,24 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
+        if shared_experts is not None:
+            if (
+                not s1f
+                or not getattr(ep._combine, "adds_shared", False)
+                or shared_add is not None
+                or shared_ready is not None
+            ):
+                raise ValueError(
+                    "shared_experts requires S1F + fused scatter without shared_add/ready"
+                )
+            if (
+                shared_experts.x.shape != hidden_states.shape
+                or shared_experts.x.device != hidden_states.device
+            ):
+                raise ValueError(
+                    "shared expert input must match local hidden_states shape/device"
+                )
+            shared_add = shared_experts.output
         batch = ep.dispatch(
             hidden_states,
             topk_weights,
@@ -394,7 +429,9 @@ class MegaMoEGfx1250:
             # The grouped GEMM reads the hook off dispatch_context (the same
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
-            hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+            hooked = dataclasses.replace(
+                target.scatter, stage1_gemm1=hook, shared_experts=shared_experts
+            )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
             target.scatter = hooked

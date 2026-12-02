@@ -513,6 +513,90 @@ def test_compact_default_bound_is_the_capacity(mori):
     assert stage._recv_bound(5) == 5
 
 
+@pytest.mark.parametrize("s1f", [False, True])
+@pytest.mark.parametrize("use_shared", [False, True])
+@pytest.mark.parametrize("recv_bound", [None, 2048, 4096])
+def test_shared_uses_s1f_eligibility(s1f, use_shared, recv_bound):
+    class DispatchReached(Exception):
+        pass
+
+    def dispatch(*args, **kwargs):
+        assert kwargs["s1f"] == s1f
+        assert kwargs["recv_token_bound"] == recv_bound
+        raise DispatchReached
+
+    compact = MM._CompactDispatch.__new__(MM._CompactDispatch)
+    compact.prepare_step = lambda bound: None
+    compact.fusion = types.SimpleNamespace(
+        eligible=lambda bias1, bias2: s1f, gemm1=object()
+    )
+    mega = MM.MegaMoEGfx1250.__new__(MM.MegaMoEGfx1250)
+    mega._config = types.SimpleNamespace(max_recv=4096)
+    mega._check_inputs = lambda *args: None
+    mega._ep = types.SimpleNamespace(
+        _dispatch=compact,
+        _combine=types.SimpleNamespace(adds_shared=True),
+        dispatch=dispatch,
+    )
+    x = torch.empty(128, 1)
+    shared = types.SimpleNamespace(x=x, output=torch.empty_like(x))
+    accepted = s1f or not use_shared
+    with pytest.raises(
+        DispatchReached if accepted else ValueError,
+        match=None if accepted else "shared_experts requires S1F",
+    ):
+        mega.forward(
+            x,
+            None,
+            None,
+            w1=None,
+            w2=None,
+            w1_scale=None,
+            w2_scale=None,
+            shared_experts=shared if use_shared else None,
+            recv_token_bound=recv_bound,
+        )
+
+
+@pytest.mark.parametrize("occupancy,arena_kib", [(1, 300), (2, 150), (4, 78)])
+@pytest.mark.parametrize("m_warp,n_warp", [(1, 4), (2, 2)])
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_shared_occupancy_resources(occupancy, arena_kib, m_warp, n_warp, gate_up):
+    from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_task
+
+    spec = (65, 4608, 5120, 64, 128, 128, 3, 2)
+    _, block, _, layout, tiles = build_shared_task(
+        spec,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        lds_base=[None],
+        gate_up=gate_up,
+        occupancy=occupancy,
+    )
+    assert block == 128
+    assert layout["arena"] == arena_kib * 1024
+    assert occupancy * _align(layout["arena"] + (256 if gate_up else 0), 2048) <= 327680
+    assert tiles == (36 if occupancy == 1 else 144)
+
+
+@pytest.mark.parametrize(
+    "lds_kib,attrs,expected",
+    [
+        (78, {}, 4),
+        (96, {}, 4),
+        (150, {}, 2),
+        (200, {}, 1),
+        (78, {"rocdl.waves_per_eu": "1"}, 1),
+    ],
+)
+def test_shared_occupancy_follows_routed(lds_kib, attrs, expected):
+    from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import (
+        shared_occupancy_for_routed,
+    )
+
+    assert shared_occupancy_for_routed(lds_kib * 1024, attrs) == expected
+
+
 def test_compact_refuses_a_plan_started_for_another_alignment(mori):
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 16, 8)
     stage = recipe._stage_classes(config.recipe)[0](config, None)

@@ -1469,6 +1469,11 @@ def _grouped_a8w4_tdm_moe(
             stage1_quant_out=1,
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
+            **(
+                {"shared_experts": stage2_scatter.shared_experts}
+                if _stage1_gemm1 is not None
+                else {}
+            ),
             persistent_workers=persistent_workers,
             cluster_m=cluster_m,
             cluster_n=cluster_n,

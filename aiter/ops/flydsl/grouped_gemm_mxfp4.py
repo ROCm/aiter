@@ -322,6 +322,11 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(m_align),
         int(k_waves),
     )
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
+    shared_spec = shared.spec(2) if shared is not None else ()
+    shared_args = tuple(
+        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
+    )
     _run_compiled(
         launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
@@ -345,6 +350,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
+        shared_spec,
+        *shared_args,
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -352,6 +359,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             tdm_spec,
             ep_spec,
             layout_spec,
+            shared_spec,
         ),
     )
     return out
