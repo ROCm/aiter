@@ -7,6 +7,7 @@ Usage:
     python bench_mhc_fused_post_pre_delayed_rmsnorm.py
     python bench_mhc_fused_post_pre_delayed_rmsnorm.py --mode no_post
     python bench_mhc_fused_post_pre_delayed_rmsnorm.py --metric bandwidth
+    python bench_mhc_fused_post_pre_delayed_rmsnorm.py -M 64 -n 4 -C 5120
 
 Timing uses ``RotatingBufferBench.bench`` (rotating-buffer CUDA graph replay), so host
 launch overhead is excluded (serving runs decode under CUDA graphs).
@@ -71,7 +72,7 @@ def benchmark(args):
 
     config = triton.testing.Benchmark(
         x_names=["M", "n", "C"],
-        x_vals=_SHAPES,
+        x_vals=[(args.M, args.n, args.C)] if args.M is not None else _SHAPES,
         line_arg="provider",
         line_vals=[mode],
         line_names=[f"{mode} ({unit})"],
@@ -142,8 +143,11 @@ def benchmark(args):
     _run.run(save_path="." if args.o else None, print_data=True, show_plots=False)
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = get_parser(kernel_name="Fused Delayed mHC Seam")
+    parser.add_argument("-M", type=int, default=None, help="Number of tokens")
+    parser.add_argument("-n", type=int, default=None, help="Residual stream count")
+    parser.add_argument("-C", type=int, default=None, help="Hidden size per stream")
     parser.add_argument(
         "--mode",
         choices=["post", "no_post"],
@@ -154,11 +158,15 @@ def parse_args():
         parser, action="--metric", choices=["time", "bandwidth"], default="time"
     )
     parser.add_argument("-o", action="store_true", default=False)
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    supplied_shape = (args.M is not None, args.n is not None, args.C is not None)
+    if any(supplied_shape) and not all(supplied_shape):
+        parser.error("-M, -n, and -C must be specified together")
+    return args
 
 
-def main():
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     torch.manual_seed(0)
     benchmark(args)
 
