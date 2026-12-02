@@ -111,6 +111,7 @@ def _get_kernel(
     packed_bn64: bool = False,
     batch_chunks: int = 1,
     interleaved: bool = False,
+    kv_strides: tuple | None = None,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -118,6 +119,7 @@ def _get_kernel(
     into M; that body fixes block_m=128 itself, so ``block_m`` is ignored for it.
     It alone takes ``batch_chunks`` (64-lane cu_seqlens_q scan chunks, at least
     ceil((num_seqs + 1) / 64)) and ``interleaved`` (rank-major q-block order).
+    ``kv_strides`` is the linear cache's (page, token, head) stride, None when dense.
     """
     variant = (
         {
@@ -143,6 +145,7 @@ def _get_kernel(
         block_m=block_m,
         batch_interleave_group=1,
         num_kv_splits=1,
+        kv_strides=kv_strides,
         **variant,
     )
 
@@ -469,13 +472,48 @@ def _strides_ok(
         return _kv_strides_ok_5d(k, v, num_kv_heads, head_size)
     if k.dim() != 4 or v.dim() != 4:
         return False
+    return _linear_kv_strides(k, v, num_kv_heads, head_size) is not False
+
+
+def _linear_kv_strides(k, v, num_kv_heads, head_size):
+    """(page, token, head) element strides of a linear [pages, 64, Hkv, D] K/V pair.
+
+    None for the dense layout (the AOT keys), False when the kernel cannot address
+    it. K and V share one set of compile-time strides, so they must agree; a
+    K|V-packed page (vLLM's LBHNC views) qualifies.
+    """
+    strides = k.stride()
+    if v.stride() != strides or strides[3] != 1:
+        return False
     page_row = num_kv_heads * head_size
-    for t in (k, v):
-        if t.stride(3) != 1 or t.stride(2) != head_size:
-            return False
-        if t.stride(1) != page_row or t.stride(0) != _PAGE_SIZE * page_row:
-            return False
-    return True
+    if strides[:3] == (_PAGE_SIZE * page_row, page_row, head_size):
+        return None
+    page, token, head = strides[:3]
+    # Mirrors the traits check: 16-byte vectors, and each head's page tile inside
+    # its page, since the partial-tile bound is page-relative.
+    if (
+        any(s <= 0 or s % _KV_VEC_SIZE for s in (page, token, head))
+        or token < head_size
+        or (num_kv_heads - 1) * head + (_PAGE_SIZE - 1) * token + head_size > page
+        or page >= _FP8_MAX_FLAT_ELEMS
+    ):
+        return False
+    return page, token, head
+
+
+def _page_view(t, kv_strides):
+    """Rank-two i8 view of a paged K or V pool; a strided pool stays a view.
+
+    Rank two avoids the C-ABI signed-i32 flat-pool shape overflow. The kernel only
+    takes the base pointer and bounds every page itself, so a strided pool's rows
+    are cut to the span its tiles touch, which stays inside the caller's storage.
+    """
+    t = _as_i8(t)
+    if kv_strides is None:
+        return t.reshape(t.shape[0], -1)
+    page, token, head = kv_strides
+    span = (t.shape[2] - 1) * head + (_PAGE_SIZE - 1) * token + t.shape[3]
+    return t.as_strided((t.shape[0], span), (page, 1))
 
 
 def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
@@ -718,6 +756,14 @@ def flydsl_unified_attention(
     ):
         return None
     block_table = block_table[:num_seqs]
+    kv_strides = (
+        None
+        if shuffled_kv_cache
+        else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
+    )
+    # AOT builds only the dense-layout keys.
+    if kv_strides is not None and _flydsl_runtime.run_only:
+        return None
 
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
@@ -811,6 +857,7 @@ def flydsl_unified_attention(
             _fp8_rescale_threshold(max_seqlen_k),
             block_m,
             packed_bn64=packed_bn64,
+            kv_strides=kv_strides,
             **bn64_key,
         )
         q_flat, out_flat = _as_i8(q).reshape(-1), out.reshape(-1)
@@ -819,13 +866,12 @@ def flydsl_unified_attention(
         assert out_flat.data_ptr() == out.data_ptr()
         kernel(
             q_flat,
-            # Rank two avoids the C-ABI signed-i32 flat-pool shape overflow.
-            _as_i8(k).reshape(k.shape[0], -1),
-            _as_i8(v).reshape(v.shape[0], -1),
+            _page_view(k, kv_strides),
+            _page_view(v, kv_strides),
             out_flat,
             num_seqs,
             int(max_seqlen_q),
-            num_kv_heads * _HEAD_DIM,
+            num_kv_heads * _HEAD_DIM if kv_strides is None else kv_strides[1],
             q.stride(0),
             softmax_scale=float(softmax_scale),
             seq_len_kv=int(max_seqlen_k),
