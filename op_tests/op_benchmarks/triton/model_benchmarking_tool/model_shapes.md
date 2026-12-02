@@ -309,6 +309,21 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
+### Indexer logits (`fp8_mqa_logits`)
+
+| Field            | Type | Description                                                 |
+|------------------|------|-------------------------------------------------------------|
+| `num_heads_q`    | int  | Number of indexer heads (`index_n_heads`).                  |
+| `head_dim`       | int  | Indexer head dimension (`index_head_dim`).                  |
+| `compress_ratio` | int  | Context length divided by compressed keys.                  |
+| `tokens_per_seq` | int  | Optional. Query tokens for each sequence. The default is 1. |
+
+The DeepSeek-V4 indexer scores the compressed keys. The bench runs one decode
+step: `batch_size` sequences, `tokens_per_seq` queries for each, and
+`seq_len` / `compress_ratio` keys for each (at least `tokens_per_seq`). The tool
+sweeps `seq_len` and does not divide the heads by TP. `fp8_mqa_logits` runs
+FP8 queries and keys. It supports the `time` and `throughput` metrics.
+
 ### Top-k (`topk_router`, `topk_indexer`)
 
 Both kernels run `bench_topk.py`. They time only the top-k, in FP32. The
