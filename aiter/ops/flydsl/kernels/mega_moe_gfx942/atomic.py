@@ -58,7 +58,7 @@ def _sys_load_at(addr):
 def _inv_l1():
     """Invalidate the CU's L1 (data written through, or into the uncached MORI heap,
     before the flag a wave waited for)."""
-    # Raw asm: FlyDSL 0.5.0 has no stable L1-only invalidate. fx.memory_fence(Acquire)
+    # Raw asm: FlyDSL 0.5.3 has no stable L1-only invalidate. fx.memory_fence(Acquire)
     # emits buffer_inv sc1 at agent scope (the L2 too) and nothing at workgroup scope
     # (gfx942 compile-only probe).
     llvm.inline_asm(None, [], "buffer_inv sc0", "", has_side_effects=True)
@@ -66,7 +66,7 @@ def _inv_l1():
 
 def _xcc_id():
     """The XCD this wave runs on: 0..7 on MI300X, 0..3 on MI308X."""
-    # Raw asm: FlyDSL 0.5.0 has no stable hardware-register read (s_getreg).
+    # Raw asm: FlyDSL 0.5.3 has no stable hardware-register read (s_getreg).
     return fx.Int32(
         llvm.inline_asm(
             T.i32,

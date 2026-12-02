@@ -7,6 +7,8 @@ Grids sized from the GPU's CU count (persistent kernels, grid barriers) need the
 GPU: with fewer free CUs they deadlock instead of slowing down.
 """
 
+import inspect
+
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
@@ -23,7 +25,7 @@ CM_SYS = CM_SC0 | CM_SC1  # system scope: loads bypass, stores write through the
 
 def _u(v):
     """Wave-uniform copy (readfirstlane) of an i32."""
-    # readfirstlane is unstable (not in fx.rocdl.__all__, FlyDSL 0.5.0) and has no stable
+    # readfirstlane is unstable (not in fx.rocdl.__all__, FlyDSL 0.5.3) and has no stable
     # counterpart: fx.gpu offers lane_id and the shuffles, whose results are VGPRs.
     return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
 
@@ -53,7 +55,7 @@ def _opaque_tx(tx):
     """(tx, lane, wave) re-derived from an asm copy of tx right before a tile body:
     LLVM cannot hoist the body's per-lane address math (out of the tile loop / to
     the kernel start), whose long live ranges would spill."""
-    # Raw asm: FlyDSL 0.5.0 has no stable opaque value. kernels_common.pin_i32 is a
+    # Raw asm: FlyDSL 0.5.3 has no stable opaque value. kernels_common.pin_i32 is a
     # pure asm, which loop-invariant code motion still hoists; this one has side
     # effects, so it stays in the tile body. With a plain tx the main kernel spills 84
     # VGPRs (320 B scratch per lane) and 67 SGPRs, against 0 and 9 (gfx942
@@ -68,3 +70,20 @@ def _opaque_tx(tx):
         t % fx.Int32(64),
         _u(t // fx.Int32(64)),
     )
+
+
+def _kernarg_order(fn, names64, names32, namesf):
+    """``fn`` (a kernel body, before ``flyc.kernel``) as it is, once its parameters are
+    ``names64`` (fx.Int64), ``names32`` (fx.Int32) and ``namesf`` (fx.Float32) in this
+    order: the kernels' ``reload`` reads the args back by these positions in the kernarg
+    segment, so two args swapped in the signature alone would compile and read the
+    wrong buffer."""
+    want = (
+        [(n, fx.Int64) for n in names64]
+        + [(n, fx.Int32) for n in names32]
+        + [(n, fx.Float32) for n in namesf]
+    )
+    got = [(n, p.annotation) for n, p in inspect.signature(fn).parameters.items()]
+    if got != want:
+        raise AssertionError(f"kernel args {got}: reload() reads {want}")
+    return fn

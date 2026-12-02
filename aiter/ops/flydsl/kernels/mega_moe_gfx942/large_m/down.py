@@ -651,7 +651,7 @@ def down_task_emitter(
                             )
                         )
                     # One opaque copy of all 8 LDS reads: one wait, and LLVM cannot sink a read into its
-                    # atomic's branch (which serializes 8 LDS round trips). Raw asm: FlyDSL 0.5.2 has no stable
+                    # atomic's branch (which serializes 8 LDS round trips). Raw asm: FlyDSL 0.5.3 has no stable
                     # opaque value; without it the kernel has 125 more instructions (gfx942 compile-only probe).
                     reads = [
                         Vec(lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load())[
@@ -671,7 +671,7 @@ def down_task_emitter(
                         if row_offsets[i] >= 0:
                             # Raw asm: the rows are 64-bit addresses on 8 ranks, one per lane, so no wave-uniform
                             # buffer resource (fx.rocdl.BufferAtomicPkAdd) covers them, and fx.atomic_add on a
-                            # <2 x bf16> pointer fails an alignment assertion in FlyDSL 0.5.2 (compile-only probe).
+                            # <2 x bf16> pointer fails an alignment assertion in FlyDSL 0.5.3 (compile-only probe).
                             llvm.inline_asm(
                                 None,
                                 [

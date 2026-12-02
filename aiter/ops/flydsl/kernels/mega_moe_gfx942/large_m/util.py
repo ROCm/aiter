@@ -5,11 +5,16 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+
+# IR types and the dialect of the raw buffer ops below (buffer_load, buffer_store,
+# BufferTensor.load; each says why it is raw).
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import rocdl
-from flydsl._mlir.dialects.fly_rocdl import TargetAddressSpace
 from flydsl.expr import range_constexpr
+
+# As fx.Tensor's own __getitem__ / load: the IR source locations of BufferTensor's.
 from flydsl.expr.meta import dsl_loc_tracing
+from flydsl.expr.rocdl.enum import TargetAddressSpace
 from flydsl.expr.typing import T, is_target_address_space
 from flydsl.expr.typing import Vector as Vec
 
@@ -143,8 +148,12 @@ def buffer_load(ty, rsrc, voffset, soffset=0):
 def buffer_store(value, rsrc, voffset, soffset=0, aux=0):
     """Store the SSA `value` at byte offset voffset (per lane) + soffset (wave uniform) of `rsrc`; a lane whose
     offset is past the range stores nothing. aux: cache bits (sc0 1, nt 2, sc1 16)."""
-    # Raw buffer store: FlyDSL 0.5.3's buffer copy atoms set no cache bits but nt, while these
-    # stores write through (sc1: another XCD sees the data after a vmcnt wait) or to a peer (sc0 sc1 nt).
+    # Raw buffer store, as buffer_load: FlyDSL 0.5.3's BufferCopy atoms do carry these
+    # cache bits (cache_modifier 1 / 2 / 16 -> sc0 / nt / sc1, gfx942 compile-only probe),
+    # but they store a register tensor through a buffer tensor view at element offsets,
+    # while these stores take an SSA value at a byte voffset plus a wave-uniform soffset
+    # into a resource made from a raw (peer) address: write through (sc1: another XCD
+    # sees the data after a vmcnt wait) or to a peer (sc0 sc1 nt).
     rocdl.raw_ptr_buffer_store(
         value,
         rsrc,

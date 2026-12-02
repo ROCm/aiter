@@ -41,6 +41,7 @@ from .mem import (
 )
 from .protocol import (
     BLOCK_M,
+    QUEUES,
     SCHED_EXPECTED,
     STATUS_EPOCH,
     row_bits,
@@ -49,9 +50,12 @@ from .protocol import (
 
 # plan (int32): totals [E_GLOBAL], fewest routes from one source [E_GLOBAL], expert bases
 # [E_GLOBAL + NPES] ([E_GLOBAL + d] = rows of destination d), first block of each
-# destination's 8 mega-kernel queues and its block count [NPES][9], the counts
+# destination's 8 mega-kernel queues and its block count [NPES][QWORDS], the counts
 # [NPES][E_GLOBAL]. The plan kernel stages [0, PLAN_COUNTS) in LDS.
 PLAN_TOTAL = 0
+QWORDS = QUEUES + 1
+# the plan kernel finds a block's queue in three halvings of the 8 queue starts
+assert QUEUES == 8, QUEUES
 
 
 def plan_layout(E_LOCAL, NPES):
@@ -62,7 +66,7 @@ def plan_layout(E_LOCAL, NPES):
     PLAN_MIN = E_GLOBAL
     PLAN_BASE = 2 * E_GLOBAL
     PLAN_QSTART = 3 * E_GLOBAL + NPES
-    PLAN_COUNTS = PLAN_QSTART + NPES * 9
+    PLAN_COUNTS = PLAN_QSTART + NPES * QWORDS
     return PLAN_MIN, PLAN_BASE, PLAN_QSTART, PLAN_COUNTS, PLAN_COUNTS + NPES * E_GLOBAL
 
 
@@ -116,9 +120,9 @@ def mega_quant_kernel(*, H, QX=1):
         tokens: fx.Int32,
         quant: fx.Int32,
     ):
-        tx = fx.Int32(gpu.thread_id("x"))
+        tx = fx.Int32(fx.thread_idx.x)
         lane = tx % fx.Int32(64)
-        w = fx.Int32(gpu.block_id("x")) * fx.Int32(NT // 64) + _u(tx // fx.Int32(64))
+        w = fx.Int32(fx.block_idx.x) * fx.Int32(NT // 64) + _u(tx // fx.Int32(64))
         t = w // fx.Int32(CH)
         c = w - t * fx.Int32(CH)
         if t < tokens:
@@ -174,9 +178,9 @@ def mega_quant_kernel(*, H, QX=1):
         tokens: fx.Int32,
         quant: fx.Int32,
     ):
-        tx = fx.Int32(gpu.thread_id("x"))
+        tx = fx.Int32(fx.thread_idx.x)
         lane = tx % fx.Int32(64)
-        t = fx.Int32(gpu.block_id("x")) * fx.Int32(NT // 64) + _u(tx // fx.Int32(64))
+        t = fx.Int32(fx.block_idx.x) * fx.Int32(NT // 64) + _u(tx // fx.Int32(64))
         if t < tokens:
             u16 = [
                 (t * fx.Int32(H) + fx.Int32(c * 512)) // fx.Int32(8) + lane
@@ -269,7 +273,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
     # the count matrix in passes of NT entries (the last one partial unless NT divides it)
     COUNTS = NPES * E_GLOBAL
     COUNT_PASSES = -(-COUNTS // NT)
-    assert E_GLOBAL <= NT and SCHED_EXPECTED <= NT and NPES * 9 <= NT
+    assert E_GLOBAL <= NT and SCHED_EXPECTED <= NT and NPES * QWORDS <= NT
 
     @fx.struct
     class SharedStorage:
@@ -296,7 +300,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
             fx.ptrtoint(fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr)
         )
         lds = lds_typed_ptr(lds_i32, T.i32)
-        tid = fx.Int32(gpu.thread_id("x"))
+        tid = fx.Int32(fx.thread_idx.x)
         lane = tid % fx.Int32(64)
         epoch = global_typed_ptr(status, T.i32)[fx.Int32(STATUS_EPOCH)] + fx.Int32(1)
         sched_p = global_typed_ptr(sched, T.i32)
@@ -416,9 +420,9 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
         gpu.barrier()
         # first block of each of destination d's 8 mega-kernel queues (its valid blocks
         # split in eight), then the block count
-        if tid < fx.Int32(NPES * 9):
-            d = tid // fx.Int32(9)
-            q = tid % fx.Int32(9)
+        if tid < fx.Int32(NPES * QWORDS):
+            d = tid // fx.Int32(QWORDS)
+            q = tid % fx.Int32(QWORDS)
             rows = fx.min(lds[fx.Int32(L_BASE + E_GLOBAL) + d], s_cap)
             _store(
                 plan_p,
@@ -511,8 +515,8 @@ def mega_plan_kernel(*, E_LOCAL, NPES):
             fx.ptrtoint(fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr)
         )
         lds = lds_typed_ptr(lds_i32, T.i32)
-        tid = fx.Int32(gpu.thread_id("x"))
-        bid = fx.Int32(gpu.block_id("x"))
+        tid = fx.Int32(fx.thread_idx.x)
+        bid = fx.Int32(fx.block_idx.x)
         grid = fx.Int32(gpu.grid_dim.x)
         plan_p = global_typed_ptr(plan, T.i32)
         for k in range_constexpr(-(-PLAN_COUNTS // NT)):
@@ -548,7 +552,7 @@ def mega_plan_kernel(*, E_LOCAL, NPES):
             kept = valid & (row < s_cap)
             info = kept.select(row | (g << fx.Int32(ROW_BITS)), fx.Int32(-1))
             # key: the block's position in its destination's queue
-            qs = fx.Int32(PLAN_QSTART) + g // fx.Int32(E_LOCAL) * fx.Int32(9)
+            qs = fx.Int32(PLAN_QSTART) + g // fx.Int32(E_LOCAL) * fx.Int32(QWORDS)
             block = row // fx.Int32(BLOCK_M)
             q = (block >= lds[qs + fx.Int32(4)]).select(fx.Int32(4), fx.Int32(0))
             q = q + (block >= lds[qs + q + fx.Int32(2)]).select(
@@ -651,7 +655,7 @@ def mega_finish_kernel(*, E_LOCAL, NPES):
         known_block_size=[64, 1, 1],
     )
     def kernel(ws: fx.Int64, ws_tab: fx.Int64, status: fx.Int64, me: fx.Int32):
-        tid = fx.Int32(gpu.thread_id("x"))
+        tid = fx.Int32(fx.thread_idx.x)
         status_p = global_typed_ptr(status, T.i32)
         epoch = status_p[fx.Int32(STATUS_EPOCH)] + fx.Int32(1)
         if tid < fx.Int32(NPES):

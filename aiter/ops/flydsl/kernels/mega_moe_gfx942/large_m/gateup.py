@@ -696,7 +696,7 @@ def gateup_task_emitter(
                             for element in range_constexpr(4)
                         ]
                         # cvt_pk_fp8_f32 is unstable (not in fx.rocdl.__all__); the stable conversion,
-                        # Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL 0.5.2 (arith.truncf has no LLVM
+                        # Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL 0.5.3 (arith.truncf has no LLVM
                         # translation; gfx942 compile-only probe).
                         low = rocdl.cvt_pk_fp8_f32(
                             T.i32, q[0], q[1], fx.Int32(0), False

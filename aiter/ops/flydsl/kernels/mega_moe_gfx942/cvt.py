@@ -47,7 +47,7 @@ def _fp8x4_pack(a, b, c, d):
         for x in (a, b, c, d)
     ]
     # cvt_pk_fp8_f32 is unstable (not in fx.rocdl.__all__); the stable conversion,
-    # Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL 0.5.0 (arith.truncf has
+    # Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL 0.5.3 (arith.truncf has
     # no LLVM translation; gfx942 compile-only probe).
     lo = rocdl.cvt_pk_fp8_f32(T.i32, v[0], v[1], fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, v[2], v[3], lo, True))
@@ -72,7 +72,7 @@ def _fp8x4_pack(a, b, c, d):
 
 
 def _perm_u32(hi, lo, sel):
-    # perm_b32 is unstable (not in fx.rocdl.__all__) and FlyDSL 0.5.0 has no stable byte
+    # perm_b32 is unstable (not in fx.rocdl.__all__) and FlyDSL 0.5.3 has no stable byte
     # permute: the fd2 decode looks a byte table up with a runtime selector, one
     # v_perm_b32 per 4 nibbles, which shifts and masks cannot express.
     return fx.Uint32(

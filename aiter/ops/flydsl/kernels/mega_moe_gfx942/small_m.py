@@ -65,7 +65,17 @@ from .atomic import (
     _sys_store_at,
 )
 from .cvt import _abs_bits, _amax_floor, _channel_factor, _fp8x4_pack
-from .hw import CM_NT, CM_SC1, CM_SYS, LDS_BYTES_MAX, _opaque_tx, _u
+from .hw import (
+    CM_NT,
+    CM_SC1,
+    CM_SYS,
+    LDS_BYTES_MAX,
+    _kernarg_order,
+    _opaque_tx,
+    _readlane,
+    _sleep,
+    _u,
+)
 from .kloop import _dispatch_rows, _make_core
 from .mem import (
     _buffer_i32_scalar_read,
@@ -100,13 +110,7 @@ WT = CM_SC1  # a2: written through (a gemm2 unit on another XCD may read it)
 
 def _bcast_lane(v, src_lane):
     """i32 ``v`` of lane ``src_lane`` (per lane) -> every lane (ds_bpermute)."""
-    return fx.Int32(
-        rocdl.ds_bpermute(T.i32, _raw(src_lane * fx.Int32(4)), _raw(fx.Int32(v)))
-    )
-
-
-def _readlane(v, k):
-    return fx.Int32(rocdl.readlane(T.i32, _raw(fx.Int32(v)), _raw(fx.Int32(k))))
+    return fx.Int32(fx.gpu.shuffle_idx(fx.Int32(v), src_lane, 64))
 
 
 def _addr(lo, hi):
@@ -231,7 +235,6 @@ def ep_mega_small_kernel(
     NAMESF = ("sb", "sbr", "lb", "lbr", "lim")
     N64 = len(NAMES64)
 
-    @flyc.kernel(name=kname, known_block_size=[NT, 1, 1])
     def kernel(
         x: fx.Int64,
         ids: fx.Int64,
@@ -260,10 +263,10 @@ def ep_mega_small_kernel(
         lds_i32 = fx.Int32(fx.ptrtoint(lds_ptr))
         lds = lds_typed_ptr(lds_i32, T.i32)
         lds_f32 = lds_typed_ptr(lds_i32, T.f32)
-        tx0 = fx.Int32(gpu.thread_id("x"))
+        tx0 = fx.Int32(fx.thread_idx.x)
         lane0 = tx0 % fx.Int32(64)
         wave0 = _u(tx0 // fx.Int32(64))
-        bid = fx.Int32(gpu.block_id("x"))
+        bid = fx.Int32(fx.block_idx.x)
         ctl0 = fx.Int64(ctl)
         sym0 = fx.Int64(sym)
         epoch = _u(_sys_load_at(ctl0 + fx.Int64(SC_EPOCH * 4))) + fx.Int32(1)
@@ -277,6 +280,9 @@ def ep_mega_small_kernel(
             lanes in a 64-step loop."""
             taken = fx.Int32(0)
             if lane0 == fx.Int32(0):
+                # Raw asm: FlyDSL 0.5.3 has no stable opaque value. Without it the
+                # atomic gains an mbcnt / bcnt / readfirstlane lane reduction (as in
+                # main.py's lane0_add, gfx942 compile-only probe).
                 zero = fx.Int32(
                     llvm.inline_asm(
                         T.i32, [], "v_mov_b32 $0, 0", "=v", has_side_effects=True
@@ -305,11 +311,13 @@ def ep_mega_small_kernel(
                     fx.min(lane0, fx.Int32(NPES - 1)) * fx.Int32(LINE)
                 )
                 seen = _sys_load_at(addr)
+                # ballot is unstable (not in fx.rocdl.__all__) and FlyDSL 0.5.3 has no
+                # stable wave vote: one scalar compare ends the spin of the whole wave.
                 pending = fx.Int64(
                     rocdl.ballot(T.i64, _raw(seen != target))
                 ) != fx.Int64(0)
                 while pending:
-                    rocdl.s_sleep(2)
+                    _sleep(2)
                     seen = _sys_load_at(addr)
                     pending = fx.Int64(
                         rocdl.ballot(T.i64, _raw(seen != target))
@@ -320,6 +328,9 @@ def ep_mega_small_kernel(
             """Kernel args read again from the kernarg segment through an opaque base: with
             loop-invariant args LLVM hoists every unit kind's address math out of the unit
             loop and runs out of registers (as the main kernel)."""
+            # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a
+            # kernel argument (main.py's reload: passing the args themselves raises its
+            # SGPR spills from 9 to 151, gfx942 compile-only).
             ptr4 = ir.Type.parse("!llvm.ptr<4>")
             seg = llvm.call_intrinsic(
                 ptr4, "llvm.amdgcn.kernarg.segment.ptr", [], [], []
@@ -762,7 +773,8 @@ def ep_mega_small_kernel(
                     s = (am == 0).select(
                         fx.Float32(1.0), _amax_floor(am) * fx.Float32(1.0 / 240.0)
                     )
-                    inv = fx.Float32(rocdl.rcp(T.f32, _raw(s)))
+                    with fx.fastmath("afn"):  # v_rcp_f32, not an IEEE division
+                        inv = fx.Float32(1.0) / s
                     srow = arow + rows[mi]
                     for c in range_constexpr(NC1):
                         q = _fp8x4_pack(*[ys[mi, c][v] * inv for v in range(4)])
@@ -1003,7 +1015,7 @@ def ep_mega_small_kernel(
                         cnt = ctl_at(fx.Int32(SC_TILE) + tile * fx.Int32(16))
                         seen = _atomic_load_at(cnt, "agent-one-as")
                         while seen < fx.Int32(NG):
-                            rocdl.s_sleep(2)
+                            _sleep(2)
                             seen = _atomic_load_at(cnt, "agent-one-as")
                         _inv_l1()
                     gpu.barrier()
@@ -1181,6 +1193,10 @@ def ep_mega_small_kernel(
         a1 = reload()
         finish(a1, tiles)
         combine(a1)
+
+    kernel = flyc.kernel(name=kname, known_block_size=[NT, 1, 1])(
+        _kernarg_order(kernel, NAMES64, NAMES32, NAMESF)
+    )
 
     @flyc.jit
     def launch(

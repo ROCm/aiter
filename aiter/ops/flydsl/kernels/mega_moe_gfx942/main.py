@@ -51,6 +51,7 @@ from .hw import (
     CM_SC1,
     CM_SYS,
     LDS_BYTES_MAX,
+    _kernarg_order,
     _opaque_tx,
     _readlane,
     _sleep,
@@ -229,7 +230,6 @@ def ep_mega_kernel(
     NAMESF = ("sb", "sbr", "lb", "lbr", "lim")
     assert len(NAMES64) == N64
 
-    @flyc.kernel(name=kname, known_block_size=[NT, 1, 1])
     def kernel(
         x8: fx.Int64,
         xs: fx.Int64,
@@ -272,7 +272,7 @@ def ep_mega_kernel(
         lds_i32 = fx.Int32(fx.ptrtoint(lds_ptr))
         lds = lds_typed_ptr(lds_i32, T.i32)
         lds_f32 = lds_typed_ptr(lds_i32, T.f32)
-        tx0 = fx.Int32(gpu.thread_id("x"))
+        tx0 = fx.Int32(fx.thread_idx.x)
         lane0 = tx0 % fx.Int32(64)
         wave0 = _u(tx0 // fx.Int32(64))
         sched0 = fx.Int64(sched)
@@ -299,7 +299,7 @@ def ep_mega_kernel(
             lanes in a 64-step loop."""
             taken = fx.Int32(0)
             if lane0 == fx.Int32(0):
-                # Raw asm: FlyDSL 0.5.0 has no stable opaque value. Without it the
+                # Raw asm: FlyDSL 0.5.3 has no stable opaque value. Without it the
                 # atomic gains an mbcnt / bcnt / readfirstlane lane reduction (+10 of 24
                 # instructions in a gfx942 compile-only probe).
                 zero = fx.Int32(
@@ -368,7 +368,7 @@ def ep_mega_kernel(
             """Kernel args read again from the kernarg segment through an opaque base: with
             loop-invariant args LLVM hoists every task kind's address math out of the ticket
             loop and runs out of registers."""
-            # Raw intrinsic, asm and loads: FlyDSL 0.5.0 has no stable way to re-read a
+            # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a
             # kernel argument. Passing the args themselves raises the SGPR spills from 9 to
             # 151 and the VGPRs from 239 to 250 (gfx942 compile-only, every config).
             ptr4 = ir.Type.parse("!llvm.ptr<4>")
@@ -1181,6 +1181,10 @@ def ep_mega_kernel(
         while ticket >= fx.Int32(0):
             run_task(reload(), queue, ticket)
             queue, ticket = take_ticket(True)
+
+    kernel = flyc.kernel(name=kname, known_block_size=[NT, 1, 1])(
+        _kernarg_order(kernel, NAMES64, NAMES32, NAMESF)
+    )
 
     @flyc.jit
     def launch(

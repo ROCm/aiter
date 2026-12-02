@@ -182,7 +182,7 @@ def compile_ep_mega(
             """
             taken = fx.Int32(0)
             if lane == 0:
-                # Raw asm: FlyDSL 0.5.2 has no stable opaque value. With a plain zero the kernel has 37 more
+                # Raw asm: FlyDSL 0.5.3 has no stable opaque value. With a plain zero the kernel has 37 more
                 # instructions (gfx942 compile-only probe, wq fp4).
                 lane_zero = fx.Int32(
                     llvm.inline_asm(
@@ -436,7 +436,7 @@ def compile_ep_mega(
             """
             # An opaque copy of rows_cap: with rows_cap itself, LLVM merges the products here and the GateUp's equal
             # ones into a VGPR phi after this branch, and wraps the GateUp's row-id and K-loop scale loads (their
-            # descriptor and soffset) in waterfall loops. Raw asm: FlyDSL 0.5.2 has no stable opaque value. With
+            # descriptor and soffset) in waterfall loops. Raw asm: FlyDSL 0.5.3 has no stable opaque value. With
             # rows_cap itself the kernel has 248 more instructions (gfx942 compile-only probe, wq fp4).
             rows = fx.Int32(
                 llvm.inline_asm(
@@ -635,7 +635,7 @@ def compile_ep_mega(
 
         def reload_args():
             """Kernel arguments and thread id read again through values LLVM cannot see through."""
-            # Raw intrinsic, asm and loads: FlyDSL 0.5.2 has no stable way to re-read a kernel argument or an opaque
+            # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a kernel argument or an opaque
             # value. With the plain arguments LLVM hoists every task kind's address math out of the task loop: VGPR
             # spills 2 -> 26 (wq fp8: 5 -> 41) and SGPR spills 56 -> 252 (44 -> 205; gfx942 compile-only probe).
             ptr4 = ir.Type.parse("!llvm.ptr<4>")
@@ -803,10 +803,16 @@ def compile_ep_mega(
             num_tokens,
             me,
             num_blocks,
+            # No packed FP32 VALU: without it LLVM packs the FP32 math into 421
+            # v_pk_{mul,fma,add}_f32 (with 491 more v_mov_b32 and 51 more s_nop around
+            # them), and the kernel takes 5.5% longer at 512 and 2048 tokens per rank
+            # and 2.2% at 8192 (MI308X, EP4 DeepSeek-V4.1-Flash a8w4, wq fp4,
+            # bench_mega_moe_gfx942.py, three runs each). FlyDSL 0.5.3 has no public
+            # target-feature option (no compile hint carries one): llvm.passthrough
+            # forwards the LLVM function attribute.
             value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
         ).launch(grid=(num_workgroups, 1, 1), block=(512, 1, 1), stream=stream)
 
-    launch.compile_hints["target_features"] = "-packed-fp32-ops"
     return launch
 
 
