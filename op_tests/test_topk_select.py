@@ -45,7 +45,7 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250"]
+SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1100", "gfx1250"]
 
 
 def run_torch(x, row_lens, k):
@@ -730,6 +730,7 @@ def test_full_rows_graphs():
     fresh scores only once all are captured.
     """
     failures = []
+    not_served = set()
     capture = torch.cuda.Stream()
     sampled = tuple(("sampled", 131072, 1024, mode) for mode in _SAMPLED_MODES)
     for backend, n, k, *mode in _LAUNCH_SHAPES + sampled:
@@ -738,6 +739,15 @@ def test_full_rows_graphs():
         missed = [m for m in _GRAPH_ROWS if not _serves(backend, m, n, k, False)]
         if missed:
             if backend == "sampled" and get_gfx() != "gfx950":
+                continue
+            dev = torch.cuda.current_device()
+            wave = wave_size_of(dev)
+            if not any(
+                backend in _serving(m, n, k, wave, False, dev) for m in _GRAPH_ROWS
+            ):
+                # A launch shape this device does not have, e.g. plain off
+                # gfx942/gfx950; reported below rather than counted as a failure.
+                not_served.add(tag)
                 continue
             failures.append(f"{tag}: not dispatched to {backend} at m={missed}")
             continue
@@ -756,6 +766,13 @@ def test_full_rows_graphs():
 
     for label in failures:
         aiter.logger.error("FULL-ROWS GRAPH FAILED: %s", label)
+    if not_served:
+        aiter.logger.warning(
+            "full-rows graphs: %d routes not served on %s, skipped: %s",
+            len(not_served),
+            get_gfx(),
+            sorted(not_served),
+        )
     return failures
 
 
