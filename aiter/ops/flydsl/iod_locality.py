@@ -29,10 +29,12 @@ holds B atom lu, its local scale bytes [lu KiB, lu KiB + 1 KiB) the atom's
 scales. Local granule g of domain d in a storage that starts q0 granule pairs
 into its first 2 MiB page is the storage's granule 2 g + bit,
 bit = (d ^ phase[q / 64] ^ (k >> 2) ^ (k >> 5)) & 1, q = g + q0, k = q % 64.
-A storage must start on a 64 KiB boundary; one that does not (the caching
-allocator only aligns segment starts; a tensor carved from a reused block is
-512 B aligned) is first moved to a 64 KiB aligned copy, which the caller's
-tensor is rebound to (``_aligned_copy``).
+A storage must start on a 64 KiB boundary, and the probe needs a 256 KiB
+window of its allocation on every page it touches. The caching allocator only
+aligns segment starts (a tensor carved from a reused block is 512 B aligned),
+so ``moe_shuffle_weight_scale`` shuffles into ``aligned_empty`` storage; a
+tensor that still does not fit is first moved to such a copy, which the
+caller's tensor is rebound to (``_aligned_copy``).
 
 The phase table the kernels take as ``arg_loc_phase`` holds ``ENTRY`` int32
 per (e, c): the column's first local index on each domain (-1 where it has
@@ -265,15 +267,36 @@ def _storage_unfit(t: torch.Tensor):
     return None
 
 
+def aligned_empty(shape, dtype, device=None) -> torch.Tensor:
+    """An uninitialized contiguous tensor ``place`` takes as it is: 64 KiB
+    aligned, with a probe window of its allocation on every page it touches.
+
+    The first try costs at most 64 KiB more than the tensor; when the caching
+    allocator puts it where a page lacks a window, the second is 256 KiB
+    aligned and padded to whole windows, so every page it touches has one of
+    its own bytes (at most 512 KiB more)."""
+    elem = torch.empty(0, dtype=dtype).element_size()
+    nbytes = int(np.prod(shape, dtype=np.int64)) * elem
+
+    def carve(align, size):
+        raw = torch.empty(size + align, dtype=torch.uint8, device=device)
+        off = (-raw.data_ptr()) % align
+        return raw[off : off + nbytes].view(dtype).view(shape)
+
+    out = carve(4 * GRAN, nbytes)
+    if nbytes % (2 * GRAN) == 0 and _storage_unfit(out) is not None:
+        from .kernels.iod_loc_probe import WIN
+
+        out = carve(WIN, -(-nbytes // WIN) * WIN)
+    return out
+
+
 def _aligned_copy(t: torch.Tensor) -> torch.Tensor:
-    """A copy of contiguous ``t`` (shape, dtype, device and bytes) whose
-    storage starts on a 64 KiB boundary: at most 64 KiB more than ``t``."""
-    nbytes = t.numel() * t.element_size()
-    raw = torch.empty(nbytes + 4 * GRAN, dtype=torch.uint8, device=t.device)
-    off = (-raw.data_ptr()) % (4 * GRAN)
-    out = raw[off : off + nbytes]
-    out.copy_(t.detach().reshape(-1).view(torch.uint8))
-    return out.view(t.dtype).view(t.shape)
+    """A copy of contiguous ``t`` (shape, dtype, device and bytes) in
+    ``aligned_empty`` storage."""
+    out = aligned_empty(t.shape, t.dtype, t.device)
+    out.view(-1).view(torch.uint8).copy_(t.detach().reshape(-1).view(torch.uint8))
+    return out
 
 
 def _probe(t: torch.Tensor, npass: int = 4):
