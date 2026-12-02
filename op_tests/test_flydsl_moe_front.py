@@ -81,7 +81,7 @@ def run_unfused(x, w, topk, bias, nvr, renorm, scale):
 
 
 @benchmark()
-def test_moe_router_topk(m, k, topk, split_k, case):
+def test_moe_router_topk(m, k, topk, launch, case):
     x, w, bias, nvr = make_inputs(m, E, k, case)
     renorm, scale = OPTIONS.get(case, (True, 1.0))
     ref = run_torch(x, w, topk, bias)
@@ -89,7 +89,10 @@ def test_moe_router_topk(m, k, topk, split_k, case):
         "unfused": (run_unfused, x, w, topk, bias, nvr, renorm, scale),
         "fused": (flydsl_moe_router_topk, x, w, topk, bias, renorm, scale),
     }
-    fused_kw = {"num_valid_rows": nvr, "split_k": split_k}
+    fused_kw = {"num_valid_rows": nvr}
+    if launch != "tuned":
+        split_k, waves, tile_m = (int(v) for v in launch.split("/"))
+        fused_kw.update(split_k=split_k, waves=waves, tile_m=tile_m)
     if case == "strided_out":  # the first columns of wider rows, as ATOM passes
         wide_w = torch.full((m, topk + 3), -1.0)
         wide_i = torch.full((m, topk + 3), -2, dtype=torch.int32)
@@ -104,6 +107,15 @@ def test_moe_router_topk(m, k, topk, split_k, case):
     if case == "strided_out":
         assert (wide_w[:, topk:] == -1).all() and (wide_i[:, topk:] == -2).all()
     return ret
+
+
+def tuned_row(m, k, topk, case):
+    """Whether the tuned table fuses this test shape (bias, renorm, scale 1)."""
+    if case in OPTIONS:
+        return False
+    x = torch.empty(m, k, dtype=torch.bfloat16)
+    w = torch.empty(E, k, dtype=torch.bfloat16)
+    return flydsl_moe_router_topk_supported(x, w, topk, torch.empty(E))
 
 
 def check_supported():
@@ -135,7 +147,12 @@ def main():
     ap.add_argument("-m", type=int, nargs="*", default=[1, 33, 256])
     ap.add_argument("-k", type=int, nargs="*", default=[6144])
     ap.add_argument("--topk", type=int, nargs="*", default=[1, 4, 32])
-    ap.add_argument("--split_k", type=int, nargs="*", default=[1, 2, 4, 8, 16])
+    ap.add_argument(
+        "--launch",
+        nargs="*",
+        default=["tuned", "1/1/16", "4/4/16", "16/2/16", "8/8/32", "8/4/64"],
+        help="split_k/waves/tile_m of the fused launch, or tuned (its table row)",
+    )
     ap.add_argument(
         "--case",
         nargs="*",
@@ -143,11 +160,11 @@ def main():
     )
     args = ap.parse_args()
     check_supported()
+    shapes = itertools.product(args.m, args.k, args.topk, args.launch, args.case)
     df = [
-        test_moe_router_topk(*shape)
-        for shape in itertools.product(
-            args.m, args.k, args.topk, args.split_k, args.case
-        )
+        test_moe_router_topk(m, k, topk, launch, case)
+        for m, k, topk, launch, case in shapes
+        if launch != "tuned" or tuned_row(m, k, topk, case)
     ]
     aiter.logger.info("moe_router_topk:\n%s", pd.DataFrame(df).to_markdown(index=False))
 

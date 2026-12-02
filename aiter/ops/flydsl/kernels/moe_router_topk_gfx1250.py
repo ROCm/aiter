@@ -5,29 +5,34 @@
 ``tgemm.mm(x, w)`` (bf16 logits) + ``topk_gating`` compute, with the logits
 summed in this kernel's own order:
 
-* Logits: each 16x16 (expert, token) block is ``split_k`` WMMA chains over
-  consecutive K chunks from a zero accumulator (weight as operand A, activation
-  as B), summed in split order in fp32, rounded to bf16.
+* Logits: an (expert, token) logit is the sum, in split order, of ``split_k``
+  workgroup partials; a partial is the sum, in wave order, of the workgroup's
+  ``waves`` WMMA chains over consecutive 32-wide K steps (weight as operand A,
+  activation as B), each from a zero accumulator; all fp32, rounded to bf16.
 * Top-k: as ``topk_gating_kernel_opt``: lane L holds experts L + 32i, scored
   by ``score_func`` (``SCORE_FUNCS``); selection value ``score + bias`` (NaN ->
   -inf), the reference's sorting network per lane (``EXPERT_COUNTS``), ``topk``
   wave-argmax rounds with ties to the lowest lane, the same renorm.
 
-Each 16-row tile is one cluster of ``split_k * n_groups`` (<= 16) workgroups,
-one per (K split, expert group). Partials go to a cluster-private workspace;
-after the cluster barrier (~0.1 us on MI455X, a grid barrier ~2.5 us), wave
-``w`` of member ``c`` reduces and gates row ``c + C * w``.
+Each ``tile_m``-row tile is one cluster of ``split_k * n_groups`` (<= 16)
+workgroups, one per (K split, expert group). A workgroup's waves split its K
+chunk, each covering all of the group's experts and the tile's rows (one load
+of each weight and activation fragment), and sum through LDS. The partials of
+rows below m go to a cluster-private workspace; after the cluster barrier
+(~0.1 us on MI455X, a grid barrier ~2.5 us), wave ``w`` of member ``c`` reduces
+and gates rows ``c + C * (w + waves * r)``.
 """
 
 import struct
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Int32, T
 
 from aiter.ops.flydsl.kernels import buffer_ops
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
 
 WAVE = 32
 TILE = 16
@@ -36,8 +41,8 @@ MAX_CLUSTER = 16
 LOG2E = 1.4426950408889634
 RENORM_SUM_FLOOR = 1e-20
 FLT_MIN = 1.1754943508222875e-38
-CHAINS = 1  # 16-expert slices per wave
 MAX_TOPK = WAVE  # lane k holds top-k slot k
+TILE_MS = (16, 32, 64, 128)  # tokens per cluster
 
 # Experts per lane -> topk_gating's sort_network_desc for that count (descending,
 # ties kept in place); an expert count is WAVE times a key.
@@ -60,7 +65,7 @@ SCORE_FUNCS = tuple(_SCORES)
 
 
 def router_topk_geometry(split_k: int, experts: int = 128):
-    """(expert groups, experts per workgroup, waves per workgroup, cluster size)."""
+    """(expert groups, experts per workgroup, cluster size)."""
     n_groups = min(experts // TILE, MAX_CLUSTER // split_k)
     while n_groups & (n_groups - 1):  # a power of two divides the expert slices
         n_groups -= 1
@@ -68,8 +73,7 @@ def router_topk_geometry(split_k: int, experts: int = 128):
         raise ValueError(
             f"split_k {split_k} exceeds the {MAX_CLUSTER}-workgroup cluster"
         )
-    tile_n = experts // n_groups
-    return n_groups, tile_n, tile_n // TILE, split_k * n_groups
+    return n_groups, experts // n_groups, split_k * n_groups
 
 
 def _rsrc(ptr):
@@ -92,32 +96,43 @@ def build_moe_router_topk_module(
     prefetch: int = 8,
     score_func: str = "sigmoid",
     experts: int = 128,
+    waves: int = 1,
+    tile_m: int = TILE,
 ):
     """Launcher ``(x, w, bias, num_valid_rows, ws, topk_weights, topk_ids, m,
     lda, ldo, has_nvr, stream)``; ``ldo`` is the row stride of both outputs,
-    ``ws`` holds ``ceil(m/16) * split_k * 16 * experts`` fp32."""
+    ``ws`` holds ``ceil(m/tile_m) * split_k * tile_m * experts`` fp32."""
     if score_func not in SCORE_FUNCS:
         raise ValueError(f"score_func {score_func!r} is not one of {SCORE_FUNCS}")
     if experts not in EXPERT_COUNTS:
         raise ValueError(f"{experts} experts is not one of {EXPERT_COUNTS}")
     if not 1 <= topk <= MAX_TOPK:
         raise ValueError(f"topk {topk} is not in [1, {MAX_TOPK}]")
-    if K % (split_k * WMMA_K):
-        raise ValueError(f"K {K} is not a multiple of split_k * 32")
+    if tile_m not in TILE_MS:
+        raise ValueError(f"tile_m {tile_m} is not one of {TILE_MS}")
+    if K % (split_k * waves * WMMA_K):
+        raise ValueError(f"K {K} is not a multiple of split_k * waves * 32")
     score_fn = _SCORES[score_func]
     network = _SORT_NETWORKS[experts // WAVE]
-    n_groups, _, slices, csize = router_topk_geometry(split_k, experts)
-    waves = slices // CHAINS
+    n_groups, tile_n, csize = router_topk_geometry(split_k, experts)
+    chains = tile_n // TILE  # 16-expert slices per wave
+    tsub = tile_m // TILE  # 16-token slices per wave
+    pairs = chains * tsub
     chunk = K // split_k
-    k_steps = chunk // WMMA_K
+    k_steps = chunk // (WMMA_K * waves)  # 32-wide steps per wave
     block = waves * WAVE
-    row_iters = -(-TILE // (csize * waves))
+    row_iters = -(-tile_m // (csize * waves))
     pf = min(prefetch, k_steps)
+    # Partial-sum chunks of 4 fp32 per workgroup, and per thread.
+    n_quads = pairs * WAVE * 2
+    quad_iters = -(-n_quads // block)
+    lds_bytes = waves * pairs * WAVE * 8 * 4
     scale = float(routed_scaling_factor)
     scale_tag = format(struct.unpack("<I", struct.pack("<f", scale))[0], "08x")
     name = (
         f"moe_router_topk_{score_func}_e{experts}_k{K}_s{split_k}_t{topk}"
-        f"_r{int(need_renorm)}_b{int(has_bias)}_pf{pf}_sc{scale_tag}"
+        f"_r{int(need_renorm)}_b{int(has_bias)}_pf{pf}_w{waves}_m{tile_m}"
+        f"_sc{scale_tag}"
     )
     neg_inf = float("-inf")
 
@@ -145,18 +160,21 @@ def build_moe_router_topk_module(
         c = bid % csize
         s = c // n_groups
         ng = c % n_groups
-        ntile0 = (ng * waves + wave) * CHAINS
-        tok = fx.Int32(((mt * TILE + lane16) < m).select(mt * TILE + lane16, m - 1))
+        row0 = mt * tile_m
 
         x_rsrc, w_rsrc = _rsrc(x), _rsrc(w)
         # Dword offsets of this lane's fragment rows: K [kgrp*8, +8) and
-        # [16 + kgrp*8, +8) of each 32-wide step.
-        kbase = s * chunk + kgrp * 8
-        x_dw = (tok * lda + kbase) // 2
+        # [16 + kgrp*8, +8) of each 32-wide step of this wave's K range.
+        kbase = s * chunk + wave * (k_steps * WMMA_K) + kgrp * 8
         w_dws = [
-            (((ntile0 + ch) * TILE + lane16) * K + kbase) // 2
-            for ch in range_constexpr(CHAINS)
+            ((ng * tile_n + ch * TILE + lane16) * K + kbase) // 2
+            for ch in range_constexpr(chains)
         ]
+        x_dws = []
+        for t in range_constexpr(tsub):
+            r = row0 + t * TILE + lane16
+            tok = fx.Int32((r < m).select(r, m - 1))
+            x_dws.append((tok * lda + kbase) // 2)
 
         def load_frag(rsrc, base, j):
             lo = buffer_ops.buffer_load(rsrc, base + j * 16, vec_width=4, dtype=T.i32)
@@ -170,40 +188,80 @@ def build_moe_router_topk_module(
             )
 
         def load_step(j):
-            return [load_frag(w_rsrc, wd, j) for wd in w_dws], load_frag(
-                x_rsrc, x_dw, j
-            )
+            return [load_frag(w_rsrc, wd, j) for wd in w_dws], [
+                load_frag(x_rsrc, xd, j) for xd in x_dws
+            ]
 
         wmma = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
-        accs = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(CHAINS)]
+        # accs[ch * tsub + t][i]: expert ng*tile_n + ch*16 + kgrp*8 + i of
+        # token row0 + t*16 + lane16.
+        accs = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(pairs)]
         pending = [load_step(j) for j in range_constexpr(pf)]
         for j in range_constexpr(k_steps):
             if j + pf < k_steps:
                 pending.append(load_step(j + pf))
             rocdl.sched_barrier(0)
-            wfs, xf = pending[j]
-            x_t = _rmem_vec(xf, 16, fx.BFloat16)
-            for ch in range_constexpr(CHAINS):
-                acc_t = _rmem_vec(accs[ch], 8, fx.Float32)
-                fx.gemm(wmma, acc_t, _rmem_vec(wfs[ch], 16, fx.BFloat16), x_t, acc_t)
-                accs[ch] = acc_t.load()
+            wfs, xfs = pending[j]
+            x_ts = [_rmem_vec(xf, 16, fx.BFloat16) for xf in xfs]
+            for ch in range_constexpr(chains):
+                w_t = _rmem_vec(wfs[ch], 16, fx.BFloat16)
+                for t in range_constexpr(tsub):
+                    acc_t = _rmem_vec(accs[ch * tsub + t], 8, fx.Float32)
+                    fx.gemm(wmma, acc_t, w_t, x_ts[t], acc_t)
+                    accs[ch * tsub + t] = acc_t.load()
             pending[j] = None
             rocdl.sched_barrier(0)
 
-        # acc[i]: expert ntile*16 + kgrp*8 + i of token row mt*16 + lane16.
+        # The workgroup's partial sums: quad q (4 fp32) is half q % 2 of lane
+        # (q // 2) % 32 of pair q // 64; rows at or past m are not stored.
         ws_rsrc = _rsrc(ws)
-        for ch in range_constexpr(CHAINS):
-            ws_off = (
-                ((mt * split_k + s) * TILE + lane16) * experts
-                + (ntile0 + ch) * TILE
-                + kgrp * 8
+
+        def quad_dst(p, ln, h):
+            row = (p % tsub) * TILE + ln % TILE
+            expert = ng * tile_n + (p // tsub) * TILE + (ln // TILE) * 8 + h * 4
+            off = ((mt * split_k + s) * tile_m + row) * experts + expert
+            return off, row0 + row < m
+
+        def quad(v, h):
+            return fx.Vector.from_elements(
+                [v[h * 4 + i] for i in range_constexpr(4)], fx.Float32
             )
-            accv = fx.Vector(accs[ch])
-            for half in range_constexpr(2):
-                part = fx.Vector.from_elements(
-                    [accv[half * 4 + i] for i in range_constexpr(4)], fx.Float32
-                )
-                buffer_ops.buffer_store(part, ws_rsrc, ws_off + half * 4)
+
+        if const_expr(waves == 1):
+            for p in range_constexpr(pairs):
+                accv = fx.Vector(accs[p])
+                for h in range_constexpr(2):
+                    off, ok = quad_dst(p, lane, h)
+                    if ok:
+                        buffer_ops.buffer_store(quad(accv, h), ws_rsrc, off)
+        else:
+            # Sum the waves' K ranges in wave order through LDS.
+            lds_load, lds_store = make_lds_copy_ops(128)
+            arena = fx.SharedAllocator(static=False)
+            arena.allocate(lds_bytes)
+            lds = fx.Int64(fx.ptrtoint(arena.base_ptr))
+            for p in range_constexpr(pairs):
+                accv = fx.Vector(accs[p])
+                for h in range_constexpr(2):
+                    lds_store(
+                        lds,
+                        ((wave * pairs + p) * WAVE + lane) * 32 + h * 16,
+                        quad(accv, h).bitcast(fx.Int32),
+                    )
+            gpu.barrier()
+            for i in range_constexpr(quad_iters):
+                q = tid + block * i
+                in_q = q < n_quads
+                qc = in_q.select(q, fx.Int32(0))
+                total = None
+                for wv in range_constexpr(waves):
+                    v = fx.Vector(
+                        lds_load(lds, wv * (pairs * WAVE * 32) + qc * 16)
+                    ).bitcast(fx.Float32)
+                    total = v if total is None else total + v
+                off, ok = quad_dst(qc // (2 * WAVE), (qc // 2) % WAVE, qc % 2)
+                if ok & in_q:
+                    buffer_ops.buffer_store(total, ws_rsrc, off)
         fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Release)
         cluster.cluster_barrier()
         fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Acquire)
@@ -212,11 +270,11 @@ def build_moe_router_topk_module(
         tw_rsrc, ti_rsrc = _rsrc(topk_weights), _rsrc(topk_ids)
         for rr in range_constexpr(row_iters):
             row_local = c + csize * (wave + waves * rr)
-            row = mt * TILE + row_local
-            if (row_local < TILE) & (row < m):
+            row = row0 + row_local
+            if (row_local < tile_m) & (row < m):
                 out_w, out_id = _gate_row(
                     ws_rsrc,
-                    (mt * split_k) * TILE * experts + row_local * experts,
+                    (mt * split_k) * tile_m * experts + row_local * experts,
                     bias_rsrc,
                     nvr_rsrc,
                     has_nvr,
@@ -235,7 +293,7 @@ def build_moe_router_topk_module(
                 fx.Float32(
                     buffer_ops.buffer_load(
                         ws_rsrc,
-                        ws_row + sidx * TILE * experts + lane + WAVE * i,
+                        ws_row + sidx * tile_m * experts + lane + WAVE * i,
                         vec_width=1,
                         dtype=T.f32,
                     )
@@ -340,7 +398,7 @@ def build_moe_router_topk_module(
         has_nvr: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        tiles = (m + (TILE - 1)) // TILE
+        tiles = (m + (tile_m - 1)) // tile_m
         router_topk_kernel(
             x,
             w,

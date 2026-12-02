@@ -20,7 +20,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
 )
 
-_TILE = 16
+_LAUNCH = ("split_k", "prefetch", "waves", "tile_m")
 
 
 @functools.lru_cache(maxsize=1)
@@ -32,7 +32,7 @@ def _tuned_rows() -> dict:
     key = ("cu_num", "M", "N", "K", "topk")
     return {
         (r["gfx"], *(int(r[c]) for c in key)): (
-            (int(r["split_k"]), int(r["prefetch"])) if r["fused"] == "1" else ()
+            tuple(int(r[c]) for c in _LAUNCH) if r["fused"] == "1" else ()
         )
         for r in rows
     }
@@ -40,9 +40,9 @@ def _tuned_rows() -> dict:
 
 @functools.lru_cache(maxsize=4096)
 def router_topk_config(m: int, n: int, k: int, topk: int) -> dict | None:
-    """``split_k`` / ``prefetch`` of the fused launch from the tuned table
-    (``AITER_CONFIG_MOE_ROUTER_TOPK``, padded M), or None where it has no
-    fused row for this shape on this GPU."""
+    """``split_k`` / ``prefetch`` / ``waves`` / ``tile_m`` of the fused launch
+    from the tuned table (``AITER_CONFIG_MOE_ROUTER_TOPK``, padded M), or None
+    where it has no fused row for this shape on this GPU."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from aiter.ops.gemm_op_common import find_padded_m_row
 
@@ -50,7 +50,7 @@ def router_topk_config(m: int, n: int, k: int, topk: int) -> dict | None:
     row, _ = find_padded_m_row(
         _tuned_rows(), lambda pm: (gfx, cu_num, pm, n, k, topk), m, n, k
     )
-    return {"split_k": row[0], "prefetch": row[1]} if row else None
+    return dict(zip(_LAUNCH, row)) if row else None
 
 
 def _unsupported_reason(
@@ -188,6 +188,8 @@ def flydsl_moe_router_topk(
     topk_ids: torch.Tensor | None = None,
     split_k: int | None = None,
     prefetch: int | None = None,
+    waves: int | None = None,
+    tile_m: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``topk_gating(topk_weights, topk_ids, tgemm.mm(x, w), correction_bias,
     need_renorm, routed_scaling_factor, score_func,
@@ -198,8 +200,9 @@ def flydsl_moe_router_topk(
     x is [M, K] and w [E, K], both bfloat16. The logits are summed in fp32 in
     this kernel's order and rounded to bf16, so near ties may rank otherwise
     than after ``tgemm.mm``. Raises ValueError where
-    ``flydsl_moe_router_topk_supported`` is False. ``split_k`` / ``prefetch``
-    replace the tuned launch (the tuner and op test); then no row is needed."""
+    ``flydsl_moe_router_topk_supported`` is False. ``split_k`` / ``prefetch`` /
+    ``waves`` / ``tile_m`` replace the tuned launch (the tuner and op test);
+    then no row is needed."""
     reason = _unsupported_reason(
         x,
         w,
@@ -219,6 +222,10 @@ def flydsl_moe_router_topk(
         cfg = router_topk_config(m, experts, k, topk)
         split_k = cfg["split_k"]
         prefetch = cfg["prefetch"] if prefetch is None else prefetch
+        waves = cfg["waves"] if waves is None else waves
+        tile_m = cfg["tile_m"] if tile_m is None else tile_m
+    waves = 1 if waves is None else waves
+    tile_m = 16 if tile_m is None else tile_m
     dev = x.device
     # Both outputs share one row stride: a missing one takes the given one's.
     given = topk_weights if topk_weights is not None else topk_ids
@@ -230,8 +237,10 @@ def flydsl_moe_router_topk(
         topk_ids = torch.empty((m, ldo), dtype=torch.int32, device=dev)[:, :topk]
     if m == 0:
         return topk_weights, topk_ids
-    tiles = (m + _TILE - 1) // _TILE
-    ws = torch.empty(tiles * split_k * _TILE * experts, dtype=torch.float32, device=dev)
+    tiles = (m + tile_m - 1) // tile_m
+    ws = torch.empty(
+        tiles * split_k * tile_m * experts, dtype=torch.float32, device=dev
+    )
     has_bias = correction_bias is not None
     launch = _router_launcher(
         K=k,
@@ -243,6 +252,8 @@ def flydsl_moe_router_topk(
         prefetch=8 if prefetch is None else prefetch,
         score_func=score_func,
         experts=experts,
+        waves=waves,
+        tile_m=tile_m,
     )
     with torch.cuda.device(dev):
         _run_compiled(
