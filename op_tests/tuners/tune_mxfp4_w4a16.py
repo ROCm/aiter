@@ -5,18 +5,24 @@ r"""Sweep RDNA FlyDSL MXFP4 W4A16 configs for a list of M values at fixed N and 
     python -m op_tests.tuners.tune_mxfp4_w4a16 --m 1-5 --n 34816 --k 5120 \
         --csv quark-gate-up-trials.csv
 
-The default search crosses every launch knob. Tile M/N and stage K use
-16, 32, 64, and 128. Traversal covers every
-distinct group width for the shape. Use --space to replace any axis (for
+The default exhaustive search crosses the launch knobs with one M wave
+group. Tile M/N and stage K use 16, 32, 64, and 128. Traversal covers widths
+up to eight M block rows. Use --space to replace any axis (for
 example, --space stage_k=16-256:16). CPU workers build a batch of configs
 before one GPU worker benchmarks them in search order. Use --max-trials
 to limit an invocation and reuse --csv to resume. Use --slow-cutoff to screen
 slow configs after the first timing batch and --trial-timeout to bound builds
 and benchmarks. Use --search pruned for a shape-aware strategy pass followed
-by cache tuning on finalists. --continue-from imports a
-previous CSV when continuing into a different output file. Progress requires
-tqdm in the tuning environment. --output accepts a selector JSON path named
-GEMM-MXFP4-W4A16-N=<N>-K=<K>.json.
+by cache tuning on finalists. The pruned pass rounds M up to a tile height
+between 16 and 128 and probes height 64 at M=128 outside the gate/up profile.
+It uses N tiles of at least 32 and block widths of 64 to 256 columns when
+the shape supports them. At stage K=64, it tries unrolls 1 and 2 by default.
+The strategy pass uses one M wave group and traversal width 1. The cache
+pass sweeps the bounded traversal widths for the fastest eligible finalist.
+Use --space to probe other layouts and schedules. --continue-from imports
+a previous CSV when continuing into a different output file. Progress
+requires tqdm in the tuning environment. --output accepts a selector JSON
+path named GEMM-MXFP4-W4A16-N=<N>-K=<K>.json.
 """
 
 import argparse
@@ -65,6 +71,7 @@ _GEOMETRY = {
     "left_in_registers": (True, False),
     "right_in_registers": (False, True),
 }
+_EXHAUSTIVE_GEOMETRY = _GEOMETRY | {"wave_groups_m": (1,)}
 _SCHEDULE = {
     "split_k": (1, 2, 4),
     "k_unroll": (1, 2, 4, 8, 16),
@@ -75,6 +82,7 @@ _SCHEDULE = {
     "right_cache_modifier": (0, 2, 4, 6),
 }
 _TRAVERSAL = "traversal_group_m"
+_MAX_TRAVERSAL = 8
 _WAVE_PAIRS = {(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (4, 1)}
 _LEFT_CACHE = "left_cache_modifier"
 _RIGHT_CACHE = "right_cache_modifier"
@@ -111,6 +119,23 @@ _GATE_UP_PROFILES = {
         "left_in_registers": (False,),
         "wave_groups_m": (1,),
         "wave_groups_n": (1,),
+    },
+}
+_MLP_DOWN_NK = (5120, 17408)
+_MLP_DOWN_SMALL_M = (1, 2, 4, 8, 16)
+_MLP_DOWN_COMMON = {
+    "group_tile_n": (32, 64, 128),
+    "waves_per_group_m": (1,),
+    "k_unroll": (1, 2, 4),
+}
+_MLP_DOWN_PROFILES = {
+    16: _MLP_DOWN_COMMON | {"stage_k": (32, 64), "split_k": (2, 4)},
+    32: _MLP_DOWN_COMMON | {"split_k": (2, 4)},
+    64: _MLP_DOWN_COMMON,
+    # Focus N widths and schedules for the default MLP-down pass.
+    128: {
+        "group_tile_n": (32, 64, 128),
+        "k_unroll": (1, 2, 4),
     },
 }
 _BOOL_FIELDS = {f.name for f in fields(MXFP4W4A16Config) if f.type is bool}
@@ -168,11 +193,14 @@ def _parse_space(overrides):
     return axes
 
 
-def _traversal_widths(m, config, override):
-    block_m = config.group_tile_m * config.wave_groups_m
-    blocks_m = (m + block_m - 1) // block_m
-    # The kernel clamps larger traversal widths to blocks_m.
-    return override if override is not None else range(1, blocks_m + 1)
+def _traversal_widths(shape, config, override=None):
+    if override is not None:
+        return override
+    m, n, _ = shape
+    if n <= config.group_tile_n * config.wave_groups_n:
+        return range(1, 2)
+    blocks_m = _ceildiv(m, config.group_tile_m * config.wave_groups_m)
+    return range(1, min(_MAX_TRAVERSAL, blocks_m) + 1)
 
 
 def _legal_geometries(shape, geometry, traversal):
@@ -182,7 +210,7 @@ def _legal_geometries(shape, geometry, traversal):
             validate_config(config, shape)
         except ValueError:
             continue
-        yield config, _traversal_widths(shape[0], config, traversal)
+        yield config, _traversal_widths(shape, config, traversal)
 
 
 def _configs(geometries, schedule):
@@ -199,23 +227,33 @@ def _pruned_strategies(shape, axes):
     m, n, k = shape
     gate_up = (n, k) == _GATE_UP_NK
     small_gate_up = gate_up and m <= 8
+    mlp_down = (n, k) == _MLP_DOWN_NK
+    small_mlp_down = mlp_down and m in _MLP_DOWN_SMALL_M
     profile = _GATE_UP_PROFILES.get(min(m, 256), {}) if gate_up else {}
+    if mlp_down and (m != 128 or not axes):
+        profile = _MLP_DOWN_PROFILES.get(16 if small_mlp_down else m, {})
+        if m == 8:
+            profile = profile | {"group_tile_n": (32, 64, 128, 256)}
     waves = {(1, 4), (2, 2)} if gate_up and m >= 256 else _WAVE_PAIRS
     geometry = _GEOMETRY | {
         "group_tile_n": (32, 64, 128, 256) if small_gate_up else (16, 32, 64, 128, 256),
         "stage_k": (16, 32, 64),
         "waves_per_group_m": (1, 2, 4),
         "waves_per_group_n": (1, 2, 4),
+        "wave_groups_m": axes.get("wave_groups_m", (1,)),
         "right_in_registers": (False,),
     }
-    if profile:
-        geometry["group_tile_m"] = (min(m, 128),)
-        geometry.update(
-            {name: values for name, values in profile.items() if name in geometry}
-        )
+    geometry.update(
+        {name: values for name, values in profile.items() if name in geometry}
+    )
     for field, extent in zip(("group_tile_m", "group_tile_n", "stage_k"), shape):
         cap = max(16, 1 << (extent - 1).bit_length())
         geometry[field] = tuple(tile for tile in geometry[field] if tile <= cap)
+    if "group_tile_m" not in axes:
+        tile_m = geometry["group_tile_m"][-1]
+        geometry["group_tile_m"] = (
+            (tile_m, tile_m // 2) if m == 128 and not gate_up else (tile_m,)
+        )
     for field, values in geometry.items():
         if field in axes:
             geometry[field] = tuple(value for value in values if value in axes[field])
@@ -223,15 +261,28 @@ def _pruned_strategies(shape, axes):
     left = axes.get(_LEFT_CACHE, (0, 2))
     right = axes.get(_RIGHT_CACHE, (0, 2, 4))
     baseline_a = 0 if 0 in left else left[0]
-    baseline_b = tuple(v for v in ((0,) if small_gate_up else (0, 2)) if v in right)
+    baseline_b = tuple(
+        v for v in ((0,) if small_gate_up or small_mlp_down else (0, 2)) if v in right
+    )
     default_unroll = profile.get("k_unroll", (1, 2, 4, 8))
     unroll = [v for v in default_unroll if v in axes.get("k_unroll", default_unroll)]
+    deep_stage_unroll = unroll if "k_unroll" in axes else [v for v in unroll if v <= 2]
     default_splits = profile.get("split_k", _SCHEDULE["split_k"])
     splits = [v for v in axes.get("split_k", default_splits) if v in default_splits]
+    widths = axes.get(_TRAVERSAL, (1,))
     for config, _ in _legal_geometries(shape, geometry, None):
         # Keep probes at alternate widths to catch ranking changes as M grows.
         width_probe = gate_up and m >= 1024 and config.group_tile_n != 128
         large_core = gate_up and m >= 2048 and config.group_tile_n == 128
+        # Only this width-256 layout came within 5% of a completed MLP-down winner.
+        wide_mlp_probe = small_mlp_down and config.group_tile_n == 256
+        if wide_mlp_probe and (
+            config.waves_per_group_n != 4
+            or config.wave_groups_n != 1
+            or config.stage_k != 32
+            or not config.left_in_registers
+        ):
+            continue
         if width_probe and config.stage_k == 16:
             continue
         if (
@@ -241,15 +292,10 @@ def _pruned_strategies(shape, axes):
             or config.wave_groups_n > _ceildiv(n, config.group_tile_n)
         ):
             continue
-        rows = _ceildiv(m, config.group_tile_m * config.wave_groups_m)
-        cols = _ceildiv(n, config.group_tile_n * config.wave_groups_n)
-        widths = (1, min(4, rows)) if rows > 1 and cols > 1 else (1,)
-        widths = tuple(
-            width for width in widths if width in axes.get(_TRAVERSAL, widths)
-        )
         stages = _ceildiv(k, config.stage_k)
+        stage_unroll = deep_stage_unroll if config.stage_k == 64 else unroll
         for split in splits:
-            if width_probe and split != 1:
+            if (width_probe and split != 1) or (wide_mlp_probe and split != 4):
                 continue
             if large_core and split != 1 and config.stage_k != 64:
                 continue
@@ -259,13 +305,15 @@ def _pruned_strategies(shape, axes):
             ):
                 continue
             # Any unroll beyond these steps leaves only the unrolled tail.
-            unrolls = [value for value in unroll if value < slots]
-            unrolls.extend([value for value in unroll if value >= slots][:1])
+            unrolls = [value for value in stage_unroll if value < slots]
+            unrolls.extend([value for value in stage_unroll if value >= slots][:1])
             for width, unroll_k, cache_b in product(
                 widths, unrolls, baseline_b or right[:1]
             ):
                 schedule_probe = large_core and (split != 1 or config.stage_k == 16)
                 if (width_probe or schedule_probe) and unroll_k != 1:
+                    continue
+                if wide_mlp_probe and unroll_k != 2:
                     continue
                 yield replace(
                     config,
@@ -277,7 +325,7 @@ def _pruned_strategies(shape, axes):
                 )
 
 
-def _cache_candidates(strategies, history, args):
+def _cache_candidates(shape, strategies, history, args):
     ranked = sorted(
         (config for config in strategies if history.get(config) is not None),
         key=history.__getitem__,
@@ -297,19 +345,42 @@ def _cache_candidates(strategies, history, args):
         )
         for layout in layouts:
             leaders.setdefault(layout, config)
-    finalists = islice(
-        dict.fromkeys((*leaders.values(), *ranked)), args.cache_finalists
+    finalists = list(
+        islice(dict.fromkeys((*leaders.values(), *ranked)), args.cache_finalists)
     )
     left = args.axes.get(_LEFT_CACHE, (0, 2))
     right = args.axes.get(_RIGHT_CACHE, (0, 2, 4))
-    return [
+    cache = [
         replace(config, left_cache_modifier=a, right_cache_modifier=b)
         for config, a, b in product(finalists, left, right)
     ]
+    if _TRAVERSAL not in args.axes:
+        for config in finalists:
+            widths = _traversal_widths(shape, config)
+            if len(widths) > 1:
+                cache.extend(
+                    replace(
+                        config,
+                        traversal_group_m=width,
+                        left_cache_modifier=a,
+                        right_cache_modifier=b,
+                    )
+                    for width, a, b in product(widths[1:], left, right)
+                )
+                break
+    return list(dict.fromkeys(cache))
 
 
 def _pruned_phases(shape, history, args, identity):
     strategies = list(_pruned_strategies(shape, args.axes))
+    if not {"group_tile_n", "wave_groups_n"} & args.axes.keys():
+        # Preserve the base grid if the shape admits no layout in the N band.
+        strategies = [
+            config
+            for config in strategies
+            if config.group_tile_n >= 32
+            and 64 <= config.group_tile_n * config.wave_groups_n <= 256
+        ] or strategies
     if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
         incumbent = gemm.select_mxfp4_w4a16_config(
             identity["gfx"], *shape, int(identity["cu_count"])
@@ -324,8 +395,26 @@ def _pruned_phases(shape, history, args, identity):
                 abs(config.group_tile_n - incumbent.group_tile_n),
             )
         )
+    elif shape == (128, *_MLP_DOWN_NK) and not args.axes:
+        incumbent = gemm.select_mxfp4_w4a16_config(
+            identity["gfx"], *shape, int(identity["cu_count"])
+        )
+        measured = (config for config, latency in history.items() if latency is not None)
+        leader = min(measured, key=history.__getitem__, default=incumbent)
+        strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
+    deferred = []
+    if not args.axes:
+        # An incumbent from a previous sweep may use grouped traversal.
+        deferred = [
+            config
+            for config in strategies
+            if config.traversal_group_m != 1 or config.wave_groups_m != 1
+        ]
+    if deferred:
+        strategies = [config for config in strategies if config not in deferred]
     yield "strategy", len(strategies), strategies, _phase_summary(strategies, history)
-    cache = _cache_candidates(strategies, history, args)
+    cache = _cache_candidates(shape, strategies, history, args)
+    cache.extend(config for config in deferred if config not in cache)
     if cache:
         yield "cache", len(cache), cache, _phase_summary(cache, history)
 
@@ -827,7 +916,9 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
     new_trials = 0
     failed = False
     pruned = args.search == "pruned"
-    geometry = _GEOMETRY | {key: args.axes[key] for key in _GEOMETRY.keys() & args.axes}
+    geometry = _EXHAUSTIVE_GEOMETRY | {
+        key: args.axes[key] for key in _GEOMETRY.keys() & args.axes
+    }
     schedule = _SCHEDULE | {key: args.axes[key] for key in _SCHEDULE.keys() & args.axes}
     schedules_per_width = math.prod(map(len, schedule.values()))
 
@@ -1070,7 +1161,9 @@ def _parse_args():
     if not math.isfinite(args.trial_timeout) or args.trial_timeout < 0:
         parser.error("--trial-timeout must be finite and non-negative")
     if args.slow_cutoff:
-        search_space = _GEOMETRY | _SCHEDULE | args.axes
+        search_space = _EXHAUSTIVE_GEOMETRY | _SCHEDULE | {
+            _TRAVERSAL: _MAX_TRAVERSAL
+        } | args.axes
         if args.search == "pruned":
             search_space = {
                 "policy": "pruned-v1",
