@@ -49,7 +49,7 @@ and FP8 weights with 32x32 scales (DeepSeek-V4.1). It outputs BF16. It needs
 the TN layout and a K that is a multiple of 32 after the TP split. DeepSeek-V4
 Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
 
-### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
+### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`, `batched_gemm_bf16`)
 
 | Field     | Type   | Description |
 |----------|--------|-------------|
