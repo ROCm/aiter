@@ -11,10 +11,11 @@ from op_tests.op_benchmarks.triton.bench_fused_gemm_commons import (
     run_fused_benchmark,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_caller_name_no_ext,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.gemm.basic.test_gemm_a16w16 import (
     generate_gemm_a16w16_inputs,
@@ -29,7 +30,15 @@ kernel_label = "fused_gemm_afp4wfp4_a16w16"
 shape = "(N4=512, N16=256, K=7168)"
 
 
-def bench_fn(M: int, N4: int, N16: int, K: int, metric: str, **kwargs):
+def bench_fn(
+    bencher: RotatingBufferBench,
+    M: int,
+    N4: int,
+    N16: int,
+    K: int,
+    metric: str,
+    **kwargs,
+):
     """
     Single-shape timing of the fused AFP4WFP4 + A16W16 kernel via its public wrapper.
 
@@ -85,11 +94,8 @@ def bench_fn(M: int, N4: int, N16: int, K: int, metric: str, **kwargs):
     # (x, weight, bias, out_dtype, y)
     _out_vals_keys_bf16 = ["x_bf16", "w_bf16", "_", "_", "y_bf16"]
 
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen_fp4, _p_gen_bf16],
-        [_out_vals_keys_fp4, _out_vals_keys_bf16],
-        target_mb=256,
-        min_pool_len=4,
+    rot_bufs = bencher.build_pool(
+        [_p_gen_fp4, _p_gen_bf16], [_out_vals_keys_fp4, _out_vals_keys_bf16]
     )
 
     kernel_fn = functools.partial(
@@ -97,20 +103,23 @@ def bench_fn(M: int, N4: int, N16: int, K: int, metric: str, **kwargs):
     )
 
     flops = 2.0 * M * (N4 + N16) * K  # summed across the two fused outputs
-    # bytes moved, summed as numel() * element_size() per tensor.
+    # bytes moved, derived from M/N4/N16/K. x_fp4/w_fp4 are e2m1, packed two
+    # values per byte (K // 2 wide); the mx scale tensors keep their own numel
+    # (one scale per 32 K-elements, which doesn't reduce to a clean M/N/K
+    # product).
     buf0 = rot_bufs[0]
     mem = (
-        buf0["x_fp4"].numel() * buf0["x_fp4"].element_size()
-        + buf0["w_fp4"].numel() * buf0["w_fp4"].element_size()
+        (M * K // 2) * buf0["x_fp4"].element_size()
+        + (N4 * K // 2) * buf0["w_fp4"].element_size()
         + buf0["x_fp4_scale"].numel() * buf0["x_fp4_scale"].element_size()
         + buf0["w_fp4_scale"].numel() * buf0["w_fp4_scale"].element_size()
-        + buf0["x_bf16"].numel() * buf0["x_bf16"].element_size()
-        + buf0["w_bf16"].numel() * buf0["w_bf16"].element_size()
-        + buf0["y_fp4"].numel() * buf0["y_fp4"].element_size()
-        + buf0["y_bf16"].numel() * buf0["y_bf16"].element_size()
+        + (M * K) * buf0["x_bf16"].element_size()
+        + (N16 * K) * buf0["w_bf16"].element_size()
+        + (M * N4) * buf0["y_fp4"].element_size()
+        + (M * N16) * buf0["y_bf16"].element_size()
     )
 
-    ms = do_bench_aiter_triton(kernel_fn, rot_bufs)
+    ms = bencher.bench(kernel_fn)
 
     return metric_to_scalar(metric, ms, flops, mem)
 

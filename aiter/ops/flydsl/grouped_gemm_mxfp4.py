@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import os
 
+import flydsl.expr as fx
 import torch
 
 from .kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from .kernels.tensor_shim import ptr_arg
+from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)
 _SUPPORTED_CLUSTER_N = (1, 2, 3, 4)
@@ -97,6 +98,9 @@ def _select_num_waves_per_tensor_tdm(csv_num_waves: int) -> int:
     return num_waves
 
 
+_BIAS_MODE = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
+
+
 def flydsl_grouped_gemm_a8w4_masked(
     out,
     a,
@@ -117,6 +121,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     num_buffers=3,
     out_is_f16=0,
     a_is_fp4=0,
+    a_preshuffled=0,
     stage1_act=0,
     bias=None,
     swiglu_limit=7.0,
@@ -134,6 +139,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     stage2_scatter: Stage2ScatterContext | None = None,
     ep_destination_stride=0,
     ep_row_map=None,
+    post_gemm2_rmsnorm=False,
     situ_beta=1.0,
     situ_linear_beta=1.0,
     row_major_ascale=0,
@@ -141,29 +147,91 @@ def flydsl_grouped_gemm_a8w4_masked(
     a_scale_row_stride_bytes=0,
     persistent_workers=0,
     rolled_drain=0,
+    gemm_stage=None,
+    m_align=0,
+    k_waves=1,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
     A positive persistent_workers bounds the grid independently of the routing
     buffer capacity. Workers traverse the live device-side tile range.
+    Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
+    innermost 32 FP4 values packed into 16 bytes.
     """
-    from .kernels.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+    if a_preshuffled and row_major_ascale:
+        raise ValueError("A-preshuffled GEMM requires M16K4 activation scales")
+    if a_preshuffled and not a_is_fp4:
+        raise ValueError("preshuffled A requires MXFP4 activations")
+    if a_preshuffled and (
+        K % 128
+        or contiguous_m % 16
+        or tile_m % 16
+        or tile_k % 128
+        or a_row_stride_bytes
+    ):
+        raise ValueError(
+            "preshuffled A requires M and tile_m divisible by 16, K and "
+            "tile_k divisible by 128, and no padded A row stride"
+        )
+    if a_preshuffled and stage1_quant_out and (N % 256 or tile_n % 64):
+        raise ValueError(
+            "preshuffled MXFP4 quant output requires N divisible by 256 "
+            "and tile_n divisible by 64"
+        )
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep,
+    )
 
     if stream is None:
-        stream = torch.cuda.current_stream()
+        stream = current_stream_arg()
+    if isinstance(stream, torch.cuda.Stream):
+        # Not the launcher's last argument, where the AOT cache would convert
+        # a torch stream itself.
+        stream = fx.Stream(stream)
     if stage1_act == 3:
         if float(situ_beta) <= 0.0:
             raise ValueError(f"situ_beta must be > 0, got {situ_beta!r}")
         if float(situ_linear_beta) <= 0.0:
             raise ValueError(f"situ_linear_beta must be > 0, got {situ_linear_beta!r}")
-    num_buffers = min(num_buffers, max(1, K // tile_k))
-    has_bias = 1 if bias is not None else 0
+    k_tiles = (K + tile_k - 1) // tile_k
+    k_waves = int(k_waves)
+    if k_waves < 1:
+        raise ValueError(f"k_waves (CSV split_k1/split_k2) must be >= 1, got {k_waves}")
+    if k_waves > 1:
+        # Each wave group runs the full pipeline on its own K slice, so the
+        # slices must be whole and equal; an EP scatter epilogue cannot be split.
+        if K % tile_k or k_tiles % k_waves:
+            raise ValueError(
+                f"k_waves={k_waves} must evenly split the K tiles "
+                f"(K={K}, tile_k={tile_k}, {k_tiles} tiles)"
+            )
+        if stage2_scatter is not None:
+            raise ValueError(f"k_waves={k_waves} does not support the EP scatter")
+    num_buffers = min(num_buffers, max(1, k_tiles // k_waves))
+    if bias is None:
+        has_bias = 0
+    elif bias.dtype in _BIAS_MODE:
+        has_bias = _BIAS_MODE[bias.dtype]
+    else:
+        raise TypeError(f"bias must be bf16, fp32 or fp16, got {bias.dtype}")
     bias_ptr = ptr_arg(bias) if bias is not None else ptr_arg(a)
-    quant_scale_tensor = out if quant_scale is None else quant_scale.view(torch.uint8)
+    # These arguments only supply base addresses. Pass pointers below so large
+    # buffers do not cross the C ABI with signed 32-bit tensor dimensions.
+    quant_scale_tensor = out if quant_scale is None else quant_scale
+    out_dtype = fx.Float16 if out_is_f16 else fx.BFloat16
+    if stage1_quant_out:
+        out_dtype = fx.Uint8
     n_tiles = (N + tile_n - 1) // tile_n
     cluster_n = _select_cluster_n(n_tiles, cluster_n)
-    cluster_m = _select_cluster_m(cluster_m, cluster_n, stage1_act)
-    stage = 1 if stage1_act else 2
+    stage = (1 if stage1_act else 2) if gemm_stage is None else gemm_stage
+    if stage not in (1, 2):
+        raise ValueError("gemm_stage must be 1 or 2")
+    cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
+    if m_align:
+        # A tile skipped for starting in an expert's padding never reaches the
+        # M-cluster barrier its peers wait in; cluster_m only buys B multicast.
+        cluster_m = 1
     persistent_workers = int(
         os.environ.get(
             f"AITER_FLYDSL_PERSISTENT_WORKERS{stage}",
@@ -182,6 +250,16 @@ def flydsl_grouped_gemm_a8w4_masked(
         persistent_workers = (
             (persistent_workers + cluster_n - 1) // cluster_n * cluster_n
         )
+    # k_waves owns the grid: no clusters, no persistent workers, no As prologue.
+    # Reject a config that asks for them rather than dropping them.
+    if k_waves > 1 and (
+        cluster_n > 1 or cluster_m > 1 or persistent_workers or tdm_as_in_prologue
+    ):
+        raise ValueError(
+            f"k_waves={k_waves} needs a plain grid, got cluster_n={cluster_n} "
+            f"cluster_m={cluster_m} persistent_workers={persistent_workers} "
+            f"tdm_as_in_prologue={tdm_as_in_prologue}"
+        )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
@@ -192,6 +270,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"(N={N}, tile_n={tile_n}) to be an exact multiple"
         )
     enable_ep_scatter = stage2_scatter is not None
+    if post_gemm2_rmsnorm and not enable_ep_scatter:
+        raise ValueError("post_gemm2_rmsnorm requires the MegaMoE stage2 scatter")
     if enable_ep_scatter and stage2_scatter.combine_quant_bits:
         # N is the payload plane's length and so the scale plane's base, which
         # has to land on a cache line; fp4 packs two elements to the byte and
@@ -205,60 +285,80 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
     ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
-    launch_gemm_a8w4_tdm(
-        out,
+    # Constexpr launch arguments: the AOT cache compares them by value, where
+    # True and 1 differ, so each has one type whatever the caller passed.
+    gemm_spec = (
+        int(K),
+        int(tile_m),
+        int(tile_n),
+        int(tile_k),
+        int(m_warp),
+        int(n_warp),
+        int(out_is_f16),
+        int(num_buffers),
+        int(a_is_fp4),
+    )
+    route_spec = (int(n_experts), int(stage1_act), int(has_bias))
+    quant_spec = (int(stage1_quant_out), int(quant_wmma_rep))
+    tdm_spec = (
+        int(cluster_n),
+        int(cluster_m),
+        int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+        int(waves_per_tensor_tdm),
+        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        int(_select_tdm_b_th(tdm_b_th)),
+    )
+    ep_spec = (
+        int(enable_ep_scatter),
+        int(stage2_scatter.arena_handle) if enable_ep_scatter else 0,
+        int(stage2_scatter.combine_input_offset) if enable_ep_scatter else 0,
+        int(stage2_scatter.slot_stride_bytes) if enable_ep_scatter else 0,
+        int(ep_destination_stride),
+        int(stage2_scatter.world_size) if enable_ep_scatter else 0,
+        int(stage2_scatter.combine_quant_bits) if enable_ep_scatter else 0,
+    )
+    layout_spec = (
+        int(row_major_ascale),
+        int(a_row_stride_bytes),
+        int(a_scale_row_stride_bytes),
+        int(lds_soa_load_interleave),
+        int(persistent_workers),
+        int(rolled_drain),
+        int(a_preshuffled),
+        int(m_align),
+        int(k_waves),
+        int(bool(post_gemm2_rmsnorm)),
+    )
+    _run_compiled(
+        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+        ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
-        a_scales.view(torch.int32),
-        w_scales.view(torch.int32),
+        ptr_arg(a_scales, fx.Int32),
+        ptr_arg(w_scales, fx.Int32),
         contiguous_m,
         stream,
         N,
-        K,
-        tile_m,
-        tile_n,
-        tile_k,
-        m_warp,
-        n_warp,
-        out_is_f16,
-        num_buffers,
-        a_is_fp4,
+        *gemm_spec,
         ptr_arg(m_tile_map),
-        n_experts,
-        stage1_act,
-        has_bias,
+        *route_spec,
         bias_ptr,
         float(swiglu_limit),
-        stage1_quant_out,
-        quant_wmma_rep,
-        quant_scale_tensor,
-        cluster_n,
-        cluster_m,
-        _select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch),
-        waves_per_tensor_tdm,
-        _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue),
-        _select_tdm_b_th(tdm_b_th),
-        enable_ep_scatter=int(enable_ep_scatter),
-        ep_arena_handle=(int(stage2_scatter.arena_handle) if enable_ep_scatter else 0),
-        ep_combine_input_offset=(
-            int(stage2_scatter.combine_input_offset) if enable_ep_scatter else 0
+        *quant_spec,
+        ptr_arg(quant_scale_tensor),
+        *tdm_spec,
+        *ep_spec,
+        ptr_arg(ep_row_map_tensor, fx.Int32),
+        float(situ_beta),
+        float(situ_linear_beta),
+        *layout_spec,
+        specialization_key=(
+            gemm_spec,
+            route_spec,
+            quant_spec,
+            tdm_spec,
+            ep_spec,
+            layout_spec,
         ),
-        ep_slot_stride_bytes=(
-            int(stage2_scatter.slot_stride_bytes) if enable_ep_scatter else 0
-        ),
-        ep_destination_stride=int(ep_destination_stride),
-        ep_world_size=int(stage2_scatter.world_size) if enable_ep_scatter else 0,
-        ep_quant_bits=(
-            int(stage2_scatter.combine_quant_bits) if enable_ep_scatter else 0
-        ),
-        arg_ep_row_map=ep_row_map_tensor,
-        f32_situ_beta=float(situ_beta),
-        f32_situ_linear_beta=float(situ_linear_beta),
-        row_major_ascale=int(row_major_ascale),
-        a_row_stride_bytes=int(a_row_stride_bytes),
-        a_scale_row_stride_bytes=int(a_scale_row_stride_bytes),
-        lds_soa_load_interleave=int(lds_soa_load_interleave),
-        persistent_workers=persistent_workers,
-        rolled_drain=rolled_drain,
     )
     return out

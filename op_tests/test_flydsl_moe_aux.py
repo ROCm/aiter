@@ -26,6 +26,7 @@ capture-time allocation, stable pointers) is a correctness property.
 import argparse
 import itertools
 
+import flydsl.expr as fx
 import pandas as pd
 import torch
 
@@ -35,6 +36,7 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     _build_g2l_lut,
     _grouped_a8w4_preshuffle_e8m0_scale,
 )
+from aiter.ops.flydsl.herd_topk import herd_route_psum
 from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
     build_moe_contiguous_psum_module,
     build_moe_contiguous_psum_remap_ep_module,
@@ -43,6 +45,7 @@ from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
 )
 from aiter.ops.flydsl.kernels.moe_g2l_lut import build_moe_g2l_lut_module
 from aiter.ops.flydsl.kernels.moe_gather_reduce import build_moe_gather_reduce_module
+from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
 from aiter.ops.flydsl.kernels.moe_route_maps import (
     DROPPED_ROUTE_ROW,
     build_moe_route_g2l_fused_module,
@@ -57,6 +60,7 @@ from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
 from aiter.ops.flydsl.kernels.moe_scatter_copy_token import (
     build_moe_scatter_copy_token_module,
 )
+from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import rmsnorm_flydsl_out
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -118,6 +122,23 @@ def run_torch_scatter_copy(src, dst, dst_src):
     keep = dst_src >= 0
     out[keep] = src[dst_src[keep].long()]
     return out
+
+
+def run_torch_herd_drop(cand_ids, cand_scores, E, scale):
+    tokens, kp1 = cand_ids.shape
+    pop = torch.bincount(cand_ids.reshape(-1).long(), minlength=E)
+    order = torch.argsort(cand_ids, dim=1)
+    ids, scores = cand_ids.gather(1, order), cand_scores.gather(1, order)
+    cp = pop[ids.long()]
+    least = cp == cp.min(1, keepdim=True).values
+    s = torch.where(least, scores, torch.full_like(scores, float("inf")))
+    least &= s == s.min(1, keepdim=True).values
+    cols = torch.arange(kp1).expand(tokens, kp1)
+    drop = torch.where(least, cols, torch.full_like(cols, kp1)).min(1).values
+    keep = cols != drop[:, None]
+    kept_ids = ids[keep].reshape(tokens, kp1 - 1)
+    kept = scores[keep].reshape(tokens, kp1 - 1)
+    return kept_ids, kept / kept.sum(1, keepdim=True).clamp_min(1e-20) * scale
 
 
 def run_torch_gather_reduce(grouped, rmap, w, dtype):
@@ -302,6 +323,7 @@ def test_psum_remap(numel, E, tile_m):
     rows0[::101] = -1  # DROPPED_ROUTE_ROW must be left untouched
     masked = counts.clone()
     nvr = torch.tensor([numel], dtype=I32)
+    null_row_to_token = torch.empty(0, dtype=I32)
 
     ref_starts = run_torch_psum(masked, tile_m)[0]
     keep = rows0.cpu() >= 0
@@ -326,6 +348,8 @@ def test_psum_remap(numel, E, tile_m):
             route_max_m,
             tile_m,
             ptr_arg(nvr),
+            ptr_arg(null_row_to_token),
+            1,  # topk, unused while row_to_token is null.
             stream=torch.cuda.current_stream().cuda_stream,
         )
 
@@ -395,6 +419,7 @@ def test_psum_remap_ep(numel, E, tile_m, topk):
 
     masked = counts.clone()
     nvr = torch.tensor([numel], dtype=I32)
+    null_row_to_token = torch.empty(0, dtype=I32)
     gather_w = (torch.rand(numel) * 2 - 1).to(torch.bfloat16)
     tis = torch.randint(0, max_tok * 4, (tokens,), dtype=I32)
     cap_rows = E * route_max_m
@@ -443,6 +468,7 @@ def test_psum_remap_ep(numel, E, tile_m, topk):
             topk,
             max_tok,
             slot_stride,
+            ptr_arg(null_row_to_token),
             stream=torch.cuda.current_stream().cuda_stream,
         )
 
@@ -532,7 +558,7 @@ def test_route_g2l(numel, E_global, n_buckets, variant, w_dtype):
     # keeps the pre-ep_rowmap signature. Null tensor hoisted out of fn() so nothing
     # allocates under CUDA-graph capture.
     _ep_null = torch.empty(0, dtype=I32)
-    _ep_tail = (ptr_arg(_ep_null), 0) if variant == "lds" else ()
+    _ep_tail = (ptr_arg(_ep_null), 0, ptr_arg(_ep_null), 0) if variant == "lds" else ()
 
     def fn():
         launch(
@@ -630,22 +656,28 @@ def test_scatter_copy_token(num_dst, row_bytes):
 
 
 @benchmark()
-def test_gather_reduce(tokens, model_dim, topk, vec_dwords, dtype):
-    """Weighted gather-reduce epilogue: out[t] = sum_k w(t,k) * grouped[row(t,k)]."""
+def test_gather_reduce(
+    tokens, model_dim, topk, vec_dwords, dtype, w_dtype, addend_scale=None
+):
+    """Weighted gather-reduce epilogue: out[t] = sum_k w(t,k) * grouped[row(t,k)].
+    With addend_scale, out = out * addend_scale + addend in the same pass: the
+    bytes of the plain reduce followed by those two torch ops."""
     out_dtype = "bf16" if dtype == torch.bfloat16 else "f16"
     launch = build_moe_gather_reduce_module(
-        model_dim, topk, out_dtype, 1, vec_dwords, "f32"
+        model_dim, topk, out_dtype, 1, vec_dwords, w_dtype, addend_scale
     )
+    wdt = {"f32": torch.float32, "bf16": torch.bfloat16, "f16": torch.float16}[w_dtype]
     rows_total = max(64, tokens * topk)
     grouped = (torch.randn(rows_total, model_dim) * 0.5).to(dtype)
     rmap = torch.randint(0, rows_total, (tokens, topk), dtype=I32)
     rmap[0, 0] = -1  # DROPPED_ROUTE_ROW must contribute nothing
-    w = torch.rand(tokens, topk, dtype=torch.float32)
+    w = torch.rand(tokens, topk, dtype=torch.float32).to(wdt)
     nvt = torch.tensor([tokens], dtype=I32)
     ref = run_torch_gather_reduce(grouped, rmap, w, dtype)
     out = torch.full((tokens, model_dim), 7.0, dtype=dtype)
+    addend = torch.empty(0)  # no addend: null pointer
 
-    def fn():
+    def fn(launch=launch):
         launch(
             ptr_arg(grouped),
             ptr_arg(rmap),
@@ -654,12 +686,29 @@ def test_gather_reduce(tokens, model_dim, topk, vec_dwords, dtype):
             tokens,
             rows_total * (model_dim // 2),
             ptr_arg(nvt),
+            ptr_arg(addend),
             stream=torch.cuda.current_stream().cuda_stream,
         )
 
+    if addend_scale is not None:
+        fn(
+            build_moe_gather_reduce_module(
+                model_dim, topk, out_dtype, 1, vec_dwords, w_dtype
+            )
+        )
+        ref = out.clone()
+        addend = (torch.randn(tokens, model_dim) * 0.5).to(dtype)
+        ref = ref * addend_scale + addend
+        fn()
+        assert torch.equal(
+            out.view(torch.int16), ref.view(torch.int16)
+        ), f"gather_reduce addend x{addend_scale}: not the bytes of the torch ops"
+
     esz = grouped.element_size()
     # topk source rows read + one row written per token, plus the (t,k) maps
-    nbytes = tokens * (topk * model_dim + model_dim) * esz + tokens * topk * 8
+    nbytes = tokens * (topk * model_dim + model_dim) * esz + tokens * topk * (
+        rmap.element_size() + w.element_size()
+    )
     flops = tokens * topk * model_dim * 2  # one multiply-add per contribution
     ret = {"gfx": get_gfx()}
     # eager vs graph replay are the two candidates: on the decode path these
@@ -675,6 +724,190 @@ def test_gather_reduce(tokens, model_dim, topk, vec_dwords, dtype):
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
+    return ret
+
+
+@benchmark()
+def test_mega_combine_post_rmsnorm(tokens, model_dim, topk, zero_centered=False):
+    """Post-GEMM2 RMSNorm followed by MegaMoE's weighted slot reduction."""
+    # Deferred because these gfx1250 modules import MORI
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.combine import (
+        CHUNK_ELEMS,
+        _make_combine_fused_reduce,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import _WAVE_SIZE
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+        _combine_tile,
+    )
+
+    eps = 1e-6
+    # MegaMoE's peer-addressable combine arena gives each BF16 route row a
+    # power-of-two pitch. Keep that padding here so the RMSNorm benchmark covers
+    # the strided input used by the real pipeline.
+    slot_stride = 1 << (model_dim - 1).bit_length()
+    slot_storage = torch.randn(tokens * topk, slot_stride, dtype=torch.bfloat16) * 0.5
+    slots = slot_storage[:, :model_dim].view(tokens, topk, model_dim)
+    route_weights = torch.rand(tokens, topk, dtype=torch.float32)
+    route_weights /= route_weights.sum(dim=1, keepdim=True)
+    center = 1.0 if zero_centered else 0.0
+    rms_weight = torch.linspace(
+        0.5 - center, 1.5 - center, model_dim, dtype=torch.bfloat16
+    )
+    # changed to bf16 to match torch reference
+    scaled = (slots.float() * (rms_weight.float() + center)).bfloat16().float()
+    ref_slots = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + eps)
+    ref = (ref_slots * route_weights[..., None]).sum(dim=1).to(torch.bfloat16)
+
+    normalized = torch.empty_like(slots).view(tokens * topk, model_dim)
+    out = torch.empty((tokens, model_dim), dtype=torch.bfloat16)
+    toks_per_block, chunks_per_iter = _combine_tile(
+        topk=topk,
+        hidden_dim=model_dim,
+        quant_bits=0,
+    )
+    lanes = toks_per_block * chunks_per_iter * CHUNK_ELEMS // 16
+    combine = _make_combine_fused_reduce(
+        experts_per_token=topk,
+        hidden_dim=model_dim,
+        block_num=512,
+        warp_num_per_block=lanes // _WAVE_SIZE,
+        slot_stride_nbytes=model_dim * 2,
+        quant_bits=0,
+        tokens_per_block=toks_per_block,
+        chunks_per_iter=chunks_per_iter,
+        apply_route_weight=True,
+    )
+
+    def fn():
+        rmsnorm_flydsl_out(
+            normalized,
+            slots.view(tokens * topk, model_dim),
+            rms_weight,
+            eps,
+            zero_centered=zero_centered,
+        )
+        combine(
+            normalized.data_ptr(),
+            out.data_ptr(),
+            route_weights.data_ptr(),
+            tokens,
+            0,
+            fx.Stream(torch.cuda.current_stream()),
+        )
+        return out
+
+    nbytes = (
+        slots.nbytes
+        + normalized.nbytes * 2
+        + route_weights.nbytes
+        + rms_weight.nbytes
+        + out.nbytes
+    )
+    ret = {"gfx": get_gfx()}
+    candidates = {"eager": fn, "cudagraph": _graph_runner(fn)}
+    for name, run in candidates.items():
+        out.fill_(-99.0)
+        _, us = run_perftest(run)
+        err = checkAllclose(
+            ref.float(),
+            out.float(),
+            rtol=3e-2,
+            atol=3e-2,
+            msg=f"{name}: MegaMoE post-GEMM2 RMSNorm combine",
+        )
+        ret[f"{name} us"] = us
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+@benchmark()
+def test_rmsnorm_routed_rows(tokens, model_dim, topk, zero_centered):
+    """In-place post-GEMM2 RMSNorm on only the rows listed in the route map.
+
+    These rows must come out unchanged:
+    - padding rows;
+    - the row of the route marked -1 (dropped);
+    - rows belonging to tokens past num_valid_tokens (the unused tail on
+      the expert-parallel path).
+    """
+    eps = 1e-6
+    routes = tokens * topk
+    rows_total = 2 * routes + 64
+    grouped = (torch.randn(rows_total, model_dim) * 0.5).to(torch.bfloat16)
+    rmap = (  # topids_to_rows
+        torch.randperm(rows_total, device="cpu")[:routes]
+        .to(device=grouped.device, dtype=I32)
+        .view(tokens, topk)
+        .contiguous()
+    )
+    rmap[0, -1] = -1  # dropped route row
+    center = 1.0 if zero_centered else 0.0
+    rms_weight = torch.linspace(
+        0.5 - center, 1.5 - center, model_dim, dtype=torch.bfloat16
+    )
+
+    def check(valid_tokens):
+        work = grouped.clone()
+        rmsnorm_flydsl_out(
+            work,
+            work,
+            rms_weight,
+            eps,
+            zero_centered=zero_centered,
+            row_map=rmap,
+            num_valid_tokens=(
+                None
+                if valid_tokens == tokens
+                else torch.tensor([valid_tokens], dtype=I32)
+            ),
+        )
+        torch.cuda.synchronize()
+
+        routed = rmap[:valid_tokens].reshape(-1)
+        routed = routed[routed >= 0].long()
+        scaled = (grouped[routed].float() * (rms_weight.float() + center)).bfloat16()
+        scaled = scaled.float()
+        ref = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + eps)
+        err = checkAllclose(
+            ref,
+            work[routed].float(),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=f"routed-row RMSNorm (valid_tokens={valid_tokens})",
+        )
+        work[routed] = grouped[routed]  # restore the normalized rows
+        changed = (work != grouped).any(dim=-1).nonzero().flatten()
+        if changed.numel():
+            raise AssertionError(
+                f"norm changed {changed.numel()} row(s) it should have skipped "
+                f"(padding or tokens past num_valid_tokens={valid_tokens}): "
+                f"{changed[:8].tolist()}"
+            )
+        return err
+
+    ret = {"gfx": get_gfx()}
+    ret["err"] = check(tokens)
+    ret["dead-tail err"] = check(max(1, tokens - 2))
+
+    # grouped keeps the original data
+    grouped_copy = grouped.clone()
+
+    def fn():
+        rmsnorm_flydsl_out(
+            grouped_copy,
+            grouped_copy,
+            rms_weight,
+            eps,
+            zero_centered=zero_centered,
+            row_map=rmap,
+        )
+
+    nbytes = routes * model_dim * 2 * 2 + rmap.nbytes + rms_weight.nbytes
+    for name, run in {"eager": fn, "cudagraph": _graph_runner(fn)}.items():
+        _, us = run_perftest(run)
+        ret[f"{name} us"] = us
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
     return ret
 
 
@@ -814,17 +1047,32 @@ def test_route_maps(numel, E, topk, max_m):
     return ret
 
 
+def _decode_topk_ids(tokens, E, topk):
+    """Decode routing with a fused shared expert: each token picks topk-1
+    distinct routed experts from [0, E-1) and always routes to expert E-1."""
+    routed = torch.rand(tokens, E - 1).topk(topk - 1, dim=1).indices
+    shared = torch.full((tokens, 1), E - 1, dtype=routed.dtype)
+    return torch.cat([routed, shared], dim=1).to(I32).contiguous()
+
+
 @benchmark()
-def test_route_psum_fused(numel, E, tile_m):
+def test_route_psum_fused(numel, E, tile_m, topk=0):
     """Single-workgroup route + LDS atomic + psum + remap, all in one launch.
 
     Collapses what test_topids_to_rows and test_contiguous_psum cover separately,
     so the checks are the union: exact masked_m/starts/psum against the torch
     prefix sum, and the row invariants against the *contiguous* bands it emits.
+
+    With ``topk`` set, routing is decode-shaped (``_decode_topk_ids``) and max_m
+    is the TP grouped path's.
     """
     launch = build_moe_route_psum_fused_module()
-    max_m = max(512, 4 * numel // E)
-    topk_ids = torch.randint(0, E, (numel,), dtype=I32)
+    if topk:
+        topk_ids = _decode_topk_ids(numel // topk, E, topk).reshape(-1)
+        max_m = max(tile_m, (numel + tile_m - 1) // tile_m * tile_m)
+    else:
+        max_m = max(512, 4 * numel // E)
+        topk_ids = torch.randint(0, E, (numel,), dtype=I32)
     counts = torch.bincount(topk_ids.long(), minlength=E).to(I32)
     assert max_m > int(counts.max()), "max_m too small for this shape"
     ref_starts, ref_psum, _ = run_torch_psum(counts, tile_m)
@@ -873,6 +1121,65 @@ def test_route_psum_fused(numel, E, tile_m):
         assert bool(
             ((r >= lo) & (r < lo + counts.cpu().long()[ids])).all()
         ), f"{name}: row outside its expert's contiguous band"
+        assert len(set(r.tolist())) == numel, f"{name}: rows not a bijection"
+        ret[f"{name} us"] = us
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+@benchmark()
+def test_herd_route_psum(tokens, E, topk, tile_m):
+    """HERD drop + route + tile-aligned psum + row remap in one workgroup, on
+    the Top-(K+1) candidates the gfx1250 grouped MoE takes with herd_topk=K."""
+    kp1 = topk + 1
+    scale = 2.5
+    cand_ids = torch.rand(tokens, E).topk(kp1, dim=1).indices.to(I32)
+    cand_scores = torch.rand(tokens, kp1, dtype=torch.float32)
+    kept_ids, kept_w = run_torch_herd_drop(cand_ids, cand_scores, E, scale)
+    counts = torch.bincount(kept_ids.reshape(-1).long(), minlength=E).to(I32)
+    ref_starts, ref_psum, _ = run_torch_psum(counts, tile_m)
+
+    # herd_route_psum allocates its outputs, as the grouped MoE calls it; each
+    # candidate keeps the ones its last call (or graph capture) wrote.
+    outs = {}
+
+    def call(name):
+        def fn():
+            outs[name] = herd_route_psum(cand_scores, cand_ids, E, tile_m, scale)
+
+        return fn
+
+    numel = tokens * topk
+    nbytes = tokens * kp1 * 2 * 4 + numel * 3 * 4 + E * 2 * 4
+    ret = {"gfx": get_gfx()}
+    candidates = {"eager": call("eager"), "cudagraph": _graph_runner(call("cudagraph"))}
+    for name, run in candidates.items():
+        _, us = run_perftest(run)
+        gw, ids_out, masked, rows, psum = outs[name]
+        err = checkAllclose(
+            counts.float(), masked.float(), rtol=0, atol=0, msg=f"{name}: masked_m"
+        )
+        checkAllclose(
+            ref_starts.float(),
+            (psum - masked).float(),
+            rtol=0,
+            atol=0,
+            msg=f"{name}: starts",
+        )
+        checkAllclose(
+            ref_psum.float(), psum.float(), rtol=0, atol=0, msg=f"{name}: psum"
+        )
+        checkAllclose(
+            kept_ids.float(), ids_out.float(), rtol=0, atol=0, msg=f"{name}: topk_ids"
+        )
+        checkAllclose(kept_w, gw, rtol=1e-6, atol=1e-6, msg=f"{name}: topk_weights")
+        r = rows.reshape(-1).cpu().long()
+        ids = kept_ids.reshape(-1).cpu().long()
+        lo = ref_starts.cpu().long()[ids]
+        assert bool(
+            ((r >= lo) & (r < lo + counts.cpu().long()[ids])).all()
+        ), f"{name}: row outside its kept expert's contiguous band"
         assert len(set(r.tolist())) == numel, f"{name}: rows not a bijection"
         ret[f"{name} us"] = us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
@@ -1105,9 +1412,26 @@ def main():
     summarize(
         "moe_gather_reduce",
         [
-            test_gather_reduce(t, md, tk, v, dmap[d])
-            for d, t, md, tk, v in itertools.product(
-                args.dtype, args.tokens, args.model_dim, args.topk, args.vec
+            test_gather_reduce(t, md, tk, v, dmap[d], wd)
+            for d, wd, t, md, tk, v in itertools.product(
+                args.dtype,
+                ("f32", "bf16", "f16"),
+                args.tokens,
+                args.model_dim,
+                args.topk,
+                args.vec,
+            )
+            # Route weights arrive as native f32, or already cast to the output
+            # dtype by the EP route kernel.
+            if wd in ("f32", d)
+        ],
+    )
+    summarize(
+        "moe_gather_reduce + addend",
+        [
+            test_gather_reduce(t, md, 4, v, dmap[d], "f32", s)
+            for d, s, t, md, v in itertools.product(
+                args.dtype, (1.0, 0.5), args.tokens, args.model_dim, args.vec
             )
         ],
     )
@@ -1116,10 +1440,37 @@ def main():
     summarize(
         "moe_gather_reduce (model_dim=7168)",
         [
-            test_gather_reduce(t, 7168, tk, v, dmap[args.dtype[0]])
-            for t, tk, v in itertools.product(args.tokens, args.topk, args.vec)
+            test_gather_reduce(t, 7168, tk, v, dmap[args.dtype[0]], wd)
+            for wd, t, tk, v in itertools.product(
+                ("f32", args.dtype[0]), args.tokens, args.topk, args.vec
+            )
         ],
     )
+    if get_gfx() == "gfx1250":
+        # (tokens, model_dim, topk), for rmsnorm
+        summarize(
+            "post-GEMM2 RMSNorm routed rows",
+            [
+                test_rmsnorm_routed_rows(t, d, k, z)
+                for (t, d, k), z in itertools.product(
+                    [(8, 512, 2), (24, 1024, 4), (64, 4096, 8)], [False, True]
+                )
+            ],
+        )
+        summarize(
+            "MegaMoE post-GEMM2 RMSNorm combine",
+            [
+                test_mega_combine_post_rmsnorm(t, d, k, z)  # z = zero-centred flag
+                for (t, d, k), z in itertools.product(
+                    [(8, 512, 2), (24, 1024, 4), (64, 4096, 8)], [False, True]
+                )
+            ],
+        )
+    else:
+        aiter.logger.warning(
+            "post-GEMM2 RMSNorm tests require gfx1250; skipping on %s",
+            get_gfx(),
+        )
     summarize(
         "moe_psum_remap_ep",
         [
@@ -1174,6 +1525,43 @@ def main():
             )
         ],
     )
+    # MiniMax-M3 TP decode: 128 routed + 1 fused shared expert, top-5.
+    summarize(
+        "moe_route_psum_fused (M3 decode)",
+        [test_route_psum_fused(t * 5, 129, 64, topk=5) for t in (1, 4, 16)],
+    )
+    # The HERD route stages HERD_ROUTE_BLOCK rows of candidates in LDS, sized
+    # for gfx1250, the one arch whose grouped MoE launches it.
+    if get_gfx() == "gfx1250":
+        summarize(
+            "moe_herd_route_psum",
+            [
+                test_herd_route_psum(t, E, tk, tm)
+                for t, E, tk, tm in itertools.product(
+                    [t for t in args.tokens if t <= HERD_ROUTE_BLOCK] + [128],
+                    [e for e in args.experts if e <= HERD_ROUTE_BLOCK] + [256],
+                    args.topk + [6],
+                    args.tile_m,
+                )
+                if tk + 1 <= E
+            ],
+        )
+        # Kimi-K3 TP decode: Top-17 candidates over 896 experts, 16 routes kept.
+        summarize(
+            "moe_herd_route_psum (Kimi-K3 decode)",
+            [
+                test_herd_route_psum(t, 896, 16, tm)
+                for t, tm in itertools.product(
+                    [16, 128, 512, HERD_ROUTE_BLOCK], args.tile_m
+                )
+            ],
+        )
+    else:
+        aiter.logger.warning(
+            "%s: skipping moe_herd_route_psum, which only the gfx1250 grouped "
+            "MoE launches",
+            get_gfx(),
+        )
     summarize(
         "moe_route_g2l_fused",
         [
