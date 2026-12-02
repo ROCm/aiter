@@ -10,7 +10,9 @@ weights (PR 6742's):
 * ideal (unquantized) activations: relative L2 < 0.06, the bar of PR 6742;
 * quantization-aware, modelling both 1x128 FP8 activation rounds and the bf16
   expert and final outputs: the FlyDSL residual must stay < 0.01, so an
-  arithmetic, routing or clamp defect cannot hide in the quantization error.
+  arithmetic, routing or clamp defect cannot hide in the quantization error;
+  and elementwise (``checkAllclose``, no mismatch allowed) within 0.1 of the
+  row's RMS plus 2% of the value.
 
 Shapes: D 4096 / I 1024, 288 routed experts (+1 shared expert, selected by
 every token, for top-k 9).
@@ -36,7 +38,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
@@ -51,6 +53,13 @@ ROW_TOL = 0.1
 # Against the quantization-aware reference (worst seen: 0.0022, a row 0.0092).
 RESIDUAL_TOL = 0.01
 RESIDUAL_ROW_TOL = 0.02
+# Elementwise against the quantization-aware reference, in units of each row's
+# RMS. That reference takes the kernels' rounding steps, so what is left is the
+# fp32 accumulation order flipping an fp8 rounding (one E4M3 step, 1/8 of an
+# activation element) and bf16 rounding of the outputs (2^-8 relative). Worst
+# seen: 0.063 of a row's RMS; a wrong scale block or row is O(1).
+ELEM_ATOL = 0.1
+ELEM_RTOL = 0.02
 
 
 def requant_pow2(w):
@@ -244,6 +253,16 @@ def _check(name, out, ref, qref=None):
     assert (
         res < RESIDUAL_TOL and row_res < RESIDUAL_ROW_TOL
     ), f"{name}: residual {res:.4f} / row {row_res:.4f}"
+    # A dropped token's row is all zero in qref: its output must be zero too.
+    row_rms = qref.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6)
+    mismatch = checkAllclose(
+        out.float() / row_rms,
+        qref / row_rms,
+        rtol=ELEM_RTOL,
+        atol=ELEM_ATOL,
+        msg=f"{name}: elementwise vs quantization-aware reference ",
+    )
+    assert mismatch == 0, f"{name}: {mismatch:.2%} of elements outside rtol/atol"
     return err, res
 
 
@@ -356,8 +375,9 @@ def test_moe_blockscale_graph(tokens, topk, experts):
 
 @benchmark()
 def test_moe_blockscale_inputs(topk):
-    """int64 ids (out of int32 range ones dropped, not wrapped), T = 0, unsupported shapes."""
-    from aiter.ops.flydsl.moe_blockscale_pp import moe_bs_forward
+    """int64 ids (out of int32 range ones dropped, not wrapped), T = 0, unsupported
+    shapes, noncontiguous weights, scales E8M0 cannot hold."""
+    from aiter.ops.flydsl.moe_blockscale_pp import e8m0_from_pow2, moe_bs_forward
 
     E = ROUTED_EXPERTS + int(topk == 9)
     _, packed, (x, ids, tw) = _setup(64, E, topk, seed=3)
@@ -378,6 +398,21 @@ def test_moe_blockscale_inputs(topk):
         raise AssertionError("I = 512 was not rejected")
     except ValueError:
         pass
+    try:
+        # Every other expert: the kernels would read expert 1 from expert 1's
+        # place in the full tensor, not expert 2's.
+        moe_bs_forward(x, ids, tw, w13[::2], e13[::2], w2[::2], e2[::2])
+        raise AssertionError("noncontiguous weights were not rejected")
+    except ValueError:
+        pass
+    pow2 = torch.tensor([2.0**-126, 2.0**-20, 1.0, 2.0**127])
+    assert e8m0_from_pow2(pow2).tolist() == [1, 107, 127, 254], "e8m0 bytes"
+    for bad in (0.0, -0.0, -1.0, 1.5, float("inf"), float("nan"), 2.0**-130):
+        try:
+            e8m0_from_pow2(torch.cat([pow2, torch.tensor([bad])]))
+            raise AssertionError(f"scale {bad} was not rejected")
+        except ValueError:
+            pass
     return {"gfx": get_gfx_runtime(), "int64": True, "empty": True, "rejects": True}
 
 
@@ -403,20 +438,12 @@ def test_moe_blockscale_chunked(tokens, topk, chunks):
     return {"gfx": get_gfx_runtime(), "chunks": chunks, "equal": True}
 
 
-@benchmark()
-def test_moe_blockscale_dispatch(tokens, topk, swiglu_limit):
-    """fused_moe reaches the FlyDSL backend through an ``impl__flydsl_bspp__default`` row.
-
-    The tuned table is injected (one row for this shape), and the registered
-    entry is wrapped to count its calls; the result must match the reference.
-    """
-    import aiter.fused_moe as fm
+@contextlib.contextmanager
+def bspp_dispatch(tokens, E, topk):
+    """Inside the block, fused_moe's per_1x128 call for this shape has an
+    ``impl__flydsl_bspp__default`` row; yields the list of the backend's calls."""
     import aiter.ops.flydsl.moe_blockscale_pp as bspp
 
-    E = ROUTED_EXPERTS + int(topk == 9)
-    w, packed, (x, ids, tw) = _setup(tokens, E, topk, seed=7)
-    w13s, w2s = packed[0], packed[2]
-    w13s.is_shuffled = w2s.is_shuffled = True
     calls = []
     real = bspp.run_moe_bs_pp_impl
 
@@ -427,27 +454,110 @@ def test_moe_blockscale_dispatch(tokens, topk, swiglu_limit):
     try:
         bspp.run_moe_bs_pp_impl = counting
         with tuned_rows([bspp_row(tokens, E, topk)]):
-            out = fm.fused_moe(
-                x,
-                w13s,
-                w2s,
-                tw,
-                ids,
-                activation=aiter.ActivationType.Silu,
-                quant_type=aiter.QuantType.per_1x128,
-                w1_scale=w[1],
-                w2_scale=w[3],
-                dtype=dtypes.bf16,
-                swiglu_limit=swiglu_limit or None,
-            )
+            yield calls
     finally:
         bspp.run_moe_bs_pp_impl = real
+
+
+def call_fused_moe(x, packed, tw, ids, s13, s2, swiglu_limit=0.0, out=None):
+    """fused_moe's per_1x128 call on the shuffled weights of ``packed``."""
+    from aiter.fused_moe import fused_moe
+
+    w13s, w2s = packed[0], packed[2]
+    w13s.is_shuffled = w2s.is_shuffled = True
+    return fused_moe(
+        x,
+        w13s,
+        w2s,
+        tw,
+        ids,
+        activation=aiter.ActivationType.Silu,
+        quant_type=aiter.QuantType.per_1x128,
+        w1_scale=s13,
+        w2_scale=s2,
+        dtype=dtypes.bf16,
+        swiglu_limit=swiglu_limit or None,
+        output=out,
+    )
+
+
+@benchmark()
+def test_moe_blockscale_dispatch(tokens, topk, swiglu_limit):
+    """fused_moe reaches the FlyDSL backend through an ``impl__flydsl_bspp__default`` row.
+
+    The tuned table is injected (one row for this shape), and the registered
+    entry is wrapped to count its calls; the result must match the reference.
+    """
+    E = ROUTED_EXPERTS + int(topk == 9)
+    w, packed, (x, ids, tw) = _setup(tokens, E, topk, seed=7)
+    with bspp_dispatch(tokens, E, topk) as calls:
+        out = call_fused_moe(x, packed, tw, ids, w[1], w[3], swiglu_limit)
     assert calls == ["default"], f"fused_moe did not dispatch to flydsl_bspp: {calls}"
     rows = torch.linspace(0, tokens - 1, min(tokens, 256)).long()
     ref = run_torch(x[rows], w, tw[rows], ids[rows], swiglu_limit)
     qref = run_torch(x[rows], w, tw[rows], ids[rows], swiglu_limit, quantized=True)
     _, residual = _check("fused_moe -> flydsl_bspp", out[rows], ref, qref)
     return {"gfx": get_gfx_runtime(), "dispatched": calls[0], "residual": residual}
+
+
+@benchmark()
+def test_moe_blockscale_dispatch_scales(tokens, topk):
+    """Which backend fused_moe runs on an ``impl__flydsl_bspp__default`` row, by scales.
+
+    * Scales that are not powers of two (x 1.5): the default heuristics,
+      never the backend, and the result follows the real scales.
+    * Scales made under ``torch.inference_mode()`` (no version counter): the
+      backend, on the first call and on the cached conversion.
+    * A graph captured before any eager call with these scale tensors: the
+      check cannot read them during capture, so the graph holds the default
+      path and caches nothing; the next eager call checks them and takes the
+      backend, and a graph captured after it holds the backend.
+    """
+    import aiter.ops.flydsl.moe_blockscale_pp as bspp
+
+    E = ROUTED_EXPERTS + int(topk == 9)
+    w, packed, (x, ids, tw) = _setup(tokens, E, topk, seed=11)
+    rows = torch.linspace(0, tokens - 1, min(tokens, 256)).long()
+    ref = run_torch(x[rows], w, tw[rows], ids[rows], 0.0)
+    qref = run_torch(x[rows], w, tw[rows], ids[rows], 0.0, quantized=True)
+    w_odd = (w[0], w[1] * 1.5, w[2], w[3] * 1.5)
+    ref_odd = run_torch(x[rows], w_odd, tw[rows], ids[rows], 0.0)
+    with bspp_dispatch(tokens, E, topk) as calls:
+        # Also loads the default path's kernels for the capture below.
+        out = call_fused_moe(x, packed, tw, ids, w_odd[1], w_odd[3])
+        assert calls == [], f"non-power-of-two scales reached flydsl_bspp: {calls}"
+        _check("fused_moe, scales x 1.5 -> default", out[rows], ref_odd)
+
+        with torch.inference_mode():
+            s13, s2 = w[1].clone(), w[3].clone()
+            for i in range(2):
+                out = call_fused_moe(x, packed, tw, ids, s13, s2)
+                assert calls == ["default"] * (i + 1), f"inference-mode scales: {calls}"
+                _check(f"fused_moe, inference-mode scales ({i})", out[rows], ref, qref)
+        del calls[:]
+
+        s13, s2 = w[1].clone(), w[3].clone()
+        out = torch.full_like(x, float("nan"))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call_fused_moe(x, packed, tw, ids, s13, s2, out=out)
+        assert calls == [], f"capture without warm-up ran flydsl_bspp: {calls}"
+        assert id(s13) not in bspp._E8M0_CACHE, "capture cached a scale conversion"
+        graph.replay()
+        # The default path's own rounding: the ideal reference only.
+        _check("fused_moe, captured cold -> default", out[rows], ref)
+
+        out = call_fused_moe(x, packed, tw, ids, s13, s2)
+        assert calls == ["default"], f"eager call after capture: {calls}"
+        _check("fused_moe, eager after capture", out[rows], ref, qref)
+        out = torch.full_like(x, float("nan"))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call_fused_moe(x, packed, tw, ids, s13, s2, out=out)
+        assert calls == ["default"] * 2, f"capture after warm-up: {calls}"
+        graph.replay()
+        _, residual = _check("fused_moe, captured warm", out[rows], ref, qref)
+    return {"gfx": get_gfx_runtime(), "fallbacks": True, "residual": residual}
 
 
 # The @benchmark sweeps take shape arguments: pytest runs the wrappers below.
@@ -457,6 +567,7 @@ for _fn in (
     test_moe_blockscale_inputs,
     test_moe_blockscale_chunked,
     test_moe_blockscale_dispatch,
+    test_moe_blockscale_dispatch_scales,
 ):
     _fn.__test__ = False
 
@@ -498,6 +609,11 @@ def test_chunked(topk):
 @pytest.mark.parametrize("topk", [8, 9])
 def test_dispatch(topk, swiglu_limit):
     test_moe_blockscale_dispatch(4096, topk, swiglu_limit)
+
+
+@pytest.mark.parametrize("topk", [8, 9])
+def test_dispatch_scales(topk):
+    test_moe_blockscale_dispatch_scales(4096, topk)
 
 
 def summarize(name, rows):
@@ -550,6 +666,10 @@ def main():
             for k in args.topk
             for lim in (0.0, 1.0)
         ],
+    )
+    summarize(
+        "moe_blockscale fused_moe dispatch by scales",
+        [test_moe_blockscale_dispatch_scales(4096, k) for k in args.topk],
     )
     summarize(
         "moe_blockscale inputs", [test_moe_blockscale_inputs(k) for k in args.topk]

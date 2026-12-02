@@ -97,6 +97,7 @@ def dispatch_key(c: Call):
         "has_global_scale": (
             c["w1_global_scale"] is not None or c["w2_global_scale"] is not None
         ),
+        "_exclude_flydsl_bspp": False,
     }
     return args, kwargs, q_dtype_a
 

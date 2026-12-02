@@ -26,13 +26,25 @@ HIDDEN, INTER = 4096, 1024
 _MAX_SLOT_BYTES = 32768 * 9 * 4096 * 2
 
 
+def _pow2_e8m0(scale: Tensor) -> Tensor | None:
+    """Exponent bytes of fp32 scales (any shape), or None unless every one is a
+    positive, finite, normal power of two. Synchronizes on the check."""
+    bits = scale.float().contiguous().view(torch.int32)
+    exponent = (bits >> 23) & 0xFF
+    e8m0 = exponent.to(torch.uint8)
+    # Sign or mantissa bits set: negative or not a power of two. Exponent 0 is
+    # zero (or subnormal), 255 is inf / NaN; neither is the E8M0 byte it holds.
+    bad = ((bits & 0x807FFFFF) != 0) | (exponent == 0) | (exponent == 0xFF)
+    return None if bool(bad.any()) else e8m0
+
+
 def e8m0_from_pow2(scale: Tensor) -> Tensor:
-    """Exponent bytes of power-of-two fp32 scales (any shape); raises if one is not a power of two."""
-    s = scale.float().contiguous()
-    bits = s.view(torch.int32)
-    if bool(((bits & 0x807FFFFF) != 0).any()):
-        raise ValueError("block scales must be positive powers of two")
-    return ((bits >> 23) & 0xFF).to(torch.uint8)
+    """Exponent bytes of power-of-two fp32 scales (any shape); raises if one is
+    not a positive, finite, normal power of two."""
+    e8m0 = _pow2_e8m0(scale)
+    if e8m0 is None:
+        raise ValueError("block scales must be positive, finite powers of two")
+    return e8m0
 
 
 @functools.lru_cache(maxsize=64)
@@ -96,6 +108,8 @@ def moe_bs_gemm(
     dev = a.device
     assert m_pad % BLOCK_M == 0
     assert a.shape[1] == K and out.is_contiguous()
+    # The kernel finds expert e's panel at w + e * N * K, ignoring strides.
+    assert w.is_contiguous(), "w must be contiguous"
     assert tuple(w_scale.shape) == (E, N // 128, K // 128)
     if gather:
         assert tuple(a_scale.shape) == (a.shape[0], K // 128)
@@ -177,6 +191,8 @@ def moe_bs_forward(
             f"moe_bs_forward supports D {HIDDEN} / I {INTER}: x {tuple(x.shape)}, "
             f"w13 {tuple(w13.shape)}, w2 {tuple(w2.shape)}"
         )
+    if not (w13.is_contiguous() and w2.is_contiguous()):
+        raise ValueError("moe_bs_forward needs contiguous w13 / w2")
     if out is None:
         out = torch.empty_like(x)
     if T == 0:
@@ -257,34 +273,66 @@ def moe_bs_forward(
     return out
 
 
-# id(scale) -> (weak reference to it, its _version, e8m0 bytes). Keyed by id:
-# a WeakKeyDictionary compares keys with ==, which tensors do elementwise.
-_E8M0_CACHE: dict[int, tuple[weakref.ref, int, Tensor]] = {}
+# id(scale) -> (weak reference to it, its version, e8m0 bytes or None when not
+# every scale is a power of two). Keyed by id: a WeakKeyDictionary compares
+# keys with ==, which tensors do elementwise.
+_E8M0_CACHE: dict[int, tuple[weakref.ref, int, Tensor | None]] = {}
 
 
-def _e8m0_cached(scale: Tensor) -> Tensor:
-    """E8M0 bytes of power-of-two fp32 block scales, converted once per tensor version.
+def _version(t: Tensor) -> int:
+    # Inference tensors (made under torch.inference_mode(), e.g. weights loaded
+    # there) have no version counter, so an in-place update of one is not
+    # detected: the scales of a loaded weight are read-only by contract.
+    return -1 if t.is_inference() else t._version
 
-    Outside graph capture the first conversion checks that every scale is a
-    power of two; a warm-up call before capture fills the cache.
+
+def _e8m0_cached(scale: Tensor) -> Tensor | None:
+    """E8M0 bytes of power-of-two fp32 block scales, converted and checked once
+    per tensor version; None if a scale is not a power of two.
+
+    Also None on a miss inside graph capture, where the check cannot read the
+    values: nothing is cached, and the caller runs another backend. A warm-up
+    call before capture fills the cache.
     """
     if scale.dtype == torch.uint8:
         return scale
     hit = _E8M0_CACHE.get(id(scale))
-    if hit is not None and hit[0]() is scale and hit[1] == scale._version:
+    if hit is not None and hit[0]() is scale and hit[1] == _version(scale):
         return hit[2]
     if torch.cuda.is_current_stream_capturing():
-        bits = scale.float().contiguous().view(torch.int32)
-        e8m0 = ((bits >> 23) & 0xFF).to(torch.uint8)
-    else:
-        e8m0 = e8m0_from_pow2(scale)
+        return None
+    e8m0 = _pow2_e8m0(scale)
     key = id(scale)
     _E8M0_CACHE[key] = (
         weakref.ref(scale, lambda _, key=key: _E8M0_CACHE.pop(key, None)),
-        scale._version,
+        _version(scale),
         e8m0,
     )
     return e8m0
+
+
+def bspp_operands_unsupported(
+    w1: Tensor, w2: Tensor, w1_scale: Tensor | None, w2_scale: Tensor | None
+) -> str:
+    """Why the ``flydsl_bspp`` backend cannot take these weights ("" if it can).
+
+    ``fused_moe`` asks before running the backend's tuned rows, which select it
+    by shape and dtype only: per_1x128 scales need not be powers of two, and
+    the kernels read only their exponents. The scale check is cached per
+    tensor version (see ``_e8m0_cached``).
+    """
+    if not (w1.is_contiguous() and w2.is_contiguous()):
+        return "noncontiguous weights"
+    for name, scale in (("w1_scale", w1_scale), ("w2_scale", w2_scale)):
+        if scale is None:
+            return f"no {name}"
+        if scale.dtype not in (torch.float32, torch.uint8):
+            return f"{name} dtype {scale.dtype}"
+        if _e8m0_cached(scale) is None:
+            if torch.cuda.is_current_stream_capturing():
+                return f"{name} not checked before graph capture (warm up first)"
+            return f"{name} not all positive, finite powers of two"
+    return ""
 
 
 def run_moe_bs_pp_impl(request, config_string: str) -> Tensor:
@@ -335,7 +383,11 @@ def run_moe_bs_pp_impl(request, config_string: str) -> Tensor:
         unsupported = "activations / output other than bf16"
     elif request.ksplit:
         unsupported = "split-K"
-    if unsupported is not None:
+    else:
+        unsupported = bspp_operands_unsupported(
+            w1, w2, request.w1_scale, request.w2_scale
+        )
+    if unsupported:
         raise NotImplementedError(f"flydsl_bspp whole-forward backend: {unsupported}")
     limit = request.swiglu_limit
     return moe_bs_forward(
