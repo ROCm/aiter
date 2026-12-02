@@ -128,31 +128,35 @@ Set the optional boolean `output_gate` field to benchmark the Qwen3.5
 
 ### Sparse MQA decode (`sparse_mqa`)
 
-| Field        | Type | Description                                                     |
-|--------------|------|-----------------------------------------------------------------|
-| `hq`         | int  | Total number of query heads. The tool divides this value by TP. |
-| `hkv`        | int  | Number of key/value heads.                                      |
-| `dqk`        | int  | Query/key head dimension.                                       |
-| `dv`         | int  | Value head dimension.                                           |
-| `kv_len`     | int  | Number of keys in the main sliding-window cache.                |
-| `extra_len`  | int  | Number of keys in the compressed cache.                         |
-| `page`       | int  | Optional. Page size of the main cache. The default is 64.       |
-| `extra_page` | int  | Optional. Page size of the compressed cache. The default is 64. |
+| Field            | Type | Description                                                                        |
+|------------------|------|------------------------------------------------------------------------------------|
+| `hq`             | int  | Total number of query heads. The tool divides this value by TP.                    |
+| `hkv`            | int  | Number of key/value heads.                                                         |
+| `dqk`            | int  | Query/key head dimension.                                                          |
+| `dv`             | int  | Value head dimension.                                                              |
+| `kv_len`         | int  | Number of keys in the main sliding-window cache.                                   |
+| `extra_len`      | int  | Number of keys in the compressed cache. With `compress_ratio`, optional top-k cap. |
+| `compress_ratio` | int  |  Optional. Context length divided by compressed keys.                              |
+| `page`           | int  | Optional. Page size of the main cache. The default is 64.                          |
+| `extra_page`     | int  | Optional. Page size of the compressed cache. The default is 64.                    |
 
 The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
 
-The sparse MQA benchmark uses `batch_size` as decode token concurrency. It
-gets the context length from `kv_len` and `extra_len`, so the tool runs only
-the first requested `seq_len` value for this kernel.
+The sparse MQA benchmark uses `batch_size` as decode token concurrency.
+A shape without `compress_ratio` has fixed key counts, so the tool runs
+only the first requested `seq_len` value for it.
+
+A shape with `compress_ratio` follows `seq_len`. The tool uses
+`min(seq_len, kv_len)` window keys and `min(seq_len // compress_ratio,
+extra_len)` compressed keys. Without `extra_len`, there is no cap.
 
 The benchmark runs one shared KV head with one head dimension, so the tool
 skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
 
-For DeepSeek-V4, `kv_len` is the 128-key sliding window. On CSA layers,
-`extra_len` is the indexer top-k (`index_topk` in the model config). On HCA
-layers, all compressed keys are read, so `extra_len` is the context length
-divided by 128. It does not change with `seq_len`; set it for the context
-length you want to model.
+For DeepSeek-V4, `kv_len` is the 128-key sliding window. CSA layers
+use `compress_ratio` 4 and `extra_len` set to the indexer top-k
+(`index_topk` in the model config). HCA layers use `compress_ratio` 128
+and read all compressed keys.
 
 ### Manifold-constrained hyper-connections (`mhc`)
 

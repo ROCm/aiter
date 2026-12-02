@@ -1078,18 +1078,19 @@
                 "dqk": 512,
                 "dv": 512,
                 "kv_len": 128,
+                "compress_ratio": 4,
                 "extra_len": 512,
                 "page": 64,
                 "extra_page": 64
             },
             {
-                "comment": "HCA, 1024-token context (1024 / 128 compressed keys)",
+                "comment": "HCA",
                 "hq": 64,
                 "hkv": 1,
                 "dqk": 512,
                 "dv": 512,
                 "kv_len": 128,
-                "extra_len": 8,
+                "compress_ratio": 128,
                 "page": 64,
                 "extra_page": 2
             }
@@ -1233,18 +1234,19 @@
                 "dqk": 512,
                 "dv": 512,
                 "kv_len": 128,
+                "compress_ratio": 4,
                 "extra_len": 1024,
                 "page": 64,
                 "extra_page": 64
             },
             {
-                "comment": "HCA, 1024-token context (1024 / 128 compressed keys)",
+                "comment": "HCA",
                 "hq": 128,
                 "hkv": 1,
                 "dqk": 512,
                 "dv": 512,
                 "kv_len": 128,
-                "extra_len": 8,
+                "compress_ratio": 128,
                 "page": 64,
                 "extra_page": 2
             }

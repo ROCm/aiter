@@ -144,7 +144,7 @@ MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
 # Decode kernels that use batch_size as token concurrency and take their
 # context or state size from the shape, so only the first seq_len runs.
-DECODE_ONLY_KERNELS = ("sparse_mqa", "gated_delta_net_decode", "kda_attention_decode")
+DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
 
 # model_shapes.json model name -> bench_mla_decode.py --model value
 # (<family>-<size> from utils/model_configs.json). The MLA benchmark is skipped
@@ -236,6 +236,10 @@ class KernelHandler(ABC):
     def unsupported_reason(self, shape: ShapeDict) -> str | None:
         """Return why the bench can't run this TP-adjusted shape, or None."""
         return None
+
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        """Return the seq_lens to run for this shape."""
+        return seq_lens[:1] if self._kernel in DECODE_ONLY_KERNELS else seq_lens
 
     def release(self) -> None:
         """Free state that a bench script keeps between calls.
@@ -638,16 +642,32 @@ class SparseMqaKernelHandler(KernelHandler):
             )
         return None
 
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        # Only a shape with compress_ratio depends on seq_len.
+        return seq_lens if "compress_ratio" in shape else seq_lens[:1]
+
+    def _key_lens(self) -> tuple[int, int]:
+        """Return the window and compressed key counts for this seq_len."""
+        shape = self._shape
+        if "compress_ratio" not in shape:
+            return int(shape["kv_len"]), int(shape["extra_len"])
+        extra = self._seq_len // int(shape["compress_ratio"])
+        # extra_len, if set, is the top-k cap.
+        if "extra_len" in shape:
+            extra = min(extra, int(shape["extra_len"]))
+        return min(self._seq_len, int(shape["kv_len"])), extra
+
     def release(self) -> None:
         # The bench script caches the tensors of all shapes here.
         SPARSE_MQA_INPUT_CACHE.clear()
 
     def build_args(self) -> str:
         shape = self._shape
+        kv_len, extra_len = self._key_lens()
         return (
-            f"--shape {self._batch_size} {shape['hq']} {shape['dqk']} {shape['kv_len']} "
+            f"--shape {self._batch_size} {shape['hq']} {shape['dqk']} {kv_len} "
             "--providers v4_a8w8 --pool paged "
-            f"--page {shape.get('page', 64)} --extra-len {shape['extra_len']} "
+            f"--page {shape.get('page', 64)} --extra-len {extra_len} "
             f"--extra-page {shape.get('extra_page', 64)} "
             f"--metric {self._metric} --timer profiler"
         )
@@ -662,17 +682,21 @@ class SparseMqaKernelHandler(KernelHandler):
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
+        kv_len, extra_len = self._key_lens()
         return {
             "Model": self._model,
             "Kernel": self._kernel,
             "batch_size": self._batch_size,
-            "seq_len": int(shape["kv_len"]) + int(shape["extra_len"]),
+            "seq_len": (
+                self._seq_len if "compress_ratio" in shape else kv_len + extra_len
+            ),
             "hq": shape["hq"],
             "hkv": shape.get("hkv", 1),
             "dqk": shape["dqk"],
             "dv": shape.get("dv", shape["dqk"]),
-            "kv_len": shape["kv_len"],
-            "extra_len": shape["extra_len"],
+            "compress_ratio": shape.get("compress_ratio"),
+            "kv_len": kv_len,
+            "extra_len": extra_len,
             "page": shape.get("page", 64),
             "extra_page": shape.get("extra_page", 64),
             self._metric: bench_result,
@@ -1247,9 +1271,6 @@ def run_benchmarks(
 
             handler.set_run(model, kernel, run_metric, gemm_layout, mha_layout, TP)
             tp_shapes = handler.get_tp_shapes(shapes)
-            kernel_seq_lens = (
-                seq_lens[:1] if kernel in DECODE_ONLY_KERNELS else seq_lens
-            )
             try:
                 for shape in tp_shapes:
                     reason = handler.unsupported_reason(shape)
@@ -1257,7 +1278,7 @@ def run_benchmarks(
                         print(f"Skipping {kernel} for model '{model}': {reason}.")
                         continue
                     for batch_size in batch_sizes:
-                        for seq_len in kernel_seq_lens:
+                        for seq_len in handler.seq_lens_for(shape, seq_lens):
                             handler.set_iteration(shape, batch_size, seq_len)
                             bench_result = call_function(bench_fn, handler)
                             results.append(handler.build_result_row(bench_result))
