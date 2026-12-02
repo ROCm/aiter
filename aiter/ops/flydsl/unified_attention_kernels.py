@@ -35,6 +35,7 @@ from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
 )
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
+    KV_SUBPAGE_SIZES as _SUBPAGE_SIZES,
     bn64_num_workgroups,
     paged_kv_strides_error,
 )
@@ -47,8 +48,9 @@ def is_flydsl_available(device_index: int) -> bool:
     return _gpu_arch_cached(device_index) == "gfx950"
 
 
-# Page size is structural, not a builder parameter: the paged path addresses KV
-# in BLOCK_N-sized pages and BLOCK_N is pinned at 64 by the MFMA tile.
+# The KV tile BLOCK_N is pinned at 64 by the MFMA tile, and 64 is the cache page
+# of every layout. A linear cache on the packed body may also use the smaller
+# _SUBPAGE_SIZES pages (vLLM ROCM_AITER_FA's 16), each tile then spanning several.
 _PAGE_SIZE = 64
 
 # Head dim is fixed by the kernel (it raises on anything else).
@@ -74,6 +76,10 @@ _PACKED_BN64_GROUPS = (4, 8, 16)
 # KV head count of the AOT-built keys (Qwen3-VL); aiter/aot/flydsl/unified_attention.py
 # enrolls GQA groups _PACKED_BN64_GROUPS at this count.
 _AOT_NUM_KV_HEADS = 4
+
+# (Hkv, GQA group) of the causal K|V-packed sub-page keys AOT builds: vLLM
+# ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
+_AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
@@ -132,6 +138,7 @@ def _get_kernel(
     batch_chunks: int = 1,
     interleaved: bool = False,
     kv_strides: tuple | None = None,
+    kv_page_size: int = _PAGE_SIZE,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -166,6 +173,7 @@ def _get_kernel(
         batch_interleave_group=1,
         num_kv_splits=1,
         kv_strides=kv_strides,
+        kv_page_size=kv_page_size,
         **variant,
     )
 
@@ -412,7 +420,10 @@ def _shapes_ok(
     # Packed BN64 reads page ids straight from the table, so every KV page needs an entry in its row (the
     # default body stages the row in LDS and checks the width itself).
     packed = q.shape[1] // num_kv_heads in _PACKED_BN64_GROUPS
-    if packed and block_table.shape[1] < -(-max_seqlen_k // _PAGE_SIZE):
+    page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
+    if page_size != _PAGE_SIZE and not packed:
+        return False
+    if packed and block_table.shape[1] < -(-max_seqlen_k // page_size):
         return False
     # Metadata is read as flat int32 vectors; the tensor adaptor needs a stride-1 axis.
     for meta in (seqused_k, cu_seqlens_q):
@@ -426,7 +437,10 @@ def _shapes_ok(
         return False
     if k.shape[0] != v.shape[0]:
         return False
-    if not shuffled_kv_cache and k.shape[1:] != (_PAGE_SIZE, num_kv_heads, _HEAD_DIM):
+    if not shuffled_kv_cache and (
+        k.shape[2:] != (num_kv_heads, _HEAD_DIM)
+        or k.shape[1] not in (_PAGE_SIZE, *_SUBPAGE_SIZES)
+    ):
         return False
     # The shuffled K/V shapes are checked exactly in _kv_strides_ok_5d.
     return all(
@@ -496,7 +510,7 @@ def _strides_ok(
 
 
 def _linear_kv_strides(k, v, num_kv_heads, head_size):
-    """(page, token, head) element strides of a linear [pages, 64, Hkv, D] K/V pair.
+    """(page, token, head) element strides of a linear [pages, page_size, Hkv, D] K/V pair.
 
     None for the dense layout (the AOT keys), False when the kernel cannot address
     it. K and V share one set of compile-time strides, so they must agree; a
@@ -512,22 +526,40 @@ def _linear_kv_strides(k, v, num_kv_heads, head_size):
     if k_strides != v_strides or k_strides[3] != 1:
         return False
     strides = tuple(k_strides[:3])
+    page_size = k.shape[1]
     page_row = num_kv_heads * head_size
-    if strides == (_PAGE_SIZE * page_row, page_row, head_size):
+    if strides == (page_size * page_row, page_row, head_size):
         return None
-    if paged_kv_strides_error(strides, num_kv_heads, head_size, _PAGE_SIZE):
+    if paged_kv_strides_error(strides, num_kv_heads, head_size, page_size):
         return False
     return strides
 
 
-def _packed_kv_strides(num_kv_heads, head_size):
-    """Strides of vLLM's K|V-packed page: K and V are the halves of each head's
-    [page, 2 * D] block of a [pages, Hkv, page, 2 * D] buffer."""
+def _packed_kv_strides(num_kv_heads, head_size, page_size):
+    """_linear_kv_strides of vLLM's K|V-packed page: K and V are the halves of each
+    head's [page, 2 * D] block of a [pages, Hkv, page, 2 * D] buffer."""
     return (
-        num_kv_heads * _PAGE_SIZE * 2 * head_size,
+        num_kv_heads * page_size * 2 * head_size,
         2 * head_size,
-        _PAGE_SIZE * 2 * head_size,
+        page_size * 2 * head_size if num_kv_heads > 1 else head_size,
     )
+
+
+def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
+    """Whether AOT builds the key of a call that run-only must otherwise decline:
+    decode reuses the packed prefill keys, built at _AOT_NUM_KV_HEADS, and only
+    vLLM's K|V-packed strides have strided or sub-page keys. Other dense or
+    shuffled 64-token prefill shapes are not listed here; they raise on a miss."""
+    packed = group in _PACKED_BN64_GROUPS
+    if decode and not (packed and num_kv_heads == _AOT_NUM_KV_HEADS):
+        return False
+    if kv_strides is None and page_size == _PAGE_SIZE:
+        return True
+    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+        return False
+    if page_size == _PAGE_SIZE:
+        return packed and num_kv_heads == _AOT_NUM_KV_HEADS
+    return causal and (num_kv_heads, group) in _AOT_SUBPAGE_HEADS
 
 
 def _page_view(t, kv_strides):
@@ -541,7 +573,7 @@ def _page_view(t, kv_strides):
     if kv_strides is None:
         return t.reshape(t.shape[0], -1)
     page, token, head = kv_strides
-    span = (t.shape[2] - 1) * head + (_PAGE_SIZE - 1) * token + t.shape[3]
+    span = (t.shape[2] - 1) * head + (t.shape[1] - 1) * token + t.shape[3]
     return t.as_strided((t.shape[0], span), (page, 1))
 
 
@@ -555,11 +587,13 @@ def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
     return window_size == (-1, -1) and block_table is not None and not skip_reduce
 
 
-def _page_geometry_ok(block_size, max_seqlen_k) -> bool:
-    """Structural page shape, not tunable: fixed page size, KV within the staged
+def _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache) -> bool:
+    """Structural page shape, not tunable: 64-token pages, or _SUBPAGE_SIZES on a
+    linear cache (_shapes_ok requires the packed body), and KV within the staged
     block-table window."""
+    pages = (_PAGE_SIZE,) if shuffled_kv_cache else (_PAGE_SIZE, *_SUBPAGE_SIZES)
     return (
-        block_size == _PAGE_SIZE
+        block_size in pages
         and (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
     )
 
@@ -579,9 +613,9 @@ def _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table) -> bool:
 
 def _descales_ok(q_descale, k_descale, v_descale) -> bool:
     """Per-tensor fp8 descales are mandatory: the kernel reads all three to form
-    c_logit_scale and the V dequant. numel()==1 admits both a 1-D [1] tensor and
-    a 0-dim scalar; _as_1d_descale normalizes the latter before it reaches the
-    kernel (see flydsl_unified_attention)."""
+    c_logit_scale and the V dequant. They reach here through _as_1d_descale, so
+    numel()==1 admits a [1] tensor, a 0-dim scalar and a broadcast scalar alike;
+    per-head descales decline."""
     return all(
         d is not None and d.dtype == torch.float32 and d.numel() == 1
         for d in (q_descale, k_descale, v_descale)
@@ -594,10 +628,19 @@ def _as_1d_descale(d):
     vLLM passes per-tensor fp8 descales as 0-dim scalars (shape ()). FlyDSL's
     from_dlpack rejects those -- a scalar has no stride-1 axis to auto-mark
     layout-dynamic -- so widen to [1] here. reshape on a 0-dim tensor is a view,
-    not a copy, and numel is unchanged so _descales_ok still passes. Passes None
-    and already-1-D descales through untouched."""
+    not a copy, and numel is unchanged so _descales_ok still passes. A scalar
+    broadcast with ``expand`` (stride 0 on every axis longer than 1, as vLLM's
+    ROCM_AITER_FA passes [num_seqs, num_kv_heads]) is narrowed to a [1] view of
+    its one value. Passes None and other descales through untouched, so per-head
+    ones stay declined."""
     if d is not None and d.ndim == 0:
         return d.reshape(1)
+    if (
+        d is not None
+        and (d.ndim > 1 or d.numel() > 1)
+        and all(s == 0 or n == 1 for n, s in zip(d.shape, d.stride()))
+    ):
+        return d.as_strided((1,), (1,))
     return d
 
 
@@ -669,7 +712,7 @@ def _supported(
 
     return (
         _dispatch_mode_ok(window_size, block_table, skip_reduce)
-        and _page_geometry_ok(block_size, max_seqlen_k)
+        and _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache)
         and _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table)
         and _descales_ok(q_descale, k_descale, v_descale)
         and _geometry_ok(head_size, num_query_heads, num_kv_heads)
@@ -794,31 +837,22 @@ def flydsl_unified_attention(
     ):
         return None
     block_table = block_table[:num_seqs]
-    # Of the strided keys AOT builds only vLLM's K|V-packed page at _AOT_NUM_KV_HEADS;
-    # other strides decline rather than miss the cache. See the run_only note below.
-    if (
-        kv_strides is not None
-        and _flydsl_runtime.run_only
-        and not (
-            num_kv_heads == _AOT_NUM_KV_HEADS
-            and kv_strides == _packed_kv_strides(num_kv_heads, q.shape[-1])
-        )
-    ):
-        return None
-
+    page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
     packed_bn64 = group in _PACKED_BN64_GROUPS
 
+    # FlyDSL exposes no stable runtime-options API, so read the parsed run_only
+    # option directly (not os.environ, whose OptBool parse differs). A run-only
+    # deployment serves AOT artifacts only, so it declines what _aot_built says
+    # has none; pa_decode has none either.
+    run_only = _flydsl_runtime.run_only
+    if run_only and not _aot_built(
+        num_kv_heads, group, page_size, kv_strides, causal, max_seqlen_q == 1
+    ):
+        return None
+
     if max_seqlen_q == 1:
-        # FlyDSL exposes no stable runtime-options API, so read the parsed
-        # run_only option directly (not os.environ, whose OptBool parse differs).
-        run_only = _flydsl_runtime.run_only
-        # Decode on the fmha kernel reuses the packed prefill keys, which AOT
-        # builds only at _AOT_NUM_KV_HEADS; any other decode shape has no
-        # artifact, so run-only deployments decline it. pa_decode has none either.
-        if run_only and not (packed_bn64 and num_kv_heads == _AOT_NUM_KV_HEADS):
-            return None
         if not run_only and _pa_decode_ok(
             max_seqlen_q, shuffled_kv_cache, out, num_seqs
         ):
@@ -901,6 +935,7 @@ def flydsl_unified_attention(
             block_m,
             packed_bn64=packed_bn64,
             kv_strides=kv_strides,
+            kv_page_size=page_size,
             **bn64_key,
         )
         q_flat, out_flat = _as_i8(q).reshape(-1), out.reshape(-1)

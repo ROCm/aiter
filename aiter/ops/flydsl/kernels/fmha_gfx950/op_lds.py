@@ -102,6 +102,13 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
     def __init__(self, ctx):
         super().__init__(ctx)
 
+    def _tile_page(self, page_id):
+        """The page of a one-page tile: conventional_bn64 passes the tile's page list (ctx.page_ids), the
+        default body one page id."""
+        if const_expr(self.traits.BODY_VARIANT == "conventional_bn64"):
+            return fx.Int64(page_id[0])
+        return page_id
+
     def load_k(self, tile_start, buf_id, page_id=None, real_tile=False, full=False):
         """DMA one K tile into LDS, one pass per head-dim band.
 
@@ -112,11 +119,13 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
         traits = self.traits
         eb = traits.ELEM_BYTES
         k_div = self.k_div
-        if const_expr(traits.PAGED):
-            k_div = self.kv_page_div("k", page_id, tile_start, real_tile)
+        if const_expr(traits.PAGED and traits.KV_SUBPAGES == 1):
+            k_div = self.kv_page_div(
+                "k", self._tile_page(page_id), tile_start, real_tile
+            )
         k_lds_byte_base = self.lds_kv_base_idx + self.k_buf_base(buf_id) * eb
         if const_expr(traits.BODY_VARIANT == "conventional_bn64"):
-            self._load_k_bn64(k_div, tile_start, k_lds_byte_base, full)
+            self._load_k_bn64(k_div, tile_start, k_lds_byte_base, full, page_id)
         else:
             self._load_k_bands(k_div, tile_start, k_lds_byte_base)
 
@@ -143,7 +152,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
         valid = n_in_tile + tile_start < self.seqlen_kv_v
         return valid.select(src_elem, fx.Index(0x7FFFFFF0))
 
-    def _load_k_bn64(self, k_div, tile_start, k_lds_byte_base, full=False):
+    def _load_k_bn64(self, k_div, tile_start, k_lds_byte_base, full=False, pages=None):
         traits = self.traits
         if const_expr(traits.K_SHUFFLED):
             self._load_k_bn64_shuffled(k_div, tile_start, k_lds_byte_base, full)
@@ -170,7 +179,49 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
                     global_d, n_in_tile, tile_start, full
                 )
             lds_addr = k_lds_byte_base + stripe * traits.K_BAND_LINE_STRIDE[0]
-            self.buffer_load_lds_128(k_div, lds_addr, src_elem, 0)
+            if const_expr(traits.KV_SUBPAGES > 1):
+                self._gather_k_stripe(
+                    pages, lds_addr, n_in_tile, global_d, tile_start, full
+                )
+            else:
+                self.buffer_load_lds_128(k_div, lds_addr, src_elem, 0)
+
+    def _gather_k_stripe(self, pages, lds_addr, n_in_tile, global_d, tile_start, full):
+        """A K stripe holds all BLOCK_N tokens of one head-dim chunk, so its lanes span KV_SUBPAGES pages: one
+        global_load_lds on 64-bit per-lane addresses, unbounded by any descriptor, so every page id must be a
+        page of the row (ctx.page_ids guarantees it).
+
+        Nothing zeroes a token past the sequence end, so its lane reads the tile's first token (or, in a full
+        prefetch, a token of the row's last page); its score is masked to -inf either way.
+        """
+        n = fx.Int32(n_in_tile)
+        if const_expr(not full):
+            n = (n + fx.Int32(tile_start) < self.seqlen_kv_i32).select(n, fx.Int32(0))
+        in_page_n, sub = self.tile_token_page(n)
+        page = fx.Int32(pages[0])
+        for i in range_constexpr(1, self.traits.KV_SUBPAGES):
+            page = (sub == fx.Int32(i)).select(fx.Int32(pages[i]), page)
+        in_page = (
+            fx.Int32(self.kv_gmem_elem_offset)
+            + in_page_n * fx.Int32(self.stride_kv_n_v)
+            + fx.Int32(global_d)
+        )
+        # Page ids and in-page offsets are non-negative: zero-extend into one 64-bit multiply-add.
+        src = fx.add_offset(
+            self.k_iter,
+            fx.Int64(fx.Uint32(page)) * self.page_byte_stride
+            + fx.Int64(fx.Uint32(in_page)),
+        )
+        dst = fx.inttoptr(self.lds_ptr_ty, fx.Int32(lds_addr))
+        # Raw rocdl op: FlyDSL has no synchronous global-to-LDS copy atom. cdna4.GlobalLoadAsyncLDS128b completes
+        # through asyncmark / wait_asyncmark, but the bn64 pipeline waits on hand-counted vmcnt covering K and V
+        # together; rocdl.global.load.lds counts in vmcnt, so those waits keep covering it.
+        rocdl.global_load_lds(
+            fx.as_ir_value(fx.to_llvm_ptr(src)),
+            fx.as_ir_value(fx.to_llvm_ptr(dst)),
+            16,
+            0,
+        )
 
     def _load_k_bn64_shuffled(self, k_div, tile_start, k_lds_byte_base, full=False):
         """One DMA per 16-byte head-dim chunk: all 64 tokens of a chunk are 1 KB contiguous in the shuffled page.
@@ -258,7 +309,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
 
     def _stage_v_fp8_coalesced(self, tile_start, buf_id, page_id, real_tile=False):
         traits = self.traits
-        v_div = self.kv_page_div("v", page_id, tile_start, real_tile)
+        v_div = self.kv_page_div("v", self._tile_page(page_id), tile_start, real_tile)
         aligned_base = ((self.lds_vt_base_idx + 127) // 128) * 128
         buf_off = buf_id * traits.BLOCK_N * traits.HEAD_DIM_V
         num_dma = traits.BLOCK_N * traits.HEAD_DIM_V // 1024
@@ -276,8 +327,8 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
     def _stage_v_fp8_block_dma(self, tile_start, buf_id, page_id=None):
         traits = self.traits
         v_div = self.v_div
-        if const_expr(traits.PAGED):
-            v_div = self.kv_page_div("v", page_id, tile_start)
+        if const_expr(traits.PAGED and traits.KV_SUBPAGES == 1):
+            v_div = self.kv_page_div("v", self._tile_page(page_id), tile_start)
         nbands = traits.HEAD_DIM_V // 16
         v_tile_bytes = (traits.BLOCK_N // 8) * nbands * 128
         buf_off = buf_id * v_tile_bytes
@@ -310,6 +361,27 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
             src_elem = (
                 self.v_gmem_elem_offset + fx.Index(n) * self.stride_v_n_v + d_block * 16
             )
+            if const_expr(traits.KV_SUBPAGES > 1):
+                # One DMA moves one 8-token group (a wave of slots at head 128), permuted within its 16-token
+                # group, so its page is that of token 8 * dma_id: wave-uniform, as dma_id comes from wave_id_uni.
+                assert (
+                    slots_per_group == traits.WARP_SIZE
+                ), "sub-page V needs head_dim_v 128"
+                _, sub = self.tile_token_page(fx.Int32(dma_id) * fx.Int32(8))
+                page = fx.Int32(page_id[0])
+                for i in range_constexpr(1, traits.KV_SUBPAGES):
+                    page = (sub == fx.Int32(i)).select(fx.Int32(page_id[i]), page)
+                v_div = self.kv_page_div(
+                    "v",
+                    fx.Int64(page),
+                    fx.Int32(tile_start) + sub * fx.Int32(traits.KV_PAGE_SIZE),
+                )
+                in_page_n, _ = self.tile_token_page(n)
+                src_elem = (
+                    self.v_gmem_elem_offset
+                    + fx.Index(in_page_n) * self.stride_v_n_v
+                    + d_block * 16
+                )
             if const_expr(num_dma % traits.NUM_WAVES == 0 or pas < passes - 1):
                 if const_expr(traits.PAGED):
                     self.buffer_load_lds_128(v_div, lds_addr, src_elem, 0)
