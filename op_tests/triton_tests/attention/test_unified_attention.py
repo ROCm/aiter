@@ -641,6 +641,7 @@ def test_triton_unified_attn(
         SimpleNamespace(
             q_dtype=q_dtype,
             kv_cache_dtype=kv_dtype,
+            v_cache_dtype=kv_dtype,
             softcap=soft_cap,
             use_qq_bias=False,
             use_alibi_slopes=False,
