@@ -42,6 +42,8 @@ def is_flydsl_available(device_index: int) -> bool:
 # Page size is structural, not a builder parameter: the paged path addresses KV
 # in BLOCK_N-sized pages and BLOCK_N is pinned at 64 by the MFMA tile.
 _PAGE_SIZE = 64
+# Smaller cache pages (vLLM ROCM_AITER_FA uses 16) run on the packed linear body only.
+_SUBPAGE_SIZES = (16, 32)
 
 # Head dim is fixed by the kernel (it raises on anything else).
 _HEAD_DIM = 128
@@ -112,6 +114,7 @@ def _get_kernel(
     batch_chunks: int = 1,
     interleaved: bool = False,
     kv_strides: tuple | None = None,
+    kv_page_size: int = _PAGE_SIZE,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -146,6 +149,7 @@ def _get_kernel(
         batch_interleave_group=1,
         num_kv_splits=1,
         kv_strides=kv_strides,
+        kv_page_size=kv_page_size,
         **variant,
     )
 
@@ -392,7 +396,8 @@ def _shapes_ok(
     # Packed BN64 reads page ids straight from the table, so every KV page needs an entry in its row (the
     # default body stages the row in LDS and checks the width itself).
     packed = q.shape[1] // num_kv_heads in _PACKED_BN64_GROUPS
-    if packed and block_table.shape[1] < -(-max_seqlen_k // _PAGE_SIZE):
+    page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
+    if packed and block_table.shape[1] < -(-max_seqlen_k // page_size):
         return False
     # Metadata is read as flat int32 vectors; the tensor adaptor needs a stride-1 axis.
     for meta in (seqused_k, cu_seqlens_q):
@@ -406,7 +411,10 @@ def _shapes_ok(
         return False
     if k.shape[0] != v.shape[0]:
         return False
-    if not shuffled_kv_cache and k.shape[1:] != (_PAGE_SIZE, num_kv_heads, _HEAD_DIM):
+    if not shuffled_kv_cache and (
+        k.shape[2:] != (num_kv_heads, _HEAD_DIM)
+        or k.shape[1] not in (_PAGE_SIZE, *_SUBPAGE_SIZES)
+    ):
         return False
     # The shuffled K/V shapes are checked exactly in _kv_strides_ok_5d.
     return all(
@@ -476,7 +484,7 @@ def _strides_ok(
 
 
 def _linear_kv_strides(k, v, num_kv_heads, head_size):
-    """(page, token, head) element strides of a linear [pages, 64, Hkv, D] K/V pair.
+    """(page, token, head) element strides of a linear [pages, page_size, Hkv, D] K/V pair.
 
     None for the dense layout (the AOT keys), False when the kernel cannot address
     it. K and V share one set of compile-time strides, so they must agree; a
@@ -485,8 +493,9 @@ def _linear_kv_strides(k, v, num_kv_heads, head_size):
     strides = k.stride()
     if v.stride() != strides or strides[3] != 1:
         return False
+    page_size = k.shape[1]
     page_row = num_kv_heads * head_size
-    if strides[:3] == (_PAGE_SIZE * page_row, page_row, head_size):
+    if strides[:3] == (page_size * page_row, page_row, head_size):
         return None
     page, token, head = strides[:3]
     # Mirrors the traits check: 16-byte vectors, and each head's page tile inside
@@ -494,7 +503,7 @@ def _linear_kv_strides(k, v, num_kv_heads, head_size):
     if (
         any(s <= 0 or s % _KV_VEC_SIZE for s in (page, token, head))
         or token < head_size
-        or (num_kv_heads - 1) * head + (_PAGE_SIZE - 1) * token + head_size > page
+        or (num_kv_heads - 1) * head + (page_size - 1) * token + head_size > page
         or page >= _FP8_MAX_FLAT_ELEMS
     ):
         return False
@@ -512,7 +521,7 @@ def _page_view(t, kv_strides):
     if kv_strides is None:
         return t.reshape(t.shape[0], -1)
     page, token, head = kv_strides
-    span = (t.shape[2] - 1) * head + (_PAGE_SIZE - 1) * token + t.shape[3]
+    span = (t.shape[2] - 1) * head + (t.shape[1] - 1) * token + t.shape[3]
     return t.as_strided((t.shape[0], span), (page, 1))
 
 
@@ -527,10 +536,10 @@ def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
 
 
 def _page_geometry_ok(block_size, max_seqlen_k) -> bool:
-    """Structural page shape, not tunable: fixed page size, KV within the staged
-    block-table window."""
+    """Structural page shape, not tunable: 64-token pages (16/32 on the packed
+    linear body, checked at launch), KV within the staged block-table window."""
     return (
-        block_size == _PAGE_SIZE
+        block_size in (_PAGE_SIZE, *_SUBPAGE_SIZES)
         and (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
     )
 
@@ -565,10 +574,19 @@ def _as_1d_descale(d):
     vLLM passes per-tensor fp8 descales as 0-dim scalars (shape ()). FlyDSL's
     from_dlpack rejects those -- a scalar has no stride-1 axis to auto-mark
     layout-dynamic -- so widen to [1] here. reshape on a 0-dim tensor is a view,
-    not a copy, and numel is unchanged so _descales_ok still passes. Passes None
-    and already-1-D descales through untouched."""
+    not a copy, and numel is unchanged so _descales_ok still passes. A scalar
+    broadcast with ``expand`` (stride 0 on every axis longer than 1, as vLLM's
+    ROCM_AITER_FA passes [num_seqs, num_kv_heads]) is narrowed to a [1] view of
+    its one value. Passes None and other descales through untouched, so per-head
+    ones stay declined."""
     if d is not None and d.ndim == 0:
         return d.reshape(1)
+    if (
+        d is not None
+        and (d.ndim > 1 or d.numel() > 1)
+        and all(s == 0 or n == 1 for n, s in zip(d.shape, d.stride()))
+    ):
+        return d.as_strided((1,), (1,))
     return d
 
 
@@ -757,17 +775,18 @@ def flydsl_unified_attention(
         return None
     block_table = block_table[:num_seqs]
     kv_strides = (
-        None
-        if shuffled_kv_cache
-        else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
+        None if shuffled_kv_cache else _linear_kv_strides(k, v, num_kv_heads, _HEAD_DIM)
     )
-    # AOT builds only the dense-layout keys.
-    if kv_strides is not None and _flydsl_runtime.run_only:
+    page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
+    # AOT builds only the dense-layout keys at 64-token pages.
+    if _flydsl_runtime.run_only and (kv_strides is not None or page_size != _PAGE_SIZE):
         return None
 
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
     packed_bn64 = group in _PACKED_BN64_GROUPS
+    if page_size != _PAGE_SIZE and not packed_bn64:
+        return None
 
     if max_seqlen_q == 1:
         # FlyDSL exposes no stable runtime-options API, so read the parsed
@@ -858,6 +877,7 @@ def flydsl_unified_attention(
             block_m,
             packed_bn64=packed_bn64,
             kv_strides=kv_strides,
+            kv_page_size=page_size,
             **bn64_key,
         )
         q_flat, out_flat = _as_i8(q).reshape(-1), out.reshape(-1)
