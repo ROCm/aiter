@@ -3235,10 +3235,10 @@
       "K": 128,
       "selection": "exact",
       "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x128_mw2_nw2_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t16x256x128_mw1_nw4_nb2_sk1_cm1_cn2",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x128_mw2_nw2_nb2_sk1_cm1_cn4",
       "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t16x256x128_mw1_nw4_nb2_sk1_cm1_cn2",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3375,10 +3375,10 @@
       "K": 128,
       "selection": "default",
       "expected_exact_kernel": null,
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
-      "candidate_origin_commit": null,
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t64x128x128_mw2_nw1_nb2_sk1_cm1_cn1",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t64x128x128_mw2_nw1_nb2_sk1_cm1_cn1",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t64x128x128_mw2_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": null
     },
     {
@@ -3473,10 +3473,10 @@
       "K": 128,
       "selection": "default",
       "expected_exact_kernel": null,
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
-      "candidate_origin_commit": null,
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": null
     },
     {
@@ -3487,10 +3487,10 @@
       "K": 128,
       "selection": "exact",
       "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm5_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm5_cn1",
       "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw1_nw4_nb2_sk1_cm1_cn1",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3571,10 +3571,10 @@
       "K": 128,
       "selection": "exact",
       "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x128_mw2_nw2_nb2_sk1_cm4_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x128_mw2_nw2_nb2_sk1_cm4_cn1",
       "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3584,11 +3584,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x256x128_mw2_nw2_nb2_sk1_cm4_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t64x256x128_mw2_nw2_nb2_sk1_cm4_cn1",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3599,10 +3599,10 @@
       "K": 128,
       "selection": "default",
       "expected_exact_kernel": null,
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
-      "candidate_origin_commit": null,
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
       "expected_override_provenance": null
     },
     {
@@ -3612,11 +3612,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm4_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm4_cn1",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3626,11 +3626,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t128x128x128_mw4_nw1_nb2_sk1_cm1_cn1_ps2",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3640,11 +3640,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm4_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm4_cn1",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3654,11 +3654,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm8_cn1",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm8_cn1",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3668,11 +3668,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3682,11 +3682,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3696,11 +3696,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3710,11 +3710,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3724,11 +3724,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3738,11 +3738,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn8",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn8",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3752,11 +3752,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn8",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn8",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3766,11 +3766,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3780,11 +3780,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn4",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps6",
       "expected_override_provenance": "retuned"
     },
     {
@@ -3794,11 +3794,11 @@
       "N": 12288,
       "K": 128,
       "selection": "exact",
-      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm2_cn2",
-      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
-      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm2_cn2",
-      "candidate_origin_commit": "167b242ff86619dcaf7b8dd64516cf5c0a462943",
-      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_wmma_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1",
+      "expected_exact_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12",
+      "expected_default_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12",
+      "expected_effective_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12",
+      "candidate_origin_commit": "e9906a1db19cf494b5359582c873d8842cf2e907",
+      "expected_default_requested_kernel": "flydsl_mxfp8_128_bpreshuffle_sweep_wmma_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12",
       "expected_override_provenance": "retuned"
     },
     {
@@ -9471,5 +9471,9 @@
       "expected_default_requested_kernel": null,
       "expected_override_provenance": null
     }
+  ],
+  "additional_source_commits": [
+    "e9906a1db19cf494b5359582c873d8842cf2e907",
+    "2dbfad48b53ed6b06eb6e42d677108e2735edd88"
   ]
 }
