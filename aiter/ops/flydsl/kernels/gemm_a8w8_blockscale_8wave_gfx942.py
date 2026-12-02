@@ -21,17 +21,13 @@ B operands are read once per K tile; A packet p is read in stage p. Each packet
 of the next K tile is loaded during this tile and written to LDS one stage
 later (one-stage load lead, "pf1"). Waves 4-7 trail waves 0-3 by one barrier,
 and each compute phase runs at s_setprio 3. ScaleA uses per-lane buffer loads;
-ScaleB retains its inline-asm scalar buffer loads.
+ScaleB uses scalar buffer loads (tensor_shim.buf_scalar_load) into SGPRs.
 
 Names and helpers follow the gfx950 8-wave kernel
 (gemm_a8w8_blockscale_8wave_gfx950.py). Global A/B loads go through
 _buffer_load_dwordx4 below: one buffer_load_dwordx4 with a byte voffset and
 soffset. Each raw rocdl/llvm call names the stable API it stands in for and
 why that API is not used.
-
-At K = 128 (one K tile) the two inline-asm s_buffer_load_dword of the next
-tile's B scales still load values nothing reads. FlyDSL 0.5.3 gives the two
-loads separate SGPRs, so they do not write the same register.
 
 The epilogue rounds the FP32 results to BF16 or FP16 to nearest even, as the
 gfx950 8-wave kernel does.
@@ -40,12 +36,12 @@ gfx950 8-wave kernel does.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
+from aiter.ops.flydsl.kernels.tensor_shim import buf_scalar_load
 
 
 def _buffer_resource(tensor, num_records_bytes):
@@ -70,21 +66,6 @@ def _buffer_load_dwordx4(rsrc, voffset_bytes, soffset_bytes):
     )
 
 
-def _s_buffer_load_f32(rsrc, offset_bytes):
-    """Scalar s_buffer_load_dword hidden from LLVM; wait lgkmcnt(0) before use."""
-    # Inline asm, as gfx950's load_scale_b_inline, not tensor_shim.buf_scalar_load:
-    # the tracked SMEM intrinsic lacks a memory operand in this LLVM and gets
-    # conservative waits. Every use follows the pipeline's own lgkmcnt(0) waits.
-    value = _llvm.inline_asm(
-        T.f32,
-        [rsrc, fx.Int32(offset_bytes).ir_value()],
-        "s_buffer_load_dword $0, $1, $2",
-        "=s,s,s",
-        has_side_effects=True,
-    )
-    return fx.Float32(value)
-
-
 def compile_gemm_fp8_blockscale_gfx942(
     TILE_M,
     TILE_N,
@@ -96,7 +77,7 @@ def compile_gemm_fp8_blockscale_gfx942(
     """Compile the 2x4-LDS pf1 blockscale kernel with VGPR-staged A/B loads.
 
     The pipeline has a one-stage A/B load lead, ScaleA loads one stage ahead,
-    inline-asm scalar ScaleB loads one K tile ahead, and one scalar FMA per
+    scalar ScaleB loads one K tile ahead, and one scalar FMA per
     MFMA. Each compute phase raises s_setprio to 3; waves 4-7 trail waves
     0-3 by one barrier. preshuffle_b uses the FP8 (16, 16) weight shuffle; only
     its B load and LDS write offsets differ from the plain path.
@@ -209,7 +190,7 @@ def compile_gemm_fp8_blockscale_gfx942(
         scaleA_rsrc = _buffer_resource(
             argScaleA, num_records_bytes=M * (scaleA_stride * 4)
         )
-        scaleB_rsrc = _buffer_resource(
+        scaleB = rocdl.make_buffer_tensor(
             argScaleB, num_records_bytes=ceildiv(N, 128) * scaleA_stride * 4
         )
 
@@ -366,16 +347,27 @@ def compile_gemm_fp8_blockscale_gfx942(
 
         def load_scale_b(slot, ki):
             # The two ScaleB values (quadrant_n 0/1) of K tile ki, into SGPRs.
+            # buf_scalar_load emits rocdl.ptr.s.buffer.load, which LLVM tracks
+            # without the extra waits of the legacy intrinsic. The three hints
+            # below keep the ISA of the former inline-asm loads.
             for quadrant_n in range_constexpr(2):
+                if const_expr(quadrant_n == 1):
+                    # Keep the second address add between the loads: back to
+                    # back they form an SMEM clause, which needs an s_nop when
+                    # one load's result SGPR is the other's offset SGPR.
+                    rocdl.sched_barrier(0)
+                # buf_scalar_load takes a dword index; LLVM folds this >> 2 into
+                # its * 4, keeping the byte address math.
+                scale = buf_scalar_load(
+                    scaleB, (scaleB_offsets[quadrant_n] + ki * 4) >> 2
+                )
+                # No fx op pins a side-effect-free load in place: without a
+                # convergent use, LLVM's IR Sink pass moves it to its first
+                # use, the epilogue when K <= 384 (no K loop), exposing its
+                # latency there. readfirstlane emits no instruction.
+                scale = rocdl.readfirstlane(T.i32, scale)
                 mfma_scaleB[None, slot * 2 + quadrant_n].store(
-                    Vec.from_elements(
-                        [
-                            _s_buffer_load_f32(
-                                scaleB_rsrc, scaleB_offsets[quadrant_n] + ki * 4
-                            )
-                        ],
-                        fx.Float32,
-                    )
+                    Vec.from_elements([fx.Int32(scale).bitcast(fx.Float32)], fx.Float32)
                 )
 
         def barrier():

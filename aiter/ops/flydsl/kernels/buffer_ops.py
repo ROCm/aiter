@@ -32,7 +32,6 @@ Example:
 from __future__ import annotations
 
 import inspect
-import typing
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -47,13 +46,6 @@ from flydsl.runtime.device import is_rdna_arch
 _RAW_PTR_BUFFER_AUX_IS_ATTRIBUTE = (
     inspect.signature(fx.rocdl.RawPtrBufferLoadOp).parameters["aux"].kind
     is inspect.Parameter.KEYWORD_ONLY
-)
-
-# Newer FlyDSL's fx.rocdl.s_buffer_load also takes a raw buffer resource and 2, 8
-# or 16 words, and emits llvm.amdgcn.ptr.s.buffer.load. Older FlyDSL (the pinned
-# 0.5.3) takes only an fx.Pointer and 1 or 4 words.
-_S_BUFFER_LOAD_TAKES_RSRC = ir.Value in typing.get_args(
-    inspect.signature(fx.rocdl.s_buffer_load).parameters["ptr"].annotation
 )
 
 
@@ -387,10 +379,9 @@ def _s_buffer_load(
     rsrc: ir.Value, offset: fx.Int32, count: int, cache_modifier: int
 ) -> ir.Value:
     """``count`` i32 words at i32 element ``offset`` through SMEM."""
-    if _S_BUFFER_LOAD_TAKES_RSRC:
-        return fx.rocdl.s_buffer_load(
-            rsrc, offset, count=count, cache_modifier=cache_modifier
-        ).ir_value()
+    # return fx.rocdl.s_buffer_load(
+    #     rsrc, offset, count=count, cache_modifier=cache_modifier
+    # ).ir_value()
     # Raw rocdl op until requirements.txt pins a FlyDSL whose s_buffer_load takes
     # a raw resource. The pinned one emits the legacy <4 x i32>
     # llvm.amdgcn.s.buffer.load, whose memory operand has no address space, so
@@ -432,7 +423,7 @@ def buffer_load(
         soffset_bytes: Optional scalar offset (in BYTES) added by the buffer instruction (soffset).
                       Use this to fold small constant deltas into the instruction instead of emitting
                       extra VGPR address arithmetic.
-        is_scalar: Emit a uniform/SGPR scalar load (fx.rocdl.s_buffer_load,
+        is_scalar: Emit a uniform/SGPR scalar load (rocdl.ptr.s.buffer.load,
                       llvm.amdgcn.ptr.s.buffer.load) instead of the
                       vector buffer load. Use only for wave-uniform addresses to route through the
                       SMEM cache and land the result directly in SGPRs. Restricted to vec_width 1, 4, 8 or 16;
