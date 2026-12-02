@@ -427,6 +427,7 @@ __all__ = [
     "EXPERT_COUNTS",
     "MAX_TOPK",
     "SCORE_FUNCS",
+    "TILE_MS",
     "build_moe_router_topk_module",
     "router_topk_geometry",
 ]
