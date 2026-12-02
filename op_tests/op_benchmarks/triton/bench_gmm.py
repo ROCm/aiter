@@ -17,6 +17,9 @@ import torch
 import triton
 
 # AITER: Triton kernel wrappers
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import (
+    gmm_wgrad as gluon_gmm_wgrad,
+)
 from aiter.ops.triton.gemm.grouped.gmm import (
     gmm as triton_gmm,
 )
@@ -579,6 +582,21 @@ def parse_args() -> argparse.Namespace:
         help="write performance results to CSV file in the current directory",
     )
     parser.add_argument("--verbose", action="store_true", help="enable verbose output")
+    parser.add_argument(
+        "--wgrad",
+        action="store_true",
+        help="run gfx950 Gluon wgrad grouped GEMM benchmark (dW = dY^T @ X per group)",
+    )
+    parser.add_argument(
+        "--wgrad-accum",
+        action="store_true",
+        help="pass accum=True to the wgrad kernel (accumulate into existing dw)",
+    )
+    parser.add_argument(
+        "--wgrad-check",
+        action="store_true",
+        help="check each wgrad shape against FP32 reference",
+    )
 
     try:
         return validate_args(parser.parse_args())
@@ -588,6 +606,79 @@ def parse_args() -> argparse.Namespace:
         parser.print_usage()
         print(f"{sys.argv[0]}: error: {arg_error}")
         sys.exit(1)
+
+
+# Wgrad benchmark.
+# ------------------------------------------------------------------------------
+
+# fmt: off
+WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
+    #   GM,    N,    K,   G
+    (16384, 8192, 4096,  16),
+    (16384, 6144, 3072,  32),
+    (65536, 4096, 4096,   8),
+    (32768, 8192, 4096,   8),
+]
+# fmt: on
+
+
+def _even_splits(gm: int, g: int, device: torch.device) -> torch.Tensor:
+    base, rem = divmod(gm, g)
+    sizes = [base + (1 if i < rem else 0) for i in range(g)]
+    return torch.tensor(sizes, dtype=torch.int32, device=device)
+
+
+def benchmark_gmm_wgrad(
+    accum: bool = False,
+    check: bool = False,
+    bench_shape: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Benchmark the gfx950 Gluon wgrad grouped GEMM kernel."""
+    device = torch.device("cuda")
+    shapes = [bench_shape] if bench_shape is not None else WGRAD_SHAPES
+
+    logger.info("Benchmarking Gluon wgrad GMM (gfx950), accum=%s:", accum)
+    print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
+    if check:
+        print(f" {'max_err':>8}", end="")
+    print()
+
+    tflops_all: list[float] = []
+    for gm, n, k, g in shapes:
+        splits = _even_splits(gm, g, device)
+        dy = torch.randn(gm, n, dtype=torch.bfloat16, device=device)
+        x = torch.randn(gm, k, dtype=torch.bfloat16, device=device)
+        dw = torch.zeros(g, n, k, dtype=torch.float32, device=device)
+
+        launch = functools.partial(gluon_gmm_wgrad, dy, x, splits, dw=dw, accum=accum)
+        launch()
+        torch.cuda.synchronize()
+        ms = triton.testing.do_bench(launch)
+        tflops = 2.0 * gm * n * k / (ms * 1e-3) / 1e12
+        tflops_all.append(tflops)
+
+        label = f"M{gm // g}-G{g}-N{n}-K{k}"
+        print(f"{label:32} {ms:12.4f} {tflops:8.2f}", end="")
+
+        if check:
+            ref = torch.zeros_like(dw)
+            dw_check = torch.zeros(g, n, k, dtype=torch.float32, device=device)
+            if accum:
+                dw_check.normal_()
+                ref = dw_check.clone()
+            gluon_gmm_wgrad(dy, x, splits, dw=dw_check, accum=accum)
+            torch.cuda.synchronize()
+            row = 0
+            for i, rows in enumerate(splits.tolist()):
+                rows = int(rows)
+                ref[i] += dy[row: row + rows].float().T @ x[row: row + rows].float()
+                row += rows
+            err = (dw_check - ref).abs().max().item()
+            print(f" {err:8.2e}", end="")
+        print()
+
+    if tflops_all:
+        print(f"{'mean':32} {'-':>12} {sum(tflops_all) / len(tflops_all):8.2f}")
 
 
 # Main function: script entry point.
@@ -602,6 +693,16 @@ def main() -> None:
         level=logging.INFO if args.verbose else logging.ERROR,
     )
     logging.getLogger("matplotlib").setLevel(logging.CRITICAL + 1)
+
+    if args.wgrad:
+        shape = (args.M, args.K, args.N, args.G)
+        bench_shape = None if all(arg is None for arg in shape) else shape
+        benchmark_gmm_wgrad(
+            accum=args.wgrad_accum,
+            check=args.wgrad_check,
+            bench_shape=bench_shape,
+        )
+        return
 
     shape = (args.M, args.K, args.N, args.G)
     in_dtype = dtype_from_str(args.input_type)

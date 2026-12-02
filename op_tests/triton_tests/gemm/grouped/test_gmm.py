@@ -26,6 +26,7 @@ from aiter.ops.triton.gemm.grouped.gmm import (
 from aiter.ops.triton.gemm.grouped.gmm import (
     ptgmm as triton_ptgmm,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import gmm_wgrad
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # AITER: GMM defaults and utility functions
@@ -744,3 +745,76 @@ def test_tgmm_alt_trans_lhs_int64_group_sizes_grid_dim_override(
             out_torch[non_empty_groups],
             f"Triton {'persistent' if persistent else 'non-persistent'} TGMM doesn't match PyTorch reference TGMM.",
         )
+
+
+# Gluon wgrad grouped GEMM unit tests (gfx950 only).
+# ------------------------------------------------------------------------------
+
+requires_gfx950 = pytest.mark.skipif(
+    get_arch() != "gfx950", reason="Gluon wgrad GMM requires gfx950"
+)
+
+# fmt: off
+WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
+    #  GM,    N,    K,   G
+    (16384, 8192, 4096,  16),
+    ( 8192, 4096, 4096,   8),
+    (16384, 6144, 3072,  32),
+    ( 4096, 4096, 4096,   4),
+    (  256, 4096, 4096,  16),  # small M per group
+]
+# fmt: on
+
+
+def _even_splits(gm: int, g: int, device: torch.device) -> Tensor:
+    base, rem = divmod(gm, g)
+    sizes = [base + (1 if i < rem else 0) for i in range(g)]
+    return torch.tensor(sizes, dtype=torch.int32, device=device)
+
+
+def _torch_wgrad_ref(
+    dy: Tensor, x: Tensor, split_sizes: Tensor, dw_init: Tensor | None = None
+) -> Tensor:
+    G = split_sizes.shape[0]
+    N = dy.shape[1]
+    K = x.shape[1]
+    ref = (
+        dw_init.clone().float()
+        if dw_init is not None
+        else torch.zeros(G, N, K, dtype=torch.float32, device=dy.device)
+    )
+    row = 0
+    for g, rows in enumerate(split_sizes.tolist()):
+        rows = int(rows)
+        if rows > 0:
+            ref[g] += dy[row : row + rows].float().T @ x[row : row + rows].float()
+        row += rows
+    return ref
+
+
+@requires_gfx950
+@pytest.mark.parametrize("GM, N, K, G", WGRAD_SHAPES)
+@pytest.mark.parametrize("accum", [False, True])
+def test_gmm_wgrad(GM: int, N: int, K: int, G: int, accum: bool):
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(RNG_SEED)
+    dy = torch.randn(GM, N, dtype=torch.bfloat16, device=device, generator=gen)
+    x = torch.randn(GM, K, dtype=torch.bfloat16, device=device, generator=gen)
+    splits = _even_splits(GM, G, device)
+
+    if accum:
+        dw = torch.randn(G, N, K, dtype=torch.float32, device=device, generator=gen)
+        ref = _torch_wgrad_ref(dy, x, splits, dw_init=dw)
+        out = gmm_wgrad(dy, x, splits, dw=dw, accum=True)
+    else:
+        ref = _torch_wgrad_ref(dy, x, splits)
+        out = gmm_wgrad(dy, x, splits, accum=False)
+
+    torch.cuda.synchronize()
+    check_tensors(
+        out,
+        ref,
+        f"Gluon wgrad GMM doesn't match reference (GM={GM}, N={N}, K={K}, G={G}, accum={accum}).",
+        atol=0.02,
+        rtol=0.02,
+    )
