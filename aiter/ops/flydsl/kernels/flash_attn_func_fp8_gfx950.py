@@ -5,7 +5,8 @@
 """FlyDSL Flash Attention fp8 (e4m3fn) forward for gfx950.
 
 Q/K/V are pre-quantized e4m3fn with per-tensor fp32 shape-[1] descales; the
-output is bf16. Dense, packed-varlen and split-K.
+output is bf16 (or f16 when ``out`` is f16, non-split-K). Dense, packed-varlen and
+split-K.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ import math
 
 import torch
 
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.ops.flydsl.kernels.fmha_gfx950.op_combine import (
     dualwave_splitk_workspace_elems,
 )
@@ -223,6 +226,9 @@ def _fp8_auto_kv_splits(
     return best if makespan(best) <= _FP8_AUTOSPLIT_DENSE_MARGIN * makespan(1) else 1
 
 
+_FP8_AOT_CACHE = FlyDSLAotCache("flash_attn_fp8_gfx950")
+
+
 @functools.lru_cache(maxsize=128)
 def _build_fp8(
     num_heads: int,
@@ -241,13 +247,14 @@ def _build_fp8(
     block_m: int = 256,
     batch_interleave_group: int = 1,
     return_lse: bool = False,
+    out_dtype: str = "bf16",
 ):
     """Build (and cache) the gfx950 fp8 launcher (dense, packed varlen, or split-K)."""
     from aiter.ops.flydsl.kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
         build_flash_attn_dualwave_swp_fp8_module,
     )
 
-    return build_flash_attn_dualwave_swp_fp8_module(
+    launch = build_flash_attn_dualwave_swp_fp8_module(
         num_heads=num_heads,
         head_dim=head_dim,
         head_dim_v=head_dim_v,
@@ -264,7 +271,33 @@ def _build_fp8(
         block_m=block_m,
         batch_interleave_group=batch_interleave_group,
         return_lse=return_lse,
+        out_dtype=out_dtype,
     )
+    # The key holds every argument of this factory.
+    bind_aot(
+        launch.launcher,
+        _FP8_AOT_CACHE,
+        (
+            num_heads,
+            num_kv_heads,
+            causal,
+            rescale_threshold,
+            daz,
+            lazy_rescale,
+            setprio,
+            enable_stagger,
+            head_dim,
+            head_dim_v,
+            varlen,
+            cross_seqlen,
+            num_kv_splits,
+            block_m,
+            batch_interleave_group,
+            return_lse,
+            out_dtype,
+        ),
+    )
+    return launch
 
 
 def flydsl_flash_attn_fp8_func(
@@ -315,7 +348,8 @@ def flydsl_flash_attn_fp8_func(
             ``None`` autotunes it.
         fp8_block_m: Pin the tile height to 128 or 256. ``None`` autotunes it.
         q_descale / k_descale / v_descale: fp32 shape-[1] descales, required.
-        out: Optional pre-allocated bf16 output of shape ``q.shape[:-1] + (Dv,)``.
+        out: Optional pre-allocated bf16 or f16 (non-split-K) output of shape
+            ``q.shape[:-1] + (Dv,)``.
         return_lse: Also return the fp32 log-sum-exp of the softmax logits.
         lse: Optional pre-allocated fp32 LSE buffer; allocated here when None.
             Dense: ``[B, H, Sq]``. Varlen: ``[H, total_q]``.
@@ -326,7 +360,8 @@ def flydsl_flash_attn_fp8_func(
         stream: CUDA/HIP stream to launch on.
 
     Returns:
-        bf16 output tensor of shape ``q.shape[:-1] + (v.shape[-1],)``, or
+        bf16 (or ``out.dtype``) output tensor of shape
+        ``q.shape[:-1] + (v.shape[-1],)``, or
         ``(out, lse)`` when ``return_lse``.
     """
     if not (q.is_cuda and k.is_cuda and v.is_cuda):
@@ -347,6 +382,7 @@ def flydsl_flash_attn_fp8_func(
         )
 
     _auto_splits = num_kv_splits is None
+    _out_f16 = out is not None and out.dtype == torch.float16
     if _auto_splits:
         num_kv_splits = 1
 
@@ -509,7 +545,7 @@ def flydsl_flash_attn_fp8_func(
         else int(fp8_block_m)
     )
     splitk_supported = Sq >= 384 or (cross and not causal)
-    if _auto_splits and splitk_supported:
+    if _auto_splits and splitk_supported and not _out_f16:
         _auto = _fp8_auto_kv_splits(
             B, H, Sq, _skv_eff, causal, _num_cu(q.device), block_m=_block_m
         )
@@ -564,6 +600,7 @@ def flydsl_flash_attn_fp8_func(
                 B, causal, cross, int(num_kv_splits)
             ),
             return_lse=return_lse,
+            out_dtype="f16" if _out_f16 else "bf16",
         )
 
         _out_shape = tuple(q.shape[:-1]) + (Dv,)
@@ -573,9 +610,9 @@ def flydsl_flash_attn_fp8_func(
             raise ValueError(
                 f"flydsl_flash_attn_fp8_func: out must be {_out_shape}, got {tuple(out.shape)}"
             )
-        elif out.dtype != torch.bfloat16:
+        elif out.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
-                f"flydsl_flash_attn_fp8_func: fp8 output must be bf16, got {out.dtype}"
+                f"flydsl_flash_attn_fp8_func: fp8 output must be bf16 or f16, got {out.dtype}"
             )
         elif not out.is_contiguous():
             raise ValueError(
