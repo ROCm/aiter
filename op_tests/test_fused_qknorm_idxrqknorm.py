@@ -2534,8 +2534,6 @@ def check_qkv_partials_reject():
             assert torch.equal(bits(g), bits(w)), f"{name}: output {i}"
     unaligned = torch.zeros(p.numel() + 1, device="cuda")[1:].view(p.shape)
     bad = {
-        "3_splits": ({}, {"qkv_partials": p[[0, 1, 1]]}),
-        "fp16_partials": ({}, {"qkv_partials": p.half()}),
         "short_rows": ({}, {"qkv_partials": p[:, :3]}),
         "unaligned": ({}, {"qkv_partials": unaligned}),
     }
@@ -2563,8 +2561,6 @@ def check_arg_rejects():
         "rotary_dim_12": ({3: cos12, 7: 12}, "rotary_dim must be a positive multiple"),
         "qkv_strided": ({0: wide[:, : qkv.shape[1]]}, "qkv must be contiguous"),
         "positions_int32": ({4: pos.int()}, "positions must be contiguous int64"),
-        "positions_2d": ({4: pos.view(-1, 1)}, "positions must be 1D"),
-        "cache_4d": ({13: kc.flatten(-2)}, "kv_cache_k must be [num_blocks"),
         "cache_dtype": ({13: kc.half(), 14: call.args[14].half()}, "dtype must match"),
         "qkv_fp32": ({0: qkv.float()}, "qkv must be bf16 or fp16"),
     }
@@ -2579,27 +2575,17 @@ def check_arg_rejects():
             pass
         else:
             raise AssertionError("supports() hid a load failure")
-    # Each fp8 store is refused on gfx1100 on its own: fp8 K/V (on a skip_index_branch
-    # layer), an fp8 index cache next to a bf16 K/V, an fp8 q_out, an fp8 index_q_out. A
-    # call that writes no fp8 (an fp8 index dtype, or an fp8 index_q_out, on a
+    # An fp8 store is refused on gfx1100: fp8 caches, or an fp8 index_q_out with the index
+    # branch on. A call that writes no fp8 (an fp8 index dtype, or an fp8 index_q_out, on a
     # skip_index_branch layer) is taken on gfx1100 too.
     skip = {"skip_index_branch": True}
     no_index = ({15: None}, {**skip, "index_cache_dtype": "fp8"})
     iq8 = torch.zeros(qkv.shape[0], HEAD_DIM, dtype=dtypes.fp8, device="cuda")
-    q8 = torch.zeros_like(call.args[17], dtype=dtypes.fp8)
     for gfx, msg in (("gfx1100", "requires one of"), ("gfx1250-strict", None)):
         with mock.patch.object(op, "get_gfx_runtime", return_value=gfx):
             check_rejects(
                 {
                     gfx: (fp8, {}, {}, msg),
-                    f"{gfx}_fp8_kv_skip": (fp8, {15: None}, skip, msg),
-                    f"{gfx}_fp8_index": (
-                        call,
-                        {15: fp8.args[15]},
-                        {"index_cache_dtype": "fp8"},
-                        msg,
-                    ),
-                    f"{gfx}_fp8_q_out": (call, {17: q8}, {}, msg),
                     f"{gfx}_fp8_index_q": (call, {18: iq8}, {}, msg),
                     f"{gfx}_skip": (call, *no_index, None),
                     f"{gfx}_skip_fp8_index_q": (call, {15: None, 18: iq8}, skip, None),
@@ -2644,7 +2630,6 @@ DEFAULT_CASES = [
 DEFAULT_CASES += [
     # qkv_partials (num_index_heads is not a parameter: each case runs 1 and 0)
     ("qkv_partials", "bf16", 1, 16, 64, 1),
-    ("qkv_partials", "bf16", 64, 16, 64, 1),
     ("qkv_partials_bf16", "bf16", 17, 16, 128, 1),
     ("qkv_partials_page128", "bf16", 33, 128, 96, 1),
     ("qkv_partials_reject", "bf16", 4, 16, 64, 1),

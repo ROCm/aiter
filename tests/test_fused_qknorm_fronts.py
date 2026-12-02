@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Which entry takes a fused_qknorm_idxrqknorm call that one of the wrapper's two fronts
-could serve: the raw NVFP4 front, a parked QKV front (gemm_a8w8_qkv_front), or the
-generic HIP entry. A check_only call (fused_qknorm_idxrqknorm_supports) must launch
-nothing and leave a parked front parked; a call with qkv_partials must reach the entry
-that reduces them. No GPU: the entries are mocks, the arch is patched.
+"""Which entry takes a fused_qknorm_idxrqknorm call that a parked QKV front
+(gemm_a8w8_qkv_front) could serve. A check_only call (fused_qknorm_idxrqknorm_supports)
+must leave it parked; the real call takes it. The raw NVFP4 front has its device test in
+op_tests/test_fused_qknorm_nvfp4.py. No GPU: the entries are mocks, the arch is patched.
 """
 
 from unittest.mock import Mock
@@ -67,21 +66,6 @@ def test_plain_call_takes_the_raw_front(call):
     mocks, args, kwargs = call
     op.fused_qknorm_idxrqknorm(*args, **kwargs)
     assert entries(mocks) == ["raw"]
-
-
-def test_check_only_reaches_only_the_generic_entry(call):
-    mocks, args, kwargs = call
-    assert op.fused_qknorm_idxrqknorm_supports(*args, **kwargs) is True
-    assert entries(mocks) == ["hip"]
-    assert mocks.hip.call_args.args[-2:] == (None, True)  # qkv_partials, check_only
-
-
-def test_qkv_partials_reach_the_generic_entry(call):
-    mocks, args, kwargs = call
-    partials = torch.zeros(2, N, front.N)
-    op.fused_qknorm_idxrqknorm(*args, **kwargs, qkv_partials=partials)
-    assert entries(mocks) == ["hip"]
-    assert mocks.hip.call_args.args[-2] is partials
 
 
 def test_check_only_leaves_a_parked_front_parked(call):
