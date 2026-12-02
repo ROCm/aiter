@@ -110,6 +110,19 @@ def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
         assert isinstance(tensor_shim.current_stream_arg(), fx.Stream)
 
 
+def test_a_replay_batch_holds_one_cu_count(monkeypatch):
+    monkeypatch.setattr(replay, "_JOBS_PER_WORKER", 4)
+    jobs = [
+        {"n": n, "k": 4096, "m": m, "cu_num": cu}
+        for n in (64, 128)
+        for m in (1, 2, 3)
+        for cu in (128, 256)
+    ]
+    batches = replay._batches(jobs)
+    assert all(len({job["cu_num"] for job in batch}) == 1 for batch in batches)
+    assert sorted(map(repr, itertools.chain(*batches))) == sorted(map(repr, jobs))
+
+
 def test_the_dry_run_builds_capture_scoped_scratch_without_asking_hip(monkeypatch):
     """A split-K GEMM's cached semaphores ask HIP which capture the stream is in;
     with the GPUs hidden that fails, and a replay never captures."""

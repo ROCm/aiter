@@ -117,6 +117,58 @@ def test_scatter_reduce_skips_negative_and_oob_indices(mb, D, topk):
     _assert_bf16_matches(out, ref, exact=True)
 
 
+@pytest.mark.parametrize("D, topk", SCATTER_KEYS, ids=SCATTER_IDS)
+@pytest.mark.parametrize("mb", (16, 128), ids=("nt0", "nt1"))
+def test_scatter_reduce_rounds_bf16_to_nearest_even(mb, D, topk):
+    """Check signed round-up and even/odd midpoint ties with unit weights."""
+    rows = 4
+    # These inputs and their FP32 sums are exact. Each eight-column group
+    # covers above-midpoint and even/odd tie cases, for both signs.
+    left = torch.tensor(
+        [1, 1, 129 / 128, 129 / 128, -1, -1, -129 / 128, -129 / 128],
+        dtype=torch.bfloat16,
+        device="cuda",
+    ).repeat(D // 8)
+    right = torch.tensor(
+        [
+            3 / 512,
+            1 / 256,
+            1 / 256,
+            3 / 512,
+            -3 / 512,
+            -1 / 256,
+            -1 / 256,
+            -3 / 512,
+        ],
+        dtype=torch.bfloat16,
+        device="cuda",
+    ).repeat(D // 8)
+    rounded = torch.tensor(
+        [129 / 128, 1, 65 / 64, 65 / 64, -129 / 128, -1, -65 / 64, -65 / 64],
+        dtype=torch.bfloat16,
+        device="cuda",
+    ).repeat(D // 8)
+    flat = torch.full((rows, D), float("nan"), dtype=torch.bfloat16, device="cuda")
+    flat[0] = left
+    flat[1] = right
+    flat[-1] = left
+    weights = torch.ones(rows, dtype=torch.float32, device="cuda")
+    skipped = [-1, rows, rows + 7, -3, 2**20]
+    routes = [
+        [0, 1] + skipped[: topk - 2],
+        [1, 0] + skipped[2:topk],
+        skipped[:topk],
+        [rows - 1] + skipped[: topk - 1],
+    ]
+    rs = torch.tensor(routes, dtype=torch.int32, device="cuda").flatten()
+    out = torch.full((4, D), float("nan"), dtype=torch.bfloat16, device="cuda")
+
+    _run_scatter(flat, rs, weights, out, topk, mb)
+    # The last two tokens check all-skipped routes and the final valid row.
+    expected = torch.stack((rounded, rounded, torch.zeros_like(rounded), left))
+    _assert_bf16_matches(out, expected, exact=True)
+
+
 # opus::fp4_to_fp32_packed_x8 is a zero-returning stub on gfx942, so the packed
 # FP4 output cannot match the reference there.
 @pytest.mark.skipif(
