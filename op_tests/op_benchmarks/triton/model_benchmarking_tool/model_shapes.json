@@ -1236,14 +1236,6 @@
                 "TP_dim": null
             }
         ],
-        "batched_gemm_a8w8": [
-            {
-                "B": 16,
-                "N": 1024,
-                "K": 4096,
-                "TP_dim": "B"
-            }
-        ],
         "moe_op_gemm_a8w4": [
             {
                 "E": 384,
@@ -1334,6 +1326,62 @@
                 "n": 4,
                 "C": 7168,
                 "op": "head"
+            }
+        ],
+        "batched_gemm_bf16": [
+            {
+                "B": 16,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "fused_clamp_act_mul": [
+            {
+                "comment": "Routed experts",
+                "N": 3072,
+                "swiglu_limit": 10.0,
+                "quant": "ue8m0",
+                "topk": 6
+            },
+            {
+                "comment": "Shared expert",
+                "N": 3072,
+                "swiglu_limit": 10.0,
+                "quant": "fp8"
+            }
+        ],
+        "topk_router": [
+            {
+                "N": 384,
+                "topk": 6
+            }
+        ],
+        "topk_indexer": [
+            {
+                "comment": "CSA",
+                "compress_ratio": 4,
+                "topk": 1024
+            }
+        ],
+        "fp8_mqa_logits": [
+            {
+                "comment": "CSA",
+                "num_heads_q": 64,
+                "head_dim": 128,
+                "compress_ratio": 4
+            }
+        ],
+        "kv_compressor": [
+            {
+                "comment": "CSA",
+                "compress_ratio": 4,
+                "head_dim": 512
+            },
+            {
+                "comment": "HCA",
+                "compress_ratio": 128,
+                "head_dim": 512
             }
         ]
     },
