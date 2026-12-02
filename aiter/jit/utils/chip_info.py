@@ -131,6 +131,12 @@ def get_gfx_runtime() -> str:
     The exception is an AOT replay process (AITER_AOT_REPLAY=1, started by
     aiter.aot.flydsl.common.replay_env): it runs the runtime without a GPU for
     the one arch GPU_ARCHS names, which stands in for the live GPU there.
+
+    During tracing, Torch inserts this result as a constant without an
+    architecture guard, so later cache_clear() calls or architecture changes
+    do not update existing compiled code.
+    Dynamo can emit a one-time warning about the lru_cache wrapper during
+    tracing; this warning is expected.
     """
     if os.getenv("AITER_AOT_REPLAY") == "1":
         targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
