@@ -1,0 +1,19 @@
+{
+  "BLOCK_SIZE_T": 128,
+  "BLOCK_SIZE_F": 64,
+  "PAD_MULTIPLE": 256,
+  "SUPPORTED_PAD_MULTIPLES": [
+    128,
+    256
+  ],
+  "NUM_XCDS": 8,
+  "XCD_CHUNK": 4,
+  "USE_ASM": true,
+  "SUPPORTED_FEATURES": [
+    768,
+    1536,
+    2048
+  ],
+  "num_warps": 4,
+  "num_stages": 1
+}
