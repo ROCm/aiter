@@ -875,7 +875,7 @@ FlyDSL kernels those rows reach launch through these caches:
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
-| `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
+| `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder; `moe_route_psum_fused` is keyed by `block` (512 lanes, or 1024 for E > 512) |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
 
 The other helper builders stay on the JIT path: no replay reaches them. They
