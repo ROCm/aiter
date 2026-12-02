@@ -5,8 +5,9 @@
 The winner replay feeds post_process hand-made times. This file covers the
 paths that replay never calls: which generators tune() runs, the opus and
 FlyDSL shape filters, GroupedFmoeTuner and Mxfp4FlydslTuner candidate
-selection, and result_to_csv. Generators are called for real where the check
-is the task list. The GPU timing entry, mp_tuner, is replaced.
+selection, the MXFP4 shape worker's default device, and result_to_csv.
+Generators are called for real where the check is the task list. The GPU
+timing entry, mp_tuner, is replaced.
 """
 
 import contextlib
@@ -822,6 +823,50 @@ class TestFmoeTuneDispatch(unittest.TestCase):
             ],
         )
         self.assertEqual(list(left["token"]), [2, 3, 4])
+
+    def test_mxfp4_shape_worker_sets_cuda_before_tuning(self):
+        # The worker runs in a fresh spawn process, where nothing else sets the
+        # default device, and its except clause would hide the failure.
+        from aiter.tuning.moe import mxfp4
+
+        calls = []
+
+        def tune_one_shape(row, args):
+            calls.append(("tune", row["gfx"], row["cu_num"]))
+            return "tuned"
+
+        row = {"token": 1, "inter_dim": 256, "expert": 8, "topk": 2}
+        with (
+            mock.patch.object(
+                mxfp4.torch.cuda,
+                "set_device",
+                side_effect=lambda gpu: calls.append(("set_device", gpu)),
+            ),
+            mock.patch.object(
+                mxfp4.torch,
+                "set_default_device",
+                side_effect=lambda dev: calls.append(("set_default_device", dev)),
+            ),
+            mock.patch.object(
+                mxfp4.Mxfp4FlydslTuner,
+                "_runtime_device_identity",
+                return_value=("gfx950", 256),
+            ),
+            mock.patch.object(
+                mxfp4.Mxfp4FlydslTuner, "_tune_one_shape", side_effect=tune_one_shape
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            got = mxfp4._mxfp4_tune_shape_worker((KEYS, row, None, 3))
+        self.assertEqual(got, "tuned")
+        self.assertEqual(
+            calls,
+            [
+                ("set_device", 3),
+                ("set_default_device", "cuda"),
+                ("tune", "gfx950", 256),
+            ],
+        )
 
     def test_inherited_cli_checks_for_grouped_and_mxfp4(self):
         m = self.gemm_moe_tune
