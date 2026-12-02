@@ -69,7 +69,9 @@ _STABLE_INDEX_SORT_MIN_ROW_LEN = 1 << 15
 # beats the ordered re-scan of the row from 4096 keys a row, at every row count
 # from 6 to 288 (DeepSeek-V4.1 decode top-k, stable): 16384 keys, k=512,
 # 16.3-23.0 -> 12.5-17.5 us; 131072-column rows of 2K-75K keys, k=2048, 24-38
-# -> 16-31 us. The selection and its order do not depend on it.
+# -> 16-31 us. The selection and its order do not depend on it. It also moves
+# the cached-output (compacted) sort crossover, which is capped at 48K, and
+# with it the first-level collect_above of a stable row.
 _STABLE_INDEX_SORT_MIN_ROW_LEN_BY_ARCH = {"gfx950": 1 << 12}
 _STABLE_COMPACT_SORT_MIN_ROW_LEN = 48 * 1024
 # Arches whose streaming rows always take the index sort: there it beats the
@@ -290,8 +292,7 @@ def build_radix_topk_one_block_body(
         stable_sort_min_row_len = _STABLE_INDEX_SORT_MIN_ROW_LEN_BY_ARCH.get(
             arch, _STABLE_INDEX_SORT_MIN_ROW_LEN
         ) * (2 if k > 1024 else 1)
-        # Cached output uses a fixed 48K crossover on every architecture.
-        # Preserve existing configurations whose crossover is already lower.
+        # Cached output uses the same crossover, capped at 48K.
         stable_compact_sort_min_row_len = min(
             stable_sort_min_row_len, _STABLE_COMPACT_SORT_MIN_ROW_LEN
         )

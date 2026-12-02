@@ -2349,7 +2349,7 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
     got = indices.long()
     safe = got.clamp(0, width - 1)
     if stable:
-        ref = torch.sort(ref.masked_fill(~valid, width), dim=1)[0]
+        ref = _stable_reference(logits, row_lens, top_k)[0].long()
         ok = torch.equal(got[valid], ref[valid])
     else:
         in_row = (got >= 0) & (got < row_lens[:, None])
@@ -2585,7 +2585,8 @@ def _stable_reference(logits, row_lens, top_k):
 
 def test_flydsl_decode_stable_launch_forms():
     """gfx950 stable decode: the launch forms this arch picks by shape give the
-    exact stable selection, and the same bytes as the form they replace.
+    exact stable selection, and the same selection, index for index within
+    min(k, len), as the form they replace.
 
     - planes 8193..20000 wide (up to 128 rows) go to the one-block kernel, not
       the single-launch one-workgroup kernel (`flydsl_top_k_per_row_decode`),

@@ -33,7 +33,8 @@ _FLYDSL_TOPK_DECODE_GATES = {
         True: (
             # Stable planes 8193..20000 wide go to the FlyDSL one-block
             # kernel, which sorts a row's selected indices from 4096 keys
-            # (8192 for k > 1024), rather than to the one-workgroup kernel:
+            # (8192 for 1024 < k <= 2048; k=4096 keeps the ordered re-scan),
+            # rather than to the one-workgroup kernel:
             # 1..128 rows, full or mixed lengths, k=512 / 1024 / 2048 run
             # 0.66-0.98x the time (16384 keys, k=512: 17 -> 12-13 us); k=4096
             # 0.90-1.05x. At 8192 and below the one-workgroup kernel keeps
@@ -172,6 +173,9 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
     ("gfx950", 256): {
         True: {
             (512, 1024, 2048): (
+                # Admitted against the one-workgroup kernel; planes 8193..20000
+                # now take the faster one-block kernel instead, so this band's
+                # 1.05x rule is unverified until it is re-fitted.
                 (20_000, 20_000, 1, 128),
                 (524_288, 524_288, 1, 2),
             ),

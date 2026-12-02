@@ -63,7 +63,7 @@ def _small_stable_parts(k: int, stable: bool, arch: str) -> bool:
     )
 
 
-def _part_elements(k: int, stable: bool, arch: str = "") -> int:
+def _part_elements(k: int, stable: bool, arch: str) -> int:
     if stable and not _small_stable_parts(k, stable, arch):
         default = _STABLE_PART_ELEMENTS
     else:
@@ -73,7 +73,7 @@ def _part_elements(k: int, stable: bool, arch: str = "") -> int:
 
 
 def topk_per_row_decode_parts(
-    rows: int, width: int, k: int, num_cus: int, stable: bool, arch: str = ""
+    rows: int, width: int, k: int, num_cus: int, stable: bool, arch: str
 ) -> int:
     """Parts per long row: no more than fill the CUs or than the width can feed.
 
