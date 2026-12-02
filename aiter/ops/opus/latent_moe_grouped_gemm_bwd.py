@@ -22,8 +22,10 @@ def latent_moe_grouped_gemm_bwd(
 
     The outputs are dx [R, K] in BF16 (in the same routed order)
     and dw [E, N, K] in FP32, zero for empty experts. For Kimi gate/up use
-    (K, N) = (3584, 3072); for down use (3072, 3584). The caller combines
-    the two input gradients for gate/up and undoes the routing permutation.
+    (K, N) = (3584, 3072). For down use (3072, 3584). Nonempty GEMMs
+    require one of these projections and 16-byte-aligned x, weight and dy.
+    The caller combines the two input gradients for gate/up and undoes the
+    routing permutation.
     """
     if x.ndim != 2 or dy.ndim != 2 or weight.ndim != 3:
         raise ValueError("expected x [R,K], weight [E,N,K], dy [R,N]")

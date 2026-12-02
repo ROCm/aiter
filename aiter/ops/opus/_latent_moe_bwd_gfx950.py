@@ -15,7 +15,6 @@ _TILE = "256x256x256x64_2x2_16x16x32_0x0x0"
 _NN = f"{_PREFIX}m_grouped_{_TILE}_nn"
 _TN = f"{_PREFIX}k_grouped_{_TILE}_tn_f32"
 _PLAN = _PREFIX + "latent_moe_bwd_plan"
-_GENERIC = _PREFIX + "latent_moe_bwd_scalar_"
 
 # TN uses 64 token rows per reduction tile and a uint32 byte range for
 # each BF16 input buffer. Include the entire last tile's load addresses.
@@ -48,7 +47,6 @@ _KArgs = _args(
     "m n lda ldb ldc write_empty",
 )
 _PlanArgs = _args("PlanArgs", "offsets counts table", integers="experts")
-_ScalarArgs = _args("ScalarArgs", "x weight dy offsets dx dw", integers="experts n k")
 assert (ct.sizeof(_MArgs), ct.sizeof(_KArgs)) == (88, 80)
 
 
@@ -57,12 +55,20 @@ def backward(x, weight, dy, offsets):
     r = x.shape[0]
     if not r or not n or not k:
         return torch.zeros_like(x), torch.zeros_like(weight, dtype=torch.float32)
-    grouped = (n, k) in ((3072, 3584), (3584, 3072)) and all(
-        t.data_ptr() % 16 == 0 for t in (x, weight, dy)
+    torch._check(
+        (n, k) in ((3072, 3584), (3584, 3072)),
+        lambda: (
+            f"latent MoE grouped GEMM backward does not support (N, K)=({n}, {k}). "
+            "Expected (3072, 3584) or (3584, 3072)"
+        ),
+    )
+    torch._check(
+        all(t.data_ptr() % 16 == 0 for t in (x, weight, dy)),
+        lambda: "latent MoE grouped GEMM backward requires 16-byte-aligned x, weight and dy",
     )
     # TN launches 168 tiles per expert including the padded partner.
     # This HSA work-item bound also keeps flattened tile IDs within int32.
-    if grouped and ((e + 1) // 2) * 336 * 256 > 2**32 - 1:
+    if ((e + 1) // 2) * 336 * 256 > 2**32 - 1:
         raise ValueError("Kimi wgrad exceeds the gfx950 grid work-item limit")
     dx = torch.empty_like(x)
     dw = torch.empty_like(weight, dtype=torch.float32)
@@ -76,22 +82,6 @@ def backward(x, weight, dy, offsets):
     def launch(symbol, grid, threads, args):
         func = get_function(str(root / (symbol + ".co")), symbol, device)
         launch_co(func, grid, (threads, 1, 1), args, stream)
-
-    if not grouped:
-        args = _ScalarArgs(
-            x.data_ptr(),
-            weight.data_ptr(),
-            dy.data_ptr(),
-            offsets.data_ptr(),
-            dx.data_ptr(),
-            dw.data_ptr(),
-            e,
-            n,
-            k,
-        )
-        launch(_GENERIC + "nn", (r, 1, 1), 256, args)
-        launch(_GENERIC + "tn_f32", (n, e, 1), 256, args)
-        return dx, dw
 
     if r <= _KIMI_WINDOW_ROWS:
         _grouped_window(x, weight, dy, offsets, dx, dw, launch)

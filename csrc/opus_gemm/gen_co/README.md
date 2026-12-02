@@ -401,8 +401,10 @@ M-grouped NN and K-grouped TN images from `gfx950/a16w16_grouped`. Each image
 exports the symbol given by its filename stem. For the optimized Kimi
 projections, a compact plan feeds stream TN for FP32 weight gradients and
 compact NN for BF16 input gradients. TN schedules two consecutive output
-tiles per expert before switching to its partner. Other supported shapes or
-unaligned inputs use the scalar kernels.
+tiles per expert before switching to its partner. Nonempty GEMMs require
+`(N, K)` of `(3072, 3584)` or `(3584, 3072)` and 16-byte-aligned BF16
+inputs. Other projections and unaligned inputs raise a runtime error before
+kernel loading. Inputs with zero `R`, `N`, or `K` return zero gradients.
 
 For both Kimi widths, TN rebases its input pointers in 64 bits and uses a
 32-bit BF16 byte range within each expert. A window of 599,168 tokens fits

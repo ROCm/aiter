@@ -76,23 +76,17 @@ def test_gfx950_projection(k, n):
     torch.testing.assert_close(dw, ref_dw, atol=1e-4, rtol=1e-4)
 
 
-def test_gfx950_empty_and_unaligned_on_current_stream():
+def test_gfx950_empty_on_current_stream():
     _require_gfx950()
     from aiter.ops.opus.latent_moe_grouped_gemm_bwd import latent_moe_grouped_gemm_bwd
 
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        x, w, dy, off = _inputs((0, 3), 7, 5, device="cuda:0")
-        storage = x.new_empty(x.numel() + 1)
-        x = storage[1:].view_as(x).copy_(x)
-        for ends in ((0, 0, 3), (0, 3, 3)):
-            off.copy_(torch.tensor(ends, device=off.device, dtype=off.dtype))
-            dx, dw = latent_moe_grouped_gemm_bwd(x, w, dy, off)
-            ref_dx, ref_dw = _reference(x, w, dy, off)
-            torch.testing.assert_close(dx, ref_dx.bfloat16())
-            torch.testing.assert_close(dw, ref_dw)
-        dx, dw = latent_moe_grouped_gemm_bwd(x[:0], w, dy[:0], off.zero_())
+        args = _inputs((0, 0), 7, 5, device="cuda:0")
+        dx, dw = latent_moe_grouped_gemm_bwd(*args)
         assert dx.shape == (0, 7)
+        assert dw.shape == (2, 5, 7)
+        assert dw.dtype == torch.float32
         assert torch.count_nonzero(dw).item() == 0
 
 
@@ -176,9 +170,18 @@ def test_kimi_dispatch_boundaries(launched_symbols, e, r, k, n):
     assert dw[-1, -1, -1].item() == 6
 
 
-@pytest.mark.parametrize("misaligned_operand", [None, 0, 1, 2])
-def test_scalar_dispatch(launched_symbols, misaligned_operand):
-    from aiter.ops.opus import _latent_moe_bwd_gfx950 as backend
+@pytest.mark.parametrize(
+    "misaligned_operand,message",
+    [
+        (None, "does not support"),
+        (0, "16-byte-aligned"),
+        (1, "16-byte-aligned"),
+        (2, "16-byte-aligned"),
+    ],
+)
+def test_unsupported_projection_or_alignment(
+    launched_symbols, misaligned_operand, message
+):
     from aiter.ops.opus.latent_moe_grouped_gemm_bwd import latent_moe_grouped_gemm_bwd
 
     k, n = (7, 5) if misaligned_operand is None else (3584, 3072)
@@ -186,8 +189,6 @@ def test_scalar_dispatch(launched_symbols, misaligned_operand):
     if misaligned_operand is not None:
         t = args[misaligned_operand]
         args[misaligned_operand] = t.new_empty(t.numel() + 1)[1:].view_as(t).copy_(t)
-    dx, dw = latent_moe_grouped_gemm_bwd(*args)
-    assert launched_symbols == [backend._GENERIC + "nn", backend._GENERIC + "tn_f32"]
-    ref_dx, ref_dw = _reference(*args)
-    torch.testing.assert_close(dx, ref_dx.bfloat16(), atol=0.03125, rtol=0.015625)
-    torch.testing.assert_close(dw, ref_dw, atol=1e-4, rtol=1e-4)
+    with pytest.raises(RuntimeError, match=message):
+        latent_moe_grouped_gemm_bwd(*args)
+    assert not launched_symbols

@@ -76,14 +76,20 @@ def build(rocm, pin_llvm, output):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        compile_grouped(rocm, pin_llvm, "dgrad_compact.hip", output / (NN + "_compact.co"), work)
-        compile_grouped(rocm, pin_llvm, "wgrad_stream.hip", output / (TN + "_stream.co"), work)
-        for symbol, source, flags in [
-            (PREFIX + "latent_moe_bwd_plan", "plan.hip", []),
-            (PREFIX + "latent_moe_bwd_scalar_nn", "scalar.hip", ["-DDGRAD"]),
-            (PREFIX + "latent_moe_bwd_scalar_tn_f32", "scalar.hip", []),
-        ]:
-            compile_hip(rocm, llvm, HERE / source, output / (symbol + ".co"), work, flags)
+        compile_grouped(
+            rocm, pin_llvm, "dgrad_compact.hip", output / (NN + "_compact.co"), work
+        )
+        compile_grouped(
+            rocm, pin_llvm, "wgrad_stream.hip", output / (TN + "_stream.co"), work
+        )
+        compile_hip(
+            rocm,
+            llvm,
+            HERE / "plan.hip",
+            output / (PREFIX + "latent_moe_bwd_plan.co"),
+            work,
+            [],
+        )
 
 
 if __name__ == "__main__":
