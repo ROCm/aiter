@@ -88,11 +88,10 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     prefetch_kernel_code,
     workgroup_barrier,
 )
-from aiter.ops.flydsl.kernels.iod_loc_probe import launch_rotation
+from aiter.ops.flydsl.kernels.iod.device import launch_rotation, loc_sel
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
-    loc_sel,
 )
 
 from . import tdm_prims as TDM

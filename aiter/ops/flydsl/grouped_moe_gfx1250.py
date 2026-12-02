@@ -2238,11 +2238,11 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
             _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
         # A weight placed by moe_shuffle_weight_scale reads by whole 256 x 128
-        # atoms or one atom's rows: each GEMM keeps its tuned config, or the
+        # units or one unit's rows: each GEMM keeps its tuned config, or the
         # default without a CSV row, when its tile does, else a 256 x 128k
         # tile on 1 x 4 waves, no cluster. Placed B is laid out for one
         # k_waves group, and two waves share each tensor's TDM issues: one
-        # wave issuing a k-tile's atoms in turn ran GEMM1 ~40 us slower (DSR1
+        # wave issuing a k-tile's units in turn ran GEMM1 ~40 us slower (DSR1
         # EP4 tpr 8192).
         from .iod_locality import is_placed, readable
 

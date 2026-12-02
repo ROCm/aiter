@@ -5,27 +5,28 @@
 
 A 16 KiB granule at ``addr`` is homed on IOD domain
 ``a14 ^ a17 ^ a20 ^ phase[addr >> 21]``; the per-2 MiB-page phase is
-physical, so it is probed once per allocation (``kernels/iod_loc_probe``).
+physical, so it is probed once per allocation (``kernels/iod/probe``).
 Workgroup b runs on domain ``((b + c) % 8) >= 4``, c the rotation of its
-launch, which the kernels read at run time (``launch_rotation``).
+launch, which the kernels read at run time (``launch_rotation``,
+``kernels/iod/device``).
 
 ``place`` (``aiter.ops.shuffle.moe_shuffle_weight_scale``, at weight-load
 time) re-lays a preshuffled weight ([E, N/16, K*8] bytes: 16 n rows per row
 group, k element k at bytes [8 k, 8 k + 8)) and its n32k4 scales
 ([E, N/32, K] bytes, 128 B per super-row and 128-k block) in their own
-storage, in one layout every grouped-MoE tiling reads. Its unit is the atom
-(expert e, column c, k-block a): n rows [256 c, 256 c + 256) x k
+storage, in one layout every grouped-MoE tiling reads. Its unit (expert e,
+column c, k-block a) is n rows [256 c, 256 c + 256) x k
 [128 a, 128 a + 128), the row groups' 1 KiB pieces back to back, one 16 KiB
 granule; its scales are the column's 8 super-rows' 128 B pieces, 1 KiB. A
 tile_n x tile_k tile, tile_k a multiple of 128 and tile_n a multiple of 256 or
-a divisor of it, is whole atoms or one contiguous row range of each.
+a divisor of it, is whole units or one contiguous row range of each.
 
-A column's atoms are on one domain. Runs of ``GROUP`` columns of an expert
+A column's units are on one domain. Runs of ``GROUP`` columns of an expert
 alternate domains (``column_domains``); the last runs balance: when the run
 count is odd the last run and the leftover columns, else the leftover
 columns, split in half, an odd middle column's k-blocks alternating domains.
-Each domain's atoms are numbered in (e, c, a) order: its local granule lu
-holds B atom lu, its local scale bytes [lu KiB, lu KiB + 1 KiB) the atom's
+Each domain's units are numbered in (e, c, a) order: its local granule lu
+holds B unit lu, its local scale bytes [lu KiB, lu KiB + 1 KiB) the unit's
 scales. Local granule g of domain d in a storage that starts q0 granule pairs
 into its first 2 MiB page is the storage's granule 2 g + bit,
 bit = (d ^ phase[q / 64] ^ (k >> 2) ^ (k >> 5)) & 1, q = g + q0, k = q % 64.
@@ -52,13 +53,13 @@ logger = logging.getLogger("aiter")
 GRAN = 16384
 PAGE = 2 << 20
 PAIRS_PER_PAGE = PAGE // GRAN // 2
-ATOM_N, ATOM_K = 256, 128
-ROWS = ATOM_N // 16
-SUPERS = ATOM_N // 32
-ROW_B = ATOM_K * 8
-SC_ROW_B = ATOM_K
-SC_ATOM = SUPERS * SC_ROW_B
-SC_PER_GRAN = GRAN // SC_ATOM
+UNIT_N, UNIT_K = 256, 128
+ROWS = UNIT_N // 16
+SUPERS = UNIT_N // 32
+ROW_B = UNIT_K * 8
+SC_ROW_B = UNIT_K
+SC_UNIT = SUPERS * SC_ROW_B
+SC_PER_GRAN = GRAN // SC_UNIT
 # Columns per domain run: a 1024-wide cluster span (512 x 2 or 256 x 4) reads
 # one domain.
 GROUP = 4
@@ -73,19 +74,19 @@ _PLACED = {}
 
 def supported(N, K) -> bool:
     """Whether a weight of N x K per expert has a placed layout."""
-    return N % ATOM_N == 0 and K % ATOM_K == 0 and K // ATOM_K <= 64
+    return N % UNIT_N == 0 and K % UNIT_K == 0 and K // UNIT_K <= 64
 
 
 def fits(E, N, K) -> bool:
-    """Whether E experts' scale atoms (1 KiB each) fill whole granule pairs on
-    each domain; the B atoms (one granule each) then do too."""
-    return (E * (N // ATOM_N) * (K // ATOM_K)) % (2 * SC_PER_GRAN) == 0
+    """Whether E experts' scale units (1 KiB each) fill whole granule pairs on
+    each domain; the B units (one granule each) then do too."""
+    return (E * (N // UNIT_N) * (K // UNIT_K)) % (2 * SC_PER_GRAN) == 0
 
 
 def readable(tile_n, tile_k) -> bool:
     """Whether a grouped GEMM tiled tile_n x tile_k reads the placed layout."""
-    return tile_k % ATOM_K == 0 and (
-        tile_n % ATOM_N == 0 or (ATOM_N % tile_n == 0 and tile_n % 32 == 0)
+    return tile_k % UNIT_K == 0 and (
+        tile_n % UNIT_N == 0 or (UNIT_N % tile_n == 0 and tile_n % 32 == 0)
     )
 
 
@@ -139,17 +140,17 @@ def domain_tile(t, d, n_mu, nt, run, cn, sel):
 
 def schedule_run(tile_n, cn, group=GROUP):
     """n-tiles per domain run of a tile_n-wide, cn-cluster schedule."""
-    return max(max(1, group * ATOM_N // tile_n), cn)
+    return max(max(1, group * UNIT_N // tile_n), cn)
 
 
 class Layout:
-    """Atom domains and local indices of E experts' N x K weight (numpy)."""
+    """Unit domains and local indices of E experts' N x K weight (numpy)."""
 
     def __init__(self, E, N, K, group=GROUP):
         assert supported(N, K), (N, K)
         assert fits(E, N, K), "scales must fill whole granule pairs"
         self.E, self.N, self.K, self.group = E, N, K, group
-        self.NC, self.KA = N // ATOM_N, K // ATOM_K
+        self.NC, self.KA = N // UNIT_N, K // UNIT_K
         self.cdom = column_domains(self.NC, group)
         a = np.arange(self.KA)
         dom = np.where(self.cdom[:, None] >= 0, self.cdom[:, None], a[None, :] & 1)
@@ -164,7 +165,7 @@ class Layout:
         assert 2 * self.per_domain == dom.size
 
     def order(self):
-        """[2, per_domain] atom ids (e NC KA + c KA + a) of each domain by lu."""
+        """[2, per_domain] unit ids (e NC KA + c KA + a) of each domain by lu."""
         o = np.empty((2, self.per_domain), dtype=np.int64)
         o[self.dom.reshape(-1), self.lu.reshape(-1)] = np.arange(self.dom.size)
         return o
@@ -207,14 +208,14 @@ def table(lay: Layout, b_phase, b_q0, s_phase, s_q0):
         bm = _run_bits(d, st[..., d], n, b_phase, b_q0)
         t[..., 4 + 2 * d] = (bm & np.uint64(0xFFFFFFFF)).astype(np.uint32)
         t[..., 5 + 2 * d] = (bm >> np.uint64(32)).astype(np.uint32)
-        s0 = np.where(st[..., d] >= 0, st[..., d] * SC_ATOM // GRAN, -1)
-        s1 = ((st[..., d] + n) * SC_ATOM - 1) // GRAN
+        s0 = np.where(st[..., d] >= 0, st[..., d] * SC_UNIT // GRAN, -1)
+        s1 = ((st[..., d] + n) * SC_UNIT - 1) // GRAN
         sm = _run_bits(d, s0, s1 - s0 + 1, s_phase, s_q0)
         t[..., 8 + d] = sm.astype(np.uint32)
     return t.view(np.int32)
 
 
-def atom_offsets(entry, a):
+def unit_offsets(entry, a):
     """(domain, B byte offset, scale byte offset) of k-block ``a`` of a column
     from its table entry, the arithmetic the kernels do."""
     e = entry.view(np.uint32).astype(np.int64)
@@ -224,9 +225,9 @@ def atom_offsets(entry, a):
     g = e[d] + j
     mb = int(e[4 + 2 * d]) | (int(e[5 + 2 * d]) << 32)
     b_off = (2 * g + ((mb >> j) & 1)) * GRAN
-    sg = g * SC_ATOM // GRAN
-    sbit = (int(e[8 + d]) >> (sg - e[d] * SC_ATOM // GRAN)) & 1
-    s_off = (2 * sg + sbit) * GRAN + (g * SC_ATOM) % GRAN
+    sg = g * SC_UNIT // GRAN
+    sbit = (int(e[8 + d]) >> (sg - e[d] * SC_UNIT // GRAN)) & 1
+    s_off = (2 * sg + sbit) * GRAN + (g * SC_UNIT) % GRAN
     return d, b_off, s_off
 
 
@@ -255,7 +256,7 @@ def _span(t: torch.Tensor):
 
 def _storage_unfit(t: torch.Tensor):
     """Why ``t``'s bytes cannot be placed in place, or None."""
-    from .kernels.iod_loc_probe import probe_windows
+    from .kernels.iod.probe import probe_windows
 
     nbytes = t.numel() * t.element_size()
     if t.data_ptr() % (4 * GRAN):
@@ -285,7 +286,7 @@ def aligned_empty(shape, dtype, device=None) -> torch.Tensor:
 
     out = carve(4 * GRAN, nbytes)
     if nbytes % (2 * GRAN) == 0 and _storage_unfit(out) is not None:
-        from .kernels.iod_loc_probe import WIN
+        from .kernels.iod.probe import WIN
 
         out = carve(WIN, -(-nbytes // WIN) * WIN)
     return out
@@ -300,7 +301,7 @@ def _aligned_copy(t: torch.Tensor) -> torch.Tensor:
 
 
 def _probe(t: torch.Tensor, npass: int = 4):
-    from .kernels.iod_loc_probe import probe_phase
+    from .kernels.iod.probe import probe_phase
 
     torch.cuda.synchronize()
     return probe_phase(t.view(torch.uint8).view(-1), npass, _span(t))
@@ -334,7 +335,7 @@ def _place(w, w_scales, E, N, K):
         probes.append((phase, weak, agree, rotations))
     lay = Layout(E, N, K)
     qb, qs = ((t.data_ptr() % PAGE) // (2 * GRAN) for t in (w, w_scales))
-    # Atoms (e, c, a) of each domain in local order, gathered from the
+    # Units (e, c, a) of each domain in local order, gathered from the
     # [e, c, row, a, row bytes] views into one temporary, which w takes back.
     order = lay.order()
     idx = [

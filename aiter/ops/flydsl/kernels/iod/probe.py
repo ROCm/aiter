@@ -16,7 +16,7 @@ the eight classes land on the other domain), so every prober has to run.
 Where workgroup 0 starts is dispatcher state, not a constant: a launch sees
 domain(b) = ((b + c) & 7) >= 4 for a rotation c that follows the hardware pipe
 it lands on (HW_ID2 PIPE_ID 1, 2, 3 -> c = 3, 2, 1; pipe 0 -> 0 or 4). A process
-that launches from many streams (ATOM, MORI) gets pipe 0 at load time, so the
+that launches from many streams (a serving engine, MORI) gets pipe 0 at load time, so the
 probe saw c = 0 there on every rank. The classes still split cleanly into a
 rotation, so each pass reads its rotation from the relative pattern of the
 eight classes and is kept only if every prober's ``launch_rotation`` names the
@@ -42,7 +42,8 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
-from .tensor_shim import _run_compiled, buf_copy_store, ptr_arg, ptr_buf_tensor
+from ..tensor_shim import _run_compiled, buf_copy_store, ptr_arg, ptr_buf_tensor
+from .device import launch_rotation
 
 PROBERS = 8
 NGRAN = 16
@@ -54,25 +55,9 @@ _PAR = np.array([(g ^ (g >> 3)) & 1 for g in range(NGRAN)])
 _ROT = np.array(
     [[((b + c) & 7) >= 4 for b in range(PROBERS)] for c in range(8)], dtype=np.int64
 )
-#: hwreg(HW_REG_HW_ID2, offset 0, size 6): QUEUE_ID [3:0], PIPE_ID [5:4].
-_HW_ID2_QUEUE_PIPE = 24 | (0 << 6) | ((6 - 1) << 11)
 #: Reads streamed before probing; 256 MiB was the least that drained a
 #: freshly written tensor on gfx1250.
 EVICT_BYTES = 512 << 20
-
-
-def launch_rotation():
-    """Rotation c of the running launch: workgroup b is on IOD domain ((b + c) & 7) >= 4.
-
-    The dispatch of a launch starts on the XCC its hardware queue slot selects:
-    c = 4 - PIPE_ID - 4 QUEUE_ID mod 8, up to one constant common to all slots,
-    which the probe's phase absorbs. Read from HW_ID2, it is the same for every
-    workgroup of a launch.
-    """
-    # Raw: neither fx nor the ROCDL dialect of the pinned FlyDSL has s_getreg.
-    imm = fx.Int32(_HW_ID2_QUEUE_PIPE).ir_value()
-    v = fx.Int32(_llvm.call_intrinsic(T.i32, "llvm.amdgcn.s.getreg", [imm], [], []))
-    return (fx.Int32(4) - (v >> 4) - (v << 2)) & 7
 
 
 def _timed_load(addr):

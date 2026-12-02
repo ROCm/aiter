@@ -48,7 +48,7 @@ def _place_np(w, s, lay, b_phase, b_q0, s_phase, s_q0):
     b = w.reshape(E, NC, il.ROWS, KA, il.ROW_B).transpose(0, 1, 3, 2, 4)
     b = b.reshape(-1, il.GRAN)
     sc = s.reshape(E, NC, il.SUPERS, KA, il.SC_ROW_B).transpose(0, 1, 3, 2, 4)
-    sc = sc.reshape(-1, il.SC_ATOM)
+    sc = sc.reshape(-1, il.SC_UNIT)
     out_b = np.empty_like(w).reshape(-1, il.GRAN)
     out_s = np.empty_like(s).reshape(-1, il.GRAN)
     for dst, units, ph, q0 in (
@@ -64,18 +64,18 @@ def _place_np(w, s, lay, b_phase, b_q0, s_phase, s_q0):
 def _load_tile(pb, ps, tab, e, n0, k0, tile_n, tile_k):
     """A kernel's LDS image of one tile read from the placed layout: B
     [tile_k/128, tile_n/16, 1 KiB] and scales [tile_k/128, tile_n/32, 128 B],
-    k-block major, and the domains its atoms came from."""
+    k-block major, and the domains its units came from."""
     flat_b, flat_s = pb.reshape(-1), ps.reshape(-1)
-    kb = tile_k // il.ATOM_K
-    rows_c = min(tile_n, il.ATOM_N) // 16
-    r0 = (n0 % il.ATOM_N) // 16
+    kb = tile_k // il.UNIT_K
+    rows_c = min(tile_n, il.UNIT_N) // 16
+    r0 = (n0 % il.UNIT_N) // 16
     b = np.empty((kb, tile_n // 16, il.ROW_B), dtype=np.uint8)
     sc = np.empty((kb, tile_n // 32, il.SC_ROW_B), dtype=np.uint8)
     doms = []
-    for cp in range(max(1, tile_n // il.ATOM_N)):
-        c = n0 // il.ATOM_N + cp
+    for cp in range(max(1, tile_n // il.UNIT_N)):
+        c = n0 // il.UNIT_N + cp
         for i in range(kb):
-            d, bo, so = il.atom_offsets(tab[e, c], k0 // il.ATOM_K + i)
+            d, bo, so = il.unit_offsets(tab[e, c], k0 // il.UNIT_K + i)
             doms.append(d)
             bo += r0 * il.ROW_B
             so += (r0 // 2) * il.SC_ROW_B
@@ -90,7 +90,7 @@ def _load_tile(pb, ps, tab, e, n0, k0, tile_n, tile_k):
 
 def _src_tile(w, s, e, n0, k0, tile_n, tile_k):
     """The same LDS image cut from the unplaced shuffled weight and scales."""
-    kb = tile_k // il.ATOM_K
+    kb = tile_k // il.UNIT_K
     b = w[e, n0 // 16 : (n0 + tile_n) // 16, k0 * 8 : (k0 + tile_k) * 8]
     b = b.reshape(tile_n // 16, kb, il.ROW_B).transpose(1, 0, 2)
     sc = s[e, n0 // 32 : (n0 + tile_n) // 32, k0 : k0 + tile_k]
@@ -132,19 +132,19 @@ def test_column_domains_balance(group):
 
 @pytest.mark.parametrize("N,K", SHAPES)
 @pytest.mark.parametrize("group", [2, 4])
-def test_every_atom_homed_on_its_domain(N, K, group):
+def test_every_unit_homed_on_its_domain(N, K, group):
     w, s, lay, _, _, tab, (bph, bq0, sph, sq0) = _placed(N, K, N + K + group, group)
     seen_b, seen_s = set(), set()
     for e in range(lay.E):
         for c in range(lay.NC):
             for a in range(lay.KA):
-                d, bo, so = il.atom_offsets(tab[e, c], a)
+                d, bo, so = il.unit_offsets(tab[e, c], a)
                 assert d == lay.dom[e, c, a]
                 assert _home(bo, bq0, bph) == d and _home(so, sq0, sph) == d
                 seen_b.add(bo)
                 seen_s.add(so)
     assert len(seen_b) == w.size // il.GRAN
-    assert len(seen_s) == s.size // il.SC_ATOM
+    assert len(seen_s) == s.size // il.SC_UNIT
 
 
 @pytest.mark.parametrize("N,K", SHAPES)
@@ -172,7 +172,7 @@ def _ternary(c, a, b):
 
 @pytest.mark.parametrize("N", [1280, 2560, 3584, 4096, 4608, 5120, 6144, 7168])
 def test_schedule_covers_every_task_once(N):
-    nc_dom = il.column_domains(N // il.ATOM_N)
+    nc_dom = il.column_domains(N // il.UNIT_N)
     for tn in (64, 128, 256, 512):
         for cn in (1, 2, 4):
             nt = N // tn
@@ -193,7 +193,7 @@ def test_schedule_covers_every_task_once(N):
                     (m, n) for m in range(n_mu) for n in range(0, nt, cn)
                 ], (N, tn, cn, n_mu)
                 # Every cluster within one run of the layout reads its domain.
-                if run * tn <= il.GROUP * il.ATOM_N and N % (2 * il.GROUP * 256) == 0:
+                if run * tn <= il.GROUP * il.UNIT_N and N % (2 * il.GROUP * 256) == 0:
                     assert local == len(seen)
 
 

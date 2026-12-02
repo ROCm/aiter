@@ -35,7 +35,7 @@ from .gemm_common_gfx1250 import (
     situv2_consts,
     workgroup_barrier,
 )
-from .iod_loc_probe import launch_rotation
+from .iod.device import launch_rotation, loc_sel, unit_offsets
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
@@ -308,10 +308,10 @@ def build_gemm_a8w4_tdm_task(
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
     - ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout of
-      256 x 128 atoms (``iod_locality``), and ``arg_loc_phase`` its table: per
+      256 x 128 units (``iod_locality``), and ``arg_loc_phase`` its table: per
       (expert, 256-column) the column's first local granule on each domain and
-      the granules' page bits. Each atom is a contiguous 16 KiB of B and 1 KiB
-      of scales, so any tile of whole atoms or of one atom's rows reads it.
+      the granules' page bits. Each unit is a contiguous 16 KiB of B and 1 KiB
+      of scales, so any tile of whole units or of one unit's rows reads it.
       ``loc_group`` columns come to a domain run.
     - ``loc_sched``: only tags the kernel name (the launcher's schedule).
     """
@@ -460,9 +460,9 @@ def build_gemm_a8w4_tdm_task(
         and tile_m == tile_n == tile_k == 256
         and m_warp == n_warp == 2
     )
-    # Placed B (iod_locality): 256 x 128 atoms, one 16 KiB granule of B and
+    # Placed B (iod_locality): 256 x 128 units, one 16 KiB granule of B and
     # 1 KiB of scales each. A tile is LOC_NCOL columns (or one row range of
-    # one) by LOC_KB k-blocks of atoms.
+    # one) by LOC_KB k-blocks of units.
     LOC_ENTRY = 16
     LOC_NCOL = max(1, tile_n // 256)
     LOC_KB = tile_k // 128
@@ -524,7 +524,7 @@ def build_gemm_a8w4_tdm_task(
     A_LDS_ROW = A_ROW_B + LDS_PAD_A
     B_LDS_ROW = PACK_TK * 16
     # Placed B: an LDS B stage holds the tile's k-blocks as LOC_KB
-    # (tile_n/16, 1 KiB) blocks, so each atom's rows land contiguous.
+    # (tile_n/16, 1 KiB) blocks, so each unit's rows land contiguous.
     B_ROW_STRIDE = 1024 if b_placed else B_LDS_ROW
     B_KBLOCK = (tile_n // 16) * 1024
 
@@ -1079,28 +1079,10 @@ def build_gemm_a8w4_tdm_task(
                 for cp in range_constexpr(LOC_NCOL)
             ]
 
-            def loc_u64(lo, hi):
-                return (fx.Int64(lo) & 0xFFFFFFFF) | (fx.Int64(hi) << 32)
-
-            def loc_atom(cp, a):
-                """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the atom of
+            def loc_unit(cp, a):
+                """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
                 column cp (constexpr) of the tile, k-block a."""
-                w = loc_ent[cp]
-                split = w[2] != 0
-                d1 = (
-                    split.select(a & 1, (w[0] < 0).select(fx.Int32(1), fx.Int32(0)))
-                    == 1
-                )
-                j = split.select(a >> 1, a)
-                g0 = d1.select(w[1], w[0])
-                g = g0 + j
-                mb = d1.select(loc_u64(w[6], w[7]), loc_u64(w[4], w[5]))
-                ms = fx.Int64(d1.select(w[9], w[8])) & 0xFFFFFFFF
-                b_off = (fx.Int64(g) << 15) + (((mb >> fx.Int64(j)) & 1) << 14)
-                sg = g >> 4
-                s_bit = (ms >> fx.Int64(sg - (g0 >> 4))) & 1
-                s_off = (fx.Int64(sg) << 15) + (s_bit << 14) + fx.Int64((g & 15) << 10)
-                return b_off, s_off
+                return unit_offsets(loc_ent[cp], a)
 
         assert num_waves_per_tensor_tdm in (
             1,
@@ -1417,7 +1399,7 @@ def build_gemm_a8w4_tdm_task(
             base_i8 = fx.recast_iter(p8_shared, base_ptr)
 
             def emit_placed(j, base):
-                # k-tile kt's atoms: LOC_NCOL x LOC_KB pieces the owners take
+                # k-tile kt's units: LOC_NCOL x LOC_KB pieces the owners take
                 # in turn, each one contiguous box at its column's table address.
                 n_piece = LOC_NCOL * LOC_KB
                 n_round = ceildiv(n_piece, j.nw)
@@ -1426,9 +1408,9 @@ def build_gemm_a8w4_tdm_task(
                     p = wl + i * j.nw
                     cp = p // LOC_KB
                     kb = p - cp * LOC_KB
-                    offs = loc_atom(0, fx.Int32(kt) * LOC_KB + kb)
+                    offs = loc_unit(0, fx.Int32(kt) * LOC_KB + kb)
                     if const_expr(LOC_NCOL > 1):
-                        offs1 = loc_atom(1, fx.Int32(kt) * LOC_KB + kb)
+                        offs1 = loc_unit(1, fx.Int32(kt) * LOC_KB + kb)
                         offs = [(cp == 1).select(y, x) for x, y in zip(offs, offs1)]
                     lds0 = base + j.lds_off + s * j.lds_stage
                     if const_expr(j.loc == "B"):
@@ -3160,13 +3142,6 @@ def build_gemm_a8w4_tdm_task(
     return gemm_task, block, _kname, cluster_m, layout
 
 
-def loc_sel(c, a, b):
-    """``a if c else b`` for ``iod_locality.domain_tile`` on traced or Python ints."""
-    if isinstance(c, bool):
-        return a if c else b
-    return c.select(fx.Int32(a), fx.Int32(b))
-
-
 @flyc.jit
 def launch_gemm_a8w4_tdm(
     arg_c: fx.Pointer,
@@ -3305,7 +3280,7 @@ def launch_gemm_a8w4_tdm(
     if loc_sched:
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
     # The cache key follows only this body's globals, not the kernel's below.
-    _ = launch_rotation, domain_tile, loc_sel
+    _ = launch_rotation, domain_tile, loc_sel, unit_offsets
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
