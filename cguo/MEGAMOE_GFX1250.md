@@ -25,10 +25,14 @@
 - **naive 第 2 步完成**（「naive MegaMoE / 第 2 步」）：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue，e8m0 直接写成 GEMM2 的
   A scale 布局。tpr 256 从 260.5 降到 240.4 us/层，和线上分离（242.5）持平（0.99 倍），少的 20.1 us 正是第 1 步预计的 20.8 us。
   只跑了一轮（20261109 镜像那台机器），没抓 kernel 表。
+- **naive 第 3 步：mori 换成自己写的推（push）**（「naive MegaMoE / 第 3 步」）：dispatch 和 combine 都是发送端把行写进
+  对端的 cco 对称内存，接收区保持 mori 的 token-major 布局，所以第 2 步的专家计算（含 TDM 的 GEMM）一行没改。单卡传输测试
+  通过；4 卡精度和速度还没测（12-02 下午 4 张卡被别人的 ATOM 服务占满）。
+  之前试过一版拉（pull）：GEMM1 直接从 token 所在的卡读 A，412.7 us/层，跨卡流量约是推的 40 倍，没有保留。
 - **20261111 镜像、另一台机器**（「环境」）：第 0 步的三个速度复现了，437.6 / 241.2 / 202.0（上面 432 / 235 / 197），
   整体高 1–2.5%，比值一致。镜像自带的 mori 跑分离 recipe 会卡死，要用 mori_v2（「mori 版本」）；这台机器的 torch profiler
   默认抓不到 kernel，`--profile_table 1` 要套 `kineto_clock_fix.py`。
-- **线上完整版比分离版快 19–35%**，来自两处融合：dispatch 进 GEMM1（S1F）、GEMM2 直接写对端。这是 naive 第 3、4 步的目标。
+- **线上完整版比分离版快 19–35%**，来自两处融合：dispatch 进 GEMM1（S1F）、GEMM2 直接写对端。分别是 naive 第 4、5 步的目标。
 - bench 自己的 torch RMSNorm 每层 30–40 us，所有配置都有，PR 的数据里也有。
 
 ## TODO
@@ -40,8 +44,12 @@
   tpr 256：260.6 对线上分离 241.8（1.08 倍）。
 - [ ] naive 第 1 步在 tpr 512–8192 上测（`/home/cguo/gemm_repro_1111/mega/run_mega.sh "512 1024 ..." 2`）。
 - [x] naive 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue。tpr 256：240.4 对线上分离 242.5（0.99 倍），一轮。
-- [ ] naive 第 3 步：dispatch 换成 FlyDSL compact plan，GEMM2 的 epilogue 直接写对端，去掉 mori combine。
-- [ ] naive 第 4 步：dispatch 融进 GEMM1（S1F），对齐 #5899。
+- [x] naive 第 3 步：mori dispatch / combine 换成自己写的推，代码和单卡测试完成。
+- [ ] naive 第 3 步的 4 卡验证：MEGA-CHECK（2 层和 8 层）、tpr 256 计时（和第 2 步、完整 MegaMoE 交替）、kernel 分解。
+  GPU 空了再跑（脚本照 `/home/cguo/mega_bench/series_naive3.sh` 改）。
+- [ ] naive 第 4 步：dispatch 融进 GEMM1。发送端直接写进接收端 GEMM1 要的按专家排好的布局（要先有 compact plan，让发送端
+  知道每一行的位置），按 tile 置 flag，GEMM1 等 flag 后照旧 TDM 读本地；去掉接收端的路由映射和 gather。对齐 #5899 的 S1F。
+- [ ] naive 第 5 步：GEMM2 的 epilogue 直接写对端，去掉单独的 combine（线上 `stage2_fused`）。
 - [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
 - [ ] 「后续复现计划」的第 2–5 项（#7921、#7960、#8728、#8667）。
 
@@ -260,13 +268,19 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
 - bench 一行不改：`bench_naive_mega_moe.py` 导入 `bench_mega_moe`，换掉它的 `DeviceMoEPipeline`，setup 时用
   `NaiveMegaMoE` 和 naive 的权重布局。权重、token、逐层路由、fp32 参考（MEGA-CHECK）、8 层 graph 计时和汇总表都是 bench 自己的。
 
+文件（现在的状态，第 3 步之后）：
+
 | 文件 | 作用 |
 |---|---|
-| `naive_mega_moe.py` | `naive_moe_experts`（专家计算）、`NaiveMegaMoE`、`naive_expert_weights`（权重转 naive 布局）、`naive_tiles`（查调优表） |
-| `bench_naive_mega_moe.py` | bench 入口，参数和 `bench_mega_moe.py` 相同 |
-| `test_naive_mega_moe.py` | 单卡正确性，不走 mori：模拟 fp4 wire 的接收行，和 fp32 参考比，并检查 `num_valid` 之后的行没被写 |
+| `naive_mega_moe.py` | `naive_moe_experts`（专家计算，第 2 步起没变）、`NaiveMegaMoE`（第 3 步：自己的 cco arena 和一层的顺序）、`naive_expert_weights`（权重转 naive 布局）、`naive_tiles`（查调优表） |
 | `naive_moe_route.py` | 第 1 步：路由映射 + A 搬运的 3 个 kernel（route、psum、gather）和 host 入口 `naive_route_gather` |
-| `test_naive_moe_route.py` | 第 1 步的单卡正确性：和 torch 路由映射（第 0 步的 `route_map`）比 psum、每条路由的行、搬过去的 payload 和 scale |
+| `naive_moe_p2p.py` | 第 3 步：跨卡的部分。arena 布局、对端地址表、barrier，推的 dispatch / combine 和源 rank 的 reduce |
+| `bench_naive_mega_moe.py` | bench 入口，参数和 `bench_mega_moe.py` 相同 |
+| `test_naive_mega_moe.py` | 专家计算的单卡正确性：模拟 token-major 的接收行，和 fp32 参考比，并检查 `num_valid` 之后的行没被写 |
+| `test_naive_moe_route.py` | 第 1 步的单卡正确性：和 torch 路由映射比 psum、每条路由的行、搬过去的 payload 和 scale |
+| `test_naive_moe_p2p.py` | 第 3 步传输的单卡正确性：4 块普通显存假装 4 个 rank 的 arena，查 dispatch 的接收行和 combine + reduce 的和 |
+
+第 0–2 步用 mori 的那一版在 `4ffb304139`。
 
 专家计算（`naive_moe_experts`），输入是 mori 交过来的 token-major 接收行（fp4 payload、e8m0 行、全局 topk id 和权重、
 设备上的接收行数）：
@@ -310,21 +324,24 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
 ### 运行
 
 ```bash
-# 单卡正确性：接收行数 32 / 1024 / 4096 / 4608 / 8192（tpr 8 / 256 / 1024 / 1152 / 2048 的 tile）
+# 单卡正确性：专家计算（接收行数 32 / 1024 / 4096 / 4608 / 8192）、路由映射、第 3 步的传输（4 个假 rank）
 HIP_VISIBLE_DEVICES=0 python cguo/test_naive_mega_moe.py
 HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_route.py
+HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_p2p.py
 
-# 4 卡，和 97 专家表同样的参数；在不含 aiter/ 子目录的目录下运行
-PYTHONPATH=/home/cguo/mori_v2/python MORI_JIT_CACHE_DIR=/root/.mori/jit_mori_v2 \
+# 4 卡，和 97 专家表同样的参数；在不含 aiter/ 子目录的目录下运行。第 3 步不用 mori 的 EP，镜像自带的 mori（cco）就行
 AITER_MEGA_PLAN_PREFETCH=0 MORI_GPU_ARCHS=gfx1250 HIP_VISIBLE_DEVICES=0,1,2,3 \
 torchrun --standalone --nproc_per_node=4 /home/cguo/aiter/cguo/bench_naive_mega_moe.py \
   -q a4w4_mxfp4 -e 384 -k 6 -hd 5120 -id 2304 --fused_shared_experts 1 --layers 8 \
-  --stage1_fused false --stage2_fused false --dispatch_wire fp4 \
+  --stage1_fused true --stage2_fused true --dispatch_wire fp4 \
   --profile_table 0 --acc_verify 0 --warmup 3 --iters 20 -tpr 256
 ```
 
-kernel 表加 `--profile_table 1`，精度加 `--layers 2 --acc_verify 1`。线上的分离版本是同一条命令换成
-`op_tests/multigpu_tests/bench_mega_moe.py`。批量跑用 `/home/cguo/mega_bench/series_naive.sh`。
+kernel 表加 `--profile_table 1`（bench 会先在 classic graph 路径上 profile，再开新进程计时），精度加
+`--layers 2 --acc_verify 1`。线上完整 MegaMoE 是同一条命令换成 `op_tests/multigpu_tests/bench_mega_moe.py`。
+第 0–2 步（mori 那一版）要 `--stage1_fused false --stage2_fused false`，再加
+`PYTHONPATH=/home/cguo/mori_v2/python MORI_JIT_CACHE_DIR=/root/.mori/jit_mori_v2`（「mori 版本」），代码用 `4ffb304139` 的。
+批量跑用 `/home/cguo/mega_bench/series_naive3.sh`（那是 pull 版时写的，换成 push 版直接用）。
 
 ### 结果（tpr 256）
 
@@ -484,6 +501,68 @@ GEMM2 的 A（fp4 `[rows, inter/2]`）和它的 e8m0。单独的 `act_mul_and_mx
 - 第 1 步和三个线上配置的数和 20261111 那台机器（260.6 / 241.8 / 201.9）差 0.4% 以内。
 - 结果在 `/home/cguo/mega_bench/results_naive2.tsv`，日志在 `logs_naive2/`。
 
+### 第 3 步：mori 换成自己写的推（push）
+
+不再用 mori：dispatch 和 combine 都换成最简单的推，即发送端把行直接写进对端的内存，接收端只读本地。接收区保持 mori 的
+token-major 布局，所以第 2 步的专家计算（路由映射、gather、两个 TDM 的 GEMM、gather_reduce）一行不改。mori 的调优
+（远端原子占槽、发送端的行合并、分块调度）都没有做。
+
+每个 rank 一块 cco 对称内存（`naive_moe_p2p.arena_regions`），所有 rank 布局相同，所以 rank p 的某个区域就是
+`peers[p] + 偏移`。`peers` 是各 rank arena 起点的地址表，构造时由一个 kernel 从 cco window（`lsa_ptr(p, 0)`）填一次；
+其余 kernel 只拿这张表，不碰 cco，所以单卡测试可以把它指向 4 块普通显存。
+
+| 区域（tpr 256 时的大小） | 内容 | 谁写 | 谁读 |
+|---|---|---|---|
+| `recv_x`、`recv_scale`（2.6 MB、164 KB） | 接收行的 fp4 和 e8m0：源 rank s 的 token t 固定在第 s × max_tokens + t 行 | 源 rank 的 dispatch | 本 rank 的 gather |
+| `recv_ids`、`recv_wts`（各 28 KB） | 同一行的全局 topk id 和权重 | 源 rank 的 dispatch | 本 rank 的路由映射、gather_reduce、combine |
+| `comb`（10.5 MB） | `[发来的 rank, token, hidden]` bf16：各 rank 算好的这个 token 的部分和 | 各 rank 的 combine | 本 rank 的 reduce |
+| `barrier` | 每个对端最近一次推过来的 phase | 所有 rank | 本 rank |
+
+一层（`NaiveMegaMoE.forward`）：
+
+| 步骤 | 实现 | 说明 |
+|---|---|---|
+| 1. 发送端量化 | `dynamic_per_group_scaled_quant`（线上发送端同一个量化） | 写进本地 buffer，只有本 rank 读 |
+| 2. dispatch | `naive_moe_dispatch`，每个 token 槽一个 workgroup | topk id 和权重写到所有 rank（token 数之后的槽写 -1，各 rank 不会留着上一层的旧行）；fp4 行和 e8m0 只写到有它专家的 rank |
+| 3. barrier | `naive_moe_barrier`，1 个 wave | 每个 lane 一个对端：release，把本 rank 的 phase 推到对端的槽，等所有对端推过来，acquire |
+| 4. 专家计算 | `naive_moe_experts`（第 2 步原样） | 所有接收行都当 live（`num_valid` = world × max_tokens）；没有本地专家的行只有被丢掉的路由 |
+| 5. combine | `naive_moe_combine`，每个接收行一个 workgroup | 命中本地专家的行，把 gather_reduce 的结果（这个 token 在本 rank 的路由的加权和）写到源 rank 的 `comb[本 rank, token]` |
+| 6. barrier | 同 3 | |
+| 7. reduce | `naive_moe_reduce`，每个本地 token 一个 workgroup | 这个 token 去过的 rank 的 `comb` 行，按 rank 顺序 fp32 相加，写 bf16 |
+
+- 固定槽位：每个 (源 rank, token) 在每个 rank 上都有自己的一行，不用 mori 那样的远端原子占槽。代价是接收区按
+  world × max_tokens 行开，没有发来的行也要被路由映射扫一遍（它们的 id 是 -1 或者都不在本 rank，路由全被丢掉）。
+- 跨卡可见性：推是远端 store，写它的 kernel 结束时已经落到对端；接下来的 barrier 保证对端在这之后才读。接收端的
+  kernel（第 2 步原样）用普通 load 读本地，靠 kernel 边界拿到新数据，和线上 fused combine 的 reduce 同一个做法。
+- 一层两个 barrier 就够：下一层的 dispatch 写对端接收区之前，本 rank 已经过了这一层的第二个 barrier，所有对端的
+  gather 和 combine 都读完了接收区；下一层的 combine 写对端 `comb` 之前，本 rank 已经过了下一层的第一个 barrier，
+  所有对端的 reduce 都读完了。
+- 精度和 mori 那一版一样：每个 rank 先在 gather_reduce 里把本 rank 的路由加成 bf16，源 rank 再把各 rank 的 bf16 加起来
+  （mori 的 bf16 combine 也是这样）。
+- 限制：bias、shared expert 加法、量化 combine 都没有，碰到就报错；recv bound、下一层 id 这些提示参数忽略。
+- bench 用 `--stage1_fused true --stage2_fused true`：naive 同时替换了 dispatch 和 combine，对应线上的完整 MegaMoE；
+  不用 mori 的 EP，镜像自带的 mori（只用 cco）就行。
+
+正确性（单卡）：
+- `test_naive_moe_p2p.py` 4/4：4 块显存假装 4 个 rank，tpr 8 / 256 / 1152（80% 的 token）和 256 全满，每个用例跑两遍，
+  第二遍 token 更少。每个 rank 的接收行、id、权重都和发送端一致，token 数之后的槽是 -1；combine + reduce 的结果和
+  torch 按同样顺序算的 fp32 和逐位相同，token 数之后的输出行没被写。
+- 专家计算、GEMM 和路由映射的代码和第 2 步相同，`test_naive_moe_route.py` 7/7；`test_naive_mega_moe.py` 这次因为别人
+  占满了显存（OOM）没跑。
+- 4 卡的 MEGA-CHECK（2 层和 8 层）、tpr 256 计时和 kernel 分解还没做：12-02 16:00 起 4 张卡被另一个容器的 ATOM DSR1
+  服务占满（每张约 430 GB 显存、100% 占用）。
+
+#### 先试过的拉（pull），没有保留
+
+第 3 步先做过一版拉的（代码没有留在提交历史里）：每个 rank 把自己的 token 写进 arena，GEMM1 按行地址表（`a_rows`）直接从 token 所在的卡读 A，
+A 不走 TDM，改成每个 lane 同步 load 再写 LDS；combine 也是源 rank 从对端读结果。精度 PASS（2 层 logits diff 0.042245），
+但 tpr 256 是 412.7 us/层（第 2 步 239.5，完整 MegaMoE 203.2），GEMM1 从约 80 us 涨到 240 us。原因：
+
+- 远端读要等：每个 K tile 都等一次跨卡往返；推是远端写，发出去就不用等。
+- 同一行要被 18 个 N tile 的 workgroup 读，拉的话每个都跨卡读一遍；推一次到接收端显存，之后 18 个都读本地（L2 共用）。
+  tpr 256 时 rank 0 一层的跨卡流量：拉约 66 MB（1346 条远端路由 × 18 × 2720 B），推约 1.7 MB（约 256 × 2.5 行），差约 40 倍。
+- 远端行没法直接推进对端的 VGPR 或 LDS（它们没有全局地址），推的目的地只能是对端显存，所以接收端照旧 TDM 读本地。
+
 ### 后续步骤
 
 每一步都用 `bench_naive_mega_moe.py` 在 97 专家表的 tpr 上测，和线上同一层级的配置比：
@@ -493,8 +572,13 @@ GEMM2 的 A（fp4 `[rows, inter/2]`）和它的 e8m0。单独的 `act_mul_and_mx
 2. **SiLU·mul + MXFP4 融进 GEMM1 的 epilogue**（已完成，见「第 2 步」；`README.md` 后续方案第 9 条）：GEMM1 每行写回从 9216 B（bf16，2×inter 列）
    降到 1224 B（fp4 + e8m0），去掉单独的 act + quant，scale 直接写成 GEMM2 要的 (M tile, K tile) 布局，去掉 GEMM2 前的
    torch 排布。tpr 256 上这两项共 20.8 us，做完预计和线上分离持平。
-3. **gemm2 的 epilogue 直接写对端**：dispatch 换成 FlyDSL compact plan，gemm2 融合 P2P scatter + FlyDSL reduce，去掉 mori combine。
-4. **dispatch 融进 GEMM1（S1F）**：即完整 MegaMoE（`s1_true_s2_true`），对齐 #5899。
+3. **mori 换成自己写的推**（代码完成，4 卡待测，见「第 3 步」）：dispatch 推到对端的 token-major 接收区，combine 推回
+   源 rank 再求和，专家计算不变。
+4. **dispatch 融进 GEMM1**：先做 compact plan（各 rank 交换每个 (rank, 专家) 的计数，发送端算出每一行在接收端的位置），
+   发送端直接写进 GEMM1 要的按专家排好的布局，按 tile 置 flag，GEMM1 等 flag 后照旧 TDM 读本地，去掉接收端的路由映射和
+   gather。对齐 #5899 的 S1F。
+5. **GEMM2 的 epilogue 直接写对端**：结果按权重乘好推到源 rank 的槽里，源 rank 只做求和（线上 `stage2_fused` 的
+   P2P scatter + reduce），去掉单独的 gather_reduce 和 combine。
 
 ## 后续复现计划（只看 gfx1250）
 

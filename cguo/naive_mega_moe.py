@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: MIT
 """MegaMoE whose expert compute is the naive grouped MXFP4 GEMM.
 
-Step 0: MegaMoEGfx1250's separated recipe (``stage1_fused=False,
-stage2_fused=False``) moves the tokens with mori's dispatch and combine, and
-only the expert compute between them -- ``MegaMoEGfx1250._compute``, which calls
-``fused_moe`` there -- is replaced by ``naive_moe_experts``:
+Step 3: no mori. NaiveMegaMoE moves the tokens with the plain pushes of
+naive_moe_p2p over its own cco arena, and one layer is
+
+    sender quant (dynamic_per_group_scaled_quant, production's) -> dispatch
+    (each token's row to the ranks owning its experts) -> barrier ->
+    naive_moe_experts -> combine (each recv row's result back to its source
+    rank) -> barrier -> reduce (per token, the sum over the ranks it went to)
+
+The recv rows keep mori's token-major layout, so the expert compute is the one
+the mori recipe of steps 0-2 ran:
 
     recv rows: token-major, fp4 wire payload + e8m0 rows, global topk ids / weights
     1. route map (naive_moe_route: route + psum kernels): every (row, k) on a local
@@ -17,7 +23,7 @@ only the expert compute between them -- ``MegaMoEGfx1250._compute``, which calls
        (w1's gate / up rows are paired in 16-row blocks, interleave_gate_up)
     4. GEMM2, naive kernel: bf16 [rows, hidden]
     5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce),
-       written into the combine's staging rows
+       the row the combine pushes back
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
@@ -45,7 +51,13 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     flydsl_moe_gather_reduce,
 )
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
+    _CCO_VMM_GRANULARITY,
+    SymmetricArena,
+    _cco_alloc_bytes,
+)
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import _from_gpu_ptr
+from aiter.ops.quant import dynamic_per_group_scaled_quant
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from naive_grouped_gemm_mxfp4 import (
@@ -54,6 +66,7 @@ from naive_grouped_gemm_mxfp4 import (
     naive_grouped_gemm_mxfp4,
     preshuffle_weights,
 )
+from naive_moe_p2p import arena_layout, barrier, combine, dispatch, peer_table, reduce, region
 from naive_moe_route import naive_route_gather
 
 
@@ -199,40 +212,128 @@ def naive_expert_weights(w1_qt, w1_scale, w2_qt, w2_scale):
     return w1, w2, w1s, w2s
 
 
-class NaiveMegaMoE(MegaMoEGfx1250):
-    """MegaMoEGfx1250 with ``naive_moe_experts`` as its expert compute.
+def _arena_layout(geometry):
+    return arena_layout(
+        world=geometry.world_size, max_tokens=geometry.max_tokens_per_rank,
+        hidden=geometry.model_dim, topk=geometry.topk,
+    )  # fmt: skip
 
-    Only the separated recipe on a quantizing (fp4) dispatch wire: mori dispatch
-    hands token-major rows over, mori combine takes the rows back from its
-    staging buffer. Weights must come from ``naive_expert_weights``.
+
+class NaiveMegaMoE(MegaMoEGfx1250):
+    """MegaMoEGfx1250's interface over the naive layer of the module docstring:
+    its own cco arena, no mori, no stages. Only SiLU on the fp4 dispatch wire, no
+    bias, a bf16 combine. Weights must come from ``naive_expert_weights``.
     """
 
-    def _compute(self, batch, target, *, w1, w2, w1_scale, w2_scale, bias1, bias2,
-                 a1_scale, a2_scale):  # fmt: skip
-        if batch.layout != BatchLayout.TOKEN_MAJOR or target.output is None:
-            raise NotImplementedError(
-                "NaiveMegaMoE runs mori dispatch + mori combine only "
-                "(stage1_fused=False, stage2_fused=False)"
+    @classmethod
+    def required_vmm_bytes(cls, recipe=None, geometry=None, *, granularity=_CCO_VMM_GRANULARITY):
+        return _cco_alloc_bytes(_arena_layout(geometry).total_bytes, granularity)
+
+    def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
+        if recipe.dispatch_wire != "fp4" or recipe.compute.activation != ActivationType.Silu:
+            raise NotImplementedError("NaiveMegaMoE runs SiLU on the fp4 dispatch wire only")
+        self.recipe, self.geometry = recipe, geometry
+        g = geometry
+        world, tokens, hidden, topk = g.world_size, g.max_tokens_per_rank, g.model_dim, g.topk
+        rows = world * tokens  # recv rows
+        dev = torch.device("cuda", torch.cuda.current_device())
+        self.layout = lay = _arena_layout(g)
+        self.tiles = naive_tiles(rows, g.experts_per_rank, hidden, g.inter_dim)
+        # Not _arena: MegaMoEGfx1250 keeps that name for its transport's arena.
+        self._symm = SymmetricArena(communicator, lay)
+        try:
+            self._symm.zero()
+            base = self._symm.local_ptr("recv_x") - lay.offsets["recv_x"]
+            mem = _from_gpu_ptr(base, (lay.total_bytes,), torch.uint8)
+            self.peers = peer_table(self._symm.handle, world, dev)
+            self._recv = (
+                region(mem, lay, "recv_x", torch.uint8, (rows, hidden // 2)),
+                region(mem, lay, "recv_scale", torch.uint8, (rows, hidden // 32)),
+                region(mem, lay, "recv_ids", torch.int32, (rows, topk)),
+                region(mem, lay, "recv_wts", torch.float32, (rows, topk)),
             )
-        if batch.scales is None:
-            raise NotImplementedError("NaiveMegaMoE needs the fp4 dispatch wire")
-        if bias1 is not None or bias2 is not None:
-            raise NotImplementedError("NaiveMegaMoE has no bias")
-        geo = self.geometry
-        tiles = naive_tiles(
-            int(batch.x.shape[0]), geo.experts_per_rank, geo.model_dim, geo.inter_dim
-        )
-        return naive_moe_experts(
-            batch.x,
-            batch.scales,
-            batch.topk_ids,
-            batch.topk_weights,
-            batch.num_local_tokens,
-            first_expert=geo.rank * geo.experts_per_rank,
-            w1=w1,
-            w1_scale=w1_scale,
-            w2=w2,
-            w2_scale=w2_scale,
-            tiles=tiles,
-            out=target.output,
-        )
+            self._comb = region(mem, lay, "comb", torch.bfloat16, (world, tokens, hidden))
+            self._x = torch.empty(tokens, hidden // 2, dtype=torch.uint8, device=dev)
+            self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
+            # Every recv row is live; one no local expert hit has only dropped routes.
+            self._num_valid = torch.full((1,), rows, dtype=torch.int32, device=dev)
+            self._expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=dev)
+            self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
+            self._phase = torch.ones(1, dtype=torch.int64, device=dev)
+            torch.cuda.synchronize()
+        except BaseException:
+            self._symm.close()
+            raise
+
+    def forward(
+        self,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        *,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        bias1=None,
+        bias2=None,
+        a1_scale=None,
+        a2_scale=None,
+        recv_token_bound=None,
+        next_topk_ids=None,
+        next_recv_token_bound=None,
+        combine_quant=None,
+        combine_wire=None,
+        recv_counter_is_zero=False,
+        shared_add=None,
+        shared_ready=None,
+    ):
+        """One layer (the module docstring's); returns [tokens, hidden] bf16.
+        The bounds and the next layer's ids are only hints, ignored here."""
+        if bias1 is not None or bias2 is not None or a1_scale is not None:
+            raise NotImplementedError("NaiveMegaMoE has no bias and quantizes its own A")
+        if combine_quant not in (None, "none") or combine_wire not in (None, "bf16"):
+            raise NotImplementedError("NaiveMegaMoE combines on bf16 only")
+        if shared_add is not None or shared_ready is not None:
+            raise NotImplementedError("NaiveMegaMoE adds no shared expert output")
+        g, rank = self.geometry, self.geometry.rank
+        tokens = hidden_states.shape[0]
+        if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_contiguous():
+            raise ValueError("hidden_states must be contiguous bfloat16")
+        if not 0 < tokens <= g.max_tokens_per_rank:
+            raise ValueError(f"tokens={tokens} must be in (0, {g.max_tokens_per_rank}]")
+        if topk_ids.dtype != torch.int32 or topk_weights.dtype != torch.float32:
+            raise ValueError("topk_ids must be int32 and topk_weights float32")
+        if tuple(topk_ids.shape) != (tokens, g.topk) or topk_weights.shape != topk_ids.shape:
+            raise ValueError(f"topk_ids / topk_weights must be [{tokens}, {g.topk}]")
+        exp = dict(max_tokens=g.max_tokens_per_rank, experts_per_rank=g.experts_per_rank)
+
+        dynamic_per_group_scaled_quant(
+            self._x[:tokens].view(dtypes.fp4x2), hidden_states,
+            self._x_scale[:tokens].view(dtypes.fp8_e8m0), 32, shuffle_scale=False,
+        )  # fmt: skip
+        dispatch(self.peers, self.layout, self._x, self._x_scale, topk_ids, topk_weights,
+                 rank=rank, **exp)  # fmt: skip
+        barrier(self.peers, self.layout, self._phase, rank)
+        naive_moe_experts(
+            *self._recv, self._num_valid, first_expert=rank * g.experts_per_rank,
+            w1=w1, w1_scale=w1_scale, w2=w2, w2_scale=w2_scale, tiles=self.tiles,
+            out=self._expert_out,
+        )  # fmt: skip
+        combine(self.peers, self.layout, self._recv[2], self._expert_out, rank=rank, **exp)
+        barrier(self.peers, self.layout, self._phase, rank)
+        return reduce(self._comb, topk_ids, self._out, experts_per_rank=g.experts_per_rank)
+
+    __call__ = forward
+
+    def prefetch_compact_plan(self, topk_ids, recv_token_bound=None):
+        """No plan to prefetch: the transport plans nothing ahead."""
+
+    def warmup_compact_plan(self, recv_token_bound=None, token_count=None):
+        """Nothing to warm: forward compiles its kernels on first use."""
+
+    def close(self):
+        arena, self._symm = getattr(self, "_symm", None), None
+        if arena is not None:
+            torch.cuda.synchronize()
+            arena.close()

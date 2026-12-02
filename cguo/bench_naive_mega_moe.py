@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
-"""bench_mega_moe.py with the naive expert compute (naive_mega_moe.NaiveMegaMoE).
+"""bench_mega_moe.py with the naive MegaMoE (naive_mega_moe.NaiveMegaMoE).
 
-Everything but the expert compute is bench_mega_moe's own: weights, tokens,
+Everything but the MegaMoE op is bench_mega_moe's own: weights, tokens,
 per-layer routing, the fp32 reference (MEGA-CHECK), the N-layer CUDA graph and
 its timing, and the summary table, so per_layer_us lines up with its runs.
-Only the separated recipe exists here (mori dispatch + mori combine):
+The naive op replaces both of production's stages (no mori), so it runs as the
+fused configuration:
 
     AITER_MEGA_PLAN_PREFETCH=0 HIP_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone \
       --nproc_per_node=4 cguo/bench_naive_mega_moe.py -q a4w4_mxfp4 -e 384 -k 6 \
-      -hd 5120 -id 2304 --fused_shared_experts 1 --layers 8 --stage1_fused false \
-      --stage2_fused false --dispatch_wire fp4 --profile_table 0 --acc_verify 0 \
+      -hd 5120 -id 2304 --fused_shared_experts 1 --layers 8 --stage1_fused true \
+      --stage2_fused true --dispatch_wire fp4 --profile_table 0 --acc_verify 0 \
       --warmup 3 --iters 20 -tpr 256
 
 Run it from a directory without an ``aiter/`` subdirectory (not the repo's parent
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.join(_HERE, "..", "op_tests", "multigpu_tests"))
 sys.path.insert(0, _HERE)
 
 import bench_mega_moe as bmm
-from naive_mega_moe import NaiveMegaMoE, naive_expert_weights, naive_tiles
+from naive_mega_moe import NaiveMegaMoE, naive_expert_weights
 
 
 class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
@@ -32,10 +33,10 @@ class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
     layouts instead of MegaMoEGfx1250 and production's."""
 
     def setup(self, x0):
-        if self.stage1_fused or self.stage2_fused:
+        if not (self.stage1_fused and self.stage2_fused):
             raise ValueError(
-                "the naive MegaMoE runs mori dispatch + mori combine only: "
-                "pass --stage1_fused false --stage2_fused false"
+                "the naive MegaMoE replaces both the dispatch and the combine: "
+                "pass --stage1_fused true --stage2_fused true"
             )
         import aiter.ops.flydsl.kernels.mega_moe_gfx1250 as mega
 
@@ -51,13 +52,11 @@ class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
         finally:
             mega.MegaMoEGfx1250, bmm.shuffle_group = saved
         if self.dist_ctx.rank == 0:
-            geo = self.mega.geometry
-            recv = self.mega._config.max_recv
-            t1, t2 = naive_tiles(
-                recv, geo.experts_per_rank, geo.model_dim, geo.inter_dim
-            )
+            t1, t2 = self.mega.tiles
             print(
-                f"# naive experts: recv rows {recv}, gemm1 {t1}, gemm2 {t2}",
+                f"# naive experts: recv rows {self.mega._expert_out.shape[0]}, "
+                f"gemm1 {t1}, gemm2 {t2}, "
+                f"arena {self.mega.layout.total_bytes / 2**20:.1f} MiB",
                 flush=True,
             )
 
