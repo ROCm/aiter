@@ -156,6 +156,40 @@ def _lds_barrier():
     rocdl.s_barrier_wait(-1)
 
 
+def tdm_load_2d(
+    g_base, g_off, rows, cols, g_stride, lds_base, lds_off, lds_row, oob, mask
+):
+    """One wave's TDM load of a [rows, cols] byte tile (row stride g_stride; rows
+    from oob on read as zeros) into LDS rows of lds_row bytes at lds_base + lds_off,
+    multicast to the cluster ranks in mask. The full-M kernel uses it too."""
+    pad = lds_row - cols
+    desc = tdm_ops.make_tensor_descriptor_2d(
+        global_ptr=fx.Tensor(
+            fx.make_view(
+                fx.add_offset(g_base, g_off),
+                fx.make_layout((rows, cols), (cols, 1)),
+            )
+        ),
+        lds_memref=fx.Tensor(
+            fx.make_view(
+                fx.add_offset(lds_base, lds_off),
+                fx.make_layout((rows, cols), (lds_row, 1)),
+            )
+        ),
+        global_offset=(0, 0),
+        tensor_shape=(rows, cols),
+        strides=(g_stride, 1),
+        tile_shape=(rows, cols),
+        elem_bytes=1,
+        pad_interval=cols if pad else 0,
+        pad_amount=pad,
+        num_warps=1,
+        workgroup_mask=mask,
+        oob_outer_bound=oob,
+    )
+    tdm_ops.tensor_load_2d(desc)
+
+
 @flyc.jit
 def launch_mxfp8_skdec_gemm(
     arg_a: fx.Pointer,
@@ -236,34 +270,6 @@ def launch_mxfp8_skdec_gemm(
         lds_load_b128, lds_store_b128 = make_lds_copy_ops(128)
         lds_load_b32, _ = make_lds_copy_ops(32)
 
-        def tdm_2d(g_base, g_off, rows, cols, g_stride, lds_off, lds_row, oob, mask):
-            pad = lds_row - cols
-            desc = tdm_ops.make_tensor_descriptor_2d(
-                global_ptr=fx.Tensor(
-                    fx.make_view(
-                        fx.add_offset(g_base, g_off),
-                        fx.make_layout((rows, cols), (cols, 1)),
-                    )
-                ),
-                lds_memref=fx.Tensor(
-                    fx.make_view(
-                        fx.add_offset(base_ptr, lds_off),
-                        fx.make_layout((rows, cols), (lds_row, 1)),
-                    )
-                ),
-                global_offset=(0, 0),
-                tensor_shape=(rows, cols),
-                strides=(g_stride, 1),
-                tile_shape=(rows, cols),
-                elem_bytes=1,
-                pad_interval=cols if pad else 0,
-                pad_amount=pad,
-                num_warps=1,
-                workgroup_mask=mask,
-                oob_outer_bound=oob,
-            )
-            tdm_ops.tensor_load_2d(desc)
-
         # ---- activation tile and its scales -> LDS by TDM (rows past M zero);
         # a cluster's ranks share them: rank r moves every C-th chunk to all ----
         gA = fx.recast_iter(fx.Int8, arg_a)
@@ -271,24 +277,26 @@ def launch_mxfp8_skdec_gemm(
         for rnd in range_constexpr((n_chunks + W - 1) // W):
             chunk = wave + rnd * W
             if chunk < n_chunks:
-                tdm_2d(
+                tdm_load_2d(
                     gA,
                     fx.Int64(m0) * fx.Int64(i32_lda) + fx.Int64(chunk * A_KC),
                     tile_m,
                     A_KC,
                     i32_lda,
+                    base_ptr,
                     A_OFF + chunk * A_STAGE,
                     A_ROW,
                     i32_m - m0,
                     mcast,
                 )
         if wave == W - 1:
-            tdm_2d(
+            tdm_load_2d(
                 gSA,
                 fx.Int64(m0) * fx.Int64(KB),
                 tile_m,
                 KB,
                 KB,
+                base_ptr,
                 SA_OFF,
                 SA_ROW,
                 i32_m - m0,
@@ -353,12 +361,13 @@ def launch_mxfp8_skdec_gemm(
             for rnd in range_constexpr((ngrp + W - 1) // W):
                 gi = wave + rnd * W
                 if gi < ngrp:
-                    tdm_2d(
+                    tdm_load_2d(
                         gSB,
                         fx.Int64(grp0 + gi) * fx.Int64(K),
                         GROWS,
                         A_KC,
                         A_KC,
+                        base_ptr,
                         SB_OFF + gi * K,
                         A_KC,
                         fx.Int32(N // 32) * GROWS - (grp0 + gi) * GROWS,
