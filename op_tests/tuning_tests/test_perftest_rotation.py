@@ -410,6 +410,7 @@ class TestMoeWorkingSet(unittest.TestCase):
         finally:
             torch.set_default_device(self.default_device)
 
+        self.mod = gemm_moe_tune
         self.tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
         self.info = lambda token: (
             "gfx950", 256, token, 2048, 1024, 256, 8, None,
@@ -441,6 +442,64 @@ class TestMoeWorkingSet(unittest.TestCase):
             kwargs["working_set_bytes"],
             self.tuner.working_set_bytes(self.info(1), "stage1"),
         )
+
+    def test_known_routing_replaces_the_estimate(self):
+        w1_expert, rows = 2 * 1024 * 2048, 3 * (2048 + 8 * 1024) * 2
+        ws = self.tuner.working_set_bytes(self.info(64), "stage1", used=5, rows=3)
+        self.assertEqual(ws, 5 * w1_expert + rows)
+        task = (
+            (self.info(64), "stage2", "k", 16), None, (), None, (), {}, None, (), {}, None,
+        )  # fmt: skip
+        self.assertEqual(
+            self.tuner.with_working_set(task, used=5, rows=3)[5]["working_set_bytes"],
+            self.tuner.working_set_bytes(self.info(64), "stage2", 5, 3),
+        )
+
+    def test_ep_count_is_the_local_experts_routed_to(self):
+        inp = torch.empty((8, 16), dtype=dtypes.bf16, device="cpu")
+        _, topk_ids, _, _, _ = self.mod._ep_route(inp, 32, 8, 8, seed=0)
+        active = self.mod._ep_route_stats(8, 32, 8, 8, 0)[2]
+        self.assertLess(active, 32)
+        self.assertEqual(self.mod._routed_experts(topk_ids, 32), active)
+
+    def test_sparse_working_set_reads_routed_slices_only(self):
+        x = torch.empty(100, dtype=torch.uint8)
+        w = torch.empty(8, 10, dtype=torch.uint8)
+        used = self.mod._routed_experts(torch.tensor([[0, 3], [3, 9], [-1, 9]]), 8)
+        self.assertEqual(used, 2)
+        self.assertEqual(self.mod._sparse_working_set([x, w], [w], used, 8), 120)
+        self.assertEqual(self.mod._routed_experts("ids", 8), 8)
+        self.assertEqual(self.mod._sparse_working_set([x, "w"], ["w"], 2, 8), 100)
+
+    def test_mxfp4_screening_passes_the_routed_bytes(self):
+        from types import SimpleNamespace
+
+        tuner = self.mod.Mxfp4FlydslTuner.__new__(self.mod.Mxfp4FlydslTuner)
+        x = torch.empty(32, dtype=torch.uint8)
+        w1 = torch.empty(8, 64, dtype=torch.uint8)
+        w1s = torch.empty(8, 4, dtype=torch.uint8)
+        data = {"w1_a16": w1, "w1s_a16": w1s, "topk_ids": torch.tensor([[1, 2]])}
+        seen = {}
+
+        def run_perftest(func, *args, **kwargs):
+            seen.update(kwargs)
+            return None, 1.0
+
+        with (
+            patch.object(self.mod, "_parse_mxfp4_g1_kname", return_value={"BM": 32}),
+            patch.object(tuner, "_prepare_screening_case", return_value=(data, ())),
+            patch.object(
+                tuner,
+                "_prepare_gemm1_screening",
+                return_value=(None, (x, w1, w1s), None, None),
+            ),
+            patch.object(tuner, "_screening_limit", return_value=None),
+            patch("aiter.test_common.run_perftest", run_perftest),
+        ):
+            tuner._screen_gemm1(
+                {"expert": 8, "topk": 2}, "kn1", SimpleNamespace(warmup=1, iters=2)
+            )
+        self.assertEqual(seen["working_set_bytes"], 32 + (8 * 64 + 8 * 4) * 2 // 8)
 
     def test_import_keeps_the_default_device(self):
         self.assertEqual(torch.get_default_device(), self.default_device)

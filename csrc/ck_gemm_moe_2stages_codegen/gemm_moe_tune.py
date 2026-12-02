@@ -254,6 +254,23 @@ def _ep_route_stats(token, expert, topk, ep, seed):
     )
 
 
+def _routed_experts(topk_ids, expert):
+    """Distinct experts in [0, expert) that `topk_ids` routes to: rank 0's local ones under EP."""
+    if not isinstance(topk_ids, torch.Tensor):
+        return expert
+    return int(torch.unique(topk_ids[(topk_ids >= 0) & (topk_ids < expert)]).numel())
+
+
+def _sparse_working_set(tensors, routed, used, expert):
+    """Bytes one MoE call reads of `tensors`: all, less the unrouted experts' share of each `routed` one.
+
+    Non-tensors count zero, as in run_perftest's own sizing.
+    """
+    read = sum(t.nbytes for t in tensors if isinstance(t, torch.Tensor))
+    weights = sum(t.nbytes for t in routed if isinstance(t, torch.Tensor))
+    return read - weights * (expert - used) // expert
+
+
 def _v2_gen_ep(
     token,
     model_dim,
@@ -3359,11 +3376,14 @@ class FmoeTuner(TunerCommon):
 
         return (out * topk_weight.view(B, -1, 1)).sum(dim=1).to(dtype)
 
-    def working_set_bytes(self, info, stage):
-        """Expected bytes one call reads: the experts `token` rows route to, not every expert."""
+    def working_set_bytes(self, info, stage, used=None, rows=None):
+        """Expected bytes one call reads: the routed experts, `used` when known, else estimated from `token`."""
         token, model_dim, inter_dim, expert, topk = info[2:7]
         dtype, q_dtype_w, use_g1u1 = info[8], info[10], info[12]
-        used = expert * (1 - (1 - topk / expert) ** token)
+        if used is None:
+            used = expert * (1 - (1 - topk / expert) ** token)
+        if rows is not None:
+            token = rows
         packed = 2 if q_dtype_w in (dtypes.fp4x2, dtypes.i4x2) else 1
         w_bpe = self.get_bpe(q_dtype_w) / packed
         w1 = (2 if use_g1u1 else 1) * inter_dim * model_dim * w_bpe
@@ -3372,11 +3392,12 @@ class FmoeTuner(TunerCommon):
         activations = token * (model_dim + topk * inter_dim) * self.get_bpe(dtype)
         return int(used * per_expert + activations)
 
-    def with_working_set(self, task):
+    def with_working_set(self, task, used=None, rows=None):
         """`task` with its perftest kwargs sized by `working_set_bytes`, not by every expert passed in."""
         tag, kwargs = task[0], task[5]
         assert isinstance(kwargs, dict), tag
-        kwargs = {**kwargs, "working_set_bytes": self.working_set_bytes(tag[0], tag[1])}
+        ws = self.working_set_bytes(tag[0], tag[1], used, rows)
+        kwargs = {**kwargs, "working_set_bytes": ws}
         return (*task[:5], kwargs, *task[6:])
 
     def calculate(self, results, bpes=(1, 1, 2)):
@@ -5643,6 +5664,17 @@ class FmoeTuner(TunerCommon):
                     torch_quant = aiter.get_torch_quant(q_type)
                     a1_qt, a1_scale = torch_quant(hidden, quant_dtype=eff_q_dtype_a)
 
+                weights = [
+                    w
+                    for w in (w1_qt_fmoe, w2_qt_fmoe, w1_scale_fmoe, w2_scale_fmoe)
+                    if isinstance(w, torch.Tensor)
+                ]
+                working_set = _sparse_working_set(
+                    [hidden, topk_weights, topk_ids, *weights],
+                    weights,
+                    _routed_experts(topk_ids, expert),
+                    expert,
+                )
                 out, us = run_perftest(
                     target_fused_moe,
                     hidden,
@@ -5673,6 +5705,7 @@ class FmoeTuner(TunerCommon):
                     dtype=dtype,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
+                    working_set_bytes=working_set,
                 )
                 # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
                 # The torch reference detects int4 weights by the i4x2 dtype, so
@@ -5879,7 +5912,9 @@ class FmoeTuner(TunerCommon):
                     f"[ep] ep_size={ep}: {len(ep_tasks)} flydslv2 tasks, "
                     f"TUNE_ONLY/OPUS_ONLY ignored"
                 )
-                tasks_ck.extend(ep_tasks)
+                tasks_ck.extend(
+                    self.with_working_set(t, used=active, rows=recv) for t in ep_tasks
+                )
                 continue
             _opus_only = os.environ.get("OPUS_ONLY", "0") == "1"
             # TUNE_ONLY: comma-list subset gate to isolate sources, e.g.
@@ -5952,7 +5987,7 @@ class FmoeTuner(TunerCommon):
             pattern = re.compile(kernel_regex)
             all_tasks = [task for task in all_tasks if pattern.search(task[0][2])]
             print(f"filtered tuning tasks with {kernel_regex!r}: {len(all_tasks)}")
-        # EP tasks route over a rank's local experts, which this estimate does not model.
+        # EP tasks already carry the exact count from _ep_route_stats.
         if not args.ep_size:
             all_tasks = [self.with_working_set(task) for task in all_tasks]
         # Record dispatched cases
@@ -8199,6 +8234,13 @@ class Mxfp4FlydslTuner(FmoeTuner):
     )
 
     @staticmethod
+    def _working_set(data, tensors, weights, ne):
+        """Bytes one timed call reads of `tensors`, counting `weights` for the routed experts only."""
+        return _sparse_working_set(
+            tensors, weights, _routed_experts(data["topk_ids"], ne), ne
+        )
+
+    @staticmethod
     def _sort(data, ne, h, dtype, block_m, atomic):
         """moe_sorting as fused_moe runs it, including EP's global expert count,
         expert_mask and num_local_tokens."""
@@ -8467,6 +8509,11 @@ class Mxfp4FlydslTuner(FmoeTuner):
         # positional tensors; anything a closure captures is never copied.
         # The small EP routing fields (expert_mask, ...) stay shared.
         inputs = self._PORT_E2E_INPUTS
+        timed_inputs = tuple(data[key] for key in inputs)
+        weights = ("w1_a16", "w2_a16", "w1s_a16", "w2s_a16")
+        working_set = self._working_set(
+            data, timed_inputs, [data[key] for key in weights], ne
+        )
 
         def timed_pipeline(*tensors):
             return self._port_e2e(
@@ -8482,7 +8529,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
 
         timed_out, us = run_perftest(
             timed_pipeline,
-            *(data[key] for key in inputs),
+            *timed_inputs,
             num_warmup=timed_warmup,
             num_iters=measured_iters,
             # The fast-scan funnel owns warm-up explicitly: count every requested
@@ -8490,6 +8537,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             # Other modes rotate the inputs so each iteration reads cold data.
             profile_warm_iters=0 if fast_scan else 1,
             num_rotate_args=1 if fast_scan else 0,
+            working_set_bytes=working_set,
         )
         if reference is not None:
             # run_perftest synchronizes before returning. Validate its last
@@ -8722,8 +8770,15 @@ class Mxfp4FlydslTuner(FmoeTuner):
         launch, tensors, _inter_q, _inter_s = self._prepare_gemm1_screening(
             data, sorting, kn1, int(row["topk"]), self._screening_limit()
         )
+        weights = [data["w1_a16"], data["w1s_a16"]]
         _, us = run_perftest(
-            launch, *tensors, num_warmup=int(args.warmup), num_iters=int(args.iters)
+            launch,
+            *tensors,
+            num_warmup=int(args.warmup),
+            num_iters=int(args.iters),
+            working_set_bytes=self._working_set(
+                data, tensors, weights, int(row["expert"])
+            ),
         )
         return float(us)
 
@@ -8810,8 +8865,15 @@ class Mxfp4FlydslTuner(FmoeTuner):
         launch, tensors = self._gemm2_screening_call(
             data, sorting, inter_q, inter_s, kn2, int(row["topk"])
         )
+        weights = [data["w2_a16"], data["w2s_a16"]]
         _, us = run_perftest(
-            launch, *tensors, num_warmup=int(args.warmup), num_iters=int(args.iters)
+            launch,
+            *tensors,
+            num_warmup=int(args.warmup),
+            num_iters=int(args.iters),
+            working_set_bytes=self._working_set(
+                data, tensors, weights, int(row["expert"])
+            ),
         )
         return float(us)
 
