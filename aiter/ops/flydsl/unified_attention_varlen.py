@@ -32,10 +32,8 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
 from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, gpu, range_constexpr
-from flydsl.expr.typing import T
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
@@ -48,6 +46,13 @@ from .kernels.tensor_shim import (
     ptr_buf_tensor,
 )
 from .kernels.utils import afn_rcp_f32 as _rcp
+from .kernels.utils import (
+    any_lane,
+    lds_dma_16b,
+    no_packed_fp32_attrs,
+    sched_barrier,
+    set_priority,
+)
 from .kernels.utils import opaque_i32 as opaque
 from .kernels.utils import permlane16_swap_i32 as permlane16_swap
 from .kernels.utils import pin_vector as _pin
@@ -341,15 +346,7 @@ def compile_tile_kernel(block_size, softmax_scale):
                     shared_ptr(fx.Int32), fx.add_offset(lds, fx.make_int_tuple(lds_off))
                 )
             )
-            fx.rocdl.raw_ptr_buffer_load_async_lds(
-                rs,
-                dst,
-                fx.Int32(16).ir_value(),
-                fx.Int32(voff).ir_value(),
-                fx.Int32(0).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0),
-            )
+            lds_dma_16b(rs, dst, voff)
 
         def kv_tile_loads_lean(tile, stage, phys):
             """This wave's share of tile's K/V DMA into stage from page phys (read a
@@ -618,9 +615,7 @@ def compile_tile_kernel(block_size, softmax_scale):
             over = tsum[0] > fx.Float32(SUM_LIMIT)
             for m in range_constexpr(1, M):
                 over = over | (tsum[m] > fx.Float32(SUM_LIMIT))
-            # One SALU ballot; FlyDSL has no stable one, and a warp_reduce OR would be
-            # six cross-lane shuffles every tile.
-            if fx.Int64(fx.rocdl.ballot(T.i64, over.ir_value())) != fx.Int64(0):
+            if any_lane(over):
                 lmax = []
                 for m in range_constexpr(M):
                     mx = scores[m][0]
@@ -738,26 +733,25 @@ def compile_tile_kernel(block_size, softmax_scale):
             fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS, lgkmcnt=0)
             gpu.barrier()
             # The wave in its MFMA phase wins issue over the sibling's softmax.
-            # FlyDSL has no stable wave-priority op, so this is the raw one.
-            fx.rocdl.s_setprio(1)
+            set_priority(1)
             # The last tile's lookahead QK reads a stale stage; it is unused.
             state = pv_accumulate(
                 smod(rel) if srel is None else srel % STAGES, p_flat, st
             )
             s_next = qk_scores(smod(rel + 1) if srel is None else (srel + 1) % STAGES)
             schedule_pv_qk()
-            fx.rocdl.s_setprio(0)
+            set_priority(0)
             # Group 1: its share of tile it + 2 has landed (tile it + 3's, just
             # issued, may be in flight). Group 0 needs only the mid-step wait; this
             # one is free and saves the branch.
             fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
             if const_expr(srel is not None):
                 # Unrolled steps share a block: keep the next step's DMA prep (SALU)
-                # out of this MFMA phase's tail. FlyDSL has no stable sched_barrier.
-                fx.rocdl.sched_barrier(0)
+                # out of this MFMA phase's tail.
+                sched_barrier()
             gpu.barrier()
             if const_expr(srel is not None):
-                fx.rocdl.sched_barrier(0)
+                sched_barrier()
             return list(state) + list(s_next) + [phys_next]
 
         def epilogue(final):
@@ -1076,13 +1070,8 @@ def compile_tile_kernel(block_size, softmax_scale):
             ticket,
             n_ctas,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs and
-            # added 40-47 SGPR spills. FlyDSL has no LLVM target-features compile
-            # hint, so the kernel attribute sets it.
-            value_attrs={
-                "llvm.target_features": ir.Attribute.parse(
-                    '#llvm.target_features<["-packed-fp32-ops"]>'
-                )
-            },
+            # added 40-47 SGPR spills.
+            value_attrs=no_packed_fp32_attrs(),
         ).launch(grid=(n_ctas, 1, 1), block=(NWAVES * WAVE, 1, 1), stream=stream)
 
     pa_decode_pingpong_launch.compile_hints.update(waves_per_eu=2, fastmath="contract")

@@ -75,6 +75,50 @@ def permlane16_swap_i32(x, y):
     )
 
 
+def lds_dma_16b(rsrc, lds_ptr, voffset, aux=0):
+    """Buffer-load 16 bytes a lane from ``voffset`` of ``rsrc`` straight to LDS.
+
+    cdna4.BufferLoadAsyncLDS fixes the cache policy at 0, takes a tensor view
+    that rebuilds the V# a caller hoists, and tracks completion by asyncmark
+    rather than vmcnt, so this is the raw ROCDL op; ``aux`` is its cache
+    policy (2: non-temporal)."""
+    fx.rocdl.raw_ptr_buffer_load_async_lds(
+        rsrc,
+        lds_ptr,
+        fx.Int32(16).ir_value(),
+        fx.Int32(voffset).ir_value(),
+        fx.Int32(0).ir_value(),
+        fx.Int32(0).ir_value(),
+        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), aux),
+    )
+
+
+def any_lane(pred):
+    """Whether ``pred`` holds in any lane, with one SALU ballot: FlyDSL has no
+    stable ballot, and a warp_reduce OR is six cross-lane shuffles."""
+    return fx.Int64(rocdl.ballot(T.i64, pred.ir_value())) != fx.Int64(0)
+
+
+def set_priority(level: int):
+    """``s_setprio``: FlyDSL has no stable wave-priority op."""
+    rocdl.s_setprio(level)
+
+
+def sched_barrier():
+    """A full scheduling barrier: FlyDSL has no stable ``sched_barrier``."""
+    rocdl.sched_barrier(0)
+
+
+def no_packed_fp32_attrs():
+    """Kernel ``value_attrs`` that disable packed FP32 VALU ops. FlyDSL has no
+    LLVM target-features compile hint, so the kernel attribute sets it."""
+    return {
+        "llvm.target_features": ir.Attribute.parse(
+            '#llvm.target_features<["-packed-fp32-ops"]>'
+        )
+    }
+
+
 def opaque_i32(value):
     """Hide a known i32 constant from LLVM without imposing a schedule barrier.
 

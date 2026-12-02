@@ -21,14 +21,13 @@ from functools import cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr
-from flydsl.expr.typing import T
 
 from .pa_decode.op_lds import PaDecodeLds
 from .pa_decode.traits import KV_COMPUTE_BLOCK, LOG2E, WAVE
 from .tensor_shim import buf_base_i64, buf_copy_store, buf_scalar_load, ptr_buf_tensor
 from .utils import afn_rcp_f32 as _rcp
+from .utils import any_lane, lds_dma_16b, no_packed_fp32_attrs
 from .utils import pin_vector as _pin
 from .utils import uniform_i32 as _uni
 from .utils import uniform_i64 as _uni64
@@ -37,11 +36,6 @@ TILE = 64
 # Scores may exceed the row's reference max by 2**RESCALE_LOG2 before P is
 # rescaled; BF16 P and f32 l and O hold that range.
 RESCALE_LOG2 = 8.0
-
-
-def _aux(value):
-    # Cache-policy bits of the raw LDS DMA; see dma_fire.
-    return ir.IntegerAttr.get(ir.IntegerType.get_signless(32), value)
 
 
 def pingpong_layout(query_length):
@@ -301,11 +295,9 @@ def compile_pa_decode_pingpong(
         v_voff = dma_offsets(V_COPIES, V_CPR, v_tok_bytes, lambda t: (t & 7) << 1)
 
         def dma_fire(addr, nbytes, voffs, copies, lds_off):
-            # Raw LDS DMA: cdna4.BufferLoadAsyncLDS fixes the cache policy at 0
-            # and tracks completion by asyncmark, while the uniform route
-            # streams its paged KV non-temporally (aux 2, see dma_aux) and each
-            # issuer group waits for its own DMAs with vmcnt(0). No copy atom
-            # exposes that CPOL field, so the byte offsets above stay explicit.
+            # The uniform route streams its paged KV non-temporally (aux 2, see
+            # dma_aux) and each issuer group waits for its own DMAs with
+            # vmcnt(0), so the byte offsets above stay explicit (lds_dma_16b).
             rs = fx.rocdl.get_buffer_rsrc(
                 fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nbytes)))
             )
@@ -315,15 +307,7 @@ def compile_pa_decode_pingpong(
                         lds_off + (group_warp * copies + j) * (WAVE * 16), fx.Int32
                     )
                 )
-                fx.rocdl.raw_ptr_buffer_load_async_lds(
-                    rs,
-                    dst,
-                    fx.Int32(16).ir_value(),
-                    voffs[j].ir_value(),
-                    fx.Int32(0).ir_value(),
-                    fx.Int32(0).ir_value(),
-                    aux=_aux(dma_aux),
-                )
+                lds_dma_16b(rs, dst, voffs[j], dma_aux)
 
         page_shift = (block_size // TILE).bit_length() - 1
         k_page_bytes32 = _uni(n_kv * (block_size * K_ROW))
@@ -498,9 +482,7 @@ def compile_pa_decode_pingpong(
             for m in range_constexpr(1, M):
                 over = over | (lmax[m] > state[m] + fx.Float32(rescale_raw))
             st = list(state)
-            # One SALU ballot; FlyDSL has no stable one, and a warp_reduce OR
-            # would be six cross-lane shuffles every tile.
-            if fx.Int64(fx.rocdl.ballot(T.i64, over.ir_value())) != fx.Int64(0):
+            if any_lane(over):
                 st = rescale(st, lmax)
 
             # One B operand per chunk pair (8 tokens a lane), or the chunk.
@@ -988,13 +970,7 @@ def compile_pa_decode_pingpong(
             # Direct varlen output takes the unused key_scale slot.
             key_scale,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            # FlyDSL has no LLVM target-features compile hint, so the kernel
-            # attribute sets it.
-            value_attrs={
-                "llvm.target_features": ir.Attribute.parse(
-                    '#llvm.target_features<["-packed-fp32-ops"]>'
-                )
-            },
+            value_attrs=no_packed_fp32_attrs(),
         ).launch(
             grid=(_grid_x(work_capacity), num_kv_heads, 1),
             block=(NWAVES * WAVE, 1, 1),
@@ -1087,13 +1063,7 @@ def compile_pa_decode_pingpong(
             query_map,
             num_kv_heads,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            # FlyDSL has no LLVM target-features compile hint, so the kernel
-            # attribute sets it.
-            value_attrs={
-                "llvm.target_features": ir.Attribute.parse(
-                    '#llvm.target_features<["-packed-fp32-ops"]>'
-                )
-            },
+            value_attrs=no_packed_fp32_attrs(),
         ).launch(
             grid=(num_seqs, num_kv_heads, 1),
             block=(NWAVES * WAVE, 1, 1),
