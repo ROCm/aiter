@@ -168,6 +168,12 @@ def _dpp_f32_bc(x, ctrl):
     return fx.Int32(moved).bitcast(fx.Float32)
 
 
+def _row_sum_dpp(x):
+    """``_row_sum`` (the same adds) with DPP quad permutes instead of LDS swizzles."""
+    x = x + _dpp_f32_bc(x, 0xB1)  # quad_perm [1, 0, 3, 2]: lane ^ 1
+    return x + _dpp_f32_bc(x, 0x4E)  # quad_perm [2, 3, 0, 1]: lane ^ 2
+
+
 def _vflat(tensor, base, n):
     """Element view of ``tensor`` from ``base`` addressed in groups of ``n``."""
     it = fx.add_offset(
@@ -1202,6 +1208,7 @@ def compile_intra16(
     has_bias: bool = False,
     wave_local: bool = True,
     lean: bool = True,
+    dpp_sum: bool = True,
 ):
     """``compile_intra(..., compact=True, rsolve=3)`` for the ``lower_bound``
     gate, with each 16-token tile on one wave.
@@ -1232,6 +1239,8 @@ def compile_intra16(
     """
     NO = 1 if wave_local else 3  # staged outputs per wave
     dpp = _dpp_f32_bc if lean else _dpp_f32
+    # The solve's 16 steps are a serial chain: its row sums use DPP, not LDS swizzles.
+    row_sum = _row_sum_dpp if dpp_sum else _row_sum
     QN = _num(qk_dtype)
     BN = _num(beta_dtype)
     GN = _num(g_dtype)
@@ -1444,7 +1453,7 @@ def compile_intra16(
                 part = _zero()
                 for m in range_constexpr(4):
                     part = part + _sel(dseg + 4 * m < i, l_d[i][m] * x_d[m], _zero())
-                part = _row_sum(part)
+                part = row_sum(part)
                 x_d[i // 4] = _sel(
                     dseg == i % 4, _sel(dc == i, fx.Float32(1.0), -part), x_d[i // 4]
                 )
