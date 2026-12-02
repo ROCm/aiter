@@ -357,30 +357,42 @@ def test_chain_recapture_does_not_leak_counters(m):
         assert eager_set is not None
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=s):
+            c()
             assert chain._counters(c.x.device, s) is eager_set
 
 
 @needs_gfx950
 def test_chain_many_graphs_replay_serially():
-    """Several graphs (rows 1 / 8 / 32 / 64 / 96, one shared memory pool, as a decode-graph set is captured) replayed
-    interleaved on one stream, mixed with eager calls: each replay equals eager."""
-    chains = [_Chain(m, 400 + m, layers=3) for m in (1, 8, 32, 64, 96)]
-    refs = [c.eager() for c in chains]
-    pool = torch.cuda.graph_pool_handle()
-    graphs = []
-    for c in chains:
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, pool=pool):
-            c()
-        graphs.append(g)
-    for i in [0, 1, 2, 3, 4, 2, 0, 4, 1, 3] * 3:
-        c = chains[i]
-        c.kv.zero_()
-        c.ix.zero_()
-        graphs[i].replay()
-        torch.cuda.synchronize()
-        assert _same(c.outputs(), refs[i]), f"rows {c.m}"
-        assert _same(c.eager(), refs[i])  # eager calls on the same stream in between
+    """Several graphs (rows 1 / 8 / 32 / 64 / 96, one shared memory pool, as a decode-graph set is captured) on one
+    stream: setup, eager warmups, captures, replays and eager calls all on it. Every capture reuses the stream's
+    eager-built counter set, and the graphs replayed interleaved with eager calls each equal eager.
+    """
+    from aiter.ops.flydsl.kernels import qkv_chain as chain
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        chains = [_Chain(m, 400 + m, layers=3) for m in (1, 8, 32, 64, 96)]
+        refs = [c.eager() for c in chains]
+        eager_set = chain._counters.eager_cached(chains[0].x.device, s)
+        assert eager_set is not None
+        pool = torch.cuda.graph_pool_handle()
+        graphs = []
+        for c in chains:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool, stream=s):
+                c()
+                assert chain._counters(c.x.device, s) is eager_set
+            graphs.append(g)
+        for i in [0, 1, 2, 3, 4, 2, 0, 4, 1, 3] * 3:
+            c = chains[i]
+            c.kv.zero_()
+            c.ix.zero_()
+            graphs[i].replay()
+            torch.cuda.synchronize()
+            assert _same(c.outputs(), refs[i]), f"rows {c.m}"
+            assert _same(
+                c.eager(), refs[i]
+            )  # eager calls on the same stream in between
 
 
 @needs_gfx950
@@ -395,12 +407,17 @@ def test_chain_graphs_of_two_streams_replay_concurrently():
     for c, s in zip(chains, streams):
         with torch.cuda.stream(s):
             refs.append(c.eager())
+        eager_set = chain._counters.eager_cached(c.x.device, s)
+        assert eager_set is not None
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=s):
             c()
+            assert chain._counters(c.x.device, s) is eager_set  # the stream's set
         graphs.append(g)
-    sets = [chain._counters(c.x.device, s).data_ptr() for c, s in zip(chains, streams)]
-    assert sets[0] != sets[1]
+    sets = [
+        chain._counters.eager_cached(c.x.device, s) for c, s in zip(chains, streams)
+    ]
+    assert sets[0].data_ptr() != sets[1].data_ptr()
     for _ in range(20):
         for c in chains:
             c.kv.zero_()
