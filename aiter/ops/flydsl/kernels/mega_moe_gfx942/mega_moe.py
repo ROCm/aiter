@@ -30,6 +30,14 @@ MegaMoEV2. The main path then adds only its own small buffers (x quantized, the 
 tables and its workspace). Without large_M an instance builds the main path alone.
 ``x_quant="per_token"`` runs every call on the main path.
 
+Picking the path: given the rows of every EP rank (``forward(..., counts=)``, the same
+list on every rank), an instance runs each call on the path its ``route_policy``
+(``routes.py``, measured per device and layer) takes for those rows: small_M for
+decode-sized calls, the main path while the busiest rank and all ranks together pass few
+enough rows, large_M above. ``route()`` tells the path beforehand (a caller that runs
+work next to the layer must know whether small_M, which needs the whole GPU, runs).
+Without the counts a call runs the instance's path, as ``set_large_m_enabled`` sets it.
+
 Layers (``eligible``): DeepSeek-V4-Flash's (H 4096, I 2048, 256 experts, top-6),
 MiMo-V2.6-Flash's (the same with top-8) and DeepSeek-V4.1-Flash's (H 5120, I 2304, 384
 experts, top-6), on every path, over 8 or 4 EP ranks (EP4: twice the local experts, 96
@@ -83,12 +91,14 @@ normal FP8 for its largest values. large_M's ``forward`` quantizes x with aiter'
 per_1x128 quant, which floors amax at 1e-10 instead.
 """
 
+import os
 from contextlib import nullcontext
 
 import torch
 
 from . import weights as _weights
 from .protocol import BUFFER_BYTES_MAX, EP_SIZES
+from .routes import LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_for
 
 # The gfx942 GPUs this build runs, CUs -> XCDs: MI300X / MI325X (8 XCDs of 38 CUs) and
 # MI308X (4 XCDs of 20 CUs). The kernels size their persistent grids by the CUs and map
@@ -139,9 +149,11 @@ class MegaMoEGfx942:
     while another device is current is refused.
 
     ``small_m_enabled`` builds small_M, which takes up to max(``small_m_mtprs``)
-    tokens per rank. With ``large_m_enabled``, ``forward`` runs large_M, and after
-    ``set_large_m_enabled(False)`` the main path, which shares large_M's receive rows,
-    output rows and GEMM1 output. Both are off by default."""
+    tokens per rank. ``large_m_enabled`` builds large_M next to the main path, on the
+    same receive rows, output rows and GEMM1 output. Both are off by default.
+    ``forward(..., counts=)`` runs each call on the path ``route_policy`` (default:
+    ``routes.policy_for`` this device and layer) picks for every rank's rows; a call
+    without them runs large_M, or the main path after ``set_large_m_enabled(False)``."""
 
     def __init__(
         self,
@@ -164,6 +176,7 @@ class MegaMoEGfx942:
         small_m_enabled=False,
         large_m_enabled=False,
         x_quant="per_1x128",
+        route_policy=None,
     ):
         if not eligible(
             world_size=world_size,
@@ -189,6 +202,8 @@ class MegaMoEGfx942:
             raise ValueError(f"x_quant={x_quant!r}: 'per_1x128' or 'per_token'")
         if swiglu_limit < 0:
             raise ValueError(f"swiglu_limit={swiglu_limit} must be non-negative")
+        if route_policy is not None and not isinstance(route_policy, RoutePolicy):
+            raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
         from aiter.jit.utils.chip_info import get_cu_num
 
         from .protocol import qx_of
@@ -200,6 +215,15 @@ class MegaMoEGfx942:
         self.experts, self.topk = int(experts), int(topk)
         self.mtpr = int(max_tok_per_rank)
         self.quant = quant
+        self.route_policy = route_policy or policy_for(
+            cus=self._cus,
+            world_size=self.world_size,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            experts=self.experts,
+            topk=self.topk,
+            quant=quant,
+        )
         self.dev = torch.device("cuda", torch.cuda.current_device())
         limit = float(swiglu_limit)
         # As MegaMoEV2: a limit of 0 means no clamp.
@@ -241,8 +265,9 @@ class MegaMoEGfx942:
                 w2_scale=w2_scale,
                 rows=shared,
             )
-        self._large_on = self._large is not None
-        # next to large_M on its buffers (set_large_m_enabled(False)), else on its own
+        # the path of calls without counts; set_large_m_enabled's last choice, if any
+        self._large_on, self._large_choice = self._large is not None, None
+        # next to large_M on its buffers, else on its own
         self._main = self._main_runtime(self.mtpr, shared)
         self._small, self._small_mtpr = None, small_mtpr
         if small_m_enabled:
@@ -423,15 +448,94 @@ class MegaMoEGfx942:
 
     def set_large_m_enabled(self, enabled):
         """MegaMoEV2's switch between large_M and the main path for the next
-        ``forward`` / ``forward_prequant`` calls; every rank must make the same choice.
-        An instance built with large_M holds both (on the same buffers); one built
-        without it holds the main path only."""
+        ``forward`` / ``forward_prequant`` calls without counts; False also keeps
+        large_M out of ``route``'s picks. Every rank must make the same choice. An
+        instance built with large_M holds both (on the same buffers); one built without
+        it holds the main path only."""
         if enabled and self._large is None:
             raise RuntimeError(
                 "the large-input path is not built (large_m_enabled, "
                 "x_quant='per_1x128')"
             )
-        self._large_on = bool(enabled)
+        self._large_on = self._large_choice = bool(enabled)
+
+    def route(self, counts=None, *, max_tokens=None, prequant=False):
+        """The path ``forward`` (with ``prequant``: ``forward_prequant``, which has no
+        small_M) runs a call on: ``routes.SMALL_M``, ``MAIN`` or ``LARGE_M``.
+        ``counts``: the rows every EP rank passes in the call (graph padding included),
+        the same list on every rank, so that every rank takes the same path;
+        ``route_policy`` picks it. ``max_tokens`` instead: the busiest rank's rows only
+        (as MegaMoEV2 takes them), every rank counted as passing as many. Neither: the
+        instance's path, large_M unless ``set_large_m_enabled(False)``. small_M takes
+        only calls within its capacity, large_M only once built and not turned off."""
+        if counts is None and max_tokens is None:
+            return LARGE_M if self._large_on else MAIN
+        if counts is not None and max_tokens is not None:
+            raise ValueError("pass counts or max_tokens, not both")
+        if counts is None:
+            counts = (int(max_tokens),) * self.world_size
+        counts = self._counts(counts)
+        small = 0 if prequant or self._small is None else self._small_mtpr
+        large = self._large is not None and self._large_choice is not False
+        return self.route_policy.pick(counts, small_rows=small, large=large)
+
+    def _counts(self, counts):
+        counts = [int(c) for c in counts]
+        if len(counts) != self.world_size or min(counts) < 0 or max(counts) > self.mtpr:
+            raise ValueError(
+                f"counts {counts}: one row count per EP rank ({self.world_size}), each "
+                f"in [0, {self.mtpr}] (max_tok_per_rank)"
+            )
+        return counts
+
+    def _pick(self, rows, counts, max_tokens, route, prequant):
+        """-> (path, rows of the busiest rank or None) of a call with ``rows`` rows on
+        this rank; refuses a path the instance does not hold."""
+        if route is None:
+            route = self.route(counts, max_tokens=max_tokens, prequant=prequant)
+        elif route not in ROUTES:
+            raise ValueError(f"route={route!r}: one of {ROUTES}")
+        busiest = None
+        if counts is not None:
+            busiest = max(max(c, 1) for c in self._counts(counts))
+        elif max_tokens is not None:
+            busiest = max(int(max_tokens), 1)
+        if busiest is not None and rows > busiest:
+            raise ValueError(
+                f"this rank passes {rows} rows, the counts say at most {busiest}"
+            )
+        if route == SMALL_M and (prequant or self._small is None):
+            raise ValueError(
+                "small_M is off (small_m_enabled)"
+                if self._small is None
+                else "forward_prequant has no small_M"
+            )
+        if route == LARGE_M and self._large is None:
+            raise ValueError("large_M is not built (large_m_enabled)")
+        if os.environ.get("AITER_MEGA_GFX942_CHECK_ROUTE") == "1":
+            self._check_route(route)
+        return route, busiest
+
+    def _check_route(self, route):
+        """AITER_MEGA_GFX942_CHECK_ROUTE=1 (debugging): the ranks' paths compared over
+        torch.distributed's default group, when it spans the EP ranks and outside graph
+        capture, so that ranks given different counts raise instead of hanging."""
+        import torch.distributed as dist
+
+        if (
+            not dist.is_initialized()
+            or dist.get_world_size() != self.world_size
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        i = ROUTES.index(route)
+        t = torch.tensor([i, -i], dtype=torch.int32, device=self.dev)
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        if int(t[0]) != -int(t[1]):
+            raise RuntimeError(
+                f"the EP ranks pick paths {ROUTES[-int(t[1])]} to {ROUTES[int(t[0])]}: "
+                "their counts differ"
+            )
 
     # ---- calls -------------------------------------------------------------------
 
@@ -484,20 +588,29 @@ class MegaMoEGfx942:
         wts,
         topk_ids,
         *,
+        counts=None,
+        max_tokens=None,
+        route=None,
         stream=None,
         slice_output=True,
         mask_invalid_slots=None,
     ):
         """x bf16 [T, H], wts f32 [T, topk], topk_ids int32 (or int64) [T, topk]. Returns
-        bf16 [T, H], a view of an internal buffer that the next call overwrites. Invalid
-        ids are always skipped, so ``mask_invalid_slots`` has no effect; the output is
-        always sliced to T rows."""
-        if x_bf16.shape[0] > self.mtpr:
-            raise ValueError(
-                f"{x_bf16.shape[0]} rows: at most max_tok_per_rank={self.mtpr}"
+        bf16 [T, H], a view of an internal buffer that the next call overwrites. The
+        path: ``route``, else the one ``route(counts, max_tokens=)`` picks (every EP
+        rank's rows, the same on every rank). Invalid ids are always skipped, so
+        ``mask_invalid_slots`` has no effect; the output is always sliced to T rows."""
+        T = int(x_bf16.shape[0])
+        if T > self.mtpr:
+            raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
+        route, busiest = self._pick(T, counts, max_tokens, route, prequant=False)
+        if route == SMALL_M:
+            need = self._small_mtpr if busiest is None else busiest
+            return self.forward_small_m(
+                x_bf16, wts, topk_ids, max_tokens=need, stream=stream
             )
         with _on(stream):
-            if self._large_on:
+            if route == LARGE_M:
                 ids, w = self._routes(x_bf16, topk_ids, wts)
                 return self._large.forward(x_bf16, w, ids)
             ids, w = self._routes(x_bf16, topk_ids, wts, self._main)
@@ -506,12 +619,23 @@ class MegaMoEGfx942:
     __call__ = forward
 
     def forward_prequant(
-        self, x_q, x_scale, wts, topk_ids, *, stream=None, slice_output=True
+        self,
+        x_q,
+        x_scale,
+        wts,
+        topk_ids,
+        *,
+        counts=None,
+        max_tokens=None,
+        route=None,
+        stream=None,
+        slice_output=True,
     ):
         """``forward`` on x already quantized as this instance's ``x_quant``: x_q
         float8_e4m3fnuz [T, H] and x_scale f32 [T, H / 128] ("per_1x128") or [T]
-        ("per_token"). A row's per_1x128 scales must stay within the span the module
-        docstring gives (about 2^99 below an earlier group's at most)."""
+        ("per_token"), on the main path or large_M. A row's per_1x128 scales must stay
+        within the span the module docstring gives (about 2^99 below an earlier group's
+        at most)."""
         T, H = x_q.shape
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
@@ -526,8 +650,9 @@ class MegaMoEGfx942:
                 f"x_scale {tuple(x_scale.shape)} on {x_scale.device}: expected "
                 f"{shape} on {self.dev}"
             )
+        route, _ = self._pick(T, counts, max_tokens, route, prequant=True)
         with _on(stream):
-            if self._large_on:
+            if route == LARGE_M:
                 ids, w = self._routes(x_q, topk_ids, wts)
                 return self._large.forward_prequant(x_q, x_scale, w, ids)
             ids, w = self._routes(x_q, topk_ids, wts, self._main)

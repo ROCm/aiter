@@ -5,7 +5,7 @@
 
 import importlib
 
-__all__ = ["MegaMoEGfx942", "eligible"]
+__all__ = ["MegaMoEGfx942", "RoutePolicy", "eligible"]
 
 
 def __getattr__(name):

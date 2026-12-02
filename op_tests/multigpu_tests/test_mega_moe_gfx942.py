@@ -24,7 +24,10 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
 
 - test_mega_moe_gfx942: every path (main and large_M, each also on x quantized
   beforehand by aiter's per_1x128 quant ("main pq", "large pq", timed with that quant),
-  and small_M) eagerly and as a CUDA graph replay. The ranks hold different token
+  and small_M) eagerly and as a CUDA graph replay, and "auto" / "auto pq": the path
+  that every rank's rows pick (``forward(..., counts=)``; the test's instance picks
+  small_M up to SMALL_MTPR rows on the busiest rank, the main path up to MAIN_MAX,
+  large_M above). The ranks hold different token
   counts, one rank holds none, and some rows are padding (every id == experts, as
   sglang marks them, or -1) or have invalid slots (-1, experts, +-2^32: the ids are
   int64, torch.topk's dtype). One row's x holds a NaN: its output must not be finite,
@@ -44,6 +47,8 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
   other way so that the output is ordinary.
 - test_capacity_checked_before_allocation: a capacity whose buffers the kernels cannot
   address is refused before any symmetric allocation.
+- test_routes: the paths RoutePolicy picks from every rank's rows, the paths an instance
+  holds and the counts it refuses, and the measured policy a layer takes.
 
 The test spawns its 8 processes (``--world 4``: 4, on GPUs 0-3 of HIP_VISIBLE_DEVICES):
 
@@ -100,6 +105,10 @@ H, I, E, TOPK, ACT, SWIGLU_LIMIT = MODELS["DeepSeek-V4-Flash"]
 E_LOCAL = E // WORLD
 # Not a power of two: max_tok_per_rank is a hard limit below the capacity (1024).
 MTPR, SMALL_MTPR = 1000, 128
+# The busiest rank's rows up to which the test's instance picks the main path (above
+# SMALL_MTPR): the default cases pick small_M and the main path, the full-capacity ones
+# large_M.
+MAIN_MAX = 999
 # Bound on |out - ref| / rms(reference row) over every element of a routed row. The
 # kernels quantize x and the gemm1 output to fp8 e4m3 (3 mantissa bits): the largest
 # error measured over all cases is 0.31 (8 x 8192 tokens to one rank).
@@ -422,14 +431,23 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
     flops, nbytes = _perf(tokens, rank, routes)
     for path in paths:
         mega = layers["alone" if path == "alone" else "large"]
+        prequant = path.endswith(" pq")
+        if path.startswith("auto") and mega.large_m_available:
+            # large_M back among the paths that the rows may pick
+            mega.set_large_m_enabled(True)
+        route = mega.route(tokens, prequant=prequant) if path.startswith("auto") else ""
 
-        def call(x, wts, ids, path=path, mega=mega):
+        def call(x, wts, ids, path=path, mega=mega, prequant=prequant):
             if path == "small":
                 return mega.forward_small_m(x, wts, ids, max_tokens=max(tokens))
+            if path.startswith("auto"):
+                if prequant:
+                    return mega.forward_prequant(*_prequant(x), wts, ids, counts=tokens)
+                return mega.forward(x, wts, ids, counts=tokens)
             if mega.large_m_available:
                 # large_M or the main path on its buffers, for this call on
                 mega.set_large_m_enabled(path.startswith("large"))
-            if path.endswith(" pq"):
+            if prequant:
                 return mega.forward_prequant(*_prequant(x), wts, ids)
             return mega.forward(x, wts, ids)
 
@@ -452,8 +470,11 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
         _STATE["beat"] = time.monotonic()
         name = f"{path} {'graph' if graph else 'eager'} {tokens}"
         # large_M's forward quantizes x with aiter's per_1x128 quant, which drops a NaN.
-        err, worst = _check(name, out, ref, routed, propagates_nan=path != "large")
+        drops_nan = path == "large" or (path == "auto" and route == "large_M")
+        err, worst = _check(name, out, ref, routed, propagates_nan=not drops_nan)
         us = _all_max(us)
+        if route:
+            ret[f"{path} route"] = route
         ret[f"{path} us"] = us
         ret[f"{path} TFLOPS"] = flops / us / 1e6
         ret[f"{path} TB/s"] = nbytes / us / 1e6
@@ -466,7 +487,22 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
             f"tolerance, max |out - ref| / rms {ret[f'{path} max_err']:.3f} "
             f"(atol {ATOL})"
         )
+        if path.startswith("auto"):
+            want = _expected_route(tokens, layers["large"], path.endswith(" pq"))
+            got = ret[f"{path} route"]
+            assert got == want, f"{path} {tokens}: picked {got}, expected {want}"
     return ret
+
+
+def _expected_route(tokens, mega, prequant):
+    """The path the test's thresholds (SMALL_MTPR, MAIN_MAX) give ``tokens`` on
+    ``mega``."""
+    busiest = max(max(n, 1) for n in tokens)
+    if busiest <= min(SMALL_MTPR, mega.small_m_mtpr) and not prequant:
+        return "small_M"
+    if busiest <= MAIN_MAX or not mega.large_m_available:
+        return "main"
+    return "large_M"
 
 
 @benchmark()
@@ -481,7 +517,7 @@ def test_mega_moe_gfx942(tokens, graph):
     # small_M takes decode batches only.
     if max(tokens) <= layers["large"].small_m_mtpr:
         paths.append("small")
-    paths.append("alone")
+    paths += ["auto", "auto pq", "alone"]
     return _run_paths(tokens, paths, inputs, stale, graph, {"gfx": get_gfx_runtime()})
 
 
@@ -494,12 +530,14 @@ def test_mega_moe_gfx942_capacity(mtpr, routing):
     seed = _STATE["case"] = _STATE.get("case", 0) + 2
     inputs = _make_inputs(tokens, rank, seed, routing, padding=False)
     stale = _make_inputs(tokens, rank, seed + 1, padding=False)
-    paths = ["main", "large"]
+    paths = ["main", "large", "auto"]
     return _run_paths(tokens, paths, inputs, stale, False, {"gfx": get_gfx_runtime()})
 
 
-def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR):
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR, policy=True):
+    """``policy``: the instance picks paths with TEST_POLICY (False: with its layer's
+    measured policy)."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942, RoutePolicy
 
     w1, w1_scale, w2, w2_scale = weights
     mega = MegaMoEGfx942(
@@ -520,6 +558,9 @@ def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR):
         small_m_mtprs=(small_mtpr,),
         small_m_enabled=small,
         large_m_enabled=large,
+        route_policy=(
+            RoutePolicy(small_max=SMALL_MTPR, main_max=MAIN_MAX) if policy else None
+        ),
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
     return mega
@@ -639,8 +680,9 @@ def test_capacity_checked_before_allocation(weights):
 def test_input_checks():
     """Calls the layer refuses before it launches anything: one row more than
     max_tok_per_rank on forward / forward_prequant, x of another width or dtype on
-    forward_small_m, and a current device other than the layer's (the kernels launch on
-    the current device's stream)."""
+    forward_small_m, a current device other than the layer's (the kernels launch on
+    the current device's stream), counts that are not every rank's or fewer than this
+    rank's rows, and a path the call or the instance does not have."""
     mega = _STATE["layers"]["large"]
     n = MTPR + 1
     ids = torch.zeros((n, TOPK), dtype=torch.int32, device="cuda")
@@ -682,6 +724,30 @@ def test_input_checks():
                 lambda: mega.forward_small_m(x[:1], wts[:1], ids[:1], **small)
             ),
         ),
+        "forward with counts of one rank too few": (
+            ValueError,
+            lambda: mega.forward(x[:1], wts[:1], ids[:1], counts=(1,) * (WORLD - 1)),
+        ),
+        "forward with more rows than the counts": (
+            ValueError,
+            lambda: mega.forward(x[:2], wts[:2], ids[:2], counts=(1,) * WORLD),
+        ),
+        "forward_prequant on small_M": (
+            ValueError,
+            lambda: mega.forward_prequant(
+                x_q[:1], x_scale[:1], wts[:1], ids[:1], route="small_M"
+            ),
+        ),
+        "forward on large_M of an instance without it": (
+            ValueError,
+            lambda: _STATE["layers"]["alone"].forward(
+                x[:1], wts[:1], ids[:1], route="large_M"
+            ),
+        ),
+        "forward on a path that does not exist": (
+            ValueError,
+            lambda: mega.forward(x[:1], wts[:1], ids[:1], route="medium_M"),
+        ),
     }
     for name, (error, call) in cases.items():
         try:
@@ -689,6 +755,77 @@ def test_input_checks():
         except error:
             continue
         raise AssertionError(f"{name}: no {error.__name__}")
+
+
+def test_routes():
+    """RoutePolicy picks small_M up to small_max rows on the busiest rank (within
+    small_M's capacity), the main path up to main_max rows on it and main_total over all
+    ranks (a rank without rows counts its padding row), large_M above (when it may run).
+    An instance picks among the paths it holds (no small_M for forward_prequant, no
+    large_M after set_large_m_enabled(False)), runs its own path without counts,
+    refuses counts that are not one per rank within max_tok_per_rank, and takes its
+    layer's measured policy, the nearest one's (other experts per rank) or its device's
+    default."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import routes
+
+    small, main, large = routes.SMALL_M, routes.MAIN, routes.LARGE_M
+    policy = routes.RoutePolicy(small_max=128, main_max=999, main_total=2500)
+    idle = [0] * (WORLD - 1)
+    picks = [
+        ([1] * WORLD, {"small_rows": 128}, small),
+        ([128] + idle, {"small_rows": 128}, small),
+        ([128] + idle, {"small_rows": 64}, main),
+        ([129] + idle, {"small_rows": 128}, main),
+        ([999] + idle, {"small_rows": 128}, main),
+        ([1000] + idle, {"small_rows": 128}, large),
+        ([1000] + idle, {"large": False}, main),
+        # 2997 rows and the idle ranks' padding rows: past main_total
+        ([999] * 3 + [0] * (WORLD - 3), {}, large),
+        ([800] * 3 + [0] * (WORLD - 3), {}, main),
+        ([0] * WORLD, {}, main),
+    ]
+    for counts, kwargs, want in picks:
+        got = policy.pick(counts, **kwargs)
+        assert got == want, f"{counts} {kwargs}: picked {got}, expected {want}"
+
+    mega, alone = _STATE["layers"]["large"], _STATE["layers"]["alone"]
+    mega.set_large_m_enabled(True)
+    assert mega.route() == large
+    assert mega.route([SMALL_MTPR] + idle) == small
+    assert mega.route([SMALL_MTPR] + idle, prequant=True) == main
+    assert mega.route([MAIN_MAX + 1] + idle) == large
+    assert mega.route(max_tokens=MAIN_MAX) == main
+    mega.set_large_m_enabled(False)
+    assert mega.route() == main and mega.route([MAIN_MAX + 1] + idle) == main
+    mega.set_large_m_enabled(True)
+    assert alone.route([1] * WORLD) == main and alone.route([MTPR] * WORLD) == main
+    for counts, kwargs in (
+        ([1] * (WORLD - 1), {}),
+        ([-1] + idle, {}),
+        ([MTPR + 1] + idle, {}),
+        ([1] * WORLD, {"max_tokens": 1}),
+    ):
+        try:
+            mega.route(counts, **kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"route({counts}, {kwargs}): no ValueError")
+
+    layer = {"model_dim": 5120, "inter_dim": 2304, "topk": 6, "quant": "a8w4"}
+    measured = routes.policy_for(cus=80, world_size=4, experts=384, **layer)
+    assert measured is routes._TUNED[(80, 4, 5120, 2304, 96, 6, "a8w4")]
+    assert routes.policy_for(cus=80, world_size=4, experts=388, **layer) is measured
+    assert routes.policy_for(cus=80, world_size=8, experts=384, **layer) is (
+        routes._DEFAULT[80]
+    )
+    assert routes.policy_for(cus=1, world_size=4, experts=384, **layer) == (
+        routes.RoutePolicy()
+    )
+    shape = {"model_dim": H, "inter_dim": I, "topk": TOPK, "quant": _STATE["quant"]}
+    assert alone.route_policy == routes.policy_for(
+        cus=get_cu_num(), world_size=WORLD, experts=E, **shape
+    )
 
 
 def _summary(title, rows, rank):
@@ -739,8 +876,11 @@ def _worker(rank, port, args):
         _STATE.update(rank=rank, ref_weights=ref_weights)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),
-            "alone": _layer(rank, weights, MTPR, small=False, large=False),
+            "alone": _layer(
+                rank, weights, MTPR, small=False, large=False, policy=False
+            ),
         }
+        test_routes()
         test_input_checks()
         test_nan_rows_in_two_stage_block()
         test_small_m_below_one_m_tile(weights)
