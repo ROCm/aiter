@@ -320,11 +320,33 @@ _MOE_TOTAL_RE = re.compile(
 )
 
 
+# The a4w4 and a8w4 benches need about 20 bytes per element of the first
+# projection. Calibrated on a 288 GiB gfx950 device: Kimi-K2 Thinking runs.
+# DeepSeek-V4-Pro and Kimi-K3 at TP=1 do not.
+MOE_FP32_INIT_KERNELS = ("moe_op_gemm_a4w4", "moe_op_gemm_a8w4")
+MOE_BENCH_BYTES_PER_WEIGHT = 20
+
+
 class MoeKernelHandler(KernelHandler):
     """Handler for MoE benchmarks."""
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
         return [{**s, "Dim2": self._shard(s["Dim2"])} for s in shapes]
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        if self._kernel not in MOE_FP32_INIT_KERNELS:
+            return None
+        gib = 2**30
+        # Dim2 is already divided by TP.
+        weights = int(shape["E"]) * int(shape["Dim1"]) * int(shape["Dim2"])
+        needed = weights * MOE_BENCH_BYTES_PER_WEIGHT
+        total = torch.cuda.get_device_properties(0).total_memory
+        if needed <= total:
+            return None
+        return (
+            f"needs about {needed / gib:.0f} GiB at TP={self._tp}, and the "
+            f"device has {total / gib:.0f} GiB. Use a larger --TP"
+        )
 
     def build_args(self) -> str:
         shape = self._shape
