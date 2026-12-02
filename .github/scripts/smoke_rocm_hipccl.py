@@ -24,6 +24,25 @@ MODULES = (
 )
 
 
+def _full_error_text(error: BaseException) -> str:
+    """Text of an exception plus its __cause__/__context__ chain.
+
+    core.build_module's raise_build_error() re-wraps the real compiler
+    error in a short RuntimeError ("build [name] ... failed") via
+    `raise ... from error`, so the diagnostic text (e.g. the hipcub
+    "libhipcxx could not be found" line) only lives on the chained
+    __cause__, not on str(error) itself.
+    """
+    parts = []
+    seen = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(str(current))
+        current = current.__cause__ or current.__context__
+    return "\n".join(parts)
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[2]
     # Use the same build-only import as setup.py so a live GPU is unnecessary.
@@ -67,18 +86,32 @@ def main() -> None:
                 if not artifact.is_file() or artifact.stat().st_size == 0:
                     raise RuntimeError(f"Build did not produce {artifact}")
             except Exception as error:
-                error_text = str(error)
+                error_text = _full_error_text(error)
                 if known_gap_signature and all(
                     s.lower() in error_text.lower() for s in known_gap_signature
                 ):
                     print(
                         f"XFAIL {module}: matches the known, still-open hipccl "
                         "gap (torch_exclude path never gets the ROCm/aiter#8864 "
-                        "include fix) -- not a new regression. First line of "
-                        "the error:",
+                        "include fix) -- not a new regression. First matching "
+                        "line from the compiler:",
                         flush=True,
                     )
-                    print(error_text.strip().splitlines()[0], flush=True)
+                    lines = error_text.splitlines()
+                    diagnostic_line = next(
+                        (
+                            line
+                            for line in lines
+                            if all(
+                                s.lower() in line.lower() for s in known_gap_signature
+                            )
+                        ),
+                        next(
+                            (line for line in lines if "error" in line.lower()),
+                            error_text.strip().splitlines()[0],
+                        ),
+                    )
+                    print(diagnostic_line.strip(), flush=True)
                     continue
                 # Not the tracked gap: either an unrelated build break, or a
                 # module we didn't expect to fail at all. Surface the real
