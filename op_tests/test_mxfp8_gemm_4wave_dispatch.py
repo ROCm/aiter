@@ -350,18 +350,18 @@ _BMM_REF = "flydsl_bmm_mxfp8_mfma_t256x256x128_w1x4_nb2_sk1_bd1_xcd"
 def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
     """The batched 4-wave GEMM (row-major x_scale read in the kernel) through the bmm runner:
     bf16 out equals the bmm kernel's; the fused group-32 quant equals quantize_fp8 of it.
-    A spy on the kernel build makes a dispatch that falls back to the bmm heuristic fail.
+    A spy on the 4-wave launch makes a dispatch that falls back to the bmm heuristic fail.
     """
     import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
     from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
     builds = []
-    orig = backend.compile_mxfp8_4wave_gemm
+    orig = backend._launch
     monkeypatch.setattr(
         backend,
-        "compile_mxfp8_4wave_gemm",
-        lambda **kw: builds.append(kw) or orig(**kw),
+        "_launch",
+        lambda *a, **kw: builds.append(kw) or orig(*a, **kw),
     )
     x, wsh, xs, ws = _bmm_operands(m, b, n, k)
     name = make_mxfp8_4wave_kernel_name(xcd, nt)

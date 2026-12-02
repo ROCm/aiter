@@ -20,6 +20,8 @@ import re
 import torch
 from torch import Tensor
 
+from .aot_launch import aot_factory
+
 # Fixed by the kernel: MFMA_Scale(16, 16, 128) over a 128-deep K step, a 256x256 parent
 # tile, scales gathered a 256-K block at a time (K >= 4 steps for the pipelined K loop).
 BLOCK_K = 128
@@ -76,6 +78,7 @@ def fits_shape(M: int, N: int, K: int) -> bool:
     return M * N * 2 < _I32_MAX and M * K < _I32_MAX and N * K < _I32_MAX
 
 
+@aot_factory("gemm_a8w8_mxfp8_4wave")
 @functools.lru_cache(maxsize=256)
 def compile_mxfp8_4wave_gemm(
     *,
@@ -238,7 +241,7 @@ def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **batc
     stream = current_stream_arg(device)
     for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap):
         _run_compiled(
-            compile_mxfp8_4wave_gemm(
+            compile_mxfp8_4wave_gemm.lazy(
                 K=k, xcd_remap=xcd_remap, store_nt=store_nt, tiles=tiles, grid_max=cus,
                 **batched,
             ),
