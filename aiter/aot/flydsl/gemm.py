@@ -134,6 +134,7 @@ def _a8w8_bpreshuffle(job: dict) -> None:
         _empty(n, k, dtype=q_dtype),
         _empty(m, 1, dtype=dtypes.fp32),
         _empty(n, 1, dtype=dtypes.fp32),
+        _empty(n, dtype=dtypes.fp32) if job.get("bias") else None,
         dtype=_out_dtype(job["kernel_name"]),
     )
 
@@ -465,14 +466,17 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
     128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it, and the fused output
-    quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
-    (one the table's own entry runs with FlyDSL) or not; any other row has
-    no variant."""
+    alike and whose FlyDSL kernels specialize on it, the fused output
+    quant of a batched GEMM, and the fused bias of an INT8 bpreshuffle GEMM,
+    which its 4-wave kernel compiles as a variant of its own. The fused quant
+    runs FlyDSL at every row, ``flydsl`` (one the table's own entry runs with
+    FlyDSL) or not; any other row has no variant."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
         return []
+    if table.caller is _a8w8_bpreshuffle and job["q_dtype_w"] == "torch.int8":
+        return [{}, {"bias": True}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         _, cols = _blocks(job["w_scale_block"], "128x128")
         return [{"x_block": 128 if cols == 128 else 32}]
