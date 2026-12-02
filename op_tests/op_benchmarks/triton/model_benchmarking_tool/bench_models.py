@@ -7,7 +7,6 @@ import math
 import os
 import re
 import shlex
-import sys
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -82,6 +81,7 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
 from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
+    _INPUT_CACHE as SPARSE_MQA_INPUT_CACHE,
     main as bench_pa_decode_sparse_main,
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
@@ -232,6 +232,13 @@ class KernelHandler(ABC):
 
     def unsupported_reason(self, shape: ShapeDict) -> str | None:
         """Return why the bench can't run this TP-adjusted shape, or None."""
+        return None
+
+    def release(self) -> None:
+        """Free state that a bench script keeps between calls.
+
+        Called once per (model, kernel), before release_gpu_memory().
+        """
         return None
 
     @abstractmethod
@@ -604,6 +611,10 @@ class SparseMqaKernelHandler(KernelHandler):
                 f"dimension; this shape has hkv={hkv}, dqk={dqk}, dv={dv}"
             )
         return None
+
+    def release(self) -> None:
+        # The bench script caches the tensors of all shapes here.
+        SPARSE_MQA_INPUT_CACHE.clear()
 
     def build_args(self) -> str:
         shape = self._shape
@@ -997,26 +1008,13 @@ def validate_result(value: float | str, handler: KernelHandler) -> float | str:
 
 
 def release_gpu_memory() -> None:
-    """Free GPU memory left behind by the last benchmark call.
+    """Free GPU memory that one kernel left behind.
 
-    Every call builds its own weights and inputs. Those can stay alive through
-    reference cycles after the call returns, and PyTorch's caching allocator
-    keeps the freed blocks reserved. Without this, one model's tensors can push
-    the next model into an out-of-memory error in the same process.
-
-    Set BENCH_MODELS_MEM_TRACE=1 to print allocated and reserved GiB after each
-    call, to check that the memory is released.
+    Caches in bench scripts are not freed here. Use KernelHandler.release().
     """
     gc.collect()
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
-    if os.environ.get("BENCH_MODELS_MEM_TRACE"):
-        gib = 2**30
-        print(
-            f"[mem] allocated={torch.cuda.memory_allocated() / gib:.2f} GiB "
-            f"reserved={torch.cuda.memory_reserved() / gib:.2f} GiB",
-            file=sys.stderr,
-        )
 
 
 def call_function(
@@ -1073,7 +1071,6 @@ def call_function(
 
     # Close matplotlib figures to silence errors and avoid memory leaks.
     plt.close("all")
-    release_gpu_memory()
     return result
 
 
@@ -1222,16 +1219,22 @@ def run_benchmarks(
             kernel_seq_lens = (
                 seq_lens[:1] if kernel in DECODE_ONLY_KERNELS else seq_lens
             )
-            for shape in tp_shapes:
-                reason = handler.unsupported_reason(shape)
-                if reason is not None:
-                    print(f"Skipping {kernel} for model '{model}': {reason}.")
-                    continue
-                for batch_size in batch_sizes:
-                    for seq_len in kernel_seq_lens:
-                        handler.set_iteration(shape, batch_size, seq_len)
-                        bench_result = call_function(bench_fn, handler)
-                        results.append(handler.build_result_row(bench_result))
+            try:
+                for shape in tp_shapes:
+                    reason = handler.unsupported_reason(shape)
+                    if reason is not None:
+                        print(f"Skipping {kernel} for model '{model}': {reason}.")
+                        continue
+                    for batch_size in batch_sizes:
+                        for seq_len in kernel_seq_lens:
+                            handler.set_iteration(shape, batch_size, seq_len)
+                            bench_result = call_function(bench_fn, handler)
+                            results.append(handler.build_result_row(bench_result))
+            finally:
+                # Once per (model, kernel), not per call: a collection and a
+                # cache flush after every shape slow a long sweep down.
+                handler.release()
+                release_gpu_memory()
     return results
 
 
