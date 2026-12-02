@@ -587,6 +587,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "SEGM_FASTEST",
     ],
 )
 
@@ -649,10 +650,25 @@ def kernel_unified_attention_3d(
     K_WIDTH: tl.constexpr = 0,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    SEGM_FASTEST: tl.constexpr = False,  # bool
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2)
+    if SEGM_FASTEST:
+        # Workgroups are dealt round-robin to the XCDs by their linear id, in
+        # which the query block is the fastest axis: with a grid x that is a
+        # multiple of the XCD count every segment of a query block lands on
+        # one XCD. Reading the linear id with the segment fastest, then the KV
+        # head, then the query block, spreads every (query block, KV head)
+        # over all XCDs and issues a sequence's programs together.
+        lin = q_block_global_idx + tl.num_programs(0) * (
+            kv_head_idx + tl.num_programs(1) * segm_idx
+        )
+        segm_idx = lin % NUM_SEGMENTS_PER_SEQ
+        lin = lin // NUM_SEGMENTS_PER_SEQ
+        kv_head_idx = lin % tl.num_programs(1)
+        q_block_global_idx = lin // tl.num_programs(1)
 
     # needed to use exp2 (exp2 -> exp conversion)
     RCP_LN2 = 1.4426950408889634
