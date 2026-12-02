@@ -184,12 +184,13 @@ def compile_index_score_prefill_nvfp4(
         num_heads: fx.Int32,
         scale: fx.Float32,  # sm_scale * log2(e), FP32
         chunk_blocks: fx.Int32,
+        max_block: fx.Int32,  # blocks ``score_ptr`` and a table row both hold
         stride_q_n: fx.Int32,
         stride_q_h: fx.Int32,
         stride_p_blk: fx.Int32,  # payload page stride (bytes)
         stride_s_blk: fx.Int32,  # scale page stride (bytes)
-        stride_s_h: fx.Int32,
-        stride_s_n: fx.Int32,
+        stride_s_h: fx.Int64,
+        stride_s_n: fx.Int64,
         stride_bt_b: fx.Int32,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -207,7 +208,7 @@ def compile_index_score_prefill_nvfp4(
         seq_len = fx.Int32(fx.recast_iter(fx.Int32, seq_lens)[pid_b])
         prefix = fx.Int32(fx.recast_iter(fx.Int32, prefix_lens)[pid_b])
         hi = fx.min(seq_len, prefix + (pid_q + 1) * block_q)
-        blk_end = (hi + PAGE - 1) // PAGE
+        blk_end = fx.min((hi + PAGE - 1) // PAGE, max_block)
         blk_lo = pid_chunk * chunk_blocks
         blk_hi = fx.min(blk_lo + chunk_blocks, blk_end)
         # CTA-uniform early exit: past the request's rows or blocks.
@@ -616,12 +617,13 @@ def compile_index_score_prefill_nvfp4(
         num_heads: fx.Int32,
         scale: fx.Float32,
         chunk_blocks: fx.Int32,
+        max_block: fx.Int32,
         stride_q_n: fx.Int32,
         stride_q_h: fx.Int32,
         stride_p_blk: fx.Int32,
         stride_s_blk: fx.Int32,
-        stride_s_h: fx.Int32,
-        stride_s_n: fx.Int32,
+        stride_s_h: fx.Int64,
+        stride_s_n: fx.Int64,
         stride_bt_b: fx.Int32,
         q_tiles: fx.Int32,
         batch: fx.Int32,
@@ -640,6 +642,7 @@ def compile_index_score_prefill_nvfp4(
             num_heads,
             scale,
             chunk_blocks,
+            max_block,
             stride_q_n,
             stride_q_h,
             stride_p_blk,

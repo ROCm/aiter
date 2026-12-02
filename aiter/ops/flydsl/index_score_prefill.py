@@ -10,8 +10,9 @@ See ``kernels.index_score_prefill_nvfp4_gfx1250``.
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num
 
+from .index_nvfp4 import int32_meta_supported, launch, nvfp4_index_cache_supported
 from .kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 from .kernels.index_score_prefill_nvfp4_gfx1250 import (
     CHUNK_MAX,
@@ -19,74 +20,84 @@ from .kernels.index_score_prefill_nvfp4_gfx1250 import (
     TOPK,
     compile_index_score_prefill_nvfp4,
 )
-from .kernels.minimax_m3_index_score import HEAD_DIM, PAGE
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import ptr_arg
 
 
-def _byte_pages(t, row_bytes):
-    """``[pages, PAGE, row_bytes]`` bytes, each page contiguous and 16 B aligned:
-    a page is one tensor DMA of ``PAGE * row_bytes`` bytes."""
-    return (
-        t.element_size() == 1
-        and t.shape[1:] == (PAGE, row_bytes)
-        and t.stride()[1:] == (row_bytes, 1)
-        and t.stride(0) % 16 == 0
-        and t.data_ptr() % 16 == 0
-    )
-
-
-def _inputs_supported(idx_q, payload, scale, meta, sm_scale) -> bool:
+def _inputs_supported(idx_q, payload, scale, meta, scale_log2e) -> bool:
     """What the scorer and the fused op both assume of the query, the cache and
-    the batch metadata ``(block_table, cu_seqlens_q, seq_lens, prefix_lens)``."""
+    the batch metadata ``(block_table, cu_seqlens_q, seq_lens, prefix_lens)``;
+    ``scale_log2e`` = ``sm_scale_log2e(sm_scale)``. Ranks before any extent."""
     block_table, cu_seqlens_q, seq_lens, prefix_lens = meta
+    if not (
+        nvfp4_index_cache_supported(idx_q, payload, scale)
+        and int32_meta_supported(
+            idx_q.device,
+            (block_table, 2),
+            (cu_seqlens_q, 1),
+            (seq_lens, 1),
+            (prefix_lens, 1),
+        )
+        and cu_seqlens_q.shape[0] >= 1
+    ):
+        return False
     batch = cu_seqlens_q.shape[0] - 1
     return (
-        get_gfx_runtime() == "gfx1250"
-        and idx_q.dtype == torch.bfloat16
-        and idx_q.shape[2:] == (HEAD_DIM,)
-        and idx_q.stride(2) == 1
-        and _byte_pages(payload, HEAD_DIM // 2)
-        and _byte_pages(scale, HEAD_DIM // 16)
-        and all(t.device == idx_q.device for t in (payload, scale) + meta)
-        and all(t.dtype == torch.int32 and t.stride(-1) == 1 for t in meta)
+        # A scale page is one tensor DMA, as a payload page: 16 B aligned.
+        scale.stride(0) % 16 == 0
+        and scale.data_ptr() % 16 == 0
         and min(block_table.shape[0], seq_lens.shape[0], prefix_lens.shape[0]) >= batch
+        # The kernel's int32 strides and its block-table index.
+        and max(*idx_q.stride()[:2], payload.stride(0), scale.stride(0)) < 2**31
+        and batch * block_table.stride(0) + block_table.shape[1] < 2**31
         # The kernel takes the block max before the scale.
-        and 0.0 < sm_scale_log2e(sm_scale) < float("inf")
+        and 0.0 < scale_log2e < float("inf")
     )
 
 
-def _launch(launcher, idx_q, payload, scale, out, meta, sm_scale, chunk_blocks, grid):
+def _score_supported(score, idx_q) -> bool:
+    return (
+        score.dim() == 3
+        and score.device == idx_q.device
+        and score.dtype == torch.float32
+        and score.shape[0] == idx_q.shape[1]
+        and score.shape[1] >= idx_q.shape[0]
+        and (score.shape[2] <= 1 or score.stride(2) == 1)
+    )
+
+
+def _launch(
+    launcher, idx_q, payload, scale, out, meta, scale_log2e, chunk_blocks, blocks, grid
+):
     """Launch a build over ``out`` (the scores, or the fused op's keys) on a
-    ``grid`` of (query tiles, chunks); the batch and heads span its middle."""
+    ``grid`` of (query tiles, chunks); the batch and heads span its middle.
+    ``blocks`` bounds every request's blocks."""
     block_table, cu_seqlens_q, seq_lens, prefix_lens = meta
-    dev = idx_q.device
-    with torch.cuda.device(dev):
-        _run_compiled(
-            launcher,
-            ptr_arg(idx_q, fx.BFloat16),
-            ptr_arg(payload, fx.Uint8),
-            ptr_arg(scale, fx.Uint8),
-            ptr_arg(out, fx.Float32 if out.is_floating_point() else fx.Int64),
-            ptr_arg(block_table, fx.Int32),
-            ptr_arg(cu_seqlens_q, fx.Int32),
-            ptr_arg(seq_lens, fx.Int32),
-            ptr_arg(prefix_lens, fx.Int32),
-            idx_q.shape[1],
-            sm_scale_log2e(sm_scale),
-            chunk_blocks,
-            idx_q.stride(0),
-            idx_q.stride(1),
-            payload.stride(0),
-            scale.stride(0),
-            out.stride(0),
-            out.stride(1),
-            block_table.stride(0),
-            grid[0],
-            cu_seqlens_q.shape[0] - 1,
-            grid[1],
-            torch.cuda.current_stream(dev),
-            specialization_key=(dev.index,),
-        )
+    launch(
+        launcher,
+        idx_q.device,
+        ptr_arg(idx_q, fx.BFloat16),
+        ptr_arg(payload, fx.Uint8),
+        ptr_arg(scale, fx.Uint8),
+        ptr_arg(out, fx.Float32 if out.is_floating_point() else fx.Int64),
+        ptr_arg(block_table, fx.Int32),
+        ptr_arg(cu_seqlens_q, fx.Int32),
+        ptr_arg(seq_lens, fx.Int32),
+        ptr_arg(prefix_lens, fx.Int32),
+        idx_q.shape[1],
+        scale_log2e,
+        chunk_blocks,
+        blocks,
+        idx_q.stride(0),
+        idx_q.stride(1),
+        payload.stride(0),
+        scale.stride(0),
+        out.stride(0),
+        out.stride(1),
+        block_table.stride(0),
+        grid[0],
+        cu_seqlens_q.shape[0] - 1,
+        grid[1],
+    )
 
 
 def index_score_prefill_nvfp4_supported(
@@ -101,19 +112,12 @@ def index_score_prefill_nvfp4_supported(
     sm_scale,
 ) -> bool:
     """Whether ``index_score_prefill_nvfp4`` takes these, its first nine arguments.
-    The kernel gets bare pointers and int32 strides, so these are what it assumes
-    of them; the op raises ``ValueError`` when this is False."""
+    The kernel gets bare pointers and strides, so these are what it assumes of
+    them; the op raises ``ValueError`` when this is False."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
-    return (
-        _inputs_supported(idx_q, payload, scale, meta, sm_scale)
-        and score.device == idx_q.device
-        and score.dtype == torch.float32
-        and score.dim() == 3
-        and score.shape[0] == idx_q.shape[1]
-        and score.shape[1] >= idx_q.shape[0]
-        and score.stride(2) == 1
-        and max(score.stride()) < 2**31
-    )
+    return _inputs_supported(
+        idx_q, payload, scale, meta, sm_scale_log2e(sm_scale)
+    ) and _score_supported(score, idx_q)
 
 
 def index_score_prefill_nvfp4(
@@ -144,26 +148,35 @@ def index_score_prefill_nvfp4(
                            * (sm_scale * log2(e))
 
     ``-inf`` for a block past the row's own. Written for the blocks up to that of
-    the last row of r's ``block_q``-row tile; later entries are left as they are.
-    ``chunk_blocks`` (blocks a CTA scores) is clamped to ``[1, CHUNK_MAX]``; the
-    scores do not depend on it, nor on the tile, ``fold_max`` or ``pad_lds``
-    (see ``compile_index_score_prefill_nvfp4``).
+    the last row of r's ``block_q``-row tile, at most those ``score`` and a
+    ``block_table`` row both hold; later entries are left as they are.
+    ``chunk_blocks`` (blocks a CTA scores, at least 1) is clamped to
+    ``CHUNK_MAX``; the scores do not depend on it, nor on the tile, ``fold_max``
+    or ``pad_lds`` (see ``compile_index_score_prefill_nvfp4``).
 
     What only the device can see is the caller's to guarantee: ``cu_seqlens_q``
-    ends at ``total_q``, ``max_query_len`` covers every request, and
-    ``block_table`` and ``score`` hold ``ceil(seq_len / 128)`` blocks of each
-    request (pages inside the cache)."""
+    ends at ``total_q``, ``max_query_len`` covers every request, and the pages
+    of ``block_table`` are inside the cache."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
-    if not index_score_prefill_nvfp4_supported(
-        idx_q, payload, scale, score, *meta, sm_scale
+    scale_log2e = sm_scale_log2e(sm_scale)
+    if (
+        chunk_blocks < 1
+        or not _inputs_supported(idx_q, payload, scale, meta, scale_log2e)
+        or not _score_supported(score, idx_q)
     ):
         raise ValueError(
-            "index_score_prefill_nvfp4: unsupported device, dtype, layout or scale"
+            "index_score_prefill_nvfp4: unsupported device, dtype, layout, scale or "
+            "chunk_blocks"
         )
-    max_block = score.shape[2]
-    if idx_q.shape[0] == 0 or cu_seqlens_q.shape[0] == 1:
+    max_block = min(score.shape[2], block_table.shape[1])
+    if (
+        idx_q.shape[0] == 0
+        or cu_seqlens_q.shape[0] == 1
+        or max_block == 0
+        or max_query_len <= 0
+    ):
         return
-    chunk_blocks = max(1, min(chunk_blocks, CHUNK_MAX))
+    chunk_blocks = min(chunk_blocks, CHUNK_MAX)
     launcher = compile_index_score_prefill_nvfp4(
         block_q=block_q,
         waves=waves,
@@ -172,7 +185,10 @@ def index_score_prefill_nvfp4(
         pad_lds=bool(pad_lds),
     )
     grid = (-(-max_query_len // block_q), -(-max_block // chunk_blocks))
-    _launch(launcher, idx_q, payload, scale, score, meta, sm_scale, chunk_blocks, grid)
+    _launch(
+        launcher, idx_q, payload, scale, score, meta, scale_log2e, chunk_blocks,
+        max_block, grid,
+    )  # fmt: skip
 
 
 # Blocks a workgroup of the fused scorer + top-16 owns: a row hands on ``TOPK``
@@ -247,7 +263,7 @@ def index_topk_prefill_nvfp4_supported(
     bits."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
     return (
-        _inputs_supported(idx_q, payload, scale, meta, sm_scale)
+        _inputs_supported(idx_q, payload, scale, meta, sm_scale_log2e(sm_scale))
         and topk == TOPK
         and max_block <= 0xFFFF
     )
@@ -297,8 +313,10 @@ def index_topk_prefill_nvfp4(
     measured on MI455X. Raises ``ValueError`` where
     :func:`index_topk_prefill_nvfp4_supported` is False."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
-    if not index_topk_prefill_nvfp4_supported(
-        idx_q, payload, scale, *meta, sm_scale, TOPK, max_block
+    scale_log2e = sm_scale_log2e(sm_scale)
+    if not (
+        _inputs_supported(idx_q, payload, scale, meta, scale_log2e)
+        and max_block <= 0xFFFF
     ):
         raise ValueError(
             "index_topk_prefill_nvfp4: unsupported device, dtype, layout, scale or "
@@ -330,5 +348,8 @@ def index_topk_prefill_nvfp4(
         sel32=bool(sel32),
     )
     grid = (-(-max_query_len // block_q), chunks)
-    _launch(launcher, idx_q, payload, scale, keys, meta, sm_scale, chunk_blocks, grid)
+    _launch(
+        launcher, idx_q, payload, scale, keys, meta, scale_log2e, chunk_blocks,
+        min(max_block, block_table.shape[1]), grid,
+    )  # fmt: skip
     return keys[:, :, 1:]
