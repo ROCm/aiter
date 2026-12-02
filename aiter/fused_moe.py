@@ -6934,6 +6934,20 @@ def _cktile_gemm1_k_batch(K, split_k, k_pad_zeros=0):
     return k_batch
 
 
+def _check_cktile_a8w4_block_m(a, w, block_m, stage):
+    """The fp8 x MXFP4 (a8w4) CK-Tile MoE stages only run block_m=32: the
+    block_m=64 instance returned wrong results or NaN (ROCm/aiter#9099)."""
+    if (
+        getattr(a, "dtype", None) == dtypes.fp8
+        and getattr(w, "dtype", None) == dtypes.fp4x2
+        and block_m != 32
+    ):
+        raise NotImplementedError(
+            f"CK-Tile a8w4 MoE {stage} supports block_m=32 only, got block_m={block_m} "
+            "(block_m=64 returned wrong results, ROCm/aiter#9099)"
+        )
+
+
 def cktile_moe_stage1(
     hidden_states,
     w1,
@@ -6964,6 +6978,7 @@ def cktile_moe_stage1(
             "CK-Tile MXFP4 stage1 requires model_dim to be a multiple of 256; "
             f"got {model_dim}"
         )
+    _check_cktile_a8w4_block_m(hidden_states, w1, block_m, "stage1")
     token_num = hidden_states.shape[0]
     _, _n1, k1 = w1.shape
     _, k2, n2 = w2.shape
@@ -7128,6 +7143,7 @@ def cktile_moe_stage2(
             "CK-Tile MXFP4 stage2 requires inter_dim to be a multiple of 256; "
             f"got {inter_dim}"
         )
+    _check_cktile_a8w4_block_m(a2, w2, block_m, "stage2")
     bias2 = _normalize_bias_for_kernel(bias2)
     # print("Run cktile_moe_stage2: M=%d, N=%d, K=%d, topk=%d, expert=%d"%(a2.shape[0]*a2.shape[1], w2.shape[1], a2.shape[2], topk, w2.shape[0]))
     aiter.moe_cktile2stages_gemm2(
