@@ -144,6 +144,7 @@ def run_whole_graph(c: Call, metadata, block_size_M, q_dtype_a):
         q_dtype_w=c["w1"].dtype,
         w1_global_scale=c["w1_global_scale"],
         w2_global_scale=c["w2_global_scale"],
+        output=c["output"],
     )
     full_call = functools.partial(metadata.full_impl, request)
     hooks.record_kernel("whole_graph", full_call)

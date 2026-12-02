@@ -897,6 +897,27 @@ def test_a_strided_input_is_copied_before_the_output_overlap_check(monkeypatch):
         a8w8_pt.run(call)
 
 
+def test_a_whole_graph_request_carries_the_output_buffer_like_legacy(monkeypatch):
+    from aiter import fused_moe_registry
+    from aiter.moev2.migration import a8w8_pt
+
+    seen = []
+
+    def implementation(request, config):
+        seen.append(request.output)
+        return torch.zeros(2, 64, dtype=dtypes.bf16)
+
+    monkeypatch.setitem(fused_moe_registry._IMPLEMENTATIONS, "fake", implementation)
+    monkeypatch.setattr(a8w8_pt, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(a8w8_pt, "get_cu_num", lambda: 256)
+    row = {"kernelName1": "impl__fake__cfg", "kernelName2": "", "block_m": 32}
+    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    call = _per_tensor_op_call()
+    call["output"] = torch.empty(2, 64, dtype=dtypes.bf16)
+    assert a8w8_pt.run(call) is call["output"]
+    assert len(seen) == 1 and seen[0] is call["output"]
+
+
 def test_shape_helpers_moved_verbatim():
     from aiter.moev2 import shapes
     from aiter.moev2.segments import ck
