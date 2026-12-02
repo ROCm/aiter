@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""A compiled op's public signature must be its own.
+"""What a ``torch_compile_guard`` wrapper owes its callers.
 
-``torch_compile_guard`` returns a ``(*args, **kwargs)`` closure, so without
-``__wrapped__`` every ``@compile_ops`` function reports that as its signature.
-Anything reading the public surface sees no parameter names and no defaults --
-including the kernel provider interface, which captures the signature as the op
-contract and cannot apply defaults it cannot see.
+Two invariants, both about the wrapper rather than any kernel:
+
+* A compiled op's public signature must be its own. ``torch_compile_guard``
+  returns a ``(*args, **kwargs)`` closure, so without ``__wrapped__`` every
+  ``@compile_ops`` function reports that as its signature. Anything reading the
+  public surface sees no parameter names and no defaults -- including the kernel
+  provider interface, which captures the signature as the op contract and cannot
+  apply defaults it cannot see.
+* An op that mutates an E8M0 scale must hand it to the kernel as ``uint8``.
+  Inductor does not decompose a mutating op whose mutated input is
+  ``float8_e8m0fnu``: it skips the node as an unsupported dtype and then fails
+  with "auto_functionalized_v2 was not removed".
 
 Needs a built AITER, so it is not part of the CPU-only gate.
 """
@@ -16,9 +23,15 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+import torch
 from conftest import requires_built_aiter
+from torch import Tensor
 
 requires_built_aiter()
+
+from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.utility import dtypes
 
 
 def test_a_compiled_op_reports_its_own_parameters():
@@ -47,3 +60,82 @@ def test_a_compiled_op_can_be_routed_without_the_generic_binder():
 
     assert args == ("out", "input", "weight", 1e-6, False), "the default is applied"
     assert kwargs == {}
+
+
+_SCALE_BYTE = 127
+
+e8m0 = pytest.mark.skipif(
+    not hasattr(torch, "float8_e8m0fnu"), reason="needs torch.float8_e8m0fnu"
+)
+
+
+@torch_compile_guard(mutates_args=["scale"], device="cpu")
+def _write_scale(scale: Tensor) -> None:
+    """Stands in for a kernel: the only argument that matters here is the scale."""
+    scale.view(torch.uint8).fill_(_SCALE_BYTE)
+
+
+def _compiled_scale(model, *args):
+    torch._dynamo.reset()
+    scale = torch.compile(model, backend="inductor", fullgraph=True, dynamic=False)(
+        *args
+    )
+    assert scale.dtype == torch.float8_e8m0fnu
+    assert torch.all(scale.view(torch.uint8) == _SCALE_BYTE)
+
+
+@e8m0
+def test_fused_qk_rmsnorm_group_quant_compiles_with_an_e8m0_scale(monkeypatch):
+    from aiter.ops import fused_qk_rmsnorm_group_quant as fqk
+
+    monkeypatch.setattr(
+        fqk,
+        "_fused_qk_rmsnorm_group_quant_kernel",
+        lambda _out, scale, *_a, **_kw: _write_scale(scale),
+    )
+
+    def model(x):
+        scale = torch.empty((2, 2), dtype=dtypes.fp8_e8m0)
+        fqk.fused_qk_rmsnorm_group_quant(
+            torch.empty_like(x, dtype=dtypes.fp8),
+            scale,
+            x,
+            torch.ones(64, dtype=x.dtype),
+            group_size=32,
+        )
+        return scale
+
+    _compiled_scale(model, torch.randn(2, 64, dtype=torch.bfloat16))
+
+
+@e8m0
+def test_inverse_rope_group_quant_compiles_with_an_e8m0_scale(monkeypatch):
+    from aiter.ops import inverse_rope_group_quant as irgq
+
+    monkeypatch.setattr(
+        irgq,
+        "_inverse_rope_group_quant_kernel",
+        lambda _o, _out, scale, *_a, **_kw: _write_scale(scale),
+    )
+
+    def model(o, positions, cos, sin):
+        # Pass our own scale: one the op allocates stays inside the graph, where
+        # inductor never reaches the failing path.
+        return irgq.inverse_rope_group_quant(
+            o,
+            positions,
+            cos,
+            sin,
+            num_groups=2,
+            quant_group_size=32,
+            x_fp8=torch.empty((2, 2, 32), dtype=dtypes.fp8),
+            x_scale=torch.empty((2, 2, 1), dtype=dtypes.fp8_e8m0),
+        )[1]
+
+    _compiled_scale(
+        model,
+        torch.randn(2, 2, 32, dtype=torch.bfloat16),
+        torch.arange(2),
+        torch.randn(4, 16),
+        torch.randn(4, 16),
+    )
