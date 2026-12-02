@@ -21,7 +21,9 @@ case runs in that process, largest TPR first:
   check      fused eager output vs MORI dispatch/combine with the same weights
              and activation quantization (A4: fused_moe; A8: PyTorch expert
              arithmetic), then CUDA-graph replays vs eager, with changed
-             inputs and swapped routing in between (--no-check skips all)
+             inputs and swapped routing in between, then --rotation-checks
+             eager forwards whose routes move to other experts of the same
+             rank (--no-check skips all)
   total      GPU events around the full graph replay, including quantization
              and communication; global minimum across all ranks and mean of
              each rank's mean, both over the last 20 timed replays.
@@ -184,6 +186,13 @@ def parse_args(argv=None):
         help="skip the eager reference and the replay checks",
     )
     p.add_argument("--rel-l2-threshold", type=float, default=5e-2)
+    p.add_argument(
+        "--rotation-checks",
+        type=int,
+        default=16,
+        help="fused check: eager forwards that each rotate every route's expert "
+        "within its rank by 1..N (per-rank loads unchanged, hot experts move)",
+    )
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=40)
     p.add_argument(
@@ -1976,6 +1985,27 @@ class Runner:
                 replay_vs("swapped_routing", ref_forward(), thr)
                 shared.topk_ids.copy_(original_ids)
                 replay_vs("restored_routing", eager, 1e-2)
+                # Eager forwards whose hot experts change from one forward to the
+                # next: each forward assigns the expert groups anew, so a group base
+                # read from a previous forward's map shows up as a wrong output.
+                epr = shape.local_experts
+                for shift in range(1, args.rotation_checks + 1):
+                    shared.topk_ids.copy_(
+                        torch.where(
+                            original_ids >= 0,
+                            original_ids // epr * epr + (original_ids + shift) % epr,
+                            original_ids,
+                        )
+                    )
+                    expected_rot = ref_forward()
+                    actual_rot = call().clone()
+                    torch.cuda.synchronize(device)
+                    checks.append(
+                        self.rel_l2(
+                            f"rotated_experts_{shift}", expected_rot, actual_rot, thr
+                        )
+                    )
+                shared.topk_ids.copy_(original_ids)
             ok = all(c["ok"] for c in checks)
             if ok:
                 self.log("[FUSED_CHECK] initial checks passed; timing begin")
