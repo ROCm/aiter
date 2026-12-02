@@ -81,6 +81,19 @@ more device memory than the GPU has. Use a larger `--TP` for such shapes.
 |-------|------|-------------|
 | `N`   | int  | Normalization dimension. |
 
+### Gated RMSNorm (`fused_rms_gated_mxfp4_quant`)
+
+| Field        | Type   | Description                                                                     |
+|--------------|--------|---------------------------------------------------------------------------------|
+| `num_heads`  | int    | Total number of heads. The tool divides this value by TP.                       |
+| `head_dim`   | int    | Width of one head. It is the group size of the norm.                            |
+| `activation` | string | Optional. Gate activation: `"sigmoid"` or `"silu"`. The default is `"sigmoid"`. |
+
+The row width is `num_heads` x `head_dim`. The tool runs the fused provider
+only. This op ends with an MXFP4 quant, but the Kimi-K3 `o_norm` and the
+Qwen3.5 gated norm have no quant. Use this op as the nearest match, not an
+exact one. The bench has no FLOPs, so the tool skips the `throughput` metric.
+
 ### RoPE (`rope`)
 
 | Field         | Type   | Description                                                                                  |

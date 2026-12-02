@@ -62,6 +62,9 @@ from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
 from op_tests.op_benchmarks.triton.bench_fused_gdn_prefill_qkvz import (
     main as bench_fused_gdn_prefill_main,
 )
+from op_tests.op_benchmarks.triton.bench_fused_rms_gated_mxfp4_quant import (
+    main as bench_fused_rms_gated_mxfp4_quant_main,
+)
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
 )
@@ -129,6 +132,9 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     # Fused RMSNorm + residual add + MXFP4 quant. Reuses bench_rmsnorm.py
     # (via its --quant mxfp4 mode), so there is no separate bench script.
     "fused_rms_mxfp4_quant": bench_rmsnorm_main,
+    # Gated RMSNorm with a final MXFP4 quant. The nearest bench to the gated
+    # norm of Kimi o_norm and Qwen3.5 (neither of them quantizes).
+    "fused_rms_gated_mxfp4_quant": bench_fused_rms_gated_mxfp4_quant_main,
     "rope": bench_rope_main,
     "mha": bench_mha_main,
     "mla": bench_mla_main,
@@ -170,6 +176,7 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
 # run_benchmarks skips such a kernel for the other metrics.
 KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
+    "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
 }
 
 # Decode kernels that use batch_size as token concurrency and take their
@@ -491,6 +498,60 @@ class FusedRmsMxfp4QuantKernelHandler(RmsnormKernelHandler):
 
     def build_args(self) -> str:
         return super().build_args() + " --quant mxfp4 --add-residual"
+
+
+class FusedRmsGatedMxfp4QuantKernelHandler(KernelHandler):
+    """Handler for gated RMSNorm + MXFP4 quant (bench_fused_rms_gated_mxfp4_quant.py).
+
+    The norm runs per head. The width of a row is num_heads * head_dim, and
+    head_dim is the group size of the norm.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["num_heads"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        n = self._width(shape)
+        if n % 32:
+            return (
+                f"the bench needs a row width that is a multiple of 32; "
+                f"this shape has N={n} at TP={self._tp}"
+            )
+        return None
+
+    @staticmethod
+    def _width(shape: ShapeDict) -> int:
+        return int(shape["num_heads"]) * int(shape["head_dim"])
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--shape {self._M} {self._width(shape)} {shape['head_dim']} "
+            f"--provider fused --activation {shape.get('activation', 'sigmoid')} "
+            f"--metric {self._metric}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "gated RMSNorm + MXFP4 quant")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": None,
+            "seq_len": None,
+            "M": self._M,
+            "N": self._width(shape),
+            "group_size": int(shape["head_dim"]),
+            "activation": shape.get("activation", "sigmoid"),
+            self._metric: bench_result,
+        }
 
 
 class RopeKernelHandler(KernelHandler):
@@ -1120,6 +1181,10 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: "gemm" in k and "moe" not in k, GemmKernelHandler),
     (lambda k: k == "rmsnorm", RmsnormKernelHandler),
     (lambda k: k == "fused_rms_mxfp4_quant", FusedRmsMxfp4QuantKernelHandler),
+    (
+        lambda k: k == "fused_rms_gated_mxfp4_quant",
+        FusedRmsGatedMxfp4QuantKernelHandler,
+    ),
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
