@@ -1292,16 +1292,8 @@ def compile_intra16(
                 for sh in range_constexpr(4):
                     x = x + _dpp_f32(x, _DPP_ROW_SHR | (1 << sh))
                 x_r.append(x)
-            gt_r = [_dpp_f32(x_r[e], _DPP_ROW_SHARE | 15) for e in range_constexpr(NE)]
-            gm_r = [_dpp_f32(x_r[e], _DPP_ROW_SHARE | 7) for e in range_constexpr(NE)]
             if r == _min(wave * 16 + 15, nvalid - 1):
                 _row_st(_vflat(gc, hk, 4), r * (H * K), c0, x_r, F32)
-            qg_r, kg_r, kb_r = [], [], []
-            for e in range_constexpr(NE):
-                eg = _exp2(x_r[e])
-                qg_r.append(q_r[e] * eg)
-                kg_r.append(k_r[e] * _exp2(gt_r[e] - x_r[e]))
-                kb_r.append(k_r[e].to(BF).to(F32) * beta_r * eg)
             # Staged in LDS and stored after the next barrier a row per 16 lanes:
             # straight from these registers a b128 store would write 16-byte
             # pieces of 16 rows (32 partly written cache lines).
@@ -1309,18 +1301,24 @@ def compile_intra16(
             s_o8 = _lds_n(lds.o, 4 * 3 * 16 * K, 8)
             obase = wave * (3 * 16 * K)
 
-            def stage(t_, vals):
+            # Each output is formed 8 columns at a time and staged right away,
+            # and the tile's total / split (rows 15 / 7) are re-read with DPP
+            # where used: only q, k and the cumsum stay live (VGPR budget).
+            def stage(t_, val):
                 for m in range_constexpr(NE // 8):
                     lds_st_n(
                         s_o8,
                         obase + t_ * 16 * K + _swz(lr, c0 + 8 * m, K, 8),
-                        vals[8 * m : 8 * m + 8],
+                        [val(e) for e in range(8 * m, 8 * m + 8)],
                         BF,
                     )
 
-            stage(0, qg_r)
-            stage(1, kg_r)
-            stage(2, kb_r)
+            def row_of(e, src):
+                return _dpp_f32(x_r[e], _DPP_ROW_SHARE | src)
+
+            stage(0, lambda e: q_r[e] * _exp2(x_r[e]))
+            stage(1, lambda e: k_r[e] * _exp2(row_of(e, 15) - x_r[e]))
+            stage(2, lambda e: k_r[e].to(BF).to(F32) * beta_r * _exp2(x_r[e]))
             if rv:
                 if l4 == 0:
                     stg(
@@ -1338,9 +1336,13 @@ def compile_intra16(
             acc_k = _zero4()
             for kt in range_constexpr(NE // 4):
                 es = [kt * 4 + vi for vi in range(4)]
-                di = [_exp2(_min(x_r[e] - gm_r[e], cap)) for e in es]
+                gm = [row_of(e, 7) for e in es]
+                di = [_exp2(_min(x_r[e] - gm[n], cap)) for n, e in enumerate(es)]
                 bj = _bf4(
-                    [k_r[e].to(BF).to(F32) * _exp2(_min(gm_r[e] - x_r[e], cap)) for e in es]
+                    [
+                        k_r[e].to(BF).to(F32) * _exp2(_min(gm[n] - x_r[e], cap))
+                        for n, e in enumerate(es)
+                    ]
                 )
                 acc_q = _mfma(
                     bj, _bf4([q_r[e].to(BF).to(F32) * di[n] for n, e in enumerate(es)]), acc_q
