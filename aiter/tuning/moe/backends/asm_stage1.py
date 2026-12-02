@@ -9,8 +9,8 @@ from aiter import QuantType, dtypes
 from aiter.fused_moe import asm_stage1
 from aiter.jit.core import get_asm_dir
 from aiter.tuning.moe.backends.common import _is_tune_excluded_kernel, get_kernels_dict
-from aiter.tuning.moe.compare import run_torch_moe_stage1_ref
 from aiter.tuning.moe.inputs import generate_asm_stage1
+from aiter.tuning.moe.reference import run_torch_moe_stage1_ref
 
 
 def run_asm_stage1(

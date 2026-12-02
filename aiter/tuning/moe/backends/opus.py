@@ -5,15 +5,12 @@
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.test_common import cosine_diff_compare
-from aiter.tuning.moe.compare import (
-    run_torch_moe_stage1,
-    run_torch_moe_stage2,
-    sorted_stage1_cosine_diff_compare,
-)
+from aiter.tuning.moe.compare import sorted_stage1_cosine_diff_compare
 from aiter.tuning.moe.inputs import (
     generate_data_2stages,
     generate_opus_sorted_stage2_data,
 )
+from aiter.tuning.moe.reference import run_torch_moe_stage1, run_torch_moe_stage2
 
 # csrc resolves through AITER_META_DIR, which importing aiter puts on sys.path:
 # the repo root in develop mode, aiter_meta/ in a wheel.

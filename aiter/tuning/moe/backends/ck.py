@@ -24,8 +24,8 @@ from aiter.ops.moe_limits import (
 from aiter.test_common import cosine_diff_compare, limit_cosine_diff_compare
 from aiter.tuning.moe.backends.cktile import _gen_2stages_task_cktile
 from aiter.tuning.moe.backends.common import _is_tune_excluded_kernel
-from aiter.tuning.moe.compare import run_torch_moe_stage1, run_torch_moe_stage2
 from aiter.tuning.moe.inputs import generate_data_2stages
+from aiter.tuning.moe.reference import run_torch_moe_stage1, run_torch_moe_stage2
 
 sys.path.insert(0, f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/")
 from gemm_moe_ck2stages_common import (

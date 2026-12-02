@@ -15,8 +15,9 @@ from aiter.tuning.moe.backends.flydsl import (
     run_flydsl_stage1_out,
     run_flydsl_stage2_out,
 )
-from aiter.tuning.moe.compare import _a16w_sorted_cos, run_torch_moe_stage2
+from aiter.tuning.moe.compare import _a16w_sorted_cos
 from aiter.tuning.moe.inputs import generate_data_2stages
+from aiter.tuning.moe.reference import run_torch_moe_stage2
 
 
 def gen_flydsl_i4_2stages_task(info, blockMs):

@@ -8,8 +8,8 @@ import torch
 from aiter import dtypes
 from aiter.fused_moe import cktile_moe_stage1, cktile_moe_stage2
 from aiter.test_common import cosine_diff_compare
-from aiter.tuning.moe.compare import run_torch_moe_stage1, run_torch_moe_stage2
 from aiter.tuning.moe.inputs import generate_data_2stages
+from aiter.tuning.moe.reference import run_torch_moe_stage1, run_torch_moe_stage2
 
 
 def cktile_moe_stage1_out(

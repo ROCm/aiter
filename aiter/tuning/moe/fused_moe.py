@@ -19,12 +19,7 @@ from aiter import (
     QuantType,
     dtypes,
 )
-from aiter.fused_moe import (
-    AsmMoeMode,
-    swiglu_limit_tag,
-    torch_moe_2stages,
-    torch_moe_blockscale,
-)
+from aiter.fused_moe import AsmMoeMode, swiglu_limit_tag
 from aiter.fused_moe_bf16_asm import torch_moe_tkw1
 from aiter.int4_utils import (
     convert_int8_to_uint32_int4,
@@ -100,12 +95,6 @@ from aiter.tuning.moe.backends.opus import (
     run_opus_stage1_out,
     run_opus_stage2_out,
 )
-from aiter.tuning.moe.compare import (
-    run_torch_moe_stage1,
-    run_torch_moe_stage1_ref,
-    run_torch_moe_stage2,
-    torch_moe_test,
-)
 from aiter.tuning.moe.flydsl_gfx942 import tune_flydsl_gfx942
 from aiter.tuning.moe.inputs import (
     _ep_route_stats,
@@ -116,6 +105,14 @@ from aiter.tuning.moe.inputs import (
     generate_data_2stages,
     generate_opus_sorted_stage2_data,
     weight_quant,
+)
+from aiter.tuning.moe.reference import (
+    run_torch_moe_stage1,
+    run_torch_moe_stage1_ref,
+    run_torch_moe_stage2,
+    torch_moe_2stages,
+    torch_moe_blockscale,
+    torch_moe_test,
 )
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon

@@ -8,14 +8,10 @@ from einops import rearrange
 
 import aiter
 from aiter import dtypes, pertoken_quant
-from aiter.fused_moe import (
-    fused_topk,
-    moe_sorting,
-    torch_moe,
-    torch_moe_blockscale,
-)
+from aiter.fused_moe import fused_topk, moe_sorting, torch_moe
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose, run_perftest
+from aiter.tuning.moe.reference import torch_moe_blockscale
 
 BLOCK_SIZE_M = 32
 

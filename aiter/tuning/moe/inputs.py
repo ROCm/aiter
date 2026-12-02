@@ -10,7 +10,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fused_moe import fused_topk, moe_sorting, torch_dynamic_mxfp8_quant
+from aiter.fused_moe import fused_topk, moe_sorting
 from aiter.int4_utils import convert_int8_to_uint32_int4, rearrange_4bit_elements
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.quant import (
@@ -27,9 +27,13 @@ from aiter.ops.shuffle import (
     shuffle_weight_a8w4_gfx942,
     shuffle_weight_a16w4,
 )
-from aiter.tuning.moe.compare import _token_major_to_sorted_routes, run_torch_moe_stage1
 from aiter.tuning.moe.mxfp4_v2_tune_utils import (
     v2_stage1_sorted_ref as _v2_stage1_ref,
+)
+from aiter.tuning.moe.reference import (
+    _token_major_to_sorted_routes,
+    run_torch_moe_stage1,
+    torch_dynamic_mxfp8_quant,
 )
 from aiter.utility import fp4_utils
 from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort

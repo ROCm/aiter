@@ -10,12 +10,13 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fused_moe import AsmMoeMode, torch_moe_2stages, torch_moe_blockscale
+from aiter.fused_moe import AsmMoeMode
 from aiter.jit.core import get_asm_dir
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
 from aiter.tuning.moe.backends.common import get_kernels_dict
 from aiter.tuning.moe.inputs import _GEN_DATA_1STAGE_KEYS, generate_data_1stage
+from aiter.tuning.moe.reference import torch_moe_2stages, torch_moe_blockscale
 
 
 def _manifest_flat_by_kernel(df: pd.DataFrame) -> dict:

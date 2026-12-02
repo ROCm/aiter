@@ -28,15 +28,12 @@ from aiter.ops.flydsl.moe_kernels import (
 )
 from aiter.test_common import cosine_diff_compare
 from aiter.tuning.moe.backends.common import _FLYDSL_TUNED_ACTIVATIONS
-from aiter.tuning.moe.compare import (
-    _a16w_sorted_cos,
-    run_torch_moe_stage1,
-    run_torch_moe_stage2,
-)
+from aiter.tuning.moe.compare import _a16w_sorted_cos
 from aiter.tuning.moe.inputs import _is_a8w4_g942, generate_data_2stages
 from aiter.tuning.moe.mxfp4_v2_tune_utils import (
     v2_stage1_sorted_ref as _v2_stage1_ref,
 )
+from aiter.tuning.moe.reference import run_torch_moe_stage1, run_torch_moe_stage2
 
 
 def run_flydsl_stage1_out(
