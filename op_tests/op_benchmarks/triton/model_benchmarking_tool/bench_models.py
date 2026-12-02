@@ -142,6 +142,14 @@ ROPE_METRIC_NOTE = (
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
+# arch -> bench_pa_decode_sparse.py provider. gfx1250 reads fp8 Q and the 640 B
+# record. gfx950 reads bf16 Q and the 584 B record.
+SPARSE_MQA_PROVIDERS: dict[str, str] = {
+    "gfx1250": "v4_a8w8",
+    "gfx1250-strict": "v4_a8w8",
+    "gfx950": "v4_a16w8",
+}
+
 # Decode kernels that use batch_size as token concurrency and take their
 # context or state size from the shape, so only the first seq_len runs.
 DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
@@ -667,7 +675,7 @@ class SparseMqaKernelHandler(KernelHandler):
         kv_len, extra_len = self._key_lens()
         return (
             f"--shape {self._batch_size} {shape['hq']} {shape['dqk']} {kv_len} "
-            "--providers v4_a8w8 --pool paged "
+            f"--providers {SPARSE_MQA_PROVIDERS[arch_info.get_arch()]} --pool paged "
             f"--page {shape.get('page', 64)} --extra-len {extra_len} "
             f"--extra-page {shape.get('extra_page', 64)} "
             f"--metric {self._metric} --timer profiler"
@@ -1224,12 +1232,11 @@ def run_benchmarks(
                 )
                 continue
 
-            # The v4_a8w8 provider supports gfx1250 only.
+            # gfx1250 runs the v4_a8w8 provider and gfx950 runs v4_a16w8.
             if kernel == "sparse_mqa" and arch_info.get_arch() not in (
-                "gfx1250",
-                "gfx1250-strict",
+                SPARSE_MQA_PROVIDERS
             ):
-                print(f"{kernel} runs on gfx1250 only. Skipping {kernel}.")
+                print(f"{kernel} runs on gfx950 and gfx1250 only. Skipping {kernel}.")
                 continue
 
             if kernel.startswith("kda_attention_"):

@@ -149,7 +149,12 @@ Set the optional boolean `output_gate` field to benchmark the Qwen3.5
 | `page`           | int  | Optional. Page size of the main cache. The default is 64.                          |
 | `extra_page`     | int  | Optional. Page size of the compressed cache. The default is 64.                    |
 
-The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
+The tool runs `sparse_mqa` on gfx1250 and gfx950. Other architectures are
+skipped. gfx1250 uses the `v4_a8w8` provider: fp8 Q and the 640 B KV record.
+gfx950 uses the `v4_a16w8` provider: bf16 Q and the 584 B KV record. The two
+providers move different bytes. Do not compare the bandwidth of a gfx950 row
+with a gfx1250 row. The kernel tests do not cover a compressed cache of page
+size 2 (HCA) on gfx950. Check these rows.
 
 The sparse MQA benchmark uses `batch_size` as decode token concurrency.
 A shape without `compress_ratio` has fixed key counts, so the tool runs
