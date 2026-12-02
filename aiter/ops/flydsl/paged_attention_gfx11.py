@@ -306,8 +306,9 @@ def gfx11_paged_unsupported_reason(
     checked: the wrapper's default is ``head_dim ** -0.5``); bf16 or f16 q,
     caches and out; k / v descales absent or one fp32 each (the softmax scale
     and the output take them; the K descale lives on the device and is not
-    read back, so the caller keeps ``softmax_scale * k_descale`` at 1e-28 or
-    above); ``[blocks, page, kv_heads, head_dim]`` caches of any (block, token, head) strides that are
+    read back: the kernels clamp ``softmax_scale * k_descale`` to 1e-28,
+    which moves the output only when a raw score reaches about 1e26);
+    ``[blocks, page, kv_heads, head_dim]`` caches of any (block, token, head) strides that are
     multiples of 8 elements with unit stride along the head dim (vLLM's
     interleaved K / V views included), page a multiple of 8, ``head_dim % 8 ==
     0``; packed q / out; int32 tables on the device."""

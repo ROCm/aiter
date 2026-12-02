@@ -239,7 +239,9 @@ def test_flydsl_paged_attention_gfx11_softmax_scale_floor():
     """The prefill and decode kernels mask causal / tail keys at -1e30 in raw
     score units and apply the scale afterwards: at the smallest accepted scale
     they still get no probability (q = k = 0 and one constant v per sequence:
-    every row is its sequence's constant), and a smaller scale is refused."""
+    every row is its sequence's constant), and a smaller scale is refused. The
+    K descale multiplies into the scale on the device, where the kernels clamp
+    the product to the floor."""
     floor = pa._MIN_SOFTMAX_SCALE
     seq_lens = [(100, 100), (1, 77), (3, 17), (37, 100)]  # prefill and decode
     H, HKV, D, page = 8, 2, 256, 16
@@ -257,6 +259,15 @@ def test_flydsl_paged_attention_gfx11_softmax_scale_floor():
         pa.flydsl_unified_attention(q, k_cache, v_cache, out, *args, scale, *tail)
         err = (out.float() - ref.float()).abs().max().item()
         assert err <= 1e-2, f"scale {scale}: max abs err {err}"
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    for scale, kd in ((1e-20, 1e-10), (floor, 1e-30), (1e-3, 0.0)):
+        out = torch.zeros_like(q)
+        desc = (None, one * kd, one)
+        pa.flydsl_unified_attention(
+            q, k_cache, v_cache, out, *args, scale, *tail[:-3], *desc
+        )
+        err = (out.float() - ref.float()).abs().max().item()
+        assert err <= 1e-2, f"scale {scale} x k_descale {kd}: max abs err {err}"
     out = torch.zeros_like(q)
     with pytest.raises(ValueError, match="softmax_scale must be finite and at least"):
         pa.flydsl_unified_attention(q, k_cache, v_cache, out, *args, floor / 100, *tail)

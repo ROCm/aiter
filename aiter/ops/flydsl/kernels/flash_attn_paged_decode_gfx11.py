@@ -42,6 +42,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from . import buffer_ops
 from .flash_attn_func_gfx11 import LDS_LIMIT_BYTES, WAVE_SIZE, WMMA_MNK
+from .flash_attn_paged_gfx11 import MIN_SCALE_LOG2
 from .flash_attn_varlen_func_gfx11 import NEG_BIG, POS_BIG
 from .kernels_common import LOG2E as _LOG2E
 from .tensor_shim import (
@@ -344,16 +345,16 @@ def build_flash_attn_paged_decode_module_gfx11(
         if const_expr(descale):
             k_desc = fx.Int32(table_scalar(K_DESC, 0, 1)).bitcast(fx.Float32)
             v_desc = fx.Int32(table_scalar(V_DESC, 0, 1)).bitcast(fx.Float32)
-        scale_l2 = (
-            fx.Float32(SCALE_LOG2) * k_desc
-            if const_expr(descale)
-            else fx.Float32(SCALE_LOG2)
-        )
-        nscale_l2 = (
-            fx.Float32(-SCALE_LOG2) * k_desc
-            if const_expr(descale)
-            else fx.Float32(-SCALE_LOG2)
-        )
+        if const_expr(descale):
+            # Clamped so that a tiny K descale cannot let masked keys leak.
+            scale_l2 = fx.Float32(SCALE_LOG2) * k_desc
+            scale_l2 = (scale_l2 < MIN_SCALE_LOG2).select(
+                fx.Float32(MIN_SCALE_LOG2), scale_l2
+            )
+            nscale_l2 = scale_l2 * fx.Float32(-1.0)
+        else:
+            scale_l2 = fx.Float32(SCALE_LOG2)
+            nscale_l2 = fx.Float32(-SCALE_LOG2)
         GPTR16 = fx.PointerType.get(
             elem.ir_type, address_space=fx.AddressSpace.Global, alignment=16
         )

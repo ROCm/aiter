@@ -57,6 +57,10 @@ from .tensor_shim import (
 )
 
 KERNEL_NAME = "flash_attn_paged_gfx11_kernel"
+# Masked keys sit at NEG_BIG in raw score units and the scale applies afterwards,
+# so the log2 scale must keep -NEG_BIG * scale >= 128: the floor of the wrappers'
+# softmax_scale (1e-28). The kernels clamp softmax_scale * k_descale to it.
+MIN_SCALE_LOG2 = 1e-28 * _LOG2E
 
 
 def build_flash_attn_paged_module_gfx11(
@@ -425,16 +429,16 @@ def build_flash_attn_paged_module_gfx11(
             if const_expr(descale):
                 k_desc = fx.Int32(table_scalar(K_DESC, 0, 1)).bitcast(fx.Float32)
                 v_desc = fx.Int32(table_scalar(V_DESC, 0, 1)).bitcast(fx.Float32)
-            scale_l2 = (
-                fx.Float32(SCALE_LOG2) * k_desc
-                if const_expr(descale)
-                else fx.Float32(SCALE_LOG2)
-            )
-            nscale_l2 = (
-                fx.Float32(-SCALE_LOG2) * k_desc
-                if const_expr(descale)
-                else fx.Float32(-SCALE_LOG2)
-            )
+            if const_expr(descale):
+                # Clamped so that a tiny K descale cannot let masked keys leak.
+                scale_l2 = fx.Float32(SCALE_LOG2) * k_desc
+                scale_l2 = (scale_l2 < MIN_SCALE_LOG2).select(
+                    fx.Float32(MIN_SCALE_LOG2), scale_l2
+                )
+                nscale_l2 = scale_l2 * fx.Float32(-1.0)
+            else:
+                scale_l2 = fx.Float32(SCALE_LOG2)
+                nscale_l2 = fx.Float32(-SCALE_LOG2)
             # 16-byte aligned global pointer type for the gathered K / V loads.
             GPTR16 = fx.PointerType.get(
                 elem.ir_type, address_space=fx.AddressSpace.Global, alignment=16
