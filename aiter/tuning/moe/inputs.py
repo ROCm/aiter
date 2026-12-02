@@ -12,12 +12,19 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_topk, moe_sorting, torch_dynamic_mxfp8_quant
 from aiter.int4_utils import convert_int8_to_uint32_int4, rearrange_4bit_elements
-from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.quant import (
+    fused_dynamic_mxfp8_quant_moe_sort,
+    per_1x32_f8_scale_f8_quant,
+    per_1x32_i4_quant,
+)
 from aiter.ops.shuffle import (
     pack_int8_to_packed_int4,
+    shuffle_scale_a8w4_gfx942,
     shuffle_scale_a16w4,
     shuffle_scale_for_int4,
     shuffle_weight,
+    shuffle_weight_a8w4_gfx942,
     shuffle_weight_a16w4,
 )
 from aiter.tuning.moe.compare import _token_major_to_sorted_routes, run_torch_moe_stage1
@@ -25,7 +32,7 @@ from aiter.tuning.moe.mxfp4_v2_tune_utils import (
     v2_stage1_sorted_ref as _v2_stage1_ref,
 )
 from aiter.utility import fp4_utils
-from aiter.utility.fp4_utils import moe_mxfp4_sort
+from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
 
 TUNE_MOE_EXPERT_BALANCE = (
     os.environ.get("TUNE_MOE_EXPERT_BALANCE", "False").lower() == "true"
@@ -394,6 +401,16 @@ def generate_asm_stage1(
     }
 
 
+def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
+    """gfx942 a8w4 (MXFP8 A x MXFP4 W): `_g942` stage 1 + a16w4 stage 2."""
+    return (
+        get_gfx_runtime() == "gfx942"
+        and q_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp4x2
+    )
+
+
 def generate_data_2stages(
     token,
     model_dim,
@@ -455,6 +472,13 @@ def generate_data_2stages(
     elif q_dtype_w == dtypes.fp4x2 and q_dtype_a == dtypes.fp4x2:
         w1_qt_shffle_ck = shuffle_weight(w1_qt, (16, 16))
         w2_qt_shffle_ck = shuffle_weight(w2_qt, (16, 16))
+    elif _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+        w1_a16w4 = shuffle_weight_a16w4(w1_qt, 16, False)
+        w1_qt_shffle_ck = shuffle_weight_a8w4_gfx942(w1_a16w4)
+        w1_sc_a16w4 = shuffle_scale_a16w4(w1_scale, expert, False)
+        w1_scale_aiter = shuffle_scale_a8w4_gfx942(w1_sc_a16w4)
+        w2_qt_shffle_ck = shuffle_weight_a16w4(w2_qt, 16, False)
+        w2_scale_aiter = fp4_utils.e8m0_shuffle(w2_scale)
     elif q_dtype_w == dtypes.fp4x2 and q_dtype_a == dtypes.fp8:
         # a8w4 per_1x32 stage1 just support tune a1_cast now.
         w1_qt_shffle_ck = shuffle_weight_a16w4(w1_qt, 16, True)
@@ -564,7 +588,33 @@ def generate_data_2stages(
                     block_size=max(32, blockM),
                 )
 
+        a1_qt_mxfp8_ms = a1_scale_mxfp8_ms = a1_qt_mxfp8_deq = None
+        if _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+            a1_qt_mxfp8_ms, a1_scale_mxfp8_ms = fused_dynamic_mxfp8_quant_moe_sort(
+                input,
+                sorted_ids=sorted_ids,
+                num_valid_ids=num_valid_ids,
+                token_num=token,
+                topk=topk,
+                block_size=blockM,
+                sorted_weights=_data["sorted_weights"],
+                num_experts_upper_bound=expert,
+            )
+            xb = input.float().view(token, model_dim // 32, 32)
+            e = gfx942_mxfp8_block_exponent(xb.abs().amax(-1, keepdim=True)).float()
+            a1_qt_mxfp8_deq = (
+                ((xb * torch.exp2(-e)).to(dtypes.fp8).float() * torch.exp2(e))
+                .view(token, model_dim)
+                .to(dtype)
+            )
+
         return {
+            # gfx942 a8w4: `moe_sort` kernels read the HIP quant's sorted MXFP8 x,
+            # `_qi` kernels the bf16 x (quantised in-kernel, no scale)
+            "a1_qt_mxfp8_ms": a1_qt_mxfp8_ms,
+            "a1_x_bf16": input,
+            "a1_scale_mxfp8_ms": a1_scale_mxfp8_ms,
+            "a1_qt_mxfp8_deq": a1_qt_mxfp8_deq,
             "a1_qt": a1_qt,
             "w1_qt_shffle_ck": w1_qt_shffle_ck,
             "w2_qt_shffle_ck": w2_qt_shffle_ck,
@@ -649,17 +699,21 @@ def generate_data_2stages(
                 block_size=blockM,
             )
         elif (
-            q_type == QuantType.per_1x32
-            and q_dtype_a in (dtypes.bf16, dtypes.fp16)
-            and q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
-        ) or (
-            q_type == QuantType.No
-            and q_dtype_a == dtypes.bf16
-            and q_dtype_w == dtypes.bf16
+            (
+                q_type == QuantType.per_1x32
+                and q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                and q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
+            )
+            or (
+                q_type == QuantType.No
+                and q_dtype_a == dtypes.bf16
+                and q_dtype_w == dtypes.bf16
+            )
+            or _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
         ):
-            # a16w-mix (mxfp4 a16w4 / int4 a16wi4 / bf16 a16w16): the abf16
-            # stage2 consumes the bf16 intermediate directly -- no inter-stage
-            # activation quant
+            # a16w-mix (mxfp4 a16w4 / int4 a16wi4 / bf16 a16w16) and the gfx942
+            # a8w4 stage 1: the abf16 stage2 consumes the bf16 intermediate
+            # directly -- no inter-stage activation quant
             # (a2_scale=None). The kernel wants it in SORTED [max_sorted, inter]
             # layout; build that once here (untimed) so run_flydsl_stage2_out stays
             # kernel-only. Without this a16wi4 falls through to the generic

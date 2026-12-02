@@ -21,14 +21,19 @@ from aiter.ops.moe_limits import (
     RUNTIME_SILU_LIMIT_QUANT_TYPES,
     normalize_swiglu_limit,
 )
-from aiter.test_common import limit_cosine_diff_compare
+from aiter.test_common import cosine_diff_compare, limit_cosine_diff_compare
 from aiter.tuning.moe.backends.cktile import _gen_2stages_task_cktile
 from aiter.tuning.moe.backends.common import _is_tune_excluded_kernel
 from aiter.tuning.moe.compare import run_torch_moe_stage1, run_torch_moe_stage2
 from aiter.tuning.moe.inputs import generate_data_2stages
 
 sys.path.insert(0, f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/")
-from gemm_moe_ck2stages_common import get_gemm1_kernels_list, get_gemm2_kernels_list
+from gemm_moe_ck2stages_common import (
+    ACT_OP_MAP,
+    get_gemm1_kernels_list,
+    get_gemm2_kernels_list,
+    get_kernels_tag,
+)
 
 
 def ck_moe_stage1_fwd_out(
@@ -225,28 +230,49 @@ def gen_2stages_task(key, blockMs, swiglu_limit):
     ):
         return tasks_ck
 
+    # No CK instances for this data type combination (e.g. i8 x i4,
+    # bf16 x fp8) or activation (e.g. Situv2, Relu2).
+    act_name = str(act_type).split(".")[-1].lower()
+    if act_name not in ACT_OP_MAP or (
+        get_kernels_tag(
+            dtype2str_dict[q_dtype_a],
+            dtype2str_dict[q_dtype_w],
+            int(q_type),
+            True,  # bpreshuffle
+        )
+        is None
+    ):
+        return tasks_ck
+
     _, ck_stage1_kernels = get_gemm1_kernels_list(
         dtype2str_dict[q_dtype_a],
         dtype2str_dict[q_dtype_w],
         dtype2str_dict[dtype],
         False,
         int(q_type),
-        str(act_type).split(".")[-1].lower(),
+        act_name,
         doweight_stage1,
         True,  # bpreshuffle
     )
 
+    # (kernel, split-K); 0 is the plain kernel.
+    stage1_candidates = [(k, 0) for k in ck_stage1_kernels.values()]
+    # Split-K stage 1 applies the activation after the reduction, which
+    # ck_moe_stage1 does for Silu and Gelu only, and takes no SiLU clamp.
     is_fp8_blockscale = (
         q_type == QuantType.per_1x128
         and q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
+        and act_type in (ActivationType.Silu, ActivationType.Gelu)
+        and not swiglu_limit
     )
-    splitk_list = []
     if is_fp8_blockscale:
         tilek = 128
-        for _sk in range(2, 9):
-            if (model_dim % _sk == 0) and ((model_dim // _sk) % tilek == 0):
-                splitk_list.append(_sk)
+        splitk_list = [
+            _sk
+            for _sk in range(2, 9)
+            if (model_dim % _sk == 0) and ((model_dim // _sk) % tilek == 0)
+        ]
         if splitk_list:
             _, _ck_stage1_splitk_kernels = get_gemm1_kernels_list(
                 dtype2str_dict[q_dtype_a],
@@ -254,11 +280,16 @@ def gen_2stages_task(key, blockMs, swiglu_limit):
                 dtype2str_dict[dtype],
                 False,
                 int(q_type),
-                str(act_type).split(".")[-1].lower(),
+                act_name,
                 doweight_stage1,
                 True,  # bpreshuffle
                 splitk=True,
             )
+            stage1_candidates += [
+                (k, sk)
+                for k in _ck_stage1_splitk_kernels.values()
+                for sk in splitk_list
+            ]
 
     _, ck_stage2_kernels = get_gemm2_kernels_list(
         dtype2str_dict[q_dtype_a],
@@ -279,17 +310,27 @@ def gen_2stages_task(key, blockMs, swiglu_limit):
         else None
     )
     stage1_kwargs = {"swiglu_limit": clamp_limit} if clamp_limit else {}
+    # A per_1x128 stage 1 returns fp8, which the default comparison reads as
+    # bytes: one near-zero value flipping sign fails the whole candidate.
+    if clamp_limit:
+        stage1_compare_fn = limit_cosine_diff_compare
+    elif q_type == QuantType.per_1x128:
+        stage1_compare_fn = cosine_diff_compare
+    else:
+        stage1_compare_fn = None
     for blockM in blockMs:
         if blockM in [16, 32, 64, 128] and use_g1u1:
-            for kernel, nt in [
-                (k, n)
-                for k in ck_stage1_kernels.values()
+            for kernel, splitk, nt in [
+                (k, sk, n)
+                for k, sk in stage1_candidates
                 if k.MPerBlock == blockM
                 for n in nt_values
             ]:
+                # post_process reads the split-K back from the _sk suffix.
+                tag_name = f"{kernel.name}_sk{splitk}" if splitk else kernel.name
                 tasks_ck.append(
                     (
-                        (info, "stage1", kernel.name, blockM, 0, 0, nt),  # tag
+                        (info, "stage1", tag_name, blockM, 0, 0, nt),  # tag
                         generate_data_2stages,
                         (
                             token,
@@ -327,7 +368,7 @@ def gen_2stages_task(key, blockMs, swiglu_limit):
                             q_type,
                             act_type,
                         ),
-                        {"use_nt": nt, **stage1_kwargs},
+                        {"splitk": splitk, "use_nt": nt, **stage1_kwargs},
                         run_torch_moe_stage1,
                         (
                             [
@@ -353,7 +394,7 @@ def gen_2stages_task(key, blockMs, swiglu_limit):
                         (None),
                         0.01,
                         0.01,
-                        limit_cosine_diff_compare if clamp_limit else None,
+                        stage1_compare_fn,
                     )
                 )
 

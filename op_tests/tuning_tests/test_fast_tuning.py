@@ -233,6 +233,78 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
         self.assertEqual(winner["kernelName1"], candidate["kernelName1"])
 
 
+class TestCkBlockscaleSplitkCandidates(unittest.TestCase):
+    def setUp(self):
+        from aiter import ActivationType, QuantType, dtypes
+        from aiter.test_common import cosine_diff_compare
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        self.ActivationType = ActivationType
+        self.QuantType = QuantType
+        self.dtypes = dtypes
+        self.cosine_diff_compare = cosine_diff_compare
+        self.tuner = gemm_moe_tune.FmoeTuner("testFmoe", [], [], "test splitk")
+        self.tuner.swiglu_limit = None
+
+    def _stage1_tasks(self, act_type, model_dim=6144):
+        key = (
+            "gfx950",
+            256,
+            1,
+            model_dim,
+            256,
+            257,
+            9,
+            act_type,
+            self.dtypes.bf16,
+            self.dtypes.fp8,
+            self.dtypes.fp8,
+            self.QuantType.per_1x128,
+            1,
+            0,
+        )
+        tasks = self.tuner.gen_2stages_task(key, [16, 32, 64, 128])
+        return [task for task in tasks if task[0][1] == "stage1"]
+
+    def test_eligible_keys_queue_splitk_tasks(self):
+        Act = self.ActivationType
+        # Splits 2..8 that leave model_dim // splitk a multiple of 128.
+        for act_type in (Act.Silu, Act.Gelu):
+            for model_dim, splits in ((6144, {2, 3, 4, 6, 8}), (7168, {2, 4, 7, 8})):
+                with self.subTest(act_type=act_type, model_dim=model_dim):
+                    tasks = self._stage1_tasks(act_type, model_dim)
+                    splitk_tasks = [t for t in tasks if t[5].get("splitk")]
+                    self.assertTrue(splitk_tasks)
+                    self.assertEqual({t[5]["splitk"] for t in splitk_tasks}, splits)
+                    for task in tasks:
+                        tag, kernel, kwargs = task[0], task[4][3], task[5]
+                        if kwargs["splitk"]:
+                            self.assertIn("Splitk", kernel)
+                            self.assertEqual(tag[2], f"{kernel}_sk{kwargs['splitk']}")
+                        else:
+                            self.assertNotIn("Splitk", kernel)
+                            self.assertEqual(tag[2], kernel)
+                    # fp8 output: a byte comparison rejects correct split-K results.
+                    self.assertTrue(
+                        all(t[12] is self.cosine_diff_compare for t in tasks)
+                    )
+
+    def test_ineligible_keys_queue_no_splitk_tasks(self):
+        Act = self.ActivationType
+        cases = (
+            ("clamped", Act.Silu, 6144, 7.0),
+            ("gelu_tanh", Act.GeluTanh, 6144, None),
+            ("no_valid_split", Act.Silu, 11 * 128, None),
+        )
+        for name, act_type, model_dim, limit in cases:
+            with self.subTest(case=name):
+                self.tuner.swiglu_limit = limit
+                tasks = self._stage1_tasks(act_type, model_dim)
+                self.assertTrue(tasks)
+                self.assertFalse([t[0][2] for t in tasks if t[5].get("splitk")])
+                self.assertFalse([t[0][2] for t in tasks if "_sk" in t[0][2]])
+
+
 class TestMxfp4AccuracyFunnel(unittest.TestCase):
     @staticmethod
     def _candidate(name):
