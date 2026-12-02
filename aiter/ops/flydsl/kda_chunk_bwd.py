@@ -380,6 +380,8 @@ def _tables_kernel():
         excl = incl - nchunk  # chunk_offsets[n]
         total = tl.sum(nchunk, 0)
         if tl.program_id(0) == 0:
+            tl.store(ci + 2 * nt_bound, total)
+            tl.store(ci + 2 * nt_bound + 1, 0)
             tl.store(co + n + 1, incl, mask=n < N)
             tl.store(co + n, excl, mask=n == 0)
             tl.store(cu_ext + n, lo, mask=n < N)
@@ -402,7 +404,8 @@ def _bounded_tables(cu_seqlens, T, nt_bound):
     """``(cu, ci, co)`` int32 built on the device, without a host round trip.
 
     ``ci`` has ``nt_bound`` entries: the real chunks in ``chunk_indices``
-    order, then padding entries ``(N + 1, 0)``. ``cu`` is ``cu_seqlens``
+    order, then padding entries ``(N + 1, 0)``; one more row holds the real
+    chunk count, which lets the stages skip the padding. ``cu`` is ``cu_seqlens``
     followed by two copies of ``T - 1``, so sequence ``N + 1`` is empty and
     starts on a real row: every stage reads its padding chunks in bounds (row
     0 of the chunk and the row before it) and writes nothing for them.
@@ -410,7 +413,7 @@ def _bounded_tables(cu_seqlens, T, nt_bound):
     N = cu_seqlens.numel() - 1
     dev = cu_seqlens.device
     pad = max(T - 1, 0)
-    ci = torch.empty(nt_bound, 2, device=dev, dtype=torch.int32)
+    ci = torch.empty(nt_bound + 1, 2, device=dev, dtype=torch.int32)
     co = torch.empty(N + 1, device=dev, dtype=torch.int32)
     cu_ext = torch.empty(N + 3, device=dev, dtype=torch.int32)
     if N <= _TABLES_MAX_N:
@@ -437,8 +440,10 @@ def _bounded_tables(cu_seqlens, T, nt_bound):
     i = torch.arange(nt_bound, device=dev, dtype=torch.int32)
     seq = (torch.searchsorted(co, i, right=True).to(torch.int32) - 1).clamp_(0, N - 1)
     live = i < co[-1]
-    ci[:, 0] = torch.where(live, seq, N + 1)
-    ci[:, 1] = torch.where(live, i - co[seq.long()], 0)
+    ci[:-1, 0] = torch.where(live, seq, N + 1)
+    ci[:-1, 1] = torch.where(live, i - co[seq.long()], 0)
+    ci[-1, 0] = co[-1]
+    ci[-1, 1] = 0
     cu_ext[: N + 1] = cu
     cu_ext[N + 1 :] = pad
     return cu_ext, ci, co
@@ -451,8 +456,9 @@ class _Varlen:
     Eager calls read the exact chunk count back from ``cu_seqlens``. Under
     CUDA / HIP graph capture nothing is read back (``bounded``): the tables are
     built on the device, ``NT`` is the bound ``ceil(T / BT) + N - 1`` (no
-    packing of T tokens into N sequences has more chunks), the stages run on
-    that many chunks and the padding ones do nothing, so a captured call
+    packing of T tokens into N sequences has more chunks), the stages are
+    launched for that many chunks and skip or mask the padding ones (the real
+    count is read on the device from the last ``ci`` row), so a captured call
     replays correctly for any ``cu_seqlens`` contents with the same N and T.
     The bounded tables need the token count ``T``.
     """
@@ -463,7 +469,7 @@ class _Varlen:
         if self.bounded:
             self.NT = max((T + BT - 1) // BT + self.N - 1, 1)
             self.cu, self.ci, self.co = _bounded_tables(cu_seqlens, T, self.NT)
-            self.chunk_indices = self.ci
+            self.chunk_indices = self.ci[: self.NT]
             return
         from aiter.ops.triton._triton_kernels.gated_delta_net.utils.index import (
             prepare_chunk_offsets,
@@ -766,6 +772,7 @@ def chunk_kda_bwd_flydsl_full(
         sched = None
         NT, N = (T + BT - 1) // BT, B
         cu = ci = co = int32_dummy
+    bnd = sched is not None and sched.bounded
     NBH = B * H
     cfg = tuned_config(N, T // N if varlen else T, H, varlen)
     dhu_bv = (
@@ -1034,8 +1041,14 @@ def chunk_kda_bwd_flydsl_full(
     db = alloc(B, T, H, **f32)
     dAkk = alloc(B, T, H, BT, **f32)
     _run_compiled(
-        (compile_wy_dqkg_mfma if _MFMA else compile_wy_dqkg)(
-            H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen
+        (
+            compile_wy_dqkg_mfma(
+                H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen, bnd
+            )
+            if _MFMA
+            else compile_wy_dqkg(
+                H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen
+            )
         ),
         qn,
         kn,
@@ -1085,7 +1098,7 @@ def chunk_kda_bwd_flydsl_full(
         # The bounded (safe) gate lets the MFMA kernel put the diagonal
         # sub-chunk blocks on MFMA too, pivoted on the sub-chunk midpoint.
         (
-            compile_intra_mfma(*intra_args, bool(safe_gate))
+            compile_intra_mfma(*intra_args, bool(safe_gate), bnd)
             if _MFMA
             else compile_intra(*intra_args)
         ),
@@ -1129,6 +1142,7 @@ def chunk_kda_bwd_flydsl_full(
             use_bias,
             lower_bound is not None,
             varlen,
+            bnd,
         ),
         dg2,
         g,

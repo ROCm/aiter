@@ -190,6 +190,12 @@ def _chunk_pos(i_t, T, cu, ci, varlen):
     return _chunk(i_t, T)
 
 
+def _real_chunks(ci, NT):
+    """Real chunk count of a bounded (captured) varlen schedule: ``ci`` then
+    has ``NT + 1`` rows, the bound's entries and one holding that count."""
+    return ldi(_flat(ci, None), NT * 2)
+
+
 # ---------------------------------------------------------------------------
 # dav
 # ---------------------------------------------------------------------------
@@ -1143,7 +1149,9 @@ def compile_gate_cumsum(
     has_bias: bool,
     use_lower_bound: bool,
     varlen: bool = False,
+    bounded: bool = False,
 ):
+    assert varlen or not bounded
     GN = _num(g_dtype)
     ON = _num(out_dtype)
 
@@ -1168,56 +1176,65 @@ def compile_gate_cumsum(
         h = i_bh % H
         kk = fx.thread_idx.x
         t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
-        tok = fx.Int64(b * T + t0)
-        hk = (tok * H + fx.Int64(h)) * K
-        s_v = _flat(s, hk)
-        g_v = _flat(g, hk)
-        o_v = _flat(o, hk)
-        part = (fx.Int64(i_t) * fx.Int64(NBH) + fx.Int64(i_bh)) * K
-        if const_expr(use_gate):
-            a_raw = ldg(_flat(A_log, None), h, fx.Float32)
-            a = fx.exp(a_raw)
-            bias = _zero()
-            if const_expr(has_bias):
-                bias = ldg(_flat(dt_bias, None), h * K + kk, fx.Float32)
 
-        # Reverse chunk-local cumsum, then the gate activation backward. Fully
-        # unrolled with every load issued first: a runtime loop would wait on
-        # one global load per step.
-        s_in, g_in = [], []
-        for t in range_constexpr(BT):
-            tc = _sel(fx.Int32(t) < nvalid, fx.Int32(t), 0)
-            s_in.append(ldg(s_v, tc * (H * K) + kk, fx.Float32))
+        def body():
+            tok = fx.Int64(b * T + t0)
+            hk = (tok * H + fx.Int64(h)) * K
+            s_v = _flat(s, hk)
+            g_v = _flat(g, hk)
+            o_v = _flat(o, hk)
+            part = (fx.Int64(i_t) * fx.Int64(NBH) + fx.Int64(i_bh)) * K
             if const_expr(use_gate):
-                g_in.append(ldg(g_v, tc * (H * K) + kk, GN))
-        run, da, dbias = _zero(), _zero(), _zero()
-        for i in range_constexpr(BT):
-            t = BT - 1 - i
-            ok = fx.Int32(t) < nvalid
-            run = run + _sel(ok, s_in[t], _zero())
-            out = run
+                a_raw = ldg(_flat(A_log, None), h, fx.Float32)
+                a = fx.exp(a_raw)
+                bias = _zero()
+                if const_expr(has_bias):
+                    bias = ldg(_flat(dt_bias, None), h * K + kk, fx.Float32)
+
+            # Reverse chunk-local cumsum, then the gate activation backward. Fully
+            # unrolled with every load issued first: a runtime loop would wait on
+            # one global load per step.
+            s_in, g_in = [], []
+            for t in range_constexpr(BT):
+                tc = _sel(fx.Int32(t) < nvalid, fx.Int32(t), 0)
+                s_in.append(ldg(s_v, tc * (H * K) + kk, fx.Float32))
+                if const_expr(use_gate):
+                    g_in.append(ldg(g_v, tc * (H * K) + kk, GN))
+            run, da, dbias = _zero(), _zero(), _zero()
+            for i in range_constexpr(BT):
+                t = BT - 1 - i
+                ok = fx.Int32(t) < nvalid
+                run = run + _sel(ok, s_in[t], _zero())
+                out = run
+                if const_expr(use_gate):
+                    z = g_in[t] + bias
+                    if const_expr(use_lower_bound):
+                        sgm = _sigmoid(a * z)
+                        dgz = run * (lower_bound * sgm * (fx.Float32(1.0) - sgm)) * a
+                        da = da + _sel(ok, dgz * z, _zero())
+                    else:
+                        sp = _sel(
+                            z > fx.Float32(20.0),
+                            z,
+                            fx.log(fx.Float32(1.0) + fx.exp(z)),
+                        )
+                        dgz = -a * (run * _sigmoid(z))
+                        da = da + _sel(ok, run * (-a * sp), _zero())
+                    dbias = dbias + _sel(ok, dgz, _zero())
+                    out = dgz
+                if ok:
+                    stg(o_v, fx.Int32(t * (H * K)) + kk, out, ON)
             if const_expr(use_gate):
-                z = g_in[t] + bias
-                if const_expr(use_lower_bound):
-                    sgm = _sigmoid(a * z)
-                    dgz = run * (lower_bound * sgm * (fx.Float32(1.0) - sgm)) * a
-                    da = da + _sel(ok, dgz * z, _zero())
-                else:
-                    sp = _sel(
-                        z > fx.Float32(20.0),
-                        z,
-                        fx.log(fx.Float32(1.0) + fx.exp(z)),
-                    )
-                    dgz = -a * (run * _sigmoid(z))
-                    da = da + _sel(ok, run * (-a * sp), _zero())
-                dbias = dbias + _sel(ok, dgz, _zero())
-                out = dgz
-            if ok:
-                stg(o_v, fx.Int32(t * (H * K)) + kk, out, ON)
-        if const_expr(use_gate):
-            stg(_flat(dA_part, part), kk, da, fx.Float32)
-            if const_expr(has_bias):
-                stg(_flat(db_part, part), kk, dbias, fx.Float32)
+                stg(_flat(dA_part, part), kk, da, fx.Float32)
+                if const_expr(has_bias):
+                    stg(_flat(db_part, part), kk, dbias, fx.Float32)
+
+        if const_expr(bounded):
+            # Bounded (captured) schedule: padding chunks do nothing.
+            if nvalid > 0:
+                body()
+        else:
+            body()
 
     @flyc.jit
     def launch(
@@ -1506,6 +1523,7 @@ def compile_wy_dqkg_mfma(
     a_dtype: torch.dtype,
     h_dtype: torch.dtype,
     varlen: bool = False,
+    bounded: bool = False,
 ):
     """``compile_wy_dqkg`` with every contraction on 16x16x16 bf16 MFMA.
 
@@ -1521,6 +1539,7 @@ def compile_wy_dqkg_mfma(
     loads are issued into registers before the current item's dAkk phase and
     written to LDS at the top of the next iteration, so they overlap compute.
     """
+    assert varlen or not bounded
     KN = _num(k_dtype)
     VN = _num(v_dtype)
     BN = _num(beta_dtype)
@@ -1595,13 +1614,17 @@ def compile_wy_dqkg_mfma(
         # (item = chunk i_t of head row i_bh, i_t fastest).
         NP = fx.Int32(fx.grid_dim.x)
         pid = fx.Int32(fx.block_idx.x)
-        total = NT * NBH
+        NT_w = NT
+        if const_expr(bounded):
+            # Bounded (captured) schedule: walk the real chunks only.
+            NT_w = _real_chunks(ci, NT)
+        total = NT_w * NBH
         n_iter = (total - pid + (NP - 1)) // NP
 
         def item(wi):
             wi = _min(wi, total - 1)
-            i_t = wi % NT
-            i_bh = wi // NT
+            i_t = wi % NT_w
+            i_bh = wi // NT_w
             b = i_bh // H
             h = i_bh % H
             t0, nvalid = _chunk_pos(i_t, T, cu, ci, varlen)
@@ -3058,6 +3081,7 @@ def compile_intra_mfma(
     beta_sigmoid: bool,
     varlen: bool = False,
     safe_gate: bool = False,
+    bounded: bool = False,
 ):
     """``compile_intra`` with the off-diagonal sub-chunk products on MFMA.
 
@@ -3074,6 +3098,7 @@ def compile_intra_mfma(
     RBN = _num(raw_beta_dtype)
     OKN = _num(out_k_dtype)
     OBN = _num(out_beta_dtype)
+    assert varlen or not bounded
     EPS = 1e-6
     # 512 threads (8 waves, 2 per SIMD) with one workgroup per CU (134 KB LDS):
     # each row is owned by RL = 8 lanes, CPT = 16 contiguous columns apiece.
@@ -3149,12 +3174,16 @@ def compile_intra_mfma(
         s_b = _lds(lds.beta, BT)
         s_s = _lds(lds.s, BT * LDK)
 
+        NT_w = NT
+        if const_expr(bounded):
+            NT_w = _real_chunks(ci, NT)
+
         def tile_pos(u):
             """(t0, nvalid, live) of this workgroup's tile ``u``; a tile past NT
             reads the last chunk and writes nothing."""
             i_t = fx.block_idx.x * TPW + u
-            live = i_t < NT
-            t0, nv = _chunk_pos(_min(i_t, NT - 1), T, cu, ci, varlen)
+            live = i_t < NT_w
+            t0, nv = _chunk_pos(_min(i_t, NT_w - 1), T, cu, ci, varlen)
             return t0, _sel(live, nv, 0), live
 
         def bases(t0):
@@ -3502,19 +3531,28 @@ def compile_intra_mfma(
                 row_out(dk2, dk_out, OKN)
                 row_out(dg2, b_dg2, f32)
 
-        pos0 = tile_pos(0)
-        loaded = tile_load(pos0[0], pos0[1])
-        for u in range_constexpr(TPW):
-            t0_u, nv_u, live_u = pos0 if u == 0 else pos_n
-            if const_expr(u > 0):
-                # The previous tile's last LDS reads finish before the overwrite.
+        def run_tiles():
+            pos0 = tile_pos(0)
+            loaded = tile_load(pos0[0], pos0[1])
+            for u in range_constexpr(TPW):
+                t0_u, nv_u, live_u = pos0 if u == 0 else pos_n
+                if const_expr(u > 0):
+                    # The previous tile's last LDS reads finish before the overwrite.
+                    gpu.barrier()
+                tile_store(loaded, nv_u)
                 gpu.barrier()
-            tile_store(loaded, nv_u)
-            gpu.barrier()
-            if const_expr(u + 1 < TPW):
-                pos_n = tile_pos(u + 1)
-                loaded = tile_load(pos_n[0], pos_n[1])
-            compute_tile(t0_u, nv_u)
+                if const_expr(u + 1 < TPW):
+                    pos_n = tile_pos(u + 1)
+                    loaded = tile_load(pos_n[0], pos_n[1])
+                compute_tile(t0_u, nv_u)
+
+        if const_expr(bounded):
+            # Bounded (captured) schedule: a workgroup whose first tile is past
+            # the real chunks only has padding tiles.
+            if fx.block_idx.x * TPW < NT_w:
+                run_tiles()
+        else:
+            run_tiles()
 
 
     @flyc.jit
