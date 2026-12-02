@@ -315,9 +315,27 @@ def _gfx1250_2d_gluon_supported(
     )
 
 
-def _gfx1250_3d_gluon_supported(*, shuffled_kv_cache: bool) -> bool:
+def _gfx1250_3d_gluon_supported(
+    *,
+    q_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+    v_cache_dtype: torch.dtype,
+    block_size: int,
+    shuffled_kv_cache: bool,
+    use_qq_bias: bool,
+) -> bool:
     """GFX1250 3D Gluon supported configs."""
-    return _unified_attention_kernel_3d_gfx1250 is not None and shuffled_kv_cache
+    return (
+        _unified_attention_kernel_3d_gfx1250 is not None
+        and shuffled_kv_cache
+        # the kernel's qq_bias path does not compile (it indexes the 2D key offsets as 1D)
+        and not use_qq_bias
+        # NVFP4 KV: fp8 Q (A8W4, A8K4V8) or NVFP4 Q (A4W4)
+        and (kv_cache_dtype != torch.uint8 or q_dtype.itemsize == 1)
+        # NVFP4 V: the V scales layout is hardcoded for 128-token pages, smaller pages
+        # abort the compile ("Invalid basis")
+        and (v_cache_dtype != torch.uint8 or block_size == 128)
+    )
 
 
 def unified_attention_gluon_supported(
@@ -380,7 +398,14 @@ def unified_attention_gluon_supported(
             use_alibi_slopes=use_alibi_slopes,
             use_qq_bias=use_qq_bias,
         )
-        gluon_3d = _gfx1250_3d_gluon_supported(shuffled_kv_cache=shuffled_kv_cache)
+        gluon_3d = _gfx1250_3d_gluon_supported(
+            q_dtype=q_dtype,
+            kv_cache_dtype=kv_cache_dtype,
+            v_cache_dtype=v_cache_dtype,
+            block_size=block_size,
+            shuffled_kv_cache=shuffled_kv_cache,
+            use_qq_bias=use_qq_bias,
+        )
         # use_2d_kernel's order
         if sliding_window:
             return gluon_2d
@@ -1073,7 +1098,12 @@ def is_3d_gluon_available(params: _UAParams, backend: str):
     use_gluon_arch = False
     if DEVICE_ARCH in ("gfx1250", "gfx1250-strict"):
         use_gluon_arch = _gfx1250_3d_gluon_supported(
-            shuffled_kv_cache=params.shuffled_kv_cache
+            q_dtype=params.q_dtype,
+            kv_cache_dtype=params.kv_cache_dtype,
+            v_cache_dtype=params.v_cache_dtype,
+            block_size=params.block_size,
+            shuffled_kv_cache=params.shuffled_kv_cache,
+            use_qq_bias=params.use_qq_bias,
         )
     elif DEVICE_ARCH == "gfx950":
         use_gluon_arch = _gfx950_gluon_supported(params)
