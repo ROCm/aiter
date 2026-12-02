@@ -31,69 +31,30 @@ the scores never leave LDS: see ``compile_index_score_prefill_nvfp4``.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import numpy as np
-from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import ReductionOp, T
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
-from .minimax_m3_index_score import DATA_BYTES, LOG2E, NVFP4_SCALE_BYTES, PAGE
+from .index_nvfp4_gfx1250 import (
+    E8M0_ONE,
+    INIT_PIN,
+    LOCAL_PIN,
+    WAVE,
+    e8m0_scales,
+    wmma_scale16,
+)
+from .minimax_m3_index_score import DATA_BYTES, E4M3_MAX, NVFP4_SCALE_BYTES, PAGE
 from .pa_decode.op_lds import Gfx1250Memory, _gptr
 
-
-# A copy of pa_decode's NVFP4 pipeline helpers until that pipeline lands on main.
-def _attr(text):
-    return ir.Attribute.parse(text)
-
-
-def _wmma_scale16(a, b, c, scale_a, scale_b, fmt_a, fmt_b, scale_fmt_b="e4m3"):
-    """16x16x128 f8f6f4 WMMA with one scale per 16 contraction values: E4M3 for
-    the e2m1 A operand, ``scale_fmt_b`` for B (the assembler takes E4M3 block
-    scales on e2m1 data only; the FP8 query uses E8M0).
-
-    Raw ROCDL: FlyDSL's ``WMMAScale(block_size=16)`` atom hard-codes E8M0 scale
-    formats, and NVFP4 needs E4M3."""
-    return fx.Vector(
-        fx.rocdl.wmma_scale16_f32_16x16x128_f8f6f4(
-            fx.Vector.make_type(8, fx.Float32),
-            fx.as_ir_value(a),
-            fx.as_ir_value(b),
-            fx.as_ir_value(c),
-            fx.as_ir_value(scale_a),
-            fx.as_ir_value(scale_b),
-            fmtA=_attr(f"#rocdl<matrix_format {fmt_a}>"),
-            fmtB=_attr(f"#rocdl<matrix_format {fmt_b}>"),
-            modC=_attr("#rocdl<wmma_c_modifier none>"),
-            scaleAType=_attr("#rocdl<wmma_matrix_scale row0>"),
-            fmtScaleA=_attr("#rocdl<wmma_matrix_scale_format e4m3>"),
-            scaleBType=_attr("#rocdl<wmma_matrix_scale row0>"),
-            fmtScaleB=_attr(f"#rocdl<wmma_matrix_scale_format {scale_fmt_b}>"),
-            reuseA=False,
-            reuseB=False,
-        ).result
-    )
-
-
-WAVE = 32
 ROW, SROW = DATA_BYTES, NVFP4_SCALE_BYTES  # payload / scale bytes a key
 PAGE_BYTES = PAGE * ROW + PAGE * SROW  # 8 KB payload + 1 KB scales
-E4M3_MAX = 448.0
 TOPK = 16  # blocks a row keeps in the ``select`` build
 INT32_MIN = -(1 << 31)
 # An empty place of a row's list (its place in the low bits, as in every
 # entry): under every block's entry.
 EMPTY = INT32_MIN << 32
-# The forced blocks of the selection (ATOM's ``_score_tile_keys``): the first
-# ``init_blocks`` blocks, then the row's last ``local_blocks`` over them.
-INIT_PIN = 1e30
-LOCAL_PIN = 1e29
-
-
-def sm_scale_log2e(sm_scale: float) -> float:
-    """The kernel's scale: ``sm_scale * LOG2E``, multiplied in FP32."""
-    return float(np.float32(sm_scale) * np.float32(LOG2E))
 
 
 def _score_order(score):
@@ -209,8 +170,6 @@ def compile_index_score_prefill_nvfp4(
     if select:
         init_blocks, local_blocks = select
         name = name.replace("score", "topk") + f"_i{init_blocks}_l{local_blocks}"
-    else:
-        name += f"_lds{CHUNK_MAX}"
 
     @flyc.kernel(name=name, known_block_size=(threads, 1, 1))
     def index_score_kernel(
@@ -332,15 +291,12 @@ def compile_index_score_prefill_nvfp4(
                 )
                 k_scale = lds_load(base + PAGE * prow + key * SROW, fx.Int64, 1)[0]
                 for rt in range_constexpr(tiles_per_wave):
-                    dots = _wmma_scale16(
+                    dots = wmma_scale16(
                         k_rows,
                         q_ops[rt],
                         fx.Vector.filled(8, 0.0, fx.Float32),
                         k_scale,
                         unit,
-                        "fp4_e2m1",
-                        "fp8_e4m3",
-                        "e8",
                     )
                     vals = [dots[e] for e in range_constexpr(8)]
                     if const_expr(masked):
@@ -455,6 +411,9 @@ def compile_index_score_prefill_nvfp4(
                         fx.Int32(-1), (fx.Int32(1) << fx.min(n, fx.Int32(31))) - 1
                     )
 
+            # The loop carries a state it does not use: without one FlyDSL's
+            # rewriter refuses the select build (``floors`` crossing the
+            # runtime branches) and the scorer's ISA changes.
             init = [fx.Int32(0)]
             for blk_i, state in range(blk_lo, blk_hi, 1, init=init):
                 blk = fx.Int32(blk_i)
@@ -468,9 +427,7 @@ def compile_index_score_prefill_nvfp4(
                 if blk + (ring - 1) < blk_hi:
                     stage(blk + (ring - 1), (blk + (ring - 1) - blk_lo) % ring)
                 base = slot * page_bytes
-                # Unit E8M0 scales of the query, in VGPRs (pipeline_nvfp4: a
-                # uniform i64 reaches the WMMA wrongly as a constant / SGPRs).
-                unit = fx.Int64(0x7F7F7F7F7F7F7F7F) | fx.Int64((lane + blk) >> 31)
+                unit = e8m0_scales(E8M0_ONE, lane + blk)  # the query's scales
                 diagonal = q_start < (blk + 1) * PAGE
 
                 maxes = [
@@ -696,6 +653,5 @@ def compile_index_score_prefill_nvfp4(
             stream=stream,
         )
 
-    compiled = {"launch": launch, "kernel": index_score_kernel}
-    _CACHE[key] = compiled
-    return compiled
+    _CACHE[key] = launch
+    return launch

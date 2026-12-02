@@ -12,12 +12,12 @@ import torch
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
+from .kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 from .kernels.index_score_prefill_nvfp4_gfx1250 import (
     CHUNK_MAX,
     INT32_MIN,
     TOPK,
     compile_index_score_prefill_nvfp4,
-    sm_scale_log2e,
 )
 from .kernels.minimax_m3_index_score import HEAD_DIM, PAGE
 from .kernels.tensor_shim import _run_compiled, ptr_arg
@@ -53,6 +53,40 @@ def _inputs_supported(idx_q, payload, scale, meta, sm_scale) -> bool:
         # The kernel takes the block max before the scale.
         and 0.0 < sm_scale_log2e(sm_scale) < float("inf")
     )
+
+
+def _launch(launcher, idx_q, payload, scale, out, meta, sm_scale, chunk_blocks, grid):
+    """Launch a build over ``out`` (the scores, or the fused op's keys) on a
+    ``grid`` of (query tiles, chunks); the batch and heads span its middle."""
+    block_table, cu_seqlens_q, seq_lens, prefix_lens = meta
+    dev = idx_q.device
+    with torch.cuda.device(dev):
+        _run_compiled(
+            launcher,
+            ptr_arg(idx_q, fx.BFloat16),
+            ptr_arg(payload, fx.Uint8),
+            ptr_arg(scale, fx.Uint8),
+            ptr_arg(out, fx.Float32 if out.is_floating_point() else fx.Int64),
+            ptr_arg(block_table, fx.Int32),
+            ptr_arg(cu_seqlens_q, fx.Int32),
+            ptr_arg(seq_lens, fx.Int32),
+            ptr_arg(prefix_lens, fx.Int32),
+            idx_q.shape[1],
+            sm_scale_log2e(sm_scale),
+            chunk_blocks,
+            idx_q.stride(0),
+            idx_q.stride(1),
+            payload.stride(0),
+            scale.stride(0),
+            out.stride(0),
+            out.stride(1),
+            block_table.stride(0),
+            grid[0],
+            cu_seqlens_q.shape[0] - 1,
+            grid[1],
+            torch.cuda.current_stream(dev),
+            specialization_key=(dev.index,),
+        )
 
 
 def index_score_prefill_nvfp4_supported(
@@ -126,49 +160,19 @@ def index_score_prefill_nvfp4(
         raise ValueError(
             "index_score_prefill_nvfp4: unsupported device, dtype, layout or scale"
         )
-    total_q, heads, _ = idx_q.shape
-    batch = cu_seqlens_q.shape[0] - 1
     max_block = score.shape[2]
-    if total_q == 0 or batch == 0:
+    if idx_q.shape[0] == 0 or cu_seqlens_q.shape[0] == 1:
         return
-    dev = idx_q.device
     chunk_blocks = max(1, min(chunk_blocks, CHUNK_MAX))
-    q_tiles = (max_query_len + block_q - 1) // block_q
-    chunks = (max_block + chunk_blocks - 1) // chunk_blocks
-    compiled = compile_index_score_prefill_nvfp4(
+    launcher = compile_index_score_prefill_nvfp4(
         block_q=block_q,
         waves=waves,
         ring=ring,
         fold_max=bool(fold_max),
         pad_lds=bool(pad_lds),
     )
-    with torch.cuda.device(dev):
-        _run_compiled(
-            compiled["launch"],
-            ptr_arg(idx_q, fx.BFloat16),
-            ptr_arg(payload, fx.Uint8),
-            ptr_arg(scale, fx.Uint8),
-            ptr_arg(score, fx.Float32),
-            ptr_arg(block_table, fx.Int32),
-            ptr_arg(cu_seqlens_q, fx.Int32),
-            ptr_arg(seq_lens, fx.Int32),
-            ptr_arg(prefix_lens, fx.Int32),
-            heads,
-            sm_scale_log2e(sm_scale),
-            chunk_blocks,
-            idx_q.stride(0),
-            idx_q.stride(1),
-            payload.stride(0),
-            scale.stride(0),
-            score.stride(0),
-            score.stride(1),
-            block_table.stride(0),
-            q_tiles,
-            batch,
-            chunks,
-            torch.cuda.current_stream(dev),
-            specialization_key=(dev.index,),
-        )
+    grid = (-(-max_query_len // block_q), -(-max_block // chunk_blocks))
+    _launch(launcher, idx_q, payload, scale, score, meta, sm_scale, chunk_blocks, grid)
 
 
 # Blocks a workgroup of the fused scorer + top-16 owns: a row hands on ``TOPK``
@@ -316,7 +320,7 @@ def index_topk_prefill_nvfp4(
     if total_q == 0 or batch == 0 or chunks == 0:
         return keys[:, :, 1:]
     keys[:, :, 0] = INT32_MIN
-    compiled = compile_index_score_prefill_nvfp4(
+    launcher = compile_index_score_prefill_nvfp4(
         block_q=block_q,
         waves=waves,
         ring=ring,
@@ -325,32 +329,6 @@ def index_topk_prefill_nvfp4(
         pad_lds=bool(pad_lds),
         sel32=bool(sel32),
     )
-    dev = idx_q.device
-    with torch.cuda.device(dev):
-        _run_compiled(
-            compiled["launch"],
-            ptr_arg(idx_q, fx.BFloat16),
-            ptr_arg(payload, fx.Uint8),
-            ptr_arg(scale, fx.Uint8),
-            ptr_arg(keys, fx.Int64),
-            ptr_arg(block_table, fx.Int32),
-            ptr_arg(cu_seqlens_q, fx.Int32),
-            ptr_arg(seq_lens, fx.Int32),
-            ptr_arg(prefix_lens, fx.Int32),
-            heads,
-            sm_scale_log2e(sm_scale),
-            chunk_blocks,
-            idx_q.stride(0),
-            idx_q.stride(1),
-            payload.stride(0),
-            scale.stride(0),
-            keys.stride(0),
-            keys.stride(1),
-            block_table.stride(0),
-            (max_query_len + block_q - 1) // block_q,
-            batch,
-            chunks,
-            torch.cuda.current_stream(dev),
-            specialization_key=(dev.index,),
-        )
+    grid = (-(-max_query_len // block_q), chunks)
+    _launch(launcher, idx_q, payload, scale, keys, meta, sm_scale, chunk_blocks, grid)
     return keys[:, :, 1:]

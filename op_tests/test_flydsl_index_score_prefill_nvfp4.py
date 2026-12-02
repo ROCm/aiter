@@ -109,9 +109,7 @@ def run_torch(reqs, q, payload, scale, bt, cu, c, max_block, block_q=256):
 @benchmark()
 def test_index_score_prefill_nvfp4(case, onehot):
     from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
-    from aiter.ops.flydsl.kernels.index_score_prefill_nvfp4_gfx1250 import (
-        sm_scale_log2e,
-    )
+    from aiter.ops.flydsl.kernels.index_nvfp4_gfx1250 import sm_scale_log2e
 
     reqs, heads, paged = CASES[case]
     q, payload, scale, bt, cu, prefix, seq = make(reqs, heads, paged, onehot)
