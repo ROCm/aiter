@@ -647,10 +647,10 @@ def fused_qk_rope_reshape_and_cache(
     -     v_scale and cast to FP8, so the attention side reads it with v_descale = v_scale
     -     and k_descale = 1 (pass k_scale=None or 1).
     - slot_mapping: shape (T_slot, ).
-    - k_norm_weight: shape (D,). If set, q and k get a per-head RMSNorm before RoPE:
+    - k_norm_weight: shape (D,), k's dtype. If set, q and k get a per-head RMSNorm before RoPE:
     -     x * rsqrt(mean(x**2) + norm_eps) * weight in fp32, rounded to the dtype of x.
-    -     The RoPE after it runs in fp32. q_norm_weight (D,) is then needed when q
-    -     is set. The cache takes k_out after its rounding, so the result is that
+    -     The RoPE after it runs in fp32. q_norm_weight (D,), q's dtype, is then
+    -     needed when q is set. The cache takes k_out after its rounding, so the result is that
     -     of separate norm, RoPE and cache-write kernels. Needs T_slot == T. Not on
     -     the NVFP4 cache.
     - saturate_fp8: clamp the scaled k and v to the FP8 cache dtype's range before
@@ -802,6 +802,12 @@ def fused_qk_rope_reshape_and_cache(
         assert k_norm_weight.shape == (d,)
         assert (q_norm_weight is not None) == have_q, "q_norm_weight is needed with q"
         assert q_norm_weight is None or q_norm_weight.shape == (d,)
+        assert (
+            k_norm_weight.dtype == k.dtype
+        ), f"k_norm_weight dtype {k_norm_weight.dtype} must match k ({k.dtype})"
+        assert (
+            q_norm_weight is None or q_norm_weight.dtype == q.dtype
+        ), f"q_norm_weight dtype {q_norm_weight.dtype} must match q ({q.dtype})"
         # The kernel reads the weights with unit stride.
         k_norm_weight = k_norm_weight.contiguous()
         if q_norm_weight is not None:
@@ -920,7 +926,8 @@ def fused_qk_rope_reshape_and_cache(
             if have_qk_norm:
                 # A QK-norm program also loads the rotated row of each head; on
                 # gfx950 and gfx942 more than 4 heads a program measured slower.
-                # Arches with a table cap the tile at its BLOCK_H_MAX.
+                # Arches with a table cap the tile at its BLOCK_H_MAX. gfx1250's
+                # table is gfx950's value, not yet measured on gfx1250.
                 norm_config = _get_config("qk_norm")
                 if norm_config is not None:
                     cands = tuple(c for c in cands if c <= norm_config["BLOCK_H_MAX"])

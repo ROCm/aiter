@@ -765,17 +765,25 @@ def _ref_head_rmsnorm(x, w, eps):
 @pytest.mark.parametrize("T", [1, 8, 130])
 @pytest.mark.parametrize("QH_per_KH", [1, 4])
 @pytest.mark.parametrize("KH", [2])
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("rotate_style", [RotateStyle.NEOX, RotateStyle.GPTJ])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, e4m3_dtype])
 @pytest.mark.parametrize("with_q", [True, False])
 def test_fused_qk_rope_reshape_and_cache_qk_norm(
-    T: int, QH_per_KH: int, KH: int, cache_dtype: torch.dtype, with_q: bool
+    T: int,
+    QH_per_KH: int,
+    KH: int,
+    D: int,
+    rotate_style: int,
+    cache_dtype: torch.dtype,
+    with_q: bool,
 ):
-    """The q/k RMSNorm prologue, with the FLASH layout and a NEOX RoPE: q and k
-    match norm -> RoPE in fp32, and the cache holds k_out and v, quantized with
-    saturation on an FP8 cache. with_q=False ropes and caches k only."""
+    """The q/k RMSNorm prologue, with the FLASH layout: q and k match norm ->
+    RoPE in fp32, and the cache holds k_out and v, quantized with saturation on
+    an FP8 cache. with_q=False ropes and caches k only."""
     if cache_dtype == e4m3_dtype and DEVICE_ARCH not in ("gfx1250", "gfx950"):
         pytest.skip("FP8 cases only supported on gfx1250 and gfx950")
-    D, block_size, num_blocks, eps = 64, 16, 32, 1e-6
+    block_size, num_blocks, eps = 16, 32, 1e-6
     torch.manual_seed(0)
     q, k, _, _, freqs, positions, _, cos, sin = generate_rope_inputs(
         1,
@@ -825,7 +833,7 @@ def test_fused_qk_rope_reshape_and_cache_qk_norm(
         sin,
         k_scale,
         v_scale,
-        True,
+        rotate_style == RotateStyle.NEOX,
         flash_layout=True,
         apply_scale=fp8,
         q_out=q_in,
@@ -842,7 +850,7 @@ def test_fused_qk_rope_reshape_and_cache_qk_norm(
         return ref_rope_sbhd_fwd(
             _ref_head_rmsnorm(x, w, eps).unsqueeze(0),
             freqs[positions].squeeze(-2),
-            rotate_style=RotateStyle.NEOX,
+            rotate_style=rotate_style,
             reuse_freqs_front_part=True,
             nope_first=False,
             simulate_cached=True,
@@ -850,8 +858,9 @@ def test_fused_qk_rope_reshape_and_cache_qk_norm(
         ).squeeze(0)
 
     # The fp32 sum of squares may round otherwise than torch's: a normed value
-    # one bf16 ulp off, which RoPE can carry to a few ulps of a small output.
-    tol = {"atol": 1e-1, "rtol": 1.6e-2}
+    # one bf16 ulp off, which RoPE can carry to an output near zero. One bf16 ulp
+    # relative, and absolute about twice the largest such error measured.
+    tol = {"atol": 2**-7, "rtol": 2**-7}
     written = slot_mapping >= 0
     if with_q:
         torch.testing.assert_close(q_out, ref_norm_rope(q, q_w), **tol)
@@ -941,6 +950,55 @@ def test_fused_qk_rope_reshape_and_cache_qk_norm_strided_weights(T: int):
 
     for got, want in zip(run(q_w, k_w), run(q_w.contiguous(), k_w.contiguous())):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("which", ["q", "k"])
+def test_fused_qk_rope_reshape_and_cache_qk_norm_refuses_a_weight_dtype(which: str):
+    """A norm weight in another dtype than its q or k is refused, not cast."""
+    T, QH, KH, D, block_size, num_blocks = 8, 8, 2, 64, 16, 32
+    q, k, _, _, _, positions, _, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        KH,
+        QH // KH,
+        D,
+        cached=True,
+        reuse_freqs_front_part=True,
+        nope=False,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+    )
+    weights = {
+        name: torch.ones(D, dtype=torch.bfloat16, device="cuda") for name in "qk"
+    }
+    weights[which] = weights[which].float()
+    key_cache = torch.zeros(
+        (num_blocks, block_size, KH, D), dtype=torch.bfloat16, device="cuda"
+    )
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    with pytest.raises(AssertionError, match=f"{which}_norm_weight dtype"):
+        fused_qk_rope_reshape_and_cache(
+            q,
+            k,
+            torch.randn_like(k),
+            key_cache,
+            torch.zeros_like(key_cache),
+            torch.arange(T, device="cuda"),
+            positions,
+            cos,
+            sin,
+            scale,
+            scale,
+            True,
+            flash_layout=True,
+            apply_scale=False,
+            output_zeros=False,
+            q_norm_weight=weights["q"],
+            k_norm_weight=weights["k"],
+        )
 
 
 def test_fused_qk_rope_reshape_and_cache_saturate_fp8_refuses_a8k4v8():
