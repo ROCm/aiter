@@ -211,9 +211,9 @@ def pack_w4a16_weights(
     Args:
         q: ``[E, N, K]`` unsigned nibbles (0..15).
         scale: ``[E, N, K // group]`` group scales; the group size is a
-            multiple of 16. ``16 * scale`` is stored as float16: scales of
-            4096 and more are rejected, and scales below about 5e-7 lose
-            precision (float16 subnormals).
+            multiple of 16. ``16 * scale`` is stored as float16: scales
+            from 4095 (rounding to inf) are rejected, and scales below
+            about 5e-7 lose precision (float16 subnormals).
         zp: ``[E, N, K // group]`` group zero points (0..15), or None for
             symmetric weights (zero point 8).
 
@@ -853,5 +853,112 @@ def _build_gemm_reduce(
         reduce_kernel(
             arg_out, arg_x, arg_w, arg_coef, arg_expert_ids, arg_weights
         ).launch(grid=(N // 16, n_tokens, 1), block=(block_x, 1, 1), stream=stream)
+
+    return launch
+
+
+# Columns of one top-k-sum workgroup: one wave, 8 elements (16 B) per lane.
+# More waves per workgroup measured no faster on gfx1151 and up to 13% slower
+# on gfx1150.
+TOPK_SUM_COLS = 32 * 8
+
+
+@functools.cache
+def _build_topk_sum(top_k: int, fp16: bool, has_ids: bool):
+    """``out[t] = sum_k w[t, k] * rows[t * top_k + k]`` in f32 for one block of
+    ``TOPK_SUM_COLS`` columns per workgroup. With ``has_ids``, routes with a
+    negative id add nothing, even if their row or weight is not finite."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr import gpu, math, range_constexpr
+
+    from aiter.ops.flydsl.kernels import buffer_ops
+
+    dtype = fx.Float16 if fp16 else fx.BFloat16
+    name = f"flydsl_rdna_moe_topk_sum_k{top_k}" + ("_ids" if has_ids else "")
+    name += "_f16" if fp16 else ""
+
+    @flyc.kernel(name=name)
+    def topk_sum_kernel(
+        arg_out: fx.Tensor,
+        arg_rows: fx.Tensor,
+        arg_weights: fx.Tensor,
+        arg_ids: fx.Tensor,
+        K: fx.Int32,
+        out_stride: fx.Int32,
+        rows_stride: fx.Int32,
+    ):
+        lane = gpu.thread_idx.x
+        # Column blocks are the fastest grid axis: workgroups in flight then
+        # read different 256 B DRAM channels, not the same offset of
+        # 4 KB-strided rows.
+        token = gpu.block_idx.y
+        col = (gpu.block_idx.x * 32 + lane) * 8
+        in_range = col < K
+        # The buffers are not bounds checked: lanes past K load the last
+        # 8 columns and store nothing.
+        col_ld = in_range.select(col, K - 8)
+
+        out_rsrc = buffer_ops.create_buffer_resource(arg_out, max_size=True)
+        rows_rsrc = buffer_ops.create_buffer_resource(arg_rows, max_size=True)
+        w_rsrc = buffer_ops.create_buffer_resource(arg_weights, max_size=True)
+        ids_rsrc = buffer_ops.create_buffer_resource(arg_ids, max_size=True)
+
+        acc = fx.full(8, 0.0, fx.Float32)
+        for k in range_constexpr(top_k):
+            r = token * top_k + k
+            # Weights and ids are wave-uniform: scalar loads keep them out of
+            # the vector memory queue of the row loads.
+            w = fx.Int32(
+                buffer_ops.buffer_load(w_rsrc, r, vec_width=1, is_scalar=True)
+            ).bitcast(fx.Float32)
+            raw = buffer_ops.buffer_load(
+                rows_rsrc,
+                (r * rows_stride + col_ld) // 2,
+                vec_width=4,
+                dtype=fx.Int32,
+                # Each row is read once. Non-temporal loads make the stage
+                # 40-49% faster than plain ones on gfx1151 at 64-512 tokens
+                # (equal on gfx1150).
+                cache_modifier=_NON_TEMPORAL,
+            )
+            raw = fx.Vector(raw)
+            if has_ids:
+                e = fx.Int32(
+                    buffer_ops.buffer_load(ids_rsrc, r, vec_width=1, is_scalar=True)
+                )
+                valid = e >= 0
+                # Zero bits and a zero weight: a NaN or inf row of a route
+                # without an expert cannot leak through 0 * x.
+                raw = raw & valid.select(fx.Int32(-1), fx.Int32(0))
+                w = valid.select(w, fx.Float32(0.0))
+            x = raw.bitcast(dtype).to(fx.Float32)
+            # Bit-identical to the Triton sum this replaces: with ids the
+            # masked product is added (mul, then add), without ids it is an fma.
+            wv = fx.full(8, w, fx.Float32)
+            acc = acc + x * wv if has_ids else math.fma(x, wv, acc)
+        if in_range:
+            buffer_ops.buffer_store(
+                acc.to(dtype).bitcast(fx.Int32),
+                out_rsrc,
+                (token * out_stride + col) // 2,
+            )
+
+    @flyc.jit
+    def launch(
+        arg_out: fx.Tensor,
+        arg_rows: fx.Tensor,
+        arg_weights: fx.Tensor,
+        arg_ids: fx.Tensor,
+        K: fx.Int32,
+        out_stride: fx.Int32,
+        rows_stride: fx.Int32,
+        n_col_blocks: fx.Int32,
+        n_tokens: fx.Int32,
+        stream: fx.Stream,
+    ):
+        topk_sum_kernel(
+            arg_out, arg_rows, arg_weights, arg_ids, K, out_stride, rows_stride
+        ).launch(grid=(n_col_blocks, n_tokens, 1), block=(32, 1, 1), stream=stream)
 
     return launch
