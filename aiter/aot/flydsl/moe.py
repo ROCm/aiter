@@ -131,6 +131,11 @@ _ROW_VARIES = ("token", "kernelName1", "kernelName2")
 # Jobs of one model share most of their kernels, so one worker replays them in
 # turn; capped so no single worker trails the rest of the build.
 _JOBS_PER_WORKER = 32
+# Below that cap, runs small enough to give each worker at least this many
+# (_batches): the largest one then sets the tail. 5 keeps the cap of 32 on 96
+# workers (gfx950 496 runs on 82 workers, gfx942 80 on 14); on 305 workers a
+# cap of 32 would leave the three archs about 2.3 runs a worker.
+_BATCHES_PER_WORKER = 5
 _FP8 = ("float8_e4m3fn", "float8_e4m3fnuz")
 _FP4 = "float4_e2m1fn_x2"
 
@@ -669,7 +674,7 @@ def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
     }
 
 
-def _batches(jobs: list[dict]) -> list[list[dict]]:
+def _batches(jobs: list[dict], workers: int | None = None) -> list[list[dict]]:
     """The jobs in runs of at most ``_JOBS_PER_WORKER``, largest first. A run
     takes rows of one model (rows that differ only in their token count and
     the kernels tuned for it), neighbours by kernel name: they share kernels,
@@ -677,7 +682,11 @@ def _batches(jobs: list[dict]) -> list[list[dict]]:
     (``FlyDSLAotCache._prebuild``). A row's jobs stay together as far as they
     fit, so that a run keeps both token counts of a variant. Equal-sized runs
     are shuffled (stably) so that neighbouring runs of one model, which share
-    kernels and would wait on each other's compiles, do not start together."""
+    kernels and would wait on each other's compiles, do not start together.
+
+    Given the ``workers`` that replay them, the runs are capped lower where
+    that leaves each worker fewer than ``_BATCHES_PER_WORKER``: at the largest
+    cap that gives that many, or one job a run where none does."""
     rows: dict[tuple, list[dict]] = {}
     for job in jobs:
         rows.setdefault(tuple(job[f] for f in _ROW_KEY), []).append(job)
@@ -689,21 +698,45 @@ def _batches(jobs: list[dict]) -> list[list[dict]]:
         fields = dict(zip(_ROW_KEY, row))
         return (*model(row), *(fields[f] for f in _ROW_VARIES[::-1]))
 
-    batches: list[tuple[tuple, list[dict]]] = []
-    for row in sorted(rows, key=order):
-        row_jobs = rows[row]
-        for start in range(0, len(row_jobs), _JOBS_PER_WORKER):
-            run = row_jobs[start : start + _JOBS_PER_WORKER]
-            if (
-                batches
-                and model(batches[-1][0]) == model(row)
-                and len(batches[-1][1]) + len(run) <= _JOBS_PER_WORKER
-            ):
-                batches[-1][1].extend(run)
-            else:
-                batches.append((row, list(run)))
+    ordered = sorted(rows, key=order)
+
+    def runs(cap: int) -> list[tuple[tuple, list[dict]]]:
+        batches: list[tuple[tuple, list[dict]]] = []
+        for row in ordered:
+            row_jobs = rows[row]
+            for start in range(0, len(row_jobs), cap):
+                run = row_jobs[start : start + cap]
+                if (
+                    batches
+                    and model(batches[-1][0]) == model(row)
+                    and len(batches[-1][1]) + len(run) <= cap
+                ):
+                    batches[-1][1].extend(run)
+                else:
+                    batches.append((row, list(run)))
+        return batches
+
+    batches = runs(_JOBS_PER_WORKER)
+    if workers is not None:
+        wanted = _BATCHES_PER_WORKER * max(1, workers)
+        for cap in range(_JOBS_PER_WORKER - 1, 0, -1):
+            if len(batches) >= wanted:
+                break
+            batches = runs(cap)
     batches.sort(key=lambda b: (-len(b[1]), zlib.crc32(repr(b[0]).encode())))
     return [batch for _, batch in batches]
+
+
+def _replay_workers(num_jobs: int) -> int:
+    """The workers this arch's replay may count on: its share of the build's
+    budget, which ``run`` passes as ``AITER_MAX_JOBS`` (the pool can take more
+    of the shared slots once other archs finish), within what its pool takes."""
+    workers = get_max_workers(num_jobs)
+    try:
+        share = int(os.environ.get("AITER_MAX_JOBS") or 0)
+    except ValueError:
+        share = 0
+    return min(workers, share) if share > 0 else workers
 
 
 def _replay_arch(jobs: list[dict], arch: str) -> int:
@@ -712,7 +745,7 @@ def _replay_arch(jobs: list[dict], arch: str) -> int:
     # Only the two-stage path queries it; the gfx1250 grouped path never does.
     if not all(_is_grouped(job) for job in jobs):
         _load_host_helpers(arch, _int(jobs[0]["cu_num"]))
-    batches = _batches(jobs)
+    batches = _batches(jobs, _replay_workers(len(jobs)))
     outcomes = run_jobs_parallel(
         _replay_batch,
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],

@@ -1284,3 +1284,44 @@ def test_moe_batches_keep_the_rows_of_one_model_together():
     # is split, and no part of it joins a run it does not fit.
     assert sorted(len(batch) for batch in batches) == [4, 8, 24, cap]
     assert [len(batch) for batch in batches] == sorted(map(len, batches), reverse=True)
+
+
+def test_moe_batches_split_finer_for_more_workers(monkeypatch):
+    from aiter.aot.flydsl import moe
+
+    cap, per_worker = moe._JOBS_PER_WORKER, moe._BATCHES_PER_WORKER
+    fields = dict.fromkeys(moe._ROW_KEY, "")
+    # One model, 4 * cap rows of one job each, and a second model of one row.
+    jobs = [{**fields, "token": t, "model_dim": 4096, "m": t} for t in range(4 * cap)]
+    jobs += [{**fields, "model_dim": 7168, "m": -1}]
+
+    def check(batches):
+        assert sorted(job["m"] for batch in batches for job in batch) == sorted(
+            job["m"] for job in jobs
+        )
+        assert all(len({job["model_dim"] for job in batch}) == 1 for batch in batches)
+        return max(map(len, batches))
+
+    # Few workers: the cap holds, as without a worker count.
+    default = moe._batches(jobs)
+    assert check(default) == cap and len(default) == 5
+    assert [len(b) for b in moe._batches(jobs, 1)] == [len(b) for b in default]
+    # More: the largest cap that gives each worker per_worker runs.
+    workers = 3
+    batches = moe._batches(jobs, workers)
+    largest = max(
+        c for c in range(1, cap + 1) if -(-4 * cap // c) + 1 >= per_worker * workers
+    )
+    assert check(batches) == largest < cap
+    assert len(batches) >= per_worker * workers
+    # More than there are jobs: one job a run.
+    assert check(moe._batches(jobs, len(jobs))) == 1
+
+    # The worker count is the arch's share of the build (AITER_MAX_JOBS),
+    # within what its pool takes.
+    monkeypatch.setattr(moe, "get_max_workers", lambda n: min(n, 300))
+    monkeypatch.setenv("AITER_MAX_JOBS", "42")
+    assert moe._replay_workers(1000) == 42
+    assert moe._replay_workers(10) == 10
+    monkeypatch.delenv("AITER_MAX_JOBS")
+    assert moe._replay_workers(1000) == 300

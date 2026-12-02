@@ -82,10 +82,13 @@ need no AOT change.
   cluster launch gfx1250 builds turn on).
 - A worker replays up to 32 jobs in turn, rows of one model (rows that differ
   only in their token count and the kernels tuned for it), so the kernels
-  they share compile once. A worker also traces a kernel once: it launches an
-  AOT cache entry it did not build a single time, to see that the entry is
-  the kernel the request traces to, and answers its later requests from the
-  entry (`docs/flydsl_aot_cache.md`, 4.4). `AITER_FLYDSL_AOT_TIMEOUT` applies to the worker's whole batch.
+  they share compile once. Fewer where the arch's share of the budget would
+  otherwise leave its workers under 5 runs each (`moe._BATCHES_PER_WORKER`),
+  since the largest run sets the stage's tail. A worker also traces a kernel
+  once: it launches an AOT cache entry it did not build a single time, to see
+  that the entry is the kernel the request traces to, and answers its later
+  requests from the entry (`docs/flydsl_aot_cache.md`, 4.4).
+  `AITER_FLYDSL_AOT_TIMEOUT` applies to the worker's whole batch.
 - `--check` compiles nothing and fails on any kernel the replay would need but
   the cache lacks; it is the CPU-side counterpart of the step-2 test below.
 
