@@ -533,6 +533,12 @@ aiter.aot.flydsl.gemm` on two tuned CSVs: 20 a8w8 mxfp8 rows (bmm split-K
 Runtime on gfx950 hardware is still to be checked. gfx1250 mxfp8 kernels are
 not converted.
 
+The K=128 MXFP8 sweep uses the native cached launcher on this branch. Its
+GEMM replay covers dense BF16 and FP16, row-strided BF16, and A-preshuffle
+in both output dtypes. Dense BF16 selects the sweep; the other variants
+fall back through public dispatch to generic GEMM. The native specialization
+key includes device, N, M tile, wave count, N sweep length, and M divisibility.
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:

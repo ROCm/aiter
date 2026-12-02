@@ -31,6 +31,22 @@ BLOCK_K = 128
 MX32_BLOCK_K = 32
 _BLOCK_N = 128
 WMMA_NAME_PREFIX = "flydsl_mxfp8_128_bpreshuffle_wmma"
+SWEEP_WMMA_NAME_PREFIX = "flydsl_mxfp8_128_bpreshuffle_sweep_wmma"
+K128_SWEEP_NAME = SWEEP_WMMA_NAME_PREFIX + "_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12"
+_K128_GENERIC_NAME = WMMA_NAME_PREFIX + "_t256x128x128_mw4_nw1_nb2_sk1_cm1_cn1"
+_K128_LEGACY_SUFFIXES = (
+    "_t512x128x128_mw8_nw1_nb2_sk1_cm1_cn1_ps12",
+    "_t256x128x128_mw8_nw1_nb3_sk1_cm1_cn1_ps24",
+)
+_K128_LEGACY_NAMES = {
+    WMMA_NAME_PREFIX + s: K128_SWEEP_NAME for s in _K128_LEGACY_SUFFIXES
+}
+_K128_LEGACY_NAMES.update(
+    {
+        WMMA_NAME_PREFIX + s.replace("_ps", "_apre_ps"): _K128_GENERIC_NAME + "_apre"
+        for s in _K128_LEGACY_SUFFIXES
+    }
+)
 COMPUTE_WMMA_NAME_PREFIX = "flydsl_mxfp8_128_bpreshuffle_compute_wmma"
 MX32_WMMA_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_wmma"
 MX32_COMPUTE_WMMA_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
@@ -103,6 +119,13 @@ def fused_splitk_partial_shape(M, N, tile_m, tile_n, split_k):
         tile_m - tile_m // split_k if split_k == 2 else tile_m,
         tile_n,
     )
+
+
+@functools.cache
+def _k128_sweep_launcher():
+    from .kernels.gemm_a8w8_k128_sweep_gfx1250 import launch_k128_sweep
+
+    return launch_k128_sweep
 
 
 def _lazy_import():
@@ -625,6 +648,9 @@ _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
 _COMPUTE_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(COMPUTE_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
 )
+_SWEEP_KERNEL_NAME_RE = re.compile(
+    rf"^{re.escape(SWEEP_WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}"
+)
 _MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(MX32_WMMA_NAME_PREFIX)}_{MX32_NAME_SUFFIX_RE}"
 )
@@ -656,9 +682,29 @@ def _parse_name(match):
 
 
 def parse_wmma_kernel_name(name: str):
-    """Parse a generic or compute-bound mxfp8_128 kernelName."""
+    """Parse a generic, compute-bound or K128 sweep kernelName."""
+    name = _K128_LEGACY_NAMES.get(name, name)
     return _parse_name(
-        _COMPUTE_KERNEL_NAME_RE.fullmatch(name) or _KERNEL_NAME_RE.fullmatch(name)
+        _COMPUTE_KERNEL_NAME_RE.fullmatch(name)
+        or _SWEEP_KERNEL_NAME_RE.fullmatch(name)
+        or _KERNEL_NAME_RE.fullmatch(name)
+    )
+
+
+def is_k128_sweep_kernel_name(name: str) -> bool:
+    return (
+        _SWEEP_KERNEL_NAME_RE.fullmatch(_K128_LEGACY_NAMES.get(name, name)) is not None
+    )
+
+
+def k128_sweep_tile_supported(
+    tile_m: int, m_warp: int, persistent_n_tiles: int
+) -> bool:
+    return (
+        m_warp in (1, 2, 4, 8)
+        and 16 * m_warp <= tile_m <= 64 * m_warp
+        and tile_m % (16 * m_warp) == 0
+        and 1 <= persistent_n_tiles <= 12
     )
 
 
@@ -725,6 +771,57 @@ def _resolved_wmma_config(
     return tuple(cfg.items())
 
 
+def _try_run_k128_sweep(
+    XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, Out: Tensor, cfg: dict
+) -> bool:
+    """Launch the dense BF16 path when the operand layout fits the sweep."""
+    from aiter.utility import dtypes
+
+    from .kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        data_ptr,
+        ptr_arg,
+    )
+
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    if (
+        min(m, n) <= 0
+        or k != BLOCK_K
+        or n % _BLOCK_N
+        or WQ.shape[1] != k
+        or XQ.dtype != dtypes.fp8
+        or WQ.dtype != dtypes.fp8
+        or Out.dtype != torch.bfloat16
+        or x_scale.shape != (m, 1)
+        or w_scale.shape != (n // _BLOCK_N, 1)
+        or x_scale.dtype != dtypes.fp8_e8m0
+        or w_scale.dtype != dtypes.fp8_e8m0
+    ):
+        return False
+
+    tensors = (Out, XQ, WQ, x_scale, w_scale)
+    for tensor in tensors:
+        # FakeTensor pointers are zero during AOT replay. Their base allocations
+        # are aligned, so the storage offset supplies the alignment check.
+        address = data_ptr(tensor) or tensor.storage_offset() * tensor.element_size()
+        if not tensor.is_contiguous() or address % 16:
+            return False
+
+    tile_m = cfg["tile_m"]
+    spec = (n, tile_m, cfg["m_warp"], cfg["persistent_n_tiles"], m % tile_m == 0)
+    _run_compiled(
+        _k128_sweep_launcher(),
+        *(ptr_arg(tensor) for tensor in tensors),
+        m,
+        current_stream_arg(XQ.device),
+        *spec,
+        specialization_key=(XQ.device, *spec),
+    )
+    return True
+
+
 def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -736,10 +833,22 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
     allow_cluster_m_fallback: bool = True,
 ) -> Tensor:
     """Decode a tuned kernelName and dispatch its internal implementation."""
-    # Out always carries true M; a preshuffled XQ may include one pad row.
+    # Out carries true M even when the tuned row was found at a padded M.
+    sweep = is_k128_sweep_kernel_name(kernel_name)
+    if sweep:
+        if XQ.ndim != 2 or WQ.ndim != 2 or Out.ndim != 2:
+            raise ValueError("K128 sweep expects X[M,K], W[N,K] and Out[M,N]")
+        m = Out.shape[0] if a_is_preshuffled else XQ.shape[0]
+        if Out.shape != (m, WQ.shape[0]):
+            raise ValueError("K128 sweep output shape does not match the operands")
+        if XQ.device.type != "cuda" or any(
+            t.device != XQ.device for t in (WQ, x_scale, w_scale, Out)
+        ):
+            raise ValueError("K128 sweep operands must be on the same GPU")
+
     cfg = dict(
         _resolved_wmma_config(
-            kernel_name, Out.shape[0], allow_cluster_m_fallback, False
+            kernel_name, Out.shape[0], allow_cluster_m_fallback and not sweep, False
         )
     )
     if cfg["a_preshuffle"] and not a_is_preshuffled:
@@ -751,6 +860,45 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
             "Feed it shuffle_mxfp8fp4_a(A) and pass a_is_preshuffled=True, or "
             "call gemm_a8w8_blockscale_abpreshuffle, to opt in."
         )
+    if sweep:
+        if (
+            not k128_sweep_tile_supported(
+                cfg["tile_m"], cfg["m_warp"], cfg["persistent_n_tiles"]
+            )
+            or (cfg["tile_n"], cfg["tile_k"], cfg["num_buffers"])
+            != (_BLOCK_N, BLOCK_K, 2)
+            or (cfg["n_warp"], cfg["split_k"], cfg["cluster_m"], cfg["cluster_n"])
+            != (1, 1, 1, 1)
+            or cfg["fused_splitk"]
+            or cfg["c_pad"] >= 0
+            or cfg["quad_early"]
+            or cfg["no_loop_cbar"]
+        ):
+            raise ValueError(f"[FlyDSL gfx1250] unsupported K128 sweep: {kernel_name}")
+
+        if not a_is_preshuffled and _try_run_k128_sweep(
+            XQ, WQ, x_scale, w_scale, Out, cfg
+        ):
+            return Out
+        # A row also serves valid FP16, A-preshuffled and strided-output calls.
+        kernel_name = _K128_GENERIC_NAME + ("_apre" if a_is_preshuffled else "")
+        cfg = dict(
+            _resolved_wmma_config(
+                kernel_name, Out.shape[0], allow_cluster_m_fallback, False
+            )
+        )
+    # The 2-D kernel takes row pitches for A and C, and no stride for the
+    # preshuffled weight or its scales. Reject views it cannot address.
+    if Out.ndim == 2 and (
+        Out.stride(1) != 1 or (Out.size(0) > 1 and Out.stride(0) < Out.size(1))
+    ):
+        raise ValueError("gfx1250 MXFP8 output needs non-overlapping, contiguous rows")
+    if XQ.ndim == 2 and XQ.stride(1) != 1:
+        raise ValueError("gfx1250 MXFP8 A needs contiguous rows")
+    if not WQ.is_contiguous() or not w_scale.is_contiguous():
+        raise ValueError("gfx1250 MXFP8 preshuffled weight and w_scale must be dense")
+    if not x_scale.is_contiguous() and x_scale.stride(0) != 1:
+        raise ValueError("gfx1250 MXFP8 x_scale must use M-contiguous storage")
     return _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         XQ,
         WQ,
