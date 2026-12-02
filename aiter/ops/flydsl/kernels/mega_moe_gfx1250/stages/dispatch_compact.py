@@ -74,25 +74,11 @@ def _env_int(name: str) -> int | None:
     return int(v)
 
 
-def _compact_gemm_tiles(
-    config: "MegaMoEConfig", recv_bound: int | None = None
-) -> tuple[int, int, int, int]:
-    """``(tile_m, tile_m2, m_warp2, a2_preshuffled)`` fused_moe resolves for
-    this recv bound, before it clamps both tiles to the plan alignment.
-
-    Same precedence as ``grouped_gemm_gfx1250_a8w4``: the grouped-GEMM CSV row
-    for ``_get_padded_m(recv_bound)`` (64 / 64 / 1 when it misses), then
-    ``AITER_TDM_TILE_M{,2}`` and ``AITER_TDM_M_WARP{,2}``, the stage-2 value
-    following the stage-1 one when only that is set. The stage-1 kernel's
-    verdict and its launcher key are computed from this, so it has to name the
-    tiles GEMM1 later receives; the GEMM1 hook rejects a launch where it does not.
-
-    ``a2_preshuffled``: the row's ``a_preshuffle`` (or
-    ``AITER_GROUPED_A4W4_A_PRESHUFFLE``) on the fp4 wire, which on the compact
-    dispatch packs GEMM1's quant output for GEMM2.
-    """
+def _compact_row(config: "MegaMoEConfig", recv_bound: int | None = None):
+    """The grouped-GEMM row fused_moe resolves for this recv bound: the CSV row
+    for ``_get_padded_m(recv_bound)`` (EP scatter fused, topk -1), or the S1F
+    prefill configuration when one applies; None when neither does."""
     from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        _as_int,
         _find_grouped_config,
         _get_padded_m,
     )
@@ -128,8 +114,43 @@ def _compact_gemm_tiles(
         stage1_fused=config.stage1_fused,
         activation=config.recipe.compute.activation,
     )
-    if tuned is not None:
-        row = tuned
+    return row if tuned is None else tuned
+
+
+def _compact_g1_tdm(config: "MegaMoEConfig", recv_bound: int) -> tuple[int, int]:
+    """``(tdm_b_th, tdm_as_in_prologue)`` that fused_moe passes the stage-1
+    kernel's GEMM1 for this recv bound: the resolved row's, 0, 0 without one."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _as_int
+
+    row = _compact_row(config, recv_bound)
+    if row is None:
+        return 0, 0
+    return (
+        _as_int(row.get("tdm_b_th"), 0),
+        int(bool(_as_int(row.get("tdm_as_in_prologue"), 0))),
+    )
+
+
+def _compact_gemm_tiles(
+    config: "MegaMoEConfig", recv_bound: int | None = None
+) -> tuple[int, int, int, int]:
+    """``(tile_m, tile_m2, m_warp2, a2_preshuffled)`` fused_moe resolves for
+    this recv bound, before it clamps both tiles to the plan alignment.
+
+    Same precedence as ``grouped_gemm_gfx1250_a8w4``: the grouped-GEMM CSV row
+    for ``_get_padded_m(recv_bound)`` (64 / 64 / 1 when it misses), then
+    ``AITER_TDM_TILE_M{,2}`` and ``AITER_TDM_M_WARP{,2}``, the stage-2 value
+    following the stage-1 one when only that is set. The stage-1 kernel's
+    verdict and its launcher key are computed from this, so it has to name the
+    tiles GEMM1 later receives; the GEMM1 hook rejects a launch where it does not.
+
+    ``a2_preshuffled``: the row's ``a_preshuffle`` (or
+    ``AITER_GROUPED_A4W4_A_PRESHUFFLE``) on the fp4 wire, which on the compact
+    dispatch packs GEMM1's quant output for GEMM2.
+    """
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _as_int
+
+    row = _compact_row(config, recv_bound)
     tile_m, m_warp = 64, 1
     tile_m2 = m_warp2 = None
     a_pre = 0
@@ -762,7 +783,12 @@ class _CompactDispatch(_Dispatch):
             steps.setdefault(int(st.align_m), st)
             if not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
-                    (int(st.align_m), int(st.quant_wmma_rep), int(st.a2_preshuffled))
+                    (
+                        int(st.align_m),
+                        int(st.quant_wmma_rep),
+                        int(st.a2_preshuffled),
+                        *_compact_g1_tdm(config, st.recv_bound),
+                    )
                 )
         max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}

@@ -362,8 +362,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, a2_preshuffled) of every step bound that
-        # runs the kernel.
+        # (align_m, quant_wmma_rep, a2_preshuffled, tdm_b_th,
+        # tdm_as_in_prologue) of every step bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -948,26 +948,36 @@ class _Stage1Fusion:
                 fx.Stream(stream),
             )
 
-        # The GEMM1 knobs the stage-1 kernel embeds. The CSV's TDM ones tune the
-        # unfused GEMM1: the tile_m 32 row's B hint and A-scale prologue ran
-        # the stage-1 kernel ~1.5 us slower (DSV4.1 Flash EP4), so it keeps its
-        # own, both off.
+        # The GEMM1 knobs the stage-1 kernel embeds: the CSV row's B TDM hint
+        # and A-scale prologue, as fused_moe passes them. The DSV4.1 Flash EP4
+        # decode rows set them for the stage-1 kernel (the 11-16 build ran
+        # _bth1 from recv 256 on and both off below).
         g1_opts = {
-            "tdm_b_th": 0,
-            "tdm_as_in_prologue": 0,
+            "tdm_b_th": int(tdm_b_th),
+            "tdm_as_in_prologue": int(bool(tdm_as_in_prologue)),
             # The placed W1's domain group; 0: not placed.
             "iod_loc": int(loc_group),
         }
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective. A step
-        # bound whose GEMM1 writes APRE A2 runs the 2x2-wave M256 variant; a
-        # bound whose CSV row has other GEMM1 knobs builds on its first eager
-        # launch.
+        # not JIT-compile there, each with its own row's GEMM1 TDM knobs. The
+        # precompile launches are collective. A step bound whose GEMM1 writes
+        # APRE A2 runs the 2x2-wave M256 variant.
         g1 = tuple(g1_opts.values())
+        loc = g1_opts["iod_loc"]
         keys = {
-            (t, int(stage1_act), q, 2 if a2 else 1, 2 if a2 else 4, int(a2), *g1)
-            for t, q, a2 in self.launch_keys
+            (
+                t,
+                int(stage1_act),
+                q,
+                2 if a2 else 1,
+                2 if a2 else 4,
+                int(a2),
+                bth,
+                asp,
+                loc,
+            )
+            for t, q, a2, bth, asp in self.launch_keys
         }
         keys.add(
             (
@@ -995,7 +1005,9 @@ class _Stage1Fusion:
                     m_warp=mw,
                     n_warp=nw,
                     a_preshuffled=apre,
-                    **g1_opts,
+                    tdm_b_th=key[6],
+                    tdm_as_in_prologue=key[7],
+                    iod_loc=key[8],
                 )
                 self.precompiled.add(key)
         launch = self._launcher(
