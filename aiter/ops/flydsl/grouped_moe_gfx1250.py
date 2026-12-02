@@ -212,7 +212,14 @@ def _find_grouped_config(
     q_dtype_w,
     quant_type,
     ep_fused: bool = False,
+    split_m: int | None = None,
 ):
+    """The tuned row for ``token_num`` (a ``_get_padded_m`` bucket).
+
+    ``split_m`` is the M before padding. A compatible row tuned at a token in
+    ``[split_m, token_num)`` splits that power-of-two bucket and serves M
+    instead of the bucket's row; the smallest such token wins.
+    """
     from aiter.jit.utils.chip_info import get_cu_num
 
     keys = {
@@ -267,14 +274,19 @@ def _find_grouped_config(
 
     max_token = 0
 
-    def _matches(row, *, require_cu_num: bool):
-        nonlocal max_token
+    def _compatible(row, *, require_cu_num: bool):
         for k, v in keys.items():
             if k == "token" or (k == "cu_num" and not require_cu_num):
                 continue
             cell = _cell(row, k)
             if cell and cell != v:
                 return False
+        return True
+
+    def _matches(row, *, require_cu_num: bool):
+        nonlocal max_token
+        if not _compatible(row, require_cu_num=require_cu_num):
+            return False
         token = _cell(row, "token")
         if token.isdigit():
             max_token = max(max_token, int(token))
@@ -285,6 +297,21 @@ def _find_grouped_config(
         if not matches:
             matches = [row for row in rows if _matches(row, require_cu_num=False)]
         return matches
+
+    if split_m is not None and 0 < int(split_m) < int(token_num):
+        # Same cu_num preference as _find_matches: relaxed only when the
+        # shape has no row for this cu_num at all.
+        shape_rows = [r for r in rows if _compatible(r, require_cu_num=True)]
+        if not shape_rows:
+            shape_rows = [r for r in rows if _compatible(r, require_cu_num=False)]
+        splits = sorted(
+            int(t)
+            for r in shape_rows
+            if (t := _cell(r, "token")).isdigit()
+            and int(split_m) <= int(t) < int(token_num)
+        )
+        if splits:
+            keys["token"] = str(splits[0])
 
     matches = _find_matches()
     if not matches and 0 < max_token < token_num:
@@ -826,6 +853,9 @@ def _grouped_a8w4_tdm_moe(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     a1_scale=None,
+    post_gemm2_rms_weight: torch.Tensor | None = None,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     herd_topk=0,
     herd_routed_scaling_factor=1.0,
     output=None,
@@ -1201,6 +1231,7 @@ def _grouped_a8w4_tdm_moe(
                 int(stage2_scatter.max_tokens_per_rank) * int(topk)
             ),
             "ep_row_map": ep_rowmap,
+            "post_gemm2_rmsnorm": post_gemm2_rms_weight is not None,
         }
         if enable_ep_scatter
         else {}
@@ -1760,10 +1791,29 @@ def _grouped_a8w4_tdm_moe(
         )
 
     if enable_ep_scatter:
-        # GEMM2 already P2P-wrote every route-weighted result into the peers'
-        # combine buffers, so this only satisfies the custom-op's return contract;
+        # GEMM2 already P2P-wrote every route result into the peers' combine
+        # buffers, so this only satisfies the custom-op's return contract;
         # MegaMoE ignores its contents and consumes comb_inp instead.
         return torch.empty((token_num, model_dim), dtype=dtype, device=device)
+
+    if post_gemm2_rms_weight is not None:
+        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import rmsnorm_flydsl_out
+
+        if topids_to_rows is None:
+            raise NotImplementedError(
+                "post-GEMM2 RMSNorm needs the route -> row map on this path"
+            )
+
+        grouped_rows = grouped_out.view(-1, model_dim)
+        rmsnorm_flydsl_out(
+            grouped_rows,  # norm in place
+            grouped_rows,
+            post_gemm2_rms_weight,
+            float(post_gemm2_rms_eps),
+            zero_centered=post_gemm2_rms_zero_centered,
+            row_map=topids_to_rows,
+            num_valid_tokens=_ep_nvt if _is_ep else None,
+        )
 
     moe_out = (
         torch.empty((token_num, model_dim), dtype=dtype, device=device)
@@ -1844,6 +1894,9 @@ def grouped_gemm_gfx1250_a8w4(
     situ_linear_beta: float = 1.0,
     stage2_scatter: Stage2ScatterContext | None = None,
     a1_scale: torch.Tensor | None = None,
+    post_gemm2_rms_weight: torch.Tensor | None = None,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     herd_topk: int = 0,
     herd_routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
@@ -1999,6 +2052,9 @@ def grouped_gemm_gfx1250_a8w4(
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
         topk = herd_topk
     _csv_tokens = token_num
+    # Only the compact recv bound splits a bucket: it takes a few values per
+    # run, while a per-call token count would key the lookup cache on every M.
+    _split_m = None
     if _cctx is not None and getattr(_cctx, "compact_layout", False):
         # Dummy topk_ids are (1, topk) so fused_moe does not treat compact_cap
         # as the token count. CSV still keys off the recv-token bucket -- this
@@ -2008,6 +2064,7 @@ def grouped_gemm_gfx1250_a8w4(
         _csv_tokens = int(getattr(_cctx, "compact_recv_bound", 0) or 0) or (
             int(_cctx.max_tokens_per_rank) * int(_cctx.world_size)
         )
+        _split_m = _csv_tokens
     if token_num == 0:
         # No tokens to compute (common in EP when a rank receives 0 dispatched
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
@@ -2019,6 +2076,7 @@ def grouped_gemm_gfx1250_a8w4(
     num_buffers = 2
     cfg_row = _find_grouped_config(
         token_num=_get_padded_m(_csv_tokens),
+        split_m=_split_m,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,
@@ -2214,6 +2272,9 @@ def grouped_gemm_gfx1250_a8w4(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             a1_scale=a1_scale,
+            post_gemm2_rms_weight=post_gemm2_rms_weight,
+            post_gemm2_rms_eps=post_gemm2_rms_eps,
+            post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
             herd_topk=herd_topk,
             herd_routed_scaling_factor=herd_routed_scaling_factor,
             output=output,
@@ -2284,7 +2345,8 @@ def _get_compiled_contiguous_psum_remap():
         build_moe_contiguous_psum_remap_module,
     )
 
-    return build_moe_contiguous_psum_remap_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_contiguous_psum_remap_module.lazy()
 
 
 @functools.cache
@@ -2294,7 +2356,8 @@ def _get_compiled_route_psum_fused():
         build_moe_route_psum_fused_module,
     )
 
-    return build_moe_route_psum_fused_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_route_psum_fused_module.lazy()
 
 
 # One workgroup handles every route. NUMEL is advisory -- the route sweep is
@@ -2815,7 +2878,8 @@ def _get_compiled_scatter_preshuffle_scale(
         build_moe_scatter_copy_preshuffle_scale_module,
     )
 
-    return build_moe_scatter_copy_preshuffle_scale_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_scatter_copy_preshuffle_scale_module.lazy(
         row_bytes, wmma_rep, scale_k_per_tile, gather=gather
     )
 

@@ -32,6 +32,9 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
     flydsl_k1_combine_norm_down,
 )
 
+# Candidate configs are not worth keeping in the FlyDSL AOT cache.
+os.environ.setdefault("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+
 HC, HS, LOWRANK = 4, 2560, 320
 HIDDEN = HC * HS
 EPS = 1e-6

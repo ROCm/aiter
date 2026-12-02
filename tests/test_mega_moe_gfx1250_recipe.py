@@ -532,6 +532,7 @@ def test_shared_uses_s1f_eligibility(s1f, use_shared, recv_bound):
     )
     mega = MM.MegaMoEGfx1250.__new__(MM.MegaMoEGfx1250)
     mega._config = types.SimpleNamespace(max_recv=4096)
+    mega.recipe = types.SimpleNamespace(post_expert_norm=False)
     mega._check_inputs = lambda *args: None
     mega._ep = types.SimpleNamespace(
         _dispatch=compact,
