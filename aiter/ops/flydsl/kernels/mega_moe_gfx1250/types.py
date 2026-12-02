@@ -84,6 +84,10 @@ class Stage2ScatterContext:
     world_size: int
     source_token_map: torch.Tensor
     compact_layout: bool = False
+    # Compact dispatch shipped one row per token per peer. The grouped GEMM
+    # scatters those rows into expert order before GEMM1, then clears this flag
+    # so GEMM1 does a contiguous load.
+    compact_row_gather: bool = False
     compact_masked_m: torch.Tensor | None = None
     compact_psum: torch.Tensor | None = None
     compact_ep_rowmap: torch.Tensor | None = None
@@ -104,6 +108,8 @@ class Stage2ScatterContext:
     # gemm2 epilogue quantize per 1x32 e8m0 before the P2P write and have
     # ep_combine_fused dequantize on the way out.
     combine_quant_bits: int = 0
+    # The combine applies the norm and route weights, so GEMM2 scatters unweighted rows.
+    post_norm_combine: bool = False
     # S1F (AITER_MEGA_S1F=1): a stand-in for the GEMM1 launch with the
     # signature of ``flydsl_grouped_gemm_a8w4_masked``; it runs the fused
     # dispatch + GEMM1 stage-1 kernel instead. None keeps the default GEMM1.
@@ -114,6 +120,8 @@ class Stage2ScatterContext:
             raise ValueError(
                 f"combine_quant_bits must be 0, 8 or 4, got {self.combine_quant_bits}"
             )
+        if self.compact_row_gather and not self.compact_layout:
+            raise ValueError("compact_row_gather requires compact_layout")
         if self.arena_handle < 0:
             raise ValueError("arena_handle must be non-negative")
         if self.combine_input_offset < 0:
