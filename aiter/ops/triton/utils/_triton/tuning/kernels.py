@@ -376,6 +376,7 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
 @kernel(
     "GEMM-A16W16",
     gluon_archs=(
+        "gfx950",
         "gfx1250",
         "gfx1250-strict",
     ),
@@ -384,15 +385,23 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
         "gfx1250-strict",
     ),
     gluon_ignored_keys=("persistent",),
+    # gfx950 gluon spells its keys BLOCK_SIZE_*: its tiles are below 16 rows
+    gluon_candidates={
+        "BLOCK_SIZE_M": [1, 2, 4, 8],
+        "BLOCK_SIZE_N": [1, 2, 4, 8, 16],
+        "BLOCK_SIZE_K": [8, 16, 32, 64, 128],
+    },
 )
 def gemm_a16w16(shape, backend):
     import torch
 
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16 as gemm
+    from aiter.ops.triton.utils._triton import arch_info
     from op_tests.triton_tests.gemm.basic.test_gemm_a16w16 import (
         generate_gemm_a16w16_inputs,
     )
 
+    arch = arch_info.get_arch()
     M, N, K = shape["M"], shape["N"], shape["K"]
     x, w, bias, _, y = generate_gemm_a16w16_inputs(
         M, N, K, torch.bfloat16, output=True, bias=True
@@ -408,6 +417,24 @@ def gemm_a16w16(shape, backend):
     def should_skip(config):
         if backend != "gluon":
             return False
+        if arch == "gfx950":  # the small-M kernel: no LDS stage, tiles below 16 rows
+            block_m, block_n = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+            block_k, num_warps = config["BLOCK_SIZE_K"], config["num_warps"]
+            if config["kernel_type"] == "compute_bound":
+                if block_m not in (4, 8) or block_n % block_m:
+                    return True  # 4 K stripes in one 16- or 32-row MFMA tile
+                if block_k % (32 if block_m == 4 else 16):
+                    return True
+                k_step = num_warps * 4 * block_k
+            else:  # bandwidth_bound: 64 lanes, each with one K slice
+                if block_n % num_warps:
+                    return True
+                if block_m * block_n // num_warps * block_k > 512:
+                    return True  # one lane would hold over 512 products per step
+                k_step = 64 * block_k
+            if K % k_step or N % block_n:
+                return True
+            return config["NUM_BUFFERS"] > K // k_step
         block_k = config["BLOCK_K"]
         num_buffers = config.get("NUM_BUFFERS", 2)
         k_tiles = cdiv(K, block_k)
