@@ -27,6 +27,8 @@ from aiter.tuning.moe.backends.common import _is_tune_excluded_kernel
 from aiter.tuning.moe.inputs import generate_data_2stages
 from aiter.tuning.moe.reference import run_torch_moe_stage1, run_torch_moe_stage2
 
+# Side effect of import: puts the codegen directory on sys.path so that
+# gemm_moe_ck2stages_common imports by its bare name.
 sys.path.insert(0, f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/")
 from gemm_moe_ck2stages_common import (
     ACT_OP_MAP,
