@@ -924,6 +924,7 @@ def _clear_dispatch_caches():
         fhmoe,
         mxfp8,
     )
+    from moe_dispatch.differential import forget_untuned_reports
 
     fm.get_2stage_cfgs.cache_clear()
     paths = (
@@ -945,6 +946,7 @@ def _clear_dispatch_caches():
     for module in (legacy_fhmoe, fhmoe):
         module._supports_dsv4_i384_fhmoe_config.cache_clear()
         module._supports_mxfp8_fhmoe_config.cache_clear()
+    forget_untuned_reports()
 
 
 def _raised(fn):
