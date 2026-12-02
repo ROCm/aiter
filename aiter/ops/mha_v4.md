@@ -24,7 +24,9 @@ dispatch metadata. Unsupported recipes fail instead of falling back to another a
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
-- No backward, dropout, RNG state, BSHD causal mask, or separate Q and K document lengths yet.
+- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
+  and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
+- No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
 same V packing and scale modes, and every Sol-Attn row uses that packing too.
@@ -154,6 +156,28 @@ walk inside the one launch on rows declaring `kv_range`, and the slices are merg
 like the dense key ranges; a slice keeps at least 256 keys of the longest document's walk. The
 partials are FP32. On a row declaring `pair_split`, a causal pair's 2-5 slices run on one more
 work-group than slices when that fits the device's CUs, which the launcher passes in.
+
+Pass `causal` without `cu_seqlens` to mask BSHD operands:
+
+```python
+output = mha_v4(
+    query,  # [batch, Sq, Hq, 256]
+    key,  # [batch, Sk, Hkv, 256]
+    value,
+    *(AttentionFormat.MXFP4,) * 3,
+    causal=True,
+    causal_block=1,  # tokens per block; a query sees all of its own block
+    kv_splits="auto",
+)
+```
+
+The mask is aligned to the bottom right, as flash-attn's: the queries are the last `Sq` positions
+of the keys (of each batch's `seqlens_k`, when given), so query `i` stands at key position
+`p = i + Sk - Sq` and sees keys `[0, (p // causal_block + 1) * causal_block)`. A query before the
+first key outputs 0 with an LSE of `-inf`. The manifest's `mode` 0 rows with `mask` 1 serve it.
+They start their heaviest query tiles first, and `kv_splits` slices each work-group's key walk
+inside the one launch on rows declaring `kv_range`: the operands are packed per tile, so key
+ranges cannot be folded into the batch as for the per-tensor recipes. The partials are BF16.
 
 ## Packed Layouts
 
