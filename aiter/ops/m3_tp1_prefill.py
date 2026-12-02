@@ -44,17 +44,23 @@ NORM_FOLD_H = _ADD3 | _HOUT  # bf16(x * 2 + s_add) -> out_bf16
 NORM_RED4_FOLD_H = _RED4 | _ADD3 | _HOUT  # top-4 sum, then as NORM_FOLD_H
 
 
+def _runtime_gfx() -> str:
+    """The live arch, or why none was detected (no GPU, or an arch outside GFX_MAP)."""
+    try:
+        return get_gfx_runtime()
+    except (RuntimeError, KeyError) as e:
+        return f"no supported GPU ({e})"
+
+
 def is_supported() -> bool:
     """True when this device runs these kernels (False on a host without a GPU)."""
-    try:
-        return get_gfx_runtime() == "gfx950"
-    except RuntimeError:
-        return False
+    return _runtime_gfx() == "gfx950"
 
 
 def _require_gfx950(what: str) -> None:
-    if not is_supported():
-        raise RuntimeError(f"{what} requires gfx950, got {get_gfx_runtime()}")
+    gfx = _runtime_gfx()
+    if gfx != "gfx950":
+        raise RuntimeError(f"{what} requires gfx950, got {gfx}")
 
 
 @compile_ops("module_m3_tp1_norm", fc_name="m3_tp1_norm_mx", develop=True)

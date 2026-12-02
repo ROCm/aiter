@@ -281,8 +281,10 @@ if "mx8" in part:
     cases = product(mx8_ms, (3072, 6144, 8192, 12288), mx8_modes, (False, True))
     tables["mx8_quant"] = pd.DataFrame(test_mx8_quant(*c) for c in cases)
 if "perf" in part:
-    big = (8192, 16384)
-    tables["norm_mx timing"] = pd.DataFrame(perf_norm(n, m) for m in big for n in NAMES)
+    perf_ms = (1, 37, 256, 1024, 8192, 16384)  # short prefill chunks too
+    tables["norm_mx timing"] = pd.DataFrame(
+        perf_norm(n, m) for m in perf_ms for n in NAMES
+    )
     mk = ((8192, 3072), (8192, 6144), (8192, 8192), (16384, 6144))
     tables["mx8_quant timing"] = pd.DataFrame(perf_mx8_quant(m, k) for m, k in mk)
 for title, df in tables.items():
