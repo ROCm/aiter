@@ -17,8 +17,11 @@ by cache tuning on finalists. The pruned pass rounds M up to a tile height
 between 16 and 128 and probes height 64 at M=128 outside the gate/up profile.
 It uses N tiles of at least 32 and block widths of 64 to 256 columns when
 the shape supports them. At stage K=64, it tries unrolls 1 and 2 by default.
-The strategy pass uses one M wave group and traversal width 1. The cache
-pass sweeps the bounded traversal widths for the fastest eligible finalist.
+For A placement it uses LDS at M tile height 128 and limits LDS to stages
+16 and 32 for M tiles of height 16 or 32.
+The strategy pass uses one cooperative wave along M, one M wave group,
+and traversal width 1. The cache pass sweeps the bounded traversal widths
+for the fastest eligible finalist.
 Use --space to probe other layouts and schedules. --continue-from imports
 a previous CSV when continuing into a different output file. Progress
 requires tqdm in the tuning environment. --output accepts a selector JSON
@@ -246,6 +249,8 @@ def _pruned_strategies(shape, axes):
     geometry.update(
         {name: values for name, values in profile.items() if name in geometry}
     )
+    if "waves_per_group_m" not in axes:
+        geometry["waves_per_group_m"] = (1,)
     for field, extent in zip(("group_tile_m", "group_tile_n", "stage_k"), shape):
         cap = max(16, 1 << (extent - 1).bit_length())
         geometry[field] = tuple(tile for tile in geometry[field] if tile <= cap)
@@ -381,6 +386,19 @@ def _pruned_phases(shape, history, args, identity):
             if config.group_tile_n >= 32
             and 64 <= config.group_tile_n * config.wave_groups_n <= 256
         ] or strategies
+    if "left_in_registers" not in args.axes:
+        strategies = [
+            config
+            for config in strategies
+            if not (
+                (config.left_in_registers and config.group_tile_m >= 128)
+                or (
+                    not config.left_in_registers
+                    and config.group_tile_m <= 32
+                    and config.stage_k > 32
+                )
+            )
+        ] or strategies
     if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
         incumbent = gemm.select_mxfp4_w4a16_config(
             identity["gfx"], *shape, int(identity["cu_count"])
@@ -404,11 +422,15 @@ def _pruned_phases(shape, history, args, identity):
         strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
     deferred = []
     if not args.axes:
-        # An incumbent from a previous sweep may use grouped traversal.
+        # Preserve incumbents outside the default M wave and traversal grid.
         deferred = [
             config
             for config in strategies
-            if config.traversal_group_m != 1 or config.wave_groups_m != 1
+            if (
+                config.traversal_group_m != 1
+                or config.waves_per_group_m != 1
+                or config.wave_groups_m != 1
+            )
         ]
     if deferred:
         strategies = [config for config in strategies if config not in deferred]
