@@ -153,12 +153,26 @@ def resolve_installed(spec, shape, backend, cu_num=_DEVICE_CU):
 
 def installed_baseline(spec, shape, backend, keys, cu_num=None):
     """The installed config of the tree a sweep installs into (cu_num as in resolve_installed)
-    -> (config with only the family's keys, is_tuned, dropped keys, explicit). explicit: the
+    -> (config to time, is_tuned, dropped keys, explicit). explicit: the
     launch must pass this config, because the wrapper's config=None path reads another tree on
     this device, or keys had to be dropped."""
+    from space import SEARCH_SPACE
+
     installed, is_tuned = resolve_installed(spec, shape, backend, cu_num=cu_num)
+    kernel_type = installed.get("kernel_type")
+    swept_types = SEARCH_SPACE["kernel_type"]
+    if backend == "gluon":
+        swept_types = spec.gluon_candidates.get("kernel_type", swept_types)
+    # A type outside the sweep may have a different config schema.
+    if kernel_type is not None and kernel_type not in swept_types:
+        return (
+            installed,
+            is_tuned,
+            [],
+            installed != resolve_installed(spec, shape, backend)[0],
+        )
     config = {k: v for k, v in installed.items() if k in keys}
-    dropped = sorted(k for k in installed if k not in keys)
+    dropped = sorted(installed.keys() - config.keys())
     explicit = bool(dropped) or installed != resolve_installed(spec, shape, backend)[0]
     return config, is_tuned, dropped, explicit
 
