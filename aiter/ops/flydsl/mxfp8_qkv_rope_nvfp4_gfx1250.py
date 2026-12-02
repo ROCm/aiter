@@ -65,6 +65,16 @@ _CHAIN_ROWS = {
         (96, (96, 2, 4, 6, 1, 2, 2, 2, 1, 1)),
         (128, (64, 2, 4, 4, 1, 2, 2, 2, 1, 1)),
     ],
+    # MiniMax-M3.1 TP1 under DP attention (64 q / 4 kv / 4 index-q heads, 77 heads):
+    # the op test's sweep against the tuned GEMM + fused_qknorm_idxrqknorm (hipgraph
+    # of rotated cold calls, events): -1.9..-2.6 us to 32 rows, -1.0..-1.2 at 40-48.
+    # Past 48 rows every head cluster re-reads the activation and the unfused chain
+    # is faster (+1.3 us at 56 rows, +9 at 104-128).
+    (64, 4, 4, K_DIM): [
+        (16, (16, 4, 4, 4, 1, 2, 2, 1, 1, 0)),
+        (32, (32, 1, 3, 8, 1, 2, 2, 1, 1, 0)),
+        (48, (48, 1, 3, 8, 1, 2, 2, 1, 1, 0)),
+    ],
 }
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)
 
