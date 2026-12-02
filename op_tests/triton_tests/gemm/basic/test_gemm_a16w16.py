@@ -494,3 +494,29 @@ def test_gemm_a16_w16_gluon_compute_bound_is_scheduled(M, K, monkeypatch, tmp_pa
     assert llir and amdgcn, f"the kernel did not compile into {tmp_path}"
     assert all("llvm.amdgcn.sched.barrier" in f.read_text() for f in llir)
     assert all("sched_barrier" in f.read_text() for f in amdgcn)
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_gemm_a16_w16_gluon_tile_span_2gib(over):
+    """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
+    under 2 GiB gives the right result, and just over 2 GiB the wrapper raises ValueError.
+    """
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if "gfx950" not in (get_arch() or ""):
+        pytest.skip("only the gfx950 kernel has this limit")
+    M = N = K = 256
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    # 255 row strides and one row of 256 BF16 elements: just under or over 2 GiB.
+    row_stride = (2**30 - 256) // (M - 1) // 8 * 8 + (8 if over else 0)
+    x = torch.empty_strided(
+        (M, K), (row_stride, 1), dtype=torch.bfloat16, device="cuda"
+    )
+    x.copy_(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"))
+    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
+    if over:
+        with pytest.raises(ValueError, match="spans more than 2 GiB"):
+            gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
+    else:
+        out = gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
+        torch.testing.assert_close(out, _gluon_ref(x, w, None), atol=1e-1, rtol=1e-2)

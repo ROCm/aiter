@@ -205,6 +205,10 @@ def _gemm_a16w16_routed(
 
 def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation=None):
     """Why the gfx950 Gluon kernel cannot run the problem, or None if it can."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+        TILE_SIDES,
+    )
+
     if activation:
         return "no activation support yet"
     if M < 1 or N % 8:
@@ -216,6 +220,13 @@ def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation
             return f"{name} must be row-major with a row stride that is a multiple of 8"
     if x is not None and w is not None and x.dtype != w.dtype:
         return f"x and w must have the same dtype (got {x.dtype} and {w.dtype})"
+    # The kernel adds 32-bit byte offsets in a tile to a 64-bit tile pointer.
+    tile = max(TILE_SIDES)
+    for name, t, row_stride in (("x", x, K), ("w", w, K), ("y", y, N)):
+        size = 2 if t is None else t.element_size()
+        row_stride = row_stride if t is None else t.stride(0)
+        if ((tile - 1) * row_stride + tile) * size > 2**31:
+            return f"a {tile}-row tile of {name} spans more than 2 GiB"
     return None
 
 
@@ -241,6 +252,8 @@ def _gemm_a16w16_gluon_gfx950(
     if skip_reduce:
         raise ValueError("gfx950 gluon a16w16: there is no split-K (skip_reduce)")
     BLOCK_M, BLOCK_N, BLOCK_K = config["BLOCK_M"], config["BLOCK_N"], config["BLOCK_K"]
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x.device)
     reason = _gluon_gfx950_unsupported_reason(M, N, K, x, w, y, activation)
     if BLOCK_M not in TILE_SIDES or BLOCK_N not in TILE_SIDES:
         reason = f"BLOCK_M and BLOCK_N must be in {TILE_SIDES}"
@@ -257,8 +270,6 @@ def _gemm_a16w16_gluon_gfx950(
         BLOCK_N,
     )
 
-    if y is None:
-        y = torch.empty((M, N), dtype=dtype, device=x.device)
     b = w.T  # the kernel loads B as (K, N) with K contiguous
     grid_mn = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
     # AITER_MFMA_SCHED=0 turns off the MFMA scheduler, for A/B runs.
