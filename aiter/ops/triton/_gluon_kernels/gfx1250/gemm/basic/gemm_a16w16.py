@@ -84,7 +84,14 @@ def create_shared_layouts(
         )
     else:
         SHARED_LAYOUT_A: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-            [[_pad_interval(max(cta_m, _LDS_LINE_BYTES * 8 // elem_bits), elem_bits), 8]],
+            [
+                [
+                    _pad_interval(
+                        max(cta_m, _LDS_LINE_BYTES * 8 // elem_bits), elem_bits
+                    ),
+                    8,
+                ]
+            ],
             [BLOCK_K, BLOCK_M],
             [1, 0],
             swap(cga_a),
@@ -214,7 +221,9 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     rows. B2B_WMMA issues WMMAs back to back. TDM_STORE writes C through LDS with one TDM store.
     """
     # A cluster with a single LDS slot hangs under repeated launches.
-    gl.static_assert(NUM_CTAS == 1 or NUM_BUFFERS >= 2, "a cluster needs NUM_BUFFERS >= 2")
+    gl.static_assert(
+        NUM_CTAS == 1 or NUM_BUFFERS >= 2, "a cluster needs NUM_BUFFERS >= 2"
+    )
     if B2B_WMMA:
         # back-to-back WMMA issue: HW_REG_WAVE_SCHED_MODE bit 2
         gl.inline_asm_elementwise(
