@@ -288,10 +288,11 @@ def compile_int8_gemm_4w(
     blocks of ``role_cols`` columns, Q/K/V for 3, and stores C planar,
     ``[roles, M, role_cols]``. The prep applies to every role but the last. ``hooks`` are
     ``GemmHooks``, code run inside the GEMM under the contract in ``gemm_hooks``, and
-    ``aux`` starts with the block counters. ``col_amax_offset`` makes the last role's
-    epilogue also write FP32 ``[ceil(M / 128), role_cols]`` per-column maxima of its stored
-    output to ``aux`` plus that many bytes, one row per 128 rows of C; they land before
-    the block is counted.
+    ``aux`` starts with the block counters. M is at least 1: the grid launches whatever
+    M. ``col_amax_offset`` makes the last role's epilogue also write FP32
+    ``[ceil(M / 128), role_cols]`` per-column maxima of its stored output to ``aux`` plus
+    that many bytes, a multiple of 4 past the counters, one row per 128 rows of C; they
+    land before the block is counted.
 
     A persistent workgroup loads the first two K tiles of its next output
     block during the last two of the current one, so the next block's K loop

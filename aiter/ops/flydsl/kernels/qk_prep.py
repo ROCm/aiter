@@ -455,7 +455,11 @@ class PrepSpec:
             parts += vectors
             if rest:
                 device = vectors[0].device
-                parts.append(torch.ones(rest * heads * HEAD_DIM, device=device))
+                parts.append(
+                    torch.ones(
+                        rest * heads * HEAD_DIM, dtype=torch.float32, device=device
+                    )
+                )
         if not parts:
             return None
         return torch.cat(parts).contiguous()

@@ -443,6 +443,17 @@ def test_rejects_what_it_would_run_otherwise():
         compile_int8_gemm_4w(K=512, hooks=hooks)
     with pytest.raises(ValueError, match="col_amax_offset needs roles > 1"):
         compile_int8_gemm_4w(K=512, col_amax_offset=0)
+    # Column maxima over the block counters, or not on a 4-byte boundary.
+    for offset in (4, 10):
+        with pytest.raises(ValueError, match="past the 2 block counters"):
+            compile_int8_gemm_4w(
+                K=512,
+                prep=spec,
+                roles=2,
+                role_cols=256,
+                hooks=hooks,
+                col_amax_offset=offset,
+            )
     with pytest.raises(ValueError, match="amax is for an output without a prep"):
         compile_int8_gemm_4w(K=512, prep=spec, amax=True)
     with pytest.raises(ValueError, match="unsupported on this device"):

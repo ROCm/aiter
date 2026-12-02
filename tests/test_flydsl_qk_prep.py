@@ -98,6 +98,13 @@ def test_operand_layouts():
     # Nothing per column: no scales, no bias and no column vectors.
     rope_only = PrepSpec("none", "interleaved", False, False)
     assert rope_only.pack_columns(None, None, [{}], heads, n=role) is None
+    # The epilogue reads FP32 whatever the default dtype.
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        assert WAN.pack_columns(scales, bias, roles, heads).dtype == torch.float32
+    finally:
+        torch.set_default_dtype(default)
     cos, sin = torch.rand(3, 64), torch.rand(3, 64)
     assert torch.equal(
         WAN.pack_tables({"cos": cos, "sin": sin}), torch.cat((cos, sin), dim=1)

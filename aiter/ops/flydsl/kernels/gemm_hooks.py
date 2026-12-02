@@ -46,6 +46,9 @@ What the caller provides
       all-to-all; the caller rules both out. A hook may then spin on another workgroup's
       counters of the same or an earlier role, never of a later role. Without residency
       such a spin hangs; a bounded spin turns the hang into an error.
+    - Rows: M is at least 1. The grid launches whatever M, and each workgroup loads its
+      first block of a role before its loop finds no block to run, so at M = 0 those
+      loads fall outside the operands.
 
 When each hook runs
     ``tile(role, aux, args, c_m, row_base, col_base)``: after each block, in every wave,
@@ -73,6 +76,10 @@ Rules for hooks
       comprehensions outside the branch.
     - Spin-waits use acquire after release-ordered writes by the other side
       (``communication_ops_utils.spin_until_ge_*``).
+    - A hook waits only for counts that do not need it to return: an earlier role's, or
+      its own role's in ``role_end``. A tile hook's block is counted after it returns, and
+      a first-block hook's workgroup counts its later blocks of the role after it returns,
+      so either one waiting for its own role's full count hangs.
 
 ``key`` names the hooks in the kernel name. Kernel names are for attribution in profiles
 and disassembly; FlyDSL keys compiled binaries on the traced code.
@@ -128,6 +135,13 @@ def validate_roles(
     if prep is None:
         raise ValueError(
             "roles > 1 needs a prep, which applies to every role but the last"
+        )
+    if col_amax_offset is not None and (
+        col_amax_offset < 4 * roles or col_amax_offset % 4
+    ):
+        raise ValueError(
+            f"col_amax_offset must be a multiple of 4 past the {roles} block counters "
+            f"(at least {4 * roles}), got {col_amax_offset}"
         )
     if role_cols <= 0 or role_cols % block_n:
         raise ValueError(
