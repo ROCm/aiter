@@ -173,6 +173,38 @@ class RocmHeaderDiagnosticsTest(RocmHeaderTestCase):
         self.compiler.assert_not_called()
         self.metadata.assert_not_called()
 
+    def test_torch_free_hip_build_adds_hipccl_headers(self):
+        devel = self.root / "sdk-devel" / "include"
+        for sdk_include in (self.runtime, devel):
+            with self.subTest(sdk_include=sdk_include):
+                hipccl = sdk_include / "hipccl"
+                hipccl.mkdir(parents=True)
+                self.devel.return_value = str(devel) if sdk_include == devel else None
+                with (
+                    patch.dict(sys.modules, {"torch": None}),
+                    patch.object(
+                        self.cpp_extension, "_get_rocm_arch_flags", return_value=[]
+                    ),
+                    patch.object(self.cpp_extension, "_write_ninja_file") as write,
+                ):
+                    self.cpp_extension._write_ninja_file_to_build_library(
+                        path=str(self.root / "build.ninja"),
+                        name="test_hipccl",
+                        sources=[str(self.root / "test.cu")],
+                        extra_cflags=[],
+                        extra_cuda_cflags=[],
+                        extra_ldflags=[],
+                        extra_include_paths=[],
+                        with_cuda=True,
+                        is_python_module=False,
+                        is_standalone=False,
+                        torch_exclude=True,
+                    )
+                flags = write.call_args.kwargs["cuda_cflags"]
+                include = self.cpp_extension._posix_path(str(hipccl))
+                self.assertIn(f"-isystem {shlex.quote(include)}", flags)
+                hipccl.rmdir()
+
     def test_sdk_hint_pins_full_installed_version_for_selected_trampoline(self):
         for version in ("7.2.1", "7.15.0a20261013", "7.15.0a20261013+build.42"):
             with self.subTest(version=version):
