@@ -42,7 +42,9 @@
         "kernel_type": "compute_bound",
         "num_ctas": 16,
         "num_warps": 4,
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 0,
+        "TDM_STORE": 0
     },
     "M_LEQ_128": {
         "BLOCK_M": 32,
@@ -63,7 +65,9 @@
         "num_ctas": 8,
         "GROUP_SIZE_M": 0,
         "B2B_WMMA": 1,
-        "SLICED_K": 1
+        "SLICED_K": 1,
+        "REGISTER_STORE": 0,
+        "TDM_STORE": 0
     },
     "M_LEQ_2048": {
         "BLOCK_M": 64,

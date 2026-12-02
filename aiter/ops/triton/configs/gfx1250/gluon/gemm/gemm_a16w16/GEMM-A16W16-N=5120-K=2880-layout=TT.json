@@ -10,6 +10,8 @@
         "num_ctas": 4,
         "GROUP_SIZE_M": 2,
         "B2B_WMMA": 1,
-        "TDM_STORE": 1
+        "TDM_STORE": 1,
+        "REGISTER_STORE": 0,
+        "SLICED_K": 0
     }
 }
