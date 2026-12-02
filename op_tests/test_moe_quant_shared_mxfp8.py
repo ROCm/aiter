@@ -165,10 +165,10 @@ def test_host_copy_out_is_checked():
 
 
 def main():
+    """Every check pytest runs, then the table from those same runs."""
+    test_host_copy_out_is_checked()
     if get_gfx_runtime() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "MoE quant MXFP8 copy is gfx1250 only; skipping %s", get_gfx_runtime()
-        )
+        aiter.logger.warning("gfx1250 only; skipping on %s", get_gfx_runtime())
         return
     parser = argparse.ArgumentParser(description="fused_moe + MXFP8 copy")
     parser.add_argument(
