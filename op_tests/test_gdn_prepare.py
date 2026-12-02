@@ -25,7 +25,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -443,7 +443,7 @@ def _benchmark_gdn_prepare_merge_precision(hg, h, use_exp2):
         ),
     }
     flops, nbytes = _prepare_work(shape, 1, k.element_size(), use_exp2)
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         out, us = run_perftest(candidate, num_iters=PERF_ITERS, num_warmup=PERF_WARMUP)
         torch.testing.assert_close(out[2], ref[2], atol=1e-6, rtol=1e-5)
@@ -477,7 +477,7 @@ def _run_merge_precision_sweep(use_exp2=(False, True)):
 
 def test_gdn_prepare_merge_precision():
     """Pytest entry point for the same timed regression sweep used by the CLI."""
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         import pytest
 
         pytest.skip("FlyDSL GDN prepare requires gfx942 or gfx950")
@@ -535,7 +535,7 @@ def test_gdn_prepare(
         "prepare_triton": lambda: _run_triton_prepare(k, v, g, beta, **common),
     }
     flops, nbytes = _prepare_work(shape, b, k.element_size(), use_exp2)
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         out, us = run_perftest(candidate, num_iters=PERF_ITERS, num_warmup=PERF_WARMUP)
         err = _check_prepare_outputs(name, ref, out, b, shape)
@@ -768,7 +768,7 @@ def test_gdn_prepare_pipeline(
         ),
     }
     flops, nbytes = _pipeline_work(shape, b, inputs["q"].element_size())
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         (out, final_state), us = run_perftest(
             candidate, num_iters=PERF_ITERS, num_warmup=PERF_WARMUP
@@ -1029,9 +1029,9 @@ def _configure_noise_filters():
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "FlyDSL GDN prepare unsupported on %s; skipping", get_gfx()
+            "FlyDSL GDN prepare unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
