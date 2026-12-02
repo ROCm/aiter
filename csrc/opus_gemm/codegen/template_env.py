@@ -2,24 +2,19 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Jinja2 rendering for the OPUS GEMM codegen C++ emitters.
 
-Mirrors ``csrc/ck_gemm_a8w8/template_env.py``: a single lazily-built
-:class:`~jinja2.Environment` backed by a ``templates/`` directory, with
-``stream`` (render straight to a file) and ``render`` (return the text)
-helpers so the arch modules stop hand-assembling multi-hundred-line C++
-f-strings.
+A single lazily-built :class:`~jinja2.Environment` backed by a ``templates/``
+directory, with ``stream`` (render straight to a file) and ``render`` (return
+the text) helpers, allowing the arch modules to generate code without relying
+on f-strings.
 
-The C++ these templates emit is brace-dense -- a launcher body opens blocks
-with ``{{``/``}}`` (extra nested scopes) and launches kernels with
-``<<<...>>>``. Jinja2's default ``{{ }}``/``{% %}``/``{# #}`` delimiters would
-collide with that literal text, so we rebind them to ``[[ ]]`` / ``[% %]`` /
-``[# #]``. Those three sequences never occur in any generated OPUS source, so
-the templates can carry C++ through verbatim with no brace-escaping.
+These templates override Jinja2's default escape sequences ``{{ }}``, ``{%
+%}`` and ``{# #}`` with ``[[ ]]``, ``[% %]`` and ``[# #]`` respectively, as
+double braces are not uncommon in C++ code. This allow minimal to no escaping of
+verbatim standard C++ code.
 
-``jinja2`` itself is imported on first template build, not at module import:
-the arch modules are also read for their name maps alone (e.g.
-``gen_co/build_co.py --help`` imports them but never renders), so a
-stdlib-only interpreter (``python3 -S``) must be able to import this module
-without jinja2 installed.
+``jinja2`` itself is imported on first template build, not at module import, to
+avoid module import errors when they are not available but are not necessary
+either (e.g. printing help dialog for a command line tool).
 """
 
 from pathlib import Path
