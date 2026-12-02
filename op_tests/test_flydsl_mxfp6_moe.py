@@ -946,6 +946,8 @@ _FUSED_UNSUPPORTED = {
     "quant_dtype_a2": dtypes.fp8,
     "herd_topk": 1,
     "deterministic": True,
+    "post_gemm2_rms_zero_centered": True,
+    "post_gemm2_rms_eps": 1e-5,
 }
 _FUSED_TENSORS = (
     "expert_mask",
@@ -960,6 +962,7 @@ _FUSED_TENSORS = (
     "shared_w2_scale",
     "w1_global_scale",
     "w2_global_scale",
+    "post_gemm2_rms_weight",
 )
 # spellings of "nothing asked" that fused_moe takes besides the defaults, and the
 # arguments no call of this path reads

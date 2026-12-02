@@ -656,6 +656,7 @@ AOT_MODULES = (
     "aiter.aot.flydsl.fmha_fp8",
     "aiter.aot.flydsl.qkv_front",
     "aiter.aot.flydsl.pa_decode_plan",
+    "aiter.aot.flydsl.unified_attention",
 )
 
 
@@ -878,3 +879,15 @@ def run_aot(cache_dir: str) -> None:
             ) from first_error
 
     assert_no_strict_errata_products(cache_dir)
+    import glob
+
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    jit = glob.glob(os.path.join(cache_dir, "*", "*.pkl"))
+    aot = glob.glob(os.path.join(cache_root(), "*", "*", "*.o"))
+    print(
+        f"[aiter] FlyDSL cache {cache_dir}: {len(jit)} JIT artifacts "
+        f"(<kernel>/*.pkl), {len(aot)} AOT entries in {cache_root()} "
+        f"(<fingerprint>/<cache>/*.o)",
+        flush=True,
+    )

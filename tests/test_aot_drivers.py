@@ -139,6 +139,17 @@ class PaGluonProcessLimitTest(unittest.TestCase):
 
 
 class MegaMoEProductionJobsTest(unittest.TestCase):
+    def test_swigluoai_job_is_its_own_profile(self):
+        from aiter.aot.flydsl import mega_moe
+
+        (silu,) = mega_moe.default_jobs((512,), (32,), quants=("a8w4",))
+        (oai,) = mega_moe.default_jobs(
+            (512,), (32,), quants=("a8w4",), swiglu_limit=7.0, act="swigluoai"
+        )
+        self.assertEqual((oai["act"], oai["swiglu_limit"]), ("swigluoai", 7.0))
+        self.assertTrue(oai["kernel_name"].endswith("_swigluoai"))
+        self.assertNotEqual(oai["kernel_name"], silu["kernel_name"])
+
     def test_v41_flash_ep4_profile(self):
         from aiter.aot.flydsl import mega_moe
 
