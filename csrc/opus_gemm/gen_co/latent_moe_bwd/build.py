@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Build the gfx950 latent MoE backward code objects from the local HIP sources."""
+
 import argparse
 import os
 import shutil
