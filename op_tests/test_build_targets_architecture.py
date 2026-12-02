@@ -254,6 +254,14 @@ class TestRuntimeArchitecture(unittest.TestCase):
             self.skipTest("requires a live GPU for runtime architecture detection")
 
         torch, chip_info = self.torch, self.chip_info
+        probes = (
+            chip_info.get_gfx_runtime,
+            chip_info._detect_native,
+            chip_info._gpu_info_output,
+        )
+        for probe in probes:
+            self.addCleanup(probe.cache_clear)
+        self.addCleanup(torch._dynamo.reset)
 
         def dispatch(x):
             arch = chip_info.get_gfx_runtime()
@@ -262,13 +270,8 @@ class TestRuntimeArchitecture(unittest.TestCase):
         for warm in (False, True):
             with self.subTest(warm=warm):
                 torch._dynamo.reset()
-                for probe in (
-                    chip_info.get_gfx_runtime,
-                    chip_info._detect_native,
-                    chip_info._gpu_info_output,
-                ):
+                for probe in probes:
                     probe.cache_clear()
-                    self.addCleanup(probe.cache_clear)
                 if warm:
                     chip_info.get_gfx_runtime()
                 compiled = torch.compile(dispatch, backend="eager", fullgraph=True)
