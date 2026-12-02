@@ -5,6 +5,14 @@
 
 import torch
 
+# (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
+# Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
+_TILES_BY_OCCUPANCY = {
+    1: (128, 256, 256, 3),
+    2: (64, 128, 256, 3),
+    4: (64, 128, 128, 3),
+}
+
 
 class SharedExperts:
     """Local SiLU shared FFNs with caller-owned MXFP8 inputs.
@@ -76,13 +84,24 @@ class SharedExperts:
             (experts, m, hidden), dtype=torch.bfloat16, device=x.device
         )
 
-    def spec(self, stage: int) -> tuple:
-        """Base spec; fused callers select the routed kernel's occupancy tier."""
+    @staticmethod
+    def shared_spec_for_occupancy(shape: tuple, occupancy: int) -> tuple:
+        """Expand (M, N, K, experts) using the routed residency budget."""
+        m, n, k, experts = shape
+        tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
+        # Shared weights require N divisible by 128, not necessarily by 256.
+        tn = min(tn, n & -n)
+        nb = min(nb, (k + tk - 1) // tk + 1)
+        return (m, n, k, tm, tn, tk, nb, experts)
+
+    def spec(self, stage: int, occupancy: int) -> tuple:
+        """Return the final stage spec adjusted to the routed occupancy."""
+        if stage not in (1, 2):
+            raise ValueError("shared expert stage must be 1 (gate/up) or 2 (down)")
         experts, m, hidden = self.output.shape
         inter = self.a2.shape[-1]
         n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
-        num_buffers = min(3, k // 128 + 1)
-        return (m, n, k, 64, 128, 128, num_buffers, experts)
+        return self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
 
     def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
         """Output, activation, weight, input/weight scales, output scales."""

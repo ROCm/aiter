@@ -788,7 +788,11 @@ class _Stage1Fusion:
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
             tdm_b_th=b_th,
-            shared_up=shared_experts.spec(1) if shared_experts is not None else (),
+            shared_up=(
+                shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
+                if shared_experts is not None
+                else ()
+            ),
         )
         self._run(
             launch,

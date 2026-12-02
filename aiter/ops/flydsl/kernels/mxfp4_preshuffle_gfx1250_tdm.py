@@ -3037,13 +3037,15 @@ def launch_gemm_a8w4_tdm(
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
-    Optional ``shared_down=(M, N, K, tile_m, tile_n, tile_k, nb)`` appends
-    local FP8 down-projection tasks in this same launch. Supply all five
+    Optional ``shared_down`` appends local FP8 down tasks. Pass an explicit
+    ``(M, N, K, tile_m, tile_n, tile_k, nb[, experts])``, or three such specs
+    prepared by SharedExperts for occupancy 1, 2 and 4. The routed LDS budget
+    selects which prepared spec to use. Supply all five
     ``arg_shared_*`` buffers: BF16 output, row-major FP8 input, 16x16
     preshuffled FP8 weights, row-major 1x32 input scales and raw 32x32 weight
     scales (both E8M0 byte pointers). This initial path requires non-persistent
     GEMM2 with k_waves=1 and split-K=1 for shared.
-    An optional eighth tuple entry selects the shared expert count (>= 1). All
+    The shared expert count must be >= 1. All
     five buffers then have a contiguous leading expert dimension; each expert
     receives its own FP8 activation from its gate/up stage, without dispatch.
 
@@ -3077,7 +3079,6 @@ def launch_gemm_a8w4_tdm(
             raise ValueError("shared_down requires an unbiased BF16 GEMM2")
         if persistent_workers or k_waves != 1:
             raise ValueError("shared_down currently requires non-persistent k_waves=1")
-        sm, sn, sk = shared_down[:3]
 
     gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
         K=K,
@@ -3130,9 +3131,15 @@ def launch_gemm_a8w4_tdm(
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
+        shared_spec = (
+            shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
+            if len(shared_down) == 3
+            else shared_down
+        )
+        sm, sn, sk = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_tiles = (
             build_shared_task(
-                shared_down,
+                shared_spec,
                 m_warp=m_warp,
                 n_warp=n_warp,
                 lds_base=shared_lds,

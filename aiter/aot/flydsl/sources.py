@@ -321,6 +321,7 @@ AOT_CACHES = {
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
+            "shared_expert.py",
             "kernels/shared_expert_gfx1250.py",
             "kernels/gemm_a8w8_gfx1250.py",
             "kernels/gfx1250_cluster.py",

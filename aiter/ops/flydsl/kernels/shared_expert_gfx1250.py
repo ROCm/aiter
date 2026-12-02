@@ -9,25 +9,6 @@ from flydsl.expr import const_expr
 
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
 
-# (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
-# Their input arenas are 300, 150 and 78 KiB respectively. Output staging
-# aliases the inputs. Keep the four-CTA configuration used by decode GEMM2.
-SHARED_TILES = {
-    1: (128, 256, 256, 3),
-    2: (64, 128, 256, 3),
-    4: (64, 128, 128, 3),
-}
-
-
-def shared_spec_for_occupancy(spec, occupancy):
-    """Select a shared tile within the routed kernel's residency budget."""
-    m, n, k = spec[:3]
-    tm, tn, tk, nb = SHARED_TILES[occupancy]
-    # Shared weights require N divisible by 128, not necessarily by 256.
-    tn = min(tn, n & -n)
-    nb = min(nb, (k + tk - 1) // tk + 1)
-    return (m, n, k, tm, tn, tk, nb, spec[7] if len(spec) == 8 else 1)
-
 
 def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     """Conservative tier from routed LDS and explicit register placement.
@@ -42,8 +23,9 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
 
 
 def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None):
-    """Build tiles for (M,N,K,tile_m,tile_n,tile_k,nb[,experts]).
+    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
 
+    Occupancy validates the LDS budget; it does not change the supplied tile.
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
     SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
@@ -51,8 +33,6 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
     """
     if len(spec) not in (7, 8):
         raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
-    if occupancy is not None:
-        spec = shared_spec_for_occupancy(spec, occupancy)
     m, n, k, tm, tn, tk, nb = spec[:7]
     experts = spec[7] if len(spec) == 8 else 1
     if experts < 1:
@@ -89,6 +69,10 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         inline_task=True,
         lds_base=lds_base,
     )
+    if occupancy is not None:
+        lds_bytes = layout["arena"] + (256 if gate_up else 0)
+        if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
+            raise ValueError("shared spec exceeds the routed occupancy LDS budget")
     mt, nt = (m + tm - 1) // tm, n // tn
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2

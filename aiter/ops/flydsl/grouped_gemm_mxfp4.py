@@ -330,7 +330,12 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(bool(post_gemm2_rmsnorm)),
     )
     shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
-    shared_spec = shared.spec(2) if shared is not None else ()
+    # GEMM2 knows its routed LDS budget only while building the kernel.
+    shared_spec = (
+        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
+        if shared is not None
+        else ()
+    )
     shared_args = tuple(
         ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
     )
