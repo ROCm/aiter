@@ -476,6 +476,10 @@ def test_gemm_a16_w16_gluon_compute_bound_ragged(M, N, K, bias):
 def test_gemm_a16_w16_gluon_compute_bound_is_scheduled(M, K, monkeypatch, tmp_path):
     """The compiled kernel has the sched.barriers of the MFMA scheduler. A Triton
     that ignores schedule_hint passes the other tests, but is about 15% slower."""
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if "gfx950" not in (get_arch() or ""):
+        pytest.skip("only the gfx950 kernel uses the MFMA scheduler")
     N = 1024
     _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
