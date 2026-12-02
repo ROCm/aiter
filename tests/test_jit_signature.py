@@ -11,10 +11,12 @@ Two invariants, both about the wrapper rather than any kernel:
   public surface sees no parameter names and no defaults -- including the kernel
   provider interface, which captures the signature as the op contract and cannot
   apply defaults it cannot see.
-* An op that mutates an E8M0 scale must hand it to the kernel as ``uint8``.
-  Inductor does not decompose a mutating op whose mutated input is
-  ``float8_e8m0fnu``: it skips the node as an unsupported dtype and then fails
-  with "auto_functionalized_v2 was not removed".
+* An op that hands an E8M0 scale to a kernel must pass it as ``uint8``.
+  Inductor treats ``float8_e8m0fnu`` as an unsupported dtype, so it skips any
+  mutating-schema op carrying one -- in an argument or in a result -- and then
+  fails with "auto_functionalized_v2 was not removed". ``@compile_ops`` leaves
+  ``mutates_args`` at ``"unknown"``, which marks every tensor argument mutable,
+  so this reaches any such op an E8M0 tensor is passed to.
 
 Needs a built AITER, so it is not part of the CPU-only gate.
 """
@@ -119,8 +121,10 @@ def test_inverse_rope_group_quant_compiles_with_an_e8m0_scale(monkeypatch):
     )
 
     def model(o, positions, cos, sin):
-        # Pass our own scale: one the op allocates stays inside the graph, where
-        # inductor never reaches the failing path.
+        # Pass the buffers explicitly: omitting them routes to the v2 contract,
+        # which declares mutates_args=[] and is therefore opaque to inductor,
+        # so it never reaches the failing path. Allocating the scale inside the
+        # graph does NOT make it safe.
         return irgq.inverse_rope_group_quant(
             o,
             positions,
