@@ -16,14 +16,13 @@ with hi = e4m3(clamp(q, +-448)) and lo = e4m3((q - hi) * 16): the query in two
 E4M3 terms. Blocks past a request's ``ceil(seq_len / 128)`` are left unwritten,
 as there.
 
-Math -- Triton's ``tl.dot_scaled`` pair, same instructions, operand roles and
-accumulation order: per 16-key tile one ``v_wmma_scale16_f32_16x16x128_f8f6f4``
+Math: per 16-key tile one ``v_wmma_scale16_f32_16x16x128_f8f6f4``
 with A = the e2m1 key rows and their E4M3 per-16 scales (keys on M), B = the hi
 term (E8M0 scale 1), then the same instruction with B = the lo term (E8M0 2^-4)
 accumulating onto it; the causal mask (-inf); the max over the block's keys
 (``v_max*_num_f32`` and ``ds_max_num_f32``: maximumNumber, order-free); one
-multiply by sm_scale * log2(e). The query split uses Triton's conversions
-(``v_cvt_scalef32_pk8_fp8_f32`` / ``v_cvt_scale_pk8_f32_fp8``).
+multiply by sm_scale * log2(e). The query split converts with
+``v_cvt_scalef32_pk8_fp8_f32`` / ``v_cvt_scale_pk8_f32_fp8``.
 
 Work. Triton scores a request in one-wave workgroups of a few blocks each and
 pays the query load and split in every one of them; with 32 query rows a
@@ -173,10 +172,9 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
         t_lane = tid % 32
         t_qt = (tid // 32) % nqt
         t_jh = tid // (32 * nqt)
-        t_on = t_jh * JH < 4
         tu, tg = t_lane % 16, t_lane // 16
         tcol = tu + t_qt * 16
-        tlive = (tcol < rows) & t_on
+        tlive = tcol < rows
         tcol = tlive.select(tcol, zero)
         bt = fx.recast_iter(fx.Int32, arg_bt)
         last_col = i32_blocks - 1
@@ -385,39 +383,37 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                     issue(fx.Int32(d))
 
             # ---- query -> B operands (hi / lo E4M3), once a workgroup ------
-            if t_on:
-                for jj in range_constexpr(JH):
-                    jq = t_jh * JH + jj
-                    vals = q_raw[jj]
-                    hw, lw = [], []
-                    for h in range_constexpr(2):
-                        v8 = fx.Vector.from_elements(
-                            [
-                                fx.minnumf(
-                                    fx.maxnumf(
-                                        tlive.select(
-                                            fx.Float32(vals[h * 8 + e]), fx.Float32(0.0)
-                                        ),
-                                        fx.Float32(-E4M3_MAX),
+            for jj in range_constexpr(JH):
+                jq = (t_jh * JH + jj) % 4
+                vals = q_raw[jj]
+                hw, lw = [], []
+                for h in range_constexpr(2):
+                    v8 = fx.Vector.from_elements(
+                        [
+                            fx.minnumf(
+                                fx.maxnumf(
+                                    tlive.select(
+                                        fx.Float32(vals[h * 8 + e]), fx.Float32(0.0)
                                     ),
-                                    fx.Float32(E4M3_MAX),
-                                )
-                                for e in range_constexpr(8)
-                            ],
-                            dtype=fx.Float32,
-                        )
-                        hi = _to_fp8x8(v8)
-                        lo = _to_fp8x8(
-                            (v8 - _from_fp8x8(hi))
-                            * fx.Vector.filled(8, 16.0, fx.Float32)
-                        )
-                        hw += [hi[0], hi[1]]
-                        lw += [lo[0], lo[1]]
-                    for hl, words in ((0, hw), (1, lw)):
-                        fx.ptr_store(
-                            fx.Vector.from_elements(words, dtype=fx.Int32),
-                            _lds_i32(q_u8, q_off(t_qt * 2 + hl, t_lane, jq), 4),
-                        )
+                                    fx.Float32(-E4M3_MAX),
+                                ),
+                                fx.Float32(E4M3_MAX),
+                            )
+                            for e in range_constexpr(8)
+                        ],
+                        dtype=fx.Float32,
+                    )
+                    hi = _to_fp8x8(v8)
+                    lo = _to_fp8x8(
+                        (v8 - _from_fp8x8(hi)) * fx.Vector.filled(8, 16.0, fx.Float32)
+                    )
+                    hw += [hi[0], hi[1]]
+                    lw += [lo[0], lo[1]]
+                for hl, words in ((0, hw), (1, lw)):
+                    fx.ptr_store(
+                        fx.Vector.from_elements(words, dtype=fx.Int32),
+                        _lds_i32(q_u8, q_off(t_qt * 2 + hl, t_lane, jq), 4),
+                    )
             # partial maxima start as NaN (the identity of maximumNumber)
             nan = fx.Vector.from_elements(
                 [fx.Int32(0x7FC00000)], dtype=fx.Int32

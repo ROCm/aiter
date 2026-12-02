@@ -33,8 +33,8 @@ from .kernels.index_select_decode_gfx1250 import (
 from .kernels.tensor_shim import ptr_arg
 
 # Scorer workgroups a compute unit the launch aims for. The kernel fits 6 a CU
-# (VGPRs, and LDS: 53 KB of 320 KB); 4 left the most bandwidth in the
-# context-parallel scorer's sweeps on MI455X (batch 16-32, 64K-256K contexts).
+# (VGPRs, and LDS: 53 KB of 320 KB); 4 left the most bandwidth in
+# sweeps on MI455X (batch 16-32, 64K-256K contexts).
 WORKGROUPS_PER_CU = 4
 # The selector takes four waves a row. MI455X, bs 15 / 16, graph bound 2574
 # blocks (600K: 4688), replay event time, us, one -> four waves:
