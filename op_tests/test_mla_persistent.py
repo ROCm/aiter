@@ -1995,8 +1995,9 @@ def test_mla_xcd_wave_cap():
     # (AITER_MLA_XCD_WAVE_CAP, on by default). 128 heads, qlen 2, ctx 8192,
     # batch 11 spills: decode must match the reference with the cap on and
     # off, the two plans must differ (so this cell keeps covering the re-cut),
-    # and the same inputs decoded under both plans must agree row by row: they
-    # differ only in where the KV is split, so a lost or doubled fragment shows.
+    # and the same inputs decoded under both plans must agree row by row (2% of
+    # the row's largest value, 4% in fp8): they differ only in where the KV is
+    # split, so a lost or doubled fragment (6% or more) shows.
     if get_gfx() != "gfx950":
         return
     nhead, qlen, ctx_len, batch_size = 128, 2, 8192, 11
@@ -2082,7 +2083,8 @@ def test_mla_xcd_wave_cap():
             aiter.logger.info(
                 f"{dtype} wave cap: rows on vs off within {ratio.max():.4f}"
             )
-            bad = ~(ratio <= 0.02)  # NaN fails
+            # measured on MI355X: bf16 0.008, fp8 0.017 (fp8 P rounds per split)
+            bad = ~(ratio <= (0.02 if dtype == dtypes.bf16 else 0.04))  # NaN fails
             assert not bad.any(), (
                 f"{dtype}: {int(bad.sum())} (query, head) rows differ between the "
                 "re-cut and the uncut plan by more than accumulation order"
