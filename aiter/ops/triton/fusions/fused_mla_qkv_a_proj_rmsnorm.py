@@ -56,9 +56,6 @@ def fused_mla_qkv_a_proj_rmsnorm_supported(
     arch = arch_info.get_arch()
     if arch != "gfx950":
         return False, f"gfx950 only, got {arch}"
-    gluon_ok, gluon_reason = arch_info.gluon_dialect_supported()
-    if not gluon_ok:
-        return False, gluon_reason
 
     named = {
         "hidden": hidden,
@@ -289,7 +286,7 @@ def fused_mla_qkv_a_proj_rmsnorm(
         ``(q_lora, kv_lora, k_pe)``: bf16 ``[M, q_lora_rank]``, ``[M, kv_lora_rank]`` and
         ``[M, rope_dim]``.
 
-    Limits: gfx950, Triton >= 3.8, M in {1, 2, 4, 8, 16, 32}; see
+    Limits: gfx950, M in {1, 2, 4, 8, 16, 32}; see
     :func:`fused_mla_qkv_a_proj_rmsnorm_supported`.
 
     Raises:
