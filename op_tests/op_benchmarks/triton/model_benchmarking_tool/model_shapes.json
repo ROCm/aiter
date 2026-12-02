@@ -1115,16 +1115,6 @@
     "DeepSeek-V4-Pro": {
         "gemm_a8w8_blockscale": [
             {
-                "N": 1536,
-                "K": 7168,
-                "TP_dim": null
-            },
-            {
-                "N": 512,
-                "K": 7168,
-                "TP_dim": null
-            },
-            {
                 "N": 2048,
                 "K": 7168,
                 "TP_dim": null

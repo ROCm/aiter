@@ -34,6 +34,10 @@ Every model lists its LM head GEMM (`N` = `vocab_size`, `K` = `hidden_size`,
 `TP_dim` = `"N"` for the vocab-parallel head) under `gemm_a16w16`, because
 checkpoints keep `lm_head` in BF16. It is the entry with the largest `N`.
 
+DeepSeek-V4's `wq_a` and `wkv` are one fused GEMM (`wqkv_a`). It has
+N = `q_lora_rank` + `head_dim`. vLLM does this too. Do not list the two
+GEMMs again as separate shapes.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
 
 | Field     | Type   | Description |
