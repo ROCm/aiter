@@ -60,7 +60,9 @@ def test_list_reports_empty_state_without_crashing(monkeypatch, capsys):
 
 def test_list_shows_a_discovered_provider_and_its_ops(monkeypatch, capsys):
     provider = _Provider("mylib", op_versions={"rmsnorm": {2}})
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["list"]) == 0
 
@@ -88,7 +90,9 @@ def test_info_unknown_provider_returns_nonzero_and_lists_known_names(
     monkeypatch, capsys
 ):
     provider = _Provider("mylib")
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["info", "doesnotexist"]) == 1
 
@@ -99,7 +103,9 @@ def test_info_unknown_provider_returns_nonzero_and_lists_known_names(
 
 def test_info_known_provider_prints_its_contract(monkeypatch, capsys):
     provider = _Provider("mylib", op_versions={"test.add": {1}})
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["info", "mylib"]) == 0
 
@@ -110,7 +116,9 @@ def test_info_known_provider_prints_its_contract(monkeypatch, capsys):
 
 def test_validate_flags_an_op_aiter_does_not_route(monkeypatch, capsys):
     provider = _Provider("mylib", op_versions={"not_a_real_op": {1}})
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["validate", "mylib"]) == 1
 
@@ -121,7 +129,9 @@ def test_validate_flags_an_op_aiter_does_not_route(monkeypatch, capsys):
 
 def test_validate_passes_a_well_formed_provider(monkeypatch, capsys):
     provider = _Provider("mylib", op_versions={"rmsnorm": {2}})
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["validate", "mylib"]) == 0
 
@@ -161,7 +171,9 @@ def test_list_formats_non_mapping_op_versions(monkeypatch, capsys):
     # Mapping -- _cmd_list has a separate branch for this shape.
     provider = _Provider("mylib", op_versions=None)
     provider.op_versions = ("rmsnorm",)
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
 
     assert cli.main(["list"]) == 0
 
@@ -171,7 +183,9 @@ def test_list_formats_non_mapping_op_versions(monkeypatch, capsys):
 
 def test_list_shows_enabled_providers(monkeypatch, capsys):
     provider = _Provider("mylib", op_versions={"rmsnorm": {2}})
-    monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),))
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("mylib", provider),)
+    )
     plugin.configure(enable=["mylib"], source="test")
 
     assert cli.main(["list"]) == 0

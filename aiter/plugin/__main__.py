@@ -71,14 +71,20 @@ def _cmd_info(args: argparse.Namespace) -> int:
     info = plugin.status()
     matches = [p for p in info["providers"] if p["name"] == args.name]
     if not matches:
-        skipped = [s for s in info["skipped_providers"] if args.name in s["entry_point"]]
+        skipped = [
+            s for s in info["skipped_providers"] if args.name in s["entry_point"]
+        ]
         if skipped:
-            print(f"Provider {args.name!r} was discovered but skipped:", file=sys.stderr)
+            print(
+                f"Provider {args.name!r} was discovered but skipped:", file=sys.stderr
+            )
             for item in skipped:
                 print(f"  {item['entry_point']}: {item['reason']}", file=sys.stderr)
         else:
             print(f"No discovered provider named {args.name!r}.", file=sys.stderr)
-            installed = ", ".join(sorted(p["name"] for p in info["providers"])) or "none"
+            installed = (
+                ", ".join(sorted(p["name"] for p in info["providers"])) or "none"
+            )
             print(f"Discovered providers: {installed}", file=sys.stderr)
         return 1
 
