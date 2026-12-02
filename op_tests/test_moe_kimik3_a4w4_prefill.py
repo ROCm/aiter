@@ -392,6 +392,10 @@ def main():
     for M in TIER_TOKENS:
         check_tier_row_is_bitwise_the_bucket_row(M, W)
     aiter.logger.info("row-strided == dense and tier row == bucket row: bitwise")
+    for a_dtype, act in (("fp4", "situv2f"), ("fp8", "situv2")):
+        with pytest.MonkeyPatch.context() as mp:
+            test_situv2f_is_a4w4_only(mp, a_dtype, act)
+    aiter.logger.info("situv2f only for FP4 activations: checked")
     df = pd.DataFrame([run_kimik3_a4w4_prefill(M, W, raw) for M in args.tokens])
     df = df.drop(columns=["W", "raw"], errors="ignore")
     aiter.logger.info(
