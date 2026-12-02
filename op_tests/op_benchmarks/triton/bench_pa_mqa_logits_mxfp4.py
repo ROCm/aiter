@@ -186,7 +186,7 @@ def run_benchmark(args):
     return rows
 
 
-if __name__ == "__main__":
+def parse_args(argv: list[str] | None = None):
     p = get_parser(kernel_name="Paged MXFP4 MQA-Logits")
     p.add_argument(
         "--batch",
@@ -239,5 +239,12 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", action="store_true")
     p.set_defaults(preshuffle=True, clean_logits=True)
-    a = p.parse_args()
-    run_benchmark(a)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    run_benchmark(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()
