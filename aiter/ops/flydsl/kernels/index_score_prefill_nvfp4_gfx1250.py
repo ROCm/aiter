@@ -334,7 +334,10 @@ def compile_index_score_prefill_nvfp4(
             for rt in range_constexpr(tiles_per_wave):
                 r = row0 + rt * 16 + lane16
                 safe_r = (r < q_len).select(r, fx.Int32(0))
-                qbase = fx.Int64(seq_start + safe_r) * stride_q_n + pid_h * stride_q_h
+                qbase = (
+                    fx.Int64(seq_start + safe_r) * stride_q_n
+                    + fx.Int64(pid_h) * stride_q_h
+                )
                 words = []
                 for j in range_constexpr(4):
                     vals = fx.Vector(

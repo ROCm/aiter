@@ -42,7 +42,8 @@ def _inputs_supported(idx_q, payload, scale, meta, scale_log2e) -> bool:
         return False
     batch = cu_seqlens_q.shape[0] - 1
     return (
-        # A scale page is one tensor DMA, as a payload page: 16 B aligned.
+        # Scale pages 16 B aligned, as the payload's (a stride 8 mod 16 is untested;
+        # a base 8 B off scored right on MI455X).
         scale.stride(0) % 16 == 0
         and scale.data_ptr() % 16 == 0
         and min(block_table.shape[0], seq_lens.shape[0], prefix_lens.shape[0]) >= batch
@@ -62,6 +63,15 @@ def _score_supported(score, idx_q) -> bool:
         and score.shape[0] == idx_q.shape[1]
         and score.shape[1] >= idx_q.shape[0]
         and (score.shape[2] <= 1 or score.stride(2) == 1)
+    )
+
+
+def _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len) -> bool:
+    return (
+        idx_q.shape[0] == 0
+        or cu_seqlens_q.shape[0] == 1
+        or max_block == 0
+        or max_query_len <= 0
     )
 
 
@@ -169,12 +179,7 @@ def index_score_prefill_nvfp4(
             "chunk_blocks"
         )
     max_block = min(score.shape[2], block_table.shape[1])
-    if (
-        idx_q.shape[0] == 0
-        or cu_seqlens_q.shape[0] == 1
-        or max_block == 0
-        or max_query_len <= 0
-    ):
+    if _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len):
         return
     chunk_blocks = min(chunk_blocks, CHUNK_MAX)
     launcher = compile_index_score_prefill_nvfp4(
@@ -246,6 +251,13 @@ def index_topk_prefill_nvfp4_preferred(idx_q, max_block) -> bool:
     )
 
 
+def _topk_inputs_supported(idx_q, payload, scale, meta, sm_scale, max_block) -> bool:
+    """The scorer's inputs, and block ids that fit the key's 16 bits."""
+    return 0 <= max_block <= 0xFFFF and _inputs_supported(
+        idx_q, payload, scale, meta, sm_scale_log2e(sm_scale)
+    )
+
+
 def index_topk_prefill_nvfp4_supported(
     idx_q,
     payload,
@@ -262,10 +274,8 @@ def index_topk_prefill_nvfp4_supported(
     assumes of its inputs, 16 blocks a row and block ids that fit the key's 16
     bits."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
-    return (
-        _inputs_supported(idx_q, payload, scale, meta, sm_scale_log2e(sm_scale))
-        and topk == TOPK
-        and max_block <= 0xFFFF
+    return topk == TOPK and _topk_inputs_supported(
+        idx_q, payload, scale, meta, sm_scale, max_block
     )
 
 
@@ -313,11 +323,7 @@ def index_topk_prefill_nvfp4(
     measured on MI455X. Raises ``ValueError`` where
     :func:`index_topk_prefill_nvfp4_supported` is False."""
     meta = (block_table, cu_seqlens_q, seq_lens, prefix_lens)
-    scale_log2e = sm_scale_log2e(sm_scale)
-    if not (
-        _inputs_supported(idx_q, payload, scale, meta, scale_log2e)
-        and max_block <= 0xFFFF
-    ):
+    if not _topk_inputs_supported(idx_q, payload, scale, meta, sm_scale, max_block):
         raise ValueError(
             "index_topk_prefill_nvfp4: unsupported device, dtype, layout, scale or "
             "block count"
@@ -335,7 +341,7 @@ def index_topk_prefill_nvfp4(
     keys = torch.empty(
         (heads, total_q, 1 + chunks * TOPK), dtype=torch.int64, device=idx_q.device
     )
-    if total_q == 0 or batch == 0 or chunks == 0:
+    if _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len):
         return keys[:, :, 1:]
     keys[:, :, 0] = INT32_MIN
     launcher = compile_index_score_prefill_nvfp4(
@@ -349,7 +355,7 @@ def index_topk_prefill_nvfp4(
     )
     grid = (-(-max_query_len // block_q), chunks)
     _launch(
-        launcher, idx_q, payload, scale, keys, meta, scale_log2e, chunk_blocks,
-        min(max_block, block_table.shape[1]), grid,
+        launcher, idx_q, payload, scale, keys, meta, sm_scale_log2e(sm_scale),
+        chunk_blocks, min(max_block, block_table.shape[1]), grid,
     )  # fmt: skip
     return keys[:, :, 1:]
