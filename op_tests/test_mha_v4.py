@@ -1901,7 +1901,10 @@ def test_mha_v4_compiled_bf16_operands_are_stored_once(key_lengths):
     compiled, codes = run_and_get_code(torch.compile(attend, fullgraph=True), q, k, v)
     torch.cuda.synchronize()
 
-    for kernel in re.split(r"\ndef (?=triton_)", "\n".join(codes))[1:]:
+    # Reads Inductor's generated Triton source: `def triton_*` kernels storing `tmpN` values.
+    kernels = re.split(r"\ndef (?=triton_)", "\n".join(codes))[1:]
+    assert kernels, "no generated Triton kernel to inspect"
+    for kernel in kernels:
         stored = re.findall(r"tl\.store\([^\n]*?, (tmp\d+)", kernel)
         assert len(stored) == len(set(stored)), kernel.split("(", 1)[0]
     assert torch.equal(eager, compiled)
