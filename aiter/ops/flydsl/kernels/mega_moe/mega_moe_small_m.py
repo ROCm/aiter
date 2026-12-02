@@ -759,7 +759,7 @@ def compile_mega_moe_stage1(
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
-    a_dtype: str = "fp8",
+    a_dtype: str = "fp8", act: str = "silu",
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -897,7 +897,7 @@ def compile_mega_moe_stage1(
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     kernel_name = (
         f"megamoe_small_stage1_w{NUM_WAVES}_gm{grid_mult}_dcu{dispatch_blocks}_wpe{waves_per_eu_hint}"
-        f"_bnt{b_cache_modifier}{swiglu_suffix}"
+        f"_bnt{b_cache_modifier}{swiglu_suffix}{'' if act == 'silu' else '_' + act}"
         f"_fused{'_'.join(str(v) for v in fused)}"
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
@@ -1038,12 +1038,13 @@ def compile_mega_moe_stage1(
             return expert, expert * fx.Int32(fz_cap) + tile, rows, tiles_e
 
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
-            nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit)
+            nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
+            act=act)
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
-            swiglu_limit=swiglu_limit, tile_rows=sort_block_m) if half_rows else None
+            swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m) if half_rows else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
             bn=g2_bn, nw=NUM_WAVES, pf=ring_pf2, nbuf=ring_nb2)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
@@ -1497,8 +1498,8 @@ class SmallMRuntime:
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
-        max_tok_per_rank: int, swiglu_limit: float = 0.0, payload_arena=None, s1_output_arena=None,
-        combine_input=None):
+        max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", payload_arena=None,
+        s1_output_arena=None, combine_input=None):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
         the routes of one MegaMoEV2 (see GroupMajorPayloadArena, stage1_output_buffers and
@@ -1522,6 +1523,7 @@ class SmallMRuntime:
         self.swiglu_limit = float(swiglu_limit)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
+        self.act = act
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.dev = torch.device("cuda", rank)
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
@@ -1530,7 +1532,7 @@ class SmallMRuntime:
             fused_layout_supported(
                 arch=get_gfx_runtime(), world_size=self.world_size, model_dim=self.model_dim,
                 inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, quant=quant,
-                swiglu_limit=self.swiglu_limit,
+                swiglu_limit=self.swiglu_limit, act=self.act,
             )
             and small_m_cu_supported(torch.cuda.get_device_properties(self.dev).multi_processor_count)
         ):
@@ -1781,7 +1783,7 @@ class SmallMRuntime:
             fused=fused, num_cu=self._s1_num_cu, sort_block_m=stage1.sort_block_m, tile_n=stage1.tile_n,
             num_waves=stage1.num_waves, grid_mult=min(stage1.grid_mult, 2), num_dispatch_cu=stage1.num_dispatch_cu,
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
-            a_dtype=self._a_dtype, **_kernel_knobs(config))
+            a_dtype=self._a_dtype, act=self.act, **_kernel_knobs(config))
         # fmt: on
         self._launchers[config] = launch
         return launch

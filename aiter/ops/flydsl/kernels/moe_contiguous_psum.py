@@ -12,11 +12,14 @@ the scan sweeps the experts in block-sized chunks and carries the running offset
 between chunks in LDS. Kimi-K3 (E=896) is the first model to exceed one chunk.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import Int32
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -223,6 +226,8 @@ def build_moe_contiguous_psum_module():
     return launch_psum
 
 
+@aot_factory("moe_contiguous_psum_remap")
+@functools.cache
 def build_moe_contiguous_psum_remap_module():
     """JIT launcher: contiguous psum + in-place masked-to-contiguous row remap.
 
@@ -596,6 +601,8 @@ def build_moe_contiguous_psum_remap_ep_module():
     return launch_psum_remap_ep
 
 
+@aot_factory("moe_route_psum_fused")
+@functools.cache
 def build_moe_route_psum_fused_module():
     """JIT launcher: single-workgroup fused route + atomic + psum + remap.
 
