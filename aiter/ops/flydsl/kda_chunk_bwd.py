@@ -40,12 +40,14 @@ from .kernels.kda_chunk_bwd import (
     compile_dhu,
     compile_dhu_mfma,
     compile_dhu_mfma_wcol,
+    compile_fwd_h_dhu,
     compile_fwd_h_mfma,
     compile_gate_cumsum,
     compile_intra,
     compile_intra_mfma,
     compile_wy_dqkg,
     compile_wy_dqkg_mfma,
+    fwd_h_dhu_workgroups,
 )
 from .kernels.tensor_shim import _run_compiled
 from .linear_attention_prefill_kernels import (
@@ -137,6 +139,10 @@ _CONC_REC = os.environ.get("AITER_KDA_FLYDSL_CONC_REC", "1") == "1"
 # B2 T1000 H12 340 -> 389, T1500 H12 342 -> 387).
 _CONC_MIN_CHUNKS = 32
 _CONC_MIN_ROWS = 32768
+# Dense inputs run the two recurrences as one launch instead
+# (``compile_fwd_h_dhu``): no side stream, so no host cost, and the same
+# kernel bodies. AITER_KDA_FLYDSL_FUSED_REC=0 keeps the side stream.
+_FUSED_REC = os.environ.get("AITER_KDA_FLYDSL_FUSED_REC", "1") == "1"
 _SIDE_STREAMS = {}
 
 
@@ -397,6 +403,18 @@ def _compile_fwd_h(
     )
 
 
+def _fwd_h_gate_state(g_cumsum, initial_state, state_v_first):
+    """fwd_h's fp32 gate and fp32 V-first initial state (or None)."""
+    gk = g_cumsum.to(torch.float32).contiguous()
+    h0 = None
+    if initial_state is not None:
+        h0 = initial_state.to(torch.float32)
+        if not state_v_first:
+            h0 = h0.transpose(-1, -2)
+        h0 = h0.contiguous()
+    return gk, h0
+
+
 def kda_bwd_fwd_h_flydsl(
     kg, w, u, g_cumsum, initial_state, state_v_first, cu_seqlens=None, bv=None
 ):
@@ -422,13 +440,7 @@ def kda_bwd_fwd_h_flydsl(
         NT = (T + BT - 1) // BT
         N = B
         cu_arg = co_arg = int32_dummy
-    gk = g_cumsum.to(torch.float32).contiguous()
-    h0 = None
-    if initial_state is not None:
-        h0 = initial_state.to(torch.float32)
-        if not state_v_first:
-            h0 = h0.transpose(-1, -2)
-        h0 = h0.contiguous()
+    gk, h0 = _fwd_h_gate_state(g_cumsum, initial_state, state_v_first)
     BV = bv or DEFAULT_FWD_H_BV
     if _FWD_H_MFMA and not is_varlen:
         h = kg.new_empty(B, NT, H, V, K)
@@ -558,11 +570,22 @@ def chunk_kda_bwd_flydsl_full(
     )
     fwd_h_bv = fwd_h_bv or cfg.get("fwd_h_bv")
     # With few states fwd_h and dhu each leave most CUs idle, and they are
-    # independent (dhu reads dv, not v_new): fwd_h runs on a side stream next
-    # to dav's dv part and dhu, as Triton's fused fwd_h_dhu launch does, and
-    # dav's dA part follows once fwd_h is done. Same kernels and products.
+    # independent (dhu reads dv, not v_new): after dav's dv part they run
+    # side by side, as Triton's fused fwd_h_dhu launch does, and dav's dA part
+    # follows. Dense inputs share one launch (``fused``); varlen ones run
+    # fwd_h on a side stream (``conc``). Same kernel bodies and products.
+    fused = (
+        _FUSED_REC
+        and _MFMA
+        and _FWD_H_MFMA
+        and not (varlen or _CHECK or _PROFILE)
+        and (fwd_h_bv or DEFAULT_FWD_H_BV) == 64
+        and fwd_h_dhu_workgroups(N * H, dhu_bv, _NUM_XCDS) <= _num_cus(dev)
+        and not _dhu_wave_columns(N * H, dhu_bv, dev)
+    )
     conc = (
-        _CONC_REC
+        not fused
+        and _CONC_REC
         and _MFMA
         and not (_CHECK or _PROFILE)
         and (V // (fwd_h_bv or DEFAULT_FWD_H_BV) + V // dhu_bv) * N * H <= _num_cus(dev)
@@ -618,6 +641,9 @@ def chunk_kda_bwd_flydsl_full(
             join.record(side)
         h.record_stream(stream)
         v_new.record_stream(stream)
+    elif fused:
+        h = kg.new_empty(B, NT, H, V, K)
+        v_new = kg.new_empty(B, H, T, V)
     else:
         h, v_new = kda_bwd_fwd_h_flydsl(
             kg, w, u, gc, initial_state, state_v_first, cu_seqlens, bv=fwd_h_bv
@@ -628,7 +654,7 @@ def chunk_kda_bwd_flydsl_full(
 
     dAqk = alloc(B, T, H, BT, **f32)
     dv = alloc(v.shape, device=dev, dtype=v.dtype)
-    if conc:
+    if conc or fused:
         _run_compiled(
             compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, False, True),
             dummy,
@@ -670,54 +696,92 @@ def chunk_kda_bwd_flydsl_full(
         else None
     )
     dv2 = alloc(dv.shape, device=dev, dtype=dv.dtype)
-    _run_compiled(
-        (
-            (
-                compile_dhu_mfma_wcol
-                if _dhu_wave_columns(N * H, dhu_bv, dev)
-                else compile_dhu_mfma
-            )(
+    if fused:
+        gk, h0 = _fwd_h_gate_state(gc, initial_state, state_v_first)
+        _run_compiled(
+            compile_fwd_h_dhu(
                 H,
                 kg.dtype,
                 v.dtype,
                 initial_state is not None,
                 dht is not None,
                 state_v_first,
-                varlen,
                 dhu_bv,
-            )
-            if _MFMA
-            else compile_dhu(
-                H,
-                kg.dtype,
-                v.dtype,
-                initial_state is not None,
-                dht is not None,
-                state_v_first,
-                varlen,
-            )
-        ),
-        qg,
-        kg,
-        w,
-        gc,
-        do,
-        dv,
-        dht.contiguous() if dht is not None else dummy,
-        dh,
-        dh0 if dh0 is not None else dummy,
-        dv2,
-        cu,
-        co,
-        T,
-        float(scale),
-        N * H,
-        stream,
-    )
+                _NUM_XCDS,
+            ),
+            kg.contiguous(),
+            w.contiguous(),
+            u.contiguous(),
+            gk,
+            h0 if h0 is not None else dummy,
+            h,
+            v_new,
+            qg,
+            gc,
+            do,
+            dv,
+            dht.contiguous() if dht is not None else dummy,
+            dh,
+            dh0 if dh0 is not None else dummy,
+            dv2,
+            cu,
+            co,
+            T,
+            float(scale),
+            N * H,
+            fwd_h_dhu_workgroups(N * H, dhu_bv, _NUM_XCDS),
+            stream,
+        )
+    else:
+        _run_compiled(
+            (
+                (
+                    compile_dhu_mfma_wcol
+                    if _dhu_wave_columns(N * H, dhu_bv, dev)
+                    else compile_dhu_mfma
+                )(
+                    H,
+                    kg.dtype,
+                    v.dtype,
+                    initial_state is not None,
+                    dht is not None,
+                    state_v_first,
+                    varlen,
+                    dhu_bv,
+                )
+                if _MFMA
+                else compile_dhu(
+                    H,
+                    kg.dtype,
+                    v.dtype,
+                    initial_state is not None,
+                    dht is not None,
+                    state_v_first,
+                    varlen,
+                )
+            ),
+            qg,
+            kg,
+            w,
+            gc,
+            do,
+            dv,
+            dht.contiguous() if dht is not None else dummy,
+            dh,
+            dh0 if dh0 is not None else dummy,
+            dv2,
+            cu,
+            co,
+            T,
+            float(scale),
+            N * H,
+            stream,
+        )
     _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
     timer.mark("dhu")
-    if conc:
-        stream.wait_event(join)
+    if conc or fused:
+        if conc:
+            stream.wait_event(join)
         _run_compiled(
             compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, True, False),
             v_new,

@@ -32,6 +32,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T as T_
 
@@ -2254,6 +2255,7 @@ def compile_dhu_mfma(
     varlen: bool = False,
     bv: int = BV,
     num_xcds: int = 8,
+    parts: bool = False,
 ):
     """``compile_dhu`` with the per-chunk contractions on 16x16x16 bf16 MFMA.
 
@@ -2265,6 +2267,7 @@ def compile_dhu_mfma(
     V-block width per workgroup, a tunable (``AITER_CONFIG_KDA_CHUNK_BWD``).
     Workgroups are renumbered so the V blocks of one state run on one of the
     ``num_xcds`` XCDs and share its L2 for their common kg / qg / w / g loads.
+    ``parts=True`` returns ``(Smem, body)`` instead, for ``compile_fwd_h_dhu``.
     """
     assert bv in (16, 32, 64), bv
     NV = V // bv
@@ -2287,27 +2290,12 @@ def compile_dhu_mfma(
         c_q: fx.Array[fx.Float32, BT * ldb, 16]
         gl: fx.Array[fx.Float32, K, 16]
 
-    @flyc.kernel(name="kda_bwd_dhu_mfma_flydsl")
-    def kernel(
-        qg: fx.Tensor,
-        kg: fx.Tensor,
-        w: fx.Tensor,
-        g: fx.Tensor,
-        do: fx.Tensor,
-        dv: fx.Tensor,
-        dht: fx.Tensor,
-        dh: fx.Tensor,
-        dh0: fx.Tensor,
-        dv2: fx.Tensor,
-        cu: fx.Tensor,
-        co: fx.Tensor,
-        T: fx.Int32,
-        scale: fx.Float32,
+    @ASTRewriter.transform
+    def body(
+        alloc, n_pid, pid, qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale
     ):
         # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so each
         # XCD gets a contiguous range of (state, V block) programs.
-        n_pid = fx.Int32(fx.grid_dim.y) * NV
-        pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
         per_xcd = (n_pid + (num_xcds - 1)) // num_xcds
         tall = n_pid % num_xcds
         tall = (tall == 0).select(fx.Int32(num_xcds), tall)
@@ -2339,7 +2327,7 @@ def compile_dhu_mfma(
         NT = (T_loc + (BT - 1)) // BT
         v0 = i_v * bv
 
-        lds = fx.SharedAllocator().allocate(Smem)
+        lds = alloc()
         s_kg = _lds(lds.kg.peek(), BT * LDQ)
         s_qgT = _lds(lds.qgT.peek(), K * LDT)
         s_wT = _lds(lds.wT.peek(), K * LDT)
@@ -2513,7 +2501,16 @@ def compile_dhu_mfma(
             if tid < K:
                 lds_st(s_gl, tid, pf[NPF - 1])
             it_next = (it > 0).select(it - 1, 0)
-            pf_next = prefetch(it_next)
+            # dv is still read below, so its next tile is loaded after the
+            # dv2 pass: loaded now it would need other registers and a copy
+            # at the loop edge, and that copy waits for every load in flight.
+            pf_next = (
+                tile_regs(kg, it_next, False)
+                + tile_regs(qg, it_next, True)
+                + tile_regs(w, it_next, True)
+                + vt_regs(do, it_next)
+            )
+            gl_next = gl_reg(it_next)
             gpu.barrier()
 
             # dv2 = dv + kg @ dh
@@ -2547,6 +2544,7 @@ def compile_dhu_mfma(
                     lds_st(s_dv2T, (cv_ * VEC + p) * LDT + t_, val, BF)
                     out.append(val)
                 _stv(dv2_3, t_, cv_ * VEC, out, VN)
+            dv_next = vt_regs(dv, it_next)
             gpu.barrier()
 
             # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2, by K halves
@@ -2577,12 +2575,52 @@ def compile_dhu_mfma(
                     decay = _decay(lds_ld(s_gl, kk))
                     upd = acc_q[e] * scale - acc_w[e]
                     new_st.append(st[half * NC + e] * decay + upd)
-            res = yield new_st + pf_next
+            res = yield new_st + pf_next + dv_next + [gl_next]
         final = _results(res, NE + NPF)[:NE]
         if const_expr(use_initial_state):
             for e in range_constexpr(NE):
                 kk, cc = cell(e)
                 stg(h0_v, state_idx(kk, v0 + cc), final[e], fx.Float32)
+
+    if parts:
+        return Smem, body
+
+    @flyc.kernel(name="kda_bwd_dhu_mfma_flydsl")
+    def kernel(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        body(
+            lambda: fx.SharedAllocator().allocate(Smem),
+            fx.Int32(fx.grid_dim.y) * NV,
+            fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x),
+            qg,
+            kg,
+            w,
+            g,
+            do,
+            dv,
+            dht,
+            dh,
+            dh0,
+            dv2,
+            cu,
+            co,
+            T,
+            scale,
+        )
 
     @flyc.jit
     def launch(
@@ -3538,6 +3576,7 @@ def compile_fwd_h_mfma(
     varlen: bool = False,
     bv: int = 64,
     num_xcds: int = 8,
+    parts: bool = False,
 ):
     """KDA's chunk-state recurrence: per chunk, the bf16 snapshot of ``h``,
     ``v_new = u - w @ h`` and ``h = h * exp2(gk_last) + kg^T @ v_new``.
@@ -3560,6 +3599,7 @@ def compile_fwd_h_mfma(
     Launch: ``(kg, w, u, gk, h0, h, v_new, cu, co, T, NBH, stream)``: kg / w /
     u token-major bf16 ``[B, T, H, *]``, gk fp32 log2 ``[B, T, H, K]``, h0 fp32
     ``[N, H, V, K]``, h bf16 ``[B, NT, H, V, K]``, v_new bf16 ``[B, H, T, V]``.
+    ``parts=True`` returns ``(Smem, body)`` instead, for ``compile_fwd_h_dhu``.
     """
     from flydsl.compiler.protocol import dsl_size_of
     from flydsl.expr import rocdl
@@ -3596,23 +3636,10 @@ def compile_fwd_h_mfma(
     class Smem:
         buf: fx.Array[fx.Int32, 2 * BUF // 4, 16]
 
-    @flyc.kernel(name="kda_bwd_fwd_h_mfma_flydsl")
-    def kernel(
-        kg: fx.Tensor,
-        w: fx.Tensor,
-        u: fx.Tensor,
-        gk: fx.Tensor,
-        h0: fx.Tensor,
-        hs: fx.Tensor,
-        vn: fx.Tensor,
-        cu: fx.Tensor,
-        co: fx.Tensor,
-        T: fx.Int32,
-    ):
+    @ASTRewriter.transform
+    def body(alloc, n_pid, pid, kg, w, u, gk, h0, hs, vn, cu, co, T):
         # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so the
         # V blocks of one state run on one XCD and share its L2.
-        n_pid = fx.Int32(fx.grid_dim.y) * NV
-        pid = fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x)
         per_xcd = (n_pid + (num_xcds - 1)) // num_xcds
         tall = n_pid % num_xcds
         tall = (tall == 0).select(fx.Int32(num_xcds), tall)
@@ -3648,7 +3675,7 @@ def compile_fwd_h_mfma(
         bos_s = fx.Int64((T_loc > 0).select(bos, fx.Int32(0)))
         col = i_v * bv + wid * 16 + l16  # this lane's V column
 
-        lds = fx.SharedAllocator().allocate(Smem).peek()
+        lds = alloc().peek()
         lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
 
         def lptr(byte_off, ty):
@@ -3894,6 +3921,38 @@ def compile_fwd_h_mfma(
         last_c = NT - 1
         flush(last_c, (last_c % 2) * BUF, NT > 0)
 
+    if parts:
+        return Smem, body
+
+    @flyc.kernel(name="kda_bwd_fwd_h_mfma_flydsl")
+    def kernel(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+    ):
+        body(
+            lambda: fx.SharedAllocator().allocate(Smem),
+            fx.Int32(fx.grid_dim.y) * NV,
+            fx.Int32(fx.block_idx.y) * NV + fx.Int32(fx.block_idx.x),
+            kg,
+            w,
+            u,
+            gk,
+            h0,
+            hs,
+            vn,
+            cu,
+            co,
+            T,
+        )
+
     @flyc.jit
     def launch(
         kg: fx.Tensor,
@@ -3914,3 +3973,162 @@ def compile_fwd_h_mfma(
         )
 
     return launch
+
+
+@functools.cache
+def compile_fwd_h_dhu(
+    H: int,
+    k_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+    use_initial_state: bool,
+    use_final_state_gradient: bool,
+    transpose_state: bool,
+    dhu_bv: int,
+    num_xcds: int = 8,
+):
+    """``compile_fwd_h_mfma`` (bv = 64) and ``compile_dhu_mfma`` in one launch.
+
+    With few states each recurrence leaves most CUs idle and they are
+    independent (dhu reads dv, not v_new), so the first workgroups run fwd_h
+    and the rest dhu, each the unchanged kernel body over its own share of
+    one LDS union. The fwd_h share is padded to a multiple of ``num_xcds``
+    (the pad workgroups exit at once), so both keep their own XCD placement.
+    Dense inputs only. The grid should fit the CUs: a workgroup left waiting
+    for a free CU serializes the two walks again.
+
+    Launch: fwd_h's ``(kg, w, u, gk, h0, h, v_new)``, then dhu's ``(qg, g, do,
+    dv, dht, dh, dh0, dv2)``, then ``(cu, co, T, scale, NBH, n_wg, stream)``
+    with ``n_wg`` = ``fwd_h_dhu_workgroups(NBH, dhu_bv, num_xcds)``.
+    """
+    SF, fwd_body = compile_fwd_h_mfma(
+        H, use_initial_state, False, DEFAULT_FWD_H_BV_MFMA, num_xcds, parts=True
+    )
+    SD, dhu_body = compile_dhu_mfma(
+        H,
+        k_dtype,
+        v_dtype,
+        use_initial_state,
+        use_final_state_gradient,
+        transpose_state,
+        False,
+        dhu_bv,
+        num_xcds,
+        parts=True,
+    )
+    NVF = V // DEFAULT_FWD_H_BV_MFMA
+    NVD = V // dhu_bv
+
+    @fx.union
+    class Smem:
+        f: SF
+        d: SD
+
+    @flyc.kernel(name="kda_bwd_fwd_h_dhu_mfma_flydsl")
+    def kernel(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        qg: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        NBH: fx.Int32,
+    ):
+        pid = fx.Int32(fx.block_idx.x)
+        lds = fx.SharedAllocator().allocate(Smem)
+        n_f = NBH * NVF
+        n_fp = (n_f + (num_xcds - 1)) // num_xcds * num_xcds
+        if pid < n_f:
+            fwd_body(lambda: lds.f, n_f, pid, kg, w, u, gk, h0, hs, vn, cu, co, T)
+        else:
+            if pid >= n_fp:
+                dhu_body(
+                    lambda: lds.d,
+                    NBH * NVD,
+                    pid - n_fp,
+                    qg,
+                    kg,
+                    w,
+                    g,
+                    do,
+                    dv,
+                    dht,
+                    dh,
+                    dh0,
+                    dv2,
+                    cu,
+                    co,
+                    T,
+                    scale,
+                )
+
+    @flyc.jit
+    def launch(
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        u: fx.Tensor,
+        gk: fx.Tensor,
+        h0: fx.Tensor,
+        hs: fx.Tensor,
+        vn: fx.Tensor,
+        qg: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        NBH: fx.Int32,
+        n_wg: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(
+            kg,
+            w,
+            u,
+            gk,
+            h0,
+            hs,
+            vn,
+            qg,
+            g,
+            do,
+            dv,
+            dht,
+            dh,
+            dh0,
+            dv2,
+            cu,
+            co,
+            T,
+            scale,
+            NBH,
+        ).launch(grid=(n_wg, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
+
+    return launch
+
+
+DEFAULT_FWD_H_BV_MFMA = 64  # 4 waves: the dhu workgroup size
+
+
+def fwd_h_dhu_workgroups(n_states: int, dhu_bv: int, num_xcds: int = 8) -> int:
+    """Grid of ``compile_fwd_h_dhu``: padded fwd_h share, then dhu's."""
+    n_f = n_states * (V // DEFAULT_FWD_H_BV_MFMA)
+    return -(-n_f // num_xcds) * num_xcds + n_states * (V // dhu_bv)
