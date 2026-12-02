@@ -139,7 +139,7 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
   `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,
   another kernel of the same row, at every row: it runs FlyDSL at an OPUS
-  row too), `gemm_a16w16` and `gemm_a4w4`.
+  row too), `gemm_a16w16`, `gemm_a4w4` and `gemm_a6w6`.
   A row tuned at M also serves the M down to the previous tuned M
   of its shape. On gfx1250 (`SCAN_ARCHS`) those M are identified first:
   replayed with each FlyDSL launch stopped at its cache key, so nothing

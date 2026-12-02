@@ -15,8 +15,8 @@ output is not bitwise reproducible):
   the GDN and planner caches, a run that may build them at its launches).
 * ``aot hit``: ``=1`` again. Every launch loads its object, nothing builds.
 
-All modes must produce bitwise identical outputs. The GDN hidden-state kernel
-and the paged-attention decode planner are checked the same way.
+All modes must produce bitwise identical outputs. The GDN hidden-state kernel,
+the paged-attention decode planner and the A6W6 GEMM are checked the same way.
 """
 
 import argparse
@@ -1501,6 +1501,40 @@ def child_gdn_h_and_pa_plan():
     print("STATE " + json.dumps(state), flush=True)
 
 
+def child_a6w6():
+    """Two padded K of the A6W6 GEMM, through ``gemm_a6w6``'s untuned FlyDSL default
+    as a model's projections launch it."""
+    import torch
+
+    from aiter.ops.flydsl import gemm_a6w6_4wave as four_wave
+    from aiter.ops.flydsl.aot_cache import _JitKernel
+    from aiter.ops.gemm_op_a6w6 import gemm_a6w6, quant_mxfp6_gemm
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    for m, n, k in ((257, 513, 129), (512, 768, 1024)):
+        x = torch.randn((m, k), generator=gen, device="cuda").bfloat16()
+        w = torch.randn((n, k), generator=gen, device="cuda").bfloat16()
+        xq, xs = quant_mxfp6_gemm(x)
+        wq, ws = quant_mxfp6_gemm(w)
+        out = gemm_a6w6(xq, wq, xs, ws, m, n, k)
+        torch.cuda.synchronize()
+        digest = hashlib.sha256(
+            out.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        ).hexdigest()
+        print("RESULT " + json.dumps([f"a6w6/{m}x{n}x{k}", digest]))
+    cache = four_wave._compile_a6w6_gemm.aot_cache
+    kernels = list(cache._mem.values())
+    state = {
+        cache.name: {
+            "entries": len(kernels),
+            "jit": sum(isinstance(k, _JitKernel) for k in kernels),
+            "builds": cache._builds,
+        },
+        "factory calls": four_wave._compile_a6w6_gemm.cache_info().misses,
+    }
+    print("STATE " + json.dumps(state), flush=True)
+
+
 def run_mode(mode, cache_dir, extra_env=None, child="--child"):
     env = {
         **os.environ,
@@ -1613,12 +1647,47 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
     ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}"
 
 
+def test_gemm_a6w6_through_aot_cache():
+    """A hit launches the A6W6 GEMM from its entry and never runs the factory,
+    which traces the kernel in every fresh process otherwise."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip(f"the A6W6 4-wave GEMM does not run on {get_gfx_runtime()}")
+    if not hasattr(flyc, "load_module"):
+        pytest.skip("FlyDSL has no flyc.load_module, so every mode would run the JIT")
+
+    child, name = "--child-a6w6", "gemm_a6w6_4wave"
+    with tempfile.TemporaryDirectory() as cache_dir:
+        jit, state = run_mode("0", cache_dir, child=child)
+        assert state[name]["entries"] == 0 and state["factory calls"] == 2, state
+        assert not any(Path(cache_dir).rglob("*.o")), "mode 0 wrote the AOT cache"
+
+        # By default a launch builds the entry it misses, for the next process.
+        built_run, state = run_mode("1", cache_dir, child=child)
+        assert state[name]["builds"] == 2 and state[name]["jit"] == 0, state
+        built = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
+        assert built, "a launch built no entry"
+
+        hit, state = run_mode("1", cache_dir, child=child)
+        assert state[name] == {"entries": 2, "jit": 0, "builds": 0}, state
+        assert state["factory calls"] == 0, f"a hit ran the factory: {state}"
+        after = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
+        assert after == built, "aot hit rewrote the AOT cache"
+
+    assert jit == built_run == hit, f"outputs differ:\n{jit}\n{built_run}\n{hit}"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--child", action="store_true")
     group.add_argument("--child-gdn-h-pa-plan", action="store_true")
-    if parser.parse_args().child:
+    group.add_argument("--child-a6w6", action="store_true")
+    args = parser.parse_args()
+    if args.child:
         child()
+    elif args.child_a6w6:
+        child_a6w6()
     else:
         child_gdn_h_and_pa_plan()

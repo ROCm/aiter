@@ -152,6 +152,13 @@ AOT_CACHES = {
             "kernels/mfma_preshuffle_pipeline.py",
         ),
     },
+    "gemm_a6w6_4wave": {
+        "sources": (
+            "kernels/gemm_a8w8_8wave.py",
+            "kernels/mfma_preshuffle_pipeline.py",
+            "kernels/gemm_a6w6_4wave.py",
+        ),
+    },
     "gemm_a8w8_int8_4wave": {
         "sources": (
             "kernels/gemm_a8w8_8wave.py",
