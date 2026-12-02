@@ -25,6 +25,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.qkv_front_common import (
     BLK,
@@ -270,6 +271,7 @@ def _lds_wait(addr, target):
         f = _lds_rmw(addr, 0, _llvm.AtomicOrdering.acquire)
 
 
+@aot_factory("qkv_chain_cooperative")
 @functools.cache
 def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = None):
     """The measured 32 / 48 / 64-row GEMM tiles; the tail assigns eight rows per owner.
