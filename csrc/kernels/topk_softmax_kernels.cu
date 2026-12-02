@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -406,9 +407,8 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     }
 
     // Now, we find the max within the thread group and distribute among the threads.
-    // A selected expert is NaN and loses to any value; see the clear below.
     auto arg_max = [](const kvp& a, const kvp& b) {
-        if(a.value > b.value || (a.value == b.value && a.key < b.key) || b.value != b.value)
+        if(a.value > b.value || (a.value == b.value && a.key < b.key))
         {
             return a;
         }
@@ -441,27 +441,35 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         }
         else
         {
-            // First, each thread does the local argmax
+            // First, each thread does the local argmax: the max, then the first
+            // column holding it. fmaxf (IEEE maxNum) skips a selected expert (NaN),
+            // and a -inf one left still beats it.
             max_val = row_chunk[0];
-            expert  = start_col;
 #pragma unroll
-            for(int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
-                ++ldg, col += COLS_PER_GROUP_LDG)
+            for(int ii = 1; ii < VPT; ++ii)
+            {
+                max_val = fmaxf(max_val, row_chunk[ii]);
+            }
+            expert = start_col;
+#pragma unroll
+            for(int ldg = LDG_PER_THREAD - 1, col = start_col + ldg * COLS_PER_GROUP_LDG;
+                ldg >= 0;
+                --ldg, col -= COLS_PER_GROUP_LDG)
             {
 #pragma unroll
-                for(int ii = 0; ii < ELTS_PER_LDG; ++ii)
+                for(int ii = ELTS_PER_LDG - 1; ii >= 0; --ii)
                 {
-                    float val = row_chunk[ldg * ELTS_PER_LDG + ii];
-
-                    // No check on the experts here since columns with the smallest index are
-                    // processed first and only updated if > (not >=). A selected expert
-                    // (NaN) seeding max_val gives way to the first one left.
-                    if(val > max_val || max_val != max_val)
+                    if(row_chunk[ldg * ELTS_PER_LDG + ii] == max_val)
                     {
-                        max_val = val;
-                        expert  = col + ii;
+                        expert = col + ii;
                     }
                 }
+            }
+            // Every expert of this thread is selected: bid below any expert left.
+            if(max_val != max_val)
+            {
+                max_val = -INFINITY;
+                expert  = INT_MAX;
             }
 
             // Now, we perform the argmax reduce.
@@ -523,11 +531,13 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     else
     {
         float thread_sum_rest = 0.f;
+        // fmaxf: a selected expert (NaN) adds 0. A dead row holds only -inf and
+        // NaN, so measuring from 0 instead of its -inf max adds 0 for each.
+        const float sum_max = dead_row ? 0.f : thread_max;
 #pragma unroll
         for(int ii = 0; ii < VPT; ++ii)
         {
-            // fmaxf: a selected expert (NaN) adds 0; a dead row adds nothing.
-            thread_sum_rest += dead_row ? 0.f : expf(fmaxf(row_chunk[ii], -INFINITY) - thread_max);
+            thread_sum_rest += expf(fmaxf(row_chunk[ii], -INFINITY) - sum_max);
         }
         float row_sum_rest = multithread_reduce(
             thread_sum_rest, [](float a, float b) { return a + b; }, THREADS_PER_ROW);
@@ -1045,9 +1055,8 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     }
 
     // Now, we find the max within the thread group and distribute among the threads.
-    // A selected expert is NaN and loses to any value; see the clear below.
     auto arg_max = [](const kvp& a, const kvp& b) {
-        if(a.value > b.value || (a.value == b.value && a.key < b.key) || b.value != b.value)
+        if(a.value > b.value || (a.value == b.value && a.key < b.key))
         {
             return a;
         }
@@ -1080,27 +1089,35 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         }
         else
         {
-            // First, each thread does the local argmax
+            // First, each thread does the local argmax: the max, then the first
+            // column holding it. fmaxf (IEEE maxNum) skips a selected expert (NaN),
+            // and a -inf one left still beats it.
             max_val = row_chunk[0];
-            expert  = start_col;
 #pragma unroll
-            for(int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
-                ++ldg, col += COLS_PER_GROUP_LDG)
+            for(int ii = 1; ii < VPT; ++ii)
+            {
+                max_val = fmaxf(max_val, row_chunk[ii]);
+            }
+            expert = start_col;
+#pragma unroll
+            for(int ldg = LDG_PER_THREAD - 1, col = start_col + ldg * COLS_PER_GROUP_LDG;
+                ldg >= 0;
+                --ldg, col -= COLS_PER_GROUP_LDG)
             {
 #pragma unroll
-                for(int ii = 0; ii < ELTS_PER_LDG; ++ii)
+                for(int ii = ELTS_PER_LDG - 1; ii >= 0; --ii)
                 {
-                    float val = row_chunk[ldg * ELTS_PER_LDG + ii];
-
-                    // No check on the experts here since columns with the smallest index are
-                    // processed first and only updated if > (not >=). A selected expert
-                    // (NaN) seeding max_val gives way to the first one left.
-                    if(val > max_val || max_val != max_val)
+                    if(row_chunk[ldg * ELTS_PER_LDG + ii] == max_val)
                     {
-                        max_val = val;
-                        expert  = col + ii;
+                        expert = col + ii;
                     }
                 }
+            }
+            // Every expert of this thread is selected: bid below any expert left.
+            if(max_val != max_val)
+            {
+                max_val = -INFINITY;
+                expert  = INT_MAX;
             }
 
             // Now, we perform the argmax reduce.
@@ -1168,11 +1185,13 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     else
     {
         float thread_sum_rest = 0.f;
+        // fmaxf: a selected expert (NaN) adds 0. A dead row holds only -inf and
+        // NaN, so measuring from 0 instead of its -inf max adds 0 for each.
+        const float sum_max = dead_row ? 0.f : thread_max;
 #pragma unroll
         for(int ii = 0; ii < VPT; ++ii)
         {
-            // fmaxf: a selected expert (NaN) adds 0; a dead row adds nothing.
-            thread_sum_rest += dead_row ? 0.f : expf(fmaxf(row_chunk[ii], -INFINITY) - thread_max);
+            thread_sum_rest += expf(fmaxf(row_chunk[ii], -INFINITY) - sum_max);
         }
         float row_sum_rest = multithread_reduce(
             thread_sum_rest, [](float a, float b) { return a + b; }, THREADS_PER_ROW);

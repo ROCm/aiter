@@ -168,9 +168,10 @@ constexpr float SOFTPLUS_LOGIT_CLAMP = FLT_MAX;
 constexpr float RENORM_SUM_FLOOR = 1e-20f;
 
 // Marks an expert already selected, or a lane with no candidate left. NaN, so it
-// ranks below every score, -inf included: v_max_f32 (IEEE maxNum) drops it and
-// `x > NaN` is false, so a scan seeded with it must replace it explicitly. Scores
-// never hold NaN: invalid experts (NaN or -inf input) are stored as -inf, so they
+// ranks below every score, -inf included: fmaxf and v_max_f32 (IEEE maxNum) drop
+// it, and `NaN > x` is false, so a scan seeded with -inf never picks it (and has
+// to look for a -inf expert itself once no finite score is left). Scores never
+// hold NaN: invalid experts (NaN or -inf input) are stored as -inf, so they
 // still outbid this when a row has fewer than topk of them valid, and every
 // finite score, -FLT_MAX included, outbids them.
 constexpr float TAKEN = __builtin_nanf("");
@@ -1226,15 +1227,20 @@ void topk_gating_kernel_prefill(
 
     for(int k = 0; k < topk; ++k)
     {
-        float local_val  = row_chunk[0];
+        // The max, then the first expert holding it. fmaxf (IEEE maxNum) skips
+        // TAKEN, and a lane with only TAKEN left bids NaN, which the group
+        // argmax drops the same way.
+        float local_val = row_chunk[0];
+#pragma unroll
+        for(int i = 1; i < VPT; ++i)
+            local_val = fmaxf(local_val, row_chunk[i]);
         float local_orig = row_orig[0];
         int   local_idx  = lane_in_group * VPT;
 #pragma unroll
-        for(int i = 1; i < VPT; ++i)
+        for(int i = VPT - 1; i >= 0; --i)
         {
-            if(row_chunk[i] > local_val || local_val != local_val) // skip TAKEN
+            if(row_chunk[i] == local_val)
             {
-                local_val  = row_chunk[i];
                 local_orig = row_orig[i];
                 local_idx  = lane_in_group * VPT + i;
             }
@@ -1399,7 +1405,8 @@ __global__ void topk_gating_kernel(
     float topk_value  = 0.0f;
     for(int k = 0; k < topk; ++k)
     {
-        float max_val = TAKEN;
+        // Seeded with -inf, so TAKEN never wins; see TAKEN.
+        float max_val = -INFINITY;
         int max_idx   = k;
         for(int e = threadIdx.x; e < num_experts_vec; e += blockDim.x)
         {
@@ -1407,10 +1414,29 @@ __global__ void topk_gating_kernel(
 #pragma unroll
             for(size_t i = 0; i < vec_size; i++)
             {
-                if(tmp[i] > max_val || max_val != max_val) { max_val = tmp[i]; max_idx = e * vec_size + i; }
+                if(tmp[i] > max_val) { max_val = tmp[i]; max_idx = e * vec_size + i; }
             }
         }
         warpReduceMax_softplus(max_val, max_idx);
+        if(__builtin_expect(max_val == -INFINITY, 0))
+        {
+            // Only -inf experts are left: take one not yet TAKEN.
+            float left = -1.0f;
+            for(int e = threadIdx.x; e < num_experts_vec && left < 0.0f; e += blockDim.x)
+            {
+                f32vec tmp = scores_vec[e];
+#pragma unroll
+                for(size_t i = 0; i < vec_size; i++)
+                {
+                    if(left < 0.0f && tmp[i] == -INFINITY)
+                    {
+                        left    = 0.0f;
+                        max_idx = e * vec_size + i;
+                    }
+                }
+            }
+            warpReduceMax_softplus(left, max_idx);
+        }
         if(correction_bias != nullptr)
             max_val -= static_cast<float>(correction_bias[max_idx]);
         scores[max_idx] = TAKEN;
@@ -1598,7 +1624,8 @@ __global__ void topk_gating_kernel_smem_n(
 
     for(int k = 0; k < topk; ++k)
     {
-        float max_val = TAKEN;
+        // Seeded with -inf, so TAKEN never wins; see TAKEN.
+        float max_val = -INFINITY;
         int   max_idx = lane_in_row;  // fallback (never written)
         for(int e = lane_in_row; e < num_experts_vec; e += THREADS_PER_ROW)
         {
@@ -1606,13 +1633,32 @@ __global__ void topk_gating_kernel_smem_n(
 #pragma unroll
             for(int i = 0; i < vec_size; i++)
             {
-                if(tmp[i] > max_val || max_val != max_val) { max_val = tmp[i]; max_idx = e * vec_size + i; }
+                if(tmp[i] > max_val) { max_val = tmp[i]; max_idx = e * vec_size + i; }
             }
         }
         // The clear below is keyed on max_idx, so the winner has to be uniform
         // across the group or every tied lane blanks a different expert.
-        const int winner = subwarpArgmaxLane<THREADS_PER_ROW>(max_val);
-        max_idx          = __shfl(max_idx, winner, THREADS_PER_ROW);
+        int winner = subwarpArgmaxLane<THREADS_PER_ROW>(max_val);
+        if(__builtin_expect(max_val == -INFINITY, 0))
+        {
+            // Only -inf experts are left: take one not yet TAKEN.
+            float left = -1.0f;
+            for(int e = lane_in_row; e < num_experts_vec && left < 0.0f; e += THREADS_PER_ROW)
+            {
+                f32vec tmp = scores_vec[e];
+#pragma unroll
+                for(int i = 0; i < vec_size; i++)
+                {
+                    if(left < 0.0f && tmp[i] == -INFINITY)
+                    {
+                        left    = 0.0f;
+                        max_idx = e * vec_size + i;
+                    }
+                }
+            }
+            winner = subwarpArgmaxLane<THREADS_PER_ROW>(left);
+        }
+        max_idx = __shfl(max_idx, winner, THREADS_PER_ROW);
 
         if(correction_bias != nullptr)
             max_val -= static_cast<float>(correction_bias[max_idx]);
