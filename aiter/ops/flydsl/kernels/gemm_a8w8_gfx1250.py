@@ -838,14 +838,19 @@ def launch_gemm_a8w8(
                 return wt, sb_k, sa_k
             return wt, None, None
 
-        # Lookahead (next sub-step's loads before this one's WMMAs) wins for block-scaled
-        # kernels with one or two A rows (32-scale ones from tile_k 512 and 3 buffers);
-        # PTPC gains nothing, and with three or more A rows the second B and scale set
-        # spills.
+        # Lookahead: block-scaled, <= 2 A rows (spills past that); 32-scale from tile_k 512,
+        # with 3 buffers only up to 2 accumulator tiles. PTPC gains nothing.
         LOOKAHEAD = (
             wmma_m_rep <= 2
             and is_mxscale
-            and (mx128 or (tile_k >= 512 and num_buffers >= 3))
+            and (
+                mx128
+                or (
+                    tile_k >= 512
+                    and num_buffers >= 3
+                    and (num_buffers >= 4 or n_acc <= 2)
+                )
+            )
         )
 
         def _kstep(buf, sbuf, ks, cur, nxt_ks, prefetch_kt=None):
