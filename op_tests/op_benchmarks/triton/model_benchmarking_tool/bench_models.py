@@ -483,6 +483,7 @@ class RopeKernelHandler(KernelHandler):
             "hkv": shape["num_kv_heads"],
             "dqk": None,
             "dv": None,
+            # The shape "head_dim" is the rotated width.
             "rotary_dim": shape["head_dim"],
             "rotate_style": shape["rotate_style"],
             "rope_total_flops": bench_result,

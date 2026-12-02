@@ -1050,6 +1050,16 @@
                 "N": 128
             }
         ],
+        "rope": [
+            {
+                "num_heads": 64,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
+            }
+        ],
         "sparse_mqa": [
             {
                 "comment": "SWA",
@@ -1205,6 +1215,16 @@
                 "N": 128
             }
         ],
+        "rope": [
+            {
+                "num_heads": 128,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
+            }
+        ],
         "sparse_mqa": [
             {
                 "comment": "SWA",
@@ -1295,6 +1315,16 @@
             },
             {
                 "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 64,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
             }
         ],
         "mhc": [
@@ -1519,6 +1549,16 @@
             },
             {
                 "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 16,
+                "num_kv_heads": 2,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "neox"
             }
         ],
         "fused_rms_mxfp4_quant": [

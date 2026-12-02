@@ -68,14 +68,14 @@ more device memory than the GPU has. Use a larger `--TP` for such shapes.
 
 ### RoPE (`rope`)
 
-| Field          | Type   | Description |
-|---------------|--------|-------------|
-| `num_heads`   | int    | Total number of query heads. |
-| `num_kv_heads`| int    | Number of key/value heads. |
-| `head_dim`    | int    | Head dimension. |
-| `two_inputs`  | string | `"true"` or `"false"`. |
-| `positions`   | string | `"true"` or `"false"`. |
-| `rotate_style`| string | `"neox"` or `"gptj"`. |
+| Field         | Type   | Description                                                                                  |
+|---------------|--------|----------------------------------------------------------------------------------------------|
+| `num_heads`   | int    | Total number of query heads.                                                                 |
+| `num_kv_heads`| int    | Number of key/value heads.                                                                   |
+| `head_dim`    | int    | Rotated width (rotary dim), not the full head width. Use 64 for DeepSeek-style partial rope. |
+| `two_inputs`  | string | `"true"` or `"false"`.                                                                       |
+| `positions`   | string | `"true"` or `"false"`.                                                                       |
+| `rotate_style`| string | `"neox"` or `"gptj"`.                                                                        |
 
 ### MHA — Multi-Head Attention (`mha`)
 
