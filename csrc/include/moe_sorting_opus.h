@@ -27,7 +27,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           int dispatch_policy                             = 0,
                           std::optional<aiter_tensor_t> local_topk_ids   = std::nullopt,
                           std::optional<aiter_tensor_t> m_indices        = std::nullopt,
-                          std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt);
+                          std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt,
+                          std::optional<aiter_tensor_t> expert_info      = std::nullopt);
 
 // Narrow gfx950 decode helper. It fuses route sorting, BF16->MXFP4 activation
 // quantization and routed-output zeroing for H=4096, block_m=32 batches of
@@ -452,7 +453,10 @@ struct MoeSortingHostArgs
     // Besides, we require inter_dim to be multiple of 16 byte(make sure when alloc ws for fmoe)
     opus::index_t moe_buf_interm_dim; // p_moe_buf interm_dim
     opus::index_t moe_buf_elem_bytes; // p_moe_buf byte size(8bit, 16bit, 32bit, etc.)
-
+    // optional [num_experts + 1, 4] i32 (multi-phase path only, nullptr = not emitted):
+    // rows [first sorted row, tokens, expert, 0] by descending tokens (ties by expert id),
+    // then [experts with tokens, 0, 0, 0].
+    void* p_expert_info = nullptr;
 };
 
 template <typename Problem_>
@@ -1472,6 +1476,85 @@ moe_sorting_auto_is_oneshot(int tokens_, int num_experts_, int device_id_ = -1)
     return !(moe_sorting_device_is_gfx950(device_id_) && prefer_mp);
 }
 
+// --- expert table (MoeSortingHostArgs::p_expert_info), written by one workgroup ---
+namespace impl {
+// smem ints of moe_sorting_write_expert_info: buckets [4 * block], positions [E] and
+// wave sums [waves + 1] at the smallest wave size (32)
+OPUS_H_D constexpr opus::index_t moe_sorting_expert_info_smem_elems(opus::index_t block_size,
+                                                                    opus::index_t num_experts)
+{ return 4 * block_size + num_experts + block_size / 32 + 1; }
+
+// The experts' [first row, tokens, expert, 0] rows by descending tokens, then
+// [experts with tokens, 0, 0, 0]. A counting sort over the token counts (counts past the
+// last bucket share it); within a bucket the order is the atomics' arrival order, which
+// only this workgroup sees. `count(e)` and `first_row(e)` must be ready for every expert.
+template <typename IndexType, opus::index_t kBlockSize, typename Count, typename FirstRow>
+OPUS_D void moe_sorting_write_expert_info(void* p_expert_info,
+                                          opus::index_t num_experts,
+                                          const Count& count,
+                                          const FirstRow& first_row,
+                                          IndexType* smem)
+{
+    constexpr opus::index_t kWaves = kBlockSize / opus::get_warp_size();
+    constexpr opus::index_t kB     = 4 * kBlockSize; // 4 per thread
+    const opus::index_t ne         = num_experts;
+    IndexType* hist                = smem;      // [kB]
+    IndexType* pos                 = hist + kB; // [ne]
+    IndexType* wsum                = pos + ne;  // [kWaves + 1]
+    IndexType* p_info              = reinterpret_cast<IndexType*>(p_expert_info);
+    // Ascending key = descending tokens.
+    auto key = [&](IndexType c) { return kB - 1 - min(c, static_cast<IndexType>(kB - 1)); };
+
+    for(opus::index_t i = threadIdx.x; i < kB; i += kBlockSize)
+        hist[i] = 0;
+    if(threadIdx.x == 0)
+        wsum[kWaves] = 0;
+    __syncthreads();
+    IndexType active = 0;
+    for(opus::index_t e = threadIdx.x; e < ne; e += kBlockSize)
+    {
+        const IndexType c = count(e);
+        pos[e]            = atomicAdd(&hist[key(c)], 1);
+        active += c > 0 ? 1 : 0;
+    }
+    atomicAdd(&wsum[kWaves], active);
+    __syncthreads();
+
+    // Exclusive prefix sum of the buckets: thread t owns buckets 4t .. 4t + 3.
+    const opus::index_t lane_id = threadIdx.x % opus::get_warp_size();
+    const opus::index_t wave_id = threadIdx.x / opus::get_warp_size();
+    IndexType h[4];
+    opus::static_for<4>([&](auto i) { h[i.value] = hist[4 * threadIdx.x + i.value]; });
+    const IndexType local = h[0] + h[1] + h[2] + h[3];
+    IndexType incl        = local;
+    moe_sorting_wave_cumsum<IndexType, opus::get_warp_size()>(incl);
+    if(lane_id == opus::get_warp_size() - 1)
+        wsum[wave_id] = incl;
+    __syncthreads();
+    IndexType start = incl - local;
+    for(opus::index_t w = 0; w < wave_id; w++)
+        start += wsum[w];
+    opus::static_for<4>([&](auto i) {
+        hist[4 * threadIdx.x + i.value] = start;
+        start += h[i.value];
+    });
+    __syncthreads();
+
+    using row_t = opus::vector_t<IndexType, 4>;
+    for(opus::index_t e = threadIdx.x; e < ne; e += kBlockSize)
+    {
+        const IndexType c = count(e);
+        row_t row{first_row(e), c, static_cast<IndexType>(e), 0};
+        reinterpret_cast<row_t*>(p_info)[hist[key(c)] + pos[e]] = row;
+    }
+    if(threadIdx.x == 0)
+    {
+        row_t total{wsum[kWaves], 0, 0, 0};
+        reinterpret_cast<row_t*>(p_info)[ne] = total;
+    }
+}
+} // namespace impl
+
 // --- chunked counting sort: host-side plan (kernels further down) ---
 namespace impl {
 constexpr opus::index_t kMoeSortingChunkTokens    = 64;
@@ -1512,10 +1595,15 @@ OPUS_H opus::index_t moe_sorting_chunk_workspace_size(int tokens_, int num_exper
 }
 
 // LDS ints of the Place kernel: scratch + two wave sums per wave, start[E], local
-// id[E], token bitmask[2E]
-OPUS_H opus::index_t moe_sorting_chunk_place_smem_size(int num_experts_)
+// id[E], token bitmask[2E]; with the expert table, its workgroup's route counts[E] and
+// moe_sorting_write_expert_info's scratch follow
+OPUS_H opus::index_t moe_sorting_chunk_place_smem_size(int num_experts_, bool expert_info_ = false)
 {
-    return (4 + 2 * kMoeSortingChunkMaxWaves + 4 * num_experts_) * sizeof(int);
+    opus::index_t n = 4 + 2 * kMoeSortingChunkMaxWaves + 4 * num_experts_;
+    if(expert_info_)
+        n += num_experts_ +
+             moe_sorting_expert_info_smem_elems(kMoeSortingChunkBlockSize, num_experts_);
+    return n * sizeof(int);
 }
 } // namespace impl
 
@@ -2265,6 +2353,9 @@ struct MoeSortingMultiPhaseKernel_P23
         // dispatch_policy=1 (that single kernel) purely to get these two arrays.
         void* p_m_indices;      // [total_padded] sorted slot -> token id (pad = tokens)
         void* p_reverse_sorted; // [token*topk] (token, slot) -> sorted slot
+        // Optional expert table (MoeSortingHostArgs::p_expert_info), written by the
+        // workgroup right after the experts' ones.
+        void* p_expert_info;
 
         opus::index_t tokens;
         opus::index_t num_experts;
@@ -2302,6 +2393,7 @@ struct MoeSortingMultiPhaseKernel_P23
 
         k.p_m_indices      = h.p_m_indices;
         k.p_reverse_sorted = h.p_reverse_sorted;
+        k.p_expert_info    = h.p_expert_info;
 
         k.tokens         = h.tokens;
         k.num_experts    = h.num_experts;
@@ -2329,7 +2421,8 @@ struct MoeSortingMultiPhaseKernel_P23
 
     OPUS_H static constexpr auto GridSize(const Hargs& h)
     {
-        return dim3(h.num_experts + get_num_cu() * OCCUPANCY);
+        return dim3(h.num_experts + (h.p_expert_info != nullptr ? 1 : 0) +
+                    get_num_cu() * OCCUPANCY);
     }
 
     OPUS_H static constexpr auto BlockSize(const Hargs&) { return dim3(kBlockSize); }
@@ -2340,7 +2433,47 @@ struct MoeSortingMultiPhaseKernel_P23
         const auto smem_23 =
             impl::moe_sorting_get_smem_size_p23(h.num_experts, h.p_local_topk_ids != nullptr);
         const auto smem_sf = kBlockSize * 4 * sizeof(IndexType);
-        return max(smem_23, smem_sf);
+        // expert table (write_expert_info)
+        const auto smem_ei = h.p_expert_info != nullptr
+                                 ? expert_info_smem_elems(h.num_experts) *
+                                       static_cast<opus::index_t>(sizeof(IndexType))
+                                 : 0;
+        return max(max(smem_23, smem_sf), smem_ei);
+    }
+
+    // Expert table scratch in smem (IndexType units), after the cumsum section's header,
+    // cumsum and local ids.
+    OPUS_H_D static constexpr opus::index_t expert_info_smem_offset(opus::index_t num_experts)
+    {
+        return 4 + 2 * kBlockSize / opus::get_warp_size() + 2 * num_experts + 1;
+    }
+
+    OPUS_H_D static constexpr opus::index_t expert_info_smem_elems(opus::index_t num_experts)
+    {
+        return expert_info_smem_offset(num_experts) +
+               impl::moe_sorting_expert_info_smem_elems(kBlockSize, num_experts);
+    }
+
+    // The workgroup after the experts' ones. Runs after the cumsum loop, so the first rows
+    // sit in p_expert_cumsum_smem.
+    OPUS_D static void write_expert_info(const Kargs& kargs, char* smem)
+    {
+        IndexType* s                          = reinterpret_cast<IndexType*>(smem);
+        const IndexType* p_expert_cumsum_smem = s + 4 + 2 * kBlockSize / opus::get_warp_size();
+        const IndexType* p_cnt = reinterpret_cast<const IndexType*>(kargs.p_expert_cumsum);
+        const IndexType* p_local_expert_mask =
+            static_cast<const IndexType*>(kargs.p_local_expert_mask);
+        impl::moe_sorting_write_expert_info<IndexType, kBlockSize>(
+            kargs.p_expert_info,
+            kargs.num_experts,
+            [&](opus::index_t e) {
+                IndexType c = p_cnt[e];
+                if constexpr(Problem::LocalExpertMasking)
+                    c = p_local_expert_mask[e] ? c : 0;
+                return c;
+            },
+            [&](opus::index_t e) { return p_expert_cumsum_smem[e]; },
+            s + expert_info_smem_offset(kargs.num_experts));
     }
 
     // reduce single pixel within a wave
@@ -2357,14 +2490,16 @@ struct MoeSortingMultiPhaseKernel_P23
             }
         }();
 
-        if(static_cast<opus::index_t>(blockIdx.x) >= kargs.num_experts)
+        const opus::index_t n_info = kargs.p_expert_info != nullptr ? 1 : 0;
+        const bool info_block      = n_info && blockIdx.x == kargs.num_experts;
+        if(static_cast<opus::index_t>(blockIdx.x) >= kargs.num_experts && !info_block)
         {
             impl::moe_buf_set_zero_kernel_2d<kBlockSize>(kargs.p_moe_buf,
                                                          tokens,
                                                          kargs.moe_buf_interm_dim,
                                                          kargs.moe_buf_elem_bytes,
-                                                         blockIdx.x - kargs.num_experts,
-                                                         gridDim.x - kargs.num_experts);
+                                                         blockIdx.x - kargs.num_experts - n_info,
+                                                         gridDim.x - kargs.num_experts - n_info);
             return;
         }
 
@@ -2523,6 +2658,11 @@ struct MoeSortingMultiPhaseKernel_P23
         }
 
         __syncthreads();
+        if(info_block)
+        {
+            write_expert_info(kargs, smem);
+            return;
+        }
         if(kargs.p_local_topk_ids != nullptr && blockIdx.x == 0)
         {
             const IndexType* p_topk_ids = static_cast<const IndexType*>(kargs.p_topk_ids);
@@ -3025,6 +3165,9 @@ struct MoeSortingChunkPlaceKernel
         void* p_local_topk_ids;
         void* p_m_indices;      // [total_padded] sorted slot -> token id (pad = tokens)
         void* p_reverse_sorted; // [token*topk] (token, slot) -> sorted slot
+        // Optional expert table (MoeSortingHostArgs::p_expert_info), written by the
+        // workgroup right after the groups' ones.
+        void* p_expert_info;
 
         opus::index_t tokens;
         opus::index_t num_experts;
@@ -3072,6 +3215,7 @@ struct MoeSortingChunkPlaceKernel
         k.p_local_topk_ids        = h.p_local_topk_ids;
         k.p_m_indices             = h.p_m_indices;
         k.p_reverse_sorted        = h.p_reverse_sorted;
+        k.p_expert_info           = h.p_expert_info;
         k.tokens                  = h.tokens;
         k.num_experts             = h.num_experts;
         k.num_groups              = plan.groups;
@@ -3087,13 +3231,12 @@ struct MoeSortingChunkPlaceKernel
 
     OPUS_H static auto GridSize(const Hargs& h)
     {
-        return dim3(impl::moe_sorting_chunk_plan(h.tokens).groups + zero_blocks(h));
+        return dim3(impl::moe_sorting_chunk_plan(h.tokens).groups +
+                    (h.p_expert_info != nullptr ? 1 : 0) + zero_blocks(h));
     }
     OPUS_H static constexpr auto BlockSize(const Hargs&) { return dim3(kBlockSize); }
     OPUS_H static auto GetSmemSize(const Hargs& h)
-    {
-        return impl::moe_sorting_chunk_place_smem_size(h.num_experts);
-    }
+    { return impl::moe_sorting_chunk_place_smem_size(h.num_experts, h.p_expert_info != nullptr); }
 
     OPUS_D void operator()(Kargs kargs) const
     {
@@ -3104,14 +3247,16 @@ struct MoeSortingChunkPlaceKernel
                 return kargs.tokens;
         }();
 
-        if(static_cast<opus::index_t>(blockIdx.x) >= kargs.num_groups)
+        const opus::index_t n_info = kargs.p_expert_info != nullptr ? 1 : 0;
+        const bool info_block      = n_info && blockIdx.x == kargs.num_groups;
+        if(static_cast<opus::index_t>(blockIdx.x) >= kargs.num_groups && !info_block)
         {
             impl::moe_buf_set_zero_kernel_2d<kBlockSize>(kargs.p_moe_buf,
                                                          tokens,
                                                          kargs.moe_buf_interm_dim,
                                                          kargs.moe_buf_elem_bytes,
-                                                         blockIdx.x - kargs.num_groups,
-                                                         gridDim.x - kargs.num_groups);
+                                                         blockIdx.x - kargs.num_groups - n_info,
+                                                         gridDim.x - kargs.num_groups - n_info);
             return;
         }
 
@@ -3122,6 +3267,8 @@ struct MoeSortingChunkPlaceKernel
         IndexType* p_start_smem  = s + 4 + 2 * kMaxWaves;            // [E]
         IndexType* p_lid_smem    = p_start_smem + kargs.num_experts; // [E]
         uint32_t* p_mask         = reinterpret_cast<uint32_t*>(p_lid_smem + kargs.num_experts);
+        // the expert table's workgroup: the experts' routes [E], then the table's scratch
+        IndexType* p_cnt_smem    = reinterpret_cast<IndexType*>(p_mask + 2 * kargs.num_experts);
         const bool emit_local_id = kargs.p_local_topk_ids != nullptr;
 
         const opus::index_t group   = blockIdx.x;
@@ -3258,6 +3405,12 @@ struct MoeSortingChunkPlaceKernel
                 if(position < kargs.num_experts)
                 {
                     const IndexType e_start = out_0 * unit;
+                    if(info_block)
+                    {
+                        p_start_smem[position] = e_start;
+                        p_cnt_smem[position]   = a_;
+                        continue;
+                    }
                     const IndexType lid     = Problem::LocalExpertMasking ? out_1 : position;
                     p_start_smem[position]  = e_start + pre_;
                     p_lid_smem[position]    = b_ ? lid : -1;
@@ -3302,6 +3455,16 @@ struct MoeSortingChunkPlaceKernel
             }
         }
         __syncthreads();
+        if(info_block)
+        {
+            impl::moe_sorting_write_expert_info<IndexType, kBlockSize>(
+                kargs.p_expert_info,
+                kargs.num_experts,
+                [&](opus::index_t e) { return p_cnt_smem[e]; },
+                [&](opus::index_t e) { return p_start_smem[e]; },
+                p_cnt_smem + kargs.num_experts);
+            return;
+        }
 
         // ---- the group's routes, chunk by chunk ----
         auto is_routed = [&](IndexType eid, opus::index_t i_token) {
@@ -3639,6 +3802,12 @@ moe_sorting_opus_mp(moe_sorting_opus_trait t, moe_sorting_opus_args a, aiter::st
             if(a.topk > 256)
             {
                 printf("opus moe_sorting: do not support large topk %d\n", a.topk);
+                return -1;
+            }
+            if(a.p_expert_info != nullptr && aiter::impl::moe_sorting_chunk_place_smem_size(
+                                                 a.num_experts, true) > opus::get_smem_size())
+            {
+                printf("opus moe_sorting: no expert table for %d experts\n", a.num_experts);
                 return -1;
             }
             if(t.local_expert_masking)

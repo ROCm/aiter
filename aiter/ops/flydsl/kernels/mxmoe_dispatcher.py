@@ -4,11 +4,12 @@
 
 import functools
 import os
+import types
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Int8, T
+from flydsl.expr.typing import Int8, Int32, T
 
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
@@ -16,6 +17,7 @@ from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
+    ES_TAIL_BYTES,
     gemm2_body_v2,
     global_typed_ptr,
     issue_a_load_lds_dt,
@@ -146,6 +148,7 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    g2_es=None,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
     SBM = _norm_sbm(SBM, BM)
@@ -250,6 +253,10 @@ def compile_gemm2_a4w4_port(
         aStages = 3 if (not g2_bf16_lds or 3 * slot_bytes <= c_lds_bytes) else 2
     a_slot_alias = aStages <= kStages
     lds_bytes = max(c_lds_bytes, aStages * slot_bytes)
+    if g2_es is not None:
+        aStages = INTER_MAX // BK
+        es_a_bytes = aStages * slot_bytes + ES_TAIL_BYTES
+        lds_bytes = c_lds_bytes + 2 * es_a_bytes
     # _ldspa: the bf16 scatter epilogue writes C through LDS with 16-byte nt stores.
     g2_scatter_lds_pairs = bool(g2_scatter_lds_pairs)
     if g2_scatter_lds_pairs:
@@ -309,7 +316,20 @@ def compile_gemm2_a4w4_port(
             "a8w4/fp8-A gemm2 persist is not supported (known-broken F2 path: cos=0 at large M). "
             "Use persist only with a_dtype='fp4', or run a8w4 with persist=False."
         )
-    if persist_flat:
+    if g2_es is not None:
+        if not (
+            use_reduce
+            and not is_f8
+            and b_dtype == "fp4"
+            and cu_num > 0
+            and (BM, BN, BK, INTER_MAX) == (32, 256, 128, 512)
+        ):
+            raise AssertionError(
+                "g2_es needs a4w4 epilog='reduce', cu_num>0, BM=32, BN=256, BK=128 "
+                "and INTER_MAX=512"
+            )
+        persist_tag = f"_pes_cu{cu_num}_ne{g2_es}"
+    elif persist_flat:
         persist_tag = f"_pflat_cu{cu_num}"
     elif persist:
         persist_tag = f"_persist_cu{cu_num}"
@@ -429,7 +449,7 @@ def compile_gemm2_a4w4_port(
             valid_tokens = global_typed_ptr(arg_cumsum, T.i32)[1]
             write_limit = (valid_tokens < i32_M).select(valid_tokens, i32_M)
 
-        def run_unit(unit_bx, mn_idx=None):
+        def run_unit(unit_bx, mn_idx=None, es=None):
             gemm2_body_v2(
                 lds_base_i32,
                 arg_ascale,
@@ -482,12 +502,108 @@ def compile_gemm2_a4w4_port(
                 output_n_base=output_n_base,
                 output_width=output_width,
                 write_limit=write_limit,
+                es=es,
             )
 
         if const_expr(mn_idx is not None):
             issue_all_a_loads(mn_idx[0] * fx.Int32(BM))
             rocdl.sched_barrier(0)
             run_unit(fx.Int32(0), mn_idx=mn_idx)
+        elif const_expr(g2_es is not None):
+            einfo = global_typed_ptr(arg_out_scale, T.i32)
+            n_act = fx.Int32(rocdl.readfirstlane(T.i32, einfo[g2_es * 4]))
+            n_acc, k_tiles = BN // 64, INTER_MAX // BK
+
+            def w2_regs():
+                bq = [
+                    [[fx.make_rmem_tensor(4, Int32)] for _ in range_constexpr(n_acc)]
+                    for _ in range_constexpr(k_tiles)
+                ]
+                bs = [
+                    [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(n_acc // 2)]
+                    for _ in range_constexpr(2)
+                ]
+                return bq, bs
+
+            (bq, bs), (bq_n, bs_n) = w2_regs(), w2_regs()
+            stage_a = types.SimpleNamespace(bq=bq_n[0:2], bs=bs_n[0])
+            stage_b = types.SimpleNamespace(bq=bq_n[2:4], bs=bs_n[1])
+
+            def place_half(h, st):
+                for i in range_constexpr(2):
+                    for j in range_constexpr(n_acc):
+                        bq[2 * h + i][j][0].store(st.bq[i][j][0].load())
+                for m in range_constexpr(n_acc // 2):
+                    bs[h][m].store(st.bs[m].load())
+
+            def es_chunk(pc, c, t, st=None, first=None):
+                m_block = _udiv(pc.base, BM) + c
+                gpu.barrier()
+                par = t & fx.Int32(1)
+                es = types.SimpleNamespace(
+                    e=pc.e,
+                    bq=bq,
+                    bs=bs,
+                    stage=(
+                        None
+                        if st is None
+                        else types.SimpleNamespace(
+                            bq=st.bq,
+                            bs=st.bs,
+                            e=pc.e_n,
+                            n_block=pc.nb_n,
+                            h=c,
+                            nbytes=pc.nxt_bytes,
+                        )
+                    ),
+                    a_off=fx.Int32(c_lds_bytes) + par * fx.Int32(es_a_bytes),
+                    a_off_n=fx.Int32(c_lds_bytes + es_a_bytes)
+                    - par * fx.Int32(es_a_bytes),
+                    m_row_n=(c + fx.Int32(1) < pc.n_run).select(
+                        (m_block + fx.Int32(1)) * fx.Int32(BM), pc.m_row_n
+                    ),
+                    first=first,
+                )
+                run_unit(fx.Int32(0), mn_idx=(m_block, pc.n_block), es=es)
+                rocdl.sched_barrier(0)
+
+            n_wg = fx.Int32(gpu.grid_dim.x)
+            n_panels = n_act * num_n_blocks
+            p0 = (bx_i32 % 8) * _udiv(n_wg, 8) + bx_i32 // 8
+            t0 = fx.Int32(0)
+            for p in range(p0, n_panels, gpu.grid_dim.x):
+                row = _udiv(fx.Int32(p), num_n_blocks)
+                base = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4]))
+                rows = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4 + 1]))
+                e = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row * 4 + 2]))
+                n_block = fx.Int32(p) - row * num_n_blocks
+                n_chunks = (rows + BM - 1) // BM
+                n_run = fx.max(n_chunks, fx.Int32(2))
+                pn = fx.Int32(p) + n_wg
+                has_next = pn < n_panels
+                pn = has_next.select(pn, fx.Int32(p))
+                row_n = _udiv(pn, num_n_blocks)
+                base_n = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row_n * 4]))
+                e_n = fx.Int32(rocdl.readfirstlane(T.i32, einfo[row_n * 4 + 2]))
+                pc = types.SimpleNamespace(
+                    base=base,
+                    e=e,
+                    n_block=n_block,
+                    n_run=n_run,
+                    m_row_n=_udiv(base_n, BM) * fx.Int32(BM),
+                    e_n=e_n,
+                    nb_n=pn - row_n * num_n_blocks,
+                    nxt_bytes=has_next.select(fx.Int64(1 << 30), fx.Int64(0)),
+                )
+                place_half(0, stage_a)
+                place_half(1, stage_b)
+                es_chunk(pc, fx.Int32(0), t0, stage_a, first=fx.Int32(p) == p0)
+                es_chunk(pc, fx.Int32(1), t0 + fx.Int32(1), stage_b)
+                if n_chunks > fx.Int32(2):
+                    es_chunk(pc, fx.Int32(2), t0 + fx.Int32(2))
+                for c in range(fx.Int32(3), n_chunks, fx.Int32(1)):
+                    es_chunk(pc, fx.Int32(c), t0 + fx.Int32(c))
+                t0 = t0 + n_run
         elif const_expr(persist_flat):
             cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
             bound = _udiv(cumsum0, BM) * num_n_blocks
@@ -690,7 +806,9 @@ def compile_gemm2_a4w4_port(
     ):
         # i32_max_m_blocks sizes buffer resources; i32_grid_blocks bounds the launch to real m-blocks.
         num_n_blocks = fx.Int32(fx.Uint32(i32_hidden) // fx.Uint32(BN))
-        if const_expr(persist_flat):
+        if const_expr(g2_es is not None):
+            grid_x = i32_grid_blocks
+        elif const_expr(persist_flat):
             total_work = i32_max_m_blocks * num_n_blocks
             grid_x = (total_work > fx.Int32(4 * cu_num)).select(
                 fx.Int32(cu_num), total_work
@@ -716,6 +834,8 @@ def compile_gemm2_a4w4_port(
             i32_grid_blocks,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if g2_es is not None:
+        launch_gemm2.compile_hints = {"waves_per_eu": 2}
     return launch_gemm2
 
 
@@ -745,6 +865,7 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    g2_es=None,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -786,6 +907,7 @@ def get_g2(
         g2_prefetch_ids,
         use_valid_token_count,
         bool(g2_scatter_lds_pairs),
+        g2_es,
     )
     launch = G2_CACHE.get(key)
     if launch is None:
@@ -813,6 +935,7 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+            g2_es=g2_es,
         )
         # The key holds every compile argument, the env knobs resolved above
         # included. The cache builds an entry from a launcher it compiles
@@ -860,6 +983,7 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    g2_es=False,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
 
@@ -930,6 +1054,23 @@ def mxfp4_moe_gemm2(
             "FlyDSL v2 GEMM2 requires sorted_weights; "
             "doweight_stage1=True is not supported"
         )
+    expert_info = getattr(sorted_expert_ids, "aiter_expert_info", None)
+    if (
+        g2_es
+        and expert_info is not None
+        and epilog == "reduce"
+        and a_dtype == b_dtype == "fp4"
+        and bias is None
+        and not is_ep
+        and D_INTER == 512
+        and SBM % 32 == 0
+        and SBM >= 64
+    ):
+        g2_es, persist, out_scale = NE, True, expert_info
+        if cu_num <= 0:
+            cu_num = get_cu_num()
+    else:
+        g2_es = None
     if epilog == "scatter":
         HIDDEN_MAX = D_HIDDEN
     if bias is not None:
@@ -967,9 +1108,12 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+        g2_es=g2_es,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
-    if persist:
+    if g2_es is not None:
+        grid_blocks = 2 * cu_num
+    elif persist:
         # Fixed grid: cu_num m-slots; each block loops over its m-tiles.
         grid_blocks = cu_num
     elif n_sorted_padded is not None:

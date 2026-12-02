@@ -526,6 +526,15 @@ def stage2_uses_route_reduce(stage2: Callable) -> bool:
     return False
 
 
+def _stage2_uses_es(stage2: Callable) -> bool:
+    """Whether stage2 is a persist-es layout GEMM2, which reads the sort's expert table."""
+    keywords = getattr(stage2, "keywords", {})
+    cfg = parse_flydsl_v2_gemm2_kernel(
+        keywords.get("kernelName2") or keywords.get("kernelName", "")
+    )
+    return cfg is not None and cfg["es"]
+
+
 def _stage2_runtime_uses_route_reduce(
     stage2: Callable,
     token_num: int,
@@ -2129,6 +2138,7 @@ def _fused_moe_impl(
             and asm_mode is not AsmMoeMode.POST_REDUCE,
             flat=asm_mode,
             output=sort_output,
+            output_expert_info=_stage2_uses_es(metadata.stage2),
         )
         if need_local_topk_ids:
             (
@@ -3934,6 +3944,7 @@ def _flydsl_v2_stage2_wrapper(
         g2_scatter_lds_pairs=cfg["scatter_lds_pairs"]
         and not _s2_fp4_scatter
         and bias2 is None,
+        g2_es=cfg["es"],
     )
     if _s2_fp4_scatter:
         aiter.mxfp4_moe_scatter_reduce_q(
@@ -4051,6 +4062,7 @@ def _flydsl_v2_stage2_per_slot(
         bias=bias2,
         is_ep=is_ep,
         use_valid_token_count=use_valid_token_count,
+        g2_es=cfg["es"],
     )
     return per_slot_out
 

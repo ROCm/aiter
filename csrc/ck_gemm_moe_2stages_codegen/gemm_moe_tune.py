@@ -1751,6 +1751,7 @@ class FmoeTuner(TunerCommon):
         act_type,
         ep=0,
         ep_seed=0,
+        es=False,
         device="cuda",
     ):
         if ep:
@@ -1783,7 +1784,9 @@ class FmoeTuner(TunerCommon):
                 situ_beta=DEFAULT_SITUV2_BETA,
                 situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
             )
-            v = _v2_build_inputs(d, token, model_dim, inter_dim, expert, topk, blockM)
+            v = _v2_build_inputs(
+                d, token, model_dim, inter_dim, expert, topk, blockM, es=es
+            )
         _v2_populate_stage2(d, v, token, topk, blockM)
         return {
             "isq": v["isq"],
@@ -1883,6 +1886,7 @@ class FmoeTuner(TunerCommon):
             is_ep=is_ep,
             use_valid_token_count=is_ep,
             g2_scatter_lds_pairs=kparams.get("scatter_lds_pairs", False),
+            g2_es=kparams.get("es", False),
         )
         if epilog == "scatter":
             n_valid = int(n)
@@ -4950,6 +4954,8 @@ class FmoeTuner(TunerCommon):
                 model_dim=model_dim,
                 inter_dim=inter_dim,
             ).items():
+                if ep and kp.get("es"):
+                    continue
                 kp = {**kp, "a_dtype": adtype}
                 # flat=0, v2=1
                 tasks.append(
@@ -4968,6 +4974,7 @@ class FmoeTuner(TunerCommon):
                             act_type,
                             ep,
                             ep_seed,
+                            kp.get("es", False),
                         ),
                         FmoeTuner.run_flydsl_v2_stage2_out,
                         (
