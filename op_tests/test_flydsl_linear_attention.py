@@ -1350,6 +1350,19 @@ def test_gdn_fused_decode_conv_state_layouts_do_not_share_a_handle():
             assert torch.equal(a, b), "a conv state layout reused another's handle"
 
 
+def test_gdn_fused_arrival_counter_grows_geometrically(monkeypatch):
+    """Growing counters double, and the old buffers (kept for captured graphs) add up
+    to less than the newest one."""
+    monkeypatch.setattr(gdn_decode, "_COUNTERS", {})
+    monkeypatch.setattr(gdn_decode, "_RETIRED_COUNTERS", [])
+    sizes = []
+    for n in range(1 << 16, 1 << 19, 4099):
+        sizes.append(gdn_decode._arrival_counter("cpu", n).numel())
+    assert sorted(set(sizes)) == [1 << 16, 1 << 17, 1 << 18, 1 << 19]
+    retired = sum(b.numel() for b in gdn_decode._RETIRED_COUNTERS)
+    assert retired < sizes[-1]
+
+
 @_gdn_fused_only
 def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
     H, HV, D, B, T = 8, 24, GDN_HEAD_K_DIM, 2, 2

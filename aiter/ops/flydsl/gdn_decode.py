@@ -64,9 +64,15 @@ def _arrival_counter(device, n: int) -> torch.Tensor:
         assert (
             not torch.cuda.is_current_stream_capturing()
         ), "GDN decode arrival counter must be allocated before CUDA graph capture"
+        # grow to the next power of two (at least 2x): the buffers kept alive for
+        # captured graphs then add up to less than the newest one
+        size = 1 << 16
+        while size < n:
+            size *= 2
         if buf is not None:
+            size = max(size, 2 * buf.numel())
             _RETIRED_COUNTERS.append(buf)
-        buf = torch.zeros(max(n, 1 << 16), dtype=torch.int32, device=device)
+        buf = torch.zeros(size, dtype=torch.int32, device=device)
         _COUNTERS[str(device)] = buf
     return buf
 
