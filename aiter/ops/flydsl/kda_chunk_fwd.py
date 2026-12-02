@@ -547,6 +547,7 @@ def chunk_kda_fwd_prepare_flydsl(
             varlen,
             g.dtype,
             use_bias,
+            wave_local=_I16_WAVE_LOCAL,
         )
     else:
         intra = compile_intra(
@@ -1203,6 +1204,8 @@ _AFFINE16 = _truthy(os.environ.get("AITER_KDA_FWD_AFFINE16", "1"))
 _R16_NBUF = int(os.environ.get("AITER_KDA_FWD_R16_NBUF", "0"))
 # compile_recurrence16 loads a tile's LDS operands during the previous tile.
 _R16_PF = _truthy(os.environ.get("AITER_KDA_FWD_R16_PF", "1"))
+# compile_intra16 without workgroup barriers (each wave's LDS is its own).
+_I16_WAVE_LOCAL = _truthy(os.environ.get("AITER_KDA_FWD_I16_WAVE_LOCAL", "1"))
 # compile_affine_scan (V columns, row groups) per workgroup, "<bv>x<nm>".
 _SCAN_CFG = tuple(
     int(x) for x in os.environ.get("AITER_KDA_FWD_SCAN", "16x4").split("x")

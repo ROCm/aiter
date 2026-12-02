@@ -1188,6 +1188,7 @@ def compile_intra16(
     varlen: bool = False,
     g_dtype: torch.dtype = torch.float32,
     has_bias: bool = False,
+    wave_local: bool = True,
 ):
     """``compile_intra(..., compact=True, rsolve=3)`` for the ``lower_bound``
     gate, with each 16-token tile on one wave.
@@ -1205,7 +1206,12 @@ def compile_intra16(
     that row, ``bt`` beta, and head-major ``[B * H, T, 16]`` bf16 diagonal
     blocks: ``Aqk`` gets ``scale q k^T`` (lower triangle), ``mx``
     ``(I + L_II)^-1``.
+
+    A wave's LDS (its staged rows, its L_II) is its own, and a wave's LDS
+    accesses complete in order: ``wave_local`` drops the workgroup barriers
+    and stages qg / kg / w one after another in one buffer per wave.
     """
+    NO = 1 if wave_local else 3  # staged outputs per wave
     QN = _num(qk_dtype)
     BN = _num(beta_dtype)
     GN = _num(g_dtype)
@@ -1217,7 +1223,7 @@ def compile_intra16(
         # L_II of each wave's tile, then (I + L_II)^-1 over it (the wave reads
         # its L_II into registers first).
         l: fx.Array[fx.Float32, 4 * 256, 16]
-        o: fx.Array[fx.BFloat16, 4 * 3 * 16 * K, 16]  # qg / kg / w staging
+        o: fx.Array[fx.BFloat16, 4 * NO * 16 * K, 16]  # qg / kg / w staging
 
     @flyc.kernel(name="kda_fwd_intra16_flydsl")
     def kernel(
@@ -1294,31 +1300,59 @@ def compile_intra16(
                 x_r.append(x)
             if r == _min(wave * 16 + 15, nvalid - 1):
                 _row_st(_vflat(gc, hk, 4), r * (H * K), c0, x_r, F32)
-            # Staged in LDS and stored after the next barrier a row per 16 lanes:
-            # straight from these registers a b128 store would write 16-byte
-            # pieces of 16 rows (32 partly written cache lines).
+            # Staged in LDS and stored a row per 16 lanes: straight from these
+            # registers a b128 store would write 16-byte pieces of 16 rows (32
+            # partly written cache lines).
             lds = fx.SharedAllocator().allocate(Smem).peek()
-            s_o8 = _lds_n(lds.o, 4 * 3 * 16 * K, 8)
-            obase = wave * (3 * 16 * K)
+            s_o8 = _lds_n(lds.o, 4 * NO * 16 * K, 8)
+            obase = wave * (NO * 16 * K)
+            cp8 = fx.make_copy_atom(fx.UniversalCopy(128), BF)
+            gp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
 
             # Each output is formed 8 columns at a time and staged right away,
             # and the tile's total / split (rows 15 / 7) are re-read with DPP
             # where used: only q, k and the cumsum stay live (VGPR budget).
             def stage(t_, val):
+                tb = obase + (t_ % NO) * 16 * K
                 for m in range_constexpr(NE // 8):
                     lds_st_n(
                         s_o8,
-                        obase + t_ * 16 * K + _swz(lr, c0 + 8 * m, K, 8),
+                        tb + _swz(lr, c0 + 8 * m, K, 8),
                         [val(e) for e in range(8 * m, 8 * m + 8)],
                         BF,
                     )
 
+            def unstage(t_, dst):
+                # Rows 4 i + l4 of the tile, 8 columns per lane: 4 whole rows a store.
+                tb = obase + (t_ % NO) * 16 * K
+                dv = _vflat(dst, hk, 8)
+                for i in range_constexpr(4):
+                    ro = 4 * i + l4
+                    frag = fx.make_rmem_tensor(8, BF)
+                    fx.copy(
+                        cp8,
+                        fx.slice(s_o8, ((tb + _swz(ro, lr * 8, K, 8)) // 8, None)),
+                        frag,
+                    )
+                    if wave * 16 + ro < nvalid:
+                        fx.copy(
+                            gp8,
+                            frag,
+                            fx.slice(dv, (((wave * 16 + ro) * (H * K) + lr * 8) // 8, None)),
+                        )
+
             def row_of(e, src):
                 return _dpp_f32(x_r[e], _DPP_ROW_SHARE | src)
 
-            stage(0, lambda e: q_r[e] * _exp2(x_r[e]))
-            stage(1, lambda e: k_r[e] * _exp2(row_of(e, 15) - x_r[e]))
-            stage(2, lambda e: k_r[e].to(BF).to(F32) * beta_r * _exp2(x_r[e]))
+            outs = (
+                (qg, lambda e: q_r[e] * _exp2(x_r[e])),
+                (kg, lambda e: k_r[e] * _exp2(row_of(e, 15) - x_r[e])),
+                (w, lambda e: k_r[e].to(BF).to(F32) * beta_r * _exp2(x_r[e])),
+            )
+            for t_ in range_constexpr(3):
+                stage(t_, outs[t_][1])
+                if const_expr(wave_local):
+                    unstage(t_, outs[t_][0])
             if rv:
                 if l4 == 0:
                     stg(
@@ -1371,33 +1405,10 @@ def compile_intra16(
                     [_sel(j0 + vi <= lr, acc_q[vi] * scale, _zero()) for vi in range_constexpr(4)],
                     BF,
                 )
-            gpu.barrier()
-            cp8 = fx.make_copy_atom(fx.UniversalCopy(128), BF)
-            gp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
-
-            def unstage(t_, dst):
-                # Rows 4 i + l4 of the tile, 8 columns per lane: 4 whole rows a store.
-                dv = _vflat(dst, hk, 8)
-                for i in range_constexpr(4):
-                    ro = 4 * i + l4
-                    frag = fx.make_rmem_tensor(8, BF)
-                    fx.copy(
-                        cp8,
-                        fx.slice(
-                            s_o8, ((obase + t_ * 16 * K + _swz(ro, lr * 8, K, 8)) // 8, None)
-                        ),
-                        frag,
-                    )
-                    if wave * 16 + ro < nvalid:
-                        fx.copy(
-                            gp8,
-                            frag,
-                            fx.slice(dv, (((wave * 16 + ro) * (H * K) + lr * 8) // 8, None)),
-                        )
-
-            unstage(0, qg)
-            unstage(1, kg)
-            unstage(2, w)
+            if const_expr(not wave_local):
+                gpu.barrier()
+                for t_ in range_constexpr(3):
+                    unstage(t_, outs[t_][0])
 
             # (I + L_II)^-1 by forward substitution, as compile_intra: lane
             # (dc, dseg) keeps rows dseg + 4m of column dc.
@@ -1418,7 +1429,8 @@ def compile_intra16(
                 )
             for m in range_constexpr(4):
                 lds_st(s_x, lbase + (dseg + 4 * m) * 16 + dc, x_d[m])
-            gpu.barrier()
+            if const_expr(not wave_local):
+                gpu.barrier()
             if rv:
                 stg_n(
                     _vflat(mx, fx.Int64(0), 4),
