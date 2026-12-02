@@ -796,10 +796,16 @@ def int8_4wave_reference(case):
 
 @torch.no_grad()
 def run_ptpc_fused_splitk_ci_correctness():
-    """gfx1250 PTPC fused split-K: one launch, FP32 reference, bytes of the unfused twin, graph replay."""
+    """gfx1250 PTPC fused split-K: one launch, FP32 reference, bytes of the unfused twin, graph replay,
+    and the unfused partials of a caller's buffer (partials=) for a fused kernel name.
+    """
     if get_gfx() != "gfx1250":
         aiter.logger.info("PTPC fused split-K correctness: skipped, requires gfx1250")
         return
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        parse_wmma_kernel_name,
+        reduce_splitk_partials_gfx1250,
+    )
     from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
         run_gemm_a8w8_bpreshuffle_gfx1250 as run,
     )
@@ -838,6 +844,21 @@ def run_ptpc_fused_splitk_ci_correctness():
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(out, twin), f"{name}_fsk: graph replay differs at M={m}"
+            # partials=: the unfused (split_k, M, N) layout, Out untouched until the reduce
+            held = torch.full_like(out, float("nan"))
+            split_k = parse_wmma_kernel_name(name)["split_k"]
+            part = torch.zeros((split_k, m, n), dtype=torch.float32, device="cuda")
+            with mock.patch.object(
+                splitk_reduce_launcher, "lazy", wraps=splitk_reduce_launcher.lazy
+            ) as reduce:
+                run(x, wq, x_scale, w_scale, held, name + "_fsk", partials=part)
+            assert (
+                reduce.call_count == 0 and held.isnan().all()
+            ), f"{name}_fsk: partials= launch reduced"
+            reduce_splitk_partials_gfx1250(part, held)
+            assert torch.equal(
+                held, out
+            ), f"{name}_fsk: partials= + reduce != fused at M={m}"
 
 
 def _expect_value_error(message, launch, *args, **kwargs):
