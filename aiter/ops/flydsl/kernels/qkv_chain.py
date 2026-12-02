@@ -4,9 +4,17 @@
 """Host side of the one-launch MiniMax-M3.1 QKV front chain (``qkv_chain_cooperative``).
 
 ``qkv_chain_cooperative_insert`` runs QKV MXFP8 GEMM + q / k / index norm + partial RoPE + NVFP4 K / V / index-K
-inserts for 1-64 decode rows in one launch. Epoch counters (each call adds 16 to every counter it uses, so a set
-stays a multiple of 16 between calls and needs no re-arm) belong to a device and an eager stream, or to the HIP
-capture ID plus stream: separate graphs captured on one stream and replayed concurrently use different storage.
+inserts for 1-64 decode rows in one launch. Its workgroups count completions in epoch counters: each call adds 16 to
+every head counter, so a set zeroed once stays a multiple of 16 between calls and needs no re-arm or reset node.
+Launches that share a set must run one after another, so ``_counters`` gives each caller its own set from a per-device
+pool of ``_COUNTER_SETS`` (zeroed at the first, eager, call):
+
+* eager: one set per (device, stream);
+* CUDA graph capture: one set per (capture, capturing stream). Separate graphs never share a set and may be replayed
+  concurrently. The set is returned to the pool when HIP destroys the graph: a HIP user object retained by the graph
+  runs a native destructor (``sem_post``, no HIP call, no Python) when the graph and every executable instantiated
+  from it are gone, and the next set request reclaims it. A framework can therefore capture, destroy and recapture
+  graphs any number of times without managing counters; the limit is ``_COUNTER_SETS`` graphs alive at once.
 """
 
 import ctypes
@@ -26,11 +34,16 @@ N, K = 2560, 6144
 ROT = 64
 COOP_ROWS = (1, 64)
 
-_COUNTER_SETS = 512  # eager streams and retained graph captures per device
+# sets in use at once per device: eager streams plus live graph captures
+_COUNTER_SETS = 512
 _COUNTER_WORDS = HEADS * CNT_STRIDE
 _LOCK = threading.Lock()
-_POOL: dict = {}
-_COUNTERS: dict = {}
+_POOL: dict = {}  # device -> the zeroed [_COUNTER_SETS * _COUNTER_WORDS] int32 pool
+_FREE: dict = {}  # device -> free set indices
+_COUNTERS: dict = {}  # key -> its set (a view of the pool)
+# capture key -> (device, set index, the semaphore its graph's destruction posts)
+_GRAPH_SETS: dict = {}
+_SEM_BYTES = 64  # >= sizeof(sem_t) (32 on x86-64 and aarch64 glibc)
 
 
 SPLIT_ROWS = _splitk.ROWS  # (65, 128): split-3 GEMM launch + reduce-insert launch
@@ -50,34 +63,85 @@ def chain_supported(m: int) -> bool:
 
 
 @functools.cache
-def _capture_info_api():
-    lib = ctypes.CDLL("libamdhip64.so")
-    fn = lib.hipStreamGetCaptureInfo
-    fn.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulonglong),
-    ]
-    fn.restype = ctypes.c_int
-    return lib, fn
+def _hip():
+    """The HIP runtime and libc entry points ``_counters`` uses (stream capture info, user objects, semaphores)."""
+    hip = ctypes.CDLL("libamdhip64.so")
+    libc = ctypes.CDLL("libc.so.6")
+    vp, u32 = ctypes.c_void_p, ctypes.c_uint
+    for fn, args in (
+        # (stream, status*, id*, graph*, deps**, num_deps*)
+        (hip.hipStreamGetCaptureInfo_v2, [vp, vp, vp, vp, vp, vp]),
+        # (object*, ptr, destructor, initial refcount, flags)
+        (hip.hipUserObjectCreate, [vp, vp, vp, u32, u32]),
+        # (graph, object, count, flags)
+        (hip.hipGraphRetainUserObject, [vp, vp, u32, u32]),
+    ):
+        fn.argtypes, fn.restype = args, ctypes.c_int
+    for fn in (libc.sem_init, libc.sem_trywait, libc.sem_destroy):
+        fn.restype = ctypes.c_int
+    # the destructor: int sem_post(sem_t *)
+    sem_post = ctypes.cast(libc.sem_post, vp).value
+    return hip, libc, sem_post
 
 
-def _counter_key(device):
-    stream = torch.cuda.current_stream(device).cuda_stream
-    if not torch.cuda.is_current_stream_capturing():
-        return device, ("stream", stream)
-    _, fn = _capture_info_api()
-    status, capture_id = ctypes.c_int(), ctypes.c_ulonglong()
-    rc = fn(ctypes.c_void_p(stream), ctypes.byref(status), ctypes.byref(capture_id))
-    if rc or status.value != 1:
+def _capture(stream: int):
+    """(capture ID, graph being captured) of the capturing ``stream``."""
+    hip = _hip()[0]
+    status, capture_id, graph = ctypes.c_int(), ctypes.c_ulonglong(), ctypes.c_void_p()
+    deps, num_deps = ctypes.c_void_p(), ctypes.c_size_t()
+    rc = hip.hipStreamGetCaptureInfo_v2(
+        stream, ctypes.byref(status), ctypes.byref(capture_id), ctypes.byref(graph),
+        ctypes.byref(deps), ctypes.byref(num_deps),
+    )  # fmt: skip
+    if rc or status.value != 1:  # hipStreamCaptureStatusActive
         raise RuntimeError(
-            f"hipStreamGetCaptureInfo failed: rc={rc}, status={status.value}"
+            f"hipStreamGetCaptureInfo_v2 failed: rc={rc}, status={status.value}"
         )
-    return device, ("capture", capture_id.value, stream)
+    return capture_id.value, graph
+
+
+def _on_graph_destroyed(graph) -> ctypes.Array:
+    """A semaphore that HIP posts once ``graph`` and every executable instantiated from it are destroyed: a user
+    object owned by the graph whose destructor is libc ``sem_post`` (async-signal-safe, no HIP call, no GIL).
+    """
+    hip, libc, sem_post = _hip()
+    sem = ctypes.create_string_buffer(_SEM_BYTES)
+    if libc.sem_init(sem, 0, 0):
+        raise RuntimeError("qkv chain: sem_init failed")
+    obj = ctypes.c_void_p()
+    # flags 1: hipUserObjectNoDestructorSync
+    rc = hip.hipUserObjectCreate(
+        ctypes.byref(obj), ctypes.addressof(sem), sem_post, 1, 1
+    )
+    if rc == 0:
+        # flags 1: hipGraphUserObjectMove, the graph owns the one reference
+        rc = hip.hipGraphRetainUserObject(graph, obj, 1, 1)
+    if rc:
+        raise RuntimeError(
+            f"qkv chain: HIP user object for the captured graph failed: rc={rc}"
+        )
+    return sem
+
+
+def _reclaim() -> None:
+    """Return the sets of destroyed graphs to their pools (under ``_LOCK``). A graph's user object is released only
+    after its pending launches complete (CUDA's user-object contract; on ROCm, destroying a graph mid-replay posts the
+    semaphore after the replay ends), so such a set is a multiple of 16 again and serves the next owner as is.
+    """
+    _, libc, _ = _hip()
+    for key, (device, idx, sem) in list(_GRAPH_SETS.items()):
+        if libc.sem_trywait(sem) == 0:
+            libc.sem_destroy(sem)
+            del _GRAPH_SETS[key], _COUNTERS[key]
+            _FREE[device].append(idx)
 
 
 def _counters(device: torch.device) -> torch.Tensor:
-    key = _counter_key(device)
+    """The epoch-counter set for a launch on the current stream of ``device`` (see the module docstring)."""
+    stream = torch.cuda.current_stream(device).cuda_stream
+    capturing = torch.cuda.is_current_stream_capturing()
+    capture_id, graph = _capture(stream) if capturing else (None, None)
+    key = (device, stream, capture_id)
     cnt = _COUNTERS.get(key)
     if cnt is not None:
         return cnt
@@ -87,7 +151,7 @@ def _counters(device: torch.device) -> torch.Tensor:
             return cnt
         pool = _POOL.get(device)
         if pool is None:
-            if torch.cuda.is_current_stream_capturing():
+            if capturing:
                 raise RuntimeError(
                     "qkv_chain_cooperative_insert: first call inside CUDA graph capture; call it once eagerly first"
                 )
@@ -98,12 +162,19 @@ def _counters(device: torch.device) -> torch.Tensor:
             ready.record(torch.cuda.current_stream(device))
             ready.synchronize()
             _POOL[device] = pool
-        used = sum(1 for d, _ in _COUNTERS if d == device)
-        if used >= _COUNTER_SETS:
+            _FREE[device] = list(range(_COUNTER_SETS - 1, -1, -1))
+        if capturing:
+            _reclaim()
+        if not _FREE[device]:
             raise RuntimeError(
-                f"qkv_chain_cooperative_insert: more than {_COUNTER_SETS} counter sets on {device}"
+                f"qkv_chain_cooperative_insert: more than {_COUNTER_SETS} counter sets in use on {device} "
+                "(eager streams plus CUDA graphs alive)"
             )
-        cnt = _COUNTERS[key] = pool[used * _COUNTER_WORDS : (used + 1) * _COUNTER_WORDS]
+        sem = _on_graph_destroyed(graph) if capturing else None
+        idx = _FREE[device].pop()
+        if capturing:
+            _GRAPH_SETS[key] = (device, idx, sem)
+        cnt = _COUNTERS[key] = pool[idx * _COUNTER_WORDS : (idx + 1) * _COUNTER_WORDS]
         return cnt
 
 
