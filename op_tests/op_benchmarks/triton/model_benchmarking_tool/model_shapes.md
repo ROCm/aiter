@@ -203,6 +203,20 @@ FP8 keys. Treat the V4.1 results as a stand-in.
 MHC shapes are replicated and are not divided by TP. The benchmark supports
 the `time` and `bandwidth` metrics.
 
+`mhc_fused_post_pre` runs the fused delayed seam kernel: the post block of
+one layer and the pre block of the next layer, with the RMSNorm of the next
+layer.
+
+| Field  | Type   | Description                                                                                                               |
+|--------|--------|---------------------------------------------------------------------------------------------------------------------------|
+| `n`    | int    | Number of residual streams.                                                                                               |
+| `C`    | int    | Hidden size per residual stream.                                                                                          |
+| `mode` | string | Optional. `"post"` for a regular seam, or `"no_post"` for an Engram seam without the post block. The default is `"post"`. |
+
+The tool does not divide it by TP. It supports the `time` and `bandwidth`
+metrics. The kernel has tuned configs for gfx942, gfx950 and gfx1250. The
+configs are for C = 5120 (DeepSeek-V4.1).
+
 ### Kimi Delta Attention (`kda_attention_prefill`, `kda_attention_decode`)
 
 | Field            | Type | Description                                                      |

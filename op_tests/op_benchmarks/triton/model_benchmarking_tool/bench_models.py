@@ -83,6 +83,9 @@ from op_tests.op_benchmarks.triton.bench_gemm_afp8wfp8 import (
 from op_tests.op_benchmarks.triton.bench_kda import main as bench_kda_main
 from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
 from op_tests.op_benchmarks.triton.bench_mhc_dsv4 import main as bench_mhc_dsv4_main
+from op_tests.op_benchmarks.triton.bench_mhc_fused_post_pre_delayed_rmsnorm import (
+    main as bench_mhc_fused_post_pre_main,
+)
 from op_tests.op_benchmarks.triton.bench_mla_decode import main as bench_mla_main
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a4w4 import (
     main as bench_moe_gemm_a4w4_main,
@@ -140,6 +143,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "mha": bench_mha_main,
     "mla": bench_mla_main,
     "mhc": bench_mhc_dsv4_main,
+    "mhc_fused_post_pre": bench_mhc_fused_post_pre_main,
     "kda_attention_prefill": bench_chunk_kda_main,
     "kda_attention_decode": bench_kda_main,
     "attn_res": bench_attn_res_main,
@@ -183,6 +187,7 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
 KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
+    "mhc_fused_post_pre": ("time", "bandwidth"),
     "topk_router": ("time",),
     "topk_indexer": ("time",),
 }
@@ -907,6 +912,31 @@ class MhcKernelHandler(KernelHandler):
         }
 
 
+class MhcFusedPostPreKernelHandler(MhcKernelHandler):
+    """Handler for the fused delayed mHC seam (post of layer i, pre of layer i+1)."""
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"-M {self._M} -n {shape['n']} -C {shape['C']} "
+            f"--mode {shape.get('mode', 'post')} --metric {self._metric}"
+        )
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "n": shape["n"],
+            "C": shape["C"],
+            "mhc_mode": shape.get("mode", "post"),
+            self._metric: bench_result,
+        }
+
+
 class KdaAttentionKernelHandler(KernelHandler):
     """Handler for Kimi Delta Attention prefill and decode benchmarks."""
 
@@ -1245,6 +1275,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k.startswith("topk_"), TopkKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
+    (lambda k: k == "mhc_fused_post_pre", MhcFusedPostPreKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
