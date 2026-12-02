@@ -25,7 +25,42 @@ distinct per token either way. ``uniform`` (the default) draws it uniformly.
 experts by a seeded permutation per layer that every rank shares, so the same
 experts run hot everywhere and their ranks receive more rows. ``zipf_rank``
 deals a different permutation on each rank, so each rank sends its own hot
-experts. ``--zipf_s 0`` is ``uniform`` again, id for id.
+experts. ``--zipf_s 0`` is ``uniform`` again, id for id. ``--routing_dir DIR``
+replays routing recorded from a model instead (``load_routings``): a real
+model's routing is far more skewed than ``uniform`` (DeepSeek-R1: an expert's
+rows spread with a CV of 0.4 to 1.5 over the layers, the hottest at 7x to 18x
+the mean), and the MoE's time depends on it.
+
+``--max_tpr`` sizes the MegaMoE instance the way a model does, for its largest
+step (ATOM: ``max_num_batched_tokens``) rather than for ``-tpr``, and
+``--recv_bound`` is the per-step receive bound the model passes down (ATOM: the
+group's running tokens; default ``world * tpr`` once ``--max_tpr`` is larger
+than ``-tpr``). The kernels a step runs depend on both.
+
+The summary's ``per_layer_us`` holds the chain's glue as well (each layer's
+input rmsnorm and residual add, ~90 us at 2048 tokens per rank);
+``moe_per_layer_us`` is the MoE alone, the glue timed by itself right after the
+timed replays and taken off. ``power_w`` and ``gfx_clk_mhz`` are the GPUs'
+socket power and GFX clock over the timed replays (amdsmi; empty without it,
+or when the replays are shorter than a sample). Compare two paths on runs long
+enough to reach the power limit (``--warmup`` / ``--iters`` in the hundreds):
+a path that draws more power runs at a lower clock there, which a short run
+does not show.
+
+``--act situv2`` runs Kimi-K3's SiTUv2 (``--situ_beta`` / ``--situ_linear_beta``,
+4 and 25 as K3 ships them) in the expert GEMMs and the reference instead of
+SiLU, so the grouped-MoE CSV lookup finds K3's SiTUv2 rows.
+
+``--max_tpr`` sizes the MegaMoE instance the way a model does, for its largest
+step (ATOM: ``max_num_batched_tokens``) rather than for ``-tpr``, and
+``--recv_bound`` is the per-step receive bound the model passes down (ATOM: the
+group's running tokens; default ``world * tpr`` once ``--max_tpr`` is larger
+than ``-tpr``). The step's plan alignment, GEMM tiles and stage-1 verdict follow
+the bound. ``--sim_ep N`` runs each rank as a rank of an EP-N group would at the
+same ``-tpr``: an arena of ``N * max_tpr`` rows and ``--recv_bound N * tpr``.
+Pair it with ``-e`` at EP-N's experts per rank times the world size (Kimi-K3,
+EP8 on 4 GPUs: ``-e 448 --sim_ep 8``): the expert GEMMs then see EP-N's rows
+per expert and tiles, while dispatch and combine still cross ``world`` ranks.
 
 Two isolated paths (never touch each other's intermediates; they only share the
 config, the bf16 weights and the per-layer routings):
@@ -62,9 +97,10 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr --max_tokens_per_rank -hd -id -e -k --fused_shared_experts
-           --activation --situ_beta --situ_linear_beta --routing --zipf_s -q
+           -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
+           --routing_dir --max_tpr --recv_bound
            --data-init --seed --warmup --iters --prof_replays
+           --act --situ_beta --situ_linear_beta --max_tpr --recv_bound --sim_ep
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
 ``aiter.benchmark_data_init.add_data_init_args``. ``--scale-init`` is accepted
@@ -147,7 +183,7 @@ def _import_mori_comm():
 
 
 # Config / quant-path spec
-def resolve_spec(quant_key, activation="silu", situ_betas=(1.0, 1.0)):
+def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     """How to prepare weights / quantize activations / call fused_moe for a quant
     key.
 
@@ -155,17 +191,25 @@ def resolve_spec(quant_key, activation="silu", situ_betas=(1.0, 1.0)):
     picks the activation dtype of the grouped GEMM. The gfx1250 grouped MoE GEMM
     reads GUGU (gate/up row-interleaved) w1 only, so both ask for INTERLEAVE --
     a SEPARATED layout is rejected outright by ``fused_moe`` on this arch.
+    ``act`` picks the expert activation: silu, or situv2 with its two betas.
     """
     return {
         "key": quant_key,
         "aiter_qtype": QuantType.per_1x32,
         "gate_mode": GateMode.INTERLEAVE,
-        "activation": (
-            ActivationType.Situv2 if activation == "situv2" else ActivationType.Silu
-        ),
-        # (beta, linear_beta) of SiTUv2, e.g. Kimi-K3's (4, 25); unused for Silu.
-        "situ_betas": tuple(float(b) for b in situ_betas),
+        "activation": _ACTIVATIONS[act],
+        "situ_beta": float(situ_beta),
+        "situ_linear_beta": float(situ_linear_beta),
     }
+
+
+_ACTIVATIONS = {"silu": ActivationType.Silu, "situv2": ActivationType.Situv2}
+
+
+def _situv2(gate, up, beta, linear_beta):
+    """SiTUv2 as ``aiter.fused_moe.situv2`` and the GEMM1 epilogue define it."""
+    gate_act = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    return gate_act * (linear_beta * torch.tanh(up / linear_beta))
 
 
 # The dispatch wire, honoured by every configuration.
@@ -196,6 +240,35 @@ def resolve_dispatch_wire(wire, quant_key):
             "would hand the GEMM the wrong payload width"
         )
     return wire
+
+
+def resolve_step_bounds(args, world):
+    """(max_tokens_per_rank, recv_token_bound) of the MegaMoE instance and its
+    steps, from --max_tpr / --recv_bound, or --sim_ep N: a rank of an EP-N group
+    at -tpr (an arena of N * max_tpr rows, bound N * tpr). A None bound leaves
+    each step at the arena's capacity, world * max_tokens_per_rank."""
+    ct = args.token_per_rank
+    max_tpr = args.max_tpr or ct
+    recv_bound = args.recv_bound
+    if max_tpr < ct:
+        raise ValueError(f"--max_tpr {max_tpr} is below -tpr {ct}")
+    if args.sim_ep:
+        if recv_bound is not None:
+            raise ValueError("--sim_ep sets the receive bound; drop --recv_bound")
+        if args.sim_ep < world:
+            raise ValueError(f"--sim_ep {args.sim_ep} is below the world size {world}")
+        max_tpr = -(-max_tpr * args.sim_ep // world)
+        recv_bound = args.sim_ep * ct
+    if recv_bound is None and max_tpr > ct:
+        recv_bound = world * ct
+    # A rank can receive every peer's -tpr rows, and a bound below what arrives
+    # drops rows; the arena holds world * max_tpr.
+    if recv_bound is not None and not world * ct <= recv_bound <= world * max_tpr:
+        raise ValueError(
+            f"--recv_bound {recv_bound} must be in [world * tpr, world * max_tpr] "
+            f"= [{world * ct}, {world * max_tpr}]"
+        )
+    return max_tpr, recv_bound
 
 
 def resolve_data_init(data_init):
@@ -398,6 +471,43 @@ def make_routings(
         wts = torch.rand(ct, topk, generator=gen, device=dev, dtype=torch.float32)
         wts = wts / wts.sum(dim=-1, keepdim=True).clamp_min(1e-9)
         routings.append((ids.to(dtypes.i32), wts))
+    return routings
+
+
+def load_routings(routing_dir, rank, n_layers, ct, E, topk, dev):
+    """Per-layer routing recorded from a model, in ``make_routings``' format.
+
+    ``routing_dir/rank<r>.pt`` holds ``{"ids": [L, T, topk], "weights": [L, T,
+    topk]}``: rank r's routed expert ids (global, without the shared columns)
+    and their weights over the L MoE layers of one step. The chain takes
+    ``n_layers`` of the L, spread evenly, and each layer's first ``ct`` tokens.
+    The weights are renormalized per token as ``make_routings``' are: the
+    accuracy budget was calibrated on those.
+    """
+    rec = torch.load(os.path.join(routing_dir, f"rank{rank}.pt"), map_location="cpu")
+    ids, wts = rec["ids"], rec["weights"]
+    if ids.dim() != 3 or wts.shape != ids.shape:
+        raise ValueError(
+            f"--routing_dir: rank {rank} holds ids {tuple(ids.shape)} and weights "
+            f"{tuple(wts.shape)}, expected the same [layers, tokens, topk]"
+        )
+    n_rec, n_tok, k = ids.shape
+    if k != topk or n_tok < ct:
+        raise ValueError(
+            f"--routing_dir: rank {rank} recorded {n_tok} tokens of top-{k}, "
+            f"the run needs {ct} of top-{topk}"
+        )
+    if int(ids.min()) < 0 or int(ids.max()) >= E:
+        raise ValueError(
+            f"--routing_dir: rank {rank} routes to experts {int(ids.min())}.."
+            f"{int(ids.max())}, outside the {E} routed ones"
+        )
+    routings = []
+    for layer_idx in range(n_layers):
+        src = layer_idx * n_rec // n_layers
+        w = wts[src, :ct].to(dev, torch.float32)
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+        routings.append((ids[src, :ct].to(dev, dtypes.i32), w))
     return routings
 
 
@@ -632,11 +742,12 @@ class RefModel:
     def _ffn(self, x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
         if self.spec["activation"] == ActivationType.Situv2:
-            # SiTUv2: beta*tanh(g/beta)*sigmoid(g) * linear_beta*tanh(u/linear_beta)
-            b, lb = self.spec["situ_betas"]
-            act = b * torch.tanh(gate / b) * torch.sigmoid(gate)
-            return (act * (lb * torch.tanh(up / lb))) @ w2d.t()
-        return (torch.nn.functional.silu(gate) * up) @ w2d.t()
+            act = _situv2(
+                gate, up, self.spec["situ_beta"], self.spec["situ_linear_beta"]
+            )
+        else:
+            act = torch.nn.functional.silu(gate) * up
+        return act @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -688,6 +799,7 @@ class DeviceMoEPipeline:
         stage2_fused=True,
         combine_quant="none",
         max_tokens_per_rank=None,
+        recv_bound=None,
     ):
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
@@ -697,23 +809,23 @@ class DeviceMoEPipeline:
         self.sw1, self.sw2 = sw1, sw2
         self.routings = routings
         self.ct = ct
+        self.max_tokens_per_rank = max_tokens_per_rank or ct
+        self.recv_bound = recv_bound
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
-        # The arena's tokens per rank. Above ct, a ct-token step runs on an arena
-        # sized for wider steps, as a serving engine's decode does.
-        self.max_tpr = ct if max_tokens_per_rank is None else max_tokens_per_rank
-        # What a rank can receive this step, passed the way ATOM passes it. With
-        # max_tpr == ct it equals the arena's bound, the default when omitted.
-        self.recv_bound = dist_ctx.world * ct
+        self.max_tokens_per_rank = max_tokens_per_rank or ct
+        self.recv_bound = recv_bound
         self.EPR = E // dist_ctx.world
         self.n_shared = 0 if sw1 is None else sw1.shape[0]
         self.dev = torch.device("cuda", dist_ctx.local_rank)
         self.comm = None
         self.mega = None
         self.graph = None
+        self.glue_graph = None
         self.x0_static = None
         self.out_static = None
+        self.glue_static = None
 
     # ---- initialization (grouped together) ---- #
     def setup(self, x0):
@@ -742,7 +854,7 @@ class DeviceMoEPipeline:
 
         # The recipe + geometry are per-model, so they are fixed here; the
         # weights are per-layer and go to each forward() call. ONE op, reused by
-        # every layer. max_tokens_per_rank = ct.
+        # every layer. max_tokens_per_rank = ct unless --max_tpr sizes it larger.
         recipe = MegaMoERecipe.from_legacy(
             stage1_fused=self.stage1_fused,
             stage2_fused=self.stage2_fused,
@@ -760,7 +872,7 @@ class DeviceMoEPipeline:
             inter_dim=self.idim,
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
-            max_tokens_per_rank=self.max_tpr,
+            max_tokens_per_rank=self.max_tokens_per_rank,
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -773,10 +885,9 @@ class DeviceMoEPipeline:
         )
         situ = {}
         if self.spec["activation"] == ActivationType.Situv2:
-            beta, linear_beta = self.spec["situ_betas"]
             situ = {
-                "situ_beta": torch.tensor(beta, device=self.dev),
-                "situ_linear_beta": torch.tensor(linear_beta, device=self.dev),
+                "situ_beta": self.spec["situ_beta"],
+                "situ_linear_beta": self.spec["situ_linear_beta"],
             }
         self.mega = MegaMoEGfx1250.from_recipe(
             recipe, geometry, communicator=self.comm, **situ
@@ -796,13 +907,14 @@ class DeviceMoEPipeline:
             xn,
             wts,
             ids,
-            recv_token_bound=self.recv_bound,
-            next_recv_token_bound=self.recv_bound if next_ids is not None else None,
             w1=self.w1_a,
             w2=self.w2_a,
             w1_scale=self.w1_s,
             w2_scale=self.w2_s,
+            recv_token_bound=self.recv_bound,
             next_topk_ids=next_ids,
+            # A prefetched plan has to be started with the bound its step runs.
+            next_recv_token_bound=None if next_ids is None else self.recv_bound,
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
@@ -817,6 +929,15 @@ class DeviceMoEPipeline:
             )
         for layer_idx in range(self.n_layers):
             x = self._layer_step(x, layer_idx)
+        return x
+
+    def _glue(self, x0):
+        """What ``_pipeline`` runs around its MegaMoE forwards, alone: each
+        layer's input rmsnorm and residual add (the normalized input stands in
+        for the MoE's output: same shape and dtype)."""
+        x = x0
+        for _ in range(self.n_layers):
+            x = x + _rmsnorm(x)
         return x
 
     # ---- CUDA graph capture (all N layers in ONE graph) ---- #
@@ -843,19 +964,33 @@ class DeviceMoEPipeline:
             self.out_static = self._pipeline(self.x0_static)
         torch.cuda.synchronize()
         self.comm.barrier()
+        # The glue graph has no collective: every rank replays its own.
+        self.glue_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.glue_graph):
+            self.glue_static = self._glue(self.x0_static)
+        torch.cuda.synchronize()
+
+    # Timed glue replays at most: ~1 ms each, so they end before the clock the
+    # timed chain left has moved.
+    _GLUE_ITERS = 50
 
     # ---- perf: graph-replay wall-clock + torch.profiler breakdown ---- #
     def bench(self, warmup=5, iters=10):
         """Time the ONE-graph N-layer dispatch->gemm->combine chain. The graph
         already contains all N layers, so ONE replay is one full chain; `iters` of
         them are timed individually after `warmup` untimed ones.
-        Returns stats = {min, median, mean, max} in us.
+        Returns (stats, smi): stats = {min, median, mean, max, glue_median} in
+        us, smi = {power_w, gfx_clk_mhz} of this rank's GPU over the timed
+        replays (None each without amdsmi or a sample in them).
 
         - a sample is the host wall-clock of one graph replay (one sync after; not
           cuda.Event). For a GPU-bound MoE chain this ~= GPU time.
         - min is the closest to an undisturbed replay, median to the steady state
           of a GPU held at full load; the two drifting apart is what a straggler
-          rank or a throttled clock looks like, hence both are reported."""
+          rank or a throttled clock looks like, hence both are reported.
+        - glue_median is a replay of the chain's glue alone (``_glue``), timed
+          right after the chain so it runs at the clock the chain left; the
+          chain's median less it is the MoE's own time."""
         assert iters >= 1, f"--iters must time at least one replay, got {iters}"
 
         for _ in range(warmup):
@@ -863,22 +998,34 @@ class DeviceMoEPipeline:
         torch.cuda.synchronize()
         self.comm.barrier()
 
+        monitor = _start_gpu_monitor()
         # each full N-layer graph replay is one measurement.
         samples = []
+        window_start = time.perf_counter()
         for _ in range(iters):
             t0 = time.perf_counter()
             self.graph.replay()
             torch.cuda.synchronize()
             samples.append((time.perf_counter() - t0) * 1e6)
+        window_end = time.perf_counter()
+        glue = []
+        for _ in range(min(iters, self._GLUE_ITERS)):
+            t0 = time.perf_counter()
+            self.glue_graph.replay()
+            torch.cuda.synchronize()
+            glue.append((time.perf_counter() - t0) * 1e6)
+        smi = _stop_gpu_monitor(monitor, window_start, window_end)
         self.comm.barrier()
 
         samples.sort()
+        glue.sort()
         return {
             "min": samples[0],
             "median": samples[len(samples) // 2],
             "mean": sum(samples) / len(samples),
             "max": samples[-1],
-        }
+            "glue_median": glue[len(glue) // 2],
+        }, smi
 
     def profile(self, warmup=5, prof_replays=3):
         """torch.profiler over `prof_replays` graph replays, after `warmup`
@@ -917,8 +1064,10 @@ class DeviceMoEPipeline:
         # graph right after this, and this graph's pool would otherwise stay
         # reserved.
         self.graph = None
+        self.glue_graph = None
         self.x0_static = None
         self.out_static = None
+        self.glue_static = None
         self._prof = None
         if self.mega is not None:
             self.mega.close()
@@ -936,6 +1085,41 @@ def _event_device_us(e):
         if v:
             return float(v)
     return 0.0
+
+
+_SMI_KEYS = ("power_w", "gfx_clk_mhz")
+
+
+def _start_gpu_monitor():
+    """This rank's GPU monitor, polling; None when amdsmi is not there (the
+    timing does not depend on it)."""
+    try:
+        from aiter.smi_monitor import GpuMonitor
+
+        monitor = GpuMonitor(device_index=torch.cuda.current_device(), interval_s=0.1)
+        monitor.start()
+        return monitor
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _stop_gpu_monitor(monitor, start_s, end_s):
+    """Medians of _SMI_KEYS over [start_s, end_s]; None where there is none."""
+    if monitor is None:
+        return dict.fromkeys(_SMI_KEYS)
+    monitor.stop()
+    summary = monitor.summary(start_s=start_s, end_s=end_s)
+    return {key: summary.get(key, {}).get("median") for key in _SMI_KEYS}
+
+
+def _average_smi(dist_ctx, smi):
+    """Each _SMI_KEYS value averaged over the ranks that have one (collective)."""
+    per_rank = dist_ctx.gather_objects(smi)
+    out = {}
+    for key in _SMI_KEYS:
+        vals = [float(s[key]) for s in per_rank if s.get(key) is not None]
+        out[key] = sum(vals) / len(vals) if vals else None
+    return out
 
 
 def _run_distributed_smi_replay(pipe, dist_ctx, median_us, n_layers, label):
@@ -1252,7 +1436,7 @@ def main():
     # value would otherwise make -q a4w4_mxfp4 silently measure a8w4.
     os.environ["AITER_FORCE_A8W4"] = "0" if args.quant_type == "a4w4_mxfp4" else "1"
     spec = resolve_spec(
-        args.quant_type, args.activation, (args.situ_beta, args.situ_linear_beta)
+        args.quant_type, args.act, args.situ_beta, args.situ_linear_beta
     )
     spec["dispatch_wire"] = resolve_dispatch_wire(args.dispatch_wire, args.quant_type)
 
@@ -1277,6 +1461,13 @@ def main():
             f"--routing {args.routing} skews random scores, which "
             "AITER_MOE_EXPERT_BALANCE=true replaces with a fixed round-robin"
         )
+    if args.routing_dir and (args.routing != "uniform" or expert_balance):
+        raise ValueError(
+            "--routing_dir replays recorded routing; drop --routing "
+            f"{args.routing} / AITER_MOE_EXPERT_BALANCE"
+        )
+    routing_name = "file" if args.routing_dir else args.routing
+    max_tpr, recv_bound = resolve_step_bounds(args, dist_ctx.world)
 
     data_dist = resolve_data_init(args.data_init)
 
@@ -1294,12 +1485,11 @@ def main():
             f"combine_quant={args.combine_quant} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} fused_shared_experts={n_shared} "
-            f"max_tokens_per_rank={args.max_tokens_per_rank or ct} "
-            f"activation={args.activation}"
-            f"{f' situ_betas={args.situ_beta},{args.situ_linear_beta}' if args.activation == 'situv2' else ''} "
-            f"routing={args.routing}"
+            f"routing={routing_name}"
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
+            f"max_tpr={max_tpr} recv_bound={recv_bound} "
             f"expert_balance={expert_balance} data_init={data_dist} "
+            f"act={args.act} max_tpr={max_tpr} recv_bound={recv_bound} "
             f"seed={args.seed} gfx={get_gfx()} "
             f"hip_graph={'classic' if classic_graph else 'default'} pass={run_pass}",
             flush=True,
@@ -1375,21 +1565,26 @@ def main():
         dtype=dtypes.bf16,
         device=dev,
     )
-    routings = make_routings(
-        n_layers,
-        ct,
-        E,
-        topk,
-        dev,
-        seed=4242 + 100 * dist_ctx.rank + args.seed,
-        expert_balance=expert_balance,
-        routing=args.routing,
-        zipf_s=args.zipf_s,
-        # zipf deals the same popularities on every rank, zipf_rank its own.
-        popularity_seed=_POPULARITY_SEED
-        + args.seed
-        + (100_000 * (dist_ctx.rank + 1) if args.routing == "zipf_rank" else 0),
-    )
+    if args.routing_dir:
+        routings = load_routings(
+            args.routing_dir, dist_ctx.rank, n_layers, ct, E, topk, dev
+        )
+    else:
+        routings = make_routings(
+            n_layers,
+            ct,
+            E,
+            topk,
+            dev,
+            seed=4242 + 100 * dist_ctx.rank + args.seed,
+            expert_balance=expert_balance,
+            routing=args.routing,
+            zipf_s=args.zipf_s,
+            # zipf deals the same popularities on every rank, zipf_rank its own.
+            popularity_seed=_POPULARITY_SEED
+            + args.seed
+            + (100_000 * (dist_ctx.rank + 1) if args.routing == "zipf_rank" else 0),
+        )
     ref_routings = dispatch_routings = routings
     if n_shared:
         ref_routings = shared_logical_routings(routings, E, n_shared)
@@ -1452,17 +1647,20 @@ def main():
             stage1_fused=stage1_fused,
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
-            max_tokens_per_rank=args.max_tokens_per_rank,
+            max_tokens_per_rank=max_tpr,
+            recv_bound=recv_bound,
         )
         pipe.setup(x0)
         pipe.capture(x0)
         if not profile_pass:
-            stats = pipe.bench(warmup=args.warmup, iters=args.iters)
+            stats, smi = pipe.bench(warmup=args.warmup, iters=args.iters)
             # Aggregate perf across ranks (collective calls -> run on every rank,
             # and the dict is built in the same order everywhere so the
             # allreduces stay in step).
             stats = {k: dist_ctx.allreduce_avg_float(v) for k, v in stats.items()}
+            smi = _average_smi(dist_ctx, smi)
             per_layer_us = stats["median"] / n_layers
+            glue_per_layer_us = stats["glue_median"] / n_layers
             _run_distributed_smi_replay(
                 pipe, dist_ctx, stats["median"], n_layers, label
             )
@@ -1539,10 +1737,13 @@ def main():
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
                     "tokens_per_rank": ct,
+                    "max_tokens_per_rank": max_tpr,
+                    "recv_bound": recv_bound,
+                    "act": args.act,
                     "experts": E,
                     "topk": topk,
                     "fused_shared_experts": n_shared,
-                    "routing": args.routing,
+                    "routing": routing_name,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
                     **(routing_load or {}),
                     "hidden": hdim,
@@ -1555,6 +1756,9 @@ def main():
                     "median_us": stats["median"],
                     "max_us": stats["max"],
                     "per_layer_us": per_layer_us,
+                    "glue_per_layer_us": glue_per_layer_us,
+                    "moe_per_layer_us": per_layer_us - glue_per_layer_us,
+                    **smi,
                     "prof_device_us": prof_us_by_mode.get(mode) or None,
                 }
             )
@@ -1652,31 +1856,6 @@ def _parse_args():
     p.add_argument(
         "-tpr", "--token_per_rank", type=int, default=128, help="tokens per rank"
     )
-    p.add_argument(
-        "--max_tokens_per_rank",
-        type=int,
-        default=None,
-        help="the arena's tokens per rank (MegaMoEGeometry.max_tokens_per_rank); "
-        "default -tpr. Larger runs each -tpr step on an arena sized for wider "
-        "steps, as a serving engine's decode does",
-    )
-    p.add_argument(
-        "--activation",
-        type=str,
-        choices=["silu", "situv2"],
-        default="silu",
-        help="the GEMM1 activation: silu, or SiTUv2 (Kimi-K3) with --situ_beta "
-        "and --situ_linear_beta",
-    )
-    p.add_argument(
-        "--situ_beta", type=float, default=4.0, help="SiTUv2 beta (Kimi-K3: 4)"
-    )
-    p.add_argument(
-        "--situ_linear_beta",
-        type=float,
-        default=25.0,
-        help="SiTUv2 linear beta (Kimi-K3: 25)",
-    )
     p.add_argument("-hd", "--hidden", type=int, default=7168, help="model/hidden dim")
     p.add_argument("-id", "--inter", type=int, default=3072, help="intermediate dim")
     p.add_argument(
@@ -1714,7 +1893,67 @@ def _parse_args():
         help="Zipf exponent of the routed-expert popularities under --routing "
         "zipf/zipf_rank; 0 is uniform",
     )
+    p.add_argument(
+        "--routing_dir",
+        type=str,
+        default=None,
+        help="replay routing recorded from a model instead of drawing it: "
+        "DIR/rank<r>.pt, see load_routings",
+    )
+    p.add_argument(
+        "--max_tpr",
+        type=int,
+        default=None,
+        help="tokens per rank the MegaMoE instance is sized for (a model's "
+        "largest step); default -tpr",
+    )
+    p.add_argument(
+        "--recv_bound",
+        type=int,
+        default=None,
+        help="recv_token_bound of every step; default world * tpr when "
+        "--max_tpr is larger than -tpr, else none",
+    )
     p.add_argument("--layers", type=int, default=61, help="number of MoE layers")
+    p.add_argument(
+        "--act",
+        type=str.lower,
+        choices=sorted(_ACTIVATIONS),
+        default="silu",
+        help="expert activation: silu, or situv2 (Kimi-K3) with --situ_beta / "
+        "--situ_linear_beta",
+    )
+    p.add_argument(
+        "--situ_beta", type=float, default=4.0, help="SiTUv2 gate beta (Kimi-K3: 4)"
+    )
+    p.add_argument(
+        "--situ_linear_beta",
+        type=float,
+        default=25.0,
+        help="SiTUv2 up beta (Kimi-K3: 25)",
+    )
+    p.add_argument(
+        "--max_tpr",
+        type=int,
+        default=None,
+        help="max_tokens_per_rank the MegaMoE instance is sized for (a model: its "
+        "max_num_batched_tokens); default -tpr",
+    )
+    p.add_argument(
+        "--recv_bound",
+        type=int,
+        default=None,
+        help="receive bound each step passes down; default world * tpr once "
+        "--max_tpr is larger than -tpr, else none (the arena's capacity)",
+    )
+    p.add_argument(
+        "--sim_ep",
+        type=int,
+        default=0,
+        help="run each rank as a rank of an EP-N group at -tpr: an arena of "
+        "N * max_tpr rows and --recv_bound N * tpr; pair with -e at EP-N's "
+        "experts per rank times the world size (see the module docstring)",
+    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
@@ -1800,11 +2039,6 @@ def _parse_args():
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args()
-    if (
-        args.max_tokens_per_rank is not None
-        and args.max_tokens_per_rank < args.token_per_rank
-    ):
-        p.error("--max_tokens_per_rank must be >= -tpr")
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "
