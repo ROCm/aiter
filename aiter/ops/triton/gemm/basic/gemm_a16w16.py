@@ -94,8 +94,9 @@ def gemm_a16w16_(
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
     On gfx950, ``backend="gluon"`` runs the compute-bound Gluon kernel. It needs
-    the TN layout, N and K that are multiples of 8, and K of at least 256. It has
-    no activation and no split-K.
+    the TN layout, N and K that are multiples of 8, K of at least 256, and row
+    strides below approximately 4.2M FP16/BF16 elements. It has no activation and
+    no split-K.
 
     Args:
         x (torch.Tensor): Input matrix with shape (M, K).
@@ -834,8 +835,9 @@ def gemm_a16w16(
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
     On gfx950, ``backend="gluon"`` runs the compute-bound Gluon kernel. It needs
-    the TN layout, N and K that are multiples of 8, and K of at least 256. It has
-    no activation and no split-K.
+    the TN layout, N and K that are multiples of 8, K of at least 256, and row
+    strides below approximately 4.2M FP16/BF16 elements. It has no activation and
+    no split-K.
     See ``gemm_a16w16_`` for the full argument description; ``config`` is a dict
     here and is serialized before dispatch so the op is torch.compile-traceable.
     """
