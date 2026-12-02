@@ -190,6 +190,14 @@ def get_GEMM_A16W16_tuned_config(
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
+                elif (
+                    flydsl_config["policy"]
+                    in _get_flydsl_gemm_kernels().SMALL_M_POLICIES
+                    and padded_M != M
+                ):
+                    # Small-M kernels are compiled for an exact M; a padded-M
+                    # row of another M does not apply.
+                    config = None
                 elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
                     flydsl_config["policy"], runtime_gfx
                 ):
@@ -803,7 +811,11 @@ def flydsl_gemm(
         and bias.dtype == inp.dtype
     ):
         fused_bias = bias
-    if skinny or flydsl_config["policy"] in ("bs", *flydsl_gemm_kernels.TDM_POLICIES):
+    if skinny or flydsl_config["policy"] in (
+        "bs",
+        *flydsl_gemm_kernels.SMALL_M_POLICIES,
+        *flydsl_gemm_kernels.TDM_POLICIES,
+    ):
         policy = flydsl_config["policy"]
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
@@ -826,6 +838,7 @@ def flydsl_gemm(
         policy=policy,
         out_dtype=None if skinny else otype,
         bpreshuffle=bpreshuffle,
+        **flydsl_gemm_kernels.small_m_hgemm_kwargs(flydsl_config),
     )
 
     if bias is not None and fused_bias is None:

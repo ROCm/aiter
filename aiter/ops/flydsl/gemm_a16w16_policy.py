@@ -21,6 +21,7 @@ from .kernels.gemm_a16w16_gfx950 import (
 )
 from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
 from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
+from .gemm_a16w16_small_m import get_small_m_configs
 
 __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 
@@ -355,6 +356,14 @@ def get_flydsl_a16w16_configs(
         return []
     if out_dtype not in (dtype, torch.float32):
         return []
+    small_m_configs = (
+        get_small_m_configs(m, n, k, get_gfx_runtime())
+        if dtype == out_dtype == torch.bfloat16
+        else []
+    )
+    if get_gfx_runtime() == "gfx942":
+        # gfx942 has only the small-M policies in this catalog.
+        return small_m_configs
     if get_gfx_runtime() == "gfx1250" and out_dtype == dtype:
         # Re-add the original gfx1250 FT/HT backend to the tuner race next to
         # TDM. Their split-K partials and K-tail handling differ, so each
@@ -494,4 +503,5 @@ def get_flydsl_a16w16_configs(
         + band_configs
         + ring_configs
         + ring_splitk_configs
+        + small_m_configs
     )

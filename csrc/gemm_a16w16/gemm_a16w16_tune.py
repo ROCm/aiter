@@ -30,6 +30,7 @@ from aiter.ops.flydsl.gemm_a16w16_policy import (
 from aiter.ops.flydsl.gemm_kernels import (
     flydsl_hgemm,
     flydsl_hgemm_kernel_name,
+    small_m_hgemm_kwargs,
 )
 from aiter.ops.gemm_op_a16w16 import ASM_SPLITK_MAX_GRID
 from aiter.ops.opus._arch import _device_arch_and_cu
@@ -315,6 +316,7 @@ def run_flydsl_gemm_bf16(
         ),
         out_dtype=otype,
         bpreshuffle=bpreshuffle,
+        **small_m_hgemm_kwargs(config),
     )
     if bias is not None and fused_bias is None:
         out = out.to(bias.dtype) + bias
