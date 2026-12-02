@@ -39,6 +39,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import tdm_ops_gfx1250 as tdm_ops
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
+from aiter.ops.flydsl.kernels.mxfp8_skdec_gemm_gfx1250 import tdm_load_2d
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -227,34 +228,6 @@ def launch_mxfp8_fullm_gemm(
         else:
             mcast = 0
 
-        def tdm_2d(g_base, g_off, rows, cols, g_stride, lds_off, lds_row, oob, mask):
-            pad = lds_row - cols
-            desc = tdm_ops.make_tensor_descriptor_2d(
-                global_ptr=fx.Tensor(
-                    fx.make_view(
-                        fx.add_offset(g_base, g_off),
-                        fx.make_layout((rows, cols), (cols, 1)),
-                    )
-                ),
-                lds_memref=fx.Tensor(
-                    fx.make_view(
-                        fx.add_offset(base_ptr, lds_off),
-                        fx.make_layout((rows, cols), (lds_row, 1)),
-                    )
-                ),
-                global_offset=(0, 0),
-                tensor_shape=(rows, cols),
-                strides=(g_stride, 1),
-                tile_shape=(rows, cols),
-                elem_bytes=1,
-                pad_interval=cols if pad else 0,
-                pad_amount=pad,
-                num_warps=1,
-                workgroup_mask=mask,
-                oob_outer_bound=oob,
-            )
-            tdm_ops.tensor_load_2d(desc)
-
         gA = fx.recast_iter(fx.Int8, arg_a)
         gSA = fx.recast_iter(fx.Int8, arg_as)
         gSB = fx.recast_iter(fx.Int8, arg_ws)
@@ -370,24 +343,26 @@ def launch_mxfp8_fullm_gemm(
             # this K range), its scales and the workgroup's weight scales -> LDS
             # by TDM; scales first, so the chunk fences below cover them ----
             if wave == W - 1:
-                tdm_2d(
+                tdm_load_2d(
                     gSA,
                     fx.Int64(ks0 * 4),
                     tile_m,
                     sa_row,
                     K // 32,
+                    base_ptr,
                     SA_OFF,
                     sa_row,
                     i32_m,
                     mcast,
                 )
             if wave == (W - 2) % W:
-                tdm_2d(
+                tdm_load_2d(
                     gSB,
                     fx.Int64(grp0) * fx.Int64(K) + fx.Int64(ks0 * 128),
                     nb // 2 + 1,
                     sb_row,
                     K,
+                    base_ptr,
                     SB_OFF,
                     sb_row,
                     fx.Int32(N // 32) - grp0,
@@ -399,12 +374,13 @@ def launch_mxfp8_fullm_gemm(
                 # chunk c -> slot c % SLOTS, by wave c % W
                 issued[c % W].append(c)
                 if wave == c % W:
-                    tdm_2d(
+                    tdm_load_2d(
                         gA,
                         fx.Int64(ks0 * WMMA_K + c * A_KC),
                         tile_m,
                         A_KC,
                         i32_lda,
+                        base_ptr,
                         (c % SLOTS) * A_STAGE,
                         A_ROW,
                         i32_m,
