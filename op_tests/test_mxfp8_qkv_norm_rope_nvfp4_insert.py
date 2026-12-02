@@ -227,7 +227,10 @@ def bench_chain(m, nq, nkv, niq):
     nbytes = n * K + m * K + 2 * m * n  # weight + activation + bf16 rows
     ret = {}
     ref_q = run_unfused(c, pools(c)).float()
-    _, us = run_perftest(run_unfused, c, pools(c), testGraph=True)
+    # one hipgraph of rotated (cold) calls timed by events: the unfused chain's kernel
+    # boundary counts, and no profiler (whose kernel records can come back empty)
+    timing = {"testGraph": True, "use_cuda_event": True}
+    _, us = run_perftest(run_unfused, c, pools(c), **timing)
     ret["unfused us"] = us
     ret["unfused TFLOPS"] = 2 * m * n * K / us / 1e6
     ret["unfused TB/s"] = nbytes / us / 1e6
@@ -235,7 +238,7 @@ def bench_chain(m, nq, nkv, niq):
     for cfg in candidate_configs(m, heads):
         name = "chain" + "_".join(str(v) for v in cfg)
         try:
-            q, us = run_perftest(run_fused, c, pools(c), None, cfg, testGraph=True)
+            q, us = run_perftest(run_fused, c, pools(c), None, cfg, **timing)
         except Exception as e:  # noqa: BLE001 -- a config the kernel refuses
             aiter.logger.info(f"{name}: {e}")
             continue
@@ -265,7 +268,11 @@ def main():
         rows.append(bench_chain(m, nq, nkv, niq))
     df = pd.DataFrame(rows)
     keep = ["m", "nq", "nkv", "niq", "unfused us", "best us", "best"]
-    aiter.logger.info("qkv chain vs unfused:\n%s", df[keep].to_markdown(index=False))
+    try:
+        table = df[keep].to_markdown(index=False)
+    except ImportError:  # pandas' markdown needs tabulate
+        table = df[keep].to_string(index=False)
+    aiter.logger.info("qkv chain vs unfused:\n%s", table)
     for (nq, nkv, niq), grp in df.groupby(["nq", "nkv", "niq"]):
         wins = grp[grp["best"] != "unfused"].sort_values("m")
         aiter.logger.info(
