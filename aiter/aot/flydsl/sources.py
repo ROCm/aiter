@@ -119,10 +119,12 @@ _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
 # The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
 _GFX1250_MOE_ROUTE_QUANT = (
     "kernels/act.py",
+    "kernels/dpp_utils.py",
     "kernels/gemm_common_gfx1250.py",
     "kernels/moe_route_maps.py",
     "kernels/quant_utils.py",
     "kernels/tdm_ops_gfx1250.py",
+    "kernels/topk/topk_common.py",
     "../../utility/mx_types.py",
 )
 _QKV_FRONT = (
