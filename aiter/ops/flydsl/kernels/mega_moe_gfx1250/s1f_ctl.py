@@ -115,9 +115,22 @@ def s1f_max_recv(world_size: int, topk: int) -> int:
     return _S1F_MAX_RECV_BY_SHAPE.get((int(world_size), int(topk)), _S1F_MAX_RECV)
 
 
-def s1f_prefill_tile(world_size: int, topk: int, recv_bound: int) -> int:
+def s1f_prefill_tile(
+    world_size: int,
+    topk: int,
+    recv_bound: int,
+    payload_bytes: int = 0,
+    scale_bytes: int = 0,
+) -> int:
     """GEMM1 tile_m the stage-1 kernel runs for this recv bound instead of the
-    CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off)."""
+    CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off).
+
+    The 256-row prefill tile only pays off through packed A (see
+    ``_S1F_GEMM_OPTS``). When ``payload_bytes``/``scale_bytes`` are given and
+    packed A would overflow the ``storecnt`` wait field for that shape, widening
+    to 256 is all cost (its alignment taxes GEMM2) and no benefit, and it would
+    also raise in ``make_s1f_stage1`` -- so decline the widen and fall back to
+    the CSV tile."""
     if not read_s1f_mode():
         return 0
     env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
@@ -126,7 +139,33 @@ def s1f_prefill_tile(world_size: int, topk: int, recv_bound: int) -> int:
         if env
         else _S1F_PREFILL_MIN_RECV_BY_SHAPE.get((int(world_size), int(topk)), 0)
     )
-    return 256 if lo > 0 and int(recv_bound) >= lo else 0
+    if not (lo > 0 and int(recv_bound) >= lo):
+        return 0
+    if payload_bytes and scale_bytes:
+        from .s1f_stage1 import packed_a_fits
+
+        if not packed_a_fits(int(payload_bytes), int(scale_bytes)):
+            return 0
+    return 256
+
+
+def _s1f_gemm_opts(tile_m: int, config) -> dict:
+    """``_S1F_GEMM_OPTS`` for ``tile_m``, but with packed A (``a_preshuffled``)
+    dropped when it would overflow the ``storecnt`` wait field for this shape.
+
+    Resolving this at the config layer (not inside ``make_s1f_stage1``) keeps the
+    dispatch plan and the GEMM1 kernel consistent: the plan writes ``disp_out``
+    unpacked and the kernel reads it unpacked. Flipping only the kernel would
+    mismatch the packed plan and corrupt results."""
+    opts = dict(_S1F_GEMM_OPTS.get(int(tile_m), {}))
+    if opts.get("a_preshuffled"):
+        from .s1f_stage1 import packed_a_fits
+
+        if not packed_a_fits(
+            int(config.dispatch_token_nbytes), int(config.dispatch_scale_nbytes)
+        ):
+            opts["a_preshuffled"] = 0
+    return opts
 
 
 def _s1f_warps(tile_m: int) -> tuple:
@@ -562,7 +601,7 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
-                **_S1F_GEMM_OPTS.get(tile_m, {}),
+                **_s1f_gemm_opts(tile_m, config),
             )
             self.launches[key] = launch
         return launch
@@ -705,7 +744,11 @@ class _Stage1Fusion:
         got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
         config = self.d.config
         prefill = s1f_prefill_tile(
-            config.world_size, config.topk, self.d._step.recv_bound
+            config.world_size,
+            config.topk,
+            self.d._step.recv_bound,
+            config.dispatch_token_nbytes,
+            config.dispatch_scale_nbytes,
         )
         if prefill == align_m and int(tile_m) <= align_m:
             # fused_moe keeps the CSV GEMM1 tile; this step widened it.
@@ -726,7 +769,7 @@ class _Stage1Fusion:
             stream = torch.cuda.current_stream()
 
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
-            packed = _S1F_GEMM_OPTS.get(int(tile), {}).get("a_preshuffled", 0)
+            packed = _s1f_gemm_opts(int(tile), self.d.config).get("a_preshuffled", 0)
             return (
                 out,
                 ptr_arg(a),

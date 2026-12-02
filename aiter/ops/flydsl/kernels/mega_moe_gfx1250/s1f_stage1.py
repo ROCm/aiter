@@ -473,6 +473,25 @@ def _load_i32_lds_volatile(addr_i32):
     )
 
 
+def packed_a_fits(payload_bytes: int, scale_bytes: int, R: int = 8) -> bool:
+    """Whether packed-A GEMM1's per-op VMEM stores fit the 6-bit ``storecnt``
+    wait field for this shape.
+
+    Packed A (``a_preshuffled=1``) writes ``disp_out`` as M16 x K32 slabs, so an
+    op issues ``PAY_ITERS + SC_ITERS + 1`` stores plus 3 held younger ops; the
+    hardware ``storecnt`` wait field caps that total at 63. This mirrors
+    ``make_s1f_stage1``'s ``OP_STORES`` guard exactly, so callers can decline
+    packed A on shapes where it would overflow (e.g. DSV4-Pro hidden=7168)
+    instead of building the kernel and raising. ``R`` is the producer ring rows
+    (8 on the supported MegaMoE path).
+    """
+    PAY_CHUNKS = int(payload_bytes) // 16
+    SC_CHUNKS = int(scale_bytes) // 16
+    PAY_ITERS = PAY_CHUNKS // (WAVE // R)
+    SC_ITERS = (R * SC_CHUNKS + WAVE - 1) // WAVE
+    return (PAY_ITERS + SC_ITERS + 1) + 3 <= 63
+
+
 def make_s1f_stage1(
     *,
     rank,
@@ -683,7 +702,7 @@ def make_s1f_stage1(
             raise ValueError("packed A needs M16 rows and whole lane groups")
         if APRE_SCALE_OFF + compact_cap * scale_bytes > compact_cap * row_stride:
             raise ValueError("packed A and its e8m0 rows overflow disp_out")
-        if OP_STORES + 3 > 63:
+        if not packed_a_fits(payload_bytes, scale_bytes, R):
             raise ValueError("an op's stores overflow the storecnt wait field")
         # buffer_store drops a masked lane by rewriting its offset to
         # 0x7FFFFFFF, which is only out of range when num_records stays at or
