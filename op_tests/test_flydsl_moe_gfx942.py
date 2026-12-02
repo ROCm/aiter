@@ -59,6 +59,7 @@ QUANTS = {
     "no": QuantType.No,
     "per_tensor": QuantType.per_Tensor,
     "ptpc": QuantType.per_Token,
+    "per_1x128": QuantType.per_1x128,
 }
 ACTIVATIONS = {"silu": ActivationType.Silu, "swiglu": ActivationType.Swiglu}
 # MI300X then MI308X, the order in which a cached launcher meets a smaller device.
@@ -402,10 +403,31 @@ def make_case(
     def quantize_activation(x):
         # Decode and batch-1 kernels read BF16 activations even with FP8 weights.
         if quantize_activations:
+            if q_type == QuantType.per_1x128:
+                # The 1x128 torch quant takes rows; routes keep their own scales.
+                x = x.reshape(-1, x.shape[-1])
             return torch_quant(x, quant_dtype=q_dtype)
         return x, torch.ones(1, dtype=torch.float32)
 
+    def quantize_blocks(w):
+        # One scale per 128x128 weight block, [E, N/128 * K/128] row-major.
+        e, n, k = w.shape
+        blocks = w.view(e, n // 128, 128, k // 128, 128).permute(0, 1, 3, 2, 4)
+        w_q, scale = aiter.pertoken_quant(
+            blocks.reshape(e, n // 128, k // 128, 128 * 128), quant_dtype=q_dtype
+        )
+        w_q = w_q.view(e, n // 128, k // 128, 128, 128).permute(0, 1, 3, 2, 4)
+        return w_q.reshape(e, n, k).contiguous(), scale.view(e, -1).contiguous()
+
     hidden = torch.randn((token, model_dim), dtype=dtypes.bf16)
+    if routing == "zero_blocks":
+        # Activation blocks with a zero scale: whole rows, a first block, a last
+        # block and one in between.
+        hidden[1::7] = 0
+        hidden[2::7, :128] = 0
+        hidden[3::7, -128:] = 0
+        hidden[4::7, 256:384] = 0
+        routing = "random"
     w1 = torch.randn((experts, 2 * inter_dim, model_dim), dtype=dtypes.bf16)
     w2 = torch.randn((experts, model_dim, inter_dim), dtype=dtypes.bf16)
     topk_weights, topk_ids = route(hidden, experts, topk, routing)
@@ -413,6 +435,9 @@ def make_case(
         w1_q, w1_scale = aiter.pertoken_quant(w1.view(experts, -1), quant_dtype=q_dtype)
         w2_q, w2_scale = aiter.pertoken_quant(w2.view(experts, -1), quant_dtype=q_dtype)
         w1_q, w2_q = w1_q.view(w1.shape), w2_q.view(w2.shape)
+    elif q_type == QuantType.per_1x128:
+        w1_q, w1_scale = quantize_blocks(w1)
+        w2_q, w2_scale = quantize_blocks(w2)
     else:
         w1_q, w1_scale = torch_quant(w1, quant_dtype=q_dtype)
         w2_q, w2_scale = torch_quant(w2, quant_dtype=q_dtype)
@@ -641,7 +666,12 @@ def shipped_rows():
     df = df[df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
     if "_tag" in df:
         df = df[df["_tag"].fillna("").astype(str).str.strip() == ""]
-    quants = {"No": "no", "per_Tensor": "per_tensor", "per_Token": "ptpc"}
+    quants = {
+        "No": "no",
+        "per_Tensor": "per_tensor",
+        "per_Token": "ptpc",
+        "per_1x128": "per_1x128",
+    }
     rows = set()
     for _, row in df.iterrows():
         shape = (
@@ -770,6 +800,20 @@ EDGE_CASES = [
         "local_tokens",
         "64_256_128_True:8x1_compact:128",
     ),
+    # per_1x128 block scales on the default prefill path: both Gate/Up tiles,
+    # padding routes, zero-scale activation blocks, a row count, and a K block
+    # count (18) that the Gate/Up scale tables pad.
+    *(
+        (2048, 2560, 384, 257, 9, "per_1x128", "silu", routing, config)
+        for routing, config in (
+            ("random", "64_256_128_True:default:0"),
+            ("random", "64_128_128_True:default:0"),
+            ("padding", "64_256_128_True:default:0"),
+            ("zero_blocks", "64_256_128_True:default:0"),
+            ("local_tokens", "64_256_128_True:default:0"),
+        )
+    ),
+    (1024, 2304, 256, 64, 4, "per_1x128", "silu", "random", "64_256_128_True"),
     # V4.1-Flash TP4's MoE, clamped with a row count, on the batch-1, decode and
     # default prefill paths; experts from 365 need 64-bit weight offsets.
     *(

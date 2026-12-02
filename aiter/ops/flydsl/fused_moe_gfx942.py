@@ -92,6 +92,15 @@ class Config:
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
             return "batch 1 uses the 16_16_16 config"
+        if problem.quant_type == "per_1x128":
+            # Block scales are folded once per 128 of K: only the prefill
+            # Gate/Up with BLOCK_K=128 and the default Down do that.
+            if not self.use_prefill or self.BLOCK_K != 128:
+                return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
+            if self.down_path != "default":
+                return "per_1x128 requires the default Down path"
+            if problem.inter_dim % 128 != 0 or problem.hidden_dim % 128 != 0:
+                return "per_1x128 requires hidden_dim and inter_dim divisible by 128"
         if self.down_path != "default":
             if self.BLOCK_M != 64:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
@@ -174,6 +183,7 @@ class _Problem:
                 QuantType.No: "no",
                 QuantType.per_Token: "ptpc",
                 QuantType.per_Tensor: "per_tensor",
+                QuantType.per_1x128: "per_1x128",
             }[quant_type],
         )
 
@@ -343,8 +353,8 @@ def _run_prefill(
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     quant_func = (
-        aiter.get_hip_quant(aiter.QuantType.per_Token)
-        if quant_type == QuantType.per_Token
+        aiter.get_hip_quant(quant_type)
+        if quant_type in (QuantType.per_Token, QuantType.per_1x128)
         else _quant_per_tensor
     )
 
@@ -705,7 +715,8 @@ def run_flydsl_moe_gfx942(
     is_fp8 = (
         w1.dtype == torch.float8_e4m3fnuz
         and w2.dtype == torch.float8_e4m3fnuz
-        and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
+        and quant_type
+        in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
     )
     if (
         hidden_states.dtype != torch.bfloat16
@@ -718,6 +729,23 @@ def run_flydsl_moe_gfx942(
         raise ValueError("FP8 weights require both w1_scale and w2_scale")
     if is_bf16 and (w1_scale is not None or w2_scale is not None):
         raise NotImplementedError("BF16 weights do not support weight scales")
+    if quant_type == QuantType.per_1x128:
+        # One fp32 scale per 128x128 weight block, [E, N/128, K/128] row-major.
+        for name, weight, scale in (("w1", w1, w1_scale), ("w2", w2, w2_scale)):
+            blocks = (
+                weight.shape[0] * (weight.shape[1] // 128) * (weight.shape[2] // 128)
+            )
+            if (
+                scale.dtype != torch.float32
+                or scale.numel() != blocks
+                or weight.shape[1] % 128
+                or weight.shape[2] % 128
+            ):
+                raise RuntimeError(
+                    f"Unsupported {name}_scale for the gfx942 FlyDSL per_1x128 "
+                    f"backend: expected {blocks} float32 block scales, got "
+                    f"{tuple(scale.shape)} {scale.dtype}"
+                )
 
     activation_str = "swiglu" if activation == ActivationType.Swiglu else "silu"
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
