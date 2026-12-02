@@ -62,6 +62,7 @@ def build_gemm_a8w8_task(
     inline_task=False,
     lds_base=None,
     gate_up: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 0.0,
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
 
@@ -1060,7 +1061,10 @@ def build_gemm_a8w8_task(
                 if (r < mn_oob) and in_tile:
                     lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32 * width_divisor
                     if const_expr(gate_up):
-                        from aiter.ops.flydsl.kernels.act import silu_mul_batch
+                        from aiter.ops.flydsl.kernels.act import (
+                            silu_clamped_mul_batch,
+                            silu_mul_batch,
+                        )
 
                         gates = [
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
@@ -1070,11 +1074,14 @@ def build_gemm_a8w8_task(
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
                             for e in range_constexpr(32)
                         ]
+                        if const_expr(swiglu_limit > 0):
+                            activated = silu_clamped_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        else:
+                            activated = silu_mul_batch(gates, ups)
                         # Match separate BF16 gate/up, SiLU, then MXFP8 quant.
-                        vals = [
-                            v.to(fx.BFloat16).to(fx.Float32)
-                            for v in silu_mul_batch(gates, ups)
-                        ]
+                        vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
                     else:
                         vals = [
                             fx.Float32(fx.ptr_load(lds_bf + lrow + e))
@@ -1155,6 +1162,7 @@ def launch_gemm_a8w8(
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
     gate_up: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 0.0,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -1177,6 +1185,7 @@ def launch_gemm_a8w8(
         k_tail=k_tail,
         fuse_quant_out=fuse_quant_out,
         gate_up=gate_up,
+        swiglu_limit=swiglu_limit,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m

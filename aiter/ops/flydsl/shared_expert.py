@@ -73,7 +73,6 @@ class SharedExperts:
                 raise ValueError(
                     f"shared tensor must be contiguous {dtype} {shape} on {x.device}"
                 )
-        self._fallback_buffers = None
         self.x, self.x_scale = x, x_scale
         self.w1, self.w1_scale = w1, w1_scale
         self.w2, self.w2_scale = w2, w2_scale
@@ -125,68 +124,37 @@ class SharedExperts:
         )
 
     def forward(self, swiglu_limit: float = 0.0) -> torch.Tensor:
-        """Run the local shared FFN, fusing unclamped gate/up and quantization.
+        """Run the local shared FFN with fused gate/up, SiLU and quantization.
 
         MoE uses this when S1F is unavailable. Prepared FP8 inputs bypass
-        dispatch; only the SiLU intermediate is quantized here. Clamped SiLU
-        uses ATOM's separate ops with lazily allocated, reusable scratch.
-        A positive swiglu_limit upper-clamps gate and symmetrically clamps up.
+        dispatch. GEMM1 writes a2 and its scales directly; a positive
+        swiglu_limit upper-clamps gate and symmetrically clamps up before SiLU.
         """
         from aiter import dtypes
-        from aiter.ops.activation import silu_and_mul
         from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
             run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
         )
         from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
-        from aiter.ops.quant import dynamic_per_group_scaled_quant
 
-        experts, m, inter = self.a2.shape
-        if swiglu_limit == 0:
-            _, _, k, tm, tn, tk, nb, _ = self.spec(1, occupancy=4)
-            nb = min(nb, k // tk)
-            kernel_name = (
-                f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
-                f"mw2_nw2_nb{nb}_sk1_cm1_cn1"
-            )
-        elif self._fallback_buffers is None:
-            self._fallback_buffers = (
-                torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=self.x.device),
-                torch.empty((m, 2, inter), dtype=torch.bfloat16, device=self.x.device),
-                torch.empty((m, inter), dtype=torch.bfloat16, device=self.x.device),
-            )
+        _, _, k, tm, tn, tk, nb, experts = self.spec(1, occupancy=4)
+        nb = min(nb, k // tk)
+        kernel_name = (
+            f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
+            f"mw2_nw2_nb{nb}_sk1_cm1_cn1"
+        )
         for expert in range(experts):
-            if swiglu_limit == 0:
-                run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
-                    self.x,
-                    self.w1[expert],
-                    self.x_scale.view(dtypes.fp8_e8m0),
-                    self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                    self.a2[expert],
-                    kernel_name,
-                    w_scale_32x32=True,
-                    y_scale_out=self.a2_scale[expert],
-                    gate_up=True,
-                )
-            else:
-                gate_up, separated, activation = self._fallback_buffers
-                gemm_a8w8_blockscale_bpreshuffle(
-                    self.x,
-                    self.w1[expert],
-                    self.x_scale.view(dtypes.fp8_e8m0),
-                    self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                    out=gate_up,
-                )
-                # Fused shared weights interleave individual gate/up rows; the
-                # public activation op expects all gates followed by all ups.
-                separated.copy_(gate_up.view(m, inter, 2).transpose(1, 2))
-                silu_and_mul(activation, separated.view(m, 2 * inter), swiglu_limit)
-                dynamic_per_group_scaled_quant(
-                    self.a2[expert],
-                    activation,
-                    self.a2_scale[expert],
-                    32,
-                    shuffle_scale=False,
-                )
+            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                self.x,
+                self.w1[expert],
+                self.x_scale.view(dtypes.fp8_e8m0),
+                self.w1_scale[expert].view(dtypes.fp8_e8m0),
+                self.a2[expert],
+                kernel_name,
+                w_scale_32x32=True,
+                y_scale_out=self.a2_scale[expert],
+                gate_up=True,
+                swiglu_limit=swiglu_limit,
+            )
             gemm_a8w8_blockscale_bpreshuffle(
                 self.a2[expert],
                 self.w2[expert],
