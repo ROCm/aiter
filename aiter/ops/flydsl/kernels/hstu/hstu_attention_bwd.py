@@ -550,6 +550,14 @@ def build_hstu_attention_bwd(
         )
         q_views = [lds.q0.view(rm_layout), lds.q1.view(rm_layout)]
         do_views = [lds.do0.view(rm_layout), lds.do1.view(rm_layout)]
+        # The row-major tiles again, cut into the DMA's per-lane chunks: chunk
+        # `c` is what DMA lane `c % GRP_THREADS` writes in pass
+        # `c // GRP_THREADS`. Only `rm_zero` uses it -- see there.
+        dma_chunk_layout = fx.make_layout(
+            (RM_TILE_ELEMS // DMA_ELEMS, DMA_ELEMS), (DMA_ELEMS, 1)
+        )
+        q_chunks = [lds.q0.view(dma_chunk_layout), lds.q1.view(dma_chunk_layout)]
+        do_chunks = [lds.do0.view(dma_chunk_layout), lds.do1.view(dma_chunk_layout)]
         q_t_wr = [lds.q_t0.view(t_wr_layout), lds.q_t1.view(t_wr_layout)]
         do_t_wr = [lds.do_t0.view(t_wr_layout), lds.do_t1.view(t_wr_layout)]
         q_t_rd = [lds.q_t0.view(t_rd_layout), lds.q_t1.view(t_rd_layout)]
@@ -775,17 +783,20 @@ def build_hstu_attention_bwd(
             a masked zero in GEMM1/GEMM3 and poisons dV/dK for the whole sweep.
             Same hazard, and same fix, as `transpose_zero` below.
 
-            Each group zeroes ONLY the tensor it DMAs. Zeroing both would be
-            a cross-group race: `lgkmcnt` is per-wave, so g1's `ds_write` to
-            the Q tile can retire after g0's `buffer_load ... lds` has filled
-            it, erasing the tile.
+            Each lane zeroes exactly the bytes its own tile-0 DMA writes, in
+            every pass, so the zeroing and the load of any byte come from the
+            same wave and the wave's `lgkmcnt(0)` alone orders them. `lgkmcnt`
+            is per-wave: with any other wave-to-byte split (the row-major one,
+            wave w zeroing rows 4w..4w+3 while its DMA loads rows 2w, 2w+1,
+            2w+8, 2w+9) a sibling's late `ds_write` can land after this wave's
+            `buffer_load ... lds` and erase the tile. For the same reason each
+            group zeroes ONLY the tensor it DMAs.
             """
-            z = Vec(c_zero_pack)
-            row = grp_tid // fx.Int32(STRIDE // MFMA_LANE_K)
-            colgrp = grp_tid % fx.Int32(STRIDE // MFMA_LANE_K)
-            views = q_views if const_expr(owns_q) else do_views
+            z = Vec.filled(DMA_ELEMS, 0.0, elem_dtype)
+            chunks = q_chunks if const_expr(owns_q) else do_chunks
             for slot in range_constexpr(RM_SLOTS):
-                views[slot][row, colgrp, None].store(z)
+                for d in range_constexpr(NUM_DMA):
+                    chunks[slot][grp_tid + fx.Int32(d * GRP_THREADS), None].store(z)
 
         def transpose_zero(t_slot):
             # The T_GPAD tail of each q-group is never read, so zeroing the
@@ -1344,7 +1355,9 @@ def build_hstu_attention_bwd(
             transpose_zero(1)
             # Must retire BEFORE the tile-0 DMA is fired: these `ds_write`s and
             # the `buffer_load ... lds` below target the same LDS, and without
-            # the fence the zeroing can land after the load and erase it.
+            # the fence the zeroing can land after the load and erase it. A
+            # per-wave fence suffices only because `rm_zero` uses the DMA's own
+            # lane-to-byte map (see there); no barrier is needed.
             # (`transpose_zero` needs no such fence -- it writes q_t/do_t,
             # which the DMA never touches.)
             if is_g0:
