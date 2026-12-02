@@ -727,8 +727,6 @@ def make_s1f_stage1(
             raise ValueError("packed A needs M16 rows and whole lane groups")
         if APRE_SCALE_OFF + compact_cap * scale_bytes > compact_cap * row_stride:
             raise ValueError("packed A and its e8m0 rows overflow disp_out")
-        if OP_STORES + 3 > 63:
-            raise ValueError("an op's stores overflow the storecnt wait field")
         # buffer_store drops a masked lane by rewriting its offset to
         # 0x7FFFFFFF, which is only out of range when num_records stays at or
         # below that sentinel. One resource for the whole region crosses it
@@ -737,8 +735,18 @@ def make_s1f_stage1(
             raise ValueError("packed A offsets exceed the masked buffer_store sentinel")
     # storecnt waits a retiring storer can need: its flag stores, plus whole
     # younger ops (a storer holds at most two in flight).
+    # s_wait_storecnt takes a 6-bit count, so a wait is capped at 63. A packed-A
+    # op on a wide hidden (hidden 7168 fp4: 56 payload + 4 scale + 1 rowmap = 61
+    # stores) needs up to OP_STORES + 3 = 64. The cap is still safe: ``retire``
+    # may wait for any listed count <= d (a smaller one only over-waits), and at
+    # most 63 stores of a wave are ever outstanding because the 64th issue
+    # stalls until the oldest retires. So once d >= 63 younger stores have been
+    # issued, the op being retired already completed, and wait(63) holds either
+    # way.
+    _STORECNT_MAX = 63
     WAIT_STEPS = sorted(
-        {0, 1, 2, 3} | ({OP_STORES + p for p in range(4)} if APRE else set())
+        {0, 1, 2, 3}
+        | ({min(_STORECNT_MAX, OP_STORES + p) for p in range(4)} if APRE else set())
     )
     # Producer LDS map (offsets from the arena base).
     MB_REC = ring_bytes
