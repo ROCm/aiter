@@ -1212,7 +1212,11 @@ __global__ void TopKTopPSamplingFromProbKernel(DType* probs,
     hiprandStatePhilox4_32_10_t state;
     hiprand_init(philox_seed, bx, philox_offset, &state);
     const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
-    const uint32_t k       = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    const IdType raw_k     = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    // k <= 0 disables top-k, matching top_k_renorm_probs. UINT32_MAX keeps the
+    // `count < k` acceptance test always true; -1 already wrapped to it, but 0
+    // used to reject every pivot.
+    const uint32_t k       = raw_k <= 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(raw_k);
     const float p          = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
     extern __shared__ __align__(
