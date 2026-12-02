@@ -41,10 +41,20 @@ def _bit_or(a, b):
 @gluon.jit
 def _mxfp8_exponent(value, AXIS: gl.constexpr):
     """Biased e8m0 exponent of each group along AXIS: the smallest scale that is not
-    below amax / 448."""
+    below amax / 448. Inf and NaN give 255, the E8M0 NaN."""
     amax = gl.maximum(gl.max(gl.abs(value), AXIS), 1e-10)
     bits = (amax * (1.0 / 448.0)).to(gl.uint32, bitcast=True)
-    return (bits >> 23) + (bits & 8388607 != 0).to(gl.uint32)
+    return gl.minimum((bits >> 23) + (bits & 8388607 != 0).to(gl.uint32), 255)
+
+
+@gluon.jit
+def _e8m0_to_f32(exponent):
+    """fp32 scale of the E8M0 byte in the low 8 bits, decoded as
+    aiter.utility.fp4_utils.e8m0_to_f32 does: 0 is 2^-127 and 255 is NaN."""
+    e = exponent.to(gl.uint32) & 255
+    bits = gl.where(e == 0, 4194304, e << 23)
+    bits = gl.where(e == 255, 2139095041, bits)
+    return bits.to(gl.float32, bitcast=True)
 
 
 @gluon.jit
@@ -63,7 +73,7 @@ def _mxfp8_quantize(value, exponent, AXIS: gl.constexpr, NORMAL: gl.constexpr = 
 @gluon.jit
 def _mxfp8_dequantize(quantized, exponent):
     """bf16 [G, 32] of e4m3 values and one exponent per group."""
-    scale = (exponent << 23).to(gl.float32, bitcast=True)
+    scale = _e8m0_to_f32(exponent)
     return (quantized.to(gl.float32) * scale[:, None]).to(gl.bfloat16)
 
 
@@ -81,14 +91,8 @@ def _fp4_value(nibble):
 
 @gluon.jit
 def _mxfp4_dequantize(value, exponent):
-    """bf16 value * 2^(exponent - 127)."""
-    exponent = exponent.to(gl.uint32)
-    scale = gl.where(
-        exponent == 0,
-        5.877471754111438e-39,
-        (exponent << 23).to(gl.float32, bitcast=True),
-    )
-    return (value * scale).to(gl.bfloat16)
+    """bf16 value * the E8M0 scale of exponent."""
+    return (value * _e8m0_to_f32(exponent)).to(gl.bfloat16)
 
 
 @gluon.jit
@@ -293,9 +297,8 @@ def _m1_bf16_projection(
                 r[:, None] * (_INTER // 32) + it * 4 + fk[None, :] // 32,
                 r[:, None] < _TOP_K,
                 other=127,
-            ).to(gl.uint32)
-            scale = (exponent << 23).to(gl.float32, bitcast=True)
-            activation = (q.to(gl.float32) * scale).to(gl.bfloat16)
+            )
+            activation = (q.to(gl.float32) * _e8m0_to_f32(exponent)).to(gl.bfloat16)
         acc = gl.amd.cdna4.mfma(
             gl.convert_layout(weight, gl.DotOperandLayout(0, mma, 32)),
             gl.convert_layout(activation.T, gl.DotOperandLayout(1, mma, 32)),
@@ -762,8 +765,7 @@ def _m2_gemv_exact(
             k = gl.arange(0, 32, gl.SliceLayout(0, vl))
             x = gl.load(X + kk + k)
             if XS is not None:
-                exponent = gl.load(XS + kk // 32).to(gl.uint32)
-                scale = (exponent << 23).to(gl.float32, bitcast=True)
+                scale = _e8m0_to_f32(gl.load(XS + kk // 32))
                 x = (x.to(gl.float32) * scale).to(gl.bfloat16)
         w = _m2_weights_exact(
             W, S, expert, n[:, None], (kk // 2 + packed)[None, :], N, K

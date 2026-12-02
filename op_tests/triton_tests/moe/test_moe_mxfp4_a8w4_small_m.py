@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.ops.triton.moe.moe_mxfp4_a8w4_small_m import moe_mxfp4_a8w4_small_m
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.utility.fp4_utils import e8m0_to_f32
 
 pytestmark = pytest.mark.skipif(
     get_arch() != "gfx950",
@@ -52,6 +53,9 @@ def _weights(case="regular"):
     "scale_fallback" gives a few blocks of experts 0 and 1 scales outside the range
     that the scaled MFMA takes, so the bf16 path of both schedules runs. "small_w1"
     divides the gate and up weights by 2^66, for inputs that are 2^66 times larger.
+    "nan_scale" sets some down scales of expert 0 to 255, the E8M0 NaN. The weights
+    that these scales and their activations meet are positive, so a decode to +inf
+    instead of NaN would give +inf.
     """
     g = torch.Generator(device="cuda").manual_seed(7)
     w1, s1 = _codes(2 * N, H, g, 118, 122)
@@ -63,6 +67,11 @@ def _weights(case="regular"):
         s2[1, 7::128, 1::4] = 130
     elif case == "small_w1":
         s1 -= 66
+    elif case == "nan_scale":
+        w1[0, 64:96] = 0x22
+        w1[0, N + 64 : N + 96] = 0x22
+        w2[0, 3::512, 32:48] = 0x22
+        s2[0, 3::512, 2] = 255
     op = (
         shuffle_weight_a16w4(w1, 16, True),
         shuffle_scale_a16w4(s1.view(E * 2 * N, H // 32), E, True),
@@ -106,7 +115,7 @@ def _dequant(w, s):
     """fp32 [rows, cols] of E2M1 codes [rows, cols / 2] and E8M0 scales."""
     lut = torch.tensor(_E2M1 + [-v for v in _E2M1], dtype=torch.float32, device="cuda")
     values = torch.stack((lut[(w & 15).long()], lut[(w >> 4).long()]), dim=-1)
-    scale = torch.exp2(s.to(torch.float32) - 127.0).repeat_interleave(32, dim=-1)
+    scale = e8m0_to_f32(s).repeat_interleave(32, dim=-1)
     return values.flatten(-2) * scale
 
 
@@ -175,6 +184,20 @@ def test_moe_mxfp4_a8w4_small_m_scale_fallback(tokens, case):
     x, topk_weights, topk_ids = inputs[0], inputs[5], inputs[6]
     expected = _reference(x, topk_weights, topk_ids, weights, limit)
     _assert_matches(_run(inputs, limit), expected)
+
+
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_moe_mxfp4_a8w4_small_m_nan_scale(tokens):
+    """An E8M0 scale of 255 is NaN: the output columns that read it are NaN."""
+    inputs = generate_moe_mxfp4_a8w4_small_m_inputs(tokens, "first", case="nan_scale")
+    inputs = (inputs[0].abs(), *inputs[1:])
+    x, topk_weights, topk_ids = inputs[0], inputs[5], inputs[6]
+    expected = _reference(x, topk_weights, topk_ids, "nan_scale")
+    actual = _run(inputs)
+    nan = torch.isnan(expected)
+    assert nan.any(dim=0).sum() == H // 512
+    assert torch.equal(torch.isnan(actual), nan)
+    _assert_matches(actual[:, ~nan[0]], expected[:, ~nan[0]])
 
 
 @pytest.mark.parametrize("tokens", [1, 2])

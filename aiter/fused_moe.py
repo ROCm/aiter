@@ -1101,6 +1101,42 @@ _MXFP4_A8W4_SMALL_M_DIRECT_MAX_M = 2
 # Internal benchmark/test hook (not a public switch): set True to keep these
 # calls on the tuned two-stage path, so both can be measured from one build.
 _mxfp4_a8w4_small_m_direct_disabled = False
+# Tile of shuffle_weight(w, is_guinterleave=True, gate_up=...), the layout the
+# kernels read (shuffle_weight_a16w4(w, 16, gate_up)).
+_MXFP4_A8W4_SMALL_M_DIRECT_SHUFFLE_LAYOUT = (16, 16)
+
+
+def _supports_mxfp4_a8w4_small_m_direct_layout(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> bool:
+    """Whether the shuffle tags allow the layout the small-M a8w4 kernels read.
+
+    A caller that assigns a shuffled tensor to ``Parameter.data`` keeps no
+    tags, so a missing tag is accepted, as ``_flydsl_mxfp4_layout_is_compatible``
+    accepts ``gate_up_interleave=None``. A tag that names another layout is not.
+    """
+    for tensor, gate_up in (
+        (w1, True),
+        (w2, False),
+        (w1_scale, True),
+        (w2_scale, False),
+    ):
+        tag = getattr(tensor, "gate_up_interleave", None)
+        if tag is not None and bool(tag) != gate_up:
+            return False
+    for weight in (w1, w2):
+        layout = getattr(weight, "aiter_shuffle_layout", None)
+        if (
+            layout is not None
+            and tuple(layout) != _MXFP4_A8W4_SMALL_M_DIRECT_SHUFFLE_LAYOUT
+        ):
+            return False
+        if getattr(weight, "aiter_shuffle_is_guinterleave", True) is False:
+            return False
+    return True
 
 
 @functools.lru_cache(maxsize=1)
@@ -1168,7 +1204,6 @@ def _can_use_mxfp4_a8w4_small_m_direct(
         and dtype == dtypes.bf16
         and use_g1u1
         and gate_mode == GateMode.INTERLEAVE
-        and getattr(w1, "gate_up_interleave", None) is not False
         # The kernels always clamp; an unclamped SiLU keeps the two-stage path.
         and swiglu_limit is not None
         and 0 < swiglu_limit < math.inf
@@ -1198,6 +1233,7 @@ def _can_use_mxfp4_a8w4_small_m_direct(
             t.device == device and t.is_contiguous()
             for t in (w1, w2, w1_scale, w2_scale, topk_ids, topk_weight)
         )
+        and _supports_mxfp4_a8w4_small_m_direct_layout(w1, w2, w1_scale, w2_scale)
         and _get_mxfp4_a8w4_small_m() is not None
     )
 

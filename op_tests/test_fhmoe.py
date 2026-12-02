@@ -1390,6 +1390,86 @@ def test_dsv4_small_m_direct_declines_other_calls(
     assert torch.isfinite(output).all()
 
 
+def _dsv4_layout_variant(weights: _Weights, variant: str) -> tuple:
+    """The 384 routed experts of the DSV4-Pro TP8 weights, shuffled again by the
+    stock shufflers with their tags, with one tensor in another layout."""
+    profile = _Profile(7168, 384, 384, 385, 6)
+    e, h, i = profile.experts - 1, profile.hidden, profile.inter
+    device = weights.routed_w1.device
+    w1 = torch.zeros((e, 2 * i, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.zeros((e, h, i // 2), dtype=torch.uint8, device=device)
+    s1 = torch.full((e, 2 * i, h // 32), 0x7F, dtype=torch.uint8, device=device)
+    s2 = torch.full((e, h, i // 32), 0x7F, dtype=torch.uint8, device=device)
+    for index, expert in enumerate(weights.routed_expert_ids):
+        w1[expert] = weights.raw_routed_w1[index].view(torch.uint8)
+        w2[expert] = weights.raw_routed_w2[index].view(torch.uint8)
+        s1[expert] = weights.raw_routed_s1[index].view(torch.uint8)
+        s2[expert] = weights.raw_routed_s2[index].view(torch.uint8)
+    w1, w2 = w1.view(dtypes.fp4x2), w2.view(dtypes.fp4x2)
+    s1 = s1.view(dtypes.fp8_e8m0).view(-1, h // 32)
+    s2 = s2.view(dtypes.fp8_e8m0).view(-1, i // 32)
+    lanes1 = 32 if variant == "w1_32_lanes" else 16
+    lanes2 = 32 if variant == "w2_32_lanes" else 16
+    return (
+        (
+            shuffle_weight(w1, layout=(16, 16))
+            if variant == "w1_not_interleaved"
+            else shuffle_weight_a16w4(w1, lanes1, True)
+        ),
+        shuffle_weight_a16w4(w2, lanes2, False),
+        shuffle_scale_a16w4(s1, e, variant != "w1_scale_gate_up_false"),
+        shuffle_scale_a16w4(s2, e, variant == "w2_scale_gate_up_true"),
+    )
+
+
+@pytest.mark.parametrize("m", (1, 2))
+@pytest.mark.parametrize(
+    "variant",
+    (
+        "stock",
+        "w1_32_lanes",
+        "w2_32_lanes",
+        "w1_not_interleaved",
+        "w1_scale_gate_up_false",
+        "w2_scale_gate_up_true",
+    ),
+)
+def test_dsv4_small_m_direct_checks_shuffle_tags(
+    monkeypatch: pytest.MonkeyPatch,
+    dsv4_weights: _Weights,
+    m: int,
+    variant: str,
+):
+    """Stock-shuffled weights with their tags reach the small-M kernels. A weight
+    or scale whose tags name another layout keeps the two-stage path."""
+    import importlib
+
+    fused_moe_module = importlib.import_module("aiter.fused_moe")
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")
+    profile, args, kwargs = _dsv4_routed_call(dsv4_weights, m, uniform=False)
+    w1, w2, s1, s2 = _dsv4_layout_variant(dsv4_weights, variant)
+    args = (args[0], w1, w2, *args[3:])
+    kwargs.update(w1_scale=s1, w2_scale=s2)
+    launches = _record_small_m_direct(monkeypatch)
+
+    output = fused_moe(*args, **kwargs)
+    assert launches == ([m] if variant == "stock" else [])
+    monkeypatch.setattr(fused_moe_module, "_mxfp4_a8w4_small_m_direct_disabled", True)
+    two_stage = fused_moe(*args, **kwargs)
+    assert torch.isfinite(output).all()
+    assert _rel_l2(output, two_stage) <= 1e-2
+    if variant == "stock":
+        expected = _torch_routed_reference(
+            args[0],
+            args[3],
+            args[4],
+            dsv4_weights,
+            profile,
+            swiglu_limit=_swiglu_limit(profile),
+        )
+        assert _rel_l2(output, expected) <= 1e-2
+
+
 def test_mxfp8_shared_k_offsets_cover_multiple_tiles(
     monkeypatch: pytest.MonkeyPatch,
     mxfp8_weights: _Weights,
