@@ -758,6 +758,13 @@ namespace py = pybind11;
           py::arg("inp"),                                                            \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
+    m.def("lamportAllReduceAdd",                                                     \
+          &aiter::lamportAllReduceAdd,                                               \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("other"),                                                          \
+          py::arg("out"),                                                            \
+          py::arg("kernel"));                                                        \
     m.def("register_input_buffer",                                                   \
           &aiter::register_input_buffer,                                             \
           py::arg("_fa"),                                                            \
@@ -1498,6 +1505,13 @@ namespace py = pybind11;
           py::arg("routed_scaling_factor") = 1.0f,                             \
           py::arg("num_valid_rows")        = std::nullopt,                     \
           "Apply biased grouped topk softmax to the gating outputs.");         \
+    m.def("topk_reg_mw_supports",                                              \
+          &topk_reg_mw_supports,                                               \
+          py::arg("num_experts"),                                              \
+          py::arg("topk"),                                                     \
+          py::arg("gating_dtype"),                                             \
+          py::arg("bias_dtype"),                                               \
+          py::arg("device_id") = -1);                                          \
     m.def("moe_fused_gate",                                                    \
           &moe_fused_gate,                                                     \
           py::arg("input"),                                                    \
@@ -2557,7 +2571,8 @@ namespace py = pybind11;
           py::arg("k")         = 2048,           \
           py::arg("workspace") = std::nullopt,   \
           py::arg("ragged")    = true,           \
-          py::arg("nan_high")  = false);         \
+          py::arg("nan_high")  = false,          \
+          py::arg("stable")    = false);         \
     m.def("topk_sampled_workspace_size",         \
           &topk_sampled_workspace_size,          \
           py::arg("numRows"),                    \
@@ -2739,6 +2754,9 @@ namespace py = pybind11;
           &topk_plain_reads_pitch,                \
           py::arg("numRows"),                     \
           py::arg("width"),                       \
+          py::arg("k"));                          \
+    m.def("topk_plain_merge_workspace_size",      \
+          &topk_plain_merge_workspace_size,       \
           py::arg("k"));
 
 #define RMSNORM_QUANT_PYBIND                 \
