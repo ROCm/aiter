@@ -275,6 +275,10 @@ a8w8_gemm2_kernels_list_gfx950= {
     #  4: kernelInstanceGEMM2(       256,        64,       128,       256,     1,       4,         3,),
      5: kernelInstanceGEMM2(       256,       128,       128,       128,     1,       4,         3,),
      6: kernelInstanceGEMM2(       256,       256,       128,       128,     1,       4,         3,),
+    # K=128 for the small row tiles. The gfx950 fp8 16x16 MFMA consumes 128
+    # K elements, so inter_dim such as 384 cannot use the K=256 tiles above.
+     7: kernelInstanceGEMM2(       256,        32,       128,       128,     1,       4,         1,),
+     8: kernelInstanceGEMM2(       256,        64,       128,       128,     1,       4,         1,),
     # inter_dim=192 default instances with KPerBlock=64
     # disabled currently due to gfx950 fp8 mfma instruction used in CK not supporting these cases
     #  10: kernelInstanceGEMM2(       256,        32,        64,       64,     1,       4,         1,),
@@ -366,18 +370,17 @@ bit4_list = ["I4", "i4", "FP4X2", "fp4x2"]
 QuantType_list = [3, 4]
 
 
-def get_gemm1_kernels_list(
+def get_kernels_tag(
     Adtype: str,
     Bdtype: str,
-    Cdtype: str,
-    Nswizzle: bool,
     QuantType: str,
-    ActOP: str,
-    MulRoutedWeight: bool,
     preshuffle: bool = False,
-    splitk: bool = False,
-) -> list:
-    arch = get_gfx()
+    arch: str | None = None,
+) -> str | None:
+    """The instance table for a data type combination, or None if CK has none."""
+    # arch overrides get_gfx(), which is only the last GPU_ARCHS entry.
+    if arch is None:
+        arch = get_gfx()
     if (
         Adtype in bit16_list
         and Bdtype in bit16_list
@@ -414,8 +417,25 @@ def get_gemm1_kernels_list(
             tag = "a4w4"
         else:
             tag = "a4w4_bns"
-
     else:
+        tag = None
+    return tag
+
+
+def get_gemm1_kernels_list(
+    Adtype: str,
+    Bdtype: str,
+    Cdtype: str,
+    Nswizzle: bool,
+    QuantType: str,
+    ActOP: str,
+    MulRoutedWeight: bool,
+    preshuffle: bool = False,
+    splitk: bool = False,
+    arch: str | None = None,
+) -> list:
+    tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
+    if tag is None:
         raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm1_kernels_dict[tag].items()}
     for kernel in kernels_list.values():
@@ -454,46 +474,10 @@ def get_gemm2_kernels_list(
     QuantType: str,
     MulRoutedWeight: bool,
     preshuffle: bool = False,
+    arch: str | None = None,
 ) -> list:
-    arch = get_gfx()
-
-    if (
-        Adtype in bit16_list
-        and Bdtype in bit16_list
-        and Adtype == Adtype  # noqa: PLR0124
-    ):
-        if arch == "gfx950":
-            tag = "a16w16_gfx950"
-        else:
-            tag = "a16w16"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit8_list
-        and Adtype == Adtype  # noqa: PLR0124
-        and QuantType in QuantType_list
-    ):
-        tag = "a8w8blkscale"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit8_list
-        and Adtype == Adtype  # noqa: PLR0124
-    ):
-        if arch == "gfx950":
-            tag = "a8w8_gfx950"
-        else:
-            tag = "a8w8"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit4_list
-        and (Adtype == "F8" or Adtype == "f8")
-    ):
-        tag = "a8w4"
-    elif Adtype in bit4_list and Bdtype in bit4_list:
-        if preshuffle:
-            tag = "a4w4"
-        else:
-            tag = "a4w4_bns"
-    else:
+    tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
+    if tag is None:
         raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm2_kernels_dict[tag].items()}
     for kernel in kernels_list.values():

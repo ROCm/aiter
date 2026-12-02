@@ -11,6 +11,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
@@ -124,7 +128,8 @@ jobs:
           if libs:
               errors.append(f"{len(libs)} shared libraries present, e.g. {libs[0]}")
           if cache:
-              errors.append(f"{len(cache)} FlyDSL cache entries present")
+              # JIT artifacts and export_to_c AOT entries (flydsl_cache/aot/).
+              errors.append(f"{len(cache)} FlyDSL cache entries present, e.g. {cache[0]}")
           if errors:
               raise SystemExit("::error::" + "; ".join(errors))
           print("No shared libraries or FlyDSL cache; tagged py3-none")

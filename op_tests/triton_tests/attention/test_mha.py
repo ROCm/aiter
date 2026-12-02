@@ -2,17 +2,25 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 
+import math
+
 import pytest
 import torch
 
 from aiter import logger
+from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
+    _get_config as _get_gluon_config,
+)
+from aiter.ops.triton._triton_kernels.attention.dao_ai import flash_attn_2
 from aiter.ops.triton.attention.mha import (
+    _flash_attn_forward,
     flash_attn_func,
     flash_attn_varlen_func,
     mha_set_use_fused_bwd_kernel,
     mha_set_use_int64_strides,
 )
-from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_fp8_avail
+from aiter.ops.triton.utils.types import get_fp8_dtypes, get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref,
     attention_ref_with_tol,
@@ -21,10 +29,19 @@ from aiter.test_mha_common import (
     quantize_fp8_per_bh,
 )
 from op_tests.triton_tests.attention.mha_test_utils import (
+    make_varlen_fp8_inputs,
     pad_rearrange_dropout_mask,
     skip_if_gluon_unsupported,
     skip_if_triton_padded_head_miscompiled,
+    varlen_fp8_reference,
 )
+
+
+@pytest.fixture(params=[False, True])
+def FUSED(request):
+    mha_set_use_fused_bwd_kernel(request.param)
+    yield request.param
+    mha_set_use_fused_bwd_kernel(False)
 
 
 def _test_mha_impl(
@@ -233,66 +250,302 @@ def test_mha_varlen_fp8_gluon(
 ):
     skip_if_gluon_unsupported("gluon")
 
-    torch.manual_seed(20)
-    torch.cuda.empty_cache()
-    q = torch.randn((BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
-    k = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
-    v = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
-    query_padding_mask = generate_random_padding_mask(
-        SEQLEN_Q, BATCH, "cuda", mode="random"
+    x = make_varlen_fp8_inputs(
+        BATCH, SEQLEN_Q, SEQLEN_K, NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ, dtype
     )
-    key_padding_mask = generate_random_padding_mask(
-        SEQLEN_K, BATCH, "cuda", mode="random"
-    )
-    (
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        q,
-        k,
-        v,
-        output_pad_fn,
-        _,
-        _,
-    ) = generate_qkv(q, k, v, query_padding_mask, key_padding_mask, kvpacked=False)
-
-    # generate_qkv returns grad-tracking tensors; detach so the quantization below
-    # doesn't build an autograd graph for this forward-only kernel.
-    fp8_dtype = get_fp8_e4m3_dtype()
-    q_fp8, q_descale = quantize_fp8_per_bh(q_unpad.detach(), fp8_dtype, cu_seqlens_q)
-    k_fp8, k_descale = quantize_fp8_per_bh(k_unpad.detach(), fp8_dtype, cu_seqlens_k)
-    v_fp8, v_descale = quantize_fp8_per_bh(v_unpad.detach(), fp8_dtype, cu_seqlens_k)
-
     gluon_out = flash_attn_varlen_func(
-        q_fp8,
-        k_fp8,
-        v_fp8,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
+        x.q_fp8,
+        x.k_fp8,
+        x.v_fp8,
+        x.cu_seqlens_q,
+        x.cu_seqlens_k,
+        x.max_seqlen_q,
+        x.max_seqlen_k,
         causal=CAUSAL,
         backend="gluon",
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        q_descale=x.q_descale,
+        k_descale=x.k_descale,
+        v_descale=x.v_descale,
     )
-    gluon_out = output_pad_fn(gluon_out)
+    gluon_out = x.output_pad_fn(gluon_out)
 
-    torch_out, _, _ = attention_ref(
+    torch_out = varlen_fp8_reference(x, CAUSAL)
+    _fp8_assert_close(gluon_out, torch_out.to(gluon_out.dtype))
+
+
+@pytest.mark.parametrize(
+    "FP8, VARLEN, CAUSAL, HEAD_SZ, OUT_DTYPE",
+    [
+        (True, True, True, 256, torch.bfloat16),
+        (True, False, False, 128, torch.bfloat16),
+        (True, True, False, 128, torch.float16),
+        (True, False, True, 128, None),
+        (False, False, True, 128, None),
+        (False, True, False, 128, torch.float16),
+    ],
+)
+def test_mha_forward_out_dtype(
+    FP8: bool,
+    VARLEN: bool,
+    CAUSAL: bool,
+    HEAD_SZ: int,
+    OUT_DTYPE: torch.dtype,
+    dtype=torch.bfloat16,
+):
+    """out_dtype changes only the final store: the output is the fp32 output cast."""
+    if FP8 and not is_fp8_avail():
+        pytest.skip(f"FP8 not supported on {get_arch()}")
+    BATCH, SEQLEN, NUM_Q_HEADS, NUM_K_HEADS = 2, 256, 8, 2
+    torch.manual_seed(20)
+    q = torch.randn((BATCH, SEQLEN, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    k = torch.randn((BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    v = torch.randn((BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    cu_seqlens = None
+    if VARLEN:
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+        cu_seqlens = torch.arange(
+            0, (BATCH + 1) * SEQLEN, SEQLEN, device="cuda", dtype=torch.int32
+        )
+    descales = {}
+    if FP8:
+        fp8_dtype = get_fp8_e4m3_dtype()
+        q, descales["descale_q"] = quantize_fp8_per_bh(q, fp8_dtype, cu_seqlens)
+        k, descales["descale_k"] = quantize_fp8_per_bh(k, fp8_dtype, cu_seqlens)
+        v, descales["descale_v"] = quantize_fp8_per_bh(v, fp8_dtype, cu_seqlens)
+
+    def forward(**kwargs):
+        return _flash_attn_forward(
+            q,
+            k,
+            v,
+            dropout_p=0.0,
+            softmax_scale=HEAD_SZ**-0.5,
+            causal=CAUSAL,
+            window_size_left=-1,
+            window_size_right=-1,
+            bias=None,
+            alibi_slopes=None,
+            return_lse=True,
+            return_softmax=False,
+            max_seqlen_q=SEQLEN,
+            max_seqlen_k=SEQLEN,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            **descales,
+            **kwargs,
+        )[:2]
+
+    ref, ref_lse = forward(out_dtype=torch.float32)
+    out, lse = forward() if OUT_DTYPE is None else forward(out_dtype=OUT_DTYPE)
+    expected_dtype = OUT_DTYPE or (torch.float32 if FP8 else dtype)
+    assert (
+        out.dtype == expected_dtype
+    ), f"output dtype is {out.dtype}, expected {expected_dtype}"
+    assert (
+        lse.dtype == torch.float32
+    ), f"softmax_lse dtype is {lse.dtype}, expected torch.float32"
+    assert torch.equal(lse, ref_lse), "softmax_lse changed with out_dtype"
+    expected = ref.to(expected_dtype)
+    # An fp16 store can fuse the 1/l multiply into the cast (v_fma_mixlo_f16) and round
+    # once. Then about 1 in 16k values differ by 1 ulp from the double-rounded cast.
+    finfo = torch.finfo(expected_dtype)
+    torch.testing.assert_close(
+        out.float(),
+        expected.float(),
+        atol=finfo.smallest_normal * finfo.eps,
+        rtol=finfo.eps,
+        msg=lambda m: f"output is not within 1 ulp of the cast float32 output\n{m}",
+    )
+    n_diff = int((out != expected).sum())
+    assert n_diff <= out.numel() // 1000, (
+        f"{n_diff} of {out.numel()} values differ from the cast float32 output, "
+        "more than 1 in 1000"
+    )
+
+
+# Short K (fewer than 8 key tiles) runs the one-tile loop; long K, the pipeline.
+@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(128, 128), (300, 1100)])
+@pytest.mark.parametrize("HEAD_SZ", [53, 64, 96, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_fp32_gluon(SEQLEN_Q: int, SEQLEN_K: int, HEAD_SZ: int, CAUSAL: bool):
+    """fp32 inputs on the fp32 MFMA path, padded heads included."""
+    skip_if_gluon_unsupported("gluon")
+
+    torch.manual_seed(21)
+    q = torch.randn((2, SEQLEN_Q, 4, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k = torch.randn((2, SEQLEN_K, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v = torch.randn_like(k)
+
+    gluon_out, gluon_lse = flash_attn_func(
+        q, k, v, causal=CAUSAL, return_lse=True, backend="gluon"
+    )
+    torch_out, _, torch_lse = attention_ref(q, k, v, causal=CAUSAL)
+
+    torch.testing.assert_close(gluon_out, torch_out, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("HEAD_SZ", [53, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_varlen_fp32_gluon(HEAD_SZ: int, CAUSAL: bool):
+    """Packed fp32 sequences, one-tile and pipelined lengths in one launch."""
+    skip_if_gluon_unsupported("gluon")
+
+    torch.manual_seed(22)
+    seqlens_q, seqlens_k = [300, 77, 129], [1100, 513, 129]
+    cu_seqlens_q = torch.tensor([0] + seqlens_q, device="cuda").cumsum(0).int()
+    cu_seqlens_k = torch.tensor([0] + seqlens_k, device="cuda").cumsum(0).int()
+    q = torch.randn((sum(seqlens_q), 4, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k = torch.randn((sum(seqlens_k), 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v = torch.randn_like(k)
+
+    gluon_out, gluon_lse = flash_attn_varlen_func(
         q,
         k,
         v,
-        query_padding_mask=query_padding_mask,
-        key_padding_mask=key_padding_mask,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max(seqlens_q),
+        max(seqlens_k),
+        causal=CAUSAL,
+        return_lse=True,
+        backend="gluon",
+    )
+
+    for b in range(len(seqlens_q)):
+        rows = slice(cu_seqlens_q[b], cu_seqlens_q[b + 1])
+        keys = slice(cu_seqlens_k[b], cu_seqlens_k[b + 1])
+        torch_out, _, torch_lse = attention_ref(
+            q[None, rows], k[None, keys], v[None, keys], causal=CAUSAL
+        )
+        torch.testing.assert_close(gluon_out[rows], torch_out[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            gluon_lse[rows], torch_lse[0].T, atol=1e-4, rtol=1e-4
+        )
+
+
+@pytest.mark.parametrize("DTYPE", ["bf16", "fp16", "fp8"])
+@pytest.mark.parametrize("HEAD_SZ", [64, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+@pytest.mark.parametrize("JUMP", ["below", "at", "above"])
+def test_mha_gluon_lazy_rescale_threshold(
+    DTYPE: str, HEAD_SZ: int, CAUSAL: bool, JUMP: str
+):
+    """Row-max jumps just below, exactly at and just above the lazy-rescale
+    threshold, on keys long enough for the pipelined K loop."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_Q, SEQLEN_K, PLATEAU = 256, 2048, 512
+
+    is_fp8 = DTYPE == "fp8"
+    threshold = _get_gluon_config(
+        is_fp8=is_fp8, causal=CAUSAL, v_head_dim=HEAD_SZ, seqlen_k=SEQLEN_K
+    )["LAZY_RESCALE_THRESHOLD"]
+    assert threshold > 0, "this shape must select a lazy-rescale config"
+    jump = threshold + {"below": -1.0, "at": 0.0, "above": 1.0}[JUMP]
+
+    # softmax_scale = ln 2 and Q = e_0 make each score, in log2 units, K[..., 0]:
+    # four plateaus of keys, each `jump` above the one before.  Every level is
+    # exact in bf16, fp16 and e4m3, so "at" lands on the threshold exactly.
+    torch.manual_seed(23)
+    q = torch.zeros((1, SEQLEN_Q, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    q[..., 0] = 1
+    k = torch.randn((1, SEQLEN_K, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    levels = (torch.arange(SEQLEN_K, device="cuda") // PLATEAU).to(torch.float32)
+    k[..., 0] = (levels * jump)[:, None]
+    v = torch.randn_like(k)
+    kwargs = {}
+    if is_fp8:
+        fp8_dtype = get_fp8_e4m3_dtype()
+        q, k, v = q.to(fp8_dtype), k.to(fp8_dtype), v.to(fp8_dtype)
+        descale = torch.ones((1, 2), device="cuda", dtype=torch.float32)
+        kwargs = {"q_descale": descale, "k_descale": descale, "v_descale": descale}
+    else:
+        dtype = torch.bfloat16 if DTYPE == "bf16" else torch.float16
+        q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+
+    gluon_out, gluon_lse = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=math.log(2.0),
+        causal=CAUSAL,
+        return_lse=True,
+        backend="gluon",
+        **kwargs,
+    )
+    # attention_ref scales by 1/sqrt(HEAD_SZ); fold in ln 2 instead.
+    torch_out, _, torch_lse = attention_ref(
+        q.float() * (math.log(2.0) * HEAD_SZ**0.5),
+        k.float(),
+        v.float(),
         causal=CAUSAL,
     )
 
-    _fp8_assert_close(gluon_out, torch_out.to(gluon_out.dtype))
+    tol = {"bf16": 1e-2, "fp16": 2e-3, "fp8": 3e-2}[DTYPE]
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize("CAUSAL", [False, True])
+def test_mha_fp8_gluon_long_tail(CAUSAL: bool):
+    """A long fp8 tail far below the row max keeps its weight."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_K, HEAD_SZ, SCALE = 8192, 128, 0.125
+
+    # Logits [0, -10, -10, ...] and V = [0, 1, 1, ...]: the output is the tail's
+    # total weight, 8191 * e^-10 / (1 + 8191 * e^-10) = 0.271.
+    q = torch.zeros((1, 128, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    q[..., 0] = 1
+    k = torch.zeros((1, SEQLEN_K, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k[:, 1:, :, 0] = -10 / SCALE
+    v = torch.ones((1, SEQLEN_K, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v[:, 0] = 0
+    fp8_dtype = get_fp8_e4m3_dtype()
+    q, k, v = q.to(fp8_dtype), k.to(fp8_dtype), v.to(fp8_dtype)
+    descale = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+
+    gluon_out = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=SCALE,
+        causal=CAUSAL,
+        q_descale=descale,
+        k_descale=descale,
+        v_descale=descale,
+        backend="gluon",
+    )
+    # attention_ref scales by 1/sqrt(HEAD_SZ); fold in SCALE instead.
+    torch_out, _, _ = attention_ref(
+        q.float() * (SCALE * HEAD_SZ**0.5), k.float(), v.float(), causal=CAUSAL
+    )
+
+    # Equal tail P all round the same way in e4m3, giving 0.262; P lifted short
+    # of e4m3's top gave 0.419.
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=0.015, rtol=0)
+
+
+def test_mha_fp16_gluon_small_scale():
+    """fp16 Q times a tiny softmax scale must not underflow before Q@K^T."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_K, HEAD_SZ, SCALE = 1024, 64, 1e-6
+
+    # Q = 1/64, K = +-65504, V = +-1 with the same sign per key: every score is
+    # +-0.0655, which moves the output by about 0.065.  Q scaled in fp16 first
+    # (1/64 * 1e-6 * log2(e)) would round to zero and lose that.
+    torch.manual_seed(26)
+    sign = torch.randint(0, 2, (1, SEQLEN_K, 1, 1), device="cuda") * 2 - 1
+    sign = sign.to(torch.float16)
+    q = torch.full((1, 128, 1, HEAD_SZ), 1 / 64, device="cuda", dtype=torch.float16)
+    k = (sign * 65504).expand(-1, -1, -1, HEAD_SZ).contiguous()
+    v = sign.expand(-1, -1, -1, HEAD_SZ).contiguous()
+
+    gluon_out = flash_attn_func(q, k, v, softmax_scale=SCALE, backend="gluon")
+    torch_out, _, _ = attention_ref(
+        q.float() * (SCALE * HEAD_SZ**0.5), k.float(), v.float()
+    )
+
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=3e-3, rtol=3e-3)
 
 
 @pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (8, 1)])
@@ -386,13 +639,13 @@ def test_mha_int64_strides(
     def _generate_input(
         batch: int, seqlen: int, nheads: int, dim_size: int, large_stride: bool = False
     ) -> torch.Tensor:
-        seqlens = torch.full((batch,), seqlen)
+        seqlens = torch.full((batch,), seqlen, device="cuda")
         cu_seqlens = torch.cat(
             [
-                torch.tensor([0], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
                 seqlens.cumsum(dim=0, dtype=torch.int32),
             ]
-        ).to(device="cuda")
+        )
         total_seqlen = cu_seqlens[-1].item()
 
         if large_stride:
@@ -451,6 +704,53 @@ def test_mha_int64_strides(
         logger.info("triton_dv: %s %s", triton_dv.shape, triton_dv.stride())
 
 
+def test_mha_varlen_backward_int64_doc_offset(FUSED: bool, dtype=torch.bfloat16):
+    """
+    Regression for the O/dO document offset in _bwd_preprocess. The test documents
+    start after filler documents, so q_start * stride_o_m >= 2**31 elements. Their
+    dQ/dK/dV from the big pack must match the same documents run on their own.
+    """
+    NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ = 16, 2, 128
+    FILL_LEN = 512
+    TEST_LENS = [512, 300]
+    stride_m = NUM_Q_HEADS * HEAD_SZ
+    num_fill = (2**31) // (stride_m * FILL_LEN) + 1
+    fill_tokens = num_fill * FILL_LEN
+    assert fill_tokens * stride_m >= 2**31
+
+    total_tokens = fill_tokens + sum(TEST_LENS)
+    need_bytes = total_tokens * (4 * NUM_Q_HEADS + 4 * NUM_K_HEADS) * HEAD_SZ * 2
+    if torch.cuda.get_device_properties(0).total_memory < 2 * need_bytes:
+        pytest.skip("not enough GPU memory for a >2**31 element varlen pack")
+
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+    mha_set_use_int64_strides(True)
+
+    def _run(q, k, v, do, lens):
+        q, k, v = [x.detach().requires_grad_(True) for x in (q, k, v)]
+        cu = torch.tensor([0] + lens, device="cuda").cumsum(0).to(torch.int32)
+        out = flash_attn_varlen_func(
+            q, k, v, cu, cu, max(lens), max(lens), causal=False
+        )
+        return torch.autograd.grad(out, (q, k, v), do)
+
+    q = torch.randn(total_tokens, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    k = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    v = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    do = torch.randn_like(q)
+    tail = [x[fill_tokens:].clone() for x in (q, k, v, do)]
+
+    big_lens = [FILL_LEN] * num_fill + TEST_LENS
+    big = [g[fill_tokens:].clone() for g in _run(q, k, v, do, big_lens)]
+    del q, k, v, do
+    torch.cuda.empty_cache()
+    small = _run(*tail, TEST_LENS)
+
+    for name, b, s in zip(("dq", "dk", "dv"), big, small):
+        torch.testing.assert_close(b, s, atol=2e-2, rtol=2e-2, msg=f"{name} mismatch")
+
+
 def _test_mha_varlen_impl(
     BATCH: int,
     SEQLEN_Q: int,
@@ -467,7 +767,6 @@ def _test_mha_varlen_impl(
 ):
     skip_if_gluon_unsupported(backend, dropout_p=DROPOUT)
 
-    torch.set_printoptions(threshold=10000)
     torch.cuda.empty_cache()
     torch.manual_seed(20)
 
@@ -720,7 +1019,6 @@ def test_mha_varlen_return_lse_softmax(
 @pytest.mark.parametrize("HEAD_SZ", [128])
 @pytest.mark.parametrize("CAUSAL", [True, False])
 @pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("FUSED", [False, True])
 def test_mha_backward(
     BATCH: int,
     SEQLEN_Q: int,
@@ -742,7 +1040,6 @@ def test_mha_backward(
 
     torch.cuda.empty_cache()
     torch.manual_seed(20)
-    mha_set_use_fused_bwd_kernel(FUSED)
 
     q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
@@ -793,6 +1090,88 @@ def test_mha_backward(
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("head_size", [33, 53, 64])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(97, 113), (113, 97)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_mha_dao_ai_backward_head_size(
+    head_size, varlen, seqlen_q, seqlen_k, strided, monkeypatch
+):
+    from aiter.ops.triton._triton_kernels.attention.dao_ai import bwd
+    from aiter.ops.triton.attention import mha
+
+    kernel = bwd.bwd_kernel_fused_causal
+    original_run = kernel.run
+    launches = 0
+
+    def trace_run(*args, **kwargs):
+        nonlocal launches
+        result = original_run(*args, **kwargs)
+        launches += 1
+        return result
+
+    monkeypatch.setattr(kernel, "run", trace_run)
+
+    monkeypatch.setattr(mha, "_MHA_IMPL", "dao_ai")
+    torch.manual_seed(20)
+    batch = 2
+    q = torch.randn(
+        batch,
+        seqlen_q,
+        4,
+        head_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    k = torch.randn(
+        batch,
+        seqlen_k,
+        2,
+        head_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    v = torch.randn_like(k, requires_grad=True)
+    do = torch.randn_like(q)
+    inputs = (q, k, v)
+    if varlen:
+        inputs = tuple(x.flatten(0, 1) for x in inputs)
+    if strided:
+        # Change token/head strides after packing so flatten cannot undo them.
+        inputs = tuple(
+            x.transpose(-3, -2).contiguous().transpose(-3, -2).detach().requires_grad_()
+            for x in inputs
+        )
+        assert all(not x.is_contiguous() for x in inputs)
+    if varlen:
+        cu_q = torch.arange(
+            0, (batch + 1) * seqlen_q, seqlen_q, device="cuda", dtype=torch.int32
+        )
+        cu_k = torch.arange(
+            0, (batch + 1) * seqlen_k, seqlen_k, device="cuda", dtype=torch.int32
+        )
+        out = flash_attn_varlen_func(
+            *inputs, cu_q, cu_k, seqlen_q, seqlen_k, causal=True, backend="triton"
+        )
+    else:
+        out = flash_attn_func(*inputs, causal=True, backend="triton")
+    grads = torch.autograd.grad(out, inputs, do.reshape_as(out))
+    assert launches > 0, "Expected the Dao-AI fused causal backward kernel"
+    ref_out, ref_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
+        q, k, v, do, causal=True
+    )
+    torch.testing.assert_close(
+        out, ref_out.reshape_as(out).to(out.dtype), atol=fwd_tol[0], rtol=fwd_tol[1]
+    )
+    for inp, grad, ref, (atol, rtol) in zip(inputs, grads, ref_grads, bwd_tols):
+        assert grad.shape == inp.shape
+        torch.testing.assert_close(
+            grad, ref.reshape_as(grad).to(grad.dtype), atol=atol, rtol=rtol
+        )
+
+
 @pytest.mark.parametrize("BATCH", [2, 4])
 @pytest.mark.parametrize("SEQLEN_Q", [256, 512])
 @pytest.mark.parametrize("SEQLEN_K", [256, 512])
@@ -800,7 +1179,6 @@ def test_mha_backward(
 @pytest.mark.parametrize("NUM_K_HEADS", [8])
 @pytest.mark.parametrize("HEAD_SZ", [128])
 @pytest.mark.parametrize("CAUSAL", [False])
-@pytest.mark.parametrize("FUSED", [False, True])
 def test_mha_backward_sbhd_do(
     BATCH: int,
     SEQLEN_Q: int,
@@ -824,7 +1202,6 @@ def test_mha_backward_sbhd_do(
 
     torch.cuda.empty_cache()
     torch.manual_seed(42)
-    mha_set_use_fused_bwd_kernel(FUSED)
 
     q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
@@ -870,7 +1247,6 @@ def test_mha_backward_sbhd_do(
 @pytest.mark.parametrize("NUM_Q_HEADS", [32, 64])
 @pytest.mark.parametrize("CAUSAL", [True, False])
 @pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("FUSED", [False, True])
 def test_mha_backward_varlen(
     SEQLEN_Q: int,
     SEQLEN_K: int,
@@ -892,7 +1268,6 @@ def test_mha_backward_varlen(
 
     torch.cuda.empty_cache()
     torch.manual_seed(20)
-    mha_set_use_fused_bwd_kernel(FUSED)
 
     q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
@@ -991,27 +1366,130 @@ def test_mha_backward_varlen(
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("implementation", ["default", "dao_ai"])
+def test_mha_backward_varlen_very_negative_logits(implementation):
+    # Rows whose logits are all very negative (logsumexp < -88) used to overflow exp(0 - lse) to inf
+    # on the zero-loaded keys of the last partial key block of the unmasked dq loop, and inf * 0 put
+    # NaN in dq. Seen on real Qwen2.5-1.5B activations. The sequence lengths are not block multiples
+    # so that partial block exists.
+    torch.cuda.empty_cache()
+    torch.manual_seed(0)
+    mha_set_use_fused_bwd_kernel(False)
+    NUM_HEADS, HEAD_SZ = 4, 128
+    seqlens = [300, 250]
+    total = sum(seqlens)
+    u = torch.nn.functional.normalize(
+        torch.randn(HEAD_SZ, device="cuda", dtype=torch.float32), dim=0
+    )
+    a = 34.0  # q . k ~ -a^2, so logits ~ -a^2 / sqrt(HEAD_SZ) ~ -102
+    q = (
+        -a * u
+        + 0.5
+        * torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.float32)
+    ).to(torch.bfloat16)
+    k = (
+        a * u
+        + 0.5
+        * torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.float32)
+    ).to(torch.bfloat16)
+    v = torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.bfloat16)
+    do = torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.bfloat16)
+    q.requires_grad = True
+    k.requires_grad = True
+    v.requires_grad = True
+    cu_seqlens = torch.tensor(
+        [0, *torch.tensor(seqlens, device="cuda").cumsum(0).tolist()],
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    if implementation == "default":
+        triton_out = flash_attn_varlen_func(
+            q, k, v, cu_seqlens, cu_seqlens, max(seqlens), max(seqlens), causal=True
+        )
+        triton_dq, triton_dk, triton_dv = torch.autograd.grad(triton_out, (q, k, v), do)
+    else:
+        scale = HEAD_SZ**-0.5
+        out, lse, _, _ = flash_attn_2.varlen_fwd(
+            q,
+            k,
+            v,
+            None,
+            cu_seqlens,
+            cu_seqlens,
+            seqused_k=None,
+            leftpad_k=None,
+            block_table_=None,
+            alibi_slopes=None,
+            max_seqlen_q=max(seqlens),
+            max_seqlen_k=max(seqlens),
+            dropout_p=0.0,
+            softmax_scale=scale,
+            zero_tensors=False,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            return_softmax=False,
+        )
+        triton_dq, triton_dk, triton_dv, _ = flash_attn_2.varlen_bwd(
+            do,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            None,
+            None,
+            None,
+            cu_seqlens,
+            cu_seqlens,
+            None,
+            max_seqlen_q=max(seqlens),
+            max_seqlen_k=max(seqlens),
+            dropout_p=0.0,
+            softmax_scale=scale,
+            zero_tensors=False,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            deterministic=False,
+        )
+
+    # Reference: fp32 attention per sequence.
+    q_ref, k_ref, v_ref = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+    ref_out = torch.cat(
+        [
+            attention_ref(
+                q_ref[s:e][None], k_ref[s:e][None], v_ref[s:e][None], causal=True
+            )[0][0]
+            for s, e in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist())
+        ]
+    )
+    torch_dq, torch_dk, torch_dv = torch.autograd.grad(
+        ref_out, (q_ref, k_ref, v_ref), do.float()
+    )
+
+    for tri, ref in zip(
+        (triton_dq, triton_dk, triton_dv), (torch_dq, torch_dk, torch_dv)
+    ):
+        assert torch.isfinite(tri).all()
+        # |q| and |k| are ~34 here, so bf16 rounding alone gives ~2% error (the fused backward matches it).
+        torch.testing.assert_close(tri, ref.to(tri.dtype), atol=5e-2, rtol=5e-2)
+
+
 @pytest.mark.parametrize(
-    "causal, head_dim_v, seqlen_q, seqlen_k, batch_heads, expected",
+    "enable_dropout, use_fp8, head_dim_v, expected",
     [
-        (True, 128, None, None, None, "mid_head"),  # no shape info
-        (True, 128, 128, 512, 512, "default"),  # causal rule, both at boundary
-        (True, 128, 128, 512, 511, "mid_head"),  # one program short
-        (True, 128, 128, 513, 512, "mid_head"),  # KV one token too long
-        (True, 96, 512, 512, 128, "default"),  # 128 * cdiv(512, 128) = 512
-        (False, 128, 128, 512, 4096, "mid_head"),  # causal rule only
-        (False, 97, 128, 256, 1024, "default"),  # non-causal wide-head rule
-        (False, 96, 128, 256, 1024, "mid_head"),  # head below min_head_dim_v
-        (False, 97, 128, 257, 1024, "mid_head"),
-        (False, 97, 128, 256, 1023, "mid_head"),
-        (False, 65, 128, 128, 1024, "default"),  # short-KV rule
-        (False, 65, 128, 128, 1023, "mid_head"),
-        (True, 64, 128, 128, 4096, "small_head"),  # outside mid_head range
-        (True, 160, 128, 128, 4096, "default"),
+        (False, True, 256, "fp8_large_head"),
+        (False, True, 320, "default"),  # pads to 512, exceeds LDS
+        (False, False, 256, "default"),  # bf16 unaffected
+        (True, True, 256, "dropout_or_fp32"),  # dropout keeps precedence
     ],
 )
-def test_mha_fwd_mid_head_selection(
-    causal, head_dim_v, seqlen_q, seqlen_k, batch_heads, expected
+def test_mha_fwd_fp8_large_head_selection(
+    enable_dropout, use_fp8, head_dim_v, expected
 ):
     from aiter.ops.triton._triton_kernels.attention.mha import _get_config
     from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -1023,17 +1501,50 @@ def test_mha_fwd_mid_head_selection(
     fwd_cfg = load_config_json(
         f"{resolve_config_dir('attention', 'MHA', backend='triton')}/DEFAULT.json"
     )["fwd"]
-    if get_arch() != "gfx950":
-        # Arches without mid_head keep the pre-existing selection.
-        assert "mid_head_skip" not in fwd_cfg or "mid_head" in fwd_cfg
-        pytest.skip("mid_head_skip rules are only defined for gfx950")
-    cfg = _get_config(
+    if get_arch() != "gfx942":
+        # Arches without fp8_large_head keep the pre-existing selection.
+        assert "fp8_large_head" not in fwd_cfg
+        pytest.skip("fp8_large_head is only defined for gfx942")
+    dtypes = get_fp8_dtypes() if use_fp8 else (torch.bfloat16,)
+    for dtype in dtypes:
+        cfg = _get_config(enable_dropout, dtype, head_dim_v=head_dim_v)
+        assert cfg == fwd_cfg[expected], dtype
+
+
+@pytest.mark.parametrize("FP8_FMT", ["e5m2", "e4m3"])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_varlen_fp8_large_head(CAUSAL: bool, FP8_FMT: str, dtype=torch.bfloat16):
+    """Compile fp8_large_head at d256; checks against attention_ref, including non-causal."""
+    # flash_attn_varlen_func forwards descales only on backend="gluon".
+    if get_arch() != "gfx942":
+        pytest.skip("fp8_large_head is only defined for gfx942")
+
+    HEAD_SZ = 256
+    e5m2_dtype, e4m3_dtype = get_fp8_dtypes()
+    fp8_dtype = e4m3_dtype if FP8_FMT == "e4m3" else e5m2_dtype
+    x = make_varlen_fp8_inputs(2, 512, 1024, 8, 2, HEAD_SZ, dtype, fp8_dtype)
+    triton_out = _flash_attn_forward(
+        x.q_fp8,
+        x.k_fp8,
+        x.v_fp8,
+        0.0,
+        HEAD_SZ**-0.5,
+        CAUSAL,
+        -1,
+        -1,
+        None,
+        None,
         False,
-        torch.bfloat16,
-        head_dim_v=head_dim_v,
-        causal=causal,
-        max_seqlen_q=seqlen_q,
-        max_seqlen_k=seqlen_k,
-        batch_heads=batch_heads,
-    )
-    assert cfg == fwd_cfg[expected]
+        False,
+        x.max_seqlen_q,
+        x.max_seqlen_k,
+        cu_seqlens_q=x.cu_seqlens_q,
+        cu_seqlens_k=x.cu_seqlens_k,
+        descale_q=x.q_descale,
+        descale_k=x.k_descale,
+        descale_v=x.v_descale,
+    )[0]
+    triton_out = x.output_pad_fn(triton_out)
+
+    torch_out = varlen_fp8_reference(x, CAUSAL)
+    _fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))

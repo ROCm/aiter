@@ -32,6 +32,7 @@ _bwd_preprocess_repr = make_kernel_repr(
         "BLOCK_D_MODEL",
         "IS_VARLEN",
         "IS_FP8",
+        "USE_INT64_STRIDES",
     ],
 )
 
@@ -41,17 +42,17 @@ def _bwd_preprocess(
     o_ptr,
     do_ptr,
     delta_ptr,
-    stride_o_b,
-    stride_o_h,
-    stride_o_m,
+    stride_o_b_in,
+    stride_o_h_in,
+    stride_o_m_in,
     stride_o_k,
-    stride_do_b,
-    stride_do_h,
-    stride_do_m,
+    stride_do_b_in,
+    stride_do_h_in,
+    stride_do_m_in,
     stride_do_k,
-    stride_delta_b,
-    stride_delta_h,
-    stride_delta_m,
+    stride_delta_b_in,
+    stride_delta_h_in,
+    stride_delta_m_in,
     stride_descale_do_z,
     cu_seqlens_q,
     max_seqlen_q,
@@ -61,7 +62,29 @@ def _bwd_preprocess(
     BLOCK_D_MODEL_POW2: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_FP8: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
 ):
+    if USE_INT64_STRIDES:
+        stride_o_b = tl.cast(stride_o_b_in, tl.int64)
+        stride_o_h = tl.cast(stride_o_h_in, tl.int64)
+        stride_o_m = tl.cast(stride_o_m_in, tl.int64)
+        stride_do_b = tl.cast(stride_do_b_in, tl.int64)
+        stride_do_h = tl.cast(stride_do_h_in, tl.int64)
+        stride_do_m = tl.cast(stride_do_m_in, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b_in, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h_in, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m_in, tl.int64)
+    else:
+        stride_o_b = stride_o_b_in
+        stride_o_h = stride_o_h_in
+        stride_o_m = stride_o_m_in
+        stride_do_b = stride_do_b_in
+        stride_do_h = stride_do_h_in
+        stride_do_m = stride_do_m_in
+        stride_delta_b = stride_delta_b_in
+        stride_delta_h = stride_delta_h_in
+        stride_delta_m = stride_delta_m_in
+
     pid_m = tl.program_id(0)  # seqlen
     bid = tl.program_id(1)  # batch
     hid = tl.program_id(2)  # head
@@ -486,6 +509,10 @@ def _bwd_dq_inner(
             causal_mask = (offs_m[:, None] - delta_qk) >= offs_n[None, :]
             mask = causal_mask & mask_mn
             p = tl.where(mask, p, 0.0)
+        else:
+            # Keys past end_n are loaded as 0, so p = exp(-m) there, which overflows to inf when every
+            # logit of the row is very negative (m < -88). inf * kT(=0) would then put NaN in dq.
+            p = tl.where(mask_n[None, :], p, 0.0)
         if SLIDING_WINDOW > 0:
             window_mask = offs_n[None, :] >= (
                 offs_m[:, None] - delta_qk - SLIDING_WINDOW
@@ -536,6 +563,7 @@ _bwd_kernel_causal_repr = make_kernel_repr(
         "HEAD_DIM",
         "ENABLE_DROPOUT",
         "IS_VARLEN",
+        "IS_MHA",
         "USE_ALIBI",
         "USE_EXP2",
         "IS_FP8",
@@ -626,6 +654,7 @@ def bwd_kernel_causal(  # grid = (tl.cdiv(max_seqlen_q // BLOCK_M2), batch, nhea
     PE_HEAD_DIM: tl.constexpr,
     ENABLE_DROPOUT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    IS_MHA: tl.constexpr,
     USE_ALIBI: tl.constexpr,
     USE_EXP2: tl.constexpr,
     IS_FP8: tl.constexpr,
@@ -752,7 +781,8 @@ def bwd_kernel_causal(  # grid = (tl.cdiv(max_seqlen_q // BLOCK_M2), batch, nhea
     offs_d = tl.arange(0, HEAD_DIM)
     if HAS_PE:
         offs_d_pe = HEAD_DIM + tl.arange(0, PE_HEAD_DIM)
-    GROUP_SIZE: tl.constexpr = HQ // HK
+    # Fold the single-iteration head loops in varlen MHA to reduce register pressure.
+    GROUP_SIZE = 1 if IS_VARLEN and IS_MHA else HQ // HK
 
     # align the delta_qk
     start_n = pid * BLOCK_N1

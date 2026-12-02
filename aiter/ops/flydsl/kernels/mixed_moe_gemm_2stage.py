@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
-"""Ordinary MoE facades for the shared MXFP4/FP8 kernel builders."""
+"""Ordinary MoE facades for the shared MXFP4/MXFP8 kernel builders."""
 
 import functools
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.moe_common import GateMode
 
 # a16w4 (bf16 A x mxfp4 W) SiTUv2 is now served by the ported FlyDSL kernel
@@ -26,6 +27,7 @@ __all__ = [
 ]
 
 
+@aot_factory("mixed_moe_gemm1")
 @functools.cache
 def compile_mixed_moe_gemm1(
     *,
@@ -87,6 +89,7 @@ def compile_mixed_moe_gemm1(
     )
 
 
+@aot_factory("mixed_moe_gemm2")
 @functools.cache
 def compile_mixed_moe_gemm2(
     *,
