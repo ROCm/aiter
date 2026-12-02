@@ -418,23 +418,18 @@ def gemm_a16w16(shape, backend):
         if backend != "gluon":
             return False
         if arch == "gfx950":  # the small-M kernel: no LDS stage, tiles below 16 rows
+            from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+                get_config_limit,
+            )
+
+            if get_config_limit(config, N, K) is not None:
+                return True  # the wrapper asserts on it
+            if config["kernel_type"] == "compute_bound":
+                return False
             block_m, block_n = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
             block_k, num_warps = config["BLOCK_SIZE_K"], config["num_warps"]
-            if config["kernel_type"] == "compute_bound":
-                if block_m not in (4, 8) or block_n % block_m:
-                    return True  # 4 K stripes in one 16- or 32-row MFMA tile
-                if block_k % (32 if block_m == 4 else 16):
-                    return True
-                k_step = num_warps * 4 * block_k
-            else:  # bandwidth_bound: 64 lanes, each with one K slice
-                if block_n % num_warps:
-                    return True
-                if block_m * block_n // num_warps * block_k > 512:
-                    return True  # one lane would hold over 512 products per step
-                k_step = 64 * block_k
-            if K % k_step or N % block_n:
-                return True
-            return config["NUM_BUFFERS"] > K // k_step
+            # bandwidth_bound: one lane would hold over 512 products per step
+            return block_m * block_n // num_warps * block_k > 512
         block_k = config["BLOCK_K"]
         num_buffers = config.get("NUM_BUFFERS", 2)
         k_tiles = cdiv(K, block_k)
