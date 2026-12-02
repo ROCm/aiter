@@ -367,6 +367,13 @@ AOT_CACHES = {
     },
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
+    "moe_topids_to_rows_lds_psum": {
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
+    },
     "moe_contiguous_psum_remap": {
         "sources": ("kernels/moe_route_maps.py",),
     },

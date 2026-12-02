@@ -20,8 +20,8 @@ from aiter.utility.graph_alloc import ROUTES_INSIDE_CAPTURE
 gm = importlib.import_module("aiter.ops.flydsl.grouped_moe_gfx1250")
 fm = importlib.import_module("aiter.fused_moe")
 mk = importlib.import_module("aiter.ops.flydsl.moe_kernels")
-# No expert count passes the gate, so the grouped MoE takes the split route.
-SPLIT_ROUTE = mock.patch.object(gm, "TP_ROUTE_PSUM_MAX_EXPERTS", 0)
+# No batch passes the gate, so the grouped MoE takes the split route.
+SPLIT_ROUTE = mock.patch.object(gm, "tp_route_rows_fit", lambda *_: False)
 
 # experts, topk, model_dim, quant, tokens, tile_m, wmma_rep. MiniMax-M3 TP4
 # (128 routed + the shared expert) as its tuned rows, plus fp8 and E 64/256.
@@ -67,18 +67,15 @@ def route_quant(ids, hidden, experts, qm, tile_m, wmma_rep, one_launch, pay, sc)
     tokens, topk = ids.shape
     kw = {"out_payload": pay, "out_scale": sc}
     if one_launch:
-        masked_m, enc, psum, starts, bits = gm.tp_prefill_route_psum(
-            ids, experts, tile_m
-        )
+        masked_m, enc, psum, starts = gm.tp_prefill_route_psum(ids, experts, tile_m)
         rows = torch.empty_like(enc)
-        kw.update(route_starts=starts, route_rows_out=rows, route_expert_bits=bits)
+        kw.update(route_rows=enc, route_starts=starts)
     else:
         max_m = gm._tdm_align_up(tokens * topk, tile_m)
         masked_m, rows = mk.flydsl_moe_topids_to_rows(ids, experts, max_m)
         remap = (masked_m, rows, experts, max_m, tile_m)  # rows remapped in place
         starts, psum, _ = gm.contiguous_psum_remap(*remap, topk=topk)
-        enc = rows
-    kw.update(wmma_rep=wmma_rep, quant_mode=qm, source_topk=topk, topids_to_rows=enc)
+    kw.update(wmma_rep=wmma_rep, quant_mode=qm, source_topk=topk, topids_to_rows=rows)
     x = hidden.reshape(1, tokens, -1)
     mk.flydsl_moe_fused_quant_preshuffle(x, 1, pay.shape[1], **kw)
     return masked_m[:experts], starts, psum, rows

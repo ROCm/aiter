@@ -17,7 +17,6 @@ import csv
 import functools
 import os
 import threading
-from typing import NamedTuple
 
 import flydsl.expr as fx
 import torch
@@ -32,10 +31,7 @@ from aiter.jit.utils.build_targets import base_gfx_arch
 # aliasing as aiter/ops/gemm_op_a8w8.py and aiter/ops/gemm_op_a4w4.py.
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from aiter.ops.flydsl.kernels.moe_route_maps import (
-    TP_ROUTE_PSUM_MAX_EXPERTS,
-    tp_route_expert_bits,
-)
+from aiter.ops.flydsl.kernels.moe_route_lds_psum import tp_route_rows_fit
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
     current_stream_arg,
@@ -1101,25 +1097,26 @@ def _grouped_a8w4_tdm_moe(
     # Larger TP batches (prefill): one route launch, whose last workgroup
     # builds masked_m/starts/psum, and the token-multidest A1 quant resolves
     # each route's row, in place of the counter fill, route and psum-remap
-    # launches. Not the compact-scale pair (no row decode) or other A1 paths.
-    # The encoded row (slot << expert_bits) | expert must stay a positive int32.
+    # launches. Not the compact-scale pair, which has no row decode.
     _route_in_quant = (
-        not _fused_tp_route
-        and not herd_topk
-        and not _compact
-        and not _is_ep
-        and not enable_ep_scatter
-        and not _compact_ascale
+        not (
+            _fused_tp_route
+            or herd_topk
+            or _compact
+            or _is_ep
+            or enable_ep_scatter
+            or _compact_ascale
+        )
         and hidden_states.dtype == torch.bfloat16
-        and int(E) <= TP_ROUTE_PSUM_MAX_EXPERTS
         and token_multidest_quant_used(
             token_num,
             topk,
             prequantized=_prequantized,
             payload_preshuffled=a_preshuffled,
         )
-        and token_num * topk < 1 << (31 - tp_route_expert_bits(E))
+        and tp_route_rows_fit(int(E), token_num * topk)
     )
+    _route_kw = {}
     if _compact:
         _masked_m = stage2_scatter.compact_masked_m
         topids_to_rows = None
@@ -1225,8 +1222,12 @@ def _grouped_a8w4_tdm_moe(
                 num_valid_rows=num_local_tokens,
             )
         elif _route_in_quant:
-            _tp_route = tp_prefill_route_psum(topk_ids, E, _align_m)
-            _masked_m, topids_to_rows = _tp_route.masked_m, _tp_route.rows
+            # The quant reads the encoded rows and writes topids_to_rows.
+            _masked_m, _route_rows, psum, _route_starts = tp_prefill_route_psum(
+                topk_ids, E, _align_m
+            )
+            topids_to_rows = torch.empty_like(_route_rows)
+            _route_kw = {"route_rows": _route_rows, "route_starts": _route_starts}
         else:
             _masked_m, topids_to_rows = flydsl_moe_topids_to_rows(topk_ids, E, max_m)
         ep_rowmap = None
@@ -1319,7 +1320,7 @@ def _grouped_a8w4_tdm_moe(
             "route_max_m": int(max_m),
         }
     elif _route_in_quant:
-        psum = _tp_route.psum
+        pass  # psum came with the route
     else:
         # _align_m, not tile_m: gemm2 may tile M more coarsely than gemm1, and a
         # start aligned only to tile_m would let a gemm2 tile cross an expert
@@ -1442,16 +1443,6 @@ def _grouped_a8w4_tdm_moe(
         _row_to_token = torch.full(
             (int(contiguous_m),), -1, dtype=torch.int32, device=device
         )
-    # The quant reads the encoded rows and writes the final ones.
-    _route_rows_kw = (
-        {
-            "route_starts": _tp_route.starts,
-            "route_expert_bits": _tp_route.expert_bits,
-            "route_rows_out": torch.empty_like(_tp_route.rows),
-        }
-        if _route_in_quant
-        else {}
-    )
     _a1_wire_stride = (
         int(stage2_scatter.compact_wire_row_stride) if _compact and _prequantized else 0
     )
@@ -1520,11 +1511,8 @@ def _grouped_a8w4_tdm_moe(
                 _g2l_counter if _apre_route_fold and _direct_ep_mask else None
             ),
             tp_route_params=tp_route_params,
-            **_route_rows_kw,
+            **_route_kw,
         )
-        if _route_in_quant:
-            # The gather-reduce reads the rows the quant resolved.
-            topids_to_rows = _route_rows_kw["route_rows_out"]
         if _compact_ascale:
             a1_scale = flydsl_moe_scatter_preshuffle_scale(
                 _compact_ascale_buf,
@@ -1717,9 +1705,7 @@ def _grouped_a8w4_tdm_moe(
                     wmma_rep=wmma_rep,
                     quant_mode=_quant_mode,
                     masked_m=None,
-                    topids_to_rows=(
-                        _tp_route.rows if _route_in_quant else topids_to_rows
-                    ),
+                    topids_to_rows=topids_to_rows,
                     source_topk=topk,
                     num_valid_routes=_ep_nvr,
                     prequantized_scale=src_a1_scale if _prequantized else None,
@@ -1729,7 +1715,7 @@ def _grouped_a8w4_tdm_moe(
                     row_major_scale=_row_major_a1,
                     payload_preshuffled=a_preshuffled,
                     tp_route_params=tp_route_params,
-                    **_route_rows_kw,
+                    **_route_kw,
                 ),
             )
         )
@@ -2510,17 +2496,6 @@ def fused_route_psum_remap(
     return masked_m, topids_to_rows.view(token_num, topk), psum
 
 
-class TpPrefillRoute(NamedTuple):
-    """``tp_prefill_route_psum`` outputs. ``rows`` hold
-    ``(slot << expert_bits) | expert`` until the A1 quant resolves them."""
-
-    masked_m: torch.Tensor
-    rows: torch.Tensor
-    psum: torch.Tensor
-    starts: torch.Tensor
-    expert_bits: int
-
-
 @capture_scoped_cache
 def _tp_route_state(experts: int, device: torch.device) -> torch.Tensor:
     """Zeroed ``(experts + 1,)`` int32 route counts plus a ticket word.
@@ -2528,11 +2503,11 @@ def _tp_route_state(experts: int, device: torch.device) -> torch.Tensor:
     ``moe_route_lds_psum_sc`` zeroes it again at the end of every launch, so no
     launch fills it. One buffer serves every MoE layer with this expert count on
     the device, eager calls and captures alike, so those calls must not overlap:
-    two in flight at once (e.g. on two streams) mix their counts, place rows
-    wrongly, and leave nonzero counts or ticket behind: every later call until
-    the process restarts then misplaces rows or leaves masked_m/starts/psum
-    unwritten. A capture that runs before any eager
-    call builds its own buffer, which needs torch >= 2.10 (``persistent_alloc``).
+    two in flight at once (e.g. on two streams) mix their counts and leave them
+    nonzero, and every later call until the process restarts then misplaces
+    rows or leaves masked_m/starts/psum unwritten. A capture that runs before
+    any eager call builds its own buffer, which needs torch >= 2.10
+    (``persistent_alloc``).
     """
     with persistent_alloc(device):
         return torch.zeros(experts + 1, dtype=torch.int32, device=device)
@@ -2540,30 +2515,29 @@ def _tp_route_state(experts: int, device: torch.device) -> torch.Tensor:
 
 @functools.cache
 def _get_compiled_route_lds_psum(experts: int):
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe_route_lds_psum import (
         build_moe_topids_to_rows_lds_psum_module,
     )
 
-    return build_moe_topids_to_rows_lds_psum_module(experts)
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_topids_to_rows_lds_psum_module.lazy(experts)
 
 
-def tp_prefill_route_psum(
-    topk_ids: torch.Tensor, experts: int, tile_m: int
-) -> TpPrefillRoute:
+def tp_prefill_route_psum(topk_ids: torch.Tensor, experts: int, tile_m: int):
     """One route launch that also writes masked_m, starts and psum.
 
-    Rows come back encoded for
-    ``flydsl_moe_fused_quant_preshuffle(route_starts=...)``. The counter is
-    ``_tp_route_state``; see there for the calls that must not overlap.
+    Returns ``(masked_m, rows, psum, starts)``; ``rows`` are encoded for
+    ``flydsl_moe_fused_quant_preshuffle(route_starts=starts)``, which resolves
+    them. The counter is ``_tp_route_state``; see there for the calls that must
+    not overlap.
     """
     device = topk_ids.device
     token_num, topk = topk_ids.shape
     numel = token_num * topk
     experts = int(experts)
-    # The encoded row (slot << expert_bits) | expert must stay a positive int32.
-    if not 0 < numel < 1 << (31 - tp_route_expert_bits(experts)):
-        raise ValueError(f"TP prefill route: {numel} routes out of range")
-    rows = torch.empty(numel, dtype=torch.int32, device=device)
+    if not tp_route_rows_fit(experts, numel):
+        raise ValueError(f"TP prefill route: {numel} routes of {experts} experts")
+    rows = torch.empty((token_num, topk), dtype=torch.int32, device=device)
     masked_m = torch.empty(experts, dtype=torch.int32, device=device)
     starts = torch.empty(experts, dtype=torch.int32, device=device)
     psum = torch.empty(experts, dtype=torch.int32, device=device)
@@ -2580,13 +2554,7 @@ def tp_prefill_route_psum(
         (numel + 255) // 256,
         current_stream_arg(),
     )
-    return TpPrefillRoute(
-        masked_m,
-        rows.view(token_num, topk),
-        psum,
-        starts,
-        tp_route_expert_bits(experts),
-    )
+    return masked_m, rows, psum, starts
 
 
 def contiguous_psum(masked_m: torch.Tensor, experts: int, tile_m: int):

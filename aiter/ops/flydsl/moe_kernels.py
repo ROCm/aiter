@@ -3702,13 +3702,12 @@ def flydsl_moe_fused_quant_preshuffle(
     # "experts", "tile_m"}. topids_to_rows, masked_m and psum are then outputs;
     # every block reads all of topk_ids, so it must not share their storage.
     tp_route_params: dict | None = None,
-    # TP prefill rows resolved here (token-multidest path only): rows are
-    # ``(slot << route_expert_bits) | expert`` from ``moe_route_lds_psum_sc``,
-    # the destination is ``route_starts[expert] + slot``, and the resolved rows
-    # are written to ``route_rows_out`` (same shape as ``topids_to_rows``).
+    # TP prefill rows resolved here (token-multidest path only):
+    # ``route_rows`` are the encoded rows of ``moe_route_lds_psum_sc`` and
+    # ``route_starts`` its (experts,) starts. Each route is stored to
+    # ``route_starts[expert] + slot``, and topids_to_rows is then an output.
+    route_rows: torch.Tensor | None = None,
     route_starts: torch.Tensor | None = None,
-    route_expert_bits: int = 0,
-    route_rows_out: torch.Tensor | None = None,
 ):
     """Fused grouped quant + e8m0 scale-preshuffle.
 
@@ -3853,9 +3852,6 @@ def flydsl_moe_fused_quant_preshuffle(
 
     wave_size = get_warp_size()
     warps_per_block = 256 // wave_size
-    route_in_quant = route_starts is not None
-    if route_in_quant and (topids_to_rows is None or tp_route_params is not None):
-        raise ValueError("route_starts needs topids_to_rows and no tp_route_params")
     if topids_to_rows is not None:
         topids_to_rows_i32 = topids_to_rows.to(
             device=device, dtype=torch.int32
@@ -3967,32 +3963,36 @@ def flydsl_moe_fused_quant_preshuffle(
             fuse_ep_psum=fuse_ep_psum,
             valid_routes_bound=num_valid_routes is not None,
         )
-        # Checked before any launch: every other branch reads topids_to_rows
-        # as final rows and would ignore the (slot, expert) encoding.
-        if route_in_quant and (
-            not use_token_multidest
-            or row_to_token is not None
-            or route_rows_out is None
-            or route_expert_bits <= 0
-        ):
-            raise ValueError(
-                "route_starts needs the token-multidest quant without a "
-                "row_to_token map, route_rows_out and route_expert_bits"
+        route_expert_bits = 0
+        if route_starts is not None:
+            from aiter.ops.flydsl.kernels.moe_route_lds_psum import (
+                tp_route_expert_bits,
             )
-        # Raw-pointer operands: a converted or strided copy would drop the
-        # writes, a short one would be overrun.
-        if route_in_quant and (
-            any(
-                t.dtype != torch.int32 or not t.is_contiguous() or t.device != device
-                for t in (route_starts, route_rows_out)
-            )
-            or route_rows_out.numel() != numel
-        ):
-            raise ValueError(
-                "route_starts and route_rows_out must be contiguous int32 on the "
-                "input's device, "
-                f"route_rows_out of {numel} elements"
-            )
+
+            # Checked before any launch: only the plain token-multidest kernel
+            # decodes the rows, and all three are raw-pointer operands (a
+            # converted or strided copy would drop the writes, a short one be
+            # overrun).
+            if (
+                not use_token_multidest
+                or row_to_token is not None
+                or fuse_tp_route
+                or route_rows is None
+                or route_rows.numel() != numel
+                or any(
+                    t.dtype != torch.int32
+                    or not t.is_contiguous()
+                    or t.device != device
+                    for t in (route_rows, route_starts, topids_to_rows)
+                )
+            ):
+                raise ValueError(
+                    "route_starts needs the token-multidest quant without "
+                    f"row_to_token or tp_route_params, {numel} route_rows, and "
+                    "contiguous int32 route_rows, route_starts and topids_to_rows "
+                    "on the input's device"
+                )
+            route_expert_bits = tp_route_expert_bits(route_starts.numel())
         if use_token_multidest and row_to_token is not None:
             from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
                 token_multidest_tdm_chunks,
@@ -4042,7 +4042,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 ),
                 ksplit=md_ksplit,
                 tp_route_slots=tp_slots,
-                route_expert_bits=int(route_expert_bits) if route_in_quant else 0,
+                route_expert_bits=route_expert_bits,
             )
             token_grid = (token_num + warps_per_block - 1) // warps_per_block
             _dispatch_compiled(
@@ -4050,7 +4050,9 @@ def flydsl_moe_fused_quant_preshuffle(
                 ptr_arg(grouped_in.contiguous().view(-1)),
                 ptr_arg(out_payload.view(-1)),
                 ptr_arg(out_scale.view(-1)),
-                ptr_arg(topids_to_rows_i32),
+                ptr_arg(
+                    route_rows.view(-1) if route_expert_bits else topids_to_rows_i32
+                ),
                 token_num,
                 *(
                     (
@@ -4064,11 +4066,8 @@ def flydsl_moe_fused_quant_preshuffle(
                     else ()
                 ),
                 *(
-                    (
-                        ptr_arg(route_starts.reshape(-1)),
-                        ptr_arg(route_rows_out.reshape(-1)),
-                    )
-                    if route_in_quant
+                    (ptr_arg(route_starts), ptr_arg(topids_to_rows_i32))
+                    if route_expert_bits
                     else ()
                 ),
                 token_grid,
@@ -4191,9 +4190,11 @@ def flydsl_moe_fused_quant_preshuffle(
         )
         return out_payload, out_scale
 
-    if tp_route_params is not None:
+    if tp_route_params is not None or route_starts is not None:
         # This row-indexed kernel would leave the route outputs unwritten.
-        raise ValueError("tp_route_params needs the route-indexed quant")
+        raise ValueError(
+            "tp_route_params and route_starts need the route-indexed quant"
+        )
     grid_blocks = (n_rows + warps_per_block - 1) // warps_per_block
 
     launch = _get_compiled_fused_quant_preshuffle(
