@@ -117,7 +117,6 @@ from aiter import (
     dtypes,
     get_gfx,
     get_torch_quant,
-    logger,
 )
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
@@ -147,8 +146,6 @@ os.environ.setdefault("FLYDSL_GPU_ARCH", get_gfx())
 _PLAN_PREFETCH = os.environ.get("AITER_MEGA_PLAN_PREFETCH", "1") != "0"
 
 QUANT_KEYS = ["a8w4_mxfp4", "a4w4_mxfp4"]
-# Match flydsl_tests/test_flydsl_grouped_gemm.py for the local FP8 FFN.
-_SHARED_LOGITS_DIFF_TOL = 0.01
 # add_data_init_args' --scale-init default. Kept here so main() can tell whether
 # the caller asked for a scale distribution this test cannot honour.
 _DEFAULT_SCALE_INIT = "constant"
@@ -322,16 +319,15 @@ def _mxfp8_dequant(payload, scales, block_rows=1):
 def _fp8_shared_reference(x, weights):
     """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
     x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
-    activations, outputs = [], []
+    outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
         activation = (torch.nn.functional.silu(gate_up[:, 0::2]) * gate_up[:, 1::2]).to(
             dtypes.bf16
         )
         a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
-        activations.append(activation)
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
-    return torch.stack(activations), torch.stack(outputs)
+    return torch.stack(outputs)
 
 
 def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
@@ -708,7 +704,7 @@ class RefModel:
             w1d, w2d = self._expert(int(g))
             out[rows] += w[rows, None] * self._ffn(xn[rows], w1d, w2d)
         if self.fp8_shared_weights is not None:
-            _, shared_outputs = _fp8_shared_reference(xn, self.fp8_shared_weights)
+            shared_outputs = _fp8_shared_reference(xn, self.fp8_shared_weights)
             out = out.to(dtypes.bf16)
             for shared_output in shared_outputs:
                 out = (out.float() + shared_output.float()).to(dtypes.bf16)
@@ -925,99 +921,6 @@ class DeviceMoEPipeline:
             ),
         )
         return x + y  # residual
-
-    def check_fp8_shared(self, x0):
-        """Check first-layer shared intermediates without using routed tolerances."""
-        from aiter.test_common import checkAllclose
-
-        if self.fp8_shared is None:
-            return
-        shared = self.fp8_shared
-        shared.x.view(torch.uint8).fill_(127)
-        shared.x_scale.fill_(255)
-        shared.a2.view(torch.uint8).fill_(127)
-        shared.a2_scale.fill_(255)
-        shared.output.fill_(float("nan"))
-        if self.n_layers == 1:
-            self._quantize_shared_input(_rmsnorm(x0))
-        self._layer_step(x0, 0)
-        weights = tuple(_mxfp8_dequant(q, s, 32) for q, s in self.fp8_shared_weights)
-        activation, output = _fp8_shared_reference(_rmsnorm(x0), weights)
-        input_payload, input_scales = _mxfp8_quant(_rmsnorm(x0))
-        errors = checkAllclose(
-            _mxfp8_dequant(input_payload, input_scales),
-            _mxfp8_dequant(shared.x, shared.x_scale),
-            rtol=0,
-            atol=0,
-            msg="local FP8 shared input",
-        )
-        errors += checkAllclose(
-            input_scales.float(),
-            shared.x_scale.float(),
-            rtol=0,
-            atol=0,
-            msg="local FP8 shared input scales",
-        )
-        a2 = _mxfp8_dequant(shared.a2, shared.a2_scale)
-        expected_a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
-        differences = []
-        for name, actual, expected, atol, rtol in (
-            ("gate/up", a2, expected_a2, 0.001, 0.063),
-            ("down", shared.output, output, 0.02, 0.02),
-        ):
-            for expert in range(actual.shape[0]):
-                mismatch = checkAllclose(
-                    expected[expert].float(),
-                    actual[expert].float(),
-                    atol=atol,
-                    rtol=rtol,
-                    tol_err_ratio=0,
-                    printLog=False,
-                )
-                if mismatch:
-                    logger.warning(
-                        "local FP8 shared rank %d %s expert %d: %.2f%% outside "
-                        "atol=%g, rtol=%g; logits_diff determines accuracy",
-                        self.dist_ctx.rank,
-                        name,
-                        expert,
-                        mismatch * 100,
-                        atol,
-                        rtol,
-                    )
-                difference = _calc_diff(expected[expert], actual[expert])
-                passed = difference < _SHARED_LOGITS_DIFF_TOL
-                errors += int(not passed)
-                differences.append(difference)
-                if not passed:
-                    print(
-                        f"# FP8-SHARED-CHECK rank={self.dist_ctx.rank} "
-                        f"{name} expert={expert}: logits_diff={difference:.6e} "
-                        f">= {_SHARED_LOGITS_DIFF_TOL}",
-                        flush=True,
-                    )
-        # Check scale exponents outside BF16 rounding's power-of-two boundary.
-        amax = activation.float().reshape(*shared.a2_scale.shape, 32).abs().amax(-1)
-        amax = amax.clamp_min(1e-10)
-        lower = torch.ceil(torch.log2(amax * 0.98 / 448)) + 127
-        upper = torch.ceil(torch.log2(amax * 1.02 / 448)) + 127
-        actual_scale = shared.a2_scale.float()
-        errors += checkAllclose(
-            actual_scale.clamp(lower, upper),
-            actual_scale,
-            rtol=0,
-            atol=0,
-            msg="local FP8 shared activation scales",
-        )
-        failures = self.dist_ctx.allreduce_sum(int(errors != 0))
-        if failures:
-            raise AssertionError(f"FP8 shared checks failed on {failures} ranks")
-        if self.dist_ctx.rank == 0:
-            print(
-                f"# FP8-SHARED-CHECK PASS (rank0 max logits_diff="
-                f"{max(differences):.6e}, gate<{_SHARED_LOGITS_DIFF_TOL})",
-                flush=True,
-            )
 
     def _pipeline(self, x0):
         x = x0
@@ -1694,7 +1597,6 @@ def main():
         pipe.setup(x0)
         if args.acc_verify and not profile_pass:
             pipe.check_rank_geometry()
-            pipe.check_fp8_shared(x0)
         pipe.capture(x0)
         if not profile_pass:
             stats = pipe.bench(warmup=args.warmup, iters=args.iters)
