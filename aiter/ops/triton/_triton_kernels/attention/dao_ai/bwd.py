@@ -13,7 +13,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     is_fp8,
     remap_xcd,
 )
-from aiter.ops.triton.utils.common_utils import max_addressable_bytes
+from aiter.ops.triton.utils.common_utils import needs_int64_offsets
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 
@@ -2896,13 +2896,11 @@ def attention_backward_triton_impl(
         assert delta.device == q.device, "delta must be on same device as q"
         stride_delta_b, stride_delta_h, stride_delta_m = delta.stride()
 
-    # Buffer ops take a 32-bit byte offset, so a tensor that spans more than 2**31 - 1
-    # bytes needs 64-bit offsets. The dropout offsets are RNG counters, not addresses.
+    # The tensors that the kernels index. The dropout offsets are RNG counters, not
+    # addresses, so they are not checked.
     indexed = (q, k, v, o, do, dq, dk, dv, softmax_lse, delta, alibi_slopes)
     indexed += (descale_q, descale_k, descale_v)
-    use_int64_strides = any(
-        max_addressable_bytes(t) > 2**31 - 1 for t in indexed if t is not None
-    )
+    use_int64_strides = needs_int64_offsets(*indexed)
 
     def pre_grid(META):
         return (
