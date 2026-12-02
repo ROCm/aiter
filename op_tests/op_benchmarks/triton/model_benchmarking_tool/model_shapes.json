@@ -1620,6 +1620,15 @@
                 "dv": 128
             }
         ],
+        "mla": [
+            {
+                "comment": "Decode",
+                "hq": 96,
+                "hkv": 1,
+                "dqk": 576,
+                "dv": 512
+            }
+        ],
         "kda_attention_prefill": [
             {
                 "hq": 96,

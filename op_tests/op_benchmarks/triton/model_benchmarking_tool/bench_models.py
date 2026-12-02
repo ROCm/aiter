@@ -152,6 +152,7 @@ DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
 MLA_BENCH_MODELS: dict[str, str] = {
     "DeepSeek-R1": "deepseek-V3",
     "Kimi-K2 Thinking": "kimik25-tp4",
+    "Kimi-K3": "kimik3-tp1",
 }
 
 

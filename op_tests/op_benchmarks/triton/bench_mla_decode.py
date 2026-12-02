@@ -32,13 +32,15 @@ def ref_preprocess(kv_cache, kv_lora_rank):
 # - kimik25: Kimi-K2 family. kimik25-tp4 has the full head count (64), and
 #   --tensor-parallelism divides it, so this config works with any TP degree.
 #   The tp4 suffix doesn't apply to MLA.
+# - kimik3: Kimi-K3. It has 96 heads and the same MLA dimensions. K3 uses no
+#   RoPE, but this benchmark still applies it.
 # --model all expands to MLA_MODEL_ALL (explicit <family>-<size> entries, not
 # bare families: a bare kimik25 would also pull kimik25-ep4 and duplicate rows).
 # A long term solution would be to add "kv_lora_rank", "qk_rope_head_dim" and
 # "rotary_dim" to the model config file or make this benchmark model agnostic,
 # i.e. accept only shapes instead of models.
-MLA_MODEL_FAMILIES = ("deepseek", "kimik25")
-MLA_MODEL_ALL = ("deepseek-V3", "kimik25-tp4")
+MLA_MODEL_FAMILIES = ("deepseek", "kimik25", "kimik3")
+MLA_MODEL_ALL = ("deepseek-V3", "kimik25-tp4", "kimik3-tp1")
 
 
 def _mla_model_family(name: str) -> str:

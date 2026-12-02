@@ -106,5 +106,16 @@
       "top_k": 2,
       "silu_mul_benchmark_M": [4]
     }
+  },
+  "kimik3": {
+    "tp1": {
+      "hidden_size": 7168,
+      "intermediate_size": 3072,
+      "num_attention_heads": 96,
+      "num_key_value_heads": 96,
+      "vocab_size": 163840,
+      "num_expert": 896,
+      "top_k": 16
+    }
   }
 }

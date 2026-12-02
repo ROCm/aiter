@@ -118,6 +118,9 @@ MLA dimensions (`kv_lora_rank=512`, `qk_rope_head_dim=64`). To bench a new MLA m
 the DeepSeek-V3 MLA dimensions. Models without a mapping are skipped. The scripts check the head
 count reported by the benchmark against `hq`.
 
+Kimi-K3 uses no RoPE (`mla_use_nope`), but the benchmark still applies it. The
+`mla` result for Kimi-K3 is slightly too high.
+
 ### Unified Attention (`unified_attention`)
 
 | Field            | Type        | Description                                                                                                |
