@@ -672,7 +672,6 @@ def _pa_decode_gluon_gfx1250(
         mask=q_row_valid[:, None] & (q_cols[None, :] < head_size),
         other=0.0,
     )
-    q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
 
     qk_scale = softmax_scale * LOG2E
     if QUERY_QUANT_MODE == 0:
@@ -829,6 +828,9 @@ def _pa_decode_gluon_gfx1250(
                     block_tables_base, last_page, num_kv_heads, kv_head_idx,
                     KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED, KV_GATHER,
                 )  # fmt: skip
+        # Q was loaded before the KV TDM loads: convert it now, so that its
+        # load and the first KV loads are in flight together.
+        q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
         # Per-token scales: page ids two tiles ahead, scale loads one tile
         # ahead, conversion when the tile is processed.
         scale_pages = _load_scale_pages(
@@ -952,6 +954,7 @@ def _pa_decode_gluon_gfx1250(
                 DEFER_ROW_SUM,
                 )  # fmt: skip
     elif num_tiles > 0:
+        q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
         # ==================== Small pages: register gather ====================
         # Issue the loads of tile i+1 before the math of tile i.
         k_next, v_next = _gather_kv_tile(
