@@ -745,6 +745,40 @@ def test_fake_tensors_decline_execution_but_remain_available_to_aot(
     )
 
 
+@pytest.mark.parametrize("cu_num", [32, 128, 256])
+def test_aot_contexts_cover_each_reducer_variant(cu_num):
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    # The launcher compiles exact counts up to 64, then powers of two up to the CUs.
+    rounded = [*range(1, min(cu_num, 64) + 1), *(p for p in (128, 256) if p <= cu_num)]
+    first = {128: 65, 256: 129}
+    assert aot._partition_contexts(cu_num) == (
+        *(256 * first.get(p, p) for p in rounded),
+        4095,
+        262144,
+    )
+
+
+def test_aot_jobs_keep_cu_specific_route_inputs():
+    import argparse
+
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    jobs = [
+        job
+        for cu in (64, 256)
+        for job in aot.jobs_for_shape(128, 1, 127, "f32", D**-0.5, 32, cu_num=cu)
+    ]
+    assert {job["cu_num"] for job in jobs} == {64, 256}
+    for job in jobs:
+        assert f"_cu{job['cu_num']}_" in job["kernel_name"]
+    parser = argparse.ArgumentParser()
+    aot.configure(parser)
+    assert parser.parse_args(["--cu-num", "32"]).cu_num == [32]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cu-num", "0"])
+
+
 def test_disabled_by_environment(monkeypatch, route_spy):
     monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL", "0")
     q, k, v, out, cu, used, table = _inputs((300, 129), 64)

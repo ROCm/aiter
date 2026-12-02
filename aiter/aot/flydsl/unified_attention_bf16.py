@@ -7,8 +7,9 @@
 
 ``unified_attention_flydsl`` derives its kernels from the call's shapes: the
 query length, power-of-two buckets of the batch and of its query blocks, the
-planner's block size, whether CTAs pair, and the reducer's partition count,
-which follows ``max_seqlen_k`` in 256-token steps up to the device's CU count.
+planner's block size, whether CTAs pair, and the reducer's partition count:
+``max_seqlen_k`` in 256-token steps, capped at the device's CU count, which the
+reducer launcher keeps exact up to 64 and rounds up to a power of two above.
 A serving process therefore JIT-compiles a new kernel whenever traffic reaches
 a new combination. This module replays the router itself on FakeTensors inside
 :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``) for each geometry
@@ -60,12 +61,22 @@ DEFAULT_MAX_TOKENS = 32768
 
 
 def _partition_contexts(cu_num: int) -> tuple[int, ...]:
-    """KV lengths reaching every exact reducer partition count on ``cu_num`` CUs.
+    """One KV length per reducer variant on ``cu_num`` CUs, as
+    ``launch_pa_decode_ps_reduce`` rounds the partition count.
 
     ``4095`` keeps the generic-varlen side of the optimized route's 4096-token
-    threshold covered, and the final long context exercises the CU-count cap.
+    threshold covered, and the final long context exercises the CU-count cap
+    and CTA pairing.
     """
-    return (*(256 * p for p in range(1, cu_num + 1)), 4095, 262144)
+    from aiter.ops.flydsl.kernels.pa_decode_reduce import REGISTER_PARTITIONS
+
+    first = {}
+    for p in range(1, cu_num + 1):
+        rounded = p
+        if p > REGISTER_PARTITIONS:
+            rounded = min(cu_num, 1 << (p - 1).bit_length())
+        first.setdefault(rounded, p)
+    return (*(256 * p for p in first.values()), 4095, 262144)
 
 
 def _batches(kv_heads: int, dense: bool, cu_num: int) -> tuple[int, ...]:
@@ -312,14 +323,21 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
     return shape_jobs(shapes, scale, max_tokens, cu_nums)
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return value
+
+
 def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cu-num",
         action="append",
-        type=int,
-        choices=_CU_NUMS,
+        type=_positive_int,
         default=[],
-        help="gfx950 CU count to compile; repeatable (default: 128 and 256)",
+        help="gfx950 CU count to compile, e.g. 64 or 32 for compute-partitioned "
+        "parts; repeatable (default: 128 and 256)",
     )
     parser.add_argument(
         "--shape",

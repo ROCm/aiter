@@ -283,16 +283,19 @@ python -m aiter.aot.flydsl.pa_decode_plan
 GPU_ARCHS=gfx950 python -m aiter.aot.flydsl.pa_decode_plan
 ```
 
-BF16 unified attention specializes its reducer on the partition count, which
-follows `max_seqlen_k` exactly up to the device's CU count. Its planner and
-query map specialize on power-of-two batch buckets, and its ping-pong kernel
-on the query length and pairing. `unified_attention_bf16` replays the router
-over query lengths 1 to 8, batches and every reachable reducer partition count
-for each `DEFAULT_SHAPES` entry (`page:kv_heads[:window[:sink]]`) on the 128-CU
-MI350P and 256-CU MI350X/MI355X. With
-`AITER_UNIFIED_ATTN_FLYDSL_TUNING` pointing at a rung file such as
+BF16 unified attention specializes its reducer on the partition count:
+`max_seqlen_k` in 256-token steps, capped at the device's CU count, kept exact
+up to 64 and rounded up to a power of two above (66 variants on 256 CUs). Its
+planner and query map specialize on power-of-two batch buckets, and its
+ping-pong kernel on the query length and pairing. `unified_attention_bf16`
+replays the router over query lengths 1 to 8, batches and every reachable
+reducer partition count for each `DEFAULT_SHAPES` entry
+(`page:kv_heads[:window[:sink]]`) on the 128-CU MI350P and 256-CU
+MI350X/MI355X; `--cu-num` builds other counts, such as compute-partitioned
+parts. With `AITER_UNIFIED_ATTN_FLYDSL_TUNING` pointing at a rung file such as
 `aiter/ops/flydsl/configs/unified_attention/bf16_gfx950_pow2.json`, set the
-same way at build and serve time, only those configured reducer rungs compile.
+same way at build and serve time, counts up to 64 round up to its rungs
+(1, 2, 4, ..., 64), leaving 9 reducer variants on 256 CUs.
 
 ```bash
 python -m aiter.aot.flydsl.unified_attention_bf16
