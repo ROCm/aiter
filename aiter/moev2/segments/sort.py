@@ -52,11 +52,23 @@ def _aux_uses_opus(output_aux, block_size, routed_rows=None, num_experts=None):
     the routed rows are few relative to the experts and loses linearly after,
     which is why block_size 16 was originally pinned away from Opus wholesale.
 
-    Switch on which side of that crossover we are: routed_rows >= num_experts is
-    "at least one routed row per expert on average". Measured on kimi-k3 a4w4
-    (NE=896, topk=16, gfx950) the prologue crosses between token 32 and 64 --
-    fused is 2.2us faster at 32, Opus 0.9us faster at 64 and 10.6us faster at
-    512 -- and the rule puts the boundary at token 56.
+    Switch on the routed rows alone: Opus is two launches, the fused sort one, and
+    where they cross follows the rows far more than the experts. Measured on gfx950
+    (MI355X) at 16-512 tokens, the sort alone in a replayed CUDA graph with L2
+    flushed before each call, for NE/topk 32/8, 64/8, 128/4, 256/6, 288/8, 384/6,
+    385/9, 513/11 and 896/16 (54 points): `> 1024` picks the sort that is slower
+    by more than 0.3us at 5 of them, by at most 1.4us; the rows-per-expert rule it
+    replaces (3 * routed_rows >= 4 * num_experts) did at 23, by up to 11us, in
+    both directions. Fused vs Opus:
+
+        DeepSeek-V4-Flash TP4 (NE=256, topk=6)
+             64 tokens   384 rows    5.5us vs  8.6us
+            128 tokens   768 rows    6.5us vs  8.7us
+            256 tokens  1536 rows    8.2us vs  8.8us
+        Kimi-K3 (NE=896, topk=16)
+             32 tokens   512 rows    7.5us vs  9.7us
+             64 tokens  1024 rows   11.6us vs 10.2us
+            512 tokens  8192 rows   34.4us vs 13.9us
 
     Callers that cannot supply the shape keep the old conservative answer.
     """
@@ -66,7 +78,7 @@ def _aux_uses_opus(output_aux, block_size, routed_rows=None, num_experts=None):
         return True
     if routed_rows is None or num_experts is None:
         return False
-    return 3 * routed_rows >= 4 * num_experts  # crossover ~1.3 rows per expert
+    return routed_rows > 1024  # the fused sort is faster through 1024 routed rows
 
 
 def _moe_prepare_unsorted_input(
