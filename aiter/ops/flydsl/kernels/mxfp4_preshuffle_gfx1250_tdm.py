@@ -343,9 +343,6 @@ def build_gemm_a8w4_tdm_task(
     if persistent_workers:
         assert explicit_tile or cluster_m == 1, "persistent workers require cluster_m=1"
         assert persistent_workers % cluster_n == 0
-        assert not (
-            enable_ep_scatter and ep_quant_bits
-        ), "persistent EP scatter requires an unquantized combine wire"
     # Resolve per-row settings before specializing the layout and cache key.
     assert lds_soa_load_interleave in (0, 1), "lds_soa_load_interleave must be 0 or 1"
     planar_lds_on = int(bool(PLANAR_LDS or lds_soa_load_interleave))

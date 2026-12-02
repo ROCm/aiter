@@ -2170,8 +2170,9 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["persistent_workers"] = _as_int(
                 cfg_row.get("persistent_workers"), 0
             )
-            # The persistent GEMM2 scheduler supports an ordinary EP scatter,
-            # but quantized scatter requires the nonpersistent grid.
+            # The tuned persistent GEMM2 grids are for an ordinary EP scatter;
+            # a quantized one keeps the stock grid (placed weights still take
+            # the IOD schedule, grouped_gemm_mxfp4).
             if stage2_scatter is None or not stage2_scatter.combine_quant_bits:
                 _tdm_kw["persistent_workers2"] = _as_int(
                     cfg_row.get("persistent_workers2"), 0

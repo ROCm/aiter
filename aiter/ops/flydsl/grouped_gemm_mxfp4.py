@@ -253,7 +253,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             raise ValueError("persistent workers require cluster_m=1")
         if stage2_scatter is not None and stage2_scatter.combine_quant_bits:
             raise ValueError(
-                "persistent EP scatter requires an unquantized combine wire"
+                "a tuned persistent EP scatter grid is for an unquantized "
+                "combine wire; the IOD schedule sets its own"
             )
         persistent_workers = (
             (persistent_workers + cluster_n - 1) // cluster_n * cluster_n
@@ -270,10 +271,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
     loc_sched = 0
-    # The schedule is persistent, which the EP scatter serves only unquantized.
-    if iod_loc in (1, 2) and not (
-        stage2_scatter is not None and stage2_scatter.combine_quant_bits
-    ):
+    # The schedule is persistent; the EP scatter serves it on every combine
+    # wire (a quantized one retires each tile's gather-stores before the next).
+    if iod_loc in (1, 2):
         loc_sched = iod_loc
         # Workgroups in all, four per CU by default: fewer leave the tail
         # of the per-domain task list on too few CUs (measured on 256 CUs,
