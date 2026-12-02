@@ -146,10 +146,22 @@ from csrc.opus_moe.opus_moe_common import (
 )
 
 sys.path.insert(0, f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/")
-from gemm_moe_ck2stages_common import get_gemm1_kernels_list, get_gemm2_kernels_list
+from gemm_moe_ck2stages_common import (
+    ACT_OP_MAP,
+    get_gemm1_kernels_list,
+    get_gemm2_kernels_list,
+    get_kernels_tag,
+)
 
 torch.set_default_device("cuda")
 torch.int4 = getattr(torch, "int4", torch.uint32)
+
+# fused_moe discards a tuned row with a FlyDSL stage for any other activation.
+_FLYDSL_TUNED_ACTIVATIONS = (
+    ActivationType.Silu,
+    ActivationType.Swiglu,
+    ActivationType.Situv2,
+)
 
 
 TUNE_MOE_EXPERT_BALANCE = (
@@ -977,6 +989,10 @@ class FmoeTuner(TunerCommon):
 
         if hasattr(fmoe_module, "cfg_2stages"):
             fmoe_module.cfg_2stages = None
+        # --run_config times the rows of the given table, also with
+        # AITER_FLYDSL_STAGE2_FP8=1: no row of the stage2 FP8 table replaces them.
+        if hasattr(fmoe_module, "cfg_2stages_stage2_fp8"):
+            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {})
         if hasattr(fmoe_module, "get_2stage_cfgs"):
             fmoe_module.get_2stage_cfgs.cache_clear()
 
@@ -2222,6 +2238,9 @@ class FmoeTuner(TunerCommon):
                 fmoe_func = FmoeTuner.run_1stage_fmoe_fp8_blockscale_g1u1
             elif (q_dtype_a == dtypes.fp8) and doweight_stage1:
                 fmoe_func = FmoeTuner.run_1stage_fmoe_g1u1_tkw1
+            elif (q_dtype_a == dtypes.i8) and doweight_stage1:
+                # fmoe_g1u1 has no tkw1 kernels and fmoe_g1u1_tkw1 runs fp8 only.
+                fmoe_func = None
             elif isG1U1:
                 fmoe_func = FmoeTuner.run_1stage_fmoe_g1u1
 
@@ -3489,7 +3508,9 @@ class FmoeTuner(TunerCommon):
             doweight_stage1,
         ) = info
         ## asm moe 1 stage tuning
-        get_gfx()
+        # The 1-stage kernel tables exist on these archs only.
+        if get_gfx() not in ("gfx942", "gfx950"):
+            return task_1stage
         key = (act_type, q_type, dtype, q_dtype_a, q_dtype_w, use_g1u1)
         acti_dir = ""
         if act_type == ActivationType.Silu:
@@ -3500,7 +3521,9 @@ class FmoeTuner(TunerCommon):
         quantDtype_1stage, extraInfo_1stage = self.get_1stage_file_info(
             q_type, q_dtype_a, doweight_stage1
         )
-        kernels_list_csv_1stage = f"{get_asm_dir()}/fmoe/{acti_dir}/fmoe_bf16_{{quantDtype_1stage}}_g1u{up}_{acti_dir}{{extraInfo_1stage}}.csv"
+        # asm_fmoe.cu picks its kernel table by the output dtype.
+        out_dtype_1stage = "fp16" if dtype == dtypes.fp16 else "bf16"
+        kernels_list_csv_1stage = f"{get_asm_dir()}/fmoe/{acti_dir}/fmoe_{out_dtype_1stage}_{{quantDtype_1stage}}_g1u{up}_{acti_dir}{{extraInfo_1stage}}.csv"
         asm_kernels_1stage = {}
         asm_1stage_csv_path = ""
         if (
@@ -3897,28 +3920,49 @@ class FmoeTuner(TunerCommon):
         ):
             return tasks_ck
 
+        # No CK instances for this data type combination (e.g. i8 x i4,
+        # bf16 x fp8) or activation (e.g. Situv2, Relu2).
+        act_name = str(act_type).split(".")[-1].lower()
+        if act_name not in ACT_OP_MAP or (
+            get_kernels_tag(
+                dtype2str_dict[q_dtype_a],
+                dtype2str_dict[q_dtype_w],
+                int(q_type),
+                True,  # bpreshuffle
+            )
+            is None
+        ):
+            return tasks_ck
+
         _, ck_stage1_kernels = get_gemm1_kernels_list(
             dtype2str_dict[q_dtype_a],
             dtype2str_dict[q_dtype_w],
             dtype2str_dict[dtype],
             False,
             int(q_type),
-            str(act_type).split(".")[-1].lower(),
+            act_name,
             doweight_stage1,
             True,  # bpreshuffle
         )
 
+        # (kernel, split-K); 0 is the plain kernel.
+        stage1_candidates = [(k, 0) for k in ck_stage1_kernels.values()]
+        # Split-K stage 1 applies the activation after the reduction, which
+        # ck_moe_stage1 does for Silu and Gelu only, and takes no SiLU clamp.
         is_fp8_blockscale = (
             q_type == QuantType.per_1x128
             and q_dtype_a == dtypes.fp8
             and q_dtype_w == dtypes.fp8
+            and act_type in (ActivationType.Silu, ActivationType.Gelu)
+            and not self.swiglu_limit
         )
-        splitk_list = []
         if is_fp8_blockscale:
             tilek = 128
-            for _sk in range(2, 9):
-                if (model_dim % _sk == 0) and ((model_dim // _sk) % tilek == 0):
-                    splitk_list.append(_sk)
+            splitk_list = [
+                _sk
+                for _sk in range(2, 9)
+                if (model_dim % _sk == 0) and ((model_dim // _sk) % tilek == 0)
+            ]
             if splitk_list:
                 _, _ck_stage1_splitk_kernels = get_gemm1_kernels_list(
                     dtype2str_dict[q_dtype_a],
@@ -3926,11 +3970,16 @@ class FmoeTuner(TunerCommon):
                     dtype2str_dict[dtype],
                     False,
                     int(q_type),
-                    str(act_type).split(".")[-1].lower(),
+                    act_name,
                     doweight_stage1,
                     True,  # bpreshuffle
                     splitk=True,
                 )
+                stage1_candidates += [
+                    (k, sk)
+                    for k in _ck_stage1_splitk_kernels.values()
+                    for sk in splitk_list
+                ]
 
         _, ck_stage2_kernels = get_gemm2_kernels_list(
             dtype2str_dict[q_dtype_a],
@@ -3951,17 +4000,27 @@ class FmoeTuner(TunerCommon):
             else None
         )
         stage1_kwargs = {"swiglu_limit": clamp_limit} if clamp_limit else {}
+        # A per_1x128 stage 1 returns fp8, which the default comparison reads as
+        # bytes: one near-zero value flipping sign fails the whole candidate.
+        if clamp_limit:
+            stage1_compare_fn = limit_cosine_diff_compare
+        elif q_type == QuantType.per_1x128:
+            stage1_compare_fn = cosine_diff_compare
+        else:
+            stage1_compare_fn = None
         for blockM in blockMs:
             if blockM in [16, 32, 64, 128] and use_g1u1:
-                for kernel, nt in [
-                    (k, n)
-                    for k in ck_stage1_kernels.values()
+                for kernel, splitk, nt in [
+                    (k, sk, n)
+                    for k, sk in stage1_candidates
                     if k.MPerBlock == blockM
                     for n in nt_values
                 ]:
+                    # post_process reads the split-K back from the _sk suffix.
+                    tag_name = f"{kernel.name}_sk{splitk}" if splitk else kernel.name
                     tasks_ck.append(
                         (
-                            (info, "stage1", kernel.name, blockM, 0, 0, nt),  # tag
+                            (info, "stage1", tag_name, blockM, 0, 0, nt),  # tag
                             FmoeTuner.generate_data_2stages,
                             (
                                 token,
@@ -3999,7 +4058,7 @@ class FmoeTuner(TunerCommon):
                                 q_type,
                                 act_type,
                             ),
-                            {"use_nt": nt, **stage1_kwargs},
+                            {"splitk": splitk, "use_nt": nt, **stage1_kwargs},
                             FmoeTuner.run_torch_moe_stage1,
                             (
                                 [
@@ -4025,7 +4084,7 @@ class FmoeTuner(TunerCommon):
                             (None),
                             0.01,
                             0.01,
-                            limit_cosine_diff_compare if clamp_limit else None,
+                            stage1_compare_fn,
                         )
                     )
 
@@ -4279,6 +4338,9 @@ class FmoeTuner(TunerCommon):
             use_g1u1,
             doweight_stage1,
         ) = info
+
+        if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+            return tasks_flydsl
 
         # a16w16: bf16 A x bf16 W on the a16w-mix port, the kernel the runtime
         # selects for BF16 QuantType.No when swiglu_limit is active.
@@ -4668,6 +4730,8 @@ class FmoeTuner(TunerCommon):
             use_g1u1,
             doweight_stage1,
         ) = info
+        if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+            return tasks
         if dtype != dtypes.bf16:
             return tasks
         if doweight_stage1:
@@ -5155,6 +5219,8 @@ class FmoeTuner(TunerCommon):
             doweight_stage1,
         ) = info
 
+        if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+            return tasks_flydsl
         if not (q_type == QuantType.per_1x32 and q_dtype_w == dtypes.i4x2):
             return tasks_flydsl
 
@@ -5280,8 +5346,6 @@ class FmoeTuner(TunerCommon):
                 # tuner can emit a row that fails op_tests/test_moe_2stage.
                 s2_tile_m = kparams["tile_m"]
                 if s2_tile_m != blockM:
-                    continue
-                if kparams.get("mode", "atomic") != "atomic":
                     continue
                 if kparams.get("persist", None) is not None:
                     continue
@@ -8541,7 +8605,8 @@ class Mxfp4FlydslTuner(FmoeTuner):
                         job["swiglu_limit"] = runtime_swiglu_limit(
                             swiglu_limit, job["act"]
                         )
-            worker_count = get_max_workers(len(jobs))
+            # Fork-server workers load aiter themselves: budget them as such.
+            worker_count = get_max_workers(len(jobs), "forkserver")
             batches = [jobs[index::worker_count] for index in range(worker_count)]
             batch_results = run_jobs_parallel(
                 compile_job_batch,
