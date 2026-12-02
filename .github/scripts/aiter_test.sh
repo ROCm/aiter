@@ -9,9 +9,9 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 # FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
 # byte for byte with the cached object, so an input missing from a cache key
 # fails here rather than loading a stale kernel in production. A failure to
-# load an entry also fails. A launch with no prebuilt entry takes the JIT path
-# (logged as an error): only a prebuild builds entries, so a test shape the
-# wheel's prebuild did not cover is not checked here.
+# load an entry also fails. A launch with no prebuilt entry builds it (a failed
+# build fails too), so a test shape the wheel's prebuild did not cover is not
+# re-traced here.
 export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
 
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
@@ -104,7 +104,7 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
@@ -120,7 +120,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
