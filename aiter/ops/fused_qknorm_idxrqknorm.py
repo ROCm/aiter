@@ -70,7 +70,6 @@ def _fused_qknorm_idxrqknorm_hip(
     v_scale: Tensor | None = None,
     asm_layout: bool = False,
     skip_index_branch: bool = False,
-    qkv_partials: Tensor | None = None,
     check_only: bool = False,
 ) -> None:
     pass
@@ -358,7 +357,6 @@ def fused_qknorm_idxrqknorm(
     v_scale: Tensor | None = None,
     asm_layout: bool = False,
     skip_index_branch: bool = False,
-    qkv_partials: Tensor | None = None,
     check_only: bool = False,
 ) -> None:
     # The main K/V caches are always passed as separate kv_cache_k / kv_cache_v
@@ -385,12 +383,6 @@ def fused_qknorm_idxrqknorm(
     #   converts; nvfp4 (like mxfp4) is refused off gfx950.
     # q_out may be an e4m3 tensor (fp8 or uint8, insert mode): unit-scale e4m3 cast, saturating
     #   (+-inf too; NaN stays NaN), written instead of the bf16 q (as index_q_out).
-    # qkv_partials: the FP32 [num_splits (2, 4 or 8), >= num_tokens, row] split-K partials of
-    #   a bf16 qkv its GEMM left unreduced, any mode. They are summed as the gfx1250 split-K
-    #   GEMM's reduce kernel does (FP32, split order, one round to nearest even) and the
-    #   reduced row is written back into qkv: on gfx1250 only, in the op's own pass in insert
-    #   mode with every qkv slot processed (no skip_index_branch), no fp4 cache and no fp8
-    #   q_out; by a reduce kernel launched first otherwise (off gfx1250, every call).
     # Refused arguments raise RuntimeError before anything is launched; the generic C++
     #   entry checks the dtype, layout and device of every tensor the kernels read or write,
     #   and the size of each but the asm_layout index_cache (its capacity is the caller's, as
@@ -450,8 +442,7 @@ def fused_qknorm_idxrqknorm(
         and num_index_heads == 1
         and rotary_dim == 64
         and block_size == 128
-        # the raw entry launches, and reads qkv as it is
-        and qkv_partials is None
+        # the raw entry launches
         and not check_only
         # data_ptr() / get_device() in _nvfp4_raw_front cannot be traced: a torch.compile(fullgraph=True)
         # call must use the existing guarded HIP entry below (it has a fake/meta implementation for
@@ -535,7 +526,6 @@ def fused_qknorm_idxrqknorm(
         v_scale,
         asm_layout,
         skip_index_branch,
-        qkv_partials,
         check_only,
     )
 
