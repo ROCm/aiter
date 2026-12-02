@@ -290,8 +290,8 @@ def check_refusals():
     score = op.index_topk_decode_score_plane(4, 16, bt.shape[1], "cuda")
     ids = torch.zeros(4, 16, 16, dtype=torch.int32, device="cuda")
     base = [q, payload, scale, score, bt, seq_lens, D**-0.5, 8, ids, 1, 1]
-    saved = host.get_gfx_runtime, op.get_gfx_runtime, op.launch
-    host.get_gfx_runtime = op.get_gfx_runtime = lambda: "gfx1250"
+    saved = host.get_gfx_runtime, op.launch
+    host.get_gfx_runtime = lambda: "gfx1250"
     op.launch = None  # a call that gets past the check fails
     try:
         assert op.index_topk_decode_nvfp4_supported(q, payload, scale, score, 8, 16)
@@ -310,7 +310,7 @@ def check_refusals():
                 continue
             raise AssertionError(f"argument {at} was not refused")
     finally:
-        host.get_gfx_runtime, op.get_gfx_runtime, op.launch = saved
+        host.get_gfx_runtime, op.launch = saved
 
 
 def request_lens(batch, context, ragged):
