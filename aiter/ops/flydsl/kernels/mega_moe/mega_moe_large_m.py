@@ -2807,6 +2807,11 @@ def compile_mega_moe_stage1(
         def _rows_ordered():
             return ptr_buf_tensor(a_pair_ready, fx.Int32)[fx.Int32(2) + payload_parity] != fx.Int32(0)
 
+        def _payload_presend_limit():
+            if const_expr(SCHED_GATE is not None):
+                return _rows_ordered().select(fx.Int32(fz_epr), presend_limit)
+            return presend_limit
+
         if const_expr(DISP_ORDERED):
             assert DISP_BUCKET and DISP_BATCH and G1_DEDUP and DISP_PRESEND > 0
             assert DISP_ORDERED < launch_grid_x
@@ -2832,8 +2837,6 @@ def compile_mega_moe_stage1(
                 producer_slot=producer_slot, parity=payload_parity, expected=payload_expected,
                 bucket_cap=fz_mtpr if DISP_BUCKET else 0,
             )
-            if const_expr(SCHED_GATE is not None):
-                presend_limit = _rows_ordered().select(fx.Int32(fz_epr), presend_limit)
             producers_per_destination = fx.Int32(dispatch_blocks // fz_npes)
             chunks_per_destination = fx.Int32(ceildiv(fz_mtpr, payload_chunk_rows))
             payload_active = fx.Int32(0) == fx.Int32(0)
@@ -2857,7 +2860,7 @@ def compile_mega_moe_stage1(
                     chunks_per_destination=chunks_per_destination, dedup=G1_DEDUP, addr_in_idx=addr_in_idx,
                     merge_release=DISP_MERGE_REL, skip_payload_ready=DISP_NO_READY, chunk_release=not DISP_NO_REL,
                     batch_rows=DISP_BATCH, lds_pool_ptr=lds.pool.ptr,
-                    presend_experts=DISP_PRESEND, bucket_pairs=DISP_BUCKET, presend_limit=presend_limit,
+                    presend_experts=DISP_PRESEND, bucket_pairs=DISP_BUCKET, presend_limit=_payload_presend_limit(),
                     hoist_peer=DISP_PEER_HOIST, fz_unit_i32=fz_unit_i32,
                 )
             if const_expr(DISP_ORDERED > launch_grid_x - 1 - dispatch_blocks):  # noqa: SIM102
