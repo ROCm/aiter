@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""LargeMRuntime: MegaMoEGfx942's large-input path (large_M), the LDS mega kernel, on FP8 128x128 block-scale
-experts (wq "fp8") or a8w4's fd2 MXFP4 experts (wq "fp4", decoded to FP8 on the way into LDS).
+"""LargeMRuntime: MegaMoEGfx942's large-input path (large_M), the LDS mega kernel, on a8w4's fd2 MXFP4 experts
+(decoded to FP8 on the way into LDS).
 
-Per call, on the current stream (x is first quantized to FP8 per 1x128 by aiter's per_1x128 quant):
+Per call, on the current stream (x is first quantized to FP8 per 1x128, and out zeroed, by the main path's
+comm.mega_quant_kernel):
   ep_prep    count routes per global expert, exchange the count rows, derive every route's sorted row
   ep_plan    the send list and this rank's sorted blocks
   ep_mega    one persistent kernel: P2P dispatch, GateUp and Down interleaved, every route added with BF16 atomics
              into its source rank's out
-  ep_finish  all ranks' adds done -> out is complete
+  finish     all ranks' adds done -> out is complete (the main path's comm.mega_finish_kernel)
 
 The receive buffers hold the worst case (every route of every rank to this rank), so no route is ever dropped.
 Construction is collective: every EP rank builds the same instances in the same order after MORI shmem is
@@ -20,18 +21,17 @@ from contextlib import nullcontext
 
 import torch
 
-from ..host import peer_table, symmetric
-from ..protocol import EP_SIZES, layer_takes
+from .. import comm as main_comm
+from ..host import launch, launcher, peer_table, symmetric
 from .comm import (
     ROW_BITS,
     SCHED_EXPECTED,
-    ep_finish,
     ep_plan,
     ep_prep,
     layout,
     row_bits,
 )
-from .gateup import OOB_OFFSET, SORT_BLOCK_M
+from .kloop import OOB_OFFSET, SORT_BLOCK_M
 from .mega import ep_mega
 
 # Producer workgroups of the mega kernel and the units Down lags GateUp by. On DSV4-Flash (8x MI300X, cold weights)
@@ -40,28 +40,15 @@ from .mega import ep_mega
 _PRODUCERS, _LAG = 16, 2
 
 
-def eligible(*, world_size, model_dim, inter_dim, experts, topk, act="silu"):
-    """Whether the mega kernel runs the layer: gfx942, EP4 or EP8, one of protocol.LAYERS
-    (``protocol.layer_takes``), silu."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return (
-        get_gfx_runtime() == "gfx942"
-        and world_size in EP_SIZES
-        and experts % world_size == 0
-        and layer_takes(model_dim, inter_dim, experts, topk)
-        and act == "silu"
-    )
-
-
 def _on(stream):
     return torch.cuda.stream(stream) if stream is not None else nullcontext()
 
 
 class LargeMRuntime:
-    """One rank's EP4 / EP8 MoE layer on the LDS mega kernel; ``xcds``: XCDs of the GPU, 8 (MI300X)
-    or 4 (MI308X); ``rows``: a ``host.RowBuffers`` whose buffers to use (shared with the main path)
-    instead of its own."""
+    """One rank's EP4 / EP8 MoE layer on the LDS mega kernel, for a layer ``MegaMoEGfx942``
+    found eligible; ``xcds``: XCDs of the GPU, 8 (MI300X) or 4 (MI308X); ``rows``: a
+    ``host.RowBuffers`` whose buffers to use (shared with the main path) instead of its own.
+    """
 
     @staticmethod
     def check_capacity(*, world_size, model_dim, experts, topk, max_tok_per_rank):
@@ -102,40 +89,19 @@ class LargeMRuntime:
         max_tok_per_rank,
         xcds,
         swiglu_limit=0.0,
-        wq="fp8",
         w1=None,
         w1_scale=None,
         w2=None,
         w2_scale=None,
         rows=None,
     ):
-        if not eligible(
-            world_size=world_size,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=experts,
-            topk=topk,
-        ):
-            raise ValueError(
-                f"LargeMRuntime does not run world_size={world_size}, model_dim={model_dim}, "
-                f"inter_dim={inter_dim}, experts={experts}, topk={topk} on this device"
-            )
-        if not swiglu_limit >= 0:
-            raise ValueError(
-                f"swiglu_limit={swiglu_limit}: expected >= 0 (0: no clamp)"
-            )
-        if wq not in ("fp8", "fp4"):
-            raise ValueError(f"wq={wq!r}: expected 'fp8' or 'fp4'")
         import mori.shmem as ms
-
-        import aiter
 
         self.rank, self.world, self.topk, self.experts = rank, world_size, topk, experts
         self.e_local = e_local = experts // world_size
         o = layout(e_local, world_size)
         self.hidden, self.inter = model_dim, inter_dim
         self.swiglu_limit = float(swiglu_limit)
-        self.wq = wq
         self.xcds = int(xcds)
         self.token_shift = max(int(max_tok_per_rank - 1).bit_length(), 1)
         self.tcap = 1 << self.token_shift
@@ -176,62 +142,42 @@ class LargeMRuntime:
 
         routes = self.tcap * topk
         self.route_idx = zeros(routes)
-        self.send_base = zeros(experts)
         self.gu_ids = zeros(S)
         self.expert_ids = zeros(S // SORT_BLOCK_M)
         self.num_valid = zeros(1)
-        self.status = zeros(1)
         self.send_route = zeros(routes)
         self.send_info = zeros(routes)
         self.plan = zeros(o["PLAN_INTS"])
         self.sched = zeros(SCHED_EXPECTED + 3 * (S // SORT_BLOCK_M))
-        # The call epoch (ep_prep and ep_finish use epoch[0] + 1; ep_finish stores it).
-        self.epoch = zeros(1)
+        # The calls completed: ep_prep and the finish kernel use calls[0] + 1 as this call's epoch, the finish
+        # kernel stores it.
+        self.calls = zeros(1)
+        self.finish_k = launcher(
+            main_comm.mega_finish_kernel, dev.index, E_LOCAL=e_local, NPES=world_size
+        )
         # The mega kernel's GateUp A scales, transposed block by block from recv_scale; GateUp's FP8 output.
         self.recv_scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
         if shared:
             self.a2, self.a2_scale_t = shared["a2"], shared["a2_scale_t"]
+            self.x8, self.xs = shared["x8"], shared["xs"]
         else:
             self.a2 = torch.empty((S, I), dtype=torch.uint8, device=dev)
             self.a2_scale_t = torch.empty(
                 (I // 128, S), dtype=torch.float32, device=dev
             )
-        self._quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
+            self.x8 = torch.empty((self.tcap, H), dtype=torch.uint8, device=dev)
+            self.xs = torch.empty(
+                (self.tcap, H // 128), dtype=torch.float32, device=dev
+            )
+        # x -> fp8 per 1x128 (and out zeroed), as the main path
+        self.quant_k = launcher(main_comm.mega_quant_kernel, dev.index, H=H)
         self.w1 = self.w1_scale = self.w2 = self.w2_scale = None
         if w1 is not None:
             self.bind_weights(w1, w1_scale, w2, w2_scale)
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale):
-        """This rank's experts: w1 [E, 2I, H] / w2 [E, H, I] FP8 (float8_e4m3fnuz) in aiter's
-        shuffle_weight(layout=(16, 16)) form, gate rows before up rows; w1_scale [E, 2I/128, H/128] and
-        w2_scale [E, H/128, I/128] FP32 dequant scales of the 128x128 blocks (E: experts per rank).
-        wq "fp4": a8w4's prepare_weights output instead, w1 [E, 2I, H/2] / w2 [E, H, I/2] bytes and
-        w1_scale [E * 2I * (H/32 + 4)] / w2_scale [E * H * (I/32 + 4)] bytes."""
-        H, I, E = self.hidden, self.inter, self.e_local
-        expect = {
-            "w1": (w1, (E, 2 * I, H), torch.float8_e4m3fnuz),
-            "w1_scale": (w1_scale, (E, 2 * I // 128, H // 128), torch.float32),
-            "w2": (w2, (E, H, I), torch.float8_e4m3fnuz),
-            "w2_scale": (w2_scale, (E, H // 128, I // 128), torch.float32),
-        }
-        if self.wq == "fp4":
-            expect = {
-                "w1": (w1, (E, 2 * I, H // 2), None),
-                "w1_scale": (w1_scale, (E * 2 * I * (H // 32 + 4),), None),
-                "w2": (w2, (E, H, I // 2), None),
-                "w2_scale": (w2_scale, (E * H * (I // 32 + 4),), None),
-            }
-        for name, (t, shape, dtype) in expect.items():
-            if (
-                tuple(t.shape) != shape
-                or (t.dtype != dtype if dtype is not None else t.element_size() != 1)
-                or not t.is_contiguous()
-                or t.device != self.dev
-            ):
-                raise ValueError(
-                    f"{name} {tuple(t.shape)} {t.dtype} on {t.device}: expected contiguous {shape} "
-                    f"{dtype or 'bytes'} on {self.dev}"
-                )
+        """This rank's experts as ``MegaMoEGfx942`` checked them: a8w4's
+        prepare_weights output."""
         self.w1, self.w1_scale, self.w2, self.w2_scale = w1, w1_scale, w2, w2_scale
 
     def forward(self, x, topk_weights, topk_ids, *, stream=None):
@@ -245,24 +191,15 @@ class LargeMRuntime:
             )
         self._check_routes(T, topk_weights, topk_ids)
         with _on(stream):
-            if T:
-                x_q, x_scale = self._quant(
-                    x.contiguous(), quant_dtype=torch.float8_e4m3fnuz
-                )
-            else:
-                x_q = torch.empty(
-                    (0, self.hidden), dtype=torch.float8_e4m3fnuz, device=x.device
-                )
-                x_scale = torch.empty(
-                    (0, self.hidden // 128), dtype=torch.float32, device=x.device
-                )
-            return self._run(x_q, x_scale, topk_weights, topk_ids)
+            return self._run(
+                x.contiguous(), self.x8[:T], self.xs[:T], topk_weights, topk_ids
+            )
 
     __call__ = forward
 
     def forward_prequant(self, x_q, x_scale, topk_weights, topk_ids, *, stream=None):
-        """forward on x quantized as forward does (aiter's per_1x128 FP8 quant): x_q
-        float8_e4m3fnuz [T, H], x_scale f32 [T, H / 128]."""
+        """forward on x quantized as forward does (fp8 per 1x128, comm.mega_quant_kernel):
+        x_q float8_e4m3fnuz [T, H], x_scale f32 [T, H / 128]."""
         T = x_q.shape[0]
         if (
             x_q.dim() != 2
@@ -279,7 +216,11 @@ class LargeMRuntime:
         self._check_routes(T, topk_weights, topk_ids)
         with _on(stream):
             return self._run(
-                x_q.contiguous(), x_scale.contiguous(), topk_weights, topk_ids
+                None,
+                x_q.contiguous().view(torch.uint8),
+                x_scale.contiguous(),
+                topk_weights,
+                topk_ids,
             )
 
     def _check_routes(self, T, topk_weights, topk_ids):
@@ -296,14 +237,19 @@ class LargeMRuntime:
         if self.w1 is None:
             raise RuntimeError("bind_weights first")
 
-    def _run(self, x_q, x_scale, topk_weights, topk_ids):
-        T = x_q.shape[0]
+    def _run(self, src, x8, xs, topk_weights, topk_ids):
+        """src: bf16 x to quantize into x8 / xs, or None (x8 / xs hold it)."""
+        T = x8.shape[0]
         ids = topk_ids.to(torch.int32).contiguous()
         w = topk_weights.to(torch.float32).contiguous()
         t = self.tables
         out = self.out[:T]
-        # Peers add into out only after this rank's ep_prep signalled (stream order).
-        out.zero_()
+        # out zeroed: peers add into it only after this rank's ep_prep signalled (stream order).
+        if T:
+            waves = T * (self.hidden // 512)
+            launch(
+                self.quant_k, src, x8, xs, out, T, int(src is not None), -(-waves // 4)
+            )
         routes = T * self.topk
         ep_prep(
             self.e_local,
@@ -311,14 +257,12 @@ class LargeMRuntime:
             ids,
             routes,
             self.rank,
-            self.epoch,
+            self.calls,
             self.route_idx,
             self.ws,
             t["ws"],
-            self.send_base,
             self.num_valid,
             self.s_cap,
-            self.status,
             self.sched,
             self.plan,
         )
@@ -341,10 +285,6 @@ class LargeMRuntime:
             self.sched,
             wide=self.wide,
         )
-        ep_mega(self, x_q, x_scale, w, _PRODUCERS, _LAG)
-        ep_finish(self.e_local, self.world, self.rank, self.epoch, self.ws, t["ws"])
+        ep_mega(self, x8, xs, w, _PRODUCERS, _LAG)
+        launch(self.finish_k, self.ws, t["ws"], self.calls, self.rank)
         return out
-
-    def rows_needed(self):
-        """Rows the last call sent to this rank (synchronizes)."""
-        return int(self.status[0].item())

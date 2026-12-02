@@ -3,7 +3,6 @@
 
 """Device helpers of the LDS mega MoE kernels and the loader of a8w4's fd2 W."""
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 # IR types and the dialect of the raw buffer ops below (buffer_load, buffer_store,
@@ -18,24 +17,7 @@ from flydsl.expr.rocdl.enum import TargetAddressSpace
 from flydsl.expr.typing import T, is_target_address_space
 from flydsl.expr.typing import Vector as Vec
 
-from ..atomic import _atomic_load_at, _inv_l1
 from ..cvt import _channel_factor, _fp4x8_to_fp8x8_fast, _fp8_lut_predelta, _perm_u32
-from ..hw import _sleep
-
-
-@flyc.jit
-def spin_wait_ge(addr, target, scope):
-    """Poll the i32 at `addr` until it is >= target, then invalidate the L1 (`buffer_inv sc0`).
-
-    On gfx942 a scoped acquire also walks the L2 for non-local (MTYPE NC) lines; local memory lines are kept coherent
-    by probes, so data in local memory that was written through (or written back) before the flag needs only the L1
-    invalidated.
-    """
-    seen = _atomic_load_at(addr, scope)
-    while seen < target:
-        _sleep(2)
-        seen = _atomic_load_at(addr, scope)
-    _inv_l1()
 
 
 def buffer_rsrc_at(addr, num_bytes):
@@ -165,14 +147,6 @@ def buffer_store(value, rsrc, voffset, soffset=0, aux=0):
 
 def _load_i32(rsrc, voffset):
     return fx.Int32(buffer_load(T.i32, rsrc, voffset))
-
-
-def readlane_f32(value, lane):
-    """The f32 `value` of the wave-uniform, run-time `lane`, in an SGPR."""
-    # Raw readlane, for an f32: as hw._readlane (fx.gpu.shuffle_idx gives v_readlane only for a compile-time lane).
-    return fx.Float32(
-        fx.rocdl.readlane(T.f32, value.ir_value(), fx.Int32(lane).ir_value())
-    )
 
 
 def set_priority(level):

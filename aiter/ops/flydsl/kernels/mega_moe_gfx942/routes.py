@@ -17,7 +17,7 @@ are) and ``RoutePolicy.pick`` decides from them alone:
   rows, not while one rank prefills and the others decode (4096, 2, 2, 2: main 3.5 ms,
   large_M 5.5 ms).
 
-The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k, quant) by
+The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
 ``op_tests/multigpu_tests/bench_mega_moe_gfx942.py --tune``. A layer without a row takes
 the row of the same layer with the nearest experts per rank (redundant experts change
 that count), else its device's default.
@@ -53,7 +53,7 @@ class RoutePolicy:
         return MAIN
 
 
-# (CUs, EP ranks, H, I, experts per rank, top-k, quant) -> RoutePolicy
+# (CUs, EP ranks, H, I, experts per rank, top-k) -> RoutePolicy
 _TUNED = {
     # MI308X, DeepSeek-V4.1-Flash, 4 ranks: --tune with the top-6 sampled from expert
     # distributions sglang recorded on the model (random-token prompts; LongBench-v2
@@ -61,7 +61,7 @@ _TUNED = {
     # 12290 rows over the ranks (4096 x 3 + 2: 6.0 vs 6.5 ms) and wherever one rank
     # prefills (8192, 2, 2, 2: 5.4 vs 6.2 ms); large_M from 16384 (8192, 8192, 2, 2:
     # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows.
-    (80, 4, 5120, 2304, 96, 6, "a8w4"): RoutePolicy(512, UNBOUNDED, 14338),
+    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338),
 }
 # The devices' defaults (not measured for the layer): on MI300X / MI325X large_M is
 # faster than the main path from about 1000 tokens per rank (DeepSeek-V4-Flash, 8 ranks,
@@ -69,11 +69,11 @@ _TUNED = {
 _DEFAULT = {304: RoutePolicy(main_max=1024), 80: RoutePolicy(512, 2048)}
 
 
-def policy_for(*, cus, world_size, model_dim, inter_dim, experts, topk, quant):
+def policy_for(*, cus, world_size, model_dim, inter_dim, experts, topk):
     """The measured RoutePolicy of a layer, else that of the same layer with the nearest
     experts per rank, else the device's default."""
     local = experts // world_size
-    key = (cus, world_size, model_dim, inter_dim, local, topk, quant)
+    key = (cus, world_size, model_dim, inter_dim, local, topk)
     if key in _TUNED:
         return _TUNED[key]
     same = [k for k in _TUNED if k[:4] + k[5:] == key[:4] + key[5:]]

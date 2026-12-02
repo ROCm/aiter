@@ -16,16 +16,6 @@ The kernels' FP8 operands are then exactly the input's MXFP4 values: a group wit
 2^11 of its output channel's largest scale decodes exactly, and the decode flushes a
 group further below to 0, so such a group must hold only zeros (ValueError otherwise).
 A NaN scale (0xFF) is refused as well: the fd2 form has no NaN.
-
-a8w8 (``prepare_weights_a8w8``): fp8 W with f32 128x128 block scales.
-  w1        [E, 2I, H]    float8_e4m3fnuz, rows [gate (I); up (I)], in aiter's fp8 MoE
-                          preshuffle ``shuffle_weight(w, layout=(16, 16))``
-  w2        [E, H, I]     float8_e4m3fnuz, ``shuffle_weight(w, layout=(16, 16))``
-  w*_scale  f32 [E, N/128, K/128], the dequant scale of each 128x128 block
-Output: the same W, which the K loop reads as they are (so other readers of the
-preshuffle can share them); a block whose scale is 0 has its W zeroed in place, and in
-the returned f32 scales the largest scale of its 128-row block row (1 if that row is all
-zero), so the K loop's ratios of consecutive scales stay within the checked span.
 """
 
 import torch
@@ -106,54 +96,3 @@ def tail_exp(w, scale):
     experts, channels = w.shape[:2]
     tail = experts * channels * 4
     return scale.view(torch.uint8)[-tail:].view(torch.int32).view(experts, channels)
-
-
-def _zero_unscaled(w, scale):
-    """Check fp8 W [E, N, K] in the (16, 16) preshuffle ([N/16, K/32, 2, 16 rows, 16 B])
-    and its block scales; zero (in place) the W of blocks with a zero scale."""
-    E, N, K = w.shape
-    if N % 128 or K % 128 or tuple(scale.shape) != (E, N // 128, K // 128):
-        raise ValueError(
-            f"w {tuple(w.shape)} / scale {tuple(scale.shape)}: expected N, K multiples "
-            "of 128 and one scale per 128x128 block"
-        )
-    if not w.is_contiguous():
-        raise ValueError("w must be contiguous")
-    if not bool(torch.isfinite(scale).all()) or bool((scale < 0).any()):
-        raise ValueError("block scales must be finite and non-negative")
-    # The K loop keeps acc in units of the current 128-K group's scale (x's per-128
-    # scales on top), so the nonzero scales along K of one 128-row block must stay within
-    # 2^60 of each other for acc to stay finite in fp32.
-    pos = scale > 0
-    hi = torch.where(pos, scale, torch.zeros_like(scale)).amax(dim=-1)
-    lo = torch.where(pos, scale, torch.full_like(scale, float("inf"))).amin(dim=-1)
-    if bool((hi > lo * 2.0**60).any()):
-        raise ValueError(
-            "the block scales along K of a 128-row block span more than 2^60"
-        )
-    zero = (scale == 0).repeat_interleave(8, dim=1)  # [E, N/16, K/128]
-    if bool(zero.any()):
-        # a 128-K chunk of 16 rows: 4 x 32-K groups of 2 x 16 rows x 16 B
-        w.view(torch.uint8).view(E, N // 16, K // 128, 2048)[zero] = 0
-
-
-def prepare_weights_a8w8(w1, w1_scale, w2, w2_scale):
-    """One layer's experts in aiter's fp8 (16, 16) preshuffle -> ``(w1, w1_scale, w2,
-    w2_scale)`` as the kernels read them: the same W (zero-scale blocks zeroed in
-    place), f32 scales without zeros (see the module docstring). w1 [E, 2I, H], w2
-    [E, H, I]."""
-    E, n2, h = w1.shape
-    if tuple(w2.shape) != (E, h, n2 // 2):
-        raise ValueError(f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} do not match")
-    out = []
-    for w, s in ((w1, w1_scale), (w2, w2_scale)):
-        if w.dtype != torch.float8_e4m3fnuz:
-            raise TypeError(f"{w.dtype} weights: expected float8_e4m3fnuz")
-        s = s.to(torch.float32).contiguous()
-        _zero_unscaled(w, s)
-        # A stand-in of 1 for a zero scale would overflow the K loop's ratio next to a
-        # tiny scale; the largest scale of the block row keeps it in the checked span.
-        row_max = s.amax(dim=-1, keepdim=True)
-        s = torch.where(s > 0, s, torch.where(row_max > 0, row_max, 1.0))
-        out += [w, s]
-    return tuple(out)

@@ -56,6 +56,24 @@ def _fp8x4_pack(a, b, c, d):
     return (packed & ~zero).bitcast(fx.Int32)
 
 
+def _quant_fp8(vals, lanes):
+    """The f32 ``vals`` of this lane (a multiple of 4) -> (fp8 words, f32 scale) on the
+    scale of their group of ``lanes`` lanes (a power of two, aligned): max(amax,
+    2^-117) / 240, 1 for an all-zero group."""
+    am = fx.Int32(0)
+    for v in vals:
+        am = fx.max(am, _abs_bits(v))
+    for s in range(lanes.bit_length() - 1):
+        am = fx.max(am, am.shuffle_xor(1 << s, 64))
+    scale = (am == 0).select(fx.Float32(1.0), _amax_floor(am) / fx.Float32(240.0))
+    inv = fx.Float32(1.0) / scale
+    words = [
+        _fp8x4_pack(*[fx.Float32(vals[4 * j + i]) * inv for i in range(4)])
+        for j in range(len(vals) // 4)
+    ]
+    return words, scale
+
+
 # ---- fp4 -> fp8 decode of the fd2 weights -------------------------------------------
 # W stays E2M1/E8M0. Output channel n is normalized by 2**(max_exp[n]-127-5)
 # (``_channel_factor``, applied in the epilogue); per 32-K group the remaining

@@ -8,10 +8,12 @@ scope for another rank's memory, LDS atomics at workgroup scope. The "one-as" sc
 order the accessed address space only.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 
+from .hw import _sleep
 from .mem import _pointer
 
 
@@ -62,6 +64,37 @@ def _inv_l1():
     # emits buffer_inv sc1 at agent scope (the L2 too) and nothing at workgroup scope
     # (gfx942 compile-only probe).
     llvm.inline_asm(None, [], "buffer_inv sc0", "", has_side_effects=True)
+
+
+@flyc.jit
+def spin_ge(addr, target, scope):
+    """Poll the i32 at ``addr`` (monotonic at ``scope``) until it is >= ``target``, then
+    invalidate the L1. On gfx942 a scoped acquire also walks the L2 for non-local (MTYPE
+    NC) lines; local memory lines are kept coherent by probes, so data in local memory
+    written through (or back) before the flag needs only the L1 invalidated."""
+    seen = _atomic_load_at(addr, scope)
+    while seen < target:
+        _sleep(2)
+        seen = _atomic_load_at(addr, scope)
+    _inv_l1()
+
+
+@flyc.jit
+def lane0_add(lane, addr, value):
+    """Atomic add of ``value`` at the i64 ``addr`` by lane 0 only (agent scope; its old
+    value in lane 0, 0 elsewhere). The address goes through an opaque VGPR zero: at a
+    uniform address LLVM's atomic optimizer would sum the lanes in a 64-step loop (and
+    read the result back at once to broadcast it)."""
+    taken = fx.Int32(0)
+    if lane == 0:
+        # Raw asm: FlyDSL 0.5.3 has no stable opaque value. Without it the atomic gains
+        # an mbcnt / bcnt / readfirstlane lane reduction (+10 of 24 instructions in a
+        # gfx942 compile-only probe).
+        zero = fx.Int32(
+            llvm.inline_asm(T.i32, [], "v_mov_b32 $0, 0", "=v", has_side_effects=True)
+        )
+        taken = _atomic_add_at(fx.Int64(addr) + fx.Int64(zero), value, "agent-one-as")
+    return taken
 
 
 def _xcc_id():

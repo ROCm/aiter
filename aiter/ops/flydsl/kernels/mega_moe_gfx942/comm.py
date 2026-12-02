@@ -13,7 +13,7 @@ complete at its kernel boundary (the finish kernel runs after it on the same str
 Workspace ``ws`` (symmetric, int32): counts [NPES][E_GLOBAL] (row s written by rank s),
 flags [2][NPES] (count row / combine of rank s finished, each holding the call's epoch),
 then arrived [s_cap / BLOCK_M] (routes already written into each sorted block here, added
-by the sources' producers). The epoch is ``status[STATUS_EPOCH] + 1``, a device counter
+by the sources' producers). The epoch is ``calls[0] + 1``, a device counter
 of the completed calls that the finish kernel advances: the same on every rank (they make
 calls) and right in a CUDA graph replay (a launch argument would be frozen in the graph).
 ``sched`` (local, int32): ticket counter of mega-kernel queue q at q * QSTRIDE, the routes
@@ -29,7 +29,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .atomic import _latomic_add, _sys_load_at, _sys_store_at
-from .cvt import _abs_bits, _amax_floor, _fp8x4_pack
+from .cvt import _quant_fp8
 from .hw import _sleep, _u
 from .mem import (
     _ld,
@@ -43,7 +43,6 @@ from .protocol import (
     BLOCK_M,
     QUEUES,
     SCHED_EXPECTED,
-    STATUS_EPOCH,
     row_bits,
     ws_layout,
 )
@@ -99,17 +98,15 @@ def _scan(v, lane, seg):
 # =============================================================================
 
 
-def mega_quant_kernel(*, H, QX=1):
-    """x bf16 [T, H] -> x8 fp8 [T, H] + xs f32 scales (QX 1: [T, H / 128], one per (token,
-    128 columns); QX 0: [T], one per token; max(amax, 2^-117) / 240, 1 for an all-zero
-    group / row), and
-    out [T, H] bf16 (the combine target) zeroed; quant == 0: only the zeroing. QX 1: one
-    wave per (token, 512 columns): a lane holds 8 columns, a 128-column group is 16 lanes;
-    QX 0: one wave per token: a lane holds 8 columns of every 512."""
+def mega_quant_kernel(*, H):
+    """x bf16 [T, H] -> x8 fp8 [T, H] + xs f32 scales [T, H / 128], one per (token, 128
+    columns): max(amax, 2^-117) / 240, 1 for an all-zero group; and out [T, H] bf16 (the
+    combine target) zeroed; quant == 0: only the zeroing. One wave per (token, 512
+    columns): a lane holds 8 columns, a 128-column group is 16 lanes."""
     NT = 256
     CH = H // 512
     G = H // 128
-    assert H % 512 == 0 and QX in (0, 1), (H, QX)
+    assert H % 512 == 0, H
 
     @flyc.kernel(name=f"a8w4_megamoe_quant_h{H}", known_block_size=[NT, 1, 1])
     def kernel(
@@ -143,22 +140,9 @@ def mega_quant_kernel(*, H, QX=1):
                     )
                 )
                 f = Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)
-                am = fx.Int32(0)
-                for i in range_constexpr(8):
-                    am = fx.max(am, _abs_bits(f[i]))
-                for s in range_constexpr(4):
-                    am = fx.max(am, am.shuffle_xor(1 << s, 64))
-                scale = (am == 0).select(
-                    fx.Float32(1.0), _amax_floor(am) / fx.Float32(240.0)
-                )
-                inv = fx.Float32(1.0) / scale
-                q = Vec.from_elements(
-                    [
-                        _fp8x4_pack(*[fx.Float32(f[4 * h + i]) * inv for i in range(4)])
-                        for h in range(2)
-                    ],
-                    fx.Int32,
-                )
+                # 16 lanes x 8 columns: one 128-column group
+                words, scale = _quant_fp8([f[i] for i in range(8)], 16)
+                q = Vec.from_elements(words, fx.Int32)
                 buffer_store(
                     q, _rsrc(x8, fx.Int64(tokens) * fx.Int64(H)), u16 * fx.Int32(2)
                 )
@@ -167,60 +151,6 @@ def mega_quant_kernel(*, H, QX=1):
                     _rsrc(xs, fx.Int64(tokens) * fx.Int64(G * 4)),
                     t * fx.Int32(G) + c * fx.Int32(4) + lane // fx.Int32(16),
                     mask=lane % fx.Int32(16) == fx.Int32(0),
-                )
-
-    @flyc.kernel(name=f"a8w4_megamoe_quant_h{H}_xrow", known_block_size=[NT, 1, 1])
-    def kernel_row(
-        x: fx.Int64,
-        x8: fx.Int64,
-        xs: fx.Int64,
-        out: fx.Int64,
-        tokens: fx.Int32,
-        quant: fx.Int32,
-    ):
-        tx = fx.Int32(fx.thread_idx.x)
-        lane = tx % fx.Int32(64)
-        t = fx.Int32(fx.block_idx.x) * fx.Int32(NT // 64) + _u(tx // fx.Int32(64))
-        if t < tokens:
-            u16 = [
-                (t * fx.Int32(H) + fx.Int32(c * 512)) // fx.Int32(8) + lane
-                for c in range(CH)
-            ]
-            out_rs = _rsrc(out, fx.Int64(tokens) * fx.Int64(H * 2))
-            for c in range_constexpr(CH):
-                buffer_store(Vec.filled(4, 0, fx.Int32), out_rs, u16[c] * fx.Int32(4))
-            if quant != fx.Int32(0):
-                x_rs = _rsrc(x, fx.Int64(tokens) * fx.Int64(H * 2))
-                fs = []
-                am = fx.Int32(0)
-                for c in range_constexpr(CH):
-                    v = Vec(_ld(x_rs, u16[c] * fx.Int32(4), 4))
-                    f = Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)
-                    fc = [fx.Float32(f[i]) for i in range(8)]
-                    for e in fc:
-                        am = fx.max(am, _abs_bits(e))
-                    fs.append(fc)
-                for s in range_constexpr(6):
-                    am = fx.max(am, am.shuffle_xor(1 << s, 64))
-                scale = (am == 0).select(
-                    fx.Float32(1.0), _amax_floor(am) / fx.Float32(240.0)
-                )
-                inv = fx.Float32(1.0) / scale
-                x8_rs = _rsrc(x8, fx.Int64(tokens) * fx.Int64(H))
-                for c in range_constexpr(CH):
-                    q = Vec.from_elements(
-                        [
-                            _fp8x4_pack(*[fs[c][4 * h + i] * inv for i in range(4)])
-                            for h in range(2)
-                        ],
-                        fx.Int32,
-                    )
-                    buffer_store(q, x8_rs, u16[c] * fx.Int32(2))
-                buffer_store(
-                    scale,
-                    _rsrc(xs, fx.Int64(tokens) * fx.Int64(4)),
-                    t,
-                    mask=lane == fx.Int32(0),
                 )
 
     @flyc.jit
@@ -234,14 +164,9 @@ def mega_quant_kernel(*, H, QX=1):
         i32_grid: fx.Int32,
         stream: fx.Stream,
     ):
-        if const_expr(QX):
-            kernel(x, x8, xs, out, tokens, quant).launch(
-                grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream
-            )
-        else:
-            kernel_row(x, x8, xs, out, tokens, quant).launch(
-                grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream
-            )
+        kernel(x, x8, xs, out, tokens, quant).launch(
+            grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream
+        )
 
     return launch
 
@@ -255,9 +180,9 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
     """route_idx [T*TOPK]: rank of each route among this rank's routes to its global
     expert (a negative id is no route: padding, not counted, route_idx not written).
     Writes this rank's count row to every rank, waits for all rows, and fills
-    ``plan``, num_valid [1] (rows this rank receives, capped at s_cap) and status[1] (rows
-    needed). Zeroes this rank's arrived counters (before its count flag: no source adds to
-    them before it has seen the flag) and the mega kernel's ticket and done counters.
+    ``plan`` and num_valid [1] (rows this rank receives, capped at s_cap). Zeroes this
+    rank's arrived counters (before its count flag: no source adds to them before it has
+    seen the flag) and the mega kernel's ticket and done counters.
     ``E_LOCAL``: experts per rank; ``NPES``: ranks."""
     NT = 1024
     E_GLOBAL, CFLAG, _, ARRIVED = ws_layout(E_LOCAL, NPES)
@@ -289,7 +214,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
         ws: fx.Int64,
         ws_tab: fx.Int64,
         num_valid: fx.Int64,
-        status: fx.Int64,
+        calls: fx.Int64,
         sched: fx.Int64,
         plan: fx.Int64,
         num_routes: fx.Int32,
@@ -302,7 +227,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
         lds = lds_typed_ptr(lds_i32, T.i32)
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid % fx.Int32(64)
-        epoch = global_typed_ptr(status, T.i32)[fx.Int32(STATUS_EPOCH)] + fx.Int32(1)
+        epoch = global_typed_ptr(calls, T.i32)[fx.Int32(0)] + fx.Int32(1)
         sched_p = global_typed_ptr(sched, T.i32)
         plan_p = global_typed_ptr(plan, T.i32)
         ridx_p = global_typed_ptr(route_idx, T.i32)
@@ -432,7 +357,6 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
         if tid == fx.Int32(0):
             rows = lds[fx.Int32(L_BASE + E_GLOBAL) + me]
             _store(global_typed_ptr(num_valid, T.i32), fx.Int32(0), fx.min(rows, s_cap))
-            _store(global_typed_ptr(status, T.i32), fx.Int32(1), rows)
 
     @flyc.jit
     def launch(
@@ -441,7 +365,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
         ws: fx.Int64,
         ws_tab: fx.Int64,
         num_valid: fx.Int64,
-        status: fx.Int64,
+        calls: fx.Int64,
         sched: fx.Int64,
         plan: fx.Int64,
         num_routes: fx.Int32,
@@ -455,7 +379,7 @@ def mega_prep_kernel(*, E_LOCAL, NPES):
             ws,
             ws_tab,
             num_valid,
-            status,
+            calls,
             sched,
             plan,
             num_routes,
@@ -646,7 +570,7 @@ def mega_plan_kernel(*, E_LOCAL, NPES):
 
 def mega_finish_kernel(*, E_LOCAL, NPES):
     """After the mega kernel (same stream): tell every rank this rank's remote adds are
-    done, wait for all ranks, then advance the epoch (status[STATUS_EPOCH]).
+    done, wait for all ranks, then advance the epoch (calls[0]; large_M's too).
     ``E_LOCAL``: experts per rank, ``NPES``: ranks (the workspace layout)."""
     _, _, FFLAG, _ = ws_layout(E_LOCAL, NPES)
 
@@ -654,10 +578,10 @@ def mega_finish_kernel(*, E_LOCAL, NPES):
         name=f"a8w4_megamoe_finish_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
         known_block_size=[64, 1, 1],
     )
-    def kernel(ws: fx.Int64, ws_tab: fx.Int64, status: fx.Int64, me: fx.Int32):
+    def kernel(ws: fx.Int64, ws_tab: fx.Int64, calls: fx.Int64, me: fx.Int32):
         tid = fx.Int32(fx.thread_idx.x)
-        status_p = global_typed_ptr(status, T.i32)
-        epoch = status_p[fx.Int32(STATUS_EPOCH)] + fx.Int32(1)
+        calls_p = global_typed_ptr(calls, T.i32)
+        epoch = calls_p[fx.Int32(0)] + fx.Int32(1)
         if tid < fx.Int32(NPES):
             tab = global_typed_ptr(ws_tab, T.i64, align=8)
             _sys_store_at(
@@ -668,17 +592,17 @@ def mega_finish_kernel(*, E_LOCAL, NPES):
                 fx.Int64(ws) + fx.Int64((fx.Int32(FFLAG) + tid) * fx.Int32(4)), epoch
             )
         if tid == fx.Int32(0):  # one wave: every lane's wait is over
-            _store(status_p, fx.Int32(STATUS_EPOCH), epoch)
+            _store(calls_p, fx.Int32(0), epoch)
 
     @flyc.jit
     def launch(
         ws: fx.Int64,
         ws_tab: fx.Int64,
-        status: fx.Int64,
+        calls: fx.Int64,
         me: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(ws, ws_tab, status, me).launch(
+        kernel(ws, ws_tab, calls, me).launch(
             grid=(1, 1, 1), block=(64, 1, 1), stream=stream
         )
 

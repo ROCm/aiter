@@ -28,7 +28,7 @@ order:
 
 - sglang: decode steps on small_M, extend steps on large_M (what sglang runs)
 - main128+large: decode steps on the main path at the decode capacity (sglang before
-  the small kernel; what a8w8's small_M runs), extend steps on large_M
+  the small kernel), extend steps on large_M
 - small+main: decode steps on small_M, extend steps on the main path
 - main: every step on the main path (neither small_M nor large_M)
 - large: every step on large_M (sglang without a decode capacity)
@@ -256,8 +256,8 @@ def _bench(rank, args):
 
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
-    weights, _ = _make_weights(rank, args.quant)
-    weights = MegaMoEGfx942.prepare_weights(*weights, quant=args.quant)
+    weights, _ = _make_weights(rank)
+    weights = MegaMoEGfx942.prepare_weights(*weights)
     copies = [weights] + [
         tuple(t.clone() for t in weights) for _ in range(args.copies - 1)
     ]
@@ -276,7 +276,6 @@ def _bench(rank, args):
             w2=weights[2],
             w2_scale=weights[3],
             max_tok_per_rank=mtpr,
-            quant=args.quant,
             swiglu_limit=SWIGLU_LIMIT,
             small_m_mtprs=(args.decode_mtpr,),
             small_m_enabled=small,
@@ -529,8 +528,7 @@ def _tune_report(args, cases, times, paths, policy):
         cost[name] = [ti[p] for ti, p in zip(timed, picks)]
     log = aiter.logger.info
     log(
-        "MegaMoEGfx942 %s %s over %d ranks, %s routing, us per layer (markdown):\n%s",
-        args.quant,
+        "MegaMoEGfx942 %s over %d ranks, %s routing, us per layer (markdown):\n%s",
         args.model,
         WORLD,
         args.routing,
@@ -544,7 +542,7 @@ def _tune_report(args, cases, times, paths, policy):
         policy,
         100 * (totals["measured"] / totals["best"] - 1),
     )
-    key = (device_cus(), WORLD, H, I, E // WORLD, TOPK, args.quant)
+    key = (device_cus(), WORLD, H, I, E // WORLD, TOPK)
     log("routes.py _TUNED row:\n    %s: %s,", key, fitted)
 
 
@@ -559,7 +557,7 @@ def _report(args, steps, calls, times):
         df.to_csv(args.csv, index=False)
     kinds = pd.Series([k for k, _, _ in steps]).value_counts()
     log = aiter.logger.info
-    title = f"MegaMoEGfx942 {args.quant} in sglang's steps " + (
+    title = "MegaMoEGfx942 in sglang's steps " + (
         f"(trace {args.trace})" if args.trace else "(synthetic)"
     )
     log(
@@ -588,9 +586,6 @@ def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="MegaMoEGfx942 in sglang's steps on 8 GPUs",
-    )
-    parser.add_argument(
-        "-q", "--quant", choices=["a8w4", "a8w8"], default="a8w4", help="experts"
     )
     parser.add_argument(
         "-w", "--world", type=int, choices=[4, 8], default=8, help="EP ranks (GPUs)"
@@ -689,7 +684,7 @@ def main():
         )
     if args.tune and args.trace:
         parser.error("--tune times synthetic --cases, not a --trace")
-    reason = _skip_reason(args.quant, args.model)
+    reason = _skip_reason(args.model)
     if reason:
         aiter.logger.warning("bench_mega_moe_gfx942 skipped: %s", reason)
         return

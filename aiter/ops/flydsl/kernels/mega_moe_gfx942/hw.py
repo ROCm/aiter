@@ -9,7 +9,9 @@ GPU: with fewer free CUs they deadlock instead of slowing down.
 
 import inspect
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
@@ -72,18 +74,81 @@ def _opaque_tx(tx):
     )
 
 
-def _kernarg_order(fn, names64, names32, namesf):
-    """``fn`` (a kernel body, before ``flyc.kernel``) as it is, once its parameters are
-    ``names64`` (fx.Int64), ``names32`` (fx.Int32) and ``namesf`` (fx.Float32) in this
-    order: the kernels' ``reload`` reads the args back by these positions in the kernarg
-    segment, so two args swapped in the signature alone would compile and read the
-    wrong buffer."""
-    want = (
-        [(n, fx.Int64) for n in names64]
-        + [(n, fx.Int32) for n in names32]
-        + [(n, fx.Float32) for n in namesf]
+def _with_params(fn, params):
+    """``fn`` (taking keyword arguments) with the signature of ``params``: FlyDSL takes a
+    kernel's or a launcher's parameters, their types and their kernarg order from its
+    signature, and passes them by keyword."""
+    fn.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter(n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=t)
+            for n, t in params
+        ]
     )
-    got = [(n, p.annotation) for n, p in inspect.signature(fn).parameters.items()]
-    if got != want:
-        raise AssertionError(f"kernel args {got}: reload() reads {want}")
     return fn
+
+
+def kernel_launcher(params, body, *, name, threads, grid=None, attrs=None):
+    """The FlyDSL kernel ``name`` over ``params`` ((name, fx type) pairs, in kernarg
+    order) that runs ``body(**args)`` on workgroups of ``threads`` threads -> its
+    launcher, which takes the kernel's arguments, then (``grid`` None) the grid as an
+    i32 and the stream. ``attrs``: the kernel call's value_attrs."""
+    kernel = flyc.kernel(name=name, known_block_size=[threads, 1, 1])(
+        _with_params(body, params)
+    )
+    names = [n for n, _ in params]
+    kw = {"value_attrs": attrs} if attrs else {}
+    if grid is None:
+
+        def launch(**a):
+            kernel(*[a[n] for n in names], **kw).launch(
+                grid=(fx.Int64(a["i32_grid"]), 1, 1),
+                block=(threads, 1, 1),
+                stream=a["stream"],
+            )
+
+        params = params + [("i32_grid", fx.Int32)]
+    else:
+
+        def launch(**a):
+            kernel(*[a[n] for n in names], **kw).launch(
+                grid=(grid, 1, 1), block=(threads, 1, 1), stream=a["stream"]
+            )
+
+    return flyc.jit(_with_params(launch, params + [("stream", fx.Stream)]))
+
+
+def reload_kernargs(params, like=None):
+    """The kernel's arguments ``params`` (as ``kernel_launcher`` took them) read again from
+    the kernarg segment through an opaque base -> {name: value}: with loop-invariant
+    arguments LLVM hoists every task kind's address math out of a persistent kernel's
+    task loop and runs out of registers. A pointer argument takes the type of its value
+    in ``like``."""
+    # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a kernel
+    # argument. Passing the args themselves raises the main kernel's SGPR spills from 9
+    # to 151 and its VGPRs from 239 to 250 (gfx942 compile-only, every config).
+    ptr4 = ir.Type.parse("!llvm.ptr<4>")
+    seg = llvm.call_intrinsic(ptr4, "llvm.amdgcn.kernarg.segment.ptr", [], [], [])
+    base = fx.Int64(
+        llvm.inline_asm(
+            T.i64,
+            [llvm.ptrtoint(T.i64, seg)],
+            "s_mov_b64 $0, $1",
+            "=s,s",
+            has_side_effects=True,
+        )
+    )
+    args, off = {}, 0
+    for name, ty in params:
+        size = 8 if ty in (fx.Int64, fx.Pointer) else 4
+        off = -(-off // size) * size
+        raw = llvm.LoadOp(
+            T.i64 if size == 8 else (T.f32 if ty is fx.Float32 else T.i32),
+            llvm.inttoptr(ptr4, (base + fx.Int64(off)).ir_value()),
+            alignment=size,
+        ).result
+        if ty is fx.Pointer:
+            args[name] = fx.inttoptr(like[name].type, fx.Int64(raw))
+        else:
+            args[name] = ty(raw)
+        off += size
+    return args

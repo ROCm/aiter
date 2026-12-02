@@ -19,34 +19,35 @@ Only GateUp(b, 0) waits for arrived[b]: it copies block b's A scales into the [K
 scaled[b], which the block's other GateUp tiles wait for.
 """
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from ..atomic import _atomic_add_at, _atomic_load_at, _home_queue, _latomic_add
+from ..atomic import (
+    _atomic_add_at,
+    _atomic_load_at,
+    _home_queue,
+    _latomic_add,
+    lane0_add,
+    spin_ge,
+)
 from ..host import launcher
-from ..hw import _readlane
+from ..hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
 from ..hw import _u as _uniform
 from .comm import SCHED_EXPECTED, layout, row_bits
 from .down import down_task_emitter
-from .gateup import (
-    OOB_OFFSET,
-    SORT_BLOCK_M,
-    gateup_task_emitter,
-)
+from .gateup import gateup_task_emitter
+from .kloop import OOB_OFFSET, SORT_BLOCK_M, SharedTiles
 from .util import (
     _load_i32,
     _rsrc_of,
     buffer_load,
     buffer_rsrc_at,
     buffer_store,
-    spin_wait_ge,
 )
 
 # Routes per producer wave between two signals.
@@ -55,6 +56,39 @@ CHUNK = 8
 P2P_AUX = 19
 # Task queues: one per XCD (two per XCD on MI308X's 4, see atomic._home_queue).
 QUEUES = 8
+# The mega kernel's arguments, in kernarg order.
+PARAMS = [
+    (n, fx.Pointer)
+    for n in (
+        "pRecvA",
+        "pW1",
+        "pA2",
+        "pA2Scale",
+        "pRecvScale",
+        "pW1Scale",
+        "pGuIds",
+        "pW2",
+        "pW2Scale",
+        "pDownIds",
+        "pRecvW",
+        "pOutTable",
+        "pExpertIds",
+        "pNumValid",
+        "pSched",
+        "pWs",
+        "pX",
+        "pXScale",
+        "pTopkW",
+        "pSendRoute",
+        "pSendInfo",
+        "pPeerA",
+        "pPeerScale",
+        "pPeerIds",
+        "pPeerW",
+        "pPeerWs",
+        "pRecvScaleT",
+    )
+] + [(n, fx.Int32) for n in ("num_routes", "num_tokens", "me", "num_blocks")]
 
 
 def compile_ep_mega(
@@ -66,7 +100,6 @@ def compile_ep_mega(
     producers,
     lag,
     swiglu_limit=0.0,
-    wq="fp8",
     *,
     xcds,
     npes,
@@ -87,7 +120,6 @@ def compile_ep_mega(
     pRecvScaleT [K/128, rows], so that a K block's scale load of 16 rows touches one cache line instead of 16.
     GateUp and Down skip the MFMAs of a block's 64-row packets past its valid rows (see the emitters).
     swiglu_limit > 0: the GateUp activation clamps gate and up (see gateup_task_emitter).
-    wq: "fp8" weights, or "fp4": a8w4's prepare_weights (fd2) output, decoded to FP8 in the loaders.
     topk need not be a power of two: the producers then divide a route index by it instead of shifting (likewise
     a global expert id by e_local).
     """
@@ -97,10 +129,10 @@ def compile_ep_mega(
     info_row_bits = row_bits(npes * e_local, wide)
     ARRIVED = layout(e_local, npes)["ARRIVED"]
     KB = H // 128
-    gateup = gateup_task_emitter(I, H, topk, e_local, float(swiglu_limit), wq, wide)
-    down = down_task_emitter(H, I, topk, e_local, token_shift, wq, wide)
+    gateup = gateup_task_emitter(I, H, topk, e_local, float(swiglu_limit), wide)
+    down = down_task_emitter(H, I, topk, e_local, token_shift, wide)
     # Closures must hold the emitters themselves: FlyDSL's cache key only recurses into callable closure values.
-    emit_gateup, emit_down, SharedTiles = gateup.emit, down.emit, gateup.SharedTiles
+    emit_gateup, emit_down = gateup.emit, down.emit
     NG, ND = gateup.n_tiles, down.n_tiles
     unit = NG + ND
     topk_shift = topk.bit_length() - 1
@@ -117,53 +149,22 @@ def compile_ep_mega(
     # Blocks of a queue go in pairs.
     pair = 2
 
-    @flyc.kernel(known_block_size=[512, 1, 1])
-    def mega_kernel(
-        pRecvA: fx.Pointer,
-        pW1: fx.Pointer,
-        pA2: fx.Pointer,
-        pA2Scale: fx.Pointer,
-        pRecvScale: fx.Pointer,
-        pW1Scale: fx.Pointer,
-        pGuIds: fx.Pointer,
-        pW2: fx.Pointer,
-        pW2Scale: fx.Pointer,
-        pDownIds: fx.Pointer,
-        pRecvW: fx.Pointer,
-        pOutTable: fx.Pointer,
-        pExpertIds: fx.Pointer,
-        pNumValid: fx.Pointer,
-        pSched: fx.Pointer,
-        pWs: fx.Pointer,
-        pX: fx.Pointer,
-        pXScale: fx.Pointer,
-        pTopkW: fx.Pointer,
-        pSendRoute: fx.Pointer,
-        pSendInfo: fx.Pointer,
-        pPeerA: fx.Pointer,
-        pPeerScale: fx.Pointer,
-        pPeerIds: fx.Pointer,
-        pPeerW: fx.Pointer,
-        pPeerWs: fx.Pointer,
-        pRecvScaleT: fx.Pointer,
-        num_routes: fx.Int32,
-        num_tokens: fx.Int32,
-        me: fx.Int32,
-        num_blocks: fx.Int32,
-    ):
+    def mega_kernel(**args):
+        # this task's arguments: re-read from the kernarg segment before every task
+        a = dict(args)
         tid = fx.thread_idx.x
         lane = tid % 64
         wave = _uniform(tid // 64)
         lds = fx.SharedAllocator().allocate(SharedTiles).peek()
-        sched = fx.Int64(fx.ptrtoint(pSched))
-        rows_cap = num_blocks * SORT_BLOCK_M
+        sched = fx.Int64(fx.ptrtoint(a["pSched"]))
+        rows_cap = a["num_blocks"] * SORT_BLOCK_M
 
         def ticket_slot(index):
             return fx.make_view(lds.ab.ptr + index, fx.make_layout(1, 1))
 
-        valid_rows = _uniform(_load_i32(_rsrc_of(pNumValid, 4), 0))
+        valid_rows = _uniform(_load_i32(_rsrc_of(a["pNumValid"], 4), 0))
         blocks = (valid_rows + (SORT_BLOCK_M - 1)) // SORT_BLOCK_M
-        blocks = (blocks < num_blocks).select(blocks, num_blocks)
+        blocks = (blocks < a["num_blocks"]).select(blocks, a["num_blocks"])
 
         def queue_layout(queue):
             """(first block, block stride, blocks) of a queue."""
@@ -174,25 +175,6 @@ def compile_ep_mega(
             return queue_producers + unit * pair * (
                 (queue_layout(queue)[2] + (pair - 1)) // pair
             )
-
-        def lane0_add(addr, value):
-            """Atomic add by lane 0 only; the old value in lane 0. The address goes through an opaque VGPR zero: at a
-            uniform address LLVM's atomic optimizer sums the lanes in a 64-step loop and reads the result back at
-            once (to broadcast it), so a prefetched ticket could not be left in flight.
-            """
-            taken = fx.Int32(0)
-            if lane == 0:
-                # Raw asm: FlyDSL 0.5.3 has no stable opaque value. With a plain zero the kernel has 37 more
-                # instructions (gfx942 compile-only probe, wq fp4).
-                lane_zero = fx.Int32(
-                    llvm.inline_asm(
-                        T.i32, [], "v_mov_b32 $0, 0", "=v", has_side_effects=True
-                    )
-                )
-                taken = _atomic_add_at(
-                    fx.Int64(addr) + fx.Int64(lane_zero), value, "agent-one-as"
-                )
-            return taken
 
         def take_ticket(after_task=False, prefetched=None):
             """(queue, ticket) of this workgroup's next task; ticket -1 when every queue is empty.
@@ -237,7 +219,9 @@ def compile_ep_mega(
                     while (got < 0) & (tries < queues):
                         cand = (home + tries) & (queues - 1)
                         if ((mask >> cand) & 1) != 0:
-                            taken = _uniform(lane0_add(sched + fx.Int64(cand * 4), 1))
+                            taken = _uniform(
+                                lane0_add(lane, sched + fx.Int64(cand * 4), 1)
+                            )
                             got = (taken < queue_tasks(cand)).select(
                                 taken, fx.Int32(-1)
                             )
@@ -253,18 +237,19 @@ def compile_ep_mega(
             return queue, ticket
 
         def produce(index):
-            x_rsrc = _rsrc_of(pX, num_tokens * H)
-            xs_rsrc = _rsrc_of(pXScale, num_tokens * (scale_lanes * 16))
-            w_rsrc = _rsrc_of(pTopkW, num_routes * 4)
-            route_rsrc = _rsrc_of(pSendRoute, num_routes * 4)
-            info_rsrc = _rsrc_of(pSendInfo, num_routes * 4)
+            num_routes = a["num_routes"]
+            x_rsrc = _rsrc_of(a["pX"], a["num_tokens"] * H)
+            xs_rsrc = _rsrc_of(a["pXScale"], a["num_tokens"] * (scale_lanes * 16))
+            w_rsrc = _rsrc_of(a["pTopkW"], num_routes * 4)
+            route_rsrc = _rsrc_of(a["pSendRoute"], num_routes * 4)
+            info_rsrc = _rsrc_of(a["pSendInfo"], num_routes * 4)
             oob = fx.Int32(OOB_OFFSET)
             scale_lane = lane < scale_lanes
             # Lane r < npes holds the (lo, hi) halves of rank r's buffer bases.
             peer_lane = (lane & (npes - 1)) * 8
             bases = []
-            for table in (pPeerA, pPeerScale, pPeerIds, pPeerW, pPeerWs):
-                table_rsrc = _rsrc_of(table, npes * 8)
+            for table in ("pPeerA", "pPeerScale", "pPeerIds", "pPeerW", "pPeerWs"):
+                table_rsrc = _rsrc_of(a[table], npes * 8)
                 bases.append(
                     (
                         _load_i32(table_rsrc, peer_lane),
@@ -387,7 +372,7 @@ def compile_ep_mega(
                         aux=P2P_AUX,
                     )
                     row_off = (ok & (lane == 0)).select(row * 4, oob)
-                    down_id = (me << token_shift | token) | (slot << 24)
+                    down_id = (a["me"] << token_shift | token) | (slot << 24)
                     buffer_store(
                         down_id.ir_value(),
                         peer_rsrc(2, dest, rows_cap * 4),
@@ -425,7 +410,7 @@ def compile_ep_mega(
                 taken = fx.Int32(-1)
                 if wave == 0:
                     # Read back only at the next take_ticket: the epilogue's own loads retire it on the way.
-                    taken = lane0_add(queue_addr, 1)
+                    taken = lane0_add(lane, queue_addr, 1)
                 holder.append(taken)
 
             return hook, holder
@@ -447,8 +432,8 @@ def compile_ep_mega(
                     has_side_effects=True,
                 )
             )
-            src = _rsrc_of(pRecvScale, rows * (KB * 4))
-            dst = _rsrc_of(pRecvScaleT, rows * (KB * 4))
+            src = _rsrc_of(a["pRecvScale"], rows * (KB * 4))
+            dst = _rsrc_of(a["pRecvScaleT"], rows * (KB * 4))
             row = tid % SORT_BLOCK_M
             half = _uniform(tid // SORT_BLOCK_M)
             sorted_row = block * SORT_BLOCK_M + row
@@ -470,63 +455,68 @@ def compile_ep_mega(
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if wave == 0:
-                lane0_add(flag, 1)
+                lane0_add(lane, flag, 1)
 
         def gateup_task(block, tile, expert):
+            num_blocks = a["num_blocks"]
             # Only this block's routes: about two sources' worth, not the whole expert.
             expected = _uniform(
                 _load_i32(
-                    _rsrc_of(pSched, (SCHED_EXPECTED + 2 * num_blocks) * 4),
+                    _rsrc_of(a["pSched"], (SCHED_EXPECTED + 2 * num_blocks) * 4),
                     (SCHED_EXPECTED + block) * 4,
                 )
             )
-            arrived = fx.Int64(fx.ptrtoint(pWs)) + fx.Int64((ARRIVED + block) * 4)
+            arrived = fx.Int64(fx.ptrtoint(a["pWs"])) + fx.Int64((ARRIVED + block) * 4)
             scaled = sched + fx.Int64((SCHED_EXPECTED + 2 * num_blocks + block) * 4)
             if wave == 0:
                 # scaled[b] is set after arrived[b] was complete.
                 if tile == 0:
-                    spin_wait_ge(arrived, expected, "one-as")
+                    spin_ge(arrived, expected, "one-as")
                 else:
-                    spin_wait_ge(scaled, 1, "agent-one-as")
+                    spin_ge(scaled, 1, "agent-one-as")
             gpu.barrier()
             if tile == 0:
                 transpose_block_scales(block, expected, scaled)
             hook, holder = prefetch_hook()
             emit_gateup(
                 lds,
-                pRecvA,
-                pW1,
-                pA2,
-                pA2Scale,
-                pRecvScaleT,
-                pW1Scale,
-                pGuIds,
+                a["pRecvA"],
+                a["pW1"],
+                a["pA2"],
+                a["pA2Scale"],
+                a["pRecvScaleT"],
+                a["pW1Scale"],
+                a["pGuIds"],
                 rows_cap,
                 num_blocks,
-                True,
-                lambda: (block, tile, expert),
-                tid=tid,
-                epilog_hook=hook,
-                rows=expected,
+                block,
+                tile,
+                expert,
+                tid,
+                hook,
+                expected,
             )
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if wave == 0:
                 lane0_add(
-                    sched + fx.Int64((SCHED_EXPECTED + num_blocks + block) * 4), 1
+                    lane,
+                    sched + fx.Int64((SCHED_EXPECTED + num_blocks + block) * 4),
+                    1,
                 )
             return holder[0]
 
         def down_task(block, tile, expert):
+            num_blocks = a["num_blocks"]
             # issued before the wait, which hides its latency
             rows = _uniform(
                 _load_i32(
-                    _rsrc_of(pSched, (SCHED_EXPECTED + 2 * num_blocks) * 4),
+                    _rsrc_of(a["pSched"], (SCHED_EXPECTED + 2 * num_blocks) * 4),
                     (SCHED_EXPECTED + block) * 4,
                 )
             )
             if wave == 0:
-                spin_wait_ge(
+                spin_ge(
                     sched + fx.Int64((SCHED_EXPECTED + num_blocks + block) * 4),
                     NG,
                     "agent-one-as",
@@ -535,20 +525,21 @@ def compile_ep_mega(
             hook, holder = prefetch_hook()
             emit_down(
                 lds,
-                pA2,
-                pW2,
-                pOutTable,
-                pA2Scale,
-                pW2Scale,
-                pDownIds,
-                pRecvW,
+                a["pA2"],
+                a["pW2"],
+                a["pOutTable"],
+                a["pA2Scale"],
+                a["pW2Scale"],
+                a["pDownIds"],
+                a["pRecvW"],
                 npes << token_shift,
                 num_blocks,
-                True,
-                lambda: (block, tile, expert),
-                tid=tid,
-                epilog_hook=hook,
-                rows=rows,
+                block,
+                tile,
+                expert,
+                tid,
+                hook,
+                rows,
             )
             return holder[0]
 
@@ -595,7 +586,9 @@ def compile_ep_mega(
                 # An odd last block leaves its pair partner's tasks empty.
                 if local < own:
                     expert = _uniform(
-                        _load_i32(_rsrc_of(pExpertIds, num_blocks * 4), block * 4)
+                        _load_i32(
+                            _rsrc_of(a["pExpertIds"], a["num_blocks"] * 4), block * 4
+                        )
                     )
                     if is_gateup:
                         next_ticket = gateup_task(block, tile, expert)
@@ -603,217 +596,45 @@ def compile_ep_mega(
                         next_ticket = down_task(block, tile, expert)
             return next_ticket
 
-        kernel_pointers = (
-            pRecvA,
-            pW1,
-            pA2,
-            pA2Scale,
-            pRecvScale,
-            pW1Scale,
-            pGuIds,
-            pW2,
-            pW2Scale,
-            pDownIds,
-            pRecvW,
-            pOutTable,
-            pExpertIds,
-            pNumValid,
-            pSched,
-            pWs,
-            pX,
-            pXScale,
-            pTopkW,
-            pSendRoute,
-            pSendInfo,
-            pPeerA,
-            pPeerScale,
-            pPeerIds,
-            pPeerW,
-            pPeerWs,
-            pRecvScaleT,
-        )
-
-        def reload_args():
-            """Kernel arguments and thread id read again through values LLVM cannot see through."""
-            # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a kernel argument or an opaque
-            # value. With the plain arguments LLVM hoists every task kind's address math out of the task loop: VGPR
-            # spills 2 -> 26 (wq fp8: 5 -> 41) and SGPR spills 56 -> 252 (44 -> 205; gfx942 compile-only probe).
-            ptr4 = ir.Type.parse("!llvm.ptr<4>")
-            segment = llvm.call_intrinsic(
-                ptr4, "llvm.amdgcn.kernarg.segment.ptr", [], [], []
-            )
-            base = fx.Int64(
-                llvm.inline_asm(
-                    T.i64,
-                    [llvm.ptrtoint(T.i64, segment)],
-                    "s_mov_b64 $0, $1",
-                    "=s,s",
-                    has_side_effects=True,
-                )
-            )
-
-            def load(offset, ty, align):
-                return llvm.LoadOp(
-                    ty, llvm.inttoptr(ptr4, (base + offset).ir_value()), alignment=align
-                ).result
-
-            # Pointers are 8-byte kernel arguments, the i32 scalars follow them.
-            values = [
-                fx.inttoptr(p.type, fx.Int64(load(8 * i, T.i64, 8)))
-                for i, p in enumerate(kernel_pointers)
-            ]
-            values += [
-                fx.Int32(load(8 * len(kernel_pointers) + 4 * j, T.i32, 4))
-                for j in range(4)
-            ]
-            thread = fx.Int32(fx.thread_idx.x).ir_value()
-            values.append(
-                fx.Int32(
-                    llvm.inline_asm(
-                        T.i32,
-                        [thread],
-                        "v_mov_b32 $0, $1",
-                        "=v,v",
-                        has_side_effects=True,
-                    )
-                )
-            )
-            return values
-
-        def rebind(values):
-            nonlocal pRecvA, pW1, pA2, pA2Scale, pRecvScale, pW1Scale, pGuIds, pW2, pW2Scale, pDownIds, pRecvW
-            nonlocal pOutTable, pExpertIds, pNumValid, pSched, pWs, pX, pXScale, pTopkW, pSendRoute
-            nonlocal pSendInfo, pPeerA, pPeerScale, pPeerIds, pPeerW, pPeerWs, pRecvScaleT, num_routes, num_tokens
-            nonlocal me, num_blocks, tid, lane, wave, sched, rows_cap
-            (
-                pRecvA,
-                pW1,
-                pA2,
-                pA2Scale,
-                pRecvScale,
-                pW1Scale,
-                pGuIds,
-                pW2,
-                pW2Scale,
-                pDownIds,
-                pRecvW,
-                pOutTable,
-                pExpertIds,
-                pNumValid,
-                pSched,
-                pWs,
-                pX,
-                pXScale,
-                pTopkW,
-                pSendRoute,
-                pSendInfo,
-                pPeerA,
-                pPeerScale,
-                pPeerIds,
-                pPeerW,
-                pPeerWs,
-                pRecvScaleT,
-                num_routes,
-                num_tokens,
-                me,
-                num_blocks,
-                tid,
-            ) = values
-            lane = tid % 64
-            wave = _uniform(tid // 64)
-            sched = fx.Int64(fx.ptrtoint(pSched))
-            rows_cap = num_blocks * SORT_BLOCK_M
+        def rebind():
+            """Re-read the arguments and the thread id through values LLVM cannot see through: with the plain
+            arguments LLVM hoists every task kind's address math out of the task loop (VGPR spills 2 -> 26, SGPR
+            spills 56 -> 252; gfx942 compile-only probe)."""
+            nonlocal tid, lane, wave, sched, rows_cap
+            a.update(reload_kernargs(PARAMS, like=args))
+            tid, lane, wave = _opaque_tx(fx.Int32(fx.thread_idx.x))
+            sched = fx.Int64(fx.ptrtoint(a["pSched"]))
+            rows_cap = a["num_blocks"] * SORT_BLOCK_M
 
         # A workgroup takes its next ticket in the epilogue of its task, when that task waits for nothing more: a
         # task still only waits for tickets that running workgroups hold (or for producers, which never wait), and
         # the ticket's atomic latency hides under the epilogue.
         queue, ticket = take_ticket()
         while ticket >= 0:
-            # Every task re-reads the arguments: with loop-invariant ones LLVM hoists all task kinds' address math
-            # out of the loop and runs out of registers.
-            rebind(reload_args())
+            rebind()
             next_ticket = run_task(queue, ticket)
             queue, ticket = take_ticket(True, next_ticket)
 
-    @flyc.jit
-    def launch(
-        pRecvA: fx.Pointer,
-        pW1: fx.Pointer,
-        pA2: fx.Pointer,
-        pA2Scale: fx.Pointer,
-        pRecvScale: fx.Pointer,
-        pW1Scale: fx.Pointer,
-        pGuIds: fx.Pointer,
-        pW2: fx.Pointer,
-        pW2Scale: fx.Pointer,
-        pDownIds: fx.Pointer,
-        pRecvW: fx.Pointer,
-        pOutTable: fx.Pointer,
-        pExpertIds: fx.Pointer,
-        pNumValid: fx.Pointer,
-        pSched: fx.Pointer,
-        pWs: fx.Pointer,
-        pX: fx.Pointer,
-        pXScale: fx.Pointer,
-        pTopkW: fx.Pointer,
-        pSendRoute: fx.Pointer,
-        pSendInfo: fx.Pointer,
-        pPeerA: fx.Pointer,
-        pPeerScale: fx.Pointer,
-        pPeerIds: fx.Pointer,
-        pPeerW: fx.Pointer,
-        pPeerWs: fx.Pointer,
-        pRecvScaleT: fx.Pointer,
-        num_routes: fx.Int32,
-        num_tokens: fx.Int32,
-        me: fx.Int32,
-        num_blocks: fx.Int32,
-        num_workgroups: fx.Int32,
-        stream: fx.Stream,
-    ):
-        mega_kernel(
-            pRecvA,
-            pW1,
-            pA2,
-            pA2Scale,
-            pRecvScale,
-            pW1Scale,
-            pGuIds,
-            pW2,
-            pW2Scale,
-            pDownIds,
-            pRecvW,
-            pOutTable,
-            pExpertIds,
-            pNumValid,
-            pSched,
-            pWs,
-            pX,
-            pXScale,
-            pTopkW,
-            pSendRoute,
-            pSendInfo,
-            pPeerA,
-            pPeerScale,
-            pPeerIds,
-            pPeerW,
-            pPeerWs,
-            pRecvScaleT,
-            num_routes,
-            num_tokens,
-            me,
-            num_blocks,
-            # No packed FP32 VALU: without it LLVM packs the FP32 math into 421
-            # v_pk_{mul,fma,add}_f32 (with 491 more v_mov_b32 and 51 more s_nop around
-            # them), and the kernel takes 5.5% longer at 512 and 2048 tokens per rank
-            # and 2.2% at 8192 (MI308X, EP4 DeepSeek-V4.1-Flash a8w4, wq fp4,
-            # bench_mega_moe_gfx942.py, three runs each). FlyDSL 0.5.3 has no public
-            # target-feature option (no compile hint carries one): llvm.passthrough
-            # forwards the LLVM function attribute.
-            value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
-        ).launch(grid=(num_workgroups, 1, 1), block=(512, 1, 1), stream=stream)
-
-    return launch
+    return kernel_launcher(
+        PARAMS,
+        mega_kernel,
+        name=(
+            f"a8w4_megamoe_large_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
+            f"_p{producers}_l{lag}"
+            + (f"_lim{swiglu_limit:g}".replace(".", "p") if swiglu_limit else "")
+            + f"_x{xcds}_n{npes}"
+            + ("_wide" if wide else "")
+        ),
+        threads=512,
+        # No packed FP32 VALU: without it LLVM packs the FP32 math into 421
+        # v_pk_{mul,fma,add}_f32 (with 491 more v_mov_b32 and 51 more s_nop around
+        # them), and the kernel takes 5.5% longer at 512 and 2048 tokens per rank
+        # and 2.2% at 8192 (MI308X, EP4 DeepSeek-V4.1-Flash a8w4, wq fp4,
+        # bench_mega_moe_gfx942.py, three runs each). FlyDSL 0.5.3 has no public
+        # target-feature option (no compile hint carries one): llvm.passthrough
+        # forwards the LLVM function attribute.
+        attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
+    )
 
 
 def mega_grid(op, producers):
@@ -836,7 +657,6 @@ def ep_mega(op, x_fp8, x_scale, topk_w, producers, lag):
         producers=producers,
         lag=lag,
         swiglu_limit=op.swiglu_limit,
-        wq=op.wq,
         xcds=op.xcds,
         npes=op.world,
         wide=op.wide,

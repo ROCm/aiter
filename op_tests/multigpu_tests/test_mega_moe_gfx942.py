@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEGfx942 (the gfx942 EP4 / EP8 a8w4 / a8w8 MegaMoE) accuracy and performance on 8
-(or, with ``--world 4``, 4) GPUs.
+"""MegaMoEGfx942 (the gfx942 EP4 / EP8 a8w4 MegaMoE) accuracy and performance on 8 (or,
+with ``--world 4``, 4) GPUs.
 
 The layer is DeepSeek-V4-Flash's MoE: H 4096, I 2048, 256 experts (32 per rank, 64 on 4
 ranks), top-6, silu with swiglu_limit 10. Every output is checked against an fp32 reference
 with the clamp. The test's instance with large_M also holds the main path, on the same
-buffers (``set_large_m_enabled`` picks one per call), and small_M (the small kernel for
-a8w4, the main path at the small-input capacity for a8w8): each case runs the paths in
-turn on it, so every path starts on buffers another one wrote. "alone" is the main path
-of an instance built without large_M.
-``--quant a8w8`` runs the layer on FP8 128x128 block-scale experts instead of MXFP4
-ones; some of their blocks have scale 0 over non-zero bytes (they must contribute
-nothing).
+buffers (``set_large_m_enabled`` picks one per call), and small_M: each case runs the
+paths in turn on it, so every path starts on buffers another one wrote. "alone" is the
+main path of an instance built without large_M.
 ``--model`` takes another model's MoE layer over the ranks (``MODELS``):
 DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6, silu with swiglu_limit 10) or
 MiMo-V2.6-Flash (H 4096, I 2048, 256 experts, top-8, silu). A layer that ``eligible()``
@@ -29,8 +25,7 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
   large_M above). The ranks hold different token
   counts, one rank holds none, and some rows are padding (every id == experts, as
   sglang marks them, or -1) or have invalid slots (-1, experts, +-2^32: the ids are
-  int64, torch.topk's dtype). One row's x holds a NaN: its output must not be finite,
-  except on large_M's ``forward``, whose x quant (aiter's per_1x128) drops a NaN.
+  int64, torch.topk's dtype). One row's x holds a NaN: its output must not be finite.
 - test_mega_moe_gfx942_capacity: every rank brings max_tok_per_rank rows. With
   "all_to_one" routing every route of every rank goes to rank 0, which must receive
   all of them (WORLD x the uniform average). At max_tok_per_rank 16384 on 8 ranks its
@@ -55,13 +50,12 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
 - test_eligible_bounds: the expert counts, top-k and activation ``eligible()`` takes.
 
 The test spawns its 8 processes (``--world 4``: 4, on GPUs 0-3 of HIP_VISIBLE_DEVICES),
-once per configuration: ``--world``, ``--quant``, ``--model`` and ``--redundant`` each
-take a list.
+once per configuration: ``--world``, ``--model`` and ``--redundant`` each take a list.
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
         --world 4 --model DeepSeek-V4.1-Flash
-    python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py -q a8w4 a8w8 \\
+    python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
         --model DeepSeek-V4-Flash MiMo-V2.6-Flash DeepSeek-V4.1-Flash
 """
 
@@ -87,11 +81,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.shuffle import (
-    shuffle_scale_a16w4,
-    shuffle_weight,
-    shuffle_weight_a16w4,
-)
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
 
@@ -150,7 +140,7 @@ def _use_model(name, world=None, redundant=0):
     E_LOCAL = E // WORLD
 
 
-def _skip_reason(quant, model="DeepSeek-V4-Flash"):
+def _skip_reason(model="DeepSeek-V4-Flash"):
     gfx = get_gfx_runtime()
     if gfx != "gfx942":
         return f"MegaMoEGfx942 runs on gfx942, this is {gfx}"
@@ -169,56 +159,12 @@ def _skip_reason(quant, model="DeepSeek-V4-Flash"):
         "experts": E,
         "topk": TOPK,
     }
-    if not eligible(**shape, quant=quant, act=ACT):
-        return f"MegaMoEGfx942 ({quant}) does not run {model}'s layer on this device"
+    if not eligible(**shape, act=ACT):
+        return f"MegaMoEGfx942 does not run {model}'s layer on this device"
     return None
 
 
-def _make_weights(rank, quant):
-    """This rank's experts in the form the layer takes and the fp32 dequantized
-    weights for the reference."""
-    if quant == "a8w8":
-        return _make_weights_a8w8(rank)
-    return _make_weights_a8w4(rank)
-
-
-def _make_weights_a8w8(rank):
-    """FP8 128x128 block-scale experts in aiter's fp8 MoE preshuffle
-    (``shuffle_weight(w, (16, 16))``, as sglang loads them for aiter). About 3% of the
-    blocks have scale 0 over non-zero bytes, which must contribute nothing."""
-    gen = torch.Generator(device="cuda").manual_seed(1000 + rank)
-    fp8_max = torch.finfo(dtypes.fp8).max
-
-    def block_quant(rows, cols, std):
-        shape = (E_LOCAL, rows // 128, 128, cols // 128, 128)
-        w = torch.randn(shape, device="cuda", generator=gen).mul_(std)
-        zero = torch.rand(
-            (E_LOCAL, rows // 128, cols // 128), device="cuda", generator=gen
-        ).lt(0.03)
-        # Expert 0's first 128 rows: a zero-scale block before blocks whose scales
-        # (2^-130) are too small for a ratio to a stand-in of 1 for the zero.
-        zero[0, 0, 0] = True
-        scale = (w.abs().amax(dim=(2, 4)) / fp8_max).masked_fill(zero, 0.0)
-        q = (w / scale.clamp_min(1e-30)[:, :, None, :, None]).to(dtypes.fp8)
-        del w
-        scale[0, 0, 1:] = 2.0**-130
-        junk = (torch.rand(shape, device="cuda", generator=gen) * 2 - 1).to(dtypes.fp8)
-        q = torch.where(zero[:, :, None, :, None], junk, q)
-        ref = q.float() * scale[:, :, None, :, None]
-        return q.view(E_LOCAL, rows, cols), scale, ref.view(E_LOCAL, rows, cols)
-
-    w1, w1_scale, w1_ref = block_quant(2 * I, H, H**-0.25)
-    w2, w2_scale, w2_ref = block_quant(H, I, I**-0.25)
-    kernel = (
-        shuffle_weight(w1, layout=(16, 16)).contiguous(),
-        w1_scale,
-        shuffle_weight(w2, layout=(16, 16)).contiguous(),
-        w2_scale,
-    )
-    return kernel, (w1_ref, w2_ref)
-
-
-def _make_weights_a8w4(rank):
+def _make_weights(rank):
     """This rank's experts: the standard a16w4 preshuffle (gate_up=False, as sglang
     loads them) and the fp32 dequantized weights for the reference."""
     gen = torch.Generator(device="cuda").manual_seed(1000 + rank)
@@ -361,10 +307,10 @@ def _all_max(value):
     return float(t)
 
 
-def _check(name, out, ref, routed, propagates_nan=True):
+def _check(name, out, ref, routed):
     """-> (mismatch fraction, max |out - ref| / rms(reference row)), worst rank. A row
-    whose reference is not finite (its x holds a NaN) is not compared: with
-    ``propagates_nan`` it must come out not finite."""
+    whose reference is not finite (its x holds a NaN) is not compared: it must come out
+    not finite."""
     out = out.float()
     nan_in = ~torch.isfinite(ref).all(dim=-1)
     ok = routed & ~nan_in
@@ -384,25 +330,24 @@ def _check(name, out, ref, routed, propagates_nan=True):
         atol=0,
         msg=f"{name} rows without a route: ",
     )
-    if propagates_nan:
-        finite = torch.isfinite(out[nan_in]).all(dim=-1).float()
-        err += checkAllclose(
-            torch.zeros_like(finite),
-            finite,
-            rtol=0,
-            atol=0,
-            msg=f"{name} rows with a NaN input not finite: ",
-        )
+    finite = torch.isfinite(out[nan_in]).all(dim=-1).float()
+    err += checkAllclose(
+        torch.zeros_like(finite),
+        finite,
+        rtol=0,
+        atol=0,
+        msg=f"{name} rows with a NaN input not finite: ",
+    )
     worst = ((out[ok] - ref[ok]) / rms).abs().max() if ok.any() else 0.0
     return _all_max(err), _all_max(worst)
 
 
 def _perf(tokens, rank, routes):
     """(FLOPs, bytes) per GPU: every route's two GEMMs; the local experts' weights
-    (fp4 + e8m0 scales, or fp8 + fp32 128x128 scales), this rank's bf16 rows in and out,
-    and the fp8 rows it receives."""
+    (fp4 + e8m0 scales), this rank's bf16 rows in and out, and the fp8 rows it
+    receives."""
     flops = 2 * routes * 3 * H * I / WORLD
-    weight_bytes = 1 + 4 / 128**2 if _STATE["quant"] == "a8w8" else 1 / 2 + 1 / 32
+    weight_bytes = 1 / 2 + 1 / 32
     nbytes = (
         E_LOCAL * 3 * H * I * weight_bytes
         + 2 * tokens[rank] * H * 2
@@ -475,9 +420,7 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
         torch.cuda.synchronize()
         _STATE["beat"] = time.monotonic()
         name = f"{path} {'graph' if graph else 'eager'} {tokens}"
-        # large_M's forward quantizes x with aiter's per_1x128 quant, which drops a NaN.
-        drops_nan = path == "large" or (path == "auto" and route == "large_M")
-        err, worst = _check(name, out, ref, routed, propagates_nan=not drops_nan)
+        err, worst = _check(name, out, ref, routed)
         us = _all_max(us)
         if route:
             ret[f"{path} route"] = route
@@ -553,7 +496,6 @@ def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR, policy=True
         inter_dim=I,
         experts=E,
         topk=TOPK,
-        quant=_STATE["quant"],
         w1=w1,
         w1_scale=w1_scale,
         w2=w2,
@@ -637,20 +579,13 @@ def test_small_m_tiny_boundary():
 
 def _scaled_weights(weights, w1_gain, w2_gain):
     """``weights`` (prepare_weights' output) with w1 and w2 scaled by 2^w1_gain and
-    2^w2_gain through their scales: a8w4 adds the gains to the per-channel exponents at
-    the tail of the fd2 scales, a8w8 multiplies the block scales (a block whose scale
-    would flush to 0 keeps it: the 2^-130 blocks of ``_make_weights_a8w8``, whose
-    contribution is below the reference's resolution either way)."""
+    2^w2_gain through the per-channel exponents at the tail of the fd2 scales."""
     w1, w1_scale, w2, w2_scale = weights
     scales = []
     for w, scale, gain in ((w1, w1_scale, w1_gain), (w2, w2_scale, w2_gain)):
         scale = scale.clone()
-        if _STATE["quant"] == "a8w8":
-            scaled = scale * 2.0**gain
-            scale = torch.where(scaled > 0, scaled, scale)
-        else:
-            tail = w.shape[0] * w.shape[1] * 4
-            scale.view(torch.uint8)[-tail:].view(torch.int32).add_(gain)
+        tail = w.shape[0] * w.shape[1] * 4
+        scale.view(torch.uint8)[-tail:].view(torch.int32).add_(gain)
         scales.append(scale)
     return w1, scales[0], w2, scales[1]
 
@@ -682,14 +617,13 @@ def test_tiny_activations(weights):
 
 def test_capacity_checked_before_allocation(weights):
     """A capacity whose buffers the kernels cannot address is refused before the first
-    symmetric allocation: small_M at 2048 tokens per rank (a8w4: its fixed slots, WORLD x
-    2048 rows per local expert, reach 2 GiB; a8w8 runs the main path there, refused at
-    32768), and max_tok_per_rank 32768 on the main path and large_M (more routes than
-    the plan kernels' slices hold), on 8 ranks as on 4."""
+    symmetric allocation: small_M at 2048 tokens per rank (its fixed slots, WORLD x 2048
+    rows per local expert, reach 2 GiB), and max_tok_per_rank 32768 on the main path and
+    large_M (more routes than the plan kernels' slices hold), on 8 ranks as on 4."""
     import mori.shmem as ms
 
     rank = _STATE["rank"]
-    small = 2048 if _STATE["quant"] == "a8w4" else 32768
+    small = 2048
     cases = {
         f"small_m_mtprs=({small},)": {
             "mtpr": MTPR,
@@ -860,9 +794,9 @@ def test_routes():
             continue
         raise AssertionError(f"route({counts}, {kwargs}): no ValueError")
 
-    layer = {"model_dim": 5120, "inter_dim": 2304, "topk": 6, "quant": "a8w4"}
+    layer = {"model_dim": 5120, "inter_dim": 2304, "topk": 6}
     measured = routes.policy_for(cus=80, world_size=4, experts=384, **layer)
-    assert measured is routes._TUNED[(80, 4, 5120, 2304, 96, 6, "a8w4")]
+    assert measured is routes._TUNED[(80, 4, 5120, 2304, 96, 6)]
     assert routes.policy_for(cus=80, world_size=4, experts=388, **layer) is measured
     assert routes.policy_for(cus=80, world_size=8, experts=384, **layer) is (
         routes._DEFAULT[80]
@@ -870,7 +804,7 @@ def test_routes():
     assert routes.policy_for(cus=1, world_size=4, experts=384, **layer) == (
         routes.RoutePolicy()
     )
-    shape = {"model_dim": H, "inter_dim": I, "topk": TOPK, "quant": _STATE["quant"]}
+    shape = {"model_dim": H, "inter_dim": I, "topk": TOPK}
     assert alone.route_policy == routes.policy_for(
         cus=device_cus(), world_size=WORLD, experts=E, **shape
     )
@@ -893,11 +827,10 @@ def test_eligible_bounds():
         "another top-k": {"experts": routed, "topk": TOPK + 1},
         "another activation": {"experts": routed, "act": "gelu"},
     }
-    quant = _STATE["quant"]
     for name, experts in takes.items():
-        assert eligible(**shape, experts=experts, quant=quant), f"{name}: refused"
+        assert eligible(**shape, experts=experts), f"{name}: refused"
     for name, kwargs in refuses.items():
-        assert not eligible(**{**shape, "quant": quant, **kwargs}), f"{name}: taken"
+        assert not eligible(**{**shape, **kwargs}), f"{name}: taken"
 
 
 def _summary(title, rows, rank):
@@ -938,11 +871,9 @@ def _worker(rank, port, args):
     try:
         from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
 
-        quant = _STATE["quant"] = args.quant
-        if quant == "a8w4":
-            test_prepare_weights_checks()
-        weights, ref_weights = _make_weights(rank, quant)
-        weights = MegaMoEGfx942.prepare_weights(*weights, quant=quant)
+        test_prepare_weights_checks()
+        weights, ref_weights = _make_weights(rank)
+        weights = MegaMoEGfx942.prepare_weights(*weights)
         _STATE.update(rank=rank, ref_weights=ref_weights, model=args.model)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),
@@ -962,7 +893,7 @@ def _worker(rank, port, args):
             test_mega_moe_gfx942(tokens, graph)
             for tokens, graph in itertools.product(args.tokens, args.graph)
         ]
-        title = f"MegaMoEGfx942 {quant} {args.model}" + (
+        title = f"MegaMoEGfx942 {args.model}" + (
             f" +{args.redundant} experts" if args.redundant else ""
         )
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
@@ -1001,15 +932,6 @@ def main():
         choices=sorted(WORLD_TOKENS),
         default=[8],
         help="EP ranks (GPUs): the experts split over them",
-    )
-    parser.add_argument(
-        "-q",
-        "--quant",
-        nargs="*",
-        choices=["a8w4", "a8w8"],
-        default=["a8w4"],
-        help="the layer's quant: a8w4 (MXFP4 experts) or a8w8 (FP8 128x128 "
-        "block-scale experts)",
     )
     parser.add_argument(
         "--model",
@@ -1065,10 +987,10 @@ def main():
     # kernels) on 8 ranks, and on 4 at top-8.
     args.mtpr = args.mtpr or [2048, 16384]
     # one spawn of WORLD ranks per configuration
-    sweep = itertools.product(args.world, args.quant, args.model, args.redundant)
-    for world, quant, model, redundant in sweep:
+    sweep = itertools.product(args.world, args.model, args.redundant)
+    for world, model, redundant in sweep:
         run = argparse.Namespace(**vars(args))
-        run.world, run.quant, run.model, run.redundant = world, quant, model, redundant
+        run.world, run.model, run.redundant = world, model, redundant
         _use_model(model, world, redundant)
         if redundant < 0 or E % WORLD:
             parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")
@@ -1077,11 +999,10 @@ def main():
             ok = isinstance(tokens, tuple) and len(tokens) == WORLD
             if not ok or max(tokens) > MTPR:
                 parser.error(f"--tokens takes {WORLD} counts <= {MTPR}, got {tokens}")
-        reason = _skip_reason(quant, model)
+        reason = _skip_reason(model)
         if reason:
             aiter.logger.warning(
-                "test_mega_moe_gfx942 %s %s EP%d +%d skipped: %s",
-                quant,
+                "test_mega_moe_gfx942 %s EP%d +%d skipped: %s",
                 model,
                 world,
                 redundant,

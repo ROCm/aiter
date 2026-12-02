@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942 EP4 / EP8 (NPES ranks) MoE communication kernels of the mega MoE: routing plan + count exchange (ep_prep, ep_plan) and
-the combine completion barrier (ep_finish). Peers are MORI symmetric-heap buffers, passed as int64 tables of their
-addresses. The call epoch lives in device memory (`epoch` [1], local int32): ep_prep and ep_finish use epoch[0] + 1
-and ep_finish stores it, so the calls can be captured in a CUDA graph. Routes whose expert id is out of
-[0, E_GLOBAL) are not routed (padding rows and slots, idle ranks).
+"""gfx942 EP4 / EP8 (NPES ranks) MoE communication kernels of the mega MoE: routing plan + count exchange (ep_prep,
+ep_plan); the combine completion barrier is the main path's finish kernel (comm.mega_finish_kernel). Peers are MORI
+symmetric-heap buffers, passed as int64 tables of their addresses. The call epoch lives in device memory (`calls` [1],
+local int32): ep_prep and the finish kernel use calls[0] + 1 and the finish kernel stores it, so the calls can be
+captured in a CUDA graph. Routes whose expert id is out of [0, E_GLOBAL) are not routed (padding rows and slots, idle
+ranks).
 
-Workspace `ws` (symmetric, int32): counts [NPES][E_GLOBAL] (row s written by rank s), then flags [3][NPES]: count
-row / dispatch (unused) / combine of rank s finished, each holding the call's epoch, then arrived [s_cap / BLOCK_M]:
-routes already written into each sorted block here (added by the sources' producers).
+Workspace `ws` (symmetric, int32; protocol.ws_layout, as the main path's): counts [NPES][E_GLOBAL] (row s written by
+rank s), then flags [2][NPES]: count row / combine of rank s finished, each holding the call's epoch, then arrived
+[s_cap / BLOCK_M]: routes already written into each sorted block here (added by the sources' producers).
 Schedule workspace `sched` (local, int32): [0, 8) task tickets of the per-XCD queues, [SCHED_EXPECTED + b] routes
 sorted block b receives, [SCHED_EXPECTED + s_cap / BLOCK_M + b] GateUp tiles finished of block b,
 [SCHED_EXPECTED + 2 s_cap / BLOCK_M + b] set once the mega kernel transposed block b's A scales.
@@ -24,6 +25,7 @@ from ..atomic import _atomic_add_at
 from ..host import launcher
 from ..hw import _sleep
 from ..mem import _pointer
+from ..protocol import ws_layout
 from .util import _load_i32, _rsrc_of
 
 BLOCK_M = 256
@@ -47,25 +49,21 @@ def row_bits(e_global, wide):
 
 PREP_THREADS = 1024
 PLAN_THREADS = 256
-FINISH_THREADS = 64
 
 
 def layout(E_LOCAL, NPES):
     """The int32 offsets of the buffers with E_LOCAL experts on each of NPES ranks (E_GLOBAL = NPES * E_LOCAL):
-    ws: counts [NPES][E_GLOBAL], flags CFLAG / DFLAG / FFLAG [NPES] each, ARRIVED [blocks].
+    ws: protocol.ws_layout's CFLAG / FFLAG [NPES] each, ARRIVED [blocks].
     ep_prep -> ep_plan tables (PLAN_INTS): totals [E_GLOBAL], fewest routes from one source [E_GLOBAL], expert
     bases [E_GLOBAL + NPES], first block of each destination's 8 mega-kernel queues and its block count [NPES][9],
     first send position of each key [MAX_KEYS], and the per-key cursors ep_plan's workgroups reserve their ranges
     with [MAX_KEYS].
-    ep_prep's LDS (P_INTS): its own route counts, all count rows, expert bases (+ rows per destination), this rank's
-    rows before its own per expert, totals, fewest per source, queue starts, routes per send key.
+    ep_prep's LDS (P_INTS): its own route counts, all count rows, expert bases (+ rows per destination), totals,
+    fewest per source, queue starts, routes per send key.
     ep_plan's LDS (L_INTS): the plan tables, then routes and first send position per key of this workgroup.
     """
-    E_GLOBAL = NPES * E_LOCAL
-    o = {"E_GLOBAL": E_GLOBAL, "CFLAG": NPES * E_GLOBAL}
-    o["DFLAG"] = o["CFLAG"] + NPES
-    o["FFLAG"] = o["DFLAG"] + NPES
-    o["ARRIVED"] = o["FFLAG"] + NPES
+    E_GLOBAL, CFLAG, FFLAG, ARRIVED = ws_layout(E_LOCAL, NPES)
+    o = {"E_GLOBAL": E_GLOBAL, "CFLAG": CFLAG, "FFLAG": FFLAG, "ARRIVED": ARRIVED}
     o["PLAN_MIN"] = E_GLOBAL
     o["PLAN_BASE"] = 2 * E_GLOBAL
     o["PLAN_QSTART"] = 3 * E_GLOBAL + NPES
@@ -75,8 +73,7 @@ def layout(E_LOCAL, NPES):
     o["P_HIST"] = 0
     o["P_COUNTS"] = E_GLOBAL
     o["P_BASE"] = o["P_COUNTS"] + NPES * E_GLOBAL
-    o["P_SBASE"] = o["P_BASE"] + E_GLOBAL + NPES
-    o["P_TOTAL"] = o["P_SBASE"] + E_GLOBAL
+    o["P_TOTAL"] = o["P_BASE"] + E_GLOBAL + NPES
     o["P_MIN"] = o["P_TOTAL"] + E_GLOBAL
     o["P_QSTART"] = o["P_MIN"] + E_GLOBAL
     o["P_KEY_HIST"] = o["P_QSTART"] + NPES * 9
@@ -228,21 +225,14 @@ def _route_key(g, row, s_cap, lds, qstart, E_LOCAL):
 def _compile_ep_prep(E_LOCAL, NPES):
     """One workgroup of 1024 threads per rank: count exchange and plan tables (ep_plan then plans the routes).
     route_idx [T*TOPK]: rank of each route among this rank's routes to its global expert (unset for no route).
-    send_base [E_GLOBAL]: first destination row of this rank's routes to each global expert.
     num_valid [1]: rows this rank receives (capped at s_cap).
-    status [1]: rows needed by this rank (for the capacity check).
     plan [PLAN_INTS]: tables for ep_plan.
-    epoch [1]: this call's epoch is epoch[0] + 1 (ep_finish stores it)."""
+    calls [1]: this call's epoch is calls[0] + 1 (the finish kernel stores it)."""
     o = layout(E_LOCAL, NPES)
     E_GLOBAL, CFLAG, ARRIVED = o["E_GLOBAL"], o["CFLAG"], o["ARRIVED"]
     PLAN_MIN, PLAN_BASE, PLAN_QSTART = o["PLAN_MIN"], o["PLAN_BASE"], o["PLAN_QSTART"]
     PLAN_KEY_BASE, PLAN_KEY_CURSOR = o["PLAN_KEY_BASE"], o["PLAN_KEY_CURSOR"]
-    P_HIST, P_COUNTS, P_BASE, P_SBASE = (
-        o["P_HIST"],
-        o["P_COUNTS"],
-        o["P_BASE"],
-        o["P_SBASE"],
-    )
+    P_HIST, P_COUNTS, P_BASE = o["P_HIST"], o["P_COUNTS"], o["P_BASE"]
     P_TOTAL, P_MIN, P_QSTART, P_KEY_HIST = (
         o["P_TOTAL"],
         o["P_MIN"],
@@ -267,19 +257,17 @@ def _compile_ep_prep(E_LOCAL, NPES):
         pRouteIdx: fx.Pointer,
         pWs: fx.Pointer,
         pWsPeers: fx.Pointer,
-        pSendBase: fx.Pointer,
         pNumValid: fx.Pointer,
-        pStatus: fx.Pointer,
         pSched: fx.Pointer,
         pPlan: fx.Pointer,
-        pEpoch: fx.Pointer,
+        pCalls: fx.Pointer,
         num_routes: fx.Int32,
         me: fx.Int32,
         s_cap: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         lds = _lds_base(fx.SharedAllocator().allocate(Shared).peek())
-        epoch = _load(_addr(pEpoch, 0)) + 1
+        epoch = _load(_addr(pCalls, 0)) + 1
         blocks = s_cap // BLOCK_M
         if tid < E_GLOBAL:
             _lds_store(lds, P_HIST + tid, 0)
@@ -320,19 +308,15 @@ def _compile_ep_prep(E_LOCAL, NPES):
             if i < COUNTS:
                 _lds_store(lds, P_COUNTS + i, _load(_addr(pWs, i), "monotonic"))
         _sync_threads()
-        # Per global expert: routes from all sources (total), the fewest from one source, and this rank's rows before
-        # its own.
+        # Per global expert: routes from all sources (total) and the fewest from one source.
         if tid < E_GLOBAL:
             total = fx.Int32(0)
-            before = fx.Int32(0)
             fewest = fx.Int32(1 << 30)
             for s in range_constexpr(NPES):
                 c = _lds_load(lds, P_COUNTS + s * E_GLOBAL + tid)
                 total = total + c
-                before = before + (me > s).select(c, fx.Int32(0))
                 fewest = _min(c, fewest)
             _lds_store(lds, P_TOTAL + tid, total)
-            _lds_store(lds, P_SBASE + tid, before)
             _lds_store(lds, P_MIN + tid, fewest)
         _sync_threads()
         # Destination d's experts start on 256-row boundaries in expert order.
@@ -350,7 +334,6 @@ def _compile_ep_prep(E_LOCAL, NPES):
                     P_BASE + E_GLOBAL + d,
                     expert_base + _round_block(_lds_load(lds, P_TOTAL + tid)),
                 )
-            _store(_addr(pSendBase, tid), expert_base + _lds_load(lds, P_SBASE + tid))
         for b in range(tid, blocks, PREP_THREADS):
             _store(_addr(pSched, SCHED_EXPECTED + blocks + fx.Int32(b)), 0)
             _store(_addr(pSched, SCHED_EXPECTED + 2 * blocks + fx.Int32(b)), 0)
@@ -413,7 +396,6 @@ def _compile_ep_prep(E_LOCAL, NPES):
                 acc = acc + _lds_load(lds, P_KEY_HIST + key)
             my_rows = _lds_load(lds, P_BASE + E_GLOBAL + me)
             _store(_addr(pNumValid, 0), _min(my_rows, s_cap))
-            _store(_addr(pStatus, 0), my_rows)
 
     @flyc.jit
     def launch(
@@ -421,12 +403,10 @@ def _compile_ep_prep(E_LOCAL, NPES):
         pRouteIdx: fx.Pointer,
         pWs: fx.Pointer,
         pWsPeers: fx.Pointer,
-        pSendBase: fx.Pointer,
         pNumValid: fx.Pointer,
-        pStatus: fx.Pointer,
         pSched: fx.Pointer,
         pPlan: fx.Pointer,
-        pEpoch: fx.Pointer,
+        pCalls: fx.Pointer,
         num_routes: fx.Int32,
         me: fx.Int32,
         s_cap: fx.Int32,
@@ -437,12 +417,10 @@ def _compile_ep_prep(E_LOCAL, NPES):
             pRouteIdx,
             pWs,
             pWsPeers,
-            pSendBase,
             pNumValid,
-            pStatus,
             pSched,
             pPlan,
-            pEpoch,
+            pCalls,
             num_routes,
             me,
             s_cap,
@@ -613,39 +591,6 @@ def _compile_ep_plan(E_LOCAL, NPES, wide=False):
     return launch
 
 
-def _compile_ep_finish(E_LOCAL, NPES):
-    """After Down (same stream): tell every rank this rank's remote adds are done, wait for all ranks, then store
-    this call's epoch (epoch[0] + 1) for the next call."""
-    FFLAG = layout(E_LOCAL, NPES)["FFLAG"]
-
-    @flyc.kernel(known_block_size=[FINISH_THREADS, 1, 1])
-    def ep_finish_kernel(
-        pWs: fx.Pointer, pWsPeers: fx.Pointer, pEpoch: fx.Pointer, me: fx.Int32
-    ):
-        tid = fx.Int32(fx.thread_idx.x)
-        # One wave: every lane reads the epoch before lane 0 stores the next one.
-        epoch = _load(_addr(pEpoch, 0)) + 1
-        _fence_system()
-        if tid < NPES:
-            _signal_and_wait(pWsPeers, pWs, FFLAG, me, epoch, tid)
-        if tid == 0:
-            _store(_addr(pEpoch, 0), epoch)
-
-    @flyc.jit
-    def launch(
-        pWs: fx.Pointer,
-        pWsPeers: fx.Pointer,
-        pEpoch: fx.Pointer,
-        me: fx.Int32,
-        stream: fx.Stream,
-    ):
-        ep_finish_kernel(pWs, pWsPeers, pEpoch, me).launch(
-            grid=(1, 1, 1), block=(FINISH_THREADS, 1, 1), stream=stream
-        )
-
-    return launch
-
-
 def _ptr(tensor):
     return ptr_arg(tensor, fx.Int32)
 
@@ -656,30 +601,26 @@ def ep_prep(
     topk_ids,
     num_routes,
     me,
-    epoch,
+    calls,
     route_idx,
     ws,
     ws_peers,
-    send_base,
     num_valid,
     s_cap,
-    status,
     sched,
     plan,
 ):
-    """e_local: experts per rank, npes: ranks; epoch: the int32 [1] epoch buffer (device memory)."""
+    """e_local: experts per rank, npes: ranks; calls: the int32 [1] epoch counter (device memory)."""
     _run_compiled(
         launcher(_compile_ep_prep, topk_ids.device.index, E_LOCAL=e_local, NPES=npes),
         _ptr(topk_ids),
         _ptr(route_idx),
         _ptr(ws),
         _ptr(ws_peers),
-        _ptr(send_base),
         _ptr(num_valid),
-        _ptr(status),
         _ptr(sched),
         _ptr(plan),
-        _ptr(epoch),
+        _ptr(calls),
         num_routes,
         me,
         s_cap,
@@ -728,17 +669,5 @@ def ep_plan(
         me,
         s_cap,
         num_slices,
-        current_stream_arg(),
-    )
-
-
-def ep_finish(e_local, npes, me, epoch, ws, ws_peers):
-    """epoch: the int32 [1] epoch buffer ep_prep read; advanced here."""
-    _run_compiled(
-        launcher(_compile_ep_finish, epoch.device.index, E_LOCAL=e_local, NPES=npes),
-        _ptr(ws),
-        _ptr(ws_peers),
-        _ptr(epoch),
-        me,
         current_stream_arg(),
     )

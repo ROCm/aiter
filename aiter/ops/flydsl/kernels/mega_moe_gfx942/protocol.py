@@ -5,15 +5,6 @@
 Writer and reader import the same names from here.
 """
 
-
-# The kernel key QX of the x quantization the kernels exchange: one f32 scale per
-# (row, 128 columns) (QX 1) or per row (QX 0).
-def qx_of(x_quant):
-    """The kernel key QX of ``x_quant`` ("per_1x128" or "per_token")."""
-    assert x_quant in ("per_1x128", "per_token"), x_quant
-    return int(x_quant == "per_1x128")
-
-
 # ---- main path: workspace / sched of comm.py and main.py (layout: comm.py) ----------
 # The EP sizes (ranks, NPES) the kernels take: powers of two of at most 8 (a rank is a
 # lane mask into a peer table, and a route's source id keeps 3 bits for its rank).
@@ -40,15 +31,14 @@ BLOCK_M = 128
 # A buffer the kernels address by row stays below 2 GiB: byte offsets are i32, and a
 # masked lane's buffer access goes to offset 0x7FFFFFFF, out of range only below 2 GiB.
 BUFFER_BYTES_MAX = 1 << 31
-# status (local, i32 [8]): [1] rows the last call needed (prep kernel); [STATUS_EPOCH]
-# calls completed (the finish kernel advances it; prep / finish flag the call with it + 1)
-STATUS_EPOCH = 2
+# calls (local, i32 [1]): the calls completed (the finish kernel advances it; prep /
+# finish flag the call with it + 1); the main and large_M paths keep one each
 
 
 def ws_layout(E_LOCAL, NPES):
     """(E_GLOBAL, CFLAG, FFLAG, ARRIVED) with ``E_LOCAL`` experts on each of ``NPES``
-    ranks: the experts of all ranks and the i32 offsets of the main path's workspace
-    regions after the count matrix [NPES][E_GLOBAL] (see comm.py)."""
+    ranks: the experts of all ranks and the i32 offsets of the main and large_M paths'
+    workspace regions after the count matrix [NPES][E_GLOBAL] (see comm.py)."""
     assert NPES in EP_SIZES, NPES
     E_GLOBAL = NPES * E_LOCAL
     CFLAG = NPES * E_GLOBAL

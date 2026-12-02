@@ -54,9 +54,10 @@ class RowBuffers:
     share: in the MORI heap, the receive rows of the routes sent to this rank (fp8 x
     [rows, H], its f32 scales per 128 columns [rows, H / 128], destination ids [rows],
     route weights [rows]) and the bf16 output rows of this rank's tokens [tokens, H]
-    (the peers add into them); in device memory, GEMM1's fp8 output [rows, I] and its
-    rows * I / 128 f32 scales (the main path stores them by row, large_M by 128-column
-    group).
+    peers add into them); in device memory, the fp8 x of this rank's tokens [tokens, H]
+    and its f32 scales per 128 columns [tokens, H / 128], GEMM1's fp8 output [rows, I] and
+    its rows * I / 128 f32 scales (the main path stores them by row, large_M by
+    128-column group).
 
     Sharing is safe because the two paths never overlap: a call runs one of them, every
     rank makes the same calls, and every call starts with a count exchange that all
@@ -76,6 +77,8 @@ class RowBuffers:
         self.recv_w = symmetric((rows,), torch.float32)
         self.out = symmetric((tokens, H), torch.bfloat16)
         dev = self.out.device
+        self.x8 = torch.empty((tokens, H), dtype=torch.uint8, device=dev)
+        self.xs = torch.empty((tokens, H // 128), dtype=torch.float32, device=dev)
         self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
         self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
 
@@ -95,6 +98,8 @@ class RowBuffers:
             "down_ids": self.down_ids[:rows],
             "recv_w": self.recv_w[:rows],
             "out": self.out[:tokens],
+            "x8": self.x8[:tokens],
+            "xs": self.xs[:tokens],
             "a2": self.a2[:rows],
             "a2_scale": scales.view(rows, self.groups),
             "a2_scale_t": scales.view(self.groups, rows),
