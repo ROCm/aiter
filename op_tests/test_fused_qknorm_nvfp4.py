@@ -488,8 +488,9 @@ def test_compile_fullgraph():
     `is_compiling()` before reaching them. Isolates exactly that gate of
     fused_qknorm_idxrqknorm.py.
 
-    The raw front launches, so it must also stay out of a check_only call
-    (fused_qknorm_idxrqknorm_supports): checked here on the shape that takes it."""
+    The raw front launches and reads qkv as it is, so it must also stay out of a check_only call
+    (fused_qknorm_idxrqknorm_supports) and of a call with qkv_partials: both are checked here on
+    the shape that takes it."""
     from aiter.ops.fused_qknorm_idxrqknorm import _nvfp4_raw_front
 
     n, nkv, niq = 4, 1, 1
@@ -521,10 +522,10 @@ def test_compile_fullgraph():
         "v_scale": vs,
     }
 
-    def run(q, kv, idx, q_out, iq_out, fn=aiter.fused_qknorm_idxrqknorm):
+    def run(q, kv, idx, q_out, iq_out, fn=aiter.fused_qknorm_idxrqknorm, **extra):
         ret = fn(
             q, qn, kn, cos_sin, pos, 16, nkv, 64, 1e-6, iqn, ikn, niq,
-            slots, kv, kv, idx, 128, q_out, iq_out, slots, **kw,
+            slots, kv, kv, idx, 128, q_out, iq_out, slots, **kw, **extra,
         )  # fmt: skip
         torch.cuda.synchronize()
         return ret
@@ -541,6 +542,17 @@ def test_compile_fullgraph():
         t.view(torch.uint8).fill_(0x5A)
     assert run(qkv, *outs, fn=aiter.fused_qknorm_idxrqknorm_supports) is True
     assert all(bool((t.view(torch.uint8) == 0x5A).all()) for t in outs)
+
+    # qkv_partials: the same bytes as on the reduced qkv, qkv included. qkv starts as NaN, which
+    # is what a launch that skipped the reduce would read.
+    def result(q, **extra):
+        res = [q, *(torch.zeros_like(t) for t in outs)]
+        run(*res, **extra)
+        return [t.view(torch.uint8) for t in res]
+
+    halves = torch.stack([qkv.float() * 0.5] * 2)  # their fp32 sum is qkv exactly
+    got = result(torch.full_like(qkv, float("nan")), qkv_partials=halves)
+    assert all(torch.equal(a, b) for a, b in zip(result(qkv.clone()), got))
 
     def gate(*a):
         return bool(not torch.compiler.is_compiling() and _nvfp4_raw_front(*a))

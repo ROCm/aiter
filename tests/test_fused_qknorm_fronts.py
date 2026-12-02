@@ -3,8 +3,8 @@
 """Which entry takes a fused_qknorm_idxrqknorm call that one of the wrapper's two fronts
 could serve: the raw NVFP4 front, a parked QKV front (gemm_a8w8_qkv_front), or the
 generic HIP entry. A check_only call (fused_qknorm_idxrqknorm_supports) must launch
-nothing and leave a parked front parked. No GPU: the entries are mocks, the arch is
-patched.
+nothing and leave a parked front parked; a call with qkv_partials must reach the entry
+that reduces them. No GPU: the entries are mocks, the arch is patched.
 """
 
 from unittest.mock import Mock
@@ -73,7 +73,15 @@ def test_check_only_reaches_only_the_generic_entry(call):
     mocks, args, kwargs = call
     assert op.fused_qknorm_idxrqknorm_supports(*args, **kwargs) is True
     assert entries(mocks) == ["hip"]
-    assert mocks.hip.call_args.args[-1] is True  # check_only
+    assert mocks.hip.call_args.args[-2:] == (None, True)  # qkv_partials, check_only
+
+
+def test_qkv_partials_reach_the_generic_entry(call):
+    mocks, args, kwargs = call
+    partials = torch.zeros(2, N, front.N)
+    op.fused_qknorm_idxrqknorm(*args, **kwargs, qkv_partials=partials)
+    assert entries(mocks) == ["hip"]
+    assert mocks.hip.call_args.args[-2] is partials
 
 
 def test_check_only_leaves_a_parked_front_parked(call):
