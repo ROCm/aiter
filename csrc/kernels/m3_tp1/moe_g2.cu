@@ -460,6 +460,7 @@ __device__ __forceinline__ W8Off w8_tile(int t, const int4* __restrict__ tiles, 
 
 // Work: 8 queues; queue x holds n-blocks x, x + 8, x + 16 of every tile. A WG drains its XCD's
 // queue first, then steals, so any grid computes every item. -1 once every queue is drained.
+static_assert(NBLK == 8 * 3, "w8_fetch: 8 queues x 3 n-blocks per tile must cover NBLK");
 __device__ __forceinline__ int w8_fetch(int* __restrict__ queues, int nitems, int& q)
 {
     for(int n = 0; n < 8; ++n)

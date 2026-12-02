@@ -307,8 +307,9 @@ def w8_publish_counts():
     (those of two K-steps earlier) and the wait, in the steady-state K loop: its body
     twice in a row, so the waits of the first two steps count across the back-edge.
     Also the VMEM ops a conditional branch inside the loop can skip (must be 0)."""
-    llvm = "/opt/rocm/llvm/bin"
+    llvm = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "llvm", "bin")
     so = os.path.join(get_user_jit_dir(), "module_m3_tp1_moe_g2.so")
+    assert os.path.exists(so), f"{so} not built: run moe_g2_w8 once first"
     asm = ""
     with tempfile.TemporaryDirectory() as d:
         fat = os.path.join(d, "fatbin")
@@ -400,6 +401,7 @@ def w8_publish_counts():
 
 
 def test_w8_publish_isa():
+    run_g2(make_inputs(1, 0, "random", "narrow"), 1, "w8")  # JIT-builds the module
     counts, skipped = w8_publish_counts()
     assert skipped == 0, f"a branch in the K loop can skip {skipped} VMEM ops"
     assert min(counts) >= W8_PUBCNT, f"publish waits {counts} VMEM ops after their DMAs"
