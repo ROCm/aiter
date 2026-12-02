@@ -199,8 +199,6 @@ class FusedStage1Knobs:
 
     # Large-input dispatch: at least this many payload producers per destination (0: one per row chunk).
     payload_min_blocks: int = 0
-    # Large-input dispatch: at most this many payload producers per destination (0: one per chunk of the largest
-    # expert, up to num_dispatch_cu / ranks). With a hot expert a small cap sends its chunks in order.
     payload_max_blocks: int = 0
     # With payload_min_blocks: a rank with at most payload_small_tokens tokens gives each destination at least
     # payload_small_blocks producers instead (0: off).
@@ -286,29 +284,9 @@ class FusedStage1Knobs:
     # With presend_experts: the presend covers presend_rows // tokens-on-this-rank experts instead (at least
     # presend_experts, at most 64), so the first round's rows stay about constant as the rows per expert grow (0: off).
     presend_rows: int = 0
-    # Large-input dispatch (with presend_experts, bucket_pairs): every dedup token row is sent by ordered row senders
-    # (the CTAs with the last ordered_senders tickets: consumer CTAs first, then producer CTAs once their payload is
-    # done) that walk each destination's buckets in its consumption order (local expert, then bucket slot) and claim
-    # them a few slots at a time, so rows arrive in GEMM1's m-tile order while every link stays busy; the payload tasks
-    # send only route headers.
     ordered_rows: bool = False
     ordered_senders: int = 63
-    # With ordered_rows and xcd_n (no effect otherwise): GEMM1 claims the m-tiles of an expert of at least 8 tiles in
-    # their arrival order (its sources' runs of tiles round-robin: every source sends its bucket of the expert at the
-    # same time), not in index order (one source's run after the other, each at one link's rate); GEMM2 walks its
-    # m-blocks in the same order.
     ordered_claim: bool = True
-    # With xcd_n and ordered_rows: one kernel holds that schedule and the original one (shard / ready-queue GEMM1
-    # claims, presend + payload rows, early_p_base) and each rank picks per launch from the routing it sees. A
-    # destination takes the xcd_n claims, the ordered_claim order and early_p when its plan finds skewed routing (its
-    # largest expert holds at least 1/8 of its m-tiles and at least skew_min_tiles of them) or at least
-    # big_tokens * top-k rows; a source sends ordered rows when its histogram shows a destination skewed (1/7 of
-    # the m-tiles it would have if every source sent what this one does, and skew_min_tiles of them) or it holds at
-    # least big_tokens tokens. The choices are rank-local (the row and tile protocol is the same either way).
-    # Measured (EP4, A8W4, ms, original -> that schedule): uniform routing 0.68 -> 0.75 at 2048 tokens a rank,
-    # 2.43 -> 2.42 at 8192, 5.16 -> 4.72 at 16384; a hot expert per rank 0.44 -> 0.48 at 512 (1/8 not reached:
-    # every other expert's rows pad to a tile) and 0.83 -> 0.58 at 1024; zipf 1.0 0.40 -> 0.38 at 512 (its largest
-    # expert holds 6 to 15 tiles there).
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
@@ -320,16 +298,8 @@ class FusedStage1Knobs:
     # (each reload's vmcnt(0) waits for the stores before it); all rows' LDS reads go first; the 4-lane max uses DPP.
     # Bit 1: SiLU as v_exp_f32 + v_rcp_f32 (no IEEE divide, no exp2 range fix).
     epi_lean: int = 0
-    # Large-input GEMM1 claims by XCD and n-tile (as DeepGEMM's mega MoE scheduler's locality domains): XCD y walks the
-    # m-tiles in order for its own n-tile from an atomic head and steals from the other XCDs' heads once it is spent,
-    # so an expert's W1 stripe stays in one XCD's L2 over all its m-tiles and a hot expert is spread over every CU.
     xcd_n: bool = False
-    # Large-input GEMM1: two K-steps per loop iteration with ping-pong B registers (no drain of the B prefetch at
-    # every step's start).
     pair_k: bool = False
-    # Large-input GEMM1 (256 workgroups): the 8 workgroups of an XCD with the same in-XCD index // 8 form a team that
-    # claims 8 consecutive m-tiles x one n-tile per round and starts their K-loops together, so the W1 stripe that the
-    # m-tiles of one expert share is read from DRAM once and served to the other members by the XCD's L2.
     team: bool = False
     # Small-input fused kernel: the GEMM bodies stream their weights at any routed-row count; only a hot expert
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
@@ -366,7 +336,6 @@ class FusedStage2Knobs:
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
     early_p: int = 8
-    # With the Stage1 skew_gate: early_p of a launch that takes the original schedule.
     early_p_base: int = 0
     # Large-input fused kernel (with early_k and a Stage1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
@@ -384,14 +353,8 @@ class FusedStage2Knobs:
     # Large-input fused kernel (with fold_tail, cached W2): a GEMM2 unit whose m-block (with its folded tail) is its
     # expert's only one streams its W2 slab (nt), as no other m-block rereads it from L2.
     nt_single: bool = False
-    # Large-input fused kernel (with skip_pad, m_group, ascale_lds): a GEMM2 unit claims its successor before its
-    # K-loop and issues the successor's A / A-scale LDS copies right after its epilogue's stores, so they land under
-    # its peer-store drain instead of ahead of the successor's first K-step.
     a_ahead: bool = False
-    # Large-input GEMM2 claims by XCD and n-block (with xcd_chunk and m_group): XCD y walks the m-blocks in order for
-    # its own n-block from an atomic head and steals from the other XCDs' heads once it is spent.
     xcd_n: bool = False
-    # Debug: with a_ahead, claim the successor early but never preload it.
     a_ahead_claim_only: bool = False
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
@@ -1664,8 +1627,12 @@ def _tune_v41_flash_ep4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
         config,
-        fused_stage1=replace(config.fused_stage1, xcd_n=True, ordered_rows=True, skew_gate=True),
-        fused_stage2=replace(config.fused_stage2, early_p=7, early_p_base=config.fused_stage2.early_p),
+        fused_stage1=replace(
+            config.fused_stage1, xcd_n=True, ordered_rows=True, skew_gate=True
+        ),
+        fused_stage2=replace(
+            config.fused_stage2, early_p=7, early_p_base=config.fused_stage2.early_p
+        ),
     )
     if bucket >= 4096:
         config = replace(
@@ -1696,9 +1663,7 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     it serves every large-input capacity (LARGE_M_MTPRS) unchanged, as the EP4 tune does.
     """
     # The EP4 tune with 96 producer CTAs (the EP4 rule's 3 64-expert waves are more than the CUs); its schedule
-    # knobs stay, as the uniform-routing alternatives lose under skewed routing. The EP4 16384-row schedule (GEMM1
-    # by XCD and n-tile, ordered rows) carries over: at 16384 rows a rank a hot expert per rank 9.49 -> 7.24 ms and
-    # zipf 1.0 9.39 -> 7.46 ms (A8W4), 8.20 -> 6.45 ms and 8.25 -> 6.63 ms (A4W4).
+    # knobs stay, as the uniform-routing alternatives lose under skewed routing.
     config = _tune_v41_flash_ep4_large(config, bucket)
     return replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
 
@@ -1792,12 +1757,14 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     4096 tokens, measured on gfx950 (4 ranks, routes suite, MTPR 16384)."""
     if bucket >= 4096:
         # GEMM-bound launches: cached W1 (the m-tiles of an expert reread its slab from L2), fewer producer CTAs
-        # and an earlier GEMM2 start than A8W4's (early_p 5 for its 7 with ordered rows, 2 for its 4 without).
+        # and an earlier GEMM2 start: 4-5% at 4096..16384.
         return replace(
             config,
             stage1=replace(config.stage1, b_nt=0, num_dispatch_cu=64),
             fused_stage2=replace(
-                config.fused_stage2, early_p=5 if config.fused_stage1.ordered_rows else 2, early_p_base=2
+                config.fused_stage2,
+                early_p=5 if config.fused_stage1.ordered_rows else 2,
+                early_p_base=2,
             ),
         )
     return config

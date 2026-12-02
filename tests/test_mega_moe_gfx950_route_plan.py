@@ -1052,7 +1052,8 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
     per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
-    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group)."""
+    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group).
+    """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
     for mtpr in LARGE_M_MTPRS:
@@ -1065,7 +1066,9 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     same = replace(
                         config,
                         stage1=replace(config.stage1, b_nt=capacity.stage1.b_nt),
-                        fused_stage2=replace(config.fused_stage2, m_group=capacity.fused_stage2.m_group),
+                        fused_stage2=replace(
+                            config.fused_stage2, m_group=capacity.fused_stage2.m_group
+                        ),
                     )
                     assert same == capacity, (mtpr, bucket)
                 else:

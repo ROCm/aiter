@@ -149,7 +149,6 @@ class DispatchSlot(IntEnum):
     TILE_EXPECTED_SHARED = 48
     ROW_ARRIVED = 49
     P2P_ROW_ARRIVED = 50
-    # ordered_claim: the m-tile GEMM1 claims at each claim position (the plan's arrival order within an expert).
     TILE_ORDER = 51
 
 
@@ -180,8 +179,6 @@ def _configure_payload_geometry(
     active_payload_blocks = fx.Int32(0)
     max_blocks = fx.Int32(dispatch_blocks // fz_npes)
     if const_expr(payload_max_blocks > 0):
-        # A hot expert's chunks then leave in order, a few at a time, so its first m-tiles are complete early
-        # (one producer per chunk sends them all at once: the first tile is ready when the last one is).
         max_blocks = fx.Int32(min(int(payload_max_blocks), dispatch_blocks // fz_npes))
     max_source_counts = []
     destination_rows = []
@@ -535,9 +532,9 @@ def _plan_expert_slice(
         )
 
     def _gate_new():
-        # sched_gate: every wave summed every expert above, so each one has the choice before its tiles' order.
         return (
-            (max_expert_tiles * fx.Int32(8 * fz_tile_m) >= row_total) & (max_expert_tiles >= fx.Int32(gate[0]))
+            (max_expert_tiles * fx.Int32(8 * fz_tile_m) >= row_total)
+            & (max_expert_tiles >= fx.Int32(gate[0]))
         ) | (row_total >= fx.Int32(gate[1]))
 
     local_expert = slice_begin + lane
@@ -602,13 +599,14 @@ def _plan_expert_slice(
                 sender_prefix = sender_prefix + source_count
             tile_index = base_tile + tile
             if const_expr(a_tile_order is not None):
-                # Run s holds the tiles whose first row is of source s (run 0 also the expert's first tile).
                 run_starts = [fx.Int32(0)]
                 run_prefix = fx.Int32(0)
                 for source in range_constexpr(fz_npes - 1):
                     run_prefix = run_prefix + source_counts[source]
                     run_start = (run_prefix + fx.Int32(fz_tile_m - 1)) // tile_m
-                    run_starts.append((run_start < num_tiles).select(run_start, num_tiles))
+                    run_starts.append(
+                        (run_start < num_tiles).select(run_start, num_tiles)
+                    )
                 run_starts.append(num_tiles)
                 run_base = fx.Int32(0)
                 run_index = fx.Int32(0)
@@ -621,8 +619,9 @@ def _plan_expert_slice(
                 for source in range_constexpr(fz_npes):
                     run_tiles = run_starts[source + 1] - run_starts[source]
                     position = position + (run_tiles < depth).select(run_tiles, depth)
-                    position = position + ((run_tiles > depth) & (fx.Int32(source) < run_index)).select(
-                        fx.Int32(1), fx.Int32(0))
+                    position = position + (
+                        (run_tiles > depth) & (fx.Int32(source) < run_index)
+                    ).select(fx.Int32(1), fx.Int32(0))
                 position = (num_tiles >= fx.Int32(8)).select(position, tile)
                 if const_expr(gate is not None):
                     position = _gate_new().select(position, tile)
@@ -675,9 +674,16 @@ def _plan_expert_slice(
         store_at(fx.Int32(0), AddrBuffer(a_ready_tail), fx.Int32(0))
         store_at(ready_order, AddrBuffer(a_ready_tail), fx.Int32(1))
         if const_expr(gate is not None):
-            store_at(_gate_new().select(fx.Int32(1), fx.Int32(0)), AddrBuffer(a_max_expert_tiles), fx.Int32(1))
-            # The original claims' spare head (the launch cleared every head).
-            store_at(_gate_new().select(fx.Int32(0), fx.Int32(1 << 28)), AddrBuffer(gate[2]), fx.Int32(0))
+            store_at(
+                _gate_new().select(fx.Int32(1), fx.Int32(0)),
+                AddrBuffer(a_max_expert_tiles),
+                fx.Int32(1),
+            )
+            store_at(
+                _gate_new().select(fx.Int32(0), fx.Int32(1 << 28)),
+                AddrBuffer(gate[2]),
+                fx.Int32(0),
+            )
 
 
 # fmt: off
@@ -754,7 +760,6 @@ def emit_dispatch_plan(
             emit_ordered_counts(fz_total_experts=fz_total_experts, fz_npes=fz_npes, addr_disp=addr_disp, parity=parity,
                 expected=expected)
         else:
-            # Only a launch whose rows go by the ordered senders (emit_ordered_choice, before the gate).
             if load_at(AddrBuffer(a_pair_ready), fx.Int32(2) + parity, fx.Int32, 1) != fx.Int32(0):
                 emit_ordered_counts(fz_total_experts=fz_total_experts, fz_npes=fz_npes, addr_disp=addr_disp,
                     parity=parity, expected=expected)
@@ -1185,18 +1190,10 @@ def emit_presend(
                     token_row)
 
 
-# Bucket slots of one ordered-row claim (per destination); a sender CTA resolves one claim per destination at once.
-# The slots in flight (senders x claim) bound how far a destination's rows arrive out of order: 4, 8 and 16 measured
-# the same with 63 senders, 128 lost the order (every chunk of a hot expert in flight at once).
 ORDERED_CHUNK_ROWS = 8
-# A sender CTA copies its listed rows once it has this many (two per wave) or nothing is left to claim.
 ORDERED_FLUSH_ROWS = 16
 
 
-# A source takes a destination for skewed from 1/7 of its estimated m-tiles, the destination's plan from 1/8 of its
-# real ones: a launch at the plan's limit (a hot expert with half of 512 tokens' routes: 13 of 106 tiles) then keeps
-# the original rows on every source instead of ordered rows on the sources whose estimate lands above it (measured
-# there: 0.465 ms with no source ordered, 0.479-0.484 ms with some or all).
 ORDERED_SKEW_DEN = 7
 
 
@@ -1217,7 +1214,6 @@ def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, pari
     r_lh = AddrBuffer(load_at(rdisp, fx.Int32(int(DispatchSlot.LOCAL_HIST)), fx.Int64, 1))
     fz_epr = fz_total_experts // fz_npes
     if lane == fx.Int32(0):
-        # Every producer counted its routes (the plan resets group_done after the gate).
         comm_ops.wait_i32_until_equals(
             load_at(rdisp, fx.Int32(int(DispatchSlot.GROUP_DONE)), fx.Int64, 1), fx.Int32(dispatch_blocks))
     comm_ops.fence_agent_acquire()
@@ -1225,7 +1221,6 @@ def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, pari
     def _tiles(count):
         return (count * fx.Int32(fz_npes) + fx.Int32(fz_tile_m - 1)) // fx.Int32(fz_tile_m)
 
-    # Lane l holds the local experts l, l + 64, .. of each destination in turn.
     ordered = (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
     for d in range_constexpr(fz_npes):
         lane_max = fx.Int32(0)
@@ -1306,8 +1301,6 @@ def emit_ordered_rows(
     tid = fx.thread_idx.x
     lane = tid & fx.Int32(63)
     warp = tid >> fx.Int32(6)
-    # LDS words (the pool is idle here): 4 the sent-row count, 8.. each destination's expert cursor, 16.. / 20.. /
-    # 24.. each destination's claimed expert (-1: none), first slot and end slot, 32.. the sent rows.
     lds_words = fx.recast_iter(fx.Int32, lds_pool_ptr)
     send_cnt = lds_words + 4
     send_slots = lds_words + 32
@@ -1352,7 +1345,6 @@ def emit_ordered_rows(
                     searching = (expert < fx.Int32(fz_epr)) & (claimed < fx.Int32(0))
                 _put(8 + d, expert)
                 if expert > hint:
-                    # A hint only: a late lower store makes a sender retry spent experts.
                     store_at(expert, AddrBuffer(hint_addr), fx.Int32(0), _SC0_SC1_CACHE)
                 _put(16 + d, claimed)
                 _put(20 + d, begin)
@@ -1375,7 +1367,6 @@ def emit_ordered_rows(
                 sent = fx.atomic_add(send_cnt, fx.Int32(1), syncscope="workgroup")
                 fx.ptr_store(source_token | (destination << fx.Int32(24)), send_slots + sent)
         fx.barrier()
-        # Rows collect over the claim rounds until every wave has a pair to copy (few slots of a late expert own a row).
         listed = fx.Int32(fx.rocdl.readfirstlane(T.i32, send_cnt[0]))
         flush = (listed >= fx.Int32(ORDERED_FLUSH_ROWS)) | ~active
         num_sent = flush.select(listed, fx.Int32(0))
@@ -1417,7 +1408,6 @@ def emit_ordered_rows(
             _store_row(entries[0], values[0])
             if has_second:
                 _store_row(entries[1], values[1])
-            # The rows' peer stores (uncached symmetric heap) completed before the stamps are issued.
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             if lane == fx.Int32(0):
                 _stamp_row(entries[0])
@@ -1942,9 +1932,6 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         i32_npad, unit_bx, m_block_idx, tx_i32, lane, wave, addr_close_ctr, addr_p2p_tok_ready, addr_scale_stage,
         fold=None, claim_ahead=None, ahead=None, ahead_pre=None):
     # fmt: on
-        # ``ahead`` = (issue, next_desc): ``issue()`` (thread 0) claims the successor before the K-loop;
-        # ``next_desc()`` is its wave-uniform m-block | fold << 30 (-1: none to preload) once the epilogue's barriers
-        # ordered it. ``ahead_pre`` != 0: the predecessor already issued this unit's A copies.
         k_bytes = fx.Int32(i32_inter) // fx.Int32(1 if is_f8 else 2)
         m_row = m_block_idx * fx.Int32(BM)
         rows_rt = fold.select(fx.Int32(BM + FOLD), fx.Int32(BM)) if const_expr(FOLD) else fx.Int32(BM)
@@ -1982,7 +1969,6 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             fx.ptr_store(ptr_buf_tensor(arg_stids, fx.Int32)[sorted_pos], meta.packed + tx_i32)
             fx.ptr_store(ptr_buf_tensor(arg_sweights, fx.Float32)[sorted_pos], meta.weight + tx_i32)
         if const_expr(ahead is not None):
-            # Thread 0's successor claim and readiness loads retire under the first K-step's own load waits.
             ahead[0]()
         # fmt: off
         accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
@@ -2019,7 +2005,6 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                         + n_block_idx) * fx.Int32(BM)), epi_lean=epi_lean, route_i8=route_i8)
         # fmt: on
         if const_expr(ahead is not None):
-            # The epilogue read its last LDS value: the A slots and A-scale bytes (inside its C region) are free.
             nd = fx.Int32(fx.rocdl.readfirstlane(T.i32, ahead[1]()))
             if nd >= fx.Int32(0):
                 n_fold = (nd >> fx.Int32(30)) != fx.Int32(0)
@@ -2043,9 +2028,9 @@ CTL_EPOCH = 2  # launch epoch the G1 row waits compare against
 CTL_WORK = 4  # claimed G1 unit, broadcast to the waves
 CTL_HAS_WORK = 5  # whether that claim found work
 CTL_EARLY = 6  # g2_early: claim limit << 3 | the head this CTA claims from
-CTL_TEAM_ROUND = 3  # g1_team: GEMM1 rounds this CTA's team has claimed
-CTL_SCHED = 3  # sched_gate (never with g1_team): the plan's schedule choice (1: the g1_xcd_n claims)
-CTL_TEAM_LEAVE = 7  # g1_team (team leader): the team leaves GEMM1 at its next claim
+CTL_TEAM_ROUND = 3
+CTL_SCHED = 3
+CTL_TEAM_LEAVE = 7
 CTL_WORDS = 8
 
 
@@ -2366,19 +2351,8 @@ def compile_mega_moe_stage1(
     # g1_dedup: one dispatch row per (token, destination) in the token-row region (emit_dispatch_payload dedup);
     # GEMM1 gathers its A rows and scales through the srcmap.
     G1_DEDUP = bool(_s2.get("g1_dedup", 0))
-    # g1_team: the 8 workgroups w with the same XCD (w % 8) and in-XCD index // 8 form a team. A team claims one run
-    # (8 consecutive m-tiles x one n-tile) per round; member j runs the run's j-th m-tile, and all members start
-    # their K-loops together, so the W1 stripe the m-tiles of one expert share is read from DRAM once and reaches
-    # the other members from the XCD's L2 (the weights are otherwise re-read for every m-tile: DRAM-read bound).
-    # g1_pair_k: the GEMM1 K-loop runs two K-steps per iteration with ping-pong B registers, so the prefetched B
-    # tile is not copied into loop-carried registers (the copy drains every B load at each step's start).
     DISP_PMB_MAX = int(_s2.get("disp_pmb_max", 0))
     G1_PAIR_K = bool(_s2.get("g1_pair_k", 0))
-    # g1_xcd_n: GEMM1 claims by XCD and n-tile (DeepGEMM's locality domains): XCD y owns n-tile y and walks the
-    # m-tiles in order from its own atomic head, so an expert's W1 stripe stays in that XCD's L2 across all of the
-    # expert's m-tiles (a hot expert's hundreds of m-tiles included) and every m-tile is spread over all XCDs. The
-    # n-tiles past 8 of m-tile 8 q + y go to XCD y as well (task r >= 8 of its group q); a workgroup whose own head
-    # is spent steals from the next XCDs' heads, then from the tail head (the m-tiles past the last group of 8).
     G1_XCDN = bool(_s2.get("g1_xcd_n", 0))
     assert not G1_XCDN or (8 <= N_TILES <= 15 and G1_FOLD and not bool(_s2.get("g1_team", 0)))
     G1_TEAM = bool(_s2.get("g1_team", 0))
@@ -2404,20 +2378,8 @@ def compile_mega_moe_stage1(
     DISP_PRESEND = int(_s2.get("disp_presend", 0))
     # disp_presend_rows: the presend covers disp_presend_rows // tokens experts (between disp_presend and 64).
     DISP_PRESEND_ROWS = int(_s2.get("disp_presend_rows", 0))
-    # disp_ordered (sender CTAs): every dedup row goes through emit_ordered_rows, run by the CTAs with the last
-    # disp_ordered tickets (consumer CTAs first, then producer CTAs once their payload is done); the payload tasks send
-    # only the route headers.
     DISP_ORDERED = int(_s2.get("disp_ordered", 0))
-    # g1_ord_claim: with g1_xcd_n and disp_ordered, claim position p runs m-tile TILE_ORDER[p] (_plan_expert_slice).
     G1_ORD_CLAIM = bool(_s2.get("g1_ord_claim", 0))
-    # sched_gate = (tiles, tokens, early P): with g1_xcd_n and disp_ordered, each rank picks that schedule or the
-    # original one per launch. Destination (the plan, MAX_EXPERT_TILES word 1): the g1_xcd_n claims, the g1_ord_claim
-    # order and g2_early's P when its largest expert holds at least 1/8 of its m-tiles and at least `tiles` of them, or
-    # the rank holds at least tokens * top-k rows; else the shard / ready-queue claims, index order and `early P`.
-    # Source (emit_ordered_choice, PAIR_READY word 2 + parity): ordered rows when some destination looks skewed in
-    # the same way from this rank's counts, or the rank holds at least `tokens` tokens; else the presend and the
-    # payload tasks carry the rows. Neither choice is seen by a peer: a row is stamped in ROW_ARRIVED and a tile
-    # published in TILE_READY the same way by either sender.
     SCHED_GATE = _s2.get("sched_gate")
     assert SCHED_GATE is None or (G1_XCDN and DISP_ORDERED and G2_EARLY_K and G2_EARLY_XCD)
     if SCHED_GATE is not None:
@@ -2434,17 +2396,9 @@ def compile_mega_moe_stage1(
     G2_FOLD = int(_s2.get("g2_fold", 0))
     # g2_nt_single (with g2_fold): a GEMM2 unit whose m-block is its expert's only one streams W2 (second body).
     G2_NT_SINGLE = bool(_s2.get("g2_nt_single", 0))
-    # g2_a_ahead: a GEMM2 unit claims its successor before its K-loop and, once its epilogue's stores are issued
-    # (the epilogue's C region is dead again), issues the successor's A / A-scale LDS copies, so they land under
-    # the unit's peer-store drain and close instead of ahead of the successor's first K-step.
-    # g2_xcd_n: GEMM2 claims by XCD and n-block, as g1_xcd_n does for GEMM1: XCD y owns n-block y and walks the
-    # m-blocks in order (the n-blocks past 8 of m-block 8 q + y are its own too), steals from the next XCDs' heads
-    # once its own is spent, then takes the m-blocks past the last group of 8 from the tail head. A unit is
-    # m-block * n-blocks + n-block.
     G2_XCDN = bool(_s2.get("g2_xcd_n", 0))
     assert not G2_XCDN or (G2_XCD_CHUNK > 0 and G2_M_GROUP > 0 and 8 <= model_dim // S2_BN <= 15)
     G2_A_AHEAD = bool(_s2.get("g2_a_ahead", 0))
-    # Debug variant (g2_a_ahead 2): the successor is claimed early but never preloaded.
     G2_A_AHEAD_CLAIM_ONLY = int(_s2.get("g2_a_ahead", 0)) == 2
     # With g2_skip_pad, one byte an m-block past the GEMM2 claim words holds its claim outcome, in the A-scale LDS
     # bytes GEMM2 leaves unused.
@@ -2558,7 +2512,6 @@ def compile_mega_moe_stage1(
 
     def _g2_group_decode(unit, total_m, tile_order=None):
         if const_expr(tile_order is not None):
-            # g1_ord_claim: GEMM2 walks the m-blocks in GEMM1's claim order (the m-tile of m-block m's position).
             assert S2_SBM == 2 * S2_BM
             pm, pn = _g2_group_decode(unit, total_m)
             pt = load_at(AddrBuffer(tile_order), pm >> fx.Int32(1), fx.Int32, 1)
@@ -2673,9 +2626,6 @@ def compile_mega_moe_stage1(
         generation = ticket64 // fx.Int64(launch_grid_x)
         ticket = fx.Int32(ticket64 - generation * fx.Int64(launch_grid_x))
         if const_expr(G1_TEAM):
-            # Roles by workgroup id, not by arrival: a GEMM1 team (same XCD w % 8, same w // 64) holds consecutive
-            # tickets, so the owner, the payload producers and the presend consumers fill whole teams and no team
-            # waits for one late member.
             ticket = (fx.block_idx.x >> fx.Int32(6)) * fx.Int32(64) + (fx.block_idx.x & fx.Int32(7)) * fx.Int32(8) + (
                 (fx.block_idx.x >> fx.Int32(3)) & fx.Int32(7))
         gate_addr = a_epoch_gate + fx.Int64(grid_epoch_slot * 4)
@@ -2742,7 +2692,6 @@ def compile_mega_moe_stage1(
                             fx.Int32(1 << 28 if G2_EARLY_K and shard == G2_EARLY_SHARD and not G1_XCDN else 0))
                     buf_copy_store(ptr_buf_tensor(a_work_tail, fx.Int32), fx.Int32(0), fx.Int32(0))
                 if const_expr(G1_TEAM or G1_XCDN):
-                    # The run head (word 0) and every team's arrival / start / publish words restart at zero.
                     if tid < fx.Int32(8 * 16):
                         buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
                     if const_expr(not DISP_EARLY_HIST):
@@ -2754,7 +2703,6 @@ def compile_mega_moe_stage1(
                     for shard in range_constexpr(G2_SHARDS):
                         buf_copy_store(ctr_rsrc, fx.Int32(G2_HEAD_BYTE_OFF // 4 + shard * 16), fx.Int32(0))
                     if const_expr(G2_XCDN):
-                        # The tail head (word 1 of head 0's line).
                         buf_copy_store(ctr_rsrc, fx.Int32(G2_HEAD_BYTE_OFF // 4 + 1), fx.Int32(0))
                 for _ci in range_constexpr(ceildiv(MAX_G2_M_BLOCKS, TOTAL_THREADS)):
                     clr = tid + fx.Int32(_ci * TOTAL_THREADS)
@@ -2787,8 +2735,6 @@ def compile_mega_moe_stage1(
                     _wait_launch_ready(peer)
                 _clear_local()
             if const_expr(SCHED_GATE is not None):
-                # Wave 1 (off the handshake, which wave 0 runs): this launch's rows choice, in place before the gate,
-                # so no CTA waits for it after the gate; the producers' histogram is complete before the gate too.
                 assert DISP_EARLY_HIST
                 if (tid >> fx.Int32(6)) == fx.Int32(1):
                     emit_ordered_choice(fz_total_experts=fz_total_experts, fz_npes=fz_npes, fz_tile_m=fz_tile_m,
@@ -2855,7 +2801,6 @@ def compile_mega_moe_stage1(
             # fmt: on
 
         def _rows_ordered():
-            # sched_gate: this launch's ordered-rows choice, stored by the owner before the gate (emit_ordered_choice).
             return ptr_buf_tensor(a_pair_ready, fx.Int32)[fx.Int32(2) + payload_parity] != fx.Int32(0)
 
         if const_expr(DISP_ORDERED):
@@ -2869,11 +2814,10 @@ def compile_mega_moe_stage1(
                     else:
                         _presend()
             else:
-                # No expert's rows ride with the payload tasks.
                 presend_limit = fx.Int32(fz_epr)
                 if ticket >= fx.Int32(max(launch_grid_x - DISP_ORDERED, dispatch_blocks + 1)):
                     _ordered_rows()
-        elif const_expr(DISP_PRESEND > 0):  # noqa: SIM102
+        elif const_expr(DISP_PRESEND > 0):
             if ticket > fx.Int32(dispatch_blocks):
                 _presend()
 
@@ -2885,7 +2829,6 @@ def compile_mega_moe_stage1(
                 bucket_cap=fz_mtpr if DISP_BUCKET else 0,
             )
             if const_expr(SCHED_GATE is not None):
-                # Ordered rows: no expert's rows ride with the payload tasks.
                 presend_limit = _rows_ordered().select(fx.Int32(fz_epr), presend_limit)
             producers_per_destination = fx.Int32(dispatch_blocks // fz_npes)
             chunks_per_destination = fx.Int32(ceildiv(fz_mtpr, payload_chunk_rows))
@@ -2940,7 +2883,6 @@ def compile_mega_moe_stage1(
         os_rsrc = ptr_buf_tensor(fx.get_iter(out_scale), fx.Int8, num_records_bytes=os_nbytes)
 
         if const_expr(G1_TEAM):
-            # Workgroup w runs on XCD w % 8; its in-XCD index w // 8 picks the team (index // 8) and the member.
             t_team = (fx.block_idx.x & fx.Int32(7)) * fx.Int32(4) + (fx.block_idx.x >> fx.Int32(6))
             t_member = (fx.block_idx.x >> fx.Int32(3)) & fx.Int32(7)
             t_arr = a_work_head + fx.Int64(fx.Int32(16) + t_team) * fx.Int64(4)
@@ -2950,15 +2892,12 @@ def compile_mega_moe_stage1(
             t_leave_ptr = ctl + CTL_TEAM_LEAVE
 
             def _team_spin_ge(addr, target):
-                # A zero RMW reads the word coherently at agent scope.
                 cur = fx.Int32(comm_ops.atomic_add_agent(addr, fx.Int32(0)))
                 while cur < target:
                     cur = fx.Int32(comm_ops.atomic_add_agent(addr, fx.Int32(0)))
                 return cur
 
             def _team_start():
-                # Thread 0: this member is ready for its K-loop (or has no tile this round); every member of the
-                # round's team passes together.
                 t_rnd = fx.Int32(fx.ptr_load(t_round_ptr, result_type=T.i32))
                 comm_ops.atomic_add_agent(t_start, fx.Int32(1))
                 _team_spin_ge(t_start, t_rnd * fx.Int32(G1_TEAM_SIZE))
@@ -3073,7 +3012,6 @@ def compile_mega_moe_stage1(
             g1_total_runs = ceildiv(num_m_tiles, fx.Int32(G1_TEAM_SIZE)) * fx.Int32(N_TILES)
 
         def _sched_new():
-            # sched_gate: the plan's schedule choice for this launch (1: the g1_xcd_n claims).
             return ptr_buf_tensor(_disp_ptr(DispatchSlot.MAX_EXPERT_TILES), fx.Int32)[fx.Int32(1)]
 
         if tid == fx.Int32(0):
@@ -3085,7 +3023,6 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(fx.Int32(0), ctl + CTL_TEAM_LEAVE)
             if const_expr(G2_EARLY_K > 0):
                 if const_expr(G1_TEAM):
-                    # Whole teams leave early: every XCD keeps the same number of early workgroups.
                     early_cta = ((xcd_index >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) == fx.Int32(0)
                 elif const_expr(G2_EARLY_XCD):
                     early_cta = (xcd_index % fx.Int32(G2_EARLY_K)) == fx.Int32(0)
@@ -3099,22 +3036,18 @@ def compile_mega_moe_stage1(
                     early_p = (i32_cur_tok <= fx.Int32(G2_EARLY_MID_TOK)).select(fx.Int32(G2_EARLY_P_MID), early_p)
                 early_thr = early_cta.select(total_work * early_p // fx.Int32(16), total_work)
                 if const_expr(G1_XCDN):
-                    # The early workgroup's limit, in tasks of its own XCD head.
                     x_tasks = (num_m_tiles // fx.Int32(8)) * fx.Int32(N_TILES)
                     if const_expr(SCHED_GATE is not None):
-                        # The original claims: limit << 3 | claim shard.
                         fx.ptr_store((_sched_new() != fx.Int32(0)).select(
                             early_cta.select(x_tasks * early_p // fx.Int32(16), x_tasks),
                             (early_thr << fx.Int32(3)) | work_shard), early_word)
                     else:
                         fx.ptr_store(early_cta.select(x_tasks * early_p // fx.Int32(16), x_tasks), early_word)
                 elif const_expr(G1_TEAM):
-                    # The team leader's limit, in runs.
                     fx.ptr_store(early_cta.select(g1_total_runs * early_p // fx.Int32(16), g1_total_runs), early_word)
                 else:
                     fx.ptr_store((early_thr << fx.Int32(3)) | work_shard, early_word)
             if const_expr(G1_ORD_CLAIM):
-                # The plan published its tile order with a system release.
                 comm_ops.fence_system_acquire()
             ready_order = ptr_buf_tensor(_disp_ptr(DispatchSlot.READY_TILE_TAIL), fx.Int32)[fx.Int32(1)]
             fx.ptr_store(ready_order, ready_slot_ptr)
@@ -3123,7 +3056,6 @@ def compile_mega_moe_stage1(
                 epoch_slot_ptr,
             )
         def _claim_xcd_n():
-            # Thread 0: the next unit of the claims by XCD and n-tile (-1: none left).
             x_own = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
             x_full = (num_m_tiles // fx.Int32(8)) * fx.Int32(N_TILES)
             work = fx.Int32(-1)
@@ -3138,15 +3070,11 @@ def compile_mega_moe_stage1(
                             x_r = x_t - x_q * fx.Int32(N_TILES)
                             x_m = x_q * fx.Int32(8) + (x_r < fx.Int32(8)).select(x_r, x_y)
                             x_n = (x_r < fx.Int32(8)).select(x_y, x_r)
-                            # (Following the plan's ready queue here was slower with a hot expert: 8.86 vs
-                            # 6.89 ms.)
                             work = x_m * fx.Int32(N_TILES) + x_n
                             if const_expr(x_i == 0):  # noqa: SIM102
                                 if x_t >= fx.Int32(fx.ptr_load(early_word, result_type=T.i32)):
-                                    # An early workgroup: this is its last GEMM1 unit.
                                     fx.ptr_store(fx.Int32(1), ctl + CTL_TEAM_LEAVE)
                 if work < fx.Int32(0):
-                    # The m-tiles past the last full group of 8, n-tile innermost (head word 1).
                     x_tt = fx.Int32(comm_ops.atomic_add_agent(a_work_head + fx.Int64(4), fx.Int32(1)))
                     x_w = (num_m_tiles // fx.Int32(8)) * fx.Int32(8 * N_TILES) + x_tt
                     if x_w < total_work:
@@ -3154,8 +3082,6 @@ def compile_mega_moe_stage1(
             return work
 
         def _claim_base():
-            # Thread 0: the next unit of the shard claims (any unit past total_work: none left) or of the
-            # plan's ready queue.
             work = fx.Int32(0)
             if fx.Int32(fx.ptr_load(ready_slot_ptr, result_type=T.i32)) == fx.Int32(0):
                 if const_expr(G2_EARLY_K > 0):
@@ -3231,10 +3157,6 @@ def compile_mega_moe_stage1(
                 elif const_expr(G1_XCDN):
                     work = _claim_xcd_n()
                 elif const_expr(G1_TEAM):
-                    # Round g: the first member to arrive claims the team's run and publishes
-                    # (g + 1) << 16 | last << 15 | run + 1 (run + 1 == 0: the team leaves GEMM1; last: it leaves at
-                    # its next round). All 8 members passed the previous round's start together, so the arrival
-                    # count of round g starts at 8 g.
                     t_g = fx.Int32(fx.ptr_load(t_round_ptr, result_type=T.i32))
                     t_prev = fx.Int32(comm_ops.atomic_add_agent(t_arr, fx.Int32(1)))
                     t_word = fx.Int32(0)
@@ -3248,7 +3170,6 @@ def compile_mega_moe_stage1(
                             if t_claim >= fx.Int32(fx.ptr_load(early_word, result_type=T.i32)):
                                 t_last = fx.Int32(1)
                         t_word = ((t_g + fx.Int32(1)) << fx.Int32(16)) | (t_last << fx.Int32(15)) | (t_run + fx.Int32(1))
-                        # The publish word only grows within a launch: an atomic add of the difference stores it.
                         t_old = fx.Int32(comm_ops.atomic_add_agent(t_pub, fx.Int32(0)))
                         comm_ops.atomic_add_agent(t_pub, t_word - t_old)
                     else:
@@ -3256,7 +3177,6 @@ def compile_mega_moe_stage1(
                     t_run = (t_word & fx.Int32(0x7FFF)) - fx.Int32(1)
                     fx.ptr_store((t_word >> fx.Int32(15)) & fx.Int32(1), t_leave_ptr)
                     fx.ptr_store(t_g + fx.Int32(1), t_round_ptr)
-                    # -1: the team leaves; -2: this member has no m-tile in the run (the last, short group).
                     work = fx.Int32(-1)
                     if t_run >= fx.Int32(0):
                         t_grp = t_run // fx.Int32(N_TILES)
@@ -3265,10 +3185,9 @@ def compile_mega_moe_stage1(
                             t_m * fx.Int32(N_TILES) + (t_run - t_grp * fx.Int32(N_TILES)), fx.Int32(-2))
                 else:
                     work = _claim_base()
-                if const_expr(G1_ORD_CLAIM):  # noqa: SIM102
+                if const_expr(G1_ORD_CLAIM):
                     o_has = work >= fx.Int32(0)
                     if const_expr(SCHED_GATE is not None):
-                        # The original claims return units past total_work once the work is spent.
                         o_has = o_has & (work < total_work)
                     if o_has:
                         o_m = work // fx.Int32(N_TILES)
@@ -3320,7 +3239,6 @@ def compile_mega_moe_stage1(
                     if const_expr(G1_TEAM):
                         g1_mode = (work == fx.Int32(-2)).select(fx.Int32(4), g1_mode)
                         if g1_mode == fx.Int32(4):
-                            # No tile this round: the member still counts toward its team's start.
                             _team_start()
                     fx.ptr_store(g1_mode, has_work_word)
                 fx.barrier()
@@ -3407,8 +3325,6 @@ def compile_mega_moe_stage1(
         # Thread-0-private claim-ahead words: the claim a unit's publish took for the next unit (has -1: none taken).
         g2_ahead_unit = g2_scratch + 3
         g2_ahead_has = g2_scratch + 4
-        # g2_a_ahead: thread 0's descriptor of the successor whose A copies the current unit issues (word 5), and
-        # of the unit the loop head just broadcast (word 6): m-block | fold << 30, -1 none.
         g2_pnext = g2_scratch + 5
         g2_pcur = g2_scratch + 6
         if tid == fx.Int32(0):
@@ -3489,8 +3405,6 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(g2_next[1], g2_ahead_has)
 
         def _g2_ahead_issue():
-            # Thread 0, before the unit's K-loop: claim the successor; it is preloaded when it runs (not skipped)
-            # and its GEMM1 m-tile is already complete (no spin here: an unfinished one is preloaded by itself).
             if tid == fx.Int32(0):
                 g2_next = _g2_claim()
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
@@ -3510,12 +3424,7 @@ def compile_mega_moe_stage1(
             return fx.ptr_load(g2_pnext)
 
         def _g2_ahead_acquire():
-            # Thread 0, after the unit's K-loop (none of its loads is in flight any more) and ahead of the
-            # epilogue's barriers: the acquire for the successor's A rows and scales. Issued with the early claim
-            # instead, a load of this unit still in flight (its A-scale rows share a cache line with the
-            # successor's first row) could return after the invalidate and re-cache that line stale; seen as rare
-            # wrong rows when GEMM2 follows GEMM1 closely (skewed routing).
-            if tid == fx.Int32(0):
+            if tid == fx.Int32(0):  # noqa: SIM102
                 if fx.Int32(fx.ptr_load(g2_pnext, result_type=T.i32)) >= fx.Int32(0):
                     comm_ops.fence_agent_acquire()
 
@@ -3608,7 +3517,6 @@ def compile_mega_moe_stage1(
                 )
             fx.barrier()
             g2_unit_b = Vec(g2_scratch_view.load())[0]
-            # A value (not None) so the fold-less kernels can carry it through the unit's dynamic branch.
             g2_fold_b = fx.Int32(0) != fx.Int32(0)
             g2_nt_b = None
             if const_expr(G2_FOLD):
@@ -3634,7 +3542,6 @@ def compile_mega_moe_stage1(
                         g2_n_b = g2_unit_b - g2_m_b * fx.Int32(g2_num_n_blocks)
                 g2_ahead_kw = {}
                 if const_expr(G2_A_AHEAD):
-                    # Whether the predecessor issued this unit's A copies (thread 0 copied its descriptor at the head).
                     g2_want = g2_fold_b.select(g2_m_b | fx.Int32(1 << 30), g2_m_b) if const_expr(G2_FOLD) else g2_m_b
                     g2_pre_b = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_pcur)))
                     g2_ahead_kw = {
@@ -4088,7 +3995,6 @@ class LargeMRuntime:
             "local_cursor": torch.zeros(total_experts + self.world_size, dtype=torch.int32, device=self.dev),
             "pair_order": pair_order,
             "pair_base": torch.empty(total_experts, dtype=torch.int32, device=self.dev),
-            # Words 2..3 (sched_gate): the launch's ordered-rows choice, by parity.
             "pair_ready": torch.zeros(4, dtype=torch.int32, device=self.dev),
             "entry_count": torch.zeros(10, dtype=torch.int64, device=self.dev),
             "epoch_gate": torch.zeros(10, dtype=torch.int32, device=self.dev),
@@ -4096,7 +4002,6 @@ class LargeMRuntime:
             "work_head": torch.zeros(8 * 16, dtype=torch.int32, device=self.dev),
             "work_tail": torch.zeros(1, dtype=torch.int32, device=self.dev),
             "expert_tile_end": torch.empty(self.epr, dtype=torch.int32, device=self.dev),
-            # Word 1 (sched_gate): the plan's GEMM1 schedule choice.
             "max_expert_tiles": torch.zeros(2, dtype=torch.int32, device=self.dev),
             "payload_chunk_done": torch.zeros(total_experts, dtype=torch.int32, device=self.dev),
             "tile_expected": torch.zeros(metadata_blocks, dtype=torch.int32, device=self.dev),
