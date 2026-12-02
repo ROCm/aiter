@@ -127,9 +127,14 @@ def _check_gated_combine(group, hl, dim, tokens, max_tokens, row_counts, gen):
         torch.cuda.synchronize()
         _assert_rounded_once(captured, expected())
     del graph
+    every_other = torch.empty(
+        tokens, 2 * hl * dim, device="cuda", dtype=torch.bfloat16
+    )[:, ::2]
     for bad, why in (
         (gate.float(), "bf16"),
-        (wide, "dense last dimension"),
+        (wide, "[tokens, heads * dim]"),
+        # the right shape, but stride(-1) 2: only the dense-last-dim check rejects it
+        (every_other, "dense last dimension"),
         (wide[:, 1 : hl * dim + 1], "32-bit"),
     ):
         try:
