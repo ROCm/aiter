@@ -251,7 +251,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     if persistent_workers:
         if cluster_m != 1:
             raise ValueError("persistent workers require cluster_m=1")
-        if stage2_scatter is not None and stage2_scatter.combine_quant_bits:
+        quant_wire = stage2_scatter is not None and stage2_scatter.combine_quant_bits
+        if quant_wire and iod_loc not in (1, 2):
             raise ValueError(
                 "a tuned persistent EP scatter grid is for an unquantized "
                 "combine wire; the IOD schedule sets its own"
