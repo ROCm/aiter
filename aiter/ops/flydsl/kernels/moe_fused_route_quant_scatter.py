@@ -58,6 +58,7 @@ Grid  : (ceil(numel / warps_per_block), 1, 1)   numel = token_num*topk
 Block : (BLOCK_THREADS, 1, 1)
 """
 
+import functools
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
@@ -67,6 +68,7 @@ from flydsl.expr import arith, const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels import tdm_ops_gfx1250 as tdm_ops
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
@@ -126,24 +128,13 @@ class _EpPsumScanStorage:
 TP_ROUTE_MAX_EXPERTS = BLOCK_THREADS
 # Most routes one quant block owns: a token-multidest block of 8 tokens, topk 8.
 TP_ROUTE_MAX_OWN = 64
-# Ids per thread every TP route build loads at least: 8 x 256 threads cover the
-# 2048 routes the grouped MoE hands it, so one build serves every batch instead
-# of one per power-of-two bucket of routes.
-TP_ROUTE_MIN_SLOTS = 8
-# Most routes a TP route build takes: the TP_ROUTE_MIN_SLOTS build. The wrapper
-# refuses more, so the build never needs more id slots.
-TP_ROUTE_MAX_NUMEL = TP_ROUTE_MIN_SLOTS * BLOCK_THREADS
-
-
-def tp_route_slots(numel: int) -> int:
-    """``tp_route_slots`` for ``numel`` routes (at most TP_ROUTE_MAX_NUMEL):
-    ids each thread of the block loads. Always TP_ROUTE_MIN_SLOTS, so the batch
-    is not part of the compile key. A slot wholly past ``numel`` skips its
-    load; in the last partly used slot, threads past ``numel`` load the last id
-    and count nothing."""
-    if numel > TP_ROUTE_MAX_NUMEL:
-        raise ValueError(f"TP route takes at most {TP_ROUTE_MAX_NUMEL} routes")
-    return TP_ROUTE_MIN_SLOTS
+# Ids per thread a TP route build loads: 8 x 256 threads cover the 2048 routes
+# the grouped MoE hands it, so one build serves every batch. A slot wholly past
+# ``numel`` skips its load; in the last partly used slot, threads past ``numel``
+# load the last id and count nothing.
+TP_ROUTE_SLOTS = 8
+# Most routes a TP route build takes; the wrapper refuses more.
+TP_ROUTE_MAX_NUMEL = TP_ROUTE_SLOTS * BLOCK_THREADS
 
 
 @fx.struct
@@ -1892,6 +1883,8 @@ def build_moe_fused_quant_preshuffle_module(
     return launch_fused
 
 
+@aot_factory("moe_fused_quant_preshuffle_route_ksplit")
+@functools.cache
 def build_moe_fused_quant_preshuffle_route_ksplit_module(
     feat_dim: int,
     wmma_rep: int,
@@ -2501,6 +2494,8 @@ def token_multidest_tdm_chunks(
     return 0
 
 
+@aot_factory("moe_token_multidest_quant")
+@functools.cache
 def build_moe_token_multidest_quant_module(
     feat_dim: int,
     wmma_rep: int,
@@ -3107,6 +3102,8 @@ def _fused_preshuffle_k_chunks(L) -> int:
     return src_dwords // k_chunk
 
 
+@aot_factory("moe_token_multidest_compact_quant")
+@functools.cache
 def build_moe_token_multidest_compact_quant_module(
     feat_dim: int,
     wmma_rep: int,

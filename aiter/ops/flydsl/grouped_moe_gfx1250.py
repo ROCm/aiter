@@ -12,6 +12,7 @@ Set AITER_FLYDSL_DISABLE_GEMM1_ACT=1 to move gate/up activation out of GEMM1
 into the separate quant/preshuffle kernel (also disables GEMM1 requantization).
 """
 
+import contextlib
 import csv
 import functools
 import os
@@ -23,7 +24,13 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.jit.utils.build_targets import base_gfx_arch
-from aiter.jit.utils.chip_info import get_gfx
+
+# Every get_gfx() below selects a code path or a tuned-config key at call time,
+# so it has to follow the live GPU. get_gfx() follows GPU_ARCHS and returns its
+# last entry on a multi-target build, which would both misfire the
+# gfx1250-strict a4w4 fallback on another GPU and skip it on an MI450 A0. Same
+# aliasing as aiter/ops/gemm_op_a8w8.py and aiter/ops/gemm_op_a4w4.py.
+from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.moe_route_maps import (
     TP_ROUTE_PSUM_MAX_EXPERTS,
@@ -51,6 +58,63 @@ kernel_bench_callable = None
 # fused_moe_ rebuilds Stage2ScatterContext without MegaMoE's dispatch fields
 # (custom-op schema). MegaMoE stashes the live context here for the grouped helper.
 _MEGA_DISPATCH_TLS = threading.local()
+
+
+class MoeOutputEpilogue:
+    """A pending ``out = out * scale + addend`` for the next grouped MoE call's
+    gather-reduce (see ``moe_output_epilogue``)."""
+
+    __slots__ = ("addend", "before", "consumed", "scale")
+
+    def __init__(self, addend: torch.Tensor, scale: float, before):
+        self.addend = addend
+        self.scale = float(scale)
+        self.before = before
+        self.consumed = False
+
+
+_OUTPUT_EPILOGUE_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def moe_output_epilogue(addend: torch.Tensor, scale: float = 1.0, before=None):
+    """Fold ``out = out * scale + addend`` into the gather-reduce of the grouped
+    MoE call run inside the block, e.g. a routed scale and a shared expert's
+    output added to the routed output. Each step is rounded to the output dtype,
+    so the bytes are those of ``moe_out * scale`` then ``+ addend`` as separate
+    torch ops (the multiply is skipped at scale 1.0). ``before`` runs right
+    before that launch, e.g. the wait for the stream producing ``addend``.
+
+    Yields the epilogue; ``consumed`` says whether a gather-reduce took it. A
+    call that ends elsewhere (EP scatter, other MoE paths) leaves it unconsumed
+    and the caller applies it itself. Python-side state: use it in eager code
+    (an opaque custom op), not under torch.compile tracing.
+    """
+    epi = MoeOutputEpilogue(addend, scale, before)
+    prev = getattr(_OUTPUT_EPILOGUE_TLS, "value", None)
+    _OUTPUT_EPILOGUE_TLS.value = epi
+    try:
+        yield epi
+    finally:
+        _OUTPUT_EPILOGUE_TLS.value = prev
+
+
+def _take_output_epilogue(
+    token_num: int, model_dim: int, dtype
+) -> MoeOutputEpilogue | None:
+    epi = getattr(_OUTPUT_EPILOGUE_TLS, "value", None)
+    if epi is None or epi.consumed:
+        return None
+    a = epi.addend
+    if (
+        a.shape != (token_num, model_dim)
+        or a.dtype != dtype
+        or not a.is_contiguous()
+        or dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return None
+    epi.consumed = True
+    return epi
 
 
 def set_flydsl_dispatch_context(ctx: Stage2ScatterContext | None):
@@ -154,7 +218,14 @@ def _find_grouped_config(
     q_dtype_w,
     quant_type,
     ep_fused: bool = False,
+    split_m: int | None = None,
 ):
+    """The tuned row for ``token_num`` (a ``_get_padded_m`` bucket).
+
+    ``split_m`` is the M before padding. A compatible row tuned at a token in
+    ``[split_m, token_num)`` splits that power-of-two bucket and serves M
+    instead of the bucket's row; the smallest such token wins.
+    """
     from aiter.jit.utils.chip_info import get_cu_num
 
     keys = {
@@ -209,14 +280,19 @@ def _find_grouped_config(
 
     max_token = 0
 
-    def _matches(row, *, require_cu_num: bool):
-        nonlocal max_token
+    def _compatible(row, *, require_cu_num: bool):
         for k, v in keys.items():
             if k == "token" or (k == "cu_num" and not require_cu_num):
                 continue
             cell = _cell(row, k)
             if cell and cell != v:
                 return False
+        return True
+
+    def _matches(row, *, require_cu_num: bool):
+        nonlocal max_token
+        if not _compatible(row, require_cu_num=require_cu_num):
+            return False
         token = _cell(row, "token")
         if token.isdigit():
             max_token = max(max_token, int(token))
@@ -227,6 +303,21 @@ def _find_grouped_config(
         if not matches:
             matches = [row for row in rows if _matches(row, require_cu_num=False)]
         return matches
+
+    if split_m is not None and 0 < int(split_m) < int(token_num):
+        # Same cu_num preference as _find_matches: relaxed only when the
+        # shape has no row for this cu_num at all.
+        shape_rows = [r for r in rows if _compatible(r, require_cu_num=True)]
+        if not shape_rows:
+            shape_rows = [r for r in rows if _compatible(r, require_cu_num=False)]
+        splits = sorted(
+            int(t)
+            for r in shape_rows
+            if (t := _cell(r, "token")).isdigit()
+            and int(split_m) <= int(t) < int(token_num)
+        )
+        if splits:
+            keys["token"] = str(splits[0])
 
     matches = _find_matches()
     if not matches and 0 < max_token < token_num:
@@ -781,6 +872,9 @@ def _grouped_a8w4_tdm_moe(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     a1_scale=None,
+    post_gemm2_rms_weight: torch.Tensor | None = None,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     herd_topk=0,
     herd_routed_scaling_factor=1.0,
     output=None,
@@ -1250,6 +1344,7 @@ def _grouped_a8w4_tdm_moe(
                 int(stage2_scatter.max_tokens_per_rank) * int(topk)
             ),
             "ep_row_map": ep_rowmap,
+            "post_gemm2_rmsnorm": post_gemm2_rms_weight is not None,
         }
         if enable_ep_scatter
         else {}
@@ -1789,10 +1884,29 @@ def _grouped_a8w4_tdm_moe(
         )
 
     if enable_ep_scatter:
-        # GEMM2 already P2P-wrote every route-weighted result into the peers'
-        # combine buffers, so this only satisfies the custom-op's return contract;
+        # GEMM2 already P2P-wrote every route result into the peers' combine
+        # buffers, so this only satisfies the custom-op's return contract;
         # MegaMoE ignores its contents and consumes comb_inp instead.
         return torch.empty((token_num, model_dim), dtype=dtype, device=device)
+
+    if post_gemm2_rms_weight is not None:
+        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import rmsnorm_flydsl_out
+
+        if topids_to_rows is None:
+            raise NotImplementedError(
+                "post-GEMM2 RMSNorm needs the route -> row map on this path"
+            )
+
+        grouped_rows = grouped_out.view(-1, model_dim)
+        rmsnorm_flydsl_out(
+            grouped_rows,  # norm in place
+            grouped_rows,
+            post_gemm2_rms_weight,
+            float(post_gemm2_rms_eps),
+            zero_centered=post_gemm2_rms_zero_centered,
+            row_map=topids_to_rows,
+            num_valid_tokens=_ep_nvt if _is_ep else None,
+        )
 
     moe_out = (
         torch.empty((token_num, model_dim), dtype=dtype, device=device)
@@ -1813,14 +1927,34 @@ def _grouped_a8w4_tdm_moe(
             if doweight_stage1
             else topk_weight.contiguous()
         )
+    # A caller's pending `* scale + addend` (shared expert add) rides along.
+    epi = None if _is_ep else _take_output_epilogue(token_num, model_dim, moe_out.dtype)
+    if epi is not None and epi.before is not None:
+        epi.before()
     flydsl_moe_gather_reduce(
         grouped_out,
         topids_to_rows,
         gather_w,
         out=moe_out,
         num_valid_tokens=(_ep_nvt if _is_ep else None),
+        addend=None if epi is None else epi.addend,
+        addend_scale=1.0 if epi is None else epi.scale,
     )
     return moe_out
+
+
+def _is_gfx1250_strict(gfx: str) -> bool:
+    """gfx1250-strict (MI450 A0): a gfx1250-family identity other than the base."""
+    return gfx != "gfx1250" and base_gfx_arch(gfx) == "gfx1250"
+
+
+@functools.cache
+def _warn_strict_a4w4_as_a8w4(gfx: str) -> None:
+    logger.warning(
+        "[grouped-moe] %s has no wmma-f4-insts (MI450 A0 errata, ROCm/aiter#8527): "
+        "running the a4w4 MoE as a8w4 (fp8 activations, same mxfp4 weights)",
+        gfx,
+    )
 
 
 def grouped_gemm_gfx1250_a8w4(
@@ -1853,6 +1987,9 @@ def grouped_gemm_gfx1250_a8w4(
     situ_linear_beta: float = 1.0,
     stage2_scatter: Stage2ScatterContext | None = None,
     a1_scale: torch.Tensor | None = None,
+    post_gemm2_rms_weight: torch.Tensor | None = None,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     herd_topk: int = 0,
     herd_routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
@@ -1964,6 +2101,26 @@ def grouped_gemm_gfx1250_a8w4(
     is_grouped_a8w4 = q_dtype_a == dtypes.fp8 and w_is_mxfp4
     if not (is_grouped_a4w4 or is_grouped_a8w4):
         return None
+    # gfx1250-strict drops wmma-f4-insts (A0 errata), and the fp4-activation TDM
+    # GEMM always emits v_wmma_scale_f32_32x16x128_f4, which the strict target
+    # compiles into a matmul-less kernel (NaN output). Quantize the activations
+    # to fp8 instead: the a8w4 GEMM uses the A0-legal 16x16x128 f8f6f4 scaled
+    # WMMA and reads the same preshuffled mxfp4 weights and scales.
+    _gfx = get_gfx()
+    if is_grouped_a4w4 and _is_gfx1250_strict(_gfx):
+        if a1_scale is not None and hidden_states.dtype in (
+            dtypes.fp8,
+            torch.uint8,
+            dtypes.fp4x2,
+        ):
+            raise NotImplementedError(
+                f"grouped a4w4 MoE with pre-quantized fp4 activations is not "
+                f"supported on {_gfx}: it has no wmma-f4-insts (MI450 A0 errata, "
+                "ROCm/aiter#8527). Dispatch bf16 or fp8 activations instead."
+            )
+        _warn_strict_a4w4_as_a8w4(_gfx)
+        is_grouped_a4w4, is_grouped_a8w4 = False, True
+        q_dtype_a = dtypes.fp8
     data_format = "fp4" if is_grouped_a4w4 else "a8w4"
     q_dtype_w_key = dtypes.fp4x2 if w_is_mxfp4 else q_dtype_w
     _grouped_dbg(lambda: f"eligible data_format={data_format}")
@@ -1988,6 +2145,9 @@ def grouped_gemm_gfx1250_a8w4(
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
         topk = herd_topk
     _csv_tokens = token_num
+    # Only the compact recv bound splits a bucket: it takes a few values per
+    # run, while a per-call token count would key the lookup cache on every M.
+    _split_m = None
     if _cctx is not None and getattr(_cctx, "compact_layout", False):
         # Dummy topk_ids are (1, topk) so fused_moe does not treat compact_cap
         # as the token count. CSV still keys off the recv-token bucket -- this
@@ -1997,6 +2157,7 @@ def grouped_gemm_gfx1250_a8w4(
         _csv_tokens = int(getattr(_cctx, "compact_recv_bound", 0) or 0) or (
             int(_cctx.max_tokens_per_rank) * int(_cctx.world_size)
         )
+        _split_m = _csv_tokens
     if token_num == 0:
         # No tokens to compute (common in EP when a rank receives 0 dispatched
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
@@ -2008,6 +2169,7 @@ def grouped_gemm_gfx1250_a8w4(
     num_buffers = 2
     cfg_row = _find_grouped_config(
         token_num=_get_padded_m(_csv_tokens),
+        split_m=_split_m,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,
@@ -2203,6 +2365,9 @@ def grouped_gemm_gfx1250_a8w4(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             a1_scale=a1_scale,
+            post_gemm2_rms_weight=post_gemm2_rms_weight,
+            post_gemm2_rms_eps=post_gemm2_rms_eps,
+            post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
             herd_topk=herd_topk,
             herd_routed_scaling_factor=herd_routed_scaling_factor,
             output=output,
@@ -2228,14 +2393,16 @@ def _get_compiled_gather_reduce(
     split_k: int = 1,
     vec_dwords: int = 2,
     w_dtype: str = "f32",
+    addend_scale: float | None = None,
 ):
     """Compile and cache the one-pass MoE gather-reduce kernel."""
     from aiter.ops.flydsl.kernels.moe_gather_reduce import (
         build_moe_gather_reduce_module,
     )
 
-    return build_moe_gather_reduce_module(
-        model_dim, topk, out_dtype, split_k, vec_dwords, w_dtype
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_gather_reduce_module.lazy(
+        model_dim, topk, out_dtype, split_k, vec_dwords, w_dtype, addend_scale
     )
 
 
@@ -2271,7 +2438,8 @@ def _get_compiled_contiguous_psum_remap():
         build_moe_contiguous_psum_remap_module,
     )
 
-    return build_moe_contiguous_psum_remap_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_contiguous_psum_remap_module.lazy()
 
 
 @functools.cache
@@ -2281,7 +2449,8 @@ def _get_compiled_route_psum_fused():
         build_moe_route_psum_fused_module,
     )
 
-    return build_moe_route_psum_fused_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_route_psum_fused_module.lazy()
 
 
 # One workgroup handles every route. NUMEL is advisory -- the route sweep is
@@ -2579,8 +2748,14 @@ def flydsl_moe_gather_reduce(
     num_valid_tokens: (
         torch.Tensor | None
     ) = None,  # (1,) int32; skip output tokens >= this (EP dead-tail)
+    addend: torch.Tensor | None = None,  # (token_num, model_dim), out's dtype
+    addend_scale: float = 1.0,
 ) -> torch.Tensor:
     """One-pass gather-reduce: out[t] = sum_k w[t,k] * grouped[topids_to_rows[t,k]].
+
+    With ``addend``, ``out[t] = out[t] * addend_scale + addend[t]`` folded into
+    the same pass, rounded to the output dtype after the reduce, after the
+    scale and after the add -- the bytes of the three separate torch ops.
 
     ``gather_w`` may be f32 (native route weights, no host-side cast) or match
     ``grouped_out``'s bf16/f16; the kernel accumulates in f32 either way. Slots
@@ -2617,9 +2792,21 @@ def flydsl_moe_gather_reduce(
             (token_num, model_dim), dtype=grouped_out.dtype, device=device
         )
 
+    if addend is not None:
+        assert (
+            addend.shape == (token_num, model_dim)
+            and addend.dtype == grouped_out.dtype
+            and addend.is_contiguous()
+        ), f"addend must be a contiguous ({token_num}, {model_dim}) {grouped_out.dtype}"
     gather_vec = _choose_gather_reduce_vec(token_num, model_dim)
     launch = _get_compiled_gather_reduce(
-        model_dim, topk, out_dtype, split_k, gather_vec, w_dtype
+        model_dim,
+        topk,
+        out_dtype,
+        split_k,
+        gather_vec,
+        w_dtype,
+        None if addend is None else float(addend_scale),
     )
     slice_stride_dw = E * max_m * (model_dim // 2)
     # Skip dead-tail output tokens whose route map is unwritten. Default (no
@@ -2643,6 +2830,8 @@ def flydsl_moe_gather_reduce(
         token_num,
         slice_stride_dw,
         ptr_arg(num_valid_tokens_i32),
+        # Without an addend the kernel never reads this pointer; pass null.
+        ptr_arg(addend if addend is not None else torch.empty(0, device=device)),
         current_stream_arg(),
     )
     return out
@@ -2862,7 +3051,8 @@ def _get_compiled_scatter_preshuffle_scale(
         build_moe_scatter_copy_preshuffle_scale_module,
     )
 
-    return build_moe_scatter_copy_preshuffle_scale_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_scatter_copy_preshuffle_scale_module.lazy(
         row_bytes, wmma_rep, scale_k_per_tile, gather=gather
     )
 

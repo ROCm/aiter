@@ -2718,7 +2718,8 @@ def _get_compiled_fused_route_quant_scatter_st_ksplit(
 def _get_compiled_topids_to_rows():
     from aiter.ops.flydsl.kernels.moe_route_maps import build_moe_topids_to_rows_module
 
-    return build_moe_topids_to_rows_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_topids_to_rows_module.lazy()
 
 
 @functools.lru_cache(maxsize=128)
@@ -2727,7 +2728,8 @@ def _get_compiled_topids_to_rows_lds(n_buckets: int):
         build_moe_topids_to_rows_lds_module,
     )
 
-    return build_moe_topids_to_rows_lds_module(n_buckets)
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_topids_to_rows_lds_module.lazy(n_buckets)
 
 
 @functools.cache
@@ -3508,7 +3510,8 @@ def _get_compiled_token_multidest_compact_quant(
         build_moe_token_multidest_compact_quant_module,
     )
 
-    return build_moe_token_multidest_compact_quant_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_token_multidest_compact_quant_module.lazy(
         feat_dim=feat_dim,
         wmma_rep=wmma_rep,
         topk=topk,
@@ -3532,7 +3535,8 @@ def _get_compiled_token_multidest_quant(
         build_moe_token_multidest_quant_module,
     )
 
-    return build_moe_token_multidest_quant_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_token_multidest_quant_module.lazy(
         feat_dim=feat_dim,
         wmma_rep=wmma_rep,
         topk=topk,
@@ -3553,7 +3557,8 @@ def _get_compiled_apre_quant(
         build_moe_apre_quant_module,
     )
 
-    return build_moe_apre_quant_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_apre_quant_module.lazy(
         feat_dim,
         wmma_rep,
     )
@@ -3569,7 +3574,8 @@ def _get_compiled_apre_scatter(
         build_moe_apre_scatter_module,
     )
 
-    return build_moe_apre_scatter_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_apre_scatter_module.lazy(
         feat_dim,
         wmma_rep,
         src_scale_stride_bytes,
@@ -3595,7 +3601,8 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
         build_moe_fused_quant_preshuffle_route_ksplit_module,
     )
 
-    return build_moe_fused_quant_preshuffle_route_ksplit_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_fused_quant_preshuffle_route_ksplit_module.lazy(
         feat_dim=feat_dim,
         wmma_rep=wmma_rep,
         quant_mode=quant_mode,
@@ -3846,9 +3853,6 @@ def flydsl_moe_fused_quant_preshuffle(
 
     wave_size = get_warp_size()
     warps_per_block = 256 // wave_size
-    if tp_route_params is not None and topids_to_rows is None:
-        # The row-indexed branch would leave the route outputs unwritten.
-        raise ValueError("tp_route_params needs the route-indexed quant")
     route_in_quant = route_starts is not None
     if route_in_quant and (topids_to_rows is None or tp_route_params is not None):
         raise ValueError("route_starts needs topids_to_rows and no tp_route_params")
@@ -3866,7 +3870,7 @@ def flydsl_moe_fused_quant_preshuffle(
             from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
                 TP_ROUTE_MAX_EXPERTS,
                 TP_ROUTE_MAX_NUMEL,
-                tp_route_slots,
+                TP_ROUTE_SLOTS,
             )
 
             tp_experts = int(tp_route_params["experts"])
@@ -3928,7 +3932,7 @@ def flydsl_moe_fused_quant_preshuffle(
                     f"elements on {device}, and {n_rows} >= numel + "
                     "min(experts, numel) * (tile_m - 1) grouped rows"
                 )
-            tp_slots = tp_route_slots(numel)
+            tp_slots = TP_ROUTE_SLOTS
         if fuse_ep_psum:
             if int(ep_psum_params["experts"]) > 256:
                 raise ValueError(
@@ -4187,6 +4191,9 @@ def flydsl_moe_fused_quant_preshuffle(
         )
         return out_payload, out_scale
 
+    if tp_route_params is not None:
+        # This row-indexed kernel would leave the route outputs unwritten.
+        raise ValueError("tp_route_params needs the route-indexed quant")
     grid_blocks = (n_rows + warps_per_block - 1) // warps_per_block
 
     launch = _get_compiled_fused_quant_preshuffle(

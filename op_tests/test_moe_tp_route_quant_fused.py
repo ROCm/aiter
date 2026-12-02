@@ -26,6 +26,7 @@ gm = importlib.import_module("aiter.ops.flydsl.grouped_moe_gfx1250")
 mk = importlib.import_module("aiter.ops.flydsl.moe_kernels")
 MOE = {"experts": 17, "topk": 5, "model_dim": 256, "inter_dim": 256, "seed": 11}
 MOE.update(activation=fm.ActivationType.Swiglu, use_bias=True)
+PATTERNS = ("m3", "pad", "drop", "wide")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250",
     reason="the route-indexed pk8 quant is gfx1250 only",
@@ -134,7 +135,7 @@ def run_case(tokens, pattern, align, rep, experts=129, dim=1024):
 @benchmark()
 def bench_route_quant(tokens, pattern, align, rep, dim=1024):
     c = run_case(tokens, pattern, align, rep, dim=dim)
-    numel = tokens * 5  # bf16 rows in; payload, scale, id and row per route
+    numel = tokens * c["topk"]  # bf16 rows in; payload, scale, id and row per route
     nbytes = tokens * dim * 2 + numel * (dim // 2 + dim // 32 + 8)
     ret = {"gfx": get_gfx_runtime()}
     for name in ("split", "fused"):
@@ -263,11 +264,15 @@ def main():
         "-t", "--tokens", type=int, nargs="*", default=[1, 4, 16, 32, 64, 128, 256, 409]
     )
     parser.add_argument("-d", "--dim", type=int, nargs="*", default=[1024, 6144])
+    # "wide" is E = 256, top-8: at 256 tokens the 2048-route limit of the gate.
+    parser.add_argument(
+        "-p", "--pattern", nargs="*", default=["m3", "pad", "drop"], choices=PATTERNS
+    )
     args = parser.parse_args()
     rows = [
         bench_route_quant(t, p, 16, 1, dim=d)
         for d in args.dim
-        for p in ("m3", "pad", "drop")
+        for p in args.pattern
         for t in args.tokens
     ]
     df = pd.DataFrame(rows)

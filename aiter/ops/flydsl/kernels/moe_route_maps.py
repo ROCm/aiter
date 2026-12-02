@@ -7,11 +7,14 @@ Computes topids_to_rows (route -> grouped row) and rows_to_tokens (inverse)
 via per-expert atomicAdd. One thread per route, no host-side argsort.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import Int32
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.kernels_common import get_warp_size
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -150,6 +153,8 @@ def build_moe_route_maps_module():
     return launch_route_maps
 
 
+@aot_factory("moe_topids_to_rows")
+@functools.cache
 def build_moe_topids_to_rows_module():
     """JIT launcher: builds topids_to_rows only (no rows_to_tokens inverse)."""
 
@@ -206,6 +211,8 @@ def build_moe_topids_to_rows_module():
     return launch_topids_to_rows
 
 
+@aot_factory("moe_topids_to_rows_lds")
+@functools.cache
 def build_moe_topids_to_rows_lds_module(n_buckets: int):
     """Aggregate ordinary TP route counts per workgroup before global atomics.
 

@@ -49,11 +49,11 @@
   "version": 1
  },
  "fused_moe": {
-  "fingerprint": "250961a4d41c640a",
-  "signature": "hidden_states:positional:torch.Tensor, w1:positional:torch.Tensor, w2:positional:torch.Tensor, topk_weight:positional:torch.Tensor, topk_ids:positional:torch.Tensor, expert_mask:positional:torch.Tensor | None=None, activation:positional:int=ActivationType.Silu.value, quant_type:positional:int=QuantType.No.value, doweight_stage1:positional:bool=False, w1_scale:positional:torch.Tensor | None=None, w2_scale:positional:torch.Tensor | None=None, a1_scale:positional:torch.Tensor | None=None, a2_scale:positional:torch.Tensor | None=None, block_size_M:positional:int=-1, num_local_tokens:positional:torch.Tensor | None=None, moe_sorting_dispatch_policy:positional:int=0, dtype:positional:torch.dtype | None=None, hidden_pad:positional:int=0, intermediate_pad:positional:int=0, bias1:positional:torch.Tensor | None=None, bias2:positional:torch.Tensor | None=None, splitk:positional:int=0, swiglu_limit:positional:float | None=None, beta:positional:float | None=None, linear_beta:positional:float | None=None, gate_mode:positional:str=GateMode.SEPARATED.value, ep_arena_handle:positional:int=0, ep_combine_input_offset:positional:int=0, ep_slot_stride_bytes:positional:int=0, ep_max_tokens_per_rank:positional:int=0, ep_world_size:positional:int=0, ep_combine_quant:positional:int=0, ep_source_token_map:positional:torch.Tensor | None=None, output:positional:torch.Tensor | None=None, quant_type_a:positional:int | None=None, quant_dtype_a:positional:torch.dtype | None=None, quant_dtype_a2:positional:torch.dtype | None=None, herd_topk:positional:int=0, herd_routed_scaling_factor:positional:float=1.0, deterministic:positional:bool=False, w1_global_scale:positional:torch.Tensor | None=None, w2_global_scale:positional:torch.Tensor | None=None, -> torch.Tensor",
+  "fingerprint": "d40354d4632caa5b",
+  "signature": "hidden_states:positional:torch.Tensor, w1:positional:torch.Tensor, w2:positional:torch.Tensor, topk_weight:positional:torch.Tensor, topk_ids:positional:torch.Tensor, expert_mask:positional:torch.Tensor | None=None, activation:positional:int=ActivationType.Silu.value, quant_type:positional:int=QuantType.No.value, doweight_stage1:positional:bool=False, w1_scale:positional:torch.Tensor | None=None, w2_scale:positional:torch.Tensor | None=None, a1_scale:positional:torch.Tensor | None=None, a2_scale:positional:torch.Tensor | None=None, block_size_M:positional:int=-1, num_local_tokens:positional:torch.Tensor | None=None, moe_sorting_dispatch_policy:positional:int=0, dtype:positional:torch.dtype | None=None, hidden_pad:positional:int=0, intermediate_pad:positional:int=0, bias1:positional:torch.Tensor | None=None, bias2:positional:torch.Tensor | None=None, splitk:positional:int=0, swiglu_limit:positional:float | None=None, beta:positional:float | None=None, linear_beta:positional:float | None=None, gate_mode:positional:str=GateMode.SEPARATED.value, ep_arena_handle:positional:int=0, ep_combine_input_offset:positional:int=0, ep_slot_stride_bytes:positional:int=0, ep_max_tokens_per_rank:positional:int=0, ep_world_size:positional:int=0, ep_combine_quant:positional:int=0, ep_source_token_map:positional:torch.Tensor | None=None, output:positional:torch.Tensor | None=None, quant_type_a:positional:int | None=None, quant_dtype_a:positional:torch.dtype | None=None, quant_dtype_a2:positional:torch.dtype | None=None, herd_topk:positional:int=0, herd_routed_scaling_factor:positional:float=1.0, deterministic:positional:bool=False, w1_global_scale:positional:torch.Tensor | None=None, w2_global_scale:positional:torch.Tensor | None=None, post_gemm2_rms_weight:positional:torch.Tensor | None=None, post_gemm2_rms_eps:positional:float=1e-06, post_gemm2_rms_zero_centered:positional:bool=False, -> torch.Tensor",
   "source": "aiter/fused_moe.py",
   "supersedes": [],
-  "version": 2
+  "version": 3
  },
  "fused_qk_norm_rope_cache_quant_shuffle": {
   "fingerprint": "a1743044716f524f",
@@ -151,11 +151,13 @@
   "version": 1
  },
  "mla_decode_fwd": {
-  "fingerprint": "8c1528aa5cb5de72",
-  "signature": "q:positional, kv_buffer:positional, o:positional, qo_indptr:positional, kv_indptr:positional, kv_indices:positional, kv_last_page_lens:positional, max_seqlen_q:positional, page_size:positional=1, nhead_kv:positional=1, sm_scale:positional=None, logit_cap:positional=0.0, num_kv_splits:positional=None, num_kv_splits_indptr:positional=None, work_meta_data:positional=None, work_indptr:positional=None, work_info_set:positional=None, reduce_indptr:positional=None, reduce_final_map:positional=None, reduce_partial_map:positional=None, q_scale:positional=None, kv_scale:positional=None, intra_batch_mode:positional=False, return_logits:positional=False, return_lse:positional=False, g_kv_indptr:positional=None, cp_world_size:positional=1, cp_rank:positional=0, causal:positional=True, kv_layout:positional='token_major', seq_lens:positional=None, page_table:positional=None, kv_csr_layout:positional='page', fast_mode:positional=True, q_aux:keyword-only=None, kv_aux:keyword-only=None, nvfp4_params:keyword-only=None, nvfp4_lse:keyword-only=None",
+  "fingerprint": "c9da1f64c630feaa",
+  "signature": "q:positional, kv_buffer:positional, o:positional, qo_indptr:positional, kv_indptr:positional, kv_indices:positional, kv_last_page_lens:positional, max_seqlen_q:positional, page_size:positional=1, nhead_kv:positional=1, sm_scale:positional=None, logit_cap:positional=0.0, num_kv_splits:positional=None, num_kv_splits_indptr:positional=None, work_meta_data:positional=None, work_indptr:positional=None, work_info_set:positional=None, reduce_indptr:positional=None, reduce_final_map:positional=None, reduce_partial_map:positional=None, q_scale:positional=None, kv_scale:positional=None, intra_batch_mode:positional=False, return_logits:positional=False, return_lse:positional=False, g_kv_indptr:positional=None, cp_world_size:positional=1, cp_rank:positional=0, causal:positional=True, kv_layout:positional='token_major', seq_lens:positional=None, page_table:positional=None, kv_csr_layout:positional='page', fast_mode:positional=True, q_aux:keyword-only=None, kv_aux:keyword-only=None, nvfp4_params:keyword-only=None, nvfp4_lse:keyword-only=None, has_partials:keyword-only=True",
   "source": "aiter/mla.py",
-  "supersedes": [],
-  "version": 1
+  "supersedes": [
+   1
+  ],
+  "version": 2
  },
  "mla_decode_fwd_v4_nm": {
   "fingerprint": "da501459c91a356a",
@@ -172,11 +174,11 @@
   "version": 1
  },
  "mla_paged_decode": {
-  "fingerprint": "4816b5f7ca2ae47e",
-  "signature": "q_nope:positional:torch.Tensor, q_pe:positional:torch.Tensor, kv_c:positional:torch.Tensor, o:positional:torch.Tensor, page_table:positional:torch.Tensor, seq_info:positional:torch.Tensor, sm_scale:positional:float, k_pe:positional:torch.Tensor | None=None, kv_pe_offset:positional:int=512, use_2d_view:positional:bool=True, kv_scale:positional:float=1.0, min_kv_seq_len:positional:int=1, return_lse:positional:bool=False, -> torch.Tensor",
+  "fingerprint": "bbd0243a6ff93b7e",
+  "signature": "q_nope:positional:torch.Tensor, q_pe:positional:torch.Tensor, kv_c:positional:torch.Tensor, o:positional:torch.Tensor, page_table:positional:torch.Tensor, seq_info:positional:torch.Tensor, sm_scale:positional:float, k_pe:positional:torch.Tensor | None=None, kv_pe_offset:positional:int=512, use_2d_view:positional:bool=True, kv_scale:positional:float=1.0, min_kv_seq_len:positional:int=1, return_lse:positional:bool=False, q_scale:positional:float=1.0, -> torch.Tensor",
   "source": "aiter/ops/triton/gluon/mla_gluon.py",
   "supersedes": [],
-  "version": 1
+  "version": 2
  },
  "mla_prefill_ps": {
   "fingerprint": "a8f86416b991f0e6",
@@ -236,11 +238,11 @@
   "version": 2
  },
  "pa_persistent_fwd": {
-  "fingerprint": "5256b167078255dd",
-  "signature": "Q:positional:torch.Tensor, K:positional:torch.Tensor, V:positional:torch.Tensor, output:positional:torch.Tensor, max_qlen:positional:int, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_indices:positional:torch.Tensor, context_lens:positional:torch.Tensor, work_indptr:positional:torch.Tensor, work_info:positional:torch.Tensor, reduce_indptr:positional:torch.Tensor, reduce_final_map:positional:torch.Tensor, reduce_partial_map:positional:torch.Tensor, K_QScale:positional:torch.Tensor | None=None, V_QScale:positional:torch.Tensor | None=None, softmax_scale:positional:float | None=None, mask:positional:int=0, quant_type:positional:QuantType=QuantType.per_Token, high_precision:positional:int=1, reduce_waves:positional:int=0, return_lse:positional:bool=True, -> tuple[torch.Tensor, torch.Tensor | None]",
+    "fingerprint": "c823299d645c7539",
+    "signature": "Q:positional:torch.Tensor, K:positional:torch.Tensor, V:positional:torch.Tensor, output:positional:torch.Tensor, max_qlen:positional:int, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_indices:positional:torch.Tensor, context_lens:positional:torch.Tensor, work_indptr:positional:torch.Tensor, work_info:positional:torch.Tensor, reduce_indptr:positional:torch.Tensor, reduce_final_map:positional:torch.Tensor, reduce_partial_map:positional:torch.Tensor, K_QScale:positional:torch.Tensor | None=None, V_QScale:positional:torch.Tensor | None=None, softmax_scale:positional:float | None=None, mask:positional:int=0, quant_type:positional:QuantType=QuantType.per_Token, high_precision:positional:int=1, reduce_waves:positional:int=0, return_lse:positional:bool=True, compact_partials:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor | None]",
   "source": "aiter/ops/attention.py",
   "supersedes": [],
-  "version": 1
+    "version": 2
  },
  "per_group_quant": {
   "fingerprint": "6c00cb7bcfc0e0b5",
@@ -274,6 +276,13 @@
   "fingerprint": "9f14942435574b5f",
   "signature": "q:positional, x:positional, x_scale:positional, w:positional, w_scale:positional, q_norm_w:positional, k_norm_w:positional, cos_cache:positional, sin_cache:positional, positions:positional, slot_mapping:positional, k_cache:positional, v_cache:positional, k_scale:positional, v_scale:positional, mode:keyword-only, k:keyword-only=None, v:keyword-only=None, index_q:keyword-only=None, index_q_norm_w:keyword-only=None, index_k_norm_w:keyword-only=None, index_cache:keyword-only=None, eps:keyword-only=1e-06, group:keyword-only=None, stream:keyword-only=None, -> None",
   "source": "aiter/ops/gemm_fusion/sp_qkv/op.py",
+  "supersedes": [],
+  "version": 1
+ },
+ "spec_verify_pick": {
+  "fingerprint": "cfea9312f201e44c",
+  "signature": "out_t:positional:Tensor, out_b:positional:Tensor, input:positional:Tensor, expo_t:positional:Tensor, expo_b:positional:Tensor, temps:positional:Tensor, target_idx:positional:Tensor, bonus_idx:positional:Tensor, cu_draft:positional:Tensor, eps:keyword-only:float=1e-10, greedy_eps:keyword-only:float=1e-10, -> None",
+  "source": "aiter/ops/sample.py",
   "supersedes": [],
   "version": 1
  },

@@ -51,6 +51,7 @@ SHAPES = [
     (129, 6144, 512, 5),  # MiniMax-M3 (INTER 384 pads to 512)
     (129, 6144, 768, 5),  # MiniMax-M3
     (129, 6144, 1536, 5),  # MiniMax-M3 TP=2
+    (128, 6144, 512, 4),  # MiniMax-M3 shared expert not fused, TP=8 (INTER 384->512)
     (128, 6144, 768, 4),  # MiniMax-M3 shared expert not fused, TP=4
     (128, 6144, 1536, 4),  # MiniMax-M3 shared expert not fused, TP=2
     (256, 3072, 256, 8),  # MiniMax-M2.5 TP=6
@@ -76,6 +77,7 @@ SHAPES = [
     (289, 4096, 1024, 9),  # GLM-5.3-Flash TP=2 shared-expert variant
     (289, 4096, 512, 9),  # GLM-5.3-Flash TP=4 shared-expert variant
     (289, 4096, 256, 9),  # GLM-5.3-Flash TP=8 shared-expert variant
+    (64, 4096, 4096, 2),  # Muse Spark Open 816B TP=4 + EP=4 (64 local experts)
 ]
 
 
