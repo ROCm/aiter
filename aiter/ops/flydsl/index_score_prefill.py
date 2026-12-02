@@ -146,8 +146,8 @@ def index_score_prefill_nvfp4(
     block_q: int = 256,
     waves: int = 4,
     ring: int = 4,
-    fold_max: bool = False,
-    pad_lds: bool = False,
+    fold_max: bool = True,
+    pad_lds: bool = True,
 ) -> None:
     """For query row ``r`` of request ``b`` (at position ``prefix_lens[b] + r -
     cu_seqlens_q[b]``), index head ``h`` and 128-key block ``blk`` of ``b``'s pages
