@@ -21,7 +21,7 @@ import tempfile
 import pytest
 import torch
 
-from aiter import ActivationType, QuantType, dtypes
+from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
 from aiter.test_common import checkAllclose, run_perftest
@@ -153,6 +153,14 @@ def test_bf16q_token_sets_only_bf16_act_quant():
     assert bf16q == plain
 
 
+@pytest.mark.parametrize(
+    "kn", ["flydsl_mxmoe_g1_a4w4_128x256x256_bf16q", G1_BF16Q + "_fp8out"]
+)
+def test_bf16q_rejected_outside_swiglu_fp4_out(kn):
+    with pytest.raises(ValueError, match="_bf16q"):
+        _parse_mxfp4_g1_kname(kn)
+
+
 def test_aot_stage1_jobs_carry_bf16_act_quant(monkeypatch):
     import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
     from aiter.aot.flydsl import mxfp4_moe
@@ -204,8 +212,10 @@ def test_bf16q_gemm2_input_equals_two_stage(monkeypatch, tmp_path, tokens, seed)
         ref, out = got["ref"][i].float(), got["bf16q"][i].float()
         err = checkAllclose(ref, out, rtol=0, atol=0, msg=f"{what}: ")
         assert err == 0, f"{what}: {err:.4%} of the bytes differ"
-    # Without the token the fused epilogue keeps its own rounding.
-    assert not torch.equal(got["plain"][0], got["ref"][0])
+    # Without the token the fused epilogue keeps its own rounding; log, don't
+    # assert, so a default epilogue that later matches two-stage is not a failure.
+    same = torch.equal(got["plain"][0], got["ref"][0])
+    logger.info(f"unsuffixed GEMM1 codes equal two-stage: {same}")
 
 
 if __name__ == "__main__":

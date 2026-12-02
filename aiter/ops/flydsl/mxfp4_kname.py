@@ -112,6 +112,9 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     parsed = _tokenize_mxfp4_kname(kname, 1, _MXMOE_G1_FLAG_TOKENS)
     nums, flags = parsed["nums"], parsed["flags"]
     act = "situv2" if "SITUV2" in flags else ("swiglu" if "SWIGLU" in flags else "silu")
+    if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
+        # Defined and tested only for SwiGLU with MXFP4 output.
+        raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
     return {
         "BM": nums["BM"],
         "BN": nums["BN"],
