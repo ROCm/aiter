@@ -1979,6 +1979,12 @@ def _attention_core_multi_kv_tiles(
             # A USE anchors; sched_barrier does not.
             _keepalive(v_curr + k_curr)
             p_f32, m_new_list, d_new_list, o_resc = _softmax_phase(carry_prev, o_acc)
+            # Keep the d_new tail above the narrowing's depctr cover: left free, the
+            # scheduler sinks fadd_fastmath's final adds past it and core-macc is still
+            # in flight at the ring's wmma. Mixed pipes retire out of order (SPG 4.3.7.1),
+            # so LLVM drops the va_vdst distance and drains every refill instead. A
+            # barrier cannot substitute -- it orders waves, not write-back.
+            rocdl.sched_barrier(0)
             if _split_bar:
                 _bare_barrier(NBAR_LO_WMMA)  # event 1
             # softmax-paced: head first, so the narrowing runs in its shadow rather
