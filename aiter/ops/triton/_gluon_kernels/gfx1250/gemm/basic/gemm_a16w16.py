@@ -24,8 +24,16 @@ _gemm_a16w16_bandwidth_bound_repr = make_kernel_repr(
 )
 
 _gemm_a16w16_compute_bound_repr = make_kernel_repr(
-    "_gemm_a16w16_gfx1250_compute_bound_kernel", _GLUON_REPR_KEYS
+    "_gemm_a16w16_gfx1250_compute_bound_kernel", _GLUON_REPR_KEYS + ["REGISTER_STORE"]
 )
+
+
+def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
+    """Blocked layout for the compute_bound kernel's coalesced register store: 16-byte vectors along N."""
+    vec = min(128 // elem_bits, BLOCK_N)
+    tpw_n = min(32, BLOCK_N // vec)
+    tpw_m = 32 // tpw_n
+    return gl.BlockedLayout([1, vec], [tpw_m, tpw_n], [num_warps, 1], [1, 0])
 
 
 # TDM encodes log2(pad interval in dwords) - 1 in a 3-bit field, so the
@@ -100,21 +108,22 @@ def create_shared_layouts(
     return (SHARED_LAYOUT_A, SHARED_LAYOUT_B)
 
 
-def create_store_layout(BLOCK_M, BLOCK_N, ctas_per_cga=(1, 1), cga_layout=()):
+def create_shared_layout_c(BLOCK_M, BLOCK_N, ctas_per_cga=(1, 1), cga_layout=()):
     """LDS staging layout of C for the TDM store (acc -> LDS -> HBM)."""
     return gl.PaddedSharedLayout.with_identity_for(
         [[BLOCK_N // ctas_per_cga[1], 8]], [BLOCK_M, BLOCK_N], [1, 0], list(cga_layout)
     )
 
 
-def create_wmma_layouts(num_warps, ctas_per_cga=(1, 1)):
-    warp_bases = []
-    for i in range(int(math.log2(num_warps))):
-        if i == 0:
-            warp_bases.append((0, 1))
-        else:
-            warp_bases.append((1 << (i - 1), 0))
-    warp_bases = tuple(warp_bases)
+def create_wmma_layouts(num_warps, warp_bases=None, ctas_per_cga=(1, 1)):
+    if warp_bases is None:
+        warp_bases = []
+        for i in range(int(math.log2(num_warps))):
+            if i == 0:
+                warp_bases.append((0, 1))
+            else:
+                warp_bases.append((1 << (i - 1), 0))
+    warp_bases = tuple(tuple(base) for base in warp_bases)
 
     # A workgroup cluster of CTAS_M x CTAS_N CTAs shares one cluster-wide tile. The operand
     # layouts derived from this have zero CTA bases on the axis they do not split, so their
@@ -562,6 +571,36 @@ def _gemm_a16w16_bandwidth_bound_kernel(
 
 
 @gluon.jit
+def _store_tile_from_registers(
+    c_ptr,
+    c_vals,
+    pid_m,
+    pid_n,
+    M,
+    N,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """Store a (BLOCK_M, BLOCK_N) tile held in registers with layout LAYOUT, masked to (M, N)."""
+    offs_cm = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, LAYOUT))
+    offs_cn = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, LAYOUT))
+    # buffer_store offsets are 32-bit: rebase C to this block in int64.
+    c_base = (
+        c_ptr
+        + (pid_m * BLOCK_M).to(gl.int64) * stride_cm
+        + (pid_n * BLOCK_N).to(gl.int64) * stride_cn
+    )
+    offs_c = stride_cm * (offs_cm[:, None] - pid_m * BLOCK_M) + stride_cn * (
+        offs_cn[None, :] - pid_n * BLOCK_N
+    )
+    mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+    gl.amd.gfx1250.buffer_store(c_vals, c_base, offs_c, mask=mask_c)
+
+
+@gluon.jit
 def _load_operand_a(
     a, LAYOUT: gl.constexpr, A_LAYOUT: gl.constexpr, SLICED_K: gl.constexpr
 ):
@@ -631,6 +670,8 @@ def _gemm_a16w16_compute_bound_kernel(
     SLICED_K: gl.constexpr = 0,
     RED_SMEM: gl.constexpr = None,
     RED_REG: gl.constexpr = None,
+    REGISTER_STORE: gl.constexpr = 0,
+    STORE_LAYOUT: gl.constexpr = None,
 ):
     """Local-load pipelining across K-tiles.
 
@@ -1036,30 +1077,68 @@ def _gemm_a16w16_compute_bound_kernel(
     if USE_ACTIVATION:
         accumulator = activation(accumulator)
 
-    # TDM Store: accumulator → shared memory → global memory
-    c_buffer = gl.allocate_shared_memory(
-        c_ptr.type.element_ty,
-        shape=[BLOCK_M, BLOCK_N],
-        layout=SHARED_LAYOUT_C,
+    gl.static_assert(
+        (REGISTER_STORE >= 0) & (REGISTER_STORE <= 2),
+        "REGISTER_STORE must be 0, 1 or 2",
     )
-    c_buffer.store(accumulator.to(c_ptr.type.element_ty))
+    if REGISTER_STORE == 2:
+        # Register store, coalesced: convert the tile to STORE_LAYOUT (16-byte vectors along N), then buffer stores.
+        _store_tile_from_registers(
+            c_ptr,
+            gl.convert_layout(accumulator.to(c_ptr.type.element_ty), STORE_LAYOUT),
+            pid_m,
+            pid_n,
+            M,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            STORE_LAYOUT,
+        )
+    elif REGISTER_STORE == 1:
+        # Register store straight from the accumulator's layout (as the bandwidth_bound kernel
+        # does): the WMMA layout, or with SLICED_K the layout of the K-slice sum.
+        _store_tile_from_registers(
+            c_ptr,
+            accumulator.to(c_ptr.type.element_ty),
+            pid_m,
+            pid_n,
+            M,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            accumulator.type.layout,
+        )
+    else:
+        # TDM Store: accumulator → shared memory → global memory
+        c_buffer = gl.allocate_shared_memory(
+            c_ptr.type.element_ty,
+            shape=[BLOCK_M, BLOCK_N],
+            layout=SHARED_LAYOUT_C,
+        )
+        c_buffer.store(accumulator.to(c_ptr.type.element_ty))
 
-    # Ensure all wavefronts have finished writing to LDS before TDM reads it.
-    gl.barrier()
-    if NUM_CTAS > 1:
-        # as in the bandwidth_bound kernel's TDM store of C
-        gl.amd.gfx1250.cluster.arrive()
-        gl.amd.gfx1250.cluster.wait()
+        # Ensure all wavefronts have finished writing to LDS before TDM reads it.
+        gl.barrier()
+        if NUM_CTAS > 1:
+            # as in the bandwidth_bound kernel's TDM store of C
+            gl.amd.gfx1250.cluster.arrive()
+            gl.amd.gfx1250.cluster.wait()
 
-    c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=c_ptr,
-        shape=(M, N),
-        strides=(stride_cm, stride_cn),
-        block_shape=(BLOCK_M, BLOCK_N),
-        layout=SHARED_LAYOUT_C,
-    )
-    gl.amd.gfx1250.tdm.async_store(c_desc, [pid_m * BLOCK_M, pid_n * BLOCK_N], c_buffer)
-    gl.amd.gfx1250.tdm.async_wait(0)
+        c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=c_ptr,
+            shape=(M, N),
+            strides=(stride_cm, stride_cn),
+            block_shape=(BLOCK_M, BLOCK_N),
+            layout=SHARED_LAYOUT_C,
+        )
+        gl.amd.gfx1250.tdm.async_store(
+            c_desc, [pid_m * BLOCK_M, pid_n * BLOCK_N], c_buffer
+        )
+        gl.amd.gfx1250.tdm.async_wait(0)
 
 
 _KERNEL_MAP = {

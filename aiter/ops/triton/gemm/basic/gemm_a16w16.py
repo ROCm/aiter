@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
 import torch
 import triton
 
@@ -27,6 +29,7 @@ from aiter.ops.triton.utils.gemm_config_utils import (
     get_gemm_config,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.plugin import route as _route
 
 _LOGGER = AiterTritonLogger()
 
@@ -104,11 +107,113 @@ def gemm_a16w16_(
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
         kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
+            Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
 
     Returns:
         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
     """
+    # A call that sets backend gets that backend. Other calls go to the routed op.
+    if backend is None:
+        result = _gemm_a16w16_routed(
+            x,
+            w,
+            bias,
+            dtype,
+            y,
+            config,
+            activation,
+            skip_reduce,
+            kernel_type,
+            persistent,
+        )
+        # A kernel plugin must return y itself when y is given, as the native
+        # path does. Identity, not data_ptr: this runs under torch.compile too.
+        if y is not None and result.dim() == y.dim() and result is not y:
+            raise RuntimeError("gemm_a16w16: the result was not written into y=")
+        return result
+    return _gemm_a16w16_native(
+        x,
+        w,
+        bias,
+        dtype,
+        y,
+        config,
+        activation,
+        skip_reduce,
+        kernel_type,
+        backend,
+        persistent,
+    )
+
+
+# The op name is not "gemm_a16w16": that is the contract of aiter.tuned_gemm.
+# This contract also applies an activation and can return split-K partials.
+@_route(op="gemm_a16w16_activation", version=1)
+def _gemm_a16w16_routed(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    dtype: torch.dtype | None = torch.bfloat16,
+    y: torch.Tensor | None = None,
+    config: str | None = None,
+    activation: str | None = None,
+    skip_reduce: bool | None = False,
+    kernel_type: str = "bandwidth_bound",
+    persistent: bool = False,
+) -> torch.Tensor:
+    """
+    Computes Y = activation(X @ W^T + bias) in 16 bits.
+
+    Returns the (M, N) result. If y is not None, the result is written into y
+    and y is returned. If skip_reduce is True and the config splits K, the
+    (NUM_KSPLIT, M, N) fp32 partials are returned and y is not written.
+    Nothing else is written through the arguments.
+
+    Args:
+        x (torch.Tensor): Input with shape (M, K), fp16 or bf16.
+        w (torch.Tensor): Weight with shape (N, K), fp16 or bf16.
+        bias (Optional[torch.Tensor]): Bias with shape (N,).
+        dtype (Optional[torch.dtype]): Output datatype when y is None.
+        y (Optional[torch.Tensor]): Output buffer with shape (M, N).
+        config (Optional[str]): Serialized kernel tuning parameters.
+            It sets the schedule, not the result.
+        activation (Optional[str]): "gelu", "gelu_tanh", "silu", "silu_exp2"
+            or "relu", applied after the bias.
+        skip_reduce (Optional[bool]): Return the split-K partials.
+        kernel_type (str): Gluon kernel variant. It sets the schedule, not the result.
+        persistent (bool): Use the persistent kernel. It sets the schedule,
+            not the result. It does not support skip_reduce.
+    """
+    return _gemm_a16w16_native(
+        x,
+        w,
+        bias,
+        dtype,
+        y,
+        config,
+        activation,
+        skip_reduce,
+        kernel_type,
+        None,
+        persistent,
+    )
+
+
+def _gemm_a16w16_native(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None,
+    dtype: torch.dtype | None,
+    y: torch.Tensor | None,
+    config: str | None,
+    activation: str | None,
+    skip_reduce: bool | None,
+    kernel_type: str,
+    backend: str | None,
+    persistent: bool,
+) -> torch.Tensor:
+    """Runs the kernels of gemm_a16w16_. config is the serialized string."""
     config = deserialize_str(config) if config is not None else None
 
     if backend is None:
@@ -361,15 +466,14 @@ def gemm_a16w16_(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
             _KERNEL_MAP,
+            create_shared_layout_c,
             create_shared_layouts,
             create_sliced_k_layouts,
             create_store_layout,
             create_wmma_layouts,
-        )
-        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-            cluster_shape,
         )
 
         assert (
@@ -413,6 +517,7 @@ def gemm_a16w16_(
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
             kernel_type = kernel_type_from_config
+        register_store = config.pop("REGISTER_STORE", 0)
 
         BLOCK_M = config["BLOCK_M"]
         BLOCK_N = config["BLOCK_N"]
@@ -478,7 +583,9 @@ def gemm_a16w16_(
         else:
             assert not sliced_k, "SLICED_K needs kernel_type='compute_bound'"
         ctas_per_cga = cluster_shape(num_ctas, BLOCK_M, BLOCK_N)
-        wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps, ctas_per_cga)
+        wmma_layout, operand_a, operand_b = create_wmma_layouts(
+            num_warps, ctas_per_cga=ctas_per_cga
+        )
         shared_a, shared_b = create_shared_layouts(
             BLOCK_M,
             BLOCK_N,
@@ -490,7 +597,7 @@ def gemm_a16w16_(
             cga_b=operand_b.cga_layout,
         )
         if kernel_type == "compute_bound" or bw_options.get("TDM_STORE"):
-            bw_options["SHARED_LAYOUT_C"] = create_store_layout(
+            bw_options["SHARED_LAYOUT_C"] = create_shared_layout_c(
                 BLOCK_M, BLOCK_N, ctas_per_cga, wmma_layout.cga_layout
             )
         if bw_options.get("SLICED_K"):
@@ -504,6 +611,31 @@ def gemm_a16w16_(
             ) = create_sliced_k_layouts(num_warps, BLOCK_M, BLOCK_N, ctas_per_cga)
 
         grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
+
+        # compute_bound's epilogue, picked by the config entry's "REGISTER_STORE":
+        # 0 = the LDS-staged TDM store (default: entries without the key are unchanged), 1 = register store from the
+        # accumulator's layout, 2 = coalesced register store (convert_layout, 16-byte buffer stores). For A/B only,
+        # AITER_GFX1250_A16W16_STORE overrides the entry's value for this (non-persistent gluon compute_bound)
+        # kernel; it must be unset in serving.
+        extra_kwargs = {}
+        if kernel_type == "compute_bound":
+            store_mode = int(
+                os.environ.get("AITER_GFX1250_A16W16_STORE", register_store)
+            )
+            if store_mode not in (0, 1, 2):
+                raise ValueError(
+                    f"REGISTER_STORE / AITER_GFX1250_A16W16_STORE must be 0, 1 or 2, got {store_mode}"
+                )
+            if store_mode == 2 and num_ctas > 1:
+                # STORE_LAYOUT spans one CTA's tile: it has no CTA bases for a cluster's tile
+                raise ValueError(
+                    f"REGISTER_STORE=2 needs num_ctas=1, got num_ctas={num_ctas}"
+                )
+            extra_kwargs["REGISTER_STORE"] = store_mode
+            if store_mode == 2:
+                extra_kwargs["STORE_LAYOUT"] = create_store_layout(
+                    BLOCK_N, num_warps, y.element_size() * 8
+                )
 
         _LOGGER.info(
             "GEMM_A16W16 [gluon, non-persistent]: x=%s w=%s",
@@ -542,6 +674,7 @@ def gemm_a16w16_(
             num_warps=num_warps,
             num_ctas=num_ctas,
             waves_per_eu=waves_per_eu,
+            **extra_kwargs,
         )
 
         return y
