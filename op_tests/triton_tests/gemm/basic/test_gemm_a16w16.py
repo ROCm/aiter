@@ -496,6 +496,22 @@ def test_gemm_a16_w16_gluon_compute_bound_is_scheduled(M, K, monkeypatch, tmp_pa
     assert all("sched_barrier" in f.read_text() for f in amdgcn)
 
 
+def test_gemm_a16_w16_gluon_strided_bias():
+    """A bias view with a stride of 2 gives the right result."""
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if "gfx950" not in (get_arch() or ""):
+        pytest.skip("this checks the gfx950 path")
+    M, N, K = 256, 512, 512
+    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, output=False
+    )
+    b = torch.randn((2 * N,), dtype=torch.bfloat16, device="cuda")[::2]
+    out = gemm_a16w16(x, w, b, out_dtype, None, backend="gluon")
+    torch.testing.assert_close(out, _gluon_ref(x, w, b), atol=1e-1, rtol=1e-2)
+
+
 @pytest.mark.parametrize("over", [False, True])
 def test_gemm_a16_w16_gluon_tile_span_2gib(over):
     """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
