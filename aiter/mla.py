@@ -1374,6 +1374,15 @@ def mla_decode_fwd(
             and get_gfx() == "gfx950"
         ):
             mgc = 32
+        # gfx950 bf16 gqa128 kernel (a16w16_qh128_qseqlen4, non-persistent) does
+        # the same with SUB_KV=32 tiles. The subQ128 kernel it replaced used 16.
+        if (
+            nhead == 128
+            and q.dtype == dtypes.bf16
+            and kv_buffer.dtype == dtypes.bf16
+            and get_gfx() == "gfx950"
+        ):
+            mgc = 32
         # gfx950 fp8 gqa16 qlen1 kernel (a8w8_qh16_qseqlen1) does the same with
         # SUB_KV=128 tiles.
         if (

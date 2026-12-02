@@ -1113,6 +1113,8 @@ def main():
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
     if get_gfx() == "gfx950":
+        check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
+        aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
         check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=128)
