@@ -391,5 +391,38 @@ def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
         assert torch.equal(yscale.view(torch.uint8), s.view(torch.uint8))
 
 
+@_GFX950
+@pytest.mark.parametrize("four_wave", [True, False])
+def test_bmm_fused_quant_caps_the_scale_on_bf16_overflow(four_wave):
+    """FP8 ones with both e8m0 scale bytes at 200 overflow the bf16 output (Inf): the fused
+    quant of the 4-wave and the bmm kernels writes what per_1x32_mx_quant_hip does for that
+    output -- the scale capped at 2^127 (0xFE), not 0xFF."""
+    from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+    from aiter.ops.shuffle import shuffle_weight
+
+    m, b, n, k = 64, 2, 256, 512
+    x = torch.ones(m, b, k, device="cuda").to(dtypes.fp8)
+    w = torch.ones(b * n, k, device="cuda").to(dtypes.fp8)
+    wsh = shuffle_weight(w, layout=(16, 16)).view(b, n, k)
+    xs = torch.full((m, b, k // 32), 200, dtype=torch.uint8, device="cuda")
+    ws = torch.full((b, n // 32, k // 32), 200, dtype=torch.uint8, device="cuda")
+    xs, ws = xs.view(dtypes.fp8_e8m0), ws.view(dtypes.fp8_e8m0)
+    name = make_mxfp8_4wave_kernel_name(True) if four_wave else _BMM_REF
+    y = torch.empty((m, b, n), dtype=torch.bfloat16, device="cuda")
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, y, kernel_name=name)
+    assert torch.isinf(y).all()
+    q, s = per_1x32_mx_quant_hip(
+        y.view(m, b * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    assert (s.view(torch.uint8) == 0xFE).all()
+    nq = m * b * n
+    buf = torch.zeros(nq + nq // 32, dtype=torch.uint8, device="cuda")
+    yq, ys = buf[:nq].view(dtypes.fp8).view(m, b, n), buf[nq:]
+    run_bmm_a8w8_mxfp8(x, wsh, xs, ws, yq, kernel_name=name, y_scale_out=ys)
+    assert torch.equal(ys, s.view(torch.uint8).view(-1))
+    assert torch.equal(yq.view(torch.uint8), q.view(torch.uint8).view(m, b, n))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-x"]))

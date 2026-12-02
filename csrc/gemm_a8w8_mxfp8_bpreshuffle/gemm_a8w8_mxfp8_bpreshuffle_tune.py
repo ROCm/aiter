@@ -575,7 +575,8 @@ MXPSH_XCD_SEED_VALUES = (0, 1, 2, 4, 8)
 
 def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
     """kernelNames of the seed mxpsh rows with each xcd_swizzle of
-    MXPSH_XCD_SEED_VALUES that fit (M, N, K) and are not in ``taken``."""
+    MXPSH_XCD_SEED_VALUES that fit (M, N, K) and are not in ``taken`` (no xcd 1 for a
+    fused split-K seed)."""
     import dataclasses
 
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
@@ -593,6 +594,10 @@ def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
             continue
         base = kernelInstance(**params)
         for x in MXPSH_XCD_SEED_VALUES:
+            if x == 1 and base.fused_split_k:
+                # a fused split-K launch runs the 1-D fused_l2 grid, where the M-tile
+                # co-location of xcd_swizzle 1 does not apply: it would time as x0
+                continue
             ki = dataclasses.replace(base, xcd_swizzle=x)
             if ki.name not in seen and fits(ki, m, n, k):
                 seen.add(ki.name)

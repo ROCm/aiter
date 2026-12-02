@@ -457,11 +457,13 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
 
     Returns ``(y_fp8 [M, G, N] e4m3, y_scale [M, (G*N)//32] e8m0)``, bit-identical
     to ``quantize_fp8`` of the unfused bf16 output. gfx1250 flydsl mxfp8_32 and
-    gfx950 flydsl bmm (row-major x_scale); raises ``NotImplementedError``
+    gfx950 flydsl bmm or 4-wave (row-major x_scale); raises ``NotImplementedError``
     otherwise so a caller can fall back to the bf16 GEMM + ``quantize_fp8``.
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
-    picks the tile; an opus row or none leaves the choice to the runner, as
-    does every other arch. A gfx950 row the fused epilogue would run slower
+    picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
+    (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
+    scales into one buffer, allocated here; an opus row or none leaves the
+    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
     (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus

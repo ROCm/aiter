@@ -410,14 +410,24 @@ class ScaleGatherLDS:
         n_b,
         a_rowmajor=False,
         a_row_bytes=0,
+        b_32x32=False,
     ):
         # a_rowmajor: A's scales row-major (a_row_bytes per row, a batch's K / 32 bytes at
         # a column offset): per block each wave issues one ``buffer_load_dword ... lds`` per
         # group (lane L: row L / 2, bytes 4 (L % 2) .. +3 of the block's 8, so a row's 8
         # bytes land contiguous), W's waves the same four loads over the shuffled groups
         # (byte-identical LDS to the dwordx4 gather)
+        # b_32x32: W's scales are the 32x32-block [N / 32, K / 32] (one row per 32-row
+        # group, 8 bytes per 256-K block). W's waves keep the A waves' instruction (no extra
+        # loads): with the dwordx4 gather lane L < 4 fetches group L's 8 block bytes (and 8
+        # bytes past them) into 16 bytes of LDS; with the four a_rowmajor loads every row of
+        # a group fetches the group's bytes, so the group's 256-byte slot starts with them.
+        # The reader takes the 8 bytes with one ds_read_b64 (see ScaleLoaderLDS).
         self.a_rowmajor = a_rowmajor
+        self.b_32x32 = b_32x32
+        self.four = a_rowmajor
         self.a_row_bytes = a_row_bytes
+        self.b_row_bytes = K // 32
         self.lane_id = lane_id
         self.row_i32 = (K // 256) * 64  # dwords per 32-row group
         self.wave_id = wave_id
@@ -441,9 +451,10 @@ class ScaleGatherLDS:
                 a_scale, max_size=False, num_records_bytes=a_bytes
             )
         )
+        b_bytes = (b_rows // 32 if b_32x32 else b_rows) * row_bytes
         self.b_rsrc = fx.as_ir_value(
             _buffer_ops.create_buffer_resource(
-                b_scale, max_size=False, num_records_bytes=b_rows * row_bytes
+                b_scale, max_size=False, num_records_bytes=b_bytes
             )
         )
         self._blk = lane_id // 16
@@ -471,23 +482,30 @@ class ScaleGatherLDS:
 
     def set_tile_voff(self, G):
         if const_expr(self.a_rowmajor):
-            self._set_tile_voff_rowmajor(*G)
+            self._set_tile_voff_four(*G)
             return
         self._set_tile_voff_shuffled(G)
 
-    def _set_tile_voff_rowmajor(self, G, a_col):
-        """Row-major A: the four per-lane offsets of the wave's groups (A: row group * 32 +
-        L % 32 of the scale rows, plus the batch column ``a_col``; W: the shuffled group's
-        dword L), the K-block folded out as in the shuffled case."""
-        half = fx.arith.select(self._is_a, fx.Int32(self.n_a), fx.Int32(self.n_b))
+    def _set_tile_voff_four(self, G, a_col):
+        """The four per-lane offsets of the wave's groups, the K-block folded out as in the
+        shuffled case. Row-major A: row group * 32 + L / 2 of the scale rows, dword L % 2,
+        plus the batch column ``a_col``; 32x32 W: scale row = group, dword L % 2;
+        shuffled: the group's dword L."""
+        half = self._is_a.select(fx.Int32(self.n_a), fx.Int32(self.n_b))
         L = self.lane_id
         lane_a = (L // 2) * fx.Int32(self.a_row_bytes) + (L % 2) * fx.Int32(4)
         self._voff_p = []
         for p in range_constexpr(4):
             grp = fx.Int32(G) + fx.Int32(p // 2) * half + fx.Int32(p % 2)
-            va = grp * fx.Int32(32 * self.a_row_bytes) + lane_a + fx.Int32(a_col)
-            vb = (grp * fx.Int32(self.row_i32) + L) * fx.Int32(4)
-            self._voff_p.append(fx.as_ir_value(fx.arith.select(self._is_a, va, vb)))
+            if const_expr(self.a_rowmajor):
+                va = grp * fx.Int32(32 * self.a_row_bytes) + lane_a + fx.Int32(a_col)
+            else:
+                va = (grp * fx.Int32(self.row_i32) + L) * fx.Int32(4)
+            if const_expr(self.b_32x32):
+                vb = grp * fx.Int32(self.b_row_bytes) + (L % 2) * fx.Int32(4)
+            else:
+                vb = (grp * fx.Int32(self.row_i32) + L) * fx.Int32(4)
+            self._voff_p.append(fx.as_ir_value(self._is_a.select(va, vb)))
 
     def _set_tile_voff_shuffled(self, G):
         """This tile's per-lane gather offset with the K-block folded out (it rides
@@ -497,20 +515,29 @@ class ScaleGatherLDS:
         wave's groups fetch neighbours."""
         half = fx.arith.select(self._is_a, fx.Int32(self.n_a), fx.Int32(self.n_b))
         grp = fx.Int32(G) + (self._blk // 2) * half + (self._blk % 2)
-        self._voff_g = fx.as_ir_value(
-            (grp * fx.Int32(self.row_i32) + self._in16 * fx.Int32(4)) * fx.Int32(4)
-        )
+        voff = (grp * fx.Int32(self.row_i32) + self._in16 * fx.Int32(4)) * fx.Int32(4)
+        if const_expr(self.b_32x32):
+            # W: lane L fetches block L % 4's group row (lanes >= 4 repeat lanes 0 .. 3)
+            blk_b = self.lane_id % 4
+            grp_b = fx.Int32(G) + (blk_b // 2) * half + (blk_b % 2)
+            voff = self._is_a.select(voff, grp_b * fx.Int32(self.b_row_bytes))
+        self._voff_g = fx.as_ir_value(voff)
 
     def gather_soff(self, m0_s, soff):
         """The gather of one scale block: the K-block byte offset in the uniform soffset,
         the slot's LDS address precomputed (m0_s)."""
         soff_v = fx.Int32(soff) if isinstance(soff, int) else soff
-        if const_expr(self.a_rowmajor):
-            # A: 8 bytes per row per 256-K block (soff / 32); W: 256 bytes (soff)
-            soff_r = _uniform_i32(
-                fx.arith.select(self._is_a, soff_v // fx.Int32(32), soff_v)
-            )
+        if const_expr(self.four):
+            # a 256-K block: 8 bytes per row-major / 32x32 row (soff / 32), 256 bytes per
+            # shuffled group (soff)
+            soff_a = soff_v // fx.Int32(32) if const_expr(self.a_rowmajor) else soff_v
+            soff_b = soff_v // fx.Int32(32) if const_expr(self.b_32x32) else soff_v
+            soff_r = _uniform_i32(self._is_a.select(soff_a, soff_b))
             for p in range_constexpr(4):
+                # raw asm, as the dwordx4 gather below and G2SLoaderAsm: the
+                # BufferCopyLDS32b atom is a tracked LDS write, after which the backend
+                # holds every LDS read behind a vmcnt wait (see mxscale_preshuffle.py's
+                # prefetch step), which this K loop's hand-placed waits avoid.
                 # s_add_u32 writes SCC: clobber it too (see G2SLoaderAsm._emit)
                 _asm_void(
                     [fx.as_ir_value(m0_s), self._voff_p[p], self._rsrc, soff_r],
@@ -519,6 +546,9 @@ class ScaleGatherLDS:
                     _M0_CLOBBER + ",~{scc}",
                 )
             return
+        if const_expr(self.b_32x32):
+            # A: 256 bytes per shuffled group per 256-K block; W: 8 bytes per 32x32 row
+            soff_v = self._is_a.select(soff_v, soff_v // fx.Int32(32))
         asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"
         _asm_void(
             [fx.as_ir_value(m0_s), self._voff_g, self._rsrc, _uniform_i32(soff_v)],
@@ -533,9 +563,25 @@ class ScaleLoaderLDS:
     (half, gi) at its (klane, mlane) position -- the layout the MFMA wants."""
 
     def __init__(
-        self, n_tiles, lane_id, quarter, lds_base_ptr, region_off, rowmajor=False
+        self,
+        n_tiles,
+        lane_id,
+        quarter,
+        lds_base_ptr,
+        region_off,
+        rowmajor=False,
+        w32_stride=0,
     ):
         assert n_tiles % _PACK == 0
+        # w32_stride: a 32x32 W scale -- group blk's 8 block bytes at blk * w32_stride of
+        # the quarter (16: the dwordx4 gather, 256: the four-load gather); lane (k_l = L / 16)
+        # builds the dword [b[k_l], b[k_l], b[k_l + 4], b[k_l + 4]] -- the shuffled dword
+        # of a group whose 32 rows share one scale row -- from one ds_read_b64 (a broadcast)
+        # and one v_perm_b32; read_half returns the 8 bytes, finish_w32 the dwords
+        self.w32_stride = w32_stride
+        if w32_stride:
+            kl = lane_id // 16
+            self._sel32 = kl | (kl << 8) | ((kl + 4) << 16) | ((kl + 4) << 24)
         self.n_groups = n_tiles // _PACK
         self.lane_id = lane_id
         # rowmajor: a group's 256 bytes hold row r's 8 block bytes at 8 r; lane (k_l = L / 16,
@@ -554,6 +600,8 @@ class ScaleLoaderLDS:
         )
 
     def read_half(self, slot, half):
+        if const_expr(self.w32_stride):
+            return self._read_half_w32(slot, half)
         if const_expr(self.rowmajor):
             return self._read_half_rowmajor(slot, half)
         L = self.lane_id
@@ -573,6 +621,37 @@ class ScaleLoaderLDS:
             )
         return out
 
+    def _read_half_w32(self, slot, half):
+        base = self._region_base + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
+        lds_i32_ptr8 = fx.PointerType.get(
+            fx.Int32.ir_type, address_space=fx.AddressSpace.Shared, alignment=8
+        )
+        lds_read8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
+        out = []
+        for gi in range_constexpr(self.n_groups):
+            blk = half * 2 + gi
+            src = fx.make_view(
+                fx.inttoptr(
+                    lds_i32_ptr8, fx.Int64(base + fx.Int32(blk * self.w32_stride))
+                ),
+                fx.make_layout(2, 1),
+            )
+            t = fx.make_rmem_tensor(2, fx.Int32)
+            fx.copy(lds_read8, src, t)
+            out.append(t.load())
+        return out
+
+    def finish_w32(self, raw):
+        """The MFMA dwords of ``_read_half_w32``'s 8-byte reads. Run where they are used
+        (the next step's top, after its lgkmcnt(0)): a v_perm_b32 right after its
+        ds_read_b64 made the compiler wait for the read mid-step (+14 s_waitcnt)."""
+        out = []
+        for v in raw:
+            b8 = Vec(v)
+            # raw rocdl: FlyDSL has no typed byte permute
+            out.append(fx.Int32(_rocdl.perm_b32(b8[1], b8[0], self._sel32)))
+        return out
+
     def _read_half_rowmajor(self, slot, half):
         L = self.lane_id
         base = (
@@ -580,16 +659,27 @@ class ScaleLoaderLDS:
             + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
             + fx.Int32((L % 16) * 8)
         )
-        vec2 = _ir.VectorType.get([2], fx.Int32.ir_type)
+        _lds_i32_ptr8 = fx.PointerType.get(
+            fx.Int32.ir_type, address_space=fx.AddressSpace.Shared, alignment=8
+        )
+        _lds_read8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
         out = []
         for gi in range_constexpr(self.n_groups):
             blk = half * 2 + gi
             rows = []
             for j in range_constexpr(2):  # rows n_l and n_l + 16
-                lds_ptr = _llvm.inttoptr(
-                    _lds_ptr_t(), fx.as_ir_value(base + fx.Int32(blk * 256 + j * 128))
+                src = fx.make_view(
+                    fx.inttoptr(
+                        _lds_i32_ptr8,
+                        fx.Int64(base + fx.Int32(blk * 256 + j * 128)),
+                    ),
+                    fx.make_layout(2, 1),
                 )
-                rows.append(Vec(_llvm.LoadOp(vec2, lds_ptr, alignment=8).result))
+                t = fx.make_rmem_tensor(2, fx.Int32)
+                fx.copy(_lds_read8, src, t)
+                rows.append(Vec(t.load()))
+            # raw rocdl: FlyDSL has no typed byte permute; v_perm_b32 builds the MFMA's
+            # scale dword in one instruction per dword
             lo = fx.Int32(_rocdl.perm_b32(rows[1][0], rows[0][0], self._sel))  # cols k
             hi = fx.Int32(
                 _rocdl.perm_b32(rows[1][1], rows[0][1], self._sel)
@@ -662,6 +752,9 @@ class StoreCLds:
             2 if nt else 0
         )  # gfx950 buffer_store bits: 0x2 = nt (streaming, write-once output)
         if quant:
+            # legacy buffer_ops, as this class's bf16 store: the codes + scale stores through
+            # buffer tensors and fx.copy compiled to +483 instructions (4988 -> 5471 in the
+            # b8 _fq kernel: per-store 64-bit offset math in the epilogue the MFMAs hide)
             self.rsrc = _buffer_ops.create_buffer_resource(
                 C, max_size=False, num_records_bytes=c_rows * c_cols
             )
@@ -706,8 +799,8 @@ class StoreCLds:
             self.st_off = r2 * c_cols + q * 8  # e4m3: one byte per column
             # the group's scale byte, stored by the quad's first lane (the others' offset
             # is pushed past the buffer and dropped)
-            self.s_off = fx.arith.select(
-                q % 4 == 0, r2 * (c_cols // 32) + q // 4, fx.Int32(0x40000000)
+            self.s_off = (q % 4 == 0).select(
+                r2 * (c_cols // 32) + q // 4, fx.Int32(0x40000000)
             )
 
     @property
@@ -745,42 +838,21 @@ class StoreCLds:
         )
 
     def _quant_store(self, data, row0, base_col):
-        from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
-
         from .dpp_utils import update_dpp_i32
-        from .quant_utils import emit_mx_e8m0_scale
+        from .quant_utils import emit_mxfp8_quant_bf16_words
+
+        def quad_amax(amax):
+            # a 32-value group spans the 4 lanes of a quad (8 values each)
+            for ctrl in (0xB1, 0x4E):  # quad_perm [1,0,3,2], [2,3,0,1]
+                a32 = amax.bitcast(fx.Int32)
+                sw = fx.Int32(update_dpp_i32(a32, a32, ctrl, 0xF, 0xF, True))
+                amax = fx.maxnumf(amax, sw.bitcast(fx.Float32))
+            return amax
 
         words = [fx.Int32(data[i]) for i in range_constexpr(4)]
-        amax = fx.Float32(0.0)
-        for w in words:
-            # a bf16's f32 value: low half << 16, high half masked in place (exact)
-            lo = (w << fx.Int32(16)).bitcast(fx.Float32)
-            hi = (w & fx.Int32(-65536)).bitcast(fx.Float32)
-            amax = fx.maxnumf(amax, abs(lo))
-            amax = fx.maxnumf(amax, abs(hi))
-        for ctrl in (0xB1, 0x4E):  # quad_perm [1,0,3,2], [2,3,0,1]: the group's 4 lanes
-            a32 = amax.bitcast(fx.Int32)
-            sw = fx.Int32(update_dpp_i32(a32, a32, ctrl, 0xF, 0xF, True))
-            amax = fx.maxnumf(amax, sw.bitcast(fx.Float32))
-        amax = fx.maxnumf(amax, fx.Float32(1e-10))
-        e8 = emit_mx_e8m0_scale(
-            amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
-        )
-        # a group holding an Inf (bf16 output overflow) gets the largest finite scale,
-        # 2^127 (0xFE), as per_1x32_mx_quant_hip's mxfp8_cap_scale does
-        e8 = _min(fx.Int32(e8), fx.Int32(254))
-        scale = (fx.Int32(e8) << fx.Int32(23)).bitcast(fx.Float32)
-        codes = []
-        for d in range_constexpr(2):
-            pk = fx.full(2, 0, fx.Int16).ir_value()
-            for half in range_constexpr(2):
-                pair = Vec.from_elements([words[2 * d + half]], fx.Int32).bitcast(
-                    fx.BFloat16
-                )
-                pk = _rocdl.cvt_scalef32_pk_fp8_bf16(
-                    _T.vec(2, _T.i16), pk, pair.ir_value(), scale.ir_value(), half
-                )
-            codes.append(Vec(pk).bitcast(fx.Int32)[0])
+        codes, e8 = emit_mxfp8_quant_bf16_words(words, reduce_amax=quad_amax)
+        # 8 code bytes per lane (8 columns of one row), then the group's scale byte
+        # (buffer_ops: see __init__)
         off = row0 * self.c_cols + base_col + self.st_off
         _buffer_ops.buffer_store(
             Vec.from_elements(codes, fx.Int32),
@@ -790,12 +862,7 @@ class StoreCLds:
             cache_modifier=self.cpol,
         )
         s_off = row0 * (self.c_cols // 32) + base_col // 32 + self.s_off
-        _buffer_ops.buffer_store(
-            fx.Int8(fx.arith.trunci(_T.i8, fx.as_ir_value(fx.Int32(e8)))),
-            self.s_rsrc,
-            s_off,
-            offset_is_bytes=True,
-        )
+        _buffer_ops.buffer_store(fx.Int8(e8), self.s_rsrc, s_off, offset_is_bytes=True)
 
     def thunks(self, c_frag, base_row, base_col):
         """n_a (1 + slabs) thunks per quadrant: the blocks through the two buffers -- W0 W1
@@ -839,6 +906,7 @@ def compile_mxfp8_gemm_4w(
     n_per_batch: int = 0,
     a_scale_rowmajor: bool = False,
     fuse_quant: bool = False,
+    b_scale_32x32: bool = False,
 ):
     """``store_nt`` = non-temporal output stores (pays when the output is larger than the
     256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
@@ -871,6 +939,9 @@ def compile_mxfp8_gemm_4w(
     # a_scale_rowmajor: A_scale is the row-major e8m0 [M, batch * K / 32] (the quantizer's
     # output) instead of the shuffled layout -- the kernel gathers and reorders it itself
     A_SCALE_RM = bool(a_scale_rowmajor)
+    # b_scale_32x32: B_scale is the 32x32-block e8m0 [N_total / 32, K / 32] as is (read in
+    # the kernel, no 1x32 expansion on the host)
+    B_32X32 = bool(b_scale_32x32)
     A_SCALE_ROW_BYTES = BATCH * K // 32
     # fuse_quant: C is a byte buffer of e4m3 codes [M, N] followed by the e8m0 scales
     # [M, N / 32] (StoreCLds quant)
@@ -900,6 +971,7 @@ def compile_mxfp8_gemm_4w(
             + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else "")
             + (f"_b{BATCH}n{N_PER_B}" if BATCH > 1 else "")
             + ("_asrm" if A_SCALE_RM else "")
+            + ("_w32" if B_32X32 else "")
             + ("_fq" if FUSE_Q else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
@@ -997,6 +1069,7 @@ def compile_mxfp8_gemm_4w(
             N_TILES_B,
             a_rowmajor=A_SCALE_RM,
             a_row_bytes=A_SCALE_ROW_BYTES,
+            b_32x32=B_32X32,
         )
         scale_gather.set_wave_base()
         # the two scale-slot LDS addresses (slot 0 / 1) precomputed once; the
@@ -1028,7 +1101,12 @@ def compile_mxfp8_gemm_4w(
             rowmajor=A_SCALE_RM,
         )
         b_scale_ld = ScaleLoaderLDS(
-            N_TILES_B, lane_id, wave_j, _scale_base_ptr, _SCALE_B_REGION
+            N_TILES_B,
+            lane_id,
+            wave_j,
+            _scale_base_ptr,
+            _SCALE_B_REGION,
+            w32_stride=(256 if A_SCALE_RM else 16) if B_32X32 else 0,
         )
 
         def _slot(b):
@@ -1117,6 +1195,9 @@ def compile_mxfp8_gemm_4w(
             in the first."""
             ac0, ac1, an0, an1, bc0, bc1, bn0, bn1 = bufs
             saR0, saR1, sbC0, sbC1 = sc
+            if const_expr(B_32X32):  # the carried 8-byte reads -> the MFMA dwords
+                sbC0 = b_scale_ld.finish_w32(sbC0)
+                sbC1 = b_scale_ld.finish_w32(sbC1)
             c00f, c01f, c10f, c11f = accs
             _a1 = [None] * N_TILES_A
             _a0n = [None] * N_TILES_A

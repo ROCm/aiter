@@ -511,7 +511,8 @@ def _launch_gemm_impl(
         lane = tid % 64
         lane_div_16 = lane // 16
         lane_mod_16 = lane % 16
-        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (no-op when xcd_swizzle<=0).
+        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (xcd_swizzle > 1; 1 is the
+        # M-tile co-location above, 0 none).
         if const_expr(xcd_swizzle > 1):
             from ..mfma_preshuffle_pipeline import xcd_remap_bx_by
 
