@@ -147,6 +147,39 @@ def _compact_gemm_tiles(
         # prefill tile; fused_moe's own GEMM1 tile is then clamped below it.
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config.world_size, config.topk, bound))
+        # Raise the GEMM1/compact tile only as far as the compact-plan kernel's
+        # LDS requires: its t2e / route tables scale as compact_cap / tile_m, so
+        # a 16-row tile at EP16 overflows the per-workgroup LDS and the plan
+        # launch fails with hipErrorInvalidValue during decode graph capture.
+        # Keep the small tile at every step whose plan LDS still fits.
+        from ..compact_plan import (
+            compact_row_capacity,
+            compact_plan_lds_bytes,
+            COMPACT_PLAN_LDS_LIMIT,
+        )
+
+        _max_routes = int(config.max_tokens_per_rank) * int(config.topk)
+        for _cand in (16, 32, 64, 96, 128, 256):
+            if _cand < tile_m:
+                continue
+            _cap = compact_row_capacity(
+                max_recv=config.max_recv,
+                topk=config.topk,
+                experts_per_rank=config.experts_per_rank,
+                tile_m=_cand,
+            )
+            if (
+                compact_plan_lds_bytes(
+                    npes=config.world_size,
+                    experts_per_rank=config.experts_per_rank,
+                    compact_cap=_cap,
+                    max_routes=_max_routes,
+                    tile_m=_cand,
+                )
+                <= COMPACT_PLAN_LDS_LIMIT
+            ):
+                tile_m = _cand
+                break
     return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th)
 
 
