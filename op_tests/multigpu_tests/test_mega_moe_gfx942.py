@@ -14,10 +14,9 @@ of an instance built without large_M.
 ones; some of their blocks have scale 0 over non-zero bytes (they must contribute
 nothing).
 ``--model`` takes another model's MoE layer over the ranks (``MODELS``):
-DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6, silu with swiglu_limit 10),
-MiMo-V2.6-Flash (H 4096, I 2048, 256 experts, top-8, silu) or Kimi-K3 (routed experts
-in its 3584-wide latent space: H 3584, I 3072, 896 experts, top-16, SiTUv2 with beta 4
-and linear_beta 25). A layer that ``eligible()`` does not take is skipped.
+DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6, silu with swiglu_limit 10) or
+MiMo-V2.6-Flash (H 4096, I 2048, 256 experts, top-8, silu). A layer that ``eligible()``
+does not take is skipped.
 ``--redundant R`` adds R experts to the layer, as redundant copies of experts do
 (sglang's ``--ep-num-redundant-experts``): more experts per rank (e.g. 49 on
 DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
@@ -42,6 +41,10 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
   finite rows (large_M's stages of 64 rows).
 - test_small_m_below_one_m_tile: small_M with ``small_m_mtprs=(1,)``, fewer fixed slots
   than one m-tile.
+- test_small_m_tiny_boundary: small_M with the busiest rank at the small-batch kernel's
+  bound (``small_m.SMALL_TINY_ROWS``, the BM 16 kernel on MI308X) and one row past it,
+  and with every route to a few experts of rank 0 (many m-tiles each), eagerly and as
+  a CUDA graph.
 - test_tiny_activations: activations whose 128-column groups have an amax below
   2^-120.1, where the FP8 factor 240 / amax overflows FP32, with the weights scaled the
   other way so that the output is ordinary.
@@ -49,12 +52,17 @@ DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
   address is refused before any symmetric allocation.
 - test_routes: the paths RoutePolicy picks from every rank's rows, the paths an instance
   holds and the counts it refuses, and the measured policy a layer takes.
+- test_eligible_bounds: the expert counts, top-k and activation ``eligible()`` takes.
 
-The test spawns its 8 processes (``--world 4``: 4, on GPUs 0-3 of HIP_VISIBLE_DEVICES):
+The test spawns its 8 processes (``--world 4``: 4, on GPUs 0-3 of HIP_VISIBLE_DEVICES),
+once per configuration: ``--world``, ``--quant``, ``--model`` and ``--redundant`` each
+take a list.
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
         --world 4 --model DeepSeek-V4.1-Flash
+    python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py -q a8w4 a8w8 \\
+        --model DeepSeek-V4-Flash MiMo-V2.6-Flash DeepSeek-V4.1-Flash
 """
 
 import argparse
@@ -62,8 +70,10 @@ import itertools
 import logging
 import os
 import socket
+import sys
 import threading
 import time
+import traceback
 
 # max_tok_per_rank 16384: two layers of up to 4.3 GiB of the heap each (top-8).
 os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "16G")
@@ -97,10 +107,7 @@ MODELS = {
     "DeepSeek-V4-Flash": (4096, 2048, 256, 6, "silu", 10.0),
     "DeepSeek-V4.1-Flash": (5120, 2304, 384, 6, "silu", 10.0),
     "MiMo-V2.6-Flash": (4096, 2048, 256, 8, "silu", 0.0),
-    # H is routed_expert_hidden_size: the routed experts run in the latent space.
-    "Kimi-K3": (3584, 3072, 896, 16, "situv2", 0.0),
 }
-SITU_BETA, SITU_LINEAR_BETA = 4.0, 25.0  # Kimi-K3's SiTUv2
 H, I, E, TOPK, ACT, SWIGLU_LIMIT = MODELS["DeepSeek-V4-Flash"]
 E_LOCAL = E // WORLD
 # Not a power of two: max_tok_per_rank is a hard limit below the capacity (1024).
@@ -114,7 +121,8 @@ MAIN_MAX = 999
 # error measured over all cases is 0.31 (8 x 8192 tokens to one rank).
 ATOL = 0.5
 # A rank whose case makes no progress for this long fails the test: the kernels spin on
-# their peers, so a protocol bug hangs every rank instead of raising.
+# their peers, so a protocol bug hangs every rank instead of raising. The window restarts
+# when a layer is built, when a case starts (before its reference) and after each path.
 HANG_S = 300
 # run_perftest times with CUDA events: under the torch profiler a rank can stall between
 # two graph-replayed kernels while its peers spin on it.
@@ -338,11 +346,7 @@ def run_torch(x, wts, ids, tokens, rank, ref_weights, gains=(0, 0)):
         if SWIGLU_LIMIT > 0:
             gate = gate.clamp(max=SWIGLU_LIMIT)
             up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
-        if ACT == "situv2":
-            act = SITU_BETA * torch.tanh(gate / SITU_BETA) * torch.sigmoid(gate)
-            act = act * SITU_LINEAR_BETA * torch.tanh(up / SITU_LINEAR_BETA)
-        else:
-            act = F.silu(gate) * up
+        act = F.silu(gate) * up
         down = act @ w2[e].T * 2.0 ** gains[1]
         out.index_add_(0, rows, down * wts_all[rows, slots, None])
     dist.all_reduce(out)
@@ -426,7 +430,9 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
     rank = _STATE["rank"]
     layers = layers or _STATE["layers"]
     x, wts, ids = inputs
+    _STATE["beat"] = time.monotonic()
     ref, routes = run_torch(x, wts, ids, tokens, rank, _STATE["ref_weights"], gains)
+    _STATE["beat"] = time.monotonic()
     routed = ((ids >= 0) & (ids < E)).any(dim=-1)
     flops, nbytes = _perf(tokens, rank, routes)
     for path in paths:
@@ -563,6 +569,7 @@ def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR, policy=True
         ),
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
+    _STATE["beat"] = time.monotonic()
     return mega
 
 
@@ -596,6 +603,36 @@ def test_small_m_below_one_m_tile(weights):
     inputs = _make_inputs(tokens, rank, seed)
     stale = _make_inputs(tokens, rank, seed + 1, padding=False)
     _run_paths(tokens, ["small"], inputs, stale, False, {}, layers={"large": mega})
+
+
+def test_small_m_tiny_boundary():
+    """small_M around its small-batch kernel's bound, ``small_m.SMALL_TINY_ROWS`` rows on
+    the busiest rank (the BM 16 kernel MI308X's decode steps run): the busiest rank at
+    the bound and one row past it, with padding rows, invalid slots and a NaN row, and
+    every rank at the bound with every route to rank 0's first top-k experts (each then
+    gets every routed row, many m-tiles), eagerly and as a CUDA graph, on small_M and
+    on the path every rank's rows pick."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942.small_m import SMALL_TINY_ROWS
+
+    rank = _STATE["rank"]
+    for busiest, to_one in (
+        (SMALL_TINY_ROWS, False),
+        (SMALL_TINY_ROWS + 1, False),
+        (SMALL_TINY_ROWS, True),
+    ):
+        tokens = (
+            (busiest,) * WORLD
+            if to_one
+            else tuple(min(n, busiest) for n in WORLD_TOKENS[WORLD][0])
+        )
+        seed = _STATE["case"] = _STATE.get("case", 0) + 2
+        x, wts, ids = _make_inputs(tokens, rank, seed)
+        if to_one:
+            valid = (ids >= 0) & (ids < E)
+            ids = torch.where(valid, torch.arange(TOPK, device=ids.device), ids)
+        stale = _make_inputs(tokens, rank, seed + 1, padding=False)
+        for graph in (False, True):
+            _run_paths(tokens, ["small", "auto"], (x, wts, ids), stale, graph, {})
 
 
 def _scaled_weights(weights, w1_gain, w2_gain):
@@ -679,10 +716,11 @@ def test_capacity_checked_before_allocation(weights):
 
 def test_input_checks():
     """Calls the layer refuses before it launches anything: one row more than
-    max_tok_per_rank on forward / forward_prequant, x of another width or dtype on
-    forward_small_m, a current device other than the layer's (the kernels launch on
-    the current device's stream), counts that are not every rank's or fewer than this
-    rank's rows, and a path the call or the instance does not have."""
+    max_tok_per_rank on forward / forward_prequant, x of another width on every call
+    or of another dtype on forward_small_m, a current device other than the layer's
+    (the kernels launch on the current device's stream), counts that are not every
+    rank's or fewer than this rank's rows, and a path the call or the instance does
+    not have."""
     mega = _STATE["layers"]["large"]
     n = MTPR + 1
     ids = torch.zeros((n, TOPK), dtype=torch.int32, device="cuda")
@@ -709,6 +747,16 @@ def test_input_checks():
         "forward_small_m with x of half width": (
             ValueError,
             lambda: mega.forward_small_m(x[:1, : H // 2], wts[:1], ids[:1], **small),
+        ),
+        "forward with x of half width": (
+            ValueError,
+            lambda: mega.forward(x[:1, : H // 2], wts[:1], ids[:1]),
+        ),
+        "forward_prequant with x of half width": (
+            ValueError,
+            lambda: mega.forward_prequant(
+                x_q[:1, : H // 2], x_scale[:1, : H // 256], wts[:1], ids[:1]
+            ),
         ),
         "forward_small_m with f32 x": (
             TypeError,
@@ -828,6 +876,30 @@ def test_routes():
     )
 
 
+def test_eligible_bounds():
+    """eligible() takes a layer's routed experts plus up to half as many redundant
+    ones, as long as the ranks divide them, and refuses more, a count the ranks do not
+    divide, fewer than the routed experts, another top-k and another activation."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import eligible
+
+    routed = MODELS[_STATE["model"]][2]
+    most = (routed + routed // 2) // WORLD * WORLD
+    shape = {"world_size": WORLD, "model_dim": H, "inter_dim": I, "topk": TOPK}
+    takes = {"routed": routed, "routed + half": most}
+    refuses = {
+        "past routed + half": {"experts": most + WORLD},
+        "not a multiple of the ranks": {"experts": routed + 1},
+        "fewer than routed": {"experts": routed - WORLD},
+        "another top-k": {"experts": routed, "topk": TOPK + 1},
+        "another activation": {"experts": routed, "act": "gelu"},
+    }
+    quant = _STATE["quant"]
+    for name, experts in takes.items():
+        assert eligible(**shape, experts=experts, quant=quant), f"{name}: refused"
+    for name, kwargs in refuses.items():
+        assert not eligible(**{**shape, "quant": quant, **kwargs}), f"{name}: taken"
+
+
 def _summary(title, rows, rank):
     if rank == 0 and rows:
         aiter.logger.info(
@@ -871,7 +943,7 @@ def _worker(rank, port, args):
             test_prepare_weights_checks()
         weights, ref_weights = _make_weights(rank, quant)
         weights = MegaMoEGfx942.prepare_weights(*weights, quant=quant)
-        _STATE.update(rank=rank, ref_weights=ref_weights)
+        _STATE.update(rank=rank, ref_weights=ref_weights, model=args.model)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),
             "alone": _layer(
@@ -879,9 +951,11 @@ def _worker(rank, port, args):
             ),
         }
         test_routes()
+        test_eligible_bounds()
         test_input_checks()
         test_nan_rows_in_two_stage_block()
         test_small_m_below_one_m_tile(weights)
+        test_small_m_tiny_boundary()
         test_tiny_activations(weights)
         test_capacity_checked_before_allocation(weights)
         rows = [
@@ -902,6 +976,11 @@ def _worker(rank, port, args):
                 test_mega_moe_gfx942_capacity(mtpr, routing) for routing in args.routing
             ]
         _summary(f"{title} at full capacity", rows, rank)
+    except BaseException:
+        # The teardown below waits for every rank: print the error before it.
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
     finally:
         torch.cuda.synchronize()
         dist.barrier()
@@ -918,28 +997,32 @@ def main():
         "-w",
         "--world",
         type=int,
+        nargs="*",
         choices=sorted(WORLD_TOKENS),
-        default=8,
+        default=[8],
         help="EP ranks (GPUs): the experts split over them",
     )
     parser.add_argument(
         "-q",
         "--quant",
+        nargs="*",
         choices=["a8w4", "a8w8"],
-        default="a8w4",
+        default=["a8w4"],
         help="the layer's quant: a8w4 (MXFP4 experts) or a8w8 (FP8 128x128 "
         "block-scale experts)",
     )
     parser.add_argument(
         "--model",
+        nargs="*",
         choices=list(MODELS),
-        default="DeepSeek-V4-Flash",
+        default=["DeepSeek-V4-Flash"],
         help="whose MoE layer, split over the ranks",
     )
     parser.add_argument(
         "--redundant",
         type=int,
-        default=0,
+        nargs="*",
+        default=[0],
         help="experts added to the layer, as redundant copies of experts are (the "
         "sum a multiple of --world)",
     )
@@ -978,21 +1061,34 @@ def main():
         help="routing of the full-capacity calls",
     )
     args = parser.parse_args()
-    _use_model(args.model, args.world, args.redundant)
-    if args.redundant < 0 or E % WORLD:
-        parser.error(f"--redundant {args.redundant}: {E} experts over {WORLD} ranks")
-    args.tokens = args.tokens or WORLD_TOKENS[WORLD]
     # 16384: the plan kernels' limit. There the receive rows pass 2 GiB (the wide
     # kernels) on 8 ranks, and on 4 at top-8.
     args.mtpr = args.mtpr or [2048, 16384]
-    reason = _skip_reason(args.quant, args.model)
-    if reason:
-        aiter.logger.warning("test_mega_moe_gfx942 skipped: %s", reason)
-        return
-    for tokens in args.tokens:
-        if not isinstance(tokens, tuple) or len(tokens) != WORLD or max(tokens) > MTPR:
-            parser.error(f"--tokens takes {WORLD} counts <= {MTPR}, got {tokens}")
-    mp.spawn(_worker, args=(_free_port(), args), nprocs=WORLD, join=True)
+    # one spawn of WORLD ranks per configuration
+    sweep = itertools.product(args.world, args.quant, args.model, args.redundant)
+    for world, quant, model, redundant in sweep:
+        run = argparse.Namespace(**vars(args))
+        run.world, run.quant, run.model, run.redundant = world, quant, model, redundant
+        _use_model(model, world, redundant)
+        if redundant < 0 or E % WORLD:
+            parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")
+        run.tokens = args.tokens or WORLD_TOKENS[WORLD]
+        for tokens in run.tokens:
+            ok = isinstance(tokens, tuple) and len(tokens) == WORLD
+            if not ok or max(tokens) > MTPR:
+                parser.error(f"--tokens takes {WORLD} counts <= {MTPR}, got {tokens}")
+        reason = _skip_reason(quant, model)
+        if reason:
+            aiter.logger.warning(
+                "test_mega_moe_gfx942 %s %s EP%d +%d skipped: %s",
+                quant,
+                model,
+                world,
+                redundant,
+                reason,
+            )
+            continue
+        mp.spawn(_worker, args=(_free_port(), run), nprocs=WORLD, join=True)
 
 
 if __name__ == "__main__":
