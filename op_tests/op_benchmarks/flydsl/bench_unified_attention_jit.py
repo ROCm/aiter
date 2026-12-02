@@ -15,7 +15,7 @@ triggered is attributed to it:
 - Triton: kernel specializations compiled or loaded from its cache.
 
 The workload is deterministic for a seed, so runs with a cold cache, a warm
-cache, an AOT-built cache (``python -m aiter.aot.flydsl.unified_attention``) or
+cache, an AOT-built cache (``python -m aiter.aot.flydsl.unified_attention_bf16``) or
 another backend replay the same calls. With ``FLYDSL_RUNTIME_RUN_ONLY=1`` any
 FlyDSL kernel missing from the cache raises instead of compiling.
 

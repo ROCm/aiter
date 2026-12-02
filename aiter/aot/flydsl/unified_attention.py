@@ -1,350 +1,170 @@
 #!/usr/bin/env python3
 
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""AOT pre-compilation for the gfx950 FlyDSL BF16 unified attention (MiMo).
+"""AOT pre-compilation for the gfx950 FlyDSL fp8 unified-attention kernel.
 
-``unified_attention_flydsl`` derives its kernels from the call's shapes: the
-query length, power-of-two buckets of the batch and of its query blocks, the
-planner's block size, whether CTAs pair, and the reducer's partition count,
-which follows ``max_seqlen_k`` in 256-token steps up to the device's CU count.
-A serving process therefore JIT-compiles a new kernel whenever traffic reaches
-a new combination. This module replays the router itself on FakeTensors inside
-:func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``) for each geometry
-in ``DEFAULT_SHAPES``, over a grid of batch sizes, query token counts, KV
-lengths and supported CU counts, so the heuristics stay the router's own and
-changing them needs no AOT change.
-
-A job is one slice of that grid; its ``m`` indexes the slice's points
-(``_points``). ``SCAN_ARCHS`` has every point identified without compiling
-and one point per new set of kernels replayed for real.
+Unified attention has no tuning CSV. Its kernel key is a cross-product of the
+router's build-time choices for the Qwen3-VL shape (Hkv=4, GQA group 16/8/4,
+head_dim=128, fp8 QKV, paged + varlen): causal mask, output dtype, KV layout,
+rescale threshold, ``batch_chunks`` bucket and the interleaved hint. This module
+replays the public ``unified_attention(..., backend="flydsl")`` on FakeTensors
+inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), one job per
+key, so the router's own host code picks the key and a router change that
+strands a job fails the build (the replay raises when the router declines).
+Decode calls (``max_seqlen_q == 1``) reach the same packed keys as prefill, so
+these jobs cover them.
 
 Usage:
-    python -m aiter.aot.flydsl.unified_attention                 # DEFAULT_SHAPES
-    python -m aiter.aot.flydsl.unified_attention --shape 64:1:127:f32
+    python -m aiter.aot.flydsl.unified_attention
     python -m aiter.aot.flydsl.unified_attention --check
 """
 
 from __future__ import annotations
 
-import argparse
-import functools
-import sys
-
 from aiter.aot.flydsl import replay as _replay
-from aiter.aot.flydsl.common import dedupe_jobs
 
 LABEL = "UNIFIED_ATTENTION"
-# No tuned table: the jobs come from DEFAULT_SHAPES or --shape.
+# No tuned table: the jobs are the router's key space.
 DEFAULT_CSVS: list[str] = []
 AOT_ARCH_DEFAULT = "gfx950"
-SCAN_ARCHS = ("gfx950",)
-# gfx950 serving parts: MI350P and the 256-CU MI350X/MI355X.
-_CU_NUMS = (128, 256)
-_HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
-_SINK_DTYPES = ("f32", "bf16", "f16")
-# Geometries to pre-compile, per model: (page size, KV heads per rank, left
-# window or 0 for full attention, sink dtype or None).
-DEFAULT_SHAPES = {
-    "mimo_v2": [
-        (64, 1, 0, None),
-        (64, 1, 127, "f32"),
-        (128, 1, 0, None),
-        (128, 1, 127, "f32"),
-    ],
-}
-# The largest query token count of a varlen call (the engine's batched-token
-# budget).
-DEFAULT_MAX_TOKENS = 32768
+_CU_NUM = 256
+
+_HEAD_DIM = 128
+_NUM_KV_HEADS = 4  # Qwen3-VL production KV heads
+# GQA group sizes the router packs into BN64 (_PACKED_BN64_GROUPS); Q heads = 4 * group.
+_GROUPS = (16, 8, 4)
+_OUT_DTYPES = ("bf16", "f16")
+_PAGE = 64
+_VEC = 16  # 5D-shuffled vectorization width
+# Query length of the prefill jobs. Above 2 so that a ragged batch (fewer rows than
+# a uniform one) still has more rows than (B - 1) * S + 1 and passes the router's
+# no-decode proof for causal batches.
+_PREFILL_SEQLEN_Q = 4
+_FAKE_NUM_BLOCKS = 8
 
 
-def _partition_contexts(cu_num: int) -> tuple[int, ...]:
-    """KV lengths reaching every exact reducer partition count on ``cu_num`` CUs.
-
-    ``4095`` keeps the generic-varlen side of the optimized route's 4096-token
-    threshold covered, and the final long context exercises the CU-count cap.
-    """
-    return (*(256 * p for p in range(1, cu_num + 1)), 4095, 262144)
-
-
-def _batches(kv_heads: int, dense: bool, cu_num: int) -> tuple[int, ...]:
-    """Batch sizes to replay. ``dense``: every batch up to 64 (the reducer's
-    group count follows batch x query rows), else 1..3. Then each power of two
-    and its successor up to the router's limit, and the batch from which the
-    plan gives each sequence one slot."""
-    from aiter.ops.flydsl.unified_attention_bf16 import _MAX_BATCH
-
-    sizes = set(range(1, 65 if dense else 4))
-    for bit in range(1, _MAX_BATCH.bit_length()):
-        sizes |= {1 << bit, (1 << bit) + 1}
-    full = -(-2 * cu_num // kv_heads)
-    sizes |= {full - 1, full}
-    return tuple(sorted(s for s in sizes if s <= _MAX_BATCH))
-
-
-def _varlen_tokens(num_seqs: int, max_tokens: int) -> list[int]:
-    """Query token counts at which a varlen batch's query blocks (one per 16
-    tokens, plus one per sequence) cross each power of two, on either side.
-    A count must not make the batch uniform (all sequences 1..8 tokens)."""
-    tokens = set()
-    for bit in range(17):
-        edge = 16 * ((1 << bit) - num_seqs)
-        tokens |= {edge, edge + 1}
-    tokens.add(max_tokens)
-    return sorted(
-        t for t in tokens if num_seqs < t <= max_tokens and (num_seqs > 1 or t > 8)
+def _kv_lens() -> dict[float, int]:
+    """One key/value length per rescale threshold the router can pick."""
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _FP8_LONG_SEQ,
+        _fp8_rescale_threshold,
     )
 
-
-def _contexts(window: int, min_context: int, cu_num: int) -> tuple[int, ...]:
-    if window:
-        # A window launch is independent of the KV length.
-        return (min_context,)
-    return tuple(
-        sorted(
-            {c for c in _partition_contexts(cu_num) if c >= min_context} | {min_context}
-        )
-    )
+    lens: dict[float, int] = {}
+    for kv_len in (_FP8_LONG_SEQ, _FP8_LONG_SEQ + _PAGE):
+        lens.setdefault(_fp8_rescale_threshold(kv_len), kv_len)
+    return lens
 
 
-@functools.cache
-def _points(
-    route: str,
-    window: int,
-    query_length: int,
-    batches: tuple,
-    tokens: int | None,
-    max_tokens: int,
-    cu_num: int,
-) -> tuple[tuple[int, int, int, int], ...]:
-    """(num_seqs, num_tokens, max_seqlen_q, max_seqlen_k) of each point.
-    Varlen points take every ``_varlen_tokens`` count, or only ``tokens``."""
-    points = []
-    for s in batches:
-        if route == "uniform":
-            for c in _contexts(window, query_length, cu_num):
-                points.append((s, s * query_length, query_length, c))
-            continue
-        for t in _varlen_tokens(s, max_tokens):
-            if tokens is not None and t != tokens:
-                continue
-            # One long sequence, the rest a token each.
-            q = t - s + 1
-            for c in _contexts(window, q, cu_num):
-                points.append((s, t, q, c))
-    return tuple(points)
+def default_jobs() -> list[dict]:
+    """One job per kernel key the router can select for the Qwen3-VL shape."""
+    # The router's own bucket set: every key it can select needs an artifact.
+    from aiter.ops.flydsl.unified_attention_kernels import _SCAN_LANES, _buckets_for
 
-
-def _job_points(job: dict) -> tuple:
-    return _points(
-        job["route"],
-        job["window"],
-        job["query_length"],
-        job["batches"],
-        job["tokens"],
-        job["max_tokens"],
-        job["cu_num"],
-    )
-
-
-def parse_shape(spec: str) -> tuple[int, int, int, str | None]:
-    """``"page:kv_heads[:window[:sink]]"`` -> ``(page, kv_heads, window, sink)``."""
-    parts = spec.strip().split(":")
-    page, kv_heads = int(parts[0]), int(parts[1])
-    window = int(parts[2]) if len(parts) > 2 else 0
-    sink = parts[3] if len(parts) > 3 and parts[3] not in ("", "none") else None
-    if sink is not None and sink not in _SINK_DTYPES:
-        raise ValueError(f"sink dtype must be one of {_SINK_DTYPES}, got {sink!r}")
-    return page, kv_heads, window, sink
-
-
-def jobs_for_shape(
-    page: int,
-    kv_heads: int,
-    window: int,
-    sink: str | None,
-    scale: float,
-    max_tokens: int,
-    cu_num: int = _CU_NUMS[-1],
-) -> list[dict]:
-    """Jobs that together cover the router's uniform (1..8 queries per
-    sequence) and varlen routes for one geometry. Without a window, a uniform
-    job is one query length and batch over every KV length, a varlen job one
-    batch and token count over the KV lengths; a window launch ignores the KV
-    length, so its jobs span batches and token counts instead. Varlen full
-    attention with sinks is declined by the router and has no jobs."""
-    from aiter.ops.flydsl.unified_attention_bf16 import _MAX_QUERY_LENGTH
-
-    base = {
-        "gfx": AOT_ARCH_DEFAULT,
-        "cu_num": cu_num,
-        "page": page,
-        "kv_heads": kv_heads,
-        "window": window,
-        "sink": sink,
-        "scale": scale,
-        "max_tokens": max_tokens,
-        "m_low": 0,
-    }
-    name = (
-        f"ua_bf16_cu{cu_num}_p{page}_hkv{kv_heads}_"
-        f"{f'sw{window}' if window else 'full'}_{sink or 'nosink'}"
-    )
-    slices = []
-    dense = _batches(kv_heads, dense=True, cu_num=cu_num)
-    for q in range(1, _MAX_QUERY_LENGTH + 1):
-        if window:
-            slices.append(("uniform", q, dense, None))
-        else:
-            slices += [("uniform", q, (s,), None) for s in dense]
-    if window or sink is None:
-        sparse = _batches(kv_heads, dense=False, cu_num=cu_num)
-        if window:
-            slices.append(("varlen", 0, sparse, None))
-        else:
-            slices += [
-                ("varlen", 0, (s,), t)
-                for s in sparse
-                for t in _varlen_tokens(s, max_tokens)
-            ]
+    kv_lens = _kv_lens()
     jobs = []
-    for route, q, batches, tokens in slices:
-        job = {
-            **base,
-            "kernel_name": f"{name}_{route}{q or ''}",
-            "route": route,
-            "query_length": q,
-            "batches": batches,
-            "tokens": tokens,
-        }
-        points = _job_points(job)
-        if points:
-            # The job replays its last point, then scans the others.
-            jobs.append({**job, "m": len(points) - 1})
+    for group in _GROUPS:
+        for causal in (True, False):
+            for out_dtype in _OUT_DTYPES:
+                for shuffled in (False, True):
+                    for threshold, kv_len in kv_lens.items():
+                        for chunks in _buckets_for(causal):
+                            # Rank-major order is causal only; the router never sets
+                            # it otherwise.
+                            for uniform in (True, False) if causal else (False,):
+                                jobs.append(
+                                    {
+                                        "kernel_name": (
+                                            "flydsl_unified_attn"
+                                            f"_c{int(causal)}_{out_dtype}_g{group}"
+                                            f"_shuf{int(shuffled)}_thr{threshold:g}"
+                                            f"_bc{chunks}_il{int(uniform)}"
+                                        ),
+                                        "gfx": AOT_ARCH_DEFAULT,
+                                        "cu_num": _CU_NUM,
+                                        "group": group,
+                                        "causal": causal,
+                                        "out_dtype_str": out_dtype,
+                                        "shuffled_kv_cache": shuffled,
+                                        "max_seqlen_k": kv_len,
+                                        # Largest batch of the bucket: need =
+                                        # ceil((B + 1) / 64) == chunks.
+                                        "num_seqs": chunks * _SCAN_LANES - 1,
+                                        "uniform": uniform,
+                                    }
+                                )
     return jobs
 
 
-def shape_jobs(
-    shapes: dict[str, list] = DEFAULT_SHAPES,
-    scale: float = _HEAD_DIM**-0.5,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
-    cu_nums: tuple[int, ...] = _CU_NUMS,
-) -> list[dict]:
-    jobs = []
-    for entries in shapes.values():
-        for page, kv_heads, window, sink in entries:
-            for cu_num in cu_nums:
-                jobs += jobs_for_shape(
-                    page, kv_heads, window, sink, scale, max_tokens, cu_num
-                )
-    return dedupe_jobs(jobs)
+def _fake_kv(torch, shuffled_kv_cache: bool):
+    """Fake paged K/V pools in the layout the router expects."""
+    fp8 = torch.float8_e4m3fn
+    d, hkv = _HEAD_DIM, _NUM_KV_HEADS
+    if shuffled_kv_cache:
+        # 5D shuffled: K [nb, Hkv, D//x, PAGE, x]; V [nb, Hkv, PAGE//x, D, x].
+        shapes = (
+            (_FAKE_NUM_BLOCKS, hkv, d // _VEC, _PAGE, _VEC),
+            (_FAKE_NUM_BLOCKS, hkv, _PAGE // _VEC, d, _VEC),
+        )
+    else:
+        shapes = ((_FAKE_NUM_BLOCKS, _PAGE, hkv, d),) * 2
+    return tuple(torch.empty(s, dtype=fp8, device="cuda") for s in shapes)
 
 
 def replay(job: dict) -> None:
     import torch
 
-    from aiter.ops.flydsl import unified_attention_bf16
+    from aiter.ops.unified_attention import unified_attention
 
-    # One replay worker can process jobs for both gfx950 CU counts.
-    unified_attention_bf16._num_cu.cache_clear()
-
-    num_seqs, num_tokens, max_q, max_k = _job_points(job)[job["m"]]
-    page, kv_heads = job["page"], job["kv_heads"]
-    heads = _GQA * kv_heads
-    pages = -(-max_k // page)
-
-    def empty(*shape, dtype=torch.bfloat16):
+    def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device="cuda")
 
-    sinks = None
-    if job["sink"] is not None:
-        sinks = empty(
-            heads,
-            dtype={
-                "f32": torch.float32,
-                "bf16": torch.bfloat16,
-                "f16": torch.float16,
-            }[job["sink"]],
-        )
-    window = job["window"]
-    unified_attention_bf16.unified_attention_flydsl(
-        empty(num_tokens, heads, _HEAD_DIM),
-        empty(pages + 1, page, kv_heads, _HEAD_DIM),
-        empty(pages + 1, page, kv_heads, _VALUE_DIM),
-        empty(num_tokens, heads, _VALUE_DIM),
+    out_dtype = torch.bfloat16 if job["out_dtype_str"] == "bf16" else torch.float16
+    heads = _NUM_KV_HEADS * job["group"]
+    num_seqs, kv_len = job["num_seqs"], job["max_seqlen_k"]
+    max_seqlen_q = _PREFILL_SEQLEN_Q
+    # A uniform batch fills q at max_seqlen_q per sequence (the router's interleaved
+    # hint); one row fewer is ragged, with the same grid.
+    total_q = max_seqlen_q * num_seqs - (0 if job["uniform"] else 1)
+    k, v = _fake_kv(torch, job["shuffled_kv_cache"])
+    descales = [empty(1, dtype=torch.float32) for _ in range(3)]
+    unified_attention(
+        empty(total_q, heads, _HEAD_DIM, dtype=torch.float8_e4m3fn),
+        k,
+        v,
+        empty(total_q, heads, _HEAD_DIM, dtype=out_dtype),
         empty(num_seqs + 1, dtype=torch.int32),
-        max_q,
+        max_seqlen_q,
         empty(num_seqs, dtype=torch.int32),
-        max_k,
-        job["scale"],
-        True,
-        (window, 0) if window else (-1, -1),
-        empty(num_seqs, pages, dtype=torch.int32),
+        kv_len,
+        _HEAD_DIM**-0.5,
+        job["causal"],
+        (-1, -1),
+        empty(num_seqs, -(-kv_len // _PAGE), dtype=torch.int32),
         0,
-        None,
-        None,
-        None,
-        sinks=sinks,
+        *descales,
+        shuffled_kv_cache=job["shuffled_kv_cache"],
+        backend="flydsl",
     )
 
 
 def describe(job: dict) -> str:
-    num_seqs, num_tokens, max_q, max_k = _job_points(job)[job["m"]]
     return (
-        f"{job['kernel_name']} cu_num={job['cu_num']} "
-        f"seqs={num_seqs} tokens={num_tokens} "
-        f"max_q={max_q} max_k={max_k}"
+        f"{job['kernel_name']} B={job['num_seqs']} skv={job['max_seqlen_k']} "
+        f"uniform={job['uniform']}"
     )
 
 
-def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
-    scale = _HEAD_DIM**-0.5 if args is None else args.scale
-    max_tokens = DEFAULT_MAX_TOKENS if args is None else args.max_tokens
-    cu_nums = _CU_NUMS if args is None or not args.cu_num else tuple(args.cu_num)
-    if args is None or not args.shape:
-        return shape_jobs(scale=scale, max_tokens=max_tokens, cu_nums=cu_nums)
-    try:
-        shapes = {"cli": [parse_shape(spec) for spec in args.shape]}
-    except ValueError as error:
-        print(f"Error: {error}")
-        sys.exit(1)
-    return shape_jobs(shapes, scale, max_tokens, cu_nums)
-
-
-def configure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--cu-num",
-        action="append",
-        type=int,
-        choices=_CU_NUMS,
-        default=[],
-        help="gfx950 CU count to compile; repeatable (default: 128 and 256)",
-    )
-    parser.add_argument(
-        "--shape",
-        action="append",
-        default=[],
-        help="page:kv_heads[:window[:sink]], repeatable; replaces DEFAULT_SHAPES",
-    )
-    parser.add_argument(
-        "--scale",
-        type=float,
-        default=_HEAD_DIM**-0.5,
-        help="softmax scale the model passes (compiled into the kernels)",
-    )
-    parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=DEFAULT_MAX_TOKENS,
-        help="largest query token count of a varlen call",
-    )
+def collect_jobs(_csv_paths: list[str], _args) -> list:
+    return default_jobs()
 
 
 def main() -> None:
     _replay.main(
         "aiter.aot.flydsl.unified_attention",
-        "AOT pre-compile the gfx950 FlyDSL BF16 unified attention",
+        "AOT pre-compile the gfx950 FlyDSL fp8 unified-attention kernel",
     )
 
 

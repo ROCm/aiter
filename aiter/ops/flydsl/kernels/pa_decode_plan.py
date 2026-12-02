@@ -11,6 +11,7 @@ import flydsl.expr as fx
 import torch
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -40,6 +41,7 @@ def _block_threads(capacity):
     return max(64, min(1024, 1 << (capacity - 1).bit_length()))
 
 
+@aot_factory("pa_decode_plan")
 @cache
 def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
     """Compile a batch bucket and block size for dense or windowed plans.
@@ -722,7 +724,7 @@ def refresh_plan(plan, context_lengths, lds_max_batch, balanced, stream):
         if plan.sliding_window
         else 0
     )
-    launch = compile_pa_decode_plan(
+    launch = compile_pa_decode_plan.lazy(
         min(lds_max_batch, 1 << (batch - 1).bit_length()),
         _block_threads(plan.capacity),
         plan.sliding_window > 0,

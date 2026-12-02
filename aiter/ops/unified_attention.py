@@ -3,7 +3,36 @@
 
 """Route unified attention between FlyDSL and Triton/Gluon backends."""
 
+import os
+
 import torch
+
+
+def _pa_decode_env() -> bool | None:
+    """Parse AITER_UNIFIED_ATTN_PA_DECODE once for every consumer.
+
+    True for "1", False for any other value, None when unset. The router sends
+    auto causal FP8 decode to FlyDSL only on True; the FlyDSL FP8 decode route is
+    disabled on False.
+    """
+    raw = os.environ.get("AITER_UNIFIED_ATTN_PA_DECODE")
+    return None if raw is None else raw == "1"
+
+
+def _flydsl_entry(q, explicit):
+    """The FlyDSL entry for ``q``'s dtype and the keyword arguments it takes.
+
+    FP8 queries go to ``aiter.ops.flydsl.unified_attention``, everything else to
+    ``aiter.ops.flydsl.unified_attention_bf16``, which declines what it does not
+    support. Looked up per call so tests can patch either entry at its module.
+    """
+    if q.dtype == torch.float8_e4m3fn:
+        from aiter.ops.flydsl import unified_attention as module
+
+        return module.unified_attention_flydsl, {}
+    from aiter.ops.flydsl import unified_attention_bf16 as module
+
+    return module.unified_attention_flydsl, {"explicit": explicit}
 
 
 def unified_attention(
@@ -48,9 +77,6 @@ def unified_attention(
     ``seqused_k`` contains KV lengths, and ``block_table`` maps logical pages.
     ``max_seqlen_q``/``max_seqlen_k`` bound lengths; ``softmax_scale`` scales
     QK logits, and ``q_descale``/``k_descale``/``v_descale`` dequantize FP8.
-    A FlyDSL CUDA graph may replay only while the tensor-held lengths remain
-    within the host bounds captured in that graph. In particular, exceeding
-    the captured ``max_seqlen_k`` can silently omit reducer partitions.
 
     ``causal`` selects bottom-right masking; ``window_size`` selects the
     attention window. Optional scales, biases, softcap, sinks, and
@@ -62,22 +88,41 @@ def unified_attention(
     their callers keep today's kernels; a framework gets the FlyDSL routes by
     importing ``unified_attention`` from this module instead.
 
-    ``backend=None`` tries FlyDSL then Triton/Gluon; explicit ``"flydsl"``
-    raises RuntimeError when declined. ``"triton"``/``"gluon"`` bypass FlyDSL.
-    The Triton/Gluon fallback supports causal attention only. Returns ``out``
-    written in place; with ``skip_reduce`` the fallback may instead return
-    unreduced segment buffers.
+    ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal FP8 decode
+    (max_seqlen_q == 1) goes straight to Triton/Gluon unless
+    AITER_UNIFIED_ATTN_PA_DECODE=1; explicit ``"flydsl"`` raises RuntimeError when
+    declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
+    supports causal attention only; a declined non-causal call raises ValueError.
+    Returns ``out`` written in place; with ``skip_reduce`` the fallback may
+    instead return unreduced segment buffers.
+
+    FlyDSL FP8 contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
+    descales are float32 with one element (0-dim is widened to [1]). Q/out are
+    contiguous with equal row stride; the block table is int32 with stride-1
+    last dim; K/V use the exact linear or shuffled layout. AOT covers bf16 and
+    f16 outputs for Hkv=4 with GQA group 4, 8 and 16 (both cache layouts, causal
+    and non-causal; decode calls share the prefill keys). Other shapes JIT-compile
+    on first call, and under FLYDSL_RUNTIME_RUN_ONLY=1 raise on a cache miss.
+    FP8 decode runs on the fmha kernel as 1-token rows, or on FlyDSL pa_decode
+    once ``pa_decode`` sets ``SUPPORTS_FP8_QUERY``. In that pa_decode route a
+    captured call requires workspace capacity prepared outside capture on the
+    same stream and head geometry; otherwise it falls back to Triton/Gluon with
+    a one-time warning (``backend="flydsl"`` raises instead). Each captured call
+    records a planner refresh, so sequence lengths may change between replays.
+    Calls and graph replays sharing workspace must not overlap.
 
     FlyDSL BF16 contract: the configurations validated in
     ``aiter.ops.flydsl.unified_attention_bf16`` (gfx950, BF16 linear KV, the
     MiMo V2.6 geometry); ``backend="flydsl"`` names the declined property.
     Before graph capture, warm up uncaptured on the capture stream with the
     same route-selecting host arguments; a larger workspace does not imply that
-    every kernel specialization is compiled.
-    When q holds ``num_seqs * max_seqlen_q`` tokens with ``max_seqlen_q <= 8``,
-    they require ``cu_seqlens_q == arange(num_seqs + 1) * max_seqlen_q``, which
-    is not checked on the GPU. ``AITER_UNIFIED_ATTN_FLYDSL=0`` disables
-    automatic use.
+    every kernel specialization is compiled. A FlyDSL CUDA graph may replay only
+    while the tensor-held lengths remain within the host bounds captured in that
+    graph. In particular, exceeding the captured ``max_seqlen_k`` can silently
+    omit reducer partitions. When q holds ``num_seqs * max_seqlen_q`` tokens
+    with ``max_seqlen_q <= 8``, they require
+    ``cu_seqlens_q == arange(num_seqs + 1) * max_seqlen_q``, which is not
+    checked on the GPU. ``AITER_UNIFIED_ATTN_FLYDSL=0`` disables automatic use.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair
@@ -105,6 +150,21 @@ def unified_attention(
     else:
         shuffled_kv_cache = bool(shuffled_kv_cache)
 
+    # Auto causal FP8 decode goes to the Triton/Gluon kernel: paired A/B showed
+    # FlyDSL pa_decode slower on 33/35 uniform cells (up to 1.98x), and no sync-free
+    # host quantity separates the skew batches where it wins (max_seqlen_k, num_seqs
+    # and table width are identical to the uniform cells). Non-causal decode has no
+    # Triton path, so it stays on FlyDSL. backend="flydsl" or
+    # AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well. That
+    # A/B covered FP8 only; BF16 decode stays on FlyDSL.
+    auto_decode_to_triton = (
+        backend is None
+        and max_seqlen_q == 1
+        and causal
+        and q.dtype == torch.float8_e4m3fn
+        and _pa_decode_env() is not True
+    )
+
     # FlyDSL has no gate/row-select epilogue and no FP8-PV-on-FP4 path.
     flydsl_unsupported = [
         name
@@ -122,12 +182,14 @@ def unified_attention(
         )
 
     unified_attention_flydsl = None
-    if backend in (None, "flydsl") and not flydsl_unsupported:
+    if (backend == "flydsl" or (backend is None and not auto_decode_to_triton)) and (
+        not flydsl_unsupported
+    ):
         # FlyDSL is absent in AITER_TRITON_ONLY and Windows installs, where this
         # op ran Triton; only an explicit backend="flydsl" may fail on it.
         try:
-            from aiter.ops.flydsl.unified_attention_bf16 import (
-                unified_attention_flydsl,
+            unified_attention_flydsl, flydsl_kwargs = _flydsl_entry(
+                q, explicit=backend == "flydsl"
             )
         except ModuleNotFoundError as e:
             if e.name != "flydsl" or backend == "flydsl":
@@ -157,7 +219,7 @@ def unified_attention(
             sinks=sinks,
             shuffled_kv_cache=shuffled_kv_cache,
             skip_reduce=skip_reduce,
-            explicit=backend == "flydsl",
+            **flydsl_kwargs,
         )
         if flydsl_out is not None:
             return flydsl_out
@@ -165,6 +227,14 @@ def unified_attention(
             raise RuntimeError(
                 "FlyDSL unified_attention backend is unavailable or does not support this configuration"
             )
+
+    # Explicit raise, not Triton's `assert causal`, which `python -O` strips and
+    # which would then apply causal masking to a non-causal call.
+    if not causal:
+        raise ValueError(
+            "FlyDSL declined this non-causal unified_attention call and the Triton "
+            "fallback only supports causal attention"
+        )
 
     from aiter.ops.triton.attention.unified_attention import (
         unified_attention as _triton_unified_attention,
@@ -205,7 +275,7 @@ def unified_attention(
 
 
 def release_flydsl_resources():
-    """Free FlyDSL unified attention's workspaces and the kernels only it compiles.
+    """Free FlyDSL BF16 unified attention's workspaces and the kernels only it compiles.
 
     Only once no captured CUDA graph containing a FlyDSL call will replay, and
     never concurrently with a call; see
