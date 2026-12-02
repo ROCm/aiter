@@ -21,84 +21,46 @@ from aiter.jit.utils.chip_info import (
     get_lds_capacity_bytes,
 )
 
+from .index_nvfp4 import nvfp4_index_cache_supported
+from .kernels.index_nvfp4_gfx1250 import WAVE, sm_scale_log2e
 from .kernels.index_score_decode_nvfp4_gfx1250 import (
-    FLAT_MAX_BLOCKS,
     MAX_BLOCKS,
     MAX_ROWS,
     compile_index_score_decode_nvfp4,
-    flat_lds_bytes,
-    sm_scale_log2e,
 )
 from .kernels.index_select_decode_gfx1250 import (
-    WAVE,
     compile_index_select_decode,
     lds_bytes,
     plane_columns,
 )
-from .kernels.minimax_m3_index_score import HEAD_DIM, PAGE
+from .kernels.minimax_m3_index_score import HEAD_DIM
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
-# Workgroups a compute unit the launch aims for. The kernel fits 6 a CU (VGPRs);
-# 4 left the most bandwidth in the context-parallel scorer's sweeps on MI455X
-# (batch 16-32, 64K-256K contexts).
+# Scorer workgroups a compute unit the launch aims for. The kernel fits 6 a CU
+# (VGPRs, and LDS: 53 KB of 320 KB); 4 left the most bandwidth in the
+# context-parallel scorer's sweeps on MI455X (batch 16-32, 64K-256K contexts).
 WORKGROUPS_PER_CU = 4
-
-
-def nvfp4_index_inputs_supported(idx_q, payload, scale) -> bool:
-    """The layout the scorer reads: a bf16 query ``[rows, heads, 128]`` and the
-    NVFP4 index cache as two byte views with whole contiguous rows (the scales
-    uint8 or an FP8 dtype), the payload pages 16 B apart."""
-    return (
-        get_gfx_runtime() == "gfx1250"
-        and idx_q.dim() == 3
-        and idx_q.shape[2] == HEAD_DIM
-        and idx_q.dtype == torch.bfloat16
-        and idx_q.stride(2) == 1
-        and payload.dtype == torch.uint8
-        and payload.shape[1:] == (PAGE, HEAD_DIM // 2)
-        and payload.stride()[1:] == (HEAD_DIM // 2, 1)
-        and scale.element_size() == 1
-        and scale.shape[1:] == (PAGE, HEAD_DIM // 16)
-        and scale.stride()[1:] == (HEAD_DIM // 16, 1)
-        and payload.stride(0) % 16 == 0
-    )
+# The selector takes four waves a row. MI455X, bs 15 / 16, graph bound 2574
+# blocks (600K: 4688), replay event time, us, one -> four waves:
+# 50K 13.2 -> 12.9, 88K 14.9 -> 12.6, 150K 17.0 -> 14.2, 300K 21.3 -> 14.7,
+# 600K 30.6 -> 18.9 (each holds ~9 us of replay launch).
 
 
 def index_score_decode_nvfp4_supported(idx_q, payload, scale, max_query_len) -> bool:
-    """Whether :func:`index_score_decode_nvfp4` serves this call: the scorers'
-    shared layout, at most 32 (index head, query row) pairs a request, and
-    index planes its async loads can address (16 B pieces of the payload, 8 B
-    of the scales: bases and page strides aligned to that)."""
+    """Whether :func:`index_score_decode_nvfp4` serves this call: the index
+    ops' shared layout (:func:`~.index_nvfp4.nvfp4_index_cache_supported`) and
+    at most 32 (index head, query row) pairs a request."""
     return (
-        nvfp4_index_inputs_supported(idx_q, payload, scale)
+        nvfp4_index_cache_supported(idx_q, payload, scale)
         and 1 <= idx_q.shape[1] * max_query_len <= MAX_ROWS
-        and scale.stride(0) % 8 == 0
-        and payload.data_ptr() % 16 == 0
-        and scale.data_ptr() % 8 == 0
     )
 
 
-# The flat scorer's ring a wave (LDS slots; blocks in flight + 1).
-FLAT_RING = 4
-# Waves a row's selection takes by default. MI455X, bs 15 / 16, graph bound
-# 2574 blocks (600K: 4688), replay event time, us, one -> four waves:
-# 50K 13.2 -> 12.9, 88K 14.9 -> 12.6, 150K 17.0 -> 14.2, 300K 21.3 -> 14.7,
-# 600K 30.6 -> 18.9 (each holds ~9 us of replay launch).
-SELECT_WAVES = 4
-
-
-def flat_workgroups_per_cu(ring: int) -> int:
-    """The flat scorer's resident workgroups a CU: ``WORKGROUPS_PER_CU``, or
-    fewer when a build's LDS (its ring) admits fewer -- a budget past
-    residency would leave a second round on an emptied machine."""
-    lds = flat_lds_bytes(ring)
-    return max(1, min(WORKGROUPS_PER_CU, get_lds_capacity_bytes("gfx1250") // lds))
-
-
-def flat_programs(batch: int, blocks: int, workgroups: int) -> int:
-    """The flat plan's grid: the budget, and enough that a split never needs
-    more than the window (``FLAT_MAX_BLOCKS``) -- see the kernel builder."""
-    return max(workgroups, batch * (-(-blocks // FLAT_MAX_BLOCKS) + 1))
+def score_programs(batch: int, blocks: int) -> int:
+    """The scorer's grid: ``WORKGROUPS_PER_CU`` a CU, and enough that a split
+    never needs more than the window (``MAX_BLOCKS``) -- see the kernel
+    builder."""
+    return max(WORKGROUPS_PER_CU * get_cu_num(), batch * (-(-blocks // MAX_BLOCKS) + 1))
 
 
 def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device):
@@ -111,12 +73,6 @@ def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device)
     return full[..., :max_block]
 
 
-def decode_score_programs(batch: int, blocks: int, workgroups: int) -> int:
-    """Workgroups a request: the batch's share of ``workgroups``, and enough
-    that a workgroup's chunk (``ceil(blocks / P)``) fits its 64-block window."""
-    return max(1, workgroups // max(1, batch), -(-blocks // MAX_BLOCKS))
-
-
 def index_score_decode_nvfp4(
     idx_q: torch.Tensor,  # [batch * max_query_len, heads, 128] bf16
     payload: torch.Tensor,  # [pages, 128, 64] uint8
@@ -126,10 +82,6 @@ def index_score_decode_nvfp4(
     seq_lens: torch.Tensor,  # [batch] int32
     sm_scale: float,
     max_query_len: int,
-    *,
-    workgroups: int | None = None,
-    ring: int = 4,
-    flat: bool = False,
 ) -> None:
     """``score[h, b * max_query_len + t, blk]`` for the first
     ``ceil(seq_lens[b] / 128)`` blocks of every request (at most what ``score``
@@ -139,10 +91,7 @@ def index_score_decode_nvfp4(
     1``.
 
     Everything read here is fixed once the buffers exist (shapes, strides,
-    devices): safe to capture in a graph. ``workgroups``: the launch's
-    workgroup budget, ``WORKGROUPS_PER_CU`` a compute unit by default; ``ring``:
-    LDS slots a wave; ``flat``: the length-proportional plan (a ragged batch's
-    long requests get proportionally more workgroups). None changes a score.
+    devices): safe to capture in a graph.
 
     Raises ``ValueError`` on a layout :func:`index_score_decode_nvfp4_supported`
     declines and on metadata the kernel cannot address; what only the device
@@ -154,7 +103,7 @@ def index_score_decode_nvfp4(
             "[FlyDSL index_score_decode_nvfp4] needs gfx1250, a bf16 query "
             f"[rows, heads, {HEAD_DIM}] of at most {MAX_ROWS} (head, row) pairs a "
             "request and byte index planes [pages, 128, 64] / [pages, 128, 8] "
-            "with contiguous rows, 16 B / 8 B aligned"
+            "with contiguous rows and the same pages, 16 B / 8 B aligned"
         )
     total_q, heads, _ = idx_q.shape
     batch = seq_lens.shape[0]
@@ -207,17 +156,8 @@ def index_score_decode_nvfp4(
         raise ValueError("strides must fit int32")
     if batch == 0 or max_block == 0:
         return
-    if workgroups is None:
-        per_cu = flat_workgroups_per_cu(ring) if flat else WORKGROUPS_PER_CU
-        workgroups = per_cu * get_cu_num()
-    programs = (flat_programs if flat else decode_score_programs)(
-        batch, max_block, workgroups
-    )
-    compiled = compile_index_score_decode_nvfp4(
-        heads=heads, query_len=max_query_len, ring=ring, flat=flat
-    )
     _run_compiled(
-        compiled["launch"],
+        compile_index_score_decode_nvfp4(heads=heads, query_len=max_query_len),
         ptr_arg(idx_q, fx.BFloat16),
         ptr_arg(payload, fx.Uint8),
         ptr_arg(scale, fx.Uint8),
@@ -226,7 +166,7 @@ def index_score_decode_nvfp4(
         ptr_arg(score, fx.Float32),
         *strides,
         max_block,
-        programs,
+        score_programs(batch, max_block),
         sm_scale_log2e(sm_scale),
         batch,
         torch.cuda.current_stream(dev),
@@ -255,8 +195,7 @@ def index_select_decode_supported(score, topk: int) -> bool:
         and score.stride(2) == 1
         and 1 <= topk <= WAVE
         and 1 <= score.shape[2] < 0xFFFF
-        and max(lds_bytes(topk, cols, w) for w in (1, 4))
-        <= get_lds_capacity_bytes("gfx1250") // 2
+        and lds_bytes(topk, cols) <= get_lds_capacity_bytes("gfx1250") // 2
         and score.stride(1) % 4 == 0
         and score.stride(0) % 4 == 0
         and score.data_ptr() % 16 == 0
@@ -279,7 +218,6 @@ def index_select_decode(
     sparse_ctx: torch.Tensor | None = None,  # [rows * heads] int32
     pages_per_block: int = 1,
     block_page_stride: int = 1,
-    waves: int | None = None,
 ) -> None:
     """ATOM's decode block selection (``_topk_index_packed_kernel`` with
     ``DECODE_MAX_Q = max_query_len``, ``NUM_KV_HEADS = heads``) over ``score``:
@@ -291,9 +229,7 @@ def index_select_decode(
     also the attention's table row ``r * heads + h`` and its context length
     (``_emit_sparse_block_table_row``; the row is zero-filled to its
     ``topk * pages_per_block`` columns). Only the first
-    ``batch * max_query_len`` rows are written; graph-safe. ``waves``: 1 or 4
-    a row (default :data:`SELECT_WAVES`);
-    the same result either way."""
+    ``batch * max_query_len`` rows are written; graph-safe."""
     emit = sparse_bt is not None
     heads, rows_cap, max_block = score.shape
     batch = seq_lens.shape[0]
@@ -354,7 +290,7 @@ def index_select_decode(
         raise ValueError("strides must fit int32")
     if rows == 0:
         return
-    compiled = compile_index_select_decode(
+    launcher = compile_index_select_decode(
         heads=heads,
         query_len=max_query_len,
         topk=topk,
@@ -362,11 +298,10 @@ def index_select_decode(
         emit=emit,
         pages_per_block=pages_per_block if emit else 1,
         block_page_stride=block_page_stride if emit else 1,
-        waves=waves or SELECT_WAVES,
     )
     dev = score.device
     _run_compiled(
-        compiled["launch"],
+        launcher,
         ptr_arg(score, fx.Float32),
         ptr_arg(seq_lens, fx.Int32),
         ptr_arg(block_table if emit else seq_lens, fx.Int32),
@@ -410,11 +345,8 @@ def index_topk_decode_nvfp4(
     sparse_ctx: torch.Tensor | None = None,
     pages_per_block: int = 1,
     block_page_stride: int = 1,
-    workgroups: int | None = None,
-    ring: int = FLAT_RING,
 ) -> None:
-    """The decode indexer: :func:`index_score_decode_nvfp4` on its flat plan
-    into ``score`` (a plane from :func:`index_topk_decode_score_plane`, made
+    """The decode indexer: :func:`index_score_decode_nvfp4` into ``score`` (a plane from :func:`index_topk_decode_score_plane`, made
     for the call: its live blocks are overwritten), then
     :func:`index_select_decode`; arguments as there. Graph-safe."""
     index_score_decode_nvfp4(
@@ -426,9 +358,6 @@ def index_topk_decode_nvfp4(
         seq_lens,
         sm_scale,
         max_query_len,
-        workgroups=workgroups,
-        ring=ring,
-        flat=True,
     )
     index_select_decode(
         score,

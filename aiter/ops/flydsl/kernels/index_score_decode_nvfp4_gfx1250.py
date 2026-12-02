@@ -28,17 +28,17 @@ multiply by sm_scale * log2(e). The query split uses Triton's conversions
 Work. Triton scores a request in one-wave workgroups of a few blocks each and
 pays the query load and split in every one of them; with 32 query rows a
 request (4 index heads x 8 rows at TP1) that fixed cost is what the kernel
-spends its time on. Here the grid is (requests, P), sized by the batch, 4 waves
-a workgroup. Workgroup p scores the request's blocks [p c, p c + c),
-c = ceil(live / P) <= 64. Wave w owns key tiles 2w, 2w+1 (32 keys) of every
-block: it streams its quarter of a block (2 KiB of e2m1 rows, 256 B of scales)
-global -> LDS with ``global_load_async_to_lds`` into a private ring of ``ring``
-slots -- the data in flight costs no registers -- and reads the WMMA operands
-back from LDS (16 B pieces XOR-swizzled: conflict free). The query is converted
-once a workgroup and staged through LDS. 8 WMMAs a block and wave cover all 32
-query rows; the four waves' partial maxima meet by LDS atomic max; after the
-loop one barrier, and each store instruction writes one row's consecutive
-blocks (coalesced).
+spends its time on. Here a workgroup is 4 waves and scores up to ``MAX_BLOCKS``
+consecutive blocks of one request, its share of a length-proportional plan
+(:func:`compile_index_score_decode_nvfp4`). Wave w owns key tiles 2w, 2w+1 (32
+keys) of every block: it streams its quarter of a block (2 KiB of e2m1 rows,
+256 B of scales) global -> LDS with ``global_load_async_to_lds`` into a private
+ring of ``RING`` slots -- the data in flight costs no registers -- and reads
+the WMMA operands back from LDS (16 B pieces XOR-swizzled: conflict free). The
+query is converted once a workgroup and staged through LDS. 8 WMMAs a block
+and wave cover all 32 query rows; the four waves' partial maxima meet by LDS
+atomic max; after the loop one barrier, and each store instruction writes one
+row's consecutive blocks (coalesced).
 
 Ported from ATOM's indexer context-parallel scorer
 (``atom/model_ops/minimax_m3/indexer_cp_score_flydsl.py``), which scores one
@@ -49,76 +49,29 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import numpy as np
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from .index_nvfp4_gfx1250 import E8M0_ONE, WAVE, e8m0_scales, wmma_scale16
 from .kernels_common import create_llvm_ptr
-from .minimax_m3_index_score import E4M3_MAX, LOG2E, PAGE
+from .minimax_m3_index_score import E4M3_MAX, PAGE
 from .quant_utils import emit_cvt_scalef32_pk8_fp8_f32
 
-
-def sm_scale_log2e(sm_scale: float) -> float:
-    """The kernel's score scale: ``sm_scale * LOG2E`` multiplied in FP32, as
-    ATOM's Triton decode scorer computes it."""
-    return float(np.float32(sm_scale) * np.float32(LOG2E))
-
-
-WAVE = 32
 WAVES = 4  # a workgroup; wave w owns key tiles 2w, 2w+1 of every block
 THREADS = WAVE * WAVES
 MAX_ROWS = 32  # (index head, query row) pairs a request: two 16-row WMMA tiles
-MAX_BLOCKS = 64  # blocks a workgroup owns at most (two block-table VGPRs)
-FLAT_MAX_BLOCKS = 128  # the same under the flat plan (four VGPRs)
-
-
-def flat_lds_bytes(ring: int) -> int:
-    """LDS of a flat build: the waves' rings and the 128-block maxima."""
-    return WAVES * ring * SLOT + FLAT_MAX_BLOCKS * MAX_ROWS * 4
-
-
+MAX_BLOCKS = 128  # blocks a workgroup owns at most (four block-table VGPRs)
+# LDS slots a wave (blocks in flight + 1): 53 KB of LDS a workgroup with the
+# maxima, inside the 64 KiB an LDS offset immediate reaches.
+RING = 4
 SLOT_PAYLOAD = 32 * 64  # a wave's quarter block: 32 key rows (16 B pieces swizzled)
 SLOT = SLOT_PAYLOAD + 32 * 8  # + their 32 scale rows
+RING_BYTES = WAVES * RING * SLOT
+PART = MAX_BLOCKS * MAX_ROWS  # maxima [block][row], combined by LDS atomic max
 QOP_LANE = 64  # LDS bytes of one lane's 16-dword B operand (16 B pieces swizzled)
-E8M0_ONE = 0x7F7F7F7F7F7F7F7F  # q_hi's scale bytes (2^0)
-E8M0_LO = 0x7B7B7B7B7B7B7B7B  # q_lo's scale bytes (2^-4)
+E8M0_LO = 0x7B7B7B7B7B7B7B7B  # q_lo's scale bytes (2^-4); q_hi's are E8M0_ONE
 COPIES = 5  # async copies of a quarter block: 4 x 512 B payload + 256 B scales
-
-
-def _wmma(a, b, c, sa, sb, row_a, row_b):
-    """D = A(e2m1, E4M3 scales row ``row_a``) x B(e4m3, E8M0 scales row
-    ``row_b``) + C.
-
-    Raw ROCDL: FlyDSL's ``WMMAScale(block_size=16)`` atom hard-codes E8M0 scale
-    formats and scale row 0. ``pa_decode.pipeline_nvfp4._wmma_scale16`` is this
-    instruction at row 0 only; it is left as it is (the paged decode's kernels
-    are prebuilt from that file), and a wave's second key / query tile here
-    reads its scales from row 1."""
-
-    def attr(text):
-        return ir.Attribute.parse(text)
-
-    return fx.Vector(
-        rocdl.wmma_scale16_f32_16x16x128_f8f6f4(
-            fx.Vector.make_type(8, fx.Float32),
-            fx.as_ir_value(a),
-            fx.as_ir_value(b),
-            fx.as_ir_value(c),
-            fx.as_ir_value(sa),
-            fx.as_ir_value(sb),
-            fmtA=attr("#rocdl<matrix_format fp4_e2m1>"),
-            fmtB=attr("#rocdl<matrix_format fp8_e4m3>"),
-            modC=attr("#rocdl<wmma_c_modifier none>"),
-            scaleAType=attr(f"#rocdl<wmma_matrix_scale row{row_a}>"),
-            fmtScaleA=attr("#rocdl<wmma_matrix_scale_format e4m3>"),
-            scaleBType=attr(f"#rocdl<wmma_matrix_scale row{row_b}>"),
-            fmtScaleB=attr("#rocdl<wmma_matrix_scale_format e8>"),
-            reuseA=False,
-            reuseB=False,
-        ).result
-    )
 
 
 def _to_fp8x8(v8):
@@ -160,42 +113,23 @@ def _lds_i32(base_u8, off, n):
 
 
 @functools.cache
-def compile_index_score_decode_nvfp4(
-    *, heads: int, query_len: int, ring: int = 4, flat: bool = False
-):
-    """Launcher for (index heads, query rows a request); ``ring``: LDS slots
-    (blocks in flight + 1) a wave.
+def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
+    """Launcher for (index heads, query rows a request), ``heads * query_len``
+    in ``[1, MAX_ROWS]``.
 
-    ``flat``: the length-proportional plan (:data:`FLAT_MAX_BLOCKS` blocks a
-    workgroup at most). The grid is 1-D, ``G`` workgroups, and the launch's
-    ``programs`` argument is the batch. Every workgroup reads all the
-    requests' lengths, ``live_b = ceil(len_b / 128)`` (at most ``blocks``),
-    ``T = sum live_b``, and cuts each request into splits of ``S = max(1,
-    ceil(T / (G - batch)))`` blocks (``sum ceil(live_b / S) < T / S + batch
-    <= G``: they always fit); workgroup g takes the g-th split in request
-    order and workgroups past the last split exit. A long request gets proportionally
-    more workgroups, so a ragged batch fills the machine as an even one does.
-    ``G >= batch * (ceil(blocks / FLAT_MAX_BLOCKS) + 1)`` keeps ``S`` within
-    the window (:func:`flat_programs`)."""
+    The plan is length-proportional. The grid is 1-D, ``G`` workgroups. Every
+    workgroup reads all the requests' lengths, ``live_b = ceil(len_b / 128)``
+    (at most ``blocks``), ``T = sum live_b``, and cuts each request into splits
+    of ``S = max(1, ceil(T / (G - batch)))`` blocks (``sum ceil(live_b / S) <
+    T / S + batch <= G``: they always fit); workgroup g takes the g-th split in
+    request order and workgroups past the last split exit. A long request gets
+    proportionally more workgroups, so a ragged batch fills the machine as an
+    even one does. The launch's ``G >= batch * (ceil(blocks / MAX_BLOCKS) + 1)``
+    keeps ``S`` within the window."""
     ql = query_len
     rows = heads * ql
     nqt = (rows + 15) // 16  # 16-row query tiles
-    if not 1 <= rows <= MAX_ROWS:
-        raise ValueError(f"heads * query_len must be in [1, {MAX_ROWS}], got {rows}")
-    if not 2 <= ring <= 8:
-        raise ValueError("ring must be in [2, 8]")
-    RING = ring
-    name = f"index_score_decode_nvfp4_d128_h{heads}_q{ql}_ring{ring}" + (
-        "_flat" if flat else ""
-    )
-    NB = FLAT_MAX_BLOCKS if flat else MAX_BLOCKS  # a workgroup's window
-    RING_BYTES = WAVES * RING * SLOT
-    PART = NB * 32
-    assert not flat or RING_BYTES + 4 * PART == flat_lds_bytes(
-        ring
-    )  # maxima [block][row], combined by LDS atomic max
-    # B operands staged in the last slots
-    assert nqt * 2 * 32 * QOP_LANE <= WAVES * SLOT
+    NB = MAX_BLOCKS  # a workgroup's window
     JH = 4 // (THREADS // (32 * nqt))  # K chunks a converting thread takes
 
     @fx.struct
@@ -203,7 +137,10 @@ def compile_index_score_decode_nvfp4(
         ring_buf: fx.Array[fx.Uint8, RING_BYTES, 16]
         part: fx.Array[fx.Float32, PART, 16]
 
-    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name=f"index_score_decode_nvfp4_d128_h{heads}_q{ql}",
+        known_block_size=[THREADS, 1, 1],
+    )
     def index_score_kernel(
         arg_q: fx.Pointer,  # [batch * ql, heads, 128] bf16
         arg_kd: fx.Pointer,  # [pages, 128, 64] u8 (e2m1 pairs)
@@ -219,7 +156,7 @@ def compile_index_score_decode_nvfp4(
         i32_out_head: fx.Int32,
         i32_out_row: fx.Int32,
         i32_blocks: fx.Int32,
-        i32_programs: fx.Int32,
+        i32_batch: fx.Int32,
         f32_scale: fx.Float32,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -230,7 +167,6 @@ def compile_index_score_decode_nvfp4(
         g = lane // 16
         u = lane % 16
         b = fx.Int32(gpu.block_id("x"))
-        program = fx.Int32(gpu.block_id("y"))
         zero = fx.Int32(0)
 
         # ---- the query rows this thread converts (thread t: B lane t % 32 of
@@ -262,92 +198,83 @@ def compile_index_score_decode_nvfp4(
             live = (live < zero).select(zero, live)
             return (live < i32_blocks).select(live, i32_blocks)
 
-        if const_expr(flat):
-            # ---- the flat plan (see the builder), every wave on its own --
-            batch = i32_programs
-            G = fx.Int32(gpu.grid_dim.x)
-            groups = (batch + (WAVE - 1)) // WAVE
+        # ---- the plan (see the builder), every wave on its own ------------
+        batch = i32_batch
+        G = fx.Int32(gpu.grid_dim.x)
+        groups = (batch + (WAVE - 1)) // WAVE
 
-            def lane_live(gi):
-                """(in the batch, length, live blocks) of request 32 gi + lane."""
-                r = fx.Int32(gi) * WAVE + lane
-                ok = r < batch
-                n_tok = fx.Int32(lens[ok.select(r, zero)])
-                return ok, n_tok, ok.select(live_of(n_tok), zero)
+        def lane_live(gi):
+            """(in the batch, length, live blocks) of request 32 gi + lane."""
+            r = fx.Int32(gi) * WAVE + lane
+            ok = r < batch
+            n_tok = fx.Int32(lens[ok.select(r, zero)])
+            return ok, n_tok, ok.select(live_of(n_tok), zero)
 
-            def wave_sum(x):
-                for d in range_constexpr(5):
-                    x = x + x.shuffle_xor(1 << d, WAVE)
-                return x
+        def wave_sum(x):
+            for d in range_constexpr(5):
+                x = x + x.shuffle_xor(1 << d, WAVE)
+            return x
 
-            # The first 32 requests are read once (a decode batch rarely has
-            # more); the loops below run only for the rest.
-            ok0, len0, lv0 = lane_live(0)
-            total = wave_sum(lv0)
-            for gi in range(fx.Int32(1), groups):
-                _, _, lv = lane_live(gi)
-                total = total + wave_sum(lv)
-            # S = ceil(T / (G - batch)): sum ceil(live_b / S) <= T / S + batch
-            # <= G, and S <= FLAT_MAX_BLOCKS by the launch's G.
-            size = (total + (G - batch) - 1) // (G - batch)
-            size = (size < 1).select(fx.Int32(1), size)
-            # Raw readfirstlane: the size is wave-uniform, but it comes out of
-            # cross-lane sums, which fx cannot state; without it the main
-            # loop's ring tests become per-lane and every block waits for all
-            # copies (one block in flight a wave).
-            size = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(size)))
+        # The first 32 requests are read once (a decode batch rarely has
+        # more); the loops below run only for the rest.
+        ok0, len0, lv0 = lane_live(0)
+        total = wave_sum(lv0)
+        for gi in range(fx.Int32(1), groups):
+            _, _, lv = lane_live(gi)
+            total = total + wave_sum(lv)
+        # S = ceil(T / (G - batch)): sum ceil(live_b / S) <= T / S + batch
+        # <= G, and S <= MAX_BLOCKS by the launch's G.
+        size = (total + (G - batch) - 1) // (G - batch)
+        size = (size < 1).select(fx.Int32(1), size)
+        # Raw readfirstlane: the size is wave-uniform, but it comes out of
+        # cross-lane sums, which fx cannot state; without it the main
+        # loop's ring tests become per-lane and every block waits for all
+        # copies (one block in flight a wave).
+        size = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(size)))
 
-            def find(gi, ok, n_tok, lv, first):
-                """(hit, request, split, its length, first split of the next
-                group) of group gi: workgroup b's request is the one whose
-                splits [excl, excl + n) hold b."""
-                n_r = ok.select((lv + size - 1) // size, zero)
-                incl = n_r
-                for d in range_constexpr(5):
-                    up = fx.Int32(fx.shuffle_up(incl, 1 << d, WAVE))
-                    incl = incl + (lane >= (1 << d)).select(up, zero)
-                excl = first + incl - n_r
-                hit = ok & (excl <= b) & (b < excl + n_r)
-                hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(hit)))
-                at = fx.Int32(fx.cttz(hits)) & (WAVE - 1)
+        def find(gi, ok, n_tok, lv, first):
+            """(hit, request, split, its length, first split of the next
+            group) of group gi: workgroup b's request is the one whose
+            splits [excl, excl + n) hold b."""
+            n_r = ok.select((lv + size - 1) // size, zero)
+            incl = n_r
+            for d in range_constexpr(5):
+                up = fx.Int32(fx.shuffle_up(incl, 1 << d, WAVE))
+                incl = incl + (lane >= (1 << d)).select(up, zero)
+            excl = first + incl - n_r
+            hit = ok & (excl <= b) & (b < excl + n_r)
+            hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(hit)))
+            at = fx.Int32(fx.cttz(hits)) & (WAVE - 1)
 
-                # Raw readlane: wave-uniform picks of the hit lane's values.
-                def pick(x):
-                    return fx.Int32(
-                        rocdl.readlane(T.i32, fx.as_ir_value(x), fx.as_ir_value(at))
-                    )
-
-                return (
-                    hits != zero,
-                    fx.Int32(gi) * WAVE + at,
-                    b - pick(excl),
-                    pick(n_tok),
-                    first + wave_sum(n_r),
+            # Raw readlane: wave-uniform picks of the hit lane's values.
+            def pick(x):
+                return fx.Int32(
+                    rocdl.readlane(T.i32, fx.as_ir_value(x), fx.as_ir_value(at))
                 )
 
-            hit, req, split, length, first = find(0, ok0, len0, lv0, zero)
-            for gi in range(fx.Int32(1), groups):
-                ok, n_tok, lv = lane_live(gi)
-                hit_g, req_g, split_g, len_g, first = find(gi, ok, n_tok, lv, first)
-                req = hit_g.select(req_g, req)
-                split = hit_g.select(split_g, split)
-                length = hit_g.select(len_g, length)
-                hit = hit | hit_g
-            b = hit.select(req, zero)
-            live_end = live_of(length)
-            chunk = size
-            start = split * chunk
-            nblk = live_end - start
-            nblk = (nblk < chunk).select(nblk, chunk)
-            nblk = hit.select(nblk, zero)
-        else:
-            length = fx.Int32(lens[b])
-            live_end = live_of(length)
-            # workgroup p: blocks [start, start + nblk), c = ceil(live / P)
-            chunk = (live_end + i32_programs - 1) // i32_programs
-            start = program * chunk
-            nblk = live_end - start
-            nblk = (nblk < chunk).select(nblk, chunk)
+            return (
+                hits != zero,
+                fx.Int32(gi) * WAVE + at,
+                b - pick(excl),
+                pick(n_tok),
+                first + wave_sum(n_r),
+            )
+
+        hit, req, split, length, first = find(0, ok0, len0, lv0, zero)
+        for gi in range(fx.Int32(1), groups):
+            ok, n_tok, lv = lane_live(gi)
+            hit_g, req_g, split_g, len_g, first = find(gi, ok, n_tok, lv, first)
+            req = hit_g.select(req_g, req)
+            split = hit_g.select(split_g, split)
+            length = hit_g.select(len_g, length)
+            hit = hit | hit_g
+        b = hit.select(req, zero)
+        live_end = live_of(length)
+        chunk = size
+        start = split * chunk
+        nblk = live_end - start
+        nblk = (nblk < chunk).select(nblk, chunk)
+        nblk = hit.select(nblk, zero)
 
         tbase = fx.Int64(b * ql + tcol // heads) * fx.Int64(i32_q_tok) + fx.Int64(
             tcol % heads
@@ -418,8 +345,6 @@ def compile_index_score_decode_nvfp4(
                         T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)
                     )
                 )
-                if const_expr(NB == 64):
-                    return (j < 32).select(lo, hi)
                 res = (j < 32).select(lo, hi)
                 for w in range_constexpr(2, NB // 32):
                     # Raw readlane, as above.
@@ -523,11 +448,8 @@ def compile_index_score_decode_nvfp4(
             # copy, an ordering fx does not track.
             rocdl.s_wait_dscnt(0)
             gpu.barrier()  # every wave holds its operands: the last slots are free
-            # B scales must sit in VGPRs (an inline / SGPR i64 scale reads
-            # wrong): OR in a lane-varying zero the compiler cannot fold.
-            lane_zero = fx.Int64((lane + length) >> 31)
-            s_hi = fx.Int64(E8M0_ONE) | lane_zero
-            s_lo = fx.Int64(E8M0_LO) | lane_zero
+            s_hi = e8m0_scales(E8M0_ONE, lane + length)
+            s_lo = e8m0_scales(E8M0_LO, lane + length)
 
             zero8 = fx.Vector.filled(8, 0.0, fx.Float32)
             neg_inf = fx.Float32(float("-inf"))
@@ -572,7 +494,7 @@ def compile_index_score_decode_nvfp4(
                         # the E4M3 query term, E8M0 scales in row qt % 2.
                         c = zero8
                         for term, s_term in ((q_hi[qt], s_hi), (q_lo[qt], s_lo)):
-                            c = _wmma(a, term, c, sa, s_term, tt, qt % 2)
+                            c = wmma_scale16(a, term, c, sa, s_term, tt, qt % 2)
                         vals = [fx.Float32(c[v]) for v in range_constexpr(8)]
                         if const_expr(masked):
                             pos0 = key0 + tt * 16 + g * 8
@@ -657,17 +579,11 @@ def compile_index_score_decode_nvfp4(
         i32_out_head: fx.Int32,
         i32_out_row: fx.Int32,
         i32_blocks: fx.Int32,
-        i32_programs: fx.Int32,
+        i32_grid: fx.Int32,  # G of the plan
         f32_scale: fx.Float32,
         i32_batch: fx.Int32,
         stream: fx.Stream,
     ):
-        # flat: `programs` is the grid (G) and the kernel's `programs` the batch
-        grid = (
-            (fx.Int64(i32_programs), 1, 1)
-            if flat
-            else (fx.Int64(i32_batch), fx.Int64(i32_programs), 1)
-        )
         index_score_kernel(
             arg_q,
             arg_kd,
@@ -683,12 +599,12 @@ def compile_index_score_decode_nvfp4(
             i32_out_head,
             i32_out_row,
             i32_blocks,
-            i32_batch if flat else i32_programs,
+            i32_batch,
             f32_scale,
         ).launch(
-            grid=grid,
+            grid=(fx.Int64(i32_grid), 1, 1),
             block=(THREADS, 1, 1),
             stream=stream,
         )
 
-    return {"launch": launch, "kernel": index_score_kernel}
+    return launch
