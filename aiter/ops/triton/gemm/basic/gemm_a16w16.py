@@ -39,6 +39,10 @@ _GLUON_SUPPORTED_ARCHS = (
     "gfx1250-strict",
 )
 
+# gfx950 has one Gluon kernel, for small M. backend=None selects it only for
+# a shape with a tuned Gluon config. All other calls use the Triton kernel.
+_GLUON_SMALL_M_ARCHS = ("gfx950",)
+
 
 def _is_gluon_available():
     """Check if the gluon backend is available for the current GPU architecture."""
@@ -46,6 +50,103 @@ def _is_gluon_available():
         return any(supported in get_arch() for supported in _GLUON_SUPPORTED_ARCHS)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _is_small_m_gluon_arch():
+    """Check if the current GPU architecture has the small-M Gluon kernel."""
+    try:
+        return get_arch() in _GLUON_SMALL_M_ARCHS
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _small_m_gluon_limit(x, w, y, config, activation, skip_reduce):
+    """Returns why the small-M Gluon kernel cannot run this call, or None."""
+    M, K = x.shape
+    N, _ = w.shape
+    if activation is not None or skip_reduce:
+        return "activation and skip_reduce are not supported"
+    if x.dtype != w.dtype:
+        return "x and w must have the same dtype"
+    if x.stride() != (K, 1) or w.stride() != (K, 1):
+        return "x and w must be row-major and contiguous"
+    if y is not None and y.shape != (M, N):
+        return "y must have shape (M, N)"
+    # The kernel addresses the operands with 32-bit offsets.
+    if max(M, N) * K * x.element_size() >= 2**31:
+        return "x and w must be smaller than 2**31 bytes"
+    if (
+        y is not None
+        and ((M - 1) * y.stride(0) + (N - 1) * y.stride(1) + 1) * y.element_size()
+        >= 2**31
+    ):
+        return "y must be smaller than 2**31 bytes"
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+        get_config_limit,
+    )
+
+    return get_config_limit(config, N, K)
+
+
+def _use_small_m_gluon(x, w, y, activation, skip_reduce, persistent):
+    """True when backend=None runs the gfx950 small-M Gluon kernel."""
+    if persistent or not _is_small_m_gluon_arch():
+        return False
+    M, K = x.shape
+    N, _ = w.shape
+    config, is_tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+    return (
+        is_tuned
+        and _small_m_gluon_limit(x, w, y, config, activation, skip_reduce) is None
+    )
+
+
+def _gemm_a16w16_small_m_gluon(x, w, bias, dtype, y, config, activation, skip_reduce):
+    """Launches the gfx950 small-M Gluon kernel. config is a dict or None."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+        _gemm_a16w16_kernel as _gluon_small_m_kernel,
+    )
+
+    M, K = x.shape
+    N, _ = w.shape
+    if config is None:
+        config, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+    limit = _small_m_gluon_limit(x, w, y, config, activation, skip_reduce)
+    assert limit is None, f"Gluon gemm_a16w16 on {get_arch()}: {limit}"
+
+    _LOGGER.info(
+        "GEMM_A16W16 [gluon/%s]: x=%s w=%s kernel=%s",
+        get_arch(),
+        x.shape,
+        w.shape,
+        config["kernel_type"],
+    )
+
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x.device)
+
+    grid = (triton.cdiv(M, config["BLOCK_SIZE_M"]) * (N // config["BLOCK_SIZE_N"]),)
+    _gluon_small_m_kernel[grid](
+        x,
+        w,
+        bias,
+        y,
+        M,
+        N,
+        y.stride(0),
+        y.stride(1),
+        K=K,
+        BLOCK_SIZE_M=config["BLOCK_SIZE_M"],
+        BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
+        BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
+        NUM_BUFFERS=config["NUM_BUFFERS"],
+        NUM_WARPS=config["num_warps"],
+        NUM_XCDS=get_num_xcds(),
+        USE_MFMA=config["kernel_type"] == "compute_bound",
+        ADD_BIAS=(bias is not None),
+        num_warps=config["num_warps"],
+    )
+    return y
 
 
 def gemm_a16w16_fake_tensor(
@@ -93,6 +194,9 @@ def gemm_a16w16_(
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
+    On gfx950, a shape with a tuned gluon config uses the small-M gluon kernel.
+    That kernel needs row-major contiguous x and w of one dtype. It does not
+    support activation, skip_reduce or persistent.
 
     Args:
         x (torch.Tensor): Input matrix with shape (M, K).
@@ -106,6 +210,7 @@ def gemm_a16w16_(
         skip_reduce (Optional[bool]): [triton only] Skip reduction of split-K partial
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
         kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
+            On gfx950 the config sets the variant.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
@@ -218,6 +323,12 @@ def _gemm_a16w16_native(
 
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
+        if (
+            backend == "triton"
+            and config is None
+            and _use_small_m_gluon(x, w, y, activation, skip_reduce, persistent)
+        ):
+            backend = "gluon"
     backend = backend.lower()
     assert backend in (
         "triton",
@@ -461,6 +572,11 @@ def _gemm_a16w16_native(
         )
 
         return y
+
+    if backend == "gluon" and _is_small_m_gluon_arch():
+        return _gemm_a16w16_small_m_gluon(
+            x, w, bias, dtype, y, config, activation, skip_reduce
+        )
 
     if backend == "gluon":
         assert (
@@ -721,6 +837,7 @@ def gemm_a16w16(
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
+    On gfx950, a shape with a tuned gluon config uses the small-M gluon kernel.
     See ``gemm_a16w16_`` for the full argument description; ``config`` is a dict
     here and is serialized before dispatch so the op is torch.compile-traceable.
     """
