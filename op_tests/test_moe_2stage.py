@@ -47,6 +47,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
 )
+from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
@@ -1075,6 +1076,20 @@ def _iter_csv_cases():
                 and str(row.get("q_type", "")) == "QuantType.per_1x32"
             )
         ):
+            continue
+        # gfx942 a8w4 rows need their own weight relayout and the separated gate/up
+        # layout, which this sweep does not prepare (it gives a8w4 the interleaved
+        # GUGU weights), and they run on MI325X only. test_flydsl_moe_a8w4_gfx942.py
+        # covers them.
+        if is_a8w4_gfx942_kernel(kernel_name1):
+            aiter.logger.info(
+                "skip row token=%s dim=(%s,%s): %s is covered by "
+                "test_flydsl_moe_a8w4_gfx942.py",
+                row.get("token"),
+                row.get("model_dim"),
+                row.get("inter_dim"),
+                kernel_name1,
+            )
             continue
         if args.csv_filter:
             _kn = kernel_name1 + " " + kernel_name2
@@ -3503,53 +3518,62 @@ def _write_bench_csv(rows):
 
 df = []
 seen = 0
-for kwargs, extras in case_iter:
-    seen += 1
-    skip_reason = _moe_2stage_skip_reason(kwargs)
-    if skip_reason is not None:
-        aiter.logger.warning(
-            "skip moe_2stage case: %s (%s)",
-            _format_moe_2stage_case(kwargs),
-            skip_reason,
-        )
-        continue
-    _old_moe_bound = os.environ.get("AITER_BF16_FP8_MOE_BOUND")
-    _force_moe_bound_zero = (
-        kwargs["qType"],
-        kwargs["AQDType"],
-        kwargs["WQDType"],
-    ) in (_PER1X32_BF16_FP4, _PER1X32_FP8_FP4)
-    if _force_moe_bound_zero:
-        os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
-    try:
-        aot_guard = (
-            run_only_env() if kwargs.get("check_aot_cache", False) else nullcontext()
-        )
-        with aot_guard:
-            ret = test_fmoe(
-                **kwargs, kernel_bench=args.kernel, ref_dtype=args.ref_dtype
+try:
+    for kwargs, extras in case_iter:
+        seen += 1
+        skip_reason = _moe_2stage_skip_reason(kwargs)
+        if skip_reason is not None:
+            aiter.logger.warning(
+                "skip moe_2stage case: %s (%s)",
+                _format_moe_2stage_case(kwargs),
+                skip_reason,
             )
-    except torch.cuda.OutOfMemoryError as exc:
-        aiter.logger.warning(
-            "skip moe_2stage case after OOM: %s (%s)",
-            _format_moe_2stage_case(kwargs),
-            exc,
-        )
-        ret = None
-    finally:
+            continue
+        _old_moe_bound = os.environ.get("AITER_BF16_FP8_MOE_BOUND")
+        _force_moe_bound_zero = (
+            kwargs["qType"],
+            kwargs["AQDType"],
+            kwargs["WQDType"],
+        ) in (_PER1X32_BF16_FP4, _PER1X32_FP8_FP4)
         if _force_moe_bound_zero:
-            if _old_moe_bound is None:
-                os.environ.pop("AITER_BF16_FP8_MOE_BOUND", None)
-            else:
-                os.environ["AITER_BF16_FP8_MOE_BOUND"] = _old_moe_bound
-        # Reclaim per-case VRAM to avoid OOM under fragmentation.
-        gc.collect()
-        torch.cuda.empty_cache()
-    if ret is None:
-        continue
-    ret.update(extras)
-    df.append(ret)
-    _write_bench_csv(df)
+            os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
+        try:
+            aot_guard = (
+                run_only_env()
+                if kwargs.get("check_aot_cache", False)
+                else nullcontext()
+            )
+            with aot_guard:
+                ret = test_fmoe(
+                    **kwargs, kernel_bench=args.kernel, ref_dtype=args.ref_dtype
+                )
+        except torch.cuda.OutOfMemoryError as exc:
+            aiter.logger.warning(
+                "skip moe_2stage case after OOM: %s (%s)",
+                _format_moe_2stage_case(kwargs),
+                exc,
+            )
+            ret = None
+        finally:
+            if _force_moe_bound_zero:
+                if _old_moe_bound is None:
+                    os.environ.pop("AITER_BF16_FP8_MOE_BOUND", None)
+                else:
+                    os.environ["AITER_BF16_FP8_MOE_BOUND"] = _old_moe_bound
+            # Reclaim per-case VRAM to avoid OOM under fragmentation.
+            gc.collect()
+            torch.cuda.empty_cache()
+        if ret is None:
+            continue
+        ret.update(extras)
+        df.append(ret)
+        _write_bench_csv(df)
+finally:
+    # Close the case generators here: a case that raises leaves them suspended,
+    # and `_iter_with_env` would then restore the environment only at interpreter
+    # shutdown, after `os` is torn down.
+    for _it in _case_iters:
+        _it.close()
 
 aiter.logger.info(
     "moe_2stage: scanned %d cases, recorded %d results (skipped %d)",
