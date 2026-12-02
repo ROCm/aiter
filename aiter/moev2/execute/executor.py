@@ -112,7 +112,8 @@ def prologue(call, quant_remap, *, prepare=True) -> Call:
     quant_type = QuantType(call["quant_type"])
     gate_mode = GateMode(call["gate_mode"])
     block_size_M = call["block_size_M"]
-    if block_size_M == -1:
+    # 0 means unset too: some callers (`CommFusedMoeRuntime.run`) come here directly.
+    if not block_size_M or block_size_M == -1:
         block_size_M = None
     hidden_states, w1, w2 = call["hidden_states"], call["w1"], call["w2"]
     M, topk = call["topk_ids"].shape

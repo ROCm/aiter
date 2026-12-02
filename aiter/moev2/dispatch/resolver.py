@@ -31,7 +31,7 @@ from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swigl
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
-from ..segments.base import NO_OPTIONS, Params
+from ..segments.base import NO_OPTIONS, Params, UntunedFallback
 from ..segments.ck import _require_shuffled_gfx950_fp8
 from ..segments.defaults import (
     BLOCK_SIZE_M,
@@ -64,7 +64,9 @@ class Resolution:
         for line in self.explain:
             logger.info(EXPLAIN_PREFIX + line)
         for level, message in self.logs:
-            if level == WARNING:
+            if isinstance(message, UntunedFallback):
+                message.emit(logger)
+            elif level == WARNING:
                 logger.warning(message)
             else:
                 logger.info(message)

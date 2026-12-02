@@ -104,6 +104,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         "has_global_scale": (
             c["w1_global_scale"] is not None or c["w2_global_scale"] is not None
         ),
+        "block_size_M": c.block_size_M,
     }
     return args, kwargs, q_dtype_a
 
@@ -161,6 +162,13 @@ def op_call(call) -> dict | None:
     block_size_M = call["block_size_M"] or -1
     scatter = call["stage2_scatter"]
     enable_ep_scatter = scatter is not None
+    if enable_ep_scatter and (call["post_gemm2_rms_weight"] is not None) != bool(
+        scatter.post_norm_combine
+    ):
+        raise ValueError(
+            "pass post_gemm2_rms_weight only when the stage2_scatter combine "
+            "applies the post-GEMM2 RMSNorm"
+        )
     quant_type_a = call["quant_type_a"]
     return {
         "hidden_states": call["hidden_states"],
@@ -241,6 +249,8 @@ def fhmoe_call(call) -> dict | None:
     w1 = call["w1"]
     routed_mxfp8 = w1 is not None and w1.dtype == dtypes.fp8
     unsupported = []
+    if call["post_gemm2_rms_weight"] is not None:
+        unsupported.append("post_gemm2_rms_weight")
     if call["stage2_scatter"] is not None:
         unsupported.append("stage2_scatter")
     if call["quant_type_a"] is not None:

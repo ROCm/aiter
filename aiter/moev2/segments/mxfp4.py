@@ -30,7 +30,7 @@ from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap, DefaultKernels, RowRejection, Segment
+from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
     _flydsl_stage1_wrapper,
@@ -220,6 +220,44 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
         )
+    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
+    # and neither is in the row key.
+    if kn1.startswith("flydsl_moe1_abf16_") and (
+        "bias1" in p.features
+        or "bias2" in p.features
+        or p.gate_mode == GateMode.INTERLEAVE
+        or p.layout.gate_up_interleave is True
+    ):
+        return RowRejection(
+            "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
+            "per-expert bias or interleaved gate/up weights; using default "
+            "heuristics"
+        )
+    # The bf16 operand preparation serves only Swiglu and SiTUv2; another activation
+    # matching the row through the activation-disabled fallback gets fp4 A.
+    if kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
+        ActivationType.Swiglu,
+        ActivationType.Situv2,
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding a16w4 FlyDSL tuned config for "
+            f"activation {activation}: the bf16 operand preparation "
+            "supports only Swiglu and SiTUv2; using default heuristics"
+        )
+    # The sort runs with the caller's block size, which is not in the row key; stage 2
+    # rejects a sorting layout other than the row's.
+    block_size_M = p.extras.get("block_size_M")
+    row_block_m = row.get("block_m", BLOCK_SIZE_M)
+    if (
+        kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and block_size_M is not None
+        and int(block_size_M) != int(row_block_m)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
+            f"{block_size_M} differs from the row's block_m={row_block_m}; "
+            "using default heuristics"
+        )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")
     if inline:
@@ -340,9 +378,8 @@ def flydsl_default_kernels(p) -> DefaultKernels:
         kn1 = base_kn1
     if get_flydsl_kernel_params(kn2) is None:
         kn2 = base_kn2
-    warning = (
-        f"[fused_moe] no tuned FlyDSL config for {p.log_keys()}, "
-        f"using heuristic FlyDSL fallback ({kn1=}, {kn2=})"
+    warning = UntunedFallback(
+        p.log_keys(), f"heuristic FlyDSL fallback ({kn1=}, {kn2=})"
     )
     return DefaultKernels(kn1, kn2, tile_m, -1, warning)
 
@@ -356,10 +393,7 @@ def _a16wi4_default_kernels(p) -> DefaultKernels:
     tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
     kn1 = flydsl_kernel_name(1, "bf16", "int4", "bf16", tile_m, 128, 128)
     kn2 = flydsl_kernel_name(2, "bf16", "int4", "bf16", tile_m, 128, 128, "atomic")
-    warning = (
-        f"[fused_moe] no tuned FlyDSL config for {p.log_keys()}, "
-        f"using untuned a16wi4 fallback ({kn1=}, {kn2=})"
-    )
+    warning = UntunedFallback(p.log_keys(), f"untuned a16wi4 fallback ({kn1=}, {kn2=})")
     return DefaultKernels(kn1, kn2, tile_m, 0, warning)
 
 
@@ -670,9 +704,8 @@ class MxmoeGemm1(Segment):
         g1_sfx = f"_xcd{g1_swz}" if g1_swz > 1 else ""
         kn1 = f"flydsl_mxmoe_g1_a4w4_{bm}x256x256_situv2{g1_sfx}"
         kn2 = f"flydsl_moe2_layout_afp4_wfp4_bf16_t{bm}x256x128_reduce_sbm{bm}"
-        warning = (
-            f"[fused_moe] no tuned FlyDSL config for {p.log_keys()}, "
-            f"using heuristic MXMOE fallback (kn1={kn1!r}, kn2={kn2!r})"
+        warning = UntunedFallback(
+            p.log_keys(), f"heuristic MXMOE fallback (kn1={kn1!r}, kn2={kn2!r})"
         )
         return DefaultKernels(kn1, kn2, bm, 0, warning)
 

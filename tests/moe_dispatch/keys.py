@@ -385,6 +385,7 @@ def _feature_variants(arch_fp8):
         "limit0": ({}, {"swiglu_limit": 0.0}),
         "limit7": ({}, {"swiglu_limit": 7.0}),
         "exclude_mxmoe": ({}, {"_exclude_mxmoe": True}),
+        "block_size_M": ({}, {"block_size_M": 64}),
         "q_dtype_a2": ({}, {"q_dtype_a2": arch_fp8}),
         "doweight": ({_DOWEIGHT: True}, {}),
         "gelu": ({_ACTIVATION: ActivationType.Gelu}, {}),

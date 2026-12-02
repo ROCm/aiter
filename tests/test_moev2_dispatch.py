@@ -48,7 +48,7 @@ from aiter.moev2.problem import (
     WeightLayout,
     scale_spec,
 )
-from aiter.moev2.segments.base import Cap, Params, Segment
+from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
 from aiter.presorted_moe import register_presorted_moe
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -543,6 +543,8 @@ def test_no_one_stage_heuristic_for_per_tensor():
 
 
 def test_op_call_matches_what_legacy_passes_to_the_custom_op(monkeypatch):
+    import re
+
     seen = {}
 
     def fake_op(**kwargs):
@@ -579,6 +581,18 @@ def test_op_call_matches_what_legacy_passes_to_the_custom_op(monkeypatch):
         )  # fmt: skip
         assert legacy.fused_moe(**call) == "out"
         assert api.op_call(call) == seen
+    # GEMM2 and the combine disagree on who applies the route weights.
+    for post_norm_combine, rms_weight in ((True, None), (False, torch.empty(4))):
+        call.update(
+            stage2_scatter=types.SimpleNamespace(
+                **{**vars(scatter), "post_norm_combine": post_norm_combine}
+            ),
+            post_gemm2_rms_weight=rms_weight,
+        )
+        with pytest.raises(ValueError, match="post_gemm2_rms_weight") as error:
+            legacy.fused_moe(**call)
+        with pytest.raises(ValueError, match=re.escape(str(error.value))):
+            api.op_call(call)
 
 
 def _per_tensor_op_call():
@@ -620,6 +634,7 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
         {"deterministic": True},
         {"w1_global_scale": torch.empty(4, 2)},
         {"w2_global_scale": torch.empty(4)},
+        {"post_gemm2_rms_weight": torch.empty(64)},
     ):
         assert not a8w8_pt.claims({**call, **change}), change
         assert a8w8_pt.why_not({**call, **change}), change
@@ -1759,6 +1774,28 @@ _MXMOE_ROW = {
 _MXMOE_SHAPE = (5120, 640, 128, 3)
 
 
+def test_untuned_fallbacks_are_reported_once_per_shape_as_legacy(monkeypatch):
+    from moe_dispatch.differential import captured_logs
+
+    import aiter.fused_moe as fm
+    from aiter import logger
+    from aiter.moev2.segments import base
+
+    monkeypatch.setattr(fm, "_untuned_flydsl_reported", set())
+    monkeypatch.setattr(base, "_untuned_reported", set())
+    keys = _a4w4_problem(is_shuffled=True).log_keys()
+    same_shape = (*keys[:2], 2 * keys[2], *keys[3:])
+    other_shape = (*keys[:3], 2 * keys[3], *keys[4:])
+    with captured_logs() as legacy:
+        for k in (keys, same_shape, other_shape):
+            fm._warn_untuned_flydsl(k, "heuristic FlyDSL fallback")
+    with captured_logs() as v2:
+        for k in (keys, same_shape, other_shape):
+            UntunedFallback(k, "heuristic FlyDSL fallback").emit(logger)
+    assert v2 == legacy
+    assert [level for level, _ in v2] == [logging.WARNING, logging.WARNING]
+
+
 def test_a4w4_defaults_follow_the_legacy_branches(monkeypatch):
     res = _a4w4_resolve(monkeypatch, _a4w4_problem(is_shuffled=True))
     assert res.plan.structure()[0] == (
@@ -1768,6 +1805,7 @@ def test_a4w4_defaults_follow_the_legacy_branches(monkeypatch):
     kn1 = res.metadata.stage1.keywords["kernelName"]
     assert kn1 == "flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2"
     assert "using heuristic FlyDSL fallback" in res.logs[-1][1]
+    assert isinstance(res.logs[-1][1], UntunedFallback)
     # doweight_stage1 rules FlyDSL out: CK-Tile split-K at decode sizes, else CK.
     dw = _a4w4_problem(token=1, doweight=True, is_shuffled=True)
     res = _a4w4_resolve(monkeypatch, dw)
@@ -1888,6 +1926,40 @@ def test_a16w4_cktile_alias_rows(monkeypatch):
     row["kernelName1"] = "flydsl_moe1_abf16_wfp4_bf16_t16x128x256_w2"
     res = _a16w4_resolve(monkeypatch, swiglu(), row)
     assert res.plan is None
+
+
+def test_a16w4_flydsl_rows_discarded_as_legacy(monkeypatch):
+    row = {
+        "block_m": 16,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t16x64x256_w3_xcd1_kw2",
+        "kernelName2": "flydsl_moe2_abf16_wfp4_bf16_t16x128x256_atomic_bnt2",
+    }
+    swiglu = functools.partial(
+        _a16w4_problem,
+        activation=ActivationType.Swiglu,
+        token=8,
+        shape=(6144, 768, 129, 5),
+    )
+
+    def resolve(problem):
+        res = _a16w4_resolve(monkeypatch, problem, row)
+        warnings = [text for level, text in res.logs if level == logging.WARNING]
+        return res.metadata.stage1.keywords.get("kernelName"), warnings
+
+    # Kept for a plain call and for a caller block size equal to the row's.
+    for kwargs in ({}, {"block_size_M": 16}):
+        assert resolve(swiglu(**kwargs)) == (row["kernelName1"], []), kwargs
+    discards = (
+        ({"has_stage1_bias": True}, "per-expert bias or interleaved gate/up"),
+        ({"gate_up_interleave": True}, "per-expert bias or interleaved gate/up"),
+        ({"block_size_M": 32}, "block_size_M=32 differs from the row's block_m=16"),
+    )
+    for kwargs, warning in discards:
+        kernel1, warnings = resolve(swiglu(**kwargs))
+        assert kernel1 != row["kernelName1"], kwargs
+        assert warning in warnings[0], (kwargs, warnings)
 
 
 def test_a4w4_cktile_alias_rows_follow_the_legacy_branch_order(monkeypatch):
@@ -2928,6 +3000,18 @@ def test_the_relookup_ignores_disable_inline_sort(monkeypatch):
     assert dict(seen[0].extras) == {"tuned_table": "/tmp/t.csv"}
 
 
+def test_the_prologue_reads_block_size_M_0_as_unset():
+    # As `_fused_moe_impl`: callers such as CommFusedMoeRuntime.run pass 0 directly.
+    from aiter.moev2.execute import executor
+    from aiter.moev2.policy import quant_remap
+
+    def block_size_M(value):
+        call = {**_per_tensor_op_call(), "block_size_M": value}
+        return executor.prologue(call, quant_remap, prepare=False).block_size_M
+
+    assert [block_size_M(v) for v in (0, -1, 32)] == [None, None, 32]
+
+
 # 3.7 FHMoE
 
 
@@ -3115,6 +3199,7 @@ def test_fhmoe_call_raises_the_legacy_api_errors():
         {"quant_dtype_a2": dtypes.fp8},
         {"a1_scale": tensor, "a2_scale": tensor},
         {"w1_global_scale": tensor},
+        {"post_gemm2_rms_weight": tensor, "a1_scale": tensor},
         {"herd_topk": 1},
         {"herd_topk": 1, "w1_global_scale": tensor},
         {"deterministic": True},

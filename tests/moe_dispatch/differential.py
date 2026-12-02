@@ -81,6 +81,17 @@ def captured_logs():
         logger.setLevel(level)
 
 
+def forget_untuned_reports():
+    """Compare each key's lines as a fresh process logs them. Legacy and v2 report an
+    untuned FlyDSL fallback once per shape, and the harness also runs keys only one
+    side takes, so their records of the shapes reported drift apart."""
+    import aiter.fused_moe as fm
+    from aiter.moev2.segments import base
+
+    fm._untuned_flydsl_reported.clear()
+    base._untuned_reported.clear()
+
+
 def _legacy_logs(key):
     import aiter.fused_moe as fm
 
@@ -189,6 +200,7 @@ def compare_fhmoe(path, key, check_logs=True):
         return None, None
     if not path.takes(problem):
         return None, None
+    forget_untuned_reports()
     with captured_logs() as v2_logs:
         try:
             plan = path.dispatch_record(key.args, key.call_kwargs())
@@ -293,6 +305,7 @@ def compare(arch, check_logs=True, live=False):
                 continue
             seen.add(label)
             for path in checkers:
+                forget_untuned_reports()
                 with captured_logs() as v2_logs:
                     try:
                         plan = path.dispatch_record(key.args, key.call_kwargs())

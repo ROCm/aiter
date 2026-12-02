@@ -92,9 +92,9 @@ def presort_registered() -> bool:
 
 
 def gfx942_a8w4_layout(call) -> bool:
-    """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 1-stage ASM kernel
-    (tagged `a8w4_gfx942_layout`). Legacy `_fused_moe_impl` raises unless that kernel
-    runs, and no v2 segment runs it."""
+    """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 kernels, the 1-stage
+    ASM kernel and the `_g942` FlyDSL stage 1 (tagged `a8w4_gfx942_layout`). Legacy
+    raises unless one of them runs, and no v2 segment runs them."""
     return any(
         getattr(call[name], "a8w4_gfx942_layout", False) for name in ("w1", "w1_scale")
     )
@@ -292,13 +292,17 @@ class _Decision:
     fallbacks: tuple
 
 
-def _relookup_problem(problem, token):
+def _relookup_problem(problem, token, block_m):
+    """`block_m`: the first lookup's block size, which fused_moe_2stages passes as the
+    block size unless the caller pinned one."""
     shape = replace(problem.shape, m=token)
     problem = problem.with_features(remove=_RELOOKUP_DROPS)
-    extras = FrozenMap(
-        {k: v for k, v in problem.extras.items() if k not in _RELOOKUP_DROPS_EXTRAS}
-    )
-    return replace(problem, inter=None, shape=shape, extras=extras)
+    extras = {
+        k: v for k, v in problem.extras.items() if k not in _RELOOKUP_DROPS_EXTRAS
+    }
+    if "block_size_M" not in extras and block_m is not None:
+        extras["block_size_M"] = int(block_m)
+    return replace(problem, inter=None, shape=shape, extras=FrozenMap(extras))
 
 
 class LocalDispatch:
@@ -332,7 +336,9 @@ class LocalDispatch:
 
     def _relookup(self, problem, token):
         """The second lookup, keyed on the `hidden_states` rows rather than `topk_ids`."""
-        return self.resolve(_relookup_problem(problem, token), True)
+        metadata = getattr(self.peek(problem), "metadata", None)
+        block_m = None if metadata is None else metadata.block_m
+        return self.resolve(_relookup_problem(problem, token, block_m), True)
 
     def relookup_decline(self, problem, token):
         """Why the second lookup sends the call back to legacy, or None.
@@ -348,7 +354,7 @@ class LocalDispatch:
             or first.metadata.run_1stage
         ):
             return None
-        second = self.peek(_relookup_problem(problem, token))
+        second = self.peek(_relookup_problem(problem, token, first.metadata.block_m))
         if second is None:
             return "the lookup after the sort raises"
         if second.plan is None:

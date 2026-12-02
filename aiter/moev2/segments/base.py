@@ -43,6 +43,11 @@ def _short(dtype):
     return str(dtype).removeprefix("torch.")
 
 
+# Extras every segment takes at launch anyway (the caller's block size). They key the
+# problem for the tuned-row checks that read them, so no capability has to list them.
+LAUNCH_EXTRAS = frozenset({"block_size_M"})
+
+
 @dataclass(frozen=True)
 class Cap:
     """One combination a segment supports. `None` means "any"; sets mean membership.
@@ -88,7 +93,7 @@ class Cap:
             return f"feature {', '.join(missing)} not supported"
         if not self.pads and (layout.hidden_pad or layout.intermediate_pad):
             return "hidden/intermediate padding not supported"
-        unknown = sorted(set(p.extras) - self.extras)
+        unknown = sorted(set(p.extras) - self.extras - LAUNCH_EXTRAS)
         if unknown:
             return f"extras {', '.join(unknown)} not understood"
         for what, allowed, value in (
@@ -109,6 +114,33 @@ class RowRejection:
 
 
 NO_OPTIONS = FrozenMap()
+
+
+# Shapes whose `UntunedFallback` this process reported. Not legacy's set: a key goes to
+# one side for good, and the differential runs both sides on each key.
+_untuned_reported = set()
+
+
+class UntunedFallback(str):
+    """The legacy `_warn_untuned_flydsl` line for `keys` (`MoeProblem.log_keys`): a
+    warning the first time per shape (the keys without the token count), debug after."""
+
+    def __new__(cls, keys, fallback):
+        line = super().__new__(
+            cls, f"[fused_moe] no tuned FlyDSL config for {keys}, using {fallback}"
+        )
+        line.shape = keys[:2] + keys[3:]
+        return line
+
+    def emit(self, logger):
+        if self.shape in _untuned_reported:
+            logger.debug(str(self))
+            return
+        _untuned_reported.add(self.shape)
+        logger.warning(
+            f"{self}. (Reported once per shape; other untuned token counts are not "
+            "logged.)"
+        )
 
 
 @dataclass(frozen=True)

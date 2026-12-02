@@ -74,6 +74,9 @@ _OP_DEFAULTS = {
     "quant_dtype_a2": None,
     "w1_global_scale": None,
     "w2_global_scale": None,
+    "post_gemm2_rms_weight": None,
+    "post_gemm2_rms_eps": 1e-6,
+    "post_gemm2_rms_zero_centered": False,
 }
 # Problem features `_validate_fhmoe_contract` rejects before the dispatch.
 _CONTRACT_EXCLUDES = frozenset({"ep_mask", "bias1", "bias2"})
