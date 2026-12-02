@@ -242,6 +242,23 @@ def test_arg_checks():
         TOPK,
         match="a2 must be",
     )
+    b_456 = torch.empty(456 * H * I // 2, dtype=torch.uint8)  # past 2^32 bytes
+    expect_error(
+        moe_g2_p6,
+        a2,
+        a2_scale,
+        b_456,
+        bs,
+        sorted_ids,
+        sorted_w,
+        sorted_e,
+        nvalid,
+        out,
+        m,
+        TOPK,
+        match="at most 455 fit",
+    )
+    del b_456
     aiter.logger.info("m3_tp1 moe_g2 argument checks passed")
 
 
@@ -286,7 +303,9 @@ if wanted("numerics"):
     rows.append(test_moe_g2(8192, 0, routing="one"))
     tables["moe_g2_p6 vs v2 reduce GEMM2 (per-route rows)"] = pd.DataFrame(rows)
 if wanted("perf"):
-    rows = [perf_moe_g2(m) for m in (4096, 8192, 16384, 32768)]
+    # small token counts too: p6 pays a tile-list prepass the v2 GEMM2 does not
+    perf_ms = (1, 16, 128, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+    rows = [perf_moe_g2(m) for m in perf_ms]
     tables["moe_g2_p6 timing"] = pd.DataFrame(rows)
 for title, df in tables.items():
     aiter.logger.info(f"{title}:\n{df.to_markdown(index=False)}")

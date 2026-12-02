@@ -488,6 +488,13 @@ void m3_tp1_moe_g2(const aiter_tensor_t& a2,
     AITER_CHECK(w2_b.element_size() == 1 && w2_b.is_contiguous() && w2_b.numel() > 0 &&
                     w2_b.numel() % expert_bytes == 0,
                 "m3_tp1_moe_g2: w2_b must be relayout_w2's weight copy of [E, 6144, 1536] bytes");
+    // the kernel forms weight offsets in uint32 under 0xFFFFFFFF-record descriptors
+    AITER_CHECK(w2_b.numel() <= (size_t{1} << 32),
+                "m3_tp1_moe_g2: w2_b holds ",
+                w2_b.numel() / expert_bytes,
+                " experts; at most ",
+                (size_t{1} << 32) / expert_bytes,
+                " fit the kernel's 32-bit weight offsets");
     check_bytes(w2_bs, w2_b.numel() / 16, "w2_bs");
     check_i32(sorted_ids, sorted, "sorted_ids");
     AITER_CHECK(
