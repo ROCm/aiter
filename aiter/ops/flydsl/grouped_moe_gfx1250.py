@@ -34,6 +34,7 @@ from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.moe_route_lds_psum import tp_route_rows_fit
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
+    current_raw_stream,
     current_stream_arg,
     ptr_arg,
 )
@@ -2497,18 +2498,16 @@ def fused_route_psum_remap(
 
 
 @capture_scoped_cache
-def _tp_route_state(experts: int, device: torch.device) -> torch.Tensor:
+def _tp_route_state(experts: int, device: torch.device, stream_id: int) -> torch.Tensor:
     """Zeroed ``(experts + 1,)`` int32 route counts plus a ticket word.
 
     ``moe_route_lds_psum_sc`` zeroes it again at the end of every launch, so no
     launch fills it. One buffer serves every MoE layer with this expert count on
-    the device, eager calls and captures alike, so those calls must not overlap:
-    two in flight at once (e.g. on two streams) mix their counts and leave them
-    nonzero, and every later call until the process restarts then misplaces
-    rows or leaves masked_m/starts/psum unwritten. A capture that runs before
-    any eager call builds its own buffer, which needs torch >= 2.10
-    (``persistent_alloc``).
+    the stream (launches on a stream are ordered), eager calls and captures
+    alike. A capture that runs before any eager call on its stream builds its
+    own buffer, which needs torch >= 2.10 (``persistent_alloc``).
     """
+    del stream_id
     with persistent_alloc(device):
         return torch.zeros(experts + 1, dtype=torch.int32, device=device)
 
@@ -2528,8 +2527,7 @@ def tp_prefill_route_psum(topk_ids: torch.Tensor, experts: int, tile_m: int):
 
     Returns ``(masked_m, rows, psum, starts)``; ``rows`` are encoded for
     ``flydsl_moe_fused_quant_preshuffle(route_starts=starts)``, which resolves
-    them. The counter is ``_tp_route_state``; see there for the calls that must
-    not overlap.
+    them. The counter is ``_tp_route_state``, one per stream.
     """
     device = topk_ids.device
     token_num, topk = topk_ids.shape
@@ -2544,7 +2542,7 @@ def tp_prefill_route_psum(topk_ids: torch.Tensor, experts: int, tile_m: int):
     _run_compiled(
         _get_compiled_route_lds_psum(experts),
         ptr_arg(topk_ids.to(torch.int32).reshape(-1)),
-        ptr_arg(_tp_route_state(experts, device)),
+        ptr_arg(_tp_route_state(experts, device, current_raw_stream(device))),
         ptr_arg(rows),
         ptr_arg(masked_m),
         ptr_arg(starts),
