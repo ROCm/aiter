@@ -6,10 +6,10 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import as_ir_value as as_mlir_value
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
@@ -54,7 +54,7 @@ class DualwaveSplitKCombineContext:
         self.elem_dtype = fx.BFloat16  # fp8 in, bf16 out
         self.fm_fast = fx.arith.FastMathFlags.fast
         self.c_zero_f = fx.Float32(0.0)
-        self.c_zero_v4f32 = Vec.filled(4, 0.0, fx.Float32)
+        self.c_zero_v4f32 = fx.full(4, 0.0, fx.Float32)
 
     def init_runtime_indices(self):
         self.seq_len_v = fx.Index(self.seq_len)
@@ -66,8 +66,8 @@ class DualwaveSplitKCombineContext:
     def init_thread_mapping(self, combine_rows_per_block, combine_lanes_per_row):
         traits = self.traits
         self.tid = fx.Index(gpu.thread_idx.x)
-        self.blk = fx.Index(gpu.block_idx.x)
-        self.batch_idx = fx.Index(gpu.block_idx.y)
+        self.blk = fx.Int64(fx.block_idx.x)
+        self.batch_idx = fx.Int64(fx.block_idx.y)
         self.col = (self.tid % combine_lanes_per_row) * 4
         rows_per_batch = self.seq_len_v * traits.NUM_HEADS_Q
         row_raw = self.blk * combine_rows_per_block + self.tid // combine_lanes_per_row
@@ -186,8 +186,8 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
 
         @flyc.jit
         def _accum_split(acc, den):
-            if fx.Float32(l_i) > fx.Float32(0.0):
-                w = fx.Float32(m_i - m_max).exp2(fastmath="afn").ir_value()
+            if fx.Float32(l_i) > 0.0:
+                w = fx.math.exp2(fx.Float32(m_i - m_max), fastmath="afn").ir_value()
                 wl = w * l_i
                 den = den + wl
                 o2_raw = buffer_ops.buffer_load(
@@ -197,7 +197,7 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
                     dtype=T.i32,
                 )
                 o4 = Vec(o2_raw, (2,), fx.Int32).bitcast(self.elem_dtype).to(fx.Float32)
-                w4 = Vec.from_elements([fx.Float32(wl)], fx.Float32).broadcast_to(4)
+                w4 = fx.full(4, fx.Float32(wl), fx.Float32)
                 acc = acc + w4 * o4
             return acc, den
 
@@ -210,13 +210,14 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         return acc, den
 
     def pack_output(self, acc, den):
+        # No stable approximate-reciprocal API at FlyDSL 0.5.0: 1.0 / x lowers to arith.divf (IEEE).
         inv_rcp = rocdl.rcp(T.f32, den)
         inv = (fx.Float32(den) > self.c_zero_f).select(inv_rcp, self.c_zero_f)
-        inv4 = Vec.from_elements([fx.Float32(inv)], fx.Float32).broadcast_to(4)
+        inv4 = fx.full(4, fx.Float32(inv), fx.Float32)
         out4 = Vec(acc * inv4, (4,), fx.Float32)
         lo = rocdl.cvt_pk_bf16_f32(out4[0], out4[1])
         hi = rocdl.cvt_pk_bf16_f32(out4[2], out4[3])
-        return Vec.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32)
+        return Vec.from_elements([lo, hi], fx.Int32)
 
     def store_lse(self, m_max, den):
         # row_valid only bounds seq_idx by max_seqlen_q; varlen batches are shorter.

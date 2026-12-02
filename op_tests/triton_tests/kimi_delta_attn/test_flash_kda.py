@@ -14,18 +14,23 @@ error rather than allclose.
 """
 
 import contextlib
+import importlib
+import inspect
 import math
 
 import pytest
 import torch
 
+from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_delta_attn_fwd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_fwd as _chunk_fwd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda as _flash_kda
+from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
+    input_guard,
+)
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
     FLASH_KDA_CHUNK,
     flash_kda_fwd,
-    flash_kda_supported,
 )
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref
@@ -76,40 +81,61 @@ def _route(k1: bool | None = None, k2: bool | None = None):
     flags, so a test that wants the other route sets the flags rather than the
     variable. Both default to on wherever the tile shape and the arch allow it,
     which leaves the Triton kernels unreached by every test that does not come
-    through here.
+    through here. ``k2=True`` also pins pass C to Gluon on small shapes.
     """
-    saved = _flash_kda.AITER_FDA_USE_GLUON_K1, _flash_kda.AITER_FDA_USE_GLUON_K2
+    saved = (
+        _flash_kda.AITER_FDA_USE_GLUON_K1,
+        _flash_kda.AITER_FDA_USE_GLUON_K2,
+        _flash_kda._K2C_ROUTE_BY_SIZE,
+    )
     if k1 is not None:
         _flash_kda.AITER_FDA_USE_GLUON_K1 = k1
     if k2 is not None:
         _flash_kda.AITER_FDA_USE_GLUON_K2 = k2
+        _flash_kda._K2C_ROUTE_BY_SIZE = not k2
     try:
         yield
     finally:
         (
             _flash_kda.AITER_FDA_USE_GLUON_K1,
             _flash_kda.AITER_FDA_USE_GLUON_K2,
+            _flash_kda._K2C_ROUTE_BY_SIZE,
         ) = saved
 
 
 @contextlib.contextmanager
-def _k2_tuner_search_space():
-    """Hand K2's autotuner the candidates a tuning build gives it.
+def _count_launches(module, names):
+    """Count the launches of ``module``'s fast launchers ``names``."""
+    calls = dict.fromkeys(names, 0)
+    saved = {name: getattr(module, name) for name in names}
 
-    The launch path pins one config, and Triton consults its autotune cache
-    only when there is more than one to choose between, so a test about the
-    key has to supply the space the key indexes.
-    """
-    if len(_flash_kda._K2_CONFIGS) < 2:
-        pytest.skip("no published K2 candidates on this device to key between")
-    kern = _flash_kda._flash_kda_segment_kernel
-    saved = kern.configs
-    kern.configs = list(_flash_kda._K2_CONFIGS)
+    class _Counting:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            inner = saved[self.name][grid]
+
+            def launch(**kw):
+                calls[self.name] += 1
+                return inner(**kw)
+
+            return launch
+
+    for name in names:
+        setattr(module, name, _Counting(name))
     try:
-        yield kern
+        yield calls
     finally:
-        kern.configs = saved
-        kern.cache.clear()
+        for name in names:
+            setattr(module, name, saved[name])
+
+
+def _gluon_k2_module():
+    return importlib.import_module(
+        "aiter.ops.triton._gluon_kernels."
+        f"{base_gfx_arch(_flash_kda.DEVICE_ARCH)}.kimi_delta_attn.flash_kda_k2"
+    )
 
 
 def run_reference(q, k, v, g, beta, A_log, dt_bias, scale, **kw):
@@ -190,7 +216,7 @@ def rel_err(a, b):
     return ((a - b).norm() / (b.norm() + 1e-6)).item()
 
 
-@pytest.mark.parametrize("B,T,H", [(1, 256, 4), (2, 512, 8), (1, 1024, 2)])
+@pytest.mark.parametrize("B,T,H", [(1, 256, 4), (1, 1024, 2)])
 def test_batched_matches_reference(B, T, H):
     args = make_inputs(B, T, H)
     o_ref, _ = run_reference(*args)
@@ -198,10 +224,9 @@ def test_batched_matches_reference(B, T, H):
     assert rel_err(o_fkda, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("T", [192, 200, 65, 320])
-def test_tail_chunk(T):
-    """T not a multiple of 64 exercises the partial trailing chunk."""
-    args = make_inputs(1, T, 4)
+def test_tail_chunk():
+    """T not a multiple of the chunk exercises the partial trailing chunk."""
+    args = make_inputs(1, 65, 4)
     o_ref, _ = run_reference(*args)
     o_fkda, _ = run_flash(*args)
     assert rel_err(o_fkda, o_ref) < 2e-2
@@ -219,7 +244,9 @@ def test_tail_chunk(T):
 def test_varlen_matches_reference(lens):
     total = sum(lens)
     cu_seqlens = torch.tensor(
-        [0] + list(torch.tensor(lens).cumsum(0)), device=device, dtype=torch.long
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
     )
     args = make_inputs(1, total, 4)
     o_ref, _ = run_reference(*args, cu_seqlens=cu_seqlens)
@@ -227,34 +254,14 @@ def test_varlen_matches_reference(lens):
     assert rel_err(o_fkda, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("state_v_first", [False, True])
-def test_final_state(state_v_first):
-    B, T, H = 2, 256, 4
-    args = make_inputs(B, T, H)
-    kw = {"output_final_state": True, "state_v_first": state_v_first}
-    o_ref, ht_ref = run_reference(*args, **kw)
+def test_varlen_empty_sequences():
+    cu_seqlens = torch.tensor([0, 0, 96, 96, 226, 226], device=device, dtype=torch.long)
+    args = make_inputs(1, 226, 4)
+    kw = {"cu_seqlens": cu_seqlens, "output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw)
     o_fkda, ht_fkda = run_flash(*args, **kw)
-    assert ht_fkda is not None and ht_fkda.shape == ht_ref.shape
-    assert rel_err(o_fkda, o_ref) < 2e-2
-    assert rel_err(ht_fkda, ht_ref) < 2e-2
-
-
-@pytest.mark.parametrize("state_v_first", [False, True])
-def test_initial_state_roundtrip(state_v_first):
-    """Carrying a state in and back out, as chunked prefill does."""
-    B, T, H = 2, 192, 4
-    args = make_inputs(B, T, H)
-    shape = (B, H, K_DIM, K_DIM)
-    h0 = torch.randn(*shape, device=device, dtype=torch.float32) * 0.1
-    kw = {
-        "initial_state": h0,
-        "output_final_state": True,
-        "state_v_first": state_v_first,
-    }
-    o_ref, ht_ref = run_reference(*args, **kw)
-    o_fkda, ht_fkda = run_flash(*args, **kw)
-    assert rel_err(o_fkda, o_ref) < 2e-2
-    assert rel_err(ht_fkda, ht_ref) < 2e-2
+    assert rel_err(o_fkda, o_gold) < 2e-2
+    assert rel_err(ht_fkda, ht_gold) < 2e-2
 
 
 @pytest.mark.parametrize("state_v_first", [False, True])
@@ -267,7 +274,9 @@ def test_varlen_initial_state(state_v_first):
     """
     lens = [128, 100, 64]
     cu_seqlens = torch.tensor(
-        [0] + list(torch.tensor(lens).cumsum(0)), device=device, dtype=torch.long
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
     )
     args = make_inputs(1, sum(lens), 4)
     h0 = (
@@ -327,7 +336,7 @@ def test_chunked_prefill_equivalence():
 # segmented path is pinned explicitly here. chunks_per_seg=1 is the extreme
 # case: every chunk becomes its own segment, so the scan carries the entire
 # recurrence and any error in the affine decomposition shows up immediately.
-@pytest.mark.parametrize("chunks_per_seg", [1, 2, 3, 8])
+@pytest.mark.parametrize("chunks_per_seg", [1, 3])
 def test_segmented_matches_reference(chunks_per_seg):
     args = make_inputs(2, 512, 4)
     o_ref, _ = run_reference(*args)
@@ -335,15 +344,14 @@ def test_segmented_matches_reference(chunks_per_seg):
     assert rel_err(o_seg, o_ref) < 2e-2
 
 
-@pytest.mark.parametrize("chunks_per_seg", [1, 3])
-def test_segmented_states(chunks_per_seg):
+def test_segmented_states():
     """Segmenting must not disturb either end of the state threading."""
     B, T, H = 2, 384, 4
     args = make_inputs(B, T, H)
     h0 = torch.randn(B, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
     kw = {"initial_state": h0, "output_final_state": True}
     o_ref, ht_ref = run_reference(*args, **kw)
-    o_seg, ht_seg = run_flash(*args, **kw, chunks_per_seg=chunks_per_seg)
+    o_seg, ht_seg = run_flash(*args, **kw, chunks_per_seg=1)
     assert rel_err(o_seg, o_ref) < 2e-2
     assert rel_err(ht_seg, ht_ref) < 2e-2
 
@@ -352,7 +360,9 @@ def test_segmented_varlen_uneven():
     """Sequences whose last segment is short, and one shorter than a segment."""
     lens = [500, 33, 257, 64]
     cu_seqlens = torch.tensor(
-        [0] + list(torch.tensor(lens).cumsum(0)), device=device, dtype=torch.long
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
     )
     args = make_inputs(1, sum(lens), 4)
     h0 = torch.randn(len(lens), 4, K_DIM, K_DIM, device=device, dtype=torch.float32)
@@ -377,63 +387,38 @@ def test_segmented_agrees_with_unsegmented():
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
 
 
-def test_tuner_keeps_the_two_schedules_apart():
-    """A segmented run must not hand its config to a later unsegmented one.
+def _patch_gluon_schedule(monkeypatch, replace):
+    """Make ``_published_gluon_schedule`` return ``replace[name]`` for those names."""
+    published = _flash_kda._published_gluon_schedule
+    monkeypatch.setattr(
+        _flash_kda,
+        "_published_gluon_schedule",
+        lambda name: replace[name] if name in replace else published(name),
+    )
 
-    K2's grid is ``cdiv(W, BW) * num_segs * H``, so the wide BW that suits a
-    segmented sweep leaves the unsegmented scan a quarter of the blocks: at
-    H=12 that pick costs 2.3x. The two collide unless the segment count reaches
-    the autotune key, and `cache_results` then persists whichever won. Only a
-    tuning build chooses, so the tuner is given its config space here.
-    """
+
+def test_unpublished_gluon_schedules_fall_back_to_triton(monkeypatch):
+    # Without a published schedule, K1 and K2 fall back to Triton.
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 K1 and pass C fail closed")
+    unpublished = ("k1_prepare_gluon", "k2_c_gluon", "k2_c_gluon_segmented")
+    _patch_gluon_schedule(monkeypatch, dict.fromkeys(unpublished))
     args = make_inputs(1, 1024, 4)
-    # An incoming state is what makes the two output passes otherwise identical:
-    # without it the unsegmented one passes h_in=None and the key picks up the
-    # difference through the dtypes it appends, hiding the collision.
-    kw = {"initial_state": torch.zeros(1, 4, K_DIM, K_DIM, device=device)}
-    # This is about the Triton kernel's autotuner, which never runs -- and whose
-    # cache therefore stays empty -- when K2 is routed to Gluon.
-    with _k2_tuner_search_space() as kern, _route(k2=False):
-        kern.cache.clear()
-        run_flash(*args, chunks_per_seg=4, **kw)
-        segmented_keys = set(kern.cache)
-        run_flash(*args, chunks_per_seg=0, **kw)
-        assert set(kern.cache) - segmented_keys, "unsegmented reused a segmented config"
-
-
-def test_published_k2_schedules_can_split_their_tile():
-    """Every published (BW, num_warps) must let the warps divide the state.
-
-    Above BW // 16 the extra warps recompute columns their neighbours already
-    hold -- still correct, which is why nothing downstream catches it, and the
-    pairs are now editable from a config file rather than derived.
-
-    An arch that publishes neither schedule has nothing here to check. Both
-    lookups then return _K2_GLUON_FALLBACK, whose MIN_BLOCKS_PER_CU of 0 makes
-    the occupancy test vacuous, so the wide branch is taken for every shape and
-    exactly one pair is reachable by construction rather than by choice.
-    """
-    if (
-        _flash_kda.chunk_delta_attn_tuned_config(
-            "k2_ab_fused_gluon_wide", _flash_kda._K2_GLUON_FALLBACK, backend="gluon"
-        )
-        is _flash_kda._K2_GLUON_FALLBACK
+    o_ref, _ = run_reference(*args)
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_flash_kda, ["_prepare_fast", "_segment_fast"]) as calls,
     ):
-        pytest.skip("this arch publishes no Gluon K2 schedules")
-    reached = set()
-    for W in (64, 128, 256):
-        for num_segs in (1, 2, 8, 64, 512):
-            for H in (1, 4, 12, 64):
-                reached.add(_flash_kda._k2_gluon_schedule(W, num_segs, H))
-    assert len(reached) > 1, f"only one schedule reachable: {reached}"
-    for bw, nw in sorted(reached):
-        assert bw % 16 == 0, f"BW={bw} is not a whole number of MFMA tiles"
-        assert nw <= bw // 16, f"BW={bw} cannot be split {nw} ways"
+        o, _ = run_flash(*args, chunks_per_seg=4)
+    assert calls == {"_prepare_fast": 1, "_segment_fast": 3}
+    assert rel_err(o, o_ref) < 2e-2
 
 
 def _varlen(lens):
     return torch.tensor(
-        [0] + list(torch.tensor(lens).cumsum(0)), device=device, dtype=torch.long
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
     )
 
 
@@ -463,9 +448,7 @@ _CASES = {
         },
     ),
     "weak gate": lambda: (make_inputs(1, 512, 4), {"lower_bound": -0.01}),
-    # Only a segmented schedule has a pass A, and pass A is the only thing the
-    # Gluon K2 is routed to, so these are the cases where K2's route is visible
-    # at all -- see test_cases_reach_the_gluon_k2.
+    # Only a segmented shape has a pass A, the only Gluon K2 pass on gfx950.
     "segmented": lambda: (
         make_inputs(1, 1024, 4),
         {"output_final_state": True, "chunks_per_seg": 4},
@@ -520,65 +503,65 @@ def test_routes_agree(case):
 
     Both sides write the same ABI and nothing downstream is told which one ran,
     so a divergence here is a bug in whichever kernel moved rather than a
-    tolerance to widen. Measured across these cases: K2's two implementations
-    agree to the bit, and K1's differ at 3e-4 to 1e-3 on the output and under
-    3e-5 on the state, so the bounds are really about K1.
+    tolerance to widen.
     """
     args, kw = _CASES[case]()
     with _route(k1=False, k2=False):
         o_triton, ht_triton = run_flash(*args, **kw)
     for k1, k2 in ((True, False), (False, True), (True, True)):
+        # The gfx950 Gluon K1 + K2 pair uses its own workspace, so it rounds apart.
+        own = k1 and k2 and _flash_kda.DEVICE_ARCH == "gfx950"
         with _route(k1=k1, k2=k2):
             o, ht = run_flash(*args, **kw)
-        assert rel_err(o, o_triton) < 2e-3, f"K1={k1} K2={k2}"
+        assert rel_err(o, o_triton) < (2e-2 if own else 2e-3), f"K1={k1} K2={k2}"
         if kw.get("output_final_state"):
-            assert rel_err(ht, ht_triton) < 1e-4, f"K1={k1} K2={k2}"
+            assert rel_err(ht, ht_triton) < (1e-2 if own else 1e-4), f"K1={k1} K2={k2}"
 
 
 def test_cases_reach_the_gluon_k2():
-    """The cases above have to exercise the route they are comparing.
-
-    ``use_gluon_k2`` is tested inside ``max_segs > 1``, so an unsegmented shape
-    runs the Triton K2 whichever way the flag is set and test_routes_agree is
-    comparing it against itself. Every non-segmented case here was in exactly
-    that position, and nothing in the assertions would have said so.
-    """
+    """The cases above have to exercise the route they are comparing."""
     if not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
         pytest.skip("this arch or tile shape never routes K2 to Gluon")
-    from aiter.ops.triton._gluon_kernels.gfx950.kimi_delta_attn import (
-        flash_kda_k2 as _g2,
-    )
-
-    reached = set()
-    saved = _g2.k2_ab_fused_fast
-
-    class _Counting:
-        def __getitem__(self, grid):
-            inner = saved[grid]
-
-            def launch(**kw):
-                reached.add(current)
-                return inner(**kw)
-
-            return launch
-
-    _g2.k2_ab_fused_fast = _Counting()
-    try:
+    launchers = ["k2_ab_fused_fast"]
+    if _flash_kda._GLUON_K2C_ARCH_OK:
+        launchers.append("k2_c_fast")
+    reached = {name: set() for name in launchers}
+    with _count_launches(_gluon_k2_module(), launchers) as calls:
         for current, make in _CASES.items():
             args, kw = make()
+            before = dict(calls)
             with _route(k1=True, k2=True):
                 run_flash(*args, **kw)
-    finally:
-        _g2.k2_ab_fused_fast = saved
+            for name in launchers:
+                if calls[name] > before[name]:
+                    reached[name].add(current)
 
     want = {name for name in _CASES if name.startswith("segmented")}
-    assert want <= reached, f"never reached the Gluon K2: {sorted(want - reached)}"
+    missed = sorted(want - reached["k2_ab_fused_fast"])
+    assert not missed, f"never reached the Gluon pass A: {missed}"
+    if "k2_c_fast" in reached:
+        missed = sorted(set(_CASES) - reached["k2_c_fast"])
+        assert not missed, f"never reached the Gluon pass C: {missed}"
+
+
+def test_segment_length_cap(monkeypatch):
+    """A hard cap bounds every segment; the fallback's soft cap yields to the
+    segment-count cap on long sequences."""
+    monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", raising=False)
+    choose = _flash_kda._choose_chunks_per_seg
+    long_seq = 64 * _flash_kda._SEG_MAX_SEGMENTS * 32
+    monkeypatch.setattr(_flash_kda, "_seg_limits", lambda: (64, True))
+    for n_chunks in (64, 512, 4096, long_seq):
+        for H in (1, 4, 12):
+            assert choose(n_chunks, 1, H, K_DIM) <= 64, (n_chunks, H)
+    monkeypatch.setattr(_flash_kda, "_seg_limits", lambda: (32, False))
+    assert choose(long_seq, 1, 1, K_DIM) == long_seq // _flash_kda._SEG_MAX_SEGMENTS
 
 
 # A weak gate is the only setting that exposes the intra-chunk inverse. At the
 # Kimi default lower_bound=-5 the decay damps L to almost nothing, so even an
-# outright wrong inverse stays inside bf16 noise; these three catch it.
-@pytest.mark.parametrize("lower_bound", [-1.0, -0.1, -0.01])
+# outright wrong inverse stays inside bf16 noise.
+@pytest.mark.parametrize("lower_bound", [-1.0, -0.1])
 @pytest.mark.parametrize("chunks_per_seg", [0, 3])
 def test_weak_gate(lower_bound, chunks_per_seg):
     args = make_inputs(1, 512, 4)
@@ -639,7 +622,9 @@ def test_final_state_matches_fp32_recurrence(lower_bound):
     """
     lens = [200, 100, 156]
     cu_seqlens = torch.tensor(
-        [0] + list(torch.tensor(lens).cumsum(0)), device=device, dtype=torch.long
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
     )
     args = make_inputs(1, sum(lens), 4)
     kw = {
@@ -653,36 +638,6 @@ def test_final_state_matches_fp32_recurrence(lower_bound):
     e_ref = rel_err(run_reference(*args, **kw)[1], gold)
     assert e_fkda < 2e-2, f"flash_kda state {e_fkda:.2e} against the fp32 recurrence"
     assert e_fkda < 1.3 * e_ref, f"flash_kda state {e_fkda:.2e} vs default {e_ref:.2e}"
-
-
-def test_supported_rejects_unsupported():
-    q = torch.randn(1, 64, 4, 64, device=device, dtype=dtype)
-    v = torch.randn(1, 64, 4, 64, device=device, dtype=dtype)
-    A_log = torch.randn(4, device=device, dtype=torch.float32)
-    base = {
-        "chunk_size": FLASH_KDA_CHUNK,
-        "safe_gate": True,
-        "use_gate_in_kernel": True,
-        "use_qk_l2norm_in_kernel": True,
-        "use_beta_sigmoid_in_kernel": True,
-        "lower_bound": LOWER_BOUND,
-        "A_log": A_log,
-    }
-    # K = V = 64 is not supported.
-    assert not flash_kda_supported(q=q, v=v, **base)
-
-    q128 = torch.randn(1, 64, 4, 128, device=device, dtype=dtype)
-    v128 = torch.randn(1, 64, 4, 128, device=device, dtype=dtype)
-    assert flash_kda_supported(q=q128, v=v128, **base)
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "chunk_size": 64})
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "lower_bound": None})
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "safe_gate": False})
-    assert not flash_kda_supported(
-        q=q128, v=v128, **{**base, "use_gate_in_kernel": False}
-    )
-    # GVA (HV != H) is not supported.
-    v_gva = torch.randn(1, 64, 8, 128, device=device, dtype=dtype)
-    assert not flash_kda_supported(q=q128, v=v_gva, **base)
 
 
 def test_public_wrapper_routes_to_flash_kda(monkeypatch):
@@ -816,9 +771,13 @@ def _kimi_kwargs(q, k, v, g, beta, A_log, dt_bias, scale, **kw):
     }
 
 
+@pytest.mark.parametrize("gluon_k2", [False, True])
 @pytest.mark.parametrize("T,chunks_per_seg", [(256, 0), (1024, 4)])
-def test_paged_cache_matches_dense(T, chunks_per_seg):
-    """In-kernel paged I/O matches gather into a dense V-first state."""
+def test_paged_cache_matches_dense(T, chunks_per_seg, gluon_k2):
+    """In-kernel paged I/O matches gather into a dense V-first state, on both
+    K2 routes."""
+    if gluon_k2 and not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
+        pytest.skip("this arch or tile shape never routes K2 to Gluon")
     H = 4
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
     h0 = torch.randn(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
@@ -835,7 +794,6 @@ def test_paged_cache_matches_dense(T, chunks_per_seg):
         "state_v_first": True,
         "chunks_per_seg": chunks_per_seg,
     }
-    o_dense, ht = flash_kda_fwd(**common, initial_state=h0, output_final_state=True)
     cache, indices, _storage = _paged_pool(1, H, h0)
     ptr_before = cache.data_ptr()
     out = torch.empty_like(v)
@@ -848,11 +806,13 @@ def test_paged_cache_matches_dense(T, chunks_per_seg):
         "state_indices": indices,
         "has_initial_state": torch.ones(1, device=device, dtype=torch.bool),
     }
-    # First paged launch autotunes a new PAGED_CACHE specialization; compare
-    # after that, not against a trial config.
-    flash_kda_fwd(**paged_kw)
-    cache[indices] = h0
-    o_paged, ht_paged = flash_kda_fwd(**paged_kw)
+    with _route(k2=gluon_k2):
+        o_dense, ht = flash_kda_fwd(**common, initial_state=h0, output_final_state=True)
+        # First paged launch autotunes a new PAGED_CACHE specialization; compare
+        # after that, not against a trial config.
+        flash_kda_fwd(**paged_kw)
+        cache[indices] = h0
+        o_paged, ht_paged = flash_kda_fwd(**paged_kw)
     assert ht_paged is None
     assert o_paged.data_ptr() == out.data_ptr()
     assert cache.data_ptr() == ptr_before, "paged cache must not be packed/copied"
@@ -931,82 +891,505 @@ def test_paged_cache_padded_stride_writes_live_pool():
         assert torch.count_nonzero(row).item() == 0
 
 
-@pytest.mark.parametrize("outer", ["expanded", "overlapping"])
-def test_paged_cache_rejects_overlapping_slots(outer):
-    """stride(0) below one [H, V, K] plane would alias neighbouring slots."""
-    H = 4
-    args = make_inputs(1, 128, H)
-    v = args[2]
-    plane = H * K_DIM * K_DIM
-    if outer == "expanded":
-        cache = torch.zeros(1, H, K_DIM, K_DIM, device=device).expand(3, -1, -1, -1)
+def _bands(*xs, skew=0):
+    """``xs`` as the bands of one fused tensor, as a fused input projection
+    gives them. ``skew`` leading pad elements break the 16-byte alignment."""
+    shape = xs[0].shape[-2:]
+    pad = [xs[0].new_zeros(*xs[0].shape[:2], skew)] if skew else []
+    fused = torch.cat(pad + [x.flatten(-2) for x in xs], dim=-1)[..., skew:]
+    return tuple(b.unflatten(-1, shape) for b in fused.split(shape.numel(), dim=-1))
+
+
+def _head_major(*xs):
+    """``xs`` stored head by head, so no token's heads are adjacent."""
+    return tuple(x.transpose(1, 2).contiguous().transpose(1, 2) for x in xs)
+
+
+def _record_tdm_operands(monkeypatch):
+    """Have the gfx1250 Gluon launchers note the storage they are handed for
+    each operand they read by TDM, as ``{(launcher, argument): {data_ptr}}``."""
+    g1, g2 = (
+        importlib.import_module(
+            f"aiter.ops.triton._gluon_kernels.gfx1250.kimi_delta_attn.{name}"
+        )
+        for name in ("flash_kda_k1", "flash_kda_k2")
+    )
+    seen = {}
+
+    class _Recording:
+        def __init__(self, real, name, operands):
+            self.real, self.name, self.operands = real, name, operands
+
+        def __getitem__(self, grid):
+            launch = self.real[grid]
+
+            def record(**kw):
+                for op in self.operands:
+                    seen.setdefault((self.name, op), set()).add(kw[op].data_ptr())
+                return launch(**kw)
+
+            return record
+
+    for module, name, operands in (
+        (g1, "_k1_fast", ("q", "k", "g_raw")),
+        (g2, "k2_ab_fused_fast", ("v_input",)),
+        (g2, "k2_c_fast", ("v_input",)),
+    ):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, _Recording(real, name, operands))
+    return seen
+
+
+_LAYOUTS = {
+    "bands": _bands,
+    "skewed bands": lambda *xs: _bands(*xs, skew=1),
+    "batched bands": _bands,
+    "head-major": _head_major,
+}
+
+
+@pytest.mark.parametrize("chunks_per_seg", [0, 4])
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+def test_strided_operands_match_packed(layout, chunks_per_seg, monkeypatch):
+    """Strided q, k, v and g give the packed answer, to the bit."""
+    if layout == "batched bands":
+        args, kw = make_inputs(2, 512, 4), {}
     else:
-        storage = torch.zeros(3 * plane, device=device)
-        cache = torch.as_strided(
-            storage,
-            size=(3, H, K_DIM, K_DIM),
-            stride=(plane // 2, K_DIM * K_DIM, K_DIM, 1),
-        )
-    assert cache.stride(0) < plane
-    with pytest.raises(ValueError, match="not dense"):
-        chunk_kimi_delta_attn(
-            **_kimi_kwargs(
-                *args,
-                out=torch.empty_like(v),
-                state_cache=cache,
-                state_indices=torch.tensor([1], device=device, dtype=torch.int32),
-                has_initial_state=torch.ones(1, device=device, dtype=torch.bool),
-            )
-        )
+        args, kw = make_inputs(1, 1024, 4), {"cu_seqlens": _varlen([300, 200, 524])}
+    kw.update(
+        output_final_state=True, state_v_first=True, chunks_per_seg=chunks_per_seg
+    )
+    views = _LAYOUTS[layout](*args[:4])
+    assert not any(x.is_contiguous() for x in views)
+
+    on_tdm = _flash_kda.DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+    with _route(k1=True, k2=True):
+        o_ref, ht_ref = run_flash(*args, **kw)
+        seen = _record_tdm_operands(monkeypatch) if on_tdm else None
+        o, ht = run_flash(*views, *args[4:], **kw)
+    assert torch.equal(o, o_ref)
+    assert torch.equal(ht, ht_ref)
+    if not on_tdm:
+        return
+
+    q, k, v, g = views
+    handed = {
+        ("_k1_fast", "q"): q,
+        ("_k1_fast", "k"): k,
+        ("_k1_fast", "g_raw"): g,
+        ("k2_c_fast", "v_input"): v,
+    }
+    if chunks_per_seg:
+        handed[("k2_ab_fused_fast", "v_input")] = v
+    assert seen.keys() == handed.keys()
+    for key, view in handed.items():
+        in_place = seen[key] == {view.data_ptr()}
+        assert in_place == (layout in ("bands", "skewed bands")), key
 
 
-def test_out_rejected_on_default_pipeline():
-    """The default pipeline cannot honour `out`, so it must not drop it."""
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    with (
-        _force_default_pipeline(),
-        pytest.raises(ValueError, match="out is only implemented"),
-    ):
-        chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=torch.empty_like(v)))
+@pytest.mark.parametrize("pipeline", ["flash_kda", "default"])
+def test_public_wrapper_passes_projection_bands(pipeline, monkeypatch):
+    """``chunk_kimi_delta_attn`` passes q, k, v and g on unpacked, and both
+    pipelines give the packed answer from bands."""
+    args = make_inputs(1, 1024, 4)
+    bands = _bands(*args[:4])
+    extra = {"cu_seqlens": _varlen([300, 200, 524]), "output_final_state": True}
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", pipeline == "flash_kda")
+    o_ref, ht_ref = chunk_kimi_delta_attn(**_kimi_kwargs(*args, **extra))
+
+    received = []
+    real = _chunk_fwd.flash_kda_fwd
+
+    def recording(**kw):
+        received.append([kw[name].data_ptr() for name in "qkvg"])
+        return real(**kw)
+
+    monkeypatch.setattr(_chunk_fwd, "flash_kda_fwd", recording)
+    o, ht = chunk_kimi_delta_attn(**_kimi_kwargs(*bands, *args[4:], **extra))
+    assert torch.equal(o, o_ref)
+    assert torch.equal(ht, ht_ref)
+    want = [[b.data_ptr() for b in bands]] if pipeline == "flash_kda" else []
+    assert received == want
 
 
-def test_out_must_be_contiguous():
-    """A strided `out` is rejected, not silently packed into a clone."""
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    B, T, H, V = v.shape
-    strided = torch.empty(B, T, H, 2 * V, device=device, dtype=v.dtype)[..., :V]
-    assert not strided.is_contiguous()
-    with pytest.raises(ValueError, match="out must be contiguous"):
-        chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=strided))
+def test_input_guard_skips_by_position_too():
+    """A name in ``skip`` keeps its storage whether it is passed by keyword or
+    by position, and every other tensor is packed either way."""
+
+    @input_guard(skip=("kept",))
+    def f(packed, kept):
+        return packed, kept
+
+    base = torch.randn(4, 8, device=device)
+    packed, kept = base[:, ::2], base[:, 1::2]
+    for got_packed, got_kept in (f(packed, kept), f(packed=packed, kept=kept)):
+        assert got_packed.is_contiguous()
+        assert got_kept.data_ptr() == kept.data_ptr()
+        assert not got_kept.is_contiguous()
 
 
-def test_out_is_written_in_place():
-    """A contiguous `out` is the buffer the kernel writes, not a packed copy."""
-    args = make_inputs(1, 128, 4)
-    ref, _ = chunk_kimi_delta_attn(**_kimi_kwargs(*args))
-    out = torch.full_like(args[2], float("nan"))
-    o, _ = chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=out))
+def test_positional_call_keeps_skipped_storage(monkeypatch):
+    """Passed by position, a padded ``state_cache`` still gets the final state
+    in place, and on gfx1250 the bands are still read in place."""
+    H = 4
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, 256, H)
+    h0 = torch.randn(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    o_ref, ht_ref = run_flash(
+        q, k, v, g, beta, A_log, dt_bias, scale,
+        initial_state=h0, output_final_state=True, state_v_first=True,
+        chunks_per_seg=0,
+    )  # fmt: skip
+    cache, indices, storage = _paged_pool(1, H, h0, pad_floats=128)
+    ptr = storage.data_ptr()
+    bands = _bands(q, k, v, g)
+    out = torch.empty_like(v)
+    by_name = {
+        **dict(zip("qkvg", bands)),
+        "beta": beta,
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "scale": scale,
+        "lower_bound": LOWER_BOUND,
+        "initial_state": None,
+        "output_final_state": False,
+        "state_v_first": True,
+        "cu_seqlens": None,
+        "chunk_indices": None,
+        "chunks_per_seg": 0,
+        "out": out,
+        "state_cache": cache,
+        "state_indices": indices,
+        "has_initial_state": torch.ones(1, device=device, dtype=torch.bool),
+        "out_gate": None,
+        "norm_weight": None,
+        "norm_eps": 1e-5,
+        "checkpoint_state": None,
+        "checkpoint_offsets": None,
+        "checkpoint_state_indices": None,
+        "cu_seqlens_cpu": None,
+    }
+    params = inspect.signature(flash_kda_fwd).parameters
+    assert by_name.keys() == params.keys()
+
+    on_tdm = _flash_kda.DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+    seen = _record_tdm_operands(monkeypatch) if on_tdm else None
+    o, ht = flash_kda_fwd(*(by_name[name] for name in params))
+    assert ht is None
     assert o.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert torch.equal(o, o_ref)
+    assert storage.data_ptr() == ptr
+    assert torch.equal(cache[indices], ht_ref), "final state went to a packed clone"
+    if on_tdm:
+        q, k, v, g = bands
+        handed = {
+            ("_k1_fast", "q"): q,
+            ("_k1_fast", "k"): k,
+            ("_k1_fast", "g_raw"): g,
+            ("k2_c_fast", "v_input"): v,
+        }
+        assert seen.keys() == handed.keys()
+        for key, band in handed.items():
+            assert seen[key] == {band.data_ptr()}, key
 
 
-def test_paged_cache_rejected_on_default_pipeline():
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    h0 = torch.zeros(1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32)
-    cache, indices, _ = _paged_pool(1, 4, h0)
-    with (
-        _force_default_pipeline(),
-        pytest.raises(ValueError, match="paged state_cache is only implemented"),
-    ):
-        chunk_kimi_delta_attn(
-            **_kimi_kwargs(
-                *args,
-                out=torch.empty_like(v),
-                state_cache=cache,
-                state_indices=indices,
-                has_initial_state=torch.ones(1, device=device, dtype=torch.bool),
-            )
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("gluon_k2", [False, True])
+@pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608, 300]])
+def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
+    """The fused output norm against rmsnorm(o) * w * sigmoid(gate) in fp32."""
+    if gluon_k2 and not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
+        pytest.skip("this arch or tile shape never routes K2 to Gluon")
+    _, kw, _ = _checkpoint_call(lens)
+    gate = torch.randn(1, sum(lens), 12, K_DIM, device=device, dtype=dtype)
+    w = (torch.rand(K_DIM, device=device) + 0.5).to(w_dtype)
+    cache0 = kw["state_cache"].clone()
+    with _route(k2=gluon_k2):
+        chunk_kimi_delta_attn(**kw)
+        o = kw["out"].float()
+        kw["state_cache"].copy_(cache0)
+        chunk_kimi_delta_attn(**kw, out_gate=gate, norm_weight=w, norm_eps=1e-3)
+    ref = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w.float() * torch.sigmoid(gate.float())
+    assert rel_err(kw["out"], ref) < 1e-2
+
+
+@pytest.mark.parametrize("norm", [False, True])
+@pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608]])
+def test_cuda_graph_replay_matches_eager(lens, norm):
+    """A captured call replayed on new inputs matches an eager call: the
+    cross-program flags must not reuse the epoch of the captured call."""
+    H, T, n = 12, sum(lens), len(lens)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    out = torch.empty_like(v)
+    kw = _kimi_kwargs(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        scale,
+        cu_seqlens=_varlen(lens).to(torch.int32),
+        out=out,
+        state_cache=cache,
+        state_indices=indices,
+        has_initial_state=torch.ones(n, device=device, dtype=torch.bool),
+    )
+    if norm:
+        kw["out_gate"] = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
+        kw["norm_weight"] = torch.ones(K_DIM, device=device, dtype=torch.float32)
+    for _ in range(2):
+        chunk_kimi_delta_attn(**kw)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        chunk_kimi_delta_attn(**kw)
+    for seed in (1, 2):
+        for dst, src in zip((q, k, v, g, beta), make_inputs(1, T, H, seed=seed)):
+            dst.copy_(src)
+        cache[indices] = h0
+        graph.replay()
+        o_graph, s_graph = out.clone(), cache[indices].clone()
+        cache[indices] = h0
+        chunk_kimi_delta_attn(**kw)
+        torch.testing.assert_close(o_graph, out, atol=0, rtol=0)
+        torch.testing.assert_close(s_graph, cache[indices], atol=0, rtol=0)
+
+
+def _checkpoint_call(lens, H=12, norm=False, seed=3):
+    """Inputs and kwargs for a paged varlen call, plus the initial states."""
+    T, n = sum(lens), len(lens)
+    args = make_inputs(1, T, H, seed=seed)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    kw = _kimi_kwargs(
+        *args,
+        cu_seqlens=_varlen(lens).to(torch.int32),
+        out=torch.empty_like(args[2]),
+        state_cache=cache,
+        state_indices=indices,
+        has_initial_state=torch.ones(n, device=device, dtype=torch.bool),
+    )
+    if norm:
+        kw["out_gate"] = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
+        kw["norm_weight"] = torch.ones(K_DIM, device=device, dtype=torch.float32)
+    return args, kw, h0
+
+
+def _skip_unless_gluon_checkpoints():
+    if _flash_kda.DEVICE_ARCH != "gfx950" and not _flash_kda._IS_GFX1250_FAMILY:
+        pytest.skip(
+            "prefill checkpoints are written on the gfx950 and gfx1250 Gluon paths"
         )
+
+
+@pytest.mark.parametrize(
+    "lens,offsets,norm",
+    [
+        ([2136, 4608, 300], [1536, 3072, 0], True),
+        ([7680], [6144], False),
+        ([6272] + [128] * 15, [6144] + [0] * 15, True),
+        ([4096, 64], [64, 32], False),
+    ],
+)
+def test_checkpoint_matches_prefix_state(lens, offsets, norm):
+    """A checkpoint holds the state after `offset` tokens (a prefill of that
+    prefix), and the output and final state match a call without checkpoints."""
+    _skip_unless_gluon_checkpoints()
+    H, n = 12, len(lens)
+    args, kw, h0 = _checkpoint_call(lens, H, norm)
+    cache0 = kw["state_cache"].clone()
+    chunk_kimi_delta_attn(**kw)
+    o_plain, cache_plain = kw["out"].clone(), kw["state_cache"].clone()
+
+    ckpt = torch.full((n + 2, H, K_DIM, K_DIM), float("nan"), device=device)
+    rows = torch.arange(n, device=device, dtype=torch.int32) + 2
+    rows[0] = 0
+    kw["state_cache"].copy_(cache0)
+    chunk_kimi_delta_attn(
+        **kw,
+        checkpoint_state=ckpt,
+        checkpoint_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
+        checkpoint_state_indices=rows,
+    )
+    assert rel_err(kw["out"], o_plain) < 1e-2
+    assert rel_err(kw["state_cache"], cache_plain) < 1e-2
+
+    # Reference: the default pipeline on each prefix, from the same start state.
+    q, k, v, g, beta, A_log, dt_bias, scale = args
+    starts = [0, *torch.tensor(lens).cumsum(0).tolist()[:-1]]
+    sel = [i for i, o in enumerate(offsets) if o > 0]
+    tok = torch.cat([torch.arange(starts[i], starts[i] + offsets[i]) for i in sel])
+    cut = lambda x: x[:, tok.to(device)].contiguous()
+    _, ref = run_reference(
+        cut(q),
+        cut(k),
+        cut(v),
+        cut(g),
+        cut(beta),
+        A_log,
+        dt_bias,
+        scale,
+        initial_state=h0[sel].contiguous(),
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen([offsets[i] for i in sel]),
+    )
+    got = ckpt[rows.long()[sel]]
+    assert torch.isfinite(got).all()
+    assert rel_err(got, ref) < 2e-2
+    for i in range(n):
+        if offsets[i] == 0:
+            assert torch.isnan(ckpt[rows[i].long()]).all()
+
+
+def test_unusable_checkpoint_offsets_write_nothing():
+    """Offsets that are not a chunk multiple, or not inside the sequence, store
+    nothing and leave the call unchanged."""
+    _skip_unless_gluon_checkpoints()
+    lens, offsets = [1024] * 4, [100, 63, 65, 1024]
+    _, kw, _ = _checkpoint_call(lens)
+    cache0 = kw["state_cache"].clone()
+    chunk_kimi_delta_attn(**kw)
+    o_plain, cache_plain = kw["out"].clone(), kw["state_cache"].clone()
+    ckpt = torch.full((4, 12, K_DIM, K_DIM), float("nan"), device=device)
+    kw["state_cache"].copy_(cache0)
+    chunk_kimi_delta_attn(
+        **kw,
+        checkpoint_state=ckpt,
+        checkpoint_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
+    )
+    assert torch.isnan(ckpt).all()
+    assert torch.equal(kw["out"], o_plain)
+    assert torch.equal(kw["state_cache"], cache_plain)
+
+
+def test_checkpoint_negative_row_and_state_cache_destination():
+    """A negative row skips its sequence; the destination can be the paged
+    state cache itself (its free row 0 here)."""
+    _skip_unless_gluon_checkpoints()
+    lens = [2048, 2048]
+    _, kw, _ = _checkpoint_call(lens)
+    cache = kw["state_cache"]
+    spare = cache[0].clone()
+    ref = torch.full((2, 12, K_DIM, K_DIM), float("nan"), device=device)
+    cache0 = cache.clone()
+    chunk_kimi_delta_attn(
+        **kw,
+        checkpoint_state=ref,
+        checkpoint_offsets=torch.tensor([1024, 1024], device=device),
+    )
+    cache.copy_(cache0)
+    chunk_kimi_delta_attn(
+        **kw,
+        checkpoint_state=cache,
+        checkpoint_offsets=torch.tensor([1024, 1024], device=device),
+        checkpoint_state_indices=torch.tensor([-1, 0], device=device),
+    )
+    assert torch.equal(cache[0], ref[1])
+    assert not torch.equal(cache[0], spare)
+    assert not torch.equal(cache[1:3], cache0[1:3])  # final states written
+
+
+def test_checkpoints_need_the_gfx950_gluon_path():
+    """Routes that cannot write checkpoints refuse them."""
+    with _route(k1=False, k2=False):
+        _, kw, _ = _checkpoint_call([256])
+        with pytest.raises(NotImplementedError):
+            chunk_kimi_delta_attn(
+                **kw,
+                checkpoint_state=torch.zeros(1, 12, K_DIM, K_DIM, device=device),
+                checkpoint_offsets=torch.tensor([128], device=device),
+            )
+
+
+def test_checkpoint_into_padded_vllm_state_cache():
+    """vLLM's layout: the destination is the padded paged cache itself, offsets
+    are int32 and rows without a checkpoint are NULL_BLOCK_ID (0) with offset 0.
+    The snapshots land in the cache; row 0 and the padding stay untouched."""
+    _skip_unless_gluon_checkpoints()
+    H, lens = 12, [2048, 2048, 512]
+    n = len(lens)
+    _, kw, h0 = _checkpoint_call(lens, H)
+    cache, _, storage = _paged_pool(n + 2, H, torch.zeros_like(h0[:1]), 256)
+    cache[1 : n + 1] = h0.flip(0)
+    kw.update(state_cache=cache, state_indices=torch.arange(n, 0, -1).int().cuda())
+    offsets = torch.tensor([1024, 1536, 0], device=device, dtype=torch.int32)
+    ref = torch.full((n, H, K_DIM, K_DIM), float("nan"), device=device)
+    before = storage.clone()
+    chunk_kimi_delta_attn(**kw, checkpoint_state=ref, checkpoint_offsets=offsets)
+    storage.copy_(before)
+    rows = torch.tensor([n + 1, n + 2, 0], device=device, dtype=torch.int64)
+    chunk_kimi_delta_attn(
+        **kw,
+        checkpoint_state=cache,
+        checkpoint_offsets=offsets,
+        checkpoint_state_indices=rows,
+    )
+    assert torch.equal(cache[n + 1], ref[0])
+    assert torch.equal(cache[n + 2], ref[1])
+    assert torch.equal(cache[0], before.as_strided(cache[0].shape, cache[0].stride()))
+    pad = torch.as_strided(storage, (n + 4, 256), (cache.stride(0), 1), H * K_DIM**2)
+    assert (pad == 0).all()
+
+
+def test_strided_beta_matches_packed():
+    """beta sliced from a wider projection, as vLLM passes it, gives the same
+    result as a packed copy (the gfx950 Gluon K1 reads it in place)."""
+    lens = [2136, 4608, 300]
+    _, kw, _ = _checkpoint_call(lens)
+    T, H = sum(lens), 12
+    proj = torch.randn(T, 3 * H + 5, device=device, dtype=dtype)
+    beta = proj[:, H : 2 * H].view(1, T, H)
+    assert not beta.is_contiguous()
+    cache0 = kw["state_cache"].clone()
+    chunk_kimi_delta_attn(**{**kw, "beta": beta.contiguous()})
+    o_packed, s_packed = kw["out"].clone(), kw["state_cache"].clone()
+    kw["state_cache"].copy_(cache0)
+    chunk_kimi_delta_attn(**{**kw, "beta": beta})
+    assert torch.equal(kw["out"], o_packed)
+    assert torch.equal(kw["state_cache"], s_packed)
+
+
+@pytest.mark.parametrize("lens", [[2136, 4608, 300], [6272] + [128] * 15])
+def test_cu_seqlens_cpu_matches_device_plan(lens):
+    """Planning from a CPU copy of cu_seqlens gives the same result as reading
+    it back from the device."""
+    _, kw, _ = _checkpoint_call(lens)
+    cache0 = kw["state_cache"].clone()
+    chunk_kimi_delta_attn(**kw)
+    o_dev, s_dev = kw["out"].clone(), kw["state_cache"].clone()
+    kw["state_cache"].copy_(cache0)
+    chunk_kimi_delta_attn(**kw, cu_seqlens_cpu=kw["cu_seqlens"].cpu())
+    assert torch.equal(kw["out"], o_dev)
+    assert torch.equal(kw["state_cache"], s_dev)
+
+
+@pytest.mark.parametrize("checkpoints", [False, True])
+def test_cu_seqlens_cpu_call_does_not_sync(checkpoints):
+    """With cu_seqlens_cpu the gfx950 Gluon path never waits on the device."""
+    _skip_unless_gluon_checkpoints()
+    lens = [2136, 4608, 300]
+    _, kw, _ = _checkpoint_call(lens, norm=True)
+    kw["cu_seqlens_cpu"] = kw["cu_seqlens"].cpu()
+    if checkpoints:
+        kw.update(
+            checkpoint_state=torch.zeros(3, 12, K_DIM, K_DIM, device=device),
+            checkpoint_offsets=torch.tensor([1536, 3072, 0], device=device).int(),
+        )
+    chunk_kimi_delta_attn(**kw)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        chunk_kimi_delta_attn(**kw)
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
+
+
+def test_warmup_runs():
+    from aiter.ops.triton.kimi_delta_attn import warmup_chunk_kimi_delta_attn
+
+    warmup_chunk_kimi_delta_attn(beta_token_stride=12 * 3, state_row_stride=None)

@@ -25,15 +25,18 @@ from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
 from aiter.ops.triton.utils._triton import arch_info
 from op_tests.op_benchmarks.triton.utils.argparse import (
     add_argparse_ff,
+    get_do_bench_graph_kwargs,
     get_ff_args,
     get_parser,
+    get_rot_bufs_kwargs,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_model_benchmark_object,
     get_shape_benchmark_object,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 
 DTYPE_MAP = {
@@ -44,8 +47,8 @@ DTYPE_MAP = {
 
 
 def generate_inputs(M, N, K, preshuffle, a_group, w_group, transpose):
-    x = torch.randn((M, K), device="cuda").to(torch.float8_e4m3fn)
-    w = torch.randn((N, K), device="cuda").to(torch.float8_e4m3fn)
+    x = torch.randn((M, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
+    w = torch.randn((N, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
     xs = torch.randint(125, 130, (M, K // a_group), dtype=torch.uint8, device="cuda")
     ws = torch.randint(
         125,
@@ -68,6 +71,7 @@ def _generate_bench_inputs(M, N, K, preshuffle, a_group, w_group, transpose, dty
 
 
 def bench_gemm_fn(
+    bencher: RotatingBufferBench,
     M: int,
     N: int,
     K: int,
@@ -108,11 +112,24 @@ def bench_gemm_fn(
 
     if test:
         x, w, w_kernel, xs, x_scales_kernel, w_scales, y_ref = _generate_bench_inputs(
-            M, N, K, preshuffle, x_scale_group_size, w_scale_group_size,
-            transpose_x_scale, dtype,
+            M,
+            N,
+            K,
+            preshuffle,
+            x_scale_group_size,
+            w_scale_group_size,
+            transpose_x_scale,
+            dtype,
         )
-        out = kernel_fn(**{"x": x, w_key: w_kernel, "x_scales": x_scales_kernel,
-                            "w_scales": w_scales, "y": y_ref})
+        out = kernel_fn(
+            **{
+                "x": x,
+                w_key: w_kernel,
+                "x_scales": x_scales_kernel,
+                "w_scales": w_scales,
+                "y": y_ref,
+            }
+        )
         a = x.double() * torch.exp2(xs.double() - 127).repeat_interleave(
             x_scale_group_size, 1
         )
@@ -131,31 +148,38 @@ def bench_gemm_fn(
 
     _p_gen = functools.partial(
         _generate_bench_inputs,
-        M, N, K, preshuffle, x_scale_group_size, w_scale_group_size,
-        transpose_x_scale, dtype,
+        M,
+        N,
+        K,
+        preshuffle,
+        x_scale_group_size,
+        w_scale_group_size,
+        transpose_x_scale,
+        dtype,
     )
     # (x, w, w_kernel, xs, x_scales_kernel, w_scales, y); drop the raw/untransposed
     # tensors only needed for the --test reference check above
     _out_vals_keys = ["x", "_", w_key, "_", "x_scales", "w_scales", "y"]
 
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen], [_out_vals_keys], target_mb=256, min_pool_len=4
-    )
+    rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
     # flops
     flops = 2.0 * M * N * K
-    # memory transfer
-    mem_read = rot_bufs[0]["x"].numel() * rot_bufs[0]["x"].element_size() + rot_bufs[
-        0
-    ][w_key].numel() * rot_bufs[0][w_key].element_size()
+    # memory transfer. x/w are e4m3 (one byte each, unpacked; preshuffle is a
+    # layout permutation and doesn't change the byte count). The scale tensors
+    # keep their own numel (one scale per group of K-elements, which doesn't
+    # reduce to a clean M/N/K product).
+    mem_read = (M * K) * rot_bufs[0]["x"].element_size() + (N * K) * rot_bufs[0][
+        w_key
+    ].element_size()
     mem_read += (
         rot_bufs[0]["x_scales"].numel() * rot_bufs[0]["x_scales"].element_size()
         + rot_bufs[0]["w_scales"].numel() * rot_bufs[0]["w_scales"].element_size()
     )
-    mem_write = rot_bufs[0]["y"].numel() * rot_bufs[0]["y"].element_size()
+    mem_write = (M * N) * rot_bufs[0]["y"].element_size()
     mem = mem_read + mem_write
 
-    ms = do_bench_aiter_triton(kernel_fn, rot_bufs)
+    ms = bencher.bench(kernel_fn)
 
     # Return exactly one scalar depending on which metric is active
     if metric == "time":
@@ -209,6 +233,10 @@ def run_benchmark(args, defaults):
 def run_model_benchmark(args):
     benchmark = get_model_benchmark_object("GEMM AFP8 x WFP8 Benchmark", args)
 
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
+
     @triton.testing.perf_report([benchmark])
     def bench_gemm_afp8wfp8(
         M, hidden_dim, intermediate_dim, metric, layer, model_name=None, **kwargs
@@ -225,13 +253,17 @@ def run_model_benchmark(args):
             # Divide K by tensor parallel
             K = math.ceil(K / args.tp)
 
-        return bench_gemm_fn(M, N, K, metric, **_bench_args(args))
+        return bench_gemm_fn(bencher, M, N, K, metric, **_bench_args(args))
 
     bench_gemm_afp8wfp8.run(save_path="." if args.o else None, print_data=True)
 
 
 def run_shape_benchmark(args):
     benchmark = get_shape_benchmark_object("GEMM AFP8 x WFP8 Benchmark", args)
+
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     if args.shape_set == "group32":
         shape_file = (
@@ -251,7 +283,7 @@ def run_shape_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_gemm_afp8wfp8(M, N, K, metric, model_name=None, **kwargs):
-        return bench_gemm_fn(M, N, K, metric, **_bench_args(args))
+        return bench_gemm_fn(bencher, M, N, K, metric, **_bench_args(args))
 
     bench_gemm_afp8wfp8.run(save_path="." if args.o else None, print_data=True)
 
@@ -265,13 +297,6 @@ def parse_args(args: list[str] | None = None):
         action="store_true",
         dest="preshuffle",
         help="Preshuffle the weight (layout=(16, 16)) and use gemm_afp8wfp8_preshuffle.",
-    )
-    parser.add_argument(
-        "--backend",
-        type=str,
-        choices=["triton", "gluon"],
-        default=None,
-        help="Backend for the preshuffle kernel. Default auto-detects (gluon on gfx1250, else triton). Ignored without --shuffle.",
     )
     parser.add_argument(
         "--dtype",
