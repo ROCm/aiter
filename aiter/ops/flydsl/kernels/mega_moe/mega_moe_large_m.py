@@ -1303,7 +1303,11 @@ def emit_ordered_rows(
     warp = tid >> fx.Int32(6)
     lds_words = fx.recast_iter(fx.Int32, lds_pool_ptr)
     send_cnt = lds_words + 4
-    send_slots = lds_words + 32
+    # Per-destination words: hint at 8, then claim / begin / end, one stride each (4 words at most 4 ranks).
+    stride = max(fz_npes, 4)
+    assert fz_npes <= 8
+    w_claim, w_begin, w_end = 16, 16 + stride, 16 + 2 * stride
+    send_slots = lds_words + (16 + 4 * stride)
 
     def _put(word, value):
         fx.ptr_store(Vec.from_elements([value], fx.Int32), lds_words + word)
@@ -1346,17 +1350,17 @@ def emit_ordered_rows(
                 _put(8 + d, expert)
                 if expert > hint:
                     store_at(expert, AddrBuffer(hint_addr), fx.Int32(0), _SC0_SC1_CACHE)
-                _put(16 + d, claimed)
-                _put(20 + d, begin)
-                _put(24 + d, end)
+                _put(w_claim + d, claimed)
+                _put(w_begin + d, begin)
+                _put(w_end + d, end)
         fx.barrier()
         destination = tid & fx.Int32(fz_npes - 1)
-        claimed = fx.Int32(fx.ptr_load(lds_words + 16 + destination, result_type=T.i32))
-        slot = fx.Int32(fx.ptr_load(lds_words + 20 + destination, result_type=T.i32)) + tid // fx.Int32(fz_npes)
-        slot_end = fx.Int32(fx.ptr_load(lds_words + 24 + destination, result_type=T.i32))
+        claimed = fx.Int32(fx.ptr_load(lds_words + w_claim + destination, result_type=T.i32))
+        slot = fx.Int32(fx.ptr_load(lds_words + w_begin + destination, result_type=T.i32)) + tid // fx.Int32(fz_npes)
+        slot_end = fx.Int32(fx.ptr_load(lds_words + w_end + destination, result_type=T.i32))
         any_claim = fx.Int32(-1)
         for d in range_constexpr(fz_npes):
-            other_claim = fx.Int32(fx.ptr_load(lds_words + (16 + d), result_type=T.i32))
+            other_claim = fx.Int32(fx.ptr_load(lds_words + (w_claim + d), result_type=T.i32))
             any_claim = (other_claim > any_claim).select(other_claim, any_claim)
         active = any_claim >= fx.Int32(0)
         if (tid < fx.Int32(fz_npes * ORDERED_CHUNK_ROWS)) & (claimed >= fx.Int32(0)) & (slot < slot_end):
