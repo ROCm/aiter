@@ -1171,6 +1171,14 @@ def run_benchmarks(
                 )
                 continue
 
+            # The v4_a8w8 provider supports gfx1250 only.
+            if kernel == "sparse_mqa" and arch_info.get_arch() not in (
+                "gfx1250",
+                "gfx1250-strict",
+            ):
+                print(f"{kernel} runs on gfx1250 only. Skipping {kernel}.")
+                continue
+
             if kernel.startswith("kda_attention_"):
                 if arch_info.get_arch() not in ("gfx950", "gfx1250"):
                     print(f"KDA is not supported on this device. Skipping {kernel}.")

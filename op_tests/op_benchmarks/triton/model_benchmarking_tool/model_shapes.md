@@ -132,6 +132,8 @@ Set the optional boolean `output_gate` field to benchmark the Qwen3.5
 | `page`       | int  | Optional. Page size of the main cache. The default is 64.       |
 | `extra_page` | int  | Optional. Page size of the compressed cache. The default is 64. |
 
+The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
+
 The sparse MQA benchmark uses `batch_size` as decode token concurrency. It
 gets the context length from `kv_len` and `extra_len`, so the tool runs only
 the first requested `seq_len` value for this kernel.
