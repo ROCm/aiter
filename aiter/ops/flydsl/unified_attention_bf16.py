@@ -710,9 +710,9 @@ def _unified_attention_varlen(
         refresh_plan(
             plan, context_lengths, _lds_max_batch(_GFX950_LDS_BYTES), True, stream
         )
-        no_scale = flyc.from_c_void_p(fx.Float32, 0)
+        null_f32 = flyc.from_c_void_p(fx.Float32, 0)
         if direct:
-            partials = (no_scale, no_scale, flyc.from_c_void_p(fx.BFloat16, 0))
+            partials = (null_f32, null_f32, flyc.from_c_void_p(fx.BFloat16, 0))
         else:
             shape = (num_kv_heads, capacity, rows)
             scalars = shape[0] * shape[1] * shape[2]
@@ -736,10 +736,6 @@ def _unified_attention_varlen(
             varlen=True,
             direct_output=direct,
         )
-        # The shared ping-pong launch ABI has two scale-pointer slots. BF16
-        # uses neither; the direct-output specialization deliberately carries
-        # ``out`` in the key-scale slot to avoid a second launcher signature.
-        direct_output_or_key_scale = ptr_arg(out, fx.BFloat16) if direct else no_scale
         _run_compiled(
             compiled,
             *partials,
@@ -747,13 +743,10 @@ def _unified_attention_varlen(
             ptr_arg(k, fx.BFloat16),
             ptr_arg(v, fx.BFloat16),
             ptr_arg(block_table, fx.Int32),
-            direct_output_or_key_scale,
-            no_scale,
+            # Read only by the direct-output specialization.
+            ptr_arg(out, fx.BFloat16) if direct else null_f32,
             int(block_table.shape[1]),
-            pseudo,
             num_kv_heads,
-            0,
-            0,
             int(q.stride(0)),
             int(q.stride(1)),
             ptr_arg(plan.work_info, fx.Int32),
@@ -875,7 +868,7 @@ def _unified_attention_uniform(
             # One CTA per CU: fuse task pairs when live tasks can exceed the CUs.
             pair_ctas=live_task_upper_bound > num_cu,
         )
-        no_scale = flyc.from_c_void_p(fx.Float32, 0)
+        null_f32 = flyc.from_c_void_p(fx.Float32, 0)
         _run_compiled(
             compiled,
             ptr_arg(pmax, fx.Float32),
@@ -885,13 +878,10 @@ def _unified_attention_uniform(
             ptr_arg(k, fx.BFloat16),
             ptr_arg(v, fx.BFloat16),
             ptr_arg(block_table, fx.Int32),
-            no_scale,
-            no_scale,
+            # Unread: this route writes partials for the reducer.
+            null_f32,
             int(block_table.shape[1]),
-            num_seqs,
             num_kv_heads,
-            0,
-            0,
             int(q.stride(0)),
             int(q.stride(1)),
             ptr_arg(plan.work_info, fx.Int32),

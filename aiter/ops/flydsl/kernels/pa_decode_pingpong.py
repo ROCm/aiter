@@ -86,7 +86,7 @@ def compile_pa_decode_pingpong(
 
     ``direct_output`` (varlen, plans with one task per pseudo-sequence) writes
     normalized rows to a contiguous [tokens, heads, DV] output passed in the
-    launch's ``key_scale`` slot, so no reducer runs.
+    launch's ``out``, so no reducer runs.
 
     ``pair_ctas`` (planned launches) gives each CTA two adjacent work slots and
     runs a sequence's adjacent tasks as one range.
@@ -204,6 +204,7 @@ def compile_pa_decode_pingpong(
         kv_h = fx.Int32(fx.block_idx.y)
         # Uniform, so the per-tile DMA address math stays on the SALU. The
         # window launch passes it: grid_dim is a dependent dispatch-packet load.
+        # Passing it to planned launches too measured no gain.
         n_kv = _uni(num_kv_heads) if const_expr(window) else _uni(gpu.grid_dim.y)
         tid = fx.Int32(fx.thread_idx.x)
         warp = _uni(tid // WAVE)
@@ -939,13 +940,9 @@ def compile_pa_decode_pingpong(
         key_cache: fx.Pointer,
         value_cache: fx.Pointer,
         block_tables: fx.Pointer,
-        key_scale: fx.Pointer,
-        value_scale: fx.Pointer,
+        out: fx.Pointer,
         max_blocks_per_seq: fx.Int32,
-        num_seqs: fx.Int32,
         num_kv_heads: fx.Int32,
-        stride_ks_block: fx.Int32,
-        stride_ks_head: fx.Int32,
         stride_q_row: fx.Int32,
         stride_q_head: fx.Int32,
         work_info: fx.Pointer,
@@ -967,8 +964,7 @@ def compile_pa_decode_pingpong(
             work_info,
             work_capacity,
             query_map,
-            # Direct varlen output takes the unused key_scale slot.
-            key_scale,
+            out,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
             value_attrs=no_packed_fp32_attrs(),
         ).launch(
