@@ -256,7 +256,8 @@ def compile_pa_decode_pingpong(
         for m in range_constexpr(M):
             q_idx = queries[m]
             if const_expr(varlen):
-                q_idx = (q_idx < valid).select(q_idx, valid - 1)
+                # An empty pseudo-sequence (valid 0) may sit on row 0.
+                q_idx = (q_idx < valid).select(q_idx, fx.max(valid - 1, fx.Int32(0)))
             elif const_expr(R * M > QLEN):
                 q_idx = (q_idx < QLEN).select(q_idx, QLEN - 1)
             q_row = first_row + q_idx

@@ -281,14 +281,19 @@ def compile_query_block_map(max_batch, threads, query_block, longest_first=False
     @fx.struct
     class EndStorage:
         ends: fx.Array[fx.Int32, max_batch, 16]
-        # KV minus query tokens and KV tokens per sequence, for longest_first.
+        # Per sequence, for longest_first: KV minus query tokens, and the
+        # context of its last block.
         offsets: fx.Array[fx.Int32, max_batch if longest_first else 1, 16]
         lengths: fx.Array[fx.Int32, max_batch if longest_first else 1, 16]
 
     lookup_bits = (max_batch - 1).bit_length()
 
-    def blocks_of(cu, seq):
-        return (cu[seq + 1] - cu[seq] + (query_block - 1)) // query_block
+    def queries_of(cu, seq, num_tokens):
+        # Rows past num_tokens are not in q: their blocks do not exist.
+        return fx.min(cu[seq + 1], num_tokens) - fx.min(cu[seq], num_tokens)
+
+    def blocks_of(cu, seq, num_tokens):
+        return (queries_of(cu, seq, num_tokens) + (query_block - 1)) // query_block
 
     @flyc.kernel(known_block_size=[threads, 1, 1])
     def query_block_map_kernel(
@@ -316,25 +321,28 @@ def compile_query_block_map(max_batch, threads, query_block, longest_first=False
         row_end = fx.min(row_begin + rows, batch)
         thread_blocks = fx.Int32(0)
         for seq in range(row_begin, row_end):
-            thread_blocks = thread_blocks + blocks_of(cu, seq)
+            thread_blocks = thread_blocks + blocks_of(cu, seq, num_tokens)
         row_start, _ = scan_blocks.exclusive_with_aggregate(
             thread_blocks, fx.ReductionOp.ADD, storage=scan_storage
         )
         for seq in range(row_begin, row_end):
-            row_start = row_start + blocks_of(cu, seq)
+            row_start = row_start + blocks_of(cu, seq, num_tokens)
             block_ends[seq] = row_start
             if fx.const_expr(longest_first):
-                storage.offsets[seq] = lengths[seq] - (cu[seq + 1] - cu[seq])
-                storage.lengths[seq] = lengths[seq]
+                offset = lengths[seq] - (cu[seq + 1] - cu[seq])
+                storage.offsets[seq] = offset
+                # The last block's context, short of the KV length if q
+                # truncates the sequence.
+                storage.lengths[seq] = offset + queries_of(cu, seq, num_tokens)
         fx.gpu.barrier()
 
         def rank_of(seq, block, num_blocks, first, step):
             """This lane's share (sequences first, first + step, ...) of the blocks
             sorting before (seq, block): longer, or as long and earlier.
 
-            Ordering keys ignore num_tokens truncation and the clamp at zero:
-            block b of n has key offset + b_end with b_end = b + 1 blocks of
-            queries, except the last, whose key is the KV length. Keys rise
+            Ordering keys are block contexts without the clamp at zero: block b
+            of n has key offset + b_end with b_end = b + 1 blocks of queries,
+            except the last, whose key is its stored context. Keys rise
             strictly within a sequence, so each sequence's count is closed-form.
             """
             offset = storage.offsets[seq]
@@ -451,8 +459,14 @@ def build_query_block_map(
     contexts,
     longest_first=False,
 ):
-    """Fill ``query_map`` [capacity, 4] and ``contexts`` [capacity] on the GPU."""
+    """Fill ``query_map`` [capacity, 4] and ``contexts`` [capacity] on the GPU.
+
+    ``capacity`` must hold ``ceil(num_tokens / query_block) + batch`` blocks;
+    query rows of ``cu_seqlens_q`` past ``num_tokens`` get no blocks.
+    """
     batch = seqused_k.numel()
+    if batch < 1:
+        raise ValueError("build_query_block_map needs at least one sequence")
     capacity = query_map.shape[0]
     max_batch = 1 << (batch - 1).bit_length()
     threads = 1024

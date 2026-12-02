@@ -323,6 +323,8 @@ def test_release_frees_workspaces_and_kernels(route_spy):
         pytest.param((1,) * 4, (300, 129, 4097, 64), id="uniform-q1"),
         pytest.param((8,) * 4, (300, 129, 4097, 64), id="uniform-q8"),
         pytest.param((40, 1, 300, 7), (16384, 4097, 300, 2048), id="ragged"),
+        # Empty query blocks on q's only row.
+        pytest.param((1, 0), (300, 129), id="one-token"),
     ],
 )
 def test_sliding_window_matches_reference(
@@ -480,7 +482,8 @@ def _query_map_reference(
     """(query_map, contexts) of build_query_block_map, in torch."""
     dev = cu_seqlens_q.device
     query_lengths = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).long()
-    blocks = (query_lengths + (query_block - 1)) // query_block
+    rows_in_q = cu_seqlens_q.long().clamp(max=num_tokens).diff()
+    blocks = (rows_in_q + (query_block - 1)) // query_block
     block_ends = torch.cumsum(blocks, 0)
     pseudo = torch.arange(capacity, device=dev)
     seq = torch.searchsorted(block_ends, pseudo, right=True)
@@ -502,6 +505,7 @@ def _query_map_reference(
     return rows.int(), context.int()
 
 
+@pytest.mark.parametrize("truncated", [False, True], ids=["full", "truncated"])
 @pytest.mark.parametrize("longest_first", [True, False], ids=["sorted", "in-order"])
 @pytest.mark.parametrize(
     "batch,max_query,query_block",
@@ -514,7 +518,9 @@ def _query_map_reference(
         (4096, 40, 16),
     ],
 )
-def test_query_block_map_matches_torch(batch, max_query, query_block, longest_first):
+def test_query_block_map_matches_torch(
+    batch, max_query, query_block, longest_first, truncated
+):
     gen = torch.Generator().manual_seed(batch)
     query_lengths = torch.randint(0, max_query + 1, (batch,), generator=gen)
     query_lengths[0] = max_query
@@ -525,7 +531,8 @@ def test_query_block_map_matches_torch(batch, max_query, query_block, longest_fi
         .cuda()
     )
     used = contexts.int().cuda()
-    tokens = int(cu[-1])
+    # q may hold fewer rows than cu_seqlens_q describes: rows past it get no blocks.
+    tokens = int(cu[-1]) * 2 // 3 + 1 if truncated else int(cu[-1])
     capacity = -(-tokens // query_block) + batch
     query_map = torch.full((capacity, 4), -7, dtype=torch.int32, device="cuda")
     ctx = torch.full((capacity,), -7, dtype=torch.int32, device="cuda")

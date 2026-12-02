@@ -139,6 +139,7 @@ def compile_tile_kernel(block_size, softmax_scale):
     block-table row, valid queries, unused) per query block; queries at or past
     the valid count repeat the last one and are not stored.
     """
+    assert block_size >= TILE and block_size & (block_size - 1) == 0
     D, DV, GQA, QLEN = _HEAD_DIM, _VALUE_DIM, _GQA, _QUERY_BLOCK
     M, R, CH = LAYOUT
     SLOT_TOKENS = 16 * CH
@@ -288,6 +289,9 @@ def compile_tile_kernel(block_size, softmax_scale):
         V8 = TILE * V_CPR // WAVE // NWAVES
         assert K8 * WAVE * NWAVES == TILE * K_CPR and V8 * WAVE * NWAVES == TILE * V_CPR
         TILE_LOADS = K8 + V8
+        # Every vmcnt(TILE_LOADS) wait counts all of a tile's loads as issued.
+        assert len(DMA_AFTER_EXP) == TILE_LOADS
+        assert max(DMA_AFTER_EXP) < M * CH * 4
 
         # A stage holds a token's K (V) row as 16-byte chunks, chunk c at
         # c ^ swizzle(token): the XOR spreads the read lanes over the LDS banks.

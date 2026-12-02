@@ -303,6 +303,9 @@ def compile_pa_decode_ps_reduce(
 
         first_part = fx.Int32(reduce_info[batch_idx * 2])
         part_count = fx.Int32(reduce_info[batch_idx * 2 + 1])
+        if fx.const_expr(query_map):
+            # Padded query rows store nothing, so reduce no partitions for them.
+            part_count = (query_idx < valid_rows).select(part_count, zero_i)
         # Empty sequences may point past packed storage; clamped loads need
         # slot 0. Every inactive value is masked before arithmetic.
         first_part = (part_count > zero_i).select(first_part, zero_i)
