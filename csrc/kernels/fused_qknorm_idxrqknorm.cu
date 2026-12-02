@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 #include "aiter_dispatch.h"
@@ -36,11 +37,27 @@ constexpr int kBlockSize = 256; // every launch of the kernel
 constexpr int kMultiRows = 4;
 constexpr int64_t kMultiRowMinRowsPerCu = 128;
 
-// The multi-row kernels and the fused split-K partials load are built for gfx1250 only.
-static bool isGfx1250()
+// One rule for both passes: the multi-row kernels and the fused split-K partials load are in
+// the gfx1250 code object only, and are launched only on a device that loads it. The device
+// pass builds them under __gfx1250__; the host asks the device for its own arch name, not
+// get_gpu_arch(), which reports a gfx1250-strict device (whose code object has neither) as
+// gfx1250 under the A0 asm opt-in.
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1250__)
+constexpr bool kHasGfx1250Kernels = false;
+#else
+constexpr bool kHasGfx1250Kernels = true;
+#endif
+static bool deviceHasGfx1250Kernels()
 {
-    static const bool is_gfx1250 = get_gpu_arch() == "gfx1250"; // queries the driver
-    return is_gfx1250;
+    static const bool has = [] {
+        hipDevice_t dev;
+        hipDeviceProp_t prop;
+        HIP_CALL(hipGetDevice(&dev));
+        HIP_CALL(hipGetDeviceProperties(&prop, dev));
+        const std::string_view arch(prop.gcnArchName);
+        return arch.substr(0, arch.find(':')) == "gfx1250";
+    }();
+    return has;
 }
 
 // On gfx12 a 32-lane warp is a whole wave32 wave, so what depends only on the warp
@@ -1034,10 +1051,8 @@ __global__ void fusedQKNormIdxrQKNormKernel(
 {
     // NVFP4 is K, V and index-K pages together: never a fallback to the MXFP4 stores.
     static_assert(!kNvfp4 || (kKvFp4 && kIndexFp4), "kNvfp4 requires kKvFp4 and kIndexFp4");
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1250__)
-    static_assert(kRows == 1 && !kPartials,
-                  "several rows per warp and the partials load are compiled for gfx1250 only");
-#endif
+    static_assert(kHasGfx1250Kernels || (kRows == 1 && !kPartials),
+                  "several rows per warp and the partials load: gfx1250 only");
     constexpr int warps_per_block = kBlockSize / kNumLanes;
     const int lane_id = threadIdx.x % 32;
     const int global_warp_idx = blockIdx.x * warps_per_block + warpUniform(threadIdx.x / 32);
@@ -2251,21 +2266,14 @@ void launchFusedQKNormIdxrQKNorm(
     const int slots_per_token = nq + nkv + v_slots + idx_slots;
     constexpr int kWarpsPerBlock = kBlockSize / 32;
     const int64_t total_rows = static_cast<int64_t>(num_tokens) * slots_per_token;
-    // Several rows per warp, and the split-K partials load, on gfx1250 only. The fp4 caches,
-    // which run on gfx950 only (the Python op refuses them elsewhere), have no multi-row
-    // instantiation, nor does the split-K partials load. Only the host and gfx1250 passes
-    // instantiate these kernels: the other device passes skip them, so other archs do not
-    // build kernels that never run there (their host-side launch is not taken off gfx1250).
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1250__)
-    constexpr int kMultiRowsCfg = 1;
-    constexpr bool kPartialsCfg = false;
-#else
-    constexpr int kMultiRowsCfg = kKvFp4 || kIndexFp4 ? 1 : kMultiRows;
-    constexpr bool kPartialsCfg = true;
-#endif
+    // Several rows per warp, and the split-K partials load, where the code object has them
+    // (kHasGfx1250Kernels). The fp4 caches, which run on gfx950 only (the Python op refuses
+    // them elsewhere), have no multi-row instantiation, nor does the split-K partials load.
+    constexpr int kMultiRowsCfg = kHasGfx1250Kernels && !(kKvFp4 || kIndexFp4) ? kMultiRows : 1;
+    constexpr bool kPartialsCfg = kHasGfx1250Kernels;
     static const int64_t multi_row_min_rows = kMultiRowMinRowsPerCu * get_num_cu_func();
-    const int rows_per_warp = kMultiRowsCfg > 1 && isGfx1250() && partials.num_splits == 0 &&
-                                      total_rows >= multi_row_min_rows
+    const int rows_per_warp = kMultiRowsCfg > 1 && deviceHasGfx1250Kernels() &&
+                                      partials.num_splits == 0 && total_rows >= multi_row_min_rows
                                   ? kMultiRowsCfg
                                   : 1;
     const int64_t total_warps = (total_rows + rows_per_warp - 1) / rows_per_warp;
@@ -2991,8 +2999,9 @@ static void fused_qknorm_idxrqknorm_impl(
     // The main kernel sums the partials as it reads qkv where it writes every qkv column
     // back: on gfx1250, the insert mode with every slot processed, no fp4 cache and no
     // e4m3 q. Any other call reduces them into qkv first.
-    const bool fuse_partials = isGfx1250() && insert_kv && (!has_index || process_index) &&
-                               !fp4_kv_cache && !fp4_index_cache && !q_is_fp8;
+    const bool fuse_partials = deviceHasGfx1250Kernels() && insert_kv &&
+                               (!has_index || process_index) && !fp4_kv_cache &&
+                               !fp4_index_cache && !q_is_fp8;
     if(partials.num_splits > 0 && !fuse_partials)
     {
         // expected_row is a multiple of 128: whole lanes of kElemsPerLane elements
