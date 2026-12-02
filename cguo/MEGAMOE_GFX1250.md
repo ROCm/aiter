@@ -5,7 +5,7 @@
 
 只关心 gfx1250。MegaMoEV2（`aiter/ops/flydsl/kernels/mega_moe/`）只支持 gfx950，不在范围内。
 
-## 当前结论（12-01）
+## 当前结论（12-02）
 
 - **#5899 的 97 专家表复现了**（下面「复现：97 专家表」）：8 个 tpr 的 after/before 都和 PR 一致（tpr 256 都是 −3.6%，
   1152 起 −13% 到 −16%，PR −10% 到 −15%）。绝对值 tpr ≤ 4096 比 PR 低 1–5%，8192 高约 1%。当前 `cguo/gfx1250` 和 PR 的
@@ -24,14 +24,18 @@
   剩下的差距几乎全是单独的 act + quant（17.3 us）和 GEMM2 A scale 的 torch 排布（3.5 us），即第 2 步的目标。
 - **naive 第 2 步完成**（「naive MegaMoE / 第 2 步」）：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue，e8m0 直接写成 GEMM2 的
   A scale 布局。tpr 256 从 260.5 降到 240.4 us/层，和线上分离（242.5）持平（0.99 倍），少的 20.1 us 正是第 1 步预计的 20.8 us。
-  只跑了一轮（20261109 镜像那台机器），没抓 kernel 表。
-- **naive 第 3 步：mori 换成自己写的推（push）**（「naive MegaMoE / 第 3 步」）：dispatch 和 combine 都是发送端把行写进
-  对端的 cco 对称内存，接收区保持 mori 的 token-major 布局，所以第 2 步的专家计算（含 TDM 的 GEMM）一行没改。单卡传输测试
-  通过；4 卡精度和速度还没测（12-02 下午 4 张卡被别人的 ATOM 服务占满）。
+  第一次只跑了一轮（20261109 镜像那台机器）；12-02 在 20261111 那台机器上和第 3 步交替两轮，是 240.1（线上分离 242.0），
+  kernel 表见第 3 步。
+- **naive 第 3 步完成：mori 换成自己写的推（push）**（「naive MegaMoE / 第 3 步」）：dispatch 和 combine 都是发送端把行写进
+  对端的 cco 对称内存，接收区保持 mori 的 token-major 布局，所以第 2 步的专家计算（含 TDM 的 GEMM）一行没改。
+  tpr 256 从 240.1 降到 229.2 us/层（−4.5%），是线上分离（242.0）的 0.95 倍、完整 MegaMoE（202.4）的 1.13 倍；
+  2 层 / 8 层 MEGA-CHECK PASS，logits diff 0.042265 / 0.113559，和第 2 步相同。dispatch 加 barrier 从 mori 的 42.1 us
+  降到 16.6，combine 一侧反而从 18.3 涨到 27.1（推整行 bf16 + barrier + reduce）。和完整版剩下的差距约四分之三在
+  combine 一侧（18.6 us，第 5 步的目标），dispatch 一侧只差 5.9 us（第 4 步）。
   之前试过一版拉（pull）：GEMM1 直接从 token 所在的卡读 A，412.7 us/层，跨卡流量约是推的 40 倍，没有保留。
 - **20261111 镜像、另一台机器**（「环境」）：第 0 步的三个速度复现了，437.6 / 241.2 / 202.0（上面 432 / 235 / 197），
   整体高 1–2.5%，比值一致。镜像自带的 mori 跑分离 recipe 会卡死，要用 mori_v2（「mori 版本」）；这台机器的 torch profiler
-  默认抓不到 kernel，`--profile_table 1` 要套 `kineto_clock_fix.py`。
+  默认抓不到 kernel，`--profile_table 1` 要套 `kineto_clock_fix.py`（12-02 机器重启后不再出现）。
 - **线上完整版比分离版快 19–35%**，来自两处融合：dispatch 进 GEMM1（S1F）、GEMM2 直接写对端。分别是 naive 第 4、5 步的目标。
 - bench 自己的 torch RMSNorm 每层 30–40 us，所有配置都有，PR 的数据里也有。
 
@@ -42,14 +46,17 @@
   被另一个容器的 ATOM 服务占着），跑完用 `summarize_pr.py` 出表填进下面。
 - [x] naive 第 1 步：路由映射换成 kernel（route + psum + remap，A 搬运和 A scale 排布合成一个），目标回到线上分离版本附近。
   tpr 256：260.6 对线上分离 241.8（1.08 倍）。
-- [ ] naive 第 1 步在 tpr 512–8192 上测（`/home/cguo/gemm_repro_1111/mega/run_mega.sh "512 1024 ..." 2`）。
+- [ ] naive 在 tpr 512–8192 上测：第 1–3 步都只测了 tpr 256。直接测第 3 步，和第 2 步、线上两个版本交替
+  （`/home/cguo/gemm_repro_1111/mega/run_naive3.sh "512 1024 ..." 2`）。
 - [x] naive 第 2 步：SiLU·mul + MXFP4 融进 GEMM1 的 epilogue。tpr 256：240.4 对线上分离 242.5（0.99 倍），一轮。
 - [x] naive 第 3 步：mori dispatch / combine 换成自己写的推，代码和单卡测试完成。
-- [ ] naive 第 3 步的 4 卡验证：MEGA-CHECK（2 层和 8 层）、tpr 256 计时（和第 2 步、完整 MegaMoE 交替）、kernel 分解。
-  GPU 空了再跑（脚本照 `/home/cguo/mega_bench/series_naive3.sh` 改）。
+- [x] naive 第 3 步的 4 卡验证：2 层 / 8 层 MEGA-CHECK PASS（0.042265 / 0.113559）；tpr 256：229.2 对第 2 步 240.1、
+  线上分离 242.0、完整 MegaMoE 202.4（交替两轮）；kernel 分解见「第 3 步」。
 - [ ] naive 第 4 步：dispatch 融进 GEMM1。发送端直接写进接收端 GEMM1 要的按专家排好的布局（要先有 compact plan，让发送端
   知道每一行的位置），按 tile 置 flag，GEMM1 等 flag 后照旧 TDM 读本地；去掉接收端的路由映射和 gather。对齐 #5899 的 S1F。
-- [ ] naive 第 5 步：GEMM2 的 epilogue 直接写对端，去掉单独的 combine（线上 `stage2_fused`）。
+  tpr 256 上这一侧和完整版只差 5.9 us（第 3 步的 kernel 分解）。
+- [ ] naive 第 5 步：GEMM2 的 epilogue 直接写对端，去掉单独的 combine（线上 `stage2_fused`）。tpr 256 上这一侧比完整版
+  多 18.6 us，是第 3 步之后剩下差距的大头。
 - [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
 - [ ] 「后续复现计划」的第 2–5 项（#7921、#7960、#8728、#8667）。
 
@@ -249,6 +256,10 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
     每次 profile 结束前多等这么久。kernel 时长不受影响，导出的 trace 里 kernel 整体右移约 8.9 s。
   - 批量跑用 `/home/cguo/gemm_repro_1111/mega/run_mega.sh`（等空闲、按 cgroup 判断外来进程并重跑，分离 → naive → 完整交替），
     kernel 表用同目录的 `prof_tables.sh`；结果在 `results*.tsv`、`logs*/`。
+  - 12-02 回到这台机器（`ct-heliosr-2b805-c3-1`）测第 3 步，机器刚重启过：GPU 时间戳不再超前（`kineto_clock_fix.py` 测出
+    0 s），profiler 直接能抓到 kernel。第 3 步的交替计时和精度用同目录的 `run_naive3.sh`，kernel 表用 `prof_naive3.sh`，
+    结果在 `results_naive3.tsv`、`logs_naive3/`；第 2 步的代码（`4ffb304139` 的 `cguo/`，加一个指向 `op_tests` 的链接）
+    放在 `naive_step2/`。
 - 12-01 下午又换到 `ct-heliosr-2b805-c3-2`：容器 `cguo_dsv41`（镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-20261109-dsv41`，
   挂载 `/home/cguo`），FlyDSL 0.5.3、torch 2.11，aiter 同样 editable 安装 `/home/cguo/aiter`。
   - 镜像的 mori 是 `c1f2f646`，和 1104 镜像相同：分离 recipe 要 mori_v2，照「mori 版本」的命令在这里也编了一份
@@ -341,7 +352,8 @@ kernel 表加 `--profile_table 1`（bench 会先在 classic graph 路径上 prof
 `--layers 2 --acc_verify 1`。线上完整 MegaMoE 是同一条命令换成 `op_tests/multigpu_tests/bench_mega_moe.py`。
 第 0–2 步（mori 那一版）要 `--stage1_fused false --stage2_fused false`，再加
 `PYTHONPATH=/home/cguo/mori_v2/python MORI_JIT_CACHE_DIR=/root/.mori/jit_mori_v2`（「mori 版本」），代码用 `4ffb304139` 的。
-批量跑用 `/home/cguo/mega_bench/series_naive3.sh`（那是 pull 版时写的，换成 push 版直接用）。
+批量跑：20261111 那台机器用 `/home/cguo/gemm_repro_1111/mega/run_naive3.sh`（第 3 步和第 2 步、线上分离、完整 MegaMoE
+交替，`ACC=1` 时只跑精度），另一台机器有 `/home/cguo/mega_bench/series_naive3.sh`（pull 版时写的，换成 push 版直接用）。
 
 ### 结果（tpr 256）
 
@@ -543,14 +555,51 @@ token-major 布局，所以第 2 步的专家计算（路由映射、gather、�
 - bench 用 `--stage1_fused true --stage2_fused true`：naive 同时替换了 dispatch 和 combine，对应线上的完整 MegaMoE；
   不用 mori 的 EP，镜像自带的 mori（只用 cco）就行。
 
-正确性（单卡）：
+正确性：
 - `test_naive_moe_p2p.py` 4/4：4 块显存假装 4 个 rank，tpr 8 / 256 / 1152（80% 的 token）和 256 全满，每个用例跑两遍，
   第二遍 token 更少。每个 rank 的接收行、id、权重都和发送端一致，token 数之后的槽是 -1；combine + reduce 的结果和
   torch 按同样顺序算的 fp32 和逐位相同，token 数之后的输出行没被写。
-- 专家计算、GEMM 和路由映射的代码和第 2 步相同，`test_naive_moe_route.py` 7/7；`test_naive_mega_moe.py` 这次因为别人
-  占满了显存（OOM）没跑。
-- 4 卡的 MEGA-CHECK（2 层和 8 层）、tpr 256 计时和 kernel 分解还没做：12-02 16:00 起 4 张卡被另一个容器的 ATOM DSR1
-  服务占满（每张约 430 GB 显存、100% 占用）。
+- 专家计算、GEMM 和路由映射的代码和第 2 步相同：`test_naive_moe_route.py` 7/7，`test_naive_mega_moe.py` 5/5，rel_err 和
+  第 2 步相同（第一次因为别人占满了显存 OOM 没跑，12-02 换到 20261111 那台机器后补上）。
+- 4 卡 MEGA-CHECK：2 层 PASS，logits diff 0.042265（和第 2 步相同，容差 0.0636）；8 层 PASS，0.113559（容差 0.2163），
+  同一台机器上第 2 步是 0.113557、完整 MegaMoE 是 0.113869。
+
+速度：tpr 256，20261111 镜像那台机器（「环境」，12-02 重启之后）。先跑一轮线上分离预热丢掉（241.5），再按 分离 → 第 2 步 →
+第 3 步 → 完整 交替两轮取平均，两轮差别在 0.6% 以内，运行中没有外来进程。第 2 步用 `4ffb304139` 的 `cguo/` 和 mori_v2，
+第 3 步和完整 MegaMoE 用镜像的 mori。单位 us/层：
+
+| 配置 | per_layer_us |
+|---|---|
+| naive 第 2 步 | 240.1 |
+| **naive 第 3 步** | **229.2** |
+| 线上分离 | 242.0 |
+| 线上完整 MegaMoE | 202.4 |
+
+- 第 3 步比第 2 步少 10.9 us（−4.5%），naive / 线上分离从 0.99 降到 0.95，naive / 完整 MegaMoE 是 1.13。
+- 第 2 步和两个线上配置的数，和以前的测量（第 2 步那次 240.4 / 242.5 / 202.6，第 1 步这台机器的 241.8 / 201.9）差 0.3% 以内。
+
+kernel 分解（`--profile_table 1`，HIP classic graph 路径，每次调用的 us，4 个 rank 的平均）：
+
+| 阶段 | naive 第 3 步 | naive 第 2 步 | 线上完整 MegaMoE |
+|---|---|---|---|
+| 发送端量化 | 2.3 | 2.4 | 没有单独的 kernel |
+| dispatch | 8.2（`naive_moe_dispatch`）+ 8.4（`naive_moe_barrier`） | 42.1（mori，rank 之间 32.9–50.8） | 14.6（`tdm_compact_plan`），其余在 S1F 里 |
+| 路由映射 + A 搬运 | 2.8 + 2.4 + 6.9（route、psum、gather） | 2.8 + 2.4 + 6.6 | 在 compact plan 和 S1F 里 |
+| GEMM1 | 81.3 | 81.5 | 91.8（S1F：dispatch + GEMM1 + act + quant） |
+| GEMM2 | 50.1 | 50.4 | 53.7（epilogue 乘权重，直接写到对端） |
+| 加权求和 | 5.8 | 5.7 | 在 GEMM2 里 |
+| combine | 14.7（`naive_moe_combine`）+ 8.4（barrier）+ 4.0（`naive_moe_reduce`） | 18.3（mori） | 6.9（sync）+ 3.9（reduce） |
+| bench 的 RMSNorm 和残差 | 38.6 | 38.3 | 38.6 |
+
+- 专家计算（路由映射到加权求和）和第 2 步的差别都在 0.3 us 以内。
+- dispatch 加 barrier 16.6 us，是 mori 的 40%。combine 一侧 27.1 us，比 mori 多 8.8 us：每个命中本地专家的接收行都要推
+  一整行 bf16（10 KB）回源 rank，之后还有一个 barrier 和一个 reduce。barrier 的 8.4 us 里包括等最慢的对端（rank 之间 7.6–9.3）。
+- 按表算第 3 步比第 2 步少 16.7 us，实测少 11.0 us（这两次 profile 的 per_layer_us 是 229.4 / 240.4）。第 2 步那份表丢了约 7%
+  的记录（完整 MegaMoE 那份也是），每次调用加起来 250.4 us，比它的 per_layer_us 还多 10 us，mori dispatch 在 rank 之间
+  差到 1.5 倍，所以 mori 的 42.1 us 不能直接相减，以 per_layer_us 为准。第 3 步那份记录完整，加起来 233.8 us。
+- 和完整 MegaMoE 的差距（表里 24.5 us，计时 26.8）：dispatch 一侧（发送端量化 + dispatch + barrier + 路由映射 + gather +
+  GEMM1）112.3 对 compact plan + S1F 106.4，只差 5.9；combine 一侧（GEMM2 + 加权求和 + combine + barrier + reduce）82.9 对
+  GEMM2 + sync + reduce 64.4，差 18.6。所以 tpr 256 上第 5 步（GEMM2 直接写对端）能拿回的比第 4 步多。
 
 #### 先试过的拉（pull），没有保留
 
@@ -572,8 +621,8 @@ A 不走 TDM，改成每个 lane 同步 load 再写 LDS；combine 也是源 rank
 2. **SiLU·mul + MXFP4 融进 GEMM1 的 epilogue**（已完成，见「第 2 步」；`README.md` 后续方案第 9 条）：GEMM1 每行写回从 9216 B（bf16，2×inter 列）
    降到 1224 B（fp4 + e8m0），去掉单独的 act + quant，scale 直接写成 GEMM2 要的 (M tile, K tile) 布局，去掉 GEMM2 前的
    torch 排布。tpr 256 上这两项共 20.8 us，做完预计和线上分离持平。
-3. **mori 换成自己写的推**（代码完成，4 卡待测，见「第 3 步」）：dispatch 推到对端的 token-major 接收区，combine 推回
-   源 rank 再求和，专家计算不变。
+3. **mori 换成自己写的推**（已完成，见「第 3 步」）：dispatch 推到对端的 token-major 接收区，combine 推回
+   源 rank 再求和，专家计算不变。tpr 256 从 240.1 降到 229.2 us/层，和完整 MegaMoE 还差 26.8。
 4. **dispatch 融进 GEMM1**：先做 compact plan（各 rank 交换每个 (rank, 专家) 的计数，发送端算出每一行在接收端的位置），
    发送端直接写进 GEMM1 要的按专家排好的布局，按 tile 置 flag，GEMM1 等 flag 后照旧 TDM 读本地，去掉接收端的路由映射和
    gather。对齐 #5899 的 S1F。
