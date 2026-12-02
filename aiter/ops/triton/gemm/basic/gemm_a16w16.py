@@ -207,7 +207,8 @@ def _gemm_a16w16_routed(
 def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation=None):
     """Why the gfx950 Gluon kernel cannot run the problem, or None if it can."""
     from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
-        TILE_SIDES,
+        BLOCK_M_SIDES,
+        BLOCK_N_SIDES,
     )
 
     if activation:
@@ -222,7 +223,7 @@ def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation
     if x is not None and w is not None and x.dtype != w.dtype:
         return f"x and w must have the same dtype (got {x.dtype} and {w.dtype})"
     # The kernel adds 32-bit byte offsets in a tile to a 64-bit tile pointer.
-    tile = max(TILE_SIDES)
+    tile = max(BLOCK_M_SIDES + BLOCK_N_SIDES)
     for name, t, row_stride in (("x", x, K), ("w", w, K), ("y", y, N)):
         size = 2 if t is None else t.element_size()
         row_stride = row_stride if t is None else t.stride(0)
@@ -237,7 +238,8 @@ def _gemm_a16w16_gluon_gfx950(
     """Runs the gfx950 Gluon kernel with the tile of its Gluon config."""
     from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
         _KERNEL_MAP,
-        TILE_SIDES,
+        BLOCK_M_SIDES,
+        BLOCK_N_SIDES,
     )
 
     M, K = x.shape
@@ -256,8 +258,8 @@ def _gemm_a16w16_gluon_gfx950(
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x.device)
     reason = _gluon_gfx950_unsupported_reason(M, N, K, x, w, y, activation)
-    if BLOCK_M not in TILE_SIDES or BLOCK_N not in TILE_SIDES:
-        reason = f"BLOCK_M and BLOCK_N must be in {TILE_SIDES}"
+    if BLOCK_M not in BLOCK_M_SIDES or BLOCK_N not in BLOCK_N_SIDES:
+        reason = f"BLOCK_M must be in {BLOCK_M_SIDES} and BLOCK_N in {BLOCK_N_SIDES}"
     elif BLOCK_K != 64 or config["num_warps"] != 4:
         reason = "the kernel needs BLOCK_K=64 and num_warps=4"
     if reason is not None:

@@ -19,8 +19,9 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
-# The BLOCK_M and BLOCK_N values that the derived layouts support.
-TILE_SIDES = (64, 128, 256)
+# The tile sides that the wrapper allows. It does not allow BLOCK_N = 64, because no tuned shape selected it.
+BLOCK_M_SIDES = (64, 128, 256)
+BLOCK_N_SIDES = (128, 256)
 
 _gemm_a16w16_compute_bound_repr = make_kernel_repr(
     "_gemm_a16w16_gfx950_compute_bound_kernel",
