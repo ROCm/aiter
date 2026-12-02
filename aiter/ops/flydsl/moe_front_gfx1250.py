@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx1250 decode MoE front: ``flydsl_moe_router_topk`` runs ``topk_gating(
-tgemm.mm(x, w), ...)`` in one FlyDSL launch. Callers check
-``flydsl_moe_router_topk_supported`` (same arguments) and otherwise keep
-``tgemm.mm`` + ``topk_gating``.
+"""gfx1250 MoE router: ``flydsl_moe_router_topk`` runs ``topk_gating(
+tgemm.mm(x, w), ...)`` in one FlyDSL launch. Models call
+``aiter.router_topk_gating`` (``aiter/ops/topk.py``), which runs it through
+``try_flydsl_moe_router_topk`` where it takes the call and the GEMM and
+``topk_gating`` elsewhere.
 """
 
 from __future__ import annotations
@@ -174,48 +175,23 @@ def _router_launcher(**kwargs):
     return build_moe_router_topk_module(**kwargs)
 
 
-def flydsl_moe_router_topk(
+def _launch(
     x: torch.Tensor,
     w: torch.Tensor,
     topk: int,
-    correction_bias: torch.Tensor | None = None,
-    need_renorm: bool = True,
-    routed_scaling_factor: float = 1.0,
-    score_func: str = "sigmoid",
-    *,
-    num_valid_rows: torch.Tensor | None = None,
-    topk_weights: torch.Tensor | None = None,
-    topk_ids: torch.Tensor | None = None,
+    correction_bias: torch.Tensor | None,
+    need_renorm: bool,
+    routed_scaling_factor: float,
+    score_func: str,
+    num_valid_rows: torch.Tensor | None,
+    topk_weights: torch.Tensor | None,
+    topk_ids: torch.Tensor | None,
     split_k: int | None = None,
     prefetch: int | None = None,
     waves: int | None = None,
     tile_m: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``topk_gating(topk_weights, topk_ids, tgemm.mm(x, w), correction_bias,
-    need_renorm, routed_scaling_factor, score_func,
-    num_valid_rows=num_valid_rows)`` in one launch: returns ``(topk_weights
-    fp32 [M, topk], topk_ids int32 [M, topk])``, allocated when not given;
-    given outputs may be views whose rows are further apart than topk.
-
-    x is [M, K] and w [E, K], both bfloat16. The logits are summed in fp32 in
-    this kernel's order and rounded to bf16, so near ties may rank otherwise
-    than after ``tgemm.mm``. Raises ValueError where
-    ``flydsl_moe_router_topk_supported`` is False. ``split_k`` / ``prefetch`` /
-    ``waves`` / ``tile_m`` replace the tuned launch (the tuner and op test);
-    then no row is needed."""
-    reason = _unsupported_reason(
-        x,
-        w,
-        topk,
-        correction_bias,
-        score_func,
-        num_valid_rows,
-        topk_weights,
-        topk_ids,
-        tuned=split_k is None,
-    )
-    if reason is not None:
-        raise ValueError(f"flydsl_moe_router_topk: {reason}")
+    """The launch of a call ``_unsupported_reason`` passed."""
     m, k = x.shape
     experts = w.shape[0]
     if split_k is None:
@@ -275,4 +251,97 @@ def flydsl_moe_router_topk(
     return topk_weights, topk_ids
 
 
-__all__ = ["flydsl_moe_router_topk", "flydsl_moe_router_topk_supported"]
+def try_flydsl_moe_router_topk(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    need_renorm: bool,
+    routed_scaling_factor: float,
+    score_func: str,
+    num_valid_rows: torch.Tensor | None,
+) -> bool:
+    """``flydsl_moe_router_topk`` into ``topk_weights`` / ``topk_ids`` where
+    ``flydsl_moe_router_topk_supported``; else nothing, and False."""
+    topk = topk_weights.shape[-1]
+    args = (x, w, topk, correction_bias, score_func, num_valid_rows)
+    if _unsupported_reason(*args, topk_weights, topk_ids, tuned=True) is not None:
+        return False
+    _launch(
+        *args[:4],
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_valid_rows,
+        topk_weights,
+        topk_ids,
+    )
+    return True
+
+
+def flydsl_moe_router_topk(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    topk: int,
+    correction_bias: torch.Tensor | None = None,
+    need_renorm: bool = True,
+    routed_scaling_factor: float = 1.0,
+    score_func: str = "sigmoid",
+    *,
+    num_valid_rows: torch.Tensor | None = None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    split_k: int | None = None,
+    prefetch: int | None = None,
+    waves: int | None = None,
+    tile_m: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``topk_gating(topk_weights, topk_ids, tgemm.mm(x, w), correction_bias,
+    need_renorm, routed_scaling_factor, score_func,
+    num_valid_rows=num_valid_rows)`` in one launch: returns ``(topk_weights
+    fp32 [M, topk], topk_ids int32 [M, topk])``, allocated when not given;
+    given outputs may be views whose rows are further apart than topk.
+
+    x is [M, K] and w [E, K], both bfloat16. The logits are summed in fp32 in
+    this kernel's order and rounded to bf16, so near ties may rank otherwise
+    than after ``tgemm.mm``. Raises ValueError where
+    ``flydsl_moe_router_topk_supported`` is False. ``split_k`` / ``prefetch`` /
+    ``waves`` / ``tile_m`` replace the tuned launch (the tuner and op test);
+    then no row is needed."""
+    reason = _unsupported_reason(
+        x,
+        w,
+        topk,
+        correction_bias,
+        score_func,
+        num_valid_rows,
+        topk_weights,
+        topk_ids,
+        tuned=split_k is None,
+    )
+    if reason is not None:
+        raise ValueError(f"flydsl_moe_router_topk: {reason}")
+    return _launch(
+        x,
+        w,
+        topk,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_valid_rows,
+        topk_weights,
+        topk_ids,
+        split_k,
+        prefetch,
+        waves,
+        tile_m,
+    )
+
+
+__all__ = [
+    "flydsl_moe_router_topk",
+    "flydsl_moe_router_topk_supported",
+    "try_flydsl_moe_router_topk",
+]

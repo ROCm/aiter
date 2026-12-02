@@ -394,6 +394,65 @@ def topk_gating(
 topk_softplus = topk_gating
 
 
+def router_topk_gating(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    x: torch.Tensor,
+    router_weight: torch.Tensor,
+    correction_bias: torch.Tensor | None = None,
+    need_renorm: bool = True,
+    routed_scaling_factor: float = 1.0,
+    score_func: str = "sqrtsoftplus",
+    num_shared_experts: int = 0,
+    num_valid_rows: torch.Tensor | None = None,
+    *,
+    logits_dtype: torch.dtype | None = None,
+) -> None:
+    """An MoE layer's router GEMM and top-k gating: ``topk_gating(topk_weights,
+    topk_indices, tgemm.mm(x, router_weight, otype=logits_dtype), ...)``, the
+    other arguments as ``topk_gating``'s.
+
+    x is [M, K] and router_weight [E, K], E counting the ``num_shared_experts``
+    trailing columns; the logits are ``logits_dtype`` (``x.dtype`` when None).
+    Where a fused kernel takes the call it is one launch (gfx1250:
+    ``aiter.ops.flydsl.moe_front_gfx1250``), summing the logits in its own
+    order, so experts whose selection values nearly tie may rank otherwise.
+    Elsewhere it is the GEMM and ``topk_gating``.
+    """
+    if (
+        num_shared_experts == 0
+        and logits_dtype in (None, x.dtype)
+        and get_gfx_runtime() == "gfx1250"
+    ):
+        from .flydsl.moe_front_gfx1250 import try_flydsl_moe_router_topk
+
+        if try_flydsl_moe_router_topk(
+            topk_weights,
+            topk_indices,
+            x,
+            router_weight,
+            correction_bias,
+            need_renorm,
+            routed_scaling_factor,
+            score_func,
+            num_valid_rows,
+        ):
+            return
+    from ..tuned_gemm import tgemm
+
+    topk_gating(
+        topk_weights,
+        topk_indices,
+        tgemm.mm(x, router_weight, otype=logits_dtype or x.dtype),
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_shared_experts,
+        num_valid_rows,
+    )
+
+
 @compile_ops("module_moe_asm", fc_name="biased_grouped_topk", develop=True)
 def biased_grouped_topk_hip(
     gating_output: torch.Tensor,
