@@ -6,8 +6,9 @@ reference.
 
 The sweep covers the three routing paths: the row and fused-reduce kernels
 (up to ROW_PATH_MAX_TOKENS tokens; fewer on gfx1150 at intermediate sizes
-above 512), the grouped GEMM with a separate top-k sum, and
-GEMM1 with SiLU-and-multiply in its epilogue or as a separate activation.
+above 512 and on gfx1153 there with groups of 128 or more), the grouped GEMM
+with a separate top-k sum, and GEMM1 with SiLU-and-multiply in its epilogue or
+as a separate activation.
 Further cases cover routes without an expert (id -1) and shapes whose operands
 do not fit the LDS of the row or fused-reduce kernels. The workspace starts out
 as NaN, so rows the op does not write show up.
@@ -67,18 +68,20 @@ EDGE_SHAPES = [
 
 def quantize(n_out, n_in, num_experts, group_size, zero_points, device):
     """Random unsigned int4 weights; returns ``(q, scale, zp, dequant)``."""
+    # uint8 and in-place: a 256-expert layer fits a 16 GB APU (gfx1153).
     shape = (num_experts, n_out, n_in)
-    q = torch.randint(0, 16, shape, device=device)
+    q = torch.randint(0, 16, shape, dtype=torch.uint8, device=device)
     groups = (num_experts, n_out, n_in // group_size)
     scale = torch.rand(groups, dtype=torch.float32, device=device) * 0.02 + 0.001
     scale = scale.to(dtypes.bf16)
     if zero_points:
-        zp = torch.randint(0, 16, groups, device=device)
+        zp = torch.randint(0, 16, groups, dtype=torch.uint8, device=device)
     else:
-        zp = torch.full(groups, 8, device=device)
-    dequant = (q - zp.repeat_interleave(group_size, dim=2)).float()
-    dequant *= scale.float().repeat_interleave(group_size, dim=2)
-    return q, scale, (zp if zero_points else None), dequant
+        zp = torch.full(groups, 8, dtype=torch.uint8, device=device)
+    dequant = q.float().view(*groups, group_size)
+    dequant -= zp.unsqueeze(-1)
+    dequant *= scale.float().unsqueeze(-1)
+    return q, scale, (zp if zero_points else None), dequant.view(shape)
 
 
 def run_torch(x, d1, d2, topk_weights, topk_ids, round_gate_up, round_down):
@@ -545,12 +548,16 @@ def main():
             if shape[0] % group_size == 0 and shape[1] % group_size == 0
         ]
         # The row/grouped boundary where it is not at ROW_PATH_MAX_TOKENS
-        # (gfx1150 at intermediate sizes above 512).
+        # (gfx1150 at intermediate sizes above 512). The gfx1153 one, 1 token
+        # with groups of 128, is in the sweep above.
         rows += [
             test_flydsl_moe_w4a16_rdna(tokens, *shape, 32, zp, True, dtype)
             for shape in MODEL_SHAPES
             for tokens in sorted(
-                {_row_path_max_tokens(shape[1]), _row_path_max_tokens(shape[1]) + 1}
+                {
+                    _row_path_max_tokens(shape[1], 32),
+                    _row_path_max_tokens(shape[1], 32) + 1,
+                }
                 - {ROW_PATH_MAX_TOKENS, ROW_PATH_MAX_TOKENS + 1}
             )
             for zp in (False, True)
