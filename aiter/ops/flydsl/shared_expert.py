@@ -131,26 +131,16 @@ class SharedExperts:
         swiglu_limit upper-clamps gate and symmetrically clamps up before SiLU.
         """
         from aiter import dtypes
-        from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
-        )
         from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
-        _, _, k, tm, tn, tk, nb, experts = self.spec(1, occupancy=4)
-        nb = min(nb, k // tk)
-        kernel_name = (
-            f"flydsl_mxfp8_32_bpreshuffle_wmma_t{tm}x{tn}x{tk}_"
-            f"mw2_nw2_nb{nb}_sk1_cm1_cn1"
-        )
-        for expert in range(experts):
-            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+        for expert in range(self.output.shape[0]):
+            gemm_a8w8_blockscale_bpreshuffle(
                 self.x,
                 self.w1[expert],
                 self.x_scale.view(dtypes.fp8_e8m0),
                 self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                self.a2[expert],
-                kernel_name,
-                w_scale_32x32=True,
+                dtype=dtypes.fp8,
+                out=self.a2[expert],
                 y_scale_out=self.a2_scale[expert],
                 gate_up=True,
                 swiglu_limit=swiglu_limit,
