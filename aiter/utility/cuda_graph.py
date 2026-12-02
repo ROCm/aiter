@@ -10,6 +10,14 @@ def capture(fn, repeats: int = 1, warmups: int = 1):
     (allocations, JIT loads, library handles) happens outside the capture, as
     ``torch.cuda.graph`` requires. Raises when ``fn`` cannot be captured, for
     example when it synchronizes with the host.
+
+    ``run_perftest(testGraph=True)`` keeps its own capture on purpose. It
+    captures after its profiled eager loop has already warmed the call, so it
+    takes no warm-up here; it captures ``num_iters`` calls that rotate through
+    argument copies; and it returns the captured run's output for the
+    correctness check. This helper repeats one call and returns only the graph.
+    Sharing it would need an output-returning, no-warm-up variant, and since
+    ``run_perftest`` times every op test, that change is left to its own PR.
     """
     import torch
 
