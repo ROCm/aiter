@@ -309,7 +309,7 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
-### Indexer logits (`fp8_mqa_logits`)
+### Indexer logits (`fp8_mqa_logits`, `pa_mqa_logits_mxfp4`)
 
 | Field            | Type | Description                                                 |
 |------------------|------|-------------------------------------------------------------|
@@ -321,8 +321,13 @@ blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 The DeepSeek-V4 indexer scores the compressed keys. The bench runs one decode
 step: `batch_size` sequences, `tokens_per_seq` queries for each, and
 `seq_len` / `compress_ratio` keys for each (at least `tokens_per_seq`). The tool
-sweeps `seq_len` and does not divide the heads by TP. `fp8_mqa_logits` runs
-FP8 queries and keys. It supports the `time` and `throughput` metrics.
+sweeps `seq_len` and does not divide the heads by TP.
+
+`fp8_mqa_logits` runs FP8 queries and keys. It supports the `time` and
+`throughput` metrics. `pa_mqa_logits_mxfp4` runs MXFP4 queries and a paged
+MXFP4 key cache, as the DeepSeek-V4.1 indexer does. It runs on gfx950 only. It
+supports all three metrics. Its `bandwidth` is the unique bytes moved (keys and
+logits), not the bytes read.
 
 ### Top-k (`topk_router`, `topk_indexer`)
 
