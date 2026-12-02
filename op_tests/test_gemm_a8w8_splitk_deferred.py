@@ -61,6 +61,11 @@ def bitwise_equal(a, b):
     )
 
 
+def claimed(y):
+    """A deferred output and its partials, claimed as its consumer claims them."""
+    return y, splitk_partials(y)
+
+
 def gemm_inputs(m, n, k):
     """fp8 per-token operands, the weight preshuffled as the model stores it, and
     the fp32 reference. Distinct scales per row of x and of the weight."""
@@ -83,9 +88,11 @@ def test_gemm_a8w8_splitk_deferred(m, n, k):
     candidates = {
         "gemm+reduce": lambda: aiter.gemm_a8w8_bpreshuffle(*args),
         "deferred+reduce": lambda: splitk_reduce(deferred_gemm(*args, max_m=MAX_M)),
-        # The GEMM alone, as the model launches it: its partials are left for the
-        # consumer, so the output is finished below, outside the timing.
-        "deferred": lambda: deferred_gemm(*args, max_m=MAX_M),
+        # The GEMM alone, as the model launches it. The consumer's claim (a host
+        # pop, no launch) is inside the timing so that no output stays listed: a
+        # listed one would be evicted, which launches the standalone reduce. The
+        # output is finished below, outside the timing.
+        "deferred": lambda: claimed(deferred_gemm(*args, max_m=MAX_M)),
     }
     flops = 2 * m * n * k
     nbytes = (m * k + n * k) * args[0].element_size() + m * n * base.element_size()
@@ -96,7 +103,8 @@ def test_gemm_a8w8_splitk_deferred(m, n, k):
     }
     for name, fn in candidates.items():
         out, us = run_perftest(fn)
-        out = splitk_reduce(out)  # a finished output is returned as it is
+        # a finished output is returned as it is
+        out = splitk_reduce(*out) if isinstance(out, tuple) else splitk_reduce(out)
         assert bitwise_equal(out, base), f"{name} differs from gemm+reduce {m=} {n=}"
         err = checkAllclose(ref, out.to(dtypes.fp32), rtol=RTOL, atol=ATOL, msg=name)
         assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
