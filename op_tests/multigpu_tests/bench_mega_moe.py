@@ -20,11 +20,12 @@ up past the shared slots of the ranks before them, and every token gets N
 extra columns, weight 1, on its own rank's copies.
 
 ``--fp8_shared_experts N`` instead runs N local MXFP8 shared FFNs through
-``SharedExperts``: S1F gate/up and GEMM2 down, with no extra routing columns.
+``SharedExperts``: S1F gate/up and GEMM2 down, or standalone A8W8 when
+S1F is unavailable, with no extra routing columns.
 Single-layer runs receive prepared local FP8 activations; input quantization
 is outside graph capture and timing. Chained multilayer runs include it because
 each layer's input depends on the preceding output.
-This path requires S1F, fused scatter, and non-persistent GEMM2.
+This path requires fused scatter; fused shared down needs non-persistent GEMM2.
 
 ``-tpr`` accepts one count for all ranks or one count per rank, e.g.
 ``-tpr 64 128 256 512`` on EP4. Every rank allocates the same maximum capacity
@@ -80,6 +81,7 @@ Local FP8 shared experts (DSV4.1 Flash EP4, one layer):
       --acc_verify 1 --profile_table 0
     # Use --fp8_shared_experts 2 to check multiple shared FFNs, and -tpr 65
     # to cover a partial M tile. Set the count to 0 for the routed baseline.
+    # Set AITER_MEGA_S1F=0 to verify the internal standalone A8W8 fallback.
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
@@ -144,6 +146,8 @@ os.environ.setdefault("FLYDSL_GPU_ARCH", get_gfx())
 _PLAN_PREFETCH = os.environ.get("AITER_MEGA_PLAN_PREFETCH", "1") != "0"
 
 QUANT_KEYS = ["a8w4_mxfp4", "a4w4_mxfp4"]
+# Match flydsl_tests/test_flydsl_grouped_gemm.py for the local FP8 FFN.
+_SHARED_LOGITS_DIFF_TOL = 0.01
 # add_data_init_args' --scale-init default. Kept here so main() can tell whether
 # the caller asked for a scale distribution this test cannot honour.
 _DEFAULT_SCALE_INIT = "constant"
@@ -327,45 +331,6 @@ def _fp8_shared_reference(x, weights):
         activations.append(activation)
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
     return torch.stack(activations), torch.stack(outputs)
-
-
-def _bf16_matmul_interval(a, b):
-    """Bound each FP32 dot product, then round its endpoints to BF16.
-
-    gamma_k * sum(abs(a * b)) accounts for cancellation without a batch-wide
-    absolute tolerance. FP64 computes the independent reference and bound.
-    """
-    a, b = a.double(), b.double()
-    ku = a.shape[-1] * 2**-24
-    error = (ku / (1 - ku)) * (a.abs() @ b.abs().t())
-    reference = a @ b.t()
-    return tuple((reference + sign * error).bfloat16().float() for sign in (-1, 1))
-
-
-def _shared_activation_interval(x, w1, scales):
-    """Propagate projection rounding through SiLU, multiply, BF16, and E4M3."""
-    low, high = _bf16_matmul_interval(x, w1)
-    gate_low, gate_high = low[:, 0::2], high[:, 0::2]
-    silu_low = torch.nn.functional.silu(gate_low)
-    silu_high = torch.nn.functional.silu(gate_high)
-    # SiLU has one stationary minimum; checking only endpoints misses it.
-    minimum_at = -1.2784645427610738
-    contains_minimum = (gate_low <= minimum_at) & (gate_high >= minimum_at)
-    lower = torch.where(
-        contains_minimum, -0.2784645427610738, torch.minimum(silu_low, silu_high)
-    )
-    upper = torch.maximum(silu_low, silu_high)
-    products = torch.stack(
-        [gate * up for gate in (lower, upper) for up in (low[:, 1::2], high[:, 1::2])]
-    )
-    lower = products.amin(0).bfloat16().float()
-    upper = products.amax(0).bfloat16().float()
-    # E4M3 round-to-nearest: half an ULP for normals and for subnormals.
-    subnormal_error = torch.exp2(scales.float() - 127).repeat_interleave(32, -1) / 1024
-    return (
-        lower - lower.abs() / 16 - subnormal_error,
-        upper + upper.abs() / 16 + subnormal_error,
-    )
 
 
 def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
@@ -595,12 +560,10 @@ def _rmsnorm(x, eps=1e-6):
 
 
 def _calc_diff(x, y):
-    """1 - cosine similarity (fp64), mirrors test_moe_ep.py::_calc_diff."""
+    """Normalized squared error, matching test_flydsl_grouped_gemm in FP64."""
     x, y = x.double(), y.double()
-    denom = (x * x + y * y).sum()
-    if denom == 0:
-        return 0.0
-    return float(1 - 2 * (x * y).sum() / denom)
+    denom = (x * x + y * y).sum() + 1e-8
+    return float((x - y).square().sum() / denom)
 
 
 # Accuracy budget, measured on gfx1250 (2 ranks, 1024 tok/rank, 7168x3072, E=384,
@@ -978,7 +941,7 @@ class DeviceMoEPipeline:
             self._quantize_shared_input(_rmsnorm(x0))
         self._layer_step(x0, 0)
         weights = tuple(_mxfp8_dequant(q, s, 32) for q, s in self.fp8_shared_weights)
-        activation, _ = _fp8_shared_reference(_rmsnorm(x0), weights)
+        activation, output = _fp8_shared_reference(_rmsnorm(x0), weights)
         input_payload, input_scales = _mxfp8_quant(_rmsnorm(x0))
         errors = checkAllclose(
             _mxfp8_dequant(input_payload, input_scales),
@@ -994,19 +957,25 @@ class DeviceMoEPipeline:
             atol=0,
             msg="local FP8 shared input scales",
         )
-        local_x = _mxfp8_dequant(shared.x, shared.x_scale)
         a2 = _mxfp8_dequant(shared.a2, shared.a2_scale)
-        for expert, w1 in enumerate(weights[0]):
-            lower, upper = _shared_activation_interval(
-                local_x, w1, shared.a2_scale[expert]
-            )
-            errors += checkAllclose(
-                a2[expert].clamp(lower, upper),
-                a2[expert],
-                rtol=0,
-                atol=0,
-                msg=f"local FP8 shared gate/up expert {expert} rounding bound",
-            )
+        expected_a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
+        differences = []
+        for name, actual, expected in (
+            ("gate/up", a2, expected_a2),
+            ("down", shared.output, output),
+        ):
+            for expert in range(actual.shape[0]):
+                difference = _calc_diff(expected[expert], actual[expert])
+                passed = difference < _SHARED_LOGITS_DIFF_TOL
+                errors += int(not passed)
+                differences.append(difference)
+                if not passed:
+                    print(
+                        f"# FP8-SHARED-CHECK rank={self.dist_ctx.rank} "
+                        f"{name} expert={expert}: logits_diff={difference:.6e} "
+                        f">= {_SHARED_LOGITS_DIFF_TOL}",
+                        flush=True,
+                    )
         # Check scale exponents outside BF16 rounding's power-of-two boundary.
         amax = activation.float().reshape(*shared.a2_scale.shape, 32).abs().amax(-1)
         amax = amax.clamp_min(1e-10)
@@ -1020,21 +989,15 @@ class DeviceMoEPipeline:
             atol=0,
             msg="local FP8 shared activation scales",
         )
-        for expert, (a, w) in enumerate(zip(a2, weights[1])):
-            lower, upper = _bf16_matmul_interval(a, w)
-            actual = shared.output[expert].float()
-            errors += checkAllclose(
-                actual.clamp(lower, upper),
-                actual,
-                rtol=0,
-                atol=0,
-                msg=f"local FP8 shared down expert {expert} rounding bound",
-            )
         failures = self.dist_ctx.allreduce_sum(int(errors != 0))
         if failures:
             raise AssertionError(f"FP8 shared checks failed on {failures} ranks")
         if self.dist_ctx.rank == 0:
-            print("# FP8-SHARED-CHECK PASS", flush=True)
+            print(
+                f"# FP8-SHARED-CHECK PASS (rank0 max logits_diff="
+                f"{max(differences):.6e}, gate<{_SHARED_LOGITS_DIFF_TOL})",
+                flush=True,
+            )
 
     def _pipeline(self, x0):
         x = x0
@@ -1934,7 +1897,7 @@ def _parse_args():
         "--fp8_shared_experts",
         type=int,
         default=0,
-        help="local MXFP8 shared FFNs through S1F gate/up and GEMM2 down; "
+        help="local MXFP8 shared FFNs fused into S1F/GEMM2 or standalone A8W8; "
         "bypasses dispatch; single-layer input FP8 quantization is outside timing",
     )
     p.add_argument(
@@ -2057,15 +2020,11 @@ def _parse_args():
         if args.hidden <= 0 or args.hidden % 256 or args.inter <= 0 or args.inter % 128:
             p.error("local FP8 shared experts need positive H/I multiples of 256/128")
         if (
-            args.stage1_fused != "true"
-            or args.stage2_fused != "true"
+            args.stage2_fused != "true"
             or args.quant_type != "a4w4_mxfp4"
             or args.dispatch_wire not in ("auto", "fp4")
-            or os.environ.get("AITER_MEGA_S1F", "1") == "0"
         ):
-            p.error(
-                "local FP8 shared experts require S1F with fused stages and FP4 dispatch"
-            )
+            p.error("local FP8 shared experts require fused scatter and FP4 dispatch")
         workers = os.environ.get(
             "AITER_FLYDSL_PERSISTENT_WORKERS2",
             os.environ.get("AITER_FLYDSL_PERSISTENT_WORKERS", "0"),

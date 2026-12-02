@@ -364,15 +364,17 @@ class MegaMoEGfx1250:
 
         ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
         down alongside GEMM2, then adds each shared output in combine.
-        It requires S1F and fused scatter; pass neither shared_add nor
+        It requires fused scatter; pass neither shared_add nor
         shared_ready. Its input/scales describe the local hidden_states in
-        original token order and bypass dispatch. Shared down uses the
+        original token order and bypass dispatch. Fused shared down uses the
         non-persistent, k_waves=1 GEMM2 path. Shared experts use the same S1F
         eligibility as routed-only execution, without a separate token limit.
         Shared tiles follow the routed configuration selected by that common
         receive bound; local shared input M only determines the local work size.
-        If S1F is unavailable, compute shared experts separately and pass
-        their output via ``shared_add`` instead.
+        If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
+        before combine, using the same prepared inputs and output buffers.
+        A positive swiglu_limit also uses standalone shared computation:
+        the fused shared epilogue currently implements unclamped SiLU only.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -406,15 +408,15 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
+        fuse_shared = s1f and self.recipe.compute.swiglu_limit == 0
         if shared_experts is not None:
             if (
-                not s1f
-                or not getattr(ep._combine, "adds_shared", False)
+                not getattr(ep._combine, "adds_shared", False)
                 or shared_add is not None
                 or shared_ready is not None
             ):
                 raise ValueError(
-                    "shared_experts requires S1F + fused scatter without shared_add/ready"
+                    "shared_experts requires fused scatter without shared_add/ready"
                 )
             if (
                 shared_experts.x.shape != hidden_states.shape
@@ -439,7 +441,9 @@ class MegaMoEGfx1250:
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
             hooked = dataclasses.replace(
-                target.scatter, stage1_gemm1=hook, shared_experts=shared_experts
+                target.scatter,
+                stage1_gemm1=hook,
+                shared_experts=shared_experts if fuse_shared else None,
             )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
@@ -460,6 +464,8 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
+        if shared_experts is not None and not fuse_shared:
+            shared_experts.forward(self.recipe.compute.swiglu_limit)
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (

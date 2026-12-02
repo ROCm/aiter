@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Prepared local MXFP8 shared experts for the gfx1250 S1F pipeline."""
+"""Prepared local MXFP8 shared experts for gfx1250 MoE."""
 
 import torch
 
@@ -73,6 +73,7 @@ class SharedExperts:
                 raise ValueError(
                     f"shared tensor must be contiguous {dtype} {shape} on {x.device}"
                 )
+        self._fallback_buffers = None
         self.x, self.x_scale = x, x_scale
         self.w1, self.w1_scale = w1, w1_scale
         self.w2, self.w2_scale = w2, w2_scale
@@ -122,3 +123,52 @@ class SharedExperts:
             self.w2_scale,
             self.output,
         )
+
+    def forward(self, swiglu_limit: float = 0.0) -> torch.Tensor:
+        """Run ATOM's shared FFN flow with AITER's public ops.
+
+        MoE uses this when S1F is unavailable. Prepared FP8 inputs bypass
+        dispatch; only the SiLU intermediate is quantized here. Scratch is
+        allocated on the first fallback and reused across experts and calls.
+        A positive swiglu_limit upper-clamps gate and symmetrically clamps up.
+        """
+        from aiter import dtypes
+        from aiter.ops.activation import silu_and_mul
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+        from aiter.ops.quant import dynamic_per_group_scaled_quant
+
+        experts, m, inter = self.a2.shape
+        if self._fallback_buffers is None:
+            self._fallback_buffers = (
+                torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=self.x.device),
+                torch.empty((m, 2, inter), dtype=torch.bfloat16, device=self.x.device),
+                torch.empty((m, inter), dtype=torch.bfloat16, device=self.x.device),
+            )
+        gate_up, separated, activation = self._fallback_buffers
+        for expert in range(experts):
+            gemm_a8w8_blockscale_bpreshuffle(
+                self.x,
+                self.w1[expert],
+                self.x_scale.view(dtypes.fp8_e8m0),
+                self.w1_scale[expert].view(dtypes.fp8_e8m0),
+                out=gate_up,
+            )
+            # Fused shared weights interleave individual gate/up rows; the
+            # public activation op expects all gates followed by all ups.
+            separated.copy_(gate_up.view(m, inter, 2).transpose(1, 2))
+            silu_and_mul(activation, separated.view(m, 2 * inter), swiglu_limit)
+            dynamic_per_group_scaled_quant(
+                self.a2[expert],
+                activation,
+                self.a2_scale[expert],
+                32,
+                shuffle_scale=False,
+            )
+            gemm_a8w8_blockscale_bpreshuffle(
+                self.a2[expert],
+                self.w2[expert],
+                self.a2_scale[expert].view(dtypes.fp8_e8m0),
+                self.w2_scale[expert].view(dtypes.fp8_e8m0),
+                out=self.output[expert],
+            )
+        return self.output

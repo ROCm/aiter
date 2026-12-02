@@ -569,9 +569,14 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
             f"K%{tile_k}==0 (or a 32x32 w_scale for a ragged K), got N={n}, K={k}"
         )
     k_tiles = -(-k // tile_k)
-    if k_tiles < cfg["num_buffers"]:
+    # Match kernel_fits_shape: nb2 can run K=128 entirely in the drain
+    # after its one-tile prologue, without entering the steady-state loop.
+    min_k_tiles = (
+        1 if cfg["num_buffers"] == 2 and k == tile_k == 128 else cfg["num_buffers"]
+    )
+    if k_tiles < min_k_tiles:
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs >= {cfg['num_buffers']} K-tiles, "
+            f"[FlyDSL gfx1250 bmm] {name!r} needs >= {min_k_tiles} K-tiles, "
             f"got {k_tiles}"
         )
     if m == 0:
