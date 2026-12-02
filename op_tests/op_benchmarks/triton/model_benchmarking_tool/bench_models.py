@@ -71,6 +71,9 @@ from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
 from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
     main as bench_gemm_afp4wfp4_main,
 )
+from op_tests.op_benchmarks.triton.bench_gemm_afp8wfp8 import (
+    main as bench_gemm_afp8wfp8_main,
+)
 from op_tests.op_benchmarks.triton.bench_kda import main as bench_kda_main
 from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
 from op_tests.op_benchmarks.triton.bench_mhc_dsv4 import main as bench_mhc_dsv4_main
@@ -110,6 +113,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "gemm_a8w8_per_token_scale": bench_gemm_a8w8_per_token_scale_main,
     "gemm_a8w8_blockscale": bench_gemm_a8w8_blockscale_main,
     "gemm_afp4wfp4": bench_gemm_afp4wfp4_main,
+    "gemm_afp8wfp8": bench_gemm_afp8wfp8_main,
     "batched_gemm_a8w8": bench_batched_gemm_a8w8_main,
     "batched_gemm_afp4wfp4": bench_batched_gemm_afp4wfp4_main,
     "batched_gemm_a16wfp4": bench_batched_gemm_a16wfp4_main,
@@ -334,6 +338,32 @@ class GemmKernelHandler(KernelHandler):
             "gemm_layout": self._gemm_layout,
             self._metric: bench_result,
         }
+
+
+# gemm_afp8wfp8 runs the 32x32 weight scales and the 1x32 activation scales
+# of DeepSeek-V4.1. It needs K to be a multiple of 32 after the TP split.
+GEMM_AFP8WFP8_SCALE_ARGS = (
+    "--w-scale-group-size 32 32 --x-scale-group-size 32 --dtype bf16"
+)
+GEMM_AFP8WFP8_K_MULTIPLE = 32
+
+
+class GemmAfp8Wfp8KernelHandler(GemmKernelHandler):
+    """Handler for the FP8 GEMM with compact 32x32 scales."""
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        if self._gemm_layout != "TN":
+            return f"the bench supports only the TN layout, not {self._gemm_layout}"
+        k = int(shape["K"])
+        if k % GEMM_AFP8WFP8_K_MULTIPLE:
+            return (
+                f"the bench needs K to be a multiple of {GEMM_AFP8WFP8_K_MULTIPLE}; "
+                f"this shape has K={k} at TP={self._tp}"
+            )
+        return None
+
+    def build_args(self) -> str:
+        return f"{super().build_args()} {GEMM_AFP8WFP8_SCALE_ARGS}"
 
 
 # MoE benchmarks print one line per batch. Each layer group is
@@ -1082,6 +1112,7 @@ class UnifiedAttnKernelHandler(KernelHandler):
 
 _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: "moe" in k, MoeKernelHandler),
+    (lambda k: k == "gemm_afp8wfp8", GemmAfp8Wfp8KernelHandler),
     (lambda k: "gemm" in k and "moe" not in k, GemmKernelHandler),
     (lambda k: k == "rmsnorm", RmsnormKernelHandler),
     (lambda k: k == "fused_rms_mxfp4_quant", FusedRmsMxfp4QuantKernelHandler),
@@ -1280,6 +1311,10 @@ def run_benchmarks(
                 print(
                     f"moe_op_gemm_a8w8 is not verified on this device. Skipping {kernel}."
                 )
+                continue
+
+            if kernel == "gemm_afp8wfp8" and not arch_info.is_fp8_avail():
+                print(f"FP8 is not supported on this device. Skipping {kernel}.")
                 continue
 
             # bench_mla_decode.py hardcodes the DeepSeek-V3 MLA dimensions and

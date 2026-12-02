@@ -44,6 +44,11 @@ vLLM runs the CSA compressor and the indexer compressor as one GEMM
 (N = 2048 + 512). The HCA compressor has N = 1024. vLLM writes FP32 output,
 but the bench writes BF16.
 
+`gemm_afp8wfp8` uses the same fields. It runs FP8 activations with 1x32 scales
+and FP8 weights with 32x32 scales (DeepSeek-V4.1). It outputs BF16. It needs
+the TN layout and a K that is a multiple of 32 after the TP split. DeepSeek-V4
+Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
 
 | Field     | Type   | Description |
