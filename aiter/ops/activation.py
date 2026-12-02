@@ -45,8 +45,9 @@ def silu_and_mul_mxfp8(
     """``silu_and_mul`` with a group-32 MXFP8 output, in one launch.
 
     ``input`` ``[..., 2 * d]`` BF16 (``[gate | up]``, ``d`` a multiple of 32),
-    ``out`` ``[..., d]`` FP8 E4M3 and ``scale`` ``[..., d / 32]`` E8M0 passed as
-    a ``torch.uint8`` view, all contiguous; scales are row-major. The product is
+    ``out`` ``[..., d]`` FP8 E4M3 and ``scale`` ``[..., d / 32]`` E8M0
+    (``float8_e8m0fnu``, or ``uint8`` holding the E8M0 bytes), all contiguous on
+    one GPU; scales are row-major. The product is
     rounded to BF16 as ``silu_and_mul`` does and quantized from those BF16
     values (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE), so the
     result is bit for bit ``silu_and_mul`` followed by that quant. Unlike

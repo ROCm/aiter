@@ -1551,27 +1551,34 @@ void silu_and_mul(const aiter_tensor_t& out,   // [..., d]
 // (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE).
 void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
                         const aiter_tensor_t& input, // [..., 2 * d] bf16
-                        const aiter_tensor_t& scale, // [..., d / 32] e8m0 bytes
+                        const aiter_tensor_t& scale, // [..., d / 32] e8m0 or u8
                         float limit)
 {
     aiter_detail::AiterThrowGuard throw_guard;
-    AITER_CHECK(get_gpu_arch() == "gfx950", "silu_and_mul_mxfp8 requires gfx950");
+    // Cached: get_gpu_arch() re-queries the driver on every call.
+    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
+    AITER_CHECK(is_gfx950, "silu_and_mul_mxfp8 requires gfx950");
     AITER_CHECK(limit >= 0.0f, "silu_and_mul_mxfp8: limit must be >= 0");
+    AITER_CHECK(input.is_gpu() && out.is_gpu() && scale.is_gpu(),
+                "silu_and_mul_mxfp8: all tensors must be on a GPU");
+    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
+                "silu_and_mul_mxfp8: tensors must be on the same device");
     AITER_CHECK(input.dtype() == AITER_DTYPE_bf16, "silu_and_mul_mxfp8: input must be BF16");
     AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, "silu_and_mul_mxfp8: out must be FP8");
-    AITER_CHECK(scale.element_size() == 1, "silu_and_mul_mxfp8: scale must be one byte a group");
+    AITER_CHECK(scale.dtype() == AITER_DTYPE_fp8_e8m0 || scale.dtype() == AITER_DTYPE_u8,
+                "silu_and_mul_mxfp8: scale dtype must be fp8_e8m0 or u8");
     AITER_CHECK(input.dim() >= 1 && input.size(-1) > 0 && input.size(-1) % 64 == 0,
                 "silu_and_mul_mxfp8: input last dim must be 2 * d with d a multiple of 32");
     AITER_CHECK(input.is_contiguous() && out.is_contiguous() && scale.is_contiguous(),
                 "silu_and_mul_mxfp8: tensors must be contiguous");
     const int d              = input.size(-1) / 2;
     const int64_t num_tokens = input.numel() / input.size(-1);
-    AITER_CHECK(static_cast<int64_t>(out.numel()) == num_tokens * d,
+    AITER_CHECK(out.dim() >= 1 && out.size(-1) == d &&
+                    static_cast<int64_t>(out.numel()) == num_tokens * d,
                 "silu_and_mul_mxfp8: out must be [..., d]");
-    AITER_CHECK(static_cast<int64_t>(scale.numel()) == num_tokens * (d / 32),
+    AITER_CHECK(scale.dim() >= 1 && scale.size(-1) == d / 32 &&
+                    static_cast<int64_t>(scale.numel()) == num_tokens * (d / 32),
                 "silu_and_mul_mxfp8: scale must be [..., d / 32]");
-    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
-                "silu_and_mul_mxfp8: tensors must be on the same device");
     if(num_tokens == 0)
         return;
     // vec_size 8 always (a lane quad owns a group of 32); the wave count is

@@ -81,14 +81,12 @@ def reference(c: torch.Tensor, limit: float):
     return ref_mxfp8(mid)
 
 
-def silu_and_mul_mxfp8(c: torch.Tensor, limit: float = 0.0, out=None, scale=None):
+def silu_and_mul_mxfp8(c: torch.Tensor, limit: float = 0.0):
     d = c.shape[-1] // 2
     lead = c.shape[:-1]
-    if out is None:
-        out = torch.empty((*lead, d), dtype=dtypes.fp8, device=c.device)
-    if scale is None:
-        scale = torch.empty((*lead, d // 32), dtype=dtypes.fp8_e8m0, device=c.device)
-    aiter.silu_and_mul_mxfp8(out, c, scale.view(torch.uint8), limit)
+    out = torch.empty((*lead, d), dtype=dtypes.fp8, device=c.device)
+    scale = torch.empty((*lead, d // 32), dtype=dtypes.fp8_e8m0, device=c.device)
+    aiter.silu_and_mul_mxfp8(out, c, scale, limit)
     return out, scale
 
 
@@ -131,20 +129,42 @@ def test_silu_and_mul_mxfp8_bitwise(rows, d, limit):
 
 
 def test_silu_and_mul_mxfp8_leading_dims_and_out():
+    # Caller-owned outputs with leading dims, filled with a sentinel first so
+    # the comparison also shows every byte was written. The scale goes in once
+    # as float8_e8m0fnu and once as a uint8 view of the same bytes.
     c = gen(24, 2304, 7, 10.0)
     rq, rs = reference(c, 10.0)
-    q = torch.empty((2, 12, 2304), dtype=dtypes.fp8, device="cuda")
-    s = torch.empty((2, 12, 72), dtype=dtypes.fp8_e8m0, device="cuda")
-    q2, s2 = silu_and_mul_mxfp8(c.view(2, 12, 4608), 10.0, out=q, scale=s)
-    assert q2.data_ptr() == q.data_ptr() and s2.data_ptr() == s.data_ptr()
-    assert torch.equal(q.view(24, 2304).view(torch.uint8), rq.view(torch.uint8))
-    assert torch.equal(s.view(24, 72).view(torch.uint8), rs)
+    for scale_dtype in (dtypes.fp8_e8m0, torch.uint8):
+        q = torch.full((2, 12, 2304), 0x7F, dtype=torch.uint8, device="cuda")
+        s = torch.full((2, 12, 72), 0xFF, dtype=torch.uint8, device="cuda")
+        sv = s if scale_dtype == torch.uint8 else s.view(scale_dtype)
+        aiter.silu_and_mul_mxfp8(q.view(dtypes.fp8), c.view(2, 12, 4608), sv, 10.0)
+        assert torch.equal(q.view(24, 2304), rq.view(torch.uint8))
+        assert torch.equal(s.view(24, 72), rs)
 
 
 def test_silu_and_mul_mxfp8_rejects_bad_width():
     # d = 48 is not a multiple of 32: the op refuses it instead of launching.
     with pytest.raises(RuntimeError, match="multiple of 32"):
         silu_and_mul_mxfp8(torch.zeros(4, 96, dtype=torch.bfloat16, device="cuda"))
+
+
+def test_silu_and_mul_mxfp8_rejects_bad_args():
+    # Every case below has the right element counts, so only the dtype,
+    # last-dim and device checks stand between it and a launch.
+    c = torch.zeros(4, 128, dtype=torch.bfloat16, device="cuda")
+    q = torch.empty(4, 64, dtype=dtypes.fp8, device="cuda")
+    s = torch.empty(4, 2, dtype=dtypes.fp8_e8m0, device="cuda")
+    bad = [
+        ((q, c, torch.empty(4, 2, dtype=dtypes.fp8, device="cuda")), "scale dtype"),
+        ((q, c, torch.empty(4, 2, dtype=torch.int8, device="cuda")), "scale dtype"),
+        ((q, c, torch.empty(2, 4, dtype=dtypes.fp8_e8m0, device="cuda")), "scale must"),
+        ((torch.empty(64, 4, dtype=dtypes.fp8, device="cuda"), c, s), "out must"),
+        ((q.cpu(), c.cpu(), s.cpu()), "on a GPU"),
+    ]
+    for args, msg in bad:
+        with pytest.raises(RuntimeError, match=msg):
+            aiter.silu_and_mul_mxfp8(*args, 0.0)
 
 
 if __name__ == "__main__":
@@ -157,6 +177,7 @@ if __name__ == "__main__":
         sys.exit(0)
     test_silu_and_mul_mxfp8_leading_dims_and_out()
     test_silu_and_mul_mxfp8_rejects_bad_width()
+    test_silu_and_mul_mxfp8_rejects_bad_args()
     bad = total = 0
     for limit in LIMITS:
         for d in args.d:
