@@ -35,6 +35,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 
 from .dpp_utils import update_dpp_i32
@@ -158,6 +159,15 @@ def _dpp_f32(x, ctrl):
     return fx.Int32(update_dpp_i32(fx.Int32(0), xi, ctrl)).bitcast(fx.Float32)
 
 
+def _dpp_f32_bc(x, ctrl):
+    """``_dpp_f32`` with ``bound_ctrl`` and a poison ``old``: the same values,
+    without a zeroed destination register before every move."""
+    xi = fx.Float32(x).bitcast(fx.Int32).ir_value()
+    old = _llvm.mlir_poison(xi.type)
+    moved = fx.rocdl.update_dpp(fx.Int32.ir_type, old, xi, ctrl, 0xF, 0xF, True)
+    return fx.Int32(moved).bitcast(fx.Float32)
+
+
 def _vflat(tensor, base, n):
     """Element view of ``tensor`` from ``base`` addressed in groups of ``n``."""
     it = fx.add_offset(
@@ -206,6 +216,8 @@ def _row_ld(view_n, row, c0, rv, num):
     out = []
     for m in range_constexpr(NE // n):
         out += ldg_n(view_n, row + c0 + m * n, n, num)
+    if rv is None:
+        return out
     return [_sel(rv, x, _zero()) for x in out]
 
 
@@ -1189,6 +1201,7 @@ def compile_intra16(
     g_dtype: torch.dtype = torch.float32,
     has_bias: bool = False,
     wave_local: bool = True,
+    lean: bool = True,
 ):
     """``compile_intra(..., compact=True, rsolve=3)`` for the ``lower_bound``
     gate, with each 16-token tile on one wave.
@@ -1210,8 +1223,15 @@ def compile_intra16(
     A wave's LDS (its staged rows, its L_II) is its own, and a wave's LDS
     accesses complete in order: ``wave_local`` drops the workgroup barriers
     and stages qg / kg / w one after another in one buffer per wave.
+
+    ``lean`` gives the same outputs with fewer instructions: the DPP moves
+    use ``bound_ctrl`` instead of a zeroed ``old``, and rows past the chunk
+    load row 0 without zeroing q / k. Their own outputs are never stored, and
+    a valid row's Aqk / L entries and solve read only valid rows; their gate
+    is still zeroed, which keeps the tile's total exact.
     """
     NO = 1 if wave_local else 3  # staged outputs per wave
+    dpp = _dpp_f32_bc if lean else _dpp_f32
     QN = _num(qk_dtype)
     BN = _num(beta_dtype)
     GN = _num(g_dtype)
@@ -1270,13 +1290,14 @@ def compile_intra16(
             hk = hb * K
             row = rc * (H * K)
             c0 = l4 * NE
-            q_r = _row_ld(_vflat(q, hk, 128 // _bits(QN)), row, c0, rv, QN)
-            k_r = _row_ld(_vflat(k, hk, 128 // _bits(QN)), row, c0, rv, QN)
-            g_r = _row_ld(_vflat(g, hk, 128 // _bits(GN)), row, c0, rv, GN)
+            lrv = None if lean else rv
+            q_r = _row_ld(_vflat(q, hk, 128 // _bits(QN)), row, c0, lrv, QN)
+            k_r = _row_ld(_vflat(k, hk, 128 // _bits(QN)), row, c0, lrv, QN)
+            g_r = _row_ld(_vflat(g, hk, 128 // _bits(GN)), row, c0, lrv, GN)
             a = fx.exp(ldg(_flat(A_log, None), h, F32))
             bias = [_zero()] * NE
             if const_expr(has_bias):
-                bias = _row_ld(_vflat(dt_bias, fx.Int64(0), 4), h * K, c0, rv, F32)
+                bias = _row_ld(_vflat(dt_bias, fx.Int64(0), 4), h * K, c0, lrv, F32)
             g_r = [
                 _sel(rv, lower_bound * _sigmoid(a * (g_r[e] + bias[e])), _zero())
                 for e in range_constexpr(NE)
@@ -1296,7 +1317,7 @@ def compile_intra16(
             for e in range_constexpr(NE):
                 x = g_r[e] * _RCP_LN2
                 for sh in range_constexpr(4):
-                    x = x + _dpp_f32(x, _DPP_ROW_SHR | (1 << sh))
+                    x = x + dpp(x, _DPP_ROW_SHR | (1 << sh))
                 x_r.append(x)
             if r == _min(wave * 16 + 15, nvalid - 1):
                 _row_st(_vflat(gc, hk, 4), r * (H * K), c0, x_r, F32)
@@ -1342,7 +1363,7 @@ def compile_intra16(
                         )
 
             def row_of(e, src):
-                return _dpp_f32(x_r[e], _DPP_ROW_SHARE | src)
+                return dpp(x_r[e], _DPP_ROW_SHARE | src)
 
             outs = (
                 (qg, lambda e: q_r[e] * _exp2(x_r[e])),
