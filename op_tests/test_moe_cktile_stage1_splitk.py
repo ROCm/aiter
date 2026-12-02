@@ -336,12 +336,8 @@ def test_bf16_swiglu_cktile_stage1_rejects_partial_k_tile():
         benchmark_fused_moe(384, 4, 2, 4, ActivationType.Swiglu)
 
 
-# (inter_dim, intermediate_pad, w2_channels). 512/128 is MiniMax-M3.1-Flash at
-# TP8 (inter 384 stored as 512). A 2 * intermediate_pad trim cuts the up rows of
-# channels [inter_dim - 2 * pad, inter_dim - pad): all real channels at 256/128,
-# channels 256..383 at 512/128. The probe passes only those channels to w2.
-# Pads of 64 and 192 trim a partial 128-row N tile, which the old 2x formula
-# (always a multiple of 128) never produced.
+# 512/128 is MiniMax-M3.1-Flash TP8; pads 64 and 192 end the trim inside an N tile.
+# The probe passes w2 only the channels a 2x trim drops.
 _PADDED_INTER_CASES = [
     (256, 128, None),
     (512, 128, None),
