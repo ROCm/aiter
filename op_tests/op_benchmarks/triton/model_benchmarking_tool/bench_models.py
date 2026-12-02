@@ -102,6 +102,7 @@ from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
+from op_tests.op_benchmarks.triton.bench_topk import main as bench_topk_main
 from op_tests.op_benchmarks.triton.bench_unified_attention import DEFAULT_BLOCK_SIZE
 from op_tests.op_benchmarks.triton.bench_unified_attention import (
     main as bench_unified_attention_main,
@@ -147,6 +148,11 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "sparse_mqa": bench_pa_decode_sparse_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
+    # Only the top-k part of the router and of the indexer. Router: top-k of the
+    # expert scores. It has no sigmoid or sqrtsoftplus, bias or renorm.
+    # Indexer: top-k of the scores of the compressed keys.
+    "topk_router": bench_topk_main,
+    "topk_indexer": bench_topk_main,
 }
 
 # Shape dicts from model_shapes.json (int, str values)
@@ -177,6 +183,8 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
 KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
+    "topk_router": ("time",),
+    "topk_indexer": ("time",),
 }
 
 # Decode kernels that use batch_size as token concurrency and take their
@@ -821,6 +829,53 @@ class SparseMqaKernelHandler(KernelHandler):
         }
 
 
+class TopkKernelHandler(KernelHandler):
+    """Handler for the top-k of the MoE router and of the DeepSeek-V4 indexer.
+
+    Router: M rows (tokens) of N expert scores. Indexer: one row for each
+    sequence, with seq_len // compress_ratio candidates (a decode step).
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        # Both layers are replicated on each rank.
+        return [shape.copy() for shape in shapes]
+
+    def _dims(self) -> tuple[int, int, int]:
+        """Return the rows, the candidates and the top-k of the bench."""
+        shape = self._shape
+        topk = int(shape["topk"])
+        if self._kernel == "topk_router":
+            return self._M, int(shape["N"]), topk
+        n = max(self._seq_len // int(shape["compress_ratio"]), 1)
+        # The indexer cannot select more keys than it has.
+        return self._batch_size, n, min(topk, n)
+
+    def build_args(self) -> str:
+        rows, n, topk = self._dims()
+        return f"--shape {rows} {n} --topk {topk} --metric {self._metric}"
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "topk")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        rows, n, topk = self._dims()
+        row: ResultRow = {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": None,
+            "seq_len": None,
+            "M": rows,
+            "N": n,
+            "topk": topk,
+        }
+        if self._kernel == "topk_indexer":
+            row["batch_size"] = self._batch_size
+            row["seq_len"] = self._seq_len
+            row["compress_ratio"] = int(self._shape["compress_ratio"])
+        row[self._metric] = bench_result
+        return row
+
+
 class MhcKernelHandler(KernelHandler):
     """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
 
@@ -1188,6 +1243,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
+    (lambda k: k.startswith("topk_"), TopkKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),

@@ -281,6 +281,30 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
+### Top-k (`topk_router`, `topk_indexer`)
+
+Both kernels run `bench_topk.py`. They time only the top-k, in FP32. The
+tool does not shard them, and skips the `throughput` and `bandwidth` metrics.
+
+`topk_router` selects the experts of each token. It does not include the
+router activation (sigmoid or `sqrtsoftplus`), the bias, or the renorm. The
+bench runs M = `batch_size` x `seq_len` rows.
+
+| Field  | Type | Description             |
+|--------|------|-------------------------|
+| `N`    | int  | Number of experts.      |
+| `topk` | int  | Experts for each token. |
+
+`topk_indexer` selects the compressed keys of the DeepSeek-V4 indexer. The
+bench runs one row for each sequence (a decode step) with `seq_len` /
+`compress_ratio` candidates, and sweeps `seq_len`. It selects at most as many
+keys as it has candidates. It does not include the indexer scores.
+
+| Field            | Type | Description                                |
+|------------------|------|--------------------------------------------|
+| `compress_ratio` | int  | Context length divided by compressed keys. |
+| `topk`           | int  | Keys to select (`index_topk`).             |
+
 ## Example
 
 ```json
