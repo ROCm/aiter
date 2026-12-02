@@ -2777,3 +2777,43 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     )
     assert not new[live].isnan().any()
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
+
+
+def test_gfx1201_kv_split_asymmetric_v192_keeps_at_least_two_segments():
+    from types import SimpleNamespace
+
+    from aiter.ops.triton.utils import unified_attention_utils as uau
+
+    uau._get_unified_attention_config_cached.cache_clear()
+    try:
+        # B=16, Hq=16, Hkv=4, QK=256, V=192, ctx=1024 on 64-CU gfx1201:
+        # NUM_SEGMENTS must stay >= 2 so 3D attention writes padded segm_output
+        # rather than writing V=256-strided rows directly into V=192 `out`.
+        params = SimpleNamespace(
+            head_size=256,
+            head_size_v=192,
+            max_seqlen_q=1,
+            max_seqlen_k=1024,
+            sliding_window=0,
+            shuffled_kv_cache=False,
+            q_dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            v_cache_dtype=torch.bfloat16,
+            block_size=64,
+            num_sms=64,
+            num_2d_prgms=64,
+            num_seqs=16,
+            num_queries_per_kv=4,
+        )
+        kv_cfg = uau.get_unified_attention_config(
+            "kv_split", params, backend="triton", arch="gfx1201"
+        )
+        assert kv_cfg["NUM_SEGMENTS"] >= 2
+        # Verify short prefill (Q=4) does NOT match decode-only Q_LEQ_1 4-warp entry
+        prefill_params = SimpleNamespace(**{**params.__dict__, "max_seqlen_q": 4})
+        prefill_cfg = uau.get_unified_attention_config(
+            "attn_3d", prefill_params, backend="triton", arch="gfx1201"
+        )
+        assert prefill_cfg["num_warps"] == 2
+    finally:
+        uau._get_unified_attention_config_cached.cache_clear()

@@ -8,6 +8,7 @@
     ],
     "attn_3d": [
       "D",
+      "Q",
       "DT"
     ],
     "kv_split": [
@@ -176,7 +177,7 @@
       "num_stages": 2,
       "waves_per_eu": 2
     },
-    "D_LEQ_256.DT_any_bf16": {
+    "D_LEQ_256.Q_LEQ_1.DT_any_bf16": {
       "BLOCK_M": 16,
       "num_warps": 4,
       "num_stages": 2,
@@ -195,7 +196,7 @@
   },
   "kv_split": {
     "D_LEQ_256.DT_any_bf16": {
-      "MIN_SEGMENTS": 1,
+      "MIN_SEGMENTS": 2,
       "SEGMENTS_PER_CU": 1,
       "MAX_SEGMENTS": 16,
       "SEGMENT_TILE_MAX": 32,
