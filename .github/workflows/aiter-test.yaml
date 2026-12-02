@@ -188,9 +188,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - python_version: "3.10"
-            docker_image: ${{ needs.ci_config.outputs.pytorch_py310_image }}
-            build_enabled: ${{ github.ref == 'refs/heads/main' }}
           - python_version: "3.12"
             docker_image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
             build_enabled: true
@@ -354,14 +351,20 @@ jobs:
 
           wheel = wheels[0]
           with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
               kernels = sorted(
-                  name for name in zf.namelist()
+                  name for name in names
                   if name.startswith("aiter/jit/") and name.endswith(".so")
               )
 
           print("=== Prebuilt kernel validation ===")
           print(f"Wheel: {wheel}")
           print(f"Prebuilt kernel .so files: {len(kernels)}")
+          fly = "aiter/jit/flydsl_cache/"
+          jit = [n for n in names if n.startswith(fly) and n.endswith(".pkl")]
+          aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
+          print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
+          print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
           for kernel in kernels:
               print(kernel)
 
@@ -1006,13 +1009,15 @@ jobs:
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
 
-          # Source imports discover FlyDSL AOT entries under their own jit dir.
-          # Reuse the wheel's cache instead of JIT-compiling the CSV sweep again.
+          # Source imports discover the FlyDSL cache under their own jit dir:
+          # JIT artifacts (<kernel>/*.pkl) and export_to_c AOT entries
+          # (aot/<fingerprint>/<cache>/*.o). Reuse the wheel's cache instead of
+          # compiling the CSV sweep again.
           installed_cache = installed_jit / "flydsl_cache"
           workspace_cache = workspace_jit / "flydsl_cache"
           if installed_cache.is_dir() and not workspace_cache.exists():
               workspace_cache.symlink_to(installed_cache, target_is_directory=True)
-              print(f"Linked FlyDSL AOT cache from {installed_cache} to {workspace_cache}")
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
 
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
@@ -1310,6 +1315,7 @@ jobs:
         run: |
           set -euo pipefail
           if docker exec \
+            -e AITER_GPU_VISIBILITY_CHECK_XGMI=1 \
             -w /workspace \
             aiter_test \
             bash -lc './.github/scripts/aiter_gpu_visibility_check.sh'; then
@@ -1417,6 +1423,13 @@ jobs:
           workspace_jit.mkdir(parents=True, exist_ok=True)
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
+
+          # The FlyDSL cache (JIT artifacts and AOT entries), as above.
+          installed_cache = installed_jit / "flydsl_cache"
+          workspace_cache = workspace_jit / "flydsl_cache"
+          if installed_cache.is_dir() and not workspace_cache.exists():
+              workspace_cache.symlink_to(installed_cache, target_is_directory=True)
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
 
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
