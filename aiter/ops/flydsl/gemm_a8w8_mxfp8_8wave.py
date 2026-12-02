@@ -525,8 +525,21 @@ def flydsl_mxfp8_8wave_gemm_swiglu_w4(
     (rows past M unset), the operand pair a preshuffled-scale down GEMM takes. The
     bytes of the bf16 GEMM followed by SwiGLU-OAI (``min(gate, limit)``, the up clamp
     to +-limit, ``(up + beta) * gate * sigmoid(alpha * gate)``, each rounded to bf16)
-    and an MXFP8 quant (``ceil_pow2(max(amax, 1e-10) / 448)``, saturating)."""
+    and an MXFP8 quant (``ceil_pow2(max(amax, 1e-10) / 448)``, saturating).
+
+    ``limit`` follows aiter's SwiGLU convention (``normalize_swiglu_limit``): a
+    positive finite value clamps; None, 0 and +inf mean "no clamp", which this
+    kernel does not implement, so they raise ValueError, as do NaN and negatives.
+    M == 0 returns the empty ``(y, s)``."""
+    from aiter.ops.moe_limits import normalize_swiglu_limit
+
     _lazy_import()
+    limit = normalize_swiglu_limit(limit)
+    if limit is None:
+        raise ValueError(
+            "[FlyDSL mxfp8 8wave swiglu] needs a clamping limit (positive, finite); "
+            "an unclamped SwiGLU (limit None / 0 / inf) is not supported"
+        )
     M, K = XQ.shape
     N = WQ.shape[0]
     if K != WQ.shape[1] or N % BLOCK_N or XQ.element_size() != 1:
@@ -547,12 +560,17 @@ def flydsl_mxfp8_8wave_gemm_swiglu_w4(
         raise ValueError(
             "[FlyDSL mxfp8 8wave swiglu] w_scale must be the 1-D w4 layout"
         )
-    _validate(K=K, waves_per_eu=waves_per_eu, scale_preshuffled=True, M=M, N=N)
+    for name, t in (("x_scale", x_scale), ("w_scale", w_scale)):
+        if t.element_size() != 1 or not t.is_contiguous():
+            raise ValueError(
+                f"[FlyDSL mxfp8 8wave swiglu] {name} must be contiguous 1-byte e8m0"
+            )
     q_bytes = M * inter
     buf = torch.empty(
         q_bytes + rows_pad * (inter // 32), dtype=torch.uint8, device=XQ.device
     )
     if M:
+        _validate(K=K, waves_per_eu=waves_per_eu, scale_preshuffled=True, M=M, N=N)
         compile_kwargs = {
             "K": K,
             "waves_per_eu": int(waves_per_eu),

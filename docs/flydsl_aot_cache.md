@@ -572,12 +572,13 @@ is still to be checked.
 
 ### 5.3 gfx950: mxfp8 / a4w4 GEMMs
 
-Three launcher families, five caches:
+Three launcher families, six caches:
 
 | Cache | Wrapper | Key |
 |---|---|---|
 | `mxscale_preshuffle_gemm`, `_fused`, `mxscale_preshuffle_splitk_reduce` | `mxscale_preshuffle_kernels.flydsl_mxscale_preshuffle_gemm` (also a4w4) | the launcher's constexprs; `(split_k, out_dtype, strided)` for the reduce |
 | `gemm_a8w8_mxfp8_8wave` | `gemm_a8w8_mxfp8_8wave` | `compile_mxfp8_8wave_gemm`'s arguments |
+| `gemm_a8w8_mxfp8_8wave_swiglu_w4` | `gemm_a8w8_mxfp8_8wave.flydsl_mxfp8_8wave_gemm_swiglu_w4` | `compile_mxfp8_8wave_swiglu_w4`'s arguments |
 | `bmm_a8w8_mxscale_gfx950` | `batched_gemm_a8w8_gfx950` | the launcher's constexprs |
 
 The key is each `aot_factory`'s arguments. Every launch also passes the device

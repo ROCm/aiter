@@ -91,6 +91,12 @@ _MXSCALE_GEMM = (
     "kernels/mfma_preshuffle_pipeline.py",
     "kernels/communication_ops_utils.py",
 )
+_MXFP8_8WAVE = (
+    "kernels/mxfp8_gemm_8wave.py",
+    "kernels/gemm_a8w8_8wave.py",
+    "kernels/mfma_preshuffle_pipeline.py",
+    "kernels/dpp_utils.py",
+)
 _MX_MOE = (
     "kernels/mixed_moe_gemm_2stage_common.py",
     "kernels/act.py",
@@ -153,11 +159,10 @@ AOT_CACHES = {
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
-        "sources": (
-            "kernels/mxfp8_gemm_8wave.py",
-            "kernels/gemm_a8w8_8wave.py",
-            "kernels/mfma_preshuffle_pipeline.py",
-        ),
+        "sources": _MXFP8_8WAVE,
+    },
+    "gemm_a8w8_mxfp8_8wave_swiglu_w4": {
+        "sources": _MXFP8_8WAVE,
     },
     "gemm_a8w8_fp8_8wave": {
         "sources": (

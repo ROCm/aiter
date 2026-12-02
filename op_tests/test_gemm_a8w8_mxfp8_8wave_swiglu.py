@@ -108,6 +108,34 @@ def test_swiglu_w4(m, n, seed=0, wide=False):
     }
 
 
+def test_edges(n=6144):
+    """M == 0 returns empty outputs; strided / wider scales and a limit meaning
+    "no clamp" (normalize_swiglu_limit: None, 0, inf) or NaN / negative raise."""
+    inter = n // 2
+    x, w, xs, ws = make_case(256, n, 0, False)
+    kw = {"alpha": ALPHA, "beta": BETA, "limit": LIMIT}
+    y, s = flydsl_mxfp8_8wave_gemm_swiglu_w4(x[:0], w, xs[:0], ws, **kw)
+    assert y.shape == (0, inter) and s.numel() == 0, (y.shape, s.shape)
+    bad_scales = {
+        "strided x_scale": (xs.view(torch.uint8).repeat_interleave(2)[::2], ws),
+        "fp32 w_scale": (xs, ws.view(torch.uint8).float()),
+    }
+    for what, (a, b) in bad_scales.items():
+        try:
+            flydsl_mxfp8_8wave_gemm_swiglu_w4(x, w, a, b, **kw)
+        except ValueError:
+            continue
+        raise AssertionError(f"{what} was accepted")
+    for limit in (None, 0.0, float("inf"), float("nan"), -1.0):
+        try:
+            flydsl_mxfp8_8wave_gemm_swiglu_w4(
+                x, w, xs, ws, alpha=ALPHA, beta=BETA, limit=limit
+            )
+        except ValueError:
+            continue
+        raise AssertionError(f"limit={limit} was accepted")
+
+
 @benchmark()
 def perf_swiglu_w4(m, n):
     x, w, xs, ws = make_case(m, n, 0, False)
@@ -134,6 +162,7 @@ if get_gfx_runtime() != "gfx950":
     aiter.logger.info("the 8-wave MXFP8 GEMM targets gfx950; skipping")
     sys.exit(0)
 
+test_edges()
 rows = []
 for n in (6144, 24576):
     for m in [1024, 8192] if args.quick else [1024, 2048, 5000, 8191, 8192, 16384]:
