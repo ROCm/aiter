@@ -1798,12 +1798,11 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
         or prequantized
         or remap_rows
         or fuse_ep_psum
-        or row_major_scale
         or payload_preshuffled
     ):
         raise ValueError(
             "mxfp8_copy quantizes bf16 source rows: it needs source_topk and "
-            "takes no prequantized, remap, EP psum, row-major or A-preshuffle mode"
+            "takes no prequantized, remap, EP psum or A-preshuffle mode"
         )
     if payload_preshuffled and (quant_mode != "fp4" or feat_dim % 128):
         raise ValueError("preshuffled payload requires MXFP4 and K divisible by 128")
@@ -1870,9 +1869,8 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
         f"{'_mx8cp' if mxfp8_copy else ''}"
     )
 
-    # Shared by both kernel signatures below; inlined into the one built.
-    @flyc.jit
-    def routeks_body(
+    @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
+    def fused_kernel(
         grouped_in: fx.Pointer,  # flat grouped activations
         grouped_payload: fx.Pointer,
         grouped_scale: fx.Pointer,
@@ -1892,8 +1890,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
         ep_topk: Int32,
         max_tok: Int32,
         slot_stride: Int32,
-        copy_payload: fx.Pointer = None,
-        copy_scale: fx.Pointer = None,
+        mxfp8_copy_out=(),  # (payload, scale) pointers iff mxfp8_copy
     ):
         """Write masked or contiguous ``(Mtile, K//128, wmma_rep, 16, 4)`` scales."""
         i32 = T.i32
@@ -2139,7 +2136,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
             )
             if const_expr(mxfp8_copy):
                 qc.mxfp8_copy = mxfp8_copy_dest(
-                    copy_payload, copy_scale, feat_row_i32, copy_writer, feat_dim
+                    *mxfp8_copy_out, feat_row_i32, copy_writer, feat_dim
                 )
                 # An unmapped route is here only for the copy: its own row's
                 # payload and scale stores are switched off.
@@ -2157,56 +2154,60 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
 
     _grid_y_dim = block_iters if ksplit else 1
 
+    @flyc.jit
+    def launch_fused(
+        grouped_in: fx.Pointer,
+        grouped_payload: fx.Pointer,
+        grouped_scale: fx.Pointer,
+        topids_to_rows: fx.Pointer,
+        row_starts: fx.Pointer,
+        route_max_m: fx.Int32,
+        numel: fx.Int32,
+        num_valid_routes: fx.Pointer,
+        src_scale: fx.Pointer,
+        masked_m: fx.Pointer,
+        psum_out: fx.Pointer,
+        gather_w: fx.Pointer,
+        tis: fx.Pointer,
+        ep_rowmap: fx.Pointer,
+        experts: fx.Int32,
+        tile_m: fx.Int32,
+        ep_topk: fx.Int32,
+        max_tok: fx.Int32,
+        slot_stride: fx.Int32,
+        grid_route_blocks: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        grid_x = fx.Int64(grid_route_blocks)
+        grid_y = fx.Int64(_grid_y_dim)
+        fused_kernel(
+            grouped_in,
+            grouped_payload,
+            grouped_scale,
+            topids_to_rows,
+            row_starts,
+            route_max_m,
+            numel,
+            num_valid_routes,
+            src_scale,
+            masked_m,
+            psum_out,
+            gather_w,
+            tis,
+            ep_rowmap,
+            experts,
+            tile_m,
+            ep_topk,
+            max_tok,
+            slot_stride,
+        ).launch(
+            grid=(grid_x, grid_y, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
     if mxfp8_copy:
 
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def fused_kernel(
-            grouped_in: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_starts: fx.Pointer,
-            route_max_m: Int32,
-            numel: Int32,
-            num_valid_routes: fx.Pointer,
-            src_scale: fx.Pointer,
-            masked_m: fx.Pointer,
-            psum_out: fx.Pointer,
-            gather_w: fx.Pointer,
-            tis: fx.Pointer,
-            ep_rowmap: fx.Pointer,
-            experts: Int32,
-            tile_m: Int32,
-            ep_topk: Int32,
-            max_tok: Int32,
-            slot_stride: Int32,
-            copy_payload: fx.Pointer,
-            copy_scale: fx.Pointer,
-        ):
-            routeks_body(
-                grouped_in,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                row_starts,
-                route_max_m,
-                numel,
-                num_valid_routes,
-                src_scale,
-                masked_m,
-                psum_out,
-                gather_w,
-                tis,
-                ep_rowmap,
-                experts,
-                tile_m,
-                ep_topk,
-                max_tok,
-                slot_stride,
-                copy_payload,
-                copy_scale,
-            )
-
         @flyc.jit
         def launch_fused(
             grouped_in: fx.Pointer,
@@ -2253,104 +2254,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
                 ep_topk,
                 max_tok,
                 slot_stride,
-                copy_payload,
-                copy_scale,
-            ).launch(
-                grid=(fx.Int64(grid_route_blocks), fx.Int64(_grid_y_dim), 1),
-                block=(BLOCK_THREADS, 1, 1),
-                stream=stream,
-            )
-
-    else:
-
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def fused_kernel(
-            grouped_in: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_starts: fx.Pointer,
-            route_max_m: Int32,
-            numel: Int32,
-            num_valid_routes: fx.Pointer,
-            src_scale: fx.Pointer,
-            masked_m: fx.Pointer,
-            psum_out: fx.Pointer,
-            gather_w: fx.Pointer,
-            tis: fx.Pointer,
-            ep_rowmap: fx.Pointer,
-            experts: Int32,
-            tile_m: Int32,
-            ep_topk: Int32,
-            max_tok: Int32,
-            slot_stride: Int32,
-        ):
-            routeks_body(
-                grouped_in,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                row_starts,
-                route_max_m,
-                numel,
-                num_valid_routes,
-                src_scale,
-                masked_m,
-                psum_out,
-                gather_w,
-                tis,
-                ep_rowmap,
-                experts,
-                tile_m,
-                ep_topk,
-                max_tok,
-                slot_stride,
-            )
-
-        @flyc.jit
-        def launch_fused(
-            grouped_in: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_starts: fx.Pointer,
-            route_max_m: fx.Int32,
-            numel: fx.Int32,
-            num_valid_routes: fx.Pointer,
-            src_scale: fx.Pointer,
-            masked_m: fx.Pointer,
-            psum_out: fx.Pointer,
-            gather_w: fx.Pointer,
-            tis: fx.Pointer,
-            ep_rowmap: fx.Pointer,
-            experts: fx.Int32,
-            tile_m: fx.Int32,
-            ep_topk: fx.Int32,
-            max_tok: fx.Int32,
-            slot_stride: fx.Int32,
-            grid_route_blocks: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),  # noqa: B008
-        ):
-            fused_kernel(
-                grouped_in,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                row_starts,
-                route_max_m,
-                numel,
-                num_valid_routes,
-                src_scale,
-                masked_m,
-                psum_out,
-                gather_w,
-                tis,
-                ep_rowmap,
-                experts,
-                tile_m,
-                ep_topk,
-                max_tok,
-                slot_stride,
+                (copy_payload, copy_scale),
             ).launch(
                 grid=(fx.Int64(grid_route_blocks), fx.Int64(_grid_y_dim), 1),
                 block=(BLOCK_THREADS, 1, 1),
@@ -2525,17 +2429,14 @@ def build_moe_token_multidest_quant_module(
         f"{'_mx8cp' if mxfp8_copy else ''}"
     )
 
-    # The body is shared by both kernel signatures below; it is inlined into
-    # whichever one is built.
-    @flyc.jit
-    def token_multidest_body(
+    @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
+    def token_multidest_kernel(
         hidden: fx.Pointer,
         grouped_payload: fx.Pointer,
         grouped_scale: fx.Pointer,
         topids_to_rows: fx.Pointer,
         token_num: Int32,
-        copy_payload: fx.Pointer = None,
-        copy_scale: fx.Pointer = None,
+        mxfp8_copy_out=(),
     ):
         i32 = T.i32
         f32 = T.f32
@@ -2724,32 +2625,34 @@ def build_moe_token_multidest_quant_module(
             if const_expr(mxfp8_copy):
                 # Every valid token, live routes or not.
                 qc.mxfp8_copy = mxfp8_copy_dest(
-                    copy_payload, copy_scale, token_eff, valid, feat_dim
+                    *mxfp8_copy_out, token_eff, valid, feat_dim
                 )
             _emit_quant_block_loop(qc)
 
+    @flyc.jit
+    def launch_token_multidest(
+        hidden: fx.Pointer,
+        grouped_payload: fx.Pointer,
+        grouped_scale: fx.Pointer,
+        topids_to_rows: fx.Pointer,
+        token_num: fx.Int32,
+        grid_blocks: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        token_multidest_kernel(
+            hidden, grouped_payload, grouped_scale, topids_to_rows, token_num
+        ).launch(
+            grid=(
+                fx.Int64(grid_blocks),
+                fx.Int64(ksplit),
+                1,
+            ),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
     if mxfp8_copy:
 
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def token_multidest_kernel(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            token_num: Int32,
-            copy_payload: fx.Pointer,
-            copy_scale: fx.Pointer,
-        ):
-            token_multidest_body(
-                hidden,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                token_num,
-                copy_payload,
-                copy_scale,
-            )
-
         @flyc.jit
         def launch_token_multidest(
             hidden: fx.Pointer,
@@ -2768,48 +2671,7 @@ def build_moe_token_multidest_quant_module(
                 grouped_scale,
                 topids_to_rows,
                 token_num,
-                copy_payload,
-                copy_scale,
-            ).launch(
-                grid=(fx.Int64(grid_blocks), fx.Int64(ksplit), 1),
-                block=(BLOCK_THREADS, 1, 1),
-                stream=stream,
-            )
-
-    else:
-
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def token_multidest_kernel(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            token_num: Int32,
-        ):
-            token_multidest_body(
-                hidden,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                token_num,
-            )
-
-        @flyc.jit
-        def launch_token_multidest(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            grouped_scale: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            token_num: fx.Int32,
-            grid_blocks: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),  # noqa: B008
-        ):
-            token_multidest_kernel(
-                hidden,
-                grouped_payload,
-                grouped_scale,
-                topids_to_rows,
-                token_num,
+                (copy_payload, copy_scale),
             ).launch(
                 grid=(fx.Int64(grid_blocks), fx.Int64(ksplit), 1),
                 block=(BLOCK_THREADS, 1, 1),
@@ -2873,7 +2735,8 @@ def build_moe_token_multidest_compact_quant_module(
     contiguous row per source token instead of interleaved, so the stores
     coalesce. ``build_moe_scatter_copy_preshuffle_scale_module`` converts it to
     the layout the GEMM reads, consuming the ``row_to_token`` map written here.
-    Grid-stride over tokens.
+    Grid-stride over tokens. ``mxfp8_copy`` as in
+    :func:`build_moe_token_multidest_quant_module`.
     """
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
     if not L.use_pk8:
@@ -2916,10 +2779,8 @@ def build_moe_token_multidest_compact_quant_module(
         f"{'_mx8cp' if mxfp8_copy else ''}"
     )
 
-    # Shared by both kernel signatures below (``mxfp8_copy`` as in
-    # build_moe_token_multidest_quant_module); inlined into the one built.
-    @flyc.jit
-    def compact_quant_body(
+    @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
+    def compact_quant_kernel(
         hidden: fx.Pointer,
         grouped_payload: fx.Pointer,
         compact_scale_buf: fx.Pointer,
@@ -2927,8 +2788,7 @@ def build_moe_token_multidest_compact_quant_module(
         row_to_token: fx.Pointer,
         token_num: Int32,
         grid_blocks: Int32,
-        copy_payload: fx.Pointer = None,
-        copy_scale: fx.Pointer = None,
+        mxfp8_copy_out=(),
     ):
         i32 = T.i32
         f32 = T.f32
@@ -3108,7 +2968,7 @@ def build_moe_token_multidest_compact_quant_module(
             )
             if const_expr(mxfp8_copy):
                 qc.mxfp8_copy = mxfp8_copy_dest(
-                    copy_payload, copy_scale, token_eff, valid, feat_dim
+                    *mxfp8_copy_out, token_eff, valid, feat_dim
                 )
             _emit_quant_block_loop(qc)
 
@@ -3116,32 +2976,33 @@ def build_moe_token_multidest_compact_quant_module(
         for token0 in range(bid * c_wpb, fx.Uint32(token_num), step):
             _quant_token_group(token0)
 
+    @flyc.jit
+    def launch_compact_quant(
+        hidden: fx.Pointer,
+        grouped_payload: fx.Pointer,
+        compact_scale_buf: fx.Pointer,
+        topids_to_rows: fx.Pointer,
+        row_to_token: fx.Pointer,
+        token_num: fx.Int32,
+        grid_blocks: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        compact_quant_kernel(
+            hidden,
+            grouped_payload,
+            compact_scale_buf,
+            topids_to_rows,
+            row_to_token,
+            token_num,
+            grid_blocks,
+        ).launch(
+            grid=(fx.Int64(grid_blocks), 1, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
     if mxfp8_copy:
 
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def compact_quant_kernel(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            compact_scale_buf: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_to_token: fx.Pointer,
-            token_num: Int32,
-            grid_blocks: Int32,
-            copy_payload: fx.Pointer,
-            copy_scale: fx.Pointer,
-        ):
-            compact_quant_body(
-                hidden,
-                grouped_payload,
-                compact_scale_buf,
-                topids_to_rows,
-                row_to_token,
-                token_num,
-                grid_blocks,
-                copy_payload,
-                copy_scale,
-            )
-
         @flyc.jit
         def launch_compact_quant(
             hidden: fx.Pointer,
@@ -3163,55 +3024,7 @@ def build_moe_token_multidest_compact_quant_module(
                 row_to_token,
                 token_num,
                 grid_blocks,
-                copy_payload,
-                copy_scale,
-            ).launch(
-                grid=(fx.Int64(grid_blocks), 1, 1),
-                block=(BLOCK_THREADS, 1, 1),
-                stream=stream,
-            )
-
-    else:
-
-        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-        def compact_quant_kernel(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            compact_scale_buf: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_to_token: fx.Pointer,
-            token_num: Int32,
-            grid_blocks: Int32,
-        ):
-            compact_quant_body(
-                hidden,
-                grouped_payload,
-                compact_scale_buf,
-                topids_to_rows,
-                row_to_token,
-                token_num,
-                grid_blocks,
-            )
-
-        @flyc.jit
-        def launch_compact_quant(
-            hidden: fx.Pointer,
-            grouped_payload: fx.Pointer,
-            compact_scale_buf: fx.Pointer,
-            topids_to_rows: fx.Pointer,
-            row_to_token: fx.Pointer,
-            token_num: fx.Int32,
-            grid_blocks: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),  # noqa: B008
-        ):
-            compact_quant_kernel(
-                hidden,
-                grouped_payload,
-                compact_scale_buf,
-                topids_to_rows,
-                row_to_token,
-                token_num,
-                grid_blocks,
+                (copy_payload, copy_scale),
             ).launch(
                 grid=(fx.Int64(grid_blocks), 1, 1),
                 block=(BLOCK_THREADS, 1, 1),

@@ -1296,15 +1296,9 @@ def fused_moe_(
         mxfp8_copy_out=(
             None
             if mxfp8_copy_payload is None and mxfp8_copy_scale is None
-            else _mxfp8_copy_pair(mxfp8_copy_payload, mxfp8_copy_scale)
+            else (mxfp8_copy_payload, mxfp8_copy_scale)
         ),
     )
-
-
-def _mxfp8_copy_pair(payload, scale):
-    if payload is None or scale is None:
-        raise ValueError("mxfp8_copy_payload and mxfp8_copy_scale go together")
-    return payload, scale
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the

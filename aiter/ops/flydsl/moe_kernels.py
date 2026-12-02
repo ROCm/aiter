@@ -3620,10 +3620,11 @@ def _routeks_ep_psum_args(device, ep_psum_params: dict | None):
 
 
 def _check_mxfp8_copy_out(hidden: torch.Tensor, mxfp8_copy_out) -> tuple:
-    rows, feat_dim = hidden.shape[0], hidden.shape[-1]
+    feat_dim = hidden.shape[-1]
     payload, scale = mxfp8_copy_out
-    if hidden.dtype != torch.bfloat16 or feat_dim % 32:
+    if hidden.dtype != torch.bfloat16 or feat_dim % 32 or not feat_dim:
         raise ValueError("the MXFP8 copy quantizes bf16 rows with K divisible by 32")
+    rows = hidden.numel() // feat_dim
     for t, shape in ((payload, (rows, feat_dim)), (scale, (rows, feat_dim // 32))):
         if (
             t.shape != shape
@@ -3644,12 +3645,11 @@ def mxfp8_row_copy(hidden: torch.Tensor, mxfp8_copy_out) -> None:
     from aiter import dtypes
     from aiter.ops.quant import dynamic_per_group_scaled_quant
 
-    hidden = hidden.reshape(-1, hidden.shape[-1])
     payload, scale = _check_mxfp8_copy_out(hidden, mxfp8_copy_out)
-    if hidden.shape[0]:
+    if payload.shape[0]:
         dynamic_per_group_scaled_quant(
             payload.view(dtypes.fp8),
-            hidden.contiguous(),
+            hidden.reshape(payload.shape).contiguous(),
             scale.view(dtypes.fp8_e8m0),
             32,
             shuffle_scale=False,
@@ -3773,19 +3773,28 @@ def flydsl_moe_fused_quant_preshuffle(
             "fused grouped quant+preshuffle requires bf16 input "
             f"(got {grouped_in.dtype})"
         )
-    want_copy = mxfp8_copy_out is not None
+    # The MXFP8 copy's pointers when a routed quant kernel folds it in. Those
+    # write it per source row (route // source_topk), so they need the whole
+    # route map, and the route-indexed build no remap, EP psum, dead tail or
+    # A-preshuffle. Any other call writes it in its own launch.
     copy_ptrs = ()
-    if want_copy:
-        if prequantized:
-            raise ValueError("mxfp8_copy_out quantizes bf16 rows, not a payload")
-        if activation:
-            raise ValueError("mxfp8_copy_out quantizes the input rows, not gate/up")
-        copy_ptrs = tuple(
-            ptr_arg(t.view(-1))
-            for t in _check_mxfp8_copy_out(
-                grouped_in.reshape(-1, grouped_in.shape[-1]), mxfp8_copy_out
+    if mxfp8_copy_out is not None:
+        if (
+            topids_to_rows is not None
+            and source_topk > 0
+            and topids_to_rows.numel() * grouped_in.shape[-1]
+            == grouped_in.numel() * source_topk
+            and row_starts is None
+            and ep_psum_params is None
+            and num_valid_routes is None
+            and not payload_preshuffled
+        ):
+            copy_ptrs = tuple(
+                ptr_arg(t.view(-1))
+                for t in _check_mxfp8_copy_out(grouped_in, mxfp8_copy_out)
             )
-        )
+        else:
+            mxfp8_row_copy(grouped_in, mxfp8_copy_out)
     device = grouped_in.device
     # feat_dim is the FEATURE count, and a prequantized fp4 row carries two
     # features per byte -- taking shape[-1] there would halve every derived
@@ -3853,13 +3862,6 @@ def flydsl_moe_fused_quant_preshuffle(
         ).reshape(-1)
         numel = int(topids_to_rows_i32.numel())
         grid_blocks = (numel + warps_per_block - 1) // warps_per_block
-        if want_copy and source_topk > 0:
-            rows = grouped_in.numel() // grouped_in.shape[-1]
-            if numel != rows * int(source_topk):
-                raise ValueError(
-                    "mxfp8_copy_out needs one route map entry per source row "
-                    f"and route: {numel} != {rows} x {source_topk}"
-                )
         remap_rows = row_starts is not None
         fuse_ep_psum = ep_psum_params is not None
         if fuse_ep_psum:
@@ -3907,7 +3909,7 @@ def flydsl_moe_fused_quant_preshuffle(
                 tdm_hidden_chunks=token_multidest_tdm_chunks(
                     feat_dim, wmma_rep, quant_mode, 1
                 ),
-                mxfp8_copy=want_copy,
+                mxfp8_copy=bool(copy_ptrs),
             )
             _dispatch_compiled(
                 compact_launcher,
@@ -3940,7 +3942,7 @@ def flydsl_moe_fused_quant_preshuffle(
                     feat_dim, wmma_rep, quant_mode, md_ksplit
                 ),
                 ksplit=md_ksplit,
-                mxfp8_copy=want_copy,
+                mxfp8_copy=bool(copy_ptrs),
             )
             token_grid = (token_num + warps_per_block - 1) // warps_per_block
             _dispatch_compiled(
@@ -3964,8 +3966,6 @@ def flydsl_moe_fused_quant_preshuffle(
             and not fuse_ep_psum
         )
         if payload_preshuffled and (not prequantized or use_prequantized_apre_scatter):
-            if want_copy:
-                mxfp8_row_copy(grouped_in, mxfp8_copy_out)
             if row_to_token is None:
                 raise ValueError(
                     "A-preshuffle tile quant requires grouped-row -> token mapping"
@@ -4022,18 +4022,6 @@ def flydsl_moe_fused_quant_preshuffle(
         use_ksplit = (
             not row_major_scale and grid_blocks < _ROUTEKS_KSPLIT_GRID_THRESHOLD
         )
-        # The modes the route-indexed build writes the copy in; an EP dead
-        # tail would leave its rows unwritten, so it takes the separate launch.
-        routeks_copy = (
-            want_copy
-            and source_topk > 0
-            and not remap_rows
-            and not fuse_ep_psum
-            and not row_major_scale
-            and num_valid_routes is None
-        )
-        if want_copy and not routeks_copy:
-            mxfp8_row_copy(grouped_in, mxfp8_copy_out)
         launch = _get_compiled_fused_quant_preshuffle_route_ksplit(
             feat_dim=feat_dim,
             wmma_rep=wmma_rep,
@@ -4048,7 +4036,7 @@ def flydsl_moe_fused_quant_preshuffle(
             fuse_ep_psum=fuse_ep_psum,
             row_major_scale=row_major_scale,
             payload_preshuffled=payload_preshuffled,
-            mxfp8_copy=routeks_copy,
+            mxfp8_copy=bool(copy_ptrs),
         )
         # Dead-tail skip (EP dynamic token count): routes >= num_valid_routes are
         # padding rows of the dispatch buffer and are not gathered/quantized. When
@@ -4077,13 +4065,11 @@ def flydsl_moe_fused_quant_preshuffle(
             ),
             *_routeks_ep_psum_args(device, ep_psum_params),
             grid_blocks,
-            *(copy_ptrs if routeks_copy else ()),
+            *copy_ptrs,
             current_stream_arg(),
         )
         return out_payload, out_scale
 
-    if want_copy:
-        mxfp8_row_copy(grouped_in, mxfp8_copy_out)
     grid_blocks = (n_rows + warps_per_block - 1) // warps_per_block
 
     launch = _get_compiled_fused_quant_preshuffle(

@@ -1367,9 +1367,8 @@ def _grouped_a8w4_tdm_moe(
     _a1_wire_stride = (
         int(stage2_scatter.compact_wire_row_stride) if _compact and _prequantized else 0
     )
-    if mxfp8_copy_out is not None and (
-        (_compact and _prequantized) or _fuse_ep_route_quant
-    ):
+    if mxfp8_copy_out is not None and hidden_states.dtype != torch.bfloat16:
+        # The two prequantized branches below never reach the quant that fills it.
         raise ValueError("mxfp8_copy_out quantizes bf16 rows, not a payload")
     if _compact and _prequantized:
         a1_payload = hidden_states[:contiguous_m].reshape(1, contiguous_m, _src_width)
