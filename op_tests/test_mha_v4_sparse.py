@@ -3766,7 +3766,7 @@ def test_mha_v4_packed_sol_tilt_is_refused_where_the_rows_ignore_it(arch, refuse
     """
     dummy = torch.empty(0)
     bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
-    tilt = (2, 4096, torch.zeros(1, dtype=torch.int32))
+    tilt = (2, 4096, torch.zeros(3, dtype=torch.int32))
     error, match = (
         (NotImplementedError, f"sol_tilt is not implemented on {arch}")
         if refused
@@ -3785,6 +3785,52 @@ def test_mha_v4_packed_sol_tilt_is_refused_where_the_rows_ignore_it(arch, refuse
             dummy,
             bf16,
             bf16,
+            bf16,
+            none,
+            none,
+            none,
+            sol_tilt=tilt,
+        )
+
+
+@parametrize(
+    ("arch", "q_format", "words", "refused"),
+    [
+        ("gfx942", AttentionFormat.FP8_E4M3_FNUZ, 1, True),
+        ("gfx942", AttentionFormat.FP8_E4M3_FNUZ, 2, False),
+        ("gfx942", AttentionFormat.INT8, 1, True),
+        ("gfx942", AttentionFormat.INT8, 2, False),
+        ("gfx942", AttentionFormat.BF16, 2, True),
+        ("gfx942", AttentionFormat.BF16, 3, False),
+        ("gfx950", AttentionFormat.FP8_E4M3, 1, False),
+    ],
+)
+def test_mha_v4_packed_sol_tilt_refuses_a_shift_shorter_than_the_gfx942_row_reads(
+    arch, q_format, words, refused
+):
+    """A gfx942 Sol row reads every word of its shift tensor, so a shorter one is refused
+    before the launch; the full length, and gfx950's one-word FP8 shift, reach the next
+    argument check.
+    """
+    dummy = torch.empty(0)
+    bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
+    tilt = (2, 4096, torch.zeros(words, dtype=torch.int32))
+    match = (
+        "int32 words from sol_tilt's shift" if refused else "needs the pooled triple"
+    )
+    with (
+        mock.patch.object(arch_info, "get_arch", return_value=arch),
+        expect_raises(ValueError, match=match),
+    ):
+        mha_v4_packed(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            q_format,
+            q_format,
             bf16,
             none,
             none,

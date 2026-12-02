@@ -1700,6 +1700,27 @@ def _check_tilt_capable() -> None:
         raise NotImplementedError(f"MHA v4 sol_tilt is not implemented on {arch}")
 
 
+# The int32 words each gfx942 Sol row reads from sol_tilt's shift tensor, by Q format: the
+# shift and score-multiplier words, then the BF16 rows' V plane stride.
+_GFX942_TILT_SHIFT_WORDS = {
+    AttentionFormat.FP8_E4M3_FNUZ: 2,
+    AttentionFormat.INT8: 2,
+    AttentionFormat.BF16: 3,
+}
+
+
+def _check_tilt_shift(
+    q_format: AttentionFormat, shift: Optional[Tensor]  # noqa: UP045
+) -> None:
+    """Reject a shift tensor shorter than the gfx942 Sol row reads."""
+    words = _GFX942_TILT_SHIFT_WORDS.get(q_format, 1)
+    if arch_info.get_arch() == "gfx942" and shift is not None and shift.numel() < words:
+        raise ValueError(
+            f"the gfx942 {AttentionFormat(q_format).name} Sol row reads {words} int32 "
+            f"words from sol_tilt's shift, got {shift.numel()}"
+        )
+
+
 def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
     """An FP32 ``[batch, heads, Sq]`` LSE buffer for a BSHD ``q``, or None.
 
@@ -1880,12 +1901,14 @@ def mha_v4_packed(
     adds its K-scale plane stride after them. The mxfp8, bf16fp8 and bf16 rows take
     sol_tilt_scaled_params' three-element tensor: the same value shift and score multiplier, plus
     the row's second plane stride. On gfx942 the fp8 row takes FNUZ e4m3 sol_tilt_planes and
-    sol_tilt_valu_params' two-element tensor, as i8fp8 does.
+    sol_tilt_valu_params' two-element tensor, as i8fp8 does. A shift tensor shorter than the
+    gfx942 row reads raises ValueError.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
     if sol_tilt is not None and sol_tilt[0] > 0:
         _check_tilt_capable()
+        _check_tilt_shift(q_format, sol_tilt[2])
     if sol_tilt is not None and pooled is None:
         raise ValueError(
             "sol_tilt corrects the Sol-Attn pooled values; it needs the pooled triple"
