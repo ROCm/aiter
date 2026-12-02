@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""silu_mul_mxfp8 must equal silu_and_mul followed by a group-32 MXFP8 quant
-of the BF16 result, bit for bit (codes and E8M0 scales)."""
+"""silu_and_mul_mxfp8 must equal silu_and_mul followed by a group-32 MXFP8
+quant of the BF16 result, bit for bit (codes and E8M0 scales)."""
 
 import argparse
+import sys
 
 import pytest
 import torch
 
 import aiter
 from aiter import dtypes
-from aiter.ops.dsv41_seg_fuse import silu_mul_mxfp8
 
 ROWS = [
     1,
@@ -57,7 +57,9 @@ def _gfx950() -> bool:
     return "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
 
 
-pytestmark = pytest.mark.skipif(not _gfx950(), reason="silu_mul_mxfp8 is gfx950 only")
+pytestmark = pytest.mark.skipif(
+    not _gfx950(), reason="silu_and_mul_mxfp8 is gfx950 only"
+)
 
 
 def ref_mxfp8(mid: torch.Tensor):
@@ -79,6 +81,17 @@ def reference(c: torch.Tensor, limit: float):
     return ref_mxfp8(mid)
 
 
+def silu_and_mul_mxfp8(c: torch.Tensor, limit: float = 0.0, out=None, scale=None):
+    d = c.shape[-1] // 2
+    lead = c.shape[:-1]
+    if out is None:
+        out = torch.empty((*lead, d), dtype=dtypes.fp8, device=c.device)
+    if scale is None:
+        scale = torch.empty((*lead, d // 32), dtype=dtypes.fp8_e8m0, device=c.device)
+    aiter.silu_and_mul_mxfp8(out, c, scale.view(torch.uint8), limit)
+    return out, scale
+
+
 def gen(rows: int, d: int, seed: int, limit: float) -> torch.Tensor:
     g = torch.Generator(device="cuda").manual_seed(seed)
     row_scale = torch.exp(torch.randn(rows, 1, device="cuda", generator=g) * 1.5)
@@ -96,8 +109,8 @@ def gen(rows: int, d: int, seed: int, limit: float) -> torch.Tensor:
 def check(rows: int, d: int, seed: int, limit: float):
     c = gen(rows, d, seed, limit)
     rq, rs = reference(c, limit)
-    q, s = silu_mul_mxfp8(c, limit)
-    assert q.dtype == dtypes.fp8 and s.dtype == torch.float8_e8m0fnu
+    q, s = silu_and_mul_mxfp8(c, limit)
+    assert q.dtype == dtypes.fp8 and s.dtype == dtypes.fp8_e8m0
     assert q.shape == (rows, d) and s.shape == (rows, d // 32)
     nq = int((q.view(torch.uint8) != rq.view(torch.uint8)).sum())
     ns = int((s.view(torch.uint8) != rs).sum())
@@ -107,7 +120,7 @@ def check(rows: int, d: int, seed: int, limit: float):
 @pytest.mark.parametrize("limit", LIMITS)
 @pytest.mark.parametrize("d", DIMS)
 @pytest.mark.parametrize("rows", ROWS)
-def test_silu_mul_mxfp8_bitwise(rows, d, limit):
+def test_silu_and_mul_mxfp8_bitwise(rows, d, limit):
     if d != 2304 and rows > 1024:
         pytest.skip("large row counts only at the V4.1 shared-expert width")
     for seed in (1, 2, 3):
@@ -117,20 +130,21 @@ def test_silu_mul_mxfp8_bitwise(rows, d, limit):
         ), f"rows={rows} d={d} limit={limit} seed={seed}: {nq} codes, {ns} scales differ"
 
 
-def test_silu_mul_mxfp8_leading_dims_and_out():
+def test_silu_and_mul_mxfp8_leading_dims_and_out():
     c = gen(24, 2304, 7, 10.0)
     rq, rs = reference(c, 10.0)
     q = torch.empty((2, 12, 2304), dtype=dtypes.fp8, device="cuda")
-    s = torch.empty((2, 12, 72), dtype=torch.float8_e8m0fnu, device="cuda")
-    q2, s2 = silu_mul_mxfp8(c.view(2, 12, 4608), 10.0, out=q, scale=s)
+    s = torch.empty((2, 12, 72), dtype=dtypes.fp8_e8m0, device="cuda")
+    q2, s2 = silu_and_mul_mxfp8(c.view(2, 12, 4608), 10.0, out=q, scale=s)
     assert q2.data_ptr() == q.data_ptr() and s2.data_ptr() == s.data_ptr()
     assert torch.equal(q.view(24, 2304).view(torch.uint8), rq.view(torch.uint8))
     assert torch.equal(s.view(24, 72).view(torch.uint8), rs)
 
 
-def test_silu_mul_mxfp8_rejects_bad_width():
-    with pytest.raises(ValueError):
-        silu_mul_mxfp8(torch.zeros(4, 96, dtype=torch.bfloat16, device="cuda"))
+def test_silu_and_mul_mxfp8_rejects_bad_width():
+    # d = 48 is not a multiple of 32: the op refuses it instead of launching.
+    with pytest.raises(RuntimeError, match="multiple of 32"):
+        silu_and_mul_mxfp8(torch.zeros(4, 96, dtype=torch.bfloat16, device="cuda"))
 
 
 if __name__ == "__main__":
@@ -138,6 +152,11 @@ if __name__ == "__main__":
     ap.add_argument("-d", type=int, nargs="*", default=DIMS)
     ap.add_argument("-m", type=int, nargs="*", default=ROWS)
     args = ap.parse_args()
+    if not _gfx950():
+        print("silu_and_mul_mxfp8 is gfx950 only, skipped")
+        sys.exit(0)
+    test_silu_and_mul_mxfp8_leading_dims_and_out()
+    test_silu_and_mul_mxfp8_rejects_bad_width()
     bad = total = 0
     for limit in LIMITS:
         for d in args.d:
@@ -152,4 +171,5 @@ if __name__ == "__main__":
                         print(
                             f"MISMATCH rows={rows} d={d} limit={limit} seed={seed}: q {nq} s {ns}"
                         )
-    print(f"silu_mul_mxfp8: {total} cases, {bad} mismatches")
+    print(f"silu_and_mul_mxfp8: {total} cases, {bad} mismatches")
+    sys.exit(1 if bad else 0)

@@ -132,6 +132,14 @@ namespace py = pybind11;
           py::arg("out"),                                \
           py::arg("input"),                              \
           py::arg("scale"));                             \
+    m.def("silu_and_mul_mxfp8",                          \
+          &aiter::silu_and_mul_mxfp8,                    \
+          "silu_and_mul with a group-32 MXFP8 output "   \
+          "(E4M3 codes, E8M0 scales). gfx950 only.",     \
+          py::arg("out"),                                \
+          py::arg("input"),                              \
+          py::arg("scale"),                              \
+          py::arg("limit") = 0.0f);                      \
     m.def("silu_and_mul_quant",                          \
           &aiter::silu_and_mul_quant,                    \
           "Fused silu_and_mul with per-group "           \

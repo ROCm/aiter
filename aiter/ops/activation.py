@@ -39,6 +39,23 @@ def scaled_silu_and_mul(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 
 @compile_ops("module_activation", develop=True)
+def silu_and_mul_mxfp8(
+    out: Tensor, input: Tensor, scale: Tensor, limit: float = 0.0
+) -> None:
+    """``silu_and_mul`` with a group-32 MXFP8 output, in one launch.
+
+    ``input`` ``[..., 2 * d]`` BF16 (``[gate | up]``, ``d`` a multiple of 32),
+    ``out`` ``[..., d]`` FP8 E4M3 and ``scale`` ``[..., d / 32]`` E8M0 passed as
+    a ``torch.uint8`` view, all contiguous; scales are row-major. The product is
+    rounded to BF16 as ``silu_and_mul`` does and quantized from those BF16
+    values (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE), so the
+    result is bit for bit ``silu_and_mul`` followed by that quant. Unlike
+    ``silu_and_mul_quant`` (FP32 scale of the FP32 product) the scale is E8M0.
+    gfx950 only.
+    """
+
+
+@compile_ops("module_activation", develop=True)
 def silu_and_mul_quant(
     out: Tensor,
     input: Tensor,
