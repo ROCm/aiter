@@ -764,6 +764,15 @@ def flydsl_gemm(
     assert (
         scale_a is None and scale_b is None and scale_c is None
     ), "FlyDSL hgemm does not support scaling yet."
+    if inp.shape[0] == 0:
+        # An idle DP rank's dummy step multiplies no rows, and its M = 0 lookup
+        # pads into a tuned row; the FlyDSL kernels refuse empty dimensions, so
+        # hand back the empty product (and add nothing).
+        if out is not None:
+            return out
+        return torch.empty(
+            (0, weights.shape[0]), dtype=otype or inp.dtype, device=inp.device
+        )
     flydsl_gemm_kernels = _get_flydsl_gemm_kernels()
     flydsl_config = _flydsl_hgemm_kernel_params(config["kernelName"])
     skinny = flydsl_config["policy"] == flydsl_gemm_kernels.SKINNY_POLICY
