@@ -2,10 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Tuner for ``flydsl_moe_router_topk``: per shape, the tuned router GEMM (tuned
 into ``--gemm_tuned_file`` first if missing) + ``topk_gating`` against the fused
-launch at each split_k of ``SPLIT_KS`` that divides K into 32-wide steps, and
-each prefetch depth, in interleaved CUDA graphs with an A/A band. Candidates
-must match the op test's fp32 reference (``check_routes``). ``fused`` = the
-fastest beats the unfused path by more than the band."""
+launch at each (split_k, waves, prefetch) of ``LAUNCHES`` that splits K into
+32-wide steps and each tile_m of ``tile_ms``, in interleaved CUDA graphs with an
+A/A band. Candidates must match the op test's fp32 reference (``check_routes``).
+``fused`` = the fastest beats the unfused path by more than the band."""
 
 import importlib.util
 import statistics
@@ -19,13 +19,31 @@ import torch
 
 from aiter import logger, tuned_gemm
 from aiter.jit.core import AITER_CONFIG_MOE_ROUTER_TOPK, AITER_CONFIGS, AITER_ROOT_DIR
+from aiter.ops.flydsl.kernels.moe_router_topk_gfx1250 import TILE_MS
 from aiter.ops.flydsl.moe_front_gfx1250 import flydsl_moe_router_topk as fused_topk
 from aiter.utility.base_tuner import TunerCommon
 
 KEYS = ["gfx", "cu_num", "M", "N", "K", "topk"]
+LAUNCH_COLS = ("split_k", "prefetch", "waves", "tile_m")
 CAPTURES = 3
-SPLIT_KS = (1, 2, 4, 8, 16)  # the cluster holds 16 workgroups
-PREFETCH = (2, 4, 8, 16)
+# (split_k, waves, prefetch): the fastest of a full sweep on MI455X at
+# K 6144; prefetch is capped at a wave's K steps.
+LAUNCHES = (
+    (4, 4, 4),
+    (4, 4, 8),
+    (4, 2, 4),
+    (4, 2, 8),
+    (4, 2, 16),
+    (4, 8, 4),
+    (8, 1, 4),
+    (8, 1, 8),
+    (8, 2, 4),
+    (8, 2, 8),
+    (8, 4, 4),
+    (8, 8, 3),
+    (16, 1, 4),
+    (16, 4, 3),
+)
 BF16 = str(torch.bfloat16)
 
 
@@ -72,9 +90,20 @@ def _interleaved_us(fns, reps=10, replays=20, rounds=50):
     return [statistics.median(t) for t in times]
 
 
-def _candidates(K):
-    steps = {s: K // (s * 32) for s in SPLIT_KS if not K % (s * 32)}
-    return sorted({(s, min(p, n)) for s, n in steps.items() for p in PREFETCH})
+def tile_ms(M):
+    """16 rows, and larger tiles down to 8 tiles of M."""
+    return [t for t in TILE_MS if t == 16 or t * 8 <= M]
+
+
+def _candidates(M, K):
+    return sorted(
+        {
+            (s, min(p, K // (s * w * 32)), w, t)
+            for s, w, p in LAUNCHES
+            if not K % (s * w * 32)
+            for t in tile_ms(M)
+        }
+    )
 
 
 class MoeRouterTopkTuner(TunerCommon):
@@ -89,7 +118,7 @@ class MoeRouterTopkTuner(TunerCommon):
         super().__init__(
             "moe_router_topk_tuned",
             KEYS,
-            ["fused", "split_k", "prefetch", "us", "unfused_us"],
+            ["fused", *LAUNCH_COLS, "us", "unfused_us"],
             "gfx1250 fused MoE router top-k tuner",
         )
 
@@ -133,16 +162,16 @@ class MoeRouterTopkTuner(TunerCommon):
         nvr = torch.tensor([M], dtype=torch.int32, device="cuda")  # as callers pass it
         ref = _T.run_torch(x, w, topk, bias)
         fused = {}
-        for sk, pf in _candidates(K):
-            cfg = {"num_valid_rows": nvr, "split_k": sk, "prefetch": pf}
+        for c in _candidates(M, K):
+            cfg = {"num_valid_rows": nvr, **dict(zip(LAUNCH_COLS, c))}
             tw, ti = fused_topk(x, w, topk, bias, **cfg)
-            if _T.check_routes(ref, tw, ti, nvr):
-                logger.warning(f"M={M} K={K} split_k={sk}: routes differ, skipped")
+            if _T.check_routes(ref, tw, ti, nvr, True, 1.0):
+                logger.warning(f"M={M} K={K} launch {c}: routes differ, skipped")
                 continue
-            fused[sk, pf] = lambda cfg=cfg: fused_topk(x, w, topk, bias, **cfg)
+            fused[c] = lambda cfg=cfg: fused_topk(x, w, topk, bias, **cfg)
 
         def unfused():
-            _T.run_unfused(x, w, topk, bias, nvr)
+            _T.run_unfused(x, w, topk, bias, nvr, True, 1.0)
 
         arms = [unfused, *fused.values(), unfused]
         runs = [_interleaved_us(arms) for _ in range(CAPTURES)]
@@ -152,12 +181,11 @@ class MoeRouterTopkTuner(TunerCommon):
         best = min(us, key=us.get)
         logger.info(
             f"M={M} N={N} K={K} topk={topk}: unfused {base:.2f} us, A/A {band:.3f}, "
-            f"fused {', '.join(f'{s}/{p}:{t:.2f}' for (s, p), t in us.items())}"
+            f"fused {', '.join(f'{c}:{t:.2f}' for c, t in us.items())}"
         )
         return {
             "fused": int(base - us[best] > band),
-            "split_k": best[0],
-            "prefetch": best[1],
+            **dict(zip(LAUNCH_COLS, best)),
             "us": round(us[best], 2),
             "unfused_us": round(base, 2),
         }
