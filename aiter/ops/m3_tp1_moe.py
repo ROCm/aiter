@@ -146,7 +146,7 @@ def moe_g2_w8(
     blocks = sorted_ids.numel() // 128
     cnt = torch.empty(blocks, dtype=torch.int32, device=out.device)
     tiles = torch.empty((blocks, 4), dtype=torch.int32, device=out.device)
-    ctl = torch.empty(9, dtype=torch.int32, device=out.device)
+    ctl = torch.empty(10, dtype=torch.int32, device=out.device)
     meta = (sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids)
     _m3_tp1_moe_g2_w8(
         a2, a2_scale, w2_b, w2_bs, *meta, cnt, tiles, ctl, out, int(m), int(topk)
@@ -183,7 +183,9 @@ def moe_g2_w8_tiles(
     topk: int,
 ) -> None:
     """``moe_g2_w8`` on the tile list and work-queue state ``moe_sort`` wrote
-    (``g2_tiles`` / ``g2_ctl``) for this sort: no tile prepass. Once per sort."""
+    (``g2_tiles`` / ``g2_ctl``) for this sort: no tile prepass. The kernel re-zeroes
+    the work queues when it finishes, so a later call on the same tile list runs
+    them all again; two calls must not run concurrently on one ``g2_ctl``."""
     _require_gfx950("moe_g2_w8_tiles")
     meta = (sorted_ids, sorted_weights, tiles, ctl)
     _m3_tp1_moe_g2_w8_tiles(a2, a2_scale, w2_b, w2_bs, *meta, out, int(m), int(topk))
@@ -230,7 +232,7 @@ def moe_sort(
         "m_indices": torch.empty(rows, dtype=i32, device=dev),
         "reverse_sorted": torch.empty(m * 4, dtype=i32, device=dev),
         "g2_tiles": torch.empty((rows // 128, 4), dtype=i32, device=dev),
-        "g2_ctl": torch.empty(9, dtype=i32, device=dev),
+        "g2_ctl": torch.empty(10, dtype=i32, device=dev),
     }
     _m3_tp1_moe_sort(
         topk_ids,

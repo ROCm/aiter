@@ -11,7 +11,10 @@ slot << 24, weight, m_index), the valid blocks' experts and every reverse entry
 must pair each expert's blocks as moe_g2_w8's own prepass does, and moe_g2_w8_tiles
 must write moe_g2_w8's route rows. A routing that names an expert twice in a row
 (only NaN logits do) must still give consistent arrays: every valid row written,
-each token once per expert. Registered as a presort, fused_moe must take it.
+each token once per expert; an id outside [0, 128) gets reverse -1, and M == 0
+zeroes num_valid_ids and g2_ctl. A tile list runs again after a first
+moe_g2_w8_tiles on it. Registered as a presort, fused_moe (on main's MiniMax-M3
+128-block MXMOE row, H 6144, I 768) must take it and give its own sort's output.
 
     python3 op_tests/test_m3_tp1_moe_sort.py
 """
@@ -32,7 +35,9 @@ from aiter.ops.m3_tp1_moe import (
     moe_sort,
     relayout_w2,
 )
-from aiter.test_common import benchmark, run_perftest
+from aiter.ops.shuffle import shuffle_weight
+from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.utility import fp4_utils
 
 torch.set_default_device("cuda")
 E, H, I, TOPK, BM = 128, 6144, 3072, 4, 128
@@ -118,7 +123,7 @@ def test_moe_sort(m, seed=0, kind="random", local=None):
     d["tiles diff"] = int(
         nt != len(want) or got["g2_tiles"][:nt].tolist() != [list(t) for t in want]
     )
-    d["queues set"] = int(got["g2_ctl"][1:9].tolist() == [0] * 8)
+    d["queues set"] = int(got["g2_ctl"][1:10].tolist() == [0] * 9)
     assert (
         all(v == 0 for k, v in d.items() if k != "queues set") and d["queues set"]
     ), f"m={m} seed={seed} {kind} local={local}: {d}"
@@ -176,31 +181,29 @@ def test_w8_tiles(m, kind="random", local=None):
             )
         else:
             moe_g2_w8_tiles(*args, got["g2_tiles"], got["g2_ctl"], out[name], m, TOPK)
+    # the same tile list again: the first run re-armed its work queues
+    again = torch.full((m, TOPK, H), float("nan"), dtype=torch.bfloat16)
+    moe_g2_w8_tiles(*args, got["g2_tiles"], got["g2_ctl"], again, m, TOPK)
     n = local if local is not None else m
+    w8 = out["w8"][:n].view(torch.uint16)
     d = {
-        "route diff": int(
-            (
-                out["w8"][:n].view(torch.uint16) != out["tiles"][:n].view(torch.uint16)
-            ).sum()
-        ),
+        "route diff": int((w8 != out["tiles"][:n].view(torch.uint16)).sum()),
         "unwritten": int(torch.isnan(out["tiles"][:n]).sum()),
+        "rerun diff": int((w8 != again[:n].view(torch.uint16)).sum()),
+        "queues left": int(got["g2_ctl"][1:10].count_nonzero()),
     }
     assert all(v == 0 for v in d.values()), f"m={m} {kind} local={local}: {d}"
     return d
 
 
 def test_presort_is_taken():
-    """fused_moe_prepare_stage2 on a 128-block MXMOE row takes the registered sort."""
+    """match_presorted_moe accepts moe_sort's output for its own num_local_tokens
+    and block size only."""
     import aiter.fused_moe as fm
 
     m = 8192
     tid, tw = routing(m, 3, "random")
     nlt = torch.tensor([m - 7], dtype=torch.int32)
-    seen = []
-    orig = fm.match_presorted_moe
-    fm.match_presorted_moe = (
-        lambda aux, *a, **k: seen.append(orig(aux, *a, **k)) or seen[-1]
-    )
     try:
         aux = moe_sort(tid, tw, nlt)
         fm.register_presorted_moe(aux)
@@ -221,9 +224,93 @@ def test_presort_is_taken():
             is None
         )
     finally:
-        fm.match_presorted_moe = orig
         fm.register_presorted_moe(None)
     aiter.logger.info("moe_sort presort accepted for its own num_local_tokens only")
+
+
+def dirty_empty(*a, **kw):
+    """torch.empty, filled, so an output a kernel leaves unwritten shows."""
+    t = REAL_EMPTY(*a, **kw)
+    return t.fill_(0x5A5A5A5A if t.dtype == torch.int32 else float("nan"))
+
+
+def test_unset_outputs():
+    """Outputs no route writes: an out-of-range id's reverse slot, and M == 0's counts."""
+    m = 4096
+    tid, tw = routing(m, 5, "random")
+    tid[::5, 1] = -1
+    tid[1::7, 3] = E
+    try:
+        torch.empty = dirty_empty
+        got = moe_sort(tid, tw)
+        empty = moe_sort(tid[:0], tw[:0])
+    finally:
+        torch.empty = REAL_EMPTY
+    rev = got["reverse_sorted"].view(m, TOPK).long()
+    bad = (tid < 0) | (tid >= E)
+    tok = torch.arange(m).unsqueeze(1).expand(m, TOPK)
+    slot = torch.arange(TOPK).expand(m, TOPK)
+    ids = got["sorted_token_ids"][rev[~bad]]
+    d = {
+        "bad slots not -1": int((rev[bad] != -1).sum()),
+        "routes misplaced": int((ids != (tok[~bad] | (slot[~bad] << 24))).sum()),
+        "M=0 num_valid": int(empty["num_valid_ids"].count_nonzero()),
+        "M=0 g2_ctl": int(empty["g2_ctl"].count_nonzero()),
+    }
+    assert all(v == 0 for v in d.values()), d
+    aiter.logger.info("moe_sort: out-of-range ids and M == 0 leave no unset output")
+
+
+@benchmark()
+def test_fused_moe_presort(m, local=None):
+    """fused_moe with moe_sort registered takes it (no moe_sorting call) and gives
+    the output of the same call on its own sort."""
+    import aiter.fused_moe as fm
+
+    tid, tw = routing(m, 4, "random")
+    nlt = None if local is None else torch.tensor([local], dtype=torch.int32)
+    g = torch.Generator(device="cuda").manual_seed(m)
+    x = (torch.randn((m, H), generator=g) / 10).to(torch.bfloat16)
+    w1, w1s, w2, w2s = FMOE_W
+    kw = {
+        "activation": aiter.ActivationType.Swiglu,
+        "quant_type": aiter.QuantType.per_1x32,
+        "w1_scale": w1s,
+        "w2_scale": w2s,
+        "num_local_tokens": nlt,
+    }
+    real_sorting, real_match = fm.moe_sorting, fm.match_presorted_moe
+    sorts, taken = [], []
+
+    def spy_sorting(*a, **k):
+        sorts.append(1)
+        return real_sorting(*a, **k)
+
+    def spy_match(aux, *a, **k):
+        r = real_match(aux, *a, **k)
+        taken.append(r is not None)
+        return r
+
+    try:
+        fm.moe_sorting, fm.match_presorted_moe = spy_sorting, spy_match
+        own = fm.fused_moe(x, w1, w2, tw, tid, **kw)
+        assert sorts, f"m={m} local={local}: fused_moe's own run did not sort"
+        sorts.clear()
+        taken.clear()
+        fm.register_presorted_moe(moe_sort(tid, tw, nlt))
+        out = fm.fused_moe(x, w1, w2, tw, tid, **kw)
+    finally:
+        fm.moe_sorting, fm.match_presorted_moe = real_sorting, real_match
+        fm.register_presorted_moe(None)
+    assert taken == [True] and not sorts, (
+        f"m={m} local={local}: fused_moe did not take moe_sort's presort "
+        f"(matcher results {taken}, moe_sorting calls {len(sorts)})"
+    )
+    n = m if local is None else local
+    own, out = own[:n], out[:n]
+    bad = checkAllclose(own.float(), out.float(), msg="presorted", printLog=False)
+    assert bad == 0, f"m={m} local={local}: {bad:.2%} of elements differ"
+    return {"byte diff": int((own.view(torch.uint16) != out.view(torch.uint16)).sum())}
 
 
 @benchmark()
@@ -246,6 +333,8 @@ if get_gfx_runtime() != "gfx950":
 wq = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8)
 ws = torch.randint(118, 127, (E, H, I // 32), dtype=torch.uint8)
 W2B, W2BS = relayout_w2(wq, ws)
+del wq, ws
+REAL_EMPTY = torch.empty
 sizes = (
     [4096, 8192] if args.quick else [1, 37, 2049, 4096, 5000, 8191, 8192, 16384, 32768]
 )
@@ -267,5 +356,32 @@ aiter.logger.info(
     f"moe_g2_w8_tiles vs moe_g2_w8:\n{pd.DataFrame(w8).to_markdown(index=False)}"
 )
 test_presort_is_taken()
+test_unset_outputs()
+# random MXFP4 weights of main's MiniMax-M3 row (I 768), shuffled as fused_moe reads them
+FI = 768
+fq = [
+    torch.randint(0, 256, (E, n, k // 2), dtype=torch.uint8)
+    for n, k in ((2 * FI, H), (H, FI))
+]
+fs = [
+    torch.randint(118, 127, (E, n, k // 32), dtype=torch.uint8)
+    for n, k in ((2 * FI, H), (H, FI))
+]
+FMOE_W = []
+for q, sc in zip(fq, fs):
+    FMOE_W.append(shuffle_weight(q.view(dtypes.fp4x2), (16, 16)))
+    FMOE_W.append(
+        fp4_utils.e8m0_shuffle(sc.view(dtypes.fp8_e8m0).view(-1, sc.shape[-1])).view(
+            *sc.shape[:2], -1
+        )
+    )
+del fq, fs
+fmoe = [
+    test_fused_moe_presort(m, local)
+    for m, local in ((8192, None), (8192, 8185), (4096, 3001))
+]
+aiter.logger.info(
+    f"fused_moe, moe_sort presort vs own sort:\n{pd.DataFrame(fmoe).to_markdown(index=False)}"
+)
 perf = [perf_moe_sort(m) for m in (4096, 8192, 16384, 32768)]
 aiter.logger.info(f"timing:\n{pd.DataFrame(perf).to_markdown(index=False)}")

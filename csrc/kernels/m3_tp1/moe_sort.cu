@@ -14,6 +14,7 @@ constexpr int STOPK = 4;   // routes per token
 constexpr int SBM   = 128; // sort block rows
 constexpr int SNT   = 512; // threads per WG
 constexpr int SNW   = SNT / 64;
+constexpr int SCTL  = 10;  // moe_g2_w8's ctl: tile count, 8 work queues, WGs done
 
 // Token t = it * SNT + tid; its slots naming expert e form a 4-bit mask. The first is the route (a
 // repeated id counts once); the others read -1 in reverse and get no route row (left unwritten).
@@ -77,6 +78,18 @@ __global__ void __launch_bounds__(SNT) moe_sort_kernel(const int* __restrict__ t
                     atomicAdd(&s_cnt[x.w], 1);
                 mask = (x.x == e ? 1u : 0u) | (x.y == e ? 2u : 0u) | (x.z == e ? 4u : 0u) |
                        (x.w == e ? 8u : 0u);
+                if(e == 0) // an id outside [0, 128) matches no expert: its slot reads -1
+                {
+                    int* const rv = reverse + (it * SNT + tid) * STOPK;
+                    if((unsigned)x.x >= SE)
+                        rv[0] = -1;
+                    if((unsigned)x.y >= SE)
+                        rv[1] = -1;
+                    if((unsigned)x.z >= SE)
+                        rv[2] = -1;
+                    if((unsigned)x.w >= SE)
+                        rv[3] = -1;
+                }
             }
             bits[it >> 3] |= mask << (4 * (it & 7));
         }
@@ -123,7 +136,7 @@ __global__ void __launch_bounds__(SNT) moe_sort_kernel(const int* __restrict__ t
         s_tile[tid] += s_wtot[0][1];
     }
     __syncthreads();
-    if(e == 0 && tid <= 8)
+    if(e == 0 && tid < SCTL)
     {
         if(tid == 0)
         {
@@ -132,7 +145,7 @@ __global__ void __launch_bounds__(SNT) moe_sort_kernel(const int* __restrict__ t
             ctl[0]       = s_wtot[0][1] + s_wtot[1][1];
         }
         else
-            ctl[tid] = 0; // moe_g2_w8's work queues
+            ctl[tid] = 0; // moe_g2_w8's work queues and done count
     }
     const int cnt = s_cnt[e];
     if(cnt == 0)
@@ -232,14 +245,17 @@ void m3_tp1_moe_sort(const aiter_tensor_t& topk_ids,
     check_i32(m_indices, rows, "m_indices");
     check_i32(reverse_sorted, M * STOPK, "reverse_sorted");
     check_i32(tiles, rows / SBM * 4, "tiles");
-    check_i32(ctl, 9, "ctl");
+    check_i32(ctl, SCTL, "ctl");
     if(num_local_tokens.has_value())
         check_i32(*num_local_tokens, 1, "num_local_tokens");
-    if(M == 0)
-        return;
-
     const HipDeviceGuard guard(topk_ids.device_id);
     const hipStream_t stream = getCurrentHIPStream();
+    if(M == 0) // no launch (it would read topk_ids[0]); still zero the counts consumers read
+    {
+        HIP_CALL(hipMemsetAsync(num_valid_ids.data_ptr(), 0, 2 * sizeof(int), stream));
+        HIP_CALL(hipMemsetAsync(ctl.data_ptr(), 0, SCTL * sizeof(int), stream));
+        return;
+    }
     const int* nlt           = num_local_tokens.has_value()
                                    ? static_cast<const int*>(num_local_tokens->data_ptr())
                                    : nullptr;

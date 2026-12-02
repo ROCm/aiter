@@ -68,7 +68,8 @@ __device__ __forceinline__ int bload4(rsrc_t r, int voff, int soff)
 }
 
 // Tile list: valid rows per sort block, then consecutive blocks of one expert paired.
-// tiles[t] = {first row, valid rows (a prefix), expert, 0}; ntiles = {count, nq zeroed counters}.
+// tiles[t] = {first row, valid rows (a prefix), expert, 0}; ntiles = {count, nq zeroed counters}
+// (w8: its 8 work queues and the done count).
 __global__ void moe_g2_count(const int* __restrict__ sids,
                              const int* __restrict__ nvalid_ids,
                              int M,
@@ -431,6 +432,7 @@ __global__ void __launch_bounds__(256, 1) moe_g2_gemm(const uint8_t* __restrict_
 constexpr int W8_NG       = 8;           // 16-row MFMA groups per wave (128 rows)
 constexpr uint32_t W8_OOB = 0xFFFF0000u; // store offset of padding rows: the buffer store drops it
 constexpr int W8_PUBCNT   = 36; // VMEM ops between a slot's last A DMA and its publish: 38 - 2
+constexpr int W8_CTL      = 10; // ctl: tile count, 8 work queues, WGs done
 
 struct W8Off
 {
@@ -473,6 +475,16 @@ __device__ __forceinline__ int w8_fetch(int* __restrict__ queues, int nitems, in
     return -1;
 }
 
+// Called by thread 0 after its WG's last fetch: the last WG to finish re-zeroes the queues and the
+// done count, so the next launch on the same tile list (a retry, a graph replay) runs every item.
+__device__ __forceinline__ void w8_done(int* __restrict__ ctl)
+{
+    __threadfence();
+    if(atomicAdd(&ctl[W8_CTL - 1], 1) == (int)gridDim.x - 1)
+        for(int i = 1; i < W8_CTL; ++i)
+            ctl[i] = 0;
+}
+
 // B goes to VGPRs in half-steps 1.5 K-steps ahead, the scales one step ahead, A to LDS by DMA 3
 // steps ahead; slot kt + 1 is published by a barrier two group-halves before step kt ends.
 __global__ void __launch_bounds__(512, 1) moe_g2_gemm_w8(const uint8_t* __restrict__ A,
@@ -504,7 +516,11 @@ __global__ void __launch_bounds__(512, 1) moe_g2_gemm_w8(const uint8_t* __restri
     int t      = RFL(w8_first[0]);
     int t_next = RFL(w8_first[1]);
     if(t < 0)
+    {
+        if(threadIdx.x == 0)
+            w8_done(ctl);
         return;
+    }
     const int tid = threadIdx.x, lane = tid & 63;
     const int wave    = RFL(tid >> 6);
     const rsrc_t rB   = mk_rsrc(Bw, 0xFFFFFFFFu);
@@ -749,6 +765,8 @@ __global__ void __launch_bounds__(512, 1) moe_g2_gemm_w8(const uint8_t* __restri
         t_next = RFL(w8_next[par ^ 1]);
         par ^= 1;
     }
+    if(tid == 0)
+        w8_done(ctl);
 #undef W8_B
 #undef W8_A
 #undef W8_AS
@@ -832,7 +850,7 @@ int64_t check_g2(const aiter_tensor_t& a2,
             sorted_weights.numel() >= sorted,
         "m3_tp1_moe_g2: sorted_weights must be a contiguous fp32 tensor of sorted_ids' size");
     check_i32(tiles, max_blocks * 4, "tiles");
-    check_i32(ntiles, w8 ? 9 : 1, w8 ? "ctl" : "ntiles");
+    check_i32(ntiles, w8 ? W8_CTL : 1, w8 ? "ctl" : "ntiles");
     AITER_CHECK(!w8 || m * topk * NH * 2 <= static_cast<int64_t>(W8_OOB),
                 "m3_tp1_moe_g2_w8: ",
                 m * topk,
@@ -906,7 +924,7 @@ void run_g2(const aiter_tensor_t& a2,
         static_cast<const int*>(cnt.data_ptr()),
         static_cast<int4*>(tiles.data_ptr()),
         static_cast<int*>(ntiles.data_ptr()),
-        w8 ? 8 : 0);
+        w8 ? W8_CTL - 1 : 0);
     if(w8)
         launch_w8(a2,
                   a2_scale,

@@ -27,7 +27,7 @@ void m3_tp1_moe_g2(const aiter_tensor_t& a2,                // [sorted, 1536] MX
                    int64_t m,
                    int64_t topk);
 
-// The same route rows from 8 waves per CU (per-XCD work queues); ctl: [>= 9] int32 queue state.
+// The same route rows from 8 waves per CU (per-XCD work queues); ctl: [>= 10] int32 queue state.
 // Route rows past its 32-bit store offsets (m * topk * 6144 * 2 > 0xFFFF0000) are refused.
 void m3_tp1_moe_g2_w8(const aiter_tensor_t& a2,
                       const aiter_tensor_t& a2_scale,
@@ -44,7 +44,8 @@ void m3_tp1_moe_g2_w8(const aiter_tensor_t& a2,
                       int64_t m,
                       int64_t topk);
 
-// moe_g2_w8 on a tile list and work-queue state m3_tp1_moe_sort wrote (no tile prepass).
+// moe_g2_w8 on a tile list and work-queue state m3_tp1_moe_sort wrote (no tile prepass); the
+// kernel re-zeroes the queues when done, so the list can be run again (not concurrently).
 void m3_tp1_moe_g2_w8_tiles(const aiter_tensor_t& a2,
                             const aiter_tensor_t& a2_scale,
                             const aiter_tensor_t& w2_b,
