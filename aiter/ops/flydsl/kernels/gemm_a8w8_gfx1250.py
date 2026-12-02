@@ -838,6 +838,16 @@ def launch_gemm_a8w8(
                 return wt, sb_k, sa_k
             return wt, None, None
 
+        # Lookahead (next sub-step's loads before this one's WMMAs) wins for block-scaled
+        # kernels with one or two A rows (32-scale ones from tile_k 512 and 3 buffers);
+        # PTPC gains nothing, and with three or more A rows the second B and scale set
+        # spills.
+        LOOKAHEAD = (
+            wmma_m_rep <= 2
+            and is_mxscale
+            and (mx128 or (tile_k >= 512 and num_buffers >= 3))
+        )
+
         def _kstep(buf, sbuf, ks, cur, nxt_ks, prefetch_kt=None):
             # Issue the next sub-step's loads before this sub-step's WMMAs; with a single
             # A row, prefetch the next A row too (with two, the longer queue costs more).
@@ -847,7 +857,7 @@ def launch_gemm_a8w8(
                 act_f = [_rmem(16, load_a(buf, wm, ks)) for wm in _FRONT]
             act_b = [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
             nxt, ahead = None, 0
-            if const_expr(nxt_ks is not None):
+            if const_expr(nxt_ks is not None and LOOKAHEAD):
                 n_state = _load_state(buf, sbuf, nxt_ks)
                 n_f = None
                 if const_expr(len(_BACK) == 0):
@@ -863,6 +873,8 @@ def launch_gemm_a8w8(
             if const_expr(len(_BACK) > 0):
                 rocdl.s_wait_dscnt(ahead)
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
+            if const_expr(nxt_ks is not None and not LOOKAHEAD):
+                nxt = (_load_state(buf, sbuf, nxt_ks), None)
             return nxt
 
         def compute_ktile_row(buf, sbuf, prefetch_kt):

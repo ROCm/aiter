@@ -12,7 +12,12 @@ by shuffle_mxfp8_bpreshuffle_scale (whose layout test_w_scale_layout checks).
 """
 
 import argparse
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -474,6 +479,72 @@ def test_tuner_catalog():
         assert catalog.kernels_list[row.kernelId].name == row.kernelName, row
 
 
+# Child of test_row_kernel_spills: compiles (COMPILE_ONLY) every tuned generic row-path
+# kernel with three or more A rows and prints its kernel descriptor's scratch size.
+ROW_KERNEL_CHILD = r"""
+import glob, json, os, re, shutil
+import aiter
+import aiter.aot.flydsl.gemm as A
+
+root, dump = os.path.dirname(aiter.__file__), os.environ["FLYDSL_DUMP_DIR"]
+seen, scratch = set(), {}
+for f in sorted(glob.glob(root + "/configs/*.csv") + glob.glob(root + "/configs/model_configs/*.csv")):
+    try:
+        jobs = A.parse_csv(f)
+    except Exception:  # a CSV that is no FlyDSL GEMM table
+        continue
+    for job in jobs:
+        name = str(job.get("kernel_name", ""))
+        m = re.search(r"_wmma_t(\d+)x(\d+)x\d+_mw(\d+)_nw(\d+)", name)
+        if not (m and name.startswith(("flydsl_mxfp8", "flydsl_bpreshuffle", "flydsl_bmm"))):
+            continue
+        if "compute" in name or not str(job.get("gfx", "gfx1250")).startswith("gfx1250"):
+            continue
+        rows, cols = int(m[1]) // int(m[3]) // 16, int(m[2]) // int(m[4]) // 16
+        if rows < 3 or (rows % 2 == 0 and cols % 2 == 0 and rows * cols >= 8):
+            continue  # not the row path with three or more A rows
+        key = (name, job.get("w_scale_block"), job.get("x_block"))
+        if key in seen:
+            continue
+        seen.add(key)
+        shutil.rmtree(dump, ignore_errors=True)
+        os.makedirs(dump)
+        A.replay(job)
+        for isa in glob.glob(dump + "/**/*final_isa.s", recursive=True):
+            text = open(isa).read()
+            scratch[os.path.basename(os.path.dirname(isa))] = int(
+                re.search(r"\.private_segment_fixed_size:\s+(\d+)", text)[1]
+            )
+print("SCRATCH" + json.dumps(scratch))
+"""
+
+
+def test_row_kernel_spills():
+    """A tuned generic row-path kernel with three or more A rows does not spill: the
+    next-sub-step lookahead is for one or two A rows, since with more it holds a second
+    B and scale set past the VGPR budget (spills, one wave per SIMD)."""
+    with tempfile.TemporaryDirectory() as dump:
+        env = {
+            **os.environ,
+            "COMPILE_ONLY": "1",
+            "FLYDSL_DEBUG_DUMP_ASM": "1",
+            "FLYDSL_DUMP_DIR": dump,
+            "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+            "AITER_FLYDSL_AOT_CACHE": "0",
+        }
+        out = subprocess.run(
+            [sys.executable, "-c", ROW_KERNEL_CHILD],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    scratch = json.loads(out.rsplit("SCRATCH", 1)[1])
+    assert scratch, "no row-path kernel with three or more A rows was compiled"
+    spilled = {name: size for name, size in scratch.items() if size}
+    assert not spilled, f"spilling kernels (scratch bytes): {spilled}"
+
+
 if __name__ == "__main__":
     torch.set_default_device("cuda")
     parser = argparse.ArgumentParser(
@@ -501,6 +572,7 @@ if __name__ == "__main__":
     if get_gfx() == "gfx1250":
         test_untuned_fallback_pick()
         test_tuner_catalog()
+        test_row_kernel_spills()
         test_fused_splitk_whole_row_passes()
         test_fused_splitk_large_row_stride()
         df = pd.DataFrame(
