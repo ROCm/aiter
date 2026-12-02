@@ -5,8 +5,11 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith as arith_dialect
 from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr.extern import ffi
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
@@ -37,9 +40,10 @@ from .tensor_shim import (
 # ── VGPR pins (mxfp4 partition; no env knobs) ───────────────────────────
 # Acc@512, A@0, B@256. Optional flydsl 0.4.2+ sched_vgpr; older wheels noop.
 try:
+    from flydsl.expr.rocdl.experimental import sched_sgpr as _sched_sgpr
     from flydsl.expr.rocdl.experimental import sched_vgpr as _sched_vgpr
 except ImportError:  # pragma: no cover
-    _sched_vgpr = None
+    _sched_vgpr = _sched_sgpr = None
 
 _HAS_SCHED_VGPR = _sched_vgpr is not None
 _ACC_VGPR_BASE = 512
@@ -75,6 +79,71 @@ def _pin_b_frag(raw_val, slot: int):
 
 def _pin_scale_word(raw_val, slot: int):
     return _pin_vgpr(fx.Int32(raw_val), _ASM_SCALE_BASE + slot)
+
+
+# ── ``_pgl``: the PyGcn ASM kernel's main loop (mxfp8_gemm_fly_gfx1250.py) ──
+# C tile (wm, wn) in bank (wt half + 2 * act half); fragment sets 0 (seed) / 1
+# per parity (0: lead = wt, 1: lead = act); LDS addresses in bank 0 and their
+# copies at 256 * bank + _PGL_ADDR_COPY in banks 1..3.
+_PGL_ACC = (4, 256, 512, 768)
+_PGL_FRAG = ({"b": (896, 132), "a": (640, 384)}, {"b": (384, 640), "a": (896, 132)})
+_PGL_ADDR = {"a": 214, "b": 218, "sa": 222, "sb": 223}
+_PGL_ADDR_COPY = {"a": 192, "b": 196, "sa": 200, "sb": 201}
+_PGL_SERPENTINE = [(i, j if i % 2 == 0 else 3 - j) for i in range(4) for j in range(4)]
+
+
+def _pgl_acc_reg(wm, wn):
+    return _PGL_ACC[wn // 4 + 2 * (wm // 4)] + 8 * (wn % 4) + 32 * (wm % 4)
+
+
+def _pgl_msb_side(cur0, pre0, pre1, issue, issue_alt, bar, bar_alt, tdm, tdm_alt):
+    """s_set_vgpr_msb latches (cur, prev) of one parity; banks are (dst, src0, src1, src2):
+    beat head (step 0 / 1..3), then (enter, scale detour, back) at phases 1, 2, 3."""
+    pp = lambda cur, alt, pre: ((cur, pre), (alt, cur), (cur, alt))  # noqa: E731
+    return (
+        (cur0, pre0),
+        (cur0, pre1),
+        pp(issue, issue_alt, cur0),
+        pp(bar, bar_alt, issue),
+        pp(tdm, tdm_alt, bar),
+    )
+
+
+_PGL_MSB = (
+    _pgl_msb_side(
+        (0, 3, 2, 0),
+        (3, 0, 0, 0),
+        (3, 0, 1, 3),
+        (1, 0, 2, 1),
+        (0, 0, 2, 1),
+        (2, 3, 1, 2),
+        (0, 3, 1, 2),
+        (3, 0, 1, 3),
+        (0, 0, 1, 3),
+    ),
+    _pgl_msb_side(
+        (0, 1, 3, 0),
+        (3, 0, 0, 0),
+        (3, 2, 0, 3),
+        (2, 1, 0, 2),
+        (0, 1, 0, 2),
+        (1, 2, 3, 1),
+        (0, 2, 3, 1),
+        (3, 2, 0, 3),
+        (0, 2, 0, 3),
+    ),
+)
+
+
+# Region markers of the sandbox LLVM (exact-asm branch): inside, no compiler
+# waits / hazard fixes / MSB switches / reordering; flags = counters to flush.
+_exact_region_begin = ffi("llvm.amdgcn.exact.region.begin", ["int32"], "void")
+_exact_region_end = ffi("llvm.amdgcn.exact.region.end", [], "void")
+
+
+def _pgl_msb_imm(latch):
+    nib = lambda d, s0, s1, s2: s0 | s1 << 2 | s2 << 4 | d << 6  # noqa: E731
+    return nib(*latch[1]) << 8 | nib(*latch[0])
 
 
 @flyc.jit
@@ -118,6 +187,7 @@ def launch_gemm_a8w8_256x256(
     c_vmem_store: Constexpr[bool] = False,
     xcd_swizzle: Constexpr[int] = 0,
     rotate_n: Constexpr[bool] = False,
+    pygcn_loop: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -148,7 +218,11 @@ def launch_gemm_a8w8_256x256(
     starts its N strip at a different tile, so concurrent clusters read
     different B tiles instead of all waiting on the same cold ones. It also
     gives mid-K nb2 persistent kernels the single-stage A-scale panel that C
-    relocation needs."""
+    relocation needs.
+    ``pygcn_loop`` (``_pgl``; nb4 256x256 mxfp8_32 ``_aspre`` clusters): the
+    steady K loop is the PyGcn ASM kernel's (beat order, register plan, waits,
+    MSB switches, in-place TDM descriptor) inside an LLVM exact region; needs
+    the sandbox LLVM (llvm.amdgcn.exact.region.*)."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -379,6 +453,11 @@ def launch_gemm_a8w8_256x256(
     BB_OK = c_relocate and num_buffers == 4 and KPAIR == 1
     BB_SLOT = 2
     DRAIN_PREF_BEFORE = [sum(DRAIN_PREF[:g]) for g in range(UNROLL)]
+    PGL = pygcn_loop
+    assert not PGL or (
+        UNROLL == 4 and tile_m == tile_n == 256 and mx32 and a_scale_preshuffled
+    ), "pygcn_loop needs nb4 256x256 mxfp8_32 with a preshuffled A scale"
+    assert not PGL or use_cluster, "pygcn_loop signals the cluster barrier"
     if ARENA_B > lds_cap:
         raise RuntimeError(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
@@ -400,6 +479,7 @@ def launch_gemm_a8w8_256x256(
         + (f"_xcd{xcd_swizzle}" if xcd_swizzle else "")
         + ("_cv" if c_vmem_store else "")
         + ("_rn" if rotate_n else "")
+        + ("_pgl" if pygcn_loop else "")
     )
 
     def _run_tile(
@@ -847,6 +927,27 @@ def launch_gemm_a8w8_256x256(
             ]
             for sb_sel in range_constexpr(2)
         ]
+        if const_expr(PGL):
+            wmma_atoms_r = {
+                (sa, sb, ra, rb): fx.make_mma_atom(
+                    fx.rocdl.WMMAScale(
+                        WMMA_M,
+                        WMMA_N,
+                        WMMA_K,
+                        fx.Float8E4M3FN,
+                        fx.Float8E4M3FN,
+                        fx.Float32,
+                        opsel_a=sa,
+                        opsel_b=sb,
+                        reuse_a=ra,
+                        reuse_b=rb,
+                    )
+                )
+                for sa in range(2)
+                for sb in range(2)
+                for ra in (False, True)
+                for rb in (False, True)
+            }
         c_frags = [None] * n_acc
         for qm in range_constexpr(2):
             for qn in range_constexpr(2):
@@ -874,7 +975,9 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(acc_zero is None)
                     else acc_zero
                 )
-                if const_expr(_HAS_SCHED_VGPR):
+                if const_expr(PGL):
+                    z = _pin_vgpr(z, _pgl_acc_reg(*divmod(cf_i, wmma_n_rep)))
+                elif const_expr(_HAS_SCHED_VGPR):
                     z = _pin_acc_vec(z, cf_i)
                 cf.store(z)
 
@@ -886,7 +989,10 @@ def launch_gemm_a8w8_256x256(
 
         def _rmem(n, v, *, kind=None, slot=0, phase=0):
             del phase
-            if const_expr(_HAS_SCHED_VGPR and kind == "a"):
+            if const_expr(PGL and kind is not None):
+                # The drain runs parity 0: set 1 in its pygcn registers.
+                v = _pin_vgpr(v, _PGL_FRAG[0][kind][1] + slot * _FRAG_VGPRS)
+            elif const_expr(_HAS_SCHED_VGPR and kind == "a"):
                 v = _pin_a_frag(v, slot)
             elif const_expr(_HAS_SCHED_VGPR and kind == "b"):
                 v = _pin_b_frag(v, slot)
@@ -1875,9 +1981,10 @@ def launch_gemm_a8w8_256x256(
                 tdm_ops.tensor_load_2d(_prepare_tdm(s, _seed_delta(s)))
             rocdl.sched_barrier(0)
 
-        for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
-            for thunk in group:
-                thunk()
+        if const_expr(not PGL):
+            for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
+                for thunk in group:
+                    thunk()
         if const_expr(WAR_SCHED):
             for sm in range_constexpr(N_SA):
                 seed_sa[sm].store(
@@ -1934,23 +2041,353 @@ def launch_gemm_a8w8_256x256(
                     if do_sync:
                         cluster.cluster_barrier()
 
+        def _pgl_steady(wave_c):
+            """PyGcn ``softpipe_beat`` x 4 per revolution in an exact region: the
+            author's waits, barriers and MSB switches in source order, pinned
+            registers, and the TDM descriptor advanced in place (K-mux)."""
+            par = wave_c % 2
+            lead, foll = ("b", "a") if const_expr(par == 0) else ("a", "b")
+            msb = _PGL_MSB[par]
+            seeds = {"a": seed_a, "b": seed_b, "sa": seed_sa, "sb": seed_sb}
+            # LDS addresses: one VGPR per A/B stage and per scale ring (the stage is
+            # an immediate), plus a copy in each MSB bank 1..3, since a ds_load
+            # address shares the src0 MSB field with the WMMA src0.
+            pgl_addr = {}
+            for name, addrs in (
+                ("a", stage_a_addr),
+                ("b", stage_b_addr),
+                ("sa", stage_sa_addr),
+                ("sb", stage_sb_addr),
+            ):
+                for s in range_constexpr(UNROLL if len(name) == 1 else 1):
+                    v = _pin_vgpr(fx.Int32(addrs[s]), _PGL_ADDR[name] + s)
+                    for bank in range_constexpr(4):
+                        reg = 256 * bank + _PGL_ADDR_COPY[name] + s
+                        pgl_addr[(name, s, bank)] = (
+                            _pin_vgpr(v, reg) if const_expr(bank) else v
+                        )
+
+            def frag_reg(kind, kset, i):
+                return _PGL_FRAG[par][kind][kset] + 16 * i
+
+            def load_frag(kind, stage, idx, addr):
+                _, row, span = _frag_geom(kind, stage)
+                return _join(
+                    [
+                        Vec(lds_load_b128(addr, idx * row + span * j))
+                        for j in range_constexpr(DS_PER_FRAG)
+                    ]
+                )
+
+            def load_scale(kind, stage, w, addr):  # STAGE_SA == STAGE_SB (_aspre)
+                v = lds_load_b32(addr, stage * STAGE_SA + w * SUPER_K)[0]
+                return fx.Int32(_pin_scale_word(v, w + (0 if kind == "a" else N_SA)))
+
+            # Fill in pygcn order (scales, follow, lead; the first beat's
+            # s_wait_dscnt 8 leaves the last two lead fragments in flight) through
+            # the bank-1 address copies: no in-loop load of stage 0 uses them, so no
+            # address arithmetic is CSE'd into the loop.
+            for w in range_constexpr(2):
+                for kind in ("a", "b"):
+                    sw = load_scale(kind, 0, w, pgl_addr[("s" + kind, 0, 1)])
+                    seeds["s" + kind][w].store(Vec.from_elements([sw], fx.Int32))
+            for kind in (foll, lead):
+                for i in range_constexpr(4):
+                    v = load_frag(kind, 0, i, pgl_addr[(kind, 0, 1)])
+                    seeds[kind][i].store(_pin_vgpr(v, frag_reg(kind, 0, i)))
+
+            # SGPR plan: descriptor s[24:27] / s[28:35] (in place, at the TDM of
+            # beat 0 = K-tile 4), K cursor s71, limits s72 / s73, next words
+            # s[54:55] / s51 / s[52:53], step s[48:49], temps s60 / s[62:63].
+            def sgpr(v, r, entry=False):
+                # A loop-entry value is first moved by asm (an empty tied asm for
+                # a descriptor), so that it is a fresh value only the pin hints.
+                if const_expr(entry):
+                    vec = isinstance(v, Vec)
+                    mov = (
+                        ""
+                        if vec
+                        else f"s_mov_b{64 if isinstance(v, fx.Int64) else 32} $0, $1"
+                    )
+                    v = type(v)(
+                        llvm_dialect.inline_asm(
+                            as_ir_value(v).type,
+                            [as_ir_value(v)],
+                            mov,
+                            "=s,0" if vec else "=s,s",
+                            has_side_effects=True,
+                        )
+                    )
+                return type(v)(_sched_sgpr(as_ir_value(v), r))
+
+            def u64(v, i):
+                return Vec.from_elements([v[i], v[i + 1]], fx.Int32).bitcast(fx.Int64)[
+                    0
+                ]
+
+            def u32x2(x):
+                return list(Vec.from_elements([x], fx.Int64).bitcast(fx.Int32))
+
+            regs = {"k_pos": (71, 1), "k_lim": (72, 1), "dg0": (24, 4), "dg1": (28, 8)}
+            st = {n: fx.make_rmem_tensor(w, fx.Int32) for n, (_, w) in regs.items()}
+
+            def put(n, v, entry=False):  # v: scalar, or the lanes of dg0 / dg1
+                if const_expr(isinstance(v, list)):
+                    st[n].store(sgpr(Vec.from_elements(v, fx.Int32), regs[n][0], entry))
+                else:
+                    st[n].store(
+                        Vec.from_elements([sgpr(v, regs[n][0], entry)], fx.Int32)
+                    )
+
+            def get(n):
+                return Vec(st[n].load()) if n.startswith("dg") else st[n].load()[0]
+
+            g0 = Vec(_prepare_tdm(0, 4 * tdm_global_step).dgroup0)
+            g1 = Vec(tdm_desc.dgroup1)
+            k_lim = fx.Int32(SUPERS * tile_k)
+            put("k_pos", fx.Int32(0), True)
+            put("k_lim", k_lim, True)
+            put("dg0", list(g0), True)
+            put("dg1", list(g1), True)
+            nxt = dict(  # past K the next TDM loads nothing (k_lim_next = k_lim)
+                k_lim=sgpr(k_lim, 73, True),
+                base=sgpr(u64(Vec(_prepare_tdm(0, last_delta).dgroup0), 2), 54, True),
+                pitch=sgpr(g1[1], 51, True),
+                dims=sgpr(u64(g1, 2), 52, True),
+                step=sgpr(fx.Int64(tdm_global_step), 48, True),
+            )
+            k_end = sgpr(n_full * (UNROLL * tile_k), 19, True)  # pygcn: K in s19
+            lds_ring = (
+                (PLANAR_A_BASE, STAGE_A),
+                (PLANAR_B_BASE, STAGE_B),
+                (PLANAR_SA_BASE, STAGE_SA),
+                (PLANAR_SB_BASE, STAGE_SB),
+            )[wave_c]
+            loop_test = [None]
+
+            def k_advance():
+                """softpipe_k_advance_steps(0x280) in 5 groups: point the
+                descriptor at K-tile k + 5 (the next beat's TDM); past K, zero its
+                dims so that the TDM loads nothing."""
+                t = {}
+
+                def k0():
+                    t["probe"] = sgpr(get("k_pos") + 5 * tile_k, 60)
+                    t["c"] = fx.Uint32(t["probe"]) < fx.Uint32(get("k_lim"))
+                    put("k_lim", t["c"].select(get("k_lim"), nxt["k_lim"]))
+
+                def k1():
+                    d0, d1 = get("dg0"), get("dg1")
+                    base = t["c"].select(u64(d0, 2), nxt["base"])
+                    put("dg0", [d0[0], d0[1]] + u32x2(base))
+                    pitch = t["c"].select(d1[1], nxt["pitch"])
+                    dims = t["c"].select(u64(d1, 2), nxt["dims"])
+                    put("dg1", [d1[0], pitch] + u32x2(dims) + list(d1)[4:])
+
+                def k2():
+                    step = sgpr(t["c"].select(nxt["step"], fx.Int64(0)), 62)
+                    d0 = get("dg0")
+                    put("dg0", [d0[0], d0[1]] + u32x2(u64(d0, 2) + step))
+                    t["c"] = fx.Uint32(t["probe"]) < fx.Uint32(nxt["k_lim"])
+
+                def k3():
+                    d1 = get("dg1")
+                    dims = t["c"].select(u64(d1, 2), fx.Int64(0))
+                    put("dg1", [d1[0], d1[1]] + u32x2(dims) + list(d1)[4:])
+
+                def k4():  # nsw -> s_addk_co_i32; the last beat's compare loops
+                    nsw = ir.Attribute.parse("#arith.overflow<nsw>")
+                    k = arith_dialect.addi(
+                        as_ir_value(get("k_pos")),
+                        as_ir_value(fx.Int32(tile_k)),
+                        overflow_flags=nsw,
+                    )
+                    put("k_pos", fx.Int32(k))
+                    loop_test[0] = get("k_pos") < k_end
+
+                return [k0, k1, k2, k3, k4]
+
+            def set_lds(step):  # dg0[1] = this stage of the wave's ring
+                imm = lds_ring[0] + step * lds_ring[1]
+                return llvm_dialect.inline_asm(
+                    T.i32, [], f"s_mov_b32 $0, {imm}", "=s", has_side_effects=True
+                )
+
+            def tdm(s25):
+                d0 = get("dg0")
+                put("dg0", [d0[0], fx.Int32(s25), d0[2], d0[3]])
+                tdm_ops.tensor_load_2d(
+                    tdm_ops.TDMDescriptor2D(
+                        as_ir_value(get("dg0")), as_ir_value(get("dg1"))
+                    )
+                )
+
+            def beat(step):
+                mode = [None]
+
+                def set_msb(latch):
+                    imm = _pgl_msb_imm(latch)
+                    llvm_dialect.inline_asm(
+                        None, [], f"s_set_vgpr_msb {imm:#x}", "", has_side_effects=True
+                    )
+                    mode[0] = latch[0]
+
+                def addr(name, stage):  # the copy that the current src0 bank reaches
+                    return pgl_addr[(name, stage, mode[0][1])]
+
+                frags = {
+                    (k, 0): [_rmem(16, seeds[k][i].load()) for i in range(4)]
+                    for k in "ab"
+                }
+                frags.update({(k, 1): [None] * 4 for k in "ab"})
+                scales = {
+                    k: [seeds["s" + k][w].load()[0] for w in range(2)] + [None] * 2
+                    for k in "ab"
+                }
+
+                def producers(kind, kset):
+                    """[scale pair, fragment 0..3] of one operand: set 1 from this
+                    stage, set 0 (the next seeds) from the next stage."""
+                    stage = step if const_expr(kset == 1) else (step + 1) % UNROLL
+
+                    def scale_pair():
+                        for w in range_constexpr(2 * kset, 2 * kset + 2):
+                            v = load_scale(kind, stage, w, addr("s" + kind, 0))
+                            if const_expr(kset == 1):
+                                scales[kind][w] = v
+                            else:
+                                seeds["s" + kind][w].store(
+                                    Vec.from_elements([v], fx.Int32)
+                                )
+
+                    def frag(i):
+                        v = load_frag(kind, stage, 4 * kset + i, addr(kind, stage))
+                        v = _pin_vgpr(v, frag_reg(kind, kset, i))
+                        if const_expr(kset == 1):
+                            frags[(kind, 1)][i] = _rmem(16, v)
+                        else:
+                            seeds[kind][i].store(v)
+
+                    return [scale_pair] + [lambda i=i: frag(i) for i in range(4)]
+
+                def phase(lead_set, foll_set, hooks):
+                    """16 WMMAs on one accumulator bank, serpentine over (lead,
+                    follow) with operand-reuse hints; hooks[k] run after WMMA k."""
+                    wt_set, act_set = (
+                        (lead_set, foll_set) if lead == "b" else (foll_set, lead_set)
+                    )
+                    rc = [(i, j) if lead == "b" else (j, i) for i, j in _PGL_SERPENTINE]
+                    for k in range_constexpr(16):
+                        for h in hooks.get(("pre", k), ()):
+                            h()
+                        r, c = rc[k]  # wt / act fragment
+                        nr, nc = rc[k + 1] if k < 15 else (None, None)
+                        wm, wn = 4 * act_set + c, 4 * wt_set + r
+                        idx = wm * wmma_n_rep + wn
+                        fx.gemm(
+                            wmma_atoms_r[(wn % 2, wm % 2, nr == r, nc == c)],
+                            c_frags[idx],
+                            frags[("b", wt_set)][r],
+                            frags[("a", act_set)][c],
+                            c_frags[idx],
+                            scale_a=scales["b"][wn // 2],
+                            scale_b=scales["a"][wm // 2],
+                        )
+                        acc = _pin_vgpr(c_frags[idx].load(), _pgl_acc_reg(wm, wn))
+                        c_frags[idx].store(acc)
+                        for h in hooks.get(k, ()):
+                            h()
+
+                def after(first, ps):
+                    return {first + i: [p] for i, p in enumerate(ps)}
+
+                def detour(latches, p):  # scale pair in another bank, then back
+                    return [lambda: set_msb(latches[1]), p, lambda: set_msb(latches[2])]
+
+                lead1, foll1 = producers(lead, 1), producers(foll, 1)
+                foll0, lead0 = producers(foll, 0), producers(lead, 0)
+                wait18 = [lambda: rocdl.s_wait_dscnt(18)]
+                # phase 0: C[L0, F0]; gather L1
+                rocdl.s_wait_dscnt(8)
+                set_msb(msb[0] if const_expr(step == 0) else msb[1])
+                phase(0, 0, {**after(0, lead1), ("pre", 8): wait18})
+                # phase 1: C[L1, F0]; gather F1
+                rocdl.s_wait_dscnt(8)
+                set_msb(msb[2][0])
+                hooks = {**after(1, foll1[1:]), 0: detour(msb[2], foll1[0])}
+                phase(1, 0, {**hooks, ("pre", 8): wait18})
+                # phase 2: C[L0, F1]; gather F0'; the TDM refills this stage
+                rocdl.s_wait_dscnt(0)
+                pipeline_fence_signal(outstanding=UNROLL - 2, use_cluster=False)
+                set_msb(msb[3][0])
+                s25 = []
+                hooks = after(3, foll0[1:])
+                hooks[0] = [lambda: s25.append(set_lds(step))]
+                hooks[2] = [lambda: pipeline_fence_wait(use_cluster=False)]
+                hooks[2] += detour(msb[3], foll0[0])
+                hooks[7] = [lambda: tdm(s25[0])]
+                if const_expr(step == UNROLL - 1 and wave_c == 0):
+                    hooks[15] = [
+                        lambda: rocdl.s_barrier_signal(cluster.CLUSTER_BARRIER_ID)
+                    ]
+                phase(0, 1, hooks)
+                # phase 3: C[L1, F1]; gather L0'; K advance
+                set_msb(msb[4][0])
+                hooks = {**after(1, lead0[1:]), 0: detour(msb[4], lead0[0])}
+                for k, grp in enumerate(k_advance()):
+                    hooks[5 + k] = [grp]
+                phase(1, 1, hooks)
+
+            if const_expr(BB_OK):  # the deferred first refill, before the loop
+                if defer == 1:
+                    _deferred_slots()
+            if n_full > 0:  # (no loop guard inside the region)
+                _exact_region_begin(0x1FD)  # dscnt / tensorcnt in flight: beats wait
+                more = n_full > 0
+                while more:
+                    for g in range_constexpr(UNROLL):
+                        beat(g)
+                    rocdl.s_barrier_wait(cluster.CLUSTER_WAIT_ALL)
+                    more = loop_test[0]
+                _exact_region_end()
+                # (keeps MLIR from merging the four waves' identical exit blocks)
+                llvm_dialect.inline_asm(
+                    None, [], f"; pgl wave {wave_c}", "", has_side_effects=True
+                )
+
         wave_parity = fx.Int32(
             llvm_dialect.inline_asm(
                 T.i32,
                 [as_ir_value(rocdl.wave_id())],
-                "s_and_b32 $0, $1, 1",
+                f"s_and_b32 $0, $1, {3 if PGL else 1}",
                 "=s,s,~{scc}",
                 has_side_effects=True,
             )
         )
-        if wave_parity == 0:
-            _run_steady(0)
+        if const_expr(PGL):
+            if wave_parity == 0:
+                _pgl_steady(0)
+            elif wave_parity == 1:
+                _pgl_steady(1)
+            elif wave_parity == 2:
+                _pgl_steady(2)
+            else:
+                _pgl_steady(3)
         else:
-            _run_steady(1)
+            if wave_parity == 0:
+                _run_steady(0)
+            else:
+                _run_steady(1)
 
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
+        if const_expr(PGL):
+            # The loops end on the four waves' own registers: the drain reloads
+            # its seeds (stage 0 is intact until drain step 0 refills it).
+            for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
+                for thunk in group:
+                    thunk()
         for g in range_constexpr(UNROLL):
             if g < drain_s * KPAIR:
                 _compute_stage_lean(
