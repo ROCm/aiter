@@ -423,9 +423,15 @@ def test_gemm_a16w16_gfx950_small_m(M, N, K, out_dtype, backend):
     x, w = _gfx950_small_m_inputs(M, N, K)
     out = gemm_a16w16(x, w, dtype=out_dtype, backend=backend)
     assert out.shape == (M, N) and out.dtype == out_dtype
-    # The fp32 output is the accumulator, so the reference is the fp32 product.
-    ref = F.linear(x.float(), w.float()).to(out_dtype)
-    torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
+    if out_dtype == torch.bfloat16:
+        ref = F.linear(x.float(), w.float()).to(out_dtype)
+        torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
+        return
+    # The fp32 output is the fp32 accumulator, not a bf16 value widened to fp32.
+    # Measured error vs fp64: below 1e-6. One bf16 rounding step here is about 1e-2.
+    ref = (x.double() @ w.double().T).float()
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    assert not torch.equal(out, out.to(torch.bfloat16).float())
 
 
 @pytest.mark.parametrize("N, K", _GFX950_SMALL_M_SHAPES)
