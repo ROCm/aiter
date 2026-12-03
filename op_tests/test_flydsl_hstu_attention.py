@@ -512,7 +512,16 @@ _PP_MASKS = [
     (True, 20, 50, 0),  # contextual + window
     (True, 100, 700, 20),
     (False, 0, 0, 0),  # non-causal
+    # Non-causal masks run the per-element path: |q - k| <= W, targets and the
+    # prefix in effective IDs.
+    (False, 100, 0, 20),  # non-causal + window + targets
+    (False, 1, 0, 0),
+    (False, 0, 64, 0),  # non-causal + contextual
+    (False, 20, 50, 20),  # non-causal + contextual + window + targets
 ]
+
+# (head_dim, block_m): both production tiles at d=64, and the one d=128 admits.
+_PP_TILES = [(64, 512), (64, 256), (128, 256)]
 
 
 def _no_tuned_rows(monkeypatch):
@@ -577,15 +586,15 @@ def _assert_matches_ref(out, ref, max_seq_len):
 
 
 @requires_pp
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("block_m,block_n", [(512, 32), (256, 32)])
+@pytest.mark.parametrize("head_dim,block_m", _PP_TILES)
 @pytest.mark.parametrize(
     "causal,max_attn_len,contextual_seq_len,target_size", _PP_MASKS
 )
 def test_flydsl_hstu_attention_pingpong(
-    monkeypatch, head_dim, block_m, block_n, causal, max_attn_len,
-    contextual_seq_len, target_size,
+    monkeypatch, head_dim, block_m, causal, max_attn_len, contextual_seq_len,
+    target_size,
 ):  # fmt: skip
+    block_n = 32
     builds = _spy_pp_builds(monkeypatch)
     # 1100 > 2*512: every tile height sees a sequence spanning several Q tiles
     # and a partial last tile.
@@ -783,8 +792,7 @@ def test_flydsl_hstu_attention_pingpong_large_negative_scores(
 
 
 @requires_pp
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("block_m", [512, 256])
+@pytest.mark.parametrize("head_dim,block_m", _PP_TILES)
 def test_flydsl_hstu_attention_pingpong_exact_cancellation(head_dim, block_m):
     """q.k == 0 exactly, so every output is 0. The score must stay fp32 until
     the gate: rounding a prescaled Q to bf16 broke the cancellation (0.23)."""
@@ -843,6 +851,30 @@ def test_bias_slot_map_matches_patterns(kv_subtiles):
         _check_bias_slots(w, kv_subtiles, range(-4, jt + kv_subtiles + 8))
     for w in (10**6, 10**9):
         assert len(_bias_slot_check_range(w, kv_subtiles)) < 64
+
+
+@pytest.mark.parametrize(
+    "head_dim,block_m,ok",
+    [(64, 256, True), (64, 384, True), (64, 512, True), (64, 640, False),
+     (128, 256, True), (128, 384, False), (128, 512, False)],
+)  # fmt: skip
+def test_pingpong_gate_block_m_bound(head_dim, block_m, ok):
+    """The gate refuses the tiles that spill VGPRs, so an explicit override
+    cannot build one."""
+
+    def validate():
+        validate_hstu_attention_fwd_pp(
+            num_heads=2, head_dim=head_dim, hidden_dim=head_dim, causal=True,
+            max_attn_len=0, contextual_seq_len=0, has_targets=False, alpha=1.0,
+            dtype_str="bf16", block_m=block_m, block_n=32, num_waves=8,
+            waves_per_eu=2, arch="gfx942",
+        )  # fmt: skip
+
+    if ok:
+        validate()
+    else:
+        with pytest.raises(ValueError, match="block_m <="):
+            validate()
 
 
 @requires_pp

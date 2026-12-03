@@ -24,7 +24,9 @@ VALU-bound (the gate), so longer phases per barrier win.
   in phase V when a tile is staged.
 * sigmoid is read from a table in LDS, and a causal window without a contextual
   prefix is an additive bias loaded as GEMM1's initial accumulator, so phase V
-  has no transcendental and, under a window, no mask.
+  has no transcendental and, under a window, no mask. The other masks
+  (non-causal, where a window is |q - k| <= W, and the contextual prefix) are
+  applied per element in phase V.
 
 Tiles: (512,32,8,2) for d=64 without a window; (256,32,8,2) under a window or
 at d=128, where 512 spills. MI300X, bf16, B=1024 H=4 N=16384, against the
@@ -214,6 +216,14 @@ def validate_hstu_attention_fwd_pp(
             f"hstu attention fwd pp requires block_m >= 256, got {block_m}. At 128 "
             "the kernel fits 4 waves/SIMD, so a second workgroup co-resides and "
             "the phase alternation no longer owns the SIMD."
+        )
+    # Past these the tile spills VGPRs (gfx942, flydsl 0.5.5): at d=64, 640
+    # rows spill 0-8 and 768 rows ~300; at d=128, 384 rows spill 15-59.
+    max_block_m = 512 if head_dim == 64 else 256
+    if block_m > max_block_m:
+        raise ValueError(
+            f"hstu attention fwd pp requires block_m <= {max_block_m} at "
+            f"head_dim={head_dim}, got {block_m} (larger tiles spill VGPRs)"
         )
     if waves_per_eu < 0:
         raise ValueError(f"waves_per_eu must be non-negative, got {waves_per_eu}")
