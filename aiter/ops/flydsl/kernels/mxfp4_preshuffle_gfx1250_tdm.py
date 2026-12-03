@@ -841,39 +841,32 @@ def build_gemm_a8w4_tdm_task(
         assert TILES_PER_GROUP % cluster_m == 0
         total_n_tiles = ceildiv(i32_n, tile_n)
         total_m_tiles = ceildiv(schedule_rows if persistent_workers else i32_m, tile_m)
+        swz_id = bid_x // cluster_n if cluster_n > 1 else bid_x
+        local_n = bid_x - swz_id * cluster_n if cluster_n > 1 else 0
+        n_units = total_n_tiles // cluster_n if cluster_n > 1 else total_n_tiles
+        local_m = fx.block_idx.y if cluster_m > 1 else 0
+        m_units = (total_m_tiles + cluster_m - 1) // cluster_m
+        group_m_units = TILES_PER_GROUP // cluster_m
+        blocks_per_group = n_units * group_m_units
+        group = swz_id // blocks_per_group
+        group_first_tile = group * group_m_units
+        in_group = swz_id - group * blocks_per_group
+        rem_tiles = m_units - group_first_tile
+        group_tiles = (rem_tiles < group_m_units).select(rem_tiles, group_m_units)
+        m_unit = group_first_tile + (in_group - (in_group // group_tiles) * group_tiles)
+        m_tile = m_unit * cluster_m + local_m
+        blk_m = m_tile * tile_m
+        n_unit = in_group // group_tiles
+        blk_n = (
+            (n_unit * cluster_n + local_n) * tile_n
+            if cluster_n > 1
+            else n_unit * tile_n
+        )
         if const_expr(explicit_tile):
             # Persistent work item: the caller names the tile directly.
             m_tile = task_id
             blk_m = m_tile * tile_m
             blk_n = schedule_rows * tile_n
-            local_m = 0
-            local_n = 0
-            m_unit = m_tile
-            group_first_tile = m_tile
-        else:
-            swz_id = bid_x // cluster_n if cluster_n > 1 else bid_x
-            local_n = bid_x - swz_id * cluster_n if cluster_n > 1 else 0
-            n_units = total_n_tiles // cluster_n if cluster_n > 1 else total_n_tiles
-            local_m = fx.block_idx.y if cluster_m > 1 else 0
-            m_units = (total_m_tiles + cluster_m - 1) // cluster_m
-            group_m_units = TILES_PER_GROUP // cluster_m
-            blocks_per_group = n_units * group_m_units
-            swizzle_group = swz_id // blocks_per_group
-            group_first_tile = swizzle_group * group_m_units
-            in_group = swz_id - swizzle_group * blocks_per_group
-            rem_tiles = m_units - group_first_tile
-            group_tiles = (rem_tiles < group_m_units).select(rem_tiles, group_m_units)
-            m_unit = group_first_tile + (
-                in_group - (in_group // group_tiles) * group_tiles
-            )
-            n_unit = in_group // group_tiles
-            m_tile = m_unit * cluster_m + local_m
-            blk_m = m_tile * tile_m
-            blk_n = (
-                (n_unit * cluster_n + local_n) * tile_n
-                if cluster_n > 1
-                else n_unit * tile_n
-            )
         # A always follows the existing 1x4 direction: one M row broadcasts
         # across the four N columns, even when the physical cluster is 4x4.
         a_mcast_mask = (
@@ -1104,8 +1097,20 @@ def build_gemm_a8w4_tdm_task(
         gSA_base = fx.recast_iter(fx.Int32, arg_scale_a)
         gSB_base = fx.recast_iter(fx.Int32, arg_scale_b)
         if const_expr(enable_ep_scatter):
+            # Resolve every remote-scatter base before entering the GEMM
+            # pipeline.  cco_lsa_ptr reads winBase/stride4G from window metadata;
+            # keeping those reads out of the drain prevents their loadcnt waits
+            # from extending the final compute-to-scatter critical path.
+            import mori.cco.device.flydsl as _cco
+
+            ep_win = _cco.Window(fx.Int64(ep_arena_handle))
             _rm_i32 = fx.recast_iter(fx.Int32, arg_ep_row_map)
             _rm_addr = fx.Int64(fx.ptrtoint(_rm_i32))
+            # get_iter is otherwise pure, so LLVM sinks its kernarg pointer load
+            # to the drain where the rowmap descriptor first consumes it.  This
+            # empty side-effect asm is an ordering anchor only (zero ISA bytes).
+            # It lets the pointer load join the existing prologue kernarg loads,
+            # so they issue in one clause and share the already-required wait.
             llvm_dialect.InlineAsmOp(
                 res=None,
                 operands_=[_rm_addr.ir_value()],
@@ -1114,19 +1119,6 @@ def build_gemm_a8w4_tdm_task(
                 has_side_effects=True,
                 is_align_stack=False,
             )
-        if const_expr(enable_ep_scatter):
-            # Resolve every remote-scatter base before entering the GEMM
-            # pipeline.  cco_lsa_ptr reads winBase/stride4G from window metadata;
-            # keeping those reads out of the drain prevents their loadcnt waits
-            # from extending the final compute-to-scatter critical path.
-            import mori.cco.device.flydsl as _cco
-
-            ep_win = _cco.Window(fx.Int64(ep_arena_handle))
-            # get_iter is otherwise pure, so LLVM sinks its kernarg pointer load
-            # to the drain where the rowmap descriptor first consumes it.  This
-            # empty side-effect asm is an ordering anchor only (zero ISA bytes).
-            # It lets the pointer load join the existing prologue kernarg loads,
-            # so they issue in one clause and share the already-required wait.
             _ep_lsa0 = fx.Int64(ep_win.lsa_ptr(fx.Int32(0), 0))
             _ep_lsa1 = fx.Int64(ep_win.lsa_ptr(fx.Int32(1), 0))
         b_outer_row = eb64 * B_BATCH_ROWS + blk_n64 // 16

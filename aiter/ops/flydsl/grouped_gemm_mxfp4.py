@@ -80,8 +80,16 @@ def _select_cluster_m(csv_cluster_m: int, cluster_n: int, stage1_act: int) -> in
 
 
 def _select_num_waves_per_tensor_tdm(csv_num_waves: int) -> int:
-    """Select the CSV value or the two-wave default."""
-    num_waves = csv_num_waves if csv_num_waves in (1, 2, 4) else 2
+    """Selects the CSV value or falls back to the environment setting."""
+    if csv_num_waves in (1, 2, 4):
+        return csv_num_waves
+
+    try:
+        num_waves = int(os.environ.get("AITER_FLYDSL_NUM_WAVES_PER_TENSOR_TDM", "2"))
+    except ValueError as exc:
+        raise ValueError(
+            "AITER_FLYDSL_NUM_WAVES_PER_TENSOR_TDM must be 1, 2, or 4"
+        ) from exc
     if num_waves not in (1, 2, 4):
         raise ValueError(
             "AITER_FLYDSL_NUM_WAVES_PER_TENSOR_TDM must be 1, 2, or 4, got "

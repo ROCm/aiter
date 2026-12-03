@@ -2286,7 +2286,6 @@ def grouped_gemm_gfx1250_a8w4(
         _ov_n2 = _tdm_env("AITER_TDM_TILE_N2")
         _ov_k2 = _tdm_env("AITER_TDM_TILE_K2")
         _ov_nb2 = _tdm_env("AITER_TDM_NUM_BUFFERS2")
-        _ov_bth1 = _tdm_env("AITER_TDM_B_TH1")
         if any(
             v is not None
             for v in (_ov_m, _ov_n, _ov_k, _ov_nb, _ov_m2, _ov_n2, _ov_k2, _ov_nb2)
@@ -2312,8 +2311,6 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["tile_n2"] = _ov_n2 if _ov_n2 is not None else _base_n
             _tdm_kw["tile_k2"] = _ov_k2 if _ov_k2 is not None else _base_k
             _tdm_kw["num_buffers2"] = _ov_nb2 if _ov_nb2 is not None else _base_nb
-        if _ov_bth1 is not None:
-            _tdm_kw["tdm_b_th"] = _ov_bth1
 
         # Wave grid overrides, same stage1 -> stage2 fallback as the tiles above.
         _ov_mw = _tdm_env("AITER_TDM_M_WARP")
