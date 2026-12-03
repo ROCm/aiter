@@ -7,11 +7,12 @@ default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 ``kv_page_indices`` holds page ids), bottom-right causal, GQA.
 
 Algorithm (deliberately simple, a baseline to optimize from):
-  * one workgroup = 4 waves = 64 query rows of one (batch, head); a wave owns 16 rows;
-  * per 64-key tile: gather K/V rows through the page table into LDS, barrier;
-  * S^T = K Q^T and O^T = V^T P^T with 16x16x32 MFMA, so each lane holds the
-    scores / output of exactly one query row (lane % 16) and the softmax state
-    never moves between lanes except for the 4-lane row max / sum;
+  * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
+    M = block_m / 4 rows and runs MxM MFMAs (16x16x32 for M=16, 32x32x16 for M=32);
+  * per block_n-key tile: gather K/V rows through the page table into LDS, barrier;
+  * S^T = K Q^T and O^T = V^T P^T, so each lane holds the scores / output of
+    exactly one query row (lane % M) and the softmax state never moves between
+    lanes except for the row max / sum over the 64 / M lanes sharing a row;
   * online softmax in base 2, no software pipelining, no async copies.
 """
 
@@ -34,12 +35,9 @@ LOG2E = math.log2(math.e)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-BLOCK_M = NUM_WAVES * 16
-BLOCK_N = 64
 LDS_PAD = 8
 VEC = 8  # elements per 16-byte global load
-MFMA_K = 32  # gfx950 v_mfma_f32_16x16x32_{bf16,f16}
-LANE_K = MFMA_K // 4  # A/B operand elements per lane
+LANE_K = 8  # A/B operand elements per lane of gfx950 16x16x32 and 32x32x16 bf16/f16 MFMA
 
 _ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
 
@@ -53,21 +51,29 @@ def build_batch_prefill(
     causal: bool,
     softmax_scale: float,
     dtype: torch.dtype,
+    block_m: int = 128,
+    block_n: int = 64,
 ):
     D = head_dim
     GROUP = num_heads // num_kv_heads
     PAGE = page_size
     elem = _ELEM[dtype]
+    BLOCK_M, BLOCK_N = block_m, block_n
+    M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
+    assert M in (16, 32)
+    KD = 512 // M  # MFMA K
+    GROUPS = WAVE // M  # lanes sharing one query row
+    ACC = M * M // WAVE  # accumulator values per lane
     LDS_STRIDE = D + LDS_PAD
-    K_STEPS = D // MFMA_K
-    D_TILES = D // 16
-    N_TILES = BLOCK_N // 16
-    PV_STEPS = BLOCK_N // MFMA_K
-    SUBS = MFMA_K // 16  # S^T sub-tiles feeding one PV MFMA
+    K_STEPS = D // KD
+    D_TILES = D // M
+    N_BLK = BLOCK_N // M
+    PV_STEPS = BLOCK_N // KD
     VECS_PER_ROW = D // VEC
     LOADS_PER_THREAD = BLOCK_N * VECS_PER_ROW // THREADS
-    assert BLOCK_N * VECS_PER_ROW % THREADS == 0
+    assert BLOCK_N % KD == 0 and BLOCK_N * VECS_PER_ROW % THREADS == 0
     SCALE_LOG2E = softmax_scale * LOG2E
+    RED_SHIFTS = [s for s in (16, 32) if s >= M]
 
     @fx.struct
     class SharedStorage:
@@ -150,10 +156,10 @@ def build_batch_prefill(
             fx.copy(tr_atom, fx.make_view(base + fx.Int32(off), fx.make_layout(4, 1)), frag)
             return Vec(frag.load())
 
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, MFMA_K, elem))
+        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, KD, elem))
         a_frag = fx.make_rmem_tensor(LANE_K, elem)
         b_frag = fx.make_rmem_tensor(LANE_K, elem)
-        c_frag = fx.make_rmem_tensor(4, fx.Float32)
+        c_frag = fx.make_rmem_tensor(ACC, fx.Float32)
 
         def mfma(a, b, c):
             a_frag.store(Vec(a))
@@ -174,8 +180,13 @@ def build_batch_prefill(
         kv_head = head // GROUP
         wave = tid // WAVE
         lane = tid % WAVE
+        lm = lane % M  # query row in the wave, MFMA row of A / column of B
+        h = lane // M  # operand k slice [8h, 8h + 8)
         l16 = lane % 16
-        g = lane // 16
+
+        def acc_row(v):
+            """MFMA row held by accumulator value v of this lane."""
+            return h * 4 + ((v // 4) * 4 * GROUPS + v % 4)
 
         q_beg = load_i32(cuq_base, batch)
         q_len = load_i32(cuq_base, batch + 1) - q_beg
@@ -188,7 +199,7 @@ def build_batch_prefill(
             kv_len = imax(kv_len, fx.Int32(0))
 
         q0 = q_tile * BLOCK_M
-        q_row = q0 + wave * 16 + l16
+        q_row = q0 + wave * M + lm
         q_ok = q_row < q_len
         # Empty tiles of the max_seqlen_q grid exit before touching Q.
         if q0 < q_len:
@@ -197,7 +208,7 @@ def build_batch_prefill(
 
             q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
             q_frag = [
-                gload(q_base, q_off + fx.Int64(g * LANE_K + ks * MFMA_K), LANE_K)
+                gload(q_base, q_off + fx.Int64(h * LANE_K + ks * KD), LANE_K)
                 for ks in range_constexpr(K_STEPS)
             ]
 
@@ -246,19 +257,23 @@ def build_batch_prefill(
                     lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
                     lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
 
-            # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row 4g + l16 // 4,
-            # cols 4 * (l16 % 4) + [0..3], and receives col l16 of rows 4g + [0..3].
-            tr_off = (g * 4 + l16 // 4) * LDS_STRIDE + (l16 % 4) * 4
+            # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row R + l16 // 4,
+            # cols C + 4 * (l16 % 4) + [0..3], and receives col C + l16 of rows R + [0..3].
+            # Here R = 4h (+ the key base) and C = the group's 16 of this wave's M V^T rows.
+            tr_off = (h * 4 + l16 // 4) * LDS_STRIDE + (lm // 16) * 16 + (l16 % 4) * 4
 
             neg_inf = fx.Float32(float("-inf"))
             f_zero = fx.Float32(0.0)
-            zero4 = Vec.filled(4, 0.0, fx.Float32)
+            zero_acc = Vec.filled(ACC, 0.0, fx.Float32)
             c_scale = fx.Float32(SCALE_LOG2E)
-            sh16 = fx.Int32(16)
-            sh32 = fx.Int32(32)
             width = fx.Int32(WAVE)
 
-            init = [neg_inf, f_zero] + [zero4 for _ in range_constexpr(D_TILES)]
+            def row_reduce(x, op):
+                for sh in RED_SHIFTS:
+                    x = op(x, x.shuffle_xor(fx.Int32(sh), width))
+                return x
+
+            init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)]
             for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
@@ -269,24 +284,23 @@ def build_batch_prefill(
                 load_kv_tile(kv0)
                 gpu.barrier()
 
-                # S^T tile j: lane holds keys kv0 + j*16 + g*4 + [0..3] of row q_row.
+                # S^T block b: value v of this lane is key kv0 + b*M + acc_row(v) of row q_row.
                 x = []
-                for j in range_constexpr(N_TILES):
-                    s = zero4
+                for b in range_constexpr(N_BLK):
+                    s = zero_acc
                     for ks in range_constexpr(K_STEPS):
                         k_a = lds_load(
-                            k_lds, (l16 + j * 16) * LDS_STRIDE + g * LANE_K + ks * MFMA_K, LANE_K
+                            k_lds, (lm + b * M) * LDS_STRIDE + h * LANE_K + ks * KD, LANE_K
                         )
                         s = mfma(k_a, q_frag[ks], s)
-                    for i in range_constexpr(4):
-                        key = kv0 + g * 4 + (j * 16 + i)
-                        x.append(fx.Float32((key < row_lim).select(s[i] * c_scale, neg_inf)))
+                    for v in range_constexpr(ACC):
+                        key = kv0 + acc_row(v) + b * M
+                        x.append(fx.Float32((key < row_lim).select(s[v] * c_scale, neg_inf)))
 
                 row_max = x[0]
                 for i in range_constexpr(len(x) - 1):
                     row_max = row_max.maximumf(x[i + 1])
-                row_max = row_max.maximumf(row_max.shuffle_xor(sh16, width))
-                row_max = row_max.maximumf(row_max.shuffle_xor(sh32, width))
+                row_max = row_reduce(row_max, lambda a, b: a.maximumf(b))
                 m_new = m_old.maximumf(row_max)
                 m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
                 alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
@@ -295,22 +309,27 @@ def build_batch_prefill(
                 l_new = l_old * alpha
                 for pi in p:
                     l_new = l_new + pi
-                alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
+                alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
 
-                # PV step c: operand slot s*4 + r of lane group g is key c*MFMA_K + s*16 + g*4 + r,
-                # i.e. the S^T accumulator order. P and V must use this same key order.
+                # PV step c takes P values x[8c : 8c + 8]: operand slot e of this lane is the
+                # key of value 8c + e, i.e. the S^T accumulator order. V must read the same keys.
                 p_b = [
-                    Vec.from_elements(p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32).to(elem)
+                    Vec.from_elements(p[c * LANE_K : (c + 1) * LANE_K], fx.Float32).to(elem)
                     for c in range_constexpr(PV_STEPS)
                 ]
+
+                def v_key_base(c, part):
+                    f = c * LANE_K + part * 4
+                    return (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
+
                 for dt in range_constexpr(D_TILES):
-                    acc = o_acc[dt] * alpha4
+                    acc = o_acc[dt] * alpha_acc
                     for c in range_constexpr(PV_STEPS):
                         parts = [
                             lds_load_tr(
-                                v_lds, tr_off + (c * MFMA_K + s * 16) * LDS_STRIDE + dt * 16
+                                v_lds, tr_off + v_key_base(c, part) * LDS_STRIDE + dt * M
                             )
-                            for s in range_constexpr(SUBS)
+                            for part in range_constexpr(2)
                         ]
                         v_a = Vec.from_elements(
                             [part[r] for part in parts for r in range_constexpr(4)], elem
@@ -320,9 +339,7 @@ def build_batch_prefill(
 
                 results = yield [m_new, l_new] + o_acc
 
-            l_sum = fx.Float32(results[1])
-            l_sum = l_sum + l_sum.shuffle_xor(sh16, width)
-            l_sum = l_sum + l_sum.shuffle_xor(sh32, width)
+            l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
             inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
             inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
 
@@ -331,8 +348,13 @@ def build_batch_prefill(
             )
             if q_ok:
                 for dt in range_constexpr(D_TILES):
-                    out = (Vec(results[2 + dt]) * inv4).to(elem)
-                    gstore(o_base, o_off + fx.Int64(g * 4 + dt * 16), out)
+                    o_dt = Vec(results[2 + dt])
+                    for q in range_constexpr(ACC // 4):
+                        out = (
+                            Vec.from_elements([o_dt[q * 4 + r] for r in range_constexpr(4)], fx.Float32)
+                            * inv4
+                        ).to(elem)
+                        gstore(o_base, o_off + fx.Int64(acc_row(q * 4) + dt * M), out)
 
     @flyc.jit
     def launch(
@@ -400,8 +422,14 @@ def flydsl_batch_prefill(
     causal: bool = False,
     kv_last_page_lens: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    block_m: int | None = None,
+    block_n: int = 64,
 ) -> torch.Tensor:
-    """FlyDSL counterpart of ``mha_batch_prefill_func`` (no soft cap / window / sink / LSE / fp8)."""
+    """FlyDSL counterpart of ``mha_batch_prefill_func`` (no soft cap / window / sink / LSE / fp8).
+
+    ``block_m`` (query rows per workgroup, 64 or 128) defaults to 128 for head_dim <= 128
+    and 64 above; ``block_n`` is the keys per tile.
+    """
     if q.dtype not in _ELEM or k.dtype != q.dtype or v.dtype != q.dtype:
         raise NotImplementedError(f"dtype {q.dtype}/{k.dtype}/{v.dtype} not supported")
     if q.dim() != 3:
@@ -450,6 +478,10 @@ def flydsl_batch_prefill(
     if total_q == 0 or batch == 0:
         return out
     last = kv_last_page_lens if kv_last_page_lens is not None else kv_indptr
+    if block_m is None:
+        # At head_dim 256 a 128-row workgroup needs 256 VGPRs and 67.5 KiB LDS; the
+        # finer 64-row grid balances causal shapes better there.
+        block_m = 128 if head_dim <= 128 else 64
 
     exe = build_batch_prefill(
         num_heads,
@@ -459,6 +491,8 @@ def flydsl_batch_prefill(
         bool(causal),
         float(softmax_scale),
         q.dtype,
+        block_m,
+        block_n,
     )
     _run_compiled(
         exe,
@@ -476,7 +510,7 @@ def flydsl_batch_prefill(
         *v_strides,
         out.stride(0),
         out.stride(1),
-        (max_seqlen_q + BLOCK_M - 1) // BLOCK_M,
+        (max_seqlen_q + block_m - 1) // block_m,
         batch,
         current_stream_arg(q.device),
     )

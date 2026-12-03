@@ -163,7 +163,12 @@ FLY_KERNEL = "batch_prefill_kernel"
 
 
 def device_us(fn, iters, kernel_pat, warmup=3, repeats=3):
-    """Best of ``repeats`` (main-kernel us, all-kernels us) per call, from torch profiler device time."""
+    """Best of ``repeats`` (main-kernel us, all-kernels us) per call, from torch profiler device time.
+
+    The trace can miss launches (it often drops the last one of a long kernel), so the main
+    kernel is averaged over the launches it recorded; a repeat that kept fewer than half is
+    discarded.
+    """
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -173,13 +178,21 @@ def device_us(fn, iters, kernel_pat, warmup=3, repeats=3):
             for _ in range(iters):
                 fn()
             torch.cuda.synchronize()
-        main = total = 0.0
+        main = other = 0.0
+        launches = 0
         for ev in prof.key_averages():
-            total += ev.device_time_total
             if kernel_pat in ev.key:
                 main += ev.device_time_total
-        if best is None or main / iters < best[0]:
-            best = (main / iters, total / iters)
+                launches += ev.count
+            else:
+                other += ev.device_time_total
+        if 2 * launches < iters:
+            continue
+        main_us = main / launches
+        if best is None or main_us < best[0]:
+            best = (main_us, main_us + other / iters)
+    if best is None:
+        raise RuntimeError(f"profiler traces kept under half of the '{kernel_pat}' launches")
     return best
 
 
