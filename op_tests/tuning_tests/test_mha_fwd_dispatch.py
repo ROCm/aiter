@@ -5,6 +5,7 @@
 import contextlib
 import csv
 import os
+import random
 import tempfile
 import unittest
 from unittest import mock
@@ -97,6 +98,82 @@ def _key_args(max_seqlen_k=42700, **overrides):
     }
 
 
+def _string_key(hardware, **call):
+    """The key as the lookup built it before native keys: one CSV cell each."""
+    q, k, v = call["q"], call["k"], call["v"]
+    window = call["window_size"]
+    values = {
+        **dict(zip(policy.TUNING_HARDWARE_FIELDS, hardware)),
+        "mode": call["mode"],
+        "batch": call["cu_seqlens_q"].numel() - 1,
+        "total_q": q.shape[0],
+        "total_k": k.shape[0],
+        "max_seqlen_q": int(call["max_seqlen_q"]),
+        "max_seqlen_k": int(call["max_seqlen_k"]),
+        "min_seqlen_q": int(call["min_seqlen_q"]),
+        "nhead_q": q.shape[-2],
+        "nhead_k": k.shape[-2],
+        "hdim_q": q.shape[-1],
+        "hdim_v": v.shape[-1],
+        "dtype": str(q.dtype).removeprefix("torch."),
+        "causal": bool(call["causal"]),
+        "window_left": int(window[0]),
+        "window_right": int(window[1]),
+        "sink_size": int(window[2]) if len(window) > 2 else 0,
+        "dropout_p": float(call["dropout_p"]),
+        "logits_soft_cap": float(call["logits_soft_cap"]),
+        "how_v3_bf16_cvt": int(call["how_v3_bf16_cvt"]),
+        "return_lse": bool(call["return_lse"]),
+        "return_attn_probs": bool(call["return_attn_probs"]),
+        "has_bias": call["bias"] is not None,
+        "has_alibi": call["alibi_slopes"] is not None,
+        "has_sink": call["sink_ptr"] is not None,
+        "has_block_table": call["block_table"] is not None,
+        "has_q_descale": call["q_descale"] is not None,
+        "has_physical_padding": (
+            call["cu_seqlens_q_padded"] is not None
+            or call["cu_seqlens_k_padded"] is not None
+        ),
+        "is_grad": torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)),
+    }
+    return tuple(
+        policy.csv_scalar(values[field]) for field in policy.MHA_FWD_TUNING_KEY_FIELDS
+    )
+
+
+def _shaped(shape, dtype):
+    """A tensor with this shape and dtype and one element of storage."""
+    return torch.empty(1, dtype=dtype).expand(*shape)
+
+
+def _random_call(rng):
+    total_q = rng.choice([512, 4096, 8192])
+    total_k = rng.choice([total_q, 2 * total_q, 42700])
+    dtype = rng.choice([torch.bfloat16, torch.float16])
+    hdim_q = rng.choice([192, 128])
+    call = _key_args(
+        q=_shaped((total_q, 12, hdim_q), dtype),
+        k=_shaped((total_k, 12, hdim_q), dtype),
+        v=_shaped((total_k, 12, 128), dtype),
+        max_seqlen_q=total_q,
+        max_seqlen_k=total_k,
+        causal=rng.choice([False, True, 0, 1]),
+        dropout_p=rng.choice([0, 0.0, 0.5]),
+        logits_soft_cap=rng.choice([0, 0.0, 30.0]),
+        return_lse=rng.choice([False, True, 0]),
+        window_size=rng.choice(
+            [(-1, -1, 0), [-1, -1, 0], (128, 0, 0), (-1, -1), (64, 64, 4)]
+        ),
+        how_v3_bf16_cvt=rng.choice([0, 1, 2, None]),
+        bias=rng.choice([None, None, torch.empty(1)]),
+        sink_ptr=rng.choice([None, None, torch.empty(12)]),
+        alibi_slopes=rng.choice([None, None, torch.empty(12)]),
+    )
+    if rng.random() < 0.15:
+        call["q"].requires_grad_(True)
+    return call
+
+
 def _dummy_varlen_tensors():
     q = torch.empty((8, 12, 192), dtype=torch.bfloat16)
     k = torch.empty((16, 12, 192), dtype=torch.bfloat16)
@@ -172,7 +249,7 @@ class TestMhaFwdKey(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(
                     policy._mha_fwd_tuning_key(HARDWARE_CELLS, **call),
-                    MhaFwdProblem.from_mapping(row).key(),
+                    MhaFwdProblem.from_mapping(row).native_key(),
                 )
 
 
@@ -341,6 +418,49 @@ class TestMhaFwdLookup(_Table):
             self.assertIsNone(
                 policy.get_mha_fwd_tuned_backend(**_key_args(q=q, max_seqlen_q=2048))
             )
+
+    def test_the_native_key_finds_what_the_string_key_found(self):
+        rng = random.Random(5762)
+        calls = [_random_call(rng) for _ in range(300)]
+        reference = {}
+        for call in calls[::2]:
+            if call["how_v3_bf16_cvt"] is None:
+                continue
+            key = _string_key(HARDWARE_CELLS, **call)
+            reference.setdefault(key, rng.choice(sorted(policy.MHA_FWD_BACKENDS)))
+        rows = [
+            {**dict(zip(policy.MHA_FWD_TUNING_KEY_FIELDS, key)), "backend": b, "us": ""}
+            for key, b in reference.items()
+        ]
+        self.use(rows)
+        hits = misses = 0
+        for grad_enabled in (True, False):
+            with torch.set_grad_enabled(grad_enabled), _on_hardware():
+                for call in calls:
+                    want = None
+                    if call["how_v3_bf16_cvt"] is not None:
+                        want = reference.get(_string_key(HARDWARE_CELLS, **call))
+                    got = policy.get_mha_fwd_tuned_backend(**call)
+                    self.assertEqual(got, want)
+                    hits += got is not None
+                    misses += got is None
+        self.assertGreater(hits, 50)
+        self.assertGreater(misses, 50)
+
+    def test_the_cache_clear_resets_the_table(self):
+        path = self.use([_tuned_row("ck")])
+        with _on_hardware():
+            self.assertEqual(policy.get_mha_fwd_tuned_backend(**_key_args()), "ck")
+            old_table = policy._load_mha_fwd_tuning_table(path)
+            self.assertIn(
+                MhaFwdProblem.from_mapping(_problem_row()).native_key(), old_table
+            )
+            self.use([_tuned_row("opus")])
+            self.assertEqual(policy.get_mha_fwd_tuned_backend(**_key_args()), "ck")
+            policy.clear_mha_fwd_tuning_cache()
+            self.assertEqual(policy._load_mha_fwd_tuning_table.cache_info().currsize, 0)
+            self.assertEqual(policy.get_mha_fwd_tuned_backend(**_key_args()), "opus")
+            self.assertIsNot(policy._load_mha_fwd_tuning_table(path), old_table)
 
     def test_padded_or_paged_calls_skip_the_key(self):
         self.use([_tuned_row("opus")])
