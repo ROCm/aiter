@@ -11,10 +11,10 @@
     "wave_groups_n": 1,
     "k_unroll": 4,
     "right_cache_modifier": 2,
-    "left_cache_modifier": 0,
+    "left_cache_modifier": 2,
     "left_in_registers": true,
     "right_in_registers": false,
-    "b_lds_mode": "padding"
+    "b_lds_mode": "padding_swizzle"
   },
   "M_EQ_2": {
     "group_tile_m": 16,
@@ -31,7 +31,7 @@
     "left_cache_modifier": 0,
     "left_in_registers": true,
     "right_in_registers": false,
-    "b_lds_mode": "padding_swizzle"
+    "b_lds_mode": "padding"
   },
   "M_EQ_4": {
     "group_tile_m": 16,
@@ -243,13 +243,13 @@
     "stage_k": 64,
     "waves_per_group_m": 2,
     "waves_per_group_n": 4,
-    "traversal_group_m": 1,
+    "traversal_group_m": 2,
     "split_k": 1,
     "wave_groups_m": 1,
     "wave_groups_n": 1,
     "k_unroll": 1,
     "right_cache_modifier": 2,
-    "left_cache_modifier": 0,
+    "left_cache_modifier": 2,
     "left_in_registers": false,
     "right_in_registers": false,
     "b_lds_mode": "padding"
@@ -265,7 +265,7 @@
     "wave_groups_m": 1,
     "wave_groups_n": 1,
     "k_unroll": 1,
-    "right_cache_modifier": 2,
+    "right_cache_modifier": 0,
     "left_cache_modifier": 0,
     "left_in_registers": false,
     "right_in_registers": false,

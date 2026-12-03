@@ -37,7 +37,7 @@ _QWEN_PROJECTIONS = (
     (14336, 5120),
     (5120, 6144),
 )
-_TUNED_M = {1, 8, 32, 128, 512}
+_TUNED_M = {2**power for power in range(14)}
 
 
 @pytest.mark.parametrize("n,k", _QWEN_PROJECTIONS)
