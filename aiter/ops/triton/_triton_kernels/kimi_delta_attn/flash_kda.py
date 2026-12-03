@@ -48,7 +48,10 @@ Restrictions (the caller is expected to check these and fall back):
       each slot is dense ``[H, V, K]`` while ``stride(0)`` may be padded.
 """
 
+import contextlib
+import ctypes
 import functools
+import itertools
 import math
 import os
 
@@ -65,18 +68,14 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     exp,
     exp2,
     input_guard,
-    upload_ints,
-    wait_for_upload,
-)
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
-    chunk_index_pairs,
-    seq_bounds,
+    tensor_cache,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.utility.graph_alloc import _capture_id, persistent_alloc
 
 _LOGGER = AiterTritonLogger()
 
@@ -978,7 +977,7 @@ def _k1_gluon_schedule() -> tuple[int, int]:
 # both accept; only the gfx1250 kernels read CPL. With a zero floor, a device
 # with no published table takes this schedule in the wide branch.
 _K2_GLUON_FALLBACK = triton.Config(
-    {"BW": 64, "CPL": 2, "MIN_BLOCKS_PER_CU": 0}, num_warps=4
+    {"BW": 64, "CPL": 2, "MIN_BLOCKS_PER_CU": 0, "waves_per_eu": 0}, num_warps=4
 )
 _UNPUBLISHED = triton.Config({})
 
@@ -993,19 +992,29 @@ def _published_gluon_schedule(name: str) -> triton.Config | None:
 
 @functools.cache
 def _k2_gluon_schedule(
-    W: int, num_segs: int, H: int, kernel: str = "k2_ab_fused_gluon"
+    W: int, num_segs: int, H: int, kernel: str = "k2_ab_fused_gluon", wide: bool = False
 ) -> triton.Config:
     """The schedule of the Gluon K2 pass ``kernel``, which does not autotune:
     ``BW``, ``num_warps``, ``waves_per_eu`` and, on gfx1250, ``CPL``, the
     chunks per TDM load. The wide tile is taken while the grid stays above the
     published blocks-per-CU floor."""
-    wide = chunk_delta_attn_tuned_config(
+    cus = get_num_sms()
+
+    def fills(cfg):
+        blocks = (W // cfg.kwargs["BW"]) * num_segs * H
+        return (
+            W % cfg.kwargs["BW"] == 0
+            and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
+        )
+
+    packed = _published_gluon_schedule(f"{kernel}_packed")
+    if packed is not None and fills(packed):
+        return packed
+    cfg = chunk_delta_attn_tuned_config(
         f"{kernel}_wide", _K2_GLUON_FALLBACK, backend="gluon"
     )
-    bw = wide.kwargs["BW"]
-    blocks = (W // bw) * num_segs * H
-    if W % bw == 0 and blocks >= wide.kwargs["MIN_BLOCKS_PER_CU"] * get_num_sms():
-        return wide
+    if fills(cfg) or (wide and W % cfg.kwargs["BW"] == 0):
+        return cfg
     return chunk_delta_attn_tuned_config(
         f"{kernel}_narrow", _K2_GLUON_FALLBACK, backend="gluon"
     )
@@ -1071,7 +1080,7 @@ def _scan_schedule(n_seqs: int, H: int, V: int) -> tuple[int, int]:
     return _SCAN_BV_NARROW, 4
 
 
-def _choose_chunks_per_seg(n_chunks_max: int, n_seqs: int, H: int, V: int) -> int:
+def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True) -> int:
     """Segment length in chunks, or ``n_chunks_max`` to disable segmentation.
 
     The recurrence kernel gets ``n_segments * H * (V / BW)`` blocks, so with one
@@ -1086,11 +1095,36 @@ def _choose_chunks_per_seg(n_chunks_max: int, n_seqs: int, H: int, V: int) -> in
     if override:
         val = int(override)
         return n_chunks_max if val <= 0 else val
-    blocks = n_seqs * H * max(1, V // 32)
+    wide = _published_gluon_schedule("k2_c_gluon_packed") if nchs is not None else None
+    blocks = n_seqs * H * max(1, V // (wide.kwargs["BW"] if wide else 32))
     cus = get_num_sms()
-    # There has to be idle capacity to absorb the extra passes.
-    if blocks > cus:
+    # There has to be idle capacity to absorb the extra passes, unless the longest
+    # walk outlasts the device's share of all the work (one long sequence).
+    if blocks > cus and (
+        nchs is None or sum(nchs) * (blocks // n_seqs) >= n_chunks_max * cus
+    ):
         return n_chunks_max
+    if nchs is not None and one_wave:
+        # Shortest length that fits one wave of the CUs, if it pays for pass A + scan.
+        P = _published_gluon_schedule("flash_kda_gluon_plan").kwargs
+        lo = max(P["A8_MIN_LEN"], triton.cdiv(n_chunks_max, P["A8_MAX_SEGS"]))
+        lo = max(lo, round(P.get("SEG_SQRT", 0) * math.sqrt(n_chunks_max)))
+        long = P.get("PACKED_FROM_LEN")
+
+        def fit(room):
+            for L in range(lo, n_chunks_max):
+                progs = sum(triton.cdiv(n, L) for n in nchs if n > L or not long) * H
+                if progs <= room:
+                    return L, progs
+            return n_chunks_max, 0
+
+        L, progs = (
+            fit(cus) if n_chunks_max >= P.get("MIN_CHUNKS", 0) else (n_chunks_max, 0)
+        )
+        if long and long <= L < n_chunks_max:
+            L, progs = fit(2 * cus)
+        cost = P["SEG_FIXED_STEPS"] + P["SEG_DEVICE_STEPS"] * progs / cus
+        return n_chunks_max if n_chunks_max - L <= cost else L
     # And enough depth to amortize them, which no amount of idle capacity makes
     # up for.
     if n_chunks_max < _SEG_MIN_CHUNKS:
@@ -1106,40 +1140,270 @@ def _choose_chunks_per_seg(n_chunks_max: int, n_seqs: int, H: int, V: int) -> in
     return max(1, min(n_chunks_max, 1 << round(math.log2(n_chunks_max / segs))))
 
 
-def _align4(n: int) -> int:
-    # 16 bytes of int32: fast_launch keys on 16-byte pointer alignment.
-    return -(-n // 4) * 4
+@tensor_cache
+def _seq_bounds(cu_seqlens: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """``(bos, eos)`` per sequence.
+
+    Cached because reading it is a device-to-host copy issued after the prepare
+    kernel has been queued, so an uncached call stalls the host on that kernel
+    on every invocation rather than only on the first.
+    """
+    bounds = cu_seqlens.tolist()
+    return tuple((bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1))
 
 
 @functools.lru_cache(maxsize=64)
-def _build_metadata(
+def _seg_plan(seqs, C, L, H, taper):
+    nchs = [triton.cdiv(e - b, C) for b, e in seqs]
+    lens = [[L] * (max(n - 1, 0) // L) + [n - L * (max(n - 1, 0) // L)] for n in nchs]
+    longest = max(nchs)
+    k = nchs.count(longest)
+    b0 = triton.cdiv(longest, L)
+    spare = get_num_sms() // H - sum(map(len, lens))
+    if not taper:
+        return tuple(map(tuple, lens))
+    P = _published_gluon_schedule("flash_kda_gluon_plan").kwargs
+    smax = min(b0 + spare // k, max(b0, P["A8_MAX_SEGS"]))
+    if (
+        longest < max(P["TAPER_MIN_CHUNKS"], L + 1)
+        or longest > smax * L
+        or spare < k
+        or smax <= b0
+    ):
+        return tuple(map(tuple, lens))
+    c = longest / smax
+    while True:
+        t = []
+        while sum(t) < longest and len(t) < smax:
+            m = max(P["A8_MIN_LEN"], min(L, int(c - P["TAPER_RATE"] * len(t) + 1e-9)))
+            t.append(min(m, longest - sum(t)))
+        if sum(t) >= longest:
+            return tuple(tuple(t if n == longest else s) for n, s in zip(nchs, lens))
+        c += 0.05
+
+
+def _check_checkpoints(state, offsets, indices, N, H, V, K):
+    if state is None or state.dtype != torch.float32 or state.dim() != 4:
+        raise ValueError("checkpoint_state must be an fp32 [rows, H, V, K] tensor")
+    if tuple(state.shape[1:]) != (H, V, K) or state.stride()[1:] != (V * K, K, 1):
+        raise ValueError(
+            f"checkpoint_state rows must be packed [{H}, {V}, {K}] (V-first), got "
+            f"shape {tuple(state.shape)} and strides {state.stride()}"
+        )
+    # Read in place, never copied: they must be packed 1-D integer tensors.
+    for name, x in (
+        ("checkpoint_offsets", offsets),
+        ("checkpoint_state_indices", indices),
+    ):
+        if x is not None and (
+            x.dtype.is_floating_point or x.shape != (N,) or x.stride() != (1,)
+        ):
+            raise ValueError(f"{name} must be a contiguous integer [{N}] tensor")
+
+
+_GRAPH_HELD = {}
+
+
+def _upload(rows, device, scope, dtype=torch.int32):
+    # Pinned and non-blocking: a pageable copy would wait for the GPU queue.
+    src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
+    with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
+        out = src.to(device, non_blocking=True)
+    if scope[1] is not None:
+        _GRAPH_HELD[id(out)] = (src, out)
+    return out
+
+
+_WORKSPACES = {}
+_C_INTS = {torch.int32: ctypes.c_int32, torch.int64: ctypes.c_int64}
+
+
+def _workspace(name, shape, dtype, device, scope):
+    key = (name, str(device), scope[0])
+    buf, views = _WORKSPACES.get(key, (None, None))
+    view = None if views is None else views.get((shape, dtype))
+    if view is None:
+        n = math.prod(shape) * dtype.itemsize
+        if buf is None or buf.numel() < n:
+            with (
+                contextlib.nullcontext()
+                if scope[1] is None
+                else persistent_alloc(device)
+            ):
+                buf, views = torch.empty(n, dtype=torch.uint8, device=device), {}
+            _WORKSPACES[key] = (buf, views)
+        if len(views) > 64:
+            views.clear()
+        views[(shape, dtype)] = view = buf[:n].view(dtype).view(shape)
+    if scope[1] is not None:
+        _GRAPH_HELD[id(buf)] = buf
+    return view
+
+
+@functools.lru_cache(maxsize=64)
+def _host_tiles(seqs, C, dtype, device, scope):
+    ci, tiles = [], []
+    for n, (bos, eos) in enumerate(seqs):
+        for c in range(triton.cdiv(eos - bos, C)):
+            ci.append([n, c])
+            tiles.append([bos + c * C, min(C, eos - bos - c * C)])
+    return _upload(ci, device, scope, dtype), _upload(tiles, device, scope)
+
+
+@functools.lru_cache(maxsize=64)
+def _scf_table(nsegs, H, NVS, device, scope):
+    NX = get_num_xcds()  # pid % NX = XCD (round-robin dispatch)
+    streams, seg0 = [], 0
+    for n, nseg in enumerate(nsegs):
+        streams += [(n, h, nseg, seg0) for h in range(H)]
+        seg0 += nseg
+    P = sum(st[2] for st in streams)
+    scans = [[] for _ in range(NX)]
+    walks = [[] for _ in range(NX)]
+    x, rmax, done = 0, 1, 0
+    # XCD x ends at item round((x + 1) P / NX): boundaries on stream ends need no replica.
+    bnd = [((q + 1) * P + NX // 2) // NX for q in range(NX)]
+    for n, h, nseg, s0 in streams:
+        pieces, a = [], 0
+        while a < nseg:
+            while x < NX - 1 and done >= bnd[x]:
+                x += 1
+            take = min(nseg - a, max(bnd[x] - done, 1) if x < NX - 1 else nseg - a)
+            pieces.append((x, a, a + take))
+            done += take
+            a += take
+        rmax = max(rmax, len(pieces))
+        assert len(pieces) <= 8
+        nh = n * H + h
+        for r, (xp, a0, a1) in enumerate(pieces):
+            dn = 1 << 29 if r < len(pieces) - 1 else 0
+            items = [1 << 30 | dn | r << 26 | nh << 4 | v for v in range(NVS)]
+            scans[xp].append((items, a1 - 1))
+            for s in range(a0, a1):
+                aux = 0
+                if s == nseg - 1 and len(pieces) > 1:
+                    aux = sum(1 << q for q in range(len(pieces)) if q != r) | nh << 8
+                walks[xp].append((s, r << 26 | (s0 + s) * H + h, aux))
+    # Per XCD: scans first (longest first), then pass C by segment position.
+    lists = [
+        [
+            [e, cap]
+            for items, cap in sorted(scans[q], key=lambda t: -t[1])
+            for e in items
+        ]
+        + [[e, aux] for _, e, aux in sorted(walks[q], key=lambda t: t[0])]
+        for q in range(NX)
+    ]
+    tab = []
+    for i in range(max(len(lst) for lst in lists)):
+        for q in range(NX):
+            tab += lists[q][i] if i < len(lists[q]) else [-1, 0]
+    nscan = sum(len(scans[q]) * NVS for q in range(NX))
+    return _upload(tab, device, scope), rmax, nscan
+
+
+_EPOCH_BUFS = {}
+
+
+def _zeroed(name, device, n, dtype, scope):
+    buf = _EPOCH_BUFS.get((name, str(device), scope[0], None))
+    if scope[1] is not None and (buf is None or buf.numel() < n):
+        buf = _EPOCH_BUFS.get((name, str(device), *scope))
+    if buf is None or buf.numel() < n:
+        with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
+            buf = torch.zeros(n, dtype=dtype, device=device)
+        _EPOCH_BUFS[(name, str(device), *scope)] = buf
+    if scope[1] is not None:
+        _GRAPH_HELD[id(buf)] = buf
+    return buf
+
+
+def _call_epoch(device, scope):
+    # One int32 counter per stream; the gfx950 K1 advances it on the device, so
+    # CUDA graph replays get a new epoch too.
+    return _zeroed("epoch", device, 1, torch.int32, scope)
+
+
+def _epoch_buf(name, device, n, dtype, scope):
+    return _zeroed(name, device, max(n, 1 << 16), dtype, scope), _call_epoch(
+        device, scope
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _pass_a_rows(seqs, C, seg_lens, H, n_w, device, scope):
+    rows, g_chunk, i_seg = [], 0, 0
+    for (bos, eos), lens in zip(seqs, seg_lens):
+        c0 = 0
+        for k, m in enumerate(lens):
+            if k != len(lens) - 1:
+                rows.append(
+                    [i_seg, g_chunk + c0, m, bos + c0 * C, min(bos + (c0 + m) * C, eos)]
+                )
+            c0 += m
+            i_seg += 1
+        g_chunk += c0
+    items = sorted((-r[2], i, h) for i, r in enumerate(rows) for h in range(H))
+    n = len(items)
+    NX = get_num_xcds()  # pass A's remap_xcd runs with NUM_XCDS = get_num_xcds()
+    G = n * n_w
+    ppx, tall = (G + NX - 1) // NX, G % NX or NX
+    starts = [min(x, tall) * ppx + max(0, x - tall) * (ppx - 1) for x in range(NX + 1)]
+    cus = max(1, get_num_sms() // NX)
+    slot = []  # (XCD, wave, CU) of table row q (programs q * n_w ..)
+    for q in range(n):
+        x = max(y for y in range(NX) if starts[y] <= q * n_w)
+        slot.append((x, (q * n_w - starts[x]) // cus, (q * n_w - starts[x]) % cus))
+    firsts = sorted(
+        (q for q in range(n) if slot[q][1] == 0), key=lambda q: slot[q][::-1]
+    )
+    order = dict(zip(firsts, items))
+    rest = items[len(firsts) :]
+    part = {(slot[q][0], slot[q][2]): -order[q][0] for q in firsts}
+    later = [q for q in range(n) if slot[q][1] > 0]
+    for q in sorted(later, key=lambda q: -part.get((slot[q][0], slot[q][2]), 0)):
+        order[q] = rest.pop()
+    tab = [rows[order[q][1]] + [order[q][2], 0, 0] for q in range(n)]
+    return _upload(tab, device, scope)
+
+
+@functools.lru_cache(maxsize=64)
+def _scanned_segs(seg_lens, device, scope):
+    ids, i = [], 0
+    for lens in seg_lens:
+        ids += [(-m, i + s) for s, m in enumerate(lens[:-1])]
+        i += len(lens)
+    return _upload([s for _, s in sorted(ids)], device, scope)
+
+
+@functools.lru_cache(maxsize=64)
+def _build_segments(
     seqs: tuple[tuple[int, int], ...],
     C: int,
-    chunks_per_seg: int,
+    seg_lens: tuple,
     device: torch.device,
+    scope: tuple,
 ):
-    """K1's chunk indices and the descriptors for the segmented recurrence.
+    """Descriptors for the segmented recurrence.
 
-    Returns ``(chunk_indices, desc, seq_seg_off, num_segs, max_segs_per_seq,
-    stream)``. ``chunk_indices`` is ``prepare_chunk_indices``' ``[NT, 2]`` table.
-    ``desc`` is a ``[6, num_segs]`` int32 view with 16-byte aligned rows. It holds,
-    per segment: the global chunk index it starts at (indexing the K1
-    workspace), its chunk count, its first and one-past-last token, its
-    sequence, and whether it ends that sequence. All three share one buffer and
-    one non-blocking upload, made on ``stream`` (see ``wait_for_upload``).
+    Returns ``(desc, seq_seg_off, num_segs, max_segs_per_seq)`` where ``desc`` is
+    six int32 ``[num_segs]`` rows with 16-byte aligned starts, holding, per segment:
+    the global chunk index it starts at (indexing the K1 workspace), its chunk count, its first and
+    one-past-last token, its sequence, and whether it ends that sequence.
 
-    Cached on the sequence bounds, so the layers of a forward pass share the
-    Python loop and the upload.
+    Cached on the sequence bounds: building these costs a Python loop and a host
+    to device copy, which at this kernel's runtime is not noise, and a serving
+    loop repeats the same shapes.
     """
     chunk_base, nchunks, tok_base, tok_end, seq_id, is_last = [], [], [], [], [], []
     seq_seg_off = [0]
     g_chunk = 0
-    for i, (bos, eos) in enumerate(seqs):
+    for i, ((bos, eos), lens) in enumerate(zip(seqs, seg_lens)):
         nch = triton.cdiv(eos - bos, C)
-        nseg = max(1, triton.cdiv(nch, chunks_per_seg))
+        nseg = len(lens)
         for s in range(nseg):
-            c0 = s * chunks_per_seg
-            m = min(chunks_per_seg, nch - c0)
+            c0 = sum(lens[:s])
+            m = lens[s]
             chunk_base.append(g_chunk + c0)
             nchunks.append(m)
             tok_base.append(bos + c0 * C)
@@ -1150,30 +1414,16 @@ def _build_metadata(
         g_chunk += nch
 
     num_segs = len(chunk_base)
-    # The kernels take each row of desc as its own pointer, so every row starts
-    # on a 16-byte boundary.
-    seg_stride = _align4(num_segs)
-    pairs = chunk_index_pairs(seqs, C)
-    desc_at = _align4(len(pairs))
-    off_at = desc_at + 6 * seg_stride
-    buf = [0] * (off_at + len(seq_seg_off))
-    buf[: len(pairs)] = pairs
-    for r, row in enumerate((chunk_base, nchunks, tok_base, tok_end, seq_id, is_last)):
-        buf[desc_at + r * seg_stride : desc_at + r * seg_stride + num_segs] = row
-    buf[off_at:] = seq_seg_off
-    dev_buf, stream = upload_ints(buf, torch.int32, device)
-
+    # Each row is its own pointer argument: start every row on a 16-byte boundary.
+    pad = [0] * (-num_segs % 4)
+    rows = [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last]
+    desc = _upload([row + pad for row in rows], device, scope)
+    desc = tuple(row[:num_segs] for row in desc.unbind(0))
+    off = _upload(seq_seg_off, device, scope)
     max_per_seq = max(
         seq_seg_off[i + 1] - seq_seg_off[i] for i in range(len(seq_seg_off) - 1)
     )
-    return (
-        dev_buf[: len(pairs)].view(-1, 2),
-        dev_buf[desc_at:off_at].view(6, seg_stride)[:, :num_segs],
-        dev_buf[off_at:],
-        num_segs,
-        max_per_seq,
-        stream,
-    )
+    return desc, off, num_segs, max_per_seq
 
 
 # key_shapes=False: the heuristics of these kernels only test arguments for
@@ -1219,7 +1469,22 @@ def _check_paged_state_cache(
         raise ValueError(f"state_indices and has_initial_state must have N={N} entries")
 
 
-@input_guard(skip=("q", "k", "v", "g", "state_cache", "out"))
+@input_guard(
+    skip=(
+        "q",
+        "k",
+        "v",
+        "g",
+        "beta",
+        "state_cache",
+        "out",
+        "out_gate",
+        "checkpoint_state",
+        "checkpoint_offsets",
+        "checkpoint_state_indices",
+        "cu_seqlens_cpu",
+    )
+)
 def flash_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1240,6 +1505,12 @@ def flash_kda_fwd(
     state_cache: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    out_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
@@ -1260,8 +1531,8 @@ def flash_kda_fwd(
         output_final_state: Allocate and return the final state.
         state_v_first:      V-first state layout.
         cu_seqlens:         ``[N + 1]`` for varlen; ``B`` must be 1.
-        chunk_indices:      Output of ``prepare_chunk_indices``; built here
-                            from the sequence bounds when omitted.
+        chunk_indices:      Output of ``prepare_chunk_indices``; computed here
+                            when omitted.
         chunks_per_seg:     Segment length for the parallel scan. None picks a
                             value from the head count; <= 0 disables it.
         out:                Optional output buffer, same shape as ``v``, and
@@ -1278,10 +1549,24 @@ def flash_kda_fwd(
                             ``[0, slots)``. Not range-checked: that would
                             need a host sync per call.
         has_initial_state:  Bool ``[N]``; false starts that sequence from zero.
-        cu_seqlens_cpu:     ``cu_seqlens`` on the host, trusted to hold the same
-                            values. When given, ``cu_seqlens`` is never read
-                            back to the host; otherwise it is read once per
-                            tensor (``seq_bounds``).
+        out_gate:           Optional ``[B, T, H, V]`` gate of the fused output
+                            norm ``o = rmsnorm(o) * norm_weight * sigmoid(out_gate)``
+                            (RMS over V, fp32 math). Head and element strides
+                            must be ``V`` and 1; the token stride may be wider
+                            (a slice of a projection).
+        norm_weight:        ``[V]`` weight of the fused norm; required with
+                            ``out_gate``.
+        norm_eps:           Epsilon of the fused norm.
+        checkpoint_state:   fp32 ``[rows, H, V, K]`` destination of mid-prefill
+                            state snapshots (the paged ``state_cache`` layout).
+        checkpoint_offsets: Integer ``[N]``: snapshot each sequence's state after
+                            this many of its tokens. ``0``, an offset that is
+                            not a multiple of ``C``, or one not less than the
+                            sequence length writes nothing. gfx950 Gluon only.
+        checkpoint_state_indices: Integer ``[N]`` destination row per sequence
+                            (default: row ``n``); a negative row writes nothing.
+        cu_seqlens_cpu:     CPU copy of ``cu_seqlens``: the plan is built from it,
+                            with no device read-back.
 
     Returns:
         ``(o, final_state)`` with ``o`` shaped like ``v``. ``final_state`` is
@@ -1293,6 +1578,11 @@ def flash_kda_fwd(
     C = FLASH_KDA_CHUNK
     inv_block = min(FLASH_KDA_INV_BLOCK, C)
     dev = q.device
+    stream = torch._C._cuda_getCurrentRawStream(dev.index)
+    scope = (
+        stream,
+        _capture_id(stream) if torch.cuda.is_current_stream_capturing() else None,
+    )
     paged = state_cache is not None
     if paged:
         if initial_state is not None:
@@ -1315,22 +1605,105 @@ def flash_kda_fwd(
         if not out.is_contiguous():
             raise ValueError("out must be contiguous")
 
+    norm = out_gate is not None
+    if norm:
+        if (
+            norm_weight is None
+            or norm_weight.shape != (V,)
+            or norm_weight.device != dev
+        ):
+            raise ValueError(
+                "norm_weight must have shape [V] and be on the input device"
+            )
+        # The gate tiles are copied 16 B per lane: a token stride or base that is
+        # not 16 B aligned takes a packed copy.
+        sb, st, sh, se = out_gate.stride()
+        if (
+            se != 1
+            or sh != V
+            or (B > 1 and sb != T * st)
+            or (st * out_gate.element_size()) % 16
+            or out_gate.data_ptr() % 16
+        ):
+            out_gate = out_gate.contiguous()
     # The workspaces that K1 writes and passes A and C read are as large as q.
     addressable = _gluon_addressable(q, k, g, v)
     use_gluon_k1 = AITER_FDA_USE_GLUON_K1 and _gluon_k1_usable(C, K) and addressable
     use_gluon_k2 = AITER_FDA_USE_GLUON_K2 and _gluon_k2_usable(C, K, V) and addressable
+    # The gfx950 Gluon K1 workspace is read only by the Gluon K2: all Gluon or none.
+    gluon_pipeline = DEVICE_ARCH == "gfx950" and use_gluon_k1 and use_gluon_k2
+    gluon_pipeline = gluon_pipeline and all(
+        _k2c_gluon_schedule(seg) is not None for seg in (0, 1)
+    )
+    gluon_pipeline = gluon_pipeline and (
+        _published_gluon_schedule("flash_kda_gluon_plan") is not None
+    )
+    use_gluon_k1 = use_gluon_k1 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
+    use_gluon_k2 = use_gluon_k2 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
+    if checkpoint_offsets is not None and not (
+        gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
+    ):
+        raise NotImplementedError(
+            "FlashKDA writes prefill checkpoints only on the Gluon pass C"
+        )
+    # The gfx950 Gluon K1 reads beta at its token stride; every other kernel needs
+    # it packed.
+    stride_beta = 0
+    flat = B == 1 or beta.stride(0) == T * beta.stride(1)
+    if gluon_pipeline and beta.stride(-1) == 1 and flat:
+        stride_beta = beta.stride(1)
+    else:
+        beta = beta.contiguous()
+    # The Gluon kernels read q, k, g (K1) and v (passes A and C) at their own token
+    # stride. The Triton kernels need them packed.
+    stride_q = stride_k = stride_g = H * K
+    stride_v = H * V
+    # On gfx950 a contiguous operand can still need a copy, for its alignment.
+    if DEVICE_ARCH == "gfx950" or not (
+        q.is_contiguous()
+        and k.is_contiguous()
+        and g.is_contiguous()
+        and v.is_contiguous()
+    ):
+        q, stride_q = _strided_operand(q, use_gluon_k1)
+        k, stride_k = _strided_operand(k, use_gluon_k1)
+        g, stride_g = _strided_operand(g, use_gluon_k1)
+        v, stride_v = _strided_operand(v, use_gluon_k2)
 
+    host_tiles = None
     if cu_seqlens is not None:
         if B != 1:
             raise ValueError(f"Varlen mode requires B=1, got {B}.")
         N = cu_seqlens.numel() - 1
+        if cu_seqlens_cpu is not None:
+            c_int = _C_INTS.get(cu_seqlens_cpu.dtype)
+            if (
+                c_int is None
+                or cu_seqlens_cpu.device.type != "cpu"
+                or cu_seqlens_cpu.numel() != N + 1
+                or not cu_seqlens_cpu.is_contiguous()
+            ):
+                raise ValueError(
+                    f"cu_seqlens_cpu must be a contiguous int32/int64 CPU tensor of {N + 1}"
+                )
+            bounds = list((c_int * (N + 1)).from_address(cu_seqlens_cpu.data_ptr()))
+            host_seqs = tuple(itertools.pairwise(bounds))
+        else:
+            host_seqs = _seq_bounds(cu_seqlens)
+        host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev, scope)
+        if chunk_indices is None:
+            chunk_indices = host_tiles[0]
         NT = 0
-        seqs = seq_bounds(cu_seqlens, cu_seqlens_cpu)
+        total_tiles = chunk_indices.shape[0]
     else:
         N = B
         NT = triton.cdiv(T, C)
-        seqs = tuple((b * T, b * T + T) for b in range(B))
+        total_tiles = B * NT
 
+    if checkpoint_offsets is not None:
+        _check_checkpoints(
+            checkpoint_state, checkpoint_offsets, checkpoint_state_indices, N, H, V, K
+        )
     if paged:
         _check_paged_state_cache(
             state_cache,
@@ -1342,36 +1715,48 @@ def flash_kda_fwd(
             K=K,
         )
 
+    if host_tiles is not None:
+        seqs = host_seqs
+    else:
+        seqs = tuple((b * T, b * T + T) for b in range(B))
+
     # Longest sequence in chunks: segmentation is judged per sequence, and
-    # passing it as the segment length is what disables segmentation.
+    # passing it as the segment length is what disables segmentation. Resolved
+    # here rather than next to _build_segments because K1 launches first and the
+    # cache modifiers below depend on the answer.
     n_chunks_max = max(triton.cdiv(eos - bos, C) for bos, eos in seqs)
+    nchs = [triton.cdiv(eos - bos, C) for bos, eos in seqs]
     if chunks_per_seg is None:
-        chunks_per_seg = _choose_chunks_per_seg(n_chunks_max, N, H, V)
+        split = gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
+        chunks_per_seg = _choose_chunks_per_seg(
+            n_chunks_max, N, H, V, nchs if split else None, split
+        )
     elif chunks_per_seg <= 0:
         chunks_per_seg = n_chunks_max
     segmented = n_chunks_max > chunks_per_seg
+    plan = _published_gluon_schedule("flash_kda_gluon_plan")
+    if gluon_pipeline and segmented and n_chunks_max >= plan.kwargs["TAPER_MIN_CHUNKS"]:
+        chunks_per_seg = min(
+            max(chunks_per_seg, plan.kwargs["TAPER_SEG_CHUNKS"]), n_chunks_max
+        )
+    seg_lens = _seg_plan(seqs, C, chunks_per_seg, H, gluon_pipeline and segmented)
 
-    built_indices, desc, seq_seg_off, num_segs, max_segs, upload_stream = (
-        _build_metadata(seqs, C, chunks_per_seg, dev)
-    )
-    # The three tables are views of one buffer, which built_indices starts.
-    wait_for_upload(upload_stream, built_indices)
-    if cu_seqlens is not None:
-        if chunk_indices is None:
-            chunk_indices = built_indices
-        total_tiles = chunk_indices.shape[0]
-    else:
-        total_tiles = B * NT
-
-    CM_LOAD = ".cg"
-    CM_STORE = "" if segmented else ".wt"
+    CM_LOAD = "" if gluon_pipeline else ".cg"
+    CM_STORE = "" if segmented or gluon_pipeline else ".wt"
     CM_OUT_STORE = "" if segmented else ".cs"
 
     ws_shape = (H * total_tiles, C, K)
-    ws_kd = torch.empty(ws_shape, dtype=torch.bfloat16, device=dev)
-    ws_qd = torch.empty(ws_shape, dtype=torch.bfloat16, device=dev)
-    ws_kr = torch.empty(ws_shape, dtype=torch.bfloat16, device=dev)
-    ws_gt = torch.empty(H * total_tiles, K, dtype=torch.float32, device=dev)
+    alloc = _workspace if gluon_pipeline else None
+
+    def scratch(name, shape, dtype):
+        if alloc is None:
+            return torch.empty(shape, dtype=dtype, device=dev)
+        return alloc(name, tuple(shape), dtype, dev, scope)
+
+    ws_kd = scratch("kd", ws_shape, torch.bfloat16)
+    ws_qd = scratch("qd", ws_shape, torch.bfloat16)
+    ws_kr = scratch("kr", ws_shape, torch.bfloat16)
+    ws_gt = scratch("gt", (H * total_tiles, K), torch.float32)
     # fp16 rather than bf16, for the mantissa and not the range: the inverse the
     # prepare kernel writes here is bounded by 1, and K2 walks it through a
     # recurrence as long as the sequence, so the 8 mantissa bits of bf16 are what
@@ -1381,40 +1766,14 @@ def flash_kda_fwd(
     # it by 5x. Both are two bytes, and fp32 would cost 1.3-1.5x, since this is
     # read twice per chunk on K2's serial path. The CUTLASS FlashKDA picks fp16
     # here for the same reason.
-    ws_inv_mqk = torch.empty(H * total_tiles, 2 * C, C, dtype=torch.float16, device=dev)
+    ws_inv_mqk = scratch("inv", (H * total_tiles, 2 * C, C), torch.float16)
 
-    # Only a segmented shape has a pass A. On gfx950, a segmented pass C takes
-    # its route from the segment count.
+    # Only a segmented shape has a pass A. On gfx950, pass C's route is final
+    # here when unsegmented; segmented, it is settled once the segment count is
+    # known.
     use_gluon_k2a = use_gluon_k2 and segmented
-    use_gluon_k2c = (
-        use_gluon_k2
-        and _GLUON_K2C_ARCH_OK
-        and (_IS_GFX1250_FAMILY or segmented or _k2c_gluon_usable(False, V, N, H))
-    )
-    if use_gluon_k2c and DEVICE_ARCH == "gfx950" and segmented:
-        use_gluon_k2c = _k2c_gluon_usable(True, V, num_segs, H)
-    # The Gluon kernels read q, k, g (K1) and v (passes A and C) at their own
-    # token stride. The Triton kernels need them packed.
-    stride_q = stride_k = stride_g = H * K
-    stride_v = H * V
-    # On gfx950 a contiguous operand can still need a copy, for its alignment.
-    if DEVICE_ARCH == "gfx950" or not (
-        q.is_contiguous()
-        and k.is_contiguous()
-        and g.is_contiguous()
-        and v.is_contiguous()
-    ):
-        v_in_place = use_gluon_k2c
-        q, stride_q = _strided_operand(q, use_gluon_k1)
-        k, stride_k = _strided_operand(k, use_gluon_k1)
-        g, stride_g = _strided_operand(g, use_gluon_k1)
-        v, stride_v = _strided_operand(v, v_in_place)
-    # sigmoid(beta) per tile, read only by the gfx950 Gluon K2.
-    ws_beta = (
-        torch.empty(H * total_tiles, C, dtype=torch.float32, device=dev)
-        if DEVICE_ARCH == "gfx950" and (use_gluon_k2a or use_gluon_k2c)
-        else None
-    )
+    use_gluon_k2c = gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
+    ws_beta = None
 
     if use_gluon_k1:
         if _IS_GFX1250_FAMILY:
@@ -1423,7 +1782,13 @@ def flash_kda_fwd(
             )
 
             k1_warps, k1_waves = _k1_gluon_schedule()
-            k1_args = {"num_warps": k1_warps, "waves_per_eu": k1_waves}
+            k1_args = {
+                "stride_q": stride_q,
+                "stride_k": stride_k,
+                "stride_g": stride_g,
+                "num_warps": k1_warps,
+                "waves_per_eu": k1_waves,
+            }
         else:
             from aiter.ops.triton._gluon_kernels.gfx950.kimi_delta_attn.flash_kda_k1 import (
                 gluon_k1_prepare,
@@ -1431,9 +1796,13 @@ def flash_kda_fwd(
 
             k1_sched = _published_gluon_schedule("k1_prepare_gluon")
             k1_args = {
-                "ws_beta": ws_beta,
                 "num_warps": k1_sched.num_warps,
                 "waves_per_eu": k1_sched.kwargs.get("waves_per_eu", 0),
+                "epoch": _call_epoch(dev, scope) if gluon_pipeline else None,
+                "stride_beta": stride_beta,
+                "stride_q": stride_q,
+                "stride_k": stride_k,
+                "stride_g": stride_g,
             }
 
         gluon_k1_prepare(
@@ -1449,15 +1818,16 @@ def flash_kda_fwd(
             ws_gt=ws_gt,
             ws_inv_mqk=ws_inv_mqk,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=(
+                chunk_indices
+                if cu_seqlens is None or not gluon_pipeline
+                else host_tiles[1]
+            ),
             scale=scale,
             lower_bound=lower_bound,
             T=T,
             NT=NT,
             TOTAL_TILES=total_tiles,
-            stride_q=stride_q,
-            stride_k=stride_k,
-            stride_g=stride_g,
             H=H,
             K=K,
             C=C,
@@ -1498,7 +1868,23 @@ def flash_kda_fwd(
             CM_WS=CM_STORE,
         )
 
+    desc, seq_seg_off, num_segs, max_segs = _build_segments(
+        seqs, C, seg_lens, dev, scope
+    )
     seg_chunk_base, seg_nchunks, seg_tok_base, seg_tok_end, seg_seq, seg_is_last = desc
+    ckpt_args = {}
+    if checkpoint_offsets is not None:
+        # All on the device: the kernel finds each snapshot's segment and chunk.
+        ckpt_args = {
+            "ckpt_state": checkpoint_state,
+            "ckpt_offsets": checkpoint_offsets,
+            "ckpt_rows": checkpoint_state_indices,
+            "ckpt_bos": (
+                cu_seqlens
+                if cu_seqlens is not None
+                else torch.arange(0, N * T, T, device=dev)
+            ),
+        }
 
     # The kernel indexes h_in by segment, so normalize a V-first initial state
     # once here instead of carrying the layout through three passes.
@@ -1547,7 +1933,15 @@ def flash_kda_fwd(
     }
     paged_args = {
         "state_cache": state_cache,
-        "state_indices": None if not paged else state_indices.to(torch.int32),
+        "state_indices": (
+            None
+            if not paged
+            else (
+                state_indices
+                if state_indices.dtype == torch.int32
+                else state_indices.to(torch.int32)
+            )
+        ),
         "has_initial_state": has_initial_state,
         "cache_stride": cache_stride,
     }
@@ -1577,10 +1971,14 @@ def flash_kda_fwd(
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
-        b_seg = torch.empty(num_segs, H, K, V, dtype=torch.float32, device=dev)
-        A_seg = torch.empty(num_segs, H, K, K, dtype=torch.bfloat16, device=dev)
+        # The Gluon scan takes bf16 b and fp8 A.
+        b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
+        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
+        b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
+        A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
-            sched = _k2_gluon_schedule(V, num_segs, H)
+            seg_ids = _scanned_segs(seg_lens, dev, scope)
+            sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
             _g2.gluon_k2_ab_fused(
                 ws_kd=ws_kd,
                 ws_kr=ws_kr,
@@ -1590,6 +1988,7 @@ def flash_kda_fwd(
                 beta_raw=beta,
                 h_out_b=b_seg,
                 h_out_a=A_seg,
+                seg_ids=seg_ids,
                 seg_chunk_base=seg_chunk_base,
                 seg_nchunks=seg_nchunks,
                 seg_tok_base=seg_tok_base,
@@ -1600,10 +1999,10 @@ def flash_kda_fwd(
                 K=K,
                 V=V,
                 C=C,
-                num_segs=num_segs,
                 BW=sched.kwargs["BW"],
                 CPL=sched.kwargs["CPL"],
                 num_warps=sched.num_warps,
+                waves_per_eu=sched.kwargs["waves_per_eu"],
             )
         elif use_gluon_k2a:
             sched = _k2_gluon_schedule(V, num_segs, H)
@@ -1611,22 +2010,19 @@ def flash_kda_fwd(
                 ws_kd=ws_kd,
                 ws_kr=ws_kr,
                 ws_gt=ws_gt,
-                ws_beta=ws_beta,
                 ws_inv_mqk=ws_inv_mqk,
                 v_input=v,
                 h_out_b=b_seg,
                 h_out_a=A_seg,
-                seg_chunk_base=seg_chunk_base,
-                seg_nchunks=seg_nchunks,
-                seg_tok_base=seg_tok_base,
-                seg_tok_end=seg_tok_end,
+                seg_rows=_pass_a_rows(
+                    seqs, C, seg_lens, H, V // sched.kwargs["BW"], dev, scope
+                ),
                 TOTAL_TILES=total_tiles,
                 stride_v=stride_v,
                 H=H,
                 K=K,
                 V=V,
                 C=C,
-                num_segs=num_segs,
                 BW=sched.kwargs["BW"],
                 num_warps=sched.num_warps,
                 waves_per_eu=sched.kwargs.get("waves_per_eu", 0),
@@ -1651,7 +2047,8 @@ def flash_kda_fwd(
                     STORE_FINAL=False,
                 )
 
-        # Pass B: propagate across segments. Depth is the segment count.
+    if max_segs > 1 and not gluon_pipeline:
+        # Pass B: propagate across segments (gfx950 Gluon runs it in pass C's launch).
         h_in = torch.empty(num_segs, H, K, V, dtype=torch.float32, device=dev)
         BV_SCAN, SCAN_WARPS = _scan_schedule(N, H, V)
         scan = _seg_scan_prefetch_fast if _SCAN_PREFETCH else _seg_scan_fast
@@ -1668,7 +2065,7 @@ def flash_kda_fwd(
             **paged_args,
             num_warps=SCAN_WARPS,
         )
-    else:
+    elif max_segs <= 1:
         h_in = None if paged else h0
 
     # Pass C: re-run each segment from its true incoming state, writing outputs.
@@ -1677,11 +2074,68 @@ def flash_kda_fwd(
     )
     if use_gluon_k2c:
         if _IS_GFX1250_FAMILY:
-            sched = _k2_gluon_schedule(V, num_segs, H, "k2_c_gluon")
-            arch_args = {"beta_raw": beta, "CPL": sched.kwargs["CPL"]}
+            sched = _k2_gluon_schedule(V, num_segs, H, "k2_c_gluon", wide=norm)
+            arch_args = {
+                "beta_raw": beta,
+                "CPL": sched.kwargs["CPL"],
+                "waves_per_eu": sched.kwargs["waves_per_eu"],
+            }
+            if norm:
+                arch_args.update(
+                    out_gate=out_gate, norm_weight=norm_weight, norm_eps=norm_eps
+                )
         else:
             sched = _k2c_gluon_schedule(segmented)
-            arch_args = {"ws_beta": ws_beta}
+            bw, nx, cus = sched.kwargs["BW"], get_num_xcds(), get_num_sms()
+            norm_args = {
+                "out_gate": out_gate,
+                "norm_weight": norm_weight,
+                "norm_eps": norm_eps,
+            }
+            arch_args = norm_args if norm else {}
+            # Copier-wave walk: both V halves of each stream must be resident at once.
+            per_xcd = 2 * triton.cdiv(num_segs * H, nx)
+            if (
+                norm
+                and paged
+                and not segmented
+                and checkpoint_offsets is None
+                and 2 * bw == V
+                and per_xcd <= cus // nx
+            ):
+                xb_n = H * total_tiles * 2 * C
+                arch_args["xbuf"], arch_args["xepoch"] = _epoch_buf(
+                    "cw", dev, xb_n, torch.int64, scope
+                )
+            elif bw < V and (norm or triton.cdiv(V, bw) * num_segs * H > cus):
+                # Full V row per program: needed by the norm, or to fit one wave.
+                sched = triton.Config({"BW": V}, num_warps=sched.num_warps * V // bw)
+            if segmented:
+                # The scan in the same launch, in 16-column V slices.
+                nsegs = tuple(map(len, seg_lens))
+                bv = 16
+                tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
+                if nscan > plan.kwargs["SCAN_MAX_PROGS_PER_CU"] * cus:
+                    bv = 32
+                    tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
+                n_fl = rmax * (num_segs + N) * H * (V // bv) * sched.num_warps
+                sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32, scope)
+                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.bfloat16)
+                arch_args["scf"] = {
+                    "tab": tab,
+                    "RMAX": rmax,
+                    "A_seg": A_seg,
+                    "b_seg": b_seg,
+                    "h0": h0,
+                    "NH": N * H,
+                    "seq_seg_off": seq_seg_off,
+                    "sflags": sflags,
+                    "xepoch": ep,
+                    "BV": bv,
+                    "HSLAB": num_segs * H * K * V,
+                    "HAS_H0": paged or h0 is not None,
+                    "FSLAB": num_segs * H * (V // bv) * sched.num_warps,
+                }
         _g2.gluon_k2_c(
             ws_kd=ws_kd,
             ws_qd=ws_qd,
@@ -1699,6 +2153,7 @@ def flash_kda_fwd(
             seg_seq=seg_seq,
             seg_is_last=seg_is_last,
             **(paged_args if paged else unpaged_args),
+            **ckpt_args,
             TOTAL_TILES=total_tiles,
             stride_v=stride_v,
             H=H,
@@ -1729,5 +2184,9 @@ def flash_kda_fwd(
             STORE_FINAL=store_final,
             **(paged_args if paged else {}),
         )
+    if norm and not use_gluon_k2c:
+        o_f = o.float()
+        o_f = o_f * torch.rsqrt(o_f.square().mean(-1, keepdim=True) + norm_eps)
+        o.copy_(o_f * norm_weight * torch.sigmoid(out_gate.float()))
 
     return o, final_state
