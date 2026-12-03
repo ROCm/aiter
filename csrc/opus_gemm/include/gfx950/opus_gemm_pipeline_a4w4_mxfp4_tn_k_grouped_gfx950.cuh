@@ -1004,33 +1004,41 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     const tile_t c_tile = k_grouped_tile<T>(kargs, item * tiles_m + m_tile);
     if (c_tile.row < 0) return;
     const int row = c_tile.row, col = n_tile * T::B_N;
-    // the segment's K tiles; an empty group computes C_g = src_g (or 0) from one tile of zeros
-    const int loops = c_tile.k_rows > 0 ? ceil_div(c_tile.k_rows, T::B_K) : 1;
+    const int k_rows = c_tile.k_rows;
+    // K tiles of the segment; an empty group computes C_g = src_g (or 0) from one tile of zeros.
+    const int loops = k_rows > 0 ? ceil_div(k_rows, T::B_K) : 1;
+    const long long k_row0 = c_tile.k_row0;
+    auto bytes = [](const void* p) { return reinterpret_cast<const char*>(p); };
+    auto range = [](int n) { return __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(n, 0))); };
 
-    // Views from the segment's first row, ranges ending at its last row (bytes).
     tile_view_t v;
-    const long long r0 = c_tile.k_row0;
-    v.a = reinterpret_cast<const char*>(kargs.ptr_a) + r0 * kargs.stride_a + row / 2;
-    v.a_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(c_tile.k_rows * kargs.stride_a - row / 2, 0)));
-    v.b = reinterpret_cast<const char*>(kargs.ptr_b) + r0 * kargs.stride_b + col / 2;
-    v.b_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(c_tile.k_rows * kargs.stride_b - col / 2, 0)));
-    const int k_groups = ceil_div(c_tile.k_rows, T::GROUP_K);
-    v.sfa = reinterpret_cast<const char*>(kargs.ptr_sfa) + r0 / T::GROUP_K * kargs.stride_sfa + row;
-    v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(k_groups * kargs.stride_sfa - row, 0)));
-    v.sfb = reinterpret_cast<const char*>(kargs.ptr_sfb) + r0 / T::GROUP_K * kargs.stride_sfb + col;
-    v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(k_groups * kargs.stride_sfb - col, 0)));
+    // A / B / scales: from the segment's first row and the tile's first column; rows past the segment read 0.
+    v.a = bytes(kargs.ptr_a) + k_row0 * kargs.stride_a + row / 2;
+    v.a_range = range(k_rows * kargs.stride_a - row / 2);
+    v.b = bytes(kargs.ptr_b) + k_row0 * kargs.stride_b + col / 2;
+    v.b_range = range(k_rows * kargs.stride_b - col / 2);
+    const int k_groups = ceil_div(k_rows, T::GROUP_K);
+    const long long sf_row0 = k_row0 / T::GROUP_K;
+    v.sfa = bytes(kargs.ptr_sfa) + sf_row0 * kargs.stride_sfa + row;
+    v.sfa_range = range(k_groups * kargs.stride_sfa - row);
+    v.sfb = bytes(kargs.ptr_sfb) + sf_row0 * kargs.stride_sfb + col;
+    v.sfb_range = range(k_groups * kargs.stride_sfb - col);
+
+    // C: the tile of group `group`.
     const long long c_ofs = c_tile.group * kargs.stride_c_group + static_cast<long long>(row) * kargs.stride_c + col;
     D_C* const c = reinterpret_cast<D_C*>(kargs.ptr_c) + c_ofs;
     v.c = c;
     v.c_range = __builtin_amdgcn_readfirstlane(
         static_cast<unsigned>(((T::B_M - 1) * kargs.stride_c + T::B_N) * sizeof(D_C)));
+
     v.stride_a = kargs.stride_a;
     v.stride_b = kargs.stride_b;
     v.stride_sfa = kargs.stride_sfa;
     v.stride_sfb = kargs.stride_sfb;
     v.stride_c = kargs.stride_c;
     v.loops = loops;
-    // segment 0 adds src (none: 0), later ones C itself
+
+    // Segment 0 adds src (none: 0), later segments add C itself, in turn order.
     const void* const src = c_tile.seg > 0 ? static_cast<const void*>(c)
         : kargs.ptr_src != nullptr ? static_cast<const void*>(reinterpret_cast<const D_C*>(kargs.ptr_src) + c_ofs)
                                    : nullptr;
@@ -1039,6 +1047,7 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     v.turn = kargs.turn + (c_tile.group * tiles_m + row / T::B_M) * num_tiles_n + col / T::B_N;
     v.seg = c_tile.seg;
     v.nseg = c_tile.nseg;
+
     __shared__ __attribute__((aligned(16))) char smem_ab[T::SMEM_A_BYTES + T::SMEM_B_BYTES];
     __shared__ char smem_sfa[T::SCALE_PANEL_BUFFERS * T::SFA_PANEL_BYTES];
     __shared__ char smem_sfb[T::SCALE_PANEL_BUFFERS * T::SFB_PANEL_BYTES];
