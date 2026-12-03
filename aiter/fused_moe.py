@@ -210,7 +210,7 @@ _SILU_VALUE = int(ActivationType.Silu)
 def _tuned_M(M):
     """The token the tuned-row lookup keys on for M: the bucket, or a tier the
     default tuned table has rows at (``extra_m_tiers``; e.g. Kimi-K3.1's A4W4
-    row at 3584 tokens, bit-identical to its 4096 row and faster at 2049-3584).
+    row at 3584 tokens, block_m 64 with its own kernel, faster at 2049-3584).
     ``moev2.api.dispatch_key`` keys on the same function."""
     return tuned_M(M, moev2_tuned.extra_m_tiers(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE))
 
