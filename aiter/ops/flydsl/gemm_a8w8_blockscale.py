@@ -19,6 +19,7 @@ from .kernels.blockscale_8wave.plan import (
     NUM_CUS,
     TICKET_HALF,
     Plan,
+    SkinnyPlan,
     plan_gemm,
     split_ws_bytes,
 )
@@ -117,8 +118,9 @@ def _compile_gemm(
     kernel_name: str,
     device_index: int,
     out_dtype: torch.dtype,
-    plan: Plan,
+    plan: Plan | SkinnyPlan,
 ):
+    from .kernels.blockscale_8wave.skinny import compile_gemm_fp8_skinny
     from .kernels.blockscale_8wave.tile import compile_gemm_fp8_8wave
 
     if out_dtype not in (torch.bfloat16, torch.float16):
@@ -127,7 +129,10 @@ def _compile_gemm(
     # separate launchers since _run_compiled caches the first typed
     # CompiledFunction on each launcher.
     ki = kernels_by_name[kernel_name]
-    launch = compile_gemm_fp8_8wave(N, K, preshuffle_b=ki.preshuffle_b, plan=plan)
+    if isinstance(plan, SkinnyPlan):
+        launch = compile_gemm_fp8_skinny(N, K, ki.preshuffle_b, plan)
+    else:
+        launch = compile_gemm_fp8_8wave(N, K, preshuffle_b=ki.preshuffle_b, plan=plan)
     # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
     launch.compile_hints["opt_level"] = 2
     # LLVM's loop strength reduction slows this kernel's K loop by ~1% on MI355X.
@@ -181,7 +186,7 @@ def run_gemm_a8w8_blockscale(
             ptr_arg(sb, fx.Float32),
             M,
         ]
-        if plan.splits > 1:
+        if isinstance(plan, Plan) and plan.splits > 1:
             tiles = -(-M // plan.tile_m) * -(-N // plan.tile_n)
             if tiles > NUM_CUS:
                 raise ValueError(f"FlyDSL blockscale split-K over {tiles} tiles")

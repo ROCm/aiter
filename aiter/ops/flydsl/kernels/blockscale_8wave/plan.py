@@ -5,7 +5,10 @@
 
 The adapter plans every (M, N, K, B layout) it is called with and keeps one
 compiled launcher per plan, so launches whose plans are equal share a kernel.
-Planning is pure Python and needs no GPU. Large M runs the 256x256 tile; M <=
+Planning is pure Python and needs no GPU. M <= 16 over N >= 2048 runs the
+skinny kernel (one WG per 16 columns) while its A reads stay small, as do
+small squares (16x16 C blocks).
+Large M runs the 256x256 tile; M <=
 128 runs it with 32, 64 or 128 live rows. Grids that fill at most half the
 256 CUs run narrow 256x128 tiles, and mid shapes that leave even those
 under-filled run short 32, 64 or 128-row tiles of 128 columns. A long-K
@@ -45,6 +48,18 @@ class Plan:
     # Split-K degree (256-row tiles only): each tile's K pairs are dealt to
     # this many WGs, whose fp32 partials the last arrival folds in order.
     splits: int = 1
+
+
+@dataclass(frozen=True)
+class SkinnyPlan:
+    """The skinny kernel (skinny.py): one WG per 16 C columns, no LDS ring."""
+
+    waves: int  # waves a WG, each over K / 128 / waves K blocks
+    depth: int  # K blocks of loads in flight per wave
+    # 1, 2 or 4 (M <= a_rows): A through a wave-private LDS slice; 0: from global.
+    a_rows: int = 0
+    # One wave a WG per 16x16 C block, for 16 < M <= 512 (small squares).
+    m_blocks: bool = False
 
 
 FULL_TILE = Plan()
@@ -192,9 +207,64 @@ def _mixed_split(M: int, N: int, K: int) -> int:
     return r1
 
 
+# (N, K) -> (waves, depth) overrides for the timed decode shapes.
+SKINNY_TABLE = {
+    # 1x7168x7168: all 7 K blocks of a wave in flight.
+    (7168, 7168): (8, 7),
+}
+# preshuffle_b -> MiB of A reads up to which the skinny kernel runs, with at
+# most / more than 8 K blocks a wave.
+SKINNY_A_MIB = {False: (24, 0), True: (48, 16)}
+
+
+def _skinny_plan(M: int, N: int, K: int, preshuffle_b: bool) -> SkinnyPlan | None:
+    """The skinny kernel for M <= 16 over at least 128 16-column tiles and
+    small A reads, or 16x16 C blocks for small squares; None for the tile
+    kernel."""
+    KB = K // TILE_K
+    if (
+        (not preshuffle_b or M * N >= 512 * 512)
+        and 16 < M <= 512
+        and N <= 512
+        and N % 16 == 0
+        and KB <= 4
+    ):
+        # 256x256x256 and 512x512x512: every K block from global into
+        # registers. Preshuffled 256^3 measured 0.989x with it (6.20 us
+        # against 6.10).
+        return SkinnyPlan(waves=1, depth=KB, m_blocks=True)
+    if M > 16 or N % 16 or N * K >= 2**31:
+        return None
+    cfg = SKINNY_TABLE.get((N, K))
+    if cfg is None:
+        # Under 128 WGs (N < 2048) the live-row split-K tiles keep the shape.
+        if N // 16 < 128:
+            return None
+        # No cross-WG split: 2 splits lost 3-4 us on 1x7168x7168 and
+        # 16x4096x4096 (plain B) to the ticket fold.
+        waves = next(w for w in (8, 4, 2, 1) if KB % w == 0)
+        # Fully unrolled K loop: measured up to 7 K blocks a wave.
+        if KB // waves > 16:
+            return None
+        cfg = (waves, 4)
+    waves, depth = cfg
+    # Each of the N / 16 WGs reads all of A. Past SKINNY_A_MIB of A reads the
+    # split-K tiles ran faster (M 1-16, N 2048-32768, K 1024-16384, B rotated
+    # out of cache): 16x32768x6144 0.83x, 1x6144x16384 plain 0.92x,
+    # 4x6144x16384 ps 0.92x.
+    if N // 16 * M * K > SKINNY_A_MIB[preshuffle_b][KB // waves > 8] * 2**20:
+        return None
+    # M <= 4: A through an LDS slice, ceil(KPW / 2) loads instead of 2 * KPW.
+    a_rows = next((m for m in (1, 2, 4) if M <= m), 0) if KB // waves <= 8 else 0
+    return SkinnyPlan(waves=waves, depth=depth, a_rows=a_rows)
+
+
 @functools.lru_cache(maxsize=8192)
-def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan:
+def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
     """The plan of one launch; memoised, as serving repeats a few M per shape."""
+    skinny = _skinny_plan(M, N, K, preshuffle_b)
+    if skinny:
+        return skinny
     short = _short_rows(M, N)
     if short:
         return Plan(tile_m=short, tile_n=BLOCK_N, live_rows=short)

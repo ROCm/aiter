@@ -53,6 +53,7 @@ from aiter.ops.flydsl.kernels.blockscale_8wave.plan import (
     TICKET_HALF,
     TICKET_STRIDE,
     Plan,
+    SkinnyPlan,
     plan_gemm,
 )
 from aiter.ops.shuffle import shuffle_weight
@@ -81,6 +82,14 @@ def short(rows):
 
 def split(splits, rows=256, tile_n=128):
     return Plan(tile_n=tile_n, live_rows=rows, splits=splits)
+
+
+def skinny(waves, depth=4, a_rows=0):
+    return SkinnyPlan(waves=waves, depth=depth, a_rows=a_rows)
+
+
+def m_blocks(depth):
+    return SkinnyPlan(waves=1, depth=depth, m_blocks=True)
 
 
 # (M, N, K, preshuffle_b, out dtype, plan).
@@ -184,6 +193,26 @@ CASES = [
     (64, 128, 8192, True, BF16, split(8, 256, 256)),
     (200, 128, 4096, False, FP16, split(2, 256, 256)),
     (256, 576, 2048, False, BF16, split(2, 256, 256)),
+    # Skinny kernel, M <= 16: A through a 1, 2 or 4-row LDS slice
+    (1, 7168, 7168, False, BF16, skinny(8, 7, 1)),  # every K block in flight
+    (1, 7168, 7168, True, FP16, skinny(8, 7, 1)),
+    (2, 2048, 1024, False, FP16, skinny(8, 4, 2)),  # one K block a wave
+    (3, 2048, 512, True, BF16, skinny(4, 4, 4)),  # rows past M in the slice
+    (4, 3392, 6144, False, BF16, skinny(8, 4, 4)),  # 64-column ScaleB tail
+    (1, 2048, 2048, True, BF16, skinny(2, 4, 1)),  # 1 KB slice rows
+    # A from global (K blocks strided over the waves), rows past M read zeros
+    (5, 4096, 4096, True, BF16, skinny(8)),
+    (16, 4096, 4096, False, FP16, skinny(8)),
+    (11, 6144, 16384, True, BF16, skinny(8)),  # 16 K blocks a wave
+    (16, 7168, 256, False, BF16, skinny(2)),
+    (8, 2048, 1024, True, FP16, skinny(1)),  # one wave: no LDS reduction
+    # Skinny kernel over 16x16 C blocks
+    (256, 256, 256, False, BF16, m_blocks(2)),
+    (512, 512, 512, False, FP16, m_blocks(4)),
+    (512, 512, 512, True, BF16, m_blocks(4)),
+    (100, 384, 512, False, BF16, m_blocks(4)),  # 4-row M tail
+    (17, 48, 256, True, FP16, m_blocks(2)),  # one-row M tail
+    (300, 208, 512, False, BF16, m_blocks(4)),  # 80-column ScaleB tail
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -302,7 +331,7 @@ def test_flydsl_gemm_a8w8_blockscale_k256_repeated(preshuffle_b, m):
 
 
 @pytest.mark.parametrize(
-    "m,n,k,preshuffle_b", [(1, 7168, 7168, False), (128, 4096, 4096, True)]
+    "m,n,k,preshuffle_b", [(17, 7168, 7168, False), (128, 4096, 4096, True)]
 )
 def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
     # The last arrival folds the partials in split order whichever split
@@ -328,7 +357,7 @@ def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
 
 # Split-K shapes of the graph and ticket tests: 4 splits over 56 tiles, and
 # 2 splits over 32 tiles.
-SPLIT_SHAPES = ((1, 7168, 7168, False), (128, 4096, 4096, True))
+SPLIT_SHAPES = ((17, 7168, 7168, False), (128, 4096, 4096, True))
 
 
 def _split_runs(stream):
@@ -420,16 +449,18 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
-# (N, K) -> {M: (tile_m, tile_n, live_rows[, splits]) or plan} at the MiMo
-# shapes and the planner's edges: up to
-# M = 128 live rows, split-K (narrow tiles whenever they split at M <= 64),
+# (N, K) -> {M: (tile_m, tile_n, live_rows[, splits]), a plan, or a plan per
+# preshuffle_b} at the MiMo shapes and the planner's edges: the skinny kernel
+# up to M = 16 while its A reads stay small, then up to M = 128 live rows, split-K (narrow tiles whenever they split at M <= 64),
 # short tiles while their grid fits one round of the CUs, then narrow tiles
 # while 256x256 tiles fill at most half the CUs; past that, a mixed grid when
 # the last round of full tiles is partial and fits one round of 256x128 tiles.
 _MS = (1, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 1024, 2048, 4096, 20464)
 _PLAN_TABLE = {
     (3392, 6144): (
-        *[(256, 128, 32, 8)] * 4,
+        skinny(8, 4, 1),
+        skinny(8),
+        *[(256, 128, 32, 8)] * 2,
         (256, 128, 64, 8),
         (256, 128, 64, 4),
         *[(256, 128, 128, 2)] * 2,
@@ -442,7 +473,8 @@ _PLAN_TABLE = {
         Plan(mixed=(73, 80)),
     ),
     (32768, 6144): (
-        *[(256, 256, 32, 2)] * 4,
+        skinny(8, 4, 1),
+        *[(256, 256, 32, 2)] * 3,  # M = 16: 192 MiB of skinny A reads
         *[(256, 256, 64, 2)] * 2,
         *[(256, 128, 128)] * 2,
         (256, 128, 256),
@@ -450,7 +482,9 @@ _PLAN_TABLE = {
         *[(256, 256, 256)] * 5,
     ),
     (6144, 16384): (
-        *[(256, 128, 32, 4)] * 4,
+        # 16 K blocks a wave: skinny on preshuffled B only, A from global
+        {False: (256, 128, 32, 4), True: skinny(8)},
+        *[(256, 128, 32, 4)] * 3,
         *[(256, 128, 64, 4)] * 2,
         *[(256, 128, 128, 2)] * 2,
         (32, 128, 32),
@@ -462,8 +496,10 @@ _PLAN_TABLE = {
 }
 
 
-def _table_plan(entry):
-    if isinstance(entry, Plan):
+def _table_plan(entry, preshuffle_b):
+    if isinstance(entry, dict):
+        entry = entry[preshuffle_b]
+    if isinstance(entry, (Plan, SkinnyPlan)):
         return entry
     tm, tn, rows, *splits = entry
     return Plan(tile_m=tm, tile_n=tn, live_rows=rows, splits=splits[0] if splits else 1)
@@ -471,7 +507,7 @@ def _table_plan(entry):
 
 # (M, N, K, preshuffle_b) -> plan
 PLANS = [
-    ((m, n, k, ps), _table_plan(entry))
+    ((m, n, k, ps), _table_plan(entry, ps))
     for (n, k), entries in _PLAN_TABLE.items()
     for m, entry in zip(_MS, entries, strict=True)
     for ps in (False, True)
@@ -481,7 +517,24 @@ PLANS = [
     ((64, 128, 8192, True), split(8, 64, 256)),  # N <= 128: full-width split
     ((32, 128, 8192, False), split(8, 32, 256)),
     ((200, 128, 4096, False), split(2, 256, 256)),
-    ((1, 7168, 7168, False), split(4, 32)),  # 28 pairs: 4 splits, not 7 or 8
+    ((17, 7168, 7168, False), split(4, 32)),  # 28 pairs: 4 splits, not 7 or 8
+    ((1, 7168, 7168, False), skinny(8, 7, 1)),  # the table's depth
+    ((1, 8192, 7168, True), skinny(8, 4, 1)),
+    ((16, 2048, 1024, False), skinny(8)),  # 128 16-column tiles
+    ((16, 2032, 1024, False), split(4, 32)),  # 127 16-column tiles
+    ((1, 2048, 36864, False), split(8, 32)),  # 36 K blocks a wave: too long
+    ((4, 16384, 6144, False), skinny(8, 4, 4)),  # 24 MiB of A reads
+    ((5, 16384, 6144, False), split(2, 32)),  # 30 MiB
+    ((12, 16384, 4096, True), skinny(8)),  # 48 MiB
+    ((13, 16384, 4096, True), split(2, 32)),  # 52 MiB
+    ((8, 2048, 16384, True), skinny(8)),  # 16 MiB, 16 K blocks a wave
+    ((9, 2048, 16384, True), split(8, 32)),  # 18 MiB
+    ((1, 2048, 16384, False), split(8, 32)),  # plain B: over 8 K blocks a wave
+    ((256, 256, 256, False), m_blocks(2)),
+    ((512, 512, 512, True), m_blocks(4)),
+    ((256, 256, 256, True), short(32)),  # preshuffled B under 512x512 C
+    ((17, 512, 1024, False), split(4, 32)),  # 8 K blocks: too long
+    ((513, 512, 512, False), short(32)),
     ((19104, 3392, 6144, True), Plan(mixed=(73, 75))),
     ((16384, 3392, 6144, False), FULL),  # the narrow part would exceed one round
     ((20464, 3392, 2048, False), FULL),  # K < 4096
@@ -497,8 +550,10 @@ def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
 PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
 # (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
 # both ScaleA layouts (K=256, K=512), N <= 128 with and without the rotated K
-# walk (K=256, K=1024), every plan of the MiMo QKV shape (mixed grids and
-# split-K included), and the full-width split-K bodies (N=128, K=8192).
+# walk (K=256, K=1024), every plan of the MiMo QKV shape (mixed grids,
+# split-K and the skinny kernel included), the full-width split-K bodies
+# (N=128, K=8192), the skinny kernel's 7-block depth (N=K=7168) and its
+# 16x16 C blocks (N=K=512).
 RESOURCE_NK = (
     (3392, 256),
     (3392, 512),
@@ -506,6 +561,8 @@ RESOURCE_NK = (
     (128, 1024),
     (3392, 6144),
     (128, 8192),
+    (7168, 7168),
+    (512, 512),
 )
 
 
@@ -542,7 +599,7 @@ _DUMP_SCRIPT = textwrap.dedent("""
                 launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
                 out_type = fx.BFloat16 if dt == torch.bfloat16 else fx.Float16
                 split_args = []
-                if plan.splits > 1:
+                if getattr(plan, "splits", 1) > 1:
                     split_args = [
                         flyc.from_c_void_p(fx.Float32, 0),
                         flyc.from_c_void_p(fx.Int32, 0),
