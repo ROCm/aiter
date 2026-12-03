@@ -416,9 +416,7 @@ def assert_exact(actual, expected, label):
 
     assert actual.shape == expected.shape and actual.dtype == expected.dtype, label
     if actual.is_floating_point():
-        err = checkAllclose(
-            expected.float(), actual.float(), rtol=0, atol=0, msg=label
-        )
+        err = checkAllclose(expected.float(), actual.float(), rtol=0, atol=0, msg=label)
         assert err == 0, label
     assert torch.equal(
         actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
