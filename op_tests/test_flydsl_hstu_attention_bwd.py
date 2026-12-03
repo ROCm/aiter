@@ -1019,6 +1019,35 @@ def test_flydsl_bwd_fused_reuses_host_plan(monkeypatch):
 
 
 @requires_fused
+def test_flydsl_bwd_fused_host_plans_coexist(monkeypatch):
+    """Two metadata sets of the same shape, alternated (as microbatches in
+    flight), each keep their plan: neither repeat call waits for the GPU."""
+    monkeypatch.delenv("AITER_HSTU_VALIDATE")
+    n, d = 1024, 64
+    alpha = 1.0 / d * 10000
+    lengths = [1024, 700, 1, 300, 1024, 64, 513, 900]
+    q, k, v, dout, seq_offsets = _inputs_with_lengths(lengths, d=d)
+    other = [900, 513, 64, 1024, 300, 1, 700, 1024]
+    other = torch.tensor([0, *other], device=seq_offsets.device).cumsum(0)
+    other = other.to(seq_offsets.dtype)
+    calls = [
+        (n, alpha, q, k, v, dout, offsets, True, None, 0, 0)
+        for offsets in (seq_offsets, other)
+    ]
+    for args in calls:
+        flydsl_hstu_attention_bwd(*args)
+    torch.cuda.synchronize()
+
+    torch.cuda._sleep(2_000_000_000)
+    start = time.perf_counter()
+    for args in calls:
+        flydsl_hstu_attention_bwd(*args)
+    waited = time.perf_counter() - start
+    torch.cuda.synchronize()
+    assert waited < 0.25, f"the alternating calls waited {waited:.2f} s for the GPU"
+
+
+@requires_fused
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
 def test_flydsl_bwd_default_dispatch_is_graph_capturable(monkeypatch):
     """The default dispatch captures (as the fallback pair) and replays to the

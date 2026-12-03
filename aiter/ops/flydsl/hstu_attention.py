@@ -1125,7 +1125,9 @@ def _plan_fused_groups(
 # The fused planner's host copy of the per-tile row counts and the reduction
 # grid, cached so that only the FIRST backward of a training step reads the
 # sequence lengths back. Every HSTU layer of a step shares the same metadata
-# tensors, so later layers queue their work without waiting for the GPU.
+# tensors, so later layers queue their work without waiting for the GPU. The
+# key includes the tensors' ids, so several metadata sets in flight at once
+# (microbatches, sequence streams) each keep their own entry.
 #
 # An entry is valid only for the very tensor objects it was read from, at the
 # version they had then: a weak reference rules out a freed tensor whose
@@ -1337,7 +1339,14 @@ def _prepare_bwd_fused_runners(
         num_targets=num_targets,
     )
     blocks_per_seq = reduce_blocks_per_seq(so_c)
-    plan_key = (device.index, block_m, max_seq_len, max_attn_len)
+    plan_key = (
+        device.index,
+        block_m,
+        max_seq_len,
+        max_attn_len,
+        id(seq_offsets),
+        None if num_targets is None else id(num_targets),
+    )
     host = _cached_host_plan(plan_key, seq_offsets, num_targets)
     if host is None:
         host = torch.cat([rows.sum(0), blocks_per_seq.sum().reshape(1)]).tolist()
