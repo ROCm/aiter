@@ -136,6 +136,30 @@ def route(quant):
     )
 
 
+def route_ref(ca, x, residual, weight, quant):
+    """What the production route must give bit for bit: car_fused, or the
+    two-shot all-reduce and then RMSNorm where the route is those two calls
+    (lamport_ar_rms_two_shot)."""
+    if ca.lamport_ar_rms_two_shot(x):
+        return norm_with_add(ca.custom_all_reduce(x), residual, weight, quant)
+    return car_fused(ca, x, residual, weight, quant)
+
+
+def route_mismatch(ca, x, residual, weight, quant, want):
+    """Bits of the production route off route_ref, and where the route is not
+    the Lamport kernel, of that kernel off want, the car_fused result."""
+    worst = pair_mismatch(
+        route(quant)(x, residual, weight), route_ref(ca, x, residual, weight, quant)
+    )
+    if ca.lamport_ar_rms_two_shot(x):
+        if quant:
+            kernel = ca.lamport_fused_ar_rms_quant(x, residual, weight, EPS)
+        else:
+            kernel = ca.lamport_fused_ar_rms(x, residual, weight, EPS)
+        worst = max(worst, pair_mismatch(kernel, want))
+    return worst
+
+
 def car_fused(ca, x, residual, weight, quant=False):
     if quant:
         return ca.custom_fused_ar_rms_quant(x, residual, weight, EPS, use_1stage=True)
@@ -261,9 +285,8 @@ def check_mixed_sequence(ca, tp, rank, dtype):
         nonlocal worst, calls
         x, _, residual, weight = make_inputs(tp, rank, seed, m, n, dtype, nan=nan)
         assert ca.should_lamport_ar_rms(x, residual, weight, n), (m, n)
-        got = route(quant)(x, residual, weight)
         want = car_fused(ca, x, residual, weight, quant)
-        worst = max(worst, pair_mismatch(got, want))
+        worst = max(worst, route_mismatch(ca, x, residual, weight, quant, want))
         calls += 1
 
     # the largest row count of each width that fits the cap, then the sequence;
@@ -282,7 +305,7 @@ def check_mixed_sequence(ca, tp, rank, dtype):
         if rank % 2:
             x, residual, weight = (offset_view(t) for t in (x, residual, weight))
         assert ca.should_lamport_ar_rms(x, residual, weight, n), (m, n)
-        worst = max(worst, pair_mismatch(route(quant)(x, residual, weight), want))
+        worst = max(worst, route_mismatch(ca, x, residual, weight, quant, want))
         calls += 1
 
     # a graph of three sizes, bf16 and FP8, replayed between eager calls of
@@ -292,7 +315,7 @@ def check_mixed_sequence(ca, tp, rank, dtype):
         make_inputs(tp, rank, 7000 + n, m, n, dtype) for (n, m), _ in graph_cases
     ]
     want = [
-        car_fused(ca, x, res, w, quant)
+        route_ref(ca, x, res, w, quant)
         for (x, _, res, w), (_, quant) in zip(graph_in, graph_cases)
     ]
     if rank % 2:  # unaligned operands inside the graph as well

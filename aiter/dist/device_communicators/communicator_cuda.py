@@ -38,6 +38,25 @@ def _route(op, backend, inp, gemma=None):
         ar_route_trace.note(op, backend, inp, gemma=gemma)
 
 
+def _rmsnorm_with_add(ar_out, res_inp_, weight_, eps, gemma_norm):
+    """(out, residual_out) of residual add + RMSNorm on an all-reduce result."""
+    from aiter import rmsnorm2d_fwd_with_add
+
+    out = torch.empty_like(ar_out)
+    residual_out = torch.empty_like(ar_out)
+    rmsnorm2d_fwd_with_add(
+        out, ar_out, res_inp_, residual_out, weight_, eps, gemma_norm, 0
+    )
+    return out, residual_out
+
+
+def _lamport_two_shot_ar_norm(ca_comm, input_, res_inp_, weight_, eps, gemma_norm):
+    """(out, residual_out) of the Lamport two-shot all-reduce and then residual
+    add + RMSNorm, for the calls of lamport_ar_rms_two_shot."""
+    ar_out = ca_comm.lamport_all_reduce(input_, *ca_comm.select_lamport_ar(input_))
+    return _rmsnorm_with_add(ar_out, res_inp_, weight_, eps, gemma_norm)
+
+
 def _use_gluon_ar_norm(comm, input_, res_inp_, weight_, lamport: bool) -> bool:
     """True if all_reduce_rmsnorm_per_token_quant takes the call: up to the 4 MiB of
     the plain Gluon all-reduce, and up to _GLUON_AR_NORM_MAX_TOKENS rows if the
@@ -535,6 +554,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return _gluon_ar_norm(
                 self, input_, res_inp_, weight_, eps, gemma_norm, quant=False
             )
+        if lamport and ca_comm.lamport_ar_rms_two_shot(input_):
+            _route(
+                "fused_allreduce_rmsnorm",
+                "lamport_2shot_ar+rmsnorm2d_fwd_with_add",
+                input_,
+                gemma_norm,
+            )
+            return _lamport_two_shot_ar_norm(
+                ca_comm, input_, res_inp_, weight_, eps, gemma_norm
+            )
         if lamport:
             _route("fused_allreduce_rmsnorm", "lamport", input_, gemma_norm)
             return ca_comm.lamport_fused_ar_rms(
@@ -720,21 +749,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             input_,
             gemma_norm,
         )
-        out = torch.empty_like(ar_out)
-        residual_out = torch.empty_like(ar_out)
-        from aiter import rmsnorm2d_fwd_with_add
-
-        rmsnorm2d_fwd_with_add(
-            out,
-            ar_out,
-            res_inp_,
-            residual_out,
-            weight_,
-            eps,
-            gemma_norm,
-            0,
-        )
-        return out, residual_out
+        return _rmsnorm_with_add(ar_out, res_inp_, weight_, eps, gemma_norm)
 
     def fused_allreduce_rmsnorm_quant(
         self,
@@ -810,6 +825,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         lamport = ca_comm is not None and ca_comm.should_lamport_ar_rms(
             input_, res_inp_, weight_, hidden_dim
         )
+        # the two-shot all-reduce + RMSNorm of fused_allreduce_rmsnorm, then the quant
+        two_shot = lamport and ca_comm.lamport_ar_rms_two_shot(input_)
         if not emit_bf16 and _use_gluon_ar_norm(
             self, input_, res_inp_, weight_, lamport
         ):
@@ -822,7 +839,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out, res_out, scale_out = _gluon_ar_norm(
                 self, input_, res_inp_, weight_, eps, gemma_norm, quant=True
             )
-        elif lamport:
+        elif lamport and not two_shot:
             # The Lamport one-shot of fused_allreduce_rmsnorm with the per-token
             # quant in the same kernel: one launch, the bits of the two below.
             _route("fused_allreduce_rmsnorm_quant", "lamport_quant", input_, gemma_norm)
@@ -834,7 +851,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             else:
                 out, res_out, scale_out = result
         elif (
-            ca_comm is not None
+            not two_shot
+            and ca_comm is not None
             and not ca_comm.disabled
             and (
                 hidden_dim in [512, 1024, 2048, 4096]
@@ -931,7 +949,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         takes the call (_use_gluon_ar_norm), else fused_allreduce_rmsnorm and then
         the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
         one or faster at every measured shape (TP4 graph replay, hidden 1024 to
-        8192, 1 to 256 rows, and up to the 8 MiB cap)."""
+        8192, 1 to 256 rows, and up to the 8 MiB cap). Where the Lamport two-shot
+        all-reduce and then RMSNorm is faster than both
+        (lamport_ar_rms_two_shot), those two calls and then the quant."""
         spec = ar_rms_quant.GROUP_QUANTS[quant]
         ar_rms_quant.check_input(quant, spec, input_)
         if input_.shape[0] == 0:
@@ -941,17 +961,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return input_.to(spec.quant_dtype), torch.empty_like(res_inp_), scale
         route = "fused_allreduce_rmsnorm_group_quant"
         ca_comm = self.ca_comm
-        if (
-            quant in _LAMPORT_GROUP_QUANTS
-            and ca_comm is not None
-            and ca_comm.should_lamport_ar_rms(
-                input_, res_inp_, weight_, input_.shape[-1]
-            )
-        ):
+        lamport = ca_comm is not None and ca_comm.should_lamport_ar_rms(
+            input_, res_inp_, weight_, input_.shape[-1]
+        )
+        # the Lamport two-shot all-reduce, RMSNorm and the quant are faster there
+        two_shot = lamport and ca_comm.lamport_ar_rms_two_shot(input_)
+        if quant in _LAMPORT_GROUP_QUANTS and lamport and not two_shot:
             _route(route, f"lamport_{quant}", input_, gemma_norm)
             return ca_comm.lamport_fused_ar_rms_quant(
                 input_, res_inp_, weight_, eps, gemma_norm, quant=spec
             )
+        if two_shot:
+            _route(
+                route,
+                f"lamport_2shot_ar+rmsnorm2d_fwd_with_add+hip_{quant}",
+                input_,
+                gemma_norm,
+            )
+            out, res_out = _lamport_two_shot_ar_norm(
+                ca_comm, input_, res_inp_, weight_, eps, gemma_norm
+            )
+            out, scale = _group_quant(out, spec)
+            return out, res_out, scale
         gluon_op = _gluon_group_quant_op(quant)
         if gluon_op is not None and _use_gluon_ar_norm(
             self, input_, res_inp_, weight_, False
