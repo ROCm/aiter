@@ -244,3 +244,11 @@ op_tests/test_vsa_sparse_attention.py	5
 op_tests/tuning_tests/test_config_shape_collision.py	6
 op_tests/tuning_tests/test_csv_validation.py	1
 op_tests/tuning_tests/test_mixed_mxfp_tuning.py	5
+tests/test_moe_dispatch_snapshot.py	63
+tests/test_moev2_coverage.py	338
+tests/test_moev2_differential.py	1173
+tests/test_moev2_dispatch.py	217
+tests/test_moev2_hooks.py	8
+tests/test_moev2_imports.py	18
+tests/test_moev2_ranking.py	314
+tests/test_moev2_switch.py	9
