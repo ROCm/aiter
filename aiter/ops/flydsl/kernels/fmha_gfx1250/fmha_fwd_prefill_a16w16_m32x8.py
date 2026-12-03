@@ -321,7 +321,7 @@ PVQK_USE_SCHED_GROUPS = True
 # on the issue's critical path. Only the tensor_load itself must stay behind
 # s_barrier_wait -- the LDS slot is not free before it. Costs no extra paged state: the
 # index prefetch goes one tile deeper, not one generation wider.
-PVQK_TDM_CARRY = True
+PVQK_TDM_CARRY = False
 
 # NOTE: the remaining tiling constants (chunk sizes, K/V write-tile + V swizzle
 # granularity) live inside fmha_buffer_managers.py — they are intrinsic to the
