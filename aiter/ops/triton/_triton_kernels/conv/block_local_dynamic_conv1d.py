@@ -34,8 +34,10 @@ def _block_local_dynamic_conv1d_kernel(
     group_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    channels_offset = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    row = tl.program_id(0).to(tl.int64)
+    channels_offset = tl.program_id(1).to(tl.int64) * BLOCK_SIZE + tl.arange(
+        0, BLOCK_SIZE
+    ).to(tl.int64)
     channel_mask = channels_offset < channels
     groups_offset = channels_offset // group_size
     delta_row = delta_ptr + row * delta_stride_row

@@ -78,7 +78,7 @@ def _validate_inputs(
     if (
         delta.stride(2) != 1
         or delta.stride(1) < groups
-        or delta.stride(0) < _KERNEL_SIZE * delta.stride(1)
+        or delta.stride(0) < delta.stride(1) + groups
     ):
         raise ValueError(
             "delta must be group-contiguous with nonoverlapping strides, "
@@ -114,7 +114,9 @@ def block_local_dynamic_conv1d(
             one. The row stride must be at least ``channels``.
         delta: Dynamic weights with shape
             ``[rows, 2, channels // group_size]``. The group stride must be
-            one. The tap and row strides must not overlap.
+            one. The tap stride must be at least ``channels // group_size``.
+            The row stride must be at least the tap stride plus that group
+            count.
         base: Contiguous fixed weights with shape ``[2, channels]``.
         block_size: Positive block size. ``rows`` must be divisible by it.
         group_size: Positive group size. ``channels`` must be divisible by it.
@@ -125,11 +127,13 @@ def block_local_dynamic_conv1d(
     The op supports float16 and bfloat16 on gfx950 ROCm devices. All inputs
     must have the same dtype and device. The kernel size is exactly two.
     Accumulation uses FP32. State does not cross a row-block boundary.
+    A zero-sized output returns a typed contiguous empty tensor without a
+    kernel launch.
     """
     _validate_inputs(x, delta, base, block_size, group_size)
     output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     rows, channels = x.shape
-    if rows == 0:
+    if output.numel() == 0:
         return output
 
     config = get_conv_config(_CONFIG_NAME).copy()
