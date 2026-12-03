@@ -1105,6 +1105,13 @@ Fused: sixty entries (the same `n`, dtypes and `x_bias`; `layernorm_add`, and
 the two smoothquant caches with an int8 and an fp8 output). In both cases the
 first process builds every entry, a second builds none, `verify` passes, and
 the outputs of the build, the hit, `verify` and mode `0` are bitwise equal.
+### 5.11 gfx1250: the K=128 MXFP8 sweep
+
+The K=128 MXFP8 sweep uses the native cached launcher on this branch. Its
+GEMM replay covers dense BF16 and FP16, row-strided BF16, and A-preshuffle
+in both output dtypes. Dense BF16 selects the sweep; the other variants
+fall back through public dispatch to generic GEMM. The native specialization
+key includes device, N, M tile, wave count, N sweep length, and M divisibility.
 
 ## 6. Adopting it for another op
 

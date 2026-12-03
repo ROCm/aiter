@@ -12,13 +12,15 @@ from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
     COMPUTE_WMMA_NAME_PREFIX as COMPUTE_NAME_PREFIX,
 )
 from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-    WMMA_NAME_PREFIX as NAME_PREFIX,
-)
-from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+    SWEEP_WMMA_NAME_PREFIX,
     cluster_m_grid_ok,
     compute_kernel_k_pair,
     fused_splitk_ok,
+    k128_sweep_tile_supported,
     rank0_splitk_ok,
+)
+from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+    WMMA_NAME_PREFIX as NAME_PREFIX,
 )
 
 WMMA = 16  # WMMA M/N tile granularity
@@ -76,6 +78,30 @@ _MAX_CLUSTER = 16  # workgroups of a gfx1250 cluster
 _PERSISTENT_N_TILES = (2, 4, 8)
 # Spare N tiles a bounded_n launch may add, as a fraction of the real ones.
 _N_TAIL_MAX_PAD = 0.5
+
+# (CTA rows, M waves, N tiles per CTA). Start with one N tile for decode
+# and increase the reuse of A as M gives enough workgroups to fill the GPU.
+_K128_SWEEP_PROFILES = (
+    (16, 1, 1),
+    (32, 1, 1),
+    (32, 2, 1),
+    (64, 2, 1),
+    (64, 4, 1),
+    (128, 4, 1),
+    (64, 2, 2),
+    (128, 4, 2),
+    (128, 4, 3),
+    (128, 4, 4),
+    (256, 4, 2),
+    (256, 4, 3),
+    (256, 4, 4),
+    (256, 4, 6),
+    (256, 8, 6),
+    (512, 8, 4),
+    (512, 8, 6),
+    (512, 8, 8),
+    (512, 8, 12),
+)
 
 _LARGE_M_TILE_MIN = 256
 _MAX_M_BLOCKS = 32
@@ -342,6 +368,22 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
 
 kernels_list: dict[int, WmmaKernelInstance] = _build_kernels_list()
 
+# The shared generic catalog is also consumed by batched and A-preshuffle
+# pickers. The 2-D row-major-A tuner adds the sweep entries to that catalog.
+k128_sweep_kernels = {
+    idx: WmmaKernelInstance(
+        tm,
+        128,
+        128,
+        2,
+        m_warp=mw,
+        n_warp=1,
+        name_prefix=SWEEP_WMMA_NAME_PREFIX,
+        persistent_n_tiles=ps,
+    )
+    for idx, (tm, mw, ps) in enumerate(_K128_SWEEP_PROFILES, start=len(kernels_list))
+}
+
 
 def kernel_fits_shape(
     ki: WmmaKernelInstance, M: int, N: int, K: int, n_tail: bool = False
@@ -351,6 +393,20 @@ def kernel_fits_shape(
     ``n_tail`` admits a split_k=1 compute kernel whose N ends inside its last group
     of ``tile_n * cluster_n * persistent_n_tiles`` columns (bounded_n); the tuner
     sets it, the untuned fallback does not."""
+    if ki.name_prefix == SWEEP_WMMA_NAME_PREFIX:
+        return (
+            min(M, N) > 0
+            and K == 128
+            and N % 128 == 0
+            and (ki.tile_n, ki.tile_k, ki.num_buffers) == (128, 128, 2)
+            and (ki.n_warp, ki.split_k, ki.cluster_m, ki.cluster_n) == (1, 1, 1, 1)
+            and not ki.a_preshuffle
+            and not ki.fused_splitk
+            and ki.c_pad < 0
+            and not ki.quad_early
+            and not ki.no_loop_cbar
+            and k128_sweep_tile_supported(ki.tile_m, ki.m_warp, ki.persistent_n_tiles)
+        )
 
     # Row pairs need both rows, so an odd M has no valid pairing.
     if ki.a_preshuffle and M % 2 != 0:
