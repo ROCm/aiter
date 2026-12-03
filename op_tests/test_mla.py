@@ -287,6 +287,7 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
     # for each tile-count case and 10,000 here, so the three add up to the
     # 200,000 launches the first version spent on a single case.
     events = 0
+    kv_len = 428
     for _ in range(rounds * 2 // 3):
         q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
         kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
