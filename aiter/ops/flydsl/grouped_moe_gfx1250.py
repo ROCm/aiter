@@ -700,6 +700,14 @@ def _grouped_a8w4_tdm_moe(
         m_warp2 = m_warp
     if n_warp2 is None:
         n_warp2 = n_warp
+    _one_stage = _as_bool(os.environ.get("AITER_FLYDSL_ONE_STAGE_MOE"), False)
+    if _one_stage:
+        if _compact or enable_ep_scatter:
+            raise ValueError("one-stage MoE does not support compact/P2P dispatch yet")
+        if tile_m != tile_m2:
+            raise ValueError("one-stage MoE requires identical stage1/stage2 tile_m")
+        if _as_bool(os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False):
+            raise ValueError("one-stage MoE requires fused GEMM1 requantization")
     _gemm2_m_align = 0
     if cluster_n2 is None:
         # The two stages want different cluster widths: gemm1 gains from the
@@ -1047,6 +1055,7 @@ def _grouped_a8w4_tdm_moe(
     _rm_min_tokens = int(os.environ.get("AITER_TDM_ROW_MAJOR_A1_MIN_TOKENS", "1024"))
     _row_major_a1 = (
         _prequantized
+        and not _one_stage
         and not a_preshuffled
         and not _compact
         and not _fuse_ep_route_quant
@@ -1169,46 +1178,47 @@ def _grouped_a8w4_tdm_moe(
         _stage1_gemm1 = (
             getattr(stage2_scatter, "stage1_gemm1", None) if _compact else None
         )
-        (_stage1_gemm1 or flydsl_grouped_gemm_a8w4_masked)(
-            a2_payload.view(torch.uint8),
-            a1_payload,
-            w1_u8,
-            a1_scale,
-            w1s_i32,
-            psum,
-            n_experts=E,
-            contiguous_m=contiguous_m,
-            N=two_inter,
-            K=model_dim,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            m_warp=m_warp,
-            n_warp=n_warp,
-            out_is_f16=out_is_f16,
-            a_is_fp4=_a_is_fp4,
-            a_preshuffled=int(a_preshuffled),
-            stage1_act=stage1_act,
-            bias=_b1,
-            swiglu_limit=sl,
-            num_buffers=num_buffers,
-            stage1_quant_out=1,
-            quant_scale=a2_scale,
-            quant_wmma_rep=wmma_rep2,
-            persistent_workers=persistent_workers,
-            cluster_m=cluster_m,
-            cluster_n=cluster_n,
-            waves_per_tensor_tdm=waves_per_tensor_tdm,
-            next_stage_prefetch=next_stage_prefetch,
-            tdm_as_in_prologue=tdm_as_in_prologue,
-            tdm_b_th=tdm_b_th,
-            lds_soa_load_interleave=lds_soa_load_interleave,
-            rolled_drain=rolled_drain,
-            row_major_ascale=int(_row_major_ascale),
-            a_row_stride_bytes=_a1_wire_stride,
-            a_scale_row_stride_bytes=_a1_wire_stride,
-            **_situ_kw,
-        )
+        if not _one_stage:
+            (_stage1_gemm1 or flydsl_grouped_gemm_a8w4_masked)(
+                a2_payload.view(torch.uint8),
+                a1_payload,
+                w1_u8,
+                a1_scale,
+                w1s_i32,
+                psum,
+                n_experts=E,
+                contiguous_m=contiguous_m,
+                N=two_inter,
+                K=model_dim,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                m_warp=m_warp,
+                n_warp=n_warp,
+                out_is_f16=out_is_f16,
+                a_is_fp4=_a_is_fp4,
+                a_preshuffled=int(a_preshuffled),
+                stage1_act=stage1_act,
+                bias=_b1,
+                swiglu_limit=sl,
+                num_buffers=num_buffers,
+                stage1_quant_out=1,
+                quant_scale=a2_scale,
+                quant_wmma_rep=wmma_rep2,
+                persistent_workers=persistent_workers,
+                cluster_m=cluster_m,
+                cluster_n=cluster_n,
+                waves_per_tensor_tdm=waves_per_tensor_tdm,
+                next_stage_prefetch=next_stage_prefetch,
+                tdm_as_in_prologue=tdm_as_in_prologue,
+                tdm_b_th=tdm_b_th,
+                lds_soa_load_interleave=lds_soa_load_interleave,
+                rolled_drain=rolled_drain,
+                row_major_ascale=int(_row_major_ascale),
+                a_row_stride_bytes=_a1_wire_stride,
+                a_scale_row_stride_bytes=_a1_wire_stride,
+                **_situ_kw,
+            )
     else:
         # Original path: bf16 intermediate + separate quant kernel.
         y = torch.empty((1, contiguous_m, inter_dim), dtype=dtype, device=device)
@@ -1263,39 +1273,115 @@ def _grouped_a8w4_tdm_moe(
     grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
     w2_u8 = _grouped_weight_uint8(w2)
     w2s_i32 = w2_scale.reshape(-1).view(torch.int32)
-    flydsl_grouped_gemm_a8w4_masked(
-        grouped_out,
-        a2_payload,
-        w2_u8,
-        a2_scale,
-        w2s_i32,
-        psum,
-        n_experts=E,
-        contiguous_m=contiguous_m,
-        N=model_dim,
-        K=inter_dim,
-        tile_m=tile_m2,
-        tile_n=tile_n2,
-        tile_k=tile_k2,
-        m_warp=m_warp2,
-        n_warp=n_warp2,
-        out_is_f16=out_is_f16,
-        a_is_fp4=_a_is_fp4,
-        a_preshuffled=int(a_preshuffled),
-        stage1_act=0,
-        bias=_b2,
-        num_buffers=num_buffers2,
-        persistent_workers=persistent_workers2,
-        cluster_m=cluster_m2,
-        cluster_n=cluster_n2,
-        waves_per_tensor_tdm=waves_per_tensor_tdm2,
-        next_stage_prefetch=next_stage_prefetch,
-        tdm_as_in_prologue=tdm_as_in_prologue,
-        tdm_b_th=tdm_b_th,
-        lds_soa_load_interleave=lds_soa_load_interleave,
-        rolled_drain=rolled_drain,
-        **_ep_gemm2_kwargs,
-    )
+    if _one_stage:
+        from aiter.ops.flydsl.grouped_gemm_mxfp4 import (
+            _BIAS_MODE,
+            _select_bool_env,
+            _select_num_waves_per_tensor_tdm,
+            _select_tdm_b_th,
+        )
+        from aiter.ops.flydsl.kernels.one_stage_moe_gfx1250.config import (
+            GemmTile,
+            OneStageMoeConfig,
+        )
+        from aiter.ops.flydsl.one_stage_moe import flydsl_one_stage_moe
+
+        if _row_major_ascale or _a1_wire_stride:
+            raise ValueError("one-stage MoE requires preshuffled A scales")
+        one_stage_config = OneStageMoeConfig(
+            hidden=model_dim,
+            intermediate=inter_dim,
+            experts=E,
+            stage1=GemmTile(
+                tile_m,
+                tile_n,
+                tile_k,
+                m_warp,
+                n_warp,
+                num_buffers,
+                _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm),
+            ),
+            stage2=GemmTile(
+                tile_m2,
+                tile_n2,
+                tile_k2,
+                m_warp2,
+                n_warp2,
+                num_buffers2,
+                _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm2),
+            ),
+            cluster_size=int(
+                os.environ.get("AITER_FLYDSL_ONE_STAGE_CLUSTER_SIZE", "4")
+            ),
+            persistent_clusters=int(
+                os.environ.get("AITER_FLYDSL_ONE_STAGE_CLUSTERS", "0")
+            ),
+            activation=stage1_act,
+            a_is_fp4=bool(_a_is_fp4),
+            a_preshuffled=a_preshuffled,
+            out_is_f16=bool(out_is_f16),
+            bias1_mode=_BIAS_MODE[_b1.dtype] if _b1 is not None else 0,
+            bias2_mode=_BIAS_MODE[_b2.dtype] if _b2 is not None else 0,
+            next_stage_prefetch=bool(
+                _select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)
+            ),
+            tdm_b_th=_select_tdm_b_th(tdm_b_th),
+            lds_soa_load_interleave=bool(lds_soa_load_interleave),
+            rolled_drain=bool(rolled_drain),
+        )
+        one_stage_call = functools.partial(
+            flydsl_one_stage_moe,
+            grouped_out,
+            a1_payload,
+            w1_u8,
+            w2_u8,
+            a1_scale,
+            w1s_i32,
+            w2s_i32,
+            a2_payload,
+            a2_scale,
+            psum,
+            config=one_stage_config,
+            bias1=_b1,
+            bias2=_b2,
+            swiglu_limit=sl,
+            **_situ_kw,
+        )
+        one_stage_call()
+    else:
+        flydsl_grouped_gemm_a8w4_masked(
+            grouped_out,
+            a2_payload,
+            w2_u8,
+            a2_scale,
+            w2s_i32,
+            psum,
+            n_experts=E,
+            contiguous_m=contiguous_m,
+            N=model_dim,
+            K=inter_dim,
+            tile_m=tile_m2,
+            tile_n=tile_n2,
+            tile_k=tile_k2,
+            m_warp=m_warp2,
+            n_warp=n_warp2,
+            out_is_f16=out_is_f16,
+            a_is_fp4=_a_is_fp4,
+            a_preshuffled=int(a_preshuffled),
+            stage1_act=0,
+            bias=_b2,
+            num_buffers=num_buffers2,
+            persistent_workers=persistent_workers2,
+            cluster_m=cluster_m2,
+            cluster_n=cluster_n2,
+            waves_per_tensor_tdm=waves_per_tensor_tdm2,
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            **_ep_gemm2_kwargs,
+        )
 
     if kernel_bench_callable is not None:
         kernel_bench_callable.append(
@@ -1340,7 +1426,9 @@ def _grouped_a8w4_tdm_moe(
                     ),
                 )
             )
-        if _fuse_quant:
+        if _one_stage:
+            kernel_bench_callable.append(("one_stage_moe", one_stage_call))
+        elif _fuse_quant:
             kernel_bench_callable.append(
                 (
                     "gemm1",
@@ -1427,44 +1515,45 @@ def _grouped_a8w4_tdm_moe(
                     ),
                 )
             )
-        kernel_bench_callable.append(
-            (
-                "gemm2",
-                functools.partial(
-                    flydsl_grouped_gemm_a8w4_masked,
-                    grouped_out,
-                    a2_payload,
-                    w2_u8,
-                    a2_scale,
-                    w2s_i32,
-                    psum,
-                    n_experts=E,
-                    contiguous_m=contiguous_m,
-                    N=model_dim,
-                    K=inter_dim,
-                    tile_m=tile_m2,
-                    tile_n=tile_n2,
-                    tile_k=tile_k2,
-                    m_warp=m_warp2,
-                    n_warp=n_warp2,
-                    out_is_f16=out_is_f16,
-                    a_is_fp4=_a_is_fp4,
-                    a_preshuffled=int(a_preshuffled),
-                    stage1_act=0,
-                    bias=_b2,
-                    num_buffers=num_buffers2,
-                    persistent_workers=persistent_workers2,
-                    cluster_m=cluster_m2,
-                    cluster_n=cluster_n2,
-                    waves_per_tensor_tdm=waves_per_tensor_tdm2,
-                    next_stage_prefetch=next_stage_prefetch,
-                    tdm_as_in_prologue=tdm_as_in_prologue,
-                    tdm_b_th=tdm_b_th,
-                    lds_soa_load_interleave=lds_soa_load_interleave,
-                    rolled_drain=rolled_drain,
-                ),
+        if not _one_stage:
+            kernel_bench_callable.append(
+                (
+                    "gemm2",
+                    functools.partial(
+                        flydsl_grouped_gemm_a8w4_masked,
+                        grouped_out,
+                        a2_payload,
+                        w2_u8,
+                        a2_scale,
+                        w2s_i32,
+                        psum,
+                        n_experts=E,
+                        contiguous_m=contiguous_m,
+                        N=model_dim,
+                        K=inter_dim,
+                        tile_m=tile_m2,
+                        tile_n=tile_n2,
+                        tile_k=tile_k2,
+                        m_warp=m_warp2,
+                        n_warp=n_warp2,
+                        out_is_f16=out_is_f16,
+                        a_is_fp4=_a_is_fp4,
+                        a_preshuffled=int(a_preshuffled),
+                        stage1_act=0,
+                        bias=_b2,
+                        num_buffers=num_buffers2,
+                        persistent_workers=persistent_workers2,
+                        cluster_m=cluster_m2,
+                        cluster_n=cluster_n2,
+                        waves_per_tensor_tdm=waves_per_tensor_tdm2,
+                        next_stage_prefetch=next_stage_prefetch,
+                        tdm_as_in_prologue=tdm_as_in_prologue,
+                        tdm_b_th=tdm_b_th,
+                        lds_soa_load_interleave=lds_soa_load_interleave,
+                        rolled_drain=rolled_drain,
+                    ),
+                )
             )
-        )
 
     if enable_ep_scatter:
         # GEMM2 already P2P-wrote every route-weighted result into the peers'

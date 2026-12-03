@@ -182,6 +182,7 @@ def build_gemm_a8w4_tdm_task(
     raw_drain=0,
     defer_c_wait=0,
     tdm_snop=0,
+    device_scope_io=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -232,6 +233,9 @@ def build_gemm_a8w4_tdm_task(
       must drain tensorcnt and storecnt before reusing the arena or exiting.
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
+    - ``device_scope_io``: device-scope TDM accesses and quant-scale stores
+      for an enclosing kernel that exchanges intermediate data across TGs.
+      The caller must still drain stores and synchronize the hardware cluster.
     """
     if tile_meta is not None or item_hooks is not None:
         assert explicit_tile and persistent_workers, "S1F hooks need explicit tiles"
@@ -528,6 +532,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_mma_group}{_ds_first}"
         f"{_explicit_vgpr_partition}{_planar_lds}"
         f"{_interleaved_lds_load}{_persistent}{_drain}{_malign}"
+        f"{'_devio' if device_scope_io else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -572,37 +577,44 @@ def build_gemm_a8w4_tdm_task(
         wave_m = wave // n_warp
         wave_n = wave % n_warp
 
-        # DeepGEMM contiguous-M swizzle, run at physical-cluster granularity.
-        TILES_PER_GROUP = 16
-        assert TILES_PER_GROUP % cluster_m == 0
-        total_n_tiles = ceildiv(i32_n, tile_n)
-        total_m_tiles = ceildiv(schedule_rows if persistent_workers else i32_m, tile_m)
-        swz_id = bid_x // cluster_n if cluster_n > 1 else bid_x
-        local_n = bid_x - swz_id * cluster_n if cluster_n > 1 else 0
-        n_units = total_n_tiles // cluster_n if cluster_n > 1 else total_n_tiles
-        local_m = fx.block_idx.y if cluster_m > 1 else 0
-        m_units = (total_m_tiles + cluster_m - 1) // cluster_m
-        group_m_units = TILES_PER_GROUP // cluster_m
-        blocks_per_group = n_units * group_m_units
-        group = swz_id // blocks_per_group
-        group_first_tile = group * group_m_units
-        in_group = swz_id - group * blocks_per_group
-        rem_tiles = m_units - group_first_tile
-        group_tiles = (rem_tiles < group_m_units).select(rem_tiles, group_m_units)
-        m_unit = group_first_tile + (in_group - (in_group // group_tiles) * group_tiles)
-        m_tile = m_unit * cluster_m + local_m
-        blk_m = m_tile * tile_m
-        n_unit = in_group // group_tiles
-        blk_n = (
-            (n_unit * cluster_n + local_n) * tile_n
-            if cluster_n > 1
-            else n_unit * tile_n
-        )
         if const_expr(explicit_tile):
             # Persistent work item: the caller names the tile directly.
+            # Do not interpret the N coordinate as a row count in the swizzle.
             m_tile = task_id
             blk_m = m_tile * tile_m
             blk_n = schedule_rows * tile_n
+            local_m = 0
+        else:
+            # DeepGEMM swizzle, run at physical-cluster granularity.
+            TILES_PER_GROUP = 16
+            assert TILES_PER_GROUP % cluster_m == 0
+            total_n_tiles = ceildiv(i32_n, tile_n)
+            total_m_tiles = ceildiv(
+                schedule_rows if persistent_workers else i32_m, tile_m
+            )
+            swz_id = bid_x // cluster_n if cluster_n > 1 else bid_x
+            local_n = bid_x - swz_id * cluster_n if cluster_n > 1 else 0
+            n_units = total_n_tiles // cluster_n if cluster_n > 1 else total_n_tiles
+            local_m = fx.block_idx.y if cluster_m > 1 else 0
+            m_units = (total_m_tiles + cluster_m - 1) // cluster_m
+            group_m_units = TILES_PER_GROUP // cluster_m
+            blocks_per_group = n_units * group_m_units
+            group = swz_id // blocks_per_group
+            group_first_tile = group * group_m_units
+            in_group = swz_id - group * blocks_per_group
+            rem_tiles = m_units - group_first_tile
+            group_tiles = (rem_tiles < group_m_units).select(rem_tiles, group_m_units)
+            m_unit = group_first_tile + (
+                in_group - (in_group // group_tiles) * group_tiles
+            )
+            m_tile = m_unit * cluster_m + local_m
+            blk_m = m_tile * tile_m
+            n_unit = in_group // group_tiles
+            blk_n = (
+                (n_unit * cluster_n + local_n) * tile_n
+                if cluster_n > 1
+                else n_unit * tile_n
+            )
         # A always follows the existing 1x4 direction: one M row broadcasts
         # across the four N columns, even when the physical cluster is 4x4.
         a_mcast_mask = (
@@ -769,6 +781,7 @@ def build_gemm_a8w4_tdm_task(
                 [outer, None],
                 strides=[stride, None],
                 num_warps=num_waves,
+                cache_modifier=19 if device_scope_io else 0,
             )
 
         gA_base = fx.recast_iter(fx.Int8, arg_a)
@@ -896,7 +909,7 @@ def build_gemm_a8w4_tdm_task(
                 # Descriptor bit 21: release to the peers already present and
                 # re-broadcast later, so early arrivals are not held for a merge.
                 early_timeout=bool(wg_mask is not None),
-                cache_modifier=cache_modifier,
+                cache_modifier=cache_modifier | (16 if device_scope_io else 0),
                 **pad_kw,
             )
             if const_expr(wg_mask is not None):
@@ -2119,6 +2132,7 @@ def build_gemm_a8w4_tdm_task(
                                 scale_rsrc,
                                 dst_byte,
                                 mask=is_kgrp0,
+                                cache_modifier=16 if device_scope_io else 0,
                             )
             else:
                 # bf16/f16 activation (or passthrough) -> stage to LDS.
@@ -2484,6 +2498,7 @@ def build_gemm_a8w4_tdm_task(
                             [mn_oob, STORE_N],
                             strides=[out_stride, None],
                             num_warps=num_waves,
+                            cache_modifier=19 if device_scope_io else 0,
                         )
                         src = tensor_view(
                             fx.recast_iter(oc_store, base_ptr),
