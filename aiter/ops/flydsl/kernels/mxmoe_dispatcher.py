@@ -2,6 +2,7 @@
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 """Compile + launch dispatch for the layout-API MXFP4 MoE gemm (BM32, opus-sort); a4w4/a8w4 entry point."""
 
+import functools
 import os
 
 import flydsl.compiler as flyc
@@ -10,6 +11,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 
 from aiter.jit.utils.chip_info import get_cu_num
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
@@ -628,6 +631,10 @@ def compile_gemm2_a4w4_port(
         )
         if BM == 16:
             launch_gemm2.compile_hints["llvm_options"] = {"enable-post-misched": False}
+        if is_f8:
+            launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+                "greedy-reverse-local-assignment"
+            ] = True
         return launch_gemm2
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
@@ -727,11 +734,17 @@ def compile_gemm2_a4w4_port(
             i32_grid_blocks,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if is_f8:
+        # a8w4 stage 2: reverse local assignment (see mxfp4_gemm1.py), new LLVM only.
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "greedy-reverse-local-assignment"
+        ] = True
     return launch_gemm2
 
 
 # ---- launcher cache + dispatch (compile once per config, fast-dispatch after) ----
 G2_CACHE = {}
+_G2_AOT_CACHE = FlyDSLAotCache("mxmoe_gemm2")
 
 
 def get_g2(
@@ -803,7 +816,8 @@ def get_g2(
     )
     launch = G2_CACHE.get(key)
     if launch is None:
-        launch = compile_gemm2_a4w4_port(
+        compile_g2 = functools.partial(
+            compile_gemm2_a4w4_port,
             BM=BM,
             BN=BN,
             BK=BK,
@@ -828,6 +842,10 @@ def get_g2(
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
             K_VALID=K_VALID,
         )
+        # The key holds every compile argument, the env knobs resolved above
+        # included. The cache builds an entry from a launcher it compiles
+        # itself, so that the files the compile runs are recorded with it.
+        launch = bind_aot(compile_g2(), _G2_AOT_CACHE, key, compile_g2)
         G2_CACHE[key] = launch
     return launch
 
@@ -906,6 +924,11 @@ def mxfp4_moe_gemm2(
     if D_HIDDEN > HIDDEN_MAX:
         raise AssertionError(
             f"D_HIDDEN ({D_HIDDEN}) exceeds compile cap HIDDEN_MAX ({HIDDEN_MAX})"
+        )
+    # bq_view's i32 dword offset reaches only the first 8 GiB of w2.
+    if w2_u8.nbytes > 1 << 33:
+        raise NotImplementedError(
+            f"w2 past 8 GiB ({w2_u8.nbytes} bytes) is not re-based per expert"
         )
     # fp4 reduce writes fp8-style route rows (scales inline), like out_dtype='fp8'.
     if str(out_dtype).strip().lower() == "fp4" and epilog != "reduce":

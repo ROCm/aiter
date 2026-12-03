@@ -138,9 +138,10 @@ def get_GEMM_A16W16_tuned_config(
     # the gfx1250 family rows for coverage (perf parity is a later follow-up).
     # An exact strict row still wins when one exists; the guard keeps the scan
     # off the normal (non-strict) runtime path entirely.
-    if base_gfx_arch(gfx) != gfx and gfx not in {
+    borrowed_rows = base_gfx_arch(gfx) != gfx and gfx not in {
         k[0] for k in cfg if isinstance(k, tuple) and k
-    }:
+    }
+    if borrowed_rows:
         gfx = base_gfx_arch(gfx)
     warned_invalid_opus = set()
     for gl in [None, 0, 1]:
@@ -172,7 +173,7 @@ def get_GEMM_A16W16_tuned_config(
                 if flydsl_config is None or (
                     bpreshuffle
                     and (
-                        flydsl_config["policy"] not in ("ft", "sk")
+                        flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
                         or (
                             flydsl_config["policy"] == "ft"
                             and (
@@ -189,7 +190,21 @@ def get_GEMM_A16W16_tuned_config(
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
+                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
+                    flydsl_config["policy"], runtime_gfx
+                ):
+                    # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
+                    logger.warning(
+                        f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
+                        f"run on {runtime_gfx}; falling back to next candidate."
+                    )
+                    config = None
             if config is None:
+                continue
+            # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
+            # OPUS row cannot launch on gfx1250-strict; fall through to the default.
+            if borrowed_rows and config["libtype"] == "opus":
+                config = None
                 continue
             if config["libtype"] == "opus":
                 resolved = None
@@ -462,6 +477,12 @@ def _gemm_a16w16(
             and ``B`` dequant, output); all None for a plain 16-bit GEMM.
         out: ``[M, N]`` buffer of ``otype``, or one shaped like the result;
             None allocates the result.
+
+    An ``M == 0`` input (e.g. an idle data-parallel rank's dummy step) answers
+    immediately with the empty ``[*A.shape[:-1], N]`` result, before the tuned
+    backend is looked up; it never reaches a kernel. ``K == 0`` is unrelated
+    to that path: it still reaches the normal tuned dispatch, so it is only as
+    well-defined as the selected backend's handling of a zero contraction.
     """
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
@@ -484,6 +505,15 @@ def _gemm_a16w16(
     otype = otype if otype is not None else inp_view.dtype
     if out is not None and out.dtype != otype:
         raise ValueError(f"gemm_a16w16: out is {out.dtype} but otype is {otype}")
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: backends reject a zero dimension (the gfx1250 FlyDSL TDM
+        # validator raises on it), and an M=0 shape is not worth recording.
+        shape = (*A.shape[:-1], n)
+        if out is not None:
+            return out.view(shape)
+        return torch.empty(shape, dtype=otype, device=A.device)
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
@@ -760,7 +790,11 @@ def flydsl_gemm(
     ), "FlyDSL hgemm does not support scaling yet."
     flydsl_gemm_kernels = _get_flydsl_gemm_kernels()
     flydsl_config = _flydsl_hgemm_kernel_params(config["kernelName"])
-    skinny = flydsl_config["policy"] == flydsl_gemm_kernels.SKINNY_POLICY
+    skinny = flydsl_config["policy"] in (
+        flydsl_gemm_kernels.SKINNY_POLICY,
+        flydsl_gemm_kernels.RING_POLICY,
+        flydsl_gemm_kernels.RING_SPLITK_POLICY,
+    )  # no bias fusion, input-dtype output
     fused_bias = None
     if (
         not skinny
