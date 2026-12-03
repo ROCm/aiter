@@ -199,7 +199,7 @@ def test_task_table(scenario, cu_count, buffer_cu_count):
 
 
 @benchmark()
-def test_sorted_sum(token, model_dim, topk, padding):
+def test_sorted_sum(token, model_dim, topk, padding, parts=1):
     dtype = dtypes.bf16
     experts = max(4, topk)
     ids = (torch.arange(token * topk).reshape(token, topk) % experts).to(torch.int32)
@@ -228,7 +228,7 @@ def test_sorted_sum(token, model_dim, topk, padding):
     reference = torch.zeros((token, model_dim))
     for route in range(topk):
         reference = reference + routes[:, route].float() * valid[:, route, None]
-    reduce = sorted_sum(topk, model_dim, padding)
+    reduce = sorted_sum(topk, model_dim, padding, parts)
 
     def run():
         reduce(loc_ids, down_output, output, token)
@@ -240,7 +240,7 @@ def test_sorted_sum(token, model_dim, topk, padding):
         actual.float(),
         rtol=0,
         atol=0,
-        msg=f"sorted_sum padding={padding}",
+        msg=f"sorted_sum padding={padding} parts={parts}",
     )
     assert err == 0, "padded sorted reduction is not exact"
     check_guards([storage])
@@ -1155,6 +1155,13 @@ def main():
                 (65, 2048),
                 ((2048, 9), (2560, 11), (4096, 8), (6144, 4)),
                 (0, 32, 64, 128),
+            )
+        ]
+        # A token's columns split over workgroups, as the 16-row rows launch it.
+        + [
+            test_sorted_sum(token, model_dim, topk, 0, parts)
+            for token, (model_dim, topk, parts) in itertools.product(
+                (5, 65, 512), ((7168, 8, 14), (7168, 10, 7), (4096, 8, 8))
             )
         ],
     )

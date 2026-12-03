@@ -20,11 +20,28 @@ _SORTED_SUM_AOT_CACHE = FlyDSLAotCache("moe_gfx942_sorted_sum")
 
 
 @functools.cache
-def sorted_sum(TOPK, N, output_padding_bytes=0):
+def sorted_sum(TOPK, N, output_padding_bytes=0, parts=1):
+    """Sum each token's routed rows of ``A`` into its row of ``B``.
+
+    One workgroup of one wave serves ``N // parts`` columns of one token:
+    ``parts`` > 1 spreads a token's columns over the grid's second dimension,
+    so its waves wait for their loads side by side instead of in turn. Every
+    output element is the same sum in the same order for any ``parts``.
+    """
     assert N % 256 == 0
     assert output_padding_bytes in (0, 32, 64, 128)
+    assert parts >= 1 and N % parts == 0
     input_row_stride = N + output_padding_bytes // 2
     num_threads = 64 if N % 512 == 0 else 32
+    # Columns of one workgroup: whole 128-bit atoms for each of its threads.
+    part_cols = N // parts
+    assert part_cols % (num_threads * 8) == 0
+
+    def at_first_column(row):
+        """``row`` moved to the first column of the workgroup's part."""
+        if parts == 1:
+            return row
+        return row + fx.Int64(fx.block_idx.y * part_cols)
 
     @flyc.kernel(known_block_size=[num_threads, 1, 1])
     def sorted_sum_kernel(loc_ids: fx.Pointer, A: fx.Pointer, B: fx.Pointer):
@@ -38,16 +55,20 @@ def sorted_sum(TOPK, N, output_padding_bytes=0):
         copy_atom = fx.make_copy_atom(fx.UniversalCopy(copy_bits), A.dtype)
         copy_atom_b = fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), B.dtype)
 
-        col_tensor = fx.make_view(0, fx.make_layout(N, 1))
-        B = fx.make_view(B + fx.Int64(batch) * (N), fx.make_layout(N, 1))
+        col_tensor = fx.make_view(0, fx.make_layout(part_cols, 1))
+        B = fx.make_view(
+            at_first_column(B + fx.Int64(batch) * (N)), fx.make_layout(part_cols, 1)
+        )
         B = fx.rocdl.make_buffer_tensor(
             B,
             max_size=False,
-            num_records_bytes=fx.Int64(N) * (B.dtype.width // 8),
+            num_records_bytes=fx.Int64(part_cols) * (B.dtype.width // 8),
         )
 
         token_ptrs = [
-            (A + fx.Int64(valid[topk].select(token_locs[topk], 0)) * input_row_stride)
+            at_first_column(
+                A + fx.Int64(valid[topk].select(token_locs[topk], 0)) * input_row_stride
+            )
             for topk in fx.range_constexpr(TOPK)
         ]
 
@@ -83,10 +104,14 @@ def sorted_sum(TOPK, N, output_padding_bytes=0):
     ):
         assert A.dtype == B.dtype
         sorted_sum_kernel(loc_ids, A, B).launch(
-            grid=(batch_size, 1, 1), block=(num_threads, 1, 1), stream=stream
+            grid=(batch_size, parts, 1), block=(num_threads, 1, 1), stream=stream
         )
 
-    bind_aot(launch, _SORTED_SUM_AOT_CACHE, (TOPK, N, output_padding_bytes))
+    # The one-part key is the key from before the parts existed.
+    aot_key = (TOPK, N, output_padding_bytes)
+    if parts > 1:
+        aot_key += (parts,)
+    bind_aot(launch, _SORTED_SUM_AOT_CACHE, aot_key)
 
     def callable(
         loc_ids: torch.Tensor,

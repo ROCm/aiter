@@ -312,6 +312,18 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
     return split
 
 
+def _sum_parts(config: Config, problem: _Problem) -> int:
+    """Workgroups that share one token of the routing sum, each on its own
+    part of the output columns."""
+    if config.BLOCK_M != 16 or problem.quant_type != "per_1x128":
+        return 1
+    # One wave sums 512 columns per round of loads and waits for each round,
+    # so a token's rounds run side by side: one workgroup per round.
+    if problem.model_dim % 512 != 0:
+        return 1
+    return problem.model_dim // 512
+
+
 @aot_factory("moe_gfx942_gemm")
 @cache
 def _get_compiled_kernel(
@@ -694,9 +706,12 @@ def _run_prefill(
     else:
         launch(down_kernel, stream, *down_args)
 
-    sorted_sum(problem.topk, problem.model_dim, config.down_output_padding_bytes)(
-        loc_ids, gemm2_out, cur_out, problem.batch, stream, launch
-    )
+    sorted_sum(
+        problem.topk,
+        problem.model_dim,
+        config.down_output_padding_bytes,
+        _sum_parts(config, problem),
+    )(loc_ids, gemm2_out, cur_out, problem.batch, stream, launch)
     return cur_out
 
 
