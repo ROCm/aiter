@@ -300,21 +300,24 @@ _FWD_PP_TILES = {
 # at 2.2x.
 _FWD_PP_TILES_256 = {**_FWD_PP_TILES, "block_m": 256}
 
-# Where the ping-pong is the default without a tuned row. Speedup over the
-# fallback on MI300X (bf16, B 16-1024, H 4/8, N 1024-16384):
-#   causal, d=128:               1.17-2.29x everywhere
-#   causal, d=64, no window:     0.78-0.92x at N <= 2048, 1.12-1.66x from 4096
-#   causal, d=64, W <= 256:      0.62-0.98x
-#   causal, d=64, W >= 512:      0.73-0.98x at N <= 2048, 1.04-1.47x from 4096
-#   contextual prefix, d=64:     0.64-1.09x
-# (the few exceptions are 1.11-1.15x at B=16 and N <= 2048).
-# Non-causal (H 4, B 16-1024, N 1024-16384):
-#   d=128, any mask:             1.52-2.93x everywhere
-#   d=64, no window:             0.75-1.00x at N <= 2048, 1.01-1.19x from 4096
-#   d=64, contextual prefix:     0.73-1.00x to N=4096, 0.95-1.12x from 8192
-#   d=64, W=100 or 512:          0.68-1.01x
+# Where the ping-pong is the default without a tuned row. Speed over the
+# fallback on MI300X (bf16, H 4/8, B 16-1024, N 1024-16384, flydsl 0.5.5):
+#   d=128, any mask:                   1.25-3.15x everywhere
+#   d=64, causal, no window:           0.80-1.15x below N=4096, 1.09-1.70x from 4096
+#   d=64, causal, W >= 512:            0.71-1.32x below N=4096, 1.02-1.44x from 4096
+#   d=64, causal, W < 512:             0.66-1.03x
+#   d=64, causal, contextual prefix:   0.63-1.07x
+#   d=64, non-causal, no window:       0.75-1.03x below N=4096, 0.98-1.23x from 4096
+#   d=64, non-causal, window:          0.68-1.00x
+#   d=64, non-causal, contextual:      0.73-1.08x below N=16384, 1.11-1.16x at 16384
+# Below N=4096 the ping-pong wins by >= 1.1x only at B=16: under a causal
+# window spanning the sequence (W=2048 at N <= 2048: 1.06-1.32x), and on
+# four unwindowed causal shapes, which are tuned-CSV rows since their CSV key
+# also covers every window size.
 _FWD_PP_MIN_SEQ_LEN_D64 = 4096
 _FWD_PP_MIN_WINDOW_D64 = 512
+_FWD_PP_MIN_SEQ_LEN_D64_NC_CTX = 16384
+_FWD_PP_SMALL_BATCH = 32  # measured at B=16
 
 
 def fwd_pp_tiles(head_dim: int, max_attn_len: int) -> dict:
@@ -327,6 +330,7 @@ def fwd_pp_tiles(head_dim: int, max_attn_len: int) -> dict:
 def _fwd_pp_preferred(
     *,
     head_dim: int,
+    batch: int,
     max_seq_len: int,
     causal: bool,
     max_attn_len: int,
@@ -334,11 +338,11 @@ def _fwd_pp_preferred(
 ) -> bool:
     """Whether the ping-pong is faster here, absent a tuned row."""
     if head_dim != 64:
-        # A causal contextual prefix is untuned at d=128; non-causal wins on
-        # every mask.
-        return not causal or contextual_seq_len == 0
-    if contextual_seq_len > 0 or max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64:
-        return False
+        return True
+    if contextual_seq_len > 0:
+        return not causal and max_seq_len >= _FWD_PP_MIN_SEQ_LEN_D64_NC_CTX
+    if max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64:
+        return causal and batch < _FWD_PP_SMALL_BATCH and max_attn_len >= max_seq_len
     if not causal:
         return max_attn_len == 0
     return max_attn_len == 0 or max_attn_len >= _FWD_PP_MIN_WINDOW_D64
@@ -349,6 +353,7 @@ def _resolve_fwd_pp_config(
     pingpong: bool | None,
     tuned_rows: dict,
     custom_config: dict,
+    batch: int,
     max_seq_len: int,
     **problem,
 ) -> dict | None:
@@ -368,6 +373,7 @@ def _resolve_fwd_pp_config(
             return None
         if not tuned_rows and not _fwd_pp_preferred(
             head_dim=problem["head_dim"],
+            batch=batch,
             max_seq_len=max_seq_len,
             causal=problem["causal"],
             max_attn_len=problem["max_attn_len"],
@@ -462,6 +468,7 @@ def _compile_launcher(
         pingpong=pingpong,
         tuned_rows=tuned_config,
         custom_config=custom_config,
+        batch=batch,
         max_seq_len=max_seq_len,
         **problem,
     )

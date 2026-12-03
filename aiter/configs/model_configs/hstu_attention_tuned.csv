@@ -12,6 +12,14 @@ gfx942,bf16,4,64,64,1024,16384,False,False,True,fallback,128,32,4,2,145.705
 gfx942,bf16,4,64,64,1024,16384,False,False,True,pingpong,512,32,8,2,97.373
 gfx942,bf16,8,64,64,1024,16384,False,False,True,fallback,128,32,4,2,298.952
 gfx942,bf16,8,64,64,1024,16384,False,False,True,pingpong,512,32,8,2,197.580
+gfx942,bf16,4,64,64,16,2048,False,False,False,pingpong,512,32,8,2,0.1099
+gfx942,bf16,4,64,64,16,2048,False,False,False,fallback,128,32,4,2,0.1262
+gfx942,bf16,4,64,64,16,2048,False,False,True,pingpong,512,32,8,2,0.1032
+gfx942,bf16,4,64,64,16,2048,False,False,True,fallback,128,32,4,2,0.1180
+gfx942,bf16,8,64,64,16,1024,False,False,False,pingpong,512,32,8,2,0.0903
+gfx942,bf16,8,64,64,16,1024,False,False,False,fallback,128,32,4,2,0.1005
+gfx942,bf16,8,64,64,16,1024,False,False,True,pingpong,512,32,8,2,0.0832
+gfx942,bf16,8,64,64,16,1024,False,False,True,fallback,128,32,4,2,0.0930
 gfx950,bf16,4,128,128,256,1024,False,False,False,fallback,192,32,4,1,481.29228
 gfx950,bf16,4,64,128,256,1024,False,False,False,fallback,160,16,2,2,418.6052199999999
 gfx950,bf16,4,256,128,256,1024,False,False,False,fallback,128,32,4,0,719.1048599999999
