@@ -132,6 +132,37 @@ _captured_layouts = {}
 _lock = threading.Lock()
 
 
+def clear_prefill_layout_cache(*, stream: torch.cuda.Stream | None = None) -> None:
+    """Release cached prefill plans after graph teardown.
+
+    ``stream`` selects the plans' warmup/capture stream, not their replay
+    stream. None clears plans on all streams and devices. This does not clear
+    QSA state or compiled kernels.
+
+    First finish all eager calls and replays that use the selected plans,
+    then reset or destroy every graph that uses them. Do not start new calls
+    or captures during cleanup. Graph ownership cannot be inferred here;
+    clearing a live graph's plans invalidates its captured pointers.
+    """
+    if stream is not None and not isinstance(stream, torch.cuda.Stream):
+        raise TypeError("stream must be a torch.cuda.Stream or None")
+    if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Cannot clear QSA prefill layouts during graph capture")
+    scope = None
+    if stream is not None:
+        with torch.cuda.stream(stream):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Cannot clear QSA prefill layouts during graph capture"
+                )
+        scope = (stream.device, stream.cuda_stream)
+    with _lock:
+        for cache in (_layouts, _captured_layouts):
+            for key in list(cache):
+                if scope is None or key[:2] == scope:
+                    del cache[key]
+
+
 def _layout(seq_lens, extend_lens, device, row_range=None):
     key = (
         device,
@@ -151,6 +182,7 @@ def _layout(seq_lens, extend_lens, device, row_range=None):
             layout = _Layout(seq_lens, extend_lens, device, row_range)
         if capturing:
             # HIP graphs retain addresses, not the tensors behind a host plan.
+            # clear_prefill_layout_cache releases them after graph teardown.
             _captured_layouts[key] = layout
         _layouts[key] = layout
         _layouts.move_to_end(key)

@@ -700,9 +700,15 @@ def test_prefill_capture_keeps_plan_after_eviction(device):
         helpers.reset_state(source)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
+            first_out = helpers.run_prefill(**source.inputs)
+        second_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(second_graph, stream=stream):
             out = helpers.run_prefill(**source.inputs)
         plan = selection._layout(source.seq_lens, source.extend_lens, device)
         ref = weakref.ref(plan)
+        tensor_ref = weakref.ref(plan.row_info)
+        storage_ref = weakref.ref(plan.row_info._base)
+        metadata_bytes = plan.row_info._base.nbytes
         del plan
     torch.cuda.current_stream(device).wait_stream(stream)
     for i in range(10):
@@ -710,11 +716,122 @@ def test_prefill_capture_keeps_plan_after_eviction(device):
         helpers.run_prefill(**later.inputs)
     assert ref() is not None, "Captured metadata was freed by the eager LRU"
     assert all(plan is not ref() for plan in selection._layouts.values())
+    torch.cuda.synchronize(device)
+    graph.reset()
+    del first_out
+    # Both graphs share the plan. Retire the last owner before clearing it.
+    assert ref() is not None
     helpers.reset_state(source)
     source.inputs["qk"].neg_()
     expected = helpers.reference_prep(source.inputs, source.state)
+    second_graph.replay()
+    helpers.check(source, actual=out, expected=expected)
+    with torch.cuda.stream(stream):
+        assert selection._layout(source.seq_lens, source.extend_lens, device) is ref()
+    torch.cuda.synchronize(device)
+    second_graph.reset()
+    allocated = torch.cuda.memory_allocated(device)
+    selection.clear_prefill_layout_cache(stream=stream)
+    assert ref() is None and tensor_ref() is None, "Retired graph metadata is retained"
+    assert storage_ref() is None, "Metadata storage is still referenced"
+    assert torch.cuda.memory_allocated(device) <= allocated - metadata_bytes
+
+
+def test_prefill_layout_cache_clear_stream_scope(device):
+    """Clearing one stream must preserve another stream's live graph."""
+    current = torch.cuda.current_stream(device)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    sources = [helpers.synthetic((2177 + 4 * i,), (129,), device) for i in range(2)]
+    graphs, outputs, refs = [], [], []
+    for stream, source in zip(streams, sources):
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            helpers.run_prefill(**source.inputs)
+            helpers.reset_state(source)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                output = helpers.run_prefill(**source.inputs)
+            plan = selection._layout(source.seq_lens, source.extend_lens, device)
+            refs.append(weakref.ref(plan))
+            del plan
+        current.wait_stream(stream)
+        graphs.append(graph)
+        outputs.append(output)
+    torch.cuda.synchronize(device)
+    graphs[0].reset()
+    selection.clear_prefill_layout_cache(stream=streams[0])
+    assert refs[0]() is None and refs[1]() is not None
+    source = sources[1]
+    helpers.reset_state(source)
+    source.inputs["qk"].neg_()
+    expected = helpers.reference_prep(source.inputs, source.state)
+    graphs[1].replay()
+    helpers.check(source, actual=outputs[1], expected=expected)
+    torch.cuda.synchronize(device)
+    graphs[1].reset()
+    selection.clear_prefill_layout_cache()
+    assert refs[1]() is None
+    assert not selection._layouts and not selection._captured_layouts
+    selection.clear_prefill_layout_cache()  # Empty cleanup is valid.
+
+
+def test_prefill_layout_cache_repeated_capture_release(device):
+    """A capture/teardown loop must not retain every historical layout."""
+    stream = torch.cuda.Stream(device=device)
+    refs = []
+    for i in range(12):
+        source = helpers.synthetic((2177 + 4 * i,), (129,), device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            helpers.run_prefill(**source.inputs)
+            helpers.reset_state(source)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = helpers.run_prefill(**source.inputs)
+            plan = selection._layout(source.seq_lens, source.extend_lens, device)
+            refs.append(weakref.ref(plan))
+            del plan
+        torch.cuda.current_stream(device).wait_stream(stream)
+        helpers.reset_state(source)
+        source.inputs["qk"].neg_()
+        expected = helpers.reference_prep(source.inputs, source.state)
+        graph.replay()
+        helpers.check(source, actual=out, expected=expected)
+        torch.cuda.synchronize(device)
+        graph.reset()
+        selection.clear_prefill_layout_cache(stream=stream)
+        assert all(ref() is None for ref in refs)
+        scope = (stream.device, stream.cuda_stream)
+        assert not any(key[:2] == scope for key in selection._layouts)
+        assert not any(key[:2] == scope for key in selection._captured_layouts)
+
+
+def test_prefill_layout_cache_clear_rejects_capture(device):
+    source = helpers.synthetic((2177,), (129,), device)
+    stream = torch.cuda.Stream(device=device)
+    idle = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        helpers.run_prefill(**source.inputs)
+        helpers.reset_state(source)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for scope in (None, stream, idle):
+                with pytest.raises(RuntimeError, match="during graph capture"):
+                    selection.clear_prefill_layout_cache(stream=scope)
+            with (
+                torch.cuda.stream(idle),
+                pytest.raises(RuntimeError, match="during graph capture"),
+            ):
+                selection.clear_prefill_layout_cache(stream=stream)
+            out = helpers.run_prefill(**source.inputs)
+    torch.cuda.current_stream(device).wait_stream(stream)
+    expected = helpers.reference_prep(source.inputs, source.state)
     graph.replay()
     helpers.check(source, actual=out, expected=expected)
+    torch.cuda.synchronize(device)
+    graph.reset()
+    selection.clear_prefill_layout_cache(stream=stream)
 
 
 @pytest.mark.parametrize("heads", (12, 6, 3))
@@ -785,6 +902,9 @@ def test_prefill_graph_shapes(seq_lens, extend_lens, yarn, device):
         graph.replay()
     torch.cuda.current_stream(device).wait_stream(stream)
     helpers.check(source, actual=out, q=q, expected=expected)
+    torch.cuda.synchronize(device)
+    graph.reset()
+    selection.clear_prefill_layout_cache(stream=stream)
 
 
 @pytest.mark.parametrize("lengths,window,context", DECODE_WIDE_GRAPH_CASES)
@@ -976,6 +1096,9 @@ def main():
     for mode, axes in itertools.product(("prefill", "decode", "verify"), (1, 3)):
         test_yarn_prefill_decode_verify(mode, axes, device)
     test_prefill_capture_keeps_plan_after_eviction(device)
+    test_prefill_layout_cache_clear_stream_scope(device)
+    test_prefill_layout_cache_repeated_capture_release(device)
+    test_prefill_layout_cache_clear_rejects_capture(device)
     for heads in (12, 6, 3):
         test_indexer_to_sparse_prefill(heads, device)
     for seq, ext, yarn in PREFILL_CAPTURE_CASES:

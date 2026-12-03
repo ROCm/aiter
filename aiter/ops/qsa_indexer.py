@@ -72,6 +72,10 @@ def qsa_prefill_indexer(
     preserves unselected rows. Without out, unselected rows are unspecified.
     out and q_out must not overlap inputs. Capture requires a previous call
     with the same host layout and stream; captured plans remain pinned.
+    After all their replays finish and their graphs are reset or destroyed,
+    call aiter.ops.flydsl.qsa_indexer.clear_prefill_layout_cache(stream=stream)
+    with the warmup/capture stream to release those plans. Omit stream only
+    after all QSA prefill graphs and in-flight calls have been retired.
     """
     if qk.device.type != "cuda":
         raise ValueError("QSA prefill requires a GPU")
