@@ -163,7 +163,21 @@ def _tuned_config_map(tuned_file: str | None = None) -> dict[tuple, dict]:
 
     config_map: dict = {}
     with tuned_file.open(mode="r", encoding="utf-8") as f:
-        for row_idx, row in enumerate(csv.DictReader(f)):
+        reader = csv.DictReader(f)
+        # A wrong header would fail every row; say so once, and name the
+        # pre-`kernel` schema, the likely cause.
+        columns = set(reader.fieldnames or ())
+        if columns != set(_CSV_COLUMNS):
+            hint = ""
+            if columns == set(_CSV_COLUMNS) - {"kernel"}:
+                hint = " It predates the `kernel` column: tag each row pingpong or fallback."
+            logger.warning(
+                f"[FlyDSL HSTU Fwd] ignoring tuned CSV {tuned_file}: columns "
+                f"missing {sorted(set(_CSV_COLUMNS) - columns)}, unexpected "
+                f"{sorted(columns - set(_CSV_COLUMNS))}.{hint}"
+            )
+            return {}
+        for row_idx, row in enumerate(reader):
             try:
                 problem_key, duration, kernel, kernel_config = _parse_row(row)
             except (KeyError, ValueError, TypeError) as exc:

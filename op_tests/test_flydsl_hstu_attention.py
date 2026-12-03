@@ -966,6 +966,23 @@ def test_tuned_csv_keeps_both_kernels_fastest_first(tmp_path):
     assert rows["fallback"]["block_m"] == 128
 
 
+def test_tuned_csv_without_kernel_column_warns_once(tmp_path, monkeypatch):
+    """A pre-`kernel` CSV is refused as a whole, with one warning naming the
+    schema, rather than one 'invalid row' warning per row."""
+    path = tmp_path / "tuned.csv"
+    columns = [c for c in hstu_kernels._CSV_COLUMNS if c != "kernel"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for row in (_row(), _row(max_seq_len=4096)):
+            writer.writerow({c: row[c] for c in columns})
+    warnings = []
+    monkeypatch.setattr(hstu_kernels.logger, "warning", warnings.append)
+
+    assert hstu_kernels._tuned_config_map(str(path)) == {}
+    assert len(warnings) == 1 and "predates the `kernel` column" in warnings[0]
+
+
 def test_tuned_csv_missing_file_returns_empty(tmp_path):
     assert hstu_kernels._tuned_config_map(str(tmp_path / "does_not_exist.csv")) == {}
 
