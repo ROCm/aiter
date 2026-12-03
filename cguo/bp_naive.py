@@ -1,0 +1,457 @@
+# SPDX-License-Identifier: MIT
+"""Naive FlyDSL batch-prefill (paged KV) forward for gfx950.
+
+Same contract as ``aiter.mha_batch_prefill_func`` for the subset SGLang hits by
+default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
+``[pages, page_size, Hk, D]``), SGLang 1D page table (``kv_indptr`` counts pages,
+``kv_page_indices`` holds page ids), bottom-right causal, GQA.
+
+Algorithm (deliberately simple, a baseline to optimize from):
+  * one workgroup = 4 waves = 64 query rows of one (batch, head); a wave owns 16 rows;
+  * per 64-key tile: gather K/V rows through the page table into LDS, barrier;
+  * S^T = K Q^T and O^T = V^T P^T with 16x16x16 MFMA, so each lane holds the
+    scores / output of exactly one query row (lane % 16) and the softmax state
+    never moves between lanes except for the 4-lane row max / sum;
+  * online softmax in base 2, no software pipelining, no async copies.
+"""
+
+import functools
+import math
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+import torch
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
+from flydsl.expr.typing import Vector as Vec
+
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _run_compiled,
+    current_stream_arg,
+    ptr_arg,
+)
+
+LOG2E = math.log2(math.e)
+WAVE = 64
+NUM_WAVES = 4
+THREADS = NUM_WAVES * WAVE
+BLOCK_M = NUM_WAVES * 16
+BLOCK_N = 64
+LDS_PAD = 8
+VEC = 8  # elements per 16-byte global load
+
+_ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
+
+
+@functools.lru_cache(maxsize=None)
+def build_batch_prefill(
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    causal: bool,
+    softmax_scale: float,
+    dtype: torch.dtype,
+):
+    D = head_dim
+    GROUP = num_heads // num_kv_heads
+    PAGE = page_size
+    elem = _ELEM[dtype]
+    LDS_STRIDE = D + LDS_PAD
+    K_STEPS = D // 16
+    D_TILES = D // 16
+    N_TILES = BLOCK_N // 16
+    VECS_PER_ROW = D // VEC
+    LOADS_PER_THREAD = BLOCK_N * VECS_PER_ROW // THREADS
+    assert BLOCK_N * VECS_PER_ROW % THREADS == 0
+    SCALE_LOG2E = softmax_scale * LOG2E
+
+    @fx.struct
+    class SharedStorage:
+        k: fx.Array[elem, BLOCK_N * LDS_STRIDE, 16]
+        v: fx.Array[elem, BLOCK_N * LDS_STRIDE, 16]
+
+    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    def batch_prefill_kernel(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        O: fx.Pointer,
+        CuQ: fx.Pointer,
+        KvIndptr: fx.Pointer,
+        KvIndices: fx.Pointer,
+        LastPageLen: fx.Pointer,
+        q_s_tok: fx.Int32,
+        q_s_head: fx.Int32,
+        k_s_page: fx.Int32,
+        k_s_tok: fx.Int32,
+        k_s_head: fx.Int32,
+        v_s_page: fx.Int32,
+        v_s_tok: fx.Int32,
+        v_s_head: fx.Int32,
+        o_s_tok: fx.Int32,
+        o_s_head: fx.Int32,
+    ):
+        def gptr(base, off, ty, align):
+            pt = fx.PointerType.get(
+                ty.ir_type, address_space=fx.AddressSpace.Global, alignment=align
+            )
+            return fx.inttoptr(pt, base + fx.Int64(off) * fx.Int64(ty.width // 8))
+
+        def gload(base, off, n, ty=elem):
+            view = fx.make_view(
+                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
+            )
+            return Vec(view.load())
+
+        def gstore(base, off, vec):
+            n = vec.numel
+            view = fx.make_view(
+                gptr(base, off, elem, n * elem.width // 8), fx.make_layout(n, 1)
+            )
+            view.store(vec)
+
+        def load_i32(base, idx):
+            return gload(base, idx, 1, fx.Int32)[0]
+
+        def imin(a, b):
+            return fx.Int32((a < b).select(a, b))
+
+        def imax(a, b):
+            return fx.Int32((a > b).select(a, b))
+
+        q_base = fx.Int64(ptrtoint(Q))
+        k_base = fx.Int64(ptrtoint(K))
+        v_base = fx.Int64(ptrtoint(V))
+        o_base = fx.Int64(ptrtoint(O))
+        cuq_base = fx.Int64(ptrtoint(CuQ))
+        indptr_base = fx.Int64(ptrtoint(KvIndptr))
+        indices_base = fx.Int64(ptrtoint(KvIndices))
+        last_base = fx.Int64(ptrtoint(LastPageLen))
+
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        k_lds = lds.k.ptr
+        v_lds = lds.v.ptr
+
+        def lds_store(base, off, vec):
+            fx.make_view(base + fx.Int32(off), fx.make_layout(vec.numel, 1)).store(vec)
+
+        def lds_load(base, off, n):
+            return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
+
+        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, elem))
+        a_frag = fx.make_rmem_tensor(4, elem)
+        b_frag = fx.make_rmem_tensor(4, elem)
+        c_frag = fx.make_rmem_tensor(4, fx.Float32)
+
+        def mfma(a, b, c):
+            a_frag.store(Vec(a))
+            b_frag.store(Vec(b))
+            c_frag.store(Vec(c))
+            fx.mma_atom_call(mma_atom, c_frag, a_frag, b_frag, c_frag)
+            return Vec(c_frag.load())
+
+        tid = fx.Int32(gpu.thread_idx.x)
+        q_tile = fx.Int32(gpu.block_idx.x)
+        head = fx.Int32(gpu.block_idx.y)
+        batch = fx.Int32(gpu.block_idx.z)
+        kv_head = head // GROUP
+        wave = tid // WAVE
+        lane = tid % WAVE
+        l16 = lane % 16
+        g = lane // 16
+
+        q_beg = load_i32(cuq_base, batch)
+        q_len = load_i32(cuq_base, batch + 1) - q_beg
+        page_beg = load_i32(indptr_base, batch)
+        num_pages = load_i32(indptr_base, batch + 1) - page_beg
+        if const_expr(PAGE == 1):
+            kv_len = num_pages
+        else:
+            kv_len = (num_pages - 1) * PAGE + load_i32(last_base, batch)
+            kv_len = imax(kv_len, fx.Int32(0))
+
+        q0 = q_tile * BLOCK_M
+        q_row = q0 + wave * 16 + l16
+        q_ok = q_row < q_len
+        # Clamped so a padded row never reads past the last Q token.
+        q_tok = imax(q_beg + imin(q_row, q_len - 1), fx.Int32(0))
+
+        q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
+        q_frag = [
+            gload(q_base, q_off + fx.Int64(g * 4 + ks * 16), 4)
+            for ks in range_constexpr(K_STEPS)
+        ]
+
+        # Bottom-right causal: row r sees keys [0, r + 1 + kv_len - q_len).
+        if const_expr(causal):
+            kv_end = imax(imin(kv_len, q0 + BLOCK_M + kv_len - q_len), fx.Int32(0))
+            row_lim = imin(kv_len, q_row + 1 + kv_len - q_len)
+        else:
+            kv_end = kv_len
+            row_lim = kv_len
+        kv_end = fx.Int32((q0 < q_len).select(kv_end, fx.Int32(0)))
+        num_tiles = (kv_end + BLOCK_N - 1) // BLOCK_N
+
+        kv_head64 = fx.Int64(kv_head)
+
+        def load_kv_tile(kv0):
+            for i in range_constexpr(LOADS_PER_THREAD):
+                c = tid + i * THREADS
+                r = c // VECS_PER_ROW
+                col = (c % VECS_PER_ROW) * VEC
+                key = kv0 + r
+                key_ok = key < kv_len
+                key_s = fx.Int32(key_ok.select(key, fx.Int32(0)))
+                if const_expr(PAGE == 1):
+                    page = load_i32(indices_base, page_beg + key_s)
+                    tok = fx.Int32(0)
+                else:
+                    page = load_i32(indices_base, page_beg + key_s // PAGE)
+                    tok = key_s % PAGE
+                page64 = fx.Int64(page)
+                tok64 = fx.Int64(tok)
+                k_off = (
+                    page64 * fx.Int64(k_s_page)
+                    + tok64 * fx.Int64(k_s_tok)
+                    + kv_head64 * fx.Int64(k_s_head)
+                    + fx.Int64(col)
+                )
+                v_off = (
+                    page64 * fx.Int64(v_s_page)
+                    + tok64 * fx.Int64(v_s_tok)
+                    + kv_head64 * fx.Int64(v_s_head)
+                    + fx.Int64(col)
+                )
+                zero = Vec.filled(VEC, 0.0, elem)
+                k_vec = key_ok.select(gload(k_base, k_off, VEC), zero)
+                v_vec = key_ok.select(gload(v_base, v_off, VEC), zero)
+                lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
+                lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
+
+        neg_inf = fx.Float32(float("-inf"))
+        f_zero = fx.Float32(0.0)
+        zero4 = Vec.filled(4, 0.0, fx.Float32)
+        c_scale = fx.Float32(SCALE_LOG2E)
+        sh16 = fx.Int32(16)
+        sh32 = fx.Int32(32)
+        width = fx.Int32(WAVE)
+
+        init = [neg_inf, f_zero] + [zero4 for _ in range_constexpr(D_TILES)]
+        for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
+            m_old = fx.Float32(state[0])
+            l_old = fx.Float32(state[1])
+            o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
+            kv0 = fx.Int32(t) * BLOCK_N
+
+            gpu.barrier()
+            load_kv_tile(kv0)
+            gpu.barrier()
+
+            # S^T tile j: lane holds keys kv0 + j*16 + g*4 + [0..3] of row q_row.
+            x = []
+            for j in range_constexpr(N_TILES):
+                s = zero4
+                for ks in range_constexpr(K_STEPS):
+                    k_a = lds_load(k_lds, (l16 + j * 16) * LDS_STRIDE + g * 4 + ks * 16, 4)
+                    s = mfma(k_a, q_frag[ks], s)
+                for i in range_constexpr(4):
+                    key = kv0 + g * 4 + (j * 16 + i)
+                    x.append(fx.Float32((key < row_lim).select(s[i] * c_scale, neg_inf)))
+
+            row_max = x[0]
+            for i in range_constexpr(len(x) - 1):
+                row_max = row_max.maximumf(x[i + 1])
+            row_max = row_max.maximumf(row_max.shuffle_xor(sh16, width))
+            row_max = row_max.maximumf(row_max.shuffle_xor(sh32, width))
+            m_new = m_old.maximumf(row_max)
+            m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+            alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
+
+            p = [fx.Float32(fx.exp2(xi - m_use, fastmath="afn")) for xi in x]
+            l_new = l_old * alpha
+            for pi in p:
+                l_new = l_new + pi
+            alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
+
+            p_b = [
+                Vec.from_elements(p[j * 4 : j * 4 + 4], fx.Float32).to(elem)
+                for j in range_constexpr(N_TILES)
+            ]
+            for dt in range_constexpr(D_TILES):
+                acc = o_acc[dt] * alpha4
+                for j in range_constexpr(N_TILES):
+                    v_a = Vec.from_elements(
+                        [
+                            fx.ptr_load(
+                                v_lds
+                                + fx.Int32((g * 4 + (j * 16 + i)) * LDS_STRIDE + l16 + dt * 16)
+                            )
+                            for i in range_constexpr(4)
+                        ],
+                        elem,
+                    )
+                    acc = mfma(v_a, p_b[j], acc)
+                o_acc[dt] = acc
+
+            results = yield [m_new, l_new] + o_acc
+
+        l_sum = fx.Float32(results[1])
+        l_sum = l_sum + l_sum.shuffle_xor(sh16, width)
+        l_sum = l_sum + l_sum.shuffle_xor(sh32, width)
+        inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
+        inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
+
+        o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(head) * fx.Int64(
+            o_s_head
+        )
+        if q_ok:
+            for dt in range_constexpr(D_TILES):
+                out = (Vec(results[2 + dt]) * inv4).to(elem)
+                gstore(o_base, o_off + fx.Int64(g * 4 + dt * 16), out)
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        O: fx.Pointer,
+        CuQ: fx.Pointer,
+        KvIndptr: fx.Pointer,
+        KvIndices: fx.Pointer,
+        LastPageLen: fx.Pointer,
+        q_s_tok: fx.Int32,
+        q_s_head: fx.Int32,
+        k_s_page: fx.Int32,
+        k_s_tok: fx.Int32,
+        k_s_head: fx.Int32,
+        v_s_page: fx.Int32,
+        v_s_tok: fx.Int32,
+        v_s_head: fx.Int32,
+        o_s_tok: fx.Int32,
+        o_s_head: fx.Int32,
+        num_q_tiles: fx.Int32,
+        batch: fx.Int32,
+        stream: fx.Stream,
+    ):
+        batch_prefill_kernel(
+            Q,
+            K,
+            V,
+            O,
+            CuQ,
+            KvIndptr,
+            KvIndices,
+            LastPageLen,
+            q_s_tok,
+            q_s_head,
+            k_s_page,
+            k_s_tok,
+            k_s_head,
+            v_s_page,
+            v_s_tok,
+            v_s_head,
+            o_s_tok,
+            o_s_head,
+        ).launch(
+            grid=(fx.Int64(num_q_tiles), num_heads, fx.Int64(batch)),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def flydsl_batch_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    kv_last_page_lens: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """FlyDSL counterpart of ``mha_batch_prefill_func`` (no soft cap / window / sink / LSE / fp8)."""
+    if q.dtype not in _ELEM or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise NotImplementedError(f"dtype {q.dtype}/{k.dtype}/{v.dtype} not supported")
+    if q.dim() != 3:
+        raise ValueError("q must be [total_q, num_heads, head_dim]")
+    if k.dim() == 4 and k.size(1) == 1:
+        k, v = k.squeeze(1), v.squeeze(1)
+    if k.dim() == 3:
+        page_size = 1
+        k_strides = (k.stride(0), 0, k.stride(1))
+        v_strides = (v.stride(0), 0, v.stride(1))
+    elif k.dim() == 4:
+        page_size = k.size(1)
+        k_strides = (k.stride(0), k.stride(1), k.stride(2))
+        v_strides = (v.stride(0), v.stride(1), v.stride(2))
+    else:
+        raise NotImplementedError("only linear KV layouts (3D / 4D) are supported")
+    total_q, num_heads, head_dim = q.shape
+    num_kv_heads = k.size(-2)
+    if k.size(-1) != head_dim or v.size(-1) != head_dim:
+        raise NotImplementedError("head_dim_v != head_dim not supported")
+    if head_dim not in (64, 128, 256):
+        raise NotImplementedError(f"head_dim {head_dim} not supported")
+    if num_heads % num_kv_heads:
+        raise ValueError("num_heads must be a multiple of num_kv_heads")
+    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("q/k/v need a contiguous last dimension")
+    # The kernel issues 8-byte Q/O and 16-byte K/V vector accesses.
+    if any(s % 4 for s in q.stride()[:2]) or any(s % 8 for s in k_strides + v_strides):
+        raise ValueError("q strides must be multiples of 4 and k/v strides of 8 elements")
+    if page_size > 1 and kv_last_page_lens is None:
+        raise ValueError("kv_last_page_lens is required for page_size > 1")
+    for name, t in (
+        ("cu_seqlens_q", cu_seqlens_q),
+        ("kv_indptr", kv_indptr),
+        ("kv_page_indices", kv_page_indices),
+    ):
+        if t.dtype != torch.int32 or not t.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous int32 tensor")
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
+    if out is None:
+        out = torch.empty(
+            (total_q, num_heads, head_dim), dtype=q.dtype, device=q.device
+        )
+    batch = cu_seqlens_q.numel() - 1
+    if total_q == 0 or batch == 0:
+        return out
+    last = kv_last_page_lens if kv_last_page_lens is not None else kv_indptr
+
+    exe = build_batch_prefill(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        bool(causal),
+        float(softmax_scale),
+        q.dtype,
+    )
+    _run_compiled(
+        exe,
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        ptr_arg(out),
+        ptr_arg(cu_seqlens_q),
+        ptr_arg(kv_indptr),
+        ptr_arg(kv_page_indices),
+        ptr_arg(last),
+        q.stride(0),
+        q.stride(1),
+        *k_strides,
+        *v_strides,
+        out.stride(0),
+        out.stride(1),
+        (max_seqlen_q + BLOCK_M - 1) // BLOCK_M,
+        batch,
+        current_stream_arg(q.device),
+    )
+    return out
