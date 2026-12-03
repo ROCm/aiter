@@ -194,7 +194,14 @@ def moe_bs_forward(
     if not (w13.is_contiguous() and w2.is_contiguous()):
         raise ValueError("moe_bs_forward needs contiguous w13 / w2")
     if out is None:
-        out = torch.empty_like(x)
+        out = torch.empty((T, D), dtype=torch.bfloat16, device=x.device)
+    elif (
+        out.shape != (T, D)
+        or out.dtype != torch.bfloat16
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be contiguous bf16 [T, D] on x.device")
     if T == 0:
         return out
     chunk = max(1, _MAX_SLOT_BYTES // (topk * D * 2))
