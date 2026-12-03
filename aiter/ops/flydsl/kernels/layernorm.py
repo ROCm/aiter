@@ -9,7 +9,8 @@ From FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8, unchanged
 up to v0.5.5), with the imports and ``_ELEM_TYPES`` adapted and one addition
 that FlyDSL does not have: ``x_bias``. With ``x_bias=True`` the kernel adds
 the ``[N]`` vector ``XBias`` to every row in fp32 before the statistics, as
-the CK kernel does; with ``x_bias=False`` its code is FlyDSL's.
+the CK kernel does; with ``x_bias=False`` it computes what FlyDSL's does and
+only carries an unused ``XBias`` pointer.
 
 The kernel takes contiguous ``[M, N]`` rows and contiguous ``[N]`` affine
 parameters as bare pointers, one block per row; ``N``, the dtype and ``eps``

@@ -275,10 +275,11 @@ def test_dtype_errors():
         (x.to(dtypes.fp32), w.to(dtypes.fp32), w.to(dtypes.fp32)),
         (x, w.to(dtypes.fp16), w),
         (x, w, w.to(dtypes.fp32)),
+        (x, w, w, 1e-5, w.to(dtypes.fp16)),
     ):
         for fn in (aiter.layer_norm, aiter.layernorm2d_fwd):
             try:
-                fn(*args, 1e-5)
+                fn(*args) if len(args) > 3 else fn(*args, 1e-5)
             except RuntimeError:
                 continue
             raise AssertionError(f"{fn.__name__} accepted {[a.dtype for a in args]}")
@@ -299,6 +300,8 @@ def test_argument_checks():
             (x, torch.cat([w, w]), w, 1e-5),
             (x, w, w[: n // 2], 1e-5),
             (x, w, w, 1e-5, w[: n // 2]),
+            # Checked for an empty input too.
+            (x[:0], w, w, 1e-5, w[: n // 2]),
         ):
             try:
                 fn(*args)
@@ -406,13 +409,13 @@ def main():
     )
     args = parser.parse_args()
 
-    # The plain interfaces are validated where the FlyDSL kernel serves them.
-    # They run first: the fused-add interface below still loads the CK module.
-    if get_gfx_runtime() in PLAIN_GFX:
-        if not aiter_norm._use_triton():
-            test_flydsl_backend()
-            test_dtype_errors()
-            test_argument_checks()
+    # The plain sweep is validated for the FlyDSL backend, which serves these
+    # architectures unless CK is disabled. It runs first: the fused-add
+    # interface below still loads the CK module.
+    if get_gfx_runtime() in PLAIN_GFX and not aiter_norm._use_triton():
+        test_flydsl_backend()
+        test_dtype_errors()
+        test_argument_checks()
         for dtype in args.plain_dtype:
             df = [
                 test_layernorm_plain(dtype, shape, layout, x_bias, seed)
@@ -426,13 +429,13 @@ def main():
                 dtype,
                 pd.DataFrame(df).to_markdown(index=False),
             )
-        if not aiter_norm._use_triton():
-            _assert_no_ck()
+        _assert_no_ck()
     else:
         aiter.logger.warning(
-            "%s: skipping the plain layer_norm / layernorm2d_fwd sweep, which is "
-            "validated on %s only",
+            "%s%s: skipping the plain layer_norm / layernorm2d_fwd sweep, which is "
+            "validated for the FlyDSL backend on %s only",
             get_gfx_runtime(),
+            " on the Triton backend" if aiter_norm._use_triton() else "",
             PLAIN_GFX,
         )
 

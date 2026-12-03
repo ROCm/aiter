@@ -94,9 +94,9 @@ def layernorm2d_fwd_with_add_smoothquant_ck(
 ) -> None: ...
 
 
-# The Triton and FlyDSL kernels take 2-D rows with unit column stride and have
-# no x_bias input; the CK kernels add x_bias to the input and treat any shape
-# as (numel / N, N).
+# The Triton kernels take 2-D rows with unit column stride and have no x_bias
+# input; the CK kernels add x_bias to the input and treat any shape as
+# (numel / N, N). The FlyDSL backend takes its rows from here without x_bias.
 def _triton_rows(input: Tensor, x_bias: Tensor | None) -> Tensor:
     if x_bias is not None:
         input = input + x_bias
@@ -175,6 +175,11 @@ def _layer_norm_flydsl(
         raise RuntimeError(
             "layernorm2d requires weight/bias dtype to match input dtype "
             f"({input.dtype}), got weight={weight.dtype}, bias={bias.dtype}"
+        )
+    if x_bias is not None and x_bias.dtype != input.dtype:
+        raise RuntimeError(
+            "layernorm2d requires x_bias dtype to match input dtype "
+            f"({input.dtype}), got {x_bias.dtype}"
         )
     from .flydsl.layernorm import layernorm_rows
 
