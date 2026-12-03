@@ -865,6 +865,7 @@ def _grouped_a8w4_tdm_moe(
     herd_topk=0,
     herd_routed_scaling_factor=1.0,
     output=None,
+    return_slots=False,
 ):
     import functools
 
@@ -1887,6 +1888,13 @@ def _grouped_a8w4_tdm_moe(
             num_valid_tokens=_ep_nvt if _is_ep else None,
         )
 
+    if return_slots:
+        # All experts are local. TP must reduce the unweighted rows before Muse
+        # can normalize each route, so gather the eight rows without summing.
+        return grouped_out.view(-1, model_dim).index_select(
+            0, topids_to_rows.reshape(-1)
+        )
+
     moe_out = (
         torch.empty((token_num, model_dim), dtype=dtype, device=device)
         if output is None
@@ -1972,6 +1980,7 @@ def grouped_gemm_gfx1250_a8w4(
     herd_topk: int = 0,
     herd_routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
+    return_slots: bool = False,
 ):
     """Grouped a8w4/a4w4 MoE on the TDM batched GEMM (gfx1250).
 
@@ -1983,6 +1992,11 @@ def grouped_gemm_gfx1250_a8w4(
     Returns ``None`` when the shape/dtype/arch is not served here, so the caller
     can fall back to the generic MoE. ``output``, a [token_num, model_dim]
     buffer, receives the result in place of a fresh tensor.
+
+    With ``return_slots=True``, ordinary TP returns unweighted rows in token-major,
+    slot-minor order, shape [token_num * topk, model_dim]. Every route must be a
+    live local expert id, as on the standard TP path. Callers may complete a TP
+    reduction before a nonlinear combine.
     """
 
     # Read once per call (still honours a runtime change of the variable): when
@@ -2119,6 +2133,19 @@ def grouped_gemm_gfx1250_a8w4(
     device = hidden_states.device
     token_num, topk = topk_ids.shape
     _cctx = _flydsl_dispatch_context()
+    if return_slots and (
+        _is_ep
+        or _cctx is not None
+        or stage2_scatter is not None
+        or output is not None
+        or herd_topk
+        or doweight_stage1
+        or num_local_tokens is not None
+        or post_gemm2_rms_weight is not None
+    ):
+        raise ValueError(
+            "unweighted slots require ordinary TP dispatch without a fused epilogue"
+        )
     if herd_topk:
         if _cctx is not None:
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
@@ -2147,14 +2174,15 @@ def grouped_gemm_gfx1250_a8w4(
     n_warp = 4
     num_buffers = 2
     cfg_row = _find_grouped_config(
-        token_num=_get_padded_m(_csv_tokens),
+        # Unreduced TP uses the tuned tile for this many top-1 slots.
+        token_num=_get_padded_m(_csv_tokens * topk if return_slots else _csv_tokens),
         split_m=_split_m,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,
         # In EP each rank only holds a subset of experts, so the caller-visible
         # topk is not a stable tuning key; use -1 to match EP-agnostic CSV rows.
-        topk=(-1 if _is_ep else topk),
+        topk=1 if return_slots else (-1 if _is_ep else topk),
         activation=activation,
         dtype=dtype,
         q_dtype_a=q_dtype_a,
@@ -2360,6 +2388,7 @@ def grouped_gemm_gfx1250_a8w4(
             herd_topk=herd_topk,
             herd_routed_scaling_factor=herd_routed_scaling_factor,
             output=output,
+            return_slots=return_slots,
             **_tdm_kw,
         )
 
