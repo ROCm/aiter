@@ -70,6 +70,14 @@ DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
 The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
 more device memory than the GPU has. Use a larger `--TP` for such shapes.
 
+Known issue: on gfx950, `moe_op_gemm_a4w4` for DeepSeek-V4.1-Flash at TP 8 and
+M = 4096 stops the process with a GPU memory access fault. This is the default
+run of `bench_models.py` (batch 1, seq 4096, TP 8). The fault is in the first
+GEMM kernel (`_moe_gemm_a4w4`, `BLOCK_M=64`, `BLOCK_N=512`), not in the tool.
+The same shape passes at M = 128, 256, 512, 1024 and 32768. DeepSeek-V4-Flash
+and DeepSeek-V4-Pro pass at M = 4096. Kimi-K3 was not run at M = 4096. Until the kernel is fixed, exclude the kernel for this run, for example
+`--kernel '^(?!moe_op_gemm_a4w4$)'`.
+
 ### RMSNorm (`rmsnorm`)
 
 | Field | Type | Description |
