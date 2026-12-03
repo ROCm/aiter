@@ -1237,11 +1237,22 @@ def _unified_attention_3d_triton(
 
     # a split writes fp32 partials; reduce_segments applies output_scale
     split = NUM_SEGMENTS > 1
-    # KV_HEAD_FIRST (an attn_3d table key, not kernel tuning) puts the KV head on grid
-    # axis 0 for decode: adjacent heads of one sequence run together, as the 2D grid
-    # already orders them. Every stored bit is unchanged; an entry without it gets the
-    # default grid.
+    # Two launch choices are attn_3d table keys, not kernel tuning: KV_HEAD_FIRST puts
+    # the KV head on grid axis 0 for decode (adjacent heads of one sequence run
+    # together, as the 2D grid already orders them), and HOIST_KV_ADDR takes the
+    # loop-invariant K/V in-page offsets out of the KV loop (plain NHD, one page per
+    # tile). Both leave every
+    # stored bit unchanged; an entry that omits them gets the default launch.
     kv_head_first = config.pop("KV_HEAD_FIRST", False) and params.all_decode
+    hoist_kv_addr = (
+        config.pop("HOIST_KV_ADDR", False)
+        and params.all_decode
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and TILE_SIZE == params.block_size
+        and triton.next_power_of_2(params.head_size) == params.head_size
+        and triton.next_power_of_2(params.head_size_v) == params.head_size_v
+    )
     grid, kv_head_first = _triton_3d_launch_grid(
         total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS, kv_head_first
     )
@@ -1298,6 +1309,7 @@ def _unified_attention_3d_triton(
         K_WIDTH=params.k_width,
         GRID_3D=True,
         KV_HEAD_FIRST=kv_head_first,
+        HOIST_KV_ADDR=hoist_kv_addr,
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),

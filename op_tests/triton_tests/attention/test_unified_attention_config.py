@@ -159,6 +159,40 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
     def test_kv_head_first_only_on_fp8_kv_decode_rows(self):
         self._assert_fp8_kv_decode_key("KV_HEAD_FIRST")
 
+    def test_hoist_kv_addr_only_on_fp8_kv_decode_rows(self):
+        self._assert_fp8_kv_decode_key("HOIST_KV_ADDR")
+
+    def test_split_unmasked_loop_absent_from_triton_3d(self):
+        # The 3D split loop fails parity; address hoisting does not need it.
+        for q_dtype, kv_dtype in (
+            (BF16, BF16),
+            (BF16, FP8),
+            (FP8, BF16),
+            (FP8, FP8),
+        ):
+            for head_size, max_q, shuffled in (
+                (32, 1, False),
+                (64, 1, False),
+                (64, 16, False),
+                (128, 1, False),
+                (64, 1, True),
+            ):
+                with self.subTest(
+                    q=q_dtype,
+                    kv=kv_dtype,
+                    head=head_size,
+                    query=max_q,
+                    shuffled=shuffled,
+                ):
+                    params = _params(
+                        q_dtype,
+                        kv_dtype,
+                        head_size=head_size,
+                        max_seqlen_q=max_q,
+                        shuffled=shuffled,
+                    )
+                    self.assertNotIn("SPLIT_UNMASKED_LOOP", self._attn(params))
+
     def test_fp16_decode_shares_the_bf16_entry(self):
         params = _params(FP16, FP16)
         key = "D_LEQ_64.DT_bf16_bf16.Q_LEQ_1"

@@ -110,6 +110,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "IS_Q_FP8",
         "IS_KV_FP8",
         "KV_HEAD_FIRST",
+        "HOIST_KV_ADDR",
     ],
 )
 
@@ -150,6 +151,7 @@ class AttentionConfig:
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
     stride_v_cache_3: tl.constexpr
+    HOIST_KV_ADDR: tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -174,6 +176,7 @@ class AttentionConfig:
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HOIST_KV_ADDR,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -201,6 +204,7 @@ class AttentionConfig:
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
+        self.HOIST_KV_ADDR = tl.constexpr(HOIST_KV_ADDR)
 
 
 @triton.constexpr_function
@@ -258,6 +262,9 @@ class KVLoader:
     v_dim_mask: tl.tensor
     max_seq_prefix_len: tl.tensor
     last_block_idx: tl.tensor
+    # HOIST_KV_ADDR: the in-page part of the K / V offsets, the same for every tile
+    k_off_page: tl.tensor | tl.constexpr
+    v_off_page: tl.tensor | tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -282,6 +289,8 @@ class KVLoader:
         v_dim_mask,
         max_seq_prefix_len,
         last_block_idx,
+        k_off_page,
+        v_off_page,
     ):
         self.cfg = cfg
         self.key_cache_ptr = key_cache_ptr
@@ -303,6 +312,8 @@ class KVLoader:
         self.v_dim_mask = v_dim_mask
         self.max_seq_prefix_len = max_seq_prefix_len
         self.last_block_idx = last_block_idx
+        self.k_off_page = _as_field(k_off_page)
+        self.v_off_page = _as_field(v_off_page)
 
     @triton.jit
     def tile_mask(self, seq_offset, MASKED: tl.constexpr):
@@ -332,7 +343,11 @@ class KVLoader:
         of every slot (other shuffled tiles)."""
         cfg = self.cfg
         row_ptr = self.block_tables_ptr + self.block_table_offset
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            # one scalar page per tile; j < cdiv(max_seq_prefix_len, TILE_SIZE) keeps
+            # the read inside the sequence's block-table row
+            block_idx = tl.load(row_ptr + j)
+        elif not cfg.SHUFFLED_KV_CACHE:
             # The last tile can run past the sequence; keep its block-table reads inside the table.
             block_idx = tl.load(
                 row_ptr + tl.minimum(seq_offset // cfg.BLOCK_SIZE, self.last_block_idx)
@@ -352,7 +367,9 @@ class KVLoader:
     @triton.jit
     def prepare_k_load(self, j, seq_offset, block_idx, tile_mask):
         cfg = self.cfg
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            offset = block_idx * self.stride_k_cache_0 + self.k_off_page
+        elif not cfg.SHUFFLED_KV_CACHE:
             offset = (
                 block_idx[None, :] * self.stride_k_cache_0
                 + self.kv_head_idx * self.stride_k_cache_2
@@ -412,7 +429,9 @@ class KVLoader:
     @triton.jit
     def prepare_v_load(self, j, seq_offset, block_idx, tile_mask):
         cfg = self.cfg
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            offset = block_idx * self.stride_v_cache_0 + self.v_off_page
+        elif not cfg.SHUFFLED_KV_CACHE:
             offset = (
                 block_idx[:, None] * self.stride_v_cache_0
                 + self.kv_head_idx * self.stride_v_cache_2
@@ -998,6 +1017,7 @@ def kernel_unified_attention(
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
     KV_HEAD_FIRST: tl.constexpr = False,  # bool, GRID_3D: kv head on grid axis 0
+    HOIST_KV_ADDR: tl.constexpr = False,  # bool, plain NHD decode, one page per tile
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1028,6 +1048,20 @@ def kernel_unified_attention(
     )
 
     tl.static_assert(GRID_3D or not KV_HEAD_FIRST, "KV_HEAD_FIRST needs the 3d grid")
+    # HOIST_KV_ADDR: plain NHD, one page per tile, unpadded heads, decode, no window
+    tl.static_assert(
+        not HOIST_KV_ADDR
+        or (
+            ALL_DECODE
+            and not SHUFFLED_KV_CACHE
+            and SLIDING_WINDOW <= 0
+            and TILE_SIZE == BLOCK_SIZE
+            and HEAD_SIZE_PADDED == HEAD_SIZE
+            and V_HEAD_SIZE_PADDED == V_HEAD_SIZE
+        ),
+        "HOIST_KV_ADDR needs all-decode plain NHD KV, no window, tile == page, "
+        "power-of-2 head sizes",
+    )
 
     if GRID_3D:
         if KV_HEAD_FIRST:
@@ -1063,6 +1097,7 @@ def kernel_unified_attention(
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HOIST_KV_ADDR,
     )
 
     if ALL_DECODE:
@@ -1159,6 +1194,23 @@ def kernel_unified_attention(
 
     block_table_offset = seq_idx * block_table_stride
 
+    # HOIST_KV_ADDR (plain NHD, one page per tile): the in-page part of the K/V
+    # offsets is loop-invariant; the loop adds one scalar page base per tile instead
+    # of rebuilding [64 x 64] int64 offsets from a 64-wide gather of one table entry.
+    k_off_page = None
+    v_off_page = None
+    if HOIST_KV_ADDR:
+        k_off_page = (
+            kv_head_idx * stride_k_cache_2
+            + offs_d[:, None] * stride_k_cache_3
+            + offs_t[None, :] * stride_k_cache_1
+        )
+        v_off_page = (
+            kv_head_idx * stride_v_cache_2
+            + offs_vd[None, :] * stride_v_cache_3
+            + offs_t[:, None] * stride_v_cache_1
+        )
+
     M = initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx)
     L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
@@ -1213,6 +1265,8 @@ def kernel_unified_attention(
         v_dim_mask,
         pgm.max_seq_prefix_len,
         tl.maximum(pgm.max_seq_prefix_len - 1, 0) // BLOCK_SIZE,
+        k_off_page,
+        v_off_page,
     )
 
     masked_tile_start = pgm.tile_start

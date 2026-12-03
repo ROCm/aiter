@@ -338,6 +338,13 @@ them gets the default.
   Other launches ignore it. gfx1250 sets it on the head-dim <= 64 fp8-KV decode
   rows (`D_LEQ_64.DT_{bf16,fp8}_fp8.Q_LEQ_1`).
   Batches above 65535 slots keep the default grid because axis 1 cannot hold them.
+- `HOIST_KV_ADDR: true` computes the in-page K/V offsets once, outside the KV
+  loop, and adds one scalar page base per tile. The wrapper uses it only for
+  all-decode launches with a plain (not shuffled) NHD cache, no sliding window,
+  a tile equal to the page, and power-of-two head sizes. Other launches ignore
+  it. gfx1250 sets it on the same rows as `KV_HEAD_FIRST`.
+- gfx1250 Triton `attn_3d` rows do not set `SPLIT_UNMASKED_LOOP`: its 3D use
+  failed exact parity. `HOIST_KV_ADDR` only changes addresses and keeps the masked loop.
 
 ## Autotune
 

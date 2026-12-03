@@ -173,8 +173,11 @@ In unified attention configs, flag:
   section alone turns the two-KV-head decode producer on for that arch.
 - A change to `decode_2h_supported` without a matching rejection case in
   `test_unified_attn_decode_two_heads_gate`.
-- An `attn_3d` launch key (`KV_HEAD_FIRST`) on a row without measurements, or a
-  new key that the wrapper does not pop before the launch.
+- An `attn_3d` launch key (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) on a row without
+  measurements, or a new key that the wrapper does not pop before the launch.
+- A change to the `HOIST_KV_ADDR` guard (all-decode, plain NHD, no window,
+  tile == page, power-of-two head sizes) without a parity case for the input it
+  newly admits.
 
 ## Configs: Python code
 

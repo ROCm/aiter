@@ -30,7 +30,11 @@ from aiter.test_common import checkAllclose
 # The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
 # producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
 # by overriding what the tables say; None keeps the table's own value.
-_DECODE_STEER_KEYS = {"KV_HEAD_FIRST": "kv_head_first"}
+_DECODE_STEER_KEYS = {
+    "KV_HEAD_FIRST": "kv_head_first",
+    "HOIST_KV_ADDR": "hoist",
+    "SPLIT_UNMASKED_LOOP": "split_unmasked",
+}
 _DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
 
 
@@ -534,7 +538,7 @@ def test_triton_unified_attn_decode_kv_head_first(
         "v_descale": v_descale,
         "sinks": sinks,
     }
-    _steer_decode(monkeypatch, two_heads=False, kv_head_first=False)
+    _steer_decode(monkeypatch, two_heads=False, kv_head_first=False, hoist=False)
     unified_attention(out=output, **kwargs)
     reordered = torch.empty_like(output)
     _steer_decode(monkeypatch, kv_head_first=True)
@@ -722,6 +726,39 @@ def test_unified_attn_decode_two_heads_long_context(q_fp8, monkeypatch):
         functools.partial(_steer_decode, monkeypatch),
         reference={"two_heads": False},
         candidate={"two_heads": True},
+    )
+
+
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
+@pytest.mark.parametrize(
+    "batch_size, max_kv_len",
+    [(8, 65537), (8, 1025), (44, 4097), (168, 513), (168, 33000)],
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("kv_head_first", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_hoist_kv_addr(
+    num_heads, batch_size, max_kv_len, use_sinks, kv_head_first, q_fp8, monkeypatch
+):
+    """HOIST_KV_ADDR: same stored output bits as the default Triton 3D decode, for both
+    grid orders."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    case = paged_decode_case(
+        generate_data, num_heads, batch_size, max_kv_len, q_fp8, use_sinks
+    )
+    launch = {
+        "two_heads": False,
+        "kv_head_first": kv_head_first,
+        "split_unmasked": False,
+    }
+    assert_steered_parity(
+        case,
+        unified_attention,
+        functools.partial(_steer_decode, monkeypatch),
+        reference={**launch, "hoist": False},
+        candidate={**launch, "hoist": True},
     )
 
 

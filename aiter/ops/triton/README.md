@@ -204,8 +204,8 @@ On gfx1250, split-KV decode with GQA 8 and head size 64 over an fp8 KV cache
 runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `attn_decode_2h` section (its launch row).
 `AITER_UA_DECODE_2H=0` turns it off. See the same section for its input limits.
-`attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`) that change the 3D
-grid but not the results.
+`attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
+change the 3D launch but not the results.
 
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
