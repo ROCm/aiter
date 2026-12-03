@@ -930,6 +930,14 @@ passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
 that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
 
+### 5.10 gfx1250: the K=128 MXFP8 sweep
+
+The K=128 MXFP8 sweep uses the native cached launcher on this branch. Its
+GEMM replay covers dense BF16 and FP16, row-strided BF16, and A-preshuffle
+in both output dtypes. Dense BF16 selects the sweep; the other variants
+fall back through public dispatch to generic GEMM. The native specialization
+key includes device, N, M tile, wave count, N sweep length, and M divisibility.
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:
