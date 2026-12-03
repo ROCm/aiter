@@ -1674,13 +1674,16 @@ def build_hstu_attention_fwd_pp(
                     v_smem[1],
                 )
 
+            # Publish the prologue's LDS writes (LUT, bias table, boot tiles)
+            # before ANY barrier: g0's skew barrier pairs with g1's publish
+            # barrier, after which g1 reads the bias table, partly written by g0.
             # The skew: g0 takes one extra barrier here (g1 repays it after the
             # loops), so g0 is in phase M whenever g1 is in phase V. It must come
-            # before the publish fence: trip 0 reads both groups' tiles, so the
-            # fence has to be the last thing either group does before the loop.
+            # before the publish barrier: trip 0 reads both groups' tiles, so that
+            # barrier has to be the last thing either group does before the loop.
+            rocdl.s_waitcnt(lgkmcnt=0)
             if is_g0:
                 phase_barrier()
-            rocdl.s_waitcnt(lgkmcnt=0)
             phase_barrier()
 
             # M(first)'s PV is on the nonexistent tile first-1: zero packs.
