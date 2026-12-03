@@ -54,6 +54,8 @@ def _launch(
     assert positions.shape == (3, num_tokens) and positions.stride(1) == 1
     assert cos.shape[1] == ROPE_HALF.value and cos.stride(1) == 1
     assert sin.stride() == cos.stride()
+    assert q_weight.shape == k_weight.shape == (HEAD_DIM.value,)
+    assert q_weight.stride(0) == 1 and k_weight.stride(0) == 1
     num_rows = num_tokens * (q_heads + k_heads)
     config = _get_config(_CACHE_CONFIG_NAME if cache else _CONFIG_NAME, num_rows)
 

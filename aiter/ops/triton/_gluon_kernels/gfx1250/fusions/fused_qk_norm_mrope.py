@@ -87,7 +87,8 @@ def fused_qk_norm_mrope_gfx1250(
         0, BLOCK_M, layout=gl.SliceLayout(1, row_layout)
     )
     offs_n = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, row_layout))
-    token = offs_m // HEADS
+    # int64: token * stride_q passes 2^31 at 233k tokens for a 9216-value row.
+    token = (offs_m // HEADS).to(gl.int64)
     head = offs_m % HEADS
     is_q = head < Q_HEADS
     mask_m = offs_m < num_rows
