@@ -25,10 +25,14 @@ Usage:
 """
 
 import contextlib
+import importlib.util
+import io
 import os
 import sys
 import tempfile
 import textwrap
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 # Ensure the repo-local aiter is imported, not any system/site-packages install.
@@ -973,7 +977,6 @@ def test_ck_a8w8_lookup_keeps_both_weight_dtypes():
 
     import glob
     import subprocess
-    from pathlib import Path
 
     ck_dir = os.path.join(_REPO_ROOT, "csrc", "ck_gemm_a8w8")
     sys.path.insert(0, ck_dir)
@@ -1008,6 +1011,173 @@ def test_ck_a8w8_lookup_keeps_both_weight_dtypes():
     f8_table = headers["gemm_a8w8_lookup_f8.h"]
     assert i8_name in i8_table and f8_name not in i8_table
     assert f8_name in f8_table and i8_name not in f8_table
+
+
+def test_cktile_tuning_lds_filter():
+    _section("CK-Tile bpreshuffle tuning: reject oversized LDS before codegen")
+    source = Path(_REPO_ROOT) / "csrc" / "cktile_gemm_a8w8_bpreshuffle"
+    common_name = "gemm_a8w8_bpreshuffle_cktile_common"
+    saved_path = sys.path[:]
+    try:
+        with patch.dict(os.environ, GPU_ARCHS="gfx950"), patch.dict(sys.modules):
+            spec = importlib.util.spec_from_file_location(
+                common_name, source / f"{common_name}.py"
+            )
+            common = importlib.util.module_from_spec(spec)
+            sys.modules[common_name] = common
+            spec.loader.exec_module(common)
+            spec = importlib.util.spec_from_file_location(
+                "cktile_lds_codegen", source / "gen_instances.py"
+            )
+            codegen = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(codegen)
+            good = common.kernels_list_950[0]
+            bad = replace(good, MTile=256, NTile=256, KTile=512)
+            smaller_bad = replace(good, MTile=192, NTile=64, KTile=512)
+            candidates = {0: good, 1: bad, 3: smaller_bad, 7: replace(good, KTile=256)}
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                kept = common.filter_lds_kernels(candidates, verbose=True)
+            _check(
+                "oversized tiles removed; surviving IDs unchanged", list(kept) == [0, 7]
+            )
+            _check("input catalog unchanged", list(candidates) == [0, 1, 3, 7])
+            with patch.object(common, "_detect_native", return_value=["gfx950"]):
+                _check(
+                    "native target uses the detected architecture",
+                    common.filter_lds_kernels(candidates, "native") == kept,
+                )
+            _check(
+                "target features do not change the LDS capacity",
+                common.filter_lds_kernels(candidates, "gfx950:xnack-") == kept,
+            )
+            _check(
+                "diagnostic identifies both LDS failures",
+                all(
+                    s in stderr.getvalue()
+                    for s in (bad.name, smaller_bad.name, "262144", "196608", "163840")
+                ),
+            )
+            for gfx, m, expected in [
+                ("gfx942", 64, True),
+                ("gfx942", 80, False),
+                ("gfx950", 160, True),
+                ("gfx950", 176, False),
+            ]:
+                tile = replace(good, MTile=m, KTile=512)
+                _check(
+                    f"{gfx} LDS boundary M={m}",
+                    bool(common.filter_lds_kernels({9: tile}, gfx)) == expected,
+                )
+            double = replace(good, KTile=512, sDoubleSmemBuffer=True)
+            _check(
+                "config double-buffer flag does not double CK's fixed allocation again",
+                9 in common.filter_lds_kernels({9: double}, "gfx950"),
+            )
+            padded = replace(
+                good, MTile=128, KTile=256, MWTile=32, NWTile=32, KWTile=64
+            )
+            _check(
+                "A descriptor padding can exceed an otherwise exact LDS boundary",
+                common.flatmm_lds_bytes(padded, "gfx942") == 66016
+                and not common.filter_lds_kernels({9: padded}, "gfx942"),
+            )
+            epilogue = replace(good, NTile=8192, NWarp=8)
+            _check(
+                "epilogue LDS is included even when the A buffers fit",
+                common.flatmm_lds_bytes(epilogue, "gfx950") == 262204
+                and not common.filter_lds_kernels({9: epilogue}, "gfx950"),
+            )
+            _check(
+                "transposed C uses the epilogue's vector-width padding",
+                common.flatmm_lds_bytes(replace(epilogue, sTransposeC=True), "gfx950")
+                == 262384,
+            )
+            for targets in ("gfx950;gfx942", "gfx942;gfx950"):
+                _check(
+                    f"all build targets constrain LDS: {targets}",
+                    not common.filter_lds_kernels({9: double}, targets),
+                )
+            native_bad = replace(good, MTile=128, NTile=256, KTile=512)
+            for targets in ("native;gfx950", "gfx950;native"):
+                with (
+                    patch.dict(os.environ, GPU_ARCHS=targets),
+                    patch.object(common, "_detect_native", return_value=["gfx942"]),
+                ):
+                    _check(
+                        f"mixed targets retain the native LDS limit: {targets}",
+                        common.filter_lds_kernels({0: good, 9: native_bad}) == {0: good}
+                        and common.filter_lds_kernels({0: good, 9: native_bad}, targets)
+                        == {0: good},
+                    )
+            _check(
+                "unknown architectures retain existing behavior",
+                common.filter_lds_kernels({1: bad}, "gfx999") == {1: bad},
+            )
+            other = replace(bad, sPipeline="rowcol_wp_v2")
+            _check(
+                "flatmm bound does not prune a different pipeline",
+                common.filter_lds_kernels({1: other}) == {1: other},
+            )
+            for gfx, catalog in [
+                ("gfx942", common._expanded_942),
+                ("gfx950", common._expanded_950),
+            ]:
+                _check(
+                    f"current {gfx} candidates retain IDs and names",
+                    common.filter_lds_kernels(catalog, gfx) == catalog,
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    codegen.gemm_a8w8_bpreshuffle_cktile_codegen(
+                        tmp, istune=True
+                    ).gen_instances(candidates)
+                lookup = (
+                    Path(tmp) / "gemm_a8w8_bpreshuffle_cktile_lookup.h"
+                ).read_text()
+                generated = list((Path(tmp) / "instances").glob("*.cpp"))
+                _check(
+                    "only feasible translation units are generated",
+                    len(generated) == 2
+                    and all(
+                        bad.name not in p.name and smaller_bad.name not in p.name
+                        for p in generated
+                    ),
+                )
+                _check(
+                    "lookup contains original sparse ID 7",
+                    "{7," in lookup and candidates[7].name in lookup,
+                )
+                _check(
+                    "lookup excludes rejected candidates",
+                    bad.name not in lookup and smaller_bad.name not in lookup,
+                )
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                try:
+                    codegen.gemm_a8w8_bpreshuffle_cktile_codegen(
+                        tmp, istune=True
+                    ).gen_instances({1: bad})
+                except ValueError as error:
+                    _check(
+                        "all rejected candidates fail clearly before build",
+                        "No CK-Tile tuning candidates" in str(error),
+                    )
+                else:
+                    _check("all rejected candidates fail clearly before build", False)
+            with tempfile.TemporaryDirectory() as tmp:
+                codegen.gemm_a8w8_bpreshuffle_cktile_codegen(
+                    tmp, istune=False
+                ).gen_instances({-1: bad})
+                _check(
+                    "non-tune generation is unchanged",
+                    len(list((Path(tmp) / "instances").glob("*.cpp"))) == 2,
+                )
+    finally:
+        sys.path[:] = saved_path
 
 
 def test_target_num_xcds():
@@ -1055,6 +1225,7 @@ if __name__ == "__main__":
     test_build_tune_dict_strict_unknown_kernel()
     test_ck_a8w8_lookup_keeps_both_weight_dtypes()
     test_target_num_xcds()
+    test_cktile_tuning_lds_filter()
 
     print(f"\n{'='*60}")
     print(f"  Results: {_passed} passed, {_failed} failed")

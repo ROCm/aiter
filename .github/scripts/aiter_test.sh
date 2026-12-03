@@ -9,9 +9,9 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 # FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
 # byte for byte with the cached object, so an input missing from a cache key
 # fails here rather than loading a stale kernel in production. A failure to
-# load an entry also fails. A launch with no prebuilt entry takes the JIT path
-# (logged as an error): only a prebuild builds entries, so a test shape the
-# wheel's prebuild did not cover is not checked here.
+# load an entry also fails. A launch with no prebuilt entry builds it (a failed
+# build fails too), so a test shape the wheel's prebuild did not cover is not
+# re-traced here.
 export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
 
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
@@ -368,13 +368,20 @@ for f in "${sharded_files[@]}"; do
     fi
 done
 if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
+    # Non-causal fp8 decode with qlen > 1 runs mla_a8w8_qh128_m32x4_n16x2_msk0 (gfx950 only).
+    mla_arch=$(python3 -c \
+        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+    if [[ "$mla_arch" == "gfx950" ]]; then
+        mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
+    fi
     for args in \
         "-c 49152 -b 1 -n 16,1 -kvd bf16" \
         "-c 98304 -b 1 -n 16,1 -kvd fp8" \
         "-c 10000 100000 -b 1 3 4 -n 12,1 16,1 -kvd bf16 -lse" \
         "-c 1 21 63 64 65 256 -b 1 -n 16,1 -kvd bf16 -lse" \
         "-c 16384 -b 4 -n 16,8 16,17 -kvd bf16" \
-        "-c 260 388 -b 1 2 -n 16,8 -kvd bf16"; do
+        "-c 260 388 -b 1 2 -n 16,8 -kvd bf16" \
+        ${mla_msk0_args:+"$mla_msk0_args"}; do
         echo "=== extra: test_mla.py $args ===" | tee -a latest_test.log
         if ! timeout 10m python3 op_tests/test_mla.py $args 2>&1 | tee -a latest_test.log; then
             testFailed=true
