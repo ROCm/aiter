@@ -22,6 +22,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 os.environ.setdefault("GPU_ARCHS", "gfx1250")
 os.environ.setdefault("CU_NUM", "256")
 
@@ -347,6 +349,11 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
                 self.assertEqual((row["token"], row["tile_m"]), (token, tile_m))
 
 
+# gfx1250's fp8 is OCP e4m3fn. dtypes.fp8 follows the host (uint8 without a GPU),
+# so the CPU lookup names the gfx1250 type itself.
+_GFX1250_FP8 = torch.float8_e4m3fn
+
+
 class GptOss96CuPrefillLookupTest(unittest.TestCase):
     """gpt-oss TP1 fp8 x fp4 rows on a 96-CU gfx1250 partition.
 
@@ -400,7 +407,7 @@ class GptOss96CuPrefillLookupTest(unittest.TestCase):
             token_num=_get_padded_m(m),
             activation=ActivationType.Swiglu,
             dtype=dtypes.bf16,
-            q_dtype_a=dtypes.fp8 if q_dtype_a is None else q_dtype_a,
+            q_dtype_a=_GFX1250_FP8 if q_dtype_a is None else q_dtype_a,
             q_dtype_w=dtypes.fp4x2,
             quant_type=QuantType.per_1x32,
             model_dim=3072,
@@ -477,7 +484,7 @@ class GptOss96CuPrefillLookupTest(unittest.TestCase):
             == ("3072", "3072", "128", "4")
         ]
         self.assertEqual(sorted(int(r["token"]) for r in rows), list(self.NEW_TOKENS))
-        self.assertEqual({r["q_dtype_a"] for r in rows}, {str(dtypes.fp8)})
+        self.assertEqual({r["q_dtype_a"] for r in rows}, {str(_GFX1250_FP8)})
 
 
 if __name__ == "__main__":
