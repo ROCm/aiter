@@ -1067,6 +1067,147 @@ def test_pa_decode_sparse_inv_rope_mxfp8_epilogue(T, H, mxfp8):
         torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
 
 
+def _boost_rows(cache, kv_deq, rows, boost, nope=448):
+    """Raise the NoPE group exponents of pool rows ``rows`` (trailer layout) by
+    ``boost``, so their scores and values grow by 2^boost."""
+    nb, block, row_bytes = cache.shape
+    flat = cache.view(nb, block * row_bytes)
+    exps = flat[:, block * (row_bytes - 8) :].view(nb, block, 8)
+    exps[rows // block, rows % block, : nope // 64] += boost.to(torch.uint8)[:, None]
+    kv_deq[rows, :nope] *= torch.exp2(boost.float())[:, None]
+
+
+class _LaunchSpy:
+    """Stands in for the gfx950 sparse MLA kernel and records PERSIST per launch."""
+
+    def __init__(self, kernel):
+        self.kernel, self.persist = kernel, []
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def run(*args, **kwargs):
+            self.persist.append(kwargs.get("PERSIST", False))
+            return launch(*args, **kwargs)
+
+        return run
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
+    """DSv4 prefill (64 heads, more tokens than CUs, SWA + top-k, fused epilogue)
+    takes the persistent grid with the lazy softmax. Rows past a segment's first
+    tile get scores up to ~2^10 larger, so a row max jumps late in the walk by
+    more than LAZY_T (deferred rescale) and LAZY_OVF (exact redo) log2 units.
+    Segments are ragged: empty, partial, and all-sentinel."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("the persistent dsv4 walk is a gfx950 gluon path")
+    import aiter.ops.triton.attention.pa_decode_sparse as pds
+
+    device = "cuda"
+    T, H, D, main_len, extra_len, n_hot = 4096, 64, 512, 128, 256, 4096
+    torch.manual_seed(0)
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device=device) * 0.125
+    attn_sink = torch.randn(H, dtype=torch.float32, device=device) * 0.1
+    softmax_scale = float(D) ** -0.5
+    main_cache, main_deq = make_packed_cache(T * main_len, D, "fp8")
+    extra_rows = T * extra_len
+    extra_cache, extra_deq = make_packed_cache(extra_rows, D, "fp8")
+    # Hot rows: the second main tile of every 4th token, and the top-k pool's
+    # last n_hot rows, which only the placements below reference.
+    main_hot = (torch.arange(0, T, 4) * main_len + 64)[:, None] + torch.arange(8)
+    main_hot = main_hot.flatten().to(device)
+    extra_hot = torch.arange(extra_rows - n_hot, extra_rows, device=device)
+    _boost_rows(
+        main_cache,
+        main_deq,
+        main_hot,
+        torch.randint(6, 11, main_hot.shape, device=device),
+    )
+    _boost_rows(
+        extra_cache,
+        extra_deq,
+        extra_hot,
+        torch.randint(6, 11, extra_hot.shape, device=device),
+    )
+
+    g = torch.Generator().manual_seed(1)
+    main_lens = torch.full((T,), main_len, dtype=torch.int64)
+    main_lens[0::7] = 0
+    main_lens[1::7] = 37
+    extra_lens = torch.full((T,), extra_len, dtype=torch.int64)
+    extra_lens[0::5] = 0
+    extra_lens[2::5] = 100
+    main_idx, extra_idx = [], []
+    for t in range(T):
+        main_idx.append(torch.arange(t * main_len, t * main_len + int(main_lens[t])))
+        e = torch.randint(0, extra_rows - n_hot, (int(extra_lens[t]),), generator=g)
+        if t % 5 == 1:
+            e[:] = -1
+        else:
+            e[::9] = -1
+            # Hot rows in later top-k tiles; every 3rd token also in its first
+            # tile, which the lazy walk takes against the SWA segment's max.
+            first = 0 if t % 3 == 0 else 64
+            at = torch.arange(first, max(first, e.numel()), 61)
+            e[at] = extra_rows - n_hot + torch.randint(0, n_hot, at.shape, generator=g)
+        extra_idx.append(e)
+    main_idx = torch.cat(main_idx).to(torch.int32).to(device)
+    extra_idx = torch.cat(extra_idx).to(torch.int32).to(device)
+    main_indptr = torch.zeros(T + 1, dtype=torch.int32, device=device)
+    main_indptr[1:] = main_lens.cumsum(0).to(device)
+    extra_indptr = torch.zeros(T + 1, dtype=torch.int32, device=device)
+    extra_indptr[1:] = extra_lens.cumsum(0).to(device)
+
+    ang = torch.rand(4096, 32, device=device, dtype=torch.float32) * 6.2831853
+    cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1).contiguous()
+    pos = torch.randint(0, 4096, (T,), device=device)
+    ref = two_loop_reference(
+        q,
+        main_deq,
+        main_idx,
+        main_indptr,
+        extra_deq,
+        extra_idx,
+        extra_indptr,
+        attn_sink,
+        softmax_scale,
+    )
+    ref = _inv_rope_ref(ref, pos, cos_sin).float()
+
+    spy = _LaunchSpy(pds._sparse_mla_gfx950)
+    monkeypatch.setattr(pds, "_sparse_mla_gfx950", spy)
+    kw = {
+        "extra_cache": extra_cache,
+        "extra_indices": extra_idx,
+        "extra_indptr": extra_indptr,
+        "inv_rope_positions": pos,
+        "inv_rope_cos_sin_cache": cos_sin,
+    }
+    args = (q, main_cache, main_idx, main_indptr, attn_sink, softmax_scale)
+    if mxfp8:
+        data = torch.empty(T, H * D, dtype=torch.float8_e4m3fn, device=device)
+        scale = torch.empty(T, H * D // 32, dtype=torch.uint8, device=device)
+        pa_decode_sparse(*args, out_mxfp8=(data, scale), **kw)
+        step = torch.exp2(scale.float() - 127.0).view(T, H * D // 32, 1)
+        out = (data.float().view(T, H * D // 32, 32) * step).view(T, H, D)
+        tol = 6e-2
+    else:
+        out = pa_decode_sparse(*args, **kw).float()
+        tol = 2e-2
+    assert spy.persist == [True], f"expected one persistent launch, got {spy.persist}"
+
+    # Per token: hot tokens' outputs are ~2^10 larger than the rest.
+    no_keys = (main_lens == 0) & ((extra_lens == 0) | (torch.arange(T) % 5 == 1))
+    assert (out[no_keys.to(device)] == 0).all()
+    err = (out - ref).flatten(1).norm(dim=1)
+    rel = err / ref.flatten(1).norm(dim=1).clamp(min=1e-6)
+    rel = rel[~no_keys.to(device)]
+    assert rel.max().item() < tol, f"worst token rel-err {rel.max().item():.3e}"
+
+
 # ---------------------------------------------------------------------------
 # Regressions for the review of the gfx1250 fp8 path. "fp8" is the gfx1250
 # 640 B path (packed Q); "bf16" is the flat pool, on every arch.
