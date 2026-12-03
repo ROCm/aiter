@@ -174,6 +174,15 @@ def _token_points(token: int, edges: bool) -> list[int]:
     return [token // 2 + 1, token]
 
 
+def _is_a8w4_gfx942(row: dict) -> bool:
+    """A gfx942 a8w4 row: its `_g942` stage 1 reads separated gate/up W1 and W1
+    scale relaid by shuffle_{weight,scale}_a8w4_gfx942 on top of the a16w4
+    preshuffle."""
+    from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
+
+    return is_a8w4_gfx942_kernel(_name(row.get("kernelName1")))
+
+
 def _caller_gate_mode(row: dict):
     """Gate/up weight layout serving uses for a quant family (gu-interleaved
     for fp8 activations, as with ATOM_MOE_GU_ITLV=1). gfx1250 takes only the
@@ -182,6 +191,8 @@ def _caller_gate_mode(row: dict):
 
     if is_gfx1250_family(job_arch(row)):
         return GateMode.INTERLEAVE
+    if _is_a8w4_gfx942(row):
+        return GateMode.SEPARATED
     q_dtype_a, q_dtype_w = _name(row["q_dtype_a"]), _name(row["q_dtype_w"])
     mxfp8 = q_dtype_w in _FP8 and _name(row["q_type"]) == "per_1x32"
     if q_dtype_a in _FP8 and (q_dtype_w == _FP4 or mxfp8):
@@ -343,11 +354,20 @@ def _caller_inputs(job: dict) -> dict:
         w1_scale = empty(experts * w1_rows, model_dim // 32, dtype=dtypes.fp8_e8m0)
         w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
         if q_dtype_a in (dtypes.bf16, dtypes.fp16, dtypes.fp8):
-            gate_up = q_dtype_a == dtypes.fp8
+            a8w4_gfx942 = _is_a8w4_gfx942(job)
+            gate_up = q_dtype_a == dtypes.fp8 and not a8w4_gfx942
             w1 = shuffle_weight_a16w4(w1, 16, gate_up)
             w1_scale = shuffle_scale_a16w4(w1_scale, experts, gate_up)
             w2 = shuffle_weight_a16w4(w2, 16, False)
             w2_scale = shuffle_scale_a16w4(w2_scale, experts, False)
+            if a8w4_gfx942:
+                from aiter.ops.shuffle import (
+                    shuffle_scale_a8w4_gfx942,
+                    shuffle_weight_a8w4_gfx942,
+                )
+
+                w1 = shuffle_weight_a8w4_gfx942(w1)
+                w1_scale = shuffle_scale_a8w4_gfx942(w1_scale)
         else:
             w1 = shuffle_weight(w1, layout=(16, 16))
             w2 = shuffle_weight(w2, layout=(16, 16))
@@ -465,6 +485,13 @@ def _replay(job: dict) -> None:
         linear_beta=job["linear_beta"],
         quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
+    if _is_grouped(job):
+        # Replay above skips the post-GEMM2 RMSNorm
+        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import (
+            preload_rmsnorm_gfx1250,
+        )
+
+        preload_rmsnorm_gfx1250(_int(job["model_dim"]), row_map=True)
 
 
 @contextmanager
@@ -475,7 +502,7 @@ def _without_device_queries():
     import torch
 
     import aiter
-    from aiter import fused_moe
+    from aiter.moev2.segments import flydsl
 
     def stage2_scratch(_slot, shape, dtype, device):
         return torch.empty(shape, dtype=dtype, device=device)
@@ -484,7 +511,7 @@ def _without_device_queries():
         mock.patch.object(
             aiter, "moe_sorting_opus_get_workspace_size", lambda *_a, **_k: 0
         ),
-        mock.patch.object(fused_moe, "_stage2_scratch", stage2_scratch),
+        mock.patch.object(flydsl, "_stage2_scratch", stage2_scratch),
     ):
         yield
 
@@ -848,7 +875,10 @@ def main():
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     total_t0 = time.time()
