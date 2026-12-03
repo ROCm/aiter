@@ -988,61 +988,58 @@ def mla_decode_prepare_page_csr(
     return kv_indptr, kv_indices, kv_last_page_lens
 
 
-# Routed on the public entry point: it is the op's one spelling, it takes no
-# backend pin, and `@compile_ops` sits on the asm bindings beneath it. The
-# contract is the whole signature, schedule metadata included: a provider with
-# its own schedule reads what it needs from it and ignores the rest.
-# v2 adds has_partials, a hint that only permits skipping work: a v1 provider
-# that ignores it still computes the v2 result, so v1 stays accepted.
-@_route(op="mla_decode_fwd", version=2, supersedes={1: "a later aiter release"})
-def mla_decode_fwd(
-    q,
-    kv_buffer,
-    o,
-    qo_indptr,
-    kv_indptr,
-    kv_indices,
-    kv_last_page_lens,
-    max_seqlen_q,
-    page_size=1,
-    nhead_kv=1,
-    sm_scale=None,  # 1.0 / (qk_head_dim**0.5)
-    logit_cap=0.0,
-    num_kv_splits=None,  # for experts only!!!
-    num_kv_splits_indptr=None,  # for experts only!!!
-    work_meta_data=None,
-    work_indptr=None,
-    work_info_set=None,
-    reduce_indptr=None,
-    reduce_final_map=None,
-    reduce_partial_map=None,
-    q_scale=None,
-    kv_scale=None,
-    intra_batch_mode=False,
-    return_logits=False,
-    return_lse=False,
+# The real dispatch, kept apart from the registered contract: see
+# `_mla_decode_fwd_routed` for why the routed form does not return `logits`
+# as its own value, and `mla_decode_fwd` for the public entry point.
+def _mla_decode_fwd_native(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    o: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_lens: torch.Tensor,
+    max_seqlen_q: int,
+    page_size: int = 1,
+    nhead_kv: int = 1,
+    sm_scale: float | None = None,  # 1.0 / (qk_head_dim**0.5)
+    logit_cap: float = 0.0,
+    num_kv_splits: int | None = None,  # for experts only!!!
+    num_kv_splits_indptr: torch.Tensor | None = None,  # for experts only!!!
+    work_meta_data: torch.Tensor | None = None,
+    work_indptr: torch.Tensor | None = None,
+    work_info_set: torch.Tensor | None = None,
+    reduce_indptr: torch.Tensor | None = None,
+    reduce_final_map: torch.Tensor | None = None,
+    reduce_partial_map: torch.Tensor | None = None,
+    q_scale: torch.Tensor | None = None,
+    kv_scale: torch.Tensor | None = None,
+    intra_batch_mode: bool = False,
+    return_logits: bool = False,
+    return_lse: bool = False,
     # round-robin context-parallel (CP): when cp_world_size > 1 the local KV is a
     # round-robin shard of a global sequence (global pos p -> rank p % W). The
     # kernel maps a local kv index j back to its global position g(j)=j*W+r to
     # apply the causal mask on GLOBAL positions. g_kv_indptr carries the GLOBAL
     # per-request kv_indptr (global KV length). cp_world_size==1 disables it.
-    g_kv_indptr=None,
-    cp_world_size=1,
-    cp_rank=0,
-    causal=True,
-    kv_layout="token_major",
-    seq_lens=None,
-    page_table=None,
-    kv_csr_layout="page",
-    fast_mode=True,
+    g_kv_indptr: torch.Tensor | None = None,
+    cp_world_size: int = 1,
+    cp_rank: int = 0,
+    causal: bool = True,
+    kv_layout: str = "token_major",
+    seq_lens: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    kv_csr_layout: str = "page",
+    fast_mode: bool = True,
     *,
-    q_aux=None,
-    kv_aux=None,
-    nvfp4_params=None,
-    nvfp4_lse=None,
-    has_partials=True,
-):
-    """MLA decode with explicit KV byte-layout selection.
+    q_aux: torch.Tensor | None = None,
+    kv_aux: torch.Tensor | None = None,
+    nvfp4_params: torch.Tensor | None = None,
+    nvfp4_lse: torch.Tensor | None = None,
+    has_partials: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """MLA decode with explicit KV byte-layout selection. Not public; see
+    `mla_decode_fwd`.
 
     ``has_partials=False`` declares that the persistent work plan has no split
     rows (``reduce_indptr[-1] == 0``, e.g. ``kv_granularity`` covers each row).
@@ -1849,6 +1846,330 @@ def mla_decode_fwd(
     return logits, final_lse
 
 
+def _mla_decode_fwd_fake(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    o: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_lens: torch.Tensor,
+    max_seqlen_q: int,
+    page_size: int = 1,
+    nhead_kv: int = 1,
+    sm_scale: float | None = None,
+    logit_cap: float = 0.0,
+    num_kv_splits: int | None = None,
+    num_kv_splits_indptr: torch.Tensor | None = None,
+    work_meta_data: torch.Tensor | None = None,
+    work_indptr: torch.Tensor | None = None,
+    work_info_set: torch.Tensor | None = None,
+    reduce_indptr: torch.Tensor | None = None,
+    reduce_final_map: torch.Tensor | None = None,
+    reduce_partial_map: torch.Tensor | None = None,
+    q_scale: torch.Tensor | None = None,
+    kv_scale: torch.Tensor | None = None,
+    intra_batch_mode: bool = False,
+    return_lse: bool = False,
+    g_kv_indptr: torch.Tensor | None = None,
+    cp_world_size: int = 1,
+    cp_rank: int = 0,
+    causal: bool = True,
+    kv_layout: str = "token_major",
+    seq_lens: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    kv_csr_layout: str = "page",
+    fast_mode: bool = True,
+    *,
+    q_aux: torch.Tensor | None = None,
+    kv_aux: torch.Tensor | None = None,
+    nvfp4_params: torch.Tensor | None = None,
+    nvfp4_lse: torch.Tensor | None = None,
+    has_partials: bool = True,
+) -> torch.Tensor:
+    """`lse` shaped but not filled -- a size-0 placeholder when `return_lse`
+    is False, since a custom op cannot return `None`. Depends only on `o`'s
+    own shape: see `_mla_decode_fwd_routed` for why that is enough.
+    """
+    total_s, nhead, _ = o.shape
+    if return_lse:
+        return torch.empty((total_s, nhead), dtype=dtypes.fp32, device=o.device)
+    return torch.empty((0,), dtype=dtypes.fp32, device=o.device)
+
+
+@_route(
+    op="mla_decode_fwd",
+    version=3,
+    supersedes={1: "a later aiter release", 2: "a later aiter release"},
+    fake=_mla_decode_fwd_fake,
+    mutates_args=["o"],
+)
+def _mla_decode_fwd_routed(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    o: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_lens: torch.Tensor,
+    max_seqlen_q: int,
+    page_size: int = 1,
+    nhead_kv: int = 1,
+    sm_scale: float | None = None,
+    logit_cap: float = 0.0,
+    num_kv_splits: int | None = None,
+    num_kv_splits_indptr: torch.Tensor | None = None,
+    work_meta_data: torch.Tensor | None = None,
+    work_indptr: torch.Tensor | None = None,
+    work_info_set: torch.Tensor | None = None,
+    reduce_indptr: torch.Tensor | None = None,
+    reduce_final_map: torch.Tensor | None = None,
+    reduce_partial_map: torch.Tensor | None = None,
+    q_scale: torch.Tensor | None = None,
+    kv_scale: torch.Tensor | None = None,
+    intra_batch_mode: bool = False,
+    return_lse: bool = False,
+    g_kv_indptr: torch.Tensor | None = None,
+    cp_world_size: int = 1,
+    cp_rank: int = 0,
+    causal: bool = True,
+    kv_layout: str = "token_major",
+    seq_lens: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    kv_csr_layout: str = "page",
+    fast_mode: bool = True,
+    *,
+    q_aux: torch.Tensor | None = None,
+    kv_aux: torch.Tensor | None = None,
+    nvfp4_params: torch.Tensor | None = None,
+    nvfp4_lse: torch.Tensor | None = None,
+    has_partials: bool = True,
+) -> torch.Tensor:
+    """MLA decode: writes the attention result in place into `o`. Returns
+    `lse`, the natural-log FP32 final LSE `[total_q, nhead]` when
+    `return_lse`, else a size-0 placeholder; `o` is the result, and this
+    contract never returns `return_logits=True`'s partial logits -- see
+    `mla_decode_fwd`, whose docstring this contract is a narrowing of.
+    """
+    _, lse = _mla_decode_fwd_native(
+        q,
+        kv_buffer,
+        o,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        kv_last_page_lens,
+        max_seqlen_q,
+        page_size=page_size,
+        nhead_kv=nhead_kv,
+        sm_scale=sm_scale,
+        logit_cap=logit_cap,
+        num_kv_splits=num_kv_splits,
+        num_kv_splits_indptr=num_kv_splits_indptr,
+        work_meta_data=work_meta_data,
+        work_indptr=work_indptr,
+        work_info_set=work_info_set,
+        reduce_indptr=reduce_indptr,
+        reduce_final_map=reduce_final_map,
+        reduce_partial_map=reduce_partial_map,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        intra_batch_mode=intra_batch_mode,
+        return_logits=False,
+        return_lse=return_lse,
+        g_kv_indptr=g_kv_indptr,
+        cp_world_size=cp_world_size,
+        cp_rank=cp_rank,
+        causal=causal,
+        kv_layout=kv_layout,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        kv_csr_layout=kv_csr_layout,
+        fast_mode=fast_mode,
+        q_aux=q_aux,
+        kv_aux=kv_aux,
+        nvfp4_params=nvfp4_params,
+        nvfp4_lse=nvfp4_lse,
+        has_partials=has_partials,
+    )
+    # `_native`'s first result is `o` itself or a view/scratch of it the
+    # caller is contractually told never to read when `return_logits` is
+    # False (see `mla_decode_fwd`'s docstring) -- so this contract never
+    # returns it; `o` is already the caller's own tensor via `mutates_args`.
+    # `lse` may be `None` here (every branch but one substitutes a real
+    # tensor only when `return_lse`); `mla_decode_fwd` restores that `None`
+    # for its own caller, so this placeholder is this contract's business
+    # alone.
+    if lse is None:
+        return torch.empty((0,), dtype=dtypes.fp32, device=o.device)
+    return lse
+
+
+# Routed on the public entry point: it is the op's one spelling, it takes no
+# backend pin, and `@compile_ops` sits on the asm bindings beneath it. The
+# contract is the whole signature, schedule metadata included: a provider with
+# its own schedule reads what it needs from it and ignores the rest -- except
+# `return_logits`, dropped entirely rather than pinned: with it True, `o`
+# cannot stand in for `logits` (see below), so those calls stay on
+# `_mla_decode_fwd_native`, unregistered, permanently.
+#
+# v2 added has_partials, a hint that only permits skipping work: a v1
+# provider that ignores it still computes the v2 result, so v1 stays
+# accepted. v3 drops `logits`/`return_logits` from the registered contract:
+# with `return_logits=False`, the per-split partial result `logits` is
+# documented as unread by the caller (see `mla_decode_fwd`) and, depending on
+# dispatch, is sometimes a view onto the mutated `o` itself -- a `fake`
+# cannot assert a result doesn't alias its own mutated argument when
+# sometimes it does. `o` already satisfies the contract wherever `logits`
+# would have (the native path already returns `o` itself in one such
+# branch), so the registered form just always uses it, and the `lse`-alone
+# return follows `mla_paged_decode`'s precedent for the same reason: a custom
+# op cannot return `Optional[Tensor]`, so "no lse" is a size-0 tensor instead
+# of `None`, translated back to `None` here for every existing caller.
+def mla_decode_fwd(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    o: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_lens: torch.Tensor,
+    max_seqlen_q: int,
+    page_size: int = 1,
+    nhead_kv: int = 1,
+    sm_scale: float | None = None,  # 1.0 / (qk_head_dim**0.5)
+    logit_cap: float = 0.0,
+    num_kv_splits: int | None = None,  # for experts only!!!
+    num_kv_splits_indptr: torch.Tensor | None = None,  # for experts only!!!
+    work_meta_data: torch.Tensor | None = None,
+    work_indptr: torch.Tensor | None = None,
+    work_info_set: torch.Tensor | None = None,
+    reduce_indptr: torch.Tensor | None = None,
+    reduce_final_map: torch.Tensor | None = None,
+    reduce_partial_map: torch.Tensor | None = None,
+    q_scale: torch.Tensor | None = None,
+    kv_scale: torch.Tensor | None = None,
+    intra_batch_mode: bool = False,
+    return_logits: bool = False,
+    return_lse: bool = False,
+    # round-robin context-parallel (CP): when cp_world_size > 1 the local KV is a
+    # round-robin shard of a global sequence (global pos p -> rank p % W). The
+    # kernel maps a local kv index j back to its global position g(j)=j*W+r to
+    # apply the causal mask on GLOBAL positions. g_kv_indptr carries the GLOBAL
+    # per-request kv_indptr (global KV length). cp_world_size==1 disables it.
+    g_kv_indptr: torch.Tensor | None = None,
+    cp_world_size: int = 1,
+    cp_rank: int = 0,
+    causal: bool = True,
+    kv_layout: str = "token_major",
+    seq_lens: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    kv_csr_layout: str = "page",
+    fast_mode: bool = True,
+    *,
+    q_aux: torch.Tensor | None = None,
+    kv_aux: torch.Tensor | None = None,
+    nvfp4_params: torch.Tensor | None = None,
+    nvfp4_lse: torch.Tensor | None = None,
+    has_partials: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """MLA decode with explicit KV byte-layout selection -- the neutral name
+    for this op; see `_mla_decode_fwd_native` for the dispatch and
+    `_mla_decode_fwd_routed` for the registered contract.
+
+    `return_logits=True` bypasses routing unconditionally: it asks for the
+    real per-split partial logits, which the registered contract never
+    returns (see `_mla_decode_fwd_routed`). Every other call (the common
+    case) is routed; this changes only whether a provider could intercept
+    it, never the result -- `o` is still mutated in place and returned, and
+    `lse` is still `None` when `return_lse` is False, exactly as before this
+    contract existed.
+    """
+    if return_logits:
+        return _mla_decode_fwd_native(
+            q,
+            kv_buffer,
+            o,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            max_seqlen_q,
+            page_size=page_size,
+            nhead_kv=nhead_kv,
+            sm_scale=sm_scale,
+            logit_cap=logit_cap,
+            num_kv_splits=num_kv_splits,
+            num_kv_splits_indptr=num_kv_splits_indptr,
+            work_meta_data=work_meta_data,
+            work_indptr=work_indptr,
+            work_info_set=work_info_set,
+            reduce_indptr=reduce_indptr,
+            reduce_final_map=reduce_final_map,
+            reduce_partial_map=reduce_partial_map,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+            intra_batch_mode=intra_batch_mode,
+            return_logits=return_logits,
+            return_lse=return_lse,
+            g_kv_indptr=g_kv_indptr,
+            cp_world_size=cp_world_size,
+            cp_rank=cp_rank,
+            causal=causal,
+            kv_layout=kv_layout,
+            seq_lens=seq_lens,
+            page_table=page_table,
+            kv_csr_layout=kv_csr_layout,
+            fast_mode=fast_mode,
+            q_aux=q_aux,
+            kv_aux=kv_aux,
+            nvfp4_params=nvfp4_params,
+            nvfp4_lse=nvfp4_lse,
+            has_partials=has_partials,
+        )
+    lse = _mla_decode_fwd_routed(
+        q,
+        kv_buffer,
+        o,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        kv_last_page_lens,
+        max_seqlen_q,
+        page_size=page_size,
+        nhead_kv=nhead_kv,
+        sm_scale=sm_scale,
+        logit_cap=logit_cap,
+        num_kv_splits=num_kv_splits,
+        num_kv_splits_indptr=num_kv_splits_indptr,
+        work_meta_data=work_meta_data,
+        work_indptr=work_indptr,
+        work_info_set=work_info_set,
+        reduce_indptr=reduce_indptr,
+        reduce_final_map=reduce_final_map,
+        reduce_partial_map=reduce_partial_map,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        intra_batch_mode=intra_batch_mode,
+        return_lse=return_lse,
+        g_kv_indptr=g_kv_indptr,
+        cp_world_size=cp_world_size,
+        cp_rank=cp_rank,
+        causal=causal,
+        kv_layout=kv_layout,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        kv_csr_layout=kv_csr_layout,
+        fast_mode=fast_mode,
+        q_aux=q_aux,
+        kv_aux=kv_aux,
+        nvfp4_params=nvfp4_params,
+        nvfp4_lse=nvfp4_lse,
+        has_partials=has_partials,
+    )
+    return o, (lse if return_lse else None)
+
+
 # V4.0 layout constants (mirrored from op_tests/test_mla_v4_persistent.py).
 _V40_DIM_NOPE = 448
 _V40_DIM_ROPE = 64
@@ -2425,35 +2746,66 @@ def mla_prefill_reduce(
             output[qo_start:qo_end, head_idx, :] = final_output[:q_len, :]
 
 
+def _mla_decode_fwd_v4_nm_resolve_num_kv_splits(
+    num_seqs: int,
+    total_kv: int,
+    num_heads: int,
+    max_seqlen_q: int,
+    dtype: torch.dtype,
+    num_kv_splits: int | None,
+) -> int:
+    """Host-only split-count resolution shared by the native launch and its
+    fake: both must agree on `num_kv_splits` when it is not given explicitly,
+    since it sizes `logits` / `attn_lse`. Depends only on shapes/dtype, never
+    on tensor contents, so it is meta-tensor-safe.
+    """
+    tg_factor = max(1, -(-num_heads // 64))  # ceil(num_heads / 64)
+    # v4 nm forces occupancy-only split selection (ignore_total_kv=1): see
+    # `_mla_decode_fwd_v4_nm_native`.
+    return _get_num_kv_splits(
+        num_kv_splits,
+        num_seqs,
+        total_kv,
+        num_heads,
+        max_seqlen_q,
+        dtype,
+        tg_factor,
+        ignore_total_kv=1,
+    )
+
+
 # ---------------------------------------------------------------------------
 # DSv4 MLA -- additive entry point. Does NOT touch any existing
 #   gqa_ratio=64, sub_Q=64, page_size=1, q_dtype=fp8, kv_dtype=fp8
 # ---------------------------------------------------------------------------
-@_route(op="mla_decode_fwd_v4_nm", version=1)
-def mla_decode_fwd_v4_nm(
-    q,  # [total_query_len, num_heads, head_size]   FP8 packed Q+e8m0
-    qrope,  # [total_query_len, num_heads, kv_rotary]   BF16
-    kv_buffer,  # [num_page, page_size, num_kv_heads, dim_qk_packed]
-    kvrope,  # [num_page, page_size, num_kv_heads, kv_rotary]
-    output,  # [total_query_len, num_heads, v_head_dim]  BF16 (used for out_16_nosplit=1)
-    qo_indptr,  # [num_seqs+1]
-    kv_indptr,  # [num_seqs+1]
-    kv_page_indices,  # [num_page_used]
-    max_seqlen_q,
+def _mla_decode_fwd_v4_nm_native(
+    q: torch.Tensor,  # [total_query_len, num_heads, head_size]   FP8 packed Q+e8m0
+    qrope: torch.Tensor,  # [total_query_len, num_heads, kv_rotary]   BF16
+    kv_buffer: torch.Tensor,  # [num_page, page_size, num_kv_heads, dim_qk_packed]
+    kvrope: torch.Tensor,  # [num_page, page_size, num_kv_heads, kv_rotary]
+    output: torch.Tensor,  # [total_query_len, num_heads, v_head_dim]  BF16 (used for out_16_nosplit=1)
+    qo_indptr: torch.Tensor,  # [num_seqs+1]
+    kv_indptr: torch.Tensor,  # [num_seqs+1]
+    kv_page_indices: torch.Tensor,  # [num_page_used]
+    max_seqlen_q: int,
     *,
-    sink,  # REQUIRED [num_heads] FP32 -- attention sink logit
-    split_indptr=None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
-    sm_scale=None,  # ignored on v4 nm; kernel hardcodes 1/sqrt(512)
-    out_16_nosplit=0,  # DEPRECATED/IGNORED: derived internally from num_kv_splits (V3-style)
-    num_kv_splits=None,  # None -> auto-pick via V3 get_meta_param heuristic
-    logits=None,
-    attn_lse=None,
-    kv_last_page_lens=None,  # [num_seqs] int32; OPTIONAL, defaults None. Unused on
+    sink: torch.Tensor,  # REQUIRED [num_heads] FP32 -- attention sink logit
+    split_indptr: torch.Tensor
+    | None = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
+    sm_scale: float | None = None,  # ignored on v4 nm; kernel hardcodes 1/sqrt(512)
+    out_16_nosplit: int = 0,  # DEPRECATED/IGNORED: derived internally from num_kv_splits (V3-style)
+    num_kv_splits: int
+    | None = None,  # None -> auto-pick via V3 get_meta_param heuristic
+    logits: torch.Tensor | None = None,
+    attn_lse: torch.Tensor | None = None,
+    kv_last_page_lens: torch.Tensor
+    | None = None,  # [num_seqs] int32; OPTIONAL, defaults None. Unused on
     # the nm path (page_size=1 -> kv_seq_len comes from the token-level kv_indptr).
     # None flows through to a nullptr kernarg; the host guards the deref and the
     # kernel never loads through it, so no buffer is allocated.
-):
-    """v4 MLA decode forward.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """v4 MLA decode forward: the real launch, with `logits` / `attn_lse`
+    settled. Not public; see `mla_decode_fwd_v4_nm`.
 
     Loads and launches the shipped `.co` directly from Python
     (aiter/ops/asm/mla_decode_v4.py). Returns
@@ -2796,47 +3148,238 @@ def mla_decode_fwd_v4_nm(
     return logits, attn_lse
 
 
-@_route(op="mla_decode_fwd_v4_nm_ps", version=1)
-def mla_decode_fwd_v4_nm_ps(
-    q_packed,  # [N, 128, 512] FP8 packed Q+e8m0
-    q_rope,  # [N, 128, 64] BF16
-    kv_packed,  # [rows, ..., 512] FP8 packed KV pool, page_size 1
-    kv_rope,  # [rows, ..., 64] BF16
-    kv_indptr,  # [>= N+1] int32
-    kv_page_indices,  # [*] int32
-    sink,  # [128] FP32 attention sink logit
-    workspace: MlaV4NmPsWorkspace,
-    out=None,  # [N, 128, 512] BF16
-    return_lse=False,
-    lse=None,  # [N, 128] FP32, used when return_lse
-):
-    """v4 nm decode (128 heads, one query token per row) with the persistent
-    kernel: one launch that plans the KV split over the workspace's
-    partitions from `kv_indptr`, runs the attention and merges the split
-    partials, so no split plan or stage-2 merge is needed.
+def _mla_decode_fwd_v4_nm_fake(
+    q: torch.Tensor,
+    qrope: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    kvrope: torch.Tensor,
+    output: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    max_seqlen_q: int,
+    *,
+    sink: torch.Tensor,
+    split_indptr: torch.Tensor | None = None,
+    sm_scale: float | None = None,
+    out_16_nosplit: int = 0,
+    num_kv_splits: int | None = None,
+    kv_last_page_lens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(logits, attn_lse)` shaped but not filled -- always FP32 and
+    contiguous, matching what :func:`_mla_decode_fwd_v4_nm_routed` always
+    returns (never the BF16 view onto `output`, or the fused kernel's padded
+    scratch, that :func:`_mla_decode_fwd_v4_nm_native` may use internally).
 
-    Same math and packed layouts as `mla_decode_fwd_v4_nm` with gqa=128 and
-    max_seqlen_q=1. N = `q_packed.size(0)` (N <= 32768); row j attends to pool
-    rows `kv_page_indices[kv_indptr[j] : kv_indptr[j + 1]]`, so `kv_indptr`
-    may hold more than N+1 entries and need not start at 0. Rows with an
-    empty KV range are left unwritten in `out` (and in the LSE).
+    Depends only on shapes/dtype (never tensor contents), so it needs no
+    device work: `num_kv_splits`, when not given, is resolved the same way
+    the native launch resolves it (see
+    `_mla_decode_fwd_v4_nm_resolve_num_kv_splits`), both keyed on shapes alone.
+    """
+    num_seqs = qo_indptr.shape[0] - 1
+    num_heads = q.size(1)
+    v_head_dim = output.size(2)
+    total_q = num_seqs * max_seqlen_q
+    resolved_splits = int(
+        _mla_decode_fwd_v4_nm_resolve_num_kv_splits(
+            num_seqs,
+            kv_page_indices.shape[0],
+            num_heads,
+            max_seqlen_q,
+            q.dtype,
+            num_kv_splits,
+        )
+    )
+    logits = torch.empty(
+        (total_q, resolved_splits, num_heads, v_head_dim),
+        dtype=dtypes.fp32,
+        device=q.device,
+    )
+    attn_lse = torch.empty(
+        (total_q, resolved_splits, num_heads, 1),
+        dtype=dtypes.fp32,
+        device=q.device,
+    )
+    return logits, attn_lse
 
-    `workspace` comes from `get_mla_v4_nm_ps_workspace`; see its sharing
-    rule. Returns `out`, or `(out, lse)` with the natural-log LSE [N, 128]
-    FP32 (sink included) when `return_lse`; `out` / `lse` are allocated
-    when not given.
+
+@_route(
+    op="mla_decode_fwd_v4_nm",
+    version=2,
+    supersedes={1: "a later aiter release"},
+    fake=_mla_decode_fwd_v4_nm_fake,
+    mutates_args=["output"],
+)
+def _mla_decode_fwd_v4_nm_routed(
+    q: torch.Tensor,
+    qrope: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    kvrope: torch.Tensor,
+    output: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    max_seqlen_q: int,
+    *,
+    sink: torch.Tensor,
+    split_indptr: torch.Tensor | None = None,
+    sm_scale: float | None = None,
+    out_16_nosplit: int = 0,
+    num_kv_splits: int | None = None,
+    kv_last_page_lens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """v4 MLA decode forward. Writes the attention result in place into
+    `output`; also returns `(logits, attn_lse)`, both freshly allocated FP32
+    [total_q, num_kv_splits, num_heads, v_head_dim] / [..., 1] scratch -- see
+    `mla_decode_fwd_v4_nm` for the full contract and `out_16_nosplit` /
+    multi-pass / fused-kernel behaviour `output` goes through internally.
+
+    `logits` never aliases `output` here, unlike the buffered form: see
+    `mla_decode_fwd_v4_nm`'s docstring for why.
+    """
+    logits, attn_lse = _mla_decode_fwd_v4_nm_native(
+        q,
+        qrope,
+        kv_buffer,
+        kvrope,
+        output,
+        qo_indptr,
+        kv_indptr,
+        kv_page_indices,
+        max_seqlen_q,
+        sink=sink,
+        split_indptr=split_indptr,
+        sm_scale=sm_scale,
+        out_16_nosplit=out_16_nosplit,
+        num_kv_splits=num_kv_splits,
+        logits=None,
+        attn_lse=None,
+        kv_last_page_lens=kv_last_page_lens,
+    )
+    # `_native`'s `logits` may be a BF16 view onto `output` (single-pass) or a
+    # strided view into fused padded scratch (gfx1250 fused multi-pass); both
+    # disagree with the fake's plain contiguous FP32 tensor, and the first
+    # aliases a mutated argument besides. `.to()` only copies when the dtype
+    # actually differs, and `.contiguous()` only copies when the tensor
+    # is not already contiguous, so the already-fresh-FP32-contiguous case
+    # (ordinary multi-pass, not fused) pays nothing extra here.
+    logits = logits.to(dtype=dtypes.fp32).contiguous()
+    return logits, attn_lse
+
+
+def mla_decode_fwd_v4_nm(
+    q: torch.Tensor,  # [total_query_len, num_heads, head_size]   FP8 packed Q+e8m0
+    qrope: torch.Tensor,  # [total_query_len, num_heads, kv_rotary]   BF16
+    kv_buffer: torch.Tensor,  # [num_page, page_size, num_kv_heads, dim_qk_packed]
+    kvrope: torch.Tensor,  # [num_page, page_size, num_kv_heads, kv_rotary]
+    output: torch.Tensor,  # [total_query_len, num_heads, v_head_dim]  BF16 (used for out_16_nosplit=1)
+    qo_indptr: torch.Tensor,  # [num_seqs+1]
+    kv_indptr: torch.Tensor,  # [num_seqs+1]
+    kv_page_indices: torch.Tensor,  # [num_page_used]
+    max_seqlen_q: int,
+    *,
+    sink: torch.Tensor,  # REQUIRED [num_heads] FP32 -- attention sink logit
+    split_indptr: torch.Tensor | None = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
+    sm_scale: float | None = None,  # ignored on v4 nm; kernel hardcodes 1/sqrt(512)
+    out_16_nosplit: int = 0,  # DEPRECATED/IGNORED: derived internally from num_kv_splits (V3-style)
+    num_kv_splits: int | None = None,  # None -> auto-pick via V3 get_meta_param heuristic
+    logits: torch.Tensor | None = None,
+    attn_lse: torch.Tensor | None = None,
+    kv_last_page_lens: torch.Tensor | None = None,  # [num_seqs] int32; OPTIONAL, defaults None.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """v4 MLA decode forward -- the neutral name for this op; see
+    `_mla_decode_fwd_v4_nm_native` for the math and
+    `_mla_decode_fwd_v4_nm_routed` for the registered contract.
+
+    Writes the attention result in place into `output` either way. Naming
+    `logits` or `attn_lse` bypasses routing, for the same reason
+    `fused_dual_rmsnorm_mxfp8_quant` bypasses on its output buffers: the
+    allocating (routed) form always hands back a FRESH, non-aliasing FP32
+    tensor for `logits`, while the single-pass kernel's native zero-copy path
+    writes its BF16 result straight through `logits` as a view onto `output`
+    (no separate FP32 partial exists to copy from). A `fake` cannot assert a
+    tensor doesn't alias its own mutated argument when sometimes it does, so
+    the routed form never takes that path: it always pays one small
+    cast+copy instead for the no-split (and gfx1250 fused) cases. A caller
+    who wants the original zero-copy result back passes `logits` explicitly,
+    which reaches `_mla_decode_fwd_v4_nm_native` directly, unchanged.
+    """
+    if logits is None and attn_lse is None:
+        return _mla_decode_fwd_v4_nm_routed(
+            q,
+            qrope,
+            kv_buffer,
+            kvrope,
+            output,
+            qo_indptr,
+            kv_indptr,
+            kv_page_indices,
+            max_seqlen_q,
+            sink=sink,
+            split_indptr=split_indptr,
+            sm_scale=sm_scale,
+            out_16_nosplit=out_16_nosplit,
+            num_kv_splits=num_kv_splits,
+            kv_last_page_lens=kv_last_page_lens,
+        )
+    return _mla_decode_fwd_v4_nm_native(
+        q,
+        qrope,
+        kv_buffer,
+        kvrope,
+        output,
+        qo_indptr,
+        kv_indptr,
+        kv_page_indices,
+        max_seqlen_q,
+        sink=sink,
+        split_indptr=split_indptr,
+        sm_scale=sm_scale,
+        out_16_nosplit=out_16_nosplit,
+        num_kv_splits=num_kv_splits,
+        logits=logits,
+        attn_lse=attn_lse,
+        kv_last_page_lens=kv_last_page_lens,
+    )
+
+
+def _mla_decode_fwd_v4_nm_ps_native(
+    q_packed: torch.Tensor,  # [N, 128, 512] FP8 packed Q+e8m0
+    q_rope: torch.Tensor,  # [N, 128, 64] BF16
+    kv_packed: torch.Tensor,  # [rows, ..., 512] FP8 packed KV pool, page_size 1
+    kv_rope: torch.Tensor,  # [rows, ..., 64] BF16
+    kv_indptr: torch.Tensor,  # [>= N+1] int32
+    kv_page_indices: torch.Tensor,  # [*] int32
+    sink: torch.Tensor,  # [128] FP32 attention sink logit
+    return_lse: bool = False,
+    workspace: MlaV4NmPsWorkspace | None = None,
+    out: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,  # [N, 128] FP32, used when return_lse
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ASM launch, with the workspace and output buffers settled. Not
+    public.
+
+    Always returns ``(out, lse)``: when ``return_lse`` is False, ``lse`` is a
+    size-0 placeholder rather than ``None``, so the pair's arity never
+    depends on ``return_lse`` (what :func:`_mla_decode_fwd_v4_nm_ps_fake`
+    needs to declare a fixed schema). The public function un-pairs it.
     """
     require_gfx1250_asm("mla_decode_v4_ps_asm")
+    if workspace is None:
+        workspace = get_mla_v4_nm_ps_workspace(device=q_packed.device)
     if out is None:
         out = torch.empty(
             (q_packed.size(0), 128, 512), dtype=dtypes.bf16, device=q_packed.device
         )
+    lse_arg: torch.Tensor | None
     if not return_lse:
-        lse = None
+        lse_arg = None
     elif lse is None:
-        lse = torch.empty(
+        lse_arg = torch.empty(
             (q_packed.size(0), 128), dtype=dtypes.fp32, device=q_packed.device
         )
+    else:
+        lse_arg = lse
     mla_decode_v4_ps_asm(
         q_packed,
         q_rope,
@@ -2847,6 +3390,130 @@ def mla_decode_fwd_v4_nm_ps(
         sink,
         *workspace,
         out,
-        lse,
+        lse_arg,
     )
-    return (out, lse) if return_lse else out
+    if lse_arg is None:
+        lse_arg = torch.empty((0,), dtype=dtypes.fp32, device=q_packed.device)
+    return out, lse_arg
+
+
+def _mla_decode_fwd_v4_nm_ps_fake(
+    q_packed: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv_packed: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    sink: torch.Tensor,
+    return_lse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(out, lse)`` shaped but not filled; ``lse`` is size-0 when
+    ``return_lse`` is False. See :func:`mla_decode_fwd_v4_nm_ps`: the
+    workspace never appears here because no schema can express
+    `MlaV4NmPsWorkspace`, and the routed form always derives one of its own.
+    """
+    out = torch.empty(
+        (q_packed.size(0), 128, 512), dtype=dtypes.bf16, device=q_packed.device
+    )
+    if return_lse:
+        lse = torch.empty(
+            (q_packed.size(0), 128), dtype=dtypes.fp32, device=q_packed.device
+        )
+    else:
+        lse = torch.empty((0,), dtype=dtypes.fp32, device=q_packed.device)
+    return out, lse
+
+
+@_route(
+    op="mla_decode_fwd_v4_nm_ps",
+    version=2,
+    supersedes={1: "a later aiter release"},
+    fake=_mla_decode_fwd_v4_nm_ps_fake,
+)
+def _mla_decode_fwd_v4_nm_ps_routed(
+    q_packed: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv_packed: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    sink: torch.Tensor,
+    return_lse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """v4 nm decode (128 heads, one query token per row) with the persistent
+    kernel: one launch that plans the KV split over an internally derived
+    workspace's partitions from `kv_indptr`, runs the attention and merges
+    the split partials, so no split plan or stage-2 merge is needed.
+
+    Writes the attention result into a freshly allocated `out` [N, 128, 512]
+    BF16 and returns `(out, lse)`; `lse` is the natural-log LSE [N, 128] FP32
+    (sink included) when `return_lse`, else a size-0 placeholder.
+    """
+    return _mla_decode_fwd_v4_nm_ps_native(
+        q_packed,
+        q_rope,
+        kv_packed,
+        kv_rope,
+        kv_indptr,
+        kv_page_indices,
+        sink,
+        return_lse,
+    )
+
+
+def mla_decode_fwd_v4_nm_ps(
+    q_packed: torch.Tensor,  # [N, 128, 512] FP8 packed Q+e8m0
+    q_rope: torch.Tensor,  # [N, 128, 64] BF16
+    kv_packed: torch.Tensor,  # [rows, ..., 512] FP8 packed KV pool, page_size 1
+    kv_rope: torch.Tensor,  # [rows, ..., 64] BF16
+    kv_indptr: torch.Tensor,  # [>= N+1] int32
+    kv_page_indices: torch.Tensor,  # [*] int32
+    sink: torch.Tensor,  # [128] FP32 attention sink logit
+    workspace: MlaV4NmPsWorkspace | None = None,
+    out: torch.Tensor | None = None,  # [N, 128, 512] BF16
+    return_lse: bool = False,
+    lse: torch.Tensor | None = None,  # [N, 128] FP32, used when return_lse
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """v4 nm decode (128 heads, one query token per row) with the persistent
+    kernel -- the neutral name for this op; see
+    :func:`_mla_decode_fwd_v4_nm_ps_routed` for the math.
+
+    `workspace` comes from `get_mla_v4_nm_ps_workspace`; see its sharing
+    rule. Returns `out`, or `(out, lse)` with the natural-log LSE [N, 128]
+    FP32 (sink included) when `return_lse`; `out` / `lse` are allocated
+    when not given.
+
+    Naming `workspace`, `out` or `lse` bypasses routing, for the same reason
+    `fused_dual_rmsnorm_mxfp8_quant` bypasses on its output buffers: the
+    routed contract cannot take `workspace` at all (no schema expresses
+    `MlaV4NmPsWorkspace`), so it derives one fresh on every call. A caller
+    that reuses a `workspace` across calls or CUDA-graph replays -- the
+    reason `get_mla_v4_nm_ps_workspace` exists -- must therefore pass it
+    explicitly, which runs AITER's own kernel directly.
+    """
+    if workspace is None and out is None and lse is None:
+        out_, lse_ = _mla_decode_fwd_v4_nm_ps_routed(
+            q_packed,
+            q_rope,
+            kv_packed,
+            kv_rope,
+            kv_indptr,
+            kv_page_indices,
+            sink,
+            return_lse,
+        )
+    else:
+        out_, lse_ = _mla_decode_fwd_v4_nm_ps_native(
+            q_packed,
+            q_rope,
+            kv_packed,
+            kv_rope,
+            kv_indptr,
+            kv_page_indices,
+            sink,
+            return_lse,
+            workspace,
+            out,
+            lse,
+        )
+    return (out_, lse_) if return_lse else out_

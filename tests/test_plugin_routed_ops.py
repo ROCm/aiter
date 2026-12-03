@@ -1222,6 +1222,11 @@ def _route_cases():
             2.5,
             None,
         ),
+        # The routed contract drops `logits`/`return_logits` and returns lse
+        # alone, as `mla_paged_decode` below: an empty tensor when
+        # return_lse is False (a custom op cannot return `Optional[Tensor]`,
+        # and `logits` sometimes aliases the mutated `o` -- see
+        # `_mla_decode_fwd_routed`'s docstring in aiter/mla.py).
         "mla_decode_fwd": (
             lambda: mla_decode_fwd(
                 _z(2, 4, 576),
@@ -1236,7 +1241,7 @@ def _route_cases():
             ),
             "logit_cap",
             30.0,
-            (out, None),
+            _z(0),
         ),
         # The provider returns lse alone: an empty tensor when return_lse is False.
         "mla_paged_decode": (
@@ -1470,7 +1475,7 @@ def test_the_public_name_hands_a_provider_the_whole_contract(monkeypatch, case):
         assert (
             kwargs[name] == value
         ), f"{op}: keyword-only {name} did not arrive by keyword"
-    if case == "mla_paged_decode":
+    if case in ("mla_paged_decode", "mla_decode_fwd"):
         assert result[1] is None, "return_lse=False must give no lse"
     elif isinstance(served, torch.Tensor):
         assert torch.equal(result, served)
@@ -1942,3 +1947,461 @@ def test_pa_fwd_buffered_form_returns_the_caller_s_buffer(monkeypatch):
 
     assert result.data_ptr() == buffer.data_ptr()
     assert torch.equal(result, torch.ones(1, 2, 16))
+
+
+# ---------------------------------------------------------------------------
+# mla_decode_fwd_v4_nm_ps: the workspace bypass
+#
+# `workspace` (a `MlaV4NmPsWorkspace`) has no schema a custom op can express,
+# so the routed contract does not take it at all: the routed form always
+# derives a fresh workspace internally (`get_mla_v4_nm_ps_workspace`), and
+# naming `workspace`, `out` or `lse` explicitly bypasses routing to run
+# AITER's own kernel with the caller's buffers, the same shape of split used
+# for `fused_dual_rmsnorm_mxfp8_quant`'s output buffers above.
+# ---------------------------------------------------------------------------
+
+
+def _ps_args():
+    """The eight parameters of the routed contract -- no workspace, out or lse."""
+
+    n = 2
+    return {
+        "q_packed": torch.zeros(n, 128, 512),
+        "q_rope": torch.zeros(n, 128, 64),
+        "kv_packed": torch.zeros(4, 512),
+        "kv_rope": torch.zeros(4, 64),
+        "kv_indptr": torch.zeros(n + 1, dtype=torch.int32),
+        "kv_page_indices": torch.zeros(4, dtype=torch.int32),
+        "sink": torch.zeros(128),
+    }
+
+
+def _serve_mla_decode_fwd_v4_nm_ps(monkeypatch, served):
+    provider = _Provider("aklr", _candidate("aklr", served))
+    provider.op_versions = {"mla_decode_fwd_v4_nm_ps": {2}}
+    plugin.configure(enable=("aklr",), source="test")
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
+    )
+    return provider
+
+
+def test_mla_decode_fwd_v4_nm_ps_allocating_form_is_what_a_provider_serves(
+    monkeypatch,
+):
+    """No workspace/out/lse named, so the call is routed and a provider can
+    take it -- no device or gfx1250 ASM needed, since a selected provider
+    never reaches AITER's own kernel."""
+
+    served = (torch.zeros(2, 128, 512), torch.zeros(0))
+    provider = _serve_mla_decode_fwd_v4_nm_ps(monkeypatch, served)
+
+    out = aiter.mla.mla_decode_fwd_v4_nm_ps(**_ps_args())
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert provider.select_calls == 1
+    assert torch.equal(out, served[0])
+
+
+@pytest.mark.parametrize("extra", ["workspace", "out", "lse"])
+def test_mla_decode_fwd_v4_nm_ps_naming_workspace_out_or_lse_bypasses_routing(
+    monkeypatch, extra
+):
+    """Each of `workspace`, `out`, `lse` is on its own enough to leave the
+    routed path -- parametrised so a test exercising all three together
+    could not silently pass with only one of the three checks implemented.
+
+    The native body is replaced so this runs without a device or gfx1250 ASM:
+    what is under test is which branch the public name picks.
+    """
+
+    module = sys.modules["aiter.mla"]
+    provider = _serve_mla_decode_fwd_v4_nm_ps(monkeypatch, (None, None))
+    sentinel = (torch.zeros(1), torch.zeros(1))
+    monkeypatch.setattr(
+        module,
+        "_mla_decode_fwd_v4_nm_ps_native",
+        lambda *args, **kwargs: sentinel,
+    )
+
+    kwargs = {extra: object() if extra == "workspace" else torch.zeros(1)}
+    result = module.mla_decode_fwd_v4_nm_ps(**_ps_args(), **kwargs)
+
+    assert result is sentinel[0], f"naming {extra} did not reach the native body"
+    assert provider.select_calls == 0, (
+        f"naming {extra} still asked a provider to select; the buffered form "
+        f"must not reach routing at all"
+    )
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    not in ("gfx1250", "gfx1250-strict"),
+    reason="mla_decode_v4_ps_asm is gfx1250-only",
+)
+def test_mla_decode_fwd_v4_nm_ps_native_form_derives_its_own_workspace():
+    """Without an explicit workspace, the native path derives one and still
+    writes the real result into a freshly allocated `out`."""
+
+    from aiter.mla import get_mla_v4_nm_ps_workspace, mla_decode_fwd_v4_nm_ps
+
+    args = {k: v.cuda() for k, v in _ps_args().items()}
+    out_no_ws = mla_decode_fwd_v4_nm_ps(**args)
+
+    workspace = get_mla_v4_nm_ps_workspace(device="cuda")
+    out_explicit_ws = mla_decode_fwd_v4_nm_ps(**args, workspace=workspace)
+
+    assert out_no_ws.shape == out_explicit_ws.shape
+    assert torch.equal(out_no_ws, out_explicit_ws)
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    not in ("gfx1250", "gfx1250-strict"),
+    reason="mla_decode_v4_ps_asm is gfx1250-only",
+)
+def test_mla_decode_fwd_v4_nm_ps_routed_form_runs_inside_a_compiled_region():
+    """The allocating form is the one a compiled caller reaches; its fake
+    must agree with the real kernel's shape and dtype."""
+
+    from aiter.mla import mla_decode_fwd_v4_nm_ps
+
+    args = {k: v.cuda() for k, v in _ps_args().items()}
+    eager = mla_decode_fwd_v4_nm_ps(**args)
+
+    compiled = torch.compile(mla_decode_fwd_v4_nm_ps, dynamic=False)
+    got = compiled(**args)
+
+    assert got.shape == eager.shape and got.dtype == eager.dtype
+    assert torch.equal(got, eager)
+
+
+# ---------------------------------------------------------------------------
+# mla_decode_fwd_v4_nm: the logits/attn_lse bypass
+#
+# `logits` and `attn_lse` are already optional (`=None`, allocate if absent)
+# in the native signature; `output` stays mandatory and mutated throughout.
+# The routed contract drops `logits`/`attn_lse` entirely and always returns
+# freshly allocated FP32 tensors for them -- never the BF16 view onto
+# `output` the single-pass kernel's native zero-copy path returns, and never
+# the fused kernel's strided padded-scratch view. Naming either buffer
+# bypasses routing, as for `fused_dual_rmsnorm_mxfp8_quant`'s output buffers.
+# ---------------------------------------------------------------------------
+
+
+def _v4_nm_args(device="cpu"):
+    """The nine parameters of the routed contract -- no logits or attn_lse."""
+
+    total_q, num_heads, num_kv_heads, v_head_dim = 2, 16, 1, 512
+    num_pages = 4
+    return {
+        "q": torch.zeros(total_q, num_heads, 512, device=device),
+        "qrope": torch.zeros(total_q, num_heads, 64, device=device),
+        "kv_buffer": torch.zeros(num_pages, 1, num_kv_heads, 512, device=device),
+        "kvrope": torch.zeros(num_pages, 1, num_kv_heads, 64, device=device),
+        "output": torch.zeros(total_q, num_heads, v_head_dim, device=device),
+        "qo_indptr": torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        "kv_indptr": torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+        "kv_page_indices": torch.arange(4, dtype=torch.int32, device=device),
+        "max_seqlen_q": 1,
+        "sink": torch.zeros(num_heads, device=device),
+    }
+
+
+def _serve_mla_decode_fwd_v4_nm(monkeypatch, served):
+    provider = _Provider("aklr", _candidate("aklr", served))
+    provider.op_versions = {"mla_decode_fwd_v4_nm": {2}}
+    plugin.configure(enable=("aklr",), source="test")
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
+    )
+    return provider
+
+
+def test_mla_decode_fwd_v4_nm_allocating_form_is_what_a_provider_serves(monkeypatch):
+    """No logits/attn_lse named, so the call is routed and a provider can
+    take it -- no gfx1250 ASM needed, since a selected provider never
+    reaches AITER's own kernel."""
+
+    served = (torch.zeros(2, 1, 16, 512), torch.zeros(2, 1, 16, 1))
+    provider = _serve_mla_decode_fwd_v4_nm(monkeypatch, served)
+
+    result = aiter.mla.mla_decode_fwd_v4_nm(**_v4_nm_args())
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert provider.select_calls == 1
+    assert all(torch.equal(a, b) for a, b in zip(result, served))
+
+
+@pytest.mark.parametrize("buffer_name", ["logits", "attn_lse"])
+def test_mla_decode_fwd_v4_nm_naming_logits_or_attn_lse_bypasses_routing(
+    monkeypatch, buffer_name
+):
+    """Each of `logits`, `attn_lse` is on its own enough to leave the routed
+    path. The native body is replaced so this runs without gfx1250 ASM."""
+
+    module = sys.modules["aiter.mla"]
+    provider = _serve_mla_decode_fwd_v4_nm(monkeypatch, (None, None))
+    sentinel = ("native-ran", None)
+    monkeypatch.setattr(
+        module,
+        "_mla_decode_fwd_v4_nm_native",
+        lambda *args, **kwargs: sentinel,
+    )
+
+    args = _v4_nm_args()
+    args[buffer_name] = torch.zeros(1)
+    result = module.mla_decode_fwd_v4_nm(**args)
+
+    assert result is sentinel, f"naming {buffer_name} did not reach the native body"
+    assert provider.select_calls == 0, (
+        f"naming {buffer_name} still asked a provider to select; the buffered "
+        f"form must not reach routing at all"
+    )
+
+
+def test_mla_decode_fwd_v4_nm_fake_matches_resolved_split_count():
+    """The fake's `num_kv_splits` resolution -- used only to size `logits` /
+    `attn_lse` -- must track `_get_num_kv_splits`'s pick exactly: a provider
+    and AITER's own kernel must agree on how many splits a call implies.
+
+    Runs on this GPU regardless of arch: shape resolution needs no gfx1250
+    ASM, only `get_cu_num`/`get_gfx`, which are generic device queries.
+    """
+    from aiter.mla import (
+        _get_num_kv_splits,
+        _mla_decode_fwd_v4_nm_fake,
+        _mla_decode_fwd_v4_nm_resolve_num_kv_splits,
+    )
+
+    args = _v4_nm_args(device="cuda")
+    num_seqs = args["qo_indptr"].shape[0] - 1
+    num_heads = args["q"].size(1)
+    total_kv = args["kv_page_indices"].shape[0]
+
+    resolved = _mla_decode_fwd_v4_nm_resolve_num_kv_splits(
+        int(num_seqs),
+        int(total_kv),
+        num_heads,
+        args["max_seqlen_q"],
+        args["q"].dtype,
+        None,
+    )
+    expected = _get_num_kv_splits(
+        None,
+        int(num_seqs),
+        int(total_kv),
+        num_heads,
+        args["max_seqlen_q"],
+        args["q"].dtype,
+        max(1, -(-num_heads // 64)),
+        ignore_total_kv=1,
+    )
+    assert resolved == expected
+
+    logits, attn_lse = _mla_decode_fwd_v4_nm_fake(**args)
+    assert logits.shape == (2, resolved, num_heads, 512)
+    assert logits.dtype == torch.float32
+    assert logits.is_contiguous()
+    assert attn_lse.shape == (2, resolved, num_heads, 1)
+    assert attn_lse.dtype == torch.float32
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    not in ("gfx1250", "gfx1250-strict"),
+    reason="mla_decode_v4_asm is gfx1250-only",
+)
+def test_mla_decode_fwd_v4_nm_routed_form_never_aliases_output():
+    """The allocating form's `logits` never shares storage with `output`,
+    even in the single-pass case where the native path aliases them -- the
+    property the routed form exists to make true."""
+
+    from aiter.mla import mla_decode_fwd_v4_nm
+
+    args = _v4_nm_args(device="cuda")
+    logits, attn_lse = mla_decode_fwd_v4_nm(**args)
+
+    assert logits.data_ptr() != args["output"].data_ptr()
+    assert logits.dtype == torch.float32
+    assert logits.is_contiguous()
+
+
+# ---------------------------------------------------------------------------
+# mla_decode_fwd: the return_logits bypass
+#
+# `o` is mandatory and mutated in place throughout. `logits`, the first
+# return value, is sometimes a real per-split partial and sometimes (single
+# KV split, certain dtypes) a view onto `o` itself -- a `fake` cannot assert
+# a result doesn't alias its own mutated argument when sometimes it does. The
+# routed contract sidesteps this instead of picking a side of it: it only
+# ever serves `return_logits=False` calls (where the docstring already says
+# the caller must never read `logits`), and for those it returns `lse`
+# alone -- `o` is handed back by the public name from its own argument, not
+# from the registered op, exactly as `mla_paged_decode` already does.
+# `return_logits=True` is the one case naming a buffer bypasses on, same
+# shape as `fused_dual_rmsnorm_mxfp8_quant`'s output buffers above.
+# ---------------------------------------------------------------------------
+
+
+def _mla_decode_fwd_args(device="cpu", dtype=torch.bfloat16):
+    """The routed contract's required parameters for a tiny decode."""
+
+    batch_size, nhead, ctx_lens = 2, 4, 3
+    return {
+        "q": torch.zeros(batch_size, nhead, 576, device=device, dtype=dtype),
+        "kv_buffer": torch.zeros(
+            batch_size * ctx_lens, 1, 1, 576, device=device, dtype=dtype
+        ),
+        "o": torch.zeros(batch_size, nhead, 512, device=device, dtype=dtype),
+        "qo_indptr": torch.arange(batch_size + 1, dtype=torch.int32, device=device),
+        "kv_indptr": torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+        * ctx_lens,
+        "kv_indices": torch.arange(
+            batch_size * ctx_lens, dtype=torch.int32, device=device
+        ),
+        "kv_last_page_lens": torch.ones(batch_size, dtype=torch.int32, device=device),
+        "max_seqlen_q": 1,
+    }
+
+
+def _serve_mla_decode_fwd(monkeypatch, served):
+    provider = _Provider("aklr", _candidate("aklr", served))
+    provider.op_versions = {"mla_decode_fwd": {3}}
+    plugin.configure(enable=("aklr",), source="test")
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
+    )
+    return provider
+
+
+def test_mla_decode_fwd_return_logits_false_is_what_a_provider_serves(monkeypatch):
+    """No `return_logits` named (the default), so the call is routed and a
+    provider can take it -- no gfx1250 ASM needed, since a selected provider
+    never reaches AITER's own kernel."""
+
+    served = torch.zeros(0)
+    provider = _serve_mla_decode_fwd(monkeypatch, served)
+
+    args = _mla_decode_fwd_args()
+    o, lse = aiter.mla.mla_decode_fwd(**args)
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert provider.select_calls == 1
+    assert o is args["o"], "the public name must hand back the caller's own `o`"
+    assert lse is None, "return_lse=False must give no lse, not the placeholder"
+
+
+def test_mla_decode_fwd_naming_return_logits_true_bypasses_routing(monkeypatch):
+    """`return_logits=True` is on its own enough to leave the routed path:
+    the registered contract never returns real partial logits.
+
+    The native body is replaced so this runs without gfx1250 ASM.
+    """
+
+    module = sys.modules["aiter.mla"]
+    provider = _serve_mla_decode_fwd(monkeypatch, torch.zeros(0))
+    sentinel = ("native-ran", "native-lse")
+    monkeypatch.setattr(
+        module,
+        "_mla_decode_fwd_native",
+        lambda *args, **kwargs: sentinel,
+    )
+
+    args = _mla_decode_fwd_args()
+    result = module.mla_decode_fwd(**args, return_logits=True)
+
+    assert result is sentinel, "return_logits=True did not reach the native body"
+    assert provider.select_calls == 0, (
+        "return_logits=True still asked a provider to select; it must not "
+        "reach routing at all"
+    )
+
+
+def test_mla_decode_fwd_fake_matches_o_shape():
+    """The fake's `lse` shape/dtype depend only on `o`, never on the
+    dispatch branch (persistent/non-persistent/kv_shuffled/nvfp4) `o` was
+    computed through -- that independence is what makes one fake safe for
+    all of them.
+    """
+    from aiter.mla import _mla_decode_fwd_fake
+
+    args = _mla_decode_fwd_args(device="cuda")
+    placeholder = _mla_decode_fwd_fake(**args, return_lse=False)
+    assert placeholder.shape == (0,)
+    assert placeholder.dtype == torch.float32
+
+    lse = _mla_decode_fwd_fake(**args, return_lse=True)
+    assert lse.shape == (2, 4)  # (batch_size, nhead)
+    assert lse.dtype == torch.float32
+
+
+@requires_cuda
+def test_mla_decode_fwd_routed_matches_native_bitwise():
+    """The routed (return_logits=False) and native (return_logits=True)
+    paths must compute the identical `o` -- the routed path only changes
+    what is returned alongside it, never what gets written into `o`.
+
+    Runs on this GPU regardless of arch: `require_gfx1250_asm` only raises
+    on gfx1250-strict/A0, and is a no-op everywhere else (including gfx942).
+    """
+    from aiter.mla import mla_decode_fwd
+
+    torch.manual_seed(0)
+    batch_size, nhead, ctx_lens = 4, 16, 300
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
+    kv_indptr = qo_indptr * ctx_lens
+    kv_indices = torch.arange(
+        batch_size * ctx_lens, dtype=torch.int32, device="cuda"
+    )
+    kv_last_page_lens = torch.ones(batch_size, dtype=torch.int32, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    q = torch.randn(batch_size, nhead, 576, dtype=torch.bfloat16, device="cuda")
+    kv_buffer = torch.randn(
+        batch_size * ctx_lens, 1, 1, 576, dtype=torch.bfloat16, device="cuda"
+    )
+
+    def decode(out, **kwargs):
+        return mla_decode_fwd(
+            q,
+            kv_buffer,
+            out,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            1,
+            q_scale=scale,
+            kv_scale=scale,
+            **kwargs,
+        )
+
+    out_routed = torch.empty(batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda")
+    o_routed, lse_routed = decode(out_routed)
+    assert o_routed is out_routed
+    assert lse_routed is None
+
+    # With `return_logits=True`, the first element is the real per-split
+    # partial logits (which may or may not be `out_native` itself, depending
+    # on dispatch) -- what matters here is that `out_native`, the mutated
+    # buffer, still ends up with the same result either way.
+    out_native = torch.empty(batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda")
+    decode(out_native, return_logits=True)
+
+    torch.testing.assert_close(out_routed, out_native, atol=0, rtol=0)
+
+    out_lse = torch.empty(batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda")
+    o_lse, lse = decode(out_lse, return_lse=True)
+    assert o_lse is out_lse
+    assert lse.shape == (batch_size, nhead)
+    assert lse.dtype == torch.float32
+    torch.testing.assert_close(out_lse, out_routed, atol=0, rtol=0)
