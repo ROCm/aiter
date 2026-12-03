@@ -3962,6 +3962,7 @@ def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
             id="block-without-causal",
         ),
         param({"kv_splits": -1}, ValueError, "positive int", id="negative-slices"),
+        param({"kv_splits": 0}, ValueError, "positive int", id="zero-slices"),
         param(
             {"kv_splits": 9},
             ValueError,

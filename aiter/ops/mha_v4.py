@@ -1725,8 +1725,11 @@ def _causal_kv_tile(
     head_dim: int,
     causal_block: int,
     kv_splits: Union[int, str],  # noqa: UP007
+    zero_means_auto: bool,
 ) -> int:
-    """Check a causal BSHD call's arguments and return the KV tile of the row that serves it."""
+    """Check a causal BSHD call's arguments and return the KV tile of the row that serves it.
+
+    zero_means_auto accepts kv_splits=0, the "auto" a launch op passes on."""
     if (
         isinstance(causal_block, bool)
         or not isinstance(causal_block, int)
@@ -1734,7 +1737,9 @@ def _causal_kv_tile(
     ):
         raise ValueError(f"causal_block must be a positive int, got {causal_block!r}")
     if kv_splits != "auto" and (
-        isinstance(kv_splits, bool) or not isinstance(kv_splits, int) or kv_splits < 0
+        isinstance(kv_splits, bool)
+        or not isinstance(kv_splits, int)
+        or kv_splits < (0 if zero_means_auto else 1)
     ):
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
@@ -2055,6 +2060,7 @@ def mha_v4_packed(
             logical_head_dim,
             causal_block,
             kv_splits,
+            zero_means_auto=True,
         )
         if kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
             slices = mha_v4_kv_splits(
@@ -3206,6 +3212,7 @@ def mha_v4(
             q.shape[-1],
             causal_block,
             kv_splits,
+            zero_means_auto=False,
         )
         slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
         kv_splits = 1
