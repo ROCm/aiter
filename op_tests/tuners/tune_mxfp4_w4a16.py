@@ -12,16 +12,9 @@ example, --space stage_k=16-256:16). CPU workers build a batch of configs
 before one GPU worker benchmarks them in search order. Use --max-trials
 to limit an invocation and reuse --csv to resume. Use --slow-cutoff to screen
 slow configs after the first timing batch and --trial-timeout to bound builds
-and benchmarks. Use --search pruned for a shape-aware strategy pass followed
-by cache tuning on finalists. The pruned pass rounds M up to a tile height
-between 16 and 128 and probes height 64 at M=128 outside the gate/up profile.
-It uses N tiles of at least 32 and block widths of 64 to 256 columns when
-the shape supports them. At stage K=64, it tries unrolls 1 and 2 by default.
-For A placement it uses LDS at M tile height 128 and limits LDS to stages
-16 and 32 for M tiles of height 16 or 32.
-The strategy pass uses one cooperative wave along M, one M wave group,
-and traversal width 1. The cache pass compares the LDS layouts and cache
-modifiers on finalists, and sweeps traversal widths for the fastest finalist.
+and benchmarks. Use --search pruned to measure shipped and nearby schedules, then probe
+K staging, split-K and A placement one axis at a time. Refine LDS layout,
+cache modifiers and traversal on the fastest verified candidates.
 Use --space to probe other layouts and schedules. --continue-from imports
 a CSV from the same kernel revision into a different output file. Start a
 fresh CSV and selector JSON for the word-major kernel. Progress
@@ -341,7 +334,7 @@ def _pruned_strategies(shape, axes):
                 )
 
 
-def _cache_candidates(shape, strategies, history, args):
+def _cache_candidates(strategies, history, args):
     ranked = sorted(
         (config for config in strategies if history.get(config) is not None),
         key=history.__getitem__,
@@ -376,85 +369,123 @@ def _cache_candidates(shape, strategies, history, args):
                 replace(layout, left_cache_modifier=a, right_cache_modifier=b)
                 for a, b in product(left, right)
             )
-    if _TRAVERSAL not in args.axes:
-        for config in finalists:
-            widths = _traversal_widths(shape, config)
-            if len(widths) > 1:
-                cache.extend(
-                    replace(
-                        config,
-                        traversal_group_m=width,
-                        left_cache_modifier=a,
-                        right_cache_modifier=b,
-                    )
-                    for width, a, b in product(widths[1:], left, right)
-                )
-                break
     return list(dict.fromkeys(cache))
 
 
 def _pruned_phases(shape, history, args, identity):
-    strategies = list(_pruned_strategies(shape, args.axes))
-    if not {"group_tile_n", "wave_groups_n"} & args.axes.keys():
-        # Preserve the base grid if the shape admits no layout in the N band.
-        strategies = [
-            config
-            for config in strategies
-            if config.group_tile_n >= 32
-            and 64 <= config.group_tile_n * config.wave_groups_n <= 256
-        ] or strategies
-    if "left_in_registers" not in args.axes:
-        strategies = [
-            config
-            for config in strategies
-            if not (
-                (config.left_in_registers and config.group_tile_m >= 128)
-                or (
-                    not config.left_in_registers
-                    and config.group_tile_m <= 32
-                    and config.stage_k > 32
-                )
-            )
-        ] or strategies
-    incumbent = gemm.select_mxfp4_w4a16_config(
-        identity["gfx"], *shape, int(identity["cu_count"])
-    )
-    if not args.axes and incumbent not in strategies:
-        strategies.insert(0, incumbent)
-    if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
-        # Get a measured baseline and try the wider layouts early at larger M.
-        strategies.sort(
-            key=lambda config: (
-                config != incumbent,
-                -config.group_tile_m,
-                abs(config.group_tile_n - incumbent.group_tile_n),
-            )
+    # Previous broad pruned grid, retained for comparison.
+    # strategies = list(_pruned_strategies(shape, args.axes))
+    # if not {"group_tile_n", "wave_groups_n"} & args.axes.keys():
+    #     # Preserve the base grid if the shape admits no layout in the N band.
+    #     strategies = [
+    #         config
+    #         for config in strategies
+    #         if config.group_tile_n >= 32
+    #         and 64 <= config.group_tile_n * config.wave_groups_n <= 256
+    #     ] or strategies
+    # if "left_in_registers" not in args.axes:
+    #     strategies = [
+    #         config
+    #         for config in strategies
+    #         if not (
+    #             (config.left_in_registers and config.group_tile_m >= 128)
+    #             or (
+    #                 not config.left_in_registers
+    #                 and config.group_tile_m <= 32
+    #                 and config.stage_k > 32
+    #             )
+    #         )
+    #     ] or strategies
+    # incumbent = gemm.select_mxfp4_w4a16_config(
+    #     identity["gfx"], *shape, int(identity["cu_count"])
+    # )
+    # if not args.axes and incumbent not in strategies:
+    #     strategies.insert(0, incumbent)
+    # if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
+    #     # Get a measured baseline and try the wider layouts early at larger M.
+    #     strategies.sort(
+    #         key=lambda config: (
+    #             config != incumbent,
+    #             -config.group_tile_m,
+    #             abs(config.group_tile_n - incumbent.group_tile_n),
+    #         )
+    #     )
+    # elif shape == (128, *_MLP_DOWN_NK) and not args.axes:
+    #     measured = (
+    #         config for config, latency in history.items() if latency is not None
+    #     )
+    #     leader = min(measured, key=history.__getitem__, default=incumbent)
+    #     strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
+    # deferred = []
+    # if not args.axes:
+    #     # Preserve incumbents outside the default M wave and traversal grid.
+    #     deferred = [
+    #         config
+    #         for config in strategies
+    #         if (
+    #             config.traversal_group_m != 1
+    #             or config.waves_per_group_m != 1
+    #             or config.wave_groups_m != 1
+    #         )
+    #     ]
+    # if deferred:
+    #     strategies = [config for config in strategies if config not in deferred]
+
+    m, n, k = shape
+    arch = identity["gfx"]
+    incumbent = gemm.select_mxfp4_w4a16_config(arch, *shape, int(identity["cu_count"]))
+    shipped = config_module._read_tuned_configs(arch, n, k)
+    nearby = sorted(shipped, key=lambda row: (abs(math.log2(row / m)), row))[:3]
+    seeds = list(dict.fromkeys([incumbent, *(shipped[row] for row in nearby)]))
+    proposed = list(seeds)
+    for seed in seeds:
+        proposed.extend(replace(seed, split_k=split) for split in (1, 2, 4))
+        proposed.extend(replace(seed, stage_k=stage) for stage in (16, 32, 64))
+        proposed.extend(replace(seed, left_in_registers=mode) for mode in (False, True))
+    if args.axes:
+        proposed = (
+            replace(config, **dict(zip(args.axes, values)))
+            for config, values in product(proposed, product(*args.axes.values()))
         )
-    elif shape == (128, *_MLP_DOWN_NK) and not args.axes:
-        measured = (
-            config for config, latency in history.items() if latency is not None
-        )
-        leader = min(measured, key=history.__getitem__, default=incumbent)
-        strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
-    deferred = []
-    if not args.axes:
-        # Preserve incumbents outside the default M wave and traversal grid.
-        deferred = [
-            config
-            for config in strategies
-            if (
-                config.traversal_group_m != 1
-                or config.waves_per_group_m != 1
-                or config.wave_groups_m != 1
-            )
-        ]
-    if deferred:
-        strategies = [config for config in strategies if config not in deferred]
+    strategies = []
+    for config in dict.fromkeys(proposed):
+        if (config.split_k - 1) * _ceildiv(
+            k, config.stage_k * config.split_k
+        ) >= _ceildiv(k, config.stage_k):
+            continue
+        try:
+            validate_config(config, shape)
+        except ValueError:
+            continue
+        strategies.append(config)
     yield "strategy", len(strategies), strategies, _phase_summary(strategies, history)
-    cache = _cache_candidates(shape, strategies, history, args)
-    cache.extend(config for config in deferred if config not in cache)
+    cache = _cache_candidates(strategies, history, args)
     if cache:
         yield "cache", len(cache), cache, _phase_summary(cache, history)
+
+    if _TRAVERSAL not in args.axes:
+        # Measure traversal on the winning LDS/cache schedules instead of
+        # crossing every width with every cache modifier.
+        measured = sorted(
+            (
+                cfg
+                for cfg in dict.fromkeys((*strategies, *cache))
+                if history.get(cfg) is not None
+            ),
+            key=history.__getitem__,
+        )
+        finalists = dict.fromkeys(replace(cfg, traversal_group_m=1) for cfg in measured)
+        traversal = list(
+            dict.fromkeys(
+                replace(cfg, traversal_group_m=width)
+                for cfg in islice(finalists, args.cache_finalists)
+                for width in _traversal_widths(shape, cfg)
+            )
+        )
+        if traversal:
+            yield "traversal", len(traversal), traversal, _phase_summary(
+                traversal, history
+            )
 
 
 def _phase_summary(configs, history):
@@ -486,6 +517,11 @@ def _identity(device, n, k, args):
         "batches": str(args.batches),
         "replays": str(args.replays),
         "graph_gemms": str(args.graph_gemms),
+        **(
+            {"target_batch_ms": str(args.target_batch_ms)}
+            if args.target_batch_ms
+            else {}
+        ),
         "n": str(n),
         "k": str(k),
     }
@@ -602,26 +638,41 @@ def _measure(a, prepared, out, expected, config, args, best_us):
         gemm.flydsl_gemm_mxfp4_w4a16(a, prepared, out=out, config=config)
 
     out.fill_(float("nan"))
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    if args.target_batch_ms:
+        # Warm up and compile before estimating a repeat count. Keep the
+        # same number of timing batches and both correctness checks.
+        run()
+        start.record()
+        run()
+        end.record()
+        end.synchronize()
+        call_ms = max(start.elapsed_time(end), 1e-6)
+        call_budget = max(1, int(args.target_batch_ms / call_ms))
+        graph_gemms = min(args.graph_gemms, call_budget)
+        replays = min(args.replays, max(1, call_budget // graph_gemms))
+        out.fill_(float("nan"))
+    else:
+        graph_gemms, replays = args.graph_gemms, args.replays
     run()
     torch.testing.assert_close(out, expected, rtol=0.016, atol=0.03125)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        for _ in range(args.graph_gemms):
+        for _ in range(graph_gemms):
             run()
     out.fill_(float("nan"))
     graph.replay()
     torch.testing.assert_close(out, expected, rtol=0.016, atol=0.03125)
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
     samples = []
     for batch in range(args.batches):
         start.record()
-        for _ in range(args.replays):
+        for _ in range(replays):
             graph.replay()
         end.record()
         end.synchronize()
-        latency = start.elapsed_time(end) * 1000 / (args.replays * args.graph_gemms)
+        latency = start.elapsed_time(end) * 1000 / (replays * graph_gemms)
         if not math.isfinite(latency) or latency <= 0:
             raise RuntimeError(f"Invalid measured latency: {latency}")
         if (
@@ -1163,6 +1214,11 @@ def _parse_args():
     parser.add_argument("--batches", type=int, default=5)
     parser.add_argument("--replays", type=int, default=20)
     parser.add_argument("--graph-gemms", type=int, default=4)
+    parser.add_argument(
+        "--target-batch-ms",
+        type=float,
+        help="Reduce repeats for long GEMMs (default: 30 for pruned, 0 disables)",
+    )
     args = parser.parse_args()
     try:
         args.m = _integers(",".join(args.m))
@@ -1181,6 +1237,10 @@ def _parse_args():
         >= 1 << 31
     ):
         parser.error("GEMM buffer offsets must fit in signed 32 bits")
+    if args.target_batch_ms is None:
+        args.target_batch_ms = 30.0 if args.search == "pruned" else 0.0
+    if not math.isfinite(args.target_batch_ms) or args.target_batch_ms < 0:
+        parser.error("--target-batch-ms must be finite and non-negative")
     if min(args.batches, args.replays, args.graph_gemms, args.cache_finalists) <= 0 or (
         args.max_trials is not None and args.max_trials <= 0
     ):
@@ -1201,7 +1261,7 @@ def _parse_args():
         )
         if args.search == "pruned":
             search_space = {
-                "policy": "pruned-v2",
+                "policy": "pruned-seeded-v2",
                 "axes": args.axes,
                 "cache_finalists": args.cache_finalists,
             }

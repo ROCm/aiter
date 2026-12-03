@@ -7,8 +7,8 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     cat <<'EOF'
 Usage: tune_qwen38_quark_mxfp4.sh [RESULTS_DIR] [TUNER_OPTIONS...]
 
-Sweep all six Qwen3.8-27B Quark MXFP4 projection shapes for every M from
-1 through 8192. Reuse RESULTS_DIR to resume CSVs from the same kernel
+Sweep all six Qwen3.8-27B Quark MXFP4 projection shapes at powers of two from
+M=1 through M=8192. Reuse RESULTS_DIR to resume CSVs from the same kernel
 revision. The default directory is ./qwen38-quark-mxfp4-word-major-tuning.
 Winner JSON files go under its configs/gfx1151/gemm/gemm_mxfp4_w4a16/ directory.
 
@@ -36,7 +36,7 @@ while read -r name n k; do
     printf '\nTuning %s (N=%s, K=%s)\n' "$name" "$n" "$k"
     if PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" \
         "${AITER_TUNING_PYTHON:-python3}" -m op_tests.tuners.tune_mxfp4_w4a16 \
-        --m 1-8192 "$@" --n "$n" --k "$k" \
+        --search pruned --cache-finalists 2 --m 1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192 "$@" --n "$n" --k "$k" \
         --csv "$results_dir/$name.csv" \
         --output "$config_dir/GEMM-MXFP4-W4A16-N=$n-K=$k.json"; then
         continue
