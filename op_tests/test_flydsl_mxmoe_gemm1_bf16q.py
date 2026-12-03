@@ -56,13 +56,12 @@ def _case(tokens, seed):
 
     def mx(rows, cols, gate_up):
         # Random FP4 codes; E8M0 scales 2^-9 .. 2^-5 keep the GEMM outputs finite.
-        q = torch.randint(0, 256, (E, rows, cols // 2), generator=g, device="cuda")
-        s = torch.randint(118, 123, (E * rows, cols // 32), generator=g, device="cuda")
-        w = moe_shuffle_weight(
-            q.to(torch.uint8).view(dtypes.fp4x2), experts_cnt=E, gate_up=gate_up
-        )
+        u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
+        q = torch.randint(0, 256, (E, rows, cols // 2), **u8)
+        s = torch.randint(118, 123, (E * rows, cols // 32), **u8)
+        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=E, gate_up=gate_up)
         w.is_shuffled = True
-        return w, moe_shuffle_scale(s.to(torch.uint8), E, gate_up=gate_up)
+        return w, moe_shuffle_scale(s, E, gate_up=gate_up)
 
     w1, w1_scale = mx(2 * INTER, HIDDEN, True)
     w2, w2_scale = mx(HIDDEN, INTER, False)
@@ -186,6 +185,40 @@ def test_unshuffle_inverts_shuffle_scale():
 
     scale = torch.randint(0, 256, (256, INTER // 32), dtype=torch.uint8)
     assert torch.equal(_unshuffle(shuffle_scale(scale)), scale)
+
+
+@_GFX950
+def test_fused_moe_launches_bf16q_gemm1(monkeypatch, tmp_path):
+    """A tuned _bf16q row makes fused_moe launch GEMM1 with bf16_act_quant; the AOT
+    warm-up compiles that kernel, so the runtime must not fall back to the plain one."""
+    import aiter.fused_moe as fm
+    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
+    from aiter.fused_moe import fused_moe
+
+    launch, seen = g1.flydsl_mxfp4_gemm1, []
+
+    def spy(**kw):
+        seen.append(kw["bf16_act_quant"])
+        return launch(**kw)
+
+    monkeypatch.setattr(g1, "flydsl_mxfp4_gemm1", spy)
+    tokens = 4096
+    case = _case(tokens, 0)
+    try:
+        for kn1, want in ((G1_BF16Q, True), (G1, False)):
+            _select_row(monkeypatch, tmp_path, tokens, kn1, G2)
+            seen.clear()
+            fused_moe(
+                **case,
+                activation=ActivationType.Swiglu,
+                quant_type=QuantType.per_1x32,
+                swiglu_limit=7.0,
+            )
+            torch.cuda.synchronize()
+            assert seen == [want], f"{kn1}: GEMM1 launches saw {seen}"
+    finally:
+        fm.AITER_CONFIGS.get_config_file.cache_clear()
+        fm.get_2stage_cfgs.cache_clear()
 
 
 @_GFX950
