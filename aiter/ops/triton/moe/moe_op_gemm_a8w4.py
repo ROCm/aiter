@@ -16,6 +16,12 @@ from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a8w4 import (
     _moe_gemm_a8w4_prefill as _moe_gemm_a8w4_prefill_gluon,
 )
 from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a8w4 import (
+    _moe_gemm_a8w4_prefill_omar as _moe_gemm_a8w4_prefill_omar_gluon,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a8w4 import (
+    _moe_gemm_a8w4_prefill_omar_persistent as _moe_gemm_a8w4_prefill_persistent_gluon,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a8w4 import (
     get_moe_a8w4_layouts,
 )
 from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import (
@@ -293,6 +299,240 @@ def get_gluon_a8w4_ctas_per_cga(m):
     return [1, num_ctas]
 
 
+def _omar_tail_split(routing_data, block_m, tail_block_m):
+    """Split the row-block list in two: blocks with more than block_m / 2 rows, and
+    the other blocks cut again into blocks of tail_block_m rows. Cached on the
+    routing data (the routing step should write these lists itself)."""
+    cached = getattr(routing_data, "_omar_tail_split", None)
+    if cached is not None and cached[0] == (block_m, tail_block_m):
+        return cached[1], cached[2]
+    pid_map = routing_data.expt_data.block_pid_map
+    hist = routing_data.expt_data.hist
+    pid_map = pid_map[pid_map >= 0]
+    expt = pid_map & 0xFFFF
+    blk = pid_map >> 16
+    rows = (hist[expt.long()] - blk * block_m).clamp(max=block_m)
+    is_tail = rows <= block_m // 2
+    main_map = pid_map[~is_tail].contiguous()
+    n_small = (rows[is_tail] + tail_block_m - 1) // tail_block_m
+    t_expt = torch.repeat_interleave(expt[is_tail], n_small)
+    t_blk = torch.repeat_interleave(blk[is_tail] * (block_m // tail_block_m), n_small)
+    first = torch.repeat_interleave(torch.cumsum(n_small, 0) - n_small, n_small)
+    t_blk = t_blk + torch.arange(t_blk.shape[0], device=t_blk.device) - first
+    tail_map = ((t_blk << 16) | t_expt).to(torch.int32).contiguous()
+    routing_data._omar_tail_split = ((block_m, tail_block_m), main_map, tail_map)
+    return main_map, tail_map
+
+
+# LDS of a compute unit on gfx1250, and the share left after layout padding and the
+# small buffers (scales, indices).
+_OMAR_LDS_BYTES = 327680
+_OMAR_LDS_USABLE = 0.92
+
+
+def _omar_auto_options(
+    config,
+    n_rows,
+    K,
+    n_expts,
+    has_gather,
+    has_x_scales,
+    mx_situ,
+    plain,
+    N=0,
+    resident_ok=False,
+    out_bytes=2,
+    n_blocks=0,
+):
+    """Options of the "omar" prefill kernel for one launch.
+
+    The row-group K loop with the chunked epilogue serves 128-row tiles of the gathered
+    MXFP8 + SiTU GEMM (GEMM1). It folds an expert's short last tile into the tile before
+    it when the mean row count per expert is close above a multiple of the tile, which is
+    where short last tiles are common. Other launches keep the split-K options only.
+    """
+    opts = {
+        "split_k_pipeline": False,
+        "direct_store": False,
+        "x_scale_resident": 0,
+        "unified_k_loop": False,
+        "gather_idx_lds": False,
+        "xg": 0,
+        "loop_epilogue": False,
+        "fold_tail": 0,
+        "persist_n": False,
+        "x_res": False,
+        "y_split": False,
+        "fold_res": 0,
+        "lpt_order": False,
+        "fuse_w_scales": False,
+        "fold_tdm_x": False,
+    }
+    block_m, block_k = config["block_m"], config["block_k"]
+    split_ok = (
+        block_k % 256 == 0 and config["num_ctas"] == 1 and config["num_warps"] >= 2
+    )
+    if not split_ok:
+        return opts
+    opts["split_k_pipeline"] = True
+    opts["direct_store"] = mx_situ and plain
+    if has_x_scales and K % block_k == 0:
+        opts["x_scale_resident"] = 1
+    # Short K, several N tiles, rows read in place (GEMM2): one workgroup per row block
+    # walks the N tiles with x resident in LDS, so x is read once and the next tile's
+    # weights load during the epilogue. The output tile goes out in two halves when a
+    # full-size store buffer does not fit next to x and the weight buffers.
+    block_n = config["block_n"]
+    k_tiles = K // block_k if block_k else 0
+    if (
+        resident_ok
+        and not has_gather
+        and not mx_situ
+        and opts["x_scale_resident"] == 1
+        and 2 <= k_tiles <= 4
+        and N > block_n
+        and config["num_buffers"] == 2
+        and config["xcd_swizzle"] == 1
+        # One workgroup per row block instead of one per (row block, N tile): with few
+        # row blocks per compute unit that leaves compute units idle. n_blocks is an
+        # upper bound, so also ask for enough rows to populate most experts
+        # (measured: 606 blocks 12% slower, 817 blocks 2.5% faster, 888 blocks 7% faster).
+        and n_blocks >= 3 * get_num_sms()
+        and n_rows >= 2 * n_expts
+    ):
+        budget = _OMAR_LDS_BYTES * _OMAR_LDS_USABLE
+        fixed = (
+            k_tiles * block_m * block_k + config["num_buffers"] * block_n * block_k // 2
+        )
+        y_tile = block_m * block_n * out_bytes
+        if fixed + y_tile <= budget or (
+            block_m % 2 == 0 and fixed + y_tile // 2 <= budget
+        ):
+            # Both w halves and the w scales of a K tile in one fused TDM op.
+            opts.update(
+                unified_k_loop=True,
+                persist_n=True,
+                x_res=True,
+                y_split=fixed + y_tile > budget,
+                fuse_w_scales=config["num_warps"] >= 4,
+            )
+            # Experts a few rows past a multiple of block_m: fold those rows into the block before them.
+            mean_rows = n_rows / max(n_expts, 1)
+            spread = mean_rows**0.5
+            over = mean_rows % block_m
+            fold = 16
+            pad_k = block_k + 16
+            lds_fold = (
+                k_tiles * (block_m + fold) * pad_k
+                + config["num_buffers"]
+                * (block_n * block_k // 2 + block_n * block_k // 32 + 256)
+                + block_m // 2 * (block_n + 8) * out_bytes
+                + k_tiles * (block_m + fold) * (block_k // 32) * 17 // 16
+            )
+            if (
+                opts["y_split"]
+                and block_m == 128
+                and lds_fold <= _OMAR_LDS_BYTES
+                and mean_rows > block_m - 2 * spread
+                and (over < fold + spread or over > block_m - 2 * spread)
+            ):
+                opts.update(
+                    xg=4,
+                    fold_res=fold,
+                    lpt_order=True,
+                    fold_tdm_x=opts["fuse_w_scales"],
+                )
+            return opts
+    row_groups = (
+        block_m >= 128
+        and block_m % 64 == 0
+        and has_gather
+        and mx_situ
+        and plain
+        and opts["x_scale_resident"] == 1
+    )
+    if not row_groups:
+        return opts
+    opts.update(unified_k_loop=True, gather_idx_lds=True, xg=4, loop_epilogue=True)
+    # Rows per expert are spread about sqrt(mean) around the mean. A fold of block_m / 4
+    # rows pays off when many experts land a few rows above a multiple of block_m.
+    mean_rows = n_rows / max(n_expts, 1)
+    spread = mean_rows**0.5
+    over = mean_rows % block_m
+    fold = block_m // 4
+    if mean_rows > block_m - 2 * spread and (
+        over < fold + spread or over > block_m - 2 * spread
+    ):
+        opts["fold_tail"] = fold
+    return opts
+
+
+def _omar_fold_map(routing_data, block_m, fold_tail):
+    """Row-block list without the blocks that the block before them folds in: an
+    expert's last block when it holds at most fold_tail rows and is not its first.
+    Cached on the routing data (the routing step should write this list itself)."""
+    cache = getattr(routing_data, "_omar_fold_maps", None)
+    if cache is None:
+        cache = {}
+        routing_data._omar_fold_maps = cache
+    if (block_m, fold_tail) in cache:
+        return cache[(block_m, fold_tail)]
+    pid_map = routing_data.expt_data.block_pid_map
+    hist = routing_data.expt_data.hist
+    pid_map = pid_map[pid_map >= 0]
+    blk = pid_map >> 16
+    rows = hist[(pid_map & 0xFFFF).long()] - blk * block_m
+    folded = (blk > 0) & (rows <= fold_tail)
+    fold_map = pid_map[~folded].contiguous()
+    cache[(block_m, fold_tail)] = fold_map
+    return fold_map
+
+
+def _omar_end_split_map(
+    routing_data, block_m, fold_res, lpt_order, grid_n, n_cu, parts
+):
+    """Row-block list (fold list, longest first if asked) whose last (n mod n_cu) blocks walk their
+    N tiles as parts separate pieces, after the whole blocks: (pid_map, first | end << 8). Cached.
+    """
+    key = (block_m, fold_res, lpt_order, grid_n, n_cu, parts)
+    cache = getattr(routing_data, "_omar_end_split_maps", None)
+    if cache is None:
+        cache = {}
+        routing_data._omar_end_split_maps = cache
+    if key in cache:
+        return cache[key]
+    blocks = _omar_fold_map(routing_data, block_m, fold_res)
+    if lpt_order:
+        blocks = _omar_lpt_map(routing_data, blocks, block_m, fold_res)
+    s = blocks.shape[0] % n_cu
+    whole, last = blocks[: blocks.shape[0] - s], blocks[blocks.shape[0] - s :]
+    bounds = [grid_n * i // parts for i in range(parts + 1)]
+    pid_map = torch.cat([whole] + [last] * parts).contiguous()
+    ranges = torch.cat(
+        [torch.full_like(whole, grid_n << 8)]
+        + [
+            torch.full_like(last, bounds[i] | (bounds[i + 1] << 8))
+            for i in range(parts)
+        ]
+    ).contiguous()
+    cache[key] = (pid_map, ranges)
+    return pid_map, ranges
+
+
+def _omar_lpt_map(routing_data, pid_map, block_m, fold):
+    """pid_map reordered longest first: blocks that fold rows, full blocks, blocks of at most
+    block_m / 2 rows (stable within each class). Cached on the routing data."""
+    cached = getattr(routing_data, "_omar_lpt_map", None)
+    if cached is not None and cached[0] == (block_m, fold, pid_map.data_ptr()):
+        return cached[1]
+    hist = routing_data.expt_data.hist
+    rows = hist[(pid_map & 0xFFFF).long()] - (pid_map >> 16) * block_m
+    cls = torch.where(rows > block_m, 0, torch.where(rows > block_m // 2, 1, 2))
+    lpt = pid_map[torch.sort(cls, stable=True).indices].contiguous()
+    routing_data._omar_lpt_map = ((block_m, fold, pid_map.data_ptr()), lpt)
+    return lpt
+
+
 def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
@@ -388,6 +628,93 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    # SiTU epilogue on interleaved (gate, up) pairs, instead of SwiGLU.
+    # Prefill gluon kernel only.
+    apply_situ: bool = False,
+    situ_beta: float = 1.0,
+    situ_linear_beta: float = 1.0,
+    # Load the activation scales with a TDM gather, also when the scale width
+    # allows the async-copy path.
+    x_scale_tdm: bool = False,
+    # Prefill kernel variant: "default" or "omar" (experimental copy). The
+    # "omar" variant reads up to block_m - 1 entries past the end of
+    # gather_indx, so the caller keeps them readable (routing() does).
+    prefill_variant: str = "default",
+    # "omar" only. Pick the "omar" options from the tile and the row count (see
+    # _omar_auto_options); options passed explicitly are then ignored.
+    omar_auto: bool = False,
+    # "omar" persist_n + x_res only: fold an expert's last 1..fold_res rows into the block before them.
+    fold_res: int = 0,
+    # "omar" fold_res only: launch the row blocks longest first (folding, full, then short blocks).
+    lpt_order: bool = False,
+    # "omar" fold_res + fuse_w_scales only: folded x rows by TDM instead of registers.
+    fold_tdm_x: bool = False,
+    # "omar" only. Gather with 16-bit token ids; None picks it when the token
+    # count fits (num_tokens <= 65535).
+    gather_idx16: bool | None = None,
+    # "omar" only. Load the x scales of the whole K range into LDS once per
+    # tile: 0 off, 1 before tile 0's loads, 2 after them.
+    x_scale_resident: int = 0,
+    # "omar" only. Load w and its scales with one fused TDM op per K tile.
+    fuse_w_scales: bool = False,
+    # "omar" only. Pipeline the LDS -> register loads in K halves.
+    split_k_pipeline: bool = False,
+    # "omar" only. MXFP8 output quantized per thread and stored straight to global.
+    direct_store: bool = False,
+    # "omar" only. Prefill kernel persistent along N: one workgroup per row block
+    # walks its N tiles, overlapping the next tile's first loads with the current
+    # tile's epilogue (split-K pipeline, direct stores, TDM x scales).
+    persistent: bool = False,
+    # "omar" only. SiTU with one reciprocal (3 exp2 + 1 rcp); not bit-identical.
+    fast_situ: bool = False,
+    # "omar" only, with split_k_pipeline. ds_load tile i+1 while tile i computes
+    # (a whole K tile of latency hiding instead of half). 1: register sets are
+    # copied each tile. 2: the K loop is unrolled by 2 so the sets swap roles.
+    split_prefetch2: int = 0,
+    # "omar" only, with split_k_pipeline. Static LDS slots and one barrier per K tile.
+    split_one_barrier: bool = False,
+    # "omar" only. Row blocks that hold at most block_m / 2 rows (the tail of an
+    # expert) run in a second launch with this smaller block_m. 0 = off.
+    tail_block_m: int = 0,
+    # "omar" only, with split_k_pipeline and 2 buffers. Issue the weight TDM loads
+    # of the first tiles before the gather indices are loaded.
+    w_first: bool = False,
+    # "omar" only. Fill the x tiles with async global-to-LDS copies of the gathered
+    # rows instead of a TDM gather. Needs K to be a multiple of block_k.
+    x_async_copy: bool = False,
+    # "omar" only. A row block whose expert has 1..fold_tail rows after it also
+    # computes those rows, and that last block is not launched. 0 = off.
+    fold_tail: int = 0,
+    # "omar" only, with split_k_pipeline. The last K tiles run inside the main loop
+    # instead of in unrolled copies of its body (smaller kernel).
+    unified_k_loop: bool = False,
+    # "omar" only. Keep the gather row indices in LDS instead of in registers.
+    gather_idx_lds: bool = False,
+    # "omar" only, SiTU + MXFP8 direct store. The epilogue runs as a loop over
+    # 16-row chunks staged in LDS (smaller kernel).
+    loop_epilogue: bool = False,
+    # "omar" only, with split_k_pipeline. Load x from global memory straight into
+    # registers instead of through a TDM gather and LDS.
+    x_direct: bool = False,
+    # "omar" only, with unified_k_loop. One workgroup per row block walks all its N
+    # tiles and requests the next N tile's first K tiles before each epilogue.
+    persist_n: bool = False,
+    # "omar" only, with persist_n and no gather. x of the whole K range stays in LDS
+    # (needs a short K: next_power_of_2(K / block_k) x tiles must fit).
+    x_res: bool = False,
+    # "omar" only, with persist_n: store the output tile in two half-size TDM stores.
+    y_split: bool = False,
+    # "omar" only, with unified_k_loop and x_scale_resident=1. K loop that loads x in
+    # 4 row groups, each just before its WMMAs. 0 = off, 4 = on.
+    xg: int = 0,
+    # "omar" only. K-loop scheduling hint: the LDS loads of a K half go out before
+    # the WMMAs of the half before it.
+    pin_loads: bool = False,
+    # "omar" only, with x_scale_resident=1. Request the first x tiles before the
+    # resident x-scale setup.
+    x_early: bool = False,
+    # Tile overrides for the tail launch: block_n, block_k, num_buffers, num_warps.
+    tail_config: dict | None = None,
 ):
     """
     Y[:, :] = 0.
@@ -439,6 +766,41 @@ def moe_gemm_a8w4(
     # compute optimization flags
     if use_gluon:
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
+        if (
+            prefill_variant == "omar"
+            and omar_auto
+            and gather_indx is None
+            and not out_mx_quant
+            and not apply_situ
+            and config["block_m"] <= 64
+            and config["block_n"] > 256
+            and N > 256
+        ):
+            # The resident path (see _omar_auto_options) of a tile of at most 64 rows
+            # runs faster with 256-wide N tiles: x is not re-read per N tile there, and
+            # shorter weight tiles keep the TDM busy (measured, T=2048: 147 -> 137 us).
+            # Only when that path will be taken; the stock kernel keeps its tuned tile.
+            trial = dict(config, block_n=256)
+            if _omar_auto_options(
+                trial,
+                M,
+                K,
+                routing_data.n_expts_tot,
+                has_gather=False,
+                has_x_scales=x_scales is not None,
+                mx_situ=False,
+                plain=False,
+                N=N,
+                resident_ok=(
+                    bias is None
+                    and x_static_scale is None
+                    and quant_static_scale is None
+                    and ep_scatter is None
+                ),
+                out_bytes=out_dtype.itemsize,
+                n_blocks=routing_data.n_blocks(M, trial["block_m"]),
+            )["persist_n"]:
+                config = trial
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
@@ -453,15 +815,23 @@ def moe_gemm_a8w4(
         mx_scale_block_k = config["block_k"] // 32
         ASYNC_COPY_MIN_SCALE_WIDTH = 8
         X_SCALE_TDM = (
-            mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH or K % config["block_k"] != 0
+            x_scale_tdm
+            or mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH
+            or K % config["block_k"] != 0
         )
+    assert not (apply_swiglu and apply_situ), "apply_swiglu and apply_situ exclude"
+    if apply_situ:
+        assert (
+            use_gluon and config["persistent_iters"] <= 1 and block_m != 16
+        ), "apply_situ needs the gluon prefill kernel"
+        assert config["split_k"] == 1, "apply_situ requires split_k == 1"
     if apply_swiglu and config["split_k"] > 1:
         apply_swiglu_matmul = False
         reduction_n_matmul = 1
         apply_swiglu_reduction = True
         reduction_n_reduction = 2
-    elif apply_swiglu:
-        apply_swiglu_matmul = True
+    elif apply_swiglu or apply_situ:
+        apply_swiglu_matmul = apply_swiglu
         reduction_n_matmul = 2
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
@@ -690,6 +1060,164 @@ def moe_gemm_a8w4(
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
         )
     elif use_gluon:
+        assert prefill_variant in ("default", "omar"), prefill_variant
+        is_omar = prefill_variant == "omar"
+        if is_omar and omar_auto:
+            auto = _omar_auto_options(
+                config,
+                M,
+                K,
+                routing_data.n_expts_tot,
+                has_gather=gather_indx is not None,
+                has_x_scales=x_scales is not None,
+                mx_situ=bool(out_mx_quant and apply_situ),
+                plain=(
+                    bias is None
+                    and gammas is None
+                    and x_static_scale is None
+                    and quant_static_scale is None
+                    and not fused_ep_scatter
+                ),
+                N=N,
+                resident_ok=(
+                    bias is None
+                    and x_static_scale is None
+                    and quant_static_scale is None
+                    and not fused_ep_scatter
+                    and not out_mx_quant
+                    and not apply_situ
+                ),
+                out_bytes=out_dtype.itemsize,
+                n_blocks=grid_m,
+            )
+            split_k_pipeline = auto["split_k_pipeline"]
+            direct_store = auto["direct_store"]
+            x_scale_resident = auto["x_scale_resident"]
+            unified_k_loop = auto["unified_k_loop"]
+            gather_idx_lds = auto["gather_idx_lds"]
+            xg = auto["xg"]
+            loop_epilogue = auto["loop_epilogue"]
+            fold_tail = auto["fold_tail"]
+            persist_n = auto["persist_n"]
+            x_res = auto["x_res"]
+            y_split = auto["y_split"]
+            fold_res = auto["fold_res"]
+            lpt_order = auto["lpt_order"]
+            fuse_w_scales = auto["fuse_w_scales"] or fuse_w_scales
+            fold_tdm_x = auto["fold_tdm_x"]
+            if fold_res:
+                # Keep the fold only where it drops at least 5% of the row blocks.
+                fmap_ = _omar_fold_map(routing_data, config["block_m"], fold_res)
+                n_valid = getattr(routing_data, "_omar_n_valid", None)
+                if n_valid is None:
+                    n_valid = int((expt_block_pid_map >= 0).sum())
+                    routing_data._omar_n_valid = n_valid
+                if n_valid - fmap_.shape[0] < 0.05 * n_valid:
+                    fold_res, lpt_order, xg = 0, False, 0
+            end_split = 0
+            # 128-row tiles only (measured: no gain or a loss with 64-row tiles).
+            if persist_n and config["block_m"] >= 128:
+                # The last dispatch round: its (n mod CUs) blocks go out as 2 (or 3) N pieces each.
+                n_launch = _omar_fold_map(
+                    routing_data, config["block_m"], fold_res
+                ).shape[0]
+                s_rem = n_launch % get_num_sms()
+                # Up to 4 rounds a half split fills the last round; deeper lists balance better in more pieces.
+                if s_rem == 0:
+                    end_split = 0
+                elif 2 * s_rem <= get_num_sms() and n_launch < 4 * get_num_sms():
+                    end_split = 2
+                else:
+                    end_split = max(3, min(7, n_launch // get_num_sms()))
+            if gather_indx is None and not persist_n:
+                # Rows read in place and no resident path: the split-K options alone
+                # measure the same as the stock kernel there (GEMM2: 305 vs 307 us) and
+                # the stock launch is cheaper on the host, so use it.
+                is_omar = False
+                split_k_pipeline = False
+                direct_store = False
+                x_scale_resident = 0
+                unified_k_loop = False
+        assert is_omar or (
+            not gather_idx16
+            and x_scale_resident == 0
+            and not fuse_w_scales
+            and not split_k_pipeline
+            and not direct_store
+            and not persistent
+            and not fast_situ
+            and not split_prefetch2
+            and not split_one_barrier
+            and not tail_block_m
+            and not w_first
+            and not x_async_copy
+            and not fold_tail
+            and not unified_k_loop
+            and not gather_idx_lds
+            and not loop_epilogue
+            and not x_direct
+            and not persist_n
+            and not x_early
+        ), "the gather_idx16 / x_scale_resident / fuse_w_scales / split_k_pipeline options need prefill_variant='omar'"
+        omar_idx16 = (
+            is_omar
+            and gather_indx is not None
+            and (num_tokens <= 65535 if gather_idx16 is None else gather_idx16)
+        )
+        assert not omar_idx16 or num_tokens <= 65535, "16-bit ids need <= 65535 tokens"
+        # Resident x scales copy whole K tiles of scales; an uneven last tile
+        # would read past the end of a scale row.
+        assert (
+            x_scale_resident == 0 or K % config["block_k"] == 0
+        ), "x_scale_resident needs K to be a multiple of block_k"
+        assert (
+            not x_async_copy or K % config["block_k"] == 0
+        ), "x_async_copy needs K to be a multiple of block_k"
+        omar_kwargs = {}
+        if is_omar:
+            omar_kwargs = {
+                "GATHER_IDX16": omar_idx16,
+                "X_SCALE_RESIDENT": x_scale_resident,
+                "FUSE_W_SCALES": fuse_w_scales,
+                "SPLIT_K_PIPELINE": split_k_pipeline,
+                "DIRECT_STORE": direct_store,
+                "FAST_SITU": fast_situ,
+                "SPLIT_PREFETCH2": int(split_prefetch2),
+                "SPLIT_ONE_BARRIER": split_one_barrier,
+                "W_FIRST": w_first,
+                "X_ASYNC_COPY": x_async_copy,
+                "UNIFIED_K_LOOP": unified_k_loop,
+                "GATHER_IDX_LDS": gather_idx_lds,
+                "LOOP_EPILOGUE": bool(loop_epilogue),
+                # loop_epilogue = True means 16-row chunks; an int gives the rows.
+                "LOOP_EPILOGUE_ROWS": (
+                    16 if loop_epilogue in (0, 1, True, False) else int(loop_epilogue)
+                ),
+                "X_DIRECT": x_direct,
+                "PERSIST_N": persist_n,
+                "X_RES": x_res,
+                # 0 = one store, 2 = two half-tile stores, 4 = four quarter-tile stores.
+                "Y_SPLIT": 2 if y_split is True else int(y_split),
+                "XG": int(xg),
+                "FOLD_RES": int(fold_res) if persist_n else 0,
+                "FOLD_TDM_X": bool(fold_tdm_x)
+                and bool(fold_res)
+                and bool(fuse_w_scales),
+                "PIN_LOADS": pin_loads,
+                "X_EARLY": x_early,
+                "P2_NUM_K_ITER": (
+                    triton.cdiv(K, config["block_k"])
+                    if (split_prefetch2 == 9 or split_one_barrier)
+                    else 0
+                ),
+                # Slot count of the resident x / x-scale buffers. Resident x is large,
+                # so it gets exactly one slot per K tile instead of a power of two.
+                "X_SCALE_KT_POW2": (
+                    triton.cdiv(K, config["block_k"])
+                    if x_res
+                    else triton.next_power_of_2(triton.cdiv(K, config["block_k"]))
+                ),
+            }
         layouts = get_moe_a8w4_layouts(
             num_warps=config["num_warps"],
             BLOCK_M=config["block_m"],
@@ -706,68 +1234,287 @@ def moe_gemm_a8w4(
             X_SCALE_TDM=X_SCALE_TDM,
             out_mx_quant=out_mx_quant,
             is_prefill=M >= 1024,
+            gather_idx16=omar_idx16,
         )
-        _moe_gemm_a8w4_prefill_gluon[(grid,)](
-            y_ptr,
-            stride_y_m,
-            stride_y_n,
-            x,
-            x.stride(0),
-            x.stride(1),
-            x_scales,
-            stride_x_mx_m,
-            stride_x_mx_k,
-            w,
-            w.stride(0),
-            w.stride(1),
-            w.stride(2),
-            w_scales,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            w_scales.stride(2),
-            x_static_scale,
-            quant_static_scale,
-            bias,
-            stride_bias,
-            gammas,
-            num_tokens,
-            N,
-            K,
-            gather_indx,
-            expt_hist,
-            expt_token_offs_raw,
-            expt_hist_sum,
-            expt_block_pid_map,
-            grid_m,
-            grid_n,
-            apply_swiglu_matmul,
-            alpha,
-            limit,
-            reduction_n_matmul,
-            swiglu_add_residual,
-            routing_data.n_expts_act,
-            config["block_m"],
-            config["block_n"],
-            config["block_k"],
-            XCD_SWIZZLE=config["xcd_swizzle"],
-            NUM_BUFFERS=config["num_buffers"],
-            SWIZZLE_MX_SCALE=swizzle_mx_scale,
-            PRESHUFFLED=preshuffled,
-            X_SCALE_TDM=X_SCALE_TDM,
-            CLAMP_BOUNDS=K % config["block_k"] != 0,
-            num_warps=config["num_warps"],
-            num_ctas=config["num_ctas"],
-            UPCAST_INDICES=should_upcast_indices(x, w, y_ptr),
-            waves_per_eu=config["waves_per_eu"],
-            YMxScale=y_scale,
-            stride_y_mx_m=stride_y_mx_m,
-            stride_y_mx_n=stride_y_mx_n,
-            HAS_MX_OUT=out_mx_quant,
-            DstRow=dst_row,
-            EP_SCATTER=fused_ep_scatter,
-            Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
-            **layouts,
-        )
+        if is_omar and persistent:
+            assert x_scales is not None and X_SCALE_TDM, "persistent needs TDM x scales"
+            assert bias is None and not fused_ep_scatter and config["split_k"] == 1
+            assert x_static_scale is None and quant_static_scale is None
+            # One workgroup per row block; it walks the block's grid_n N tiles.
+            _moe_gemm_a8w4_prefill_persistent_gluon[(grid_m,)](
+                y_ptr,
+                stride_y_m,
+                stride_y_n,
+                x,
+                x.stride(0),
+                x.stride(1),
+                x_scales,
+                stride_x_mx_m,
+                stride_x_mx_k,
+                w,
+                w.stride(0),
+                w.stride(1),
+                w.stride(2),
+                w_scales,
+                w_scales.stride(0),
+                w_scales.stride(1),
+                w_scales.stride(2),
+                gammas,
+                num_tokens,
+                N,
+                K,
+                gather_indx,
+                expt_hist,
+                expt_token_offs_raw,
+                expt_hist_sum,
+                expt_block_pid_map,
+                grid_n,
+                apply_swiglu_matmul,
+                alpha,
+                limit,
+                reduction_n_matmul,
+                swiglu_add_residual,
+                routing_data.n_expts_act,
+                config["block_m"],
+                config["block_n"],
+                config["block_k"],
+                NUM_BUFFERS=config["num_buffers"],
+                SWIZZLE_MX_SCALE=swizzle_mx_scale,
+                PRESHUFFLED=preshuffled,
+                CLAMP_BOUNDS=K % config["block_k"] != 0,
+                num_warps=config["num_warps"],
+                WMMA_LAYOUT=layouts["WMMA_LAYOUT"],
+                DOT_LAYOUT_X=layouts["DOT_LAYOUT_X"],
+                DOT_LAYOUT_W=layouts["DOT_LAYOUT_W"],
+                SHARED_LAYOUT_X=layouts["SHARED_LAYOUT_X"],
+                SHARED_LAYOUT_W=layouts["SHARED_LAYOUT_W"],
+                SHARED_LAYOUT_W_SCALES=layouts["SHARED_LAYOUT_W_SCALES"],
+                SHARED_LAYOUT_X_SCALES=layouts["SHARED_LAYOUT_X_SCALES"],
+                X_GATHER_IDX_LAYOUT=layouts["X_GATHER_IDX_LAYOUT"],
+                YMxScale=y_scale,
+                stride_y_mx_m=stride_y_mx_m,
+                stride_y_mx_n=stride_y_mx_n,
+                HAS_MX_OUT=out_mx_quant,
+                APPLY_SITU=apply_situ,
+                situ_beta=float(situ_beta),
+                situ_linear_beta=float(situ_linear_beta),
+                GATHER_IDX16=omar_idx16,
+                waves_per_eu=config["waves_per_eu"],
+            )
+        else:
+            prefill_kernel = (
+                _moe_gemm_a8w4_prefill_omar_gluon
+                if is_omar
+                else _moe_gemm_a8w4_prefill_gluon
+            )
+
+            def _launch_prefill(
+                cfg_, lay_, okw_, pid_map_, hist_sum_, gm_, nsplit_=None
+            ):
+                prefill_kernel[(gm_ * (1 if okw_.get("PERSIST_N") else grid_n),)](
+                    y_ptr,
+                    stride_y_m,
+                    stride_y_n,
+                    x,
+                    x.stride(0),
+                    x.stride(1),
+                    x_scales,
+                    stride_x_mx_m,
+                    stride_x_mx_k,
+                    w,
+                    w.stride(0),
+                    w.stride(1),
+                    w.stride(2),
+                    w_scales,
+                    w_scales.stride(0),
+                    w_scales.stride(1),
+                    w_scales.stride(2),
+                    x_static_scale,
+                    quant_static_scale,
+                    bias,
+                    stride_bias,
+                    gammas,
+                    num_tokens,
+                    N,
+                    K,
+                    gather_indx,
+                    expt_hist,
+                    expt_token_offs_raw,
+                    hist_sum_,
+                    pid_map_,
+                    gm_,
+                    grid_n,
+                    apply_swiglu_matmul,
+                    alpha,
+                    limit,
+                    reduction_n_matmul,
+                    swiglu_add_residual,
+                    routing_data.n_expts_act,
+                    cfg_["block_m"],
+                    cfg_["block_n"],
+                    cfg_["block_k"],
+                    XCD_SWIZZLE=cfg_["xcd_swizzle"],
+                    NUM_BUFFERS=cfg_["num_buffers"],
+                    SWIZZLE_MX_SCALE=swizzle_mx_scale,
+                    PRESHUFFLED=preshuffled,
+                    X_SCALE_TDM=X_SCALE_TDM,
+                    CLAMP_BOUNDS=K % cfg_["block_k"] != 0,
+                    num_warps=cfg_["num_warps"],
+                    num_ctas=cfg_["num_ctas"],
+                    UPCAST_INDICES=should_upcast_indices(x, w, y_ptr),
+                    waves_per_eu=cfg_["waves_per_eu"],
+                    YMxScale=y_scale,
+                    stride_y_mx_m=stride_y_mx_m,
+                    stride_y_mx_n=stride_y_mx_n,
+                    HAS_MX_OUT=out_mx_quant,
+                    DstRow=dst_row,
+                    EP_SCATTER=fused_ep_scatter,
+                    Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+                    APPLY_SITU=apply_situ,
+                    situ_beta=float(situ_beta),
+                    situ_linear_beta=float(situ_linear_beta),
+                    **({} if nsplit_ is None else {"NSplit": nsplit_}),
+                    **okw_,
+                    **lay_,
+                )
+
+            if is_omar and fold_tail:
+                assert gather_indx is not None and not fused_ep_scatter
+                fold_layouts = get_moe_a8w4_layouts(
+                    num_warps=config["num_warps"],
+                    BLOCK_M=fold_tail,
+                    BLOCK_N=config["block_n"],
+                    BLOCK_K=config["block_k"],
+                    ctas_per_cga=config["ctas_per_cga"],
+                    ACTIVATION_REDUCTION_N=reduction_n_matmul,
+                    PRESHUFFLED=preshuffled,
+                    SWIZZLE_MX_SCALE=swizzle_mx_scale,
+                    is_x_microscaled=x_scales is not None,
+                    has_quant_static_scale=quant_static_scale is not None,
+                    apply_swiglu=apply_swiglu_matmul,
+                    GatherIndx=gather_indx,
+                    X_SCALE_TDM=True,
+                    out_mx_quant=out_mx_quant,
+                    is_prefill=M >= 1024,
+                    gather_idx16=omar_idx16,
+                )
+                fold_okw = dict(
+                    omar_kwargs,
+                    FOLD_TAIL=fold_tail,
+                    T_SHARED_LAYOUT_X=fold_layouts["SHARED_LAYOUT_X"],
+                    T_SHARED_LAYOUT_X_SCALES=fold_layouts["SHARED_LAYOUT_X_SCALES"],
+                    T_X_GATHER_IDX_LAYOUT=fold_layouts["X_GATHER_IDX_LAYOUT"],
+                )
+                fold_map = _omar_fold_map(routing_data, config["block_m"], fold_tail)
+                if omar_auto:
+                    # Folded blocks cost ~1.25x a full one: launch them first (fills the last round).
+                    fold_map = _omar_lpt_map(
+                        routing_data, fold_map, config["block_m"], fold_tail
+                    )
+                _launch_prefill(
+                    config,
+                    layouts,
+                    fold_okw,
+                    fold_map,
+                    expt_hist_sum,
+                    fold_map.shape[0],
+                )
+            elif is_omar and tail_block_m:
+                assert gather_indx is not None and not fused_ep_scatter
+                assert config["block_m"] % tail_block_m == 0 and tail_block_m >= 32
+                main_map, tail_map = _omar_tail_split(
+                    routing_data, config["block_m"], tail_block_m
+                )
+                _launch_prefill(
+                    config,
+                    layouts,
+                    omar_kwargs,
+                    main_map,
+                    expt_hist_sum,
+                    main_map.shape[0],
+                )
+                if tail_map.shape[0] > 0:
+                    tail_cfg = dict(config, block_m=tail_block_m, **(tail_config or {}))
+                    tail_cfg["num_buffers"] = min(
+                        tail_cfg["num_buffers"], triton.cdiv(K, tail_cfg["block_k"])
+                    )
+                    assert N % tail_cfg["block_n"] == 0 and grid_n == triton.cdiv(
+                        N, tail_cfg["block_n"]
+                    ), "the tail launch must use the main launch's block_n"
+                    tail_okw = dict(
+                        omar_kwargs,
+                        X_SCALE_KT_POW2=triton.next_power_of_2(
+                            triton.cdiv(K, tail_cfg["block_k"])
+                        ),
+                    )
+                    tail_layouts = get_moe_a8w4_layouts(
+                        num_warps=tail_cfg["num_warps"],
+                        BLOCK_M=tail_cfg["block_m"],
+                        BLOCK_N=tail_cfg["block_n"],
+                        BLOCK_K=tail_cfg["block_k"],
+                        ctas_per_cga=tail_cfg["ctas_per_cga"],
+                        ACTIVATION_REDUCTION_N=reduction_n_matmul,
+                        PRESHUFFLED=preshuffled,
+                        SWIZZLE_MX_SCALE=swizzle_mx_scale,
+                        is_x_microscaled=x_scales is not None,
+                        has_quant_static_scale=quant_static_scale is not None,
+                        apply_swiglu=apply_swiglu_matmul,
+                        GatherIndx=gather_indx,
+                        X_SCALE_TDM=X_SCALE_TDM,
+                        out_mx_quant=out_mx_quant,
+                        is_prefill=M >= 1024,
+                        gather_idx16=omar_idx16,
+                    )
+                    _launch_prefill(
+                        tail_cfg,
+                        tail_layouts,
+                        tail_okw,
+                        tail_map,
+                        expt_hist_sum,
+                        tail_map.shape[0],
+                    )
+            elif is_omar and persist_n and omar_auto and end_split:
+                es_map, es_rng = _omar_end_split_map(
+                    routing_data,
+                    config["block_m"],
+                    fold_res,
+                    bool(lpt_order),
+                    grid_n,
+                    get_num_sms(),
+                    end_split,
+                )
+                _launch_prefill(
+                    config,
+                    layouts,
+                    omar_kwargs,
+                    es_map,
+                    expt_hist_sum,
+                    es_map.shape[0],
+                    es_rng,
+                )
+            elif is_omar and persist_n and fold_res:
+                fres_map = _omar_fold_map(routing_data, config["block_m"], fold_res)
+                if lpt_order:
+                    fres_map = _omar_lpt_map(
+                        routing_data, fres_map, config["block_m"], fold_res
+                    )
+                _launch_prefill(
+                    config,
+                    layouts,
+                    omar_kwargs,
+                    fres_map,
+                    expt_hist_sum,
+                    fres_map.shape[0],
+                )
+            else:
+                _launch_prefill(
+                    config,
+                    layouts,
+                    omar_kwargs,
+                    expt_block_pid_map,
+                    expt_hist_sum,
+                    grid_m,
+                )
     else:
         _moe_gemm_a8w4_triton[(grid,)](
             y,
