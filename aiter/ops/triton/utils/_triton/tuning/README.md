@@ -99,10 +99,10 @@ The plan prints the class. Each class narrows the space:
 | Memory bound | no NUM_BUFFERS 2 when one split has more than 3 K tiles and the same config with 3 or more buffers is also swept (a pinned NUM_BUFFERS, or a kernel variant that only allows 2 buffers, keeps it) | "shallow NUM_BUFFERS", after the other per-config rules |
 | Memory bound | 64 or more workgroups (`num_tiles`); a shape that cannot reach 64 keeps the configs with the most | "too few tiles", after all other rules |
 
-`num_tiles` counts the workgroups the wrapper launches: cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N), times
+`num_tiles` counts the workgroups that do work: cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N), times
 the CTAs of a cluster tile (`num_ctas` through `cta_split`, or `CTAS_M` x `CTAS_N` under gluon,
-where BLOCK_SIZE_M/N is one CTA's tile), times the split count the wrapper launches (`split_count`:
-the fp4 wrappers can lower NUM_KSPLIT), times B. The CU count comes from the device; the planner
+where BLOCK_SIZE_M/N is one CTA's tile), times the K splits that do work (`split_count`:
+`get_splitk` and `compute_splitk_params` can lower NUM_KSPLIT), times B. The CU count comes from the device; the planner
 uses `DEFAULT_CU_NUM` of the arch when it cannot read it.
 
 kpack is pinned outside gfx942: it changes the kernel only on gfx942.

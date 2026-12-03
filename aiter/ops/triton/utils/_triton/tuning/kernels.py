@@ -84,7 +84,7 @@ class KernelSpec:
     vector_tiles: bool = False
     # bits per element of A, B and C in HBM, for space.bound_class (None: bits and a 16-bit C)
     hbm_bits: tuple | None = None
-    # (config, K, backend) -> the split count the wrapper launches, for space.num_tiles
+    # (config, shape, backend) -> the K splits that do work in the wrapper, for space.num_tiles
     # (None: NUM_KSPLIT as given)
     split_count: Callable | None = None
 
@@ -214,21 +214,36 @@ def add_splitk_block_size(config, K):
     return config
 
 
-def fp4_split_count(config, K, backend):
-    """The triton fp4 wrappers lower NUM_KSPLIT with get_splitk (on the K bytes) before launch,
-    and use one split when BLOCK_SIZE_K covers K."""
+def fp4_split_count(config, shape, backend):
+    """The K splits that do work in the fp4 wrappers: one when BLOCK_SIZE_K covers K. Triton
+    lowers NUM_KSPLIT with get_splitk (on the K bytes). Gluon rounds the split size up to a
+    BLOCK_SIZE_K multiple and launches NUM_KSPLIT splits, so the last ones can get no K.
+    """
     from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import get_splitk
 
-    split_k, block_k, k_bytes = (
-        config.get("NUM_KSPLIT", 1),
-        config["BLOCK_SIZE_K"],
-        K // 2,
-    )
-    if block_k >= 2 * k_bytes:
+    split_k = config.get("NUM_KSPLIT", 1)
+    block_k = config["BLOCK_SIZE_K"]
+    k_bytes = shape["K"] // 2
+    if split_k == 1 or block_k >= 2 * k_bytes:
         return 1
-    if backend == "triton" and split_k > 1:
-        split_k = get_splitk(k_bytes, block_k, split_k)[2]
-    return split_k
+    if backend == "triton":
+        return get_splitk(k_bytes, block_k, split_k)[2]
+    splitk_block = cdiv(2 * cdiv(k_bytes, split_k), block_k) * block_k
+    return cdiv(2 * k_bytes, splitk_block)
+
+
+def splitk_params_count(config, shape, backend):
+    """NUM_KSPLIT after compute_splitk_params, which lowers it until BLOCK_SIZE_K fits a split."""
+    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
+
+    return compute_splitk_params(dict(config), shape["K"])["NUM_KSPLIT"]
+
+
+def triton_splitk_params_count(config, shape, backend):
+    """splitk_params_count on the triton path, the only one that calls compute_splitk_params."""
+    if backend != "triton":
+        return config.get("NUM_KSPLIT", 1)
+    return splitk_params_count(config, shape, backend)
 
 
 @kernel(
@@ -497,7 +512,7 @@ def gemm_a16w16_persistent(shape, backend):
     return call, (x, w, bias, y), should_skip
 
 
-@kernel("GEMM-A16W16-ATOMIC", backend_kwarg=False, hbm_bits=(16, 16, 32))
+@kernel("GEMM-A16W16-ATOMIC", backend_kwarg=False)
 def gemm_a16w16_atomic(shape, backend):
     import torch
 
@@ -686,7 +701,12 @@ def gemm_a16w4(shape, backend):
     return call, (x, w, w_scales, y), should_skip
 
 
-@kernel("GEMM-A8W8", bits=(8, 8), gluon_archs=("gfx950",))
+@kernel(
+    "GEMM-A8W8",
+    bits=(8, 8),
+    gluon_archs=("gfx950",),
+    split_count=triton_splitk_params_count,
+)
 def gemm_a8w8(shape, backend):
     import torch
 
@@ -723,7 +743,7 @@ def gemm_a8w8(shape, backend):
     return call, (x, w, x_scale, w_scale, y), None
 
 
-@kernel("GEMM-A8W8_PRESHUFFLED", bits=(8, 8))
+@kernel("GEMM-A8W8_PRESHUFFLED", bits=(8, 8), split_count=splitk_params_count)
 def gemm_a8w8_preshuffle(shape, backend):
     import torch
 
@@ -781,6 +801,7 @@ def gemm_a8w8_preshuffle(shape, backend):
     gluon_candidates={
         "num_stages": [2, 3, 4, 6]
     },  # gfx950 gluon reads it as NUM_STAGES, at least 2
+    split_count=splitk_params_count,
 )
 def gemm_a8w8_blockscale(shape, backend):
     import torch
@@ -838,6 +859,7 @@ def gemm_a8w8_blockscale(shape, backend):
         "gfx1250",
         "gfx1250-strict",
     ),
+    split_count=splitk_params_count,
 )
 def gemm_a8w8_blockscale_preshuffle(shape, backend):
     import torch
@@ -914,15 +936,20 @@ def gemm_a8wfp4(shape, backend):
         add_splitk_block_size(config, K)
         return gemm(x, w, y, x_scales, w_scales, dtype=torch.float16, config=config)
 
-    return call, (x, w, x_scales, w_scales, y), None
+    def should_skip(config):
+        if config.get("NUM_KSPLIT", 1) == 1:
+            return False
+        if M > 128:
+            return True  # the wrapper asserts one split
+        return M < config["BLOCK_SIZE_M"]  # the wrapper sets one split
+
+    return call, (x, w, x_scales, w_scales, y), should_skip
 
 
 @kernel(
     "GEMM-AFP4WFP4",
     bits=(4, 4),
     gluon_archs=("gfx950",),
-    # the gfx950 gluon kernel's scale and output layouts are fixed at 8 warps
-    gluon_candidates={"num_warps": [8]},
     split_count=fp4_split_count,
 )
 def gemm_afp4wfp4(shape, backend):
@@ -958,13 +985,8 @@ def gemm_afp4wfp4(shape, backend):
 
     def should_skip(config):
         if backend == "gluon":
-            # the gfx950 gluon kernel's linear layouts take one 256x256x256 tile only
-            tile = (
-                config["BLOCK_SIZE_M"],
-                config["BLOCK_SIZE_N"],
-                config["BLOCK_SIZE_K"],
-            )
-            return tile != (256, 256, 256)
+            # the gluon wrapper launches every split, also the ones that get no K
+            return fp4_split_count(config, shape, backend) < config["NUM_KSPLIT"]
         return (
             config["BLOCK_SIZE_K"] < 128
         )  # the triton wrapper raises it to 128 anyway
@@ -977,7 +999,6 @@ def gemm_afp4wfp4(shape, backend):
     bits=(16, 4),
     hbm_bits=(16, 4, 32),
     backend_kwarg=False,
-    split_count=fp4_split_count,
 )
 def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
     import torch
@@ -1005,7 +1026,11 @@ def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
         y.zero_()  # the kernel adds its split-K partials into y with atomics
         return gemm(x, w, w_scales, dtype=torch.float32, y=y, config=config)
 
-    return call, (x, w, w_scales, y), None
+    def should_skip(config):
+        # the atomic path gives every split the whole K, so only the first split does work
+        return config.get("NUM_KSPLIT", 1) > 1
+
+    return call, (x, w, w_scales, y), should_skip
 
 
 def mxfp4_cta_split(config):
@@ -1101,6 +1126,7 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
         "gfx1250",
         "gfx1250-strict",
     ),
+    split_count=triton_splitk_params_count,
 )
 def gemm_afp8wfp8_preshuffle(shape, backend):
     import torch
