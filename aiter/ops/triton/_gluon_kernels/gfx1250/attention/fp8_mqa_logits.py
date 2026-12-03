@@ -867,6 +867,23 @@ def _hs_rows(x, BM: gl.constexpr, SUM: gl.constexpr):
 
 
 @gluon.jit
+def _hs_rows_hl(x, BM: gl.constexpr):
+    """[NW, 16, N] head-sum output -> its hi and lo parts, each [NW * BM, N]."""
+    NW: gl.constexpr = x.shape[0]
+    N: gl.constexpr = x.shape[2]
+    HG: gl.constexpr = BM // 2
+    G: gl.constexpr = 4 // HG
+    x = gl.permute(gl.reshape(x, [NW, 2, G, HG, 2, N]), [0, 1, 3, 4, 5, 2])
+    for _ in gl.static_range(G.bit_length() - 1):
+        x, _odd = gl.split(gl.reshape(x, [NW, 2, HG, 2, N, x.shape[5] // 2, 2]))
+    x = gl.reshape(x, [NW, 2, HG, 2, N])
+    hi, lo = gl.split(gl.permute(x, [0, 1, 2, 4, 3]))
+    hi = gl.reshape(gl.permute(hi, [0, 2, 1, 3]), [NW * BM, N])
+    lo = gl.reshape(gl.permute(lo, [0, 2, 1, 3]), [NW * BM, N])
+    return hi, lo
+
+
+@gluon.jit
 def _epilogue(
     x,
     kvs,
@@ -937,6 +954,7 @@ _gluon_fp8_mqa_logits_rowsplit_kernel_repr = make_kernel_repr(
         "PACKED",
         "KEY_VEC",
         "K_EARLY",
+        "K_WIDE",
     ],
 )
 
@@ -960,6 +978,8 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
     stride_w_h: gl.int32,
     stride_logits_s: gl.int32,
     num_kv_splits: gl.int32,
+    split_num: gl.int32,  # a split takes split_num / split_den of the block's K tiles,
+    split_den: gl.int32,  # the last split the rest (1 / num_kv_splits: equal splits)
     BM: gl.constexpr,  # query rows per warp
     NUM_WARPS: gl.constexpr,  # warps along rows, all sharing every K tile
     BLOCK_KV: gl.constexpr,  # keys per TDM tile
@@ -971,6 +991,7 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
     PACKED: gl.constexpr = False,
     KEY_VEC: gl.constexpr = 1,  # keys interleaved over KEY_VEC steps, vector stores
     K_EARLY: gl.constexpr = False,  # load the next K sub-tile before this step's WMMA
+    K_WIDE: gl.constexpr = False,  # one TDM op per K tile: rows of KEY_VEC adjacent keys
 ):
     """32 x 128 logits: program (m, s) takes BM * NUM_WARPS rows, the s-th KV share."""
     H: gl.constexpr = 32
@@ -1006,6 +1027,12 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
     gl.static_assert(V == 1 or V == 2 or V == 4, "KEY_VEC")
     LAG: gl.constexpr = 2 if HEADSUM_MMA else 1  # steps from a WMMA to its store
     gl.static_assert(BLOCK_KV % GN == 0, "KEY_VEC * SUB_N must divide BLOCK_KV")
+    # wide K rows: LDS row j of a tile holds keys V j .. V j + V - 1, so one TDM op
+    # replaces V strided ones. The wrapper checks that the KV rows are contiguous and
+    # that V - 1 rows after the last key can be read.
+    WIDE: gl.constexpr = K_WIDE and V > 1
+    KT: gl.constexpr = 1 if WIDE else V  # K TDM ops per tile
+    KW: gl.constexpr = (V * D) if WIDE else D  # K bytes per LDS row
 
     # reversed row-block order: with causal rows the longest key ranges start first
     pid_m = gl.num_programs(0) - 1 - gl.program_id(0)
@@ -1033,7 +1060,7 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
     if V > 1:  # aligned vector stores: start at a multiple of KEY_ALIGN keys
         u_start = u_start // KEY_ALIGN * KEY_ALIGN
     n_tiles = gl.cdiv(u_end - u_start, BLOCK_KV)
-    tiles_per_split = gl.cdiv(n_tiles, num_kv_splits)
+    tiles_per_split = gl.cdiv(n_tiles * split_num, split_den)
     t_begin = pid_s * tiles_per_split
     n_my = gl.maximum(gl.minimum(t_begin + tiles_per_split, n_tiles) - t_begin, 0)
     kv0 = u_start + t_begin * BLOCK_KV  # first key of this program
@@ -1144,8 +1171,10 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
         head = (wl, out_sc)
 
         # TDM descriptors and the LDS ring; TDM fills zeros past seq_len_kv
+        # 16 bytes of padding per LDS row: the lanes of a sub-tile read adjacent rows
+        # on different banks (row stride 144 bytes, or 528 for a wide row of 4 keys)
         k_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-            [[D, 16]], [BLOCK_KV // V, D], [1, 0]
+            [[KW, 16]], [BLOCK_KV // V, KW], [1, 0]
         )
         s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
         s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -1156,48 +1185,58 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
             layout=s_sl,
         )
         k_smem = gl.allocate_shared_memory(
-            KV_ptr.type.element_ty, [NUM_BUFFERS * V, BLOCK_KV // V, D], layout=k_sl
+            KV_ptr.type.element_ty,
+            [NUM_BUFFERS * KT, BLOCK_KV // V, KW],
+            layout=k_sl,
         )
         s_smem = gl.allocate_shared_memory(
             gl.float32, [NUM_BUFFERS, BLOCK_KV], layout=s_sl
         )
-        k_descs = ()  # keys kv0 + V * j + t, for each residue t
-        for t in gl.static_range(V):
+        k_descs = ()  # keys kv0 + V * j + t, for each residue t (WIDE: all t in a row)
+        for t in gl.static_range(KT):
             k_descs = k_descs + (
                 gl.amd.gfx1250.tdm.make_tensor_descriptor(
                     base=KV_ptr + (kv0 + t).to(gl.int64) * stride_kv_s,
-                    shape=(gl.maximum(gl.cdiv(seq_len_kv - kv0 - t, V), 0), D),
+                    shape=(gl.maximum(gl.cdiv(seq_len_kv - kv0 - t, V), 0), KW),
                     strides=(V * stride_kv_s, 1),
-                    block_shape=(BLOCK_KV // V, D),
+                    block_shape=(BLOCK_KV // V, KW),
                     layout=k_sl,
                 ),
             )
         for b in gl.static_range(NUM_BUFFERS):
             for tv in gl.static_range(
-                V
-            ):  # tile b, keys V * j + tv, into slot V * b + tv
+                KT
+            ):  # tile b, keys V * j + tv, into slot KT * b + tv
                 gl.amd.gfx1250.tdm.async_load(
                     k_descs[tv],
                     [b * (BLOCK_KV // V), 0],
-                    k_smem.index(V * b + tv),
+                    k_smem.index(KT * b + tv),
                     pred=b < n_my,
                 )
             gl.amd.gfx1250.tdm.async_load(
                 s_desc, [b * BLOCK_KV], s_smem.index(b), pred=b < n_my
             )
-        # V + 1 TDM ops per tile: tile 0 has landed when (V + 1) (NUM_BUFFERS - 1) remain
-        TDM_OPS: gl.constexpr = V + 1
+        # KT + 1 TDM ops per tile: tile 0 has landed when (KT + 1) (NUM_BUFFERS - 1) remain
+        TDM_OPS: gl.constexpr = KT + 1
         gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
 
         kvs_l: gl.constexpr = gl.SliceLayout(0, RL)
         k_bcast = gl.zeros([NW, D, SUB_N], KV_ptr.type.element_ty, dot_b)
-        k_cur = k_smem.index(0).slice(0, SUB_N).permute([1, 0]).load(layout=k_l)
+        k_first = k_smem.index(0).slice(0, SUB_N)
+        if WIDE:
+            k_first = k_first.slice(0, D, 1)
+        k_cur = k_first.permute([1, 0]).load(layout=k_l)
         s_prev = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
         kvs_prev = gl.zeros([GN], gl.float32, kvs_l)
         kvs_g = kvs_prev  # V > 1: scales of the last group, loaded at its last step
         p0 = p_zero  # V > 1: logits of the current group's first V - 1 steps
         p1 = p_zero
         p2 = p_zero
+        # matrix-core head sum: p holds the hi parts, q the lo parts. hi + lo is one
+        # add per key group (an add per step pairs up across steps: moves and nops)
+        q0 = p_zero
+        q1 = p_zero
+        q2 = p_zero
         cb_prev = -(1 << 30)  # the first step's epilogue stores nothing
         # MMA path: one more stage (head-sum WMMA of step j - 1, store of step j - 2)
         if HEADSUM_MMA:
@@ -1230,20 +1269,27 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
                     kvs_cur = s_smem.index(buf).slice(sn // V * GN, GN).load(kvs_l)
                 if (sn + 1) * SUB_N < BLOCK_KV:
                     # step sn + 1: keys of residue (sn + 1) % V
-                    k_next = k_smem.index(buf * V + (sn + 1) % V)
-                    k_next = k_next.slice((sn + 1) // V * SUB_N, SUB_N)
+                    if WIDE:
+                        k_next = k_smem.index(buf)
+                        k_next = k_next.slice((sn + 1) // V * SUB_N, SUB_N)
+                        k_next = k_next.slice((sn + 1) % V * D, D, 1)
+                    else:
+                        k_next = k_smem.index(buf * V + (sn + 1) % V)
+                        k_next = k_next.slice((sn + 1) // V * SUB_N, SUB_N)
                     k_nx = k_next.permute([1, 0]).load(layout=k_l)
                 else:
                     # tile i + 1 landed: read it, refill this slot with tile i + NUM_BUFFERS
                     gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 2))
-                    k_next = k_smem.index((i + 1) % NUM_BUFFERS * V).slice(0, SUB_N)
+                    k_next = k_smem.index((i + 1) % NUM_BUFFERS * KT).slice(0, SUB_N)
+                    if WIDE:
+                        k_next = k_next.slice(0, D, 1)
                     k_nx = k_next.permute([1, 0]).load(layout=k_l)
                     nb = i + NUM_BUFFERS
-                    for tv in gl.static_range(V):
+                    for tv in gl.static_range(KT):
                         gl.amd.gfx1250.tdm.async_load(
                             k_descs[tv],
                             [nb * (BLOCK_KV // V), 0],
-                            k_smem.index(V * buf + tv),
+                            k_smem.index(KT * buf + tv),
                             pred=nb < n_my,
                         )
                     gl.amd.gfx1250.tdm.async_load(
@@ -1264,7 +1310,7 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
                     # head sums of step 8 i + sn - LAG, position pos of its group
                     if HEADSUM_MMA:
                         hs_cur = _head_sum_mma(s_prev, w_bd)
-                        fin = _hs_rows(hs_prev, BM, True)
+                        fin, fin_lo = _hs_rows_hl(hs_prev, BM)
                         cb_fin = cb_pp
                         hs_prev = hs_cur
                         cb_pp = cb_prev
@@ -1275,15 +1321,24 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
                         cb_fin = cb_prev
                     pos = (sn + 2 * V - LAG) % V
                     if pos == V - 1:
-                        red = _join_keys(p0, p1, p2, fin, V) * out_sc * kvs_g[None, :]
+                        red = _join_keys(p0, p1, p2, fin, V)
+                        if HEADSUM_MMA:
+                            red = red + _join_keys(q0, q1, q2, fin_lo, V)
+                        red = red * out_sc * kvs_g[None, :]
                         cb_g = cb_fin - (V - 1) * SUB_N
                         _store(red, cb_g, dst, STORE, tile_base, (sn + 2 - LAG) * SUB_N)
                     elif pos == 0:
                         p0 = fin
+                        if HEADSUM_MMA:
+                            q0 = fin_lo
                     elif pos == 1:
                         p1 = fin
+                        if HEADSUM_MMA:
+                            q1 = fin_lo
                     else:
                         p2 = fin
+                        if HEADSUM_MMA:
+                            q2 = fin_lo
                     # the group's scales, after the store above (which uses the last ones)
                     if sn % V == V - 1:
                         kvs_g = kvs_cur
@@ -1330,11 +1385,13 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
                 cb_prev = i * BLOCK_KV + sn * SUB_N
         gl.amd.hint.sched_barrier()
         if V > 1 and HEADSUM_MMA:  # the last group: steps at t = V - 2 and V - 1
-            p_m = _hs_rows(hs_prev, BM, True)
-            p_l = _hs_rows(_head_sum_mma(s_prev, w_bd), BM, True)
+            p_m, q_m = _hs_rows_hl(hs_prev, BM)
+            p_l, q_l = _hs_rows_hl(_head_sum_mma(s_prev, w_bd), BM)
             if V == 2:
                 p0 = p_m
-            red = _join_keys(p0, p1, p_m, p_l, V) * out_sc * kvs_g[None, :]
+                q0 = q_m
+            red = _join_keys(p0, p1, p_m, p_l, V) + _join_keys(q0, q1, q_m, q_l, V)
+            red = red * out_sc * kvs_g[None, :]
             _store(red, cb_prev - (V - 1) * SUB_N, dst, STORE)
         elif V > 1:  # the last step, t = V - 1
             p_l = _head_sum_fp32(gl.reshape(s_prev, [ROWS * H, SUB_N]), wl, ROWS, SUB_N)
