@@ -387,6 +387,14 @@ def _i32(vec):
     return vec.bitcast(fx.Int32)[0]
 
 
+def add_f16(a, b):
+    """Packed fp16 ``a + b`` of two atoms -- the codec's own FP16 add."""
+    return fx.Vector.from_elements(
+        [_i32(_f16x2(a[i]) + _f16x2(b[i])) for i in range_constexpr(4)],
+        fx.Int32,
+    )
+
+
 def _splat_f16x2(x):
     return fx.Vector.filled(2, x, fx.Float16)
 

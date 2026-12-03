@@ -12,7 +12,8 @@ policy records are in ``aiter.ops.flydsl.allreduce_policy``.
 import logging
 
 import flydsl.expr as fx
-from flydsl.expr import gpu, rocdl
+from flydsl.compiler.ast_rewriter import ASTRewriter
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 logger = logging.getLogger("aiter")
@@ -162,6 +163,97 @@ def fanout_quad(quad_id, n_push, width, sector_fastest):
     return n_quads, safe // fx.Int32(width), safe % fx.Int32(width)
 
 
+def push_base(peers, push_ranks, j):
+    """Inbox base of destination *j*, a lane-varying index into *push_ranks*,
+    the ranks a fanout pushes to; *peers* holds every rank's inbox base."""
+    base = peers[push_ranks[0]]
+    for i in range_constexpr(1, len(push_ranks)):
+        base = (j == fx.Int32(i)).select(peers[push_ranks[i]], base)
+    return base
+
+
+@ASTRewriter.transform
+def fanout_striped(
+    stripes,
+    n_rows,
+    push_ranks,
+    peers,
+    sector_fastest,
+    quad_id,
+    lane_in_quad,
+    lds_ptr,
+    wire_i32,
+    policy,
+):
+    """NT-store staged rank-tiles from LDS into the inbox of every rank of
+    *push_ranks*, at the same offsets in each.
+
+    For destination ``j``, rank-tile ``k`` of *n_rows* and the i32 ``vec_idx``
+    inside the rank-tile, ``lds_ptr(j, k, vec_idx)`` is the LDS address the
+    16 B come from and ``wire_i32(k, vec_idx)`` the inbox i32 offset they go
+    to. *stripes* (``fanout_stripes``) cover the rank-tile in lockstep: at
+    the default block INT4 is 8+8+2 (16 nibble sectors, then the 2-sector
+    scale tail) and fp16 is eight full stripes.
+
+    One quad per (destination, sector) of a stripe; leftover quads sit idle.
+    Which axis runs fastest across consecutive quads is a fabric question:
+
+    * *sector_fastest*: consecutive quads target consecutive peers of one
+      sector, so a single store instruction hits every GPU -- ideal on xGMI,
+      whose native packet is exactly the 64 B a quad writes.
+    * otherwise: consecutive quads walk the sectors of one peer, giving each
+      destination a ``64 * width`` B contiguous run -- ideal on PCIe.
+    """
+    n_push = len(push_ranks)
+    for k in range_constexpr(n_rows):
+        for sector_base, width in stripes:
+            n_quads, j, sector_in_stripe = fanout_quad(
+                quad_id, n_push, width, sector_fastest
+            )
+            sector = fx.Int32(sector_base) + sector_in_stripe
+            if quad_id < n_quads:
+                vec_idx = sector * fx.Int32(16) + lane_in_quad * fx.Int32(4)
+                # 4xi32 NT vector cannot go through an i32 pack view.
+                v4 = fx.ptr_load(
+                    lds_ptr(j, k, vec_idx),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+                byte_off = _i32_to_bytes(wire_i32(k, vec_idx))
+                _store_v4i32_peer(
+                    push_base(peers, push_ranks, j) + byte_off, v4, policy
+                )
+
+
+@ASTRewriter.transform
+def fanout_contiguous(
+    n_sectors, quad_id, quads_per_block, flat_i32, smem_ptr, dest_base, slot_i32, policy
+):
+    """NT-store *n_sectors* 64 B sectors of staged rank-tiles from LDS at
+    *smem_ptr* into one destination's inbox at *dest_base*, as a single
+    contiguous run from the i32 offset ``slot_i32()``, in address order.
+
+    One quad per sector, in rounds of *quads_per_block*; quads past the
+    sector count do not store. ``flat_i32(rnd, s)()`` is the i32 offset of
+    this lane's 16 B in round *rnd*, where its quad holds sector *s*:
+    ``flat_i32`` runs on every lane and the function it returns only on the
+    lanes that store, so a caller that has to keep an idle quad's arithmetic
+    in range does that part in ``flat_i32``. The same offset addresses LDS and
+    the wire, because the LDS rows and the wire rank-tiles of a codec share a
+    row stride.
+    """
+    for rnd in range_constexpr(-(-n_sectors // quads_per_block)):
+        s = quad_id + fx.Int32(rnd * quads_per_block)
+        flat_of = flat_i32(rnd, s)
+        if s < fx.Int32(n_sectors):
+            flat = flat_of()
+            v4 = fx.ptr_load(
+                smem_ptr + flat,
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+            byte_off = _i32_to_bytes(slot_i32() + flat)
+            _store_v4i32_peer(dest_base + byte_off, v4, policy)
+
+
 def _to_sgpr_i64(addr):
     """Copy a wave-uniform i64 from vector to scalar registers."""
     return fx.Int64(rocdl.readfirstlane(T.i64, as_ir_value(addr)))
@@ -259,6 +351,21 @@ def _lds_free():
     pack cannot overwrite rows that a push still reads."""
     rocdl.s_waitcnt(lgkmcnt=0)
     gpu.barrier()
+
+
+@ASTRewriter.transform
+def lds_write_packet(pack, codec, row, words, scale, is_leader, tid, scale_slot):
+    """Stage one packet of *codec* into *row* of the LDS view *pack*: each
+    plane word this thread owns (``codec.plane_slots``), and the scale word
+    from the scale slot's leader."""
+    for (off, pred), word in zip(codec.plane_slots(tid), words):
+        if pred:
+            fx.memref_store(word, pack, (row, off))
+    if const_expr(codec.has_scale):  # noqa: SIM102
+        if is_leader:
+            fx.memref_store(
+                scale, pack, (row, fx.Int32(codec.scale_i32_off) + scale_slot)
+            )
 
 
 def _buffer_ptr(addr_i64, elem_ty, alignment, num_records_bytes=None):

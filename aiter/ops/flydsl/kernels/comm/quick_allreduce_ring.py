@@ -83,7 +83,8 @@ from .transport import (
     _load_flag,
     _release_inbox,
     _store_flag_peer,
-    _store_v4i32_peer,
+    fanout_contiguous,
+    lds_write_packet,
     make_pack_storage,
 )
 
@@ -246,8 +247,6 @@ def make_quick_allreduce_ring_kernel(
     # Each slot has only one writer, the ring predecessor. For this reason, the
     # inbox has no sender axis and the design does not need atomics. PCIe has
     # no peer atomics.
-    total_sectors = [rank_atoms * c.n_sectors for c in step_codec]
-    fanout_rounds = [-(-t // quads_per_block) for t in total_sectors]
 
     # One staging buffer, with the size for the larger of the two codecs. It
     # has only ``rank_atoms`` rows, because a ring step stages the packet for
@@ -376,18 +375,16 @@ def make_quick_allreduce_ring_kernel(
 
         def _lds_write_packet(codec, j, words, scale_word, is_leader):
             """Stage one packet of *codec* into the row this hop will send."""
-            pack = pack_views[codec.name]
-            row = fx.Int32(j)
-            for (off, pred), word in zip(codec.plane_slots(tid), words):
-                if pred:
-                    fx.memref_store(word, pack, (row, off))
-            if const_expr(codec.has_scale):  # noqa: SIM102
-                if is_leader:
-                    fx.memref_store(
-                        scale_word,
-                        pack,
-                        (row, fx.Int32(codec.scale_i32_off) + scale_slot),
-                    )
+            lds_write_packet(
+                pack_views[codec.name],
+                codec,
+                fx.Int32(j),
+                words,
+                scale_word,
+                is_leader,
+                tid,
+                scale_slot,
+            )
 
         def _recv_raw(codec, step, sub, j):
             """This rank's inbox slot for *step*, exactly as the predecessor wrote it.
@@ -461,31 +458,32 @@ def make_quick_allreduce_ring_kernel(
             """
             codec = step_codec[step]
             n_sectors = codec.n_sectors
-            n_total = total_sectors[step]
-            for rnd in range_constexpr(fanout_rounds[step]):
-                s = quad_id + fx.Int32(rnd * quads_per_block)
-                in_range = s < fx.Int32(n_total)
-                safe = in_range.select(s, fx.Int32(0))
+            n_total = rank_atoms * n_sectors
+
+            def _flat_i32(rnd, s):
                 # Flat sector id -> (rank-atom, sector), then -> i32 offset. Both
                 # by arithmetic, for the same reason as _slot_i32: at TP8
                 # rank_atoms is 1, and a unit mode in a layout does not survive
-                # coalescing intact. The same offset addresses LDS and the
-                # wire, because this codec's LDS view and its wire rank-tiles
-                # share a row stride.
+                # coalescing intact.
+                safe = (s < fx.Int32(n_total)).select(s, fx.Int32(0))
                 j = safe // fx.Int32(n_sectors)
                 sector = safe % fx.Int32(n_sectors)
-                if s < fx.Int32(n_total):
-                    flat = (
-                        j * fx.Int32(codec.rank_tile_i32)
-                        + sector * fx.Int32(16)
-                        + lane_in_quad * fx.Int32(4)
-                    )
-                    v4 = fx.ptr_load(
-                        smem_ptr + flat,
-                        result_type=fx.Vector.make_type(4, fx.Int32),
-                    )
-                    byte_off = _i32_to_bytes(_slot_i32(step, sub, buf) + flat)
-                    _store_v4i32_peer(next_base + byte_off, v4, payload_policy)
+                return lambda: (
+                    j * fx.Int32(codec.rank_tile_i32)
+                    + sector * fx.Int32(16)
+                    + lane_in_quad * fx.Int32(4)
+                )
+
+            fanout_contiguous(
+                n_total,
+                quad_id,
+                quads_per_block,
+                _flat_i32,
+                smem_ptr,
+                next_base,
+                lambda: _slot_i32(step, sub, buf),
+                payload_policy,
+            )
 
         def _publish(step, color):
             """Drain the payload, make it visible, then colour the slot tail.

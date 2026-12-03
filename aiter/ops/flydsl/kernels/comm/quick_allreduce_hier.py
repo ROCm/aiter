@@ -106,9 +106,8 @@ from .quick_allreduce_codec import (
     _codec_dequant,
     _codec_load,
     _codec_quant,
-    _f16x2,
-    _i32,
     _scale_from_word,
+    add_f16,
     codecs_for_block,
     is_scale_leader,
     lamport_safe_plane_words,
@@ -143,10 +142,12 @@ from .transport import (
     _load_flag,
     _release_inbox,
     _store_flag_peer,
-    _store_v4i32_peer,
-    fanout_quad,
+    fanout_contiguous,
+    fanout_striped,
     fanout_stripes,
+    lds_write_packet,
     make_pack_storage,
+    push_base,
 )
 
 # The one 64 B handshake sector at the tail of every slot, in i32.
@@ -428,11 +429,7 @@ def make_quick_allreduce_hier_kernel(
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
         def _push_base(j):
-            """Inbox base of local destination *j*, a lane-varying index."""
-            base = peers[push_ranks[0]]
-            for i in range_constexpr(1, n_push):
-                base = (j == fx.Int32(i)).select(peers[push_ranks[i]], base)
-            return base
+            return push_base(peers, push_ranks, j)
 
         # Slot layouts: (buffer, block, member, sub-tile) -> i32 offset, as the
         # mesh's ``wire_slot_layout``. The member is the source local index on
@@ -466,15 +463,9 @@ def make_quick_allreduce_hier_kernel(
             return _slot_off(x_base, x_layout, parity, grp, sub)
 
         def _lds_write_packet(c, row, words, scale, is_leader):
-            pack = packs[c.name]
-            for (off, pred), word in zip(c.plane_slots(tid), words):
-                if pred:
-                    fx.memref_store(word, pack, (row, off))
-            if const_expr(c.has_scale):  # noqa: SIM102
-                if is_leader:
-                    fx.memref_store(
-                        scale, pack, (row, fx.Int32(c.scale_i32_off) + scale_slot)
-                    )
+            lds_write_packet(
+                packs[c.name], c, row, words, scale, is_leader, tid, scale_slot
+            )
 
         def _recv_raw(c, base):
             """One packet of codec *c* from our inbox at i32 offset *base*,
@@ -492,46 +483,40 @@ def make_quick_allreduce_hier_kernel(
 
         def _fanout_local(c, slot_i32):
             """NT-store the staged rank-tiles from LDS into every local
-            destination's inbox, at the same *slot_i32* in each.
+            destination's inbox, at the same *slot_i32* in each
+            (``fanout_striped``): pack row ``j * rank_atoms + k`` goes to
+            ``push_ranks[j]`` as rank-tile ``k`` of the slot."""
 
-            Pack row ``j * rank_atoms + k`` goes to ``push_ranks[j]``, as
-            rank-tile ``k`` of the slot. One quad per (destination, sector) of
-            a stripe, as in the mesh.
-            """
-            width_max = min(8, quads_per_block // n_push)
-            stripes = fanout_stripes(c.n_sectors, width_max)
-            for k in range_constexpr(rank_atoms):
-                for sector_base, width in stripes:
-                    n_quads, j, sector_in_stripe = fanout_quad(
-                        quad_id, n_push, width, sector_fastest
-                    )
-                    sector = fx.Int32(sector_base) + sector_in_stripe
-                    if quad_id < n_quads:
-                        vec_idx = sector * fx.Int32(16) + lane_in_quad * fx.Int32(4)
-                        row = j * fx.Int32(rank_atoms) + fx.Int32(k)
-                        v4 = fx.ptr_load(
-                            smem_ptr + row * fx.Int32(c.rank_tile_i32) + vec_idx,
-                            result_type=fx.Vector.make_type(4, fx.Int32),
-                        )
-                        byte_off = _i32_to_bytes(
-                            slot_i32 + fx.Int32(k * c.rank_tile_i32) + vec_idx
-                        )
-                        _store_v4i32_peer(_push_base(j) + byte_off, v4, payload_policy)
+            def _lds_ptr(j, k, vec_idx):
+                row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                return smem_ptr + row * fx.Int32(c.rank_tile_i32) + vec_idx
+
+            fanout_striped(
+                fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push)),
+                rank_atoms,
+                push_ranks,
+                peers,
+                sector_fastest,
+                quad_id,
+                lane_in_quad,
+                _lds_ptr,
+                lambda k, vec_idx: (slot_i32 + fx.Int32(k * c.rank_tile_i32) + vec_idx),
+                payload_policy,
+            )
 
         def _store_rows(c, dest_base, slot_i32):
             """Store pack rows ``0..rank_atoms-1`` of codec *c* to one
-            destination as a single contiguous run, sectors in address order."""
-            n_total = rank_atoms * c.n_sectors
-            for rnd in range_constexpr(-(-n_total // quads_per_block)):
-                s = quad_id + fx.Int32(rnd * quads_per_block)
-                if s < fx.Int32(n_total):
-                    flat = (tid + fx.Int32(rnd * block)) * fx.Int32(4)
-                    v4 = fx.ptr_load(
-                        smem_ptr + flat,
-                        result_type=fx.Vector.make_type(4, fx.Int32),
-                    )
-                    byte_off = _i32_to_bytes(slot_i32 + flat)
-                    _store_v4i32_peer(dest_base + byte_off, v4, payload_policy)
+            destination as a single contiguous run (``fanout_contiguous``)."""
+            fanout_contiguous(
+                rank_atoms * c.n_sectors,
+                quad_id,
+                quads_per_block,
+                lambda rnd, s: lambda: (tid + fx.Int32(rnd * block)) * fx.Int32(4),
+                smem_ptr,
+                dest_base,
+                lambda: slot_i32,
+                payload_policy,
+            )
 
         def _drain():
             """Every wave's stores retired and, on a cacheable inbox, written
@@ -597,13 +582,6 @@ def make_quick_allreduce_hier_kernel(
 
         def _own_share(tile, k):
             return _load_atom(tile, li * rank_atoms + k)
-
-        def _add_f16(a, b):
-            """Packed fp16 ``a + b`` of two atoms."""
-            return fx.Vector.from_elements(
-                [_i32(_f16x2(a[i]) + _f16x2(b[i])) for i in range_constexpr(4)],
-                fx.Int32,
-            )
 
         def _rs_mesh(i, n_this, color):
             """Lap 1 on the mesh: quantize each local peer's chunk and push
@@ -695,7 +673,7 @@ def make_quick_allreduce_hier_kernel(
                         if const_expr(acc is None):
                             acc = own
                         else:
-                            acc = _add_f16(own, acc)
+                            acc = add_f16(own, acc)
                     else:
                         words, scale = _packet(m)
                         acc = _codec_dequant(rs, words, scale, tid, acc)
