@@ -58,7 +58,10 @@ python cguo/bench_batch_prefill.py --suite acc      # 只跑精度（20 个用�
 python cguo/bench_batch_prefill.py --suite perf     # 只跑性能（15 个形状）
 python cguo/bench_batch_prefill.py -b 8 -q 512 -k 4096 --hq 32 --hk 8 -d 128 --causal 1
 python cguo/bench_batch_prefill.py ... --no-ref     # 大形状跳过 fp32 参考
-python cguo/bench_batch_prefill.py --suite perf --csv cguo/perf_log.csv --tag v2-xxx   # 追加记录，跟踪每轮优化
+python cguo/bench_batch_prefill.py --suite perf --csv cguo/perf_log.csv --tag v3-xxx   # 追加记录，跟踪每轮优化
+# A/B 对比旧版本：取出某个 commit 的 kernel，放到挂载路径下再测
+git show <commit>:cguo/bp_naive.py > ../bp_variants/bp_old.py
+python cguo/bench_batch_prefill.py --suite perf --fly-module ../bp_variants/bp_old.py
 pytest cguo/test_bp_naive.py -q                     # 精度回归
 python cguo/debug_ck_page16.py                      # CK page16 问题复现
 ```
@@ -75,20 +78,21 @@ python cguo/debug_ck_page16.py                      # CK page16 问题复现
 - `*_bad`：超出容差的元素百分比。容差和 `op_tests/test_batch_prefill.py` 一致：bf16 为 rtol 2e-2 / atol 1e-2，fp16 为 1e-3 / 1e-3。
 - `fly_vs_ck_max`：FlyDSL 和 CK 输出的最大差异。
 - `ck_ok` / `fly_ok`：分别表示没有元素超出容差。`fly_ok` 还要求：在 CK 自身正确时，FlyDSL 的最大误差不超过 CK 的 2 倍加 4e-3。
-- `ck_us`：CK fmha 主 kernel 的设备时间，由 torch profiler 统计，warm cache。
+- `ck_us`：CK fmha 主 kernel 的设备时间，由 torch profiler 统计，warm cache。每个形状测 3 组、每组 `--iters` 次，取最快的一组，减少偶发干扰。
 - `ck_call_us`：整个 `mha_batch_prefill_func` 调用的设备时间，比 `ck_us` 多出约 28 µs，来自 wrapper 启动的 7 个 torch 小 kernel。
 - `fly_us`：FlyDSL kernel 的设备时间。
 - TFLOPS 按 causal 实际计算的 (q, k) 对数计算。
 
-## 4. kernel 设计（`bp_naive.py`，当前为 v1）
+## 4. kernel 设计（`bp_naive.py`，当前为 v2）
 
 - **划分**：grid 是 `(ceil(max_seqlen_q / 64), Hq, batch)`。一个 workgroup 有 4 个 wave，负责某个 (batch, head) 的 64 行 Q，每个 wave 16 行。GQA 下 `kv_head = head // (Hq / Hk)`。
 - **MFMA**：使用 gfx950 的 `v_mfma_f32_16x16x32_{bf16,f16}`（`MFMA_K=32`）。每个 lane 提供 8 个 A/B 元素（`LANE_K=8`），第 `g = l/16` 组 lane 持有 k 方向的 `8g + [0..7]`。累加器是 4 个 fp32，布局和 16x16x16 相同：lane `l` 持有第 `4g + [0..3]` 行、第 `l%16` 列。
 - **Q**：常驻寄存器。lane `l` 持有第 `l % 16` 行 Q 中、列 `ks*32 + 8g + [0..7]` 的元素，D=128 时共 4 个 16 字节向量。
 - **K/V**：每轮处理 64 个 key。256 个线程每人发 4 次 16 字节的 load，经页表 gather 进 LDS（行 stride 为 `D + 8`）。超出 `kv_len` 的行填 0。一轮有两次 barrier。
 - **QK**：计算 `Sᵀ = K·Qᵀ`。A 操作数取 K 的 8 个连续元素（一次 `ds_read_b128`），B 操作数取 Q。结果中 lane `l` 持有第 `l % 16` 行 Q 对 key `j*16 + 4g + [0..3]` 的分数。
-- **PV**：计算 `Oᵀ = Vᵀ·Pᵀ`。每条 MFMA 规约 32 个 key，由两个 16-key 子块拼成。第 c 步里，lane 组 g 的第 `s*4 + r` 个操作数位置对应 key `c*32 + s*16 + 4g + r`，这正是 Sᵀ 累加器的顺序，所以 P 在寄存器里直接转成 bf16 即可，不需要重排。Vᵀ 必须按同样的 key 顺序读取，目前是每条 MFMA 做 8 次标量 LDS 读。
-- **每轮指令数**（D=128，从 ISA 统计）：32 条 MFMA（QK 16 + PV 16）、16 次 `ds_read_b128`（K）、128 次 `ds_read_u16`（V）、8 次 `ds_write_b128`。VGPR 90 个。
+- **PV**：计算 `Oᵀ = Vᵀ·Pᵀ`。每条 MFMA 规约 32 个 key，由两个 16-key 子块拼成。第 c 步里，lane 组 g 的第 `s*4 + r` 个操作数位置对应 key `c*32 + s*16 + 4g + r`，这正是 Sᵀ 累加器的顺序，所以 P 在寄存器里直接转成 bf16 即可，不需要重排。Vᵀ 必须按同样的 key 顺序读取。
+- **Vᵀ 的读取**：V 仍按行（`[key][D+8]`）写进 LDS，读的时候用 gfx950 的转置读 `ds_read_b64_tr_b16`（`fx.rocdl.cdna4.LDSReadTrans16_64b`）。在一组 16 个 lane 里，lane `l16` 给出的地址是第 `4g + l16/4` 行、第 `4·(l16%4)` 列起的 4 个元素；读回后，lane `l16` 拿到第 `l16` 列、第 `4g + [0..3]` 行的 4 个值，正好是一个 16-key 子块的 A 操作数。每条 PV MFMA 对两个子块各做一次，拼成 8 个元素。
+- **每轮指令数**（D=128，从 ISA 统计）：32 条 MFMA（QK 16 + PV 16）、16 次 `ds_read_b128`（K）、32 次 `ds_read_b64_tr_b16`（V）、8 次 `ds_write_b128`、2 次 `s_barrier`。VGPR 90 个。
 - **转置形式的好处**：每个 lane 只对应一行 Q，softmax 状态（m、l）和 O 的累加都在同一个 lane 里。跨 lane 的通信只有行 max 的两次 `shuffle_xor(16, 32)`，以及最后 l 的求和。
 - **softmax**：在线 softmax，以 2 为底（`scale * log2e`），`exp2` 用 `afn` 快速近似。对 `m = -inf` 做了保护，整行被屏蔽时输出 0。
 - **causal**：右下角对齐，第 r 行可见的 key 为 `[0, r + 1 + kv_len - q_len)`。workgroup 级别据此裁掉多余的 KV tile，行级别用 select 屏蔽。
@@ -99,7 +103,7 @@ python cguo/debug_ck_page16.py                      # CK page16 问题复现
   - 任意 stride 的 Q/K/V，最后一维连续即可，不会拷贝 KV cache。
 - **暂不支持，wrapper 直接报错**：soft cap、滑窗、sink、LSE、fp8 / descale、kv_blockscale、5D vectorized 布局、vLLM 2D `block_table`、dropout、alibi、hd_v ≠ hd_q。
 
-## 5. 当前结果（v1，2026-12-03，MI355X）
+## 5. 当前结果（v2，2026-12-03，MI355X）
 
 ### 精度
 
@@ -108,27 +112,33 @@ FlyDSL 通过 20/20，CK 通过 19/20（CK 失败的那一条见第 6 节）。
 - **覆盖的用例**：causal 和 non-causal；q = k、q < k、q > k（后者 causal 时有整行被屏蔽）；长前缀 extend（q=128，k=4096）；varlen（b=7）；hd 64 / 256；page 16；fp16；decode 式的 q=1。
 - **误差水平**：FlyDSL 相对 fp32 参考的最大误差和 CK 基本相同，比如 b=1、q=k=1024 causal 时两者都是 0.00787。FlyDSL 与 CK 的输出最多差 1–2 个 bf16 ulp（0.0039–0.0078）。
 
-### 性能（bf16，warm cache，30 次迭代）
+### 性能（bf16，warm cache，每个形状 3 组 × 30 次取最快）
 
-v0 和 v1 是同一时段的两次连续运行，原始数据在 `cguo/perf_log.csv`（`tag` 列区分版本）。CK 整个调用比 CK kernel 多出约 28 µs，表里不再单列。
+v0、v1、v2 是同一时段用同一方法连续测的（v0 / v1 通过 `--fly-module` 加载对应 commit 的 kernel），原始数据在 `cguo/perf_log.csv`，用 `tag` 列区分版本。CK 整个调用比 CK kernel 多出约 28 µs，表里不再单列。
 
-| b | qo | kv | Hq/Hk | D | causal | CK kernel µs | v0 µs | v1 µs | v1 相对 v0 | CK TFLOPS | v1 TFLOPS | v1 / CK |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 8192 | 8192 | 32/8 | 128 | ✓ | 702.2 | 1893 | 1642 | 1.15× | 783 | 335 | 2.34× |
-| 4 | 2048 | 2048 | 32/8 | 128 | ✓ | 203.2 | 680.7 | 601.6 | 1.13× | 677 | 229 | 2.96× |
-| 16 | 512 | 512 | 32/8 | 128 | ✓ | 97.7 | 216.1 | 191.0 | 1.13× | 352 | 180 | 1.96× |
-| 8 | 512 | 4096 | 32/8 | 128 | ✓ | 361.8 | 792.3 | 686.4 | 1.15× | 712 | 376 | 1.90× |
-| 2 | 4096 | 4096 | 32/8 | 128 | ✗ | 681.7 | 1448 | 1285 | 1.13× | 807 | 428 | 1.89× |
-| 1 | 8192 | 8192 | 64/8 | 128 | ✓ | 1375 | 3431 | 3036 | 1.13× | 800 | 362 | 2.21× |
-| 4 | 2048 | 2048 | 64/8 | 128 | ✓ | 429.5 | 1368 | 1167 | 1.17× | 640 | 236 | 2.72× |
-| 16 | 512 | 512 | 64/8 | 128 | ✓ | 182.1 | 398.1 | 363.7 | 1.09× | 378 | 189 | 2.00× |
-| 8 | 512 | 4096 | 64/8 | 128 | ✓ | 703.0 | 1410 | 1282 | 1.10× | 733 | 402 | 1.82× |
-| 2 | 4096 | 4096 | 64/8 | 128 | ✗ | 1385 | 2744 | 2354 | 1.17× | 794 | 467 | 1.70× |
-| 1 | 8192 | 8192 | 16/2 | 256 | ✓ | 869.7 | 2954 | 2580 | 1.14× | 632 | 213 | 2.97× |
-| 4 | 2048 | 2048 | 16/2 | 256 | ✓ | 256.9 | 1014 | 810.4 | 1.25× | 535 | 170 | 3.16× |
-| 16 | 512 | 512 | 16/2 | 256 | ✓ | 127.7 | 295.7 | 251.8 | 1.17× | 270 | 137 | 1.97× |
-| 8 | 512 | 4096 | 16/2 | 256 | ✓ | 438.8 | 1016 | 898.8 | 1.13× | 587 | 287 | 2.05× |
-| 2 | 4096 | 4096 | 16/2 | 256 | ✗ | 862.4 | 2081 | 1646 | 1.26× | 637 | 334 | 1.91× |
+| b | qo | kv | Hq/Hk | D | causal | CK kernel µs | v0 µs | v1 µs | v2 µs | v2 相对 v1 | CK TFLOPS | v2 TFLOPS | v2 / CK |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8192 | 8192 | 32/8 | 128 | ✓ | 697.5 | 1870 | 1596 | 1311 | 1.22× | 788 | 419 | 1.88× |
+| 4 | 2048 | 2048 | 32/8 | 128 | ✓ | 200.6 | 691.8 | 597.4 | 475.4 | 1.26× | 685 | 289 | 2.37× |
+| 16 | 512 | 512 | 32/8 | 128 | ✓ | 96.31 | 202.1 | 179 | 153.1 | 1.17× | 357 | 225 | 1.59× |
+| 8 | 512 | 4096 | 32/8 | 128 | ✓ | 373.8 | 737.1 | 636.8 | 516.6 | 1.23× | 689 | 499 | 1.38× |
+| 2 | 4096 | 4096 | 32/8 | 128 | ✗ | 698.1 | 1404 | 1225 | 955.3 | 1.28× | 788 | 575 | 1.37× |
+| 1 | 8192 | 8192 | 64/8 | 128 | ✓ | 1348 | 3518 | 2911 | 2413 | 1.21× | 816 | 456 | 1.79× |
+| 4 | 2048 | 2048 | 64/8 | 128 | ✓ | 424.3 | 1355 | 1147 | 930.7 | 1.23× | 648 | 295 | 2.19× |
+| 16 | 512 | 512 | 64/8 | 128 | ✓ | 180.8 | 398.4 | 330.5 | 295.9 | 1.12× | 381 | 233 | 1.64× |
+| 8 | 512 | 4096 | 64/8 | 128 | ✓ | 729.8 | 1410 | 1196 | 1004 | 1.19× | 706 | 514 | 1.38× |
+| 2 | 4096 | 4096 | 64/8 | 128 | ✗ | 1445 | 2615 | 2243 | 1822 | 1.23× | 761 | 603 | 1.26× |
+| 1 | 8192 | 8192 | 16/2 | 256 | ✓ | 870.1 | 2976 | 2517 | 2296 | 1.10× | 632 | 239 | 2.64× |
+| 4 | 2048 | 2048 | 16/2 | 256 | ✓ | 259.5 | 976.7 | 801.3 | 715 | 1.12× | 530 | 192 | 2.76× |
+| 16 | 512 | 512 | 16/2 | 256 | ✓ | 131.4 | 284.2 | 240 | 214.4 | 1.12× | 262 | 161 | 1.63× |
+| 8 | 512 | 4096 | 16/2 | 256 | ✓ | 417.9 | 997.8 | 894 | 782.9 | 1.14× | 617 | 329 | 1.87× |
+| 2 | 4096 | 4096 | 16/2 | 256 | ✗ | 867.5 | 2010 | 1642 | 872.8 | 1.88× | 634 | 630 | 1.01× |
+
+causal 和 non-causal 的差距值得注意：hd256 non-causal 已经和 CK 持平，同样的 hd256 causal 却仍是 2.6–2.8 倍；hd128 也是 non-causal 明显更接近 CK。这说明 causal 的差距主要不在主循环本身，更可能来自两点：
+- **负载不均衡**：q tile 按编号从小到大调度，key 最多的 tile 最后才发，造成尾部空等；
+- **mask 开销**：每个 tile 都在做 mask。
+
+对应计划第 8 步（调度）和第 7 步（mask）。
 
 对照对象：CK 在 gfx950 上 bf16 / fp16 hd128 的配置是 `bm0=128, bn0=128, bk0=32`，4 个 wave 沿 M 排布，每个 wave 32 行，warp tile 为 32x32x16。pipeline 是 `qr_async`：Q 常驻寄存器，K/V 异步加载进 LDS。另外 `CustomFactory` 里还有一个 `64x128`、16x16x16 的小 grid 变体，在 block 数少于 CU 数时启用。hd256 是 `128x128x32`，`bn1=256`。配置来源是 `3rdparty/composable_kernel/example/ck_tile/01_fmha/codegen/ops/fmha_batch_prefill.py`。
 
@@ -158,7 +168,8 @@ v0 和 v1 是同一时段的两次连续运行，原始数据在 `cguo/perf_log.
 1. **MFMA 换成 16x16x32 bf16**（gfx950 特有）。**已完成（v1）**：提速 1.09–1.26×，每轮 MFMA 从 64 条减到 32 条。
    - QK：每个 lane 持有 8 个连续的 d 元素，K 用 16 字节的 LDS 读，MFMA 指令数减半。
    - PV：k 维是 key。Sᵀ 累加器给出的是 `{g*4..+3} ∪ {16+g*4..+3}` 这 8 个 key，V 侧按同样的 key 排列读取即可（对 key 求和与顺序无关），P 仍然不需要重排。
-2. **Vᵀ 操作数改用 `ds_read_b64_tr_b16`**（FlyDSL 中为 `fx.rocdl.cdna4.LDSReadTrans16_64b`），替换现在每条 MFMA 的 8 次 `ds_read_u16`（每轮 128 次）。或者在写 LDS 时就转置存放 V。这是目前最明显的 LDS 瓶颈。
+2. **Vᵀ 操作数改用 `ds_read_b64_tr_b16`**（FlyDSL 中为 `fx.rocdl.cdna4.LDSReadTrans16_64b`），替换每条 MFMA 的 8 次 `ds_read_u16`。**已完成（v2）**：每轮 V 的 LDS 读从 128 次标量读变成 32 次转置读，V 写进 LDS 的方式不变。相对 v1 提速 1.10–1.28×，hd256 non-causal 提速 1.88× 并追平 CK。
+   - 还没验证的猜想：转置读时，相邻行在 bank 上有重叠。把 V 的行 padding 从 8 改成 16 个元素，可能让每半个 wave 的读取不再冲突，留到第 6 步一起做。
 3. **放大 tile，对齐 CK**：`BLOCK_M=128`（4 个 wave × 32 行，改用 32x32x16 MFMA；或者 8 个 wave × 16 行），`BLOCK_N=128`。同时检查 VGPR 预算和 occupancy：hd128、每个 wave 32 行时，O 累加器每个 lane 需要 64 个 fp32 寄存器（现在 16 行时是 32 个）；gfx950 每个 wave 最多 512 个寄存器（256 个 arch VGPR 加 256 个 AGPR）。保留 64 行的小 grid 变体，给 block 数少于 CU 数的形状用（CK 也是这么做的）。
 4. **K/V 双缓冲加异步加载**：
    - 用 `BufferCopyLDS128b` 或 `GlobalLoadAsyncLDS`（gfx950 的 global→LDS DMA，16 字节），配合 `asyncmark` / `wait_asyncmark`。
@@ -172,7 +183,7 @@ v0 和 v1 是同一时段的两次连续运行，原始数据在 `cguo/perf_log.
    - 跨 lane 的 max 用 DPP / permlane。
    - 只在跨对角线的 tile 上做 mask，完全在对角线下方的 tile 跳过 mask 计算。
 8. **调度**：
-   - causal 时先发对角线长的 q tile（反转 q_tile 顺序），改善尾部负载均衡。
+   - causal 时先发对角线长的 q tile（反转 q_tile 顺序），改善尾部负载均衡。v2 的数据（第 5 节）显示 causal 和 non-causal 差距很大，这一项可能值得提前做，改动也很小。
    - varlen 下现在的 grid 是 `max_seqlen_q × batch`，有大量空 workgroup。改成按 `cu_seqlens_q` 前缀和展开的 work list，或者 persistent kernel。
 9. **指令级调度**：用 `sched_group_barrier` 交错 MFMA、`ds_read` 和 `v_exp`，加上 `s_setprio`，必要时做 ping-pong wave（参考 fp8 的 dualwave pipeline，`kernels/fmha_gfx950/pipeline.py`）。
 10. **复用现有代码**：gfx950 fp8 FlyDSL FMHA（`aiter/ops/flydsl/kernels/fmha_gfx950/*`）已经把 gemm / softmax / lds / epilog 拆开了，评估能否直接复用它的 bf16 化版本，只替换 K/V 的 gather 部分。
@@ -208,5 +219,8 @@ v0 和 v1 是同一时段的两次连续运行，原始数据在 `cguo/perf_log.
 
 | 版本 | 改动 | b1/8192 causal FlyDSL/CK | b16/512 causal | b8 q512/k4096 | 备注 |
 |---|---|---|---|---|---|
-| v0 | naive：64×64 tile，16x16x16 MFMA，同步加载，Vᵀ 用标量读 | 2.72× | 2.21× | 2.10× | 精度 20/20 |
-| v1 | MFMA 换成 16x16x32（每轮 MFMA 64 → 32 条） | 2.34× | 1.96× | 1.90× | 精度 20/20；VGPR 90；V 仍为每轮 128 次 `ds_read_u16` |
+| v0 | naive：64×64 tile，16x16x16 MFMA，同步加载，Vᵀ 用标量读 | 2.70× | 2.02× | 1.96× | 精度 20/20 |
+| v1 | MFMA 换成 16x16x32（每轮 MFMA 64 → 32 条） | 2.32× | 1.87× | 1.70× | 精度 20/20；VGPR 90；V 仍为每轮 128 次 `ds_read_u16` |
+| v2 | Vᵀ 改用 `ds_read_b64_tr_b16`（每轮 V 读 128 → 32 次） | 1.88× | 1.59× | 1.38× | 精度 20/20；VGPR 90；hd256 non-causal 1.01× |
+
+v0–v2 的数据都是第 5 节那一轮重新测量的结果（3 组取最快），和最初单次测量的数字略有出入。

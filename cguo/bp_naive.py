@@ -142,6 +142,13 @@ def build_batch_prefill(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
+        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
+
+        def lds_load_tr(base, off):
+            frag = fx.make_rmem_tensor(4, elem)
+            fx.copy(tr_atom, fx.make_view(base + fx.Int32(off), fx.make_layout(4, 1)), frag)
+            return Vec(frag.load())
+
         mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, MFMA_K, elem))
         a_frag = fx.make_rmem_tensor(LANE_K, elem)
         b_frag = fx.make_rmem_tensor(LANE_K, elem)
@@ -232,6 +239,10 @@ def build_batch_prefill(
                 lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
                 lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
 
+        # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row 4g + l16 // 4,
+        # cols 4 * (l16 % 4) + [0..3], and receives col l16 of rows 4g + [0..3].
+        tr_off = (g * 4 + l16 // 4) * LDS_STRIDE + (l16 % 4) * 4
+
         neg_inf = fx.Float32(float("-inf"))
         f_zero = fx.Float32(0.0)
         zero4 = Vec.filled(4, 0.0, fx.Float32)
@@ -288,20 +299,14 @@ def build_batch_prefill(
             for dt in range_constexpr(D_TILES):
                 acc = o_acc[dt] * alpha4
                 for c in range_constexpr(PV_STEPS):
+                    parts = [
+                        lds_load_tr(
+                            v_lds, tr_off + (c * MFMA_K + s * 16) * LDS_STRIDE + dt * 16
+                        )
+                        for s in range_constexpr(SUBS)
+                    ]
                     v_a = Vec.from_elements(
-                        [
-                            fx.ptr_load(
-                                v_lds
-                                + fx.Int32(
-                                    (g * 4 + (c * MFMA_K + s * 16 + r)) * LDS_STRIDE
-                                    + l16
-                                    + dt * 16
-                                )
-                            )
-                            for s in range_constexpr(SUBS)
-                            for r in range_constexpr(4)
-                        ],
-                        elem,
+                        [part[r] for part in parts for r in range_constexpr(4)], elem
                     )
                     acc = mfma(v_a, p_b[c], acc)
                 o_acc[dt] = acc

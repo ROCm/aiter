@@ -13,6 +13,7 @@ shuffled page ids, 1D page table (``kv_indptr`` + ``kv_page_indices``).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sys
 import time
@@ -161,21 +162,25 @@ CK_KERNEL = "FmhaBatchPrefill"
 FLY_KERNEL = "batch_prefill_kernel"
 
 
-def device_us(fn, iters, kernel_pat, warmup=3):
-    """(main-kernel us, all-kernels us) per call, from torch profiler device time."""
+def device_us(fn, iters, kernel_pat, warmup=3, repeats=3):
+    """Best of ``repeats`` (main-kernel us, all-kernels us) per call, from torch profiler device time."""
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        for _ in range(iters):
-            fn()
-        torch.cuda.synchronize()
-    main = total = 0.0
-    for ev in prof.key_averages():
-        total += ev.device_time_total
-        if kernel_pat in ev.key:
-            main += ev.device_time_total
-    return main / iters, total / iters
+    best = None
+    for _ in range(repeats):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            for _ in range(iters):
+                fn()
+            torch.cuda.synchronize()
+        main = total = 0.0
+        for ev in prof.key_averages():
+            total += ev.device_time_total
+            if kernel_pat in ev.key:
+                main += ev.device_time_total
+        if best is None or main / iters < best[0]:
+            best = (main / iters, total / iters)
+    return best
 
 
 def run_case(cfg, check_ref=True, perf=True, iters=30):
@@ -304,7 +309,14 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--csv", help="append result rows to this csv")
     ap.add_argument("--tag", default="", help="version label stored with each csv row")
+    ap.add_argument("--fly-module", help="bp_naive.py variant to benchmark (A/B against old commits)")
     args = ap.parse_args()
+    if args.fly_module:
+        global flydsl_batch_prefill
+        spec = importlib.util.spec_from_file_location("bp_variant", args.fly_module)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        flydsl_batch_prefill = mod.flydsl_batch_prefill
 
     rows_acc, rows_perf = [], []
     if args.b is not None:
@@ -322,7 +334,7 @@ def main():
             print(f"FlyDSL ok: {int(df['fly_ok'].sum())}/{len(df)}   "
                   f"CK ok: {int(df['ck_ok'].sum())}/{len(df)}\n")
         if args.suite in ("all", "perf"):
-            print(f"== perf (device time via torch profiler, warm cache, {args.iters} iters; "
+            print(f"== perf (device time via torch profiler, warm cache, best of 3 x {args.iters} iters; "
                   "ck_us = CK fmha kernel only, ck_call_us = whole mha_batch_prefill_func) ==")
             for cfg in perf_suite():
                 rows_perf.append(run_case(cfg, check_ref=False, perf=True, iters=args.iters))
