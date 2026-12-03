@@ -304,6 +304,17 @@ def check_mixed_sequence(ca, tp, rank, dtype):
         worst = max(worst, pair_mismatch(got, (q, res_out, scale)))
         calls += 1
 
+    # MXFP8 needs whole groups of 32: hidden 40 is rejected before a launch
+    x, _, residual, weight = make_inputs(tp, rank, 5040, 1, 40, dtype)
+    try:
+        ca.lamport_fused_ar_rms_quant(
+            x, residual, weight, EPS, quant=GROUP_QUANTS["mxfp8"]
+        )
+    except RuntimeError as e:
+        assert "multiple of 32" in str(e), e
+    else:
+        raise AssertionError("MXFP8 took hidden 40")
+
     # the odd ranks' operands one element into their storage: every rank must
     # still take the Lamport kernel, the odd ones copying them first; car_fused
     # gets the aligned originals
