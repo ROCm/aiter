@@ -412,7 +412,7 @@ def tdm_view_from_values(exemplar, values):
 # Build the hardware TDM descriptor directly (TDMDescriptor2D) instead of the
 # (atom, g_coord, lds_memref) triple, so a carried descriptor crosses the back edge
 # already packed. Only consulted on the lazy path.
-TDM_RAW_DESC = False
+TDM_RAW_DESC = True
 
 GATHER_ROWS = {32: 8, 16: 16}  # row indices per issue, by index width in bits
 GATHER_INDEX_BITS = 32
@@ -613,6 +613,13 @@ def _tdm_desc_builders(
                 strides=(stride_seq, 1),
                 tile_shape=(num_rows, w),
                 elem_bytes=elem_bytes,
+                # The row pad is HARDWARE padding here, not an LDS layout stride: the
+                # lowering takes only the pointer from lds_memref, so leaving these at 0
+                # writes rows contiguously at stride w and corrupts every multi-row tile.
+                # Values match what make_tiled_tdm_atom derives on the atom path --
+                # padInterval = w, padAmount = pad_elems.
+                pad_interval=w if pad_elems else 0,
+                pad_amount=pad_elems,
                 num_warps=1,
                 # The runtime band extent. Passed HERE rather than as the view's outer
                 # shape so its packing lands in the body that builds, not at the issue.
