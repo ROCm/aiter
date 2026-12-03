@@ -284,6 +284,33 @@ def test_dtype_errors():
             raise AssertionError(f"{fn.__name__} accepted {[a.dtype for a in args]}")
 
 
+def test_argument_checks():
+    """Decided differences from the CK binding: an empty input gives an empty
+    output, as torch does (CK failed to launch), and an affine parameter or
+    x_bias that does not hold N elements is rejected (CK read N elements
+    whatever the tensor held)."""
+    n = 64
+    x = torch.randn(4, n, dtype=dtypes.bf16)
+    w = torch.randn(n, dtype=dtypes.bf16)
+    for fn in (aiter.layer_norm, aiter.layernorm2d_fwd):
+        out = fn(x[:0], w, w, 1e-5)
+        assert out.shape == (0, n) and out.dtype == x.dtype, out.shape
+        for args in (
+            (x, torch.cat([w, w]), w, 1e-5),
+            (x, w, w[: n // 2], 1e-5),
+            (x, w, w, 1e-5, w[: n // 2]),
+        ):
+            try:
+                fn(*args)
+            except ValueError:
+                continue
+            raise AssertionError(
+                f"{fn.__name__} accepted {[a.shape for a in args[:3]]}"
+            )
+        # [1, N] parameters are N elements.
+        assert torch.equal(fn(x, w[None], w[None], 1e-5), fn(x, w, w, 1e-5))
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -385,6 +412,7 @@ def main():
         if not aiter_norm._use_triton():
             test_flydsl_backend()
             test_dtype_errors()
+            test_argument_checks()
         for dtype in args.plain_dtype:
             df = [
                 test_layernorm_plain(dtype, shape, layout, x_bias, seed)
