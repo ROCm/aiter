@@ -190,6 +190,19 @@ def _even_k(args):
 
 
 @gluon.jit
+def _set_b2b_wmma():
+    """Back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE bit 2), as hipBLASLt sets before its K loop."""
+    gl.inline_asm_elementwise(
+        "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
+        constraints="=v",
+        args=[],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _issue_stage(
     a_desc,
     b_desc,
@@ -355,7 +368,15 @@ def _init_tile(
     NUM_KSPLIT: gl.constexpr,
     SPLITK_BLOCK_SIZE: gl.constexpr,
     GRID_2D: gl.constexpr,
+    XCD_REMAP: gl.constexpr = 0,
+    TAIL_SPLIT_M: gl.constexpr = 1,
+    TAIL_SPLIT_N: gl.constexpr = 1,
+    num_full=0,
 ):
+    """TAIL_SPLIT_M x TAIL_SPLIT_N > 1: this launch runs the split tail. BLOCK_M x BLOCK_N is then a
+    sub-tile, and program p computes sub-tile p % SPLIT of the parent tile num_full + p // SPLIT
+    (parent tiles of TAIL_SPLIT_M * BLOCK_M x TAIL_SPLIT_N * BLOCK_N, ids as in the full launch).
+    """
     k_start = 0
     K_local = K
     if GRID_2D:
@@ -364,6 +385,18 @@ def _init_tile(
     else:
         pid = gl.program_id(axis=0)
         num_pid_m = gl.cdiv(M, BLOCK_M)
+        if XCD_REMAP > 0:
+            # Workgroups go round-robin over XCD_REMAP XCDs: give each XCD a contiguous range of tile
+            # ids, so the M tiles that share a B tile run on one XCD (one L2).
+            npid = gl.num_programs(axis=0)
+            per = gl.cdiv(npid, XCD_REMAP)
+            xcd = pid % XCD_REMAP
+            # XCDs below `big` own `per` ids, the others per - 1.
+            big = gl.where(npid % XCD_REMAP == 0, XCD_REMAP, npid % XCD_REMAP)
+            pid = (
+                gl.where(xcd < big, xcd * per, big * per + (xcd - big) * (per - 1))
+                + pid // XCD_REMAP
+            )
         if NUM_KSPLIT > 1:
             num_tiles = num_pid_m * gl.cdiv(N, BLOCK_N)
             pid_k = pid // num_tiles
@@ -371,7 +404,25 @@ def _init_tile(
             k_start = pid_k * SPLITK_BLOCK_SIZE
             K_local = gl.minimum(K - k_start, SPLITK_BLOCK_SIZE)
             c_ptr = c_ptr + pid_k.to(gl.int64) * stride_ck
-        if GROUP_SIZE_M == 0:
+        if TAIL_SPLIT_M * TAIL_SPLIT_N > 1:
+            gl.static_assert(NUM_KSPLIT == 1, "the split tail needs NUM_KSPLIT == 1")
+            SPLIT: gl.constexpr = TAIL_SPLIT_M * TAIL_SPLIT_N
+            PARENT_M: gl.constexpr = BLOCK_M * TAIL_SPLIT_M
+            PARENT_N: gl.constexpr = BLOCK_N * TAIL_SPLIT_N
+            num_pid_m = gl.cdiv(M, PARENT_M)
+            tile = num_full + pid // SPLIT
+            sub = pid % SPLIT
+            if GROUP_SIZE_M == 0:
+                pid_m = tile % num_pid_m
+                pid_n = tile // num_pid_m
+            else:
+                pid_m, pid_n = pid_grid(
+                    tile, num_pid_m, gl.cdiv(N, PARENT_N), GROUP_SIZE_M
+                )
+            # A sub-tile wholly past M or N reads zeros (TDM bounds) and stores nothing (masks).
+            pid_m = pid_m * TAIL_SPLIT_M + sub % TAIL_SPLIT_M
+            pid_n = pid_n * TAIL_SPLIT_N + sub // TAIL_SPLIT_M
+        elif GROUP_SIZE_M == 0:
             pid_m = pid % num_pid_m
             pid_n = pid // num_pid_m
         else:
@@ -993,13 +1044,22 @@ def _gemm_a8w8_ptpc_pipelined_kernel(
     NEG_SHARED_LAYOUT: gl.constexpr = None,
     NEG_LAYOUT: gl.constexpr = None,
     NUM_KSUB: gl.constexpr = 1,
+    XCD_REMAP: gl.constexpr = 0,
+    B2B_WMMA: gl.constexpr = 0,
+    TAIL_SPLIT_M: gl.constexpr = 1,
+    TAIL_SPLIT_N: gl.constexpr = 1,
+    NUM_FULL=0,
 ):
     """Same result as the bandwidth_bound kernel; stage i + 1 is read from LDS during the WMMA of stage i.
 
     SLICED_K=True gives each warp one K slice of each stage and adds the warp partials through LDS.
     NUM_KSUB=2 runs each stage as two K sub-steps (see _pipelined_ksub2_loop).
+    TAIL_SPLIT_M x TAIL_SPLIT_N > 1 makes this launch the split tail of a full-tile launch (see
+    _init_tile): BLOCK_M x BLOCK_N and the layouts are the sub-tile's, NUM_FULL the full launch's grid.
     """
     gl.static_assert(NUM_BUFFERS >= 2, "the pipelined kernel needs NUM_BUFFERS >= 2")
+    if B2B_WMMA:
+        _set_b2b_wmma()
     if SLICED_K:
         gl.static_assert(
             BLOCK_K % (128 * gl.num_warps()) == 0,
@@ -1032,6 +1092,10 @@ def _gemm_a8w8_ptpc_pipelined_kernel(
         NUM_KSPLIT,
         SPLITK_BLOCK_SIZE,
         GRID_2D,
+        XCD_REMAP,
+        TAIL_SPLIT_M,
+        TAIL_SPLIT_N,
+        NUM_FULL,
     )
     c_buffer = None
     if REGISTER_STORE == 0:
@@ -1426,16 +1490,21 @@ def _gemm_a8w8_ptpc_persistent_kernel(
     FUSED_LOAD: gl.constexpr = 1,
     REGISTER_STORE: gl.constexpr = 2,
     ADD_BIAS: gl.constexpr = False,
+    B2B_WMMA: gl.constexpr = 0,
+    SKIP_IDLE_CTAS_M: gl.constexpr = 0,
 ):
     """Persistent compute_bound kernel: GRID clusters walk the tiles tile, tile + GRID, ...
 
     Each stage runs as two K sub-steps with the early cluster arrive of _pipelined_ksub2_loop.
     The scales and the first NUM_BUFFERS stages of the next tile are issued before the output store
     of the current tile. x and w need the K tail negated in memory; first_tiles is the phase change.
-    M, N and the strides are constexpr: with runtime values the kernel spills. Needs M % BLOCK_M == 0
-    (a partial M tile spills).
+    M, N and the strides are constexpr: with runtime values the kernel spills. A partial last M tile
+    (config PARTIAL_M=1) is used only when it ends on a CTA tile boundary (M=6912 at 1024 x 1024):
+    other partial tiles spill up to 134 VGPRs.
     """
     gl.static_assert(NUM_CTAS > 1, "the persistent kernel needs a cluster")
+    if B2B_WMMA:
+        _set_b2b_wmma()
     TDM_OPS: gl.constexpr = 1 if FUSED_LOAD else 2
     NB: gl.constexpr = NUM_BUFFERS
     KSUB: gl.constexpr = BLOCK_K // 2
@@ -1500,22 +1569,78 @@ def _gemm_a8w8_ptpc_persistent_kernel(
         )
         # The scale load was issued before the stages.
         gl.amd.gfx1250.tdm.async_wait((NB - 1) * TDM_OPS)
-        compute_idx = 0
-        load_idx = NB
-        accumulator = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
-        cur_a, cur_b = _read_stage(
-            a_buffer.index(0).slice(0, KSUB, 1),
-            b_buffer.index(0).slice(0, KSUB, 1),
-            OPERAND_LAYOUT_A,
-            OPERAND_LAYOUT_B,
-            False,
-        )
-        for phase in gl.static_range(2):
-            if phase == 1:
-                accumulator = -accumulator
-            for i in range(
-                num_first * phase, num_first + (num_main - num_first) * phase
-            ):
+        if SKIP_IDLE_CTAS_M > 0:
+            # A CTA whose sub-tile lies wholly past M or N runs only the TDM issues, waits and cluster
+            # barriers of the K loop (same sequence as below), not the WMMAs: less power at the cap.
+            cta = gl.inline_asm_elementwise(
+                "s_and_b32 $0, ttmp6, 15",
+                "=s",
+                [],
+                dtype=gl.int32,
+                is_pure=True,
+                pack=1,
+            ) & (NUM_CTAS - 1)
+            CTA_ROWS: gl.constexpr = BLOCK_M // SKIP_IDLE_CTAS_M
+            CTA_COLS: gl.constexpr = BLOCK_N // (NUM_CTAS // SKIP_IDLE_CTAS_M)
+            active = (pid_m * BLOCK_M + (cta % SKIP_IDLE_CTAS_M) * CTA_ROWS < M) & (
+                pid_n * BLOCK_N + (cta // SKIP_IDLE_CTAS_M) * CTA_COLS < N
+            )
+        else:
+            active = True
+        if active:
+            compute_idx = 0
+            load_idx = NB
+            accumulator = gl.zeros(
+                (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT
+            )
+            cur_a, cur_b = _read_stage(
+                a_buffer.index(0).slice(0, KSUB, 1),
+                b_buffer.index(0).slice(0, KSUB, 1),
+                OPERAND_LAYOUT_A,
+                OPERAND_LAYOUT_B,
+                False,
+            )
+            for phase in gl.static_range(2):
+                if phase == 1:
+                    accumulator = -accumulator
+                for i in range(
+                    num_first * phase, num_first + (num_main - num_first) * phase
+                ):
+                    slot = compute_idx % NB
+                    accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
+                    cur_a, cur_b = _read_stage(
+                        a_buffer.index(slot).slice(KSUB, KSUB, 1),
+                        b_buffer.index(slot).slice(KSUB, KSUB, 1),
+                        OPERAND_LAYOUT_A,
+                        OPERAND_LAYOUT_B,
+                        False,
+                    )
+                    gl.amd.gfx1250.cluster.arrive()
+                    accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
+                    gl.amd.hint.sched_barrier()
+                    gl.amd.gfx1250.cluster.wait()
+                    lslot = load_idx % NB
+                    a_desc, b_desc = _issue_stage(
+                        a_desc,
+                        b_desc,
+                        a_buffer.index(lslot),
+                        b_buffer.index(lslot),
+                        BLOCK_K,
+                        True,
+                        FUSED_LOAD,
+                    )
+                    gl.amd.gfx1250.tdm.async_wait((NB - 1) * TDM_OPS)
+                    load_idx += 1
+                    slot = (compute_idx + 1) % NB
+                    cur_a, cur_b = _read_stage(
+                        a_buffer.index(slot).slice(0, KSUB, 1),
+                        b_buffer.index(slot).slice(0, KSUB, 1),
+                        OPERAND_LAYOUT_A,
+                        OPERAND_LAYOUT_B,
+                        False,
+                    )
+                    compute_idx += 1
+            for st in gl.static_range(NB):
                 slot = compute_idx % NB
                 accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
                 cur_a, cur_b = _read_stage(
@@ -1525,8 +1650,25 @@ def _gemm_a8w8_ptpc_persistent_kernel(
                     OPERAND_LAYOUT_B,
                     False,
                 )
-                gl.amd.gfx1250.cluster.arrive()
                 accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
+                if st < NB - 1:
+                    gl.amd.gfx1250.tdm.async_wait((NB - 2 - st) * TDM_OPS)
+                    slot = (compute_idx + 1) % NB
+                    cur_a, cur_b = _read_stage(
+                        a_buffer.index(slot).slice(0, KSUB, 1),
+                        b_buffer.index(slot).slice(0, KSUB, 1),
+                        OPERAND_LAYOUT_A,
+                        OPERAND_LAYOUT_B,
+                        False,
+                    )
+                    compute_idx += 1
+        else:
+            accumulator = gl.zeros(
+                (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT
+            )
+            load_idx = NB
+            for i in range(num_main):
+                gl.amd.gfx1250.cluster.arrive()
                 gl.amd.hint.sched_barrier()
                 gl.amd.gfx1250.cluster.wait()
                 lslot = load_idx % NB
@@ -1541,37 +1683,8 @@ def _gemm_a8w8_ptpc_persistent_kernel(
                 )
                 gl.amd.gfx1250.tdm.async_wait((NB - 1) * TDM_OPS)
                 load_idx += 1
-                slot = (compute_idx + 1) % NB
-                cur_a, cur_b = _read_stage(
-                    a_buffer.index(slot).slice(0, KSUB, 1),
-                    b_buffer.index(slot).slice(0, KSUB, 1),
-                    OPERAND_LAYOUT_A,
-                    OPERAND_LAYOUT_B,
-                    False,
-                )
-                compute_idx += 1
-        for st in gl.static_range(NB):
-            slot = compute_idx % NB
-            accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
-            cur_a, cur_b = _read_stage(
-                a_buffer.index(slot).slice(KSUB, KSUB, 1),
-                b_buffer.index(slot).slice(KSUB, KSUB, 1),
-                OPERAND_LAYOUT_A,
-                OPERAND_LAYOUT_B,
-                False,
-            )
-            accumulator = gl.amd.gfx1250.wmma(cur_a, cur_b, accumulator)
-            if st < NB - 1:
+            for st in gl.static_range(NB - 1):
                 gl.amd.gfx1250.tdm.async_wait((NB - 2 - st) * TDM_OPS)
-                slot = (compute_idx + 1) % NB
-                cur_a, cur_b = _read_stage(
-                    a_buffer.index(slot).slice(0, KSUB, 1),
-                    b_buffer.index(slot).slice(0, KSUB, 1),
-                    OPERAND_LAYOUT_A,
-                    OPERAND_LAYOUT_B,
-                    False,
-                )
-                compute_idx += 1
         a_scale, b_scale, bias = _load_scales(
             a_scale_ptr,
             b_scale_ptr,
