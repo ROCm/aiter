@@ -88,6 +88,7 @@ from .comm_collectives_host_shared import (
     check_world_size,
     clamp_grid_cap,
     grid_is_resident,
+    inbox_bytes_of,
     kernel_symbol,
     load_launcher,
     payload_probes,
@@ -768,16 +769,8 @@ class FlyQuickAllReduce:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on *this* rank, across every rung.
-
-        ``buf_bytes`` is the primary engine's alone, which understates a
-        ladder-driven object by however many rungs it built. The total is what
-        actually has to fit: the wire buffer is
-        ``2(N-1) * grid * (ST * rank_atoms * tile + 64)``, so a high rung is
-        large on its own and a sweep holding several tuning variants live at
-        once is the realistic way to exhaust a device.
-        """
-        return sum(eng.buf_bytes for eng in self._by_cfg.values())
+        """IPC inbox bytes this object holds on this rank."""
+        return inbox_bytes_of(self._by_cfg.values())
 
     def _routed_keys(self, ladder, lo: int, hi: int) -> set:
         """The engine keys ``_pick_cfg`` can return for a payload of
@@ -1697,10 +1690,10 @@ class FlyQuickAllReduceRMSNorm:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on this rank, across every engine."""
+        """IPC inbox bytes this object holds on this rank."""
         if self._registered_engine is not None:
-            return self._registered_engine.buf_bytes
-        return sum(eng.buf_bytes for eng, _ in self._by_cfg.values())
+            return inbox_bytes_of([self._registered_engine])
+        return inbox_bytes_of(self._by_cfg.values())
 
     @property
     def hiddens(self) -> tuple[int, ...]:

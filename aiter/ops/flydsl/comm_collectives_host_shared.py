@@ -625,6 +625,13 @@ def probe_peer_topology(
     return holder[0]
 
 
+def inbox_bytes_of(engines) -> int:
+    """IPC inbox bytes that *engines* hold on this rank: the sum of each
+    engine's ``buf_bytes``. An ``(engine, spec)`` pair counts as its engine.
+    """
+    return sum((eng[0] if isinstance(eng, tuple) else eng).buf_bytes for eng in engines)
+
+
 def kernel_symbol(launch) -> str:
     """The JIT symbol a kernel factory stamped on its launch wrapper."""
     name = getattr(getattr(launch, "func", None), "__name__", None)
