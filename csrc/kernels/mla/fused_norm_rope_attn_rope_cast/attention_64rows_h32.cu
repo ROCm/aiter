@@ -17,12 +17,19 @@ run_fused_norm_rope_attn_rope_cast_fwd_small_heads(const FusedNormRopeAttnRopeCa
         return run_fused_norm_rope_attn_rope_cast_fwd_h16(args, stream);
     if(args.H == 32)
     {
-        if(fused_norm_rope_attn_rope_cast_policy::prefer_h32_split_head_tile16(args.N,
-                                                                               args.num_splits))
+        const bool whole_tile16 =
+            args.num_splits == 1 && args.N >= 65 && args.N <= 128 &&
+            args.prefix_capacity == args.N * 512 && args.extend_capacity == args.N * 128 &&
+            args.prefix_rows > 0xffffffffLL / 512 && !args.q_norm && !args.q_is_rotated &&
+            !args.lse_ptr && !args.max_ptr && !args.out_ptr && !args.debug_ptr &&
+            args.stride_kv_prefix == 512 && args.stride_kv_extend == 512 &&
+            args.stride_kv_scale_prefix == 16 && args.stride_kv_scale_extend == 16;
+        if(whole_tile16 ||
+           fused_norm_rope_attn_rope_cast_policy::prefer_h32_split_head_tile16(args.N, args.num_splits))
         {
             const auto status =
                 run_fused_norm_rope_attn_rope_cast_h32_tile16_attention(args, stream);
-            if(status != hipSuccess)
+            if(status != hipSuccess || whole_tile16)
                 return status;
             if(!args.debug_ptr && !args.max_ptr && !args.out_ptr &&
                (!args.lse_ptr || use_fused_split_reduce(args)))

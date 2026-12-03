@@ -554,6 +554,30 @@ def fused_norm_rope_attn_rope_cast(
                 and kv_indices_extend.numel() > 0
             ):
                 limit = 1
+            # Two head tiles per query cover these wide-cache decode graphs in one launch.
+            if (
+                h == 32
+                and 65 <= t <= 128
+                and workspace is None
+                and split_flags is None
+                and lse is None
+                and not q_norm
+                and not q_is_rotated
+                and kv_indices_prefix.numel() == t * 512
+                and kv_indices_extend is not None
+                and kv_indices_extend.numel() == t * 128
+                and all(
+                    isinstance(x, torch.Tensor) and x.ndim == 2 and x.stride(0) == width
+                    for x, width in (
+                        (unified_kv, 512),
+                        (unified_kv_scale, 16),
+                        (kv, 512),
+                        (kv_scale, 16),
+                    )
+                )
+                and unified_kv.size(0) > 0xFFFFFFFF // 512
+            ):
+                limit = 1
             if h == 32 and grid <= 32:
                 limit = min(limit, max(1, 128 // grid))
             if h in (16, 32):
