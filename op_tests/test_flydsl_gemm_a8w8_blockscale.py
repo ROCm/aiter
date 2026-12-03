@@ -6,8 +6,12 @@
 Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
 cover K=256, partial M and N tiles, N below one tile (N <= 128, with and
 without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
-on the half-N body, plain B's N % 16 == 8, and M <= 128 with each of 32, 64
-and 128 live rows, each in at least one B layout and output dtype. C sits at
+on the half-N body, plain B's N % 16 == 8, M <= 128 with each of 32, 64 and
+128 live rows, narrow 256x128 tiles (all rows or 128 live rows) and short
+32, 64 and 128-row tiles of 128 columns, the latter with and without the
+four-slot LDS ring, each in at least one B layout and output dtype. Each case
+pins its plan, so every body runs at the tails whatever the planner picks
+there. C sits at
 the front of a sentinel-filled buffer, so the test also catches unwritten elements and
 stores past the end of C. Launchers are reused across M, as the adapter's cache
 of one launcher per plan does in serving. A K=256 grid that fills the GPU is
@@ -30,6 +34,7 @@ import time
 import pytest
 import torch
 
+import aiter.ops.flydsl.gemm_a8w8_blockscale as adapter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.gemm_a8w8_blockscale import run_gemm_a8w8_blockscale
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
@@ -37,7 +42,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
 )
-from aiter.ops.flydsl.kernels.blockscale_8wave.plan import Plan, plan_gemm
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE, Plan, plan_gemm
 from aiter.ops.shuffle import shuffle_weight
 
 pytestmark = pytest.mark.skipif(
@@ -49,34 +54,97 @@ pytestmark = pytest.mark.skipif(
 
 BF16, FP16 = torch.bfloat16, torch.float16
 
-# (M, N, K, preshuffle_b, out dtype). The tile is 256x256x128.
+FULL = FULL_TILE
+NARROW = Plan(tile_n=128)
+
+
+def live(rows, tile_n=256):
+    return Plan(tile_n=tile_n, live_rows=rows)
+
+
+def short(rows):
+    return Plan(tile_m=rows, tile_n=128, live_rows=rows)
+
+
+# (M, N, K, preshuffle_b, out dtype, plan).
 CASES = [
-    (256, 512, 256, False, BF16),  # whole tiles, single-iteration K loop
-    (256, 512, 256, True, FP16),
-    (257, 576, 512, False, BF16),  # one-row M tail, 64-column N tail
-    (257, 576, 512, True, BF16),
-    (300, 384, 1024, False, FP16),  # 128-column N tail: half-N body, both repeats
-    (300, 384, 1024, True, BF16),
-    (600, 3392, 1024, True, BF16),  # MiMo QKV N: 64-column tail on the half-N body
-    (1, 208, 1024, True, BF16),  # one row; N below one tile and one scale block
-    (1, 208, 1024, False, FP16),
-    (1000, 1344, 2048, False, FP16),  # M and N tails together
-    (1000, 1344, 2048, True, BF16),
-    (300, 200, 512, False, BF16),  # N % 16 == 8, plain B only
-    (257, 64, 256, False, FP16),  # N <= 128: the right half of every tile is padding
-    (257, 128, 256, True, BF16),
-    (300, 128, 512, True, BF16),
-    (300, 80, 1024, True, FP16),  # K >= 1024: K walk rotated per XCD
-    (520, 120, 2048, False, BF16),
+    # 256x256 tiles
+    (256, 512, 256, False, BF16, FULL),  # whole tiles, single-iteration K loop
+    (256, 512, 256, True, FP16, FULL),
+    (257, 576, 512, False, BF16, FULL),  # one-row M tail, 64-column N tail
+    (257, 576, 512, True, BF16, FULL),
+    (300, 384, 1024, False, FP16, FULL),  # 128-column N tail: half-N body, both repeats
+    (300, 384, 1024, True, BF16, FULL),
+    (
+        600,
+        3392,
+        1024,
+        True,
+        BF16,
+        FULL,
+    ),  # MiMo QKV N: 64-column tail on the half-N body
+    (1000, 1344, 2048, False, FP16, FULL),  # M and N tails together
+    (1000, 1344, 2048, True, BF16, FULL),
+    (300, 200, 512, False, BF16, FULL),  # N % 16 == 8, plain B only
+    (
+        257,
+        64,
+        256,
+        False,
+        FP16,
+        FULL,
+    ),  # N <= 128: the right half of every tile is padding
+    (257, 128, 256, True, BF16, FULL),
+    (300, 128, 512, True, BF16, FULL),
+    (300, 80, 1024, True, FP16, FULL),  # K >= 1024: K walk rotated per XCD
+    (520, 120, 2048, False, BF16, FULL),
     # M <= 128: one M tile with 32, 64 or 128 live rows
-    (32, 576, 256, True, BF16),  # 32 rows: dword A loads; single-iteration K loop
-    (17, 384, 512, False, FP16),
-    (33, 1344, 1024, True, FP16),  # 64 rows: one live M slice
-    (64, 1344, 2048, False, BF16),  # plain B: K walk rotated per N tile
-    (100, 3392, 512, False, FP16),  # 128 rows: no bottom half
-    (128, 3392, 1024, True, BF16),
-    (65, 120, 2048, False, BF16),  # 128 rows and N <= 128
-    (128, 64, 256, True, FP16),
+    (
+        1,
+        208,
+        1024,
+        True,
+        BF16,
+        live(32),
+    ),  # one row; N below one tile and one scale block
+    (1, 208, 1024, False, FP16, live(32)),
+    (
+        32,
+        576,
+        256,
+        True,
+        BF16,
+        live(32),
+    ),  # 32 rows: dword A loads; single-iteration K loop
+    (17, 384, 512, False, FP16, live(32)),
+    (33, 1344, 1024, True, FP16, live(64)),  # 64 rows: one live M slice
+    (64, 1344, 2048, False, BF16, live(64)),  # plain B: K walk rotated per N tile
+    (100, 3392, 512, False, FP16, live(128)),  # 128 rows: no bottom half
+    (128, 3392, 1024, True, BF16, live(128)),
+    (65, 120, 2048, False, BF16, live(128)),  # 128 rows and N <= 128: LDS ring
+    (128, 64, 256, True, FP16, live(128)),
+    (64, 128, 1024, False, BF16, live(64)),  # one live slice, N <= 128: LDS ring
+    # 256x128 tiles: every row, or one M tile with 128 live rows
+    (257, 576, 512, False, BF16, NARROW),  # rows past M skipped, 64-column N tail
+    (300, 384, 1024, True, FP16, NARROW),
+    (1000, 1344, 2048, False, FP16, NARROW),
+    (300, 200, 512, False, BF16, NARROW),
+    (65, 1344, 256, True, BF16, live(128, 128)),  # single-iteration K loop
+    (100, 3392, 512, False, FP16, live(128, 128)),  # ScaleA in fragment order
+    (128, 3392, 1024, True, BF16, live(128, 128)),  # LDS ring, two live slices
+    # Short tiles of 32, 64 or 128 rows by 128 columns: two-slot body at K=256,
+    # the LDS ring at K >= 512 (one live slice) or K >= 1024 (two)
+    (256, 512, 256, False, BF16, short(32)),
+    (257, 576, 512, True, BF16, short(32)),  # one-trip ring, one-row M tail
+    (1000, 1344, 2048, False, FP16, short(32)),
+    (600, 3392, 256, True, BF16, short(64)),
+    (300, 384, 1024, True, FP16, short(64)),
+    (520, 200, 512, False, BF16, short(64)),  # N % 16 == 8
+    (300, 576, 256, True, BF16, short(128)),
+    (1000, 1344, 512, False, FP16, short(128)),  # two slots, ScaleA in fragment order
+    (600, 3392, 1024, True, BF16, short(128)),  # LDS ring, two live slices
+    (2048, 2048, 2048, False, BF16, short(128)),
+    (1024, 3392, 4096, True, BF16, short(128)),  # K walk rotated per XCD
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -112,7 +180,10 @@ def prepare(m, n, k, preshuffle_b):
     return x, wq, xs, w_scale, ref
 
 
-def run_and_check(m, n, k, preshuffle_b, out_dtype):
+def run_and_check(m, n, k, preshuffle_b, out_dtype, plan=None, monkeypatch=None):
+    """plan: the plan to run instead of the planner's (needs monkeypatch)."""
+    if plan is not None:
+        monkeypatch.setattr(adapter, "plan_gemm", lambda *shape: plan)
     x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
 
     guard = 256 * n
@@ -131,9 +202,11 @@ def run_and_check(m, n, k, preshuffle_b, out_dtype):
     )
 
 
-@pytest.mark.parametrize("m,n,k,preshuffle_b,out_dtype", CASES)
-def test_flydsl_gemm_a8w8_blockscale(m, n, k, preshuffle_b, out_dtype):
-    run_and_check(m, n, k, preshuffle_b, out_dtype)
+@pytest.mark.parametrize("m,n,k,preshuffle_b,out_dtype,plan", CASES)
+def test_flydsl_gemm_a8w8_blockscale(
+    m, n, k, preshuffle_b, out_dtype, plan, monkeypatch
+):
+    run_and_check(m, n, k, preshuffle_b, out_dtype, plan, monkeypatch)
 
 
 def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_m():
@@ -196,19 +269,52 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
-# M -> live rows: the smallest of 32, 64 and 128 that holds M, else the full tile.
-PLAN_LIVE_ROWS = {
-    **{m: 32 for m in (1, 16, 17, 32)},
-    **{m: 64 for m in (33, 64)},
-    **{m: 128 for m in (65, 128)},
-    **{m: 256 for m in (129, 2048, 20464, 32768)},
+# (N, K) -> {M: (tile_m, tile_n, live_rows)} at the MiMo shapes and the
+# planner's edges: live rows up to M = 128 (narrow from M = 65), short tiles
+# while their grid fits one round of the CUs, then narrow tiles while 256x256
+# tiles fill at most half the CUs.
+_MS = (1, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 1024, 2048, 4096, 20464)
+_PLAN_TABLE = {
+    (3392, 6144): (
+        *[(256, 256, 32)] * 4,
+        *[(256, 256, 64)] * 2,
+        *[(256, 128, 128)] * 2,
+        (32, 128, 32),
+        (32, 128, 32),
+        (64, 128, 64),
+        (128, 128, 128),
+        (256, 128, 256),
+        (256, 256, 256),
+        (256, 256, 256),
+    ),
+    (32768, 6144): (
+        *[(256, 256, 32)] * 4,
+        *[(256, 256, 64)] * 2,
+        *[(256, 128, 128)] * 2,
+        (256, 128, 256),
+        (256, 128, 256),
+        *[(256, 256, 256)] * 5,
+    ),
+    (6144, 16384): (
+        *[(256, 256, 32)] * 4,
+        *[(256, 256, 64)] * 2,
+        *[(256, 128, 128)] * 2,
+        (32, 128, 32),
+        (64, 128, 64),
+        (128, 128, 128),
+        (256, 128, 256),
+        *[(256, 256, 256)] * 3,
+    ),
 }
-# (M, N, K, preshuffle_b) -> plan, at the MiMo shapes and the planner's edges.
+# (M, N, K, preshuffle_b) -> plan
 PLANS = [
-    ((m, n, k, ps), Plan(live_rows=rows))
-    for m, rows in PLAN_LIVE_ROWS.items()
-    for n, k in ((3392, 6144), (32768, 6144), (6144, 16384))
+    ((m, n, k, ps), Plan(*plan))
+    for (n, k), plans in _PLAN_TABLE.items()
+    for m, plan in zip(_MS, plans, strict=True)
     for ps in (False, True)
+] + [
+    ((131072, 128, 1024, False), FULL),  # N <= 128 is never narrow
+    ((64, 128, 1024, True), live(64)),
 ]
 
 
