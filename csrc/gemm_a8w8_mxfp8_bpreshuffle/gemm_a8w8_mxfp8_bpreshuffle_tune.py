@@ -565,6 +565,46 @@ def run_gemm_opus(x, weight_shuffle, x_scale, w_scale, out, kid):
 # (kernelId records the backend in that table).
 KERNEL_ID_BASE_BMM = 3_000_000
 MXSCALE_KERNEL_ID = "mxfp8"
+# mxpsh rows of the table at nearby M, re-timed with every XCD order: the catalog
+# carries xcd_swizzle 0 / 4 only (a full 1 / 2 / 8 copy would 2.5x its ~5k candidates
+# a shape), and 1 (an (N tile, split)'s M tiles on one XCD) / 2 / 8 won decode rows.
+# Ids past the 4-wave ones; they serialize as MXSCALE_KERNEL_ID like any mxpsh row.
+KERNEL_ID_BASE_MXPSH_XCD = 7_000_000
+MXPSH_XCD_SEED_VALUES = (0, 1, 2, 4, 8)
+
+
+def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
+    """kernelNames of the seed mxpsh rows with each xcd_swizzle of
+    MXPSH_XCD_SEED_VALUES that fit (M, N, K) and are not in ``taken`` (no xcd 1 for a
+    fused split-K seed)."""
+    import dataclasses
+
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        kernelInstance,
+        parse_kernel_name,
+    )
+
+    fits = next(
+        p.fits for p in PIPELINES_BY_W_SCALE_BLOCK[w_scale_block] if p.name == "mxpsh"
+    )
+    out, seen = [], set(taken)
+    for seed in seeds:
+        params = parse_kernel_name(seed)
+        if params is None:
+            continue
+        base = kernelInstance(**params)
+        for x in MXPSH_XCD_SEED_VALUES:
+            if x == 1 and base.fused_split_k:
+                # a fused split-K launch runs the 1-D fused_l2 grid, where the M-tile
+                # co-location of xcd_swizzle 1 does not apply: it would time as x0
+                continue
+            ki = dataclasses.replace(base, xcd_swizzle=x)
+            if ki.name not in seen and fits(ki, m, n, k):
+                seen.add(ki.name)
+                out.append(ki.name)
+    return out
+
+
 MXSCALE_BMM_KERNEL_ID = "bmm"
 
 
@@ -772,6 +812,27 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                     pool.append(seed)
         return by_nk, pool
 
+    def _mxpsh_seeds(self):
+        """{(N, K, w_scale_block): [(M, mxpsh kernelName)]} of the tuned
+        gemm_a8w8_blockscale_bpreshuffle table, this arch and CU count."""
+        from aiter.jit.core import AITER_CONFIGS
+
+        path = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
+        try:
+            df = with_mxscale_w_scale_block(pd.read_csv(path), path)
+        except (OSError, pd.errors.EmptyDataError):
+            return {}
+        df = df[
+            (df["gfx"] == self.get_gfx())
+            & (df["cu_num"] == self.get_cu_num())
+            & df["kernelName"].astype(str).str.startswith("flydsl_mxpsh_")
+        ]
+        seeds = {}
+        for r in df.itertuples():
+            key = (int(r.N), int(r.K), str(r.w_scale_block))
+            seeds.setdefault(key, []).append((int(r.M), str(r.kernelName)))
+        return seeds
+
     def _bmm_seeds(self):
         """{(N, K, w_scale_block): [(M, bmm kernelName)]} of the tuned
         gemm_a8w8_blockscale_bpreshuffle table, this arch and CU count."""
@@ -927,6 +988,11 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         seeds = (
             self._bmm_seeds() if self._mxscale_table and args.libtype != "opus" else {}
         )
+        mxpsh_seeds = (
+            self._mxpsh_seeds()
+            if self._mxscale_table and gfx == "gfx950" and args.libtype != "opus"
+            else {}
+        )
         # This op's gfx950 1x32 table: bmm joins the mxpsh / 8-wave kernels too.
         self._bmm_1x32 = gfx == "gfx950" and not self._mxscale_table
         seeds_nk, seed_pool = self._bmm_seeds_mxfp8() if self._bmm_1x32 else ({}, [])
@@ -980,6 +1046,30 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 
                     splits = parse_bmm_kernel_name(name)["splits"]
                     runs.append((KERNEL_ID_BASE_BMM + j, splits, name, run_bmm_flydsl))
+            if mxpsh_seeds:
+                from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+                    parse_kernel_name,
+                )
+
+                near_mx = sorted(
+                    {
+                        name
+                        for mm, name in mxpsh_seeds.get((N, K, block), ())
+                        if M / 2 <= mm <= M * 2
+                    }
+                )
+                taken = {r[2] for r in runs}
+                for j, name in enumerate(
+                    mxpsh_xcd_candidates(M, N, K, block, near_mx, taken)
+                ):
+                    runs.append(
+                        (
+                            KERNEL_ID_BASE_MXPSH_XCD + j,
+                            parse_kernel_name(name)["split_k"],
+                            name,
+                            run_gemm_flydsl,
+                        )
+                    )
             runs.extend(
                 (kid, 1, instance.name, run_gemm_opus) for kid, instance in opus
             )
