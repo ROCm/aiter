@@ -2036,6 +2036,28 @@ def test_mla_decode_fwd_v4_nm_ps_naming_workspace_out_or_lse_bypasses_routing(
 
 
 @requires_cuda
+def test_mla_decode_fwd_v4_nm_ps_allocating_form_raises_under_graph_capture():
+    """`workspace`/`out`/`lse` all omitted derives a fresh workspace on every
+    call via `get_mla_v4_nm_ps_workspace`, which itself refuses to allocate
+    while a CUDA graph is capturing. A caller that reaches this path from
+    inside `torch.cuda.graph(...)` -- by omitting `workspace` somewhere a
+    graph ends up capturing the call -- must therefore see a loud
+    `RuntimeError` out of capture, not a hang or a silently broken replay.
+
+    Runs on this GPU regardless of arch: `require_gfx1250_asm` only raises
+    on gfx1250-strict/A0 and is a no-op everywhere else (including gfx942),
+    so the native body reaches workspace derivation, and raises there,
+    before it would ever need the gfx1250-only ASM kernel.
+    """
+    args = {k: v.cuda() for k, v in _ps_args().items()}
+
+    with pytest.raises(RuntimeError, match="CUDA-graph capture"), torch.cuda.graph(
+        torch.cuda.CUDAGraph()
+    ):
+        aiter.mla.mla_decode_fwd_v4_nm_ps(**args)
+
+
+@requires_cuda
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]

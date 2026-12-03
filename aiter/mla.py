@@ -3483,11 +3483,35 @@ def mla_decode_fwd_v4_nm_ps(
     Naming `workspace`, `out` or `lse` bypasses routing, for the same reason
     `fused_dual_rmsnorm_mxfp8_quant` bypasses on its output buffers: the
     routed contract cannot take `workspace` at all (no schema expresses
-    `MlaV4NmPsWorkspace`), so it derives one fresh on every call. A caller
-    that reuses a `workspace` across calls or CUDA-graph replays -- the
-    reason `get_mla_v4_nm_ps_workspace` exists -- must therefore pass it
-    explicitly, which runs AITER's own kernel directly.
+    `MlaV4NmPsWorkspace`), so it derives one fresh on every call. That
+    derived workspace is not free: at the default `num_partitions=128` it is
+    an `o_acc` of `2*128 x 128 x 512` FP32 (~64 MiB) plus a small `lse_acc`,
+    `desc` and `cnt`/`arange` index tensors, two of which (`cnt`, `arange`)
+    are themselves filled by a kernel launch -- all allocated and relaunched
+    on *every* call that omits `workspace`. A caller that reuses a
+    `workspace` across calls or CUDA-graph replays -- the reason
+    `get_mla_v4_nm_ps_workspace` exists -- must therefore pass it explicitly,
+    which runs AITER's own kernel directly; this also avoids the real crash
+    risk of the omitted-workspace form, since `get_mla_v4_nm_ps_workspace`
+    raises `RuntimeError` if it is ever reached while a CUDA graph is
+    capturing (allocation is not legal mid-capture), so a hot-path or
+    capture-time caller should always pass `workspace` explicitly rather
+    than rely on this default.
     """
+    # `workspace` keeps its default of `None` here (rather than staying a
+    # mandatory argument, or gaining a separate opt-in sentinel) so that
+    # omitting it is what makes a call provider-eligible, matching every
+    # other routed op in this module (`mla_decode_fwd_v4_nm`'s `logits` /
+    # `attn_lse`, `mla_decode_fwd`'s `return_logits`): a mandatory
+    # `workspace` would make this op permanently unroutable, since every
+    # call would then name it and bypass routing, defeating the point of
+    # registering it at all. No pre-existing caller is affected by this
+    # default: before this change `workspace` had no default, so every call
+    # site that compiles today already names it explicitly and keeps
+    # bypassing routing exactly as before. The default only matters to new
+    # call sites that are written to opt into provider dispatch, and for
+    # those the cost and the capture-time `RuntimeError` above are
+    # documented and tested rather than silent.
     if workspace is None and out is None and lse is None:
         out_, lse_ = _mla_decode_fwd_v4_nm_ps_routed(
             q_packed,
