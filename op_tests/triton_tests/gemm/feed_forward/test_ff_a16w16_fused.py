@@ -328,26 +328,30 @@ def test_ff_a16w16_fused_y_accumulate(gated, one_program_n):
     torch.testing.assert_close(out, y0 + result, atol=5e-2, rtol=5e-2)
 
 
-# The gated kernel reads the same FF-A16W16-fused config files as the ungated one,
-# keyed by the shape of w_up: (N, K) = (2 * intermediate_dim, hidden_dim). These
-# gated shapes therefore select the N=256-K=32 and N=512-K=64 files on gfx950,
-# whose M_LEQ_64 entry has one program along N.
-_GATED_SMALL_CASES = [
-    ((batch, hidden_dim, intermediate_dim), torch.bfloat16, False, "silu_exp2")
-    for batch in (1, 16, 64)
-    for hidden_dim, intermediate_dim in ((32, 128), (64, 256))
-] + [
-    ((8, 32, 128), torch.bfloat16, True, "silu_exp2"),
-    ((16, 64, 256), torch.float16, True, "gelu"),
-]
+# Small FFNs with their own gfx950 config file, keyed by the (N, K) of w_up:
+# (N, K) = (intermediate_dim, hidden_dim) for the ungated kernel and
+# (2 * intermediate_dim, hidden_dim) for the gated one, which reads the same
+# FF-A16W16-fused files. Without y, the M_LEQ_64 entries with one program along
+# N take the store path; N=512-K=128 has several programs along N. Elsewhere
+# these shapes get DEFAULT.json, so the cases run on every arch.
+_SMALL_FILE_KEYS = [(256, 32), (512, 64), (128, 32), (192, 48), (256, 64), (512, 128)]
+_SMALL_FILE_CASES = [
+    (gated, 16, k, n // 2 if gated else n, torch.bfloat16, False, "silu_exp2")
+    for n, k in _SMALL_FILE_KEYS
+    for gated in (False, True)
+] + [(True, 64, 64, 256, torch.float16, True, "gelu")]
 
 
-@pytest.mark.parametrize("shape, dtype, output, activation", _GATED_SMALL_CASES)
-def test_ff_a16w16_fused_gated_small_shared_config(shape, dtype, output, activation):
-    batch, hidden_dim, intermediate_dim = shape
+@pytest.mark.parametrize(
+    "gated, batch, hidden_dim, intermediate_dim, dtype, output, activation",
+    _SMALL_FILE_CASES,
+)
+def test_ff_a16w16_fused_small_ffn_config(
+    gated, batch, hidden_dim, intermediate_dim, dtype, output, activation
+):
     torch.manual_seed(0)
-    ff_gated_test(
-        ff_a16w16_fused_gated,
+    (ff_gated_test if gated else ff_ungated_test)(
+        ff_a16w16_fused_gated if gated else ff_a16w16_fused_ungated,
         batch=batch,
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
