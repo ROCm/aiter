@@ -26,10 +26,12 @@ def get_fused_qk_norm_mrope_layouts(num_warps):
 
 
 _fused_qk_norm_mrope_repr = make_kernel_repr(
-    "fused_qk_norm_mrope_gfx1250", ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE"]
+    "fused_qk_norm_mrope_gfx1250",
+    ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE", "BLOCK_SIZE"],
 )
 _fused_qk_norm_mrope_tdm_repr = make_kernel_repr(
-    "fused_qk_norm_mrope_tdm_gfx1250", ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE"]
+    "fused_qk_norm_mrope_tdm_gfx1250",
+    ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE", "BLOCK_SIZE"],
 )
 
 

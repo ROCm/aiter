@@ -199,8 +199,10 @@ def fused_qk_norm_mrope_cache(
     assert (
         k_cache.dtype == v_cache.dtype == q.dtype and x * k_cache.element_size() == 16
     )
+    assert k.shape[1] == k_heads * HEAD_DIM.value
+    assert block > 0 and block % x == 0
     assert v.shape == k.shape and v.stride(1) == 1
-    assert slot_mapping.dim() == 1
+    assert slot_mapping.dim() == 1 and slot_mapping.stride(0) == 1
     return _launch(
         q,
         k,
