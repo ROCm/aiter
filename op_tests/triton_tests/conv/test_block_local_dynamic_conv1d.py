@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
+import re
+
 import pytest
 import torch
 
@@ -118,6 +121,34 @@ def test_block_local_dynamic_conv1d_accepts_required_views(dtype):
     torch.testing.assert_close(actual, expected)
 
 
+def test_block_local_dynamic_conv1d_accepts_padded_delta_taps():
+    dtype = torch.float16
+    rows, channels, groups = 8, 32, 4
+    x = torch.randn((rows, channels), dtype=dtype, device="cuda")
+    delta_storage = torch.randn((80,), dtype=dtype, device="cuda")
+    delta = delta_storage.as_strided((rows, 2, groups), (10, 6, 1))
+    base = torch.randn((2, channels), dtype=dtype, device="cuda")
+
+    assert delta.stride(0) == delta.stride(1) + groups
+    assert delta.stride(0) < 2 * delta.stride(1)
+    actual = block_local_dynamic_conv1d(x, delta, base, 8, 8)
+    expected = _reference(x, delta, base, 8, 8)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_block_local_dynamic_conv1d_rejects_overlapping_delta_rows():
+    dtype = torch.float16
+    rows, channels, groups = 8, 32, 4
+    x = torch.randn((rows, channels), dtype=dtype, device="cuda")
+    delta_storage = torch.randn((73,), dtype=dtype, device="cuda")
+    delta = delta_storage.as_strided((rows, 2, groups), (9, 6, 1))
+    base = torch.randn((2, channels), dtype=dtype, device="cuda")
+
+    assert delta.stride(0) < delta.stride(1) + groups
+    with pytest.raises(ValueError, match="nonoverlapping"):
+        block_local_dynamic_conv1d(x, delta, base, 8, 8)
+
+
 def test_block_local_dynamic_conv1d_empty_rows():
     dtype = torch.float16
     x = torch.empty((0, 32), dtype=dtype, device="cuda")
@@ -129,6 +160,29 @@ def test_block_local_dynamic_conv1d_empty_rows():
     assert output.shape == x.shape
     assert output.dtype == x.dtype
     assert output.device == x.device
+
+
+def test_block_local_dynamic_conv1d_empty_channels():
+    dtype = torch.bfloat16
+    x = torch.empty((8, 0), dtype=dtype, device="cuda")
+    delta = torch.empty((8, 2, 0), dtype=dtype, device="cuda")
+    base = torch.empty((2, 0), dtype=dtype, device="cuda")
+
+    output = block_local_dynamic_conv1d(x, delta, base, block_size=8, group_size=16)
+
+    assert output.shape == x.shape
+    assert output.dtype == x.dtype
+    assert output.device == x.device
+    assert output.is_contiguous()
+    wrapper_source = inspect.getsource(block_local_dynamic_conv1d.__wrapped__)
+    assert "if output.numel() == 0" in wrapper_source
+
+
+def test_block_local_dynamic_conv1d_uses_int64_address_indices():
+    source = inspect.getsource(dynamic_conv._block_local_dynamic_conv1d_kernel.fn)
+    assert "row = tl.program_id(0).to(tl.int64)" in source
+    assert "tl.program_id(1).to(tl.int64)" in source
+    assert re.search(r"tl\.arange\(\s*0,\s*BLOCK_SIZE\s*\)\.to\(tl\.int64\)", source)
 
 
 def test_block_local_dynamic_conv1d_gfx950_config_is_a_fresh_copy():
