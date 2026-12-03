@@ -405,6 +405,13 @@ def test_moe_blockscale_inputs(topk):
         raise AssertionError("noncontiguous weights were not rejected")
     except ValueError:
         pass
+    try:
+        # moe_sorting packs a route's slot into 8 bits.
+        wide = torch.zeros(1, 257, dtype=dtypes.i32)
+        moe_bs_forward(x[:1], wide, torch.ones_like(wide, dtype=torch.float), *packed)
+        raise AssertionError("top-k 257 was not rejected")
+    except ValueError:
+        pass
     pow2 = torch.tensor([2.0**-126, 2.0**-20, 1.0, 2.0**127])
     assert e8m0_from_pow2(pow2).tolist() == [1, 107, 127, 254], "e8m0 bytes"
     for bad in (0.0, -0.0, -1.0, 1.5, float("inf"), float("nan"), 2.0**-130):
@@ -436,6 +443,33 @@ def test_moe_blockscale_chunked(tokens, topk, chunks):
         bspp._MAX_SLOT_BYTES = saved
     assert torch.equal(whole, chunked), "chunked forward differs from one pass"
     return {"gfx": get_gfx_runtime(), "chunks": chunks, "equal": True}
+
+
+@benchmark()
+def test_moe_blockscale_wide_topk(tokens, topk):
+    """Top-k 128 and up: a padding row's sorted id (T | topk << 24) is then negative.
+
+    Its slot must still decode to a row past the output (a dropped store), not
+    to a live route's row.
+    """
+    from aiter.ops.flydsl.moe_blockscale_pp import moe_bs_forward
+
+    E = ROUTED_EXPERTS
+    w, packed, _ = _setup(1, E, 8, seed=13)
+    gen = torch.Generator(device="cuda").manual_seed(tokens * 1000 + topk)
+    x = torch.randn(tokens, 4096, dtype=dtypes.bf16, generator=gen)
+    ids = torch.stack(
+        [torch.randperm(E, generator=gen, device="cuda")[:topk] for _ in range(tokens)]
+    ).to(dtypes.i32)
+    tw = torch.rand(tokens, topk, generator=gen, device="cuda") / topk
+    # Slot 0 carries most of the weight: the misdecoded padding lands on token
+    # T - 1's slot 0, and a lost route of weight 1/topk hides in the tolerance.
+    tw[:, 0] = 1.0
+    out = moe_bs_forward(x, ids, tw, *packed)
+    ref = run_torch(x, w, tw, ids, 0.0)
+    qref = run_torch(x, w, tw, ids, 0.0, quantized=True)
+    err, residual = _check(f"top-k {topk}, T={tokens}", out, ref, qref)
+    return {"gfx": get_gfx_runtime(), "err": err, "residual": residual}
 
 
 @contextlib.contextmanager
@@ -560,12 +594,56 @@ def test_moe_blockscale_dispatch_scales(tokens, topk):
     return {"gfx": get_gfx_runtime(), "fallbacks": True, "residual": residual}
 
 
+def test_bspp_row_silu_only():
+    """An impl__flydsl_bspp__ row is taken for SiLU only.
+
+    The tuned lookup falls back to activation-agnostic keys, so a Swiglu call
+    of the same shape finds the (SiLU) row; it must go to the default
+    heuristics, not to the backend (which raises for Swiglu). Checked on the
+    dispatch decision: no kernel runs.
+    """
+    import aiter.fused_moe as fm
+    import aiter.ops.flydsl.moe_blockscale_pp as bspp
+
+    tokens, topk = 4096, 8
+    E = ROUTED_EXPERTS
+
+    def dispatch(activation):
+        return fm.get_2stage_cfgs(
+            fm.get_padded_M(tokens),
+            4096,
+            1024,
+            E,
+            topk,
+            dtypes.bf16,
+            dtypes.fp8,
+            dtypes.fp8,
+            aiter.QuantType.per_1x128,
+            True,
+            activation,
+            False,
+            0,
+            0,
+            True,
+            opus_weights_shuffled=True,
+            input_dtype=dtypes.bf16,
+        )
+
+    def backend(metadata):
+        return getattr(metadata.full_impl, "implementation", None)
+
+    with tuned_rows([bspp_row(tokens, E, topk)]):
+        assert backend(dispatch(aiter.ActivationType.Silu)) is bspp.run_moe_bs_pp_impl
+        assert backend(dispatch(aiter.ActivationType.Swiglu)) is None
+
+
 # The @benchmark sweeps take shape arguments: pytest runs the wrappers below.
 for _fn in (
     test_moe_blockscale,
     test_moe_blockscale_graph,
     test_moe_blockscale_inputs,
     test_moe_blockscale_chunked,
+    test_moe_blockscale_wide_topk,
     test_moe_blockscale_dispatch,
     test_moe_blockscale_dispatch_scales,
 ):
@@ -598,6 +676,11 @@ def test_graph_replay(tokens, topk, experts):
 @pytest.mark.parametrize("topk", [8, 9])
 def test_inputs(topk):
     test_moe_blockscale_inputs(topk)
+
+
+@pytest.mark.parametrize("tokens,topk", [(1, 128), (3, 128), (2, 200)])
+def test_wide_topk(tokens, topk):
+    test_moe_blockscale_wide_topk(tokens, topk)
 
 
 @pytest.mark.parametrize("topk", [8, 9])
@@ -673,6 +756,13 @@ def main():
     )
     summarize(
         "moe_blockscale inputs", [test_moe_blockscale_inputs(k) for k in args.topk]
+    )
+    summarize(
+        "moe_blockscale wide top-k",
+        [
+            test_moe_blockscale_wide_topk(t, k)
+            for t, k in ((1, 128), (3, 128), (2, 200))
+        ],
     )
     summarize(
         "moe_blockscale token chunks",

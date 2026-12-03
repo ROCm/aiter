@@ -193,6 +193,9 @@ def moe_bs_forward(
         )
     if not (w13.is_contiguous() and w2.is_contiguous()):
         raise ValueError("moe_bs_forward needs contiguous w13 / w2")
+    if not 0 < topk <= 256:
+        # moe_sorting packs a route's slot into the top byte of its sorted id.
+        raise ValueError(f"moe_bs_forward supports top-k 1..256, got {topk}")
     if out is None:
         out = torch.empty_like(x)
     if T == 0:

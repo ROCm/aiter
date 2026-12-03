@@ -3286,6 +3286,17 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding FlyDSL tuned config for unsupported "
                 f"activation {activation}; using default heuristics"
             )
+        elif (
+            kn1.startswith("impl__flydsl_bspp__") and activation != ActivationType.Silu
+        ):
+            # The activation-agnostic fallback lookup can match this row for
+            # Swiglu, which the generic FlyDSL check above lets through; the
+            # backend implements SiLU only.
+            cfg = None
+            logger.warning(
+                f"[fused_moe] discarding FlyDSL block-FP8 config for unsupported "
+                f"activation {activation}; using default heuristics"
+            )
         elif _exclude_flydsl_bspp and kn1.startswith("impl__flydsl_bspp__"):
             cfg = None
             logger.warning(

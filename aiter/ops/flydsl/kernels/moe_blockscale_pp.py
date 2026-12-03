@@ -218,7 +218,10 @@ class StoreSlotBf16:
         out = []
         for i in range_constexpr(N_TILES_A):
             sid = Vec(self._at(base + h * LDS_BLOCK_M + i * 16).load())[0]
-            out.append((sid & 0xFFFFFF) * self.topk + (sid >> 24))
+            # The slot is the top byte: masked, as from top-k 128 a padding
+            # row's sentinel (T | topk << 24) is negative and an arithmetic
+            # shift would land it on a live row instead of past the buffer.
+            out.append((sid & 0xFFFFFF) * self.topk + ((sid >> 24) & 0xFF))
         return out
 
     def quad_offsets(self, rows, valid):
