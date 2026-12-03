@@ -75,9 +75,10 @@ DECLINED = _Declined()
 # "fhmoe" inside the `fhmoe_` custom op, the same way, for calls with a shared expert;
 # "comm_fused" at the top of `CommFusedMoeRuntime.run`, with `runtime` (the instance),
 # its keyword arguments by name and `moe_args` (the `_fused_moe_impl` arguments);
-# "mega_tp" at the top of `MegaMoeTP.forward`, with `mtp` (the instance), `x`
-# (`x_local`) and the other arguments by name.
-ENTRIES = ("api", "op", "fhmoe", "comm_fused", "mega_tp")
+# "mega_gfx1250" at the top of `MegaMoEGfx1250.forward`, with `mega` (the instance) and
+# its arguments by name; "mega_tp" at the top of `MegaMoeTP.forward`, with `mtp` (the
+# instance), `x` (`x_local`) and the other arguments by name.
+ENTRIES = ("api", "op", "fhmoe", "comm_fused", "mega_gfx1250", "mega_tp")
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ _BUILTIN_MODULES: tuple = (
     "aiter.moev2.migration.fhmoe",
     "aiter.moev2.migration.comm_fused",
     "aiter.moev2.migration.grouped_gfx1250",
+    "aiter.moev2.migration.mega_moe_gfx1250",
     "aiter.moev2.migration.mega_moe_tp",
 )
 
