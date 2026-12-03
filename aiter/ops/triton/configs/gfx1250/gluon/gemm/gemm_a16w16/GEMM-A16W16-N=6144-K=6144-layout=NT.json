@@ -9,6 +9,9 @@
         "kernel_type": "compute_bound",
         "num_ctas": 4,
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "REGISTER_STORE": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 0
     }
 }
