@@ -1,0 +1,6 @@
+{
+  "128": {"num_warps": 8, "R": 8, "min_rows": 1, "max_progs": 256, "min_progs": 16},
+  "2048": {"num_warps": 8, "R": 8, "min_rows": 1, "max_progs": 256, "min_progs": 64},
+  "4096": {"num_warps": 8, "R": 16, "min_rows": 1, "max_progs": 256, "min_progs": 256},
+  "1048576": {"num_warps": 16, "R": 16, "min_rows": 1, "max_progs": 256, "min_progs": 256}
+}

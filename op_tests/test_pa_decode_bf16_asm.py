@@ -33,8 +33,10 @@ from aiter import dtypes
 from aiter.test_common import benchmark, checkAllclose, perftest
 
 current_gfx = aiter.get_gfx()
-if current_gfx != "gfx1250":
-    print(f"Skipping test_pa_decode_bf16_asm.py: requires gfx1250, got {current_gfx}")
+if current_gfx != "gfx1250" or not aiter.is_gfx1250_asm_supported():
+    print(
+        f"Skipping test_pa_decode_bf16_asm.py: requires gfx1250 B0+, got {current_gfx}"
+    )
     sys.exit(0)
 
 torch.set_default_device("cuda")

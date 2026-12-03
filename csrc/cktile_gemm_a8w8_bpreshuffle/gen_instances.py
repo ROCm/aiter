@@ -22,6 +22,7 @@ from gemm_a8w8_bpreshuffle_cktile_common import (
     DEFAULT_PIPELINE,
     PIPELINE_IDS,
     default_kernels_dict,
+    filter_lds_kernels,
     kernelInstance,
     kernels_by_name,
     kernels_list,
@@ -299,6 +300,12 @@ torch::Tensor
             f.write(MAINFEST_end)
 
     def gen_instances(self, kernels_dict):
+        if self.istune:
+            kernels_dict = filter_lds_kernels(kernels_dict, verbose=True)
+            if not kernels_dict:
+                raise ValueError(
+                    "No CK-Tile tuning candidates remain after LDS filtering"
+                )
         if os.path.exists(self.impl_path):
             shutil.rmtree(self.impl_path)
         os.mkdir(self.impl_path)

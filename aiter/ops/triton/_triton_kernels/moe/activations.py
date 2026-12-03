@@ -9,6 +9,8 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _clip_repr = make_kernel_repr("moe_activation_clip", ["clip_lower"])
 _swiglu_repr = make_kernel_repr("moe_swiglu", ["ADD_RESIDUAL"])
+_situ_repr = make_kernel_repr("moe_situ", [])
+_situ_fast_repr = make_kernel_repr("moe_situ_fast", [])
 _silu_repr = make_kernel_repr("moe_silu", [])
 _silu_grad_repr = make_kernel_repr("moe_silu_grad", [])
 _gelu_tanh_repr = make_kernel_repr("moe_gelu_tanh", [])
@@ -57,6 +59,52 @@ def _swiglu(input, alpha, limit, ADD_RESIDUAL: tl.constexpr):
         return tl.fma(s, linear, s)  # s * (linear + 1)
     else:
         return s * linear
+
+
+@triton.jit(repr=_situ_repr)
+def _situ(input, beta, linear_beta):
+    """
+    SiTU activation on interleaved (gate, up) column pairs.
+
+    Returns beta * tanh(gate / beta) * sigmoid(gate) * linear_beta * tanh(up / linear_beta).
+    SiTU is bounded, so it takes no clamp limit.
+    """
+    gate, up = tl.split(tl.reshape(input, (input.shape[0], input.shape[1] // 2, 2)))
+    gate = gate.to(tl.float32)
+    up = up.to(tl.float32)
+    # 3 exp2 + 3 fast reciprocals: tanh(x / b) = 2 / (1 + exp2(-2 * log2(e) / b * x)) - 1.
+    log2e: tl.constexpr = 1.4426950408889634
+    sig_g = fast_dividef(1.0, 1.0 + tl.exp2(-log2e * gate))
+    tanh_g = fast_dividef(2.0, 1.0 + tl.exp2((-2.0 * log2e / beta) * gate)) - 1.0
+    tanh_u = fast_dividef(2.0, 1.0 + tl.exp2((-2.0 * log2e / linear_beta) * up)) - 1.0
+    return (beta * linear_beta) * tanh_g * sig_g * tanh_u
+
+
+@triton.jit(repr=_situ_fast_repr)
+def _situ_fast(input, beta, linear_beta):
+    """
+    SiTU with one reciprocal: 3 exp2 + 1 rcp per output instead of 3 + 3.
+
+    beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
+      = beta * linear_beta * (1 - e2) * (1 - e3) / ((1 + e1) * (1 + e2) * (1 + e3)),
+    e1 = exp(-g), e2 = exp(-2 g / beta), e3 = exp(-2 u / linear_beta).
+    The exponents are clamped where the factors have saturated, so no inf / inf.
+    Not bit-identical to _situ (one rounded division instead of three).
+    """
+    gate, up = tl.split(tl.reshape(input, (input.shape[0], input.shape[1] // 2, 2)))
+    gate = gate.to(tl.float32)
+    up = up.to(tl.float32)
+    log2e: tl.constexpr = 1.4426950408889634
+    # exp2 arguments stay within +-64: the saturated factors are exact to fp32 there.
+    a1 = tl.minimum(tl.maximum(-log2e * gate, -64.0), 64.0)
+    a2 = tl.minimum(tl.maximum((-2.0 * log2e / beta) * gate, -64.0), 64.0)
+    a3 = tl.minimum(tl.maximum((-2.0 * log2e / linear_beta) * up, -64.0), 64.0)
+    e1 = tl.exp2(a1)
+    e2 = tl.exp2(a2)
+    e3 = tl.exp2(a3)
+    num = (1.0 - e2) * (1.0 - e3)
+    den = (1.0 + e1) * (1.0 + e2) * (1.0 + e3)
+    return (beta * linear_beta) * fast_dividef(num, den)
 
 
 @triton.jit(repr=_silu_repr)

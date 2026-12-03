@@ -119,6 +119,41 @@ def downcast_to_mxfp(
     return out_quant_tensor, out_scale
 
 
+def downcast_to_mxfp8_rows(
+    src_tensor: torch.Tensor, out_quant_type: torch.dtype, pow2_scale: bool = False
+):
+    """Per-row MXFP8 quant of a 2-D activation (blocks of 32 along the last dim): the same kernel
+    and math as downcast_to_mxfp(src, fp8, axis=1), byte for byte, launched with 16 x 512 blocks
+    (the 128 x 32 blocks of downcast_to_mxfp run at ~15% of the memory bandwidth for a token row).
+    pow2_scale as in downcast_to_mxfp (True is the dynamic_mxfp8_quant scale scheme)."""
+    assert src_tensor.ndim == 2 and out_quant_type in (
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+    )
+    src = src_tensor if src_tensor.stride(-1) == 1 else src_tensor.contiguous()
+    M, L = src.shape
+    out = src.new_empty((M, L), dtype=out_quant_type)
+    scale = src.new_empty((M, triton.cdiv(L, 32)), dtype=torch.uint8)
+    BLOCK_OUT_DIM, BLOCK_QUANT_DIM = 16, 512
+    _downcast_to_mxfp[(triton.cdiv(M, BLOCK_OUT_DIM), triton.cdiv(L, BLOCK_QUANT_DIM))](
+        out,
+        *out.stride(),
+        scale,
+        *scale.stride(),
+        src,
+        *src.stride(),
+        M,
+        L,
+        BLOCK_OUT_DIM,
+        BLOCK_QUANT_DIM,
+        DequantScaleRoundingMode.ROUND_UP.value,
+        pow2_scale,
+        num_warps=4,
+    )
+    return out, scale
+
+
 def dequant_x_blockscale(x, x_scales, per_row_x_scale, group_shape):
     assert x_scales is not None
     group_shape_m, _, group_shape_k = group_shape

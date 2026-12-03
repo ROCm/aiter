@@ -78,9 +78,8 @@ def test_top_k_renorm_probs(batch_size, vocab_size, k):
 def test_top_k_renorm_probs_per_row_k(batch_size, vocab_size):
     """Per-row top-k tensor: small k, k > 50, and disabled (k == vocab_size).
 
-    Only the scalar overload was covered, and it is the one case where the
-    host-side `max_k` always equals the per-row k. A tensor sends
-    `top_k_val = 0`, which falls back to `max_k = 50`.
+    Exercise per-row k independently of the scalar placeholder, including
+    values above the historical host-side default of 50.
     """
     torch.manual_seed(42)
     pre_norm_prob = torch.rand(batch_size, vocab_size).to(0)
@@ -112,6 +111,45 @@ def test_top_k_renorm_probs_per_row_k(batch_size, vocab_size):
             rtol=1e-3,
             atol=1e-3,
         )
+
+
+@pytest.mark.parametrize("disabled_k", [-1, 0])
+@pytest.mark.parametrize("mode", ["scalar", "uniform_tensor", "mixed_tensor"])
+@pytest.mark.parametrize("vocab_size", [17, 500, 128256])
+def test_top_k_renorm_probs_disabled(disabled_k, mode, vocab_size):
+    """Disabled rows preserve the distribution and remain safe to sample."""
+    torch.manual_seed(42)
+    ks = [disabled_k] * 6
+    if mode == "mixed_tensor":
+        ks = [disabled_k, 10, 100, vocab_size, vocab_size + 1, disabled_k]
+    probs = torch.randn(len(ks), vocab_size).softmax(dim=-1)
+    original_probs = probs.clone()
+    k_arr = None if mode == "scalar" else torch.tensor(ks, dtype=torch.int32)
+    original_k = None if k_arr is None else k_arr.clone()
+    # A tensor must take precedence over even a positive scalar placeholder.
+    k_scalar = disabled_k if k_arr is None else 1
+
+    result = torch.ops.aiter.top_k_renorm_probs(probs, k_arr, k_scalar)
+    expected = probs.clone()
+    for row, k in enumerate(ks):
+        if 0 < k < vocab_size:
+            pivot = probs[row].topk(k).values[-1]
+            expected[row].masked_fill_(probs[row] < pivot, 0)
+    expected /= expected.sum(dim=-1, keepdim=True)
+
+    assert torch.isfinite(result).all()
+    assert (result >= 0).all()
+    torch.testing.assert_close(result.sum(dim=-1), torch.ones(len(ks)))
+    torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-7)
+    assert torch.equal(result > 0, expected > 0)
+    torch.testing.assert_close(probs, original_probs, rtol=0, atol=0)
+    if k_arr is not None:
+        assert torch.equal(k_arr, original_k)
+
+    # Check probabilities first so a regression cannot poison the GPU context
+    # with the downstream multinomial assertion seen in ATOM #3967.
+    samples = torch.multinomial(result, num_samples=32, replacement=True)
+    assert (expected.gather(1, samples) > 0).all()
 
 
 _RADIX_ROWSTART_SRC = """
@@ -272,6 +310,41 @@ def test_top_k_top_p_joint_sampling_from_probs(batch_size, vocab_size, p, k):
         assert torch.all(mask[torch.arange(batch_size), samples] == 1), normalized_prob[
             torch.arange(batch_size), samples
         ]
+
+
+@pytest.mark.parametrize("disabled_k", [-1, 0])
+@pytest.mark.parametrize("mode", ["scalar", "uniform_tensor", "mixed_tensor"])
+@pytest.mark.parametrize("vocab_size", [17, 500, 128256])
+@pytest.mark.parametrize("p", [0.5, 1.0])
+def test_top_k_top_p_sampling_disabled_top_k(disabled_k, mode, vocab_size, p):
+    """k <= 0 disables top-k, as in top_k_renorm_probs.
+
+    With the same RNG state, a disabled row must draw exactly the token that
+    k == vocab_size (which keeps every candidate) draws.
+    """
+    torch.manual_seed(42)
+    ks = [disabled_k] * 6
+    if mode == "mixed_tensor":
+        ks = [disabled_k, 1, 10, vocab_size, vocab_size + 1, disabled_k]
+    probs = torch.randn(len(ks), vocab_size).softmax(dim=-1)
+    ref_ks = [vocab_size if k <= 0 else k for k in ks]
+    if mode == "scalar":
+        args, ref_args = (None, disabled_k), (None, vocab_size)
+    else:
+        # A tensor must take precedence over a positive scalar placeholder.
+        args = (torch.tensor(ks, dtype=torch.int32), 1)
+        ref_args = (torch.tensor(ref_ks, dtype=torch.int32), 1)
+
+    for seed in range(20):
+        torch.manual_seed(seed)
+        samples = torch.ops.aiter.top_k_top_p_sampling_from_probs(
+            probs, None, *args, None, p, deterministic=True
+        )
+        torch.manual_seed(seed)
+        expected = torch.ops.aiter.top_k_top_p_sampling_from_probs(
+            probs, None, *ref_args, None, p, deterministic=True
+        )
+        assert torch.equal(samples, expected), (seed, samples, expected)
 
 
 def _create_controlled_probs(scenario: str, vocab_size: int = 1000):

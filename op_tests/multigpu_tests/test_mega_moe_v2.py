@@ -15,8 +15,9 @@ reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) on 8 ranks, or DeepSeek-V4.1-Flash
-(--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2 ranks).
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks, or
+DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
+ranks).
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -97,6 +98,14 @@ NETWORKS = {
         "experts": 384,
         "topk": 6,
         "swiglu_limit": 10.0,
+    },
+    # Kimi-K2.6: SiLU without a SwiGLU clamp.
+    "kimi_k26": {
+        "model_dim": 7168,
+        "inter_dim": 2048,
+        "experts": 384,
+        "topk": 8,
+        "swiglu_limit": 0.0,
     },
     "r1_v3": {
         "model_dim": 7168,
@@ -2186,8 +2195,12 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash"):
-            raise ValueError("--suite routes needs --network v4_pro or v41_flash")
+        if args.network not in ("v4_pro", "v41_flash", "kimi_k26") or (
+            args.network == "kimi_k26" and args.quant != "a8w4"
+        ):
+            raise ValueError(
+                "--suite routes needs --network v4_pro or v41_flash, or kimi_k26 with --quant a8w4"
+            )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
                 "--shared-in-only needs --network v41_flash --quant a8w4 without --time-only"

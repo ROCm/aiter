@@ -15,8 +15,14 @@ V2=tests/test_flash_attn_triton_amd.py
 V3=hopper/test_flash_attn_triton_amd.py
 status=0
 # Triton 3.9: these fault or hang in bwd_kernel_fused_causal (LLVM miscompile, fix pending in
-# https://github.com/llvm/llvm-project/pull/226689).
-OUTPUT_KNOWN_FAIL=(--deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-True]" --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-False]")
+# https://github.com/llvm/llvm-project/pull/226689). The alibi=True twins abort the same way
+# (dropout 0.17, d 128, causal, mha), and an abort ends the whole pytest line.
+OUTPUT_KNOWN_FAIL=(
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-False-False-mha-dtype0-False]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-True]"
+    --deselect "test_flash_attn_triton_amd.py::test_flash_attn_output[0.0-0.17-2048-2048-128-True-False-True-False-mha-dtype0-False]"
+)
 VARLEN_KNOWN_FAIL=(--deselect "test_flash_attn_triton_amd.py::test_flash_attn_varlen_output[0.0-0.17-1024-1024-32-True-False-True-False-mha-dtype0-False]")
 
 case "${1:-}" in
@@ -27,9 +33,10 @@ v2-pr)
     ;;
 v2-pr-rdna3)
     # Triton 3.9 fails these mha cases on RDNA3 (gfx1100), some by crashing the process: no
-    # dropout with causal and head dim 32-64, and dropout with head dim 96-128. Param ids are
-    # softcap-dropout-seqlen_q-seqlen_k-d-causal-...-mha_type-dtype-kvpacked.
-    RDNA3_KNOWN_FAIL="-mha- and (0.0-2048-2048-32-True- or 0.0-2048-2048-59-True- or 0.0-2048-2048-64-True- or 0.17-2048-2048-96- or 0.17-2048-2048-111- or 0.17-2048-2048-128-)"
+    # dropout with causal and head dim 32-64, dropout with causal, no alibi and head dim 32, and
+    # dropout with head dim 96-128. Param ids are
+    # softcap-dropout-seqlen_q-seqlen_k-d-causal-local-alibi-...-mha_type-dtype-kvpacked.
+    RDNA3_KNOWN_FAIL="-mha- and (0.0-2048-2048-32-True- or 0.0-2048-2048-59-True- or 0.0-2048-2048-64-True- or 0.17-2048-2048-32-True-False-False- or 0.17-2048-2048-96- or 0.17-2048-2048-111- or 0.17-2048-2048-128-)"
     pytest -v --reruns 2 --timeout=120 $V2::test_flash_attn_output -k "2048-2048 and not ($RDNA3_KNOWN_FAIL)" || status=1
     ;;
 v2-full)

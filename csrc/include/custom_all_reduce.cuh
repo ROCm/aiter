@@ -1555,12 +1555,13 @@ __global__ void __launch_bounds__(512, 1) reduce_scatter_cross_device_store(
             *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id) = add_rslt;
         }
         __syncthreads();
-        if(!active)
-            continue;
-
-        // cross device store
-        P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
-        tmps[warp_id][rank * part + idx] = rslt;
+        if(active)
+        {
+            // cross device store
+            P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
+            tmps[warp_id][rank * part + idx] = rslt;
+        }
+        __syncthreads();
     }
     // NOTE: must use final_sync=false (RELEASE/ACQUIRE) here. Stage 2
     // (local_device_load_rmsnorm*) on each rank reads `tmps` on the
@@ -2751,6 +2752,7 @@ __global__ void __launch_bounds__(1024, 1)
             vec                    = tmp_smem[lane_id];
             tmps[warp_id][idx_pack] = vec;
         }
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3218,6 +3220,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3368,6 +3371,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;

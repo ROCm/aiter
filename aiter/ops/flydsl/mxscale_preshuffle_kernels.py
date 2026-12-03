@@ -605,7 +605,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # buffer sizes): that call runs the heuristic tile like any other non-4-wave call.
         if (
             Out.dtype == torch.bfloat16
-            and w_scale_block == "1x32"
+            and w_scale_block in ("1x32", "32x32")
             and fits_4wave(int(XQ.shape[0]), int(WQ.shape[0]), int(XQ.shape[1]))
         ):
             from .gemm_a8w8_mxfp8_4wave import run_gemm_a8w8_mxfp8_4wave
@@ -613,7 +613,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             return run_gemm_a8w8_mxfp8_4wave(
                 XQ, WQ, x_scale, w_scale, Out, kernel_name, w_scale_block
             )
-        # The 4-wave kernel writes bf16, reads 1x32 w_scales only and takes the shapes of
+        # The 4-wave kernel writes bf16, reads 1x32 / 32x32 w_scales and takes the shapes of
         # ``fits_shape``; any other call runs the mxpsh heuristic tile for this (tuned)
         # shape instead.
         kernel_name = None
