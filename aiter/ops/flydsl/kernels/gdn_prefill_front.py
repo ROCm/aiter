@@ -4,10 +4,12 @@
 """Gated DeltaNet prefill front end for gfx942: in_proj qkvz rows -> varlen causal
 conv (width 4) + SiLU -> q/k/v split -> q/k L2 norm, in one pass.
 
-Grid (2H + HV, total_chunks): one workgroup per (head, 128-token chunk of a sequence),
-the chunks flattened as in CausalConvPrefillMetadata (sequence_ids / chunk_ids), so a
-ragged batch launches no empty workgroups. Heads vary fastest, so concurrent workgroups read neighbouring 256-byte
-head slices of the same rows; each still reads its rows at the qkvz row stride. With
+Grid (2H + HV, total_chunks): one workgroup per (head, 128-token chunk of a
+sequence), the chunks flattened as in CausalConvPrefillMetadata (sequence_ids /
+chunk_ids), so a ragged batch launches no empty workgroups. Heads vary fastest, so
+concurrent workgroups read neighbouring 256-byte head slices of the same rows; each
+still reads its rows at the qkvz row stride. A token group past the end of its
+sequence skips the conv. With
 8 KiB rows (TP4) the time depends on the qkvz / output placement: the wrapper skips it.
 Each thread owns 8 channels (one 16-byte vector) of 8 consecutive tokens and keeps
 the 3-token causal halo in registers. The 16 lanes of a token sit in one DPP row,

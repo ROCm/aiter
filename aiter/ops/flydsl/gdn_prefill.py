@@ -57,18 +57,22 @@ def gdn_prefill_front_supported(
     conv_state: torch.Tensor,
     num_k_heads: int,
     num_v_heads: int,
-    qkvz_layout: str = "flat",
+    *,
+    qkvz_layout: str,
 ) -> bool:
     """True when :func:`flydsl_gdn_prefill_front` can serve these tensors.
 
     Requires gfx942, the Qwen3.8 per-rank head counts (``num_k_heads``,
     ``num_v_heads``) of ``(16, 48)`` or ``(8, 24)`` (TP1/TP2), the flat ``[q|k|v|z]``
-    in_proj layout (``qkvz_layout="flat"``; the interleaved Qwen3-Next layout returns
-    False), bf16
-    activations, weights and conv state, 128-wide heads, width-4 conv weights
-    ``[2HD + HVD, 4]``, a conv state pool ``[slots, conv_dim, 3]`` with contiguous
-    slot rows that do not overlap, 16-byte aligned rows, less than 2 GiB of ``qkvz``
-    and of ``v`` and all tensors on one GPU. Callers keep their unfused path when this returns False.
+    in_proj layout, bf16 activations, weights and conv state, 128-wide heads, width-4
+    conv weights ``[2HD + HVD, 4]``, a conv state pool ``[slots, conv_dim, 3]`` with
+    contiguous slot rows that do not overlap, 16-byte aligned rows, less than 2 GiB of
+    ``qkvz`` and of ``v``, and all tensors on one GPU. Callers keep their unfused path
+    when this returns False.
+
+    ``qkvz_layout`` is required, as in the fused decode ops (other aiter ops default
+    it to "interleaved"): "flat" is accepted; the interleaved Qwen3-Next layout has
+    the same shapes and returns False.
     """
     if qkvz_layout != _QKVZ_LAYOUT:
         return False
@@ -180,7 +184,8 @@ def flydsl_gdn_prefill_front(
     num_k_heads: int,
     num_v_heads: int,
     metadata: CausalConvPrefillMetadata | None = None,
-    qkvz_layout: str = "flat",
+    *,
+    qkvz_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Conv + SiLU + split + q/k L2 norm of a varlen prefill batch.
 
@@ -203,7 +208,9 @@ def flydsl_gdn_prefill_front(
         f"reads the flat [q|k|v|z] layout (Qwen3.5/3.8), got qkvz_layout={qkvz_layout!r}",
     )
     _require(
-        gdn_prefill_front_supported(qkvz, conv_weight, conv_state, H, HV),
+        gdn_prefill_front_supported(
+            qkvz, conv_weight, conv_state, H, HV, qkvz_layout=qkvz_layout
+        ),
         "unsupported arch or tensors; gate on gdn_prefill_front_supported()",
     )
 

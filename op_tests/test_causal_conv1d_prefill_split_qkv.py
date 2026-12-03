@@ -697,21 +697,14 @@ def test_gdn_prefill_front_matches_reference(cu, with_is, num_k_heads, num_v_hea
     ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, num_k_heads, num_v_heads)
     cs_work = cs.clone()
     q, k, v = flydsl_gdn_prefill_front(
-        qkvz,
-        w,
-        cs_work,
-        ci,
-        hi,
-        qsl,
-        num_k_heads,
-        num_v_heads,
+        qkvz, w, cs_work, ci, hi, qsl, num_k_heads, num_v_heads, qkvz_layout="flat"
     )
     for name, got, want in zip(("q", "k", "v", "conv_state"), (q, k, v, cs_work), ref):
         err = checkAllclose(
             want.to(dtypes.fp32),
             got.to(dtypes.fp32),
             rtol=1e-2,
-            atol=2e-2,
+            atol=1e-3,
             msg=f"gdn front {name}",
         )
         assert err == 0, f"gdn front {name}: mismatch ratio {err}"
@@ -732,7 +725,9 @@ def test_gdn_prefill_front_pad_slot(with_is):
     ci[1] = -1
     q_ref, k_ref, v_ref, cs_ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, 8, 24)
     cs_work = cs.clone()
-    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, hi, qsl, 8, 24)
+    q, k, v = flydsl_gdn_prefill_front(
+        qkvz, w, cs_work, ci, hi, qsl, 8, 24, qkvz_layout="flat"
+    )
     live = torch.ones(cu[-1], dtype=torch.bool, device="cuda")
     live[cu[1] : cu[2]] = False
     for name, got, want in (("q", q, q_ref), ("k", k, k_ref), ("v", v, v_ref)):
@@ -740,7 +735,7 @@ def test_gdn_prefill_front_pad_slot(with_is):
             want[0, live].to(dtypes.fp32),
             got[0, live].to(dtypes.fp32),
             rtol=1e-2,
-            atol=2e-2,
+            atol=1e-3,
             msg=f"gdn front {name} with a pad slot",
         )
         assert err == 0, f"gdn front {name} with a pad slot: mismatch ratio {err}"
@@ -770,14 +765,18 @@ def test_gdn_prefill_front_flag_dtypes(monkeypatch):
     outs = {}
     for name, flag in flags.items():
         cs_work = cs.clone()
-        q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, flag, qsl, 8, 24)
+        q, k, v = flydsl_gdn_prefill_front(
+            qkvz, w, cs_work, ci, flag, qsl, 8, 24, qkvz_layout="flat"
+        )
         outs[name] = (q, k, v, cs_work)
     for name, got in outs.items():
         for a, b in zip(outs["int32"], got):
             assert torch.equal(a, b), f"has_initial_state as {name} differs"
     monkeypatch.setattr(gdn_prefill, "_MAX_GRID_Y", 3)
     with pytest.raises(ValueError, match="at most 3 chunks"):
-        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24)
+        flydsl_gdn_prefill_front(
+            qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, qkvz_layout="flat"
+        )
 
 
 @_gdn_front_only
@@ -801,7 +800,9 @@ def test_gdn_prefill_front_accumulates_products_in_fp32():
     hi = torch.zeros(1, dtype=torch.bool, device="cuda")
     qsl = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
     ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, H, HV)
-    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, H, HV)
+    q, k, v = flydsl_gdn_prefill_front(
+        qkvz, w, cs.clone(), ci, hi, qsl, H, HV, qkvz_layout="flat"
+    )
     for name, got, want in (("q", q, ref[0]), ("k", k, ref[1]), ("v", v, ref[2])):
         err = checkAllclose(
             want[0, 1].to(dtypes.fp32),
@@ -842,7 +843,7 @@ def test_gdn_prefill_front_metadata_and_placement():
     ):
         cs_work = cs.clone()
         q, k, v = flydsl_gdn_prefill_front(
-            qkvz, w, cs_work, ci, hi, qsl, 8, 24, metadata
+            qkvz, w, cs_work, ci, hi, qsl, 8, 24, metadata, qkvz_layout="flat"
         )
         outs.append((q, k, v, cs_work))
     for name, got, want in zip(("q", "k", "v"), outs[0], ref):
@@ -850,7 +851,7 @@ def test_gdn_prefill_front_metadata_and_placement():
             want.to(dtypes.fp32),
             got.to(dtypes.fp32),
             rtol=1e-2,
-            atol=2e-2,
+            atol=1e-3,
             msg=f"gdn front ragged {name}",
         )
         assert err == 0, f"gdn front ragged {name}: mismatch ratio {err}"
@@ -871,17 +872,25 @@ def test_gdn_prefill_front_metadata_and_placement():
         lens, query_start_loc=qsl, block_sizes=(), shared_chunk_grids={128: strided}
     )
     cs_work = cs.clone()
-    got = (*flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, hi, qsl, 8, 24, shared),)
+    got = (
+        *flydsl_gdn_prefill_front(
+            qkvz, w, cs_work, ci, hi, qsl, 8, 24, shared, qkvz_layout="flat"
+        ),
+    )
     for a, b in zip(outs[0], (*got, cs_work)):
         assert torch.equal(a, b), "a strided chunk grid changed the result"
     other = build_causal_conv_prefill_metadata(lens, query_start_loc=qsl.clone())
     with pytest.raises(ValueError):
-        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, other)
-    assert not gdn_prefill_front_supported(qkvz, w, cs.cpu(), 8, 24)
+        flydsl_gdn_prefill_front(
+            qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, other, qkvz_layout="flat"
+        )
+    assert not gdn_prefill_front_supported(qkvz, w, cs.cpu(), 8, 24, qkvz_layout="flat")
     # slots that overlap in memory (slot stride below conv_dim * 3) are rejected
     C = cs.shape[1]
     overlapping = cs.new_zeros(cs.numel()).as_strided(cs.shape, (C, 3, 1))
-    assert not gdn_prefill_front_supported(qkvz, w, overlapping, 8, 24)
+    assert not gdn_prefill_front_supported(
+        qkvz, w, overlapping, 8, 24, qkvz_layout="flat"
+    )
     # rows with a small stride whose last row still ends past 2 GiB (a meta tensor:
     # only shapes and strides are read)
     tail = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
@@ -893,7 +902,9 @@ def test_gdn_prefill_front_metadata_and_placement():
     # flags of another rank or dtype are rejected before the launch
     for bad in (hi.view(-1, 1), hi.float()):
         with pytest.raises(ValueError, match="has_initial_state"):
-            flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, bad, qsl, 8, 24)
+            flydsl_gdn_prefill_front(
+                qkvz, w, cs.clone(), ci, bad, qsl, 8, 24, qkvz_layout="flat"
+            )
 
 
 @_gdn_front_only
@@ -911,9 +922,13 @@ def test_gdn_prefill_front_rejects_non_qwen38_heads(num_k_heads, num_v_heads):
     qkvz, w, cs, ci, hi, qsl = make_gdn_front_inputs(
         [0, 64], num_k_heads, num_v_heads, False
     )
-    assert not gdn_prefill_front_supported(qkvz, w, cs, num_k_heads, num_v_heads)
+    assert not gdn_prefill_front_supported(
+        qkvz, w, cs, num_k_heads, num_v_heads, qkvz_layout="flat"
+    )
     with pytest.raises(ValueError, match="gdn_prefill_front_supported"):
-        flydsl_gdn_prefill_front(qkvz, w, cs, ci, hi, qsl, num_k_heads, num_v_heads)
+        flydsl_gdn_prefill_front(
+            qkvz, w, cs, ci, hi, qsl, num_k_heads, num_v_heads, qkvz_layout="flat"
+        )
 
 
 @_gdn_front_only
@@ -924,7 +939,7 @@ def test_gdn_prefill_front_rejects_interleaved_layout():
     )
 
     qkvz, w, cs, ci, hi, qsl = make_gdn_front_inputs([0, 64], 8, 24, False)
-    assert gdn_prefill_front_supported(qkvz, w, cs, 8, 24)
+    assert gdn_prefill_front_supported(qkvz, w, cs, 8, 24, qkvz_layout="flat")
     # Qwen3-Next packs qkvz per k-head group: same shapes, other element order.
     assert not gdn_prefill_front_supported(
         qkvz, w, cs, 8, 24, qkvz_layout="interleaved"
@@ -983,7 +998,7 @@ def test_gdn_prefill_front_benchmark(
 
     candidates = {
         "flydsl_front": lambda state: flydsl_gdn_prefill_front(
-            qkvz, w, state, ci, hi, qsl, H, HV, metadata
+            qkvz, w, state, ci, hi, qsl, H, HV, metadata, qkvz_layout="flat"
         ),
         "hip+l2norm": hip_l2norm,
     }
@@ -998,7 +1013,7 @@ def test_gdn_prefill_front_benchmark(
                 want.to(dtypes.fp32),
                 g.to(dtypes.fp32),
                 rtol=1e-2,
-                atol=5e-2,
+                atol=1e-3,
                 msg=f"{name}: {label}",
             )
             for label, g, want in zip(("q", "k", "v", "conv_state"), got, ref)
