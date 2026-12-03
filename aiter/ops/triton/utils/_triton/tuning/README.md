@@ -80,23 +80,30 @@ is around 10^5 configs per M, a gluon family a few hundred to a few thousand.
 ## Compute-bound and memory-bound shapes
 
 `bound_class` in `space.py` compares the arithmetic intensity of the shape with the ridge point
-of the arch. The intensity is the GEMM FLOPs divided by the bytes of A and B (at the element
-widths of the kernel, `bits`) and of a 16-bit C. The ridge point is the peak TFLOPS of the wider
-operand divided by the HBM TB/s (`PEAKS`). Only clear cases get a class:
+of the arch. The intensity is the GEMM FLOPs divided by the HBM bytes of A, B and C. The element
+widths in HBM are the kernel's `hbm_bits` (for example int4 weights or an fp32 atomic output),
+else its `bits` and a 16-bit C. The ridge point is the peak TFLOPS of the wider operand divided by
+the HBM TB/s (`PEAKS`). Only clear cases get a class:
 
 - compute bound: the intensity is at least `RIDGE_MARGIN` (2) times the ridge point;
 - memory bound: the intensity is at most the ridge point divided by `RIDGE_MARGIN`;
-- any other shape, and an arch without `PEAKS`, keeps the full space.
+- any other shape, an arch without `PEAKS` and a shape without bytes (B=0) keep the full space.
 
 The plan prints the class. Each class narrows the space:
 
 | Class | Rule | Where |
 | --- | --- | --- |
-| Compute bound | BLOCK_SIZE_M and BLOCK_SIZE_N of 128 or more, BLOCK_SIZE_K of 32 or more (a smaller dimension keeps its largest tile) | shape filters |
+| Compute bound | BLOCK_SIZE_M and BLOCK_SIZE_N of 128 or more, halved while that leaves fewer tiles than the device has CUs; BLOCK_SIZE_K of 32 or more (a smaller dimension keeps its largest tile) | shape filters |
 | Compute bound | num_warps 4 and 8, waves_per_eu 1 and 2, NUM_KSPLIT 1 | shape filters |
 | Memory bound | num_warps 4 or less | shape filters |
-| Memory bound | no NUM_BUFFERS 2 when one split has more than 3 K tiles | "shallow NUM_BUFFERS" |
-| Memory bound | cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N) x NUM_KSPLIT of 64 or more (`num_tiles`); a shape that cannot reach 64 tiles keeps the configs with the most tiles | "too few tiles", after all other rules |
+| Memory bound | no NUM_BUFFERS 2 when one split has more than 3 K tiles and the same config with 3 or more buffers is also swept (a pinned NUM_BUFFERS, or a kernel variant that only allows 2 buffers, keeps it) | "shallow NUM_BUFFERS", after the other per-config rules |
+| Memory bound | 64 or more workgroups (`num_tiles`); a shape that cannot reach 64 keeps the configs with the most | "too few tiles", after all other rules |
+
+`num_tiles` counts the workgroups the wrapper launches: cdiv(M, BLOCK_M) x cdiv(N, BLOCK_N), times
+the CTAs of a cluster tile (`num_ctas` through `cta_split`, or `CTAS_M` x `CTAS_N` under gluon,
+where BLOCK_SIZE_M/N is one CTA's tile), times the split count the wrapper launches (`split_count`:
+the fp4 wrappers can lower NUM_KSPLIT), times B. The CU count comes from the device; the planner
+uses `DEFAULT_CU_NUM` of the arch when it cannot read it.
 
 kpack is pinned outside gfx942: it changes the kernel only on gfx942.
 

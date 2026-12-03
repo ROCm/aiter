@@ -82,6 +82,11 @@ class KernelSpec:
     cta_split: Callable | None = None
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
+    # bits per element of A, B and C in HBM, for space.bound_class (None: bits and a 16-bit C)
+    hbm_bits: tuple | None = None
+    # (config, K, backend) -> the split count the wrapper launches, for space.num_tiles
+    # (None: NUM_KSPLIT as given)
+    split_count: Callable | None = None
 
     def default_backend(self, arch):
         return "gluon" if arch in self.gluon_default_archs else "triton"
@@ -207,6 +212,23 @@ def add_splitk_block_size(config, K):
     if config is not None and "NUM_KSPLIT" in config:
         config["SPLITK_BLOCK_SIZE"] = cdiv(K, config["NUM_KSPLIT"])
     return config
+
+
+def fp4_split_count(config, K, backend):
+    """The triton fp4 wrappers lower NUM_KSPLIT with get_splitk (on the K bytes) before launch,
+    and use one split when BLOCK_SIZE_K covers K."""
+    from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import get_splitk
+
+    split_k, block_k, k_bytes = (
+        config.get("NUM_KSPLIT", 1),
+        config["BLOCK_SIZE_K"],
+        K // 2,
+    )
+    if block_k >= 2 * k_bytes:
+        return 1
+    if backend == "triton" and split_k > 1:
+        split_k = get_splitk(k_bytes, block_k, split_k)[2]
+    return split_k
 
 
 @kernel(
@@ -475,7 +497,7 @@ def gemm_a16w16_persistent(shape, backend):
     return call, (x, w, bias, y), should_skip
 
 
-@kernel("GEMM-A16W16-ATOMIC", backend_kwarg=False)
+@kernel("GEMM-A16W16-ATOMIC", backend_kwarg=False, hbm_bits=(16, 16, 32))
 def gemm_a16w16_atomic(shape, backend):
     import torch
 
@@ -497,7 +519,13 @@ def gemm_a16w16_atomic(shape, backend):
     return call, (x, w, y), None
 
 
-@kernel("GEMM-A16W32", bits=(16, 48), backend_kwarg=False, vector_tiles=True)
+@kernel(
+    "GEMM-A16W32",
+    bits=(16, 48),
+    hbm_bits=(16, 32, 16),
+    backend_kwarg=False,
+    vector_tiles=True,
+)
 def gemm_a16w32(shape, backend):
     from aiter.ops.triton.gemm.basic.gemm_a16w32 import gemm_a16w32 as gemm
     from op_tests.triton_tests.gemm.basic.test_gemm_a16w32 import (
@@ -601,7 +629,7 @@ def gemm_a16w8_blockscale_preshuffle(shape, backend):
     return call, (x, w, w_scale, y), should_skip
 
 
-@kernel("GEMM-A16WFP4", bits=(16, 4), backend_kwarg=False)
+@kernel("GEMM-A16WFP4", bits=(16, 4), backend_kwarg=False, split_count=fp4_split_count)
 def gemm_a16wfp4(shape, backend):
     import torch
 
@@ -631,7 +659,7 @@ def gemm_a16wfp4(shape, backend):
 
 
 # The kernel dequantizes the int4 weight tile to 16 bits before it goes to LDS.
-@kernel("GEMM-A16W4", bits=(16, 16), backend_kwarg=False)
+@kernel("GEMM-A16W4", bits=(16, 16), hbm_bits=(16, 4, 16), backend_kwarg=False)
 def gemm_a16w4(shape, backend):
     import torch
 
@@ -889,7 +917,14 @@ def gemm_a8wfp4(shape, backend):
     return call, (x, w, x_scales, w_scales, y), None
 
 
-@kernel("GEMM-AFP4WFP4", bits=(4, 4), gluon_archs=("gfx950",))
+@kernel(
+    "GEMM-AFP4WFP4",
+    bits=(4, 4),
+    gluon_archs=("gfx950",),
+    # the gfx950 gluon kernel's scale and output layouts are fixed at 8 warps
+    gluon_candidates={"num_warps": [8]},
+    split_count=fp4_split_count,
+)
 def gemm_afp4wfp4(shape, backend):
     import torch
 
@@ -922,8 +957,14 @@ def gemm_afp4wfp4(shape, backend):
         )
 
     def should_skip(config):
-        if backend != "triton":
-            return False
+        if backend == "gluon":
+            # the gfx950 gluon kernel's linear layouts take one 256x256x256 tile only
+            tile = (
+                config["BLOCK_SIZE_M"],
+                config["BLOCK_SIZE_N"],
+                config["BLOCK_SIZE_K"],
+            )
+            return tile != (256, 256, 256)
         return (
             config["BLOCK_SIZE_K"] < 128
         )  # the triton wrapper raises it to 128 anyway
@@ -931,7 +972,13 @@ def gemm_afp4wfp4(shape, backend):
     return call, (x, w, x_scales, w_scales, y), should_skip
 
 
-@kernel("GEMM-A16WFP4", bits=(16, 4), backend_kwarg=False)
+@kernel(
+    "GEMM-A16WFP4",
+    bits=(16, 4),
+    hbm_bits=(16, 4, 32),
+    backend_kwarg=False,
+    split_count=fp4_split_count,
+)
 def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
     import torch
 
@@ -978,6 +1025,7 @@ def mxfp4_cta_split(config):
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
     cta_split=mxfp4_cta_split,
+    split_count=fp4_split_count,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",

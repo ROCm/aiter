@@ -34,14 +34,19 @@ here. Update this file in the same change as any behaviour change.
    `should_skip(config)`. Every rule returns True to reject; `build_space` reads as separate
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
-   gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
+   gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2), or that a gluon kernel
+   fixes (gfx950 afp4wfp4 runs only at `num_warps` 8; a pinned key skips the shape filters).
    `bound_class` classifies only clear cases (`PEAKS`, `RIDGE_MARGIN` 2), and only a classified
    shape is narrowed further: compute bound by the `COMPUTE_BOUND_*` constants in the shape
    filters, memory bound by the `MEMORY_BOUND_*` constants (num_warps in the shape filters,
-   `should_skip_shallow_buffers` per config, and the `num_tiles` rule last, so that it never
-   empties a space). A shape near the ridge keeps the full space. Change these rules only
-   together with the README table. BLOCK_SIZE_K is capped at the logical K: the fp4 kernels
-   count it in elements too. kpack is pinned outside gfx942.
+   then `drop_shallow_buffers` and the `num_tiles` rule after the per-config rules, so that
+   neither empties a space). The intensity uses the HBM widths (`hbm_bits`), and `num_tiles`
+   counts launched workgroups (cluster CTAs, the wrapper's split count through `split_count`).
+   A kernel whose HBM traffic, cluster tiles or split count differ from the defaults declares
+   them in its `@kernel`. A shape near the ridge keeps the full space. Change these rules only
+   together with the README table. The BLOCK_SIZE_K cap is next_pow2 of the logical K (the fp4
+   kernels count BLOCK_SIZE_K in elements too); the oversized-tile retry lifts it. kpack is
+   pinned outside gfx942.
 4. Results always install into the plain folder, `resolve_config_dir(..., cu_num=None)`, or with
    `--cu-dir` into the `<cu_num>cu/` tree of the device's CU count (`space.config_tree`), which
    must already have its own `DEFAULT.json`; the tuner never writes one. No export directory, no
@@ -93,7 +98,10 @@ here. Update this file in the same change as any behaviour change.
 
 One function in `kernels.py`, decorated with `@kernel(config_name, ...)`: `config_name` exactly as
 the kernel's `_get_config` passes it, `dims` (`("B", "M", "N", "K")` for batched), `bits` (A and B
-element widths as they sit in LDS, scales not counted), `cta_split` when a key such as
+element widths as they sit in LDS, scales not counted), `hbm_bits` (A, B and C widths in HBM)
+when they are not `bits` and a 16-bit C (int4 weights, an fp32 atomic output), `split_count`
+when the wrapper launches another NUM_KSPLIT than the config asks (the fp4 wrappers'
+`get_splitk`), `cta_split` when a key such as
 `num_ctas` makes `BLOCK_SIZE_M/N` a cluster tile (returns how the kernel splits it, so the LDS
 and register checks and `should_skip` judge one CTA's share), `vector_tiles=True` when a path
 without `tl.dot` takes `BLOCK_SIZE_M/N` below 8 (the `gemm_a16w32` fp32 FMA kernel), `gluon_archs` / `gluon_default_archs` /
