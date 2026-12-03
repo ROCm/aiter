@@ -103,17 +103,28 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     short tiles (each WG then covers TM rows of any M).
     plan.tile_n (TN): 256, or 128 for narrow and short tiles, which run the
     half-N body on twice the WGs.
+    plan.mixed (MIXED): (r1, mt) for a grid of 256x256 tiles over M tiles
+    [0, r1) (block ids [0, MX_F)), then 256x128 tiles over M tiles [r1, mt)
+    (ids [MX_F, MX_F + MX_G)) on the half-N body: the partial last round of
+    full tiles runs in narrow tiles.
     """
     m_live, TM, TN = plan.live_rows, plan.tile_m, plan.tile_n
+    MIXED = plan.mixed
     BLOCK_M = TILE_M // 2
     BLOCK_N = TILE_N // 2
     if not (
         m_live in (32, 64, 128, TILE_M)
         and TN in (BLOCK_N, TILE_N)
         and (TM == TILE_M or (TM == m_live and TN == BLOCK_N))
+        and (
+            MIXED is None
+            or (m_live == TM == TILE_M and TN == TILE_N and 0 < MIXED[0] < MIXED[1])
+        )
     ):
         raise ValueError(f"FlyDSL blockscale tile kernel has no variant {plan}")
     NARROW = TN == BLOCK_N
+    MX_F = 0 if MIXED is None else MIXED[0] * ceildiv(N, TILE_N)
+    MX_G = 0 if MIXED is None else (MIXED[1] - MIXED[0]) * ceildiv(N, BLOCK_N)
     assert (TILE_M, TILE_N, TILE_K) == (256, 256, 128)
     if preshuffle_b:
         assert N % 16 == 0 and K % 256 == 0
@@ -179,12 +190,12 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     # Block ids are non-negative: unsigned math turns every division by a
     # constant into shifts or one multiply, with no sign fix-ups.
     @flyc.jit
-    def get_pids_950(pid, M, GRID_MN, NUM_XCDS, GROUP_SIZE_M):
+    def get_pids_950(pid, M, GRID_MN, NUM_XCDS, GROUP_SIZE_M, tile_n=TN):
         pid = fx.Uint32(pid)
         M = fx.Uint32(M)
         GRID_MN = fx.Uint32(GRID_MN)
         num_pid_m = (M + (TM - 1)) // TM
-        num_pid_n = ceildiv(N, TN)
+        num_pid_n = ceildiv(N, tile_n)
         if const_expr(NUM_XCDS != 1):
             pids_per_xcd = (GRID_MN + NUM_XCDS - 1) // NUM_XCDS
             tall_xcds = GRID_MN % NUM_XCDS
@@ -383,9 +394,27 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         if const_expr(ONE_M_TILE):
             grid_mn = ceildiv(N, TN)
             bid_x, bid_y = fx.Int32(0), xcd_remap(fx.block_idx.x, grid_mn, 8)
+        elif const_expr(MIXED is not None):
+            # Each part has its own pid map (XCD runs, M groups); bid_y counts
+            # 128-column units in both.
+            mx_bid = fx.Int32(fx.block_idx.x)
+            mx_narrow = mx_bid >= MX_F
+            mx_fx, mx_fy = get_pids_950(mx_bid, MIXED[0] * TM, MX_F, 8, group_m, TILE_N)
+            mx_nx, mx_ny = get_pids_950(
+                mx_narrow.select(mx_bid - MX_F, fx.Int32(0)),
+                (MIXED[1] - MIXED[0]) * TM,
+                MX_G,
+                8,
+                group_m,
+                BLOCK_N,
+            )
+            bid_x = mx_narrow.select(mx_nx + MIXED[0], mx_fx)
+            bid_y = mx_narrow.select(mx_ny, mx_fy * 2)
         else:
             grid_mn = fx.Int32((fx.Uint32(M) + (TM - 1)) // TM * ceildiv(N, TN))
             bid_x, bid_y = get_pids_950(fx.block_idx.x, M, grid_mn, 8, group_m)
+        # Columns per bid_y unit.
+        TNU = BLOCK_N if MIXED is not None else TN
 
         # One M tile: block ids and descriptor offsets are non-negative, so they
         # widen with a zero extension (no s_ashr_i32 per 64-bit offset).
@@ -401,16 +430,23 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         )
         b_iter = fx.add_offset(
             fx.recast_iter(element_type, argB),
-            _i64(bid_y) * TN * K,
+            _i64(bid_y) * TNU * K,
         )
         c_iter = fx.add_offset(
             argC,
-            _i64(bid_x) * TM * N + _i64(bid_y) * TN,
+            _i64(bid_x) * TM * N + _i64(bid_y) * TNU,
         )
         a_rows_left = M - bid_x * TM
-        b_rows_left = N - bid_y * TN
+        b_rows_left = N - bid_y * TNU
         a_rows = (a_rows_left < TM).select(a_rows_left, TM)
         b_rows = (b_rows_left < TN).select(b_rows_left, TN)
+        # C columns this WG stores (a mixed grid's narrow tile, whose B
+        # descriptor still spans 256 rows, stores only its left 128).
+        c_cols_live = b_rows_left
+        if const_expr(MIXED is not None):
+            c_cols_live = mx_narrow.select(
+                (b_rows_left < BLOCK_N).select(b_rows_left, BLOCK_N), b_rows_left
+            )
         C_2d = fx.make_view(c_iter, fx.make_layout((TILE_M, TILE_N), (N, 1)))
 
         a_num_bytes = a_rows * K
@@ -700,8 +736,11 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # cost a lot of performance. Upstream llvm.amdgcn.ptr.s.buffer.load
         # fixes this.
         def load_scale_b(ki, left_only=False):
-            # A narrow tile's bid_y counts 128-column ScaleB rows.
-            addr = (bid_y * (scaleA_stride if NARROW else scaleB_elems) + kmap(ki)) * 4
+            # Narrow tiles' and mixed grids' bid_y counts 128-column ScaleB rows.
+            row_stride = (
+                scaleA_stride if (NARROW or MIXED is not None) else scaleB_elems
+            )
+            addr = (bid_y * row_stride + kmap(ki)) * 4
             if const_expr(left_only):
                 # The half-N body loads only the left scale. Loading both and
                 # leaving one unused lets LLVM reuse its SGPR while the load is
@@ -1591,7 +1630,8 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             # ---- epilogue store ----
             out_dtype = argC.dtype
             assert out_dtype in (fx.BFloat16, fx.Float16)
-            N_tail = N % TN != 0
+            # Mixed grids: a narrow tile stores only its left 128 columns.
+            N_tail = N % TN != 0 or MIXED is not None
             # In physical C, lane_id % 16 selects a row within the MFMA tile;
             # lane_group selects four consecutive columns in that row.
             pair_type = ir.Type.parse("!llvm.struct<(i32, i32)>")
@@ -1734,7 +1774,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 if const_expr(N_tail):
                     # N % 8 == 0, so each 8-column piece is wholly in or out.
                     pred = fx.make_rmem_tensor(1, fx.Boolean)
-                    pred[0] = lane_col < b_rows_left
+                    pred[0] = lane_col < c_cols_live
                 fx.copy(c_store_copy_atom, staged, c_dst, pred=pred)
 
             pairs_per_wave = rows_per_wave // rows_per_store
@@ -1859,7 +1899,14 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # n0 = 1 is padding too (no MFMA, retire or drain for it).
         TAIL_HN = not HALF_N_STATIC and not HALF_M and 0 < N % TILE_N <= BLOCK_N
         TAIL_NQ = TAIL_HN and N % TILE_N <= BLOCK_N // 2
-        if const_expr(TAIL_HN):
+        if const_expr(MIXED is not None):
+            # Narrow tiles and the last N tile's full tiles (<= 128 live
+            # columns) on the half-N body.
+            if c_cols_live <= BLOCK_N:
+                _body(True, N_REP)
+            else:
+                _body(False, N_REP)
+        elif const_expr(TAIL_HN):
             if b_rows_left <= BLOCK_N:
                 _body(True, 1 if TAIL_NQ else N_REP)
             else:
@@ -1885,8 +1932,12 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         stream: fx.Stream = fx.Stream(None),
     ):
         value_attrs = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
+        if const_expr(MIXED is None):
+            grid_x = ceildiv(M, TM) * ceildiv(N, TN)
+        else:
+            grid_x = MX_F + MX_G
         gemm_kernel(A, B, C, scaleA, scaleB, M, value_attrs=value_attrs).launch(
-            grid=(ceildiv(M, TM) * ceildiv(N, TN), 1, 1),
+            grid=(grid_x, 1, 1),
             block=(512, 1, 1),
             stream=stream,
         )

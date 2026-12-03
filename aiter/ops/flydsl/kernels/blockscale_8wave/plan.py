@@ -8,7 +8,9 @@ compiled launcher per plan, so launches whose plans are equal share a kernel.
 Planning is pure Python and needs no GPU. Large M runs the 256x256 tile; M <=
 128 runs it with 32, 64 or 128 live rows. Grids that fill at most half the
 256 CUs run narrow 256x128 tiles, and mid shapes that leave even those
-under-filled run short 32, 64 or 128-row tiles of 128 columns.
+under-filled run short 32, 64 or 128-row tiles of 128 columns. A long-K
+full-tile grid whose last round is partial runs that round in 256x128 tiles
+(a mixed grid).
 """
 
 import functools
@@ -34,6 +36,10 @@ class Plan:
     # kernel launches only for M <= live_rows (one M tile) and skips the
     # padding rows' work; short tiles have tile_m == live_rows.
     live_rows: int = TILE_M
+    # Mixed grid (full tiles only): (r1, mt), 256x256 tiles over M tiles
+    # [0, r1), then 256x128 tiles over M tiles [r1, mt). Compiled per M-tile
+    # count, so the grid and its two id ranges are constants.
+    mixed: tuple[int, int] | None = None
 
 
 FULL_TILE = Plan()
@@ -76,6 +82,26 @@ def _short_rows(M: int, N: int) -> int:
     )
 
 
+def _mixed_split(M: int, N: int, K: int) -> int:
+    """M tiles of a mixed grid's 256x256 part, or 0 for none.
+
+    A full-tile grid of more than one round whose last round is partial
+    (20464x3392x6144: 1120 WGs = 4.375 rounds of 256 CUs, one WG per CU) runs
+    its last round with most CUs idle. A mixed grid keeps 256x256 tiles on the
+    M tiles that fill whole rounds and runs the rest as 256x128 tiles (about
+    0.8 of a full tile's time), dispatched last, when they fit one round. Long
+    K only (measured at K = 6144).
+    """
+    m_tiles, n_tiles = _ceildiv(M, TILE_M), _ceildiv(N, TILE_N)
+    grid = m_tiles * n_tiles
+    if K < 4096 or grid <= NUM_CUS or grid % NUM_CUS == 0:
+        return 0
+    r1 = grid // NUM_CUS * NUM_CUS // n_tiles
+    if r1 < 1 or r1 >= m_tiles or (m_tiles - r1) * _ceildiv(N, BLOCK_N) > NUM_CUS:
+        return 0
+    return r1
+
+
 @functools.lru_cache(maxsize=8192)
 def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan:
     """The plan of one launch; memoised, as serving repeats a few M per shape."""
@@ -85,4 +111,8 @@ def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan:
     live = next((rows for rows in LIVE_ROWS if M <= rows), TILE_M)
     if _narrow(M, N):
         return Plan(tile_n=BLOCK_N, live_rows=live)
+    if live == TILE_M:
+        r1 = _mixed_split(M, N, K)
+        if r1:
+            return Plan(mixed=(r1, _ceildiv(M, TILE_M)))
     return Plan(live_rows=live)

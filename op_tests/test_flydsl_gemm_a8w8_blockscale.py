@@ -9,7 +9,8 @@ without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
 on the half-N body, plain B's N % 16 == 8, M <= 128 with each of 32, 64 and
 128 live rows, narrow 256x128 tiles (all rows or 128 live rows) and short
 32, 64 and 128-row tiles of 128 columns, the latter with and without the
-four-slot LDS ring, each in at least one B layout and output dtype. Each case
+four-slot LDS ring, and mixed grids (full tiles, then the last M tiles as
+256x128 tiles), each in at least one B layout and output dtype. Each case
 pins its plan, so every body runs at the tails whatever the planner picks
 there. C sits at
 the front of a sentinel-filled buffer, so the test also catches unwritten elements and
@@ -145,6 +146,12 @@ CASES = [
     (600, 3392, 1024, True, BF16, short(128)),  # LDS ring, two live slices
     (2048, 2048, 2048, False, BF16, short(128)),
     (1024, 3392, 4096, True, BF16, short(128)),  # K walk rotated per XCD
+    # Mixed grids: 256x256 tiles on the first M tiles, then 256x128 tiles
+    (600, 576, 512, False, BF16, Plan(mixed=(2, 3))),  # M tail and 64-column N tail
+    (520, 384, 1024, True, FP16, Plan(mixed=(1, 3))),  # 128-column N tail
+    (1000, 1344, 2048, True, BF16, Plan(mixed=(3, 4))),
+    (300, 200, 512, False, BF16, Plan(mixed=(1, 2))),  # N % 16 == 8
+    (4616, 3392, 6144, False, BF16, Plan(mixed=(18, 19))),  # the planner's choice
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -269,10 +276,11 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
-# (N, K) -> {M: (tile_m, tile_n, live_rows)} at the MiMo shapes and the
-# planner's edges: live rows up to M = 128 (narrow from M = 65), short tiles
-# while their grid fits one round of the CUs, then narrow tiles while 256x256
-# tiles fill at most half the CUs.
+# (N, K) -> {M: (tile_m, tile_n, live_rows) or plan} at the MiMo shapes and
+# the planner's edges: live rows up to M = 128 (narrow from M = 65), short
+# tiles while their grid fits one round of the CUs, then narrow tiles while
+# 256x256 tiles fill at most half the CUs; past that, a mixed grid when the
+# last round of full tiles is partial and fits one round of 256x128 tiles.
 _MS = (1, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 1024, 2048, 4096, 20464)
 _PLAN_TABLE = {
     (3392, 6144): (
@@ -285,7 +293,7 @@ _PLAN_TABLE = {
         (128, 128, 128),
         (256, 128, 256),
         (256, 256, 256),
-        (256, 256, 256),
+        Plan(mixed=(73, 80)),
     ),
     (32768, 6144): (
         *[(256, 256, 32)] * 4,
@@ -308,13 +316,16 @@ _PLAN_TABLE = {
 }
 # (M, N, K, preshuffle_b) -> plan
 PLANS = [
-    ((m, n, k, ps), Plan(*plan))
+    ((m, n, k, ps), plan if isinstance(plan, Plan) else Plan(*plan))
     for (n, k), plans in _PLAN_TABLE.items()
     for m, plan in zip(_MS, plans, strict=True)
     for ps in (False, True)
 ] + [
     ((131072, 128, 1024, False), FULL),  # N <= 128 is never narrow
     ((64, 128, 1024, True), live(64)),
+    ((19104, 3392, 6144, True), Plan(mixed=(73, 75))),
+    ((16384, 3392, 6144, False), FULL),  # the narrow part would exceed one round
+    ((20464, 3392, 2048, False), FULL),  # K < 4096
 ]
 
 
@@ -326,9 +337,10 @@ def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
 # Every M up to 1024 and the larger M the 63-shape and MiMo sets use.
 PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
 # (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
-# both ScaleA layouts (K=256, K=512), and N <= 128 with and without the rotated
-# K walk (K=256, K=1024).
-RESOURCE_NK = ((3392, 256), (3392, 512), (128, 256), (128, 1024))
+# both ScaleA layouts (K=256, K=512), N <= 128 with and without the rotated K
+# walk (K=256, K=1024), and every plan of the MiMo QKV shape (mixed grids
+# included).
+RESOURCE_NK = ((3392, 256), (3392, 512), (128, 256), (128, 1024), (3392, 6144))
 
 
 def plan_ms(n, k, preshuffle_b):
