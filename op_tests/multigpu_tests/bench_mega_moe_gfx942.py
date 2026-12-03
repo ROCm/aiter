@@ -3,51 +3,28 @@
 """MegaMoEGfx942's MoE time in sglang's steps: DeepSeek-V4-Flash, EP8 on 8 x MI300X.
 
 sglang (``--moe-a2a-backend megamoe``, 8 DP attention ranks, EAGLE with 4 draft tokens)
-calls the layer once per MoE layer (43) of every step, and its MTP layer's MoE three
-times per decode step (draft extend on 4 rows per request, two draft steps on one) and
-once per extend step. When every rank decodes (or idles), the step runs small_M at the
-decode capacity (``forward_small_m``), otherwise large_M (``forward``) at
-max_tok_per_rank 8192; a rank without tokens brings one padding row (id == experts).
-This bench replays those calls:
+calls the layer once per MoE layer (43) of every step and its MTP layer's MoE three times
+per decode step (draft extend on 4 rows per request, two draft steps on one), once per
+extend step: decode steps on small_M at the decode capacity, the others on large_M at
+max_tok_per_rank 8192 (a rank without tokens brings one padding row). The bench replays
+those calls from ``--trace DIR`` (a recorded sglang run: each rank's token count and top-6
+ids per layer; the MTP layer takes layer 42's) or ``--cases`` (synthetic steps, uniform
+routing or ``--routing dist:FILE``: ids sampled from a recorded expert distribution).
+``--world 4`` / ``--model`` (``--redundant``) bench another layer, as the test does.
 
-- ``--trace DIR``: the steps of a recorded sglang run, with each rank's token count and
-  real top-6 ids per layer (the routing skew included). The MTP layer's ids are not
-  recorded: its calls take layer 42's ids of the same rows.
-- otherwise ``--cases``: synthetic steps, with uniform routing or (``--routing
-  dist:FILE``) top-k ids sampled from an expert distribution sglang recorded.
+Each call is timed alone, as in sglang (attention runs between two MoE layers): L2 and
+MALL flushed by a 512 MiB read, the experts one of ``--copies`` rotated copies, the ranks
+aligned by a GPU spin and an all-reduce, CUDA events around the call, the slowest rank's
+time (median of ``--rounds``). The ``CONFIGS`` run each call back to back, alternating.
 
-``--world 4`` / ``--model`` (``--redundant``) bench another layer over 4 or 8 ranks, as
-test_mega_moe_gfx942.py does.
+``--tune`` times small_M (within ``--decode-mtpr``), main and large_M on every case
+(default: every rank alike, one rank prefilling while the others decode, half or all but
+one prefilling) and fits a RoutePolicy for ``routes.py``: small_max, the most rows on the
+busiest rank up to which small_M stays within 2% of the fastest path, then main_max /
+main_total, the thresholds whose picks lose the least time over the other cases.
 
-Each call is timed alone, as in sglang, where attention runs between two MoE layers:
-L2 and MALL flushed by a 512 MiB read, the experts one of ``--copies`` copies (rotated;
-a layer's experts are 384 MiB per rank, more than the MALL), the ranks aligned by a GPU
-spin and an all-reduce, CUDA events around the call, the slowest rank's time (the
-median of ``--rounds``). The configurations run each call back to back, in alternating
-order:
-
-- sglang: decode steps on small_M, extend steps on large_M (what sglang runs)
-- main128+large: decode steps on the main path at the decode capacity (sglang before
-  the small kernel), extend steps on large_M
-- small+main: decode steps on small_M, extend steps on the main path
-- main: every step on the main path (neither small_M nor large_M)
-- large: every step on large_M (sglang without a decode capacity)
-- auto: every step on the path the instance's route_policy picks for the ranks' rows
-  (``forward(..., counts=)``; ``--policy`` overrides the measured one)
-- sglang#2: sglang again, the noise of the measurement
-
-``--tune`` times small_M (within ``--decode-mtpr``), the main path and large_M alone on
-every case (default: every rank alike, one rank prefilling while the others decode, half
-of them or all but one prefilling) and fits a RoutePolicy: small_max, the most rows on
-the busiest rank up to which small_M stays within 2% of the fastest path, and main_max /
-main_total, the thresholds whose picks lose the least time over the other cases, each
-halfway between the nearest cases it splits. It prints the
-policy for ``routes.py`` with what its picks, the measured policy's and the best path of
-every case cost.
-
-To record a trace, serve with the recorder and an admin key (the recorder copies every
-step's ids to the host, which slows the server down; with EAGLE, its per-token gatherer
-must skip the MTP layer, which has no layer index):
+To record a trace, serve with the recorder and an admin key (with EAGLE, its per-token
+gatherer must skip the MTP layer, which has no layer index):
 
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/tmp/edr sglang serve ... \\
         --moe-a2a-backend megamoe --expert-distribution-recorder-mode per_token \\
@@ -56,9 +33,6 @@ must skip the MTP layer, which has no layer index):
     (the workload)
     curl -X POST -H "Authorization: Bearer KEY" $URL/stop_expert_distribution_record
     curl -X POST -H "Authorization: Bearer KEY" $URL/dump_expert_distribution_record
-
-then
-
     python3 op_tests/multigpu_tests/bench_mega_moe_gfx942.py --trace /tmp/edr
 """
 
@@ -81,27 +55,20 @@ from test_mega_moe_gfx942 import _free_port, _make_weights, _skip_reason
 import aiter
 from aiter import dtypes
 
-H, I, E, TOPK, SWIGLU_LIMIT, WORLD = (
-    tm.H,
-    tm.I,
-    tm.E,
-    tm.TOPK,
-    tm.SWIGLU_LIMIT,
-    tm.WORLD,
-)
+H, I, E, TOPK, WORLD = tm.H, tm.I, tm.E, tm.TOPK, tm.WORLD
 LAYERS = 43
 MTPR = 8192  # sglang's max_tok_per_rank (chunked prefill 16384 fits on every rank)
 DRAFT_TOKENS = 4  # --speculative-num-draft-tokens: rows per request of a verify step
 EXTEND, MIXED = 1, 3  # sglang ForwardMode values of steps with extending ranks
-# (path of decode steps, path of extend steps)
+# (path of decode steps, path of extend steps); main128: main at the decode capacity
 CONFIGS = {
-    "sglang": ("small", "large"),
+    "sglang": ("small", "large"),  # what sglang runs
     "main128+large": ("main128", "large"),
     "small+main": ("small", "main"),
     "main": ("main", "main"),
     "large": ("large", "large"),
-    "auto": ("auto", "auto"),
-    "sglang#2": ("small", "large"),
+    "auto": ("auto", "auto"),  # the path route_policy (or --policy) picks
+    "sglang#2": ("small", "large"),  # sglang again: the measurement's noise
 }
 SPIN = 2_000_000  # GPU cycles each rank spins before the aligning all-reduce
 
@@ -109,10 +76,9 @@ SPIN = 2_000_000  # GPU cycles each rank spins before the aligning all-reduce
 def _use_model(args):
     """Point this bench (and the test module it takes the weights from) at --model's
     layer over --world ranks."""
-    global H, I, E, TOPK, SWIGLU_LIMIT, WORLD
+    global H, I, E, TOPK, WORLD
     tm._use_model(args.model, args.world, args.redundant)
-    H, I, E, TOPK = tm.H, tm.I, tm.E, tm.TOPK
-    SWIGLU_LIMIT, WORLD = tm.SWIGLU_LIMIT, tm.WORLD
+    H, I, E, TOPK, WORLD = tm.H, tm.I, tm.E, tm.TOPK, tm.WORLD
 
 
 def _dist_ids(routing):
@@ -264,24 +230,7 @@ def _bench(rank, args):
     policy = RoutePolicy(*args.policy) if args.policy else None
 
     def layer(mtpr, small, large):
-        return MegaMoEGfx942(
-            rank=rank,
-            world_size=WORLD,
-            model_dim=H,
-            inter_dim=I,
-            experts=E,
-            topk=TOPK,
-            w1=weights[0],
-            w1_scale=weights[1],
-            w2=weights[2],
-            w2_scale=weights[3],
-            max_tok_per_rank=mtpr,
-            swiglu_limit=SWIGLU_LIMIT,
-            small_m_mtprs=(args.decode_mtpr,),
-            small_m_enabled=small,
-            large_m_enabled=large,
-            route_policy=policy,
-        )
+        return tm._layer(rank, weights, mtpr, small, large, args.decode_mtpr, policy)
 
     # path: (instance, call). small_M, large_M and the main path (on large_M's buffers,
     # picked per call by set_large_m_enabled) on one instance; main128 on another.

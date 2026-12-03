@@ -1,62 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """MegaMoEGfx942 (the gfx942 EP4 / EP8 a8w4 MegaMoE) accuracy and performance on 8 (or,
-with ``--world 4``, 4) GPUs.
+with ``--world 4``, 4) GPUs, every output against an fp32 reference with the clamp.
 
-The layer is DeepSeek-V4-Flash's MoE: H 4096, I 2048, 256 experts (32 per rank, 64 on 4
-ranks), top-6, silu with swiglu_limit 10. Every output is checked against an fp32 reference
-with the clamp. The test's instance with large_M also holds the main path, on the same
-buffers (``set_large_m_enabled`` picks one per call), and small_M: each case runs the
-paths in turn on it, so every path starts on buffers another one wrote. "alone" is the
-main path of an instance built without large_M.
-``--model`` takes another model's MoE layer over the ranks (``MODELS``):
-DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6, silu with swiglu_limit 10) or
-MiMo-V2.6-Flash (H 4096, I 2048, 256 experts, top-8, silu). A layer that ``eligible()``
-does not take is skipped.
-``--redundant R`` adds R experts to the layer, as redundant copies of experts do
-(sglang's ``--ep-num-redundant-experts``): more experts per rank (e.g. 49 on
-DeepSeek-V4.1-Flash's EP8 with R 8), routed like the others.
-
-- test_mega_moe_gfx942: every path (main and large_M, each also on x quantized
-  beforehand by aiter's per_1x128 quant ("main pq", "large pq", timed with that quant),
-  and small_M) eagerly and as a CUDA graph replay, and "auto" / "auto pq": the path
-  that every rank's rows pick (``forward(..., counts=)``; the test's instance picks
-  small_M up to SMALL_MTPR rows on the busiest rank, the main path up to MAIN_MAX,
-  large_M above). The ranks hold different token
-  counts, one rank holds none, and some rows are padding (every id == experts, as
-  sglang marks them, or -1) or have invalid slots (-1, experts, +-2^32: the ids are
-  int64, torch.topk's dtype). One row's x holds a NaN: its output must not be finite.
-- test_mega_moe_gfx942_capacity: every rank brings max_tok_per_rank rows. With
-  "all_to_one" routing every route of every rank goes to rank 0, which must receive
-  all of them (WORLD x the uniform average). At max_tok_per_rank 16384 on 8 ranks its
-  receive rows take 3 to 4 GiB (the kernels' wide addressing), and all_to_one fills them
-  past 2 GiB (on MiMo-V2.6-Flash's top-8, past 4 GiB); on 4 ranks they take 1.5 to 2
-  GiB (wide at top-8).
-- test_nan_rows_in_two_stage_block: NaN rows in a block of 128 rows must not reach its
-  finite rows (large_M's stages of 64 rows).
-- test_small_m_below_one_m_tile: small_M with ``small_m_mtprs=(1,)``, fewer fixed slots
-  than one m-tile.
-- test_small_m_tiny_boundary: small_M with the busiest rank at the small-batch kernel's
-  bound (``small_m.SMALL_TINY_ROWS``, the BM 16 kernel on MI308X) and one row past it,
-  and with every route to a few experts of rank 0 (many m-tiles each), eagerly and as
-  a CUDA graph.
-- test_tiny_activations: activations whose 128-column groups have an amax below
-  2^-120.1, where the FP8 factor 240 / amax overflows FP32, with the weights scaled the
-  other way so that the output is ordinary.
-- test_capacity_checked_before_allocation: a capacity whose buffers the kernels cannot
-  address is refused before any symmetric allocation.
-- test_routes: the paths RoutePolicy picks from every rank's rows, the paths an instance
-  holds and the counts it refuses, and the measured policy a layer takes.
-- test_eligible_bounds: the expert counts, top-k and activation ``eligible()`` takes.
-
-The test spawns its 8 processes (``--world 4``: 4, on GPUs 0-3 of HIP_VISIBLE_DEVICES),
-once per configuration: ``--world``, ``--model`` and ``--redundant`` each take a list.
+The layer is DeepSeek-V4-Flash's MoE; ``--model`` takes another of ``MODELS`` and
+``--redundant R`` adds R experts (sglang's ``--ep-num-redundant-experts``); a layer
+``eligible()`` refuses is skipped. The test's instance holds every path (main and large_M
+on the same buffers, small_M), so each path starts on buffers another one wrote; "alone"
+is the main path of an instance without large_M. The test functions' docstrings say what
+each checks; test_mega_moe_gfx942 runs every path (main / large_M also on x quantized
+beforehand: "pq") eagerly and as a CUDA graph, and "auto", the path every rank's rows
+pick, on ranks with different token counts (one none), padding rows, invalid slots and a
+NaN row. The ranks spawn once per configuration (``--world``, ``--model`` and
+``--redundant`` take lists; ``--world 4``: GPUs 0-3 of HIP_VISIBLE_DEVICES).
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
-        --world 4 --model DeepSeek-V4.1-Flash
-    python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
-        --model DeepSeek-V4-Flash MiMo-V2.6-Flash DeepSeek-V4.1-Flash
+        --world 4 --model DeepSeek-V4.1-Flash MiMo-V2.6-Flash
 """
 
 import argparse
@@ -315,28 +275,15 @@ def _check(name, out, ref, routed):
     nan_in = ~torch.isfinite(ref).all(dim=-1)
     ok = routed & ~nan_in
     rms = ref[ok].pow(2).mean(dim=-1, keepdim=True).sqrt()
-    err = checkAllclose(
-        ref[ok] / rms,
-        out[ok] / rms,
-        rtol=0,
-        atol=ATOL,
-        msg=f"{name} routed rows: ",
-    )
-    # Rows without a route must come out as zeros, not as stale values.
-    err += checkAllclose(
-        torch.zeros_like(out[~routed]),
-        out[~routed],
-        rtol=0,
-        atol=0,
-        msg=f"{name} rows without a route: ",
-    )
     finite = torch.isfinite(out[nan_in]).all(dim=-1).float()
-    err += checkAllclose(
-        torch.zeros_like(finite),
-        finite,
-        rtol=0,
-        atol=0,
-        msg=f"{name} rows with a NaN input not finite: ",
+    # Rows without a route must come out as zeros, not as stale values.
+    err = sum(
+        checkAllclose(want, got, rtol=0, atol=atol, msg=f"{name} {rows}: ")
+        for rows, want, got, atol in (
+            ("routed rows", ref[ok] / rms, out[ok] / rms, ATOL),
+            ("rows without a route", torch.zeros_like(out[~routed]), out[~routed], 0),
+            ("rows with a NaN input not finite", torch.zeros_like(finite), finite, 0),
+        )
     )
     worst = ((out[ok] - ref[ok]) / rms).abs().max() if ok.any() else 0.0
     return _all_max(err), _all_max(worst)
@@ -473,7 +420,8 @@ def test_mega_moe_gfx942(tokens, graph):
 @benchmark()
 def test_mega_moe_gfx942_capacity(mtpr, routing):
     """Every rank brings ``mtpr`` (the layer's max_tok_per_rank) rows; ``routing``:
-    "uniform" or "all_to_one" (every route of every rank to rank 0)."""
+    "uniform" or "all_to_one" (every route of every rank to rank 0). At 16384 on 8 ranks
+    the receive rows take 3 to 4 GiB (the wide kernels); all_to_one fills past 2 GiB."""
     rank = _STATE["rank"]
     tokens = (mtpr,) * WORLD
     seed = _STATE["case"] = _STATE.get("case", 0) + 2
@@ -484,10 +432,12 @@ def test_mega_moe_gfx942_capacity(mtpr, routing):
 
 
 def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR, policy=True):
-    """``policy``: the instance picks paths with TEST_POLICY (False: with its layer's
-    measured policy)."""
+    """``policy``: the RoutePolicy the instance picks paths with (True: the test's,
+    TEST_POLICY; None: its layer's measured one)."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942, RoutePolicy
 
+    if policy is True:
+        policy = RoutePolicy(small_max=SMALL_MTPR, main_max=MAIN_MAX)
     w1, w1_scale, w2, w2_scale = weights
     mega = MegaMoEGfx942(
         rank=rank,
@@ -506,9 +456,7 @@ def _layer(rank, weights, mtpr, small, large, small_mtpr=SMALL_MTPR, policy=True
         small_m_mtprs=(small_mtpr,),
         small_m_enabled=small,
         large_m_enabled=large,
-        route_policy=(
-            RoutePolicy(small_max=SMALL_MTPR, main_max=MAIN_MAX) if policy else None
-        ),
+        route_policy=policy,
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
     _STATE["beat"] = time.monotonic()
@@ -877,9 +825,7 @@ def _worker(rank, port, args):
         _STATE.update(rank=rank, ref_weights=ref_weights, model=args.model)
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True),
-            "alone": _layer(
-                rank, weights, MTPR, small=False, large=False, policy=False
-            ),
+            "alone": _layer(rank, weights, MTPR, small=False, large=False, policy=None),
         }
         test_routes()
         test_eligible_bounds()
