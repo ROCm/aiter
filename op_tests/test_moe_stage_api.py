@@ -322,11 +322,24 @@ def _cat_scale_columns(scales: list[torch.Tensor]) -> torch.Tensor:
     return torch.cat(bands, dim=1).view(rows, -1).view(scales[0].dtype)
 
 
+def _zero_inter_pad(w1: torch.Tensor, w2: torch.Tensor, pad: int):
+    """Zero the last ``pad`` intermediate columns of gate/up ``w1`` and ``w2``,
+    as in a model whose intermediate dim is padded by ``pad``."""
+    inter = w2.shape[-1]
+    w1, w2 = w1.clone(), w2.clone()
+    w1[:, inter - pad : inter] = 0
+    w1[:, 2 * inter - pad :] = 0
+    w2[..., inter - pad :] = 0
+    return w1, w2
+
+
+@pytest.mark.parametrize("pad", [0, 64])
 @pytest.mark.parametrize("token", [256, 2048])
-def test_split_intermediate_gather(token):
+def test_split_intermediate_gather(token, pad):
     """Two ranks each hold half of the intermediate dim. Stage2 on the
     gathered a2 and half of the w2 rows equals the sum of both ranks'
-    per-slot outputs on those rows."""
+    per-slot outputs on those rows. With ``pad``, rank 0's half is padded:
+    its padding must not shorten the gathered a2 that replaces its own."""
     if not supports_stage2_overrides(_repeated_input_config(token)):
         pytest.skip("no FlyDSL MXFP4 stage2 for this shape")
     torch.manual_seed(1)
@@ -340,9 +353,12 @@ def test_split_intermediate_gather(token):
     for r in range(2):
         cols = slice(r * INTER_DIM, (r + 1) * INTER_DIM)
         w1_r = torch.cat((w1[:, cols], w1[:, inter_full:][:, cols]), dim=1)
-        (w1q, w1s), (w2q, w2s) = _quant(w1_r.contiguous()), _quant(
-            w2[..., cols].contiguous()
-        )
+        w2_r = w2[..., cols]
+        rank_pad = pad if r == 0 else 0
+        if rank_pad:
+            w1_r, w2_r = _zero_inter_pad(w1_r, w2_r, rank_pad)
+            w2[..., cols] = w2_r
+        (w1q, w1s), (w2q, w2s) = _quant(w1_r.contiguous()), _quant(w2_r.contiguous())
         ranks.append(
             fused_moe_prepare_stage2(
                 x,
@@ -354,6 +370,7 @@ def test_split_intermediate_gather(token):
                 quant_type=QuantType.per_1x32,
                 w1_scale=w1s,
                 w2_scale=w2s,
+                intermediate_pad=rank_pad,
                 config_shape=(token * TOPK, 1),
             )
         )
@@ -361,18 +378,69 @@ def test_split_intermediate_gather(token):
     a2 = torch.cat([inputs.a2.view(torch.uint8) for inputs in ranks], dim=-1)
     a2_scale = _cat_scale_columns([inputs.a2_scale for inputs in ranks])
     w2_rows, w2_rows_scale = _quant(w2[:, :half].contiguous())
-    out = fused_moe_run_stage2(
-        ranks[0],
-        per_slot=True,
-        w2=w2_rows,
-        w2_scale=w2_rows_scale,
-        a2=a2.view(ranks[0].a2.dtype),
-        a2_scale=a2_scale,
-    )
-    assert out.shape == (token, TOPK, half)
     ref = ref[..., :half]
-    err = ((out.float() - ref).norm() / ref.norm()).item()
-    assert err < 1e-2, f"relative error {err:.3g}"
+    for per_slot in (True, False):
+        out = fused_moe_run_stage2(
+            ranks[0],
+            per_slot=per_slot,
+            w2=w2_rows,
+            w2_scale=w2_rows_scale,
+            a2=a2.view(ranks[0].a2.dtype),
+            a2_scale=a2_scale,
+        )
+        # All weights are 1: the summed output is the sum over slots.
+        ref_ = ref if per_slot else ref.sum(dim=1)
+        assert out.shape == ref_.shape
+        err = ((out.float() - ref_).norm() / ref_.norm()).item()
+        assert err < 1e-2, f"per_slot={per_slot}: relative error {err:.3g}"
+
+
+@pytest.mark.parametrize("token", [256, 2048])
+def test_staged_stage1_writes_the_padding(token, monkeypatch):
+    """Before a v2 stage2, fused_moe's stage 1 may skip the padding columns,
+    but the staged API's must write them: the per-slot path and a replaced a2
+    read them. Whether a skip leaves columns unwritten depends on the stage 1
+    tile, so this checks the flag that stage 1 gets."""
+    if not supports_stage2_overrides(_repeated_input_config(token)):
+        pytest.skip("no FlyDSL MXFP4 stage2 for this shape")
+    pad = 64
+    torch.manual_seed(2)
+    w1 = torch.randn(E, 2 * INTER_DIM, MODEL_DIM, dtype=dtypes.bf16, device="cuda")
+    w2 = torch.randn(E, MODEL_DIM, INTER_DIM, dtype=dtypes.bf16, device="cuda")
+    w1, w2 = _zero_inter_pad(w1 * MODEL_DIM**-0.5, w2 * INTER_DIM**-0.5, pad)
+    (w1q, w1s), (w2q, w2s) = _quant(w1), _quant(w2)
+    x, _, topk_ids = _routes(token)
+    ones = torch.ones(token, TOPK, dtype=dtypes.fp32, device="cuda")
+    kwargs = {
+        "activation": ActivationType.Silu,
+        "quant_type": QuantType.per_1x32,
+        "w1_scale": w1s,
+        "w2_scale": w2s,
+        "intermediate_pad": pad,
+    }
+
+    moe_kernels = pytest.importorskip("aiter.ops.flydsl.moe_kernels")
+    skips = []
+    stage1 = moe_kernels.flydsl_moe_stage1
+
+    def spy(*args, **kw):
+        skips.append(kw.get("stage2_skips_inter_pad", False))
+        return stage1(*args, **kw)
+
+    monkeypatch.setattr(moe_kernels, "flydsl_moe_stage1", spy)
+    # The call that config_shape stands for: each route as its own token.
+    fused_moe(
+        x.repeat_interleave(TOPK, dim=0),
+        w1q,
+        w2q,
+        ones.view(-1, 1),
+        topk_ids.view(-1, 1),
+        **kwargs,
+    )
+    fused_moe_prepare_stage2(
+        x, w1q, w2q, ones, topk_ids, config_shape=(token * TOPK, 1), **kwargs
+    )
+    assert skips == [True, False]
 
 
 @pytest.mark.parametrize("token", [32, 512])
