@@ -303,6 +303,7 @@ def main():
     ap.add_argument("--no-perf", action="store_true")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--csv", help="append result rows to this csv")
+    ap.add_argument("--tag", default="", help="version label stored with each csv row")
     args = ap.parse_args()
 
     rows_acc, rows_perf = [], []
@@ -329,9 +330,9 @@ def main():
     if args.csv:
         import pandas as pd
 
-        pd.DataFrame(rows_acc + rows_perf).to_csv(
-            args.csv, mode="a", header=not os.path.exists(args.csv), index=False
-        )
+        df = pd.DataFrame(rows_acc + rows_perf)
+        df.insert(0, "tag", args.tag)
+        df.to_csv(args.csv, mode="a", header=not os.path.exists(args.csv), index=False)
 
 
 if __name__ == "__main__":

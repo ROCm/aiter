@@ -9,7 +9,7 @@ default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 Algorithm (deliberately simple, a baseline to optimize from):
   * one workgroup = 4 waves = 64 query rows of one (batch, head); a wave owns 16 rows;
   * per 64-key tile: gather K/V rows through the page table into LDS, barrier;
-  * S^T = K Q^T and O^T = V^T P^T with 16x16x16 MFMA, so each lane holds the
+  * S^T = K Q^T and O^T = V^T P^T with 16x16x32 MFMA, so each lane holds the
     scores / output of exactly one query row (lane % 16) and the softmax state
     never moves between lanes except for the 4-lane row max / sum;
   * online softmax in base 2, no software pipelining, no async copies.
@@ -38,6 +38,8 @@ BLOCK_M = NUM_WAVES * 16
 BLOCK_N = 64
 LDS_PAD = 8
 VEC = 8  # elements per 16-byte global load
+MFMA_K = 32  # gfx950 v_mfma_f32_16x16x32_{bf16,f16}
+LANE_K = MFMA_K // 4  # A/B operand elements per lane
 
 _ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
 
@@ -57,9 +59,11 @@ def build_batch_prefill(
     PAGE = page_size
     elem = _ELEM[dtype]
     LDS_STRIDE = D + LDS_PAD
-    K_STEPS = D // 16
+    K_STEPS = D // MFMA_K
     D_TILES = D // 16
     N_TILES = BLOCK_N // 16
+    PV_STEPS = BLOCK_N // MFMA_K
+    SUBS = MFMA_K // 16  # S^T sub-tiles feeding one PV MFMA
     VECS_PER_ROW = D // VEC
     LOADS_PER_THREAD = BLOCK_N * VECS_PER_ROW // THREADS
     assert BLOCK_N * VECS_PER_ROW % THREADS == 0
@@ -138,9 +142,9 @@ def build_batch_prefill(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, elem))
-        a_frag = fx.make_rmem_tensor(4, elem)
-        b_frag = fx.make_rmem_tensor(4, elem)
+        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, MFMA_K, elem))
+        a_frag = fx.make_rmem_tensor(LANE_K, elem)
+        b_frag = fx.make_rmem_tensor(LANE_K, elem)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
 
         def mfma(a, b, c):
@@ -178,7 +182,7 @@ def build_batch_prefill(
 
         q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
         q_frag = [
-            gload(q_base, q_off + fx.Int64(g * 4 + ks * 16), 4)
+            gload(q_base, q_off + fx.Int64(g * LANE_K + ks * MFMA_K), LANE_K)
             for ks in range_constexpr(K_STEPS)
         ]
 
@@ -252,7 +256,9 @@ def build_batch_prefill(
             for j in range_constexpr(N_TILES):
                 s = zero4
                 for ks in range_constexpr(K_STEPS):
-                    k_a = lds_load(k_lds, (l16 + j * 16) * LDS_STRIDE + g * 4 + ks * 16, 4)
+                    k_a = lds_load(
+                        k_lds, (l16 + j * 16) * LDS_STRIDE + g * LANE_K + ks * MFMA_K, LANE_K
+                    )
                     s = mfma(k_a, q_frag[ks], s)
                 for i in range_constexpr(4):
                     key = kv0 + g * 4 + (j * 16 + i)
@@ -273,24 +279,31 @@ def build_batch_prefill(
                 l_new = l_new + pi
             alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
 
+            # PV step c: operand slot s*4 + r of lane group g is key c*MFMA_K + s*16 + g*4 + r,
+            # i.e. the S^T accumulator order. P and V must use this same key order.
             p_b = [
-                Vec.from_elements(p[j * 4 : j * 4 + 4], fx.Float32).to(elem)
-                for j in range_constexpr(N_TILES)
+                Vec.from_elements(p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32).to(elem)
+                for c in range_constexpr(PV_STEPS)
             ]
             for dt in range_constexpr(D_TILES):
                 acc = o_acc[dt] * alpha4
-                for j in range_constexpr(N_TILES):
+                for c in range_constexpr(PV_STEPS):
                     v_a = Vec.from_elements(
                         [
                             fx.ptr_load(
                                 v_lds
-                                + fx.Int32((g * 4 + (j * 16 + i)) * LDS_STRIDE + l16 + dt * 16)
+                                + fx.Int32(
+                                    (g * 4 + (c * MFMA_K + s * 16 + r)) * LDS_STRIDE
+                                    + l16
+                                    + dt * 16
+                                )
                             )
-                            for i in range_constexpr(4)
+                            for s in range_constexpr(SUBS)
+                            for r in range_constexpr(4)
                         ],
                         elem,
                     )
-                    acc = mfma(v_a, p_b[j], acc)
+                    acc = mfma(v_a, p_b[c], acc)
                 o_acc[dt] = acc
 
             results = yield [m_new, l_new] + o_acc
@@ -402,9 +415,9 @@ def flydsl_batch_prefill(
         raise ValueError("num_heads must be a multiple of num_kv_heads")
     if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("q/k/v need a contiguous last dimension")
-    # The kernel issues 8-byte Q/O and 16-byte K/V vector accesses.
-    if any(s % 4 for s in q.stride()[:2]) or any(s % 8 for s in k_strides + v_strides):
-        raise ValueError("q strides must be multiples of 4 and k/v strides of 8 elements")
+    # The kernel issues 16-byte Q/K/V and 8-byte O vector accesses.
+    if any(s % LANE_K for s in q.stride()[:2]) or any(s % 8 for s in k_strides + v_strides):
+        raise ValueError(f"q strides must be multiples of {LANE_K} and k/v strides of 8 elements")
     if page_size > 1 and kv_last_page_lens is None:
         raise ValueError("kv_last_page_lens is required for page_size > 1")
     for name, t in (
