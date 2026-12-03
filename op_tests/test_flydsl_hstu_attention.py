@@ -15,6 +15,7 @@ import math
 import pandas as pd
 import pytest
 import torch
+from flydsl.runtime.device import get_rocm_arch
 
 import aiter
 import aiter.ops.flydsl.hstu_attention as hstu_kernels
@@ -863,7 +864,7 @@ def test_pingpong_build_huge_window():
 
 def _row(**overrides) -> dict:
     row = {
-        "arch": hstu_kernels._GPU_ARCH,
+        "arch": get_rocm_arch(),
         "dtype": "bf16",
         "num_heads": 4,
         "head_dim": 128,
