@@ -22,13 +22,9 @@ from .hw import _sleep
 _POLL = {"agent-one-as": load_i32_global_agent, "one-as": _sys_load_at}
 
 
-def _latomic_add(lds_i32, idx, val):
-    """old = LDS i32 [idx] += val, workgroup scope."""
-    ptr = fx.inttoptr(
-        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4),
-        fx.Int64(lds_i32 + idx * 4),
-    )
-    return fx.atomic_add(ptr, fx.Int32(val), syncscope="workgroup")
+def _latomic_add(lds, idx, val):
+    """old = lds[idx] += val (i32 LDS pointer), workgroup scope."""
+    return fx.atomic_add(lds + idx, fx.Int32(val), syncscope="workgroup")
 
 
 def _inv_l1():

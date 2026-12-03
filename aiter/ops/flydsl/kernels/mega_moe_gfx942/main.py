@@ -19,7 +19,6 @@ from .mega import POINTERS, kernel_params, mega_kernel
 from .mem import (
     _buffer_i32_scalar_read,
     _global_base_ptr1,
-    _global_i32_at,
     _global_i32_buffer_tiles,
     get_element_ptr,
     global_typed_ptr,
@@ -80,7 +79,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
     def task(t, block):
         """(tasks.py's arguments, thread, valid rows, first row, rows_cap) of a task."""
         a = {k: fx.Int64(fx.ptrtoint(t.a[v])) for k, v in _TASK_ARGS.items()}
-        n_valid = _u(_global_i32_at(t.sched, SCHED_EXPECTED + block))
+        n_valid = _u(t.a["pSched"][SCHED_EXPECTED + block])
         return a, task_thread(t.tid, t.lane, t.wave), n_valid, block * BM, t.rows_cap
 
     @flyc.jit
@@ -167,7 +166,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             """rows of the bf16 LDS tile [R, NO] -> BF16x2 atomics into out[token] of
             the route's source rank (128 B per row per pass)."""
             tab = global_typed_ptr(fx.ptrtoint(t.a["pOutTable"]), T.i64, align=8)
-            rid = global_typed_ptr(fx.ptrtoint(t.a["pDownIds"]), T.i32)
+            rid = t.a["pDownIds"]
             cs = (tx % 32) * 2
             rows = []
             for p in range_constexpr(-(-R // RPS)):

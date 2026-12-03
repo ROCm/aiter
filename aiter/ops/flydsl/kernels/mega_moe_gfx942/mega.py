@@ -252,7 +252,7 @@ def mega_kernel(
             def claim():
                 taken = fx.Int32(0)
                 if lane == 0:
-                    taken = _latomic_add(fx.Int32(fx.ptrtoint(lds.ab.ptr)), 2, 1)
+                    taken = _latomic_add(lds.ab.ptr, 2, 1)
                 return taken
 
             chunk = index + producers * _uniform(claim())

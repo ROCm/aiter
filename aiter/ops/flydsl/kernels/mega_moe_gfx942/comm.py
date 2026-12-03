@@ -16,7 +16,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..communication_ops_utils import load_i64_global
-from .atomic import _atomic_add_at, _sys_load_at, _sys_store_at
+from .atomic import _atomic_add_at, _latomic_add, _sys_load_at, _sys_store_at
 from .cvt import _quant_fp8
 from .hw import _sleep, _u, kernel_launcher
 from .mem import (
@@ -134,11 +134,6 @@ def layout(E_LOCAL, NPES):
 def _addr(ptr, index, elem_bytes=4):
     """i64 byte address of element ``index`` of a global pointer."""
     return fx.Int64(fx.ptrtoint(ptr)) + fx.Int64(index) * elem_bytes
-
-
-def _lds_add(lds, index, value):
-    """LDS fetch-add; returns the old value."""
-    return fx.atomic_add(lds + index, fx.Int32(value), syncscope="workgroup")
 
 
 def _min(a, b):
@@ -259,7 +254,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
             for j in range_constexpr(ROUTE_BATCH):
                 r = first + j * PREP_THREADS
                 if (r < num_routes) & _valid_expert(experts[j], E_GLOBAL):
-                    _store(pRouteIdx, r, _lds_add(lds, P_HIST + experts[j], 1))
+                    _store(pRouteIdx, r, _latomic_add(lds, P_HIST + experts[j], 1))
         gpu.barrier()
         for j in range_constexpr(COUNT_PASSES):
             i = tid + j * PREP_THREADS
@@ -359,7 +354,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
                             search_lo = mid + 1
                 hi = _min(hi, n_g)
                 key = _route_key(tid, row, s_cap, lds, P_QSTART, E_LOCAL, block_m)
-                _lds_add(lds, P_KEY_HIST + key, hi - lo)
+                _latomic_add(lds, P_KEY_HIST + key, hi - lo)
                 lo = hi
         gpu.barrier()
         if tid < MAX_KEYS:  # wave 0: the keys' first send positions
@@ -453,7 +448,7 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False):
                         row | (g << info_row_bits), fx.Int32(-1)
                     )
                     key = _route_key(g, row, s_cap, lds, PLAN_QSTART, E_LOCAL, block_m)
-                rank = _lds_add(lds, L_KEY_COUNT + key, 1)
+                rank = _latomic_add(lds, L_KEY_COUNT + key, 1)
             routes.append(route)
             infos.append(info)
             keys.append(key)
