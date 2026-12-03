@@ -1035,6 +1035,7 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
 import aiter.fused_moe
 import aiter.mla
 import aiter.ops.attention
+import aiter.ops.gemm_fusion.sp_qkv.op
 import aiter.ops.gemm_op_a8w8
 import aiter.ops.mha
 import aiter.ops.mhc
@@ -1942,3 +1943,370 @@ def test_pa_fwd_buffered_form_returns_the_caller_s_buffer(monkeypatch):
 
     assert result.data_ptr() == buffer.data_ptr()
     assert torch.equal(result, torch.ones(1, 2, 16))
+
+
+# ---------------------------------------------------------------------------
+# mla_sparse_prefill_v4: the out-buffer bypass, moved to the right layer
+#
+# v1 carried `out=` inside the routed contract itself, which is why it had no
+# `fake=` -- a fake that allocates leaves the caller's named buffer UNWRITTEN
+# while still returning the right value. v2 moves the split to the public
+# name instead, the same shape as `fused_dual_rmsnorm_mxfp8_quant`: naming
+# `out` must leave routing entirely, not just reach a provider that declines.
+# ---------------------------------------------------------------------------
+
+
+def _mla_v4_backend_supported() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() in ("gfx950", "gfx1250")
+
+
+requires_mla_v4_backend = pytest.mark.skipif(
+    not _mla_v4_backend_supported(),
+    reason="opus/asm MLA v4 sparse prefill needs gfx950 or gfx1250",
+)
+
+
+def test_mla_sparse_prefill_v4_allocating_call_routes_to_a_provider(monkeypatch):
+    """No `out` named, so the call is routed and a provider can take it."""
+
+    from aiter.ops import mla_sparse_prefill
+
+    served = torch.ones(2, 4, 512, dtype=torch.bfloat16)
+    provider = _serve(monkeypatch, "mla_sparse_prefill_v4", _candidate("aklr", served))
+
+    result = mla_sparse_prefill.mla_sparse_prefill_v4(**_v4_args())
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert len(provider.asked) == 1
+    assert torch.equal(result, served)
+
+
+def test_mla_sparse_prefill_v4_naming_out_bypasses_routing(monkeypatch):
+    """Naming `out` must not reach a provider.
+
+    The native body is replaced so this runs without a device: what is under
+    test is which branch the public name picks, not what the kernel computes.
+    `mla_sparse_prefill_v4` is itself wrapped by `torch_compile_guard`
+    (unrelated to `@_route`, pre-existing), which still requires a real
+    Tensor back from the eager call -- so the stand-in here is a tensor, not
+    an arbitrary sentinel object.
+    """
+
+    from aiter.ops import mla_sparse_prefill
+
+    sentinel = torch.full((2, 4, 512), 7.0, dtype=torch.bfloat16)
+
+    def native(*args, **kwargs):
+        return sentinel
+
+    monkeypatch.setattr(mla_sparse_prefill, "_mla_sparse_prefill_v4_native", native)
+    provider = _serve(
+        monkeypatch,
+        "mla_sparse_prefill_v4",
+        _candidate("aklr", torch.ones(2, 4, 512, dtype=torch.bfloat16)),
+    )
+
+    out = torch.empty(2, 4, 512, dtype=torch.bfloat16)
+    result = mla_sparse_prefill.mla_sparse_prefill_v4(**_v4_args(), out=out)
+
+    assert (
+        result.data_ptr() == sentinel.data_ptr()
+    ), "naming out did not reach the native body"
+    assert provider.select_calls == 0, (
+        "naming out still asked a provider to select; the buffered form must "
+        "not reach routing at all"
+    )
+
+
+@requires_cuda
+@requires_mla_v4_backend
+def test_mla_sparse_prefill_v4_buffered_form_returns_the_caller_s_buffer():
+    """Buffer identity, not just equal values.
+
+    A fake that allocates compiles fine and returns the right value while
+    leaving the caller's buffer unwritten -- correct return, stale buffer, no
+    error. Comparing values alone cannot see that; the assertion is on
+    `data_ptr`, so it fails if the returned tensor is a different allocation
+    that merely holds the right numbers.
+    """
+
+    from aiter.ops import mla_sparse_prefill
+
+    args = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in _v4_args().items()}
+    expected = mla_sparse_prefill.mla_sparse_prefill_v4(**args)
+
+    out = torch.empty_like(expected)
+    got = mla_sparse_prefill.mla_sparse_prefill_v4(**args, out=out)
+
+    assert got.data_ptr() == out.data_ptr(), (
+        "the buffered form returned a different allocation, so a caller "
+        "reading its own buffer afterwards would read stale data"
+    )
+    assert torch.equal(got, expected)
+
+
+@requires_cuda
+@requires_mla_v4_backend
+def test_mla_sparse_prefill_v4_routed_form_runs_inside_a_compiled_region():
+    """The allocating form is the one a compiled caller reaches.
+
+    Registration exists so the dispatch stays out of the caller's graph; a
+    compiled call that returns something other than the eager one would mean
+    the fake's metadata disagrees with the kernel.
+    """
+
+    from aiter.ops import mla_sparse_prefill
+
+    args = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in _v4_args().items()}
+    eager = mla_sparse_prefill.mla_sparse_prefill_v4(**args)
+
+    compiled = torch.compile(mla_sparse_prefill.mla_sparse_prefill_v4, dynamic=False)
+    got = compiled(**args)
+
+    assert got.shape == eager.shape and got.dtype == eager.dtype, (
+        f"compiled metadata {tuple(got.shape)}/{got.dtype} differs from eager "
+        f"{tuple(eager.shape)}/{eager.dtype} -- the fake is wrong"
+    )
+
+
+# ---------------------------------------------------------------------------
+# sp_qkv_fused: an in-place-only contract, with no buffer to split out
+#
+# Every tensor this op writes is mandatory (there is no allocating
+# alternative), so unlike the ops above it is registered as-is: full type
+# annotations plus `mutates_args=`. `group` and `stream` are the one thing
+# left out of the registered contract -- no schema `infer_schema` can build
+# expresses either (see the comment on `_sp_qkv_fused_routed` in
+# `aiter/ops/gemm_fusion/sp_qkv/op.py`), and both are native-reference-only
+# knobs, so naming either bypasses routing instead.
+# ---------------------------------------------------------------------------
+
+
+def _sp_qkv_preshuffle(logical):
+    """Undo of `shuffle_weight(layout=(16, 16))`, matching the op's own
+    `_preshuffle_to_linear`: this builds the shuffled-layout fixture it
+    expects."""
+
+    rows, k = logical.shape
+    return (
+        logical.view(rows // 16, 16, k // 32, 2, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(rows, k)
+    )
+
+
+def _sp_qkv_case():
+    """A minimal dense-mode call with a nonzero GEMM, so a written `q` is
+    distinguishable from an untouched zero buffer. Built the same way
+    `op_tests/test_gemm_fusion_sp_qkv_op.py`'s `_case()` is."""
+
+    m, t = 2, 8
+    n = 9216
+    logical = torch.zeros((n, 6144), dtype=torch.float32)
+    for head in range(64):
+        logical[head * 128, 0] = 1.0
+    for rank in range(4):
+        logical[8192 + rank * 128, 0] = 2.0
+        logical[8704 + rank * 128, 0] = 3.0
+    w = _sp_qkv_preshuffle(logical).to(torch.float8_e4m3fn)
+    x = torch.zeros((m, 6144), dtype=torch.float8_e4m3fn)
+    x[:, 0] = 2.0
+    return {
+        "q": torch.zeros((t, 16, 128), dtype=torch.bfloat16),
+        "x": x,
+        "x_scale": torch.ones((m, 1), dtype=torch.float32),
+        "w": w,
+        "w_scale": torch.ones(n, dtype=torch.float32),
+        "q_norm_w": torch.ones(128, dtype=torch.float32),
+        "k_norm_w": torch.ones(128, dtype=torch.float32),
+        "cos_cache": torch.ones((4, 32), dtype=torch.bfloat16),
+        "sin_cache": torch.zeros((4, 32), dtype=torch.bfloat16),
+        "positions": torch.zeros(t, dtype=torch.int64),
+        "slot_mapping": torch.full((t,), -1, dtype=torch.int64),
+        "k_cache": torch.zeros((4, 1, 8, 128, 16), dtype=torch.float8_e4m3fn),
+        "v_cache": torch.zeros((4, 1, 1, 128, 16), dtype=torch.float8_e4m3fn),
+        "k_scale": torch.zeros((4, 1, 128), dtype=torch.float32),
+        "v_scale": torch.zeros((4, 1, 128), dtype=torch.float32),
+        "mode": "dense",
+        "k": torch.zeros((t, 1, 128), dtype=torch.bfloat16),
+        "v": torch.zeros((t, 1, 128), dtype=torch.bfloat16),
+    }
+
+
+def test_sp_qkv_fused_is_registered_as_a_custom_op():
+    """v2 passes `fake=`, so the routed contract is an opaque custom op, not a
+    traced Python wrapper. The public name is a thin dispatcher in front of
+    it (it is not decorated itself, since it also carries `group`/`stream`,
+    which no schema can express)."""
+
+    from aiter.ops.gemm_fusion.sp_qkv import op as sp_qkv_op
+
+    assert hasattr(sp_qkv_op._sp_qkv_fused_routed, "__aiter_plugin_op__")
+    assert plugin.status()["routed_ops"]["sp_qkv_fused"]["version"] == 2
+
+
+def test_sp_qkv_fused_allocating_call_routes_to_a_provider(monkeypatch):
+    """`group` and `stream` both default (``None``), so the call is routed."""
+
+    provider = _serve(monkeypatch, "sp_qkv_fused", _candidate("aklr", None))
+
+    from aiter.ops.gemm_fusion.sp_qkv.op import sp_qkv_fused
+
+    sp_qkv_fused(**_sp_qkv_case())
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert provider.select_calls == 1
+
+
+@pytest.mark.parametrize("knob", ["group", "stream"])
+def test_sp_qkv_fused_naming_group_or_stream_bypasses_routing(monkeypatch, knob):
+    """Either knob on its own is enough to leave the routed path.
+
+    No schema can express either (see the module comment above), so both stay
+    native-only; naming either must not reach a provider.
+    """
+
+    from aiter.ops.gemm_fusion.sp_qkv import op as sp_qkv_op
+
+    provider = _serve(monkeypatch, "sp_qkv_fused", _candidate("aklr", None))
+    sentinel = object()
+    monkeypatch.setattr(sp_qkv_op, "_native", lambda *a, **k: sentinel)
+
+    args = _sp_qkv_case()
+    args[knob] = object() if knob == "group" else "a-stream"
+    result = sp_qkv_op.sp_qkv_fused(**args)
+
+    assert result is None, "sp_qkv_fused always returns None"
+    assert provider.select_calls == 0, (
+        f"naming {knob} still asked a provider to select; it must bypass "
+        f"routing entirely"
+    )
+
+
+def test_sp_qkv_fused_runs_inside_a_compiled_region():
+    """The registered contract is reachable from `torch.compile` without a
+    device: the native reference runs on plain CPU tensors."""
+
+    from aiter.ops.gemm_fusion.sp_qkv.op import sp_qkv_fused
+
+    args = _sp_qkv_case()
+    eager_q = args["q"].clone()
+    sp_qkv_fused(**args)
+    assert not torch.equal(args["q"], eager_q), "q must be written in place"
+
+    compiled = torch.compile(sp_qkv_fused, dynamic=False)
+    args2 = _sp_qkv_case()
+    compiled(**args2)
+    assert torch.equal(args2["q"], args["q"]), "compiled must match eager"
+
+
+# ---------------------------------------------------------------------------
+# causal_conv1d_split_qkv: the metadata bypass
+#
+# `metadata` memoizes AITER's own chunk schedule; no schema `infer_schema` can
+# build expresses it (it is not one of Tensor/int/float/bool/str/device/dtype
+# or an Optional/List/Union of those), and a provider does not need it -- it
+# recomputes the schedule from `query_start_loc`. So `metadata` is dropped
+# from the registered contract, and naming it on the public entry bypasses
+# routing instead, the same shape as an output buffer elsewhere in this tree.
+# ---------------------------------------------------------------------------
+
+
+def _conv1d_args():
+    cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+    return (
+        _z(24, 4, dtype=torch.bfloat16),
+        _z(24, 4, dtype=torch.bfloat16),
+        None,
+        _z(1, 24, 3, dtype=torch.bfloat16),
+        cu_seqlens,
+        8,
+        8,
+    )
+
+
+def test_causal_conv1d_split_qkv_is_registered_as_a_custom_op():
+    """v2 passes `fake=`, so the routed contract is an opaque custom op. The
+    public name is a thin dispatcher in front of it (it is not decorated
+    itself, since it also carries `metadata`, which no schema can express)."""
+
+    from aiter.ops.triton.gated_delta_net import causal_conv1d_prefill as module
+
+    assert hasattr(module._causal_conv1d_split_qkv_routed, "__aiter_plugin_op__")
+    assert plugin.status()["routed_ops"]["causal_conv1d_split_qkv"]["version"] == 2
+
+
+def test_causal_conv1d_split_qkv_allocating_call_routes_to_a_provider(monkeypatch):
+    """No `metadata` named, so the call is routed and a provider can take it."""
+
+    from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+        causal_conv1d_split_qkv_triton_tile_fn,
+    )
+
+    served = (_z(4, 8, dtype=torch.bfloat16),) * 3
+    provider = _serve(
+        monkeypatch, "causal_conv1d_split_qkv", _candidate("aklr", served)
+    )
+
+    result = causal_conv1d_split_qkv_triton_tile_fn(*_conv1d_args())
+
+    decision = plugin.last_decision()
+    assert (decision.route, decision.provider) == ("provider", "aklr")
+    assert len(provider.asked) == 1
+    assert all(torch.equal(a, b) for a, b in zip(result, served))
+
+
+def test_causal_conv1d_split_qkv_naming_metadata_bypasses_routing(monkeypatch):
+    """Naming `metadata` must not reach a provider.
+
+    The native body is replaced so this runs without a device: what is under
+    test is which branch the public name picks, not what the kernel computes.
+    """
+
+    from aiter.ops.triton.gated_delta_net import causal_conv1d_prefill as module
+
+    sentinel = (None, None, None)
+    monkeypatch.setattr(
+        module, "_causal_conv1d_split_qkv_native", lambda *a, **k: sentinel
+    )
+    provider = _serve(
+        monkeypatch, "causal_conv1d_split_qkv", _candidate("aklr", (_z(1),) * 3)
+    )
+
+    result = module.causal_conv1d_split_qkv_triton_tile_fn(
+        *_conv1d_args(), metadata=object()
+    )
+
+    assert result is sentinel, "naming metadata did not reach the native body"
+    assert provider.select_calls == 0, (
+        "naming metadata still asked a provider to select; the metadata form "
+        "must not reach routing at all"
+    )
+
+
+@requires_cuda
+def test_causal_conv1d_split_qkv_routed_form_runs_inside_a_compiled_region():
+    """The allocating form is the one a compiled caller reaches."""
+
+    from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+        causal_conv1d_split_qkv_triton_tile_fn,
+    )
+
+    args = tuple(a.cuda() if torch.is_tensor(a) else a for a in _conv1d_args())
+    eager = causal_conv1d_split_qkv_triton_tile_fn(*args)
+
+    compiled = torch.compile(causal_conv1d_split_qkv_triton_tile_fn, dynamic=False)
+    got = compiled(*args)
+
+    for i, (a, b) in enumerate(zip(got, eager)):
+        assert a.shape == b.shape and a.dtype == b.dtype, (
+            f"output {i}: compiled metadata {tuple(a.shape)}/{a.dtype} differs "
+            f"from eager {tuple(b.shape)}/{b.dtype} -- the fake is wrong"
+        )
