@@ -19,10 +19,15 @@ import functools
 
 import torch
 
+from ..prefill_batch_metadata import (
+    CausalConvPrefillMetadata,
+    ChunkGrid,
+    build_causal_conv_prefill_metadata,
+)
 from .kernels.gdn_prefill_front import CHUNK_TOKENS, create_gdn_prefill_front_kernel
 from .kernels.tensor_shim import _run_compiled
 
-__all__ = ["flydsl_gdn_prefill_front", "gdn_prefill_front_supported"]
+__all__ = ["CHUNK_TOKENS", "flydsl_gdn_prefill_front", "gdn_prefill_front_supported"]
 
 _HEAD_DIM = 128
 _CONV_WIDTH = 4
@@ -32,8 +37,8 @@ _QKVZ_LAYOUT = "flat"
 # with its 8 KiB qkvz rows the time is 133 or 210 us on MI308X depending on where
 # qkvz and q/k/v sit relative to each other; 16 and 32 KiB rows (TP2, TP1) are stable.
 _QWEN38_HEADS = ((16, 48), (8, 24))
-# HIP grid limit of the y (chunks) and z (sequences) dimensions
-_MAX_GRID_YZ = 65535
+# HIP grid limit of the y dimension (one row per 128-token chunk of the batch)
+_MAX_GRID_Y = 65535
 
 
 def _span_bytes(t: torch.Tensor) -> int:
@@ -113,6 +118,34 @@ def _launcher(device_index: int, num_k_heads: int, num_v_heads: int, flag_bytes:
     )
 
 
+def _chunk_grid(
+    metadata, query_start_loc: torch.Tensor, num_seqs: int, num_rows: int
+) -> ChunkGrid:
+    """The flattened (sequence, 128-token chunk) grid of this batch."""
+    if metadata is None:
+        seq_lens = query_start_loc.diff().tolist()  # one device-to-host copy
+        metadata = build_causal_conv_prefill_metadata(
+            seq_lens, query_start_loc=query_start_loc, block_sizes=(CHUNK_TOKENS,)
+        )
+    _require(
+        isinstance(metadata, CausalConvPrefillMetadata),
+        "metadata must come from build_causal_conv_prefill_metadata",
+    )
+    # bound to this query_start_loc and batch; qkvz may have padding rows after it
+    metadata.layout.validate(query_start_loc, num_sequences=num_seqs)
+    _require(
+        sum(metadata.layout.seq_lens_cpu) <= num_rows,
+        "metadata describes more tokens than qkvz has rows",
+    )
+    if CHUNK_TOKENS not in metadata.chunk_grids:
+        metadata = build_causal_conv_prefill_metadata(
+            metadata.layout.seq_lens_cpu,
+            query_start_loc=query_start_loc,
+            block_sizes=(CHUNK_TOKENS,),
+        )
+    return metadata.get_chunk_grid(CHUNK_TOKENS)
+
+
 def _require(ok: bool, msg: str):
     # Raised, not asserted: python -O strips an assert.
     if not ok:
@@ -128,7 +161,7 @@ def flydsl_gdn_prefill_front(
     query_start_loc: torch.Tensor,
     num_k_heads: int,
     num_v_heads: int,
-    max_seqlen: int | None = None,
+    metadata: CausalConvPrefillMetadata | None = None,
     qkvz_layout: str = "flat",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Conv + SiLU + split + q/k L2 norm of a varlen prefill batch.
@@ -136,9 +169,12 @@ def flydsl_gdn_prefill_front(
     ``qkvz`` [T, >= 2HD + HVD] holds the packed sequences given by ``query_start_loc``
     [N + 1]; ``cache_indices`` [N] picks each sequence's conv state slot (-1 = pad, no
     output, no state update); ``has_initial_state`` [N] says whether the slot holds
-    the state of earlier tokens. ``max_seqlen`` (host int) sizes the grid and must be
-    at least the longest sequence; tokens past it are not written. If None, it is
-    read from ``query_start_loc`` (one device-to-host copy).
+    the state of earlier tokens. ``metadata`` is the batch's
+    ``build_causal_conv_prefill_metadata`` built from this ``query_start_loc``, with
+    ``CHUNK_TOKENS`` (128) in its ``block_sizes``: the grid has one row per 128-token
+    chunk of each sequence (no empty rows for a ragged batch). Without it, the op
+    builds one (a device-to-host copy of the sequence lengths); without the 128 grid,
+    it builds that grid from the metadata's host lengths (a host-to-device copy).
 
     Returns q, k (L2-normalised) ``[1, T, H, 128]`` and v ``[1, T, HV, 128]``, bf16,
     contiguous. The conv state of each live slot is updated in place.
@@ -162,6 +198,7 @@ def flydsl_gdn_prefill_front(
         return t.to(torch.int32).contiguous()
 
     cache_indices = _index(cache_indices, "cache_indices")
+    qsl_in = query_start_loc
     query_start_loc = _index(query_start_loc, "query_start_loc")
     N = cache_indices.numel()
     _require(
@@ -173,8 +210,11 @@ def flydsl_gdn_prefill_front(
     v = qkvz.new_empty(1, T, HV, D)
     if T == 0 or N == 0:
         return q, k, v
-    # one workgroup row per sequence on grid.z (and per 128-token chunk on grid.y)
-    _require(N <= _MAX_GRID_YZ, f"at most {_MAX_GRID_YZ} sequences, got {N}")
+    grid = _chunk_grid(metadata, qsl_in, N, T)
+    _require(
+        grid.total_chunks <= _MAX_GRID_Y,
+        f"at most {_MAX_GRID_Y} chunks of 128 tokens, got {grid.total_chunks}",
+    )
     flag_bytes = False
     if has_initial_state is None:
         has_init = torch.zeros(N, dtype=torch.int32, device=qkvz.device)
@@ -198,12 +238,8 @@ def flydsl_gdn_prefill_front(
             has_init = has_initial_state.contiguous().view(torch.uint8)
         else:
             has_init = has_initial_state.to(torch.int32).contiguous()
-    if max_seqlen is None:
-        max_seqlen = int(query_start_loc.diff().max())
-    # No sequence is longer than T: a larger value only adds empty workgroups.
-    max_seqlen = min(int(max_seqlen), T)
-    max_chunks = max(1, (max_seqlen + CHUNK_TOKENS - 1) // CHUNK_TOKENS)
-    _require(max_chunks <= _MAX_GRID_YZ, f"at most {_MAX_GRID_YZ} chunks of 128 tokens")
+    if grid.total_chunks == 0:
+        return q, k, v
     with torch.cuda.device(qkvz.device):
         exe = _launcher(torch.cuda.current_device(), H, HV, flag_bytes)
         _run_compiled(
@@ -214,13 +250,14 @@ def flydsl_gdn_prefill_front(
             cache_indices,
             has_init,
             query_start_loc,
+            grid.sequence_ids,
+            grid.chunk_ids,
             q.view(-1),
             k.view(-1),
             v.view(-1),
             qkvz.stride(0) // 8,
             conv_state.stride(0) * conv_state.element_size(),
-            max_chunks,
-            N,
+            grid.total_chunks,
             torch.cuda.current_stream(),
         )
     return q, k, v

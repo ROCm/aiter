@@ -4,8 +4,9 @@
 """Gated DeltaNet prefill front end for gfx942: in_proj qkvz rows -> varlen causal
 conv (width 4) + SiLU -> q/k/v split -> q/k L2 norm, in one pass.
 
-Grid (2H + HV, max_chunks, num_seqs): one workgroup per (head, 128-token chunk,
-sequence). Heads vary fastest, so concurrent workgroups read neighbouring 256-byte
+Grid (2H + HV, total_chunks): one workgroup per (head, 128-token chunk of a sequence),
+the chunks flattened as in CausalConvPrefillMetadata (sequence_ids / chunk_ids), so a
+ragged batch launches no empty workgroups. Heads vary fastest, so concurrent workgroups read neighbouring 256-byte
 head slices of the same rows; each still reads its rows at the qkvz row stride. With
 8 KiB rows (TP4) the time depends on the qkvz / output placement: the wrapper skips it.
 Each thread owns 8 channels (one 16-byte vector) of 8 consecutive tokens and keeps
@@ -97,6 +98,8 @@ def create_gdn_prefill_front_kernel(
         cache_idx_mem: fx.Tensor,  # int32 [N]
         has_init_mem: fx.Tensor,  # int32 [N], or bool/uint8 [N] with flag_bytes
         cu_mem: fx.Tensor,  # int32 [N + 1]
+        seq_ids_mem: fx.Tensor,  # int32 [total_chunks]: sequence of each chunk
+        chunk_ids_mem: fx.Tensor,  # int32 [total_chunks]: chunk index in its sequence
         q_mem: fx.Tensor,  # bf16 [T, H, D]
         k_mem: fx.Tensor,  # bf16 [T, H, D]
         v_mem: fx.Tensor,  # bf16 [T, HV, D]
@@ -112,8 +115,8 @@ def create_gdn_prefill_front_kernel(
 
         tid = fx.thread_idx.x
         grp = fx.block_idx.x
-        chunk = fx.block_idx.y
-        seq = fx.block_idx.z
+        seq = _sload_i32(seq_ids_mem, fx.block_idx.y)
+        chunk = _sload_i32(chunk_ids_mem, fx.block_idx.y)
         start = _sload_i32(cu_mem, seq)
         seqlen = _sload_i32(cu_mem, seq + fx.Int32(1)) - start
         slot = _sload_i32(cache_idx_mem, seq)
@@ -159,57 +162,62 @@ def create_gdn_prefill_front_kernel(
                 )
                 return has_init.select(s, fx.Float32(0.0))
 
-            # raw conv input rows tok0-3 .. tok0+TG-1, clamped into the sequence
-            rows = []
-            last = seqlen - fx.Int32(1)
-            for r in range_constexpr(_TG + 3):
-                ri = tok0 + fx.Int32(r - 3)
-                rc = (ri < fx.Int32(0)).select(
-                    fx.Int32(0), (ri > last).select(last, ri)
-                )
-                vals = _load8(x, (start + rc) * x_row_units + ch_u)
-                if fx.const_expr(r < 3):
-                    before = ri < fx.Int32(0)
-                    vals = [
-                        before.select(init_value(c, ri), vals[c]) for c in range(_OCT)
-                    ]
-                rows.append(vals)
+            # A token group past the end of the sequence has nothing to compute: with
+            # short sequences, whole waves skip the conv (the 16 lanes of a token
+            # group share tok0, so the DPP row of the L2 norm stays complete).
+            if tok0 < seqlen:
+                # raw conv input rows tok0-3 .. tok0+TG-1, clamped into the sequence
+                rows = []
+                last = seqlen - fx.Int32(1)
+                for r in range_constexpr(_TG + 3):
+                    ri = tok0 + fx.Int32(r - 3)
+                    rc = (ri < fx.Int32(0)).select(
+                        fx.Int32(0), (ri > last).select(last, ri)
+                    )
+                    vals = _load8(x, (start + rc) * x_row_units + ch_u)
+                    if fx.const_expr(r < 3):
+                        before = ri < fx.Int32(0)
+                        vals = [
+                            before.select(init_value(c, ri), vals[c])
+                            for c in range(_OCT)
+                        ]
+                    rows.append(vals)
 
-            for t in range_constexpr(_TG):
-                ys = []
-                for c in range_constexpr(_OCT):
-                    acc = fx.Float32(0.0)
-                    for j in range_constexpr(4):
-                        acc = acc + rows[t + j][c] * wv[c * 4 + j]
-                    ys.append(_bf16_round(acc * sigmoid_f32(acc)))
-                ovec = _pack8(ys)
-                # q/k heads only (uniform per workgroup): v heads skip the norm
-                if is_qk:
-                    ss = fx.Float32(0.0)
+                for t in range_constexpr(_TG):
+                    ys = []
                     for c in range_constexpr(_OCT):
-                        ss = ss + ys[c] * ys[c]
-                    ss = _row16_sum(ss)
-                    inv = fx.Float32(1.0) / fx.math.sqrt(ss + fx.Float32(l2_eps))
-                    ovec = _pack8([_bf16_round(ys[c] * inv) for c in range(_OCT)])
-                tok = tok0 + fx.Int32(t)
-                gtok = start + tok
-                in_seq = tok < seqlen
-                qk_u = (
-                    gtok * fx.Int32(H * D // _OCT)
-                    + (grp % fx.Int32(H)) * fx.Int32(D // _OCT)
-                    + oct_
-                )
-                v_u = (
-                    gtok * fx.Int32(HV * D // _OCT)
-                    + (grp - fx.Int32(2 * H)) * fx.Int32(D // _OCT)
-                    + oct_
-                )
-                if in_seq & is_q:
-                    buf_copy_store(out_q, qk_u, ovec, fx.Int32, 4)
-                if in_seq & is_k:
-                    buf_copy_store(out_k, qk_u, ovec, fx.Int32, 4)
-                if in_seq & is_v:
-                    buf_copy_store(out_v, v_u, ovec, fx.Int32, 4)
+                        acc = fx.Float32(0.0)
+                        for j in range_constexpr(4):
+                            acc = acc + rows[t + j][c] * wv[c * 4 + j]
+                        ys.append(_bf16_round(acc * sigmoid_f32(acc)))
+                    ovec = _pack8(ys)
+                    # q/k heads only (uniform per workgroup): v heads skip the norm
+                    if is_qk:
+                        ss = fx.Float32(0.0)
+                        for c in range_constexpr(_OCT):
+                            ss = ss + ys[c] * ys[c]
+                        ss = _row16_sum(ss)
+                        inv = fx.Float32(1.0) / fx.math.sqrt(ss + fx.Float32(l2_eps))
+                        ovec = _pack8([_bf16_round(ys[c] * inv) for c in range(_OCT)])
+                    tok = tok0 + fx.Int32(t)
+                    gtok = start + tok
+                    in_seq = tok < seqlen
+                    qk_u = (
+                        gtok * fx.Int32(H * D // _OCT)
+                        + (grp % fx.Int32(H)) * fx.Int32(D // _OCT)
+                        + oct_
+                    )
+                    v_u = (
+                        gtok * fx.Int32(HV * D // _OCT)
+                        + (grp - fx.Int32(2 * H)) * fx.Int32(D // _OCT)
+                        + oct_
+                    )
+                    if in_seq & is_q:
+                        buf_copy_store(out_q, qk_u, ovec, fx.Int32, 4)
+                    if in_seq & is_k:
+                        buf_copy_store(out_k, qk_u, ovec, fx.Int32, 4)
+                    if in_seq & is_v:
+                        buf_copy_store(out_v, v_u, ovec, fx.Int32, 4)
 
             # Final conv state, by the chunk-0 / token-group-0 threads. They read the
             # initial state above, so the in-place update needs no barrier.
@@ -248,13 +256,14 @@ def create_gdn_prefill_front_kernel(
         cache_idx_mem: fx.Tensor,
         has_init_mem: fx.Tensor,
         cu_mem: fx.Tensor,
+        seq_ids_mem: fx.Tensor,
+        chunk_ids_mem: fx.Tensor,
         q_mem: fx.Tensor,
         k_mem: fx.Tensor,
         v_mem: fx.Tensor,
         x_row_units: fx.Int32,
         conv_slot_bytes: fx.Int64,
-        max_chunks: fx.Int32,
-        num_seqs: fx.Int32,
+        total_chunks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         kernel(
@@ -264,12 +273,14 @@ def create_gdn_prefill_front_kernel(
             cache_idx_mem,
             has_init_mem,
             cu_mem,
+            seq_ids_mem,
+            chunk_ids_mem,
             q_mem,
             k_mem,
             v_mem,
             x_row_units,
             conv_slot_bytes,
-        ).launch(grid=(NG, max_chunks, num_seqs), block=(_NT, 1, 1), stream=stream)
+        ).launch(grid=(NG, total_chunks, 1), block=(_NT, 1, 1), stream=stream)
 
     launch.compile_hints = {
         "llvm_options": {

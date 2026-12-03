@@ -704,7 +704,6 @@ def test_gdn_prefill_front_matches_reference(cu, with_is, num_k_heads, num_v_hea
         qsl,
         num_k_heads,
         num_v_heads,
-        max(qsl.diff().tolist()),
     )
     for name, got, want in zip(("q", "k", "v", "conv_state"), (q, k, v, cs_work), ref):
         err = checkAllclose(
@@ -732,7 +731,7 @@ def test_gdn_prefill_front_pad_slot(with_is):
     ci[1] = -1
     q_ref, k_ref, v_ref, cs_ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, 8, 24)
     cs_work = cs.clone()
-    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, hi, qsl, 8, 24, 200)
+    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, hi, qsl, 8, 24)
     live = torch.ones(cu[-1], dtype=torch.bool, device="cuda")
     live[cu[1] : cu[2]] = False
     for name, got, want in (("q", q, q_ref), ("k", k, k_ref), ("v", v, v_ref)):
@@ -751,7 +750,7 @@ def test_gdn_prefill_front_pad_slot(with_is):
 def test_gdn_prefill_front_flag_dtypes(monkeypatch):
     """has_initial_state as bool or uint8 is read as bytes (no conversion launch);
     int32 and int64 give the same result, and so does a byte view at an odd address.
-    More sequences than the grid allows are rejected."""
+    More chunks than the grid allows are rejected."""
     from aiter.ops.flydsl import gdn_prefill
     from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
 
@@ -770,14 +769,14 @@ def test_gdn_prefill_front_flag_dtypes(monkeypatch):
     outs = {}
     for name, flag in flags.items():
         cs_work = cs.clone()
-        q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, flag, qsl, 8, 24, 170)
+        q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, flag, qsl, 8, 24)
         outs[name] = (q, k, v, cs_work)
     for name, got in outs.items():
         for a, b in zip(outs["int32"], got):
             assert torch.equal(a, b), f"has_initial_state as {name} differs"
-    monkeypatch.setattr(gdn_prefill, "_MAX_GRID_YZ", 3)
-    with pytest.raises(ValueError, match="at most 3 sequences"):
-        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, 170)
+    monkeypatch.setattr(gdn_prefill, "_MAX_GRID_Y", 3)
+    with pytest.raises(ValueError, match="at most 3 chunks"):
+        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24)
 
 
 @_gdn_front_only
@@ -801,7 +800,7 @@ def test_gdn_prefill_front_accumulates_products_in_fp32():
     hi = torch.zeros(1, dtype=torch.bool, device="cuda")
     qsl = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
     ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, H, HV)
-    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, H, HV, 2)
+    q, k, v = flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, H, HV)
     for name, got, want in (("q", q, ref[0]), ("k", k, ref[1]), ("v", v, ref[2])):
         err = checkAllclose(
             want[0, 1].to(dtypes.fp32),
@@ -815,26 +814,52 @@ def test_gdn_prefill_front_accumulates_products_in_fp32():
 
 
 @_gdn_front_only
-def test_gdn_prefill_front_max_seqlen_and_placement():
-    """max_seqlen=None (read from query_start_loc) and an over-estimate give the
-    exact-max_seqlen result; a host-side conv state is rejected."""
+def test_gdn_prefill_front_metadata_and_placement():
+    """A ragged batch (one long sequence, many short ones) matches the reference.
+    No metadata, metadata with the 128-token grid and metadata without it give the
+    same result; metadata of another query_start_loc is rejected; a host-side conv
+    state is rejected."""
     from aiter.ops.flydsl.gdn_prefill import (
         flydsl_gdn_prefill_front,
         gdn_prefill_front_supported,
     )
+    from aiter.ops.prefill_batch_metadata import build_causal_conv_prefill_metadata
 
-    cu = [0, 64, 400, 530]
+    lens = [700] + [1, 2, 3, 5] * 8
+    cu = [0]
+    for n in lens:
+        cu.append(cu[-1] + n)
     qkvz, w, cs, ci, hi, qsl = make_gdn_front_inputs(cu, 8, 24, True)
+    ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, 8, 24)
     outs = []
-    for max_seqlen in (336, None, 1 << 20):
+    for metadata in (
+        None,
+        build_causal_conv_prefill_metadata(
+            lens, query_start_loc=qsl, block_sizes=(64, 128)
+        ),
+        build_causal_conv_prefill_metadata(lens, query_start_loc=qsl),
+    ):
         cs_work = cs.clone()
         q, k, v = flydsl_gdn_prefill_front(
-            qkvz, w, cs_work, ci, hi, qsl, 8, 24, max_seqlen
+            qkvz, w, cs_work, ci, hi, qsl, 8, 24, metadata
         )
         outs.append((q, k, v, cs_work))
+    for name, got, want in zip(("q", "k", "v"), outs[0], ref):
+        err = checkAllclose(
+            want.to(dtypes.fp32),
+            got.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=2e-2,
+            msg=f"gdn front ragged {name}",
+        )
+        assert err == 0, f"gdn front ragged {name}: mismatch ratio {err}"
+    assert torch.equal(outs[0][3], ref[3].to(cs.dtype)), "ragged conv_state not exact"
     for got in outs[1:]:
         for a, b in zip(outs[0], got):
-            assert torch.equal(a, b), "max_seqlen changed the result"
+            assert torch.equal(a, b), "the metadata changed the result"
+    other = build_causal_conv_prefill_metadata(lens, query_start_loc=qsl.clone())
+    with pytest.raises(ValueError):
+        flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, other)
     assert not gdn_prefill_front_supported(qkvz, w, cs.cpu(), 8, 24)
     # slots that overlap in memory (slot stride below conv_dim * 3) are rejected
     C = cs.shape[1]
@@ -871,7 +896,7 @@ def test_gdn_prefill_front_rejects_non_qwen38_heads(num_k_heads, num_v_heads):
     )
     assert not gdn_prefill_front_supported(qkvz, w, cs, num_k_heads, num_v_heads)
     with pytest.raises(ValueError, match="gdn_prefill_front_supported"):
-        flydsl_gdn_prefill_front(qkvz, w, cs, ci, hi, qsl, num_k_heads, num_v_heads, 64)
+        flydsl_gdn_prefill_front(qkvz, w, cs, ci, hi, qsl, num_k_heads, num_v_heads)
 
 
 @_gdn_front_only
@@ -889,7 +914,7 @@ def test_gdn_prefill_front_rejects_interleaved_layout():
     )
     with pytest.raises(ValueError, match="flat"):
         flydsl_gdn_prefill_front(
-            qkvz, w, cs, ci, hi, qsl, 8, 24, 64, qkvz_layout="interleaved"
+            qkvz, w, cs, ci, hi, qsl, 8, 24, qkvz_layout="interleaved"
         )
 
 
@@ -915,7 +940,7 @@ def test_gdn_prefill_front_benchmark(
 
     # built once, outside the timed calls, as a serving stack passes it
     metadata = build_causal_conv_prefill_metadata(
-        [seqlen] * batch, query_start_loc=qsl, block_sizes=(8, 16, 32, 64)
+        [seqlen] * batch, query_start_loc=qsl, block_sizes=(8, 16, 32, 64, 128)
     )
     T, conv_dim = qkvz.shape[0], (2 * H + HV) * D
 
@@ -941,7 +966,7 @@ def test_gdn_prefill_front_benchmark(
 
     candidates = {
         "flydsl_front": lambda state: flydsl_gdn_prefill_front(
-            qkvz, w, state, ci, hi, qsl, H, HV, seqlen
+            qkvz, w, state, ci, hi, qsl, H, HV, metadata
         ),
         "hip+l2norm": hip_l2norm,
     }
@@ -1053,7 +1078,7 @@ def main():
 
     if _runtime_gfx() in GDN_FRONT_GFX:
         # CI runs this file as a script: run the GDN front correctness, pad-slot,
-        # max_seqlen and rejection cases before the sweep, and fail on a miss.
+        # metadata and rejection cases before the sweep, and fail on a miss.
         status = pytest.main(
             [__file__, "-q", "-p", "no:cacheprovider", "-k", "gdn_prefill_front"]
         )
