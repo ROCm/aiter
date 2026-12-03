@@ -239,6 +239,26 @@ def splitk_params_count(config, shape, backend):
     return compute_splitk_params(dict(config), shape["K"])["NUM_KSPLIT"]
 
 
+def a16w16_persistent_split_count(config, shape, backend):
+    """The persistent wrapper runs one split on triton. On gluon it lowers NUM_KSPLIT as
+    compute_splitk_params does, with BLOCK_K."""
+    if backend == "triton":
+        return 1
+    split_config = {
+        "NUM_KSPLIT": config.get("NUM_KSPLIT", 1),
+        "BLOCK_SIZE_K": config["BLOCK_K"],
+    }
+    return splitk_params_count(split_config, shape, backend)
+
+
+def a32_w1x32_split_count(config, shape, backend):
+    """The wrapper rounds the split size up to whole K tiles; only the splits that get K run."""
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import _split_k_partition
+
+    split_k = config.get("NUM_KSPLIT", 1)
+    return _split_k_partition(shape["K"], split_k, config["BLOCK_SIZE_K"])[1]
+
+
 def triton_splitk_params_count(config, shape, backend):
     """splitk_params_count on the triton path, the only one that calls compute_splitk_params."""
     if backend != "triton":
@@ -469,6 +489,7 @@ def gemm_a16w16(shape, backend):
         "gfx1250",
         "gfx1250-strict",
     ),
+    split_count=a16w16_persistent_split_count,
 )
 def gemm_a16w16_persistent(shape, backend):
     import torch
@@ -590,7 +611,12 @@ def gemm_a16w16_gated(shape, backend):
     return call, (x, w, y), None
 
 
-@kernel("GEMM-A16W8_BLOCKSCALE", bits=(16, 8), backend_kwarg=False)
+@kernel(
+    "GEMM-A16W8_BLOCKSCALE",
+    bits=(16, 8),
+    backend_kwarg=False,
+    split_count=splitk_params_count,
+)
 def gemm_a16w8_blockscale(shape, backend):
     import torch
 
@@ -617,7 +643,12 @@ def gemm_a16w8_blockscale(shape, backend):
     return call, (x, w, w_scale, y), should_skip
 
 
-@kernel("GEMM-A16W8_BLOCKSCALE_PRESHUFFLED", bits=(16, 8), backend_kwarg=False)
+@kernel(
+    "GEMM-A16W8_BLOCKSCALE_PRESHUFFLED",
+    bits=(16, 8),
+    backend_kwarg=False,
+    split_count=splitk_params_count,
+)
 def gemm_a16w8_blockscale_preshuffle(shape, backend):
     import torch
 
@@ -674,7 +705,13 @@ def gemm_a16wfp4(shape, backend):
 
 
 # The kernel dequantizes the int4 weight tile to 16 bits before it goes to LDS.
-@kernel("GEMM-A16W4", bits=(16, 16), hbm_bits=(16, 4, 16), backend_kwarg=False)
+@kernel(
+    "GEMM-A16W4",
+    bits=(16, 16),
+    hbm_bits=(16, 4, 16),
+    backend_kwarg=False,
+    split_count=splitk_params_count,
+)
 def gemm_a16w4(shape, backend):
     import torch
 
@@ -1182,7 +1219,12 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
     return call, (x, w_kernel, x_scales_kernel, w_scales, y), should_skip
 
 
-@kernel("GEMM-AFP8WFP8_A32_W1X32", bits=(8, 8), backend_kwarg=False)
+@kernel(
+    "GEMM-AFP8WFP8_A32_W1X32",
+    bits=(8, 8),
+    backend_kwarg=False,
+    split_count=a32_w1x32_split_count,
+)
 def gemm_afp8wfp8_a32_w1x32(shape, backend):
     import torch
 
