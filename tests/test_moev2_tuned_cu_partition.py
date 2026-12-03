@@ -45,5 +45,7 @@ def test_moev2_lookup_order(monkeypatch, cu_nums, token, rows, expected):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda _: cu_nums)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: cu_nums)
     p = problem(cu_nums[0], token)
-    assert tuned.lookup(p, (table(p, rows), {})) == expected
+    row, tier = tuned.lookup_with_tier(p, (table(p, rows), {}))
+    assert row == expected
+    assert tier == (expected[1] if expected else token)
     assert tuned.lookup(p, ({}, table(p, rows, disabled=True))) == expected
