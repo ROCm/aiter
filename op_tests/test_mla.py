@@ -180,7 +180,6 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     one = torch.ones(1, dtype=torch.float)
     q = (torch.randn((1, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
     kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
-    flush = torch.zeros(64 << 20)
     out = torch.empty((1, nhead, kv_lora_rank), dtype=torch.bfloat16)
     num_bad = 0
     for kv_len in range(257, 385):
@@ -206,6 +205,62 @@ def check_fp8_gqa16_multi_tile_output() -> None:
         err = (out[0].float() - ref).abs().max() / ref.abs().max()
         num_bad += int(err > 0.05)
     assert num_bad == 0, f"{num_bad} of 128 rows wrong after a cache flush"
+
+
+def check_fp8_gqa16_tail_block_lds_race() -> None:
+    """gfx950 fp8 gqa16 decode, batch 128 with 428 KV tokens (3 tiles and a tail).
+
+    The two tail blocks read the row maxima from LDS and write P over the same
+    bytes with no barrier between them. A kernel with that race returns
+    different bits for the same input from one launch to the next, so no
+    reference is needed: five launches of one input must agree bit for bit.
+
+    The race is bursty, so this runs 200,000 launches of the same shape. On one
+    MI355X the unfixed object gave 85 differing requests in 60,000 launches on
+    the day this test was written, and 2 in 30,000 on another day, so a shorter
+    run would pass by luck. It stops at the first differing request.
+    """
+    nhead, kv_lora_rank, qk_head_dim, num_kv = 16, 512, 576, 65536
+    sm_scale = 1.0 / 16
+    one = torch.ones(1, dtype=torch.float)
+    bs, kv_len = 128, 428
+    rounds = 40000
+    runs = 5
+    kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
+    kv_indptr = torch.arange(bs + 1, dtype=torch.int)
+    kv_last_page_lens = torch.ones(bs, dtype=torch.int)
+    events = 0
+    for _ in range(rounds):
+        q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
+        kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
+        outs = []
+        for _ in range(runs):
+            out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv_buffer.view(-1, 1, 1, qk_head_dim),
+                out,
+                kv_indptr,
+                kv_indptr * kv_len,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=sm_scale,
+                q_scale=one,
+                kv_scale=one,
+                num_kv_splits=1,
+                num_kv_splits_indptr=kv_indptr,
+            )
+            outs.append(out)
+        bits = torch.stack([o.view(torch.int16) for o in outs])
+        differs = (bits != bits[0]).any(-1).any(-1)
+        events += int(differs.any(0).sum())
+        if events:
+            break
+    assert events == 0, (
+        f"{events} requests changed between launches of the same input, "
+        f"LDS race in the tail blocks"
+    )
 
 
 def cal_diff(
@@ -1521,6 +1576,7 @@ def main():
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
+        check_fp8_gqa16_tail_block_lds_race()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
         check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=128)
         aiter.logger.info("fp8 gqa16 short-KV multi-split merge: passed")
