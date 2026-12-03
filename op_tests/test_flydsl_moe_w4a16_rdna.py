@@ -21,11 +21,11 @@ import torch
 import torch.nn.functional as F
 
 from aiter import dtypes, logger
-from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_w4a16_rdna import (
     BLOCK_M,
     ROW_PATH_MAX_TOKENS,
     TILE_N,
+    _arches,
     _row_path_max_tokens,
     flydsl_rdna_moe,
     flydsl_rdna_moe_gemm,
@@ -40,9 +40,9 @@ from aiter.ops.flydsl.moe_w4a16_rdna import (
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-# Single elements of large outputs land just outside the tolerance
-# (1 of 1048576 at 512 tokens, group 32 with zero points).
-MAX_MISMATCH = 1e-4
+# Elements allowed outside the tolerance, for rounding outliers. A count, not
+# a fraction, so one wrong tile column (16 elements) is caught at any size.
+MAX_MISMATCHED_ELEMENTS = 4
 
 # (hidden, intermediate, experts, top_k) of the MoE layers of
 # Qwen3.5/3.6-35B-A3B, Qwen3-30B-A3B and Gemma-4-26B-A4B.
@@ -195,11 +195,12 @@ def test_flydsl_moe_w4a16_rdna(
         atol=2e-2 * ref.std().item(),
         msg="flydsl_rdna_moe",
     )
+    bad = round(err * out.numel())
     assert (
-        err <= MAX_MISMATCH
-    ), f"flydsl_rdna_moe: {err:.4%} of elements outside rtol/atol"
+        bad <= MAX_MISMATCHED_ELEMENTS
+    ), f"flydsl_rdna_moe: {bad} elements outside rtol/atol"
     return {
-        "gfx": get_gfx_runtime(),
+        "gfx": _arches()[0],
         "path": path,
         "flydsl_rdna us": us,
         "flydsl_rdna TFLOPS": flops / us / 1e6,
@@ -398,6 +399,67 @@ def check_topk_sum():
             )
 
 
+def check_gemm():
+    """flydsl_rdna_moe_gemm alone, with row and grouped routing, with and
+    without the fused SiLU-and-multiply of GEMM1, against the dequantized
+    product: in the full op GEMM2 and the top-k sum average a wrong GEMM1
+    tile down to a few elements. Two layouts: zero points at group 32, and
+    scales only at group 128 with padded expert strides."""
+    hidden, n, experts, top_k = 2048, 1536, 16, 8
+    torch.manual_seed(1)
+    order = gate_up_tile_order(n, "cuda")
+    for zero_points, group, padded in ((True, 32, False), (False, 128, True)):
+        q, s, zp, d = quantize(n, hidden, experts, group, zero_points, "cuda")
+        pad = pad_expert_stride if padded else (lambda t: t)
+        packed = {
+            False: pack_w4a16_weights(q, s, zp),
+            True: pack_w4a16_weights(
+                q[:, order], s[:, order], None if zp is None else zp[:, order]
+            ),
+        }
+        packed = {k: tuple(map(pad, v)) for k, v in packed.items()}
+        for dtype, tokens in itertools.product((dtypes.bf16, dtypes.fp16), (2, 64)):
+            x = torch.randn((tokens, hidden), dtype=dtype, device="cuda")
+            ids = torch.randint(0, experts, (tokens * top_k,), device="cuda").int()
+            full = torch.empty((tokens * top_k, n), device="cuda")
+            for e in ids.unique().tolist():
+                rows = (ids == e).nonzero()[:, 0]
+                full[rows] = x[rows // top_k].float() @ d[e].T
+            gate, up = full.chunk(2, dim=-1)
+            refs = {False: full, True: F.silu(gate) * up}
+            for silu, path in itertools.product((False, True), ("row", "grouped")):
+                w, c = packed[silu]
+                ref = refs[silu].to(dtype).float()
+                if path == "row":
+                    route = (None, ids, None)
+                else:
+                    route = moe_align_block_size_rows(ids, BLOCK_M, experts)
+                out = torch.full(ref.shape, torch.nan, dtype=dtype, device="cuda")
+                flydsl_rdna_moe_gemm(
+                    out,
+                    x,
+                    w,
+                    c,
+                    *route,
+                    top_k,
+                    group,
+                    silu_mul=silu,
+                    coef_pairs=zero_points,
+                )
+                case = (
+                    f"GEMM ({path}, silu_mul={silu}, zp={zero_points}, group "
+                    f"{group}, padded={padded}, {tokens} tokens, {dtype})"
+                )
+                assert out.isfinite().all(), f"{case}: rows left unwritten"
+                err = checkAllclose(
+                    ref, out.float(), rtol=2e-2, atol=2e-2 * ref.std().item(), msg=case
+                )
+                bad = round(err * out.numel())
+                assert (
+                    bad <= MAX_MISMATCHED_ELEMENTS
+                ), f"{case}: {bad} elements outside rtol/atol"
+
+
 def check_zero_weights_cancel():
     """Weights with q == zp are zero. With x = 1 every partial sum is exact,
     so the row, grouped and fused-reduce kernels must return exactly 0 for any
@@ -428,7 +490,12 @@ def check_zero_weights_cancel():
 
 def main():
     if not flydsl_rdna_moe_supported():
-        logger.warning("flydsl_rdna_moe unsupported on %s; skipping", get_gfx_runtime())
+        gfx, target = _arches()
+        logger.warning(
+            "flydsl_rdna_moe unsupported (device %s, FlyDSL target %s); skipping",
+            gfx,
+            target,
+        )
         return
 
     parser = argparse.ArgumentParser(
@@ -460,6 +527,7 @@ def main():
     check_rejects_raw_pointer_misuse()
     check_zero_weights_cancel()
     check_topk_sum()
+    check_gemm()
 
     for dtype in args.dtype:
         rows = [
