@@ -18,7 +18,9 @@
         "kernel_type": "bandwidth_bound",
         "num_ctas": 8,
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "REGISTER_STORE": 0,
+        "SLICED_K": 0
     },
     "any": {
         "BLOCK_M": 256,

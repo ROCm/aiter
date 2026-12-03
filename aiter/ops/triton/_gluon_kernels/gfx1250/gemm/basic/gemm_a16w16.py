@@ -21,11 +21,14 @@ _GLUON_REPR_KEYS = [
 ]
 
 _gemm_a16w16_bandwidth_bound_repr = make_kernel_repr(
-    "_gemm_a16w16_gfx1250_bandwidth_bound_kernel", _GLUON_REPR_KEYS
+    "_gemm_a16w16_gfx1250_bandwidth_bound_kernel",
+    _GLUON_REPR_KEYS + ["NUM_CTAS", "GROUP_SIZE_M", "B2B_WMMA", "TDM_STORE"],
 )
 
 _gemm_a16w16_compute_bound_repr = make_kernel_repr(
-    "_gemm_a16w16_gfx1250_compute_bound_kernel", _GLUON_REPR_KEYS + ["REGISTER_STORE"]
+    "_gemm_a16w16_gfx1250_compute_bound_kernel",
+    _GLUON_REPR_KEYS
+    + ["REGISTER_STORE", "NUM_CTAS", "GROUP_SIZE_M", "B2B_WMMA", "SLICED_K"],
 )
 
 _gemm_a16w16_compute_bound_cluster_repr = make_kernel_repr(
