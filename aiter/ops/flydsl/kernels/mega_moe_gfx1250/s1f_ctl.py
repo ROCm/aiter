@@ -308,6 +308,60 @@ def _wire_row(config) -> int:
     return _align_up(config.dispatch_token_nbytes + config.dispatch_scale_nbytes, 128)
 
 
+def iod_placement_reason() -> str | None:
+    """Why the stage-1 kernel and the megakernels cannot read this run's MoE
+    weights, or None.
+
+    IOD placement (``AITER_MOE_LOC``, aiter.ops.flydsl.iod_locality) re-lays
+    the weights at load time in a layout only the grouped GEMM reads. The env
+    decides, not whether a rank's weights were placed: a placement can fail on
+    one rank only, and every rank has to take the same path.
+    """
+    try:
+        from aiter.ops.flydsl import iod_locality
+    except ImportError:
+        return None
+    if not iod_locality.mode():
+        return None
+    why = "AITER_MOE_LOC lays the MoE weights out for the grouped GEMM only"
+    global _iod_warned
+    if not _iod_warned:
+        _iod_warned = True
+        _log.warning("MegaMoE: what cannot read placed weights stays off: %s", why)
+    return why
+
+
+_iod_warned = False
+#: aiter.ops.flydsl.iod_locality.lookup, False without that module, None
+#: before the first look. Resolved once: a failed import is not cached by
+#: Python, and _w1_placement runs on every stage-1 launch.
+_iod_lookup_fn = None
+
+
+def _iod_lookup():
+    global _iod_lookup_fn
+    if _iod_lookup_fn is None:
+        try:
+            from aiter.ops.flydsl.iod_locality import lookup
+        except ImportError:
+            lookup = False
+        _iod_lookup_fn = lookup
+    return _iod_lookup_fn
+
+
+def _s1f_reads_placed() -> bool:
+    """Whether the stage-1 GEMM1 reads an IOD-placed W1: its 256 x 256 n/k
+    tiles serve the placed layout when the builder reads placed weights."""
+    from aiter.ops.flydsl import iod_locality
+
+    from .s1f_stage1 import BUILDER_LOC
+
+    return bool(
+        BUILDER_LOC
+        and iod_locality.placed_ratio(iod_locality.W13_TILE, _S1F_TILE_N, _S1F_TILE_K)
+    )
+
+
 def blocking_reasons(config) -> list:
     """Why this compact config cannot build the stage-1 kernel.
 
@@ -316,6 +370,9 @@ def blocking_reasons(config) -> list:
     what the instance allocates) and by ``_Stage1Fusion.arm``.
     """
     reasons = []
+    iod = iod_placement_reason()
+    if iod and not _s1f_reads_placed():
+        reasons.append(iod)
     if config.dispatch_wire != "fp4":
         reasons.append(f"needs the fp4 dispatch wire, got {config.dispatch_wire}")
     if config.world_size > 16:
@@ -681,8 +738,7 @@ class _Stage1Fusion:
         stage1_act,
         quant_wmma_rep,
         tdm_b_th,
-        tdm_as_in_prologue=0,
-        iod_loc=0,
+        placed=(0, 1),
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
@@ -706,11 +762,7 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
-            tdm_as_in_prologue,
-            xcc_queues,
-            iod_loc,
-            loc_queues,
-            loc_static,
+            placed,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -751,6 +803,8 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
+                b_placed=placed[0],
+                loc_group=placed[1],
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -872,6 +926,65 @@ class _Stage1Fusion:
         spec = _Stage1Fusion._spec(args)
         _run_compiled(launch, *args, specialization_key=spec)
 
+    @staticmethod
+    def _w1_placement(w, w_scales, N, K):
+        """W1's IOD phase table and (b_placed, loc_group); (None, (0, 1))
+        when it stayed unplaced."""
+        lookup = _iod_lookup()
+        if not lookup:
+            return None, (0, 1)
+        table, bp, group = lookup(w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K)
+        return (None, (0, 1)) if table is None else (table, (bp, group or 1))
+
+    def _precompile(
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        placed,
+    ):
+        from .compact_plan import compact_run_buffer_dwords
+
+        config, d = self.d.config, self.d
+        dev = self.ctl.device
+        runs = torch.zeros(
+            compact_run_buffer_dwords(
+                npes=config.world_size,
+                experts_per_rank=config.experts_per_rank,
+                max_routes=d.compact.max_routes,
+                s1f=True,
+            ),
+            dtype=torch.int32,
+            device=dev,
+        )
+        send = torch.zeros(d.compact.max_routes, dtype=torch.int32, device=dev)
+        tsrc = torch.zeros(max(1, self.tile_cap), dtype=torch.int32, device=dev)
+        psum = torch.zeros(
+            max(1, config.experts_per_rank), dtype=torch.int32, device=dev
+        )
+        seen = set()
+        for tok in (1, 129, 1025, 2049):
+            producers, block_runs = self._variant(tok)
+            launch = self._launcher(
+                tile_m=tile_m,
+                producers=producers,
+                group_m=group_m,
+                stage1_act=stage1_act,
+                quant_wmma_rep=quant_wmma_rep,
+                block_runs=block_runs,
+                tdm_b_th=tdm_b_th,
+                placed=placed,
+            )
+            if id(launch) not in seen:
+                seen.add(id(launch))
+                self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
+        torch.cuda.synchronize()
+        d.res.arena._communicator.barrier()
+
     def gemm1(
         self,
         out,
@@ -976,11 +1089,9 @@ class _Stage1Fusion:
         # the GEMM1 queues handing each XCC its IOD's n-tiles.
         from aiter.ops.flydsl.iod_locality import lookup, phase_table
 
-        backend, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
+        loc_table, placed = self._w1_placement(w, w_scales, N, K)
 
-        loc_phase = phase_table(w) if backend == 2 else None
-
-        def launch_args(tile, iod_group):
+        def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
             # Only compile-only can ask for the placed variant without a
             # phase table. Its signature needs a flat int32 tensor.
@@ -992,8 +1103,8 @@ class _Stage1Fusion:
                 self._packed_scales() if packed else a_scales.view(torch.int32),
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
-                phase if iod_group else quant_scale.view(torch.uint8),
-                ptr_arg(m_tile_map),
+                ptr_arg(psum_t),
+                ptr_arg(self.ctl if loc_table is None else loc_table),
                 self.d.res.arena.handle,
                 step["payload_ptr"],
                 step["scale_ptr"],
@@ -1021,17 +1132,21 @@ class _Stage1Fusion:
                 "Unplanned S1F W13 layout. Rebuild with all layers on all EP ranks."
             )
         b_th = int(self.d._step.g1_tdm_b_th)
-        asp = int(self.d._step.g1_tdm_as_in_prologue)
-        keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
+        keys = {(t, int(stage1_act), q, b, placed) for t, q, b in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, placed))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            # Setup can precede weight loading. Resolve once, after all layers
-            # have been placed, on first eager use (never during capture).
-            if self.layout_groups is None:
-                self.layout_groups = _live_s1f_groups(
-                    config, self.d.res.arena._communicator, w, N, K, loc
+            for t, act, q, b, pl in sorted(keys - self.precompiled):
+                self.precompiled.add((t, act, q, b, pl))
+                self._precompile(
+                    launch_args,
+                    tile_m=t,
+                    group_m=group_m,
+                    stage1_act=act,
+                    quant_wmma_rep=q,
+                    tdm_b_th=b,
+                    placed=pl,
                 )
             groups = self.layout_groups
             missing = keys - self.precompiled
@@ -1047,7 +1162,6 @@ class _Stage1Fusion:
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
             tdm_b_th=b_th,
-            tdm_as_in_prologue=asp,
-            iod_loc=loc,
+            placed=placed,
         )
         self._run(launch, launch_args(align_m, loc))
