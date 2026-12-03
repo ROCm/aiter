@@ -289,8 +289,9 @@ an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
 `get_unified_attention_config(op, params, backend)` in
 `utils/unified_attention_utils.py` reads
 `<arch>/<backend>/attention/unified_attention/DEFAULT.json`. The file has one
-table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
-`"schema"` that gives the axes of each table, in order.
+table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`, and on gfx1250
+Triton `attn_decode_2h`) and a `"schema"` that gives the axes of each table, in
+order.
 
 - A key has only the axes that it needs, joined by `.`, for example
   `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. Each table has an `"any"` entry.
@@ -308,6 +309,24 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+
+Split-KV decode producers (Triton). `_select_triton_split_decode` picks the
+producer of a split-KV launch after the split is fixed and before its scratch
+is allocated. `kernel_unified_attention` (GRID_3D) takes every call that no
+specialised producer takes.
+
+- `attn_decode_2h` is the launch table of `kernel_unified_attention_decode_2h`
+  (two KV heads per program, GQA 8). Its schema axis is `DT`. gfx1250 ships one
+  `any` row: num_warps 1, num_stages 3, waves_per_eu 2, at every context length.
+- The section is the arch's opt-in. An arch whose triton `DEFAULT.json` has no
+  `attn_decode_2h` section never selects the producer
+  (`has_unified_attention_config`). Add the section only with measurements on
+  that arch.
+- The producer also needs what `decode_2h_supported` checks: all-decode with
+  more than one segment, GQA 8, head size 64, page = tile = 64, an even
+  KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q, and no sliding window,
+  softcap, ALiBi, qq_bias or output scale.
+- `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
 
 ## Autotune
 

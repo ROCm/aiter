@@ -2,10 +2,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
 
 from aiter.ops.triton.attention.mha import gluon_forward_unsupported_reason
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
+from aiter.ops.triton.utils.types import e4m3_dtype, get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref,
     generate_qkv,
@@ -155,3 +156,127 @@ def varlen_fp8_reference(inputs, causal: bool):
         causal=causal,
     )
     return out
+
+
+def paged_decode_case(
+    generate_data, num_heads, batch_size, max_kv_len, q_fp8, use_sinks
+):
+    """A GQA paged decode batch over an fp8 KV cache (page 64, head 64) for exact
+    parity tests of unified-attention decode producers. Row 0 is at max_kv_len, rows 1-3
+    at one page, one page + 1 and one token, the rest unequal, then two empty trailing
+    slots; every block-table row covers its length with in-range pages.
+
+    generate_data is the unified-attention test's data generator. Returns the
+    unified_attention keyword arguments and the tensors a replay changes.
+    """
+    seq_lens = [
+        (1, max(1, max_kv_len - (i % 7) * 63 - (i % 3))) for i in range(batch_size)
+    ]
+    seq_lens[1:4] = [(1, 64), (1, 65), (1, 1)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        # fp8 Q comes with a scalar q_descale; QK and PV then run in fp8
+        q_dtype=e4m3_dtype if q_fp8 else torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+    assert int(kv_lens[1]) == 64 and int(kv_lens[2]) == 65 and int(kv_lens[3]) == 1
+    kwargs = {
+        "q": query,
+        "k": key_cache,
+        "v": value_cache,
+        "cu_seqlens_q": cu_query_lens,
+        "seqused_k": kv_lens,
+        "max_seqlen_q": max_query_len,
+        "max_seqlen_k": max_kv_len,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": window_size,
+        "block_table": block_tables,
+        "softcap": 0,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "sinks": sinks if use_sinks else None,
+    }
+    return SimpleNamespace(
+        kwargs=kwargs,
+        query=query,
+        kv_lens=kv_lens,
+        output=output,
+        live=int(cu_query_lens[-1].item()),
+        q_fp8=q_fp8,
+    )
+
+
+def assert_steered_parity(case, launch, steer, reference, candidate):
+    """The candidate launch stores the reference launch's bits, eagerly and inside a
+    CUDA graph captured with the candidate and replayed with new Q and lengths that move
+    rows 1 and 2 between a full and a partial last tile (64 <-> 65).
+
+    case comes from paged_decode_case. launch(out=..., **case.kwargs) runs the attention
+    (unified_attention). steer(**choices) makes the next launch take a choice;
+    reference and candidate are those choices.
+    """
+
+    def run(choices, out):
+        steer(**choices)
+        launch(out=out, **case.kwargs)
+
+    def check(out, ref, step=None):
+        torch.cuda.synchronize()
+        live = case.live
+        assert torch.isfinite(out[:live]).all(), step
+        torch.testing.assert_close(out[:live], ref[:live], rtol=0, atol=0)
+
+    reference_out = torch.full_like(case.output, float("nan"))
+    candidate_out = torch.full_like(case.output, float("nan"))
+    run(reference, reference_out)
+    run(candidate, candidate_out)
+    check(candidate_out, reference_out)
+
+    steer(**candidate)
+    graph_out = torch.empty_like(case.output)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        launch(out=graph_out, **case.kwargs)
+    for step, (len1, len2) in enumerate(((64, 65), (65, 64), (64, 65))):
+        case.kv_lens[1] = len1
+        case.kv_lens[2] = len2
+        if case.q_fp8:  # flip the sign bit: fp8 tensors have no neg_
+            case.query.view(torch.uint8).bitwise_xor_(0x80)
+        else:
+            case.query.neg_()
+        graph_out.fill_(float("nan"))
+        g.replay()
+        run(reference, reference_out)
+        check(graph_out, reference_out, step)

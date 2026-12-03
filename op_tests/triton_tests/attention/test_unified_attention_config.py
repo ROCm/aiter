@@ -171,5 +171,28 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
         self.assertEqual(self._split(fp8)["NUM_SEGMENTS"], 8)
 
 
+class TestGfx1250DecodeTwoHeadsTable(unittest.TestCase):
+    """attn_decode_2h has one launch row for every context length: num_warps 1,
+    num_stages 3, waves_per_eu 2."""
+
+    def test_one_row_for_every_context(self):
+        for q_dtype, tag in ((BF16, "bf16_fp8"), (FP8, "fp8_fp8")):
+            for max_k in (8192, 524287, 524288, 524289, 1052672):
+                with self.subTest(q=tag, max_seqlen_k=max_k):
+                    params = _params(q_dtype, FP8, max_seqlen_k=max_k)
+                    self.assertEqual(_matched("attn_decode_2h", params), "any")
+                    config = get_unified_attention_config(
+                        "attn_decode_2h", params, arch="gfx1250"
+                    )
+                    self.assertEqual(
+                        (
+                            config["num_warps"],
+                            config["num_stages"],
+                            config["waves_per_eu"],
+                        ),
+                        (1, 3, 2),
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
