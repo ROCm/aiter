@@ -630,33 +630,47 @@ _DEFAULT_DISPATCH = [
 ]
 
 
-# (head_dim, batch, max_seq_len, causal, max_attn_len, contextual_seq_len,
-# preferred): the heuristic's boundaries, including shapes too large for the
-# GPU dispatch test's torch reference.
+# (head_dim, num_heads, batch, max_seq_len, causal, max_attn_len,
+# contextual_seq_len, preferred): the heuristic's boundaries, including shapes
+# too large for the GPU dispatch test's torch reference.
 _PP_PREFERRED = [
-    (128, 1024, 1024, True, 0, 64, True),  # d=128: every mask
-    (128, 16, 1024, False, 100, 700, True),
-    (64, 1024, 16384, False, 0, 64, True),  # non-causal prefix, from N=16384
-    (64, 1024, 8192, False, 0, 64, False),
-    (64, 1024, 16384, True, 0, 64, False),  # causal prefix stays on the fallback
-    (64, 16, 2048, True, 2048, 0, True),  # small batch, window spans the sequence
-    (64, 16, 2048, True, 1024, 0, False),  # window shorter than the sequence
-    (64, 32, 2048, True, 2048, 0, False),  # batch too large
-    (64, 16, 2048, False, 2048, 0, False),  # non-causal
-    (64, 16, 2048, True, 0, 0, False),  # no window: tuned rows decide
+    (128, 4, 1024, 1024, True, 0, 64, True),  # d=128: every mask
+    (128, 4, 16, 1024, False, 100, 700, True),
+    (64, 4, 1024, 16384, False, 0, 64, True),  # non-causal prefix, from N=16384
+    (64, 4, 1024, 8192, False, 0, 64, False),
+    (64, 4, 1024, 16384, True, 0, 64, False),  # causal prefix stays on the fallback
+    (64, 4, 16, 2048, True, 2048, 0, True),  # small batch, window spans the sequence
+    (64, 4, 16, 2048, True, 1024, 0, False),  # window shorter than the sequence
+    (64, 4, 32, 2048, True, 2048, 0, False),  # batch too large
+    (64, 4, 16, 2048, False, 2048, 0, False),  # non-causal
+    (64, 4, 16, 2048, True, 0, 0, False),  # no window: tuned rows decide
+    (64, 8, 16, 4096, False, 0, 0, False),  # non-causal, small batch, 8 heads
+    (64, 4, 16, 4096, False, 0, 0, True),  # 4 heads
+    (64, 8, 32, 4096, False, 0, 0, True),  # batch 32
+    (64, 8, 16, 8192, False, 0, 0, True),  # N=8192
+    (64, 8, 16, 4096, True, 0, 0, True),  # causal
 ]
 
 
 @pytest.mark.parametrize(
-    "head_dim,batch,max_seq_len,causal,max_attn_len,contextual_seq_len,preferred",
+    "head_dim,num_heads,batch,max_seq_len,causal,max_attn_len,"
+    "contextual_seq_len,preferred",
     _PP_PREFERRED,
 )
 def test_fwd_pp_preferred(
-    head_dim, batch, max_seq_len, causal, max_attn_len, contextual_seq_len, preferred
+    head_dim,
+    num_heads,
+    batch,
+    max_seq_len,
+    causal,
+    max_attn_len,
+    contextual_seq_len,
+    preferred,
 ):
     assert (
         hstu_kernels._fwd_pp_preferred(
             head_dim=head_dim,
+            num_heads=num_heads,
             batch=batch,
             max_seq_len=max_seq_len,
             causal=causal,

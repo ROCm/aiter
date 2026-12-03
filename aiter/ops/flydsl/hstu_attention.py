@@ -313,11 +313,14 @@ _FWD_PP_TILES_256 = {**_FWD_PP_TILES, "block_m": 256}
 # Below N=4096 the ping-pong wins by >= 1.1x only at B=16: under a causal
 # window spanning the sequence (W=2048 at N <= 2048: 1.06-1.32x), and on
 # four unwindowed causal shapes, which are tuned-CSV rows since their CSV key
-# also covers every window size.
+# also covers every window size. Non-causal at B=16 with 8 heads and N=4096 is
+# 0.98x (1.06x with 4 heads, 1.13x at N=8192), so it stays on the fallback; a
+# tuned row would also catch its causal twin, at 1.22x.
 _FWD_PP_MIN_SEQ_LEN_D64 = 4096
 _FWD_PP_MIN_WINDOW_D64 = 512
 _FWD_PP_MIN_SEQ_LEN_D64_NC_CTX = 16384
 _FWD_PP_SMALL_BATCH = 32  # measured at B=16
+_FWD_PP_MIN_SEQ_LEN_D64_NC_SMALL = 8192  # non-causal, small batch, 8+ heads
 
 
 def fwd_pp_tiles(head_dim: int, max_attn_len: int) -> dict:
@@ -330,6 +333,7 @@ def fwd_pp_tiles(head_dim: int, max_attn_len: int) -> dict:
 def _fwd_pp_preferred(
     *,
     head_dim: int,
+    num_heads: int,
     batch: int,
     max_seq_len: int,
     causal: bool,
@@ -344,6 +348,9 @@ def _fwd_pp_preferred(
     if max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64:
         return causal and batch < _FWD_PP_SMALL_BATCH and max_attn_len >= max_seq_len
     if not causal:
+        small = batch < _FWD_PP_SMALL_BATCH and num_heads >= 8
+        if small and max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64_NC_SMALL:
+            return False
         return max_attn_len == 0
     return max_attn_len == 0 or max_attn_len >= _FWD_PP_MIN_WINDOW_D64
 
@@ -373,6 +380,7 @@ def _resolve_fwd_pp_config(
             return None
         if not tuned_rows and not _fwd_pp_preferred(
             head_dim=problem["head_dim"],
+            num_heads=problem["num_heads"],
             batch=batch,
             max_seq_len=max_seq_len,
             causal=problem["causal"],
