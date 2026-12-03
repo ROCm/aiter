@@ -3945,6 +3945,31 @@ def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8"),
+    [
+        param(2, 4096, 5, 4096, 1, 2, id="160_work_groups"),
+        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 6, 4096, 2, 3, id="96_work_groups"),
+        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
+        param(1, 4096, 5, 4096, 3, 3, id="80_work_groups"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
+    batch, query_length, heads, key_length, mxfp4, mxfp8
+):
+    """MXFP8 keys are slower, so a merge pays for itself on grids where MXFP4's does not."""
+    shape = (batch, query_length, heads, key_length)
+    with _patched_cu_count(256):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True)
+            for q_format in (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3)
+        ]
+    assert picked == [mxfp4, mxfp8], picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize(
     "kwargs,error,match",
     [
         param(

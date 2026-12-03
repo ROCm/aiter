@@ -399,6 +399,10 @@ _MHA_V4_CAUSAL_LOAD = 1.5
 _MHA_V4_CAUSAL_ROUND_KEYS = 500
 _MHA_V4_CAUSAL_MERGE_KEYS = 375
 _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.015
+# The MXFP8 row (FP8 Q) walks a key 1.5 times slower than the MXFP4 row, so its rounds and merge
+# are worth that many fewer of its keys: at 128 to 256 work-groups two slices take 6-14% less
+# time than one for MXFP8 and none for MXFP4.
+_MHA_V4_CAUSAL_FP8_KEY_TIME = 1.5
 
 
 def native_fp8_format() -> AttentionFormat:
@@ -2064,7 +2068,13 @@ def mha_v4_packed(
         )
         if kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
             slices = mha_v4_kv_splits(
-                batch, query_length, query_heads, k.shape[1], q.device, causal=True
+                batch,
+                query_length,
+                query_heads,
+                k.shape[1],
+                q.device,
+                q_format=q_format,
+                causal=True,
             )
         elif kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
@@ -2486,11 +2496,13 @@ def mha_v4_kv_splits(
     same divisor and ragged rules decide which n are candidates.
 
     `causal` answers for a causal BSHD launch, whose row slices each work-group's key walk
-    itself: a count has nothing to divide and costs no copy, and `ragged` and `q_format` are
-    not read. A grid that fits the CUs takes as long as its heaviest work-group, the one that
-    walks every key, and n slices cut that walk n times, down to the time the CUs need for all
-    the work together. Slices past the CU count wait for a later round. The count with the
-    least walk plus rounds plus merge wins, so a grid that already loads the GPU stays whole.
+    itself: a count has nothing to divide and costs no copy, `ragged` is not read, and
+    `q_format` only tells the MXFP8 row (FP8 Q), whose slower keys make the same rounds and
+    merge cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest
+    work-group, the one that walks every key, and n slices cut that walk n times, down to the
+    time the CUs need for all the work together. Slices past the CU count wait for a later
+    round. The count with the least walk plus rounds plus merge wins, so a grid that already
+    loads the GPU stays whole.
     """
     work_groups = max(batch * query_heads * -(-query_length // _MHA_V4_Q_TILE), 1)
     cus = torch.cuda.get_device_properties(device).multi_processor_count
@@ -2507,13 +2519,17 @@ def mha_v4_kv_splits(
             * (key_length - min(query_length, key_length) / 2)
             / cus
         )
+        key_time = _MHA_V4_CAUSAL_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
         best, best_cost = 1, max(float(key_length), shared)
         for n in range(2, most + 1):
             cost = (
                 max(key_length / n, shared)
-                + _MHA_V4_CAUSAL_ROUND_KEYS * (-(-work_groups * n // cus) - 1)
-                + _MHA_V4_CAUSAL_MERGE_KEYS
-                + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
+                + (
+                    _MHA_V4_CAUSAL_ROUND_KEYS * (-(-work_groups * n // cus) - 1)
+                    + _MHA_V4_CAUSAL_MERGE_KEYS
+                    + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
+                )
+                / key_time
             )
             if cost < best_cost:
                 best, best_cost = n, cost
