@@ -538,7 +538,9 @@ def test_unified_attention_bidirectional_query_block_default_unchanged():
     assert torch.equal(old.view(torch.int16), data[6].view(torch.int16))
 
 
-def _call_bidirectional_query_block(data, backend="triton"):
+def _call_unified_query_block_mode(
+    data, backend="triton", bidirectional_query_block=False
+):
     public_unified_attention(
         data[14],
         data[3],
@@ -557,9 +559,15 @@ def _call_bidirectional_query_block(data, backend="triton"):
         data[17],
         data[18],
         backend=backend,
-        bidirectional_query_block=True,
+        bidirectional_query_block=bidirectional_query_block,
     )
     return data[6]
+
+
+def _call_bidirectional_query_block(data, backend="triton"):
+    return _call_unified_query_block_mode(
+        data, backend=backend, bidirectional_query_block=True
+    )
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
@@ -585,6 +593,36 @@ def test_unified_attention_bidirectional_query_block_ragged(backend):
         data[11],
         actual.dtype,
         sliding_window=3,
+        bidirectional_query_block=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_unified_attention_bidirectional_query_block_keeps_prior_current_tile(backend):
+    # Later query tiles start their sliding context in the next 64-key tile.
+    # The current query block starts at 63/127, so its first key is in the prior tile.
+    seq_lens = [(8, 71), (7, 134)]
+    data = generate_data(
+        seq_lens,
+        num_blocks=32,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=2,
+    )
+    actual = _call_bidirectional_query_block(data, backend)
+    expected = ref_paged_attn(
+        data[0],
+        data[1],
+        data[2],
+        [8, 7],
+        [71, 134],
+        data[13],
+        data[11],
+        actual.dtype,
+        sliding_window=2,
         bidirectional_query_block=True,
     )
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
@@ -639,7 +677,55 @@ def test_unified_attention_bidirectional_query_block_no_item(monkeypatch):
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
-def test_unified_attention_bidirectional_query_block_torch_compile():
+def test_unified_attention_bidirectional_query_block_torch_compile(
+    monkeypatch,
+):
+    data = generate_data(
+        [(4, 53)],
+        num_blocks=16,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=9,
+    )
+    module = sys.modules[unified_attention.__module__]
+    original_config = module.get_unified_attention_config
+    configs = {}
+
+    def _record_config(op, params, backend):
+        config = original_config(op, params, backend)
+        configs[(op, backend)] = config.copy()
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", _record_config)
+    _call_bidirectional_query_block(data)
+    monkeypatch.setattr(
+        module,
+        "get_unified_attention_config",
+        lambda op, params, backend: configs[(op, backend)].copy(),
+    )
+    monkeypatch.setattr(module, "get_num_sms", lambda: 304)
+    compiled = torch.compile(
+        lambda: _call_bidirectional_query_block(data),
+        backend="eager",
+        fullgraph=True,
+    )
+    actual = compiled()
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("bidirectional_query_block", [False, True])
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Existing unified_attention Inductor/fullgraph limitation: Dynamo traces "
+        "the config loader's open(), before either default or bidirectional masking."
+    ),
+)
+def test_unified_attention_fullgraph_inductor_existing_limitation(
+    bidirectional_query_block,
+):
     data = generate_data(
         [(4, 53)],
         num_blocks=16,
@@ -649,7 +735,10 @@ def test_unified_attention_bidirectional_query_block_torch_compile():
         sliding_window=9,
     )
     compiled = torch.compile(
-        lambda: _call_bidirectional_query_block(data), backend="eager"
+        lambda: _call_unified_query_block_mode(
+            data, bidirectional_query_block=bidirectional_query_block
+        ),
+        fullgraph=True,
     )
     actual = compiled()
     assert torch.isfinite(actual).all()

@@ -1335,6 +1335,8 @@ class AttentionProgram:
                     cur_batch_query_len - 1,
                 )
                 first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
+                if cfg.BIDIRECTIONAL_QUERY_BLOCK:
+                    first_allowed_key = gl.minimum(first_allowed_key, context_len)
                 last_allowed_key = (
                     context_len + cur_batch_query_len - 1
                     if cfg.BIDIRECTIONAL_QUERY_BLOCK
