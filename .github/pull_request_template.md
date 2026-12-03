@@ -1,11 +1,13 @@
 <!-- Need a reviewer or stuck? See CONTACTS.md for area owners; CONTRIBUTE.md describes the review process. -->
 
-<!--
-CI note:
-- Heavy GPU CI (Aiter, Triton, FlashAttention, OPUS) runs after a non-author approval on the current revision.
-- Pushing new code may require approval again. Updating the branch with main does not require re-approval unless GitHub dismisses the review.
-- ci:* labels select extra suites; they do not bypass the approval gate.
--->
+<details>
+<summary>CI guide</summary>
+
+- Heavy GPU CI runs after a non-author approval on the current revision.
+- Pushing new code may require approval again; updating from `main` usually does not.
+- `ci:*` labels select extra suites, but they do not bypass the approval gate.
+
+</details>
 
 ## Summary
 

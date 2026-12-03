@@ -8,7 +8,6 @@ import sys
 import torch
 
 logger = logging.getLogger("aiter")
-# CI gate post-merge test marker: no runtime behavior change.
 
 
 def getLogger():
