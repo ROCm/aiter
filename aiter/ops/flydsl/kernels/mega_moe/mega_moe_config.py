@@ -1683,8 +1683,8 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
     """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168),
     measured on gfx950 at MTPR 8192 (8 ranks; uniform, zipf:1 and one-hot-expert routes). K2.6 runs it at every
-    LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS (_tune_v4_pro_large there): its thresholds are rows a
-    rank of the launch, so a capacity only sizes buffers.
+    LARGE_M_MTPRS capacity (without GEMM2 skip_pad at MAX_MTPR_CLASS), V4-Pro A8W4 below MAX_MTPR_CLASS
+    (_tune_v4_pro_large there): its thresholds are rows a rank of the launch, so a capacity only sizes buffers.
     """
     # Half the payload producers leave their CTAs to GEMM1; a chunk's tile publication releases its stores
     # system-wide once, and nothing reads payload_ready. One row per (token, destination), copied with every load of
@@ -1944,7 +1944,15 @@ def _fused_config(
         if layout == K26_EP8_LAYOUT or (
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):
-            return _tune_ep8_h7168_large(config, expert_waves)
+            config = _tune_ep8_h7168_large(config, expert_waves)
+            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
+                # give more m-blocks than those bytes hold.
+                config = replace(
+                    config,
+                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
+                )
+            return config
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
         return config

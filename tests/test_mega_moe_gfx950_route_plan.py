@@ -16,7 +16,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
 
 import hashlib
-from dataclasses import astuple, fields
+from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
@@ -440,7 +440,7 @@ def test_max_tokens_is_the_route_switch():
 
 def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs; below MAX_MTPR_CLASS its
-    large-input kernels and Kimi-K2.6's (every capacity) take one hidden-7168 tune, with dedup rows.
+    large-input kernels and Kimi-K2.6's take one hidden-7168 tune, with dedup rows.
     """
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
@@ -452,11 +452,6 @@ def test_ep8_h7168_fused_configs():
         else:
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
             assert knobs == (flash.fused_stage1, flash.fused_stage2), (mtpr, tokens)
-    for bucket in large_m_buckets(MAX_MTPR_CLASS):
-        k26 = select_fused_config(bucket, MAX_MTPR_CLASS, **KIMI_K26_SHAPE)
-        assert k26 == select_fused_config(
-            min(bucket, 16384), 16384, **KIMI_K26_SHAPE
-        ), bucket
 
 
 def test_kimi_k26_fused_layout():
@@ -465,6 +460,25 @@ def test_kimi_k26_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K26, quant="a4w4"))
     assert not fused_layout_supported(**dict(KIMI_K26, swiglu_limit=10.0))
     assert not fused_layout_supported(**dict(V4_PRO, swiglu_limit=0.0))
+
+
+def test_kimi_k26_large_m_capacities():
+    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there, but
+    at MAX_MTPR_CLASS without GEMM2 skip_pad: its per-m-block bytes overflow the A-scale LDS bytes at top-8.
+    """
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant="a8w4", **KIMI_K26_SHAPE)
+            tuned = select_fused_config(
+                min(bucket, 16384), 16384, quant="a8w4", **KIMI_K26_SHAPE
+            )
+            if mtpr == MAX_MTPR_CLASS:
+                assert config.fused_stage1.dedup_rows, bucket
+                assert not config.fused_stage2.skip_pad, bucket
+                tuned = replace(
+                    tuned, fused_stage2=replace(tuned.fused_stage2, skip_pad=False)
+                )
+            assert config == tuned, (mtpr, bucket)
 
 
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune): they enter the
