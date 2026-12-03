@@ -1111,9 +1111,8 @@ def _tune_kimi_k3(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
 
 
 def _tune_kimi_k26(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
-    """Kimi-K2.6 (48 experts per rank, 7168x2048, top-8) A8W4: the base config, except
-    the 16K / 32K buckets of the large-MTPR class (above the large-input path's 8192
-    tokens a rank), whose Stage2 runs the deep pipeline with a wider skew cohort."""
+    """Kimi-K2.6 (48 experts per rank, 7168x2048, top-8): the base config, except FP8 Stage2 at the 16K / 32K
+    buckets of the large-MTPR class."""
     if (
         ctx.a_dtype == ACTIVATION_FP8
         and ctx.mtpr_class == MAX_MTPR_CLASS
@@ -1729,23 +1728,12 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
-    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168),
-    measured on gfx950 at MTPR 8192 (8 ranks; uniform, zipf:1 and one-hot-expert routes). K2.6 runs it at every
-    LARGE_M_MTPRS capacity (without GEMM2 skip_pad at MAX_MTPR_CLASS), V4-Pro A8W4 below MAX_MTPR_CLASS
-    (_tune_v4_pro_large there): its thresholds are rows a rank of the launch, so a capacity only sizes buffers.
+    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
+
+    K2.6 runs it at every LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS. The knobs are the EP8
+    V4.1-Flash tune's that fit the hidden-7168 LDS budget, plus 32-row GEMM1 short tails.
     """
-    # Half the payload producers leave their CTAs to GEMM1; a chunk's tile publication releases its stores
-    # system-wide once, and nothing reads payload_ready. One row per (token, destination), copied with every load of
-    # a batch ahead of its remote stores (gfx950's vmcnt counts loads and stores alike).
-    # On top of those, from the EP8 V4.1-Flash tune (whose tail-tile knobs and part of whose GEMM2 knobs do not fit
-    # K2.6's LDS): the presend, the parallel / lean plan with bucketed pair order, and the payload / acquire /
-    # release / epilogue knobs. K2.6: 0.890x (uniform), 0.844x (zipf:1), 0.758x (spike) the knobs above (presend
-    # alone 0.92x, the small knobs alone 0.90x). V4-Pro, against the default: 0.865x / 0.930x / 0.880x, while the
-    # knobs above alone lose 1.09x (zipf:1) / 1.17x (spike).
-    # The GEMM2 knobs of the V4.1-Flash tune that fit (row-aligned, staged, lean GEMM2) and 32-row short tails:
-    # K2.6 0.90x-0.99x, V4-Pro 0.85x-0.99x the knobs above (MTPR 8192, 768-8192 tokens a rank).
-    # The per-token combine wait: 0.97x-0.99x on both at every routing, for a payload the runtime keeps to itself
-    # (world x MTPR token rows, about 0.5 GB a GPU at MTPR 8192).
+    # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
         config,
         stage1=replace(config.stage1, num_dispatch_cu=48 * expert_waves),

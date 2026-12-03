@@ -2043,8 +2043,7 @@ CTL_WORDS = 8
 
 # Chunks of n-major GEMM2 units keep consecutive m-blocks of one n-block together for W2 reuse while short
 # enough to narrow the per-CTA drain tail; the kernel takes them only when the received rows warrant it.
-# Keyed by (model_dim, inter_dim), LARGE_M_G2_CHUNK_DEFAULT for the other layouts: Kimi-K2.6's shorter GEMM2 K and
-# top-8 rows favour chunks of 2.
+# Keyed by (model_dim, inter_dim); other layouts take LARGE_M_G2_CHUNK_DEFAULT.
 LARGE_M_G2_CHUNK = {(K26_MODEL_DIM, K26_INTER_DIM): 2}
 LARGE_M_G2_CHUNK_DEFAULT = 3
 

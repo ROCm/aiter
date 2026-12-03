@@ -1550,8 +1550,7 @@ _CACHED_W_MIN_ROWS = 2560
 
 
 # Routed rows a rank receives from which its GEMM2 sends FP8 rows (1x32 E8M0 scales, the numerics of the main
-# path) to the combine instead of BF16: 512 rows above uniform routing at 512 tokens (3584 at top-6, 4608 at
-# top-8).
+# path) to the combine instead of BF16: 512 rows above uniform routing at 512 tokens.
 def _fp8_rows_min_rows(topk: int) -> int:
     return 512 * (int(topk) + 1)
 
