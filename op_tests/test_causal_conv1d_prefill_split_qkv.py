@@ -9,6 +9,7 @@ continuous-batching shapes, including the conv_state (initial-state) path.
 """
 
 import argparse
+import dataclasses
 import itertools
 
 import pandas as pd
@@ -857,6 +858,22 @@ def test_gdn_prefill_front_metadata_and_placement():
     for got in outs[1:]:
         for a, b in zip(outs[0], got):
             assert torch.equal(a, b), "the metadata changed the result"
+    # a grid shared by the caller as strided views reads the same chunks
+    dense = build_causal_conv_prefill_metadata(
+        lens, query_start_loc=qsl, block_sizes=(128,)
+    ).get_chunk_grid(128)
+    n = dense.total_chunks
+    seq2 = torch.zeros(2 * n, dtype=torch.int32, device="cuda")
+    chunk2 = torch.zeros(2 * n, dtype=torch.int32, device="cuda")
+    seq2[::2], chunk2[::2] = dense.sequence_ids, dense.chunk_ids
+    strided = dataclasses.replace(dense, sequence_ids=seq2[::2], chunk_ids=chunk2[::2])
+    shared = build_causal_conv_prefill_metadata(
+        lens, query_start_loc=qsl, block_sizes=(), shared_chunk_grids={128: strided}
+    )
+    cs_work = cs.clone()
+    got = (*flydsl_gdn_prefill_front(qkvz, w, cs_work, ci, hi, qsl, 8, 24, shared),)
+    for a, b in zip(outs[0], (*got, cs_work)):
+        assert torch.equal(a, b), "a strided chunk grid changed the result"
     other = build_causal_conv_prefill_metadata(lens, query_start_loc=qsl.clone())
     with pytest.raises(ValueError):
         flydsl_gdn_prefill_front(qkvz, w, cs.clone(), ci, hi, qsl, 8, 24, other)

@@ -15,6 +15,7 @@ layout (``qkvz_layout="interleaved"``) has the same shapes and is rejected.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import torch
@@ -143,7 +144,24 @@ def _chunk_grid(
             query_start_loc=query_start_loc,
             block_sizes=(CHUNK_TOKENS,),
         )
-    return metadata.get_chunk_grid(CHUNK_TOKENS)
+    grid = metadata.get_chunk_grid(CHUNK_TOKENS)
+    # the kernel reads both arrays as dense int32 [total_chunks] on this device; a
+    # grid shared by the caller may be a strided view
+    for name in ("sequence_ids", "chunk_ids"):
+        t = getattr(grid, name)
+        _require(
+            t.dtype == torch.int32
+            and t.dim() == 1
+            and t.numel() == grid.total_chunks
+            and t.device == query_start_loc.device,
+            f"metadata {name} must be int32 [{grid.total_chunks}] on "
+            f"{query_start_loc.device}",
+        )
+    return dataclasses.replace(
+        grid,
+        sequence_ids=grid.sequence_ids.contiguous(),
+        chunk_ids=grid.chunk_ids.contiguous(),
+    )
 
 
 def _require(ok: bool, msg: str):
