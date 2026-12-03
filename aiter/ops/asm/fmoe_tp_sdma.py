@@ -73,6 +73,7 @@ class TpMoeCall:
     eps: float = 1e-6
     gemma: bool = False
     x_scale: Tensor | None = None
+    gu_interleave: bool | None = None
 
 
 @dataclass
@@ -315,7 +316,10 @@ def load_fmoe_tp_sdma_registry(co_dir=None):
                 raise RuntimeError(
                     f"sha256 mismatch for {co_path}: expected {digest}, got {actual}"
                 )
-        reg[(*rk(r), r["gemma"])] = (co_path, r["knl_name"])
+        reg[(*rk(r), r["gemma"], int(r.get("gu_interleave", 0)))] = (
+            co_path,
+            r["knl_name"],
+        )
     return reg
 
 
@@ -545,6 +549,22 @@ class TpAsmArenaLease:
         self.release()
 
 
+def _resolve_gu_interleave(call: TpMoeCall, kw: dict) -> int:
+    for k in ("gu_interleave", "gate_up_interleave"):
+        if (v := kw.get(k)) is not None:
+            return int(bool(v))
+    if call.gu_interleave is not None:
+        return int(bool(call.gu_interleave))
+    for t, attr in (
+        (call.w1, "gate_up_interleave"),
+        (call.w1, "aiter_shuffle_is_guinterleave"),
+        (call.w1_scale, "gate_up_interleave"),
+    ):
+        if (v := getattr(t, attr, None)) is not None:
+            return int(bool(v))
+    return 0
+
+
 def _ranges_overlap(a: Tensor, b: Tensor) -> bool:
     a0, b0 = int(a.data_ptr()), int(b.data_ptr())
     return a0 < b0 + int(b.nbytes) and b0 < a0 + int(a.nbytes)
@@ -725,8 +745,9 @@ def tp_moe_layer_asm(
             raise ValueError("residual_out must not overlap out or out_scale")
 
     gm = 0 if not is_norm else int(bool(call.gemma))
+    gu_i = _resolve_gu_interleave(call, kw)
     reg = load_fmoe_tp_sdma_registry(ctx.co_dir if co_dir is None else co_dir)
-    mk = lambda tm: (ctx.world, d, inter, topk, tm, a_dt, act_n, epi_mode, gm)
+    mk = lambda tm: (ctx.world, d, inter, topk, tm, a_dt, act_n, epi_mode, gm, gu_i)
     tm = _select_tile_m(tokens, num_experts, d, inter, topk, reg, mk, kw.get("tile_m"))
     if (entry := reg.get(key := mk(tm))) is None:
         raise NotImplementedError(f"no precompiled .co for {key}")
