@@ -75,6 +75,8 @@ from .fmha_buffer_managers import (
     VManagerV2,
     _ir,
     tdm_issue_views,
+    tdm_view_from_values,
+    tdm_view_values,
 )
 from .fmha_utils import (
     BLOCK_SIZE,
@@ -1751,9 +1753,12 @@ def _attention_core_multi_kv_tiles(
             kv_policy.indices_for(_seed_tile),
             lazy=USE_TDM_LOADER,
         ).build_views()
-        _tdm_view_flat = [v for view in _seed_views for v in view]
+        # Shape is the descriptor's, not a fixed 3: the raw form carries two vectors,
+        # the atom form three algebra values.
+        _tdm_view_shape = [len(tdm_view_values(v)) for v in _seed_views]
+        _tdm_view_flat = [x for v in _seed_views for x in tdm_view_values(v)]
         _tdm_view_slots = len(_tdm_view_flat)
-        _init = _init + [_raw(v) for v in _tdm_view_flat]
+        _init = _init + [_raw(x) for x in _tdm_view_flat]
 
     # ========================================================================
     # Main KV loop -- SOFTWARE-PIPELINED by one tile. The loop variable ``u`` is the
@@ -1830,7 +1835,12 @@ def _attention_core_multi_kv_tiles(
                 list(state[_tdm_view_idx : _tdm_view_idx + _tdm_view_slots]),
                 _tdm_view_flat,
             )
-            tdm_view_prev = [tuple(_flat[i : i + 3]) for i in range(0, len(_flat), 3)]
+            _at = 0
+            for _k, _n in enumerate(_tdm_view_shape):
+                tdm_view_prev.append(
+                    tdm_view_from_values(_seed_views[_k], _flat[_at : _at + _n])
+                )
+                _at += _n
         # The ring's LDS base pointers: banked with the fragments they feed.
         # Carried V bases, one list per generation: [0] is this body's PV slot, [1] (when
         # a head is carried) the slot this body issues the next body's head from.
@@ -2209,7 +2219,7 @@ def _attention_core_multi_kv_tiles(
         out += [_raw(h) for h in head_next]
         out += [_raw(v) for v in kv_state_next]
         if _tdm_carry:
-            out += [_raw(v) for view in tdm_view_next for v in view]
+            out += [_raw(x) for view in tdm_view_next for x in tdm_view_values(view)]
         return out
 
     # ---- Stream softmax tiles [start_tile_idx, num_tiles] through 3 sub-loops split by the
