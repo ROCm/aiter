@@ -5314,26 +5314,29 @@ def get_2stage_cfgs(
         logger.warning(f"[fused_moe] {error}; using default heuristics.")
         cfg = None
         full_impl = None
-    # Only the clamped SiLU takes num_local_tokens on a FlyDSL row; the other
-    # rows keep the default heuristics for it.
+    # A SiLU the caller clamps at run time, for the gfx942 FlyDSL default below.
     clamped_silu = (
         gfx == "gfx942"
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
-        # The gfx942 block-scale kernels have GELU and stage-1 routing-weight
-        # variants.
-        gfx942_block_scale = (
-            kernel_name1.startswith("impl__flydsl_gfx942__")
-            and q_type == QuantType.per_1x128
+        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
+        # GELU on a row tuned for it: a row of another activation, found through
+        # the act_type-agnostic table, keeps the default heuristics.
+        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+        gfx942_gelu_row = (
+            gfx942_impl
+            and activation == ActivationType.Gelu
+            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in active_cfg_2stages[0]
         )
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
         elif has_stage1_bias or has_stage2_bias:
             unsupported = "per-expert bias"
-        elif doweight_stage1 and not gfx942_block_scale:
+        elif doweight_stage1 and not gfx942_impl:
             unsupported = "doweight_stage1=True"
         elif input_dtype is not None and input_dtype != dtypes.bf16:
             unsupported = f"activation dtype {input_dtype}"
@@ -5341,14 +5344,15 @@ def get_2stage_cfgs(
             unsupported = "stage2_scatter"
         elif has_activation_scales:
             unsupported = "prequantized activations"
-        elif has_num_local_tokens and not clamped_silu:
+        elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
         elif hidden_pad or intermediate_pad:
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
-        elif activation not in (ActivationType.Silu, ActivationType.Swiglu) and not (
-            gfx942_block_scale and activation == ActivationType.Gelu
+        elif (
+            activation not in (ActivationType.Silu, ActivationType.Swiglu)
+            and not gfx942_gelu_row
         ):
             unsupported = f"activation {activation}"
         if unsupported is not None:

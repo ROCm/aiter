@@ -21,6 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep, _run_compiled
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -86,6 +87,49 @@ _TORCH_TO_FX = {
 
 def _ptr(t):
     return flyc.from_c_void_p(_TORCH_TO_FX[t.dtype], t.data_ptr())
+
+
+# A Float32 pointer argument for a scale the kernel never reads.
+UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
+
+# The function each launcher's first launch compiled or loaded.
+_COMPILED = {}
+
+
+def launch_compiled(exe, stream, *args):
+    """Launch ``exe`` on ``stream``, passing each tensor argument by address.
+
+    The first launch compiles ``exe``, or loads its AOT entry, from typed
+    pointers and keeps the function it gets. Later launches call that function
+    with the tensors' addresses, which builds no argument object. Under
+    COMPILE_ONLY nothing is launched and nothing is kept."""
+    compiled = _COMPILED.get(exe)
+    if compiled is None:
+        typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
+        compiled = _compile_and_keep(exe, *typed, stream)
+        if compiled is not None:
+            _COMPILED[exe] = compiled
+        return
+    compiled(
+        *[arg.data_ptr() if isinstance(arg, torch.Tensor) else arg for arg in args],
+        stream,
+    )
+
+
+def launch_per_call(exe, stream, *args):
+    """``launch_compiled``'s arguments through ``tensor_shim._run_compiled``,
+    which builds a typed pointer for each tensor on every launch."""
+    _run_compiled(
+        exe,
+        *[_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args],
+        stream,
+    )
+
+
+def launcher_for(quant_type_str):
+    """The block-scale (per_1x128) calls launch through the kept compiled
+    function; the other quant types keep ``tensor_shim._run_compiled``."""
+    return launch_compiled if quant_type_str == "per_1x128" else launch_per_call
 
 
 def get_down_device_config():
@@ -179,15 +223,12 @@ def validate_gemm_options(
             f"weights and activations (alg={alg}, weight={weight_quant_type}, "
             f"act={act_quant_type})"
         )
-    if activation == "gelu":
-        # GELU exists only in the block-scale Gate/Up kernels.
-        assert weight_quant_type == "per_1x128", "gelu requires per_1x128"
-        assert not swiglu_limit, "gelu takes no swiglu_limit"
-    else:
-        assert activation in [
-            "silu",
-            "swiglu",
-        ], "activation must be 'silu', 'swiglu' or 'gelu'"
+    assert activation in [
+        "silu",
+        "swiglu",
+        "gelu",
+    ], "activation must be 'silu', 'swiglu' or 'gelu'"
+    assert not (activation == "gelu" and swiglu_limit), "gelu takes no swiglu_limit"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
     if weight_dtype == "fp8" and alg == "prefill_1x4":

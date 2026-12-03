@@ -7,11 +7,13 @@ from .gemm1 import compile_moe_gemm1
 from .gemm2 import compile_moe_gemm2
 from .moe_reduce import sorted_sum
 from .quant import (
+    absmax_workgroups,
     flydsl_absmax,
     flydsl_quant_per_tensor,
 )
 
 __all__ = [
+    "absmax_workgroups",
     "compile_gemm",
     "compile_moe_gemm1",
     "compile_moe_gemm2",
@@ -41,7 +43,7 @@ def compile_gemm(
     down_output_padding_bytes=0,
     fused_down_clear=False,
     has_num_local_tokens=False,
-    doweight_stage1=False,
+    mul_routed_weight=False,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0:
@@ -62,8 +64,10 @@ def compile_gemm(
             swiglu_limit=swiglu_limit,
             fused_down_clear=fused_down_clear,
             has_num_local_tokens=has_num_local_tokens,
-            mul_routed_weight=doweight_stage1,
+            mul_routed_weight=mul_routed_weight,
         )
+    if mul_routed_weight:
+        raise ValueError("mul_routed_weight is a Gate/Up option")
     return compile_moe_gemm2(
         N=N,
         K=K,
@@ -82,5 +86,4 @@ def compile_gemm(
         down_path=down_path,
         down_output_padding_bytes=down_output_padding_bytes,
         has_num_local_tokens=has_num_local_tokens,
-        mul_routed_weight=not doweight_stage1,
     )

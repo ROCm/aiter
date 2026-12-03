@@ -14,6 +14,7 @@ import dataclasses
 import functools
 import itertools
 import os
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,10 +38,14 @@ from aiter.fused_moe_registry import (
 )
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.moev2.dispatch import tuned
+from aiter.moev2.problem import MoeProblem
+from aiter.moev2.segments.whole_graph import WholeGraph
 from aiter.ops.flydsl.fused_moe_gfx942 import (
     Config,
     _gateup_output,
     _Problem,
+    _quant_per_tensor,
     get_tune_space,
 )
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
@@ -278,6 +283,20 @@ def test_config_strings():
         except ValueError:
             continue
         raise AssertionError(f"accepted invalid config {invalid!r}")
+    # BF16 inter_dim 640 overflows the Down LDS at M64 and fits at M32.
+    wide = _Problem(2048, 513, 1280, 2560, 2560, 640, 11, "no")
+    assert Config.from_string("64_128_128_True").unsupported_reason(wide)
+    assert Config.from_string("32_128_128_True").unsupported_reason(wide) is None
+    # The FP8 Down tile of an M32 config holds whole 256-thread copies only when
+    # inter_dim is a multiple of 128; "" is the tuner's shape-only probe.
+    for quant in ("", "ptpc", "per_tensor"):
+        m32 = Config.from_string("32_128_128_True")
+        assert m32.unsupported_reason(
+            _Problem(2048, 513, 640, 2560, 2560, 320, 11, quant)
+        )
+        assert not m32.unsupported_reason(
+            _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
+        )
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -285,9 +304,9 @@ def test_config_strings():
 
 
 def test_num_local_tokens_dispatch():
-    """With num_local_tokens only a clamped SiLU keeps its FlyDSL row. A clamped
-    SiLU whose inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL
-    row in use takes the FlyDSL default for its token count."""
+    """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
+    inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
+    takes the FlyDSL default for its token count."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
@@ -320,7 +339,7 @@ def test_num_local_tokens_dispatch():
     # The row differs from the default, so keeping it and falling back differ.
     row = flydsl("64_256_128_True:default:0")
     assert kernel(qwen, 1024, None, False) == row
-    assert kernel(qwen, 1024, None, True) is None
+    assert kernel(qwen, 1024, None, True) == row
     assert kernel(qwen, 1024, 10.0, True) == row
     for token, config in (
         (1, "16_16_16_False:default:0"),
@@ -340,6 +359,87 @@ def test_num_local_tokens_dispatch():
     assert kernel(qwen, 1, 10.0, True, is_ep=True) is None
     for limit in (None, 0.0):
         assert kernel(v41, 1, limit, True) is None
+
+
+def test_gelu_doweight_dispatch():
+    """A FlyDSL row keeps a doweight_stage1 call, with or without
+    num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
+    row found through the act_type-agnostic table keeps the default heuristics.
+    aiter.moev2 makes the same choices."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    rows = pd.read_csv(configs / "hunyuan3_fp8_per_tensor_tuned_fmoe.csv")
+    rows = rows[rows["token"].isin((1, 2, 4))].copy()
+    # Token 1 stays a SiLU row; 2 becomes a GELU row and 4 a doweight_stage1 row.
+    rows.loc[rows["token"] == 2, "act_type"] = "ActivationType.Gelu"
+    rows.loc[rows["token"] == 4, "doweight_stage1"] = 1
+    shape = (4096, 192, 192, 8)
+
+    def kernel(token, activation, doweight_stage1, has_num_local_tokens=False):
+        args = (
+            token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+            QuantType.per_Tensor, True, activation, doweight_stage1, 0, 0,
+        )  # fmt: skip
+        kwargs = {"has_num_local_tokens": has_num_local_tokens}
+        legacy = get_2stage_cfgs(*args, **kwargs).full_impl
+        problem = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx942", cu_num=80)
+        row = tuned.lookup(problem)
+        name = str(row["kernelName1"])
+        kept = WholeGraph().check_row(problem, row, name) is None
+        assert kept == (legacy is not None), (token, activation, doweight_stage1)
+        return legacy
+
+    with tempfile.TemporaryDirectory() as tmp:
+        csv = Path(tmp) / "tuned_fmoe.csv"
+        rows.to_csv(csv, index=False)
+        with patch.dict(os.environ, {"AITER_CONFIG_FMOE": str(csv)}), patch(
+            "aiter.fused_moe.cfg_2stages", None
+        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+            # Returns the chosen kernel name in place of its implementation.
+            "aiter.fused_moe.resolve_fused_moe_impl",
+            lambda name: name if name.startswith("impl__") else None,
+        ):
+            AITER_CONFIGS.get_config_file.cache_clear()
+            get_2stage_cfgs.cache_clear()
+            try:
+                batch1 = make_fused_moe_impl_kernel_name(
+                    IMPL, "16_16_16_False:default:0"
+                )
+                direct = make_fused_moe_impl_kernel_name(
+                    IMPL, "16_16_16_False_True:default:0"
+                )
+                assert kernel(1, ActivationType.Silu, False) == batch1
+                assert kernel(1, ActivationType.Gelu, False) is None
+                assert kernel(2, ActivationType.Gelu, False) == direct
+                assert kernel(4, ActivationType.Silu, True) == direct
+                assert kernel(4, ActivationType.Silu, True, True) == direct
+                assert kernel(1, ActivationType.Gelu, False, True) is None
+            finally:
+                get_2stage_cfgs.cache_clear()
+                AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def test_quant_per_tensor():
+    """The per-tensor quantization of the prefill path against torch: the scale
+    bit for bit, and codes that dequantize to the input within one FP8 step,
+    for one workgroup and many, with and without a row count."""
+    dtype = dtypes.fp8
+    fmax = torch.finfo(dtype).max
+    torch.manual_seed(0)
+    for rows, cols, magnitude in (
+        (1, 2048, 1.0),
+        (7, 4096, 30.0),
+        (513, 320, 1e-3),
+        (2048, 7168, 2.0),
+        (5, 8, 0.0),
+    ):
+        x = (torch.randn(rows, cols) * magnitude).to(dtypes.bf16)
+        for num_rows in (None, torch.tensor([max(1, rows // 2)], dtype=torch.int32)):
+            valid = x if num_rows is None else x[: int(num_rows)]
+            expected = valid.float().abs().amax().reshape(1) / fmax
+            codes, scale = _quant_per_tensor(x, quant_dtype=dtype, num_rows=num_rows)
+            assert torch.equal(scale, expected), (rows, cols, magnitude)
+            error = (codes[: valid.shape[0]].float() * scale - valid.float()).abs()
+            assert bool((error <= valid.float().abs() / 16 + scale).all())
 
 
 def route(hidden, experts, topk, routing):
@@ -671,17 +771,9 @@ def test_moe(
     doweight_stage1=False,
 ):
     impl, request, tasks, err = check_moe(
-        token,
-        model_dim,
-        inter_dim,
-        experts,
-        topk,
-        quant,
-        activation,
-        "random",
-        config,
-        doweight_stage1=doweight_stage1,
-    )
+        token, model_dim, inter_dim, experts, topk, quant, activation, "random", config,
+        None, doweight_stage1,
+    )  # fmt: skip
     _, us = run_perftest(impl, request, num_iters=10, num_warmup=2)
     flops = 6 * token * topk * model_dim * inter_dim
     # Input and output activations plus both weight tensors.
@@ -717,27 +809,23 @@ def shipped_rows():
             quants[str(row["q_type"]).split(".")[-1]],
             str(row["act_type"]).split(".")[-1].lower(),
         )
-        rows.add(
-            (
-                shape,
-                int(row["token"]),
-                str(row["kernelName1"]).split("__", 2)[2],
-                bool(int(row["doweight_stage1"])),
-            )
-        )
-    return [(token, *shape, config, dw) for shape, token, config, dw in sorted(rows)]
+        config = str(row["kernelName1"]).split("__", 2)[2]
+        rows.add((shape, int(row["token"]), config, bool(int(row["doweight_stage1"]))))
+    return [
+        (token, *shape, config, doweight)
+        for shape, token, config, doweight in sorted(rows)
+    ]
 
 
 def cross_config_cases(rows):
     """All shipped prefill configs of a shape on the same inputs, so outputs compare."""
     configs = {}
-    for _, *shape, config, doweight_stage1 in rows:
-        # Stage-1 routing weights change the output: those rows are not compared.
-        if Config.from_string(config).use_prefill and not doweight_stage1:
-            configs.setdefault(tuple(shape), set()).add(config)
+    for _, *shape, config, doweight in rows:
+        if Config.from_string(config).use_prefill:
+            configs.setdefault((*shape, doweight), set()).add(config)
     return [
-        (16384, *shape, "random", config)
-        for shape, shape_configs in sorted(configs.items())
+        (16384, *shape, "random", config, None, doweight)
+        for (*shape, doweight), shape_configs in sorted(configs.items())
         if len(shape_configs) > 1
         for config in sorted(shape_configs)
     ]
@@ -745,7 +833,7 @@ def cross_config_cases(rows):
 
 # Functional checks only, not timed:
 # (token, model_dim, inter_dim, experts, topk, quant, activation, routing, config)
-# and optionally swiglu_limit.
+# and optionally swiglu_limit and doweight_stage1.
 EDGE_CASES = [
     # 128x128 weight block scales on the batch-1 kernels: two activation groups
     # per Down row, and Gate/Up scale rows that differ between gate and up.
@@ -802,6 +890,10 @@ EDGE_CASES = [
             ("ptpc", "64_128_256_True:1x4_64x256:128"),
         )
     ),
+    # The 32-row BF16 prefill tile: inter_dim 640 (no M64 config fits its Down
+    # LDS), with padding rows, and experts that fill less than one tile.
+    (2048, 2560, 640, 513, 11, "no", "silu", "padding", "32_128_128_True:default:0"),
+    (512, 2560, 320, 513, 11, "no", "silu", "random", "32_128_128_True:default:0"),
     # Gate/Up skips -1 pad rows, but the per-tensor absmax reads every row.
     (
         2048,
@@ -887,6 +979,53 @@ EDGE_CASES = [
             (2048, "64_128_128_True"),
         )
     ),
+    # GELU, and the routing weight applied by Gate/Up (doweight_stage1), on the
+    # batch-1, direct, decode and every prefill Down path.
+    *(
+        (
+            token,
+            2560,
+            inter,
+            513,
+            11,
+            quant,
+            activation,
+            routing,
+            config,
+            None,
+            doweight,
+        )
+        for activation, doweight in (("gelu", False), ("silu", True), ("gelu", True))
+        for token, inter, quant, routing, config in (
+            (1, 320, "no", "random", "16_16_16_False"),
+            (2, 320, "no", "random", "16_16_16_False_True"),
+            (16, 320, "no", "random", "16_16_16_False"),
+            (200, 320, "no", "random", "16_128_64_False"),
+            (2048, 320, "no", "padding", "64_128_128_True:default:0"),
+            (2048, 320, "no", "random", "32_128_128_True:default:0"),
+            (1, 320, "per_tensor", "random", "16_16_16_False"),
+            (2, 320, "per_tensor", "random", "16_16_16_False_True"),
+            (16, 320, "per_tensor", "random", "16_16_16_False"),
+            (200, 320, "per_tensor", "random", "16_128_64_False"),
+            (2048, 320, "per_tensor", "padding", "64_128_128_True:default:0"),
+            (2048, 320, "per_tensor", "random", "64_128_256_True:1x4_64x256:128"),
+            (2048, 384, "per_tensor", "random", "64_128_128_True:8x1_compact:128"),
+            (200, 320, "ptpc", "random", "16_128_64_False"),
+            (2048, 320, "ptpc", "random", "64_128_256_True:1x4_64x256:128"),
+        )
+    ),
+    # doweight_stage1 with -1 pad rows and with num_local_tokens: the batch-1
+    # Gate/Up reads the routing weights and the row count from separate arguments.
+    *(
+        (token, 2560, 320, 513, 11, quant, "silu", routing, config, None, True)
+        for quant in ("no", "per_tensor")
+        for token, routing, config in (
+            (2, "pad_rows", "16_16_16_False_True"),
+            (2, "local_tokens", "16_16_16_False_True"),
+            (200, "local_tokens", "16_128_64_False"),
+            (2048, "local_tokens", "64_128_128_True:default:0"),
+        )
+    ),
 ]
 
 
@@ -918,6 +1057,8 @@ def main():
 
     test_config_strings()
     test_num_local_tokens_dispatch()
+    test_gelu_doweight_dispatch()
+    test_quant_per_tensor()
     summarize(
         "Compact task table",
         [

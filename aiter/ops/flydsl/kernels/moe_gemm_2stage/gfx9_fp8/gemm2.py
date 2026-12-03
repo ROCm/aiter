@@ -36,7 +36,6 @@ def compile_moe_gemm2(
     down_path="default",
     down_output_padding_bytes=0,
     has_num_local_tokens=False,
-    mul_routed_weight=True,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -58,11 +57,6 @@ def compile_moe_gemm2(
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
-    # Only the block-scale Down has a variant for routes Gate/Up already weighted.
-    assert mul_routed_weight or (
-        weight_quant_type == "per_1x128" and alg in ("prefill_1x4", "batch1")
-    ), "doweight_stage1 needs a block-scale Down"
-    doweight_stage1 = not mul_routed_weight
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -425,8 +419,7 @@ def compile_moe_gemm2(
         # A pad route (expert -1) runs expert 0 and adds zeros: every wave
         # must reach the barriers.
         is_route = expert_id >= 0
-        if const_expr(not doweight_stage1):
-            topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
+        topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
         expert_id = is_route.select(expert_id, fx.Int32(0))
         arg_p_weight = _make_down_weight_view(p_weight, expert_id)
 
@@ -467,9 +460,7 @@ def compile_moe_gemm2(
             for n in range_constexpr(BLOCK_TILE_SIZE_N // 16):
                 dst = c_lds[None, slot * 16 + n * 4 + quad]
                 part = fx.make_fragment_like(dst)
-                weighted = c_frag[None, 0, n].load()
-                if const_expr(not doweight_stage1):
-                    weighted = weighted * topk_weight
+                weighted = c_frag[None, 0, n].load() * topk_weight
                 # A select, not a zero weight: a pad row may hold NaN.
                 part.store(
                     Vec.from_elements(
@@ -748,8 +739,7 @@ def compile_moe_gemm2(
                 token_scales = []
                 for n in fx.range_constexpr(bs_n_reps):
                     sorted_id = frag_coord[None, 0, n].load()[0].bitcast(fx.Int32)
-                    if fx.const_expr(mul_routed_weight):
-                        route_weight = frag_sorted_weight[None, 0, n].load()[0]
+                    route_weight = frag_sorted_weight[None, 0, n].load()[0]
                     scale_base = (
                         (sorted_id & 0xFFFFFF) * TOPK + ((sorted_id >> 24) & 0xFF)
                     ) * k_blocks
@@ -757,8 +747,7 @@ def compile_moe_gemm2(
                         a_scale_buf[scale_base + kb]
                         for kb in fx.range_constexpr(k_blocks)
                     ]
-                    if fx.const_expr(mul_routed_weight):
-                        route_scales = [sc * route_weight for sc in route_scales]
+                    route_scales = [sc * route_weight for sc in route_scales]
                     token_scales.append(route_scales)
                 w_scale_ptr = fx.recast_iter(
                     fx.Float32, fxh._as_ptr(p_w_scale)

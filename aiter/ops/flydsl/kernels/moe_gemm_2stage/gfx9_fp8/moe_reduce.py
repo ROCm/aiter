@@ -11,10 +11,10 @@ import torch
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 from . import common as fxh
-from .common import _ptr
+from .common import launch_compiled
 
 _SORTED_SUM_AOT_CACHE = FlyDSLAotCache("moe_gfx942_sorted_sum")
 
@@ -89,16 +89,15 @@ def sorted_sum(TOPK, N, output_padding_bytes=0):
     bind_aot(launch, _SORTED_SUM_AOT_CACHE, (TOPK, N, output_padding_bytes))
 
     def callable(
-        loc_ids: torch.Tensor, A: torch.Tensor, B: torch.Tensor, batch_size: int
+        loc_ids: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        batch_size: int,
+        stream=None,
+        launcher=launch_compiled,
     ):
-        stream = torch.cuda.current_stream()
-        _run_compiled(
-            launch,
-            _ptr(loc_ids),
-            _ptr(A),
-            _ptr(B),
-            batch_size,
-            stream,
-        )
+        if stream is None:
+            stream = current_stream_arg()
+        launcher(launch, stream, loc_ids, A, B, batch_size)
 
     return callable

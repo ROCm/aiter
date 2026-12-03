@@ -54,13 +54,8 @@ def compile_moe_gemm1(
         assert alg == "batch1" and K % 8 == 0
     # The sorted algorithms bound the rows in moe_sorting.
     assert not has_num_local_tokens or alg == "batch1"
-    # Stage-1 routing weights exist only in the block-scale Gate/Up kernels; the
-    # batch-1 one reads them through the kernel argument of the fused output clear.
-    assert not mul_routed_weight or (
-        weight_quant_type == "per_1x128"
-        and (alg == "prefill_1x4" or (alg == "batch1" and not fused_down_clear))
-    ), "doweight_stage1 needs a block-scale Gate/Up"
-    doweight_stage1 = mul_routed_weight
+    # batch1 takes the routing weights where it otherwise takes the output to clear.
+    assert not (mul_routed_weight and fused_down_clear)
 
     if alg == "splitk":
         assert (
@@ -213,16 +208,37 @@ def compile_moe_gemm1(
         return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * (up + 1.0)
 
     def _gelu(gate):
-        # Exact GELU, gate * Phi(gate), with erfc from the five-term rational
-        # fit of Abramowitz & Stegun 7.1.26 (absolute error 1.5e-7):
-        # Phi(-|g|) = 0.5 poly(t) exp(-g^2 / 2), t = 1 / (1 + p |g| / sqrt(2)).
+        # gate * Phi(gate) with Phi from erfc(|gate| / sqrt(2)), so the negative
+        # tail has no 1 + erf cancellation. erfc is Abramowitz & Stegun 7.1.26
+        # (absolute error <= 1.5e-7).
         z = gate.maximumf(-gate) * 0.7071067811865476
-        t = rocdl.rcp(T.f32, _raw(z * 0.3275911 + 1.0))
-        poly = fx.Float32(0.5 * 1.061405429)
-        for coeff in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
-            poly = poly * t + 0.5 * coeff
-        tail = (poly * t) * rocdl.exp2(T.f32, _raw(z * z * -1.4426950408889634))
-        return gate * (gate < fx.Float32(0.0)).select(tail, 1.0 - tail)
+        t = rocdl.rcp(T.f32, 1.0 + z * 0.3275911)
+        poly = t * 1.061405429 - 1.453152027
+        poly = poly * t + 1.421413741
+        poly = poly * t - 0.284496736
+        poly = poly * t + 0.254829592
+        tail = (poly * t) * rocdl.exp2(T.f32, _raw((z * z) * -1.4426950408889634))
+        half_erfc = tail * 0.5
+        return gate * (gate < 0.0).select(half_erfc, 1.0 - half_erfc)
+
+    def _load_route_weights(p_sorted_weights, e_idx, tid, tiled_copy_index):
+        """Routing weights of this block's rows, as ``tiled_copy_index`` lays
+        out its sorted ids."""
+        weights = fx.make_view(
+            fx.recast_iter(
+                fx.Float32,
+                fxh._as_ptr(p_sorted_weights) + e_idx * BLOCK_TILE_SIZE_M,
+            ),
+            fx.make_layout(BLOCK_TILE_SIZE_M, 1),
+        )
+        weights_thr = tiled_copy_index.get_slice(tid).partition_S(weights)
+        weight_frag = fx.make_fragment_like(weights_thr, fx.Float32)
+        fx.copy(
+            fx.make_copy_atom(fx.UniversalCopy32b(), fx.Float32),
+            weights_thr,
+            weight_frag,
+        )
+        return weight_frag
 
     def _apply_scale_gateup_bf16(
         c_frag, tid, expert_id, blk_n, contiguous_n, p_w_scale, route_weight=None
@@ -271,6 +287,12 @@ def compile_moe_gemm1(
                 scale = arg_p_scale[0]
                 c_frag.store(c_frag.load() * scale)
 
+        if const_expr(route_weight is not None):
+            # A lane holds one route per 16-row group.
+            for m in range_constexpr(m_reps):
+                c_vec = c_frag[None, m, None].load()
+                c_frag[None, m, None].store(c_vec * route_weight[m])
+
         n_half = n_reps // 2
         if const_expr(v_reps == 1):
             c_frag_bf16 = fx.make_rmem_tensor(
@@ -287,11 +309,6 @@ def compile_moe_gemm1(
         for i in range_constexpr(n_reps // 2):
             gate = c_frag[None, None, 2 * i + 0].load()
             up = c_frag[None, None, 2 * i + 1].load()
-            if const_expr(route_weight is not None):
-                # doweight_stage1 scales Gate and Up, as the CK stage 1 does:
-                # the activation sees the routed values.
-                gate = gate * route_weight
-                up = up * route_weight
             acc = []
             if const_expr(activation == "swiglu"):
                 for j in range_constexpr(gate.numel):
@@ -311,24 +328,6 @@ def compile_moe_gemm1(
             c_frag_bf16[None, None, i].store(_f32_to_bf16(acc))
 
         return c_frag_bf16
-
-    def _gelu(gate):
-        # 0.5 * g * (1 + erf(g / sqrt(2))), with erfc from the 5-term rational
-        # fit of Abramowitz & Stegun 7.1.26 (|error| <= 1.5e-7):
-        # h = 0.5 * erfc(|g| / sqrt(2)); gelu = g * (1 - h) for g >= 0, else g * h.
-        abs_g = fx.Float32(fx.arith.maxnumf(gate, -gate))
-        t = fx.Float32(
-            rocdl.rcp(T.f32, _raw(abs_g * (0.3275911 * 0.7071067811865476) + 1.0))
-        )
-        poly = 0.5 * 1.061405429
-        for coeff in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
-            poly = poly * t + 0.5 * coeff
-        e = fx.Float32(
-            rocdl.exp2(T.f32, _raw(gate * gate * (-0.5 * 1.4426950408889634)))
-        )
-        h = poly * t * e
-        pos_g = fx.Float32(fx.arith.maxnumf(gate, fx.Float32(0.0)))
-        return gate * h + pos_g * (1.0 - 2.0 * h)
 
     def _gateup_pair_bf16(
         gate_frag, up_frag, gate_scale=None, up_scale=None, a_scale=None
@@ -889,8 +888,13 @@ def compile_moe_gemm1(
                 splitk_waves=4,
             )
 
+            route_weight = None
+            if const_expr(mul_routed_weight):
+                route_weight = _load_route_weights(
+                    p_sorted_weights, e_idx, tid, tiled_copy_sortid_lds
+                ).load()
             c_frag_bf16 = _apply_scale_gateup_bf16(
-                c_frag, tid, expert_id, blk_n, contiguous_n, p_w_scale
+                c_frag, tid, expert_id, blk_n, contiguous_n, p_w_scale, route_weight
             )
 
             c_tensor.copy(
@@ -937,11 +941,6 @@ def compile_moe_gemm1(
         if expert_id >= 0:
             arg_p_weight = _make_gateup_weight_view(p_weight, expert_id, contiguous_n)
 
-            route_weight = None
-            if const_expr(doweight_stage1):
-                route_weight = fx.Float32(
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_clear_output))[route_idx]
-                )
             block_scale = None
             if const_expr(weight_quant_type == "per_1x128"):
                 # a1 takes its per-1x128 e4m3 rounding here, not in a quant launch.
@@ -976,6 +975,12 @@ def compile_moe_gemm1(
                 block_scale=block_scale,
             )
 
+            route_weight = None
+            if const_expr(mul_routed_weight):
+                # p_clear_output holds topk_weight here, one f32 per route.
+                route_weight = [
+                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_clear_output))[route_idx]
+                ]
             c_frag_bf16 = _apply_scale_gateup_bf16(
                 c_frag, tid, expert_id, blk_n, contiguous_n, p_w_scale, route_weight
             )
@@ -1204,21 +1209,6 @@ def compile_moe_gemm1(
                     )
                 if tid < BLOCK_TILE_SIZE_M:
                     last_scale = floored(a_scale_tensor[fill_base + (k_blocks - 1)])
-                    if const_expr(mul_routed_weight):
-                        # doweight_stage1 scales gate and up by the route's
-                        # weight before the activation: it rides on the scale
-                        # of the last block, applied after the K loop.
-                        sorted_weights_buf = fx.rocdl.make_buffer_tensor(
-                            fx.make_view(
-                                fx.recast_iter(
-                                    fx.Float32, fxh._as_ptr(p_sorted_weights)
-                                )
-                                + e_idx * BLOCK_TILE_SIZE_M,
-                                fx.make_layout(BLOCK_TILE_SIZE_M, 1),
-                            ),
-                            max_size=False,
-                        )
-                        last_scale = last_scale * sorted_weights_buf[fill_token]
                     scale_tab_a[bs_rows * BLOCK_TILE_SIZE_M + fill_slot] = last_scale
                 if tid < k_blocks:
                     w_prev_blk = (tid > 0).select(tid - 1, 0)
@@ -1260,6 +1250,24 @@ def compile_moe_gemm1(
                     p_w_scale,
                     p_a_scale,
                 )
+
+            if const_expr(mul_routed_weight):
+                route_weight = _load_route_weights(
+                    p_sorted_weights,
+                    e_idx,
+                    tid,
+                    fx.make_tiled_copy(
+                        fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
+                        fx.make_layout(((16, 4, 4), 1), ((1, 0, 0), 0)),
+                        fx.make_tile(16),
+                    ),
+                )
+                # A lane holds one route per 16-row group.
+                n_reps = fx.size(fx.get_shape(c_gate_frag)[2]).to_py_value()
+                for n in range_constexpr(n_reps):
+                    weight = route_weight[0, n]
+                    for frag in (c_gate_frag, c_up_frag):
+                        frag[None, None, n].store(frag[None, None, n].load() * weight)
 
             c_out_bf16 = _gateup_pair_bf16(c_gate_frag, c_up_frag)
 
@@ -1349,7 +1357,8 @@ def compile_moe_gemm1(
         CompilationContext.get_current()
         num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
         batch_size = task_num // TOPK
-        # Other launchers take the routing weights in the p_clear_output position.
+        # Other launchers take the routing weights in the p_clear_output position,
+        # and so does this one when mul_routed_weight is set.
         moe_2stage_gateup_batch1(
             p_input,
             p_weight,
