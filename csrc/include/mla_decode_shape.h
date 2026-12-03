@@ -59,7 +59,7 @@ inline bool mla_ps1_rows_packed_shape(const std::string_view arch_id,
 {
     return flydsl_ps1 && (arch_id == "gfx1250" || arch_id == "gfx1250-strict") &&
            (q_dtype == AITER_DTYPE_fp8) && (kv_dtype == AITER_DTYPE_fp8) && (num_heads == 96) &&
-           (max_seqlen_qo == 5);
+           ((max_seqlen_qo == 5) || (max_seqlen_qo == 7) || (max_seqlen_qo == 8));
 }
 
 // Unset selects automatically; 1 skips the profitability check and 0 disables packing.
@@ -82,6 +82,28 @@ inline int32_t mla_ps1_qo_pass_rows(const std::string_view arch_id,
                            arch_id, num_heads, max_seqlen_qo, q_dtype, kv_dtype, flydsl_ps1) &&
                        (num_batches >= kMlaPs1PackMinBatches) && (mla_ps1_pack_rows_mode() != 0);
     return packs ? kMlaPs1QoPassRows : 0;
+}
+
+// Query rows per packed work item: the fewest whose rows fill whole passes, so
+// cutting a request into such items costs no extra pass. 0 packs requests whole.
+// AITER_MLA_PS1_PACK_TILE_ROWS overrides it (0 = whole requests).
+inline int32_t mla_ps1_pack_tile_rows(const int32_t num_heads, const int32_t qo_pass_rows)
+{
+    if(qo_pass_rows <= 0)
+    {
+        return 0;
+    }
+    if(const char* env = std::getenv("AITER_MLA_PS1_PACK_TILE_ROWS"))
+    {
+        const int32_t rows = std::atoi(env);
+        return (rows > 0) ? rows : 0;
+    }
+    int32_t rows = 1;
+    while((rows * num_heads) % qo_pass_rows != 0)
+    {
+        ++rows;
+    }
+    return rows;
 }
 
 namespace aiter_mla_decode_shape_detail {
