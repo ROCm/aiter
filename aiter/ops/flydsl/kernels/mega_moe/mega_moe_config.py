@@ -2138,7 +2138,15 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket)
+            config = _tune_a4w4_large(config, layout, bucket)
+            if layout == MUSE_SPARK_EP8_LAYOUT and mtpr >= 16384:
+                # As Kimi-K2.6 at MTPR 32768 below: Muse's 4096-wide A-scale LDS rows hold fewer skip_pad
+                # bytes than top-8 routes give GEMM2 m-blocks from MTPR 16384.
+                config = replace(
+                    config,
+                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
+                )
+            return config
         if layout == K26_EP8_LAYOUT or (
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):

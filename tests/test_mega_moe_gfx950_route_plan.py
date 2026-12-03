@@ -164,8 +164,9 @@ def test_muse_spark_large_m_tune(mtpr):
 
 
 def test_muse_spark_large_m_specs():
-    """Muse's buffers stay inside 32-bit offsets at top-8, and only a post-GEMM2 RMSNorm
-    instance's Combine spec (its compile key) carries the norm."""
+    """Muse's buffers stay inside 32-bit offsets at top-8, its g2_skip_pad claim bytes fit
+    the A-scale LDS bytes (asserted where the kernel compiles), and only a post-GEMM2
+    RMSNorm instance's Combine spec (its compile key) carries the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
@@ -192,7 +193,14 @@ def test_muse_spark_large_m_specs():
             "num_valid_max": num_valid_max,
         }
         s2_spec, c_spec = large_m_kernel_specs(config, **kw)
-        assert dict(s2_spec)["comb_inp_nbytes"] < 1 << 31, mtpr
+        s2 = dict(s2_spec)
+        assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
+        # One claim byte a GEMM2 m-block after 32 bytes of the A-scale LDS bytes: SBM rows
+        # (no GEMM1 fold_tail rows) of 4096 / 32 bytes.
+        assert "g1_fold_tail" not in s2
+        assert bool(s2.get("g2_skip_pad")) == (mtpr < 16384), mtpr
+        if s2.get("g2_skip_pad"):
+            assert 32 + s2["max_g2_m_blocks"] <= s2["SBM"] * 4096 // 32, mtpr
         assert "post_norm" not in dict(c_spec)
         s2_norm, c_norm = large_m_kernel_specs(
             config, **kw, post_norm=True, post_norm_zero_centered=True

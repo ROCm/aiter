@@ -1181,11 +1181,12 @@ class MegaMoEV2:
         expert): the output is ``routed + shared``, bit for bit
         ``routed + shared_in.dense()`` on BF16 tensors. On the V4.1-Flash
         main-model layouts the small-input kernel computes the shared expert
-        itself, and the large-input route runs its dense launches into the
-        call's output (a new tensor of this rank's rows), to which its combine
-        adds the routed sum; any other call runs ``shared_in.dense()`` and adds
-        it to the combine buffer (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0
-        takes the dense path everywhere.
+        itself, and the large-input route without ``post_gemm2_rmsnorm`` runs
+        its dense launches into the call's output (a new tensor of this rank's
+        rows), to which its combine adds the routed sum; any other call runs
+        ``shared_in.dense()`` and adds it to the combine buffer
+        (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0 takes the dense path
+        everywhere.
 
         ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
         (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon.

@@ -41,7 +41,8 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 
 --suite norm: the post-GEMM2 RMSNorm, sum_k w_k * rms_norm((1 + weight) * y_k), on the
 staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
-weights and the norm weight and eps changing between calls (default --mtpr 2048):
+weights and the norm weight and eps changing between calls (default --mtpr 2048), on
+the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other):
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
 
@@ -66,7 +67,7 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
@@ -79,7 +80,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     nearest_token_bucket,
     small_m_cu_supported,
 )
-from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
 from aiter.utility import fp4_utils
 
 NETWORKS = {
@@ -211,6 +212,18 @@ def _mismatched_rows(output, reference, frac=0.5):
     bad = (diff.norm(dim=-1) > frac * reference.norm(dim=-1)).sum().to(torch.int64)
     dist.all_reduce(bad)
     return int(bad.item())
+
+
+def _mismatched_cols(output, reference, frac=0.5):
+    """Columns whose error norm over all ranks' rows exceeds ``frac`` of the reference column's: a
+    wrong channel (a gain or a store at the wrong offset) fails this while every row passes.
+    """
+    reference = reference.float()
+    sq = torch.stack(
+        ((output.float() - reference).square().sum(0), reference.square().sum(0))
+    )
+    dist.all_reduce(sq)
+    return int((sq[0] > frac**2 * sq[1]).sum().item())
 
 
 def _mx_round(v, fmt, round_up=True):
@@ -351,7 +364,11 @@ def _make_inputs(
     )
 
 
-def _quantize_weights(model_dim, inter_dim, local_experts, rank, seed, device):
+def _quantize_weights(
+    model_dim, inter_dim, local_experts, rank, seed, device, w1_gate_up="interleaved"
+):
+    """``w1_gate_up`` "separated": W1 as the staged MoE holds it, AITER's 16x16 shuffle of
+    the [gate; up] rows, with the interleaved scale shuffle (MegaMoEV2 w1_gate_up)."""
     generator = torch.Generator(device=device).manual_seed(seed + 1000 + rank)
     quantize = aiter.get_torch_quant(aiter.QuantType.per_1x32)
 
@@ -366,7 +383,10 @@ def _quantize_weights(model_dim, inter_dim, local_experts, rank, seed, device):
     w1_q = w1_q.view(local_experts, 2 * inter_dim, model_dim // 2)
     w1_scale_ref = w1_scale.view(local_experts, 2 * inter_dim, model_dim // 32)
     del w1
-    w1_kernel = shuffle_weight_a16w4(w1_q, 16, True).contiguous()
+    if w1_gate_up == "separated":
+        w1_kernel = shuffle_weight(w1_q, (16, 16)).contiguous()
+    else:
+        w1_kernel = shuffle_weight_a16w4(w1_q, 16, True).contiguous()
     w1_scale_kernel = shuffle_scale_a16w4(w1_scale, local_experts, True).contiguous()
 
     w2 = torch.randn(
@@ -1731,7 +1751,6 @@ def _shared_in_expert(device, seed):
     from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
     from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
-    from aiter.ops.shuffle import shuffle_weight
 
     net = NETWORKS["v41_flash"]
     model_dim, inter_dim, limit = (
@@ -2016,6 +2035,7 @@ def _run_norm(args, rank, world, device):
         rank,
         args.seed,
         device,
+        w1_gate_up=args.w1_gate_up,
     )
     # The same norms on every rank, as one layer's weights are: zero-centered bf16 weights.
     generator = torch.Generator(device=device).manual_seed(args.seed)
@@ -2048,15 +2068,20 @@ def _run_norm(args, rank, world, device):
         routed=True,
         post_gemm2_rmsnorm=True,
         post_gemm2_rms_zero_centered=True,
+        w1_gate_up=args.w1_gate_up,
         **net,
     )
     large_m = moe._large_m is not None
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
-            f"large_m={large_m} world={world}",
+            f"w1_gate_up={args.w1_gate_up} large_m={large_m} world={world}",
             flush=True,
         )
+    if large_m:
+        # Every bucket's large-input kernel of the norm instance builds (V4.1-Flash layouts also
+        # preload their shared_in kernel unless the norm rules it out).
+        moe._large_m.preload_aot_bundle()
     x, w, ids = _make_inputs(
         moe.mtpr,
         net["model_dim"],
@@ -2119,15 +2144,24 @@ def _run_norm(args, rank, world, device):
                     out = out[:real].clone()
                     _barrier()
                     finite = _all_ranks(torch.isfinite(out).all(), device)
-                    rel, bad_rows = 0.0, 0
+                    rel, bad_rows, bad_cols = 0.0, 0, 0
                     if ref is not None:
                         rel = _rel_l2(out, ref)
                         bad_rows = _mismatched_rows(out, ref)
-                    ok = finite and 0.0 <= rel < args.rtol and not bad_rows
+                        # Fewer rows leave a column's quantization error too noisy to grade.
+                        if sum(tpr) >= 128:
+                            bad_cols = _mismatched_cols(out, ref)
+                    ok = (
+                        finite
+                        and 0.0 <= rel < args.rtol
+                        and not bad_rows
+                        and not bad_cols
+                    )
                     if rank == 0:
                         print(
                             f"[NORM] {route:7s} {name:10s} norm{which} masked={masked} "
-                            f"relL2_vs_ref={rel:.6f} mismatched_rows={bad_rows} finite={finite} "
+                            f"relL2_vs_ref={rel:.6f} mismatched_rows={bad_rows} "
+                            f"mismatched_cols={bad_cols} finite={finite} "
                             f"{'PASS' if ok else 'FAIL'}",
                             flush=True,
                         )
@@ -2364,6 +2398,13 @@ def main():
     routes.add_argument(
         "--shared-in-time-bs", type=_int_list, default=[8, 64, 256, 512, 4096]
     )
+    norm = parser.add_argument_group("norm suite")
+    norm.add_argument(
+        "--w1-gate-up",
+        choices=("separated", "interleaved"),
+        default="separated",
+        help="MegaMoEV2 w1_gate_up; separated is the staged MoE's W1, as Muse Spark serves it",
+    )
     args = parser.parse_args()
 
     if args.suite == "routes":
@@ -2391,6 +2432,9 @@ def main():
             args.large_m_state_slots = 61
         run = _run_routes
     elif args.suite == "norm":
+        if get_gfx_runtime() != "gfx950":
+            print(f"[SKIP] the norm suite needs gfx950, got {get_gfx_runtime()}")
+            return
         args.seed = 11 if args.seed is None else args.seed
         if args.rtol is None:
             args.rtol = 0.25 if args.quant == "a4w4" else 0.10

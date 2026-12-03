@@ -4008,11 +4008,14 @@ class LargeMRuntime:
         self.w1_gate_up_separated = bool(w1_gate_up_separated)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
-        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
-        self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
-            self.world_size, self.epr, self.model_dim, self.inter_dim
-        )
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
+        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
+        # That combine has no post-GEMM2 RMSNorm, so a norm instance runs shared_in dense (MegaMoEV2's fallback).
+        self._v41_shared = (
+            self.swiglu_limit > 0
+            and not self.post_gemm2_rmsnorm
+            and v41_shared_in_layout(self.world_size, self.epr, self.model_dim, self.inter_dim)
+        )
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank)
         self.max_recv = self.world_size * self.mtpr
