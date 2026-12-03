@@ -16,7 +16,8 @@ def qr_reduce_scatter(
 ) -> None:
     """Write this rank's contiguous sum shard using the QuickReduce INT4 codec.
 
-    ``handle`` is an initialized 4- or 8-rank QuickReduce communicator.
+    ``handle`` is an initialized 4-rank, or on gfx950 8-rank, QuickReduce
+    communicator.
     ``input`` and ``output`` are contiguous FP16/BF16 tensors on the same GPU,
     with 16-byte-aligned byte counts. ``input`` may be shorter than world_size
     output shards; the tail reads as zero.

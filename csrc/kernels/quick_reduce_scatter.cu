@@ -202,9 +202,13 @@ void qr_reduce_scatter(int64_t handle,
        input.numel() * input.element_size() % 16 != 0 ||
        full_numel * output.element_size() > static_cast<size_t>(comm->kMaxProblemSize))
         throw std::invalid_argument("qr_reduce_scatter: invalid or unsupported shard size");
+    HipDeviceGuard guard(input.device_id);
+    // 8 ranks lose to RCCL on large inputs on 8x MI308X (gfx942).
+    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
+    if(comm->world_size == 8 && !is_gfx950)
+        throw std::invalid_argument("qr_reduce_scatter: 8 ranks require gfx950");
     if(output.numel() == 0)
         return;
-    HipDeviceGuard guard(input.device_id);
     auto stream = getCurrentHIPStream();
     if(input.dtype() == AITER_DTYPE_fp16)
         dispatch_quick_rs<half, false>(comm, input, output, stream);
