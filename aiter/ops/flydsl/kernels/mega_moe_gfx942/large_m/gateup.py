@@ -37,7 +37,7 @@ from .kloop import (
     sorted_ids,
     threads,
 )
-from .util import fd2_channel_factors, fd2_lane_offsets, packet_view
+from .util import fd2_channel_factors, fd2_lane_offsets
 
 TILE_N = 128
 LOG2E = 1.4426950408889634
@@ -93,9 +93,9 @@ def gateup_task_emitter(
         if const_expr(wide):
             # A from the block's first row on (pA holds i32 words)
             a_row0 = block * SORT_BLOCK_M
-            a_packet = packet_view(pA + fx.Int64(a_row0) * (K // 4), 4, SORT_BLOCK_M, K)
+            a_rsrc = _rsrc_of(pA + fx.Int64(a_row0) * (K // 4), SORT_BLOCK_M * K)
         else:
-            a_packet = packet_view(pA, 4, num_tokens, K)
+            a_rsrc = _rsrc_of(pA, num_tokens * K)
         scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (KB * 4))
         if const_expr(wide):
             fp8_rsrc = _rsrc_of(
@@ -131,15 +131,13 @@ def gateup_task_emitter(
             token, valid = decode(fused)
             sa_offsets.append(valid.select(token * 4, fx.Int32(OOB_OFFSET)))
         w_dwords = 2 * I * K // 8
-        b_packet = packet_view(
+        b_rsrc = _rsrc_of(
             pB
             + (
                 fx.Int64(expert) * w_dwords
                 + fx.Int64(n_tile) * (TILE_N * w_dwords // (2 * I))
             ),
-            2,
-            I + TILE_N,
-            K // 2,
+            (I + TILE_N) * (K // 2),
         )
         # scale dwords from the task's first 32-row pair on
         sb_rsrc = _rsrc_of(
@@ -152,12 +150,12 @@ def gateup_task_emitter(
             K,
             group,
             addresses,
-            a_packet,
+            a_rsrc,
             a_offsets,
             scale_a_rsrc,
             sa_offsets,
             num_tokens,
-            b_packet,
+            b_rsrc,
             sb_rsrc,
             fd2_voffsets,
             w_soffsets,

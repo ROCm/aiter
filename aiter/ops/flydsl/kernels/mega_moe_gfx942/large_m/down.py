@@ -34,7 +34,7 @@ from .kloop import (
     sorted_ids,
     threads,
 )
-from .util import fd2_channel_factors, fd2_lane_offsets, pack_bf16x2_rne, packet_view
+from .util import fd2_channel_factors, fd2_lane_offsets, pack_bf16x2_rne
 
 TILE_N = 256
 # Atomic epilogue transpose tile per wave: 16 rows x 32 dwords; a 34-dword pitch keeps
@@ -103,20 +103,18 @@ def down_task_emitter(
         if const_expr(wide):
             # a2 from the block's first row on (pA holds i32 words)
             a_row0 = fx.Int64(block * SORT_BLOCK_M)
-            a_packet = packet_view(pA + a_row0 * (K // 4), 4, SORT_BLOCK_M, K)
+            a_rsrc = _rsrc_of(pA + a_row0 * (K // 4), SORT_BLOCK_M * K)
         else:
-            a_packet = packet_view(pA, 4, a2_rows, K)
+            a_rsrc = _rsrc_of(pA, a2_rows * K)
         scale_a_rsrc = _rsrc_of(pScaleA, a2_rows * (KB * 4))
         w_dwords = H * K // 8
-        b_packet = packet_view(
+        b_rsrc = _rsrc_of(
             pB
             + (
                 fx.Int64(expert) * w_dwords
                 + fx.Int64(n_tile) * (TILE_N * w_dwords // H)
             ),
-            2,
-            TILE_N,
-            K // 2,
+            TILE_N * (K // 2),
         )
         # B packet q: 16-row group loader * 4 + q (wave n's N slices are its contiguous
         # columns): its wave-uniform W offset and its 32-row pair's scale dword
@@ -139,12 +137,12 @@ def down_task_emitter(
             K,
             group,
             addresses,
-            a_packet,
+            a_rsrc,
             a_offsets,
             scale_a_rsrc,
             sa_offsets,
             a2_rows,
-            b_packet,
+            b_rsrc,
             sb_rsrc,
             fd2_voffsets,
             w_soffsets,

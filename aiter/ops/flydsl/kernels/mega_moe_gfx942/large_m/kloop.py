@@ -114,12 +114,12 @@ def k_loop(
     K,
     group,
     addresses,
-    a_packet,
+    a_rsrc,
     a_offsets,
     scale_a_rsrc,
     sa_offsets,
     rows_cap,
-    b_packet,
+    b_rsrc,
     sb_rsrc,
     fd2_voffsets,
     w_soffsets,
@@ -128,8 +128,8 @@ def k_loop(
     rows,
 ):
     """The K loop of one task -> (accum, finish). ``group`` / ``addresses``: the
-    thread's wave group and ``lds_addresses``; ``a_packet`` / ``b_packet``: BufferTensor
-    packets of A (16 B) and fd2 W (8 B); ``a_offsets``: the voffsets of this thread's
+    thread's wave group and ``lds_addresses``; ``a_rsrc`` / ``b_rsrc``: A (16 B packets)
+    and fd2 W (8 B packets); ``a_offsets``: the voffsets of this thread's
     four A rows (out of range for padding); ``sa_offsets``: of its M slices' A scales;
     ``sb_rsrc``: the W scales; ``w_soffsets`` / ``s_soffsets`` / ``b_parity``: B packet
     q's W and scale offsets and parity; ``rows``: the block's valid rows. Once
@@ -145,13 +145,11 @@ def k_loop(
         return lds_view(lds, b_read[half_k] + (B_BASE + n_slice * PACKET_DWORDS)).load()
 
     def load_a(k_block, packet):
-        return a_packet.load(
-            voffset_bytes=a_offsets[packet], soffset_bytes=k_block * TILE_K
-        )
+        return Vec(raw_load(T.i32x4, a_rsrc, a_offsets[packet], k_block * TILE_K))
 
     def load_b(k_block, packet):
         return load_fd2(
-            b_packet,
+            b_rsrc,
             sb_rsrc,
             fd2_voffsets,
             (w_soffsets[packet], s_soffsets[packet]),

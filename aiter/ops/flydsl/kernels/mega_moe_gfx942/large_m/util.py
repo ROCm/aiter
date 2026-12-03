@@ -4,98 +4,12 @@
 """Device helpers of large_M's GEMM tasks and the loader of a8w4's fd2 W."""
 
 import flydsl.expr as fx
-
-# IR types and the dialect of BufferTensor.load's raw buffer load (it says why it is raw).
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import rocdl
 from flydsl.expr import range_constexpr
-
-# As fx.Tensor's own __getitem__ / load: the IR source locations of BufferTensor's.
-from flydsl.expr.meta import dsl_loc_tracing
-from flydsl.expr.rocdl.enum import TargetAddressSpace
-from flydsl.expr.typing import T, is_target_address_space
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..cvt import _channel_factor, _fp4x8_to_fp8x8_fast, _fp8_lut_predelta, _perm_u32
 from ..mem import _load_i32, _rsrc_of, raw_load
-
-
-def _offset_i32(value):
-    """An i32 SSA value or a 32-bit compile-time int as is; truncation and unit conversion come before."""
-    if isinstance(value, (fx.Int32, fx.Uint32)):
-        return value.ir_value()
-    if (
-        isinstance(value, ir.Value)
-        and isinstance(value.type, ir.IntegerType)
-        and value.type.width == 32
-    ):
-        return value
-    if (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and -(1 << 31) <= value < (1 << 32)
-    ):
-        return fx.Uint32(value & 0xFFFFFFFF).ir_value()
-    raise TypeError("offset: expected a precomputed 32-bit SSA value or 32-bit int")
-
-
-class BufferTensor(fx.Tensor):
-    """Buffer tensor whose load is one raw buffer load; keeps no extra dynamic Python fields."""
-
-    @dsl_loc_tracing
-    def __getitem__(self, coord):
-        result = super().__getitem__(coord)
-        return type(self)(result) if isinstance(result, fx.Tensor) else result
-
-    def _packet_bits(self):
-        if not is_target_address_space(
-            self.address_space, TargetAddressSpace.BufferDesc
-        ):
-            raise TypeError("explicit buffer loads need a BufferDesc tensor")
-        if (
-            not self.layout.is_static
-            or fx.rank(self.layout) != 1
-            or self.stride.to_py_value() not in (1, (1,))
-        ):
-            raise ValueError(
-                "explicit buffer loads take a static contiguous 1-D packet"
-            )
-        bits = fx.size(self).to_py_value() * self.dtype.width
-        if bits not in (32, 64, 128):
-            raise ValueError(
-                "packets are 32/64/128 bits; issue 16 B + 8 B as two loads"
-            )
-        return bits
-
-    @dsl_loc_tracing
-    def load(self, *, voffset_bytes=None, soffset_bytes=0, aux=0):
-        if voffset_bytes is None:
-            if not isinstance(soffset_bytes, int) or soffset_bytes != 0 or aux != 0:
-                raise ValueError("an explicit soffset / aux needs voffset_bytes too")
-            return super().load()
-        bits = self._packet_bits()
-        if not isinstance(aux, int):
-            raise TypeError("aux: expected a compile-time int")
-        resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(self))
-        # Raw buffer load (see mem.raw_load).
-        result = rocdl.RawPtrBufferLoadOp(
-            ir.VectorType.get([bits // 32], fx.Uint32.ir_type),
-            resource,
-            _offset_i32(voffset_bytes),
-            _offset_i32(soffset_bytes),
-            aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
-        ).result
-        return Vec(result).bitcast(self.dtype)
-
-
-def packet_view(ptr, count, rows, row_bytes):
-    """BufferTensor packets of ``count`` i32 over ``rows * row_bytes`` B at ``ptr``."""
-    tensor = fx.rocdl.make_buffer_tensor(
-        fx.make_view(ptr, fx.make_layout(1, 1)),
-        max_size=False,
-        num_records_bytes=rows * row_bytes,
-    )
-    return BufferTensor(fx.make_view(fx.get_iter(tensor), fx.make_layout(count, 1)))
 
 
 def pack_bf16x2_rne(values):
@@ -143,15 +57,11 @@ def fd2_lane_offsets(wave, lane):
     return unit_lane * 16 + lane // 16 % 2 * 8, unit_lane * 4
 
 
-def load_fd2(w_packet, scale_rsrc, voffsets, soffsets, k_block):
+def load_fd2(w_rsrc, scale_rsrc, voffsets, soffsets, k_block):
     """[w0, w1, scale dword, scale dword] of a packet in K block ``k_block``; soffsets:
     its wave-uniform (weights, scales) byte offsets."""
-    w = Vec(
-        w_packet.load(
-            voffset_bytes=voffsets[0],
-            soffset_bytes=k_block * FD2_CHUNK_BYTES + soffsets[0],
-        )
-    )
+    w_soffset = k_block * FD2_CHUNK_BYTES + soffsets[0]
+    w = Vec(raw_load(T.i32x2, w_rsrc, voffsets[0], w_soffset))
     s = fx.Int32(
         raw_load(T.i32, scale_rsrc, voffsets[1], (k_block >> 1) * 256 + soffsets[1])
     )

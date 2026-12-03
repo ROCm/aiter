@@ -83,7 +83,7 @@ def raw_load(ty, rsrc, voffset, soffset=0):
     """``ty`` at byte offset voffset (per lane) + soffset (wave uniform) of the buffer
     resource ``rsrc``; a lane whose offset is past the resource's range reads 0."""
     # Raw buffer load: FlyDSL 0.5.3's BufferCopy atoms take a run-time offset and a
-    # soffset (in elements), but in BufferTensor.load they cost large_M's mega kernel 5
+    # soffset (in elements), but for its A / W packets they cost large_M's mega kernel 5
     # more SGPR spills (a8w4: 55 -> 60, gfx942 ISA).
     return fx.rocdl.raw_ptr_buffer_load(
         ty, rsrc, fx.Int32(voffset).ir_value(), fx.Int32(soffset).ir_value(), None
