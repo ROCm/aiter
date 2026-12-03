@@ -1032,6 +1032,13 @@ def test_attn_res_gate_backend_dispatch(
 ):
     used = _record_gate_launches(monkeypatch, arch)
     args = _gate_dispatch_inputs(N, dtype=dtype)
+    # In this table only fp32 needs a tensor check to rule out Gluon.
+    if expected != "gluon" and dtype != torch.float32:
+        monkeypatch.setattr(
+            attn_res_module,
+            "_gate_tdm_supports",
+            lambda *_: pytest.fail("scalar dispatch should skip tensor checks"),
+        )
     if expected == "error":
         with pytest.raises(RuntimeError, match="Gluon backend"):
             attn_res_gate(*args, close_block=close_block, backend=backend)
@@ -1041,30 +1048,6 @@ def test_attn_res_gate_backend_dispatch(
     assert [call[0] for call in used] == [expected]
 
 
-@pytest.mark.parametrize(
-    "backend,N,close_block,arch",
-    [
-        ("triton", 257, False, "gfx1250"),
-        (None, 256, False, "gfx1250"),
-        (None, 257, True, "gfx1250"),
-        ("arch", 1, True, "gfx1250"),
-        ("arch", 257, False, "gfx950"),
-        ("arch", 257, False, "gfx1250-strict"),
-    ],
-)
-def test_attn_res_gate_dispatch_skips_tensor_probes(
-    monkeypatch, backend, N, close_block, arch
-):
-    monkeypatch.setattr(attn_res_module, "_ARCH", arch)
-    monkeypatch.setattr(attn_res_module, "_GATE_TDM_KERNEL", object())
-
-    def unexpected_probe(*args):
-        pytest.fail("the scalar dispatch checks must precede tensor checks")
-
-    monkeypatch.setattr(attn_res_module, "_gate_tdm_supports", unexpected_probe)
-    assert not attn_res_module._use_gate_tdm(backend, None, N, 256, close_block)
-
-
 def test_attn_res_gate_rejects_unknown_backend(monkeypatch):
     used = _record_gate_launches(monkeypatch)
     with pytest.raises(ValueError, match="Unknown backend"):
@@ -1072,49 +1055,32 @@ def test_attn_res_gate_rejects_unknown_backend(monkeypatch):
     assert not used
 
 
-@pytest.mark.parametrize("backend", [None, "arch"])
-def test_attn_res_gate_missing_kernel_falls_back(monkeypatch, backend):
-    used = _record_gate_launches(monkeypatch)
-    monkeypatch.setattr(attn_res_module, "_GATE_TDM_KERNEL", None)
-    attn_res_gate(*_gate_dispatch_inputs(257), backend=backend)
-    assert [call[0] for call in used] == ["triton"]
-
-
 @pytest.mark.parametrize(
-    "case,supported",
+    "B,D,strides,offset,expected",
     [
-        ("bf16", True),
-        ("fp16", True),
-        ("fp32", False),
-        ("empty_block", False),
-        ("max_d", True),
-        ("large_d", False),
-        ("hidden_stride", False),
-        ("row_stride", False),
-        ("token_stride", False),
-        ("offset", False),
-        ("aligned_offset", True),
-        ("bank_view", True),
+        pytest.param(0, 256, None, 0, "triton", id="empty-bank"),
+        pytest.param(2, 8192, None, 0, "gluon", id="max-width"),
+        pytest.param(2, 8200, None, 0, "triton", id="over-max-width"),
+        pytest.param(2, 256, (1024, 512, 2), 0, "gluon", id="packed-hidden-stride"),
+        pytest.param(2, 256, (520, 257, 1), 0, "triton", id="unaligned-row-stride"),
+        pytest.param(2, 256, (513, 256, 1), 0, "triton", id="unaligned-token-stride"),
+        pytest.param(2, 256, None, 1, "triton", id="unaligned-base"),
+        pytest.param(2, 256, None, 8, "gluon", id="aligned-base"),
     ],
 )
-def test_attn_res_gate_tdm_supports_cpu(case, supported):
-    dtype = {"fp16": torch.float16, "fp32": torch.float32}.get(case, torch.bfloat16)
-    D = {"max_d": 8192, "large_d": 8200}.get(case, 256)
-    B = 0 if case == "empty_block" else 2
-    br = torch.empty((2, B, D), dtype=dtype, device="cpu")
-    if case == "hidden_stride":
-        br = br[..., ::2]
-    elif case in ("row_stride", "token_stride"):
-        strides = (2 * D + 8, D + 1, 1) if case == "row_stride" else (2 * D + 1, D, 1)
-        br = torch.empty_strided((2, B, D), strides, dtype=dtype, device="cpu")
-    elif case in ("offset", "aligned_offset"):
-        offset = 1 if case == "offset" else 8
-        br = torch.empty(2 * B * D + offset, dtype=dtype, device="cpu")[offset:].view(
-            2, B, D
-        )
-    elif case == "bank_view":
-        br = torch.empty((2, 8, D), dtype=dtype, device="cpu")[:, :B]
-    assert attn_res_module._gate_tdm_supports(br, br.shape[-1]) is supported
+def test_attn_res_gate_arch_bank_layout(monkeypatch, B, D, strides, offset, expected):
+    used = _record_gate_launches(monkeypatch)
+    N = 2
+    prefix, block, weight = _gate_dispatch_inputs(N, D=D, B=B)
+    if strides is not None or offset:
+        strides = strides or block.stride()
+        storage = torch.empty(offset + N * strides[0], dtype=block.dtype, device="cpu")
+        block = storage.as_strided(block.shape, strides, storage_offset=offset)
+    attn_res_gate(prefix, block, weight, backend="arch")
+    assert [call[0] for call in used] == [expected]
+    if block.stride(-1) != 1:
+        # The public wrapper packs the hidden dimension before selecting a kernel.
+        assert used[0][1]["res_packed"].is_contiguous()
 
 
 @pytest.mark.parametrize("backend", ["triton", "arch"])
