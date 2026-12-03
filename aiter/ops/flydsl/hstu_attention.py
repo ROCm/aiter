@@ -307,8 +307,12 @@ _FWD_PP_TILES_256 = {**_FWD_PP_TILES, "block_m": 256}
 #   causal, d=64, W <= 256:      0.62-0.98x
 #   causal, d=64, W >= 512:      0.73-0.98x at N <= 2048, 1.04-1.47x from 4096
 #   contextual prefix, d=64:     0.64-1.09x
-#   non-causal, d=64:            0.92-1.22x
 # (the few exceptions are 1.11-1.15x at B=16 and N <= 2048).
+# Non-causal (H 4, B 16-1024, N 1024-16384):
+#   d=128, any mask:             1.52-2.93x everywhere
+#   d=64, no window:             0.75-1.00x at N <= 2048, 1.01-1.19x from 4096
+#   d=64, contextual prefix:     0.73-1.00x to N=4096, 0.95-1.12x from 8192
+#   d=64, W=100 or 512:          0.68-1.01x
 _FWD_PP_MIN_SEQ_LEN_D64 = 4096
 _FWD_PP_MIN_WINDOW_D64 = 512
 
@@ -329,12 +333,14 @@ def _fwd_pp_preferred(
     contextual_seq_len: int,
 ) -> bool:
     """Whether the ping-pong is faster here, absent a tuned row."""
-    if not causal or contextual_seq_len > 0:
-        return False
     if head_dim != 64:
-        return True
-    if max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64:
+        # A causal contextual prefix is untuned at d=128; non-causal wins on
+        # every mask.
+        return not causal or contextual_seq_len == 0
+    if contextual_seq_len > 0 or max_seq_len < _FWD_PP_MIN_SEQ_LEN_D64:
         return False
+    if not causal:
+        return max_attn_len == 0
     return max_attn_len == 0 or max_attn_len >= _FWD_PP_MIN_WINDOW_D64
 
 

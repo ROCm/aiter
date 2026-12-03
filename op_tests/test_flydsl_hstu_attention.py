@@ -619,7 +619,13 @@ _DEFAULT_DISPATCH = [
     (128, 1024, True, 0, 0, (256, 32)),  # head_dim 128 wins at any length
     (128, 1024, True, 64, 0, (256, 32)),
     (64, 4096, True, 0, 64, None),  # contextual prefix
-    (64, 4096, False, 0, 0, None),  # non-causal
+    (128, 1024, True, 0, 64, None),  # causal contextual prefix is untuned at d=128
+    (64, 4096, False, 0, 0, (512, 32)),  # non-causal
+    (64, 2048, False, 0, 0, None),  # non-causal, too short
+    (64, 4096, False, 512, 0, None),  # non-causal + window
+    (64, 4096, False, 0, 64, None),  # non-causal + contextual prefix
+    (128, 1024, False, 64, 0, (256, 32)),  # non-causal wins on every d=128 mask
+    (128, 1024, False, 0, 64, (256, 32)),
 ]
 
 
