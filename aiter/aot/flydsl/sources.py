@@ -83,6 +83,7 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_GFX942_FP8_BLOCKSCALE_MOE = ("kernels/moe_a8w8_blockscale_gfx942",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
@@ -235,6 +236,18 @@ AOT_CACHES = {
     "moe_gfx942_quant_per_tensor": {
         "sources": _GFX942_MOE,
         "env": _GFX942_MOE_ENV,
+    },
+    "moe_gfx942_fp8_blockscale_gateup": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_down": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_route_counts": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_zero_rows": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
     },
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,

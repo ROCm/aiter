@@ -841,6 +841,48 @@ tables (232 jobs) writes 87, 21 and 21 `.o`. A second run writes nothing,
 The other kernels of these rows (the route maps, the contiguous prefix sums,
 the token multi-destination quant, the scatter copies) still trace.
 
+### 5.9 gfx942: FP8 block-scale whole MoE
+
+The `flydsl_gfx942_fp8_blockscale` backend
+(`fused_moe_fp8_blockscale_gfx942.py`) launches four kernels, each through a
+cache of its own. The caches are created in the kernel files
+(`kernels/moe_a8w8_blockscale_gfx942/`), on the factories the launches already
+called, and the launches pass `.lazy(...)`:
+
+| Cache | Factory | Key |
+|---|---|---|
+| `moe_gfx942_fp8_blockscale_gateup` | `compile_moe_gateup_a8w8_blockscale_gfx942_lds` | `(inter_dim, hidden_dim, topk, num_experts)` |
+| `moe_gfx942_fp8_blockscale_down` | `compile_moe_down_a8w8_blockscale_gfx942_lds` | `(hidden_dim, inter_dim, topk, num_experts, single_store)` |
+| `moe_gfx942_fp8_blockscale_route_counts` | `compile_moe_route_counts` | `(topk,)` |
+| `moe_gfx942_fp8_blockscale_zero_rows` | `compile_moe_zero_rows` | `(hidden_dim, bounded)` |
+
+The launchers take no constexpr: the token count, the block count and the
+BM128 K-loop trip count are `Int32` launch arguments, so `baked` is empty and
+an entry serves every token count. `specialization_key` stays the device,
+which keys the launcher in memory only. All four declare the kernel directory
+as their source; no file in it reads a variable.
+
+`aiter.aot.flydsl.moe` replays the backend's tuned rows
+(`impl__flydsl_gfx942_fp8_blockscale__<mode>`) with per-128x128 FP8 weights,
+`shuffle_weight` (16, 16) with FP32 `[E, N/128, K/128]` scales, the
+`QuantType.per_1x128` recipe `_caller_inputs` gained for them. Before, every
+such row failed the replay.
+
+Validated on gfx942 (MI300X, FlyDSL 0.5.3):
+
+- The replay of the 12 rows of `a8w8_blockscale_tuned_fmoe_ep8_gfx942.csv`
+  (48 jobs) writes 4, 6, 4 and 6 `.o`; a second run writes nothing.
+- `fused_moe` on these rows' shapes and token counts, with and without
+  `num_local_tokens`, loads all 20 entries and logs no missing one. With an
+  empty cache directory the same calls log the same 20 keys as missing.
+  Under `verify` they pass. With one local route per token (EP routing, so
+  no two BF16 atomics meet), the outputs are bitwise equal to mode `0`.
+- The 15 calls take 9 s in a fresh process with the entries, 50 s on the
+  JIT path with FlyDSL's own cache warm, and 107 s with neither.
+- `op_tests/test_moe_blockscale.py` passes under `verify` on that directory.
+  Its two shapes of the table load their entries; the others take the JIT
+  path, with one error per key.
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:
@@ -945,12 +987,14 @@ path's). Issue 4 is in the JIT path and remains.
   as a batched mxfp8 GEMM that falls back to its heuristic config, has no
   entry: it traces on the JIT path in every process, with one error per key;
   tuning the shape adds it to the prebuild.
-- No replay prebuilds the gfx942 whole-MoE launchers (`moe_gfx942_gemm`,
-  `moe_gfx942_sorted_sum`, `moe_gfx942_absmax`, `moe_gfx942_quant_per_tensor`):
-  `aiter.aot.flydsl.moe` builds only the 2-stage ones for gfx942. Until one
-  does, they take the JIT path.
+- The gfx942 whole-MoE launchers (`moe_gfx942_gemm`,
+  `moe_gfx942_sorted_sum`, `moe_gfx942_absmax`, `moe_gfx942_quant_per_tensor`
+  and the `moe_gfx942_fp8_blockscale_*` caches of §5.9) are prebuilt for the
+  shapes of their tuned rows (`impl__flydsl_*`), which `aiter.aot.flydsl.moe`
+  replays. Any other shape takes the JIT path.
 - Only the launchers in §5 are converted: those of the AOT replays on gfx942
-  and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
+  and gfx950 (GEMMs, 2-stage MoE, the gfx942 whole MoE, the paged-attention
+  planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
   intranode MegaMoE), and the GEMMs and three grouped-MoE kernels of gfx1250
   (§5.8). Other FlyDSL kernels, e.g. the rest of the gfx1250 MoE, the

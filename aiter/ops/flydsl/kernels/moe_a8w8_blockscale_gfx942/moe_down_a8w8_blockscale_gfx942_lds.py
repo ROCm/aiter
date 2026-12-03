@@ -31,6 +31,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .helpers import (
@@ -90,6 +92,7 @@ def validate_parameters(
         raise ValueError("buffer byte extents too large: " + ", ".join(over))
 
 
+@aot_factory("moe_gfx942_fp8_blockscale_down")
 @functools.cache
 def compile_moe_down_a8w8_blockscale_gfx942_lds(
     hidden_dim, inter_dim, topk, num_experts, single_store=False
@@ -711,6 +714,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
     return launch_down
 
 
+@aot_factory("moe_gfx942_fp8_blockscale_route_counts")
 @functools.cache
 def compile_moe_route_counts(topk):
     """counts[token] += 1 for every valid sorted ID (counts zeroed by the caller): local routes per token."""
@@ -761,7 +765,7 @@ def moe_route_counts(
     """counts [tokens] int32 = number of local routes of each token (refilled); block_m: rows per sorted block."""
     counts.zero_()
     _run_compiled(
-        compile_moe_route_counts(topk),
+        compile_moe_route_counts.lazy(topk),
         ptr_arg(sorted_ids, fx.Int32),
         ptr_arg(num_valid_ids, fx.Int32),
         ptr_arg(counts, fx.Int32),
@@ -773,6 +777,7 @@ def moe_route_counts(
     return counts
 
 
+@aot_factory("moe_gfx942_fp8_blockscale_zero_rows")
 @functools.cache
 def compile_moe_zero_rows(hidden_dim, bounded=False):
     """out[token] = 0 unless counts[token] == 1 (those rows are stored by the single_store Down kernel).
@@ -834,7 +839,7 @@ def moe_zero_rows(out, counts, num_rows=None):
     num_rows: optional device int32 tensor; rows from num_rows[0] on are left untouched.
     """
     _run_compiled(
-        compile_moe_zero_rows(out.shape[1], num_rows is not None),
+        compile_moe_zero_rows.lazy(out.shape[1], num_rows is not None),
         ptr_arg(counts, fx.Int32),
         ptr_arg(out, fx.Int32),
         ptr_arg(counts if num_rows is None else num_rows, fx.Int32),
@@ -893,11 +898,10 @@ def moe_down_a8w8_blockscale_gfx942_lds(
         or route_counts.shape == (tokens,)
         and route_counts.dtype == torch.int32
     )
-    launch_down = compile_moe_down_a8w8_blockscale_gfx942_lds(
-        hidden_dim, inter_dim, topk, num_experts, bool(single_store)
-    )
     _run_compiled(
-        launch_down,
+        compile_moe_down_a8w8_blockscale_gfx942_lds.lazy(
+            hidden_dim, inter_dim, topk, num_experts, bool(single_store)
+        ),
         ptr_arg(a2, fx.Int32),
         ptr_arg(w2, fx.Int32),
         ptr_arg(out, fx.Int32),

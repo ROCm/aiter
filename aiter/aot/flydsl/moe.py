@@ -386,6 +386,12 @@ def _caller_inputs(job: dict) -> dict:
         else:
             w1_scale = empty(experts, 1, dtype=dtypes.fp32)
             w2_scale = empty(experts, 1, dtype=dtypes.fp32)
+    elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
+        # FP32 128x128 block scales [E, N / 128, K / 128].
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = empty(experts, w1_rows // 128, model_dim // 128, dtype=dtypes.fp32)
+        w2_scale = empty(experts, model_dim // 128, inter_dim // 128, dtype=dtypes.fp32)
     elif (
         q_type == QuantType.No and q_dtype_a == dtypes.bf16 and q_dtype_w == dtypes.bf16
     ):

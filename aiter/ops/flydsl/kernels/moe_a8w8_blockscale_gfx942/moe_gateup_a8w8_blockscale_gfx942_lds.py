@@ -43,6 +43,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .helpers import (
@@ -99,6 +101,7 @@ def _lds_dwords(row, dwordx4_chunk):
     return row * (TILE_K // 4) + ((row ^ dwordx4_chunk) & 7) * 4
 
 
+@aot_factory("moe_gfx942_fp8_blockscale_gateup")
 @functools.cache
 def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
     inter_dim, hidden_dim, topk, num_experts
@@ -784,11 +787,10 @@ def moe_gateup_a8w8_blockscale_gfx942_lds(
     ), "FP8 output too large for one buffer descriptor"
     validate_parameters(tokens, inter_dim, hidden_dim, topk, num_experts)
     assert sorted_ids.numel() >= capacity
-    launch_gateup = compile_moe_gateup_a8w8_blockscale_gfx942_lds(
-        inter_dim, hidden_dim, topk, num_experts
-    )
     _run_compiled(
-        launch_gateup,
+        compile_moe_gateup_a8w8_blockscale_gfx942_lds.lazy(
+            inter_dim, hidden_dim, topk, num_experts
+        ),
         ptr_arg(a, fx.Int32),
         ptr_arg(w1, fx.Int32),
         ptr_arg(out, fx.Int32),
