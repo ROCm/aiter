@@ -23,10 +23,11 @@ trailing vector. A fused stage-1 tensor ``[token, topk, inter]`` is therefore
 one row per route; collapsing only the leading dimension would score a whole
 token and leave a kernel that drops one route of every token under the gate.
 
-Rows whose reference is exactly zero are skipped. Padding rows in the sorted
-MoE layout are all-zero by construction, and a normalised metric on an
-all-zero reference is meaningless rather than wrong. Any nonzero row is scored,
-however small, so a defect in a low-magnitude row is not skipped.
+Every row passed in is scored. Dropping padding is the caller's job, because
+only the layout knows which rows are padding: the sorted stage-1 reference
+marks them NaN, and a real route that quantizes to all zeros is still a row
+to check. A row that is zero in both tensors scores 0; a zero reference row
+with nonzero output scores 1.
 """
 
 import os
@@ -72,27 +73,26 @@ def as_rows(t):
 
 
 def worst_row_cos_diff(x, y):
-    """Largest per-row ``cos_diff`` over rows whose reference is nonzero.
+    """Largest per-row ``cos_diff`` over every row.
 
-    ``x`` and ``y`` are 2-D float64 ``[rows, cols]``. Returns 0.0 when every
-    reference row is zero.
+    ``x`` and ``y`` are 2-D float64 ``[rows, cols]`` with padding already
+    removed. A row that is zero in both scores 0, and 0 rows score 0.0.
 
     The score is scale-invariant, so the denominator carries no absolute
     floor: a fixed one would stop a small row from scoring 0 against itself
-    (a row of 1e-8 over 32 columns scored 0.9936). Rows with a nonzero
-    reference element already have a positive denominator; the clamp is the
-    smallest normal number, only so a row that underflows cannot divide by 0.
+    (a row of 1e-8 over 32 columns scored 0.9936). The clamp is the smallest
+    normal number, only so a row that underflows cannot divide by 0.
     """
-    live = (x != 0).any(dim=1)
-    if not bool(live.any()):
+    if x.shape[0] == 0:
         return 0.0
-
-    x, y = x[live], y[live]
     num = 2.0 * (x * y).sum(dim=1)
     den = torch.clamp(
         (x * x).sum(dim=1) + (y * y).sum(dim=1), min=torch.finfo(x.dtype).tiny
     )
-    return float((1.0 - num / den).max().item())
+    score = 1.0 - num / den
+    both_zero = (x == 0).all(dim=1) & (y == 0).all(dim=1)
+    score = torch.where(both_zero, torch.zeros_like(score), score)
+    return float(score.max().item())
 
 
 def combined_cos_diff(x_rows, y_rows, whole_tensor):
