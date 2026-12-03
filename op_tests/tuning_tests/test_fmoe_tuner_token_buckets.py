@@ -28,6 +28,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "aiter/fused_moe.py"
+MOE_SHAPES = ROOT / "aiter/moev2/shapes.py"
 GROUPED_RUNTIME = ROOT / "aiter/ops/flydsl/grouped_moe_gfx1250.py"
 DP_SHARED = ROOT / "aiter/fused_moe_dp_shared_expert.py"
 BASE_TUNER = ROOT / "aiter/utility/base_tuner.py"
@@ -319,7 +320,7 @@ class TestFmoeTunerTokenBuckets(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.runtime_bucket = staticmethod(
-            _bucket(RUNTIME, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
+            _bucket(MOE_SHAPES, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
         )
         cls.grouped_bucket = staticmethod(_grouped_runtime_bucket())
         cls.dp_bucket = staticmethod(_bucket(DP_SHARED, {"nextPow2", "get_padded_M"}))
@@ -400,7 +401,7 @@ class TestFmoeTunerTokenBuckets(unittest.TestCase):
 class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        runtime = _bucket(RUNTIME, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
+        runtime = _bucket(MOE_SHAPES, {"_PADDED_M_TIERS", "nextPow2", "get_padded_M"})
         cls.tuner_class, cls.grouped_class, cls.mxfp4_class = _tuner_classes(
             runtime, _grouped_runtime_bucket()
         )
