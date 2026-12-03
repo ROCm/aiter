@@ -649,8 +649,29 @@ def _load_operand_b(
     return gl.amd.cdna4.async_copy.load_shared_relaxed(b, B_LAYOUT)
 
 
-@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
-def _gemm_a16w16_compute_bound_kernel(
+@gluon.jit
+def _tile_coords(
+    pid, M, N, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, GROUP_SIZE_M: gl.constexpr
+):
+    """Tile (pid_m, pid_n) of program pid: column-major, or grouped by GROUP_SIZE_M tile rows."""
+    num_pid_m = gl.cdiv(M, BLOCK_M)
+    if GROUP_SIZE_M == 0:
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
+    else:
+        num_pid_n = gl.cdiv(N, BLOCK_N)
+        group_size = GROUP_SIZE_M * num_pid_n
+        first_m = (pid // group_size) * GROUP_SIZE_M
+        group_m = min(num_pid_m - first_m, GROUP_SIZE_M)
+        pid_m = first_m + (pid % group_size) % group_m
+        pid_n = (pid % group_size) // group_m
+    return pid_m, pid_n
+
+
+@gluon.jit
+def _compute_bound_tile(
+    pid_m,
+    pid_n,
     a_ptr,
     b_ptr,
     c_ptr,
@@ -687,48 +708,7 @@ def _gemm_a16w16_compute_bound_kernel(
     REGISTER_STORE: gl.constexpr = 0,
     STORE_LAYOUT: gl.constexpr = None,
 ):
-    """Local-load pipelining across K-tiles.
-
-    Manually places load_shared_relaxed for tile i+1 *before* the wmma for
-    tile i so the hardware LDS unit and matrix unit can run in parallel.
-    LLVM fails to schedule this reordering on its own in the bandwidth_bound kernel.
-
-    Requires NUM_BUFFERS >= 2.  With NUM_BUFFERS == 2 the TDM must complete
-    fully before each ds_read batch (async_wait(0)), but the ds_read/wmma
-    overlap is still preserved.  NUM_BUFFERS >= 3 is recommended.
-
-    NUM_CTAS, GROUP_SIZE_M and B2B_WMMA work as in the bandwidth_bound kernel.
-    SHARED_LAYOUT_C is the LDS staging layout of C for the TDM store.
-
-    SLICED_K splits each BLOCK_K stage into num_warps K slices, one per wave, for the whole CTA
-    tile (layouts from create_sliced_k_layouts), so A and B are read from LDS once per CTA; the
-    slice partials are summed through LDS (RED_SMEM, RED_REG) after the K loop.
-    """
-    gl.static_assert(NUM_BUFFERS >= 2, "compute_bound kernel requires NUM_BUFFERS >= 2")
-    if B2B_WMMA:
-        # back-to-back WMMA issue: HW_REG_WAVE_SCHED_MODE bit 2
-        gl.inline_asm_elementwise(
-            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
-            constraints="=v",
-            args=[],
-            dtype=gl.int32,
-            is_pure=False,
-            pack=1,
-        )
-
-    pid = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(M, BLOCK_M)
-    if GROUP_SIZE_M == 0:
-        pid_m = pid % num_pid_m
-        pid_n = pid // num_pid_m
-    else:
-        num_pid_n = gl.cdiv(N, BLOCK_N)
-        group_size = GROUP_SIZE_M * num_pid_n
-        first_m = (pid // group_size) * GROUP_SIZE_M
-        group_m = min(num_pid_m - first_m, GROUP_SIZE_M)
-        pid_m = first_m + (pid % group_size) % group_m
-        pid_n = (pid % group_size) // group_m
-
+    """One BLOCK_M x BLOCK_N tile (pid_m, pid_n in units of the block) of the compute_bound kernel."""
     # Descriptors start at this block's (M, N) offset by biasing the base
     # pointer — subsequent async_loads use [0, 0] and step only along K.
     a_base = a_ptr + pid_m * BLOCK_M * stride_am
@@ -1153,6 +1133,179 @@ def _gemm_a16w16_compute_bound_kernel(
             c_desc, [pid_m * BLOCK_M, pid_n * BLOCK_N], c_buffer
         )
         gl.amd.gfx1250.tdm.async_wait(0)
+
+
+@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
+def _gemm_a16w16_compute_bound_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    LAYOUT: gl.constexpr,
+    SHARED_LAYOUT_A: gl.constexpr,
+    SHARED_LAYOUT_B: gl.constexpr,
+    WMMA_LAYOUT: gl.constexpr,
+    OPERAND_LAYOUT_A: gl.constexpr,
+    OPERAND_LAYOUT_B: gl.constexpr,
+    activation: gl.constexpr,
+    USE_ACTIVATION: gl.constexpr,
+    ADD_BIAS: gl.constexpr,
+    SHARED_LAYOUT_C: gl.constexpr,
+    NUM_CTAS: gl.constexpr = 1,
+    GROUP_SIZE_M: gl.constexpr = 0,
+    B2B_WMMA: gl.constexpr = 0,
+    SLICED_K: gl.constexpr = 0,
+    RED_SMEM: gl.constexpr = None,
+    RED_REG: gl.constexpr = None,
+    REGISTER_STORE: gl.constexpr = 0,
+    STORE_LAYOUT: gl.constexpr = None,
+    TAIL_SPLIT_M: gl.constexpr = 1,
+    TAIL_SPLIT_N: gl.constexpr = 1,
+    NUM_FULL=0,
+    SHARED_LAYOUT_A_TAIL: gl.constexpr = None,
+    SHARED_LAYOUT_B_TAIL: gl.constexpr = None,
+    SHARED_LAYOUT_C_TAIL: gl.constexpr = None,
+):
+    """Local-load pipelining across K-tiles.
+
+    Manually places load_shared_relaxed for tile i+1 *before* the wmma for
+    tile i so the hardware LDS unit and matrix unit can run in parallel.
+    LLVM fails to schedule this reordering on its own in the bandwidth_bound kernel.
+
+    Requires NUM_BUFFERS >= 2.  With NUM_BUFFERS == 2 the TDM must complete
+    fully before each ds_read batch (async_wait(0)), but the ds_read/wmma
+    overlap is still preserved.  NUM_BUFFERS >= 3 is recommended.
+
+    NUM_CTAS, GROUP_SIZE_M and B2B_WMMA work as in the bandwidth_bound kernel.
+    SHARED_LAYOUT_C is the LDS staging layout of C for the TDM store.
+
+    SLICED_K splits each BLOCK_K stage into num_warps K slices, one per wave, for the whole CTA
+    tile (layouts from create_sliced_k_layouts), so A and B are read from LDS once per CTA; the
+    slice partials are summed through LDS (RED_SMEM, RED_REG) after the K loop.
+
+    Split tail (TAIL_SPLIT_M x TAIL_SPLIT_N > 1): programs below NUM_FULL (a whole number of waves
+    of tiles) run BLOCK_M x BLOCK_N tiles; every later tile is split into TAIL_SPLIT_M x
+    TAIL_SPLIT_N sub-tiles, one per program, so the ragged last wave is spread over more CUs.
+    The sub-tiles use the *_TAIL shared layouts (the register layouts do not depend on the tile).
+    """
+    gl.static_assert(NUM_BUFFERS >= 2, "compute_bound kernel requires NUM_BUFFERS >= 2")
+    if B2B_WMMA:
+        # back-to-back WMMA issue: HW_REG_WAVE_SCHED_MODE bit 2
+        gl.inline_asm_elementwise(
+            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
+            constraints="=v",
+            args=[],
+            dtype=gl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    pid = gl.program_id(axis=0)
+    if (TAIL_SPLIT_M * TAIL_SPLIT_N == 1) or (pid < NUM_FULL):
+        pid_m, pid_n = _tile_coords(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
+        _compute_bound_tile(
+            pid_m,
+            pid_n,
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            bias_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            NUM_BUFFERS,
+            LAYOUT,
+            SHARED_LAYOUT_A,
+            SHARED_LAYOUT_B,
+            WMMA_LAYOUT,
+            OPERAND_LAYOUT_A,
+            OPERAND_LAYOUT_B,
+            activation,
+            USE_ACTIVATION,
+            ADD_BIAS,
+            SHARED_LAYOUT_C,
+            NUM_CTAS,
+            GROUP_SIZE_M,
+            B2B_WMMA,
+            SLICED_K,
+            RED_SMEM,
+            RED_REG,
+            REGISTER_STORE,
+            STORE_LAYOUT,
+        )
+    else:
+        SPLIT: gl.constexpr = TAIL_SPLIT_M * TAIL_SPLIT_N
+        SUB_M: gl.constexpr = BLOCK_M // TAIL_SPLIT_M
+        SUB_N: gl.constexpr = BLOCK_N // TAIL_SPLIT_N
+        q = pid - NUM_FULL
+        sub = q % SPLIT
+        pid_m, pid_n = _tile_coords(
+            NUM_FULL + q // SPLIT, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M
+        )
+        sub_m = pid_m * TAIL_SPLIT_M + sub % TAIL_SPLIT_M
+        sub_n = pid_n * TAIL_SPLIT_N + sub // TAIL_SPLIT_M
+        if (sub_m * SUB_M < M) & (sub_n * SUB_N < N):
+            _compute_bound_tile(
+                sub_m,
+                sub_n,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                bias_ptr,
+                M,
+                N,
+                K,
+                stride_am,
+                stride_ak,
+                stride_bk,
+                stride_bn,
+                stride_cm,
+                stride_cn,
+                SUB_M,
+                SUB_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                LAYOUT,
+                SHARED_LAYOUT_A_TAIL,
+                SHARED_LAYOUT_B_TAIL,
+                WMMA_LAYOUT,
+                OPERAND_LAYOUT_A,
+                OPERAND_LAYOUT_B,
+                activation,
+                USE_ACTIVATION,
+                ADD_BIAS,
+                SHARED_LAYOUT_C_TAIL,
+                NUM_CTAS,
+                GROUP_SIZE_M,
+                B2B_WMMA,
+                SLICED_K,
+                RED_SMEM,
+                RED_REG,
+                REGISTER_STORE,
+                STORE_LAYOUT,
+            )
 
 
 @functools.cache
