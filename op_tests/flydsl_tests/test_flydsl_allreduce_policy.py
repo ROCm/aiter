@@ -215,11 +215,9 @@ def test_ladders_are_well_formed(cell):
             assert r.super_tile in legal, (name, r)
             assert r.grid_cap >= 1, (name, r)
             assert r.block in SUPPORTED_BLOCKS, (name, r)
-            # Only a Lamport mesh rung builds with non-default knobs, and
-            # ``prefetch`` only at ST=1.
+            # Only a Lamport mesh rung builds with non-default knobs.
             if r.knobs != P.DEFAULT_MESH_KNOBS:
                 assert name == "mesh" and r.handshake == "lamport", (name, r)
-                assert not r.knobs.prefetch or r.super_tile == 1, (name, r)
             assert r.handshake in P.HANDSHAKES, (name, r)
         # One FlyQuickAllReduce runs one handshake.
         assert len({r.handshake for r in rungs}) == 1, name
@@ -1494,14 +1492,10 @@ def test_mesh_knobs_default_tag_and_string_are_empty():
         "fanout=peer",
         "poll_sleep=2",
         "recv_order=per_source",
-        "prefetch=1",
         "lds_bufs=2",
         "prio=1",
-        "stripe=full;prefetch=1",
-        (
-            "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;"
-            "prefetch=1;lds_bufs=2;prio=2"
-        ),
+        "stripe=full;lds_bufs=2",
+        "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=2",
     ],
 )
 def test_mesh_knobs_parse_round_trip(text):
@@ -1515,8 +1509,8 @@ def test_mesh_knobs_parse_round_trip(text):
 
 
 def test_mesh_knobs_tag_example_and_uniqueness():
-    k = P.MeshKnobs.parse("prefetch=1;stripe=full")
-    assert k.tag() == "_kstripefull_kpre1" and str(k) == "stripe=full;prefetch=1"
+    k = P.MeshKnobs.parse("lds_bufs=2;stripe=full")
+    assert k.tag() == "_kstripefull_klds2" and str(k) == "stripe=full;lds_bufs=2"
     singles = [
         "stripe=full",
         "fanout=sector",
@@ -1524,7 +1518,6 @@ def test_mesh_knobs_tag_example_and_uniqueness():
         "poll_sleep=1",
         "poll_sleep=2",
         "recv_order=per_source",
-        "prefetch=1",
         "lds_bufs=2",
         "prio=1",
         "prio=2",
@@ -1542,7 +1535,7 @@ def test_mesh_knobs_tag_example_and_uniqueness():
         "poll_sleep=3",
         "poll_sleep=x",
         "recv_order=random",
-        "prefetch=2",
+        "prefetch=1",
         "lds_bufs=3",
         "prio=-1",
         "stripe",
@@ -1555,7 +1548,7 @@ def test_mesh_knobs_parse_rejects_bad_input(text):
 
 
 def test_mesh_knobs_constructor_rejects_bad_values():
-    for kw in ({"prefetch": True}, {"prio": 7}, {"stripe": "x"}):
+    for kw in ({"lds_bufs": True}, {"prio": 7}, {"stripe": "x"}):
         with pytest.raises(ValueError):
             P.MeshKnobs(**kw)
 
@@ -1563,7 +1556,6 @@ def test_mesh_knobs_constructor_rejects_bad_values():
 def test_two_shot_rung_knob_combinations():
     base = {"min_bytes": 0, "grid_cap": 64, "block": 256}
     on = P.MeshKnobs.parse("stripe=full;lds_bufs=2")
-    pre = P.MeshKnobs.parse("prefetch=1")
     # Defaults are legal on every handshake and super-tile.
     P.TwoShotRung(**base, super_tile=8, handshake="flag")
     P.TwoShotRung(**base, super_tile=8, handshake="lamport")
@@ -1572,10 +1564,6 @@ def test_two_shot_rung_knob_combinations():
         P.TwoShotRung(**base, super_tile=1, handshake="flag", knobs=on)
     P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
     P.TwoShotRung(**base, super_tile=8, handshake="lamport", knobs=on)
-    # prefetch is ST=1 only.
-    P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=pre)
-    with pytest.raises(ValueError, match="super_tile=1"):
-        P.TwoShotRung(**base, super_tile=2, handshake="lamport", knobs=pre)
     # ``dataclasses.replace`` re-validates, as the host does with the handshake.
     rung = P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
     with pytest.raises(ValueError, match="lamport"):
@@ -1659,7 +1647,6 @@ def test_fused_json_knobs_parse(tmp_path):
     [
         ("nosuch=1", "knobs"),
         ("stripe=wide", "knobs"),
-        ("prefetch=1", "prefetch"),
         (7, "string"),
     ],
 )
@@ -1705,13 +1692,6 @@ def test_fused_rung_knob_rules():
     )
     with pytest.raises(ValueError, match="lamport"):
         P.FusedTwoShotRung(**base, super_tile=1, handshake="flag", knobs=on)
-    with pytest.raises(ValueError, match="prefetch"):
-        P.FusedTwoShotRung(
-            **base,
-            super_tile=1,
-            handshake="lamport",
-            knobs=P.MeshKnobs.parse("prefetch=1"),
-        )
 
 
 @pytest.mark.parametrize("rung_cls", [P.TwoShotRung, P.FusedTwoShotRung])

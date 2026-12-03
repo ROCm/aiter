@@ -14,13 +14,11 @@ import torch
 import torch.distributed as dist
 
 from .allreduce_policy import (
-    DEFAULT_MESH_KNOBS,
     INBOX_MEMORY_MODES,
     MAX_PAYLOAD_BYTES,
     PAYLOAD_ALIGN_BYTES,
     SUPPORTED_ARCHS,
     SUPPORTED_WORLDS,
-    MeshKnobs,
     default_inbox_memory,
     resolve_link,
 )
@@ -720,7 +718,6 @@ def clamp_grid_cap(
     cu_count: int,
     block: int = BLOCK,
     handshake: str = "flag",
-    knobs: MeshKnobs = DEFAULT_MESH_KNOBS,
     codec: str = "int4",
 ) -> int:
     """*requested* workgroups, clamped to the residency the tables predict.
@@ -739,9 +736,8 @@ def clamp_grid_cap(
     * The Lamport build keeps a sub-tile's polled packets live across its
       reduce, so it takes the smallest measurement for the world size, and
       ``_LAMPORT_RESIDENT_WGS_PER_CU`` on INT5, INT6 and FP16.
-    * ``prefetch=1`` carries a tile's atoms across the poll, so it takes
-      one workgroup off. The other knobs stay within the tables; ``lds_bufs=2``
-      is bounded by the host's LDS clamp.
+    * The mesh knobs stay within the tables; ``lds_bufs=2`` is bounded by
+      the host's LDS clamp.
     * A *block* wider than ``BLOCK`` scales the answer down by the wave slots
       it takes. That is a model, not a measurement; the fused host also
       bounds its launches at one workgroup per CU
@@ -765,8 +761,6 @@ def clamp_grid_cap(
         resident = min(for_world)
     if handshake == "lamport":
         resident = min(resident, _LAMPORT_RESIDENT_WGS_PER_CU.get(codec, resident))
-    if handshake == "lamport" and knobs.prefetch:
-        resident = max(1, resident - 1)
     if block > BLOCK:
         resident = max(1, (resident * BLOCK) // int(block))
     return min(int(requested), resident * int(cu_count))

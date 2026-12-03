@@ -22,8 +22,8 @@ sweep ends in a markdown table:
   every kernel the engine's own ``cfgs_for`` says the window selects.
 * ``test_quick_allreduce_knobs`` -- where the mesh ships on the Lamport
   handshake: every ``MeshKnobs`` value singly (``KNOB_COVERAGE``), and one
-  combination with all of them on, at super-tile 1 and 4 (``prefetch`` at 1
-  only). Each must give the default-knob build's output bit for bit, the same on
+  combination with all of them on, at super-tile 1 and 4. 
+  Each must give the default-knob build's output bit for bit, the same on
   every rank, over back-to-back calls with fresh inputs. A cold JIT cache takes
   minutes; raise ``FLYDSL_QR_TIMEOUT`` if a spawn times out compiling.
 * ``test_quick_allreduce_edge_inputs`` -- payloads that land on the group
@@ -472,7 +472,7 @@ LAMPORT_FINEGRAINED_CASES = tuple(
         256,
         333,
         7168,
-        "stripe=full;recv_order=per_source;prefetch=1;lds_bufs=2",
+        "stripe=full;recv_order=per_source;lds_bufs=2",
     ),
 )
 
@@ -508,18 +508,14 @@ KNOB_COVERAGE = (
     "poll_sleep=1",
     "poll_sleep=2",
     "recv_order=per_source",
-    "prefetch=1",
     "lds_bufs=2",
     "prio=1",
     "prio=2",
-    (
-        "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;prefetch=1;"
-        "lds_bufs=2;prio=1"
-    ),
+    "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=1",
 )
 # The knob cases' geometry: a block that gives ``stripe=full`` a wider stripe at
 # every world size, and a small grid so one block owns several tiles (the
-# prefetch carry, the super-tile groups). The payloads are in tokens of
+# super-tile groups). The payloads are in tokens of
 # HIDDEN: 300 is ~75 tiles over 8 blocks, so groups of 4 end on 2 or 1 tiles,
 # odd and even; 77 has a partial last tile; 1 is below the grid, so a
 # super-tile engine falls back to its ST=1 build with the same knobs.
@@ -780,7 +776,6 @@ def _rung_grids(world_size: int, ladder: tuple) -> dict[tuple, int]:
                 cu_count=cu_count,
                 block=rung.block,
                 handshake=rung.handshake,
-                knobs=rung.knobs,
             ),
         )
     return grids
@@ -1295,11 +1290,6 @@ def _knob_rank(
     try:
         for tuning in tunings:
             knobs = MeshKnobs.parse(tuning)
-            if knobs.prefetch and super_tile != 1:
-                # prefetch is ST=1 only; the combination runs without it.
-                knobs = dataclasses.replace(knobs, prefetch=0)
-                if knobs.is_default():
-                    continue
             engines = {}
             for name, kn in (("default", MeshKnobs()), ("knobs", knobs)):
                 engines[name] = _engine(
@@ -2505,8 +2495,6 @@ def test_quick_allreduce_knobs(tp, super_tile):
     The knobs reorder and re-time the same arithmetic (see ``MeshKnobs``): the
     fp16 accumulate order is rank order in every variant, so the result is not
     merely within a tolerance of the default, it is identical to it.
-    ``prefetch`` runs at ``super_tile`` 1 only; the all-on combination then
-    runs without it.
     """
     ranks = _spawn(
         _knob_rank,
@@ -4103,8 +4091,7 @@ def _host_rejects_unsupported_hidden() -> list[str]:
     return fails
 
 
-# The fused mesh's Lamport knobs (``prefetch`` is plain-path only): each
-# non-default value singly, then two combinations.
+# The fused mesh's Lamport knobs: each non-default value singly, then two combinations.
 FUSED_KNOB_COVERAGE = (
     "stripe=full",
     "fanout=sector",
@@ -5164,7 +5151,7 @@ def _knob_rank_fused(
 @benchmark()
 def test_quick_allreduce_rmsnorm_knobs(tp):
     """The Lamport mesh tuning knobs on the fused all-reduce + RMSNorm: every
-    value but ``prefetch`` singly, and two combinations, at hidden 4096 and 7168,
+    value singly, and two combinations, at hidden 4096 and 7168,
     on the production ladder and with ST=1, ST=4 and the low-latency build
     pinned (where the width's block allows it). Each must give the default-knob
     build's ``out`` and ``residual_out`` bit for bit, the same on every rank,

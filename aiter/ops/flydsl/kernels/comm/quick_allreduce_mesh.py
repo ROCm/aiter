@@ -21,8 +21,8 @@ sets the tile (``block * ATOMS * 16 B``), hence how many blocks a payload gets
 and how many flags it costs.
 
 The Lamport build also takes ``knobs`` (``MeshKnobs``): default-off levers on
-the fanout stripe, the poll, the receive order, a next-tile prefetch, the LDS
-staging and the wave priority. The defaults are the kernel as it was, and every
+the fanout stripe, the poll, the receive order, the LDS staging and the wave
+priority. The defaults are the kernel as it was, and every
 other value is bit-identical to it; each lever's argument is at its code.
 
 A rank never round-trips through its own inbox: its reduce-scatter share is
@@ -219,11 +219,7 @@ def make_quick_allreduce_mesh_kernel(
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     lamport = check_handshake(handshake)
     knobs = MeshKnobs.parse(knobs)
-    knobs.check(handshake=handshake, super_tile=super_tile, where="knobs")
-    if knobs.prefetch and fusion != "none":
-        # The fused epilogue's ``prefetch`` result would have to ride the loop
-        # carry too; only the plain build is wired for it.
-        raise ValueError("prefetch=1 needs the plain epilogue (fusion='none')")
+    knobs.check(handshake=handshake, where="knobs")
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
     if world_size not in SUPPORTED_WORLDS:
@@ -942,18 +938,8 @@ def make_quick_allreduce_mesh_kernel(
         # one it is the buffer of the next reduce-scatter round.
         color = _load_color()
 
-        def _lamport_tile_st1(tile, atoms, pre, color, next_tile=None):
-            """One ST=1 Lamport tile: both rounds. Returns the next colour, and
-            the atoms of *next_tile* if one is given.
-
-            ``prefetch`` knob: the next tile's input loads are issued after
-            this tile's reduce-scatter fanout and before its poll, so they
-            ride the poll's wait. They read the input, which nothing in the
-            collective writes, and ``_payload_io`` bounds every load by the
-            live payload, so a *next_tile* past the last one reads zeros that
-            the loop never uses. The next tile's ``pre`` is not taken: only the
-            plain epilogue, whose ``prefetch`` is ``None``, can build this.
-            """
+        def _lamport_tile_st1(tile, atoms, pre, color):
+            """One ST=1 Lamport tile: both rounds. Returns the next colour."""
             ag_buf = _next_buf(color)
             rs_row0 = None  # pack 0 of the tile: the first buffer
             ag_row0 = fx.Int32(pack_rows) if const_expr(lds_bufs == 2) else None
@@ -962,9 +948,6 @@ def make_quick_allreduce_mesh_kernel(
             _pack_join()
             _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
             _rearm_round(color)
-            nxt = None
-            if const_expr(next_tile is not None):
-                nxt = _load_tile_atoms(next_tile)
             polled = _lamport_recv(color, fx.Int32(0))
             acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms), polled)
 
@@ -976,29 +959,14 @@ def make_quick_allreduce_mesh_kernel(
             polled = _lamport_recv(ag_buf, fx.Int32(0))
             gathered = _recv_all_gather(fx.Int32(0), own_ag, polled)
             _finish_tile(tile, gathered, pre)
-            return _next_buf(ag_buf), nxt
+            return _next_buf(ag_buf)
 
-        if const_expr(lamport and super_tile == 1 and knobs.prefetch):
-            # Loop-carried: our colour and the atoms of the tile in flight.
-            state0 = [color, *_load_tile_atoms(bid)]
-            for i, state in range(fx.Int32(0), n_block_tiles, fx.Int32(1), init=state0):
-                # ``init=`` loops index with ``index``, not ``i32``.
-                tile = bid + fx.Int32(i) * n_blocks
-                next_color, nxt = _lamport_tile_st1(
-                    tile,
-                    list(state[1:]),
-                    None,
-                    state[0],
-                    next_tile=tile + n_blocks,
-                )
-                results = yield [next_color, *nxt]
-            color = results[0]
-        elif const_expr(lamport and super_tile == 1):
+        if const_expr(lamport and super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
                 pre = _prefetch(tile)
-                color, _unused = _lamport_tile_st1(tile, atoms, pre, color)
+                color = _lamport_tile_st1(tile, atoms, pre, color)
         elif const_expr(lamport):
             st_i = fx.Int32(super_tile)
             for i in range(fx.Int32(0), n_block_tiles, st_i):

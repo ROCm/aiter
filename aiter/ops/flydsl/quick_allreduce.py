@@ -676,7 +676,6 @@ class FlyQuickAllReduce:
                         cu_count=cu_count,
                         block=b,
                         handshake=handshake,
-                        knobs=kn,
                         **({"codec": rs_codec} if algo.single_codec else {}),
                     )
                     if algo.hierarchical:

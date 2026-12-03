@@ -212,8 +212,6 @@ INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
 #   recv_order   "batch": all packets are polled together, then dequantized.
 #                "per_source": poll and dequantize one source at a time, so the
 #                dequant of early sources overlaps the arrival of later ones.
-#   prefetch     1: the next tile's input atoms are loaded before this tile's
-#                reduce-scatter poll (super_tile 1 only).
 #   lds_bufs     2: the reduce-scatter and all-gather packs stage in separate
 #                LDS buffers, which drops one workgroup join per pack.
 #   prio         ``s_setprio`` level raised around the fanout and the poll.
@@ -222,7 +220,6 @@ MESH_KNOB_VALUES = {
     "fanout": ("policy", "sector", "peer"),
     "poll_sleep": (0, 1, 2),
     "recv_order": ("batch", "per_source"),
-    "prefetch": (0, 1),
     "lds_bufs": (1, 2),
     "prio": (0, 1, 2),
 }
@@ -232,7 +229,6 @@ _KNOB_TAG_KEY = {
     "fanout": "fan",
     "poll_sleep": "slp",
     "recv_order": "ord",
-    "prefetch": "pre",
     "lds_bufs": "lds",
     "prio": "prio",
 }
@@ -252,7 +248,6 @@ class MeshKnobs:
     fanout: str = "policy"
     poll_sleep: int = 0
     recv_order: str = "batch"
-    prefetch: int = 0
     lds_bufs: int = 1
     prio: int = 0
 
@@ -260,7 +255,7 @@ class MeshKnobs:
         for f in dataclasses.fields(self):
             value = getattr(self, f.name)
             legal = MESH_KNOB_VALUES[f.name]
-            # bool is an int: ``prefetch=True`` is not a legal spelling.
+            # bool is an int: ``lds_bufs=True`` is not a legal spelling.
             if isinstance(value, bool) or value not in legal:
                 raise ValueError(
                     f"mesh knob {f.name}: must be one of {legal}, got {value!r}"
@@ -278,7 +273,7 @@ class MeshKnobs:
 
     def tag(self) -> str:
         """Symbol-name suffix: ``""`` at the defaults, else ``_k<key><value>``
-        per non-default field, in field order (``_kstripefull_kpre1``)."""
+        per non-default field, in field order (``_kstripefull_klds2``)."""
         return "".join(
             f"_k{_KNOB_TAG_KEY[k]}{_KNOB_TAG_VALUE.get(v, v)}"
             for k, v in self._non_default()
@@ -289,7 +284,7 @@ class MeshKnobs:
 
     @classmethod
     def parse(cls, text) -> MeshKnobs:
-        """``"stripe=full;prefetch=1"`` -> ``MeshKnobs``. ``""`` / ``None`` are
+        """``"stripe=full;lds_bufs=2"`` -> ``MeshKnobs``. ``""`` / ``None`` are
         the defaults; a ``MeshKnobs`` passes through. An unknown key, a value
         out of range or a repeated key raises."""
         if isinstance(text, cls):
@@ -321,7 +316,7 @@ class MeshKnobs:
             values[key] = raw
         return cls(**values)
 
-    def check(self, *, handshake: str, super_tile: int, where: str = "knobs") -> None:
+    def check(self, *, handshake: str, where: str = "knobs") -> None:
         """Reject a combination the kernel cannot build. The defaults pass on
         every rung."""
         if self.is_default():
@@ -330,10 +325,6 @@ class MeshKnobs:
             raise ValueError(
                 f"{where}: mesh knobs ({self}) need handshake='lamport', got "
                 f"{handshake!r}"
-            )
-        if self.prefetch and super_tile != 1:
-            raise ValueError(
-                f"{where}: prefetch=1 needs super_tile=1, got {super_tile}"
             )
 
 
@@ -471,7 +462,6 @@ class TwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
-            super_tile=self.super_tile,
             where="TwoShotRung.knobs",
         )
 
@@ -575,7 +565,7 @@ class FusedTwoShotRung:
     on ``TwoShotRung``: one of ``HANDSHAKES``, the same on every rung of a
     width's ladder. ``knobs`` are the Lamport mesh tuning knobs (``MeshKnobs``;
     in the JSON file a ``"knobs": "stripe=full;fanout=peer"`` string): every
-    knob but ``prefetch`` works with a fused build, low-latency included. The
+    knob works with a fused build, low-latency included. The
     ring takes only the defaults.
     """
 
@@ -589,13 +579,8 @@ class FusedTwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
-            super_tile=self.super_tile,
             where="FusedTwoShotRung.knobs",
         )
-        if self.knobs.prefetch:
-            # The fused epilogue's prefetch result is not carried across the
-            # loop the knob builds; see ``make_quick_allreduce_mesh_kernel``.
-            raise ValueError("FusedTwoShotRung.knobs: prefetch=1 is a plain-path knob")
 
 
 #: The kernels of the pull schedule, in payload order: the one-shot with read
