@@ -10,6 +10,7 @@ Payload vectors contain four dwords (16 bytes). Address names state bytes or
 dwords; K256 offsets count 256-feature groups, not bytes.
 """
 
+import functools
 import types
 from collections.abc import Callable
 
@@ -18,6 +19,7 @@ import flydsl.expr as fx
 from flydsl.expr import arith, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops, tensor_shim
 from aiter.ops.flydsl.kernels import gemm_common_gfx1250 as gemm_common
 from aiter.ops.flydsl.kernels import (
@@ -59,6 +61,8 @@ def validate_apre_k(feat_dim: int) -> None:
         )
 
 
+@aot_factory("moe_apre_quant")
+@functools.cache
 def build_moe_apre_quant_module(
     feat_dim: int,
     wmma_rep: int,
@@ -215,6 +219,8 @@ def build_moe_apre_quant_module(
     return launch_quant
 
 
+@aot_factory("moe_apre_scatter")
+@functools.cache
 def build_moe_apre_scatter_module(
     feat_dim: int,
     wmma_rep: int,

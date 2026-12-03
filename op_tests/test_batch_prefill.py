@@ -1426,6 +1426,92 @@ def test_batch_prefill_hd256_fp8_page64_asm(
     verify_fp8_output(out_fp8, o_ref, threshold=fp8_threshold)
 
 
+_HD128_BF16_PS128_CASES = [
+    (64, 4, [100], [100], True),
+    (64, 4, [1, 64, 128, 300], [1, 65, 128, 300], True),
+    (64, 4, [257, 512, 700], [400, 1024, 1500], True),
+    (36, 3, [130, 1300], [450, 1300], False),
+]
+
+
+@pytest.mark.parametrize(
+    "num_qo_heads,num_kv_heads,qo_lens,kv_lens,contiguous_kv", _HD128_BF16_PS128_CASES
+)
+def test_batch_prefill_hd128_bf16_page128_asm(
+    num_qo_heads, num_kv_heads, qo_lens, kv_lens, contiguous_kv
+):
+    """LINEAR BF16 hd128 page_size=128 causal asm paged varlen."""
+    if skip_test_if(
+        get_gpu_arch() != "gfx950",
+        "hd128 BF16 page_size=128 asm is gfx950-only",
+    ):
+        return
+    torch.manual_seed(19378)
+    page_size = 128
+    head_dim = 128
+    dtype = torch.bfloat16
+    batch_size = len(qo_lens)
+    qo_lens = torch.tensor(qo_lens, dtype=torch.int32)
+    kv_lens = torch.tensor(kv_lens, dtype=torch.int32)
+    max_qo_len = int(qo_lens.max().item())
+    max_kv_len = int(kv_lens.max().item())
+
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor_for_test(
+        qo_lens, batch_size, max_qo_len, num_qo_heads, head_dim, dtype, -10, 10, False
+    )
+    kv_cache = build_paged_kv_cache(
+        batch_size,
+        max_kv_len,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        kv_lens,
+        -5,
+        5,
+        dtype,
+        use_uniform=False,
+        contiguous_kv=contiguous_kv,
+    )
+    q_indptr_gpu = q_indptr_cpu.to(0)
+    kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+    kv_indices_gpu = kv_cache["kv_indices_cpu"].to(0)
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+    k_cache, v_cache = extract_kv_caches(kv_cache, contiguous_kv)
+    assert k_cache.is_contiguous() == contiguous_kv
+    assert v_cache.is_contiguous() == contiguous_kv
+
+    o_ref = build_reference_output(
+        q,
+        q_indptr_cpu,
+        kv_cache["kv_data_fp32"],
+        kv_cache["kv_indices_cpu"],
+        kv_cache["kv_indptr_cpu"],
+        kv_cache["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        dtype,
+        causal=True,
+        logits_soft_cap=0.0,
+        return_lse=False,
+    )
+
+    out = aiter.mha_batch_prefill_func(
+        q,
+        k_cache,
+        v_cache,
+        q_indptr_gpu,
+        kv_indptr_gpu,
+        kv_indices_gpu,
+        max_qo_len,
+        max_kv_len,
+        causal=True,
+        kv_last_page_lens=kv_last_page_len_gpu,
+    )
+    rtol, atol = get_tolerances(dtype)
+    assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+
+
 @pytest.mark.parametrize("table_layout", ["sglang", "vllm"])
 @pytest.mark.parametrize("input_dtype", ["bf16", "fp8"])
 @pytest.mark.parametrize("batch_size", [1, 3])
@@ -4011,6 +4097,9 @@ if __name__ == "__main__":
 
     for case in _VIRTUAL_SINK_CASES:
         test_batch_prefill_virtual_sink(*case)
+
+    for case in _HD128_BF16_PS128_CASES:
+        test_batch_prefill_hd128_bf16_page128_asm(*case)
 
     for qo_len, with_sink, (causal, window) in itertools.product(
         [1, 4], [False, True], _FULL_ATTENTION_CASES

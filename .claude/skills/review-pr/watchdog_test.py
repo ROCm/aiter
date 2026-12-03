@@ -118,6 +118,18 @@ CASES = [
          (r["polls"] > 1, "stopped watching the moment it saw the box busy"),
      ]),
 
+    # A pool serves one review per registered agent, so a queued job behind a FULL pool is the
+    # normal state the queue gate already quoted an ETA for -- not a dead box.
+    ("stays silent while every lane is busy",
+     {"self_status": QUEUED_FOREVER,
+      "live_runs": [{"id": 220 + i} for i in range(4)],
+      "other_jobs": {220 + i: [{"name": "review", "status": "in_progress"}] for i in range(4)}},
+     lambda r: [
+         (not r["posts"], "paged someone for queueing behind a full pool"),
+         (r["rc"] == 0, "failed the job for queueing behind a full pool"),
+         (any("busy" in m for m in r["notices"]), "did not recognise a full pool as busy"),
+     ]),
+
     # Seeing another review is not a reason to stop watching: the runner can die a minute later,
     # and then this PR sits `queued` with nobody left alive to notice.
     ("alarms when the busy runner dies mid-wait",

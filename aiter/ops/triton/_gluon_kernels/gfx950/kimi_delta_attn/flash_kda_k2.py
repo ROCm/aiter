@@ -173,15 +173,15 @@ def _issue_chunk(
     cc = wi * (2 * C * C)
     if PARTS & 1:
         _cp(s_gt.index(slot), ws_gt, o_t + wi * K, o_t < K)
-        _cp(s_kd.index(slot)._reinterpret(layout=SH_FLAT), ws_kd, ws_off + ck)
+        _cp(s_kd.index(slot).reinterpret(layout=SH_FLAT), ws_kd, ws_off + ck)
     if PARTS & 2:
-        _cp(s_kr.index(slot)._reinterpret(layout=SH_FLAT), ws_kr, ws_off + ck)
+        _cp(s_kr.index(slot).reinterpret(layout=SH_FLAT), ws_kr, ws_off + ck)
         _cp(s_inv.index(slot), ws_inv_mqk, cc_off + cc)
     if PARTS & 4:
         m_v = (o_c_v < (tok_end - t0).to(gl.int32))[:, None]
         _cp(s_v.index(slot), v_input, v_off + (t0 * (H * V)).to(gl.int32), m_v)
         if OUT:
-            _cp(s_qd.index(slot)._reinterpret(layout=SH_FLAT), ws_qd, ws_off + ck)
+            _cp(s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd, ws_off + ck)
             if s_inv.shape[1] == C:  # else inv | Mqk is one [2C, C] tile
                 _cp(s_mqk.index(slot), ws_inv_mqk, cc_off + (cc + C * C))
         if GATE:
@@ -278,7 +278,7 @@ def _rowss_put(o, s_ss):
 @gluon.jit
 def _rowss_get(s_ss, LO: gl.constexpr):
     NW: gl.constexpr = s_ss.shape[0]
-    s_1 = s_ss._reinterpret(layout=SH_1D)
+    s_1 = s_ss.reinterpret(layout=SH_1D)
     ss = s_1.index(0).load(gl.SliceLayout(1, LO))
     for w in gl.static_range(1, NW):
         ss = ss + s_1.index(w).load(gl.SliceLayout(1, LO))
@@ -442,7 +442,7 @@ def _cw_walk(
     s_tail = gl.allocate_shared_memory(out_ty, [CW_NT, C, BW], SH_T)
     s_g = gl.allocate_shared_memory(gate.dtype.element_ty, [3, C, BW], SH_PLAIN)
     s_pp = gl.allocate_shared_memory(gl.int32, [3, 256], SH_1D)
-    s_h = s_kd._reinterpret(gl.float32, [K, BW], SH_PLAIN)
+    s_h = s_kd.reinterpret(gl.float32, [K, BW], SH_PLAIN)
     ws0 = i_h * TOTAL_TILES + chunk_base
     if wid < 4:
         # ---------------- copier waves ----------------
@@ -470,7 +470,7 @@ def _cw_walk(
         own0 = ws0 * 2 + i_w
         prt0 = ws0 * 2 + (1 - i_w)
         xp32 = xp.to(gl.pointer_type(gl.int32), bitcast=True)
-        s_pp64 = s_pp._reinterpret(gl.int64, [3, 128], SH_1D)
+        s_pp64 = s_pp.reinterpret(gl.int64, [3, 128], SH_1D)
         cw = (
             s_tail,
             out,

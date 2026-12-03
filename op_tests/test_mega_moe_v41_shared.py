@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""MegaMoEV2 ``shared_in`` tiles (DeepSeek-V4.1-Flash's FP8 shared expert, v41_shared_expert.py) against the
+dense launches they replace, on one GPU: bit for bit.
+
+Dense (the model's chain): group-32 MXFP8 x -> gemm_a8w8_blockscale on the (16, 16)-preshuffled [gate | up]
+weight -> silu_and_mul(limit 10) -> group-32 MXFP8 -> gemm_a8w8_blockscale on the down weight.
+Tiles: GEMM1 with the K split ``dense_gate_up_ksplit`` reads off the dense tuned table for the row count (the
+split the small-input kernel runs), its activation pair against the dense one, GEMM2 from it (the chain) and from
+the dense activation, each BF16 row against the dense output -- for both tile shapes the kernel picks from.
+
+The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
+GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
+of each boundary, and a few past it.
+"""
+
+import argparse
+import itertools
+
+import flydsl.expr as fx
+import pandas as pd
+import torch
+
+import aiter
+from aiter import dtypes, silu_and_mul
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
+from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+from aiter.ops.shuffle import shuffle_weight
+from aiter.test_common import benchmark, run_perftest
+
+SUPPORTED_GFX = ["gfx950"]
+MODEL_DIM, INTER_DIM, LIMIT = 5120, 2304, 10.0
+ROWS = [
+    1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 47, 48, 49, 63, 64, 65, 79, 80, 81, 96, 100, 111,
+    112, 113, 127, 128, 129, 143, 144, 145, 159, 160, 161, 175, 176, 177, 190, 191, 192, 193, 207, 208, 209, 224,
+    239, 240, 241, 256, 257, 288, 289, 320, 321, 352, 383, 384, 385, 415, 416, 417, 448, 450, 479, 480, 481, 511,
+    512, 1000, 2048, 5001, 16384,
+]  # fmt: skip
+_F8, _E8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
+_launchers = {}
+_weights = {}
+
+
+def shared_weights(device):
+    """Random V4.1-Flash-shaped FP8 shared-expert weights: preshuffled E4M3 [gate | up] and down, 32x32 E8M0."""
+    if device not in _weights:
+        gen = torch.Generator(device=device).manual_seed(0)
+
+        def weight(rows, cols):
+            w = (torch.randn((rows, cols), device=device, generator=gen) * 0.5).to(_F8)
+            s = torch.randint(
+                117,
+                122,
+                (rows // 32, cols // 32),
+                device=device,
+                generator=gen,
+                dtype=torch.uint8,
+            )
+            return shuffle_weight(w, (16, 16)).contiguous(), s.view(_E8)
+
+        _weights[device] = (
+            *weight(2 * INTER_DIM, MODEL_DIM),
+            *weight(MODEL_DIM, INTER_DIM),
+        )
+    return _weights[device]
+
+
+def run_dense(x, gate_up, gate_up_scale, down, down_scale):
+    """The dense chain (the reference): x's MXFP8 pair, the activation's MXFP8 pair and the BF16 output."""
+    x_q, x_scale = per_1x32_mx_quant(x, quant_mode="fp8")
+    gu = gemm_a8w8_blockscale(
+        x_q,
+        gate_up,
+        x_scale.view(_E8),
+        gate_up_scale,
+        dtype=dtypes.bf16,
+        isBpreshuffled=True,
+    )
+    mid = torch.empty((x.shape[0], INTER_DIM), dtype=dtypes.bf16, device=x.device)
+    silu_and_mul(mid, gu, LIMIT)
+    mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+    out = gemm_a8w8_blockscale(
+        mid_q,
+        down,
+        mid_scale.view(_E8),
+        down_scale,
+        dtype=dtypes.bf16,
+        isBpreshuffled=True,
+    )
+    return x_q, x_scale, mid_q, mid_scale, out
+
+
+def _frag_to_rows(q, qs, tiles, bm):
+    """GEMM1's activation (the GEMM2 ring's fragment order) as row-major MXFP8 rows and scales."""
+    kt2, mr = INTER_DIM // 128, bm // 16
+    a = (
+        q.view(tiles, mr, kt2, 2, 4, 16, 16)
+        .permute(0, 1, 5, 2, 3, 4, 6)
+        .reshape(tiles * bm, INTER_DIM)
+    )
+    s = (
+        qs.view(tiles, mr, kt2, 16, 4)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(tiles * bm, INTER_DIM // 32)
+    )
+    return a, s
+
+
+def _rows_to_frag(a, s, tiles, bm):
+    kt2, mr = INTER_DIM // 128, bm // 16
+    pa = torch.zeros((tiles * bm, INTER_DIM), dtype=torch.uint8, device=a.device)
+    ps = torch.zeros((tiles * bm, INTER_DIM // 32), dtype=torch.uint8, device=a.device)
+    pa[: a.shape[0]] = a.view(torch.uint8)
+    ps[: s.shape[0]] = s.view(torch.uint8)
+    q = pa.view(tiles, mr, 16, kt2, 2, 4, 16).permute(0, 1, 3, 4, 5, 2, 6).contiguous()
+    qs = ps.view(tiles, mr, 16, kt2, 4).permute(0, 1, 3, 2, 4).contiguous()
+    return q, qs
+
+
+def run_tile(which, ksplit, tile, tensors, rows):
+    """One standalone shared GEMM (v41_shared_expert.compile_v41_shared_test): ``which`` 1 GEMM1, 2 GEMM2."""
+    bm, g1_cols, g2_cols = tile
+    key = (which, ksplit, tile)
+    if key not in _launchers:
+        _launchers[key] = v41.compile_v41_shared_test(
+            which=which,
+            model_dim=MODEL_DIM,
+            inter_dim=INTER_DIM,
+            ksplit=ksplit,
+            swiglu_limit=LIMIT,
+            bm=bm,
+            g1_cols=g1_cols,
+            g2_cols=g2_cols,
+        )
+    exe, n_units = _launchers[key]
+    tiles = (rows + bm - 1) // bm
+    stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
+    _run_compiled(
+        exe,
+        *[fx.Int64(t.data_ptr()) for t in tensors],
+        fx.Int32(rows),
+        fx.Int32(tiles * n_units),
+        stream,
+    )
+
+
+def _mismatches(a, b):
+    return int(
+        (a.contiguous().view(torch.uint8) != b.contiguous().view(torch.uint8))
+        .sum()
+        .item()
+    )
+
+
+@benchmark()
+def test_v41_shared_tiles(rows, tile):
+    bm = tile[0]
+    device = torch.device("cuda")
+    gate_up, gate_up_scale, down, down_scale = shared_weights(device)
+    gen = torch.Generator(device=device).manual_seed(1000 + rows)
+    x = (torch.randn((rows, MODEL_DIM), device=device, generator=gen) * 2).to(
+        dtypes.bf16
+    )
+    x_q, x_scale, mid_q, mid_scale, ref = run_dense(
+        x, gate_up, gate_up_scale, down, down_scale
+    )
+    ksplit = v41.dense_gate_up_ksplit(rows, MODEL_DIM, INTER_DIM)
+    ret = {"gfx": get_gfx_runtime(), "ksplit": ksplit}
+    if ksplit == 0:
+        # The dense table runs a kernel the tiles do not reproduce here: the kernel runs those calls dense.
+        assert (
+            rows > 512
+        ), f"rows={rows}: the V4.1-Flash tuned table should give the tiles a split"
+        return ret
+    tiles = (rows + bm - 1) // bm
+    q = torch.zeros(tiles * bm * INTER_DIM, dtype=torch.uint8, device=device)
+    qs = torch.zeros(tiles * bm * INTER_DIM // 32, dtype=torch.uint8, device=device)
+    out = torch.zeros((rows, MODEL_DIM), dtype=dtypes.bf16, device=device)
+
+    def chain():
+        run_tile(1, ksplit, tile, (x_q, x_scale, gate_up, gate_up_scale, q, qs), rows)
+        run_tile(2, 1, tile, (q, qs, down, down_scale, out, out), rows)
+        return out
+
+    _, us = run_perftest(chain)
+    out.zero_()
+    chain()
+    act, act_scale = _frag_to_rows(q, qs, tiles, bm)
+    ret["act bad"] = _mismatches(act[:rows], mid_q) + _mismatches(
+        act_scale[:rows], mid_scale
+    )
+    ret["chain bad"] = _mismatches(out, ref)
+    # GEMM2 alone, from the dense activation.
+    fq, fqs = _rows_to_frag(mid_q, mid_scale, tiles, bm)
+    out2 = torch.zeros_like(out)
+    run_tile(2, 1, tile, (fq, fqs, down, down_scale, out2, out2), rows)
+    ret["gemm2 bad"] = _mismatches(out2, ref)
+    ret["tiles us"] = us
+    ret["TB/s"] = (
+        (gate_up.numel() + down.numel() + rows * (MODEL_DIM + INTER_DIM) * 3) / us / 1e6
+    )
+    bad = {k: v for k, v in ret.items() if k.endswith("bad") and v}
+    assert (
+        not bad
+    ), f"rows={rows} tile={tile} ksplit={ksplit}: bytes differ from the dense launches {bad}"
+    return ret
+
+
+def main():
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "v41 shared tiles need gfx950; skipping on %s", get_gfx_runtime()
+        )
+        return
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="MegaMoE V4.1-Flash shared-expert tiles",
+    )
+    parser.add_argument(
+        "-m", "--rows", type=int, nargs="*", default=ROWS, help="row counts"
+    )
+    parser.add_argument(
+        "-t",
+        "--tile",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=list(v41.SHARED_TILES),
+        help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns), e.g. -t 32,64,128",
+    )
+    args = parser.parse_args()
+    df = [
+        test_v41_shared_tiles(rows, tuple(tile))
+        for tile, rows in itertools.product(args.tile, args.rows)
+    ]
+    df = pd.DataFrame(df)
+    aiter.logger.info(
+        "v41 shared tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
+    )
+
+
+if __name__ == "__main__":
+    main()
