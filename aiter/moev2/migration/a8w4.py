@@ -17,9 +17,9 @@ default (legacy's CK ignores the padding), Opus rows with padding, rows with a `
 to its default branches, past which it runs ASM stage 1 under that name, todo 5.17; no
 shipped row wins a lookup with one), and any other tuned row are declined back to the
 legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a gfx1250
-build, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
-AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1`, and
-not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed.
+device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
+AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
+tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
