@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Accuracy and timing tests for the gfx1250 MLA decode kernels written in FlyDSL.
+"""Accuracy and timing tests for the gfx1250 and gfx950 MLA decode kernels
+written in FlyDSL.
 
 Backends:
 
@@ -33,7 +34,9 @@ Modes:
 * ``ps64`` checks and times the FlyDSL PS64 kernel against ASM PS64.
 
 Every mode sweeps the product of its arguments and skips the combinations its
-backends do not support (reported at the end).
+backends do not support (reported at the end). On gfx950 only ``ps1`` runs: the
+PS1 kernel there is FlyDSL JIT (aiter/ops/flydsl/kernels/mla_gfx950/), with no
+code objects, PS64 kernel or context parallelism.
 
 Examples:
 
@@ -73,18 +76,36 @@ torch.set_default_device("cuda")
 # Configuration
 # ---------------------------------------------------------------------------
 
-SUPPORTED_GFX = ("gfx1250",)
+SUPPORTED_GFX = ("gfx1250", "gfx950")
 MODES = ("ps1", "cp", "ps1-asm", "cp-asm", "ps1-vs-asm", "ps64")
+GFX950_MODES = ("ps1",)
 
-SUPPORTED_NUM_Q_HEADS = (16, 32, 64, 96, 128)
-# Query lengths PS1 serves per head count.
-PS1_Q_SEQ_LENS = {
-    16: (1, 2, 3, 4),
-    32: (1, 2, 3, 4),
-    64: (1, 2),
-    96: (1, 2, 3, 4, 6, 8),
-    128: (1,),
+SUPPORTED_NUM_Q_HEADS = (12, 16, 32, 64, 96, 128)
+# Query lengths PS1 serves per head count. gfx950 takes the native head plans of
+# up to 128 query rows per work item (12 heads x 8 is Kimi-K3 target verify).
+PS1_Q_SEQ_LENS_BY_GFX = {
+    "gfx1250": {
+        16: (1, 2, 3, 4),
+        32: (1, 2, 3, 4),
+        64: (1, 2),
+        96: (1, 2, 3, 4, 6, 8),
+        128: (1,),
+    },
+    "gfx950": {
+        12: (1, 2, 4, 8),
+        16: (1, 2, 4, 8),
+        32: (1, 2, 4),
+        64: (1, 2),
+        96: (1,),
+        128: (1,),
+    },
 }
+
+
+def _ps1_q_seq_lens():
+    return PS1_Q_SEQ_LENS_BY_GFX.get(get_gfx(), PS1_Q_SEQ_LENS_BY_GFX["gfx1250"])
+
+
 # Query lengths ps1-vs-asm compares at (those ASM PS64 has kernels for).
 COMPARE_Q_SEQ_LENS = {
     16: (1, 2, 4),
@@ -1222,11 +1243,16 @@ def _require_gfx():
 
 
 def _require_ps1(nhead, q_seq_len):
-    if q_seq_len not in PS1_Q_SEQ_LENS[nhead]:
+    supported = _ps1_q_seq_lens().get(nhead, ())
+    if q_seq_len not in supported:
         raise ValueError(
-            f"PS1 supports q_seq={PS1_Q_SEQ_LENS[nhead]} "
-            f"for nhead={nhead}, got {q_seq_len}"
+            f"PS1 supports q_seq={supported} for nhead={nhead}, got {q_seq_len}"
         )
+
+
+def _require_gfx1250():
+    if get_gfx() != "gfx1250":
+        _skip(f"needs gfx1250 (code objects, PS64 or CP), running on {get_gfx()}")
 
 
 def test_mla_flydsl(
@@ -1241,6 +1267,8 @@ def test_mla_flydsl(
 ):
     """PS1 (``page_size=1``) or FlyDSL PS64 (``page_size=64``) against the reference."""
     _require_gfx()
+    if page_size != 1:
+        _require_gfx1250()
     if page_size == 1:
         _require_ps1(num_q_heads, q_seq_len)
         _test_ps1(batch, ctx_len, num_q_heads, q_seq_len, num_iters, num_warmup, "poc")
@@ -1264,6 +1292,7 @@ def test_mla_flydsl_bf16(
 ):
     """BF16 PS1 (FlyDSL JIT) against the reference."""
     _require_gfx()
+    _require_gfx1250()
     _require_ps1(num_q_heads, q_seq_len)
     _test_ps1(
         batch,
@@ -1277,6 +1306,71 @@ def test_mla_flydsl_bf16(
         varlen_min_ratio,
         dtype="bf16",
     )
+
+
+def test_mla_flydsl_k3_verify(
+    batch=4,
+    ctx_len=2048,
+    varlen=True,
+    varlen_min_ratio=0.25,
+    num_iters=_PERF_NUM_ITERS,
+    num_warmup=_PERF_NUM_WARMUP,
+):
+    """Kimi-K3 target verify on gfx950: 12 heads x 8 query positions per request."""
+    _require_gfx()
+    if get_gfx() != "gfx950":
+        _skip(f"12-head PS1 runs on gfx950, running on {get_gfx()}")
+    _test_ps1(
+        batch, ctx_len, 12, 8, num_iters, num_warmup, "poc", varlen, varlen_min_ratio
+    )
+
+
+def _quantize_q_rows(query):
+    """The gfx950 kernel's BF16 Q quantization: each (token, head) row divided by
+    the power of two 2^e that maps its amax into (224, 448], rounded to FP8."""
+    q = query.float()
+    amax = q.abs().amax(dim=-1, keepdim=True)
+    mantissa, exponent = torch.frexp(amax)  # amax = mantissa * 2^exponent
+    e = exponent - 9 + (mantissa > 0.875).to(exponent.dtype)
+    ones = torch.ones_like(amax)
+    scale = torch.where(amax > 0, torch.ldexp(ones, e), ones)
+    return (q / scale).to(dtypes.fp8).float() * scale
+
+
+def test_mla_flydsl_k3_verify_bf16_q(
+    batch=4,
+    ctx_len=2048,
+    varlen=True,
+    varlen_min_ratio=0.25,
+    num_iters=_PERF_NUM_ITERS,
+    num_warmup=_PERF_NUM_WARMUP,
+):
+    """Kimi-K3 target verify on gfx950 with BF16 Q, as SGLang passes it. The
+    kernel quantizes Q itself, so the reference uses Q quantized the same way."""
+    _require_gfx()
+    if get_gfx() != "gfx950":
+        _skip(f"BF16-Q PS1 with FP8 KV runs on gfx950, running on {get_gfx()}")
+    case = _prepare_case(batch, ctx_len, 8, 12, varlen, varlen_min_ratio, "poc")
+    case["query"] = torch.randn(
+        case["query"].shape, dtype=torch.bfloat16, device=case["query"].device
+    )
+    case["q_scale"] = None
+    _add_ps1_layout(case)
+    reference, reference_lse = _torch_reference(
+        dict(case, query=_quantize_q_rows(case["query"])),
+        SOFTMAX_SCALE,
+        return_lse=True,
+    )
+    output = _decode_output(case)
+
+    def run():
+        return _run_ps1(case, SOFTMAX_SCALE, output, return_lse=True)
+
+    _, us = run_perftest(run, num_iters=num_iters, num_warmup=num_warmup)
+    final_lse = run()
+    err = _check_output("ps1-bf16q", reference, output)
+    _check_lse("ps1-bf16q", reference_lse, final_lse.float())
+    return _row("ps1-bf16q", case, 12, 8, us=us, err=err)
 
 
 def test_ps1_asm_matches_flydsl(
@@ -1293,6 +1387,7 @@ def test_ps1_asm_matches_flydsl(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250()
     _require_ps1(nhead, q_seq_len)
     _test_ps1_asm(
         batch,
@@ -1323,6 +1418,7 @@ def test_cp_asm_matches_flydsl(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250()
     _require_ps1(nhead, q_seq_len)
     _test_cp_asm(
         batch,
@@ -1356,6 +1452,7 @@ def test_ps1_cp_round_robin(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250()
     _require_ps1(nhead, q_seq_len)
     _test_cp(
         batch,
@@ -1384,6 +1481,7 @@ def test_ps1_persistent_vs_asm_ps64(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250()
     if q_seq_len not in COMPARE_Q_SEQ_LENS[nhead]:
         raise ValueError(
             f"ps1-vs-asm supports q_seq={COMPARE_Q_SEQ_LENS[nhead]} "
@@ -1498,11 +1596,11 @@ def _cases(args):
             )
         return cases, skipped
 
-    supported = COMPARE_Q_SEQ_LENS if args.mode == "ps1-vs-asm" else PS1_Q_SEQ_LENS
+    supported = COMPARE_Q_SEQ_LENS if args.mode == "ps1-vs-asm" else _ps1_q_seq_lens()
     for nhead, q_seq_len, batch, ctx_len in itertools.product(
         args.num_heads, args.q_seq_len, args.batch, args.ctx_len
     ):
-        if q_seq_len not in supported[nhead]:
+        if q_seq_len not in supported.get(nhead, ()):
             skipped[f"q_seq={q_seq_len} unsupported at nhead={nhead}"] += 1
             continue
         shape = (batch, ctx_len, nhead, q_seq_len)
@@ -1549,6 +1647,10 @@ def main():
         return
 
     args = _parse_args()
+    if get_gfx() == "gfx950" and args.mode not in GFX950_MODES:
+        raise ValueError(
+            f"--mode {args.mode} runs on gfx1250; gfx950 runs {GFX950_MODES}"
+        )
     cases, skipped = _cases(args)
     rows = [run() for run in cases]
     if skipped:

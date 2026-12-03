@@ -254,6 +254,122 @@ def _run_pagesize1(
     )
 
 
+def _rocm_arch():
+    return str(get_rocm_arch() or "").split(":", 1)[0]
+
+
+def _run_pagesize1_fp8_gfx950(
+    split_data,
+    split_lse,
+    final_output,
+    q,
+    kv_buffer,
+    kv_page_indices,
+    work_indptr,
+    work_info,
+    softmax_scale,
+    q_scale,
+    kv_scale,
+    final_lse,
+    max_seqlen_q,
+    causal,
+    cp_world_size,
+    stream,
+):
+    from .kernels.mla_gfx950.mla_pagesize1_fp8_fp8 import (
+        MAX_ROWS,
+        launch_mla_pagesize1_fp8_fp8,
+    )
+
+    max_seqlen_q = int(max_seqlen_q)
+    total_q, num_q_heads = q.size(0), q.size(1)
+    _require(
+        int(cp_world_size) == 1,
+        f"cp_world_size: gfx950 FlyDSL PS1 takes 1, got {cp_world_size}",
+    )
+    _require(
+        num_q_heads * max_seqlen_q <= MAX_ROWS,
+        f"q: num_q_heads * max_seqlen_q must be at most {MAX_ROWS}, got "
+        f"{num_q_heads} * {max_seqlen_q}",
+    )
+    q_bf16 = q.dtype == torch.bfloat16
+    _require_layout(
+        "q",
+        q,
+        torch.bfloat16 if q_bf16 else torch.float8_e4m3fn,
+        (total_q, num_q_heads, 576),
+    )
+    _require_layout("kv_buffer", kv_buffer, torch.float8_e4m3fn, (None, 1, 1, 576))
+    # Page offsets are 32-bit byte offsets into the KV pool.
+    _require(
+        kv_buffer.size(0) * 576 < 2**32,
+        f"kv_buffer: at most {(2**32 - 1) // 576} pages, got {kv_buffer.size(0)}",
+    )
+    _require_layout("split_data", split_data, torch.float32, (None, num_q_heads, 512))
+    _require_layout(
+        "split_lse", split_lse, torch.float32, (split_data.size(0), num_q_heads)
+    )
+    _require_layout(
+        "final_output", final_output, torch.bfloat16, (total_q, num_q_heads, 512)
+    )
+    _require_layout("kv_page_indices", kv_page_indices, torch.int32)
+    _require_layout("work_indptr", work_indptr, torch.int32)
+    _require_layout("work_info", work_info, torch.int32, (None, 8))
+    # BF16 Q is quantized per row in the kernel, so it takes no q_scale.
+    _require(q_bf16 or q_scale is not None, "q_scale: expected a float32 scalar tensor")
+    _require(kv_scale is not None, "kv_scale: expected a float32 scalar tensor")
+    if final_lse is not None:
+        _require_layout("final_lse", final_lse, torch.float32, (total_q, num_q_heads))
+
+    num_cus = work_indptr.numel() - 1
+    causal = int(bool(causal))
+    write_final_lse = int(final_lse is not None)
+    if stream is None:
+        stream = torch.cuda.current_stream(q.device)
+    _run_compiled(
+        launch_mla_pagesize1_fp8_fp8,
+        ptr_arg(split_data, fx.Float32),
+        ptr_arg(split_lse, fx.Float32),
+        ptr_arg(final_output, fx.BFloat16),
+        (
+            flyc.from_c_void_p(fx.Float32, 0)
+            if final_lse is None
+            else ptr_arg(final_lse, fx.Float32)
+        ),
+        ptr_arg(q, fx.Int8),
+        ptr_arg(kv_buffer, fx.Int8),
+        ptr_arg(kv_page_indices, fx.Int32),
+        ptr_arg(work_indptr, fx.Int32),
+        ptr_arg(work_info, fx.Int32),
+        (
+            flyc.from_c_void_p(fx.Float32, 0)
+            if q_scale is None
+            else ptr_arg(q_scale, fx.Float32)
+        ),
+        ptr_arg(kv_scale, fx.Float32),
+        float(softmax_scale),
+        kv_buffer.size(0),
+        kv_page_indices.numel(),
+        total_q,
+        split_data.size(0),
+        num_q_heads,
+        max_seqlen_q,
+        causal,
+        write_final_lse,
+        int(q_bf16),
+        num_cus,
+        stream,
+        specialization_key=(
+            num_q_heads,
+            max_seqlen_q,
+            causal,
+            write_final_lse,
+            int(q_bf16),
+            num_cus,
+        ),
+    )
+
+
 def flydsl_mla_pagesize1_fp8_fp8(
     split_data,
     split_lse,
@@ -277,6 +393,27 @@ def flydsl_mla_pagesize1_fp8_fp8(
     cp_rank=0,
     stream=None,
 ):
+    if _rocm_arch() == "gfx950":
+        _run_pagesize1_fp8_gfx950(
+            split_data,
+            split_lse,
+            final_output,
+            q,
+            kv_buffer,
+            kv_page_indices,
+            work_indptr,
+            work_info,
+            softmax_scale,
+            q_scale,
+            kv_scale,
+            final_lse,
+            max_seqlen_q,
+            causal,
+            cp_world_size,
+            stream,
+        )
+        return
+
     from .kernels.mla_gfx1250.mla_pagesize1_fp8_fp8 import (
         launch_mla_pagesize1_fp8_fp8,
     )
