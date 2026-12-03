@@ -60,7 +60,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.gfx950.gluon.mla_gluon_split import (
+from aiter.ops.triton._gluon_kernels.gfx950.attention.mla_gluon_split import (
     _mla_gluon_split_metadata_kernel,
 )
 from aiter.ops.triton.utils._triton import arch_info
