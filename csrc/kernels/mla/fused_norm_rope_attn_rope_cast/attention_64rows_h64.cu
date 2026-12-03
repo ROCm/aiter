@@ -107,8 +107,24 @@ run_cached_work_item(FusedNormRopeAttnRopeCastParams args, char* smem, int token
     args.max_ptr               = nullptr;
     args.debug_ptr             = nullptr;
     constexpr int index_offset = WideH64::smem_bytes() + 2 * 68 * sizeof(int);
-    const auto p               = fwd::csr_range<WideH64, false>(args, false, token);
-    const auto e               = fwd::csr_range<WideH64, false>(args, true, token);
+    // Group the independent CSR loads so each replay can read both ranges before clamping.
+    fwd::CsrRange p, e;
+    const int* prefix = args.kv_indptr_prefix;
+    const int* extend = args.kv_indptr_extend;
+    if(prefix && extend)
+    {
+        const int p0 = prefix[token], p1 = prefix[token + 1];
+        const int e0 = extend[token], e1 = extend[token + 1];
+        p.begin = min(args.prefix_capacity, max(0, p0));
+        p.end   = max(p.begin, min(args.prefix_capacity, p1));
+        e.begin = min(args.extend_capacity, max(0, e0));
+        e.end   = max(e.begin, min(args.extend_capacity, e1));
+    }
+    else
+    {
+        p = fwd::csr_range<WideH64, false>(args, false, token);
+        e = fwd::csr_range<WideH64, false>(args, true, token);
+    }
     // Capacities describe the whole graph. Each replay can change the two live CSR ranges.
     if(p.end - p.begin <= 512 && e.end - e.begin <= 128)
     {
