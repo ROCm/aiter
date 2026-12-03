@@ -59,7 +59,10 @@ def compile_moe_gemm2(
             f"128-wide tiles, got N={N}"
         )
     # Only the block-scale Down has a variant for routes Gate/Up already weighted.
-    assert mul_routed_weight or weight_quant_type == "per_1x128"
+    assert mul_routed_weight or (
+        weight_quant_type == "per_1x128" and alg in ("prefill_1x4", "batch1")
+    ), "doweight_stage1 needs a block-scale Down"
+    doweight_stage1 = not mul_routed_weight
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -422,7 +425,8 @@ def compile_moe_gemm2(
         # A pad route (expert -1) runs expert 0 and adds zeros: every wave
         # must reach the barriers.
         is_route = expert_id >= 0
-        topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
+        if const_expr(not doweight_stage1):
+            topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
         expert_id = is_route.select(expert_id, fx.Int32(0))
         arg_p_weight = _make_down_weight_view(p_weight, expert_id)
 
@@ -463,7 +467,9 @@ def compile_moe_gemm2(
             for n in range_constexpr(BLOCK_TILE_SIZE_N // 16):
                 dst = c_lds[None, slot * 16 + n * 4 + quad]
                 part = fx.make_fragment_like(dst)
-                weighted = c_frag[None, 0, n].load() * topk_weight
+                weighted = c_frag[None, 0, n].load()
+                if const_expr(not doweight_stage1):
+                    weighted = weighted * topk_weight
                 # A select, not a zero weight: a pad row may hold NaN.
                 part.store(
                     Vec.from_elements(

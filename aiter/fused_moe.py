@@ -5322,8 +5322,8 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
-        # The gfx942 block-scale prefill kernels have GELU and stage-1
-        # routing-weight variants.
+        # The gfx942 block-scale kernels have GELU and stage-1 routing-weight
+        # variants.
         gfx942_block_scale = (
             kernel_name1.startswith("impl__flydsl_gfx942__")
             and q_type == QuantType.per_1x128

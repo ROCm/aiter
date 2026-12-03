@@ -750,6 +750,9 @@ EDGE_CASES = [
     # 128x128 weight block scales on the batch-1 kernels: two activation groups
     # per Down row, and Gate/Up scale rows that differ between gate and up.
     (1, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False:default:0"),
+    # Their GELU epilogue, at one token and with direct decoding.
+    (1, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False:default:0"),
+    (5, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False_True"),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
     *(
         (
@@ -939,6 +942,24 @@ def main():
     rows = shipped_rows()
     for case in cross_config_cases(rows) + EDGE_CASES:
         check_moe(*case)
+    # doweight_stage1 on the block-scaled batch-1 kernels: Gate/Up applies the
+    # routing weight before the activation and Down adds the routes unweighted.
+    for token, activation, config in (
+        (1, "silu", "16_16_16_False:default:0"),
+        (5, "gelu", "16_16_16_False_True:default:0"),
+    ):
+        check_moe(
+            token,
+            512,
+            256,
+            8,
+            4,
+            "per_1x128",
+            activation,
+            "random",
+            config,
+            doweight_stage1=True,
+        )
     timed = [row for row in rows if not args.batch or row[0] in args.batch]
     summarize("Whole MoE", [test_moe(*row) for row in timed])
 

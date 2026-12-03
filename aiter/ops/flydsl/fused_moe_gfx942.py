@@ -521,6 +521,7 @@ def _run_batch1(
     activation_str: str,
     swiglu_limit: float | None,
     num_local_tokens: torch.Tensor | None = None,
+    doweight_stage1: bool = False,
 ):
     # No sort reads the count here: both kernels take it and skip the rows at
     # and past it, as they skip caller-marked (-1) pad rows.
@@ -562,6 +563,7 @@ def _run_batch1(
         swiglu_limit=swiglu_limit,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        doweight_stage1=doweight_stage1,
     )
     _launch(
         gateup_kernel,
@@ -569,7 +571,8 @@ def _run_batch1(
         w1,
         gemm1_out,
         topk_ids,
-        cur_out,
+        # doweight_stage1 Gate/Up reads the routing weights from this slot.
+        topk_weight if doweight_stage1 else cur_out,
         w1_scale if w1_scale is not None else _empty_scale(hidden_states.device),
         count_arg,
         route_count,
@@ -587,6 +590,7 @@ def _run_batch1(
         alg="batch1",
         E=None,
         has_num_local_tokens=has_num_local_tokens,
+        doweight_stage1=doweight_stage1,
     )
     _launch(
         down_kernel,
@@ -798,9 +802,9 @@ def run_flydsl_moe_gfx942(
             activation_str = "gelu"
             swiglu_limit = None  # GELU has no clamp
         if not config.use_prefill and (
-            activation != ActivationType.Silu or swiglu_limit or doweight_stage1
+            activation == ActivationType.Swiglu or swiglu_limit
         ):
-            # The block-scaled batch-1 kernels run plain SiLU only.
+            # The block-scaled batch-1 kernels have no clamped SiLU.
             raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
     unsupported_reason = config.unsupported_reason(problem)
@@ -841,6 +845,7 @@ def run_flydsl_moe_gfx942(
             activation_str,
             swiglu_limit,
             num_local_tokens,
+            doweight_stage1,
         )
     if 2 <= problem.batch <= 256:
         return _run_decode(
@@ -898,7 +903,14 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support output dtype conversion"
         )
-    if request.block_size_m not in (None, config.BLOCK_M):
+    # The block-scaled batch-1 kernels run one token row per workgroup: they
+    # have no row block, so a flipped row keeps the block_m it was tuned with.
+    no_row_block = (
+        request.quant_type == QuantType.per_1x128
+        and not config.use_prefill
+        and (config.use_batch1_algorithm or request.hidden_states.shape[0] == 1)
+    )
+    if request.block_size_m not in (None, config.BLOCK_M) and not no_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"
         )
