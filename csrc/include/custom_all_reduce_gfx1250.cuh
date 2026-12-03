@@ -2531,6 +2531,11 @@ struct LamportArRms
                                      std::to_string(pack_size) + " and at most " +
                                      std::to_string(pack_size * kLamportRowMaxThreads) + ", got " +
                                      std::to_string(hidden));
+        // The MXFP8 epilogue writes one scale a group of 32 values.
+        if(QUANT_KIND == LamportRmsQuant::kMxfp8 && hidden % 32 != 0)
+            throw std::runtime_error(
+                "lamport allreduce rmsnorm MXFP8: hidden must be a multiple of 32, got " +
+                std::to_string(hidden));
         // A row whose packs are not whole waves (ragged) takes whole waves of
         // inbox packs; the kernel sends 0 in the packs past the row.
         const bool ragged   = (hidden / pack_size) % kLamportWave != 0;
