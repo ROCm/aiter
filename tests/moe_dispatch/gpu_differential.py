@@ -31,7 +31,8 @@ cannot be validated there.
     python tests/moe_dispatch/gpu_differential.py --path a16w16 --synth-table
 
 `--path comm_fused` runs the TP8 tests/moe_dispatch/comm_fused_differential.py instead;
-`--path grouped_gfx1250` the GPU test of tests/test_moev2_grouped_gfx1250.py (gfx1250).
+`--path grouped_gfx1250` the GPU test of tests/test_moev2_grouped_gfx1250.py (gfx1250);
+`--path mega_moe_tp` the TP4 tests/moe_dispatch/mega_moe_tp_differential.py.
 
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
 gfx950 shapes). `--synth-table` adds the path's gfx942 CK rows, copied to the running
@@ -1175,6 +1176,11 @@ def main(argv=None):
         from moe_dispatch import comm_fused_differential
 
         return comm_fused_differential.main()
+    if args.path == "mega_moe_tp":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_tp_differential
+
+        return mega_moe_tp_differential.main()
     if args.path == "grouped_gfx1250":
         test = _HERE.parent / "test_moev2_grouped_gfx1250.py"
         cmd = [

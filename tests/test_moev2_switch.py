@@ -480,6 +480,7 @@ def test_builtin_paths():
         comm_fused,
         fhmoe,
         grouped_gfx1250,
+        mega_moe_tp,
         mxfp8,
     )
 
@@ -495,7 +496,7 @@ def test_builtin_paths():
         mxfp8,
         fhmoe,
     )
-    modules = local + (comm_fused, grouped_gfx1250)
+    modules = local + (comm_fused, grouped_gfx1250, mega_moe_tp)
     assert paths._BUILTIN_MODULES == tuple(m.__name__ for m in modules)
     for module in local:
         entry = "fhmoe" if module is fhmoe else "op"
@@ -512,6 +513,10 @@ def test_builtin_paths():
     assert grouped_gfx1250.PATH.dispatch_record is None
     assert not grouped_gfx1250.PATH.segments
     assert grouped_gfx1250.PATH.supported_archs == {"gfx1250", "gfx1250-strict"}
+    # The mega pipeline owns its instance; the hook passes it, there is no resolver.
+    assert mega_moe_tp.PATH.entry == "mega_tp"
+    assert mega_moe_tp.PATH.dispatch_record is None
+    assert not mega_moe_tp.PATH.segments
     # No path graduates: each runs only when enabled with AITER_MOEV2.
     assert not any(m.PATH.graduated for m in modules)
 
