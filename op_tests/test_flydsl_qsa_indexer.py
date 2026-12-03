@@ -70,6 +70,18 @@ DECODE_WIDE_GRAPH_CASES = (
     ((1048573,), 4, 1048576),
 )
 
+PREFILL_PERMUTED_CASES = (
+    ((2113,), (2113,)),
+    ((2177, 4225), (129, 129)),
+    ((2055, 16, 13), (7, 0, 9)),
+)
+DECODE_PERMUTED_CASES = (
+    ((68, 132, 2180, 4228), 1, 2, 4288),
+    # Each four-row verify window crosses a 64-token boundary.
+    ((64, 128), 4, 1, 256),
+    ((2112, 4096), 4, 1, 4160),
+)
+
 
 @pytest.fixture
 def device():
@@ -215,6 +227,149 @@ def _check_prefill(source):
 )
 def test_prefill_operator(seq_lens, extend_lens, device):
     _check_prefill(helpers.synthetic(seq_lens, extend_lens, device))
+
+
+def _assert_permuted_page_frame(source, decode):
+    inputs = source.inputs
+    table = source.table[1:] if decode else inputs["token_slot_table"]
+    pages = table[:, :: helpers.PAGE].long() // helpers.PAGE
+    linear = pages[:, :1] + torch.arange(pages.shape[1], device=pages.device)
+    assert bool((pages[:, 1:] != linear[:, 1:]).all()), "Non-start pages must move"
+    if decode:
+        requests = torch.tensor(source.host["request_ids"], device=pages.device)
+        logical = inputs["logical_positions"].long().clamp_min(0)
+        expected = torch.where(
+            (inputs["seq_lens"] % helpers.RATIO == 0) & (requests != 0),
+            source.table[requests, logical].long() // helpers.RATIO,
+            0,
+        )
+        torch.testing.assert_close(inputs["write_locs"], expected.int(), rtol=0, atol=0)
+    else:
+        live = inputs["write_locs"] != 0
+        expected = (
+            table[inputs["group_sequences"][live], inputs["group_ends"][live]]
+            // helpers.RATIO
+        )
+        torch.testing.assert_close(inputs["write_locs"][live], expected, rtol=0, atol=0)
+
+
+def _check_permuted_pages(source, decode, capture):
+    device = source.inputs["qk"].device
+    expected = helpers.reference_prep(source.inputs, source.state, decode=decode)
+    q = torch.full_like(expected.q, float("nan"))
+    logits = None
+    if decode:
+        width = source.inputs["page_table"].shape[1] * (helpers.PAGE // helpers.RATIO)
+        logits = torch.empty(
+            source.rows * width + 512, dtype=torch.float32, device=device
+        )
+        logits = logits[: source.rows * width].view(source.rows, width)
+
+    def call():
+        if decode:
+            return helpers.run_decode(
+                **source.inputs, verify=source.window > 1, q_out=q, logits_out=logits
+            )
+        return helpers.run_prefill(**source.inputs, q_out=q)
+
+    def check(out):
+        if decode:
+            helpers.check_decode(source, out, q=q, logits=logits, expected=expected)
+        else:
+            helpers.check(source, actual=out, q=q, expected=expected)
+
+    stream = (
+        torch.cuda.Stream(device=device)
+        if capture
+        else torch.cuda.current_stream(device)
+    )
+    stream.wait_stream(torch.cuda.current_stream(device))
+    graph = None
+    try:
+        with torch.cuda.stream(stream):
+            original = call()
+            check(original)
+            helpers.reset_state(source)
+            if capture:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    out = call()
+            addresses = _addresses(source)
+            # Capture the contiguous frame, then change its physical mapping in place.
+            helpers.permute_pages(source)
+            _assert_permuted_page_frame(source, decode)
+            assert _addresses(source) == addresses
+            expected = helpers.reference_prep(
+                source.inputs, source.state, decode=decode
+            )
+            q.fill_(float("nan"))
+            if logits is not None:
+                logits.fill_(float("nan"))
+            if capture:
+                out.fill_(-777)
+                graph.replay()
+            else:
+                out = call()
+            check(out)
+            helpers.assert_exact(
+                out.sort(1).values,
+                original.sort(1).values,
+                "Physical relocation must preserve logical token selection",
+            )
+        torch.cuda.current_stream(device).wait_stream(stream)
+        return expected
+    finally:
+        if graph is not None:
+            torch.cuda.synchronize(device)
+            graph.reset()
+            if not decode:
+                selection.clear_prefill_layout_cache(stream=stream)
+
+
+@pytest.mark.parametrize("seq_lens,extend_lens", PREFILL_PERMUTED_CASES)
+@pytest.mark.parametrize("capture", (False, True), ids=("eager", "graph"))
+def test_prefill_permuted_pages(seq_lens, extend_lens, capture, device):
+    source = helpers.synthetic(seq_lens, extend_lens, device)
+    _check_permuted_pages(source, False, capture)
+
+
+@pytest.mark.parametrize("lengths,window,padding,context", DECODE_PERMUTED_CASES)
+@pytest.mark.parametrize("capture", (False, True), ids=("eager", "graph"))
+def test_decode_permuted_pages(lengths, window, padding, context, capture, device):
+    source = helpers.decode_case(
+        lengths, device, window=window, padding=padding, context=context
+    )
+    helpers.mask_decode_padding(source)
+    expected = _check_permuted_pages(source, True, capture)
+    if window == 4:
+        positions = source.inputs["logical_positions"][: source.requests * window].view(
+            -1, window
+        )
+        assert bool(
+            (positions[:, 0] // helpers.PAGE != positions[:, -1] // helpers.PAGE).all()
+        )
+        # Accept the window; ordinary decode closes the first group on the new page.
+        next_lengths = tuple(length + window for length in lengths)
+        following = helpers.decode_case(
+            next_lengths, device, padding=padding, context=context
+        )
+        following.table = source.table
+        following.generator = source.generator
+        following.state = expected.state
+        for name in (
+            *helpers.STATE_NAMES,
+            "q_weight",
+            "k_weight",
+            "q_eps",
+            "k_eps",
+            "cos_sin_cache",
+            "axis_map",
+        ):
+            following.inputs[name] = source.inputs[name]
+        helpers.decode_step(following, next_lengths)
+        helpers.mask_decode_padding(following)
+        _assert_permuted_page_frame(following, True)
+        helpers.check_decode(following)
 
 
 def test_prefill_logits_chunks(device, monkeypatch):
@@ -1071,6 +1226,12 @@ def main():
         test_decode_operator(lengths, padding, context, device)
     for lengths, window, padding, context in VERIFY_CASES:
         test_verify_operator(lengths, window, padding, context, device)
+    for (seq, ext), capture in itertools.product(PREFILL_PERMUTED_CASES, (False, True)):
+        test_prefill_permuted_pages(seq, ext, capture, device)
+    for (lengths, window, padding, context), capture in itertools.product(
+        DECODE_PERMUTED_CASES, (False, True)
+    ):
+        test_decode_permuted_pages(lengths, window, padding, context, capture, device)
     with pytest.MonkeyPatch.context() as patch:
         test_prefill_logits_chunks(device, patch)
     for seq, ext in (

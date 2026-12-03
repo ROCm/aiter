@@ -74,6 +74,48 @@ def reset_state(source):
         source.inputs[name].copy_(value)
 
 
+@torch.no_grad()
+def permute_pages(source, seed=29):
+    """Relocate initial compressed pages and reset live state, preserving logical K.
+
+    Keep page zero and each request's first page fixed. Incorrect linear
+    addressing then stays in bounds, but every other page moves.
+    """
+    inputs = source.inputs
+    prefill = "token_slot_table" in inputs
+    table = inputs["token_slot_table"] if prefill else source.table
+    compressed = source.state["compressed"]
+    device = compressed.device
+    groups_per_page = PAGE // RATIO
+    pages = compressed.shape[0] // groups_per_page
+    mapping = torch.arange(pages, device=device)
+    movable = torch.ones(pages, dtype=torch.bool, device=device)
+    movable[0] = False
+    movable[table[:, 0].long() // PAGE] = False
+    ids = mapping[movable]
+    if ids.numel() < 2:
+        raise ValueError("Page permutation needs at least two non-start pages")
+    generator = torch.Generator(device=device).manual_seed(seed)
+    order = ids[torch.randperm(ids.numel(), generator=generator, device=device)]
+    mapping[order] = order.roll(1)
+    blocks = compressed.view(pages, groups_per_page, 1, DIM)
+    blocks[mapping] = blocks.clone()
+    table.copy_(mapping[table.long() // PAGE] * PAGE + table % PAGE)
+    writes = inputs["write_locs"]
+    writes.copy_(
+        torch.where(
+            writes != 0,
+            mapping[writes.long() // groups_per_page] * groups_per_page
+            + writes % groups_per_page,
+            0,
+        )
+    )
+    if not prefill:
+        inputs["page_table"].copy_(mapping[inputs["page_table"].long()])
+    reset_state(source)
+    source.name += "_permuted"
+
+
 def _state(device, ring_rows, slots, generator):
     return {
         "key_state": torch.randn(
