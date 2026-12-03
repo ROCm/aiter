@@ -1694,8 +1694,8 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     """The tuned kernel name ``gemm_a8w8_blockscale_bpreshuffle`` runs for a
     1x32 E8M0 GEMM of these shapes with a bf16 output when that kernel is
     gfx950's unsplit 8-wave mxfp8 GEMM, else None: a bmm or mxpsh row, no tuned
-    row, a tail-split (``_ns``) 8-wave row, or an M x N x K past the 8-wave
-    kernel's 32-bit indexing.
+    row, or a tail-split (``_ns``) 8-wave row. The 8-wave kernel addresses its
+    operands in 64 bits, so the shape bounds nothing here.
 
     That kernel also reads both scales pre-shuffled, faster than row-major: the
     layout ``aiter.ops.shuffle.shuffle_scale`` writes (rows padded to 256, K a
@@ -1713,14 +1713,11 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
         return None
-    from .flydsl.gemm_a8w8_mxfp8_8wave import (
-        fits_shape,
-        parse_mxfp8_8wave_kernel_name,
-    )
+    from .flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
 
     name = str(config["kernelName"])
     parsed = parse_mxfp8_8wave_kernel_name(name)
-    if parsed is None or parsed["n_split"] > 1 or not fits_shape(m, n, k):
+    if parsed is None or parsed["n_split"] > 1:
         return None
     return name
 
@@ -1833,13 +1830,6 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             )
         # A padded-M lookup can select a kernel that does not support the original M.
         config = None
-    if _mxfp8_8wave_row(config):
-        from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
-
-        # A padded-M lookup (any M above 8192 can take the 8192 row) can hand an
-        # 8-wave row an M past its 32-bit bound: run bmm's heuristic, as untuned.
-        if not fits_shape(m, n, k):
-            config = None
     backend = None if config is None else str(config["kernelId"])
     if config is not None and (
         config["libtype"] != "flydsl" or backend not in _MXSCALE_RAW_KERNEL_IDS

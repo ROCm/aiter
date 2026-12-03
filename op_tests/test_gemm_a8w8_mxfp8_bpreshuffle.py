@@ -223,6 +223,98 @@ def test_public_gemm_preshuffled_scales(m, n, k):
     }
 
 
+def _random_e8m0(shape):
+    return torch.randint(124, 130, shape, dtype=torch.uint8).view(dtypes.fp8_e8m0)
+
+
+def test_gemm_8wave_int64_modes():
+    """Tile-rebased pointers preserve every scale layout, stride, and split-K."""
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
+        flydsl_mxfp8_8wave_gemm,
+        tail_split_n1,
+    )
+
+    m, n, k = 513, 512, 1280
+    x = torch.randn(m, k).to(dtypes.fp8)
+    weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
+    weight_shuffled = shuffle_weight(weight, layout=(16, 16))
+    xs = _random_e8m0((m, k // 32))
+    ws = _random_e8m0((n, k // 32))
+    ref = run_torch(x, xs, weight, ws, (1, 32))
+
+    storage = torch.empty((m, n + 32), dtype=dtypes.bf16)
+    out = storage[:, :n]
+    flydsl_mxfp8_8wave_gemm(x, weight_shuffled, xs, ws, out)
+    assert checkAllclose(ref, out.float(), rtol=2e-2, atol=2e-2) == 0
+
+    graph_out = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_mxfp8_8wave_gemm(x, weight_shuffled, xs, ws, graph_out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_mxfp8_8wave_gemm(x, weight_shuffled, xs, ws, graph_out)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, graph_out)
+
+    ws32 = _random_e8m0((n // 32, k // 32))
+    out32 = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_mxfp8_8wave_gemm(x, weight_shuffled, xs, ws32, out32, w_scale_block="32x32")
+    assert (
+        checkAllclose(
+            run_torch(x, xs, weight, ws32, (32, 32)),
+            out32.float(),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        == 0
+    )
+
+    xs128_logical = _random_e8m0((m, k // 128))
+    xs128 = xs128_logical.T.contiguous().view(m, k // 128)
+    ws128 = _random_e8m0((n // 128, k // 128))
+    x128 = (
+        x.float().view(m, k // 128, 128)
+        * torch.exp2(xs128_logical.view(torch.uint8).float() - 127)[..., None]
+    ).view(m, k)
+    w128 = weight.float().view(n // 128, 128, k // 128, 128)
+    w128 *= torch.exp2(ws128.view(torch.uint8).float() - 127)[:, None, :, None]
+    out128 = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_mxfp8_8wave_gemm(
+        x, weight_shuffled, xs128, ws128, out128, w_scale_block="128x128"
+    )
+    assert (
+        checkAllclose(x128 @ w128.view(n, k).T, out128.float(), rtol=2e-2, atol=2e-2)
+        == 0
+    )
+
+    m, n, k = 3328, 6144, 1024
+    x = torch.randn(m, k).to(dtypes.fp8)
+    weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
+    xs = _random_e8m0((m, k // 32))
+    ws = _random_e8m0((n, k // 32))
+    assert tail_split_n1(m, n, k, 4, False, "1x32") is not None
+    split_storage = torch.empty((m, n + 32), dtype=dtypes.bf16)
+    out_split = split_storage[:, :n]
+    flydsl_mxfp8_8wave_gemm(
+        x,
+        shuffle_weight(weight, layout=(16, 16)),
+        xs,
+        ws,
+        out_split,
+        xcd_swizzle=0,
+        n_split=4,
+    )
+    assert (
+        checkAllclose(
+            run_torch(x, xs, weight, ws, (1, 32)),
+            out_split.float(),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        == 0
+    )
+
+
 def test_w_scale_layout(n=64, kb=16):
     """[N, K/32] e8m0: gfx1250 family at n32k4 offsets, gfx950 unchanged; bad shapes raise."""
     w_scale = torch.randint(0, 255, (n, kb), dtype=torch.uint8, device="cpu")
@@ -324,3 +416,4 @@ if __name__ == "__main__":
             f"gemm_a8w8_blockscale_bpreshuffle row-major vs pre-shuffled scales:\n"
             f"{df.to_markdown()}"
         )
+        test_gemm_8wave_int64_modes()

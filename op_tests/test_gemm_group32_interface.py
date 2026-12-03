@@ -860,7 +860,6 @@ def _8wave_query_row(case: str) -> dict | None:
     return {
         "8wave": eight,
         "8wave_split": split,
-        "past_32bit": eight,
         "mxpsh": mxpsh,
         "bmm": BMM_ROW,
         "untuned": None,
@@ -871,7 +870,6 @@ def _8wave_query_row(case: str) -> dict | None:
 _8WAVE_QUERY_CASES = [
     "8wave",
     "8wave_split",
-    "past_32bit",
     "mxpsh",
     "bmm",
     "untuned",
@@ -883,8 +881,7 @@ _8WAVE_QUERY_CASES = [
 def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
     """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
     scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
-    on row-major scales only), past the 8-wave kernel's 32-bit indexing, and for
-    a row no FlyDSL kernel runs."""
+    on row-major scales only), and a row no FlyDSL kernel runs."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row, asked = _8wave_query_row(case), []
@@ -893,7 +890,6 @@ def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, 
         "get_mxscale_bpreshuffle_config",
         lambda m, n, k, b: asked.append((m, n, k, b)) or row,
     )
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     got = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(8192, 9856, 6144)
     assert asked == [(8192, 9856, 6144, "1x32")]
     assert got == (row["kernelName"] if case == "8wave" else None)
@@ -912,7 +908,6 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         mxk,
         "run_gemm_a8w8_mxfp8_gfx950",
@@ -963,7 +958,6 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
 
     row, ran = _8wave_query_row(case), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -995,7 +989,6 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 
     row, ran = _8wave_query_row("8wave"), []
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     monkeypatch.setattr(
         w8,
         "run_gemm_a8w8_mxfp8_8wave",
@@ -1017,7 +1010,6 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
 
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
-    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     args = _preshuffled_operands()
     with pytest.raises(ValueError, match="bf16 output"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(

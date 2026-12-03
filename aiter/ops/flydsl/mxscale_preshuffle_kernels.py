@@ -151,8 +151,8 @@ def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
     def launch(
         arg_tmp: fx.Pointer,
         arg_out: fx.Pointer,
-        n_out_dw: fx.Int32,
-        slab_stride_dw: fx.Int32,
+        n_out_dw: fx.Int64,
+        slab_stride_dw: fx.Int64,
         row_dw: fx.Int32,
         ldc_dw: fx.Int32,
         stream: fx.Stream,
