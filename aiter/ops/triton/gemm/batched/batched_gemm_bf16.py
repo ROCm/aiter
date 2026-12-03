@@ -48,24 +48,25 @@ def _run_multicast_bmm(XQ, WQ, YQ, bias, dtype, config):
         config[key] for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K")
     )
     cm, cn, warps = (config[key] for key in ("CTAS_M", "CTAS_N", "num_warps"))
-    if (bm, bn, bk, warps) != (256, 256, 128, 4) or cm * cn != 16:
+    buffers = config["NUM_BUFFERS"]
+    tdm_store = config["TDM_STORE"]
+    fused_store = config["FUSED_STORE"]
+    batch_first = config["BATCH_FIRST"]
+    if fused_store and not tdm_store:
+        raise ValueError("fused stores require TDM writeback")
+    if bm not in (128, 256) or bn not in (64, 128, 256) or bk != 128 or warps != 4:
         raise ValueError(
-            "multicast requires 256x256x128 tiles, four waves, and 16 CTAs"
+            "multicast requires M tiles of 128/256, N tiles of 64/128/256, "
+            "K tiles of 128, and four waves"
         )
     if cm <= 0 or cn <= 0 or cm & (cm - 1) or cn & (cn - 1):
         raise ValueError("multicast cluster dimensions must be positive powers of two")
-    if (
-        B <= 0
-        or M <= 0
-        or N <= 0
-        or K < 2 * bk
-        or M % (cm * bm)
-        or N % (cn * bn)
-        or K % (2 * bk)
-    ):
-        raise ValueError(
-            "multicast requires whole cluster tiles and an even number of K tiles"
-        )
+    if cm * cn not in (1, 2, 4, 8, 16):
+        raise ValueError("multicast requires 1, 2, 4, 8, or 16 CTAs")
+    if buffers not in (1, 2) or (buffers == 1 and K != bk):
+        raise ValueError("one buffer requires exactly one K tile; otherwise use two")
+    if B <= 0 or M <= 0 or N <= 0 or K < bk or M % (cm * bm) or N % (cn * bn) or K % bk:
+        raise ValueError("multicast requires whole cluster tiles and K tiles")
     if (
         bias is not None
         or dtype != torch.bfloat16
@@ -96,8 +97,10 @@ def _run_multicast_bmm(XQ, WQ, YQ, bias, dtype, config):
         WQ.untyped_storage().data_ptr(),
     ):
         raise ValueError("multicast output must not share storage with either input")
-    la, lb, lc, lw = create_multicast_layouts(cm, cn, bm, bn, bk, warps)
-    _batched_gemm_bf16_multicast_kernel[(M // (cm * bm) * (N // (cn * bn)), B)](
+    la, lb, lc, lw = create_multicast_layouts(cm, cn, bm, bn, bk, warps, fused_store)
+    tiles = M // (cm * bm) * (N // (cn * bn))
+    grid = (B, tiles) if batch_first else (tiles, B)
+    _batched_gemm_bf16_multicast_kernel[grid](
         XQ,
         WQ,
         YQ,
@@ -119,7 +122,11 @@ def _run_multicast_bmm(XQ, WQ, YQ, bias, dtype, config):
         LOCAL_N=bn,
         BLOCK_K=bk,
         EVEN_K=True,
-        TILES_ODD=False,
+        TILES_ODD=(K // bk) % 2 != 0,
+        NUM_BUFFERS=buffers,
+        TDM_STORE=tdm_store,
+        FUSED_STORE=fused_store,
+        BATCH_FIRST=batch_first,
         SHARED_LAYOUT_A=la,
         SHARED_LAYOUT_B=lb,
         SHARED_LAYOUT_C=lc,
@@ -159,7 +166,7 @@ def batched_gemm_bf16(
         config (Optional[dict]): Kernel tuning parameters.
         kernel_type (str): [gluon only] "bandwidth_bound", "compute_bound", or
             "multicast". Multicast supports BF16 without bias. M and N must
-            cover whole cluster tiles. K must be a multiple of 256. Inputs
+            cover whole cluster tiles. K must be a multiple of 128. Inputs
             and output can be batch-major or token-major; weights must be
             batch-major. Output storage must not overlap either input.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).

@@ -70,7 +70,19 @@ def generate_batched_gemm_a16w16_inputs(
 
 @pytest.mark.skipif(not is_gluon_supported(), reason="requires gfx1250 Gluon")
 @pytest.mark.parametrize(
-    "shape", [(1, 1024, 1024, 256), (2, 2048, 1024, 512), (16, 16384, 1024, 4096)]
+    "shape",
+    [
+        (1, 1024, 1024, 128),
+        (1, 1024, 1024, 256),
+        (1, 1024, 1024, 384),
+        (2, 2048, 1024, 512),
+        (16, 16384, 1024, 4096),
+    ]
+    + [
+        (128, m, n, k)
+        for m in (128, 512, 1536, 2048, 16384)
+        for n, k in ((128, 512), (512, 128))
+    ],
 )
 @pytest.mark.parametrize("token_major", [False, True])
 @pytest.mark.parametrize("output", [False, True])

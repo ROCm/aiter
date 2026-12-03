@@ -1,0 +1,81 @@
+{
+    "M_BOUNDS": [
+        128,
+        512,
+        1536,
+        2048,
+        16384
+    ],
+    "M_LEQ_128": {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": true,
+        "BATCH_FIRST": true
+    },
+    "M_LEQ_512": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 2,
+        "CTAS_N": 2,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": false
+    },
+    "M_LEQ_1536": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 1,
+        "CTAS_N": 2,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true
+    },
+    "M_LEQ_2048": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 2,
+        "CTAS_N": 2,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": false
+    },
+    "M_LEQ_16384": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 4,
+        "CTAS_N": 2,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true
+    },
+    "any": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 128,
+        "CTAS_M": 4,
+        "CTAS_N": 2,
+        "num_warps": 4,
+        "NUM_BUFFERS": 1,
+        "TDM_STORE": true,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true
+    }
+}
