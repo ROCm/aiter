@@ -741,7 +741,9 @@ def _gemm1_body(
         # the split-64 fp8 read).
         r = fx.Int32(SUB * 16) + r_in_chunk
         mask_r = _lds_swizzle_mask(r)
-        row_off = fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        row_off = (
+            aq_group_base + fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        )
         if const_expr(a_dtype == "fp8"):
             blk_byte = (
                 fx.Int32(B128_IDX * 128)
@@ -1049,7 +1051,8 @@ def _gemm1_body(
                     )
 
                 issue_b_load_j(b[K_C_LOCAL], K_C, 0)
-                issue_b_load_j(b[K_C_LOCAL], K_C, 1)
+                if const_expr(N_REPS > 1):
+                    issue_b_load_j(b[K_C_LOCAL], K_C, 1)
                 if const_expr(prefetch_hidden):
                     scale_accum = _inline_quant_core_batch(
                         [(1, 0, h_v1)], K_C_LOCAL, scale_accum
@@ -1061,7 +1064,7 @@ def _gemm1_body(
                 if const_expr(N_REPS > 2):
                     issue_b_load_j(b[K_C_LOCAL], K_C, 2)
                     issue_b_load_j(b[K_C_LOCAL], K_C, 3)
-                inline_quant_pack_write(K_C_LOCAL, scale_accum)
+                inline_quant_pack_write(K_C, scale_accum)
             else:
                 issue_a_load_lds(K_C_LOCAL, K_C)
                 if const_expr(not _relax_prologue):
