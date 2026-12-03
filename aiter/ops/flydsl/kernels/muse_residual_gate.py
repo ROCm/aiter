@@ -10,6 +10,7 @@ from flydsl.expr import math as fmath
 _WAVE_SIZE = 32
 _VECTOR_WIDTH = 4
 _TDM_BLOCK_SIZE = 128
+_TDM_SMALL_BLOCK_SIZE = 256
 _VMEM_BLOCK_SIZE = 256
 
 

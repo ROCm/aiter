@@ -11,6 +11,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_residual_gate import (
     _TDM_BLOCK_SIZE,
+    _TDM_SMALL_BLOCK_SIZE,
     _VMEM_BLOCK_SIZE,
     _launch_tdm,
     _launch_vmem,
@@ -92,6 +93,8 @@ def flydsl_muse_residual_gate_rmsnorm(
         if backend == "tdm":
             if any(t.data_ptr() % 128 for t in (stream, branch)):
                 raise ValueError("the TDM backend requires 128-byte-aligned inputs")
+            # More lanes per row reduce latency when there are few workgroups.
+            block_size = _TDM_SMALL_BLOCK_SIZE if n_rows <= 64 else _TDM_BLOCK_SIZE
             _run_compiled(
                 _launch_tdm,
                 stream.view(n_rows, hidden),
@@ -101,7 +104,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 normalized.view(n_rows, hidden),
                 n_rows,
                 hidden,
-                _TDM_BLOCK_SIZE,
+                block_size,
                 post_eps,
                 pre_eps,
                 weighted_post,

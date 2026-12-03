@@ -30,7 +30,8 @@ def run_torch(stream, branch, alpha, beta, pre_weight, post_weight):
     return residual, normalized, post_norm
 
 
-@torch.compile(fullgraph=True)
+# Preserve the model's explicit BF16 round before the post-RMSNorm reduction.
+@torch.compile(fullgraph=True, options={"emulate_precision_casts": True})
 def run_inductor(stream, branch, alpha, beta, pre_weight, post_weight):
     residual, normalized, _ = run_torch(
         stream, branch, alpha, beta, pre_weight, post_weight
