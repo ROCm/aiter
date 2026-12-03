@@ -213,6 +213,7 @@ def plan_ms(n, k, preshuffle_b):
 # final ISA. argv: dump root, then K:preshuffle_b:M,M,... per (K, layout).
 _DUMP_SCRIPT = textwrap.dedent(f"""
     import os, sys, torch
+    import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.gemm_a8w8_blockscale import _compile_gemm
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
@@ -232,12 +233,13 @@ _DUMP_SCRIPT = textwrap.dedent(f"""
                     root, f"k{{k}}_ps{{ps}}_{{dt}}_m{{m}}"
                 )
                 launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
+                out_type = fx.BFloat16 if dt == torch.bfloat16 else fx.Float16
                 launch(
-                    torch.empty(m, k, dtype=torch.int8),
-                    torch.empty(n, k, dtype=torch.int8),
-                    torch.empty(m, n, dtype=dt),
-                    torch.empty(k // 128 * m, dtype=torch.float32),
-                    torch.empty(-(-n // 128) * (k // 128), dtype=torch.float32),
+                    flyc.from_c_void_p(fx.Uint8, 0),
+                    flyc.from_c_void_p(fx.Uint8, 0),
+                    flyc.from_c_void_p(out_type, 0),
+                    flyc.from_c_void_p(fx.Float32, 0),
+                    flyc.from_c_void_p(fx.Float32, 0),
                     m,
                     fx.Stream(None),
                 )

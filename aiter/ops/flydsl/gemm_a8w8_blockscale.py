@@ -99,7 +99,7 @@ def _compile_gemm(
     # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
     launch.compile_hints["opt_level"] = 2
     # LLVM's loop strength reduction slows this kernel's K loop by ~1% on MI355X.
-    launch.compile_hints["llvm_options"] = {"disable-lsr": True}
+    launch.compile_hints["llvm_options"]["disable-lsr"] = True
     return launch
 
 
@@ -130,7 +130,7 @@ def run_gemm_a8w8_blockscale(
 
     import flydsl.expr as fx
 
-    from .kernels.tensor_shim import _run_compiled
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     M, K = XQ.shape
     N = WQ.shape[0]
@@ -139,15 +139,14 @@ def run_gemm_a8w8_blockscale(
         plan = plan_gemm(M, N, K, preshuffle_b)
         launch = _compile_gemm(N, K, kernel_name, XQ.device.index, Out.dtype, plan)
         out_contiguous = Out.contiguous()
-        # Keep matrix dimensions separate in the launch ABI: flattening a
-        # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
+        out_type = fx.BFloat16 if Out.dtype == torch.bfloat16 else fx.Float16
         _run_compiled(
             launch,
-            XQ.contiguous().view(torch.int8),
-            WQ.contiguous().view(torch.int8),
-            out_contiguous,
-            sa,
-            sb,
+            ptr_arg(XQ.contiguous()),
+            ptr_arg(WQ.contiguous()),
+            ptr_arg(out_contiguous, out_type),
+            ptr_arg(sa, fx.Float32),
+            ptr_arg(sb, fx.Float32),
             M,
             fx.Stream(torch.cuda.current_stream(XQ.device)),
         )

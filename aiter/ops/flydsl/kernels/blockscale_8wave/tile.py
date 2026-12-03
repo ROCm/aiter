@@ -33,6 +33,10 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
 )
 from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    AITER_FLYDSL_KERNARG_PRELOAD,
+    AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+)
 
 # Low-level calls kept because no stable FlyDSL API gives the same ISA:
 # - rocdl.sched_barrier / rocdl.s_barrier: phase boundaries of the ping-pong
@@ -47,12 +51,15 @@ from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 #   pair: one-VALU register swap between lane halves; fx.shuffle_* does not
 #   produce v_permlane16_swap.
 # - _llvm.inline_asm: the ScaleB loads (see load_scale_b; rocdl.s_buffer_load
-#   adds an s_waitcnt vmcnt(0) before each) and the K=256 loop bound.
+#   adds an s_waitcnt vmcnt(0) before each), the K=256 loop bound, the
+#   accumulator zeros (see _zero_frag) and the 4 KiB code alignment (FlyDSL
+#   sets no function alignment).
 
 
-def _buffer_resource(tensor, num_records_bytes):
-    buffer = rocdl.make_buffer_tensor(tensor, num_records_bytes=num_records_bytes)
-    return rocdl.get_buffer_rsrc(fx.get_iter(buffer))
+def _buffer_resource(ptr, num_records_bytes):
+    return rocdl.get_buffer_rsrc(
+        rocdl.make_buffer_ptr(ptr, num_records_bytes=num_records_bytes)
+    )
 
 
 def _lds_byte_ptr(ptr, byte_offset):
@@ -93,8 +100,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     scaleB_rows = TILE_N // 128
     scaleB_elems = scaleB_rows * scaleA_stride
 
+    # Block ids are non-negative: unsigned math turns every division by a
+    # constant into shifts or one multiply, with no sign fix-ups.
     @flyc.jit
     def get_pids_950(pid, M, GRID_MN, NUM_XCDS, GROUP_SIZE_M):
+        pid = fx.Uint32(pid)
+        M = fx.Uint32(M)
+        GRID_MN = fx.Uint32(GRID_MN)
         num_pid_m = (M + TILE_M - 1) // TILE_M
         num_pid_n = ceildiv(N, TILE_N)
         if const_expr(NUM_XCDS != 1):
@@ -103,14 +115,15 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             tall_xcds = (tall_xcds == 0).select(NUM_XCDS, tall_xcds)
             xcd = pid % NUM_XCDS
             local_pid = pid // NUM_XCDS
-            if xcd < tall_xcds:
-                pid = xcd * pids_per_xcd + local_pid
-            else:
-                pid = (
-                    tall_xcds * pids_per_xcd
-                    + (xcd - tall_xcds) * (pids_per_xcd - 1)
-                    + local_pid
-                )
+            # A select, not a branch: a branch splits the entry block, so the
+            # pointer kernarg loads wait behind the M load this remap needs.
+            # The short XCDs' ids shift down by xcd - tall_xcds; an unsigned
+            # max keeps it one SALU op rather than a VALU borrow and readback.
+            pid = (
+                xcd * pids_per_xcd
+                + local_pid
+                - ((xcd > tall_xcds).select(xcd, tall_xcds) - tall_xcds)
+            )
         if const_expr(GROUP_SIZE_M == 1):
             pid_m = pid // num_pid_n
             pid_n = pid % num_pid_n
@@ -119,12 +132,22 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             group_id = pid // num_pid_in_group
             first_pid_m = group_id * GROUP_SIZE_M
             remaining_pid_m = num_pid_m - first_pid_m
-            group_size_m = (remaining_pid_m < GROUP_SIZE_M).select(
-                remaining_pid_m, GROUP_SIZE_M
-            )
-            pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-            pid_n = (pid % num_pid_in_group) // group_size_m
-        return pid_m, pid_n
+            in_group = pid - group_id * num_pid_in_group
+            # The last group may be shorter: divide by every constant height it
+            # can have and select, instead of one runtime division.
+            pid_m_off = in_group % GROUP_SIZE_M
+            pid_n = in_group // GROUP_SIZE_M
+            for d in range_constexpr(1, GROUP_SIZE_M):
+                short = remaining_pid_m == d
+                pid_m_off = short.select(in_group % d, pid_m_off)
+                pid_n = short.select(in_group // d, pid_n)
+            pid_m = first_pid_m + pid_m_off
+        return fx.Int32(pid_m), fx.Int32(pid_n)
+
+    # M rows per pid group. Row order at K=256 beat groups of 2 and 4. Up to
+    # K=2048 groups of 2: 16384x7168x2048 gained 1.4% over 4 (8: 0.966x).
+    # Groups of 4 above (K=6144).
+    group_m = 1 if K == 2 * TILE_K else (2 if K <= 2048 else 4)
 
     # Pad each eight rows by 16 bytes and each sixteen rows by another 32.
     A_GROUP = 8 * BLOCK_K + 16
@@ -163,32 +186,77 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
 
     @flyc.kernel(known_block_size=[512, 1, 1])
     def gemm_kernel(
-        argA: fx.Tensor,
-        argB: fx.Tensor,
-        argC: fx.Tensor,
-        argScaleA: fx.Tensor,
-        argScaleB: fx.Tensor,
+        argA: fx.Pointer,
+        argB: fx.Pointer,
+        argC: fx.Pointer,
+        argScaleA: fx.Pointer,
+        argScaleB: fx.Pointer,
         M: fx.Int32,
     ):
+        rocdl.sched_barrier(0)
         tid = fx.thread_idx.x
         wave_id = tid // 64
+        # Lane offsets of the A/B DMAs, computed at entry under the pid math
+        # rather than between the descriptors and the first DMA.
+        _elem_bytes = element_type.width // 8  # fp8 = 1
+        # Per-wave LDS base in the dual-padding layout; readfirstlane is called once.
+        _a_wave_off_elems = wave_id % 2 * (8 * BLOCK_K + 16) + wave_id // 2 * (
+            2 * (8 * BLOCK_K + 16) + 32
+        )
+        _a_wave_off_bytes = rocdl.readfirstlane(
+            T.i32, (_a_wave_off_elems * _elem_bytes).ir_value()
+        )
+        # Per-thread (row, k) source mapping: lane row tid // 8, K chunk tid % 8.
+        a_lane_row = tid // 8
+        a_lane_k = tid % 8 * elements_per_128b
+        # Each group of 8 lanes copies one row per load (16 FP8 elements per lane).
+        # 8 lane-rows per wave would divide BM/BN into 8 groups. each group is 16m/16n(16 contineous rows/columns).
+        # 2 contineous lane-rows would have load A/B with stride of 16m/16n.
+        a_local_row = a_lane_row % 8 * (BLOCK_M // 8) + a_lane_row // 8
+        lane_src_offset = (a_local_row * K + a_lane_k) * _elem_bytes
+        slice_chunk_src_offsets = [
+            [
+                lane_src_offset + (half * BLOCK_M + chunk * 8) * K * _elem_bytes
+                for chunk in range_constexpr(BLOCK_M // 64)
+            ]
+            for half in range_constexpr(2)
+        ]
+        if const_expr(preshuffle_b):
+            # Each wave copies a contiguous 16x64-byte block; two instructions
+            # per quadrant retain the existing pipeline's vmcnt accounting.
+            # [N//16, K//128, 4k2, 2k1, 16n0, 16k0] view as [N//16, K//128, 2k3, 2k2, 2k1, 16n0, 16k0]
+            # [2k2, 2k1, 16n0, 16k0] is tile for one  DWORDx4 copy per wave.
+            # Global offset(n,k) = (n//16)*16*K + (k//16)*256
+            #                       + (n%16)*16 + k%16.
+            src_voffset = (
+                (wave_id // 2) * 16 * K + (wave_id % 2) * 1024 + (tid % 64) * 16
+            )
+            preshuffle_slice_chunk_src_offsets = [
+                [
+                    src_voffset + (quadrant * BLOCK_N + chunk * 64) * K
+                    for chunk in range_constexpr(2)
+                ]
+                for quadrant in range_constexpr(2)
+            ]
+            lds_wave_offset = rocdl.readfirstlane(T.i32, (wave_id * 1024).ir_value())
+        rocdl.sched_barrier(0)
         # Match launch grid; the restricted target prevents OCKL inlining.
-        grid_mn = ceildiv(M, TILE_M) * ceildiv(N, TILE_N)
-        bid_x, bid_y = get_pids_950(fx.block_idx.x, M, grid_mn, 8, 4)
+        grid_mn = fx.Int32((fx.Uint32(M) + (TILE_M - 1)) // TILE_M * ceildiv(N, TILE_N))
+        bid_x, bid_y = get_pids_950(fx.block_idx.x, M, grid_mn, 8, group_m)
 
         # Rebase global pointers in i64 before building buffer descriptors.
         # All DMA/store offsets below are local to this WG; physical row
         # strides and the ScaleA/ScaleB descriptors remain unchanged.
         a_iter = fx.add_offset(
-            fx.recast_iter(element_type, fx.get_iter(argA)),
+            fx.recast_iter(element_type, argA),
             fx.Int64(bid_x) * TILE_M * K,
         )
         b_iter = fx.add_offset(
-            fx.recast_iter(element_type, fx.get_iter(argB)),
+            fx.recast_iter(element_type, argB),
             fx.Int64(bid_y) * TILE_N * K,
         )
         c_iter = fx.add_offset(
-            fx.get_iter(argC),
+            argC,
             fx.Int64(bid_x) * TILE_M * N + fx.Int64(bid_y) * TILE_N,
         )
         a_rows_left = M - bid_x * TILE_M
@@ -200,13 +268,17 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         a_num_bytes = a_rows * K
         b_num_bytes = b_rows * K
 
-        def dma_resource(src_iter, num_bytes, byte_offset):
+        def dma_resource(src_iter, num_bytes, byte_offset, k_end=None):
             base = fx.add_offset(
                 fx.recast_iter(fx.Uint8, src_iter), fx.Int64(byte_offset)
             )
             # Keep the original end address, including empty tail halves.
             remaining = num_bytes - byte_offset
             remaining = (remaining > 0).select(remaining, fx.Int32(0))
+            if const_expr(k_end is not None and K <= 2048):
+                # The last trip's A/B prefetch past K reads nothing: a zero-size
+                # descriptor, same vmcnt. At K >= 4096 it measured neutral to -1%.
+                remaining = (byte_offset < k_end).select(remaining, fx.Int32(0))
             return rocdl.get_buffer_rsrc(
                 rocdl.make_buffer_ptr(base, num_records_bytes=remaining)
             )
@@ -355,7 +427,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         ### Each K iteration needs 256 scales for its 256 rows (A top + A bottom).
         ### Each lane loads one dword. The 512 lanes load two copies of the same
         ### 256 A scales, so there are only 256 distinct scale values.
-        scaleA_iter = fx.get_iter(argScaleA)
+        scaleA_iter = argScaleA
         scaleA_num_bytes = M * scaleA_stride * 4
         lane_id = tid % 64
         wave_m = wave_id // 4
@@ -415,25 +487,30 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 fx.Float32,
             )
 
+        # LDS read sources built in the prologue, under the first DMAs' latency,
+        # instead of after the last prologue barrier on the path into the loop.
+        _scale_src_cache = {}
+        _at_src_cache = {}
+
+        def scale_a_src(buf, bottom, m_slice, m0):
+            scale_offset = (
+                wave_m * TILE_M
+                + bottom * BLOCK_M
+                + wave_m * 16
+                + lane_id % 16
+                + (m_slice * PHASE_M_REP + m0) * 32
+            )
+            return fx.make_view(
+                fx.add_offset(scale_a_lds_ptrs[buf], scale_offset),
+                fx.make_layout(1, 1),
+            )
+
         def lds_rd_scale_a(buf, bottom, m_slice=0):
-            half_offset = bottom * BLOCK_M
-            wave_copy_offset = wave_m * TILE_M
             scales = []
             for m0 in range_constexpr(PHASE_M_REP):
-                scale_offset = (
-                    wave_copy_offset
-                    + half_offset
-                    + wave_m * 16
-                    + lane_id % 16
-                    + (m_slice * PHASE_M_REP + m0) * 32
-                )
-                scale_src = fx.make_view(
-                    fx.add_offset(
-                        scale_a_lds_ptrs[buf],
-                        scale_offset,
-                    ),
-                    fx.make_layout(1, 1),
-                )
+                scale_src = _scale_src_cache.get((buf, bottom, m_slice, m0))
+                if const_expr(scale_src is None):
+                    scale_src = scale_a_src(buf, bottom, m_slice, m0)
                 scale_frag = fx.make_fragment_like(scale_src)
                 fx.copy(scale_lds_copy_atom, scale_src, scale_frag)
                 scales.append(Vec(scale_frag.load())[0])
@@ -525,7 +602,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         _s2r_Br = [s2r_src0_B_r, s2r_src1_B_r]
 
         def lds_rd_At(lds_idx, m_slice=0):
-            src = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[lds_idx], m_slice))
+            src = _at_src_cache.get((lds_idx, m_slice))
+            if const_expr(src is None):
+                src = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[lds_idx], m_slice))
             fx.copy(lds_copy_atom, src, dest_frag_A_t)
 
         def lds_rd_Ab(lds_idx, m_slice=0):
@@ -540,7 +619,6 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
 
         # Scalar LDS bases plus static chunk offsets avoid per-load address
         # VGPRs. A and unshuffled B share the grouped-row / dual-padding map.
-        _elem_bytes = element_type.width // 8  # fp8 = 1
 
         def dma_dst_ptr(root_view, byte_offset):
             # Keep a typed byte pointer until the final raw-DMA boundary,
@@ -560,13 +638,6 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         )
         _dst_stride = _copy_g2s.partition_D(ldsA_t_wr[0]).stride[1].to_py_value()
 
-        # Per-wave LDS base in the dual-padding layout; readfirstlane is called once.
-        _a_wave_off_elems = wave_id % 2 * (8 * BLOCK_K + 16) + wave_id // 2 * (
-            2 * (8 * BLOCK_K + 16) + 32
-        )
-        _a_wave_off_bytes = rocdl.readfirstlane(
-            T.i32, (_a_wave_off_elems * _elem_bytes).ir_value()
-        )
         _b_wave_off_bytes = _a_wave_off_bytes  # Unshuffled B uses the same layout as A.
 
         dma_aT_dst = [
@@ -586,35 +657,26 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
         ]
 
-        # Per-thread (row, k) source mapping: lane row tid // 8, K chunk tid % 8.
-        a_lane_row = tid // 8
-        a_lane_k = tid % 8 * elements_per_128b
-        # Each group of 8 lanes copies one row per load (16 FP8 elements per lane).
-        # 8 lane-rows per wave would divide BM/BN into 8 groups. each group is 16m/16n(16 contineous rows/columns).
-        # 2 contineous lane-rows would have load A/B with stride of 16m/16n.
-        a_local_row = a_lane_row % 8 * (BLOCK_M // 8) + a_lane_row // 8
-        lane_src_offset = (a_local_row * K + a_lane_k) * _elem_bytes
-        slice_chunk_src_offsets = [
-            [
-                lane_src_offset + (half * BLOCK_M + chunk * 8) * K * _elem_bytes
-                for chunk in range_constexpr(BLOCK_M // 64)
-            ]
-            for half in range_constexpr(2)
-        ]
-
         def a_dma_rsrc(ki):
             return dma_resource(
-                a_iter, a_num_bytes, fx.Int32(ki) * BLOCK_K * _elem_bytes
+                a_iter, a_num_bytes, fx.Int32(ki) * BLOCK_K * _elem_bytes, K
             )
 
         def b_dma_rsrc(ki):
             byte_offset = fx.Int32(ki) * BLOCK_K * _elem_bytes
+            k_end = K * _elem_bytes
             if const_expr(preshuffle_b):
                 # Each 16-row group stores its K tile as one 16x128-byte block.
                 byte_offset = byte_offset * 16
-            return dma_resource(b_iter, b_num_bytes, byte_offset)
+                k_end = k_end * 16
+            return dma_resource(b_iter, b_num_bytes, byte_offset, k_end)
 
-        def raw_g2s(rsrc, dst_base, half):
+        # One N tile (preshuffled B): each A tile is read by one WG only, so
+        # load it non-temporal (aux 2, nt). With plain B the effect changed
+        # sign between processes.
+        a_aux = 2 if N <= TILE_N and preshuffle_b else 0
+
+        def raw_g2s(rsrc, dst_base, half, aux=0):
             for chunk in range_constexpr(BLOCK_M // 64):
                 dest_lds_m0 = _lds_byte_ptr(
                     dst_base,
@@ -627,27 +689,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     slice_chunk_src_offsets[half][chunk],
                     fx.Int32(0),
                     fx.Int32(0),
-                    fx.Int32(0),
+                    aux,  # a Python int: an fx.Int32 aux is dropped silently
                 )
 
         if const_expr(preshuffle_b):
-            # Each wave copies a contiguous 16x64-byte block; two instructions
-            # per quadrant retain the existing pipeline's vmcnt accounting.
-            # [N//16, K//128, 4k2, 2k1, 16n0, 16k0] view as [N//16, K//128, 2k3, 2k2, 2k1, 16n0, 16k0]
-            # [2k2, 2k1, 16n0, 16k0] is tile for one  DWORDx4 copy per wave.
-            # Global offset(n,k) = (n//16)*16*K + (k//16)*256
-            #                       + (n%16)*16 + k%16.
-            src_voffset = (
-                (wave_id // 2) * 16 * K + (wave_id % 2) * 1024 + (tid % 64) * 16
-            )
-            preshuffle_slice_chunk_src_offsets = [
-                [
-                    src_voffset + (quadrant * BLOCK_N + chunk * 64) * K
-                    for chunk in range_constexpr(2)
-                ]
-                for quadrant in range_constexpr(2)
-            ]
-            lds_wave_offset = rocdl.readfirstlane(T.i32, (wave_id * 1024).ir_value())
 
             def preshuffle_g2s(b_rsrc, root_view, quadrant):
                 for chunk in range_constexpr(2):
@@ -665,10 +710,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     )
 
         def async_copy_At(lds_idx, ki):
-            raw_g2s(a_dma_rsrc(ki), dma_aT_dst[lds_idx], 0)
+            raw_g2s(a_dma_rsrc(ki), dma_aT_dst[lds_idx], 0, a_aux)
 
         def async_copy_Ab(lds_idx, ki):
-            raw_g2s(a_dma_rsrc(ki), dma_aB_dst[lds_idx], 1)
+            raw_g2s(a_dma_rsrc(ki), dma_aB_dst[lds_idx], 1, a_aux)
 
         # b_rsrc: a descriptor prebuilt by b_dma_rsrc(ki), built here if None.
         def async_copy_Bl(lds_idx, ki, b_rsrc=None):
@@ -698,14 +743,45 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         rocdl.sched_barrier(0)
         async_copy_Ab(lds_idx=0, ki=0)
         rocdl.sched_barrier(0)
+        _at_src_cache[(0, 0)] = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[0], 0))
+        for m0 in range_constexpr(PHASE_M_REP):
+            _scale_src_cache[(0, 0, 0, m0)] = scale_a_src(0, 0, 0, m0)
+        rocdl.sched_barrier(0)
+
+        # Zero the accumulators and the P FIFO here, under the first DMAs'
+        # latency. LLVM materialises fill(0), a constant, as ~150 v_mov_b32 at
+        # the loop entry after the last prologue barrier; inline-asm zeros are
+        # opaque, so they are issued where they stand.
+        def _zero_frag(frag, n_rep, m_rep):
+            n = 4 * n_rep * m_rep
+            res = _llvm.inline_asm(
+                ir.Type.parse("!llvm.struct<(" + ", ".join(["f32"] * n) + ")>"),
+                [],
+                "\n".join(f"v_mov_b32 ${i}, 0" for i in range(n)),
+                ",".join(["=v"] * n),
+                has_side_effects=True,
+            )
+            for n0 in range_constexpr(n_rep):
+                for m in range_constexpr(m_rep):
+                    base = 4 * (n0 * m_rep + m)
+                    frag[None, n0, m].store(
+                        Vec.from_elements(
+                            [
+                                fx.Float32(_llvm.extractvalue(T.f32, res, [base + e]))
+                                for e in range(4)
+                            ],
+                            fx.Float32,
+                        )
+                    )
+
+        for frag in (frag_C_tl, frag_C_tr, frag_C_bl, frag_C_br):
+            _zero_frag(frag, N_REP, 2 * PHASE_M_REP)
+        _zero_frag(frag_P, N_REP, PHASE_M_REP)
+        rocdl.sched_barrier(0)
         # Offset the two groups of four waves by one stage. The lower group
         # closes this unmatched barrier after the final FIFO drain.
         if wave_id >= 4:
             rocdl.s_barrier()
-        frag_C_tl.fill(0)
-        frag_C_tr.fill(0)
-        frag_C_bl.fill(0)
-        frag_C_br.fill(0)
 
         vm_load_cnt_a = 2
         vm_load_cnt_b = 2
@@ -732,7 +808,6 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
 
         lds_rd_Bl(0)
 
-        frag_P.fill(0)
         # Register fragments are promoted to loop-carried SSA automatically;
         # FP8 register storage uses the compiler's integer representation.
         # Initialize the pending P scales once, then let range carry updates.
@@ -770,6 +845,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     T.i32, [], "s_mov_b32 $0, 2", "=s", has_side_effects=False
                 )
             )
+        # One trip (K=256): every k+1 A_b reload and k+2 DMA of the loop lies
+        # past K. Zero-size loads still pay VMEM issue and vmcnt slots, so none
+        # is issued, and BL s1's wait waits for every load.
+        ONE_TRIP = num_tiles == 2
         for kidx in range(0, loop_end, 2):
             fifo_scale_a_0 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
             fifo_scale_b_0 = fx.Float32(0)
@@ -810,7 +889,8 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                         mfma_scaleA = lds_rd_scale_a(tick, 0, m_slice)
                     if const_expr(m_slice == 0 and unroll_idx == 1):
                         mfma_scaleB = load_scale_b(ki=ki)
-                        async_copy_Ab(lds_idx=tock, ki=ki + 1)
+                        if const_expr(not ONE_TRIP):
+                            async_copy_Ab(lds_idx=tock, ki=ki + 1)
                     rocdl.sched_barrier(0)
 
                     begin_compute_phase()
@@ -831,9 +911,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                         # phase's LDS reads instead of in the next phase,
                         # which issues the B DMA. Plain B is no faster with it.
                         b_rsrc_k2 = None
-                        if const_expr(preshuffle_b):
+                        if const_expr(preshuffle_b and not ONE_TRIP):
                             b_rsrc_k2 = b_dma_rsrc(ki + 2)
-                    else:
+                    elif const_expr(not ONE_TRIP):
                         async_copy_At(lds_idx=tick, ki=ki + 2)
 
                     fifo_scale_a_1, fifo_scale_b_1 = mfma_scaleA, mfma_scaleB[1]
@@ -854,12 +934,15 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     if const_expr(m_slice == 0):
                         # B survives in registers through slice1; its LDS
                         # slot is already free after slice0's reads.
-                        async_copy_Bl(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
+                        if const_expr(not ONE_TRIP):
+                            async_copy_Bl(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
                     else:
                         # Six k+2 A/B loads follow all k+1 loads; ScaleA(k+2)
                         # has not issued yet. W6 before BL[s1].begin lets
                         # L.BL[s1].end confirm every producer's completion.
-                        rocdl.s_waitcnt(vmcnt=vm_load_cnt_a + vm_load_cnt_b * 2)
+                        rocdl.s_waitcnt(
+                            vmcnt=0 if ONE_TRIP else vm_load_cnt_a + vm_load_cnt_b * 2
+                        )
 
                     fifo_scale_a_0, fifo_scale_b_0 = mfma_scaleA, mfma_scaleB[0]
                     begin_compute_phase()
@@ -874,11 +957,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     end_compute_phase()
 
                     if const_expr(m_slice == 0):
-                        async_copy_Br(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
+                        if const_expr(not ONE_TRIP):
+                            async_copy_Br(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
                     else:
                         lds_rd_Bl(lds_idx=tock)
                         rocdl.sched_barrier(0)
-                        async_copy_scale_a(lds_idx=tick, ki=ki + 2)
+                        if const_expr(not ONE_TRIP):
+                            async_copy_scale_a(lds_idx=tick, ki=ki + 2)
 
                     fifo_scale_a_1, fifo_scale_b_1 = mfma_scaleA, mfma_scaleB[1]
                     begin_compute_phase()
@@ -924,7 +1009,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         fragment_mode_1_repeat = TILE_M // 64
 
         c_stage_copy_atom = fx.make_copy_atom(fx.UniversalCopy128b(), out_dtype)
-        c_store_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), out_dtype)
+        # Non-temporal C stores (aux 2): at K=256 nt beat the default by 3-11%
+        # and nt|sc1 by 5.5%; sc0|nt is neutral. Plain B at K >= 512 gains
+        # 1-3% on most shapes.
+        c_store_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), out_dtype)
 
         # Each staged block: 32 C rows with a padded row pitch, split into
         # 8-column pieces indexed [row, col // 8].
@@ -1053,13 +1141,20 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     pred[0] = lane_col < b_rows_left
                 fx.copy(c_store_copy_atom, staged, c_dst, pred=pred)
 
+        # Instruction fetch misses at every 4 KiB code boundary (traced: 640
+        # cycles at 0x2000 before the 1024^3 loop). A .p2align 12 behind an
+        # s_endpgm no wave reaches raises .text to 4 KiB alignment, so the
+        # kernel starts a page. LLVM's own s_endpgm follows, unreached.
+        rocdl.sched_barrier(0)
+        _llvm.inline_asm(None, [], "s_endpgm\n.p2align 12", "", has_side_effects=True)
+
     @flyc.jit
     def launch_gemm(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        scaleA: fx.Tensor,
-        scaleB: fx.Tensor,
+        A: fx.Pointer,
+        B: fx.Pointer,
+        C: fx.Pointer,
+        scaleA: fx.Pointer,
+        scaleB: fx.Pointer,
         M: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
@@ -1070,4 +1165,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             stream=stream,
         )
 
+    # Pointer arguments and M preload into SGPRs at wave launch: no kernarg
+    # s_load and lgkmcnt(0) round trip before the pid math and the first DMA.
+    launch_gemm.compile_hints["llvm_options"] = {
+        "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
+        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    }
     return launch_gemm
