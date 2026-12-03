@@ -10,8 +10,10 @@ from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 
 # matmul utilities
 from aiter.ops.triton.moe.moe_op_gemm_a8w4 import (
+    moe_a8w4_forward,
     moe_gemm_a8w4,
     moe_gemm_torch,
+    prepare_moe_a8w4_weights,
 )
 
 # routing utilities
@@ -345,3 +347,34 @@ def test_op(
     elif not act_mxfp8 and fused_quant:
         tri_y = (tri_y.float() * quant_static_scale).to(ref_y.dtype)
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+@pytest.mark.parametrize("n_tokens", [8, 300, 2048])
+def test_moe_a8w4_forward_graph(n_tokens):
+    # One CUDA graph replayed with new router logits must match eager calls bit for bit.
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 only")
+    E, D, inter, dev = 128, 1024, 256, "cuda"
+    torch.manual_seed(0)
+    weights = prepare_moe_a8w4_weights(
+        torch.randint(0, 256, (E, 2 * inter, D // 2), dtype=torch.uint8, device=dev),
+        torch.randint(119, 122, (E, 2 * inter, D // 32), dtype=torch.uint8, device=dev),
+        torch.randint(0, 256, (E, D, inter // 2), dtype=torch.uint8, device=dev),
+        torch.randint(119, 122, (E, D, inter // 32), dtype=torch.uint8, device=dev),
+    )
+    x = torch.randn((n_tokens, D), device=dev).to(torch.bfloat16)
+    bias = torch.randn(E, device=dev) * 0.1
+    logits = [torch.randn((n_tokens, E), device=dev) for _ in range(3)]
+    static = logits[0].clone()
+    run = lambda: moe_a8w4_forward(x, static, weights, e_score_correction_bias=bias)
+    eager = []
+    for lg in logits:
+        static.copy_(lg)
+        eager.append(run().clone())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    for lg, ref in zip(logits[::-1], eager[::-1]):
+        static.copy_(lg)
+        graph.replay()
+        assert torch.equal(out, ref)

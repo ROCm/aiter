@@ -526,3 +526,46 @@ def _moe_gemm_a8w4(
         )
     else:
         tl.store(YPtrs, out, mask=mask)
+
+
+@triton.jit
+def _omar_block_order(
+    PidMap,
+    Hist,
+    OutMap,
+    n_map,
+    BLOCK_M: tl.constexpr,
+    FOLD: tl.constexpr,
+    LPT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One program: row-block launch list of the omar kernel, built on the GPU from the routing.
+    offs = tl.arange(0, BLOCK)
+    pm = tl.load(PidMap + offs, mask=offs < n_map, other=-1)
+    valid = pm >= 0
+    blk = pm >> 16
+    rows = tl.load(Hist + (pm & 0xFFFF), mask=valid, other=0) - blk * BLOCK_M
+    # Drop the blocks the block before them folds in: an expert's last 1..FOLD rows.
+    keep = valid & ~((blk > 0) & (rows <= FOLD))
+    if LPT:
+        # Longest first, stable: blocks that fold rows, full blocks, blocks of <= BLOCK_M / 2 rows.
+        c0 = keep & (rows > BLOCK_M)
+        c1 = keep & (rows > BLOCK_M // 2) & (rows <= BLOCK_M)
+        c2 = keep & (rows <= BLOCK_M // 2)
+        n0 = tl.sum(c0.to(tl.int32), 0)
+        n1 = tl.sum(c1.to(tl.int32), 0)
+        pos = tl.where(
+            c0,
+            tl.cumsum(c0.to(tl.int32), 0),
+            tl.where(
+                c1,
+                n0 + tl.cumsum(c1.to(tl.int32), 0),
+                n0 + n1 + tl.cumsum(c2.to(tl.int32), 0),
+            ),
+        )
+        pos = pos - 1
+    else:
+        pos = tl.cumsum(keep.to(tl.int32), 0) - 1
+    n = tl.sum(keep.to(tl.int32), 0)
+    tl.store(OutMap + pos, pm, mask=keep)
+    tl.store(OutMap + offs, -1, mask=(offs >= n) & (offs < n_map))

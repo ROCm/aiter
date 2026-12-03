@@ -104,8 +104,11 @@ def routing_sigmoid(
     block_m: int | None = None,
     config: dict | None = None,
     tree: int | None = None,
+    low_id_ties: bool = False,
 ):
-    """Sigmoid(+bias) flat top-k + expert sort + ExptData in one launch. Returns (RoutingData, gather, scatter)."""
+    """Sigmoid(+bias) flat top-k + expert sort + ExptData in one launch. Returns (RoutingData, gather, scatter).
+    On equal scores the higher expert id wins (as routing()); low_id_ties=True keeps the lower id (torch.topk,
+    biased_grouped_topk)."""
     assert logits.dim() == 2 and logits.stride(1) == 1
     assert logits.dtype in (torch.float32, torch.bfloat16)
     assert n_expts_act == 16 and renorm, "only k=16 with renorm is implemented"
@@ -204,6 +207,7 @@ def routing_sigmoid(
         "LB_T1": lb_t1,
         "LB_W0": lb_w0,
         "CAP": 64,
+        "LOW_ID_TIES": low_id_ties,
     }
     # cached launch: skips Triton's per-call argument binding; the key holds everything the binder specializes on
     key = (device, tuple(meta.values())) + tuple(_spec(a) for a in args)
