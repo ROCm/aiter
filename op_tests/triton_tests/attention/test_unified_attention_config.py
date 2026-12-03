@@ -5,19 +5,29 @@
 Requires torch. It does not need a GPU: the table is selected with arch="gfx1250".
 
 Run:
-    python3 -m unittest op_tests.triton_tests.attention.test_unified_attention_config -v
+    PYTHONPATH=. python3 op_tests/triton_tests/attention/test_unified_attention_config.py -v
 """
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from aiter.ops.triton.utils.types import e4m3_dtype
-from aiter.ops.triton.utils.unified_attention_utils import (
-    explain,
-    get_unified_attention_config,
-)
+from aiter.ops.triton.utils._triton import arch_info
+
+# types.py probes the architecture at import. Scope the stub to CPU imports.
+with (
+    patch.object(arch_info, "get_arch", return_value="gfx1250")
+    if not torch.cuda.is_available()
+    else nullcontext()
+):
+    from aiter.ops.triton.utils.types import e4m3_dtype
+    from aiter.ops.triton.utils.unified_attention_utils import (
+        explain,
+        get_unified_attention_config,
+    )
 
 BF16 = torch.bfloat16
 FP16 = torch.float16
@@ -27,12 +37,20 @@ FP8 = e4m3_dtype
 _SMS = 8
 
 
-def _params(q_dtype, kv_dtype, *, head_size=64, max_seqlen_q=1, shuffled=False):
+def _params(
+    q_dtype,
+    kv_dtype,
+    *,
+    head_size=64,
+    max_seqlen_q=1,
+    shuffled=False,
+    max_seqlen_k=8192,
+):
     return SimpleNamespace(
         head_size=head_size,
         head_size_v=head_size,
         max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=8192,
+        max_seqlen_k=max_seqlen_k,
         sliding_window=0,
         shuffled_kv_cache=shuffled,
         q_dtype=q_dtype,
@@ -77,9 +95,47 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
                     # fp8 KV runs 4 stages, bf16 KV 3
                     stages = 4 if kv_dtype == FP8 else 3
                     self.assertEqual(
-                        (attn["num_stages"], attn["waves_per_eu"]), (stages, 2)
+                        (attn["num_stages"], attn["num_warps"], attn["waves_per_eu"]),
+                        (stages, 1, 2),
                     )
                     self.assertEqual(self._split(params)["NUM_SEGMENTS"], 16)
+
+    def test_min_segments_floor_at_high_program_count(self):
+        for q_dtype, kv_dtype in (
+            (BF16, BF16),
+            (BF16, FP8),
+            (FP8, BF16),
+            (FP8, FP8),
+        ):
+            with self.subTest(q=q_dtype, kv=kv_dtype):
+                params = _params(q_dtype, kv_dtype, max_seqlen_k=32768)
+                params.num_sms = 96
+                params.num_seqs = 384
+                params.num_2d_prgms = 384 * 4
+                # The CU budget gives one segment; the decode row floors it at four.
+                self.assertEqual(self._split(params)["NUM_SEGMENTS"], 4)
+
+    def test_tp2_decode_segment_counts(self):
+        for max_k, num_seqs, segments in (
+            (32768, 168, 4),
+            (131072, 44, 16),
+            (131072, 48, 8),
+            (1048576, 8, 64),
+        ):
+            with self.subTest(max_k=max_k, num_seqs=num_seqs):
+                params = _params(FP8, FP8, max_seqlen_k=max_k)
+                params.num_sms = 96
+                params.num_seqs = num_seqs
+                params.num_2d_prgms = num_seqs * 4
+                self.assertEqual(self._split(params)["NUM_SEGMENTS"], segments)
+
+    def test_short_context_limits_the_segment_floor(self):
+        for max_k, segments in ((1, 1), (64, 1), (65, 2), (128, 2)):
+            with self.subTest(max_k=max_k):
+                params = _params(BF16, FP8, max_seqlen_k=max_k)
+                params.num_sms = 96
+                params.num_2d_prgms = 168 * 4
+                self.assertEqual(self._split(params)["NUM_SEGMENTS"], segments)
 
     def test_fp16_decode_shares_the_bf16_entry(self):
         params = _params(FP16, FP16)
