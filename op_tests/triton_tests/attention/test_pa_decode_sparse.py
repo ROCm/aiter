@@ -1077,6 +1077,22 @@ def _boost_rows(cache, kv_deq, rows, boost, nope=448):
     kv_deq[rows, :nope] *= torch.exp2(boost.float())[:, None]
 
 
+def _set_uniform_nope_row(cache, kv_deq, row, scale_exp, nope=448):
+    """Set one trailer-layout NoPE row to 1.0 * 2^scale_exp exactly."""
+    nb, block, row_bytes = cache.shape
+    data_bytes = row_bytes - 8
+    flat = cache.view(nb, block * row_bytes)
+    data = flat[:, : block * data_bytes].view(nb, block, data_bytes)
+    exps = flat[:, block * data_bytes :].view(nb, block, 8)
+    page, off = row // block, row % block
+    one = torch.tensor(1.0, dtype=torch.float8_e4m3fn, device=cache.device).view(
+        torch.uint8
+    )
+    data[page, off, :nope] = one
+    exps[page, off, : nope // 64] = scale_exp + 127
+    kv_deq[row, :nope] = float(2**scale_exp)
+
+
 class _LaunchSpy:
     """Stands in for the gfx950 sparse MLA kernel and records PERSIST per launch."""
 
@@ -1096,9 +1112,9 @@ class _LaunchSpy:
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     """DSv4 prefill (64 heads, more tokens than CUs, SWA + top-k, fused epilogue)
-    takes the persistent grid with the lazy softmax. Rows past a segment's first
-    tile get scores up to ~2^10 larger, so a row max jumps late in the walk by
-    more than LAZY_T (deferred rescale) and LAZY_OVF (exact redo) log2 units.
+    takes the persistent grid with the lazy softmax. Boosted rows force max
+    growth after a segment's first tile, including a controlled x~=32 row with
+    V~=2^110: speculative P*V overflows fp32, while exact softmax stays finite.
     Segments are ragged: empty, partial, and all-sentinel."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -1132,6 +1148,29 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
         extra_hot,
         torch.randint(6, 11, extra_hot.shape, device=device),
     )
+    # A finite-overflow regression. The first tile's scores stay near zero; row
+    # 64 has x ~= 32 in the base-2 softmax domain and V ~= 2^110. Multiplying
+    # speculative P ~= 2^32 by V before rebasing overflows fp32, although the
+    # exact online-softmax contribution is finite.
+    overflow_t, overflow_exp, overflow_x = 4, 110, 32.0
+    overflow_row = overflow_t * main_len + 64
+    _set_uniform_nope_row(main_cache, main_deq, overflow_row, overflow_exp)
+    q[overflow_t] = 0
+    qval = overflow_x / (
+        448 * float(2**overflow_exp) * softmax_scale * 1.4426950408889634
+    )
+    q[overflow_t, :, :448] = qval
+    first_scores = (
+        q[overflow_t, 0].float()
+        @ main_deq[overflow_t * main_len : overflow_t * main_len + 64].T
+    ) * (softmax_scale * 1.4426950408889634)
+    hot_score = (
+        (q[overflow_t, 0].float() * main_deq[overflow_row]).sum()
+        * softmax_scale
+        * 1.4426950408889634
+    )
+    jump = (hot_score - first_scores.max()).item()
+    assert 24 < jump < 40, f"overflow regression needs x~=32, got {jump=:.2f}"
 
     g = torch.Generator().manual_seed(1)
     main_lens = torch.full((T,), main_len, dtype=torch.int64)
@@ -1202,9 +1241,19 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     # Per token: hot tokens' outputs are ~2^10 larger than the rest.
     no_keys = (main_lens == 0) & ((extra_lens == 0) | (torch.arange(T) % 5 == 1))
     assert (out[no_keys.to(device)] == 0).all()
+    assert torch.isfinite(out[overflow_t]).all()
+    downscale = float(2**-overflow_exp)
+    torch.testing.assert_close(
+        out[overflow_t] * downscale,
+        ref[overflow_t] * downscale,
+        atol=tol,
+        rtol=tol,
+    )
     err = (out - ref).flatten(1).norm(dim=1)
     rel = err / ref.flatten(1).norm(dim=1).clamp(min=1e-6)
-    rel = rel[~no_keys.to(device)]
+    checked = ~no_keys.to(device)
+    checked[overflow_t] = False  # its unscaled f32 norm intentionally overflows
+    rel = rel[checked]
     assert rel.max().item() < tol, f"worst token rel-err {rel.max().item():.3e}"
 
 
