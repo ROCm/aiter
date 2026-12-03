@@ -227,18 +227,19 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
       uses for layers with attention sinks.
 
     The total budget is 200,000 launches, split between these cases rather
-    than added to. It is high on purpose: on a quiet day the unfixed object
-    produced only 2 events in 30,000 launches, so a short run would pass by
-    luck. On one
-    MI355X the unfixed object gave 85 differing requests in 60,000 launches on
-    the day this test was written, and 2 in 30,000 on another day, so a shorter
-    run would pass by luck. It stops at the first differing request.
+    than added to. It is high on purpose: the unfixed object gave 85 differing
+    requests in 60,000 launches on one day and only 2 in 30,000 on another, so a
+    shorter run would pass by luck. Each case stops at its first difference.
     """
     nhead, kv_lora_rank, qk_head_dim, num_kv = 16, 512, 576, 65536
     sm_scale = 1.0 / 16
     one = torch.ones(1, dtype=torch.float)
-    bs, kv_len = 128, 428
+    bs = 128
+    runs = 5
     rounds = 15000
+    kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
+    kv_indptr = torch.arange(bs + 1, dtype=torch.int)
+    kv_last_page_lens = torch.ones(bs, dtype=torch.int)
 
     def tile_count_case(kv_len: int, rounds: int, label: str) -> None:
         """Launches of one input compared bit for bit, stopping at the first difference."""
