@@ -2025,10 +2025,9 @@ def _fused_config(
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT or (
-        quant == "a8w4" and layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT)
+        quant == "a8w4" and layout == K26_EP8_LAYOUT
     ):
-        # EP8 Kimi-K2.6 / DeepSeek-V4-Pro A8W4 take the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and
-        # launch protocol.
+        # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)

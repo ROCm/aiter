@@ -361,9 +361,9 @@ def test_large_m_capacity_validated():
                 _plan(mtpr, large=True)
 
 
-# Every EP8 V4-Pro A8W4 fused launch config (the EP8 V4.1-Flash small-input
-# tune and the hidden-7168 large-input tune): a change must be a tune's. On a
-# mismatch the assertion shows the current table.
+# Every EP8 V4-Pro A8W4 fused launch config (the untuned small-input configs and
+# the hidden-7168 large-input tune): a change must be a tune's. On a mismatch
+# the assertion shows the current table.
 _FUSED_CASES = (
     (256, 0),
     (256, 1),
@@ -398,7 +398,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "b807c77f5e49a70f3507cac1a18a44940c2be8623d8a7a08482efaf11466c2af"
+_FUSED_DIGEST = "075cbf37f58f054e8ed4661db54fb2b87cc7c29db374881911ec42b134b325cb"
 
 
 def test_fused_configs_unchanged():
@@ -439,19 +439,23 @@ def test_max_tokens_is_the_route_switch():
 
 
 def test_ep8_h7168_fused_configs():
-    """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs; below MAX_MTPR_CLASS its
-    large-input kernels and Kimi-K2.6's take one hidden-7168 tune, with dedup rows.
+    """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
+    knobs; below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with dedup rows.
     """
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         knobs = (config.fused_stage1, config.fused_stage2)
+        k26 = select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
-            k26 = select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
             assert knobs == (k26.fused_stage1, k26.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
         else:
+            assert knobs == (FusedStage1Knobs(), FusedStage2Knobs()), (mtpr, tokens)
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
-            assert knobs == (flash.fused_stage1, flash.fused_stage2), (mtpr, tokens)
+            assert (k26.fused_stage1, k26.fused_stage2) == (
+                flash.fused_stage1,
+                flash.fused_stage2,
+            ), (mtpr, tokens)
 
 
 def test_kimi_k26_fused_layout():
@@ -666,9 +670,9 @@ def test_small_m_token_rows_live_in_the_payload_arena(mtpr):
 
 
 def test_route_payload_sharing():
-    """The EP8 V4.1-Flash large-input runtime ends with an all-rank barrier, so it shares the instance's payload
-    arena; the EP4 and EP8 V4-Pro small- (tok_done) and large-input (comb_tok_wait) runtimes can end before their
-    peers, so they keep their own.
+    """The EP8 V4-Pro small-input and EP8 V4.1-Flash large-input runtimes end with an all-rank barrier, so they share
+    the instance's payload arena; the EP4 small- (tok_done) and large-input (comb_tok_wait) runtimes and EP8
+    V4-Pro's large-input one (comb_tok_wait) can end before their peers, so they keep their own.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
@@ -688,7 +692,7 @@ def test_route_payload_sharing():
         "topk": 6,
     }
     for mtpr in DEFAULT_SMALL_M_MTPRS:
-        assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
+        assert SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
         assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep4)
     for mtpr in LARGE_M_MTPRS:
         assert not LargeMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
