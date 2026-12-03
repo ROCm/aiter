@@ -438,9 +438,10 @@ def test_ep8_fused_configs_keep_fused_knobs_off():
         assert config.fused_stage2 == FusedStage2Knobs(), (mtpr, tokens)
 
 
-# Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune): they enter the
-# table only when set, so a pinned digest changes only where a config sets one.
-_LATE_KNOBS = ("stream_w",)
+# Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune, bf16_rows_always
+# and en_order with the V4.1-Flash draft layout and per-bucket tables): they enter the table only when set, so a
+# pinned digest changes only where a config sets one.
+_LATE_KNOBS = ("stream_w", "bf16_rows_always", "en_order")
 
 
 def _knob_table(config):
@@ -462,9 +463,9 @@ def _knob_table(config):
 
 
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
-# small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
-# table.
-_EP4_FUSED_DIGEST = "b1218fbd741d721f7764c6c060675330721539bcc81039b92df71041b76c84a5"
+# small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
+# (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
+_EP4_FUSED_DIGEST = "88a1c2db11149a168dc1258e40be71b2e1953f38a1ff99c703926834f5079a85"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -519,9 +520,10 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 
 
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
-# current table. Pinned with the ring GEMM cores at every small-input bucket.
+# current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
+# (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "38843726c347f475ba42aabc4261d7570236a9e0381429846f7d2a220910b397"
+    "6fae265b4469975ff014076867c69ce90ad868f6f8926441e6527a096ff75458"
 )
 
 
@@ -579,13 +581,19 @@ def test_small_m_ring_geometry(shape, quant):
 
 
 def test_ep4_dispatch_cus_cover_two_expert_waves():
-    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224."""
+    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224 (the buckets of the EP4
+    per-bucket table take its producer count)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        _V41_FLASH_EP4_SMALL_KNOBS,
+    )
+
     for tokens in (1, 4, 8, 16, 32, 64, 128, 256, 512):
         ep8 = select_fused_config(tokens, 512).stage1.num_dispatch_cu
         ep4 = select_fused_config(
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
-        assert ep4 == min(224, 2 * ep8), tokens
+        table = _V41_FLASH_EP4_SMALL_KNOBS.get(tokens, {}).get("stage1", {})
+        assert ep4 == table.get("num_dispatch_cu", min(224, 2 * ep8)), tokens
     assert (
         select_fused_config(8192, 8192, **V41_FLASH_EP4_SHAPE).stage1.num_dispatch_cu
         == 192
