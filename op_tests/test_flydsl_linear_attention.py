@@ -1386,6 +1386,8 @@ def test_gdn_fused_arrival_counter_is_per_stream():
     side = torch.cuda.Stream(device=dev)
     with torch.cuda.stream(side):
         b = gdn_decode._arrival_counter(dev, 1000)
+    # b is zero-filled on the side stream: wait for it before reading b here
+    side.synchronize()
     assert b.data_ptr() != a.data_ptr() and not b.any()
 
 
