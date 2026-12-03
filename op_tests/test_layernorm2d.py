@@ -2,13 +2,33 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import itertools
+import math
+import sys
 
+import pandas as pd
 import torch
 import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.test_common import checkAllclose, perftest
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import norm as aiter_norm
+from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
+
+torch.set_default_device("cuda")
+
+# Architectures the plain sweep is validated on.
+PLAIN_GFX = ["gfx942", "gfx950"]
+
+# Input layouts of the plain interfaces. All but "contiguous" are views the
+# FlyDSL kernel cannot read in place.
+LAYOUTS = ["contiguous", "row_strided", "col_strided", "permuted"]
+
+# Relative half-ulp of each dtype, doubled.
+RTOL = {dtypes.fp16: 2.0**-10, dtypes.bf16: 2.0**-8}
+ATOL = 1e-3
+SENTINEL = 1234.0
 
 
 @perftest()
@@ -91,46 +111,318 @@ def test_layernorm2d_fuseAdd(dtype, m, n):
     checkAllclose(res_a, res_b, msg="res check")
 
 
-parser = argparse.ArgumentParser(
-    description="Test layernorm2d performance and correctness",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=dtypes.str2Dtype,
-    choices=[dtypes.d_dtypes["bf16"]],
-    nargs="*",
-    default=[dtypes.d_dtypes["bf16"]],
-    help="""Data type.
+def _guarded(shape, dtype):
+    """A random tensor of ``shape`` that is a view between two NaN rows, so a
+    read outside it turns the result into NaN."""
+    buf = torch.full((shape[0] + 2, *shape[1:]), float("nan"), dtype=dtype)
+    buf[1:-1] = torch.randn(shape, dtype=dtype)
+    return buf[1:-1]
+
+
+def _make_input(shape, dtype, layout):
+    """Rows with a distinct mean and scale each, in the requested layout."""
+    n = shape[-1]
+    rows = math.prod(shape[:-1])
+    scale = torch.linspace(0.5, 2.0, rows).reshape(*shape[:-1], 1)
+    shift = torch.linspace(-1.0, 1.0, rows).reshape(*shape[:-1], 1)
+    dense = (_guarded(shape, dtypes.fp32) * scale + shift).to(dtype)
+    if layout == "contiguous":
+        buf = torch.full((rows + 2, n), float("nan"), dtype=dtype)
+        buf[1:-1] = dense.reshape(rows, n)
+        x = buf[1:-1].view(shape)
+    elif layout == "row_strided":
+        # The model's k slice of a packed [.., 8n] hidden state.
+        buf = torch.full((*shape[:-1], 8 * n), float("nan"), dtype=dtype)
+        buf[..., 6 * n : 7 * n] = dense
+        x = buf[..., 6 * n : 7 * n]
+    elif layout == "col_strided":
+        buf = torch.full((*shape[:-1], 2 * n), float("nan"), dtype=dtype)
+        buf[..., ::2] = dense
+        x = buf[..., ::2]
+    elif layout == "permuted":
+        # Dense, but not in row order; needs more than two dimensions.
+        x = dense.transpose(0, -2).contiguous().transpose(0, -2)
+    else:
+        raise ValueError(layout)
+    assert x.shape == torch.Size(shape) and torch.equal(x, dense)
+    return x
+
+
+def run_ref(x, weight, bias, eps, x_bias):
+    """fp32 reference and the per-element error bound of a ``dtype`` kernel.
+
+    Not timed. The bound is the output rounding plus, with ``x_bias``, the
+    first-order effect of rounding ``x + x_bias`` to ``dtype``, which the
+    FlyDSL backend does before the kernel: with ``e`` the rounding of an
+    element and ``E`` its maximum over the row, the element itself, the row
+    mean and the row variance move the normalized value ``z`` by at most
+    ``rstd * (e + E + |z| * E)``, which the affine scale amplifies.
+    """
+    rtol = RTOL[x.dtype]
+    x32 = x.to(dtypes.fp32)
+    w32 = weight.to(dtypes.fp32)
+    if x_bias is not None:
+        x32 = x32 + x_bias.to(dtypes.fp32)
+    ref = F.layer_norm(x32, (x.shape[-1],), w32, bias.to(dtypes.fp32), eps)
+    bound = ATOL + rtol * ref.abs()
+    if x_bias is not None:
+        mean = x32.mean(dim=-1, keepdim=True)
+        rstd = (x32.var(dim=-1, keepdim=True, correction=0) + eps).rsqrt()
+        z = (x32 - mean) * rstd
+        e = rtol * x32.abs()
+        e_max = e.amax(dim=-1, keepdim=True)
+        bound = bound + w32.abs() * rstd * (e + e_max + z.abs() * e_max)
+    return ref, bound
+
+
+def _assert_no_ck():
+    loaded = [name for name in sys.modules if name.endswith("module_norm")]
+    assert not loaded, f"the CK layernorm module was loaded: {loaded}"
+
+
+@benchmark()
+def test_layernorm_plain(dtype, shape, layout, x_bias, seed=0):
+    """``layer_norm`` and ``layernorm2d_fwd`` against an fp32 torch reference."""
+    torch.manual_seed(seed)
+    n = shape[-1]
+    m = math.prod(shape[:-1])
+    eps = 1e-5
+    x = _make_input(shape, dtype, layout)
+    weight = _guarded((1, n), dtype)[0]
+    bias = _guarded((1, n), dtype)[0]
+    xb = _guarded((1, n), dtype)[0] if x_bias else None
+    ref, bound = run_ref(x, weight, bias, eps, xb)
+    x_before = x.clone()
+
+    candidates = {
+        "layer_norm": lambda: aiter.layer_norm(x, weight, bias, eps, xb),
+        "layernorm2d_fwd": lambda: aiter.layernorm2d_fwd(x, weight, bias, eps, xb),
+    }
+    flops = 7 * m * n
+    nbytes = (2 * m * n + 2 * n) * x.element_size()
+
+    ret = {"gfx": get_gfx_runtime()}
+    outs = {}
+    for name, fn in candidates.items():
+        out, us = run_perftest(fn)
+        outs[name] = out
+        assert out.shape == x.shape and out.dtype == dtype, (out.shape, out.dtype)
+        assert torch.equal(x, x_before), f"{name}: the input was modified"
+        delta = (out.to(dtypes.fp32) - ref).abs()
+        # NaN (a read outside a tensor) compares false and fails here.
+        excess = (delta - bound).max().item()
+        assert excess <= 0, (
+            f"{name}: |out - ref| exceeds the bound by {excess:.4g} "
+            f"(max |out - ref| {delta.max().item():.4g})"
+        )
+        err = checkAllclose(
+            ref, out.to(dtypes.fp32), rtol=1e-2, atol=1e-2, msg=f"{name}: "
+        )
+        # With x_bias the bound above is the criterion: the rounding of
+        # x + x_bias leaves a few bf16 elements outside this fixed tolerance.
+        assert err == 0 or x_bias, f"{name}: {err:.2%} outside rtol/atol"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+        ret[f"{name} max_abs"] = delta.max().item()
+    assert torch.equal(outs["layer_norm"], outs["layernorm2d_fwd"])
+
+    if not aiter_norm._use_triton():
+        # The public interfaces allocate their output, so a write outside it
+        # is looked for at the launch wrapper: the rows it writes lie between
+        # two sentinel rows, and must equal what the interface returned.
+        from aiter.ops.flydsl.layernorm import layernorm_rows
+
+        rows = x if xb is None else x + xb
+        rows = rows.reshape(m, n).contiguous()
+        buf = torch.full((m + 2, n), SENTINEL, dtype=dtype)
+        layernorm_rows(buf[1:-1], rows, weight, bias, eps)
+        torch.cuda.synchronize()
+        assert torch.equal(buf[1:-1], outs["layer_norm"].reshape(m, n))
+        assert (buf[0] == SENTINEL).all() and (
+            buf[-1] == SENTINEL
+        ).all(), "the kernel wrote outside its output rows"
+    return ret
+
+
+def test_flydsl_backend():
+    """On the architectures CK served, both interfaces launch the FlyDSL
+    kernel: the CK bindings are not called and their module is not loaded."""
+    from aiter.ops.flydsl import layernorm as flydsl_layernorm
+
+    def ck_called(*args, **kwargs):
+        raise AssertionError("a CK layernorm binding was called")
+
+    launches = []
+    run_compiled = flydsl_layernorm._run_compiled
+
+    def counting(*args, **kwargs):
+        launches.append(args[0])
+        return run_compiled(*args, **kwargs)
+
+    saved = aiter_norm.layer_norm_ck, aiter_norm.layernorm2d_fwd_ck
+    aiter_norm.layer_norm_ck = aiter_norm.layernorm2d_fwd_ck = ck_called
+    flydsl_layernorm._run_compiled = counting
+    try:
+        x = torch.randn(4, 64, dtype=dtypes.bf16)
+        w = torch.randn(64, dtype=dtypes.bf16)
+        b = torch.randn(64, dtype=dtypes.bf16)
+        aiter.layer_norm(x, w, b, 1e-5)
+        aiter.layernorm2d_fwd(x, w, b, 1e-5)
+        aiter.layer_norm(x, w, b, 1e-5, w)
+        aiter.layernorm2d_fwd(x, w, b, 1e-5, w)
+    finally:
+        aiter_norm.layer_norm_ck, aiter_norm.layernorm2d_fwd_ck = saved
+        flydsl_layernorm._run_compiled = run_compiled
+    assert len(launches) == 4, f"{len(launches)} FlyDSL launches for 4 calls"
+    _assert_no_ck()
+
+
+def test_dtype_errors():
+    """Unsupported dtypes raise RuntimeError, as the CK binding did."""
+    x = torch.randn(4, 64, dtype=dtypes.bf16)
+    w = torch.randn(64, dtype=dtypes.bf16)
+    for args in (
+        (x.to(dtypes.fp32), w.to(dtypes.fp32), w.to(dtypes.fp32)),
+        (x, w.to(dtypes.fp16), w),
+        (x, w, w.to(dtypes.fp32)),
+    ):
+        for fn in (aiter.layer_norm, aiter.layernorm2d_fwd):
+            try:
+                fn(*args, 1e-5)
+            except RuntimeError:
+                continue
+            raise AssertionError(f"{fn.__name__} accepted {[a.dtype for a in args]}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="Test layernorm2d performance and correctness",
+    )
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        choices=[dtypes.d_dtypes["bf16"]],
+        nargs="*",
+        default=[dtypes.d_dtypes["bf16"]],
+        help="""Data type of the fused-add test.
     e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-m",
-    type=int,
-    nargs="?",
-    default=128,
-    help="""Number of rows in the input tensor.
+    )
+    parser.add_argument(
+        "-m",
+        type=int,
+        nargs="?",
+        default=128,
+        help="""Number of rows of the fused-add test.
     e.g.: -m 128""",
-)
-parser.add_argument(
-    "-n",
-    type=int,
-    nargs="?",
-    default=8192,
-    help="""Number of columns in the input tensor.
+    )
+    parser.add_argument(
+        "-n",
+        type=int,
+        nargs="?",
+        default=8192,
+        help="""Number of columns of the fused-add test.
     e.g.: -n 8192""",
-)
-args = parser.parse_args()
-# for dtype in [dtypes.fp16, dtypes.bf16]:
-#     for m in [1, 2, 4, 8, 16, 32, 64, 128, 256]:
-#         for n in [4096, 8192, 16384, 32768, 65536]:
-#             test_layernorm2d(dtype, m, n)
-for dtype in args.dtype:
-    test_layernorm2d_fuseAdd(dtype, args.m, args.n)
+    )
+    parser.add_argument(
+        "--plain-dtype",
+        type=dtypes.str2Dtype,
+        choices=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
+        nargs="*",
+        default=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
+        help="""Data types of the plain layer_norm / layernorm2d_fwd sweep.
+    e.g.: --plain-dtype bf16""",
+    )
+    parser.add_argument(
+        "-s",
+        "--shape",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[
+            # m = 1 and row lengths that are odd, not a multiple of 4 / 8 / 16,
+            # and on both sides of the 256-thread block.
+            (1, 1),
+            (1, 7),
+            (3, 10),
+            (5, 255),
+            (2, 257),
+            (4, 1000),
+            (3, 4095),
+            (128, 4096),
+            (2, 4100),
+            (128, 8192),
+            (1, 65536),
+            # More than two dimensions.
+            (3, 5, 768),
+            (2, 3, 4, 100),
+        ],
+        help="""Input shapes of the plain sweep; the last dimension is normalized.
+    e.g.: -s 128,8192 2,3,768""",
+    )
+    parser.add_argument(
+        "-l",
+        "--layout",
+        type=str,
+        choices=LAYOUTS,
+        nargs="*",
+        default=LAYOUTS,
+        help="""Input layouts of the plain sweep.
+    e.g.: -l contiguous permuted""",
+    )
+    parser.add_argument(
+        "--x-bias",
+        type=int,
+        choices=[0, 1],
+        nargs="*",
+        default=[0, 1],
+        help="""Whether the plain sweep passes x_bias.
+    e.g.: --x-bias 0""",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        nargs="*",
+        default=[0],
+        help="""Seeds of the plain sweep's random inputs.
+    e.g.: --seed 0 1 2""",
+    )
+    args = parser.parse_args()
+
+    # The plain interfaces are validated where the FlyDSL kernel serves them.
+    # They run first: the fused-add interface below still loads the CK module.
+    if get_gfx_runtime() in PLAIN_GFX:
+        if not aiter_norm._use_triton():
+            test_flydsl_backend()
+            test_dtype_errors()
+        for dtype in args.plain_dtype:
+            df = [
+                test_layernorm_plain(dtype, shape, layout, x_bias, seed)
+                for shape, layout, x_bias, seed in itertools.product(
+                    args.shape, args.layout, args.x_bias, args.seed
+                )
+                if not (layout == "permuted" and len(shape) == 2)
+            ]
+            aiter.logger.info(
+                "layer_norm / layernorm2d_fwd %s summary (markdown):\n%s",
+                dtype,
+                pd.DataFrame(df).to_markdown(index=False),
+            )
+        if not aiter_norm._use_triton():
+            _assert_no_ck()
+    else:
+        aiter.logger.warning(
+            "%s: skipping the plain layer_norm / layernorm2d_fwd sweep, which is "
+            "validated on %s only",
+            get_gfx_runtime(),
+            PLAIN_GFX,
+        )
+
+    for dtype in args.dtype:
+        test_layernorm2d_fuseAdd(dtype, args.m, args.n)
 
 
-# print('\nstart fuse add test')
-# for dtype in [dtypes.fp16, dtypes.bf16]:
-#     for m in [1, 2, 4, 8, 16, 32, 64, 128, 256]:
-#         for n in [4096, 8192, 16384, 32768, 65536]:
-#             test_layernorm2d_fuseAdd(dtype, m, n)
+if __name__ == "__main__":
+    main()

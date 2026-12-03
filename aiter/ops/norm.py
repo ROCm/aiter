@@ -94,9 +94,9 @@ def layernorm2d_fwd_with_add_smoothquant_ck(
 ) -> None: ...
 
 
-# The Triton kernels take 2-D rows with unit column stride and have no x_bias
-# input; the CK kernels add x_bias to the input and treat any shape as
-# (numel / N, N).
+# The Triton and FlyDSL kernels take 2-D rows with unit column stride and have
+# no x_bias input; the CK kernels add x_bias to the input and treat any shape
+# as (numel / N, N).
 def _triton_rows(input: Tensor, x_bias: Tensor | None) -> Tensor:
     if x_bias is not None:
         input = input + x_bias
@@ -157,6 +157,33 @@ def _check_affine(weight: Tensor | None, bias: Tensor | None) -> None:
         raise TypeError("LayerNorm requires weight and bias tensors")
 
 
+# The FlyDSL kernel takes contiguous [M, N] rows and [N] affine parameters of
+# the input dtype and has no x_bias input, so the rows are prepared as for
+# Triton; a strided or permuted input is copied.
+def _layer_norm_flydsl(
+    input: Tensor,
+    weight: Tensor | None,
+    bias: Tensor | None,
+    epsilon: float,
+    x_bias: Tensor | None,
+) -> Tensor:
+    _check_affine(weight, bias)
+    # As the CK binding did.
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        raise RuntimeError("layernorm2d only support fp16 and bf16 data type")
+    if weight.dtype != input.dtype or bias.dtype != input.dtype:
+        raise RuntimeError(
+            "layernorm2d requires weight/bias dtype to match input dtype "
+            f"({input.dtype}), got weight={weight.dtype}, bias={bias.dtype}"
+        )
+    from .flydsl.layernorm import layernorm_rows
+
+    rows = _triton_rows(input, x_bias).contiguous()
+    out = torch.empty_like(rows)
+    layernorm_rows(out, rows, weight.contiguous(), bias.contiguous(), epsilon)
+    return _like_input(input, out)
+
+
 @torch_compile_guard(gen_fake=gen_layer_norm_fake_tensors)
 def layer_norm(
     input: Tensor,
@@ -171,7 +198,7 @@ def layer_norm(
 
         out = layer_norm_triton(_triton_rows(input, x_bias), weight, bias, epsilon)
         return _like_input(input, out)
-    return layer_norm_ck(input, weight, bias, epsilon, x_bias)
+    return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
 
 
 @torch_compile_guard(gen_fake=gen_layer_norm_fake_tensors)
@@ -188,7 +215,7 @@ def layernorm2d_fwd(
 
         out = layer_norm_triton(_triton_rows(input, x_bias), weight, bias, epsilon)
         return _like_input(input, out)
-    return layernorm2d_fwd_ck(input, weight, bias, epsilon, x_bias)
+    return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
 
 
 @torch_compile_guard(gen_fake=lambda *args, **kwargs: None)
