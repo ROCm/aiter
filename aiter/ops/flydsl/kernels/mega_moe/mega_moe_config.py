@@ -1760,9 +1760,15 @@ def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
 
 # Token bucket from which the V4.1-Flash EP4 / EP2 large-input tunes take their prefill knobs.
 PREFILL_MIN_BUCKET = 8192
-# The same for the EP4 layout itself, and the buckets of its recorded-routing schedule.
+# The same for the EP4 layout itself.
 EP4_PREFILL_MIN_BUCKET = 4096
-EP4_MID_BUCKETS = (4096, 8192)
+# FusedStage1Knobs.shared_fused per bucket (A8W4: 96 producers, 40 ordered senders; A4W4: 64 producers).
+EP4_SHARED_PLANS = {
+    4096: (64, 256, 512, 119, 1, 0, 95, 3, 119, 4, 0, 0, 0),
+    8192: (64, 256, 512, 119, 2, 0, 95, 4, 119, 5, 0, 0, 0),
+    16384: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
+}
+EP4_A4W4_SHARED_PLANS = {4096: (64, 256, 512, 151, 1, 0, 63, 2, 151, 2, 0, 0, 0)}
 
 
 def _tune_v41_flash_ep4_large(
@@ -1784,10 +1790,10 @@ def _tune_v41_flash_ep4_large(
     From PREFILL_MIN_BUCKET tokens the launch is bound by the bytes it writes to its peers: merged return rows
     (ret_merge), 128-row GEMM2 units and the knobs below, measured on recorded prefill routing at 16384 rows a rank:
     5.10 -> 4.26 ms a layer (uniform 4.71 -> 4.06 ms; EP2, which takes this tune, 6.98 -> 4.96 ms).
-    EP4 (ep4; EP2 passes False) takes them from EP4_PREFILL_MIN_BUCKET, and at 4096 / 8192 tokens 96 producer CTAs and
-    the skewed schedule from a largest expert of 1/32 of the m-tiles (skew_den): recorded prefill routing cut to
-    4096 / 8192 rows a rank has layers whose largest expert holds 1/15 .. 1/8 of them, which the 1/7 gate left on
-    the uniform schedule (their first GEMM1 unit at 800 us of a 2600 us launch at 8192 rows). Those buckets also
+    EP4 (ep4; EP2 passes False) takes them from EP4_PREFILL_MIN_BUCKET, with 96 producer CTAs and the skewed schedule
+    from a largest expert of 1/32 of the m-tiles (skew_den): recorded prefill routing cut to 4096 / 8192 rows a rank
+    has layers whose largest expert holds 1/15 .. 1/8 of them, which the 1/7 gate left on the uniform schedule
+    (their first GEMM1 unit at 800 us of a 2600 us launch at 8192 rows). The buckets of EP4_SHARED_PLANS also
     compute the shared expert of a shared_in call in the kernel.
     """
     config = _tune_v41_flash_ep4_large_base(config)
@@ -1832,17 +1838,21 @@ def _tune_v41_flash_ep4_large(
                 config.fused_stage2, unit128=2, unit128_a_look=1, ret_merge=3
             ),
         )
-    if ep4 and bucket in EP4_MID_BUCKETS:
-        # shared_in: the kernel computes the shared expert itself in 64-row units of 256 activation / 512 hidden
-        # columns, ahead of the first routed GEMM1 tile: the consumers that are not ordered senders take 1 (8192:
-        # 2) before the launch gate and 4 (5) before the plan wait, the producers 3 (4) after their histogram, while
-        # the senders' rows cross the links. 128 / 256 columns were slower than the dense launches at 8192 rows.
-        front, prod, plan = (1, 3, 4) if bucket == 4096 else (2, 4, 5)
-        shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, 0, 0, 0)
+    if ep4 and bucket >= EP4_PREFILL_MIN_BUCKET:
+        # 96 producers and the skew threshold at every bucket (from 16384 a rank of the bucket holds more than
+        # big_tokens rows, so the threshold changes nothing there). shared_in: the kernel computes the shared expert
+        # itself in 64-row units of 256 activation / 512 hidden columns, ahead of the first routed GEMM1 tile: the
+        # consumers that are not ordered senders take units before the launch gate and before the plan wait, the
+        # producers after their histogram (0: all that are left), while the senders' rows cross the links. At 32768
+        # the dense launches ahead of the kernel are faster under uniform routing.
         config = replace(
             config,
             stage1=replace(config.stage1, num_dispatch_cu=96),
-            fused_stage1=replace(config.fused_stage1, skew_den=32, shared_fused=shared),
+            fused_stage1=replace(
+                config.fused_stage1,
+                skew_den=32,
+                shared_fused=EP4_SHARED_PLANS.get(bucket, ()),
+            ),
         )
     return config
 
@@ -1865,7 +1875,14 @@ def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 # The EP2 large-input tune's first prefill bucket and merged return rows a (token, remote rank).
 EP2_PREFILL_MIN_BUCKET = 4096
 EP2_RET_MERGE_ROWS = 5
-EP2_MID_BUCKETS = (4096, 8192)
+# In-kernel shared expert of the EP2 prefill buckets: units the front consumers, the producers and the plan-wait
+# consumers each claim ahead of the first routed tile, then the mid mode and its units.
+EP2_SHARED_PLANS = {
+    4096: (1, 3, 4, 0, 0),
+    8192: (2, 4, 5, 0, 0),
+    16384: (4, 8, 10, 2, 4),
+    32768: (8, 16, 20, 0, 0),
+}
 
 
 def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -1879,10 +1896,12 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     set starts at EP2_PREFILL_MIN_BUCKET (1.95 -> 1.38 ms at 4096 rows, uniform routing), and all of a token's
     remote routes go to the one peer, so EP2_RET_MERGE_ROWS of them return as one row (3 rows remove 52% of the
     return rows, 5 remove 67%: 5% at 8192 and 16384 rows; 6 measure as 5).
-    At 4096 / 8192 rows (EP2_MID_BUCKETS) the EP4 tune's two changes for those sizes carry over: the skewed schedule
-    from a largest expert of 1/32 of the m-tiles (recorded prefill routing cut to those sizes: 5-8% for A8W4, 2-6%
-    for A4W4, uniform routing unchanged) and the shared expert of a shared_in call computed in the kernel (4-6% of
-    such a call). From 8192 rows the GEMM2 CTAs leave GEMM1 earlier (early_p 5: 2-4% for A8W4; the A4W4 tune keeps 7).
+    The EP4 tune's two changes for 4096 / 8192 rows carry over to every prefill bucket: the skewed schedule from a
+    largest expert of 1/32 of the m-tiles (recorded prefill routing cut to 4096 / 8192 rows: 5-8% for A8W4, 2-6% for
+    A4W4, uniform routing unchanged; from 12288 rows a rank every launch is skewed by big_tokens already) and the
+    shared expert of a shared_in call computed in the kernel (EP2_SHARED_PLANS: 4-6% of such a call at 4096 / 8192
+    rows, 3-4% at 16384, 1-4% at 32768 for A8W4). From 8192 rows the GEMM2 CTAs leave GEMM1 earlier (early_p 5:
+    2-4% for A8W4; the A4W4 tune keeps 7).
     """
     prefill = bucket >= EP2_PREFILL_MIN_BUCKET
     config = _tune_v41_flash_ep4_large(
@@ -1900,9 +1919,8 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
                 ),
             ),
         )
-    if bucket in EP2_MID_BUCKETS:
-        front, prod, plan = (1, 3, 4) if bucket == 4096 else (2, 4, 5)
-        shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, 0, 0, 0)
+        front, prod, plan, mid, mid_units = EP2_SHARED_PLANS[bucket]
+        shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, mid, mid_units, 0)
         config = replace(
             config,
             fused_stage1=replace(config.fused_stage1, skew_den=32, shared_fused=shared),
@@ -1932,6 +1950,19 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 # Token bucket from which the V4.1-Flash EP8 large-input tunes take their prefill knobs.
 EP8_PREFILL_MIN_BUCKET = 2048
+# shared_in at EP8: units a front consumer / producer / plan-wait consumer claims of the wide in-kernel shared expert.
+_EP8_SHARED_UNITS = {2048: (1, 1, 2), 4096: (1, 2, 3), 8192: (2, 3, 4)}
+
+
+def _ep8_shared_fused(bucket: int, buckets: tuple) -> tuple:
+    """The EP8 prefill shared_fused plan of a token bucket in ``buckets`` (() elsewhere: the dense launches): 64-row
+    m-tiles in units of 256 activation / 512 hidden columns, claimed ahead of the first routed GEMM1 tile by the 96
+    consumers that are not ordered senders and the 95 producers. From 16384 tokens, and for A4W4 outside 4096, the
+    dense launches ahead of the kernel are faster (measured)."""
+    if bucket not in buckets:
+        return ()
+    front, prod, plan = _EP8_SHARED_UNITS[bucket]
+    return (64, 256, 512, 96, front, 0, 95, prod, 96, plan, 0, 0, 0)
 
 
 def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -1984,7 +2015,13 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
             ),
             fused_stage2=replace(config.fused_stage2, unit128=2, unit128_a_look=1),
         )
-    return config
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            shared_fused=_ep8_shared_fused(bucket, (2048, 4096, 8192)),
+        ),
+    )
 
 
 def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2033,7 +2070,10 @@ def _tune_v41_flash_ep8_a4w4_large(
         return replace(
             config,
             fused_stage1=replace(
-                config.fused_stage1, payload_min_blocks=4, hist_wave_groups=True
+                config.fused_stage1,
+                payload_min_blocks=4,
+                hist_wave_groups=True,
+                shared_fused=_ep8_shared_fused(bucket, (4096,)),
             ),
             fused_stage2=replace(config.fused_stage2, early_p=5),
         )
@@ -2113,11 +2153,15 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     4096 tokens, measured on gfx950 (4 ranks, routes suite, MTPR 16384)."""
     if bucket >= 4096:
         # GEMM-bound launches: cached W1 (the m-tiles of an expert reread its slab from L2), fewer producer CTAs
-        # and an earlier GEMM2 start: 4-5% at 4096..16384. The A8W4 tune's in-kernel shared expert is not taken.
+        # and an earlier GEMM2 start: 4-5% at 4096..16384. The in-kernel shared expert with this tune's plan (from
+        # 8192 rows the dense launches are as fast or faster).
         return replace(
             config,
             stage1=replace(config.stage1, b_nt=0, num_dispatch_cu=64),
-            fused_stage1=replace(config.fused_stage1, shared_fused=()),
+            fused_stage1=replace(
+                config.fused_stage1,
+                shared_fused=EP4_A4W4_SHARED_PLANS.get(bucket, ()),
+            ),
             fused_stage2=replace(
                 config.fused_stage2,
                 early_p=5 if config.fused_stage1.ordered_rows else 2,
@@ -2137,17 +2181,23 @@ def _tune_v41_flash_ep2_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
     return config
 
 
-def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig) -> MegaMoEConfig:
+def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A4W4 EP2 DeepSeek-V4.1-Flash large-input kernel: the A8W4 tune (_tune_v41_flash_ep2_large) with the changes
-    measured for A4W4 on gfx950 (routes suite, MTPR 16384, max_tokens 513..16384), the same for every bucket.
+    measured for A4W4 on gfx950 (routes suite, MTPR 16384, max_tokens 513..16384; e2e at 32768).
     """
     # The presend covers twice the local experts (16): 6.45 -> 6.19 ms at 16384 tokens, neutral below. The A8W4
-    # tune's earlier GEMM2 start (early_p 5) measured within noise for A4W4.
-    return replace(
+    # tune's earlier GEMM2 start (early_p 5) measured within noise for A4W4, and at 32768 rows its in-kernel shared
+    # expert cost a shared_in call 0.3-2.4% with every plan tried: the dense launches stay there.
+    config = replace(
         config,
         fused_stage1=replace(config.fused_stage1, presend_experts=16),
         fused_stage2=replace(config.fused_stage2, early_p=7),
     )
+    if bucket == 32768:
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, shared_fused=())
+        )
+    return config
 
 
 def _tune_a4w4_small(
@@ -2193,7 +2243,7 @@ def _tune_a4w4_large(
     if layout == V41_FLASH_EP4_LAYOUT:
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
-        return _tune_v41_flash_ep2_a4w4_large(config)
+        return _tune_v41_flash_ep2_a4w4_large(config, bucket)
     if layout == V4_PRO_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:

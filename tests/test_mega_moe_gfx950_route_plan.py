@@ -216,6 +216,25 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         early_p=reference.fused_stage2.early_p,
                     ),
                 )
+            if layout == "v41_flash_ep2" and bucket == MAX_MTPR_CLASS:
+                # EP2's 32768-token bucket has its own in-kernel shared expert plan (A4W4: the dense launches).
+                plan = config.fused_stage1.shared_fused
+                assert plan != reference.fused_stage1.shared_fused
+                assert bool(plan) == (quant == "a8w4")
+                config = replace(
+                    config,
+                    fused_stage1=replace(
+                        config.fused_stage1,
+                        shared_fused=reference.fused_stage1.shared_fused,
+                    ),
+                )
+            if bucket > 16384 and layout == "v41_flash_ep4" and quant == "a8w4":
+                # The 32768 bucket keeps the shared expert's dense launches (EP4_SHARED_PLANS ends at 16384).
+                assert not config.fused_stage1.shared_fused
+                reference = replace(
+                    reference,
+                    fused_stage1=replace(reference.fused_stage1, shared_fused=()),
+                )
             assert config == reference, (mtpr, bucket)
     with pytest.raises(ValueError):
         select_fused_config(
@@ -564,7 +583,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "14ded62f36ea0abcbd12625b717cbe3f6ac9bd236d8342ccc50452524190e521"
+    "dc3b57a6f7bed67b8d323da12a286421a1dea74045bfeb64bb67a653bfb50aee"
 )
 
 
@@ -658,8 +677,8 @@ def test_ep4_dispatch_cus_cover_two_expert_waves():
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
         assert ep4 == min(224, 2 * ep8), tokens
-    # 96 at the 4096 / 8192 buckets (recorded prefill routing), two waves again from 16384.
-    for tokens, cus in ((2048, 192), (4096, 96), (8192, 96), (16384, 192)):
+    # 96 from the 4096 bucket (recorded prefill routing).
+    for tokens, cus in ((2048, 192), (4096, 96), (8192, 96), (16384, 96)):
         assert (
             select_fused_config(
                 tokens, 16384, **V41_FLASH_EP4_SHAPE
@@ -843,7 +862,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "2376c23d87b42d32d2cbf49e51857f410e41721bda3102d0222205ba79ea3c34"
+_EP2_FUSED_DIGEST = "478058339b31fba547ef899f0d60eb80fcfd3c5af0cedca3fece8c77ec886330"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1189,9 +1208,23 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                             5 if bucket >= 8192 else 7
                         )
                 elif shape == V41_FLASH_EP8_SHAPE:
+                    # shared_in: the kernel computes the shared expert at 2048 / 4096 / 8192 tokens (wide units).
                     prefill = bucket >= 2048
-                    assert config == select_fused_config(
+                    plan = config.fused_stage1.shared_fused
+                    assert bool(plan) == (bucket in (2048, 4096, 8192)), bucket
+                    assert not plan or plan[:4] == (64, 256, 512, 96)
+                    reference = select_fused_config(
                         2048 if prefill else 1024, 16384, quant=quant, **shape
+                    )
+                    assert (
+                        replace(
+                            config,
+                            fused_stage1=replace(
+                                config.fused_stage1,
+                                shared_fused=reference.fused_stage1.shared_fused,
+                            ),
+                        )
+                        == reference
                     ), (mtpr, bucket)
                     assert config.fused_stage1.plan_spread == prefill
                     assert config.fused_stage2.unit128 == (2 if prefill else 0)
@@ -1212,9 +1245,9 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "e840e22d01cee29e5aff44f061ffa7f41e62728b0de28f4f037a63a4c8fceed2",
-    "v41_flash_ep4": "d3c33364b540b106a4e3ebc4dcf828e2951fc618cb0297127b8e7f632c80cc02",
-    "v41_flash_ep2": "1b58833a2a16e6e44b112be9fcb3537daee9fddb335a6a9afc1c1d709d4473dc",
+    "v41_flash_ep8": "212084a336c2318b1ee020e665a727704bcc1af5eb851198370a3f192437b97b",
+    "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
+    "v41_flash_ep2": "926996c40845f5b163406513ac8fe1460be5b34346b73a78210c668a3686de14",
 }
 
 

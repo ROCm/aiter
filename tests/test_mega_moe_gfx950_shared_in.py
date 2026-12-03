@@ -308,7 +308,10 @@ def test_large_route_shared_fused(monkeypatch):
                     inter_dim=INTER_DIM,
                     quant=quant,
                 )
-                on = (world, quant, mtpr) == (8, "a4w4", 1024)
+                on = (world, quant, mtpr) in (
+                    (8, "a4w4", 1024),
+                    (4, "a8w4", 16384),
+                ) or (world, mtpr) == (2, 16384)
                 assert bool(config.fused_stage1.shared_fused) == on, (
                     world,
                     quant,
