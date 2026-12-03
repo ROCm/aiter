@@ -272,6 +272,13 @@ def perf_suite():
             _cfg(8, 512, 4096, hq, hk, d, True),
             _cfg(2, 4096, 4096, hq, hk, d, False),
         ]
+    g = torch.Generator().manual_seed(4321)
+    # SGLang-like mixed extend batch: random new tokens over random cached prefixes.
+    qo = torch.randint(16, 2049, (32,), generator=g).tolist()
+    kv = [q + p for q, p in zip(qo, torch.randint(0, 4097, (32,), generator=g).tolist())]
+    cases.append(_cfg(32, qo, kv, 32, 8, 128, True))
+    # One long prefill plus short requests: most of the max_seqlen_q grid is empty.
+    cases.append(_cfg(17, [8192] + [128] * 16, [8192] + [128] * 16, 32, 8, 128, True))
     return cases
 
 

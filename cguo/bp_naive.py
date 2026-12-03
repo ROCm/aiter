@@ -94,6 +94,7 @@ def build_batch_prefill(
         v_s_head: fx.Int32,
         o_s_tok: fx.Int32,
         o_s_head: fx.Int32,
+        num_q_tiles: fx.Int32,
     ):
         def gptr(base, off, ty, align):
             pt = fx.PointerType.get(
@@ -162,8 +163,13 @@ def build_batch_prefill(
             return Vec(c_frag.load())
 
         tid = fx.Int32(gpu.thread_idx.x)
-        q_tile = fx.Int32(gpu.block_idx.x)
-        head = fx.Int32(gpu.block_idx.y)
+        # Consecutive workgroups are dealt round-robin to the 8 XCDs; stepping the
+        # kv head fastest keeps each GQA group on one XCD, sharing K/V in its L2.
+        head_pos = fx.Int32(gpu.block_idx.x)
+        head = (head_pos % num_kv_heads) * GROUP + head_pos // num_kv_heads
+        # Workgroups dispatch in x, y, z order: within a batch, the last q tiles
+        # (most keys under causal) of every head go first, the lightest ones last.
+        q_tile = num_q_tiles - 1 - fx.Int32(gpu.block_idx.y)
         batch = fx.Int32(gpu.block_idx.z)
         kv_head = head // GROUP
         wave = tid // WAVE
@@ -184,148 +190,149 @@ def build_batch_prefill(
         q0 = q_tile * BLOCK_M
         q_row = q0 + wave * 16 + l16
         q_ok = q_row < q_len
-        # Clamped so a padded row never reads past the last Q token.
-        q_tok = imax(q_beg + imin(q_row, q_len - 1), fx.Int32(0))
+        # Empty tiles of the max_seqlen_q grid exit before touching Q.
+        if q0 < q_len:
+            # Clamped so a padded row never reads past the last Q token.
+            q_tok = q_beg + imin(q_row, q_len - 1)
 
-        q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
-        q_frag = [
-            gload(q_base, q_off + fx.Int64(g * LANE_K + ks * MFMA_K), LANE_K)
-            for ks in range_constexpr(K_STEPS)
-        ]
-
-        # Bottom-right causal: row r sees keys [0, r + 1 + kv_len - q_len).
-        if const_expr(causal):
-            kv_end = imax(imin(kv_len, q0 + BLOCK_M + kv_len - q_len), fx.Int32(0))
-            row_lim = imin(kv_len, q_row + 1 + kv_len - q_len)
-        else:
-            kv_end = kv_len
-            row_lim = kv_len
-        kv_end = fx.Int32((q0 < q_len).select(kv_end, fx.Int32(0)))
-        num_tiles = (kv_end + BLOCK_N - 1) // BLOCK_N
-
-        kv_head64 = fx.Int64(kv_head)
-
-        def load_kv_tile(kv0):
-            for i in range_constexpr(LOADS_PER_THREAD):
-                c = tid + i * THREADS
-                r = c // VECS_PER_ROW
-                col = (c % VECS_PER_ROW) * VEC
-                key = kv0 + r
-                key_ok = key < kv_len
-                key_s = fx.Int32(key_ok.select(key, fx.Int32(0)))
-                if const_expr(PAGE == 1):
-                    page = load_i32(indices_base, page_beg + key_s)
-                    tok = fx.Int32(0)
-                else:
-                    page = load_i32(indices_base, page_beg + key_s // PAGE)
-                    tok = key_s % PAGE
-                page64 = fx.Int64(page)
-                tok64 = fx.Int64(tok)
-                k_off = (
-                    page64 * fx.Int64(k_s_page)
-                    + tok64 * fx.Int64(k_s_tok)
-                    + kv_head64 * fx.Int64(k_s_head)
-                    + fx.Int64(col)
-                )
-                v_off = (
-                    page64 * fx.Int64(v_s_page)
-                    + tok64 * fx.Int64(v_s_tok)
-                    + kv_head64 * fx.Int64(v_s_head)
-                    + fx.Int64(col)
-                )
-                zero = Vec.filled(VEC, 0.0, elem)
-                k_vec = key_ok.select(gload(k_base, k_off, VEC), zero)
-                v_vec = key_ok.select(gload(v_base, v_off, VEC), zero)
-                lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
-                lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
-
-        # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row 4g + l16 // 4,
-        # cols 4 * (l16 % 4) + [0..3], and receives col l16 of rows 4g + [0..3].
-        tr_off = (g * 4 + l16 // 4) * LDS_STRIDE + (l16 % 4) * 4
-
-        neg_inf = fx.Float32(float("-inf"))
-        f_zero = fx.Float32(0.0)
-        zero4 = Vec.filled(4, 0.0, fx.Float32)
-        c_scale = fx.Float32(SCALE_LOG2E)
-        sh16 = fx.Int32(16)
-        sh32 = fx.Int32(32)
-        width = fx.Int32(WAVE)
-
-        init = [neg_inf, f_zero] + [zero4 for _ in range_constexpr(D_TILES)]
-        for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
-            m_old = fx.Float32(state[0])
-            l_old = fx.Float32(state[1])
-            o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
-            kv0 = fx.Int32(t) * BLOCK_N
-
-            gpu.barrier()
-            load_kv_tile(kv0)
-            gpu.barrier()
-
-            # S^T tile j: lane holds keys kv0 + j*16 + g*4 + [0..3] of row q_row.
-            x = []
-            for j in range_constexpr(N_TILES):
-                s = zero4
-                for ks in range_constexpr(K_STEPS):
-                    k_a = lds_load(
-                        k_lds, (l16 + j * 16) * LDS_STRIDE + g * LANE_K + ks * MFMA_K, LANE_K
-                    )
-                    s = mfma(k_a, q_frag[ks], s)
-                for i in range_constexpr(4):
-                    key = kv0 + g * 4 + (j * 16 + i)
-                    x.append(fx.Float32((key < row_lim).select(s[i] * c_scale, neg_inf)))
-
-            row_max = x[0]
-            for i in range_constexpr(len(x) - 1):
-                row_max = row_max.maximumf(x[i + 1])
-            row_max = row_max.maximumf(row_max.shuffle_xor(sh16, width))
-            row_max = row_max.maximumf(row_max.shuffle_xor(sh32, width))
-            m_new = m_old.maximumf(row_max)
-            m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
-            alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
-
-            p = [fx.Float32(fx.exp2(xi - m_use, fastmath="afn")) for xi in x]
-            l_new = l_old * alpha
-            for pi in p:
-                l_new = l_new + pi
-            alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
-
-            # PV step c: operand slot s*4 + r of lane group g is key c*MFMA_K + s*16 + g*4 + r,
-            # i.e. the S^T accumulator order. P and V must use this same key order.
-            p_b = [
-                Vec.from_elements(p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32).to(elem)
-                for c in range_constexpr(PV_STEPS)
+            q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
+            q_frag = [
+                gload(q_base, q_off + fx.Int64(g * LANE_K + ks * MFMA_K), LANE_K)
+                for ks in range_constexpr(K_STEPS)
             ]
-            for dt in range_constexpr(D_TILES):
-                acc = o_acc[dt] * alpha4
-                for c in range_constexpr(PV_STEPS):
-                    parts = [
-                        lds_load_tr(
-                            v_lds, tr_off + (c * MFMA_K + s * 16) * LDS_STRIDE + dt * 16
-                        )
-                        for s in range_constexpr(SUBS)
-                    ]
-                    v_a = Vec.from_elements(
-                        [part[r] for part in parts for r in range_constexpr(4)], elem
+
+            # Bottom-right causal: row r sees keys [0, r + 1 + kv_len - q_len).
+            if const_expr(causal):
+                kv_end = imax(imin(kv_len, q0 + BLOCK_M + kv_len - q_len), fx.Int32(0))
+                row_lim = imin(kv_len, q_row + 1 + kv_len - q_len)
+            else:
+                kv_end = kv_len
+                row_lim = kv_len
+            num_tiles = (kv_end + BLOCK_N - 1) // BLOCK_N
+
+            kv_head64 = fx.Int64(kv_head)
+
+            def load_kv_tile(kv0):
+                for i in range_constexpr(LOADS_PER_THREAD):
+                    c = tid + i * THREADS
+                    r = c // VECS_PER_ROW
+                    col = (c % VECS_PER_ROW) * VEC
+                    key = kv0 + r
+                    key_ok = key < kv_len
+                    key_s = fx.Int32(key_ok.select(key, fx.Int32(0)))
+                    if const_expr(PAGE == 1):
+                        page = load_i32(indices_base, page_beg + key_s)
+                        tok = fx.Int32(0)
+                    else:
+                        page = load_i32(indices_base, page_beg + key_s // PAGE)
+                        tok = key_s % PAGE
+                    page64 = fx.Int64(page)
+                    tok64 = fx.Int64(tok)
+                    k_off = (
+                        page64 * fx.Int64(k_s_page)
+                        + tok64 * fx.Int64(k_s_tok)
+                        + kv_head64 * fx.Int64(k_s_head)
+                        + fx.Int64(col)
                     )
-                    acc = mfma(v_a, p_b[c], acc)
-                o_acc[dt] = acc
+                    v_off = (
+                        page64 * fx.Int64(v_s_page)
+                        + tok64 * fx.Int64(v_s_tok)
+                        + kv_head64 * fx.Int64(v_s_head)
+                        + fx.Int64(col)
+                    )
+                    zero = Vec.filled(VEC, 0.0, elem)
+                    k_vec = key_ok.select(gload(k_base, k_off, VEC), zero)
+                    v_vec = key_ok.select(gload(v_base, v_off, VEC), zero)
+                    lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
+                    lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
 
-            results = yield [m_new, l_new] + o_acc
+            # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row 4g + l16 // 4,
+            # cols 4 * (l16 % 4) + [0..3], and receives col l16 of rows 4g + [0..3].
+            tr_off = (g * 4 + l16 // 4) * LDS_STRIDE + (l16 % 4) * 4
 
-        l_sum = fx.Float32(results[1])
-        l_sum = l_sum + l_sum.shuffle_xor(sh16, width)
-        l_sum = l_sum + l_sum.shuffle_xor(sh32, width)
-        inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
-        inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
+            neg_inf = fx.Float32(float("-inf"))
+            f_zero = fx.Float32(0.0)
+            zero4 = Vec.filled(4, 0.0, fx.Float32)
+            c_scale = fx.Float32(SCALE_LOG2E)
+            sh16 = fx.Int32(16)
+            sh32 = fx.Int32(32)
+            width = fx.Int32(WAVE)
 
-        o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(head) * fx.Int64(
-            o_s_head
-        )
-        if q_ok:
-            for dt in range_constexpr(D_TILES):
-                out = (Vec(results[2 + dt]) * inv4).to(elem)
-                gstore(o_base, o_off + fx.Int64(g * 4 + dt * 16), out)
+            init = [neg_inf, f_zero] + [zero4 for _ in range_constexpr(D_TILES)]
+            for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
+                m_old = fx.Float32(state[0])
+                l_old = fx.Float32(state[1])
+                o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
+                kv0 = fx.Int32(t) * BLOCK_N
+
+                gpu.barrier()
+                load_kv_tile(kv0)
+                gpu.barrier()
+
+                # S^T tile j: lane holds keys kv0 + j*16 + g*4 + [0..3] of row q_row.
+                x = []
+                for j in range_constexpr(N_TILES):
+                    s = zero4
+                    for ks in range_constexpr(K_STEPS):
+                        k_a = lds_load(
+                            k_lds, (l16 + j * 16) * LDS_STRIDE + g * LANE_K + ks * MFMA_K, LANE_K
+                        )
+                        s = mfma(k_a, q_frag[ks], s)
+                    for i in range_constexpr(4):
+                        key = kv0 + g * 4 + (j * 16 + i)
+                        x.append(fx.Float32((key < row_lim).select(s[i] * c_scale, neg_inf)))
+
+                row_max = x[0]
+                for i in range_constexpr(len(x) - 1):
+                    row_max = row_max.maximumf(x[i + 1])
+                row_max = row_max.maximumf(row_max.shuffle_xor(sh16, width))
+                row_max = row_max.maximumf(row_max.shuffle_xor(sh32, width))
+                m_new = m_old.maximumf(row_max)
+                m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+                alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
+
+                p = [fx.Float32(fx.exp2(xi - m_use, fastmath="afn")) for xi in x]
+                l_new = l_old * alpha
+                for pi in p:
+                    l_new = l_new + pi
+                alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
+
+                # PV step c: operand slot s*4 + r of lane group g is key c*MFMA_K + s*16 + g*4 + r,
+                # i.e. the S^T accumulator order. P and V must use this same key order.
+                p_b = [
+                    Vec.from_elements(p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32).to(elem)
+                    for c in range_constexpr(PV_STEPS)
+                ]
+                for dt in range_constexpr(D_TILES):
+                    acc = o_acc[dt] * alpha4
+                    for c in range_constexpr(PV_STEPS):
+                        parts = [
+                            lds_load_tr(
+                                v_lds, tr_off + (c * MFMA_K + s * 16) * LDS_STRIDE + dt * 16
+                            )
+                            for s in range_constexpr(SUBS)
+                        ]
+                        v_a = Vec.from_elements(
+                            [part[r] for part in parts for r in range_constexpr(4)], elem
+                        )
+                        acc = mfma(v_a, p_b[c], acc)
+                    o_acc[dt] = acc
+
+                results = yield [m_new, l_new] + o_acc
+
+            l_sum = fx.Float32(results[1])
+            l_sum = l_sum + l_sum.shuffle_xor(sh16, width)
+            l_sum = l_sum + l_sum.shuffle_xor(sh32, width)
+            inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
+            inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
+
+            o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(head) * fx.Int64(
+                o_s_head
+            )
+            if q_ok:
+                for dt in range_constexpr(D_TILES):
+                    out = (Vec(results[2 + dt]) * inv4).to(elem)
+                    gstore(o_base, o_off + fx.Int64(g * 4 + dt * 16), out)
 
     @flyc.jit
     def launch(
@@ -370,8 +377,9 @@ def build_batch_prefill(
             v_s_head,
             o_s_tok,
             o_s_head,
+            num_q_tiles,
         ).launch(
-            grid=(fx.Int64(num_q_tiles), num_heads, fx.Int64(batch)),
+            grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
             stream=stream,
         )
