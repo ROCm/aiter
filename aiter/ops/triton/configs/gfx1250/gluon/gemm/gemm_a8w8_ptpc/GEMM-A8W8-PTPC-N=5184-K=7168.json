@@ -275,7 +275,7 @@
         "PRE_NEG": 1,
         "XCD_REMAP": 8,
         "B2B_WMMA": 1,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_4096": {
         "BLOCK_K": 256,

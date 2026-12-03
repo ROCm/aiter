@@ -98,7 +98,7 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 2,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_4096": {
         "BLOCK_K": 128,
@@ -117,7 +117,7 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 0
     },
     "any": {
         "BLOCK_K": 128,
@@ -127,6 +127,6 @@
         "kernel_type": "compute_bound",
         "num_warps": 4,
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "SPLIT_TAIL": 0
     }
 }
