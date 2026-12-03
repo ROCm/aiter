@@ -169,6 +169,12 @@ def _global_i32_buffer_tiles(addr_i64, num_bytes, tile_elems):
     )
 
 
+def _expert_i32_buffer_tiles(addr_i64, e, expert_bytes, tile_elems):
+    """``_global_i32_buffer_tiles`` over expert ``e``, based at its own 64-bit address."""
+    base = fx.Int64(addr_i64) + fx.Int64(e) * fx.Int64(expert_bytes)
+    return _global_i32_buffer_tiles(base, expert_bytes, tile_elems)
+
+
 def lds_typed_ptr(base_i32, elem_ty, align=4, *, byte_offset=None):
     """Typed LDS (Shared) fx.Pointer over an i32 LDS base; index in ELEMENTS (ptr[i]), not bytes."""
     ptr_ty = fx.PointerType.get(elem_ty, fx.AddressSpace.Shared, align)
