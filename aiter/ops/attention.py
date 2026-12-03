@@ -2113,7 +2113,12 @@ def _mla_opus_enabled() -> bool:
 
 
 def _mla_ps1_asm_enabled() -> bool:
-    return env_flag_atoi("AITER_MLA_DECODE_PS1_ASM", "1")
+    # The exported PS1 code objects target gfx1250 B0. On A0, keep the same
+    # FlyDSL PS1 plan but JIT the kernel instead of asking the runtime to
+    # translate the B0 code object (#7781).
+    return env_flag_atoi(
+        "AITER_MLA_DECODE_PS1_ASM", "1"
+    ) and is_gfx1250_asm_supported()
 
 
 _MLA_SHAPE_DTYPES = {
@@ -2313,7 +2318,8 @@ def _mla_decode_launch_plan(
     """mla_decode_fwd's persistent gate: the head plan and the split bound.
 
     It runs on every eager step, so it reads the env flags as raw strings and
-    leaves parsing, the arch and both C++ rules to one cache lookup.
+    leaves parsing, the arch and both C++ rules to one cache lookup. PS1 code
+    objects additionally use the process-wide gfx1250 stepping gate.
     """
     env = _os.environ
     return _mla_decode_launch_plan_cached(
@@ -2331,7 +2337,7 @@ def _mla_decode_launch_plan(
         env.get("AITER_ENABLE_EXPERIMENTAL", ""),
         env.get("AITER_MLA_DECODE_PS1_FLYDSL", ""),
         env.get("AITER_MLA_USE_OPUS", ""),
-        env.get("AITER_MLA_DECODE_PS1_ASM", "1"),
+        "1" if _mla_ps1_asm_enabled() else "0",
     )
 
 

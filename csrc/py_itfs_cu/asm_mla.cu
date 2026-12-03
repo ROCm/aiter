@@ -1955,13 +1955,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 " max_seqlen_q=", max_seqlen_q, " causal=", causal_flag, " lse=", lse_flag,
                 " cprr=", cprr);
 
-    // Compiler output, not shipped hand-written asm: the gfx1250 B0-only gate
-    // does not apply.
+    // These exported code objects target gfx1250 B0. The Python dispatcher
+    // sends A0 to FlyDSL JIT; keep the loader gated as a hard stop for direct
+    // calls so ROCr does not translate and run the B0 image on A0 (#7781).
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
     const char* name    = cfg->knl_name.c_str();
     const char* co_name = cfg->co_name.c_str();
     AiterAsmKernel* impl_ptr = &impl_ptr_map.get_or_create(name, [&]() {
-        return AiterAsmKernel(name, co_name, AiterAsmKernel::SkipGfx1250Gate{});
+        return AiterAsmKernel(name, co_name);
     });
 
     MlaPs1Fp8KernelArgs args{};

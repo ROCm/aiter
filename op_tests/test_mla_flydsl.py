@@ -75,6 +75,7 @@ torch.set_default_device("cuda")
 
 SUPPORTED_GFX = ("gfx1250",)
 MODES = ("ps1", "cp", "ps1-asm", "cp-asm", "ps1-vs-asm", "ps64")
+B0_ONLY_MODES = ("ps1-asm", "cp-asm", "ps1-vs-asm", "ps64")
 
 SUPPORTED_NUM_Q_HEADS = (16, 32, 64, 96, 128)
 # Query lengths PS1 serves per head count.
@@ -1221,6 +1222,11 @@ def _require_gfx():
         _skip(f"FlyDSL MLA tests need {SUPPORTED_GFX}, running on {get_gfx()}")
 
 
+def _require_gfx1250_b0(reason="requires gfx1250 B0+ code objects"):
+    if not aiter.is_gfx1250_asm_supported():
+        _skip(reason)
+
+
 def _require_ps1(nhead, q_seq_len):
     if q_seq_len not in PS1_Q_SEQ_LENS[nhead]:
         raise ValueError(
@@ -1247,6 +1253,7 @@ def test_mla_flydsl(
     elif page_size == PS64_PAGE_SIZE:
         if num_q_heads != PS64_NUM_Q_HEADS or q_seq_len != 1:
             raise ValueError("PS64 FlyDSL requires nhead=128 and q_seq_len=1")
+        _require_gfx1250_b0()
         _test_ps64(batch, ctx_len, num_splits, num_iters, num_warmup, "poc")
     else:
         raise ValueError(f"unsupported page_size={page_size}; expected 1 or 64")
@@ -1264,6 +1271,7 @@ def test_mla_flydsl_bf16(
 ):
     """BF16 PS1 (FlyDSL JIT) against the reference."""
     _require_gfx()
+    _require_gfx1250_b0()
     _require_ps1(num_q_heads, q_seq_len)
     _test_ps1(
         batch,
@@ -1293,6 +1301,7 @@ def test_ps1_asm_matches_flydsl(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250_b0()
     _require_ps1(nhead, q_seq_len)
     _test_ps1_asm(
         batch,
@@ -1323,6 +1332,7 @@ def test_cp_asm_matches_flydsl(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250_b0()
     _require_ps1(nhead, q_seq_len)
     _test_cp_asm(
         batch,
@@ -1384,6 +1394,7 @@ def test_ps1_persistent_vs_asm_ps64(
     num_warmup=_PERF_NUM_WARMUP,
 ):
     _require_gfx()
+    _require_gfx1250_b0()
     if q_seq_len not in COMPARE_Q_SEQ_LENS[nhead]:
         raise ValueError(
             f"ps1-vs-asm supports q_seq={COMPARE_Q_SEQ_LENS[nhead]} "
@@ -1549,6 +1560,13 @@ def main():
         return
 
     args = _parse_args()
+    b0_only = args.mode in B0_ONLY_MODES or args.dtype == "bf16"
+    if b0_only and not aiter.is_gfx1250_asm_supported():
+        feature = "BF16 JIT" if args.dtype == "bf16" else f"{args.mode} code objects"
+        aiter.logger.warning(
+            "FlyDSL MLA %s requires gfx1250 B0+; skipping", feature
+        )
+        return
     cases, skipped = _cases(args)
     rows = [run() for run in cases]
     if skipped:
