@@ -288,6 +288,7 @@ class AttentionConfig:
     NUM_QUERY_HEADS: gl.constexpr
     NUM_KV_HEADS: gl.constexpr
     SLIDING_WINDOW: gl.constexpr
+    BIDIRECTIONAL_QUERY_BLOCK: gl.constexpr
     NUM_QUERIES_PER_KV: gl.constexpr
     BLOCK_Q: gl.constexpr
     RCP_LN2: gl.constexpr
@@ -344,6 +345,7 @@ class AttentionConfig:
         NUM_QUERY_HEADS,
         NUM_KV_HEADS,
         SLIDING_WINDOW,
+        BIDIRECTIONAL_QUERY_BLOCK,
         USE_SINKS,
         USE_LOAD_BUFFER_OP,
         USE_STORE_BUFFER_OP,
@@ -372,6 +374,7 @@ class AttentionConfig:
         self.NUM_QUERY_HEADS = gl.constexpr(NUM_QUERY_HEADS)
         self.NUM_KV_HEADS = gl.constexpr(NUM_KV_HEADS)
         self.SLIDING_WINDOW = gl.constexpr(SLIDING_WINDOW)
+        self.BIDIRECTIONAL_QUERY_BLOCK = gl.constexpr(BIDIRECTIONAL_QUERY_BLOCK)
         self.NUM_QUERIES_PER_KV = gl.constexpr(NUM_QUERY_HEADS // NUM_KV_HEADS)
         self.BLOCK_Q = gl.constexpr(BLOCK_Q)
         self.NUM_KV_BLOCKS = gl.constexpr(TILE_SIZE // BLOCK_SIZE)
@@ -1244,6 +1247,8 @@ class AttentionProgram:
     tile_end: gl.tensor
     safe_tile_end: gl.tensor
     query_mask_qk: gl.tensor
+    context_len: gl.tensor
+    query_block_end: gl.tensor
     context_len_q_pos_qk: gl.tensor
     QK_scale: gl.tensor
     SM_scale: gl.tensor
@@ -1264,6 +1269,8 @@ class AttentionProgram:
         tile_end,
         safe_tile_end,
         query_mask_qk,
+        context_len,
+        query_block_end,
         context_len_q_pos_qk,
         QK_scale,
         SM_scale,
@@ -1281,6 +1288,8 @@ class AttentionProgram:
         self.tile_end = tile_end
         self.safe_tile_end = safe_tile_end
         self.query_mask_qk = query_mask_qk
+        self.context_len = context_len
+        self.query_block_end = query_block_end
         self.context_len_q_pos_qk = context_len_q_pos_qk
         self.QK_scale = QK_scale
         self.SM_scale = SM_scale
@@ -1326,7 +1335,11 @@ class AttentionProgram:
                     cur_batch_query_len - 1,
                 )
                 first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
-                last_allowed_key = context_len + qpos_hi
+                last_allowed_key = (
+                    context_len + cur_batch_query_len - 1
+                    if cfg.BIDIRECTIONAL_QUERY_BLOCK
+                    else context_len + qpos_hi
+                )
                 tile_start = gl.maximum(0, first_allowed_key // cfg.TILE_SIZE)
                 tile_end = gl.minimum(
                     (last_allowed_key // cfg.TILE_SIZE) + 1, num_tiles
@@ -1410,6 +1423,8 @@ class AttentionProgram:
             tile_end,
             safe_tile_end,
             query_mask_qk,
+            context_len,
+            context_len + cur_batch_query_len,
             context_len_q_pos_qk,
             QK_scale,
             SM_scale,
@@ -1468,6 +1483,10 @@ class AttentionProgram:
             ) < self.cfg.SLIDING_WINDOW
         else:
             seq_mask = seq_offset < (self.context_len_q_pos_qk + 1)
+        if self.cfg.BIDIRECTIONAL_QUERY_BLOCK:
+            seq_mask |= (seq_offset >= self.context_len) & (
+                seq_offset < self.query_block_end
+            )
         return gl.where(seq_mask, S, float("-inf"))
 
     @gluon.jit
@@ -1894,6 +1913,7 @@ def _unified_attention_gluon_kernel(
     out_scale_ptr,
     USE_SINKS: gl.constexpr,  # bool
     SLIDING_WINDOW: gl.constexpr,  # int
+    BIDIRECTIONAL_QUERY_BLOCK: gl.constexpr,  # bool
     num_blocks,
     stride_k_cache_0: gl.constexpr,
     stride_k_cache_1: gl.constexpr,
@@ -1959,6 +1979,7 @@ def _unified_attention_gluon_kernel(
         NUM_QUERY_HEADS,
         NUM_KV_HEADS,
         SLIDING_WINDOW,
+        BIDIRECTIONAL_QUERY_BLOCK,
         USE_SINKS,
         USE_LOAD_BUFFER_OP,
         USE_STORE_BUFFER_OP,
@@ -2055,6 +2076,8 @@ def _unified_attention_gluon_kernel(
         # for the whole block). Forcing tile_end >= 1 keeps the loop-final
         # "last masked tile" well-defined (j=0 with all-mask, not j=-N).
         max_seq_prefix_len = gl.maximum(1, gl.minimum(max_seq_prefix_len, seq_len))
+        if BIDIRECTIONAL_QUERY_BLOCK:
+            max_seq_prefix_len = seq_len
     else:
         max_seq_prefix_len = seq_len
 
