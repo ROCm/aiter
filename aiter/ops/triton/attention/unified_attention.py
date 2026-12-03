@@ -11,8 +11,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 )
 from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     attention_output_gate_rows,
-    kernel_unified_attention_2d,
-    kernel_unified_attention_3d,
+    kernel_unified_attention,
     reduce_segments,
     unified_attention_3d_split_rebalance_kernel,
 )
@@ -222,26 +221,73 @@ class _UAParams(NamedTuple):
     force_fp8_pv_on_fp4_kv_cache: bool = False
 
 
-def _gfx950_gluon_supported(params: _UAParams):
-    """GFX950 Gluon supported configs."""
-    if params.shuffled_kv_cache and (
-        params.block_size & (params.block_size - 1)
-        or params.block_size < params.k_width
-    ):
-        return False
+def gfx950_gluon_supported(
+    *,
+    q_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+    head_size: int,
+    block_size: int,
+    head_size_v: int | None = None,
+    shuffled_kv_cache: bool = False,
+    k_width: int | None = None,
+    softcap: float = 0.0,
+    use_alibi_slopes: bool = False,
+    use_qq_bias: bool = False,
+) -> bool:
+    """Return True if `unified_attention` runs these arguments on the gfx950 Gluon kernel.
+
+    Args:
+        q_dtype (torch.dtype): Dtype of q.
+        kv_cache_dtype (torch.dtype): Dtype of the K cache.
+        head_size (int): Head size of q and k. Double it for an fp4-packed q.
+        block_size (int): Page size of the KV cache.
+        head_size_v (int | None): Head size of v. Default: head_size.
+        shuffled_kv_cache (bool): True if the KV cache uses the shuffled layout.
+        k_width (int | None): Last dimension of the shuffled K cache. Required if
+            shuffled_kv_cache is True.
+        softcap (float): Softcap of the call. The Gluon kernel supports only 0.
+        use_alibi_slopes (bool): True if the call gives alibi_slopes.
+        use_qq_bias (bool): True if the call gives qq_bias.
+
+    Returns:
+        bool: True if the gfx950 Gluon kernel supports the call.
+    """
+    if head_size_v is None:
+        head_size_v = head_size
+    if shuffled_kv_cache:
+        if k_width is None:
+            raise ValueError("gfx950_gluon_supported: shuffled_kv_cache needs k_width")
+        if block_size & (block_size - 1) or block_size < k_width:
+            return False
 
     return (
         DEVICE_ARCH == "gfx950"
         and _unified_attention_kernel_gfx950 is not None
         # softcap hits an AMDGPU backend assert (GCNRewritePartialRegUses) on Triton 3.8
-        and not params.softcap
-        and not params.use_qq_bias
-        and not params.use_alibi_slopes
-        and params.head_size <= 256
-        and triton.next_power_of_2(params.head_size) == params.head_size
-        and params.head_size_v == params.head_size
-        and params.q_dtype in (e4m3_dtype, torch.bfloat16)
-        and params.q_dtype == params.kv_cache_dtype
+        and not softcap
+        and not use_qq_bias
+        and not use_alibi_slopes
+        and head_size <= 256
+        and triton.next_power_of_2(head_size) == head_size
+        and head_size_v == head_size
+        and q_dtype in (e4m3_dtype, torch.bfloat16)
+        and q_dtype == kv_cache_dtype
+    )
+
+
+def _gfx950_gluon_supported(params: _UAParams):
+    """GFX950 Gluon supported configs."""
+    return gfx950_gluon_supported(
+        q_dtype=params.q_dtype,
+        kv_cache_dtype=params.kv_cache_dtype,
+        head_size=params.head_size,
+        block_size=params.block_size,
+        head_size_v=params.head_size_v,
+        shuffled_kv_cache=params.shuffled_kv_cache,
+        k_width=params.k_width,
+        softcap=params.softcap,
+        use_alibi_slopes=params.use_alibi_slopes,
+        use_qq_bias=params.use_qq_bias,
     )
 
 
@@ -469,7 +515,9 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
 ):
-    assert causal, "Only causal attention is supported"
+    # Not an assert: `python -O` strips it and the kernel would mask causally.
+    if not causal:
+        raise ValueError("Only causal attention is supported")
 
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
@@ -537,11 +585,7 @@ def unified_attention(
         SCALE_K_WIDTH = 4
 
     if shuffled_kv_cache:
-        # A shuffled tile is exactly one page (the kernels index the block table
-        # per tile and read TILE_SIZE * HEAD_SIZE_PADDED contiguous elements), so
-        # TILE_SIZE is pinned to block_size and has to be a power of 2 for the
-        # tl.arange over the tile. Non-shuffled pages have no such constraint:
-        # there the block table is indexed per token, so a tile may straddle pages.
+        # shuffled pages must be a power of 2; plain pages have no such constraint
         assert block_size & (block_size - 1) == 0, (
             "Unified Attention with pre-shuffled KV cache requires a power-of-2 "
             f"page, got block_size={block_size}"
@@ -681,7 +725,7 @@ def unified_attention(
         config = get_unified_attention_config(
             "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
         )
-        NUM_SEGMENTS, CONFIG_TILE_SIZE = _split_launch_config(config)
+        NUM_SEGMENTS, TILE_SIZE = _split_launch_config(config)
         if (
             use_gluon_3d
             and IS_DEVICE_ARCH_GFX12
@@ -694,20 +738,13 @@ def unified_attention(
             prgms_bq = _gfx12_2d_prgms(params, ref.get("PREFILL_REF_BLOCK_M"))
             fill = _gfx12_prefill_fill(params, *prgms_bq)
             if fill is not None:
-                limit = triton.cdiv(params.max_seqlen_k, CONFIG_TILE_SIZE)
+                limit = triton.cdiv(params.max_seqlen_k, TILE_SIZE)
                 for max_fill, min_segments in config["FILL_MIN_SEGMENTS"]:
                     if fill < max_fill:
                         NUM_SEGMENTS = max(NUM_SEGMENTS, min(min_segments, limit))
         segm_tiles = None
-        if use_gluon_3d and DEVICE_ARCH == "gfx1250":
-            NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, CONFIG_TILE_SIZE)
-        # The triton kernels read a shuffled tile as one contiguous page, so
-        # there the tile is the page. The gfx950 gluon loader gathers per token
-        # and keeps its tuned tile.
-        if shuffled_kv_cache and not use_gluon_3d:
-            TILE_SIZE = block_size
-        else:
-            TILE_SIZE = CONFIG_TILE_SIZE
+        if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
+            NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -976,33 +1013,33 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
-    if params.shuffled_kv_cache and (
-        params.q_dtype == e4m3_dtype and params.kv_cache_dtype == e4m3_dtype
-    ):
-        assert (
-            params.block_size >= 32
-        ), "For A8W8 Unified Attention with pre-shuffled KV cache, only block_size >= 32 is supported"
-
     config = get_unified_attention_config("attn_2d", params, backend="triton")
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
     config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
     assert config["BLOCK_Q"] >= 1
-    if params.shuffled_kv_cache:
-        config["TILE_SIZE"] = params.block_size
+    if params.shuffled_kv_cache and (
+        params.q_dtype == e4m3_dtype and params.kv_cache_dtype == e4m3_dtype
+    ):
+        assert (
+            config["TILE_SIZE"] >= 32
+        ), "For A8W8 Unified Attention with pre-shuffled KV cache, only TILE_SIZE >= 32 is supported"
     if params.all_decode:
         total_num_q_blocks = params.num_seqs
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
 
-    kernel_unified_attention_2d[
+    kernel_unified_attention[
         (
             params.num_kv_heads,
             total_num_q_blocks,
         )
     ](
         output_ptr=params.out,
+        segm_output_ptr=None,
+        segm_max_ptr=None,
+        segm_expsum_ptr=None,
         query_ptr=params.q,
         key_cache_ptr=params.k,
         value_cache_ptr=params.v,
@@ -1074,12 +1111,13 @@ def _unified_attention_3d_triton(
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
 
-    kernel_unified_attention_3d[
-        (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
-    ](
-        segm_output_ptr=segm_output,
-        segm_max_ptr=segm_max,
-        segm_expsum_ptr=segm_expsum,
+    # a split writes fp32 partials; reduce_segments applies output_scale
+    split = NUM_SEGMENTS > 1
+    kernel_unified_attention[(total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)](
+        output_ptr=None if split else params.out,
+        segm_output_ptr=segm_output if split else None,
+        segm_max_ptr=segm_max if split else None,
+        segm_expsum_ptr=segm_expsum if split else None,
         query_ptr=params.q,
         key_cache_ptr=params.k,
         value_cache_ptr=params.v,
@@ -1092,17 +1130,15 @@ def _unified_attention_3d_triton(
         q_descale_ptr=params.q_descale,
         k_descale_ptr=params.k_descale,
         v_descale_ptr=params.v_descale,
-        out_scale_ptr=(
-            params.output_scale
-            if (params.output_scale is not None and NUM_SEGMENTS == 1)
-            else None
-        ),
+        out_scale_ptr=None if split else params.output_scale,
         softcap=params.softcap,
         num_query_heads=params.num_query_heads,
         num_queries_per_kv=params.num_queries_per_kv,
         block_table_stride=params.block_table.stride(0),
         query_stride_0=params.q.stride(0),
         query_stride_1=params.q.stride(1),
+        output_stride_0=params.out.stride(0),
+        output_stride_1=params.out.stride(1),
         qq_bias_stride_0=params.qq_bias.stride(0) if params.use_qq_bias else 0,
         BLOCK_SIZE=params.block_size,
         HEAD_SIZE=params.head_size,
@@ -1127,9 +1163,10 @@ def _unified_attention_3d_triton(
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        GRID_3D=True,
+        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
-        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         TILE_SIZE=TILE_SIZE,
         **config,
         enable_fp_fusion=True,
@@ -1401,6 +1438,12 @@ def _unified_attention_3d_gfx1250(
         else ""
     )
     config = get_unified_attention_config("attn_3d", params, backend="gluon")
+    if config.get("num_stages", 2) != 2:
+        raise ValueError(
+            f"_unified_attention_gluon_kernel_3d requires num_stages==2 "
+            f"(the pipeline is hard-wired for exactly one tile of prefetch); "
+            f"got num_stages={config['num_stages']} from the attn_3d config"
+        )
     for key in _GFX12_ROUTING_KEYS:
         config.pop(key, None)
     config["BLOCK_M"] = max(
