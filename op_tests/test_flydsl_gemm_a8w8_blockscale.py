@@ -6,9 +6,9 @@
 Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
 cover K=256, partial M and N tiles, N below one tile (N <= 128, with and
 without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
-on the half-N body, and plain B's N % 16 == 8, each in at least one B layout
-and output dtype. C sits at the front
-of a sentinel-filled buffer, so the test also catches unwritten elements and
+on the half-N body, plain B's N % 16 == 8, and M <= 128 with each of 32, 64
+and 128 live rows, each in at least one B layout and output dtype. C sits at
+the front of a sentinel-filled buffer, so the test also catches unwritten elements and
 stores past the end of C. Launchers are reused across M, as the adapter's cache
 of one launcher per plan does in serving. A K=256 grid that fills the GPU is
 launched 400 times with idle gaps and every launch must match the first, which
@@ -37,7 +37,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
 )
-from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE, plan_gemm
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import Plan, plan_gemm
 from aiter.ops.shuffle import shuffle_weight
 
 pytestmark = pytest.mark.skipif(
@@ -68,6 +68,15 @@ CASES = [
     (300, 128, 512, True, BF16),
     (300, 80, 1024, True, FP16),  # K >= 1024: K walk rotated per XCD
     (520, 120, 2048, False, BF16),
+    # M <= 128: one M tile with 32, 64 or 128 live rows
+    (32, 576, 256, True, BF16),  # 32 rows: dword A loads; single-iteration K loop
+    (17, 384, 512, False, FP16),
+    (33, 1344, 1024, True, FP16),  # 64 rows: one live M slice
+    (64, 1344, 2048, False, BF16),  # plain B: K walk rotated per N tile
+    (100, 3392, 512, False, FP16),  # 128 rows: no bottom half
+    (128, 3392, 1024, True, BF16),
+    (65, 120, 2048, False, BF16),  # 128 rows and N <= 128
+    (128, 64, 256, True, FP16),
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -187,10 +196,17 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
+# M -> live rows: the smallest of 32, 64 and 128 that holds M, else the full tile.
+PLAN_LIVE_ROWS = {
+    **{m: 32 for m in (1, 16, 17, 32)},
+    **{m: 64 for m in (33, 64)},
+    **{m: 128 for m in (65, 128)},
+    **{m: 256 for m in (129, 2048, 20464, 32768)},
+}
 # (M, N, K, preshuffle_b) -> plan, at the MiMo shapes and the planner's edges.
 PLANS = [
-    ((m, n, k, ps), FULL_TILE)
-    for m in (1, 16, 17, 128, 129, 2048, 20464, 32768)
+    ((m, n, k, ps), Plan(live_rows=rows))
+    for m, rows in PLAN_LIVE_ROWS.items()
     for n, k in ((3392, 6144), (32768, 6144), (6144, 16384))
     for ps in (False, True)
 ]
