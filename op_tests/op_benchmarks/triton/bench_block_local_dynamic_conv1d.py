@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark block-local dynamic convolution against a PyTorch reference."""
+"""Benchmark the public block-local dynamic convolution op."""
 
 from functools import partial
 
@@ -20,31 +20,15 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.conv.test_block_local_dynamic_conv1d import (
+    generate_block_local_dynamic_conv1d_inputs,
+)
 
 _BLOCK_SIZE = 8
 _CHANNELS = 5120
 _GROUP_SIZE = 16
 _BATCH_SIZES = (1, 8, 32, 128)
 _DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
-
-
-def _torch_reference(x, delta, base):
-    coefficients = (
-        base.float().unsqueeze(0) + delta.repeat_interleave(_GROUP_SIZE, dim=2).float()
-    )
-    previous = torch.cat((torch.zeros_like(x[:1]), x[:-1]), dim=0)
-    boundary = (torch.arange(x.shape[0], device="cuda") % _BLOCK_SIZE != 0).unsqueeze(1)
-    output = coefficients[:, 0].float() * x.float()
-    output += coefficients[:, 1].float() * previous.float() * boundary
-    return output.to(x.dtype)
-
-
-def _generate_inputs(batch_size, dtype):
-    rows = batch_size * _BLOCK_SIZE
-    x = torch.randn((rows, _CHANNELS), dtype=dtype, device="cuda")
-    delta = torch.randn((rows, 2, _CHANNELS // _GROUP_SIZE), dtype=dtype, device="cuda")
-    base = torch.randn((2, _CHANNELS), dtype=dtype, device="cuda")
-    return x, delta, base
 
 
 def run_benchmark(args):
@@ -57,9 +41,9 @@ def run_benchmark(args):
         x_names=["B"],
         x_vals=list(batch_sizes),
         line_arg="provider",
-        line_vals=["aiter", "torch"],
-        line_names=["AIter", "PyTorch"],
-        styles=[("green", "-"), ("blue", "-")],
+        line_vals=["triton"],
+        line_names=["AIter Triton"],
+        styles=[("green", "-")],
         ylabel="us",
         plot_name=f"{get_caller_name_no_ext()}_{args.dtype}",
         args={},
@@ -67,17 +51,20 @@ def run_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(B, provider):
-        generator = partial(_generate_inputs, B, dtype)
+        del provider
+        generator = partial(
+            generate_block_local_dynamic_conv1d_inputs,
+            B * _BLOCK_SIZE,
+            _CHANNELS,
+            _BLOCK_SIZE,
+            _GROUP_SIZE,
+            dtype,
+        )
         bencher.build_pool([generator], [["x", "delta", "base"]])
-        if provider == "aiter":
 
-            def operation(x, delta, base):
-                return block_local_dynamic_conv1d(
-                    x, delta, base, _BLOCK_SIZE, _GROUP_SIZE
-                )
+        def operation(x, delta, base):
+            return block_local_dynamic_conv1d(x, delta, base, _BLOCK_SIZE, _GROUP_SIZE)
 
-        else:
-            operation = _torch_reference
         return bencher.bench(operation) * 1000
 
     bench_fn.run(save_path="." if args.output else None, print_data=True)

@@ -8,7 +8,14 @@ import aiter.ops.triton.conv.block_local_dynamic_conv1d as dynamic_conv
 from aiter.ops.triton.conv.block_local_dynamic_conv1d import (
     block_local_dynamic_conv1d,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.conv_config_utils import get_conv_config
+
+requires_gfx950 = pytest.mark.skipif(
+    not torch.cuda.is_available() or arch_info.get_arch() != "gfx950",
+    reason="block-local dynamic convolution requires gfx950",
+)
+pytestmark = requires_gfx950
 
 
 def _reference(x, delta, base, block_size, group_size):
@@ -25,7 +32,9 @@ def _reference(x, delta, base, block_size, group_size):
     return output
 
 
-def _inputs(rows, channels, block_size, group_size, dtype):
+def generate_block_local_dynamic_conv1d_inputs(
+    rows, channels, block_size, group_size, dtype
+):
     torch.manual_seed(0)
     x = torch.randn((rows, channels), dtype=dtype, device="cuda")
     delta = torch.randn((rows, 2, channels // group_size), dtype=dtype, device="cuda")
@@ -41,7 +50,9 @@ def _inputs(rows, channels, block_size, group_size, dtype):
 def test_block_local_dynamic_conv1d_matches_reference(
     dtype, rows, channels, block_size, group_size
 ):
-    x, delta, base = _inputs(rows, channels, block_size, group_size, dtype)
+    x, delta, base = generate_block_local_dynamic_conv1d_inputs(
+        rows, channels, block_size, group_size, dtype
+    )
     actual = block_local_dynamic_conv1d(
         x, delta, base, block_size=block_size, group_size=group_size
     )
@@ -138,7 +149,9 @@ def test_block_local_dynamic_conv1d_rejects_unsupported_arch(monkeypatch):
 
 
 def test_block_local_dynamic_conv1d_torch_compile():
-    x, delta, base = _inputs(16, 64, 8, 16, torch.bfloat16)
+    x, delta, base = generate_block_local_dynamic_conv1d_inputs(
+        16, 64, 8, 16, torch.bfloat16
+    )
 
     compiled = torch.compile(block_local_dynamic_conv1d, fullgraph=True)
     actual = compiled(x, delta, base, 8, 16)
@@ -147,7 +160,9 @@ def test_block_local_dynamic_conv1d_torch_compile():
 
 
 def test_block_local_dynamic_conv1d_graph_replay():
-    x, delta, base = _inputs(16, 64, 8, 16, torch.float16)
+    x, delta, base = generate_block_local_dynamic_conv1d_inputs(
+        16, 64, 8, 16, torch.float16
+    )
     block_local_dynamic_conv1d(x, delta, base, 8, 16)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -164,7 +179,7 @@ def test_block_local_dynamic_conv1d_graph_replay():
 
 
 def _valid_inputs():
-    return _inputs(8, 32, 8, 16, torch.float16)
+    return generate_block_local_dynamic_conv1d_inputs(8, 32, 8, 16, torch.float16)
 
 
 @pytest.mark.parametrize(
