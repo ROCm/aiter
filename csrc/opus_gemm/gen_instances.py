@@ -24,10 +24,6 @@ from codegen.common import (
     reset_written_paths,
     write_if_changed,
 )
-from opus_gemm_a4w4_grouped_common import (
-    A4W4_GROUPED_CO_DIR,
-    a4w4_k_grouped_kids,
-)
 from opus_gemm_common import (
     KERNEL_REGISTRY,
     KernelKey,
@@ -49,6 +45,10 @@ from opus_gemm_common import (
     gfx1250_clusterlaunch_kernels_list,
     gfx1250_kernels_list,
     gfx1250_splitk_fuse_kernels_list,
+)
+from opus_gemm_grouped_common import (
+    A4W4_GROUPED_CO_DIR,
+    a4w4_k_grouped_kids,
 )
 
 
@@ -814,7 +814,7 @@ class opus_gemm_codegen:
 
     def gen_a4w4_grouped_kid_table(self):
         """Emit the gfx950 MXFP4 K-grouped kid table {kid, B_M, B_N, image name stem} of the kids whose images
-        are present (opus_gemm_a4w4_grouped_common.py), for opus_gemm.cu.
+        are present (opus_gemm_grouped_common.py), for opus_gemm_grouped.cu.
         """
         rows = [
             f'    {{ {kid}, {k.B_M}, {k.B_N}, "{k.name}" }},'

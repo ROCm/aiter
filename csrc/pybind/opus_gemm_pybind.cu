@@ -8,6 +8,7 @@
 #include "aiter_stream.h"
 #include "opus_bmm.h"
 #include "opus_gemm.h"
+#include "opus_gemm_grouped.h"
 
 PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
 {

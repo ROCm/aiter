@@ -3,7 +3,8 @@
 """Kid table of the gfx950 MXFP4 grouped GEMMs (gen_co/co_kernels_gfx950_a4w4_grouped.json).
 
 Read by gen_co/build_co.py --family a4w4_grouped (offline .co images), gen_instances.py (the host kid
-table header) and aiter/ops/opus/gemm_op_a4w4_grouped.py (kid choice).
+table header) and aiter/ops/opus/gemm_op_a4w4_grouped.py (kid choice). The grouped kids are launched
+by their own entries (opus_gemm_grouped.cu), outside KERNEL_REGISTRY.
 """
 
 import json
@@ -38,7 +39,7 @@ class A4W4GroupedKid(NamedTuple):
         return [(lay, f"{self.name}_{lay}") for lay in A4W4_GROUPED_LAYOUTS[self.kind]]
 
 
-def _load(path):
+def _a4w4_load(path):
     if not os.path.exists(path):
         return {}
     with open(path) as stream:
@@ -50,14 +51,14 @@ def _load(path):
     return kids
 
 
-def _images_present(k: A4W4GroupedKid) -> bool:
+def _a4w4_images_present(k: A4W4GroupedKid) -> bool:
     root = os.path.join(os.path.dirname(A4W4_GROUPED_CO_JSON), A4W4_GROUPED_CO_DIR)
     return all(os.path.isfile(os.path.join(root, f"{s}.co")) for _, s in k.images())
 
 
-a4w4_grouped_kids_declared = _load(A4W4_GROUPED_CO_JSON)
+a4w4_grouped_kids_declared = _a4w4_load(A4W4_GROUPED_CO_JSON)
 a4w4_k_grouped_kids = {
     kid: k
     for kid, k in a4w4_grouped_kids_declared.items()
-    if k.kind == "k_grouped" and _images_present(k)
+    if k.kind == "k_grouped" and _a4w4_images_present(k)
 }

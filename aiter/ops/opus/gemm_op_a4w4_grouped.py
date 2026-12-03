@@ -27,7 +27,7 @@ import functools
 
 import torch
 
-from csrc.opus_gemm.opus_gemm_a4w4_grouped_common import a4w4_k_grouped_kids
+from csrc.opus_gemm.opus_gemm_grouped_common import a4w4_k_grouped_kids
 
 from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu

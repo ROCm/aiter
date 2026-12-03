@@ -89,7 +89,6 @@ from codegen.gen_instances_gfx1250 import (
     TRAITS_NAME_MAP,
     co_traits_args,
 )
-from opus_gemm_a4w4_grouped_common import a4w4_grouped_kids_declared
 
 # The _declared_ table, not the filtered one: opus_gemm_common drops entries
 # whose .co is not on disk (so nothing downstream can register an unlaunchable
@@ -98,6 +97,7 @@ from opus_gemm_common import (
     gfx950_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
 )
+from opus_gemm_grouped_common import a4w4_grouped_kids_declared
 
 from aiter_worker_limits import (
     JOBS_CLI_HELP,
