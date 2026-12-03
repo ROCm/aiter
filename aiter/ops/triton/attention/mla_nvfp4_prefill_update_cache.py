@@ -6,11 +6,13 @@ import torch
 from aiter.ops.triton._triton_kernels.attention.mla_nvfp4_prefill_update_cache import (
     _mla_nvfp4_prefill_update_cache_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
 
+_SUPPORTED_ARCHS = ("gfx1250", "gfx1250-strict")
 _CONFIG_NAME = "MLA_NVFP4_PREFILL_UPDATE_CACHE"
 # R1 MLA latent: KV LoRA rank and RoPE dim. Page64 cache: 4 tiles of 16 tokens.
 NOPE = 512
@@ -21,10 +23,7 @@ AUX_PAGE_BYTES = 8192
 
 
 def _get_config() -> dict:
-    # The NVFP4 MLA cache is a gfx1250 layout; there is one config for it.
-    cfg_dir = resolve_config_dir(
-        "attention", _CONFIG_NAME, backend="triton", arch="gfx1250"
-    )
+    cfg_dir = resolve_config_dir("attention", _CONFIG_NAME, backend="triton")
     return dict(load_config_json(f"{cfg_dir}/DEFAULT.json")["any"])
 
 
@@ -68,7 +67,8 @@ def mla_nvfp4_prefill_update_cache(
         None. The op writes the tiles into ``kv_nope`` and ``kv_aux``.
 
     Each (page, tile) must occur one time only. The caller must make sure that
-    the page ids are in the cache. Graph-safe.
+    the page ids are in the cache. gfx1250 only, the arch of the NVFP4 MLA
+    decoder. Graph-safe.
     """
     tiles = page_ids.numel()
     _LOGGER.info(
@@ -89,9 +89,14 @@ def mla_nvfp4_prefill_update_cache(
         )
     if k_nope.stride(-1) != 1 or k_rope.stride(-1) != 1:
         raise ValueError("k_nope and k_rope need a unit inner stride")
-    if gather.numel() != tiles * TILE:
-        raise ValueError(f"gather must have {tiles * TILE} rows, got {gather.numel()}")
+    if get_arch() not in _SUPPORTED_ARCHS:
+        raise ValueError(f"needs one of {_SUPPORTED_ARCHS}, got '{get_arch()}'")
     plan = (page_ids, tile_ids, valid_tokens)
+    if any(t.shape != (tiles,) for t in plan) or gather.shape != (tiles * TILE,):
+        raise ValueError(
+            f"page_ids, tile_ids and valid_tokens must be ({tiles},) and gather "
+            f"({tiles * TILE},), got {[tuple(t.shape) for t in (*plan, gather)]}"
+        )
     if any(t.dtype != torch.int32 for t in plan) or gather.dtype not in (
         torch.int32,
         torch.int64,

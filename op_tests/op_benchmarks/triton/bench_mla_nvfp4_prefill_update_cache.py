@@ -43,9 +43,12 @@ def bench_fn(bencher, tokens, req_len, metric):
     lengths = [req_len] * (tokens // req_len) + (
         [tokens % req_len] if tokens % req_len else []
     )
-    rot_bufs = bencher.build_pool(
-        [lambda: tuple(generate_inputs(lengths)[k] for k in KEYS)], [KEYS]
-    )
+
+    def gen():
+        inputs = generate_inputs(lengths)
+        return tuple(inputs[k] for k in KEYS)
+
+    rot_bufs = bencher.build_pool([gen], [KEYS])
     ms = bencher.bench(mla_nvfp4_prefill_update_cache)
     tiles = rot_bufs[0]["page_ids"].numel()
     # Reads of the latent, writes of 4096 NoPE and 2048 AUX bytes per tile.

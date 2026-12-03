@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+import aiter
 from aiter.ops.triton.attention.mla_nvfp4_prefill_update_cache import (
     AUX_PAGE_BYTES,
     NOPE,
@@ -15,8 +16,9 @@ from aiter.ops.triton.attention.mla_nvfp4_prefill_update_cache import (
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 pytestmark = pytest.mark.skipif(
-    get_arch() not in ("gfx1250", "gfx1250-strict"),
-    reason="the reference, mla_nvfp4_update_cache, is gfx1250 only",
+    get_arch() not in ("gfx1250", "gfx1250-strict")
+    or not aiter.is_gfx1250_asm_supported(),
+    reason="the reference, mla_nvfp4_update_cache, is gfx1250 B0+ only",
 )
 
 DIM = NOPE + ROPE
@@ -150,6 +152,30 @@ def test_matches_update_cache_on_gathered_tiles(lengths, gather_dtype, views):
     _assert_same_bytes(inputs, ref_nope, ref_aux)
 
 
+def test_tiny_blocks_match_update_cache():
+    """Blocks that the producer's flush-to-zero build changes: zeros beside
+    2**-126, subnormal values, blocks of subnormals only, and an amax / 6
+    that flushes to 0."""
+    inputs = generate_inputs([48], seed=8, views=False)
+    k_nope, k_rope = inputs["k_nope"], inputs["k_rope"]
+    tiny = torch.tensor(
+        [0.0, 2.0**-126, -(2.0**-126), 2.0**-130, 2.0**-133, -(2.0**-127)],
+        dtype=torch.float32,
+        device="cuda",
+    ).to(torch.bfloat16)
+    k_nope[:16, :16] = 0
+    k_nope[3, 5] = tiny[1]
+    k_nope[:16, 16:32] = tiny[torch.arange(256, device="cuda") % 6].view(16, 16)
+    k_nope[16:32, 32:48] = tiny[3]
+    k_nope[16:32, 48:64] = tiny[4] * (torch.arange(16, device="cuda")[:, None] % 3)
+    k_nope[32:48, 64:80] = tiny[1] * 3
+    k_rope[:8] = tiny[torch.arange(8 * ROPE, device="cuda") % 6].view(8, ROPE)
+    k_rope[8:12] = tiny[3]
+    ref_nope, ref_aux = _reference(inputs)
+    _call(inputs)
+    _assert_same_bytes(inputs, ref_nope, ref_aux)
+
+
 def test_empty_tiles_and_skipped_pages():
     """A tile of 0 valid tokens gets the bytes of an empty tile, and a tile of
     page -1 writes nothing."""
@@ -192,6 +218,9 @@ def test_graph_replay_matches_update_cache():
         lambda d: d.update(k_nope=d["k_nope"][:-1]),
         lambda d: d.update(k_nope=d["k_nope"].t().contiguous().t()),
         lambda d: d.update(gather=d["gather"][:-1]),
+        lambda d: d.update(gather=d["gather"].view(-1, 16)),
+        lambda d: d.update(tile_ids=d["tile_ids"][:-1]),
+        lambda d: d.update(valid_tokens=d["valid_tokens"][:1]),
         lambda d: d.update(page_ids=d["page_ids"].long()),
         lambda d: d.update(valid_tokens=d["valid_tokens"].repeat_interleave(2)[::2]),
         lambda d: d.update(kv_aux=d["kv_aux"][:, :4096]),

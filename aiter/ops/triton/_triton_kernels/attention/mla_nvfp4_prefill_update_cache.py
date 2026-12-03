@@ -69,19 +69,32 @@ def _div_rn_by(a, b, recip):
 
 
 @triton.jit
+def _ftz(v):
+    """FP32 subnormals to a zero of the same sign, as the HIP producers'
+    flush-to-zero build does."""
+    sign = (v.to(tl.int32, bitcast=True) & -2147483648).to(tl.float32, bitcast=True)
+    return tl.where(tl.abs(v) < 1.1754943508222875e-38, sign, v)
+
+
+@triton.jit
 def _fp4(x, amax, ideal: tl.constexpr, gain: tl.constexpr, rcp_gain: tl.constexpr):
-    """Quantize ``x`` to its block ``amax`` at ``gain``. Returns the signed
-    dequantized value, the 4-bit codes and the E4M3 scale code. With
-    ``ideal``, the codes are over amax / 6, else over the rounded scale. The
-    sign goes on last, so a negative zero gets code 8."""
-    div = tl.where(amax == 0, 1.0, tl.math.div_rn(amax, 6.0))
+    """Quantize ``x`` (flushed, see `_ftz`) to its block ``amax`` at
+    ``gain``. Returns the signed dequantized value, the 4-bit codes and the
+    E4M3 scale code. With ``ideal``, the codes are over amax / 6, else over the
+    rounded scale. The sign goes on last, so a negative zero gets code 8."""
+    div = tl.where(amax == 0, 1.0, _ftz(tl.math.div_rn(amax, 6.0)))
     scale, scale_code = _e4m3(tl.clamp(div * gain, 1.0 / 512, 448.0))
     if not ideal:
         div = _div_rn_by(scale, gain, rcp_gain)
-    q, code = _e2m1(_div_rn_by(tl.abs(x), div, tl.math.div_rn(1.0, div)))
+    # A flushed ideal divisor is 0. The producer then gets Inf (code 6) or
+    # NaN (code 8) from its nearest-code search.
+    safe = tl.where(div == 0, 1.0, div)
+    q, code = _e2m1(_div_rn_by(tl.abs(x), safe, tl.math.div_rn(1.0, safe)))
     neg = (x.to(tl.int32, bitcast=True) >> 31) & 1
+    code = code | (neg << 3)
+    code = tl.where(div == 0, tl.where(tl.abs(x) > 0, 6 | (neg << 3), 8), code)
     mag = _div_rn_by(q * scale, gain, rcp_gain)
-    return tl.where(neg == 1, -mag, mag), code | (neg << 3), scale_code
+    return tl.where(neg == 1, -mag, mag), code, scale_code
 
 
 @triton.jit
@@ -106,7 +119,7 @@ def _k_nope_block(
     """NoPE channels ``c0 + [0, BLOCK_C)`` of one tile, ``x [TILE, BLOCK_C]``
     (zero past ``valid``). Each 16-token x 16-channel block gets one scale, and
     its codes are over amax / 6."""
-    blocks = tl.reshape(x.to(tl.float32), (TILE, BLOCK_C // 16, 16))
+    blocks = _ftz(tl.reshape(x.to(tl.float32), (TILE, BLOCK_C // 16, 16)))
     amax = tl.max(tl.max(tl.abs(blocks), axis=2), axis=0)
     _, codes, scale_code = _fp4(blocks, amax[None, :, None], True, KV_GAIN, KV_RCP)
     # 16-token x 32-channel bricks: tile, channel group, token, byte.
@@ -136,11 +149,11 @@ def _k_rope_tile(
     """The RoPE part of one tile, ``rope [TILE, ROPE]``: a base and a residual
     per token, each with block16 scales. Past ``valid``, zero codes and scale
     0x7F. The padding bytes of the tile get 0x7F."""
-    rb = tl.reshape(rope.to(tl.float32), (TILE, ROPE // 16, 16))
+    rb = _ftz(tl.reshape(rope.to(tl.float32), (TILE, ROPE // 16, 16)))
     base, base_codes, base_scale = _fp4(
         rb, tl.max(tl.abs(rb), axis=2)[:, :, None], False, KV_GAIN, KV_RCP
     )
-    res = rb - base
+    res = _ftz(rb - base)
     _, res_codes, res_scale = _fp4(
         res, tl.max(tl.abs(res), axis=2)[:, :, None], False, KV_GAIN, KV_RCP
     )
