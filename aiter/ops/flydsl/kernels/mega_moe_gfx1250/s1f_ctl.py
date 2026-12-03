@@ -741,15 +741,20 @@ class _Stage1Fusion:
         got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
         config = self.d.config
         prefill = s1f_prefill_tile(config, self.d._step.recv_bound)
-        # _compact_gemm_tiles also raises GEMM1 past the CSV tile when the
-        # compact plan's LDS would not fit (EP16 decode); the stage-1 kernel then
-        # runs GEMM1 at align_m exactly as for the prefill widening.
-        from .stages.dispatch_compact import _compact_gemm_tiles
-
-        widened = _compact_gemm_tiles(config, self.d._step.recv_bound)[0]
-        if (prefill == align_m or widened == align_m) and int(tile_m) <= align_m:
+        if prefill == align_m and int(tile_m) <= align_m:
             # fused_moe keeps the CSV GEMM1 tile; this step widened it.
             got["tile"] = (align_m,)
+        elif int(tile_m) < align_m:
+            # _compact_gemm_tiles also raises GEMM1 when the compact plan's LDS
+            # would not fit (EP16 decode); fused_moe then still holds the tile
+            # resolved before that raise. Accept exactly that case.
+            from .stages.dispatch_compact import _compact_gemm_tiles
+
+            bound = self.d._step.recv_bound
+            pre = _compact_gemm_tiles(config, bound, lds_cap=False)[0]
+            post = _compact_gemm_tiles(config, bound)[0]
+            if int(tile_m) == pre and post == align_m:
+                got["tile"] = (align_m,)
         bad = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
         if bad or stage1_act not in (1, 2) or quant_scale is None:
             raise RuntimeError(

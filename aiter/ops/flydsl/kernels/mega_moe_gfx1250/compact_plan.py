@@ -79,11 +79,24 @@ def compact_plan_blocks(routes: int) -> int:
     return max(1, min(PLAN_MAX_BLOCKS, -(-routes // _LDS_ROUTE_CAP)))
 
 
-#: gfx1250 per-workgroup dynamic LDS limit (bytes). A ``tdm_compact_plan``
-#: launch whose shared memory exceeds this is rejected by
-#: ``hipModuleLaunchKernel`` with ``hipErrorInvalidValue`` (observed at EP16
-#: decode: 430624 B rejected, 135424 B ok). Leave a small margin under 160 KiB.
-COMPACT_PLAN_LDS_LIMIT = 160 * 1024
+#: LDS limit used when no device can be queried (CPU-side planning, tests).
+COMPACT_PLAN_LDS_FALLBACK = 160 * 1024
+
+
+@functools.cache
+def compact_plan_lds_limit() -> int:
+    """Dynamic LDS one ``tdm_compact_plan`` workgroup may allocate: the device's
+    ``shared_memory_per_block`` (327680 B on MI455X / gfx1250). A launch above it
+    is rejected by ``hipModuleLaunchKernel`` with ``hipErrorInvalidValue``
+    (EP16 decode at tile 16: 430624 B). Falls back to 160 KiB without a device."""
+    import torch
+
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        limit = int(getattr(props, "shared_memory_per_block", 0) or 0)
+        if limit > 0:
+            return limit
+    return COMPACT_PLAN_LDS_FALLBACK
 
 
 def compact_plan_lds_bytes(
@@ -102,7 +115,7 @@ def compact_plan_lds_bytes(
     allocates for these parameters. Mirrors its ``smem.allocate`` calls and
     their alignments; keep it in sync with that function. The dominant term is
     ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
-    overflow ``COMPACT_PLAN_LDS_LIMIT`` while a 64-row tile fits."""
+    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits."""
 
     def _al(off: int, a: int) -> int:
         return (off + a - 1) // a * a

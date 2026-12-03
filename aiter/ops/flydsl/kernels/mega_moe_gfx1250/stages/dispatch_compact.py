@@ -75,7 +75,7 @@ def _env_int(name: str) -> int | None:
 
 
 def _compact_gemm_tiles(
-    config: "MegaMoEConfig", recv_bound: int | None = None
+    config: "MegaMoEConfig", recv_bound: int | None = None, lds_cap: bool = True
 ) -> tuple[int, int, int, int]:
     """``(tile_m, tile_m2, m_warp2, tdm_b_th)`` fused_moe resolves for this recv
     bound, before it clamps both tiles to the plan alignment. ``tdm_b_th`` is
@@ -147,43 +147,95 @@ def _compact_gemm_tiles(
         # prefill tile; fused_moe's own GEMM1 tile is then clamped below it.
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config, bound))
-        # Raise the GEMM1/compact tile only as far as the compact-plan kernel's
-        # LDS requires: its t2e / route tables scale as compact_cap / tile_m, so
-        # a 16-row tile at EP16 overflows the per-workgroup LDS and the plan
-        # launch fails with hipErrorInvalidValue during decode graph capture.
-        # Keep the small tile at every step whose plan LDS still fits.
-        from ..compact_plan import (
-            COMPACT_PLAN_LDS_LIMIT,
-            compact_plan_lds_bytes,
-            compact_row_capacity,
-        )
-
-        _max_routes = int(config.max_tokens_per_rank) * int(config.topk)
-        for _cand in (16, 32, 64, 96, 128, 256):
-            if _cand < tile_m:
-                continue
-            _cap = compact_row_capacity(
-                max_recv=config.max_recv,
-                topk=config.topk,
-                experts_per_rank=config.experts_per_rank,
-                tile_m=_cand,
-            )
-            if (
-                compact_plan_lds_bytes(
-                    npes=config.world_size,
-                    experts_per_rank=config.experts_per_rank,
-                    compact_cap=_cap,
-                    max_routes=_max_routes,
-                    tile_m=_cand,
-                )
-                <= COMPACT_PLAN_LDS_LIMIT
-            ):
-                tile_m = _cand
-                break
+        if lds_cap:
+            tile_m = _s1f_plan_lds_tile(config, tile_m, bound)
     return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th)
 
 
 _OVERRIDE_LOGGED: set = set()
+
+#: Stage-1 GEMM1 tiles (``s1f_ctl._S1F_VARIANTS``) the LDS cap may raise to.
+_S1F_PLAN_TILES = (16, 32, 64, 128, 256)
+_LDS_WARNED: set = set()
+
+
+def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
+    """Smallest stage-1 tile >= ``tile_m`` whose ``tdm_compact_plan`` fits in LDS.
+
+    The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
+    arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
+    and the launch fails with hipErrorInvalidValue; 32 rows fit. The estimate
+    mirrors what ``_plan_for`` compiles: the plan's flag tile, the arena cap
+    (bounded by the widest tile), the sparse layout, and every workgroup count
+    the step can launch (the LDS is not monotonic in it). Only the S1F plan
+    allocates t2e, so with S1F off the tile is left alone.
+    """
+    from ..compact_plan import (
+        compact_hist_layout,
+        compact_plan_blocks,
+        compact_plan_lds_bytes,
+        compact_plan_lds_limit,
+        compact_row_capacity,
+    )
+    from ..s1f_ctl import read_s1f_mode
+    from ..s1f_stage1 import s1f_flag_m
+
+    if not read_s1f_mode():
+        return tile_m
+    npes = int(config.world_size)
+    epr = int(config.experts_per_rank)
+    topk = int(config.topk)
+    max_routes = int(config.max_tokens_per_rank) * topk
+    _, _, use_sparse = compact_hist_layout(
+        npes=npes, experts_per_rank=epr, max_routes=max_routes
+    )
+    # A rank sends at most its own tokens, which the step's recv bound and the
+    # rank capacity both bound; the plan runs compact_plan_blocks(routes) groups.
+    step_tokens = max(1, min(int(config.max_tokens_per_rank), int(bound)))
+    max_blocks = compact_plan_blocks(step_tokens * topk)
+    cap = compact_row_capacity(
+        max_recv=config.max_recv,
+        topk=topk,
+        experts_per_rank=epr,
+        tile_m=max(_S1F_PLAN_TILES),
+    )
+    limit = compact_plan_lds_limit()
+    need = 0
+    for cand in _S1F_PLAN_TILES:
+        if cand < tile_m:
+            continue
+        need = max(
+            compact_plan_lds_bytes(
+                npes=npes,
+                experts_per_rank=epr,
+                compact_cap=cap,
+                max_routes=max_routes,
+                tile_m=s1f_flag_m(cand),
+                plan_blocks=blocks,
+                emit_runs=True,
+                s1f=True,
+                use_sparse=use_sparse,
+            )
+            for blocks in range(1, max_blocks + 1)
+        )
+        if need <= limit:
+            return cand
+    key = (npes, epr, int(config.max_recv), int(tile_m), max_blocks)
+    if need and key not in _LDS_WARNED:
+        _LDS_WARNED.add(key)
+        logger.warning(
+            "MegaMoE S1F compact plan needs %d B LDS at every tile >= %d "
+            "(limit %d B, %d ranks x %d experts, max_recv %d, %d plan blocks); "
+            "its launch will fail",
+            need,
+            tile_m,
+            limit,
+            npes,
+            epr,
+            int(config.max_recv),
+            max_blocks,
+        )
+    return tile_m
 
 
 # The widest compact tile a grouped-GEMM CSV row names; bounds the compact
