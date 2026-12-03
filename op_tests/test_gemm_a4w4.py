@@ -612,8 +612,9 @@ def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
     return rows
 
 
-def check_opus_bmm_batch2(B=2, M=256, N=256, K=512, dtype=dtypes.bf16):
-    """Every OPUS a4w4 kid through opus_bmm at batch 2 with 3D scales."""
+def check_opus_bmm(K=512, dtype=dtypes.bf16):
+    """Every OPUS a4w4 kid through opus_bmm with 3D [B, rows, K/32] scales, at
+    several batch sizes, on whole tiles and (bounded kids) partial tiles."""
     from aiter.ops.opus import opus_bmm
     from csrc.opus_gemm.opus_gemm_common import get_registry
 
@@ -622,41 +623,49 @@ def check_opus_bmm_batch2(B=2, M=256, N=256, K=512, dtype=dtypes.bf16):
     except ValueError:
         return
     quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
-    xq, wq, xs, ws, ref = [], [], [], [], []
-    for _ in range(B):  # each batch has its own data
-        x = torch.randn((M, K), dtype=dtype)
-        w = torch.randn((N, K), dtype=dtype)
-        _, x_scales = quant_func(x, shuffle=False)
-        _, w_scales = quant_func(w, shuffle=False)
-        x, x_scales_shuffle = quant_func(x, shuffle=True)
-        w, w_scales_shuffle = quant_func(w, shuffle=True)
-        x_scales, w_scales = x_scales.view(torch.uint8), w_scales.view(torch.uint8)
-        ref.append(run_torch(x, w, x_scales, w_scales, dtype))
-        xq.append(x.view(dtypes.fp4x2))
-        wq.append(shuffle_weight(w, layout=(16, 16)).view(dtypes.fp4x2))
-        xs.append(x_scales_shuffle)
-        ws.append(w_scales_shuffle)
-    for kid, inst in sorted(kids.items()):
-        small = inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small"
-        for split_k in (0, 2) if small else (0,):  # 2: per-batch split-K workspace
-            y = torch.full((B, M, N), float("nan"), dtype=dtype)
-            opus_bmm(
-                torch.stack(xq),
-                torch.stack(wq),
-                y,
-                kid=kid,
-                family="a4w4",
-                layout="bpreshuffle",
-                x_scale=torch.stack(xs),
-                w_scale=torch.stack(ws),
-                split_k=split_k,
-            )
-            checkAllclose(
-                torch.stack(ref).float(),
-                y.float(),
-                msg=f"opus_bmm a4w4 kid {kid} B={B} split_k={split_k}",
-                catastrophic_check=True,
-            )
+    for B in (2, 3, 4):
+        for M, N in ((256, 256), (300, 272)):
+            xq, wq, xs, ws, ref = [], [], [], [], []
+            for _ in range(B):  # each batch has its own data
+                x = torch.randn((M, K), dtype=dtype)
+                w = torch.randn((N, K), dtype=dtype)
+                _, x_scales = quant_func(x, shuffle=False)
+                _, w_scales = quant_func(w, shuffle=False)
+                x, x_scales_shuffle = quant_func(x, shuffle=True)
+                w, w_scales_shuffle = quant_func(w, shuffle=True)
+                x_scales = x_scales.view(torch.uint8)
+                w_scales = w_scales.view(torch.uint8)
+                ref.append(run_torch(x, w, x_scales, w_scales, dtype))
+                xq.append(x.view(dtypes.fp4x2))
+                wq.append(shuffle_weight(w, layout=(16, 16)).view(dtypes.fp4x2))
+                xs.append(x_scales_shuffle)
+                ws.append(w_scales_shuffle)
+            XQ, WQ, ref = torch.stack(xq), torch.stack(wq), torch.stack(ref)
+            x_scale, w_scale = torch.stack(xs), torch.stack(ws)
+            for kid, inst in sorted(kids.items()):
+                if inst.co_variant == "nob" and (M % inst.B_M or N % inst.B_N):
+                    continue  # nob kids need whole tiles
+                small = inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small"
+                for split_k in (0, 2) if small else (0,):
+                    y = torch.full((B, M, N), float("nan"), dtype=dtype)
+                    opus_bmm(
+                        XQ,
+                        WQ,
+                        y,
+                        kid=kid,
+                        family="a4w4",
+                        layout="bpreshuffle",
+                        x_scale=x_scale,
+                        w_scale=w_scale,
+                        split_k=split_k,
+                    )
+                    checkAllclose(
+                        ref.float(),
+                        y.float(),
+                        msg=f"opus_bmm a4w4 kid {kid} B={B} M={M} N={N} "
+                        f"split_k={split_k}",
+                        catastrophic_check=True,
+                    )
 
 
 def check_opus_nob_padded_m(M=2047, N=32768, K=512, dtype=dtypes.bf16):
@@ -932,7 +941,7 @@ def main():
             aiter.logger.info(
                 "opus a4w4 kid sweep (markdown):\n%s", sweep.to_markdown(index=False)
             )
-        check_opus_bmm_batch2()
+        check_opus_bmm()
         check_opus_nob_padded_m()
 
     if gfx1250:
