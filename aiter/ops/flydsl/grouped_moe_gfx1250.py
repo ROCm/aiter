@@ -2040,8 +2040,9 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["persistent_workers"] = _as_int(
                 cfg_row.get("persistent_workers"), 0
             )
-            # The persistent GEMM2 scheduler supports an ordinary EP scatter,
-            # but quantized scatter requires the nonpersistent grid.
+            # The tuned persistent GEMM2 grids are for an ordinary EP scatter;
+            # a quantized one keeps the stock grid (placed weights still take
+            # the IOD schedule, grouped_gemm_mxfp4).
             if stage2_scatter is None or not stage2_scatter.combine_quant_bits:
                 _tdm_kw["persistent_workers2"] = _as_int(
                     cfg_row.get("persistent_workers2"), 0
@@ -2107,6 +2108,25 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["n_warp"] = _base_nw
             _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
             _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
+        # A weight placed by moe_shuffle_weight_scale reads by whole 256 x 128
+        # units or one unit's rows: each GEMM keeps its tuned config, or the
+        # default without a CSV row, when its tile does, else a 256 x 128k
+        # tile on 1 x 4 waves, no cluster. Placed B is laid out for one
+        # k_waves group; flydsl_grouped_gemm_a8w4_masked picks the waves that
+        # share each tensor's TDM issues (one wave issuing a k-tile's units in
+        # turn ran GEMM1 ~40 us slower, DSR1 EP4 tpr 8192).
+        from .iod_locality import is_placed, readable
+
+        for _w, _sfx, _kw in ((w1, "", "k_waves1"), (w2, "2", "k_waves2")):
+            if not is_placed(_w):
+                continue
+            _tile = (_tdm_kw.get(f"tile_n{_sfx}"), _tdm_kw.get(f"tile_k{_sfx}"))
+            if None not in _tile and not readable(*_tile):
+                _tk = _tile[1] if _tile[1] % 128 == 0 else 128
+                _tdm_kw[f"tile_n{_sfx}"], _tdm_kw[f"tile_k{_sfx}"] = 256, _tk
+                _tdm_kw[f"m_warp{_sfx}"], _tdm_kw[f"n_warp{_sfx}"] = 1, 4
+                _tdm_kw[f"cluster_m{_sfx}"] = _tdm_kw[f"cluster_n{_sfx}"] = 1
+            _tdm_kw[_kw] = 1
         # A tile from the CSV row or an AITER_TDM_* override must fit as given;
         # only the built-in default may be narrowed (see _grouped_a8w4_tdm_moe).
         _tdm_kw["tiles_configured"] = any(

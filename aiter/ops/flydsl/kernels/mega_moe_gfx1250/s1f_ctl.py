@@ -78,6 +78,81 @@ _S1F_GEMM_OPTS = {256: {"a_preshuffled": 1, "lds_soa": 1, "next_stage_prefetch":
 _S1F_PREFILL_MIN_RECV_BY_SHAPE: dict = {(4, 6): 65536}
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
+#: Per-XCC GEMM1 queues (``make_s1f_stage1(xcc_queues=1)``) up to this tile_m;
+#: 0 keeps them off. They cut the XCCs reading each decode m-tile's A, yet the
+#: stage-1 kernel ran 5-9 us slower with them at tile_m 32-96 (EP4, DSV4.1
+#: Flash and DeepSeek-R1) on unplaced weights.
+_S1F_XCC_QUEUE_MAX_TILE_M = 0
+#: Placed W1: per-IOD-domain GEMM1 queues from this tile_m on. At tile_m 32
+#: they ran the stage-1 kernel ~7% slower than the global order on unplaced
+#: weights, so smaller tiles keep the global order.
+_S1F_LOC_QUEUE_MIN_TILE_M = 128
+#: Placed W1 below _S1F_LOC_QUEUE_MIN_TILE_M without the fixed-stride walk
+#: (``_s1f_loc_static``) takes the per-XCC queues, kept domain-aware: DSV4.1
+#: Flash EP4 stage 1 at tpr 192 (tile_m 32) 83.4 vs 90.3 us and tpr 384
+#: (tile_m 64) 90.1 vs 95.0 against the global order.
+
+
+def _s1f_mode(name: str) -> str:
+    mode = os.environ.get(name, "auto").strip() or "auto"
+    if mode not in ("auto", "0", "1"):
+        raise ValueError(f"{name} must be auto, 0 or 1, got {mode!r}")
+    return mode
+
+
+def _s1f_xcc_queues(tile_m: int, iod_loc: int = 0) -> int:
+    """``AITER_MEGA_S1F_XCC_QUEUE``: auto (default), 0 or 1."""
+    mode = _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE")
+    if mode == "auto":
+        t = int(tile_m)
+        if iod_loc and t < _S1F_LOC_QUEUE_MIN_TILE_M:
+            return 1
+        return int(t <= _S1F_XCC_QUEUE_MAX_TILE_M)
+    return int(mode)
+
+
+def _s1f_loc_queues(tile_m: int, xcc_queues: int) -> int:
+    """``AITER_MEGA_S1F_LOC_QUEUE``: auto (default), 0 or 1. Auto keeps the
+    per-XCC queues domain-aware."""
+    mode = _s1f_mode("AITER_MEGA_S1F_LOC_QUEUE")
+    if mode == "auto":
+        return int(bool(xcc_queues) or int(tile_m) >= _S1F_LOC_QUEUE_MIN_TILE_M)
+    return int(mode)
+
+
+#: Placed W1: the domain queues walked with a fixed stride instead of claims
+#: up to these tokens per rank (a producer bucket edge) and tile_m. EP4, LOC1,
+#: stage-1 kernel: DSR1 (top-9) 87.7 -> 80.5 us at 192 tokens/rank (tile_m
+#: 128), DSV4.1 Flash 86.3 -> 78.2 at 192 (32) and 98.2 -> 89.7 at 768 (96);
+#: at 4096 it ran 12% slower on both, at 1536 12% slower with tile_m 256.
+_S1F_LOC_STATIC_MAX_TOKENS = 1024
+_S1F_LOC_STATIC_MAX_TILE_M = 128
+
+
+def _s1f_loc_static(tile_m: int, tokens: int, xcc_queues: int) -> int:
+    """``AITER_MEGA_S1F_LOC_STATIC``: auto (default), 0 or 1."""
+    if xcc_queues:
+        return 0
+    mode = _s1f_mode("AITER_MEGA_S1F_LOC_STATIC")
+    if mode == "auto":
+        return int(
+            int(tokens) <= _S1F_LOC_STATIC_MAX_TOKENS
+            and int(tile_m) <= _S1F_LOC_STATIC_MAX_TILE_M
+        )
+    return int(mode)
+
+
+def _s1f_queues(tile_m: int, tokens: int, placed: int) -> tuple:
+    """``make_s1f_stage1``'s (xcc_queues, loc_queues, loc_static) for this
+    variant and step; the domain queues only on a placed W1."""
+    xq = _s1f_xcc_queues(tile_m)
+    ls = _s1f_loc_static(tile_m, tokens, xq) if placed else 0
+    if placed and not ls:
+        xq = _s1f_xcc_queues(tile_m, placed)
+    lq = int(ls or _s1f_loc_queues(tile_m, xq)) if placed else 0
+    return xq, lq, ls
+
+
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
 # route schedule in config.py) come from DSV4.1-Flash DEP4 on MI455X, MLPerf
 # Endpoints agentic c512: +2.1% gen tok/s/GPU over S1F off.
@@ -182,10 +257,11 @@ def iod_placement_reason() -> str | None:
     """Why the stage-1 kernel and the megakernels cannot read this run's MoE
     weights, or None.
 
-    IOD placement (``AITER_MOE_LOC``, aiter.ops.flydsl.iod_locality) re-lays
-    the weights at load time in a layout only the grouped GEMM reads. The env
-    decides, not whether a rank's weights were placed: a placement can fail on
-    one rank only, and every rank has to take the same path.
+    On gfx1250 ``moe_shuffle_weight_scale`` re-lays the weights at load time
+    IOD-placed (aiter.ops.flydsl.iod_locality), a layout only GEMMs of
+    ``iod_locality.readable`` tiles read. The arch decides, not whether a
+    rank's weights were placed: a placement can fail on one rank only, and
+    every rank has to take the same path.
     """
     try:
         from aiter.ops.flydsl import iod_locality
@@ -193,28 +269,17 @@ def iod_placement_reason() -> str | None:
         return None
     if not iod_locality.mode():
         return None
-    why = "AITER_MOE_LOC lays the MoE weights out for the grouped GEMM only"
-    global _iod_warned
-    if not _iod_warned:
-        _iod_warned = True
-        _log.warning("MegaMoE: what cannot read placed weights stays off: %s", why)
-    return why
-
-
-_iod_warned = False
+    return "the MoE weights may be IOD-placed, readable at placed tiles only"
 
 
 def _s1f_reads_placed() -> bool:
-    """Whether the stage-1 GEMM1 reads an IOD-placed W1: its 256 x 256 n/k
-    tiles serve the placed layout when the builder reads placed weights."""
+    """Whether the stage-1 GEMM1 reads an IOD-placed W1: its n/k tiles serve
+    the placed layout when the builder reads placed weights."""
     from aiter.ops.flydsl import iod_locality
 
     from .s1f_stage1 import BUILDER_LOC
 
-    return bool(
-        BUILDER_LOC
-        and iod_locality.placed_ratio(iod_locality.W13_TILE, _S1F_TILE_N, _S1F_TILE_K)
-    )
+    return bool(BUILDER_LOC and iod_locality.readable(_S1F_TILE_N, _S1F_TILE_K))
 
 
 def blocking_reasons(config) -> list:
@@ -626,10 +691,12 @@ class _Stage1Fusion:
         stage1_act,
         quant_wmma_rep,
         block_runs,
+        tokens,
         placed=(0, 1),
     ):
         from .s1f_stage1 import make_s1f_stage1
 
+        queues = _s1f_queues(tile_m, tokens, placed[0])
         key = (
             tile_m,
             producers,
@@ -638,6 +705,7 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             placed,
+            queues,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -674,6 +742,9 @@ class _Stage1Fusion:
                 n_warp=n_warp,
                 b_placed=placed[0],
                 loc_group=placed[1],
+                xcc_queues=queues[0],
+                loc_queues=queues[1],
+                loc_static=queues[2],
                 **self._gemm_opts(tile_m),
             )
             self.launches[key] = launch
@@ -745,6 +816,7 @@ class _Stage1Fusion:
                 stage1_act=stage1_act,
                 quant_wmma_rep=quant_wmma_rep,
                 block_runs=block_runs,
+                tokens=tok,
                 placed=placed,
             )
             if id(launch) not in seen:
@@ -901,6 +973,7 @@ class _Stage1Fusion:
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
+            tokens=tokens,
             placed=placed,
         )
         self._run(

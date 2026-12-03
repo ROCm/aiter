@@ -79,6 +79,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import ballot, ds_bpermute, readfirstlane, readlane, s_nop
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.iod_locality import domain_tile
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -90,6 +91,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     prefetch_kernel_code,
     workgroup_barrier,
 )
+from aiter.ops.flydsl.kernels.iod.device import launch_rotation, loc_sel
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
@@ -1313,6 +1315,9 @@ def make_s1f_stage1(
     a_preshuffled=0,
     b_placed=0,
     loc_group=1,
+    xcc_queues=0,
+    loc_queues=1,
+    loc_static=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1362,6 +1367,23 @@ def make_s1f_stage1(
     tile j; or, for one flag tile of more sources, one lane per source) while
     wave 1 waits on an LDS token and the B / B-scale waves run the weight
     prologue.
+
+    ``xcc_queues``: one GEMM1 queue per XCC instead of the global one. Queue
+    ``x`` holds the m-tiles ``m % 8 == x``, n fastest, so the n-tiles that
+    share an m-tile's A run on one XCC and read it from that XCC's L2 (block
+    ``b`` runs on XCC ``b % 8``). Consumer ``l`` of XCC ``x`` starts on item
+    ``l`` of queue ``x``; a CTA whose queue is exhausted claims from the next
+    queues in turn. Decode m-tiles are one per expert, so B has no reuse to
+    keep; with several m-tiles per expert the global m-major order keeps B's.
+
+    ``loc_queues`` (with ``b_placed``): the GEMM1 queues hold only n-tiles of
+    their IOD domain. Off, the placed W1 is read in the global order, half of
+    it from the other domain.
+
+    ``loc_static`` (with ``loc_queues``, without ``xcc_queues``): no claims.
+    Every CTA of domain d, producers after its consumers, takes the items
+    ``r, r + G / 2, ...`` of queue d, r its rank among the domain's G / 2
+    CTAs, as GEMM2's placed schedule does.
 
     ``ticket_span`` (default ``workers``): entry tickets per launch, the same
     for every variant sharing one control block. ``ctas_per_cu``: how many
@@ -1431,9 +1453,21 @@ def make_s1f_stage1(
     P = int(producers)
     GM = int(group_m)
     SHARED_FIRST = S1F_SHARED_FIRST if S1F_SHARED_FIRST < epr else 0
+    XQ = int(bool(xcc_queues))
+    LOC = int(bool(b_placed))
+    LOCQ = int(LOC and bool(loc_queues))
+    LOCS = int(LOCQ and not XQ and bool(loc_static))
     N1 = 2 * int(inter_dim)
     assert N1 % tile_n == 0
     NT = N1 // tile_n
+    # IOD-placed W1 (iod_locality.place, runs of loc_group 256-columns): XCC x
+    # is on IOD domain ((x + c) % 8) >= 4, c the launch's rotation, which
+    # holds its n-tiles in the order of iod_locality.domain_tile. With
+    # loc_queues and without xcc_queues, one queue per domain.
+    LOC_GROUP = int(loc_group) if LOC else 1
+    assert not LOC or (
+        tile_n == 256 and NT % 2 == 0
+    ), "b_placed needs 256-column n-tiles, NT/2 per domain"
     if NT > _ITEM_N_MASK + 1:
         raise ValueError(
             f"an item code packs the n-tile in {_ITEM_N_BITS} bits, got {NT} n-tiles"
@@ -1601,6 +1635,8 @@ def make_s1f_stage1(
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
+            + ("_xq" if XQ else "")
+            + ("_locs" if LOCS else ("_loc" if LOCQ else ("_locg" if LOC else "")))
             + f"_{g1_name}"
         )
 
@@ -1876,16 +1912,68 @@ def make_s1f_stage1(
                 return tinfo_join(tinfo_words(m))
 
             # ---- the GEMM1 work queue ----
-            # One global queue; consumer c = slot_id - P starts on item c
-            # without a claim.
-            SQ = G - P
+            # Global: one queue, consumer c = slot_id - P starts on item c
+            # without a claim. XQ: queue x per XCC, its consumer l starts on
+            # item l of queue x; each queue's first SQ items are static.
+            # loc_queues without XQ: queue d per IOD domain, the global order over
+            # the n-tiles of parity d; the domain's 4 * CB consumers start on
+            # its first items.
+            SQ = CB if XQ else (4 * CB if LOCQ else G - P)
+            loc_c = launch_rotation() if const_expr(LOCQ) else None
             groups = (m_tiles + fx.Int32(GM - 1)) // fx.Int32(GM)
             gs_last = m_tiles - (groups - fx.Int32(1)) * fx.Int32(GM)
 
             def q_items(xq):
+                if const_expr(LOCQ and not XQ):
+                    return m_tiles * fx.Int32(NT // 2)
+                if const_expr(LOCQ):
+                    # Queue xq: the m-tiles of its rank r among the 4 queues of
+                    # its domain d, the n-tiles of domain d.
+                    r = ((xq + loc_c) & fx.Int32(N_XCC - 1)) & fx.Int32(3)
+                    mx = fx.Int32(
+                        (m_tiles > r).select(
+                            (m_tiles - r + fx.Int32(3)) // fx.Int32(4), fx.Int32(0)
+                        )
+                    )
+                    return mx * fx.Int32(NT // 2)
+                if const_expr(XQ):
+                    mx = fx.Int32(
+                        (m_tiles > xq).select(
+                            (m_tiles - xq + fx.Int32(N_XCC - 1)) // fx.Int32(N_XCC),
+                            fx.Int32(0),
+                        )
+                    )
+                    return mx * fx.Int32(NT)
                 return m_tiles * fx.Int32(NT)
 
+            def loc_n(i, d):
+                """The i-th n-tile of domain d."""
+                return domain_tile(i, d, 1, NT, LOC_GROUP, 1, loc_sel)[1]
+
             def q_code(xq, w):
+                if const_expr(LOCQ and not XQ):
+                    k = w // fx.Int32(B1 // 2)
+                    r = w - k * fx.Int32(B1 // 2)
+                    gsz = fx.Int32(
+                        (k == groups - fx.Int32(1)).select(gs_last, fx.Int32(GM))
+                    )
+                    rq = r // gsz
+                    return (
+                        (k * fx.Int32(GM) + r - rq * gsz) << fx.Int32(_ITEM_N_BITS)
+                    ) | loc_n(rq, xq)
+                if const_expr(LOCQ):
+                    xr = (xq + loc_c) & fx.Int32(N_XCC - 1)
+                    j = w // fx.Int32(NT // 2)
+                    n = loc_n(w - j * fx.Int32(NT // 2), xr >> fx.Int32(2))
+                    return (
+                        ((xr & fx.Int32(3)) + j * fx.Int32(4)) << fx.Int32(_ITEM_N_BITS)
+                    ) | n
+                if const_expr(XQ):
+                    # Queue xq: m-tiles xq, xq + 8, ..., n fastest.
+                    j = w // fx.Int32(NT)
+                    return ((xq + j * fx.Int32(N_XCC)) << fx.Int32(_ITEM_N_BITS)) | (
+                        w - j * fx.Int32(NT)
+                    )
                 # m-major in groups of GM m-tiles, m fastest.
                 k = w // fx.Int32(B1)
                 r = w - k * fx.Int32(B1)
@@ -1901,6 +1989,11 @@ def make_s1f_stage1(
                 return (m_q << fx.Int32(_ITEM_N_BITS)) | rq
 
             def q_head_bytes(xq):
+                if const_expr(XQ or LOCQ):
+                    return (
+                        fx.Int32(CTL_XHEAD)
+                        + (par * fx.Int32(N_XCC) + xq) * fx.Int32(32)
+                    ) * fx.Int32(4)
                 return (fx.Int32(CTL_HEAD) + par * fx.Int32(32)) * fx.Int32(4)
 
             def claim_issue(xq):
@@ -1927,11 +2020,41 @@ def make_s1f_stage1(
                     c, xq_c = steal(xq0)
                 return c, xq_c
 
+            def steal_xcc(xq0):
+                """Wave 0, blocking: the next item of the queues after xq0, or
+                code -1 once every queue is exhausted. Each claim follows an
+                empty one (a claim on a live queue takes its item), and an
+                exhausted queue stays exhausted, so one pass decides the end."""
+                code_s = fx.Int32(-2)
+                xq_s = xq0
+                i = fx.Int32(1)
+                while (code_s == fx.Int32(-2)) & (i < fx.Int32(N_XCC)):
+                    xq_c = (xq0 + i) & fx.Int32(N_XCC - 1)
+                    if const_expr(LOCQ):
+                        # Same-domain queues first, then the other domain's.
+                        xr0 = (xq0 + loc_c) & fx.Int32(N_XCC - 1)
+                        d_c = (xr0 >> fx.Int32(2)) ^ (i >> fx.Int32(2))
+                        xr_c = d_c * fx.Int32(4) + (
+                            ((xr0 & fx.Int32(3)) + i) & fx.Int32(3)
+                        )
+                        xq_c = (xr_c - loc_c) & fx.Int32(N_XCC - 1)
+                    code_s = claim_resolve(xq_c, claim_issue(xq_c))
+                    xq_s = xq_c
+                    i = i + fx.Int32(1)
+                code_s = fx.Int32((code_s == fx.Int32(-2)).select(fx.Int32(-1), code_s))
+                return code_s, xq_s
+
             def steal(xq0):
                 """Wave 0, blocking: the next item from any queue, or code -1
                 once every queue is exhausted. Per-XCC queues: one probe of all
                 heads, then one claim on the queue with the most items left
                 (retried if another CTA drained it first)."""
+                if const_expr(XQ):
+                    return steal_xcc(xq0)
+                if const_expr(LOCQ):
+                    xq_o = fx.Int32(1) - xq0
+                    c = claim_resolve(xq_o, claim_issue(xq_o))
+                    return fx.Int32((c == fx.Int32(-2)).select(fx.Int32(-1), c)), xq_o
                 code_s = fx.Int32(-2)
                 xq_s = xq0
                 it = fx.Int32(0)
@@ -2111,32 +2234,48 @@ def make_s1f_stage1(
             code = fx.Int32(-1)
             tinfo = fx.Int32(0)
             ready = fx.Int32(0)
-            queue = fx.Int32(0)
             static_ok = fx.Int32(0)
             # Consumers only: a producer's first item would wait for its own
             # runs, and those cover the earliest tiles.
+            # XQ: consumer slots are x-major, so XCC x's consumers are
+            # P + x * CB + l, l < CB.
+            # loc_queues: domain queue xr >> 2, the XCC's rank xr & 3 in it.
+            xr = (xcc + loc_c) & fx.Int32(N_XCC - 1) if LOCQ else None
+            queue = xcc if XQ else (xr >> fx.Int32(2) if LOCQ else fx.Int32(0))
             q0 = slot_id - fx.Int32(P)
-            static_ok = fx.Int32(
-                ((slot_id >= fx.Int32(P)) & (q0 < q_items(queue))).select(
-                    fx.Int32(1), fx.Int32(0)
+            if const_expr(XQ):
+                q0 = q0 - xcc * fx.Int32(CB)
+            if const_expr(LOCQ and not XQ):
+                q0 = q0 + ((xr & fx.Int32(3)) - xcc) * fx.Int32(CB)
+            if const_expr(LOCS):
+                # A producer's rank follows the domain's 4 * CB consumers.
+                q0 = fx.Int32(
+                    (slot_id < fx.Int32(P)).select(
+                        fx.Int32(4 * CB) + (xr & fx.Int32(3)) * fx.Int32(PB) + kq,
+                        q0,
+                    )
                 )
-            )
+            live0 = q0 < q_items(queue)
+            if const_expr(not LOCS):
+                live0 = (slot_id >= fx.Int32(P)) & live0
+            static_ok = fx.Int32(live0.select(fx.Int32(1), fx.Int32(0)))
             code = fx.Int32(
                 (static_ok != fx.Int32(0)).select(q_code(queue, q0), fx.Int32(-1))
             )
-            if static_ok == fx.Int32(0):
-                # Producers after their runs, and consumers past the queue's
-                # static range: claim (blocking) and broadcast.
-                if is_w0:
-                    c0, x0 = claim_now(queue)
-                    publish_slot(
-                        c0,
-                        tinfo_m(c0 >> fx.Int32(_ITEM_N_BITS)),
-                        fx.Int32(0),
-                        x0,
-                    )
-                _rawbar()
-                code, tinfo, ready, queue = read_slot()
+            if const_expr(not LOCS):  # noqa: SIM102
+                if static_ok == fx.Int32(0):
+                    # Producers after their runs, and consumers past the
+                    # queue's static range: claim (blocking) and broadcast.
+                    if is_w0:
+                        c0, x0 = claim_now(queue)
+                        publish_slot(
+                            c0,
+                            tinfo_m(c0 >> fx.Int32(_ITEM_N_BITS)),
+                            fx.Int32(0),
+                            x0,
+                        )
+                    _rawbar()
+                    code, tinfo, ready, queue = read_slot()
             if code >= fx.Int32(0):
                 tinfo = tinfo_m(code >> fx.Int32(_ITEM_N_BITS))
 
@@ -2216,10 +2355,17 @@ def make_s1f_stage1(
                 nxt = {}
 
                 def drain_start(queue=queue, nxt=nxt):
-                    nxt["claim"] = claim_issue(queue)
+                    if const_expr(not LOCS):
+                        nxt["claim"] = claim_issue(queue)
 
-                def epi_start(queue=queue, nxt=nxt):
-                    c = claim_resolve(queue, nxt["claim"])
+                def epi_start(queue=queue, nxt=nxt, seq=seq):
+                    if const_expr(LOCS):
+                        w = q0 + (seq + fx.Int32(1)) * fx.Int32(G // 2)
+                        c = fx.Int32(
+                            (w < q_items(queue)).select(q_code(queue, w), fx.Int32(-1))
+                        )
+                    else:
+                        c = claim_resolve(queue, nxt["claim"])
                     live = c >= fx.Int32(0)
                     m_n = fx.Int32(
                         live.select(c >> fx.Int32(_ITEM_N_BITS), fx.Int32(0))
@@ -2236,10 +2382,11 @@ def make_s1f_stage1(
                         ti = nxt["tinfo"]
                         rdy = pre_ready(nxt["flags"], nxt["tsub"])
                         xq_n = queue
-                        if c == fx.Int32(-2):
-                            c, xq_n = steal(queue)
-                            ti = tinfo_m(c >> fx.Int32(_ITEM_N_BITS))
-                            rdy = fx.Int32(0)
+                        if const_expr(not LOCS):  # noqa: SIM102
+                            if c == fx.Int32(-2):
+                                c, xq_n = steal(queue)
+                                ti = tinfo_m(c >> fx.Int32(_ITEM_N_BITS))
+                                rdy = fx.Int32(0)
                         publish_slot(c, ti, rdy, xq_n)
 
                 set_holders(

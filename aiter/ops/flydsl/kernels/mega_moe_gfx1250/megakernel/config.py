@@ -30,7 +30,7 @@ from .protocol import (
 #: receives, so a cap measured at one world size holds at another (a per-rank
 #: cap tuned at EP4 would double the rows slots serves at EP8).
 SLOTS_RECV = 2048
-#: With IOD-placed weights (AITER_MOE_LOC) slots runs steps whose receive
+#: With IOD-placed weights (iod_locality) slots runs steps whose receive
 #: bound is at most this, by (hidden, inter): placed, slots claims by IOD
 #: domain, and compact's 128-row tile is faster past it. Where it crosses
 #: depends on the model: compact's fixed cost (every expert's weights read
@@ -154,12 +154,9 @@ def _reads_placed(tile) -> bool:
     """Whether a compact tile's GEMMs read the IOD-placed W1 and W2."""
     from aiter.ops.flydsl import iod_locality
 
-    return bool(
-        iod_locality.placed_ratio(iod_locality.W13_TILE, tile["tile_n"], tile["tile_k"])
-        and iod_locality.placed_ratio(
-            iod_locality.W2_TILE, tile["tile_n2"], tile["tile_k2"]
-        )
-    )
+    return iod_locality.readable(
+        tile["tile_n"], tile["tile_k"]
+    ) and iod_locality.readable(tile["tile_n2"], tile["tile_k2"])
 
 
 def _compact_tiles():
