@@ -5,7 +5,7 @@
 Writer and reader import the same names from here.
 """
 
-# ---- main path: workspace / sched of comm.py and main.py (layout: comm.py) ----------
+# ---- the extend paths' workspace (comm.py, mega.py) --------------------------------
 # The EP sizes (ranks, NPES) the kernels take: powers of two of at most 8 (a rank is a
 # lane mask into a peer table, and a route's source id keeps 3 bits for its rank).
 EP_SIZES = (4, 8)
@@ -24,32 +24,19 @@ def layer_takes(model_dim, inter_dim, experts, topk):
     return 0 < routed <= experts <= routed + routed // 2 and topk in topks
 
 
-QUEUES = 8
-QSTRIDE = 16  # i32 between two ticket counters (separate cache lines)
-SCHED_EXPECTED = QUEUES * QSTRIDE
-BLOCK_M = 128
 # A buffer the kernels address by row stays below 2 GiB: byte offsets are i32, and a
 # masked lane's buffer access goes to offset 0x7FFFFFFF, out of range only below 2 GiB.
 BUFFER_BYTES_MAX = 1 << 31
-# calls (local, i32 [1]): the calls completed (the finish kernel advances it; prep /
-# finish flag the call with it + 1); the main and large_M paths keep one each
 
 
 def ws_layout(E_LOCAL, NPES):
     """(E_GLOBAL, CFLAG, FFLAG, ARRIVED) with ``E_LOCAL`` experts on each of ``NPES``
-    ranks: the experts of all ranks and the i32 offsets of the main and large_M paths'
-    workspace regions after the count matrix [NPES][E_GLOBAL] (see comm.py)."""
+    ranks: the experts of all ranks and the i32 offsets of the workspace regions after
+    the count matrix [NPES][E_GLOBAL] (see comm.py)."""
     assert NPES in EP_SIZES, NPES
     E_GLOBAL = NPES * E_LOCAL
     CFLAG = NPES * E_GLOBAL
     return E_GLOBAL, CFLAG, CFLAG + NPES, CFLAG + 2 * NPES
-
-
-def row_bits(E_GLOBAL):
-    """Row bits of a route's send info (plan kernel -> the main kernel's producers):
-    destination row | global expert << ROW_BITS; the expert bits and the sign bit (-1:
-    not sent) take the rest of the i32 (256 experts: 23 row bits)."""
-    return 31 - (E_GLOBAL - 1).bit_length()
 
 
 # ---- small path (small_m.py): a rank's symmetric buffer, its control block ----------

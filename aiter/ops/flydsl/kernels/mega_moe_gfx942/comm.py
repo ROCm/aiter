@@ -1,25 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The main path's communication kernels (gfx942): x quant + out zeroing, the routing
-plan with the count exchange, and the completion barrier.
+"""The kernels around the mega kernel (``mega.py``): x quant + out zeroing, the count
+exchange (prep), the routing plan (plan) and the completion barrier (finish).
 
-Cross-rank synchronization without L2 write-back / invalidation (``buffer_wbl2`` /
-``buffer_inv sc0 sc1`` of a system-scope fence): everything a peer reads is written with
-system-scope (sc0 sc1, written-through) stores or lives in the uncached MORI heap, every
-thread waits for its stores (vmcnt 0) before the barrier that precedes a flag store, and
-flags and counts are read with system-scope loads. The mega kernel's remote adds are
-complete at its kernel boundary (the finish kernel runs after it on the same stream).
+Cross-rank data is written through (system scope) or lives in the uncached MORI heap; a
+flag is stored after the stores it guards completed and read with system-scope loads.
+Peers are int64 tables of their symmetric buffers' addresses. A call's epoch is
+``calls[0] + 1``, a device counter finish advances (right in CUDA graph replays, where a
+launch argument would be frozen). Expert ids out of [0, E_GLOBAL) are no route.
 
-Workspace ``ws`` (symmetric, int32): counts [NPES][E_GLOBAL] (row s written by rank s),
-flags [2][NPES] (count row / combine of rank s finished, each holding the call's epoch),
-then arrived [s_cap / BLOCK_M] (routes already written into each sorted block here, added
-by the sources' producers). The epoch is ``calls[0] + 1``, a device counter
-of the completed calls that the finish kernel advances: the same on every rank (they make
-calls) and right in a CUDA graph replay (a launch argument would be frozen in the graph).
-``sched`` (local, int32): ticket counter of mega-kernel queue q at q * QSTRIDE, the routes
-block b receives at SCHED_EXPECTED + b, gemm1 tiles finished of block b at
-SCHED_EXPECTED + s_cap / BLOCK_M + b. ``plan`` (local, int32): the tables the prep kernel
-leaves the plan kernel (PLAN_*), incl. a copy of the count matrix.
+``ws`` (symmetric, int32; ``protocol.ws_layout``): counts [NPES][E_GLOBAL] (row s by rank
+s), flags [2][NPES] (count row / combine of rank s done: the epoch), arrived [blocks]
+(routes written into each block here). ``sched`` (local): the 8 ticket counters, then
+from SCHED_EXPECTED the routes each block receives, its GEMM1 tiles done and large_M's
+flag of its transposed A scales.
 """
 
 import flydsl.compiler as flyc
@@ -28,74 +22,47 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .atomic import _latomic_add, _sys_load_at, _sys_store_at
+from .atomic import _atomic_add_at, _sys_load_at, _sys_store_at
 from .cvt import _quant_fp8
 from .hw import _sleep, _u, kernel_launcher
 from .mem import (
     _ld,
+    _load_i32,
+    _pointer,
     _rsrc,
+    _rsrc_of,
     _store,
     buffer_store,
     global_typed_ptr,
-    lds_typed_ptr,
 )
-from .protocol import (
-    BLOCK_M,
-    QUEUES,
-    SCHED_EXPECTED,
-    row_bits,
-    ws_layout,
-)
+from .protocol import ws_layout
 
-# plan (int32): totals [E_GLOBAL], fewest routes from one source [E_GLOBAL], expert bases
-# [E_GLOBAL + NPES] ([E_GLOBAL + d] = rows of destination d), first block of each
-# destination's 8 mega-kernel queues and its block count [NPES][QWORDS], the counts
-# [NPES][E_GLOBAL]. The plan kernel stages [0, PLAN_COUNTS) in LDS.
+QUEUES = 8  # the mega kernel's task queues (one per XCD, two per XCD on MI308X)
+SCHED_EXPECTED = 16
+# Send-order keys: a route's block position in its destination's queue (the last key:
+# later or dropped).
+MAX_KEYS = 64
+# Routes per thread with their loads issued together (prep); plan slices of up to
+# PLAN_THREADS * SLICE_PER_THREAD routes.
+ROUTE_BATCH = 8
+SLICE_PER_THREAD = 4
 PLAN_TOTAL = 0
-QWORDS = QUEUES + 1
-# the plan kernel finds a block's queue in three halvings of the 8 queue starts
-assert QUEUES == 8, QUEUES
-
-
-def plan_layout(E_LOCAL, NPES):
-    """(PLAN_MIN, PLAN_BASE, PLAN_QSTART, PLAN_COUNTS, PLAN_INTS) with ``E_LOCAL``
-    experts on each of ``NPES`` ranks: the i32 offsets of the plan tables after the
-    totals and their size."""
-    E_GLOBAL = NPES * E_LOCAL
-    PLAN_MIN = E_GLOBAL
-    PLAN_BASE = 2 * E_GLOBAL
-    PLAN_QSTART = 3 * E_GLOBAL + NPES
-    PLAN_COUNTS = PLAN_QSTART + NPES * QWORDS
-    return PLAN_MIN, PLAN_BASE, PLAN_QSTART, PLAN_COUNTS, PLAN_COUNTS + NPES * E_GLOBAL
-
-
-MAX_KEYS = 64  # send-order keys: a route's block position in its destination's queue
-ROUTE_BATCH = 8  # prep kernel: routes per thread with their loads issued together
-SLICE_PER_THREAD = 4  # plan kernel: routes per thread (slices of up to 1024 routes)
+# send_info: destination row in bits [0, ROW_BITS), global expert above.
+ROW_BITS = 19
+PREP_THREADS = 1024
 PLAN_THREADS = 256
+
+
+def row_bits(e_global, wide):
+    """send_info's row bits: ROW_BITS, or with wide receive rows (past 2 GiB) every bit
+    the global expert and the sign (-1: not sent) leave."""
+    return 31 - (e_global - 1).bit_length() if wide else ROW_BITS
 
 
 @flyc.jit
 def _flag_wait(addr, epoch):
     while _sys_load_at(addr) != epoch:
         _sleep(1)
-
-
-def _scan(v, lane, seg):
-    """Inclusive prefix sum of i32 ``v`` over segments of ``seg`` lanes of a wave."""
-    pos = lane % fx.Int32(seg)
-    for bit in range_constexpr(seg.bit_length() - 1):
-        d = 1 << bit
-        other = fx.Int32(
-            fx.gpu.shuffle_idx(v, fx.max(lane - fx.Int32(d), fx.Int32(0)), 64)
-        )
-        v = v + (pos >= fx.Int32(d)).select(other, fx.Int32(0))
-    return v
-
-
-# =============================================================================
-# x quant + out zeroing
-# =============================================================================
 
 
 def mega_quant_kernel(*, H):
@@ -151,327 +118,466 @@ def mega_quant_kernel(*, H):
     return kernel_launcher(kernel, name=f"a8w4_megamoe_quant_h{H}", threads=NT)
 
 
-# =============================================================================
-# count exchange + plan tables (1 workgroup per rank)
-# =============================================================================
+def layout(E_LOCAL, NPES):
+    """The int32 offsets of the buffers with E_LOCAL experts on each of NPES ranks:
+    ws: protocol.ws_layout's CFLAG / FFLAG [NPES] each, ARRIVED [blocks].
+    prep -> plan tables (PLAN_*): totals, fewest routes from one source, expert bases
+    (+ rows per destination), first block of each destination's 8 queues and its block
+    count [NPES][9], first send position of each key, the keys' cursors.
+    prep's LDS (P_*): its own route counts, all count rows, then as the tables, and the
+    routes per send key. plan's LDS (L_*): the tables, the routes and first send
+    position per key of this workgroup, then the count rows.
+    """
+    E_GLOBAL, CFLAG, FFLAG, ARRIVED = ws_layout(E_LOCAL, NPES)
+    o = {"E_GLOBAL": E_GLOBAL, "CFLAG": CFLAG, "FFLAG": FFLAG, "ARRIVED": ARRIVED}
+    o["PLAN_MIN"] = E_GLOBAL
+    o["PLAN_BASE"] = 2 * E_GLOBAL
+    o["PLAN_QSTART"] = 3 * E_GLOBAL + NPES
+    o["PLAN_KEY_BASE"] = o["PLAN_QSTART"] + NPES * 9
+    o["PLAN_KEY_CURSOR"] = o["PLAN_KEY_BASE"] + MAX_KEYS
+    o["PLAN_INTS"] = o["PLAN_KEY_CURSOR"] + MAX_KEYS
+    o["P_HIST"] = 0
+    o["P_COUNTS"] = E_GLOBAL
+    o["P_BASE"] = o["P_COUNTS"] + NPES * E_GLOBAL
+    o["P_TOTAL"] = o["P_BASE"] + E_GLOBAL + NPES
+    o["P_MIN"] = o["P_TOTAL"] + E_GLOBAL
+    o["P_QSTART"] = o["P_MIN"] + E_GLOBAL
+    o["P_KEY_HIST"] = o["P_QSTART"] + NPES * 9
+    o["P_INTS"] = o["P_KEY_HIST"] + MAX_KEYS
+    o["L_KEY_COUNT"] = o["PLAN_INTS"]
+    o["L_KEY_NEXT"] = o["L_KEY_COUNT"] + MAX_KEYS
+    o["L_COUNTS"] = o["L_KEY_NEXT"] + MAX_KEYS
+    o["L_INTS"] = o["L_COUNTS"] + NPES * E_GLOBAL
+    return o
 
 
-def mega_prep_kernel(*, E_LOCAL, NPES):
-    """route_idx [T*TOPK]: rank of each route among this rank's routes to its global
-    expert (a negative id is no route: padding, not counted, route_idx not written).
-    Writes this rank's count row to every rank, waits for all rows, and fills
-    ``plan`` and num_valid [1] (rows this rank receives, capped at s_cap). Zeroes this
-    rank's arrived counters (before its count flag: no source adds to them before it has
-    seen the flag) and the mega kernel's ticket and done counters.
-    ``E_LOCAL``: experts per rank; ``NPES``: ranks."""
-    NT = 1024
-    E_GLOBAL, CFLAG, _, ARRIVED = ws_layout(E_LOCAL, NPES)
-    PLAN_MIN, PLAN_BASE, PLAN_QSTART, PLAN_COUNTS, _ = plan_layout(E_LOCAL, NPES)
-    # a destination's experts in one wave: a shuffle scan of each power-of-two segment
-    WAVE_SCAN = E_LOCAL & (E_LOCAL - 1) == 0 and E_LOCAL <= 64
-    L_HIST = 0
-    L_CNT = L_HIST + E_GLOBAL
-    L_BASE = L_CNT + NPES * E_GLOBAL
-    L_TOT = L_BASE + E_GLOBAL + NPES
-    L_MIN = L_TOT + E_GLOBAL
-    LDS_INTS = L_MIN + E_GLOBAL
-    # the count matrix in passes of NT entries (the last one partial unless NT divides it)
+def _addr(ptr, index, elem_bytes=4):
+    """i64 byte address of element ``index`` of a global pointer."""
+    return fx.Int64(fx.ptrtoint(ptr)) + fx.Int64(index) * elem_bytes
+
+
+def _gload(addr):
+    """i32 at an i64 global address."""
+    return fx.generic_load(_pointer(addr, fx.Int32, 4))
+
+
+def _gstore(addr, value):
+    fx.generic_store(_pointer(addr, fx.Int32, 4), fx.Int32(value))
+
+
+def _load_i64(addr):
+    return fx.generic_load(_pointer(addr, fx.Int64, 8))
+
+
+def _lds_ptr(lds, index):
+    return fx.inttoptr(
+        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 4),
+        lds + fx.Int32(index) * 4,
+    )
+
+
+def _lds_load(lds, index):
+    """i32 at element ``index`` of an LDS array at byte address ``lds``."""
+    return fx.generic_load(_lds_ptr(lds, index))
+
+
+def _lds_store(lds, index, value):
+    fx.generic_store(_lds_ptr(lds, index), fx.Int32(value))
+
+
+def _lds_add(lds, index, value):
+    """LDS fetch-add; returns the old value."""
+    return fx.atomic_add(_lds_ptr(lds, index), fx.Int32(value), syncscope="workgroup")
+
+
+def _lds_base(storage):
+    return fx.Int32(fx.ptrtoint(storage.words.ptr))
+
+
+def _min(a, b):
+    return (a < b).select(a, b)
+
+
+def _div_pow2(x, d):
+    """x // d for a power-of-two d as one arithmetic shift, which rounds toward -inf like
+    //. FlyDSL expands // on an Int32 into a signed division plus a floor fix-up (about
+    1 us of prep's tables in its loops over LDS values)."""
+    return x >> (d.bit_length() - 1)
+
+
+def _valid_expert(g, E_GLOBAL):
+    """Whether global expert id g routes anywhere."""
+    return (g >= 0) & (g < E_GLOBAL)
+
+
+def _scan(v, lane):
+    """Inclusive prefix sum of the i32 ``v`` over the lanes of a wave."""
+    for bit in range_constexpr(6):
+        d = fx.Int32(1 << bit)
+        other = fx.Int32(fx.gpu.shuffle_idx(v, fx.max(lane - d, fx.Int32(0)), 64))
+        v = v + (lane >= d).select(other, fx.Int32(0))
+    return v
+
+
+def _mega_row_fn(E_GLOBAL, COUNTS, NPES):
+    """_mega_row for E_GLOBAL experts over NPES ranks, the count rows [NPES][E_GLOBAL]
+    at LDS element ``COUNTS``."""
+
+    @flyc.jit
+    def _mega_row(g, idx, me, fewest, base, lds):
+        """Row of this rank's idx-th route to global expert g: source s's i-th route
+        sits at virtual position NPES i + s (compacted where sources run out); fewest
+        and base are expert g's."""
+        pos = idx * NPES + me
+        if idx >= fewest:
+            pos = fx.Int32(0)
+            for s in range_constexpr(NPES):
+                c = _lds_load(lds, COUNTS + s * E_GLOBAL + g)
+                k = idx + (me > s).select(fx.Int32(1), fx.Int32(0))
+                pos = pos + _min(c, k)
+        return base + pos
+
+    return _mega_row
+
+
+def _route_key(g, row, s_cap, lds, qstart, E_LOCAL, block_m):
+    """Send-order key of a route to ``row`` of global expert g: the block's position in
+    its destination's queue (the [NPES][9] queue starts at LDS element ``qstart``);
+    MAX_KEYS - 1 for later positions and dropped routes."""
+    dest = _div_pow2(g, E_LOCAL) if E_LOCAL & (E_LOCAL - 1) == 0 else g // E_LOCAL
+    qs = qstart + dest * 9
+    block = _div_pow2(row, block_m)
+    q = (block >= _lds_load(lds, qs + 4)).select(fx.Int32(4), fx.Int32(0))
+    q = q + (block >= _lds_load(lds, qs + q + 2)).select(fx.Int32(2), fx.Int32(0))
+    q = q + (block >= _lds_load(lds, qs + q + 1)).select(fx.Int32(1), fx.Int32(0))
+    key = _min(block - _lds_load(lds, qs + q), fx.Int32(MAX_KEYS - 1))
+    return (row >= s_cap).select(fx.Int32(MAX_KEYS - 1), key)
+
+
+def compile_ep_prep(E_LOCAL, NPES, *, block_m):
+    """One workgroup of 1024 threads per rank: route numbering, count exchange and the
+    plan tables (blocks of ``block_m`` rows).
+    route_idx [T*TOPK]: rank of each route among this rank's routes to its global expert
+    (unset for no route). num_valid [1]: rows this rank receives (capped at s_cap).
+    plan [PLAN_INTS]: the plan kernel's tables. calls [1]: the epoch is calls[0] + 1."""
+    o = layout(E_LOCAL, NPES)
+    E_GLOBAL, CFLAG, ARRIVED = o["E_GLOBAL"], o["CFLAG"], o["ARRIVED"]
+    PLAN_MIN, PLAN_BASE, PLAN_QSTART = o["PLAN_MIN"], o["PLAN_BASE"], o["PLAN_QSTART"]
+    PLAN_KEY_BASE, PLAN_KEY_CURSOR = o["PLAN_KEY_BASE"], o["PLAN_KEY_CURSOR"]
+    P_HIST, P_COUNTS, P_BASE = o["P_HIST"], o["P_COUNTS"], o["P_BASE"]
+    P_TOTAL, P_MIN, P_QSTART = o["P_TOTAL"], o["P_MIN"], o["P_QSTART"]
+    P_KEY_HIST, P_INTS = o["P_KEY_HIST"], o["P_INTS"]
+    # A thread per global expert; the count rows in passes of the workgroup (the last
+    # one partial unless the workgroup divides them).
     COUNTS = NPES * E_GLOBAL
-    COUNT_PASSES = -(-COUNTS // NT)
-    assert E_GLOBAL <= NT and SCHED_EXPECTED <= NT and NPES * QWORDS <= NT
+    COUNT_PASSES = (COUNTS + PREP_THREADS - 1) // PREP_THREADS
+    assert E_GLOBAL + NPES <= PREP_THREADS and NPES * 9 <= PREP_THREADS
+    _mega_row = _mega_row_fn(E_GLOBAL, P_COUNTS, NPES)
+
+    def round_block(rows):
+        """rows rounded up to whole blocks (a mask, see _div_pow2)."""
+        return (rows + (block_m - 1)) & -block_m
 
     @fx.struct
-    class SharedStorage:
-        raw: fx.Array[fx.Uint8, LDS_INTS * 4, 16]
+    class Shared:
+        words: fx.Array[fx.Int32, P_INTS, 16]
 
-    def kernel(
-        topk_ids: fx.Int64,
-        route_idx: fx.Int64,
-        ws: fx.Int64,
-        ws_tab: fx.Int64,
-        num_valid: fx.Int64,
-        calls: fx.Int64,
-        sched: fx.Int64,
-        plan: fx.Int64,
+    def ep_prep_kernel(
+        pTopkIds: fx.Pointer,
+        pRouteIdx: fx.Pointer,
+        pWs: fx.Pointer,
+        pWsPeers: fx.Pointer,
+        pNumValid: fx.Pointer,
+        pSched: fx.Pointer,
+        pPlan: fx.Pointer,
+        pCalls: fx.Pointer,
         num_routes: fx.Int32,
         me: fx.Int32,
         s_cap: fx.Int32,
     ):
-        lds_i32 = fx.Int32(
-            fx.ptrtoint(fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr)
-        )
-        lds = lds_typed_ptr(lds_i32, T.i32)
         tid = fx.Int32(fx.thread_idx.x)
-        lane = tid % 64
-        epoch = global_typed_ptr(calls, T.i32)[fx.Int32(0)] + 1
-        sched_p = global_typed_ptr(sched, T.i32)
-        plan_p = global_typed_ptr(plan, T.i32)
-        ridx_p = global_typed_ptr(route_idx, T.i32)
-        tab = global_typed_ptr(ws_tab, T.i64, align=8)
-        blocks_cap = s_cap // BLOCK_M
+        lds = _lds_base(fx.SharedAllocator().allocate(Shared).peek())
+        epoch = _gload(_addr(pCalls, 0)) + 1
+        blocks = s_cap // block_m
         if tid < E_GLOBAL:
-            _store(lds, L_HIST + tid, fx.Int32(0))
-        for b in range(tid, blocks_cap, NT):
-            _sys_store_at(
-                fx.Int64(ws) + fx.Int64((ARRIVED + b) * 4),
-                fx.Int32(0),
-            )
+            _lds_store(lds, P_HIST + tid, 0)
+        # Before the count flag: no source adds to arrived before it saw this flag.
+        for b in range(tid, blocks, PREP_THREADS):
+            _sys_store_at(_addr(pWs, ARRIVED + fx.Int32(b)), 0)
         gpu.barrier()
-        ids_rs = _rsrc(topk_ids, fx.Int64(num_routes) * 4)
-        for r0 in range(fx.Int32(0), num_routes, ROUTE_BATCH * NT):
-            gs = [
-                fx.Int32(
-                    _ld(
-                        ids_rs,
-                        r0 + j * NT + tid,
-                        mask=r0 + j * NT + tid < num_routes,
-                    )
-                )
-                for j in range(ROUTE_BATCH)
+        # Route numbering, ROUTE_BATCH routes per thread with their loads issued
+        # together (0 past the routes).
+        topk_rsrc = _rsrc_of(pTopkIds, num_routes * 4)
+        for r0 in range(0, num_routes, ROUTE_BATCH * PREP_THREADS):
+            first = fx.Int32(r0) + tid
+            experts = [
+                _load_i32(topk_rsrc, (first + j * PREP_THREADS) * 4)
+                for j in range_constexpr(ROUTE_BATCH)
             ]
             for j in range_constexpr(ROUTE_BATCH):
-                r = r0 + j * NT + tid
-                if (r < num_routes) & (gs[j] >= 0):
-                    _store(ridx_p, r, _latomic_add(lds_i32, L_HIST + gs[j], 1))
+                r = first + j * PREP_THREADS
+                if (r < num_routes) & _valid_expert(experts[j], E_GLOBAL):
+                    _gstore(_addr(pRouteIdx, r), _lds_add(lds, P_HIST + experts[j], 1))
         gpu.barrier()
-        for k in range_constexpr(COUNT_PASSES):
-            i = tid + k * NT
-            if i < fx.Int32(COUNTS):
-                peer = i // fx.Int32(E_GLOBAL)
-                e = i % fx.Int32(E_GLOBAL)
+        for j in range_constexpr(COUNT_PASSES):
+            i = tid + j * PREP_THREADS
+            if i < COUNTS:
+                peer_ws = _load_i64(_addr(pWsPeers, i // E_GLOBAL, 8))
+                e = i % E_GLOBAL
                 _sys_store_at(
-                    fx.Int64(tab[peer]) + fx.Int64((me * E_GLOBAL + e) * 4),
-                    lds[L_HIST + e],
+                    peer_ws + fx.Int64(me * E_GLOBAL + e) * 4,
+                    _lds_load(lds, P_HIST + e),
                 )
         # this thread's count row stores and arrived zeroing landed
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid < NPES:
-            _sys_store_at(
-                fx.Int64(tab[tid]) + fx.Int64((CFLAG + me) * 4),
-                epoch,
-            )
-            _flag_wait(fx.Int64(ws) + fx.Int64((CFLAG + tid) * 4), epoch)
+            # flag[me] = epoch on rank tid, then wait for its flag here
+            peer = _load_i64(_addr(pWsPeers, tid, 8))
+            _sys_store_at(peer + fx.Int64(CFLAG + me) * 4, epoch)
+            _flag_wait(_addr(pWs, CFLAG + tid), epoch)
         gpu.barrier()
-        for k in range_constexpr(COUNT_PASSES):
-            i = tid + k * NT
-            if i < fx.Int32(COUNTS):
-                c = _sys_load_at(fx.Int64(ws) + fx.Int64(i * fx.Int32(4)))
-                _store(lds, fx.Int32(L_CNT) + i, c)
-                _store(plan_p, fx.Int32(PLAN_COUNTS) + i, c)
+        for j in range_constexpr(COUNT_PASSES):
+            i = tid + j * PREP_THREADS
+            if i < COUNTS:
+                _lds_store(lds, P_COUNTS + i, _sys_load_at(_addr(pWs, i)))
         gpu.barrier()
-        # per global expert: routes from all sources and the fewest from one source
+        # Per global expert: routes from all sources (total) and the fewest from one.
         if tid < E_GLOBAL:
-            n = fx.Int32(0)
+            total = fx.Int32(0)
             fewest = fx.Int32(1 << 30)
             for s in range_constexpr(NPES):
-                c = lds[L_CNT + s * E_GLOBAL + tid]
-                n = n + c
-                fewest = fx.min(fewest, c)
-            _store(lds, L_TOT + tid, n)
-            _store(lds, L_MIN + tid, fewest)
-            _store(plan_p, PLAN_TOTAL + tid, n)
-            _store(plan_p, PLAN_MIN + tid, fewest)
+                c = _lds_load(lds, P_COUNTS + s * E_GLOBAL + tid)
+                total = total + c
+                fewest = _min(c, fewest)
+            _lds_store(lds, P_TOTAL + tid, total)
+            _lds_store(lds, P_MIN + tid, fewest)
         gpu.barrier()
-        # destination d's experts start on BLOCK_M-row boundaries in expert order:
-        # an exclusive scan of the padded totals over the experts of a destination
-        if const_expr(WAVE_SCAN):
-            if tid < E_GLOBAL:
-                pad = (lds[L_TOT + tid] + (BLOCK_M - 1)) // BLOCK_M * BLOCK_M
-                inc = _scan(pad, lane, E_LOCAL)
-                _store(lds, L_BASE + tid, inc - pad)
-                _store(plan_p, PLAN_BASE + tid, inc - pad)
-                if tid % E_LOCAL == E_LOCAL - 1:
-                    _store(lds, L_BASE + E_GLOBAL + tid // E_LOCAL, inc)
-                    _store(
-                        plan_p,
-                        PLAN_BASE + E_GLOBAL + tid // E_LOCAL,
-                        inc,
-                    )
-        else:
-            # a destination's experts span waves: one thread per destination
-            if tid < NPES:
-                base = fx.Int32(0)
-                for k in range_constexpr(E_LOCAL):
-                    g = tid * E_LOCAL + k
-                    _store(lds, L_BASE + g, base)
-                    _store(plan_p, PLAN_BASE + g, base)
-                    base = base + (
-                        (lds[L_TOT + g] + (BLOCK_M - 1)) // BLOCK_M * BLOCK_M
-                    )
-                _store(lds, L_BASE + E_GLOBAL + tid, base)
-                _store(plan_p, PLAN_BASE + E_GLOBAL + tid, base)
-        for b in range(tid, blocks_cap, NT):
-            _store(sched_p, SCHED_EXPECTED + blocks_cap + b, fx.Int32(0))
+        # Destination d's experts start on block boundaries in expert order: every
+        # thread adds the padded totals of the experts of its destination before it.
+        if tid < E_GLOBAL:
+            d = tid // E_LOCAL
+            expert_base = fx.Int32(0)
+            for k in range_constexpr(E_LOCAL - 1):
+                g = d * E_LOCAL + k
+                rows = round_block(_lds_load(lds, P_TOTAL + g))
+                expert_base = expert_base + (g < tid).select(rows, fx.Int32(0))
+            _lds_store(lds, P_BASE + tid, expert_base)
+            if tid % E_LOCAL == E_LOCAL - 1:
+                _lds_store(
+                    lds,
+                    P_BASE + E_GLOBAL + d,
+                    expert_base + round_block(_lds_load(lds, P_TOTAL + tid)),
+                )
+        for b in range(tid, blocks, PREP_THREADS):
+            _gstore(_addr(pSched, SCHED_EXPECTED + blocks + fx.Int32(b)), 0)
+            _gstore(_addr(pSched, SCHED_EXPECTED + 2 * blocks + fx.Int32(b)), 0)
         if tid < SCHED_EXPECTED:
-            _store(sched_p, tid, fx.Int32(0))
+            _gstore(_addr(pSched, tid), 0)
         gpu.barrier()
-        # first block of each of destination d's 8 mega-kernel queues (its valid blocks
-        # split in eight), then the block count
-        if tid < NPES * QWORDS:
-            d = tid // QWORDS
-            q = tid % QWORDS
-            rows = fx.min(lds[L_BASE + E_GLOBAL + d], s_cap)
-            _store(
-                plan_p,
-                PLAN_QSTART + tid,
-                rows // BLOCK_M * q // 8,
-            )
+        # Plan tables: totals, fewest routes from one source, expert bases, and the first
+        # block of each of destination d's queues (its valid blocks split in eight), then
+        # the block count.
+        if tid < E_GLOBAL:
+            _gstore(_addr(pPlan, PLAN_TOTAL + tid), _lds_load(lds, P_TOTAL + tid))
+            _gstore(_addr(pPlan, PLAN_MIN + tid), _lds_load(lds, P_MIN + tid))
+        if tid < E_GLOBAL + NPES:
+            _gstore(_addr(pPlan, PLAN_BASE + tid), _lds_load(lds, P_BASE + tid))
+        if tid < NPES * 9:
+            dest_rows = _lds_load(lds, P_BASE + E_GLOBAL + tid // 9)
+            qstart = _min(dest_rows, s_cap) // block_m * (tid % 9) // 8
+            _lds_store(lds, P_QSTART + tid, qstart)
+            _gstore(_addr(pPlan, PLAN_QSTART + tid), qstart)
+        if tid < MAX_KEYS:
+            _lds_store(lds, P_KEY_HIST + tid, 0)
+            _gstore(_addr(pPlan, PLAN_KEY_CURSOR + tid), 0)
+        gpu.barrier()
+        # Routes per send key: the plan places every route at its key's base plus its
+        # rank within the key. This rank's routes to expert g are idx = 0 .. C[me][g] - 1
+        # and their rows grow with idx, so each block takes a range of idx.
+        if tid < E_GLOBAL:
+            n_g = _lds_load(lds, P_COUNTS + me * E_GLOBAL + tid)
+            fewest_g = _lds_load(lds, P_MIN + tid)
+            base_g = _lds_load(lds, P_BASE + tid)
+            lo = fx.Int32(0)
+            while lo < n_g:
+                row = _mega_row(tid, lo, me, fewest_g, base_g, lds)
+                end = (_div_pow2(row, block_m) + 1) * block_m
+                hi = n_g
+                if lo < fewest_g:
+                    # Rows base + NPES idx + me up to fewest: the first idx at or past
+                    # the next block.
+                    hi = _min(_div_pow2(end - base_g - me + NPES - 1, NPES), fewest_g)
+                else:
+                    search_lo = lo + 1
+                    search_hi = n_g
+                    while search_lo < search_hi:
+                        mid = _div_pow2(search_lo + search_hi, 2)
+                        if _mega_row(tid, mid, me, fewest_g, base_g, lds) >= end:
+                            search_hi = mid
+                            hi = mid
+                        else:
+                            search_lo = mid + 1
+                hi = _min(hi, n_g)
+                key = _route_key(tid, row, s_cap, lds, P_QSTART, E_LOCAL, block_m)
+                _lds_add(lds, P_KEY_HIST + key, hi - lo)
+                lo = hi
+        gpu.barrier()
+        if tid < MAX_KEYS:  # wave 0: the keys' first send positions
+            routes = _lds_load(lds, P_KEY_HIST + tid)
+            first = _scan(routes, tid) - routes
+            _gstore(_addr(pPlan, PLAN_KEY_BASE + tid), first)
         if tid == 0:
-            rows = lds[L_BASE + E_GLOBAL + me]
-            _store(global_typed_ptr(num_valid, T.i32), fx.Int32(0), fx.min(rows, s_cap))
+            my_rows = _lds_load(lds, P_BASE + E_GLOBAL + me)
+            _gstore(_addr(pNumValid, 0), _min(my_rows, s_cap))
 
-    return kernel_launcher(
-        kernel,
-        name=f"a8w4_megamoe_prep_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
-        threads=NT,
-        grid=1,
-    )
+    return kernel_launcher(ep_prep_kernel, threads=PREP_THREADS, grid=1)
 
 
-# =============================================================================
-# routing plan (one workgroup per producer wave of the mega kernel)
-# =============================================================================
-
-
-def mega_plan_kernel(*, E_LOCAL, NPES):
-    """send_route / send_info [T*TOPK]: workgroup j sorts routes [j S, (j + 1) S) (S =
-    ceil(routes / grid)) by when the destination's mega-kernel queues need them (block
-    position in the queue) into the same range; the producer wave j sends that range in
-    order. info = destination row | global expert << ROW_BITS, -1 past s_cap and for a
-    negative id (padding: sent never).
-    expert_ids [s_cap / BLOCK_M] / sched expected rows per block: this rank's sorted
-    blocks; down_ids (symmetric, local view): padding rows set to -1 (producers fill the
-    valid ones). The rows of an expert interleave the sources: source s's i-th route sits
-    at virtual position NPES i + s (compacted where sources run out). ``E_LOCAL``:
-    experts per rank; ``NPES``: ranks."""
-    NT = PLAN_THREADS
-    PLAN_MIN, PLAN_BASE, PLAN_QSTART, PLAN_COUNTS, _ = plan_layout(E_LOCAL, NPES)
-    E_GLOBAL = NPES * E_LOCAL
-    ROW_BITS = row_bits(E_GLOBAL)
-    L_KC = PLAN_COUNTS
-    L_KN = L_KC + MAX_KEYS
-    LDS_INTS = L_KN + MAX_KEYS
+def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False):
+    """Routing plan, one workgroup of 256 threads per slice of this rank's routes:
+    send_route / send_info [T*TOPK]: all routes sorted by when the destinations' queues
+    need them (block position in the queue, the send key): workgroup j places the routes
+    of slice j at their key's base (prep) plus a range reserved with an atomic on the
+    key's cursor. info = destination row | global expert << row_bits(E_GLOBAL, wide), -1
+    past s_cap; slots without a route go last, with info -1.
+    gu_ids [s_cap] (row ids, -1 for padding) / expert_ids / sched expected rows per
+    block: this rank's blocks of ``block_m`` rows; down_ids (the local view): padding
+    rows -1 (producers fill the valid ones). The rows of an expert interleave the sources
+    (_mega_row), so every block holds about as many routes of each source."""
+    o = layout(E_LOCAL, NPES)
+    E_GLOBAL, PLAN_MIN, PLAN_BASE = o["E_GLOBAL"], o["PLAN_MIN"], o["PLAN_BASE"]
+    PLAN_QSTART, PLAN_KEY_BASE = o["PLAN_QSTART"], o["PLAN_KEY_BASE"]
+    PLAN_KEY_CURSOR, PLAN_INTS = o["PLAN_KEY_CURSOR"], o["PLAN_INTS"]
+    L_KEY_COUNT, L_KEY_NEXT, L_INTS = o["L_KEY_COUNT"], o["L_KEY_NEXT"], o["L_INTS"]
+    L_COUNTS, COUNTS = o["L_COUNTS"], NPES * E_GLOBAL
+    _mega_row = _mega_row_fn(E_GLOBAL, L_COUNTS, NPES)
+    # A closure value, in FlyDSL's cache key (module globals are not).
+    info_row_bits = row_bits(E_GLOBAL, wide)
+    assert block_m <= PLAN_THREADS
 
     @fx.struct
-    class SharedStorage:
-        raw: fx.Array[fx.Uint8, LDS_INTS * 4, 16]
+    class Shared:
+        words: fx.Array[fx.Int32, L_INTS, 16]
 
-    def kernel(
-        topk_ids: fx.Int64,
-        route_idx: fx.Int64,
-        plan: fx.Int64,
-        send_route: fx.Int64,
-        send_info: fx.Int64,
-        down_ids: fx.Int64,
-        expert_ids: fx.Int64,
-        sched: fx.Int64,
+    def ep_plan_kernel(
+        pTopkIds: fx.Pointer,
+        pRouteIdx: fx.Pointer,
+        pPlan: fx.Pointer,
+        pWs: fx.Pointer,
+        pSendRoute: fx.Pointer,
+        pSendInfo: fx.Pointer,
+        pGuIds: fx.Pointer,
+        pDownIds: fx.Pointer,
+        pExpertIds: fx.Pointer,
+        pSched: fx.Pointer,
         num_routes: fx.Int32,
         me: fx.Int32,
         s_cap: fx.Int32,
+        num_slices: fx.Int32,
     ):
-        lds_i32 = fx.Int32(
-            fx.ptrtoint(fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr)
-        )
-        lds = lds_typed_ptr(lds_i32, T.i32)
         tid = fx.Int32(fx.thread_idx.x)
-        bid = fx.Int32(fx.block_idx.x)
-        grid = fx.Int32(gpu.grid_dim.x)
-        plan_p = global_typed_ptr(plan, T.i32)
-        for k in range_constexpr(-(-PLAN_COUNTS // NT)):
-            i = tid + k * NT
-            if i < fx.Int32(PLAN_COUNTS):
-                _store(lds, i, plan_p[i])
+        wg = fx.Int32(fx.block_idx.x)
+        lds = _lds_base(fx.SharedAllocator().allocate(Shared).peek())
+        for j in range_constexpr((PLAN_INTS + PLAN_THREADS - 1) // PLAN_THREADS):
+            i = tid + j * PLAN_THREADS
+            if i < PLAN_INTS:
+                _lds_store(lds, i, _gload(_addr(pPlan, i)))
+        # the count rows, complete since prep's count flags
+        for j in range_constexpr((COUNTS + PLAN_THREADS - 1) // PLAN_THREADS):
+            i = tid + j * PLAN_THREADS
+            if i < COUNTS:
+                _lds_store(lds, L_COUNTS + i, _gload(_addr(pWs, i)))
         if tid < MAX_KEYS:
-            _store(lds, L_KC + tid, fx.Int32(0))
+            _lds_store(lds, L_KEY_COUNT + tid, 0)
         gpu.barrier()
-        per = (num_routes + grid - 1) // grid
-        begin = bid * per
-        end = fx.min(begin + per, num_routes)
-        ids_rs = _rsrc(topk_ids, fx.Int64(num_routes) * 4)
-        ridx_rs = _rsrc(route_idx, fx.Int64(num_routes) * 4)
-        items = []
+        per = (num_routes + num_slices - 1) // num_slices
+        begin = wg * per
+        end = _min(begin + per, num_routes)
+        routes, infos, keys, ranks = [], [], [], []
         for j in range_constexpr(SLICE_PER_THREAD):
-            r = begin + j * NT + tid
-            ok = r < end
-            g = fx.Int32(_ld(ids_rs, r, mask=ok))
-            valid = g >= 0
-            g = fx.max(g, fx.Int32(0))  # in-range table reads; the route gets info -1
-            idx = fx.Int32(_ld(ridx_rs, r, mask=ok))
-            pos = idx * NPES + me
-            if ok & valid & (idx >= lds[PLAN_MIN + g]):  # some source ran out
-                p = fx.Int32(0)
-                for s in range_constexpr(NPES):
-                    c = plan_p[PLAN_COUNTS + s * E_GLOBAL + g]
-                    p = p + fx.min(c, idx + (s < me).select(fx.Int32(1), fx.Int32(0)))
-                pos = p
-            row = lds[PLAN_BASE + g] + pos
-            kept = valid & (row < s_cap)
-            info = kept.select(row | (g << ROW_BITS), fx.Int32(-1))
-            # key: the block's position in its destination's queue
-            qs = PLAN_QSTART + g // E_LOCAL * QWORDS
-            block = row // BLOCK_M
-            q = (block >= lds[qs + 4]).select(fx.Int32(4), fx.Int32(0))
-            q = q + (block >= lds[qs + q + 2]).select(fx.Int32(2), fx.Int32(0))
-            q = q + (block >= lds[qs + q + 1]).select(fx.Int32(1), fx.Int32(0))
-            key = kept.select(
-                fx.min(block - lds[qs + q], fx.Int32(MAX_KEYS - 1)),
-                fx.Int32(MAX_KEYS - 1),
-            )
+            route = begin + j * PLAN_THREADS + tid
+            info = fx.Int32(0)
+            key = fx.Int32(0)
             rank = fx.Int32(0)
-            if ok:
-                rank = _latomic_add(lds_i32, L_KC + key, 1)
-            items.append((r, ok, info, key, rank))
+            if route < end:
+                g = _gload(_addr(pTopkIds, route))
+                info = fx.Int32(-1)
+                key = fx.Int32(MAX_KEYS - 1)
+                if _valid_expert(g, E_GLOBAL):
+                    row = _mega_row(
+                        g,
+                        _gload(_addr(pRouteIdx, route)),
+                        me,
+                        _lds_load(lds, PLAN_MIN + g),
+                        _lds_load(lds, PLAN_BASE + g),
+                        lds,
+                    )
+                    info = (row < s_cap).select(
+                        row | (g << info_row_bits), fx.Int32(-1)
+                    )
+                    key = _route_key(g, row, s_cap, lds, PLAN_QSTART, E_LOCAL, block_m)
+                rank = _lds_add(lds, L_KEY_COUNT + key, 1)
+            routes.append(route)
+            infos.append(info)
+            keys.append(key)
+            ranks.append(rank)
         gpu.barrier()
-        if tid < MAX_KEYS:  # wave 0: exclusive scan of the key counts
-            c = lds[L_KC + tid]
-            _store(lds, L_KN + tid, begin + _scan(c, tid, MAX_KEYS) - c)
-        gpu.barrier()
-        route_p = global_typed_ptr(send_route, T.i32)
-        info_p = global_typed_ptr(send_info, T.i32)
-        for r, ok, info, key, rank in items:
-            if ok:
-                at = lds[L_KN + key] + rank
-                _store(route_p, at, r)
-                _store(info_p, at, info)
-        # this rank's blocks, one per workgroup at a time (a thread per row)
-        blocks = fx.min(lds[PLAN_BASE + E_GLOBAL + me], s_cap) // BLOCK_M
-        sched_p = global_typed_ptr(sched, T.i32)
-        eids_p = global_typed_ptr(expert_ids, T.i32)
-        down_p = global_typed_ptr(down_ids, T.i32)
-        for b in range(bid, blocks, grid):
-            row0 = b * BLOCK_M
-            e = fx.Int32(0)
-            for k in range_constexpr(1, E_LOCAL):
-                e = e + (lds[me * E_LOCAL + (PLAN_BASE + k)] <= row0).select(
-                    fx.Int32(1), fx.Int32(0)
+        if tid < MAX_KEYS:
+            key_routes = _lds_load(lds, L_KEY_COUNT + tid)
+            reserved = fx.Int32(0)
+            if key_routes > 0:
+                reserved = _atomic_add_at(
+                    _addr(pPlan, PLAN_KEY_CURSOR + tid), key_routes, "agent"
                 )
-            g = me * E_LOCAL + e
-            n = fx.min(
-                lds[PLAN_TOTAL + g] - (row0 - lds[PLAN_BASE + g]),
-                fx.Int32(BLOCK_M),
+            _lds_store(
+                lds, L_KEY_NEXT + tid, _lds_load(lds, PLAN_KEY_BASE + tid) + reserved
             )
+        gpu.barrier()
+        for j in range_constexpr(SLICE_PER_THREAD):
+            if routes[j] < end:
+                at = _lds_load(lds, L_KEY_NEXT + keys[j]) + ranks[j]
+                _gstore(_addr(pSendRoute, at), routes[j])
+                _gstore(_addr(pSendInfo, at), infos[j])
+        # This rank's blocks, one per workgroup at a time (a thread per row): expert,
+        # routes and row ids.
+        blocks = _min(_lds_load(lds, PLAN_BASE + E_GLOBAL + me), s_cap) // block_m
+        for b in range(wg, blocks, num_slices):
+            block = fx.Int32(b)
+            first_row = block * block_m
+            # the block's expert: the last one whose rows start at or before it
+            e = fx.Int32(0)
+            for k in range_constexpr((E_LOCAL - 1).bit_length() - 1, -1, -1):
+                step = e + (1 << k)
+                at = _min(step, fx.Int32(E_LOCAL - 1))
+                start = _lds_load(lds, PLAN_BASE + me * E_LOCAL + at)
+                e = ((step < E_LOCAL) & (start <= first_row)).select(step, e)
+            block_g = me * E_LOCAL + e
+            left = _lds_load(lds, PLAN_TOTAL + block_g) - (
+                first_row - _lds_load(lds, PLAN_BASE + block_g)
+            )
+            block_n = _min(left, fx.Int32(block_m))
             if tid == 0:
-                _store(eids_p, b, e)
-                _store(sched_p, SCHED_EXPECTED + b, n)
-            if (tid < BLOCK_M) & (tid >= n):
-                _store(down_p, row0 + tid, fx.Int32(-1))
+                _gstore(_addr(pExpertIds, block), e)
+                _gstore(_addr(pSched, SCHED_EXPECTED + block), block_n)
+            pos = first_row + tid
+            if const_expr(block_m < PLAN_THREADS):
+                if tid < block_m:  # the threads past a block's rows write nothing
+                    row_id = (tid < block_n).select(pos, fx.Int32(-1))
+                    _gstore(_addr(pGuIds, pos), row_id)
+                    if tid >= block_n:
+                        _gstore(_addr(pDownIds, pos), -1)
+            else:
+                _gstore(_addr(pGuIds, pos), (tid < block_n).select(pos, fx.Int32(-1)))
+                if tid >= block_n:
+                    _gstore(_addr(pDownIds, pos), -1)
 
-    return kernel_launcher(
-        kernel,
-        name=f"a8w4_megamoe_plan_e{E_LOCAL}" + ("" if NPES == 8 else f"_n{NPES}"),
-        threads=NT,
-    )
-
-
-# =============================================================================
-# completion barrier
-# =============================================================================
+    return kernel_launcher(ep_plan_kernel, threads=PLAN_THREADS, grid="num_slices")
 
 
 def mega_finish_kernel(*, E_LOCAL, NPES):
     """After the mega kernel (same stream): tell every rank this rank's remote adds are
-    done, wait for all ranks, then advance the epoch (calls[0]; large_M's too).
+    done, wait for all ranks, then advance the epoch (calls[0]).
     ``E_LOCAL``: experts per rank, ``NPES``: ranks (the workspace layout)."""
     _, _, FFLAG, _ = ws_layout(E_LOCAL, NPES)
 

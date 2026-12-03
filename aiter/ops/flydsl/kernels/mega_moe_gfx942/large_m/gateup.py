@@ -27,6 +27,7 @@ from flydsl.expr.typing import Vector as Vec
 from ..cvt import _abs_bits, _amax_floor
 from ..hw import _sched_fence
 from ..hw import _u as _uniform
+from ..mem import _rsrc_of, raw_store
 from .kloop import (
     B_BASE,
     M_SLICES,
@@ -34,23 +35,16 @@ from .kloop import (
     OOB_OFFSET,
     PACKET_ROWS,
     SORT_BLOCK_M,
-    TOKEN_MASK,
     acc_index,
     k_loop,
     lds_addresses,
     lds_dwords,
     lds_view,
     slice_rows,
+    sorted_ids,
     threads,
 )
-from .util import (
-    BufferTensor,
-    _load_i32,
-    _rsrc_of,
-    buffer_store,
-    fd2_channel_factors,
-    fd2_lane_offsets,
-)
+from .util import fd2_channel_factors, fd2_lane_offsets, packet_view
 
 TILE_N = 128
 LOG2E = 1.4426950408889634
@@ -103,40 +97,16 @@ def gateup_task_emitter(
         rows,
     ):
         lane, wave, group, wave_m, wave_n = threads(tid)
-        sorted_rsrc = _rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
-
-        def route_ids(rows_):
-            return [
-                _load_i32(sorted_rsrc, (block * SORT_BLOCK_M + row) * 4)
-                for row in rows_
-            ]
-
-        def decode(fused):
-            """(token, valid) of a sorted ID."""
-            token = fused & TOKEN_MASK
-            slot = (fused >> 24) & 255
-            return token, (token < num_tokens) & (slot < topk)
-
+        route_ids, decode = sorted_ids(pSortedIds, num_blocks, block, num_tokens, topk)
         # M slice j covers block rows m_rows[j] + lane % 16.
         m_rows = slice_rows(wave_m)
         copy_row, copy_col = tid // 8, tid % 8  # this thread's A copy (with + 64 p)
         if const_expr(wide):
             # A from the block's first row on (pA holds i32 words)
             a_row0 = block * SORT_BLOCK_M
-            a_tensor = fx.rocdl.make_buffer_tensor(
-                fx.make_view(pA + fx.Int64(a_row0) * (K // 4), fx.make_layout(1, 1)),
-                max_size=False,
-                num_records_bytes=SORT_BLOCK_M * K,
-            )
+            a_packet = packet_view(pA + fx.Int64(a_row0) * (K // 4), 4, SORT_BLOCK_M, K)
         else:
-            a_tensor = fx.rocdl.make_buffer_tensor(
-                fx.make_view(pA, fx.make_layout(1, 1)),
-                max_size=False,
-                num_records_bytes=num_tokens * K,
-            )
-        a_packet = BufferTensor(
-            fx.make_view(fx.get_iter(a_tensor), fx.make_layout(4, 1))
-        )
+            a_packet = packet_view(pA, 4, num_tokens, K)
         scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (KB * 4))
         if const_expr(wide):
             fp8_rsrc = _rsrc_of(
@@ -173,20 +143,15 @@ def gateup_task_emitter(
             token, valid = decode(fused)
             sa_offsets.append(valid.select(token * 4, fx.Int32(OOB_OFFSET)))
         w_dwords = 2 * I * K // 8
-        b_tensor = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                pB
-                + (
-                    fx.Int64(expert) * w_dwords
-                    + fx.Int64(n_tile) * (TILE_N * w_dwords // (2 * I))
-                ),
-                fx.make_layout(1, 1),
+        b_packet = packet_view(
+            pB
+            + (
+                fx.Int64(expert) * w_dwords
+                + fx.Int64(n_tile) * (TILE_N * w_dwords // (2 * I))
             ),
-            max_size=False,
-            num_records_bytes=(I + TILE_N) * K // 2,
-        )
-        b_packet = BufferTensor(
-            fx.make_view(fx.get_iter(b_tensor), fx.make_layout(2, 1))
+            2,
+            I + TILE_N,
+            K // 2,
         )
         # scale dwords from the task's first 32-row pair on
         sb_rsrc = _rsrc_of(
@@ -322,7 +287,7 @@ def gateup_task_emitter(
         barrier()
         for part in range_constexpr(4):
             out_row = part * 64 + tid // 8
-            buffer_store(
+            raw_store(
                 Vec(lds_view(lds, lds_dwords(out_row, tid % 8)).load()).ir_value(),
                 fp8_rsrc,
                 (out_row if wide else block * SORT_BLOCK_M + out_row) * I
@@ -333,7 +298,7 @@ def gateup_task_emitter(
         scale_row = tid % SORT_BLOCK_M
         scale_bits = row_max(scale_row)
         scale_offset = ((n_tile * num_blocks + block) * SORT_BLOCK_M + scale_row) * 4
-        buffer_store(
+        raw_store(
             (
                 (scale_bits == 0).select(fx.Float32(0.0), _amax_floor(scale_bits))
                 * (1.0 / FP8_MAX)

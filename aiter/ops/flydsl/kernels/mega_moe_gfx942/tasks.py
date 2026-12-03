@@ -44,31 +44,16 @@ NIW, NC1 = NI // NW, NI // NW // 16  # gemm1 cols per wave, its 16-col blocks
 WT_AUX = CM_SC1  # a2 written through (a gemm2 task on another XCD may read it)
 
 
-def task_context(*, H, I, E_LOCAL, BM, ARB, PF, NO, ROWV, LIMIT, LDS_BYTES, lds_ptr):
-    """The trace-time constants and LDS views of a kernel's GEMM tasks (``LIMIT``: the
-    swiglu limit, 0 for none)."""
-    lds_i32 = fx.Int32(fx.ptrtoint(lds_ptr))
-    return SimpleNamespace(
-        H=H,
-        I=I,
-        E_LOCAL=E_LOCAL,
-        BM=BM,
-        ARB=ARB,
-        PF=PF,
-        NO=NO,
-        NOW=NO // NW,
-        NC2=NO // NW // 16,
-        ROWV=ROWV,
-        LIMIT=LIMIT,
-        LDS_BYTES=LDS_BYTES,
-        RATIO=2 * BM * ARB,
-        G1N=H // 128,
-        G2N=I // 128,
-        lds_ptr=lds_ptr,
-        lds_i32=lds_i32,
-        lds=lds_typed_ptr(lds_i32, T.i32),
-        lds_f32=lds_typed_ptr(lds_i32, T.f32),
-    )
+def task_context(lds_ptr, H, I, E_LOCAL, BM, ARB, PF, NO, ROWV, LIMIT, LDS_BYTES):
+    """The trace-time constants (the arguments and the values derived from them) and
+    LDS views of a kernel's GEMM tasks (``LIMIT``: the swiglu limit, 0 for none)."""
+    k = SimpleNamespace(**locals())
+    k.NOW, k.NC2 = NO // NW, NO // NW // 16
+    k.RATIO, k.G1N, k.G2N = 2 * BM * ARB, H // 128, I // 128
+    k.lds_i32 = fx.Int32(fx.ptrtoint(lds_ptr))
+    k.lds = lds_typed_ptr(k.lds_i32, T.i32)
+    k.lds_f32 = lds_typed_ptr(k.lds_i32, T.f32)
+    return k
 
 
 def _ratio_store(k, item, G, raw=False):

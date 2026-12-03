@@ -23,28 +23,26 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..hw import _u as _uniform
+from ..mem import _load_i32, _rsrc_of, raw_load
 from .kloop import (
     M_SLICES,
     N_SLICES,
     OOB_OFFSET,
     PACKET_ROWS,
     SORT_BLOCK_M,
-    TOKEN_MASK,
     acc_index,
     k_loop,
     lds_addresses,
     lds_view,
     slice_rows,
+    sorted_ids,
     threads,
 )
 from .util import (
-    BufferTensor,
-    _load_i32,
-    _rsrc_of,
-    buffer_load,
     fd2_channel_factors,
     fd2_lane_offsets,
     pack_bf16x2_rne,
+    packet_view,
 )
 
 TILE_N = 256
@@ -94,22 +92,9 @@ def down_task_emitter(
         rows,
     ):
         lane, wave, group, wave_m, wave_n = threads(tid)
-        sorted_rsrc = _rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
+        route_ids, decode = sorted_ids(pSortedIds, num_blocks, block, num_tokens, topk)
         weight_rsrc = _rsrc_of(pSortedWeights, num_blocks * (SORT_BLOCK_M * 4))
         a2_rows = num_blocks * SORT_BLOCK_M
-
-        def route_ids(rows_):
-            return [
-                _load_i32(sorted_rsrc, (block * SORT_BLOCK_M + row) * 4)
-                for row in rows_
-            ]
-
-        def decode(fused):
-            """(token, valid) of a sorted ID."""
-            token = fused & TOKEN_MASK
-            slot = (fused >> 24) & 255
-            return token, (token < num_tokens) & (slot < topk)
-
         # M slice j covers block rows lane_rows[j].
         lane_rows = [row + lane % 16 for row in slice_rows(wave_m)]
         copy_row, copy_col = tid // 8, tid % 8  # this thread's A copy (with + 64 p)
@@ -128,38 +113,21 @@ def down_task_emitter(
 
         if const_expr(wide):
             # a2 from the block's first row on (pA holds i32 words)
-            a_tensor = fx.rocdl.make_buffer_tensor(
-                fx.make_view(
-                    pA + fx.Int64(block * SORT_BLOCK_M) * (K // 4), fx.make_layout(1, 1)
-                ),
-                max_size=False,
-                num_records_bytes=SORT_BLOCK_M * K,
-            )
+            a_row0 = fx.Int64(block * SORT_BLOCK_M)
+            a_packet = packet_view(pA + a_row0 * (K // 4), 4, SORT_BLOCK_M, K)
         else:
-            a_tensor = fx.rocdl.make_buffer_tensor(
-                fx.make_view(pA, fx.make_layout(1, 1)),
-                max_size=False,
-                num_records_bytes=a2_rows * K,
-            )
-        a_packet = BufferTensor(
-            fx.make_view(fx.get_iter(a_tensor), fx.make_layout(4, 1))
-        )
+            a_packet = packet_view(pA, 4, a2_rows, K)
         scale_a_rsrc = _rsrc_of(pScaleA, a2_rows * (KB * 4))
         w_dwords = H * K // 8
-        b_tensor = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                pB
-                + (
-                    fx.Int64(expert) * w_dwords
-                    + fx.Int64(n_tile) * (TILE_N * w_dwords // H)
-                ),
-                fx.make_layout(1, 1),
+        b_packet = packet_view(
+            pB
+            + (
+                fx.Int64(expert) * w_dwords
+                + fx.Int64(n_tile) * (TILE_N * w_dwords // H)
             ),
-            max_size=False,
-            num_records_bytes=TILE_N * K // 2,
-        )
-        b_packet = BufferTensor(
-            fx.make_view(fx.get_iter(b_tensor), fx.make_layout(2, 1))
+            2,
+            TILE_N,
+            K // 2,
         )
         # B packet q: 16-row group loader * 4 + q, so that wave n's N slices (packet q's
         # LDS rows [16 n, 16 n + 16)) are its contiguous columns; its wave-uniform W
@@ -227,9 +195,7 @@ def down_task_emitter(
         # the drain.
         out_ids = route_ids(lane_rows)
         weights = [
-            fx.Float32(
-                buffer_load(T.f32, weight_rsrc, (block * SORT_BLOCK_M + row) * 4)
-            )
+            fx.Float32(raw_load(T.f32, weight_rsrc, (block * SORT_BLOCK_M + row) * 4))
             for row in lane_rows
         ]
 

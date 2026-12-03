@@ -3,24 +3,18 @@
 
 """Which path a MegaMoEGfx942 call runs, from the rows every EP rank passes in it.
 
-The three paths run different protocols, so every rank must take the same one: the
-caller passes the rows of every rank (the same list on every rank, as sglang's DP counts
-are) and ``RoutePolicy.pick`` decides from them alone:
-
-- small_M up to ``small_max`` rows on the busiest rank (and the small-input capacity);
-- the main path up to ``main_max`` rows on the busiest rank and ``main_total`` rows over
-  all ranks: its time follows the routes it receives, about total x top-k / world_size
-  rows per rank;
-- large_M above: its time follows the 256-row blocks of the busiest rank, at least one per
-  local expert, almost whatever the rows (MI308X, DeepSeek-V4.1-Flash on 4 ranks: about
-  4.4 ms per layer from 128 to 4096 rows per rank). It pays once every rank brings many
-  rows, not while one rank prefills and the others decode (4096, 2, 2, 2: main 3.5 ms,
-  large_M 5.5 ms).
+The paths run different protocols, so every rank must take the same one: the caller
+passes the rows of every rank (the same list on every rank, as sglang's DP counts are)
+and ``RoutePolicy.pick`` decides from them alone: small_M up to ``small_max`` rows on the
+busiest rank (and the small-input capacity); the main path up to ``main_max`` rows on the
+busiest rank and ``main_total`` over all ranks (its time follows the routes it receives);
+large_M above (its time follows the 256-row blocks of the busiest rank, at least one per
+local expert: on MI308X, DeepSeek-V4.1-Flash on 4 ranks, about 4.4 ms per layer from 128
+to 4096 rows per rank, against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2).
 
 The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
-``op_tests/multigpu_tests/bench_mega_moe_gfx942.py --tune``. A layer without a row takes
-the row of the same layer with the nearest experts per rank (redundant experts change
-that count), else its device's default.
+``bench_mega_moe_gfx942.py --tune``. A layer without a row takes the row of the same
+layer with the nearest experts per rank, else its device's default.
 """
 
 from dataclasses import dataclass

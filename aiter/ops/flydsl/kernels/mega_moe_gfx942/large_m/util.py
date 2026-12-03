@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Device helpers of the LDS mega MoE kernels and the loader of a8w4's fd2 W."""
+"""Device helpers of large_M's GEMM tasks and the loader of a8w4's fd2 W."""
 
 import flydsl.expr as fx
 
-# IR types and the dialect of the raw buffer ops below (buffer_load, buffer_store,
-# BufferTensor.load; each says why it is raw).
+# IR types and the dialect of BufferTensor.load's raw buffer load (it says why it is raw).
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import rocdl
 from flydsl.expr import range_constexpr
@@ -18,16 +17,7 @@ from flydsl.expr.typing import T, is_target_address_space
 from flydsl.expr.typing import Vector as Vec
 
 from ..cvt import _channel_factor, _fp4x8_to_fp8x8_fast, _fp8_lut_predelta, _perm_u32
-
-
-def buffer_rsrc_at(addr, num_bytes):
-    """Buffer resource for `num_bytes` at an i64 address (e.g. a peer's buffer from a pointer table)."""
-    ptr = fx.inttoptr(
-        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 16), fx.Int64(addr)
-    )
-    return fx.rocdl.get_buffer_rsrc(
-        fx.rocdl.make_buffer_ptr(ptr, num_records_bytes=num_bytes)
-    )
+from ..mem import _load_i32, _rsrc_of, raw_load
 
 
 def _offset_i32(value):
@@ -87,7 +77,7 @@ class BufferTensor(fx.Tensor):
         if not isinstance(aux, int):
             raise TypeError("aux: expected a compile-time int")
         resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(self))
-        # Raw buffer load (see buffer_load).
+        # Raw buffer load (see mem.raw_load).
         result = rocdl.RawPtrBufferLoadOp(
             ir.VectorType.get([bits // 32], fx.Uint32.ir_type),
             resource,
@@ -98,6 +88,17 @@ class BufferTensor(fx.Tensor):
         return Vec(result).bitcast(self.dtype)
 
 
+def packet_view(ptr, count, rows, row_bytes):
+    """BufferTensor packets of ``count`` i32 over ``rows * row_bytes`` bytes from the
+    fx.Pointer ``ptr``."""
+    tensor = fx.rocdl.make_buffer_tensor(
+        fx.make_view(ptr, fx.make_layout(1, 1)),
+        max_size=False,
+        num_records_bytes=rows * row_bytes,
+    )
+    return BufferTensor(fx.make_view(fx.get_iter(tensor), fx.make_layout(count, 1)))
+
+
 def pack_bf16x2_rne(values):
     """Four FP32 -> two BF16x2 dwords, rounded to nearest even (pack_bf16x2 truncates normal values)."""
     bits = [fx.Float32(values[index]).bitcast(fx.Int32) for index in range(4)]
@@ -106,47 +107,6 @@ def pack_bf16x2_rne(values):
         rounded[pair * 2] >> 16 & 0xFFFF | rounded[pair * 2 + 1] & -65536
         for pair in range(2)
     ]
-
-
-def _rsrc_of(ptr, num_records_bytes):
-    tensor = fx.rocdl.make_buffer_tensor(
-        fx.make_view(ptr, fx.make_layout(1, 1)),
-        max_size=False,
-        num_records_bytes=num_records_bytes,
-    )
-    return fx.rocdl.get_buffer_rsrc(fx.get_iter(tensor))
-
-
-def buffer_load(ty, rsrc, voffset, soffset=0):
-    """`ty` at byte offset voffset (per lane) + soffset (wave uniform) of the buffer resource `rsrc`; a lane whose
-    offset is past the resource's range reads 0."""
-    # Raw buffer load: FlyDSL 0.5.3's BufferCopy atoms take a run-time offset and a soffset (in elements), but in
-    # BufferTensor.load they cost the mega kernel 5 more SGPR spills (a8w4: 55 -> 60, gfx942 ISA).
-    return fx.rocdl.raw_ptr_buffer_load(
-        ty, rsrc, fx.Int32(voffset).ir_value(), fx.Int32(soffset).ir_value(), None
-    )
-
-
-def buffer_store(value, rsrc, voffset, soffset=0, aux=0):
-    """Store the SSA `value` at byte offset voffset (per lane) + soffset (wave uniform) of `rsrc`; a lane whose
-    offset is past the range stores nothing. aux: cache bits (sc0 1, nt 2, sc1 16)."""
-    # Raw buffer store, as buffer_load: FlyDSL 0.5.3's BufferCopy atoms do carry these
-    # cache bits (cache_modifier 1 / 2 / 16 -> sc0 / nt / sc1, gfx942 compile-only probe),
-    # but they store a register tensor through a buffer tensor view at element offsets,
-    # while these stores take an SSA value at a byte voffset plus a wave-uniform soffset
-    # into a resource made from a raw (peer) address: write through (sc1: another XCD
-    # sees the data after a vmcnt wait) or to a peer (sc0 sc1 nt).
-    rocdl.raw_ptr_buffer_store(
-        value,
-        rsrc,
-        fx.Int32(voffset).ir_value(),
-        fx.Int32(soffset).ir_value(),
-        aux=ir.IntegerAttr.get(T.i32, aux),
-    )
-
-
-def _load_i32(rsrc, voffset):
-    return fx.Int32(buffer_load(T.i32, rsrc, voffset))
 
 
 def set_priority(level):
@@ -196,7 +156,7 @@ def load_fd2(w_packet, scale_rsrc, voffsets, soffsets, k_block):
         )
     )
     s = fx.Int32(
-        buffer_load(T.i32, scale_rsrc, voffsets[1], (k_block >> 1) * 256 + soffsets[1])
+        raw_load(T.i32, scale_rsrc, voffsets[1], (k_block >> 1) * 256 + soffsets[1])
     )
     return Vec.from_elements([fx.Int32(w[0]), fx.Int32(w[1]), s, s], fx.Int32)
 

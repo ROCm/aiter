@@ -76,24 +76,20 @@ def _make_core(
     """Trace-time builder of the streamed-W K loop: fd2 mxfp4 W, each 32-K group
     decoded with its scale folded in (the caller applies the per-channel exponent).
 
-    ``cols``: list of (key, n0, skey): the 16-col W blocks this wave owns (``n0`` =
-    first W row over all experts, ``skey`` groups the blocks sharing a scale dword).
-    Returns ``run(R, row_base16, hook) -> acc[key][mi]`` (rmem f32x4, MFMA C layout:
-    lane L holds rows (L//16)*4 + v, column L%16; ``TR``: the W fragment is the
-    MFMA A operand, so acc is transposed: lane L holds row L%16 of the 16-row block
-    and the 4 consecutive columns (L//16)*4 + v). ``row_base16(row)``: 16 B-unit
-    index of A row ``row`` (< R) of the block (indices past ``a_num_bytes`` read 0).
-    ``hook(acc, kt, s)``: called before MFMA step s of every tile (group rescale).
-    ``pre_a()``: after the W prefetch is issued, before the first A load; ``post_a()``:
-    after the first A tile's loads are issued, before they go to LDS (e.g. finish a
-    table from loads ``pre_a`` issued without waiting for A in between).
+    ``cols``: (key, n0, skey) of the 16-col W blocks this wave owns (``n0``: first W
+    row over all experts; ``skey`` groups the blocks sharing a scale dword). Returns
+    ``run(R, row_base16, hook, pre_a, post_a) -> acc[key][mi]`` (rmem f32x4, MFMA C
+    layout: lane L holds rows (L//16)*4 + v, column L%16; ``TR``: W is the MFMA A
+    operand, so lane L holds row L%16 and columns (L//16)*4 + v). ``row_base16(row)``:
+    16 B-unit index of A row ``row`` (past ``a_num_bytes``: reads 0); ``hook(acc, kt,
+    s)``: before MFMA step s of every tile; ``pre_a()``: after the W prefetch is issued,
+    before the first A load; ``post_a()``: after the first A tile's loads are issued.
     ``ARB``: A bytes per row per K tile (128 / 256).
 
-    Each K tile's W prefetch, the next A tile's LDS store and the one after's global
-    load are issued between MFMA steps (step ``W_STEP`` / ``ST_STEP``), A fragments
-    (read as step pairs) and B decodes run one step ahead, and every step is a
-    separate scheduling region. The MFMAs of a tile's last step are issued after the
-    next tile's barrier, so the A reads of the new tile overlap MFMA work.
+    Each tile's W prefetch, the next A tile's LDS store and the one after's load go
+    between MFMA steps (``W_STEP`` / ``ST_STEP``); A fragments and B decodes run one step
+    ahead; the MFMAs of a tile's last step issue after the next tile's barrier, so the
+    new tile's A reads overlap MFMA work.
     """
     TK = ARB  # K per tile (1 B per fp8 A element)
     KG = TK // 128

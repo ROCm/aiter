@@ -22,7 +22,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from ..hw import _sched_fence
 from ..hw import _u as _uniform
-from .util import buffer_load, decode_fd2, load_fd2, mfma_fp8, set_priority
+from ..mem import _load_i32, _rsrc_of, raw_load
+from .util import decode_fd2, load_fd2, mfma_fp8, set_priority
 
 SORT_BLOCK_M = 256
 TILE_K = 128
@@ -77,6 +78,23 @@ def threads(tid):
     wave = tid // 64
     group = _uniform(tid // 256)
     return lane, wave, group, group, _uniform(wave % 4)
+
+
+def sorted_ids(p_sorted_ids, num_blocks, block, num_tokens, topk):
+    """(route_ids, decode) of ``block``'s sorted IDs ((slot << 24) | token, padding
+    rows an invalid token or slot): route_ids(rows) loads the IDs of the block's
+    ``rows``, decode(id) -> (token, valid)."""
+    rsrc = _rsrc_of(p_sorted_ids, num_blocks * (SORT_BLOCK_M * 4))
+
+    def route_ids(rows):
+        return [_load_i32(rsrc, (block * SORT_BLOCK_M + row) * 4) for row in rows]
+
+    def decode(fused):
+        token = fused & TOKEN_MASK
+        slot = (fused >> 24) & 255
+        return token, (token < num_tokens) & (slot < topk)
+
+    return route_ids, decode
 
 
 def lds_addresses(tid, lane, wave, wave_m, wave_n):
@@ -152,7 +170,7 @@ def k_loop(
         )
 
     def load_scale_a(k_block, j):
-        value = buffer_load(T.f32, scale_a_rsrc, sa_offsets[j], k_block * rows_cap * 4)
+        value = raw_load(T.f32, scale_a_rsrc, sa_offsets[j], k_block * rows_cap * 4)
         return Vec.from_elements([fx.Float32(value)], fx.Float32)
 
     def barrier():
