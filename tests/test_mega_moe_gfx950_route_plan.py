@@ -843,7 +843,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "54c7641b145188383328eeaaa65ea6c1d4c6a5f2873a1d7ad7238def620780bb"
+_EP2_FUSED_DIGEST = "2376c23d87b42d32d2cbf49e51857f410e41721bda3102d0222205ba79ea3c34"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1145,10 +1145,11 @@ _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
-    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune), EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
-    to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group) and which
-    take their prefill knobs (merged return rows among them) from 8192 tokens (EP4: from 4096, with 96 producers,
-    its skew threshold and the in-kernel shared expert at the 4096 / 8192 buckets).
+    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune), EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
+    tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt,
+    fused_stage2.m_group) and which
+    take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
+    in-kernel shared expert at the 4096 / 8192 buckets (EP4: 96 producers there; EP2: early_p 5 from 8192).
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
@@ -1174,14 +1175,19 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         fused_stage2=replace(
                             config.fused_stage2,
                             m_group=k2.m_group,
+                            early_p=k2.early_p,
                             **{name: getattr(k2, name) for name in _EP4_PREFILL_STAGE2},
                         ),
                     )
                     assert same == capacity, (mtpr, bucket)
-                    prefill_min = 4096 if shape == V41_FLASH_EP4_SHAPE else 8192
+                    rows = 3 if shape == V41_FLASH_EP4_SHAPE else 5
                     assert config.fused_stage2.ret_merge == (
-                        3 if bucket >= prefill_min else 0
+                        rows if bucket >= 4096 else 0
                     )
+                    if shape == V41_FLASH_EP2_SHAPE:
+                        assert config.fused_stage2.early_p == (
+                            5 if bucket >= 8192 else 7
+                        )
                 elif shape == V41_FLASH_EP8_SHAPE:
                     prefill = bucket >= 2048
                     assert config == select_fused_config(
@@ -1208,7 +1214,7 @@ _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
     "v41_flash_ep8": "e840e22d01cee29e5aff44f061ffa7f41e62728b0de28f4f037a63a4c8fceed2",
     "v41_flash_ep4": "d3c33364b540b106a4e3ebc4dcf828e2951fc618cb0297127b8e7f632c80cc02",
-    "v41_flash_ep2": "005a5f73b96ccbad6c9a0b54436e4c69edf251ce1d5c5128ed9041856ae9abbf",
+    "v41_flash_ep2": "1b58833a2a16e6e44b112be9fcb3537daee9fddb335a6a9afc1c1d709d4473dc",
 }
 
 

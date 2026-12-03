@@ -1862,14 +1862,52 @@ def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
+# The EP2 large-input tune's first prefill bucket and merged return rows a (token, remote rank).
+EP2_PREFILL_MIN_BUCKET = 4096
+EP2_RET_MERGE_ROWS = 5
+EP2_MID_BUCKETS = (4096, 8192)
+
+
 def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP2 DeepSeek-V4.1-Flash large-input kernel (192 experts per rank), measured on gfx950 at MTPR 8192 and 16384;
-    it serves every large-input capacity (LARGE_M_MTPRS) unchanged, as the EP4 tune does.
+    """EP2 DeepSeek-V4.1-Flash large-input kernel (192 experts per rank), measured on gfx950 at 4096 .. 32768 rows a
+    rank (uniform, hot-expert and zipf routing); it serves every large-input capacity (LARGE_M_MTPRS) unchanged, as
+    the EP4 tune does.
+
+    The EP4 tune with 96 producer CTAs (the EP4 rule's 3 64-expert waves are more than the CUs); its schedule knobs
+    stay, as the uniform-routing alternatives lose under skewed routing.
+    One link carries everything a rank exchanges, so the launch is link-bound from 4096 rows a rank: the prefill
+    set starts at EP2_PREFILL_MIN_BUCKET (1.95 -> 1.38 ms at 4096 rows, uniform routing), and all of a token's
+    remote routes go to the one peer, so EP2_RET_MERGE_ROWS of them return as one row (3 rows remove 52% of the
+    return rows, 5 remove 67%: 5% at 8192 and 16384 rows; 6 measure as 5).
+    At 4096 / 8192 rows (EP2_MID_BUCKETS) the EP4 tune's two changes for those sizes carry over: the skewed schedule
+    from a largest expert of 1/32 of the m-tiles (recorded prefill routing cut to those sizes: 5-8% for A8W4, 2-6%
+    for A4W4, uniform routing unchanged) and the shared expert of a shared_in call computed in the kernel (4-6% of
+    such a call). From 8192 rows the GEMM2 CTAs leave GEMM1 earlier (early_p 5: 2-4% for A8W4; the A4W4 tune keeps 7).
     """
-    # The EP4 tune with 96 producer CTAs (the EP4 rule's 3 64-expert waves are more than the CUs); its schedule
-    # knobs stay, as the uniform-routing alternatives lose under skewed routing.
-    config = _tune_v41_flash_ep4_large(config, bucket, ep4=False)
-    return replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    prefill = bucket >= EP2_PREFILL_MIN_BUCKET
+    config = _tune_v41_flash_ep4_large(
+        config, max(bucket, PREFILL_MIN_BUCKET) if prefill else bucket, ep4=False
+    )
+    config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    if prefill:
+        config = replace(
+            config,
+            fused_stage2=replace(
+                config.fused_stage2,
+                ret_merge=EP2_RET_MERGE_ROWS,
+                early_p=(
+                    5 if bucket >= PREFILL_MIN_BUCKET else config.fused_stage2.early_p
+                ),
+            ),
+        )
+    if bucket in EP2_MID_BUCKETS:
+        front, prod, plan = (1, 3, 4) if bucket == 4096 else (2, 4, 5)
+        shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, 0, 0, 0)
+        config = replace(
+            config,
+            fused_stage1=replace(config.fused_stage1, skew_den=32, shared_fused=shared),
+        )
+    return config
 
 
 def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2103,9 +2141,12 @@ def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig) -> MegaMoEConfig:
     """A4W4 EP2 DeepSeek-V4.1-Flash large-input kernel: the A8W4 tune (_tune_v41_flash_ep2_large) with the changes
     measured for A4W4 on gfx950 (routes suite, MTPR 16384, max_tokens 513..16384), the same for every bucket.
     """
-    # The presend covers twice the local experts (16): 6.45 -> 6.19 ms at 16384 tokens, neutral below.
+    # The presend covers twice the local experts (16): 6.45 -> 6.19 ms at 16384 tokens, neutral below. The A8W4
+    # tune's earlier GEMM2 start (early_p 5) measured within noise for A4W4.
     return replace(
-        config, fused_stage1=replace(config.fused_stage1, presend_experts=16)
+        config,
+        fused_stage1=replace(config.fused_stage1, presend_experts=16),
+        fused_stage2=replace(config.fused_stage2, early_p=7),
     )
 
 
