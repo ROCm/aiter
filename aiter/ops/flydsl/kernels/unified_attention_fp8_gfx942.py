@@ -346,7 +346,7 @@ def build_unified_attention_fp8_gfx942_module(
         mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
         tiled = fx.make_tiled_mma(mma, fx.make_layout((1, 1, 1), (0, 0, 0)))
         # Lane ownership of the atom's A (m, k), B (n, k) and C (m, n) tiles. Not a
-        # thr_slice: in FlyDSL 0.4.1, one made here fails if called in a runtime `if`.
+        # thr_slice: in FlyDSL 0.5.5, one made here fails if called in a runtime `if`.
         tv_a, tv_b, tv_c = (
             tiled.tv_layout_A_tiled,
             tiled.tv_layout_B_tiled,
@@ -359,7 +359,7 @@ def build_unified_attention_fp8_gfx942_module(
         # The lane's column of the C tile.
         c = _owned(fx.make_layout((16, 16), (0, 1)), tv_c, lane)
         # The V transpose swaps words with the lanes 16 and 32 away and picks bytes by
-        # the lane's group g; FlyDSL 0.4.1 has register shuffles only as value ops.
+        # the lane's group g; FlyDSL 0.5.5 has register shuffles only as value ops.
         g = lane // 16
         kvh = fx.Int32(gpu.block_id("x"))
         y = fx.Int32(gpu.block_id("y"))

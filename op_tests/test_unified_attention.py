@@ -1773,17 +1773,17 @@ def check_routing():
         with run_only_env():
             assert routed(**one_page, block_table=alone) == ["triton"]
             assert routed(**one_page, block_table=column) == ["flydsl"]
-        # One boundary per cede rule: tiny head-512 decode, page-32 sliding
-        # decode past 38 sequences, a short fresh prefill, and a mixed
-        # batch's short chunk.
+        # One boundary per cede rule: tiny head-512 decode, sliding decode past
+        # 47 sequences at page 32 and 57 at page 64, a short fresh prefill, and
+        # a mixed batch's short chunk.
         assert routed(kv_lens=(1024, 1024)) == ["triton"]
-        sliding = {"shape": "sliding", "page": 32}
-        assert routed(**sliding, query_lens=(1,) * 38, kv_lens=(1024,) * 38) == [
-            "flydsl"
-        ]
-        assert routed(**sliding, query_lens=(1,) * 39, kv_lens=(1024,) * 39) == [
-            "triton"
-        ]
+        for page, served in ((32, 47), (64, 57)):
+            for seqs, backend in ((served, "flydsl"), (served + 1, "triton")):
+                lens = {"query_lens": (1,) * seqs, "kv_lens": (1024,) * seqs}
+                assert routed(shape="sliding", page=page, **lens) == [backend], (
+                    page,
+                    seqs,
+                )
         assert routed(query_lens=(256,), kv_lens=(256,)) == ["triton"]
         assert routed(query_lens=(384,), kv_lens=(384,)) == ["flydsl"]
         assert routed(query_lens=(128, 1), kv_lens=(16384, 4096)) == ["triton"]

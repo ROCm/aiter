@@ -29,6 +29,7 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from .kernels.tensor_shim import _run_compiled
 from .kernels.unified_attention_fp8_gfx942 import (
     build_unified_attention_fp8_gfx942_combine_module,
     build_unified_attention_fp8_gfx942_module,
@@ -203,7 +204,7 @@ def _strides_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table) -> bool:
 def _run_only() -> bool:
     """FLYDSL_RUNTIME_RUN_ONLY as FlyDSL's own parser reads it.
 
-    ``flydsl.utils.env`` is not a stable API in FlyDSL 0.4.1, which has no
+    ``flydsl.utils.env`` is not a stable API in FlyDSL 0.5.5, which has no
     stable accessor for this option; recheck this read when the pin moves.
     """
     from flydsl.utils import env
@@ -333,8 +334,9 @@ def _cede_to_triton(
             return num_seqs * max_seqlen_k <= 2048 or (
                 block_size == 64 and num_seqs > 256
             )
-        # Triton's page-32 sliding decode is as fast or faster past 38 sequences.
-        return window is not None and block_size == 32 and num_seqs > 38
+        # Triton's sliding decode is as fast or faster past 47 sequences at page
+        # 32 and past 57 at page 64.
+        return window is not None and num_seqs > (47 if block_size == 32 else 57)
     if num_seqs == 1:
         # A lone chunk over at least four cached tiles splits its KV range and
         # wins. A short fresh prefill is latency bound: Triton's lighter
@@ -361,6 +363,15 @@ def _workspace(device, numel):
     """fp32 split partials, allocated per call: a shared buffer regrown later
     would leave earlier captured graphs with a freed pointer."""
     return torch.empty(numel, device=device, dtype=torch.float32)
+
+
+def _launch_key(device, tensors):
+    """What a compiled launcher is specialized on: the device, and each tensor's
+    dtype, rank and first unit-stride axis; sizes and other strides stay dynamic."""
+    return device.index, tuple(
+        (t.dtype, t.ndim, next((i for i, s in enumerate(t.stride()) if s == 1), -1))
+        for t in tensors
+    )
 
 
 def _launch(
@@ -446,7 +457,7 @@ def _launch(
             k.stride()[:3] + v.stride()[:3],
             decode_only=decode_only,
         )
-        kernel(
+        tensors = (
             _as_i8(q),
             _as_i8(k),
             _as_i8(v),
@@ -458,6 +469,10 @@ def _launch(
             _as_1d_descale(q_descale),
             _as_1d_descale(k_descale),
             _as_1d_descale(v_descale),
+        )
+        _run_compiled(
+            kernel,
+            *tensors,
             num_seqs,
             tile_slots,
             psplits,
@@ -467,19 +482,33 @@ def _launch(
             block_table.stride(0),
             float(softmax_scale),
             tile_slots * psplits + decode_slots,
-            stream=stream,
+            stream,
+            specialization_key=_launch_key(q.device, tensors),
         )
+        combine_tensors = (workspace, out, cu_seqlens_q)
         if psplits > 1:
             combine = build_unified_attention_fp8_gfx942_combine_module(
                 head_size, num_query_heads, prefill=True
             )
-            combine(workspace, out, cu_seqlens_q, num_tokens, psplits, stream=stream)
+            _run_compiled(
+                combine,
+                *combine_tensors,
+                num_tokens,
+                psplits,
+                stream,
+                specialization_key=_launch_key(q.device, combine_tensors),
+            )
         elif not lone_prefill and not direct:
             combine = build_unified_attention_fp8_gfx942_combine_module(
                 head_size, num_query_heads
             )
-            combine(
-                workspace, out, cu_seqlens_q, num_seqs, groups * waves, stream=stream
+            _run_compiled(
+                combine,
+                *combine_tensors,
+                num_seqs,
+                groups * waves,
+                stream,
+                specialization_key=_launch_key(q.device, combine_tensors),
             )
     return out
 
