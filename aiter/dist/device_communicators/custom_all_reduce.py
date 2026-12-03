@@ -32,6 +32,7 @@ from torch.distributed import ProcessGroup
 # from vllm import _custom_ops as ops
 import aiter as ops
 from aiter import logger
+from aiter.dist import ar_rms_quant
 from aiter.dist.parallel_state import in_the_same_node_as
 from aiter.dist.utils import env_flag
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -2592,8 +2593,11 @@ class CustomAllreduce:
         return self._fly_window.contains(nbytes)
 
     def should_custom_ar(self, inp: torch.Tensor, prefill_support: bool = False):
-        return self._fits_custom_ar_size(inp, prefill_support) and is_weak_contiguous(
-            inp
+        # The all-reduce kernels raise on any other dtype.
+        return (
+            inp.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and self._fits_custom_ar_size(inp, prefill_support)
+            and is_weak_contiguous(inp)
         )
 
     def should_custom_plain_ar(
@@ -2711,18 +2715,34 @@ class CustomAllreduce:
         eps: float,
         gemma_norm: bool = False,
         emit_bf16: bool = False,
+        quant: ar_rms_quant.GroupQuant | None = None,
     ):
-        """lamport_fused_ar_rms with the per-token FP8 quant in the same kernel.
+        """lamport_fused_ar_rms with a quant in the same kernel.
 
-        Returns (out, residual_out, scale), and the bf16/fp16 output with
-        emit_bf16, bit for bit those of custom_fused_ar_rms_quant. Check
-        should_lamport_ar_rms first.
+        ``quant`` None: the per-token FP8 quant. Returns (out, residual_out,
+        scale), and the bf16/fp16 output with emit_bf16, bit for bit those of
+        custom_fused_ar_rms_quant.
+
+        ``quant`` a group quant (ar_rms_quant.GroupQuant): ``quant.quant_dtype``
+        out and row-major ``quant.scale_dtype`` scales (rows, hidden /
+        group_size), the bytes of lamport_fused_ar_rms followed by that quant.
+        The kernel has the MXFP8 one (the bytes of per_1x32_mx_quant_hip); its
+        C++ entry picks the epilogue by the scale's layout, rejects other scales,
+        and writes no bf16/fp16 output with it.
+
+        Check should_lamport_ar_rms first.
         """
-        out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
+        if quant is None:  # per-token: one FP32 scale a row
+            out_dtype, scale_dtype = fp8, torch.float32
+            scale_shape = inp.shape[:-1] + (1,)
+        elif emit_bf16:
+            raise ValueError("emit_bf16 is per-token only")
+        else:
+            out_dtype, scale_dtype = quant.quant_dtype, quant.scale_dtype
+            scale_shape = ar_rms_quant.scale_shape(quant, inp.shape)
+        out = torch.empty(inp.shape, dtype=out_dtype, device=inp.device)
         res_out = torch.empty_like(inp)
-        scale_out = torch.empty(
-            inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device
-        )
+        scale_out = torch.empty(scale_shape, dtype=scale_dtype, device=inp.device)
         bf16_out = torch.empty_like(inp) if emit_bf16 else None
         ops.fused_allreduce_rmsnorm_quant_lamport_gfx1250(
             self._ptr,
