@@ -370,6 +370,7 @@ def gemm_afp4wfp4_preshuffled_scales(
 
     Args:
         x (torch.Tensor): FP4 E2M1 input matrix with shape (M, K). M >= 32 required.
+            The logical K (two FP4 values in each byte) must be a multiple of 256.
         w (torch.Tensor): FP4 E2M1 weight matrix with shape (N, K), internally transposed.
         x_scales (torch.Tensor): E8M0 per-group scale for x with shape (M//32, K).
             Groups of 32 rows in M dimension share K scales.
@@ -393,12 +394,19 @@ def gemm_afp4wfp4_preshuffled_scales(
     w = w.T
 
     assert M >= 32, f"M >= 32 is required, but got {M=}"
+    # A shuffled scale chunk holds 8 K-groups (256 values). The kernel cannot mask
+    # part of a chunk.
+    assert (2 * K) % 256 == 0, f"K % 256 == 0 is required, but got K={2 * K}"
 
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x.device)
 
     if config is None:
         config, _ = _get_config(M, N, K)
+
+    # Each K tile must hold whole scale chunks. Clamp it before split-K derives
+    # SPLITK_BLOCK_SIZE from it.
+    config["BLOCK_SIZE_K"] = max(config["BLOCK_SIZE_K"], 256)
 
     if config["NUM_KSPLIT"] > 1:
         SPLITK_BLOCK_SIZE, BLOCK_SIZE_K, NUM_KSPLIT = get_splitk(
