@@ -215,7 +215,13 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
     different bits for the same input from one launch to the next, so no
     reference is needed: five launches of one input must agree bit for bit.
 
-    The race is bursty, so this runs 200,000 launches of the same shape. On one
+    One split without return_lse is the cheap reproducer, and 2 splits with
+    return_lse is the shape the vLLM sparse MLA backend uses for layers with
+    attention sinks, so both are checked.
+
+    The race is bursty, so this runs 200,000 launches of the same shape. The
+    budget is high on purpose: on a quiet day the unfixed object produced only
+    2 events in 30,000 launches, so a short run would pass by luck. On one
     MI355X the unfixed object gave 85 differing requests in 60,000 launches on
     the day this test was written, and 2 in 30,000 on another day, so a shorter
     run would pass by luck. It stops at the first differing request.
@@ -259,7 +265,45 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
             break
     assert events == 0, (
         f"{events} requests changed between launches of the same input, "
-        f"LDS race in the tail blocks"
+        f"LDS race in the tail blocks, 1 split non-persistent"
+    )
+    # The serving shape for layers with attention sinks: 2 splits with the
+    # LSE written out. Shorter budget, because it is a second guard and not
+    # the cheap reproducer.
+    events = 0
+    for _ in range(rounds // 4):
+        q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
+        kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
+        outs = []
+        for _ in range(runs):
+            out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
+            lse = torch.empty((bs, nhead), dtype=torch.float32)
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv_buffer.view(-1, 1, 1, qk_head_dim),
+                out,
+                kv_indptr,
+                kv_indptr * kv_len,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                sm_scale=sm_scale,
+                q_scale=one,
+                kv_scale=one,
+                num_kv_splits=2,
+                num_kv_splits_indptr=kv_indptr,
+                return_lse=True,
+                lse=lse,
+            )
+            outs.append(out)
+        bits = torch.stack([o.view(torch.int16) for o in outs])
+        differs = (bits != bits[0]).any(-1).any(-1)
+        events += int(differs.any(0).sum())
+        if events:
+            break
+    assert events == 0, (
+        f"{events} requests changed between launches of the same input, "
+        f"LDS race in the tail blocks, 2 splits with return_lse"
     )
 
 
