@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 import aiter
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, perftest
 from aiter.utility import dtypes
 from aiter.utility.dtypes import get_dtype_fp8
 
@@ -1000,17 +1000,17 @@ def test_qk_norm_rope_cache_quant(
     if rotary_dim > 0:
         info += f", rotary_dim:{rotary_dim_}"
     msg = f"[perf] === {info} === torch avg: {avg_torch:<8.2f} us, cu avg: {avg_cu:<8.2f} us, uplift: {avg_torch / avg_cu - 1:<5.1%}"
-    checkAllclose(q_ref, q, msg="q", rtol=1e-2, atol=0.05)
-    checkAllclose(k_ref, k, msg="k", rtol=1e-2, atol=0.05)
-    checkAllclose(v_ref, v, msg=msg, rtol=1e-2, atol=0.05)
-    checkAllclose(
+    assertAllclose(q_ref, q, msg="q", rtol=1e-2, atol=0.05)
+    assertAllclose(k_ref, k, msg="k", rtol=1e-2, atol=0.05)
+    assertAllclose(v_ref, v, msg=msg, rtol=1e-2, atol=0.05)
+    assertAllclose(
         k_cache_ref.float(), k_cache.float(), msg="k_cache", rtol=1e-2, atol=0.05
     )
-    checkAllclose(
+    assertAllclose(
         v_cache_ref.float(), v_cache.float(), msg="v_cache", rtol=1e-2, atol=0.05
     )
-    checkAllclose(k_scale_ref, k_scale, msg="k_scale", rtol=1e-2, atol=0.05)
-    checkAllclose(v_scale_ref, v_scale, msg="v_scale", rtol=1e-2, atol=0.05)
+    assertAllclose(k_scale_ref, k_scale, msg="k_scale", rtol=1e-2, atol=0.05)
+    assertAllclose(v_scale_ref, v_scale, msg="v_scale", rtol=1e-2, atol=0.05)
     ret = {}
     ret["fused_qk_us"] = avg_cu
     ret["unfused_us"] = avg_torch
@@ -1722,9 +1722,9 @@ def test_minimax_qk_norm_rope(
     info = f"dtype:{dtype}, num_tokens:{num_tokens}, num_heads_q:{num_heads_q}, num_heads_k:{num_heads_k}"
     info += f", head_size:{head_size}, rotary_dim:{rotary_dim}, is_neox_style:{is_neox_style}, eps:{eps}"
     msg = f"[perf] === {info} === torch avg: {avg_torch:<8.2f} us, cu avg: {avg_cu:<8.2f} us, uplift: {avg_torch/avg_cu-1:<5.1%}"
-    checkAllclose(q_ref, q_out, msg="minimax q", rtol=1e-2, atol=0.05)
-    checkAllclose(k_ref, k_out, msg="minimax k", rtol=1e-2, atol=0.05)
-    checkAllclose(v_ref, v_out, msg="minimax v", rtol=1e-2, atol=0.05)
+    assertAllclose(q_ref, q_out, msg="minimax q", rtol=1e-2, atol=0.05)
+    assertAllclose(k_ref, k_out, msg="minimax k", rtol=1e-2, atol=0.05)
+    assertAllclose(v_ref, v_out, msg="minimax v", rtol=1e-2, atol=0.05)
     print(msg, flush=True)
 
     ret = {}
