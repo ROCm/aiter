@@ -3,7 +3,8 @@
 //
 // gfx1250 large-message all-reduce + residual add + RMSNorm (bf16, TP2/TP4),
 // for prefill-sized inputs (tens of MiB) where the Lamport kernels run out of
-// inbox and RCCL is 2x off the link.
+// inbox and the route is otherwise the 2-stage fused kernel or RCCL + a
+// separate RMSNorm.
 //
 //   phase 1  reduce-scatter, pushed: the rows are ngpus contiguous chunks of
 //            R = ceil(rows / ngpus); every rank stores the rows of chunk c into
@@ -49,7 +50,7 @@ namespace ar2s {
 
 constexpr int kMaxBlocks = 1024;
 constexpr int kMaxRanks  = 8;
-// loads a flag poll may take before it gives up (counted in Flags::err, no hang)
+// loads a flag poll may take before it gives up: the launch then traps (no hang, no silent output)
 constexpr int kMaxPolls = 20000000;
 constexpr int kFlagPad   = 32; // uint32 a flag: 128 B apart
 
@@ -58,7 +59,7 @@ struct Flags
     uint32_t rs[kMaxRanks][kMaxBlocks * kFlagPad];
     uint32_t ag[kMaxRanks][kMaxBlocks * kFlagPad];
     uint32_t counter[kMaxBlocks];
-    uint32_t err; // polls of this rank that gave up (bounded waits)
+    uint32_t err; // polls of this rank that gave up (bounded waits), then trapped
 };
 
 struct __align__(16) Peers
@@ -137,8 +138,8 @@ __device__ __forceinline__ void signal_flag(uint32_t* p, uint32_t v)
 //     and G only). A rank's RS inbox rows of a step are read before its AG flag of that step,
 //     the last thing a peer's previous call waits for; an AG inbox row is written only after
 //     the writer saw the reader's RS flag of that step in the same call;
-//   - flag polls are bounded (maxit loads); a poll that gives up counts in Flags::err and the
-//     block carries on (no hang; the call's output is then undefined);
+//   - flag polls are bounded (maxit loads); a poll that gives up counts in Flags::err and traps:
+//     the launch fails instead of hanging or returning output read from an unfinished inbox;
 //   - <= 64 VGPRs (__launch_bounds__(1024, 16)): two 768-thread blocks a CU are resident only
 //     then (80 VGPRs measured one block a CU: half the grid started ~150-190 us late);
 //   - phase 2 is bound by its loads' latency, ~12-16 us a row; the next row's NG + 1 packs are
@@ -157,6 +158,9 @@ __device__ __forceinline__ void wait_flag_bounded(const uint32_t* p, uint32_t ta
         if(!epoch_before(__scoped_atomic_load_n(p, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM), target))
             return;
     atomicAdd(err, 1u);
+    // The peer never arrived: its inbox data is not there, so any output would be wrong and the
+    // next call's inbox reuse would no longer hold. Fail the launch.
+    __builtin_trap();
 }
 // block_sum with an LDS-only barrier; the serial sum over the waves keeps block_sum's order
 __device__ __forceinline__ float block_sum2(float v, float (*partial)[32], int& buf)
