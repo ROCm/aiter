@@ -347,5 +347,138 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
                 self.assertEqual((row["token"], row["tile_m"]), (token, tile_m))
 
 
+class GptOss96CuPrefillLookupTest(unittest.TestCase):
+    """gpt-oss TP1 fp8 x fp4 rows on a 96-CU gfx1250 partition.
+
+    The 96-CU rows cover token 2048 to 32768. A 96-CU part keeps the 256-CU
+    rows at M <= 1024 (relaxed cu_num fallback), a 256-CU part never sees the
+    96-CU rows, and the fp4 x fp4 rows have no 96-CU entry.
+    """
+
+    NEW_TOKENS = (2048, 4096, 8192, 16384, 32768)
+    OLD_TOKENS = (16, 32, 64, 128, 256, 512, 1024)
+
+    def setUp(self):
+        if _IMPORT_ERR is not None:
+            self.skipTest(f"aiter import failed: {_IMPORT_ERR}")
+        configs = Path(__file__).resolve().parents[2] / "aiter/configs"
+        # Every tuned grouped-MoE table the runtime merges.
+        self.all_rows = []
+        for path in [configs / "tuned_grouped_fmoe.csv"] + sorted(
+            (configs / "model_configs").glob("*tuned_grouped_fmoe*.csv")
+        ):
+            if "untuned" in path.name:
+                continue
+            with path.open(newline="") as stream:
+                self.all_rows.extend(csv.DictReader(stream))
+        self.rows = list(self.all_rows)
+        self.cu_num = 96
+        patchers = (
+            mock.patch(
+                "aiter.ops.flydsl.grouped_moe_gfx1250._load_grouped_config_rows",
+                side_effect=lambda: self.rows,
+            ),
+            mock.patch(
+                "aiter.ops.flydsl.grouped_moe_gfx1250.get_gfx",
+                return_value="gfx1250",
+            ),
+            mock.patch(
+                "aiter.jit.utils.chip_info.get_cu_num",
+                side_effect=lambda: self.cu_num,
+            ),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        _find_grouped_config.cache_clear()
+        self.addCleanup(_find_grouped_config.cache_clear)
+
+    def lookup(self, m, *, cu_num, q_dtype_a=None):
+        self.cu_num = cu_num
+        _find_grouped_config.cache_clear()
+        return _find_grouped_config(
+            token_num=_get_padded_m(m),
+            activation=ActivationType.Swiglu,
+            dtype=dtypes.bf16,
+            q_dtype_a=dtypes.fp8 if q_dtype_a is None else q_dtype_a,
+            q_dtype_w=dtypes.fp4x2,
+            quant_type=QuantType.per_1x32,
+            model_dim=3072,
+            inter_dim=3072,
+            experts=128,
+            topk=4,
+        )
+
+    @staticmethod
+    def schedule(row):
+        keys = (
+            "cu_num", "token",
+            "tile_m", "tile_n", "tile_k", "tile_m2", "tile_n2", "tile_k2",
+            "m_warp", "n_warp", "m_warp2", "n_warp2",
+            "num_buffers", "num_buffer_stage2",
+            "cluster_m", "cluster_n", "cluster_m2", "cluster_n2",
+            "waves_per_tensor_tdm", "waves_per_tensor_tdm2",
+            "next_stage_prefetch",
+            "kernelName1", "kernelName2",
+        )  # fmt: skip
+        return tuple(row[k] for k in keys)
+
+    def test_96_cu_prefill_rows_selected(self):
+        tile = ("128", "256", "256", "128", "256", "256", "1", "4", "1", "4")
+        rest = ("2", "2", "-1", "-1", "-1", "-1", "-1", "-1", "0")
+        names = ("grouped_gemm1_fp4_gugu", "grouped_gemm2_fp4")
+        # M above the largest row is capped at 32768 and keeps the 96-CU row.
+        cases = [(t, t) for t in self.NEW_TOKENS] + [
+            (3000, 4096),
+            (32769, 32768),
+            (70000, 32768),
+        ]
+        for m, token in cases:
+            with self.subTest(m=m):
+                row = self.lookup(m, cu_num=96)
+                self.assertEqual(
+                    self.schedule(row), ("96", str(token)) + tile + rest + names
+                )
+
+    def test_96_cu_small_m_falls_back_to_256_cu_rows(self):
+        for m in self.OLD_TOKENS + (1000,):
+            with self.subTest(m=m):
+                row = self.lookup(m, cu_num=96)
+                self.assertEqual(row["cu_num"], "256")
+                self.assertEqual(row["token"], str(_get_padded_m(m)))
+                self.assertIs(row, self.lookup(m, cu_num=256))
+
+    def test_256_cu_lookup_ignores_96_cu_rows(self):
+        with_96 = {
+            m: self.lookup(m, cu_num=256)
+            for m in self.OLD_TOKENS + self.NEW_TOKENS + (70000,)
+        }
+        self.rows = [r for r in self.all_rows if r["cu_num"] != "96"]
+        for m, row in with_96.items():
+            with self.subTest(m=m):
+                self.assertEqual(row["cu_num"], "256")
+                self.assertIs(self.lookup(m, cu_num=256), row)
+
+    def test_96_cu_rows_are_fp8_activation_only(self):
+        # The fp4 x fp4 rows have no 96-CU entry, so a 96-CU part keeps the
+        # 256-CU rows for them at every token.
+        for m in self.OLD_TOKENS + self.NEW_TOKENS:
+            with self.subTest(m=m):
+                row = self.lookup(m, cu_num=96, q_dtype_a=dtypes.fp4x2)
+                self.assertEqual(row["cu_num"], "256")
+                self.assertIs(row, self.lookup(m, cu_num=256, q_dtype_a=dtypes.fp4x2))
+
+    def test_only_five_96_cu_rows_for_this_shape(self):
+        rows = [
+            r
+            for r in self.all_rows
+            if r["cu_num"] == "96"
+            and (r["model_dim"], r["inter_dim"], r["expert"], r["topk"])
+            == ("3072", "3072", "128", "4")
+        ]
+        self.assertEqual(sorted(int(r["token"]) for r in rows), list(self.NEW_TOKENS))
+        self.assertEqual({r["q_dtype_a"] for r in rows}, {str(dtypes.fp8)})
+
+
 if __name__ == "__main__":
     unittest.main()
