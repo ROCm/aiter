@@ -359,11 +359,13 @@ __all__ = [
     "sparse_pa_nvfp4_prefill",
 ]
 
-_fused_moe_impl_path = "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl"
-register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
 register_fused_moe_impl(
-    "flydsl_gfx942_blockscale",
-    "aiter.ops.flydsl.fused_moe_blockscale_gfx942:run_flydsl_moe_blockscale_gfx942_impl",
+    "flydsl_gfx942",
+    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+)
+register_fused_moe_impl(
+    "flydsl_gfx942_fp8_blockscale",
+    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
 )
 
 

@@ -1242,9 +1242,9 @@ def fused_moe_(
 
 
 # Tuned rows of the gfx942 FP8 block-scale FlyDSL whole-MoE backend
-# (aiter.ops.flydsl.fused_moe_blockscale_gfx942).
-_FLYDSL_BLOCKSCALE_KERNEL_PREFIX = "impl__flydsl_gfx942_blockscale__"
-_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.fused_moe_blockscale_gfx942"
+# (aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942).
+_FLYDSL_BLOCKSCALE_KERNEL_PREFIX = "impl__flydsl_gfx942_fp8_blockscale__"
+_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942"
 
 
 def _is_flydsl_blockscale_metadata(metadata) -> bool:
@@ -1717,7 +1717,7 @@ def _fused_moe_impl(
         if _is_flydsl_blockscale_metadata(metadata):
             # The tuned row covers a token bucket; this call's own sizes and
             # layouts may still be out of the backend's reach.
-            from aiter.ops.flydsl.fused_moe_blockscale_gfx942 import (
+            from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
                 call_unsupported_reason,
             )
 
@@ -5222,7 +5222,7 @@ def get_2stage_cfgs(
         _FLYDSL_BLOCKSCALE_KERNEL_PREFIX
     )
     if flydsl_blockscale_row:
-        from aiter.ops.flydsl.fused_moe_blockscale_gfx942 import (
+        from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
             dispatch_unsupported_reason,
         )
 

@@ -3,10 +3,10 @@
 
 """gfx942 FP8 block-scale whole-MoE backend: FlyDSL GateUp + Down.
 
-Registered in aiter.fused_moe_registry as ``flydsl_gfx942_blockscale``; a tuned
-fused_moe row selects it with ``kernelName1 =
-impl__flydsl_gfx942_blockscale__<config>`` (gemm_moe_tune.py --e2e_tune writes
-such rows). It replaces the 1-stage asm fmoe_fp8_blockscale_g1u1 for
+Registered in aiter.fused_moe_registry as ``flydsl_gfx942_fp8_blockscale``; a
+tuned fused_moe row selects it with ``kernelName1 =
+impl__flydsl_gfx942_fp8_blockscale__<config>`` (gemm_moe_tune.py --e2e_tune
+writes such rows). It replaces the 1-stage asm fmoe_fp8_blockscale_g1u1 for
 QuantType.per_1x128 (per_128x128) MoE on gfx942:
 
 - w1 [E, 2I, H] / w2 [E, H, I] FP8 E4M3FNUZ in the shuffle_weight(16, 16)
@@ -62,7 +62,7 @@ from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds i
     validate_parameters as validate_gateup,
 )
 
-IMPL_NAME = "flydsl_gfx942_blockscale"
+IMPL_NAME = "flydsl_gfx942_fp8_blockscale"
 OUT_MODES = ("atomic", "sort_clear", "single_store")
 # GateUp keeps the B scales of all K blocks in one VGPR.
 MAX_HIDDEN_DIM = 4096
@@ -320,7 +320,7 @@ def fused_moe_a8w8_blockscale_gfx942(
     return out
 
 
-def run_flydsl_moe_blockscale_gfx942(
+def run_flydsl_moe_fp8_blockscale_gfx942(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -414,7 +414,7 @@ def run_flydsl_moe_blockscale_gfx942(
     )
 
 
-def run_flydsl_moe_blockscale_gfx942_impl(
+def run_flydsl_moe_fp8_blockscale_gfx942_impl(
     request: FusedMoeRequest,
     config_string: str,
 ) -> torch.Tensor:
@@ -451,7 +451,7 @@ def run_flydsl_moe_blockscale_gfx942_impl(
         unsupported = "does not support global weight scales"
     if unsupported is not None:
         raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE {unsupported}")
-    return run_flydsl_moe_blockscale_gfx942(
+    return run_flydsl_moe_fp8_blockscale_gfx942(
         request.hidden_states,
         request.w1,
         request.w2,

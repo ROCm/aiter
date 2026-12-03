@@ -4,9 +4,9 @@
 """FP8 block-scale MoE (activations per 1x128, weights per 128x128 block).
 
 test_fmoe runs the 1-stage asm kernel. On gfx942, test_fmoe_flydsl runs fused_moe
-on the FlyDSL whole-MoE backend (flydsl_gfx942_blockscale) from an injected tuned
-row, against fused_moe on its default (asm) path, and test_flydsl_dispatch checks
-which calls that row serves.
+on the FlyDSL whole-MoE backend (flydsl_gfx942_fp8_blockscale) from an injected
+tuned row, against fused_moe on its default (asm) path, and test_flydsl_dispatch
+checks which calls that row serves.
 """
 
 import argparse
@@ -38,7 +38,7 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 BLOCK_SIZE_M = 32
 SUPPORTED_GFX = ["gfx942", "gfx950"]
-FLYDSL_IMPL = "flydsl_gfx942_blockscale"
+FLYDSL_IMPL = "flydsl_gfx942_fp8_blockscale"
 
 
 def torch_moe_blockscale(
@@ -286,7 +286,7 @@ def test_fmoe(
     return {"asm us": us_asm, "asm err": err}
 
 
-# ---- gfx942 FlyDSL whole-MoE backend (flydsl_gfx942_blockscale) ----
+# ---- gfx942 FlyDSL whole-MoE backend (flydsl_gfx942_fp8_blockscale) ----
 
 TUNED_COLUMNS = (
     "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
@@ -324,9 +324,9 @@ def tuned_rows(*rows):
 
 
 def flydsl_backend():
-    from aiter.ops.flydsl import fused_moe_blockscale_gfx942
+    from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942
 
-    return fused_moe_blockscale_gfx942
+    return fused_moe_fp8_blockscale_gfx942
 
 
 def make_flydsl_case(token, model_dim, inter_dim, E, topk, ep, input_dtype, seed=0):
@@ -442,8 +442,8 @@ def test_fmoe_flydsl(token, model_dim, inter_dim, E, topk, ep, input_dtype):
         )
         with tuned_rows(*rows), patch.object(
             backend,
-            "run_flydsl_moe_blockscale_gfx942",
-            wraps=backend.run_flydsl_moe_blockscale_gfx942,
+            "run_flydsl_moe_fp8_blockscale_gfx942",
+            wraps=backend.run_flydsl_moe_fp8_blockscale_gfx942,
         ) as flydsl:
             output = torch.full((token, model_dim), float("nan"), dtype=dtypes.bf16)
             out = fused_moe(*args, **kwargs, output=output)
@@ -518,8 +518,8 @@ def test_flydsl_dispatch():
     backend = flydsl_backend()
     with tuned_rows(tuned_row(256, 512, 256, 4, 2, "single_store")), patch.object(
         backend,
-        "run_flydsl_moe_blockscale_gfx942",
-        wraps=backend.run_flydsl_moe_blockscale_gfx942,
+        "run_flydsl_moe_fp8_blockscale_gfx942",
+        wraps=backend.run_flydsl_moe_fp8_blockscale_gfx942,
     ) as flydsl:
         fused_moe(*args, **kwargs)
         assert flydsl.called
