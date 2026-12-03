@@ -704,7 +704,7 @@ def build_hstu_attention_bwd(
                 # A row past the end must still fetch SOMETHING -- an
                 # out-of-range `buffer_load ... lds` leaves the LDS slot
                 # unwritten rather than zeroed, and a stale NaN there poisons
-                # dV through `0 * Inf` (see `rm_zero`). Which row it reads is
+                # dV/dK through `0 * NaN`. Which row it reads is
                 # free, because the gate masks these rows out, so clamp to the
                 # sequence's LAST row rather than selecting token 0: that keeps
                 # the whole computation in the element-offset domain and drops
@@ -772,25 +772,15 @@ def build_hstu_attention_bwd(
         def rm_zero(owns_q):
             """Zero this group's row-major Q/dO tiles once, in the prologue.
 
-            With the buffer descriptor sized to the sequence, a `buffer_load
-            ... lds` whose row is past the end does not write LDS at all -- it
-            does NOT deposit zero, which is why the gate keeps its
-            `q_raw < seq_len` term. So the
-            tail rows of the last tile are simply left as they were. That is
-            fine from the second tile on, where they hold an earlier tile's
-            finite data and the gate masks them -- but on the first tile they
-            would be whatever the previous dispatch left, and a NaN there meets
-            a masked zero in GEMM1/GEMM3 and poisons dV/dK for the whole sweep.
-            Same hazard, and same fix, as `transpose_zero` below.
+            Not needed for correctness: the row clamp in `fire` makes every
+            DMA pass write every byte (zeroing with NaN instead leaves the
+            output bitwise unchanged). Kept because removing it measured
+            0.3-0.8% slower on causal shapes, a codegen side effect.
 
-            Each lane zeroes exactly the bytes its own tile-0 DMA writes, in
-            every pass, so the zeroing and the load of any byte come from the
-            same wave and the wave's `lgkmcnt(0)` alone orders them. `lgkmcnt`
-            is per-wave: with any other wave-to-byte split (the row-major one,
-            wave w zeroing rows 4w..4w+3 while its DMA loads rows 2w, 2w+1,
-            2w+8, 2w+9) a sibling's late `ds_write` can land after this wave's
-            `buffer_load ... lds` and erase the tile. For the same reason each
-            group zeroes ONLY the tensor it DMAs.
+            Each lane zeroes exactly the bytes its own tile-0 DMA writes, so
+            the wave's `lgkmcnt(0)` orders the two. `lgkmcnt` is per-wave:
+            with any other wave-to-byte split, a sibling's late `ds_write`
+            can erase this wave's DMA (cross-wave LDS write-after-write).
             """
             z = Vec.filled(DMA_ELEMS, 0.0, elem_dtype)
             chunks = q_chunks if const_expr(owns_q) else do_chunks
@@ -1353,13 +1343,10 @@ def build_hstu_attention_bwd(
             # exist. Their A operands are zero, but `0 * NaN` is NaN and would
             # poison the accumulators for the whole sweep, so zero that slot.
             transpose_zero(1)
-            # Must retire BEFORE the tile-0 DMA is fired: these `ds_write`s and
-            # the `buffer_load ... lds` below target the same LDS, and without
-            # the fence the zeroing can land after the load and erase it. A
-            # per-wave fence suffices only because `rm_zero` uses the DMA's own
-            # lane-to-byte map (see there); no barrier is needed.
-            # (`transpose_zero` needs no such fence -- it writes q_t/do_t,
-            # which the DMA never touches.)
+            # `rm_zero` must retire before the tile-0 DMA it overlaps; a
+            # per-wave fence suffices because it zeroes in the DMA's own
+            # lane-to-byte map. (`transpose_zero` writes q_t/do_t, which the
+            # DMA never touches.)
             if is_g0:
                 rm_zero(True)
             else:
