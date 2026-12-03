@@ -230,7 +230,7 @@ def resolve_pr_number(api: GitHub, env: Mapping[str, str]) -> int | None:
     query = urllib.parse.urlencode(
         {"q": f"repo:{api.repo} is:pr is:open {head_sha}", "per_page": 100}
     )
-    found = api.request(f"search/issues?{query}")
+    found = api.request(f"https://api.github.com/search/issues?{query}")
     items = found.get("items") if isinstance(found, dict) else []
     if len(items or []) != 1:
         return None
