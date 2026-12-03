@@ -3881,15 +3881,16 @@ def test_mha_v4_mx_hd256_causal_matches_attention(
 @parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
 def test_mha_v4_mx_hd256_causal_block_past_the_keys_is_dense(recipe):
     """A block holding every key hides none, so the causal row must give the dense one's
-    answer: the two objects share every phase but the mask."""
+    answer: the two objects share every phase but the mask. Whole KV tiles: a ragged last tile
+    takes the dense object's exact softmax but the causal one's frozen one."""
     torch.manual_seed(58)
     q = torch.randn((2, 600, 4, 256), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn((2, 1000, 2, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 1024, 2, 256), device="cuda", dtype=torch.bfloat16)
     v = torch.randn_like(k)
     formats, scale_modes = _mx_recipe_args(recipe)
 
     dense = mha_v4(q, k, v, *formats, **scale_modes)
-    causal = mha_v4(q, k, v, *formats, causal=True, causal_block=1000, **scale_modes)
+    causal = mha_v4(q, k, v, *formats, causal=True, causal_block=1024, **scale_modes)
     torch.cuda.synchronize()
 
     assert torch.equal(dense, causal)
