@@ -74,8 +74,10 @@ DECLINED = _Declined()
 # context flattened), so torch.compile records the same op whichever code runs it;
 # "fhmoe" inside the `fhmoe_` custom op, the same way, for calls with a shared expert;
 # "comm_fused" at the top of `CommFusedMoeRuntime.run`, with `runtime` (the instance),
-# its keyword arguments by name and `moe_args` (the `_fused_moe_impl` arguments).
-ENTRIES = ("api", "op", "fhmoe", "comm_fused")
+# its keyword arguments by name and `moe_args` (the `_fused_moe_impl` arguments);
+# "mega_tp" at the top of `MegaMoeTP.forward`, with `mtp` (the instance), `x`
+# (`x_local`) and the other arguments by name.
+ENTRIES = ("api", "op", "fhmoe", "comm_fused", "mega_tp")
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ _BUILTIN_MODULES: tuple = (
     "aiter.moev2.migration.fhmoe",
     "aiter.moev2.migration.comm_fused",
     "aiter.moev2.migration.grouped_gfx1250",
+    "aiter.moev2.migration.mega_moe_tp",
 )
 
 _REGISTRY: dict[str, Path] = {}
