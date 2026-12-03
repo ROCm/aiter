@@ -8,12 +8,14 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.triton._triton_kernels.conv.block_local_dynamic_conv1d import (
     _block_local_dynamic_conv1d_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.conv_config_utils import get_conv_config
 
 __all__ = ["block_local_dynamic_conv1d"]
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _KERNEL_SIZE = 2
-_BLOCK_SIZE = 256
+_CONFIG_NAME = "BLOCK-LOCAL-DYNAMIC-CONV1D"
 
 
 def _validate_inputs(
@@ -64,6 +66,8 @@ def _validate_inputs(
             "block-local dynamic convolution requires a ROCm accelerator, "
             f"got {x.device}"
         )
+    if get_arch() != "gfx950":
+        raise ValueError("block-local dynamic convolution supports gfx950 only")
 
     if x.stride(1) != 1 or x.stride(0) < channels:
         raise ValueError(
@@ -106,18 +110,21 @@ def block_local_dynamic_conv1d(
     """Apply a grouped dynamic two-tap convolution inside fixed row blocks.
 
     Args:
-        x: Input with shape ``[rows, channels]``.
+        x: Input with shape ``[rows, channels]``. The channel stride must be
+            one. The row stride must be at least ``channels``.
         delta: Dynamic weights with shape
-            ``[rows, 2, channels // group_size]``.
-        base: Fixed weights with shape ``[2, channels]``.
-        block_size: Number of independent rows in each fixed block.
-        group_size: Number of channels that share each dynamic weight.
+            ``[rows, 2, channels // group_size]``. The group stride must be
+            one. The tap and row strides must not overlap.
+        base: Contiguous fixed weights with shape ``[2, channels]``.
+        block_size: Positive block size. ``rows`` must be divisible by it.
+        group_size: Positive group size. ``channels`` must be divisible by it.
 
     Returns:
         A contiguous tensor with the shape, dtype, and device of ``x``.
 
-    The op supports float16 and bfloat16 on ROCm. It uses FP32 accumulation.
-    The kernel size is two. State does not cross a row-block boundary.
+    The op supports float16 and bfloat16 on gfx950 ROCm devices. All inputs
+    must have the same dtype and device. The kernel size is exactly two.
+    Accumulation uses FP32. State does not cross a row-block boundary.
     """
     _validate_inputs(x, delta, base, block_size, group_size)
     output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -125,7 +132,9 @@ def block_local_dynamic_conv1d(
     if rows == 0:
         return output
 
-    grid = (rows, triton.cdiv(channels, _BLOCK_SIZE))
+    config = get_conv_config(_CONFIG_NAME).copy()
+    kernel_block_size = config.pop("BLOCK_SIZE")
+    grid = (rows, triton.cdiv(channels, kernel_block_size))
     with torch.cuda.device(x.device):
         _block_local_dynamic_conv1d_kernel[grid](
             x,
@@ -140,7 +149,7 @@ def block_local_dynamic_conv1d(
             channels=channels,
             row_block_size=block_size,
             group_size=group_size,
-            BLOCK_SIZE=_BLOCK_SIZE,
-            num_warps=4,
+            BLOCK_SIZE=kernel_block_size,
+            **config,
         )
     return output
