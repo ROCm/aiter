@@ -300,6 +300,7 @@ AOT_CACHES = {
     },
     "mxmoe_gemm2": {
         "sources": (
+            "kernels/mxmoe_dispatcher.py",
             "kernels/mxmoe_gemm_v2.py",
             "kernels/mxfp4_gemm_common.py",
             "kernels/dpp_utils.py",
