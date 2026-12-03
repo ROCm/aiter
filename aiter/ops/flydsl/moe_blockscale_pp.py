@@ -197,7 +197,14 @@ def moe_bs_forward(
         # moe_sorting packs a route's slot into the top byte of its sorted id.
         raise ValueError(f"moe_bs_forward supports top-k 1..256, got {topk}")
     if out is None:
-        out = torch.empty_like(x)
+        out = torch.empty((T, D), dtype=torch.bfloat16, device=x.device)
+    elif (
+        out.shape != (T, D)
+        or out.dtype != torch.bfloat16
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be contiguous bf16 [T, D] on x.device")
     if T == 0:
         return out
     chunk = max(1, _MAX_SLOT_BYTES // (topk * D * 2))
