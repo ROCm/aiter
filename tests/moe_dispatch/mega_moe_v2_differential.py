@@ -18,7 +18,8 @@ return the same output (bitwise, or within the noise between the two legacy runs
 reported). Errors must match. Engine cases run `MegaMoEV2Template` through `MoeEngine`
 for two layers against one routed instance driven as its callers drive it
 (`bind_weights`, then `forward` with `max_tokens` = the bucket's padded count, the shared
-route for a fused shared expert): the same route and the same outputs.
+route for a fused shared expert): the same route and the same outputs. Memory cases
+check that `engine.memory()` is what `engine.prepare()` allocates, to the byte.
 """
 
 import contextlib
@@ -37,7 +38,9 @@ SEED = 123
 
 # name: (instance, tokens (one count, or one per rank), variant, options). Variants:
 # "forward", "prequant" (`forward_prequant` of the instance's own quant), "graph"
-# (captured, poisoned, replayed), "engine" (tokens: the steps' counts). Options: "max"
+# (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
+# engine's memory() against what its prepare allocated; options: the template's
+# arguments, "capacity" its max_tokens_per_rank). Hook and engine options: "max"
 # (max_tokens: a count, or "agreed" for the largest rank's), "mask" (the last `mask` rows
 # of each rank routed to -1, mask_invalid_slots=True), "full" (slice_output=False),
 # "stream" (a side stream), "shared_in" (the V4.1-Flash shared expert), "env"
@@ -145,6 +148,12 @@ CASES = {
         "engine",
         {"shared_in": True},
     ),
+    "memory routed 1024": ("routed", None, "memory", {}),
+    "memory staged 1024": ("routed", None, "memory", {"routed": False}),
+    "memory fixed-slot 128": ("routed", None, "memory", {"capacity": 128}),
+    "memory shared 1024": ("shared", None, "memory", {}),
+    "memory a4w4 routed 1024": ("routed", None, "memory", {"quant": "a4w4"}),
+    "memory flash routed 1024": ("flash", None, "memory", {}),
 }
 
 
@@ -519,15 +528,22 @@ def _compare_modes(session, name, fn, graph):
 
 
 def _engine(session, instance, mask=None):
+    key = (instance, mask)
+    if key not in session.engines:
+        engine = _new_engine(session, instance, mask_invalid_slots=mask)
+        engine.capture()
+        session.engines[key] = engine
+    return session.engines[key]
+
+
+def _new_engine(session, instance, capacity=1024, **template_args):
+    """A prepared engine of `instance`'s geometry and first layer."""
     import torch.distributed as dist
 
     from aiter.moev2 import engine as eng
     from aiter.moev2.migration.mega_moe_v2 import MegaMoEV2Template
     from aiter.moev2.problem import ParallelSpec
 
-    key = (instance, mask)
-    if key in session.engines:
-        return session.engines[key]
     net = _net(session.t, instance)
     shared = instance == "shared"
     layer = {"shared": "shared_a", "flash": "flash_a"}.get(instance, "a")
@@ -539,30 +555,63 @@ def _engine(session, instance, mask=None):
         inter_dim=net["inter_dim"],
         experts=net["experts"],
         topk=net["topk"],
-        max_tokens_per_rank=1024,
+        max_tokens_per_rank=capacity,
         swiglu_limit=net["swiglu_limit"],
         fuse_shared_expert=shared,
-        mask_invalid_slots=mask,
+        **template_args,
     )
     parallel = ParallelSpec(
         mode="ep",
         world_size=WORLD,
         comm="a2a",
         backend="mega_moe_v2",
-        max_tokens_per_rank=1024,
+        max_tokens_per_rank=capacity,
         experts_per_rank=net["experts"] // WORLD + int(shared),
     )
     engine = eng.MoeEngine.create(
         template,
-        max_tokens=1024,
-        capture_max_tokens=1024,
+        max_tokens=capacity,
+        capture_max_tokens=capacity,
         parallel=parallel,
         comm=dist.group.WORLD,
     )
     engine.prepare()
-    engine.capture()
-    session.engines[key] = engine
     return engine
+
+
+def _memory_case(session, name, instance, opts):
+    """What `engine.prepare()` allocated (torch's requested bytes; the bytes of every
+    MORI symmetric tensor) against `engine.memory()`, to the byte."""
+    import torch
+
+    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+
+    created = []
+    create = op.mori_shmem_create_tensor
+
+    def counted(shape, dtype):
+        tensor = create(shape, dtype)
+        created.append(tensor.untyped_storage().nbytes())
+        return tensor
+
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_stats()["requested_bytes.all.current"]
+    op.mori_shmem_create_tensor = counted
+    try:
+        engine = _new_engine(session, instance, **opts)
+    finally:
+        op.mori_shmem_create_tensor = create
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_stats()["requested_bytes.all.current"] - before
+    need = engine.memory()
+    engine.release()
+    if (need.device, need.symmetric) != (allocated, sum(created)):
+        return (
+            f"{name}: engine.memory() device={need.device} symmetric={need.symmetric}; "
+            f"prepare allocated device={allocated} symmetric={sum(created)} "
+            f"({len(created)} symmetric tensors)"
+        )
+    return f"note: device={need.device} symmetric={need.symmetric}"
 
 
 def _engine_case(session, name, instance, counts, opts):
@@ -681,6 +730,8 @@ def _engine_forward(engine, eng, layer_weights, route, agreed, side):
 def run_case(session, name):
     """None, a note (starting with "note:") or a problem."""
     instance, tokens, variant, opts = CASES[name]
+    if variant == "memory":
+        return _memory_case(session, name, instance, opts)
     if variant == "engine":
         return _engine_case(session, name, instance, tokens, opts)
     return _hook_case(session, name, instance, tokens, variant, opts)

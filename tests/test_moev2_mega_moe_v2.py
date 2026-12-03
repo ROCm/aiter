@@ -26,11 +26,13 @@ pytest.importorskip("mori")
 import flydsl.expr as fx
 from moe_dispatch.differential import moev2_mode
 
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import engine as eng
 from aiter.moev2 import paths
 from aiter.moev2.migration import mega_moe_v2 as path
 from aiter.moev2.problem import ParallelSpec
 from aiter.moev2.segments import mega_moe_v2 as seg_mod
+from aiter.moev2.segments.base import MemoryNeed
 from aiter.moev2.segments.mega_moe_v2 import MegaMoEV2Segment
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as cfg
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2 as legacy
@@ -684,15 +686,28 @@ def _fake_module(built, small=None):
     )
 
 
-def _engine(template, built, world=8, rank=3, **kw):
+NEED = MemoryNeed(device=1000, symmetric=24)
+
+
+def _engine(template, built, world=8, rank=3, needs=None, memory_budget=None, **kw):
+    """An engine over fake instances (`needs`: the `instance_need` calls)."""
     parallel = ParallelSpec("ep", world, "a2a", "mori", template.max_tokens_per_rank, 1)
-    with mock.patch.object(seg_mod, "_mega", lambda: _fake_module(built, **kw)):
+    needs = [] if needs is None else needs
+
+    def need(spec, weights, device):
+        needs.append((spec, weights, device))
+        return NEED
+
+    with mock.patch.object(
+        seg_mod, "_mega", lambda: _fake_module(built, **kw)
+    ), mock.patch.object(seg_mod, "instance_need", need):
         engine = eng.MoeEngine.create(
             template,
             max_tokens=template.max_tokens_per_rank,
             parallel=parallel,
             comm=_Group(rank, world),
             capture_max_tokens=16,
+            memory_budget=memory_budget,
         )
         engine.prepare()
     return engine
@@ -836,6 +851,126 @@ def test_adopted_instance_is_not_released():
     segment.release()
     assert segment.mega is mega
     assert seg_mod.structure(mega._bundle_plan).dispatch == "fixed_slot"
+    assert segment.workspace_bytes() == MemoryNeed()
+
+
+def _v4_cpu_template():
+    return path.MegaMoEV2Template(
+        _cpu_weights(48, 7168),
+        world_size=8,
+        model_dim=7168,
+        inter_dim=3072,
+        experts=384,
+        topk=6,
+        max_tokens_per_rank=1024,
+        swiglu_limit=10.0,
+    )
+
+
+def test_engine_memory_is_the_instance_need(streams, device, monkeypatch):
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = _v4_cpu_template()
+    needs = []
+    engine = _engine(template, [], needs=needs)
+    assert engine.memory() == NEED
+    ((spec, weights, dev),) = needs
+    assert spec == template.spec() and weights is template.weights
+    assert dev == torch.device("cuda", 0)
+    assert template.segment().workspace_bytes() == NEED and len(needs) == 1
+
+
+def test_memory_budget_refuses_before_any_instance(streams, device, monkeypatch):
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    built = []
+    with pytest.raises(eng.MemoryBudgetExceeded, match="1024 bytes per rank"):
+        _engine(_v4_cpu_template(), built, memory_budget=NEED.total - 1)
+    assert built == []
+    engine = _engine(_v4_cpu_template(), built, memory_budget=NEED.total)
+    assert len(built) == 1 and engine.memory() == NEED
+
+
+@pytest.fixture
+def dry_device(monkeypatch):
+    """`instance_need`'s device: a gfx950 MI355X with 256 CUs."""
+    properties = types.SimpleNamespace(
+        multi_processor_count=256, name="AMD Instinct MI355X"
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: properties)
+    monkeypatch.setattr(seg_mod, "get_gfx_runtime", lambda: "gfx950")
+    return torch.device("cuda", 0)
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_instance_need_counts_what_the_constructor_holds(dry_device, strided):
+    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+
+    seen = {}
+
+    def ctor(**kw):
+        dev = kw["w1"].device
+        seen.update(kw, fake=type(kw["w1"]).__name__, strided=kw["w1"].stride())
+        buf = torch.empty((10, 3), dtype=torch.float32, device=dev)
+        torch.empty(1 << 20, device=dev)  # freed: not held
+        return types.SimpleNamespace(
+            sym=[
+                op.mori_shmem_create_tensor((100,), torch.int32),
+                op._zeroed_sym((8,), torch.int64),
+            ],
+            buf=buf,
+            view=buf[:5],
+            inner=types.SimpleNamespace(
+                tables={"x": buf, "y": torch.empty(7, dtype=torch.uint8, device=dev)}
+            ),
+            w1=kw["w1"].contiguous(),
+            w2=kw["w2"],
+        )
+
+    w1 = torch.zeros(6, 4, dtype=torch.uint8)
+    weights = eng.MoeWeights(
+        w1.t() if strided else w1.t().contiguous(),
+        torch.zeros(5, dtype=torch.uint8),
+        torch.zeros(3, dtype=torch.uint8),
+        torch.zeros(2, dtype=torch.uint8),
+    )
+    spec = seg_mod.MegaV2Spec(8, 7168, 3072, 384, 6, "a8w4", 1024)
+    with mock.patch.object(
+        seg_mod, "_mega", lambda: types.SimpleNamespace(MegaMoEV2=ctor)
+    ):
+        need = seg_mod.instance_need(spec, weights, dry_device)
+    assert need == MemoryNeed(device=120 + 7 + 24 * strided, symmetric=400 + 64)
+    assert seen["fake"] == "FakeTensor" and seen["strided"] == weights.w1.stride()
+    assert seen["rank"] == 0 and seen["max_tok_per_rank"] == 1024
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_gfx() != "gfx950",
+    reason="the constructor's dry run as on gfx950",
+)
+def test_instance_need_of_the_constructor():
+    device = torch.device("cuda", torch.cuda.current_device())
+    routed = seg_mod.MegaV2Spec(
+        8, 7168, 3072, 384, 6, "a8w4", 1024, swiglu_limit=10.0, routed=True
+    )
+    staged = dataclasses.replace(routed, routed=False)
+    fixed = dataclasses.replace(staged, max_tok_per_rank=128)
+    weights = _meta_weights(48)
+    needs = {
+        name: seg_mod.instance_need(spec, weights, device)
+        for name, spec in (("routed", routed), ("staged", staged), ("fixed", fixed))
+    }
+    assert all(n.device > 0 and n.symmetric > 0 for n in needs.values())
+    assert needs["routed"].symmetric > needs["staged"].symmetric
+    assert needs["routed"].device > needs["staged"].device
+    assert needs["staged"].total > needs["fixed"].total
+    w2 = weights.w2
+    strided = torch.empty(
+        (w2.shape[0], w2.shape[2], w2.shape[1]), dtype=w2.dtype, device="meta"
+    ).transpose(1, 2)
+    copy = seg_mod.instance_need(
+        staged, dataclasses.replace(weights, w2=strided), device
+    )
+    assert copy.symmetric == needs["staged"].symmetric
+    assert copy.device == needs["staged"].device + w2.numel() * w2.element_size()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Triton)")
