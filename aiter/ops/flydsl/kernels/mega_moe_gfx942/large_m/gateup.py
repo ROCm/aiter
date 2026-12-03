@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 from ..cvt import _abs_bits, _amax_floor
 from ..hw import _sched_fence
 from ..hw import _u as _uniform
-from ..mem import _rsrc_of, raw_store
+from ..mem import _rsrc_of, _store, raw_store
 from .kloop import (
     B_BASE,
     M_SLICES,
@@ -238,9 +238,8 @@ def gateup_task_emitter(
                     peak, fx.Int32(fx.gpu.shuffle_idx(peak, (lane ^ shift) & 63, 64))
                 )
             if lane < 16:
-                lds_view(
-                    lds, ROW_MAX_BASE + (m_rows[m_slice] + lane) * 4 + wave_n, 1
-                ).store(Vec.from_elements([peak], fx.Int32))
+                at = ROW_MAX_BASE + (m_rows[m_slice] + lane) * 4 + wave_n
+                _store(lds.ab.ptr, at, peak)
         rocdl.s_waitcnt(lgkmcnt=0)
         barrier()
         for m_slice in range_constexpr(M_SLICES):
@@ -263,9 +262,8 @@ def gateup_task_emitter(
                 low = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
                 word = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
                 # FP8 columns 4 g .. 4 g + 3 of the 16-column chunk (g = lane // 16).
-                lds_view(
-                    lds, lds_dwords(row, wave_n * gate_slices + gate) + lane // 16, 1
-                ).store(Vec.from_elements([word], fx.Int32))
+                at = lds_dwords(row, wave_n * gate_slices + gate) + lane // 16
+                lds.ab.ptr[at] = word
         rocdl.s_waitcnt(lgkmcnt=0)
         barrier()
         for part in range_constexpr(4):

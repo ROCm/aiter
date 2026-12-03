@@ -239,9 +239,7 @@ def down_task_emitter(
                 # Raw asm: FlyDSL 0.5.3 has no stable opaque value; without it the
                 # kernel has 125 more instructions (gfx942 compile-only probe).
                 reads = [
-                    Vec(lds_view(lds, read_base + 2 * i * TRANSPOSE_PITCH, 1).load())[
-                        0
-                    ].ir_value()
+                    lds.ab.ptr[read_base + 2 * i * TRANSPOSE_PITCH].ir_value()
                     for i in range_constexpr(8)
                 ]
                 copies = llvm.inline_asm(
