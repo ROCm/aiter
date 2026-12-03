@@ -1184,6 +1184,11 @@ def compile_moe_bs_gemm_8w(
                 ctx["a"](1, a_next1, kk)
                 if const_expr(k == 0):
                     store_prev(0)
+                # The b0 reads complete before the barrier: s_barrier does not
+                # wait for them, and the leading group refills b_cur0 two
+                # barriers later, which the lagging group's next barrier pairs
+                # (a rocjitsu-reported WAR; free here, see run_tile_stream_s1).
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
                 rocdl.s_barrier()
                 # The next tile's scales go to the other parity's slot, which
                 # the previous tile finished reading tiles ago.
@@ -1421,6 +1426,11 @@ def compile_moe_bs_gemm_8w(
                     ids_dma(next_tile, 1 - parity)
                 ctx, kk = src(k + 1)
                 ctx["a"](1, a_next1, kk)
+                # As in run_tile_stream: the b0 reads complete before the
+                # barrier, ahead of the leading group's b_cur0 refill (stage 1
+                # +0.5% at T = 4096, +3% at T = 16384; moving the refill after
+                # the next barrier instead cost the same here and 2.5% in stage 2).
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
                 rocdl.s_barrier()
                 # The next tile's scales go to the other parity's slot, which
                 # the previous tile finished reading tiles ago.
