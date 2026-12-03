@@ -871,4 +871,10 @@ def compile_mxfp8_gemm_8w(
             },
         ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
 
+    # New LLVM (FlyDSL >= 0.5.5) spills the 8-wave main loop at 256 VGPR / 0 AGPR
+    # (waves_per_eu=2, 512 threads); reverse local assignment removes the spills.
+    launch_gemm.compile_hints = {
+        "llvm_options": {"greedy-reverse-local-assignment": True},
+    }
+
     return launch_gemm
