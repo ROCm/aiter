@@ -119,6 +119,10 @@ ENTRY_FUNCTIONS = {
     "fhmoe": ("aiter.fhmoe", "fhmoe_"),
 }
 
+# The other `paths.ENTRIES`, decided afresh on every call: a `comm_fused` call passes
+# the `_fused_moe_impl` arguments as one `moe_args` value, which no class projects.
+UNCACHED_ENTRIES = frozenset({"comm_fused"})
+
 # Where `route_to_v2` leaves `(mode, signature, Entry)` in the call for
 # `LocalDispatch.run`; the signature and the entry are None where the call is not cached.
 SIGNATURE = "_moev2_call_signature"
@@ -206,6 +210,8 @@ _lock = threading.Lock()
 
 
 def _projection(entry):
+    if entry in UNCACHED_ENTRIES:
+        return None
     try:
         return _projections[entry]
     except KeyError:

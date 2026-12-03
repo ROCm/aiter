@@ -4,7 +4,8 @@
 
 The CPU test compares dispatch plans and log lines on every snapshot key a v2 path
 claims. The GPU test runs tests/moe_dispatch/gpu_differential.py for each registered
-path: same kernels on the same inputs, same outputs and log lines as legacy. It runs
+path: same kernels on the same inputs, same outputs and log lines as legacy (for
+`comm_fused`, the TP8 tests/moe_dispatch/comm_fused_differential.py, on 8 GPUs). It runs
 only with AITER_MOEV2_GPU_DIFFERENTIAL=1, so CI (which runs this file) skips it.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
@@ -628,6 +629,8 @@ def test_outputs_match_legacy(path_name):
         pytest.skip("needs a GPU")
     if not _path_supports_device(path_name):
         pytest.skip(f"{path_name} does not support this GPU architecture")
+    if path_name == "comm_fused" and torch.cuda.device_count() < 8:
+        pytest.skip("the comm_fused differential runs TP8: needs 8 GPUs")
     proc = subprocess.run(
         [
             sys.executable,
