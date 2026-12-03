@@ -247,6 +247,33 @@ levels:
    ladder for each arch, link type and world size: `ONESHOT_LADDER`,
    `MESH_ST_LADDER`, `RING_ST_LADDER` and `HIER_ST_LADDER`.
 
+### Inbox memory of the plain all-reduce
+
+`QuickAllReduce` builds one engine for each ladder rung that a payload of the
+algorithm's policy window can select, plus that rung's ST=1 fallback where a
+payload of the window has fewer tiles than the rung's super-tile. A rung
+outside the window is not built (`FlyQuickAllReduce(payload_range=...)`).
+
+Each engine keeps its IPC inbox until the backend closes, so this memory is
+not available to the model or the KV cache. The backend logs the total at
+startup, and `inbox_bytes` reports it. On gfx950 with the shipped ladders, for
+each GPU:
+
+| Link | TP | Schedules | Inbox |
+|---|---|---|--:|
+| xGMI | 2 | mesh | 128 MiB |
+| xGMI | 4 | mesh | 223 MiB |
+| xGMI | 8 | mesh | 35 MiB |
+| PCIe | 2 | mesh | 29 MiB |
+| PCIe | 4 | mesh, ring | 164 MiB |
+| PCIe | 8, no split | mesh, ring | 168 MiB |
+| PCIe | 8, two socket groups | mesh, hier | 528 MiB |
+
+On the split PCIe TP8 host, `hier` holds 519 MiB of the total: 408 MiB for
+the ST=16 rung and 111 MiB for the ST=8 rung. An inbox grows with the
+super-tile and the grid of its rung, and these two rungs have the largest of
+both.
+
 ## Fused all-reduce + RMSNorm
 
 The three kernels can also run with a residual add and an RMSNorm fused into

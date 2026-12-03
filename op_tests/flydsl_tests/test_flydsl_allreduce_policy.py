@@ -1877,6 +1877,126 @@ def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
         assert loads.call_count == (1 if not want else 2)
 
 
+def _build_plain_engines(link, world_size, *, cu_count, split, windowed):
+    """``{algorithm: FlyQuickAllReduce}`` as ``FlyDSLQuickAllReduce`` builds
+    them on gfx950, with the IPC setup and the device stubbed out: the real
+    ladders, grid clamps and kernel specs, and so the real inbox sizes."""
+    import contextlib
+
+    import torch
+
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    class Engine:
+        def __init__(self, *, spec, **_):
+            self.spec, self.grid = spec, spec["grid"]
+            self.buf_bytes = spec["flags_bytes"] + spec["data_bytes"]
+            self.block, self.super_tile = spec["block"], spec["super_tile"]
+            self.lds_bytes = self.tile_bytes = self.tile_fp16 = None
+            self.rank_tile_bytes = self.wire_tile_bytes = None
+
+        def close(self):
+            pass
+
+    half = world_size // 2
+    groups = (tuple(range(half)), tuple(range(half, world_size)))
+    policy = P.family_policy(
+        arch="gfx950", link=link, world_size=world_size
+    ).with_topology(hierarchical=split)
+    props = SimpleNamespace(multi_processor_count=cu_count)
+    engines = {}
+    with contextlib.ExitStack() as stack:
+        for name, stub in (
+            ("_StEngine", Engine),
+            ("_validate_ipc_process_group", lambda *a, **k: None),
+            ("require_arch", lambda **k: "gfx950"),
+            ("_cuda_index", lambda *a, **k: 0),
+            ("_check_inbox_agrees", lambda *a: None),
+        ):
+            stack.enter_context(mock.patch.object(QA, name, stub))
+        stack.enter_context(mock.patch.object(QA.dist, "all_reduce"))
+        stack.enter_context(
+            mock.patch.object(torch.cuda, "get_device_properties", lambda i: props)
+        )
+        stack.enter_context(
+            mock.patch.object(torch.cuda, "device", lambda i: contextlib.nullcontext())
+        )
+        for alg in policy.algorithms(quantized=True):
+            if alg == P.AllReduceAlgorithm.OneShot:
+                continue
+            kw = {}
+            if windowed:
+                kw["payload_range"] = policy.window(
+                    alg, quantized=True
+                ).inclusive_range()
+            if alg == P.AllReduceAlgorithm.TwoShotHierarchical:
+                kw["groups"] = groups
+            engines[alg] = QA.FlyQuickAllReduce(
+                group=None,
+                device=None,
+                rank=0,
+                world_size=world_size,
+                algorithm=alg.value,
+                min_bytes=0,
+                link=link,
+                **kw,
+            )
+    return policy, engines
+
+
+def test_quick_allreduce_builds_only_the_engines_its_window_selects():
+    """On a split gfx950/PCIe TP8 host ``hier`` starts at 28 MiB, far above a
+    super-tile of tiles, so its ST=1 fallbacks can never run, and the mesh
+    ends there, below its top rung. With the policy window as its
+    ``payload_range`` an engine holds no inbox for either."""
+    Hier, Mesh = (
+        P.AllReduceAlgorithm.TwoShotHierarchical,
+        P.AllReduceAlgorithm.TwoShotMesh,
+    )
+    _, full = _build_plain_engines("pcie", 8, cu_count=128, split=True, windowed=False)
+    policy, cut = _build_plain_engines(
+        "pcie", 8, cu_count=128, split=True, windowed=True
+    )
+
+    assert {key[0] for key in full[Hier]._by_cfg} == {1, 8, 16}
+    assert {key[0] for key in cut[Hier]._by_cfg} == {8, 16}
+    assert len(cut[Mesh]._by_cfg) < len(full[Mesh]._by_cfg)
+    for alg, eng in cut.items():
+        assert set(eng._by_cfg) < set(full[alg]._by_cfg), alg
+        assert eng.inbox_bytes < full[alg].inbox_bytes, alg
+        # Every payload of the window finds its engine, and those are all of
+        # them: nothing is built that the window cannot select.
+        lo, hi = policy.window(alg, quantized=True).inclusive_range()
+        assert eng.cfgs_for(lo, hi) == list(eng._by_cfg), alg
+        # A wider request is cut to the window rather than failing.
+        assert eng.cfgs_for(0, P.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
+        for e in (eng, full[alg]):
+            e._by_cfg = {}
+
+
+@pytest.mark.parametrize("link", ["xgmi", "pcie"])
+@pytest.mark.parametrize("world_size", WORLDS)
+def test_quick_allreduce_window_keeps_every_engine_a_payload_can_select(
+    link, world_size
+):
+    """The window never drops an engine one of its payloads selects: on every
+    gfx950 platform the windowed build holds every key the full build picks
+    over the window, the ST=1 fallbacks of small payloads included."""
+    cu_count = 256 if link == "xgmi" else 128
+    _, full = _build_plain_engines(
+        link, world_size, cu_count=cu_count, split=False, windowed=False
+    )
+    policy, cut = _build_plain_engines(
+        link, world_size, cu_count=cu_count, split=False, windowed=True
+    )
+    for alg, eng in cut.items():
+        lo, hi = policy.window(alg, quantized=True).inclusive_range()
+        assert set(full[alg].cfgs_for(lo, hi)) <= set(eng._by_cfg), alg
+        assert eng.cfgs_for(lo, hi) == full[alg].cfgs_for(lo, hi), alg
+        for e in (eng, full[alg]):
+            e._by_cfg = {}
+
+
 @pytest.mark.parametrize(
     "text, want",
     [

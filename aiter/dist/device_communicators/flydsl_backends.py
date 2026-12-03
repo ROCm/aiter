@@ -327,8 +327,10 @@ class FlyDSLQuickAllReduce:
         ok = True
         try:
             for alg in algorithms:
-                # The policy window is the floor here, not the engine's own.
+                # The policy window is the floor here, not the engine's own,
+                # and the engine builds only what the window routes to it.
                 hier = alg == fly_policy.AllReduceAlgorithm.TwoShotHierarchical
+                window = policy.window(alg, quantized=True).inclusive_range()
                 self.engines[alg] = FlyQuickAllReduce(
                     group=group,
                     device=device,
@@ -339,12 +341,11 @@ class FlyDSLQuickAllReduce:
                     ag_codec=ag_codec,
                     min_bytes=0,
                     link=link,
+                    payload_range=window,
                     **({"groups": groups} if hier else {}),
                 )
-            preload_fly_engines(
-                (eng, policy.window(alg, quantized=True).inclusive_range())
-                for alg, eng in self.engines.items()
-            )
+            # Every engine built is one its window selects.
+            preload_fly_engines((eng, None) for eng in self.engines.values())
         except Exception:
             logger.warning(
                 "%s disabled: engine construction or warmup failed.",

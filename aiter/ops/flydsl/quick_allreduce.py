@@ -471,6 +471,12 @@ class FlyQuickAllReduce:
     the packet words themselves against a sentinel (see
     ``allreduce_policy.HANDSHAKES``). ``None`` (default) takes the ladder's
     (``TwoShotRung.handshake``); a value replaces it on every rung.
+
+    ``payload_range=(lo, hi)`` is the payload bytes (inclusive) the caller
+    routes to this object, a dispatcher's policy window. Only the engines
+    those payloads select are built, so a rung outside the window holds no
+    inbox, and ``allreduce`` refuses a payload outside it. ``None`` (default)
+    builds every rung of the ladder and its ST=1 fallback.
     """
 
     def __init__(
@@ -492,6 +498,7 @@ class FlyQuickAllReduce:
         groups=None,
         local_rs: str | None = None,
         local_ag: str | None = None,
+        payload_range: tuple[int, int] | None = None,
     ):
         check_world_size(world_size)
         if handshake is not None and handshake not in HANDSHAKES:
@@ -628,6 +635,9 @@ class FlyQuickAllReduce:
         # one -- under 128 either way. Seeding it with the 1216 default instead
         # built a 194 MiB inbox to launch at most 32 blocks into, and did it on
         # every object ever constructed.
+        #
+        # With a ``payload_range`` only the engines its payloads select are
+        # built (``_routed_keys``).
         caps = {}
         rungs = {}
         for r in ladder:
@@ -637,6 +647,16 @@ class FlyQuickAllReduce:
             caps.setdefault(
                 (1, *tail), min(c for key, c in caps.items() if key[1:] == tail)
             )
+        self._payload_range = None
+        if payload_range is not None:
+            lo, hi = (int(v) for v in payload_range)
+            self._payload_range = (lo, hi)
+            routed = self._routed_keys(ladder, lo, hi)
+            caps = {key: cap for key, cap in caps.items() if key in routed}
+            if not caps:
+                raise ValueError(
+                    f"payload_range {lo}..{hi} B holds no valid payload size"
+                )
         self._ladder = ladder
         self._by_cfg = {}
         try:
@@ -729,15 +749,16 @@ class FlyQuickAllReduce:
             self.close()
             raise
 
-        # The first rung's shape, reported as this object's own; on a
+        # The first built rung's shape, reported as this object's own; on a
         # hierarchical engine its codecs and local schedules too.
-        self.super_tile, self.block = ladder[0].super_tile, ladder[0].block
-        primary = self._by_cfg[ladder[0].engine_key]
+        first = next(r for r in ladder if r.engine_key in self._by_cfg)
+        self.super_tile, self.block = first.super_tile, first.block
+        primary = self._by_cfg[first.engine_key]
         if algo.hierarchical:
             self.rs_codec = primary.spec["rs_codec"]
             self.x_codec = primary.spec["x_codec"]
             self.ag_codec = primary.spec["ag_codec"]
-            self.local_rs, self.local_ag = ladder[0].local_rs, ladder[0].local_ag
+            self.local_rs, self.local_ag = first.local_rs, first.local_ag
         self.buf_bytes = primary.buf_bytes
         self.lds_bytes = primary.lds_bytes
         self.tile_bytes = primary.tile_bytes
@@ -757,6 +778,27 @@ class FlyQuickAllReduce:
         once is the realistic way to exhaust a device.
         """
         return sum(eng.buf_bytes for eng in self._by_cfg.values())
+
+    def _routed_keys(self, ladder, lo: int, hi: int) -> set:
+        """The engine keys ``_pick_cfg`` can return for a payload of
+        ``lo..hi`` bytes (inclusive), before any engine is built.
+
+        A rung's ST=1 fallback counts only if some payload in the range has
+        too few tiles for the rung's super-tile. Without publish batching
+        ``_pick_cfg`` compares the tiles with the engine's grid, which is
+        not agreed on yet; the rung's ``grid_cap`` bounds it from above, so
+        the fallback is kept wherever it could be taken.
+        """
+        keys = set()
+        for nbytes in payload_probes([r.min_bytes for r in ladder], lo, hi):
+            rung = select_rung(ladder, nbytes)
+            keys.add(rung.engine_key)
+            if rung.super_tile == 1:
+                continue
+            enough = rung.super_tile if self._batch_publishes else rung.grid_cap + 1
+            if self._num_tiles(nbytes, rung.block) < enough:
+                keys.add((1, *rung.engine_key[1:]))
+        return keys
 
     def _ladder_cfg(self, live_bytes: int) -> tuple:
         """The engine key the ladder assigns to *live_bytes*
@@ -920,6 +962,9 @@ class FlyQuickAllReduce:
     def cfgs_for(self, lo: int, hi: int) -> list[tuple]:
         """``_by_cfg`` keys a payload of ``lo..hi`` bytes (inclusive) can
         select, in build order."""
+        if self._payload_range is not None:
+            lo = max(lo, self._payload_range[0])
+            hi = min(hi, self._payload_range[1])
         floors = [rung.min_bytes for rung in self._ladder]
         picked = {self._pick_cfg(n)[0] for n in payload_probes(floors, lo, hi)}
         return [key for key in self._by_cfg if key in picked]
@@ -1017,6 +1062,14 @@ class FlyQuickAllReduce:
                 "the bottleneck, and charges ~36 dB of SQNR for them. Route "
                 "small messages to an exact all-reduce, or pass min_bytes=0 "
                 "to override."
+            )
+        if self._payload_range is not None and not (
+            self._payload_range[0] <= live_bytes <= self._payload_range[1]
+        ):
+            raise ValueError(
+                f"FlyQuickAllReduce.allreduce got a {live_bytes} B payload, "
+                f"outside the payload_range {self._payload_range} its engines "
+                "were built for"
             )
         cfg, _num_tiles = self._pick_cfg(live_bytes)
         self._launch_eng(
