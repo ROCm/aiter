@@ -45,10 +45,6 @@ def lds_dwords(row, column):
     return row * (TILE_K // 4) + ((row ^ column) & 7) * 4
 
 
-def lds_view(lds, dwords, count=4):
-    return fx.make_view(lds.ab.ptr + dwords, fx.make_layout(count, 1))
-
-
 def acc_index(m_slice, n_slice):
     return m_slice * N_SLICES + n_slice
 
@@ -139,10 +135,12 @@ def k_loop(
     b_write, a_write, a_read, b_read = addresses
 
     def read_a_slice(j, half_k):
-        return lds_view(lds, a_read[j % 2][half_k] + j // 2 * PACKET_DWORDS).load()
+        at = a_read[j % 2][half_k] + j // 2 * PACKET_DWORDS
+        return (lds.ab.ptr + at).load(T.i32x4)
 
     def read_b_slice(n_slice, half_k):
-        return lds_view(lds, b_read[half_k] + (B_BASE + n_slice * PACKET_DWORDS)).load()
+        at = b_read[half_k] + (B_BASE + n_slice * PACKET_DWORDS)
+        return (lds.ab.ptr + at).load(T.i32x4)
 
     def load_a(k_block, packet):
         return Vec(raw_load(T.i32x4, a_rsrc, a_offsets[packet], k_block * TILE_K))
@@ -183,13 +181,13 @@ def k_loop(
         h_stage[None, slot].store(load_b(k_block, packet))
 
     def write_s(packet):
-        lds_view(lds, a_write + packet * PACKET_DWORDS).store(
-            s_stage[None, packet].load()
-        )
+        at = a_write + packet * PACKET_DWORDS
+        (lds.ab.ptr + at).store(s_stage[None, packet].load())
 
     def write_h(packet, value, k_parity=0):
         """k_parity: the K block's parity (with the group's, picks the scale byte)."""
-        lds_view(lds, b_write + (B_BASE + packet * PACKET_DWORDS)).store(
+        at = b_write + (B_BASE + packet * PACKET_DWORDS)
+        (lds.ab.ptr + at).store(
             decode_fd2(value, (k_parity * 2 + b_parity[packet]) * 0x01010101)
         )
 

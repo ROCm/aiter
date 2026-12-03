@@ -174,12 +174,12 @@ def mega_kernel(
                                 taken, fx.Int32(-1)
                             )
                         tries = tries + 1
-                _store(lds.ab.ptr, 0, cand)
-                _store(lds.ab.ptr, 1, got)
+                _store(lds.ab, 0, cand)
+                _store(lds.ab, 1, got)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
-            queue = _uniform(lds.ab.ptr[0])
-            ticket = _uniform(lds.ab.ptr[1])
+            queue = _uniform(lds.ab[0])
+            ticket = _uniform(lds.ab[1])
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
             return queue, ticket
@@ -245,7 +245,7 @@ def mega_kernel(
                 span = (span > 0).select(span, fx.Int32(1))
                 chunks = (num_routes + (span - 1)) // span
             if wave == 0:
-                _store(lds.ab.ptr, 2, 0)
+                _store(lds.ab, 2, 0)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
 

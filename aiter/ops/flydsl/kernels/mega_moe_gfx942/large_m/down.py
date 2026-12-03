@@ -29,7 +29,6 @@ from .kloop import (
     acc_index,
     k_loop,
     lds_addresses,
-    lds_view,
     slice_rows,
     sorted_ids,
     threads,
@@ -229,7 +228,7 @@ def down_task_emitter(
                 )
             for c in range_constexpr(col_groups):
                 for n_local in range_constexpr(4):
-                    lds_view(lds, write_base + n_local * 8, 2).store(
+                    (lds.ab.ptr + (write_base + n_local * 8)).store(
                         Vec.from_elements(
                             weighted_words(j, c * 4 + n_local, weights[j]), fx.Int32
                         )
@@ -239,7 +238,7 @@ def down_task_emitter(
                 # Raw asm: FlyDSL 0.5.3 has no stable opaque value; without it the
                 # kernel has 125 more instructions (gfx942 compile-only probe).
                 reads = [
-                    lds.ab.ptr[read_base + 2 * i * TRANSPOSE_PITCH].ir_value()
+                    lds.ab[read_base + 2 * i * TRANSPOSE_PITCH].ir_value()
                     for i in range_constexpr(8)
                 ]
                 copies = llvm.inline_asm(

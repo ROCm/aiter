@@ -32,7 +32,6 @@ from .kloop import (
     k_loop,
     lds_addresses,
     lds_dwords,
-    lds_view,
     slice_rows,
     sorted_ids,
     threads,
@@ -207,7 +206,8 @@ def gateup_task_emitter(
 
         def row_max(row):
             """The row's amax bits: the max of the column waves' partials."""
-            partial = Vec(lds_view(lds, ROW_MAX_BASE + row * 4, col_waves).load())
+            at = ROW_MAX_BASE + row * 4
+            partial = Vec((lds.ab.ptr + at).load(T.vec(col_waves, T.i32)))
             peak = fx.Int32(partial[0])
             for wave_col in range_constexpr(1, col_waves):
                 peak = fx.max(peak, fx.Int32(partial[wave_col]))
@@ -239,7 +239,7 @@ def gateup_task_emitter(
                 )
             if lane < 16:
                 at = ROW_MAX_BASE + (m_rows[m_slice] + lane) * 4 + wave_n
-                _store(lds.ab.ptr, at, peak)
+                _store(lds.ab, at, peak)
         rocdl.s_waitcnt(lgkmcnt=0)
         barrier()
         for m_slice in range_constexpr(M_SLICES):
@@ -263,13 +263,15 @@ def gateup_task_emitter(
                 word = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
                 # FP8 columns 4 g .. 4 g + 3 of the 16-column chunk (g = lane // 16).
                 at = lds_dwords(row, wave_n * gate_slices + gate) + lane // 16
-                lds.ab.ptr[at] = word
+                lds.ab[at] = word
         rocdl.s_waitcnt(lgkmcnt=0)
         barrier()
         for part in range_constexpr(4):
             out_row = part * 64 + tid // 8
             raw_store(
-                Vec(lds_view(lds, lds_dwords(out_row, tid % 8)).load()).ir_value(),
+                Vec(
+                    (lds.ab.ptr + lds_dwords(out_row, tid % 8)).load(T.i32x4)
+                ).ir_value(),
                 fp8_rsrc,
                 (out_row if wide else block * SORT_BLOCK_M + out_row) * I
                 + n_tile * TILE_N
