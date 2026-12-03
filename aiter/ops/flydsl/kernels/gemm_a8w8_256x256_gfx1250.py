@@ -134,11 +134,6 @@ _PGL_MSB = (
 )
 
 
-def _pgl_msb_imm(latch):
-    nib = lambda d, s0, s1, s2: s0 | s1 << 2 | s2 << 4 | d << 6  # noqa: E731
-    return nib(*latch[1]) << 8 | nib(*latch[0])
-
-
 @flyc.jit
 def launch_gemm_a8w8_256x256(
     arg_c: fx.Pointer,
@@ -2039,7 +2034,7 @@ def launch_gemm_a8w8_256x256(
             author's waits, barriers and MSB switches in source order, pinned
             registers, and the TDM descriptor advanced in place (K-mux)."""
             # Needs an LLVM with exact regions (sandbox branch exact-asm).
-            from flydsl.expr.rocdl.exact_region import exact_region
+            from flydsl.expr.rocdl.exact_region import exact_region, set_bank
 
             par = wave_c % 2
             lead, foll = ("b", "a") if const_expr(par == 0) else ("a", "b")
@@ -2221,11 +2216,8 @@ def launch_gemm_a8w8_256x256(
             def beat(step):
                 mode = [None]
 
-                def set_msb(latch):
-                    imm = _pgl_msb_imm(latch)
-                    llvm_dialect.inline_asm(
-                        None, [], f"s_set_vgpr_msb {imm:#x}", "", has_side_effects=True
-                    )
+                def set_msb(latch):  # latch = (curbank, prebank)
+                    set_bank(curbank=latch[0], prebank=latch[1])
                     mode[0] = latch[0]
 
                 def addr(name, stage):  # the copy that the current src0 bank reaches
