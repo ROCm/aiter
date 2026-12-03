@@ -26,6 +26,7 @@ import functools
 
 import torch
 
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .kernels.gdn_decode_fused import create_gdn_decode_fused_kernel
 from .kernels.gdn_verify_fused import create_gdn_verify_fused_kernel
 from .kernels.tensor_shim import _run_compiled
@@ -46,44 +47,47 @@ _QWEN38_HEADS = ((16, 48), (8, 24), (4, 12))
 # Verify keeps every step's conv output in LDS (2 KiB per draft token); 8 tokens,
 # 16 KiB, is the most it is tested for.
 _MAX_DRAFT_TOKENS = 8
-_COUNTERS: dict = {}
-# Counter buffers replaced by a larger one stay alive: a CUDA graph captured
-# earlier still launches with the old buffer's address.
-_RETIRED_COUNTERS: list = []
 
 
-def _arrival_counter(device, n: int) -> torch.Tensor:
+@capture_scoped_cache
+def _arrival_counter_keyed(
+    device: torch.device, stream_id: int, size: int
+) -> torch.Tensor:
+    with persistent_alloc(device):
+        return torch.zeros(size, dtype=torch.int32, device=device)
+
+
+def _arrival_counter(device: torch.device, n: int) -> torch.Tensor:
     """Zero-initialised per-(request, k-head) counters; the kernel resets what it uses.
 
-    One buffer per device: launches on one device must not overlap on two streams.
+    One buffer per (device, stream, graph capture, power-of-two size), as the other
+    aiter semaphores (``capture_scoped_cache``): launches on two streams do not share
+    counters, and a buffer first built inside a capture is that graph's own.
     """
-    buf = _COUNTERS.get(str(device))
-    if buf is None or buf.numel() < n:
-        # A zero-fill recorded during graph capture would not run before other graphs
-        # use the buffer, so it must be created eagerly (warm-up runs before capture).
-        assert (
-            not torch.cuda.is_current_stream_capturing()
-        ), "GDN decode arrival counter must be allocated before CUDA graph capture"
-        # grow to the next power of two (at least 2x): the buffers kept alive for
-        # captured graphs then add up to less than the newest one
-        size = 1 << 16
-        while size < n:
-            size *= 2
-        if buf is not None:
-            size = max(size, 2 * buf.numel())
-            _RETIRED_COUNTERS.append(buf)
-        buf = torch.zeros(size, dtype=torch.int32, device=device)
-        _COUNTERS[str(device)] = buf
-    return buf
+    size = 1 << 16
+    while size < n:
+        size *= 2
+    stream = torch.cuda.current_stream(device)
+    return _arrival_counter_keyed(device, stream.cuda_stream, size)
+
+
+def _check(ok: bool, msg: str):
+    # Raised, not asserted: python -O strips an assert, and these checks keep the
+    # kernels from reading or writing out of bounds.
+    if not ok:
+        raise ValueError(f"FlyDSL GDN decode/verify: {msg}")
 
 
 def _dt(t: torch.Tensor) -> str:
-    assert t.dtype in (torch.bfloat16, torch.float32)
+    _check(t.dtype in (torch.bfloat16, torch.float32), f"dt_bias dtype {t.dtype}")
     return "bf16" if t.dtype == torch.bfloat16 else "f32"
 
 
-def _check_index(t: torch.Tensor):
-    assert t.dtype == torch.int32 and t.dim() == 1 and t.stride(0) == 1
+def _check_index(t: torch.Tensor, name: str):
+    _check(
+        t.dtype == torch.int32 and t.dim() == 1 and t.stride(0) == 1,
+        f"{name} must be a dense 1-D int32 tensor, got {t.dtype} {tuple(t.shape)}",
+    )
 
 
 @functools.cache
@@ -156,10 +160,10 @@ def _check_devices(name: str, device: torch.device, **tensors):
             raise ValueError(f"{name}: {arg} is on {t.device}, expected {device}")
 
 
-def _require_supported(name: str, *probe_args):
+def _require_supported(name: str, *probe_args, qkvz_layout: str):
     # The ops re-run the probe, so nothing reaches the kernels off gfx942 or off the
     # Qwen3.8 shapes even when a caller skips gdn_fused_decode_supported().
-    if not gdn_fused_decode_supported(*probe_args):
+    if not gdn_fused_decode_supported(*probe_args, qkvz_layout=qkvz_layout):
         raise ValueError(
             f"{name}: unsupported arch or tensors (gfx942 and the Qwen3.8 shapes "
             "only); gate on gdn_fused_decode_supported()"
@@ -167,17 +171,32 @@ def _require_supported(name: str, *probe_args):
 
 
 def _check_params(A_log: torch.Tensor, dt_bias: torch.Tensor, H: int, HV: int):
-    assert A_log.dtype == torch.float32 and A_log.is_contiguous()
-    assert dt_bias.is_contiguous() and A_log.numel() == dt_bias.numel() == HV
-    assert H > 0 and HV % H == 0
+    _check(
+        A_log.dtype == torch.float32 and A_log.is_contiguous(),
+        "A_log.dtype == torch.float32 and A_log.is_contiguous()",
+    )
+    _check(
+        dt_bias.is_contiguous() and A_log.numel() == dt_bias.numel() == HV,
+        "dt_bias.is_contiguous() and A_log.numel() == dt_bias.numel() == HV",
+    )
+    _check(H > 0 and HV % H == 0, "H > 0 and HV % H == 0")
 
 
 def _check_state(initial_state: torch.Tensor, scale: float):
-    assert initial_state.dim() == 4, "SSM state pool must be [slots, HV, V, K]"
+    _check(initial_state.dim() == 4, "SSM state pool must be [slots, HV, V, K]")
     HV, V, K = initial_state.shape[-3:]
-    assert K == V == 128 and abs(scale - K**-0.5) < 1e-12
-    assert initial_state.dtype == torch.float32 and initial_state.stride(-1) == 1
-    assert initial_state.stride(-2) == K and initial_state.stride(-3) == V * K
+    _check(
+        K == V == 128 and abs(scale - K**-0.5) < 1e-12,
+        "K == V == 128 and abs(scale - K**-0.5) < 1e-12",
+    )
+    _check(
+        initial_state.dtype == torch.float32 and initial_state.stride(-1) == 1,
+        "initial_state.dtype == torch.float32 and initial_state.stride(-1) == 1",
+    )
+    _check(
+        initial_state.stride(-2) == K and initial_state.stride(-3) == V * K,
+        "initial_state.stride(-2) == K and initial_state.stride(-3) == V * K",
+    )
     return HV, V, K
 
 
@@ -190,13 +209,16 @@ def gdn_fused_decode_supported(
     dt_bias: torch.Tensor,
     ssm_states: torch.Tensor,
     num_k_heads: int,
-    qkvz_layout: str = "flat",
+    *,
+    qkvz_layout: str,
 ) -> bool:
     """True when the fused decode / verify kernels can serve these tensors.
 
     Requires gfx942, the Qwen3.8 per-rank head counts (``num_k_heads``, ``HV``) in
     ``(16, 48), (8, 24), (4, 12)`` (TP1/2/4), the flat ``[q|k|v|z]`` in_proj
-    layout (``qkvz_layout="flat"``; the interleaved Qwen3-Next layout returns False),
+    layout (``qkvz_layout="flat"``, required: the gfx950 ``fused_gdn_decode_qkvz``
+    defaults to "interleaved", so neither side may be left to a default; the
+    interleaved Qwen3-Next layout returns False),
     bf16 activations and conv cache, width-4 conv weights, fp32 ``A_log``, an fp32 SSM
     pool ``[slots, HV, 128, 128]`` with contiguous heads and 128-wide heads, a conv
     state pool with at least ``conv_dim`` channels, as many ``ba`` rows as ``qkvz``
@@ -275,19 +297,32 @@ def fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
     num_k_heads: int,
     z_out: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
-    qkvz_layout: str = "flat",
+    *,
+    qkvz_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``ssm_state_indices`` indexes both the SSM and the conv state pools (-1 = pad)."""
-    assert use_qk_l2norm_in_kernel, "the FlyDSL kernel always L2-normalises q and k"
+    _check(use_qk_l2norm_in_kernel, "the FlyDSL kernel always L2-normalises q and k")
     _check_layout(qkvz_layout)
     B = projected_qkvz.shape[0]
     HV, V, K = _check_state(initial_state, scale)
     H = num_k_heads
-    assert projected_qkvz.dim() == projected_ba.dim() == 2
-    assert projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1
-    assert projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V
-    assert projected_ba.shape[1] >= 2 * HV
-    assert projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16
+    _check(
+        projected_qkvz.dim() == projected_ba.dim() == 2,
+        "projected_qkvz.dim() == projected_ba.dim() == 2",
+    )
+    _check(
+        projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1,
+        "projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1",
+    )
+    _check(
+        projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V,
+        "projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V",
+    )
+    _check(projected_ba.shape[1] >= 2 * HV, "projected_ba.shape[1] >= 2 * HV")
+    _check(
+        projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16,
+        "projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16",
+    )
     _check_heads(H, HV)
     _require_supported(
         "fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl",
@@ -299,20 +334,32 @@ def fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
         dt_bias,
         initial_state,
         H,
-        qkvz_layout,
+        qkvz_layout=qkvz_layout,
     )
     _check_params(A_log, dt_bias, H, HV)
-    assert conv_weights.is_contiguous() and conv_weights.shape[-1] == 4
-    assert conv_weights.dtype == torch.bfloat16
-    assert conv_states.dim() == 3 and conv_states.shape[-1] == 3
-    assert conv_states.dtype == torch.bfloat16
-    _check_index(ssm_state_indices)
-    assert ssm_state_indices.numel() >= B
+    _check(
+        conv_weights.is_contiguous() and conv_weights.shape[-1] == 4,
+        "conv_weights.is_contiguous() and conv_weights.shape[-1] == 4",
+    )
+    _check(conv_weights.dtype == torch.bfloat16, "conv_weights.dtype == torch.bfloat16")
+    _check(
+        conv_states.dim() == 3 and conv_states.shape[-1] == 3,
+        "conv_states.dim() == 3 and conv_states.shape[-1] == 3",
+    )
+    _check(conv_states.dtype == torch.bfloat16, "conv_states.dtype == torch.bfloat16")
+    _check_index(ssm_state_indices, "ssm_state_indices")
+    _check(ssm_state_indices.numel() >= B, "ssm_state_indices.numel() >= B")
     write_z = z_out is not None
-    assert out.is_contiguous() and out.numel() == B * HV * V
+    _check(
+        out.is_contiguous() and out.numel() == B * HV * V,
+        "out.is_contiguous() and out.numel() == B * HV * V",
+    )
     if write_z:
-        assert z_out.is_contiguous() and z_out.numel() == B * HV * V
-        assert z_out.dtype == torch.bfloat16
+        _check(
+            z_out.is_contiguous() and z_out.numel() == B * HV * V,
+            "z_out.is_contiguous() and z_out.numel() == B * HV * V",
+        )
+        _check(z_out.dtype == torch.bfloat16, "z_out.dtype == torch.bfloat16")
     device = projected_qkvz.device
     _check_devices(
         "fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl",
@@ -374,7 +421,8 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     num_k_heads: int,
     num_draft_tokens: int,
     z_out: torch.Tensor,
-    qkvz_layout: str = "flat",
+    *,
+    qkvz_layout: str,
 ) -> torch.Tensor:
     """Chain target verify, rows ordered [request, draft token]. ``ssm_state_indices``
     indexes the SSM and conv state pools (-1 = pad); ``intermediate_state_indices``
@@ -388,15 +436,27 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
             "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl: num_draft_tokens "
             f"must be in [1, {_MAX_DRAFT_TOKENS}], got {T}"
         )
-    assert projected_qkvz.dim() == projected_ba.dim() == 2
-    assert projected_qkvz.shape[0] % T == 0
+    _check(
+        projected_qkvz.dim() == projected_ba.dim() == 2,
+        "projected_qkvz.dim() == projected_ba.dim() == 2",
+    )
+    _check(projected_qkvz.shape[0] % T == 0, "projected_qkvz.shape[0] % T == 0")
     B = projected_qkvz.shape[0] // T
     HV, V, K = _check_state(initial_state, scale)
     H = num_k_heads
-    assert projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1
-    assert projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V
-    assert projected_ba.shape[1] >= 2 * HV
-    assert projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16
+    _check(
+        projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1,
+        "projected_qkvz.stride(-1) == 1 and projected_ba.stride(-1) == 1",
+    )
+    _check(
+        projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V,
+        "projected_qkvz.shape[1] >= 2 * H * K + 2 * HV * V",
+    )
+    _check(projected_ba.shape[1] >= 2 * HV, "projected_ba.shape[1] >= 2 * HV")
+    _check(
+        projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16,
+        "projected_qkvz.dtype == projected_ba.dtype == out.dtype == torch.bfloat16",
+    )
     _check_heads(H, HV)
     _require_supported(
         "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl",
@@ -408,28 +468,65 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         dt_bias,
         initial_state,
         H,
-        qkvz_layout,
+        qkvz_layout=qkvz_layout,
     )
     _check_params(A_log, dt_bias, H, HV)
-    assert conv_weights.is_contiguous() and conv_weights.shape[-1] == 4
-    assert conv_weights.dtype == conv_states.dtype == torch.bfloat16
-    assert conv_states.dim() == 3 and conv_states.shape[-1] == 3
-    assert (
-        intermediate_conv_window.dim() == 4 and intermediate_conv_window.shape[-1] == 3
+    _check(
+        conv_weights.is_contiguous() and conv_weights.shape[-1] == 4,
+        "conv_weights.is_contiguous() and conv_weights.shape[-1] == 4",
     )
-    assert intermediate_conv_window.dtype == torch.bfloat16
-    assert intermediate_conv_window.shape[1] >= T
-    assert intermediate_conv_window.shape[2] >= 2 * H * K + HV * V
-    assert 1 in intermediate_conv_window.stride()[1:]
-    assert intermediate_states.dtype == torch.float32
-    assert intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T
-    assert intermediate_states.shape[2:] == (HV, V, K)
-    assert intermediate_states.stride()[2:] == (V * K, K, 1)
+    _check(
+        conv_weights.dtype == conv_states.dtype == torch.bfloat16,
+        "conv_weights.dtype == conv_states.dtype == torch.bfloat16",
+    )
+    _check(
+        conv_states.dim() == 3 and conv_states.shape[-1] == 3,
+        "conv_states.dim() == 3 and conv_states.shape[-1] == 3",
+    )
+    _check(
+        intermediate_conv_window.dim() == 4 and intermediate_conv_window.shape[-1] == 3,
+        "intermediate_conv_window.dim() == 4 and intermediate_conv_window.shape[-1] == 3",
+    )
+    _check(
+        intermediate_conv_window.dtype == torch.bfloat16,
+        "intermediate_conv_window.dtype == torch.bfloat16",
+    )
+    _check(
+        intermediate_conv_window.shape[1] >= T, "intermediate_conv_window.shape[1] >= T"
+    )
+    _check(
+        intermediate_conv_window.shape[2] >= 2 * H * K + HV * V,
+        "intermediate_conv_window.shape[2] >= 2 * H * K + HV * V",
+    )
+    _check(
+        1 in intermediate_conv_window.stride()[1:],
+        "1 in intermediate_conv_window.stride()[1:]",
+    )
+    _check(
+        intermediate_states.dtype == torch.float32,
+        "intermediate_states.dtype == torch.float32",
+    )
+    _check(
+        intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T,
+        "intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T",
+    )
+    _check(
+        intermediate_states.shape[2:] == (HV, V, K),
+        "intermediate_states.shape[2:] == (HV, V, K)",
+    )
+    _check(
+        intermediate_states.stride()[2:] == (V * K, K, 1),
+        "intermediate_states.stride()[2:] == (V * K, K, 1)",
+    )
     # read and written as dwordx4 from each row's base
-    assert intermediate_states.data_ptr() % 16 == 0
-    assert (
+    _check(
+        intermediate_states.data_ptr() % 16 == 0,
+        "intermediate_states.data_ptr() % 16 == 0",
+    )
+    _check(
         intermediate_states.stride(0) % 4 == 0
-        and intermediate_states.stride(1) % 4 == 0
+        and intermediate_states.stride(1) % 4 == 0,
+        "intermediate_states.stride(0) % 4 == 0 and intermediate_states.stride(1) % 4 == 0",
     )
     # one request's T steps of state and of conv window are addressed from its row
     # with 32-bit offsets
@@ -445,12 +542,21 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         )
     if _span_bytes(intermediate_conv_window[:, :T], range(1, 4)) >= 2**31:
         raise ValueError(f"{name}: the T steps of a conv window row span 2 GiB")
-    _check_index(ssm_state_indices)
-    _check_index(intermediate_state_indices)
-    assert ssm_state_indices.numel() >= B and intermediate_state_indices.numel() >= B
-    assert out.is_contiguous() and out.numel() == B * T * HV * V
-    assert z_out.is_contiguous() and z_out.numel() == B * T * HV * V
-    assert z_out.dtype == torch.bfloat16
+    _check_index(ssm_state_indices, "ssm_state_indices")
+    _check_index(intermediate_state_indices, "intermediate_state_indices")
+    _check(
+        ssm_state_indices.numel() >= B and intermediate_state_indices.numel() >= B,
+        "ssm_state_indices.numel() >= B and intermediate_state_indices.numel() >= B",
+    )
+    _check(
+        out.is_contiguous() and out.numel() == B * T * HV * V,
+        "out.is_contiguous() and out.numel() == B * T * HV * V",
+    )
+    _check(
+        z_out.is_contiguous() and z_out.numel() == B * T * HV * V,
+        "z_out.is_contiguous() and z_out.numel() == B * T * HV * V",
+    )
+    _check(z_out.dtype == torch.bfloat16, "z_out.dtype == torch.bfloat16")
     device = projected_qkvz.device
     _check_devices(
         "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl",

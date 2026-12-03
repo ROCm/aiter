@@ -930,7 +930,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
     A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
     dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
     assert gdn_fused_decode_supported(
-        qkvz, ba, conv0, conv_w, A_log, dt_bias, state0, H
+        qkvz, ba, conv0, conv_w, A_log, dt_bias, state0, H, qkvz_layout="flat"
     )
 
     def scratch():
@@ -980,6 +980,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
                 idx,
                 H,
                 z_out=z,
+                qkvz_layout="flat",
             )
         else:
             fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
@@ -999,6 +1000,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
                 H,
                 tps,
                 z,
+                qkvz_layout="flat",
             )
         return out
 
@@ -1017,10 +1019,10 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
     # recurrence, which concentrates in a few heads at large batch)
     outliers = []
 
-    def _close(ref, got, tol, msg):
-        err = checkAllclose(ref, got, rtol=tol, atol=tol, msg=msg)
+    def _close(ref, got, rtol, atol, msg):
+        err = checkAllclose(ref, got, rtol=rtol, atol=atol, msg=msg)
         loose = torch.isclose(
-            got.float(), ref.float(), rtol=_LOOSE * tol, atol=_LOOSE * tol
+            got.float(), ref.float(), rtol=_LOOSE * rtol, atol=_LOOSE * atol
         )
         outliers.append((msg.strip(), err, int((~loose).sum())))
         return err
@@ -1032,6 +1034,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
             out_ref[live],
             out[live].float(),
             2e-2,
+            1e-4,  # |o| has a median of ~0.003: a 2e-2 floor would accept zeros
             "flydsl: GDN fused output ",
         ),
         _exact(
@@ -1054,7 +1057,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
             )
         )
     if tps == 1:
-        errs.append(_close(state_ref, state, 1e-4, "flydsl: GDN fused state "))
+        errs.append(_close(state_ref, state, 1e-4, 1e-4, "flydsl: GDN fused state "))
     else:
         errs += [
             _exact(
@@ -1065,6 +1068,7 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad):
             _close(
                 inter_ref[live_rows],
                 inter[live_rows],
+                1e-4,
                 1e-4,
                 "flydsl: GDN verify intermediate states ",
             ),
@@ -1140,10 +1144,10 @@ def test_gdn_fused_decode_supported_rejects_bf16_state():
         torch.empty(HV, dtype=dtypes.bf16),
     ]
     assert gdn_fused_decode_supported(
-        *args, torch.empty(9, HV, D, D, dtype=dtypes.fp32), H
+        *args, torch.empty(9, HV, D, D, dtype=dtypes.fp32), H, qkvz_layout="flat"
     )
     assert not gdn_fused_decode_supported(
-        *args, torch.empty(9, HV, D, D, dtype=dtypes.bf16), H
+        *args, torch.empty(9, HV, D, D, dtype=dtypes.bf16), H, qkvz_layout="flat"
     )
 
 
@@ -1161,7 +1165,7 @@ def test_gdn_fused_rejects_non_qwen38_heads():
         torch.zeros(HV, dtype=dtypes.bf16),
     ]
     state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
-    assert not gdn_fused_decode_supported(*args, state, H)
+    assert not gdn_fused_decode_supported(*args, state, H, qkvz_layout="flat")
     with pytest.raises(ValueError, match="Qwen3.8 head counts"):
         fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
             *args,
@@ -1170,6 +1174,7 @@ def test_gdn_fused_rejects_non_qwen38_heads():
             torch.empty(B, 1, HV, D, dtype=dtypes.bf16),
             torch.arange(B, dtype=torch.int32),
             H,
+            qkvz_layout="flat",
         )
 
 
@@ -1195,12 +1200,18 @@ def test_gdn_fused_rejects_other_arch(monkeypatch):
 
     qkvz, ba = rows(B)
     args = [qkvz, ba, conv_states, conv_weights, A_log, dt_bias]
-    assert gdn_fused_decode_supported(*args, state, H)
+    assert gdn_fused_decode_supported(*args, state, H, qkvz_layout="flat")
     monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
-    assert not gdn_fused_decode_supported(*args, state, H)
+    assert not gdn_fused_decode_supported(*args, state, H, qkvz_layout="flat")
     with pytest.raises(ValueError, match="gfx942"):
         fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
-            *args, D**-0.5, state, torch.empty(B, 1, HV, D, dtype=dtypes.bf16), idx, H
+            *args,
+            D**-0.5,
+            state,
+            torch.empty(B, 1, HV, D, dtype=dtypes.bf16),
+            idx,
+            H,
+            qkvz_layout="flat",
         )
     qkvz, ba = rows(B * T)
     with pytest.raises(ValueError, match="gfx942"):
@@ -1221,6 +1232,7 @@ def test_gdn_fused_rejects_other_arch(monkeypatch):
             H,
             T,
             torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="flat",
         )
 
 
@@ -1284,12 +1296,12 @@ def test_gdn_fused_tensor_placement_and_empty_batch():
         return [qkvz, ba, conv_states, conv_weights, A_log, dt_bias]
 
     # a host-side SSM pool is rejected, not read through a device pointer
-    assert not gdn_fused_decode_supported(*args(2), state.cpu(), H)
+    assert not gdn_fused_decode_supported(*args(2), state.cpu(), H, qkvz_layout="flat")
     # an empty batch launches nothing and leaves the pools untouched
     out = torch.empty(0, 1, HV, D, dtype=dtypes.bf16)
     idx = torch.empty(0, dtype=torch.int32)
     fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
-        *args(0), D**-0.5, state, out, idx, H
+        *args(0), D**-0.5, state, out, idx, H, qkvz_layout="flat"
     )
     T = 2
     fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
@@ -1304,6 +1316,7 @@ def test_gdn_fused_tensor_placement_and_empty_batch():
         H,
         T,
         torch.empty(0, HV, D, dtype=dtypes.bf16),
+        qkvz_layout="flat",
     )
     assert not state.any() and not conv_states.any()
 
@@ -1336,7 +1349,18 @@ def test_gdn_fused_decode_conv_state_layouts_do_not_share_a_handle():
         state = state0.clone()
         out = torch.empty(B, 1, HV, D, dtype=dtypes.bf16)
         fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
-            qkvz, ba, conv, conv_w, A_log, dt_bias, D**-0.5, state, out, idx, H
+            qkvz,
+            ba,
+            conv,
+            conv_w,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            out,
+            idx,
+            H,
+            qkvz_layout="flat",
         )
         return out, conv, state
 
@@ -1350,17 +1374,19 @@ def test_gdn_fused_decode_conv_state_layouts_do_not_share_a_handle():
             assert torch.equal(a, b), "a conv state layout reused another's handle"
 
 
-def test_gdn_fused_arrival_counter_grows_geometrically(monkeypatch):
-    """Growing counters double, and the old buffers (kept for captured graphs) add up
-    to less than the newest one."""
-    monkeypatch.setattr(gdn_decode, "_COUNTERS", {})
-    monkeypatch.setattr(gdn_decode, "_RETIRED_COUNTERS", [])
-    sizes = []
-    for n in range(1 << 16, 1 << 19, 4099):
-        sizes.append(gdn_decode._arrival_counter("cpu", n).numel())
-    assert sorted(set(sizes)) == [1 << 16, 1 << 17, 1 << 18, 1 << 19]
-    retired = sum(b.numel() for b in gdn_decode._RETIRED_COUNTERS)
-    assert retired < sizes[-1]
+def test_gdn_fused_arrival_counter_is_per_stream():
+    """Counters come from aiter's capture-scoped cache: one zeroed buffer per
+    (device, stream, power-of-two size), so launches on two streams never share
+    one, and the same stream reuses its buffer."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    a = gdn_decode._arrival_counter(dev, 1000)
+    assert a.numel() == 1 << 16 and a.dtype == torch.int32 and not a.any()
+    assert gdn_decode._arrival_counter(dev, 5000).data_ptr() == a.data_ptr()
+    assert gdn_decode._arrival_counter(dev, (1 << 16) + 1).numel() == 1 << 17
+    side = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(side):
+        b = gdn_decode._arrival_counter(dev, 1000)
+    assert b.data_ptr() != a.data_ptr() and not b.any()
 
 
 @_gdn_fused_only
@@ -1375,24 +1401,40 @@ def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
     dt_bias = torch.zeros(HV, dtype=dtypes.bf16)
     state = torch.zeros(4, HV, D, D, dtype=dtypes.fp32)
     params = [conv_weights, A_log, dt_bias, state, H]
-    assert gdn_fused_decode_supported(qkvz, ba, conv_states, *params)
+    assert gdn_fused_decode_supported(
+        qkvz, ba, conv_states, *params, qkvz_layout="flat"
+    )
     # a conv state pool with fewer channels than the conv, fewer ba rows than qkvz rows
     short_conv = torch.zeros(4, C - 8, 3, dtype=dtypes.bf16)
-    assert not gdn_fused_decode_supported(qkvz, ba, short_conv, *params)
-    assert not gdn_fused_decode_supported(qkvz, ba[:-1], conv_states, *params)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, short_conv, *params, qkvz_layout="flat"
+    )
+    assert not gdn_fused_decode_supported(
+        qkvz, ba[:-1], conv_states, *params, qkvz_layout="flat"
+    )
     # a ba view that starts at an odd bf16 element: its dword loads would pick the
     # wrong half, so the probe rejects it (and an odd-element dt_bias)
     ba_wide = torch.empty(B * T, 2 * HV + 1, dtype=dtypes.bf16)
-    assert not gdn_fused_decode_supported(qkvz, ba_wide[:, 1:], conv_states, *params)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba_wide[:, 1:], conv_states, *params, qkvz_layout="flat"
+    )
     dt_wide = torch.zeros(HV + 1, dtype=dtypes.bf16)
     assert not gdn_fused_decode_supported(
-        qkvz, ba, conv_states, conv_weights, A_log, dt_wide[1:], state, H
+        qkvz,
+        ba,
+        conv_states,
+        conv_weights,
+        A_log,
+        dt_wide[1:],
+        state,
+        H,
+        qkvz_layout="flat",
     )
     # a conv state pool with no unit-stride axis
     spread = torch.zeros(4 * C * 6, dtype=dtypes.bf16).as_strided(
         (4, C, 3), (C * 6, 6, 2)
     )
-    assert not gdn_fused_decode_supported(qkvz, ba, spread, *params)
+    assert not gdn_fused_decode_supported(qkvz, ba, spread, *params, qkvz_layout="flat")
     # in_proj rows past 2 GiB of 32-bit buffer offsets (shape and strides only)
     huge = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
         (1 << 16, C + HV * D), (1 << 15, 1)
@@ -1411,13 +1453,25 @@ def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
         gdn_decode._check_outputs_fit("op", out=big_out)
     # empty pools while there are requests
     empty_conv = torch.zeros(0, C, 3, dtype=dtypes.bf16)
-    assert not gdn_fused_decode_supported(qkvz, ba, empty_conv, *params)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, empty_conv, *params, qkvz_layout="flat"
+    )
     empty_state = torch.zeros(0, HV, D, D, dtype=dtypes.fp32)
     assert not gdn_fused_decode_supported(
-        qkvz, ba, conv_states, conv_weights, A_log, dt_bias, empty_state, H
+        qkvz,
+        ba,
+        conv_states,
+        conv_weights,
+        A_log,
+        dt_bias,
+        empty_state,
+        H,
+        qkvz_layout="flat",
     )
     # a rank-0 projection is rejected, not an IndexError from stride(-1)
-    assert not gdn_fused_decode_supported(qkvz[0, 0], ba, conv_states, *params)
+    assert not gdn_fused_decode_supported(
+        qkvz[0, 0], ba, conv_states, *params, qkvz_layout="flat"
+    )
 
     idx = torch.arange(B, dtype=torch.int32)
 
@@ -1439,6 +1493,7 @@ def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
             H,
             T,
             torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="flat",
         )
 
     # more draft tokens than the LDS of the verify kernel holds
