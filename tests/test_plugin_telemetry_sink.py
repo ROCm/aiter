@@ -224,7 +224,6 @@ def test_record_function_overhead_is_microseconds(tmp_path, monkeypatch):
     try:
         _enabled_but_unable(monkeypatch)
         add = _route_add([])
-        # Warm up.
         for i in range(10):
             add(i, 1)
 

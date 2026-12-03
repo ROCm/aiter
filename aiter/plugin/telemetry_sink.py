@@ -59,8 +59,8 @@ logger = logging.getLogger("aiter.plugin.telemetry_sink")
 # Untrusted free text: ``config_source`` is whatever string a framework's own
 # ``configure(source=...)`` call happened to pass, and ``qualification`` is
 # whatever a provider's ``KernelCandidate`` happened to self-report. Neither is
-# validated by ``aiter.plugin`` today, so this sink is the last place that can
-# keep a surprising value (embedded newlines, megabytes of text) from either
+# validated by ``aiter.plugin``, so this sink is the last place that can keep
+# a surprising value (embedded newlines, megabytes of text) from either
 # corrupting the one-object-per-line file format or growing it unboundedly.
 _MAX_FIELD_CHARS = 500
 
@@ -91,10 +91,9 @@ def _sanitize_text(value: str | None) -> str | None:
 def _decision_to_record(decision: plugin.Decision, timestamp: float) -> dict[str, Any]:
     """Project a ``Decision`` onto the fields this sink persists.
 
-    Plain, JSON-serializable types only: ``Decision`` itself is frozen and
-    already small, but ``measured_under`` (on the winning candidate, not
-    carried onto ``Decision``) is intentionally not in scope here -- this sink
-    records what a ``Decision`` publishes, not the full candidate report.
+    ``measured_under`` (on the winning candidate, not carried onto
+    ``Decision``) is intentionally not in scope here -- this sink records what
+    a ``Decision`` publishes, not the full candidate report.
     """
 
     return {
@@ -231,8 +230,6 @@ class TelemetrySinkHandle:
 
     @property
     def write_errors(self) -> int:
-        """Batches this sink failed to append to the destination file."""
-
         return self._writer.write_errors
 
     def detach(self, *, timeout: float = 5.0) -> None:
