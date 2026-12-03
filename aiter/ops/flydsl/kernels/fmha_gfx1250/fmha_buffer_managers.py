@@ -360,12 +360,34 @@ class LazyTdmCopyDescriptor(BufferOpDescriptor):
         for step in range(len(self._steps[index])):
             self.build_step(index, step)
 
+    def build_view(self, index):
+        """Every step of copy ``index``, returning the view instead of issuing it.
+
+        The view is three SSA values -- ``(atom, g_coord, lds_memref)`` -- whose MLIR types
+        are loop-invariant, so a caller can carry it across a loop back edge and issue it a
+        body later. That is the whole point: being an iter_arg forces the address SALU into
+        the producing body, where a wmma stream can hide it, instead of leaving it on the
+        issue's critical path."""
+        for step in range(len(self._steps[index]) - 1):
+            self.build_step(index, step)
+        return self._steps[index][-1]()
+
+    def build_views(self):
+        """``build_view`` for every copy, in issue order."""
+        return [self.build_view(index) for index in range(self.tensorcnt)]
+
     def async_load_one(self, index):
         self._issue(self._steps[index][-1]())
 
     def async_load(self):
         for index in range(self.tensorcnt):
             self.async_load_one(index)
+
+
+def tdm_issue_views(views):
+    """Issue copies from views built in an earlier body (``build_views``)."""
+    for view in views:
+        fx.copy(*view)
 
 
 GATHER_ROWS = {32: 8, 16: 16}  # row indices per issue, by index width in bits

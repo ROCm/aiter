@@ -258,13 +258,13 @@ def _copy_fence(num_tensorcnt=-1, num_asynccnt=-1, num_dscnt=None):
     """``_copy_wait``, then a barrier to publish them; ``num_dscnt`` bounds in-flight LDS
     reads across it (None = gpu.barrier()'s full drain)."""
     _copy_wait(num_tensorcnt, num_asynccnt)
-    rocdl.sched_barrier(0)
+    # rocdl.sched_barrier(0)
     if num_dscnt is None:
         gpu.barrier()
     else:
         rocdl.s_wait_dscnt(num_dscnt)
         _bare_barrier()
-    rocdl.sched_barrier(0)
+    # rocdl.sched_barrier(0)
 
 
 def _copy_wait(num_tensorcnt=-1, num_asynccnt=-1):
@@ -906,6 +906,7 @@ class _ContiguousKVPolicy:
         self.row_base = row_base
 
     num_state_slots = 0
+    _index_lead = 1  # no state; present so the seed arithmetic is policy-agnostic
 
     def indices(self, carried):
         return None
@@ -941,9 +942,16 @@ class _PagedKVPolicy:
         producer_warp,
         num_producer_warps,
         n_block,
+        index_lead=1,
     ):
         self.tile_row0 = tile_row0
         self.kv_valid = kv_valid
+        # How many tiles past ``prefetch_tile_idx`` a body loads indices for. 1 when the
+        # descriptor is built in the body that issues it; 2 when the build runs a body
+        # early (PVQK_TDM_CARRY), because then the build consumes indices one tile further
+        # ahead. The DEPTH changes, not the slot count -- still one generation carried, so
+        # the carry costs no extra SGPR even at page_size 1.
+        self._index_lead = index_lead
         # sequence-relative: the page table supplies the pool row
         self.row_base = fx.Int32(0)
         self._ptr_page_indices = ptr_page_indices
@@ -992,7 +1000,7 @@ class _PagedKVPolicy:
     def advance(self, tile_idx):
         """Start the next body's load. Nothing in THIS body consumes it, so the caller
         places it wherever the kmcnt wait is cheapest."""
-        return self._load(tile_idx + fx.Int32(1))
+        return self._load(tile_idx + fx.Int32(self._index_lead))
 
     def indices_for(self, tile_idx):
         """Direct load, for the prologue's own start descriptor -- there is no earlier
