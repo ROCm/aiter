@@ -71,18 +71,21 @@ sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
 def place_vgpr(storage, start):
-    """Pin SSA consumers without competing constraints on writes."""
+    """Prefer the register partition without constraining every SSA copy."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
-        """Register memory whose loads use strict VGPR placement."""
+        """Register memory whose loads request the preferred VGPR placement."""
 
         def __init__(self, storage, start):
             self.storage = storage
             self.start = start
 
         def load(self):
-            return Vec(sched_vgpr(self.storage.load(), self.start, soft=False))
+            # FlyDSL 0.5.5 ties strict pins before register allocation. DSV4.1
+            # M256 S1F spills 336 VGPRs (84 scratch stores/loads) with strict
+            # pins; advisory placement retains its layout without scratch.
+            return Vec(sched_vgpr(self.storage.load(), self.start, soft=True))
 
         def store(self, value):
             return self.storage.store(value)
