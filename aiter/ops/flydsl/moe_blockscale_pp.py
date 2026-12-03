@@ -68,6 +68,9 @@ def _dummy(device: torch.device, dtype: torch.dtype) -> Tensor:
 
 
 def _u8(t: Tensor) -> Tensor:
+    """``t``'s bytes, flat and in order. The kernels read contiguous bytes, and a
+    flat reshape of a strided view (``storage[..., ::2]``) keeps its stride."""
+    t = t.contiguous()
     return (t if t.dtype == torch.uint8 else t.view(torch.uint8)).reshape(-1)
 
 
@@ -116,7 +119,7 @@ def moe_bs_gemm(
     if gather:
         assert tuple(a_scale.shape) == (a.shape[0], K // 128)
         assert out.shape == (m_pad, N // 2) and out.element_size() == 1
-        assert out_scale is not None
+        assert out_scale is not None and out_scale.is_contiguous()
         assert tuple(out_scale.shape) == (N // 256, m_pad)
     else:
         assert a.shape[0] == m_pad and tuple(a_scale.shape) == (K // 128, m_pad)

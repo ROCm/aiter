@@ -375,8 +375,8 @@ def test_moe_blockscale_graph(tokens, topk, experts):
 
 @benchmark()
 def test_moe_blockscale_inputs(topk):
-    """int64 ids (out of int32 range ones dropped, not wrapped), T = 0, unsupported
-    shapes, noncontiguous weights, scales E8M0 cannot hold."""
+    """int64 ids (out of int32 range ones dropped, not wrapped), T = 0, stride-2
+    scale views, unsupported shapes, noncontiguous weights, scales E8M0 cannot hold."""
     from aiter.ops.flydsl.moe_blockscale_pp import e8m0_from_pow2, moe_bs_forward
 
     E = ROUTED_EXPERTS + int(topk == 9)
@@ -391,6 +391,17 @@ def test_moe_blockscale_inputs(topk):
     assert torch.equal(moe_bs_forward(x, ids64, tw, *packed), expected), "int64 ids"
     empty = moe_bs_forward(x[:0], ids[:0], tw[:0], *packed)
     assert empty.shape == (0, 4096), "T = 0"
+    # Scales as stride-2 views (``storage[..., ::2]``): a flat reshape keeps the
+    # stride, and the kernels read contiguous bytes. The bytes in between are
+    # other exponents, so reading them changes the result.
+    strided = []
+    for sc in (packed[1], packed[3]):
+        storage = torch.full((*sc.shape[:-1], 2 * sc.shape[-1]), 0x70, dtype=sc.dtype)
+        storage[..., ::2] = sc
+        strided.append(storage[..., ::2])
+    assert not strided[0].is_contiguous()
+    got = moe_bs_forward(x, ids, tw, packed[0], strided[0], packed[2], strided[1])
+    assert torch.equal(got, moe_bs_forward(x, ids, tw, *packed)), "stride-2 scales"
     w13, e13, w2, e2 = packed
     try:
         # I = 512: the kernels are built for D 4096 / I 1024 only.
