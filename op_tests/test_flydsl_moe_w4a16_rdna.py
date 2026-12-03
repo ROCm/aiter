@@ -379,9 +379,14 @@ def check_topk_sum():
             topk_weighted_sum(buf[:, :K], rows2d, weights, ids)
             assert buf[:, :K].isfinite().all(), "topk_weighted_sum: non-finite output"
             assert buf[:, K:].isnan().all(), "topk_weighted_sum wrote past K"
-            torch.testing.assert_close(
-                buf[:, :K].float(), ref.to(dtype).float(), rtol=1e-2, atol=1e-2
+            err = checkAllclose(
+                buf[:, :K].to(dtypes.fp32),
+                ref.to(dtype).to(dtypes.fp32),
+                rtol=1e-2,
+                atol=1e-2,
+                msg="topk_weighted_sum",
             )
+            assert err == 0, f"topk_weighted_sum: {err:.4%} outside rtol/atol"
             # Bit-exact: with ids each product is rounded, then added in
             # route order (no fma), like the Triton sum this replaced.
             exact = torch.zeros((M, K), device="cuda")
@@ -394,9 +399,14 @@ def check_topk_sum():
             all_ref = (finite.float().view(M, top_k, K) * w[..., None]).sum(1)
             out_all = torch.empty((M, K), dtype=dtype, device="cuda")
             topk_weighted_sum(out_all, finite.contiguous(), w)
-            torch.testing.assert_close(
-                out_all.float(), all_ref.to(dtype).float(), rtol=1e-2, atol=1e-2
+            err = checkAllclose(
+                out_all.to(dtypes.fp32),
+                all_ref.to(dtype).to(dtypes.fp32),
+                rtol=1e-2,
+                atol=1e-2,
+                msg="topk_weighted_sum without ids",
             )
+            assert err == 0, f"topk_weighted_sum without ids: {err:.4%} outside"
 
 
 def check_gemm():
