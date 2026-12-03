@@ -61,12 +61,6 @@ _FP8_GROUP_SIZE = 64
 # Launches of at least this many rows get the prefill config. Row count is the
 # only signal, and decode is slower with it, so this sits above decode batch sizes.
 _PREFILL_MIN_ROWS = 2048
-# Persistent grid for the 64-head dsv4 prefill instance (see the launch); its
-# 152 KB of LDS already holds one workgroup per CU.
-_DSV4_PERSIST = True
-_DSV4_PERSIST_WG_PER_CU = 1
-# LLVM function attributes for the persistent dsv4 instance ("" = backend default).
-_DSV4_PERSIST_SCHED = "amdgpu-sched-strategy=max-ilp"
 
 # Split-K cap
 _MAX_SPLITS = 64
@@ -1018,8 +1012,7 @@ def _pa_decode_sparse_gfx950_gluon(
     # tokens with a stride, so the per-token prologue and wave launch overlap
     # instead of starting cold for every token.
     persist = (
-        _DSV4_PERSIST
-        and packed_fp8
+        packed_fp8
         and main_fmt == extra_fmt == "fp8_dsv4_mla"
         and has_extra
         and BLOCK_M == 64
@@ -1033,19 +1026,19 @@ def _pa_decode_sparse_gfx950_gluon(
     )
     persist_kw = {}
     if persist:
-        n_prog = get_num_sms() * _DSV4_PERSIST_WG_PER_CU
-        grid = (min(n_prog, num_queries), 1, 1)
+        # Its 152 KB of LDS holds one workgroup per CU.
+        grid = (min(get_num_sms(), num_queries), 1, 1)
         persist_kw = {
             "num_tokens": num_queries,
             "persist_stride": grid[0],
             "PERSIST": True,
-        }
-        if _DSV4_PERSIST_SCHED:
+            "NUM_XCDS": get_num_xcds(),
             # The default max-occupancy scheduler issues every QK operand read
             # just-in-time (lgkmcnt(1) before each MFMA); max-ilp keeps more
-            # reads in flight. Fits in 256 VGPRs with 0 spills only with the
-            # single-producer lazy PV. Measured on case_01: 2.203 -> 2.150 ms.
-            persist_kw["llvm_fn_attrs"] = _DSV4_PERSIST_SCHED
+            # reads in flight. Fits in 256 VGPRs with no spills only with the
+            # single-producer lazy PV.
+            "llvm_fn_attrs": "amdgpu-sched-strategy=max-ilp",
+        }
     _sparse_mla_gfx950[grid](
         q,
         cache,

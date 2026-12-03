@@ -141,9 +141,7 @@ def _row_partials(cfg, x, IS_MAX: gl.constexpr):
 def _row_partials_finish(cfg, red_smem, IS_MAX: gl.constexpr):
     """Read the per-warp partials stored by _row_partials back and reduce them."""
     NW: gl.constexpr = cfg.N_WARPS
-    lin: gl.constexpr = gl.to_linear_layout(
-        cfg.qk_layout, [cfg.BLOCK_M, cfg.BLOCK_K]
-    )
+    lin: gl.constexpr = gl.to_linear_layout(cfg.qk_layout, [cfg.BLOCK_M, cfg.BLOCK_K])
     LD: gl.constexpr = _row_partials_layout(lin, NW)
     allp = red_smem.load(LD)
     if IS_MAX:
@@ -250,23 +248,32 @@ def _softmax_pv_lazy(
         l_new = l_i + p
     else:
         l_new = l_i + _row_partials_finish(cfg, red_sum, False)
-    if dmax > LAZY_T:
-        if dmax <= LAZY_OVF:
-            # Rebase after the MFMA: P was valid against m_i.
-            d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
-            alpha = gl.exp2(-d)
-            m_new = m_i + d
-            if L2D:
-                l_new = l_new * alpha[:, None]
-            else:
-                l_new = l_new * alpha
-            alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
-            acc = acc * alpha_pv[:, None]
+    if (dmax > LAZY_T) & (dmax <= LAZY_OVF):
+        # Rebase after the MFMA: P was valid against m_i.
+        d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
+        alpha = gl.exp2(-d)
+        m_new = m_i + d
+        if L2D:
+            l_new = l_new * alpha[:, None]
+        else:
+            l_new = l_new * alpha
+        alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
+        acc = acc * alpha_pv[:, None]
     if ovf:
         # acc holds the ok elements against m_i; the exact step rescales it to
         # the new max and adds only the excluded elements.
         m_new, l_new, acc = _softmax_pv_shared(
-            cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem, ok,
+            cfg,
+            S,
+            m_i,
+            l_i,
+            acc,
+            qk_scale,
+            kv_smem,
+            red_max,
+            red_sum,
+            p_smem,
+            ok,
             L2D,
         )
     return m_new, l_new, acc
@@ -423,7 +430,7 @@ def _join2(a, b, layout: gl.constexpr):
     """Inverse of _split2: two [A, B] -> [A, 2B] (a = columns [0, B)) in layout.
     Stays in-lane when the joined column bit is a register repeat of layout,
     but join interleaves elements, so sub-dword types pay a v_perm repack
-    (bf16: cheap; u8: measured +9% on DSV4_BIG when the gather was joined)."""
+    (cheap for bf16; too slow to join the u8 gather this way)."""
     j = gl.join(a, b).permute(0, 2, 1).reshape(a.shape[0], 2 * a.shape[1])
     return gl.convert_layout(j, layout)
 
@@ -614,7 +621,6 @@ class Cfg:
         # 64-head dsv4 bf16 tiles at 8 warps: [2, 4] instead of [4, 2] halves the
         # V tile each warp reads per PV (V is the largest LDS read stream); QK and
         # PV keep one layout, so the softmax row-vector converts stay no-ops.
-        # Measured on case_01: 2.320 -> 2.251 ms, VGPRs 232 -> 244, no spills.
         if (
             DSV4_WALK
             and BLOCK_M == 64
@@ -693,13 +699,8 @@ class Cfg:
         # (16 mod 64 banks), so rows r and r+4 start on the same bank. With the
         # k_width-8 Q / K operand reads (one b128 per lane at column 8*(lane/16)), an
         # extra 16 every 8 rows (row starts 16r + 8(r/8) mod 64) spreads the K and Q
-        # reads over all banks. Measured on case_01 (SQ_LDS_BANK_CONFLICT): the q pad
-        # sets the Q-read conflicts (-31% vs [[128,8],[2048,8]]); every kv pad in
-        # this family ties, while [[128,8]] alone or other intervals add conflicts.
-        # The kv pad's extra 16 every 16 rows breaks the r / r+19 aliasing of the
-        # transposed V reads (ds_read_b64_tr_b16): case_01 2.432 -> 2.320 ms and
-        # LDS bank conflicts ~25% -> ~8% of LDS active cycles. [2048, 16] in place
-        # of [4096, 16] and the same term on q_pad measured no better.
+        # reads over all banks. The kv pad's extra 16 every 16 rows also breaks the
+        # r / r+19 aliasing of the transposed V reads (ds_read_b64_tr_b16).
         WIDE_PAD = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512
         if DSV4_WALK:
             # Pad 8 (16 B, keeps 128-bit accesses aligned) every 128 elements: spreads
@@ -734,9 +735,7 @@ class Cfg:
         # Q only has the 16-row b128 read; same 8-row term as kv (see above).
         q_pad = [[128, 8], [4096, 16]] if WIDE_PAD else [[128, 8]]
         self.q_shared = gl.constexpr(
-            gl.PaddedSharedLayout.with_identity_for(
-                q_pad, [BLOCK_M, KV_DIM], [1, 0]
-            )
+            gl.PaddedSharedLayout.with_identity_for(q_pad, [BLOCK_M, KV_DIM], [1, 0])
         )
         # The rope buffer (K-only) exists when ROPE_SEPARATE, dead otherwise.
         # compiler removes the dead code, so no side effect beyond eliminating errors
@@ -1607,12 +1606,31 @@ def _qkpv_lds(
             # Peeled first tile of a segment: exact step only. The peeled walk
             # carries l per element (_dsv4_segment reduces it once).
             m_new, l_new, acc = _softmax_pv_shared(
-                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem,
-                None, True,
+                cfg,
+                S,
+                m_i,
+                l_i,
+                acc,
+                qk_scale,
+                kv_smem,
+                red_max,
+                red_sum,
+                p_smem,
+                None,
+                True,
             )
         elif FIRST == 2:
             m_new, l_new, acc = _softmax_pv_lazy(
-                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem,
+                cfg,
+                S,
+                m_i,
+                l_i,
+                acc,
+                qk_scale,
+                kv_smem,
+                red_max,
+                red_sum,
+                p_smem,
                 True,
             )
         else:
@@ -2398,17 +2416,57 @@ def _dsv4_segment(
         if PEEL:
             if n > 0:
                 ids, m_i, l_i, acc = _dsv4_tile_step(
-                    cfg, seg, base, lo, hi, offs_full, offs_rope, k_rng_slot,
-                    k_rng_rope, k_rng_col, ids, MG, q_dot, q_rope_dot, m_i, l_i,
-                    acc, head_mask, qk_scale, v_scale, kv_smem, rope_smem,
-                    red_smem, 2 if LAZY_FIRST else 1,
+                    cfg,
+                    seg,
+                    base,
+                    lo,
+                    hi,
+                    offs_full,
+                    offs_rope,
+                    k_rng_slot,
+                    k_rng_rope,
+                    k_rng_col,
+                    ids,
+                    MG,
+                    q_dot,
+                    q_rope_dot,
+                    m_i,
+                    l_i,
+                    acc,
+                    head_mask,
+                    qk_scale,
+                    v_scale,
+                    kv_smem,
+                    rope_smem,
+                    red_smem,
+                    2 if LAZY_FIRST else 1,
                 )
                 for t in range(1, n):
                     ids, m_i, l_i, acc = _dsv4_tile_step(
-                        cfg, seg, base, lo + t * BK, hi, offs_full, offs_rope,
-                        k_rng_slot, k_rng_rope, k_rng_col, ids, MG, q_dot,
-                        q_rope_dot, m_i, l_i, acc, head_mask, qk_scale, v_scale,
-                        kv_smem, rope_smem, red_smem, 2,
+                        cfg,
+                        seg,
+                        base,
+                        lo + t * BK,
+                        hi,
+                        offs_full,
+                        offs_rope,
+                        k_rng_slot,
+                        k_rng_rope,
+                        k_rng_col,
+                        ids,
+                        MG,
+                        q_dot,
+                        q_rope_dot,
+                        m_i,
+                        l_i,
+                        acc,
+                        head_mask,
+                        qk_scale,
+                        v_scale,
+                        kv_smem,
+                        rope_smem,
+                        red_smem,
+                        2,
                     )
         elif n > 0:
             if PREFETCH:
@@ -2915,8 +2973,7 @@ def _sparse_mla(
     num_tokens=0,
     persist_stride=1,
     PERSIST: gl.constexpr = False,
-    # Under PERSIST, load the next token's Q under this token's epilogue.
-    PERSIST_PREFETCH_Q: gl.constexpr = True,
+    NUM_XCDS: gl.constexpr = 8,
 ):
     """One program = (query, split, head-block). Two-loop: main (SWA) then
     extra (top-k). Without SPLIT_K it writes the output directly; otherwise it
@@ -3115,26 +3172,25 @@ def _sparse_mla(
             vec=1, per_phase=1, max_phase=1, order=[0]
         )
         # Token walk. Workgroups are dispatched round-robin over the XCDs by
-        # linear id, so XCD x holds programs x, x + 8, ... When the grid is a
+        # linear id, so XCD x holds programs x, x + NUM_XCDS, ... When the grid is a
         # multiple of the XCD count (and is the stride), XCD x instead owns the
         # contiguous token range [x * per_xcd, (x + 1) * per_xcd) and its
-        # programs walk it with stride grid / 8: every token sharing a window
+        # programs walk it with stride grid / NUM_XCDS: every token sharing a window
         # or many top-k rows with its neighbours runs on the same L2, and each
         # round reuses the previous round's rows. Max tokens per program is
-        # ceil(ceil(N / 8) / (grid / 8)) = ceil(N / grid), as before.
-        P_NUM_XCDS: gl.constexpr = 8
+        # ceil(ceil(N / NUM_XCDS) / (grid / NUM_XCDS)) = ceil(N / grid).
         # Q and the output are touched once per token; stream them past L2 so
         # the gathered KV rows that neighbouring tokens reuse stay resident.
         P_STREAM: gl.constexpr = ".cs"
         P_Q_CACHE: gl.constexpr = ".cs"
         p_pid = gl.program_id(0)
         p_npg = gl.num_programs(0)
-        if (p_npg % P_NUM_XCDS == 0) & (p_npg == persist_stride):
-            p_per_xcd = (num_tokens + P_NUM_XCDS - 1) // P_NUM_XCDS
-            p_xcd = p_pid % P_NUM_XCDS
-            p_start = p_xcd * p_per_xcd + p_pid // P_NUM_XCDS
+        if (p_npg % NUM_XCDS == 0) & (p_npg == persist_stride):
+            p_per_xcd = (num_tokens + NUM_XCDS - 1) // NUM_XCDS
+            p_xcd = p_pid % NUM_XCDS
+            p_start = p_xcd * p_per_xcd + p_pid // NUM_XCDS
             p_end = gl.minimum((p_xcd + 1) * p_per_xcd, num_tokens)
-            p_stride = p_npg // P_NUM_XCDS
+            p_stride = p_npg // NUM_XCDS
         else:
             p_start = p_pid
             p_end = num_tokens
@@ -3169,18 +3225,17 @@ def _sparse_mla(
         if INV_ROPE:
             n_pos = gl.load(pos_ptr + p_tok0).to(gl.int32)
             nn_pos = gl.load(pos_ptr + p_tok1).to(gl.int32)
-        if PERSIST_PREFETCH_Q:
-            n_q = gl.amd.cdna4.buffer_load(
-                ptr=q_ptr,
-                offsets=(
-                    p_tok0 * q_stride0
-                    + p_offs_m_q[:, None] * q_stride1
-                    + p_offs_d_q[None, :]
-                ).to(gl.int32),
-                mask=p_h_mask_q[:, None],
-                other=0.0,
-                cache=P_Q_CACHE,
-            )
+        n_q = gl.amd.cdna4.buffer_load(
+            ptr=q_ptr,
+            offsets=(
+                p_tok0 * q_stride0
+                + p_offs_m_q[:, None] * q_stride1
+                + p_offs_d_q[None, :]
+            ).to(gl.int32),
+            mask=p_h_mask_q[:, None],
+            other=0.0,
+            cache=P_Q_CACHE,
+        )
         n_mg, n_mr, n_mc = _dsv4_slot_ids(
             cfg,
             main_indices_ptr + n_main_start,
@@ -3206,20 +3261,7 @@ def _sparse_mla(
             t_main_len = n_main_len
             t_extra_start = n_extra_start
             t_extra_len = n_extra_len
-            if PERSIST_PREFETCH_Q:
-                t_q = n_q
-            else:
-                t_q = gl.amd.cdna4.buffer_load(
-                    ptr=q_ptr,
-                    offsets=(
-                        tok * q_stride0
-                        + p_offs_m_q[:, None] * q_stride1
-                        + p_offs_d_q[None, :]
-                    ).to(gl.int32),
-                    mask=p_h_mask_q[:, None],
-                    other=0.0,
-                    cache=P_Q_CACHE,
-                )
+            t_q = n_q
             t_main_ids0 = (n_mg, n_mr, n_mc)
             t_extra_ids0 = (n_eg, n_er, n_ec)
             # Next token (clamped: the last iteration's prefetch is in range and
@@ -3350,18 +3392,17 @@ def _sparse_mla(
                 False,
             )
             # Next token's Q and tile-0 slot ids, in the epilogue's shadow.
-            if PERSIST_PREFETCH_Q:
-                n_q = gl.amd.cdna4.buffer_load(
-                    ptr=q_ptr,
-                    offsets=(
-                        nxt * q_stride0
-                        + p_offs_m_q[:, None] * q_stride1
-                        + p_offs_d_q[None, :]
-                    ).to(gl.int32),
-                    mask=p_h_mask_q[:, None],
-                    other=0.0,
-                    cache=P_Q_CACHE,
-                )
+            n_q = gl.amd.cdna4.buffer_load(
+                ptr=q_ptr,
+                offsets=(
+                    nxt * q_stride0
+                    + p_offs_m_q[:, None] * q_stride1
+                    + p_offs_d_q[None, :]
+                ).to(gl.int32),
+                mask=p_h_mask_q[:, None],
+                other=0.0,
+                cache=P_Q_CACHE,
+            )
             n_mg, n_mr, n_mc = _dsv4_slot_ids(
                 cfg,
                 main_indices_ptr + n_main_start,
