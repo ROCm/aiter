@@ -26,6 +26,10 @@ _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 
 INVALID_TIME = -1
 
+# A launch that misses a FlyDSL AOT entry builds it, for later processes: not
+# for the candidate configs a tuner tries, of which one or none is kept.
+os.environ.setdefault("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+
 
 def _read_csv(filepath, **kwargs):
     """Read CSV with automatic cleanup of common formatting issues:

@@ -9,9 +9,9 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 # FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
 # byte for byte with the cached object, so an input missing from a cache key
 # fails here rather than loading a stale kernel in production. A failure to
-# load an entry also fails. A launch with no prebuilt entry takes the JIT path
-# (logged as an error): only a prebuild builds entries, so a test shape the
-# wheel's prebuild did not cover is not checked here.
+# load an entry also fails. A launch with no prebuilt entry builds it (a failed
+# build fails too), so a test shape the wheel's prebuild did not cover is not
+# re-traced here.
 export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
 
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
@@ -104,7 +104,7 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
@@ -120,7 +120,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
@@ -279,7 +279,7 @@ for file in "${sharded_files[@]}"; do
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
             ;;
-        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py)
+        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_f4gemm.py)
@@ -368,13 +368,20 @@ for f in "${sharded_files[@]}"; do
     fi
 done
 if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
+    # Non-causal fp8 decode with qlen > 1 runs mla_a8w8_qh128_m32x4_n16x2_msk0 (gfx950 only).
+    mla_arch=$(python3 -c \
+        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+    if [[ "$mla_arch" == "gfx950" ]]; then
+        mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
+    fi
     for args in \
         "-c 49152 -b 1 -n 16,1 -kvd bf16" \
         "-c 98304 -b 1 -n 16,1 -kvd fp8" \
         "-c 10000 100000 -b 1 3 4 -n 12,1 16,1 -kvd bf16 -lse" \
         "-c 1 21 63 64 65 256 -b 1 -n 16,1 -kvd bf16 -lse" \
         "-c 16384 -b 4 -n 16,8 16,17 -kvd bf16" \
-        "-c 260 388 -b 1 2 -n 16,8 -kvd bf16"; do
+        "-c 260 388 -b 1 2 -n 16,8 -kvd bf16" \
+        ${mla_msk0_args:+"$mla_msk0_args"}; do
         echo "=== extra: test_mla.py $args ===" | tee -a latest_test.log
         if ! timeout 10m python3 op_tests/test_mla.py $args 2>&1 | tee -a latest_test.log; then
             testFailed=true
