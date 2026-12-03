@@ -379,7 +379,9 @@ def warmup_chunk_kimi_delta_attn(
 
     for lens in steps:
         T, n = sum(lens), len(lens)
-        bounds = torch.tensor([0, *itertools.accumulate(lens)], dtype=torch.int32)
+        bounds = torch.tensor(
+            [0, *itertools.accumulate(lens)], dtype=torch.int32, device="cpu"
+        )
         width = beta_token_stride or H
         kw = {
             "q": rand(1, T, H, D),
