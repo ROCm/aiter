@@ -20,7 +20,7 @@ from flydsl.runtime.device import get_rocm_arch
 import aiter
 import aiter.ops.flydsl.hstu_attention as hstu_kernels
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.hstu_attention import (
     _validate_inputs,
     flydsl_hstu_attention_fwd,
@@ -651,7 +651,7 @@ def _tuned_rows_for(args, rows):
     """
     max_seq_len, _, q, _, v, seq_offsets, _, num_targets, max_attn_len, ctx = args
     key = hstu_kernels._problem_key(
-        hstu_kernels._GPU_ARCH, "bf16", q.shape[1], q.shape[2], v.shape[2],
+        get_rocm_arch(), "bf16", q.shape[1], q.shape[2], v.shape[2],
         seq_offsets.numel() - 1, max_seq_len, max_attn_len > 0, ctx > 0,
         num_targets is not None,
     )  # fmt: skip
@@ -1003,9 +1003,9 @@ def test_tuned_csv_best_duration_wins(tmp_path):
 
 
 def main():
-    if get_gfx() not in HSTU_SUPPORTED_GFX:
+    if get_gfx_runtime() not in HSTU_SUPPORTED_GFX:
         aiter.logger.warning(
-            "flydsl_hstu_attention unsupported on %s; skipping", get_gfx()
+            "flydsl_hstu_attention unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
