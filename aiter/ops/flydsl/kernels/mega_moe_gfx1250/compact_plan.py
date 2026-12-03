@@ -103,6 +103,7 @@ def compact_plan_lds_bytes(
     their alignments; keep it in sync with that function. The dominant term is
     ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
     overflow ``COMPACT_PLAN_LDS_LIMIT`` while a 64-row tile fits."""
+
     def _al(off: int, a: int) -> int:
         return (off + a - 1) // a * a
 
@@ -122,28 +123,28 @@ def compact_plan_lds_bytes(
     tile_cap = (int(compact_cap) + int(tile_m) - 1) // int(tile_m)
 
     off = 0
-    off = _al(off, 128) + hist_dwords * 4            # hist
-    off = _al(off, 16) + segs * 4                    # total
-    off = _al(off, 16) + segs * 4                    # pref
-    off = _al(off, 128) + npes * hist_dwords * 4     # matrix
+    off = _al(off, 128) + hist_dwords * 4  # hist
+    off = _al(off, 16) + segs * 4  # total
+    off = _al(off, 16) + segs * 4  # pref
+    off = _al(off, 128) + npes * hist_dwords * 4  # matrix
     if merge_routes:
-        off = _al(off, 16) + chunk_cap * 4           # routes
-    if use_sparse:                                   # pack + recv (opt-in only)
+        off = _al(off, 16) + chunk_cap * 4  # routes
+    if use_sparse:  # pack + recv (opt-in only)
         off = _al(off, 128) + hist_dwords * 4
         off = _al(off, 128) + npes * hist_dwords * 4
     if emit_runs:
-        for _ in range(4):                           # sendpos, ccl, rcnt, rexcl
+        for _ in range(4):  # sendpos, ccl, rcnt, rexcl
             off = _al(off, 16) + segs * 4
-        off = _al(off, 16) + n_chunks * 4            # ctot
-        off = _al(off, 16) + 4 * 4                   # misc
+        off = _al(off, 16) + n_chunks * 4  # ctot
+        off = _al(off, 16) + 4 * 4  # misc
         if s1f:
-            off = _al(off, 16) + tile_cap * 4        # t2e  (dominant at tile 16)
-            off = _al(off, 16) + epr * bnd_n * 4     # bnd
+            off = _al(off, 16) + tile_cap * 4  # t2e  (dominant at tile 16)
+            off = _al(off, 16) + epr * bnd_n * 4  # bnd
         if stage_send:
-            off = _al(off, 16) + chunk_cap * 4       # send
+            off = _al(off, 16) + chunk_cap * 4  # send
             if plan_blocks > 1:
-                off = _al(off, 16) + segs * 4        # lpos
-                off = _al(off, 16) + segs * 4        # bcnt
+                off = _al(off, 16) + segs * 4  # lpos
+                off = _al(off, 16) + segs * 4  # bcnt
     return off
 
 

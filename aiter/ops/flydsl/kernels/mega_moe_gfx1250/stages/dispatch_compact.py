@@ -153,9 +153,9 @@ def _compact_gemm_tiles(
         # launch fails with hipErrorInvalidValue during decode graph capture.
         # Keep the small tile at every step whose plan LDS still fits.
         from ..compact_plan import (
-            compact_row_capacity,
-            compact_plan_lds_bytes,
             COMPACT_PLAN_LDS_LIMIT,
+            compact_plan_lds_bytes,
+            compact_row_capacity,
         )
 
         _max_routes = int(config.max_tokens_per_rank) * int(config.topk)
