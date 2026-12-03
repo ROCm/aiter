@@ -273,9 +273,11 @@ def _pick_attn_res_separate_bl(tokens: int, l2: int, close_block: bool) -> int:
     return max(1, min(bl, l2))
 
 
-def _get_attn_res_config(config_name: str, *args, **kwargs) -> dict | None:
-    config_dir = resolve_config_dir("fusions", config_name)
-    table = load_config_json(f"{config_dir}/DEFAULT.json", required=False)
+def _get_attn_res_config(
+    config_name: str, *args, backend: str = "triton", required: bool = False, **kwargs
+) -> dict | None:
+    config_dir = resolve_config_dir("fusions", config_name, backend=backend)
+    table = load_config_json(f"{config_dir}/DEFAULT.json", required=required)
     return None if table is None else select_leq_config(table, *args, **kwargs)
 
 
@@ -426,7 +428,6 @@ _GATE_TDM_ARG_ORDER = (
     "D",
     "BD",
     "NUM_WARPS",
-    "PREFETCH",
     "HAS_ONORM",
     "DO_ADD",
     "DO_ADD2",
@@ -437,6 +438,7 @@ _GATE_TDM_ARG_ORDER = (
 
 _ARCH = arch_info.get_arch()
 _GATE_TDM_KERNEL = None
+_GATE_TDM_NUM_WARPS = None
 if _ARCH == "gfx1250":
     from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
         attn_res_gate_tdm_kernel_gfx1250,
@@ -445,6 +447,9 @@ if _ARCH == "gfx1250":
     _GATE_TDM_KERNEL = attn_res_gate_tdm_kernel_gfx1250
     if tuple(_GATE_TDM_KERNEL.arg_names) != _GATE_TDM_ARG_ORDER:
         raise RuntimeError("attn_res_gate_tdm_kernel_gfx1250 signature changed")
+    _GATE_TDM_NUM_WARPS = _get_attn_res_config(
+        "ATTN_RES_GATE_TDM", 1, backend="gluon", required=True
+    )["num_warps"]
 
 
 def _gate_tdm_supports(br: torch.Tensor, D: int) -> bool:
@@ -482,12 +487,6 @@ def _use_gate_tdm(
             "and close_block=False"
         )
     return supported
-
-
-def _pick_gate_tdm_config(tokens: int) -> tuple[int, int]:
-    config_dir = resolve_config_dir("fusions", "ATTN_RES_GATE_TDM", backend="gluon")
-    config = select_leq_config(load_config_json(f"{config_dir}/DEFAULT.json"), tokens)
-    return config["num_warps"], config["PREFETCH"]
 
 
 def _assert_launch_cache_key(kernel, cached, grid_n: int, kwargs: dict) -> None:
@@ -792,10 +791,9 @@ def _launch_gate_tdm(
     do_add2,
     quant,
     out_quant_dtype,
-    batch_invariant,
 ) -> None:
     """attn_res_gate on the gfx1250 Gluon TDM kernel."""
-    num_warps, prefetch = _pick_gate_tdm_config(1 if batch_invariant else N)
+    num_warps = _GATE_TDM_NUM_WARPS
     res_stride_n, res_stride_l, _ = br.stride()
     fp8_max = _dtype_max(out_quant_dtype) if quant else 1.0
     argv = (
@@ -818,7 +816,6 @@ def _launch_gate_tdm(
         D,
         max(256 * num_warps, _next_pow2(D)),  # BD: at least one layout repeat
         num_warps,  # NUM_WARPS
-        prefetch,  # PREFETCH
         has_onorm,  # HAS_ONORM
         do_add,  # DO_ADD
         do_add2,  # DO_ADD2
@@ -852,7 +849,6 @@ def _launch_gate_tdm(
             do_add2,
             quant,
             num_warps,
-            prefetch,
         )
     else:
         key = None
@@ -918,8 +914,9 @@ def attn_res_gate(
 
     - backend: ``None`` (default) uses the gfx1250 Gluon TDM kernel where it
       is supported and ``N > 256``, else the Triton kernel. ``"arch"`` uses
-      Gluon for all supported token counts and Triton otherwise. This mode
-      fixes each kernel's configuration across token counts for batch invariance.
+      Gluon for all supported token counts and Triton otherwise. Its Triton
+      fallback uses the N=1 config without SEPARATE to keep batches invariant.
+      Prefill on that fallback can be slower than with ``backend=None``.
       ``"triton"`` forces Triton; ``"gluon"`` raises on unsupported inputs.
       The Gluon kernel needs gfx1250, a bf16 or fp16
       ``block_residual`` with ``B >= 1``, ``D <= 8192`` and 16-byte aligned
@@ -1030,7 +1027,6 @@ def attn_res_gate(
             do_add2,
             quant,
             out_quant_dtype,
-            backend == "arch",
         )
     else:
         L2 = max(1, _next_pow2(L))

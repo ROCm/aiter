@@ -4,7 +4,7 @@
 """gfx1250 Gluon kernel of ``attn_res_gate``.
 
 The math is the packed + prefix ``SEPARATE`` path of ``attnres_fwd_kernel``.
-The block_residual rows go from HBM to LDS with TENSOR_LOAD_TO_LDS, ``PREFETCH``
+The block_residual rows go from HBM to LDS with TENSOR_LOAD_TO_LDS, two
 rows before the row that the loop reduces. This hides the row load latency
 without more VGPRs.
 """
@@ -32,7 +32,6 @@ _attn_res_gate_tdm_kernel_gfx1250_repr = make_kernel_repr(
         "D",
         "BD",
         "NUM_WARPS",
-        "PREFETCH",
         "HAS_ONORM",
         "DO_ADD",
         "DO_ADD2",
@@ -63,7 +62,6 @@ def attn_res_gate_tdm_kernel_gfx1250(
     D: gl.constexpr,
     BD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    PREFETCH: gl.constexpr,
     HAS_ONORM: gl.constexpr,
     DO_ADD: gl.constexpr,
     DO_ADD2: gl.constexpr,
@@ -72,7 +70,7 @@ def attn_res_gate_tdm_kernel_gfx1250(
 ):
     """One program per token. ``prefix``, ``add_hidden``, ``add_hidden2``,
     ``prefix_out`` and ``o`` are contiguous ``[N, D]``. Requires B >= 1."""
-    gl.static_assert(PREFETCH == 2)
+    PREFETCH: gl.constexpr = 2
     layout: gl.constexpr = gl.BlockedLayout([8], [32], [NUM_WARPS], [0])
     t = gl.program_id(0).to(gl.int64)
     o_d = gl.arange(0, BD, layout=layout)
@@ -124,8 +122,8 @@ def attn_res_gate_tdm_kernel_gfx1250(
             gl.amd.cdna5.tdm.async_wait(1)
         else:
             gl.amd.cdna5.tdm.async_wait(0)
-        # AMD's membar pass joins the completed slices and the previous row's
-        # LDS reads before refill; test_attn_res_tdm_asm guards this barrier.
+        # TritonAMDGPUMembar::runOnOperation (TritonAMDGPUToLLVM/Membar.cpp, Triton 3.9)
+        # inserts the workgroup barrier that orders all waves' LDS accesses before refill.
         gl.amd.cdna5.tdm.async_load(
             desc,
             [i_l + PREFETCH, 0],

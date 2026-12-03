@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Guard the compiler barrier between the TDM wait and shared-memory access."""
+"""Check the gfx1250 Gluon workgroup barrier between the TDM wait and LDS reuse."""
 
 import re
 

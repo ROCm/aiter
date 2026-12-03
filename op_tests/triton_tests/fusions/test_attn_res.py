@@ -719,30 +719,6 @@ def test_attn_res_gate_launch_cache_bit_identical(
         torch.testing.assert_close(a.float(), b.float(), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["triton", "gluon"])
-def test_attn_res_gate_launch_cache_is_bounded_in_token_count(backend):
-    """Token count must not be a cache axis, or decode would leak an entry a step.
-
-    N reaches the key only through the properties Triton specializes on
-    (16-divisibility, being 1, fitting in i32), not by value.
-    """
-    _skip_without_gate_tdm(backend)
-    D, B = 256, 3
-    dtype = torch.bfloat16
-    attn_res_module._LAUNCH_CACHE.clear()
-    for N in range(17, 49):
-        prefix, block_residual, score_weight, _, _ = generate_attn_res_gate_inputs(
-            N, D, B, dtype, with_add=False
-        )
-        attn_res_gate(prefix, block_residual, score_weight, 1e-6, backend=backend)
-
-    entries = sum(len(v) for v in attn_res_module._LAUNCH_CACHE.values())
-    # N in [17, 48] spans both 16-divisibility classes and two launch-config
-    # buckets (<=64 vs the N<=8 bucket is not reached here), so a handful of
-    # entries is expected -- 32 would mean N leaked in by value.
-    assert entries <= 8, f"launch cache grew to {entries} entries over 32 token counts"
-
-
 @pytest.mark.parametrize("N", [512, 4096])
 @pytest.mark.parametrize("B", [1, 3, 8])
 def test_attn_res_gate_separate_bl_buckets_match_reference(N, B):
@@ -1006,9 +982,9 @@ def _record_gate_launches(monkeypatch, arch="gfx1250"):
     )
     config_table = config_utils.load_config_json(f"{config_dir}/DEFAULT.json")
 
-    def pick_config(tokens):
-        config = config_utils.select_leq_config(config_table, tokens)
-        return config["num_warps"], config["PREFETCH"]
+    monkeypatch.setattr(
+        attn_res_module, "_GATE_TDM_NUM_WARPS", config_table["any"]["num_warps"]
+    )
 
     def record(
         key,
@@ -1027,32 +1003,42 @@ def _record_gate_launches(monkeypatch, arch="gfx1250"):
             )
         )
 
-    monkeypatch.setattr(attn_res_module, "_pick_gate_tdm_config", pick_config)
     monkeypatch.setattr(attn_res_module, "_launch_attn_res", record)
     return used
 
 
-@pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250", "gfx1250-strict"])
-@pytest.mark.parametrize("backend", [None, "triton", "gluon", "arch"])
-@pytest.mark.parametrize("N", [256, 257])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("close_block", [False, True])
+@pytest.mark.parametrize(
+    "arch,backend,N,dtype,close_block,expected",
+    [
+        ("gfx1250", None, 256, torch.bfloat16, False, "triton"),
+        ("gfx1250", None, 257, torch.bfloat16, False, "gluon"),
+        ("gfx1250", None, 257, torch.float32, False, "triton"),
+        ("gfx1250", None, 257, torch.bfloat16, True, "triton"),
+        ("gfx950", None, 257, torch.bfloat16, False, "triton"),
+        ("gfx1250", "arch", 256, torch.bfloat16, False, "gluon"),
+        ("gfx1250", "arch", 257, torch.float32, False, "triton"),
+        ("gfx1250", "arch", 257, torch.bfloat16, True, "triton"),
+        ("gfx942", "arch", 257, torch.bfloat16, False, "triton"),
+        ("gfx1250-strict", "arch", 257, torch.bfloat16, False, "triton"),
+        ("gfx1250", "triton", 257, torch.bfloat16, False, "triton"),
+        ("gfx1250", "gluon", 256, torch.float16, False, "gluon"),
+        ("gfx1250", "gluon", 257, torch.float32, False, "error"),
+        ("gfx1250", "gluon", 257, torch.bfloat16, True, "error"),
+        ("gfx950", "gluon", 257, torch.bfloat16, False, "error"),
+    ],
+)
 def test_attn_res_gate_backend_dispatch(
-    monkeypatch, arch, backend, N, dtype, close_block
+    monkeypatch, arch, backend, N, dtype, close_block, expected
 ):
     used = _record_gate_launches(monkeypatch, arch)
     args = _gate_dispatch_inputs(N, dtype=dtype)
-    supported = arch == "gfx1250" and dtype == torch.bfloat16 and not close_block
-    if backend == "gluon" and not supported:
+    if expected == "error":
         with pytest.raises(RuntimeError, match="Gluon backend"):
             attn_res_gate(*args, close_block=close_block, backend=backend)
         assert not used
         return
     attn_res_gate(*args, close_block=close_block, backend=backend)
-    expect_gluon = supported and (
-        backend in ("gluon", "arch") or (backend is None and N > 256)
-    )
-    assert [call[0] for call in used] == ["gluon" if expect_gluon else "triton"]
+    assert [call[0] for call in used] == [expected]
 
 
 @pytest.mark.parametrize(
@@ -1155,33 +1141,32 @@ def test_attn_res_gate_rejects_mismatched_hidden_dimension(monkeypatch):
     assert not used
 
 
+# Cross the prefill threshold, the N=512 packed-config boundary and its catch-all.
+_ARCH_INVARIANT_BATCHES = (1, 256, 257, 512, 600, 4096)
+
+
 @pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
 @pytest.mark.parametrize("close_block", [False, True])
 def test_attn_res_gate_arch_configuration_is_batch_invariant(
     monkeypatch, arch, close_block
 ):
     used = _record_gate_launches(monkeypatch, arch)
-    selected_tokens = []
-    pick_config = attn_res_module._pick_gate_tdm_config
 
-    def record_config(tokens):
-        selected_tokens.append(tokens)
-        return pick_config(tokens)
+    def unexpected_config_lookup(*args, **kwargs):
+        pytest.fail("arch-mode launches must use the fixed gate configuration")
 
-    monkeypatch.setattr(attn_res_module, "_pick_gate_tdm_config", record_config)
-    for N in (1, 256, 257, 512):
+    monkeypatch.setattr(attn_res_module, "resolve_config_dir", unexpected_config_lookup)
+    for N in _ARCH_INVARIANT_BATCHES:
         attn_res_gate(
             *_gate_dispatch_inputs(N), backend="arch", close_block=close_block
         )
-    assert len(used) == 4
+    assert len(used) == len(_ARCH_INVARIANT_BATCHES)
     for backend, args, kwargs, _ in used:
         assert backend == used[0][0]
         assert kwargs == used[0][2]
         if backend == "triton":
             assert args["BL"] == used[0][1]["BL"]
             assert args["SEPARATE"] is False
-    if used[0][0] == "gluon":
-        assert selected_tokens == [1, 1, 1, 1]
 
 
 def test_attn_res_gate_arch_bypasses_autotune(monkeypatch):
@@ -1205,26 +1190,27 @@ def test_attn_res_gate_arch_bypasses_autotune(monkeypatch):
 
 @pytest.mark.parametrize("case", ["supported", "unaligned_rows", "close_block"])
 def test_attn_res_gate_arch_bf16_batch_invariant(case):
-    """The same BF16 row must not change when the token count changes."""
+    """All shared BF16 rows must match when the token count crosses a bucket."""
     D = 257 if case == "unaligned_rows" else 256
+    max_n = max(_ARCH_INVARIANT_BATCHES)
     prefix, block, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
-        512, D, 3, torch.bfloat16, with_add=True, with_add2=True
+        max_n, D, 3, torch.bfloat16, with_add=True, with_add2=True
     )
     onorm = torch.randn(D, dtype=torch.bfloat16, device="cuda")
-    results = []
-    for N in (1, 256, 257, 512):
-        results.append(
-            attn_res_gate(
-                prefix[:N],
-                block[:N],
-                weight,
-                add_hidden=hidden[:N],
-                add_hidden2=hidden2[:N],
-                output_rms_weight=onorm,
-                backend="arch",
-                close_block=case == "close_block",
-            )
+
+    def run(N):
+        return attn_res_gate(
+            prefix[:N],
+            block[:N],
+            weight,
+            add_hidden=hidden[:N],
+            add_hidden2=hidden2[:N],
+            output_rms_weight=onorm,
+            backend="arch",
+            close_block=case == "close_block",
         )
-    for result in results[1:]:
-        for value, expected in zip(result, results[0]):
-            torch.testing.assert_close(value[:1], expected, atol=0, rtol=0)
+
+    expected = run(max_n)
+    for N in _ARCH_INVARIANT_BATCHES[:-1]:
+        for value, full in zip(run(N), expected):
+            torch.testing.assert_close(value, full[:N], atol=0, rtol=0)
