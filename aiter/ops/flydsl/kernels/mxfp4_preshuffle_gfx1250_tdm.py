@@ -19,8 +19,7 @@ from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
-from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
-from .communication_ops_utils import atomic_add_agent
+from .buffer_ops import buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
     batched_silu_swiglu,
@@ -52,7 +51,6 @@ from .quant_utils import (
     emit_cvt_scalef32_pk8_fp4_f32,
     emit_cvt_scalef32_pk8_fp8_f32,
 )
-from .splitk_epilogue import CPOL_COHERENT
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -250,15 +248,11 @@ def build_gemm_a8w4_tdm_task(
     defer_c_wait=0,
     tdm_snop=0,
     k_waves=1,
-    k_grid=1,
-    m_alignment=0,
     expert_tile_m=0,
     direct_expert_map=0,
     packed_expert_map=0,
-    persistent_single_task=0,
     persistent_contiguous_chunks=0,
     reuse_resident_b=0,
-    reuse_persistent_map_loads=0,
     defer_output_store_wait=0,
     ds_first_n=-1,  # -1: per-shape HYPER_PARAMS default
     mma_prio=0,
@@ -349,10 +343,6 @@ def build_gemm_a8w4_tdm_task(
         assert not (
             enable_ep_scatter and ep_quant_bits
         ), "persistent EP scatter requires an unquantized combine wire"
-    else:
-        assert (
-            not persistent_single_task
-        ), "single-task mode requires persistent workers"
     # Resolve per-row settings before specializing the layout and cache key.
     assert lds_soa_load_interleave in (0, 1), "lds_soa_load_interleave must be 0 or 1"
     planar_lds_on = int(bool(PLANAR_LDS or lds_soa_load_interleave))
@@ -368,8 +358,6 @@ def build_gemm_a8w4_tdm_task(
     WAVE = 32
     PACK_TK = tile_k // 2
     KWS = tile_k // WMMA_K
-    ROW_ALIGNMENT = m_alignment if m_alignment else tile_m
-    assert ROW_ALIGNMENT % tile_m == 0, "row alignment must divide into M tiles"
     # K may end on half a k128 (K % 128 == 64, e.g. 576 = 4 x 128 + 64): the
     # weights stay unpadded and only the scales are laid out per whole k128.
     K_HALF_STEP = WMMA_K // 2
@@ -404,35 +392,12 @@ def build_gemm_a8w4_tdm_task(
             raise ValueError("k_waves needs a plain (non-persistent, unclustered) grid")
         if enable_ep_scatter or tdm_as_in_prologue:
             raise ValueError("k_waves does not support EP scatter or the As prologue")
-        if (
-            persistent_single_task
-            or persistent_contiguous_chunks
-            or reuse_resident_b
-            or reuse_persistent_map_loads
-            or defer_output_store_wait
-        ):
-            raise ValueError(
-                "k_waves does not support the persistent task-scheduling, "
-                "resident-B, map-reuse or deferred-store-wait options"
-            )
-        K_TILES = K_TILES // k_waves
-    # Cross-workgroup split-K: grid z picks a K slice (combined with k_waves);
-    # each split parks fp32 partials, the last arrival sums them and alone keeps
-    # the tile, and the others blank their epilogue via mn_oob like k_waves does.
-    if k_grid > 1:
-        if K_TILES % k_grid or K % tile_k:
-            raise ValueError(f"k_grid={k_grid} must divide K tiles of K={K}/{tile_k}")
-        if cluster_m > 1 or cluster_n > 1 or explicit_tile:
-            raise ValueError("k_grid needs an unclustered grid")
         if persistent_contiguous_chunks or reuse_resident_b or defer_output_store_wait:
             raise ValueError(
-                "k_grid does not support contiguous/resident/deferred tasks"
+                "k_waves does not support the persistent task-scheduling, "
+                "resident-B or deferred-store-wait options"
             )
-        if enable_ep_scatter or tdm_as_in_prologue or has_bias:
-            raise ValueError(
-                "k_grid does not support EP scatter, the As prologue or bias"
-            )
-        K_TILES = K_TILES // k_grid
+        K_TILES = K_TILES // k_waves
     # Double buffering is sufficient: the carry reads the other LDS buffer
     # before the post-compute barrier permits reusing the current buffer.
     next_stage_on = 1 if (next_stage_prefetch and num_buffers >= 2) else 0
@@ -770,7 +735,6 @@ def build_gemm_a8w4_tdm_task(
     _epq = f"_epq{ep_quant_bits}" if ep_quant_bits else ""
     _epq += "_rmsdefer" if post_gemm2_rmsnorm else ""
     _persistent = f"_pw{persistent_workers}" if persistent_workers else ""
-    _persistent_single = "_pw1task" if persistent_single_task else ""
     _packed_expert_map = "_packedemap" if packed_expert_map else ""
     _contiguous_chunks = "_contigtasks" if persistent_contiguous_chunks else ""
     _resident_b = "_residentb" if reuse_resident_b else ""
@@ -783,13 +747,9 @@ def build_gemm_a8w4_tdm_task(
     _prefence += "_ab2"
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
     _malign = f"_ma{m_align}" if m_align else ""
-    _reuse_map = "_reusemap" if reuse_persistent_map_loads else ""
     _defer_output_store_wait = (
-        "_deferstorewait"
-        if persistent_workers and not persistent_single_task and defer_output_store_wait
-        else ""
+        "_deferstorewait" if persistent_workers and defer_output_store_wait else ""
     )
-    _row_align = f"_ra{ROW_ALIGNMENT}" if ROW_ALIGNMENT > tile_m else ""
     _direct_expert_map = f"_demap{expert_tile_m}" if direct_expert_map else ""
     _malign += "_dcw" if (defer_c_wait and enable_ep_scatter) else ""
     _kname = (
@@ -801,14 +761,13 @@ def build_gemm_a8w4_tdm_task(
         f"{_b_tdm_th}{_waves_per_tensor}{_ep}{_epq}"
         f"{_mma_group}{_ds_first}{_ds_group}{_ds_wait}{_mma_prio}"
         f"{_explicit_vgpr_partition}{_planar_lds}"
-        f"{_interleaved_lds_load}{_persistent}{_persistent_single}"
+        f"{_interleaved_lds_load}{_persistent}"
         f"{_contiguous_chunks}{_resident_b}{_drain}"
         f"_et{int(tdm_early_timeout)}{_wmma_2x4}"
         f"{_prefence}_earlyacc"
-        f"{_reuse_map}{_defer_output_store_wait}"
+        f"{_defer_output_store_wait}"
         f"{_packed_expert_map}"
-        f"{_direct_expert_map}{_row_align}{_malign}{_kwaves}"
-        f"{f'_kg{k_grid}' if k_grid > 1 else ''}"
+        f"{_direct_expert_map}{_malign}{_kwaves}"
         f"{'_ipf' if INST_PREFETCH else ''}"
     )
 
@@ -825,13 +784,10 @@ def build_gemm_a8w4_tdm_task(
     # The direct expert map is a kernel argument only when it is read, so the
     # default kernel ABI (and its preloaded kernarg prefix) is unchanged.
     expert_map_arg_type = fx.Pointer if direct_expert_map else Constexpr[int]
-    splitk_arg_type = fx.Pointer if k_grid > 1 else Constexpr[int]
     # N is compiled in for the grouped launcher; the S1F stage-1 kernel
     # (explicit_tile) passes a traced width, as on main.
     n_arg_type = fx.Int32 if explicit_tile else Constexpr[int]
-    defer_output_store_wait_on = (
-        persistent_workers and not persistent_single_task and defer_output_store_wait
-    )
+    defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     # The leading parameters keep the positional ABI of external callers (the
     # S1F stage-1 kernel); the per-task flag and the direct expert map follow
@@ -856,8 +812,6 @@ def build_gemm_a8w4_tdm_task(
         schedule_rows: task_index_type,
         needs_persistent_fence: task_flag_type = 0,
         arg_m_expert_tile_map: expert_map_arg_type = 0,
-        arg_splitk_ws: splitk_arg_type = 0,
-        arg_splitk_sem: splitk_arg_type = 0,
     ):
         # A persistent task runs inside a kernel that has already prefetched.
         if const_expr(INST_PREFETCH and not persistent_workers):
@@ -876,20 +830,6 @@ def build_gemm_a8w4_tdm_task(
             # sees the same wave ids as an unsplit workgroup.
             k_group = wave // num_waves
             wave = wave % num_waves
-        # Persistent workers fold the split into the task id, split outermost.
-        kg_base_tasks = (
-            ceildiv(schedule_rows, tile_m) * ceildiv(i32_n, tile_n)
-            if k_grid > 1 and persistent_workers
-            else 1
-        )
-        k_split = (
-            (task_id // kg_base_tasks if persistent_workers else fx.block_idx.z)
-            if k_grid > 1
-            else 0
-        )
-        if const_expr(k_grid > 1 and persistent_workers):
-            bid_x = bid_x - k_split * kg_base_tasks
-        k_slice = k_split * k_waves + k_group if k_grid > 1 else k_group
         lane = tid % WAVE
         lane16 = lane % 16
         kgrp = lane // 16
@@ -951,11 +891,6 @@ def build_gemm_a8w4_tdm_task(
             elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
         )
         tile_map = fx.recast_iter(i32_ptr, arg_m_tile_map)
-        reuse_map_loads = (
-            persistent_workers
-            and not persistent_single_task
-            and reuse_persistent_map_loads
-        )
         # Seed the direct-map results so they stay defined on every path.
         expert_end = blk_m * 0
         reuse_b_tile = fx.Boolean(False)
@@ -965,8 +900,7 @@ def build_gemm_a8w4_tdm_task(
             has_work = True
             expert = fx.Int32(tile_meta[0][0])
         else:
-            # Persistent workers already loaded this count as schedule_rows.
-            valid_rows = schedule_rows if reuse_map_loads else tile_map[n_experts - 1]
+            valid_rows = tile_map[n_experts - 1]
             has_work = blk_m < valid_rows
 
             # In-kernel bisect: find the expert owning this valid M-tile.  Seed the
@@ -1034,17 +968,6 @@ def build_gemm_a8w4_tdm_task(
             in_expert = blk_m >= start
             has_work = has_work & in_expert
             expert = in_expert.select(expert, n_experts)
-        if const_expr(ROW_ALIGNMENT > tile_m):
-            # Skips padding between experts, free more resources in decode
-            expert_safe = (expert < n_experts).select(expert, n_experts - 1)
-            has_prev_expert = expert_safe > 0
-            prev_expert = has_prev_expert.select(expert_safe - 1, 0)
-            prev_end = tile_map[prev_expert]
-            aligned_prev_end = (
-                (prev_end + ROW_ALIGNMENT - 1) // ROW_ALIGNMENT * ROW_ALIGNMENT
-            )
-            expert_start = has_prev_expert.select(aligned_prev_end, 0)
-            has_work = has_work & (expert < n_experts) & (blk_m >= expert_start)
         eb64 = fx.Int64(expert)
         B_BATCH_ROWS = n64 // 16
         N_SUPERS = ceildiv(n64, 32)
@@ -1062,7 +985,7 @@ def build_gemm_a8w4_tdm_task(
             # min(tile_m, end - blk_m): every use compares a row < tile_m with
             # it or clamps a TDM extent to the tile, so the clip is exact.
             mn_oob = fx.Int32(tile_meta[0][1])
-        elif const_expr(direct_expert_map and (reuse_map_loads or packed_expert_map)):
+        elif const_expr(direct_expert_map and packed_expert_map):
             mn_oob = expert_end - blk_m
         else:
             mn_oob = (
@@ -1290,9 +1213,9 @@ def build_gemm_a8w4_tdm_task(
             so it is kept only to assert the two agree.
             """
             nw = len(wv)
-            if const_expr((k_waves > 1 or k_grid > 1) and k_adv):
+            if const_expr(k_waves > 1 and k_adv):
                 # This group's first k-tile, in the view's element units.
-                g_off = g_off + fx.Int64(k_slice * K_TILES) * fx.Int64(
+                g_off = g_off + fx.Int64(k_group * K_TILES) * fx.Int64(
                     k_adv // 4 if on_i32 else k_adv
                 )
             if pad is not None:
@@ -2527,110 +2450,6 @@ def build_gemm_a8w4_tdm_task(
                         )
                 mn_oob = (k_group == 0).select(mn_oob, mn_oob * 0)
 
-            if const_expr(k_grid > 1):
-                # Group-0 lanes hold the workgroup's sums; park them lane-major so
-                # each split finds its peers' values at its own offset.
-                if const_expr(k_waves == 1):
-                    pipeline_fence(outstanding=0)
-                KG_CHUNKS = WMMA_VECTOR_DWORDS // 4
-                KG_LANES = num_waves * WAVE
-                kg_tid = fx.Int32(tid % KG_LANES)
-                ws_tile_b = n_acc * KG_CHUNKS * KG_LANES * 16
-                tile_id = fx.Int64(
-                    (blk_m // tile_m) * ceildiv(i32_n, tile_n) + blk_n // tile_n
-                )
-                plane_b = fx.Int32(i32_m) * fx.Int32(i32_n * 4)
-                ws_rsrc = create_buffer_resource_from_addr(
-                    fx.Int64(fx.ptrtoint(arg_splitk_ws)) + tile_id * ws_tile_b,
-                    num_records_bytes=fx.Int64(plane_b) * (k_grid - 1) + ws_tile_b,
-                )
-
-                def kg_off(idx, q):
-                    return ((idx * KG_CHUNKS + q) * KG_LANES + kg_tid) * 4
-
-                if k_group == 0:
-                    for idx in range_constexpr(n_acc):
-                        v = Vec(c_frags[idx].load())
-                        for q in range_constexpr(KG_CHUNKS):
-                            buffer_store(
-                                Vec.from_elements(
-                                    [v[q * 4 + i] for i in range_constexpr(4)],
-                                    fx.Float32,
-                                ).ir_value(),
-                                ws_rsrc,
-                                kg_off(idx, q),
-                                cache_modifier=CPOL_COHERENT,
-                                soffset_bytes=fx.Int32(k_split) * plane_b,
-                            )
-                # The store wait is the release; peers read with CPOL_COHERENT.
-                rocdl.s_wait_storecnt(0)
-                workgroup_barrier()
-                # Identify the reducing workgroup: the last split to arrive sums
-                # the partials.
-                sem_addr = fx.Int64(fx.ptrtoint(arg_splitk_sem)) + tile_id * 4
-                if fx.Int32(tid) == fx.Int32(0):
-                    arrival = fx.Int32(atomic_add_agent(sem_addr, fx.Int32(1)))
-                    lds_store_b32(stC_idx, 0, Vec.from_elements([arrival], fx.Int32))
-                workgroup_barrier()
-                kg_last = Vec(lds_load_b32(stC_idx, fx.Int32(0)))[0] == fx.Int32(
-                    k_grid - 1
-                )
-                workgroup_barrier()
-                # Only the reducer's group 0 reads, and only its peers' partials:
-                # every other read gets a zero-size resource, so it returns 0
-                # without touching memory and no value is defined under a branch.
-                # The reducer's own partial comes from registers, and the sum
-                # keeps split order so it does not depend on arrival order.
-                kg_reduce = kg_last & (k_group == 0) if k_waves > 1 else kg_last
-                ws_tile_base = (
-                    fx.Int64(fx.ptrtoint(arg_splitk_ws)) + tile_id * ws_tile_b
-                )
-                kg_own = []
-                kg_rsrcs = []
-                for s in range_constexpr(k_grid):
-                    own_s = fx.Int32(k_split) == fx.Int32(s)
-                    read_s = kg_reduce & (fx.Int32(k_split) != fx.Int32(s))
-                    kg_own.append(own_s)
-                    kg_rsrcs.append(
-                        create_buffer_resource_from_addr(
-                            ws_tile_base + fx.Int64(plane_b) * s,
-                            num_records_bytes=fx.Int64(
-                                read_s.select(fx.Int32(ws_tile_b), fx.Int32(0))
-                            ),
-                        )
-                    )
-                for idx in range_constexpr(n_acc):
-                    own = Vec(c_frags[idx].load())
-                    tot = []
-                    for q in range_constexpr(KG_CHUNKS):
-                        acc4 = None
-                        for s in range_constexpr(k_grid):
-                            peer = Vec(
-                                buffer_load(
-                                    kg_rsrcs[s],
-                                    kg_off(idx, q),
-                                    vec_width=4,
-                                    dtype=T.i32,
-                                    cache_modifier=CPOL_COHERENT,
-                                )
-                            ).bitcast(fx.Float32)
-                            part = [
-                                kg_own[s].select(own[q * 4 + i], peer[i])
-                                for i in range_constexpr(4)
-                            ]
-                            acc4 = (
-                                part
-                                if acc4 is None
-                                else [acc4[i] + part[i] for i in range_constexpr(4)]
-                            )
-                        tot += acc4
-                    c_frags[idx].store(Vec.from_elements(tot, fx.Float32).ir_value())
-                if kg_last:  # noqa: SIM102 - traced condition
-                    if fx.Int32(tid) == fx.Int32(0):
-                        # Undo with the same atomic so the next launch starts at 0.
-                        atomic_add_agent(sem_addr, fx.Int32(-k_grid))
-                mn_oob = kg_last.select(mn_oob, mn_oob * 0)
-
             accs = []
             output_fragments_per_acc = WMMA_N // 16
             for idx in range_constexpr(n_acc):
@@ -3265,7 +3084,7 @@ def build_gemm_a8w4_tdm_task(
                 # Same region as drain_start / epi_start (inside has_work).
                 item_hooks[0]["epi_end"]()
 
-        if const_expr(persistent_workers > 0 and not persistent_single_task):
+        if const_expr(persistent_workers > 0):
             if const_expr(raw_drain or defer_c_wait):
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either
@@ -3347,20 +3166,14 @@ def launch_gemm_a8w4_tdm(
     k_waves: Constexpr[int] = 1,
     post_gemm2_rmsnorm: Constexpr[int] = 0,
     arg_m_expert_tile_map: fx.Pointer = None,
-    m_alignment: Constexpr[int] = 0,
     expert_tile_m: Constexpr[int] = 0,
     direct_expert_map: Constexpr[int] = 0,
     packed_expert_map: Constexpr[int] = 0,
-    persistent_single_task: Constexpr[int] = 0,
     persistent_contiguous_chunks: Constexpr[int] = 0,
     reuse_resident_b: Constexpr[int] = 0,
-    reuse_persistent_map_loads: Constexpr[int] = 0,
     defer_output_store_wait: Constexpr[int] = 0,
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
-    k_grid: Constexpr[int] = 1,
-    arg_splitk_ws: fx.Pointer = None,
-    arg_splitk_sem: fx.Pointer = None,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3426,22 +3239,16 @@ def launch_gemm_a8w4_tdm(
         a_preshuffled=a_preshuffled,
         m_align=m_align,
         k_waves=k_waves,
-        k_grid=k_grid,
-        m_alignment=m_alignment,
         expert_tile_m=expert_tile_m,
         direct_expert_map=direct_expert_map,
         packed_expert_map=packed_expert_map,
-        persistent_single_task=persistent_single_task,
         persistent_contiguous_chunks=persistent_contiguous_chunks,
         reuse_resident_b=reuse_resident_b,
-        reuse_persistent_map_loads=reuse_persistent_map_loads,
         defer_output_store_wait=defer_output_store_wait,
         ds_first_n=ds_first_n,
         mma_prio=mma_prio,
     )
-    defer_output_store_wait_on = (
-        persistent_workers and not persistent_single_task and defer_output_store_wait
-    )
+    defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
@@ -3460,8 +3267,6 @@ def launch_gemm_a8w4_tdm(
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
         arg_m_expert_tile_map: fx.Pointer,
-        arg_splitk_ws: fx.Pointer,
-        arg_splitk_sem: fx.Pointer,
     ):
         if const_expr(INST_PREFETCH):
             prefetch_kernel_code(block // 32)
@@ -3488,8 +3293,6 @@ def launch_gemm_a8w4_tdm(
                 rows,
                 needs_persistent_fence,
                 arg_m_expert_tile_map if direct_expert_map else 0,
-                arg_splitk_ws if k_grid > 1 else 0,
-                arg_splitk_sem if k_grid > 1 else 0,
             )
 
         if const_expr(persistent_workers > 0):
@@ -3503,11 +3306,8 @@ def launch_gemm_a8w4_tdm(
             )
             tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
             rows = tile_map[n_experts - 1]
-            tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n) * k_grid
-            if const_expr(persistent_single_task):
-                if fx.block_idx.x < tasks:
-                    run_task(fx.block_idx.x, rows, 0)
-            elif const_expr(persistent_contiguous_chunks):
+            tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
+            if const_expr(persistent_contiguous_chunks):
                 assert cluster_m == 1 and cluster_n == 1
                 tasks_per_worker = tasks // persistent_workers
                 extra_tasks = tasks - tasks_per_worker * persistent_workers
@@ -3538,10 +3338,6 @@ def launch_gemm_a8w4_tdm(
         arg_ep_row_map = arg_c
     if arg_quant_scale is None:
         arg_quant_scale = arg_c
-    if arg_splitk_ws is None:
-        arg_splitk_ws = arg_c
-    if arg_splitk_sem is None:
-        arg_splitk_sem = arg_c
     expert_map_ptr = (
         arg_m_expert_tile_map if arg_m_expert_tile_map is not None else arg_c
     )
@@ -3568,19 +3364,16 @@ def launch_gemm_a8w4_tdm(
             else ((m_tiles + cluster_m - 1) // cluster_m) * n_tiles
         ),
         cluster_m,
-        1 if persistent_workers else k_grid,
+        1,
     )
     # Ternaries, not if/else: @flyc.jit does not let branch-local names escape.
     # The static path launches gemm_task itself: its task coordinates are
     # compile-time zeros and the expert map is an argument only when read.
     launch_kernel = kernel if persistent_workers else gemm_task
     launch_args = (
-        kargs + (expert_map_ptr, arg_splitk_ws, arg_splitk_sem)
+        kargs + (expert_map_ptr,)
         if persistent_workers
-        else kargs
-        + (0, 0, 0)
-        + ((expert_map_ptr,) if direct_expert_map else (0,))
-        + ((arg_splitk_ws, arg_splitk_sem) if k_grid > 1 else ())
+        else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
     )
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the
