@@ -459,7 +459,7 @@ def build_hstu_attention_fwd_pp(
         )
 
         # ---- Thread / lane indices ----
-        tid = fx.Int32(gpu.thread_idx.x)
+        tid = gpu.thread_idx.x
         wave_id = tid // fx.Int32(WARP_SIZE)
         lane = tid % fx.Int32(WARP_SIZE)
         lane_mod_16 = lane % fx.Int32(MFMA_N)
@@ -473,7 +473,7 @@ def build_hstu_attention_fwd_pp(
         grp_tid = tid - is_g0.select(fx.Int32(0), fx.Int32(GRP_THREADS))
 
         # ---- Group-major grid decode -> (batch_idx, head_idx, q_tile_idx) ----
-        block_id = fx.Int32(gpu.block_idx.x)
+        block_id = gpu.block_idx.x
         grid_group = block_id % fx.Int32(NUM_GRID_GROUPS)
         pos_in_group = block_id // fx.Int32(NUM_GRID_GROUPS)
         local_hz_idx = pos_in_group // num_q_tiles
@@ -536,13 +536,13 @@ def build_hstu_attention_fwd_pp(
         _kv_b1 = fx.get_iter(v[fx.Int64(0), fx.Int32(0), None])
         kv_base_delta = is_g0.select(
             fx.Int64(0),
-            fx.Int64(fx.ptrtoint(_kv_b1)) - fx.Int64(fx.ptrtoint(_kv_b0)),
+            fx.ptrtoint(_kv_b1) - fx.ptrtoint(_kv_b0),
         )
 
         def kv_row_addr(row_i64):
             """This group's per-lane ROW address (base + row + head), as i64."""
             it = fx.get_iter(k[row_i64, head_idx, None])
-            return fx.Int64(fx.ptrtoint(it)) + kv_base_delta
+            return fx.ptrtoint(it) + kv_base_delta
 
         # Buffer descriptor based at (seq_start, head) with `num_records` set to
         # this sequence's extent: a staged row past the sequence reads back zero
@@ -1645,11 +1645,10 @@ def build_hstu_attention_fwd_pp(
 
             # ---- Prologue: K(first), and V(first)'s chunk 0 for the rotation ----
             first = kv_tile_start
-            _t_first = fx.Int32(first) * fx.Int32(BLOCK_N)
-            _boot = async_load_kv_regs(stage_seed(fx.Int32(first) - kv_stage_bump))
+            _boot = async_load_kv_regs(stage_seed(first - kv_stage_bump))
             # The carried staging set M(first) stores; the LUT and bias table
             # are built under both loads, since nothing else hides the prologue.
-            carry_o = stage_seed(fx.Int32(first))
+            carry_o = stage_seed(first)
             carry_regs = async_load_kv_regs(carry_o)
             build_sigma_lut()
             if const_expr(BIAS_MASK):
@@ -1707,7 +1706,7 @@ def build_hstu_attention_fwd_pp(
             )
 
             # Trip counts, both multiples of UNROLL (slot parity).
-            n_unmasked = unmasked_end - fx.Int32(kv_tile_start)
+            n_unmasked = unmasked_end - kv_tile_start
             # Plus one drain trip so the last tile's P meets a GEMM2; trips past
             # n_tiles are fully masked and add nothing.
             n_masked = (
@@ -1730,7 +1729,7 @@ def build_hstu_attention_fwd_pp(
                     init=carry_init,
                 ):  # ty: ignore
                     o_acc, p_prev, kv_regs, st_o, pre, binit = split_carry(it)
-                    base = fx.Int32(kv_tile_start) + fx.Int32(_o0) * fx.Int32(UNROLL)
+                    base = kv_tile_start + fx.Int32(_o0) * fx.Int32(UNROLL)
                     for u in range_constexpr(UNROLL):
                         # Rotated: the gate phase's closing barrier opens the next
                         # sub-trip, so the loop back edge sits in phase V.
@@ -1818,7 +1817,7 @@ def build_hstu_attention_fwd_pp(
                     init=carry_init,
                 ):  # ty: ignore
                     o_acc, p_prev, kv_regs, st_o, pre, binit = split_carry(it)
-                    base = fx.Int32(kv_tile_start) + fx.Int32(_o0) * fx.Int32(UNROLL)
+                    base = kv_tile_start + fx.Int32(_o0) * fx.Int32(UNROLL)
                     for u in range_constexpr(UNROLL):
                         if const_expr(u == 0):
                             phase_barrier()
