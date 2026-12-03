@@ -1,5 +1,5 @@
 # Muse Spark paged attention, FP8 Q/K/V, BF16 out, page 64, head_dim 64, GQA 8 (gfx1250).
-# attn  : PA_MUSE_FP8_V5S.sp3 (md5 c65c79c9f48ee98925c65159ea524499), grid (batch, 1, S),
+# attn  : PA_MUSE_FP8_V5.sp3 (md5 e54fd0d5b64928c20589aa54bd0c9b6c), grid (batch, 1, S),
 #         32 * q_len * kv_heads / 2 threads, dynamic LDS ring, max workgroup size 512.
 # reduce: PA_MUSE_FP8_REDUCE_V4.sp3 (md5 9e21feb899b47be91ec2d2b574a92bab), merges S > 1 splits (power of two <= 128).
 qdtype,kvdtype,hdim,page_size,gqa,kind,knl_name,co_name

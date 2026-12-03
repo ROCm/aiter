@@ -1170,37 +1170,124 @@ def _pa_muse_fp8_asm(
 ) -> None: ...
 
 
-# Split-count tiers per (q_len, kv_heads, sliding): (resident workgroups per CU,
-# load-balance minimum pages x2 (0: off), tiers). A tier (wgs_per_cu x8, min_pages x2,
-# max_batch x8 (0: any), max_splits (0: cap)) doubles S while batch * S stays below
-# wgs_per_cu workgroups per CU and every split keeps min_pages pages; S is the maximum over
-# tiers. Fitted to an exhaustive power-of-two sweep (batch 1..1024, ctx 2K..1M) on 256 CUs.
-_PA_MUSE_SPLIT_PARAMS = {
+# Split-count cost model per (q_len, kv_heads, sliding):
+# (R, t_lat, t_g, t_c, p0, r0, r1, r2, t_pipe). For B sequences with P_tot active 64-key pages
+# in all and P_max in the longest, on C CUs, S splits give N = B * S workgroups with
+# L_avg = P_tot / N and L_max = ceil(P_max / S) pages per split. Up to R * C workgroups run at
+# once: `full` complete rounds plus a remainder round of `rem` workgroups. Per-page time of a
+# workgroup = latency + HBM contention of the running workgroups + contention on its CU:
+#   tau_full = t_lat + R C t_g + R t_c,  tau_rem = t_lat + rem t_g + ceil(rem / C) t_c
+#   (verify with N <= C runs the pipelined loop: t_pipe replaces t_lat)
+#   t(S) = (p0 + L_avg)(full tau_full + [rem > 0] tau_rem) + (L_max - L_avg) tau_last
+#          + [S > 1](r0 + r1 ceil(S / 16) + r2 N / C)          (reduce)
+# The argmin over powers of two up to 128 is taken. Times in us, p0 in pages. Fitted to cold-KV
+# split sweeps of the V5 kernel (batch 1..1024 incl. non-powers of two, ctx 2K..1M) on 256 CUs.
+_PA_MUSE_SPLIT_MODEL = {
     (1, 2, False): (
         4,
-        256,
-        ((20, 8, 0, 0), (40, 4, 16, 8), (40, 64, 4, 32), (40, 256, 0, 0)),
+        0.18187,
+        0.00074377,
+        0.0011685,
+        6.59,
+        0.94368,
+        0.46244,
+        3.9831e-06,
+        0.18187,
     ),
     (1, 4, False): (
         2,
-        64,
-        ((10, 2, 0, 32), (10, 16, 0, 0), (20, 256, 0, 0), (48, 64, 4, 8)),
+        0.10768,
+        0.00085457,
+        0.1114,
+        11.789,
+        1.4439,
+        0.44111,
+        3.491e-07,
+        0.10768,
     ),
     (8, 2, False): (
-        1,
-        128,
-        ((10, 4, 0, 32), (10, 16, 0, 0), (20, 16, 8, 64), (20, 64, 0, 0)),
+        2,
+        0.13788,
+        9.3338e-05,
+        0.13526,
+        20.521,
+        1.2415,
+        0.60563,
+        1.5374,
+        0.18676,
     ),
     (8, 4, False): (
         1,
-        64,
-        ((3, 4, 0, 0), (6, 3, 0, 16), (10, 8, 0, 32), (10, 16, 0, 0)),
+        0.055133,
+        0.00021556,
+        0.28838,
+        18.99,
+        2.152,
+        0.9089,
+        2.3939,
+        0.056204,
     ),
-    (1, 2, True): (1, 4, ((1, 2, 0, 0), (20, 4, 0, 0), (64, 16, 16, 0))),
-    (1, 4, True): (1, 0, ((10, 8, 0, 0), (48, 4, 2, 0))),
-    (8, 2, True): (1, 0, ((1, 2, 0, 0), (6, 4, 0, 0), (10, 8, 0, 0), (48, 16, 8, 0))),
-    (8, 4, True): (1, 0, ((6, 4, 0, 0), (10, 8, 0, 0))),
+    (1, 2, True): (
+        3,
+        0.23513,
+        0.00049351,
+        2.634e-05,
+        2.5657,
+        3.613,
+        0.61418,
+        5.3223e-07,
+        0.23513,
+    ),
+    (1, 4, True): (
+        8,
+        0.14437,
+        0.0010651,
+        0.089567,
+        5.4857,
+        2.0999,
+        0.38504,
+        2.1503e-07,
+        0.14437,
+    ),
+    (8, 2, True): (
+        3,
+        3.591e-07,
+        2.9647e-11,
+        0.32526,
+        5.1677,
+        2.5428,
+        1.3614,
+        1.2731,
+        0.07864,
+    ),
+    (8, 4, True): (
+        2,
+        0.00025925,
+        0.00022301,
+        0.66692,
+        0.0043483,
+        2.838,
+        2.5689,
+        6.2226,
+        0.0056869,
+    ),
 }
+
+
+def _pa_muse_model_time(params, batch, q_len, total_pages, max_pages, cus, s):
+    r, t_lat, t_g, t_c, p0, r0, r1, r2, t_pipe = params
+    n, slots = batch * s, r * cus
+    l_avg, l_max = total_pages / n, -(-max_pages // s)
+    lat = t_pipe if q_len == 8 and n <= cus else t_lat
+    full, rem = n // slots, n % slots
+    tau_full = lat + slots * t_g + r * t_c
+    tau_rem = lat + rem * t_g + -(-rem // cus) * t_c
+    tau_last = tau_rem if rem else tau_full
+    t = (p0 + l_avg) * (full * tau_full + (tau_rem if rem else 0.0))
+    t += (l_max - l_avg) * tau_last
+    if s > 1:
+        t += r0 + r1 * -(-s // 16) + r2 * n / cus
+    return t
 
 
 def pa_muse_fp8_splits(
@@ -1210,52 +1297,35 @@ def pa_muse_fp8_splits(
     max_kv_len: int,
     window_left: int = -1,
     num_cu: int | None = None,
+    total_kv_len: int = 0,
 ) -> int:
     """KV split count (power of two <= 128) for :func:`pa_muse_fp8_asm`.
 
-    Tiered occupancy / pages-per-split rule (``_PA_MUSE_SPLIT_PARAMS``), then up to
-    three doublings when they raise the CU slot utilisation by more than 5% for
-    batches that are not power-of-two multiples of the CU count. Partials are kept
-    within 1 GiB.
+    Argmin of the cost model ``_PA_MUSE_SPLIT_MODEL`` over powers of two. ``max_kv_len``
+    is the longest sequence; ``total_kv_len`` (optional) the sum over a ragged batch, 0 for
+    a uniform one. Partials are kept within 1 GiB.
     """
     cus = num_cu or get_cu_num()
-    pages = -(-max_kv_len // 64)
+    max_pages = -(-max_kv_len // 64)
     if window_left >= 0:
-        pages = min(pages, (window_left + q_len + 63) // 64 + 1)
-    pages_x2 = 2 * pages
+        max_pages = min(max_pages, (window_left + q_len + 63) // 64 + 1)
+    if batch <= 0 or max_pages <= 0:
+        return 1
+    total_pages = batch * max_pages
+    if total_kv_len:
+        estimate = -(-total_kv_len // 64) + batch // 2
+        if estimate < total_pages:
+            total_pages = max(estimate, max_pages)
     rows = batch * q_len * kv_heads * 8
     cap = 128
     while cap > 1 and rows * cap * 64 * 4 > 1 << 30:
         cap //= 2
-    resident, balance_min_x2, tiers = _PA_MUSE_SPLIT_PARAMS[
-        (q_len, kv_heads, window_left >= 0)
-    ]
-
-    splits = 1
-    for wgs_x8, min_pages_x2, max_batch_x8, max_splits in tiers:
-        if max_batch_x8 and 8 * batch >= max_batch_x8 * cus:
-            continue
-        tier_cap = min(cap, max_splits) if max_splits else cap
-        s = 1
-        while (
-            s < tier_cap
-            and 8 * batch * s * 2 <= wgs_x8 * cus
-            and min_pages_x2 * s * 2 <= pages_x2
-        ):
-            s *= 2
-        splits = max(splits, s)
-    if not balance_min_x2:
-        return splits
-
-    slots = cus * resident
-
-    def rounds(s):
-        return -(-batch * s // slots)
-
-    best, s = splits, splits * 2
-    while s <= splits * 8 and s <= cap and balance_min_x2 * s <= pages_x2:
-        if s * rounds(best) * 100 > best * rounds(s) * 105:
-            best = s
+    params = _PA_MUSE_SPLIT_MODEL[(q_len, kv_heads, window_left >= 0)]
+    best, best_t, s = 1, None, 1
+    while s <= cap and s <= max_pages:
+        t = _pa_muse_model_time(params, batch, q_len, total_pages, max_pages, cus, s)
+        if best_t is None or t < best_t:
+            best, best_t = s, t
         s *= 2
     return best
 
