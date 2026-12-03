@@ -58,9 +58,9 @@ from aiter.ops.triton.utils.common_utils import strip_annotate
 # row is guarded), so propagate instead.
 _MAX_PROP_NAN: gl.constexpr = gl.constexpr(PropagateNan.ALL)
 
-# Lazy softmax (DSV4, 64 heads): rescale only when a row max grows by more
-# than 2^LAZY_T over the stale reference; past 2^LAZY_OVF redo the tile exactly.
-LAZY_T: gl.constexpr = gl.constexpr(16.0)
+# Lazy softmax (DSV4, 64 heads): speculate against the stale reference while
+# every score stays at or below it. Cap the discarded speculative operand so
+# exp2(x) remains representable before an exact retry on any max growth.
 LAZY_OVF: gl.constexpr = gl.constexpr(64.0)
 
 _CG: gl.constexpr = gl.constexpr(".cg")
@@ -219,10 +219,14 @@ def _softmax_pv_lazy(
     p_smem,
     L2D: gl.constexpr = False,
 ):
-    """Lazy step against the stale max m_i: P, its row sums and the per-warp
-    row max excess all go through one barrier, and acc is left unscaled unless
-    some row's max grew past 2^LAZY_T; past 2^LAZY_OVF the tile is redone
-    exactly."""
+    """Speculate against stale max m_i while every row max stays unchanged.
+
+    P, its row sums and per-warp row-max excess share one barrier. If any row
+    max grows (or is NaN), discard the speculative MFMA and redo the tile
+    exactly from acc_before. This keeps retained MFMA probabilities <= 1:
+    delaying the rebase with P > 1 can overflow P*V even when exact softmax is
+    finite. LAZY_OVF only bounds the discarded speculative operand.
+    """
     BM: gl.constexpr = cfg.BLOCK_M
     x = S * qk_scale - m_i[:, None]
     # Per-element overflow mask (NaN and +inf fail it): the hot MFMA adds only
@@ -238,42 +242,31 @@ def _softmax_pv_lazy(
     REPL: gl.constexpr = _row_partials_repl_layout(lin, cfg.N_WARPS)
     p_dot = p_smem.load(cfg.p_layout)
     v = kv_smem.load(cfg.v_layout)
+    acc_before = acc
     acc = gl.amd.cdna4.mfma(p_dot, v, acc)
     dall = red_max.load(REPL)
-    # NaN (m_i = -inf with masked scores) and +inf fail this test.
+    # NaN (m_i = -inf with masked scores) and +inf force an exact retry.
     dmax = _rmax(_rmax(dall, 1), 0)
-    ovf = not (dmax <= LAZY_OVF)
     m_new = m_i
     if L2D:
         l_new = l_i + p
     else:
         l_new = l_i + _row_partials_finish(cfg, red_sum, False)
-    if (dmax > LAZY_T) & (dmax <= LAZY_OVF):
-        # Rebase after the MFMA: P was valid against m_i.
-        d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
-        alpha = gl.exp2(-d)
-        m_new = m_i + d
-        if L2D:
-            l_new = l_new * alpha[:, None]
-        else:
-            l_new = l_new * alpha
-        alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
-        acc = acc * alpha_pv[:, None]
-    if ovf:
-        # acc holds the ok elements against m_i; the exact step rescales it to
-        # the new max and adds only the excluded elements.
+    if not (dmax <= 0.0):
+        # The speculative acc may have overflowed for P > 1; discard it rather
+        # than trying to recover by scaling after the MFMA.
         m_new, l_new, acc = _softmax_pv_shared(
             cfg,
             S,
             m_i,
             l_i,
-            acc,
+            acc_before,
             qk_scale,
             kv_smem,
             red_max,
             red_sum,
             p_smem,
-            ok,
+            None,
             L2D,
         )
     return m_new, l_new, acc
