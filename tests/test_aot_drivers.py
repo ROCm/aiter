@@ -139,14 +139,27 @@ class PaGluonProcessLimitTest(unittest.TestCase):
 
 
 class MegaMoEProductionJobsTest(unittest.TestCase):
+    def test_swigluoai_job_is_its_own_profile(self):
+        from aiter.aot.flydsl import mega_moe
+
+        (silu,) = mega_moe.default_jobs((512,), (32,), quants=("a8w4",))
+        (oai,) = mega_moe.default_jobs(
+            (512,), (32,), quants=("a8w4",), swiglu_limit=7.0, act="swigluoai"
+        )
+        self.assertEqual((oai["act"], oai["swiglu_limit"]), ("swigluoai", 7.0))
+        self.assertTrue(oai["kernel_name"].endswith("_swigluoai"))
+        self.assertNotEqual(oai["kernel_name"], silu["kernel_name"])
+
     def test_v41_flash_ep4_profile(self):
         from aiter.aot.flydsl import mega_moe
 
         jobs = mega_moe.production_jobs()
-        ep4 = [job for job in jobs if job["world_size"] == 4]
-        # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2) and
-        # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8)
+        ep4 = [job for job in jobs if job["world_size"] == 4 and job["topk"] == 6]
+        # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
+        # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
+        # draft layers (3 MTPRs x 2 quants each) and Kimi-K2.6 (3 MTPRs, a8w4);
+        # one job serves every rank.
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -187,7 +200,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 [
                     job
                     for job in mega_moe.production_jobs(quants=("a4w4",))
-                    if job["world_size"] == 4
+                    if job["world_size"] == 4 and job["topk"] == 6
                 ]
             ),
             4,
@@ -197,7 +210,11 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
 
-        ep2 = [job for job in mega_moe.production_jobs() if job["world_size"] == 2]
+        ep2 = [
+            job
+            for job in mega_moe.production_jobs()
+            if job["world_size"] == 2 and job["topk"] == 6
+        ]
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep2),
             sorted(
@@ -233,10 +250,48 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 [
                     job
                     for job in mega_moe.production_jobs(quants=("a4w4",))
-                    if job["world_size"] == 2
+                    if job["world_size"] == 2 and job["topk"] == 6
                 ]
             ),
             4,
+        )
+
+    def test_v41_flash_draft_profiles(self):
+        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
+        one is a small-input-only layout (no large-input kernel), the others take the staged route.
+        """
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            SMALL_M_ONLY_LAYOUTS,
+            V41_FLASH_DRAFT_LAYOUTS,
+        )
+
+        draft = [job for job in mega_moe.production_jobs() if job["topk"] == 3]
+        self.assertEqual(
+            sorted(
+                (job["world_size"], job["experts_per_rank"], job["quant"], job["mtpr"])
+                for job in draft
+            ),
+            sorted(
+                (world, 128 // world, quant, mtpr)
+                for world in (2, 4, 8)
+                for quant in ("a8w4", "a4w4")
+                for mtpr in (8192, 16384, 32768)
+            ),
+        )
+        for job in draft:
+            layout = (
+                job["world_size"],
+                job["experts_per_rank"],
+                job["model_dim"],
+                job["inter_dim"],
+            )
+            self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
+            self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
+        self.assertEqual(
+            {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
+            & SMALL_M_ONLY_LAYOUTS,
+            {(8, 16, 5120, 2304)},
         )
 
     def test_v41_flash_ep8_profile(self):
@@ -244,7 +299,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
         jobs = mega_moe.production_jobs()
         ep8 = [
-            job for job in jobs if job["model_dim"] == 5120 and job["world_size"] == 8
+            job
+            for job in jobs
+            if job["model_dim"] == 5120 and job["world_size"] == 8 and job["topk"] == 6
         ]
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep8),

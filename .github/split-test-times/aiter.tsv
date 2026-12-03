@@ -257,11 +257,13 @@ op_tests/test_topk_row_prefill.py	6
 op_tests/test_topk_select.py	95
 op_tests/test_topk_softmax.py	5
 op_tests/test_topk_softmax_shared_gate.py	26
+op_tests/test_unified_attention.py	33
 op_tests/test_vsa_sparse_attention.py	5
 op_tests/tuning_tests/test_config_shape_collision.py	6
 op_tests/tuning_tests/test_csv_validation.py	1
 op_tests/tuning_tests/test_mixed_mxfp_tuning.py	5
 tests/test_moe_dispatch_snapshot.py	22
+tests/test_moev2_coverage.py	338
 tests/test_moev2_differential.py	45
 tests/test_moev2_dispatch.py	61
 tests/test_moev2_hooks.py	5

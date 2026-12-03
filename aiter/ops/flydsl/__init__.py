@@ -6,6 +6,12 @@
 from importlib import import_module
 from types import ModuleType
 
+# Before FlyDSL and any kernel is imported: what each source held when this
+# process imported it, for the AOT cache to build an entry from it.
+from .source_snapshot import install as _record_sources
+
+_record_sources()
+
 import flydsl as _flydsl
 from packaging.version import Version
 
@@ -98,6 +104,8 @@ _LAZY_IMPORTS = {
         "flydsl_hstu_attention_fwd",
     ),
     "flydsl_mega_mhc": (".mega_mhc_kernels", "flydsl_mega_mhc"),
+    "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
+    "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
@@ -236,6 +244,18 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "supports_shapes",
     ),
+    "minimax_m3_moe_prefill_flydsl_supported_arch": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "supports_arch",
+    ),
+    "minimax_m3_moe_prefill_max_tokens": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "max_prefill_tokens",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "SWIGLU_LIMIT",
+    ),
     "minimax_m3_moe_prefill_mxfp4_quant": (
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "mxfp4_quant",
@@ -280,6 +300,7 @@ __all__ = [
     "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS",
     "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS",
     "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT",
     "CombineWorkspace",
     "DenseGemmConfig",
     "FlyQuickAllReduce",
@@ -311,6 +332,8 @@ __all__ = [
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
     "flydsl_mega_mhc",
+    "flydsl_mhc_seam",
+    "flydsl_mhc_seam_pack_fn",
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
@@ -343,6 +366,8 @@ __all__ = [
     "minimax_m3_moe_prefill_block_m",
     "minimax_m3_moe_prefill_flydsl",
     "minimax_m3_moe_prefill_flydsl_supported",
+    "minimax_m3_moe_prefill_flydsl_supported_arch",
+    "minimax_m3_moe_prefill_max_tokens",
     "minimax_m3_moe_prefill_mxfp4_quant",
     "pa_decode",
     "pa_decode_default_workgroup_budget",
