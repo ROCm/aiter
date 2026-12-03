@@ -294,8 +294,7 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
         outs = []
         for _ in range(runs):
             out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
-            lse = torch.empty((bs, nhead), dtype=torch.float32)
-            aiter.mla.mla_decode_fwd(
+            _, _lse = aiter.mla.mla_decode_fwd(
                 q,
                 kv_buffer.view(-1, 1, 1, qk_head_dim),
                 out,
@@ -310,7 +309,6 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
                 num_kv_splits=2,
                 num_kv_splits_indptr=kv_indptr,
                 return_lse=True,
-                lse=lse,
             )
             outs.append(out)
         bits = torch.stack([o.view(torch.int16) for o in outs])
