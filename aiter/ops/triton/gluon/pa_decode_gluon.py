@@ -5268,8 +5268,8 @@ def pa_decode_gluon(
 
     # A single-KV-head PS launch spreads the query tokens over the grid (see
     # _ps_query_split), so only the group bounds its query tile. The other
-    # kernels, and the gfx1250 kernel, take at most 4 query tokens.
-    if num_kv_heads == 1 and uses_persistent_kernel and not _IS_GFX1250:
+    # kernels hold every query token of a sequence in one tile.
+    if num_kv_heads == 1 and uses_persistent_kernel:
         assert (
             query_group_size <= 64
         ), f"query_group_size={query_group_size} exceeds maximum of 64"
@@ -5440,6 +5440,9 @@ def pa_decode_gluon(
         if sliding_window > 0:
             # The window spans at most this many 128-token tiles.
             splits = min(splits, triton.cdiv(sliding_window + query_length, 128) + 1)
+        if output_gate is not None:
+            # The PS reduce applies the gate, so keep at least two splits.
+            splits = max(splits, 2)
         if exp_sums.shape[2] < splits:
             exp_sums = torch.empty(
                 batch_size,
