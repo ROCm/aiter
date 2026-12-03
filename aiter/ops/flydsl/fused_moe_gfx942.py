@@ -240,6 +240,7 @@ def _get_compiled_kernel(
     down_output_padding_bytes=0,
     fused_down_clear=False,
     has_num_local_tokens=False,
+    doweight_stage1=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -263,6 +264,7 @@ def _get_compiled_kernel(
         down_output_padding_bytes=down_output_padding_bytes,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        doweight_stage1=doweight_stage1,
     )
 
 
@@ -321,6 +323,7 @@ def _run_prefill(
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
+    doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
     (
@@ -390,6 +393,7 @@ def _run_prefill(
         act_quant_type_str=act_quant_type_str,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
+        doweight_stage1=doweight_stage1,
     )
     task_num = int(sorted_expert_ids.shape[0])
     _launch(
@@ -446,6 +450,7 @@ def _run_prefill(
         act_quant_type_str=act_quant_type_str,
         down_path=config.down_path,
         down_output_padding_bytes=config.down_output_padding_bytes,
+        doweight_stage1=doweight_stage1,
     )
     down_args = (
         down_in,
@@ -683,6 +688,7 @@ def run_flydsl_moe_gfx942(
     moe_sorting_dispatch_policy: int,
     config_string: str,
     swiglu_limit: float | None = None,
+    doweight_stage1: bool = False,
 ) -> torch.Tensor:
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
     # and their output rows are unspecified, as in fused_moe. The sorted paths
@@ -718,11 +724,18 @@ def run_flydsl_moe_gfx942(
         and quant_type
         in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
     )
+    # GELU and the stage-1 routing weight are compiled variants of the
+    # block-scale prefill kernels only.
+    block_scale = is_fp8 and quant_type == QuantType.per_1x128
+    activations = (ActivationType.Silu, ActivationType.Swiglu)
+    if block_scale:
+        activations += (ActivationType.Gelu,)
     if (
         hidden_states.dtype != torch.bfloat16
         or expert_mask is not None
-        or activation not in (ActivationType.Silu, ActivationType.Swiglu)
+        or activation not in activations
         or not (is_bf16 or is_fp8)
+        or (doweight_stage1 and not block_scale)
     ):
         raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     if is_fp8 and (w1_scale is None or w2_scale is None):
@@ -747,7 +760,12 @@ def run_flydsl_moe_gfx942(
                     f"{tuple(scale.shape)} {scale.dtype}"
                 )
 
-    activation_str = "swiglu" if activation == ActivationType.Swiglu else "silu"
+    activation_str = {
+        ActivationType.Swiglu: "swiglu",
+        ActivationType.Gelu: "gelu",
+    }.get(activation, "silu")
+    if activation == ActivationType.Gelu:
+        swiglu_limit = None  # GELU has no clamp
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
@@ -772,6 +790,7 @@ def run_flydsl_moe_gfx942(
             problem,
             activation_str,
             swiglu_limit,
+            doweight_stage1,
         )
     if problem.batch == 1 or config.use_batch1_algorithm:
         return _run_batch1(
@@ -823,7 +842,7 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support per-expert bias"
         )
-    if request.doweight_stage1:
+    if request.doweight_stage1 and request.quant_type != QuantType.per_1x128:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support doweight_stage1=True"
         )
@@ -877,4 +896,5 @@ def run_flydsl_moe_gfx942_impl(
         request.moe_sorting_dispatch_policy,
         config.to_string(),
         request.swiglu_limit,
+        bool(request.doweight_stage1),
     )

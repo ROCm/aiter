@@ -61,7 +61,11 @@ QUANTS = {
     "ptpc": QuantType.per_Token,
     "per_1x128": QuantType.per_1x128,
 }
-ACTIVATIONS = {"silu": ActivationType.Silu, "swiglu": ActivationType.Swiglu}
+ACTIVATIONS = {
+    "silu": ActivationType.Silu,
+    "swiglu": ActivationType.Swiglu,
+    "gelu": ActivationType.Gelu,
+}
 # MI300X then MI308X, the order in which a cached launcher meets a smaller device.
 CU_COUNTS = (304, 80)
 GUARD, CANARY = 64, -123
@@ -393,6 +397,7 @@ def make_case(
     routing,
     quantize_activations,
     swiglu_limit=None,
+    doweight_stage1=False,
 ):
     """Inputs and torch reference as test_moe_2stage.py builds them."""
     torch.manual_seed(0)
@@ -459,6 +464,7 @@ def make_case(
             a1_scale=a1_scale,
             w1_scale=w1_scale,
             swiglu_limit=limit,
+            doweight=doweight_stage1,
         )
         a2, a2_scale = quantize_activation(stage1)
         return torch_moe_stage2(
@@ -471,6 +477,7 @@ def make_case(
             quant_type=q_type,
             w2_scale=w2_scale,
             a2_scale=a2_scale,
+            doweight=not doweight_stage1,
         )
 
     reference = torch_reference(swiglu_limit)
@@ -497,6 +504,7 @@ def make_case(
         w2_scale=behind_nan_expert(w2_scale),
         num_local_tokens=num_local_tokens,
         swiglu_limit=swiglu_limit,
+        doweight_stage1=doweight_stage1,
     )
     # Holds the first FlyDSL output of the case for the cross-path check.
     return request, reference, {}
@@ -576,6 +584,7 @@ def check_moe(
     routing,
     config,
     swiglu_limit=None,
+    doweight_stage1=False,
 ):
     """Run one config through the registered backend and assert its accuracy."""
     parsed = Config.from_string(config)
@@ -590,6 +599,7 @@ def check_moe(
         routing,
         parsed.use_prefill,
         swiglu_limit,
+        doweight_stage1,
     )
     impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
     # Rows at and past num_local_tokens run no route; their output is unspecified.
@@ -643,9 +653,28 @@ def check_moe(
 
 
 @benchmark()
-def test_moe(token, model_dim, inter_dim, experts, topk, quant, activation, config):
+def test_moe(
+    token,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    quant,
+    activation,
+    config,
+    doweight_stage1=False,
+):
     impl, request, tasks, err = check_moe(
-        token, model_dim, inter_dim, experts, topk, quant, activation, "random", config
+        token,
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        quant,
+        activation,
+        "random",
+        config,
+        doweight_stage1=doweight_stage1,
     )
     _, us = run_perftest(impl, request, num_iters=10, num_warmup=2)
     flops = 6 * token * topk * model_dim * inter_dim
@@ -682,15 +711,23 @@ def shipped_rows():
             quants[str(row["q_type"]).split(".")[-1]],
             str(row["act_type"]).split(".")[-1].lower(),
         )
-        rows.add((shape, int(row["token"]), str(row["kernelName1"]).split("__", 2)[2]))
-    return [(token, *shape, config) for shape, token, config in sorted(rows)]
+        rows.add(
+            (
+                shape,
+                int(row["token"]),
+                str(row["kernelName1"]).split("__", 2)[2],
+                bool(int(row["doweight_stage1"])),
+            )
+        )
+    return [(token, *shape, config, dw) for shape, token, config, dw in sorted(rows)]
 
 
 def cross_config_cases(rows):
     """All shipped prefill configs of a shape on the same inputs, so outputs compare."""
     configs = {}
-    for _, *shape, config in rows:
-        if Config.from_string(config).use_prefill:
+    for _, *shape, config, doweight_stage1 in rows:
+        # Stage-1 routing weights change the output: those rows are not compared.
+        if Config.from_string(config).use_prefill and not doweight_stage1:
             configs.setdefault(tuple(shape), set()).add(config)
     return [
         (16384, *shape, "random", config)
@@ -814,6 +851,19 @@ EDGE_CASES = [
         )
     ),
     (1024, 2304, 256, 64, 4, "per_1x128", "silu", "random", "64_256_128_True"),
+    # per_1x128 variants: GELU and the routing weight applied in Gate/Up
+    # (doweight_stage1), with padding routes and a row count.
+    *(
+        (2048, 2560, 384, 257, 9, "per_1x128", act, routing, cfg, None, doweight)
+        for cfg in ("64_256_128_True:default:0",)
+        for act, routing, doweight in (
+            ("gelu", "random", False),
+            ("gelu", "padding", True),
+            ("silu", "random", True),
+            ("silu", "local_tokens", True),
+            ("gelu", "zero_blocks", True),
+        )
+    ),
     # V4.1-Flash TP4's MoE, clamped with a row count, on the batch-1, decode and
     # default prefill paths; experts from 365 need 64-bit weight offsets.
     *(

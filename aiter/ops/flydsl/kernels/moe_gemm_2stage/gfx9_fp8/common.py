@@ -178,10 +178,15 @@ def validate_gemm_options(
             f"weights and activations (alg={alg}, weight={weight_quant_type}, "
             f"act={act_quant_type})"
         )
-    assert activation in [
-        "silu",
-        "swiglu",
-    ], "activation must be either 'silu' or 'swiglu'"
+    if activation == "gelu":
+        # GELU exists only in the block-scale prefill Gate/Up.
+        assert weight_quant_type == "per_1x128", "gelu requires per_1x128"
+        assert not swiglu_limit, "gelu takes no swiglu_limit"
+    else:
+        assert activation in [
+            "silu",
+            "swiglu",
+        ], "activation must be either 'silu' or 'swiglu'"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
     if weight_dtype == "fp8" and alg == "prefill_1x4":

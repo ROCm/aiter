@@ -36,6 +36,7 @@ def compile_moe_gemm1(
     swiglu_limit=None,
     fused_down_clear=False,
     has_num_local_tokens=False,
+    mul_routed_weight=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -53,6 +54,10 @@ def compile_moe_gemm1(
         assert alg == "batch1" and K % 8 == 0
     # The sorted algorithms bound the rows in moe_sorting.
     assert not has_num_local_tokens or alg == "batch1"
+    # Stage-1 routing weights exist only in the block-scale prefill Gate/Up.
+    assert not mul_routed_weight or (
+        alg == "prefill_1x4" and weight_quant_type == "per_1x128"
+    )
 
     if alg == "splitk":
         assert (
@@ -268,6 +273,24 @@ def compile_moe_gemm1(
 
         return c_frag_bf16
 
+    def _gelu(gate):
+        # 0.5 * g * (1 + erf(g / sqrt(2))), with erfc from the 5-term rational
+        # fit of Abramowitz & Stegun 7.1.26 (|error| <= 1.5e-7):
+        # h = 0.5 * erfc(|g| / sqrt(2)); gelu = g * (1 - h) for g >= 0, else g * h.
+        abs_g = fx.Float32(fx.arith.maxnumf(gate, -gate))
+        t = fx.Float32(
+            rocdl.rcp(T.f32, _raw(abs_g * (0.3275911 * 0.7071067811865476) + 1.0))
+        )
+        poly = 0.5 * 1.061405429
+        for coeff in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
+            poly = poly * t + 0.5 * coeff
+        e = fx.Float32(
+            rocdl.exp2(T.f32, _raw(gate * gate * (-0.5 * 1.4426950408889634)))
+        )
+        h = poly * t * e
+        pos_g = fx.Float32(fx.arith.maxnumf(gate, fx.Float32(0.0)))
+        return gate * h + pos_g * (1.0 - 2.0 * h)
+
     def _gateup_pair_bf16(
         gate_frag, up_frag, gate_scale=None, up_scale=None, a_scale=None
     ):
@@ -296,6 +319,8 @@ def compile_moe_gemm1(
                         u = u * a_sc
                     if const_expr(activation == "swiglu"):
                         acc.append(_swiglu_oai(g, u))
+                    elif const_expr(activation == "gelu"):
+                        acc.append(_gelu(g) * u)
                     else:
                         if const_expr(bool(swiglu_limit)):
                             g, u = _clamp_gateup(g, u)
@@ -1107,9 +1132,23 @@ def compile_moe_gemm1(
                         prev * rocdl.rcp(T.f32, _raw(cur))
                     )
                 if tid < BLOCK_TILE_SIZE_M:
-                    scale_tab_a[bs_rows * BLOCK_TILE_SIZE_M + fill_slot] = floored(
-                        a_scale_tensor[fill_base + (k_blocks - 1)]
-                    )
+                    last_scale = floored(a_scale_tensor[fill_base + (k_blocks - 1)])
+                    if const_expr(mul_routed_weight):
+                        # doweight_stage1 scales gate and up by the route's
+                        # weight before the activation: it rides on the scale
+                        # of the last block, applied after the K loop.
+                        sorted_weights_buf = fx.rocdl.make_buffer_tensor(
+                            fx.make_view(
+                                fx.recast_iter(
+                                    fx.Float32, fxh._as_ptr(p_sorted_weights)
+                                )
+                                + e_idx * BLOCK_TILE_SIZE_M,
+                                fx.make_layout(BLOCK_TILE_SIZE_M, 1),
+                            ),
+                            max_size=False,
+                        )
+                        last_scale = last_scale * sorted_weights_buf[fill_token]
+                    scale_tab_a[bs_rows * BLOCK_TILE_SIZE_M + fill_slot] = last_scale
                 if tid < k_blocks:
                     w_prev_blk = (tid > 0).select(tid - 1, 0)
                     for j in range_constexpr(2):

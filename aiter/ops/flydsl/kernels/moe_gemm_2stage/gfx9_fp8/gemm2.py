@@ -36,6 +36,7 @@ def compile_moe_gemm2(
     down_path="default",
     down_output_padding_bytes=0,
     has_num_local_tokens=False,
+    mul_routed_weight=True,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -57,6 +58,8 @@ def compile_moe_gemm2(
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
+    # Only the block-scale Down has a variant for routes Gate/Up already weighted.
+    assert mul_routed_weight or weight_quant_type == "per_1x128"
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -587,7 +590,7 @@ def compile_moe_gemm2(
                 # per_1x128: activation scales are [M * TOPK, K/128] and weight
                 # scales [E, N/128, K/128], so each 128-wide K block is summed
                 # from zero and folded into the output by one fma. The routing
-                # weight rides on the per-token scale.
+                # weight rides on the per-token scale, unless Gate/Up applied it.
                 k_blocks = K // 128
                 a_scale_buf = fx.rocdl.make_buffer_tensor(
                     fx.make_view(
@@ -609,16 +612,18 @@ def compile_moe_gemm2(
                 token_scales = []
                 for n in fx.range_constexpr(bs_n_reps):
                     sorted_id = frag_coord[None, 0, n].load()[0].bitcast(fx.Int32)
-                    route_weight = frag_sorted_weight[None, 0, n].load()[0]
+                    if fx.const_expr(mul_routed_weight):
+                        route_weight = frag_sorted_weight[None, 0, n].load()[0]
                     scale_base = (
                         (sorted_id & 0xFFFFFF) * TOPK + ((sorted_id >> 24) & 0xFF)
                     ) * k_blocks
-                    token_scales.append(
-                        [
-                            a_scale_buf[scale_base + kb] * route_weight
-                            for kb in fx.range_constexpr(k_blocks)
-                        ]
-                    )
+                    route_scales = [
+                        a_scale_buf[scale_base + kb]
+                        for kb in fx.range_constexpr(k_blocks)
+                    ]
+                    if fx.const_expr(mul_routed_weight):
+                        route_scales = [sc * route_weight for sc in route_scales]
+                    token_scales.append(route_scales)
                 w_scale_ptr = fx.recast_iter(
                     fx.Float32, fxh._as_ptr(p_w_scale)
                 ) + expert_id * ((N // 128) * k_blocks)

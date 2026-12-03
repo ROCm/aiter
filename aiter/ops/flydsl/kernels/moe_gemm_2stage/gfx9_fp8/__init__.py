@@ -41,6 +41,7 @@ def compile_gemm(
     down_output_padding_bytes=0,
     fused_down_clear=False,
     has_num_local_tokens=False,
+    doweight_stage1=False,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0:
@@ -61,6 +62,7 @@ def compile_gemm(
             swiglu_limit=swiglu_limit,
             fused_down_clear=fused_down_clear,
             has_num_local_tokens=has_num_local_tokens,
+            mul_routed_weight=doweight_stage1,
         )
     return compile_moe_gemm2(
         N=N,
@@ -80,4 +82,5 @@ def compile_gemm(
         down_path=down_path,
         down_output_padding_bytes=down_output_padding_bytes,
         has_num_local_tokens=has_num_local_tokens,
+        mul_routed_weight=not doweight_stage1,
     )

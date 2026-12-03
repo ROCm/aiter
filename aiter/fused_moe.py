@@ -5322,12 +5322,18 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+        # The gfx942 block-scale prefill kernels have GELU and stage-1
+        # routing-weight variants.
+        gfx942_block_scale = (
+            kernel_name1.startswith("impl__flydsl_gfx942__")
+            and q_type == QuantType.per_1x128
+        )
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
         elif has_stage1_bias or has_stage2_bias:
             unsupported = "per-expert bias"
-        elif doweight_stage1:
+        elif doweight_stage1 and not gfx942_block_scale:
             unsupported = "doweight_stage1=True"
         elif input_dtype is not None and input_dtype != dtypes.bf16:
             unsupported = f"activation dtype {input_dtype}"
@@ -5341,7 +5347,9 @@ def get_2stage_cfgs(
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
-        elif activation not in (ActivationType.Silu, ActivationType.Swiglu):
+        elif activation not in (ActivationType.Silu, ActivationType.Swiglu) and not (
+            gfx942_block_scale and activation == ActivationType.Gelu
+        ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
             cfg = None
