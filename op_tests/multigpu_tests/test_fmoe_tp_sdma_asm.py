@@ -46,7 +46,7 @@ def _dq_mx(q: torch.Tensor, s: torch.Tensor, fp8: bool = False) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _setup(E, D, I, a_dt, act, tp, rank, dev):
+def _setup(E, D, I, a_dt, act, tp, rank, dev, return_raw: bool = False):
     import aiter as ai
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility import fp4_utils
@@ -85,6 +85,8 @@ def _setup(E, D, I, a_dt, act, tp, rank, dev):
     w1_ss = fp4_utils.e8m0_shuffle(w1_s.view(E * 2 * I, D // 32))
     w2_ss = fp4_utils.e8m0_shuffle(w2_s.view(E * D, I // 32))
     w1_sh, w2_sh = shuffle_weight(w1_q, (16, 16)), shuffle_weight(w2_q, (16, 16))
+    if return_raw:
+        return w1_sh, w2_sh, w1_ss, w2_ss, oracle, (w1_q, w2_q, w1_s, w2_s)
     return w1_sh, w2_sh, w1_ss, w2_ss, oracle
 
 
@@ -166,7 +168,9 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
             odd = (16, 517) if sname in ("q38", "flash_next") else (256, 1021)
             med_t = 2048 if full else 1024
             toks = odd if full else (256, 517)
-            w1, w2, w1_ss, w2_ss, oracle = _setup(E, D, I, a_dt, act, tp, rank, dev)
+            w1, w2, w1_ss, w2_ss, oracle, raw_w = _setup(
+                E, D, I, a_dt, act, tp, rank, dev, return_raw=True
+            )
             ctx = TpAsmContext(gloo, dev, max(*toks, med_t), D, k, E, I)
             try:
                 for T in toks:
@@ -238,7 +242,7 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                 tms = [
                     tm_c
                     for tm_c in (32, 64)
-                    if (tp, D, I, k, tm_c, a_dt, act, epi_m, int(gm_m)) in reg
+                    if (tp, D, I, k, tm_c, a_dt, act, epi_m, int(gm_m), 0) in reg
                 ]
                 assert 64 in tms
                 for tm_try in tms:
@@ -265,6 +269,102 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                         gm_m,
                     )
                     sync()
+
+                # 1b. GU-interleaved weights on k3 (auto-detected tag & explicit override)
+                if sname == "k3":
+                    from aiter.ops.shuffle import (
+                        shuffle_scale_a16w4,
+                        shuffle_weight_a16w4,
+                    )
+
+                    w1_q, w2_q, w1_s, w2_s = raw_w
+                    w1_gu = shuffle_weight_a16w4(w1_q, 16, True)
+                    w1s_gu = shuffle_scale_a16w4(w1_s.view(E * 2 * I, D // 32), E, True)
+                    w2_gu = shuffle_weight_a16w4(w2_q, 16, False)
+                    w2s_gu = shuffle_scale_a16w4(w2_s.view(E * D, I // 32), E, False)
+                    epi_gu, gm_gu = epi_cases[0]
+                    ri_gu = res if epi_gu.startswith("add_rmsnorm") else None
+                    wi_gu = nw if epi_gu != "raw_bf16" else None
+                    kw_gu = {"a_dtype": a_dt, "act": act}
+                    for tm_gu in (32, 64):
+                        ob_sep, rb_sep, sb_sep = alloc_epi(xa.shape[0], D, epi_gu)
+                        c_sep = TpMoeCall(
+                            xa, ids, wts, w1, w2, w1_ss, w2_ss, ri_gu, wi_gu, EPS, gm_gu
+                        )
+                        r_sep = tp_moe_layer_asm(
+                            c_sep,
+                            ctx,
+                            epi_gu,
+                            ob_sep,
+                            sb_sep,
+                            residual_out=rb_sep,
+                            tile_m=tm_gu,
+                            gu_interleave=False,
+                            **kw_gu,
+                        )
+                        ctx.check_error()
+                        sync()
+
+                        ob_tag, rb_tag, sb_tag = alloc_epi(xa.shape[0], D, epi_gu)
+                        c_tag = TpMoeCall(
+                            xa,
+                            ids,
+                            wts,
+                            w1_gu,
+                            w2_gu,
+                            w1s_gu,
+                            w2s_gu,
+                            ri_gu,
+                            wi_gu,
+                            EPS,
+                            gm_gu,
+                        )
+                        r_tag = tp_moe_layer_asm(
+                            c_tag,
+                            ctx,
+                            epi_gu,
+                            ob_tag,
+                            sb_tag,
+                            residual_out=rb_tag,
+                            tile_m=tm_gu,
+                            **kw_gu,
+                        )
+                        ctx.check_error()
+                        sync()
+                        assert torch.equal(
+                            r_tag.out.view(torch.uint8), r_sep.out.view(torch.uint8)
+                        )
+
+                        ob_exp, rb_exp, sb_exp = alloc_epi(xa.shape[0], D, epi_gu)
+                        c_exp = TpMoeCall(
+                            xa,
+                            ids,
+                            wts,
+                            w1_gu.view(torch.uint8),
+                            w2_gu.view(torch.uint8),
+                            w1s_gu.view(torch.uint8),
+                            w2s_gu.view(torch.uint8),
+                            ri_gu,
+                            wi_gu,
+                            EPS,
+                            gm_gu,
+                            gu_interleave=True,
+                        )
+                        r_exp = tp_moe_layer_asm(
+                            c_exp,
+                            ctx,
+                            epi_gu,
+                            ob_exp,
+                            sb_exp,
+                            residual_out=rb_exp,
+                            tile_m=tm_gu,
+                            **kw_gu,
+                        )
+                        ctx.check_error()
+                        sync()
+                        assert torch.equal(
+                            r_exp.out.view(torch.uint8), r_sep.out.view(torch.uint8)
+                        )
 
                 # 2. Epoch-wrap + >= 4 back-to-back unsynced replays (2-buffer ctrl without zero_)
                 epi, gm = epi_cases[0]
@@ -320,7 +420,7 @@ def test_zero_flydsl_import() -> None:
     )
     c2 = (
         "from aiter.ops.asm.fmoe_tp_sdma import load_fmoe_tp_sdma_registry as r; "
-        "assert len(EPI_MODES)==10 and len(r())==180"
+        "assert len(EPI_MODES)==10 and len(r())==258"
     )
     env = {**os.environ, "PYTHONPATH": f"{_REPO_ROOT}:{os.getenv('PYTHONPATH', '')}"}
     subprocess.run([sys.executable, "-c", f"{c1}{c2}"], check=True, env=env)
@@ -395,6 +495,40 @@ def test_gate0_host_bounds_and_policies() -> None:
             for w in zip(*((w[0], w[1], sum(w[2:])) for w in mod._WIN_CFGS[8192]))
         )
         == 8192
+    )
+
+    # _resolve_gu_interleave priority: kw > TpMoeCall.gu_interleave > tensor tags > 0
+    z = torch.zeros(1)
+    w1_gui, w1_shuf_gui, w1s_gui = z.clone(), z.clone(), z.clone()
+    w1_gui.gate_up_interleave = True
+    w1_shuf_gui.aiter_shuffle_is_guinterleave = True
+    w1s_gui.gate_up_interleave = True
+    mk_call = lambda w1=None, w1s=None, gui=None: mod.TpMoeCall(
+        z,
+        z,
+        z,
+        z if w1 is None else w1,
+        z,
+        z if w1s is None else w1s,
+        z,
+        gu_interleave=gui,
+    )
+    assert mod._resolve_gu_interleave(mk_call(), {}) == 0
+    assert mod._resolve_gu_interleave(mk_call(w1=w1_gui), {}) == 1
+    assert mod._resolve_gu_interleave(mk_call(w1=w1_shuf_gui), {}) == 1
+    assert mod._resolve_gu_interleave(mk_call(w1s=w1s_gui), {}) == 1
+    assert mod._resolve_gu_interleave(mk_call(gui=True), {}) == 1
+    assert mod._resolve_gu_interleave(mk_call(w1=w1_gui, gui=False), {}) == 0
+    assert mod._resolve_gu_interleave(mk_call(gui=False), {"gu_interleave": True}) == 1
+    assert (
+        mod._resolve_gu_interleave(mk_call(gui=False), {"gate_up_interleave": True})
+        == 1
+    )
+    assert (
+        mod._resolve_gu_interleave(
+            mk_call(gui=True), {"gu_interleave": False, "gate_up_interleave": True}
+        )
+        == 0
     )
 
 
