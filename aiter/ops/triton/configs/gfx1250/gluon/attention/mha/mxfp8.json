@@ -12,7 +12,31 @@
         "num_warps": 4
     },
     "causal_shapes": {
+        "B=1-HQ=32-HK=32-SQ=4096-SK=4096-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 3,
+            "num_warps": 4
+        },
+        "B=1-HQ=32-HK=32-SQ=8192-SK=8192-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 3,
+            "num_warps": 4
+        },
+        "B=32-HQ=8-HK=8-SQ=4096-SK=4096-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 3,
+            "num_warps": 4
+        },
         "B=32-HQ=8-HK=8-SQ=8192-SK=8192-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 3,
+            "num_warps": 4
+        },
+        "B=32-HQ=8-HK=8-SQ=16384-SK=16384-D=128": {
             "BLOCK_M": 256,
             "BLOCK_N": 128,
             "NUM_BUFFERS": 3,
