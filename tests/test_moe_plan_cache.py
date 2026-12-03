@@ -401,16 +401,23 @@ class PlanCacheTests(unittest.TestCase):
     def test_requested_block_size_reaches_miss_and_checked_or_unchecked_hit(self):
         lookup = mock.Mock(wraps=self.scope["get_2stage_cfgs"])
         self.scope["get_2stage_cfgs"] = lookup
-        for requested in (None, 16, 32, 64):
+        for requested, expected in (
+            (None, None),
+            (0, None),
+            (-1, None),
+            (16, 16),
+            (32, 32),
+            (64, 64),
+        ):
             for checking in ("0", "1"):
                 with self.subTest(requested=requested, checking=checking):
                     self.scope["_MOE_PLANS"].clear()
                     self.call(block_size_M=requested)
                     (plan,) = self.scope["_MOE_PLANS"].values()
-                    # None must stay None in the lookup even after the plan
-                    # resolves its sorting block from metadata.block_m.
-                    self.assertEqual(plan.cfg_kwargs["block_size_M"], requested)
-                    self.assertEqual(lookup.call_args.kwargs["block_size_M"], requested)
+                    # Unset requests normalize to None and must stay None in
+                    # lookup after the plan resolves metadata.block_m.
+                    self.assertEqual(plan.cfg_kwargs["block_size_M"], expected)
+                    self.assertEqual(lookup.call_args.kwargs["block_size_M"], expected)
                     lookup.reset_mock()
                     self.events.clear()
                     with mock.patch.dict(
@@ -419,7 +426,7 @@ class PlanCacheTests(unittest.TestCase):
                         self.call(block_size_M=requested)
                     self.assertEqual(lookup.call_count, 1 + int(checking))
                     for call in lookup.call_args_list:
-                        self.assertEqual(call.kwargs["block_size_M"], requested)
+                        self.assertEqual(call.kwargs["block_size_M"], expected)
                     self.assertEqual(self.events.count("resolve"), int(checking))
                     self.assertEqual(self.events.count("run"), 1)
 
