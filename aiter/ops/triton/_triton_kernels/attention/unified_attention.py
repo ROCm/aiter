@@ -663,6 +663,8 @@ class AttentionProgram:
             # The union of allowed key positions for this Q-block is:
             # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
             first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
+            if cfg.BIDIRECTIONAL_QUERY_BLOCK:
+                first_allowed_key = tl.minimum(first_allowed_key, context_len)
             last_allowed_key = (
                 seq_len - 1 if cfg.BIDIRECTIONAL_QUERY_BLOCK else context_len + qpos_hi
             )
