@@ -1083,15 +1083,17 @@ that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 
 | Cache | Launcher | How |
 |---|---|---|
-| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps)`; `specialization_key` is the device |
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
 
-The row length, the dtype and `eps` are compile-time constants of the kernel,
-so each `(n, dtype, eps)` is one entry; the row count is a launch argument.
+The row length, the dtype, `eps` and whether there is an `x_bias` operand are
+compile-time constants of the kernel, so each `(n, dtype, eps, x_bias)` is
+one entry; the row count is a launch argument.
 No replay prebuilds them: there is no table of the row lengths models use,
 so the first process to launch one builds it (§4).
 
-Validated on gfx950 (MI355X) and gfx942 (MI308X), FlyDSL 0.5.5, six entries
-(`n` 1000, 4096, 4100; fp16 and bf16): the first process builds six, a second
+Validated on gfx950 (MI355X) and gfx942 (MI308X), FlyDSL 0.5.5, twelve entries
+(`n` 1000, 4096, 4100; fp16 and bf16; with and without `x_bias`): the first
+process builds twelve, a second
 builds none, `verify` passes, and the outputs of the build, the hit, `verify`
 and mode `0` are bitwise equal.
 
