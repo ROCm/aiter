@@ -109,6 +109,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "KV_HEAD_FIRST",
     ],
 )
 
@@ -996,12 +997,16 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    KV_HEAD_FIRST: tl.constexpr = False,  # bool, GRID_3D: kv head on grid axis 0
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
     GRID_3D=False: grid (num_kv_heads, num_q_blocks).
     GRID_3D=True: grid (num_q_blocks, num_kv_heads, NUM_SEGMENTS_PER_SEQ); with more
     than one segment the program writes fp32 partials for reduce_segments.
+    GRID_3D with KV_HEAD_FIRST: grid (num_kv_heads, num_q_blocks, NUM_SEGMENTS_PER_SEQ),
+    so the programs of one sequence's adjacent KV heads launch together. Only the launch
+    order changes; every program computes and stores the same values.
     """
     # SPLIT_UNMASKED_LOOP does not support SHUFFLED_KV_CACHE or SLIDING_WINDOW.
     tl.static_assert(
@@ -1022,9 +1027,15 @@ def kernel_unified_attention(
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
     )
 
+    tl.static_assert(GRID_3D or not KV_HEAD_FIRST, "KV_HEAD_FIRST needs the 3d grid")
+
     if GRID_3D:
-        q_block_global_idx = tl.program_id(0)
-        kv_head_idx = tl.program_id(1)
+        if KV_HEAD_FIRST:
+            kv_head_idx = tl.program_id(0)
+            q_block_global_idx = tl.program_id(1)
+        else:
+            q_block_global_idx = tl.program_id(0)
+            kv_head_idx = tl.program_id(1)
         segm_idx = tl.program_id(2)
     else:
         kv_head_idx = tl.program_id(0)

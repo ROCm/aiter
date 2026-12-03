@@ -137,6 +137,28 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
                 params.num_2d_prgms = 168 * 4
                 self.assertEqual(self._split(params)["NUM_SEGMENTS"], segments)
 
+    def _assert_fp8_kv_decode_key(self, key):
+        """key is set on the head-dim <= 64 fp8-KV all-decode rows (bf16 and fp8 Q) and
+        absent from every other row a 3D launch can take, which keeps the default."""
+        for q_dtype in (BF16, FP8):
+            for head_size in (32, 64):
+                with self.subTest(key=key, q=q_dtype, head_size=head_size):
+                    attn = self._attn(_params(q_dtype, FP8, head_size=head_size))
+                    self.assertIs(attn.get(key), True)
+        default = {
+            "bf16 KV": _params(BF16, BF16),
+            "fp8 Q, bf16 KV": _params(FP8, BF16),
+            "query longer than one": _params(BF16, FP8, max_seqlen_q=16),
+            "head dim 128": _params(BF16, FP8, head_size=128),
+            "shuffled KV": _params(BF16, FP8, shuffled=True),
+        }
+        for name, params in default.items():
+            with self.subTest(key=key, case=name):
+                self.assertNotIn(key, self._attn(params))
+
+    def test_kv_head_first_only_on_fp8_kv_decode_rows(self):
+        self._assert_fp8_kv_decode_key("KV_HEAD_FIRST")
+
     def test_fp16_decode_shares_the_bf16_entry(self):
         params = _params(FP16, FP16)
         key = "D_LEQ_64.DT_bf16_bf16.Q_LEQ_1"

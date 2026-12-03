@@ -329,6 +329,15 @@ specialised producer takes.
   Its batch must fit grid axis 1 (at most 65535 slots); larger batches use 3D.
 - `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
 
+`attn_3d` launch keys (Triton). These keys change how the 3D kernel is launched,
+not what it stores. The wrapper pops them before the launch, and a row without
+them gets the default.
+
+- `KV_HEAD_FIRST: true` makes an all-decode launch use the grid
+  `(kv_heads, q_blocks, segments)` instead of `(q_blocks, kv_heads, segments)`.
+  Other launches ignore it. gfx1250 sets it on the head-dim <= 64 fp8-KV decode
+  rows (`D_LEQ_64.DT_{bf16,fp8}_fp8.Q_LEQ_1`).
+
 ## Autotune
 
 - Give every `@triton.autotune` its list through

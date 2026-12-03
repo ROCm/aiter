@@ -30,7 +30,7 @@ from aiter.test_common import checkAllclose
 # The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
 # producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
 # by overriding what the tables say; None keeps the table's own value.
-_DECODE_STEER_KEYS = {}
+_DECODE_STEER_KEYS = {"KV_HEAD_FIRST": "kv_head_first"}
 _DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
 
 
@@ -438,6 +438,83 @@ def ref_paged_attn(
         out = out / output_scale
 
     return out.to(out_dtype)
+
+
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
+@pytest.mark.parametrize("batch_size, max_kv_len", [(8, 1025), (44, 4097), (168, 513)])
+@pytest.mark.parametrize("q_dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_triton_unified_attn_decode_kv_head_first(
+    num_heads, batch_size, max_kv_len, q_dtype, monkeypatch
+):
+    """KV_HEAD_FIRST: the KV-head-major 3D decode grid stores the same bits."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode traversal")
+
+    # Empty trailing sequences cover graph padding; unequal lengths cover split tails.
+    seq_lens = [(1, max_kv_len - (i % 5) * 64) for i in range(batch_size)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        q_dtype=q_dtype,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    # every row's table covers seqused_k with in-range pages (no reads past the table)
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+
+    kwargs = {
+        "q": query,
+        "k": key_cache,
+        "v": value_cache,
+        "cu_seqlens_q": cu_query_lens,
+        "seqused_k": kv_lens,
+        "max_seqlen_q": max_query_len,
+        "max_seqlen_k": max_kv_len,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": window_size,
+        "block_table": block_tables,
+        "softcap": 0,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "sinks": sinks,
+    }
+    _steer_decode(monkeypatch, two_heads=False, kv_head_first=False)
+    unified_attention(out=output, **kwargs)
+    reordered = torch.empty_like(output)
+    _steer_decode(monkeypatch, kv_head_first=True)
+    unified_attention(out=reordered, **kwargs)
+    torch.testing.assert_close(reordered, output, rtol=0, atol=0)
+    assert torch.isfinite(reordered).all()
 
 
 def test_unified_attn_decode_two_heads_gate(monkeypatch):
