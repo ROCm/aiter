@@ -1206,6 +1206,14 @@ def _select_triton_split_decode(params: _UAParams, tile_size: int, num_segments:
     return _unified_attention_3d_triton
 
 
+def _triton_3d_launch_grid(num_q_blocks, num_kv_heads, num_segments, kv_head_first):
+    """Keep the batch on axis 0 when it exceeds the axis-1 launch limit."""
+    kv_head_first = kv_head_first and num_q_blocks <= 65535
+    if kv_head_first:
+        return (num_kv_heads, num_q_blocks, num_segments), True
+    return (num_q_blocks, num_kv_heads, num_segments), False
+
+
 def _unified_attention_3d_triton(
     params: _UAParams,
     segm_output,
@@ -1234,9 +1242,9 @@ def _unified_attention_3d_triton(
     # already orders them. Every stored bit is unchanged; an entry without it gets the
     # default grid.
     kv_head_first = config.pop("KV_HEAD_FIRST", False) and params.all_decode
-    grid = (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
-    if kv_head_first:
-        grid = (params.num_kv_heads, total_num_q_blocks, NUM_SEGMENTS)
+    grid, kv_head_first = _triton_3d_launch_grid(
+        total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS, kv_head_first
+    )
 
     kernel_unified_attention[grid](
         output_ptr=None if split else params.out,

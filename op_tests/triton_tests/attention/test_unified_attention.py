@@ -440,6 +440,32 @@ def ref_paged_attn(
     return out.to(out_dtype)
 
 
+@pytest.mark.parametrize(
+    "num_q_blocks, expected_head_first",
+    [(8, True), (48, True), (168, True), (170, True), (65535, True), (65536, False)],
+)
+@pytest.mark.parametrize("num_kv_heads, num_segments", [(4, 1), (8, 64)])
+def test_triton_3d_launch_grid(
+    num_q_blocks, expected_head_first, num_kv_heads, num_segments
+):
+    from aiter.ops.triton.attention.unified_attention import _triton_3d_launch_grid
+
+    grid, head_first = _triton_3d_launch_grid(
+        num_q_blocks, num_kv_heads, num_segments, True
+    )
+    expected = (
+        (num_kv_heads, num_q_blocks, num_segments)
+        if expected_head_first
+        else (num_q_blocks, num_kv_heads, num_segments)
+    )
+    assert grid == expected
+    assert head_first is expected_head_first
+    assert _triton_3d_launch_grid(num_q_blocks, num_kv_heads, num_segments, False) == (
+        (num_q_blocks, num_kv_heads, num_segments),
+        False,
+    )
+
+
 @pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
 @pytest.mark.parametrize("batch_size, max_kv_len", [(8, 1025), (44, 4097), (168, 513)])
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, e4m3_dtype])

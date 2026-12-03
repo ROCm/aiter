@@ -337,6 +337,7 @@ them gets the default.
   `(kv_heads, q_blocks, segments)` instead of `(q_blocks, kv_heads, segments)`.
   Other launches ignore it. gfx1250 sets it on the head-dim <= 64 fp8-KV decode
   rows (`D_LEQ_64.DT_{bf16,fp8}_fp8.Q_LEQ_1`).
+  Batches above 65535 slots keep the default grid because axis 1 cannot hold them.
 
 ## Autotune
 
