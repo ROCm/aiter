@@ -550,6 +550,14 @@ def build_hstu_attention_bwd(
         )
         q_views = [lds.q0.view(rm_layout), lds.q1.view(rm_layout)]
         do_views = [lds.do0.view(rm_layout), lds.do1.view(rm_layout)]
+        # The row-major tiles again, cut into the DMA's per-lane chunks: chunk
+        # `c` is what DMA lane `c % GRP_THREADS` writes in pass
+        # `c // GRP_THREADS`. Only `rm_zero` uses it -- see there.
+        dma_chunk_layout = fx.make_layout(
+            (RM_TILE_ELEMS // DMA_ELEMS, DMA_ELEMS), (DMA_ELEMS, 1)
+        )
+        q_chunks = [lds.q0.view(dma_chunk_layout), lds.q1.view(dma_chunk_layout)]
+        do_chunks = [lds.do0.view(dma_chunk_layout), lds.do1.view(dma_chunk_layout)]
         q_t_wr = [lds.q_t0.view(t_wr_layout), lds.q_t1.view(t_wr_layout)]
         do_t_wr = [lds.do_t0.view(t_wr_layout), lds.do_t1.view(t_wr_layout)]
         q_t_rd = [lds.q_t0.view(t_rd_layout), lds.q_t1.view(t_rd_layout)]
@@ -696,7 +704,7 @@ def build_hstu_attention_bwd(
                 # A row past the end must still fetch SOMETHING -- an
                 # out-of-range `buffer_load ... lds` leaves the LDS slot
                 # unwritten rather than zeroed, and a stale NaN there poisons
-                # dV through `0 * Inf` (see `rm_zero`). Which row it reads is
+                # dV/dK through `0 * NaN`. Which row it reads is
                 # free, because the gate masks these rows out, so clamp to the
                 # sequence's LAST row rather than selecting token 0: that keeps
                 # the whole computation in the element-offset domain and drops
@@ -764,28 +772,21 @@ def build_hstu_attention_bwd(
         def rm_zero(owns_q):
             """Zero this group's row-major Q/dO tiles once, in the prologue.
 
-            With the buffer descriptor sized to the sequence, a `buffer_load
-            ... lds` whose row is past the end does not write LDS at all -- it
-            does NOT deposit zero, which is why the gate keeps its
-            `q_raw < seq_len` term. So the
-            tail rows of the last tile are simply left as they were. That is
-            fine from the second tile on, where they hold an earlier tile's
-            finite data and the gate masks them -- but on the first tile they
-            would be whatever the previous dispatch left, and a NaN there meets
-            a masked zero in GEMM1/GEMM3 and poisons dV/dK for the whole sweep.
-            Same hazard, and same fix, as `transpose_zero` below.
+            Not needed for correctness: the row clamp in `fire` makes every
+            DMA pass write every byte (zeroing with NaN instead leaves the
+            output bitwise unchanged). Kept because removing it measured
+            0.3-0.8% slower on causal shapes, a codegen side effect.
 
-            Each group zeroes ONLY the tensor it DMAs. Zeroing both would be
-            a cross-group race: `lgkmcnt` is per-wave, so g1's `ds_write` to
-            the Q tile can retire after g0's `buffer_load ... lds` has filled
-            it, erasing the tile.
+            Each lane zeroes exactly the bytes its own tile-0 DMA writes, so
+            the wave's `lgkmcnt(0)` orders the two. `lgkmcnt` is per-wave:
+            with any other wave-to-byte split, a sibling's late `ds_write`
+            can erase this wave's DMA (cross-wave LDS write-after-write).
             """
-            z = Vec(c_zero_pack)
-            row = grp_tid // fx.Int32(STRIDE // MFMA_LANE_K)
-            colgrp = grp_tid % fx.Int32(STRIDE // MFMA_LANE_K)
-            views = q_views if const_expr(owns_q) else do_views
+            z = Vec.filled(DMA_ELEMS, 0.0, elem_dtype)
+            chunks = q_chunks if const_expr(owns_q) else do_chunks
             for slot in range_constexpr(RM_SLOTS):
-                views[slot][row, colgrp, None].store(z)
+                for d in range_constexpr(NUM_DMA):
+                    chunks[slot][grp_tid + fx.Int32(d * GRP_THREADS), None].store(z)
 
         def transpose_zero(t_slot):
             # The T_GPAD tail of each q-group is never read, so zeroing the
@@ -1342,11 +1343,10 @@ def build_hstu_attention_bwd(
             # exist. Their A operands are zero, but `0 * NaN` is NaN and would
             # poison the accumulators for the whole sweep, so zero that slot.
             transpose_zero(1)
-            # Must retire BEFORE the tile-0 DMA is fired: these `ds_write`s and
-            # the `buffer_load ... lds` below target the same LDS, and without
-            # the fence the zeroing can land after the load and erase it.
-            # (`transpose_zero` needs no such fence -- it writes q_t/do_t,
-            # which the DMA never touches.)
+            # `rm_zero` must retire before the tile-0 DMA it overlaps; a
+            # per-wave fence suffices because it zeroes in the DMA's own
+            # lane-to-byte map. (`transpose_zero` writes q_t/do_t, which the
+            # DMA never touches.)
             if is_g0:
                 rm_zero(True)
             else:
