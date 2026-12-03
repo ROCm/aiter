@@ -972,6 +972,10 @@ def _moe_gemm_a8w4_decode(
     EP_SCATTER: gl.constexpr = False,
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
+    # SiTU epilogue on interleaved (gate, up) pairs, instead of SwiGLU.
+    APPLY_SITU: gl.constexpr = False,
+    situ_beta: gl.constexpr = 1.0,
+    situ_linear_beta: gl.constexpr = 1.0,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1623,6 +1627,12 @@ def _moe_gemm_a8w4_decode(
 
     if APPLY_SWIGLU:
         out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
+        tl.static_assert(
+            out.shape[1] == OUT_BLOCK_N,
+            f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
+        )
+    elif APPLY_SITU:
+        out = _situ(acc, situ_beta, situ_linear_beta)
         tl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
             f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
@@ -3026,9 +3036,6 @@ def _moe_gemm_a8w4_prefill_omar(
     situ_linear_beta: gl.constexpr = 1.0,
     # Gather with 16-bit token ids: 16 rows per TDM gather instruction.
     GATHER_IDX16: gl.constexpr = False,
-    # PERSIST_N: per workgroup N tile range (first | end << 8) instead of all grid_n tiles.
-    NSplit=None,
-    # PERSIST_N: per workgroup N tile range (first | end << 8) instead of all grid_n tiles.
     # x scales of the whole K range loaded once into LDS instead of per K
     # tile: 0 off, 1 before tile 0's loads, 2 after them (tile 0's own scales
     # then come from a small separate load, so its wait excludes the rest),
@@ -3201,10 +3208,6 @@ def _moe_gemm_a8w4_prefill_omar(
         pid_m = pid
         pid_n = 0
         n_end = grid_n
-        if NSplit is not None:
-            ns_v = gl.load(NSplit + pid)
-            pid_n = ns_v & 0xFF
-            n_end = ns_v >> 8
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
     if XCD_SWIZZLE == 1 and expt_data == -1:

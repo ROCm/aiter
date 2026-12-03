@@ -115,8 +115,11 @@ def routing_sigmoid_gluon(
     LB_T1: gl.constexpr,
     LB_W0: gl.constexpr,
     CAP: gl.constexpr = 64,
+    LOW_ID_TIES: gl.constexpr = False,  # equal scores: keep the lower expert id (torch.topk)
 ):
     gl.static_assert(K == 16)
+    # Expert id in the low 16 key bits, inverted when lower ids win ties.
+    ID_XOR: gl.constexpr = 0xFFFF if LOW_ID_TIES else 0
     gl.static_assert(EP <= 1024)  # phase A holds a row as 32 lanes x 32 columns
     VALID: gl.constexpr = 1 << 30
     pid = gl.program_id(0)
@@ -216,7 +219,7 @@ def routing_sigmoid_gluon(
             cnt_l.type.layout,
         )
         n_c = gl.max(gl.sum(cnt_l, axis=1), axis=0)
-        k64 = (k32.to(gl.uint64) << 16) | col3.to(gl.uint64)
+        k64 = (k32.to(gl.uint64) << 16) | (col3 ^ ID_XOR).to(gl.uint64)
         if n_c <= CAP:
             # compact the candidates (column order) into LDS, then rank them
             slot = (
@@ -251,7 +254,7 @@ def routing_sigmoid_gluon(
                 mf16 = gl.convert_layout(mf, gl.SliceLayout(1, L16))
                 top = gl.where(jj[None, :] == j, mf16[:, None], top)
             # sort the k picks by expert id: rank = number of picks with a smaller id
-            colt = (top & 0xFFFF).to(gl.int32)
+            colt = ((top & 0xFFFF) ^ ID_XOR).to(gl.int32)
             colj = gl.convert_layout(colt, gl.SliceLayout(2, L3))
             coli = gl.convert_layout(colt, gl.SliceLayout(1, L3))
             tj = gl.convert_layout(top, gl.SliceLayout(2, L3))
@@ -260,7 +263,7 @@ def routing_sigmoid_gluon(
             topc = gl.convert_layout(
                 gl.sum(gl.where(hit, tj[:, :, None], 0), axis=1), L16
             )
-        cs = (topc & 0xFFFF).to(gl.int32)
+        cs = ((topc & 0xFFFF) ^ ID_XOR).to(gl.int32)
         kv = (topc >> 16).to(gl.uint32)
         vb = gl.where((kv >> 31) == 0, ~kv, kv & 0x7FFFFFFF)
         ws = vb.to(gl.float32, bitcast=True)
