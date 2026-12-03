@@ -173,7 +173,9 @@ def _shape_from_argv():
     p.add_argument("--topk", type=int, default=4)
     known, _ = p.parse_known_args()
     if known.model_dim % 256:
-        raise SystemExit(f"--model-dim must be a multiple of 256, got {known.model_dim}")
+        raise SystemExit(
+            f"--model-dim must be a multiple of 256, got {known.model_dim}"
+        )
     return known.model_dim, known.inter_dim, known.experts, known.topk
 
 
@@ -1357,10 +1359,18 @@ def main():
     )
     ap.add_argument("--out", default=HERE, help="output directory (default: here)")
     ap.add_argument("--llvm-bin", help="directory that holds clang and ld.lld")
-    ap.add_argument("--model-dim", type=int, default=6144, help="D_HIDDEN to generate for")
-    ap.add_argument("--inter-dim", type=int, default=1536, help="D_INTER to generate for")
-    ap.add_argument("--experts", type=int, default=128, help="expert count recorded in the registry")
-    ap.add_argument("--topk", type=int, default=4, help="top-k recorded in the registry")
+    ap.add_argument(
+        "--model-dim", type=int, default=6144, help="D_HIDDEN to generate for"
+    )
+    ap.add_argument(
+        "--inter-dim", type=int, default=1536, help="D_INTER to generate for"
+    )
+    ap.add_argument(
+        "--experts", type=int, default=128, help="expert count recorded in the registry"
+    )
+    ap.add_argument(
+        "--topk", type=int, default=4, help="top-k recorded in the registry"
+    )
     ap.add_argument("--asm-dir", help="also write the generated assembly here")
     ap.add_argument(
         "--check",

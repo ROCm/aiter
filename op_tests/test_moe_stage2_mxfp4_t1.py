@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import aiter.fused_moe as fm
+import aiter.moev2.segments.flydsl as moe_flydsl
 import aiter.ops.asm.moe_stage2_mxfp4_t1 as t1
 from aiter import dtypes
 from aiter.fused_moe import moe_sorting
@@ -163,10 +164,10 @@ def _served_kernels(monkeypatch_or_none, on):
         return cfg, path
 
     if monkeypatch_or_none is None:
-        fm._MXFP4_MOE_STAGE2_T1 = on
+        moe_flydsl._MXFP4_MOE_STAGE2_T1 = on
         t1._kernel = spy
     else:
-        monkeypatch_or_none.setattr(fm, "_MXFP4_MOE_STAGE2_T1", on)
+        monkeypatch_or_none.setattr(moe_flydsl, "_MXFP4_MOE_STAGE2_T1", on)
         monkeypatch_or_none.setattr(t1, "_kernel", spy)
     return served
 

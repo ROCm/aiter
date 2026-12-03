@@ -33,7 +33,6 @@ from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
-
 # Opt-in gfx950 ASM stage 2 for one MXFP4 a4w4 shape (aiter/ops/asm/moe_stage2_mxfp4_t1.py).
 # Both stage-2 hooks (here and in mxmoe.py) read this module attribute at call time,
 # so it is the one switch to toggle.

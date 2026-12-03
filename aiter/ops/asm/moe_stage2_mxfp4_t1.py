@@ -14,8 +14,10 @@ large prefill. ``gen_t1g2.py`` can emit code objects for another shape (see its
 output bits. They read stage 1's output and AITER's sort as they are, with no
 host sync (CUDA-graph safe).
 
-``fused_moe._mxfp4_a4w4_stage2_fw`` calls :func:`moe_stage2_mxfp4_t1` when
-``AITER_MXFP4_MOE_STAGE2_T1=1``. Calls outside the shape or the token range
+Both stage-2 paths call :func:`moe_stage2_mxfp4_t1` when
+``AITER_MXFP4_MOE_STAGE2_T1=1``: ``_mxfp4_a4w4_stage2_fw`` in
+``aiter/moev2/segments/mxmoe.py`` and ``_flydsl_v2_stage2_wrapper`` in
+``aiter/moev2/segments/flydsl.py``, which holds the switch. Calls outside the shape or the token range
 below, and atomic ``kernelName2`` picks, return False and AITER's own stage 2
 serves them.
 """
@@ -55,10 +57,12 @@ def _registry_shape():
     Falls back to the shipped shape when the registry is absent (a Triton-only wheel has
     an empty hsa/); check_installed() reports that case properly.
     """
+    d = os.path.join(AITER_ASM_DIR, "gfx950", _SUBDIR)
     try:
-        d = os.path.join(AITER_ASM_DIR, "gfx950", _SUBDIR)
         rows = list(load_asm_cfg_csv(os.path.join(d, _CSV)))
-    except Exception:
+    except FileNotFoundError:
+        # Only an absent registry falls back. A malformed or empty one raises:
+        # a fallback shape there could disagree with the shipped code objects.
         return _SHAPE_FALLBACK
     shapes = {(r["NE"], r["TOPK"], r["D_HIDDEN"], r["D_INTER"]) for r in rows}
     if len(shapes) != 1:
