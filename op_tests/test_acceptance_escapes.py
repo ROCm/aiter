@@ -465,19 +465,42 @@ def test_rowwise_scoring_is_opt_in_and_can_only_tighten():
         os.environ.pop("AITER_MOE_COS_DIFF_ROWWISE", None)
 
 
-def test_rowwise_metric_ignores_all_zero_padding_rows():
-    """Padding rows in the sorted MoE layout carry no signal to compare."""
-    g = torch.Generator().manual_seed(2)
-    ref = torch.randn(64, 32, generator=g, dtype=torch.float64)
-    ref[32:] = 0.0
-    out = ref.clone()
+def test_rowwise_metric_checks_valid_zero_routes_and_ignores_padding():
+    """A real route that quantizes to all zeros is checked; padding is not.
 
-    assert worst_row_cos_diff(ref, out) == 0.0
+    The sorted stage-1 reference marks padding rows NaN, and
+    ``sorted_stage1_cosine_diff_compare`` keeps rows that are not all NaN
+    before scoring. Skipping zero reference rows inside the metric as well
+    dropped those valid routes a second time, so a kernel that wrote ones into
+    a zero route scored 1/255 and passed.
+    """
+    valid_rows, padding_rows, cols = 128, 4, 32
+    ref = torch.ones(valid_rows + padding_rows, cols, dtype=torch.float64)
+    ref[0] = 0.0
+    ref[valid_rows:] = float("nan")
+    out = ref.clone()
+    out[valid_rows:] = 7.0  # whatever the kernel leaves in padding
+
+    def score(ref, out):
+        # The caller's filter in sorted_stage1_cosine_diff_compare.
+        valid = ~torch.isnan(ref.float()).all(dim=-1)
+        return worst_row_cos_diff(ref[valid], out[valid])
+
+    assert score(ref, out) == 0.0
+
+    corrupted = out.clone()
+    corrupted[0] = 1.0
+    whole = _whole(ref[:valid_rows].flatten(), corrupted[:valid_rows].flatten())
+    assert whole < COS_DIFF_THRESHOLD, whole
+    assert score(ref, corrupted) == 1.0
+
+    dropped = out.clone()
+    dropped[1] = 0.0
+    assert score(ref, dropped) == 1.0
 
 
 def test_rowwise_metric_scores_low_magnitude_rows():
-    """Only exact-zero rows are skipped: a wrong row far below the mean energy
-    still fails."""
+    """A wrong row far below the mean energy still fails."""
     g = torch.Generator().manual_seed(5)
     ref = torch.randn(64, 32, generator=g, dtype=torch.float64)
     ref[0] *= 1e-4
