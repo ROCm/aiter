@@ -472,11 +472,13 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
 
     Returns ``(y_fp8 [M, G, N] e4m3, y_scale [M, (G*N)//32] e8m0)``, bit-identical
     to ``quantize_fp8`` of the unfused bf16 output. gfx1250 flydsl mxfp8_32 and
-    gfx950 flydsl bmm (row-major x_scale); raises ``NotImplementedError``
+    gfx950 flydsl bmm or 4-wave (row-major x_scale); raises ``NotImplementedError``
     otherwise so a caller can fall back to the bf16 GEMM + ``quantize_fp8``.
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
-    picks the tile; an opus row or none leaves the choice to the runner, as
-    does every other arch. A gfx950 row the fused epilogue would run slower
+    picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
+    (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
+    scales into one buffer, allocated here; an opus row or none leaves the
+    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
     (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus
@@ -514,8 +516,17 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
                 y.view(m, g * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
             )
             return q.view(m, g, n), s
-    y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
-    y_scale = torch.empty((m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    if kernel_name is not None and kernel_name.startswith("flydsl_mxfp8_4w_"):
+        # the 4-wave kernel writes the codes and the scales into one buffer
+        nq = m * g * n
+        buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=x.device)
+        y8 = buf[:nq].view(dtypes.fp8).view(m, g, n)
+        y_scale = buf[nq:].view(torch.float8_e8m0fnu).view(m, g * n // 32)
+    else:
+        y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
+        y_scale = torch.empty(
+            (m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device
+        )
     run_bmm_a8w8_mxfp8(
         x,
         wo_a,
