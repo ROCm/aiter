@@ -26,9 +26,11 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
 
 from . import paths
+from .dispatch import tuned as _tuned
+from .dispatch.tuned import extra_m_tiers
 from .policy import _normalize_mxfp4_activation_params, resolve_activation_dtype
 from .problem import MoeProblem, SharedExpertSpec, scale_spec
-from .shapes import get_padded_M
+from .shapes import nextPow2, tuned_M
 
 if TYPE_CHECKING:
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
@@ -65,7 +67,8 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         c.activation, c["beta"], c["linear_beta"], c["swiglu_limit"]
     )
     args = (
-        get_padded_M(c.M),
+        # the token `_fused_moe_impl` keys on (`aiter.fused_moe._tuned_M`)
+        tuned_token(c.M),
         c.model_dim,
         c.inter_dim,
         c.E,
@@ -109,15 +112,27 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
     return args, kwargs, q_dtype_a
 
 
+def tuned_token(M):
+    """The token the tuned-row lookup keys on for M (``aiter.fused_moe._tuned_M``):
+    the bucket, or a tier of the default tuned table."""
+    from aiter.jit.core import AITER_CONFIGS
+
+    return tuned_M(M, extra_m_tiers(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE))
+
+
 def problem_from_key(args, kwargs, arch=None, cu_num=None, fhmoe=False) -> MoeProblem:
     """The `MoeProblem` of a legacy key; `fhmoe`: as `fhmoe_` dispatches it (the key has
     no field for the shared expert)."""
-    problem = MoeProblem.from_legacy_key(
-        *args,
-        **kwargs,
-        arch=get_gfx_runtime() if arch is None else arch,
-        cu_num=get_cu_num() if cu_num is None else cu_num,
-    )
+    arch = get_gfx_runtime() if arch is None else arch
+    cu_num = get_cu_num() if cu_num is None else cu_num
+    problem = MoeProblem.from_legacy_key(*args, **kwargs, arch=arch, cu_num=cu_num)
+    token = args[0]
+    # As `get_2stage_cfgs`: a tier token serves only the shapes with a row there;
+    # any other shape is looked up and configured at its power-of-two bucket.
+    if _tuned.is_tier_token(token) and _tuned.lookup(problem) is None:
+        problem = MoeProblem.from_legacy_key(
+            nextPow2(token), *args[1:], **kwargs, arch=arch, cu_num=cu_num
+        )
     return fhmoe_problem(problem) if fhmoe else problem
 
 

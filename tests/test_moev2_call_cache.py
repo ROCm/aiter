@@ -515,3 +515,16 @@ def test_an_unclassified_parameter_turns_the_cache_off_at_its_entry(
     with caplog.at_level(logging.WARNING, logger="aiter"):
         assert call_cache.signature(_calls()[0][1], "op") is None
     assert "['splitk'] are not in call_cache.PARAMS" in caplog.text
+
+
+def test_a_tier_token_and_its_bucket_get_different_signatures(monkeypatch):
+    # 3000 rows key on a 3584 tier row, 4000 on the 4096 bucket: one shared decision
+    # would run one of them on the other's tuned row.
+    from aiter.moev2 import api
+
+    monkeypatch.setattr(
+        api, "tuned_token", lambda m: 3584 if 2048 < m <= 3584 else 4096
+    )
+    rows = [call_cache._rows(torch.empty(m, 8, device="meta")) for m in (3000, 4000)]
+    assert rows[0] != rows[1]
+    assert rows[0] == call_cache._rows(torch.empty(3584, 8, device="meta"))
