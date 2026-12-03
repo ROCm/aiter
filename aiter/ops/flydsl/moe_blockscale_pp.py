@@ -109,6 +109,8 @@ def moe_bs_gemm(
     assert m_pad % BLOCK_M == 0
     assert a.shape[1] == K and out.is_contiguous()
     # The kernel finds expert e's panel at w + e * N * K, ignoring strides.
+    if not w.is_cuda or w.device != dev:
+        raise ValueError("w must be a CUDA tensor on a.device")
     assert w.is_contiguous(), "w must be contiguous"
     assert tuple(w_scale.shape) == (E, N // 128, K // 128)
     if gather:
