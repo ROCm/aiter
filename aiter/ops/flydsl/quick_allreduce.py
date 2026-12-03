@@ -1005,6 +1005,17 @@ class FlyQuickAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._registered_engine.capture()
 
+    def release_graph_buffers(self) -> None:
+        """Counterpart of ``capture()`` for engines that capture more than once:
+        unmap the peers' inputs registered by earlier captures and free their
+        address-table rows. Call it on every rank after destroying every graph
+        captured inside ``capture()`` and before the next capture; replaying
+        such a graph afterwards is undefined. See
+        ``PullAllReduceRMSNorm.release_graph_buffers`` for why and what is
+        kept. A schedule that registers nothing has nothing to release."""
+        if self._registered_engine is not None:
+            self._registered_engine.release_graph_buffers()
+
     def accepts(
         self,
         inp,

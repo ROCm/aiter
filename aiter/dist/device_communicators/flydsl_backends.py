@@ -899,6 +899,16 @@ class FlyDSLPullAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._engine.capture()
 
+    def release_graph_buffers(self) -> None:
+        """Undo what earlier ``capture()`` calls registered, so the next capture
+        does not pin the peers' freed graph memory or run out of table rows.
+        Only after every graph captured inside ``capture()`` is destroyed, on
+        every rank, between captures. ``CustomAllreduce.release_graph_buffers``
+        calls this; see ``PullAllReduceRMSNorm.release_graph_buffers``."""
+        if self.disabled or self._engine is None:
+            return
+        self._engine.release_graph_buffers()
+
     def should_fly_pull_rms(self, inp, residual, weight) -> bool:
         """Whether this call is served now. Never raises."""
         if self.disabled:

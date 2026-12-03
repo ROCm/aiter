@@ -293,6 +293,43 @@ class PullAllReduceRMSNorm:
         torch.cuda.synchronize(self.device)
         self._filled += len(new)
 
+    def release_graph_buffers(self) -> None:
+        """Unmap the peers' captured inputs and free every table row, so the next capture starts from row 0.
+
+        Why: ``register_graph_buffers`` maps each peer's captured input allocations (``_IpcRegistry``) and fills one
+        table row per captured call, and both used to last as long as this object. That suits engines that capture
+        once. An engine that re-captures with the same object (e.g. an online tuning loop that swaps kernels and
+        captures again without a restart) pinned its peers' freed graph memory on every round, because a peer's
+        allocation is only returned once every process that mapped it has closed its mapping, and it eventually ran out
+        of rows ("address table full").
+
+        How: on every rank, after destroying every graph captured inside ``capture()`` and before the next capture.
+        ``CustomAllreduce.release_graph_buffers`` calls this, so engines that go through it (or through
+        ``parallel_state.release_graph_buffers``) need nothing else. Not a collective: the next capture's
+        ``register_graph_buffers`` is still the collective that pairs the ranks' calls.
+
+        Safety:
+          * A graph captured before the call reads its table row and the peer addresses in it. After the call the row
+            is rewritten by the next capture and those addresses are unmapped, so such a graph must have been destroyed
+            (replaying it is a GPU page fault or wrong results). This cannot be checked here.
+          * Refused inside ``capture()``: rows already handed to that capture's kernels would be reused.
+          * The device is synchronized first, so replays still in flight finish before their mappings go away.
+          * Kept: this rank's flag buffer, the peers' flag buffers (``_peer_bases``) and the call counts
+            (``_counts``). They are the cross-rank handshake state, which must keep counting in step with the peers
+            across captures; resetting them on one rank would desynchronize it from the others.
+          * A no-op when nothing is registered and after ``close()``.
+        """
+        if self._capturing:
+            raise RuntimeError(
+                "PullAllReduceRMSNorm: release_graph_buffers() was called inside capture()"
+            )
+        if self._registry is None:  # closed, or setup failed
+            return
+        torch.cuda.synchronize(self.device)
+        self._registry.close()
+        self._inputs.clear()
+        self._filled = 0
+
     # -- selection -----------------------------------------------------------
 
     def rung(self, rows: int) -> policy.FusedPullRung:
