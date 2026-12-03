@@ -19,7 +19,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.fused_moe_registry import FusedMoeRequest
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
@@ -404,8 +404,8 @@ def run_two_stage(c: Call, metadata, plan, q_dtype_a, after_sort=None):
 
 def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     """Why legacy `_fused_moe_impl` raises NotImplementedError for an a16w4 call (bf16
-    activations into MXFP4 weights, SiTUv2 or Swiglu re-routed to FlyDSL) before the
-    dispatch, or None."""
+    activations into MXFP4 weights, SiTUv2, Swiglu re-routed to FlyDSL or SiLU on
+    gfx950) before the dispatch, or None."""
     w1, w2 = c["w1"], c["w2"]
     is_situv2 = (
         c.quant_type == QuantType.per_1x32
@@ -413,26 +413,32 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
         and q_dtype_a == dtypes.bf16
         and c.activation == ActivationType.Situv2
     )
-    is_swiglu_rerouted = (
-        c.inter_dim % 256 != 0
-        and q_dtype_a == dtypes.bf16
-        and _can_reroute_mxfp4_to_flydsl(
-            model_dim=c.model_dim,
-            inter_dim=c.inter_dim,
-            dtype=c.dtype,
-            q_dtype_a=q_dtype_a,
-            q_dtype_w=w1.dtype,
-            q_type=c.quant_type,
-            activation=c.activation,
-            is_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
-            use_g1u1=c.isG1U1,
-            doweight_stage1=c["doweight_stage1"],
-            gate_mode=c.gate_mode,
-            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        )
+    can_take_flydsl = q_dtype_a == dtypes.bf16 and _can_reroute_mxfp4_to_flydsl(
+        model_dim=c.model_dim,
+        inter_dim=c.inter_dim,
+        dtype=c.dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=w1.dtype,
+        q_type=c.quant_type,
+        activation=c.activation,
+        is_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        use_g1u1=c.isG1U1,
+        doweight_stage1=c["doweight_stage1"],
+        gate_mode=c.gate_mode,
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    if not (is_situv2 or is_swiglu_rerouted):
+    is_swiglu_rerouted = (
+        can_take_flydsl
+        and c.activation == ActivationType.Swiglu
+        and c.inter_dim % 256 != 0
+    )
+    is_silu = (
+        can_take_flydsl
+        and c.activation == ActivationType.Silu
+        and get_gfx_runtime() == "gfx950"
+    )
+    if not (is_situv2 or is_swiglu_rerouted or is_silu):
         return None
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     for bad, why in (

@@ -224,6 +224,7 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    gate_mode: str | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -235,6 +236,8 @@ def _flydsl_stage1_wrapper(
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
     if out_dtype is not None:
         parsed = {**parsed, "out_dtype": out_dtype}
+    if gate_mode is not None:
+        parsed = {**parsed, "gate_mode": gate_mode}
     if activation == ActivationType.Swiglu:
         act = "swiglu"
     elif activation == ActivationType.Situv2:
@@ -779,6 +782,19 @@ def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
 
 
+def _a16w4_reads_interleaved_w1(activation, gate_mode, gate_up_interleave=None):
+    """Whether the a16w4 FlyDSL stage 1 reads gate/up-interleaved W1 for this call.
+
+    It reads separated W1 (w_layout="standard"); SiLU calls with interleaved W1
+    (shuffle_weight_a16w4(w1, 16, True)) use its w_layout="guinterleave" variant.
+    """
+    return (
+        activation == ActivationType.Silu
+        and gate_mode == GateMode.INTERLEAVE
+        and gate_up_interleave is not False
+    )
+
+
 def _can_reroute_mxfp4_to_flydsl(
     *,
     model_dim,
@@ -800,10 +816,13 @@ def _can_reroute_mxfp4_to_flydsl(
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
         and q_dtype_a == dtypes.bf16
-        and activation == ActivationType.Swiglu
+        and activation in (ActivationType.Swiglu, ActivationType.Silu)
         and inter_dim % 128 == 0
         and model_dim % 256 == 0
-        and _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave)
+        and (
+            _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave)
+            or _a16w4_reads_interleaved_w1(activation, gate_mode, gate_up_interleave)
+        )
         and is_shuffled
         and use_g1u1
         and not doweight_stage1

@@ -1878,7 +1878,8 @@ def _flydsl_moe_stage1_impl(
     dev = a.device
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
-    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle;
+    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle, and
+    # fp4 with gate_mode="interleave" the GUGU one (w_layout="guinterleave");
     # a16w16 is raw bf16 shuffle_weight (16,16) with no scale. a16wi4 W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -1933,7 +1934,7 @@ def _flydsl_moe_stage1_impl(
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, _act),
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout="guinterleave" if gate_up_interleave else "standard",
             activation_bf16=activation_bf16,
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
