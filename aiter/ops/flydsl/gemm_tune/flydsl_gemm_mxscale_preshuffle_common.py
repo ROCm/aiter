@@ -630,7 +630,7 @@ def fits_shape_4wave(
 
 
 def _fits_4wave_w32x32(ki: FourWaveKernelInstance, M: int, N: int, K: int) -> bool:
-    # The backend expands a 32x32 w_scale to 1x32 rows (cached per weight).
+    # The kernel reads a 32x32 w_scale as is.
     return fits_shape_4wave(ki, M, N, K, "32x32")
 
 

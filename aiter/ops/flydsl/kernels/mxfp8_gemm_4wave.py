@@ -425,7 +425,6 @@ class ScaleGatherLDS:
         # The reader takes the 8 bytes with one ds_read_b64 (see ScaleLoaderLDS).
         self.a_rowmajor = a_rowmajor
         self.b_32x32 = b_32x32
-        self.four = a_rowmajor
         self.a_row_bytes = a_row_bytes
         self.b_row_bytes = K // 32
         self.lane_id = lane_id
@@ -497,10 +496,7 @@ class ScaleGatherLDS:
         self._voff_p = []
         for p in range_constexpr(4):
             grp = fx.Int32(G) + fx.Int32(p // 2) * half + fx.Int32(p % 2)
-            if const_expr(self.a_rowmajor):
-                va = grp * fx.Int32(32 * self.a_row_bytes) + lane_a + fx.Int32(a_col)
-            else:
-                va = (grp * fx.Int32(self.row_i32) + L) * fx.Int32(4)
+            va = grp * fx.Int32(32 * self.a_row_bytes) + lane_a + fx.Int32(a_col)
             if const_expr(self.b_32x32):
                 vb = grp * fx.Int32(self.b_row_bytes) + (L % 2) * fx.Int32(4)
             else:
@@ -527,10 +523,10 @@ class ScaleGatherLDS:
         """The gather of one scale block: the K-block byte offset in the uniform soffset,
         the slot's LDS address precomputed (m0_s)."""
         soff_v = fx.Int32(soff) if isinstance(soff, int) else soff
-        if const_expr(self.four):
+        if const_expr(self.a_rowmajor):
             # a 256-K block: 8 bytes per row-major / 32x32 row (soff / 32), 256 bytes per
             # shuffled group (soff)
-            soff_a = soff_v // fx.Int32(32) if const_expr(self.a_rowmajor) else soff_v
+            soff_a = soff_v // fx.Int32(32)
             soff_b = soff_v // fx.Int32(32) if const_expr(self.b_32x32) else soff_v
             soff_r = _uniform_i32(self._is_a.select(soff_a, soff_b))
             for p in range_constexpr(4):
@@ -621,25 +617,23 @@ class ScaleLoaderLDS:
             )
         return out
 
-    def _read_half_w32(self, slot, half):
-        base = self._region_base + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
-        lds_i32_ptr8 = fx.PointerType.get(
+    @staticmethod
+    def _ds_read_b64(addr):
+        """Two dwords at the 8-byte aligned LDS byte address ``addr`` (one ds_read_b64)."""
+        ptr_t = fx.PointerType.get(
             fx.Int32.ir_type, address_space=fx.AddressSpace.Shared, alignment=8
         )
-        lds_read8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
-        out = []
-        for gi in range_constexpr(self.n_groups):
-            blk = half * 2 + gi
-            src = fx.make_view(
-                fx.inttoptr(
-                    lds_i32_ptr8, fx.Int64(base + fx.Int32(blk * self.w32_stride))
-                ),
-                fx.make_layout(2, 1),
-            )
-            t = fx.make_rmem_tensor(2, fx.Int32)
-            fx.copy(lds_read8, src, t)
-            out.append(t.load())
-        return out
+        src = fx.make_view(fx.inttoptr(ptr_t, fx.Int64(addr)), fx.make_layout(2, 1))
+        t = fx.make_rmem_tensor(2, fx.Int32)
+        fx.copy(fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32), src, t)
+        return t.load()
+
+    def _read_half_w32(self, slot, half):
+        base = self._region_base + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
+        return [
+            self._ds_read_b64(base + fx.Int32((half * 2 + gi) * self.w32_stride))
+            for gi in range_constexpr(self.n_groups)
+        ]
 
     def finish_w32(self, raw):
         """The MFMA dwords of ``_read_half_w32``'s 8-byte reads. Run where they are used
@@ -659,25 +653,13 @@ class ScaleLoaderLDS:
             + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
             + fx.Int32((L % 16) * 8)
         )
-        _lds_i32_ptr8 = fx.PointerType.get(
-            fx.Int32.ir_type, address_space=fx.AddressSpace.Shared, alignment=8
-        )
-        _lds_read8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
         out = []
         for gi in range_constexpr(self.n_groups):
             blk = half * 2 + gi
-            rows = []
-            for j in range_constexpr(2):  # rows n_l and n_l + 16
-                src = fx.make_view(
-                    fx.inttoptr(
-                        _lds_i32_ptr8,
-                        fx.Int64(base + fx.Int32(blk * 256 + j * 128)),
-                    ),
-                    fx.make_layout(2, 1),
-                )
-                t = fx.make_rmem_tensor(2, fx.Int32)
-                fx.copy(_lds_read8, src, t)
-                rows.append(Vec(t.load()))
+            rows = [  # rows n_l and n_l + 16
+                Vec(self._ds_read_b64(base + fx.Int32(blk * 256 + j * 128)))
+                for j in range_constexpr(2)
+            ]
             # raw rocdl: FlyDSL has no typed byte permute; v_perm_b32 builds the MFMA's
             # scale dword in one instruction per dword
             lo = fx.Int32(_rocdl.perm_b32(rows[1][0], rows[0][0], self._sel))  # cols k

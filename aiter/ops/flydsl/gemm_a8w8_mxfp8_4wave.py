@@ -217,11 +217,11 @@ def _w_scale_shuffled(w_scale: Tensor) -> Tensor:
     return shuffled
 
 
-def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **batched):
+def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **variant):
     """The persistent launches of one GEMM over ``n_tot`` columns (``launch_plan``: full
     rounds of 256x256 tiles, then the remainder round as sub-tiles) on flat operands and
-    scales already in the kernel's layout. ``batched``: ``compile_mxfp8_4wave_gemm``'s
-    batch / n_per_batch / a_scale_rowmajor / fuse_quant."""
+    scales already in the kernel's layout. ``variant``: ``compile_mxfp8_4wave_gemm``'s
+    b_scale_32x32 / batch / n_per_batch / a_scale_rowmajor / fuse_quant."""
     from aiter.jit.utils.chip_info import get_cu_num
 
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
@@ -232,7 +232,7 @@ def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **batc
         _run_compiled(
             compile_mxfp8_4wave_gemm.lazy(
                 K=k, xcd_remap=xcd_remap, store_nt=store_nt, tiles=tiles, grid_max=cus,
-                **batched,
+                **variant,
             ),
             a, w, c, xs, ws, m, n_tot, tile_off, n_work, stream,
             specialization_key=device,

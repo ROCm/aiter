@@ -163,6 +163,39 @@ def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
 
 
 @_GFX950
+def test_dispatch_padded_row_stride_output(monkeypatch):
+    """An Out with a padded row stride (a column slice of a wider buffer, which the 8-wave
+    backend takes) runs the 4-wave kernel into a contiguous scratch copied back: equal to
+    the 8-wave output, the padding columns untouched."""
+    import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    calls = []
+    orig = backend.flydsl_mxfp8_4wave_gemm
+    monkeypatch.setattr(
+        backend,
+        "flydsl_mxfp8_4wave_gemm",
+        lambda *a, **kw: calls.append(1) or orig(*a, **kw),
+    )
+    m, n, k = 300, 1792, 5120
+    xq, xs, wsh, _ = _operands(m, n, k)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    ws = torch.randint(
+        110, 140, (n // 32, k // 32), dtype=torch.uint8, device="cuda", generator=g
+    ).view(dtypes.fp8_e8m0)
+    ref = _nan_out(m, n)
+    run_gemm_a8w8_mxfp8_gfx950(xq, wsh, xs, ws, ref, _8W)
+    backing = torch.full((m, n + 64), -7.0, dtype=torch.bfloat16, device="cuda")
+    out = backing[:, :n]
+    run_gemm_a8w8_mxfp8_gfx950(
+        xq, wsh, xs, ws, out, make_mxfp8_4wave_kernel_name(True, True)
+    )
+    assert calls, "the call did not run the 4-wave kernel"
+    assert torch.equal(out, ref)
+    assert (backing[:, n:] == -7.0).all()
+
+
+@_GFX950
 def test_public_op_runs_an_injected_4wave_row(monkeypatch):
     """``gemm_a8w8_blockscale_bpreshuffle`` runs the 4-wave kernel a (monkeypatched) tuned row names, and
     its output equals the 8-wave's. The row is injected: the test does not depend on the shipped CSVs.
@@ -313,9 +346,10 @@ def test_w_scale_cache_miss_in_capture_is_not_published():
     assert torch.equal(eager, warm)
 
 
-def _bmm_operands(m, b, n, k, seed=0):
+def _bmm_operands(m, b, n, k, seed=0, w_block="32x32"):
     """Batched operands as DeepSeek-V4.1's wo_a has them: x [M, b, K] with a row-major
-    [M, b, K/32] scale, w [b, N, K] preshuffled with a 32x32 [b, N/32, K/32] scale."""
+    [M, b, K/32] scale, w [b, N, K] preshuffled with a 32x32 [b, N/32, K/32] scale
+    (``w_block`` "1x32": a [b, N, K/32] one)."""
     from aiter.ops.shuffle import shuffle_weight
 
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -325,8 +359,9 @@ def _bmm_operands(m, b, n, k, seed=0):
     xs = torch.randint(
         110, 140, (m, b, k // 32), dtype=torch.uint8, device="cuda", generator=g
     ).view(dtypes.fp8_e8m0)
+    w_rows = n // 32 if w_block == "32x32" else n
     ws = torch.randint(
-        110, 140, (b, n // 32, k // 32), dtype=torch.uint8, device="cuda", generator=g
+        110, 140, (b, w_rows, k // 32), dtype=torch.uint8, device="cuda", generator=g
     ).view(dtypes.fp8_e8m0)
     return x, wsh, xs, ws
 
@@ -336,21 +371,25 @@ _BMM_REF = "flydsl_bmm_mxfp8_mfma_t256x256x128_w1x4_nb2_sk1_bd1_xcd"
 
 @_GFX950
 @pytest.mark.parametrize(
-    "m,b,n,k",
+    "m,b,n,k,w_block",
     [
-        (300, 8, 1024, 4096),  # M % 32 != 0
-        (2048, 8, 1024, 4096),
-        (4224, 8, 1024, 4096),  # a 128x256 sub-tile remainder round
-        (1000, 2, 512, 768),  # K % 512 == 256
-        (64, 16, 256, 512),
+        (300, 8, 1024, 4096, "32x32"),  # M % 32 != 0
+        (2048, 8, 1024, 4096, "32x32"),
+        (4224, 8, 1024, 4096, "32x32"),  # a 128x256 sub-tile remainder round
+        (1000, 2, 512, 768, "32x32"),  # K % 512 == 256
+        (64, 16, 256, 512, "32x32"),
+        # 1x32 w_scale (shuffled by the backend): the four-load gather (row-major x_scale
+        # read in the kernel) and the dwordx4 gather (shuffled x_scale)
+        (300, 8, 1024, 4096, "1x32"),
+        (4224, 8, 1024, 4096, "1x32"),
     ],
 )
 @pytest.mark.parametrize("xcd", [True, False])
 @pytest.mark.parametrize("nt", [False, True])
-def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
-    """The batched 4-wave GEMM (row-major x_scale read in the kernel) through the bmm runner:
-    bf16 out equals the bmm kernel's; the fused group-32 quant equals quantize_fp8 of it.
-    A spy on the 4-wave launch makes a dispatch that falls back to the bmm heuristic fail.
+def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, w_block, xcd, nt, monkeypatch):
+    """The batched 4-wave GEMM through the bmm runner: bf16 out equals the bmm kernel's;
+    the fused group-32 quant equals quantize_fp8 of it. A spy on the 4-wave launch makes a
+    dispatch that falls back to the bmm heuristic fail.
     """
     import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
     from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
@@ -363,14 +402,17 @@ def test_bmm_bit_identical_to_bmm_kernel(m, b, n, k, xcd, nt, monkeypatch):
         "_launch",
         lambda *a, **kw: builds.append(kw) or orig(*a, **kw),
     )
-    x, wsh, xs, ws = _bmm_operands(m, b, n, k)
+    x, wsh, xs, ws = _bmm_operands(m, b, n, k, w_block=w_block)
     name = make_mxfp8_4wave_kernel_name(xcd, nt)
     ref = torch.full((m, b, n), float("nan"), dtype=torch.bfloat16, device="cuda")
     run_bmm_a8w8_mxfp8(x, wsh, xs, ws, ref, kernel_name=_BMM_REF)
     got = torch.full_like(ref, float("nan"))
     run_bmm_a8w8_mxfp8(x, wsh, xs, ws, got, kernel_name=name)
     assert builds and all(
-        kw["batch"] == b and kw["n_per_batch"] == n and not kw["fuse_quant"]
+        kw["batch"] == b
+        and kw["n_per_batch"] == n
+        and not kw["fuse_quant"]
+        and kw.get("b_scale_32x32", False) == (w_block == "32x32")
         for kw in builds
     ), "the call did not run the batched 4-wave kernel"
     assert torch.equal(got, ref)
