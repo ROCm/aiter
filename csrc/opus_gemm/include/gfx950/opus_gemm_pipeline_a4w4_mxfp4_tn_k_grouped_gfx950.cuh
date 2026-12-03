@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 #pragma once
-// gfx950 MXFP4 K-grouped GEMM (weight gradient, TN): C[g] = (src[g] +) A_g^T B_g, A [R, M] / B [R, N] fp4x2 stored
-// by rows, E8M0 scales 32x1 along the rows, fp32 C.
-//
-// The tile is the MXFP4 NT 2x2 4-wave pipeline (opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh): K tiles of 256,
-// two MFMA 16x16x128 per fragment pair, two LDS stages, scale panels of 2 K tiles in LDS, the same prologue /
-// main loop / epilogues and quadrant order, the same register pin requests.  What TN changes:
-//   - the layouts: both operands are contracted along their rows, so an MFMA operand (32 rows of one column) is
-//     gathered with two ds_read_b64_tr_b4 (lane l of a 16-lane group reads 8 bytes = 16 columns of row l and
-//     receives column l of the 16 rows, row i in nibble i), and a lane loads the scales of 16 columns of one K
-//     group instead of 16 K groups of one row;
-//   - the copies: an issue is 8 rows of the tile's whole 128 bytes (8 neighbouring lanes on 128 contiguous bytes
-//     of global memory, as an NT issue), so a K tile is copied in its two K halves where NT copies the two M / N
-//     halves.  Issues of 16 rows x 64 bytes (one M half) cost 0.4 - 0.9 us more per K tile (measured);
-//   - the schedule: a quadrant's region starts with an anchor (see `anchor`), without which the quadrant of the
-//     next K tile is emitted ahead of its sched_barrier and its LDS reads are issued together behind it;
-//   - the shell: one tile of one work item per block (a plan kernel writes the work-item table from
-//     grouped_layout; the segments of a group add in turn order, see `Grouped tile mapping`) instead of the persistent
-//     output-tile loop; the write-back is NT's in fp32, plus the source add (see `Write back C`).
+// gfx950 MXFP4 K-grouped GEMM (wgrad, TN): C[g] = (src[g] +) A_g^T B_g, fp4x2 A / B by rows, E8M0 scales 32x1, fp32 C.
 
 #include <opus/hip_minimal.hpp>
 #include <opus/opus.hpp>
@@ -35,8 +18,7 @@ using opus::operator""_I;
 // Grouped tile mapping
 // ============================================================================
 
-// The tile of a block (row < 0: none): C rows from `row` of group `group`, A / B rows [k_row0, k_row0 + k_rows),
-// segment seg of nseg.
+// The tile of a block (row < 0: none): C rows from `row` of `group`, A / B rows [k_row0, k_row0 + k_rows), segment seg of nseg.
 struct tile_t {
     int row, group;
     int k_row0 = 0, k_rows = 0, seg = 0, nseg = 1;
@@ -52,8 +34,7 @@ __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
     return {(slot % tiles_m) * T::B_M, group, e[1], rows, e[3] & 0xffff, e[3] >> 16};
 }
 
-// Plan (one workgroup): table = full seg_len segments [0, full_items), then the remainder of each group
-// (full_items + g), so segment s launches before s + 1; zeroes the turn counters.
+// Plan (one workgroup): table = the full seg_len segments, then each group's remainder; zeroes the turn counters.
 __device__ inline void k_grouped_plan_body(const opus_gemm_a4w4_k_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_A4W4_K_GROUPED_PLAN_THREADS;
     constexpr int ALIGN = OPUS_A4W4_K_GROUPED_ALIGN;
@@ -136,9 +117,7 @@ struct tile_view_t {
     int seg, nseg;
 };
 
-// Create layout for loading A matrix from global memory (LDS-DMA): issue i of wave (n, m) is chunk (2 n + m) * NI + i
-// of a K half = 8 rows of the tile; lane l copies row l / 8 of the chunk, the 8 lanes of a row its 8 pieces (128
-// contiguous bytes), piece (l % 8) ^ (l / 16): piece c of row r is stored at position c ^ (r / 2).
+// Create layout for loading A matrix from global memory (LDS-DMA): an issue is 8 rows x 128 B, pieces XOR-swizzled.
 template<class T>
 __device__ inline auto make_layout_ga(int lane_id, int wave_id_m, int wave_id_n, int stride_a) {
     constexpr auto ga_block_shape = opus::make_tuple(
@@ -178,11 +157,7 @@ __device__ inline auto make_layout_sa(int wave_id_m, int wave_id_n) {
         opus::unfold_p_coord(sa_block_dim, opus::tuple{wave_id_n, wave_id_m}));
 }
 
-// Create layout for reading A matrix from shared memory to registers: the 8-byte transposing reads [kk][t] of piece
-// 0.  Fragment e of half h of wave w is half w of piece c = h * 4 + e; lane (K group g, row r) reads row kk * 128 +
-// g * 32 + t * 16 + r: chunk kk * 16 + g * 4 + t * 2 + r / 8, row r % 8 of the chunk, where piece c sits at position
-// c ^ q, q = (r % 8) / 2: h * 4 + (e ^ q).  The layout is piece 0 of half 0 (position q); the read adds
-// h * 64 + ((e ^ q) - q) * 16.
+// Create layout for reading A matrix from shared memory to registers: the 8-byte transposing reads of piece 0.
 template<class T>
 __device__ inline auto make_layout_ra(int lane_id, int wave_id_m) {
     constexpr auto ra_block_shape = opus::make_tuple(
@@ -278,10 +253,7 @@ __device__ inline auto make_layout_rb(int lane_id, int wave_id_n) {
         opus::unfold_p_coord(rb_block_dim, opus::tuple{lane_id / T::W_N, row / T::smem_sub_b, row % T::smem_sub_b, row % T::smem_sub_b / 2, wave_id_n}));
 }
 
-// Scales ([R/32, columns]): global -> VGPR -> 4x4 byte transpose -> LDS -> VGPR.  Writer wave (h, w): for A
-// h = wave_n, w = wave_m (B: h = wave_m, w = wave_n); its lane 4 q + e loads 16 B: K group q of the panel (16 K
-// groups = 2 K tiles), the 16 columns h * HALF_B + e * 32 + w * 16 .. of fragment e.
-// Create layout for loading scale factors from global memory (the panel goes into the offset at the load).
+// Create layout for loading scale factors ([R/32, columns]) from global memory: a lane loads 16 columns of one K group.
 template<class T, int T_H, int T_W>
 __device__ inline auto make_layout_gsf(int lane_id, int wave_id_h, int wave_id_w, int stride_sf) {
     constexpr auto gsf_block_shape = opus::make_tuple(
@@ -305,9 +277,7 @@ __device__ inline auto make_layout_gsf(int lane_id, int wave_id_h, int wave_id_w
 template<class T> __device__ inline auto make_layout_gsfa(int lane_id, int wave_id_m, int wave_id_n, int stride_sfa) { return make_layout_gsf<T, T::T_N, T::T_M>(lane_id, wave_id_n, wave_id_m, stride_sfa); }
 template<class T> __device__ inline auto make_layout_gsfb(int lane_id, int wave_id_m, int wave_id_n, int stride_sfb) { return make_layout_gsf<T, T::T_M, T::T_N>(lane_id, wave_id_m, wave_id_n, stride_sfb); }
 
-// Create layout for storing the transposed scales to shared memory: panel image [K tile][h][w][slot][8 B], slot =
-// the reader lane g * 16 + r, its 8 B = the dwords of kk = 0, 1.  After the transpose lane 4 q + i holds, in dword d,
-// the scale dword of row r = 4 d + i for K group q (K tile q / 8, kk = (q % 8) / 4, g = q % 4): offsets[d].
+// Create layout for storing the transposed scales to shared memory: panel image [K tile][h][w][slot][8 B].
 template<class T, int T_H, int T_W>
 __device__ inline auto make_layout_ssf(int lane_id, int wave_id_h, int wave_id_w) {
     constexpr int quad = T::WARP_SIZE / T::W_M;   // 4
@@ -334,8 +304,7 @@ __device__ inline auto make_layout_ssf(int lane_id, int wave_id_h, int wave_id_w
 template<class T> __device__ inline auto make_layout_ssfa(int lane_id, int wave_id_m, int wave_id_n) { return make_layout_ssf<T, T::T_N, T::T_M>(lane_id, wave_id_n, wave_id_m); }
 template<class T> __device__ inline auto make_layout_ssfb(int lane_id, int wave_id_m, int wave_id_n) { return make_layout_ssf<T, T::T_M, T::T_N>(lane_id, wave_id_m, wave_id_n); }
 
-// Create layout for reading scales from shared memory to registers: lane reads the 2 dwords (kk = 0, 1) of half h at
-// slot (h * T_W + w) * 64 + lane; offsets[h].  The K tile of the panel is added at the read.
+// Create layout for reading scales from shared memory to registers: a lane reads the 2 dwords (kk = 0, 1) of half h.
 template<class T, int T_W>
 __device__ inline auto make_layout_rsf(int lane_id, int wave_id_w) {
     constexpr auto rsf_block_shape = opus::make_tuple(
@@ -355,8 +324,7 @@ __device__ inline auto make_layout_rsf(int lane_id, int wave_id_w) {
 template<class T> __device__ inline auto make_layout_rsfa(int lane_id, int wave_id_m) { return make_layout_rsf<T, T::T_M>(lane_id, wave_id_m); }
 template<class T> __device__ inline auto make_layout_rsfb(int lane_id, int wave_id_n) { return make_layout_rsf<T, T::T_N>(lane_id, wave_id_n); }
 
-// As the NT pipeline's async_load_imm (the per-issue LDS offsets go into the MUBUF immediate, one LDS base in m0),
-// with the whole global offset in the bounds-checked vector offset: the rows past a segment must read 0.
+// The NT pipeline's async_load_imm with the whole global offset bounds-checked: rows past a segment read 0.
 template<int VEC, class G, class LG, class LS>
 __device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, const LS& u_s, int v_os) {
     const auto gofs = opus::layout_to_offsets<VEC>(u_g);
@@ -383,8 +351,7 @@ __device__ inline void sched_group() {
     if constexpr (CNT > 0) __builtin_amdgcn_sched_group_barrier(MASK, CNT, 0);
 }
 
-// Quadrant schedule (the NT pipeline's): the Q = 2 * E_M * E_N MFMAs of a quadrant with its DS reads / VMEM reads /
-// VALU / VMEM writes spread evenly between them.
+// Quadrant schedule (the NT pipeline's): the quadrant's MFMAs with its DS / VMEM / VALU / store ops spread between them.
 template<class T, int DS, int VMEM, int VALU, int STORE = 0>
 __device__ inline void sched_quadrant() {
     constexpr int Q = 2 * T::E_M * T::E_N;
@@ -401,8 +368,7 @@ __device__ inline void sched_quadrant() {
 // One fp4 MFMA operand per lane: 32 fp4 = 16 bytes = 4 registers, held as 4 x i32.
 using fp4x32_t = opus::vector_t<opus::i32_t, 4>;
 
-// One scaled fp4 MFMA into the C fragment pinned at C_REG (>= 0: AGPR, <= -2: VGPR -C_REG - 2, -1: not pinned); ZC
-// starts from C = 0.  The 16 B operands are widened to the 32 B builtin operand (the upper half is not read).
+// One scaled fp4 MFMA into the C fragment pinned at C_REG (>= 0: AGPR, <= -2: VGPR, -1: not pinned); ZC starts from C = 0.
 template<int OPSEL_A, int OPSEL_B, int C_REG, bool ZC = false, class MMA, class CF>
 __device__ inline void mma_scale_one(MMA&, const fp4x32_t& a, const fp4x32_t& b, CF& c, unsigned int v_sfa, unsigned int v_sfb) {
     using base_mma = typename opus::remove_cvref_t<MMA>::MMA;
@@ -426,8 +392,7 @@ constexpr int c_reg() {
     else return -(128 + HM * 64 + frag) - 2;
 }
 
-// Quadrant (HM, HN) of C: E_M x E_N fragments x 2 MFMAs (kk = 0, 1) of A half HM and B half HN; ZC: the kk = 0 MFMA
-// starts from C = 0.  Scale dword kk of half h holds repeat e in byte e (opsel).
+// Quadrant (HM, HN) of C: E_M x E_N fragments x 2 MFMAs (kk = 0, 1); ZC: the kk = 0 MFMA starts from C = 0.
 template<class T, int HM, int HN, bool ZC = false, class MMA, class CF>
 __device__ __forceinline__ void mma_quadrant(MMA& mma, const fp4x32_t (&v_a)[2][T::E_K][T::E_M], const fp4x32_t (&v_b)[2][T::E_K][T::E_N],
                                              CF (&v_c)[2][2][T::E_M * T::E_N], const opus::u32_t (&v_sfa)[2][T::E_K], const opus::u32_t (&v_sfb)[2][T::E_K]) {
@@ -444,8 +409,7 @@ __device__ __forceinline__ void mma_quadrant(MMA& mma, const fp4x32_t (&v_a)[2][
 // Cache policy of the C stores: nt (non-temporal), as the NT pipeline.
 constexpr int C_AUX = 2;
 
-// One tile of C from the views of tile_view_t (a / b in bytes, ranges ending at the segment's last row: the
-// rows past it read 0).  smem_ab: the A / B stages (the epilogue stages C there); smem_sfa / smem_sfb: scale panels.
+// One tile of C from the views of tile_view_t (ranges end at the segment's last row: the rows past it read 0).
 template<class Traits>
 __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_view_t& v, char* smem_ab, char* smem_sfa, char* smem_sfb) {
     using namespace opus;
@@ -515,17 +479,14 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
     D_SF_PACK v_sfa[2][T::E_K];
     D_SF_PACK v_sfb[2][T::E_K];
 
-    // K tile tile_k starts tile_k * B_K rows down, its K half kk another kk * W_K rows.  (The copies are split by K
-    // half where the NT pipeline splits them by M / N half: the "half" of prefetch_* and of the copy offsets is kk.)
+    // K tile tile_k starts tile_k * B_K rows down, its K half kk another kk * W_K rows.
     auto ga_offset = [&](int kk, int tile_k) { return (tile_k * T::B_K + kk * T::W_K) * v.stride_a; };
     auto gb_offset = [&](int kk, int tile_k) { return (tile_k * T::B_K + kk * T::W_K) * v.stride_b; };
     constexpr int stage_elems = 2 * smem_a_elem + 2 * smem_b_elem;
     auto sa_offset = [&](int stage, int half_tile_m) { return stage * stage_elems + half_tile_m * smem_a_elem; };
     auto sb_offset = [&](int stage, int half_tile_n) { return stage * stage_elems + half_tile_n * smem_b_elem; };
 
-    // Global -> LDS.  A chunk is 8 rows x 128 B (8 lanes x 16 B per row), the pieces of a row XOR-swizzled.
-    // The copies of a part go through a view that starts at the part's first row: the vector offsets are the lane's
-    // alone (no add per issue), and the view's range still ends at the segment's last row (the rows past it read 0).
+    // Global -> LDS: a chunk is 8 rows x 128 B, through a view starting at the part's first row.
     auto prefetch_a = [&](auto&, int stage, int tile, int kk) {
         const unsigned ofs = static_cast<unsigned>(ga_offset(kk, tile));
         auto g = make_gmem(reinterpret_cast<const D_AB*>(v.a) + ofs, v.a_range > ofs ? v.a_range - ofs : 0u);
@@ -562,12 +523,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         });
     };
 
-    // LDS -> VGPR, two transposing reads per operand.  The operands are pinned as in the NT pipeline (A in AGPR
-    // 0..63, B in AGPR 64..127; each read and their concatenation carry the request).  The pins are hints; in the
-    // committed image they hold: the transposing reads write AGPR 0..127, every MFMA takes its operands there, and
-    // no register is spilled.  The results do not depend on them.
-    // (per lane: the address of piece e of half 0, 4 values for A and 4 for B; the reads add constants for kk, t and
-    // the half)
+    // LDS -> VGPR, two transposing reads per operand, pinned as in the NT pipeline (A in AGPR 0..63, B in AGPR 64..127).
     const int ra_base = opus::layout_to_offsets<T::VEC_LDS>(u_ra)[0];
     const int rb_base = opus::layout_to_offsets<T::VEC_LDS>(u_rb)[0];
     const int piece_q = lane_id % T::smem_sub_a / 2;   // piece c of the lane's row is at position c ^ piece_q
@@ -601,8 +557,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
             [[clang::amdgpu_pin_agpr(agpr)]] v_b[half][kk.value][e.value] = __builtin_shufflevector(lo, hi, 0, 1, 2, 3);
         }); });
     };
-    // Scales LDS -> VGPR, issued early (C01) into v_sf*_next; read_sf moves half h into v_sfa / v_sfb once the current
-    // tile's MFMAs no longer read it.
+    // Scales LDS -> VGPR, issued early into v_sf*_next; read_sf moves half h into v_sfa / v_sfb.
     using SF_KK = opus::vector_t<D_SF_PACK, T::E_K>;
     SF_KK v_sfa_next[2], v_sfb_next[2];
     auto load_sfa = [&](auto& rd_sfa_, int buf, int tile_in_panel) {
@@ -618,9 +573,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         opus::static_for<T::E_K>([&](auto kk) { v_sfa[h][kk.value] = v_sfa_next[h][kk.value]; v_sfb[h][kk.value] = v_sfb_next[h][kk.value]; });
     };
 
-    // LDS reads go through __restrict__ copies of the views, passed as function parameters (clang ignores __restrict__
-    // on locals): without them the compiler cannot tell the reads from the in-flight LDS-DMA copies and puts a vmcnt(0)
-    // before the reads.
+    // LDS reads go through __restrict__ copies of the views so that no vmcnt(0) is put before them.
     auto views = [&](OPUS_LDS_ADDR char* __restrict__ read_a, OPUS_LDS_ADDR char* __restrict__ read_b,
                      OPUS_LDS_ADDR char* __restrict__ read_sfa, OPUS_LDS_ADDR char* __restrict__ read_sfb, auto&& body) {
         auto rd_a = s_a;     rd_a.ptr = read_a;
@@ -630,11 +583,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         body(rd_a, rd_b, rd_sfa, rd_sfb);
     };
 
-    // Anchor of a schedule region, placed at its start for the quadrant (HM, HN) it computes.  An MFMA has no side
-    // effect, so instruction selection may emit it ahead of the sched_barrier that precedes it in the source: the
-    // quadrant then lands in the previous region, and the LDS reads meant to be spread between its MFMAs are issued
-    // together after it, right before the next barrier.  The empty asm on the quadrant's scale dwords (inputs of every
-    // one of its MFMAs) keeps the MFMAs behind it; it emits no instruction.
+    // Anchor of a schedule region: an empty asm on the quadrant's scale dwords keeps its MFMAs behind the sched_barrier.
     auto anchor = [&](auto hm_, auto hn_) {
         constexpr int HM = decltype(hm_)::value, HN = decltype(hn_)::value;
         D_SF_PACK a0 = v_sfa[HM][0], a1 = v_sfa[HM][1], b0 = v_sfb[HN][0], b1 = v_sfb[HN][1];
@@ -698,8 +647,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         __builtin_amdgcn_sched_barrier(0);
     });
 
-    // Main loop: K tile t = C10, C01, C11 of t and C00 of t+1, reading t+1 and copying t+2.  Two K tiles per trip
-    // (compile-time stage / panel parity); the first trip zeroes C (zc).  Scale buffers: read sf_rd, write sf_wr.
+    // Main loop: C10, C01, C11 of K tile t and C00 of t+1, reading t+1 and copying t+2; two K tiles per trip.
     int tile = 0;
     int sf_rd = 0;
     auto main_trip = [&](auto first_) {
@@ -947,10 +895,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         __builtin_amdgcn_sched_barrier(0);
     }
 
-    // Write back C: the MXFP4 NT pipeline's, in fp32.  C goes through LDS half a tile at a time (rows padded to
-    // B_N + 8) so that a store fills whole 128 B lines (the fragments straight to global memory are half lines of 16
-    // rows: 6 - 20% slower on 8192^3, measured); with a source (src, or C itself for a later segment) the half is
-    // read, added and stored (full-row read-modify-write).  Segment s of a tile waits for turn == s, then acquires C.
+    // Write back C through LDS half a tile at a time (fp32, with the source add); segment s waits for turn == s.
     constexpr int c_lds_stride = T::C_LDS_STRIDE;
     constexpr int VEC_OUT = 16 / sizeof(D_C);  // 16 bytes per lane
     constexpr int OUT_ITERS = T::HALF_B_M * T::B_N / (T::BLOCK_SIZE * VEC_OUT);
@@ -962,9 +907,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
     asm volatile("" : "+s"(lane_mask_e));
     const int lane_e = static_cast<int>(__builtin_amdgcn_mbcnt_hi(lane_mask_e, __builtin_amdgcn_mbcnt_lo(lane_mask_e, 0u)));
     const int output_thread_id = wave_id * T::WARP_SIZE + lane_e;
-    // The wait and the hand-over are uniform per wave (every wave polls turn, wave 0 stores it): the same under
-    // `thread_id_x() == 0` is divergent control flow across the pinned registers and costs 45 VGPR spills, about
-    // 3.5 us per tile (measured).
+    // The wait and the hand-over are uniform per wave: every wave polls turn, wave 0 stores it.
     const int seg_u = __builtin_amdgcn_readfirstlane(v.seg), nseg_u = __builtin_amdgcn_readfirstlane(v.nseg);
     if (seg_u > 0) {
         while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(v.turn, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) != seg_u)
@@ -992,8 +935,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
         __builtin_amdgcn_sched_barrier(0);
     };
     using out_vec_t = opus::vector_t<D_C, VEC_OUT>;
-    // Half tile LDS -> global.  No source: all reads before the stores.  Source: SRC_CHUNKS chunks of read, add,
-    // store (the whole half read first keeps 2 x OUT_ITERS vectors live and spills).
+    // Half tile LDS -> global; with a source: SRC_CHUNKS chunks of read, add, store.
     constexpr int SRC_CHUNKS = 4;
     constexpr int CHUNK_ITERS = OUT_ITERS / SRC_CHUNKS;
     static_assert(OUT_ITERS % SRC_CHUNKS == 0);
@@ -1065,8 +1007,7 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     // the segment's K tiles; an empty group computes C_g = src_g (or 0) from one tile of zeros
     const int loops = c_tile.k_rows > 0 ? ceil_div(c_tile.k_rows, T::B_K) : 1;
 
-    // Views from the segment's first row, ranges ending at its last row (bytes); the tile's columns start at
-    // byte row / 2 (col / 2) of a row.
+    // Views from the segment's first row, ranges ending at its last row (bytes).
     tile_view_t v;
     const long long r0 = c_tile.k_row0;
     v.a = reinterpret_cast<const char*>(kargs.ptr_a) + r0 * kargs.stride_a + row / 2;
