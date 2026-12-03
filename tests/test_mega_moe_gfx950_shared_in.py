@@ -211,7 +211,7 @@ def test_tiles_fit_two_workgroups_a_cu():
         )
     # The sync words hold an m-tile count and a ready epoch for each 32-row m-tile of the largest capacity.
     assert _SH_SYNC_WORDS >= 16 + 2 * 512 // 32
-    assert max(DispatchSlot) == DispatchSlot.SH_ACT_SCALE
+    assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
 
 
 def test_preloaded_variants_cover_the_calls():
