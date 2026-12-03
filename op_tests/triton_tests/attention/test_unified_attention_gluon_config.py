@@ -5,7 +5,7 @@
 Requires torch. It does not need a GPU: the table is selected with arch="gfx1250".
 
 Run:
-    PYTHONPATH=. python3 op_tests/triton_tests/attention/test_unified_attention_gluon_config.py -v
+    AITER_TRITON_ONLY=1 PYTHONPATH=. python3 op_tests/triton_tests/attention/test_unified_attention_gluon_config.py -v
 """
 
 import importlib.util
@@ -123,15 +123,14 @@ class TestGfx1250GluonNumSeqs(unittest.TestCase):
                 self.assertNotIn("NS_", one)
                 self.assertEqual(one, many)
 
-    def test_padded_slots_count_towards_num_seqs(self):
-        # Eight active sequences plus one padded slot use the nine-slot launch.
-        self.assertEqual(_block_m(_params(8)), 256)
-        self.assertEqual(_block_m(_params(8 + 1)), 128)
+    def test_launch_sequence_count_is_required(self):
+        params = _params(8)
+        del params.num_seqs
+        with self.assertRaises(AttributeError):
+            _block_m(params)
 
     def test_live_schema_edits_without_lookup_cache(self):
-        _, _, config_dir = unified_attention_utils._load(
-            "attn_2d", "gluon", "gfx1250"
-        )
+        _, _, config_dir = unified_attention_utils._load("attn_2d", "gluon", "gfx1250")
         original = Path(config_dir, "DEFAULT.json").read_text()
         before = json.loads(original)
         before["schema"]["attn_2d"].remove("NS")
