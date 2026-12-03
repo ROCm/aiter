@@ -42,14 +42,17 @@ def _classify_kwargs(k: int, width: int) -> dict:
 
 
 @functools.cache
-def _prefill_kwargs(k: int, width: int, route_few: bool, zero_agg: bool) -> dict:
+def _prefill_kwargs(
+    k: int, width: int, route_few: bool, zero_agg: bool, few_rows: bool = False
+) -> dict:
     cfg = _config()
     ccfg = cfg["CLASSIFY"]
+    dcfg = cfg["DECODE"] if few_rows else cfg
     c = _classify_kwargs(k, width)
     return {
         "K": k,
         "NBUF": cfg["NBUF"],
-        "CAPW": cfg["CAPW"],
+        "CAPW": dcfg["CAPW"],
         "TGT_NUM": cfg["TGT_NUM"],
         "RMIN": cfg["RMIN"],
         "SLACK": cfg["SLACK"],
@@ -65,7 +68,12 @@ def _prefill_kwargs(k: int, width: int, route_few: bool, zero_agg: bool) -> dict
         "CL_HI": c["HI_NUM"],
         "CL_LO": c["LO_NUM"],
         "ZERO_AGG": zero_agg,
-        "waves_per_eu": 8,
+        "HIST_COPIES": cfg["HIST_COPIES"],
+        "SAMPLE_BISECT": cfg["SAMPLE_BISECT"],
+        "S2_MIN": cfg["TWO_LEVEL_MIN_LEN"],
+        "RANK_SIGMAS": cfg["RANK_SIGMAS"],
+        "IL": dcfg["INTERLEAVE"],
+        "waves_per_eu": dcfg["WAVES_PER_EU"],
     }
 
 
@@ -121,6 +129,8 @@ def top_k_per_row_prefill(
         indices,
         logits.stride(0),
         indices.stride(0),
-        **_prefill_kwargs(k, width, route_few, zero_agg),
+        **_prefill_kwargs(
+            k, width, route_few, zero_agg, rows <= cfg["DECODE"]["MAX_ROWS"]
+        ),
     )
     return indices

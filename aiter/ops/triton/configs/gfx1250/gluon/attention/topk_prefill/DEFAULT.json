@@ -2,9 +2,21 @@
     "NUM_WARPS": 8,
     "NBUF": 4,
     "CAPW": 504,
+    "WAVES_PER_EU": 8,
+    "INTERLEAVE": 64,
     "TGT_NUM": 24,
     "RMIN": 64,
     "SLACK": 256,
+    "HIST_COPIES": false,
+    "SAMPLE_BISECT": true,
+    "TWO_LEVEL_MIN_LEN": 0,
+    "RANK_SIGMAS": 5.0,
+    "DECODE": {
+        "MAX_ROWS": 256,
+        "CAPW": 1016,
+        "WAVES_PER_EU": 4,
+        "INTERLEAVE": 32
+    },
     "CLASSIFY": {
         "MAX_WIDTH": 4608,
         "VPT": 8,
