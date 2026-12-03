@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Regression tests for aiter_heavy_ci_status.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+SCRIPT = Path(__file__).with_name("aiter_heavy_ci_status.py")
+SPEC = importlib.util.spec_from_file_location("aiter_heavy_ci_status", SCRIPT)
+assert SPEC and SPEC.loader
+status = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = status
+SPEC.loader.exec_module(status)
+
+
+class RequestAPI:
+    repo = "ROCm/aiter"
+
+    def __init__(self, responses: dict[str, Any]):
+        self.responses = responses
+        self.requests: list[tuple[str, str, Any]] = []
+
+    def request(self, path: str, method: str = "GET", body: Any = None) -> Any:
+        self.requests.append((path, method, body))
+        response = self.responses.get(path)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def pages(self, path: str) -> list[Any]:
+        return self.responses.get(path, [])
+
+
+def pull(head: str = "head0000000", **extra: Any) -> dict[str, Any]:
+    value = {
+        "head": {"sha": head, "ref": "feature"},
+        "html_url": "https://example/pr",
+        "draft": False,
+        "title": "kernel",
+        "user": {"login": "alice"},
+        "labels": [],
+    }
+    value.update(extra)
+    return value
+
+
+class AiterHeavyCiStatusSelftest(unittest.TestCase):
+    def test_success_when_not_required(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/1": pull(title="docs"),
+                "pulls/1/files": [{"filename": "docs/gate.md"}],
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 1)
+        self.assertEqual(state, "success")
+        self.assertIn("not required", description)
+
+    def test_pending_until_non_author_approval(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/2": pull(),
+                "pulls/2/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/2/reviews": [],
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 2)
+        self.assertEqual(state, "pending")
+        self.assertIn("approval", description)
+
+    def test_self_approval_does_not_authorize(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/3": pull(),
+                "pulls/3/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/3/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "alice"},
+                    }
+                ],
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 3)
+        self.assertEqual(state, "pending")
+        self.assertIn("approval", description)
+
+    def test_pending_while_aiter_test_run_is_active(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/4": pull(),
+                "pulls/4/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/4/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 101,
+                            "name": "Aiter Test",
+                            "event": "pull_request_review",
+                            "status": "in_progress",
+                            "html_url": "https://example/run/101",
+                            "created_at": "2026-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+                "actions/runs/101/jobs?per_page=100&page=1": {"jobs": []},
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 4)
+        self.assertEqual(state, "pending")
+        self.assertIn("running", description)
+        self.assertEqual(target_url, "https://example/run/101")
+
+    def test_gate_result_sets_success_or_failure(self) -> None:
+        base = {
+            "pulls/5": pull(),
+            "pulls/5/files": [{"filename": "aiter/ops/matmul.py"}],
+            "pulls/5/reviews": [
+                {
+                    "commit_id": "head0000000",
+                    "state": "APPROVED",
+                    "user": {"login": "bob"},
+                }
+            ],
+            "actions/runs?head_sha=head0000000&per_page=100": {
+                "workflow_runs": [
+                    {
+                        "id": 102,
+                        "name": "Aiter Test",
+                        "event": "pull_request_review",
+                        "status": "completed",
+                        "html_url": "https://example/run/102",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            },
+        }
+        passed = RequestAPI(
+            {
+                **base,
+                "actions/runs/102/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(status.evaluate_status(passed, 5)[0], "success")
+
+        failed = RequestAPI(
+            {
+                **base,
+                "actions/runs/102/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(status.evaluate_status(failed, 5)[0], "failure")
+
+    def test_status_write_is_idempotent(self) -> None:
+        api = RequestAPI(
+            {
+                "commits/head/statuses?per_page=100": [
+                    {
+                        "context": status.CONTEXT,
+                        "state": "pending",
+                        "description": "Waiting for non-author approval",
+                        "target_url": "https://example/pr",
+                    }
+                ]
+            }
+        )
+        status.post_status(
+            api,
+            "head",
+            "pending",
+            "Waiting for non-author approval",
+            "https://example/pr",
+        )
+        self.assertEqual(len(api.requests), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
