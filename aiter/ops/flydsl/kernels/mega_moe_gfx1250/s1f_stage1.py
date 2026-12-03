@@ -1669,7 +1669,8 @@ def make_s1f_stage1(
                 _ring_barrier()
                 _ring_barrier()
 
-            if const_expr(bool(shared_up)):
+            # Keep trace-time specialization separate from the runtime worker test.
+            if const_expr(bool(shared_up)):  # noqa: SIM102
                 # Local inputs bypass dispatch. Non-producers compute shared
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):

@@ -160,16 +160,16 @@ class _FusedScatterCombine:
         key = (bits, shared_count, post_norm)
         if key not in self._reduces:
             config = self.config
-            common = dict(
-                experts_per_token=config.topk,
-                hidden_dim=config.hidden_dim,
-                slot_stride_nbytes=(
+            common = {
+                "experts_per_token": config.topk,
+                "hidden_dim": config.hidden_dim,
+                "slot_stride_nbytes": (
                     config.hidden_dim * 2
                     if post_norm
                     else config.combine_slot_stride_for(bits)
                 ),
-                add_shared=shared_count,
-            )
+                "add_shared": shared_count,
+            }
             if bits == 0 and not post_norm:
                 self._reduces[key] = _make_combine_direct_reduce(**common)
             else:
