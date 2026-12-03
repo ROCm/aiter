@@ -441,8 +441,10 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
 
     // More than two K batches on gfx950: each batch writes an FP32 partial to its
     // own workspace slice and the partials are reduced in batch order, so the
-    // output does not depend on atomic arrival order.
-    if(aiter_blockscale::use_splitk_partials(k_batch))
+    // output does not depend on atomic arrival order. A workspace over 2 GB
+    // falls back to the atomic path, as in the CK path.
+    if(aiter_blockscale::use_splitk_partials(k_batch) &&
+       static_cast<int64_t>(k_batch) * M * N * sizeof(float) <= INT32_MAX)
     {
         // Equal K ranges on plain B: run each batch as its own K=K/k_batch GEMM
         // (k_batch=1 in the kernel, so the epilogue stores instead of adding).
