@@ -192,6 +192,23 @@ def test_rmsnorm(M, N, in_dtype_str):
 
 
 @pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
+@pytest.mark.parametrize("M", [1, 8])
+@pytest.mark.parametrize("N", [16384, 28672, 31744, 32768, 65536])
+def test_rmsnorm_wide_row_forward(M, N, in_dtype_str):
+    """A row wider than the block must have every output element written."""
+    in_dtype = str_to_torch_dtype[in_dtype_str]
+    torch.manual_seed(0)
+
+    x, weight = generate_rmsnorm_inputs(M, N, in_dtype)
+    y_triton = rms_norm(x, weight, 1e-6)
+    y_torch = torch_rmsnorm(x, weight, in_dtype, 1e-6)
+
+    unwritten = (y_triton == 0) & (y_torch != 0)
+    assert not unwritten.any(), f"{int(unwritten.sum())} output elements stay zero"
+    torch.testing.assert_close(y_triton, y_torch, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
 @pytest.mark.parametrize(
     "layout",
     [
