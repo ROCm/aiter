@@ -204,6 +204,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         free_launch=False,
                         early_counts=False,
                         exact_chunks=False,
+                        shared_fused=(),
                     ),
                     fused_stage2=replace(
                         config.fused_stage2,
@@ -479,6 +480,7 @@ _LATE_KNOBS = (
     "comb_fp8_flat",
     "wide_fp8",
     "n_major_halves",
+    "shared_dispatch_cu",
 )
 
 
@@ -505,7 +507,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
 # table.
-_EP4_FUSED_DIGEST = "edfda05ccba027f734b38a190e20058cc136e691d2f5b86baa9eafd4efe952da"
+_EP4_FUSED_DIGEST = "4a84791aa773c91ddb9c7141337f7b80343caf22777b7233d5ca46a1932a0cd9"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -562,7 +564,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "2ac4547c4bb7a919432b3c076eb1edc91ed76c1ffd8e9586e046e2dfe275287e"
+    "b1cda4a9caa6d391bea99c5cf3e4df0faaa06f346ea7fed68a77939e306c74e2"
 )
 
 
@@ -610,6 +612,8 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
         knobs = (k1.n_major, k2.comb_fp8_flat, k2.wide_fp8)
         assert knobs == ((2, True, True) if on else (0, False, False)), bucket
         assert (k1.g1_pair, k1.n_major_halves) == (bucket == 512, bucket == 512), bucket
+        # shared_in at the 512 bucket: fewer producers, so its GEMM1 units find CUs without one.
+        assert k1.shared_dispatch_cu == (128 if bucket == 512 else 0), bucket
         # A pair claim leaves GEMM2 its own claim word.
         assert not k1.g1_pair or k2.early_k > 0
         assert not k1.local_counts
@@ -621,6 +625,7 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
             False,
             False,
         )
+        assert k1.shared_dispatch_cu == 0
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -834,7 +839,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "708844f708ead6ea2a31c52baa6a249dded63898541f4a4c3eff071f637989ee"
+_EP2_FUSED_DIGEST = "43bad290f2f345710252d18209024483fbddb82f3f648112e55227d9c95fc012"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1178,10 +1183,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "221fd9a0e4f76491819449526c90731f2d3f484d259639bc04780adbb2b5f16e",
-    "v41_flash_ep8": "f8eab6040effb4bfb682fede08bd3d899e3e8c98a4c1f6e2f5420690987bc13f",
-    "v41_flash_ep4": "5243ff20e1123fc4dbf480eb86c2f97d385f214a925bf418520febace29564fa",
-    "v41_flash_ep2": "9a14767d453e83a5f20ba28d7f1a74db36989c0615828543e748d3f4146368d7",
+    "v4_pro_ep8": "72c51d6d49b2cbacbf7f4b97a342685677b50726031c4c5b3ddc1e059283b3e6",
+    "v41_flash_ep8": "7e99b3387eea780b37ebd5d163f3d8e437ebf3b32b02bb82df7b20ba50eec38c",
+    "v41_flash_ep4": "2ea1a988dcfe07085190013ec4ee799b00008b9e05e57796fc0c5125f352798c",
+    "v41_flash_ep2": "f9bc1798b2aaa3d9f37a07480a753e404c3335340c58edc4bb17fe4280c78b85",
 }
 
 

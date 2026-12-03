@@ -75,9 +75,10 @@ __all__ = [
     "v41_shared_variants",
 ]
 
-# Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS; SHARED_ROWS is the default bm.
+# Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS (128: 8-wave units only, the
+# large-input kernel's); SHARED_ROWS is the default bm.
 SHARED_ROWS = 32
-SHARED_TILE_ROWS = (32, 64)
+SHARED_TILE_ROWS = (32, 64, 128)
 # Default activation columns of a GEMM1 unit (its gate and up rows interleaved per wave) and hidden columns of a
 # GEMM2 unit: (128, 256), or for more and shorter units (64, 128) (v41_shared_tile picks them per call).
 _G1_COLS = 128
@@ -219,11 +220,14 @@ def dense_gate_up_ksplit(rows, model_dim=5120, inter_dim=2304):
     return gate_up if gate_up in (1, 2) and down == 1 else 0
 
 
-def v41_shared_lds_bytes(*, model_dim, inter_dim, bm=SHARED_ROWS, g1_cols=_G1_COLS):
-    """LDS bytes the ``bm``-row shared GEMM1 / GEMM2 tiles use from the start of the pool."""
+def v41_shared_lds_bytes(
+    *, model_dim, inter_dim, bm=SHARED_ROWS, g1_cols=_G1_COLS, nw=_NW, ring=None
+):
+    """LDS bytes the ``bm``-row shared GEMM1 / GEMM2 tiles of ``nw`` waves use from the start of the pool."""
+    _pf1, nb1, _pf2, nb2 = ring or (_PF1, _NB1, _PF2, _NB2)
     stage = bm // 16 * 2 * _SLOT
-    g1 = _NB1 * stage + _rounds(bm * model_dim // 32, _NW) * _NW * _SLOT
-    g2 = _NB2 * stage + _rounds(bm * inter_dim // 32, _NW) * _NW * _SLOT
+    g1 = nb1 * stage + _rounds(bm * model_dim // 32, nw) * nw * _SLOT
+    g2 = nb2 * stage + _rounds(bm * inter_dim // 32, nw) * nw * _SLOT
     staging = bm * g1_cols * 4
     return max(g1, g2, staging)
 
@@ -412,15 +416,20 @@ def make_v41_shared_gemm1(
     g1_cols=_G1_COLS,
     w_cm=0,
     out_cm=0,
+    nw=_NW,
+    pf=_PF1,
+    nbuf=_NB1,
 ):
-    """GEMM1 + SiLU-mul + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns), traced by ``tile``.
+    """GEMM1 + SiLU-mul + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns, ``nw`` waves), traced by
+    ``tile``.
 
     Writes the m-tile's activation in the order ``make_v41_shared_gemm2`` copies it: per 16-row block
     and 128-K step two 1 KiB slots (``q``), and one scale dword per row and step (``qs``).
     """
     assert ksplit in (1, 2) and swiglu_limit > 0 and model_dim % (_STEP_K * ksplit) == 0
-    assert bm in SHARED_TILE_ROWS and g1_cols in (64, 128)
-    nj = g1_cols // 16 // _NW
+    assert bm in SHARED_TILE_ROWS and nw in (4, 8) and g1_cols in (16 * nw, 32 * nw)
+    assert bm * g1_cols <= 64 * 32 * nw, "accumulators of a wave"
+    nj = g1_cols // 16 // nw
     kt = model_dim // _STEP_K
     kh = kt // ksplit
     kt2 = inter_dim // _STEP_K
@@ -429,14 +438,14 @@ def make_v41_shared_gemm1(
         mr=bm // 16,
         a_bytes=_STEP_K,
         n_mma=2 * nj,
-        nw=_NW,
-        pf=_PF1,
-        nbuf=_NB1,
+        nw=nw,
+        pf=pf,
+        nbuf=nbuf,
     )
     sc_row = model_dim // 32
     sc_chunks = sc_row // 16
-    sc_rounds = _rounds(bm * sc_row, _NW)
-    sc_base = _NB1 * ring.pitch
+    sc_rounds = _rounds(bm * sc_row, nw)
+    sc_base = nbuf * ring.pitch
     act_cols = g1_cols
 
     def tile(*, lds_base, lds_i8, lds_f32, x, xs, w, sw, q, qs, m_tile, n_tile, rows):
@@ -464,19 +473,19 @@ def make_v41_shared_gemm1(
         scale_rows = [g32, g32 + fx.Int32(inter_dim // 32)]
 
         a_src = []
-        for d in ring.slot_ids(wave, _NW):
+        for d in ring.slot_ids(wave, nw):
             r = (d >> fx.Int32(1)) * 16 + l16
             off = (row0 + r) * fx.Int32(model_dim) + (d & fx.Int32(1)) * 64 + q16 * 16
             a_src.append((d, (row0 + r < rows).select(off, x_bytes)))
         sc_src = []
         for qr in range(sc_rounds):
-            chunk = (wave + fx.Int32(_NW * qr)) * 64 + lane
+            chunk = (wave + fx.Int32(nw * qr)) * 64 + lane
             r = chunk // fx.Int32(sc_chunks)
             ok = (r < fx.Int32(bm)) & (row0 + r < rows)
             off = (
                 (row0 + r) * fx.Int32(sc_chunks) + chunk - r * fx.Int32(sc_chunks)
             ) * 16
-            sc_src.append((fx.Int32(_NW * qr) + wave, ok.select(off, xs_bytes)))
+            sc_src.append((fx.Int32(nw * qr) + wave, ok.select(off, xs_bytes)))
 
         def run_half(k0):
             load_w = _w_loader(
@@ -488,7 +497,7 @@ def make_v41_shared_gemm1(
                 w_cm=w_cm,
                 k0=k0,
             )
-            w_ring = [load_all(load_w(k)) for k in range(_PF1)]
+            w_ring = [load_all(load_w(k)) for k in range(pf)]
 
             def issue(t):
                 if t >= ring.kt:
@@ -499,7 +508,7 @@ def make_v41_shared_gemm1(
                         x_view,
                         src,
                         lds_i8,
-                        fx.Int32((t % _NB1) * ring.pitch) + d * _SLOT,
+                        fx.Int32((t % nbuf) * ring.pitch) + d * _SLOT,
                         (k0 + t) * _STEP_K,
                     )
                 if t == 0 and k0 == 0:
@@ -591,7 +600,7 @@ def make_v41_shared_gemm1(
         # Row pass: a lane owns 8 consecutive activation columns of a row, a lane quad one 32-column group.
         tx = fx.thread_idx.x + unit_zero
         lanes_per_row = act_cols // 8
-        rows_per_pass = _NW * 64 // lanes_per_row
+        rows_per_pass = nw * 64 // lanes_per_row
         col0 = (tx % fx.Int32(lanes_per_row)) * fx.Int32(8)
         q_tile = ptr_buf_tensor(
             buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim),
@@ -659,26 +668,35 @@ def make_v41_shared_gemm1(
 
 
 def make_v41_shared_gemm2(
-    *, model_dim, inter_dim, bm=SHARED_ROWS, g2_cols=_G2_COLS, w_cm=0
+    *,
+    model_dim,
+    inter_dim,
+    bm=SHARED_ROWS,
+    g2_cols=_G2_COLS,
+    w_cm=0,
+    nw=_NW,
+    pf=_PF2,
+    nbuf=_NB2,
 ):
-    """GEMM2 of one unit (``bm`` rows x ``g2_cols`` hidden columns) from GEMM1's activation, traced by ``tile``;
-    BF16 rows to ``out`` (row stride ``model_dim``)."""
+    """GEMM2 of one unit (``bm`` rows x ``g2_cols`` hidden columns, ``nw`` waves) from GEMM1's activation, traced by
+    ``tile``; BF16 rows to ``out`` (row stride ``model_dim``)."""
     kt = inter_dim // _STEP_K
-    ni = g2_cols // 16 // _NW
-    assert g2_cols in (128, 256)
+    ni = g2_cols // 16 // nw
+    assert nw in (4, 8) and g2_cols in (32 * nw, 64 * nw)
+    assert bm * g2_cols <= 64 * 64 * nw, "accumulators of a wave"
     assert bm in SHARED_TILE_ROWS
     ring = _Ring(
         kt=kt,
         mr=bm // 16,
         a_bytes=_STEP_K,
         n_mma=ni,
-        nw=_NW,
-        pf=_PF2,
-        nbuf=_NB2,
+        nw=nw,
+        pf=pf,
+        nbuf=nbuf,
     )
     sc_bytes = bm * inter_dim // 32
-    sc_rounds = _rounds(sc_bytes, _NW)
-    sc_base = _NB2 * ring.pitch
+    sc_rounds = _rounds(sc_bytes, nw)
+    sc_base = nbuf * ring.pitch
 
     def tile(*, lds_base, lds_i8, q, qs, w, sw, out, m_tile, n_tile, rows, out_cm=0):
         atom = _f8_atom()
@@ -708,7 +726,7 @@ def make_v41_shared_gemm2(
             w_cm=w_cm,
             k0=0,
         )
-        w_ring = [load_all(load_w(k)) for k in range(_PF2)]
+        w_ring = [load_all(load_w(k)) for k in range(pf)]
         a_src = [
             (
                 d,
@@ -716,7 +734,7 @@ def make_v41_shared_gemm2(
                 + (d & fx.Int32(1)) * _SLOT
                 + lane * 16,
             )
-            for d in ring.slot_ids(wave, _NW)
+            for d in ring.slot_ids(wave, nw)
         ]
 
         def issue(t):
@@ -728,12 +746,12 @@ def make_v41_shared_gemm2(
                     a_view,
                     src,
                     lds_i8,
-                    fx.Int32((t % _NB2) * ring.pitch) + d * _SLOT,
+                    fx.Int32((t % nbuf) * ring.pitch) + d * _SLOT,
                     t * 2 * _SLOT,
                 )
             if t == 0:
                 for qr in range(sc_rounds):
-                    c = wave + fx.Int32(_NW * qr)
+                    c = wave + fx.Int32(nw * qr)
                     _dma(
                         ring.atom,
                         s_view,
@@ -767,7 +785,7 @@ def make_v41_shared_gemm2(
             mma=mma,
             w_ring=w_ring,
         )
-        # Lane (l16, q16) of accumulator (mi, c): hidden columns 16 c + 4 q16 .. + 4 of the wave's g2_cols / _NW, row
+        # Lane (l16, q16) of accumulator (mi, c): hidden columns 16 c + 4 q16 .. + 4 of the wave's g2_cols / nw, row
         # 16 mi + l16 -- four BF16 values, one 8-byte store.
         out_rows = ptr_buf_tensor(
             out,
@@ -775,9 +793,7 @@ def make_v41_shared_gemm2(
             unit_elems=2,
             num_records_bytes=rows * fx.Int32(model_dim * 2),
         )
-        col_base = (
-            n_tile * fx.Int32(g2_cols) + wave * fx.Int32(g2_cols // _NW) + q16 * 4
-        )
+        col_base = n_tile * fx.Int32(g2_cols) + wave * fx.Int32(g2_cols // nw) + q16 * 4
         for mi in range(ring.mr):
             r = m_tile * fx.Int32(bm) + fx.Int32(mi * 16) + l16
             for c in range(ni):
@@ -807,6 +823,8 @@ def compile_v41_shared_test(
     bm=SHARED_ROWS,
     g1_cols=_G1_COLS,
     g2_cols=_G2_COLS,
+    nw=_NW,
+    ring=None,
 ):
     """A standalone kernel of one shared GEMM (op_tests/test_mega_moe_v41_shared.py): one workgroup a unit.
 
@@ -815,8 +833,14 @@ def compile_v41_shared_test(
     n1, n2 = v41_shared_units(model_dim, inter_dim, g1_cols, g2_cols)
     n_units = n1 if which == 1 else n2
     pool_bytes = v41_shared_lds_bytes(
-        model_dim=model_dim, inter_dim=inter_dim, bm=bm, g1_cols=g1_cols
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        bm=bm,
+        g1_cols=g1_cols,
+        nw=nw,
+        ring=ring,
     )
+    pf1, nb1, pf2, nb2 = ring or (_PF1, _NB1, _PF2, _NB2)
     body = (
         make_v41_shared_gemm1(
             model_dim=model_dim,
@@ -825,10 +849,19 @@ def compile_v41_shared_test(
             swiglu_limit=swiglu_limit,
             bm=bm,
             g1_cols=g1_cols,
+            nw=nw,
+            pf=pf1,
+            nbuf=nb1,
         )
         if which == 1
         else make_v41_shared_gemm2(
-            model_dim=model_dim, inter_dim=inter_dim, bm=bm, g2_cols=g2_cols
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            bm=bm,
+            g2_cols=g2_cols,
+            nw=nw,
+            pf=pf2,
+            nbuf=nb2,
         )
     )
 
@@ -837,8 +870,10 @@ def compile_v41_shared_test(
         pool: fx.Array[fx.Int8, pool_bytes, 16]
 
     @flyc.kernel(
-        name=f"v41_shared_test_g{which}_sk{ksplit}_m{bm}_n{g1_cols}x{g2_cols}",
-        known_block_size=[_NW * 64, 1, 1],
+        name=f"v41_shared_test_g{which}_sk{ksplit}_m{bm}_n{g1_cols}x{g2_cols}"
+        f"{'' if nw == _NW else f'_w{nw}'}"
+        f"{'' if ring is None else '_r' + 'x'.join(str(v) for v in ring)}",
+        known_block_size=[nw * 64, 1, 1],
     )
     def kernel(
         a0: fx.Int64,
@@ -907,9 +942,9 @@ def compile_v41_shared_test(
             rows,
             value_attrs={
                 "rocdl.waves_per_eu": 2,
-                "rocdl.flat_work_group_size": f"{_NW * 64},{_NW * 64}",
+                "rocdl.flat_work_group_size": f"{nw * 64},{nw * 64}",
                 "llvm.passthrough": [["amdgpu-agpr-alloc", "0"]],
             },
-        ).launch(grid=(fx.Int64(grid), 1, 1), block=(_NW * 64, 1, 1), stream=stream)
+        ).launch(grid=(fx.Int64(grid), 1, 1), block=(nw * 64, 1, 1), stream=stream)
 
     return launch, n_units

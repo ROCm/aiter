@@ -236,6 +236,10 @@ class FusedStage1Knobs:
     # With n_major: the columns run over two halves of a slice's m-tiles in turn, so GEMM2 finds the first half
     # complete while GEMM1 still runs the second.
     n_major_halves: bool = False
+    # Small-input fused kernel computing the V4.1-Flash shared expert (shared_in): its producer CTAs (0: stage1's
+    # num_dispatch_cu). Fewer producers leave more CUs without one, where the shared GEMM1 units run during the
+    # dispatch wait. Rank-local, as num_dispatch_cu.
+    shared_dispatch_cu: int = 0
     # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
     # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
     # its count of every expert to the destination once. Changes what the ranks exchange: every bucket of a
@@ -395,6 +399,18 @@ class FusedStage1Knobs:
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
     # rows, where the experts span enough m-tiles to reuse their weights).
     stream_w: bool = False
+    # Large-input kernel, shared_in (V4.1-Flash layouts, 8 waves): the kernel computes the shared expert itself, in
+    # workgroup-sized v41_shared_expert tiles, instead of the dense launches ahead of it. () keeps the dense launches;
+    # else (m-tile rows, GEMM1 unit activation columns, GEMM2 unit hidden columns, front consumers, units each
+    # claims, front_gate, front producers, units each claims, plan consumers, units each claims, mid, units each
+    # claims, loop): the first consumers claim GEMM1 units before the launch gate (0 units: all that are left;
+    # front_gate: none once the gate is open), the first producers claim units (GEMM1, then GEMM2) after their
+    # histogram, the first consumers claim units before the plan wait, the workgroups claim units between their
+    # routed GEMM1 and GEMM2 (mid 1: all of them, 2: not the ones that leave GEMM1 early), and every workgroup
+    # claims what is left after its routed GEMM2. loop: a workgroup also takes one GEMM2 unit before each of its
+    # routed GEMM2 units once every GEMM1 unit is done, and the mid claims take GEMM2 units only then (no workgroup
+    # waits for a GEMM1 unit there). Rank-local.
+    shared_fused: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1898,10 +1914,16 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
         # route at once. The 512 bucket (it has the early GEMM2 claim word) also runs two tiles of a GEMM1 column
         # as one unit and the columns over two halves of a slice, so GEMM2 does not wait for the last column.
         pair = bucket == 512
+        # shared_in at the 512 bucket: 128 producers (one round still sends 512 tokens) instead of 224 leave 127
+        # CUs for the shared GEMM1 units.
         return replace(
             config,
             fused_stage1=replace(
-                config.fused_stage1, n_major=2, g1_pair=pair, n_major_halves=pair
+                config.fused_stage1,
+                n_major=2,
+                g1_pair=pair,
+                n_major_halves=pair,
+                shared_dispatch_cu=128 if pair else 0,
             ),
             fused_stage2=replace(
                 config.fused_stage2, comb_fp8_flat=True, wide_fp8=True
@@ -1959,6 +1981,10 @@ def _tune_v41_flash_ep8_a4w4_large(
                 free_launch=True,
                 early_counts=True,
                 exact_chunks=True,
+                # shared_in: the kernel computes the shared expert itself (64-row m-tiles, a workgroup a unit of 128
+                # activation / 256 hidden columns): the consumers take a GEMM1 unit each before the launch gate, the
+                # producers a unit after their histogram, the consumers one more before the plan wait.
+                shared_fused=(64, 128, 256, 159, 1, 0, 95, 1, 159, 1, 0, 0, 0),
             ),
             # Recorded decode routing (a few experts with dozens of full m-tiles on one rank): a rank whose plan takes
             # the skewed schedule runs those m-tiles as 128-row GEMM2 units (half the claims, closes and store drains
