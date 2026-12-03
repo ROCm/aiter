@@ -766,6 +766,11 @@ def _flydsl_v2_stage2_wrapper(
 
 
 def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=None):
+    # FlyDSL's fp8-activation stage-1 kernels (MXFP4 and MXFP8 weights) read the
+    # gate/up-interleaved preshuffle only: the registry builds each of them with
+    # gate_mode "interleave" (the "_gui" names), whatever w1 is tagged with.
+    if q_dtype_a == dtypes.fp8 and gate_mode != GateMode.INTERLEAVE:
+        return False
     if gate_up_interleave is not None:
         return (gate_up_interleave is False and gate_mode == GateMode.SEPARATED) or (
             gate_up_interleave is True and gate_mode == GateMode.INTERLEAVE

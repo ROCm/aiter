@@ -2190,22 +2190,28 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
         monkeypatch.setattr(tuned, "lookup", lambda p: row)
         return resolver.resolve(problem, mxfp8.SEGMENTS)
 
-    # The FlyDSL heuristic (gate/up interleaved, or w1 tagged as not interleaved) adds
-    # the Swiglu bias with fp8 weights too; gate and up separated otherwise, CK.
-    for layout in (
-        {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True},
-        {"gate_up_interleave": False},
-    ):
+    # The FlyDSL heuristic (gate/up interleaved: its "_gui" stage 1 reads no other
+    # layout) adds the Swiglu bias with fp8 weights too; gate and up separated, w1
+    # tagged as not interleaved or not, CK.
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        res = resolve(
+            _mxfp8_problem(
+                activation, gate_mode=GateMode.INTERLEAVE, gate_up_interleave=True
+            )
+        )
+        assert res.plan.structure()[0][2] == "flydsl.gemm1"
+        kn1 = res.metadata.stage1.keywords["kernelName"]
+        assert kn1.startswith("flydsl_moe1_afp8_wfp8") and kn1.endswith("_gui")
+        swiglu = activation == ActivationType.Swiglu
+        assert res.metadata.has_bias == res.metadata.stage2_has_bias == swiglu
+    for layout in ({}, {"gate_up_interleave": False}):
         for activation in (ActivationType.Silu, ActivationType.Swiglu):
             res = resolve(_mxfp8_problem(activation, **layout))
-            assert res.plan.structure()[0][2] == "flydsl.gemm1", layout
-            kn1 = res.metadata.stage1.keywords["kernelName"]
-            assert kn1.startswith("flydsl_moe1_afp8_wfp8") and kn1.endswith("_gui")
-            swiglu = activation == ActivationType.Swiglu
-            assert res.metadata.has_bias == res.metadata.stage2_has_bias == swiglu
-    for activation in (ActivationType.Silu, ActivationType.Swiglu):
-        res = resolve(_mxfp8_problem(activation))
-        assert res.plan.structure()[0][2:] == ("ck.gemm1", "quant.inter", "ck.gemm2")
+            assert res.plan.structure()[0][2:] == (
+                "ck.gemm1",
+                "quant.inter",
+                "ck.gemm2",
+            ), layout
     # Tuned rows (GLM5, MiniMax-M3): a stage 1 quantizing to fp8 into a layout GEMM2 or
     # a FlyDSL stage 2; the tuned rule adds no Swiglu bias with fp8 weights.
     row = {
