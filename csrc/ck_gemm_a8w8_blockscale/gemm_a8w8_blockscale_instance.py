@@ -88,9 +88,9 @@ class SliceKInstance:
     """gfx950 small-M kernel (gemm_a8w8_blockscale_slicek.cuh): one
     (16 * MRep) x (16 * NRep) output tile per workgroup, K split over its
     NWaves waves and reduced in LDS in wave order. KSplit = 2 adds a second
-    workgroup per tile; each rounds its half and adds it atomically into a
-    zeroed output, which is order-independent. Both are deterministic, so
-    these kernels take no splitK."""
+    workgroup per tile; each rounds its half to BF16 and adds it atomically into
+    a zeroed output, which is order-independent (FP16 output runs KSplit = 1).
+    Both are deterministic, so these kernels take no splitK."""
 
     MRep: int
     NRep: int
@@ -173,30 +173,31 @@ default_kernels_dict = {
 
 
 # fmt: off
-# gfx950-only slice-K kernels, appended so existing CK kernel IDs stay stable.
-# Only the variants the tuned CSVs use are listed, to keep the tune build small.
-slicek_kernels_list = [
-    #             | MRep | NRep | NWaves | Unroll | KSplit |
-    SliceKInstance(   1,     1,      8,       2,       1  ),
-    SliceKInstance(   1,     1,     16,       2,       1  ),
-    SliceKInstance(   1,     1,     16,       4,       1  ),
-    SliceKInstance(   1,     1,     16,       4,       2  ),
-    SliceKInstance(   1,     2,      8,       2,       1  ),
-    SliceKInstance(   1,     2,     16,       2,       1  ),
-    SliceKInstance(   1,     4,     16,       2,       1  ),
-    SliceKInstance(   2,     2,     16,       2,       1  ),
-]
+# gfx950-only slice-K kernels. The tuned CSVs store these kernel IDs, so they
+# are fixed. Only the variants the tuned CSVs use are listed, to keep the tune
+# build small.
+slicek_kernels_dict = {
+    #                  | MRep | NRep | NWaves | Unroll | KSplit |
+    19: SliceKInstance(    1,     1,      8,       2,       1  ),
+    20: SliceKInstance(    1,     1,     16,       2,       1  ),
+    21: SliceKInstance(    1,     1,     16,       4,       1  ),
+    22: SliceKInstance(    1,     1,     16,       4,       2  ),
+    23: SliceKInstance(    1,     2,      8,       2,       1  ),
+    24: SliceKInstance(    1,     2,     16,       2,       1  ),
+    25: SliceKInstance(    1,     4,     16,       2,       1  ),
+    26: SliceKInstance(    2,     2,     16,       2,       1  ),
+}
 # fmt: on
+assert not candidate_kernels_dict.keys() & slicek_kernels_dict.keys()
 
 if get_gfx() == "gfx950":
-    _next_id = max(candidate_kernels_dict) + 1
-    for _i, _k in enumerate(slicek_kernels_list):
-        candidate_kernels_dict[_next_id + _i] = _k
+    candidate_kernels_dict.update(slicek_kernels_dict)
 
 # Name-keyed reverse lookup so codegen can filter the tuned CSV by kernelName,
 # matching what the C++ runtime dispatcher uses.  This guards against a
 # (kernelId, kernelName) desync in the CSV silently producing a .so that
 # TORCH_CHECK(false, ...) at runtime for the offending shape.
 candidate_kernels_by_name = {
-    v.name: v for v in list(candidate_kernels_dict.values()) + slicek_kernels_list
+    v.name: v
+    for v in list(candidate_kernels_dict.values()) + list(slicek_kernels_dict.values())
 }

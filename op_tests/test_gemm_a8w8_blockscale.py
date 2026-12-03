@@ -398,6 +398,29 @@ def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays
     )
 
 
+def test_slicek_cancelling_k_halves(m, n, k, kernel_name):
+    """K halves that cancel give zero, not NaN, with FP16 and BF16 output.
+
+    Each K half sums to +-(k / 2) * 32, beyond the FP16 range for k = 7168. A
+    kernel that rounds each half to FP16 before it adds them gets inf - inf.
+    """
+    x = torch.ones((m, k), device="cuda").to(dtypes.fp8)
+    weight = torch.ones((n, k), device="cuda")
+    weight[:, k // 2 :] = -1
+    weight = weight.to(dtypes.fp8)
+    x_scale = torch.full((m, k // 128), 32.0, device="cuda")
+    w_scale = torch.ones(((n + 127) // 128, k // 128), device="cuda")
+    for dtype in (dtypes.fp16, dtypes.bf16):
+        out = torch.empty((m, n), dtype=dtype, device="cuda")
+        out = gemm_a8w8_blockscale_ck(x, weight, x_scale, w_scale, out, 0, kernel_name)
+        nonzero = int(out.ne(0).sum())
+        print(
+            f"test_slicek_cancelling_k_halves(m={m}, n={n}, k={k}, {dtype}): "
+            f"nonzero outputs={nonzero}/{out.numel()}"
+        )
+        assert nonzero == 0, f"{kernel_name} {dtype} m={m}: {nonzero} nonzero outputs"
+
+
 def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     """Verify that splitK > 0 produces the same output as splitK=0 (within fp tolerance).
 
@@ -732,9 +755,16 @@ if get_gfx() == "gfx950":
     for m, n, k, kernel_name in [
         (1, 2048, 3072, "a8w8_blockscale_slicek_16x16x128_16w_u2_ks1"),
         (80, 128, 7168, "a8w8_blockscale_slicek_16x16x128_16w_u4_ks2"),
+        (40, 2048, 2048, "a8w8_blockscale_slicek_16x32x128_8w_u2_ks1"),
+        (80, 3072, 3072, "a8w8_blockscale_slicek_16x64x128_16w_u2_ks1"),
+        (72, 2048, 2048, "a8w8_blockscale_slicek_32x32x128_16w_u2_ks1"),
     ]:
         test_splitk_deterministic(
             m, n, k, 0, "ck", kernel_name, repeats=100, ref_kernel_name=_ck16x64
+        )
+    for m in (16, 40, 80):
+        test_slicek_cancelling_k_halves(
+            m, 128, 7168, "a8w8_blockscale_slicek_16x16x128_16w_u4_ks2"
         )
 
 # Save results from benchmarks

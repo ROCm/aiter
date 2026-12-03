@@ -6,8 +6,9 @@
 // slice-K: each workgroup owns one (16 * MRep) x (16 * NRep) output tile and
 // its NWaves waves take the 128-wide K blocks w, w + NWaves, ... Their FP32
 // partials are added in LDS in wave order, so no output atomics race. With
-// KSplit = 2 each K half is rounded to EDataType before one atomic add into a
-// zeroed output: r(r(a) + r(b)) is the same in either arrival order.
+// KSplit = 2 each K half is rounded to BF16 before one atomic add into a
+// zeroed output: r(r(a) + r(b)) is the same in either arrival order. FP16
+// output runs KSplit = 1, as a K half can overflow FP16 when the sum does not.
 
 #ifdef USE_ROCM
 
@@ -28,22 +29,12 @@ namespace aiter_slicek {
 using i32x8_t = int __attribute__((ext_vector_type(8)));
 using f32x4_t = float __attribute__((ext_vector_type(4)));
 
-template <typename EDataType>
-__device__ inline void atomic_add_pair(EDataType* p, float a, float b)
+__device__ inline void atomic_add_pair(ck::bhalf_t* p, float a, float b)
 {
-    if constexpr(std::is_same_v<EDataType, ck::bhalf_t>)
-    {
-        using bf16x2_t = short __attribute__((ext_vector_type(2)));
-        bf16x2_t v{ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(a)),
-                   ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(b))};
-        __builtin_amdgcn_global_atomic_fadd_v2bf16(reinterpret_cast<bf16x2_t*>(p), v);
-    }
-    else
-    {
-        using f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
-        f16x2_t v{static_cast<_Float16>(a), static_cast<_Float16>(b)};
-        __builtin_amdgcn_global_atomic_fadd_v2f16(reinterpret_cast<f16x2_t*>(p), v);
-    }
+    using bf16x2_t = short __attribute__((ext_vector_type(2)));
+    bf16x2_t v{ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(a)),
+               ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(b))};
+    __builtin_amdgcn_global_atomic_fadd_v2bf16(reinterpret_cast<bf16x2_t*>(p), v);
 }
 
 template <int MRep, int NRep, int NWaves, int Unroll, int KSplit, typename EDataType>
@@ -270,13 +261,14 @@ torch::Tensor gemm_a8w8_blockscale_slicek_impl(torch::Tensor& XQ,
                   "wave partials must fit in 64 KB of LDS");
     const size_t lds = sizeof(float) * std::max(16 * MRep * (K / 128), NWaves * MRep * NRep * 256);
     TORCH_CHECK(lds <= 64 * 1024, "slice-K blockscale kernel: K=", K, " is too large");
-    if constexpr(KSplit > 1)
+    constexpr int KS = std::is_same_v<EDataType, ck::bhalf_t> ? KSplit : 1;
+    if constexpr(KS > 1)
     {
         HIP_CHECK_ERROR(hipMemset2DAsync(
             Y.data_ptr(), Y.stride(0) * Y.element_size(), 0, N * Y.element_size(), M, stream));
     }
-    const dim3 grid(N / (16 * NRep), (M + 16 * MRep - 1) / (16 * MRep), KSplit);
-    hipLaunchKernelGGL((aiter_slicek::kernel<MRep, NRep, NWaves, Unroll, KSplit, EDataType>),
+    const dim3 grid(N / (16 * NRep), (M + 16 * MRep - 1) / (16 * MRep), KS);
+    hipLaunchKernelGGL((aiter_slicek::kernel<MRep, NRep, NWaves, Unroll, KS, EDataType>),
                        grid,
                        dim3(NWaves * 64),
                        lds,
