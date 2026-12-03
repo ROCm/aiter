@@ -106,6 +106,55 @@ def test_block_local_dynamic_conv1d_uses_each_coefficient_source(source):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_block_local_dynamic_conv1d_does_not_mutate_inputs(dtype):
+    x, delta, base = generate_block_local_dynamic_conv1d_inputs(16, 64, 8, 16, dtype)
+    snapshots = [tensor.clone() for tensor in (x, delta, base)]
+
+    block_local_dynamic_conv1d(x, delta, base, 8, 16)
+
+    for tensor, snapshot in zip((x, delta, base), snapshots):
+        assert torch.equal(tensor.view(torch.int16), snapshot.view(torch.int16))
+
+
+def test_block_local_dynamic_conv1d_tap_order_and_boundaries():
+    dtype = torch.float16
+    x = torch.tensor([[1.0], [2.0], [4.0], [8.0]], dtype=dtype, device="cuda")
+    delta = torch.zeros((4, 2, 1), dtype=dtype, device="cuda")
+    base = torch.tensor([[10.0], [1.0]], dtype=dtype, device="cuda")
+
+    actual = block_local_dynamic_conv1d(x, delta, base, 2, 1)
+    expected = torch.tensor(
+        [[10.0], [21.0], [40.0], [84.0]], dtype=dtype, device="cuda"
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype, previous, current, tap0, tap1, atol",
+    [
+        (torch.float16, -12.734375, 9.796875, -7.78125, -6.2734375, 0.005),
+        (torch.bfloat16, -12.75, 9.8125, -7.78125, -6.28125, 0.05),
+    ],
+)
+def test_block_local_dynamic_conv1d_uses_fp32_accumulation(
+    dtype, previous, current, tap0, tap1, atol
+):
+    x = torch.tensor([[previous], [current]], dtype=dtype, device="cuda")
+    delta = torch.zeros((2, 2, 1), dtype=dtype, device="cuda")
+    base = torch.tensor([[tap0], [tap1]], dtype=dtype, device="cuda")
+
+    actual = block_local_dynamic_conv1d(x, delta, base, 2, 1)[1, 0].float()
+    fp32_reference = (
+        base[0, 0].float() * x[1, 0].float() + base[1, 0].float() * x[0, 0].float()
+    )
+    low_precision = base[0, 0] * x[1, 0] + base[1, 0] * x[0, 0]
+
+    assert torch.abs(low_precision.float() - fp32_reference) > 4 * atol
+    torch.testing.assert_close(actual, fp32_reference, rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_block_local_dynamic_conv1d_accepts_required_views(dtype):
     rows, channels = 16, 64
     x_storage = torch.randn((rows, channels + 7), dtype=dtype, device="cuda")
