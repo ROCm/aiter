@@ -18,11 +18,14 @@ This test can be run two ways:
 1. pytest (correctness only):
    pytest op_tests/test_fused_moe_router.py -v
 
-2. command line (correctness + perf summary table):
+2. command line, as CI runs it (correctness + perf summary tables, then the
+   REGRESSIONS checks the pytest wrappers share, barrier stress, and the
+   bad-shape rejections):
    python op_tests/test_fused_moe_router.py -m 1,64,128 -ek 320,8
 """
 
 import argparse
+import contextlib
 import itertools
 import os
 import sys
@@ -662,6 +665,28 @@ def check_rejects_bad_shapes(E=320, topk=8, unit_size=16):
         ),
         "hidden with fewer tokens than gating",
     )
+
+    # The kernel indexes gating at token * num_experts and reads bias[e], so a
+    # gating row or bias shorter than num_experts is an out-of-bounds read.
+    for name, gg, bb, hh in (
+        (
+            f"gating [{M}, {E - 1}] with num_experts={E}",
+            g[:, : E - 1].contiguous(),
+            b,
+            h,
+        ),
+        (f"{E - 1}-element bias", g, b[: E - 1].contiguous(), h),
+        ("2-D bias", g, b.view(1, E), h),
+        ("1-D gating", g.reshape(-1), b, h),
+        ("3-D hidden", g, b, h.view(M, 1, COLS)),
+    ):
+        bad += _expect_raises(
+            lambda gg=gg, bb=bb, hh=hh: _call_fused(
+                gg, bb, hh, got, E, topk, unit_size, True, 1.0, None, None
+            ),
+            name,
+        )
+
     bad += _expect_raises(
         lambda: _call_fused(
             g, b, h, got, E, topk, unit_size, True, 1.0, None, None, group_size=0
@@ -699,6 +724,334 @@ def check_rejects_bad_shapes(E=320, topk=8, unit_size=16):
 
 
 # ---------------------------------------------------------------------------
+# Regressions the random-input sweep cannot reach. Each check_* returns a list
+# of failure messages; REGRESSIONS holds the cases, so the script entry (what
+# CI runs) and the pytest wrappers below exercise the same code.
+# ---------------------------------------------------------------------------
+
+
+def _err_fails(errs, ctx):
+    bad = {
+        k: v for k, v in errs.items() if (v > W_TOL if k.endswith("_w_err") else v != 0)
+    }
+    return [f"{ctx}: {bad}"] if bad else []
+
+
+def _cases(**axes):
+    """Cartesian product of the named axes, as kwargs dicts."""
+    return [dict(zip(axes, v)) for v in itertools.product(*axes.values())]
+
+
+@contextlib.contextmanager
+def _path_pinned(fused):
+    """Pin the launch path for the block; None leaves the host's choice."""
+    if fused is None:
+        yield
+        return
+    _pin_path(fused)
+    try:
+        yield
+    finally:
+        _unpin_path()
+
+
+# Logits this negative underflow every selected sigmoid to 0, so the renorm sum
+# is 0. Stock zeroes the weights instead of dividing by it.
+def check_zero_renorm_sum(M, fused):
+    E, topk, unit_size = 320, 8, 16
+    g = torch.full((M, E), -100.0, dtype=dtypes.bf16)
+    b = _tie_free_bias(E)
+    h = torch.ones(M, COLS, dtype=dtypes.bf16)
+    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
+    got = _alloc_poisoned(ref, M, topk, M)
+    with _path_pinned(fused):
+        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
+        torch.cuda.synchronize()
+    return _err_fails(_compare(ref, got, M, topk, unit_size), f"M={M} fused={fused}")
+
+
+def check_nonfinite_rejected():
+    """NaN weights must fail the shared checker even where stock is zero."""
+    M, E, topk, unit_size = 4, 320, 8, 16
+    g, b, h = _inputs(M, E, dtypes.bf16, M)
+    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
+    fails = []
+    for key in ("tw", "sw"):
+        got = {k: v.clone() for k, v in ref.items()}
+        got[key][0] = float("nan")
+        errs = _compare(ref, got, M, topk, unit_size)
+        if not (errs["nonfinite_err"] > 0 and _failed(errs) and _err_fails(errs, key)):
+            fails.append(f"NaN in {key} passed the checker: {errs}")
+    return fails
+
+
+# fused_moe_router allocates its own sorted buffers rather than taking
+# moe_sorting's, and every other test reuses stock-sized ones, so only this one
+# sees its sizing. topk=8 with M=2/7/33 puts M*topk + E*unit - topk off a block
+# boundary, where an unrounded sorted_ids ends inside the last block stage1 reads.
+def check_router_buffers(M, unit_size, ep, n_shared, fused):
+    from aiter.fused_moe import _fused_moe_router_buffers
+
+    E, topk = 320, 8
+    topk_total = topk + n_shared
+    mask, shared = None, {"n_shared": n_shared}
+    if ep is not None:
+        mask = _make_mask(E, ep[0], ep[1], vllm_shape=ep[2], n_shared=n_shared)
+        shared.update(ep_rank=ep[0], ep_size=ep[1])
+    g, b, h = _inputs(M, E, dtypes.bf16, M)
+    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, mask, **shared)
+
+    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
+    bufs = _fused_moe_router_buffers(
+        M,
+        topk_total,
+        _expert_slots(E, n_shared, mask is not None),
+        unit_size,
+        COLS,
+        GROUP_SIZE,
+        g.device,
+    )
+    got = {k: _fill_pat(t, 0) for k, t in zip(keys, bufs)}
+    got["nv"].zero_()
+    ctx = f"fused={fused} M={M} u={unit_size} ep={ep} n_shared={n_shared}"
+    fails = []
+    if got["sids"].numel() != got["seids"].numel() * unit_size:
+        fails.append(
+            f"{ctx}: sorted_ids has {got['sids'].numel()} rows for "
+            f"{got['seids'].numel()} blocks of {unit_size}"
+        )
+    for k in ("sids", "sw", "seids"):
+        if got[k].shape != ref[k].shape:
+            fails.append(
+                f"{ctx}: {k} is {tuple(got[k].shape)}, "
+                f"stock moe_sorting gives {tuple(ref[k].shape)}"
+            )
+    if fails:
+        return fails
+
+    with _path_pinned(fused):
+        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, mask, None, **shared)
+        torch.cuda.synchronize()
+    fails += _err_fails(_compare(ref, got, M, topk_total, unit_size), ctx)
+    fails += _tail_errs(got, M, topk_total, unit_size, ctx)
+    return fails
+
+
+# The workspace is allocated by host code that runs only at capture time, so
+# its pointer is baked into the replayed launch. get_fused_moe_router_workspace
+# retains the buffer for the life of the process; a caller that allocated its
+# own and dropped it would leave the graph replaying through freed memory.
+# Capture small then large on ONE stream (the order and the key vLLM uses) and
+# require the small graph to keep replaying correctly.
+def check_graph_replay_growth():
+    E, topk, unit_size = 320, 8, 16
+    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
+    stream = torch.cuda.Stream()
+    # One pool shared by every capture, as vLLM does: a private per-graph pool
+    # is never handed out, so a freed block could not be reused and the check
+    # would pass vacuously.
+    pool = torch.cuda.graph_pool_handle()
+    graphs = {}
+    for M in (16, 128):
+        g, b, h = _inputs(M, E, dtypes.bf16, M)
+        ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
+        got = _alloc_poisoned(ref, M, topk, M)
+        warm = torch.cuda.Stream()
+        warm.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warm):
+            _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
+        torch.cuda.current_stream().wait_stream(warm)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=pool, stream=stream):
+            _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
+        torch.cuda.synchronize()
+        # Retain the inputs: a replay reads them, so letting them be freed
+        # hands the replay recycled memory and makes it nondeterministic.
+        graphs[M] = (graph, ref, got, (g, b, h))
+
+    fails = []
+    for M, (graph, ref, got, _keep) in graphs.items():
+        for r in range(8):
+            for k in keys:
+                _fill_pat(got[k], r)
+            got["nv"].zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            ctx = f"M={M} replay {r} after growing to 128"
+            fails += _err_fails(_compare(ref, got, M, topk, unit_size), ctx)
+            fails += _tail_errs(got, M, topk, unit_size, ctx)
+    return fails
+
+
+# Fused shared experts. The full matrix is {non-EP, EP} x {n_shared 0, 1}:
+# without EP every token owns its shared rows; with EP ownership round-robins
+# so the post-MoE all-reduce sees exactly one copy.
+def check_shared(M, ep, fused):
+    with _path_pinned(fused):
+        errs, _ = _run_case(
+            M, 320, 8, 16, dtypes.bf16, True, 1.0, ep, False, n_shared=1
+        )
+    return _err_fails(errs, f"fused={fused} M={M} ep={ep} n_shared=1")
+
+
+# The shared weight is not renormalized and not scaled by rsf: the kernel
+# writes it after the renorm block, so a routed-weight change must not move it.
+def check_shared_weight_untouched(need_renorm, rsf, shared_w):
+    M, E, topk = 64, 320, 8
+    errs, (_g, _b, _h, _ref, got, _m) = _run_case(
+        M,
+        E,
+        topk,
+        16,
+        dtypes.bf16,
+        need_renorm,
+        rsf,
+        None,
+        False,
+        n_shared=1,
+        shared_w=shared_w,
+    )
+    ctx = f"renorm={need_renorm} rsf={rsf} w={shared_w}"
+    fails = _err_fails(errs, ctx)
+    tail = got["tw"][:, topk:]
+    if not torch.allclose(tail, torch.full_like(tail, shared_w)):
+        fails.append(f"{ctx}: shared weights moved: {tail.flatten()[:8].tolist()}")
+    return fails
+
+
+# The property the round-robin exists for: summed over every rank, each token
+# contributes exactly one row per shared expert. Anything else means the
+# post-MoE all-reduce double-counts (or drops) the shared output.
+# M=3 leaves the high ranks owning nothing, M=33 leaves a ragged tail; M=128
+# is divisible by every ep_size here and so exercises neither.
+def check_shared_no_double_count(ep_size, M):
+    E, topk, unit_size, n_shared = 320, 8, 16, 1
+    g, b, h = _inputs(M, E, dtypes.bf16, 0)
+    counts = torch.zeros(M, n_shared, dtype=torch.int64, device="cpu")
+    ctx = f"ep_size={ep_size} M={M}"
+    for ep_rank in range(ep_size):
+        mask = _make_mask(E, ep_rank, ep_size, n_shared=n_shared)
+        shared = (n_shared, 1.0, ep_rank, ep_size)
+        ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, mask, *shared)
+        got = _alloc_poisoned(ref, M, topk + n_shared, ep_rank)
+        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, mask, None, *shared)
+        torch.cuda.synchronize()
+        tail = got["ti"][:, topk:]
+        # Every emitted id is either this rank's owned shared slot or the
+        # sentinel; nothing else is a legal value for the shared lanes.
+        want = E + torch.arange(n_shared, device=tail.device).view(1, -1)
+        if not bool(((tail == want) | (tail == E + n_shared)).all()):
+            return [
+                f"{ctx} rank {ep_rank}: illegal shared ids {tail.flatten().tolist()}"
+            ]
+        counts += (tail == want).to(torch.int64).cpu()
+    if not bool((counts == 1).all()):
+        return [
+            f"{ctx}: shared rows per token min={int(counts.min())} "
+            f"max={int(counts.max())}, expected exactly 1"
+        ]
+    return []
+
+
+# n_shared == 0 must reach the same instantiation as before the feature
+# existed: the shared lanes fold out and nothing about the output moves.
+def check_nshared_zero_unchanged(M, ep):
+    E, topk, unit_size = 320, 8, 16
+    mask = None if ep is None else _make_mask(E, ep[0], ep[1], vllm_shape=ep[2])
+    g, b, h = _inputs(M, E, dtypes.bf16, M)
+    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, mask)
+    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
+    outs = []
+    # Defaulted vs explicitly-zero shared args, and under ep_size 1 either way.
+    for kwargs in ({}, {"n_shared": 0, "shared_w": 1.0, "ep_rank": 0, "ep_size": 1}):
+        got = _alloc_poisoned(ref, M, topk, M)
+        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, mask, None, **kwargs)
+        torch.cuda.synchronize()
+        outs.append({k: got[k].clone() for k in keys})
+    ctx = f"M={M} ep={ep}"
+    fails = [
+        f"{ctx}: explicit zero-shared args changed {k}"
+        for k in keys
+        if not torch.equal(outs[0][k], outs[1][k])
+    ]
+    return fails + _err_fails(_compare(ref, outs[0], M, topk, unit_size), ctx)
+
+
+def check_shared_tail_fill(M, unit_size, fused):
+    topk, n_shared = 8, 1
+    with _path_pinned(fused):
+        _, (_g, _b, _h, _ref, got, _m) = _run_case(
+            M, 320, topk, unit_size, dtypes.bf16, True, 1.0, None, False, n_shared=1
+        )
+    ctx = f"fused={fused} M={M} u={unit_size} n_shared={n_shared}"
+    return _tail_errs(got, M, topk + n_shared, unit_size, ctx)
+
+
+_FUSED_SPLIT = [True, False]
+REGRESSIONS = {
+    "zero_renorm_sum": (
+        check_zero_renorm_sum,
+        _cases(M=[1, 104], fused=_FUSED_SPLIT),
+    ),
+    "nonfinite_rejected": (check_nonfinite_rejected, [{}]),
+    "router_buffers": (
+        check_router_buffers,
+        [
+            dict(c, ep=ep, n_shared=n_shared)
+            for c in _cases(M=[2, 7, 33], unit_size=[16, 32, 128], fused=_FUSED_SPLIT)
+            for ep, n_shared in [(None, 0), ((2, 4, True), 1)]
+        ],
+    ),
+    "graph_replay_growth": (check_graph_replay_growth, [{}]),
+    # 103/104 straddle the fused/split crossover; the EP cases pin both paths.
+    "shared": (
+        check_shared,
+        _cases(M=[1, 8, 33, 64, 103, 104, 128], ep=[None], fused=[None])
+        + _cases(
+            M=[1, 33, 128],
+            ep=[(0, 4, True), (2, 4, True), (3, 4, True), (0, 1, True)],
+            fused=_FUSED_SPLIT,
+        ),
+    ),
+    "shared_weight_untouched": (
+        check_shared_weight_untouched,
+        [
+            dict(need_renorm=n, rsf=r, shared_w=w)
+            for n, r in [(True, 1.0), (True, 2.5), (False, 2.5)]
+            for w in [1.0, 0.4]
+        ],
+    ),
+    "shared_no_double_count": (
+        check_shared_no_double_count,
+        _cases(ep_size=[1, 2, 4, 8], M=[3, 33, 128]),
+    ),
+    "nshared_zero_unchanged": (
+        check_nshared_zero_unchanged,
+        _cases(M=[1, 64, 128], ep=[None, (2, 4, True)]),
+    ),
+    "shared_tail_fill": (
+        check_shared_tail_fill,
+        _cases(M=[1, 23, 64, 128], unit_size=[16, 32, 128], fused=_FUSED_SPLIT),
+    ),
+}
+
+
+def _case_id(case):
+    return "-".join(f"{k}={v}" for k, v in case.items()) or "default"
+
+
+@benchmark()
+def bench_regression(check, case):
+    if not SUPPORTED:
+        return {}
+    fails = REGRESSIONS[check][0](**case)
+    for f in fails:
+        print(f"ERROR: {check}: {f}")
+    return {"regression_err": len(fails)}
+
+
+# ---------------------------------------------------------------------------
 # pytest entry points (correctness only; the CLI below adds perf + sweeps)
 # ---------------------------------------------------------------------------
 
@@ -706,10 +1059,14 @@ pytestmark = pytest.mark.skipif(not SUPPORTED, reason=_skip_msg())
 
 
 def _assert_ok(errs, ctx):
-    bad = {
-        k: v for k, v in errs.items() if (v > W_TOL if k.endswith("_w_err") else v != 0)
-    }
-    assert not bad, f"{ctx}: {bad}"
+    fails = _err_fails(errs, ctx)
+    assert not fails, fails[0]
+
+
+def _regression(name):
+    return pytest.mark.parametrize(
+        "case", REGRESSIONS[name][1], ids=[_case_id(c) for c in REGRESSIONS[name][1]]
+    )
 
 
 # 103/104/105 straddle kSplitMinTokens, where the host switches from the fused
@@ -904,49 +1261,10 @@ def test_tail_fill_exact(path, M, unit_size):
     assert not fails, fails
 
 
-# fused_moe_router allocates its own sorted buffers rather than taking
-# moe_sorting's, and every other test reuses stock-sized ones, so only this one
-# sees its sizing. topk=8 with M=2/7/33 puts M*topk + E*unit - topk off a block
-# boundary, where an unrounded sorted_ids ends inside the last block stage1 reads.
-@pytest.mark.parametrize("unit_size", [16, 32, 128])
-@pytest.mark.parametrize("M", [2, 7, 33])
-@pytest.mark.parametrize("ep,n_shared", [(None, 0), ((2, 4, True), 1)])
-def test_router_buffers_match_stock(path, M, unit_size, ep, n_shared):
-    from aiter.fused_moe import _fused_moe_router_buffers
-
-    E, topk = 320, 8
-    topk_total = topk + n_shared
-    mask, shared = None, {"n_shared": n_shared}
-    if ep is not None:
-        mask = _make_mask(E, ep[0], ep[1], vllm_shape=ep[2], n_shared=n_shared)
-        shared.update(ep_rank=ep[0], ep_size=ep[1])
-    g, b, h = _inputs(M, E, dtypes.bf16, M)
-    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, mask, **shared)
-
-    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
-    bufs = _fused_moe_router_buffers(
-        M,
-        topk_total,
-        _expert_slots(E, n_shared, mask is not None),
-        unit_size,
-        COLS,
-        GROUP_SIZE,
-        g.device,
-    )
-    got = {k: _fill_pat(t, 0) for k, t in zip(keys, bufs)}
-    got["nv"].zero_()
-    ctx = f"{path} M={M} u={unit_size} ep={ep} n_shared={n_shared}"
-    assert got["sids"].numel() == got["seids"].numel() * unit_size, ctx
-    for k in ("sids", "sw", "seids"):
-        assert got[k].shape == ref[k].shape, (
-            f"{ctx}: {k} is {tuple(got[k].shape)}, "
-            f"stock moe_sorting gives {tuple(ref[k].shape)}"
-        )
-
-    _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, mask, None, **shared)
-    torch.cuda.synchronize()
-    _assert_ok(_compare(ref, got, M, topk_total, unit_size), ctx)
-    assert not _tail_errs(got, M, topk_total, unit_size, ctx)
+@_regression("router_buffers")
+def test_router_buffers_match_stock(case):
+    fails = check_router_buffers(**case)
+    assert not fails, fails
 
 
 # An all-zero mask makes num_valid 0 and every phase-3 slice empty; an all-ones
@@ -1150,227 +1468,55 @@ def test_fused_split_agree(M):
     assert not diff, f"M={M}: fused and split differ in {diff}"
 
 
-# Logits this negative underflow every selected sigmoid to 0, so the renorm sum
-# is 0. Stock zeroes the weights instead of dividing by it.
-@pytest.mark.parametrize("fused", [True, False])
-@pytest.mark.parametrize("M", [1, 104])
-def test_zero_renorm_sum_matches_stock(M, fused):
-    E, topk, unit_size = 320, 8, 16
-    g = torch.full((M, E), -100.0, dtype=dtypes.bf16)
-    b = _tie_free_bias(E)
-    h = torch.ones(M, COLS, dtype=dtypes.bf16)
-    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
-    got = _alloc_poisoned(ref, M, topk, M)
-    try:
-        _pin_path(fused)
-        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
-        torch.cuda.synchronize()
-    finally:
-        _unpin_path()
-    _assert_ok(_compare(ref, got, M, topk, unit_size), f"M={M} fused={fused}")
+@_regression("zero_renorm_sum")
+def test_zero_renorm_sum_matches_stock(case):
+    fails = check_zero_renorm_sum(**case)
+    assert not fails, fails
 
 
 def test_checker_rejects_nonfinite_weights():
-    """NaN weights must fail the shared checker even where stock is zero."""
-    M, E, topk, unit_size = 4, 320, 8, 16
-    g, b, h = _inputs(M, E, dtypes.bf16, M)
-    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
-    for key in ("tw", "sw"):
-        got = {k: v.clone() for k, v in ref.items()}
-        got[key][0] = float("nan")
-        errs = _compare(ref, got, M, topk, unit_size)
-        assert errs["nonfinite_err"] > 0 and _failed(errs), key
-        with pytest.raises(AssertionError):
-            _assert_ok(errs, key)
+    fails = check_nonfinite_rejected()
+    assert not fails, fails
 
 
-# The workspace is allocated by host code that runs only at capture time, so
-# its pointer is baked into the replayed launch. get_fused_moe_router_workspace
-# retains the buffer for the life of the process; a caller that allocated its
-# own and dropped it would leave the graph replaying through freed memory.
-# Capture small then large on ONE stream (the order and the key vLLM uses) and
-# require the small graph to keep replaying correctly.
 def test_graph_replay_survives_workspace_growth():
-    E, topk, unit_size = 320, 8, 16
-    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
-    stream = torch.cuda.Stream()
-    # One pool shared by every capture, as vLLM does: a private per-graph pool
-    # is never handed out, so a freed block could not be reused and the test
-    # would pass vacuously.
-    pool = torch.cuda.graph_pool_handle()
-    graphs = {}
-    for M in (16, 128):
-        g, b, h = _inputs(M, E, dtypes.bf16, M)
-        ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, None)
-        got = _alloc_poisoned(ref, M, topk, M)
-        warm = torch.cuda.Stream()
-        warm.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(warm):
-            _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
-        torch.cuda.current_stream().wait_stream(warm)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=pool, stream=stream):
-            _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, None, None)
-        torch.cuda.synchronize()
-        # Retain the inputs: a replay reads them, so letting them be freed
-        # hands the replay recycled memory and makes it nondeterministic.
-        graphs[M] = (graph, ref, got, (g, b, h))
-
-    for M, (graph, ref, got, _keep) in graphs.items():
-        for r in range(8):
-            for k in keys:
-                _fill_pat(got[k], r)
-            got["nv"].zero_()
-            graph.replay()
-            torch.cuda.synchronize()
-            ctx = f"M={M} replay {r} after growing to 128"
-            _assert_ok(_compare(ref, got, M, topk, unit_size), ctx)
-            assert not _tail_errs(got, M, topk, unit_size, ctx)
+    fails = check_graph_replay_growth()
+    assert not fails, fails
 
 
 # ---------------------------------------------------------------------------
-# Fused shared experts. The full matrix is {non-EP, EP} x {n_shared 0, 1}:
-# without EP every token owns its shared rows; with EP ownership round-robins
-# so the post-MoE all-reduce sees exactly one copy.
+# Fused shared experts (checks and cases live with REGRESSIONS above).
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("n_shared", [1])
-@pytest.mark.parametrize("M", [1, 8, 33, 64, 103, 104, 128])
-def test_shared_non_ep(M, n_shared):
-    errs, _ = _run_case(
-        M, 320, 8, 16, dtypes.bf16, True, 1.0, None, False, n_shared=n_shared
-    )
-    _assert_ok(errs, f"M={M} n_shared={n_shared}")
+@_regression("shared")
+def test_shared(case):
+    fails = check_shared(**case)
+    assert not fails, fails
 
 
-@pytest.mark.parametrize("n_shared", [1])
-@pytest.mark.parametrize("ep", [(0, 4, True), (2, 4, True), (3, 4, True), (0, 1, True)])
-@pytest.mark.parametrize("M", [1, 33, 128])
-def test_shared_ep(path, M, ep, n_shared):
-    errs, _ = _run_case(
-        M, 320, 8, 16, dtypes.bf16, True, 1.0, ep, False, n_shared=n_shared
-    )
-    _assert_ok(errs, f"{path} M={M} ep={ep} n_shared={n_shared}")
+@_regression("shared_weight_untouched")
+def test_shared_weight_untouched_by_renorm(case):
+    fails = check_shared_weight_untouched(**case)
+    assert not fails, fails
 
 
-# The shared weight is not renormalized and not scaled by rsf: the kernel
-# writes it after the renorm block, so a routed-weight change must not move it.
-@pytest.mark.parametrize("need_renorm,rsf", [(True, 1.0), (True, 2.5), (False, 2.5)])
-@pytest.mark.parametrize("shared_w", [1.0, 0.4])
-def test_shared_weight_untouched_by_renorm(need_renorm, rsf, shared_w):
-    M, E, topk, n_shared = 64, 320, 8, 1
-    errs, (_g, _b, _h, _ref, got, _m) = _run_case(
-        M,
-        E,
-        topk,
-        16,
-        dtypes.bf16,
-        need_renorm,
-        rsf,
-        None,
-        False,
-        n_shared=n_shared,
-        shared_w=shared_w,
-    )
-    _assert_ok(errs, f"renorm={need_renorm} rsf={rsf} w={shared_w}")
-    tail = got["tw"][:, topk:]
-    assert torch.allclose(tail, torch.full_like(tail, shared_w)), tail
+@_regression("shared_no_double_count")
+def test_shared_no_double_count(case):
+    fails = check_shared_no_double_count(**case)
+    assert not fails, fails
 
 
-# The property the round-robin exists for: summed over every rank, each token
-# contributes exactly one row per shared expert. Anything else means the
-# post-MoE all-reduce double-counts (or drops) the shared output.
-# M=3 leaves the high ranks owning nothing, M=33 leaves a ragged tail; M=128
-# is divisible by every ep_size here and so exercises neither.
-@pytest.mark.parametrize("M", [3, 33, 128])
-@pytest.mark.parametrize("ep_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("n_shared", [1])
-def test_shared_no_double_count(ep_size, n_shared, M):
-    E, topk, unit_size = 320, 8, 16
-    g, b, h = _inputs(M, E, dtypes.bf16, 0)
-    counts = torch.zeros(M, n_shared, dtype=torch.int64, device="cpu")
-    for ep_rank in range(ep_size):
-        mask = _make_mask(E, ep_rank, ep_size, n_shared=n_shared)
-        ref = _run_stock(
-            g,
-            b,
-            h,
-            M,
-            E,
-            topk,
-            unit_size,
-            True,
-            1.0,
-            mask,
-            n_shared,
-            1.0,
-            ep_rank,
-            ep_size,
-        )
-        got = _alloc_poisoned(ref, M, topk + n_shared, ep_rank)
-        _call_fused(
-            g,
-            b,
-            h,
-            got,
-            E,
-            topk,
-            unit_size,
-            True,
-            1.0,
-            mask,
-            None,
-            n_shared,
-            1.0,
-            ep_rank,
-            ep_size,
-        )
-        torch.cuda.synchronize()
-        tail = got["ti"][:, topk:]
-        # Every emitted id is either this rank's owned shared slot or the
-        # sentinel; nothing else is a legal value for the shared lanes.
-        want = E + torch.arange(n_shared, device=tail.device).view(1, -1)
-        assert bool(((tail == want) | (tail == E + n_shared)).all()), tail
-        counts += (tail == want).to(torch.int64).cpu()
-    assert bool((counts == 1).all()), (
-        f"ep_size={ep_size} n_shared={n_shared}: shared rows per token "
-        f"min={int(counts.min())} max={int(counts.max())}, expected exactly 1"
-    )
+@_regression("nshared_zero_unchanged")
+def test_nshared_zero_unchanged(case):
+    fails = check_nshared_zero_unchanged(**case)
+    assert not fails, fails
 
 
-# n_shared == 0 must reach the same instantiation as before the feature
-# existed: the shared lanes fold out and nothing about the output moves.
-@pytest.mark.parametrize("ep", [None, (2, 4, True)])
-@pytest.mark.parametrize("M", [1, 64, 128])
-def test_nshared_zero_unchanged(M, ep):
-    E, topk, unit_size = 320, 8, 16
-    mask = None if ep is None else _make_mask(E, ep[0], ep[1], vllm_shape=ep[2])
-    g, b, h = _inputs(M, E, dtypes.bf16, M)
-    ref = _run_stock(g, b, h, M, E, topk, unit_size, True, 1.0, mask)
-    keys = ("ti", "tw", "sids", "sw", "seids", "nv", "o4", "osc")
-    outs = []
-    # Defaulted vs explicitly-zero shared args, and under ep_size 1 either way.
-    for kwargs in ({}, {"n_shared": 0, "shared_w": 1.0, "ep_rank": 0, "ep_size": 1}):
-        got = _alloc_poisoned(ref, M, topk, M)
-        _call_fused(g, b, h, got, E, topk, unit_size, True, 1.0, mask, None, **kwargs)
-        torch.cuda.synchronize()
-        outs.append({k: got[k].clone() for k in keys})
-    diff = [k for k in keys if not torch.equal(outs[0][k], outs[1][k])]
-    assert not diff, f"M={M} ep={ep}: explicit zero-shared args changed {diff}"
-    _assert_ok(_compare(ref, outs[0], M, topk, unit_size), f"M={M} ep={ep}")
-
-
-@pytest.mark.parametrize("unit_size", [16, 32, 128])
-@pytest.mark.parametrize("M", [1, 23, 64, 128])
-def test_shared_tail_fill_exact(path, M, unit_size):
-    topk, n_shared = 8, 1
-    _, (_g, _b, _h, _ref, got, _m) = _run_case(
-        M, 320, topk, unit_size, dtypes.bf16, True, 1.0, None, False, n_shared=n_shared
-    )
-    ctx = f"{path} M={M} u={unit_size} n_shared={n_shared}"
-    assert not _tail_errs(got, M, topk + n_shared, unit_size, ctx)
+@_regression("shared_tail_fill")
+def test_shared_tail_fill_exact(case):
+    fails = check_shared_tail_fill(**case)
+    assert not fails, fails
 
 
 # Phase 1 places the shared rows on the lanes just past topk, inside the one
@@ -1618,7 +1764,7 @@ def test_cfg_topk_matches_stock(ep, n_shared):
     assert _cfg_topk(topk, n_shared, mask) == stock_width
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="config input of test",
@@ -1710,6 +1856,17 @@ if __name__ == "__main__":
     ]
     sections["options"] = pd.DataFrame(df)
 
+    # Fixed inputs the sweep cannot produce: degenerate numerics, the public
+    # buffer sizing, CUDA-graph replay and fused shared experts. Same checks
+    # and cases as the pytest wrappers, independent of -m/-u/-ek.
+    sections["regressions"] = pd.DataFrame(
+        [
+            bench_regression(name, case)
+            for name, (_check, cases) in REGRESSIONS.items()
+            for case in cases
+        ]
+    )
+
     failed = []
     for name, frame in sections.items():
         aiter.logger.info(
@@ -1748,3 +1905,7 @@ if __name__ == "__main__":
         )
         sys.exit(1)
     print("All fused_moe_router tests passed!")
+
+
+if __name__ == "__main__":
+    main()

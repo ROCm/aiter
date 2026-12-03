@@ -929,6 +929,18 @@ void fused_moe_router_impl(aiter_tensor_t& gating,
         moe_buf_ptr   = typed_ptr<opus::bf16_t>(*moe_buf, AITER_DTYPE_bf16, "moe_buf");
         moe_buf_elems = (int)moe_buf->numel();
     }
+    // The kernel indexes gating at token * num_experts and reads bias[e], so a
+    // narrower gating row or a short bias is an out-of-bounds read.
+    AITER_CHECK(gating.dim() == 2 && hidden.dim() == 2 && bias.dim() == 1,
+                "fused_moe_router_impl: need 2-D gating and hidden and a 1-D bias, got "
+                "gating ", gating.dim(), "-D, hidden ", hidden.dim(), "-D, bias ",
+                bias.dim(), "-D");
+    AITER_CHECK(num_experts > 0 && gating.size(1) == num_experts,
+                "fused_moe_router_impl: gating has ", gating.size(1),
+                " columns but num_experts=", num_experts);
+    AITER_CHECK((int64_t)bias.numel() >= num_experts,
+                "fused_moe_router_impl: bias has ", bias.numel(),
+                " elements, need num_experts=", num_experts);
     const int M    = gating.size(0);
     const int E    = num_experts;
     const int cols = hidden.size(1);
