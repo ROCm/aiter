@@ -7,8 +7,8 @@ _KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
 
 def _probe_kfd_arch():
     # KFD sysfs gives the arch without starting HIP, so the process can still
-    # fork. Use it only when all GPUs have one arch, because then the device
-    # order and the visible devices do not change the result.
+    # fork. Use it only when all readable GPUs have one arch, because then the
+    # device order and the visible devices do not change the result.
     if os.environ.get("TRITON_OVERRIDE_ARCH") or os.environ.get(
         "HSA_OVERRIDE_GFX_VERSION"
     ):
@@ -16,8 +16,13 @@ def _probe_kfd_arch():
     archs = set()
     try:
         for node in os.listdir(_KFD_NODES):
-            with open(os.path.join(_KFD_NODES, node, "properties")) as f:
-                props = dict(line.split() for line in f if line.strip())
+            try:
+                with open(os.path.join(_KFD_NODES, node, "properties")) as f:
+                    props = dict(line.split() for line in f if line.strip())
+            except PermissionError:
+                # KFD hides GPUs outside the device cgroup, for example in
+                # a container that gets only some /dev/dri render nodes.
+                continue
             ver = int(props.get("gfx_target_version", 0))
             if ver:
                 archs.add(f"gfx{ver // 10000}{ver // 100 % 100}{ver % 100:x}")
