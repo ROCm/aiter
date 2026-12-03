@@ -9,6 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+import flydsl.compiler as flyc
 import torch
 import torch.distributed as dist
 
@@ -661,6 +662,22 @@ def preload_launcher(launch, *args) -> None:
         artifact._get_func_exe()
 
 
+def load_launcher(launch, *args):
+    """Compile *launch* for *args* and load it onto the current device without
+    launching it, and return the ``CompiledFunction`` of that compile.
+
+    As ``preload_launcher``, for a caller that goes on to ask about the binary
+    it just compiled (``max_blocks_per_cu()``). The handle is the one this
+    compile resolved to under the caller's compile hints, whether it was built
+    now or was already cached.
+    """
+    compiled = flyc.compile(launch, *args, compile_only=True)
+    for artifact in _launch_artifacts(launch):
+        # Builds the ExecutionEngine, which loads the module, on first use.
+        artifact._get_func_exe()
+    return compiled
+
+
 def launcher_loaded(launch) -> bool:
     """Whether every compiled artifact of *launch* is loaded, so that its
     next launch does no JIT and no module load. False if none is compiled."""
@@ -767,31 +784,30 @@ def resident_waves_per_eu(*, grid: int, block: int, cu_count: int) -> int:
     return -(-(wgs_per_cu * -(-int(block) // WAVE)) // 4)
 
 
-def grid_is_resident(artifacts, *, grid: int, cu_count: int) -> bool:
-    """Whether *grid* workgroups of every loaded artifact fit on *cu_count*
+def grid_is_resident(compiled, *, grid: int, cu_count: int) -> bool:
+    """Whether *grid* workgroups of the kernel *compiled* fit on *cu_count*
     CUs at once. HIP answers for the compiled kernel (registers and LDS)."""
-    return all(int(grid) <= a.max_blocks_per_cu() * int(cu_count) for a in artifacts)
+    return int(grid) <= compiled.max_blocks_per_cu() * int(cu_count)
 
 
 def check_resident_grid(
-    launch, *, grid: int, cu_count: int, owner: str, artifacts=None
+    launch, compiled, *, grid: int, cu_count: int, owner: str
 ) -> None:
-    """Raise unless *grid* workgroups of the loaded *launch* (or of
-    *artifacts*, some of its artifacts) fit on *cu_count* CUs at once.
+    """Raise unless *grid* workgroups of *compiled*, a compile of *launch*
+    (``load_launcher``), fit on *cu_count* CUs at once.
 
     A persistent kernel with workgroups that cannot be resident waits on
     them forever: this turns that hang into an error before the first
-    launch. *launch* must be loaded (``preload_launcher``).
+    launch.
     """
-    for artifact in _launch_artifacts(launch) if artifacts is None else artifacts:
-        per_cu = artifact.max_blocks_per_cu()
-        if int(grid) > per_cu * int(cu_count):
-            raise RuntimeError(
-                f"{owner}: {kernel_symbol(launch)} launches {grid} persistent "
-                f"workgroups, but only {per_cu} per CU ({per_cu * cu_count} on "
-                f"{cu_count} CUs) fit at once, so the launch would hang; lower "
-                "the rung's grid_cap or block"
-            )
+    per_cu = compiled.max_blocks_per_cu()
+    if int(grid) > per_cu * int(cu_count):
+        raise RuntimeError(
+            f"{owner}: {kernel_symbol(launch)} launches {grid} persistent "
+            f"workgroups, but only {per_cu} per CU ({per_cu * cu_count} on "
+            f"{cu_count} CUs) fit at once, so the launch would hang; lower "
+            "the rung's grid_cap or block"
+        )
 
 
 def check_build_outside_capture(*, owner: str, hidden: int) -> None:

@@ -78,7 +78,6 @@ from .allreduce_policy import (
 )
 from .comm_collectives_host_shared import (
     _cuda_index,
-    _launch_artifacts,
     _StEngine,
     _validate_ipc_process_group,
     check_build_outside_capture,
@@ -90,8 +89,8 @@ from .comm_collectives_host_shared import (
     clamp_grid_cap,
     grid_is_resident,
     kernel_symbol,
+    load_launcher,
     payload_probes,
-    preload_launcher,
     probe_peer_topology,
     require_arch,
     resident_waves_per_eu,
@@ -889,26 +888,24 @@ class FlyQuickAllReduce:
         """
         if eng.compile_hints is not None:
             return eng.compile_hints
-        preload_launcher(eng.launch, *args)
-        plain = _launch_artifacts(eng.launch)
+        compiled = load_launcher(eng.launch, *args)
         hints = {}
-        if not grid_is_resident(plain, grid=eng.grid, cu_count=self._cu_count):
+        if not grid_is_resident(compiled, grid=eng.grid, cu_count=self._cu_count):
             hints = {
                 "waves_per_eu": resident_waves_per_eu(
                     grid=eng.grid, block=eng.block, cu_count=self._cu_count
                 )
             }
+            # The handle is the binary this compile resolved to, so the check
+            # holds even when the hinted compile is served from a cache.
             with CompilationContext.compile_hints(hints):
-                preload_launcher(eng.launch, *args)
-            seen = {id(a) for a in plain}
+                compiled = load_launcher(eng.launch, *args)
             check_resident_grid(
                 eng.launch,
+                compiled,
                 grid=eng.grid,
                 cu_count=self._cu_count,
                 owner="FlyQuickAllReduce",
-                artifacts=[
-                    a for a in _launch_artifacts(eng.launch) if id(a) not in seen
-                ],
             )
             logger.info(
                 "FlyQuickAllReduce: %s does not fit %d persistent workgroups on "
@@ -1819,9 +1816,9 @@ class FlyQuickAllReduceRMSNorm:
         """
         if eng.compile_hints is not None:
             return
-        preload_launcher(eng.launch, *args)
         check_resident_grid(
             eng.launch,
+            load_launcher(eng.launch, *args),
             grid=eng.grid,
             cu_count=self._cu_count,
             owner="FlyQuickAllReduceRMSNorm",

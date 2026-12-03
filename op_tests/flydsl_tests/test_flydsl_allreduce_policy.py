@@ -1846,11 +1846,10 @@ def test_resident_waves_per_eu(grid, block, cu_count, want):
 def test_check_resident_grid_raises_on_a_grid_that_cannot_be_resident():
     """A persistent grid larger than the compiled kernel's occupancy would
     hang; the check raises before the first launch instead."""
-    artifact = SimpleNamespace(max_blocks_per_cu=lambda: 2)
-    with mock.patch.object(H, "_launch_artifacts", return_value=[artifact]):
-        H.check_resident_grid(object(), grid=256, cu_count=128, owner="t")
-        with pytest.raises(RuntimeError, match="would hang"):
-            H.check_resident_grid(object(), grid=257, cu_count=128, owner="t")
+    compiled = SimpleNamespace(max_blocks_per_cu=lambda: 2)
+    H.check_resident_grid(object(), compiled, grid=256, cu_count=128, owner="t")
+    with pytest.raises(RuntimeError, match="would hang"):
+        H.check_resident_grid(object(), compiled, grid=257, cu_count=128, owner="t")
 
 
 @pytest.mark.parametrize(
@@ -1860,50 +1859,42 @@ def test_check_resident_grid_raises_on_a_grid_that_cannot_be_resident():
         (2, 2, {}),
         # Does not fit: compiled again under the grid's waves-per-EU floor.
         (1, 2, {"waves_per_eu": 4}),
-        # Not even the floor fits: raise instead of hanging.
+        # Not even the floor fits: raise instead of hanging. This is also what
+        # a hinted compile served by the unhinted binary's cache entry returns.
         (1, 1, None),
     ],
 )
 def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
     plain_per_cu, hinted_per_cu, want
 ):
-    """``FlyQuickAllReduce._load_checked`` keeps a binary that fits its
-    persistent grid, and recompiles one that does not under the
-    ``waves_per_eu`` floor of the grid (``resident_waves_per_eu``)."""
+    """``FlyQuickAllReduce`` keeps a binary that fits its persistent grid, and
+    recompiles one that does not under the ``waves_per_eu`` floor of the grid
+    (``resident_waves_per_eu``). Each decision is taken on the handle that
+    compile returned."""
     from flydsl.compiler.kernel_function import CompilationContext
 
     from aiter.ops.flydsl import quick_allreduce as QA
 
-    launch = SimpleNamespace(_mem_cache={})
-
-    def preload(launch, *args):
-        # One artifact per distinct set of compile hints, as FlyDSL keys it.
-        hints = CompilationContext.get_compile_hints()
-        per_cu = hinted_per_cu if hints.get("waves_per_eu") else plain_per_cu
-        key = tuple(sorted(hints.items()))
-        launch._mem_cache.setdefault(
-            key, SimpleNamespace(max_blocks_per_cu=lambda: per_cu)
-        )
+    def load(launch, *args):
+        hinted = CompilationContext.get_compile_hints().get("waves_per_eu")
+        per_cu = hinted_per_cu if hinted else plain_per_cu
+        return SimpleNamespace(max_blocks_per_cu=lambda: per_cu)
 
     # The shipped PCIe TP8 hier rung: 256 b512 workgroups on 128 CUs.
-    eng = SimpleNamespace(launch=launch, grid=256, block=512, compile_hints=None)
+    eng = SimpleNamespace(launch=object(), grid=256, block=512, compile_hints=None)
     host = SimpleNamespace(_cu_count=128)
-    with mock.patch.object(QA, "preload_launcher", side_effect=preload) as loads:
+    with mock.patch.object(QA, "load_launcher", side_effect=load) as loads:
         if want is None:
             with pytest.raises(RuntimeError, match="would hang"):
                 QA.FlyQuickAllReduce._load_checked(host, eng, ())
             return
         assert QA.FlyQuickAllReduce._load_checked(host, eng, ()) == want
-        assert eng.compile_hints == want
-        assert len(launch._mem_cache) == (1 if not want else 2)
+        assert loads.call_count == (1 if not want else 2)
         # A second load, e.g. a first call inside a HIP graph capture after
         # ``preload``, reuses the decision: no compile, no module load and no
         # occupancy query, which capture forbids.
-        n = loads.call_count
-        for artifact in launch._mem_cache.values():
-            artifact.max_blocks_per_cu = mock.Mock(side_effect=AssertionError)
         assert QA.FlyQuickAllReduce._load_checked(host, eng, ()) == want
-        assert loads.call_count == n
+        assert loads.call_count == (1 if not want else 2)
 
 
 @pytest.mark.parametrize(
