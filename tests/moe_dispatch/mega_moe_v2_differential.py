@@ -19,7 +19,10 @@ reported). Errors must match. Engine cases run `MegaMoEV2Template` through `MoeE
 for two layers against one routed instance driven as its callers drive it
 (`bind_weights`, then `forward` with `max_tokens` = the bucket's padded count, the shared
 route for a fused shared expert): the same route and the same outputs. Memory cases
-check that `engine.memory()` is what `engine.prepare()` allocates, to the byte.
+check that `engine.memory()` is what `engine.prepare()` allocates, to the byte. EP + DP
+cases run one engine through vLLM's DP steps (padded decode, uneven prefill, idle
+ranks' dummy batches), captured forwards, a plan disagreement and the output's
+lifetime.
 """
 
 import contextlib
@@ -40,7 +43,12 @@ SEED = 123
 # "forward", "prequant" (`forward_prequant` of the instance's own quant), "graph"
 # (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
 # engine's memory() against what its prepare allocated; options: the template's
-# arguments, "capacity" its max_tokens_per_rank). Hook and engine options: "max"
+# arguments, "capacity" its max_tokens_per_rank), "disagree" (rank 1's template differs:
+# every rank's prepare() raises PlanDisagreement before any instance is built),
+# "lifetime" (a result written to out= survives the next forward; one without out= is
+# the view the next forward overwrites). Engine options: "graph" (each forward captured
+# and replayed, legacy's too), "staged" (a routed=False engine, against the staged
+# instance). Hook and engine options: "max"
 # (max_tokens: a count, or "agreed" for the largest rank's), "mask" (the last `mask` rows
 # of each rank routed to -1, mask_invalid_slots=True), "full" (slice_output=False),
 # "stream" (a side stream), "shared_in" (the V4.1-Flash shared expert), "env"
@@ -48,6 +56,26 @@ SEED = 123
 UNEVEN = (0, 1, 5, 128, 17, 64, 3, 100)
 UNEVEN_COMPACT = (0, 1, 300, 1024, 17, 640, 3, 999)
 UNEVEN_SMALL = (512, 190, 0, 256, 33, 5, 0, 459)
+# vLLM's EP + DP steps on one engine: padded decode, uneven prefill, idle ranks' dummy
+# batches (0 or 1 token) beside a busy rank or alone, and a rank at the capacity. On the
+# routed engine every step above 512 rows takes the large-input route, so the routed
+# steps also stay at or below it ("engine DP steps").
+DP_STEPS = (
+    64,
+    (1000, 300, 0, 300, 280, 0, 310, 1),
+    (100, 1, 0, 1, 0, 1, 0, 1),
+    (1, 0, 0, 0, 1, 0, 0, 0),
+    (0, 0, 0, 0, 0, 0, 0, 1024),
+    128,
+)
+DP_STEPS_SMALL = (
+    64,
+    (500, 300, 0, 300, 280, 0, 310, 1),
+    (100, 1, 0, 1, 0, 1, 0, 1),
+    (1, 0, 0, 0, 1, 0, 0, 0),
+    (0, 0, 0, 0, 0, 0, 0, 512),
+    128,
+)
 CASES = {
     "fixed M=1": ("fixed", 1, "forward", {}),
     "fixed M=7": ("fixed", 7, "forward", {}),
@@ -148,6 +176,26 @@ CASES = {
         "engine",
         {"shared_in": True},
     ),
+    "engine DP steps": ("routed", DP_STEPS_SMALL, "engine", {}),
+    "engine DP steps with large-input steps": ("routed", DP_STEPS, "engine", {}),
+    "engine staged DP steps": ("routed", DP_STEPS, "engine", {"staged": True}),
+    "engine graph M=1, 16, 128": ("routed", (1, 16, 128), "engine", {"graph": True}),
+    "engine graph M=256, 512": ("routed", (256, 512), "engine", {"graph": True}),
+    "engine graph M=600, 1024 (large)": (
+        "routed",
+        (600, 1024),
+        "engine",
+        {"graph": True},
+    ),
+    "engine staged graph M=256, 1024": (
+        "routed",
+        (256, 1024),
+        "engine",
+        {"graph": True, "staged": True},
+    ),
+    "engine shared graph M=64": ("shared", (64,), "engine", {"graph": True}),
+    "engine plan disagreement": ("routed", None, "disagree", {}),
+    "engine output lifetime": ("routed", 100, "lifetime", {}),
     "memory routed 1024": ("routed", None, "memory", {}),
     "memory staged 1024": ("routed", None, "memory", {"routed": False}),
     "memory fixed-slot 128": ("routed", None, "memory", {"capacity": 128}),
@@ -239,6 +287,17 @@ class _Session:
     capture_stream: object = None  # one for every capture: launches name their stream
     graph_pool: object = None  # and one pool: launches name what a capture allocates
     pool_holder: object = None  # a graph that keeps the pool's memory between captures
+
+
+# The layer each instance (and an engine's template) is built with; engine cases rebind
+# the instances to it.
+_FIRST_LAYER = {
+    "fixed": "a",
+    "compact": "a",
+    "shared": "shared_a",
+    "routed": "a",
+    "flash": "flash_a",
+}
 
 
 def _net(t, instance):
@@ -527,10 +586,10 @@ def _compare_modes(session, name, fn, graph):
     return f"note: {note}" if note else None
 
 
-def _engine(session, instance, mask=None):
-    key = (instance, mask)
+def _engine(session, instance, mask=None, routed=True):
+    key = (instance, mask, routed)
     if key not in session.engines:
-        engine = _new_engine(session, instance, mask_invalid_slots=mask)
+        engine = _new_engine(session, instance, mask_invalid_slots=mask, routed=routed)
         engine.capture()
         session.engines[key] = engine
     return session.engines[key]
@@ -546,8 +605,7 @@ def _new_engine(session, instance, capacity=1024, **template_args):
 
     net = _net(session.t, instance)
     shared = instance == "shared"
-    layer = {"shared": "shared_a", "flash": "flash_a"}.get(instance, "a")
-    w1, w1_scale, w2, w2_scale = session.layers[layer]
+    w1, w1_scale, w2, w2_scale = session.layers[_FIRST_LAYER[instance]]
     template = MegaMoEV2Template(
         eng.MoeWeights(w1, w2, w1_scale, w2_scale),
         world_size=WORLD,
@@ -579,9 +637,10 @@ def _new_engine(session, instance, capacity=1024, **template_args):
     return engine
 
 
-def _memory_case(session, name, instance, opts):
-    """What `engine.prepare()` allocated (torch's requested bytes; the bytes of every
-    MORI symmetric tensor) against `engine.memory()`, to the byte."""
+@contextlib.contextmanager
+def _allocations():
+    """`{"device", "symmetric", "tensors"}` allocated inside the block: torch's
+    requested bytes, and the bytes and count of MORI symmetric tensors."""
     import torch
 
     from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
@@ -594,24 +653,115 @@ def _memory_case(session, name, instance, opts):
         created.append(tensor.untyped_storage().nbytes())
         return tensor
 
+    result = {}
     torch.cuda.synchronize()
     before = torch.cuda.memory_stats()["requested_bytes.all.current"]
     op.mori_shmem_create_tensor = counted
     try:
-        engine = _new_engine(session, instance, **opts)
+        yield result
     finally:
         op.mori_shmem_create_tensor = create
-    torch.cuda.synchronize()
-    allocated = torch.cuda.memory_stats()["requested_bytes.all.current"] - before
+        torch.cuda.synchronize()
+        after = torch.cuda.memory_stats()["requested_bytes.all.current"]
+        result.update(
+            device=after - before, symmetric=sum(created), tensors=len(created)
+        )
+
+
+def _memory_case(session, name, instance, opts):
+    """What `engine.prepare()` allocated (torch's requested bytes; the bytes of every
+    MORI symmetric tensor) against `engine.memory()`, to the byte."""
+    with _allocations() as allocated:
+        engine = _new_engine(session, instance, **opts)
     need = engine.memory()
     engine.release()
-    if (need.device, need.symmetric) != (allocated, sum(created)):
+    if (need.device, need.symmetric) != (allocated["device"], allocated["symmetric"]):
         return (
             f"{name}: engine.memory() device={need.device} symmetric={need.symmetric}; "
-            f"prepare allocated device={allocated} symmetric={sum(created)} "
-            f"({len(created)} symmetric tensors)"
+            f"prepare allocated device={allocated['device']} "
+            f"symmetric={allocated['symmetric']} ({allocated['tensors']} symmetric "
+            "tensors)"
         )
     return f"note: device={need.device} symmetric={need.symmetric}"
+
+
+def _disagree_case(session, name):
+    import torch.distributed as dist
+
+    from aiter.moev2 import engine as eng
+
+    with _allocations() as allocated:
+        try:
+            mask = True if session.rank == 1 else None
+            _new_engine(session, "routed", mask_invalid_slots=mask)
+            outcome = "prepared"
+        except eng.PlanDisagreement as exc:
+            outcome = f"PlanDisagreement: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            outcome = f"{type(exc).__name__}: {exc}"
+    outcomes = [None] * dist.get_world_size()
+    dist.all_gather_object(outcomes, outcome)
+    wrong = [
+        f"rank {r}: {o[:200]}"
+        for r, o in enumerate(outcomes)
+        if not o.startswith("PlanDisagreement")
+    ]
+    if wrong:
+        return f"{name}: " + "; ".join(wrong)
+    if allocated["symmetric"]:
+        return f"{name}: {allocated['symmetric']} symmetric bytes allocated"
+    return f"note: {outcome[:160]}"
+
+
+def _lifetime_case(session, name, tokens):
+    import torch
+
+    from aiter.moev2 import engine as eng
+
+    try:
+        engine = _engine(session, "routed")
+    except Exception as exc:  # noqa: BLE001
+        return f"{name}: engine: {type(exc).__name__}: {exc}"
+    first = _inputs(session, "routed", tokens, seed=SEED)
+    second = _inputs(session, "routed", tokens, seed=SEED + 1)
+    w1, w1_scale, w2, w2_scale = session.layers["a"]
+    weights = eng.MoeWeights(w1, w2, w1_scale, w2_scale)
+    step = eng.StepInfo(max_tokens_across_ranks=tokens)
+    model_dim = _net(session.t, "routed")["model_dim"]
+
+    def forward(route, out=None):
+        x, w, ids = route
+        return engine.forward(x, ids, w, weights=weights, step=step, out=out)
+
+    def fresh():
+        return torch.empty(
+            tokens, model_dim, dtype=torch.bfloat16, device=session.device
+        )
+
+    out = fresh()
+    kept = forward(first, out=out)
+    torch.cuda.synchronize()
+    want = out.clone()
+    view = forward(second)
+    torch.cuda.synchronize()
+    second_result = view.clone()
+    again = forward(first)
+    torch.cuda.synchronize()
+    if kept is not out or not torch.equal(out, want):
+        return f"{name}: the out= result changed at the next forward"
+    if again.data_ptr() != view.data_ptr():
+        return f"{name}: a result without out= is not the view the next forward writes"
+    if torch.equal(second_result, want):
+        return f"{name}: other inputs gave the same output"
+    rewritten = view.cpu()
+    noise = forward(first, out=fresh()).cpu()
+    try:
+        note = _compare(
+            f"{name} (the view after the next forward)", want.cpu(), noise, rewritten
+        )
+    except AssertionError as exc:
+        return str(exc)
+    return f"note: {note}" if note else None
 
 
 def _engine_case(session, name, instance, counts, opts):
@@ -623,11 +773,12 @@ def _engine_case(session, name, instance, counts, opts):
     shared = instance == "shared"
     epr = _net(session.t, instance)["experts"] // WORLD
     mask = True if opts.get("mask") else None
+    staged = bool(opts.get("staged"))
     try:
-        engine = _engine(session, instance, mask)
+        engine = _engine(session, instance, mask, routed=not staged)
     except Exception as exc:  # noqa: BLE001
         return f"{name}: engine: {type(exc).__name__}: {exc}"
-    ref_instance = session.instances[instance]
+    ref_instance = session.instances["compact" if staged else instance]
     plans = dict(
         line.split(": ", 1) for line in engine.explain().replace(" (captured)", "").splitlines()
     )  # fmt: skip
@@ -678,10 +829,11 @@ def _engine_case(session, name, instance, counts, opts):
             v2 = functools.partial(
                 _engine_forward, engine, eng, layer_weights, route, agreed, side
             )
+            graph = bool(opts.get("graph"))
             _run(session, "off", legacy)
-            ref, _, _ = _run(session, "off", legacy)
-            ref2, _, _ = _run(session, "off", legacy)
-            out, _, _ = _run(session, "off", v2)
+            ref, _, _ = _run(session, "off", legacy, graph)
+            ref2, _, _ = _run(session, "off", legacy, graph)
+            out, _, _ = _run(session, "off", v2, graph)
             label = f"{name} layer {layer} M={local} (agreed {agreed})"
             if isinstance(ref, str) or isinstance(out, str):
                 if ref != out:
@@ -732,8 +884,16 @@ def run_case(session, name):
     instance, tokens, variant, opts = CASES[name]
     if variant == "memory":
         return _memory_case(session, name, instance, opts)
+    if variant == "disagree":
+        return _disagree_case(session, name)
+    if variant == "lifetime":
+        return _lifetime_case(session, name, tokens)
     if variant == "engine":
-        return _engine_case(session, name, instance, tokens, opts)
+        try:
+            return _engine_case(session, name, instance, tokens, opts)
+        finally:
+            for key, mega in session.instances.items():
+                mega.bind_weights(*session.layers[_FIRST_LAYER[key]])
     return _hook_case(session, name, instance, tokens, variant, opts)
 
 
