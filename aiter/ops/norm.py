@@ -158,8 +158,8 @@ def _check_affine(weight: Tensor | None, bias: Tensor | None) -> None:
 
 
 # The FlyDSL kernel takes contiguous [M, N] rows and [N] affine parameters of
-# the input dtype and has no x_bias input, so the rows are prepared as for
-# Triton; a strided or permuted input is copied.
+# the input dtype, so a strided or permuted input is copied. As in the CK
+# kernel, x_bias is its first N elements, added to every row in fp32.
 def _layer_norm_flydsl(
     input: Tensor,
     weight: Tensor | None,
@@ -178,9 +178,11 @@ def _layer_norm_flydsl(
         )
     from .flydsl.layernorm import layernorm_rows
 
-    rows = _triton_rows(input, x_bias).contiguous()
+    rows = _triton_rows(input, None).contiguous()
+    if x_bias is not None:
+        x_bias = x_bias.reshape(-1)[: input.shape[-1]].contiguous()
     out = torch.empty_like(rows)
-    layernorm_rows(out, rows, weight.contiguous(), bias.contiguous(), epsilon)
+    layernorm_rows(out, rows, weight.contiguous(), bias.contiguous(), epsilon, x_bias)
     return _like_input(input, out)
 
 

@@ -5,9 +5,11 @@
 
 LayerNorm(x) = (x - mean) / sqrt(var + eps) * gamma + beta
 
-Copied from FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8,
-unchanged up to v0.5.5); only the imports, ``_ELEM_TYPES`` and the formatting
-differ. Keep it in step with that file rather than editing the kernel here.
+From FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8, unchanged
+up to v0.5.5), with the imports and ``_ELEM_TYPES`` adapted and one addition
+that FlyDSL does not have: ``x_bias``. With ``x_bias=True`` the kernel adds
+the ``[N]`` vector ``XBias`` to every row in fp32 before the statistics, as
+the CK kernel does; with ``x_bias=False`` its code is FlyDSL's.
 
 The kernel takes contiguous ``[M, N]`` rows and contiguous ``[N]`` affine
 parameters as bare pointers, one block per row; ``N``, the dtype and ``eps``
@@ -80,8 +82,14 @@ def _to_elem_vec(dtype_str: str, elem_dtype, use_hw_cvt_bf16: bool, y):
 
 
 def build_layernorm_module(
-    N: int, dtype_str: str, store_stats: bool = False, eps: float = EPS
+    N: int,
+    dtype_str: str,
+    store_stats: bool = False,
+    eps: float = EPS,
+    x_bias: bool = False,
 ):
+    if store_stats and x_bias:
+        raise ValueError("store_stats with x_bias has no launcher")
     arch = get_rocm_arch()
     USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
 
@@ -102,6 +110,7 @@ def build_layernorm_module(
         Output: fx.Pointer,
         Mean: fx.Pointer,
         Rstd: fx.Pointer,
+        XBias: fx.Pointer,
     ):
         bid = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -123,6 +132,8 @@ def build_layernorm_module(
         Input_buf = fx.rocdl.make_buffer_tensor((Input + row_offset).view(row_layout))
         Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma.view(row_layout))
         Beta_buf = fx.rocdl.make_buffer_tensor(Beta.view(row_layout))
+        if const_expr(x_bias):
+            XBias_buf = fx.rocdl.make_buffer_tensor(XBias.view(row_layout))
         Output_buf = fx.rocdl.make_buffer_tensor((Output + row_offset).view(row_layout))
 
         if const_expr(store_stats):
@@ -163,6 +174,8 @@ def build_layernorm_module(
             out_div = fx.logical_divide(Output_buf, fx.make_layout(VEC_WIDTH, 1))
             gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(VEC_WIDTH, 1))
             beta_div = fx.logical_divide(Beta_buf, fx.make_layout(VEC_WIDTH, 1))
+            if const_expr(x_bias):
+                xb_div = fx.logical_divide(XBias_buf, fx.make_layout(VEC_WIDTH, 1))
 
             copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
 
@@ -174,6 +187,10 @@ def build_layernorm_module(
                 vec = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, in_div, idx_safe)
                 in_local.append(vec)
                 x = vec.to(fx.Float32)
+                if const_expr(x_bias):
+                    x = x + _load_vec(
+                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
+                    ).to(fx.Float32)
 
                 x2 = x * x
                 red = x.reduce(ReductionOp.ADD, fastmath=fm_fast)
@@ -200,6 +217,12 @@ def build_layernorm_module(
                         fx.Float32
                     )
                     x = in_local[tile_i].to(fx.Float32)
+                    if const_expr(x_bias):
+                        # Loaded again rather than kept: the cached input
+                        # stays one 128-bit vector per tile.
+                        x = x + _load_vec(
+                            copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx
+                        ).to(fx.Float32)
                     y = (x - mean) * rstd
                     y = y * g + b
                     out_e = _to_elem_vec(
@@ -222,6 +245,9 @@ def build_layernorm_module(
                 idx_safe = is_valid.select(idx, 0)
                 x_e = Input_buf[idx_safe]
                 x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
+                if const_expr(x_bias):
+                    xb_e = XBias_buf[idx_safe]
+                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
                 x2 = x * x
                 x_safe = is_valid.select(x, c_zero_f)
                 x2_safe = is_valid.select(x2, c_zero_f)
@@ -246,6 +272,9 @@ def build_layernorm_module(
                     x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
                     g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
                     b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
+                    if const_expr(x_bias):
+                        xb_e = XBias_buf[idx]
+                        x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
                     diff = x - mean
                     norm = diff * rstd
                     scaled = norm * g
@@ -267,7 +296,7 @@ def build_layernorm_module(
             m_in: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
-            launcher = layernorm_kernel(Input, Gamma, Beta, Output, Mean, Rstd)
+            launcher = layernorm_kernel(Input, Gamma, Beta, Output, Mean, Rstd, Gamma)
             launcher.launch(
                 grid=(m_in, 1, 1),
                 block=(BLOCK_THREADS, 1, 1),
@@ -275,6 +304,27 @@ def build_layernorm_module(
             )
 
         return launch_layernorm
+
+    if x_bias:
+
+        @flyc.jit
+        def launch_layernorm_x_bias(
+            Input: fx.Pointer,
+            Gamma: fx.Pointer,
+            Beta: fx.Pointer,
+            Output: fx.Pointer,
+            XBias: fx.Pointer,
+            m_in: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            launcher = layernorm_kernel(Input, Gamma, Beta, Output, Gamma, Gamma, XBias)
+            launcher.launch(
+                grid=(m_in, 1, 1),
+                block=(BLOCK_THREADS, 1, 1),
+                stream=stream,
+            )
+
+        return launch_layernorm_x_bias
 
     @flyc.jit
     def launch_layernorm(
@@ -285,7 +335,7 @@ def build_layernorm_module(
         m_in: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        launcher = layernorm_kernel(Input, Gamma, Beta, Output, Gamma, Gamma)
+        launcher = layernorm_kernel(Input, Gamma, Beta, Output, Gamma, Gamma, Gamma)
         launcher.launch(
             grid=(m_in, 1, 1),
             block=(BLOCK_THREADS, 1, 1),
