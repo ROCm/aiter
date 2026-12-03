@@ -77,7 +77,7 @@ def test_muse_residual_gate(batch, weighted_post):
     flops = batch * _HIDDEN * (10 + int(weighted_post))
     result = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
-        (residual, normalized), us = run_perftest(fn)
+        (residual, normalized), us = run_perftest(fn, use_cuda_event=True)
         errors = [
             checkAllclose(expect.float(), actual.float(), rtol=2e-2, atol=3.2e-2)
             for expect, actual in ((expect_res, residual), (expect_norm, normalized))
