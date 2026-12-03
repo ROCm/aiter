@@ -14,12 +14,18 @@ serves that layer with its Triton ``fused_moe``; the FlyDSL two-stage
 Vendored from FlyDSL PR #1532 (head ``6205b9df``, ``kernels/moe/moe_2stage_a16wmix``
 at ``6205b9df9c7ba86d09679032531658b4dcc6b8cb``); that commit is not in
 ROCm/FlyDSL yet. The copy keeps the Apache-2.0 headers: the four vendored files
-are 2,955 lines (``fp8_b32.py`` 331, ``gemm1.py`` 804, ``gemm2.py`` 689 and
-``utils.py`` 1,131), plus this 33-line ``__init__.py``. The source tree's four
+were 2,955 lines as vendored (``fp8_b32.py`` 331, ``gemm1.py`` 804, ``gemm2.py``
+689 and ``utils.py`` 1,131), plus this ``__init__.py``. The source tree's four
 files are 2,723 lines (282/746/656/1,039), so the copy is +232: +226 from the
 import rewrite and black formatting at aiter's line width, +6 from one
 stream-current guard in the launcher; the kernel math is unchanged (the
 model-dim gate is block_m-dependent, line-neutral). Re-sync by diffing.
+
+``decode_fp8_b32.py`` is aiter's own, with no source-tree counterpart: the
+decode kernels ``fp8_b32.py`` launches at ``block_m`` 16 and ``inter_dim <=
+256`` for small batches (``DECODE_MAX_TOKENS``, ``DECODE_MAX_ROUTES_PER_EXPERT``).
+That dispatch (+65 lines) is ``fp8_b32.py``'s only other difference from the
+source; keep both when re-syncing.
 
 Only the fp8 32x32-block path is reachable from
 ``aiter.ops.flydsl.moe_b32.moe_b32_forward``; the other ``w_dtype`` builder

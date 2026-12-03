@@ -54,17 +54,23 @@ def _dequant(q, scale, expert, dtype):
     return blocks.view(rows, cols)
 
 
+def _weights(g, experts, n, k, device):
+    """Uniform weights times a factor in [1/4, 4] per 32x32 block, so that a
+    kernel applying a neighbouring block's scale fails the bound."""
+    w = (torch.rand((experts, n, k), generator=g, device=device) - 0.5) * 0.1
+    blocks = (experts, n // BLOCK, 1, k // BLOCK, 1)
+    factor = torch.exp2(4 * torch.rand(blocks, generator=g, device=device) - 2)
+    w = w.view(experts, n // BLOCK, BLOCK, k // BLOCK, BLOCK) * factor
+    return w.view(experts, n, k)
+
+
 def _inputs(m, d, inter, experts, topk, device="cuda", seed=0):
     g = torch.Generator(device=device).manual_seed(seed)
     x = (torch.rand((m, d), generator=g, device=device, dtype=torch.float32) - 0.5).to(
         torch.bfloat16
     )
-    w1, w1_scale = _quant_weights(
-        (torch.rand((experts, 2 * inter, d), generator=g, device=device) - 0.5) * 0.1
-    )
-    w2, w2_scale = _quant_weights(
-        (torch.rand((experts, d, inter), generator=g, device=device) - 0.5) * 0.1
-    )
+    w1, w1_scale = _quant_weights(_weights(g, experts, 2 * inter, d, device))
+    w2, w2_scale = _quant_weights(_weights(g, experts, d, inter, device))
     logits = torch.rand((m, experts), generator=g, device=device)
     topk_ids = logits.topk(topk, dim=-1).indices.to(torch.int32)
     topk_weights = torch.rand(
@@ -162,6 +168,17 @@ BLOCK_M = 16
         (4, 2560, 96, 512, 10, 16),  # inter < 128 (padded to 128)
         (16, 2560, 256, 512, 10, 32),  # block_m 32, main-only 64-column tile
         (16, 2560, 512, 512, 10, 64),  # inter 512, block_m 64
+        (1, 2560, 160, 512, 10, 16),  # decode kernels, one token
+        (64, 2560, 160, 512, 10, 16),  # decode kernels, largest batch
+        (65, 2560, 160, 512, 10, 16),  # past the decode kernels: 32-column tiles
+        (8, 2560, 256, 512, 10, 16),  # decode kernels, largest inter dim
+        (4, 2560, 288, 512, 10, 16),  # inter > 256: 16-column tile
+        (24, 2560, 288, 512, 10, 16),  # inter > 256: 32-column tiles
+        (16, 2560, 160, 32, 8, 16),  # decode, 4 routes an expert
+        (64, 2560, 160, 32, 8, 16),  # 16 routes an expert: 32-column tiles
+        (64, 4096, 192, 128, 8, 16),  # decode, blocks of 1-4 and of 5-16 rows
+        (1, 512, 32, 3, 2, 16),  # decode, one K chunk a wave
+        (8, 8192, 64, 128, 4, 16),  # decode, K loop
     ],
 )
 def test_layer_matches_reference(m, d, inter, experts, topk, block_m):
@@ -202,6 +219,58 @@ def test_graph_capture(block_m):
     assert torch.equal(out, eager) or (
         (out - eager).abs().max().item() <= 1e-2
     ), f"graph replay differs from eager by {(out - eager).abs().max().item()}"
+    ref, spread = _reference(*args, spread=True)
+    _check(out, ref, spread)
+
+
+@pytest.mark.parametrize("d", [2560, 8192])
+def test_decode_full_blocks(d):
+    """Every token routes to experts 0-3 of 16: four full 16-row blocks
+    (stage 1 reads the tokens into registers), the K loop at d=8192."""
+    torch.manual_seed(0)
+    x, w1, w1_scale, w2, w2_scale, _, topk_weights = _inputs(16, d, 64, 16, 4)
+    topk_ids = torch.arange(4, dtype=torch.int32, device="cuda").repeat(16, 1)
+    args = (x, w1, w1_scale, w2, w2_scale, topk_ids, topk_weights)
+    out = _run(*args)
+    ref, spread = _reference(*args, spread=True)
+    _check(out, ref, spread)
+
+
+@pytest.mark.parametrize("m", [4, 64])
+def test_graph_replay_new_inputs(m):
+    """A captured layer sorts the routes it is replayed with: new tokens and
+    routes copied into the captured buffers give the new layer."""
+    torch.manual_seed(0)
+    args = list(_inputs(m, 2560, 160, 512, 10))
+    out = torch.empty((m, 2560), dtype=torch.bfloat16, device="cuda")
+    _run(*args, out=out)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _run(*args, out=out)
+    new = _inputs(m, 2560, 160, 512, 10, seed=1)
+    for i in (0, 5, 6):  # x, topk_ids, topk_weights
+        args[i].copy_(new[i])
+    out.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    ref, spread = _reference(*args, spread=True)
+    _check(out, ref, spread)
+
+
+def test_unwritten_scratch_is_not_read():
+    """The intermediate comes from the caching allocator unfilled: blocks it
+    may reuse are NaN-filled first, so any element read before it is written
+    turns the output NaN."""
+    torch.manual_seed(0)
+    args = _inputs(16, 2560, 160, 512, 10)
+    poison = [
+        torch.full((16 * 10, 160), float("nan"), dtype=torch.bfloat16, device="cuda")
+        for _ in range(16)
+    ]
+    del poison
+    out = torch.full((16, 2560), float("nan"), dtype=torch.bfloat16, device="cuda")
+    _run(*args, out=out)
     ref, spread = _reference(*args, spread=True)
     _check(out, ref, spread)
 

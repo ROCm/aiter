@@ -14,9 +14,10 @@ layer over sorted routes on the a16wmix pipeline, its weights upconverted in the
 2. stage 2 (``compile_gemm2_a16w4_port(w_dtype="fp8")``): ``sum_route w * (h W2^T)`` with bf16 atomics into a zeroed
    output, W2's rows read to their real length.
 
-The tilings are picked from the routing block size (``block_m``) and the layer's dims; the only token-count gate is a
-16-column stage-1 tile for batches of at most four tokens at ``block_m`` 16. ``compile_moe_fp8_b32``'s docstring
-states them.
+The tilings are picked from the routing block size (``block_m``) and the layer's dims; the token-count gates are the
+decode kernels (``decode_fp8_b32.py``) for small batches at ``block_m`` 16 and ``inter_dim <= 256``, and otherwise a
+16-column stage-1 tile for batches of at most four tokens at ``block_m`` 16. ``compile_moe_fp8_b32``'s docstring states
+them.
 """
 
 import functools
@@ -25,6 +26,11 @@ import torch
 
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from .decode_fp8_b32 import (
+    DECODE_MAX_INTER,
+    compile_decode_gemm1_fp8_b32,
+    compile_decode_gemm2_fp8_b32,
+)
 from .gemm1 import compile_gemm1_a16w4_port, gemm1_a16w4_grid
 from .gemm2 import compile_gemm2_a16w4_port, gemm2_a16w4_grid
 from .utils import a16wmix_resolve_arch
@@ -36,6 +42,12 @@ STAGE2_TILE_K = 128
 #: leaves the SMs underfed: 16 gate/up columns a block with four K-waves, i.e. 2x the CTAs at half the weight rows each.
 SMALL_TILE_N = 16
 SMALL_K_WAVE = 4
+
+#: The decode kernels run at ``block_m`` 16 for at most this many tokens and at most this many routes per expert on
+#: average. They are built for routed blocks of up to four rows: at 16 routes an expert (E=32, top-8, 64 tokens) they
+#: take 1.10-1.16x the time of the tiles below.
+DECODE_MAX_TOKENS = 64
+DECODE_MAX_ROUTES_PER_EXPERT = 4
 
 
 def padded_inter(inter_dim):
@@ -74,7 +86,11 @@ def compile_moe_fp8_b32(*, model_dim, inter_dim, experts, topk, block_m):
       intermediate's K padding and the whole output from its own grid, so the layer is two kernel launches instead of
       four; otherwise (``inter_pad == inter_dim``) there is no K padding to zero and one ``out.zero_()`` zeroes the
       output before stage 2;
-    - at ``block_m`` 16, a batch of at most four tokens uses a 16-column, four-K-wave stage-1 tile;
+    - at ``block_m`` 16 with ``inter_dim <= 256``, a batch of at most ``DECODE_MAX_TOKENS`` tokens and at most
+      ``DECODE_MAX_ROUTES_PER_EXPERT`` routes per expert on average runs the decode kernels instead: stage 1 per (routed
+      block, 8 gate + 8 up rows) into a compact ``[tokens * topk, inter_dim]`` intermediate by route, zeroing ``out``
+      from its own grid, and stage 2 per (routed block, 128 output columns);
+    - otherwise at ``block_m`` 16, a batch of at most four tokens uses a 16-column, four-K-wave stage-1 tile;
     - the grids only cover the routes' blocks (``tokens * topk`` is an upper bound on the used blocks), not the whole
       sorted buffer.
 
@@ -83,7 +99,8 @@ def compile_moe_fp8_b32(*, model_dim, inter_dim, experts, topk, block_m):
     ``block_m`` (the kernels run whole blocks only), at most ``sorted_token_ids.numel()`` and
     ``sorted_weights.numel()`` (the per-row buffers the kernels index), and at most
     ``block_m * min(sorted_expert_ids.numel(), tokens * topk)`` (the launch grid covers that many blocks). The sorter
-    writes the used blocks first, as aiter's ``moe_sorting`` does.
+    writes the used blocks first and each block's valid rows before its padding, as aiter's ``moe_sorting`` does.
+    ``out`` must not overlap ``x``: stage 1 zeroes ``out`` while other workgroups read ``x``.
     """
     model_dim, inter_dim, experts, topk, block_m = (
         int(model_dim),
@@ -105,6 +122,15 @@ def compile_moe_fp8_b32(*, model_dim, inter_dim, experts, topk, block_m):
         raise NotImplementedError(f"fp8 32x32-block MoE requires gfx950 (got {arch!r})")
     inter_pad = padded_inter(inter_dim)
     tile_n2 = 128
+
+    decode = block_m == 16 and inter_dim <= DECODE_MAX_INTER
+    if decode:
+        decode_gemm1 = compile_decode_gemm1_fp8_b32(
+            K=model_dim, INTER=inter_dim, TOPK=topk
+        )
+        decode_gemm2 = compile_decode_gemm2_fp8_b32(
+            N_OUT=model_dim, K=inter_dim, TOPK=topk
+        )
 
     # Stage 2 contracts the real inter dim in one K tile at block_m 64 / inter_dim <= 512 (no padded columns to
     # materialise or read). Otherwise it reads the padded row in 256-wide K tiles when inter_pad is a multiple of 256
@@ -272,6 +298,45 @@ def compile_moe_fp8_b32(*, model_dim, inter_dim, experts, topk, block_m):
                 raise ValueError(
                     "sorted_token_ids/sorted_expert_ids must be non-empty for tokens > 0"
                 )
+            if (
+                decode
+                and tokens <= DECODE_MAX_TOKENS
+                and tokens * topk <= DECODE_MAX_ROUTES_PER_EXPERT * experts
+            ):
+                blocks = min(max_m_blocks, tokens * topk)
+                inter = torch.empty(
+                    tokens * topk, inter_dim, dtype=torch.bfloat16, device=x.device
+                )
+                grid1 = blocks * (inter_dim // 8)
+                _run_compiled(
+                    decode_gemm1,
+                    x.data_ptr(),
+                    w1.data_ptr(),
+                    w1_scale.data_ptr(),
+                    sorted_expert_ids.data_ptr(),
+                    num_valid_ids.data_ptr(),
+                    sorted_token_ids.data_ptr(),
+                    tokens,
+                    grid1,
+                    inter.data_ptr(),
+                    out.data_ptr(),
+                    stream,
+                )
+                _run_compiled(
+                    decode_gemm2,
+                    inter.data_ptr(),
+                    w2.data_ptr(),
+                    w2_scale.data_ptr(),
+                    sorted_expert_ids.data_ptr(),
+                    num_valid_ids.data_ptr(),
+                    sorted_token_ids.data_ptr(),
+                    tokens,
+                    sorted_weights.data_ptr(),
+                    out.data_ptr(),
+                    blocks * (model_dim // 128),
+                    stream,
+                )
+                return out
             inter = torch.empty(rows, a2_stride, dtype=torch.bfloat16, device=x.device)
             if not zero_out:
                 out.zero_()
