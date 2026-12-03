@@ -154,7 +154,11 @@ def _permlane_swap(swap_op, x, y):
 
 
 def warp_reduce_strided(value, op, *, stride, width=64):
-    """Reduce *value* over the lanes ``l ^ (k * stride)``. Every lane gets its result."""
+    """Reduce *value* over the lanes ``l ^ (k * stride)``. Every lane gets its result.
+
+    The ``width // stride`` lanes sharing ``l % stride`` are folded together.
+    Distinct ``l % stride`` stay independent.
+    """
     sh = stride
     while sh < width:
         value = _combine(op, value, value.shuffle_xor(sh, width))
@@ -163,7 +167,13 @@ def warp_reduce_strided(value, op, *, stride, width=64):
 
 
 def warp_reduce_scatter_strided(values, op, *, stride):
-    """Strided reduce of ``64 // stride`` batches, with lane ``l`` owning one result."""
+    """Strided reduce of ``64 // stride`` batches, with lane ``l`` owning one result.
+
+    ``values[g]`` is this lane's contribution to batch ``(g, l % stride)``.
+    Lane ``l`` returns the fold over its ``64 // stride`` lane groups of batch
+    ``(l // stride, l % stride)``, so the ``64 // stride`` results come out
+    tile-major across the wave. gfx950 only (``v_permlane{32,16}_swap``), ``stride`` 32 or 16.
+    """
     assert len(values) == 64 // stride, (len(values), stride)
     if stride == 32:
         x, y = _permlane_swap(fx.rocdl.permlane32_swap, values[0], values[1])
