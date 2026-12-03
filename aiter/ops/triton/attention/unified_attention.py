@@ -128,6 +128,15 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
     os.environ.get("AITER_UA2D_FUSED_EPILOGUE_MIN_KV", "16384")
 )
 
+# gfx950 Triton kernels, short queries (speculative-decode verify) over full
+# attention: the 2D grid runs one program per query block and KV head over its
+# sequence's whole context, so a verify batch waits for its longest contexts and
+# reads each context once per query block; past 4 x CUs programs it is still
+# taken. The 3D grid with a fixed split reads each context in this many pieces
+# (the kernel derives the tiles per segment per sequence, so a fixed count is
+# CUDA-graph safe).
+_GFX950_VERIFY_MAX_SEQLEN_Q = 16
+_GFX950_VERIFY_NUM_SEGMENTS = 16
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -398,6 +407,17 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     )
 
 
+def _gfx950_triton_verify_split(params: _UAParams) -> bool:
+    """Short multi-token queries over full attention on the gfx950 Triton
+    kernels take the 3D grid with _GFX950_VERIFY_NUM_SEGMENTS segments."""
+    return (
+        DEVICE_ARCH == "gfx950"
+        and not params.all_decode
+        and 2 <= int(params.max_seqlen_q) <= _GFX950_VERIFY_MAX_SEQLEN_Q
+        and params.sliding_window <= 0
+    )
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise, unless
@@ -453,6 +473,9 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
 
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
+
+    if _gfx950_triton_verify_split(params):
+        return False
 
     gate = params.target_num_prgms
     if DEVICE_ARCH == "gfx1100":
@@ -742,6 +765,8 @@ def unified_attention(
                 for max_fill, min_segments in config["FILL_MIN_SEGMENTS"]:
                     if fill < max_fill:
                         NUM_SEGMENTS = max(NUM_SEGMENTS, min(min_segments, limit))
+        if not use_gluon_3d and _gfx950_triton_verify_split(params):
+            NUM_SEGMENTS = _GFX950_VERIFY_NUM_SEGMENTS
         segm_tiles = None
         if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
