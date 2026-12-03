@@ -9,7 +9,6 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as arith_dialect
 from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr.extern import ffi
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
@@ -133,12 +132,6 @@ _PGL_MSB = (
         (0, 2, 0, 3),
     ),
 )
-
-
-# Region markers of the sandbox LLVM (exact-asm branch): inside, no compiler
-# waits / hazard fixes / MSB switches / reordering; flags = counters to flush.
-_exact_region_begin = ffi("llvm.amdgcn.exact.region.begin", ["int32"], "void")
-_exact_region_end = ffi("llvm.amdgcn.exact.region.end", [], "void")
 
 
 def _pgl_msb_imm(latch):
@@ -2045,6 +2038,9 @@ def launch_gemm_a8w8_256x256(
             """PyGcn ``softpipe_beat`` x 4 per revolution in an exact region: the
             author's waits, barriers and MSB switches in source order, pinned
             registers, and the TDM descriptor advanced in place (K-mux)."""
+            # Needs an LLVM with exact regions (sandbox branch exact-asm).
+            from flydsl.expr.rocdl.exact_region import exact_region
+
             par = wave_c % 2
             lead, foll = ("b", "a") if const_expr(par == 0) else ("a", "b")
             msb = _PGL_MSB[par]
@@ -2342,18 +2338,16 @@ def launch_gemm_a8w8_256x256(
                 if defer == 1:
                     _deferred_slots()
             if n_full > 0:  # (no loop guard inside the region)
-                _exact_region_begin(0x1FD)  # dscnt / tensorcnt in flight: beats wait
-                more = n_full > 0
-                while more:
-                    for g in range_constexpr(UNROLL):
-                        beat(g)
-                    rocdl.s_barrier_wait(cluster.CLUSTER_WAIT_ALL)
-                    more = loop_test[0]
-                _exact_region_end()
-                # (keeps MLIR from merging the four waves' identical exit blocks)
-                llvm_dialect.inline_asm(
-                    None, [], f"; pgl wave {wave_c}", "", has_side_effects=True
-                )
+                # Emitted as written (sandbox LLVM exact region). dscnt / tensorcnt
+                # are inherited: the first beat waits for the prologue's fills.
+                # The exit tag keeps MLIR from merging the waves' exit blocks.
+                with exact_region(exit_tag=f"pgl wave {wave_c}"):
+                    more = n_full > 0
+                    while more:
+                        for g in range_constexpr(UNROLL):
+                            beat(g)
+                        rocdl.s_barrier_wait(cluster.CLUSTER_WAIT_ALL)
+                        more = loop_test[0]
 
         wave_parity = fx.Int32(
             llvm_dialect.inline_asm(
