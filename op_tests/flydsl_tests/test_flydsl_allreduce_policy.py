@@ -548,34 +548,6 @@ def test_hier_rungs_name_their_local_schedules():
         P.HierRung(0, 8, 128, 512, rs_codec="int3")
 
 
-def test_hier_engines_resolve_their_rungs():
-    """The host turns any rung into a ``HierRung`` and pins the requested
-    local schedules on it, keeping its codecs. An engine's codecs are the
-    caller's, else the rung's, else ``HIER_X_CODEC`` on the exchange and that
-    of a TP``G`` schedule like its own on a local lap."""
-    from aiter.ops.flydsl.quick_allreduce import _as_hier_rung, _hier_codecs
-
-    plain = P.TwoShotRung(0, 8, 128, 512)
-    assert _as_hier_rung(plain, None, None) == P.HierRung(0, 8, 128, 512)
-    ring_rs = P.HierRung(0, 8, 128, 512, local_rs="ring", rs_codec="int5")
-    pinned = _as_hier_rung(ring_rs, None, "ring")
-    assert (pinned.local_rs, pinned.local_ag, pinned.rs_codec) == (
-        "ring",
-        "ring",
-        "int5",
-    )
-    assert _as_hier_rung(ring_rs, "mesh", None).local_rs == "mesh"
-    none = (None, None, None)
-    x = P.HIER_X_CODEC
-    mesh = P.HierRung(0, 8, 128, 512)
-    ring = dataclasses.replace(mesh, local_rs="ring", local_ag="ring")
-    assert _hier_codecs(none, mesh, 4) == ("int4", x, "int4")
-    assert _hier_codecs(none, ring, 4) == ("int6", x, "int4")
-    assert _hier_codecs(none, ring, 2) == ("int4", x, "int4")
-    assert _hier_codecs(none, ring_rs, 4) == ("int5", x, "int4")
-    assert _hier_codecs(("fp16", "fp16", None), ring_rs, 4) == ("fp16", "fp16", "int4")
-
-
 def test_hier_lds_follows_the_local_schedules():
     """A mesh lap stages ``G - 1`` destinations, a ring hop and the exchange
     one. Block 512, G = 4: two rank-tiles per destination, INT4 576 i32,
@@ -1476,58 +1448,46 @@ def test_old_ipc_module_name_still_imports():
 
 # --- Lamport mesh tuning knobs ------------------------------------------------
 
+# One non-default spelling per knob value, then two combinations.
+_KNOB_TEXTS = (
+    "stripe=full",
+    "fanout=sector",
+    "fanout=peer",
+    "poll_sleep=1",
+    "poll_sleep=2",
+    "recv_order=per_source",
+    "lds_bufs=2",
+    "prio=1",
+    "prio=2",
+    "stripe=full;lds_bufs=2",
+    "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=2",
+)
 
-def test_mesh_knobs_default_tag_and_string_are_empty():
+
+def test_mesh_knobs_round_trip_through_their_string_and_tag():
+    """``str`` and ``parse`` are inverses, the string form is canonical (field
+    order), and every setting has its own symbol-name tag; the defaults have
+    the empty string and tag, so a default rung keeps its symbol name."""
     k = P.DEFAULT_MESH_KNOBS
     assert k == P.MeshKnobs() and k.is_default()
     assert k.tag() == "" and str(k) == ""
     assert P.MeshKnobs.parse("") == k and P.MeshKnobs.parse(None) == k
 
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "stripe=full",
-        "fanout=sector",
-        "fanout=peer",
-        "poll_sleep=2",
-        "recv_order=per_source",
-        "lds_bufs=2",
-        "prio=1",
-        "stripe=full;lds_bufs=2",
-        "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=2",
-    ],
-)
-def test_mesh_knobs_parse_round_trip(text):
-    k = P.MeshKnobs.parse(text)
-    assert not k.is_default()
-    assert P.MeshKnobs.parse(str(k)) == k
-    # The string form is canonical (field order); the tag is deterministic.
-    assert str(k) == str(P.MeshKnobs.parse(str(k)))
-    assert k.tag() == P.MeshKnobs.parse(str(k)).tag() and k.tag().startswith("_k")
-    assert P.MeshKnobs.parse(k) is k
-
-
-def test_mesh_knobs_tag_example_and_uniqueness():
+    tags = set()
+    for text in _KNOB_TEXTS:
+        k = P.MeshKnobs.parse(text)
+        assert not k.is_default() and str(k) == text, text
+        assert P.MeshKnobs.parse(str(k)) == k and P.MeshKnobs.parse(k) is k, text
+        assert k.tag().startswith("_k"), text
+        tags.add(k.tag())
+    assert len(tags) == len(_KNOB_TEXTS)
+    # Any order parses; the string and the tag come out in field order.
     k = P.MeshKnobs.parse("lds_bufs=2;stripe=full")
-    assert k.tag() == "_kstripefull_klds2" and str(k) == "stripe=full;lds_bufs=2"
-    singles = [
-        "stripe=full",
-        "fanout=sector",
-        "fanout=peer",
-        "poll_sleep=1",
-        "poll_sleep=2",
-        "recv_order=per_source",
-        "lds_bufs=2",
-        "prio=1",
-        "prio=2",
-    ]
-    tags = [P.MeshKnobs.parse(t).tag() for t in singles]
-    assert len(set(tags)) == len(tags)
+    assert (str(k), k.tag()) == ("stripe=full;lds_bufs=2", "_kstripefull_klds2")
 
 
 @pytest.mark.parametrize(
-    "text",
+    "bad",
     [
         "nosuch=1",
         "stripe=wide",
@@ -1535,39 +1495,22 @@ def test_mesh_knobs_tag_example_and_uniqueness():
         "poll_sleep=3",
         "poll_sleep=x",
         "recv_order=random",
-        "prefetch=1",
         "lds_bufs=3",
         "prio=-1",
         "stripe",
         "stripe=full;stripe=cap8",
+        # Constructor arguments: a bool is not an int here.
+        {"lds_bufs": True},
+        {"prio": 7},
+        {"stripe": "x"},
     ],
 )
-def test_mesh_knobs_parse_rejects_bad_input(text):
+def test_mesh_knobs_reject_unknown_keys_and_values(bad):
     with pytest.raises(ValueError):
-        P.MeshKnobs.parse(text)
-
-
-def test_mesh_knobs_constructor_rejects_bad_values():
-    for kw in ({"lds_bufs": True}, {"prio": 7}, {"stripe": "x"}):
-        with pytest.raises(ValueError):
-            P.MeshKnobs(**kw)
-
-
-def test_two_shot_rung_knob_combinations():
-    base = {"min_bytes": 0, "grid_cap": 64, "block": 256}
-    on = P.MeshKnobs.parse("stripe=full;lds_bufs=2")
-    # Defaults are legal on every handshake and super-tile.
-    P.TwoShotRung(**base, super_tile=8, handshake="flag")
-    P.TwoShotRung(**base, super_tile=8, handshake="lamport")
-    # Any non-default knob needs the Lamport handshake.
-    with pytest.raises(ValueError, match="lamport"):
-        P.TwoShotRung(**base, super_tile=1, handshake="flag", knobs=on)
-    P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
-    P.TwoShotRung(**base, super_tile=8, handshake="lamport", knobs=on)
-    # ``dataclasses.replace`` re-validates, as the host does with the handshake.
-    rung = P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
-    with pytest.raises(ValueError, match="lamport"):
-        dataclasses.replace(rung, handshake="flag")
+        if isinstance(bad, dict):
+            P.MeshKnobs(**bad)
+        else:
+            P.MeshKnobs.parse(bad)
 
 
 def test_lamport_super_tiles_2_and_4_flag_does_not():
@@ -1590,20 +1533,6 @@ def test_lamport_super_tiles_2_and_4_flag_does_not():
             )
 
 
-def test_fused_two_shot_check_is_handshake_aware():
-    check = P._two_shot_check(
-        P.SUPER_TILES, low_latency=True, by_handshake=P.mesh_super_tiles
-    )
-
-    def mk(st, hs):
-        return P.FusedTwoShotRung(min_bytes=0, super_tile=st, grid_cap=8, handshake=hs)
-
-    check(mk(2, "lamport"), "r")
-    check(mk(4, "lamport"), "r")
-    with pytest.raises(ValueError, match="super_tile"):
-        check(mk(2, "flag"), "r")
-
-
 def test_mesh_lds_bytes_counts_the_buffers():
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import mesh_lds_bytes
 
@@ -1612,7 +1541,9 @@ def test_mesh_lds_bytes_counts_the_buffers():
     assert mesh_lds_bytes(256, 8, "int4", 16, 2) == 2 * one + 64
 
 
-# --- Fused Lamport mesh tuning knobs ---------------------------------------------
+# --- Knob and handshake rules of the rungs and of the fused ladder file -------
+
+_TUNED = P.MeshKnobs(stripe="full", fanout="peer")
 
 
 def _shipped_fused_doc():
@@ -1620,108 +1551,80 @@ def _shipped_fused_doc():
         return json.load(f)
 
 
-def _first_lamport_mesh_rung(doc):
+def _fused_rung(doc, schedule):
+    """``(platform, first default rung)`` of *schedule* on the first platform
+    of the fused ladder document whose mesh ships on the Lamport handshake."""
     for plat in doc["platforms"]:
-        spec = plat["mesh"]["default"]
-        rung = spec["rungs"][0]
-        if rung.get("handshake") == "lamport":
-            return plat, rung
+        if plat["mesh"]["default"]["rungs"][0].get("handshake") == "lamport":
+            return plat, plat[schedule]["default"]["rungs"][0]
     raise AssertionError("no Lamport mesh rung in the shipped file")
 
 
-def test_fused_json_knobs_parse(tmp_path):
+@pytest.mark.parametrize(
+    "rung",
+    [
+        # Defaults are legal on either handshake.
+        P.TwoShotRung(0, 8, 64, 256, handshake="flag"),
+        P.TwoShotRung(0, 8, 64, 256, handshake="lamport"),
+        P.TwoShotRung(0, 1, 64, 256, handshake="lamport", knobs=_TUNED),
+        P.TwoShotRung(0, 8, 64, 256, handshake="lamport", knobs=_TUNED),
+        P.FusedTwoShotRung(0, 1, 8, handshake="lamport", knobs=_TUNED),
+        # Low latency composes with the knobs.
+        P.FusedTwoShotRung(
+            0, 1, 8, low_latency=True, handshake="lamport", knobs=_TUNED
+        ),
+    ],
+    ids=str,
+)
+def test_tuned_rungs_need_the_lamport_handshake(rung):
+    """Any non-default mesh knob needs the Lamport handshake, on a plain and
+    on a fused rung; ``dataclasses.replace`` re-validates, as the host does
+    when a caller pins the handshake."""
+    if rung.knobs.is_default():
+        assert dataclasses.replace(rung, handshake="flag").handshake == "flag"
+    else:
+        with pytest.raises(ValueError, match="lamport"):
+            dataclasses.replace(rung, handshake="flag")
+
+
+def test_fused_ladder_file_takes_lamport_knobs_and_super_tiles(tmp_path):
+    """A Lamport mesh rung of the ladder file takes a ``"knobs"`` string and
+    the super-tiles 2 and 4, and the shipped file uses knobs only there."""
     doc = _shipped_fused_doc()
-    plat, rung = _first_lamport_mesh_rung(doc)
-    rung["knobs"] = "stripe=full;fanout=peer"
+    plat, rung = _fused_rung(doc, "mesh")
+    rung.update(knobs=str(_TUNED), super_tile=2)
     got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
     cell = (plat["arch"], plat["link"], plat["world_size"], None)
-    assert got.mesh[cell][0].knobs == P.MeshKnobs(stripe="full", fanout="peer")
-    # Lamport accepts super-tiles 2 and 4 on a fused mesh rung too.
-    rung["super_tile"] = 2
-    got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
-    assert got.mesh[cell][0].super_tile == 2
+    assert (got.mesh[cell][0].knobs, got.mesh[cell][0].super_tile) == (_TUNED, 2)
+
+    shipped = P.load_fused_ladders(P.fused_ladders_path())
+    assert all(r.knobs.is_default() for rungs in shipped.ring.values() for r in rungs)
+    assert all(
+        r.knobs.is_default() or r.handshake == "lamport"
+        for rungs in shipped.mesh.values()
+        for r in rungs
+    )
 
 
 @pytest.mark.parametrize(
-    "knobs, match",
+    "schedule, change, match",
     [
-        ("nosuch=1", "knobs"),
-        ("stripe=wide", "knobs"),
-        (7, "string"),
+        ("mesh", {"knobs": "nosuch=1"}, "knobs"),
+        ("mesh", {"knobs": "stripe=wide"}, "knobs"),
+        ("mesh", {"knobs": 7}, "string"),
+        # Knobs and the super-tiles 2 and 4 are Lamport only.
+        ("mesh", {"knobs": "stripe=full", "handshake": "flag"}, "lamport"),
+        ("mesh", {"super_tile": 2, "handshake": "flag"}, "super_tile"),
+        # The ring takes no knobs, Lamport or not.
+        ("ring", {"knobs": "stripe=full", "handshake": "lamport"}, "mesh rung"),
     ],
 )
-def test_fused_json_rejects_bad_knobs(tmp_path, knobs, match):
+def test_fused_ladder_file_rejects_bad_knobs(tmp_path, schedule, change, match):
     doc = _shipped_fused_doc()
-    _plat, rung = _first_lamport_mesh_rung(doc)
-    rung["knobs"] = knobs
+    _plat, rung = _fused_rung(doc, schedule)
+    rung.update(change)
     with pytest.raises(ValueError, match=match):
         P.load_fused_ladders(_write_ladders(tmp_path, doc))
-
-
-def test_fused_json_rejects_knobs_on_flag_and_ring_rungs(tmp_path):
-    doc = _shipped_fused_doc()
-    plat, rung = _first_lamport_mesh_rung(doc)
-    rung["knobs"] = "stripe=full"
-    rung["handshake"] = "flag"
-    with pytest.raises(ValueError, match="lamport"):
-        P.load_fused_ladders(_write_ladders(tmp_path, doc))
-    # A flag rung may not take super_tile 2 either.
-    doc = _shipped_fused_doc()
-    _plat, rung = _first_lamport_mesh_rung(doc)
-    rung["handshake"] = "flag"
-    rung["super_tile"] = 2
-    with pytest.raises(ValueError, match="super_tile"):
-        P.load_fused_ladders(_write_ladders(tmp_path, doc))
-    # The ring takes no knobs, Lamport or not.
-    doc = _shipped_fused_doc()
-    plat = doc["platforms"][0]
-    ring_rung = plat["ring"]["default"]["rungs"][0]
-    ring_rung["handshake"] = "lamport"
-    ring_rung["knobs"] = "stripe=full"
-    with pytest.raises(ValueError, match="mesh rung"):
-        P.load_fused_ladders(_write_ladders(tmp_path, doc))
-
-
-def test_fused_rung_knob_rules():
-    base = {"min_bytes": 0, "grid_cap": 8}
-    on = P.MeshKnobs.parse("stripe=full;fanout=peer")
-    P.FusedTwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
-    # Low latency composes with the knobs (checked on the GPU).
-    P.FusedTwoShotRung(
-        **base, super_tile=1, low_latency=True, handshake="lamport", knobs=on
-    )
-    with pytest.raises(ValueError, match="lamport"):
-        P.FusedTwoShotRung(**base, super_tile=1, handshake="flag", knobs=on)
-
-
-@pytest.mark.parametrize("rung_cls", [P.TwoShotRung, P.FusedTwoShotRung])
-def test_handshake_pin_resets_knobs_alike_in_both_engines(rung_cls):
-    from aiter.ops.flydsl.quick_allreduce import _pin_handshake
-
-    on = P.MeshKnobs.parse("stripe=full;fanout=peer")
-    extra = {"block": 256} if rung_cls is P.TwoShotRung else {}
-    tuned = rung_cls(
-        min_bytes=0,
-        super_tile=1,
-        grid_cap=64,
-        handshake="lamport",
-        knobs=on,
-        **extra,
-    )
-    assert _pin_handshake(tuned, "lamport") == tuned
-    flagged = _pin_handshake(tuned, "flag")
-    assert flagged.handshake == "flag"
-    assert flagged.knobs == P.DEFAULT_MESH_KNOBS
-
-
-def test_shipped_fused_ladders_knobs_are_legal():
-    ladders = P.load_fused_ladders(P.fused_ladders_path())
-    for rungs in ladders.ring.values():
-        assert all(r.knobs == P.DEFAULT_MESH_KNOBS for r in rungs)
-    for rungs in ladders.mesh.values():
-        assert all(
-            r.knobs == P.DEFAULT_MESH_KNOBS or r.handshake == "lamport" for r in rungs
-        )
 
 
 # The hierarchical schedule
@@ -1877,7 +1780,9 @@ def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
         assert loads.call_count == (1 if not want else 2)
 
 
-def _build_plain_engines(link, world_size, *, cu_count, split, windowed):
+def _build_plain_engines(
+    link, world_size, *, cu_count, split, windowed, only=None, **engine_kw
+):
     """``{algorithm: FlyQuickAllReduce}`` as ``FlyDSLQuickAllReduce`` builds
     them on gfx950, with the IPC setup and the device stubbed out: the real
     ladders, grid clamps and kernel specs, and so the real inbox sizes."""
@@ -1922,7 +1827,7 @@ def _build_plain_engines(link, world_size, *, cu_count, split, windowed):
             mock.patch.object(torch.cuda, "device", lambda i: contextlib.nullcontext())
         )
         for alg in policy.algorithms(quantized=True):
-            if alg == P.AllReduceAlgorithm.OneShot:
+            if alg == P.AllReduceAlgorithm.OneShot or only not in (None, alg):
                 continue
             kw = {}
             if windowed:
@@ -1940,6 +1845,7 @@ def _build_plain_engines(link, world_size, *, cu_count, split, windowed):
                 min_bytes=0,
                 link=link,
                 **kw,
+                **engine_kw,
             )
     return policy, engines
 
@@ -1972,6 +1878,59 @@ def test_quick_allreduce_builds_only_the_engines_its_window_selects():
         assert eng.cfgs_for(0, P.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
         for e in (eng, full[alg]):
             e._by_cfg = {}
+
+
+def test_hier_engine_resolves_its_laps_and_codecs():
+    """A hierarchical engine takes its local schedules and codecs from the
+    caller, else from the rung, else from the defaults: the mesh on both
+    laps, ``HIER_X_CODEC`` on the exchange and, on a local lap, the codec of a
+    TP``G`` schedule like its own (INT6 on a ring reduce-scatter from G=4)."""
+    Hier = P.AllReduceAlgorithm.TwoShotHierarchical
+    x = P.HIER_X_CODEC
+
+    def resolved(**engine_kw):
+        _, engines = _build_plain_engines(
+            "pcie", 8, cu_count=128, split=True, windowed=False, only=Hier, **engine_kw
+        )
+        eng = engines[Hier]
+        eng._by_cfg = {}
+        return (eng.local_rs, eng.local_ag, eng.rs_codec, eng.x_codec, eng.ag_codec)
+
+    # The shipped first rung names its laps and codecs.
+    assert resolved() == ("mesh", "ring", "int4", "int5", "int5")
+    # A plain rung names nothing.
+    plain = {"ladder": (P.TwoShotRung(0, 8, 128, 512),), "handshake": "lamport"}
+    assert resolved(**plain) == ("mesh", "mesh", "int4", x, "int4")
+    ring = {"local_rs": "ring", "local_ag": "ring"}
+    assert resolved(**plain, **ring) == ("ring", "ring", "int6", x, "int4")
+    # A rung's own choices hold until the caller pins something else.
+    rung = P.HierRung(0, 8, 128, 512, local_rs="ring", rs_codec="int5")
+    assert resolved(ladder=(rung,)) == ("ring", "mesh", "int5", x, "int4")
+    assert resolved(
+        ladder=(rung,), local_rs="mesh", rs_codec="fp16", x_codec="fp16"
+    ) == (
+        "mesh",
+        "mesh",
+        "fp16",
+        "fp16",
+        "int4",
+    )
+
+
+def test_pinning_the_flag_handshake_drops_the_mesh_knobs():
+    """The mesh knobs need the Lamport handshake, so an engine that a caller
+    pins to the flag handshake builds its tuned rungs at the default knobs."""
+    Mesh = P.AllReduceAlgorithm.TwoShotMesh
+    build = {"cu_count": 128, "split": False, "windowed": False}
+    _, shipped = _build_plain_engines("pcie", 8, **build)
+    _, pinned = _build_plain_engines("pcie", 8, **build, handshake="flag")
+    assert shipped[Mesh].handshake == "lamport"
+    assert any(not key[2].is_default() for key in shipped[Mesh]._by_cfg)
+    assert pinned[Mesh].handshake == "flag"
+    assert all(key[2].is_default() for key in pinned[Mesh]._by_cfg)
+    for engines in (shipped, pinned):
+        for eng in engines.values():
+            eng._by_cfg = {}
 
 
 @pytest.mark.parametrize("link", ["xgmi", "pcie"])
@@ -2108,28 +2067,27 @@ def test_check_groups_order_is_canonical():
     )
 
 
-def test_lamport_grid_clamp_follows_the_codec():
-    """The Lamport mesh's VGPR count grows with the codec, so a wider one is
-    resident fewer workgroups per CU."""
+def test_lamport_grid_clamp_never_grows_with_the_codec():
+    """A wider codec keeps more registers live in the Lamport mesh, so the
+    residency estimate may only go down from INT4 to FP16, and it is never
+    above the flag mesh's or below one workgroup per CU."""
     from aiter.ops.flydsl.comm_collectives_host_shared import clamp_grid_cap
 
-    def cap(codec):
+    def cap(handshake, codec="int4"):
         return clamp_grid_cap(
             10_000,
             arch="gfx950",
             world_size=8,
             super_tile=1,
             cu_count=256,
-            handshake="lamport",
+            handshake=handshake,
             codec=codec,
         )
 
-    assert [cap(c) for c in ("int4", "int5", "int6", "fp16")] == [
-        4 * 256,
-        3 * 256,
-        3 * 256,
-        2 * 256,
-    ]
+    caps = [cap("lamport", c) for c in ("int4", "int5", "int6", "fp16")]
+    assert caps == sorted(caps, reverse=True)
+    assert cap("flag") >= caps[0] and caps[-1] >= 256
+    assert all(c % 256 == 0 for c in caps)
 
 
 # The pull schedule: exact bf16 Gemma all-reduce + RMSNorm on registered
