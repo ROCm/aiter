@@ -194,7 +194,13 @@ AOT_CACHES = {
         ),
     },
     "gemm_a8w8_mxfp8_4wave": {
-        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+        "sources": (
+            "kernels/mxfp8_gemm_4wave.py",
+            # the fused-quant epilogue (batched wo_a)
+            "kernels/dpp_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -300,6 +306,7 @@ AOT_CACHES = {
     },
     "mxmoe_gemm2": {
         "sources": (
+            "kernels/mxmoe_dispatcher.py",
             "kernels/mxmoe_gemm_v2.py",
             "kernels/mxfp4_gemm_common.py",
             "kernels/dpp_utils.py",
@@ -370,10 +377,18 @@ AOT_CACHES = {
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
     "moe_contiguous_psum_remap": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_route_psum_fused": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d

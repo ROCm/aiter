@@ -143,13 +143,18 @@ def batched_gemm_a8w8_CK(
     m = XQ.shape[1]
     n = WQ.shape[1]
     k = XQ.shape[2]
+    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
+    if b == 0 or m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the kernel launch below.
+        return Y
     ck_config = get_CKBatchedGEMM_config(b, m, n, k)
     if splitK is None:
         if ck_config is not None:
             splitK = ck_config["splitK"]
         else:
             splitK = 0
-    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
     return batched_gemm_a8w8(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
 
 
@@ -251,6 +256,12 @@ def _batched_gemm_a8w8_mxscale_impl(
     # Python int() conversions on every short BMM launch.
     m, g, k = x.shape
     n = wo_a.shape[1]
+    Y = torch.empty((m, g, n), dtype=dtype, device=x.device)
+    if m == 0 or g == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the kernel launch below.
+        return Y
     raw_launch, opus_bmm = _get_mxscale_bmm_launchers()
     w_scale_block = _w_scale_block_of(tuple(w_scale.shape), n, k)
     from .opus._arch import _device_arch_and_cu
@@ -258,7 +269,6 @@ def _batched_gemm_a8w8_mxscale_impl(
     gfx, cu = _device_arch_and_cu(x.device)
     kid, split_k = _get_mxscale_bmm_launch_plan(g, m, n, k, w_scale_block, gfx, cu)
 
-    Y = torch.empty((m, g, n), dtype=dtype, device=x.device)
     if split_k <= 1:
         # The shape resolver already returns a final local kid.
         # Enter the checked C++ launcher directly for the common no-workspace
@@ -363,6 +373,11 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     """
     m, g, k = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     n = int(wo_a.shape[1])
+    if m == 0 or g == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the libtype dispatch below.
+        return torch.empty((m, g, n), dtype=dtype, device=x.device)
     w_scale_block = _w_scale_block_of(tuple(w_scale.shape), n, k)
     from .opus._arch import _device_arch_and_cu
 
@@ -457,11 +472,13 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
 
     Returns ``(y_fp8 [M, G, N] e4m3, y_scale [M, (G*N)//32] e8m0)``, bit-identical
     to ``quantize_fp8`` of the unfused bf16 output. gfx1250 flydsl mxfp8_32 and
-    gfx950 flydsl bmm (row-major x_scale); raises ``NotImplementedError``
+    gfx950 flydsl bmm or 4-wave (row-major x_scale); raises ``NotImplementedError``
     otherwise so a caller can fall back to the bf16 GEMM + ``quantize_fp8``.
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
-    picks the tile; an opus row or none leaves the choice to the runner, as
-    does every other arch. A gfx950 row the fused epilogue would run slower
+    picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
+    (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
+    scales into one buffer, allocated here; an opus row or none leaves the
+    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
     (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus
@@ -499,8 +516,17 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
                 y.view(m, g * n), quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
             )
             return q.view(m, g, n), s
-    y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
-    y_scale = torch.empty((m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    if kernel_name is not None and kernel_name.startswith("flydsl_mxfp8_4w_"):
+        # the 4-wave kernel writes the codes and the scales into one buffer
+        nq = m * g * n
+        buf = torch.empty(nq + nq // 32, dtype=torch.uint8, device=x.device)
+        y8 = buf[:nq].view(dtypes.fp8).view(m, g, n)
+        y_scale = buf[nq:].view(torch.float8_e8m0fnu).view(m, g * n // 32)
+    else:
+        y8 = torch.empty((m, g, n), dtype=dtypes.fp8, device=x.device)
+        y_scale = torch.empty(
+            (m, g * n // 32), dtype=torch.float8_e8m0fnu, device=x.device
+        )
     run_bmm_a8w8_mxfp8(
         x,
         wo_a,
