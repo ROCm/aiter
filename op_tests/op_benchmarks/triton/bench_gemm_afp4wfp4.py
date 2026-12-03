@@ -4,6 +4,7 @@ import math
 import torch
 import triton
 
+from aiter import logger
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
@@ -32,6 +33,40 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 )
 
 
+def _scale_only_supported(M: int, K: int) -> bool:
+    return M >= 32 and K % 256 == 0
+
+
+def _drop_unsupported_scale_only_shapes(benchmark, shape_mks):
+    """Remove the generated shapes that --preshuffle-scales cannot run."""
+    supported, skipped = [], []
+    for shape in benchmark.x_vals:
+        if all(_scale_only_supported(M, K) for M, K in shape_mks(shape)):
+            supported.append(shape)
+        else:
+            skipped.append(shape)
+    if skipped and not supported:
+        raise ValueError(
+            "--preshuffle-scales requires M >= 32 and K divisible by 256; "
+            f"no shape is supported: {skipped}"
+        )
+    if skipped:
+        logger.warning(
+            "--preshuffle-scales skips shapes with M < 32 or K not divisible by 256: %s",
+            skipped,
+        )
+    benchmark.x_vals = supported
+
+
+def _model_layer_nk(layer, hidden_dim, intermediate_dim, args):
+    if layer == "fc1":
+        N = intermediate_dim if args.no_glu else intermediate_dim * 2
+        # Divide N by tensor parallel
+        return math.ceil(N / args.tp), hidden_dim
+    # fc2: divide K by tensor parallel
+    return hidden_dim, math.ceil(intermediate_dim / args.tp)
+
+
 def bench_gemm_fn(
     bencher: RotatingBufferBench,
     M: int,
@@ -43,7 +78,7 @@ def bench_gemm_fn(
     preshuffle_scales: bool,
     gluon: bool,
 ):
-    if preshuffle_scales and (M < 32 or K % 256):
+    if preshuffle_scales and not _scale_only_supported(M, K):
         raise ValueError(
             "--preshuffle-scales requires M >= 32 and K divisible by 256; "
             f"got M={M}, N={N}, K={K}"
@@ -137,6 +172,14 @@ def run_benchmark(args, defaults):
 
 def run_model_benchmark(args):
     benchmark = get_model_benchmark_object("GEMM MXFP4 x MXFP4 Benchmark", args)
+    if args.preshuffle_scales:
+        _drop_unsupported_scale_only_shapes(
+            benchmark,
+            lambda shape: [
+                (shape[0], _model_layer_nk(layer, shape[1], shape[2], args)[1])
+                for layer in benchmark.line_vals
+            ],
+        )
 
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -146,18 +189,7 @@ def run_model_benchmark(args):
     def bench_gemm_afp4wfp4(
         M, hidden_dim, intermediate_dim, metric, layer, model_name=None, **kwargs
     ):
-        if layer == "fc1":
-            if args.no_glu:
-                N, K = intermediate_dim, hidden_dim
-            else:
-                N, K = intermediate_dim * 2, hidden_dim
-            # Divide N by tensor parallel
-            N = math.ceil(N / args.tp)
-        elif layer == "fc2":
-            N, K = hidden_dim, intermediate_dim
-            # Divide K by tensor parallel
-            K = math.ceil(K / args.tp)
-
+        N, K = _model_layer_nk(layer, hidden_dim, intermediate_dim, args)
         return bench_gemm_fn(
             bencher,
             M,
@@ -175,6 +207,11 @@ def run_model_benchmark(args):
 
 def run_shape_benchmark(args):
     benchmark = get_shape_benchmark_object("GEMM MXFP4 x MXFP4 Benchmark", args)
+    # bench_gemm_fn rejects an unsupported --shape or -M.
+    if args.preshuffle_scales and args.M is None:
+        _drop_unsupported_scale_only_shapes(
+            benchmark, lambda shape: [(shape[0], shape[2])]
+        )
 
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}

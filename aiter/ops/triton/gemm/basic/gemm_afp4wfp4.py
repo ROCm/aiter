@@ -425,6 +425,9 @@ def gemm_afp4wfp4_preshuffled_scales(
         config["BLOCK_SIZE_K"] = triton.next_power_of_2(2 * K)
         config["SPLITK_BLOCK_SIZE"] = 2 * K
 
+    # The shared GEMM-AFP4WFP4 configs can have BLOCK_SIZE_M < 32. The kernel then
+    # reads x_scales as unshuffled, so clamp both tile sizes to the 32-row stripes.
+    config["BLOCK_SIZE_M"] = max(config["BLOCK_SIZE_M"], 32)
     config["BLOCK_SIZE_N"] = max(config["BLOCK_SIZE_N"], 32)
 
     grid = lambda META: (
