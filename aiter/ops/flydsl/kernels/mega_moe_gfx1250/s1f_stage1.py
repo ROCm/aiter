@@ -102,6 +102,7 @@ from .compact_plan import (
     compact_tile_capacity,
 )
 from .config import _WAVE_SIZE as WAVE
+from .s1f_ctl import s1f_packed_a_fits, s1f_packed_a_op_stores
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
 SCOPE_DEV = 2 << 3
@@ -677,14 +678,17 @@ def make_s1f_stage1(
     PAY_ITERS = PAY_CHUNKS // (WAVE // R)
     SC_ITERS = (R * SC_CHUNKS + WAVE - 1) // WAVE
     # VMEM store instructions per op: payload, scales, then the rowmap store.
-    OP_STORES = (PAY_ITERS + SC_ITERS + 1) if APRE else 1
+    OP_STORES = s1f_packed_a_op_stores(payload_bytes, scale_bytes) if APRE else 1
+    assert not APRE or OP_STORES == PAY_ITERS + SC_ITERS + 1, OP_STORES
     if APRE:
         if compact_cap % 16 or PAY_CHUNKS % (WAVE // R):
             raise ValueError("packed A needs M16 rows and whole lane groups")
         if APRE_SCALE_OFF + compact_cap * scale_bytes > compact_cap * row_stride:
             raise ValueError("packed A and its e8m0 rows overflow disp_out")
-        if OP_STORES + 3 > 63:
-            raise ValueError("an op's stores overflow the storecnt wait field")
+        if not s1f_packed_a_fits(payload_bytes, scale_bytes):
+            raise ValueError(
+                f"an op's stores overflow the storecnt wait field ({OP_STORES} + 3 > 63)"
+            )
         # buffer_store drops a masked lane by rewriting its offset to
         # 0x7FFFFFFF, which is only out of range when num_records stays at or
         # below that sentinel. One resource for the whole region crosses it
