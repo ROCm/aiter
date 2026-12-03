@@ -27,10 +27,10 @@ _DTYPE_STR = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 @aot_factory("layernorm")
 @functools.cache
-def _layernorm_launcher(n: int, dtype_str: str, eps: float):
+def _layernorm_launcher(n: int, dtype_str: str, eps: float, x_bias: bool):
     from .kernels.layernorm import build_layernorm_module
 
-    return build_layernorm_module(n, dtype_str, eps=eps)
+    return build_layernorm_module(n, dtype_str, eps=eps, x_bias=x_bias)
 
 
 def _check_operand(name: str, t: Tensor, x: Tensor, numel: int) -> None:
@@ -49,12 +49,18 @@ def _check_operand(name: str, t: Tensor, x: Tensor, numel: int) -> None:
 
 
 def layernorm_rows(
-    out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, eps: float
+    out: Tensor,
+    x: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    eps: float,
+    x_bias: Tensor | None = None,
 ) -> None:
-    """``out[i] = layer_norm(x[i]) * weight + bias`` for contiguous ``[M, N]``
-    rows of fp16 or bf16 on a GPU. ``weight`` and ``bias`` hold N elements.
+    """``out[i] = layer_norm(x[i] + x_bias) * weight + bias`` for contiguous
+    ``[M, N]`` rows of fp16 or bf16 on a GPU. ``weight``, ``bias`` and
+    ``x_bias`` hold N elements; ``x_bias`` is added in fp32.
 
-    The kernel is compiled per ``(N, dtype, eps)``.
+    The kernel is compiled per ``(N, dtype, eps, has x_bias)``.
     """
     if (
         x.dim() != 2
@@ -74,12 +80,15 @@ def layernorm_rows(
     if m == 0 or n == 0:
         return
     elem = torch_to_fx_dtype(x.dtype)
+    operands = [ptr_arg(t, elem) for t in (x, weight, bias, out)]
+    if x_bias is not None:
+        _check_operand("x_bias", x_bias, x, n)
+        operands.append(ptr_arg(x_bias, elem))
     _run_compiled(
-        _layernorm_launcher.lazy(n, _DTYPE_STR[x.dtype], float(eps)),
-        ptr_arg(x, elem),
-        ptr_arg(weight, elem),
-        ptr_arg(bias, elem),
-        ptr_arg(out, elem),
+        _layernorm_launcher.lazy(
+            n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
+        ),
+        *operands,
         m,
         current_stream_arg(x.device),
         # A handle compiled on the JIT path launches only on its device.

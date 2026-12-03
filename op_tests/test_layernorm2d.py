@@ -151,28 +151,15 @@ def _make_input(shape, dtype, layout):
 def run_ref(x, weight, bias, eps, x_bias):
     """fp32 reference and the per-element error bound of a ``dtype`` kernel.
 
-    Not timed. The bound is the output rounding plus, with ``x_bias``, the
-    first-order effect of rounding ``x + x_bias`` to ``dtype``, which the
-    FlyDSL backend does before the kernel: with ``e`` the rounding of an
-    element and ``E`` its maximum over the row, the element itself, the row
-    mean and the row variance move the normalized value ``z`` by at most
-    ``rstd * (e + E + |z| * E)``, which the affine scale amplifies.
+    Not timed. As in the CK kernel, x_bias is its first N elements, added to
+    every row in fp32, so the bound is the rounding of the output alone.
     """
-    rtol = RTOL[x.dtype]
+    n = x.shape[-1]
     x32 = x.to(dtypes.fp32)
-    w32 = weight.to(dtypes.fp32)
     if x_bias is not None:
-        x32 = x32 + x_bias.to(dtypes.fp32)
-    ref = F.layer_norm(x32, (x.shape[-1],), w32, bias.to(dtypes.fp32), eps)
-    bound = ATOL + rtol * ref.abs()
-    if x_bias is not None:
-        mean = x32.mean(dim=-1, keepdim=True)
-        rstd = (x32.var(dim=-1, keepdim=True, correction=0) + eps).rsqrt()
-        z = (x32 - mean) * rstd
-        e = rtol * x32.abs()
-        e_max = e.amax(dim=-1, keepdim=True)
-        bound = bound + w32.abs() * rstd * (e + e_max + z.abs() * e_max)
-    return ref, bound
+        x32 = x32 + x_bias.reshape(-1)[:n].to(dtypes.fp32)
+    ref = F.layer_norm(x32, (n,), weight.to(dtypes.fp32), bias.to(dtypes.fp32), eps)
+    return ref, ATOL + RTOL[x.dtype] * ref.abs()
 
 
 def _assert_no_ck():
@@ -190,7 +177,10 @@ def test_layernorm_plain(dtype, shape, layout, x_bias, seed=0):
     x = _make_input(shape, dtype, layout)
     weight = _guarded((1, n), dtype)[0]
     bias = _guarded((1, n), dtype)[0]
-    xb = _guarded((1, n), dtype)[0] if x_bias else None
+    # x_bias 1 is [N]; 2 is [2, N], of which the kernels use the first row.
+    xb = _guarded((x_bias, n), dtype) if x_bias else None
+    if x_bias == 1:
+        xb = xb[0]
     ref, bound = run_ref(x, weight, bias, eps, xb)
     x_before = x.clone()
 
@@ -218,9 +208,7 @@ def test_layernorm_plain(dtype, shape, layout, x_bias, seed=0):
         err = checkAllclose(
             ref, out.to(dtypes.fp32), rtol=1e-2, atol=1e-2, msg=f"{name}: "
         )
-        # With x_bias the bound above is the criterion: the rounding of
-        # x + x_bias leaves a few bf16 elements outside this fixed tolerance.
-        assert err == 0 or x_bias, f"{name}: {err:.2%} outside rtol/atol"
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
@@ -234,10 +222,10 @@ def test_layernorm_plain(dtype, shape, layout, x_bias, seed=0):
         # two sentinel rows, and must equal what the interface returned.
         from aiter.ops.flydsl.layernorm import layernorm_rows
 
-        rows = x if xb is None else x + xb
-        rows = rows.reshape(m, n).contiguous()
+        rows = x.reshape(m, n).contiguous()
         buf = torch.full((m + 2, n), SENTINEL, dtype=dtype)
-        layernorm_rows(buf[1:-1], rows, weight, bias, eps)
+        xb_n = None if xb is None else xb.reshape(-1)[:n]
+        layernorm_rows(buf[1:-1], rows, weight, bias, eps, xb_n)
         torch.cuda.synchronize()
         assert torch.equal(buf[1:-1], outs["layer_norm"].reshape(m, n))
         assert (buf[0] == SENTINEL).all() and (
@@ -375,10 +363,10 @@ def main():
     parser.add_argument(
         "--x-bias",
         type=int,
-        choices=[0, 1],
+        choices=[0, 1, 2],
         nargs="*",
-        default=[0, 1],
-        help="""Whether the plain sweep passes x_bias.
+        default=[0, 1, 2],
+        help="""x_bias of the plain sweep: 0 none, 1 of shape [N], 2 of shape [2, N].
     e.g.: --x-bias 0""",
     )
     parser.add_argument(
