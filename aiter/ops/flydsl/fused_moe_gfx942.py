@@ -673,6 +673,13 @@ def _run_decode(
     return cur_out
 
 
+_BLOCK_SCALE_ACTIVATIONS = (
+    ActivationType.Silu,
+    ActivationType.Swiglu,
+    ActivationType.Gelu,
+)
+
+
 def run_flydsl_moe_gfx942(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -721,28 +728,37 @@ def run_flydsl_moe_gfx942(
     is_fp8 = (
         w1.dtype == torch.float8_e4m3fnuz
         and w2.dtype == torch.float8_e4m3fnuz
-        and quant_type
-        in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
+        and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
     )
-    # GELU and the stage-1 routing weight are compiled variants of the
-    # block-scale prefill kernels only.
-    block_scale = is_fp8 and quant_type == QuantType.per_1x128
-    activations = (ActivationType.Silu, ActivationType.Swiglu)
-    if block_scale:
-        activations += (ActivationType.Gelu,)
+    block_scale = False
     if (
         hidden_states.dtype != torch.bfloat16
         or expert_mask is not None
-        or activation not in activations
+        or activation not in (ActivationType.Silu, ActivationType.Swiglu)
         or not (is_bf16 or is_fp8)
-        or (doweight_stage1 and not block_scale)
+        or doweight_stage1
     ):
-        raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
+        # Only per_1x128 gets here on a supported call: GELU and the stage-1
+        # routing weight are compiled variants of its prefill kernels alone.
+        # Every other quant type passes the checks above as before.
+        block_scale = (
+            hidden_states.dtype == torch.bfloat16
+            and expert_mask is None
+            and w1.dtype == torch.float8_e4m3fnuz
+            and w2.dtype == torch.float8_e4m3fnuz
+            and quant_type == QuantType.per_1x128
+            and activation in _BLOCK_SCALE_ACTIVATIONS
+        )
+        if not block_scale:
+            raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
+        is_fp8 = True
     if is_fp8 and (w1_scale is None or w2_scale is None):
         raise ValueError("FP8 weights require both w1_scale and w2_scale")
     if is_bf16 and (w1_scale is not None or w2_scale is not None):
         raise NotImplementedError("BF16 weights do not support weight scales")
-    if quant_type == QuantType.per_1x128:
+
+    activation_str = "swiglu" if activation == ActivationType.Swiglu else "silu"
+    if block_scale:
         # One fp32 scale per 128x128 weight block, [E, N/128, K/128] row-major.
         for name, weight, scale in (("w1", w1, w1_scale), ("w2", w2, w2_scale)):
             blocks = (
@@ -759,13 +775,9 @@ def run_flydsl_moe_gfx942(
                     f"backend: expected {blocks} float32 block scales, got "
                     f"{tuple(scale.shape)} {scale.dtype}"
                 )
-
-    activation_str = {
-        ActivationType.Swiglu: "swiglu",
-        ActivationType.Gelu: "gelu",
-    }.get(activation, "silu")
-    if activation == ActivationType.Gelu:
-        swiglu_limit = None  # GELU has no clamp
+        if activation == ActivationType.Gelu:
+            activation_str = "gelu"
+            swiglu_limit = None  # GELU has no clamp
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
