@@ -52,8 +52,8 @@ _LOOKAHEAD = 6
 MAX_REDUCE_ROWS = 8
 # Up to this many tokens every routed row gets its own wave (the row and
 # reduce kernels); more tokens are grouped into BLOCK_M-row blocks per expert.
-# The default; gfx1150 uses 3 at intermediate sizes above 512
-# (moe_w4a16_rdna._row_path_max_tokens).
+# The default; gfx1150 uses 3 at intermediate sizes above 512, gfx1153 1
+# there with groups of 128 or more (moe_w4a16_rdna._row_path_max_tokens).
 ROW_PATH_MAX_TOKENS = 5
 
 # A packed dword holds the nibbles of four element pairs, pair p at bits 4p
@@ -69,6 +69,9 @@ _CHANNEL_BYTES = 256
 # tile offset of every routed expert at once, so the expert stride gets one
 # more granule.
 _EXPERT_PAD_DWORDS = _CHANNEL_BYTES // 4
+# Nibbles pack_w4a16_weights shifts at a time, in whole experts (at least
+# one): int64 temporaries of 128 MiB for experts up to this size.
+_PACK_CHUNK_NIBBLES = 1 << 24
 # slc | dlc: weights of one token are read once, so they are loaded without
 # being kept in the caches, like a non-temporal load.
 _NON_TEMPORAL = 6
@@ -241,11 +244,18 @@ def pack_w4a16_weights(
         "N a multiple of 64, group size a multiple of 16 dividing K",
     )
     # [E, tile, rn, lane, kstep, dword, half, pair] -> nibble at 4 * pair + 16 * half
-    qv = q.to(torch.int64).view(E, tiles, REG_N, 16, K // 16, 2, 4, 2)
+    qv = q.reshape(E, tiles, REG_N, 16, K // 16, 2, 4, 2)
     pair = torch.arange(4, device=q.device).view(4, 1)
     half = torch.arange(2, device=q.device).view(1, 2)
-    w = (qv << (4 * pair + 16 * half)).sum(dim=(-1, -2))
-    w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
+    w = torch.empty(qv.shape[:-2], dtype=torch.int32, device=q.device)
+    # A few experts at a time: int64 temporaries of a whole 256-expert layer
+    # take 8 GiB, more than a 16 GB APU has free.
+    step = max(1, _PACK_CHUNK_NIBBLES // max(1, N * K))
+    for e in range(0, E, step):
+        part = (qv[e : e + step].to(torch.int64) << (4 * pair + 16 * half)).sum(
+            dim=(-1, -2)
+        )
+        w[e : e + step] = torch.where(part >= 2**31, part - 2**32, part)
     w = w.permute(0, 1, 4, 2, 3, 5).reshape(E, tiles, -1)
 
     s16 = (16.0 * scale.to(torch.float32)).to(torch.float16)
