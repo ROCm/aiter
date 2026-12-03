@@ -1138,10 +1138,10 @@ _FLYDSL_SQRTSOFTPLUS_SCALES = (
 
 
 def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
+    from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
     from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
         build_sqrtsoftplus_topk_module,
     )
-    from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
     exe = _launcher_on(
         build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device

@@ -11,12 +11,11 @@ takes 2.4 instead of 2.9 us (384 / 6) and 2.0 instead of 2.5 us (128 / 3) at
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime
-from .kernels.tensor_shim import _run_compiled, current_stream_arg
+from .kernels.tensor_shim import _launcher_on, _run_compiled, current_stream_arg
 from .kernels.topk.sqrtsoftplus_topk import (
     SQRTSOFTPLUS_TOPK_SHAPES,
     build_sqrtsoftplus_topk_module,
 )
-from .kernels.topk.topk_launch import _launcher_on
 
 
 def sqrtsoftplus_topk_supported(
