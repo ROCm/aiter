@@ -42,6 +42,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -640,13 +641,14 @@ def gfx1250_candidates(m, n, k):
     run for the shape (row-major A); split_k > 1 only as fused split-K, and compute
     kernels with a partial last N group (bounded_n)."""
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
+        k128_sweep_kernels,
         kernel_fits_shape,
         kernels_list,
     )
 
     return [
         (kernel_id, ki)
-        for kernel_id, ki in kernels_list.items()
+        for kernel_id, ki in chain(kernels_list.items(), k128_sweep_kernels.items())
         if not ki.a_preshuffle
         and (ki.split_k == 1 or ki.fused_splitk)
         and kernel_fits_shape(ki, m, n, k, n_tail=True)
