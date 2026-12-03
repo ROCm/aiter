@@ -326,7 +326,10 @@ def main():
     parser.add_argument("--model-dim", type=int, default=MODEL_DIM)
     parser.add_argument("--inter-dim", type=int, default=INTER_DIM)
     parser.add_argument("--swiglu-limit", type=float, default=SWIGLU_LIMIT)
-    parser.add_argument("--act", default="silu", choices=("silu", "situv2"))
+    # swigluoai: SwiGLU-OAI (alpha 1.702, fixed in the kernel), clamped at --swiglu-limit.
+    parser.add_argument(
+        "--act", default="silu", choices=("silu", "situv2", "swigluoai")
+    )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
     parser.add_argument(

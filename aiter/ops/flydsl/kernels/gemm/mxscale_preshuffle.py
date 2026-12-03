@@ -564,14 +564,7 @@ def _launch_gemm_impl(
         lds_copy = fx.make_copy_atom(fx.UniversalCopy128b(), Int32)
         # The prefetch pipeline's LDS DMAs are async: they retire by asyncmark
         # group, so an LDS read is not held behind every copy in flight.
-        dma_atom = fx.make_copy_atom(
-            (
-                fx.rocdl.cdna4.BufferLoadAsyncLDS128b()
-                if _pf
-                else fx.rocdl.BufferCopyLDS128b()
-            ),
-            128,
-        )
+        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
         _i8s = fx.PointerType.get(Int8.ir_type, fx.AddressSpace.Shared, 512)
         sA0_i8 = fx.recast_iter(_i8s, lds.a0.ptr)
 
@@ -786,14 +779,7 @@ def _launch_gemm_impl(
                     sc_panels.append(
                         (sb_row, by_n, SC_RS_B, SC_PASS_B, SC_PANEL_A, b_rows_per)
                     )
-                sc_dma = fx.make_copy_atom(
-                    (
-                        fx.rocdl.cdna4.BufferLoadAsyncLDS32b()
-                        if _pf
-                        else fx.rocdl.BufferCopyLDS32b()
-                    ),
-                    32,
-                )
+                sc_dma = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS32b(), 32)
                 sc_row_copy = fx.make_copy_atom(
                     {
                         1: fx.UniversalCopy32b,
