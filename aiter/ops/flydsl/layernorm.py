@@ -77,12 +77,13 @@ def layernorm_rows(
     _check_operand("weight", weight, x, x.shape[1])
     _check_operand("bias", bias, x, x.shape[1])
     m, n = x.shape
+    if x_bias is not None:
+        _check_operand("x_bias", x_bias, x, n)
     if m == 0 or n == 0:
         return
     elem = torch_to_fx_dtype(x.dtype)
     operands = [ptr_arg(t, elem) for t in (x, weight, bias, out)]
     if x_bias is not None:
-        _check_operand("x_bias", x_bias, x, n)
         operands.append(ptr_arg(x_bias, elem))
     _run_compiled(
         _layernorm_launcher.lazy(
