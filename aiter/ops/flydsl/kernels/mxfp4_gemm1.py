@@ -1835,8 +1835,13 @@ def compile_gemm1_a4w4_port(
             stream=stream,
         )
 
+    llvm_opts = {}
     if k_stages == 1:
-        launch_gemm1.compile_hints = {
-            "llvm_options": {"amdgpu-sched-strategy": "iterative-minreg"},
-        }
+        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
+    if a_dtype == "fp8":
+        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
+        # local assignment recovers it. a4w4 keeps the defaults.
+        llvm_opts["greedy-reverse-local-assignment"] = True
+    if llvm_opts:
+        launch_gemm1.compile_hints = {"llvm_options": llvm_opts}
     return launch_gemm1
