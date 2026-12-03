@@ -156,9 +156,10 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         jobs = mega_moe.production_jobs()
         ep4 = [job for job in jobs if job["world_size"] == 4 and job["topk"] == 6]
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
-        # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each) and their DSpark
-        # draft layers (3 MTPRs x 2 quants each); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6)
+        # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
+        # draft layers (3 MTPRs x 2 quants each) and Kimi-K2.6 (3 MTPRs, a8w4);
+        # one job serves every rank.
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
