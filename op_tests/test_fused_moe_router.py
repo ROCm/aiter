@@ -948,8 +948,10 @@ def check_shared_no_double_count(ep_size, M):
         counts += (tail == want).to(torch.int64).cpu()
     if not bool((counts == 1).all()):
         return [
-            f"{ctx}: shared rows per token min={int(counts.min())} "
-            f"max={int(counts.max())}, expected exactly 1"
+            (
+                f"{ctx}: shared rows per token min={int(counts.min())} "
+                f"max={int(counts.max())}, expected exactly 1"
+            )
         ]
     return []
 
@@ -1017,7 +1019,7 @@ REGRESSIONS = {
     "shared_weight_untouched": (
         check_shared_weight_untouched,
         [
-            dict(need_renorm=n, rsf=r, shared_w=w)
+            {"need_renorm": n, "rsf": r, "shared_w": w}
             for n, r in [(True, 1.0), (True, 2.5), (False, 2.5)]
             for w in [1.0, 0.4]
         ],
