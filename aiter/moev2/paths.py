@@ -98,6 +98,10 @@ class Path:
     means the path does not declare an architecture restriction.
     `why_not(call)`: why `claims` refuses the call, or None; read only under
     AITER_MOE_EXPLAIN, for the calls no active path takes.
+    `resolve(call)`: the `Resolution` `run(call)` would dispatch on, without running
+    it (shapes, dtypes and weight tags only, so meta tensors do), or None if the path
+    declines the key. `MoeEngine.prepare` resolves its buckets with it; None for paths
+    the engine does not run.
     """
 
     name: str
@@ -111,6 +115,7 @@ class Path:
     supported_archs: frozenset[str] = frozenset()
     why_not: Callable[[Mapping], str | None] | None = None
     takes: Callable[[object], bool] | None = None
+    resolve: Callable[[Mapping], object] | None = None
 
     def __post_init__(self):
         if self.entry not in ENTRIES:
