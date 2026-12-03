@@ -174,7 +174,6 @@ jobs:
         build_aiter_wheels
         Standard Tests (1 GPU)
         Standard Test Results
-        Aiter Test Gate
 
   ci_config:
     if: >-
@@ -1712,7 +1711,7 @@ jobs:
 
   aiter-test-gate:
     name: Aiter Test Gate
-    if: ${{ always() && needs.ci-gate.outputs.should_run == 'true' }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     needs:
       - detect_aiter_test_scope
@@ -1780,6 +1779,23 @@ jobs:
           if [ "${RUN_TESTS}" != "true" ] && [ "${multigpu_required}" != "true" ]; then
             echo "Aiter tests are not required for this change." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+
+          if [ "${CI_GATE_SHOULD_RUN}" != "true" ]; then
+            case "${CI_GATE_REASON}" in
+              existing-heavy-ci-run|ignored-paths-only|draft-pull-request|non-main-base-branch|pull-request-closed)
+                echo "Aiter tests are not required to run in this workflow: ${CI_GATE_REASON}." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              not-approved|changes-requested|review-not-approved-event)
+                echo "::error::Aiter tests are required but the current PR revision is not approved for heavy CI: ${CI_GATE_REASON}"
+                exit 1
+                ;;
+              *)
+                echo "::error::Aiter tests are required, but the heavy CI gate did not allow them to run: ${CI_GATE_REASON:-unknown}"
+                exit 1
+                ;;
+            esac
           fi
 
           failed=()
