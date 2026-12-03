@@ -17,6 +17,7 @@ import torch
 
 import aiter
 from aiter import (
+    FusedAttentionTailPlan,
     dtypes,
 )
 from aiter import (
@@ -1789,6 +1790,30 @@ def check_h64_wide_decode(tokens, position_dtype):
         workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
         with _raises(RuntimeError, match="workspace"):
             public_v41(**args, num_splits=2, workspace=workspace)
+
+    if 144 <= tokens <= 768:
+        prefix = args["kv_indptr_prefix"]
+        extend = args["kv_indptr_extend"]
+        plan = FusedAttentionTailPlan(prefix, extend)
+        replay = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(replay):
+            plan.update(prefix, extend)
+            planned_out, planned_scale, _ = public_v41(**args, tail_plan=plan)
+        ends = prefix[-1:].clone(), extend[-1:].clone()
+        for empty_last in (False, True, False):
+            if empty_last:
+                prefix[-1:].copy_(prefix[-2:-1])
+                extend[-1:].copy_(extend[-2:-1])
+            else:
+                prefix[-1:].copy_(ends[0])
+                extend[-1:].copy_(ends[1])
+            replay.replay()
+            actual = dequantize(planned_out, planned_scale)
+            if empty_last:
+                direct, scale, _ = public_v41(**args)
+                _check_output(actual, dequantize(direct, scale))
+            else:
+                _check_output(actual, expected)
 
 
 def check_prefill_address_width(wide_view, rows, tokens, heads=64, topk=1024):

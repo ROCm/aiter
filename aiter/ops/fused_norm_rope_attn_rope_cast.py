@@ -14,6 +14,7 @@ from ..jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 MD_NAME = "module_fused_norm_rope_attn_rope_cast"
 
 __all__ = [
+    "FusedAttentionTailPlan",
     "fused_norm_rope_attn_rope_cast",
     "fused_norm_rope_attn_rope_cast_bf16",
     "is_fused_norm_rope_attn_rope_cast_supported",
@@ -231,6 +232,102 @@ def _fused_norm_rope_attn_rope_cast_fwd(
     """Write outputs for the two-source FP8 interface, optionally with split-KV."""
 
 
+@compile_ops(MD_NAME, ffi_type="ctypes")
+def _fused_norm_rope_attn_rope_cast_planned_fwd(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor | None,
+    kv_scale: torch.Tensor | None,
+    kv_indices_extend: torch.Tensor | None,
+    kv_indptr_extend: torch.Tensor | None,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    out: torch.Tensor,
+    out_scale: torch.Tensor,
+    max_logits: torch.Tensor | None,
+    lse: torch.Tensor | None,
+    q_is_rotated: bool,
+    q_norm: bool,
+    norm_eps: float,
+    num_splits: int = 1,
+    workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
+    plan: torch.Tensor | None = None,
+) -> None:
+    """Write outputs for the two-source FP8 interface, optionally with split-KV."""
+
+
+@compile_ops(MD_NAME, ffi_type="ctypes")
+def _prepare_h64_tail_plan(
+    prefix: torch.Tensor, extend: torch.Tensor, plan: torch.Tensor
+) -> None:
+    """Fill preallocated work offsets and records from the two live CSR ranges."""
+
+
+class FusedAttentionTailPlan:
+    """Prepare GPU work records for fixed forward and reduction graph nodes.
+
+    Supports the H64, 512+128 capacity, two-source gfx950 layout
+    at T=144..768. The constructor prepares the initial plan. Update after CSR changes on the consumer stream. Layers
+    with identical CSR boundaries can share read-only records. At T=601..640
+    a worker completes a whole query before taking its planned tail task. Split plans
+    also own mutable partials and require exclusive or serialized execution.
+    """
+
+    def __init__(self, kv_indptr_prefix, kv_indptr_extend, *, workspace=None):
+        t = self.tokens = kv_indptr_prefix.numel() - 1
+        if not 144 <= t <= 768:
+            raise ValueError("H64 tail plans support T=144..768")
+        if 513 <= t <= 520:
+            splits = 8
+        elif 257 <= t <= 264 or 521 <= t <= 560:
+            splits = 4
+        elif 561 <= t <= 640:
+            splits = 2
+        else:
+            splits = 1
+        self.splits = splits
+        device = kv_indptr_prefix.device
+        n = t - (256 if t <= 264 else 512) if splits > 1 else 0
+        if t <= 256:
+            words = 2 + 4 * t
+        elif t > 640:
+            words = 5 * t + 5
+        else:
+            records = max(1, n) + 1 + t + n * (splits - 1)
+            words = (records + 3) // 4 * 4 + 4 * t
+        self.workspace = None
+        self.metadata = torch.empty(words, dtype=torch.int32, device=device)
+        if self.splits > 1:
+            shape = (n, self.splits, 64, 516)
+            if workspace is not None:
+                if (
+                    workspace.shape != shape
+                    or workspace.dtype != torch.float32
+                    or workspace.device != device
+                    or not workspace.is_contiguous()
+                ):
+                    raise ValueError("incompatible shared partial workspace")
+                self.workspace = workspace
+            else:
+                self.workspace = torch.empty(shape, dtype=torch.float32, device=device)
+        self.update(kv_indptr_prefix, kv_indptr_extend)
+
+    def update(self, kv_indptr_prefix, kv_indptr_extend):
+        if (
+            kv_indptr_prefix.numel() != self.tokens + 1
+            or kv_indptr_extend.numel() != self.tokens + 1
+        ):
+            raise ValueError("work plan and CSR batch sizes must match")
+        _prepare_h64_tail_plan(kv_indptr_prefix, kv_indptr_extend, self.metadata)
+
+
 # An H64 two-way split whose CTA pairs reduce in-kernel synchronizes each pair
 # through zeroed flag words (one 128-byte line per token) that the kernel leaves
 # zero. Launches that may run concurrently need separate flags, so the default
@@ -283,6 +380,7 @@ def fused_norm_rope_attn_rope_cast(
     num_splits: int = 0,
     workspace: torch.Tensor | None = None,
     split_flags: torch.Tensor | None = None,
+    tail_plan: FusedAttentionTailPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fuse Q preparation, two-source FP8 attention and output RoPE/quantization.
 
@@ -362,6 +460,15 @@ def fused_norm_rope_attn_rope_cast(
     order. Pass distinct flags for concurrent replay. Both reductions produce
     bitwise identical results.
 
+    Pass a FusedAttentionTailPlan for fixed forward and reduction graph nodes on
+    gfx950, with separate wide H64 KV planes and T=144..768. The plan stores
+    work derived from the two CSR boundaries. Call plan.update after writing
+    those boundaries on the consumer stream and before their first consumer.
+    Layers reading identical boundaries on that stream can reuse one update.
+    Unsplit queries write the final result directly; the reduction handles
+    only partial outputs. A plan with partial workspace requires serialized
+    use. Omit tail_plan to retain the default dispatch.
+
     All tensors must be on q.device. Output buffers must be contiguous and
     disjoint from inputs and each other. Warm up before graph capture.
     """
@@ -393,6 +500,16 @@ def fused_norm_rope_attn_rope_cast(
         )
     if type(num_splits) is not int or not 0 <= num_splits <= 32:
         raise ValueError("num_splits must be an integer in [0,32]")
+    if tail_plan is not None and tail_plan.tokens != t:
+        raise ValueError("work plan and query batch sizes must match")
+    if tail_plan is not None:
+        if h != 64 or num_splits not in (0, tail_plan.splits):
+            raise ValueError("incompatible H64 work plan")
+        num_splits = tail_plan.splits
+        if workspace is None:
+            workspace = tail_plan.workspace
+        if split_flags is not None:
+            raise ValueError("a tail plan cannot be combined with split_flags")
     if num_splits == 0:
         num_splits = 1
         if t:
@@ -457,7 +574,8 @@ def fused_norm_rope_attn_rope_cast(
     if num_splits == 1 and workspace is not None:
         raise ValueError("workspace requires num_splits > 1")
     if (
-        split_flags is None
+        tail_plan is None
+        and split_flags is None
         and num_splits == 2
         and h == 64
         and t > 48
@@ -471,7 +589,12 @@ def fused_norm_rope_attn_rope_cast(
         out_scale = torch.empty(
             (t, h // 8, 128), device=q.device, dtype=torch.float8_e8m0fnu
         )
-    _fused_norm_rope_attn_rope_cast_fwd(
+    op = (
+        _fused_norm_rope_attn_rope_cast_fwd
+        if tail_plan is None
+        else _fused_norm_rope_attn_rope_cast_planned_fwd
+    )
+    op(
         q,
         unified_kv,
         unified_kv_scale,
@@ -496,6 +619,7 @@ def fused_norm_rope_attn_rope_cast(
         num_splits,
         workspace,
         split_flags,
+        *((tail_plan.metadata,) if tail_plan is not None else ()),
     )
     return out, out_scale, lse
 

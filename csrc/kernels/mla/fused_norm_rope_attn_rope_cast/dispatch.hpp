@@ -71,7 +71,41 @@ inline constexpr int h64_compact_tail_base(int tokens, int splits)
     return 0;
 }
 
+inline int fixed_parts(int t)
+{
+    if(t >= 257 && t <= 264)
+        return 4;
+    if(t >= 513 && t <= 520)
+        return 8;
+    if(t >= 521 && t <= 560)
+        return 4;
+    if(t >= 561 && t <= 640)
+        return 2;
+    return 1;
+}
+inline constexpr bool staged_tail(int t) { return t > 600 && t <= 640; }
+inline int planned_tail_base(int t, int splits)
+{
+    return staged_tail(t) && splits == 2 ? 512 : h64_compact_tail_base(t, splits);
+}
+inline int fixed_words(int t)
+{
+    if(t <= 256)
+        return 2 + 4 * t;
+    if(t > 640)
+        return 5 * t + 5;
+    const int parts = fixed_parts(t), base = planned_tail_base(t, parts);
+    const int n = base ? t - base : 0;
+    int words   = (n ? n : 1) + 1 + t + n * (parts - 1);
+    return ((words + 3) & ~3) + 4 * t;
+}
+hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, int, hipStream_t);
+struct FusedNormRopeAttnRopeCastParams;
+hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, const int*, int, hipStream_t);
+hipError_t prepare_fixed_plan(const int*, const int*, int*, int, hipStream_t);
+hipError_t launch_fixed_empty_reduce(const int*, hipStream_t);
 hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+hipError_t reduce_h64_planned_tail(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
 hipError_t reduce_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
 hipError_t launch_h64_separate_kv32(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
 

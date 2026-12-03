@@ -21,6 +21,9 @@ template <int Q_TILE_SIZE_  = 16,
           typename D_OUT_   = bf16_t>
 struct FusedNormRopeAttnRopeCastTraits
 {
+    static constexpr bool FULL_WINDOW   = false;
+    static constexpr bool COMBINE_ROWS  = false;
+    static constexpr bool CACHE_INDICES = false;
     static constexpr int Q_TILE_SIZE  = Q_TILE_SIZE_;
     static constexpr int KV_TILE_SIZE = KV_TILE_SIZE_;
     static constexpr int NUM_WARPS    = NUM_WARPS_;
@@ -1773,7 +1776,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
     // The checked path retains independent segment traversal.
     constexpr bool merge_sources = CONTINUOUS && !CHECKED && !Extend;
     int extend_begin = 0, extend_len = 0;
-    if constexpr(merge_sources)
+    if constexpr(T::FULL_WINDOW)
+        extend_len = 128;
+    else if constexpr(merge_sources)
     {
         if(kargs.kv_indptr_extend)
         {
@@ -1783,7 +1788,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
         }
     }
     const int prefix_tiles = ceil_div(valid_kv_len, T::KV_TILE_SIZE);
-    const int num_kv_tiles = prefix_tiles + ceil_div(extend_len, T::KV_TILE_SIZE);
+    constexpr bool combine = T::COMBINE_ROWS && merge_sources;
+    const int num_kv_tiles = combine ? int(valid_kv_len + extend_len > 0)
+                                     : prefix_tiles + ceil_div(extend_len, T::KV_TILE_SIZE);
     if(num_kv_tiles <= 0)
         return;
 
@@ -1829,8 +1836,41 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
     int current_tile_begin     = 0;
     int current_stride         = Extend ? kargs.stride_kv_extend : kargs.stride_kv_prefix;
     int current_scale_stride = Extend ? kargs.stride_kv_scale_extend : kargs.stride_kv_scale_prefix;
-    auto load_row_ids        = [&](int tile_idx) {
-        if constexpr(merge_sources)
+    auto load_row_ids          = [&](int tile_idx) {
+        if constexpr(T::FULL_WINDOW)
+        {
+            const bool window = tile_idx >= prefix_tiles;
+            const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+            current_data  = window ? reinterpret_cast<const D_ATTN*>(kargs.kv_ptr) : p_kv;
+            current_scale = window ? reinterpret_cast<const D_ATTN*>(kargs.kv_scale_ptr) : p_scale;
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int row        = kv_rows[ig.value];
+                const int idx        = window ? 512 + min(tile_idx - prefix_tiles, 1) * 64 + row
+                                                       : min(tile_idx * 64 + row, valid_kv_len - 1);
+                kv_row_ids[ig.value] = cache[idx];
+            });
+        }
+        else if constexpr(combine && T::CACHE_INDICES)
+        {
+            const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int row = min(kv_rows[ig.value], valid_kv_len + extend_len - 1);
+                kv_row_ids[ig.value] =
+                    row < valid_kv_len ? cache[row] : ~cache[512 + row - valid_kv_len];
+            });
+        }
+        else if constexpr(combine)
+        {
+            static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
+                const int i = min(tile_idx * 64 + kv_rows[ig.value], valid_kv_len + extend_len - 1);
+                kv_row_ids[ig.value] =
+                    i < valid_kv_len ? kv_indices[row_idx_begin + i]
+                                              : ~kargs.kv_indices_extend[extend_begin + i - valid_kv_len];
+            });
+        }
+        else if constexpr(merge_sources)
         {
             // Prefetch visits tiles in order; switch these bases once per query.
             if(extend_len > 0 && tile_idx == prefix_tiles)
@@ -1847,7 +1887,15 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                 const int off =
                     min(kv_rows[ig.value] + (tile_idx - current_tile_begin) * T::KV_TILE_SIZE,
                         current_length - 1);
-                kv_row_ids[ig.value] = int64_t(current_indices[off]);
+                if constexpr(T::CACHE_INDICES)
+                {
+                    const auto* cache = reinterpret_cast<const OPUS_LDS_ADDR int*>(
+                        opus::make_smem(smem + T::smem_bytes() + 2 * 68 * sizeof(int)).ptr);
+                    const int source_offset = extend_len > 0 && tile_idx >= prefix_tiles ? 512 : 0;
+                    kv_row_ids[ig.value]    = cache[source_offset + off];
+                }
+                else
+                    kv_row_ids[ig.value] = int64_t(current_indices[off]);
             });
         }
         else
@@ -1894,7 +1942,9 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
         auto* flags   = reinterpret_cast<int*>(smem + T::smem_bytes()) + SLOT * 68;
         bool all_live = true;
         static_for<T::smem_n_sub_tile_rpt>([&](auto ig) {
-            const int64_t id = kv_row_ids[ig.value];
+            const int64_t encoded = kv_row_ids[ig.value];
+            const bool second     = combine && encoded < 0;
+            const int64_t id      = second ? ~encoded : encoded;
             int64_t data_off = 0, scale_off = 0;
             bool live = true;
             data_off =
@@ -1918,9 +1968,16 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                                                                   : kargs.stride_kv_scale_prefix));
             }
             const auto* dp =
-                live ? data_base + data_off : reinterpret_cast<const D_ATTN*>(safe_kv.data);
+                live ? (combine ? (second ? reinterpret_cast<const D_ATTN*>(kargs.kv_ptr) : p_kv) +
+                                      id * 512
+                                : data_base + data_off)
+                     : reinterpret_cast<const D_ATTN*>(safe_kv.data);
             const auto* sp =
-                live ? scale_base + scale_off : reinterpret_cast<const D_ATTN*>(safe_kv.scales);
+                live ? (combine ? (second ? reinterpret_cast<const D_ATTN*>(kargs.kv_scale_ptr)
+                                          : p_scale) +
+                                      id * 16
+                                : scale_base + scale_off)
+                     : reinterpret_cast<const D_ATTN*>(safe_kv.scales);
             kv_gmem[ig.value]  = dp + (lane_id % 8) * 16;
             scl_gmem[ig.value] = sp + (lane_id % 4) * 4;
             if(CHECKED && !(lane_id % 8))
@@ -1966,7 +2023,8 @@ __device__ __forceinline__ void attention_segment(const FusedNormRopeAttnRopeCas
                     smem, u_sv_dequant, deq_src, deq_scale, scale_rot);
         };
 
-        const int valid_rows = merge_sources && tile_idx >= prefix_tiles
+        const int valid_rows = combine ? valid_kv_len + extend_len - tile_idx * 64
+                               : merge_sources && tile_idx >= prefix_tiles
                                    ? extend_len - (tile_idx - prefix_tiles) * T::KV_TILE_SIZE
                                    : valid_kv_len - tile_idx * T::KV_TILE_SIZE;
         clear(v_s[CUR]);
@@ -2324,8 +2382,8 @@ __device__ __forceinline__ void pair_reduce(const FusedNormRopeAttnRopeCastParam
 
 // Shared device implementation for the source-compiled kernel specializations.
 template <class Traits, bool CHECKED, bool CONTINUOUS = false, bool Split = false>
-__device__ __forceinline__ void
-fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, char* smem)
+__device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
+    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1)
 {
     using namespace opus;
     using namespace fused_norm_rope_attn_rope_cast_fwd;
@@ -2334,7 +2392,9 @@ fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, c
     using D_ACC  = typename T::D_ACC;
     using D_OUT  = typename T::D_OUT;
 
-    const int q_token_idx   = T::PAIR_FUSED ? split_token<T>() : block_id_x();
+    const int q_token_idx   = work_token >= 0 ? work_token
+                              : T::PAIR_FUSED ? split_token<T>()
+                                              : block_id_x();
     const int h_block_start = T::NUM_HEADS == T::HEAD_TILE ? 0 : block_id_y() * T::HEAD_TILE;
 
     int lane_id = thread_id_x() % T::WARP_SIZE;
@@ -2530,11 +2590,13 @@ fused_norm_rope_attn_rope_cast_fwd_impl(FusedNormRopeAttnRopeCastParams kargs, c
 }
 
 template <class T, bool Split = false>
-__device__ __forceinline__ bool indices_valid(const FusedNormRopeAttnRopeCastParams& a)
+__device__ __forceinline__ bool indices_valid(const FusedNormRopeAttnRopeCastParams& a,
+                                              int work_token = -1)
 {
     __shared__ int invalid_wave[4];
-    const int t = fused_norm_rope_attn_rope_cast_fwd::split_token<T>(), lane = threadIdx.x % 64,
-              warp = threadIdx.x / 64;
+    const int t    = work_token >= 0 ? work_token
+                                     : fused_norm_rope_attn_rope_cast_fwd::split_token<T>(),
+              lane = threadIdx.x % 64, warp = threadIdx.x / 64;
     bool valid     = true;
     // Validate the independent row spaces before either tile loop can use them.
     // Read four contiguous indices per lane when the CSR range is aligned.
