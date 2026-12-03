@@ -81,6 +81,33 @@ mla_v12_effective_splits(const MlaMetadataV1KernelParameter& params, const int32
     return max(1, min(eff, params.num_splits));
 }
 
+__host__ __device__ __forceinline__ int32_t
+mla_v12_tile_passes(const MlaMetadataV1KernelParameter& params, const int32_t rows)
+{
+    if(params.qo_pass_rows <= 0)
+    {
+        return 1;
+    }
+    return max(integer_divide_ceil(rows * params.num_heads, params.qo_pass_rows), 1);
+}
+
+// Packed work items per request: qo_pack_tile_rows-row items when they take no more
+// passes than the request whole, else one.
+__host__ __device__ __forceinline__ int32_t
+mla_v12_pack_qo_tiles(const MlaMetadataV1KernelParameter& params, const int32_t seqlen_qo)
+{
+    const int32_t tile_rows = params.qo_pack_tile_rows;
+    if((tile_rows <= 0) || (seqlen_qo <= tile_rows))
+    {
+        return 1;
+    }
+    const int32_t tiles      = integer_divide_ceil(seqlen_qo, tile_rows);
+    const int32_t size       = integer_divide_ceil(seqlen_qo, tiles);
+    const int32_t cut_passes = (tiles - 1) * mla_v12_tile_passes(params, size) +
+                               mla_v12_tile_passes(params, seqlen_qo - (tiles - 1) * size);
+    return (cut_passes <= mla_v12_tile_passes(params, seqlen_qo)) ? tiles : 1;
+}
+
 template <typename Traits>
 __device__ __forceinline__ int32_t mla_v12_num_qo_tiles(const MlaMetadataV1KernelParameter& params,
                                                         const int32_t seqlen_qo)
@@ -89,7 +116,7 @@ __device__ __forceinline__ int32_t mla_v12_num_qo_tiles(const MlaMetadataV1Kerne
     {
         if(params.qo_pass_rows > 0)
         {
-            return 1;
+            return mla_v12_pack_qo_tiles(params, seqlen_qo);
         }
         // An empty request (graph padding) still needs one tile; zero tiles never advance the
         // planner past it.
@@ -108,16 +135,6 @@ __device__ __forceinline__ int32_t mla_v12_num_qo_tiles(const MlaMetadataV1Kerne
     }
 }
 
-__device__ __forceinline__ int32_t mla_v12_tile_passes(const MlaMetadataV1KernelParameter& params,
-                                                       const int32_t rows)
-{
-    if(params.qo_pass_rows <= 0)
-    {
-        return 1;
-    }
-    return max(integer_divide_ceil(rows * params.num_heads, params.qo_pass_rows), 1);
-}
-
 static constexpr int32_t kMlaV12PackTileTokens   = 64;
 static constexpr int32_t kMlaV12PackMinTiles     = 12;
 static constexpr int32_t kMlaV12PackTilesPerItem = 20;
@@ -130,6 +147,7 @@ __device__ bool mla_v12_pack_pays(const MlaMetadataV1KernelParameter& params,
 {
     int32_t saved_tiles = 0;
     int32_t rows        = 0;
+    int32_t max_rows    = 0;
     for(int32_t bid = lane_idx; bid < num_batches; bid += opus::get_warp_size())
     {
         const int32_t seqlen_kv =
@@ -141,10 +159,14 @@ __device__ bool mla_v12_pack_pays(const MlaMetadataV1KernelParameter& params,
         saved_tiles += integer_divide_ceil(seqlen_kv, kMlaV12PackTileTokens) *
                        (seqlen_qo - mla_v12_tile_passes(params, seqlen_qo));
         rows += seqlen_qo;
+        max_rows = max(max_rows, seqlen_qo);
     }
     saved_tiles = aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(saved_tiles);
     rows        = aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(rows);
-    const int32_t added_items = max((params.max_tile_passes - 1) * params.num_cu - rows, 0);
+    max_rows    = aiter::warpReduce<aiter::MaxFunctor, int32_t, opus::get_warp_size()>(max_rows);
+    // Priced on whole requests' passes, whether or not the plan cuts them into items.
+    const int32_t added_items =
+        max((mla_v12_tile_passes(params, max_rows) - 1) * params.num_cu - rows, 0);
     return saved_tiles >=
            kMlaV12PackMinTiles * params.num_cu + kMlaV12PackTilesPerItem * added_items;
 }
@@ -671,8 +693,13 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                     {
                         // round-robin CP: no local-causal trim (full local kv per
                         // work); kernel masks on global positions.
+                        // A packed item masks from its own last row: trim it by the
+                        // rows after it and measure kv_offset from its causal end.
+                        const bool packed_tile = (params.qo_pass_rows > 0) && (num_qo_tiles > 1);
                         int32_t batch_tail =
-                            params.is_cp_round_robin ? 0 : (num_qo_tiles - 1 - curr_qo_tile_idx);
+                            params.is_cp_round_robin ? 0
+                            : packed_tile ? (qo_state.get_end(curr_batch) - work_info.qo_end)
+                                          : (num_qo_tiles - 1 - curr_qo_tile_idx);
                         if constexpr(!Traits::kIsSparse)
                         {
                             if(params.qk_batch_ratio != 1)
@@ -693,7 +720,8 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         {
                             work_info.kv_end = opus::min(curr_kv_end - batch_tail, curr_kv_end);
                         }
-                        work_info.kv_offset = curr_kv_end - work_info.kv_end;
+                        work_info.kv_offset =
+                            curr_kv_end - (packed_tile ? batch_tail : 0) - work_info.kv_end;
                         if(Traits::kIsSparse && params.qk_batch_ratio == 1)
                         {
                             work_info.batch_idx = curr_batch / ori_seqlen_qo;
@@ -822,9 +850,12 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         if(page_size == 1)
                         {
                             // round-robin CP: no local-causal trim (see note above).
-                            int32_t batch_tail = params.is_cp_round_robin
-                                                     ? 0
-                                                     : (num_qo_tiles - 1 - curr_qo_tile_idx);
+                            const bool packed_tile =
+                                (params.qo_pass_rows > 0) && (num_qo_tiles > 1);
+                            int32_t batch_tail =
+                                params.is_cp_round_robin ? 0
+                                : packed_tile ? (qo_state.get_end(curr_batch) - work_info.qo_end)
+                                              : (num_qo_tiles - 1 - curr_qo_tile_idx);
                             if constexpr(!Traits::kIsSparse)
                             {
                                 if(params.qk_batch_ratio != 1)
@@ -844,7 +875,8 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                 cur_tail_done    = true;
                                 work_info.kv_end = opus::min(curr_kv_end, curr_kv_end - batch_tail);
                             }
-                            work_info.kv_offset = curr_kv_end - work_info.kv_end;
+                            work_info.kv_offset =
+                                curr_kv_end - (packed_tile ? batch_tail : 0) - work_info.kv_end;
                             if(Traits::kIsSparse && params.qk_batch_ratio == 1)
                             {
                                 work_info.batch_idx = curr_batch / ori_seqlen_qo;
@@ -1495,10 +1527,18 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
             ? mla_ps1_qo_pass_rows(
                   arch_id, num_heads, max_seqlen_qo, q_dtype, kv_dtype, flydsl_ps1, num_batches)
             : 0;
-    params.max_tile_passes =
-        (params.qo_pass_rows > 0)
-            ? integer_divide_ceil(max_seqlen_qo * num_heads, params.qo_pass_rows)
-            : 1;
+    params.qo_pack_tile_rows = mla_ps1_pack_tile_rows(num_heads, params.qo_pass_rows);
+    params.max_tile_passes   = 1;
+    if(params.qo_pass_rows > 0)
+    {
+        for(int32_t rows = 1; rows <= max_seqlen_qo; ++rows)
+        {
+            const int32_t tiles = mla_v12_pack_qo_tiles(params, rows);
+            params.max_tile_passes =
+                max(params.max_tile_passes,
+                    mla_v12_tile_passes(params, integer_divide_ceil(rows, tiles)));
+        }
+    }
     params.pack_rows_auto = (mla_ps1_pack_rows_mode() != 1);
 
     params.num_xcd = (arch_id == "gfx950") ? 8 : 1;

@@ -85,7 +85,7 @@ PS1_Q_SEQ_LENS = {
     # Past 128 / nhead rows the planner cuts the query into several qo tiles.
     32: (1, 2, 3, 4, 5, 6, 7, 8),
     64: (1, 2, 3, 4, 5, 6, 7, 8),
-    96: (1, 2, 3, 4, 5, 6, 8),
+    96: (1, 2, 3, 4, 5, 6, 7, 8),
     128: (1,),
 }
 # Query lengths ps1-vs-asm compares at (those ASM PS64 has kernels for).
@@ -106,8 +106,35 @@ ASM_PADDED_HEADS = {96: 128}
 # below it a longer query is cut into several qo tiles.
 PLANNER_PACKED_Q_BUDGET = 128
 # FP8 shapes eligible for row packing.
-ROW_PACKED_SHAPES = ((96, 5),)
+ROW_PACKED_SHAPES = ((96, 5), (96, 7), (96, 8))
 ROW_PACK_MIN_BATCHES = 16
+# Query-head rows one packed KV pass covers.
+ROW_PACK_PASS_ROWS = 128
+
+
+def _packed_tile_rows(nhead, q_seq_len):
+    """Rows of a packed request's largest work item: the planner cuts it into
+    items of the fewest rows that fill whole passes when that adds no pass."""
+
+    def passes(rows):
+        return -(-(rows * nhead) // ROW_PACK_PASS_ROWS)
+
+    env = os.environ.get("AITER_MLA_PS1_PACK_TILE_ROWS")
+    if env is None:
+        tile_rows = next(
+            r for r in itertools.count(1) if r * nhead % ROW_PACK_PASS_ROWS == 0
+        )
+    else:
+        try:
+            tile_rows = max(int(env), 0)
+        except ValueError:
+            tile_rows = 0
+    if tile_rows == 0 or q_seq_len <= tile_rows:
+        return q_seq_len
+    tiles = -(-q_seq_len // tile_rows)
+    size = -(-q_seq_len // tiles)
+    cut = (tiles - 1) * passes(size) + passes(q_seq_len - (tiles - 1) * size)
+    return size if cut <= passes(q_seq_len) else q_seq_len
 
 
 def _planner_q_tile_rows(
@@ -132,7 +159,7 @@ def _planner_q_tile_rows(
         except ValueError:
             pack = 0
         if pack == 1:
-            return q_seq_len
+            return _packed_tile_rows(nhead, q_seq_len)
         if pack != 0:
             return None
     if nhead * 2 > PLANNER_PACKED_Q_BUDGET:
@@ -387,7 +414,11 @@ def _build_ps1_metadata(
         len(seq_lens),
         is_cp_round_robin,
     )
-    expected = (1, q_seq_len) if qo_tile_size is None else (qo_tile_size,)
+    expected = (
+        (1, _packed_tile_rows(nhead, q_seq_len))
+        if qo_tile_size is None
+        else (qo_tile_size,)
+    )
     tile_rows = work_info[:, 3] - work_info[:, 2]
     if num_works and (int(tile_rows.max()) not in expected or int(tile_rows.min()) < 1):
         raise RuntimeError(
