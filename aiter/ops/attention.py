@@ -1150,7 +1150,7 @@ def pa_decode_bf16_asm(
 # allocated here; the C++ entry point only fills kernel arguments and launches.
 # ---------------------------------------------------------------------------
 @compile_ops(
-    "module_pa_muse_fp8_asm",
+    "module_pa_decode_bf16_asm",
     fc_name="pa_muse_fp8_asm",
     ffi_type="ctypes",
 )
