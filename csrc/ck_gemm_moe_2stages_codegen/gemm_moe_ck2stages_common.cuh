@@ -104,7 +104,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
     static constexpr ck::index_t D0Vec  = 1;
     static constexpr ck::index_t D1Vec  = PerTensorQuant ? 1 : EVec;
     static constexpr ck::index_t D2Vec  = 1;
-    // Unquantized (a16w16) instances take no scales.
+    // 16-bit (a16w16) instances take no scales, whatever quant type they are built for.
     static constexpr bool HasScales =
         !(std::is_same_v<A0DataType, B0DataType> && sizeof(A0DataType) == 2);
 
@@ -141,7 +141,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
     if(!HasScales &&
        (w1_scale.value_or(nullptr) != nullptr || a1_scale.value_or(nullptr) != nullptr))
     {
-        throw std::runtime_error("unquantized CK MoE stage 1 takes no w1_scale or a1_scale");
+        throw std::runtime_error("16-bit CK MoE stage 1 takes no w1_scale or a1_scale");
     }
 
     // do GEMM
@@ -312,7 +312,7 @@ void ck_moe_stage2_gemm(const hipStream_t& stream,
     static constexpr ck::index_t K0_B  = KPerBlock / BK1;
     static constexpr ck::index_t K0_M  = BLOCKSIZE / K0_A;
     static constexpr ck::index_t K0_N  = BLOCKSIZE / K0_B;
-    // Unquantized (a16w16) instances take no scales.
+    // 16-bit (a16w16) instances take no scales, whatever quant type they are built for.
     static constexpr bool HasScales =
         !(std::is_same_v<A0DataType, B0DataType> && sizeof(A0DataType) == 2);
 
@@ -349,7 +349,7 @@ void ck_moe_stage2_gemm(const hipStream_t& stream,
     if(!HasScales &&
        (w2_scale.value_or(nullptr) != nullptr || a2_scale.value_or(nullptr) != nullptr))
     {
-        throw std::runtime_error("unquantized CK MoE stage 2 takes no w2_scale or a2_scale");
+        throw std::runtime_error("16-bit CK MoE stage 2 takes no w2_scale or a2_scale");
     }
 
     // do GEMM

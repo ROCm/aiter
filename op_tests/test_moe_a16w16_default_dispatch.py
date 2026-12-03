@@ -465,11 +465,20 @@ def test_gfx950_stage2_selects_k_tile(inter_dim, block_m, quant_dtype):
 @pytest.mark.skipif(
     not (_GFX942 or _GFX950), reason="Exercises the a16w16 CK instances"
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "dtype,quant_type",
+    [
+        (torch.bfloat16, QuantType.No),
+        (torch.float16, QuantType.No),
+        (torch.bfloat16, QuantType.per_Tensor),
+        (torch.bfloat16, QuantType.per_Token),
+    ],
+)
 @pytest.mark.parametrize("stage", [1, 2])
 @pytest.mark.parametrize("scale", ["w", "a"])
-def test_a16w16_ck_rejects_scales(dtype, stage, scale):
-    # 16-bit CK instances are built without the scale code: a scale is an error.
+def test_a16w16_ck_rejects_scales(dtype, quant_type, stage, scale):
+    # 16-bit CK instances are built without the scale code for every quant type,
+    # so a scale is an error.
     tokens, experts, model_dim, inter_dim, topk = 4, 1, 256, 256, 1
     x = torch.zeros(tokens, model_dim, device="cuda", dtype=dtype)
     inter = torch.zeros(tokens, inter_dim, device="cuda", dtype=dtype)
@@ -491,8 +500,19 @@ def test_a16w16_ck_rejects_scales(dtype, stage, scale):
         out = torch.empty(tokens, model_dim, device="cuda", dtype=dtype)
         call = ck_moe_stage2_fwd
         operands = (inter, w1, w2)
+        # As in fused_moe, stage 2 gets routed weights: both stages use one JIT module.
+        given["sorted_weights"] = torch.ones(32, device="cuda")
     with pytest.raises(RuntimeError, match="takes no"):
-        call(*operands, sorted_ids, sorted_expert_ids, num_valid, out, topk, **given)
+        call(
+            *operands,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid,
+            out,
+            topk,
+            quant_type=quant_type,
+            **given,
+        )
 
 
 _K128_STAGE1 = (
