@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host entry point for cluster-owned gfx1250 MoE GEMM1 + GEMM2."""
+"""Host entry point for completion-counter gfx1250 MoE GEMM1 + GEMM2."""
 
 import torch
 
@@ -43,7 +43,7 @@ def flydsl_one_stage_moe(
         a2_scale: Dedicated intermediate E8M0 scale scratch.
         psum: Int32 expert ends. Expert starts must be aligned to tile_m,
             following grouped_moe_gfx1250's contiguous-M routing contract.
-        config: Validated tile, cluster, layout, and activation configuration.
+        config: Validated tile, worker, layout, and activation configuration.
         bias1: Optional bias matching config.bias1_mode.
         bias2: Optional bias matching config.bias2_mode.
         swiglu_limit: Existing stage1 activation clamp parameter.
@@ -53,6 +53,10 @@ def flydsl_one_stage_moe(
 
     Returns:
         The supplied output tensor. Routing and top-k gather/reduce are external.
+
+    A private counter workspace is reset on the launch stream on every call.
+    Graph capture includes this reset, so replay cannot reuse stale counters.
+    The reset precedes the single fused GEMM launch and has a separate cost.
     """
     from .kernels.one_stage_moe_gfx1250.kernel import make_one_stage_moe
 
@@ -117,7 +121,14 @@ def flydsl_one_stage_moe(
         raise ValueError(f"one-stage MoE requires gfx1250, got {arch}")
     if stream is None:
         stream = torch.cuda.current_stream(out.device)
-    with torch.cuda.device(out.device):
+    if stream.device != out.device:
+        raise ValueError("stream must be on the same GPU as out")
+    workers = config.workers or properties.multi_processor_count
+    workspace_words = config.workspace_words(capacity, workers)
+    with torch.cuda.device(out.device), torch.cuda.stream(stream):
+        # Allocate on the execution stream so the caching allocator tracks the
+        # asynchronous launch. Never cache this state across concurrent calls.
+        workspace = torch.zeros(workspace_words, dtype=torch.int32, device=out.device)
         _run_compiled(
             make_one_stage_moe(config),
             *(
@@ -135,8 +146,10 @@ def flydsl_one_stage_moe(
                     psum,
                     bias1 if bias1 is not None else a1,
                     bias2 if bias2 is not None else a1,
+                    workspace,
                 )
             ),
+            workers,
             capacity,
             float(swiglu_limit),
             float(situ_beta),

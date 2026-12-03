@@ -1310,12 +1310,7 @@ def _grouped_a8w4_tdm_moe(
                 num_buffers2,
                 _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm2),
             ),
-            cluster_size=int(
-                os.environ.get("AITER_FLYDSL_ONE_STAGE_CLUSTER_SIZE", "4")
-            ),
-            persistent_clusters=int(
-                os.environ.get("AITER_FLYDSL_ONE_STAGE_CLUSTERS", "0")
-            ),
+            workers=int(os.environ.get("AITER_FLYDSL_ONE_STAGE_WORKERS", "0")),
             activation=stage1_act,
             a_is_fp4=bool(_a_is_fp4),
             a_preshuffled=a_preshuffled,

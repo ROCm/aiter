@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host-only configuration for cluster-owned MoE work.
+"""Host-only configuration for completion-counter MoE work.
 
 This module deliberately has no torch/FlyDSL imports so scheduling constraints
 can be checked on a CPU host before compiling or launching a GPU kernel.
 """
 
 import dataclasses
+
+# Keep the task head and each row's counter on separate 128-byte regions.
+COUNTER_STRIDE = 32
 
 
 @dataclasses.dataclass(frozen=True)
@@ -44,12 +47,12 @@ class GemmTile:
 
 @dataclasses.dataclass(frozen=True)
 class OneStageMoeConfig:
-    """One cluster owns all N tiles of both GEMMs for one M tile.
+    """Independent workers exchange whole M tiles through completion counters.
 
-    persistent_clusters=0 launches one cluster per allocated M tile. A positive
-    value launches a bounded pool that strides over the live device-side rows.
-    The tile bodies use logical 1x1 clusters: only the outer kernel declares
-    the physical cluster, so no multicast or equal-iteration constraint exists.
+    workers=0 selects the device's multiprocessor count on the host. A positive
+    value sets the TG pool size. Workers claim one task at a time, with all
+    producer tickets preceding consumers; correctness does not require the
+    entire pool to reside simultaneously.
     """
 
     hidden: int
@@ -57,8 +60,7 @@ class OneStageMoeConfig:
     experts: int
     stage1: GemmTile = GemmTile()
     stage2: GemmTile = GemmTile()
-    cluster_size: int = 4
-    persistent_clusters: int = 0
+    workers: int = 0
     activation: int = 1
     a_is_fp4: bool = True
     a_preshuffled: bool = False
@@ -81,10 +83,8 @@ class OneStageMoeConfig:
             raise ValueError("stage1 N must contain whole N tiles")
         if self.hidden % self.stage2.tile_n:
             raise ValueError("stage2 N must contain whole N tiles")
-        if self.cluster_size not in (4, 8):
-            raise ValueError("cluster_size must be 4 or 8")
-        if self.persistent_clusters < 0:
-            raise ValueError("persistent_clusters must be nonnegative")
+        if self.workers < 0:
+            raise ValueError("workers must be nonnegative")
         if self.activation not in (1, 2, 3):
             raise ValueError("activation must be SiLU, SwiGLU, or SiTUv2 (1..3)")
         if self.a_preshuffled and not self.a_is_fp4:
@@ -101,3 +101,17 @@ class OneStageMoeConfig:
             2 * self.intermediate // self.stage1.tile_n,
             self.hidden // self.stage2.tile_n,
         )
+
+    def workspace_words(self, capacity: int, workers: int) -> int:
+        """Validate int32 ticket arithmetic and return reset workspace size."""
+        if capacity <= 0 or capacity % self.stage1.tile_m:
+            raise ValueError("output capacity must contain complete M tiles")
+        if workers <= 0:
+            raise ValueError("resolved workers must be positive")
+        m_tiles = capacity // self.stage1.tile_m
+        # Every worker claims one terminal ticket before exiting.
+        if capacity > 2**31 - self.stage1.tile_m or (
+            m_tiles * sum(self.n_tiles) + workers > 2**31 - 1
+        ):
+            raise ValueError("capacity and workers exceed int32 scheduler limits")
+        return (m_tiles + 1) * COUNTER_STRIDE

@@ -1,28 +1,35 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Two MoE GEMMs with cluster-local scheduling and no global ready flags."""
+"""Two MoE GEMMs with independent tasks and whole-row completion counters."""
 
 import functools
 import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
-from flydsl.expr.rocdl import cluster
+from flydsl.expr import range_constexpr, rocdl, tdm_ops
 
 from .. import communication_ops_utils as comm
+from ..gemm_common_gfx1250 import workgroup_barrier
 from ..mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
 )
-from .config import OneStageMoeConfig
+from ..tensor_shim import buf_base_i64
+from .config import COUNTER_STRIDE, OneStageMoeConfig
+
+
+def _counter_ptr(workspace, word):
+    """Return a naturally aligned device-global counter pointer."""
+    address = buf_base_i64(workspace) + fx.Int64(word) * 4
+    pointer_type = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4)
+    return fx.inttoptr(pointer_type, address)
 
 
 @functools.lru_cache(maxsize=128)
 def make_one_stage_moe(config: OneStageMoeConfig):
-    """Return a cached launcher for independent clusters of four or eight TGs."""
-    cluster_size = config.cluster_size
+    """Return a cached launcher for a persistent pool of independent TGs."""
     tile_m = config.stage1.tile_m
     n_tiles1, n_tiles2 = config.n_tiles
 
@@ -40,6 +47,8 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         psum: fx.Pointer,
         bias1: fx.Pointer,
         bias2: fx.Pointer,
+        workspace: fx.Pointer,
+        workers: fx.Int32,
         capacity: fx.Int32,
         swiglu_limit: fx.Float32,
         situ_beta: fx.Float32,
@@ -68,8 +77,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                 has_bias=config.bias1_mode if first else config.bias2_mode,
                 stage1_quant_out=int(first),
                 quant_wmma_rep=config.stage2.wmma_rep,
-                # Physical clustering belongs to the outer kernel. The tile
-                # body must never multicast: peers can have different N tails.
+                # Tasks have independent coordinates and need no multicast.
                 cluster_n=1,
                 cluster_m=1,
                 next_stage_prefetch=int(config.next_stage_prefetch),
@@ -104,7 +112,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         assert block == block2
         arena_bytes = max(layout1["arena"], layout2["arena"])
         kernel_name = (
-            f"one_stage_moe_c{cluster_size}_p{config.persistent_clusters}"
+            "one_stage_moe_counter"
             f"_H{config.hidden}_I{config.intermediate}_{name1}_{name2}"
         )
 
@@ -122,6 +130,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             psum: fx.Pointer,
             bias1: fx.Pointer,
             bias2: fx.Pointer,
+            workspace: fx.Pointer,
             capacity: fx.Int32,
             swiglu_limit: fx.Float32,
             situ_beta: fx.Float32,
@@ -129,94 +138,132 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         ):
             smem = fx.SharedAllocator(static=False)
             lds_holder[0] = smem.allocate(arena_bytes, 128)._ptr
-            block_id = fx.Int32(fx.block_idx.x)
-            cluster_id = block_id // cluster_size
-            rank = block_id % cluster_size
+            ticket_lds = fx.recast_iter(fx.Int32, smem.allocate(4, 4)._ptr)
+            tid = fx.Int32(fx.thread_idx.x)
             ends = fx.recast_iter(fx.Int32, psum)
             live_tiles = (ends[config.experts - 1] + tile_m - 1) // tile_m
-            stride = (
-                config.persistent_clusters
-                if config.persistent_clusters
-                else (capacity + tile_m - 1) // tile_m
-            )
+            producer_tasks = live_tiles * n_tiles1
+            total_tasks = producer_tasks + live_tiles * n_tiles2
+            active = fx.Int32(1)
 
-            # All peers choose the same M tile and expert. No ready flags,
-            # work queue atomics, or host readback of routing counts is needed.
-            for m_tile in range(cluster_id, live_tiles, stride):
-                row = m_tile * tile_m
-                lo = fx.Int32(0)
-                hi = fx.Int32(config.experts)
-                for _ in range_constexpr(
-                    max(1, math.ceil(math.log2(max(2, config.experts))) + 1)
-                ):
-                    mid = (lo + hi) >> 1
-                    idx = (mid < config.experts - 1).select(mid, config.experts - 1)
-                    right = ends[idx] <= row
-                    lo = right.select(mid + 1, lo)
-                    hi = right.select(hi, mid)
-                rows = ends[lo] - row
-                rows = (rows < tile_m).select(rows, tile_m)
-                meta_holder[0] = (lo, rows)
-
-                for n_tile in range(rank, n_tiles1, cluster_size):
-                    gemm1(
-                        a2,
-                        a1,
-                        w1,
-                        a1_scale,
-                        w1_scale,
-                        psum,
-                        bias1,
-                        a2_scale,
-                        out,
-                        capacity,
-                        fx.Int32(2 * config.intermediate),
-                        swiglu_limit,
-                        situ_beta,
-                        situ_linear_beta,
-                        m_tile,
-                        n_tile,
+            # A worker never reserves a future task while its current task is
+            # unfinished. Thus every producer is completed or executing before
+            # any consumer can wait, including with an oversubscribed grid.
+            while active != 0:
+                workgroup_barrier()
+                if tid == 0:
+                    ticket_lds[0] = fx.atomic_add(
+                        _counter_ptr(workspace, 0),
+                        fx.Int32(1),
+                        ordering=fx.AtomicOrdering.Monotonic,
+                        syncscope=rocdl.SyncScope.Agent,
                     )
-
-                # Even a TG with no N tile takes this path. Every writer wave
-                # drains both engines before the TG/cluster rendezvous.
-                tdm_ops.tensor_wait(0)
-                rocdl.s_wait_storecnt(0)
-                comm.fence_agent_release()
-                cluster.cluster_barrier()
-                comm.fence_agent_acquire()
-
-                for n_tile in range(rank, n_tiles2, cluster_size):
-                    gemm2(
-                        out,
-                        a2,
-                        w2,
-                        a2_scale,
-                        w2_scale,
-                        psum,
-                        bias2,
-                        a2_scale,
-                        out,
-                        capacity,
-                        fx.Int32(config.hidden),
-                        swiglu_limit,
-                        situ_beta,
-                        situ_linear_beta,
-                        m_tile,
-                        n_tile,
+                workgroup_barrier()
+                ticket = fx.Int32(
+                    rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(ticket_lds[0]))
+                )
+                if ticket < total_tasks:
+                    first = ticket < producer_tasks
+                    consumer_ticket = ticket - producer_tasks
+                    # Keep divisors constant so ticket decoding needs no
+                    # general integer division in the generated scheduler.
+                    m_tile = first.select(
+                        ticket // n_tiles1, consumer_ticket // n_tiles2
                     )
+                    n_tile = first.select(ticket % n_tiles1, consumer_ticket % n_tiles2)
+                    row = m_tile * tile_m
+                    lo = fx.Int32(0)
+                    hi = fx.Int32(config.experts)
+                    for _ in range_constexpr(
+                        max(1, math.ceil(math.log2(max(2, config.experts))) + 1)
+                    ):
+                        mid = (lo + hi) >> 1
+                        idx = (mid < config.experts - 1).select(mid, config.experts - 1)
+                        right = ends[idx] <= row
+                        lo = right.select(mid + 1, lo)
+                        hi = right.select(hi, mid)
+                    rows = ends[lo] - row
+                    rows = (rows < tile_m).select(rows, tile_m)
+                    meta_holder[0] = (lo, rows)
 
-                if const_expr(config.persistent_clusters > 0):
-                    # Keep the pool's cluster phase aligned before advancing
-                    # to another M tile. The full intermediate buffer is not
-                    # reused across M tiles or across concurrent invocations.
-                    cluster.cluster_barrier()
+                    counter = _counter_ptr(
+                        workspace, (fx.Int64(m_tile) + 1) * COUNTER_STRIDE
+                    )
+                    if first:
+                        gemm1(
+                            a2,
+                            a1,
+                            w1,
+                            a1_scale,
+                            w1_scale,
+                            psum,
+                            bias1,
+                            a2_scale,
+                            out,
+                            capacity,
+                            fx.Int32(2 * config.intermediate),
+                            swiglu_limit,
+                            situ_beta,
+                            situ_linear_beta,
+                            m_tile,
+                            n_tile,
+                        )
 
-        clusters = (
-            config.persistent_clusters
-            if config.persistent_clusters
-            else (capacity + tile_m - 1) // tile_m
-        )
+                        # Every writer wave drains payload and scale stores
+                        # before thread 0 publishes one complete N tile.
+                        tdm_ops.tensor_wait(0)
+                        rocdl.s_wait_storecnt(0)
+                        comm.fence_agent_release()
+                        workgroup_barrier()
+                        if tid == 0:
+                            fx.atomic_add(
+                                counter,
+                                fx.Int32(1),
+                                ordering=fx.AtomicOrdering.Release,
+                                syncscope=rocdl.SyncScope.Agent,
+                            )
+                    else:
+                        # Only one lane polls. Its acquire is carried across
+                        # the TG rendezvous; each reader wave also invalidates
+                        # before issuing device-scope payload/scale loads.
+                        if tid == 0:
+                            ready = fx.Int32(0)
+                            while ready < n_tiles1:
+                                ready = fx.Int32(
+                                    fx.generic_load(
+                                        counter,
+                                        dtype=fx.Int32,
+                                        memory_order=fx.AtomicOrdering.Acquire,
+                                        syncscope=rocdl.SyncScope.Agent,
+                                        volatile=True,
+                                    )
+                                )
+                                if ready < n_tiles1:
+                                    rocdl.s_sleep(1)
+                        workgroup_barrier()
+                        comm.fence_agent_acquire()
+                        gemm2(
+                            out,
+                            a2,
+                            w2,
+                            a2_scale,
+                            w2_scale,
+                            psum,
+                            bias2,
+                            a2_scale,
+                            out,
+                            capacity,
+                            fx.Int32(config.hidden),
+                            swiglu_limit,
+                            situ_beta,
+                            situ_linear_beta,
+                            m_tile,
+                            n_tile,
+                        )
+
+                else:
+                    active = fx.Int32(0)
+
         kernel(
             out,
             a1,
@@ -230,15 +277,14 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             psum,
             bias1,
             bias2,
+            workspace,
             capacity,
             swiglu_limit,
             situ_beta,
             situ_linear_beta,
-            value_attrs={"rocdl.cluster_dims": f"{cluster_size},1,1"},
         ).launch(
-            grid=(clusters * cluster_size, 1, 1),
+            grid=(workers, 1, 1),
             block=(block, 1, 1),
-            cluster=(cluster_size, 1, 1),
             stream=stream,
         )
 
