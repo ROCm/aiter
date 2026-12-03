@@ -72,6 +72,12 @@ ENV_NOT_CODE = frozenset(
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
+        # moe_fused_s12.py: whether and for how many tokens fused_moe fuses
+        # stage 1 and 2 (host side), and the occupancy of the fused kernel,
+        # which FlyDSL's own cache keys by it (not an AOT entry).
+        "AITER_MOE_FUSED_S12",
+        "AITER_MOE_FUSED_S12_MAX_ROWS",
+        "AITER_MOE_FUSED_S12_OCC",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -95,6 +101,21 @@ _MXSCALE_GEMM = (
     "kernels/mfma_preshuffle_pipeline.py",
     "kernels/communication_ops_utils.py",
 )
+_MXMOE_GEMM2 = (
+    "kernels/mxmoe_dispatcher.py",
+    "kernels/mxmoe_gemm_v2.py",
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/dpp_utils.py",
+    "kernels/act.py",
+    "kernels/layout_utils.py",
+)
+_MXMOE_GEMM2_ENV = (
+    "MXFP4_G2_ASCALE_PF",
+    "MXFP4_G2_BF16_LDS",
+    "MXFP4_G2_BHOIST",
+    "MXFP4_G2_PREFETCH_IDS",
+    "MXFP4_G2_SPART",
+)
 _MX_MOE = (
     "kernels/mixed_moe_gemm_2stage_common.py",
     "kernels/act.py",
@@ -102,6 +123,15 @@ _MX_MOE = (
     "kernels/mfma_epilogues.py",
     "kernels/mfma_preshuffle_pipeline.py",
     "moe_common.py",
+    # imported by mixed_moe_gemm_2stage_common.py; it fuses an mxmoe_gemm2 stage 2
+    "kernels/moe_fused_s12.py",
+    *_MXMOE_GEMM2,
+)
+# mixed_moe_gemm_2stage_common.py reads them in the stage-1 build: the exact FP8 rule.
+_MX_MOE_ENV = (
+    *_MXMOE_GEMM2_ENV,
+    "AITER_MOE_S1_FP8_EXACT",
+    "AITER_MOE_S1_FP8_EXACT_KEYS",
 )
 _GFX1250_GEMM = (
     "kernels/act.py",
@@ -285,15 +315,19 @@ AOT_CACHES = {
     },
     "mixed_moe_gemm1": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_moe_gemm2": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_fhmoe_gemm1": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mixed_fhmoe_gemm2": {
         "sources": _MX_MOE,
+        "env": _MX_MOE_ENV,
     },
     "mxfp4_moe_gemm1": {
         "sources": (
@@ -305,21 +339,8 @@ AOT_CACHES = {
         ),
     },
     "mxmoe_gemm2": {
-        "sources": (
-            "kernels/mxmoe_dispatcher.py",
-            "kernels/mxmoe_gemm_v2.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/dpp_utils.py",
-            "kernels/act.py",
-            "kernels/layout_utils.py",
-        ),
-        "env": (
-            "MXFP4_G2_ASCALE_PF",
-            "MXFP4_G2_BF16_LDS",
-            "MXFP4_G2_BHOIST",
-            "MXFP4_G2_PREFETCH_IDS",
-            "MXFP4_G2_SPART",
-        ),
+        "sources": _MXMOE_GEMM2,
+        "env": _MXMOE_GEMM2_ENV,
     },
     "moe_reduction": {
         "sources": (
