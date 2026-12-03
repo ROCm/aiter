@@ -35,14 +35,21 @@ def _config(key, T=0, residual_added=False):
     return {**cfg[kind], **tuned}
 
 
-def _out(prefix, quant_dtype):
-    out = torch.empty_like(
-        prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
-    )
+def _out(prefix, quant_dtype, out=None, out_scale=None):
+    """The call's output (and fp8 scale): the caller's buffers when given."""
+    if out is None:
+        out = torch.empty_like(
+            prefix,
+            dtype=quant_dtype or prefix.dtype,
+            memory_format=torch.contiguous_format,
+        )
     if quant_dtype is None:
         return out, None, 0.0
-    scale = torch.empty((prefix.shape[0], 1), device=prefix.device, dtype=torch.float32)
-    return out, scale, float(torch.finfo(quant_dtype).max)
+    if out_scale is None:
+        out_scale = torch.empty(
+            (prefix.shape[0], 1), device=prefix.device, dtype=torch.float32
+        )
+    return out, out_scale, float(torch.finfo(quant_dtype).max)
 
 
 def _pieces(nch, chunk):
@@ -64,18 +71,61 @@ def _block_tiles(num_blocks, hidden, nch, chunk, lds_max):
 
 
 def _check(
-    prefix, delta, blocks, num_blocks, block_write_idx, quant_dtype, residual_added
+    prefix,
+    delta,
+    blocks,
+    weights,
+    num_blocks,
+    block_write_idx,
+    quant_dtype,
+    residual_added,
 ):
-    assert (
+    T, H = prefix.shape
+    dev = prefix.get_device()
+    if not (
         prefix.stride(-1) == 1
+        and blocks.dim() == 3
+        and blocks.shape[0] >= T
+        and blocks.shape[2] == H
         and blocks.stride(-1) == 1
-        and blocks.stride(1) == prefix.shape[1]
-    )
-    assert num_blocks <= blocks.shape[1] and block_write_idx < blocks.shape[1]
-    assert block_write_idx < 0 or block_write_idx >= num_blocks
-    assert delta is None or delta.stride(-1) == 1
-    assert not (residual_added and delta is not None), "residual_added: pass delta=None"
-    assert quant_dtype in (None, torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and blocks.stride(1) == H
+        and blocks.get_device() == dev
+    ):
+        raise ValueError(
+            "attn_res: blocks must be a row-major [T, B, H] tensor on the prefix device"
+        )
+    if delta is not None and not (
+        delta.shape == prefix.shape
+        and delta.stride(-1) == 1
+        and delta.get_device() == dev
+    ):
+        raise ValueError(
+            "attn_res: delta must be a row-major [T, H] tensor like prefix"
+        )
+    if not (
+        0 <= num_blocks <= blocks.shape[1]
+        and block_write_idx < blocks.shape[1]
+        and (block_write_idx < 0 or block_write_idx >= num_blocks)
+    ):
+        raise ValueError(
+            f"attn_res: num_blocks {num_blocks} / block_write_idx {block_write_idx} "
+            f"out of range for {blocks.shape[1]} blocks"
+        )
+    if residual_added and delta is not None:
+        raise ValueError("residual_added: pass delta=None")
+    if quant_dtype not in (None, torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        raise ValueError(f"attn_res: unsupported quant_dtype {quant_dtype}")
+    packed = []
+    for w in weights:
+        if w is not None:
+            if w.numel() != H or w.get_device() != dev:
+                raise ValueError(
+                    f"attn_res: weights must have {H} elements on the prefix device"
+                )
+            if not w.is_contiguous():
+                w = w.contiguous()
+        packed.append(w)
+    return packed
 
 
 def attn_res_produce(
@@ -94,11 +144,20 @@ def attn_res_produce(
     quant_dtype=None,
     store_prefix=True,
     residual_added=False,
+    out=None,
+    out_scale=None,
     launch=None,
 ):
     """One call; with w_next [K, H] it also returns the mixtures [T, K, H] and stats [T, K, 2] of the next K calls."""
-    _check(
-        prefix, delta, blocks, num_blocks, block_write_idx, quant_dtype, residual_added
+    norm_weight, qk_weight, output_norm_weight = _check(
+        prefix,
+        delta,
+        blocks,
+        (norm_weight, qk_weight, output_norm_weight),
+        num_blocks,
+        block_write_idx,
+        quant_dtype,
+        residual_added,
     )
     T, H = prefix.shape
     ahead = w_next is not None and w_next.shape[0] > 0
@@ -106,7 +165,7 @@ def attn_res_produce(
         num_blocks > 0 and w_next.dtype == torch.float32 and w_next.is_contiguous()
     )
     k = w_next.shape[0] if ahead else 0
-    out, scale, qmax = _out(prefix, quant_dtype)
+    out, scale, qmax = _out(prefix, quant_dtype, out, out_scale)
     mix = torch.empty(
         (T, k, H) if ahead else (1,), device=prefix.device, dtype=torch.float32
     )
@@ -195,15 +254,26 @@ def attn_res_consume(
     quant_dtype=None,
     store_prefix=True,
     residual_added=False,
+    out=None,
+    out_scale=None,
 ):
     """One call that reads one mixture row mix [T, H] and stats [T, 2] instead of the blocks."""
+    norm_weight, qk_weight, output_norm_weight = _check(
+        prefix,
+        delta,
+        blocks,
+        (norm_weight, qk_weight, output_norm_weight),
+        0,
+        block_write_idx,
+        quant_dtype,
+        residual_added,
+    )
     T, H = prefix.shape
-    assert not (residual_added and delta is not None), "residual_added: pass delta=None"
     c = _config("consf" if quant_dtype is not None else "consb", T, residual_added)
     nslot, num_warps = c["nslot"], c["num_warps"]
     assert prefix.stride(-1) == 1 and (delta is None or delta.stride(-1) == 1)
     assert mix.shape == prefix.shape and mix.stride(-1) == 1 and stats.stride(-1) == 1
-    out, scale, qmax = _out(prefix, quant_dtype)
+    out, scale, qmax = _out(prefix, quant_dtype, out, out_scale)
     epl = 32 // num_warps
     chunk = 32 * epl * num_warps
     assert H % chunk == 0
@@ -273,14 +343,13 @@ def attn_res(
     quant_dtype=None,
     store_prefix=True,
     residual_added=False,
+    out=None,
+    out_scale=None,
 ):
     """One AttnRes call. Returns out, or (out, scale) with quant_dtype."""
-    _check(
-        prefix, delta, blocks, num_blocks, block_write_idx, quant_dtype, residual_added
-    )
     T, H = prefix.shape
     if T == 0:
-        out, scale, _ = _out(prefix, quant_dtype)
+        out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
         return out if scale is None else (out, scale)
     c = _config(
         f"n{num_blocks}{'f' if quant_dtype is not None else 'b'}", T, residual_added
@@ -308,9 +377,21 @@ def attn_res(
             store_prefix=store_prefix,
             residual_added=residual_added,
             launch=c,
+            out=out,
+            out_scale=out_scale,
         )
         return res[0] if quant_dtype is None else res
-    out, scale, qmax = _out(prefix, quant_dtype)
+    norm_weight, qk_weight, output_norm_weight = _check(
+        prefix,
+        delta,
+        blocks,
+        (norm_weight, qk_weight, output_norm_weight),
+        num_blocks,
+        block_write_idx,
+        quant_dtype,
+        residual_added,
+    )
+    out, scale, qmax = _out(prefix, quant_dtype, out, out_scale)
     epl = 32 // num_warps
     chunk = 32 * epl * num_warps
     nch = triton.cdiv(H, chunk)
@@ -440,8 +521,8 @@ def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
     ahead_k = {int(n): k for n, k in _config("ahead_k").items()}
     role, src, groups, i = ["plain"] * len(calls), [None] * len(calls), [], 0
     while i < len(calls):
-        n, j = calls[i]["n"], i
-        while j < len(calls) and calls[j]["n"] == n:
+        n, eps, j = calls[i]["n"], calls[i]["eps"], i
+        while j < len(calls) and (calls[j]["n"], calls[j]["eps"]) == (n, eps):
             j += 1
         for g in (
             range(i, j, ahead_k.get(n, 0) + 1) if use_ahead and n in ahead_k else ()
@@ -457,8 +538,28 @@ def attn_res_schedule(calls, use_ahead=True, *, residual_added=False):
                 for c in range(g + 1, e):
                     role[c], src[c] = "consume", (len(groups) - 1, c - g - 1)
         i = j
+    keys = [
+        (
+            c["n"],
+            c["block_write_idx"],
+            c["quant_dtype"],
+            c["eps"],
+            c["output_norm_eps"],
+            c["store_prefix"],
+            residual_added,
+            c["norm_weight"].data_ptr(),
+            c["qk_weight"].data_ptr(),
+            (
+                None
+                if c["output_norm_weight"] is None
+                else c["output_norm_weight"].data_ptr()
+            ),
+        )
+        for c in calls
+    ]
     return {
         "calls": calls,
+        "keys": keys,
         "residual_added": residual_added,
         "role": role,
         "src": src,
@@ -483,6 +584,8 @@ def attn_res_inplace(
     quant_dtype=None,
     store_prefix=True,
     residual_added=False,
+    out=None,
+    out_scale=None,
     schedule=None,
     call_idx=None,
     hidden=7168,
@@ -502,11 +605,22 @@ def attn_res_inplace(
         if schedule is not None and i is not None and 0 <= i < len(schedule["calls"])
         else None
     )
-    if c is None or (c["n"], c["block_write_idx"], c["quant_dtype"]) != (
+    if c is not None and schedule["keys"][i] != (
         num_blocks,
         block_write_idx,
         quant_dtype,
+        eps,
+        output_norm_eps,
+        store_prefix,
+        residual_added,
+        norm_weight.data_ptr(),
+        qk_weight.data_ptr(),
+        None if output_norm_weight is None else output_norm_weight.data_ptr(),
     ):
+        c = None
+    if c is None:
+        if schedule is not None:
+            schedule["mix"].clear()
         args = (
             prefix,
             delta,
@@ -524,6 +638,8 @@ def attn_res_inplace(
             quant_dtype=quant_dtype,
             store_prefix=store_prefix,
             residual_added=residual_added,
+            out=out,
+            out_scale=out_scale,
         )
     if i <= schedule["last"]:
         schedule["mix"].clear()
@@ -535,6 +651,8 @@ def attn_res_inplace(
         "quant_dtype": c["quant_dtype"],
         "store_prefix": c["store_prefix"],
         "residual_added": schedule["residual_added"],
+        "out": out,
+        "out_scale": out_scale,
     }
     args = (c["block_write_idx"], c["eps"], c["output_norm_eps"])
     r = role[i]
