@@ -1111,6 +1111,7 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
     k, v = params.k, params.v
     return (
         params.all_decode
+        and params.num_seqs <= 65535
         and num_segments > 1
         and params.q_dtype in (torch.bfloat16, e4m3_dtype)
         and params.num_queries_per_kv == 8

@@ -326,6 +326,7 @@ specialised producer takes.
   more than one segment, GQA 8, head size 64, page = tile = 64, an even
   KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q, and no sliding window,
   softcap, ALiBi, qq_bias or output scale.
+  Its batch must fit grid axis 1 (at most 65535 slots); larger batches use 3D.
 - `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
 
 ## Autotune

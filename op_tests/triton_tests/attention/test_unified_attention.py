@@ -449,14 +449,14 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
     class Meta:
         """Shape/dtype/stride metadata only: the gate reads no tensor data."""
 
-        def __init__(self, shape, dtype):
+        def __init__(self, shape, dtype, strides=None):
             self.shape = torch.Size(shape)
             self.dtype = dtype
             st, acc = [], 1
             for n in reversed(shape):
                 st.append(acc)
                 acc *= n
-            self._strides = tuple(reversed(st))
+            self._strides = tuple(reversed(st)) if strides is None else strides
 
         def stride(self, dim):
             return self._strides[dim]
@@ -465,6 +465,7 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
         kv = Meta((16, 64, hkv, 64), e4m3_dtype)
         return SimpleNamespace(
             all_decode=True,
+            num_seqs=1,
             shuffled_kv_cache=False,
             sliding_window=-1,
             softcap=0,
@@ -494,9 +495,32 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
     assert not ua.decode_2h_supported(
         params(Meta((1, 24, 64), torch.bfloat16), 24, 3), 64, 4
     )
+
+    def changed(**fields):
+        return SimpleNamespace(**{**vars(params(bf16_q)), **fields})
+
+    assert ua.decode_2h_supported(changed(num_seqs=65535), 64, 4)
     # one case per restriction: the predicate rejects it and the selector, with the
     # table section present, still takes the 3D launcher
     rejected = {
+        "axis-1 batch limit": changed(num_seqs=65536),
+        "prefill": changed(all_decode=False),
+        "query/key head 32": changed(head_size=32),
+        "value head 32": changed(head_size_v=32),
+        "page 128": changed(block_size=128),
+        "shuffled KV": changed(shuffled_kv_cache=True),
+        "bf16 K": changed(kv_cache_dtype=torch.bfloat16),
+        "bf16 V": changed(v_cache_dtype=torch.bfloat16),
+        "query inner stride": params(
+            Meta((1, 32, 64), torch.bfloat16, strides=(4096, 128, 2))
+        ),
+        "different K/V shapes": changed(v=Meta((16, 64, 4, 32), e4m3_dtype)),
+        "K head stride": changed(
+            k=Meta((16, 64, 4, 64), e4m3_dtype, strides=(32768, 512, 128, 1))
+        ),
+        "V inner stride": changed(
+            v=Meta((16, 64, 4, 64), e4m3_dtype, strides=(32768, 512, 128, 2))
+        ),
         "GQA 4 (not 8)": params(bf16_q, hq=32, hkv=8),
         "sliding window": SimpleNamespace(
             **{**vars(params(bf16_q)), "sliding_window": 128}
@@ -509,6 +533,12 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
         ),
     }
     _steer_decode(monkeypatch, two_heads=True)
+    for tile, segments in ((32, 4), (64, 1)):
+        assert not ua.decode_2h_supported(params(bf16_q), tile, segments)
+        assert (
+            ua._select_triton_split_decode(params(bf16_q), tile, segments)
+            is ua._unified_attention_3d_triton
+        )
     for name, p in rejected.items():
         assert not ua.decode_2h_supported(p, 64, 4), name
         assert (
@@ -543,6 +573,9 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
     )
     assert not has_unified_attention_config(
         "attn_decode_2h", backend="triton", arch="gfx950"
+    )
+    assert not has_unified_attention_config(
+        "attn_decode_2h", backend="triton", arch="gfx1250-strict"
     )
 
 
