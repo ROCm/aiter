@@ -20,7 +20,8 @@ Covered, on the fp4 and fp8 dispatch wires (a4w4 and a8w4) plus a bf16 wire:
   * the members ATOM's Triton path reaches (_dispatch, _combine, _arena, _config);
   * the deprecated keyword constructor builds what from_recipe builds, and
     required_vmm_bytes covers exactly what the arena allocates;
-  * a caller's a1_scale on a quantizing dispatch wire is refused.
+  * a caller's a1_scale on a quantizing dispatch wire is refused;
+  * on the compact dispatch, m_tile() is the tile the step actually used.
 """
 
 from __future__ import annotations
@@ -517,6 +518,38 @@ def _check_a1_scale_refused(ctx):
         ctx.comm.barrier()
 
 
+def _check_m_tile(ctx):
+    """m_tile() against the tile the step actually used.
+
+    Checked against the compact dispatch's own resolved step (``_step.align_m``,
+    read off the instance right after forward()): the mori dispatch does not keep
+    the GEMM's resolved tile anywhere on the instance (it is resolved deep inside
+    fused_moe's grouped-GEMM CSV lookup, per call, not stored), so its pairings are
+    skipped here -- covered instead by tests/test_mega_moe_gfx1250_recipe.py's CPU
+    checks of resolve_tdm_tiles's/resolve_strict_q_dtype_a's q_dtype_a and
+    CSV-row wiring.
+    """
+    for label, *pairing in PAIRINGS:
+        if pairing[0] != "compact":
+            continue
+        step_cq = pairing[-1]
+        check = _Checks(label)
+        mega = ctx.build(**_fields(*pairing))
+        try:
+            ctx.layer(mega, step_cq)
+            torch.cuda.synchronize()
+            step_align_m = mega._ep._dispatch._step.align_m
+            check(
+                mega.m_tile() == step_align_m,
+                f"m_tile()={mega.m_tile()} != step.align_m={step_align_m}",
+            )
+            check.settle()
+        finally:
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
 def _check_vmm_bound(ctx):
     """required_vmm_bytes is the arena's allocation as cco rounds it."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
@@ -556,6 +589,7 @@ CHECKS = (
     _check_atom_surface,
     _check_keyword_constructor,
     _check_a1_scale_refused,
+    _check_m_tile,
     _check_vmm_bound,
 )
 

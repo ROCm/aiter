@@ -1936,6 +1936,212 @@ def _warn_strict_a4w4_as_a8w4(gfx: str) -> None:
     )
 
 
+def resolve_strict_q_dtype_a(
+    q_dtype_a: torch.dtype, *, gfx: str, a1_scale_given: bool
+) -> torch.dtype:
+    """gfx1250-strict (MI450 A0) has no wmma-f4-insts, so an fp4x2 ``q_dtype_a``
+    falls back to fp8 (the a8w4 GEMM, same mxfp4 weights); a no-op for every
+    other ``q_dtype_a`` or gfx. ``a1_scale_given`` (the caller already supplied
+    pre-quantized fp4 activations, with no bf16/fp8 original left to requantize
+    from) raises instead (ROCm/aiter#8527).
+
+    The one rule both ``grouped_gemm_gfx1250_a8w4`` and ``MegaMoEGfx1250.m_tile``
+    apply to a resolved ``q_dtype_a`` before it reaches the grouped-GEMM CSV
+    lookup.
+    """
+    if q_dtype_a != dtypes.fp4x2 or not _is_gfx1250_strict(gfx):
+        return q_dtype_a
+    if a1_scale_given:
+        raise NotImplementedError(
+            f"grouped a4w4 MoE with pre-quantized fp4 activations is not "
+            f"supported on {gfx}: it has no wmma-f4-insts (MI450 A0 errata, "
+            "ROCm/aiter#8527). Dispatch bf16 or fp8 activations instead."
+        )
+    _warn_strict_a4w4_as_a8w4(gfx)
+    return dtypes.fp8
+
+
+def resolve_tdm_tiles(
+    *,
+    csv_token_count: int,
+    split_m: int | None,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    activation: ActivationType,
+    dtype: torch.dtype,
+    q_dtype_a,
+    q_dtype_w,
+    quant_type: QuantType,
+    ep_fused: bool,
+    is_grouped_a4w4: bool = False,
+    persistent_workers2_eligible: bool = True,
+) -> tuple[dict | None, dict]:
+    """``(cfg_row, tdm_kw)``: the grouped-GEMM CSV row for this shape (``None``
+    on a miss) and every TDM knob ``grouped_gemm_gfx1250_a8w4`` derives from it
+    plus the ``AITER_TDM_*`` / ``AITER_GROUPED_A4W4_A_PRESHUFFLE`` env overrides
+    -- exactly what it passes ``_grouped_a8w4_tdm_moe`` as ``**_tdm_kw``.
+    ``tdm_kw`` is ``{}`` on a CSV miss with no env override set (that function's
+    own defaults, ``tile_m=64`` etc, then apply); a caller reading a single knob
+    out of it (``MegaMoEGfx1250.m_tile``, ``_compact_gemm_tiles``) should use
+    ``tdm_kw.get(name, <that same default>)``.
+
+    ``is_grouped_a4w4`` only gates the ``AITER_GROUPED_A4W4_A_PRESHUFFLE``
+    override; ``persistent_workers2_eligible`` is ``stage2_scatter is None or
+    not stage2_scatter.combine_quant_bits`` (a quantized EP scatter needs the
+    nonpersistent GEMM2 grid, so the CSV's ``persistent_workers2`` is skipped,
+    not resolved to 0) -- a caller with no ``stage2_scatter`` of its own (every
+    current one) leaves it at the default ``True``.
+    """
+    tile_m, n_warp, num_buffers = 64, 4, 2
+    cfg_row = _find_grouped_config(
+        token_num=_get_padded_m(csv_token_count),
+        split_m=split_m,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        activation=activation,
+        dtype=dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        quant_type=quant_type,
+        ep_fused=ep_fused,
+    )
+    if cfg_row is not None:
+        tile_m = _as_int(cfg_row.get("tile_m"), tile_m)
+        n_warp = _as_int(cfg_row.get("n_warp"), n_warp)
+        num_buffers = _as_int(cfg_row.get("num_buffers"), num_buffers)
+
+    tdm_kw = {}
+    if cfg_row is not None:
+        tdm_kw["tile_m"] = _as_int(cfg_row.get("tile_m"), tile_m)
+        tdm_kw["tile_n"] = _as_int(cfg_row.get("tile_n"), int(n_warp) * 64)
+        tdm_kw["tile_k"] = _as_int(cfg_row.get("tile_k"), 128)
+        tdm_kw["m_warp"] = _as_int(cfg_row.get("m_warp"), 1)
+        tdm_kw["n_warp"] = _as_int(cfg_row.get("n_warp"), n_warp)
+        tdm_kw["num_buffers"] = _as_int(cfg_row.get("num_buffers"), num_buffers)
+        tdm_kw["tile_m2"] = _as_int(cfg_row.get("tile_m2"), tdm_kw["tile_m"])
+        tdm_kw["tile_n2"] = _as_int(cfg_row.get("tile_n2"), tdm_kw["tile_n"])
+        tdm_kw["tile_k2"] = _as_int(cfg_row.get("tile_k2"), tdm_kw["tile_k"])
+        tdm_kw["m_warp2"] = _as_int(cfg_row.get("m_warp2"), tdm_kw["m_warp"])
+        tdm_kw["n_warp2"] = _as_int(cfg_row.get("n_warp2"), tdm_kw["n_warp"])
+        tdm_kw["num_buffers2"] = _as_int(
+            cfg_row.get("num_buffer_stage2"), tdm_kw["num_buffers"]
+        )
+        tdm_kw["cluster_m"] = _as_int(cfg_row.get("cluster_m"), -1)
+        tdm_kw["cluster_n"] = _as_int(cfg_row.get("cluster_n"), -1)
+        tdm_kw["cluster_m2"] = _as_int(cfg_row.get("cluster_m2"), -1)
+        tdm_kw["cluster_n2"] = _as_int(cfg_row.get("cluster_n2"), tdm_kw["cluster_n"])
+        tdm_kw["waves_per_tensor_tdm"] = _as_int(
+            cfg_row.get("waves_per_tensor_tdm"), -1
+        )
+        tdm_kw["waves_per_tensor_tdm2"] = _as_int(
+            cfg_row.get("waves_per_tensor_tdm2"),
+            tdm_kw["waves_per_tensor_tdm"],
+        )
+        tdm_kw["next_stage_prefetch"] = _as_int(cfg_row.get("next_stage_prefetch"), 0)
+        tdm_kw["tdm_as_in_prologue"] = _as_int(cfg_row.get("tdm_as_in_prologue"), 0)
+        tdm_kw["tdm_b_th"] = _as_int(cfg_row.get("tdm_b_th"), 0)
+        tdm_kw["lds_soa_load_interleave"] = _as_int(
+            cfg_row.get("lds_soa_load_interleave"), 0
+        )
+        tdm_kw["defer_output_store_wait2"] = _as_int(
+            cfg_row.get("defer_output_store_wait2"), 0
+        )
+        tdm_kw["ds_first_n"] = _as_int(cfg_row.get("ds_first_n1"), -1)
+        tdm_kw["mma_prio"] = _as_int(cfg_row.get("mma_prio1"), 0)
+        tdm_kw["persistent_contiguous_tasks2"] = _as_int(
+            cfg_row.get("persistent_contiguous_tasks2"), 0
+        )
+        tdm_kw["packed_expert_map"] = _as_int(cfg_row.get("packed_expert_map"), 0)
+        tdm_kw["reuse_resident_b2"] = _as_int(cfg_row.get("reuse_resident_b2"), 0)
+        tdm_kw["rolled_drain"] = _as_int(cfg_row.get("rolled_drain"), 0)
+        # split_k1/split_k2 split each GEMM's K across that many wave groups
+        # inside one workgroup (k_waves); the grid stays the same. Blank or 0
+        # (the model_configs/ merge fills a column an older table lacks with
+        # 0) means unset, i.e. no split.
+        tdm_kw["k_waves1"] = max(1, _as_int(cfg_row.get("split_k1"), 1))
+        tdm_kw["k_waves2"] = max(1, _as_int(cfg_row.get("split_k2"), 1))
+        # Follow the matched CSV bucket, including padded token counts
+        # (for example, 6144 -> 8192), just like the other kernel knobs.
+        tdm_kw["a_preshuffle"] = _as_int(cfg_row.get("a_preshuffle"), 0)
+        # GEMM1 always has a local epilogue; stage2_scatter only changes
+        # GEMM2, so it does not restrict GEMM1's persistent scheduler.
+        tdm_kw["persistent_workers"] = _as_int(cfg_row.get("persistent_workers"), 0)
+        # The persistent GEMM2 scheduler supports an ordinary EP scatter,
+        # but quantized scatter requires the nonpersistent grid.
+        if persistent_workers2_eligible:
+            tdm_kw["persistent_workers2"] = _as_int(
+                cfg_row.get("persistent_workers2"), 0
+            )
+
+    # Env overrides for tuning (present-check so any set value wins over CSV /
+    # defaults). Stage2 (*2) falls back to the stage1 value when unset. Set
+    # AITER_TDM_TILE_M / _TILE_N / _TILE_K / _NUM_BUFFERS (+ *_M2/_N2/_K2/
+    # _NUM_BUFFERS2) to sweep the felix TDM batched GEMM tiles, and
+    # AITER_TDM_M_WARP / _N_WARP (+ *_M_WARP2/_N_WARP2) to sweep the wave grid.
+    def _tdm_env(name):
+        v = os.environ.get(name)
+        return int(v) if (v is not None and v != "") else None
+
+    if is_grouped_a4w4:
+        _ov_apre = _tdm_env("AITER_GROUPED_A4W4_A_PRESHUFFLE")
+        if _ov_apre is not None:
+            tdm_kw["a_preshuffle"] = _ov_apre
+
+    _ov_m = _tdm_env("AITER_TDM_TILE_M")
+    _ov_n = _tdm_env("AITER_TDM_TILE_N")
+    _ov_k = _tdm_env("AITER_TDM_TILE_K")
+    _ov_nb = _tdm_env("AITER_TDM_NUM_BUFFERS")
+    _ov_m2 = _tdm_env("AITER_TDM_TILE_M2")
+    _ov_n2 = _tdm_env("AITER_TDM_TILE_N2")
+    _ov_k2 = _tdm_env("AITER_TDM_TILE_K2")
+    _ov_nb2 = _tdm_env("AITER_TDM_NUM_BUFFERS2")
+    if any(
+        v is not None
+        for v in (_ov_m, _ov_n, _ov_k, _ov_nb, _ov_m2, _ov_n2, _ov_k2, _ov_nb2)
+    ):
+        _base_m = _ov_m if _ov_m is not None else tdm_kw.get("tile_m", tile_m)
+        _base_n = _ov_n if _ov_n is not None else tdm_kw.get("tile_n", int(n_warp) * 64)
+        _base_k = _ov_k if _ov_k is not None else tdm_kw.get("tile_k", 128)
+        _base_nb = (
+            _ov_nb if _ov_nb is not None else tdm_kw.get("num_buffers", num_buffers)
+        )
+        tdm_kw["tile_m"] = _base_m
+        tdm_kw["tile_n"] = _base_n
+        tdm_kw["tile_k"] = _base_k
+        tdm_kw["num_buffers"] = _base_nb
+        # Stage2 ties to the (possibly overridden) stage1 base unless its own
+        # *_M2/_N2/_K2/_NUM_BUFFERS2 override is set. This intentionally
+        # discards any CSV stage2 value so an env sweep stays self-consistent.
+        tdm_kw["tile_m2"] = _ov_m2 if _ov_m2 is not None else _base_m
+        tdm_kw["tile_n2"] = _ov_n2 if _ov_n2 is not None else _base_n
+        tdm_kw["tile_k2"] = _ov_k2 if _ov_k2 is not None else _base_k
+        tdm_kw["num_buffers2"] = _ov_nb2 if _ov_nb2 is not None else _base_nb
+
+    # Wave grid overrides, same stage1 -> stage2 fallback as the tiles above.
+    _ov_mw = _tdm_env("AITER_TDM_M_WARP")
+    _ov_nw = _tdm_env("AITER_TDM_N_WARP")
+    _ov_mw2 = _tdm_env("AITER_TDM_M_WARP2")
+    _ov_nw2 = _tdm_env("AITER_TDM_N_WARP2")
+    if any(v is not None for v in (_ov_mw, _ov_nw, _ov_mw2, _ov_nw2)):
+        _base_mw = _ov_mw if _ov_mw is not None else tdm_kw.get("m_warp", 1)
+        _base_nw = _ov_nw if _ov_nw is not None else tdm_kw.get("n_warp", n_warp)
+        tdm_kw["m_warp"] = _base_mw
+        tdm_kw["n_warp"] = _base_nw
+        tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
+        tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
+    # A tile from the CSV row or an AITER_TDM_* override must fit as given;
+    # only the built-in default may be narrowed (see _grouped_a8w4_tdm_moe).
+    tdm_kw["tiles_configured"] = any(
+        k in tdm_kw
+        for k in ("tile_n", "tile_k", "n_warp", "tile_n2", "tile_k2", "n_warp2")
+    )
+    return cfg_row, tdm_kw
+
+
 def grouped_gemm_gfx1250_a8w4(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2087,19 +2293,13 @@ def grouped_gemm_gfx1250_a8w4(
     # WMMA and reads the same preshuffled mxfp4 weights and scales.
     _gfx = get_gfx()
     if is_grouped_a4w4 and _is_gfx1250_strict(_gfx):
-        if a1_scale is not None and hidden_states.dtype in (
-            dtypes.fp8,
-            torch.uint8,
-            dtypes.fp4x2,
-        ):
-            raise NotImplementedError(
-                f"grouped a4w4 MoE with pre-quantized fp4 activations is not "
-                f"supported on {_gfx}: it has no wmma-f4-insts (MI450 A0 errata, "
-                "ROCm/aiter#8527). Dispatch bf16 or fp8 activations instead."
-            )
-        _warn_strict_a4w4_as_a8w4(_gfx)
+        q_dtype_a = resolve_strict_q_dtype_a(
+            q_dtype_a,
+            gfx=_gfx,
+            a1_scale_given=a1_scale is not None
+            and hidden_states.dtype in (dtypes.fp8, torch.uint8, dtypes.fp4x2),
+        )
         is_grouped_a4w4, is_grouped_a8w4 = False, True
-        q_dtype_a = dtypes.fp8
     data_format = "fp4" if is_grouped_a4w4 else "a8w4"
     q_dtype_w_key = dtypes.fp4x2 if w_is_mxfp4 else q_dtype_w
     _grouped_dbg(lambda: f"eligible data_format={data_format}")
@@ -2142,194 +2342,55 @@ def grouped_gemm_gfx1250_a8w4(
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
         # grid -> hipErrorInvalidValue, so short-circuit to an empty output.
         return torch.zeros((0, model_dim), dtype=dtype, device=device)
-    # Defaults for the tile knobs the TDM path reads; the CSV row overrides them.
-    tile_m = 64
-    n_warp = 4
-    num_buffers = 2
-    cfg_row = _find_grouped_config(
-        token_num=_get_padded_m(_csv_tokens),
-        split_m=_split_m,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        experts=E,
-        # In EP each rank only holds a subset of experts, so the caller-visible
-        # topk is not a stable tuning key; use -1 to match EP-agnostic CSV rows.
-        topk=(-1 if _is_ep else topk),
-        activation=activation,
-        dtype=dtype,
-        q_dtype_a=q_dtype_a,
-        q_dtype_w=q_dtype_w_key,
-        quant_type=quant_type,
-        ep_fused=stage2_scatter is not None,
-    )
-    if cfg_row is not None:
-        tile_m = _as_int(cfg_row.get("tile_m"), tile_m)
-        n_warp = _as_int(cfg_row.get("n_warp"), n_warp)
-        num_buffers = _as_int(cfg_row.get("num_buffers"), num_buffers)
-        _grouped_dbg(lambda: f"using grouped CSV config: {cfg_row}")
-    else:
-        logger.info(
-            "no grouped CSV config matched (token=%d model_dim=%d inter_dim=%d "
-            "experts=%d topk=%d ep_fused=%s act=%s dtype=%s q_dtype_a=%s "
-            "q_dtype_w=%s quant_type=%s); using defaults tile_m=%d n_warp=%d "
-            "num_buffers=%d",
-            _get_padded_m(_csv_tokens),
-            model_dim,
-            inter_dim,
-            E,
-            topk,
-            stage2_scatter is not None,
-            activation,
-            dtype,
-            q_dtype_a,
-            q_dtype_w_key,
-            quant_type,
-            tile_m,
-            n_warp,
-            num_buffers,
-        )
     # TDM batched kernel dispatch. EP (expert_mask) goes through the same TDM
     # GEMM; its route/quant/gather wiring lives in _grouped_a8w4_tdm_moe.
     # doweight_stage1 is not supported with EP here (the route kernel owns the
-    # gather weights), so those calls return None for the generic fallback.
+    # gather weights), so those calls return None for the generic fallback --
+    # the CSV lookup and its tile knobs, needed only on this branch, stay here.
     if expert_mask is None or not doweight_stage1:
-        _tdm_kw = {}
-        if cfg_row is not None:
-            _tdm_kw["tile_m"] = _as_int(cfg_row.get("tile_m"), tile_m)
-            _tdm_kw["tile_n"] = _as_int(cfg_row.get("tile_n"), int(n_warp) * 64)
-            _tdm_kw["tile_k"] = _as_int(cfg_row.get("tile_k"), 128)
-            _tdm_kw["m_warp"] = _as_int(cfg_row.get("m_warp"), 1)
-            _tdm_kw["n_warp"] = _as_int(cfg_row.get("n_warp"), n_warp)
-            _tdm_kw["num_buffers"] = _as_int(cfg_row.get("num_buffers"), num_buffers)
-            _tdm_kw["tile_m2"] = _as_int(cfg_row.get("tile_m2"), _tdm_kw["tile_m"])
-            _tdm_kw["tile_n2"] = _as_int(cfg_row.get("tile_n2"), _tdm_kw["tile_n"])
-            _tdm_kw["tile_k2"] = _as_int(cfg_row.get("tile_k2"), _tdm_kw["tile_k"])
-            _tdm_kw["m_warp2"] = _as_int(cfg_row.get("m_warp2"), _tdm_kw["m_warp"])
-            _tdm_kw["n_warp2"] = _as_int(cfg_row.get("n_warp2"), _tdm_kw["n_warp"])
-            _tdm_kw["num_buffers2"] = _as_int(
-                cfg_row.get("num_buffer_stage2"), _tdm_kw["num_buffers"]
-            )
-            _tdm_kw["cluster_m"] = _as_int(cfg_row.get("cluster_m"), -1)
-            _tdm_kw["cluster_n"] = _as_int(cfg_row.get("cluster_n"), -1)
-            _tdm_kw["cluster_m2"] = _as_int(cfg_row.get("cluster_m2"), -1)
-            _tdm_kw["cluster_n2"] = _as_int(
-                cfg_row.get("cluster_n2"), _tdm_kw["cluster_n"]
-            )
-            _tdm_kw["waves_per_tensor_tdm"] = _as_int(
-                cfg_row.get("waves_per_tensor_tdm"), -1
-            )
-            _tdm_kw["waves_per_tensor_tdm2"] = _as_int(
-                cfg_row.get("waves_per_tensor_tdm2"),
-                _tdm_kw["waves_per_tensor_tdm"],
-            )
-            _tdm_kw["next_stage_prefetch"] = _as_int(
-                cfg_row.get("next_stage_prefetch"), 0
-            )
-            _tdm_kw["tdm_as_in_prologue"] = _as_int(
-                cfg_row.get("tdm_as_in_prologue"), 0
-            )
-            _tdm_kw["tdm_b_th"] = _as_int(cfg_row.get("tdm_b_th"), 0)
-            _tdm_kw["lds_soa_load_interleave"] = _as_int(
-                cfg_row.get("lds_soa_load_interleave"), 0
-            )
-            _tdm_kw["defer_output_store_wait2"] = _as_int(
-                cfg_row.get("defer_output_store_wait2"), 0
-            )
-            _tdm_kw["ds_first_n"] = _as_int(cfg_row.get("ds_first_n1"), -1)
-            _tdm_kw["mma_prio"] = _as_int(cfg_row.get("mma_prio1"), 0)
-            _tdm_kw["persistent_contiguous_tasks2"] = _as_int(
-                cfg_row.get("persistent_contiguous_tasks2"), 0
-            )
-            _tdm_kw["packed_expert_map"] = _as_int(cfg_row.get("packed_expert_map"), 0)
-            _tdm_kw["reuse_resident_b2"] = _as_int(cfg_row.get("reuse_resident_b2"), 0)
-            _tdm_kw["rolled_drain"] = _as_int(cfg_row.get("rolled_drain"), 0)
-            # split_k1/split_k2 split each GEMM's K across that many wave groups
-            # inside one workgroup (k_waves); the grid stays the same. Blank or 0
-            # (the model_configs/ merge fills a column an older table lacks with
-            # 0) means unset, i.e. no split.
-            _tdm_kw["k_waves1"] = max(1, _as_int(cfg_row.get("split_k1"), 1))
-            _tdm_kw["k_waves2"] = max(1, _as_int(cfg_row.get("split_k2"), 1))
-            # Follow the matched CSV bucket, including padded token counts
-            # (for example, 6144 -> 8192), just like the other kernel knobs.
-            _tdm_kw["a_preshuffle"] = _as_int(cfg_row.get("a_preshuffle"), 0)
-            # GEMM1 always has a local epilogue; stage2_scatter only changes
-            # GEMM2, so it does not restrict GEMM1's persistent scheduler.
-            _tdm_kw["persistent_workers"] = _as_int(
-                cfg_row.get("persistent_workers"), 0
-            )
-            # The persistent GEMM2 scheduler supports an ordinary EP scatter,
-            # but quantized scatter requires the nonpersistent grid.
-            if stage2_scatter is None or not stage2_scatter.combine_quant_bits:
-                _tdm_kw["persistent_workers2"] = _as_int(
-                    cfg_row.get("persistent_workers2"), 0
-                )
-
-        # Env overrides for tuning (present-check so any set value wins over CSV /
-        # defaults). Stage2 (*2) falls back to the stage1 value when unset. Set
-        # AITER_TDM_TILE_M / _TILE_N / _TILE_K / _NUM_BUFFERS (+ *_M2/_N2/_K2/
-        # _NUM_BUFFERS2) to sweep the felix TDM batched GEMM tiles, and
-        # AITER_TDM_M_WARP / _N_WARP (+ *_M_WARP2/_N_WARP2) to sweep the wave grid.
-        def _tdm_env(name):
-            v = os.environ.get(name)
-            return int(v) if (v is not None and v != "") else None
-
-        if is_grouped_a4w4:
-            _ov_apre = _tdm_env("AITER_GROUPED_A4W4_A_PRESHUFFLE")
-            if _ov_apre is not None:
-                _tdm_kw["a_preshuffle"] = _ov_apre
-
-        _ov_m = _tdm_env("AITER_TDM_TILE_M")
-        _ov_n = _tdm_env("AITER_TDM_TILE_N")
-        _ov_k = _tdm_env("AITER_TDM_TILE_K")
-        _ov_nb = _tdm_env("AITER_TDM_NUM_BUFFERS")
-        _ov_m2 = _tdm_env("AITER_TDM_TILE_M2")
-        _ov_n2 = _tdm_env("AITER_TDM_TILE_N2")
-        _ov_k2 = _tdm_env("AITER_TDM_TILE_K2")
-        _ov_nb2 = _tdm_env("AITER_TDM_NUM_BUFFERS2")
-        if any(
-            v is not None
-            for v in (_ov_m, _ov_n, _ov_k, _ov_nb, _ov_m2, _ov_n2, _ov_k2, _ov_nb2)
-        ):
-            _base_m = _ov_m if _ov_m is not None else _tdm_kw.get("tile_m", tile_m)
-            _base_n = (
-                _ov_n if _ov_n is not None else _tdm_kw.get("tile_n", int(n_warp) * 64)
-            )
-            _base_k = _ov_k if _ov_k is not None else _tdm_kw.get("tile_k", 128)
-            _base_nb = (
-                _ov_nb
-                if _ov_nb is not None
-                else _tdm_kw.get("num_buffers", num_buffers)
-            )
-            _tdm_kw["tile_m"] = _base_m
-            _tdm_kw["tile_n"] = _base_n
-            _tdm_kw["tile_k"] = _base_k
-            _tdm_kw["num_buffers"] = _base_nb
-            # Stage2 ties to the (possibly overridden) stage1 base unless its own
-            # *_M2/_N2/_K2/_NUM_BUFFERS2 override is set. This intentionally
-            # discards any CSV stage2 value so an env sweep stays self-consistent.
-            _tdm_kw["tile_m2"] = _ov_m2 if _ov_m2 is not None else _base_m
-            _tdm_kw["tile_n2"] = _ov_n2 if _ov_n2 is not None else _base_n
-            _tdm_kw["tile_k2"] = _ov_k2 if _ov_k2 is not None else _base_k
-            _tdm_kw["num_buffers2"] = _ov_nb2 if _ov_nb2 is not None else _base_nb
-
-        # Wave grid overrides, same stage1 -> stage2 fallback as the tiles above.
-        _ov_mw = _tdm_env("AITER_TDM_M_WARP")
-        _ov_nw = _tdm_env("AITER_TDM_N_WARP")
-        _ov_mw2 = _tdm_env("AITER_TDM_M_WARP2")
-        _ov_nw2 = _tdm_env("AITER_TDM_N_WARP2")
-        if any(v is not None for v in (_ov_mw, _ov_nw, _ov_mw2, _ov_nw2)):
-            _base_mw = _ov_mw if _ov_mw is not None else _tdm_kw.get("m_warp", 1)
-            _base_nw = _ov_nw if _ov_nw is not None else _tdm_kw.get("n_warp", n_warp)
-            _tdm_kw["m_warp"] = _base_mw
-            _tdm_kw["n_warp"] = _base_nw
-            _tdm_kw["m_warp2"] = _ov_mw2 if _ov_mw2 is not None else _base_mw
-            _tdm_kw["n_warp2"] = _ov_nw2 if _ov_nw2 is not None else _base_nw
-        # A tile from the CSV row or an AITER_TDM_* override must fit as given;
-        # only the built-in default may be narrowed (see _grouped_a8w4_tdm_moe).
-        _tdm_kw["tiles_configured"] = any(
-            k in _tdm_kw
-            for k in ("tile_n", "tile_k", "n_warp", "tile_n2", "tile_k2", "n_warp2")
+        cfg_row, _tdm_kw = resolve_tdm_tiles(
+            csv_token_count=_csv_tokens,
+            split_m=_split_m,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=E,
+            # In EP each rank only holds a subset of experts, so the caller-visible
+            # topk is not a stable tuning key; use -1 to match EP-agnostic CSV rows.
+            topk=(-1 if _is_ep else topk),
+            activation=activation,
+            dtype=dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=q_dtype_w_key,
+            quant_type=quant_type,
+            ep_fused=stage2_scatter is not None,
+            is_grouped_a4w4=is_grouped_a4w4,
+            persistent_workers2_eligible=(
+                stage2_scatter is None or not stage2_scatter.combine_quant_bits
+            ),
         )
+        if cfg_row is not None:
+            _grouped_dbg(lambda: f"using grouped CSV config: {cfg_row}")
+        else:
+            logger.info(
+                "no grouped CSV config matched (token=%d model_dim=%d inter_dim=%d "
+                "experts=%d topk=%d ep_fused=%s act=%s dtype=%s q_dtype_a=%s "
+                "q_dtype_w=%s quant_type=%s); using defaults tile_m=%d n_warp=%d "
+                "num_buffers=%d",
+                _get_padded_m(_csv_tokens),
+                model_dim,
+                inter_dim,
+                E,
+                topk,
+                stage2_scatter is not None,
+                activation,
+                dtype,
+                q_dtype_a,
+                q_dtype_w_key,
+                quant_type,
+                64,
+                4,
+                2,
+            )
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,
