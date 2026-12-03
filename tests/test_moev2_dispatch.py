@@ -2040,6 +2040,13 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.keywords["split_k"] == 1
     res = _a16w4_resolve(monkeypatch, relu2(arch="gfx942"))
     assert "CK 2-stage a16w4 is not ported" in res.declined
+    # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover this,
+    # and cktile_split_k does not exclude Relu2, so an unguarded ranking table would
+    # route it into a CK-Tile split-K plan that has no gate-only Relu2 instance.
+    # Legacy raises for this instead; v2 must decline back to it the same way.
+    res = _a16w4_resolve(monkeypatch, relu2(opus_weights_shuffled=False))
+    assert res.metadata is None
+    assert res.declined is not None
 
 
 def test_a8w4_defaults_and_tuned_rows(monkeypatch):

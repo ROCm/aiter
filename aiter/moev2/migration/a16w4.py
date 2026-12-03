@@ -84,6 +84,14 @@ def why_not(call):
         call["doweight_stage1"] or any(call[n] is not None for n in ("bias1", "bias2"))
     ):
         return "Relu2 with bias or doweight_stage1"
+    # The CK-Tile Relu2 branch (cktile_relu2) only exists fully preshuffled; a
+    # half-prepacked call falls through to cktile_split_k, which has no gate-only
+    # Relu2 split-K instance. Legacy raises on this (opus_weights_shuffled=False);
+    # decline here the same way instead of letting the ranking table route it in.
+    if relu2 and not (
+        getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False)
+    ):
+        return "Relu2 with w1/w2 not opus_weights_shuffled"
     return None
 
 
@@ -111,6 +119,12 @@ def takes(problem) -> bool:
         # Relu2 is gate-only; legacy raises for g1u1, bias or doweight_stage1.
         and problem.layout.g1u1 != relu2
         and not (relu2 and {"bias1", "bias2", "doweight_stage1"} & problem.features)
+        # The CK-Tile Relu2 branch (cktile_relu2) only exists fully preshuffled; a
+        # half-prepacked problem falls through to cktile_split_k, which has no
+        # gate-only Relu2 split-K instance. Legacy raises on this
+        # (opus_weights_shuffled=False); decline here the same way instead of
+        # letting the ranking table route it into a kernel that does not exist.
+        and (not relu2 or problem.fully_shuffled)
         and (
             problem.gate_mode == GateMode.SEPARATED
             or cktile_interleaved_swiglu(problem)
