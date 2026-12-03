@@ -72,7 +72,8 @@ __global__ void scatter_reduce_kernel_impl(
         const int b = j * 8;
         const opus::fp32x8_t accv = {acc[b+0], acc[b+1], acc[b+2], acc[b+3],
                                      acc[b+4], acc[b+5], acc[b+6], acc[b+7]};
-        const opus::bf16x8_t ob = opus::cast<opus::bf16_t>(accv);
+        // BF16 scatter matches FP32 accumulation rounded to nearest, ties to even.
+        const opus::bf16x8_t ob = opus::cast<opus::bf16_t>(accv, opus::number<0>{});
         i32x4_t out_packed;
         __builtin_memcpy(&out_packed, &ob, sizeof(out_packed));
         auto* out_ptr = reinterpret_cast<i32x4_t *>(
