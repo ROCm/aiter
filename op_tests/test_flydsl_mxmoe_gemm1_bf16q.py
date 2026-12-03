@@ -221,8 +221,8 @@ def test_unshuffle_inverts_shuffle_scale():
 
 @_GFX950
 def test_fused_moe_launches_bf16q_gemm1(monkeypatch, tmp_path):
-    """A tuned _bf16q row makes fused_moe launch GEMM1 with bf16_act_quant; the AOT
-    warm-up compiles that kernel, so the runtime must not fall back to the plain one."""
+    """A tuned _bf16q (_ks2_ad1_ps) row makes fused_moe launch GEMM1 with its flags;
+    the AOT warm-up compiles that kernel, so the runtime must not launch another."""
     import aiter.fused_moe as fm
     import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
     from aiter.fused_moe import fused_moe
@@ -230,14 +230,19 @@ def test_fused_moe_launches_bf16q_gemm1(monkeypatch, tmp_path):
     launch, seen = g1.flydsl_mxfp4_gemm1, []
 
     def spy(**kw):
-        seen.append(kw["bf16_act_quant"])
+        keys = ("bf16_act_quant", "pad_skip", "a_depth", "k_stages")
+        seen.append(tuple(kw.get(k) for k in keys))
         return launch(**kw)
 
     monkeypatch.setattr(g1, "flydsl_mxfp4_gemm1", spy)
     tokens = 4096
     case = _case(tokens, 0)
     try:
-        for kn1, want in ((G1_BF16Q, True), (G1, False)):
+        for kn1, want in (
+            (G1_PS, (True, True, 1, 2)),
+            (G1_BF16Q, (True, False, 2, 0)),
+            (G1, (False, False, 2, 0)),
+        ):
             _select_row(monkeypatch, tmp_path, tokens, kn1, G2)
             seen.clear()
             fused_moe(
