@@ -11,6 +11,8 @@ SUPPORTED_ARCHS = ("gfx1151",)
 _CONFIG_DIR = Path(__file__).with_name("configs")
 _CONFIG_NAME = "GEMM-MXFP4-W4A16"
 _TUNED_CU_COUNTS = {"gfx1151": 40}
+B_LDS_MODES = ("baseline", "padding", "padding_swizzle")
+MAX_LDS_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,22 @@ class MXFP4W4A16Config:
     left_cache_modifier: int = 0
     left_in_registers: bool = True
     right_in_registers: bool = False
+    b_lds_mode: str = "padding"
+
+    @property
+    def lds_row_stride(self):
+        return self.stage_k + (0 if self.b_lds_mode == "baseline" else 8)
+
+    def lds_rows(self, rows):
+        stride = self.lds_row_stride
+        if self.b_lds_mode == "padding_swizzle":
+            # Exchange logical row bits 0 and 2 in physical LDS.
+            return (
+                (2, 2, 2, rows // 8),
+                (4 * stride, 2 * stride, stride, 8 * stride),
+                stride,
+            )
+        return rows, stride, stride
 
     @property
     def wave_groups(self):
@@ -44,13 +62,31 @@ class MXFP4W4A16Config:
 
     @property
     def lds_bytes(self):
-        left_values = (
-            0 if self.left_in_registers else self.group_tile_m * (self.stage_k + 8)
+        rows = (0 if self.left_in_registers else self.group_tile_m) + (
+            0 if self.right_in_registers else self.group_tile_n
         )
-        right_values = (
-            0 if self.right_in_registers else self.stage_k * self.group_tile_n
+        return 2 * self.wave_groups * rows * self.lds_row_stride
+
+    def kernel_args(self):
+        """Positional launch arguments shared by runtime dispatch and prebuild."""
+        return (
+            self.group_tile_m,
+            self.group_tile_n,
+            self.stage_k,
+            self.waves_per_group_m,
+            self.waves_per_group_n,
+            self.wave_groups_m,
+            self.wave_groups_n,
+            self.k_unroll,
+            self.right_cache_modifier,
+            self.left_cache_modifier,
+            self.left_in_registers,
+            self.right_in_registers,
+            self.traversal_group_m,
+            self.split_k,
+            self.lds_rows(self.group_tile_m),
+            self.lds_rows(self.group_tile_n),
         )
-        return 2 * self.wave_groups * (left_values + right_values)
 
 
 def validate_config(config: MXFP4W4A16Config, shape: tuple[int, int, int]):
@@ -83,30 +119,23 @@ def validate_config(config: MXFP4W4A16Config, shape: tuple[int, int, int]):
         raise ValueError("Independent groups each contain exactly one wave32")
     if config.k_unroll not in (1, 2, 4, 8, 16):
         raise ValueError("k_unroll must be 1, 2, 4, 8, or 16")
+    if config.b_lds_mode not in B_LDS_MODES:
+        raise ValueError(f"b_lds_mode must be one of {B_LDS_MODES}")
     if config.right_cache_modifier not in range(
         8
     ) or config.left_cache_modifier not in range(8):
         raise ValueError("gfx11 cache modifiers must fit three bits")
-    staging_tiles = []
     if not config.left_in_registers:
-        staging_tiles.append((bm, bk))
-    if not config.right_in_registers:
-        staging_tiles.append((bk, bn))
-    for rows, columns in staging_tiles:
-        chunks = columns // 8
-        if (
-            columns % 8
-            or chunks > config.compute_threads
-            or config.compute_threads % chunks
-        ):
-            raise ValueError("Copy geometry must distribute aligned eight-BF16 chunks")
-        if rows % (config.compute_threads // chunks):
+        chunks = bk // 8
+        if config.compute_threads % chunks or bm % (config.compute_threads // chunks):
             raise ValueError(
-                "Every cooperative staging thread must own complete chunks"
+                "A staging threads must cover whole rows of eight-BF16 chunks"
             )
+    if not config.right_in_registers and (bn * bk // 8) % config.compute_threads:
+        raise ValueError("B staging threads must own complete eight-weight words")
     if config.traversal_group_m < 1:
         raise ValueError("traversal_group_m must be positive")
-    if config.lds_bytes > 65536:
+    if config.lds_bytes > MAX_LDS_BYTES:
         raise ValueError("LDS allocation exceeds the 64 KiB limit")
     return config
 

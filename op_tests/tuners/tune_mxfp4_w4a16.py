@@ -20,10 +20,11 @@ the shape supports them. At stage K=64, it tries unrolls 1 and 2 by default.
 For A placement it uses LDS at M tile height 128 and limits LDS to stages
 16 and 32 for M tiles of height 16 or 32.
 The strategy pass uses one cooperative wave along M, one M wave group,
-and traversal width 1. The cache pass sweeps the bounded traversal widths
-for the fastest eligible finalist.
+and traversal width 1. The cache pass compares the LDS layouts and cache
+modifiers on finalists, and sweeps traversal widths for the fastest finalist.
 Use --space to probe other layouts and schedules. --continue-from imports
-a previous CSV when continuing into a different output file. Progress
+a CSV from the same kernel revision into a different output file. Start a
+fresh CSV and selector JSON for the word-major kernel. Progress
 requires tqdm in the tuning environment. --output accepts a selector JSON
 path named GEMM-MXFP4-W4A16-N=<N>-K=<K>.json.
 """
@@ -55,7 +56,10 @@ from tqdm import tqdm
 
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 from aiter.ops.flydsl import gemm_mxfp4_w4a16 as gemm
+from aiter.ops.flydsl import gemm_mxfp4_w4a16_config as config_module
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
+    B_LDS_MODES,
+    MAX_LDS_BYTES,
     SUPPORTED_ARCHS,
     MXFP4W4A16Config,
     validate_config,
@@ -73,6 +77,7 @@ _GEOMETRY = {
     "wave_groups_n": (1, 2, 4),
     "left_in_registers": (True, False),
     "right_in_registers": (False, True),
+    "b_lds_mode": B_LDS_MODES,
 }
 _EXHAUSTIVE_GEOMETRY = _GEOMETRY | {"wave_groups_m": (1,)}
 _SCHEDULE = {
@@ -141,8 +146,8 @@ _MLP_DOWN_PROFILES = {
         "k_unroll": (1, 2, 4),
     },
 }
-_BOOL_FIELDS = {f.name for f in fields(MXFP4W4A16Config) if f.type is bool}
-_CONFIG_FIELDS = [f.name for f in fields(MXFP4W4A16Config)]
+_CONFIG_TYPES = {f.name: f.type for f in fields(MXFP4W4A16Config)}
+_CONFIG_FIELDS = list(_CONFIG_TYPES)
 _RESULT_FIELDS = ["status", "median_us", "detail"]
 _TRIAL_STATUSES = (
     "ok",
@@ -176,8 +181,12 @@ def _parse_space(overrides):
         name, sep, text = override.partition("=")
         if not sep or name not in _CONFIG_FIELDS or name in axes:
             raise ValueError(f"Expected a unique CONFIG_FIELD=VALUES, got {override!r}")
-        values = _integers(text)
-        if name in _BOOL_FIELDS:
+        kind = _CONFIG_TYPES[name]
+        if kind is str:
+            values = tuple(dict.fromkeys(value.strip() for value in text.split(",")))
+        else:
+            values = _integers(text)
+        if kind is bool:
             if any(value not in (0, 1) for value in values):
                 raise ValueError(f"{name} takes 0 or 1")
             values = tuple(bool(value) for value in values)
@@ -244,7 +253,8 @@ def _pruned_strategies(shape, axes):
         "waves_per_group_m": (1, 2, 4),
         "waves_per_group_n": (1, 2, 4),
         "wave_groups_m": axes.get("wave_groups_m", (1,)),
-        "right_in_registers": (False,),
+        "right_in_registers": axes.get("right_in_registers", (False,)),
+        "b_lds_mode": axes.get("b_lds_mode", ("padding",))[:1],
     }
     geometry.update(
         {name: values for name, values in profile.items() if name in geometry}
@@ -347,6 +357,7 @@ def _cache_candidates(shape, strategies, history, args):
             ("groups", config.wave_groups_m, config.wave_groups_n),
             ("split", config.split_k),
             ("traversal", config.traversal_group_m),
+            ("lds", config.b_lds_mode),
         )
         for layout in layouts:
             leaders.setdefault(layout, config)
@@ -355,10 +366,15 @@ def _cache_candidates(shape, strategies, history, args):
     )
     left = args.axes.get(_LEFT_CACHE, (0, 2))
     right = args.axes.get(_RIGHT_CACHE, (0, 2, 4))
-    cache = [
-        replace(config, left_cache_modifier=a, right_cache_modifier=b)
-        for config, a, b in product(finalists, left, right)
-    ]
+    modes = args.axes.get("b_lds_mode", B_LDS_MODES)
+    cache = []
+    for config, mode in product(finalists, modes):
+        layout = replace(config, b_lds_mode=mode)
+        if layout.lds_bytes <= MAX_LDS_BYTES:
+            cache.extend(
+                replace(layout, left_cache_modifier=a, right_cache_modifier=b)
+                for a, b in product(left, right)
+            )
     if _TRAVERSAL not in args.axes:
         for config in finalists:
             widths = _traversal_widths(shape, config)
@@ -399,12 +415,12 @@ def _pruned_phases(shape, history, args, identity):
                 )
             )
         ] or strategies
+    incumbent = gemm.select_mxfp4_w4a16_config(
+        identity["gfx"], *shape, int(identity["cu_count"])
+    )
+    if not args.axes and incumbent not in strategies:
+        strategies.insert(0, incumbent)
     if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
-        incumbent = gemm.select_mxfp4_w4a16_config(
-            identity["gfx"], *shape, int(identity["cu_count"])
-        )
-        if not args.axes and incumbent not in strategies:
-            strategies.append(incumbent)
         # Get a measured baseline and try the wider layouts early at larger M.
         strategies.sort(
             key=lambda config: (
@@ -414,10 +430,9 @@ def _pruned_phases(shape, history, args, identity):
             )
         )
     elif shape == (128, *_MLP_DOWN_NK) and not args.axes:
-        incumbent = gemm.select_mxfp4_w4a16_config(
-            identity["gfx"], *shape, int(identity["cu_count"])
+        measured = (
+            config for config, latency in history.items() if latency is not None
         )
-        measured = (config for config, latency in history.items() if latency is not None)
         leader = min(measured, key=history.__getitem__, default=incumbent)
         strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
     deferred = []
@@ -455,10 +470,10 @@ def _phase_summary(configs, history):
 
 def _identity(device, n, k, args):
     source = hashlib.sha256()
-    for module in (gemm, kernel):
+    for module in (gemm, kernel, config_module):
         source.update(Path(module.__file__).read_bytes())
     return {
-        "schema": "1",
+        "schema": "2",
         "gfx": get_gfx_runtime_for_device(device),
         "cu_count": str(get_cu_num_device(device.index)),
         "device": torch.cuda.get_device_name(device),
@@ -495,7 +510,9 @@ def _read_csv(
             values = next(csv.reader([line], strict=True))
             if line_number == 1:
                 if values != columns:
-                    raise ValueError("Unexpected MXFP4 tuning CSV header")
+                    raise ValueError(
+                        "Incompatible MXFP4 tuning CSV. Use a fresh CSV for this kernel"
+                    )
                 continue
             if len(values) != len(columns):
                 raise ValueError("Incorrect CSV column count")
@@ -505,14 +522,14 @@ def _read_csv(
             m = int(row["m"])
             if m not in history:
                 continue
-            if any(row[name] not in ("True", "False") for name in _BOOL_FIELDS):
-                raise ValueError("Invalid boolean config field")
             config = MXFP4W4A16Config(
                 **{
                     name: (
-                        row[name] == "True" if name in _BOOL_FIELDS else int(row[name])
+                        {"True": True, "False": False}[row[name]]
+                        if kind is bool
+                        else kind(row[name])
                     )
-                    for name in _CONFIG_FIELDS
+                    for name, kind in _CONFIG_TYPES.items()
                 }
             )
             status = row["status"]
@@ -638,7 +655,7 @@ def _trial(shape, problem, prepared, config, args, best_us):
         # after the graph is done to bound memory during long sweeps.
         launch = kernel.launch_mxfp4_w4a16
         getattr(launch, "_cf_by_specialization", {}).pop(
-            (a.device, shape, config), None
+            (a.device, shape, config, False), None
         )
         _release_artifacts(launch)
         gemm._eager_workspace.cache_clear()
@@ -666,7 +683,7 @@ def _prebuild(shape, config):
         validate_config(config, shape)
         # Match the launch ABI of flydsl_gemm_mxfp4_w4a16 with metadata only.
         a = torch.empty((m, k), dtype=torch.bfloat16, device=device)
-        packed = torch.empty(n * k // 2, dtype=torch.uint8, device=device)
+        packed = torch.empty(((k + 7) // 8, n, 4), dtype=torch.uint8, device=device)
         scales = torch.empty(((k + 31) // 32, n), dtype=torch.uint8, device=device)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
         partials, counters = fx.Empty(), fx.Empty()
@@ -681,20 +698,8 @@ def _prebuild(shape, config):
             partials,
             counters,
             *shape,
-            config.group_tile_m,
-            config.group_tile_n,
-            config.stage_k,
-            config.waves_per_group_m,
-            config.waves_per_group_n,
-            config.wave_groups_m,
-            config.wave_groups_n,
-            config.k_unroll,
-            config.right_cache_modifier,
-            config.left_cache_modifier,
-            config.left_in_registers,
-            config.right_in_registers,
-            config.traversal_group_m,
-            config.split_k,
+            *config.kernel_args(),
+            False,
             fx.Stream(0),
         )
     except (DSLCompileError, ExternalLLVMError) as error:
@@ -1067,6 +1072,8 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
 def _write_winners(path, winners):
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if any(set(values) != set(_CONFIG_FIELDS) for values in rows.values()):
+        raise ValueError(f"{path}: use a fresh selector JSON for the word-major kernel")
     rows.update(winners)
     with NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, delete=False
@@ -1164,7 +1171,12 @@ def _parse_args():
     if min(*args.m, args.n, args.k) <= 0 or args.k % 2:
         parser.error("M, N, K must be positive and K must be even")
     if (
-        max(2 * max(args.m) * args.k, 2 * max(args.m) * args.n, args.n * args.k)
+        max(
+            2 * max(args.m) * args.k,
+            2 * max(args.m) * args.n,
+            args.n * args.k,
+            ((args.k + 7) // 8) * args.n * 4,
+        )
         >= 1 << 31
     ):
         parser.error("GEMM buffer offsets must fit in signed 32 bits")
@@ -1183,12 +1195,12 @@ def _parse_args():
     if not math.isfinite(args.trial_timeout) or args.trial_timeout < 0:
         parser.error("--trial-timeout must be finite and non-negative")
     if args.slow_cutoff:
-        search_space = _EXHAUSTIVE_GEOMETRY | _SCHEDULE | {
-            _TRAVERSAL: _MAX_TRAVERSAL
-        } | args.axes
+        search_space = (
+            _EXHAUSTIVE_GEOMETRY | _SCHEDULE | {_TRAVERSAL: _MAX_TRAVERSAL} | args.axes
+        )
         if args.search == "pruned":
             search_space = {
-                "policy": "pruned-v1",
+                "policy": "pruned-v2",
                 "axes": args.axes,
                 "cache_finalists": args.cache_finalists,
             }

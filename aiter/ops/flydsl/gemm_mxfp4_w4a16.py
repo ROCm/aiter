@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import flydsl.expr as fx
 import torch
+from torch.nn.functional import pad
 
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
@@ -32,7 +33,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class PreparedMXFP4Weight:
-    """Flat N-packed E2M1 codes and K-block-major E8M0 scales."""
+    """E2M1 words [ceil(K/8), N, 4] and E8M0 scales [ceil(K/32), N]."""
 
     packed: torch.Tensor
     scales: torch.Tensor
@@ -57,14 +58,20 @@ def prepare_gemm_mxfp4_w4a16_weight(
         raise ValueError(
             "weight and scale shapes must agree and N and K must be positive"
         )
-    if n * k >= 1 << 31:
-        raise ValueError("N * K must fit in a signed 32-bit element offset")
+    word_count = (packed_k + 3) // 4
+    if max(n * k, word_count * n * 4) >= 1 << 31:
+        raise ValueError("Packed weight offsets must fit in signed 32 bits")
 
-    words = weight.T.contiguous()
-    # Unpack only integer nibbles. No dense BF16 intermediate is prepared.
-    codes = torch.stack((words & 15, words >> 4), dim=1).reshape(-1)
-    packed = codes[::2] | (codes[1::2] << 4)
-    return PreparedMXFP4Weight(packed, scale.T.contiguous(), n, k)
+    if packed_k % 4:
+        weight = pad(weight, (0, -packed_k % 4))
+    # Preserve each checkpoint word and arrange neighboring channels together.
+    packed = weight.reshape(n, word_count, 4).transpose(0, 1)
+    return PreparedMXFP4Weight(
+        packed.clone(memory_format=torch.contiguous_format),
+        scale.T.clone(memory_format=torch.contiguous_format),
+        n,
+        k,
+    )
 
 
 def _allocate_workspace(device, shape, config):
@@ -132,8 +139,10 @@ def flydsl_gemm_mxfp4_w4a16(
         raise ValueError(
             "K must match the prepared weight and N and K must be positive"
         )
+    legacy_packed = prepared.packed.ndim == 1
+    packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
     for tensor, shape in (
-        (prepared.packed, ((n * k + 1) // 2,)),
+        (prepared.packed, packed_shape),
         (prepared.scales, ((k + MX_BLOCK_K - 1) // MX_BLOCK_K, n)),
     ):
         if tensor.device != a.device or tensor.dtype != torch.uint8:
@@ -144,7 +153,7 @@ def flydsl_gemm_mxfp4_w4a16(
             raise ValueError(
                 f"Prepared weight storage must be contiguous with shape {shape}"
             )
-    if max(2 * m * k, 2 * m * n, n * k) >= 1 << 31:
+    if max(2 * m * k, 2 * m * n, n * k, prepared.packed.numel()) >= 1 << 31:
         raise ValueError("GEMM buffer offsets must fit in signed 32 bits")
     if stream is not None and stream.device != a.device:
         raise ValueError("stream and inputs must be on the same device")
@@ -191,22 +200,10 @@ def flydsl_gemm_mxfp4_w4a16(
             partials,
             counters,
             *shape,
-            config.group_tile_m,
-            config.group_tile_n,
-            config.stage_k,
-            config.waves_per_group_m,
-            config.waves_per_group_n,
-            config.wave_groups_m,
-            config.wave_groups_n,
-            config.k_unroll,
-            config.right_cache_modifier,
-            config.left_cache_modifier,
-            config.left_in_registers,
-            config.right_in_registers,
-            config.traversal_group_m,
-            config.split_k,
+            *config.kernel_args(),
+            legacy_packed,
             current_stream_arg(a.device),
-            specialization_key=(a.device, shape, config),
+            specialization_key=(a.device, shape, config, legacy_packed),
         )
     if supplied_out:
         torch.autograd.graph.increment_version(out)

@@ -8,9 +8,9 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 Usage: tune_qwen38_quark_mxfp4.sh [RESULTS_DIR] [TUNER_OPTIONS...]
 
 Sweep all six Qwen3.8-27B Quark MXFP4 projection shapes for every M from
-1 through 8192. Reuse RESULTS_DIR to resume from the per-projection CSVs.
-The default directory is ./qwen38-quark-mxfp4-tuning. Winner JSON files go
-under its configs/gfx1151/gemm/gemm_mxfp4_w4a16/ directory.
+1 through 8192. Reuse RESULTS_DIR to resume CSVs from the same kernel
+revision. The default directory is ./qwen38-quark-mxfp4-word-major-tuning.
+Winner JSON files go under its configs/gfx1151/gemm/gemm_mxfp4_w4a16/ directory.
 
 Tuner options include --m to override the range, --device, --space, and
 --max-trials to limit new trials per projection in this invocation.
@@ -21,7 +21,7 @@ EOF
     exit 0
 fi
 
-results_dir="qwen38-quark-mxfp4-tuning"
+results_dir="qwen38-quark-mxfp4-word-major-tuning"
 if [[ $# -gt 0 && $1 != -* ]]; then
     results_dir=$1
     shift

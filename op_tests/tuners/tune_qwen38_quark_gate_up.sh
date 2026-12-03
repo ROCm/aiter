@@ -8,12 +8,13 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 Usage: tune_qwen38_quark_gate_up.sh [RESULTS_DIR] [TUNER_OPTIONS...]
 
 Tune the fused Qwen3.8-27B Quark gate/up GEMM at M=1,2,4,8, N=34816,
-K=5120. Use --search pruned to rank shape-aware strategies and tune cache
-modifiers on the finalists.
+K=5120. Use --search pruned to rank shape-aware strategies and tune LDS
+layouts and cache modifiers on the finalists.
 
 Reuse RESULTS_DIR to resume from mlp_gate_up.csv, or use --continue-from
-PREVIOUS_CSV to import past trials. The default directory is
-./qwen38-quark-gate-up-tuning. Use --max-trials to bound new trials per run
+PREVIOUS_CSV to import trials from the same kernel revision. The default
+directory is ./qwen38-quark-gate-up-word-major-tuning.
+Use --max-trials to bound new trials per run
 or --space to change a search axis. Use --slow-cutoff and --trial-timeout to
 limit slow trials. Use --build-workers (default 8) and --build-batch-size
 (default 32) to control the CPU build batches. Set AITER_TUNING_PYTHON
@@ -22,7 +23,7 @@ EOF
     exit 0
 fi
 
-results_dir="qwen38-quark-gate-up-tuning"
+results_dir="qwen38-quark-gate-up-word-major-tuning"
 if [[ $# -gt 0 && $1 != -* ]]; then
     results_dir=$1
     shift
