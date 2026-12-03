@@ -2709,11 +2709,11 @@ def compile_mega_moe_stage1(
                         buf_copy_store(work_head_rsrc, fx.Int32(shard * 16),
                             fx.Int32(1 << 28 if G2_EARLY_K and shard == G2_EARLY_SHARD and not G1_XCDN else 0))
                     buf_copy_store(ptr_buf_tensor(a_work_tail, fx.Int32), fx.Int32(0), fx.Int32(0))
+                    if const_expr(not DISP_EARLY_HIST):
+                        buf_copy_store(ptr_buf_tensor(a_group_done, fx.Int32), fx.Int32(0), fx.Int32(0))
                 if const_expr(G1_TEAM or G1_XCDN):
                     if tid < fx.Int32(8 * 16):
                         buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
-                    if const_expr(not DISP_EARLY_HIST):
-                        buf_copy_store(ptr_buf_tensor(a_group_done, fx.Int32), fx.Int32(0), fx.Int32(0))
                 # Rank-local G1 completion entries and G2 claim heads restart every launch; they are
                 # cleared before the gate so no CTA of this launch can observe stale values.
                 ctr_rsrc = ptr_buf_tensor(addr_mtile_ctr, fx.Int32)
