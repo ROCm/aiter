@@ -301,6 +301,15 @@ def test_config_strings():
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
         assert Config.from_string(tile).unsupported_reason(batch1), tile
+    # The 16-row prefill tile: FP8 weights, BLOCK_N=256, BLOCK_K=256 only.
+    fp8 = _Problem(128, 256, 512, 7168, 7168, 256, 8, "ptpc")
+    assert Config.from_string("16_256_256_True").unsupported_reason(fp8) is None
+    for tile in ("16_128_256_True", "16_256_128_True", "48_256_256_True"):
+        assert Config.from_string(tile).unsupported_reason(fp8), tile
+    odd = dataclasses.replace(fp8, gateup_dim=768, inter_dim=384)
+    assert Config.from_string("16_256_256_True").unsupported_reason(odd)
+    bf16 = dataclasses.replace(fp8, quant_type="no")
+    assert Config.from_string("16_256_256_True").unsupported_reason(bf16)
 
 
 def test_num_local_tokens_dispatch():
@@ -906,6 +915,16 @@ EDGE_CASES = [
         "pad_rows",
         "64_128_256_True:1x4_64x256:128",
     ),
+    # The 16-row prefill tile on both FP8 scale modes, sparse and full tiles.
+    *(
+        (token, 2560, 512, 257, 9, quant, "silu", routing, "16_256_256_True:default:0")
+        for token, quant, routing in (
+            (40, "ptpc", "random"),
+            (600, "ptpc", "padding"),
+            (600, "per_tensor", "pad_rows"),
+            (2048, "ptpc", "local_tokens"),
+        )
+    ),
     # Direct decoding reads -1 pad rows from topk_ids without sorting.
     (2, 2560, 320, 513, 11, "ptpc", "silu", "pad_rows", "16_16_16_False_True"),
     # num_local_tokens on the batch-1, decode and both prefill Down paths.
@@ -967,6 +986,52 @@ EDGE_CASES = [
             ("silu", "local_tokens", True),
             ("gelu", "zero_blocks", True),
         )
+    ),
+    # per_1x128 on the 16-row prefill tile, whose pipeline stage spans two
+    # scale blocks of K (20 blocks here, padded in the scale tables).
+    *(
+        (300, 2560, 512, 257, 9, "per_1x128", "silu", routing, "16_256_256_True")
+        for routing in ("random", "padding", "zero_blocks", "local_tokens")
+    ),
+    # ... with GELU and the routing weight applied in Gate/Up; the Down runs
+    # its output columns in 4 workgroups per block here.
+    *(
+        (300, 2560, 512, 257, 9, "per_1x128", act, routing, cfg, None, doweight)
+        for cfg in ("16_256_256_True:default:0",)
+        for act, routing, doweight in (
+            ("gelu", "random", False),
+            ("gelu", "padding", True),
+            ("silu", "local_tokens", True),
+            ("gelu", "zero_blocks", True),
+        )
+    ),
+    # ... and the clamped SiLU (swiglu_limit) on both block-scaled prefill
+    # pipelines, the second with the routing weight applied in Gate/Up.
+    (300, 2560, 512, 257, 9, "per_1x128", "silu", "random", "16_256_256_True", 3.0),
+    (
+        300,
+        2560,
+        512,
+        257,
+        9,
+        "per_1x128",
+        "silu",
+        "padding",
+        "16_256_256_True:default:0",
+        3.0,
+        True,
+    ),
+    (
+        2048,
+        2560,
+        384,
+        257,
+        9,
+        "per_1x128",
+        "silu",
+        "local_tokens",
+        "64_256_128_True:default:0",
+        3.0,
     ),
     # V4.1-Flash TP4's MoE, clamped with a row count, on the batch-1, decode and
     # default prefill paths; experts from 365 need 64-bit weight offsets.
