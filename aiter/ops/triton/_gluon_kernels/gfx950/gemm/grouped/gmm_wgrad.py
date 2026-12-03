@@ -160,17 +160,22 @@ def _gmm_wgrad_gfx950_kernel(
         operand_index=1, parent=mfma_layout, k_width=8,
     )
 
-    # Global-load blocked layouts (match TTGIR #blocked / #blocked1)
+    # Global-load blocked layouts: fast dimension must match memory
+    # contiguity. A (dY^T) has stride 1 in dim 0, B (X) in dim 1.
     gload_a: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [2, 32], [8, 1], [1, 0],
-    )
-    gload_b: gl.constexpr = gl.BlockedLayout(
         [8, 1], [32, 2], [1, 8], [0, 1],
     )
+    gload_b: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [2, 32], [8, 1], [1, 0],
+    )
 
-    # Swizzled shared memory layouts
-    shared_a: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[0, 1])
-    shared_b: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[1, 0])
+    # Padded shared memory layouts (from reference TTGIR)
+    shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[512, 16]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [0, 1],
+    )
+    shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[512, 16]], [BLOCK_SIZE_K, BLOCK_SIZE_N], [1, 0],
+    )
 
     # Allocate LDS for double-buffered pipeline
     smemA = gl.allocate_shared_memory(
@@ -196,9 +201,16 @@ def _gmm_wgrad_gfx950_kernel(
     offs_bk = gl.arange(0, BLOCK_SIZE_N, layout=bk_layout)
     bx_off = (offs_bm[:, None] * stride_xm + offs_bk[None, :] * stride_xk).to(gl.int32)
 
-    # Store layouts
-    cm_layout: gl.constexpr = gl.SliceLayout(1, mfma_layout)
-    cn_layout: gl.constexpr = gl.SliceLayout(0, mfma_layout)
+    # Store layout (from reference TTGIR #linear)
+    store_layout: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [8, 0], [16, 0], [32, 0]],
+        lane_bases=[[0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128]],
+        warp_bases=[[1, 0], [2, 0], [4, 0]],
+        block_bases=[],
+        shape=[64, BLOCK_SIZE_N],
+    )
+    store_n_layout: gl.constexpr = gl.SliceLayout(1, store_layout)
+    store_k_layout: gl.constexpr = gl.SliceLayout(0, store_layout)
 
     tile_idx = pid
     last_problem_end = 0
@@ -227,26 +239,32 @@ def _gmm_wgrad_gfx950_kernel(
 
             if num_kt < NBUF:
                 # Short/empty groups: masked loads, no async pipeline.
-                offs_sn = gl.arange(0, BLOCK_SIZE_M)
-                offs_sk = gl.arange(0, BLOCK_SIZE_N)
-                offs_sm = gl.arange(0, BLOCK_SIZE_K)
+                offs_sn = gl.arange(0, BLOCK_SIZE_M, layout=an_layout)
+                offs_sk = gl.arange(0, BLOCK_SIZE_N, layout=bk_layout)
+                offs_sm_a = gl.arange(0, BLOCK_SIZE_K, layout=am_layout)
+                offs_sm_b = gl.arange(0, BLOCK_SIZE_K, layout=bm_layout)
                 for m_start in range(0, Mg, BLOCK_SIZE_K):
-                    m_idx = m_start + offs_sm
-                    m_mask = m_idx < Mg
-                    gm = row_start + m_idx
+                    m_idx_a = m_start + offs_sm_a
+                    m_mask_a = m_idx_a < Mg
+                    gm_a = row_start + m_idx_a
                     a_ptrs = (
                         dy_ptr
-                        + gm[None, :].to(gl.int64) * stride_dym
+                        + gm_a[None, :].to(gl.int64) * stride_dym
                         + (n_block + offs_sn)[:, None] * stride_dyn
                     )
-                    a = gl.load(a_ptrs, mask=m_mask[None, :], other=0.0)
+                    a = gl.load(a_ptrs, mask=m_mask_a[None, :], other=0.0)
+                    m_idx_b = m_start + offs_sm_b
+                    m_mask_b = m_idx_b < Mg
+                    gm_b = row_start + m_idx_b
                     b_ptrs = (
                         x_ptr
-                        + gm[:, None].to(gl.int64) * stride_xm
+                        + gm_b[:, None].to(gl.int64) * stride_xm
                         + (k_block + offs_sk)[None, :] * stride_xk
                     )
-                    b = gl.load(b_ptrs, mask=m_mask[:, None], other=0.0)
-                    acc = gl.dot(a, b, acc, allow_tf32=False)
+                    b = gl.load(b_ptrs, mask=m_mask_b[:, None], other=0.0)
+                    a = gl.convert_layout(a, dot_a_layout)
+                    b = gl.convert_layout(b, dot_b_layout)
+                    acc = gl.amd.cdna4.mfma(a, b, acc)
             else:
                 # 2-stage double-buffered async pipeline
                 at_base = (
@@ -273,15 +291,17 @@ def _gmm_wgrad_gfx950_kernel(
                     g_idx = 1 - l_idx
 
                     if ki == num_kt - 2:
-                        last_m = (num_kt - 1) * BLOCK_SIZE_K + offs_m
-                        m_mask = last_m < Mg
+                        last_m_a = (num_kt - 1) * BLOCK_SIZE_K + offs_m
+                        m_mask_a = last_m_a < Mg
+                        last_m_b = (num_kt - 1) * BLOCK_SIZE_K + offs_bm
+                        m_mask_b = last_m_b < Mg
                         cdna4_async_copy.buffer_load_to_shared(
                             smemA.index(g_idx), at_base, at_off,
-                            mask=m_mask[None, :],
+                            mask=m_mask_a[None, :],
                         )
                         cdna4_async_copy.buffer_load_to_shared(
                             smemB.index(g_idx), bx_base, bx_off,
-                            mask=m_mask[:, None],
+                            mask=m_mask_b[:, None],
                         )
                     else:
                         cdna4_async_copy.buffer_load_to_shared(
@@ -295,7 +315,7 @@ def _gmm_wgrad_gfx950_kernel(
 
                     a = smemA.index(l_idx).load(dot_a_layout)
                     b = smemB.index(l_idx).load(dot_b_layout)
-                    acc = gl.amd.cdna3.mfma(a, b, acc)
+                    acc = gl.amd.cdna4.mfma(a, b, acc)
 
                     at_base += BLOCK_SIZE_K * stride_dym
                     bx_base += BLOCK_SIZE_K * stride_xm
@@ -305,28 +325,33 @@ def _gmm_wgrad_gfx950_kernel(
                 l_idx = (num_kt - 1) % 2
                 a = smemA.index(l_idx).load(dot_a_layout)
                 b = smemB.index(l_idx).load(dot_b_layout)
-                acc = gl.amd.cdna3.mfma(a, b, acc)
+                acc = gl.amd.cdna4.mfma(a, b, acc)
 
-            # Store dW[g] block
-            offs_cn = gl.arange(0, BLOCK_SIZE_N, layout=cn_layout)
-            offs_cm = gl.arange(0, BLOCK_SIZE_M, layout=cm_layout)
-            c_ptrs = (
+            # Store dW[g] block via extract_slice (4 x [64, 256])
+            dw_base = (
                 dw_ptr
                 + g.to(gl.int64) * stride_dwg
-                + (n_block + offs_cm)[:, None].to(gl.int64) * stride_dwn
-                + (k_block + offs_cn)[None, :] * stride_dwk
+                + n_block.to(gl.int64) * stride_dwn
+                + k_block.to(gl.int64) * stride_dwk
             )
-            c_val = acc.to(dw_ptr.type.element_ty)
-            if ACCUM:
-                old = gl.load(c_ptrs)
-                gl.store(
-                    c_ptrs,
-                    (c_val.to(gl.float32) + old.to(gl.float32)).to(
+            rn = gl.arange(0, 64, layout=store_n_layout)
+            rk = gl.arange(0, BLOCK_SIZE_N, layout=store_k_layout)
+            part_off = (
+                rn[:, None] * stride_dwn + rk[None, :] * stride_dwk
+            ).to(gl.int32)
+            for part_i in gl.static_range(0, BLOCK_SIZE_M, 64):
+                if ACCUM:
+                    old = gl.amd.cdna4.buffer_load(
+                        dw_base, offsets=part_off,
+                    )
+                part_c = gl.amd.slice(acc, [64, BLOCK_SIZE_N], [part_i, 0])
+                part_c = gl.convert_layout(part_c, store_layout)
+                if ACCUM:
+                    part_c = (part_c.to(gl.float32) + old.to(gl.float32)).to(
                         dw_ptr.type.element_ty
-                    ),
-                )
-            else:
-                gl.store(c_ptrs, c_val)
+                    )
+                gl.amd.cdna4.buffer_store(part_c, dw_base, offsets=part_off)
+                dw_base = dw_base + 64 * stride_dwn
 
             tile_idx += NUM_CUS
 

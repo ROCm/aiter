@@ -614,10 +614,10 @@ def parse_args() -> argparse.Namespace:
 # fmt: off
 WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
     #   GM,    N,    K,   G
-    (16384, 8192, 4096,  16),
-    (16384, 6144, 3072,  32),
-    (65536, 4096, 4096,   8),
-    (32768, 8192, 4096,   8),
+    (16384, 8192, 4096, 16),
+    (16384, 6144, 3072, 32),
+    (65536, 4096, 4096, 8),
+    (32768, 8192, 4096, 8),
 ]
 # fmt: on
 
@@ -694,7 +694,7 @@ def main() -> None:
     )
     logging.getLogger("matplotlib").setLevel(logging.CRITICAL + 1)
 
-    if args.wgrad:
+    if args.wgrad or args.wgrad_accum or args.wgrad_check:
         shape = (args.M, args.K, args.N, args.G)
         bench_shape = None if all(arg is None for arg in shape) else shape
         benchmark_gmm_wgrad(

@@ -22,6 +22,7 @@ def moe_wgrad(
     top_k: int,
     weight_shape: tuple,
     block_size_m: int = 64,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute MoE weight gradients using sorted token infrastructure.
 
@@ -44,13 +45,20 @@ def moe_wgrad(
         weight_shape: Shape of weight tensor ``(E, N, K)``.
         block_size_m: Must match the ``block_size`` used in
             ``moe_align_block_size``.
+        out: Optional pre-allocated output tensor with shape ``weight_shape``.
+            When provided the tensor is zeroed and reused, avoiding an
+            allocation on every call (required for CUDA graph capture).
 
     Returns:
         ``dW`` tensor with shape ``weight_shape``.
     """
     _E, N, K = weight_shape
 
-    dW = torch.zeros(weight_shape, dtype=grad.dtype, device=grad.device)
+    if out is not None:
+        dW = out
+        dW.zero_()
+    else:
+        dW = torch.zeros(weight_shape, dtype=grad.dtype, device=grad.device)
 
     num_sorted = sorted_token_ids.shape[0]
     if num_sorted == 0:
