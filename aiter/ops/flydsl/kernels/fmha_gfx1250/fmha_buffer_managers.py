@@ -385,10 +385,34 @@ class LazyTdmCopyDescriptor(BufferOpDescriptor):
 
 
 def tdm_issue_views(views):
-    """Issue copies from views built in an earlier body (``build_views``)."""
-    for view in views:
-        fx.copy(*view)
+    """Issue copies built in an earlier body (``build_views``).
 
+    Raw descriptors are issued as-is; atom views are splatted into ``fx.copy``."""
+    for view in views:
+        if isinstance(view, tdm_ops.TDMDescriptor2D):
+            tdm_ops.tensor_load_2d(view)
+        else:
+            fx.copy(*view)
+
+
+def tdm_view_values(view):
+    """The SSA values of a built copy, for the loop-state flatten."""
+    if isinstance(view, tdm_ops.TDMDescriptor2D):
+        return (view.dgroup0, view.dgroup1)
+    return tuple(view)
+
+
+def tdm_view_from_values(exemplar, values):
+    """Rebuild a view from carried SSA values, shaped like ``exemplar``."""
+    if isinstance(exemplar, tdm_ops.TDMDescriptor2D):
+        return tdm_ops.TDMDescriptor2D(dgroup0=values[0], dgroup1=values[1])
+    return tuple(values)
+
+
+# Build the hardware TDM descriptor directly (TDMDescriptor2D) instead of the
+# (atom, g_coord, lds_memref) triple, so a carried descriptor crosses the back edge
+# already packed. Only consulted on the lazy path.
+TDM_RAW_DESC = False
 
 GATHER_ROWS = {32: 8, 16: 16}  # row indices per issue, by index width in bits
 GATHER_INDEX_BITS = 32
@@ -520,6 +544,84 @@ def _pow2_segments(width):
         c0 += w
         rem -= w
     return segs
+
+
+def _tdm_desc_builders(
+    *,
+    ptr_x,
+    stride_seq,
+    stride_head,
+    head,
+    row0,
+    valid,
+    num_rows,
+    hdim,
+    pad_elems,
+    lds_base,
+    elem_dtype,
+    num_warps,
+    pin=False,
+):
+    """``_tdm_load_view_builders`` against the RAW descriptor API.
+
+    The atom path hands ``fx.copy`` an ``(atom, g_coord, lds_memref)`` triple and the TDM
+    lowering packs the hardware descriptor at the use -- so carrying that triple across a
+    loop back edge still re-emits the packing (``max(valid-start,0)`` plus the two
+    shift/or words that splice tensor_dim1 into dgroup1 lanes 2-3) in front of the
+    tensor_load. Building a ``TDMDescriptor2D`` instead carries the descriptor ALREADY
+    PACKED: two vectors, ``vector<4xi32>`` and ``vector<8xi32>``, and the issue is a bare
+    ``tensor_load_2d``.
+
+    ``num_warps`` must be 1 here: the band is this wave's alone, so there is no per-warp
+    outer offset for the raw API to fold.
+    """
+    assert num_warps == 1, "raw TDM descriptors are built per-wave (num_warps=1)"
+    elem_bytes = _width_params(elem_dtype)[0]
+    padded_row_elems = hdim + pad_elems
+    lds_ptr_ty = fx.PointerType.get(
+        elem_ty=elem_dtype.ir_type,
+        address_space=fx.AddressSpace.Shared,
+        alignment=16,
+    )
+    shared = {}
+
+    def _shared():
+        if "off" not in shared:
+            shared["off"] = fx.Int64(row0) * fx.Int64(stride_seq) + fx.Int64(
+                head
+            ) * fx.Int64(stride_head)
+            shared["base_iter"] = fx.get_iter(ptr_x)
+            if pin:
+                _pin_sgpr([shared["off"]])
+        return shared
+
+    def _builder(c0, w):
+        def build():
+            sh = _shared()
+            gbase = fx.add_offset(sh["base_iter"], sh["off"] + fx.Int64(c0))
+            lds_iter = fx.inttoptr(lds_ptr_ty, lds_base + fx.Int32(c0 * elem_bytes))
+            g_view = fx.make_view(
+                gbase, fx.make_layout((num_rows, w), (stride_seq, 1))
+            )
+            return tdm_ops.make_tensor_descriptor_2d(
+                global_ptr=g_view,
+                lds_memref=fx.make_view(
+                    lds_iter, fx.make_layout((num_rows, w), (padded_row_elems, 1))
+                ),
+                global_offset=(0, 0),
+                tensor_shape=(num_rows, w),
+                strides=(stride_seq, 1),
+                tile_shape=(num_rows, w),
+                elem_bytes=elem_bytes,
+                num_warps=1,
+                # The runtime band extent. Passed HERE rather than as the view's outer
+                # shape so its packing lands in the body that builds, not at the issue.
+                oob_outer_bound=valid,
+            )
+
+        return [_shared, build]
+
+    return [_builder(c0, w) for c0, w in _pow2_segments(hdim)]
 
 
 def _tdm_load_view_builders(
@@ -713,7 +815,11 @@ def _tdm_band_descriptor(
         producer_warp=ctx.producer_warp,
         num_producer_warps=ctx.num_producer_warps,
     )
-    builders = _tdm_load_view_builders(
+    # The raw form exists only to be CARRIED: it packs the hardware descriptor in the
+    # building body instead of at the issue. An eager or same-body-lazy caller gains
+    # nothing from it, so it stays on the atom path.
+    _builders_fn = _tdm_desc_builders if (lazy and TDM_RAW_DESC) else _tdm_load_view_builders
+    builders = _builders_fn(
         ptr_x=ptr_x,
         stride_seq=stride_seq,
         stride_head=stride_head,
@@ -729,7 +835,12 @@ def _tdm_band_descriptor(
         pin=lazy,
     )
     if lazy:
-        return LazyTdmCopyDescriptor(builders, lambda view: fx.copy(*view))
+        issue = (
+            (lambda desc: tdm_ops.tensor_load_2d(desc))
+            if TDM_RAW_DESC
+            else (lambda view: fx.copy(*view))
+        )
+        return LazyTdmCopyDescriptor(builders, issue)
     return TdmCopyDescriptor([steps[-1]() for steps in builders])
 
 
