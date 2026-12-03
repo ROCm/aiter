@@ -302,15 +302,7 @@ def _constexprs(
     return bound.args[_RUNTIME_PARAMS:]
 
 
-@aot_factory(
-    "bmm_a8w8_mxscale_gfx950",
-    sources=[
-        "kernels/bmm_a8w8_mxscale_gfx950.py",
-        "kernels/mfma_preshuffle_pipeline.py",
-        "../../utility/mx_types.py",
-        "kernels/quant_utils.py",
-    ],
-)
+@aot_factory("bmm_a8w8_mxscale_gfx950")
 @functools.cache
 def _bound_launcher(constexprs: tuple):
     """launch_bmm_a8w8_mxscale with its Constexprs bound, so that every
@@ -472,6 +464,23 @@ def run_bmm_a8w8_mxfp8_gfx950(
     )
     if m == 0:
         return Out
+
+    if kernel_name and kernel_name.startswith("flydsl_mxfp8_4w_"):
+        # a row naming the persistent 4-wave kernel (gemm_a8w8_mxfp8_4wave, batched): it
+        # runs the shapes of bmm_4wave_runs; any other runs this runner's heuristic
+        from .gemm_a8w8_mxfp8_4wave import bmm_4wave_runs, run_bmm_a8w8_mxfp8_4wave
+
+        if bmm_4wave_runs(m, b, n, k, scale_args):
+            return run_bmm_a8w8_mxfp8_4wave(
+                XQ,
+                WQ,
+                x_scale,
+                w_scale,
+                Out,
+                kernel_name,
+                y_scale_out if fuse else None,
+            )
+        kernel_name = None
 
     if kernel_name and _launch_config(kernel_name) is None:
         _warn_unrecognised(kernel_name)
