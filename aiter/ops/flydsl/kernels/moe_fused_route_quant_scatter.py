@@ -2170,6 +2170,8 @@ def token_multidest_tdm_chunks(
     return 0
 
 
+@aot_factory("moe_token_multidest_quant")
+@functools.cache
 def build_moe_token_multidest_quant_module(
     feat_dim: int,
     wmma_rep: int,
@@ -2494,6 +2496,8 @@ def _fused_preshuffle_k_chunks(L) -> int:
     return src_dwords // k_chunk
 
 
+@aot_factory("moe_token_multidest_compact_quant")
+@functools.cache
 def build_moe_token_multidest_compact_quant_module(
     feat_dim: int,
     wmma_rep: int,
