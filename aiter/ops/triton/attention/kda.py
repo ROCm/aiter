@@ -218,12 +218,9 @@ def fused_recurrent_kda(
         state_ref is not None and state_ref.dtype == torch.bfloat16 and T > 1
     )
     bucket_T = max(avg_T, 2) if bf16_resident else avg_T
-    user_config = config or {}
     config = get_kda_config(
         bucket_T, N, HV, K, V, overrides=config, fused=use_conv or use_rms_gate
     )
-    if cache_state_updates and "use_tdm_store" not in user_config:
-        config["use_tdm_store"] = False
     BV = config["BV"]
     SK = config["SK"]
     num_warps = config["num_warps"]
@@ -233,6 +230,10 @@ def fused_recurrent_kda(
     use_tdm_fused_load = config.get("use_tdm_fused_load", False)
     tdm_store_bufs = config.get("tdm_store_bufs", 2)
     sched_strategy = config.get("sched_strategy")
+    if (
+        cache_state_updates
+    ):  # the replay-record mode keeps its own schedule when the bucket names one
+        sched_strategy = config.get("cache_sched_strategy", sched_strategy)
     resident_state = config.get(
         "resident_state", bucket_T > 1 or num_accepted_tokens is not None
     )
@@ -350,7 +351,6 @@ def fused_recurrent_kda(
     if cache_state_updates:
         assert is_paged, "cache_state_updates requires ssm_state_indices"
         assert inplace_final_state, "cache_state_updates requires inplace_final_state"
-        assert not use_tdm_store, "cache_state_updates is incompatible with tdm_store"
     if pad_slot_guard:
         assert is_paged, "pad_slot_guard requires ssm_state_indices"
 
