@@ -132,13 +132,18 @@ def batched_gemm_bf16_CK(
     m = XQ.shape[1]
     n = WQ.shape[1]
     k = XQ.shape[2]
+    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
+    if b == 0 or m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the kernel launch below.
+        return Y
     ck_config = get_CKBatchedGEMM_config(b, m, n, k, XQ.device.index)
     if splitK is None:
         if ck_config is not None:
             splitK = ck_config["splitK"]
         else:
             splitK = 0
-    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
     return batched_gemm_bf16(XQ, WQ, Y, bias, splitK)
 
 
