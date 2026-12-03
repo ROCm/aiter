@@ -20,11 +20,14 @@ The methods are `MegaMoEV2.forward` and `forward_prequant` step for step, called
 their order by path `mega_moe_v2` (`migration.mega_moe_v2.forward`).
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+from unittest import mock
 
 import torch
 
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
@@ -107,6 +110,111 @@ class MegaV2Spec:
         )
 
 
+def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale):
+    """`MegaMoEV2(...)` of `spec` on `rank` with one layer's weights."""
+    return _mega().MegaMoEV2(
+        rank=rank,
+        world_size=spec.world_size,
+        model_dim=spec.model_dim,
+        inter_dim=spec.inter_dim,
+        experts=spec.experts,
+        topk=spec.topk,
+        quant=spec.quant,
+        w1=w1,
+        w1_scale=w1_scale,
+        w2=w2,
+        w2_scale=w2_scale,
+        max_tok_per_rank=spec.max_tok_per_rank,
+        mega_scheme=spec.mega_scheme,
+        stage2_p2p_quant=spec.stage2_p2p_quant,
+        swiglu_limit=spec.swiglu_limit,
+        fanout_masks=spec.fanout_masks,
+        act=spec.act,
+        situ_beta=spec.situ_beta,
+        situ_linear_beta=spec.situ_linear_beta,
+        small_m_mtprs=spec.small_m_mtprs,
+        routed=spec.routed,
+    )
+
+
+@contextmanager
+def _counting_shmem(device, created: list):
+    """MORI shmem for a dry run: every symmetric tensor a FakeTensor on `device`,
+    appended to `created`; peer addresses are the local ones, barriers do nothing."""
+    import mori.shmem as ms
+
+    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+
+    def create_tensor(shape, dtype):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        created.append(tensor)
+        return tensor
+
+    with (
+        mock.patch.object(ms, "shmem_barrier_all", lambda: None),
+        mock.patch.object(ms, "shmem_ptr_p2p", lambda ptr, _rank, _pe: ptr),
+        mock.patch.object(op, "mori_shmem_create_tensor", create_tensor),
+    ):
+        yield
+
+
+def _held_storages(root) -> dict:
+    """`{storage id: bytes}` of the FakeTensors `root` holds: through attributes of
+    aiter objects and namespaces, and the containers among them."""
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    seen, storages, stack = set(), {}, [root]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, FakeTensor):
+            storage = obj.untyped_storage()
+            storages[storage._cdata] = storage.nbytes()
+        elif isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            stack.extend(obj)
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith(
+            ("aiter.", "types")
+        ):
+            stack.extend(vars(obj).values())
+    return storages
+
+
+def instance_need(spec: MegaV2Spec, weights, device) -> MemoryNeed:
+    """The bytes `MegaMoEV2(...)` of `spec` allocates and holds on `device`: its
+    constructor run under `aiter.aot.flydsl.dry_run` (FakeTensors; nothing is allocated,
+    launched or exchanged), as on `device`'s arch, CU count and model, as rank 0 (the
+    sizes do not depend on the rank), with weights of `weights`' shapes, dtypes and
+    strides. `symmetric`: every MORI symmetric tensor it
+    creates (their bytes, without the heap's alignment); `device`: the device storages
+    the instance holds afterwards besides the weights (with the copies of weights that
+    are not contiguous, which the first `bind_weights` frees). The dry run patches
+    `torch.cuda` for its duration: no other thread may use the GPU meanwhile."""
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    properties = torch.cuda.get_device_properties(device)
+    arch, num_cu = get_gfx_runtime(), properties.multi_processor_count
+    fake_device = torch.device("cuda", 0)
+    created = []
+    with dry_run(arch, num_cu, name=properties.name), _counting_shmem(
+        fake_device, created
+    ):
+        fake_weights = [
+            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=fake_device)
+            for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
+        ]
+        held = _held_storages(_build(spec, 0, *fake_weights))
+        symmetric = {
+            t.untyped_storage()._cdata: t.untyped_storage().nbytes() for t in created
+        }
+        skip = set(symmetric) | {t.untyped_storage()._cdata for t in fake_weights}
+        held_bytes = sum(n for key, n in held.items() if key not in skip)
+    return MemoryNeed(device=held_bytes, symmetric=sum(symmetric.values()))
+
+
 def structure(plan) -> Params:
     p2p = sorted({entry.config.p2p_quant for entry in plan.entries})
     return Params(
@@ -124,8 +232,9 @@ class MegaMoEV2Segment(Segment):
     group with one layer's weights (the constructor needs them; each forward binds its
     own); `expected` (the structure the plans were resolved for) is checked against the
     instance built. Legacy has no health, reset or close, so neither has the segment;
-    `release()` drops the instance, and `workspace_bytes()` is not known before it is
-    built."""
+    `release()` drops the instance. `workspace_bytes()`: what the constructor will
+    allocate (`instance_need`, on the current device); nothing for an adopted one (the
+    hook's)."""
 
     name = "mega_moe_v2"
     covers = (Op.COMM_IN, Op.COMM_OUT)
@@ -156,6 +265,7 @@ class MegaMoEV2Segment(Segment):
         self.expected = None
         self.rank = None if mega is None else mega.rank
         self._preloaded = False
+        self._need = None
 
     @classmethod
     def adopt(cls, mega) -> "MegaMoEV2Segment":
@@ -175,7 +285,12 @@ class MegaMoEV2Segment(Segment):
         return self
 
     def workspace_bytes(self) -> MemoryNeed:
-        return MemoryNeed()
+        if self.spec is None:
+            return MemoryNeed()
+        if self._need is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+            self._need = instance_need(self.spec, self.weights, device)
+        return self._need
 
     def prepare(self, ctx) -> None:
         if self.mega is not None:
@@ -187,29 +302,7 @@ class MegaMoEV2Segment(Segment):
                 f"{ctx.world_size}"
             )
         w = self.weights
-        mega = _mega().MegaMoEV2(
-            rank=ctx.rank,
-            world_size=spec.world_size,
-            model_dim=spec.model_dim,
-            inter_dim=spec.inter_dim,
-            experts=spec.experts,
-            topk=spec.topk,
-            quant=spec.quant,
-            w1=w.w1,
-            w1_scale=w.w1_scale,
-            w2=w.w2,
-            w2_scale=w.w2_scale,
-            max_tok_per_rank=spec.max_tok_per_rank,
-            mega_scheme=spec.mega_scheme,
-            stage2_p2p_quant=spec.stage2_p2p_quant,
-            swiglu_limit=spec.swiglu_limit,
-            fanout_masks=spec.fanout_masks,
-            act=spec.act,
-            situ_beta=spec.situ_beta,
-            situ_linear_beta=spec.situ_linear_beta,
-            small_m_mtprs=spec.small_m_mtprs,
-            routed=spec.routed,
-        )
+        mega = _build(spec, ctx.rank, w.w1, w.w1_scale, w.w2, w.w2_scale)
         built = structure(mega._bundle_plan)
         if self.expected is not None and built != self.expected:
             raise RuntimeError(
