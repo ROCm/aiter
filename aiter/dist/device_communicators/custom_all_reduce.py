@@ -329,6 +329,16 @@ _LAMPORT_AR_SPLIT_BYTES = {
 # only TP4 takes it: 160 MiB holds 12288 tokens of hidden 6144, 246 us against
 # 289 us in two launches (4x MI455X).
 _AR2S_RMS_MAX_BYTES = {4: 160 * 1024 * 1024}
+# The hidden sizes the route takes. The kernel runs any multiple of 256 up to
+# 8192, but at TP4 it measured (32-288 MiB, against main's route):
+#   2048       2.0x at 32 MiB, even from 64 MiB, 0.92x at 288 MiB;
+#   4096-7168  1.06-1.60x at every size (4096, 6144 and 7168 measured);
+#   8192       0.94-1.13x: its 160 KiB of dynamic LDS a block leaves one block
+#              a CU, so half the 2-per-CU grid starts late.
+_AR2S_RMS_HIDDEN = (4096, 7168)
+# Overrides that cap for the world sizes that take the route; 0 turns the route
+# off and allocates no inbox (see _resolve_ar2s_rms_max_size).
+_AR2S_RMS_MAX_SIZE_ENV = "AITER_CUSTOM_AR_AR2S_RMS_MAX_SIZE"
 # Each rank owns 16B packs of whole waves of 32 (kLamportWave).
 _LAMPORT_AR_RMS_GRAIN = 512
 # hidden must be whole waves of 16B packs and a row at most one 1024-thread
@@ -364,6 +374,35 @@ def _resolve_lamport_ar_rms_max_size(
         )
         return default
     return v // _LAMPORT_AR_RMS_GRAIN * _LAMPORT_AR_RMS_GRAIN
+
+
+def _resolve_ar2s_rms_max_size(world_size: int) -> int:
+    """Per-launch cap (bytes) of the pushed two-shot AR + RMSNorm for this world
+    size; its inbox is twice this a rank, and larger inputs are split into
+    balanced launches.
+
+    ``AITER_CUSTOM_AR_AR2S_RMS_MAX_SIZE`` overrides the measured default for the
+    world sizes that take the route. It is rounded down to whole MiB, and 0 (or
+    anything under 1 MiB) turns the route off and allocates no inbox. It must be
+    the same on every rank.
+    """
+    default = _AR2S_RMS_MAX_BYTES.get(world_size, 0)
+    raw = os.environ.get(_AR2S_RMS_MAX_SIZE_ENV, "").strip()
+    if raw == "" or default == 0:
+        return default
+    try:
+        v = int(raw)
+    except ValueError:
+        v = -1
+    if v < 0:
+        logger.warning(
+            "%s=%r is not a non-negative integer; using default %d bytes.",
+            _AR2S_RMS_MAX_SIZE_ENV,
+            raw,
+            default,
+        )
+        return default
+    return v >> 20 << 20
 
 
 def _lamport_aligned(t: torch.Tensor) -> torch.Tensor:
@@ -2264,7 +2303,7 @@ class CustomAllreduce:
         """Set up the pushed two-shot AR + RMSNorm (gfx1250, IPC transport):
         an RS + AG inbox of 2 x the per-launch cap and a flag buffer, both
         cached raw memory. The cap must be the same on every rank."""
-        max_bytes = _AR2S_RMS_MAX_BYTES.get(world_size, 0)
+        max_bytes = _resolve_ar2s_rms_max_size(world_size)
         if max_bytes <= 0:
             return
         _COARSE_GRAIN = 2 * 1024 * 1024
@@ -2298,8 +2337,8 @@ class CustomAllreduce:
         self, inp: torch.Tensor, res_inp: torch.Tensor, w: torch.Tensor, min_bytes: int
     ) -> bool:
         """Whether ar2s_fused_ar_rms takes this call: bf16, contiguous, a hidden
-        of whole 256-element groups up to 8192, at least min_bytes. Shapes,
-        dtypes and sizes only, so every rank decides the same."""
+        of whole 256-element groups in _AR2S_RMS_HIDDEN, at least min_bytes.
+        Shapes, dtypes and sizes only, so every rank decides the same."""
         if self.disabled or not self._ar2s_ctx:
             return False
         hidden = w.numel()
@@ -2314,7 +2353,7 @@ class CustomAllreduce:
             and res_inp.is_contiguous()
             and w.is_contiguous()
             and hidden % 256 == 0
-            and hidden <= 8192
+            and _AR2S_RMS_HIDDEN[0] <= hidden <= _AR2S_RMS_HIDDEN[1]
             and nbytes >= min_bytes
         )
 

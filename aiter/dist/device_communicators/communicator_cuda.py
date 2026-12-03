@@ -110,10 +110,12 @@ def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
 
 
 # gfx1250: fused_allreduce_rmsnorm takes the pushed two-shot AR + RMSNorm
-# (CustomAllreduce.ar2s_fused_ar_rms) for inputs in this byte range, where RCCL +
-# a separate norm ran. Hidden 6144 bf16, TP4, 4x MI455X: 1.3-1.9x faster than
-# RCCL + norm above 32 MiB (below, a Lamport two-shot + split norm is level or
-# ahead); RCCL + norm wins from 384 MiB (624.6 vs 686.2 us).
+# (CustomAllreduce.ar2s_fused_ar_rms) for inputs in this byte range. Without it
+# the 2-stage fused kernel runs up to 64 MiB and RCCL + a separate norm above.
+# Hidden 4096-7168 bf16 (see _AR2S_RMS_HIDDEN), TP4, 4x MI455X, eager: 1.41-1.60x
+# faster than the 2-stage kernel at 32-64 MiB and 1.06-1.31x faster than RCCL +
+# norm at 64-288 MiB. At 384 MiB RCCL + norm measured 617 us, which an earlier
+# ar2s build did not beat (686 us).
 _AR2S_RMS_MIN_BYTES = (32 << 20) + 1
 _AR2S_RMS_MAX_TOTAL_BYTES = 288 << 20
 
