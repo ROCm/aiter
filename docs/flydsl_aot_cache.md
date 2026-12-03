@@ -930,6 +930,22 @@ passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
 that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
 
+### 5.10 gfx942 / gfx950: plain LayerNorm
+
+| Cache | Launcher | How |
+|---|---|---|
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps)`; `specialization_key` is the device |
+
+The row length, the dtype and `eps` are compile-time constants of the kernel,
+so each `(n, dtype, eps)` is one entry; the row count is a launch argument.
+No replay prebuilds them: there is no table of the row lengths models use,
+so the first process to launch one builds it (§4).
+
+Validated on gfx950 (MI355X) and gfx942 (MI308X), FlyDSL 0.5.5, six entries
+(`n` 1000, 4096, 4100; fp16 and bf16): the first process builds six, a second
+builds none, `verify` passes, and the outputs of the build, the hit, `verify`
+and mode `0` are bitwise equal.
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:
@@ -1048,7 +1064,8 @@ path's). Issue 4 is in the JIT path and remains.
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
   intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
-  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9), and the plain LayerNorm
+  (§5.10). Other FlyDSL kernels,
   e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay

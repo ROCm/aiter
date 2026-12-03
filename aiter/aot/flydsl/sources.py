@@ -377,6 +377,10 @@ AOT_CACHES = {
         "sources": ("kernels/moe_route_maps.py",),
     },
     "moe_scatter_copy_preshuffle_scale": {},
+    # Norm
+    "layernorm": {
+        "sources": ("kernels/layernorm.py",),
+    },
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
