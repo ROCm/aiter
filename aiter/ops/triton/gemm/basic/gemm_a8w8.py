@@ -14,7 +14,7 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import (
     _negate_k_tail_kernel,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.types import (
@@ -141,12 +141,67 @@ def _launch_ptpc_persistent(
         FUSED_LOAD=config["FUSED_LOAD"],
         REGISTER_STORE=register_store,
         ADD_BIAS=bias is not None,
+        B2B_WMMA=config.get("B2B_WMMA", 0),
+        SKIP_IDLE_CTAS_M=_ctas_m(config) if config.get("SKIP_IDLE", 0) else 0,
         num_warps=config["num_warps"],
         num_ctas=num_ctas,
         waves_per_eu=config["waves_per_eu"],
         **{k: v for k, v in layouts.items() if k in _PERSISTENT_LAYOUT_KEYS},
     )
     return c
+
+
+def _split_tail_plan(num_tiles, wave, BLOCK_M, BLOCK_N, min_sub=64, max_split=4):
+    """(num_full, split_m, split_n) for the compute_bound split tail, or None.
+
+    num_full is the tile count of the whole waves; the rest (the tail) is split into the most
+    sub-tiles (4, else 2, along the longer side; at most max_split) that still fit one wave, with
+    no sub-tile side below min_sub."""
+    num_full = (num_tiles // wave) * wave
+    tail = num_tiles - num_full
+    if tail == 0:
+        return None
+    for split_m, split_n in (
+        (2, 2),
+        (2, 1) if BLOCK_M >= BLOCK_N else (1, 2),
+        (1, 2) if BLOCK_M >= BLOCK_N else (2, 1),
+    ):
+        if (
+            split_m * split_n <= max_split
+            and tail * split_m * split_n <= wave
+            and BLOCK_M // split_m >= min_sub
+            and BLOCK_N // split_n >= min_sub
+        ):
+            return num_full, split_m, split_n
+    return None
+
+
+def _ctas_m(config):
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
+        cluster_shape,
+    )
+
+    return (
+        config["CTAS_M"]
+        or cluster_shape(config["num_ctas"], config["BLOCK_M"], config["BLOCK_N"])[0]
+    )
+
+
+def _partial_m_ok(M, config):
+    """PARTIAL_M=1 runs a partial last M tile in the persistent kernel only when it ends on a CTA tile
+    boundary: other partial tiles spill (up to 134 VGPRs) and run 1.5-1.8x slower."""
+    if not config.get("PARTIAL_M", 0):
+        return False
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
+        cluster_shape,
+    )
+
+    block_m = config["BLOCK_M"]
+    ctas_m = (
+        config["CTAS_M"]
+        or cluster_shape(config["num_ctas"], block_m, config["BLOCK_N"])[0]
+    )
+    return (M % block_m) % (block_m // ctas_m) == 0
 
 
 def _gemm_a8w8_ptpc_gfx1250(
@@ -244,7 +299,7 @@ def _gemm_a8w8_ptpc_gfx1250(
     ):
         num_ksub = 1
     if kernel_type == "compute_bound_persistent" and not (
-        M % BLOCK_M == 0
+        (M % BLOCK_M == 0 or _partial_m_ok(M, config))
         and num_ctas > 1
         and num_ksplit == 1
         and num_ksub == 2
@@ -310,56 +365,114 @@ def _gemm_a8w8_ptpc_gfx1250(
         variant_args = {
             "SLICED_K": kernel_type == "sliced_k",
             "NUM_KSUB": num_ksub if kernel_type == "compute_bound" else 1,
+            "B2B_WMMA": config.get("B2B_WMMA", 0),
         }
-    grid_2d = num_ctas == 1 and num_ksplit == 1 and config["GROUP_SIZE_M"] == 0
+    xcd_remap = config.get("XCD_REMAP", 0) if num_ctas == 1 else 0
+    if xcd_remap:
+        variant_args["XCD_REMAP"] = xcd_remap
+    grid_2d = (
+        num_ctas == 1
+        and num_ksplit == 1
+        and config["GROUP_SIZE_M"] == 0
+        and not xcd_remap
+        and not config.get("SPLIT_TAIL", 0)
+    )
     if grid_2d:
         grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
     else:
         grid = (num_ksplit * triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
-    _KERNEL_MAP[kernel_type][grid](
-        x,
-        w,
-        c,
-        x_scale,
-        w_scale,
-        M,
-        N,
-        K,
-        x.stride(0),
-        x.stride(1),
-        w.stride(0),
-        w.stride(1),
-        c.stride(-2),
-        c.stride(-1),
-        c.stride(0) if num_ksplit > 1 else 0,
-        x_scale_stride,
-        w_scale_stride,
-        bias,
-        _scale_stride(bias, N) if bias is not None else 0,
-        first_tiles,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_K=BLOCK_K,
-        NUM_BUFFERS=num_buffers,
-        NUM_CTAS=num_ctas,
-        GROUP_SIZE_M=config["GROUP_SIZE_M"],
-        FUSED_LOAD=config["FUSED_LOAD"] if num_warps >= 2 else 0,
-        REGISTER_STORE=register_store,
-        ADD_BIAS=bias is not None and num_ksplit == 1,
-        NUM_KSPLIT=num_ksplit,
-        SPLITK_BLOCK_SIZE=splitk_block_size,
-        SCALE_TDM=(
-            config["SCALE_TDM"]
-            if num_ksplit == 1 and x_scale_stride == 1 and w_scale_stride == 1
-            else 0
-        ),
-        GRID_2D=grid_2d,
-        **variant_args,
-        num_warps=num_warps,
-        num_ctas=num_ctas,
-        waves_per_eu=config["waves_per_eu"],
-        **layouts,
-    )
+
+    def launch(grid, block_m, block_n, lay, extra):
+        _KERNEL_MAP[kernel_type][grid](
+            x,
+            w,
+            c,
+            x_scale,
+            w_scale,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            c.stride(-2),
+            c.stride(-1),
+            c.stride(0) if num_ksplit > 1 else 0,
+            x_scale_stride,
+            w_scale_stride,
+            bias,
+            _scale_stride(bias, N) if bias is not None else 0,
+            first_tiles,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=BLOCK_K,
+            NUM_BUFFERS=num_buffers,
+            NUM_CTAS=num_ctas,
+            GROUP_SIZE_M=config["GROUP_SIZE_M"],
+            FUSED_LOAD=config["FUSED_LOAD"] if num_warps >= 2 else 0,
+            REGISTER_STORE=register_store,
+            ADD_BIAS=bias is not None and num_ksplit == 1,
+            NUM_KSPLIT=num_ksplit,
+            SPLITK_BLOCK_SIZE=splitk_block_size,
+            SCALE_TDM=(
+                config["SCALE_TDM"]
+                if num_ksplit == 1 and x_scale_stride == 1 and w_scale_stride == 1
+                else 0
+            ),
+            GRID_2D=grid_2d,
+            **variant_args,
+            **extra,
+            num_warps=num_warps,
+            num_ctas=num_ctas,
+            waves_per_eu=config["waves_per_eu"],
+            **lay,
+        )
+
+    # Split tail ("SPLIT_TAIL": 1): the tiles past the last whole wave (TAIL_WGS_PER_CU workgroups
+    # per CU) are cut into 2 or 4 sub-tiles over the full K and run by a second launch, so the
+    # ragged last wave runs on more CUs. One launch with both tile sizes made the full-tile
+    # epilogue spill (60 VGPRs at 1016 of 1024) and ran slower.
+    tail = None
+    if (
+        kernel_type == "compute_bound"
+        and config.get("SPLIT_TAIL", 0)
+        and num_ctas == 1
+        and num_ksplit == 1
+    ):
+        tail = _split_tail_plan(
+            grid[0],
+            get_num_sms() * config.get("TAIL_WGS_PER_CU", 1),
+            BLOCK_M,
+            BLOCK_N,
+            max_split=config.get("TAIL_SPLIT_MAX", 4),
+        )
+    if tail is None:
+        launch(grid, BLOCK_M, BLOCK_N, layouts, {})
+    else:
+        num_full, split_m, split_n = tail
+        if num_full:
+            launch((num_full,), BLOCK_M, BLOCK_N, layouts, {})
+        sub = create_ptpc_layouts(
+            kernel_type,
+            num_warps,
+            BLOCK_M // split_m,
+            BLOCK_N // split_n,
+            BLOCK_K,
+            1,
+            config["WARPS_N"],
+            register_store,
+            config["CTAS_M"],
+        )
+        if layouts["NEG_WORDS"] == 0:
+            sub = dict(sub, NEG_WORDS=0)
+        launch(
+            ((grid[0] - num_full) * split_m * split_n,),
+            BLOCK_M // split_m,
+            BLOCK_N // split_n,
+            sub,
+            {"TAIL_SPLIT_M": split_m, "TAIL_SPLIT_N": split_n, "NUM_FULL": num_full},
+        )
 
     if num_ksplit == 1 or skip_reduce:
         return c
