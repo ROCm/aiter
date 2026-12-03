@@ -118,16 +118,12 @@ def bench_fn(
         if activation is not None:
             flops += batch * intermediate_dim
 
-    # memory transfer
-    if gating:
-        mem_read = (batch * intermediate_dim) * x.element_size() + (
-            hidden_dim * intermediate_dim * 2
-        ) * w1.element_size()
-    else:
-        mem_read = (
-            batch * intermediate_dim * x.element_size()
-            + (hidden_dim * intermediate_dim) * w1.element_size()
-        )
+    # memory transfer: read x (batch x hidden), w1 and w2, write y (batch x hidden)
+    w1_elems = hidden_dim * intermediate_dim * (2 if gating else 1)
+    w2_elems = intermediate_dim * hidden_dim
+    mem_read = (batch * hidden_dim) * x.element_size() + (
+        w1_elems + w2_elems
+    ) * w1.element_size()
     mem_write = (batch * hidden_dim) * x.element_size()
     mem = mem_read + mem_write
 
@@ -139,6 +135,11 @@ def bench_fn(
     fn_kwargs = {"activation": activation}
     if not no_y:
         fn_kwargs["y"] = y
+        if e2e_fused:
+            # The fused kernels add to a given y by default; overwrite it, so
+            # that every timed call computes the result (with a zero fill of y
+            # when the config has more than one program along N).
+            fn_kwargs["accumulate"] = False
     if bias:
         fn_kwargs["b_up"] = torch.randn(intermediate_dim, dtype=c_dtype, device="cuda")
         fn_kwargs["b_down"] = torch.randn(hidden_dim, dtype=c_dtype, device="cuda")
@@ -271,7 +272,8 @@ def parse_args():
     parser.add_argument(
         "-no_y",
         action="store_true",
-        help="Do not pass y; the call allocates the output.",
+        help="Do not pass y; the call allocates the output. Without it, y is passed "
+        "and the fused (-e2e) kernels overwrite it (accumulate=False).",
     )
     args, defaults = get_ff_args(parser)
     if args.bias and not (args.e2e and args.ungated):

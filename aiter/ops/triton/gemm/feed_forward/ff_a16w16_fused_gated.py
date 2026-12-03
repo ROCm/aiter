@@ -11,6 +11,9 @@ from aiter.ops.triton._triton_kernels.gemm.feed_forward.ff_a16w16_fused_gated im
     _ff_a16w16_fused_gated,
     _get_config,
 )
+from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_ungated import (
+    _ff_fused_output,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -24,6 +27,7 @@ def ff_a16w16_fused_gated(
     y: torch.Tensor | None = None,
     config: dict | None = None,
     activation: str | None = None,
+    accumulate: bool = True,
 ):
     """
     Computes a full feed-forward operation with a gated activation (e.g FF with SwiGLU)
@@ -36,8 +40,18 @@ def ff_a16w16_fused_gated(
     - dtype: Optional parameter to specify bf16 or fp16 datatype. Default is bf16
     - Y: Output Matrix Y with shape (M, K).
     If this is none, then it's created by this API and returned as output.
+    If it is given, accumulate selects what happens to it (see below).
     - activation: Optional activation function to apply to the gating activations.
     One of ("gelu", "gelu_tanh", "silu", "silu_exp2", "relu", None)
+    - accumulate: Only used when Y is given. True (the default, as before):
+    the result is added to Y, so Y must hold zeros to get the result alone.
+    False: Y is overwritten with the result.
+
+    When BLOCK_SIZE_N of the config covers N (one program along N) and the
+    result does not have to be added to a given Y, each program stores its
+    rows of Y: there is no zero fill and the call is one launch. Otherwise
+    the kernel adds partial results to Y with atomic adds; a Y that the call
+    allocates, or that it overwrites, is zero-filled first.
 
     Returns:
     - Y: The output matrix with shape (M, K).
@@ -69,11 +83,6 @@ def ff_a16w16_fused_gated(
 
     w_up = w_up.T
 
-    if y is None:
-        y = torch.zeros(
-            (M, K), dtype=dtype, device=x.device
-        )  # zeros, as this does atomic adds on top
-
     if config is None:
         config, _ = _get_config(M, N, K)
 
@@ -81,6 +90,15 @@ def ff_a16w16_fused_gated(
     # selectable split-K; strip it (without mutating a caller-supplied dict) so
     # it is not forwarded as an unknown kernel argument.
     config = {k: v for k, v in config.items() if k != "NUM_KSPLIT"}
+
+    y, atomic_y = _ff_fused_output(
+        y,
+        accumulate,
+        triton.cdiv(N, config["BLOCK_SIZE_N"]) == 1,
+        (M, K),
+        dtype,
+        x.device,
+    )
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
@@ -103,6 +121,7 @@ def ff_a16w16_fused_gated(
         y.stride(1),
         activation=_get_activation_from_str(activation) if activation else "",
         use_activation=activation is not None,
+        ATOMIC_Y=atomic_y,
         **config,
     )
 

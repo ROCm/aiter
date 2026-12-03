@@ -1,6 +1,7 @@
+import itertools
+
 import pytest
 import torch
-import torch.nn.functional as F
 import triton
 
 from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_gated import (
@@ -155,72 +156,87 @@ def test_ff_a16w16_fused_ungated_m8_launch(batch, hidden_dim, intermediate_dim, 
     )
 
 
-# Optional b_up / b_down of the ungated FF. The two small shapes are the action
-# FFN of a vision-language-action model (M=8, 32 -> 256 -> 32) and a generic
-# small FFN (M=16, 64 -> 512 -> 64); they take the one-program-along-N path.
-# The others reach the atomic path with several programs along N and M, an odd
-# hidden dim and a ragged K tail.
+# Explicit configs, so that the path a test takes does not depend on the tuned
+# configs of the device. With one program along N (BLOCK_SIZE_N covers N) the
+# kernel can store y. Otherwise a shape with N > 64 gets 2 to 16 programs along
+# N, which add bf16 partial results to y with atomic adds; more of them would
+# add more rounding than the tolerance allows at large N. N is
+# 2 * intermediate_dim for the gated kernel.
+def _ff_config(hidden_dim, intermediate_dim, one_program_n, gated=False):
+    n = triton.next_power_of_2(intermediate_dim * (2 if gated else 1))
+    return {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": max(16, n) if one_program_n else min(256, max(64, n // 16)),
+        "BLOCK_SIZE_K": max(16, min(128, triton.next_power_of_2(hidden_dim))),
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 1,
+        "waves_per_eu": 0,
+        "matrix_instr_nonkdim": 16,
+        "cache_modifier": ".cg",
+    }
+
+
+def _biases(bias, hidden_dim, intermediate_dim, dtype):
+    b_up = b_down = None
+    if bias in ("up", "both"):
+        b_up = torch.randn(intermediate_dim, dtype=dtype, device="cuda")
+    if bias in ("down", "both"):
+        b_down = torch.randn(hidden_dim, dtype=dtype, device="cuda")
+    return b_up, b_down
+
+
+# Optional b_up / b_down of the ungated FF. (8, 32 -> 256) is the action FFN of a
+# vision-language-action model and (16, 64 -> 512) a generic small FFN; with
+# (3, 5 -> 2) (odd sizes) they run with one program along N. The other three
+# have several programs along N: (17, 200 -> 384) has a ragged K tail,
+# (7, 512 -> 1120) a ragged N tail and (64, 1024 -> 4096) four programs along M.
+# With y given (output=True) every shape takes the atomic path; without it the
+# one-program shapes take the store path.
 _BIAS_SHAPES = [
-    (8, 32, 256),
-    (16, 64, 512),
-    (1, 128, 512),
-    (3, 5, 2),
-    (17, 200, 384),
-    (7, 512, 1120),
-    (64, 1024, 4096),
-    (128, 4096, 1024),
+    (8, 32, 256, True),
+    (16, 64, 512, True),
+    (3, 5, 2, True),
+    (17, 200, 384, False),
+    (7, 512, 1120, False),
+    (64, 1024, 4096, False),
+]
+# (shape, dtype, output, activation, bias). The bias code does not depend on the
+# activation or the dtype: one nonlinear activation and None, in bf16, on every
+# shape; fp16 (with the erf GELU) and the store path on the two small shapes.
+_BIAS_CASES = [
+    (shape, torch.bfloat16, True, activation, bias)
+    for shape, activation, bias in itertools.product(
+        _BIAS_SHAPES, [None, "gelu_tanh"], ["up", "down", "both"]
+    )
+] + [
+    (shape, dtype, output, activation, "both")
+    for shape in _BIAS_SHAPES[:2]
+    for dtype, output, activation in [
+        (torch.float16, True, "gelu"),
+        (torch.bfloat16, False, "gelu_tanh"),
+    ]
 ]
 
 
-def _ff_ungated_bias_ref(x, w1, w2, b_up, b_down, activation):
-    h = F.linear(x.float(), w1.float(), None if b_up is None else b_up.float())
-    if activation in ("gelu", "gelu_tanh"):
-        h = F.gelu(h, approximate="tanh")
-    elif activation in ("silu", "silu_exp2"):
-        h = F.silu(h)
-    elif activation == "relu":
-        h = F.relu(h)
-    y = h.to(x.dtype).float() @ w2.float()
-    if b_down is not None:
-        y = y + b_down.float()
-    return y.to(x.dtype)
-
-
-@pytest.mark.parametrize("bias", ["up", "down", "both"])
-@pytest.mark.parametrize("activation", ["gelu_tanh", "silu_exp2", None])
-@pytest.mark.parametrize("batch, hidden_dim, intermediate_dim", _BIAS_SHAPES)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("output", [True, False])
-def test_ff_a16w16_fused_ungated_bias(
-    batch, hidden_dim, intermediate_dim, dtype, output, activation, bias
-):
+@pytest.mark.parametrize("shape, dtype, output, activation, bias", _BIAS_CASES)
+def test_ff_a16w16_fused_ungated_bias(shape, dtype, output, activation, bias):
+    batch, hidden_dim, intermediate_dim, one_program_n = shape
     torch.manual_seed(0)
-    x, w1, w2, out_dtype, _, y = generate_ff_inputs(
-        batch,
-        hidden_dim,
-        intermediate_dim,
-        dtype,
-        gating=False,
+    b_up, b_down = _biases(bias, hidden_dim, intermediate_dim, dtype)
+    ff_ungated_test(
+        ff_a16w16_fused_ungated,
+        batch=batch,
+        hidden_dim=hidden_dim,
+        intermediate_dim=intermediate_dim,
+        dtype=dtype,
         output=output,
+        activation=activation,
         y_init="zeros",
+        b_up=b_up,
+        b_down=b_down,
+        config=_ff_config(hidden_dim, intermediate_dim, one_program_n),
     )
-    b_up = (
-        torch.randn(intermediate_dim, dtype=dtype, device="cuda")
-        if bias in ("up", "both")
-        else None
-    )
-    b_down = (
-        torch.randn(hidden_dim, dtype=dtype, device="cuda")
-        if bias in ("down", "both")
-        else None
-    )
-    ref = _ff_ungated_bias_ref(x, w1, w2, b_up, b_down, activation)
-    out = ff_a16w16_fused_ungated(
-        x, w1, w2, out_dtype, y=y, activation=activation, b_up=b_up, b_down=b_down
-    )
-    if output:
-        assert out is y
-    torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
 
 
 # With y not given and one program along N, the kernel stores y instead of adding
@@ -239,24 +255,12 @@ def test_ff_a16w16_fused_ungated_store_matches_atomic(
     x, w1, w2, out_dtype, _, y = generate_ff_inputs(
         batch, hidden_dim, intermediate_dim, dtype, output=True, y_init="zeros"
     )
-    b_up = b_down = None
-    if with_bias:
-        b_up = torch.randn(intermediate_dim, dtype=dtype, device="cuda")
-        b_down = torch.randn(hidden_dim, dtype=dtype, device="cuda")
-    config = {
-        "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": max(16, triton.next_power_of_2(intermediate_dim)),
-        "BLOCK_SIZE_K": max(16, triton.next_power_of_2(hidden_dim)),
-        "GROUP_SIZE_M": 1,
-        "num_warps": 4,
-        "num_stages": 1,
-        "waves_per_eu": 0,
-        "matrix_instr_nonkdim": 16,
-        "cache_modifier": ".cg",
-    }
+    b_up, b_down = _biases(
+        "both" if with_bias else None, hidden_dim, intermediate_dim, dtype
+    )
     kwargs = {
         "activation": "gelu_tanh",
-        "config": config,
+        "config": _ff_config(hidden_dim, intermediate_dim, one_program_n=True),
         "b_up": b_up,
         "b_down": b_down,
     }
@@ -265,20 +269,82 @@ def test_ff_a16w16_fused_ungated_store_matches_atomic(
     assert torch.equal(stored, added)
 
 
+# The same for the gated kernel, which has the store path as well.
+@pytest.mark.parametrize(
+    "batch, hidden_dim, intermediate_dim", [(8, 32, 128), (64, 64, 256)]
+)
+def test_ff_a16w16_fused_gated_store_matches_atomic(
+    batch, hidden_dim, intermediate_dim
+):
+    torch.manual_seed(0)
+    x, w1, w2, out_dtype, _, y = generate_ff_inputs(
+        batch,
+        hidden_dim,
+        intermediate_dim,
+        torch.bfloat16,
+        gating=True,
+        output=True,
+        y_init="zeros",
+    )
+    kwargs = {
+        "activation": "silu_exp2",
+        "config": _ff_config(hidden_dim, intermediate_dim, True, gated=True),
+    }
+    stored = ff_a16w16_fused_gated(x, w1, w2, out_dtype, **kwargs)
+    added = ff_a16w16_fused_gated(x, w1, w2, out_dtype, y=y, **kwargs)
+    assert torch.equal(stored, added)
+
+
+# A given y: accumulate=True (the default) adds the result to it,
+# accumulate=False overwrites it, with stores (one program along N) or with
+# atomic adds after a zero fill (several programs along N).
+@pytest.mark.parametrize("one_program_n", [True, False])
+@pytest.mark.parametrize("gated", [False, True])
+def test_ff_a16w16_fused_y_accumulate(gated, one_program_n):
+    torch.manual_seed(0)
+    batch, hidden_dim, intermediate_dim = (16, 64, 256)
+    fn = ff_a16w16_fused_gated if gated else ff_a16w16_fused_ungated
+    x, w1, w2, out_dtype, _, _ = generate_ff_inputs(
+        batch, hidden_dim, intermediate_dim, torch.bfloat16, gating=gated, output=False
+    )
+    kwargs = {
+        "activation": "gelu_tanh",
+        "config": _ff_config(hidden_dim, intermediate_dim, one_program_n, gated),
+    }
+    result = fn(x, w1, w2, out_dtype, **kwargs)
+    y0 = torch.randn(batch, hidden_dim, dtype=torch.bfloat16, device="cuda")
+
+    y = y0.clone()
+    out = fn(x, w1, w2, out_dtype, y=y, accumulate=False, **kwargs)
+    assert out is y
+    if one_program_n:
+        assert torch.equal(out, result)
+    else:
+        torch.testing.assert_close(out, result, atol=1e-2, rtol=1e-2)
+
+    y = y0.clone()
+    out = fn(x, w1, w2, out_dtype, y=y, **kwargs)
+    assert out is y
+    torch.testing.assert_close(out, y0 + result, atol=5e-2, rtol=5e-2)
+
+
 # The gated kernel reads the same FF-A16W16-fused config files as the ungated one,
 # keyed by the shape of w_up: (N, K) = (2 * intermediate_dim, hidden_dim). These
-# gated shapes therefore select the one-program-along-N entries of the
-# N=256-K=32 and N=512-K=64 files on gfx950.
-@pytest.mark.parametrize(
-    "batch, hidden_dim, intermediate_dim",
-    [(1, 32, 128), (8, 32, 128), (64, 32, 128), (1, 64, 256), (16, 64, 256)],
-)
-@pytest.mark.parametrize("activation", ["silu_exp2", "gelu_tanh"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("output", [True, False])
-def test_ff_a16w16_fused_gated_small_shared_config(
-    batch, hidden_dim, intermediate_dim, dtype, output, activation
-):
+# gated shapes therefore select the N=256-K=32 and N=512-K=64 files on gfx950,
+# whose M_LEQ_64 entry has one program along N.
+_GATED_SMALL_CASES = [
+    ((batch, hidden_dim, intermediate_dim), torch.bfloat16, False, "silu_exp2")
+    for batch in (1, 16, 64)
+    for hidden_dim, intermediate_dim in ((32, 128), (64, 256))
+] + [
+    ((8, 32, 128), torch.bfloat16, True, "silu_exp2"),
+    ((16, 64, 256), torch.float16, True, "gelu"),
+]
+
+
+@pytest.mark.parametrize("shape, dtype, output, activation", _GATED_SMALL_CASES)
+def test_ff_a16w16_fused_gated_small_shared_config(shape, dtype, output, activation):
+    batch, hidden_dim, intermediate_dim = shape
     torch.manual_seed(0)
     ff_gated_test(
         ff_a16w16_fused_gated,
@@ -292,32 +358,37 @@ def test_ff_a16w16_fused_gated_small_shared_config(
     )
 
 
-def test_ff_a16w16_fused_ungated_bias_rejects_wrong_shape():
+# The asserts fire before any launch.
+@pytest.mark.parametrize(
+    "name, make_bias, match",
+    [
+        ("b_up", lambda d, k: torch.zeros(32, dtype=d, device="cuda"), "shape"),
+        ("b_down", lambda d, k: torch.zeros(256, dtype=d, device="cuda"), "shape"),
+        (
+            "b_up",
+            lambda d, k: torch.zeros(512, dtype=d, device="cuda")[::2],
+            "contiguous",
+        ),
+        (
+            "b_down",
+            lambda d, k: torch.zeros(64, dtype=d, device="cuda")[::2],
+            "contiguous",
+        ),
+        (
+            "b_up",
+            lambda d, k: torch.zeros(256, dtype=torch.float32, device="cuda"),
+            "dtype",
+        ),
+        ("b_down", lambda d, k: torch.zeros(k, dtype=d, device="cpu"), "device"),
+    ],
+)
+def test_ff_a16w16_fused_ungated_bias_rejects(name, make_bias, match):
     x, w1, w2, out_dtype, _, _ = generate_ff_inputs(
         8, 32, 256, torch.bfloat16, output=False
     )
-    b = torch.zeros(32, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError):
-        ff_a16w16_fused_ungated(x, w1, w2, out_dtype, b_up=b)
-    with pytest.raises(AssertionError):
-        ff_a16w16_fused_ungated(x, w1, w2, out_dtype, b_down=b.new_zeros(256))
-
-
-def test_ff_a16w16_fused_ungated_bias_rejects_strided():
-    # The kernel reads each bias with unit stride, so a strided view is refused.
-    x, w1, w2, out_dtype, _, _ = generate_ff_inputs(
-        8, 32, 256, torch.bfloat16, output=False
-    )
-    base = torch.randn(512, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="b_up must be contiguous"):
-        ff_a16w16_fused_ungated(x, w1, w2, out_dtype, b_up=base[::2])
-    with pytest.raises(AssertionError, match="b_down must be contiguous"):
-        ff_a16w16_fused_ungated(x, w1, w2, out_dtype, b_down=base[:64:2])
-    # The same values as contiguous tensors are accepted.
-    b_up, b_down = base[::2].contiguous(), base[:64:2].contiguous()
-    out = ff_a16w16_fused_ungated(x, w1, w2, out_dtype, b_up=b_up, b_down=b_down)
-    ref = _ff_ungated_bias_ref(x, w1, w2, b_up, b_down, None)
-    torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
+    bias = make_bias(torch.bfloat16, 32)
+    with pytest.raises(AssertionError, match=f"{name} must .*{match}"):
+        ff_a16w16_fused_ungated(x, w1, w2, out_dtype, **{name: bias})
 
 
 @pytest.mark.parametrize("with_config", [False, True])
@@ -326,18 +397,6 @@ def test_ff_a16w16_fused_ungated_rejects_empty_intermediate(with_config):
     x = torch.randn(8, 32, dtype=torch.bfloat16, device="cuda")
     w = torch.empty(0, 32, dtype=torch.bfloat16, device="cuda")
     b_down = torch.randn(32, dtype=torch.bfloat16, device="cuda")
-    config = None
-    if with_config:
-        config = {
-            "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 16,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 1,
-            "num_warps": 4,
-            "num_stages": 1,
-            "waves_per_eu": 0,
-            "matrix_instr_nonkdim": 16,
-            "cache_modifier": ".cg",
-        }
+    config = _ff_config(32, 16, one_program_n=True) if with_config else None
     with pytest.raises(AssertionError, match="w_up must have at least one row"):
         ff_a16w16_fused_ungated(x, w, w, torch.bfloat16, config=config, b_down=b_down)

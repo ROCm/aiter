@@ -68,6 +68,22 @@ def generate_ff_inputs(
     return x, w1, w2, out_dtype, intermediate, y
 
 
+def _torch_activation(h, activation):
+    # "gelu" is the erf GELU of the kernels (_gelu in common/activation.py);
+    # "gelu_tanh" is the tanh approximation.
+    if activation == "gelu":
+        return F.gelu(h)
+    if activation == "gelu_tanh":
+        return F.gelu(h, approximate="tanh")
+    if activation == "silu" or activation == "silu_exp2":
+        return F.silu(h)
+    if activation == "relu":
+        return F.relu(h)
+    if activation is None:
+        return h
+    raise RuntimeError(f"Unsupported activation: {activation}")
+
+
 def ff_ungated_test(
     fn: Callable,
     batch: int,
@@ -77,6 +93,9 @@ def ff_ungated_test(
     output,
     activation,
     y_init="empty",
+    b_up=None,
+    b_down=None,
+    config=None,
 ):
     x, w1, w2, out_dtype, _, y = generate_ff_inputs(
         batch,
@@ -87,36 +106,29 @@ def ff_ungated_test(
         output=output,
         y_init=y_init,
     )
-    torch_out = F.linear(x, w1, bias=None)
-    if activation == "gelu" or activation == "gelu_tanh":
-        torch_out = F.gelu(torch_out, approximate="tanh")
-    elif activation == "silu" or activation == "silu_exp2":
-        torch_out = F.silu(torch_out)
-    elif activation == "relu":
-        torch_out = F.relu(torch_out)
-    elif activation is None:
-        pass
+    if b_up is None and b_down is None:
+        torch_out = _torch_activation(F.linear(x, w1, bias=None), activation) @ w2
     else:
-        raise RuntimeError(f"Unsupported activation: {activation}")
-    torch_out = torch_out @ w2
+        # As the kernel does: fp32 products, the biases added in fp32, the
+        # activation rounded once to the input dtype.
+        h = F.linear(x.float(), w1.float(), None if b_up is None else b_up.float())
+        h = _torch_activation(h, activation).to(x.dtype).float()
+        torch_out = h @ w2.float()
+        if b_down is not None:
+            torch_out = torch_out + b_down.float()
+        torch_out = torch_out.to(x.dtype)
 
+    # Only the fused ungated kernel takes biases and a config.
+    kwargs = {"activation": activation}
+    if b_up is not None:
+        kwargs["b_up"] = b_up
+    if b_down is not None:
+        kwargs["b_down"] = b_down
+    if config is not None:
+        kwargs["config"] = config
     if output:
-        triton_out = fn(
-            x,
-            w1,
-            w2,
-            out_dtype,
-            y=y,
-            activation=activation,
-        )
-    else:
-        triton_out = fn(
-            x,
-            w1,
-            w2,
-            out_dtype,
-            activation=activation,
-        )
+        kwargs["y"] = y
+    triton_out = fn(x, w1, w2, out_dtype, **kwargs)
 
     torch.testing.assert_close(triton_out, torch_out, atol=5e-2, rtol=5e-2)
 
@@ -141,16 +153,7 @@ def ff_gated_test(
         y_init=y_init,
     )
     torch_out = F.linear(x, w1, bias=None)
-    if activation == "gelu" or activation == "gelu_tanh":
-        gating = F.gelu(torch_out[:, :intermediate_dim], approximate="tanh")
-    elif activation == "silu" or activation == "silu_exp2":
-        gating = F.silu(torch_out[:, :intermediate_dim])
-    elif activation == "relu":
-        gating = F.relu(torch_out[:, :intermediate_dim])
-    elif activation is None:
-        gating = torch_out[:, :intermediate_dim]
-    else:
-        raise RuntimeError(f"Unsupported activation: {activation}")
+    gating = _torch_activation(torch_out[:, :intermediate_dim], activation)
     torch_y = torch_out[:, intermediate_dim:]
     torch_intermediate = gating * torch_y
     torch_out = torch_intermediate @ w2
