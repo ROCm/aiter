@@ -305,6 +305,37 @@ def _gfx950_split_params(params: _UAParams):
     return params._replace(num_2d_prgms=num_q_blocks * params.num_kv_heads)
 
 
+def _triton_3d_block_m(params: _UAParams, config: dict) -> int:
+    """BLOCK_M for the Triton 3D kernel.
+
+    With SHORT_Q_MAX_ROWS in the attn_3d entry, a short query (speculative-decode
+    verify, q_len = 1 + num_spec) gets one block for all its rows, up to that many:
+    every block streams the sequence's whole KV range, so splitting a 7-token query
+    four ways reads it four times. Sliding-window layers keep the tuned block.
+    """
+    block_m = max(config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv))
+    short_q_max_rows = config.get("SHORT_Q_MAX_ROWS", 0)
+    if params.all_decode or params.sliding_window > 0 or not short_q_max_rows:
+        return block_m
+    q_rows = triton.next_power_of_2(params.max_seqlen_q * params.num_queries_per_kv)
+    if q_rows <= short_q_max_rows:
+        block_m = max(block_m, q_rows)
+    return block_m
+
+
+def _triton_split_params(params: _UAParams):
+    """Size the split by the grid the Triton 3D kernel launches, which is smaller
+    than num_2d_prgms once a short query takes a single block."""
+    if params.all_decode or params.sliding_window > 0:
+        return params
+    config = get_unified_attention_config("attn_3d", params, backend="triton")
+    if not config.get("SHORT_Q_MAX_ROWS"):
+        return params
+    block_q = _triton_3d_block_m(params, config) // params.num_queries_per_kv
+    num_q_blocks = params.num_tokens // block_q + params.num_seqs
+    return params._replace(num_2d_prgms=num_q_blocks * params.num_kv_heads)
+
+
 _SW_SPLIT_MAX_Q = 16
 
 
@@ -722,6 +753,8 @@ def unified_attention(
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
+        elif not use_gluon_3d:
+            split_params = _triton_split_params(params)
         config = get_unified_attention_config(
             "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
         )
@@ -1100,9 +1133,8 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
-    config["BLOCK_M"] = max(
-        config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
-    )
+    config["BLOCK_M"] = _triton_3d_block_m(params, config)
+    config.pop("SHORT_Q_MAX_ROWS", None)
     config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
     assert config["BLOCK_Q"] >= 1
 
