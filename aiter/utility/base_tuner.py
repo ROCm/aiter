@@ -561,7 +561,7 @@ class TunerCommon:
                             "tflops" if "tflops" in all_cols else all_cols[-1]
                         )
                         all_cols.insert(all_cols.index(insert_before), c)
-            _FILL_DEFAULTS = {"xbf16": 0, "run_1stage": 0, "ksplit": 0}
+            _FILL_DEFAULTS = {"xbf16": 0, "run_1stage": 0, "ksplit": 0, "_tag": ""}
             for j in range(len(df_list)):
                 for c in all_cols:
                     if c not in df_list[j].columns:
