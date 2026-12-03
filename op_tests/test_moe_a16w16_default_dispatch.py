@@ -222,9 +222,9 @@ def test_gfx950_fp8_stage2_k_alignment(inter_dim, block_m, quant_type):
 
 @pytest.mark.skipif(not _GFX950, reason="Exercises the gfx950 fp8 CK default dispatch")
 @pytest.mark.parametrize("inter_dim", [192, 320])
-def test_gfx950_fp8_stage2_rejects_non_128(inter_dim):
-    with pytest.raises(RuntimeError, match="multiple of"):
-        _check_gfx950_fp8(inter_dim, 32, QuantType.per_Tensor)
+def test_gfx950_fp8_stage2_pads_non_128(inter_dim):
+    # FP8 pads an inter_dim that 128 does not divide.
+    _check_gfx950_fp8(inter_dim, 32, QuantType.per_Tensor)
 
 
 @pytest.mark.skipif(not _GFX950, reason="Exercises the gfx950 fp8 CK default dispatch")

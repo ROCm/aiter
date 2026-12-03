@@ -25,7 +25,7 @@ template <typename A0DataType,
           int ActOP,
           bool NT,
           bool RuntimeSwigluLimit>
-void ck_moe_stage1_gemm_nt(const hipStream_t& stream,
+void ck_moe_stage1_gemm(const hipStream_t& stream,
                         int tokens,
                         int sorted_size,
                         int N,
@@ -238,7 +238,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
     // std::endl;
     if(nt.has_value() && nt.value())
     {
-        ck_moe_stage1_gemm_nt<A0DataType,
+        ck_moe_stage1_gemm<A0DataType,
                            B0DataType,
                            AccDataType,
                            EDataType,
@@ -276,7 +276,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
     }
     else
     {
-        ck_moe_stage1_gemm_nt<A0DataType,
+        ck_moe_stage1_gemm<A0DataType,
                            B0DataType,
                            AccDataType,
                            EDataType,

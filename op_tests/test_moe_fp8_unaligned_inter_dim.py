@@ -40,7 +40,7 @@ HBM_PAD_MULTIPLE = 256
 ALIGNED_INTER_DIMS = [256, 512, 1024]
 # None of these shapes is a multiple of 256, the K of the largest stage-2 tile.
 # 88, 176, 352 and 384 are TP shards of DiffusionGemma-26B-A4B and Qwen3-235B-A22B.
-UNALIGNED_INTER_DIMS = [64, 88, 176, 192, 352, 384, 640, 896]
+UNALIGNED_INTER_DIMS = [64, 88, 128, 176, 192, 352, 384, 640, 896]
 # 2880 is a hidden size that is not a multiple of 128, as in gpt-oss.
 UNALIGNED_MODEL_DIMS = [2880, 4096]
 BLOCK_MS = [32, 64, 128]

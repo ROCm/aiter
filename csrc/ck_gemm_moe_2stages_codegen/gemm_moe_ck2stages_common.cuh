@@ -101,7 +101,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
             : 16;
     static constexpr ck::index_t AK1 = K1 / sizeof(A0DataType);
     static constexpr ck::index_t BK1 = ck::is_same_v<B0DataType, I4> ? 32 : K1 / sizeof(B0DataType);
-    static constexpr ck::index_t EVec = MPerBlock == 16 ? 4 : 16 / sizeof(EDataType);
+    static constexpr ck::index_t EVec   = MPerBlock == 16 ? 4 : 16 / sizeof(EDataType);
     // The lane counts above assume NPerBlock is at least 64.
     // The 16- and 32-wide N tiles size their CShuffle lanes from the narrow tile instead.
     static constexpr ck::index_t CShuffleNLaneNarrow =
