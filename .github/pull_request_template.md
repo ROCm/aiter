@@ -1,4 +1,11 @@
-<!-- Need a reviewer or stuck? See CONTACTS.md for the contact of each area; CONTRIBUTE.md describes the review process. -->
+<!-- Need a reviewer or stuck? See CONTACTS.md for area owners; CONTRIBUTE.md describes the review process. -->
+
+<!--
+CI note:
+- Heavy GPU CI (Aiter, Triton, FlashAttention, OPUS) runs after a non-author approval on the current revision.
+- Pushing new code may require approval again. Updating the branch with main does not require re-approval unless GitHub dismisses the review.
+- ci:* labels select extra suites; they do not bypass the approval gate.
+-->
 
 ## Summary
 
