@@ -140,8 +140,9 @@ def test_split_k_graph_replays():
 
 @_GFX1151
 @pytest.mark.parametrize("b_lds_mode", B_LDS_MODES)
-def test_cooperative_lds_layouts(b_lds_mode):
-    shape = (33, 67, 94)
+@pytest.mark.parametrize("k", (94, 96))
+def test_cooperative_lds_layouts(b_lds_mode, k):
+    shape = (33, 67, k)
     a, prepared, reference = _inputs(*shape)
     config = replace(
         select_mxfp4_w4a16_config("gfx1151", *shape, 40),

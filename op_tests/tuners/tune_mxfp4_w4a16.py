@@ -65,6 +65,7 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16 as kernel
+from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import repacked
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_run
 
 _GEOMETRY = {
@@ -470,7 +471,7 @@ def _phase_summary(configs, history):
 
 def _identity(device, n, k, args):
     source = hashlib.sha256()
-    for module in (gemm, kernel, config_module):
+    for module in (gemm, kernel, repacked, config_module):
         source.update(Path(module.__file__).read_bytes())
     return {
         "schema": "2",

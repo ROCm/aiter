@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: MIT
 
-"""Word-major MXFP4 dequantization and BF16 WMMA for RDNA3.5."""
+"""AITER dispatch and MXFP4 compatibility for RDNA3.5."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import gpu, llvm, scf
+from flydsl._mlir.dialects import gpu, scf
 
-MX_BLOCK_K = 32
-
-
-def _word_coordinates(word, tile_n):
-    local_channel = word % tile_n
-    word_in_row = word // tile_n
-    return local_channel, word_in_row
+from .repacked import (
+    MX_BLOCK_K,
+    _decode_mxfp4_word,
+    _launch_matmul_mxfp4_repacked,
+    _word_coordinates,
+)
 
 
 def _copy_valid_columns(atom, source, destination, coordinates, extent, width, first=0):
@@ -127,37 +126,8 @@ def _create_staging_views(
     return a_group_staging_view, b_group_staging_view
 
 
-def _decode_mxfp4_word(b_packed_word, scale_byte):
-    """Decode eight consecutive K weights using their shared E8M0 scale."""
-    # The eight little-endian byte entries are twice the E2M1 magnitudes.
-    # Each perm_b32 looks up the four even or four odd nibbles in parallel.
-    low, high = fx.Uint32(0x03020100), fx.Uint32(0x0C080604)
-    even_codes = b_packed_word & 0x07070707
-    odd_codes = (b_packed_word >> 4) & 0x07070707
-    even_magnitudes = fx.Uint32(fx.rocdl.perm_b32(high, low, even_codes))
-    odd_magnitudes = fx.Uint32(fx.rocdl.perm_b32(high, low, odd_codes))
-
-    values = []
-    for value_id in range(8):
-        magnitudes = even_magnitudes if value_id % 2 == 0 else odd_magnitudes
-        doubled_magnitude = (magnitudes >> (8 * (value_id // 2))) & 255
-        # Subtracting 128 applies the E8M0 scale and cancels the table's factor of two.
-        value = doubled_magnitude.to(fx.Int32).to(fx.Float32)
-        power = scale_byte - 128
-        # The pin exposes v_ldexp_f32 through LLVM's ldexp intrinsic.
-        scaled = fx.Float32(
-            llvm.intr_ldexp(fx.Float32.ir_type, value.ir_value(), power.ir_value())
-        )
-        # Take the BF16 bits and restore the sign from the original nibble.
-        code = (b_packed_word >> (value_id * 4)) & 15
-        bits = (scaled.bitcast(fx.Uint32) >> 16) | ((code & 8) << 12)
-        bits = (scale_byte == 255).select(fx.Uint32(0x7FC0), bits)
-        values.append(bits.to(fx.Uint16).bitcast(fx.BFloat16))
-    return tuple(values)
-
-
 @flyc.kernel
-def _mxfp4_w4a16(
+def _mxfp4_w4a16_compat(
     a: fx.Tensor,
     b_packed: fx.Tensor,
     b_scales: fx.Tensor,
@@ -797,44 +767,75 @@ def launch_mxfp4_w4a16(
     LEGACY_PACKED: fx.Constexpr,
     stream: fx.Stream,
 ):
-    WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
-    BLOCK_M = GROUP_TILE_M * WAVE_GROUPS_M
-    BLOCK_N = GROUP_TILE_N * WAVE_GROUPS_N
-    THREADS_PER_GROUP = 32 * WAVES_M * WAVES_N
-    THREADS_PER_BLOCK = THREADS_PER_GROUP * WAVE_GROUPS
-    _mxfp4_w4a16(
-        a,
-        b_packed,
-        b_scales,
-        c,
-        partials,
-        counters,
-        m,
-        n,
-        k,
-        GROUP_TILE_M=GROUP_TILE_M,
-        GROUP_TILE_N=GROUP_TILE_N,
-        STAGE_K=STAGE_K,
-        WAVES_M=WAVES_M,
-        WAVES_N=WAVES_N,
-        WAVE_GROUPS_M=WAVE_GROUPS_M,
-        WAVE_GROUPS_N=WAVE_GROUPS_N,
-        K_UNROLL=K_UNROLL,
-        RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
-        LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
-        LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
-        RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
-        LEGACY_PACKED=LEGACY_PACKED,
-        GROUP_M=GROUP_M,
-        SPLIT_K=SPLIT_K,
-        A_ROW_LAYOUT=A_ROW_LAYOUT,
-        B_ROW_LAYOUT=B_ROW_LAYOUT,
-    ).launch(
-        grid=(
-            fx.ceildiv(m, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
-            1,
-            1,
-        ),
-        block=(THREADS_PER_BLOCK, 1, 1),
-        stream=stream,
-    )
+    if fx.const_expr(
+        k % MX_BLOCK_K == 0 and not RIGHT_IN_REGISTERS and not LEGACY_PACKED
+    ):
+        _launch_matmul_mxfp4_repacked(
+            a,
+            b_packed,
+            b_scales,
+            c,
+            partials,
+            counters,
+            m,
+            n,
+            k,
+            stream=stream,
+            GROUP_TILE_M=GROUP_TILE_M,
+            GROUP_TILE_N=GROUP_TILE_N,
+            STAGE_K=STAGE_K,
+            WAVES_M=WAVES_M,
+            WAVES_N=WAVES_N,
+            WAVE_GROUPS_M=WAVE_GROUPS_M,
+            WAVE_GROUPS_N=WAVE_GROUPS_N,
+            K_UNROLL=K_UNROLL,
+            RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+            LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
+            LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
+            GROUP_M=GROUP_M,
+            SPLIT_K=SPLIT_K,
+            A_ROW_LAYOUT=A_ROW_LAYOUT,
+            B_ROW_LAYOUT=B_ROW_LAYOUT,
+        )
+    else:
+        WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
+        BLOCK_M = GROUP_TILE_M * WAVE_GROUPS_M
+        BLOCK_N = GROUP_TILE_N * WAVE_GROUPS_N
+        THREADS_PER_GROUP = 32 * WAVES_M * WAVES_N
+        THREADS_PER_BLOCK = THREADS_PER_GROUP * WAVE_GROUPS
+        _mxfp4_w4a16_compat(
+            a,
+            b_packed,
+            b_scales,
+            c,
+            partials,
+            counters,
+            m,
+            n,
+            k,
+            GROUP_TILE_M=GROUP_TILE_M,
+            GROUP_TILE_N=GROUP_TILE_N,
+            STAGE_K=STAGE_K,
+            WAVES_M=WAVES_M,
+            WAVES_N=WAVES_N,
+            WAVE_GROUPS_M=WAVE_GROUPS_M,
+            WAVE_GROUPS_N=WAVE_GROUPS_N,
+            K_UNROLL=K_UNROLL,
+            RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+            LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
+            LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
+            RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
+            LEGACY_PACKED=LEGACY_PACKED,
+            GROUP_M=GROUP_M,
+            SPLIT_K=SPLIT_K,
+            A_ROW_LAYOUT=A_ROW_LAYOUT,
+            B_ROW_LAYOUT=B_ROW_LAYOUT,
+        ).launch(
+            grid=(
+                fx.ceildiv(m, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
+                1,
+                1,
+            ),
+            block=(THREADS_PER_BLOCK, 1, 1),
+            stream=stream,
+        )
