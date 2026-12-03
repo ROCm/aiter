@@ -1255,7 +1255,10 @@
             "f'{AITER_CSRC_DIR}/kernels/binary_operator.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "('-fno-gpu-flush-denormals-to-zero' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')",
+            "('-DAITER_BINARY_KEEP_DENORMALS' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
