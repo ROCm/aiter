@@ -5,8 +5,9 @@
 The CPU test compares dispatch plans and log lines on every snapshot key a v2 path
 claims. The GPU test runs tests/moe_dispatch/gpu_differential.py for each registered
 path: same kernels on the same inputs, same outputs and log lines as legacy (for
-`comm_fused`, the TP8 tests/moe_dispatch/comm_fused_differential.py, on 8 GPUs). It runs
-only with AITER_MOEV2_GPU_DIFFERENTIAL=1, so CI (which runs this file) skips it.
+`comm_fused`, the TP8 tests/moe_dispatch/comm_fused_differential.py, on 8 GPUs; for
+`grouped_gfx1250`, the GPU test of tests/test_moev2_grouped_gfx1250.py, on gfx1250). It
+runs only with AITER_MOEV2_GPU_DIFFERENTIAL=1, so CI (which runs this file) skips it.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.

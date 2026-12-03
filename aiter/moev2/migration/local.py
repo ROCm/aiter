@@ -16,11 +16,10 @@ aiter/moev2/README.md.
 
 import functools
 import math
-import os
 from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import api, paths
@@ -29,6 +28,7 @@ from ..dispatch.ops import Op
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import FrozenMap
+from ..segments import grouped_gfx1250
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -201,36 +201,21 @@ def why_not(
     return None
 
 
-@functools.cache
-def _grouped_gfx1250():
-    from aiter.ops.flydsl import grouped_moe_gfx1250
-
-    return grouped_moe_gfx1250
-
-
 def legacy_grouped_gfx1250(call) -> bool:
     """`grouped_gemm_gfx1250_a8w4` runs the call instead of returning None (its checks
     before the launch, for a per_1x32 g1u1 call of fp8 activations into MXFP4 weights
     with Silu, Swiglu or SiTUv2, or a call legacy rejects before that branch)."""
-    if GateMode(call["gate_mode"]) != GateMode.INTERLEAVE:
-        return False
-    grouped = _grouped_gfx1250()
-    if not grouped._use_grouped_gemm_enabled():
-        return False
-    if os.environ.get("AITER_DISABLE_GROUPED_A8W4", "0") == "1":
-        return False
-    if call["w1_scale"] is None or call["w2_scale"] is None:
-        return False
-    if call["expert_mask"] is not None and call["doweight_stage1"]:
-        return False
-    gfx_env = ";".join(
-        str(os.environ.get(k, "")).lower()
-        for k in ("GPU_ARCHS", "TARGET_ARCH", "AITER_GPU_ARCHS")
-    )
     return (
-        get_gfx() in ("gfx1250", "gfx1250-strict")
-        or "gfx1250" in gfx_env
-        or os.environ.get("AITER_FORCE_GFX1250", "0") in grouped._TRUTHY_ENV
+        GateMode(call["gate_mode"]) == GateMode.INTERLEAVE
+        and grouped_gfx1250.enabled()
+        and call["w1_scale"] is not None
+        and call["w2_scale"] is not None
+        and not (
+            call["expert_mask"] is not None
+            and call["doweight_stage1"]
+            and call["topk_ids"].shape[0]
+        )
+        and grouped_gfx1250.arch_named()
     )
 
 
