@@ -181,6 +181,7 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     q = (torch.randn((1, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
     kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
     out = torch.empty((1, nhead, kv_lora_rank), dtype=torch.bfloat16)
+    flush = torch.zeros(64 << 20)
     num_bad = 0
     for kv_len in range(257, 385):
         kv_indices = torch.randperm(num_kv)[:kv_len].int()
@@ -215,13 +216,20 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
     different bits for the same input from one launch to the next, so no
     reference is needed: five launches of one input must agree bit for bit.
 
-    One split without return_lse is the cheap reproducer, and 2 splits with
-    return_lse is the shape the vLLM sparse MLA backend uses for layers with
-    attention sinks, so both are checked.
+    Three shapes, because the two tail blocks are reached by different tile
+    counts and the serving path uses a different call shape:
 
-    The race is bursty, so this runs 200,000 launches of the same shape. The
-    budget is high on purpose: on a quiet day the unfixed object produced only
-    2 events in 30,000 launches, so a short run would pass by luck. On one
+    - 428 KV tokens, one split: three full tiles plus a tail, which reaches the
+      P write at 0x62A0. This is the cheap reproducer.
+    - 300 KV tokens, one split: two full tiles plus a tail, which reaches the
+      other P write at 0x5E78.
+    - 2 splits with return_lse=True: the shape the vLLM sparse MLA backend
+      uses for layers with attention sinks.
+
+    The total budget is 200,000 launches, split between these cases rather
+    than added to. It is high on purpose: on a quiet day the unfixed object
+    produced only 2 events in 30,000 launches, so a short run would pass by
+    luck. On one
     MI355X the unfixed object gave 85 differing requests in 60,000 launches on
     the day this test was written, and 2 in 30,000 on another day, so a shorter
     run would pass by luck. It stops at the first differing request.
@@ -230,48 +238,55 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
     sm_scale = 1.0 / 16
     one = torch.ones(1, dtype=torch.float)
     bs, kv_len = 128, 428
-    rounds = 40000
-    runs = 5
-    kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
-    kv_indptr = torch.arange(bs + 1, dtype=torch.int)
-    kv_last_page_lens = torch.ones(bs, dtype=torch.int)
+    rounds = 15000
+
+    def tile_count_case(kv_len: int, rounds: int, label: str) -> None:
+        """Launches of one input compared bit for bit, stopping at the first difference."""
+        events = 0
+        for _ in range(rounds):
+            q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
+            kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
+            outs = []
+            for _ in range(runs):
+                out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv_buffer.view(-1, 1, 1, qk_head_dim),
+                    out,
+                    kv_indptr,
+                    kv_indptr * kv_len,
+                    kv_indices,
+                    kv_last_page_lens,
+                    1,
+                    sm_scale=sm_scale,
+                    q_scale=one,
+                    kv_scale=one,
+                    num_kv_splits=1,
+                    num_kv_splits_indptr=kv_indptr,
+                )
+                outs.append(out)
+            bits = torch.stack([o.view(torch.int16) for o in outs])
+            differs = (bits != bits[0]).any(-1).any(-1)
+            events += int(differs.any(0).sum())
+            if events:
+                break
+        assert events == 0, (
+            f"{events} requests changed between launches of the same input, "
+            f"LDS race in the tail blocks, {label}"
+        )
+
+    # 428 tokens is three full 128-token tiles plus a tail: the 0x62A0 block.
+    tile_count_case(428, rounds, "428 KV tokens, one split")
+    # 300 tokens is two full tiles plus a tail: the 0x5E78 block.
+    tile_count_case(300, rounds, "300 KV tokens, one split")
+
+    # The serving shape for layers with attention sinks: 2 splits with the LSE
+    # written out, at 428 tokens so it uses the same tile pattern as the cheap
+    # reproducer. The three cases share one 200,000-launch budget: 15,000 rounds
+    # for each tile-count case and 10,000 here, so the three add up to the
+    # 200,000 launches the first version spent on a single case.
     events = 0
-    for _ in range(rounds):
-        q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
-        kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
-        outs = []
-        for _ in range(runs):
-            out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
-            aiter.mla.mla_decode_fwd(
-                q,
-                kv_buffer.view(-1, 1, 1, qk_head_dim),
-                out,
-                kv_indptr,
-                kv_indptr * kv_len,
-                kv_indices,
-                kv_last_page_lens,
-                1,
-                sm_scale=sm_scale,
-                q_scale=one,
-                kv_scale=one,
-                num_kv_splits=1,
-                num_kv_splits_indptr=kv_indptr,
-            )
-            outs.append(out)
-        bits = torch.stack([o.view(torch.int16) for o in outs])
-        differs = (bits != bits[0]).any(-1).any(-1)
-        events += int(differs.any(0).sum())
-        if events:
-            break
-    assert events == 0, (
-        f"{events} requests changed between launches of the same input, "
-        f"LDS race in the tail blocks, 1 split non-persistent"
-    )
-    # The serving shape for layers with attention sinks: 2 splits with the
-    # LSE written out. Shorter budget, because it is a second guard and not
-    # the cheap reproducer.
-    events = 0
-    for _ in range(rounds // 4):
+    for _ in range(rounds * 2 // 3):
         q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
         kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
         outs = []
