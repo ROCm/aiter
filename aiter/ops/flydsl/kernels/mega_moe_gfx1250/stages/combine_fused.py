@@ -86,6 +86,28 @@ def _combine_tile(*, topk, hidden_dim, quant_bits):
     )
 
 
+def _bf16_prefill_threads(config, token_count, quant_bits, shared_add):
+    """Use the four-wave reduce for pinned EP4 prefill from T4096 per rank."""
+    if (
+        quant_bits == 0
+        and shared_add is None
+        and token_count >= 4096
+        and config.max_tokens_per_rank >= 4096
+        and config.stage1_fused
+        and (
+            config.hidden_dim,
+            config.geometry.inter_dim,
+            config.experts_per_rank,
+            config.topk,
+            config.world_size,
+        )
+        in ((5120, 2304, 96, 6, 4), (7168, 2048, 65, 9, 4))
+        and config.combine_slot_stride_for(0) == 2 * config.hidden_dim
+    ):
+        return 128
+    return 0
+
+
 class _FusedScatterCombine:
     """The gemm2 epilogue P2P-scatters each row into the slot of the peer its
     token came from, packed as the step's wire; after a cross-device barrier a
@@ -173,6 +195,14 @@ class _FusedScatterCombine:
                     chunks_per_iter=chunks,
                     add_shared=add_shared,
                 )
+        self._prefill_bf16_reduce = None
+        if _bf16_prefill_threads(config, config.max_tokens_per_rank, 0, None):
+            self._prefill_bf16_reduce = _make_combine_direct_reduce(
+                experts_per_token=config.topk,
+                hidden_dim=config.hidden_dim,
+                slot_stride_nbytes=config.combine_slot_stride_for(0),
+                block_threads=128,
+            )
         if self._post_norm:
             self._norm_slots = torch.empty(
                 (config.max_tokens_per_rank * config.topk, config.hidden_dim),
@@ -212,6 +242,7 @@ class _FusedScatterCombine:
             max_tokens_per_rank=config.max_tokens_per_rank,
             world_size=config.world_size,
             source_token_map=batch.routing.source_token_map,
+            source_token_count=batch.routing.token_count,
             **(batch.grouping.scatter_fields() if grouped else {}),
             combine_quant_bits=quant_bits,
             post_norm_combine=self._post_norm,
@@ -268,6 +299,11 @@ class _FusedScatterCombine:
             stream,
         )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
+        # Source topk IDs mask the routes GEMM2 dropped, whose slots it did not
+        # overwrite; 0 keeps the dropless full-topk contract.
+        topk_ids_ptr = (
+            routing.topk_ids.data_ptr() if routing.topk_ids is not None else 0
+        )
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(
@@ -278,19 +314,29 @@ class _FusedScatterCombine:
                 routing.token_count,
                 shared_ptr,
                 stream,
+                topk_ids_ptr,
             )
             return res.output(routing.token_count)
         if quant_bits == 0:
+            direct_threads = _bf16_prefill_threads(
+                self.config, routing.token_count, quant_bits, shared_add
+            )
+            reduce = (
+                self._prefill_bf16_reduce
+                if direct_threads
+                else self._reduces[0, shared_add is not None]
+            )
             _run_compiled(
-                self._reduces[0, shared_add is not None],
+                reduce,
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 routing.token_count,
                 shared_ptr,
                 combine_direct_reduce_blocks(
-                    self.config.hidden_dim, routing.token_count
+                    self.config.hidden_dim, routing.token_count, direct_threads
                 ),
                 stream,
+                topk_ids_ptr,
             )
         else:
             _run_compiled(
@@ -301,6 +347,7 @@ class _FusedScatterCombine:
                 routing.token_count,
                 shared_ptr,
                 stream,
+                topk_ids_ptr,
             )
         return res.output(routing.token_count)
 

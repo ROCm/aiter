@@ -63,6 +63,14 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #: consumers inside one launch -- so a variant whose CTAs per CU exceeds what
 #: VGPRs and LDS allow would hang, not just run slow.
 _S1F_VARIANTS = {16: (4, 2), 32: (4, 2), 64: (3, 2), 128: (3, 2), 256: (3, 1)}
+#: GEMM1 LDS arena of each tile_m variant (``lay["arena"]`` in make_s1f_stage1:
+#: 1x4 warps, the same for every model_dim). The producer's slot ring aliases
+#: it, so a variant whose arena is smaller than the ring cannot be built.
+#: Pinned EP4 prefill (tile 256) grows its arena to fit and is not bound by it.
+_S1F_ARENA_BYTES = {16: 149504, 32: 159744, 64: 133632, 128: 162816, 256: 221184}
+#: Producer LDS beside the slot ring: run records, summaries, control words and
+#: the per-CTA counters (MB_END - ring_bytes in make_s1f_stage1).
+_S1F_PRODUCER_META_BYTES = 5248
 #: GEMM1 (m_warp, n_warp) per tile_m (default 1x4). 2x2 at 256 rows takes the
 #: GEMM body's pinned-VGPR / wmma_2x4 prefill schedule (waves_per_eu=1, which
 #: the one-CTA-per-CU 256 variant already implies). Only with packed A (see
@@ -81,21 +89,23 @@ _S1F_GEMM_OPTS = {256: {"a_preshuffled": 1, "lds_soa": 1, "next_stage_prefetch":
 _S1F_PREFILL_MIN_RECV_BY_SHAPE: dict = {(4, 6, 5120): 65536}
 #: Rows per producer run; make_s1f_stage1 lays the producer out for 8.
 _S1F_RUN_ROWS = 8
-#: Largest count s_wait_storecnt encodes (6 bits).
+#: Largest count s_wait_storecnt encodes (6 bits), and so the most VMEM stores a
+#: wave can have outstanding.
 _S1F_STORECNT_MAX = 63
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
 # route schedule in config.py) come from DSV4.1-Flash DEP4 on MI455X, MLPerf
 # Endpoints agentic c512: +2.1% gen tok/s/GPU over S1F off.
-#: A step whose receive bound exceeds this runs the whole S1F=0 path (see
-#: _Stage1Fusion.step_off), so the widest prefill steps keep dispatch + GEMM1.
+#: Automatic steps over this bound keep dispatch + GEMM1.
 _S1F_MAX_RECV = 4096
 #: Receive caps that differ from _S1F_MAX_RECV, by (world_size, topk).
 #: DSV4.1 Flash (top-6) runs stage-1 fused at every width on EP2 to EP16. At
 #: 8192 tokens/rank: 886 vs 959 us/layer on EP2, 900 vs 1063 on EP4. Top-7 is
 #: the same model with its shared expert fused: 1200 vs 1405 on EP2. Past
 #: 4096 tokens this compiles a few more plan widths (7 instead of 4 at 8192).
+#: DSR1 EP4 with its shared expert fused (top-9) runs the 256-tile S1F past
+#: 4096 as well: 798 vs 899 us/layer at 4096 tokens/rank, 384 vs 422 at 1536.
 #: EP8 and EP16 run fused 8-16% faster than unfused from 1024 tokens/rank up
 #: to a 131072 bound (EP8 1014 vs 1207 us/layer at 8192, EP16 1174 vs 1405).
 _S1F_MAX_RECV_BY_SHAPE: dict = {
@@ -107,6 +117,18 @@ _S1F_MAX_RECV_BY_SHAPE: dict = {
     (16, 6): 1 << 30,
     (2, 7): 1 << 30,
     (4, 7): 1 << 30,
+    (4, 9): 1 << 30,
+}
+#: Receive caps under ``AITER_MEGA_S1F_FALLBACK=mori``, where a step past the
+#: cap runs mori's dispatch and its A-preshuffled GEMM1 instead of the compact
+#: S1F=0 path. The stage-1 kernel reads A at the wire's row-major pitch, which
+#: at tile 256 costs GEMM1 ~36% (DSR1 EP4 tpr 8192: 554 vs 408 us), but the
+#: fusion still pays at tpr 8192 (recv 32768), 1507 vs 1514 us/layer. Tpr 16384
+#: (recv 65536) runs mori only with the pinned EP4 prefill off
+#: (``AITER_FLYDSL_EXPLICIT_VGPR_PARTITION=0``); with it on (the default) S1F
+#: beats mori there too: 2665 vs 2781 us/layer.
+_S1F_MORI_MAX_RECV_BY_SHAPE: dict = {
+    (4, 9): 32768,
 }
 
 
@@ -119,7 +141,14 @@ def s1f_max_recv(world_size: int, topk: int) -> int:
     if env:
         cap = int(env)
         return cap if cap > 0 else 1 << 30
-    return _S1F_MAX_RECV_BY_SHAPE.get((int(world_size), int(topk)), _S1F_MAX_RECV)
+    shape = (int(world_size), int(topk))
+    if (
+        shape in _S1F_MORI_MAX_RECV_BY_SHAPE
+        and read_s1f_fallback() == "mori"
+        and os.environ.get("AITER_FLYDSL_EXPLICIT_VGPR_PARTITION", "1") != "1"
+    ):
+        return _S1F_MORI_MAX_RECV_BY_SHAPE[shape]
+    return _S1F_MAX_RECV_BY_SHAPE.get(shape, _S1F_MAX_RECV)
 
 
 def s1f_packed_a_op_stores(payload_bytes: int, scale_bytes: int) -> int:
@@ -132,10 +161,32 @@ def s1f_packed_a_op_stores(payload_bytes: int, scale_bytes: int) -> int:
 
 
 def s1f_packed_a_fits(payload_bytes: int, scale_bytes: int) -> bool:
-    """Whether a retiring storer's waits (an op's stores plus its up to 3 flag
-    stores) fit s_wait_storecnt: 47 for DSV4.1 Flash (hidden 5120, fp4 wire),
-    64 for DeepSeek-V4-Pro (hidden 7168), which then runs without packed A."""
-    return s1f_packed_a_op_stores(payload_bytes, scale_bytes) + 3 <= _S1F_STORECNT_MAX
+    """Whether packed A is supported for this wire row: one storer op must not
+    issue more VMEM stores than a wave can have outstanding (the storecnt
+    maximum). That is 44 for DSV4.1 Flash (hidden 5120, fp4 wire) and 61 for
+    DeepSeek-V4-Pro / DSR1 (hidden 7168). A retiring storer's wait (an op's
+    stores plus up to 3 flag stores) can then reach 64, which make_s1f_stage1
+    caps at the 6-bit s_wait_storecnt limit; see WAIT_STEPS there. Wider rows
+    run without packed A."""
+    return s1f_packed_a_op_stores(payload_bytes, scale_bytes) <= _S1F_STORECNT_MAX
+
+
+def s1f_producer_lds(wire_row: int) -> int:
+    """LDS the stage-1 producer needs for a wire row of ``wire_row`` bytes."""
+    from .compact_plan import PLAN_RUN_ROWS
+    from .s1f_stage1 import S1F_SLOTS
+
+    return S1F_SLOTS * PLAN_RUN_ROWS * int(wire_row) + _S1F_PRODUCER_META_BYTES
+
+
+def s1f_ring_fits(tile_m: int, wire_row: int) -> bool:
+    """Whether the producer's slot ring fits the GEMM arena of ``tile_m``.
+
+    A wide wire row (hidden 7680 fp4 is 4096 B) overflows the smaller arenas:
+    producer LDS 136320 B against 133632 B at tile 64. Such a tile is not
+    offered, so a step that aligns to it keeps dispatch and GEMM1 separate.
+    """
+    return s1f_producer_lds(wire_row) <= _S1F_ARENA_BYTES[int(tile_m)]
 
 
 def _s1f_packed_a_ok(config) -> bool:
@@ -187,6 +238,95 @@ def read_s1f_mode() -> bool:
     if mode not in ("0", "1"):
         raise ValueError(f"AITER_MEGA_S1F must be 0 or 1, got {mode!r}")
     return mode == "1"
+
+
+def read_s1f_fallback() -> str:
+    """Where a compact-recipe step that cannot run the stage-1 kernel goes.
+
+    ``AITER_MEGA_S1F_FALLBACK``: ``compact`` (default) keeps the compact plan,
+    its TDM dispatch and a separate GEMM1; ``mori`` sends the step through
+    mori's token-major dispatch instead, built beside the compact one over the
+    same arena and combine.
+    """
+    mode = os.environ.get("AITER_MEGA_S1F_FALLBACK", "compact").strip() or "compact"
+    if mode not in ("compact", "mori"):
+        raise ValueError(
+            f"AITER_MEGA_S1F_FALLBACK must be compact or mori, got {mode!r}"
+        )
+    return mode
+
+
+def s1f_prefill_config(
+    *,
+    hidden_dim: int,
+    inter_dim: int,
+    experts_per_rank: int,
+    topk: int,
+    world_size: int,
+    recv_bound: int,
+    dispatch_wire: str,
+    stage1_fused: bool,
+    activation,
+) -> dict | None:
+    """Shared plan/GEMM defaults for pinned Flash and DSR1 EP4 prefill.
+
+    This uses host metadata only, including the unrounded receive bound. A
+    manual tile or APRE selection keeps the existing CSV/env path. Buffer,
+    input-layout and copy settings remain independently overridable.
+    """
+    if (
+        not stage1_fused
+        or not read_s1f_mode()
+        or dispatch_wire != "fp4"
+        or activation != ActivationType.Silu
+        or (hidden_dim, inter_dim, experts_per_rank, topk, world_size)
+        not in ((5120, 2304, 96, 6, 4), (7168, 2048, 65, 9, 4))
+        or int(recv_bound) < 16384
+        or os.environ.get("AITER_FLYDSL_EXPLICIT_VGPR_PARTITION", "1") != "1"
+    ):
+        return None
+    manual = (
+        "AITER_TDM_A_PRESHUFFLE",
+        "AITER_GROUPED_A4W4_A_PRESHUFFLE",
+        "AITER_TDM_TILE_M",
+        "AITER_TDM_TILE_N",
+        "AITER_TDM_TILE_K",
+        "AITER_TDM_TILE_M2",
+        "AITER_TDM_TILE_N2",
+        "AITER_TDM_TILE_K2",
+        "AITER_TDM_M_WARP",
+        "AITER_TDM_N_WARP",
+        "AITER_TDM_M_WARP2",
+        "AITER_TDM_N_WARP2",
+    )
+    if any(os.environ.get(name) not in (None, "") for name in manual):
+        return None
+    return {
+        "tile_m": 256,
+        "tile_n": 256,
+        "tile_k": 256,
+        "m_warp": 2,
+        "n_warp": 2,
+        "num_buffers": 3,
+        "tile_m2": 256,
+        "tile_n2": 256,
+        "tile_k2": 256,
+        "m_warp2": 2,
+        "n_warp2": 2,
+        "num_buffer_stage2": 4,
+        "a_preshuffle": 1,
+        "cluster_m": 1,
+        "cluster_n": 1,
+        "cluster_m2": 1,
+        "cluster_n2": 1,
+        "waves_per_tensor_tdm2": (
+            4 if os.environ.get("AITER_FLYDSL_NUM_WAVES_PER_TENSOR_TDM") is None else -1
+        ),
+        "next_stage_prefetch": 1,
+        "tdm_as_in_prologue": 0,
+        "tdm_b_th": 0,
+        "lds_soa_load_interleave": 0,
+    }
 
 
 def _s1f_cu_num() -> int:
@@ -260,6 +400,7 @@ def blocking_reasons(config) -> list:
         if model_dim // _S1F_TILE_K >= nb
         and (cpc * cu) % N_XCC == 0
         and max(S1F_PRODUCERS) < cpc * cu
+        and s1f_ring_fits(t, wire)
     }
     if not tiles:
         reasons.append(f"no stage-1 variant for model_dim {model_dim} on {cu} CUs")
@@ -284,7 +425,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th, a2_preshuffled) of every step
+        # bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -327,6 +469,7 @@ class _Stage1Fusion:
             if model_dim // _S1F_TILE_K >= nb
             and (cpc * self.cu) % N_XCC == 0
             and max(S1F_PRODUCERS) < cpc * self.cu
+            and s1f_ring_fits(t, self.d.compact.wire_row)
         }
         rows = int(self.d.compact.cap)
         self.tile_cap = (rows + _S1F_MIN_TILE_M - 1) // _S1F_MIN_TILE_M
@@ -384,7 +527,8 @@ class _Stage1Fusion:
         elif int(align_m) not in self.tiles:
             reasons.append(
                 f"stage-1 tile {align_m} does not fit model_dim "
-                f"{self.d.config.hidden_dim} on {self.cu} CUs"
+                f"{self.d.config.hidden_dim} on {self.cu} CUs or its wire row "
+                f"{self.d.compact.wire_row} B in the GEMM arena"
             )
         elif int(align_m) > s1f_flag_m(align_m) and self.d.config.world_size > 8:
             # An m-tile of several flag tiles keeps its flags in one lane per
@@ -412,10 +556,12 @@ class _Stage1Fusion:
             reasons.append(f"recv_bound {int(step.recv_bound)} > {self.max_recv()}")
         if int(step.g1_tile_m) != int(step.align_m):
             reasons.append(f"GEMM1 tile_m {step.g1_tile_m} != {step.align_m}")
+        if int(step.a2_preshuffled) and int(step.align_m) != 256:
+            reasons.append(f"APRE A2 output needs tile_m 256, got {step.align_m}")
         return reasons
 
     def _recv_too_big(self) -> bool:
-        # The receive bound is identical on every rank.
+        # The receive bound and selected alignment are identical on all ranks.
         step = getattr(self.d, "_step", None)
         return step is not None and int(step.recv_bound) > self.max_recv()
 
@@ -542,6 +688,31 @@ class _Stage1Fusion:
 
         return s1f_producers(tokens), s1f_block_runs(tokens)
 
+    def _apre_buffers(self) -> int:
+        """Resolve GEMM1 buffers once for its validator and launcher."""
+        config = self.d.config
+        step = getattr(self.d, "_step", None)
+        tuned = (
+            s1f_prefill_config(
+                hidden_dim=config.hidden_dim,
+                inter_dim=config.geometry.inter_dim,
+                experts_per_rank=config.experts_per_rank,
+                topk=config.topk,
+                world_size=config.world_size,
+                recv_bound=config.max_recv if step is None else step.recv_bound,
+                dispatch_wire=config.dispatch_wire,
+                stage1_fused=config.stage1_fused,
+                activation=config.recipe.compute.activation,
+            )
+            is not None
+        )
+        num_buffers = int(
+            os.environ.get("AITER_TDM_NUM_BUFFERS", "3" if tuned else "4")
+        )
+        if num_buffers not in (3, 4):
+            raise ValueError("APRE S1F needs three or four input buffers")
+        return num_buffers
+
     def _launcher(
         self,
         *,
@@ -552,9 +723,36 @@ class _Stage1Fusion:
         quant_wmma_rep,
         block_runs,
         tdm_b_th,
+        a2_preshuffled=0,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
+        a2_preshuffled = int(bool(a2_preshuffled))
+        num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
+        config = self.d.config
+        if a2_preshuffled:
+            # Pinned EP4 prefill: row-major wire in, APRE A2 out, 2x2 waves.
+            m_warp, n_warp = 2, 2
+            num_buffers = self._apre_buffers()
+            gemm_opts = {}
+        else:
+            m_warp, n_warp = _s1f_warps(config, tile_m)
+            gemm_opts = _s1f_gemm_opts(config, tile_m)
+        step = getattr(self.d, "_step", None)
+        recv_bound = config.max_recv if step is None else step.recv_bound
+        # The instance's dense BF16 pitch already applies the shared pin,
+        # geometry and manual-override gate. Keep small steps on CN1 and
+        # include the paired policy in this owner's compiled-launcher cache.
+        pair_cluster_n = (
+            2
+            if (
+                a2_preshuffled
+                and num_buffers == 3
+                and int(recv_bound) >= 16384
+                and config.combine_slot_stride_for(0) in (10240, 14336)
+            )
+            else 1
+        )
         key = (
             tile_m,
             producers,
@@ -563,12 +761,13 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
+            a2_preshuffled,
+            num_buffers,
+            pair_cluster_n,
         )
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
-            num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
-            m_warp, n_warp = _s1f_warps(config, tile_m)
             launch = make_s1f_stage1(
                 rank=config.rank,
                 npes=config.world_size,
@@ -592,13 +791,15 @@ class _Stage1Fusion:
                 group_m=group_m,
                 tile_m=tile_m,
                 num_buffers=num_buffers,
+                m_warp=m_warp,
+                n_warp=n_warp,
                 block_runs=block_runs,
                 ticket_span=self.ticket_span,
                 ctas_per_cu=ctas_per_cu,
+                pair_cluster_n=pair_cluster_n,
                 tdm_b_th=tdm_b_th,
-                m_warp=m_warp,
-                n_warp=n_warp,
-                **_s1f_gemm_opts(config, tile_m),
+                out_preshuffled=a2_preshuffled,
+                **gemm_opts,
             )
             self.launches[key] = launch
         return launch
@@ -620,14 +821,28 @@ class _Stage1Fusion:
 
     @staticmethod
     def _run(launch, args) -> None:
-        # Calling the @flyc.jit launcher rebuilds its cache key on every launch
-        # (~110 us/layer of host time in eager prefill). Its tensor arguments
-        # are layout-dynamic, so only their dtype and rank pick the artifact.
-        spec = tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+        spec = tuple(
+            (
+                str(a.device),
+                a.dtype,
+                a.dim(),
+                tuple(i for i, s in enumerate(a.stride()) if s == 1),
+            )
+            for a in args
+            if isinstance(a, torch.Tensor)
+        )
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
-        self, launch_args, *, tile_m, group_m, stage1_act, quant_wmma_rep, tdm_b_th
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        a2_preshuffled=0,
     ):
         from .compact_plan import compact_run_buffer_dwords
 
@@ -659,10 +874,14 @@ class _Stage1Fusion:
                 quant_wmma_rep=quant_wmma_rep,
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
+                a2_preshuffled=a2_preshuffled,
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
-                self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
+                self._run(
+                    launch,
+                    launch_args(psum, send, runs, tsrc, 0, tile_m, a2_preshuffled),
+                )
         torch.cuda.synchronize()
         d.res.arena._communicator.barrier()
 
@@ -687,11 +906,13 @@ class _Stage1Fusion:
         num_buffers=3,
         out_is_f16=0,
         a_is_fp4=0,
+        a_preshuffled=0,
         stage1_act=0,
         bias=None,
         swiglu_limit=7.0,
         stream=None,
         stage1_quant_out=0,
+        quant_payload_preshuffled=0,
         quant_scale=None,
         quant_wmma_rep=1,
         cluster_m=-1,
@@ -711,11 +932,14 @@ class _Stage1Fusion:
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
+        # This hook consumes row-major wire; the flag selects APRE A2 output.
+        a2_hook = bool(quant_payload_preshuffled)
         step = self.step
         if step is None:
             raise RuntimeError("AITER_MEGA_S1F: stage-1 hook called without a step")
         self.step = None
         align_m = int(self.d._step.align_m)
+        a2_pre = int(self.d._step.a2_preshuffled)
         wire_row = int(self.d.compact.wire_row)
         got = {
             "tile": (tile_m, tile_n, tile_k),
@@ -726,6 +950,8 @@ class _Stage1Fusion:
             "row_major_ascale": int(row_major_ascale),
             "a_strides": (int(a_row_stride_bytes), int(a_scale_row_stride_bytes)),
             "variant": align_m,
+            # APRE A2 output, as the step resolved it for its launcher key.
+            "a_preshuffled": int(a2_hook),
         }
         want = {
             "tile": (align_m, _S1F_TILE_N, _S1F_TILE_K),
@@ -736,14 +962,25 @@ class _Stage1Fusion:
             "row_major_ascale": 1,
             "a_strides": (wire_row, wire_row),
             "variant": align_m if align_m in _S1F_VARIANTS else sorted(_S1F_VARIANTS),
+            "a_preshuffled": a2_pre,
         }
-        # The stage-1 kernel runs its own 256x256 n/k tiles.
-        got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
         config = self.d.config
-        prefill = s1f_prefill_tile(config, self.d._step.recv_bound)
-        if prefill == align_m and int(tile_m) <= align_m:
-            # fused_moe keeps the CSV GEMM1 tile; this step widened it.
-            got["tile"] = (align_m,)
+        if a2_hook:
+            apre_buffers = self._apre_buffers()
+            got.update(m_warp=m_warp, n_warp=n_warp, num_buffers=num_buffers)
+            want.update(
+                m_warp=2,
+                n_warp=2,
+                num_buffers=apre_buffers,
+                variant=256,
+            )
+        else:
+            # The row-major stage-1 kernel runs its own 256x256 n/k tiles.
+            got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
+            prefill = s1f_prefill_tile(config, self.d._step.recv_bound)
+            if prefill == align_m and int(tile_m) <= align_m:
+                # fused_moe keeps the CSV GEMM1 tile; this step widened it.
+                got["tile"] = (align_m,)
         bad = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
         if bad or stage1_act not in (1, 2) or quant_scale is None:
             raise RuntimeError(
@@ -759,8 +996,10 @@ class _Stage1Fusion:
         if stream is None:
             stream = torch.cuda.current_stream()
 
-        def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
-            packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
+        def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m, a2=a2_pre):
+            # The pinned APRE-A2 variant reads the wire row-major; otherwise the
+            # tile's GEMM options decide whether the storers pack A.
+            packed = (not a2) and _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
             return (
                 out,
                 ptr_arg(a),
@@ -785,15 +1024,16 @@ class _Stage1Fusion:
 
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective.
+        # not JIT-compile there. The precompile launches are collective. A step
+        # bound whose GEMM1 writes APRE A2 runs the pinned 2x2-wave M256 variant.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th))
-        if not keys <= self.precompiled and (
-            not torch.cuda.is_current_stream_capturing()
+        keys = {(t, int(stage1_act), q, b, int(a2)) for t, q, b, a2 in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, a2_pre))
+        if (
+            not keys <= self.precompiled
+            and not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b))
+            for t, act, q, b, a2 in sorted(keys - self.precompiled):
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -801,7 +1041,9 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    a2_preshuffled=a2,
                 )
+                self.precompiled.add((t, act, q, b, a2))
         launch = self._launcher(
             tile_m=align_m,
             producers=producers,
@@ -810,6 +1052,7 @@ class _Stage1Fusion:
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
             tdm_b_th=b_th,
+            a2_preshuffled=a2_pre,
         )
         self._run(
             launch,
