@@ -415,11 +415,13 @@ def _scans(module: Any, arch: str) -> bool:
     return arch in getattr(module, "SCAN_ARCHS", ())
 
 
-def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
+def _replay_batch(
+    module_name: str, jobs: list[dict], kernel_name: str, rows_only: bool = False
+) -> dict:
     """Replay each job at its size, then the smaller sizes it serves: every
     one of them identified where the module scans the job's arch
     (``SCAN_ARCHS``), else the smallest, bisecting between the two where they
-    request different kernels."""
+    request different kernels. With ``rows_only``, at its size alone."""
     module = importlib.import_module(module_name)
     results, probes = [], []
     for job in jobs:
@@ -427,7 +429,7 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
         result["row"] = True
         results.append(result)
         low_m = job.get("m_low")
-        if low_m is None or low_m >= job["m"] or high is None:
+        if rows_only or low_m is None or low_m >= job["m"] or high is None:
             continue
         if _scans(module, job_arch(job, _default_arch(module))):
             probes += _scan(module, job, low_m, high)
@@ -450,19 +452,30 @@ def _batches(jobs: list[dict]) -> list[list[dict]]:
     kernels and tuned-table lookups) together, runs in a stable shuffle so
     that no two workers start on the same kernels. A run holds one CU count:
     host code may cache what it reads of the device for the life of the
-    process, which a worker replaying another CU count would then read."""
+    process, which a worker replaying another CU count would then read. Fewer
+    jobs than fill the workers' runs are spread over the workers instead: a
+    run is replayed in turn, so the replay of one shape would otherwise take
+    one worker."""
     cu_num = lambda job: int(job.get("cu_num") or 0)
     ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
+    workers = get_max_workers(len(jobs))
+    size = max(1, min(_JOBS_PER_WORKER, -(-len(jobs) // workers)))
     batches = [
-        run[start : start + _JOBS_PER_WORKER]
+        run[start : start + size]
         for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
-        for start in range(0, len(run), _JOBS_PER_WORKER)
+        for start in range(0, len(run), size)
     ]
     batches.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
     return batches
 
 
-def replay_arch(module_name: str, jobs: list[dict], arch: str, label: str) -> int:
+def replay_arch(
+    module_name: str,
+    jobs: list[dict],
+    arch: str,
+    label: str,
+    rows_only: bool = False,
+) -> int:
     """Replay ``jobs`` in this process, which :func:`run` started for ``arch``.
     Returns the number of failed replays."""
     check_replay_process(arch)
@@ -472,7 +485,7 @@ def replay_arch(module_name: str, jobs: list[dict], arch: str, label: str) -> in
         prepare(jobs)
     batches = _batches(jobs)
     outcomes = run_jobs_parallel(
-        lambda **kwargs: _replay_batch(module_name, **kwargs),
+        lambda **kwargs: _replay_batch(module_name, rows_only=rows_only, **kwargs),
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],
     )
     results, probes = [], []
@@ -619,6 +632,16 @@ def _jobs(module: Any, csv_paths: list[str], args: argparse.Namespace | None) ->
     return collect_aot_jobs(csv_paths, module.parse_csv)
 
 
+def _only(jobs: list[dict], only: list[str]) -> list[dict]:
+    """The jobs whose cells have the values ``only`` names (``KEY=VALUE``)."""
+    wanted = dict(item.split("=", 1) for item in only)
+    return [
+        job
+        for job in jobs
+        if all(str(job.get(key)) == value for key, value in wanted.items())
+    ]
+
+
 def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
     """What points the runtime's tuned-config lookups of the replay processes
     at ``csv_paths`` (``module.config_env``)."""
@@ -629,9 +652,12 @@ def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
 def main(module_name: str, description: str) -> None:
     """The command line of a replaying AOT module: ``--csv`` (tuned tables,
     default ``DEFAULT_CSVS``), ``--check`` (compile nothing; fail on any
-    kernel the cache lacks), the module's own options (``configure(parser)``)
-    and the internal ``--arch`` a per-arch replay process runs with. The
-    per-arch processes get the same command line, plus ``--arch``."""
+    kernel the cache lacks), ``--only`` (the jobs of some shape) and
+    ``--rows-only`` (each job at its own size alone), which the runtime's
+    warm-up of one shape runs with (``aiter.ops.flydsl.aot_warm_up``), the
+    module's own options (``configure(parser)``) and the internal ``--arch``
+    a per-arch replay process runs with. The per-arch processes get the same
+    command line, plus ``--arch``."""
     from aiter_worker_limits import adopt_legacy_max_jobs
 
     adopt_legacy_max_jobs()
@@ -651,6 +677,18 @@ def main(module_name: str, description: str) -> None:
         action="store_true",
         help="compile nothing; fail on any kernel missing from the cache",
     )
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        default=[],
+        metavar="KEY=VALUE",
+        help="replay only the jobs with these cells, e.g. n=7168 k=1536 cu_num=256",
+    )
+    parser.add_argument(
+        "--rows-only",
+        action="store_true",
+        help="replay each row at its own size only, not the smaller sizes it serves",
+    )
     parser.add_argument("--arch", help=argparse.SUPPRESS)
     configure = getattr(module, "configure", None)
     if configure is not None:
@@ -665,7 +703,7 @@ def main(module_name: str, description: str) -> None:
             sys.exit(1)
     if args.check:
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
-    jobs = _jobs(module, csv_paths, args)
+    jobs = _only(_jobs(module, csv_paths, args), args.only)
 
     if args.arch:
         # args.arch is the exact requested target; keep rows whose tuned arch
@@ -687,7 +725,9 @@ def main(module_name: str, description: str) -> None:
                 job = {**job, "gfx": args.arch}
             kept.append(job)
         jobs = kept
-        failed = jobs and replay_arch(module_name, jobs, args.arch, module.LABEL)
+        failed = jobs and replay_arch(
+            module_name, jobs, args.arch, module.LABEL, args.rows_only
+        )
         sys.exit(1 if failed else 0)
 
     cache_dir = os.path.expanduser(

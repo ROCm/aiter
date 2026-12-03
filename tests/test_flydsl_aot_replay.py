@@ -1147,3 +1147,86 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
     assert isinstance(error, AssertionError)
     assert "ValueError: bad table" in str(error)
     assert isinstance(error.__cause__, ValueError)
+
+
+def test_only_keeps_the_jobs_of_a_shape():
+    jobs = [
+        {"n": 64, "k": 128, "cu_num": 256, "m": 1},
+        {"n": 64, "k": 256, "cu_num": 256, "m": 1},
+        {"n": 64, "k": 128, "cu_num": 80, "m": 2},
+    ]
+    assert replay._only(jobs, []) == jobs
+    assert replay._only(jobs, ["n=64", "k=128", "cu_num=256"]) == jobs[:1]
+
+
+def test_few_jobs_are_spread_over_the_workers(monkeypatch):
+    jobs = [{"kernel_name": "launch", "m": m} for m in range(40)]
+    monkeypatch.setattr(replay, "get_max_workers", lambda count: 64)
+    assert [len(batch) for batch in replay._batches(jobs)] == [1] * 40
+    # More jobs than fill the workers' runs keep the runs.
+    monkeypatch.setattr(replay, "get_max_workers", lambda count: 2)
+    assert sorted(len(batch) for batch in replay._batches(jobs)) == [8, 16, 16]
+
+
+def test_rows_only_replays_no_smaller_size(monkeypatch):
+    sizes = []
+
+    def replay_job(module, job, probe=False):
+        sizes.append(job["m"])
+        return {"compile_time": 0.0}, frozenset({job["m"]})
+
+    monkeypatch.setattr(replay, "replay_job", replay_job)
+    job = {"kernel_name": "launch", "gfx": "gfx950", "m": 64, "m_low": 1}
+    name = "aiter.aot.flydsl.fmha_fp8"
+    assert not replay._replay_batch(name, [job], "launch", rows_only=True)["probes"]
+    assert sizes == [64]
+    assert replay._replay_batch(name, [job], "launch")["probes"]
+    assert sizes[1:3] == [64, 1]
+
+
+def test_warm_up_replays_a_shape_once_and_stamps_it(tmp_path, monkeypatch):
+    from aiter.ops.flydsl import aot_cache, aot_warm_up
+
+    table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
+    table.write_text("gfx,cu_num,M,N,K\n")
+    commands = []
+
+    def run(command, env, **kwargs):
+        commands.append((command, env))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
+    monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", raising=False)
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
+    monkeypatch.setattr(aot_cache, "_cu_num", lambda: 256)
+    monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
+    module = "aiter.aot.flydsl.gemm"
+
+    monkeypatch.delenv(aot_warm_up.ENV, raising=False)
+    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    assert not commands  # off by default
+
+    monkeypatch.setenv(aot_warm_up.ENV, "1")
+    monkeypatch.setattr(aot_warm_up, "_done", set())
+    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    [(command, env)] = commands
+    assert command[1:] == ["-m", module, "--csv", str(table), "--rows-only"] + [
+        "--only",
+        "cu_num=256",
+        "k=128",
+        "n=64",
+    ]
+    assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+
+    # Another process finds the stamp; another shape, or an edited table, does not.
+    monkeypatch.setattr(aot_warm_up, "_done", set())
+    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    assert len(commands) == 1
+    aot_warm_up.warm_up(module, str(table), n=64, k=256)
+    assert len(commands) == 2
+    table.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
+    monkeypatch.setattr(aot_warm_up, "_done", set())
+    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    assert len(commands) == 3
