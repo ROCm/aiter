@@ -1166,6 +1166,9 @@ def test_few_jobs_are_spread_over_the_workers(monkeypatch):
     # More jobs than fill the workers' runs keep the runs.
     monkeypatch.setattr(replay, "get_max_workers", lambda count: 2)
     assert sorted(len(batch) for batch in replay._batches(jobs)) == [8, 16, 16]
+    # A replay of the rows alone, which a process waits for, makes short runs.
+    sizes = {len(batch) for batch in replay._batches(jobs, 2)}
+    assert sizes == {2}
 
 
 def test_rows_only_replays_no_smaller_size(monkeypatch):

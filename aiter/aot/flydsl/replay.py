@@ -97,6 +97,11 @@ from aiter.aot.flydsl.common import (
 
 # Jobs one worker replays in turn: they share tuned-table loads and kernels.
 _JOBS_PER_WORKER = 16
+# The same for a replay of the rows alone (``--rows-only``), which a process
+# waits for: a run is replayed in turn, and a trace takes from under a second
+# to over ten, so a run of 16 slow rows outlasts every other one. Short runs
+# leave more of them than workers, which the pool hands out as workers finish.
+_ROWS_ONLY_JOBS_PER_WORKER = 2
 _MAX_REASONS = 10
 
 
@@ -447,8 +452,8 @@ def _replay_batch(
     }
 
 
-def _batches(jobs: list[dict]) -> list[list[dict]]:
-    """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
+def _batches(jobs: list[dict], run_size: int = _JOBS_PER_WORKER) -> list[list[dict]]:
+    """Jobs in runs of at most ``run_size``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
     that no two workers start on the same kernels. A run holds one CU count:
     host code may cache what it reads of the device for the life of the
@@ -459,7 +464,7 @@ def _batches(jobs: list[dict]) -> list[list[dict]]:
     cu_num = lambda job: int(job.get("cu_num") or 0)
     ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
     workers = get_max_workers(len(jobs))
-    size = max(1, min(_JOBS_PER_WORKER, -(-len(jobs) // workers)))
+    size = max(1, min(run_size, -(-len(jobs) // workers)))
     batches = [
         run[start : start + size]
         for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
@@ -483,7 +488,9 @@ def replay_arch(
     prepare = getattr(module, "prepare", None)
     if prepare is not None:
         prepare(jobs)
-    batches = _batches(jobs)
+    batches = _batches(
+        jobs, _ROWS_ONLY_JOBS_PER_WORKER if rows_only else _JOBS_PER_WORKER
+    )
     outcomes = run_jobs_parallel(
         lambda **kwargs: _replay_batch(module_name, rows_only=rows_only, **kwargs),
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],
