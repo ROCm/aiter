@@ -407,7 +407,7 @@ def _get_unified_attention_config_cached(
     return compute_tile_params(config, block_size)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=64 if USE_LRU_CACHE else 0)
 def _uses_ns(op: str, backend, arch) -> bool:
     return "NS" in _load(op, backend, arch)[1]
 

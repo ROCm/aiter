@@ -5,19 +5,34 @@
 Requires torch. It does not need a GPU: the table is selected with arch="gfx1250".
 
 Run:
-    python3 -m unittest op_tests.triton_tests.attention.test_unified_attention_gluon_config -v
+    PYTHONPATH=. python3 op_tests/triton_tests/attention/test_unified_attention_gluon_config.py -v
 """
 
+import importlib.util
+import json
+import tempfile
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from aiter.ops.triton.utils.types import e4m3_dtype
-from aiter.ops.triton.utils.unified_attention_utils import (
-    explain,
-    get_unified_attention_config,
-)
+from aiter.ops.triton.utils._triton import arch_info
+
+# types.py probes the architecture at import. Scope the stub to CPU imports.
+with (
+    patch.object(arch_info, "get_arch", return_value="gfx1250")
+    if not torch.cuda.is_available()
+    else nullcontext()
+):
+    from aiter.ops.triton.utils import config_utils, unified_attention_utils
+    from aiter.ops.triton.utils.types import e4m3_dtype
+    from aiter.ops.triton.utils.unified_attention_utils import (
+        explain,
+        get_unified_attention_config,
+    )
 
 BF16 = torch.bfloat16
 FP16 = torch.float16
@@ -107,6 +122,57 @@ class TestGfx1250GluonNumSeqs(unittest.TestCase):
                 many = _matched(_params(64, **overrides))
                 self.assertNotIn("NS_", one)
                 self.assertEqual(one, many)
+
+    def test_padded_slots_count_towards_num_seqs(self):
+        # Eight active sequences plus one padded slot use the nine-slot launch.
+        self.assertEqual(_block_m(_params(8)), 256)
+        self.assertEqual(_block_m(_params(8 + 1)), 128)
+
+    def test_live_schema_edits_without_lookup_cache(self):
+        _, _, config_dir = unified_attention_utils._load(
+            "attn_2d", "gluon", "gfx1250"
+        )
+        original = Path(config_dir, "DEFAULT.json").read_text()
+        before = json.loads(original)
+        before["schema"]["attn_2d"].remove("NS")
+        del before["attn_2d"][NS_KEY]
+
+        # Import an isolated loader with caches disabled, as in live tuning.
+        spec = importlib.util.spec_from_file_location(
+            "_ua_config_without_cache", unified_attention_utils.__file__
+        )
+        uncached = importlib.util.module_from_spec(spec)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(config_utils, "USE_LRU_CACHE", False),
+            patch.object(
+                config_utils,
+                "load_config_json",
+                config_utils.load_config_json.__wrapped__,
+            ),
+        ):
+            spec.loader.exec_module(uncached)
+            path = Path(tmp, "DEFAULT.json")
+            path.write_text(json.dumps(before))
+            with patch.object(uncached, "resolve_config_dir", return_value=tmp):
+                self.assertEqual(
+                    uncached.get_unified_attention_config(
+                        "attn_2d", _params(9), backend="gluon", arch="gfx1250"
+                    )["BLOCK_M"],
+                    128,
+                )
+                path.write_text(original)
+                for num_seqs, expected in ((8, 256), (9, 128)):
+                    with self.subTest(num_seqs=num_seqs):
+                        self.assertEqual(
+                            uncached.get_unified_attention_config(
+                                "attn_2d",
+                                _params(num_seqs),
+                                backend="gluon",
+                                arch="gfx1250",
+                            )["BLOCK_M"],
+                            expected,
+                        )
 
 
 if __name__ == "__main__":
