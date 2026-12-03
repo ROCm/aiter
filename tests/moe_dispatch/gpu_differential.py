@@ -33,6 +33,7 @@ cannot be validated there.
 `--path comm_fused` runs the TP8 tests/moe_dispatch/comm_fused_differential.py instead;
 `--path grouped_gfx1250` the GPU test of tests/test_moev2_grouped_gfx1250.py (gfx1250);
 `--path mega_moe_gfx1250` has none yet (multi-GPU gfx1250) and fails;
+`--path mega_moe_v2` the EP8 tests/moe_dispatch/mega_moe_v2_differential.py;
 `--path mega_moe_tp` the TP4 tests/moe_dispatch/mega_moe_tp_differential.py.
 
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
@@ -1183,6 +1184,11 @@ def main(argv=None):
             "tests/test_moev2_mega_moe_gfx1250.py"
         )
         return 1
+    if args.path == "mega_moe_v2":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_v2_differential
+
+        return mega_moe_v2_differential.main()
     if args.path == "mega_moe_tp":
         sys.path.insert(0, str(_HERE.parent))
         from moe_dispatch import mega_moe_tp_differential
