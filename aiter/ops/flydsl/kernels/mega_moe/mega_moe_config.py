@@ -57,13 +57,31 @@ V41_FLASH_EP4_LAYOUT = (4, 96, 5120, 2304)
 V41_FLASH_EP2_LAYOUT = (2, 192, 5120, 2304)
 # EP8 DeepSeek-V4.1-Flash: V4-Pro's rank / expert geometry with V4.1-Flash's dims.
 V41_FLASH_EP8_LAYOUT = (8, 48, 5120, 2304)
+# Kimi-K2.6: 384 experts (48 per rank at EP8), top-8, R1's 7168x2048 shape, SiLU without a SwiGLU clamp.
+KIMI_K26_EXPERTS_PER_RANK = 48
+K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
+K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
+K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
+# model's dims.
+V41_FLASH_DRAFT_EXPERTS = 128
+V41_FLASH_DRAFT_TOPK = 3
+# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS); larger
+# calls keep the staged route.
+V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
+# The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
+# route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
+V41_FLASH_DRAFT_LAYOUTS = frozenset(
+    (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
+)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro and EP4 / EP2 / EP8 DeepSeek-V4.1-Flash.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Kimi-K2.6.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
+        K26_FUSED_LAYOUT,
         *(
             (world, model_dim, inter_dim, world * epr, 6)
             for world, epr, model_dim, inter_dim in (
@@ -72,11 +90,25 @@ FUSED_LAYOUTS = frozenset(
                 V41_FLASH_EP8_LAYOUT,
             )
         ),
+        (
+            V41_FLASH_EP8_DRAFT_LAYOUT[0],
+            *V41_FLASH_EP8_DRAFT_LAYOUT[2:],
+            V41_FLASH_DRAFT_EXPERTS,
+            V41_FLASH_DRAFT_TOPK,
+        ),
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
+# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel.
+SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
+# rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
+# small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
+# the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
+# expert-parallel width.
+BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
 # prelude but have no per-bucket tuner of their own.
@@ -100,6 +132,10 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# SwiGLU clamp and quants each FUSED_LAYOUTS layout is served with (10.0 and FUSED_QUANTS unless listed): EP8
+# Kimi-K2.6 runs SiLU without a clamp, A8W4 only.
+_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0}
+_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -189,9 +225,9 @@ class Stage2Config:
 class FusedStage1Knobs:
     """Dispatch / plan / GEMM1 knobs only the fused (small- and large-input) kernels read.
 
-    All off is the EP8 DeepSeek-V4-Pro kernel; the V4.1-Flash tunes
+    All off is the default fused kernel; the V4.1-Flash tunes
     (_tune_v41_flash_ep4_small / _tune_v41_flash_ep4_large and the EP2 / EP8
-    tunes built on them) turn them on. The protocol knobs (dedup_rows,
+    tunes built on them) and the EP8 Kimi-K2.6 / DeepSeek-V4-Pro tunes turn them on. The protocol knobs (dedup_rows,
     direct_done, tok_done) change what the ranks of a launch exchange, so every
     rank of a launch must agree on them; tok_counters and bf16_head_tokens are
     set per layout, never per token bucket.
@@ -305,11 +341,19 @@ class FusedStage1Knobs:
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
     # rows, where the experts span enough m-tiles to reuse their weights).
     stream_w: bool = False
+    # Small-input fused kernel: every rank sends its GEMM2 rows as BF16, instead of FP8 rows on a rank that receives
+    # many rows (BF16_RETURN_LAYOUTS).
+    bf16_rows_always: bool = False
+    # Small-input fused kernel unit order: bit 1 the GEMM1 units, bit 2 the GEMM2 units of the run of one expert's
+    # m-tiles that lies wholly in an XCD's slice go in (expert, n)-major order, so the run's m-tiles read each weight
+    # tile at about the same time; bit 4: such grouped units read their weights through the cache. Only the order
+    # and the weights' cache policy change, not what a tile computes (0: m-major).
+    en_order: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class FusedStage2Knobs:
-    """GEMM2 / combine knobs only the fused kernels read (all off: the EP8 DeepSeek-V4-Pro kernels)."""
+    """GEMM2 / combine knobs only the fused kernels read (all off: the default fused kernels)."""
 
     # Large-input fused kernel: the GEMM2 units are dealt to the 8 XCDs in chunks of this many; a CTA claims from
     # its own XCD's counter, then from the next XCDs' once that one is spent (0: one claim counter per work shard).
@@ -465,19 +509,31 @@ def fused_layout_supported(
     act: str = "silu",
     fanout_masks: tuple[int, ...] = (),
 ) -> bool:
-    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS, a FUSED_QUANTS quant on gfx950.
+    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant and SwiGLU clamp it is
+    served with (FUSED_QUANTS and 10.0 unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS list it), on gfx950.
 
     The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
     rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS.
     """
+    layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
         arch.split(":", 1)[0] == "gfx950"
-        and (world_size, model_dim, inter_dim, experts, topk) in FUSED_LAYOUTS
-        and quant in FUSED_QUANTS
-        and swiglu_limit == 10.0
+        and layout in FUSED_LAYOUTS
+        and quant in _FUSED_LAYOUT_QUANTS.get(layout, FUSED_QUANTS)
+        and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
         and act == "silu"
         and not fanout_masks
     )
+
+
+def large_m_layout_mtpr(
+    mtpr: int, *, world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> bool:
+    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
+    capacity, except on a SMALL_M_ONLY_LAYOUTS layout (none)."""
+    if (world_size, experts_per_rank, model_dim, inter_dim) in SMALL_M_ONLY_LAYOUTS:
+        return False
+    return mtpr in LARGE_M_MTPRS
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
@@ -1098,6 +1154,26 @@ def _tune_kimi_k3(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
     return config
 
 
+def _tune_kimi_k26(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
+    """Kimi-K2.6 (48 experts per rank, 7168x2048, top-8): the base config, except FP8 Stage2 at the 16K / 32K
+    buckets of the large-MTPR class."""
+    if (
+        ctx.a_dtype == ACTIVATION_FP8
+        and ctx.mtpr_class == MAX_MTPR_CLASS
+        and ctx.bucket in (16384, 32768)
+    ):
+        config = _replace_config(
+            config,
+            stage2={
+                "persist_cu": 224,
+                "skew_cu": 224,
+                "b2stage": True,
+                "deep_a_pipeline": True,
+            },
+        )
+    return config
+
+
 def _tune_v41_flash_ep2(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
     """DeepSeek-V4.1-Flash at EP2 (192 experts per rank), the two buckets swept
     on gfx950 (bench_mega_moe_v2, 384 and 16384 source tokens a rank): SBM32
@@ -1191,6 +1267,13 @@ _NETWORKS = (
     ),
     NetworkProfile(
         "kimi_k3", KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM, _tune_kimi_k3
+    ),
+    NetworkProfile(
+        "kimi_k26",
+        KIMI_K26_EXPERTS_PER_RANK,
+        K26_MODEL_DIM,
+        K26_INTER_DIM,
+        _tune_kimi_k26,
     ),
     NetworkProfile(
         "v41_flash_ep2",
@@ -1319,6 +1402,15 @@ def select_mega_moe_config(
         )
     else:
         desired_p2p = p2p_quant
+    bf16_return = (
+        world_size,
+        experts_per_rank,
+        model_dim,
+        inter_dim,
+    ) in BF16_RETURN_LAYOUTS
+    if bf16_return and p2p_quant == P2P_QUANT_AUTO:
+        # BF16 rows back at every MTPR (BF16_RETURN_LAYOUTS).
+        desired_p2p = P2P_QUANT_NONE
     if desired_p2p != config.p2p_quant:
         config = replace(config, p2p_quant=desired_p2p)
     # Per-network tuning is dispatched by the matched profile above.  R1/V4-Pro
@@ -1354,6 +1446,15 @@ def select_mega_moe_config(
         # is the race-safe path (only the SYNC reg->LDS copy races at SBM32+nw8)
         # and it reclaims the small-bucket cost that forcing sync would add.
         config = _replace_config(config, stage1={"async_a_copy": True})
+    if (
+        bf16_return
+        and config.stage2.aligned_pair
+        and config.p2p_quant == P2P_QUANT_NONE
+    ):
+        # The aligned-pair Stage2 only emits FP8 rows: the plain Stage2 of the same bucket instead.
+        config = _replace_config(
+            config, stage2={"aligned_pair": False, "pair_cu": 0, "skew_cu": 96}
+        )
     if config.stage2.aligned_pair and config.p2p_quant != P2P_QUANT_FP8_BLOCKWISE:
         # The aligned-pair Stage2 kernel only emits the FP8 P2P row layout, so
         # reject the combination here instead of at launch.
@@ -1688,6 +1789,126 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
+def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
+    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
+
+    K2.6 runs it at every LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS. The knobs are the EP8
+    V4.1-Flash tune's that fit the hidden-7168 LDS budget, plus 32-row GEMM1 short tails.
+    """
+    # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
+    return replace(
+        config,
+        stage1=replace(config.stage1, num_dispatch_cu=48 * expert_waves),
+        fused_stage1=replace(
+            config.fused_stage1,
+            merge_release=True,
+            skip_payload_ready=True,
+            dedup_rows=True,
+            batch_rows=True,
+            presend_experts=8,
+            presend_rows=16384,
+            parallel_plan=True,
+            lean_plan=True,
+            tag_counts=True,
+            bucket_pairs=True,
+            early_hist=True,
+            payload_min_blocks=8,
+            payload_small_blocks=12,
+            payload_small_tokens=640,
+            one_row_acquire=True,
+            no_chunk_release=True,
+            a_async_lds=True,
+            ascale_packed=True,
+            epi_evec=8,
+            epi_lean=3,
+            early_clear=True,
+            peer_hoist=True,
+            short_tail_rows=32,
+        ),
+        fused_stage2=replace(
+            config.fused_stage2,
+            row_align=128,
+            scale_stage=True,
+            a_dma_uniform=True,
+            skip_pad=True,
+            epi_lean=True,
+            ascale_lds=True,
+            route_i8=True,
+            comb_tok_wait=True,
+        ),
+    )
+
+
+# Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
+# (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
+# ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
+# the tune without them, bit for bit (op_tests/multigpu_tests/test_mega_moe_v41.py --check tables). Measured on
+# gfx950, 8 ranks, with decode routes of a DeepSeek-V4.1-Flash DEP8 service and uniform / Zipf / hot-expert routes
+# (CUDA-graph replays against the tune without the table in the same process): one CTA a CU at 8 and 16 tokens,
+# where a launch has few m-tiles; en_order 7 from 16 tokens (an expert's m-tiles read each weight tile together);
+# 32 producer CTAs at 32 tokens.
+_V41_FLASH_EP8_SMALL_KNOBS = {
+    8: {"stage1": {"grid_mult": 1}},
+    16: {"stage1": {"grid_mult": 1}, "fused_stage1": {"en_order": 7}},
+    32: {"stage1": {"num_dispatch_cu": 32}, "fused_stage1": {"en_order": 7}},
+    64: {"fused_stage1": {"en_order": 7}},
+    128: {"fused_stage1": {"en_order": 7}},
+    256: {"fused_stage1": {"en_order": 7}},
+}
+
+
+# Per-bucket small-input knobs of EP4 DeepSeek-V4.1-Flash (96 experts a rank) on top of _tune_v41_flash_ep4_small
+# (A8W4), in _fused_config's EP4 branch only: the EP8 and EP2 tunes start from _tune_v41_flash_ep4_small and keep
+# their configs. At 24..191 rows a rank (DeepSeek-V4.1-Flash DEP4 decode) the tune's 224 producer CTAs hold the
+# plan back: fewer producers, the head pointers in SGPRs and en_order 7. Bit for bit the outputs of the tune
+# without them, as the EP8 table; measured on gfx950, 4 ranks, the same kinds of routes.
+_V41_FLASH_EP4_SMALL_KNOBS = {
+    32: {
+        "stage1": {"num_dispatch_cu": 32},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+    64: {
+        "stage1": {"num_dispatch_cu": 32},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+    128: {
+        "stage1": {"num_dispatch_cu": 96},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+}
+
+
+def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConfig:
+    """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
+    if not knobs:
+        return config
+    stage1 = replace(config.stage1, **knobs.get("stage1", {}))
+    return replace(
+        config,
+        stage1=stage1,
+        stage2=replace(
+            config.stage2, block_m=stage1.sort_block_m, **knobs.get("stage2", {})
+        ),
+        fused_stage1=replace(config.fused_stage1, **knobs.get("fused_stage1", {})),
+        fused_stage2=replace(config.fused_stage2, **knobs.get("fused_stage2", {})),
+    )
+
+
+def _tune_v41_flash_ep8_draft_small(
+    config: MegaMoEConfig, bucket: int
+) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4.1-Flash DSpark draft MoE (16 experts a rank, topk 3), small-input kernel.
+
+    The 48-expert EP8 tune (_tune_v41_flash_ep8_small, without its per-bucket table) with a BF16 GEMM2 return on
+    every rank (bf16_rows_always, BF16_RETURN_LAYOUTS), as the layout's staged route. The activations (MXFP8),
+    weights (FP4) and BF16 return are the staged route's; only the route and its schedule change.
+    """
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+
+
 def _tune_v41_flash_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4.1-Flash large-input kernel (48 experts per rank), measured on gfx950 at MTPR 16384 (8 ranks;
     uniform, hot-expert and zipf routes). It serves every large-input capacity (LARGE_M_MTPRS) unchanged.
@@ -1898,6 +2119,18 @@ def _fused_config(
             config = _tune_v41_flash_ep8_large(config)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket)
+        if layout == K26_EP8_LAYOUT or (
+            layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
+        ):
+            config = _tune_ep8_h7168_large(config, expert_waves)
+            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
+                # give more m-blocks than those bytes hold.
+                config = replace(
+                    config,
+                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
+                )
+            return config
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
         return config
@@ -1909,10 +2142,23 @@ def _fused_config(
     )
     if layout == V41_FLASH_EP4_LAYOUT:
         config = _tune_v41_flash_ep4_small(config, bucket)
+        if quant == "a8w4":
+            config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
-    elif layout == V41_FLASH_EP8_LAYOUT:
+    elif layout == V41_FLASH_EP8_LAYOUT or (
+        quant == "a8w4" and layout == K26_EP8_LAYOUT
+    ):
+        # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
+        if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
+            config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+    elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
+        config = _tune_v41_flash_ep8_draft_small(config, bucket)
+    elif layout in BF16_RETURN_LAYOUTS:
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+        )
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     return config
@@ -1938,7 +2184,13 @@ def select_fused_config(
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
-    if mtpr > SMALL_M_MAX_MTPR and mtpr not in LARGE_M_MTPRS:
+    if mtpr > SMALL_M_MAX_MTPR and not large_m_layout_mtpr(
+        mtpr,
+        world_size=world_size,
+        experts_per_rank=experts_per_rank,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
