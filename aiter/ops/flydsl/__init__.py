@@ -292,6 +292,11 @@ _LAZY_IMPORTS = {
         ".kernels.sparse_pa_nvfp4_prefill",
         "sparse_pa_nvfp4_prefill",
     ),
+    "flydsl_sparse_mla_h32_fwd": (".sparse_mla_h32", "flydsl_sparse_mla_h32_fwd"),
+    "flydsl_sparse_mla_h32_available": (
+        ".sparse_mla_h32",
+        "flydsl_sparse_mla_h32_available",
+    ),
 }
 
 __all__ = [
@@ -345,6 +350,8 @@ __all__ = [
     "flydsl_qk_norm_rope_quant",
     "flydsl_rot_quant",
     "flydsl_rot_quant_moe_sort",
+    "flydsl_sparse_mla_h32_available",
+    "flydsl_sparse_mla_h32_fwd",
     "gather_kv_b_proj_flydsl",
     "gather_kv_b_proj_flydsl_fp8_supported",
     "gather_kv_b_proj_flydsl_supported",

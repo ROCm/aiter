@@ -922,6 +922,7 @@ The remaining launchers of the replays:
 | `qkv_chain_cooperative`, `qkv_reduce_insert`, `mxfp8_gemm_decode_splitk` | the three kernels of `kernels/qkv_chain.py` (`aiter.aot.flydsl.qkv_front`) | `aot_factory` on the factories; `specialization_key` is the device |
 | `gemm_a16w16_ring_gfx950`, `gemm_a16w16_cat_x_ring_gfx950` | `compile_ring`, `compile_cat_ring` | `aot_factory`; the device (a `torch.device`, not an index) keys the launcher in memory only |
 | `gemm_a8w8_mxfp8_4wave` | `compile_mxfp8_4wave_gemm` | `aot_factory` |
+| `sparse_mla_h32_fp8_gfx950` | `sparse_mla_h32._launcher` (`aiter.aot.flydsl.sparse_mla_h32`) | `aot_factory` + `.lazy` under the pool-size class, the index dtype and the top-k class; the device (a `torch.device`) keys the launcher in memory only |
 | `conv3d_implicit_gfx1250` | `compile_conv3d_implicit_gfx1250` | `lazy_launcher` under the fields of `Conv3dImplicitParam1250`: the host adapter it returns launches a handle, so a hit does not define the kernel; the compile hints are those of every launch |
 
 Validated compile-only on gfx942 (no GPU visible), each build followed by
@@ -929,6 +930,11 @@ Validated compile-only on gfx942 (no GPU visible), each build followed by
 passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
 that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
+`sparse_mla_h32` is validated on gfx950 (MI355X, FlyDSL 0.5.5): the replay
+builds 8 entries and a second run builds none, `--check` passes in the
+default mode and under `verify`, and `op_tests/test_flydsl_sparse_mla_h32.py`
+passes in the default mode, under `verify` and under
+`AITER_FLYDSL_AOT_CACHE=0`.
 
 ## 6. Adopting it for another op
 
@@ -1048,7 +1054,7 @@ path's). Issue 4 is in the JIT path and remains.
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
   intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
-  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  QKV front, ring HGEMMs, gfx1250 conv3d and the gfx950 H32 sparse MLA (§5.9). Other FlyDSL kernels,
   e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay

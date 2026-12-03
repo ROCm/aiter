@@ -396,6 +396,9 @@ AOT_CACHES = {
     "flash_attn_fp8_gfx950": {
         "sources": ("kernels/fmha_gfx950",),
     },
+    "sparse_mla_h32_fp8_gfx950": {
+        "sources": ("kernels/sparse_mla_h32_fp8_gfx950.py",),
+    },
     "conv3d_implicit_gfx950": {
         "sources": (
             "kernels/conv/conv3d_gfx950_utils.py",

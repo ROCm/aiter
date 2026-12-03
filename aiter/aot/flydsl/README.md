@@ -16,6 +16,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
+| `sparse_mla_h32.py` | gfx950 H32 FP8 sparse MLA forward (pool up to 4 GiB less one row / larger, int32 / int64 ids, top-k up to / above 2048), by replaying `flydsl_sparse_mla_h32_fwd` once per kernel |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |
 | `mxfp4_moe.py` | Not part of the AOT build; the MXFP4 tuner's `--fast-scan` precompiles its candidates with it |
 | `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs), and cache-hit checking logic |
@@ -266,6 +267,9 @@ python -m aiter.aot.flydsl.fmha_fp8 --shape 12:12:192:128
 
 # the MiniMax-M3.1 TP4 QKV front, rows 1-128 bisected where the tier or tile switches
 python -m aiter.aot.flydsl.qkv_front
+
+# the H32 FP8 sparse MLA forward: its eight kernels
+python -m aiter.aot.flydsl.sparse_mla_h32
 ```
 
 The PA decode planner compiles one kernel per batch bucket (1, 2, 4, ...,
