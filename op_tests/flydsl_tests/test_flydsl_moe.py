@@ -198,6 +198,27 @@ def test_pick_flydsl_stage2_tile_k():
     assert resolve_flydsl_stage2_tile_k(512, 128) == 128
 
 
+@pytest.mark.parametrize(("a_dtype", "b_dtype"), [("fp8", "fp8"), ("fp8", "fp4")])
+def test_flydsl_stage1_rejects_partial_k_tile(a_dtype, b_dtype):
+    """Stage 1 runs whole K tiles only; a model_dim with a partial last tile must raise."""
+    from aiter.ops.flydsl.kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm1
+
+    with pytest.raises(ValueError, match="model_dim=4224 not divisible by tile_k=256"):
+        compile_mixed_moe_gemm1(
+            model_dim=4224,
+            inter_dim=2048,
+            experts=32,
+            topk=4,
+            tile_m=128,
+            tile_n=128,
+            tile_k=256,
+            doweight_stage1=False,
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            out_dtype="bf16",
+        )
+
+
 @pytest.mark.parametrize(
     "inter_dim,seed",
     [

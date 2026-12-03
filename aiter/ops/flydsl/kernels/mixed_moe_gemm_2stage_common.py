@@ -247,6 +247,11 @@ def compile_mixed_moe_gemm1_common(
             raise ValueError(f"K per group={klen} not divisible by tile_k={tile_k}")
     else:
         klen = k_dim
+        if klen % tile_k != 0:
+            raise ValueError(
+                f"model_dim={k_dim} not divisible by tile_k={tile_k}; "
+                f"zero-pad the hidden dim to a multiple of {tile_k}"
+            )
 
     bytes_x_per_tile = int(tile_m) * int(tile_k) * int(a_elem_bytes)
     # For k_wave=1 this equals total_threads (unchanged behaviour).
