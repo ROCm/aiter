@@ -402,9 +402,19 @@ def _modes_reference(q, kv, scales, weights, starts, ends):
     return out, inside
 
 
-# fp32 head sum (2048 to 4097 rows), the few-row config, the matrix-core head sum
+# fp32 head sum (short KV, fewer than 2048 rows), the many-row launch of the short-KV
+# buckets (matrix-core head sum), the few-row config, the long-KV matrix-core head sum
 @pytest.mark.parametrize(
-    "rows,keys", [(2048, 1025), (2051, 3001), (4097, 777), (5, 3001), (300, 9000)]
+    "rows,keys",
+    [
+        (1500, 3001),
+        (2047, 1025),
+        (2048, 1025),
+        (2051, 3001),
+        (4097, 777),
+        (5, 3001),
+        (300, 9000),
+    ],
 )
 @torch.inference_mode()
 def test_fp8_mqa_logits_modes_bit_identical(rows, keys):
@@ -535,6 +545,91 @@ def test_fp8_mqa_logits_rowsplit_launch_independent(
         assert torch.equal(out[inside], outs[0][inside])
         if clean_logits:
             assert torch.equal(out, outs[0])
+
+
+# one split per row block plus a short tail split of the last K tiles (TAIL_SPLIT_DEN)
+@pytest.mark.parametrize("keys", [4099, 8192, 9001])
+@torch.inference_mode()
+def test_fp8_mqa_logits_tail_split_bit_identical(monkeypatch, keys):
+    import aiter.ops.triton.attention.fp8_mqa_logits as mod
+
+    if mod.arch not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 row-split kernel")
+    rows = 131
+    q, kv, scales, weights, starts, ends = _modes_case(rows, keys, 5 * rows + keys)
+    ref, inside = _modes_reference(q, kv, scales, weights, starts, ends)
+    # the tail split needs wide K tiles: KV as the head of a larger buffer
+    kv = torch.cat([kv, kv[:5]])[:keys]
+    base_cfg = mod._gfx1250_launch_config(keys, 32, 128)
+    outs = []
+    for tail_den in (0, 2, 8, 16):
+        cfg = dict(base_cfg)
+        # TARGET_PROGRAMS 1: one split, and every row count takes the tail split
+        rs = dict(base_cfg["rowsplit"], TARGET_PROGRAMS=1, TAIL_SPLIT_DEN=tail_den)
+        rs["TARGET_PROGRAMS_WIDE"] = 1
+        rs.update(HEADSUM_MMA=1, KEY_VEC=4, K_WIDE=1, MIN_PROGRAMS=0)
+        rs.update(SMALL_ROWS=0, PR_MAX_ROWS=0)
+        cfg["rowsplit"] = rs
+        monkeypatch.setattr(mod, "_gfx1250_launch_config", lambda *a, _c=cfg: _c)
+        outs.append(
+            fp8_mqa_logits(q, kv, scales, weights, starts, ends, clean_logits=False)
+        )
+    err = (outs[0][inside] - ref[inside]).abs().max() / ref[inside].abs().max()
+    assert err < 1e-3, f"max-abs relative error {err:.2e}"
+    for out in outs[1:]:
+        assert torch.equal(out[inside], outs[0][inside])
+
+
+# wide K tiles (one TDM op per tile, rows of key_vec adjacent keys): a KV length that
+# is not a multiple of key_vec reads past the last key, so the wrapper takes them only
+# when those bytes belong to KV's storage (a workspace); the logits never change
+@pytest.mark.parametrize("keys", [4096, 4097, 4099, 8191, 9001])
+@pytest.mark.parametrize(
+    "key_vec,block_kv,sub_n,num_buffers",
+    [(2, 128, 16, 2), (4, 128, 16, 2), (4, 256, 16, 3), (2, 64, 32, 4)],
+)
+@torch.inference_mode()
+def test_fp8_mqa_logits_wide_k_tiles_bit_identical(
+    monkeypatch, keys, key_vec, block_kv, sub_n, num_buffers
+):
+    import aiter.ops.triton.attention.fp8_mqa_logits as mod
+
+    if mod.arch not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 row-split kernel")
+    rows = 131
+    q, kv, scales, weights, starts, ends = _modes_case(rows, keys, 3 * rows + keys)
+    ref, inside = _modes_reference(q, kv, scales, weights, starts, ends)
+    # the same keys at the head of a larger buffer, other keys behind them
+    g = torch.Generator(device="cuda").manual_seed(keys)
+    tail = torch.randn(5, 128, device="cuda", generator=g).to(e4m3_type)
+    kv_ws = torch.cat([kv, tail])[:keys]
+    assert mod._kv_tail_readable(kv_ws, key_vec)
+    assert mod._kv_tail_readable(kv, key_vec) == (keys % key_vec == 0)
+    base_cfg = mod._gfx1250_launch_config(keys, 32, 128)
+    # fp32 head sum, then the matrix-core head sum with and without the early K load
+    for mma, early in ((0, 0), (1, 0), (1, 1)):
+        outs = []
+        for wide in (0, 1):
+            for keys_t in (kv, kv_ws):
+                cfg = dict(base_cfg)
+                rs = dict(base_cfg["rowsplit"], KEY_VEC=key_vec, K_WIDE=wide)
+                rs.update(BLOCK_KV=block_kv, SUB_N=sub_n, NUM_BUFFERS=num_buffers)
+                rs.update(HEADSUM_MMA=mma, K_EARLY=early, K_EARLY_WIDE=early)
+                rs["SMALL_ROWS"] = 0
+                rs["PR_MAX_ROWS"] = 0  # always the row-split kernel
+                cfg["rowsplit"] = rs
+                monkeypatch.setattr(
+                    mod, "_gfx1250_launch_config", lambda *a, _c=cfg: _c
+                )
+                outs.append(
+                    fp8_mqa_logits(
+                        q, keys_t, scales, weights, starts, ends, clean_logits=False
+                    )
+                )
+        err = (outs[0][inside] - ref[inside]).abs().max() / ref[inside].abs().max()
+        assert err < 1e-3, f"max-abs relative error {err:.2e}"
+        for out in outs[1:]:
+            assert torch.equal(out[inside], outs[0][inside])
 
 
 # page-sharing kernel (next_n 1, one and two rows per warp), per-row kernel (hint)

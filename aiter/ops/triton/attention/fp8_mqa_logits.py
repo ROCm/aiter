@@ -113,6 +113,27 @@ def _gfx1250_launch_config(seq_len_kv: int, num_heads: int, head_size: int) -> d
     return select_leq_config(shape, seq_len_kv, prefix="KV_LEQ_")
 
 
+def _kv_tail_readable(KV: torch.Tensor, key_vec: int) -> bool:
+    """
+    True if the kernel can read the last group of key_vec keys as one row.
+
+    The wide K tiles of the gfx1250 row-split kernel load key_vec adjacent keys as
+    one row. If the KV length is not a multiple of key_vec, the last row reads up to
+    key_vec - 1 rows after the last key. The logits do not use them. The read is
+    safe only if these bytes are in the storage of KV, for example when KV is the
+    start of a larger workspace. If not, the kernel loads one key in each row.
+    """
+    seq_len_kv, head_size = KV.shape
+    extra_keys = -seq_len_kv % key_vec
+    if extra_keys == 0:
+        return True
+    end = (
+        KV.storage_offset() + (seq_len_kv - 1) * KV.stride(0) + head_size
+    ) * KV.element_size()
+    slack = KV.untyped_storage().nbytes() - end
+    return slack >= extra_keys * KV.stride(0) * KV.element_size()
+
+
 def fp8_mqa_logits(
     Q,
     KV,
@@ -132,7 +153,9 @@ def fp8_mqa_logits(
     This function computes the logits to be used by a topk function for sparse attention.
 
     Q:           [seq_len, NUM_HEADS, HEAD_SIZE], dtype float8
-    KV:          [seq_len_kv, HEAD_SIZE], dtype float8
+    KV:          [seq_len_kv, HEAD_SIZE], dtype float8. The gfx1250 32 x 128 kernel
+                  can read up to 3 rows after the last key when the storage of KV
+                  has them. It does not use these values.
     kv_scales:   [seq_len_kv], dtype float32
     weights:     [seq_len, NUM_HEADS], dtype float32
     cu_starts:   [seq_len], dtype int32, start indices
@@ -402,6 +425,11 @@ def fp8_mqa_logits(
                     and seq_len_kv >= big["FROM_KV"]
                 ):
                     rcfg = {**rs, **big}
+                # many rows on a short KV: all CUs are busy, so the launch of the
+                # long-KV buckets (matrix-core head sum, 4-key stores) is faster
+                many = rs.get("many_rows")
+                if many and seq_len >= many["FROM_ROWS"]:
+                    rs = rcfg = {**rs, **many}
                 rows_per_block = rcfg["BM"] * rcfg["NUM_WARPS"]
                 n_blocks = triton.cdiv(seq_len, rows_per_block)
                 # a hint well below the KV length: size the splits for one window
@@ -409,17 +437,6 @@ def fp8_mqa_logits(
                 if max_window is not None and 2 * (max_window + rows_per_block) <= span:
                     span = max(1, max_window + rows_per_block)
                 kv_tiles = triton.cdiv(span, rcfg["BLOCK_KV"])
-                num_kv_splits = max(
-                    1,
-                    min(
-                        triton.cdiv(rs["TARGET_PROGRAMS"], n_blocks),
-                        triton.cdiv(kv_tiles, rcfg["MIN_TILES_PER_SPLIT"]),
-                    ),
-                )
-                # few row blocks: equal splits down to one tile, up to MIN_PROGRAMS
-                boost = min(triton.cdiv(rs.get("MIN_PROGRAMS", 0), n_blocks), kv_tiles)
-                if boost > num_kv_splits:
-                    num_kv_splits = triton.cdiv(kv_tiles, triton.cdiv(kv_tiles, boost))
                 kv_scales_flat = kv_scales.reshape(-1).contiguous()
                 # buffer stores are re-based per row block
                 rs_buffer_store = (
@@ -441,8 +458,51 @@ def fp8_mqa_logits(
                     raise ValueError(f"key_vec must be 1, 2 or 4, got {key_vec}")
                 while rcfg["BLOCK_KV"] % (rcfg["SUB_N"] * key_vec):
                     key_vec //= 2  # a key group must fit in a tile
+                # wide K tiles: one TDM op per tile (see _kv_tail_readable)
+                k_wide = (
+                    bool(rcfg.get("K_WIDE", 0))
+                    and key_vec > 1
+                    and stride_kv_s == head_size
+                    and _kv_tail_readable(KV, key_vec)
+                )
+                # wide tiles can take one split plus the tail split from fewer row blocks
+                target = rs["TARGET_PROGRAMS"]
+                if k_wide:
+                    target = rs.get("TARGET_PROGRAMS_WIDE", target)
+                num_kv_splits = max(
+                    1,
+                    min(
+                        triton.cdiv(target, n_blocks),
+                        triton.cdiv(kv_tiles, rcfg["MIN_TILES_PER_SPLIT"]),
+                    ),
+                )
+                # few row blocks: equal splits down to one tile, up to MIN_PROGRAMS
+                boost = min(triton.cdiv(rs.get("MIN_PROGRAMS", 0), n_blocks), kv_tiles)
+                if boost > num_kv_splits:
+                    num_kv_splits = triton.cdiv(kv_tiles, triton.cdiv(kv_tiles, boost))
+                split_num, split_den = 1, num_kv_splits
+                tail_den = rcfg.get("TAIL_SPLIT_DEN", 0)
+                if n_blocks < rcfg.get("TAIL_FEW_BLOCKS", 0):
+                    tail_den = rcfg[
+                        "TAIL_SPLIT_DEN_FEW"
+                    ]  # free slots: a longer tail piece
+                if (
+                    tail_den
+                    and k_wide
+                    and num_kv_splits == 1
+                    and n_blocks >= target
+                    and kv_tiles >= 2 * tail_den
+                ):
+                    # one program per row block fills all slots, but the waves end at
+                    # different times: a short second split of the last K tiles runs
+                    # in the slots that become free first (wide K tiles only)
+                    num_kv_splits, split_num, split_den = 2, tail_den - 1, tail_den
                 if k_early is None:
+                    # wide tiles have their own value: fewer WMMA hazard nops without
+                    # the early load; the strided tiles need it
                     k_early = rcfg.get("K_EARLY", 0)
+                    if k_wide:
+                        k_early = rcfg.get("K_EARLY_WIDE", k_early)
                 _gluon_fp8_mqa_logits_rowsplit_kernel[(n_blocks, num_kv_splits)](
                     Q,
                     KV,
@@ -461,6 +521,8 @@ def fp8_mqa_logits(
                     stride_w_h=stride_w_h,
                     stride_logits_s=stride_logits_s,
                     num_kv_splits=num_kv_splits,
+                    split_num=split_num,
+                    split_den=split_den,
                     BM=rcfg["BM"],
                     NUM_WARPS=rcfg["NUM_WARPS"],
                     BLOCK_KV=rcfg["BLOCK_KV"],
@@ -472,6 +534,7 @@ def fp8_mqa_logits(
                     PACKED=packed,
                     KEY_VEC=key_vec,
                     K_EARLY=bool(k_early) and bool(rcfg["HEADSUM_MMA"]),
+                    K_WIDE=k_wide,
                     num_warps=rcfg["NUM_WARPS"],
                     waves_per_eu=rcfg["waves_per_eu"],
                 )
