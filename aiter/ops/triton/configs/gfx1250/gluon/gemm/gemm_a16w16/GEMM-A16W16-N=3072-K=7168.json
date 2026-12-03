@@ -103,7 +103,8 @@
         "NUM_BUFFERS": 4,
         "kernel_type": "compute_bound",
         "num_warps": 4,
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1
     },
     "M_LEQ_5120": {
         "BLOCK_K": 64,
@@ -124,7 +125,8 @@
         "NUM_BUFFERS": 3,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "SPLIT_TAIL": 1
     },
     "any": {
         "BLOCK_M": 256,
@@ -133,6 +135,7 @@
         "NUM_BUFFERS": 3,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "SPLIT_TAIL": 1
     }
 }

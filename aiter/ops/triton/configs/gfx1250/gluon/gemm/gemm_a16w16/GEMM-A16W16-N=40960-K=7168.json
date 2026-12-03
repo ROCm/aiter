@@ -63,7 +63,8 @@
         "NUM_BUFFERS": 3,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "SPLIT_TAIL": 1
     },
     "M_LEQ_1024": {
         "BLOCK_M": 256,
@@ -81,7 +82,8 @@
         "NUM_BUFFERS": 4,
         "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "SPLIT_TAIL": 1
     },
     "M_LEQ_4096": {
         "BLOCK_M": 256,

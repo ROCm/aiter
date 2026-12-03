@@ -68,7 +68,8 @@
         "BLOCK_K": 128,
         "NUM_BUFFERS": 3,
         "num_warps": 4,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "SPLIT_TAIL": 1
     },
     "M_LEQ_8192": {
         "BLOCK_M": 256,
@@ -76,7 +77,8 @@
         "BLOCK_K": 128,
         "NUM_BUFFERS": 2,
         "num_warps": 4,
-        "kernel_type": "compute_bound"
+        "kernel_type": "compute_bound",
+        "SPLIT_TAIL": 1
     },
     "any": {
         "BLOCK_M": 256,
