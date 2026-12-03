@@ -26,7 +26,9 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx950"]  # scaled MFMA (MX formats) and the tuned bf16 config are gfx950 only
+SUPPORTED_GFX = [
+    "gfx950"
+]  # scaled MFMA (MX formats) and the tuned bf16 config are gfx950 only
 D = 256
 SWIGLU_LIMIT = 7.0
 # element grid of each MX format: (smallest normal exponent, mantissa bits, largest value)
@@ -60,7 +62,7 @@ def swiglu(g, u, limit=SWIGLU_LIMIT):
 
 def run_torch(x, w1, w2, topk_weight, topk_ids, fmt):
     """fp32 reference: x [T, D], w1 [E, 2I, D] (gate rows first), w2 [E, D, I]."""
-    E, two_i, _ = w1.shape
+    _, two_i, _ = w1.shape
     inter = two_i // 2
     xq = fake_mx(x, fmt)
     w1q = fake_mx(w1, fmt)
@@ -82,13 +84,26 @@ def run_torch(x, w1, w2, topk_weight, topk_ids, fmt):
 def make_inputs(tokens, experts, inter, topk, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     # per-row magnitudes over three decades: wrong-row or wrong-block scales show
-    x = (torch.randn(tokens, D, generator=g) * torch.exp2(torch.randint(-4, 6, (tokens, 1), generator=g))).bfloat16()
+    x = (
+        torch.randn(tokens, D, generator=g)
+        * torch.exp2(torch.randint(-4, 6, (tokens, 1), generator=g))
+    ).bfloat16()
     w1 = torch.randn(experts, 2 * inter, D, generator=g) * D**-0.5
     w1[:, :inter] *= 4.0  # gate past the SwiGLU limit for part of the rows
     w2 = torch.randn(experts, D, inter, generator=g) * inter**-0.5
-    ids = torch.rand(tokens, experts, generator=g).topk(topk, dim=1).indices.to(torch.int32)
+    ids = (
+        torch.rand(tokens, experts, generator=g)
+        .topk(topk, dim=1)
+        .indices.to(torch.int32)
+    )
     w = torch.rand(tokens, topk, generator=g)
-    return x, w1.bfloat16().float(), w2.bfloat16().float(), w / w.sum(1, keepdim=True), ids
+    return (
+        x,
+        w1.bfloat16().float(),
+        w2.bfloat16().float(),
+        w / w.sum(1, keepdim=True),
+        ids,
+    )
 
 
 @benchmark()
@@ -99,44 +114,82 @@ def test_fused_moe_onestage(tokens, experts, inter, topk, fmt):
     out = torch.full((tokens, D), float("nan"), dtype=torch.bfloat16)
 
     def run():
-        return flydsl_fused_moe_onestage(x, weights, topk_weight, topk_ids, swiglu_limit=SWIGLU_LIMIT, out=out)
+        return flydsl_fused_moe_onestage(
+            x, weights, topk_weight, topk_ids, swiglu_limit=SWIGLU_LIMIT, out=out
+        )
 
     got, us = run_perftest(run)
     # bf16 output after fp32 accumulation, plus MX rounding ties the reference and the kernel may break apart;
     # the per-element bound is scaled by each row's own magnitude, not the batch maximum
     row_scale = ref.abs().amax(1, keepdim=True).clamp_min(1e-6)
-    err = checkAllclose((ref / row_scale), (got.float() / row_scale), rtol=2e-2, atol=2e-2 if fmt == "bf16" else 6e-2,
-                        tol_err_ratio=1e-3, msg=f"fused_moe_onestage {fmt}")
+    err = checkAllclose(
+        (ref / row_scale),
+        (got.float() / row_scale),
+        rtol=2e-2,
+        atol=2e-2 if fmt == "bf16" else 6e-2,
+        tol_err_ratio=1e-3,
+        msg=f"fused_moe_onestage {fmt}",
+    )
     assert err <= 1e-3, f"{fmt}: {err:.3%} of elements outside tolerance"
     assert torch.isfinite(got).all(), f"{fmt}: unwritten or non-finite output"
     rel = ((got.float() - ref).norm() / ref.norm()).item()
-    assert rel < (5e-3 if fmt == "bf16" else 1e-2), f"{fmt}: relative L2 error {rel:.4f}"
+    assert rel < (
+        5e-3 if fmt == "bf16" else 1e-2
+    ), f"{fmt}: relative L2 error {rel:.4f}"
 
     routes = tokens * topk
     flops = 2 * routes * (D * 2 * inter + inter * D)
     wbytes = {"bf16": 2, "mxfp8": 1 + 1 / 32, "mxfp6": 0.75 + 1 / 32}[fmt]
     nbytes = experts * 3 * inter * D * wbytes + 2 * tokens * D * 2
-    return {"gfx": get_gfx_runtime(), "us": us, "TFLOPS": flops / us / 1e6, "TB/s": nbytes / us / 1e6,
-            "err": err, "rel": rel}
+    return {
+        "gfx": get_gfx_runtime(),
+        "us": us,
+        "TFLOPS": flops / us / 1e6,
+        "TB/s": nbytes / us / 1e6,
+        "err": err,
+        "rel": rel,
+    }
 
 
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
-        aiter.logger.warning("fused_moe_onestage unsupported on %s; skipping", get_gfx_runtime())
+        aiter.logger.warning(
+            "fused_moe_onestage unsupported on %s; skipping", get_gfx_runtime()
+        )
         return
     parser = argparse.ArgumentParser(description="flydsl_fused_moe_onestage vs torch")
     parser.add_argument("-f", "--fmt", nargs="*", default=["bf16", "mxfp8", "mxfp6"])
-    parser.add_argument("-t", "--tokens", type=int, nargs="*", default=[17, 4096, 173520],
-                        help="173520 = MAGI-2-preview's expert-parallel call (57840 tokens x 3 heads)")
-    parser.add_argument("-e", "--experts", type=int, nargs="*", default=[96, 192, 768],
-                        help="96 / 192: expert counts that are not a multiple of the routing sort's 256 threads")
+    parser.add_argument(
+        "-t",
+        "--tokens",
+        type=int,
+        nargs="*",
+        default=[17, 4096, 173520],
+        help="173520 = MAGI-2-preview's expert-parallel call (57840 tokens x 3 heads)",
+    )
+    parser.add_argument(
+        "-e",
+        "--experts",
+        type=int,
+        nargs="*",
+        default=[96, 192, 768],
+        help="96 / 192: expert counts that are not a multiple of the routing sort's 256 threads",
+    )
     parser.add_argument("-i", "--inter", type=int, nargs="*", default=[1280])
     parser.add_argument("-k", "--topk", type=int, nargs="*", default=[6])
     args = parser.parse_args()
     for fmt in args.fmt:
-        rows = [test_fused_moe_onestage(t, e, i, k, fmt)
-                for t, e, i, k in itertools.product(args.tokens, args.experts, args.inter, args.topk)]
-        aiter.logger.info("fused_moe_onestage %s:\n%s", fmt, pd.DataFrame(rows).to_markdown(index=False))
+        rows = [
+            test_fused_moe_onestage(t, e, i, k, fmt)
+            for t, e, i, k in itertools.product(
+                args.tokens, args.experts, args.inter, args.topk
+            )
+        ]
+        aiter.logger.info(
+            "fused_moe_onestage %s:\n%s",
+            fmt,
+            pd.DataFrame(rows).to_markdown(index=False),
+        )
 
 
 if __name__ == "__main__":

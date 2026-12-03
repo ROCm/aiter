@@ -23,7 +23,6 @@ Constraints: gfx950; model dim 256; inter dim a multiple of 128; topk_ids int32 
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 
@@ -69,23 +68,38 @@ def prepare_fused_moe_onestage_weights(
     """
     kernel = _kernel(fmt)
     if w1.dim() != 3 or w2.dim() != 3:
-        raise ValueError(f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}")
+        raise ValueError(
+            f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}"
+        )
     E, two_i, D = w1.shape
     inter = two_i // 2
     if two_i % 2 or w2.shape != (E, D, inter):
-        raise ValueError(f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}")
+        raise ValueError(
+            f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}"
+        )
     if D != MODEL_DIM or inter % 128:
-        raise ValueError(f"model dim must be {MODEL_DIM} and inter dim a multiple of 128, got D {D}, I {inter}")
-    if not (w1.is_floating_point() and w2.is_floating_point()) or w1.device != w2.device:
+        raise ValueError(
+            f"model dim must be {MODEL_DIM} and inter dim a multiple of 128, got D {D}, I {inter}"
+        )
+    if (
+        not (w1.is_floating_point() and w2.is_floating_point())
+        or w1.device != w2.device
+    ):
         raise ValueError("w1 and w2 must be float tensors on one device")
     with torch.no_grad():
         if fmt == "bf16":
             tensors = kernel.prepare_w(w1, w2)
         else:
-            parts = [kernel.prepare_w(w1[e : e + PREPARE_CHUNK], w2[e : e + PREPARE_CHUNK])
-                     for e in range(0, E, PREPARE_CHUNK)]
-            tensors = tuple(torch.cat([p[i] for p in parts]) for i in range(len(parts[0])))
-    return FusedMoeOnestageWeights(fmt=fmt, experts=E, model_dim=D, inter_dim=inter, tensors=tensors)
+            parts = [
+                kernel.prepare_w(w1[e : e + PREPARE_CHUNK], w2[e : e + PREPARE_CHUNK])
+                for e in range(0, E, PREPARE_CHUNK)
+            ]
+            tensors = tuple(
+                torch.cat([p[i] for p in parts]) for i in range(len(parts[0]))
+            )
+    return FusedMoeOnestageWeights(
+        fmt=fmt, experts=E, model_dim=D, inter_dim=inter, tensors=tensors
+    )
 
 
 def flydsl_fused_moe_onestage(
@@ -95,7 +109,7 @@ def flydsl_fused_moe_onestage(
     topk_ids: torch.Tensor,
     *,
     swiglu_limit: float = 7.0,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The routed-expert sum of one MoE layer.
 
@@ -113,22 +127,50 @@ def flydsl_fused_moe_onestage(
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     if get_gfx_runtime() != "gfx950":
-        raise RuntimeError(f"flydsl_fused_moe_onestage runs on gfx950 only, not {get_gfx_runtime()}")
+        raise RuntimeError(
+            f"flydsl_fused_moe_onestage runs on gfx950 only, not {get_gfx_runtime()}"
+        )
     if not isinstance(weights, FusedMoeOnestageWeights):
-        raise TypeError(f"weights must be FusedMoeOnestageWeights, got {type(weights).__name__}")
+        raise TypeError(
+            f"weights must be FusedMoeOnestageWeights, got {type(weights).__name__}"
+        )
     x = hidden_states
     T = x.shape[0]
-    if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] != weights.model_dim or not x.is_contiguous():
-        raise ValueError(f"hidden_states must be contiguous bf16 [T, {weights.model_dim}], got {x.dtype} {tuple(x.shape)}")
-    if topk_ids.dim() != 2 or topk_ids.shape[0] != T or topk_weight.shape != topk_ids.shape:
-        raise ValueError(f"topk_ids / topk_weight must be [T, topk], got {tuple(topk_ids.shape)} / {tuple(topk_weight.shape)}")
+    if (
+        x.dtype != torch.bfloat16
+        or x.dim() != 2
+        or x.shape[1] != weights.model_dim
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            f"hidden_states must be contiguous bf16 [T, {weights.model_dim}], got {x.dtype} {tuple(x.shape)}"
+        )
+    if (
+        topk_ids.dim() != 2
+        or topk_ids.shape[0] != T
+        or topk_weight.shape != topk_ids.shape
+    ):
+        raise ValueError(
+            f"topk_ids / topk_weight must be [T, topk], got {tuple(topk_ids.shape)} / {tuple(topk_weight.shape)}"
+        )
     if topk_ids.dtype != torch.int32:
         topk_ids = topk_ids.to(torch.int32)
     topk_weight = topk_weight.float().contiguous()
     if out is None:
         out = torch.empty(T, weights.model_dim, dtype=torch.bfloat16, device=x.device)
-    elif out.shape != (T, weights.model_dim) or out.dtype != torch.bfloat16 or not out.is_contiguous():
+    elif (
+        out.shape != (T, weights.model_dim)
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+    ):
         raise ValueError(f"out must be contiguous bf16 [T, {weights.model_dim}]")
     if T:
-        _kernel(weights.fmt).moe(x, weights.tensors, topk_weight, topk_ids.contiguous(), out, swiglu_limit=swiglu_limit)
+        _kernel(weights.fmt).moe(
+            x,
+            weights.tensors,
+            topk_weight,
+            topk_ids.contiguous(),
+            out,
+            swiglu_limit=swiglu_limit,
+        )
     return out

@@ -33,15 +33,14 @@ count grid fits (<= 256 workgroups, the 57840 x 3 production call); larger calls
 separate FlyDSL X-quant launch. Hill-climbed: 1.03 ms per 57840x3 call on MI355X, against 1.36 ms for the MXFP8
 kernel and 2.14 ms for the bf16 one in the same harness; rel 0.37 % vs a torch MXFP6 reference.
 """
+
 import functools
-
-import torch
-
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm, scf
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm, scf
 from flydsl.expr import Float6E2M3FN, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
@@ -49,11 +48,18 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.act import situ_params
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix.utils import _global_i32_at
-from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, buf_copy_load, buf_copy_store, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    global_typed_ptr,
+    lds_typed_ptr,
+    lds_vec_load,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _run_compiled,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
-
-from aiter.ops.flydsl.kernels.mxfp4_gemm_common import global_typed_ptr
 
 # ---- from fused_moe_onestage_bf16.py (the bf16 climbed kernel), inlined so this file stands alone
 _NEG_ALPHA_LOG2E = -1.702 * 1.4426950408889634
@@ -67,8 +73,12 @@ def _swiglu4s(gv, uv, neg_lim):
     one = fx.Float32(1.0)
     out = []
     for i in range(4):
-        g = fx.Float32(rocdl.fmed3(T.f32, _raw(fx.Float32(gv[i])), _raw(big), _raw(lim)))
-        u = fx.Float32(rocdl.fmed3(T.f32, _raw(fx.Float32(uv[i])), _raw(neg_lim), _raw(lim)))
+        g = fx.Float32(
+            rocdl.fmed3(T.f32, _raw(fx.Float32(gv[i])), _raw(big), _raw(lim))
+        )
+        u = fx.Float32(
+            rocdl.fmed3(T.f32, _raw(fx.Float32(uv[i])), _raw(neg_lim), _raw(lim))
+        )
         e = fx.Float32(rocdl.exp2(T.f32, _raw(g * c)))
         r = fx.Float32(rocdl.rcp(T.f32, _raw(e + one)))
         gr = g * r
@@ -77,8 +87,22 @@ def _swiglu4s(gv, uv, neg_lim):
 
 
 @flyc.jit
-def _atomic_bf16_epilog_batched(lds_acc_base_i32, accm, arg_out, arg_stids, arg_sweights, m_row, n_block_idx, wave,
-                                lane, i32_M, BM, N_OUT, BN, is_gfx942=False):
+def _atomic_bf16_epilog_batched(
+    lds_acc_base_i32,
+    accm,
+    arg_out,
+    arg_stids,
+    arg_sweights,
+    m_row,
+    n_block_idx,
+    wave,
+    lane,
+    i32_M,
+    BM,
+    N_OUT,
+    BN,
+    is_gfx942=False,
+):
     """aiter's _atomic_bf16_epilog (gfx950 path) with every LDS read and weight multiply issued before the
     guarded atomics, so the reads are not waited on one at a time."""
     _kMChunks = BM // 16
@@ -100,13 +124,15 @@ def _atomic_bf16_epilog_batched(lds_acc_base_i32, accm, arg_out, arg_stids, arg_
         view = fx.Tensor(fx.make_view(ptr, fx.make_layout((1, 1), (1, 1))))
         return fx.rocdl.make_buffer_tensor(view, max_size=True)
 
-    stids = _flat_buffer(arg_stids, T.i32, 4)
-    sweights = _flat_buffer(arg_sweights, T.f32, 4)
+    _flat_buffer(arg_stids, T.i32, 4)
+    _flat_buffer(arg_sweights, T.f32, 4)
     out_bf16 = _flat_buffer(arg_out, T.bf16, 4)
 
-    load_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-    load_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-    atomic_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferAtomicPkAdd(fx.BFloat16), fx.BFloat16)
+    fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
+    fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
+    atomic_bf16x2 = fx.make_copy_atom(
+        fx.rocdl.BufferAtomicPkAdd(fx.BFloat16), fx.BFloat16
+    )
 
     def load_scalar(atom, src, index, elem_ty):
         frag = fx.make_rmem_tensor(1, elem_ty)
@@ -116,8 +142,12 @@ def _atomic_bf16_epilog_batched(lds_acc_base_i32, accm, arg_out, arg_stids, arg_
     # thread row group m_lane holds block rows m_lane * M_REPS + mr: its ids and weights are contiguous, read
     # as M_REPS / 4 dwordx4 each
     assert M_REPS % 4 == 0
-    stids4 = ptr_buf_tensor(arg_stids, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0))
-    sw4 = ptr_buf_tensor(arg_sweights, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0))
+    stids4 = ptr_buf_tensor(
+        arg_stids, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0)
+    )
+    sw4 = ptr_buf_tensor(
+        arg_sweights, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0)
+    )
     packed = []
     weight = []
     q0 = (m_row + m_lane * fx.Int32(M_REPS)) // fx.Int32(4)
@@ -145,13 +175,24 @@ def _atomic_bf16_epilog_batched(lds_acc_base_i32, accm, arg_out, arg_stids, arg_
         vrow = []
         for s in range_constexpr(_s_count):
             idx0 = row_in_block * fx.Int32(BN) + col_start + fx.Int32(s * 64)
-            vrow.append(Vec(lds_vec_load(lds_acc_base_i32, idx0 * fx.Int32(4), Vec.make_type(2, fx.Float32),
-                                         fx.Float32, align=8)))
+            vrow.append(
+                Vec(
+                    lds_vec_load(
+                        lds_acc_base_i32,
+                        idx0 * fx.Int32(4),
+                        Vec.make_type(2, fx.Float32),
+                        fx.Float32,
+                        align=8,
+                    )
+                )
+            )
         vals.append(vrow)
     pks = []
     for mr in range_constexpr(M_REPS):
         wv = Vec.from_elements([weight[mr], weight[mr]], fx.Float32)
-        pks.append([(vals[mr][s] * wv).to(fx.BFloat16) for s in range_constexpr(_s_count)])
+        pks.append(
+            [(vals[mr][s] * wv).to(fx.BFloat16) for s in range_constexpr(_s_count)]
+        )
 
     # Every id/weight load done here (long since), so the waits at the joins of the guarded atomics
     # below no longer count the atomics in flight (vmcnt(N) there waited for atomics to return).
@@ -159,12 +200,15 @@ def _atomic_bf16_epilog_batched(lds_acc_base_i32, accm, arg_out, arg_stids, arg_
     for mr in range_constexpr(M_REPS):
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
         if token_id < i32_M:
-            row_base_addr = token_id * fx.Int32(N_OUT) + n_block_idx * fx.Int32(BN) + col_start
+            row_base_addr = (
+                token_id * fx.Int32(N_OUT) + n_block_idx * fx.Int32(BN) + col_start
+            )
             for s in range_constexpr(_s_count):
                 out_off = row_base_addr + fx.Int32(s * 64)
                 out_frag = fx.make_rmem_tensor(2, fx.BFloat16)
                 out_frag.store(pks[mr][s])
                 fx.copy(atomic_bf16x2, out_frag, out_bf16[None, out_off])
+
 
 FP6_MAX = 7.5
 
@@ -211,14 +255,37 @@ def _mx6_scale(amax):
 
 def _mx6_scale_bits(amax):
     """_mx6_scale's exponent without the f32 division, exactly: amax = m * 2^E, m in [1, 2); amax / 7.5 =
-    (m / 1.875) * 2^(E - 2), whose ceil(log2) is E - 2, + 1 when m > 1.875 (mantissa bits > 0x700000)."""
+    (m / 1.875) * 2^(E - 2), whose ceil(log2) is E - 2, + 1 when m > 1.875 (mantissa bits > 0x700000).
+    """
     ex = ((amax.bitcast(fx.Int32) + fx.Int32(0xFFFFF)) >> fx.Int32(23)) - fx.Int32(2)
     ex = (amax == fx.Float32(0.0)).select(fx.Int32(127), ex)
     return (ex < fx.Int32(1)).select(fx.Int32(1), ex)
 
 
-def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids, arg_mind, arg_sweights, arg_out,
-          bx, lane, wave, i32_ntok, situ, *, BM, D, INTER, NE, TILE_I):
+def _body(
+    lds_i32,
+    arg_xq,
+    arg_xs,
+    arg_w1q,
+    arg_w1s,
+    arg_w2q,
+    arg_w2s,
+    arg_eids,
+    arg_mind,
+    arg_sweights,
+    arg_out,
+    bx,
+    lane,
+    wave,
+    i32_ntok,
+    situ,
+    *,
+    BM,
+    D,
+    INTER,
+    NE,
+    TILE_I,
+):
     m_repeat = BM // 16
     KS1 = D // 128  # stage-1 K steps
     n1_per_wave = TILE_I // 4  # gate (and up) columns of a chunk per wave
@@ -226,7 +293,9 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
     ny_per_wave = D // 4
     num_acc_y = ny_per_wave // 16
     n_chunks = INTER // TILE_I
-    assert n1_per_wave == 32 and m_repeat == 4, "H scale blocks are one wave's 32 columns"
+    assert (
+        n1_per_wave == 32 and m_repeat == 4
+    ), "H scale blocks are one wave's 32 columns"
 
     g = lane // fx.Int32(16)
     r16 = lane % fx.Int32(16)
@@ -239,25 +308,42 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
     XS_OFF = BM * D
     H_OFF = XS_OFF + BM * (D // 32)
     HS_OFF = H_OFF + BM * TILE_I
-    HBUF = BM * TILE_I + BM * (TILE_I // 32)  # H is double-buffered by chunk parity: one barrier per chunk
+    HBUF = BM * TILE_I + BM * (
+        TILE_I // 32
+    )  # H is double-buffered by chunk parity: one barrier per chunk
     SCRATCH = H_OFF + 2 * HBUF  # 64 B of write sink for predicated-off lanes
     ldsw = lds_typed_ptr(lds_i32, T.i32)
     ldsb = lds_typed_ptr(lds_i32, T.i8)
 
     ntok = fx.Int64(i32_ntok)
-    xq = ptr_buf_tensor(arg_xq, fx.Int32, unit_elems=4, num_records_bytes=ntok * (D * 2))  # bf16 rows
+    ptr_buf_tensor(
+        arg_xq, fx.Int32, unit_elems=4, num_records_bytes=ntok * (D * 2)
+    )  # bf16 rows
     W1B, W2B = NE * 2 * INTER * D * 3 // 4, NE * D * INTER * 3 // 4  # packed fp6 bytes
-    w1 = ptr_buf_tensor(arg_w1q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(W1B))
-    w1h = ptr_buf_tensor(arg_w1q, fx.Int32, unit_elems=2, num_records_bytes=fx.Int64(W1B))
+    w1 = ptr_buf_tensor(
+        arg_w1q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(W1B)
+    )
+    ptr_buf_tensor(arg_w1q, fx.Int32, unit_elems=2, num_records_bytes=fx.Int64(W1B))
     # repacked scales (prepare): w1s one dwordx2 per lane per chunk [gate, up], byte ni*2+ks (MFMA opsel_a);
     # w2s one dword per lane per chunk, byte ni (MFMA opsel_b)
-    w1s = ptr_buf_tensor(arg_w1s, fx.Int32, unit_elems=2, num_records_bytes=fx.Int64(NE * 2 * INTER * (D // 32)))
-    w2 = ptr_buf_tensor(arg_w2q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(W2B))
-    w2h = ptr_buf_tensor(arg_w2q, fx.Int32, unit_elems=2, num_records_bytes=fx.Int64(W2B))
-    w2s = ptr_buf_tensor(arg_w2s, fx.Int32, num_records_bytes=fx.Int64(NE * D * (INTER // 32)))
+    w1s = ptr_buf_tensor(
+        arg_w1s,
+        fx.Int32,
+        unit_elems=2,
+        num_records_bytes=fx.Int64(NE * 2 * INTER * (D // 32)),
+    )
+    w2 = ptr_buf_tensor(
+        arg_w2q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(W2B)
+    )
+    ptr_buf_tensor(arg_w2q, fx.Int32, unit_elems=2, num_records_bytes=fx.Int64(W2B))
+    w2s = ptr_buf_tensor(
+        arg_w2s, fx.Int32, num_records_bytes=fx.Int64(NE * D * (INTER // 32))
+    )
 
     def token(row_local):
-        return fx.Int32(_global_i32_at(arg_mind, m_row + row_local)) & fx.Int32(0x00FFFFFF)
+        return fx.Int32(_global_i32_at(arg_mind, m_row + row_local)) & fx.Int32(
+            0x00FFFFFF
+        )
 
     # ---- X: pre-quantized by xquant (quant_mx6's rule) as 32-B slots per 32-value block (24 B of codes, byte 24 =
     # the E8M0 scale), D bytes per row; gathered here a 16-B unit per lane, units XOR-swizzled by row % 16 into LDS.
@@ -273,29 +359,47 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         t = token(c // fx.Int32(UPR))
         toks.append((t < i32_ntok).select(t, fx.Int32(0)))
     # a 16-row group whose first row is padding is all padding (padding ends an expert's last block)
-    live_tok = [fx.Int32(rocdl.readfirstlane(T.i32, _raw(token(fx.Int32(mi * 16)))))
-            for mi in range(m_repeat)]
+    live_tok = [
+        fx.Int32(rocdl.readfirstlane(T.i32, _raw(token(fx.Int32(mi * 16)))))
+        for mi in range(m_repeat)
+    ]
     raw = []
     for i in range_constexpr(n_u):
         c = tx + fx.Int32(i * 256)
-        raw.append(buf_copy_load(xq6, toks[i] * fx.Int32(UPR) + c % fx.Int32(UPR), fx.Int32, 4))
+        raw.append(
+            buf_copy_load(xq6, toks[i] * fx.Int32(UPR) + c % fx.Int32(UPR), fx.Int32, 4)
+        )
     for i in range_constexpr(n_u):
         c = tx + fx.Int32(i * 256)
         row, u = c // fx.Int32(UPR), c % fx.Int32(UPR)
         xoff = row * fx.Int32(D) + (u ^ (row & fx.Int32(15))) * fx.Int32(16)
-        fx.ptr_store(Vec.from_elements([fx.Int32(raw[i][k]) for k in range(4)], fx.Int32),
-                     lds_typed_ptr(lds_i32, T.i32, align=16, byte_offset=xoff))
+        fx.ptr_store(
+            Vec.from_elements([fx.Int32(raw[i][k]) for k in range(4)], fx.Int32),
+            lds_typed_ptr(lds_i32, T.i32, align=16, byte_offset=xoff),
+        )
         # odd units carry their block's scale byte; even units write it to the scratch sink
-        sdst = ((u & fx.Int32(1)) == fx.Int32(1)).select(fx.Int32(XS_OFF) + row * fx.Int32(NBR) + (u >> fx.Int32(1)),
-                                                         fx.Int32(SCRATCH) + (tx & fx.Int32(63)))
+        sdst = ((u & fx.Int32(1)) == fx.Int32(1)).select(
+            fx.Int32(XS_OFF) + row * fx.Int32(NBR) + (u >> fx.Int32(1)),
+            fx.Int32(SCRATCH) + (tx & fx.Int32(63)),
+        )
         ldsb[sdst] = fx.Int8(_raw(fx.Int32(raw[i][2])))
 
     def lds_frag(lo_off, hi_off):
         # a lane's 24 B: 16 B at lo_off, 8 B at hi_off
-        lo = Vec(lds_vec_load(lds_i32, lo_off, Vec.make_type(4, fx.Int32), fx.Int32, align=16))
-        hi = Vec(lds_vec_load(lds_i32, hi_off, Vec.make_type(2, fx.Int32), fx.Int32, align=8))
+        lo = Vec(
+            lds_vec_load(
+                lds_i32, lo_off, Vec.make_type(4, fx.Int32), fx.Int32, align=16
+            )
+        )
+        hi = Vec(
+            lds_vec_load(lds_i32, hi_off, Vec.make_type(2, fx.Int32), fx.Int32, align=8)
+        )
         f = fx.make_rmem_tensor(6, fx.Int32)
-        f.store(Vec.from_elements([lo[i] for i in range(4)] + [hi[i] for i in range(2)], fx.Int32))
+        f.store(
+            Vec.from_elements(
+                [lo[i] for i in range(4)] + [hi[i] for i in range(2)], fx.Int32
+            )
+        )
         return f
 
     def glob_pair(b4, pi):
@@ -303,7 +407,9 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         # lane l's 48 B (fragment 0's 24 B then fragment 1's) are its 16 B at section s, [16l, +16)
         d = []
         for s in range_constexpr(3):
-            v = buf_copy_load(b4, pi * fx.Int32(192) + fx.Int32(s * 64) + lane, fx.Int32, 4)
+            v = buf_copy_load(
+                b4, pi * fx.Int32(192) + fx.Int32(s * 64) + lane, fx.Int32, 4
+            )
             d += [v[i] for i in range(4)]
         f0 = fx.make_rmem_tensor(6, fx.Int32)
         f0.store(Vec.from_elements(d[0:6], fx.Int32))
@@ -317,7 +423,11 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         lo = buf_copy_load(b4, fi * fx.Int32(96) + lane, fx.Int32, 4)
         hi = buf_copy_load(b2, fi * fx.Int32(192) + fx.Int32(128) + lane, fx.Int32, 2)
         f = fx.make_rmem_tensor(6, fx.Int32)
-        f.store(Vec.from_elements([lo[i] for i in range(4)] + [hi[i] for i in range(2)], fx.Int32))
+        f.store(
+            Vec.from_elements(
+                [lo[i] for i in range(4)] + [hi[i] for i in range(2)], fx.Int32
+            )
+        )
         return f
 
     shift = g * fx.Int32(8)
@@ -325,19 +435,32 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
 
     def atom_at(oa, ob):
         if (oa, ob) not in _atoms:
-            _atoms[(oa, ob)] = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, Float6E2M3FN, Float6E2M3FN,
-                                                                          opsel_a=oa, opsel_b=ob))
+            _atoms[(oa, ob)] = fx.make_mma_atom(
+                fx.rocdl.cdna4.MFMA_Scale(
+                    16, 16, 128, Float6E2M3FN, Float6E2M3FN, opsel_a=oa, opsel_b=ob
+                )
+            )
         return _atoms[(oa, ob)]
+
     for _oa in range(4):
         for _ob in range(4):
             atom_at(_oa, _ob)
     zero4 = fx.full(4, 0.0, fx.Float32)
-    acc_y = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_y)] for _ in range(m_repeat)]
+    acc_y = [
+        [fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_y)]
+        for _ in range(m_repeat)
+    ]
     for mi in range_constexpr(m_repeat):
         for ni in range_constexpr(num_acc_y):
             acc_y[mi][ni].store(zero4)
-    acc_g = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)] for _ in range(m_repeat)]
-    acc_u = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)] for _ in range(m_repeat)]
+    acc_g = [
+        [fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)]
+        for _ in range(m_repeat)
+    ]
+    acc_u = [
+        [fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)]
+        for _ in range(m_repeat)
+    ]
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     # X scales for the whole kernel in two dwords: xsw[mi // 2] byte (mi % 2) * 2 + ks (MFMA opsel_b)
@@ -347,29 +470,47 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         for j in range_constexpr(4):
             mi, ks = 2 * h + j // 2, j % 2
             row = fx.Int32(mi * 16) + r16
-            b = (fx.Int32(ldsw[fx.Int32(XS_OFF // 4) + row * fx.Int32(SW) + fx.Int32(ks)]) >> shift) & fx.Int32(0xFF)
+            b = (
+                fx.Int32(
+                    ldsw[fx.Int32(XS_OFF // 4) + row * fx.Int32(SW) + fx.Int32(ks)]
+                )
+                >> shift
+            ) & fx.Int32(0xFF)
             wv = wv | (b << fx.Int32(8 * j)) if j else b
         xsw.append(wv)
-
 
     def load_w1(cc, ks):
         bg, bu = [], []
         for ni in range_constexpr(num_acc_1):
             # 16-row group of gate row e*2I + cc*TILE_I + wave*32 + ni*16 (+ I for up); fragment = group*KS1 + ks
             # pair (gate group, up group) of row group e*I/16 + cc*TILE_I/16 + wave*2 + ni, K step ks
-            bgrp = e * fx.Int32(INTER // 16) + fx.Int32((cc * TILE_I + ni * 16) // 16) + wave * fx.Int32(n1_per_wave // 16)
+            bgrp = (
+                e * fx.Int32(INTER // 16)
+                + fx.Int32((cc * TILE_I + ni * 16) // 16)
+                + wave * fx.Int32(n1_per_wave // 16)
+            )
             fgp, fup = glob_pair(w1, bgrp * fx.Int32(KS1) + fx.Int32(ks))
             bg.append(fgp)
             bu.append(fup)
         return bg, bu
 
     def load_w1_ni(cc, ks, ni):
-        bgrp = e * fx.Int32(INTER // 16) + fx.Int32((cc * TILE_I + ni * 16) // 16) + wave * fx.Int32(n1_per_wave // 16)
+        bgrp = (
+            e * fx.Int32(INTER // 16)
+            + fx.Int32((cc * TILE_I + ni * 16) // 16)
+            + wave * fx.Int32(n1_per_wave // 16)
+        )
         return glob_pair(w1, bgrp * fx.Int32(KS1) + fx.Int32(ks))
 
     def load_w1s(cc):
-        return buf_copy_load(w1s, (e * fx.Int32(n_chunks) + fx.Int32(cc)) * fx.Int32(256) + wave * fx.Int32(64) + lane,
-                             fx.Int32, 2)
+        return buf_copy_load(
+            w1s,
+            (e * fx.Int32(n_chunks) + fx.Int32(cc)) * fx.Int32(256)
+            + wave * fx.Int32(64)
+            + lane,
+            fx.Int32,
+            2,
+        )
 
     def _stage1(mi, ks, a, bg, bu, tg=None, tu=None):
         tg = tg or acc_g[mi]
@@ -378,10 +519,24 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         # are 4 consecutive expert columns of one token (one 3-byte fp6 group of H)
         for ni in range_constexpr(num_acc_1):
             ob = (mi % 2) * 2 + ks
-            fx.gemm(atom_at(ni * 2 + ks, ob), tg[ni], bg[ni], a, tg[ni], scale_a=sgw,
-                    scale_b=xsw[mi // 2])
-            fx.gemm(atom_at(ni * 2 + ks, ob), tu[ni], bu[ni], a, tu[ni], scale_a=suw,
-                    scale_b=xsw[mi // 2])
+            fx.gemm(
+                atom_at(ni * 2 + ks, ob),
+                tg[ni],
+                bg[ni],
+                a,
+                tg[ni],
+                scale_a=sgw,
+                scale_b=xsw[mi // 2],
+            )
+            fx.gemm(
+                atom_at(ni * 2 + ks, ob),
+                tu[ni],
+                bu[ni],
+                a,
+                tu[ni],
+                scale_a=suw,
+                scale_b=xsw[mi // 2],
+            )
 
     # chunk c+1's first K step of W1 (and its scales) is issued at the end of chunk c's quantize
     pre_w1s = load_w1s(0)
@@ -394,8 +549,14 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
             row = fx.Int32(mi * 16) + r16
             xrow = row * fx.Int32(D)
             ub = fx.Int32(ks * 8) + g * fx.Int32(2)  # block ks*4 + g
-            xfr.append(lds_frag(xrow + (ub ^ r16) * fx.Int32(16), xrow + ((ub + fx.Int32(1)) ^ r16) * fx.Int32(16)))
+            xfr.append(
+                lds_frag(
+                    xrow + (ub ^ r16) * fx.Int32(16),
+                    xrow + ((ub + fx.Int32(1)) ^ r16) * fx.Int32(16),
+                )
+            )
         xfr_all.append(xfr)
+    pre_ks1_0 = None  # chunk c + 1's first W1 pair, loaded at the end of chunk c (c is unrolled)
     for c in range_constexpr(n_chunks):
         # ---- stage 1: G, U for this wave's 32 gate / 32 up columns of chunk c
         for mi in range_constexpr(m_repeat):
@@ -417,12 +578,20 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
                 if const_expr(mi == 0):
                     _stage1(mi, ks, a, bg, bu)
                 else:
-                    _accs = [acc_g[mi][ni] for ni in range(num_acc_1)] + [acc_u[mi][ni] for ni in range(num_acc_1)]
+                    _accs = [acc_g[mi][ni] for ni in range(num_acc_1)] + [
+                        acc_u[mi][ni] for ni in range(num_acc_1)
+                    ]
                     _old = [t.load().ir_value() for t in _accs]
-                    _ifop = scf.IfOp(_raw(live[mi]), [v.type for v in _old], has_else=True)
+                    _ifop = scf.IfOp(
+                        _raw(live[mi]), [v.type for v in _old], has_else=True
+                    )
                     with ir.InsertionPoint(_ifop.then_block):
-                        _tg = [fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)]
-                        _tu = [fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)]
+                        _tg = [
+                            fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)
+                        ]
+                        _tu = [
+                            fx.make_rmem_tensor(4, fx.Float32) for _ in range(num_acc_1)
+                        ]
                         for _k, _t in enumerate(_tg + _tu):
                             _t.store(fx.Vector(_old[_k]))
                         _stage1(mi, ks, a, bg, bu, _tg, _tu)
@@ -435,20 +604,41 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         bys = []
         for np_ in range_constexpr(num_acc_y // 2):
             # pair (ni = 2np, 2np + 1) of chunk c
-            pgrp = e * fx.Int32(D // 32) + wave * fx.Int32(ny_per_wave // 32) + fx.Int32(np_)
+            pgrp = (
+                e * fx.Int32(D // 32)
+                + wave * fx.Int32(ny_per_wave // 32)
+                + fx.Int32(np_)
+            )
             f0, f1 = glob_pair(w2, pgrp * fx.Int32(n_chunks) + fx.Int32(c))
             bys += [f0, f1]
-        sbw = fx.Int32(w2s[((e * fx.Int32(n_chunks) + fx.Int32(c)) * fx.Int32(4) + wave) * fx.Int32(64) + lane])
+        sbw = fx.Int32(
+            w2s[
+                ((e * fx.Int32(n_chunks) + fx.Int32(c)) * fx.Int32(4) + wave)
+                * fx.Int32(64)
+                + lane
+            ]
+        )
         # ---- H = swiglu7(G, U) -> MXFP6 in LDS (transposed stage 1: lane (g, r16) holds token row
         # 16mi + r16, columns 32*wave + 16ni + 4g + i; a 32-column scale block is one wave's two tiles).
-        hb = (c % 2) * HBUF  # chunk c-2's stage 2 (same buffer) finished before chunk c-1's H barrier
-        hrow_sw = (r16 >> fx.Int32(1)) & fx.Int32(7)  # H swizzle: 16 B unit ^ (row / 2) % 8
+        hb = (
+            c % 2
+        ) * HBUF  # chunk c-2's stage 2 (same buffer) finished before chunk c-1's H barrier
+        hrow_sw = (r16 >> fx.Int32(1)) & fx.Int32(
+            7
+        )  # H swizzle: 16 B unit ^ (row / 2) % 8
         hs_all = []
         for mi in range_constexpr(m_repeat):
-            hs = [_swiglu4s(fx.Vector(fx.memref_load_vec(acc_g[mi][ni])),
-                            fx.Vector(fx.memref_load_vec(acc_u[mi][ni])), situ.neg_clamp_limit)
-                  for ni in range_constexpr(num_acc_1)]
-            hs_all.append([hs[ni][i] for ni in range(num_acc_1) for i in range(4)])  # 8 values, ni*4 + i
+            hs = [
+                _swiglu4s(
+                    fx.Vector(fx.memref_load_vec(acc_g[mi][ni])),
+                    fx.Vector(fx.memref_load_vec(acc_u[mi][ni])),
+                    situ.neg_clamp_limit,
+                )
+                for ni in range_constexpr(num_acc_1)
+            ]
+            hs_all.append(
+                [hs[ni][i] for ni in range(num_acc_1) for i in range(4)]
+            )  # 8 values, ni*4 + i
             if const_expr(c + 1 < n_chunks):
                 # next chunk's W1 ks0 spread over the SwiGLU instead of one burst before the barrier
                 if const_expr(mi == 0):
@@ -459,10 +649,18 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
                     nxt_p1 = load_w1_ni(c + 1, 0, 1)
 
         def _swap(fn, x, y):
-            pr = fn(ir.Type.parse("!llvm.struct<(i32, i32)>"), _raw(x.bitcast(fx.Int32)), _raw(y.bitcast(fx.Int32)),
-                    False, True)
-            return (fx.Int32(llvm.extractvalue(T.i32, pr, [0])).bitcast(fx.Float32),
-                    fx.Int32(llvm.extractvalue(T.i32, pr, [1])).bitcast(fx.Float32))
+            pr = fn(
+                ir.Type.parse("!llvm.struct<(i32, i32)>"),
+                _raw(x.bitcast(fx.Int32)),
+                _raw(y.bitcast(fx.Int32)),
+                False,
+                True,
+            )
+            return (
+                fx.Int32(llvm.extractvalue(T.i32, pr, [0])).bitcast(fx.Float32),
+                fx.Int32(llvm.extractvalue(T.i32, pr, [1])).bitcast(fx.Float32),
+            )
+
         # 4x4 block transpose over (g, mi): afterwards slot k of lane (g, r16) holds source lane k's values of
         # row mi = g, i.e. lane (g, r16) holds all 32 columns of token row 16g + r16 (column 16ni + 4k + i)
         a = [[None] * 8 for _ in range(4)]
@@ -481,19 +679,30 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         amax = cols[0].maximumf(-cols[0])
         for x in cols[1:]:
             amax = amax.maximumf(x.maximumf(-x))
-        ex = _mx6_scale_bits(amax)  # 2^ceil(log2(amax / 7.5)); an all-zero block gets 127 (any scale codes 0s)
+        ex = _mx6_scale_bits(
+            amax
+        )  # 2^ceil(log2(amax / 7.5)); an all-zero block gets 127 (any scale codes 0s)
         sc = (ex << fx.Int32(23)).bitcast(fx.Float32)
         # H scales: word (block w, r16) holds byte mi; lane (g, r16) holds mi = g's
-        ldsb[fx.Int32(HS_OFF + hb) + g + (wave * fx.Int32(16) + r16) * fx.Int32(4)] = fx.Int8(_raw(ex))
-        pk = Vec(rocdl.cvt_scalef32_2xpk16_fp6_f32(ir.VectorType.get([6], T.i32),
-                                                   _raw(Vec.from_elements(cols[0::2], fx.Float32)),
-                                                   _raw(Vec.from_elements(cols[1::2], fx.Float32)), _raw(sc)))
+        ldsb[fx.Int32(HS_OFF + hb) + g + (wave * fx.Int32(16) + r16) * fx.Int32(4)] = (
+            fx.Int8(_raw(ex))
+        )
+        pk = Vec(
+            rocdl.cvt_scalef32_2xpk16_fp6_f32(
+                ir.VectorType.get([6], T.i32),
+                _raw(Vec.from_elements(cols[0::2], fx.Float32)),
+                _raw(Vec.from_elements(cols[1::2], fx.Float32)),
+                _raw(sc),
+            )
+        )
         hwords = [fx.Int32(pk[i]) for i in range(6)]
         hrow = fx.Int32(H_OFF + hb) + (g * fx.Int32(16) + r16) * fx.Int32(TILE_I)
         for jj, (w0, nw) in enumerate(((0, 4), (4, 2))):
             hoff = hrow + ((wave * fx.Int32(2) + fx.Int32(jj)) ^ hrow_sw) * fx.Int32(16)
-            fx.ptr_store(Vec.from_elements(hwords[w0:w0 + nw], fx.Int32),
-                         lds_typed_ptr(lds_i32, T.i32, align=4 * nw, byte_offset=hoff))
+            fx.ptr_store(
+                Vec.from_elements(hwords[w0 : w0 + nw], fx.Int32),
+                lds_typed_ptr(lds_i32, T.i32, align=4 * nw, byte_offset=hoff),
+            )
         if c + 1 < n_chunks:
             pre_w1s = nxt_w1s
             pre_w1 = ([nxt_p0[0], nxt_p1[0]], [nxt_p0[1], nxt_p1[1]])
@@ -504,30 +713,75 @@ def _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids,
         for mi in range_constexpr(m_repeat):
             row = fx.Int32(mi * 16) + r16
             hrow = fx.Int32(H_OFF + hb) + row * fx.Int32(TILE_I)
-            a = lds_frag(hrow + ((g * fx.Int32(2)) ^ hrow_sw) * fx.Int32(16),
-                         hrow + ((g * fx.Int32(2) + fx.Int32(1)) ^ hrow_sw) * fx.Int32(16))
+            a = lds_frag(
+                hrow + ((g * fx.Int32(2)) ^ hrow_sw) * fx.Int32(16),
+                hrow + ((g * fx.Int32(2) + fx.Int32(1)) ^ hrow_sw) * fx.Int32(16),
+            )
             for ni in range_constexpr(num_acc_y):
-                fx.gemm(atom_at(mi, ni), acc_y[mi][ni], a, bys[ni], acc_y[mi][ni], scale_a=hsw, scale_b=sbw)
+                fx.gemm(
+                    atom_at(mi, ni),
+                    acc_y[mi][ni],
+                    a,
+                    bys[ni],
+                    acc_y[mi][ni],
+                    scale_a=hsw,
+                    scale_b=sbw,
+                )
 
     gpu.barrier()
-    accm = [[acc_y[i][j].load().ir_value() for j in range(num_acc_y)] for i in range(m_repeat)]
-    _atomic_bf16_epilog_batched(lds_i32, accm, arg_out, arg_mind, arg_sweights, m_row, fx.Int32(0), wave, lane,
-                                i32_ntok, BM, D, D, False)
+    accm = [
+        [acc_y[i][j].load().ir_value() for j in range(num_acc_y)]
+        for i in range(m_repeat)
+    ]
+    _atomic_bf16_epilog_batched(
+        lds_i32,
+        accm,
+        arg_out,
+        arg_mind,
+        arg_sweights,
+        m_row,
+        fx.Int32(0),
+        wave,
+        lane,
+        i32_ntok,
+        BM,
+        D,
+        D,
+        False,
+    )
 
 
 @functools.cache
 def compile_mx6(*, BM, D, INTER, NE, TILE_I):
     assert D % 128 == 0 and INTER % TILE_I == 0 and TILE_I == 128 and BM % 16 == 0
-    lds_bytes = max(BM * D + BM * (D // 32) + 2 * (BM * TILE_I + BM * (TILE_I // 32)) + 64, BM * D * 4)
+    lds_bytes = max(
+        BM * D + BM * (D // 32) + 2 * (BM * TILE_I + BM * (TILE_I // 32)) + 64,
+        BM * D * 4,
+    )
 
     @fx.struct
     class SharedStorage:
         raw: fx.Array[fx.Uint8, lds_bytes, 16]
 
-    @flyc.kernel(name=f"fused_moe_onestage_mxfp6_bm{BM}_d{D}_i{INTER}_ne{NE}", known_block_size=[256, 1, 1])
-    def kernel(arg_xq: fx.Int64, arg_xs: fx.Int64, arg_w1q: fx.Int64, arg_w1s: fx.Int64, arg_w2q: fx.Int64,
-               arg_w2s: fx.Int64, arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_mind: fx.Int64,
-               arg_sweights: fx.Int64, i32_ntok: fx.Int32, f32_limit: fx.Float32, arg_out: fx.Int64):
+    @flyc.kernel(
+        name=f"fused_moe_onestage_mxfp6_bm{BM}_d{D}_i{INTER}_ne{NE}",
+        known_block_size=[256, 1, 1],
+    )
+    def kernel(
+        arg_xq: fx.Int64,
+        arg_xs: fx.Int64,
+        arg_w1q: fx.Int64,
+        arg_w1s: fx.Int64,
+        arg_w2q: fx.Int64,
+        arg_w2s: fx.Int64,
+        arg_eids: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_mind: fx.Int64,
+        arg_sweights: fx.Int64,
+        i32_ntok: fx.Int32,
+        f32_limit: fx.Float32,
+        arg_out: fx.Int64,
+    ):
         lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
         lds_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
         tx = fx.Int32(gpu.thread_id("x"))
@@ -546,24 +800,74 @@ def compile_mx6(*, BM, D, INTER, NE, TILE_I):
             lbx = rocdl.readfirstlane(T.i32, _raw(lbx))
             one = fx.Float32(1.0)
             situ = situ_params(one, one, one, one, f32_limit)
-            _body(lds_i32, arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids, arg_mind, arg_sweights,
-                  arg_out, fx.Int32(lbx), lane, wave, i32_ntok, situ, BM=BM, D=D, INTER=INTER, NE=NE, TILE_I=TILE_I)
+            _body(
+                lds_i32,
+                arg_xq,
+                arg_xs,
+                arg_w1q,
+                arg_w1s,
+                arg_w2q,
+                arg_w2s,
+                arg_eids,
+                arg_mind,
+                arg_sweights,
+                arg_out,
+                fx.Int32(lbx),
+                lane,
+                wave,
+                i32_ntok,
+                situ,
+                BM=BM,
+                D=D,
+                INTER=INTER,
+                NE=NE,
+                TILE_I=TILE_I,
+            )
 
     @flyc.jit
-    def launch(arg_xq: fx.Int64, arg_xs: fx.Int64, arg_w1q: fx.Int64, arg_w1s: fx.Int64, arg_w2q: fx.Int64,
-               arg_w2s: fx.Int64, arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_mind: fx.Int64,
-               arg_sweights: fx.Int64, i32_ntok: fx.Int32, i32_grid: fx.Int32, f32_limit: fx.Float32,
-               arg_out: fx.Int64, stream: fx.Stream):
-        kernel(arg_xq, arg_xs, arg_w1q, arg_w1s, arg_w2q, arg_w2s, arg_eids, arg_cumsum, arg_mind, arg_sweights,
-               i32_ntok, f32_limit, arg_out, value_attrs={"rocdl.waves_per_eu": 2}).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1),
-                                                    stream=stream)
+    def launch(
+        arg_xq: fx.Int64,
+        arg_xs: fx.Int64,
+        arg_w1q: fx.Int64,
+        arg_w1s: fx.Int64,
+        arg_w2q: fx.Int64,
+        arg_w2s: fx.Int64,
+        arg_eids: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_mind: fx.Int64,
+        arg_sweights: fx.Int64,
+        i32_ntok: fx.Int32,
+        i32_grid: fx.Int32,
+        f32_limit: fx.Float32,
+        arg_out: fx.Int64,
+        stream: fx.Stream,
+    ):
+        kernel(
+            arg_xq,
+            arg_xs,
+            arg_w1q,
+            arg_w1s,
+            arg_w2q,
+            arg_w2s,
+            arg_eids,
+            arg_cumsum,
+            arg_mind,
+            arg_sweights,
+            i32_ntok,
+            f32_limit,
+            arg_out,
+            value_attrs={"rocdl.waves_per_eu": 2},
+        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1), stream=stream)
 
     # SLP off: keep the swiglu VOP2 (packed f32 does not issue beside the other wave's MFMAs)
-    launch.compile_hints = {**launch.compile_hints, "llvm_options": {"slp-threshold": 100000}}
+    launch.compile_hints = {
+        **launch.compile_hints,
+        "llvm_options": {"slp-threshold": 100000},
+    }
     return launch
 
 
-CONFIG = dict(BM=64, TILE_I=128)
+CONFIG = {"BM": 64, "TILE_I": 128}
 
 
 def _xq_block(raw):
@@ -578,34 +882,71 @@ def _xq_block(raw):
     for x in vals[1:]:
         amax = amax.maximumf(x.maximumf(-x))
     ex = _mx6_scale_bits(amax)
-    xpk = Vec(rocdl.cvt_scalef32_2xpk16_fp6_f32(ir.VectorType.get([6], T.i32),
-                                                _raw(Vec.from_elements(vals[0::2], fx.Float32)),
-                                                _raw(Vec.from_elements(vals[1::2], fx.Float32)),
-                                                _raw((ex << fx.Int32(23)).bitcast(fx.Float32))))
+    xpk = Vec(
+        rocdl.cvt_scalef32_2xpk16_fp6_f32(
+            ir.VectorType.get([6], T.i32),
+            _raw(Vec.from_elements(vals[0::2], fx.Float32)),
+            _raw(Vec.from_elements(vals[1::2], fx.Float32)),
+            _raw((ex << fx.Int32(23)).bitcast(fx.Float32)),
+        )
+    )
     return [fx.Int32(xpk[i]) for i in range(6)], ex
 
 
 @functools.cache
 def compile_xquant(D):
-    NBR = D // 32
 
-    @flyc.kernel(name=f"fused_moe_onestage_mxfp6_xquant_d{D}", known_block_size=[256, 1, 1])
+    @flyc.kernel(
+        name=f"fused_moe_onestage_mxfp6_xquant_d{D}", known_block_size=[256, 1, 1]
+    )
     def kq(arg_x: fx.Int64, arg_q: fx.Int64, i32_nblk: fx.Int32):
         tx = fx.Int32(gpu.thread_id("x"))
         bx = fx.Int32(gpu.block_id("x"))
         c = bx * fx.Int32(256) + tx
         if c < i32_nblk:
-            xb = ptr_buf_tensor(arg_x, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(i32_nblk) * fx.Int64(64))
-            q4 = ptr_buf_tensor(arg_q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(i32_nblk) * fx.Int64(32))
-            raw = [buf_copy_load(xb, c * fx.Int32(4) + fx.Int32(j), fx.Int32, 4) for j in range_constexpr(4)]
+            xb = ptr_buf_tensor(
+                arg_x,
+                fx.Int32,
+                unit_elems=4,
+                num_records_bytes=fx.Int64(i32_nblk) * fx.Int64(64),
+            )
+            q4 = ptr_buf_tensor(
+                arg_q,
+                fx.Int32,
+                unit_elems=4,
+                num_records_bytes=fx.Int64(i32_nblk) * fx.Int64(32),
+            )
+            raw = [
+                buf_copy_load(xb, c * fx.Int32(4) + fx.Int32(j), fx.Int32, 4)
+                for j in range_constexpr(4)
+            ]
             words, ex = _xq_block(raw)
-            buf_copy_store(q4, c * fx.Int32(2), Vec.from_elements(words[0:4], fx.Int32), fx.Int32, 4)
-            buf_copy_store(q4, c * fx.Int32(2) + fx.Int32(1), Vec.from_elements(words[4:6] + [ex, fx.Int32(0)], fx.Int32),
-                           fx.Int32, 4)
+            buf_copy_store(
+                q4,
+                c * fx.Int32(2),
+                Vec.from_elements(words[0:4], fx.Int32),
+                fx.Int32,
+                4,
+            )
+            buf_copy_store(
+                q4,
+                c * fx.Int32(2) + fx.Int32(1),
+                Vec.from_elements(words[4:6] + [ex, fx.Int32(0)], fx.Int32),
+                fx.Int32,
+                4,
+            )
 
     @flyc.jit
-    def run(arg_x: fx.Int64, arg_q: fx.Int64, i32_nblk: fx.Int32, i32_grid: fx.Int32, stream: fx.Stream):
-        kq(arg_x, arg_q, i32_nblk).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1), stream=stream)
+    def run(
+        arg_x: fx.Int64,
+        arg_q: fx.Int64,
+        i32_nblk: fx.Int32,
+        i32_grid: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kq(arg_x, arg_q, i32_nblk).launch(
+            grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     return run
 
@@ -613,7 +954,8 @@ def compile_xquant(D):
 def quant_mx6(x: torch.Tensor):
     """x [..., K] -> (packed E2M3 uint8 [..., K * 3 / 4]: 32 codes per 24 B, code j at bits [6j, 6j + 6)
     little-endian; E8M0 exponent bytes uint8 [..., K / 32]): per block of 32 along K, scale
-    2^ceil(log2(amax / 7.5)) (127 for an all-zero block), round-half-even onto the E2M3 grid, clamp 7.5."""
+    2^ceil(log2(amax / 7.5)) (127 for an all-zero block), round-half-even onto the E2M3 grid, clamp 7.5.
+    """
     shape = x.shape
     v = x.float().reshape(-1, 32)
     amax = v.abs().amax(1, keepdim=True)
@@ -622,12 +964,18 @@ def quant_mx6(x: torch.Tensor):
     u = v.abs() * torch.exp2(-ex)
     e = ((u.view(torch.int32) >> 23) - 127).clamp(0, 2)
     q = torch.round(u * torch.exp2(3 - e.float()))
-    code = (e * 8 + q.to(torch.int32)).clamp(max=31) | torch.where(v < 0, 32, 0).to(torch.int32)
+    code = (e * 8 + q.to(torch.int32)).clamp(max=31) | torch.where(v < 0, 32, 0).to(
+        torch.int32
+    )
     c = code.reshape(-1, 8, 4)
-    p = c[..., 0] | (c[..., 1] << 6) | (c[..., 2] << 12) | (c[..., 3] << 18)  # 8 x 24 bits per block
+    p = (
+        c[..., 0] | (c[..., 1] << 6) | (c[..., 2] << 12) | (c[..., 3] << 18)
+    )  # 8 x 24 bits per block
     by = torch.stack([p & 255, (p >> 8) & 255, (p >> 16) & 255], -1).to(torch.uint8)
-    return (by.reshape(*shape[:-1], shape[-1] * 3 // 4),
-            (ex + 127).to(torch.uint8).reshape(*shape[:-1], shape[-1] // 32))
+    return (
+        by.reshape(*shape[:-1], shape[-1] * 3 // 4),
+        (ex + 127).to(torch.uint8).reshape(*shape[:-1], shape[-1] // 32),
+    )
 
 
 def prepare_w(w1: torch.Tensor, w2: torch.Tensor):
@@ -637,19 +985,29 @@ def prepare_w(w1: torch.Tensor, w2: torch.Tensor):
     w2 = w2.contiguous()
     w1q, w1s = quant_mx6(w1)
     w2q, w2s = quant_mx6(w2)
-    return preshuffle_w1_pairs(w1q), repack_w1s(w1s), preshuffle_w2_pairs(w2q), repack_w2s(w2s)
+    return (
+        preshuffle_w1_pairs(w1q),
+        repack_w1s(w1s),
+        preshuffle_w2_pairs(w2q),
+        repack_w2s(w2s),
+    )
 
 
 def prepare(W_gate: torch.Tensor, W_up: torch.Tensor, W_down: torch.Tensor):
     """W_gate/W_up [E, D, I], W_down [E, I, D] -> prepare_w of the stacked w1 / transposed w2."""
-    return prepare_w(torch.cat([W_gate.transpose(1, 2), W_up.transpose(1, 2)], 1), W_down.transpose(1, 2))
+    return prepare_w(
+        torch.cat([W_gate.transpose(1, 2), W_up.transpose(1, 2)], 1),
+        W_down.transpose(1, 2),
+    )
 
 
 def _lane_frags(wq):
     """[E, N, KB] packed fp6 -> [E, N/16, KB/96, 64, 24]: lane l = 16g + r16's 24 B (row r16, K block g)."""
     E, N, KB = wq.shape
     assert N % 16 == 0 and KB % 96 == 0
-    t = wq.reshape(E, N // 16, 16, KB // 96, 4, 24).permute(0, 1, 3, 4, 2, 5)  # E, n16, kb, g, r16, 24
+    t = wq.reshape(E, N // 16, 16, KB // 96, 4, 24).permute(
+        0, 1, 3, 4, 2, 5
+    )  # E, n16, kb, g, r16, 24
     return t.reshape(E, N // 16, KB // 96, 64, 24)
 
 
@@ -684,15 +1042,24 @@ def preshuffle_q6(wq):
     Fragments ordered [E, N/16, K/128]."""
     E, N, KB = wq.shape
     assert N % 16 == 0 and KB % 96 == 0
-    t = wq.reshape(E, N // 16, 16, KB // 96, 4, 24).permute(0, 1, 3, 4, 2, 5)  # E, n16, kb, g, r16, 24
+    t = wq.reshape(E, N // 16, 16, KB // 96, 4, 24).permute(
+        0, 1, 3, 4, 2, 5
+    )  # E, n16, kb, g, r16, 24
     t = t.reshape(E, N // 16, KB // 96, 64, 24)
-    out = torch.cat([t[..., :16].reshape(E, N // 16, KB // 96, 1024), t[..., 16:].reshape(E, N // 16, KB // 96, 512)], -1)
+    out = torch.cat(
+        [
+            t[..., :16].reshape(E, N // 16, KB // 96, 1024),
+            t[..., 16:].reshape(E, N // 16, KB // 96, 512),
+        ],
+        -1,
+    )
     return out.reshape(E, N, KB).contiguous()
 
 
 def repack_w1s(w1s):
     """[E, 2I, D/32] -> [E, C, wave 4, lane (g, r16), gate|up, ni, ks] bytes (D = 256, TILE_I = 128): lane (g, r16)
-    of wave w at chunk c needs row c*128 + w*32 + ni*16 + r16 (gate, and + I for up), K block ks*4 + g."""
+    of wave w at chunk c needs row c*128 + w*32 + ni*16 + r16 (gate, and + I for up), K block ks*4 + g.
+    """
     E, two_i, nb = w1s.shape
     assert nb == 8 and two_i % 256 == 0
     C = two_i // 256
@@ -724,10 +1091,24 @@ def compile_sort(E, K, BM):
     class CountLds:
         raw: fx.Array[fx.Uint8, (1024 + 512 + 4) * 4, 16]
 
-    @flyc.kernel(name=f"fused_moe_onestage_mxfp8_sort_count_e{E}", known_block_size=[256, 1, 1])
-    def kcount(arg_ids: fx.Int64, arg_rank: fx.Int64, arg_cnt: fx.Int64, i32_n: fx.Int32, arg_out: fx.Int64,
-               i32_u: fx.Int32, i32_nz: fx.Int32, i32_nwg: fx.Int32, arg_offs: fx.Int64, arg_cumsum: fx.Int64):
-        lds_i32 = fx.Int32(fx.ptrtoint(fx.SharedAllocator().allocate(CountLds).peek().raw.ptr))
+    @flyc.kernel(
+        name=f"fused_moe_onestage_mxfp8_sort_count_e{E}", known_block_size=[256, 1, 1]
+    )
+    def kcount(
+        arg_ids: fx.Int64,
+        arg_rank: fx.Int64,
+        arg_cnt: fx.Int64,
+        i32_n: fx.Int32,
+        arg_out: fx.Int64,
+        i32_u: fx.Int32,
+        i32_nz: fx.Int32,
+        i32_nwg: fx.Int32,
+        arg_offs: fx.Int64,
+        arg_cumsum: fx.Int64,
+    ):
+        lds_i32 = fx.Int32(
+            fx.ptrtoint(fx.SharedAllocator().allocate(CountLds).peek().raw.ptr)
+        )
         tx = fx.Int32(gpu.thread_id("x"))
         bx = fx.Int32(gpu.block_id("x"))
         hist = lds_typed_ptr(lds_i32, T.i32)
@@ -749,21 +1130,32 @@ def compile_sort(E, K, BM):
         for k in range_constexpr(SORT_R):
             inc = (js[k] < i32_n).select(fx.Int32(1), fx.Int32(0))
             p = lds_typed_ptr(lds_i32, T.i32, byte_offset=es[k] * fx.Int32(4))
-            lrs.append(fx.Int32(fx.atomic_add(p, inc, syncscope=fx.rocdl.SyncScope.Workgroup)))
+            lrs.append(
+                fx.Int32(fx.atomic_add(p, inc, syncscope=fx.rocdl.SyncScope.Workgroup))
+            )
         # zero the output while the LDS atomics drain
         z4 = fx.full(4, 0, fx.Int32)
         for k in range(i32_nz):
             u = (fx.Int32(k) * i32_nwg + bx) * fx.Int32(256) + tx
             if u < i32_u:
-                fx.ptr_store(Vec(z4), global_typed_ptr(arg_out, T.i32, align=16, byte_offset=fx.Int64(u) * fx.Int64(16)))
+                fx.ptr_store(
+                    Vec(z4),
+                    global_typed_ptr(
+                        arg_out, T.i32, align=16, byte_offset=fx.Int64(u) * fx.Int64(16)
+                    ),
+                )
         gpu.barrier()
         for k in range_constexpr((E + 255) // 256):
             idx = tx + fx.Int32(k * 256)
             if idx < fx.Int32(E):
                 c = fx.Int32(hist[idx])
                 if c > fx.Int32(0):
-                    gp = global_typed_ptr(arg_cnt, T.i32, byte_offset=fx.Int64(idx) * fx.Int64(4))
-                    hist[idx] = fx.Int32(fx.atomic_add(gp, c, syncscope=fx.rocdl.SyncScope.Agent))
+                    gp = global_typed_ptr(
+                        arg_cnt, T.i32, byte_offset=fx.Int64(idx) * fx.Int64(4)
+                    )
+                    hist[idx] = fx.Int32(
+                        fx.atomic_add(gp, c, syncscope=fx.rocdl.SyncScope.Agent)
+                    )
         gpu.barrier()
         rank = global_typed_ptr(arg_rank, T.i32)
         for k in range_constexpr(SORT_R):
@@ -773,7 +1165,9 @@ def compile_sort(E, K, BM):
         flag = lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 512) * 4))
         if tx == fx.Int32(0):
             tp = global_typed_ptr(arg_cnt, T.i32, byte_offset=fx.Int64(E * 4))
-            flag[0] = fx.Int32(fx.atomic_add(tp, fx.Int32(1), syncscope=fx.rocdl.SyncScope.Agent))
+            flag[0] = fx.Int32(
+                fx.atomic_add(tp, fx.Int32(1), syncscope=fx.rocdl.SyncScope.Agent)
+            )
         gpu.barrier()
         if fx.Int32(flag[0]) == i32_nwg - fx.Int32(1):
             cs, nbs = [], []
@@ -781,15 +1175,21 @@ def compile_sort(E, K, BM):
             for k in range_constexpr(EPT):
                 e = tx * fx.Int32(EPT) + fx.Int32(k)
                 ee = (e < fx.Int32(E)).select(e, fx.Int32(0))
-                gp = global_typed_ptr(arg_cnt, T.i32, byte_offset=fx.Int64(ee) * fx.Int64(4))
-                c = fx.Int32(fx.atomic_xchg(gp, fx.Int32(0), syncscope=fx.rocdl.SyncScope.Agent))
+                gp = global_typed_ptr(
+                    arg_cnt, T.i32, byte_offset=fx.Int64(ee) * fx.Int64(4)
+                )
+                c = fx.Int32(
+                    fx.atomic_xchg(gp, fx.Int32(0), syncscope=fx.rocdl.SyncScope.Agent)
+                )
                 c = (e < fx.Int32(E)).select(c, fx.Int32(0))
                 nb = (c + fx.Int32(BM - 1)) // fx.Int32(BM)
                 cs.append(c)
                 nbs.append(nb)
                 tot = tot + nb if k else nb
-            buf = [lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32(1024 * 4)),
-                   lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 256) * 4))]
+            buf = [
+                lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32(1024 * 4)),
+                lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 256) * 4)),
+            ]
             buf[0][tx] = tot
             gpu.barrier()
             v = tot
@@ -813,9 +1213,21 @@ def compile_sort(E, K, BM):
             if tx == fx.Int32(0):
                 global_typed_ptr(arg_cnt, T.i32)[E] = fx.Int32(0)
 
-    @flyc.kernel(name=f"fused_moe_onestage_mxfp8_sort_scatter_e{E}", known_block_size=[256, 1, 1])
-    def kscatter(arg_ids: fx.Int64, arg_w: fx.Int64, arg_rank: fx.Int64, arg_offs: fx.Int64, arg_sids: fx.Int64,
-                 arg_sw: fx.Int64, arg_sexp: fx.Int64, i32_n: fx.Int32, i32_m: fx.Int32, i32_g: fx.Int32):
+    @flyc.kernel(
+        name=f"fused_moe_onestage_mxfp8_sort_scatter_e{E}", known_block_size=[256, 1, 1]
+    )
+    def kscatter(
+        arg_ids: fx.Int64,
+        arg_w: fx.Int64,
+        arg_rank: fx.Int64,
+        arg_offs: fx.Int64,
+        arg_sids: fx.Int64,
+        arg_sw: fx.Int64,
+        arg_sexp: fx.Int64,
+        i32_n: fx.Int32,
+        i32_m: fx.Int32,
+        i32_g: fx.Int32,
+    ):
         tx = fx.Int32(gpu.thread_id("x"))
         bx = fx.Int32(gpu.block_id("x"))
         if bx < i32_g:
@@ -838,7 +1250,8 @@ def compile_sort(E, K, BM):
                 c = fx.Int32(offs[e + fx.Int32(E)])
                 nb = (c + fx.Int32(BM - 1)) // fx.Int32(BM)
                 rem = c % fx.Int32(BM)
-                if rem != fx.Int32(0):
+                # nested: both are runtime values, and `and` on them would not branch in the IR
+                if rem != fx.Int32(0):  # noqa: SIM102
                     if s >= rem:
                         pos = (o + nb - fx.Int32(1)) * fx.Int32(BM) + s
                         global_typed_ptr(arg_sids, T.i32)[pos] = i32_m
@@ -849,14 +1262,52 @@ def compile_sort(E, K, BM):
                         sexp[o + s + fx.Int32(i) * fx.Int32(BM)] = e
 
     @flyc.jit
-    def run(arg_ids: fx.Int64, arg_w: fx.Int64, arg_rank: fx.Int64, arg_cnt: fx.Int64, arg_offs: fx.Int64,
-            arg_sids: fx.Int64, arg_sw: fx.Int64, arg_sexp: fx.Int64, arg_cumsum: fx.Int64, arg_out: fx.Int64,
-            i32_n: fx.Int32, i32_m: fx.Int32, i32_u: fx.Int32, i32_nz: fx.Int32, i32_g1: fx.Int32,
-            i32_g3: fx.Int32, i32_g3b: fx.Int32, stream: fx.Stream):
-        kcount(arg_ids, arg_rank, arg_cnt, i32_n, arg_out, i32_u, i32_nz, i32_g1, arg_offs, arg_cumsum).launch(
-            grid=(fx.Int64(i32_g1), 1, 1), block=(256, 1, 1), stream=stream)
-        kscatter(arg_ids, arg_w, arg_rank, arg_offs, arg_sids, arg_sw, arg_sexp, i32_n, i32_m, i32_g3).launch(
-            grid=(fx.Int64(i32_g3 + i32_g3b), 1, 1), block=(256, 1, 1), stream=stream)
+    def run(
+        arg_ids: fx.Int64,
+        arg_w: fx.Int64,
+        arg_rank: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_offs: fx.Int64,
+        arg_sids: fx.Int64,
+        arg_sw: fx.Int64,
+        arg_sexp: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_out: fx.Int64,
+        i32_n: fx.Int32,
+        i32_m: fx.Int32,
+        i32_u: fx.Int32,
+        i32_nz: fx.Int32,
+        i32_g1: fx.Int32,
+        i32_g3: fx.Int32,
+        i32_g3b: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kcount(
+            arg_ids,
+            arg_rank,
+            arg_cnt,
+            i32_n,
+            arg_out,
+            i32_u,
+            i32_nz,
+            i32_g1,
+            arg_offs,
+            arg_cumsum,
+        ).launch(grid=(fx.Int64(i32_g1), 1, 1), block=(256, 1, 1), stream=stream)
+        kscatter(
+            arg_ids,
+            arg_w,
+            arg_rank,
+            arg_offs,
+            arg_sids,
+            arg_sw,
+            arg_sexp,
+            i32_n,
+            i32_m,
+            i32_g3,
+        ).launch(
+            grid=(fx.Int64(i32_g3 + i32_g3b), 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     return run
 
@@ -865,7 +1316,8 @@ def compile_sort(E, K, BM):
 def compile_sort1(E, K, BM, D=256):
     """The whole routing sort in one launch, for a grid that is co-resident (<= 512 workgroups): count, an
     arrival ticket whose last workgroup scans, a device-wide wait on an epoch flag, then each workgroup scatters
-    its own routes (no rank array). Cross-workgroup values go through device-scope atomics only."""
+    its own routes (no rank array). Cross-workgroup values go through device-scope atomics only.
+    """
     assert E <= 1024
     EPT = (E + 255) // 256
     AG = fx.rocdl.SyncScope.Agent
@@ -877,12 +1329,34 @@ def compile_sort1(E, K, BM, D=256):
     def gp(arg, idx):
         return global_typed_ptr(arg, T.i32, byte_offset=fx.Int64(idx) * fx.Int64(4))
 
-    @flyc.kernel(name=f"fused_moe_onestage_mxfp8_sort1_e{E}", known_block_size=[256, 1, 1])
-    def ksort(arg_ids: fx.Int64, arg_w: fx.Int64, arg_cnt: fx.Int64, arg_offs: fx.Int64, arg_sids: fx.Int64,
-              arg_sw: fx.Int64, arg_sexp: fx.Int64, arg_cumsum: fx.Int64, arg_out: fx.Int64, i32_n: fx.Int32,
-              i32_m: fx.Int32, i32_u: fx.Int32, i32_nz: fx.Int32, i32_nwg: fx.Int32, i32_np: fx.Int32,
-              i32_epoch: fx.Int32, arg_x: fx.Int64, arg_xq: fx.Int64, i32_nxb: fx.Int32, i32_nxq: fx.Int32):
-        lds_i32 = fx.Int32(fx.ptrtoint(fx.SharedAllocator().allocate(CountLds).peek().raw.ptr))
+    @flyc.kernel(
+        name=f"fused_moe_onestage_mxfp8_sort1_e{E}", known_block_size=[256, 1, 1]
+    )
+    def ksort(
+        arg_ids: fx.Int64,
+        arg_w: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_offs: fx.Int64,
+        arg_sids: fx.Int64,
+        arg_sw: fx.Int64,
+        arg_sexp: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_out: fx.Int64,
+        i32_n: fx.Int32,
+        i32_m: fx.Int32,
+        i32_u: fx.Int32,
+        i32_nz: fx.Int32,
+        i32_nwg: fx.Int32,
+        i32_np: fx.Int32,
+        i32_epoch: fx.Int32,
+        arg_x: fx.Int64,
+        arg_xq: fx.Int64,
+        i32_nxb: fx.Int32,
+        i32_nxq: fx.Int32,
+    ):
+        lds_i32 = fx.Int32(
+            fx.ptrtoint(fx.SharedAllocator().allocate(CountLds).peek().raw.ptr)
+        )
         tx = fx.Int32(gpu.thread_id("x"))
         bx = fx.Int32(gpu.block_id("x"))
         hist = lds_typed_ptr(lds_i32, T.i32)
@@ -906,19 +1380,28 @@ def compile_sort1(E, K, BM, D=256):
         for k in range_constexpr(SORT_R):
             inc = (js[k] < i32_n).select(fx.Int32(1), fx.Int32(0))
             p = lds_typed_ptr(lds_i32, T.i32, byte_offset=es[k] * fx.Int32(4))
-            lrs.append(fx.Int32(fx.atomic_add(p, inc, syncscope=fx.rocdl.SyncScope.Workgroup)))
+            lrs.append(
+                fx.Int32(fx.atomic_add(p, inc, syncscope=fx.rocdl.SyncScope.Workgroup))
+            )
         z4 = fx.full(4, 0, fx.Int32)
         for k in range(i32_nz):
             u = (fx.Int32(k) * i32_nwg + bx) * fx.Int32(256) + tx
             if u < i32_u:
-                fx.ptr_store(Vec(z4), global_typed_ptr(arg_out, T.i32, align=16, byte_offset=fx.Int64(u) * fx.Int64(16)))
+                fx.ptr_store(
+                    Vec(z4),
+                    global_typed_ptr(
+                        arg_out, T.i32, align=16, byte_offset=fx.Int64(u) * fx.Int64(16)
+                    ),
+                )
         gpu.barrier()
         for k in range_constexpr((E + 255) // 256):
             idx = tx + fx.Int32(k * 256)
             if idx < fx.Int32(E):
                 c = fx.Int32(hist[idx])
                 if c > fx.Int32(0):
-                    hist[idx] = fx.Int32(fx.atomic_add(gp(arg_cnt, idx), c, syncscope=AG))
+                    hist[idx] = fx.Int32(
+                        fx.atomic_add(gp(arg_cnt, idx), c, syncscope=AG)
+                    )
         gpu.barrier()
         flag = lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 512) * 4))
         if tx == fx.Int32(0):
@@ -940,8 +1423,10 @@ def compile_sort1(E, K, BM, D=256):
                 cs.append(c)
                 nbs.append(nb)
                 tot = tot + nb if k else nb
-            buf = [lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32(1024 * 4)),
-                   lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 256) * 4))]
+            buf = [
+                lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32(1024 * 4)),
+                lds_typed_ptr(lds_i32, T.i32, byte_offset=fx.Int32((1024 + 256) * 4)),
+            ]
             buf[0][tx] = tot
             gpu.barrier()
             v = tot
@@ -967,26 +1452,55 @@ def compile_sort1(E, K, BM, D=256):
                 fx.atomic_xchg(gp(arg_cnt, E), fx.Int32(0), syncscope=AG)
                 fx.atomic_add(gp(arg_cnt, E + 1), fx.Int32(1), syncscope=AG)
         # X rows -> MXFP6 slots for the expert kernel (compile_xquant's work), while the last workgroup scans
-        xb = ptr_buf_tensor(arg_x, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(i32_nxb) * fx.Int64(64))
-        q4 = ptr_buf_tensor(arg_xq, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(i32_nxb) * fx.Int64(32))
+        xb = ptr_buf_tensor(
+            arg_x,
+            fx.Int32,
+            unit_elems=4,
+            num_records_bytes=fx.Int64(i32_nxb) * fx.Int64(64),
+        )
+        q4 = ptr_buf_tensor(
+            arg_xq,
+            fx.Int32,
+            unit_elems=4,
+            num_records_bytes=fx.Int64(i32_nxb) * fx.Int64(32),
+        )
         for k in range(i32_nxq):
             cq = (fx.Int32(k) * i32_nwg + bx) * fx.Int32(256) + tx
             if cq < i32_nxb:
-                xwords, xex = _xq_block([buf_copy_load(xb, cq * fx.Int32(4) + fx.Int32(j), fx.Int32, 4)
-                                         for j in range_constexpr(4)])
-                buf_copy_store(q4, cq * fx.Int32(2), Vec.from_elements(xwords[0:4], fx.Int32), fx.Int32, 4)
-                buf_copy_store(q4, cq * fx.Int32(2) + fx.Int32(1),
-                               Vec.from_elements(xwords[4:6] + [xex, fx.Int32(0)], fx.Int32), fx.Int32, 4)
+                xwords, xex = _xq_block(
+                    [
+                        buf_copy_load(xb, cq * fx.Int32(4) + fx.Int32(j), fx.Int32, 4)
+                        for j in range_constexpr(4)
+                    ]
+                )
+                buf_copy_store(
+                    q4,
+                    cq * fx.Int32(2),
+                    Vec.from_elements(xwords[0:4], fx.Int32),
+                    fx.Int32,
+                    4,
+                )
+                buf_copy_store(
+                    q4,
+                    cq * fx.Int32(2) + fx.Int32(1),
+                    Vec.from_elements(xwords[4:6] + [xex, fx.Int32(0)], fx.Int32),
+                    fx.Int32,
+                    4,
+                )
         if tx == fx.Int32(0):
             f0r = fx.Int32(flag[1])
             fv = f0r
             while fv == f0r:
-                fv = fx.Int32(fx.atomic_add(gp(arg_cnt, E + 1), fx.Int32(0), syncscope=AG))
+                fv = fx.Int32(
+                    fx.atomic_add(gp(arg_cnt, E + 1), fx.Int32(0), syncscope=AG)
+                )
         gpu.barrier()
         # scatter this workgroup's routes
         os_ = []
         for k in range_constexpr(SORT_R):
-            os_.append(fx.Int32(fx.atomic_add(gp(arg_offs, es[k]), fx.Int32(0), syncscope=AG)))
+            os_.append(
+                fx.Int32(fx.atomic_add(gp(arg_offs, es[k]), fx.Int32(0), syncscope=AG))
+            )
         sids = global_typed_ptr(arg_sids, T.i32)
         sw = global_typed_ptr(arg_sw, T.f32)
         for k in range_constexpr(SORT_R):
@@ -1001,10 +1515,15 @@ def compile_sort1(E, K, BM, D=256):
             s = t % fx.Int32(BM)
             if e < fx.Int32(E):
                 o = fx.Int32(fx.atomic_add(gp(arg_offs, e), fx.Int32(0), syncscope=AG))
-                c = fx.Int32(fx.atomic_add(gp(arg_offs, e + fx.Int32(E)), fx.Int32(0), syncscope=AG))
+                c = fx.Int32(
+                    fx.atomic_add(
+                        gp(arg_offs, e + fx.Int32(E)), fx.Int32(0), syncscope=AG
+                    )
+                )
                 nb = (c + fx.Int32(BM - 1)) // fx.Int32(BM)
                 rem = c % fx.Int32(BM)
-                if rem != fx.Int32(0):
+                # nested: both are runtime values, and `and` on them would not branch in the IR
+                if rem != fx.Int32(0):  # noqa: SIM102
                     if s >= rem:
                         pos = (o + nb - fx.Int32(1)) * fx.Int32(BM) + s
                         sids[pos] = i32_m
@@ -1015,14 +1534,51 @@ def compile_sort1(E, K, BM, D=256):
                         sexp[o + s + fx.Int32(i) * fx.Int32(BM)] = e
 
     @flyc.jit
-    def run(arg_ids: fx.Int64, arg_w: fx.Int64, arg_cnt: fx.Int64, arg_offs: fx.Int64, arg_sids: fx.Int64,
-            arg_sw: fx.Int64, arg_sexp: fx.Int64, arg_cumsum: fx.Int64, arg_out: fx.Int64, i32_n: fx.Int32,
-            i32_m: fx.Int32, i32_u: fx.Int32, i32_nz: fx.Int32, i32_nwg: fx.Int32, i32_np: fx.Int32,
-            i32_epoch: fx.Int32, arg_x: fx.Int64, arg_xq: fx.Int64, i32_nxb: fx.Int32, i32_nxq: fx.Int32,
-            stream: fx.Stream):
-        ksort(arg_ids, arg_w, arg_cnt, arg_offs, arg_sids, arg_sw, arg_sexp, arg_cumsum, arg_out, i32_n, i32_m,
-              i32_u, i32_nz, i32_nwg, i32_np, i32_epoch, arg_x, arg_xq, i32_nxb, i32_nxq).launch(grid=(fx.Int64(i32_nwg), 1, 1), block=(256, 1, 1),
-                                                                  stream=stream)
+    def run(
+        arg_ids: fx.Int64,
+        arg_w: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_offs: fx.Int64,
+        arg_sids: fx.Int64,
+        arg_sw: fx.Int64,
+        arg_sexp: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_out: fx.Int64,
+        i32_n: fx.Int32,
+        i32_m: fx.Int32,
+        i32_u: fx.Int32,
+        i32_nz: fx.Int32,
+        i32_nwg: fx.Int32,
+        i32_np: fx.Int32,
+        i32_epoch: fx.Int32,
+        arg_x: fx.Int64,
+        arg_xq: fx.Int64,
+        i32_nxb: fx.Int32,
+        i32_nxq: fx.Int32,
+        stream: fx.Stream,
+    ):
+        ksort(
+            arg_ids,
+            arg_w,
+            arg_cnt,
+            arg_offs,
+            arg_sids,
+            arg_sw,
+            arg_sexp,
+            arg_cumsum,
+            arg_out,
+            i32_n,
+            i32_m,
+            i32_u,
+            i32_nz,
+            i32_nwg,
+            i32_np,
+            i32_epoch,
+            arg_x,
+            arg_xq,
+            i32_nxb,
+            i32_nxq,
+        ).launch(grid=(fx.Int64(i32_nwg), 1, 1), block=(256, 1, 1), stream=stream)
 
     return run
 
@@ -1042,7 +1598,10 @@ def sort_routes(topk_ids, topk_weight, E, BM, out, rows=None, xq=None):
     N = M * K
     key = (dev, E)
     if key not in _SORT_WS:
-        _SORT_WS[key] = [torch.zeros(E + 2, dtype=torch.int32, device=dev), 0]  # counts, ticket, epoch flag
+        _SORT_WS[key] = [
+            torch.zeros(E + 2, dtype=torch.int32, device=dev),
+            0,
+        ]  # counts, ticket, epoch flag
     ws_ = _SORT_WS[key]
     cnt = ws_[0]
     nblk = N // BM + E + 1
@@ -1061,18 +1620,55 @@ def sort_routes(topk_ids, topk_weight, E, BM, out, rows=None, xq=None):
         Mx, Dx = rows.shape
         nxb = Mx * (Dx // 32)
         nxq = (nxb + g1 * 256 - 1) // (g1 * 256)
-        _run_compiled(compile_sort1(E, K, BM, Dx), ids.data_ptr(), w.data_ptr(), cnt.data_ptr(), offs.data_ptr(),
-                      sids.data_ptr(), sw.data_ptr(), sexp.data_ptr(), cumsum.data_ptr(), out.data_ptr(), int(N),
-                      int(M), int(u), int(nz), int(g1), int(npad), int(ws_[1]), rows.data_ptr(), xq.data_ptr(),
-                      int(nxb), int(nxq), torch.cuda.current_stream())
+        _run_compiled(
+            compile_sort1(E, K, BM, Dx),
+            ids.data_ptr(),
+            w.data_ptr(),
+            cnt.data_ptr(),
+            offs.data_ptr(),
+            sids.data_ptr(),
+            sw.data_ptr(),
+            sexp.data_ptr(),
+            cumsum.data_ptr(),
+            out.data_ptr(),
+            int(N),
+            int(M),
+            int(u),
+            int(nz),
+            int(g1),
+            int(npad),
+            int(ws_[1]),
+            rows.data_ptr(),
+            xq.data_ptr(),
+            int(nxb),
+            int(nxq),
+            torch.cuda.current_stream(),
+        )
         return sids, sw, sexp, cumsum, True
     rank = torch.empty(N, dtype=i32, device=dev)
     g3 = (N + 255) // 256
     g3b = (E * BM + 255) // 256
-    _run_compiled(compile_sort(E, K, BM), ids.data_ptr(), w.data_ptr(), rank.data_ptr(), cnt.data_ptr(),
-                  offs.data_ptr(), sids.data_ptr(), sw.data_ptr(), sexp.data_ptr(), cumsum.data_ptr(),
-                  out.data_ptr(), int(N), int(M), int(u), int(nz), int(g1), int(g3), int(g3b),
-                  torch.cuda.current_stream())
+    _run_compiled(
+        compile_sort(E, K, BM),
+        ids.data_ptr(),
+        w.data_ptr(),
+        rank.data_ptr(),
+        cnt.data_ptr(),
+        offs.data_ptr(),
+        sids.data_ptr(),
+        sw.data_ptr(),
+        sexp.data_ptr(),
+        cumsum.data_ptr(),
+        out.data_ptr(),
+        int(N),
+        int(M),
+        int(u),
+        int(nz),
+        int(g1),
+        int(g3),
+        int(g3b),
+        torch.cuda.current_stream(),
+    )
     return sids, sw, sexp, cumsum, False
 
 
@@ -1083,8 +1679,24 @@ def precompile(M, E, D, INTER):
     old = os.environ.get("COMPILE_ONLY")
     os.environ["COMPILE_ONLY"] = "1"
     try:
-        flyc.compile(compile_mx6(D=D, INTER=INTER, NE=E, **CONFIG), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, int(M), 8, 7.0, 0,
-                     fx.Stream(None))
+        flyc.compile(
+            compile_mx6(D=D, INTER=INTER, NE=E, **CONFIG),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            int(M),
+            8,
+            7.0,
+            0,
+            fx.Stream(None),
+        )
     finally:
         if old is None:
             os.environ.pop("COMPILE_ONLY", None)
@@ -1092,11 +1704,18 @@ def precompile(M, E, D, INTER):
             os.environ["COMPILE_ONLY"] = old
 
 
-def moe(rows: torch.Tensor, prepared, topk_weight: torch.Tensor, topk_ids: torch.Tensor, out: torch.Tensor,
-        swiglu_limit: float = 7.0) -> None:
+def moe(
+    rows: torch.Tensor,
+    prepared,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor,
+    swiglu_limit: float = 7.0,
+) -> None:
     """rows [M, D] bf16; prepared = prepare(...); topk [M, K] (flattened head*expert ids). out [M, D] bf16."""
-    from aiter.fused_moe import moe_sorting
     from flydsl.runtime.device import get_rocm_arch  # noqa: F401
+
+    from aiter.fused_moe import moe_sorting
 
     w1q, w1s, w2q, w2s = prepared
     M, D = rows.shape
@@ -1108,19 +1727,45 @@ def moe(rows: torch.Tensor, prepared, topk_weight: torch.Tensor, topk_ids: torch
     # The sort's count / scan gives each of its 256 threads E / 256 experts: run it over E rounded up to a
     # multiple of 256 (the extra experts get no routes, hence no blocks; the GEMM kernel never reads their weights).
     E_sort = -(-E // 256) * 256
-    if E_sort <= 1024 and out.is_contiguous() and (out.numel() * out.element_size()) % 16 == 0:
-        sorted_ids, sorted_weights, sorted_experts, cumsum, xq_done = sort_routes(topk_ids, topk_weight, E_sort,
-                                                                                  CONFIG["BM"], out, rows, xq)
+    if (
+        E_sort <= 1024
+        and out.is_contiguous()
+        and (out.numel() * out.element_size()) % 16 == 0
+    ):
+        sorted_ids, sorted_weights, sorted_experts, cumsum, xq_done = sort_routes(
+            topk_ids, topk_weight, E_sort, CONFIG["BM"], out, rows, xq
+        )
     else:
         sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
-            topk_ids, topk_weight, E, D, rows.dtype, CONFIG["BM"], output=out)  # the sort kernel zeroes out
+            topk_ids, topk_weight, E, D, rows.dtype, CONFIG["BM"], output=out
+        )  # the sort kernel zeroes out
     grid = int(sorted_experts.numel())
     if not xq_done:
         nblk = M * (D // 32)
-        _run_compiled(compile_xquant(D), rows.data_ptr(), xq.data_ptr(), int(nblk), int((nblk + 255) // 256),
-                      torch.cuda.current_stream())
+        _run_compiled(
+            compile_xquant(D),
+            rows.data_ptr(),
+            xq.data_ptr(),
+            int(nblk),
+            int((nblk + 255) // 256),
+            torch.cuda.current_stream(),
+        )
     launch = compile_mx6(D=D, INTER=INTER, NE=E, **CONFIG)
-    _run_compiled(launch, xq.data_ptr(), 0, w1q.data_ptr(), w1s.data_ptr(), w2q.data_ptr(),
-                  w2s.data_ptr(), sorted_experts.data_ptr(), cumsum.data_ptr(), sorted_ids.data_ptr(),
-                  sorted_weights.data_ptr(), int(M), grid, float(swiglu_limit), out.data_ptr(),
-                  torch.cuda.current_stream())
+    _run_compiled(
+        launch,
+        xq.data_ptr(),
+        0,
+        w1q.data_ptr(),
+        w1s.data_ptr(),
+        w2q.data_ptr(),
+        w2s.data_ptr(),
+        sorted_experts.data_ptr(),
+        cumsum.data_ptr(),
+        sorted_ids.data_ptr(),
+        sorted_weights.data_ptr(),
+        int(M),
+        grid,
+        float(swiglu_limit),
+        out.data_ptr(),
+        torch.cuda.current_stream(),
+    )
