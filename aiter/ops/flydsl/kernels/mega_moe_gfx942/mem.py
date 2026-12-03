@@ -108,11 +108,3 @@ def raw_store(value, rsrc, voffset, soffset=0, aux=0):
 
 def _load_i32(rsrc, voffset):
     return fx.Int32(raw_load(T.i32, rsrc, voffset))
-
-
-def _buffer_i32_scalar_read(tiles1, idx, atom):
-    """i32 at element ``idx`` of a ``_global_i32_buffer_tiles(..., 1)`` view through the
-    BufferCopy atom (buffer_load_dword, range-checked by the resource)."""
-    r = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
-    fx.copy(atom, fx.slice(tiles1, (None, idx)), r)
-    return fx.Int32(fx.Vector(fx.memref_load_vec(r))[0])

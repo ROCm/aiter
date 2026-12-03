@@ -43,9 +43,9 @@ def _frag(v_i32, elem, n):
 
 
 @flyc.jit
-def _masked_lds_store(atom, reg, dst, ok):
+def _masked_store(dst, value, ok):
     if ok:
-        fx.copy(atom, reg, dst)
+        dst.store(value)
 
 
 def _make_core(
@@ -136,11 +136,9 @@ def _make_core(
     def read_w(buf, kt):
         """-> raw[key, g] = 4 x i32 (8 fp4 each), lut[key, g]."""
         raw, lut = {}, {}
-        packed = {
-            sk: fx.Int32(Vec(fx.memref_load_vec(r))[0]) for sk, r in buf["s"].items()
-        }
+        packed = {sk: fx.Int32(r.load()[0]) for sk, r in buf["s"].items()}
         for (k, g), r in buf["w"].items():
-            v4 = Vec(fx.memref_load_vec(r))
+            v4 = r.load()
             raw[k, g] = [fx.Int32(v4[j]) for j in range(4)]
             p = packed[skey_of[k]]
             kpack = (kt * fx.Int32(KG) + g) % 2  # 128-K chunk parity
@@ -156,8 +154,6 @@ def _make_core(
         fx.recast_iter(fx.Int32, lds_ptr), fx.make_layout(LDS_BYTES // 4, 1)
     )
     lds16 = fx.logical_divide(lds_flat, fx.make_layout(4, 1))
-    lds_w_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
-    lds_r2_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
     mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
 
     def swz(row, col16):
@@ -194,12 +190,11 @@ def _make_core(
         def store_a(slot):
             s16 = fx.Int32(slot) * (SLOT // 16)
             for i in range_constexpr(A_LOADS):
-                dst = fx.slice(lds16, (None, a_dst[i] + s16))
-                src = a_regs[i]
+                dst = lds16[None, a_dst[i] + s16]
                 if const_expr((i + 1) * NT <= R * CH):
-                    fx.copy(lds_w_atom, src, dst)
+                    dst.store(a_regs[i].load())
                 else:
-                    _masked_lds_store(lds_w_atom, src, dst, a_ok[i])
+                    _masked_store(dst, a_regs[i].load(), a_ok[i])
 
         def read_a2(mi, s, slot):
             """16 B = the A fragments of MFMA steps s, s+1 (s even): one
@@ -208,9 +203,7 @@ def _make_core(
             row = lane_mod_16 + mi * 16
             byte = (s // 4) * 128 + (s % 4) * 8 + lane_div_16 * 32
             off16 = row * CH + swz(row, byte // 16) + fx.Int32(slot) * (SLOT // 16)
-            r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-            fx.copy_atom_call(lds_r2_atom, fx.slice(lds16, (None, off16)), r)
-            return Vec(fx.memref_load_vec(r))
+            return Vec(lds16[None, off16].load())
 
         acc = {
             k: [
@@ -269,8 +262,8 @@ def _make_core(
 
         def flush_deferred():
             mfmas(
-                [Vec(fx.memref_load_vec(a_def[mi])) for mi in range_constexpr(MR)],
-                {k: Vec(fx.memref_load_vec(b_def[k])) for k in keys},
+                [a_def[mi].load() for mi in range_constexpr(MR)],
+                {k: b_def[k].load() for k in keys},
             )
 
         def tile_step(kt, u, p, more_w, store_next, load_next2):

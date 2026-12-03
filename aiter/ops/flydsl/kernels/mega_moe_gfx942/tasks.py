@@ -20,9 +20,8 @@ from .cvt import _abs_bits, _amax_floor, _channel_factor, _fp8x4_pack
 from .hw import CM_SC1
 from .kloop import _dispatch_rows, _make_core
 from .mem import (
-    _buffer_i32_scalar_read,
     _global_i32_at,
-    _global_i32_buffer_tiles,
+    _ld,
     _lds_f32_store_masked,
     _rsrc,
     buffer_store,
@@ -76,8 +75,7 @@ def _ratios(k, split, scale_src, G, R, srow_of, tx, raw=False):
     loaded = []
 
     def pre_a():
-        tiles = _global_i32_buffer_tiles(*scale_src(), 1)
-        atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
+        rsrc = _rsrc(*scale_src())
         for p in range_constexpr(-(-(R * G) // NT)):
             idx = tx + p * NT
             r = idx // G
@@ -89,8 +87,8 @@ def _ratios(k, split, scale_src, G, R, srow_of, tx, raw=False):
                 rr,
                 g,
                 ok,
-                _buffer_i32_scalar_read(tiles, srow + g, atom),
-                _buffer_i32_scalar_read(tiles, srow + fx.max(g - 1, fx.Int32(0)), atom),
+                fx.Int32(_ld(rsrc, srow + g)),
+                fx.Int32(_ld(rsrc, srow + fx.max(g - 1, fx.Int32(0)))),
             )
             if const_expr(split):
                 loaded.append(item)
@@ -207,8 +205,8 @@ def gemm1_task(
         ys = {}
         for mi in range_constexpr(MR):
             for c in range_constexpr(NC1):
-                g4 = Vec(fx.memref_load_vec(acc[0, c][mi]))
-                u4 = Vec(fx.memref_load_vec(acc[1, c][mi]))
+                g4 = acc[0, c][mi].load()
+                u4 = acc[1, c][mi].load()
                 gv = [fx.Float32(g4[v]) * (rsc[mi] * fac[0, c, v]) for v in range(4)]
                 uv = [fx.Float32(u4[v]) * (rsc[mi] * fac[1, c, v]) for v in range(4)]
                 if const_expr(k.LIMIT > 0):
