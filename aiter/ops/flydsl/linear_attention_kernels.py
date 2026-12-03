@@ -1075,28 +1075,50 @@ def flydsl_gdr_mtp_sglang(
     )
 
 
-# Swept on MI355X (Qwen3.8 TP1, batch 1-128, 1-5 tokens per sequence, KSPLIT
-# 2-16, BLOCK 64-512): KSPLIT=16 won every shape, and the widest VITER that
-# still leaves three blocks per CU was within 6% of the best config at each;
-# a narrower VITER only adds blocks that re-load q/k and redo their norms.
-_GDN_VARLEN_MIN_BLOCKS_PER_CU = 3
+# (KSPLIT, VITER) per draft length, as (rows per CU up to, KSPLIT, VITER) where a
+# row is one (sequence, v-head) pair. Measured on gfx950 with 256-lane blocks
+# for draft lengths 1, 2, 4 and 8; a length in between takes the next one up.
+# The winner is a function of rows per CU and draft length alone -- the same
+# coverage picks the same tile whether it comes from heads or from sequences.
+# A short grid wants the thinnest K slice (KSPLIT=16) to make blocks; past
+# about one row per CU the tile widens, and how far pays depends on how many
+# snapshots each block has to stream out.
+_GDN_VARLEN_GEOMETRY = {
+    1: ((0.25, 16, 1), (1, 16, 2), (2, 8, 4), (float("inf"), 8, 1)),
+    2: ((0.25, 16, 1), (1, 16, 2), (2, 8, 4), (float("inf"), 16, 2)),
+    4: ((0.25, 16, 1), (1, 8, 2), (4, 8, 4), (float("inf"), 8, 2)),
+    8: ((0.25, 16, 1), (1, 8, 2), (2, 8, 4), (float("inf"), 16, 4)),
+}
+# Streaming the snapshots past the cache pays at both ends: on a short grid
+# nothing else competes for it, and once the snapshots outgrow it (snapshot rows
+# per CU = rows per CU * draft length) caching them only evicts the state. In
+# between, the commit that reads them back soon after still finds them cached.
+_GDN_VARLEN_NT_MAX_ROWS_PER_CU = 0.5
+_GDN_VARLEN_NT_MAX_SNAPSHOT_ROWS_PER_CU = 2
+_GDN_VARLEN_NT_MIN_SNAPSHOT_ROWS_PER_CU = 32
 
 
-def _gdn_varlen_viter(n, num_v_heads, head_v_dim, ksplit, block):
-    """Widest v-iteration that keeps the grid at three blocks per CU.
+def _gdn_varlen_geometry(
+    n, tokens_per_seq, num_v_heads, head_v_dim, block, cache_states
+):
+    """(KSPLIT, VITER, non-temporal snapshots) for this launch.
 
-    A VITER that does not divide the head width is skipped rather than rounded,
+    A VITER that does not divide the head width is halved rather than rounded,
     since the kernel would refuse it.
     """
-    vlanes = block // ksplit
-    min_blocks = _GDN_VARLEN_MIN_BLOCKS_PER_CU * get_num_sms()
-    for viter in (4, 2):
-        vtile = vlanes * viter
-        if head_v_dim % vtile:
-            continue
-        if n * num_v_heads * (head_v_dim // vtile) >= min_blocks:
-            return viter
-    return 1
+    draft = max(1, tokens_per_seq)
+    rows_per_cu = n * num_v_heads / get_num_sms()
+    ladder = _GDN_VARLEN_GEOMETRY[min(k for k in (1, 2, 4, 8) if k >= min(draft, 8))]
+    ksplit, viter = next((ks, vi) for lim, ks, vi in ladder if rows_per_cu <= lim)
+    while viter > 1 and head_v_dim % (block // ksplit * viter):
+        viter //= 2
+    snapshot_rows = rows_per_cu * draft
+    nontemporal = cache_states and (
+        rows_per_cu <= _GDN_VARLEN_NT_MAX_ROWS_PER_CU
+        or snapshot_rows <= _GDN_VARLEN_NT_MAX_SNAPSHOT_ROWS_PER_CU
+        or snapshot_rows >= _GDN_VARLEN_NT_MIN_SNAPSHOT_ROWS_PER_CU
+    )
+    return ksplit, viter, nontemporal
 
 
 def flydsl_gdn_decode_varlen(
@@ -1117,9 +1139,10 @@ def flydsl_gdn_decode_varlen(
     disable_state_update: bool = False,
     intermediate_states: torch.Tensor | None = None,
     intermediate_state_indices: torch.Tensor | None = None,
-    ksplit: int = 16,
+    ksplit: int | None = None,
     block: int = 256,
     viter: int | None = None,
+    nontemporal_cache: bool | None = None,
     validate_data: bool = False,
 ) -> torch.Tensor:
     """Gated Delta Net decode recurrence over a packed (varlen) batch.
@@ -1134,6 +1157,9 @@ def flydsl_gdn_decode_varlen(
     equal ``[0, T/n, 2T/n, ..., T]``. Only ``T % n`` is checked by default;
     ``validate_data=True`` also checks the offsets themselves (a host sync, so
     not graph safe).
+
+    ``ksplit``, ``viter`` and ``nontemporal_cache`` (streaming snapshot stores)
+    are picked per launch by :func:`_gdn_varlen_geometry` when left as None.
 
     Returns ``out`` shaped ``[1, T, num_v_heads, head_v_dim]``.
     """
@@ -1259,6 +1285,15 @@ def flydsl_gdn_decode_varlen(
         intermediate_state_indices if cache_states else state_indices,
     )
 
+    auto_ksplit, auto_viter, auto_nt = _gdn_varlen_geometry(
+        n, tokens_per_seq, HV, V, block, cache_states
+    )
+    ksplit = auto_ksplit if ksplit is None else int(ksplit)
+    viter = auto_viter if viter is None else int(viter)
+    nontemporal_cache = cache_states and (
+        auto_nt if nontemporal_cache is None else bool(nontemporal_cache)
+    )
+
     # The jit compiles on first call, not on build, so the hint has to still be
     # in scope at the launch.
     fastmath = CompilationContext.compile_hints({"fastmath": "fast"})
@@ -1284,11 +1319,8 @@ def flydsl_gdn_decode_varlen(
             str(b.dtype),
             ksplit,
             block,
-            (
-                _gdn_varlen_viter(n, HV, V, ksplit, block)
-                if viter is None
-                else int(viter)
-            ),
+            viter,
+            nontemporal_cache,
         )
         # The factory key fixes the geometry; the operand dtypes it leaves open
         # (A_log, dt_bias, the index tensors) pick the compiled specialization.
