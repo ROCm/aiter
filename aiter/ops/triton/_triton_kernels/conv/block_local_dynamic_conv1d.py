@@ -8,7 +8,13 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _block_local_dynamic_conv1d_kernel_repr = make_kernel_repr(
     "_block_local_dynamic_conv1d_kernel",
-    ["BLOCK_SIZE"],
+    [
+        "BLOCK_SIZE",
+        "num_warps",
+        "channels",
+        "row_block_size",
+        "group_size",
+    ],
 )
 
 
