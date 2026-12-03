@@ -2872,16 +2872,20 @@ def test_fp8_activation_separated_layout_dispatch():
     fp8-activation stage-1 kernels read the gate/up-interleaved preshuffle only, and
     returned garbage for these weights (cosine 0.005 against the reference at
     Qwen3-30B-A3B's TP2 shapes, both weight formats). Without a FlyDSL kernel they go
-    to CK2stages, as untagged weights do."""
+    to CK2stages, as untagged weights do, also where a tuned row names a FlyDSL
+    "_gui" kernel."""
     if get_gfx() != "gfx950":
         aiter.logger.info(
             "skip fp8-activation separated-layout dispatch test on %s", get_gfx()
         )
         return
-    # Qwen3-30B-A3B's TP2 MoE has no tuned rows.
+    # Qwen3-30B-A3B's TP2 MoE has no tuned rows; Kimi-K2's (MXFP4) and GLM-5's (MXFP8)
+    # have tuned "_gui" rows (model_configs/), which carry no gate_mode.
     cases = (
         (dtypes.fp4x2, (2048, 384, 128, 8)),
+        (dtypes.fp4x2, (7168, 256, 384, 8)),
         (dtypes.fp8, (2048, 384, 128, 8)),
+        (dtypes.fp8, (6144, 512, 257, 9)),
     )
     layouts = ((GateMode.INTERLEAVE, True), (GateMode.SEPARATED, False))
     for (

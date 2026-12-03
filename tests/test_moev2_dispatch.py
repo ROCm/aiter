@@ -2105,23 +2105,30 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     assert res.plan.structure()[0][2] == "ck.gemm1"
     res = resolve(_a8w4_problem(ActivationType.Swiglu))
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
-    # Tuned FlyDSL rows: a stage 1 quantizing to fp8, a layout GEMM2.
+    # Tuned FlyDSL rows: a stage 1 quantizing to fp8, a layout GEMM2. Their "_gui"
+    # stage 1 reads interleaved gate/up only, so legacy discards them for separated
+    # gate and up, tagged or not.
     row = {
         "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8",
         "kernelName2": "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic_bnt2",
         "block_m": 32,
         "ksplit": 0,
     }
-    res = resolve(_a8w4_problem(), row)
+    res = resolve(_a8w4_problem(**interleaved), row)
     assert res.plan.structure()[0][2] == "flydsl.gemm1_q"
     assert res.metadata.fuse_quant == "fp8"
     layout = {
         **row,
         "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x256_reduce_nt_sbm32",
     }
-    res = resolve(_a8w4_problem(), layout)
+    res = resolve(_a8w4_problem(**interleaved), layout)
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
     assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
+    for separated in ({}, {"gate_up_interleave": False}):
+        res = resolve(_a8w4_problem(**separated), row)
+        assert res.plan.source != "tuned"
+        assert res.plan.structure()[0][2] == "ck.gemm1", separated
+        assert any("reads interleave gate/up weights" in m for _, m in res.logs)
     # Opus rows: the stage 2 launch from the row's sort block_m; legacy discards them for
     # weights not both preshuffled or with expert_mask.
     opus = {
@@ -2213,24 +2220,30 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
                 "ck.gemm2",
             ), layout
     # Tuned rows (GLM5, MiniMax-M3): a stage 1 quantizing to fp8 into a layout GEMM2 or
-    # a FlyDSL stage 2; the tuned rule adds no Swiglu bias with fp8 weights.
+    # a FlyDSL stage 2; the tuned rule adds no Swiglu bias with fp8 weights. Like the
+    # heuristic, their "_gui" stage 1 takes interleaved gate/up only.
+    interleaved = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
     row = {
         "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w4_gui_kw2_fp8",
         "kernelName2": "flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32",
         "block_m": 32,
         "ksplit": 0,
     }
-    res = resolve(_mxfp8_problem(ActivationType.Swiglu), row)
+    res = resolve(_mxfp8_problem(ActivationType.Swiglu, **interleaved), row)
     assert res.plan.source == "tuned"
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
     assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
     assert not res.metadata.has_bias and not res.metadata.stage2_has_bias
+    for separated in ({}, {"gate_up_interleave": False}):
+        res = resolve(_mxfp8_problem(ActivationType.Swiglu, **separated), row)
+        assert res.plan.source != "tuned", separated
+        assert any("reads interleave gate/up weights" in m for _, m in res.logs)
     row = {
         **row,
         "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w2_gui_fp8",
         "kernelName2": "flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_bnt2",
     }
-    res = resolve(_mxfp8_problem(ActivationType.Swiglu), row)
+    res = resolve(_mxfp8_problem(ActivationType.Swiglu, **interleaved), row)
     assert res.plan.structure()[0][2:] == ("flydsl.gemm1_q", "flydsl.gemm2")
     assert res.metadata.fuse_quant == "fp8"
     assert not res.metadata.has_bias and not res.metadata.stage2_has_bias
