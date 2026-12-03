@@ -2040,10 +2040,16 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.keywords["split_k"] == 1
     res = _a16w4_resolve(monkeypatch, relu2(arch="gfx942"))
     assert "CK 2-stage a16w4 is not ported" in res.declined
-    # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover this,
-    # and cktile_split_k does not exclude Relu2, so an unguarded ranking table would
-    # route it into a CK-Tile split-K plan that has no gate-only Relu2 instance.
-    # Legacy raises for this instead; v2 must decline back to it the same way.
+    # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover
+    # this. Without `cktile_split_k`'s own Relu2 exclusion, a shape whose default
+    # split-K is above 1 falls through to it regardless (it only excludes fp4x2
+    # Swiglu), and gets handed a CK-Tile split-K plan that has no gate-only Relu2
+    # instance. Legacy raises for this instead. Force the split-K above 1 so the
+    # test does not depend on `default_ksplit`'s own heuristic picking one for
+    # this shape.
+    from aiter.moev2.segments import ck_tile as ck_tile_mod
+
+    monkeypatch.setattr(ck_tile_mod, "default_ksplit", lambda *a, **k: 14)
     res = _a16w4_resolve(monkeypatch, relu2(opus_weights_shuffled=False))
     assert res.metadata is None
     assert res.declined is not None
