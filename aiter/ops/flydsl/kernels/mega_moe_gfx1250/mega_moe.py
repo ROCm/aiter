@@ -360,6 +360,9 @@ class MegaMoEGfx1250:
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
+        res = self._moev2(dict(locals()))
+        if res is not None:
+            return res
         if combine_wire is not None:
             if combine_quant is not None:
                 raise ValueError("pass combine_wire or combine_quant, not both")
@@ -440,6 +443,20 @@ class MegaMoEGfx1250:
         )
 
     __call__ = forward
+
+    def _moev2(self, args):
+        """The output of the moev2 path that claims this forward (`args`: its
+        arguments by name), or None to run here."""
+        from aiter.moev2 import paths as moev2_paths
+
+        if not moev2_paths.any_active("mega_gfx1250"):
+            return None
+        call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}
+        v2_path = moev2_paths.route_to_v2(call, "mega_gfx1250")
+        if v2_path is None:
+            return None
+        res = v2_path.run(call)
+        return None if res is moev2_paths.DECLINED else res
 
     def _check_inputs(
         self,

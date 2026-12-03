@@ -121,8 +121,9 @@ ENTRY_FUNCTIONS = {
 
 # The other `paths.ENTRIES`, decided afresh on every call: a `comm_fused` call passes
 # the `_fused_moe_impl` arguments as one `moe_args` value, which no class projects; a
+# `mega_gfx1250` call passes its instance, whose recv views its path's claim reads; a
 # `mega_tp` call passes its instance, and its path claims by device alone.
-UNCACHED_ENTRIES = frozenset({"comm_fused", "mega_tp"})
+UNCACHED_ENTRIES = frozenset({"comm_fused", "mega_gfx1250", "mega_tp"})
 
 # Where `route_to_v2` leaves `(mode, signature, Entry)` in the call for
 # `LocalDispatch.run`; the signature and the entry are None where the call is not cached.

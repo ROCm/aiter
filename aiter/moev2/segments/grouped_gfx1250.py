@@ -6,8 +6,11 @@ the gather-reduce), legacy's `grouped_gemm_gfx1250_a8w4`.
 It runs interleaved (GUGU) g1u1 MXFP4 weights with fp4 or fp8 activations. Its tile
 table (`tuned_grouped_fmoe.csv`, `AITER_CONFIG_GROUPED_FMOE`) and the `AITER_TDM_*`
 tile overrides are read inside the launch, as in legacy; no `tuned_fmoe.csv` row names
-it. Output: the routed result (`routed_out`). The `p2p_scatter` output that feeds the
-gfx1250 combine (`stage2_scatter`) is step 4.6b.
+it. `GROUPED`: the local call, output the routed result (`routed_out`). `GROUPED_P2P`:
+between the `MegaMoEGfx1250` dispatch and combine (`comm_gfx1250`), it reads the
+dispatched tokens and leaves its rows where the combine takes them: scattered into the
+peers' slots (`p2p_scatter`, the fused combine) or in this rank's staging rows
+(`routed_out`, mori's combine).
 """
 
 import functools
@@ -40,6 +43,16 @@ def _grouped():
     from aiter.ops.flydsl import grouped_moe_gfx1250
 
     return grouped_moe_gfx1250
+
+
+# The combine wires' formats (`MegaMoERecipe.combine_wires`): what GEMM2's epilogue packs
+# into the fused combine's slots.
+COMBINE_FORMATS = {"bf16": ScaleSpec(dtypes.bf16), "fp8": mxfp8(), "fp4": mxfp4()}
+# The dispatched rows' layouts (`BatchLayout` values).
+TOKEN_LAYOUTS = frozenset({"token_major", "expert_grouped"})
+# Where mori's combine takes the rows from: this rank's staging rows, one per received
+# token.
+STAGED = "comb_staging"
 
 
 def dispatch_context():
@@ -75,44 +88,65 @@ def arch_named() -> bool:
 
 class GroupedGfx1250(Segment):
     """No resolver dispatches it (no ranking entry or `tuned_fmoe.csv` row names it):
-    path `grouped_gfx1250` runs it where legacy's branch does, so it owns no kernel-name
-    family and `reach` is not checked."""
+    path `grouped_gfx1250` runs `GROUPED` where legacy's branch does, path
+    `mega_moe_gfx1250` runs `GROUPED_P2P` between the gfx1250 dispatch and combine. It
+    owns no kernel-name family and `reach` is not checked.
+
+    `p2p`: it covers SORT..GEMM2 (the combine reduces); its output follows the plan's
+    `combine` ("fused_scatter": `p2p_scatter` in the `combine_wire` format, which its
+    epilogue packs; "mori": bf16 `routed_out` in the staging rows). Its local parameter
+    is `recv_token_bound` (the received rows the GEMM is shown, static per bucket)."""
 
     name = "grouped_gfx1250"
-    covers = (Op.SORT, Op.REDUCE)
+
+    def __init__(self, p2p: bool = False):
+        self.p2p = p2p
+        self.covers = (Op.SORT, Op.GEMM2) if p2p else (Op.SORT, Op.REDUCE)
+        if p2p:
+            self.structure_params = frozenset({"combine", "combine_wire"})
 
     @property
     def capabilities(self):
+        features = {
+            "bias1",
+            "bias2",
+            "doweight_stage1",
+            "ep_mask",
+            "num_local_tokens",
+            "act_scales",
+            "a1_scale",
+        }
+        if self.p2p:
+            features = (features - {"doweight_stage1"}) | {"scatter"}
         return (
             Cap(
                 arch=frozenset(GFX1250),
                 act_in=frozenset({mxfp4(), mxfp8()}),
                 w1=frozenset({mxfp4()}),
                 w2=frozenset({mxfp4()}),
-                out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+                out_dtype=frozenset(
+                    {dtypes.bf16} if self.p2p else {dtypes.bf16, dtypes.fp16}
+                ),
                 activation=frozenset({"silu", "swiglu", "situv2"}),
                 gate_mode=frozenset({"interleave"}),
                 g1u1=frozenset({True}),
-                features=frozenset(
-                    {
-                        "bias1",
-                        "bias2",
-                        "doweight_stage1",
-                        "ep_mask",
-                        "num_local_tokens",
-                        "act_scales",
-                        "a1_scale",
-                    }
-                ),
+                features=frozenset(features),
                 pads=True,
+                parallel=self.p2p,
             ),
         )
 
     def reads(self, p):
+        if self.p2p:
+            return (Buf("tokens", None, layout=TOKEN_LAYOUTS),)
         return (CALL_INPUT,)
 
     def produces(self, p, params):
-        return Buf("routed_out", ScaleSpec(p.out_dtype))
+        if not self.p2p:
+            return Buf("routed_out", ScaleSpec(p.out_dtype))
+        if params.combine == "mori":
+            return Buf("routed_out", ScaleSpec(dtypes.bf16), layout=STAGED)
+        return Buf("p2p_scatter", COMBINE_FORMATS[params.combine_wire])
 
     def build(self, p, params):
         return self.launch
@@ -143,10 +177,13 @@ class GroupedGfx1250(Segment):
         return None
 
     @staticmethod
-    def launch(c, q_dtype_a, stage2_scatter=None):
+    def launch(c, q_dtype_a, stage2_scatter=None, dispatch_context=None):
         """`_fused_moe_impl`'s call of `grouped_gemm_gfx1250_a8w4`; its result (None
         where `unsupported` gives a reason; every None comes before a launch). Given
-        `output`, it writes the result there."""
+        `output`, it writes the result there. `stage2_scatter`: the combine slots GEMM2
+        writes (`p2p_scatter`); `dispatch_context`: the FlyDSL dispatch's context (an
+        expert-grouped batch's grouping), which legacy passes through
+        `set_flydsl_dispatch_context`."""
         beta, linear_beta = (
             (DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA)
             if c.activation == ActivationType.Situv2
@@ -191,7 +228,9 @@ class GroupedGfx1250(Segment):
             herd_topk=c["herd_topk"],
             herd_routed_scaling_factor=c["herd_routed_scaling_factor"],
             output=c["output"],
+            dispatch_context=dispatch_context,
         )
 
 
 GROUPED = GroupedGfx1250()
+GROUPED_P2P = GroupedGfx1250(p2p=True)
