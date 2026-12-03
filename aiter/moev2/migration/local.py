@@ -438,7 +438,7 @@ class LocalDispatch:
         lookup logs now, as legacy's does on the call that resolves the key; it goes
         into `decisions[slot]` once its checks pass."""
         c = executor.prologue(call, quant_remap)
-        args, _, arch, cu_num, token = decision.where
+        token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
         if first:
@@ -448,23 +448,7 @@ class LocalDispatch:
         self._check_fhmoe(dispatched[0])
         if first:
             decisions[slot] = replace(decision, dispatched=dispatched)
-        for fallback_kwargs, warning in decision.fallbacks:
-            message = warning(c)
-            if not message:
-                continue
-            logger.warning(message)
-            dispatched = self.dispatch(
-                args, tuple(fallback_kwargs.items()), arch, cu_num, token
-            )
-            self._check_fhmoe(dispatched[0])
-            if not fallback_kwargs["_exclude_mxmoe"]:
-                continue
-            block_m = dispatched[0].metadata.block_m
-            if int(block_m) != int(c.block_size_M):
-                raise NotImplementedError(
-                    f"No fallback backend supports block_size_M={c.block_size_M}; "
-                    f"resolved backend requires block_m={block_m}"
-                )
+        dispatched = self._apply_fallbacks(c, decision, dispatched, warn=True)
         resolution, problem = dispatched
         if (
             self.fhmoe
@@ -490,6 +474,46 @@ class LocalDispatch:
         return run(
             c, resolution.metadata, resolution.plan, q_dtype_a, after_sort=after_sort
         )
+
+    def resolve_call(self, call, q_dtype_a=None, config_file=None):
+        """The resolution `run(call)` runs, MXFP4 fallbacks included, without running
+        it, or None where `run` declines; raises where `run` raises before running.
+        The lookups log here or at the first `run` of the key, whichever comes first;
+        a fallback's warning only at `run`. The lookup after sorting, which only
+        checks, is left to `run`."""
+        decision = self._decide(call, (q_dtype_a, config_file))
+        if decision is paths.DECLINED:
+            return None
+        dispatched = self.dispatch(*decision.where, emit=True)
+        if dispatched is None:
+            return None
+        self._check_fhmoe(dispatched[0])
+        c = executor.prologue(call, quant_remap)
+        return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]
+
+    def _apply_fallbacks(self, c, decision, dispatched, warn):
+        """`dispatched` after the `decision.fallbacks` the prepared call `c` takes;
+        `warn`: log their warnings."""
+        args, _, arch, cu_num, token = decision.where
+        for fallback_kwargs, warning in decision.fallbacks:
+            message = warning(c)
+            if not message:
+                continue
+            if warn:
+                logger.warning(message)
+            dispatched = self.dispatch(
+                args, tuple(fallback_kwargs.items()), arch, cu_num, token
+            )
+            self._check_fhmoe(dispatched[0])
+            if not fallback_kwargs["_exclude_mxmoe"]:
+                continue
+            block_m = dispatched[0].metadata.block_m
+            if int(block_m) != int(c.block_size_M):
+                raise NotImplementedError(
+                    f"No fallback backend supports block_size_M={c.block_size_M}; "
+                    f"resolved backend requires block_m={block_m}"
+                )
+        return dispatched
 
     def _check_fhmoe(self, resolution):
         """`_use_fhmoe_wrappers`, which legacy applies to each `_resolve_metadata`

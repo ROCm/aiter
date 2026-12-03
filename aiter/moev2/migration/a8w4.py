@@ -139,6 +139,7 @@ PATH = paths.Path(
     why_not=why_not,
     dispatch_record=LOCAL.dispatch_record,
     entry="op",
+    resolve=LOCAL.resolve_call,
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,
