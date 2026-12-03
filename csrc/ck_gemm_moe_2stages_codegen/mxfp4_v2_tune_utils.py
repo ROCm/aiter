@@ -593,6 +593,7 @@ def populate_baseline_v2_intermediate(
         b_nt=params.get("b_nt", 2),
         k_wave=params.get("k_wave", 1),
         v2_output_layout=True,
+        prefill=params.get("prefill", False),
     )
     v["isq"] = out.view(torch.uint8).view_as(v["isq"])
     v["iss"] = scale.view(torch.uint8)

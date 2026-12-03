@@ -295,6 +295,9 @@ AOT_CACHES = {
     "mixed_fhmoe_gemm2": {
         "sources": _MX_MOE,
     },
+    "moe_stage1_a8w4_prefill": {
+        "sources": ("kernels/act.py", "kernels/dpp_utils.py"),
+    },
     "mxfp4_moe_gemm1": {
         "sources": (
             "kernels/mxfp4_gemm1.py",

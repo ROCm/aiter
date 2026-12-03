@@ -2405,6 +2405,55 @@ def test_bm16_tiled_scale_boundary():
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = old_moe_bound
 
 
+def test_a8w4_prefill_stage1():
+    """DSv4.1 prefill rows run the `_prefill` stage-1 kernels (tile_m 128 and 64)."""
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip a8w4 prefill stage-1 test on %s", get_gfx_runtime())
+        return
+    for token, tile in ((4096, "t128x256x256_w2"), (8192, "t64x256x256_w3")):
+        metadata = get_2stage_cfgs(
+            get_padded_M(token),
+            5120,
+            640,
+            128,
+            3,
+            torch.bfloat16,
+            dtypes.fp8,
+            dtypes.fp4x2,
+            aiter.QuantType.per_1x32,
+            True,
+            aiter.ActivationType.Silu,
+            False,
+            0,
+            0,
+            True,
+            GateMode.INTERLEAVE.value,
+        )
+        assert metadata.stage1.keywords["kernelName"] == (
+            f"flydsl_moe1_afp8_wfp4_bf16_{tile}_gui_prefill_fp8"
+        ), metadata.stage1.keywords["kernelName"]
+        with override_env("AITER_BF16_FP8_MOE_BOUND", "0"):
+            test_fmoe(
+                dtype=torch.bfloat16,
+                token=token,
+                model_dim=5120,
+                inter_dim=640,
+                E=128,
+                topk=3,
+                actType=aiter.ActivationType.Silu,
+                gateMode=GateMode.INTERLEAVE.value,
+                qType=aiter.QuantType.per_1x32,
+                AQDType=dtypes.fp8,
+                WQDType=dtypes.fp4x2,
+                use_g1u1=True,
+                strict_accuracy=True,
+                check_aot_cache=False,
+                disable_stage1_bias=True,
+                disable_stage2_bias=True,
+            )
+    aiter.logger.info("moe_2stage: a8w4 prefill stage-1 test passed")
+
+
 def test_output_buffer_contract():
     """Validate output identity, copy-back, validation, and compile contracts."""
     torch.manual_seed(0)
@@ -3464,6 +3513,7 @@ else:
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
+    test_a8w4_prefill_stage1()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
         _case_iters.append(
