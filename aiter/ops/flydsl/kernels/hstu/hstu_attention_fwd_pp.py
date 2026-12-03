@@ -574,9 +574,25 @@ def build_hstu_attention_fwd_pp(
         # the hot path never divides. k_smem is K[kv, d] swizzled, v_smem is
         # V[d, kv] transposed. Taken here so they dominate both KV loops.
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        k_layout = fx.make_layout(
-            (BLOCK_N, head_dim // MFMA_DIM_LANE_K, MFMA_DIM_LANE_K),
-            (head_dim, MFMA_DIM_LANE_K, 1),
+        # K swizzle: col_grp ^= row & (ROWS-1), i.e. col ^ ((row & (ROWS-1)) <<
+        # SHIFT) in elements, as a coordinate swizzle on (row, col_grp, j);
+        # SHIFT >= LOG2 keeps each MFMA_DIM_LANE_K group contiguous.
+        assert K_SWZ_SHIFT >= MFMA_DIM_LANE_K_LOG2
+        _k_shape = (BLOCK_N, head_dim // MFMA_DIM_LANE_K, MFMA_DIM_LANE_K)
+        k_layout = fx.make_composed_layout(
+            fx.make_layout(_k_shape, (head_dim, MFMA_DIM_LANE_K, 1)),
+            fx.make_composed_layout(
+                fx.static(
+                    fx.CoordSwizzleType.get(
+                        K_SWZ_ROWS.bit_length() - 1,
+                        0,
+                        [0],
+                        K_SWZ_SHIFT - MFMA_DIM_LANE_K_LOG2,
+                        [1],
+                    )
+                ),
+                fx.make_identity_layout(_k_shape),
+            ),
         )
         v_layout = fx.make_layout(
             (hidden_dim, V_T_STRIDE // MFMA_LANE_K, MFMA_LANE_K),
@@ -585,15 +601,25 @@ def build_hstu_attention_fwd_pp(
         # Indexed by literal slot at every use, so each access is one fx.Array.
         k_smem = [lds.k0.view(k_layout), lds.k1.view(k_layout)]
         v_smem = [lds.v0.view(v_layout), lds.v1.view(v_layout)]
+
+        # A swizzled (composed-layout) view is read and written through copy
+        # atoms: one per access width.
+        cp_lds_x4 = fx.make_copy_atom(fx.UniversalCopy64b(), elem_dtype)
+
+        def lds_load(atom, tile, width):
+            frag = fx.make_rmem_tensor(width, elem_dtype)
+            fx.copy(atom, tile, frag)
+            return frag.load()
+
+        def lds_store(atom, tile, vec, width):
+            frag = fx.make_rmem_tensor(width, elem_dtype)
+            frag.store(vec)
+            fx.copy(atom, frag, tile)
+
         lut_mem = lds.lut.view(fx.make_layout((_LUT_TAB, 1), (1, 1)))
         mbias_mem = lds.mbias.view(
             fx.make_layout((BIAS_ROWS, MFMA_ELEMS_PER_LANE), (MFMA_ELEMS_PER_LANE, 1))
         )
-
-        # K swizzle col ^ ((row & (ROWS-1)) << SHIFT), applied to the group
-        # index: with SHIFT >= LOG2 and group-aligned columns, XOR commutes
-        # with the group division.
-        assert K_SWZ_SHIFT >= MFMA_DIM_LANE_K_LOG2
 
         # V swizzle: the pad spreads the reads, but the transposed stores of
         # lanes VEC_KV apart in d collide 16-way, and no pad compatible with
@@ -610,12 +636,6 @@ def build_hstu_attention_fwd_pp(
 
         def v_swz_grp(d_row, kv_grp):
             return kv_grp ^ v_swz_key(d_row)
-
-        def k_swz_grp(tile_row, col_grp):
-            return col_grp ^ (
-                (tile_row & fx.Int32(K_SWZ_ROWS - 1))
-                << fx.Int32(K_SWZ_SHIFT - MFMA_DIM_LANE_K_LOG2)
-            )
 
         def q_blk_off(qg):
             """First row of this wave's `qg`-th 16-row block, within the Q tile.
@@ -1132,7 +1152,12 @@ def build_hstu_attention_fwd_pp(
                         ],
                         elem_dtype,
                     )
-                    ks_mem[row, k_swz_grp(row, col_grp), None].store(half)
+                    lds_store(
+                        cp_lds_x4,
+                        fx.slice(ks_mem, (row, col_grp, None)),
+                        half,
+                        MFMA_DIM_LANE_K,
+                    )
 
         def store_v_regs_to_lds(vecs, vs_mem, part=None):
             """g1 only: write V vecs to LDS transposed to V[d, kv] so GEMM2 can read 4
@@ -1158,7 +1183,11 @@ def build_hstu_attention_fwd_pp(
             """One K A-operand pack: sub-tile `ng`, contraction step `ks`."""
             local_k_row = fx.Int32(ng * MFMA_M) + lane_mod_16
             k_col_grp = qk_col_grp(ks)
-            return ks_mem[local_k_row, k_swz_grp(local_k_row, k_col_grp), None].load()
+            return lds_load(
+                cp_lds_x4,
+                fx.slice(ks_mem, (local_k_row, k_col_grp, None)),
+                MFMA_DIM_LANE_K,
+            )
 
         def read_v_unit(c, ng, vs_mem):
             """One V B-operand pack (4 consecutive kv): d-chunk `c`, sub-tile `ng`."""
