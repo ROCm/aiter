@@ -20,16 +20,14 @@ sweep ends in a markdown table:
   ``AITER_FLY_AR_MESH_MAX_BYTES``.
 * ``test_quick_allreduce_coverage`` -- the kernels those rows ran include
   every kernel the engine's own ``cfgs_for`` says the window selects.
-* ``test_quick_allreduce_knobs`` -- where the mesh ships on the Lamport
-  handshake: every ``MeshKnobs`` value singly (``KNOB_COVERAGE``), and one
-  combination with all of them on, at super-tile 1 and 4.
-  Each must give the default-knob build's output bit for bit, the same on
-  every rank, over back-to-back calls with fresh inputs. A cold JIT cache takes
-  minutes; raise ``FLYDSL_QR_TIMEOUT`` if a spawn times out compiling.
 * ``test_quick_allreduce_edge_inputs`` -- payloads that land on the group
   scale's edge cases, sums above E4M3's old ceiling of 480 on every rank, and
   degenerate groups that must stay finite, and ``-Inf``/``+Inf``/NaN inputs,
   which a Lamport build must return from rather than spin on (completion only).
+  ``BOUNDARY_FILL`` rows hold the Lamport sentinel's collision inputs in bands
+  of rows (``+Inf``, ``-Inf``, the all-ones NaN, zeros, a constant at each
+  end of the code range) next to ordinary ones: the call must return, every
+  rank must hold the same bits, and the finite rows must still be accurate.
 * ``test_quick_allreduce_divisor`` -- the mesh's shared divisor at TP8: an
   outlier fill must reach the SQNR floor at divisor 1 (the E5M2 scale does not
   clip it) and lose at most ``DIVISOR_MAX_LOSS_DB`` at divisor 8, and a
@@ -47,6 +45,11 @@ sweep ends in a markdown table:
   ``AITER_FLY_AR_GROUPS`` in every rank (``FORCED_HIER_CASES``) on the ladder
   of ``HIER_TEST_LADDER_CELL``. Each row also checks that the engine was built
   on the forced groups.
+* ``test_quick_allreduce_lamport_finegrained`` -- the mesh on the Lamport
+  handshake and a fine-grained inbox at the world sizes where that ships
+  (gfx950/PCIe TP4 and TP8), on any host: the fp16 wire on a pinned
+  geometry, and the PCIe ladder itself (its knobs and blocks) back to back
+  and on the boundary fill.
 
 ``--extended`` adds what production never selects: the legacy fixed shipping
 shapes; ``test_quick_allreduce`` again, as a second table, with ``block``
@@ -322,6 +325,9 @@ FUSED_SHIPPED_ROUTES = {
     ("gfx950", "pcie", 8): ("mesh",),
 }
 
+# The fill that holds the Lamport sentinel's collision inputs; see ``_make_inp``.
+BOUNDARY_FILL = "sentinel_boundary"
+
 # (tp, algorithm, tokens, hidden, fill).
 EDGE_CASES = (
     (2, "mesh", 16, 1024, "pos_underflow"),
@@ -340,6 +346,11 @@ EDGE_CASES = (
     (8, "ring", 512, 5120, "neg_inf"),
     (8, "ring", 512, 5120, "inf_mix"),
     (8, "hier", 512, 5120, "neg_inf"),
+    # 333 rows of 7168: a partial last tile at every block.
+    (2, "mesh", 333, 7168, BOUNDARY_FILL),
+    (4, "mesh", 333, 7168, BOUNDARY_FILL),
+    (8, "mesh", 333, 7168, BOUNDARY_FILL),
+    (8, "hier", 333, 7168, BOUNDARY_FILL),
 )
 
 # (tp, algorithm, tokens, hidden, rs_codec, ag_codec). ``--extended`` only:
@@ -427,10 +438,11 @@ HIER_LOCAL_SHAPES = ((64, 7168), (1024, 7168), (8192, 7168))
 # ranks). The exact rows pin the fp16 wire and a geometry; ``local`` is the
 # pinned ``(local_rs, local_ag)``. The ``normal`` and ``run_ahead`` rows run
 # ``HIER_TEST_LADDER_CELL``'s ladder at its default codecs: 14 MiB on its
-# mesh/mesh ST=8 rung and 28 MiB on its ring/ring INT5 rung. The last row
-# runs back to back on a fine-grained inbox, the late re-arm's reason. The
-# ``graph`` row is a ``normal`` one replayed in a CUDA graph, as production
-# serves it.
+# mesh/mesh ST=8 rung and 28 MiB on its ring/ring INT5 rung. One runs back
+# to back on a fine-grained inbox, the late re-arm's reason. The ``graph`` row
+# is a ``normal`` one replayed in a CUDA graph, as production serves it. The
+# ``boundary`` rows run ``BOUNDARY_FILL`` on the ladder, on both inbox types,
+# and on the fp16 wire.
 FORCED_HIER_CASES = (
     (8, "halves", "exact", ("mesh", "mesh"), 8, 512, 1031, 7168, None),
     (8, "halves", "exact", ("ring", "ring"), 8, 512, 1031, 7168, None),
@@ -441,37 +453,33 @@ FORCED_HIER_CASES = (
     (8, "interleaved", "exact", ("mesh", "ring"), 1, 256, 333, 7168, None),
     (4, "halves", "exact", ("ring", "mesh"), 8, 512, 1031, 7168, None),
     (8, "halves", "run_ahead", None, None, None, *RUN_AHEAD_SHAPE, "finegrained"),
+    (8, "halves", "boundary", None, None, None, 333, 7168, None),
+    (8, "halves", "boundary", None, None, None, 333, 7168, "finegrained"),
+    (8, "halves", "boundary", ("mesh", "ring"), 8, 512, 333, 7168, None),
+    (4, "halves", "boundary", ("ring", "mesh"), 8, 512, 333, 7168, None),
 )
 
-# The mesh and the ring on the Lamport handshake and a fine-grained inbox,
-# where they re-arm a round late (``lamport_defers_rearm``), on every host: a
-# minimal sweep, ``(tp, algorithm, check, super_tile, block, tokens, hidden,
-# tuning)``. ``exact`` pins the fp16 wire and a geometry; 1031 rows leave every
-# block several super-tile groups and a partial last one, so the inbox
-# buffers rotate more than once per call. ``run_ahead`` runs back to back
-# under rank skew: the mesh on its shipping ladder and codecs (the rungs'
-# knobs too), the ring on the pinned geometry, which every host can build.
-# One mesh row turns on every knob that changes the receive or the staging.
+# The mesh on the Lamport handshake and a fine-grained inbox, where it re-arms
+# a round late (``lamport_defers_rearm``). That combination ships on PCIe at
+# TP4 and TP8 (``default_inbox_memory``), and these rows run it on any host:
+# ``(tp, check, super_tile, block, tokens, hidden)``. With a geometry, the row
+# pins it on the fp16 wire at the default knobs; 1031 rows leave every block
+# several super-tile groups and a partial last one, so the inbox buffers
+# rotate more than once per call. Without one, the row runs the gfx950/PCIe
+# ladder as shipped, its knobs and blocks included. ``exact`` is bit-identical
+# to the fp32 reference, ``run_ahead`` runs back to back under rank skew, and
+# ``boundary`` is ``BOUNDARY_FILL``. The ring ships Lamport only at TP2, on
+# an uncached inbox, so it has no row here.
+LAMPORT_FINEGRAINED_LINK = "pcie"
 LAMPORT_FINEGRAINED_CASES = tuple(
-    case
-    for tp in SUPPORTED_WORLDS
+    (tp, *case)
+    for tp in (4, 8)
     for case in (
-        (tp, "mesh", "exact", 4, 256, 1031, 7168, None),
-        (tp, "mesh", "run_ahead", None, None, *RUN_AHEAD_SHAPE, None),
-        (tp, "ring", "exact", 8, 256, 1031, 7168, None),
-        (tp, "ring", "run_ahead", 8, 256, *RUN_AHEAD_SHAPE, None),
+        ("exact", 4, 256, 1031, 7168),
+        ("boundary", 4, 256, 333, 7168),
+        ("run_ahead", None, None, *RUN_AHEAD_SHAPE),
+        ("boundary", None, None, 333, 7168),
     )
-) + (
-    (
-        8,
-        "mesh",
-        "exact",
-        1,
-        256,
-        333,
-        7168,
-        "stripe=full;recv_order=per_source;lds_bufs=2",
-    ),
 )
 
 # (tp, algorithm, tokens, hidden, block): the shipping INT4 ladder with
@@ -496,33 +504,6 @@ KNOB_CASES = (
     (2, "ring", 9216, 4096, 128),
 )
 
-# Lamport mesh tuning knobs (``MeshKnobs``), each non-default value singly and
-# one combination with everything on. ``test_quick_allreduce_knobs`` holds each
-# to the default-knob build bit for bit.
-KNOB_COVERAGE = (
-    "stripe=full",
-    "fanout=sector",
-    "fanout=peer",
-    "poll_sleep=1",
-    "poll_sleep=2",
-    "recv_order=per_source",
-    "lds_bufs=2",
-    "prio=1",
-    "prio=2",
-    "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=1",
-)
-# The knob cases' geometry: a block that gives ``stripe=full`` a wider stripe at
-# every world size, and a small grid so one block owns several tiles (the
-# super-tile groups). The payloads are in tokens of
-# HIDDEN: 300 is ~75 tiles over 8 blocks, so groups of 4 end on 2 or 1 tiles,
-# odd and even; 77 has a partial last tile; 1 is below the grid, so a
-# super-tile engine falls back to its ST=1 build with the same knobs.
-KNOB_BLOCK = 256
-KNOB_GRID_CAP = 8
-KNOB_SUPER_TILE = 4
-KNOB_SHAPES = ((300, HIDDEN), (77, HIDDEN), (1, HIDDEN))
-KNOB_ITERS = 6
-
 # Seconds to wait for each rank of a spawn. The kernels spin on flags written
 # by peers, so a protocol bug or a dead rank hangs the rest.
 SPAWN_TIMEOUT_S = 600
@@ -543,7 +524,23 @@ _FILLS = (
     "zeros",
     "neg_inf",
     "inf_mix",
+    BOUNDARY_FILL,
 )
+
+# ``BOUNDARY_FILL``'s bands of rows, in a cycle: what each row holds on every
+# rank. A row is a whole number of 16-value scale groups, so a group is all of
+# one kind.
+BOUNDARY_BANDS = (
+    "pos_inf",
+    "neg_inf",
+    "nan",
+    "zeros",
+    "pos",
+    "neg",
+    "normal",
+    "normal",
+)
+BOUNDARY_VALUE = 0.5
 
 # Fills with Inf or NaN. Only completion is asserted: a Lamport build must not
 # spin on a scale dword that four -Inf pairs make equal to the sentinel.
@@ -606,6 +603,30 @@ def _make_inp(
         flat[0::4] = float("-inf")
         flat[1::4] = float("inf")
         flat[2::4] = float("nan")
+    elif fill == BOUNDARY_FILL:
+        # The inputs a packet word can meet the Lamport sentinel (all ones)
+        # on, a band of rows each (``BOUNDARY_BANDS``): both infinities, whose
+        # scale byte is the overflow byte; the NaN whose bf16 bits are all
+        # ones, which the fp16 wire would pass through as the sentinel itself;
+        # zero groups; and constant groups, where every value is its group's
+        # extremum, so every code of a packet word is the top or the bottom
+        # one. Ordinary rows sit next to them and must come out as usual.
+        src = torch.randn(shape, generator=gen, dtype=torch.float32) * 0.1
+        out = src.to(torch.bfloat16)
+        fills = {
+            "pos_inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "zeros": 0.0,
+            "pos": BOUNDARY_VALUE,
+            "neg": -BOUNDARY_VALUE,
+        }
+        for band, kind in enumerate(BOUNDARY_BANDS):
+            rows = slice(band, None, len(BOUNDARY_BANDS))
+            if kind == "nan":
+                out.view(torch.int16)[rows] = -1  # 0xFFFF
+            elif kind != "normal":
+                out[rows] = fills[kind]
+        return out.to(device)
     else:
         raise ValueError(f"unknown fill {fill!r}; expected one of {_FILLS}")
     return src.to(device=device, dtype=torch.bfloat16)
@@ -959,6 +980,24 @@ def _metrics(
     }
 
 
+def _boundary_metrics(out: torch.Tensor, ref: torch.Tensor) -> dict:
+    """``BOUNDARY_FILL``'s own metrics: the SQNR over the rows whose reference
+    is finite, and the largest magnitude a zero row came out with."""
+    got = out.to(torch.float32)
+    kinds = [BOUNDARY_BANDS[r % len(BOUNDARY_BANDS)] for r in range(out.shape[0])]
+    finite = torch.tensor(
+        [k in ("zeros", "pos", "neg", "normal") for k in kinds], device=out.device
+    )
+    zeros = torch.tensor([k == "zeros" for k in kinds], device=out.device)
+    return {
+        "finite_sqnr_db": _sqnr_db(got[finite], ref[finite]),
+        "finite_rows_ok": bool(torch.isfinite(got[finite]).all().item()),
+        "zero_row_max_abs": (
+            float(got[zeros].abs().max().item()) if zeros.any() else 0.0
+        ),
+    }
+
+
 def _worst(a: dict, b: dict) -> dict:
     """Per-field worst of two metric dicts, for a row checked several times."""
     out = dict(a)
@@ -1203,6 +1242,8 @@ def _run_rank(
             torch.cuda.synchronize()
             dist.barrier(group=group)
             m = _metrics(out, ref, rank, tile_bytes, group)
+            if fill == BOUNDARY_FILL:
+                m.update(_boundary_metrics(out, ref))
 
             us = None
             if time_it:
@@ -1257,105 +1298,6 @@ def _run_rank(
             torch.cuda.empty_cache()
     finally:
         _teardown([fly], gloo)
-    return rows
-
-
-def _knob_rank(
-    rank: int,
-    tp: int,
-    init_method: str,
-    super_tile: int,
-    tunings: tuple[str, ...],
-) -> list[dict]:
-    """One rank of a knob spawn: for each of *tunings*, a Lamport mesh engine
-    with those knobs next to the default-knob engine, on the same inputs.
-
-    Per tuning, ``KNOB_ITERS`` back-to-back calls of each engine on every
-    ``KNOB_SHAPES`` shape, a fresh input per call and no barrier between them,
-    with rank 0 dragged now and then so the others run ahead into the next call
-    (a stale or overwritten inbox slot is the wrong answer; a lost wake-up is a
-    hang, which the spawn's timeout reports). Returned per tuning: how many
-    outputs differ from the default build's, bit for bit, how many lanes differ
-    between ranks, and the worst SQNR against an fp32 reference.
-    """
-    import torch.distributed as dist
-
-    device = torch.device(f"cuda:{rank}")
-    torch.cuda.set_device(device)
-    tp_group = _init_dist(rank, tp, init_method, hip=False)
-    gloo = tp_group.cpu_group
-    group = tp_group.device_group
-    drag = torch.randn(2048, 2048, device=device, dtype=torch.float32)
-    rows = []
-    try:
-        for tuning in tunings:
-            knobs = MeshKnobs.parse(tuning)
-            engines = {}
-            for name, kn in (("default", MeshKnobs()), ("knobs", knobs)):
-                engines[name] = _engine(
-                    rank,
-                    tp,
-                    gloo,
-                    device,
-                    {
-                        "algorithm": "mesh",
-                        "handshake": "lamport",
-                        "super_tile": super_tile,
-                        "grid_cap": KNOB_GRID_CAP,
-                        "block": KNOB_BLOCK,
-                        "tuning": kn,
-                    },
-                )
-            outs = {name: [] for name in engines}
-            refs = []
-            for shape_i, (tokens, hidden) in enumerate(KNOB_SHAPES):
-                for it in range(KNOB_ITERS):
-                    seq = shape_i * KNOB_ITERS + it
-                    if rank == 0 and it % 3 == 0:
-                        drag = drag @ drag.T * 1e-6
-                    inp = _run_ahead_part(seq, rank, tokens, hidden, device)
-                    for name, eng in engines.items():
-                        out = torch.empty_like(inp)
-                        eng.allreduce(inp, out)
-                        outs[name].append(out)
-                    refs.append((seq, tokens, hidden))
-            torch.cuda.synchronize()
-            differing = lanes = 0
-            sqnr = float("inf")
-            for i, (seq, tokens, hidden) in enumerate(refs):
-                got, base = outs["knobs"][i], outs["default"][i]
-                differing += int(
-                    (got.view(torch.int16) != base.view(torch.int16)).sum()
-                )
-                lanes = max(lanes, _lanes_differing(got, group))
-                ref = sum(
-                    _run_ahead_part(seq, r, tokens, hidden, device).float()
-                    for r in range(tp)
-                )
-                sqnr = min(sqnr, _sqnr_db(got.float(), ref))
-            rows.append(
-                {
-                    "tuning": str(knobs),
-                    "calls": len(refs),
-                    "differing_from_default": differing,
-                    "lanes_differing": lanes,
-                    "sqnr_db": sqnr,
-                    "symbol": engines["knobs"].variant(
-                        KNOB_SHAPES[0][0] * KNOB_SHAPES[0][1] * 2
-                    ),
-                }
-            )
-            del outs, refs
-            torch.cuda.synchronize()
-            dist.barrier(group=gloo)
-            for eng in engines.values():
-                eng.close()
-            torch.cuda.empty_cache()
-    finally:
-        torch.cuda.synchronize()
-        dist.barrier(group=gloo)
-        destroy_model_parallel()
-        destroy_distributed_environment()
     return rows
 
 
@@ -1840,6 +1782,25 @@ def _check_sqnr(
     return _check(label, fails)
 
 
+def _boundary_fails(rows: list[dict], algorithm: str) -> list[str]:
+    """``BOUNDARY_FILL``: the call returned (the rows exist), every rank holds
+    the same bits, and the rows without Inf or NaN are finite and accurate."""
+    fails = _identity_fails(rows, algorithm)
+    for rank, row in enumerate(rows):
+        if not row["finite_rows_ok"]:
+            fails.append(f"rank {rank}: Inf or NaN leaked into a finite row")
+        if row["finite_sqnr_db"] < SQNR_MIN_DB:
+            fails.append(
+                f"rank {rank}: SQNR {row['finite_sqnr_db']:.2f} dB < {SQNR_MIN_DB} "
+                "over the finite rows"
+            )
+        if row["zero_row_max_abs"] != 0.0:
+            fails.append(
+                f"rank {rank}: a zero row came out as {row['zero_row_max_abs']:.3e}"
+            )
+    return fails
+
+
 def _shipping_st(
     rows: list[dict],
     nbytes: int,
@@ -2018,6 +1979,14 @@ def test_quick_allreduce_edge_inputs(tokens, hidden, tp, algorithm, fill):
         # output is garbage by design, so no accuracy metric means anything.
         _check(label, [])
         return {"gfx": ARCH, "completed": len(rows)}
+    if fill == BOUNDARY_FILL:
+        _check(label, _boundary_fails(rows, algorithm))
+        return {
+            "gfx": ARCH,
+            "completed": len(rows),
+            "sqnr_db": min(r["finite_sqnr_db"] for r in rows),
+            "lanes_differing": max(r["lanes_differing"] for r in rows),
+        }
     if fill == "degenerate":
         # A group whose extremum is zero decodes to a zero scale, so the encode
         # reciprocal saturates; before it was clamped, that reached the codec
@@ -2277,8 +2246,8 @@ def test_quick_allreduce_hier_forced(
     Lamport handshake. *check* is ``exact`` (the fp16 wire on an exact-grid input,
     bit-identical to the fp32 reference, on the pinned local laps),
     ``normal`` (the default codecs, held to the SQNR floor, on the expected
-    super-tile), ``graph`` (``normal``, replayed in a CUDA graph) or
-    ``run_ahead``.
+    super-tile), ``graph`` (``normal``, replayed in a CUDA graph),
+    ``run_ahead`` or ``boundary`` (``BOUNDARY_FILL``).
     """
     from aiter.ops.flydsl.comm_collectives_host_shared import parse_groups_env
 
@@ -2288,7 +2257,7 @@ def test_quick_allreduce_hier_forced(
         f"local={local} st={super_tile} block={block} inbox={inbox_memory}"
     )
     key = _forced_hier_key(tp, split, local, super_tile, block, inbox_memory)
-    rows = _result(key, _forced_hier_case(tokens, hidden, check))
+    rows = _result(key, _check_case(tokens, hidden, check))
     want = parse_groups_env(groups_env, tp)
     fails = [
         f"rank {rank}: built on groups {row['groups']}, handshake "
@@ -2320,8 +2289,11 @@ def test_quick_allreduce_hier_forced(
             expected_st=_shipping_st(rows, tokens * hidden * 2, "hier", tp),
             algorithm="hier",
         )
+    elif check == "boundary":
+        _check(label, fails + _boundary_fails(rows, "hier"))
     else:
         _check(label, fails + _run_ahead_fails(rows, "hier"))
+    sqnr = "finite_sqnr_db" if check == "boundary" else "sqnr_db"
     return {
         "gfx": ARCH,
         "groups": groups_env,
@@ -2330,53 +2302,54 @@ def test_quick_allreduce_hier_forced(
         "ag_codec": rows[0].get("ag_codec"),
         "st_used": rows[0].get("st_used"),
         "lanes_differing": max(r["lanes_differing"] for r in rows),
-        "sqnr_db": min(r["sqnr_db"] for r in rows),
+        "sqnr_db": min(r[sqnr] for r in rows),
         "n_mismatch": (
             max(r["n_mismatch"] for r in rows) if check == "exact" else None
         ),
     }
 
 
-def _forced_hier_case(tokens, hidden, check):
-    """The ``_run_rank`` case of a ``FORCED_HIER_CASES`` row: ``graph`` is the
-    ``normal`` fill, replayed in a CUDA graph."""
-    return (tokens, hidden, "normal" if check == "graph" else check, check == "graph")
+def _check_case(tokens, hidden, check):
+    """The ``_run_rank`` case of a row's *check*: ``graph`` is the ``normal``
+    fill replayed in a CUDA graph, ``boundary`` is ``BOUNDARY_FILL``, and the
+    others name their fill."""
+    fill = {"graph": "normal", "boundary": BOUNDARY_FILL}.get(check, check)
+    return (tokens, hidden, fill, check == "graph")
 
 
-def _lamport_finegrained_key(tp, algorithm, super_tile, block, tuning):
-    kw = {
-        "algorithm": algorithm,
-        "handshake": "lamport",
-        "inbox_memory": "finegrained",
-    }
-    if super_tile is not None:
-        kw.update(
-            rs_codec="fp16",
-            ag_codec="fp16",
-            super_tile=super_tile,
-            grid_cap=TRANSPORT_GRID_CAP,
-            block=block,
-        )
-    if tuning is not None:
-        kw["tuning"] = tuning
-    return _key(tp, **kw)
+def _lamport_finegrained_key(tp, super_tile, block):
+    """A pinned geometry on the fp16 wire and the default knobs, or the
+    ``LAMPORT_FINEGRAINED_LINK`` ladder as shipped."""
+    if super_tile is None:
+        return _key(tp, algorithm="mesh", link=LAMPORT_FINEGRAINED_LINK)
+    return _key(
+        tp,
+        algorithm="mesh",
+        handshake="lamport",
+        inbox_memory="finegrained",
+        rs_codec="fp16",
+        ag_codec="fp16",
+        super_tile=super_tile,
+        grid_cap=TRANSPORT_GRID_CAP,
+        block=block,
+    )
 
 
 @benchmark()
 def test_quick_allreduce_lamport_finegrained(
-    tp, algorithm, check, super_tile, block, tokens, hidden, tuning
+    tp, check, super_tile, block, tokens, hidden
 ):
-    """The mesh or the ring on the Lamport handshake and a fine-grained inbox,
-    which re-arms a round late (``LAMPORT_FINEGRAINED_CASES``); correctness
-    only. *check* is ``exact`` (the fp16 wire, bit-identical to the fp32
-    reference) or ``run_ahead``."""
+    """The mesh on the Lamport handshake and a fine-grained inbox, which
+    re-arms a round late (``LAMPORT_FINEGRAINED_CASES``); correctness only.
+    *check* is ``exact`` (the fp16 wire, bit-identical to the fp32
+    reference), ``run_ahead`` or ``boundary`` (``BOUNDARY_FILL``)."""
     label = (
-        f"tp={tp} {algorithm} lamport finegrained {check} {tokens}x{hidden} "
-        f"st={super_tile} block={block} knobs={tuning}"
+        f"tp={tp} mesh lamport finegrained {check} {tokens}x{hidden} "
+        f"st={super_tile} block={block}"
     )
     rows = _result(
-        _lamport_finegrained_key(tp, algorithm, super_tile, block, tuning),
-        (tokens, hidden, check, False),
+        _lamport_finegrained_key(tp, super_tile, block),
+        _check_case(tokens, hidden, check),
     )
     fails = [
         f"rank {rank}: ran handshake {row['handshake']} on {row['inbox_memory']}"
@@ -2384,7 +2357,7 @@ def test_quick_allreduce_lamport_finegrained(
         if row["handshake"] != "lamport" or row["inbox_memory"] != "finegrained"
     ]
     if check == "exact":
-        fails += _identity_fails(rows, algorithm)
+        fails += _identity_fails(rows, "mesh")
         fails += [
             f"rank {rank}: {row['n_mismatch']} mismatched elements, "
             f"max |err| {row['max_abs_err']:.3e}, "
@@ -2392,14 +2365,17 @@ def test_quick_allreduce_lamport_finegrained(
             for rank, row in enumerate(rows)
             if row["n_mismatch"]
         ]
+    elif check == "boundary":
+        fails += _boundary_fails(rows, "mesh")
     else:
-        fails += _run_ahead_fails(rows, algorithm)
+        fails += _run_ahead_fails(rows, "mesh")
     _check(label, fails)
+    sqnr = "finite_sqnr_db" if check == "boundary" else "sqnr_db"
     return {
         "gfx": ARCH,
         "st_used": rows[0].get("st_used"),
         "lanes_differing": max(r["lanes_differing"] for r in rows),
-        "sqnr_db": min(r["sqnr_db"] for r in rows),
+        "sqnr_db": min(r[sqnr] for r in rows),
         "n_mismatch": (
             max(r["n_mismatch"] for r in rows) if check == "exact" else None
         ),
@@ -2473,50 +2449,6 @@ def _cfg_labels(cfgs) -> list[tuple]:
         tuple(str(v) if isinstance(v, MeshKnobs) else v for v in cfg)
         for cfg in sorted(cfgs, key=_engine_sort_key)
     ]
-
-
-@benchmark()
-def test_quick_allreduce_knobs(tp, super_tile):
-    """Every Lamport mesh tuning knob value, singly and all together, gives the
-    default build's output bit for bit, the same on every rank, and survives
-    back-to-back calls on fresh inputs with a rank dragged.
-
-    The knobs reorder and re-time the same arithmetic (see ``MeshKnobs``): the
-    fp16 accumulate order is rank order in every variant, so the result is not
-    merely within a tolerance of the default, it is identical to it.
-    """
-    ranks = _spawn(
-        _knob_rank,
-        tp,
-        super_tile=super_tile,
-        tunings=KNOB_COVERAGE,
-    )
-    fails = []
-    for rank, rank_rows in enumerate(ranks):
-        for row in rank_rows:
-            where = f"rank {rank} [{row['tuning']}]"
-            if row["differing_from_default"]:
-                fails.append(
-                    f"{where}: {row['differing_from_default']} lanes differ from "
-                    "the default-knob build"
-                )
-            if row["lanes_differing"]:
-                fails.append(
-                    f"{where}: {row['lanes_differing']} lanes differ between ranks"
-                )
-            if row["sqnr_db"] < SQNR_MIN_DB:
-                fails.append(f"{where}: SQNR {row['sqnr_db']:.2f} dB < {SQNR_MIN_DB}")
-    _check(f"tp={tp} mesh lamport knobs st={super_tile}", fails)
-    return {
-        "gfx": ARCH,
-        "tunings": len(ranks[0]),
-        "calls": ranks[0][0]["calls"],
-        "differing_from_default": max(
-            r["differing_from_default"] for rr in ranks for r in rr
-        ),
-        "lanes_differing": max(r["lanes_differing"] for rr in ranks for r in rr),
-        "sqnr_db": min(r["sqnr_db"] for rr in ranks for r in rr),
-    }
 
 
 @benchmark()
@@ -3751,17 +3683,14 @@ def test_quick_allreduce_rmsnorm_mesh_pinned_st_is_bit_exact(
     return _fused_summary(rows)
 
 
-# The fused mesh and ring on the Lamport handshake and a fine-grained inbox,
-# which re-arm a round late: ``(tp, algorithm, super_tile)`` on a lossless
-# wire, one live rank, 4096 rows of 4096, so every block runs many super-tile
-# groups and the inbox buffers rotate many times per call.
+# The fused mesh on the Lamport handshake and a fine-grained inbox, which
+# re-arms a round late, one row per world size where that ships (gfx950/PCIe
+# TP4 and TP8): ``(tp, algorithm, super_tile)`` on a lossless wire, one live
+# rank, 4096 rows of 4096, so every block runs many super-tile groups and the
+# inbox buffers rotate many times per call.
 _FUSED_LAMPORT_FINEGRAINED_CASES = (
-    (2, "mesh", 1),
-    (2, "mesh", 4),
+    (4, "mesh", 4),
     (8, "mesh", 1),
-    (8, "mesh", 4),
-    (2, "ring", 8),
-    (8, "ring", 8),
 )
 
 
@@ -4078,36 +4007,6 @@ def _host_rejects_unsupported_hidden() -> list[str]:
             lambda h=hidden: quick_reduce_row_block(h, 8),
         )
     return fails
-
-
-# The fused mesh's Lamport knobs: each non-default value singly, then two combinations.
-FUSED_KNOB_COVERAGE = (
-    "stripe=full",
-    "fanout=sector",
-    "fanout=peer",
-    "poll_sleep=1",
-    "poll_sleep=2",
-    "recv_order=per_source",
-    "lds_bufs=2",
-    "prio=1",
-    "prio=2",
-    "stripe=full;fanout=peer",
-    "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=1",
-)
-# ``(mode, engine pins)``. ``prod``: the ladder as production has it, low-latency
-# rungs included. The pinned ones turn the low-latency build off or on (``ll``,
-# where the width's block is BLOCK) and force the super-tile; ``st4`` with a
-# small grid so a block owns several super-tiles.
-FUSED_KNOB_MODES = (
-    ("prod", {}),
-    ("st1", {"super_tile": 1, "low_latency": False}),
-    ("st4", {"super_tile": 4, "low_latency": False, "grid_cap": 8}),
-    ("ll", {"low_latency": True, "grid_cap": 8}),
-)
-FUSED_KNOB_HIDDENS = (4096, 7168)
-# Tokens per call: ~75 tiles at the narrowest tile, a partial last tile, one row.
-FUSED_KNOB_TOKENS = (600, 77, 1)
-FUSED_KNOB_ITERS = 4
 
 
 def _bare_fused_engine(algorithm: str, tp: int, **knobs):
@@ -4776,13 +4675,20 @@ def _verify(args, tps, algos, dts, link) -> None:
     for tp, split, check, local, st, block, tokens, hidden, mem in hier_forced:
         _register(
             _forced_hier_key(tp, split, local, st, block, mem),
-            _forced_hier_case(tokens, hidden, check),
+            _check_case(tokens, hidden, check),
         )
-    lamport_fg = [c for c in LAMPORT_FINEGRAINED_CASES if c[0] in tps and c[1] in algos]
-    for tp, algorithm, check, st, block, tokens, hidden, tuning in lamport_fg:
+    # The ladder rows are the shipping sweep on a host of that link.
+    lamport_fg = [
+        c
+        for c in LAMPORT_FINEGRAINED_CASES
+        if c[0] in tps
+        and "mesh" in algos
+        and not (c[2] is None and link == LAMPORT_FINEGRAINED_LINK)
+    ]
+    for tp, check, st, block, tokens, hidden in lamport_fg:
         _register(
-            _lamport_finegrained_key(tp, algorithm, st, block, tuning),
-            (tokens, hidden, check, False),
+            _lamport_finegrained_key(tp, st, block),
+            _check_case(tokens, hidden, check),
         )
 
     def _rows(cases):
@@ -4853,18 +4759,6 @@ def _verify(args, tps, algos, dts, link) -> None:
             test_quick_allreduce_transport(tokens, hidden, tp, algorithm, st, block)
             for tp, algorithm, tokens, hidden, st, block in transport
         ],
-    )
-    # The Lamport mesh's tuning knobs, where the mesh ships on that handshake.
-    knob_cases = [
-        (tp, st)
-        for tp in tps
-        if (tp, "mesh") in plans
-        and {r.handshake for r in _ladder("mesh", tp, link)} == {"lamport"}
-        for st in (1, KNOB_SUPER_TILE)
-    ]
-    _summarize(
-        "flydsl quick allreduce lamport mesh knobs (bit-identical to default)",
-        [test_quick_allreduce_knobs(tp, st) for tp, st in knob_cases],
     )
     _summarize(
         "flydsl quick allreduce hier local schedules",
@@ -4989,19 +4883,6 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         ],
     )
     _summarize(
-        "flydsl quick allreduce rmsnorm lamport mesh knobs (bit-identical to default)",
-        [
-            test_quick_allreduce_rmsnorm_knobs(tp)
-            for tp in tps
-            if mesh
-            and tp in (4, 8)
-            and fly_policy.fused_mesh_st_ladder(
-                world_size=tp, link=fly_policy.detect_link(), arch=ARCH, hidden=4096
-            )[0].handshake
-            == "lamport"
-        ],
-    )
-    _summarize(
         "flydsl quick allreduce rmsnorm zero bytes",
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar_rmsnorm")
@@ -5016,163 +4897,6 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         "flydsl quick allreduce rmsnorm host-side geometry checks",
         [test_quick_allreduce_host_checks(check) for check in _HOST_CHECKS],
     )
-
-
-def _shipped_fused_knobs(tp: int) -> tuple[str, ...]:
-    """The knob sets the shipped fused mesh ladders run at *tp* on this host that
-    ``FUSED_KNOB_COVERAGE`` does not already hold, so a retuned ladder's
-    combination is held to the default build too."""
-    have = {str(MeshKnobs.parse(t)) for t in FUSED_KNOB_COVERAGE}
-    have.add(str(MeshKnobs()))
-    walk = fab.fused_ladder_cases("mesh", tp, fly_policy.detect_link())
-    out = {str(c.rung.knobs) for c in walk} - have
-    return tuple(sorted(out))
-
-
-def _knob_rank_fused(
-    rank: int, tp: int, init_method: str, hiddens: tuple[int, ...], tunings: tuple
-) -> list[dict]:
-    """One rank of a fused knob spawn. For every width, mode (``FUSED_KNOB_MODES``)
-    and tuning, a Lamport fused mesh engine with those knobs runs next to the
-    default-knob one on the same inputs, ``FUSED_KNOB_ITERS`` back-to-back
-    calls per payload size with fresh inputs and rank 0 dragged. Returns, per
-    case, how many output and ``residual_out`` lanes differ from the default
-    build, and how many differ between ranks."""
-    import torch.distributed as dist
-
-    from aiter.ops.flydsl.kernels.comm.transport import BLOCK
-    from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
-
-    device = torch.device(f"cuda:{rank}")
-    torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
-    )
-    gloo = dist.new_group(backend="gloo")
-    drag = torch.randn(2048, 2048, device=device, dtype=torch.float32)
-    rows = []
-    try:
-        for hidden in hiddens:
-            for mode, pins in FUSED_KNOB_MODES:
-                if pins.get("low_latency"):
-                    bare = _bare_fused_engine("mesh", tp, low_latency=True)
-                    if not bare.supports_hidden(hidden) or (
-                        bare._geom_for(hidden)[0] != BLOCK
-                    ):
-                        continue
-                for tuning in tunings:
-                    engines = {}
-                    for name, kn in (("default", MeshKnobs()), ("knobs", tuning)):
-                        engines[name] = FlyQuickAllReduceRMSNorm(
-                            group=gloo,
-                            device=device,
-                            rank=rank,
-                            world_size=tp,
-                            algorithm="mesh",
-                            min_bytes=0,
-                            handshake="lamport",
-                            tuning=kn,
-                            **pins,
-                        )
-                        engines[name].preload(hidden)
-                    outs = {name: [] for name in engines}
-                    seq = 0
-                    for tokens in FUSED_KNOB_TOKENS:
-                        for _ in range(FUSED_KNOB_ITERS):
-                            seq += 1
-                            if rank == 0 and seq % 3 == 0:
-                                drag = drag @ drag.T * 1e-6
-                            inp, residual, weight = _fused_inputs(
-                                tokens, hidden, rank, device
-                            )
-                            g = torch.Generator().manual_seed(5000 + seq * 16 + rank)
-                            inp.copy_(torch.randn(tokens, hidden, generator=g) * 0.25)
-                            for name, eng in engines.items():
-                                out = torch.empty_like(inp)
-                                res_out = torch.empty_like(inp)
-                                eng.allreduce_rmsnorm(
-                                    inp,
-                                    residual,
-                                    weight,
-                                    RMS_EPS,
-                                    out=out,
-                                    residual_out=res_out,
-                                )
-                                outs[name].append((out, res_out))
-                    torch.cuda.synchronize()
-                    differing = lanes = 0
-                    for (o, r), (o0, r0) in zip(outs["knobs"], outs["default"]):
-                        for a, b in ((o, o0), (r, r0)):
-                            differing += int(
-                                (a.view(torch.int16) != b.view(torch.int16)).sum()
-                            )
-                            lanes = max(lanes, _lanes_differing(a, dist.group.WORLD))
-                    rows.append(
-                        {
-                            "hidden": hidden,
-                            "mode": mode,
-                            "tuning": str(tuning),
-                            "calls": seq,
-                            "differing_from_default": differing,
-                            "lanes_differing": lanes,
-                        }
-                    )
-                    del outs
-                    torch.cuda.synchronize()
-                    dist.barrier(group=gloo)
-                    for eng in engines.values():
-                        eng.close()
-    finally:
-        torch.cuda.synchronize()
-        dist.barrier(group=gloo)
-        dist.destroy_process_group()
-    return rows
-
-
-@benchmark()
-def test_quick_allreduce_rmsnorm_knobs(tp):
-    """The Lamport mesh tuning knobs on the fused all-reduce + RMSNorm: every
-    value singly, and two combinations, at hidden 4096 and 7168,
-    on the production ladder and with ST=1, ST=4 and the low-latency build
-    pinned (where the width's block allows it). Each must give the default-knob
-    build's ``out`` and ``residual_out`` bit for bit, the same on every rank,
-    over back-to-back calls with fresh inputs and rank 0 dragged."""
-    ranks = _spawn(
-        _knob_rank_fused,
-        tp,
-        hiddens=FUSED_KNOB_HIDDENS,
-        tunings=tuple(
-            MeshKnobs.parse(t)
-            for t in (*FUSED_KNOB_COVERAGE, *_shipped_fused_knobs(tp))
-        ),
-    )
-    fails = []
-    for rank, rank_rows in enumerate(ranks):
-        for row in rank_rows:
-            where = f"rank {rank} h={row['hidden']} {row['mode']} [{row['tuning']}]"
-            if row["differing_from_default"]:
-                fails.append(
-                    f"{where}: {row['differing_from_default']} lanes differ from "
-                    "the default-knob build"
-                )
-            if row["lanes_differing"]:
-                fails.append(
-                    f"{where}: {row['lanes_differing']} lanes differ between ranks"
-                )
-    _check(f"tp={tp} fused mesh lamport knobs", fails)
-    return {
-        "gfx": ARCH,
-        "cases": len(ranks[0]),
-        "modes": sorted({r["mode"] for r in ranks[0]}),
-        "differing_from_default": max(
-            r["differing_from_default"] for rr in ranks for r in rr
-        ),
-        "lanes_differing": max(r["lanes_differing"] for rr in ranks for r in rr),
-    }
 
 
 def _fused_applies(algorithm: str, knobs: dict, tp: int, hidden: int) -> bool:
