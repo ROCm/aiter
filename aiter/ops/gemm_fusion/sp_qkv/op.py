@@ -487,9 +487,14 @@ def _sp_qkv_fused_fake(
     version=2,
     supersedes={
         1: "adds type annotations and declares mutation for provider "
-        "registration; the only arity change is dropping group/stream, "
-        "which no schema can express and which a v1 provider never saw "
-        "populated either (the reference native path only legacy-tested them)"
+        "registration; two changes affect a v1 provider's select()/run(): "
+        "(1) group/stream are dropped from the registered contract, which no "
+        "schema can express and which a v1 provider never saw populated "
+        "either (the reference native path only legacy-tested them); "
+        "(2) the keyword-only mode parameter is renamed to op_mode in this "
+        "registered contract only (the public sp_qkv_fused function still "
+        "takes mode=) -- a v1 provider must read kwargs['op_mode'], not "
+        "kwargs['mode']"
     },
     fake=_sp_qkv_fused_fake,
     mutates_args=[
