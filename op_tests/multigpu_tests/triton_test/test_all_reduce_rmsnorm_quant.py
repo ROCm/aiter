@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 import aiter
 from aiter import dtypes, logger
+from aiter.dist.ar_rms_quant import GROUP_QUANTS
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_fused_allreduce_rmsnorm,
@@ -309,6 +310,17 @@ def test_all_reduce_rmsnorm_per_token_quant():
     assert not failures, "\n".join(failures[:20])
 
 
+def _mxfp8_same(outs, y, res_out):
+    """Whether outs are the bytes of (y, res_out) after per_1x32_mx_quant_hip."""
+    q, scale = per_1x32_mx_quant_hip(
+        y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    return all(
+        torch.equal(o.view(torch.uint8), r.view(torch.uint8))
+        for o, r in zip(outs, (q, res_out, scale))
+    )
+
+
 def _dispatch_worker(rank, init_method):
     os.environ["AITER_GLUON_FUSED_AR"] = "1"  # read when the TP communicator is made
     device = torch.device(f"cuda:{rank}")
@@ -368,19 +380,22 @@ def _dispatch_worker(rank, init_method):
                 failures.append(f"{name}: another path or wrong")
 
         # MXFP8: the bytes of the route's AR + RMSNorm, then per_1x32_mx_quant_hip.
-        # One Lamport launch wherever Lamport runs (6144 x 1 / 128; 7168: split sends;
-        # 6144 x 192 and x 512: 4 and 8 packs a thread; 1024 x 4096: a power-of-2
-        # hidden at the 8 MiB cap); one Gluon launch where it cannot (2880 ends in a
+        # One Lamport launch up to 1.25 MiB (6144 x 1 / 100; 7168: split sends); the
+        # Lamport two-shot all-reduce, RMSNorm and the quant above it (6144 x 128,
+        # x 192 and x 512; 1024 x 4096, the 8 MiB cap), where the Lamport kernel,
+        # called directly, must still give its bytes (192 and 512 rows: 4 and 8
+        # packs a thread); one Gluon launch where Lamport cannot run (2880 ends in a
         # partial chunk).
         ca = tp.device_communicator.ca_comm
-        for tokens, hidden, gluon in (
-            (1, 2880, True),
-            (1, PT_HIDDEN, False),
-            (64, 7168, False),
-            (128, PT_HIDDEN, False),
-            (192, PT_HIDDEN, False),
-            (512, PT_HIDDEN, False),
-            (4096, 1024, False),
+        for tokens, hidden, path in (
+            (1, 2880, "gluon"),
+            (1, PT_HIDDEN, "lamport"),
+            (64, 7168, "lamport"),
+            (100, PT_HIDDEN, "lamport"),
+            (128, PT_HIDDEN, "two_shot"),
+            (192, PT_HIDDEN, "two_shot"),
+            (512, PT_HIDDEN, "two_shot"),
+            (4096, 1024, "two_shot"),
         ):
             xs, res, w = _pt_inputs(tokens, hidden, 600 + tokens, device)
             with patch.object(
@@ -401,20 +416,27 @@ def _dispatch_worker(rank, init_method):
                     quant_dtype=dtypes.fp8,
                     gemma_norm=True,
                 )
-            if gluon:
+            if path == "gluon":
                 y, res_out = all_reduce_rmsnorm_per_token_quant(
                     xs[rank], res, w, EPS, True, False, *ar
                 )
+            elif path == "two_shot":
+                y, res_out = torch.empty_like(res), torch.empty_like(res)
+                aiter.rmsnorm2d_fwd_with_add(
+                    y, ca.custom_all_reduce(xs[rank]), res, res_out, w, EPS, True, 0
+                )
             else:
                 y, res_out = ca.lamport_fused_ar_rms(xs[rank], res, w, EPS, True)
-            q, scale = per_1x32_mx_quant_hip(
-                y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
-            )
-            same = all(
-                torch.equal(o.view(torch.uint8), r.view(torch.uint8))
-                for o, r in zip(outs, (q, res_out, scale))
-            )
-            if op.called != gluon or lamport.called == gluon or not same:
+            same = _mxfp8_same(outs, y, res_out)
+            if path == "two_shot":
+                same = same and _mxfp8_same(
+                    ca.lamport_fused_ar_rms_quant(
+                        xs[rank], res, w, EPS, True, quant=GROUP_QUANTS["mxfp8"]
+                    ),
+                    *ca.lamport_fused_ar_rms(xs[rank], res, w, EPS, True),
+                )
+            taken = (op.called, lamport.called)
+            if taken != (path == "gluon", path == "lamport") or not same:
                 name = f"rank {rank} mxfp8 tokens {tokens} hidden {hidden}"
                 failures.append(f"{name}: another path or wrong")
     finally:

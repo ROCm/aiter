@@ -61,17 +61,22 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
     [
         (False, 1, 6144, False, True, "gluon_norm"),
         (False, CAP, 6144, False, True, "gluon_norm"),
-        (False, CAP + 1, 6144, False, True, "lamport"),
+        (False, CAP + 1, 6144, False, True, "two_shot"),  # 1.5 MiB
+        (False, 106, 6144, False, False, "lamport"),  # 1.24 MiB
+        (False, 107, 6144, False, False, "two_shot"),  # past the one-shot's 1.25 MiB
+        (False, 682, 6144, False, False, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (False, 16, 6144, False, False, "lamport"),
         (False, 16, 4096, False, True, "gluon_fused"),  # power-of-2 hidden
         (False, 340, 6152, False, True, "gluon_norm"),  # not a Lamport hidden
         (False, 341, 6152, False, True, "custom_fused"),  # past 4 MiB
         (True, 1, 6144, False, True, "gluon_norm"),
-        (True, CAP + 1, 6144, False, True, "lamport"),
+        (True, CAP + 1, 6144, False, True, "split"),  # the two-shot route + quant
         (True, 16, 6144, True, True, "lamport"),  # only Lamport has the bf16 out
         (True, 16, 6144, False, False, "lamport"),
         (True, 16, 4096, False, True, "gluon_norm"),
-        (True, 682, 6144, False, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (True, 106, 6144, False, False, "lamport"),
+        (True, 107, 6144, True, False, "split"),
+        (True, 682, 6144, False, True, "split"),  # 8 MiB, the TP4 Lamport cap
         (True, 683, 6144, False, True, "custom_fused"),
         (True, 513, 8192, False, True, "split"),
         (True, 341, 6152, False, True, "split"),
@@ -86,6 +91,9 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         has_old_arch_fused_kernels=False,
         _is_gfx1250=True,
         _lamport_max_bytes=8 << 20,
+        _lamport_ar_max_bytes=8 << 20,
+        world_size=4,
+        lamport_all_reduce=Mock(return_value=x),
         _fly_rms=None,
         should_custom_ar=lambda *args: True,
         lamport_fused_ar_rms=Mock(return_value=(x, x)),
@@ -99,6 +107,9 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         "can_fuse_ar_rms",
         "should_fuse_ar_rms",
         "should_lamport_ar_rms",
+        "should_lamport_ar",
+        "select_lamport_ar",
+        "lamport_ar_rms_two_shot",
         "should_fly_allreduce_rmsnorm",
     ):
         setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
@@ -143,7 +154,9 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         or ca.lamport_fused_ar_rms_quant.called,
         "custom_fused": ca.custom_fused_ar_rms.called
         or ca.custom_fused_ar_rms_quant.called,
-        "split": split_norm.called or comm.fused_allreduce_rmsnorm.called,
+        "two_shot": ca.lamport_all_reduce.called,
+        "split": (split_norm.called and not ca.lamport_all_reduce.called)
+        or comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
     if expected == "gluon_norm":
@@ -160,15 +173,16 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
     "m,n,gluon,expected",
     [
         (1, 6144, True, "lamport"),  # Lamport first wherever it runs
-        (128, 6144, True, "lamport"),
-        (129, 6144, True, "lamport"),
+        (106, 6144, True, "lamport"),  # 1.24 MiB
+        (107, 6144, True, "two_shot"),  # past 1.25 MiB, and not Gluon
+        (129, 6144, True, "two_shot"),
         (1, 7168, True, "lamport"),
-        (2048, 1024, True, "lamport"),  # 4 MiB
-        (4096, 1024, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (2048, 1024, True, "two_shot"),  # 4 MiB
+        (4096, 1024, True, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (4097, 1024, True, "split"),  # the Gluon power-of-2 kernel and the quant
-        (513, 4096, True, "lamport"),
+        (513, 4096, True, "two_shot"),
         (1, 6144, False, "lamport"),
-        (682, 6144, False, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (682, 6144, False, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (683, 6144, False, "split"),
         (16, 2880, True, "gluon"),  # not a Lamport hidden
         (16, 2880, False, "split"),
@@ -181,9 +195,18 @@ def test_mxfp8_route(m, n, gluon, expected):
     ca = SimpleNamespace(
         disabled=False,
         _lamport_max_bytes=8 << 20,
+        _lamport_ar_max_bytes=8 << 20,
+        world_size=4,
         lamport_fused_ar_rms_quant=Mock(return_value=out),
+        lamport_all_reduce=Mock(return_value=x),
     )
-    ca.should_lamport_ar_rms = MethodType(CustomAllreduce.should_lamport_ar_rms, ca)
+    for name in (
+        "should_lamport_ar_rms",
+        "should_lamport_ar",
+        "select_lamport_ar",
+        "lamport_ar_rms_two_shot",
+    ):
+        setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
     comm = SimpleNamespace(
         ca_comm=ca,
         cpu_group="group",
@@ -194,13 +217,16 @@ def test_mxfp8_route(m, n, gluon, expected):
     gluon_op = Mock(return_value=out)
     with patch(
         "aiter.ops.triton.comms.all_reduce.all_reduce_rmsnorm_mxfp8_quant", gluon_op
-    ), patch("aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)) as quant:
+    ), patch("aiter.rmsnorm2d_fwd_with_add"), patch(
+        "aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)
+    ) as quant:
         cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
             comm, x, x, weight, 1e-6, "mxfp8"
         )
     taken = {
         "gluon": gluon_op.called,
         "lamport": ca.lamport_fused_ar_rms_quant.called,
+        "two_shot": quant.called and ca.lamport_all_reduce.called,
         "split": quant.called and comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
@@ -208,7 +234,7 @@ def test_mxfp8_route(m, n, gluon, expected):
         call = ca.lamport_fused_ar_rms_quant.call_args
         assert call.args[3:] == (1e-6, False)
         assert call.kwargs == {"quant": ar_rms_quant.GROUP_QUANTS["mxfp8"]}
-    if expected == "split":
+    if expected in ("split", "two_shot"):
         kwargs = quant.call_args.kwargs
         assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
 
