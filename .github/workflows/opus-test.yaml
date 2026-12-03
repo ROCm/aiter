@@ -15,22 +15,45 @@ on:
       - '!docs/**'
       - '!LICENSE'
       - '!.gitignore'
+  pull_request_review:
+    types: [submitted]
 
   workflow_dispatch:
   schedule:
     - cron: '0 22 * * *'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 jobs:
+  ci-gate:
+    uses: ./.github/workflows/heavy-ci-gate.yaml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+        .github/actionlint.yaml
+        .github/scripts/aiter_revert_fast.py
+        .github/scripts/sglang_downstream.py
+        .claude/*
+        op_tests/windows/*
+      duplicate-job-patterns: |
+        OPUS Tests
+
   ci_config:
-    if: ${{ !github.event.pull_request || github.event.pull_request.draft == false }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && (!github.event.pull_request || github.event.pull_request.draft == false) }}
+    needs: [ci-gate]
     uses: ./.github/workflows/ci-config.yaml
 
   check-signal:
-    if: ${{ !github.event.pull_request || github.event.pull_request.draft == false }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && (!github.event.pull_request || github.event.pull_request.draft == false) }}
+    needs: [ci-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -40,14 +63,18 @@ jobs:
         run: ./.github/scripts/check_signal.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_SIGNAL_EVENT_NAME: ${{ github.event.pull_request && 'pull_request' || github.event_name }}
+          CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
+          CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   opus:
     if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
       (!github.event.pull_request || github.event.pull_request.draft == false) &&
       github.event.action != 'labeled'
     name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1' && 'MI300X' || 'MI350X DPX' }})
-    needs: [check-signal, ci_config]
+    needs: [ci-gate, check-signal, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
     strategy:

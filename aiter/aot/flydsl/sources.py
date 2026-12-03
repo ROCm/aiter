@@ -194,7 +194,13 @@ AOT_CACHES = {
         ),
     },
     "gemm_a8w8_mxfp8_4wave": {
-        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+        "sources": (
+            "kernels/mxfp8_gemm_4wave.py",
+            # the fused-quant epilogue (batched wo_a)
+            "kernels/dpp_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -300,6 +306,7 @@ AOT_CACHES = {
     },
     "mxmoe_gemm2": {
         "sources": (
+            "kernels/mxmoe_dispatcher.py",
             "kernels/mxmoe_gemm_v2.py",
             "kernels/mxfp4_gemm_common.py",
             "kernels/dpp_utils.py",
