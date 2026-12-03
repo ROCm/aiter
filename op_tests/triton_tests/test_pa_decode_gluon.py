@@ -1441,6 +1441,9 @@ def test_gfx1250_chooses_its_own_splits(monkeypatch, sliding_window):
     """gfx1250 ignores a caller split count above 1 and its too-small buffers."""
     if arch_info.get_arch() != "gfx1250":
         pytest.skip("gfx1250 split selection")
+    # The cluster merge launches one CTA row for all splits; count the splits
+    # on the reduce path.
+    monkeypatch.setattr(pa_decode_gluon_module, "_GFX1250_CLUSTER", False)
     launches = []
     kernel = pa_decode_gluon_module._pa_decode_gluon_gfx1250
     real_getitem = type(kernel).__getitem__
@@ -1497,6 +1500,9 @@ def test_gfx1250_short_context_splits_and_partial_dtype(monkeypatch):
     """
     if arch_info.get_arch() != "gfx1250":
         pytest.skip("gfx1250 split selection")
+    # The cluster merge launches one CTA row for all splits; count the splits
+    # on the reduce path.
+    monkeypatch.setattr(pa_decode_gluon_module, "_GFX1250_CLUSTER", False)
     launches = []
     kernel = pa_decode_gluon_module._pa_decode_gluon_gfx1250
     real_getitem = type(kernel).__getitem__
@@ -1540,6 +1546,72 @@ def test_gfx1250_short_context_splits_and_partial_dtype(monkeypatch):
     v = value_cache.permute(1, 0, 2, 4, 3).reshape(-1, head_size).float()
     probs = torch.softmax(query[0].float() @ k.T * scale, dim=-1)
     torch.testing.assert_close(output[0].float(), probs @ v, atol=2e-2, rtol=2e-2)
+
+
+def _gfx1250_cluster_inputs(lengths, query_length, num_kv_heads, group, page):
+    """Make paged inputs with a 5D K cache and a shuffled 5D V cache."""
+    head_size, x = 128, 8
+    kwargs = {"device": "cuda", "dtype": torch.bfloat16}
+    num_seqs = len(lengths)
+    max_pages = triton.cdiv(max(lengths), page)
+    pages = num_seqs * max_pages
+    query = torch.randn(
+        num_seqs * query_length, num_kv_heads * group, head_size, **kwargs
+    )
+    key_cache = torch.randn(pages, num_kv_heads, head_size // x, page, x, **kwargs)
+    value_cache = torch.randn(pages, num_kv_heads, page // x, head_size, x, **kwargs)
+    block_tables = torch.randperm(pages, device="cuda").to(torch.int32)
+    block_tables = block_tables.view(num_seqs, max_pages)
+    context_lengths = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    return query, key_cache, value_cache, context_lengths, block_tables
+
+
+@pytest.mark.parametrize(
+    "lengths, query_length, num_kv_heads, group, page",
+    [
+        ([2048] * 4, 1, 1, 16, 16),
+        ([2048] * 3, 4, 1, 16, 16),
+        ([1024, 37, 600], 1, 2, 8, 64),
+        ([4096] * 16, 1, 1, 16, 128),
+    ],
+)
+def test_gfx1250_cluster_merge_matches_reduce(
+    monkeypatch, lengths, query_length, num_kv_heads, group, page
+):
+    """The split merge in a workgroup cluster gives the reduce kernel result.
+
+    Short and empty splits are included: 37 tokens give one tile.
+    """
+    if arch_info.get_arch() != "gfx1250":
+        pytest.skip("gfx1250 cluster merge")
+    if not pa_decode_gluon_module._GFX1250_CLUSTER:
+        pytest.skip("gfx1250 cluster merge is off")
+    launches = []
+    kernel = pa_decode_gluon_module._pa_decode_gluon_gfx1250
+    real_getitem = type(kernel).__getitem__
+    monkeypatch.setattr(
+        type(kernel),
+        "__getitem__",
+        lambda self, grid: launches.append(grid) or real_getitem(self, grid),
+    )
+    torch.manual_seed(0)
+    inputs = _gfx1250_cluster_inputs(lengths, query_length, num_kv_heads, group, page)
+    outputs = []
+    for cluster in (True, False):
+        monkeypatch.setattr(pa_decode_gluon_module, "_GFX1250_CLUSTER", cluster)
+        output = torch.zeros_like(inputs[0])
+        pa_decode_gluon(
+            output,
+            *inputs,
+            softmax_scale=128**-0.5,
+            query_length=query_length,
+            max_context_partition_num=16,
+            ps=True,
+        )
+        outputs.append(output)
+    # One launch with all splits in clusters, then one launch for each split.
+    assert launches[0][2] == 1 and launches[1][2] > 1
+    torch.testing.assert_close(outputs[0], outputs[1], atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(

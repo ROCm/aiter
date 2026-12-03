@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+import re
 from functools import lru_cache
 
 import torch
@@ -91,6 +93,59 @@ def get_cdna_version():
 
 
 _IS_GFX1250 = arch_info.get_arch() == "gfx1250" and _pa_decode_gluon_gfx1250 is not None
+
+# A gfx1250 kernel named with CLUSTER_<n>, n > 1, is launched as clusters of n
+# CTAs. Its CTAs are compiled as independent programs (num_ctas=1).
+_CLUSTER_KERNEL = re.compile(
+    r"define amdgpu_kernel void @_pa_decode_gluon_gfx1250\w*_CLUSTER_(\d+)\b"
+)
+_NO_CLUSTER_ATTR = '"amdgpu-cluster-dims"="1,1,1"'
+
+
+def _install_gfx1250_cluster_hook():
+    """Patch the AMD backend to launch CLUSTER kernels as workgroup clusters.
+
+    Triton sets the cluster size from num_ctas, but num_ctas > 1 makes the
+    CTAs of a cluster share one program. This hook sets the cluster size in
+    the LLVM IR and in the launch metadata of the CLUSTER kernels only.
+    Returns False if the backend does not have the expected stage.
+    """
+    try:
+        from triton.backends.amd import compiler as amd_compiler
+    except ImportError:
+        return False
+    backend = amd_compiler.HIPBackend
+    make_amdgcn = backend.__dict__.get("make_amdgcn")
+    if make_amdgcn is None:
+        return False
+    make_amdgcn = getattr(make_amdgcn, "__func__", make_amdgcn)
+    if getattr(make_amdgcn, "_aiter_cluster_hook", False):
+        return True
+
+    def cluster_make_amdgcn(src, metadata, options):
+        match = _CLUSTER_KERNEL.search(src)
+        if match is not None and int(match.group(1)) > 1:
+            if _NO_CLUSTER_ATTR not in src:
+                raise RuntimeError("gfx1250 PA decode: no cluster attribute to set")
+            size = int(match.group(1))
+            src = src.replace(_NO_CLUSTER_ATTR, f'"amdgpu-cluster-dims"="{size},1,1"')
+            metadata["num_ctas"] = size
+        return make_amdgcn(src, metadata, options)
+
+    hook = staticmethod(cluster_make_amdgcn)
+    cluster_make_amdgcn._aiter_cluster_hook = True
+    backend.make_amdgcn = hook
+    return True
+
+
+# Merge the splits of a sequence in a workgroup cluster instead of the reduce
+# kernel. Set AITER_PA_GFX1250_CLUSTER=0 to always use the reduce kernel.
+_GFX1250_CLUSTER = (
+    _IS_GFX1250
+    and os.environ.get("AITER_PA_GFX1250_CLUSTER", "1") != "0"
+    and _install_gfx1250_cluster_hook()
+)
+_GFX1250_MAX_CLUSTER = 16
 
 
 def pa_decode_gluon_supports_arch() -> bool:
@@ -4646,6 +4701,8 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     sinks_ptr,
     PS,
     CDNA_VERSION,
+    final_output=None,
+    CLUSTER=1,
 ):
     """
     Wrapper function for paged attention decode kernel with dynamic kernel selection.
@@ -4668,7 +4725,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     # Select kernel implementation based on block size
 
     # gfx1250: dedicated WMMA + TDM kernel. It splits the context evenly, so
-    # pa_decode_gluon always uses the PS reduce on gfx1250.
+    # pa_decode_gluon merges the splits in a cluster or with the PS reduce.
     if _IS_GFX1250:
         ONE_SHOT = num_splits <= 1
         IS_HEAD1 = num_kv_heads == 1
@@ -4705,6 +4762,13 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
                 if ctas >= 2 * num_cu and split_tokens <= 256:
                     TILE_SIZE = 64
         value_x = 16 // value_cache_ptr.dtype.itemsize if VALUE_TRANSPOSED else 1
+        if CLUSTER > 1:
+            # The splits are the CTAs of a cluster. The launcher multiplies x
+            # by the cluster size.
+            grid = (grid[0], grid[1], 1)
+            final_strides = [final_output.stride(i) for i in range(4)]
+        else:
+            final_output, final_strides = None, [0, 0, 0, 0]
         _pa_decode_gluon_gfx1250[grid](
             exp_sums_ptr,
             max_logits_ptr,
@@ -4749,6 +4813,8 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
             query_group_size,
             HEAD_SIZE,
             VALUE_HEAD_SIZE,
+            final_output,
+            *final_strides,
             COMPUTE_TYPE=COMPUTE_TYPE,
             QUERY_SEQ_LEN_POW2=QUERY_SEQ_LEN_POW2,
             ONE_QUERY_GROUP_SIZE_POW2=ONE_QUERY_GROUP_SIZE_POW2,
@@ -4771,6 +4837,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
             TILE_SIZE=TILE_SIZE,
             # Three LDS stages measured slower than two on gfx1250.
             NUM_BUFFERS=2,
+            CLUSTER=CLUSTER,
             num_warps=4,
         )
         return
@@ -5605,6 +5672,23 @@ def pa_decode_gluon(
     # ==================== ATTENTION DECODE KERNEL EXECUTION ====================
     # Determine output tensor and strides based on one_shot mode
     output_for_kernel = output_5d if one_shot else temporary_output
+    cluster = 1
+    if (
+        _GFX1250_CLUSTER
+        and not one_shot
+        and sinks is None
+        and output_gate is None
+        and max_context_partition_num <= _GFX1250_MAX_CLUSTER
+        and max_context_partition_num & (max_context_partition_num - 1) == 0
+    ):
+        # Large pages with at most 8 splits and at most one CTA per CU keep
+        # the reduce kernel: it is 1-4% faster there (2K contexts, batch 16-32).
+        ctas = batch_size * num_kv_heads * row_groups * max_context_partition_num
+        num_cu = torch.cuda.get_device_properties(query.device).multi_processor_count
+        if not (
+            kv_block_size >= 128 and max_context_partition_num <= 8 and ctas <= num_cu
+        ):
+            cluster = max_context_partition_num
     _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
         grid,
         exp_sums,
@@ -5660,9 +5744,11 @@ def pa_decode_gluon(
         sinks_ptr=sinks,
         PS=ps,
         CDNA_VERSION=cdna_version,
+        final_output=output_5d,
+        CLUSTER=cluster,
     )
     # output is already reshaped via output_5d view
-    if not one_shot:
+    if not one_shot and cluster == 1:
         # ==================== REDUCTION KERNEL EXECUTION ====================
         grid = (batch_size, num_kv_heads, 1)
         _paged_attention_decode_v2_reduce_kernel_wrapper(

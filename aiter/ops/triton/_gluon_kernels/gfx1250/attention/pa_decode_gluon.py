@@ -15,6 +15,8 @@ Supports:
   - 4D V cache [num_blocks, num_kv_heads, value_head_size, kv_block_size] or
     5D V cache [num_blocks, num_kv_heads, kv_block_size // x, value_head_size, x]
   - One-shot output, or split partials for the PS reduce kernel
+  - Merge of up to 16 split partials in a workgroup cluster (CLUSTER > 1),
+    without the reduce kernel
 """
 
 from triton.experimental import gluon
@@ -31,8 +33,33 @@ _pa_decode_gfx1250_repr = make_kernel_repr(
         "KV_BLOCK_SIZE",
         "TILE_SIZE",
         "ONE_SHOT",
+        "CLUSTER",
     ],
 )
+
+
+@gluon.jit
+def _cluster_sync():
+    """Make the global stores of this CTA visible to its cluster and wait for all CTAs.
+
+    Gluon has no cluster barrier for clusters of independent CTAs, so this
+    uses inline assembly. All waves wait for their stores and meet at the
+    CTA barrier. Wave 0 (bits 25-29 of TTMP8) signals the cluster barrier.
+    All waves wait for it, then invalidate the SE caches, so that loads get
+    the stores of the other CTAs.
+    """
+    return gl.inline_asm_elementwise(
+        "s_wait_storecnt 0x0\ns_wait_loadcnt 0x0\n"
+        "s_barrier_signal -1\ns_barrier_wait -1\n"
+        "s_bfe_u32 $0, ttmp8, 0x50019\ns_cmp_lg_u32 $0, 0\ns_cbranch_scc1 1\n"
+        "s_barrier_signal -3\ns_barrier_wait -3\n"
+        "global_inv scope:SCOPE_SE\ns_wait_loadcnt 0x0",
+        "=s,~{scc},~{memory}",
+        [],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -566,6 +593,11 @@ def _pa_decode_gluon_gfx1250(
     query_group_size,
     head_size,
     value_head_size,
+    final_output_ptr,
+    stride_final_0,
+    stride_final_1,
+    stride_final_2,
+    stride_final_3,
     COMPUTE_TYPE: gl.constexpr,
     QUERY_SEQ_LEN_POW2: gl.constexpr,
     ONE_QUERY_GROUP_SIZE_POW2: gl.constexpr,
@@ -587,6 +619,7 @@ def _pa_decode_gluon_gfx1250(
     BLOCK_M: gl.constexpr,
     TILE_SIZE: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    CLUSTER: gl.constexpr,
 ):
     NUM_WARPS: gl.constexpr = 4
     WARP_SIZE: gl.constexpr = 32
@@ -657,7 +690,11 @@ def _pa_decode_gluon_gfx1250(
     )
 
     # ==================== Program IDs ====================
-    sequence_idx = gl.program_id(0)
+    if CLUSTER > 1:
+        # The CLUSTER CTAs (splits) of a sequence are one workgroup cluster on x.
+        sequence_idx = gl.program_id(0) // CLUSTER
+    else:
+        sequence_idx = gl.program_id(0)
     if IS_HEAD1:
         # One KV head: program_id(1) selects a group of query positions.
         kv_head_idx = 0
@@ -665,8 +702,12 @@ def _pa_decode_gluon_gfx1250(
     else:
         kv_head_idx = gl.program_id(1)
         query_begin = 0
-    split_idx = gl.program_id(2)
-    num_splits = gl.num_programs(2)
+    if CLUSTER > 1:
+        split_idx = gl.program_id(0) % CLUSTER
+        num_splits = CLUSTER
+    else:
+        split_idx = gl.program_id(2)
+        num_splits = gl.num_programs(2)
     query_end = gl.minimum(query_seq_len, query_begin + QUERY_SEQ_LEN_POW2)
 
     context_length = gl.load(context_lengths_ptr + sequence_idx)
@@ -1189,3 +1230,75 @@ def _pa_decode_gluon_gfx1250(
         )
         gl.store(max_logits_ptr + ml_offsets, m_i * LN2, mask=row_valid)
         gl.store(exp_sums_ptr + ml_offsets, l_i, mask=row_valid)
+        if CLUSTER > 1:
+            # Merge the partials in the cluster, not in a reduce kernel.
+            # CTA p writes rows [p * MERGE_ROWS, (p + 1) * MERGE_ROWS).
+            _cluster_sync()
+            MERGE_ROWS: gl.constexpr = (BLOCK_M + CLUSTER - 1) // CLUSTER
+            MERGE_TD: gl.constexpr = min(32, VALUE_HEAD_SIZE_POW2 // 8)
+            # [merge rows, cluster partials, value columns]: one load for all
+            # rows of this CTA, so they share one memory round trip.
+            M3: gl.constexpr = gl.BlockedLayout(
+                [1, 1, 8], [1, 32 // MERGE_TD, MERGE_TD], [1, NUM_WARPS, 1], [2, 1, 0]
+            )
+            MS: gl.constexpr = gl.SliceLayout(2, M3)
+            MO: gl.constexpr = gl.SliceLayout(1, M3)
+            m_rows = split_idx * MERGE_ROWS + gl.arange(
+                0, MERGE_ROWS, layout=gl.SliceLayout(1, MS)
+            )
+            parts = gl.arange(0, CLUSTER, layout=gl.SliceLayout(0, MS))
+            m_cols = gl.arange(
+                0, VALUE_HEAD_SIZE_POW2, layout=gl.SliceLayout(0, gl.SliceLayout(1, M3))
+            )
+            m_pos = query_begin + m_rows // ONE_QUERY_GROUP_SIZE_POW2
+            m_head = m_rows % ONE_QUERY_GROUP_SIZE_POW2
+            m_ok = (
+                (m_rows < BLOCK_M) & (m_pos < query_end) & (m_head < query_group_size)
+            )
+            m_orow = gl.where(m_ok, m_pos * query_group_size + m_head, 0)
+            stat = (
+                sequence_idx * stride_max_logits_seq
+                + kv_head_idx * stride_max_logits_head
+                + parts[None, :] * stride_max_logits_part
+                + m_orow[:, None]
+            )
+            p_max = gl.load(max_logits_ptr + stat)
+            p_sum = gl.load(exp_sums_ptr + stat)
+            p_out = gl.load(
+                output_ptr
+                + sequence_idx.to(gl.int64) * stride_output_0
+                + kv_head_idx * stride_output_1
+                + parts[None, :, None] * stride_output_2
+                + m_orow[:, None, None] * stride_output_3
+                + m_cols[None, None, :],
+                mask=(m_cols < value_head_size)[None, None, :],
+                other=0.0,
+            )
+            g_max = gl.max(p_max, axis=1)
+            g_max = gl.where(g_max == float("-inf"), 0.0, g_max)
+            weight = gl.exp(p_max - g_max[:, None]) * p_sum
+            denom = gl.sum(weight, axis=1)
+            merged = gl.sum(p_out.to(gl.float32) * weight[:, :, None], axis=1)
+            denom = gl.convert_layout(
+                gl.where(denom > 0.0, denom, 1.0), gl.SliceLayout(1, MO)
+            )
+            merged = merged / denom[:, None]
+            o_rows = split_idx * MERGE_ROWS + gl.arange(
+                0, MERGE_ROWS, layout=gl.SliceLayout(1, MO)
+            )
+            o_cols = gl.arange(0, VALUE_HEAD_SIZE_POW2, layout=gl.SliceLayout(0, MO))
+            o_pos = query_begin + o_rows // ONE_QUERY_GROUP_SIZE_POW2
+            o_head = o_rows % ONE_QUERY_GROUP_SIZE_POW2
+            o_ok = (
+                (o_rows < BLOCK_M) & (o_pos < query_end) & (o_head < query_group_size)
+            )
+            gl.store(
+                final_output_ptr
+                + sequence_idx.to(gl.int64) * stride_final_0
+                + o_pos[:, None] * stride_final_1
+                + kv_head_idx * stride_final_2
+                + o_head[:, None] * stride_final_3
+                + o_cols[None, :],
+                merged.to(final_output_ptr.dtype.element_ty),
+                mask=o_ok[:, None] & (o_cols < value_head_size)[None, :],
+            )
