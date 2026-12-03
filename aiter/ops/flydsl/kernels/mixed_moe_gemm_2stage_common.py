@@ -239,6 +239,7 @@ def compile_mixed_moe_gemm1_common(
         k_per_batch = model_dim
     k_dim = k_per_batch
 
+    k_tail_pad = 0
     if k_wave > 1:
         if k_dim % k_wave != 0:
             raise ValueError(f"model_dim={k_dim} not divisible by k_wave={k_wave}")
@@ -247,11 +248,15 @@ def compile_mixed_moe_gemm1_common(
             raise ValueError(f"K per group={klen} not divisible by tile_k={tile_k}")
     else:
         klen = k_dim
-        if klen % tile_k != 0:
+        # A partial last K tile runs as a whole tile with its missing K steps
+        # skipped, so the gap must be whole 128-K MFMA steps.
+        k_tail_pad = -klen % tile_k
+        if k_tail_pad % 128 != 0:
             raise ValueError(
-                f"model_dim={k_dim} not divisible by tile_k={tile_k}; "
-                f"zero-pad the hidden dim to a multiple of {tile_k}"
+                f"model_dim={k_dim} not divisible by 128; "
+                "zero-pad the hidden dim to a multiple of 128"
             )
+        klen += k_tail_pad
 
     bytes_x_per_tile = int(tile_m) * int(tile_k) * int(a_elem_bytes)
     # For k_wave=1 this equals total_threads (unchanged behaviour).
@@ -510,8 +515,14 @@ def compile_mixed_moe_gemm1_common(
             shared_layout_b = shared_b_layout.layout_b
 
             sorted_m = size_expert_ids_in * sort_block_m
-            layout_a_scale = make_preshuffle_scale_layout(c_mn=sorted_m, c_k=model_dim)
-            layout_b_scale = make_preshuffle_scale_layout(c_mn=c_n_total, c_k=model_dim)
+            # Host scale rows are padded to a multiple of 8 e8m0 (256 K).
+            scale_cols = (model_dim // 32 + 7) // 8 * 8
+            layout_a_scale = make_preshuffle_scale_layout(
+                c_mn=sorted_m, c_k=scale_cols * 32
+            )
+            layout_b_scale = make_preshuffle_scale_layout(
+                c_mn=c_n_total, c_k=scale_cols * 32
+            )
 
             eff_lds_stride = lds_stride
             eff_tile_k_bytes = tile_k_bytes
@@ -623,22 +634,17 @@ def compile_mixed_moe_gemm1_common(
             sx_rsrc = 1
             sw_rsrc = 1
             if const_expr(not a_scale_one):
-                c32 = 32
-                kblk = k_in // c32
                 scale_rows = (sorted_m + 31) // 32 * 32
-                sx_nbytes_idx = scale_rows * kblk
+                sx_nbytes_idx = scale_rows * scale_cols
                 sx_nbytes_i32 = fx.Int32(sx_nbytes_idx)
                 sx_rsrc = ptr_rsrc(arg_scale_x, sx_nbytes_i32)
 
-            c32 = 32
-            kblk_w = k_in // c32
             mn_w = experts * (2 * inter_dim)
-            sw_nbytes_idx = mn_w * kblk_w
+            sw_nbytes_idx = mn_w * scale_cols
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
             shared_scale_rows = ((2 * inter_dim + 255) // 256) * 256
-            shared_scale_cols = ((model_dim // 32 + 7) // 8) * 8
-            shared_sw_nbytes_i32 = fx.Int32(shared_scale_rows * shared_scale_cols)
+            shared_sw_nbytes_i32 = fx.Int32(shared_scale_rows * scale_cols)
             shared_sw_rsrc = ptr_rsrc(arg_shared_scale_w, shared_sw_nbytes_i32)
 
             sorted_nbytes_idx = size_expert_ids_in * (sort_block_m * 4)
@@ -861,7 +867,7 @@ def compile_mixed_moe_gemm1_common(
                 num_acc_n_packed = num_acc_n // pack_N
 
                 K_per_ku = tile_k // k_unroll
-                pad_k_elems = (
+                pad_k_elems = k_tail_pad or (
                     (model_dim_pad % tile_k)
                     if (not is_splitk and model_dim_pad > 0)
                     else 0
