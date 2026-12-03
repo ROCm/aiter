@@ -850,6 +850,8 @@ EDGE_CASES = [
     # Their GELU epilogue, at one token and with direct decoding.
     (1, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False:default:0"),
     (5, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False_True"),
+    # Direct decoding at the 16 tokens the block-scaled kernels reach.
+    (16, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False_True"),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
     *(
         (
@@ -1005,6 +1007,17 @@ EDGE_CASES = [
             ("gelu", "zero_blocks", True),
         )
     ),
+    # ... and at the 9 to 32 tokens of the smallest tuned rows it serves,
+    # where most expert blocks hold one or two rows.
+    *(
+        (token, 2560, 512, 257, 9, "per_1x128", act, "random", cfg, None, doweight)
+        for cfg in ("16_256_256_True:default:0",)
+        for token, act, doweight in (
+            (9, "silu", False),
+            (17, "gelu", True),
+            (32, "silu", True),
+        )
+    ),
     # ... and the clamped SiLU (swiglu_limit) on both block-scaled prefill
     # pipelines, the second with the routing weight applied in Gate/Up.
     (300, 2560, 512, 257, 9, "per_1x128", "silu", "random", "16_256_256_True", 3.0),
@@ -1153,6 +1166,7 @@ def main():
     for token, activation, config in (
         (1, "silu", "16_16_16_False:default:0"),
         (5, "gelu", "16_16_16_False_True:default:0"),
+        (16, "silu", "16_16_16_False_True:default:0"),
     ):
         check_moe(
             token,

@@ -90,8 +90,10 @@ class Config:
         )
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
-        if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
-            return "direct decoding requires 2 to 8 tokens"
+        # The block-scaled direct kernels also serve the 16-token tuned row.
+        max_direct = 16 if problem.quant_type == "per_1x128" else 8
+        if self.use_batch1_algorithm and not 2 <= problem.batch <= max_direct:
+            return f"direct decoding requires 2 to {max_direct} tokens"
         # Batch 1 runs the batch-1 kernels for any tile; tune it only as 16_16_16.
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
