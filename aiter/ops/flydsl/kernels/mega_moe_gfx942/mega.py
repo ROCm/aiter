@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
-from flydsl.expr.typing import Vector as Vec
 
 from .atomic import (
     _atomic_add_at,
@@ -26,7 +25,7 @@ from .atomic import (
 from .comm import QUEUES, layout, row_bits
 from .hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
 from .hw import _u as _uniform
-from .mem import _load_i32, _rsrc_of, buffer_rsrc_at, raw_load, raw_store
+from .mem import _load_i32, _rsrc_of, _store, buffer_rsrc_at, raw_load, raw_store
 
 # Routes per producer wave between two signals.
 CHUNK = 8
@@ -116,9 +115,6 @@ def mega_kernel(
         sched = fx.Int64(fx.ptrtoint(a["pSched"]))
         rows_cap = a["num_blocks"] * block_m
 
-        def ticket_slot(index):
-            return fx.make_view(lds.ab.ptr + index, fx.make_layout(1, 1))
-
         valid_rows = _uniform(_load_i32(_rsrc_of(a["pNumValid"], 4), 0))
         blocks = (valid_rows + (block_m - 1)) // block_m
         blocks = (blocks < a["num_blocks"]).select(blocks, a["num_blocks"])
@@ -178,12 +174,12 @@ def mega_kernel(
                                 taken, fx.Int32(-1)
                             )
                         tries = tries + 1
-                ticket_slot(0).store(Vec.from_elements([cand], fx.Int32))
-                ticket_slot(1).store(Vec.from_elements([got], fx.Int32))
+                _store(lds.ab.ptr, 0, cand)
+                _store(lds.ab.ptr, 1, got)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
-            queue = _uniform(Vec(ticket_slot(0).load())[0])
-            ticket = _uniform(Vec(ticket_slot(1).load())[0])
+            queue = _uniform(lds.ab.ptr[0])
+            ticket = _uniform(lds.ab.ptr[1])
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
             return queue, ticket
@@ -249,7 +245,7 @@ def mega_kernel(
                 span = (span > 0).select(span, fx.Int32(1))
                 chunks = (num_routes + (span - 1)) // span
             if wave == 0:
-                ticket_slot(2).store(Vec.from_elements([fx.Int32(0)], fx.Int32))
+                _store(lds.ab.ptr, 2, 0)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
 
