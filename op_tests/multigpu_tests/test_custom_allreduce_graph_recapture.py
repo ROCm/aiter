@@ -34,6 +34,7 @@ Scenarios (fp32, which records both the input and the output on gfx9):
 """
 
 import argparse
+import itertools
 import logging
 import os
 from multiprocessing import Pool, freeze_support, set_start_method
@@ -296,7 +297,7 @@ def test_graph_recapture(tp_size, shape, scenario, rounds=4, leak_tol_mib=4):
                 ), f"{tag} rank {i}: {caps}"
             handles = [c["graph_ipc_handles"] for c in caps]
             assert all(
-                b > a for a, b in zip(handles, handles[1:])
+                b > a for a, b in itertools.pairwise(handles)
             ), f"{tag} rank {i}: graph mappings {handles}"
         # Round 0 also pays for one-time setup, so the leak is measured from
         # the end of round 0 to the end of the last round.
