@@ -1563,9 +1563,7 @@ def main():
     b0_only = args.mode in B0_ONLY_MODES or args.dtype == "bf16"
     if b0_only and not aiter.is_gfx1250_asm_supported():
         feature = "BF16 JIT" if args.dtype == "bf16" else f"{args.mode} code objects"
-        aiter.logger.warning(
-            "FlyDSL MLA %s requires gfx1250 B0+; skipping", feature
-        )
+        aiter.logger.warning("FlyDSL MLA %s requires gfx1250 B0+; skipping", feature)
         return
     cases, skipped = _cases(args)
     rows = [run() for run in cases]
