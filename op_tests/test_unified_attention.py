@@ -13,6 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from functools import partial
+from types import ModuleType
 from unittest import mock
 
 import pandas as pd
@@ -523,7 +524,17 @@ def check_triton_only_arg_routing(dtype):
     """Host-side routing of the Triton-only arguments; no kernel launches. The
     FlyDSL entry and Triton are mocked at their source modules because the wrapper
     imports both inside the function."""
-    from aiter.ops.flydsl import unified_attention as fly_ua
+    try:
+        from aiter.ops.flydsl import unified_attention as fly_ua
+    except ModuleNotFoundError as error:
+        if error.name != "flydsl":
+            raise
+        fly_ua = ModuleType("aiter.ops.flydsl.unified_attention")
+        fly_ua.unified_attention_flydsl = mock.Mock()
+        flydsl_package = ModuleType("aiter.ops.flydsl")
+        flydsl_package.unified_attention = fly_ua
+        sys.modules["aiter.ops.flydsl"] = flydsl_package
+        sys.modules["aiter.ops.flydsl.unified_attention"] = fly_ua
     from aiter.ops.triton.attention import unified_attention as triton_ua
 
     sentinel = object()
@@ -534,6 +545,7 @@ def check_triton_only_arg_routing(dtype):
         "output_gate": gate,
         "output_rows": rows,
         "force_fp8_pv_on_fp4_kv_cache": True,
+        "bidirectional_query_block": True,
     }
 
     def run(backend, **extra):
@@ -559,6 +571,10 @@ def check_triton_only_arg_routing(dtype):
         assert isinstance(result, RuntimeError) and name in str(result), (name, result)
         assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
 
+    fly, triton, result = run(None, bidirectional_query_block=False)
+    assert fly.called and not triton.called
+    assert result is fly.return_value
+
     # equal_seqlen_q / attn_work reach Triton and do not change the FlyDSL decision.
     fly, triton, result = run(
         "triton", equal_seqlen_q=True, attn_work=123, output_rows=rows
@@ -572,6 +588,10 @@ def check_triton_only_arg_routing(dtype):
     fly, triton, result = run("triton")
     assert triton.call_args.kwargs["equal_seqlen_q"] is False
     assert triton.call_args.kwargs["attn_work"] is None
+
+
+def test_bidirectional_query_block_flydsl_routing():
+    check_triton_only_arg_routing(torch.bfloat16)
 
 
 def check_noncausal_decline(dtype):

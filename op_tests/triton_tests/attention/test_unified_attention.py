@@ -23,6 +23,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_unified_attention_config,
 )
+from aiter.ops.unified_attention import unified_attention as public_unified_attention
 from aiter.test_common import checkAllclose
 from op_tests.triton_tests.quant.test_quant_mxfp4 import (
     torch_dynamic_mxfp4_quant,
@@ -324,6 +325,7 @@ def ref_paged_attn(
     output_scale: torch.Tensor | None = None,
     causal: int = 1,
     qq_bias: torch.Tensor | None = None,
+    bidirectional_query_block: bool = False,
 ) -> torch.Tensor:
     num_seqs = len(query_lens)
     _, block_size, num_kv_heads, head_size = key_cache.shape
@@ -368,6 +370,8 @@ def ref_paged_attn(
                 .logical_not()
             )
             mask |= sliding_window_mask
+        if bidirectional_query_block:
+            mask[:, kv_len - query_len :] = False
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         if qq_bias is not None:
@@ -389,6 +393,422 @@ def ref_paged_attn(
         out = out / output_scale
 
     return out.to(out_dtype)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("query_len", [1, 2, 4, 8])
+@pytest.mark.parametrize("sliding_window", [2, 16])
+@pytest.mark.parametrize(
+    "q_dtype, kv_dtype, backend",
+    [
+        (torch.bfloat16, torch.bfloat16, "triton"),
+        (e4m3_dtype, e4m3_dtype, "gluon"),
+    ],
+)
+def test_unified_attention_bidirectional_query_block_reference(
+    query_len, sliding_window, q_dtype, kv_dtype, backend
+):
+    seq_lens = [(query_len, 35 + query_len), (query_len, 52 + query_len)]
+    data = generate_data(
+        seq_lens,
+        num_blocks=64,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=sliding_window,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+    )
+    (
+        query,
+        key_ref,
+        value_ref,
+        key_cache,
+        value_cache,
+        _,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        kernel_query,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = data
+    default_output = torch.empty_like(output)
+    public_unified_attention(
+        kernel_query,
+        key_cache,
+        value_cache,
+        default_output,
+        cu_query_lens,
+        max_query_len,
+        kv_lens,
+        max_kv_len,
+        scale,
+        True,
+        window_size,
+        block_tables,
+        0.0,
+        q_descale,
+        k_descale,
+        v_descale,
+        backend=backend,
+    )
+    public_unified_attention(
+        kernel_query,
+        key_cache,
+        value_cache,
+        output,
+        cu_query_lens,
+        max_query_len,
+        kv_lens,
+        max_kv_len,
+        scale,
+        True,
+        window_size,
+        block_tables,
+        0.0,
+        q_descale,
+        k_descale,
+        v_descale,
+        backend=backend,
+        bidirectional_query_block=True,
+    )
+    if query_len == 1:
+        assert torch.equal(output.view(torch.int16), default_output.view(torch.int16))
+    else:
+        assert not torch.equal(output[0], default_output[0])
+    expected = ref_paged_attn(
+        query,
+        key_ref,
+        value_ref,
+        [query_len, query_len],
+        [kv_len for _, kv_len in seq_lens],
+        block_tables,
+        scale,
+        output.dtype,
+        sliding_window=sliding_window,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        bidirectional_query_block=True,
+    )
+    tolerance = 2e-2 if q_dtype == torch.bfloat16 else 1.5e-1
+    torch.testing.assert_close(output, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_unified_attention_bidirectional_query_block_default_unchanged():
+    data = generate_data(
+        [(4, 39)],
+        num_blocks=16,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=8,
+    )
+    args = (
+        data[14],
+        data[3],
+        data[4],
+        data[6],
+        data[7],
+        data[9],
+        data[8],
+        data[10],
+        data[11],
+        True,
+        data[12],
+        data[13],
+        0.0,
+        data[16],
+        data[17],
+        data[18],
+    )
+    public_unified_attention(*args, backend="triton")
+    old = data[6].clone()
+    public_unified_attention(*args, backend="triton", bidirectional_query_block=False)
+    assert torch.equal(old.view(torch.int16), data[6].view(torch.int16))
+
+
+def _call_unified_query_block_mode(
+    data, backend="triton", bidirectional_query_block=False
+):
+    public_unified_attention(
+        data[14],
+        data[3],
+        data[4],
+        data[6],
+        data[7],
+        data[9],
+        data[8],
+        data[10],
+        data[11],
+        True,
+        data[12],
+        data[13],
+        0.0,
+        data[16],
+        data[17],
+        data[18],
+        backend=backend,
+        bidirectional_query_block=bidirectional_query_block,
+    )
+    return data[6]
+
+
+def _call_bidirectional_query_block(data, backend="triton"):
+    return _call_unified_query_block_mode(
+        data, backend=backend, bidirectional_query_block=True
+    )
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_unified_attention_bidirectional_query_block_ragged(backend):
+    seq_lens = [(1, 34), (2, 39), (4, 48), (8, 67)]
+    data = generate_data(
+        seq_lens,
+        num_blocks=64,
+        block_size=16,
+        head_size=128,
+        num_heads=(16, 4),
+        sliding_window=3,
+    )
+    actual = _call_bidirectional_query_block(data, backend)
+    expected = ref_paged_attn(
+        data[0],
+        data[1],
+        data[2],
+        [q_len for q_len, _ in seq_lens],
+        [kv_len for _, kv_len in seq_lens],
+        data[13],
+        data[11],
+        actual.dtype,
+        sliding_window=3,
+        bidirectional_query_block=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_unified_attention_bidirectional_query_block_keeps_prior_current_tile(backend):
+    # Later query tiles start their sliding context in the next 64-key tile.
+    # The current query block starts at 63/127, so its first key is in the prior tile.
+    seq_lens = [(8, 71), (7, 134)]
+    data = generate_data(
+        seq_lens,
+        num_blocks=32,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=2,
+    )
+    actual = _call_bidirectional_query_block(data, backend)
+    expected = ref_paged_attn(
+        data[0],
+        data[1],
+        data[2],
+        [8, 7],
+        [71, 134],
+        data[13],
+        data[11],
+        actual.dtype,
+        sliding_window=2,
+        bidirectional_query_block=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("gqa_ratio", [1, 2, 4, 8])
+def test_unified_attention_bidirectional_query_block_geometry(head_size, gqa_ratio):
+    data = generate_data(
+        [(4, 53)],
+        num_blocks=16,
+        block_size=16,
+        head_size=head_size,
+        num_heads=(8, 8 // gqa_ratio),
+        sliding_window=9,
+    )
+    actual = _call_bidirectional_query_block(data)
+    expected = ref_paged_attn(
+        data[0],
+        data[1],
+        data[2],
+        [4],
+        [53],
+        data[13],
+        data[11],
+        actual.dtype,
+        sliding_window=9,
+        bidirectional_query_block=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_unified_attention_bidirectional_query_block_no_item(monkeypatch):
+    data = generate_data(
+        [(4, 53)],
+        num_blocks=16,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=9,
+    )
+    _call_bidirectional_query_block(data)
+
+    def _fail_item(*_args, **_kwargs):
+        raise AssertionError("unified_attention called Tensor.item")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", _fail_item)
+        _call_bidirectional_query_block(data)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_unified_attention_bidirectional_query_block_torch_compile(
+    monkeypatch,
+):
+    data = generate_data(
+        [(4, 53)],
+        num_blocks=16,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=9,
+    )
+    module = sys.modules[unified_attention.__module__]
+    original_config = module.get_unified_attention_config
+    configs = {}
+
+    def _record_config(op, params, backend):
+        config = original_config(op, params, backend)
+        configs[(op, backend)] = config.copy()
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", _record_config)
+    _call_bidirectional_query_block(data)
+    monkeypatch.setattr(
+        module,
+        "get_unified_attention_config",
+        lambda op, params, backend: configs[(op, backend)].copy(),
+    )
+    monkeypatch.setattr(module, "get_num_sms", lambda: 304)
+    compiled = torch.compile(
+        lambda: _call_bidirectional_query_block(data),
+        backend="eager",
+        fullgraph=True,
+    )
+    actual = compiled()
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("bidirectional_query_block", [False, True])
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Existing unified_attention Inductor/fullgraph limitation: Dynamo traces "
+        "the config loader's open(), before either default or bidirectional masking."
+    ),
+)
+def test_unified_attention_fullgraph_inductor_existing_limitation(
+    bidirectional_query_block,
+):
+    data = generate_data(
+        [(4, 53)],
+        num_blocks=16,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=9,
+    )
+    compiled = torch.compile(
+        lambda: _call_unified_query_block_mode(
+            data, bidirectional_query_block=bidirectional_query_block
+        ),
+        fullgraph=True,
+    )
+    actual = compiled()
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_unified_attention_bidirectional_query_block_graph_replay():
+    data = list(
+        generate_data(
+            [(4, 53)],
+            num_blocks=16,
+            block_size=16,
+            head_size=64,
+            num_heads=(8, 2),
+            sliding_window=9,
+        )
+    )
+    _call_bidirectional_query_block(data)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = _call_bidirectional_query_block(data)
+    data[14].copy_(torch.randn_like(data[14]))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("split", [False, True])
+def test_unified_attention_bidirectional_query_block_gluon_routes(monkeypatch, split):
+    data = generate_data(
+        [(4, 257)],
+        num_blocks=32,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 2),
+        sliding_window=33,
+        q_dtype=e4m3_dtype,
+        kv_dtype=e4m3_dtype,
+    )
+    module = sys.modules[unified_attention.__module__]
+    calls = []
+    monkeypatch.setattr(module, "_gfx950_split_grid", lambda params: split)
+    if split:
+        original_config = module.get_unified_attention_config
+
+        def _config(op, params, backend):
+            if op == "kv_split":
+                return {"NUM_SEGMENTS": 2, "TILE_SIZE": 64}
+            return original_config(op, params, backend)
+
+        original = module._unified_attention_3d_gfx950
+
+        def _spy(*args, **kwargs):
+            calls.append(args[4])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, "get_unified_attention_config", _config)
+        monkeypatch.setattr(module, "_unified_attention_3d_gfx950", _spy)
+    else:
+        original = module._unified_attention_2d_gfx950
+
+        def _spy(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_unified_attention_2d_gfx950", _spy)
+    actual = _call_bidirectional_query_block(data, backend="gluon")
+    assert calls == ([2] if split else [1])
+    assert torch.isfinite(actual).all()
 
 
 @pytest.mark.parametrize(
