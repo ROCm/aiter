@@ -338,16 +338,20 @@ def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
     if ki.a_preshuffle and M % 2 != 0:
         return False
 
-    # Fused split-K: the row-stripe epilogue where it fits, else rank 0 (generic only).
+    # Fused split-K: the row-stripe epilogue where it fits (K tiles split evenly),
+    # else rank 0 (generic only).
     rank0 = False
-    if ki.fused_splitk and not fused_splitk_ok(
-        ki.tile_m,
-        ki.tile_n,
-        ki.m_warp,
-        ki.n_warp,
-        ki.cluster_m,
-        ki.cluster_n,
-        ki.split_k,
+    if ki.fused_splitk and not (
+        fused_splitk_ok(
+            ki.tile_m,
+            ki.tile_n,
+            ki.m_warp,
+            ki.n_warp,
+            ki.cluster_m,
+            ki.cluster_n,
+            ki.split_k,
+        )
+        and K % (ki.tile_k * ki.split_k) == 0
     ):
         rank0 = not is_compute_kernel(ki) and rank0_splitk_ok(
             M, N, ki.tile_m, ki.cluster_m, ki.cluster_n, ki.split_k

@@ -400,13 +400,15 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"[FlyDSL gfx1250 mxfp8] split_k={split_k} exceeds the "
             f"supported maximum of {max_split_k}"
         )
-    # Fused split-K: row-stripe where it fits, else rank0 (generic kernel), else unfused.
+    # Fused split-K: row-stripe where it fits (K tiles split evenly), else rank0
+    # (generic kernel), else unfused.
     row_stripe = (
         bool(fused_splitk)
         and fused_splitk_ok(
             tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
         )
         and lean_stripe_fits(tile_m, split_k, Out.stride(0))
+        and K % (split_k * tile_k) == 0
     )
     rank0 = bool(
         fused_splitk

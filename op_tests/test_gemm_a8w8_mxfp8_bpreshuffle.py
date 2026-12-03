@@ -123,9 +123,10 @@ def test_w_scale_layout(n=64, kb=16):
 
 # (scale block, kernelName without _fsk, N, K): the generic kernel at split_k 2/4/8,
 # a one-row tile, clusters along M and N next to the K-split cluster, and the _cp4
-# and _qe_nlb modes of the K3 rows. The last seven have no row-stripe epilogue (split_k
-# 3/5/6/7, a 16-row tile at 8, two waves) and reduce on split 0; K tiles that split_k
-# does not divide (28 over 5, 8 or 6, 33 over 5, 14 over 3) split unevenly and have no
+# and _qe_nlb modes of the K3 rows. The last eight have no row-stripe launch (split_k
+# 3/5/6/7, a 16-row tile at 8, two waves, and a 32-row tile at 8 that fits the epilogue
+# but whose 28 K tiles do not divide) and reduce on split 0; K tiles that split_k does
+# not divide (28 over 5, 8 or 6, 33 over 5, 14 over 3) split unevenly and have no
 # unfused twin. In the clustered ones (33 over 5, 14 over 3) the shorter splits shift
 # their loop cluster barriers so that every split takes the same number.
 FUSED_SPLITK_CASES = (
@@ -222,6 +223,12 @@ FUSED_SPLITK_CASES = (
     (
         32,
         "flydsl_mxfp8_32_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk6_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk8_cm1_cn1",
         1536,
         7168,
     ),
@@ -471,6 +478,11 @@ def test_tuner_catalog():
     fits = lambda k: catalog.kernel_fits_shape(ki, 16, 1536, k)
     # 28 K tiles split unevenly over 5; not a tile_k multiple; one K tile per split
     assert fits(7168) and not fits(7168 + 128) and not fits(5 * 256)
+    # A geometry the row-stripe epilogue fits takes it only when K tiles split evenly
+    # (32 over 8), else rank0 (28 over 8).
+    stripe = kernel[prefix + "t32x64x256_mw1_nw4_nb3_sk8_cm1_cn1_fsk"]
+    assert catalog.kernel_fits_shape(stripe, 1, 1536, 8192)
+    assert catalog.kernel_fits_shape(stripe, 1, 1536, 7168)
     n_cluster = kernel[prefix + "t16x64x128_mw1_nw4_nb4_sk6_cm1_cn2_fsk"]
     m_cluster = kernel[prefix + "t16x64x256_mw1_nw4_nb4_sk4_cm2_cn1_fsk"]
     assert catalog.kernel_fits_shape(n_cluster, 1, 7168, 4224)
