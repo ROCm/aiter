@@ -26,7 +26,8 @@ and large-input kernels where the layout and MTPR support them), and
 ``preload_aot_bundles()`` loads the kernels of all of them.
 
 Usage:
-    # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8)
+    # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
+    # DSpark draft layers)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -95,6 +96,14 @@ V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
 # DeepSeek-V4.1-Flash EP8 deployment profile (epr48, the EP4 shape and MTPRs).
 V41_FLASH_EP8_WORLD_SIZE = 8
 V41_FLASH_EP8_EXPERTS_PER_RANKS = (48,)
+# DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
+# d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
+# builds the draft layers' instance at its max_num_tokens (the decode-capacity
+# instance is the target layers' only), so only the prefill MTPRs; the plan adds
+# the small-input runtimes the layout has (EP8).
+V41_FLASH_DRAFT_TOPK = 3
+V41_FLASH_DRAFT_EXPERTS = 128
+V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
@@ -160,7 +169,9 @@ def production_jobs(
     v41_flash_mtprs=V41_FLASH_MTPRS,
 ):
     """Every geometry the service ships: V4-Pro (default shape), Kimi-K3 and
-    V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``).
+    V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
+    layers' topk-3 instances on each of those EP widths
+    (``V41_FLASH_DRAFT_MTPRS``).
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -191,6 +202,16 @@ def production_jobs(
             flash_experts_per_ranks,
             quants=quants,
             world_size=flash_world_size,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+        jobs += default_jobs(
+            V41_FLASH_DRAFT_MTPRS,
+            (V41_FLASH_DRAFT_EXPERTS // flash_world_size,),
+            quants=quants,
+            world_size=flash_world_size,
+            topk=V41_FLASH_DRAFT_TOPK,
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
@@ -326,7 +347,10 @@ def main():
     parser.add_argument("--model-dim", type=int, default=MODEL_DIM)
     parser.add_argument("--inter-dim", type=int, default=INTER_DIM)
     parser.add_argument("--swiglu-limit", type=float, default=SWIGLU_LIMIT)
-    parser.add_argument("--act", default="silu", choices=("silu", "situv2"))
+    # swigluoai: SwiGLU-OAI (alpha 1.702, fixed in the kernel), clamped at --swiglu-limit.
+    parser.add_argument(
+        "--act", default="silu", choices=("silu", "situv2", "swigluoai")
+    )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
     parser.add_argument(
