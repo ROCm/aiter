@@ -17,7 +17,7 @@ kernel here (``flydsl_mxfp8_32_bpreshuffle_skdec_*``): ``t`` rows a workgroup,
 ``w`` waves, ``d`` K steps of weight loads in flight a wave, ``_mc`` the cluster's
 activation by multicast.
 
-The full-M kernel (kernels/mxfp8_fullm_gemm_gfx1250.py, M 48..128) is a third
+The full-M kernel (kernels/mxfp8_fullm_gemm_gfx1250.py, M 48..160) is a third
 (``flydsl_mxfp8_32_bpreshuffle_fullm_*``): ``t`` rows (all of M) a workgroup, a
 cluster of ``ks`` K ranks x ``cn`` ranks sharing the activation by multicast, ``nb``
 16-column blocks a workgroup, ``wn`` x ``wk`` waves, ``d`` K steps in flight.
@@ -360,14 +360,16 @@ def run_gemm_a8w8_mxfp8_32_skdec_gfx1250(
     return Out
 
 
-# ---- full-M kernel (M 48..128): every row in one workgroup, K split in a cluster ----
+# ---- full-M kernel (M 48..160): every row in one workgroup, K split in a cluster ----
 MX32_FULLM_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_fullm"
 _FULLM_NAME_RE = re.compile(
     rf"^{re.escape(MX32_FULLM_NAME_PREFIX)}_t(?P<tile_m>\d+)_ks(?P<ks>\d+)"
     r"_cn(?P<cn>\d+)_nb(?P<nb>\d+)_wn(?P<wn>\d+)_wk(?P<wk>\d+)_d(?P<D>\d+)"
     r"(?:_u(?P<u>\d+))?$"
 )
-_FULLM_MIN_M = 48
+# Past 128 rows (the decode kernels' limit) one pass over the weights still
+# beats the multi-tile GEMMs while the M tile fits the activation ring.
+_FULLM_MIN_M, _FULLM_MAX_M = 48, 160
 
 
 def mxfp8_32_fullm_kernel_name(tile_m, ks, cn, nb, wn, wk, D, u=0) -> str:
@@ -395,10 +397,11 @@ def mxfp8_32_fullm_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -
     return fullm_config_error(N, K, **cfg) is None
 
 
-# (cn, ks, wn, wk, depths, uneven splits) the tuner offers; a 4-wide multicast
-# beats a 2-wide one wherever both fit, so ks 1 and 2 take cn 4
+# (cn, ks, wn, wk, depths, K splits) the tuner offers; a 4-wide multicast beats
+# a 2-wide one wherever both fit, so ks 1 and 2 take cn 4. ks 2 also splits K
+# evenly: past 128 rows the activation ring is too short for an uneven split.
 _FULLM_SHAPES = (
-    (4, 2, 1, 4, (2, 3), (1, 2)),
+    (4, 2, 1, 4, (2, 3), (0, 1, 2)),
     (2, 4, 2, 2, (2, 3), (0,)),
     (2, 4, 2, 4, (1, 2), (0,)),
     (2, 4, 1, 4, (1, 2), (0,)),
@@ -413,12 +416,12 @@ _FULLM_SHAPES = (
 
 
 def mxfp8_32_fullm_candidates(M: int, N: int, K: int) -> list[str]:
-    """Full-M kernelNames the tuner times for M 48..128: a tile of M rounded up to
+    """Full-M kernelNames the tuner times for M 48..160: a tile of M rounded up to
     16 rows; per cluster shape the fewest 16-column blocks a workgroup that keep
     the grid at most 256 workgroups; a few wave splits, weight-load depths and
-    (ks 2) uneven K splits. Shapes whose activation slice does not fit in LDS
-    drop out through the config check."""
-    if not _FULLM_MIN_M <= M <= _CANDIDATE_MAX_M or N % 32 or K % 512:
+    (ks 2) even and uneven K splits. Shapes whose activation slice does not fit
+    in LDS drop out through the config check."""
+    if not _FULLM_MIN_M <= M <= _FULLM_MAX_M or N % 32 or K % 512:
         return []
     tile_m = (M + 15) // 16 * 16
     nblk = N // 16

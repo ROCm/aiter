@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Full-M native-MXFP8 GEMM on gfx1250 for M of 48..128 rows.
+"""Full-M native-MXFP8 GEMM on gfx1250 for M of 48..160 rows.
 
 out[M, N] (bf16) = A[M, K] (e4m3, row-major, + row-major e8m0 per 32) x W[N, K]^T
 ((16, 16)-preshuffled e4m3 + 32x4-shuffled e8m0).
@@ -102,8 +102,10 @@ def fullm_lds_layout(N, K, tile_m, ks, nb, wk, u=0):
 
 def fullm_config_error(N, K, tile_m, ks, cn, nb, wn, wk, D, u=0):
     """Why (N, K, config) cannot run, or None. Kept to what ran on MI455X."""
-    if tile_m % 16 or not 48 <= tile_m <= 128:
-        return f"tile_m={tile_m}: 48..128, a multiple of 16"
+    # nothing in the kernel caps tile_m (the VGPR and LDS checks below grow with
+    # it); 160 bounds what has run on MI455X
+    if tile_m % 16 or not 48 <= tile_m <= 160:
+        return f"tile_m={tile_m}: 48..160, a multiple of 16"
     if (cn, ks) not in CLUSTER_SHAPES:
         return f"cluster cn={cn} x ks={ks} is not one of {CLUSTER_SHAPES}"
     if N % 32 or K % (ks * A_KC) or K > 16384:
@@ -115,6 +117,12 @@ def fullm_config_error(N, K, tile_m, ks, cn, nb, wn, wk, D, u=0):
         return f"nb={nb} (1..12) x cn={cn} must divide {nblk} 16-column blocks"
     if (wn, wk) not in WAVE_SHAPES or nb % wn:
         return f"waves {wn}x{wk} (one of {WAVE_SHAPES}, wn dividing nb={nb})"
+    if wn * wk == 2 and tile_m > 128:
+        # two waves keep far more live than the count below once tile_m passes
+        # 128: on MI455X (FlyDSL 0.5.0) 3 of 18 such kernels at 144 / 160 rows
+        # spilled and 4 more took 983..1023 of a wave's 1024 VGPRs; none of 36
+        # at 64..128 rows did (951 at most)
+        return f"waves {wn}x{wk} at tile_m={tile_m}: two waves run 128 rows at most"
     runs = fullm_rank_steps(K, ks, u)
     if any(n < 4 or n % 4 or n % wk for _, n in runs):
         return f"K runs {runs}: whole 4-step chunks, a multiple of wk={wk}"

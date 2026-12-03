@@ -40,6 +40,14 @@ DEFAULT_MNK_GFX950 = [
 DECODE_MNK = [(1, 6144, 2048), (8, 6144, 2048), (33, 6144, 2048), (128, 6144, 2048)]
 DECODE_MNK += [(8, 2304, 6144), (24, 6144, 3072), (72, 6144, 6144)]
 DECODE_MNK += [(96, 6144, 8192), (96, 9856, 6144), (128, 9856, 6144)]
+# Past the decode kernels' 128 rows only the full-M kernel serves (144- and
+# 160-row tiles; 136 and 152 leave rows of the tile unwritten): the TP1 QKV,
+# o_proj and shared-expert gate_up / down.
+DECODE_MNK += [
+    (m, n, k)
+    for n, k in ((9856, 6144), (6144, 8192), (6144, 6144), (6144, 3072))
+    for m in (136, 144, 152, 160)
+]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -229,8 +237,13 @@ if __name__ == "__main__":
         test_gfx1250_m3_rows_launchable()
         from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
             mxfp8_32_decode_candidates,
+            mxfp8_32_fullm_candidates,
         )
 
-        decode = [s for s in args.mnk or DECODE_MNK if mxfp8_32_decode_candidates(*s)]
+        decode = [
+            s
+            for s in args.mnk or DECODE_MNK
+            if mxfp8_32_decode_candidates(*s) or mxfp8_32_fullm_candidates(*s)
+        ]
         df = pd.DataFrame([test_gfx1250_decode_kernels(*mnk) for mnk in decode])
         aiter.logger.info(f"gfx1250 decode kernels:\n{df.to_markdown()}")
