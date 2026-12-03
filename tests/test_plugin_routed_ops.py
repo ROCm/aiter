@@ -2228,7 +2228,7 @@ def test_mla_decode_fwd_v4_nm_routed_form_never_aliases_output():
     from aiter.mla import mla_decode_fwd_v4_nm
 
     args = _v4_nm_args(device="cuda")
-    logits, attn_lse = mla_decode_fwd_v4_nm(**args)
+    logits, _attn_lse = mla_decode_fwd_v4_nm(**args)
 
     assert logits.data_ptr() != args["output"].data_ptr()
     assert logits.dtype == torch.float32
@@ -2360,9 +2360,7 @@ def test_mla_decode_fwd_routed_matches_native_bitwise():
     batch_size, nhead, ctx_lens = 4, 16, 300
     qo_indptr = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
     kv_indptr = qo_indptr * ctx_lens
-    kv_indices = torch.arange(
-        batch_size * ctx_lens, dtype=torch.int32, device="cuda"
-    )
+    kv_indices = torch.arange(batch_size * ctx_lens, dtype=torch.int32, device="cuda")
     kv_last_page_lens = torch.ones(batch_size, dtype=torch.int32, device="cuda")
     scale = torch.ones(1, dtype=torch.float32, device="cuda")
     q = torch.randn(batch_size, nhead, 576, dtype=torch.bfloat16, device="cuda")
@@ -2385,7 +2383,9 @@ def test_mla_decode_fwd_routed_matches_native_bitwise():
             **kwargs,
         )
 
-    out_routed = torch.empty(batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda")
+    out_routed = torch.empty(
+        batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda"
+    )
     o_routed, lse_routed = decode(out_routed)
     assert o_routed is out_routed
     assert lse_routed is None
@@ -2394,7 +2394,9 @@ def test_mla_decode_fwd_routed_matches_native_bitwise():
     # partial logits (which may or may not be `out_native` itself, depending
     # on dispatch) -- what matters here is that `out_native`, the mutated
     # buffer, still ends up with the same result either way.
-    out_native = torch.empty(batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda")
+    out_native = torch.empty(
+        batch_size, nhead, 512, dtype=torch.bfloat16, device="cuda"
+    )
     decode(out_native, return_logits=True)
 
     torch.testing.assert_close(out_routed, out_native, atol=0, rtol=0)
