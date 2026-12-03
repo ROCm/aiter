@@ -39,6 +39,12 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
         --mtpr 256 --small-m-mtprs 256 --time-only --time-bs 140,168,196,224,252
 
+--suite norm: the post-GEMM2 RMSNorm, sum_k w_k * rms_norm((1 + weight) * y_k), on the
+staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
+weights and the norm weight and eps changing between calls (default --mtpr 2048):
+
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
+
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
 """
@@ -138,6 +144,14 @@ NETWORKS = {
         "topk": 4,
         "swiglu_limit": 7.0,
         "act": "swigluoai",
+    },
+    # Muse Spark EP8: unclamped SwiGLU, post-GEMM2 RMSNorm (--suite norm).
+    "muse_spark": {
+        "model_dim": 4096,
+        "inter_dim": 4096,
+        "experts": 256,
+        "topk": 8,
+        "swiglu_limit": 0.0,
     },
 }
 
@@ -428,15 +442,21 @@ def _reference(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     quantize=None,
+    post_norm=None,
 ):
     """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
-    its input and of the GEMM1 activation output."""
+    its input and of the GEMM1 activation output. ``post_norm`` = (gain, eps): the output is
+    ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k."""
     x_all, token_counts = _all_gather_variable(x)
     weights_all, _ = _all_gather_variable(route_weights, token_counts)
     ids_all, _ = _all_gather_variable(ids, token_counts)
     partial = torch.zeros(
         (x_all.shape[0], model_dim), dtype=torch.float32, device=x.device
     )
+    if post_norm is not None:
+        routes = torch.zeros(
+            (*ids_all.shape, model_dim), dtype=torch.float32, device=x.device
+        )
     w1_q, w1_scale, w2_q, w2_scale = ref_weights
     local_experts = experts // world
     expert_start = rank * local_experts
@@ -476,16 +496,34 @@ def _reference(
             hidden = F.silu(gate) * up
         if quantize:
             hidden = _mx_round(hidden, quantize[1], round_up=False)
+        if post_norm is not None:
+            routes[rows, slots] = hidden @ w2.T
+            del w1, w2, inp, hidden
+            continue
         out = (hidden @ w2.T) * weights_all[rows, slots, None]
         partial.index_add_(0, rows, out)
         del w1, w2, inp, hidden, out
-    dist.all_reduce(partial)
     start = sum(token_counts[:rank])
+    if post_norm is not None:
+        dist.all_reduce(routes)
+        gain, eps = post_norm
+        local = routes[start : start + x.shape[0]] * gain
+        normed = local * torch.rsqrt(local.square().mean(-1, keepdim=True) + eps)
+        valid = ids_all[start : start + x.shape[0]] >= 0
+        coef = torch.where(valid, weights_all[start : start + x.shape[0]], 0.0)
+        return (normed * coef[..., None]).sum(1)
+    dist.all_reduce(partial)
     return partial[start : start + x.shape[0]]
 
 
-def _moe_reference(moe, x, route_weights, ids, ref_weights, quantize=None):
-    """_reference() for the layout and activation of ``moe``; ``quantize`` as there."""
+def _moe_reference(
+    moe, x, route_weights, ids, ref_weights, quantize=None, post_norm=None
+):
+    """_reference() for the layout and activation of ``moe``; ``quantize`` as there, ``post_norm`` the call's
+    (post_gemm2_rms_weight, post_gemm2_rms_eps)."""
+    if post_norm is not None:
+        weight, eps = post_norm
+        post_norm = (weight.float() + float(moe.post_gemm2_rms_zero_centered), eps)
     return _reference(
         x,
         route_weights,
@@ -501,6 +539,7 @@ def _moe_reference(moe, x, route_weights, ids, ref_weights, quantize=None):
         moe.situ_beta,
         moe.situ_linear_beta,
         quantize,
+        post_norm,
     )
 
 
@@ -1187,7 +1226,7 @@ def _install_config_policy(moe, config_tokens, unify_fields):
 # ---- routes suite: the instance production builds ----------------------------
 
 
-def _routed(moe, x, weights, ids, max_tokens, expect=None):
+def _routed(moe, x, weights, ids, max_tokens, expect=None, **forward_kw):
     """forward() as production calls it: max_tokens, the call's rows on its largest
     EP rank, picks the route; ``expect`` checks which one."""
     if expect is not None:
@@ -1196,7 +1235,8 @@ def _routed(moe, x, weights, ids, max_tokens, expect=None):
             raise AssertionError(
                 f"max_tokens={max_tokens} took the {route} route, not {expect}"
             )
-    return moe.forward(x, weights, ids, max_tokens=max_tokens)[: x.shape[0]]
+    out = moe.forward(x, weights, ids, max_tokens=max_tokens, **forward_kw)
+    return out[: x.shape[0]]
 
 
 def _staged_forward(moe, x, weights, ids):
@@ -1964,6 +2004,142 @@ def _run_routes(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
+def _run_norm(args, rank, world, device):
+    """Post-GEMM2 RMSNorm: the staged and large-input routes against the fp32 reference
+    sum_k w_k * rms_norm((1 + weight) * y_k), with -1 slots carrying NaN weights and the
+    norm weight and eps changing between calls as a layer switch does."""
+    net = NETWORKS[args.network]
+    packed = _quantize_weights(
+        net["model_dim"],
+        net["inter_dim"],
+        net["experts"] // world,
+        rank,
+        args.seed,
+        device,
+    )
+    # The same norms on every rank, as one layer's weights are: zero-centered bf16 weights.
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    norms = [
+        (
+            (
+                0.25
+                * torch.randn(
+                    net["model_dim"],
+                    dtype=torch.float32,
+                    device=device,
+                    generator=generator,
+                )
+            ).to(torch.bfloat16),
+            eps,
+        )
+        for eps in (1e-6, 1e-5)
+    ]
+    moe = MegaMoEV2(
+        rank=rank,
+        world_size=world,
+        quant=args.quant,
+        w1=packed[0],
+        w1_scale=packed[1],
+        w2=packed[2],
+        w2_scale=packed[3],
+        max_tok_per_rank=args.max_tok_per_rank,
+        large_m_state_slots=args.large_m_state_slots,
+        small_m_mtprs=(),
+        routed=True,
+        post_gemm2_rmsnorm=True,
+        post_gemm2_rms_zero_centered=True,
+        **net,
+    )
+    large_m = moe._large_m is not None
+    if rank == 0:
+        print(
+            f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
+            f"large_m={large_m} world={world}",
+            flush=True,
+        )
+    x, w, ids = _make_inputs(
+        moe.mtpr,
+        net["model_dim"],
+        net["experts"],
+        net["topk"],
+        rank,
+        args.seed,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    cases = [
+        ("uniform1", [1] * world),
+        ("uniform64", [64] * world),
+        ("uneven", [64, 1, 33, 7, 50, 64, 2, 17][:world]),
+        ("idle_ranks", [0, 64, 0, 13, 64, 0, 40, 0][:world]),
+        ("full", [moe.mtpr] * world),
+    ]
+    failures = []
+    for name, tpr in cases:
+        max_tokens = max(max(tpr), 1)
+        for which, (weight, eps) in enumerate(norms):
+            for masked in (False, True):
+                xi, wi, ii, real = _rank_case(tpr, rank, x, w, ids, net["experts"])
+                if masked and real:
+                    ii[::2, -1] = -1
+                    wi[::2, -1] = float("nan")
+                ref = None
+                if max(tpr):
+                    ref = _moe_reference(
+                        moe,
+                        xi[:real],
+                        wi[:real],
+                        ii[:real],
+                        packed[4:],
+                        post_norm=(weight, eps),
+                    )
+                for route in ("staged", "large_m") if large_m else ("staged",):
+                    if route == "large_m":
+                        out = _routed(
+                            moe,
+                            xi,
+                            wi,
+                            ii,
+                            max_tokens,
+                            ROUTE_LARGE_M,
+                            post_gemm2_rms_weight=weight,
+                            post_gemm2_rms_eps=eps,
+                        )
+                    else:
+                        out = moe._forward_route(
+                            (ROUTE_STAGED, moe.mtpr),
+                            xi,
+                            wi,
+                            ii,
+                            mask_invalid_slots=masked,
+                            post_norm=(weight, eps),
+                        )
+                    out = out[:real].clone()
+                    _barrier()
+                    finite = _all_ranks(torch.isfinite(out).all(), device)
+                    rel, bad_rows = 0.0, 0
+                    if ref is not None:
+                        rel = _rel_l2(out, ref)
+                        bad_rows = _mismatched_rows(out, ref)
+                    ok = finite and 0.0 <= rel < args.rtol and not bad_rows
+                    if rank == 0:
+                        print(
+                            f"[NORM] {route:7s} {name:10s} norm{which} masked={masked} "
+                            f"relL2_vs_ref={rel:.6f} mismatched_rows={bad_rows} finite={finite} "
+                            f"{'PASS' if ok else 'FAIL'}",
+                            flush=True,
+                        )
+                    if not ok:
+                        failures.append(f"{route} {name} norm{which} masked={masked}")
+    _barrier()
+    if failures:
+        raise AssertionError("FAILED: " + ", ".join(failures))
+    if rank == 0:
+        print("[RESULT] ALL PASS", flush=True)
+
+
 def _run_sizes(args, rank, world, device):
     batch_sizes, rank_tokens = args.batch_sizes, args.rank_tokens_list
     network = NETWORKS[args.network]
@@ -2096,10 +2272,11 @@ def main():
     )
     parser.add_argument(
         "--suite",
-        choices=("size", "routes"),
+        choices=("size", "routes", "norm"),
         default="size",
         help="size: one pinned-route instance per batch size; routes: the production "
-        "instance, its route picked by max_tokens",
+        "instance, its route picked by max_tokens; norm: the post-route norm "
+        "(Muse Spark) on the staged and large-input routes",
     )
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
     parser.add_argument("--quant", choices=("a4w4", "a8w4"), default="a8w4")
@@ -2213,6 +2390,15 @@ def main():
         if args.large_m_state_slots is None:
             args.large_m_state_slots = 61
         run = _run_routes
+    elif args.suite == "norm":
+        args.seed = 11 if args.seed is None else args.seed
+        if args.rtol is None:
+            args.rtol = 0.25 if args.quant == "a4w4" else 0.10
+        if args.max_tok_per_rank is None:
+            args.max_tok_per_rank = 2048
+        if args.large_m_state_slots is None:
+            args.large_m_state_slots = 2
+        run = _run_norm
     else:
         if args.route_switch_rounds and not (args.expect_large_m and args.smoke_only):
             raise ValueError(
