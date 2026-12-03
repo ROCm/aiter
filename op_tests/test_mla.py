@@ -279,12 +279,13 @@ def check_fp8_gqa16_tail_block_lds_race() -> None:
     # 300 tokens is two full tiles plus a tail: the 0x5E78 block.
     tile_count_case(300, rounds, "300 KV tokens, one split")
 
-    # Not covered here: 2 splits with return_lse=True. Measured on gfx950 with
-    # this fixed object, that shape still gives different outputs between
-    # launches of the same input (21 of 40 launch pairs, largest absolute
-    # difference 35.5), and main behaves identically, so this patch does not fix
-    # it. Guarding it would need a failing test in this PR, which is the wrong
-    # place. Tracked as a separate issue.
+    # Not covered here: 2 splits with return_lse=True. An early probe of mine
+    # reported that shape changing between launches, but the probe passed an
+    # arange split indptr, which declares one split per request while asking for
+    # two. With the get_meta_param indptr there were no differing requests in
+    # 15,000 launches on either object, so there is nothing to guard.
+
+
 def cal_diff(
     x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool = False
 ) -> None:
